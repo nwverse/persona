@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistant/sessionreview"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -157,7 +158,7 @@ func (h sessionReviewHost) CodeReviewCoord() *codereview.Coordinator { return h.
 func (h sessionReviewHost) CodeReviewHost() codereview.RunnerHost { return h.s.codeReviewHost() }
 
 func (h sessionReviewHost) FleetMachine(id string) (string, bool) {
-	m, ok := h.s.fleetMachine(id)
+	m, ok := h.s.fleetMachineByID(id, false)
 	return m.ID, ok
 }
 
@@ -193,7 +194,7 @@ func (h sessionReviewHost) ReviewConfig(ctx context.Context) assistantwire.Revie
 func (h sessionReviewHost) StartResolved(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any,
 	parentMachine, parentSession string) (proto.Session, error) {
 	return h.s.startResolved(ctx, r, params, launchCustodyMeta{
-		ParentMachine: parentMachine, ParentSession: parentSession, Origin: sourceReview,
+		ParentMachine: parentMachine, ParentSession: parentSession, Origin: todobook.SourceReview,
 	})
 }
 

@@ -28,7 +28,9 @@ import (
 func loadBuiltins(t *testing.T, store *db.DB, ids ...string) *extension.Registry {
 	t.Helper()
 	reg := extension.NewRegistry(t.TempDir(), store, nil, 0)
-	reg.Bootstraps = settings.BuiltinBootstraps(reviews.WeeklyBootstrap(time.UTC))
+	reg.Bootstraps = settings.BuiltinBootstraps(map[string]extension.BuiltinBootstrap{
+		reviews.WeeklyID: reviews.WeeklyBootstrap(time.UTC),
+	})
 	var called []string
 	for id, bootstrap := range reg.Bootstraps {
 		reg.Bootstraps[id] = func(ctx context.Context, store extension.Store, row extension.Record, compiled bool, check func() error) (bool, bool, error) {
@@ -65,8 +67,18 @@ func loadBuiltins(t *testing.T, store *db.DB, ids ...string) *extension.Registry
 	return reg
 }
 
+func requireAliasBuiltinsCompiled(t *testing.T, ids []string) {
+	t.Helper()
+	for _, id := range ids {
+		if _, ok := builtinext.LookupProgram(id); !ok {
+			t.Skipf("%s built-in is retired in this build", id)
+		}
+	}
+}
+
 func TestWeeklyBuiltinPermutations(t *testing.T) {
 	ids := settings.BuiltinModuleAliases()
+	requireAliasBuiltinsCompiled(t, ids)
 	count := 0
 	var permute func(int)
 	permute = func(i int) {
@@ -110,6 +122,7 @@ func TestWeeklyBuiltinPermutations(t *testing.T) {
 
 func TestWeeklyBuiltinRestart(t *testing.T) {
 	ids := settings.BuiltinModuleAliases()
+	requireAliasBuiltinsCompiled(t, ids)
 	slices.Sort(ids)
 	const custom = `{"weekly_review":{"enabled":true,"weekday":2,"time":"14:30","call":"notify"}}`
 	for _, tc := range []struct {
@@ -169,6 +182,7 @@ func TestWeeklyBuiltinRestart(t *testing.T) {
 }
 
 func TestWeeklyBuiltinRetry(t *testing.T) {
+	requireAliasBuiltinsCompiled(t, settings.BuiltinModuleAliases())
 	for _, tc := range []struct {
 		name     string
 		oldBuild bool

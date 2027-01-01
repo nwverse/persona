@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,7 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/resident/listpush"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -36,9 +38,9 @@ func TestSessionListPassMatchesPerRowLookups(t *testing.T) {
 		t.Run(layout, func(t *testing.T) {
 			t.Setenv("PERSONA_HOME", "")
 			n, _, home := herdrNode(t)
-			n.codices = newCodexRegistry()
-			n.codices.scan = func() []codexProcess { return nil }
-			n.configureCodex(proto.CodexConfig{})
+			resetCodexPool(n)
+			setProcesses(n, func() []codexdiscovery.Process { return nil })
+			n.codexPool.Configure(proto.CodexConfig{})
 			current, former := filepath.Join(home, ".persona"), filepath.Join(home, compat.StateDir)
 			switch layout {
 			case "former":
@@ -136,7 +138,7 @@ func TestTranscriptPathTakesTheRolloutStatFromThePass(t *testing.T) {
 	const thread = "0e000000-0000-4000-8000-000000000021"
 	writeRollout(t, n.home, thread, "/work/app", time.Now(), time.Now(), event("task_started"))
 	path := rolloutPath(n.codexHome(), thread)
-	id := n.registerCodex(n.codexHome(), thread, path)
+	id := n.codexPool.Register(n.codexHome(), thread, path)
 	if path == "" || id == "" {
 		t.Fatalf("rollout %q registered as %q", path, id)
 	}
@@ -161,9 +163,9 @@ func TestSessionListMixesEverySource(t *testing.T) {
 	const pre = "0e000000-0000-4000-8000-00000000003"
 	const claude, codex, trae, cursor, plugin, pi, resting, stopped = pre + "1", pre + "2", pre + "3", pre + "4", pre + "5", pre + "6", pre + "7", pre + "8"
 	n, _, home := herdrNode(t)
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.configureCodex(proto.CodexConfig{})
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	n.codexPool.Configure(proto.CodexConfig{})
 	work := t.TempDir()
 	writeDrift(t, home, claude, work, work)
 	writeDrift(t, home, resting, work, work)
@@ -208,7 +210,7 @@ func TestSessionListMixesEverySource(t *testing.T) {
 	if app := rows["desktop-agy-"+agyOtherTestID]; app.Cwd != home || rows[codex].Status != proto.StatusDone {
 		t.Errorf("an Antigravity app row under another name is in %q; a Codex whose rollout ended its turn is %q", app.Cwd, rows[codex].Status)
 	}
-	if rows[trae].CodexRoute != codexRouteTerminal || rows[codex].CodexRoute == "" || rows[claude].CodexRoute != "" {
+	if rows[trae].CodexRoute != codexdaemon.RouteTerminal || rows[codex].CodexRoute == "" || rows[claude].CodexRoute != "" {
 		t.Errorf("routes: trae %q, codex %q, claude %q", rows[trae].CodexRoute, rows[codex].CodexRoute, rows[claude].CodexRoute)
 	}
 	cur, ag := rows[cursor].Capabilities, rows["agy-w1-agy"].Capabilities
@@ -258,9 +260,9 @@ func BenchmarkGuestDirChecks(b *testing.B) {
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				dirs := newListRound().guestDirs()
+				dirs := n.guestPaths(newListRound())
 				for _, cwd := range cwds {
-					if !dirs.ext(n, cwd) || dirs.room(n, cwd) {
+					if !dirs.Extension(cwd) || dirs.Room(cwd) {
 						b.Fatalf("%q should be an extension guest directory", cwd)
 					}
 				}
@@ -270,4 +272,4 @@ func BenchmarkGuestDirChecks(b *testing.B) {
 }
 
 // listKey computes the same key when there is no previous size to reuse.
-func listKey(list []proto.Session) string { return nodekit.ListKey(list, 0) }
+func listKey(list []proto.Session) string { return listpush.ListKey(list, 0) }

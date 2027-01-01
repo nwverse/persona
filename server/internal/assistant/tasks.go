@@ -21,19 +21,27 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
 	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/feed"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/planproposal"
+	"github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/reports"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistant/traytell"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -164,6 +172,7 @@ type PlanTask struct {
 	rolePrompt string
 	// roleInitial: this start launched Stage 0 itself, so its linked session must not receive the prompt twice.
 	roleInitial bool
+	roleStage   *assistantwire.RolePipelineStage
 	// Host: where the task's Agent starts, as task_plan named it: agy (the computer's Antigravity companion, which has
 	// no terminal) or one of the computer's engine hosts. "" lets the hub choose: the companion for an agy launcher it
 	// runs, else the computer's default host (start_host.go, #13447).
@@ -297,6 +306,9 @@ type PlanTask struct {
 	// SkipProjectMemory omits the automatic project/direction handoff for this start only. It is persisted so queued
 	// starts, retries and reloads keep the caller's choice; the assignment and to-do decisions are unaffected (#13538).
 	SkipProjectMemory bool `json:"skip_project_memory,omitempty"`
+	// ProjectMemoryMode optionally selects "index", "full", or "none" for Turn-1 project memory disclosure.
+	// Unset defaults to "index" when prompt_worker_slim is active for workers and "full" otherwise; SkipProjectMemory always wins.
+	ProjectMemoryMode knowledge.ProjectMemoryMode `json:"project_memory_mode,omitzero"`
 	// Attachments: pictures and files the user gave the assistant for this task, by their paths on AttachFrom, the
 	// assistant's computer (#2437, attachments.go); Mentioned: those of them the prompt names by path without listing
 	// them. Checked when the plan is made; copied to the task's computer when it starts. AttachFrom and Mentioned are
@@ -331,7 +343,8 @@ type PlanTask struct {
 	// Queue is set while the admission gate has refused this start for now: the task stays open (not failed, no
 	// failure receipt) and the admission queue loop retries it on a timer (task_queue.go, #6909). Cleared the moment
 	// a retry starts; the task's card reads as waiting with the queue's reason while it is set.
-	Queue *TaskQueue `json:"queue,omitempty"`
+	Queue           *TaskQueue `json:"queue,omitempty"`
+	closedAdmission *TaskQueue
 	// StartOpID is the durable idempotency key for this planned task's in-flight/latest session.start RPC,
 	// persisted before dispatch so automatic retries and manual task_retry reconcile via start.status (#21106).
 	// Hub-owned; incoming tool arguments and plan edits clear or ignore it.
@@ -430,12 +443,13 @@ func (t *PlanTask) normalizeReadonlyPermission(mode string) {
 		t.Capability = "readonly"
 	}
 	if t.Readonly && !t.preservePermission {
-		t.Permission = taskapp.ReadonlyPermission(t.startReadonlyMode(mode) == readonlyPrompt, t.CallerPermission)
+		t.Permission = taskapp.ReadonlyPermission(t.startReadonlyMode(mode) == permissions.ReadonlyPrompt, t.CallerPermission)
 	}
 }
 
 // TaskPlan is a plan the assistant handed the user.
 type TaskPlan struct {
+	route        *traytell.Route
 	Space        string     `json:"space,omitempty"`
 	ID           string     `json:"id"`
 	Conversation string     `json:"conversation"`
@@ -580,20 +594,25 @@ type tasksState struct {
 	terminalRuns sync.WaitGroup
 	planStarts   cardLocks
 	reviews      cardLocks
-	// trustMu serializes the read-modify-writes of tasks.trust (trustKinds, forgetTrust), so that two plans
-	// remembered at once, or a forget racing a remember, do not drop each other's kinds.
-	trustMu    sync.Mutex
+	// trust owns tasks.trust reads, batch edits and rollback restoration (settings.TrustWriter).
+	trust      settings.TrustWriter
 	workspaces managedworkspace.Occupancy
-	// turns: the turns completion handling took up, kept in the database (task_turns.go).
-	turns turnsState
-	// quiet: the verdicts on task Agents' turns with no output, and the agents Persona's Stop interrupted (silent_turns.go).
-	quiet quietTurns
+	// turns: the turns completion handling took up, kept in the database (task_turns.go); its lock and state are owned
+	// by the turns package.
+	turns *turns.Ledger
+	// judgments counts the done judgments being made and their follow-ups; its leaf lock is not the judging gate.
+	judgments turns.Judgments
+	// judging gates turn handling from a receipt reservation to its judgment; rounds keeps round starts and recover
+	// gates recovery runs. Their own types encapsulate their state and locks.
+	judging roundbind.Judging
+	rounds  roundbind.RoundBases
+	recover roundbind.RecoverGate
+	// quiet: the verdicts on task Agents' turns with no output, and the agents Persona's Stop interrupted (task/quiet).
+	quiet quiet.Book
 	// dirMeta: short-TTL, bounded, singleflight cache for immutable directory/repo identity RPCs during task placement and start.
 	dirMeta taskDirRPCCache
-	// todoVersion increments when to-dos or agent links mutate so per-conversation async overlap refreshes dedupe cleanly.
-	todoVersion    uint64
-	overlapCache   map[string]planOverlapCache
-	overlapRefresh map[string]uint64
+	// overlaps owns the suspected-overlap cache and its todo-version basis (dispatchmatch.OverlapCache).
+	overlaps dispatchmatch.OverlapCache
 	// admissionClaimsRecovered records that startup recovery has swept persisted stale admission-queue claims once.
 	admissionClaimsRecovered taskapp.AdmissionRecovery
 }
@@ -607,10 +626,8 @@ func newTasksState() tasksState {
 		reachAttempts:   agentReachAttempts,
 		reachBackoff:    agentReachBackoff,
 		reachMax:        agentReachMax,
-		overlapCache:    map[string]planOverlapCache{},
-		overlapRefresh:  map[string]uint64{},
-		turns: turnsState{again: map[string]bool{}, unnoted: map[string]bool{}, looked: map[turnRecoveryKey]turnLook{}, recovering: map[string]bool{}, tries: map[string]int{},
-			retry: map[turnRecoveryKey]turnRetry{}}}
+		overlaps:        dispatchmatch.NewOverlapCache(),
+	}
 }
 
 // ---- plans and the feed: storage ----
@@ -647,41 +664,24 @@ func (s *Service) loadPlan(ctx context.Context, id string) (*TaskPlan, error) {
 // planReads supplies the existing generation cache with decoded plans.
 // The caller owns the result map, but the plans are shared and read-only.
 type planReads struct {
-	book   *records.Plans
-	store  Store
-	decode func(db.TaskPlanRow) *TaskPlan
+	book        *records.Plans
+	store       Store
+	decode      func(db.TaskPlanRow) *TaskPlan
+	decodeRoute func(db.TaskPlanRow) *traytell.Route
 }
 
 func (s *Service) planReads() planReads {
-	return planReads{&s.tasks.planBook, s.store(), planFromRow}
+	return planReads{&s.tasks.planBook, s.store(), planFromRow, traytell.DecodeRoute}
 }
 
 func (r planReads) byID(ctx context.Context, ids []string) (map[string]*TaskPlan, error) {
-	return traytell.Map(ctx, r.book, ids, func(ctx context.Context, missing []string) (map[string]*TaskPlan, error) {
-		rows, err := r.book.ByID(ctx, r.store, missing)
-		if err != nil {
-			return nil, err
-		}
-		plans := make(map[string]*TaskPlan, len(missing))
-		for _, id := range missing {
-			plans[id] = nil
-		}
-		for _, row := range rows {
-			plans[row.ID] = r.decode(row)
-		}
-		return plans, nil
+	return traytell.MapRows(ctx, r.book, ids, r.decode, func(ctx context.Context, missing []string) ([]db.TaskPlanRow, error) {
+		return r.book.ByID(ctx, r.store, missing)
 	})
 }
 
 func plansFromRows(rows []db.TaskPlanRow, err error) ([]*TaskPlan, error) {
-	if err != nil {
-		return nil, err
-	}
-	var plans []*TaskPlan
-	for _, row := range rows {
-		plans = append(plans, planFromRow(row))
-	}
-	return plans, nil
+	return traytell.DecodeRows(planFromRow, rows, err)
 }
 
 // conversationPlans decodes persisted tasks including their internal admission fields.
@@ -691,6 +691,7 @@ func (s *Service) conversationPlans(ctx context.Context, conversation string, de
 
 // storedPlanTask keeps the dispatch guard and admission failure provenance out of client plans.
 type storedPlanTask struct {
+	ClosedAdmission   *TaskQueue            `json:"closed_admission,omitempty"`
 	Stopped           taskapp.AgentLinks    `json:"stopped_links,omitempty"`
 	ActionKey         string                `json:"dispatch_action_key,omitempty"`
 	ConfirmedWorktree *permconfirm.Worktree `json:"confirmed_worktree,omitempty"`
@@ -706,7 +707,7 @@ func marshalPlanTasks(tasks []PlanTask) json.RawMessage {
 		stored = make([]storedPlanTask, len(tasks))
 		for i, task := range tasks {
 			task.Prerequisites = nil
-			stored[i] = storedPlanTask{ConfirmedWorktree: task.confirmedWorktree, ActionKey: task.dispatchActionKey, PlanTask: task,
+			stored[i] = storedPlanTask{ClosedAdmission: task.closedAdmission, ConfirmedWorktree: task.confirmedWorktree, ActionKey: task.dispatchActionKey, PlanTask: task,
 				Run: task.run, AutomaticStartFailed: task.automaticStartFailed, StartAttempt: task.startAttempt, Stopped: task.stopped}
 		}
 	}
@@ -722,7 +723,7 @@ func planFromRow(row db.TaskPlanRow) *TaskPlan {
 		p.Tasks = make([]PlanTask, len(stored))
 		for i, task := range stored {
 			p.Tasks[i] = task.PlanTask
-			p.Tasks[i].stopped = task.Stopped
+			p.Tasks[i].stopped, p.Tasks[i].closedAdmission = task.Stopped, task.ClosedAdmission
 			p.Tasks[i].confirmedWorktree = task.ConfirmedWorktree
 			p.Tasks[i].dispatchActionKey, p.Tasks[i].run = task.ActionKey, task.Run
 			p.Tasks[i].automaticStartFailed = task.AutomaticStartFailed
@@ -769,7 +770,7 @@ func (s *Service) movePlanWithStandingRevision(ctx context.Context, p *TaskPlan,
 }
 
 func (s *Service) publishTaskPlan(ctx context.Context, p *TaskPlan) {
-	traytell.Invalidate()
+	traytell.InvalidatePlan(p.ID)
 	s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, p)})
 }
 
@@ -809,13 +810,13 @@ func (e *planTaskPatch) EditStored(data json.RawMessage) (json.RawMessage, error
 		return nil, err
 	}
 	task.confirmedWorktree = task.ConfirmedWorktree
-	task.stopped = task.Stopped
+	task.stopped, task.closedAdmission = task.Stopped, task.ClosedAdmission
 	task.dispatchActionKey, task.run, task.startAttempt = task.ActionKey, task.Run, task.StartAttempt
 	if err := e.apply(&task.PlanTask); err != nil {
 		return nil, err
 	}
 	task.ConfirmedWorktree = task.confirmedWorktree
-	task.Stopped = task.stopped
+	task.Stopped, task.ClosedAdmission = task.stopped, task.closedAdmission
 	task.ActionKey, task.Run, task.StartAttempt = task.dispatchActionKey, task.run, task.startAttempt
 	return json.Marshal(task)
 }
@@ -841,6 +842,12 @@ func (e *planTaskPatch) PublishSaved(ctx context.Context, row db.TaskPlanRow) {
 	}
 	e.s.publishTaskPlan(ctx, p)
 }
+
+// feedNotice is the kind of a conversation feed notice (assistantwire.FeedNotice); noticeBody is its wire shape.
+const feedNotice = assistantwire.FeedNotice
+
+// noticeBody is a notice's body, the wire shape kept in assistantwire.
+type noticeBody = assistantwire.FeedNoticeBody
 
 // appendFeedAt appends an item at at and tells the clients. Most callers use time.Now(); a Today card or carried-over
 // task supplies its own time.
@@ -1310,7 +1317,7 @@ func (s *Service) resolveTaskRepo(ctx context.Context, t *PlanTask) {
 func repoOfStatus(st proto.WorktreeStatus) string { return planproposal.RepoOfStatus(st) }
 
 func (s *Service) trustedKinds(ctx context.Context) map[string]bool {
-	have, err := s.trustedKindsErr(ctx)
+	have, err := s.tasks.trust.Read(ctx)
 	if err != nil {
 		s.logf("tasks: trust: read: %v", err)
 		return map[string]bool{}
@@ -1318,16 +1325,12 @@ func (s *Service) trustedKinds(ctx context.Context) map[string]bool {
 	return have
 }
 
-func (s *Service) trustedKindsErr(ctx context.Context) (map[string]bool, error) {
-	return planproposal.TrustRead(ctx, s.store(), trustSetting)
-}
-
 func (s *Service) trustKinds(ctx context.Context, tasks []PlanTask) {
 	keys := make([]string, len(tasks))
 	for i, t := range tasks {
 		keys[i] = trustKey(t)
 	}
-	planproposal.TrustRemember(ctx, &s.tasks.trustMu, s.store(), trustSetting, keys, s.logf)
+	s.tasks.trust.Remember(ctx, keys)
 }
 
 // ---- HTTP ----
@@ -1628,14 +1631,11 @@ func (s *Service) taskRoutes() {
 			writeTypedNothing(w, http.StatusForbidden, "", errors.New("read-only role cannot send"))
 			return
 		}
+		if ownerFindingDropRequest(r) {
+			r = r.WithContext(withOwnerFindingDrop(r.Context()))
+		}
 		taskapp.RouteConversation(w, r, s.startEventWrite, s.routeVerificationFeedback, s.routeDecisionAnswer, s.routeToTask,
-			writeTypedNothing, func(err error, answer bool) {
-				keys := routeInDoubtKeys
-				if answer {
-					keys = answerInDoubtKeys
-				}
-				writeRouteError(w, err, keys)
-			})
+			writeTypedNothing, writeRouteError, routeInDoubtKeys, answerInDoubtKeys, acceptance.ErrRoundOver, s.writeAskStale)
 	})
 }
 
@@ -1667,7 +1667,7 @@ func (h workflowBudgetHost) TaskOf(ctx context.Context, m, sid string) (string, 
 	return t.ID, t.Origin, ok
 }
 func (h workflowBudgetHost) A2ALaunchParent(ctx context.Context, m, sid string) (string, string, string, bool) {
-	st, err := h.s.a2aStore()
+	st, err := h.s.a2aHop.A2AStore()
 	if err != nil {
 		return "", "", "", false
 	}

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"net/http"
 	"time"
 
@@ -75,7 +77,7 @@ func (s *Service) custodyReleaseStop(ctx context.Context, req custodyReleaseRequ
 		}
 	}
 	working, blocked := c.Status == proto.StatusWorking, c.Status == proto.StatusBlocked || c.PendingInteractions > 0
-	over := (c.Status == proto.StatusIdle || c.Status == proto.StatusDone) && backgroundRunning(c)
+	over := (c.Status == proto.StatusIdle || c.Status == proto.StatusDone) && todoruntime.BackgroundRunning(c)
 	if !working && !blocked && c.Status != proto.StatusUnknown {
 		return custodyReleaseResult{Over: over}, nil
 	}
@@ -176,9 +178,9 @@ func (s *Service) custodyReleaseClose(ctx context.Context, req custodyReleaseReq
 			s.sessionTodoProtection(am.ID, c).HasActiveOrUnknownTask() ||
 			idleclose.AnySessionID(c, func(sid string) bool { return s.sessionActivityReason(postCtx, am.ID, sid, time.Now()) != "" })
 		if !vetoed && req.A2ATaskID != "" {
-			if st, serr := s.a2aStore(); serr != nil || st == nil {
+			if st, serr := s.a2aHop.A2AStore(); serr != nil || st == nil {
 				return res, cmp.Or(serr, errors.New("a2a store unavailable"))
-			} else if t, terr := decodeA2A(st.A2AGet(postCtx, req.A2ATaskID)); terr != nil {
+			} else if t, terr := a2ahop.DecodeA2A(st.A2AGet(postCtx, req.A2ATaskID)); terr != nil {
 				if !idleclose.WatchVetoed(ctx.Err(), postCtx.Err()) {
 					return res, terr
 				}
@@ -281,7 +283,7 @@ func (s *Service) confirmNonChainClose(ctx context.Context, req custodyReleaseRe
 	ix := idleclose.NonChainCloseInteraction("ix_"+randomHex(6), req.CallerMachine, req.CallerSession,
 		firstNonEmpty(req.Tool, "agent_archive"), i18n.T(s.lang(ctx), summaryKey, i18n.Args{"agent": agentLabel(c), "machine": am.Name}),
 		req.Args, cwd, time.Now().UTC())
-	r, err := s.ask(ctx, ix)
+	r, err := s.Ask(ctx, ix)
 	if errors.Is(err, errUserSpoke) {
 		return "The user wrote in the conversation instead of confirming: nothing changed (not archived, not closed).", nil
 	}
@@ -301,7 +303,7 @@ func (s *Service) closeDoneA2ASubagents(ctx context.Context, refused taskCloseRe
 	if err := s.ensureTodosLoaded(ctx); err != nil || !s.todosLoaded() {
 		return
 	}
-	st, err := s.a2aStore()
+	st, err := s.a2aHop.A2AStore()
 	if err != nil || st == nil {
 		return
 	}
@@ -335,7 +337,7 @@ func (s *Service) closeDoneA2ASubagents(ctx context.Context, refused taskCloseRe
 			seen.clearPending(key)
 			continue
 		}
-		t, err := decodeA2A(st.A2AGet(ctx, cand.taskID))
+		t, err := a2ahop.DecodeA2A(st.A2AGet(ctx, cand.taskID))
 		if err != nil {
 			if seen[key].archivePending {
 				active[key] = true

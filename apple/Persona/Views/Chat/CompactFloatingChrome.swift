@@ -17,6 +17,14 @@ nonisolated enum CompactFloatingChromeMetrics {
     /// line readable below the top-left capsule while letting messages scroll edge-to-edge past it.
     static let topScrollRoom: CGFloat = Theme.Size.avatarXL
 
+    /// Clearance above the oldest message in compact floating mode:
+    /// - Ordinary compact iPhone (`hasVerticalRail == false`): full `topScrollRoom` (`48 pt`) to clear the top-left capsule;
+    /// - Folded iPhone Duo (`hasVerticalRail == true`): modest `Theme.Space.s` (`8 pt`) breathing room because the
+    ///   controls live in the vertical side rail instead of the top-left corner.
+    static func topScrollRoom(hasVerticalRail: Bool) -> CGFloat {
+        hasVerticalRail ? Theme.Space.s : topScrollRoom
+    }
+
     /// Clearance below the newest message when scrolled to the bottom of the transcript in collapsed floating mode,
     /// so the latest reply rests cleanly above the bottom-right floating capsule and home indicator.
     static func bottomScrollClearance(safeBottom: CGFloat) -> CGFloat {
@@ -35,6 +43,7 @@ nonisolated struct CompactFloatingChromeInputs: Equatable, Sendable {
     var isChatPane: Bool = true
     var isPickMode: Bool = false
     var isSideBars: Bool = false
+    var hasFoldedDuoRail: Bool = false
 
     var isFocused: Bool = false
     var hasDraft: Bool = false
@@ -54,7 +63,7 @@ nonisolated struct CompactFloatingChromeInputs: Equatable, Sendable {
             && !isHostedSheet
             && isChatPane
             && !isPickMode
-            && !isSideBars
+            && (!isSideBars || hasFoldedDuoRail)
     }
 
     var canCollapse: Bool { isEligible && !mustStayExpanded }
@@ -162,6 +171,38 @@ nonisolated struct CompactFloatingChromeState: Equatable, Sendable {
     /// Pure gating helper for whether the top-left compact floating capsule shows an offline connection icon button.
     @MainActor static func showsOfflineConnectionButton(connection: ConnectionStatus.Phase) -> Bool {
         connection != .online
+    }
+}
+
+/// Posture gate and vertical alignment geometry for migrating `CompactFloatingChrome` top controls from
+/// the top-left corner capsule into the vertical side rail, strictly scoped to iPhone Duo's folded cover screen.
+nonisolated enum CompactFloatingFoldedRailLayout {
+    /// Strict activation gate: requires `CompactFloatingChrome` enabled AND `DuoFoldedCodexDrawerLayout.isActive(...)`
+    /// (folded iPhone Duo cover screen only). Always `false` on ordinary compact iPhones, unfolded Duo (portrait or
+    /// landscape), iPad, macOS, visionOS, and default non-floating mode.
+    static func isActive(
+        preferenceEnabled: Bool,
+        isPhone: Bool,
+        isCompactWidth: Bool,
+        railEdge: HorizontalEdge?,
+        windowWidth: CGFloat? = nil
+    ) -> Bool {
+        guard preferenceEnabled else { return false }
+        return DuoFoldedCodexDrawerLayout.isActive(
+            isPhone: isPhone,
+            isCompactWidth: isCompactWidth,
+            railEdge: railEdge,
+            windowWidth: windowWidth
+        )
+    }
+
+    /// Local top padding inside a page container padded by `containerTopPad` so the closed-state
+    /// vertical rail aligns pixel-for-pixel with `DuoFoldedCodexRailOverlay` at
+    /// `TabSwitchLayout.systemBarTop(windowWidth:)`, staying clear of the Dynamic Island and clock/battery ring.
+    static func topOffset(windowWidth: CGFloat, containerTopPad: CGFloat) -> CGFloat {
+        let topMin = DuoFoldedCodexDrawerLayout.railTopClearance(windowWidth: windowWidth)
+        guard containerTopPad.isFinite, containerTopPad >= 0 else { return topMin }
+        return max(0, topMin - containerTopPad)
     }
 }
 
@@ -315,7 +356,103 @@ struct CompactFloatingFocus: ViewModifier {
     }
 }
 
-// MARK: - Top-Left Minimalist Floating Capsule
+// MARK: - Top-Left Minimalist Floating Capsule & Folded Duo Vertical Rail
+
+extension EnvironmentValues {
+    /// True inside `CompactFloatingFoldedRail` on folded iPhone Duo so shared compact-floating controls scale to
+    /// 48 pt vertical rail targets (`Theme.Shell.systemBarItem`) without duplicating button or menu declarations.
+    @Entry var compactFloatingVerticalRail = false
+}
+
+/// Hosts compact floating top controls in either:
+/// - `CompactFloatingFoldedRail` on the vertical side rail (strictly iPhone Duo folded cover screen), or
+/// - `CompactFloatingTopCapsule` in the top-leading corner (ordinary compact iPhone, unchanged).
+struct CompactFloatingTopChrome<Primary: View, Actions: View>: View {
+    @Environment(\.duoFoldedCodexEdge) private var duoFoldedCodexEdge
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    var leadingInset: CGFloat
+    var hasPrimary: Bool = true
+    @ViewBuilder var primary: () -> Primary
+    @ViewBuilder var actions: () -> Actions
+
+    var body: some View {
+        if let edge = duoFoldedCodexEdge,
+           CompactFloatingFoldedRailLayout.isActive(
+               preferenceEnabled: true,
+               isPhone: UIDevice.current.userInterfaceIdiom == .phone,
+               isCompactWidth: horizontalSizeClass == .compact,
+               railEdge: edge
+           ) {
+            CompactFloatingFoldedRail(edge: edge, hasPrimary: hasPrimary, primary: primary, actions: actions)
+        } else {
+            CompactFloatingTopCapsule {
+                if hasPrimary { primary() }
+                actions()
+            }
+            .padding(.leading, leadingInset)
+            .padding(.top, AssistantTopBar.topInset)
+        }
+    }
+}
+
+/// Vertical Liquid Glass control rail rendered on iPhone Duo's folded cover screen under `CompactFloatingChrome`.
+/// Aligned to `TabSwitchLayout.systemBarTop(windowWidth:)` and `TabSwitchLayout.sideColumn(inset:)` so the primary
+/// menu button (`≡` / Back) and secondary action group (`...`, offline status, Files) sit directly beneath the
+/// Dynamic Island + clock/battery ring and morph smoothly in place into `DuoFoldedCodexRailOverlay` via
+/// `ShellRailDrawerFade`.
+struct CompactFloatingFoldedRail<Primary: View, Actions: View>: View {
+    @Environment(\.duoFoldedCodexTopPad) private var containerTopPad
+    let edge: HorizontalEdge
+    var hasPrimary: Bool = true
+    @ViewBuilder var primary: () -> Primary
+    @ViewBuilder var actions: () -> Actions
+
+    var body: some View {
+        GeometryReader { inside in
+            GeometryReader { whole in
+                let inset = max(0, whole.size.width - inside.size.width)
+                let column = DuoFoldedCodexDrawerLayout.railColumnWidth(inset: inset)
+                let outerPad = DuoFoldedCodexDrawerLayout.railOuterPadding(inset: inset)
+                let topOffset = CompactFloatingFoldedRailLayout.topOffset(
+                    windowWidth: whole.size.width,
+                    containerTopPad: containerTopPad
+                )
+                VStack(spacing: Theme.Shell.systemBarBackGap) {
+                    if hasPrimary {
+                        railGroup { primary() }
+                    }
+                    railGroup { actions() }
+                }
+                .environment(\.compactFloatingVerticalRail, true)
+                .dynamicTypeSize(Theme.Shell.switchTypeSize)
+                .frame(width: column)
+                .padding(.top, topOffset)
+                .padding(.bottom, Theme.Shell.sideRailFoot)
+                .padding(edge == .trailing ? .trailing : .leading, outerPad)
+                .frame(
+                    maxWidth: .infinity,
+                    maxHeight: .infinity,
+                    alignment: edge == .trailing ? .topTrailing : .topLeading
+                )
+                .modifier(ShellRailDrawerFade())
+            }
+            .ignoresSafeArea(.container, edges: edge == .trailing ? .trailing : .leading)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("compact-floating-folded-rail")
+    }
+
+    private func railGroup<GroupContent: View>(@ViewBuilder _ content: () -> GroupContent) -> some View {
+        VStack(spacing: Theme.Shell.systemBarItemGap) {
+            content()
+        }
+        .scaledFrame(minWidth: Theme.Shell.systemBarItem, minHeight: Theme.Shell.systemBarItem)
+        .surface(interactive: true, in: .capsule)
+        .overlay(Capsule().strokeBorder(Theme.cardStroke, lineWidth: Theme.Size.hairline))
+        .compositingGroup()
+        .shadow(color: StyleSpec.current.softShadow, radius: Theme.Space.s, y: Theme.Space.xxs)
+    }
+}
 
 /// Compact top-left Liquid Glass capsule holding 2–4 circular icon controls.
 /// Sized strictly to its intrinsic width so trailing empty space never intercepts touches or scrolling.
@@ -331,41 +468,55 @@ struct CompactFloatingTopCapsule<Content: View>: View {
         .scaledFrame(minHeight: Theme.Size.tapTarget)
         .surface(interactive: false, in: .capsule)
         .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: Theme.Size.hairline))
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("compact-floating-top-capsule")
     }
 }
 
 /// Minimalist circular icon label for `CompactFloatingTopCapsule` (no heavy inner disc so top-left and bottom-right
-/// Liquid Glass capsules share one cohesive airy aesthetic).
+/// Liquid Glass capsules share one cohesive airy aesthetic). Scales to 48 pt inside `CompactFloatingFoldedRail`.
 struct CompactFloatingTopIconLabel: View {
+    @Environment(\.compactFloatingVerticalRail) private var verticalRail
     let symbol: String
     var tint: Color = .primary
     var font: Font = Theme.Font.secondaryMedium
 
     var body: some View {
-        ChromeCircleLabel(symbol: symbol, tint: tint, style: .bare, metrics: .compactFloating(font: font))
+        ChromeCircleLabel(symbol: symbol, tint: tint, style: .bare, metrics: verticalRail ? .compactFloatingRail() : .compactFloating(font: font))
     }
 }
 
 /// Minimalist two-stroke `HistoryMark` label for `CompactFloatingTopCapsule`, centered in the same
 /// `Theme.Size.wellM` bare circular well as `CompactFloatingTopIconLabel` (inside the 44 pt capsule) with
 /// vertical tap-target outset so its hit area stays >= 44 pt without overlapping sibling buttons or inflating
-/// the capsule height.
+/// the capsule height. Expands to 48 pt inside `CompactFloatingFoldedRail`.
 struct CompactFloatingHistoryMarkLabel: View {
+    @Environment(\.compactFloatingVerticalRail) private var verticalRail
+
     var body: some View {
-        HistoryMark()
-            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-            .scaledFrame(width: Theme.Size.wellM, height: Theme.Size.wellM)
-            .contentShape(.circle)
-            .tapTargetOutset(.vertical)
+        if verticalRail {
+            HistoryMark()
+                .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                .scaledFrame(width: Theme.Shell.systemBarItem, height: Theme.Shell.systemBarItem)
+                .contentShape(.circle)
+        } else {
+            HistoryMark()
+                .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                .scaledFrame(width: Theme.Size.wellM, height: Theme.Size.wellM)
+                .contentShape(.circle)
+                .tapTargetOutset(.vertical)
+        }
     }
 }
 
 /// Compact red attention dot tucked neatly inside the top-left sidebar button when Agents or Inbox need the user;
 /// delegates to `SidebarWaitingBadge(style: .dot)`.
 struct CompactFloatingWaitingDot: View {
+    @Environment(\.compactFloatingVerticalRail) private var verticalRail
+
     var body: some View {
         SidebarWaitingBadge.dot()
+            .padding(verticalRail ? Theme.Space.xs : Theme.Space.flush)
     }
 }
 
@@ -398,8 +549,9 @@ struct CompactFloatingOfflineStatus: View {
     }
 }
 
-/// Soft-tinted circular workspace shortcut button (e.g. Files on Agent chats) for the top-left capsule.
+/// Soft-tinted circular workspace shortcut button (e.g. Files on Agent chats) for the top-left capsule or folded rail.
 struct CompactFloatingTintedCircleButton: View {
+    @Environment(\.compactFloatingVerticalRail) private var verticalRail
     let symbol: String
     let label: String
     var id: String
@@ -411,7 +563,13 @@ struct CompactFloatingTintedCircleButton: View {
             Haptics.tap()
             action()
         } label: {
-            ChromeCircleLabel(symbol: symbol, tint: tint, style: .tinted, metrics: .compactFloatingTinted)
+            if verticalRail {
+                ChromeCircleLabel(symbol: symbol, tint: tint, style: .tinted, metrics: .compactFloatingTinted)
+                    .scaledFrame(width: Theme.Shell.systemBarItem, height: Theme.Shell.systemBarItem)
+                    .contentShape(.circle)
+            } else {
+                ChromeCircleLabel(symbol: symbol, tint: tint, style: .tinted, metrics: .compactFloatingTinted)
+            }
         }
         .chromeCircleControl(label: label, id: id)
     }

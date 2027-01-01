@@ -408,9 +408,15 @@ data class BackgroundTask(
     val status: String? = null,
     @WireTime @SerialName("ended_at") val endedAt: String? = null,
     @SerialName("exit_code") val exitCode: Int? = null,
+    /** A service it keeps running (a dev server, a watcher): it holds no queued message back and no summary row counts it. */
+    val daemon: Boolean = false,
 ) {
     /** A Workflow run: shown from [Session.workflows] where the hub sends them, never counted twice. */
     val isWorkflow: Boolean get() = kind == "workflow"
+    /** A subagent it delegated (the Agent tool), reported by an older runtime as a background entry. */
+    val isAgent: Boolean get() = kind == "agent"
+    /** Holds queued messages back and counts in a summary row's background counts (the hub's `BlockingBackground`). */
+    val isBlocking: Boolean get() = !daemon
 }
 
 /**
@@ -770,6 +776,8 @@ data class Session(
     @SerialName("assistant") val assistant: Boolean = false,
     /** The hub says the session matches an Agent directory hide rule. Older hubs leave this out. */
     @SerialName("hidden_by_directory") val hiddenByDirectory: Boolean = false,
+    /** The user hid this one Agent by hand, without archiving it. Older hubs leave this out. */
+    @SerialName("session_hidden") val sessionHidden: Boolean = false,
     /** Conversation-dispatched Agent hidden from the Agents list while remaining under its owning conversation (#40686). */
     @SerialName("hidden_in_agents") val hiddenInAgents: Boolean = false,
     /** A conversation put away in the archive (kept, not listed in active history). */
@@ -1093,7 +1101,12 @@ data class Session(
         }
     }
     val folderName: String get() = compactFolderName(cwd)
-    val displayTitle: String get() = if (title.isEmpty() || title == "Claude Code") folderName.ifEmpty { sessionId.take(8) } else title
+    val displayTitle: String get() = when {
+        // A bot's chat nobody has named: this app's own words, since its folder is the bot's.
+        title.isEmpty() && bot?.untitled == true -> CoreText.of(if (isLive) Key.BotChatNew else Key.BotChatEarlier).shown
+        title.isEmpty() || title == "Claude Code" -> folderName.ifEmpty { sessionId.take(8) }
+        else -> title
+    }
     /** Descriptor-first driver resolution: supplied [driver] wins, else built-in fallback by [sourceKind]/[agent]. */
     val resolvedDriver: DriverDescriptorWire?
         get() = resolveDriver(driver, agent, sourceKind, defaultToClaudeWhenAbsent = true)
@@ -1761,8 +1774,13 @@ data class SenderOption(
     val isBotIdentity: Boolean get() = identity == "bot"
 }
 
-/** Quoted reply shown with an outward message preview (`message_preview.reply_preview`). Every field is optional. */
-@Serializable
+/**
+ * Quoted reply shown with an outward message preview (`message_preview.reply_preview`). Every field is optional.
+ * The hub sends `reply_preview` as a plain string (`proto.ApprovalMessagePreview.ReplyPreview`), while older
+ * payloads and fixtures carry the object shape `{sender, text}`; [MessagePreviewReplySerializer] decodes both.
+ */
+@KeepGeneratedSerializer
+@Serializable(with = MessagePreviewReplySerializer::class)
 data class MessagePreviewReply(
     val sender: String? = null,
     val text: String? = null,
@@ -1960,6 +1978,14 @@ data class Interaction(
      * and never sent on the wire. Keeps a degraded channel-only outward card fail-closed without a preview payload.
      */
     @kotlinx.serialization.Transient val degradedPreviewChannel: String? = null,
+    /** The bot whose chat asks, as `Session.bot`; on the card since its session may be outside the listed page. */
+    @SerialName("bot") val bot: SessionBot? = null,
+    /**
+     * Client-only marker remembering that [degradeOutboundPreview] dropped a canonical preview from an outward card
+     * (U1-V3); never serialized and never sent on the wire. Keeps a degraded outward card fail-closed (`Absent` and
+     * blocked) even when its only outward signal was `message_preview`.
+     */
+    @kotlinx.serialization.Transient val degradedOutboundPreview: Boolean = false,
 ) {
     /** True when this card is an independent review card (`persona_session_review`). */
     val isSessionReview: Boolean get() = kind == "question" && toolName == SESSION_REVIEW_TOOL
@@ -2005,9 +2031,10 @@ data class Interaction(
      * The agent's name on a card not from Claude Code ("Codex", "a compatible CLI", "DSH", a Paseo provider's "Grok");
      * null for Claude's, and for one that names only Paseo, its engine (a node before #8142 labels every card of Paseo's
      * other providers so): that card reads as one whose agent can't be named (#8143). [fromOtherAgent] says whose card it is.
+     * A bot asks by its own name, whichever agent it runs.
      */
     val agentDisplayName: String?
-        get() = when (agent) {
+        get() = bot?.name?.trim()?.takeIf(String::isNotEmpty) ?: when (agent) {
             "codex" -> "Codex"
             "traex", "traecli", "trae-cli" -> TraeCliDisplayName
             null, "", "claude" -> null
@@ -2219,6 +2246,10 @@ data class SessionBot(
     val id: String = "",
     val name: String = "",
     val home: Boolean = false,
+    /** Nobody has named the chat: its title is only the word its app shows for one, which is dropped when it is read. */
+    val untitled: Boolean = false,
+    /** The user blocked the bot's folder on its computer: the bot is handled in Orca only ([OrcaOnly]). Absent says nothing. */
+    val blocked: Boolean = false,
 )
 object SessionBotSerializer : WireSerializer<SessionBot>(SessionBot.generatedSerializer())
 object SessionSerializer : WireSerializer<Session>(Session.generatedSerializer()) {
@@ -2229,9 +2260,14 @@ object SessionSerializer : WireSerializer<Session>(Session.generatedSerializer()
         if (raw != null) {
             val id = raw.id.trim()
             val name = raw.name.trim()
-            val normalized = if (id.isEmpty() && name.isEmpty()) null else SessionBot(id = id, name = name, home = raw.home)
+            val normalized = if (id.isEmpty() && name.isEmpty() && !raw.blocked) null
+                else raw.copy(id = id, name = name, untitled = raw.untitled && !raw.home)
             if (normalized != raw) result = result.copy(bot = normalized)
         }
+        // "Home" or "Grok Chat" there is no name (#50238): dropped here, no list, search or rename takes it for one. Only the
+        // hub knows; a chat somebody gave that very name keeps it.
+        if (result.bot?.untitled == true) result = result.copy(title = "")
+        if (result.bot?.blocked == true) result = result.inOrcaOnly()
         val pending = result.pendingModel
         if (pending != null) {
             val model = pending.model.trim()
@@ -2257,6 +2293,59 @@ object QuestionSerializer : WireSerializer<Question>(Question.generatedSerialize
 object DialogOptionSerializer : WireSerializer<DialogOption>(DialogOption.generatedSerializer())
 object ScreenDialogSerializer : WireSerializer<ScreenDialog>(ScreenDialog.generatedSerializer())
 object DelegateSerializer : WireSerializer<Delegate>(Delegate.generatedSerializer())
-object InteractionSerializer : WireSerializer<Interaction>(Interaction.generatedSerializer())
+object InteractionSerializer : WireSerializer<Interaction>(Interaction.generatedSerializer()) {
+    /**
+     * As for the session itself: the title of a bot's chat that nobody has named is no name. Nor is the general word a card has
+     * when the hub gives it no title: a bot's card then has none, and says whose it is.
+     */
+    override fun deserialize(decoder: kotlinx.serialization.encoding.Decoder): Interaction = super.deserialize(decoder).let {
+        if (it.isInOrcaOnly) it.inOrcaOnly()
+        else if (it.bot != null && (it.bot.untitled && !it.bot.home || isGenericTitle(it.sessionTitle))) it.copy(sessionTitle = null) else it
+    }
+}
+/** What the hub calls a session it gives no title for (its `fleetinventory.GenericTitle`). */
+private val genericTitles = setOf("", ".", "persona", "claude code", "assistant")
+fun isGenericTitle(title: String?): Boolean = title == null || title.trim().lowercase(java.util.Locale.ROOT) in genericTitles
 object InteractionFieldSerializer : WireSerializer<InteractionField>(InteractionField.generatedSerializer())
 object SenderOptionSerializer : WireSerializer<SenderOption>(SenderOption.generatedSerializer())
+
+/**
+ * Decodes `message_preview.reply_preview` from both wire shapes: the hub's plain string
+ * (`proto.ApprovalMessagePreview.ReplyPreview`) becomes [MessagePreviewReply.text], and the legacy object shape
+ * `{sender, text}` keeps both fields. Blank strings, missing fields and unexpected shapes degrade to empty fields so
+ * a malformed quote never discards its sibling preview fields. Encodes as the object shape.
+ */
+@OptIn(kotlinx.serialization.InternalSerializationApi::class)
+object MessagePreviewReplySerializer : kotlinx.serialization.KSerializer<MessagePreviewReply> {
+    private val generated = MessagePreviewReply.generatedSerializer()
+
+    // CONTEXTUAL lets WireSerializer's field cleaner pass a JSON string or object through unchanged; this serializer
+    // accepts both shapes. A CLASS descriptor would make the cleaner drop a string reply_preview as malformed.
+    override val descriptor: kotlinx.serialization.descriptors.SerialDescriptor =
+        kotlinx.serialization.descriptors.buildSerialDescriptor(
+            "persona.core.contracts.MessagePreviewReply",
+            kotlinx.serialization.descriptors.SerialKind.CONTEXTUAL,
+        )
+
+    override fun deserialize(decoder: kotlinx.serialization.encoding.Decoder): MessagePreviewReply {
+        val input = decoder as? kotlinx.serialization.json.JsonDecoder
+            ?: throw kotlinx.serialization.SerializationException("MessagePreviewReply requires JSON")
+        return when (val element = input.decodeJsonElement()) {
+            is JsonPrimitive -> if (element.isString) {
+                MessagePreviewReply(text = element.content.takeIf(String::isNotBlank))
+            } else {
+                MessagePreviewReply()
+            }
+            is JsonObject -> MessagePreviewReply(
+                sender = (element["sender"] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content
+                    ?.takeIf(String::isNotBlank),
+                text = (element["text"] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content
+                    ?.takeIf(String::isNotBlank),
+            )
+            else -> MessagePreviewReply()
+        }
+    }
+
+    override fun serialize(encoder: kotlinx.serialization.encoding.Encoder, value: MessagePreviewReply) =
+        encoder.encodeSerializableValue(generated, value)
+}

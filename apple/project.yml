@@ -70,6 +70,15 @@ packages:
   # Refresh scheduling for the iOS and Vision hosts and the hosted tests, not the watch or extensions (#49263).
   PersonaAppCore:
     path: Packages/PersonaAppCore
+  # Only the iOS and Vision hosts render extension fields and charts (#49264, #50042).
+  PersonaSettings:
+    path: Packages/PersonaSettings
+  # Only the iOS and Vision apps compile the chat composer host (#49348).
+  PersonaChat:
+    path: Packages/PersonaChat
+  # First-message completion decisions for the iOS and Vision apps and the iOS integration tests (#49349).
+  PersonaAssistant:
+    path: Packages/PersonaAssistant
   # The shared Rust core: the iOS app and its tests only. No Shared/ source imports it, so watch, widgets, Vision and
   # Persona Link never link the XCFramework.
   PersonaCore:
@@ -160,6 +169,9 @@ targets:
         product: PersonaExtensionWire
       - package: PersonaClientInfo
       - package: PersonaAppCore
+      - package: PersonaSettings
+      - package: PersonaChat
+      - package: PersonaAssistant
       # The watch app and the share extension are in watch-and-share.yml, which a development build can leave out.
       - target: PersonaWidgets
       - target: PersonaNotify
@@ -222,9 +234,9 @@ targets:
         # The commit stamp below reads the repository's .git, which the script sandbox does not let it see.
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         # Without the sandbox, Xcode also turns this off by default, and every target that imports Persona (PersonaTests)
-        # waits for the whole app to compile, link and run these scripts before compiling a single file. The two scripts
-        # below only edit the built Info.plist after linking and make nothing another target compiles against, so the
-        # dependents may start as soon as Persona's module exists (#34374).
+        # waits for the whole app to compile, link and run these scripts before compiling a single file. The scripts
+        # below only copy a runtime bundle resource or edit the built Info.plist after linking and make nothing another
+        # target compiles against, so the dependents may start as soon as Persona's module exists (#34374).
         EAGER_COMPILATION_ALLOW_SCRIPTS: YES
         # The in-app tunnel core, device builds only and only when config.json app.tunnel_core names one
         # (scripts/persona_config.py, docs/operations/network.md「Connecting to hub through an in-app tunnel」); empty otherwise.
@@ -236,6 +248,13 @@ targets:
     # has no stamp (About shows Unknown) and an unchanged one redoes nothing; one that must name its commit (the README's
     # captures, scripts/assets/make_readme_assets.py) passes the build setting PERSONA_STAMP_COMMIT=YES.
     postBuildScripts:
+      - name: Extract shared Mermaid bundle
+        basedOnDependencyAnalysis: true
+        inputFiles: ["$(SRCROOT)/../spec/render/mermaid.min.js.gz"]
+        outputFiles: ["$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/mermaid.min.js"]
+        script: |
+          set -eu
+          /usr/bin/python3 -I "$SRCROOT/../scripts/assets/extract_mermaid.py" --source "$SCRIPT_INPUT_FILE_0" --output "$SCRIPT_OUTPUT_FILE_0"
       - name: Stamp the commit
         basedOnDependencyAnalysis: false
         # Its input, so it runs after the Info.plist is written (ran before it once, and the stamp was lost).
@@ -360,6 +379,9 @@ targets:
         product: PersonaExtensionWire
       - package: PersonaClientInfo
       - package: PersonaAppCore
+      - package: PersonaSettings
+      - package: PersonaChat
+      - package: PersonaAssistant
       - target: PersonaVisionShare
       - target: PersonaVisionNotify
       - target: PersonaVisionWidgets
@@ -390,6 +412,13 @@ targets:
         ENABLE_USER_SCRIPT_SANDBOXING: NO
     # Release only, as the iPhone app's.
     postBuildScripts:
+      - name: Extract shared Mermaid bundle
+        basedOnDependencyAnalysis: true
+        inputFiles: ["$(SRCROOT)/../spec/render/mermaid.min.js.gz"]
+        outputFiles: ["$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/mermaid.min.js"]
+        script: |
+          set -eu
+          /usr/bin/python3 -I "$SRCROOT/../scripts/assets/extract_mermaid.py" --source "$SCRIPT_INPUT_FILE_0" --output "$SCRIPT_OUTPUT_FILE_0"
       - name: Stamp the commit
         basedOnDependencyAnalysis: false
         inputFiles: ["$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)"]
@@ -802,15 +831,13 @@ targets:
       # Includes DirectionClearTests.swift. XcodeGen adds Swift sources recursively.
       - path: PersonaTests
         excludes: ["*.json", "*.py"] # Static checks and TokenBaseline.json are read from the source tree, not the bundle
-      # The same shared source as #9694's Android consumer, compiled only into this iOS test bundle (#11069).
-      # Persona's production target, route and handwritten About row do not include it.
-      - path: ../android/refract/about/AboutVersionRow.swift
     dependencies:
       - package: PersonaWire
       - package: PersonaWire
         product: PersonaExtensionWire
       - package: PersonaClientInfo
       - package: PersonaAppCore
+      - package: PersonaAssistant
       - package: PersonaModuleAPI
       - package: PersonaNavigationSchedules
       - package: PersonaIntegrations
@@ -848,37 +875,6 @@ targets:
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Persona.app/Persona"
         BUNDLE_LOADER: "$(TEST_HOST)"
-  # A separate test-only SwiftUI process for the shared About row's real accessibility tree (#11150).
-  # Neither target is embedded in or linked to Persona; its host has no Hub, route or production dependency.
-  AboutVersionAccessibilityHost:
-    type: application
-    platform: iOS
-    sources:
-      - path: AboutVersionAccessibilityHost
-      - path: PersonaTests/AboutVersionRefractSupport.swift
-      - path: ../android/refract/about/AboutVersionRow.swift
-      - path: Shared/Localization/Localizable.xcstrings
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: $(PERSONA_BUNDLE_ID).about-accessibility-host
-        PRODUCT_NAME: AboutVersionAccessibilityHost
-        TARGETED_DEVICE_FAMILY: "1,2"
-        GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
-  AboutVersionAccessibilityUITests:
-    type: bundle.ui-testing
-    platform: iOS
-    sources:
-      - path: AboutVersionAccessibilityUITests
-    dependencies:
-      - target: AboutVersionAccessibilityHost
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: $(PERSONA_BUNDLE_ID).about-accessibility-uitests
-        SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
-        GENERATE_INFOPLIST_FILE: YES
-        TEST_TARGET_NAME: AboutVersionAccessibilityHost
   # UI tests drive the real app in the simulator against the configured hub (scripts/app/ui-test.sh); not in the
   # default test run, which must work offline.
   PersonaVisionUITests:
@@ -933,31 +929,6 @@ schemes:
       targets: [PersonaTests]
       language: zh-Hans
       region: CN
-  # Only the app and unit-test bundle: visual evidence never builds PersonaUITests.
-  AboutVersionVisualTests:
-    build:
-      targets:
-        Persona: all
-        PersonaTests: [test]
-    run:
-      config: Debug
-    test:
-      targets: [PersonaTests]
-      language: en
-      region: US
-      environmentVariables:
-        PERSONA_SHOTS: /tmp/persona-agent-11150-scheme-shots
-  AboutVersionAccessibilityHost:
-    build:
-      targets:
-        AboutVersionAccessibilityHost: all
-        AboutVersionAccessibilityUITests: [test]
-    run:
-      config: Debug
-    test:
-      targets: [AboutVersionAccessibilityUITests]
-      language: en
-      region: US
   PersonaWatch:
     build:
       targets:

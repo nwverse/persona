@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"net/http"
@@ -20,8 +21,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-
-	"github.com/nwverse/persona/server/internal/assistant/donealert"
+	"github.com/nwverse/persona/server/internal/assistant/donealert/donealerttest"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
@@ -523,7 +523,7 @@ func TestJustMeMarkHoldsThroughBackgroundWork(t *testing.T) {
 	const key = "mac/s1"
 	check := func() { // the delayed check of the latest end
 		t.Helper()
-		gen, ok := donealert.TurnGen(&ft.s.fleet.done, key)
+		gen, ok := donealerttest.HandoverGen(t, &ft.s.fleet.done, key)
 		if !ok {
 			t.Fatal("no turn tracked")
 		}
@@ -924,7 +924,11 @@ func TestMeetingRoomTools(t *testing.T) {
 		t.Fatal("recordingsAt must include the recording for owner scope and drop the private recording under room scope")
 	}
 	// R2-B4 & Q3: calendar reads return busy/free times only (iPhone payload); autonomy grants main-sess but refuses the room.
-	setSettings(t, r.s, func(v *Settings) { v.OrchestrationPolicy = "autonomous"; v.MachineID = "server"; v.Main = "main-sess" })
+	setSettings(t, r.s, func(v *Settings) {
+		v.Permissions = savedtest.Autonomous(v.Permissions)
+		v.MachineID = "server"
+		v.Main = "main-sess"
+	})
 	if _, ok := r.s.tryAutonomousPhoneWrite(ctx, "server", "main-sess", "phone_calendar_create_event", json.RawMessage(`{"calendar":"Work","title":"Sync"}`)); !ok {
 		t.Fatal("tryAutonomousPhoneWrite baseline must grant autonomy to main-sess")
 	}
@@ -979,7 +983,7 @@ func TestMeetingRoomRunsOnTheCLI(t *testing.T) {
 // leave its voice button out. Another row the book has an origin for stays an Agent's row and says it too (#21779).
 func TestMeetingRoomRowSaysItsOrigin(t *testing.T) {
 	ft := newFleetTest(t)
-	machine, _ := ft.s.fleetMachine("mac")
+	machine, _ := ft.s.fleetMachineByID("mac", false)
 	sid := meetingSessionID(meetingRec, partRoom)
 	room := proto.Session{SessionID: sid, Agent: "claude", Status: proto.StatusIdle, Title: "The meeting is starting.",
 		Cwd: path.Join(path.Dir(machine.AssistantCwd()), "guest-meeting", meetingRec)}

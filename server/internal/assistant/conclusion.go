@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -254,7 +255,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptan
 		waits := s.directionDecisionWaits(ctx, a.WhyOwner)
 		if d := askDeadlineText(&a, l, loc, time.Now(), t.Agents, waits); d != "" && a.AgentReply == nil {
 			deadlineLine = d
-		} else if a.NeverTaken(waits, optionFollowUpMessage(&a, 0) != nil) {
+		} else if a.NeverTaken(waits, a.FollowUp(0) != nil) {
 			deadlineLine = i18n.T(l, "assistant-reports.decision_never_default")
 		}
 	}
@@ -303,7 +304,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptan
 	var followUpNotice string
 	detailsTitle := i18n.T(l, "assistant-reports.decision_details_title")
 	hasFollowUpSection := false
-	if hasOptionFollowUps(&a) {
+	if a.HasFollowUps() {
 		targetDisplayCache := map[string]string{}
 		targetDisplay := func(m *assistantwire.CompositeBotMessage) string {
 			if m == nil {
@@ -317,12 +318,12 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptan
 			targetDisplayCache[m.Target] = disp
 			return disp
 		}
-		if sec := formatCompositeFollowUpsSection(l, &a, targetDisplay, true); sec != "" {
+		if sec := a.FollowUpsSection(l, targetDisplay, true); sec != "" {
 			detailSections = append(detailSections, sec)
 			hasFollowUpSection = true
 		}
 		if a.AcceptedAt.IsZero() {
-			followUpNotice = formatCompositeFollowUpCardNotice(l, &a, targetDisplay)
+			followUpNotice = a.FollowUpNotice(l, targetDisplay)
 		}
 	}
 	switch {
@@ -360,27 +361,22 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptan
 		detailSections = append(detailSections,
 			i18n.T(l, "assistant-reports.decision_detail_context_heading")+"\n"+botcard.EscapeMarkdown(bg))
 	}
-	if u := validWebURL(a.Link); u != "" {
+	todoBtn, todoURL := s.todoPageButton(ctx, t.ID)
+	var actions []botcard.Button
+	var inAppNote string
+	var usedAppURL bool
+	if a.AcceptedAt.IsZero() {
+		actions, inAppNote, usedAppURL = decisionformat.CardActionsWithAppLink(l, t.ID, a.Recommend, a.Options, ownerResponses, todoURL)
+	}
+	if u := validWebURL(a.Link); u != "" && (!usedAppURL || !outboundtext.SameWebURL(u, todoURL)) {
 		detailSections = append(detailSections,
 			i18n.T(l, "assistant-reports.verdict_link", i18n.Args{"link": "[" + botcard.EscapeMarkdown(clip(u, 80)) + "](" + u + ")"}))
 	}
 	appendLinksTo := func(dst *botcard.Card) {
-		todoBtn, todoURL := s.todoPageButton(ctx, t.ID)
-		dst.AppendToLinks(todoBtn)
-		for _, link := range cardreport.NormalizeWithLegacy(a.Link, a.Links) {
-			if !outboundtext.SameWebURL(link.URL, todoURL) {
-				label := link.Label
-				if len(a.Links) == 0 {
-					label = i18n.T(l, "assistant-reports.accept_open")
-				}
-				dst.AppendToLinks(safeLinkButton(label, link.URL))
-			}
-		}
+		cardreport.AppendDecisionLinks(dst, todoBtn, todoURL, usedAppURL, a.Link, a.Links, i18n.T(l, "assistant-reports.accept_open"), outboundtext.SameWebURL, safeLinkButton)
 	}
-
 	if !a.AcceptedAt.IsZero() {
-		noteText := decisionformat.ResolvedNote(l, acceptedNote(l, &a), a.AcceptedAt.In(loc), !a.WithdrawnAt.IsZero(), a.ByDefault,
-			a.Superseded || a.BySupervisor, a.AgentReply != nil && a.AgentReply.Handled)
+		noteText := decisionformat.ResolvedNote(l, acceptedNote(l, &a), a.AcceptedAt.In(loc), !a.WithdrawnAt.IsZero(), a.ByDefault, a.Superseded || a.BySupervisor, a.AgentReply != nil && a.AgentReply.Handled)
 		appendTail := func(dst *botcard.Card) {
 			dst.Note(noteText)
 			appendLinksTo(dst)
@@ -389,22 +385,15 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptan
 		appendTail(c)
 		return c
 	}
-
-	hint := "assistant-reports.verdict_decide_hint_none"
-	if a.Recommend != "" {
-		hint = "assistant-reports.verdict_decide_hint"
-	}
-	c.Buttons(decisionformat.CardActions(l, t.ID, a.Recommend, a.Options, ownerResponses)...)
-	c.Note(a.Story.Text(l))
-	if followUpNotice != "" {
-		c.Note(followUpNotice)
-	}
-	if deadlineLine != "" && !deadlineShownInMeta {
+	c.Buttons(actions...).Note(inAppNote).Note(a.Story.Text(l)).Note(followUpNotice)
+	if !deadlineShownInMeta {
 		c.Note(deadlineLine)
 	}
-	hintText := i18n.T(l, hint)
+	hintKey := decisionformat.DecisionHintKey(a.Recommend, a.Options)
 	appendTail := func(dst *botcard.Card) {
-		dst.Note(hintText)
+		if hintKey != "" {
+			dst.Note(i18n.T(l, hintKey))
+		}
 		appendLinksTo(dst)
 	}
 	appendBoundedDecisionPanel(c, l, detailsTitle, visual, detailSections, appendTail)
@@ -558,6 +547,7 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 		// Include the to-do's own attachments before the ask is saved: risk=open and batch
 		// exclusion apply even while the decision is held for a briefing or the bot is off.
 		s.prepareDecisionTodoImages(t, &a)
+		a.Depth = in.Decision.Depth
 		a.CostOfWaiting, a.CostOfWaitingFull = in.Decision.CostOfWaiting, in.Decision.CostOfWaitingFull
 		a.From, a.Stands = s.decisionBackground(ctx, t) // the hub's, not the model's: where it came from, where it stands
 		a.ForBriefing, a.Check = in.ForBriefing, in.Check
@@ -759,7 +749,7 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptanc
 // (superviseJudged), whether it finished or not, and the supervision messages are about it again.
 func (s *Service) userDecided(ctx context.Context, id string, askedAt time.Time) error {
 	_, _, err := s.updateSupervisionGuarded(ctx, id, nil, func(v *Supervision) bool {
-		if v.State != reviewNeedsUser {
+		if v.State != todobook.ReviewNeedsUser {
 			return false
 		}
 		if n := len(v.Reviews); n > 0 && v.Reviews[n-1].DecisionKey != "" {
@@ -767,7 +757,7 @@ func (s *Service) userDecided(ctx context.Context, id string, askedAt time.Time)
 		}
 		v.State = ""
 		if v.Round > 0 {
-			v.State = reviewRework
+			v.State = todobook.ReviewRework
 		}
 		return true
 	}, db.TodoSupervisionGuard{AnswerAskID: projection.DecisionAskID(askedAt)})

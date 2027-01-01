@@ -7,6 +7,8 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexcache"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
@@ -23,10 +25,13 @@ type CodexConn struct {
 	nextID                               int64
 	writeMessage                         func([]byte) error
 	ended                                <-chan struct{}
-	onMessage                            func(agentexec.CodexMessage)
+	onMessage                            func(agentexec.CodexMessage) // nil for a process of the node's: its Connection hears
 	// nameGates tells the gate proxy the thread's id once there is one: the process's addresses were opened before it
 	// (assistantLarkEnvNamed). nil when the id was known at the start.
-	nameGates func(id string)
+	nameGates     func(id string)
+	queueRecovery QueueRecovery
+	ledger        codexLedger
+	queueCache    codexcache.WireCache[*CodexConn]
 
 	mu                  sync.Mutex
 	policy              nodekit.CodexPolicy
@@ -36,7 +41,7 @@ type CodexConn struct {
 	asks                map[string]context.CancelFunc // server request id → the phone question waiting for it
 	turnID              string                        // the turn running, "" when idle
 	endedTurnID         string                        // the turn that already completed; its late started is not a new turn
-	sendNowDoubt        *codexSendNowDoubt            // a steer succeeded but queue removal is unconfirmed
+	sendNowDoubt        *codexSendNowDoubt            // a steer or its subsequent queue removal is unconfirmed
 	checklist           codexdaemon.Checklist
 	boundaryHookHash    string
 	boundaryApprovals   map[string]codexBoundaryApproval
@@ -61,7 +66,7 @@ type codexReply struct {
 }
 
 // NewCodexConn is p's connection to its app-server. nameGates is nil when p's id was known at the start.
-func NewCodexConn(p *Process, l agentexec.CodexLink, nameGates func(id string), writeFrame func(frame []byte) error, onMessage func(*CodexConn, agentexec.CodexMessage)) *CodexConn {
+func NewCodexConn(p *Process, l agentexec.CodexLink, nameGates func(id string)) *CodexConn {
 	c := &CodexConn{p: p, key: l.Key, visitorID: string(l.VisitorID), memDir: l.MemDir, pending: map[int64]chan codexReply{}, asks: map[string]context.CancelFunc{},
 		files: ownFiles(l.Files), resumeHome: l.ResumeHome, resumeThread: l.ResumeThread, resumePath: l.ResumePath, nameGates: nameGates,
 		nextID: l.NextID, threadID: l.Thread, turnID: l.Turn, endedTurnID: l.EndedTurn,
@@ -70,13 +75,21 @@ func NewCodexConn(p *Process, l agentexec.CodexLink, nameGates func(id string), 
 		c.files = map[string][]string{}
 	}
 	if l.SendNowSubmission != "" {
-		c.sendNowDoubt = &codexSendNowDoubt{submissionID: l.SendNowSubmission, clientMsgID: l.SendNowMessage}
+		c.sendNowDoubt = &codexSendNowDoubt{steerUnknown: l.SendNowUnknown, submissionID: l.SendNowSubmission, clientMsgID: l.SendNowMessage}
 	}
-	if writeFrame != nil {
-		c.writeMessage = writeFrame
+	c.writeMessage = func(b []byte) error {
+		if c.ledger.Stale(b) {
+			return nil
+		}
+		if err := p.Write(b); err != nil {
+			return err
+		}
+		c.ledger.Wrote(b)
+		return nil
 	}
-	if onMessage != nil {
-		c.onMessage = func(m agentexec.CodexMessage) { onMessage(c, m) }
+	if l.Thread != "" {
+		// A runner handoff carries the thread, but no queue snapshot.
+		c.queueCache.BeginThread(p.ID(), true)
 	}
 	p.connect(c)
 	return c
@@ -91,10 +104,10 @@ func ownFiles(files map[string][]string) map[string][]string {
 	return files
 }
 
-// codexSendNowDoubt records the submission a successful turn/steer targeted
-// while its queue deletion was not confirmed. A retry must never steer it
-// again: it only re-checks the queue and finishes the safe removal (#44285).
+// Only an acknowledged steer permits retrying queue removal (#44285).
+// A lost steer response permits neither another steer nor a delete.
 type codexSendNowDoubt struct {
+	steerUnknown bool
 	submissionID string
 	clientMsgID  string
 }
@@ -167,7 +180,7 @@ func (c *CodexConn) Stands() (link agentexec.CodexLink, pending []int64) {
 	link.Thread, link.Turn, link.EndedTurn, link.NextID = c.threadID, c.turnID, c.endedTurnID, c.nextID
 	link.Files, link.SpeedModel, link.ServiceTier, link.RefuseAsks = ownFiles(c.files), c.speedModel, c.serviceTier, c.refuseAsks
 	if c.sendNowDoubt != nil {
-		link.SendNowSubmission, link.SendNowMessage = c.sendNowDoubt.submissionID, c.sendNowDoubt.clientMsgID
+		link.SendNowSubmission, link.SendNowMessage, link.SendNowUnknown = c.sendNowDoubt.submissionID, c.sendNowDoubt.clientMsgID, c.sendNowDoubt.steerUnknown
 	}
 	return link, slices.Sorted(maps.Keys(c.pending))
 }
@@ -182,6 +195,7 @@ func (c *CodexConn) Lost() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.closed = true
+	c.queueCache.Retire()
 }
 
 // Exited is lost for a process of the node's: nobody waits for an answer of the phone's any more either.
@@ -192,6 +206,7 @@ func (c *CodexConn) Exited() {
 	for _, cancel := range c.asks {
 		cancel()
 	}
+	c.HandedOver()
 }
 
 // Usable is the thread and turn c is on; open: the app-server runs and is not being let go.

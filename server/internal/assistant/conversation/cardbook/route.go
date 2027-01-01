@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardroute"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -37,6 +38,13 @@ func (c *Card) holdLocked(r *cardroute.Route) proto.Interaction {
 func (c *Card) unrouteLocked() proto.Interaction {
 	c.route, c.ix.Delegating = nil, false
 	return c.ix
+}
+
+func (c *Card) releaseUndecidedLocked(lang i18n.Lang, reasonKey string) proto.Interaction {
+	if cardpolicy.InternalQuestion(c.ix) && (c.ix.Delegate == nil || c.ix.Delegate.Reason == "") {
+		c.ix.Delegate = cardpolicy.WithOwnerReason(c.ix.Delegate, i18n.T(lang, reasonKey))
+	}
+	return c.unrouteLocked()
 }
 
 // Ladder is the conversations a card goes through, nearest first, with the computer each runs on.
@@ -142,6 +150,9 @@ func (b *Book) RouteReview(ix proto.Interaction, r Review, now time.Time) (proto
 		until = now.Add(min(r.hold, left/2))
 	}
 	route := cardroute.Internal(r.todo, r.home, r.reviewer, until, now)
+	if r.bounded {
+		route.MarkBounded()
+	}
 	if r.unattended {
 		route.MarkUnattended()
 	}
@@ -209,9 +220,15 @@ type routeMove struct {
 type RouteMove = routeMove
 
 type ownerCheck struct {
-	Ix     proto.Interaction
-	Todo   string
-	parked bool
+	Ix        proto.Interaction
+	Todo      string
+	parked    bool
+	card      *Card
+	route     *cardroute.Route
+	at        string
+	step      int
+	held      time.Time
+	reminders int
 }
 
 // OwnerCheck is a card past its last rung that may be the owner's alone: KeepParked keeps it when it is not.
@@ -219,7 +236,7 @@ type OwnerCheck = ownerCheck
 
 type overdue struct {
 	Up, Remind, Chain   []RouteMove
-	Check               []OwnerCheck
+	Check, Exhausted    []OwnerCheck
 	ToUser, Unreachable map[string][]string // by task, the cards no conversation can take
 	Rehand, Shown       []proto.Interaction // to find another reviewer for; back in the app without a push
 }
@@ -240,26 +257,33 @@ func NewHolds(rung, busy time.Duration, reminders int) Holds {
 
 // AdvanceOverdue moves every card held long enough one conversation up. The rungs' states are read under the same
 // hold as the cards: a rung that starts its turn meanwhile must not lose a card it was just given time for. dead says
-// which conversations take no message, why tells the owner so, internal which cards need another reviewer.
-func (b *Book) AdvanceOverdue(now time.Time, h Holds, sessions Sessions, dead func(string) bool, why string, internal func(proto.Interaction) bool) Overdue {
+// which conversations take no message, internal which cards need another reviewer.
+func (b *Book) AdvanceOverdue(now time.Time, h Holds, sessions Rungs, dead func(string) bool, lang i18n.Lang, internal func(proto.Interaction) bool) Overdue {
 	out := Overdue{ToUser: map[string][]string{}, Unreachable: map[string][]string{}}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	sessions.Read(func(states SessionStates) {
-		for _, c := range b.cards {
-			if c.route != nil && !c.claimed {
-				c.advanceLocked(&out, now, h, states, dead, why, internal)
+	keys := make(map[[2]string]struct{})
+	for _, c := range b.cards {
+		if c.route != nil && !c.claimed {
+			if at, machine := c.route.At(), c.route.MachineAt(); at != "" && machine != "" {
+				keys[[2]string{machine, at}] = struct{}{}
 			}
 		}
-	})
+	}
+	states := sessions.RungStates(keys)
+	for _, c := range b.cards {
+		if c.route != nil && !c.claimed {
+			c.advanceLocked(&out, now, h, states, dead, lang, internal)
+		}
+	}
 	return out
 }
 
-func (c *Card) advanceLocked(out *Overdue, now time.Time, h Holds, states SessionStates, dead func(string) bool, why string, internal func(proto.Interaction) bool) {
+func (c *Card) advanceLocked(out *Overdue, now time.Time, h Holds, states map[[2]string]string, dead func(string) bool, lang i18n.Lang, internal func(proto.Interaction) bool) {
 	r, id := c.route, c.ix.ID
 	// A rung whose conversation takes no message is passed at once; with none left to go to, the owner decides (#38697).
 	if dead(r.At()) && !cardpolicy.RungLeft(r.Step(), r.Len(), r.OnChain(), r.Parked(), func(i int) bool { return dead(r.RungAt(i)) }) {
-		c.ix.Delegate = cardpolicy.WithOwnerReason(c.ix.Delegate, why)
+		c.ix.Delegate = cardpolicy.WithOwnerReason(c.ix.Delegate, i18n.T(lang, "assistant-supervisors.unreachable"))
 		if !cardpolicy.InternalQuestion(c.ix) {
 			task := cmp.Or(r.Todo(), r.Work())
 			out.Unreachable[task] = append(out.Unreachable[task], id)
@@ -268,8 +292,15 @@ func (c *Card) advanceLocked(out *Overdue, now time.Time, h Holds, states Sessio
 		r.BecomeStandalone(now) // nobody can review it: its hold ends here, below, without a push
 	}
 	if until := r.StandaloneUntil(); !until.IsZero() {
-		if !now.Before(until) && now.Before(c.ix.ExpiresAt) {
-			out.Shown = append(out.Shown, c.unrouteLocked())
+		at, machine := r.At(), r.MachineAt()
+		published, hasPublished := states[[2]string{machine, at}]
+		busy := hasPublished && published == stateWorking
+		if busy && !dead(at) && now.Sub(r.Held()) < h.busy && now.Before(c.ix.ExpiresAt) &&
+			r.PauseStandalone(now, h.busy, c.ix.ExpiresAt, cardpolicy.ChainExpirySafety) {
+			return
+		}
+		if r.StandaloneDue(now, c.ix.ExpiresAt, cardpolicy.ChainExpirySafety, busy) && now.Before(c.ix.ExpiresAt) {
+			out.Shown = append(out.Shown, c.releaseUndecidedLocked(lang, "assistant-supervisors.review_timeout"))
 		}
 		return
 	}
@@ -284,11 +315,14 @@ func (c *Card) advanceLocked(out *Overdue, now time.Time, h Holds, states Sessio
 		return
 	}
 	at, machine := r.At(), r.MachineAt()
+	published, hasPublished := states[[2]string{machine, at}]
+	needsYou := hasPublished && published == stateNeedsYou
+	busy := hasPublished && published == stateWorking
 	ownerOnly := c.ix.Kind == proto.IxPermission || c.ix.Kind == proto.IxPlan
-	early := ownerOnly && !r.Parked() && r.Step()+1 < r.Len() && isPublished(states, machine, at, stateNeedsYou)
+	early := ownerOnly && !r.Parked() && r.Step()+1 < r.Len() && needsYou
 	if !early {
 		shown := r.OnChain() && r.Delivered() || !r.OnChain() && r.ShownInTurn()
-		switch cardpolicy.AskCardHold(now, r.Held(), r.Since(), c.ix.ExpiresAt, r.OnChain(), shown, isPublished(states, machine, at, stateWorking),
+		switch cardpolicy.AskCardHold(now, r.Held(), r.Since(), c.ix.ExpiresAt, r.OnChain(), shown, busy,
 			r.DeliveryFailedAt().Equal(r.Held()), dead(at), h.rung, h.busy) {
 		case cardpolicy.HoldMove:
 		case cardpolicy.HoldPause:
@@ -312,6 +346,11 @@ func (c *Card) advanceLocked(out *Overdue, now time.Time, h Holds, states Sessio
 	case r.Parked():
 		if r.NoteParkedReminder(now, h.reminders) {
 			out.Remind = append(out.Remind, RouteMove{Ix: c.ix, Todo: r.Todo(), To: r.At(), Step: r.Reminders()})
+		} else if cardpolicy.MayBeRuleUserWorkCard(c.ix) {
+			out.Exhausted = append(out.Exhausted, OwnerCheck{
+				Ix: c.ix, Todo: r.Todo(), parked: true,
+				card: c, route: r, at: r.At(), step: r.Step(), held: r.Held(), reminders: r.Reminders(),
+			})
 		}
 	default: // past its last rung: back to the task's supervisor, not the user, and kept there
 		r.ParkAtSupervisor(now)

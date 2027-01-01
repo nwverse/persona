@@ -30,9 +30,10 @@ It also rules out writing a second indexer inside Persona. This plan answers how
 ### How a node reads sessions
 
 - **Claude Code**: `<config dir>/projects/<cwd>/<session>.jsonl`, in every config directory the node knows
-  (`claudeConfigDirs`, `projectDirs` in `server/internal/node/claudedirs.go`: the default, launcher profiles, running
-  claudes' `CLAUDE_CONFIG_DIR`, the hub's list), minus blocked directories and folders (`claudeDirBlocked`,
-  `cwdBlocked`).
+  (`ClaudeDirs.ConfigDirs` / `ClaudeDirs.ExistingDirs` in `server/internal/node/machineops/claude_dirs.go`, and
+  `Node.projectDirs` in `server/internal/node/claude_projects.go`: the default, launcher profiles, running
+  claudes' `CLAUDE_CONFIG_DIR`, the hub's list), minus blocked directories and folders (`ClaudeDirs.Blocked`,
+  `ClaudeDirs.CwdBlocked` in `server/internal/node/machineops/claude_dirs.go`).
 - **Codex and compatible CLIs**: `<home>/sessions/YYYY/MM/DD/rollout-*.jsonl` and `<home>/archived_sessions/`
   (`codexPath` in `server/internal/node/codex.go`).
 - **Codex App**: the App deletes rollouts once a chat's history moves into its SQLite database (#3305). The node reads
@@ -67,7 +68,7 @@ It also rules out writing a second indexer inside Persona. This plan answers how
 - The hub answers only its own routes (`docs/server/architecture.md` ("The hub is only a communication center"),
   `server/internal/hub/testdata/hub_routes_allowed.txt`, guarded by `server/internal/hub/architecture_guard_test.go`).
   A search route is business logic, so it belongs to the manager and the hub relays it.
-- With several managers, `mergeList` (`server/internal/hub/ownership_lists.go`) asks each one and merges lists, one
+- With several managers, `Reader.Merge` (`server/internal/hub/routeowner/lists/ownership_lists.go`) asks each one and merges lists, one
   after the other; `pagedLists` leaves the merging to the apps.
 - `Machine.reachable` tells whether a call would go out at all; `Machine.hasCapability` tells an older node; failed
   and slow calls are logged with method, result and duration (`server/internal/devices/calllog.go`).
@@ -215,8 +216,9 @@ answer, so the App and the manager never know which one ran (`backend` is for th
   little to keep inside the budget, the answer is a scan that reaches less far back, never a looser prefilter.
 - **When the scan stops**: once `limit` sessions have hits (`more: true`), or at `budget_ms` (2.5 s by default), which
   answers `partial: true` with `searched_back_to`, the modification time of the last session it finished. One scan at a time per node; a new search
-  from the same caller cancels the old one. No state is kept between searches beyond a small in-memory cache of each
-  file's session id and head metadata, keyed by path, size and modification time.
+  from the same caller cancels the old one. No state is kept between searches beyond the node's in-memory cache of
+  what it read of each file, by path, size and modification time. Whether a session may be found is not kept: each
+  search decides it by the rules, the filters and the kept sessions of now, once the connection has them.
 - **mnemo (when present)**: the node looks for `mnemo` the way it looks for other CLIs, checks `mnemo --version`
   against a minimum chosen in PR 3 (the flags below are checked against that version), and runs
   `mnemo search --json --host local --limit <n> [--source] [--cwd] [--since] -- <words>` with the same budget.

@@ -5,13 +5,18 @@
 //! - `changed` wakes the client once per batch of changes; the client then pulls the patch with `drain` on its next
 //!   frame, so a burst of pushes reaches the screen as one patch.
 
+mod storage;
+mod sync;
 pub mod wire;
+
+#[cfg(test)]
+mod hotpaths;
 
 pub use persona_core::transport;
 
-#[cfg(any(target_os = "android", feature = "test-support"))]
+#[cfg(any(feature = "android-attribution", feature = "test-support"))]
 mod diagnostics;
-#[cfg(any(target_os = "android", feature = "test-support"))]
+#[cfg(any(feature = "android-attribution", feature = "test-support"))]
 use diagnostics::{Diagnostics, scheduler_switches};
 
 use std::collections::{HashMap, HashSet};
@@ -25,7 +30,9 @@ use std::time::{Duration, Instant};
 use persona_core::Item;
 use persona_core::continuity::{Batch, Session, Step};
 use persona_core::transport::{DecodeError, Frame, LatestPage};
-use wire::{Action, ChatEvent, ChatPatch, ChatSnapshot, Effect, ListOp, Payload, WireBatch};
+#[cfg(test)]
+use wire::ChatSnapshot;
+use wire::{Action, ChatEvent, ChatPatch, Effect, ListOp, Payload, WireBatch};
 
 /// The client's side: called on the core's worker thread, so implementations must be thread-safe and quick.
 pub trait Host: Send + Sync + 'static {
@@ -42,6 +49,8 @@ pub trait Host: Send + Sync + 'static {
 
 enum Message {
     Action(Vec<u8>),
+    // Don't widen every queued chat action to hold the sync reply channel.
+    Sync(Box<sync::Call>),
     Stop,
 }
 
@@ -69,21 +78,46 @@ struct Shared {
     /// worker's "queue became empty" notification touch it.
     idle: Idle,
     /// Once-lock means ordinary dispatch/drain only read a null pointer; all instrumentation is opt-in.
-    #[cfg(any(target_os = "android", feature = "test-support"))]
+    #[cfg(any(feature = "android-attribution", feature = "test-support"))]
     diagnostics: std::sync::OnceLock<Arc<Diagnostics>>,
-    #[cfg(any(target_os = "android", feature = "test-support"))]
+    #[cfg(any(feature = "android-attribution", feature = "test-support"))]
     worker_thread: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
 struct Patches {
     version: u64,
+    launches: HashMap<String, Vec<u8>>,
     chats: HashMap<String, ChatPatch>,
     /// Chats whose latest changes have not been drained. One chat's drain cannot consume another's wake-up.
     woken: HashSet<String>,
     /// The last patch committed to each client, with no pending operations. An unchanged drain returns this state
     /// rather than mixing a newly emptied pending patch with the next input's state.
     drained: HashMap<String, ChatPatch>,
+}
+
+impl Patches {
+    fn drain(&mut self, chat: &str, encode: impl FnOnce(&ChatPatch) -> Vec<u8>) -> Vec<u8> {
+        let pending = self.woken.contains(chat);
+        let patch = if pending {
+            self.chats.get(chat)
+        } else {
+            self.drained.get(chat)
+        };
+        // Borrow while encoding, then move the pending metadata into the committed map. If encoding panics,
+        // neither the patch nor the wake has been consumed. Don't retain a large batch's operation buffer.
+        let encoded = encode(patch.unwrap_or(&ChatPatch::default()));
+        if pending {
+            self.woken.remove(chat);
+            let (key, mut committed) = self
+                .chats
+                .remove_entry(chat)
+                .unwrap_or_else(|| (chat.to_owned(), ChatPatch::default()));
+            committed.ops = Vec::new();
+            self.drained.insert(key, committed);
+        }
+        encoded
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -115,6 +149,23 @@ impl Runtime {
         }
     }
 
+    /// Register initial scopes through the same ordered worker queue as later pairing changes.
+    pub fn with_config(host: Arc<dyn Host>, config: wire::CoreConfig) -> Runtime {
+        let runtime = Self::new(host);
+        for wire::StorageScope { id, path } in config.scopes {
+            runtime.dispatch_owned(wire::encode(&Action::AddScope { id, path }));
+        }
+        runtime
+    }
+
+    /// Pull one completed restore without consuming a chat patch. Version zero means no result is pending.
+    pub fn drain_launch(&self, scope: &str) -> Vec<u8> {
+        lock(&self.shared.patches)
+            .launches
+            .remove(scope)
+            .unwrap_or_else(|| wire::encode(&wire::LaunchPatch::default()))
+    }
+
     /// Queues an encoded `wire::Action`. Never blocks on the worker and never takes this runtime's mutex: pending
     /// accounting, the in-flight-sender claim and the stop check are atomic. The action bytes are copied once into
     /// the worker's channel.
@@ -138,7 +189,7 @@ impl Runtime {
             self.shared.senders.fetch_sub(1, Ordering::AcqRel);
             return false;
         }
-        #[cfg(any(target_os = "android", feature = "test-support"))]
+        #[cfg(any(feature = "android-attribution", feature = "test-support"))]
         let sent = if self.shared.diagnostics.get().is_some() {
             let mut sent = Err(std::sync::mpsc::SendError(Message::Stop));
             diagnostics::measure_queue(&self.shared, || {
@@ -152,7 +203,7 @@ impl Runtime {
             self.shared.pending.fetch_add(1, Ordering::AcqRel);
             self.sender.send(Message::Action(action))
         };
-        #[cfg(not(any(target_os = "android", feature = "test-support")))]
+        #[cfg(not(any(feature = "android-attribution", feature = "test-support")))]
         let sent = {
             self.shared.pending.fetch_add(1, Ordering::AcqRel);
             self.sender.send(Message::Action(action))
@@ -170,52 +221,29 @@ impl Runtime {
     /// The chat's encoded `wire::ChatPatch` since the last successful drain. Encoding and removal are committed in
     /// that order: a failed encode leaves the pending operations and wake available for the next drain.
     pub fn drain(&self, chat: &str) -> Vec<u8> {
-        #[cfg(any(target_os = "android", feature = "test-support"))]
+        #[cfg(any(feature = "android-attribution", feature = "test-support"))]
         let mut patches = diagnostics::timed_lock(&self.shared, &self.shared.patches, true);
-        #[cfg(not(any(target_os = "android", feature = "test-support")))]
+        #[cfg(not(any(feature = "android-attribution", feature = "test-support")))]
         let mut patches = lock(&self.shared.patches);
-        #[cfg(any(target_os = "android", feature = "test-support"))]
+        #[cfg(any(feature = "android-attribution", feature = "test-support"))]
         {
             diagnostics::measure_patch_held(&self.shared, || {
-                let started = Instant::now();
-                let patch = if patches.woken.contains(chat) {
-                    patches.chats.get(chat).cloned().unwrap_or_default()
-                } else {
-                    patches.drained.get(chat).cloned().unwrap_or_default()
+                let Some(diagnostics) = self.shared.diagnostics.get() else {
+                    return patches.drain(chat, wire::encode);
                 };
-                if let Some(diagnostics) = self.shared.diagnostics.get() {
-                    diagnostics::add(&diagnostics.counters.patch_clone, started);
-                }
                 let started = Instant::now();
-                let encoded = wire::encode(&patch);
-                if let Some(diagnostics) = self.shared.diagnostics.get() {
+                patches.drain(chat, |patch| {
+                    // Preserve the diagnostic slot for patch preparation, now a lookup instead of a deep clone.
+                    diagnostics::add(&diagnostics.counters.patch_clone, started);
+                    let started = Instant::now();
+                    let encoded = wire::encode(patch);
                     diagnostics::add(&diagnostics.counters.patch_encode, started);
-                }
-                if patches.woken.remove(chat) {
-                    patches.chats.remove(chat);
-                    let mut committed = patch;
-                    committed.ops.clear();
-                    patches.drained.insert(chat.to_owned(), committed);
-                }
-                encoded
+                    encoded
+                })
             })
         }
-        #[cfg(not(any(target_os = "android", feature = "test-support")))]
-        {
-            let patch = if patches.woken.contains(chat) {
-                patches.chats.get(chat).cloned().unwrap_or_default()
-            } else {
-                patches.drained.get(chat).cloned().unwrap_or_default()
-            };
-            let encoded = wire::encode(&patch);
-            if patches.woken.remove(chat) {
-                patches.chats.remove(chat);
-                let mut committed = patch;
-                committed.ops.clear();
-                patches.drained.insert(chat.to_owned(), committed);
-            }
-            encoded
-        }
+        #[cfg(not(any(feature = "android-attribution", feature = "test-support")))]
+        patches.drain(chat, wire::encode)
     }
 
     /// Waits until every queued action is applied, up to `timeout`. Zero checks once without waiting. For tests and
@@ -257,13 +285,13 @@ impl Runtime {
     }
 
     /// Same wait as [flush], with opt-in caller timing outside the original benchmark spans.
-    #[cfg(any(target_os = "android", feature = "test-support"))]
+    #[cfg(any(feature = "android-attribution", feature = "test-support"))]
     pub fn flush_diagnostic(&self, timeout: Duration) -> bool {
         self.flush(timeout)
     }
     /// Cumulative opt-in timings, off the ordinary dispatch/drain path. Nanosecond values are inclusive spans, so
     /// nested queue and lock diagnostics overlap. Scheduler counters are zero when /proc cannot be read.
-    #[cfg(any(target_os = "android", feature = "test-support"))]
+    #[cfg(any(feature = "android-attribution", feature = "test-support"))]
     pub fn diagnostics(&self) -> Vec<i64> {
         let counters = self
             .shared
@@ -306,7 +334,7 @@ impl Runtime {
         values
     }
 
-    #[cfg(any(target_os = "android", feature = "test-support"))]
+    #[cfg(any(feature = "android-attribution", feature = "test-support"))]
     pub fn enable_diagnostics(&self) {
         self.shared.diagnostics.get_or_init(|| Arc::new(Diagnostics::default()));
     }
@@ -382,8 +410,14 @@ impl Drop for Runtime {
     }
 }
 
+#[derive(Default)]
 struct Chat {
     session: Session,
+    key: Option<storage::Key>,
+    /// Stored opens have a distinct patch generation even when the scope is unavailable or the key is too long.
+    stored_open: bool,
+    /// The commit watermark may advance without changing any of the visible patch fields.
+    stored_watermark: Option<i64>,
     /// The list as the client last received it, to diff against.
     published: Vec<Arc<Item>>,
     /// The highest acknowledged input sequence number, for `Action::Ack`.
@@ -394,6 +428,7 @@ struct Worker {
     host: Arc<dyn Host>,
     shared: Arc<Shared>,
     chats: HashMap<String, Chat>,
+    storage: storage::Storage,
 }
 
 impl Worker {
@@ -402,19 +437,30 @@ impl Worker {
             host,
             shared,
             chats: HashMap::new(),
+            storage: storage::Storage::default(),
         }
     }
 
     fn run(mut self, receiver: Receiver<Message>) {
-        #[cfg(any(target_os = "android", feature = "test-support"))]
+        #[cfg(any(feature = "android-attribution", feature = "test-support"))]
         self.shared
             .worker_thread
             .store(diagnostics::thread_id(), Ordering::Relaxed);
+        let mut group = None;
         loop {
             match receiver.recv() {
                 Ok(Message::Stop) | Err(_) => return,
+                Ok(Message::Sync(call)) => call.run(&mut group),
                 Ok(Message::Action(bytes)) => {
-                    self.guarded(|worker| worker.action(&bytes));
+                    self.guarded(|worker| {
+                        worker.action(&bytes);
+                        if worker
+                            .storage
+                            .batch_ready(worker.shared.pending.load(Ordering::Acquire) == 1)
+                        {
+                            worker.write_chats();
+                        }
+                    });
                     let previous = self.shared.pending.fetch_sub(1, Ordering::AcqRel);
                     if previous == 1 {
                         let _waiters = lock(&self.shared.idle.waiters);
@@ -433,7 +479,7 @@ impl Worker {
     }
 
     fn reject(&self, reason: String) {
-        #[cfg(any(target_os = "android", feature = "test-support"))]
+        #[cfg(any(feature = "android-attribution", feature = "test-support"))]
         if let Some(diagnostics) = self.shared.diagnostics.get() {
             let started = Instant::now();
             let encoded = wire::encode(&Effect::Rejected { reason });
@@ -447,9 +493,9 @@ impl Worker {
     }
 
     fn action(&mut self, bytes: &[u8]) {
-        #[cfg(any(target_os = "android", feature = "test-support"))]
+        #[cfg(any(feature = "android-attribution", feature = "test-support"))]
         let started = Instant::now();
-        #[cfg(any(target_os = "android", feature = "test-support"))]
+        #[cfg(any(feature = "android-attribution", feature = "test-support"))]
         if let Some(diagnostics) = self.shared.diagnostics.get() {
             diagnostics::increment(&diagnostics.counters.worker_actions);
         }
@@ -459,35 +505,50 @@ impl Worker {
         };
         match action {
             Action::OpenChat { chat, snapshot } => {
-                let ChatSnapshot {
-                    items_json,
-                    history,
-                    covered,
-                    has_more,
-                    loaded_once,
-                } = snapshot;
-                let items = match items_from(&items_json) {
-                    Ok(items) => items,
+                let mut state = match Chat::restore(snapshot) {
+                    Ok(state) => state,
                     Err(error) => return self.reject(error),
                 };
-                let mut session = Session::new();
-                session.restore(items, history, covered, has_more, loaded_once);
-                self.chats.insert(
-                    chat.clone(),
-                    Chat {
-                        session,
-                        published: Vec::new(),
-                        acked: None,
-                    },
-                );
+                state.key = self.storage.pin(&chat);
+                if self
+                    .chats
+                    .get(&chat)
+                    .is_some_and(|old| old.stored_open || state.key.is_some())
+                {
+                    // Finish the previous cache generation, never drain its list ops into the new snapshot.
+                    // Leave the no-storage, caller-only OpenChat path unchanged.
+                    self.retire_chat(&chat);
+                }
+                self.chats.insert(chat.clone(), state);
                 self.publish(&chat);
             }
-            Action::CloseChat { chat } => {
-                self.chats.remove(&chat);
-                let mut patches = lock(&self.shared.patches);
-                patches.chats.remove(&chat);
-                patches.woken.remove(&chat);
-                patches.drained.remove(&chat);
+            Action::CloseChat { chat } => self.close_chat(&chat),
+            Action::AddScope { id, path } => self.add_scope(id, path),
+            Action::RemoveScope { id } => self.remove_scope(&id),
+            Action::OpenChatStored { chat } => {
+                if self.chats.contains_key(&chat) {
+                    self.retire_chat(&chat);
+                }
+                let key = self.storage.pin(&chat);
+                let mut state = key
+                    .as_ref()
+                    .and_then(|key| self.storage.restore_chat(key))
+                    .unwrap_or_default();
+                state.key = key;
+                state.stored_open = true;
+                self.chats.insert(chat.clone(), state);
+                self.publish(&chat);
+            }
+            Action::SaveLaunch { scope, snapshot } => self.storage.save_launch(&scope, snapshot),
+            Action::RestoreLaunch { scope } => self.restore_launch(scope),
+            Action::Tick { now_unix } => {
+                self.storage.write_launches(Some(now_unix));
+            }
+            Action::FlushStorage => {
+                let chats = self.write_chats();
+                if !self.storage.write_launches(None) || !chats {
+                    self.reject("storage flush failed".into());
+                }
             }
             Action::Chat { chat, event } => {
                 let Some(state) = self.chats.get_mut(&chat) else {
@@ -534,7 +595,7 @@ impl Worker {
                 self.publish_ack(&chat);
             }
         }
-        #[cfg(any(target_os = "android", feature = "test-support"))]
+        #[cfg(any(feature = "android-attribution", feature = "test-support"))]
         if let Some(diagnostics) = self.shared.diagnostics.get() {
             diagnostics::add(&diagnostics.counters.worker_decode_apply, started);
         }
@@ -542,7 +603,7 @@ impl Worker {
 
     fn after_step(&mut self, chat: &str, step: Step) {
         for request in step.requests {
-            #[cfg(any(target_os = "android", feature = "test-support"))]
+            #[cfg(any(feature = "android-attribution", feature = "test-support"))]
             if let Some(diagnostics) = self.shared.diagnostics.get() {
                 let started = Instant::now();
                 let encoded = wire::encode(&Effect::Fetch {
@@ -568,10 +629,16 @@ impl Worker {
         let Some(state) = self.chats.get_mut(chat) else { return };
         let reducer = state.session.reducer();
         let current = reducer.items();
-        let ops = diff(&state.published, current);
+        let (common, ops) = diff_with_prefix(&state.published, current);
         let items_changed = !ops.is_empty();
         if items_changed {
-            state.published = current.to_vec();
+            if state.key.is_some() && !state.session.verified() {
+                self.storage.freeze(chat, state);
+            }
+            // Keep the shared prefix and its Arc references. The rest must match the new snapshot even when
+            // some replacements have identical JSON and therefore no Update operation.
+            state.published.truncate(common);
+            state.published.extend_from_slice(&current[common..]);
         }
         let wake = {
             let mut patches = lock(&self.shared.patches);
@@ -587,6 +654,13 @@ impl Worker {
                     || patch.verified != state.session.verified()
                     || patch.acked != state.acked
             });
+            if state.key.is_some()
+                && state.session.verified()
+                && (items_changed || state_changed || state.stored_watermark != reducer.committed_to_seq())
+            {
+                state.stored_watermark = reducer.committed_to_seq();
+                self.storage.changed(chat, state);
+            }
             if !items_changed && !state_changed && previous_version != 0 {
                 return;
             }
@@ -610,7 +684,7 @@ impl Worker {
             Some(version)
         };
         if let Some(version) = wake {
-            #[cfg(any(target_os = "android", feature = "test-support"))]
+            #[cfg(any(feature = "android-attribution", feature = "test-support"))]
             if let Some(diagnostics) = self.shared.diagnostics.get() {
                 let started = Instant::now();
                 self.host.changed_chat(chat, version);
@@ -769,8 +843,12 @@ fn apply(session: &mut Session, event: ChatEvent) -> Result<Step, String> {
 
 /// The list operations that turn `old` into `new`. Identical items retain their Arc. Removals go from the end;
 /// a changed item with the same position and id is an Update, preserving its native list identity.
-fn diff(old: &[Arc<Item>], new: &[Arc<Item>]) -> Vec<ListOp> {
+fn diff_with_prefix(old: &[Arc<Item>], new: &[Arc<Item>]) -> (usize, Vec<ListOp>) {
     let common = old.iter().zip(new).take_while(|(a, b)| Arc::ptr_eq(a, b)).count();
+    (common, diff_after(old, new, common))
+}
+
+fn diff_after(old: &[Arc<Item>], new: &[Arc<Item>], common: usize) -> Vec<ListOp> {
     let overlap = old.len().min(new.len());
     let mut ops = Vec::new();
     let mut paired = vec![false; old.len()];
@@ -782,6 +860,12 @@ fn diff(old: &[Arc<Item>], new: &[Arc<Item>]) -> Vec<ListOp> {
                 ops.push(update(index, &new[index]));
             }
         }
+    }
+    // Streaming replacements, pure appends and the initial page leave no old item to remove or relocate.
+    // All same-position updates are already in order; only the appended suffix can still need inserts.
+    if paired[common..].iter().all(|&same| same) {
+        ops.extend(new.iter().enumerate().skip(old.len()).map(|(i, item)| insert(i, item)));
+        return ops;
     }
     let kept: HashSet<*const Item> = new
         .iter()
@@ -845,6 +929,10 @@ mod tests {
         Item::list_from_json(json).unwrap().into_iter().map(Arc::new).collect()
     }
 
+    fn diff(old: &[Arc<Item>], new: &[Arc<Item>]) -> Vec<ListOp> {
+        diff_with_prefix(old, new).1
+    }
+
     fn replay(old: &[Arc<Item>], ops: &[ListOp]) -> Vec<String> {
         let mut list: Vec<String> = old.iter().map(|i| i.id.clone()).collect();
         for op in ops {
@@ -877,6 +965,54 @@ mod tests {
         let new = items(r#"[{"id":"1#0","seq":1,"text":"new"},{"id":"2#0","seq":2}]"#);
         assert_eq!(diff(&old, &new), vec![update(0, &new[0])]);
         assert_eq!(replay(&old, &diff(&old, &new)), vec!["1#0", "2#0"]);
+    }
+
+    #[test]
+    fn paired_updates_precede_appends_and_preserve_raw_bytes() {
+        let old = items(r#"[{"id":"a","seq":1},{"id":"b","seq":2},{"id":"c","seq":3}]"#);
+        let changed =
+            items(r#"[{"id":"a","seq":1,"text":"A"},{"id":"b","seq":2,"text":"B"},{"id":"c","seq":3,"text":"C"}]"#);
+        let extra = items(r#"[{"id":"d","seq":4},{"id":"e","seq":5}]"#);
+        for mask in 0..8 {
+            for extra_len in 0..=extra.len() {
+                let mut new = old.clone();
+                let mut expected = Vec::new();
+                for i in 0..old.len() {
+                    if mask & (1 << i) != 0 {
+                        new[i] = changed[i].clone();
+                        expected.push(update(i, &changed[i]));
+                    }
+                }
+                for item in &extra[..extra_len] {
+                    expected.push(insert(new.len(), item));
+                    new.push(item.clone());
+                }
+                assert_eq!(diff(&old, &new), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn encode_failure_leaves_the_wake_and_full_patch_available_for_retry() {
+        let mut patches = Patches::default();
+        let mut patch = ChatPatch {
+            version: 7,
+            history: Some("history".into()),
+            covered: 3,
+            verified: true,
+            acked: Some(9),
+            ops: vec![ListOp::Remove { index: 2 }],
+            ..ChatPatch::default()
+        };
+        patches.chats.insert("chat".into(), patch.clone());
+        patches.woken.insert("chat".into());
+        let failure = catch_unwind(AssertUnwindSafe(|| patches.drain("chat", |_| panic!("encode failed"))));
+        assert!(failure.is_err());
+        assert!(patches.woken.contains("chat"));
+        assert!(!patches.drained.contains_key("chat"));
+        assert_eq!(patches.drain("chat", wire::encode), wire::encode(&patch));
+        patch.ops.clear();
+        assert_eq!(patches.drain("chat", wire::encode), wire::encode(&patch));
     }
 
     #[test]

@@ -5,12 +5,12 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/proto"
 	"slices"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestRetryLaunchersPriorityAndTaskTypeGuard(t *testing.T) {
@@ -180,7 +180,7 @@ func TestTierPickAutoSwitchAndMetadataAlignment(t *testing.T) {
 		}
 
 		// Metadata views (start-defaults candidateSource and New Agent pickerTiers) agree on agy.
-		cands, err := s.candidateSource().candidates(ctx, "server", []string{"dev"})
+		cands, err := s.candidateSource().StartCandidates(ctx, "server", []string{"dev"})
 		if err != nil || !cands["dev"].Available || cands["dev"].Launcher != "agy" {
 			t.Fatalf("candidateSource = %+v (%v), want agy", cands, err)
 		}
@@ -217,7 +217,7 @@ func TestTierPickAutoSwitchAndMetadataAlignment(t *testing.T) {
 
 		// Health failure on agy also aligns pickTierCandidate and metadata to claude.
 		s.models().RecordHealth(ctx, "server", "agy", models.HealthResult{Agent: "agy", Model: "agy-default", Err: "API Error: Individual quota reached. Resets in 24h.", Source: models.HealthSourceCheck})
-		cands, err := s.candidateSource().candidates(ctx, "server", []string{"dev"})
+		cands, err := s.candidateSource().StartCandidates(ctx, "server", []string{"dev"})
 		if err != nil || !cands["dev"].Available || cands["dev"].Launcher != "claude" {
 			t.Fatalf("candidateSource with agy down = %+v (%v), want claude", cands, err)
 		}
@@ -365,7 +365,7 @@ func TestExplicitUserConfigurationsPreserved(t *testing.T) {
 	if err != nil || pick.Candidate != 0 || pick.Tier.Launcher != "codex" || pick.Policy != models.CandidatePolicyOrdered {
 		t.Fatalf("ordered tier pick = %+v (%v), want codex at 0", pick, err)
 	}
-	cands, err := s.candidateSource().candidates(ctx, "server", []string{"strict-ordered"})
+	cands, err := s.candidateSource().StartCandidates(ctx, "server", []string{"strict-ordered"})
 	if err != nil || !cands["strict-ordered"].Available || cands["strict-ordered"].Launcher != "codex" {
 		t.Fatalf("ordered candidateSource = %+v (%v), want codex", cands, err)
 	}
@@ -404,9 +404,9 @@ func TestMachineFallbackLauncherOrder(t *testing.T) {
 		_ = json.Unmarshal(raw, &p)
 		name, _ := p["launcher"].(string)
 		if name == "primary" {
-			return segmentTarget{Registered: false}, nil
+			return devicewire.SegmentTarget{Registered: false}, nil
 		}
-		return segmentTarget{Registered: true, Engine: models.ReplacementAgentKind(name, ""), SupervisionPolicy: true, Prepare: true}, nil
+		return devicewire.SegmentTarget{Registered: true, Engine: models.ReplacementAgentKind(name, ""), SupervisionPolicy: true, Prepare: true}, nil
 	})
 	s, ctx := newTestService(t, f), context.Background()
 	check := func(label, want string, cfg Settings) {
@@ -445,7 +445,7 @@ func TestReadonlyLaunchersOnIncludesAgyCompanionAndOrdersPriority(t *testing.T) 
 		{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: true},
 	}
 	s := newStorelessService(t, f)
-	got := s.readonlyLaunchersOn(context.Background(), f.devices[1])
+	got := s.models().ReadonlyLaunchersOn(context.Background(), f.devices[1].ID, f.devices[1].ClaudeVersion)
 	want := []string{"agy", "work", "claude", "codex"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("readonlyLaunchersOn = %v, want %v", got, want)

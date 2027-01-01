@@ -57,7 +57,7 @@ func TestConfigFingerprintEmptyConversation(t *testing.T) {
 	// A conversation with no active segment has no route to fingerprint; the
 	// helper must return nil deterministically rather than panic.
 	c := &db.LogicalConversation{}
-	if fp := turnConfigFingerprint(c); fp != nil {
+	if fp := turnConfigFingerprint(c, nil); fp != nil {
 		t.Fatalf("expected nil fingerprint without an active segment, got %d bytes", len(fp))
 	}
 }
@@ -460,7 +460,14 @@ func (s *fakeTurnStore) TurnExecutionExists(_ context.Context, _, _, id string) 
 	_, ok := s.rows[id]
 	return ok, nil
 }
-func (s *fakeTurnStore) RecordOwnerTurnInput(_ context.Context, machine, session, id string, epoch int64, hash, fp []byte) error {
+func (s *fakeTurnStore) RecordFirstOwnerTurnInput(ctx context.Context, machine, session, id string, epoch int64, hash, fp []byte, config *db.TurnExecutionConfig) error {
+	if err := s.RecordOwnerTurnInput(ctx, machine, session, id, epoch, hash, fp, config); err != nil {
+		return err
+	}
+	s.rows[id].FirstOwnerInput = true
+	return nil
+}
+func (s *fakeTurnStore) RecordOwnerTurnInput(_ context.Context, machine, session, id string, epoch int64, hash, fp []byte, config *db.TurnExecutionConfig) error {
 	s.ownerCalls++
 	s.ownerGen++
 	s.latest = id
@@ -469,11 +476,11 @@ func (s *fakeTurnStore) RecordOwnerTurnInput(_ context.Context, machine, session
 		Machine: machine, Session: session, ClientMsgID: id, Epoch: epoch,
 		SegmentID: seg.ID, SegmentMachine: seg.MachineID, SegmentSession: seg.SessionID,
 		OwnerGeneration: s.ownerGen, StopGeneration: s.stopGen, OwnerTextHash: hash,
-		ConfigFingerprint: fp, State: db.TurnPending, CreatedAt: time.Now(),
+		ConfigFingerprint: fp, ExecutionConfig: config, State: db.TurnPending, CreatedAt: time.Now(),
 	}
 	return nil
 }
-func (s *fakeTurnStore) RecordSystemTurnInput(_ context.Context, machine, session, id string, epoch int64, hash, fp []byte) error {
+func (s *fakeTurnStore) RecordSystemTurnInput(_ context.Context, machine, session, id string, epoch int64, hash, fp []byte, config *db.TurnExecutionConfig) error {
 	s.systemCalls++
 	for k, r := range s.rows {
 		if !transcript.IsSystemTurnID(k) && (r.State == db.TurnPending || r.State == db.TurnRunning || r.State == db.TurnRecoverable || r.State == db.TurnResuming) {
@@ -487,7 +494,7 @@ func (s *fakeTurnStore) RecordSystemTurnInput(_ context.Context, machine, sessio
 		Machine: machine, Session: session, ClientMsgID: id, Epoch: epoch,
 		SegmentID: seg.ID, SegmentMachine: seg.MachineID, SegmentSession: seg.SessionID,
 		OwnerGeneration: s.ownerGen, StopGeneration: s.stopGen, OwnerTextHash: hash,
-		ConfigFingerprint: fp, State: db.TurnPending, CreatedAt: time.Now(),
+		ConfigFingerprint: fp, ExecutionConfig: config, State: db.TurnPending, CreatedAt: time.Now(),
 	}
 	return nil
 }
@@ -646,7 +653,7 @@ func (h *fakeTurnHost) ReadOnlyPhysical(_ context.Context, _, method string, par
 		return json.Marshal(turnResumePage{Items: h.items})
 	case "session.item":
 		p, _ := params.(map[string]any)
-		id, _ := p["id"].(string)
+		id, _ := p["item_id"].(string)
 		if full, ok := h.fullItems[id]; ok {
 			return json.Marshal(full)
 		}
@@ -1520,5 +1527,43 @@ func TestInterruptedSupervisionReviewResumesOnce(t *testing.T) {
 	}
 	if store.claimCalls != 1 || !slices.Equal(host.sentMethods, []string{assistantwire.DeviceSessionSendOnce}) {
 		t.Fatalf("claims=%d sends=%v", store.claimCalls, host.sentMethods)
+	}
+}
+
+// A lost race or a non-system input must not manufacture a completion event.
+func TestSystemTurnDoneOnlyAfterCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, state string
+		want               int
+	}{
+		{"answer", transcript.SystemTurnClientIDPrefix + "relay-card", db.TurnDone, 1},
+		{"owner", rapidOwnerID, db.TurnDone, 0},
+		{"cancelled", transcript.SystemTurnClientIDPrefix + "relay-card", db.TurnCancelled, 0},
+		{"failed", transcript.SystemTurnClientIDPrefix + "relay-card", db.TurnNeedsManual, 0},
+		{"stale claim", transcript.SystemTurnClientIDPrefix + "relay-card", db.TurnDone, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newResumeHarness()
+			row := h.row()
+			row.ClientMsgID = tc.input
+			h.fs.rows[tc.input] = &row
+			observed := 0
+			c := New(h.host, WithSystemTurnDone(func(ctx context.Context, machine, sid, input string) {
+				if machine != row.Machine || sid != row.Session || input != "relay-card" || h.fs.rows[tc.input].State != db.TurnDone {
+					t.Fatal("wrong occurrence or observed before commit")
+				}
+				observed++
+			}))
+			attempt := row
+			if tc.name == "stale claim" {
+				attempt.ClaimToken = "expired"
+			}
+			for range 2 {
+				c.finish(t.Context(), attempt, tc.state, "fixture")
+			}
+			if observed != tc.want || h.sends() != 0 {
+				t.Fatalf("got %d observations, want %d", observed, tc.want)
+			}
+		})
 	}
 }

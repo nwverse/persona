@@ -80,37 +80,36 @@ extension AssistantSidebar {
     }
 
 
-    func mainButton(_ main: Session?, key: SessionKey?, selected: Bool, drawsShade: Bool = true,
-                    treeCounts: DirectionTree.Counts? = nil, treeRunning: Bool = false,
-                    pick: (() -> Void)? = nil) -> some View {
-        let running = treeRunning || main?.state == .working
-        let counts = treeCounts.flatMap(SidebarConversationTaskPresentation.attentionLabel)
-        let state = main.flatMap { stateWord($0, under: treeRunning) } ?? (treeRunning ? AgentState.working.label : nil)
-        let backgroundActivity = treeRunning && (main?.state == .needsYou || main?.state == .unread)
-            ? AgentState.working.label : nil
+    func mainButton(_ main: Session?, key: SessionKey?, selected: Bool, drawsShade: Bool = true) -> some View {
+        let mainDirection = envModel.directionTree?.secretary(main?.sessionID) ?? envModel.directionTree?.secretary()
+        let mainRunning = mainDirection?.running ?? false
+        let markKind = main.map { RowStateMark.resolve($0, working: mainRunning) } ?? .none
+        let state = main.flatMap { stateWord($0, under: mainRunning) }
         return sidebarButtonRow(selected: selected, drawsShade: drawsShade, action: {
-            if let pick { pick() } else if let key { open(key) } else { newConversation() }
+            if let key { open(key) } else { newConversation() }
         }) {
-            if treeCounts != nil || envShell?.phoneChats == true {
+            if envShell?.phoneChats == true {
                 PersonaAvatar(size: Theme.Sidebar.glyph)
-                    .overlay { if running { WorkingArc(size: Theme.Sidebar.glyphColumn) } }
+                    .overlay {
+                        if markKind == .foregroundWorking {
+                            WorkingArc(size: Theme.Sidebar.glyphColumn)
+                        } else if markKind == .backgroundWorking {
+                            WorkingArc(size: Theme.Sidebar.glyphColumn, color: Color.secondary)
+                        }
+                    }
                     .scaledFrame(width: Theme.Sidebar.glyphColumn)
             } else {
                 sidebarSymbolGlyph(Theme.Icon.home)
             }
         } title: {
             Text("Main Chat").font(envShell?.phoneChats == true ? Theme.Font.heading : Theme.Font.body).foregroundStyle(Color.primary).lineLimit(1)
-                .layoutPriority(treeCounts == nil ? 0 : 1)
             if envShell?.phoneChats == true, selected { ThemedIcon(Theme.Icon.done).foregroundStyle(Theme.accent) }
         } trailing: {
-            if let treeCounts, let counts {
-                SidebarConversationAttention(counts: treeCounts, label: counts)
-            }
-            if let main, treeCounts == nil || main.state == .unread || (main.state == .needsYou && counts == nil) {
-                RowStateMark(state: main.state)
+            if let main {
+                RowStateMark(session: main, working: mainRunning)
             }
         }
-        .accessibilityLabel([String(localized: "Main Chat"), counts, state, backgroundActivity].compactMap { $0 }
+        .accessibilityLabel([String(localized: "Main Chat"), state].compactMap { $0 }
             .joined(separator: String(localized: ", ", comment: "Separator between parts of an accessibility label")))
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier("sidebar-main")

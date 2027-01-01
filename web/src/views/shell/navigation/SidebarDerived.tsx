@@ -18,7 +18,7 @@ import { useBotmuxHidden } from "../../../lib/agents-display";
 import { agentKey } from "../../../lib/pins";
 import { sessionRowKey } from "../../../lib/child-sessions";
 import { machineWithHub } from "../../../lib/mesh";
-import { activityOf, baseName, sessionTitle } from "../../../lib/format";
+import { activityOf, baseName, cardChatName, sessionTitle } from "../../../lib/format";
 import { cardState } from "../../../lib/card-focus";
 import { recentConversations } from "../../../lib/conversation-origins";
 import { useTaskChatFallback } from "../../../lib/task-chat-origins";
@@ -36,7 +36,7 @@ import { conversationDirectionCounts, directionExternal, directionHint, directio
 import { useDirectionSessionsOn } from "../../../lib/direction-sessions-gate";
 import { mergeLeaderCountsWithSubtasks } from "../../../lib/conversation-subtask-status";
 import { useConversationSubtaskStatuses } from "../../use-conversation-subtask-status";
-import { conversationDirections, hasConversationHomes, secretaryDirection, useDirectionTree } from "../../../lib/direction-tree";
+import { directionExecuting, conversationDirections, hasConversationHomes, secretaryDirection, useDirectionTree } from "../../../lib/direction-tree";
 import { useSidebarConversationTreeEnabled } from "../../../lib/sidebar-conversation-tree";
 import { hasVisibleDirectionChildren, resolveSidebarDirections, sidebarConversations, SidebarConversationRow, SidebarDirectionRow, SidebarDirectionsSection, SidebarMainChatTasks, type DirectionDragHeaderProps, type SidebarDirectionEntry } from "../../SidebarDirections";
 import { conversationPage } from "../../../lib/conversation-page";
@@ -440,7 +440,7 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
   const listedChats = useMemo(() => allConversations.filter((c) => c.session_id !== assistant?.main), [allConversations, assistant?.main]);
   const chatRoute = useCallback((c: Session) => conversationPage(c.session_id, c.machine_id, c.manager), []);
   const recentCount = convPlacement.recentLimit;
-  const treeRunningIds = useMemo(() => new Set(conversationNodes.filter((d) => d.running).map((d) => d.id)), [conversationNodes]);
+  const treeRunningIds = useMemo(() => new Set(conversationNodes.filter(directionExecuting).map((d) => d.id)), [conversationNodes]);
   const treeNeedsYouIds = useMemo(() => new Set(directionTree?.directions.filter((d) => !d.secretary && d.counts.needs_you).map((d) => d.id)), [directionTree]);
   const heldMainline = useHeldPersonaChats(
     mainline,
@@ -1355,7 +1355,7 @@ function PendingAgents({ route, reg, hover, go, onNewAgent, onNavigate, onShowAg
       {loaded && !rows.length && <p className="px-2 py-1.5 text-label text-ink-3">{t("work-entry.pending_empty")}</p>}
       {rows.map((row) => {
         const card = row.cards[0];
-        const label = card?.session_title || (row.session && sessionTitle(row.session)) || baseName(card?.cwd) || t("work-entry.pending_request");
+        const label = (card && cardChatName(card, row.session)) || (row.session && sessionTitle(row.session)) || baseName(card?.cwd) || t("work-entry.pending_request");
         const active = row.to.name === "request" ? route.name === "request" && route.id === row.to.id
           : row.to.name === "session" && showsSession(route, row.to.mid, row.to.sid);
         return <NavRow key={row.key} k={row.key} reg={reg} hover={hover} active={active} to={row.to}

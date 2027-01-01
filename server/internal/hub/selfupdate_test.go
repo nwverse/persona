@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
 )
@@ -39,6 +40,19 @@ func TestPlannedSwitchRequiresReportedEmptyFleet(t *testing.T) {
 	h.cfg.Machines = []MachineConfig{{ID: "missing"}}
 	if h.verifyIdleRoster(true) == nil {
 		t.Fatal("missing configured peer")
+	}
+}
+
+func TestPlannedSwitchMissingEntryKeepsAnEmptyIDInTheRosterScan(t *testing.T) {
+	h := newTestHub(t)
+	h.devices.upOpen = map[string]bool{h.devicesOwner(): true}
+	h.cfg.Machines = []MachineConfig{{ID: ""}, {ID: "missing-after-empty"}}
+	for _, reserve := range []bool{false, true} {
+		err := h.verifyIdleOf(reserve, func(string) bool { return true })
+		device, reason, ok := updateprogram.IdleRefusalParts(err)
+		if !ok || device != "" || reason != "missing_from_device_roster" {
+			t.Fatalf("reserve=%v: refusal = %v (%q, %q, %v), want the empty first missing entry preserved", reserve, err, device, reason, ok)
+		}
 	}
 }
 

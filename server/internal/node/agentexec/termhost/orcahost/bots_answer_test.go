@@ -71,7 +71,10 @@ func (l *listLocal) KeepBotQuestions(kept []orcawire.BotQuestion) {
 	l.mu.Unlock()
 }
 
-func (l *listLocal) BotsChanged() {
+func (l *listLocal) BotsChanged(ofBots map[string]proto.BotRef) {
+	if ofBots != nil {
+		return // it has none as nobody's
+	}
 	l.mu.Lock()
 	l.told++
 	l.mu.Unlock()
@@ -466,7 +469,7 @@ func TestOrcaItemAnswerSendIsAwaited(t *testing.T) {
 		answer := &orcawire.BotAnswer{Chat: orcaisotest.BotHome, Words: "Yes", Card: "orcaitem_1"}
 		b.bots.asks = map[string]*orcaItemAsk{"q": {retryAt: b.now(), answer: answer}}
 		ctx, cancel := context.WithCancel(t.Context())
-		b.offerItem(ctx, "q", orcaisotest.BotID, "p", proto.OrcaBotItem{})
+		b.offerItem(ctx, "q", itemPlace{session: "p", bot: proto.BotRef{ID: orcaisotest.BotID}}, proto.OrcaBotItem{})
 		synctest.Wait()
 		cancel()
 		stopped := make(chan struct{})

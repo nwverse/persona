@@ -1,56 +1,95 @@
 """Collect only Apple failure diagnostics, never source/configuration or keys."""
 
 import argparse
+from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 
 import apple_launch_diagnostics
+import apple_simulator_logs
 
 
 LOGS = ("simulator.log", "simulator-boot.log", "simulator-readiness.log",
         "regular-simulator.log", "regular-simulator-boot.log", "regular-readiness.log", "native-ssh-trace.log",
         "ios-unit.log", "ios-html-card.log", "ios-html-security.log",
-        "ios-visual-compact.log", "ios-visual-regular.log", "ios-about-regular.log",
         "vision-build.log", "vision-simulator.log", "vision-launch.log")
+# (regular, context, readiness log, observer folder, device) for each app-hosted readiness probe.
+PROBES = ((False, apple_launch_diagnostics.CONTEXT, "simulator-readiness.log", "live-readiness", "iPhone"),
+          (True, "regular-readiness-context.json", "regular-readiness.log", "live-regular-readiness", "regular iPad"))
+# The caller allows 180 seconds; simctl list (120), df (30) and the launch log (20) already
+# take 170 at worst, so both probes' summaries together stay within the remaining 10.
+POSTMORTEM_LOG_SECONDS = 4
 
 
-def collect(output, destination, runner=subprocess.run, scope="all"):
+def probe_context(output, regular, device, now):
+    """A validated context, or a fixed unavailable reason; never the rejected content."""
+    try:
+        context, start = apple_launch_diagnostics.owned_context(output, regular)
+        if start > now:
+            raise apple_launch_diagnostics.ScopeContextTimeError()
+        return context
+    except apple_launch_diagnostics.ScopeContextFieldsError:
+        return {"unavailable": f"{device} probe did not publish an owned regular-file context"}
+    except apple_launch_diagnostics.ScopeValidationError as error:
+        return {"unavailable": f"{device} probe context failed validation ({error.category})"}
+
+
+def started(output, scope, regular, name, log):
+    """The one predicate for which probes get context and postmortem evidence."""
+    if scope == "regular":
+        # The dedicated iPad diagnostic always reports its own probe, and only that probe.
+        return regular
+    return os.path.lexists(output / name) or (output / log).is_file()
+
+
+def retain_contexts(output, destination, scope, now):
+    """Keep each attempted probe's input context whether or not any log query succeeds."""
+    for regular, name, log, _, device in PROBES:
+        if not started(output, scope, regular, name, log):
+            continue  # This probe never started in this job.
+        data = json.dumps(probe_context(output, regular, device, now)) + "\n"
+        archive = destination / "readiness-context"
+        archive.mkdir(exist_ok=True)
+        apple_launch_diagnostics.publish(archive / name, data)
+        if scope == "regular":
+            # The dedicated iPad diagnostic also keeps its context at the artifact root.
+            # Never read the earlier iPhone's root context in this shared job output.
+            apple_launch_diagnostics.publish(destination / name, data)
+
+
+def postmortem_logs(output, destination, scope):
+    """One bounded simulator-side summary per started probe, before the simulators are deleted."""
+    for regular, name, log, folder, _ in PROBES:
+        if not started(output, scope, regular, name, log):
+            continue
+        live = destination / folder
+        if live.is_symlink():
+            continue
+        try:
+            apple_simulator_logs.collect(output, live, regular=regular, phase="postmortem",
+                                         timeout=POSTMORTEM_LOG_SECONDS)
+        except OSError:
+            print(f"apple-ci: {folder} simulator log summary could not be published")
+
+
+def collect(output, destination, runner=subprocess.run, scope="all", now=None):
     destination.mkdir(parents=True, exist_ok=True)
+    retain_contexts(output, destination, scope, now or datetime.now(timezone.utc))
     logs = LOGS if scope != "regular" else (
         "regular-simulator.log", "regular-simulator-boot.log", "regular-readiness.log")
     for path in [output / name for name in logs] + sorted(output.glob("runtimes-*.json")):
-        visual_required = path.name == "ios-about-regular.log" and (
-            output / "regular-visual-context.json").is_file()
-        if visual_required and (not path.is_file() or path.is_symlink()):
-            apple_launch_diagnostics.publish(
-                destination / "ios-about-regular.log.status.txt",
-                "unavailable: visual invocation started but its console log was not published\n")
-            raise RuntimeError("the required visual console log is missing")
         if path.is_file() and not path.is_symlink():
-            try:
-                shutil.copyfile(path, destination / path.name)
-            except OSError:
-                if visual_required:
-                    apple_launch_diagnostics.publish(
-                        destination / "ios-about-regular.log.status.txt",
-                        "unavailable: visual console log copy failed\n")
-                    raise RuntimeError("the required visual console log could not be included") from None
-                raise
-            if visual_required:
-                if not (destination / path.name).is_file():
-                    raise RuntimeError("the required visual console log could not be included")
-                apple_launch_diagnostics.publish(
-                    destination / "ios-about-regular.log.status.txt",
-                    "included: actual xcodebuild stdout and stderr\n")
+            shutil.copyfile(path, destination / path.name)
     for bundle in sorted(output.glob("*.xcresult")):
         if bundle.is_dir() and not bundle.is_symlink() and (scope != "regular" or bundle.name == "ios-regular-readiness.xcresult"):
             # Do not follow links out of a generated result bundle.
             shutil.copytree(bundle, destination / bundle.name, dirs_exist_ok=True,
                             ignore=lambda directory, names: [name for name in names
                                 if (Path(directory) / name).is_symlink()])
-    for name in ("live-readiness", "live-regular-readiness", "live-regular-visual"):
+    for name in ("live-readiness", "live-regular-readiness"):
         if scope == "regular" and name != "live-regular-readiness":
             continue
         source = output / "diagnostics" / name
@@ -69,16 +108,9 @@ def collect(output, destination, runner=subprocess.run, scope="all"):
             resources.mkdir(exist_ok=True)
             shutil.copyfile(path, resources / path.name)
     if scope != "regular":
-        apple_launch_diagnostics.collect(output, destination)
-    else:
         # The regular observer already retained its own scoped launch collection.
-        # Never read the earlier iPhone's root context in this shared job output.
-        try:
-            context = apple_launch_diagnostics.read_scope_file(output / "regular-readiness-context.json")
-            json.loads(context)
-        except (ValueError, TypeError):
-            context = '{"unavailable":"regular iPad probe did not publish an owned regular-file context"}\n'
-        apple_launch_diagnostics.publish(destination / "regular-readiness-context.json", context)
+        apple_launch_diagnostics.collect(output, destination)
+    postmortem_logs(output, destination, scope)
     commands = [
         ("simctl-list", ["xcrun", "simctl", "list", "--json"], 120, "json"),
         ("disk-space", ["df", "-h", str(output)], 30, "txt"),

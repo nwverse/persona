@@ -6,12 +6,14 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -22,7 +24,7 @@ import (
 // node/agentexec/modelswitch/model_screen_rules_test.go (W10-1b3).
 
 func TestShownModelHoldsThePickUntilTheTranscriptMovesOn(t *testing.T) {
-	n := &Node{modes: map[string]sessionModes{}}
+	n := &Node{}
 	if got := n.shownModel("a", "claude-sonnet-4"); got != "claude-sonnet-4" {
 		t.Errorf("no pick: %q", got)
 	}
@@ -35,9 +37,9 @@ func TestShownModelHoldsThePickUntilTheTranscriptMovesOn(t *testing.T) {
 		t.Errorf("transcript moved on: %q", got)
 	}
 	n.mu.Lock()
-	m := n.modes["a"]
-	m.Model.At = time.Now().Add(-2 * modelswitch.PendingModelTTL)
-	n.modes["a"] = m
+	aged := n.settings.ModelPick("a")
+	aged.At = time.Now().Add(-2 * modelswitch.PendingModelTTL)
+	n.settings.SetModelPick("a", aged)
 	n.mu.Unlock()
 	if got := n.shownModel("a", "claude-sonnet-4"); got != "claude-sonnet-4" {
 		t.Errorf("expired pick: %q", got)
@@ -92,7 +94,7 @@ func TestHerdrSetModelMapsATierAliasOnAGatewayProvider(t *testing.T) {
 			n, f, _ := herdrNode(t)
 			n.setManaged([]proto.ManagedLauncher{tc.l})
 			seedAgents(t, n, f, claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/m", ""))
-			n.state.put(sidA, sessionState{Launcher: "gw", Cwd: "/tmp/m"})
+			recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "gw", Cwd: "/tmp/m"})
 			empty, emptyANSI := screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi")
 			f.setScreens("w1:p1", empty, emptyANSI)
 			f.after(func(c herdrCall) {
@@ -212,11 +214,11 @@ func TestHerdrSetModelTakesALateSwitchFromTheTranscript(t *testing.T) {
 	if got := shownModelOf(t, n); got != "opus" {
 		t.Fatalf("shown once recorded: %q", got)
 	}
-	if got := n.ranExecution(sidA, sessionState{}).Model; got != "opus" {
+	if got := n.ranExecution(sidA, recordtest.View(t, sidA, recordtest.Row{}).LaunchRestore()).Model; got != "opus" {
 		t.Fatalf("the pick a later start goes on with: %q", got)
 	}
 	n.mu.Lock()
-	awaited := n.modes[sidA].Awaited
+	awaited := n.settings.AwaitedModel(sidA)
 	n.mu.Unlock()
 	if awaited != nil {
 		t.Fatal("still awaited after it was taken")
@@ -228,11 +230,9 @@ func TestHerdrSetModelTakesALateSwitchFromTheTranscript(t *testing.T) {
 			t.Fatal("confirmed with nothing to go by")
 		}
 		n.mu.Lock()
-		m := n.modes[sidA]
-		late := *m.Awaited
+		late := n.settings.AwaitedModel(sidA)
 		late.At = time.Now().Add(-2 * modelswitch.AwaitedModelTTL)
-		m.Awaited = &late
-		n.modes[sidA] = m
+		n.settings.SetAwaitedModel(sidA, late)
 		n.mu.Unlock()
 		record("opus")
 		if got := shownModelOf(t, n); got != "claude-sonnet-4" {
@@ -245,7 +245,7 @@ func TestHerdrSetModelTakesALateSwitchFromTheTranscript(t *testing.T) {
 			t.Fatal("confirmed with nothing to go by")
 		}
 		n.mu.Lock()
-		path := n.modes[sidA].Awaited.Path
+		path := n.settings.AwaitedModel(sidA).Path
 		n.mu.Unlock()
 		file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
 		if err != nil {
@@ -261,7 +261,7 @@ func TestHerdrSetModelTakesALateSwitchFromTheTranscript(t *testing.T) {
 		}
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		if n.modes[sidA].Awaited != nil {
+		if n.settings.AwaitedModel(sidA) != nil {
 			t.Fatal("still awaited past the bound")
 		}
 	})
@@ -270,7 +270,7 @@ func TestHerdrSetModelTakesALateSwitchFromTheTranscript(t *testing.T) {
 		if err := setModel(t, n, sidA, "opus"); err == nil {
 			t.Fatal("confirmed with nothing to go by")
 		}
-		n.noteSwitchedModel(sidA, proto.PendingSwitch{}) // the session moved to another launcher's process
+		switchConnection{n}.NoteSwitchedModel(sidA, proto.PendingSwitch{}) // the session moved to another launcher's process
 		record("opus")
 		if got := shownModelOf(t, n); got == "opus" {
 			t.Fatalf("the old process's switch shows on the new launcher: %q", got)
@@ -283,7 +283,7 @@ func TestHerdrSetModelTakesALateSwitchFromTheTranscript(t *testing.T) {
 		}
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		if n.modes[sidA].Awaited != nil {
+		if n.settings.AwaitedModel(sidA) != nil {
 			t.Fatal("a refused switch is awaited")
 		}
 	})
@@ -515,7 +515,7 @@ func TestSetModelAndModesRefusesPluginDuringSwitch(t *testing.T) {
 	}
 	n.ccPlugins.Mu.Unlock()
 
-	done := n.markSwitching(sidA)
+	done := n.books().Switches().Mark(sidA)
 	defer done()
 
 	_, _, _, err := n.setModelAndModes(context.Background(), sidA, "opus", "", "high", false, nil)
@@ -527,5 +527,46 @@ func TestSetModelAndModesRefusesPluginDuringSwitch(t *testing.T) {
 	n.ccPlugins.Mu.Unlock()
 	if queued {
 		t.Fatal("plugin settings were queued while session was switching launchers")
+	}
+}
+
+// The ultracode switch goes by the model picked in the app before the transcript says it: a refusal for one model does
+// not stand once another was picked.
+func TestHerdrUltracodeRejectionAndModelChange(t *testing.T) {
+	n, f, home := herdrNode(t)
+	cwd := mkdir(t, filepath.Join(home, "project"))
+	path := writeTranscript(t, home, cwd, sidA, time.Now(), `{"type":"assistant","timestamp":"2026-01-01T00:00:00Z","version":"2.1.318","message":{"model":"sonnet","content":[{"type":"text","text":"Done"}]}}`)
+	n.localTranscripts.Paths().SetNow(sidA, path)
+	seedAgents(t, n, f, claudeAgent(sidA, proto.StatusDone, "w1:p1", "w1:t1", "w1", cwd, ""))
+	plain, ansi := screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi")
+	f.setScreens("w1:p1", plain, ansi)
+	f.after(func(c herdrCall) {
+		if c.Method == "agent.prompt" {
+			f.setScreens("w1:p1", plain+"\n❯ /effort ultracode on\n  ⎿ Ultracode isn't available on Sonnet. Switch to Opus to use it.\n", ansi)
+		}
+	})
+	ask := func() error {
+		_, err := request(t, n, "session.ultracode", map[string]any{"session_id": sidA, "ultracode": true})
+		return err
+	}
+	if err := ask(); err == nil || !strings.Contains(err.Error(), "Sonnet") {
+		t.Fatalf("refusal: %v", err)
+	}
+	before := len(f.trace("agent.prompt"))
+	if err := ask(); err == nil {
+		t.Fatal("retry on rejected model accepted")
+	}
+	if len(f.trace("agent.prompt")) != before {
+		t.Fatal("repeated unsupported command")
+	}
+	n.noteModel(sidA, "opus", "sonnet")
+	f.setScreens("w1:p1", plain, ansi)
+	f.after(func(c herdrCall) {
+		if c.Method == "agent.prompt" {
+			f.setScreens("w1:p1", plain+"\n❯ /effort ultracode on\n  ⎿ Ultracode on (this session only): dynamic workflows on every task. Effort stays high.\n", ansi)
+		}
+	})
+	if err := ask(); err != nil {
+		t.Fatalf("model changed before transcript: %v", err)
 	}
 }

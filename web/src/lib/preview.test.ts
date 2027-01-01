@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import { commentBlock, parseCommentBlock } from "./comments";
 import {
   addressOf, canvasFit, commandLine, DIRECT_IFRAME_SANDBOX, DIRECT_LOAD_TIMEOUT_MS, directOriginURL, editCommand, elementQuote,
-  frameImageMime, initialPreviewMode, keyMessage, localhostLink, modsOf, normalizeSelectOpen, parseBinary, parseDirectNav,
-  parsePreviewGrant, parseUnreachableMessage, placeSelectPopup, prettyHTML, PREVIEW_ORIGIN_FEATURE, previewOptions, previewPortKey,
-  previewProblems, previewSocketURL, safeExternal, stepSelectOption, toPage, type PickedElement, type PreviewServers,
+  frameImageMime, frameLogicalSize, frameMatchesViewport, initialPreviewMode, keyMessage, localhostLink, modsOf, normalizeSelectOpen, parseBinary,
+  parseDirectNav, parsePreviewGrant, parseUnreachableMessage, placeSelectPopup, prettyHTML, PREVIEW_MAX_DPR, PREVIEW_MAX_HEIGHT,
+  PREVIEW_MAX_WIDTH, PREVIEW_MIN_SIDE, PREVIEW_ORIGIN_FEATURE, PREVIEW_RESIZE_DEBOUNCE_MS, previewOptions, previewPortKey,
+  previewProblems, previewSocketURL, previewURLOrigin, previewViewportSize, remotePreviewSocketURL, safeExternal, samePreviewSize,
+  stepSelectOption, toPage, type PickedElement, type PreviewServers,
 } from "./preview";
 
 const res: PreviewServers = {
@@ -69,16 +71,80 @@ describe("the socket", () => {
   });
 
   it("computes high-DPI canvas display size and aligns desktop physical pixels without shrinking on 3x", () => {
-    // 2x desktop: exact 1:1 physical pixel alignment
-    expect(canvasFit({ w: 600.4, h: 800.7 }, { w: 600, h: 800 }, { mobile: false, dpr: 2, backing: { w: 1200, h: 1600 } })).toEqual({ w: 600, h: 800, scale: 1 });
-    // Fractional 1.5x desktop where node truncated int(543 * 1.5) = 814: align display to backing / dpr
-    const frac = canvasFit({ w: 543, h: 700 }, { w: 543, h: 700 }, { mobile: false, dpr: 1.5, backing: { w: 814, h: 1050 } });
-    expect(frac.w * 1.5).toBeCloseTo(814, 5);
-    expect(frac.h * 1.5).toBeCloseTo(1050, 5);
+    // 2x desktop: exact 1:1 CSS layout box
+    expect(canvasFit({ w: 600.4, h: 800.7 }, { w: 600, h: 800 }, { mobile: false, dpr: 2 })).toEqual({ w: 600, h: 800, scale: 1 });
+    // Fractional 1.5x desktop: CSS layout stays the requested logical viewport, independent of backing pixel rounding
+    expect(canvasFit({ w: 543, h: 700 }, { w: 543, h: 700 }, { mobile: false, dpr: 1.5 })).toEqual({ w: 543, h: 700, scale: 1 });
     // 3x display with 2x-capped backing must keep full CSS layout size
-    expect(canvasFit({ w: 600, h: 800 }, { w: 600, h: 800 }, { mobile: false, dpr: 3, backing: { w: 1200, h: 1600 } })).toEqual({ w: 600, h: 800, scale: 1 });
+    expect(canvasFit({ w: 600, h: 800 }, { w: 600, h: 800 }, { mobile: false, dpr: 3 })).toEqual({ w: 600, h: 800, scale: 1 });
     // Phone mode scales proportionally into panel area
-    expect(canvasFit({ w: 300, h: 600 }, { w: 390, h: 844 }, { mobile: true, dpr: 2, backing: { w: 780, h: 1688 } })).toEqual({ w: 277, h: 600, scale: 600 / 844 });
+    expect(canvasFit({ w: 300, h: 600 }, { w: 390, h: 844 }, { mobile: true, dpr: 2 })).toEqual({ w: 277, h: 600, scale: 600 / 844 });
+    // A smaller panel shrinks proportionally; the box never depends on a transient frame/backing size
+    expect(canvasFit({ w: 300, h: 600 }, { w: 600, h: 800 }, { mobile: false, dpr: 2 })).toEqual({ w: 300, h: 400, scale: 0.5 });
+  });
+
+  it("derives one clamped logical viewport for layout, resize messages and stale-frame rejection", () => {
+    expect(PREVIEW_RESIZE_DEBOUNCE_MS).toBeGreaterThanOrEqual(200);
+    expect(PREVIEW_RESIZE_DEBOUNCE_MS).toBeLessThanOrEqual(250);
+    expect(previewViewportSize(null, false, 2)).toBeNull();
+    expect(previewViewportSize({ w: 600.9, h: 800.2 }, false, 2)).toEqual({ w: 600, h: 800, dpr: 2, mobile: false });
+    expect(previewViewportSize({ w: 10, h: 99999 }, false, 0.5)).toEqual({
+      w: PREVIEW_MIN_SIDE, h: PREVIEW_MAX_HEIGHT, dpr: 1, mobile: false,
+    });
+    expect(previewViewportSize({ w: 99999, h: 10 }, false, 3)).toEqual({
+      w: PREVIEW_MAX_WIDTH, h: PREVIEW_MIN_SIDE, dpr: PREVIEW_MAX_DPR, mobile: false,
+    });
+    expect(previewViewportSize({ w: 600, h: 800 }, true, 2)).toEqual({ w: 390, h: 844, dpr: 2, mobile: true });
+
+    expect(samePreviewSize({ w: 600, h: 800, dpr: 2, mobile: false }, { w: 600, h: 800, dpr: 2, mobile: false })).toBe(true);
+    expect(samePreviewSize({ w: 600, h: 800, dpr: 2, mobile: false }, { w: 600, h: 800, dpr: 2, mobile: true })).toBe(false);
+    expect(samePreviewSize({ w: 600, h: 800, dpr: 2, mobile: false }, { w: 601, h: 800, dpr: 2, mobile: false })).toBe(false);
+
+    expect(frameMatchesViewport({ w: 600, h: 800 }, { w: 600, h: 800 })).toBe(true);
+    expect(frameMatchesViewport({ w: 1200, h: 1600 }, { w: 600, h: 800 })).toBe(false);
+    expect(frameMatchesViewport({ w: 600, h: 800 }, null)).toBe(true);
+  });
+
+  it("accepts legacy physical-pixel frame headers from pre-change nodes and normalizes them to the logical viewport", () => {
+    const viewport = { w: 600, h: 800, dpr: 2 };
+    // Current nodes: exact logical CSS dimensions.
+    expect(frameLogicalSize({ w: 600, h: 800 }, viewport)).toEqual({ w: 600, h: 800 });
+    // Pre-change nodes: Math.round(size * dpr) physical pixel headers on high-DPI displays.
+    expect(frameLogicalSize({ w: 1200, h: 1600 }, viewport)).toEqual({ w: 600, h: 800 });
+    expect(frameMatchesViewport({ w: 1200, h: 1600 }, viewport)).toBe(true);
+    expect(frameLogicalSize({ w: 390 * 2, h: 844 * 2 }, { w: 390, h: 844, dpr: 2, mobile: true })).toEqual({ w: 390, h: 844 });
+    // Fractional DPR physical dimensions round the same way the socket URL rounds the logical size and allow the
+    // same +/-1 px screencast metadata rounding as the node's own viewport check.
+    expect(frameLogicalSize({ w: 815, h: 1050 }, { w: 543, h: 700, dpr: 1.5 })).toEqual({ w: 543, h: 700 });
+    expect(frameLogicalSize({ w: 814, h: 1049 }, { w: 543, h: 700, dpr: 1.5 })).toEqual({ w: 543, h: 700 });
+    expect(frameLogicalSize({ w: 816, h: 1051 }, { w: 543, h: 700, dpr: 1.5 })).toEqual({ w: 543, h: 700 });
+    // dpr 1.25: 640 * 1.25 = 800; 333 * 1.25 = 416.25 -> 416. +/-1 is accepted, 2 px off is stale.
+    const dpr125 = { w: 640, h: 333, dpr: 1.25 };
+    expect(frameLogicalSize({ w: 800, h: 416 }, dpr125)).toEqual({ w: 640, h: 333 });
+    expect(frameLogicalSize({ w: 799, h: 415 }, dpr125)).toEqual({ w: 640, h: 333 });
+    expect(frameLogicalSize({ w: 801, h: 417 }, dpr125)).toEqual({ w: 640, h: 333 });
+    expect(frameLogicalSize({ w: 798, h: 416 }, dpr125)).toBeNull();
+    expect(frameLogicalSize({ w: 800, h: 418 }, dpr125)).toBeNull();
+    // dpr 1.333: 666 * 1.333 = 887.778 -> 888; 333 * 1.333 = 443.889 -> 444.
+    const dpr1333 = { w: 666, h: 333, dpr: 1.333 };
+    expect(frameLogicalSize({ w: 888, h: 444 }, dpr1333)).toEqual({ w: 666, h: 333 });
+    expect(frameLogicalSize({ w: 887, h: 443 }, dpr1333)).toEqual({ w: 666, h: 333 });
+    expect(frameLogicalSize({ w: 889, h: 445 }, dpr1333)).toEqual({ w: 666, h: 333 });
+    expect(frameLogicalSize({ w: 886, h: 444 }, dpr1333)).toBeNull();
+    expect(frameLogicalSize({ w: 888, h: 446 }, dpr1333)).toBeNull();
+    // Physical headers are not accepted when the requested DPR is 1.
+    expect(frameLogicalSize({ w: 1200, h: 1600 }, { w: 600, h: 800, dpr: 1 })).toBeNull();
+    // The +/-1 tolerance is only for the legacy physical branch; logical headers stay exact.
+    expect(frameLogicalSize({ w: 601, h: 800 }, viewport)).toBeNull();
+    // Genuinely stale dimensions from a previous viewport still fail closed (more than 1 px off).
+    expect(frameLogicalSize({ w: 1000, h: 1400 }, viewport)).toBeNull();
+    expect(frameLogicalSize({ w: 600, h: 801 }, viewport)).toBeNull();
+    expect(frameLogicalSize({ w: 1200, h: 1602 }, viewport)).toBeNull();
+    expect(frameLogicalSize({ w: 1202, h: 1600 }, viewport)).toBeNull();
+    expect(frameLogicalSize({ w: 1198, h: 1600 }, viewport)).toBeNull();
+    expect(frameLogicalSize({ w: 1200, h: 1600 }, { w: 500, h: 700, dpr: 2 })).toBeNull();
+    // Without a viewport the frame's own dimensions are the logical size (as before).
+    expect(frameLogicalSize({ w: 640, h: 480 }, null)).toEqual({ w: 640, h: 480 });
   });
 
   it("normalizes, positions, and navigates select_open popups", () => {
@@ -124,6 +190,11 @@ describe("input", () => {
     expect(toPage(200, 100, rect, { w: 800, h: 400 })).toEqual({ x: 400, y: 200 });
     expect(toPage(0, 0, rect, { w: 800, h: 400 })).toEqual({ x: 0, y: 0 });
     expect(toPage(9999, 9999, rect, { w: 800, h: 400 })).toEqual({ x: 800, y: 400 });
+    // Phone mode: the scaled CSS box maps exactly onto the logical 390x844 page.
+    const phoneRect = { left: 10, top: 20, width: 369, height: 800 };
+    expect(toPage(194.5, 420, phoneRect, { w: 390, h: 844 })).toEqual({ x: 195, y: 422 });
+    expect(toPage(10, 20, phoneRect, { w: 390, h: 844 })).toEqual({ x: 0, y: 0 });
+    expect(toPage(379, 820, phoneRect, { w: 390, h: 844 })).toEqual({ x: 390, y: 844 });
   });
 
   it("sends characters with their text, other keys without", () => {
@@ -311,5 +382,32 @@ describe("isolated preview origin helpers", () => {
     expect(parseDirectNav("//evil.example.com/x", 5173)).toEqual({ kind: "invalid" });
     expect(parseDirectNav("javascript:alert(1)", 5173)).toEqual({ kind: "invalid" });
     expect(parseDirectNav("   ", 5173)).toEqual({ kind: "invalid" });
+  });
+});
+
+describe("remote URL preview socket", () => {
+  it("addresses /preview/connect with url and optional allow_private_network", () => {
+    const size = { w: 800, h: 600, dpr: 2, mobile: false };
+    const strict = new URL(remotePreviewSocketURL({ protocol: "https:", host: "hub.example" }, "m 1", "https://example.com/a?b=1#c", false, size));
+    expect(strict.pathname).toBe("/api/v1/machines/m%201/preview/connect");
+    expect(strict.protocol).toBe("wss:");
+    expect(strict.searchParams.get("url")).toBe("https://example.com/a?b=1#c");
+    expect(strict.searchParams.get("allow_private_network")).toBeNull();
+    expect(strict.searchParams.get("port")).toBeNull();
+    expect(strict.searchParams.get("w")).toBe("800");
+
+    const allowed = new URL(remotePreviewSocketURL({ protocol: "http:", host: "localhost:3000" }, "m1", "http://127.0.0.1:8080/", true, { ...size, mobile: true }));
+    expect(allowed.protocol).toBe("ws:");
+    expect(allowed.searchParams.get("allow_private_network")).toBe("1");
+    expect(allowed.searchParams.get("mobile")).toBe("1");
+    expect(allowed.searchParams.get("url")).toBe("http://127.0.0.1:8080/");
+  });
+
+  it("shows only the safe origin of an http(s) URL", () => {
+    expect(previewURLOrigin("https://user:pass@example.com:8443/a?b=1#c")).toBe("https://example.com:8443");
+    expect(previewURLOrigin(" http://example.com/ ")).toBe("http://example.com");
+    expect(previewURLOrigin("javascript:alert(1)")).toBeNull();
+    expect(previewURLOrigin("file:///etc/passwd")).toBeNull();
+    expect(previewURLOrigin("not a url")).toBeNull();
   });
 });

@@ -327,7 +327,7 @@ func (r *restartHandoffRig) managerHost() ManagerHost {
 	h.NewWorktreeFn = func(_ context.Context, _ string, stageIndex int, _, cwd string, _ WorkspacePermit) (string, error) {
 		return fmt.Sprintf("%s-wt-%d", cwd, stageIndex), nil
 	}
-	h.StartWorkerFn = func(_ context.Context, _ string, resolved assistantwire.ResolvedLaunchWire, _, _ any, _, _ string, key proto.StartIdempotencyKey) (proto.Session, error) {
+	h.StartWorkerFn = func(_ context.Context, _ string, _ assistantwire.RolePipelineStage, resolved assistantwire.ResolvedLaunchWire, _, _ any, _, _ string, key proto.StartIdempotencyKey) (proto.Session, error) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if r.startErr != nil {
@@ -1274,6 +1274,48 @@ func TestAutomaticReworkKeepsProducerCheckout(t *testing.T) {
 			ss, ok := StageSessionFor(rig.doc(), 0)
 			if !ok || ss.Cwd != repo || ss.Worktree != tc.worktree || ss.MachineID != "box" || ss.SessionID == "writer" || ss.SessionID == "review" {
 				t.Fatalf("expected a fresh writer in %s, got session=%s cwd=%s worktree=%t", repo, ss.SessionID, ss.Cwd, ss.Worktree)
+			}
+		})
+	}
+}
+
+func TestReworkRequiresLatestWriterCheckout(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		linked    bool
+		latestCwd string
+	}{
+		{"linked reviewer, missing checkout", true, ""},
+		{"released reviewer, missing checkout", false, ""},
+		{"linked reviewer, latest checkout", true, "/latest"},
+		{"released reviewer, latest checkout", false, "/latest"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := testPipeline(t, 2)
+			p.Current, p.State = 1, assistantwire.RolePipelineStateRework
+			p.Stages[1].Worktree = true
+			p.StageSessions = []assistantwire.RolePipelineStageSession{
+				{StageIndex: 1, MachineID: "box", SessionID: "old", Cwd: "/old"},
+				{StageIndex: 1, MachineID: "box", SessionID: "writer", Cwd: tc.latestCwd, Worktree: true},
+				{StageIndex: 2, MachineID: "box", SessionID: "review", Cwd: "/review", ReadOnly: true},
+			}
+			rig := newRestartHandoffRig(t, p)
+			rig.active, rig.activeSession, rig.activeCwd = tc.linked, "review", "/test/.persona/assistant"
+			plan, err := PlanStageDispatch(t.Context(), rig.managerHost(), "t1", p, p.Current, time.Now())
+			if tc.latestCwd == "" {
+				if !errors.Is(err, ErrConflict) || plan != nil {
+					t.Fatalf("missing latest writer checkout: got plan %+v, error %v, want nil and ErrConflict", plan, err)
+				}
+				return
+			}
+			if err != nil || plan == nil {
+				t.Fatalf("expected a rework plan, got %+v, %v", plan, err)
+			}
+			if plan.Prev.Cwd != tc.latestCwd || !plan.Prev.Worktree {
+				t.Fatalf("expected the latest writer's worktree at %q, got %+v", tc.latestCwd, plan.Prev)
+			}
+			if plan.Target.Cwd != tc.latestCwd || !plan.Target.Worktree || plan.Resolved.Workdir != tc.latestCwd {
+				t.Fatalf("expected dispatch in %q, got target %+v, workdir %q", tc.latestCwd, plan.Target, plan.Resolved.Workdir)
 			}
 		})
 	}

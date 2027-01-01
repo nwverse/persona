@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -159,7 +161,7 @@ func TestTodosV2RuntimeLoopsPRStatusEventAndBlockedByPREndToEnd(t *testing.T) {
 		t.Fatalf("expected blocker for %s to be resolved, still active: %+v", prURL1, rem)
 	}
 	s.supervise.mu.Lock()
-	sig, hasWake := s.supervise.pending[waiterTodoID+"|"+sigBlockersUnblocked]
+	sig, hasWake := s.supervise.pending[waiterTodoID+"|"+supervisequeue.SigBlockersUnblocked]
 	s.supervise.mu.Unlock()
 	if !hasWake || sig.Key == "" {
 		t.Fatalf("expected blockers_unblocked wake for %s, got has=%t sig=%+v", waiterTodoID, hasWake, sig)
@@ -213,11 +215,11 @@ func TestTodosV2RuntimeLoopsPRStatusEventAndBlockedByPREndToEnd(t *testing.T) {
 	}
 
 	// Install PR fetcher reporting prURL2 merged, then run periodic superviseWatch fallback sweep.
-	s.setTodoBlockerPRFetcher(func(_ context.Context, targetRef string) (todoBlockerPRFact, bool) {
+	s.setTodoBlockerPRFetcher(func(_ context.Context, targetRef string) (todobook.BlockerPRFact, bool) {
 		if targetRef == prURL2 {
-			return todoBlockerPRFact{URL: prURL2, State: "merged", Merged: true, CheckedAt: time.Now()}, true
+			return todobook.NewBlockerPRFact(prURL2, "merged", time.Now()), true
 		}
-		return todoBlockerPRFact{}, false
+		return todobook.BlockerPRFact{}, false
 	})
 	s.superviseWatch(ctx, time.Now())
 
@@ -293,8 +295,8 @@ func TestTodosV2RuntimeLoopsReconcileWithSavedOptOut(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s.setTodoBlockerPRFetcher(func(_ context.Context, _ string) (todoBlockerPRFact, bool) {
-		return todoBlockerPRFact{}, false
+	s.setTodoBlockerPRFetcher(func(_ context.Context, _ string) (todobook.BlockerPRFact, bool) {
+		return todobook.BlockerPRFact{}, false
 	})
 
 	s.superviseWatch(ctx, time.Now())

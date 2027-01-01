@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -22,8 +25,7 @@ func testHerdrNode(dir string) *Node {
 		logger: log.New(io.Discard, "", 0),
 		panes:  panes.SeededForTest(nil, map[string]host.Agent{}, nil),
 		hooks:  newHookTurns(),
-		cdirs:  newClaudeDirs(),
-		state:  newState(),
+		state:  newRecords(),
 	}
 }
 
@@ -47,8 +49,28 @@ func TestBlockedHerdrSessionsPersistAndConfigure(t *testing.T) {
 	if !n.herdrSessionIDBlocked(sid) {
 		t.Fatal("live session in @agent pane should be remembered as blocked")
 	}
-	if !n.listBlockedIn(sid, "/work/repo", nil) || !n.restBlocked(sid, "/work/repo", nil) || !n.sessionBlocked(sid, "/work/repo") {
-		t.Fatal("listBlocked/restBlocked/sessionBlocked should block remembered session ID")
+	if !n.listBlockedIn(sid, "/work/repo", nil) || !n.restBlocked(sid, "/work/repo", nil) || !n.Blocked(sid, "/work/repo") {
+		t.Fatal("listBlocked/restBlocked/Blocked should block remembered session ID")
+	}
+
+	// Every list names the session again: that writes nothing and keeps the offline list. A new one does both.
+	path := filepath.Join(dir, termherdr.BlockedSessionsFile)
+	noted := func(id string) (saved, forgot bool) {
+		_ = os.Remove(path)
+		offlineCache.Lock()
+		offlineCache.at = time.Now()
+		offlineCache.Unlock()
+		n.noteHerdrSessionID(id, "agent")
+		_, err := os.Stat(path)
+		offlineCache.Lock()
+		defer offlineCache.Unlock()
+		return err == nil, offlineCache.at.IsZero()
+	}
+	if saved, forgot := noted(sid); saved || forgot {
+		t.Fatalf("a session noted again: saved %v, dropped the offline list %v", saved, forgot)
+	}
+	if saved, forgot := noted("0e000000-0000-4000-8000-0000000000dd"); !saved || !forgot {
+		t.Fatalf("a new session: saved %v, dropped the offline list %v", saved, forgot)
 	}
 
 	// Null or omitted herdr_sessions_blocked leaves the persisted list alone.

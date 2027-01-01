@@ -218,7 +218,8 @@ final class HubLink: Identifiable {
     /// A new socket must supply its own grants, even when it reuses the same credential.
     private var awaitingHello = true
     var isAwaitingHello: Bool { awaitingHello }
-    var currentFeatures: Set<String> { !awaitingHello && surfaceCapabilitiesConfig == config ? features : [] }
+    private var hasCurrentHello: Bool { !awaitingHello && surfaceCapabilitiesConfig == config }
+    var currentFeatures: Set<String> { hasCurrentHello ? features : [] }
 
     func awaitModuleHello() -> Bool {
         guard !awaitingHello else { return false }
@@ -232,10 +233,9 @@ final class HubLink: Identifiable {
         var c = APIClient(config: config, group: group)
         c.requestRoute = { [weak live] in try await live?.waitForRoute() }
         c.extensionsAPI = hello.features.isEmpty ? Self.remembersExtensions(group) : features.contains("extensions")
-        let helloRoutes = TaskRouteFeatures(features)
-        c.helloTaskRouteFeatures = helloRoutes
+        if hasCurrentHello { c.helloTaskRouteFeatures = TaskRouteFeatures(features) }
         if let roster = managerRoster() {
-            let routes = roster.taskRouteFeatures(hello: helloRoutes)
+            let routes = roster.taskRouteFeatures(hello: c.helloTaskRouteFeatures)
             TaskRouteCapabilities.apply(managers: routes.managers, defaultManager: routes.defaultManager, to: &c)
         }
         c.sessionLookup = features.contains("sessions_lookup")
@@ -518,9 +518,14 @@ extension AppModel {
     /// Persona page shows (`APIClient.showing`).
     func api(_ group: String) -> APIClient? {
         #if DEBUG
-        if let apiForTests { return apiForTests }
+        if var client = apiForTests {
+            if client.bots == nil { client.bots = botBlocks }
+            return client
+        }
         #endif
-        return link(group)?.api.showing(assistantPick(in: group))
+        var client = link(group)?.api.showing(assistantPick(in: group))
+        client?.bots = botBlocks
+        return client
     }
 
     /// Back in the app: every group's socket opens again.
@@ -704,7 +709,7 @@ extension AppModel {
                 link.routePromotion = nil
                 if promotion.generation == link.live.generation, promotion.path == self.connection.pathGeneration,
                    candidates.contains(promotion.sample.candidate), !tunnels.contains(where: \.always),
-                   HubTransport.via(promotion.sample.candidate.url) == nil {
+                   HubTransport.via(promotion.sample.candidate.url, pairing: promotion.sample.candidate.config.routeID) == nil {
                     self.attemptAnswered(group, [promotion.sample], since: start)
                     return promotion.sample.candidate.config
                 }
@@ -876,7 +881,7 @@ extension AppModel {
         guard routesInForeground, connection.networkUp, !link.isDemo, !link.live.suspended,
               link.live.state == .connected, let config = link.live.currentConfig else { return false }
         // A fallback tunnel has its own direct recovery watcher. An always-on tunnel must retain control.
-        return HubTransport.via(config.url) == nil && !hubTunnels(link.group).contains(where: \.always)
+        return HubTransport.via(config.url, pairing: config.routeID) == nil && !hubTunnels(link.group).contains(where: \.always)
     }
 
     func recheckDirectRoutes<C: Clock>(_ link: HubLink, clock: C = ContinuousClock()) async where C.Duration == Duration {
@@ -1018,7 +1023,7 @@ extension AppModel {
                 ? addressBoard.didAnswer(group, config.url)
                 : addressBoard.takeAnswered(group, config.url)
             if let dial = link.routeDial, dial.generation == link.live.generation, dial.path == connection.pathGeneration,
-               verified, HubTransport.via(config.url) == nil {
+               verified, HubTransport.via(config.url, pairing: config.routeID) == nil {
                 let candidates = HubRoute.candidates(registry, group: group)
                 if !HubRoute.usesManualOrder(candidates),
                    let candidate = candidates.first(where: { HubRoute.key($0.url) == HubRoute.key(config.url) }) {
@@ -1107,6 +1112,9 @@ extension AppModel {
         forgetGroups([group])
         if removedCurrent { hubChanged() }
         pushWatchConfigs()
+        #if os(iOS)
+        LiveActivityController.shared.pairingRecovered()
+        #endif
     }
 
     /// One hub of a group goes (the group stays with its other hubs). Its last hub: the group goes.
@@ -1154,6 +1162,12 @@ extension AppModel {
         guard let i = registry.hubs.firstIndex(where: { $0.id == id }) else { return }
         var r = registry
         change(&r.hubs[i])
+        // A first or last tunnel changes the primary's routing scope, even before the next dial.
+        let updated = r.hubs[i]
+        if registry.hubs[i].config.routeID != updated.config.routeID,
+           r.primary(updated.group)?.id == id, let link = link(updated.group) {
+            link.fallback = link.fallback.scoped(to: updated.config.routeID)
+        }
         registry = r
         saveRegistry(r)
     }
@@ -1199,7 +1213,7 @@ extension AppModel {
 
     private func quietless(_ fleet: FleetState, group: String) -> FleetState {
         let blocked = Set(pendingInteractions.filter { $0.group == group && $0.requiresInput }.map(\.id))
-        return fleet.leavingOut { item in
+        return withholdingBlocked(fleet, group: group).leavingOut { item in
             guard let k = item.key else { return false }
             return isQuiet(SessionKey(group: group, machineID: k.machine, sessionID: k.session))
         }.hidingQuickApprove(for: blocked)

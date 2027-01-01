@@ -63,10 +63,7 @@ func (p *flowPort) count(what string) int {
 
 type noSessions struct{}
 
-func (noSessions) Read(fn func(cardbook.SessionStates))               { fn(noSessions{}) }
-func (noSessions) Published(string, string) (string, time.Time, bool) { return "", time.Time{}, false }
-func (noSessions) OnTurn(string, string) bool                         { return false }
-func (noSessions) PlanState(string, string) (bool, string)            { return false, "" }
+func (noSessions) OnTurn(string, string) bool { return false }
 
 func (p *flowPort) Cards() *cardbook.Book          { return &p.cards }
 func (p *flowPort) SessionList() cardbook.Sessions { return noSessions{} }
@@ -83,29 +80,39 @@ func (p *flowPort) DispatchConversationScheduled(context.Context, string, string
 	p.did("scheduled?")
 	return p.scheduled
 }
-func (p *flowPort) StartApprovalJournal(context.Context, proto.Interaction, time.Time) error {
+func (p *flowPort) Journal() (JournalSteps, JournalPort) { return p, nil }
+
+func (p *flowPort) Start(_ JournalPort, _ context.Context, _ proto.Interaction, _ time.Time) error {
 	p.did("journal start")
 	if p.startJournal != nil {
 		return p.startJournal()
 	}
 	return nil
 }
-func (p *flowPort) UpdateInteractionDeadline(context.Context, string, time.Time, time.Time) error {
-	p.did("deadline")
+func (p *flowPort) Started(_ JournalPort, _ context.Context, _ proto.Interaction) error {
+	p.did("journal started")
 	return nil
 }
-func (p *flowPort) UpdatePreparedExpiry(context.Context, *cardbook.Card, time.Time) error {
-	p.did("expiry")
-	return nil
-}
-func (p *flowPort) JournalAborted(context.Context, proto.Interaction) {
+func (p *flowPort) Aborted(_ JournalPort, _ context.Context, _ proto.Interaction) {
 	p.did("journal aborted")
 	if p.aborted != nil {
 		p.aborted()
 	}
 }
-func (p *flowPort) JournalStarted(context.Context, proto.Interaction) error {
-	p.did("journal started")
+func (p *flowPort) Applying(_ JournalPort, _ context.Context, _ proto.Interaction) error {
+	p.did("journal applying")
+	return nil
+}
+func (p *flowPort) Finished(_ JournalPort, _ context.Context, _ proto.Interaction, status, _ string, _ bool) JournalEntry {
+	p.did("journal finished")
+	p.reported = status
+	return JournalEntry{}
+}
+func (p *flowPort) Record(_ platform.Base, _ context.Context, _ proto.Interaction) (JournalEntry, bool, error) {
+	return JournalEntry{}, false, nil
+}
+func (p *flowPort) UpdateInteractionDeadline(context.Context, string, time.Time, time.Time) error {
+	p.did("deadline")
 	return nil
 }
 func (p *flowPort) PrepareClarifySend(context.Context, proto.Interaction, string, string, string, *ClarificationOrigin) (ClarifySend, error) {
@@ -115,8 +122,6 @@ func (p *flowPort) PrepareClarifySend(context.Context, proto.Interaction, string
 func (p *flowPort) UserSpoke(context.Context, string, string) { p.did("user spoke") }
 func (p *flowPort) JustMeSent(string, string)                 { p.did("just me") }
 func (p *flowPort) SameMachine(a, b string) bool              { return a == b }
-func (p *flowPort) RandomHex(int) string                      { return "abcdef" }
-func (p *flowPort) RelayInDoubt(error) bool                   { return false }
 func (p *flowPort) ShowCard(proto.Interaction)                { p.did("show") }
 func (p *flowPort) ArmPendingReminder(proto.Interaction)      { p.did("remind") }
 
@@ -124,12 +129,9 @@ func (p *flowPort) Durable() *Component { return p.durable }
 func (p *flowPort) AlreadyAnswered(id, status string, _ proto.Resolution) error {
 	return errors.New("already answered " + id + ":" + status)
 }
-func (p *flowPort) TerminalError(n cardbook.TerminalNotice) error { return n.Msg }
-func (p *flowPort) JournalApplying(context.Context, proto.Interaction) error {
-	p.did("journal applying")
-	return nil
-}
-func (p *flowPort) KeepAlways(proto.Interaction, proto.Resolution) { p.did("always") }
+func (p *flowPort) TerminalError(n cardbook.TerminalNotice) error         { return n.Msg }
+func (p *flowPort) RecordEndBy(string, string, string, *proto.Resolution) { p.did("record end") }
+func (p *flowPort) KeepAlways(proto.Interaction, proto.Resolution)        { p.did("always") }
 func (p *flowPort) RecordEndOccurrenceStrictBy(_ proto.Interaction, _, _ string, kept *proto.Resolution) error {
 	p.did("record end")
 	if kept != nil {
@@ -137,12 +139,6 @@ func (p *flowPort) RecordEndOccurrenceStrictBy(_ proto.Interaction, _, _ string,
 	}
 	return nil
 }
-func (p *flowPort) RecordEndBy(string, string, string, *proto.Resolution) { p.did("record end") }
-func (p *flowPort) JournalFinished(_ context.Context, _ proto.Interaction, status, _ string, _ bool) {
-	p.did("journal finished")
-	p.reported = status
-}
-func (p *flowPort) ClearCardNotice(string, time.Time)                  { p.did("clear notice") }
 func (p *flowPort) ChannelsEnded(proto.Interaction, *proto.Resolution) { p.did("channels") }
 func (p *flowPort) CardBurstResolved(context.Context, proto.Interaction, proto.Resolution, string) {
 	p.did("burst")
@@ -417,7 +413,7 @@ func TestARecoveredEntryEndsALiveApprovalAsItSays(t *testing.T) {
 		c := p.register(ix, cardbook.NewRetained(t.Context(), approvalops.Operation{}, nil, time.Now().Add(time.Hour)))
 		entry := JournalEntry{ID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID, CreatedAt: ix.CreatedAt, Status: status, Result: "the end", UpdatedAt: ix.CreatedAt}
 		var flow JournalFlow
-		flow.Journal.loaded, flow.Journal.list = true, []JournalEntry{entry}
+		flow.journal.loaded, flow.journal.list = true, []JournalEntry{entry}
 		if err := flow.FinishRecoveredEntry(p, entry); err != nil {
 			t.Fatalf("%s: %v", status, err)
 		}
@@ -450,4 +446,65 @@ func TestAnOperationNamesItsOwnReport(t *testing.T) {
 			t.Errorf("the card went before its result was in the journal: %s", order)
 		}
 	}
+}
+
+func TestResolveFlowApprovedClaimAndApplyErrorClassification(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	t.Run("approved_durable_claim_not_applied_sets_outcome_not_applied", func(t *testing.T) {
+		h, st := storedHost(t)
+		p := &flowPort{Base: h, durable: New(h)}
+		ix, d := sendCard(t, "ix_claim_cancelled", now, now.Add(time.Hour))
+		st.rows[ix.ID] = preparedRow{state: db.PreparedApprovalCancelled, createdAt: ix.CreatedAt, expiresAt: ix.ExpiresAt}
+		var applied atomic.Int32
+		state := cardbook.NewPrepared(t.Context(), applying(d, &applied), false)
+		state.Persisted(d)
+		card := p.register(ix, state)
+		if err := (ResolveFlow{}).AnswerPrepared(p, t.Context(), card, allow(), false, false, cardbook.NewAnswerer("", anyCard)); err == nil {
+			t.Fatal("AnswerPrepared = nil, want ended notice error for non-claimable row")
+		}
+		outcome, _, waiting, resultErr := state.Result(&p.cards)
+		finalOut, finalErr := FinalizeWaitOutcome(outcome, nil, resultErr, waiting, true, nil)
+		if applied.Load() != 0 || finalErr != nil || !finalOut.CardRegistered || !finalOut.NotApplied || !strings.Contains(finalOut.Text, "The approved change was not started") {
+			t.Fatalf("got (out=%+v, err=%v, applied=%d), want NotApplied=true CardRegistered=true err=nil applied=0", finalOut, finalErr, applied.Load())
+		}
+	})
+
+	t.Run("approved_durable_claim_uncertain_preserves_err_and_diagnostic", func(t *testing.T) {
+		h, st := storedHost(t)
+		p := &flowPort{Base: h, durable: New(h)}
+		ix, d := sendCard(t, "ix_claim_executing", now, now.Add(time.Hour))
+		st.rows[ix.ID] = preparedRow{state: db.PreparedApprovalExecuting, createdAt: ix.CreatedAt, expiresAt: ix.ExpiresAt}
+		var applied atomic.Int32
+		state := cardbook.NewPrepared(t.Context(), applying(d, &applied), false)
+		state.Persisted(d)
+		card := p.register(ix, state)
+		_ = (ResolveFlow{}).AnswerPrepared(p, t.Context(), card, allow(), false, false, cardbook.NewAnswerer("", anyCard))
+		outcome, _, waiting, resultErr := state.Result(&p.cards)
+		finalOut, finalErr := FinalizeWaitOutcome(outcome, nil, resultErr, waiting, true, nil)
+		if applied.Load() != 0 || !errors.Is(finalErr, ErrExecutionUncertain) || !finalOut.CardRegistered || finalOut.NotApplied || !strings.Contains(finalOut.Text, "execution outcome is uncertain") {
+			t.Fatalf("got (out=%+v, err=%v, applied=%d), want ErrExecutionUncertain with uncertain text", finalOut, finalErr, applied.Load())
+		}
+	})
+
+	t.Run("approved_apply_timeout_preserves_err_and_uncertain_diagnostic", func(t *testing.T) {
+		h, _ := storedHost(t)
+		p := &flowPort{Base: h, durable: New(h)}
+		ix := flowCard("ix_apply_timeout", false)
+		var applied atomic.Int32
+		op := approvalops.Operation{
+			Apply: func(context.Context, proto.Resolution) (string, error) {
+				applied.Add(1)
+				return "", context.DeadlineExceeded
+			},
+		}
+		state := cardbook.NewPrepared(t.Context(), op, false)
+		card := p.register(ix, state)
+		_ = (ResolveFlow{}).AnswerPrepared(p, t.Context(), card, allow(), false, false, cardbook.NewAnswerer("", anyCard))
+		outcome, _, waiting, resultErr := state.Result(&p.cards)
+		finalOut, finalErr := FinalizeWaitOutcome(outcome, nil, resultErr, waiting, true, nil)
+		if applied.Load() != 1 || !errors.Is(finalErr, context.DeadlineExceeded) || !finalOut.CardRegistered || finalOut.NotApplied || !strings.Contains(finalOut.Text, "execution outcome is uncertain") {
+			t.Fatalf("got (out=%+v, err=%v, applied=%d), want DeadlineExceeded with uncertain text", finalOut, finalErr, applied.Load())
+		}
+	})
 }

@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,19 +30,17 @@ func TestCodexRemoteThreadArchivedClearsUnreadAndHidesSession(t *testing.T) {
 
 	// Downstream app-server archives the thread: status settles to idle and thread leaves active codexSessions.
 	params, _ := json.Marshal(map[string]any{"threadId": remoteRaw})
-	c.message(agentexec.CodexMessage{Method: "thread/archived", Params: params})
-	c.mu.Lock()
-	th := c.threads[remoteRaw]
-	c.mu.Unlock()
-	if !th.archived || th.status != proto.StatusIdle {
-		t.Fatalf("after thread/archived: archived=%v status=%q, want true / %q", th.archived, th.status, proto.StatusIdle)
+	fixtureNotice(c, agentexec.CodexMessage{Method: "thread/archived", Params: params})
+	th := c.LoadedThreads()[remoteRaw]
+	if !th.Archived() || th.Status() != proto.StatusIdle {
+		t.Fatalf("after thread/archived: archived=%v status=%q, want true / %q", th.Archived(), th.Status(), proto.StatusIdle)
 	}
 	if rows := n.codexSessions(map[string]bool{}); len(rows) != 0 {
 		t.Fatalf("archived app-server thread stayed listed: %+v", rows)
 	}
 
 	// Unarchiving clears the archived marker and restores listing.
-	c.message(agentexec.CodexMessage{Method: "thread/unarchived", Params: params})
+	fixtureNotice(c, agentexec.CodexMessage{Method: "thread/unarchived", Params: params})
 	if rows := n.codexSessions(map[string]bool{}); len(rows) != 1 || rows[0].SourceThreadID != remoteRaw {
 		t.Fatalf("after thread/unarchived: %+v", rows)
 	}
@@ -49,10 +49,10 @@ func TestCodexRemoteThreadArchivedClearsUnreadAndHidesSession(t *testing.T) {
 func TestCodexSQLiteArchivedHidesSessionAndMarksLivePaneIdle(t *testing.T) {
 	noFakeCodexBus(t)
 	n, _, _ := herdrNode(t)
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	fixtureCodexIndex(n.codices)
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+	fixtureCodexIndex(n)
 	home := n.codexHome()
 	project := t.TempDir()
 	now := time.Now().Truncate(time.Millisecond)
@@ -63,7 +63,7 @@ func TestCodexSQLiteArchivedHidesSessionAndMarksLivePaneIdle(t *testing.T) {
 	writeCodexApp(t, home, project, codexAppSchema+
 		codexAppRow(appOld, rolloutPath(home, appOld), project, "Active in DB", now, 0)+
 		codexAppRow(appArchived, rolloutPath(home, appArchived), project, "Archived in DB", now, 1))
-	n.configureCodex(proto.CodexConfig{Homes: []string{home}, LegacyHome: home})
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{home}, LegacyHome: home})
 
 	// Prime the App DB cache (as normal inventory refreshes do) and verify codexSessions lists appOld while hiding appArchived.
 	codexAppThreads(home)
@@ -248,9 +248,9 @@ func TestClaudeDesktopArchivedLiveProcessAndPaneStayIdle(t *testing.T) {
 }
 
 func TestNormalizeRuntimeRowsArchivedDoneBecomesIdle(t *testing.T) {
-	h := &runtimeConn{
+	h := saidHello(&runtimeConn{
 		hello: runtimeHello{Runtime: "custom-rt", Agent: "custom-rt", Name: "Custom"},
-	}
+	})
 	longQuestion := strings.Repeat("details ", 40) + "Should I ship?"
 	rows := normalizeRuntimeRows(h, []proto.Session{
 		{SessionID: "rt-1", Title: "Archived done", Status: proto.StatusDone, Archived: true, LastText: longQuestion},
@@ -280,19 +280,19 @@ func TestCodexOwnerThreadsWhileTheHomeCannotBeRead(t *testing.T) {
 		t.Fatalf("listed: %+v", rows)
 	}
 	id := rows[0].SessionID
-	src, known := n.codexSource(id)
+	src, known := n.codexPool.Source(id)
 	if !known {
 		t.Fatalf("no source for %s", id)
 	}
 	unreadable := func() []proto.Session {
 		pass := newListRound()
-		pass.rollouts.index = &n.codices.index
-		pass.rolloutFacts().markHomeUnavailable(src.home, codexHomeFailure{reason: "rollout_cache_busy"})
+		pass.rollouts.index = n.codexPool.Index()
+		pass.rolloutFacts().markHomeUnavailable(src.Home(), codexhome.NewHomeFailure("rollout_cache_busy"))
 		return n.codexSessionsIn(map[string]bool{}, pass)
 	}
 
 	params, _ := json.Marshal(map[string]any{"threadId": remoteRaw})
-	c.message(agentexec.CodexMessage{Method: "thread/archived", Params: params})
+	fixtureNotice(c, agentexec.CodexMessage{Method: "thread/archived", Params: params})
 	if rows := unreadable(); len(rows) != 0 {
 		t.Fatalf("an archived thread came back from the last listing: %+v", rows)
 	}
@@ -300,7 +300,7 @@ func TestCodexOwnerThreadsWhileTheHomeCannotBeRead(t *testing.T) {
 		t.Fatalf("archived thread listed: %+v", rows)
 	}
 
-	c.message(agentexec.CodexMessage{Method: "thread/unarchived", Params: params})
+	fixtureNotice(c, agentexec.CodexMessage{Method: "thread/unarchived", Params: params})
 	rows = unreadable()
 	if len(rows) != 1 || rows[0].SessionID != id || rows[0].SourceKind != "codex_app_server" || rows[0].SourceThreadID != remoteRaw ||
 		rows[0].Status != proto.StatusIdle || rows[0].Title == "" {

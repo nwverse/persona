@@ -94,6 +94,15 @@ type sessionPresenceView struct {
 // SessionPresenceView is the exported alias of sessionPresenceView.
 type SessionPresenceView = sessionPresenceView
 
+// receiptRouteView is where a receipt for a session goes while session.get may hide that session (#29537).
+type receiptRouteView struct {
+	To     Ref  // the live logical root of a retired private segment; zero for the session itself
+	Hidden bool // the logical projection or a hub deletion hides the session, so no delivery can reach it
+}
+
+// ReceiptRouteView is the exported alias of receiptRouteView.
+type ReceiptRouteView = receiptRouteView
+
 // systemEventView is a system event whose large payload may be retained out of band.
 type systemEventView struct {
 	Budget       int
@@ -167,6 +176,7 @@ type Deps interface {
 	IsBackground(ctx context.Context, id string) bool
 	ConversationModelPurpose(ctx context.Context, machine, sid string) string
 	ProbeUnlistedSession(ctx context.Context, machine, id string, matchPrefix bool) SessionPresenceView
+	ReceiptRoute(machine, session string) ReceiptRouteView
 	PendingInteractionsForSession(machine, session string) []proto.Interaction
 	MachinePending(ctx context.Context, machine string) bool
 	JustMeNow(machine, session string) bool

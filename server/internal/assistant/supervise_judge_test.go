@@ -8,6 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"slices"
 	"strings"
 	"sync"
@@ -16,7 +20,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -45,10 +48,10 @@ func TestSupervisedProviderFailureNotifiesSupervisorOnce(t *testing.T) {
 	f.setSessions("box", rows...)
 	s.taskTurnEnded(t.Context(), "box", "s1")
 	waitFor(t, "the supervisor's failure signal", func() bool {
-		return signalled(s, f, todo.ID, sigInterrupted, "403 Forbidden")
+		return signalled(s, f, todo.ID, supervisequeue.SigInterrupted, "403 Forbidden")
 	})
 	sweeps(t, s, todo.ID, 2)
-	failSupervisionIf(t, signalled(s, f, todo.ID, sigNeedsYou, ""), "provider failure requested user input")
+	failSupervisionIf(t, signalled(s, f, todo.ID, supervisequeue.SigNeedsYou, ""), "provider failure requested user input")
 	waitFor(t, "one supervisor notice", func() bool { return len(f.notices()) == 1 })
 	feed, err := s.rawFeed(t.Context(), todo.Origin, todo.CreatedAt)
 	requireSupervisionOK(t, err)
@@ -91,7 +94,7 @@ func TestSupervisedDoneAfterTheUsersOwnCheck(t *testing.T) {
 
 	n := entryLine(f.notices()[0])
 	failSupervisionIf(t, !strings.Contains(n, "待逐项复核，不代表完成（已合并并部署）") || strings.Contains(n, "没做完") || strings.Contains(n, "没判断出来"), "message:\n%s", n)
-	if v := todoNow(s, todo.ID).Supervision; v.State != reviewPending {
+	if v := todoNow(s, todo.ID).Supervision; v.State != todobook.ReviewPending {
 		t.Fatalf("not waiting for review: %+v", v)
 	}
 	f.mu.Lock()
@@ -121,7 +124,7 @@ func TestSupervisedUnjudgedIsNotStoppedShort(t *testing.T) {
 	if n := f.notices()[0]; !strings.Contains(n, "待逐项复核，不代表完成") {
 		t.Fatalf("after one failure:\n%s", n)
 	}
-	if v := todoNow(s, todo.ID).Supervision; v.State != reviewPending {
+	if v := todoNow(s, todo.ID).Supervision; v.State != todobook.ReviewPending {
 		t.Fatalf("not waiting for review: %+v", v)
 	}
 
@@ -182,17 +185,17 @@ func TestAcceptedTaskFollowUpIsNotStoppedShort(t *testing.T) {
 	f.setItems(text("assistant", fullReport), text("user", "顺手把 README 也改一下"), text("assistant", "README 改了一半"))
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	reopened := todoNow(s, todo.ID)
-	if reopened.DoneAt != nil || reopened.Supervision.State != reviewAccepted {
+	if reopened.DoneAt != nil || reopened.Supervision.State != todobook.ReviewAccepted {
 		t.Fatalf("not reopened by its agent's work: %+v %+v", reopened, reopened.Supervision)
 	}
 	// That work judged not finished, unsure or not at all: the supervisor is not told (signal is synchronous).
 	for _, j := range []struct {
-		c   taskDoneCheck
+		c   turns.TaskDoneCheck
 		err error
 	}{
-		{taskDoneCheck{Verdict: verdictNotDone, Reason: "还差一处"}, nil},
-		{taskDoneCheck{Verdict: verdictUnsure, Reason: "看不出"}, nil},
-		{taskDoneCheck{}, errors.New("judge: 400")},
+		{turns.TaskDoneCheck{Verdict: verdictNotDone, Reason: "还差一处"}, nil},
+		{turns.TaskDoneCheck{Verdict: verdictUnsure, Reason: "看不出"}, nil},
+		{turns.TaskDoneCheck{}, errors.New("judge: 400")},
 	} {
 		s.superviseJudged(ctx, reopened, time.Now(), j.c, j.err)
 		if k := stopSignals(s, todo.ID); k != "" {
@@ -211,11 +214,11 @@ func TestAcceptedTaskFollowUpIsNotStoppedShort(t *testing.T) {
 		}
 	}
 	setReviewState("")
-	s.superviseJudged(ctx, todoNow(s, todo.ID), time.Now(), taskDoneCheck{Verdict: verdictNotDone, Reason: "还差一处"}, nil)
-	requireSupervisionEqual(t, stopSignals(s, todo.ID), sigIdle, "an open task's stop: %q")
-	setReviewState(reviewAccepted)
+	s.superviseJudged(ctx, todoNow(s, todo.ID), time.Now(), turns.TaskDoneCheck{Verdict: verdictNotDone, Reason: "还差一处"}, nil)
+	requireSupervisionEqual(t, stopSignals(s, todo.ID), supervisequeue.SigIdle, "an open task's stop: %q")
+	setReviewState(todobook.ReviewAccepted)
 	s.supervise.mu.Lock()
-	delete(s.supervise.pending, todo.ID+"|"+sigIdle)
+	delete(s.supervise.pending, todo.ID+"|"+supervisequeue.SigIdle)
 	s.supervise.mu.Unlock()
 
 	f.judge = `{"verdict":"done","reason":"README 也改好了"}`
@@ -242,7 +245,7 @@ func stopSignals(s *Service, id string) string {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for _, k := range []string{sigIdle, sigUnjudged} {
+	for _, k := range []string{supervisequeue.SigIdle, supervisequeue.SigUnjudged} {
 		if supervisequeue.HasPendingSlot(b.pending, id+"|"+k) || supervisequeue.HasPendingSlot(b.sent, id+"|"+k) {
 			return k
 		}
@@ -330,7 +333,7 @@ func TestSupervisedJudgeServiceErrorRetriesThenReportsOnce(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	f.judge = "not-json" // a 200 reply that cannot be parsed as a judgment
 	startJudgeRecovery(t, s, f, todo, "the work is finished")
-	if !s.noteProgress(t.Context(), todo.ID, TaskProgress{Kind: upReportDone, At: time.Now(), Text: "Saved completion report",
+	if !s.noteProgress(t.Context(), todo.ID, TaskProgress{Kind: supervisequeue.UpReportDone, At: time.Now(), Text: "Saved completion report",
 		Evidence: []string{"Test suite passed"}}) {
 		t.Fatal("completion report was not saved")
 	}
@@ -361,22 +364,22 @@ func TestSupervisedJudgeRecoversAfterFallback(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	f.judge = "not-json"
 	startJudgeRecovery(t, s, f, todo, "the work is finished")
-	sweeps(t, s, todo.ID, taskDoneDeferredRetries)
+	sweeps(t, s, todo.ID, turns.TaskDoneDeferredRetries)
 	waitFor(t, "the fallback was told", func() bool { return len(f.notices()) == 1 })
-	e, ok := s.turnOf(t.Context(), todo.ID)
+	e, ok, _ := s.tasks.turns.Lookup(t.Context(), todo.ID)
 	if !ok || e.Judged == nil || e.Judged.RetryAt.IsZero() {
 		t.Fatalf("missing recovery schedule: %+v", e.Judged)
 	}
 	// A failed background probe preserves the fallback and schedules the next probe.
 	advanceJudgeRecovery(t, s, todo)
-	e, _ = s.turnOf(t.Context(), todo.ID)
+	e, _, _ = s.tasks.turns.Lookup(t.Context(), todo.ID)
 	failSupervisionIf(t, e.Judged == nil || e.Judged.Err == "" || e.Signal == nil || e.Signal.Told == nil || len(f.notices()) != 1, "probe replaced the fallback: %+v", e)
 	f.mu.Lock()
 	f.judge = `{"verdict":"done","reason":"verified"}`
 	f.mu.Unlock()
 	advanceJudgeRecovery(t, s, todo)
-	waitFor(t, "recovered judgment", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
-	e, _ = s.turnOf(t.Context(), todo.ID)
+	waitFor(t, "recovered judgment", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
+	e, _, _ = s.tasks.turns.Lookup(t.Context(), todo.ID)
 	if e.Judged == nil || !e.Judged.RetryAt.IsZero() || e.Judged.Check.Verdict != verdictDone {
 		t.Fatalf("recovery did not replace the failed judgment: %+v", e.Judged)
 	}
@@ -384,14 +387,13 @@ func TestSupervisedJudgeRecoversAfterFallback(t *testing.T) {
 
 func advanceJudgeRecovery(t *testing.T, s *Service, todo Todo) {
 	t.Helper()
-	b := &s.tasks.turns
-	b.mu.Lock()
-	e := b.doc.Turns[todo.ID]
-	j := *e.Judged
-	j.RetryAt = time.Now().Add(-time.Minute)
-	e.Judged = &j
-	b.doc.Turns[todo.ID] = e
-	b.mu.Unlock()
+	replaceLedgerWithDoc(t, s, func(doc *turns.TaskTurnsDoc) {
+		e := doc.Turns[todo.ID]
+		j := *e.Judged
+		j.RetryAt = time.Now().Add(-time.Minute)
+		e.Judged = &j
+		doc.Turns[todo.ID] = e
+	})
 	sweeps(t, s, todo.ID, 1)
 }
 
@@ -399,19 +401,19 @@ func TestMissingReplyKeepsSavedCompletionEvidence(t *testing.T) {
 	s, _, todo := newSupervisedService(t)
 	ctx := t.Context()
 	work := time.Now().Add(-time.Minute)
-	if !s.noteProgress(ctx, todo.ID, TaskProgress{Kind: upReportDone, At: time.Now(), Text: "Saved completion report",
+	if !s.noteProgress(ctx, todo.ID, TaskProgress{Kind: supervisequeue.UpReportDone, At: time.Now(), Text: "Saved completion report",
 		Evidence: []string{"Test suite passed"}}) {
 		t.Fatal("completion report was not saved")
 	}
 	check, _ := taskDoneWithoutModel(nil, false, false, false)
 	s.superviseJudged(ctx, todo, work, check, nil)
-	g := superviseSignal{Todo: todo.ID, Kind: sigUnjudged, Key: work.UTC().Format(time.RFC3339Nano)}
+	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigUnjudged, Key: work.UTC().Format(time.RFC3339Nano)}
 	entry, ok := s.digestEntry(ctx, g, "")
 	failSupervisionIf(t, !ok || entry.Said != "Saved completion report" || !slices.Contains(entry.Evidence, "Test suite passed"), "missing evidence in supervisor entry: %+v", entry)
-	if check.reasonKey != checkReasonNoReply {
-		t.Fatalf("missing reply got %q", check.reasonKey)
+	if check.ReasonKey != checkReasonNoReply {
+		t.Fatalf("missing reply got %q", check.ReasonKey)
 	}
-	keepFeed(t, s, todo.Supervision.Supervisor, feedReport, todo.ID, reportBody{Kind: upReportDone, Text: "Durable completion report", Evidence: []string{"Persisted artifact"}}, time.Now())
+	keepFeed(t, s, todo.Supervision.Supervisor, feedReport, todo.ID, reportBody{Kind: supervisequeue.UpReportDone, Text: "Durable completion report", Evidence: []string{"Persisted artifact"}}, time.Now())
 	s.clearDoneProgress(ctx, todo.ID)
 	entry, ok = s.digestEntry(ctx, g, "")
 	failSupervisionIf(t, !ok || entry.Said != "Durable completion report" || !slices.Contains(entry.Evidence, "Persisted artifact"), "missing durable report in supervisor entry: %+v", entry)
@@ -423,17 +425,17 @@ func TestFailedJudgmentRecoveryRespectsSupervisorReview(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	f.judge = "not-json"
 	startJudgeRecovery(t, s, f, todo, "the work is finished")
-	sweeps(t, s, todo.ID, taskDoneDeferredRetries)
+	sweeps(t, s, todo.ID, turns.TaskDoneDeferredRetries)
 	waitFor(t, "the fallback was told", func() bool { return len(f.notices()) == 1 })
 	if _, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool {
-		v.State = reviewUserCheck
-		v.Reviews = append(v.Reviews, TaskReview{At: time.Now(), Verdict: reviewAccepted, UserCheck: true})
+		v.State = todobook.ReviewUserCheck
+		v.Reviews = append(v.Reviews, TaskReview{At: time.Now(), Verdict: todobook.ReviewAccepted, UserCheck: true})
 		return true
 	}); err != nil {
 		t.Fatal(err)
 	}
 	advanceJudgeRecovery(t, s, todo)
-	if f.judged != 2+taskDoneDeferredRetries || todoNow(s, todo.ID).Supervision.State != reviewUserCheck {
+	if f.judged != 2+turns.TaskDoneDeferredRetries || todoNow(s, todo.ID).Supervision.State != todobook.ReviewUserCheck {
 		t.Fatalf("recovery interfered with manual review: calls=%d", f.judged)
 	}
 }
@@ -498,7 +500,7 @@ func TestSupervisedJudgeUnsureStillReportsImmediately(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	f.judge = `{"verdict":"unsure","reason":"not enough evidence"}`
 	startJudgeRecovery(t, s, f, todo, "the work is finished")
-	requireSupervisionEqual(t, stopSignals(s, todo.ID), sigUnjudged, "a valid unsure judgment was deferred or changed: %q")
+	requireSupervisionEqual(t, stopSignals(s, todo.ID), supervisequeue.SigUnjudged, "a valid unsure judgment was deferred or changed: %q")
 	requireSupervisionEqual(t, f.judged, 1, "a valid unsure judgment made %d model calls, want 1")
 	waitFor(t, "the immediate unjudged signal", func() bool { return len(f.notices()) == 1 })
 	if got := entryLine(f.notices()[0]); !strings.Contains(got, "看不出做没做完") || strings.Contains(got, "判定服务出错") {
@@ -564,8 +566,8 @@ func TestSupervisedJudgeCodexQuotaAndRateLimitShortCircuitRetries(t *testing.T) 
 			if judgeCalls != 1 {
 				t.Fatalf("codex inbox.judge model.run calls = %d (total=%d), want 1 (no inline or deferred retries)", judgeCalls, len(saw))
 			}
-			e, ok := s.turnOf(context.Background(), todo.ID)
-			failSupervisionIf(t, !ok || e.JudgeFailures != 0 || e.Signal == nil || e.Signal.Kind != sigUnjudged, "turn ledger = %+v; want JudgeFailures=0 and sigUnjudged", e)
+			e, ok, _ := s.tasks.turns.Lookup(context.Background(), todo.ID)
+			failSupervisionIf(t, !ok || e.JudgeFailures != 0 || e.Signal == nil || e.Signal.Kind != supervisequeue.SigUnjudged, "turn ledger = %+v; want JudgeFailures=0 and supervisequeue.SigUnjudged", e)
 			n := entryLine(f.notices()[0])
 			failSupervisionIf(t, !strings.Contains(n, "signal=unjudged") || strings.Contains(n, "自动重判"), "expected immediate unjudged without exhausted-retry label, got:\n%s", n)
 		})
@@ -621,7 +623,7 @@ func TestReportingTaskOpenStopSettlesCanonicalExecution(t *testing.T) {
 	todo := onlyTodo(s)
 	requireSupervisionOK(t, st.StartTodoWork(ctx, todo.ID))
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: todo.Agents[0].SessionID, Status: proto.StatusDone, State: proto.StateIdle})
-	s.applyTaskDone(ctx, todo, time.Now(), true, taskDoneCheck{Verdict: verdictNotDone, Reason: "More checks pending"}, nil)
+	s.applyTaskDone(ctx, todo, time.Now(), true, turns.TaskDoneCheck{Verdict: verdictNotDone, Reason: "More checks pending"}, nil)
 
 	if got := st.settledIDs(); len(got) != 1 || got[0] != todo.ID {
 		t.Fatalf("settled ids = %v, want [%s]", got, todo.ID)
@@ -635,15 +637,15 @@ func TestSupervisedStoppedSettlesCanonicalExecution(t *testing.T) {
 	}()
 	for _, tc := range []struct {
 		name       string
-		check      taskDoneCheck
+		check      turns.TaskDoneCheck
 		err        error
 		outage     bool
 		wantSettle bool
 	}{
-		{name: "not_done", check: taskDoneCheck{Verdict: verdictNotDone, Reason: "checks incomplete"}, wantSettle: true},
-		{name: "non_outage_unsure", check: taskDoneCheck{Verdict: verdictUnsure, Reason: "ambiguous result"}, wantSettle: true},
-		{name: "unconfigured_judge", check: taskDoneCheck{}, err: unconfiguredErr, wantSettle: true},
-		{name: "outage_unsure_stays_running", check: taskDoneCheck{Verdict: verdictUnsure, Reason: "no reply", reasonKey: checkReasonNoReply}, outage: true, wantSettle: false},
+		{name: "not_done", check: turns.TaskDoneCheck{Verdict: verdictNotDone, Reason: "checks incomplete"}, wantSettle: true},
+		{name: "non_outage_unsure", check: turns.TaskDoneCheck{Verdict: verdictUnsure, Reason: "ambiguous result"}, wantSettle: true},
+		{name: "unconfigured_judge", check: turns.TaskDoneCheck{}, err: unconfiguredErr, wantSettle: true},
+		{name: "outage_unsure_stays_running", check: turns.TaskDoneCheck{Verdict: verdictUnsure, Reason: "no reply", ReasonKey: checkReasonNoReply}, outage: true, wantSettle: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newSettleTrackStore()
@@ -673,24 +675,24 @@ func TestSupervisedStoppedSettlesCanonicalExecution(t *testing.T) {
 // wait for the ordinary spacing and go out together, instead of each waking the main conversation two minutes after
 // the last. An unjudged stop the judge did read (unsure) stays urgent.
 func TestJudgeOutageStopsAreNotUrgent(t *testing.T) {
-	down := superviseSignal{Todo: "todo_1", Kind: sigUnjudged, Key: "k1", Detail: "判定模型未配置", JudgeDown: true}
-	unsure := superviseSignal{Todo: "todo_2", Kind: sigUnjudged, Key: "k2", Detail: "看不出做没做完"}
-	if down.immediate() || down.waitsOnDecision() || !unsure.immediate() {
-		t.Fatalf("urgent: down %v (decision %v), unsure %v", down.immediate(), down.waitsOnDecision(), unsure.immediate())
+	down := supervisequeue.Signal{Todo: "todo_1", Kind: supervisequeue.SigUnjudged, Key: "k1", Detail: "判定模型未配置", JudgeDown: true}
+	unsure := supervisequeue.Signal{Todo: "todo_2", Kind: supervisequeue.SigUnjudged, Key: "k2", Detail: "看不出做没做完"}
+	if relay.SignalClass(down).AtOnce() || relay.WaitsOnDecision(down) || !relay.SignalClass(unsure).AtOnce() {
+		t.Fatalf("urgent: down %v (decision %v), unsure %v", relay.SignalClass(down).AtOnce(), relay.WaitsOnDecision(down), relay.SignalClass(unsure).AtOnce())
 	}
 	p := superviseTimings{gather: time.Second, every: 10 * time.Minute, urgent: 2 * time.Minute}
 	now := time.Now()
 	down.At, unsure.At = now, now
-	if wait, ok := digestWait(now, now, []superviseSignal{down}, p); !ok || wait < 9*time.Minute {
+	if wait, ok := digestWait(now, now, []supervisequeue.Signal{down}, p); !ok || wait < 9*time.Minute {
 		t.Fatalf("a judge-outage stop is due in %s after a message", wait)
 	}
-	if wait, ok := digestWait(now, now, []superviseSignal{unsure}, p); !ok || wait > 3*time.Minute {
+	if wait, ok := digestWait(now, now, []supervisequeue.Signal{unsure}, p); !ok || wait > 3*time.Minute {
 		t.Fatalf("an unsure stop is due in %s after a message", wait)
 	}
 	// Several stops during the outage are due together, with the first.
 	other := down
 	other.Todo, other.Key, other.At = "todo_3", "k3", now.Add(time.Minute)
-	if a, _ := digestWait(now, now, []superviseSignal{down, other}, p); a > 10*time.Minute {
+	if a, _ := digestWait(now, now, []supervisequeue.Signal{down, other}, p); a > 10*time.Minute {
 		t.Fatalf("two outage stops are due in %s", a)
 	}
 }
@@ -709,8 +711,8 @@ func TestJudgeWithoutModelMarksTheStopAsOutage(t *testing.T) {
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, fullReport, 0)
 	waitFor(t, "the supervisor's message", func() bool { return len(f.notices()) == 1 })
-	e, ok := s.turnOf(context.Background(), todo.ID)
-	if !ok || e.Signal == nil || e.Signal.Kind != sigUnjudged || !e.Signal.JudgeDown {
+	e, ok, _ := s.tasks.turns.Lookup(context.Background(), todo.ID)
+	if !ok || e.Signal == nil || e.Signal.Kind != supervisequeue.SigUnjudged || !e.Signal.JudgeDown {
 		t.Fatalf("turn ledger: %+v", e.Signal)
 	}
 }

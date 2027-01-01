@@ -1,9 +1,11 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"os"
 	"path/filepath"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usageledger"
 	"github.com/nwverse/persona/server/internal/node/usagezst"
 	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
@@ -51,7 +53,7 @@ func codexUsageSource(path, legacy string) string {
 		if base := filepath.Base(dir); base == "sessions" || base == "archived_sessions" {
 			home := canonicalCodexHome(filepath.Dir(dir), "")
 			if id := rolloutThreadID(home, path); id != "" && home != "" {
-				return codexSourceID(home, id, legacy)
+				return codexhome.SourceID(home, id, legacy)
 			}
 			break
 		}
@@ -64,7 +66,7 @@ func (n *Node) agyUsageRoots() []string {
 	n.agyRoots.mu.Lock()
 	extra := append([]string(nil), n.agyRoots.extra...)
 	n.agyRoots.mu.Unlock()
-	return usagemeterlocal.AgyRoots(n.agyDataRoot(), t3codeHome(), extra, n.dirProbes.ListBudget(), n.dirReadable)
+	return usagemeterlocal.AgyRoots(n.agyDataRoot(), t3code.Home(), extra, n.dirProbes.ListBudget(), n.dirReadable)
 }
 
 func init() {

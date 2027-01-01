@@ -66,6 +66,7 @@ const startingSection = () => [...host.querySelectorAll("[data-sidebar-group-hea
 beforeEach(() => {
   (globalThis as unknown as { __socks: Sock[] }).__socks.length = 0;
   localStorage.clear();
+  localStorage.setItem("sidebar.agents.always_show", "1");
   writeSidebarDerivedNav(false);
   localStorage.setItem("persona.token", "tok");
   reset();
@@ -121,8 +122,12 @@ describe("Sidebar launch handoff (#12380)", () => {
     expect(todoNoneRow()).toMatch(/10 个 Agent完成未看$/);
 
     // Phase 2: POST /sessions returns an idle session while POST /messages is still in flight -> no duplicate in todo:none, no 11 Done unread flash.
-    // Delivery loads its module on intent; wait until the real request has installed its resolver before completing it.
-    await act(async () => vi.waitFor(() => expect(resolveCreate).toBeTypeOf("function")));
+    // Delivery loads its module on intent; under parallel CI load transforming `./new-agent-delivery` can exceed
+    // vi.waitFor's 1 s default, so give it bounded headroom before resolving.
+    await vi.waitFor(async () => {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+      expect(resolveCreate).toBeTypeOf("function");
+    }, { timeout: 4000 });
     await act(async () => { resolveCreate(json({ session: created })); });
     await flush();
     expect(getState().launches[launchId].phase).toBe("sending");
@@ -130,7 +135,10 @@ describe("Sidebar launch handoff (#12380)", () => {
     expect(todoNoneRow()).toMatch(/10 个 Agent完成未看$/);
 
     // Phase 3: POST /messages succeeds -> phase becomes ready while hub has not yet pushed working (and even if a transient unread arrives with no reply).
-    await act(async () => vi.waitFor(() => expect(resolveSend).toBeTypeOf("function")));
+    await vi.waitFor(async () => {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+      expect(resolveSend).toBeTypeOf("function");
+    }, { timeout: 4000 });
     await act(async () => { resolveSend(json({ ok: true })); });
     await flush();
     expect(getState().launches[launchId].phase).toBe("ready");

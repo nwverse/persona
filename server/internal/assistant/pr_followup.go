@@ -7,8 +7,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -41,7 +44,7 @@ func withFollowupWatchHints(ctx context.Context) context.Context {
 
 func followupWatchHintKey(prURL string) string {
 	prURL = strings.TrimSpace(prURL)
-	if ciPRURL.MatchString(prURL) {
+	if todobook.CiPRURL.MatchString(prURL) {
 		return triageNormalizePRURL(prURL)
 	}
 	return prURL
@@ -90,7 +93,7 @@ func (s *Service) prFollowupDB() prFollowupStore {
 
 // sweepPRFollowupsBounded is sweepPRFollowups with the same per-pass deadline as the open-to-do PR sweep.
 func (s *Service) sweepPRFollowupsBounded(now time.Time) {
-	s.tasks.turns.judging.RunTimeout(context.Background(), "", prStatusPassMost, func(ctx context.Context) { s.sweepPRFollowups(ctx, now) })
+	s.tasks.judging.RunTimeout(context.Background(), "", prStatusPassMost, func(ctx context.Context) { s.sweepPRFollowups(ctx, now) })
 }
 
 // followupRecheck bounds how often one subscription's PR is polled, reusing the deploy sweep's cadence. A var so tests
@@ -109,7 +112,7 @@ func deliveryPRsForFollowup(t Todo, delivery []string) []string {
 		if u == "" || seen[u] {
 			return
 		}
-		if facts := prFacts(t, u); facts != nil && facts.State == repository.ReviewMerged {
+		if facts := todobook.PrFacts(t, u); facts != nil && facts.State == repository.ReviewMerged {
 			return
 		}
 		seen[u] = true
@@ -126,7 +129,7 @@ func (s *Service) initialFollowupWatchState(ctx context.Context, prURL string) (
 	if hint, ok := lookupFollowupWatchHint(ctx, prURL); ok && hint.status != "" {
 		return hint.status, hint.reason
 	}
-	if ciPRURL.MatchString(prURL) {
+	if todobook.CiPRURL.MatchString(prURL) {
 		forge := s.forge()
 		if _, ok := forge.(prStatusForge); !ok {
 			return repository.PRFollowupWatchHostNotConnected, repository.PRFollowupReasonHostNotConnected
@@ -227,11 +230,11 @@ func (f *prFollowupDeliveryFilter) allows(ctx context.Context, sub repository.PR
 		}
 		allowed = map[string]bool{}
 		for _, u := range delivery {
-			allowed[normalizePRKey(u)] = true
+			allowed[taskapp.NormalizePRURL(u)] = true
 		}
 		f.delivery[t.ID] = allowed
 	}
-	return allowed[normalizePRKey(sub.PRURL)], nil
+	return allowed[taskapp.NormalizePRURL(sub.PRURL)], nil
 }
 
 // sweepPRFollowups polls every active or unwatched post-closure subscription: terminal PRs clear the subscription and
@@ -318,7 +321,7 @@ type followupObserveResult struct {
 // observeFollowupPR reads one PR through the GitHub forge or the matching code host, distinguishing a live observation
 // from a disconnected/unsupported host (persisted as host_not_connected) and a transient error (retried next pass).
 func (s *Service) observeFollowupPR(ctx context.Context, url string, f prStatusForge, github bool) followupObserveResult {
-	m := ciPRURL.FindStringSubmatch(url)
+	m := todobook.CiPRURL.FindStringSubmatch(url)
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	if m != nil {
@@ -435,8 +438,8 @@ func (s *Service) keepPRFollowup(ctx context.Context, sub repository.PRFollowup,
 		ID: sub.TodoID, Title: title, PRURL: sub.PRURL, Event: event,
 		Language: answerLanguage(s.hello(ctx).Locale),
 	})
-	_, kept := s.keepRelayLater(supervisor, relayMsg{
-		From: sub.TodoID, FromTitle: title, Tool: prFollowupTool, Text: text, At: time.Now().UTC(),
+	_, kept := s.keepRelayLater(supervisor, relay.Message{
+		From: sub.TodoID, FromTitle: title, Tool: relay.PrFollowupTool, Text: text, At: time.Now().UTC(),
 		OnceID: sub.ID + ":" + event + ":" + head,
 	})
 	return kept

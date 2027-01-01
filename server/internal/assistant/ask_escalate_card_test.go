@@ -6,15 +6,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
-	"testing"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"strings"
+	"testing"
+	"time"
 )
 
 func TestAskEscalateUnattendedCard(t *testing.T) {
@@ -53,9 +53,8 @@ func TestAskEscalateUnattendedCard(t *testing.T) {
 			if len(events) != 1 || events[0]["card"] != ix.ID || events[0]["held"] != tc.held {
 				t.Fatalf("wrong escalation ledger: %+v", events)
 			}
-			e.s.relays.mu.Lock()
-			wake := e.s.relays.st.CardWakes[wakeID]
-			e.s.relays.mu.Unlock()
+			rs := relayNow(t, e.s)
+			wake := rs.CardWakes[wakeID]
 			if !wake.Done {
 				t.Fatal("handoff left an active reviewer wake")
 			}
@@ -63,7 +62,7 @@ func TestAskEscalateUnattendedCard(t *testing.T) {
 				t.Fatal("an answer admitted before the handoff could still approve the card")
 			}
 			e.f.setItems(cardWakeInput(first), proto.Item{Role: "assistant", Kind: proto.KindText, Text: "Done."})
-			e.s.recoverCardWakes(context.Background(), "server", proto.Session{SessionID: "conv1", Status: proto.StatusIdle})
+			e.s.recoverCardWakes(context.Background(), "server", proto.Session{SessionID: "conv1", Status: proto.StatusIdle}, false)
 			if got := len(e.f.noticesTo("conv1")); got != 1 || len(queuedRelays(e.s, "conv1")) != 0 {
 				t.Fatalf("handoff woke the reviewer again: %d notices", got)
 			}
@@ -99,7 +98,7 @@ func TestAskEscalateResumableCardStaysWithOwner(t *testing.T) {
 	answerOf(t, done)
 
 	s2 := newRestartedService(t, Options{Hub: e.f, Store: func() Store { return database }, Logf: testLogf(t), Devices: e.d})
-	s2.restoreInteractions(t.Context())
+	s2.RestoreInteractions(t.Context())
 	shown, ok := s2.pendingIx(ix.ID)
 	if !ok || shown.Delegating || shown.Delegate == nil || shown.Delegate.Reason != "Owner choice" || shown.Delegate.Recommend != "Allow" {
 		t.Fatalf("restarted card lost the owner's handoff: %+v", shown)
@@ -140,8 +139,8 @@ func testAskEscalateDropsDeferredReviewerRetry(t *testing.T, legacy bool) {
 	wakeCtx := context.WithValue(ctx, routedWakeKey{}, wake)
 	const once = "card-retry"
 	if legacy {
-		msg := relayMsg{Card: ix.ID, At: now}
-		if err := s.keepCardWakes(ctx, map[string]cardWake{once: {To: wake.To, Msg: msg}}); err != nil {
+		msg := relay.Message{Card: ix.ID, At: now}
+		if err := s.keepCardWakes(ctx, map[string]relay.CardWake{once: {To: wake.To, Msg: msg}}); err != nil {
 			t.Fatal(err)
 		}
 		wakeCtx = ctx
@@ -157,7 +156,7 @@ func testAskEscalateDropsDeferredReviewerRetry(t *testing.T, legacy bool) {
 		t.Fatal(err)
 	}
 	active := activatePair(t, database)
-	if err := s.drainLogicalInput(ctx, database, active); !errors.Is(err, errStandalonePermissionStale) {
+	if err := s.logicalHistory().DrainLogicalInput(ctx, database, active); !errors.Is(err, errStandalonePermissionStale) {
 		t.Fatalf("deferred retry dispatch = %v, want stale card", err)
 	}
 	if got := f.noticesTo("target-chat"); len(got) != 0 {

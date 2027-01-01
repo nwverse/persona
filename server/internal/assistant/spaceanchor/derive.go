@@ -195,13 +195,13 @@ func deriveRelations(ctx context.Context, knowledge Knowledge, opt DeriveOptions
 	filtered := make([]kbwire.Relation, 0, len(edges))
 	for _, edge := range kbrel.Sort(edges) {
 		if !visible(edge) || !allowed[edge.From] || !allowed[edge.To] || edge.From == edge.To ||
-			!validRelationKind(edge.Kind) {
+			!validRelationKind(string(edge.Kind)) {
 			continue
 		}
 		filtered = append(filtered, edge)
 	}
 	sort.SliceStable(filtered, func(i, j int) bool {
-		ri, rj := relationPriority(filtered[i].Kind), relationPriority(filtered[j].Kind)
+		ri, rj := relationPriority(string(filtered[i].Kind)), relationPriority(string(filtered[j].Kind))
 		return ri < rj
 	})
 	if len(filtered) > MaxRelationTop {
@@ -210,7 +210,7 @@ func deriveRelations(ctx context.Context, knowledge Knowledge, opt DeriveOptions
 	out := make([]Relation, 0, len(filtered))
 	for _, edge := range filtered {
 		out = append(out, Relation{
-			From: edge.From, Kind: edge.Kind, To: edge.To,
+			From: edge.From, Kind: anchorwire.RelationKind(edge.Kind), To: edge.To,
 			FromName: relationDisplayName(knowledge.projects, edge.From, loaded),
 			ToName:   relationDisplayName(knowledge.projects, edge.To, loaded),
 			Basis:    edge.Basis,

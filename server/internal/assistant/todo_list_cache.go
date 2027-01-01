@@ -30,7 +30,7 @@ func rejectTodoListCache(ctx context.Context) { todolist.RejectInput(ctx) }
 
 func (s *Service) observeTodoDirectionAliases(ctx context.Context, rows []listedTodo) {
 	todolist.ObserveDirectionAliases(ctx, rows, func(row listedTodo) (string, bool) {
-		if row.directionStored || row.DirectionID != "" || row.Supervision == nil {
+		if row.DirectionStored || row.DirectionID != "" || row.Supervision == nil {
 			return "", false
 		}
 		machine, _, ok := parseLeaderRef(row.Supervision.Supervisor)
@@ -48,6 +48,7 @@ type todoListResponseCache struct {
 	history        todolist.Projection[[]workspaceHistoryRow]
 	tasks          todolist.Projection[routes.ListSnapshot]
 	taskValidators routes.PageValidatorCache
+	runTracker     todolist.RunTracker
 }
 
 func (s *Service) todoListSource(ctx context.Context) todolist.Source {
@@ -63,7 +64,10 @@ func (s *Service) serveCachedTodoList(w http.ResponseWriter, r *http.Request, ke
 	key.language = i18n.From(r.Context())
 	cache := &s.todoListResponses
 	source := s.todoListSource(r.Context())
-	source.Serve(w, r, r.Header.Get(RoleHeader), !key.paged, cache.replies.Stats(), s.logf,
+	source.ServeWithPeek(w, r, r.Header.Get(RoleHeader), !key.paged, cache.replies.Stats(), s.logf,
+		func() *todolist.Reply {
+			return cache.replies.Peek(key)
+		},
 		func(ctx context.Context) (*todolist.Reply, func(*todolist.Reply)) {
 			return cache.replies.Begin(ctx, key)
 		}, build)

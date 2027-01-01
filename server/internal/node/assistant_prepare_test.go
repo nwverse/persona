@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
@@ -65,7 +66,7 @@ func TestAssistantPreparePerDirectory(t *testing.T) {
 				release()
 				wantPath := n.assistantBin(cwd) + string(os.PathListSeparator) + os.Getenv("PATH")
 				if secgate.OpGuardActive(n.dir) {
-					wantPath = n.assistantBin(cwd) + string(os.PathListSeparator) + prependPathList(os.Getenv("PATH"), secgate.OpGuardBinDir(n.dir))
+					wantPath = n.assistantBin(cwd) + string(os.PathListSeparator) + secgate.PrependPathList(os.Getenv("PATH"), secgate.OpGuardBinDir(n.dir))
 				}
 				if !slices.Contains(env, "PERSONA_ASSISTANT_BIN="+n.assistantBin(cwd)) ||
 					!slices.Contains(env, "PATH="+wantPath) {
@@ -255,7 +256,7 @@ func TestSkillsListPreparedDirectoryFallback(t *testing.T) {
 			}
 			params := map[string]any{}
 			if tc.cwd != "" {
-				params["cwd"] = n.assistantDirOf(tc.cwd)
+				params["cwd"] = assistantguest.AssistantDirOf(n.dir, n.home, tc.cwd)
 			}
 			raw, _ := json.Marshal(params)
 			out, err := n.handle(context.Background(), "skills.list", raw)

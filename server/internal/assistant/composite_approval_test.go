@@ -693,7 +693,7 @@ func TestCompositeOneShotPreparedOutboundGroupAndDMGuard(t *testing.T) {
 					id: "larkcli", name: "Lark via lark-cli",
 					prepareFn: tc.prepareFn,
 					sendFn: func(ctx context.Context, req connector.OutboundSend) (connector.OutboundSendResult, error) {
-						if outboundvoice.AllowsDispatch(ctx, "larkcli", req.OptionKey, true) {
+						if outboundvoice.AllowsDispatch(ctx, "larkcli", req.OptionKey, nil) {
 							t.Error("one-shot grant lost its host-only restriction before dispatch")
 						}
 						return connector.OutboundSendResult{
@@ -869,7 +869,7 @@ func TestCompositeOneShotP0SecurityRejections(t *testing.T) {
 				Options:         []DecisionOption{{Label: "Send", LeadsTo: "Send"}},
 				OptionFollowUps: []*assistantwire.CompositeBotMessage{m},
 			}
-			if e.s.issueCompositeOneShot(context.Background(), e.todo, ask, 0, "dec_forged") {
+			if ask.IssueFollowUp(context.Background(), e.s, &approvaldurable.CompositeOneShotBook{}, e.todo.ID, e.todo.Origin, "", 0, "dec_forged") {
 				t.Fatalf("forged message %+v unexpectedly minted a grant", m)
 			}
 		}
@@ -1022,7 +1022,7 @@ func TestCompositeOneShotNonHumanPathsNeverIssueGrant(t *testing.T) {
 		e.offerGroupMessage(t, targetGroup, msgText, "Send notice")
 		ask, _ := e.s.accept.Ask(e.todo.ID)
 		ask.OutsideID = "outside"
-		if e.s.issueCompositeOneShot(t.Context(), e.todo, &ask, 0, "decision") {
+		if ask.IssueFollowUp(t.Context(), e.s, &approvaldurable.CompositeOneShotBook{}, e.todo.ID, e.todo.Origin, "", 0, "decision") {
 			t.Fatal("outside decision issued a grant")
 		}
 		assertNeedsCard(t, e, "outside")

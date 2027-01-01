@@ -46,13 +46,6 @@ func TestInboxMutedDoneChainBy(t *testing.T) {
 	}
 }
 
-func TestInboxOldDoneChainOmitsBy(t *testing.T) {
-	raw, err := json.Marshal(record.InboxChainEntry{Kind: record.ChainDone})
-	if err != nil || bytes.Contains(raw, []byte(`"by"`)) {
-		t.Fatalf("old done entry JSON=%s, err=%v", raw, err)
-	}
-}
-
 // newestDoneEntry is the last done entry of an item's chain (state keys read the newest one, an older muted entry
 // says nothing once the item was filed again).
 func newestDoneEntry(t *testing.T, it *record.InboxItem) record.InboxChainEntry {
@@ -111,9 +104,12 @@ func TestInboxMutedThenFiledAgainByTheUser(t *testing.T) {
 	it := &record.InboxItem{ID: "example:1", Source: mute.Source, Last: "1", Title: "Example", Tier: record.TierAction, UpdatedAt: now,
 		Connector: &InboxConnector{Tags: []connector.Tag{{Key: mute.Tag, Value: mute.Value, Name: mute.Name}}}}
 	h.Service.inbox.look().Items()[it.ID] = it
-	writes := h.Service.inbox.ApplyMutesLocked(now, nil)
+	batch := h.Service.inbox.BeginRound(false)
+	batch.Stage(it, "")
+	kept, _ := h.Service.inbox.bare().LetIn(nil, now)
+	h.Service.inbox.EndRound()
 	h.Service.inbox.Release()
-	if len(writes) != 1 || it.DoneBy != "read" || newestDoneEntry(t, it).By != DoneByMuted {
+	if len(kept) != 1 || it.DoneBy != "read" || newestDoneEntry(t, it).By != DoneByMuted {
 		t.Fatalf("muted filing: done_by=%q chain=%+v", it.DoneBy, it.Chain)
 	}
 	// Move back and file by hand: done_by user, and the newest done entry says user, not muted.

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhandoff"
@@ -24,7 +25,7 @@ func (h *Hub) continueInNewChat(w http.ResponseWriter, r *http.Request, m *Machi
 	owner := h.sessionOwner(mid, sid)
 	source, ok := m.session(sid)
 	if !ok || paneAddress(sid) {
-		writeErr(w, http.StatusNotFound, errDeleteUnknown)
+		writeErr(w, http.StatusNotFound, sessioncache.ErrDeleteUnknown)
 		return
 	}
 	available := func(row *proto.Session) bool {

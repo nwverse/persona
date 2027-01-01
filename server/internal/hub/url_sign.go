@@ -276,7 +276,7 @@ func (h *Hub) canSignTarget(p principal, target *url.URL) bool {
 		scope := h.scopedDeviceRoute(syn)
 		return deviceAgentScope(scope) && slices.Contains(p.Scopes, scope)
 	case roleAnswer:
-		return allowed(p, http.MethodGet, target.Path)
+		return httpauth.Allowed(p.Role, http.MethodGet, target.Path)
 	default:
 		return false
 	}

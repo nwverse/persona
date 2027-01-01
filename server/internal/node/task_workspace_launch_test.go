@@ -4,6 +4,8 @@ package node
 
 import (
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -118,12 +121,9 @@ func TestOrcaBackendWorkspaceLaunchCwd(t *testing.T) {
 				if got := n.sessionFor(retryID, *a); got.Cwd != container {
 					t.Fatalf("ordinary Orca session reports %q, want %q", got.Cwd, container)
 				}
-				st, _ := n.state.get(startID)
-				st.OrcaBackendWorkspace = false // the hub carries no copy of the marker
-				restored := map[string]sessionState{startID: st, retryID: st}
-				n.restoreBackendOrcaStarts(restored)
-				if !restored[startID].OrcaBackendWorkspace || restored[retryID].OrcaBackendWorkspace {
-					t.Fatalf("restored Orca directory scope: %v", restored)
+				bound := recordtest.Of(n.state, startID).Pane // the hub carries no copy of the marker
+				if !n.backendOrcaStart(startID, bound) || n.backendOrcaStart(retryID, bound) {
+					t.Fatalf("restored Orca directory scope of %q", bound)
 				}
 				assertSession(start(retryID), startID)
 				if o.Count("terminal.create") != 1 || o.Count("terminal.close") != 0 {
@@ -284,7 +284,7 @@ func TestBackendWorkspaceLaunchAndRepositoryRouting(t *testing.T) {
 			if _, err := request(t, n, "git.backend.status", map[string]any{"backend_workspace_id": req.WorkspaceID, "repo_id": "absent", "cwd": root}); err == nil {
 				t.Fatal("fell back to first repository")
 			}
-			n.state.stopped(startID, proto.StopTaskCompleted)
+			n.state.Stopped(startID, proto.StopTaskCompleted)
 			if r := workspaceCall(t, n, "release", req); r.Error != nil || r.Launch != nil {
 				t.Fatal("confirmed stop did not release", r.Error, r.Launch)
 			}
@@ -413,7 +413,7 @@ func TestBackendWorkspaceSameUseRetryRecoversConfirmedStop(t *testing.T) {
 
 	// Once the prior launch is positively confirmed stopped, retrying the same use clears the stale Launch
 	// receipt and launches a fresh session instead of looping on task_workspace_operation_unknown.
-	n.state.stopped(startID, proto.StopTaskCompleted)
+	n.state.Stopped(startID, proto.StopTaskCompleted)
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	f.reply("workspace.create", map[string]any{"workspace": map[string]any{"workspace_id": "w-task-2", "label": "Example 2"}, "tab": map[string]any{"tab_id": "w-task-2:t1"}, "root_pane": map[string]any{"pane_id": "w-task-2:p1"}})
 	startHerdr(f, "w-task-2:p1", proto.StatusIdle)
@@ -427,7 +427,7 @@ func TestBackendWorkspaceSameUseRetryRecoversConfirmedStop(t *testing.T) {
 	}
 
 	// Simulate an unconfirmed Launch receipt with only ExpectedSessionID (e.g. failure after BeforeDispatch).
-	n.state.stopped(retryID, proto.StopTaskCompleted)
+	n.state.Stopped(retryID, proto.StopTaskCompleted)
 	if r := workspaceCall(t, n, "release", req); r.Error != nil || r.Launch != nil {
 		t.Fatalf("release after stop: %+v", r)
 	}
@@ -449,7 +449,7 @@ func TestBackendWorkspaceSameUseRetryRecoversConfirmedStop(t *testing.T) {
 	}
 
 	// Once ExpectedSessionID is positively confirmed stopped, release succeeds cleanly.
-	n.state.put(expectedOnly, sessionState{StopCause: proto.StopTaskCompleted})
+	recordtest.Put(n.state, expectedOnly, recordtest.Row{StopCause: proto.StopTaskCompleted})
 	if r := workspaceCall(t, n, "release", req); r.Error != nil || r.Launch != nil {
 		t.Fatalf("confirmed stopped ExpectedSessionID did not release: %+v", r)
 	}
@@ -675,17 +675,17 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 
 	t.Run("rework after a short Codex stage", func(t *testing.T) {
 		n, f, _, req := setupWorkspace(t, "ws_rework", "op_rework", "launch_writer")
-		n.codices = newCodexRegistry()
-		n.codices.scan = func() []codexProcess { return nil }
+		resetCodexPool(n)
+		setProcesses(n, func() []codexdiscovery.Process { return nil })
 		complete := true
-		n.codices.checked = func() ([]codexProcess, bool) { return nil, complete }
-		fixtureCodexIndex(n.codices)
-		n.configureCodex(proto.CodexConfig{})
-		n.codexHanded()
+		setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, complete })
+		fixtureCodexIndex(n)
+		n.codexPool.Configure(proto.CodexConfig{})
+		n.codexPool.Handed()
 		f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 		now := time.Now()
 		writeRollout(t, n.home, startThread, req.Plan.RootPath, now, now)
-		n.state.put(startThread, sessionState{Cwd: req.Plan.RootPath, Launcher: "codex", StartedAt: now.Add(-time.Second)})
+		recordtest.Put(n.state, startThread, recordtest.Row{Cwd: req.Plan.RootPath, Launcher: "codex", StartedAt: now.Add(-time.Second)})
 		writeLaunch(t, n, req, &taskworkspace.Launch{UseID: req.UseID, SessionID: startThread, TaskDispatch: true})
 		if s := byID(listSessions(t, n))[startThread]; s.SourceKind != "codex_history" || s.ReadOnlyReason != stoppedReason {
 			t.Fatalf("expected stopped Codex history, got %+v", s)
@@ -696,10 +696,10 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 				t.Fatal("released without proof of a stopped writer", r)
 			}
 		}
-		n.takeovers.lockHeld = func(codexSource) bool { return true }
+		n.takeovers.lockHeld = func(codexdaemon.Source) bool { return true }
 		blocked()
 		n.takeovers.lockHeld = nil
-		n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return []codexWriter{{}}, nil }
+		n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return []codexWriter{{}}, nil }
 		blocked()
 		n.takeovers.writers = nil
 		complete = false
@@ -853,21 +853,21 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 
 		// Host snapshot clean, but records still loading from hub: must fail closed.
 		f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
-		n.state.beginLoad()
+		n.state.BeginLoad()
 		if r := workspaceCall(t, n, "release", req); r.Error == nil || r.Error.Code != "worktree_in_use" {
-			n.state.endLoad()
+			n.state.EndLoad()
 			t.Fatalf("loading state released checkout: %+v", r)
 		}
-		n.state.endLoad()
+		n.state.EndLoad()
 
 		// Recent StartedAt (still within startWait): must fail closed.
-		n.state.put(vanishedID, sessionState{Launcher: "claude", Cwd: req.Plan.RootPath, StartedAt: time.Now().UTC()})
+		recordtest.Put(n.state, vanishedID, recordtest.Row{Launcher: "claude", Cwd: req.Plan.RootPath, StartedAt: time.Now().UTC()})
 		if r := workspaceCall(t, n, "release", req); r.Error == nil || r.Error.Code != "worktree_in_use" {
 			t.Fatalf("fresh starting session released checkout: %+v", r)
 		}
 
 		// Expired state record with no transcript and no live agent: releases cleanly.
-		n.state.put(vanishedID, sessionState{Launcher: "claude", Cwd: req.Plan.RootPath, StartedAt: time.Now().Add(-2 * time.Hour).UTC()})
+		recordtest.Put(n.state, vanishedID, recordtest.Row{Launcher: "claude", Cwd: req.Plan.RootPath, StartedAt: time.Now().Add(-2 * time.Hour).UTC()})
 		if r := workspaceCall(t, n, "release", req); r.Error != nil || r.Launch != nil || len(r.Uses) != 0 {
 			t.Fatalf("expired vanished session did not release: %+v", r)
 		}
@@ -941,7 +941,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 		f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 		const sid = "agy-c-c5265163-568d-43dc-8f57-820e6674f5fb"
 		writeLaunch(t, n, req, &taskworkspace.Launch{UseID: req.UseID, SessionID: sid, TaskDispatch: true})
-		n.state.put(sid, sessionState{Launcher: "agy-c", Cwd: req.Plan.RootPath, StartedAt: time.Now().Add(-10 * time.Minute).UTC()})
+		recordtest.Put(n.state, sid, recordtest.Row{Launcher: "agy-c", Cwd: req.Plan.RootPath, StartedAt: time.Now().Add(-10 * time.Minute).UTC()})
 
 		rt := dialRuntimeAt(t, rh.path, map[string]any{
 			"runtime": "agy-c",

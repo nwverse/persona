@@ -14,9 +14,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
@@ -104,11 +106,13 @@ func TestWaitInteractionResolved(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("interaction was not announced")
 	}
-	if got := s.pendingInteractions(); len(got) != 1 || got[0].ID != ix.ID {
-		t.Fatalf("pending after announcement = %+v, want %s", got, ix.ID)
+	if got := s.pendingInteractions(); len(got) != 1 || got[0].ID != ix.ID || !ft.hubCards()[ix.ID] || len(ft.toldOf(assistantwire.EventFleetResolved)) != 0 {
+		t.Fatalf("pending/hub after announcement = %+v hub:%v resolved:%d", got, ft.hubCards()[ix.ID], len(ft.toldOf(assistantwire.EventFleetResolved)))
 	}
-	if !ft.hubCards()[ix.ID] || len(ft.toldOf(assistantwire.EventFleetResolved)) != 0 {
-		t.Fatalf("expected the Hub to hold %s before answering, told %s", ix.ID, ft.toldText())
+	eventJSON := string(ft.toldOf(assistantwire.EventFleetInteraction)[0])
+	topLevel, cardJSON, _ := strings.Cut(eventJSON, `"card":`)
+	if !strings.Contains(topLevel, `"requires_review":true`) || !strings.Contains(cardJSON, `"requires_review":true`) {
+		t.Fatalf("top-level/card review fields differ: %s", eventJSON)
 	}
 	if err := s.resolve("ix_1", proto.Resolution{Allow: proto.Bool(true)}); err != nil {
 		t.Fatalf("resolve: %v", err)
@@ -125,12 +129,10 @@ func TestWaitInteractionResolved(t *testing.T) {
 	if err := s.resolve("ix_1", proto.Resolution{}); err == nil || !strings.Contains(err.Error(), "no longer pending") {
 		t.Fatalf("a second resolve should fail, got %v", err)
 	}
-	// The hub was told: the card, then its end.
 	if len(ft.toldOf(assistantwire.EventFleetInteraction)) != 1 || len(ft.toldOf(assistantwire.EventFleetResolved)) != 1 || ft.hubCards()[ix.ID] {
 		t.Fatalf("told %s", ft.toldText())
 	}
 }
-
 func TestWaitInteractionExpiresAsDismiss(t *testing.T) {
 	ft := newFleetTestNoStore(t)
 	ix := proto.Interaction{ID: "ix_exp", MachineID: "mac", Kind: proto.IxQuestion, ExpiresAt: time.Now().Add(50 * time.Millisecond)}
@@ -188,7 +190,7 @@ func TestWaitInteractionReplacesScreenGuess(t *testing.T) {
 	s.fleetEnded = func(ix proto.Interaction, _ *proto.Resolution) { ended = append(ended, ix.ID) }
 	// A screen interaction (a guess from a blocked agent) is already pending for the session.
 	scr := proto.Interaction{ID: "scr_mac_s1", MachineID: "mac", SessionID: "s1", Kind: proto.IxScreen, ExpiresAt: time.Now().Add(time.Hour)}
-	s.record(scr)
+	s.Record(scr)
 	pendCard(s, cardbooktest.Card{Ix: scr})
 	ix := proto.Interaction{ID: "ix_hook", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, OutwardWrite: true, ExpiresAt: time.Now().Add(time.Hour)}
 	announced := make(chan struct{})
@@ -328,7 +330,7 @@ func TestAnnounceKeepsUnroutedInternalPlanInAppAndPushesOwnerPlan(t *testing.T) 
 		v.Main, v.MachineID = "conv1", "server"
 	})
 	ft.hold(plan)
-	ft.s.announce(plan)
+	ft.s.Announce(plan)
 	waitFor(t, "route-unavailable work event", func() bool {
 		return len(workEventsOf(ft.s, "ask_internal_unavailable")) == 1
 	})
@@ -350,7 +352,7 @@ func TestAnnounceKeepsUnroutedInternalPlanInAppAndPushesOwnerPlan(t *testing.T) 
 	owner.ExpiresAt = owner.CreatedAt.Add(time.Hour)
 	ft = newFleetTestNoStore(t)
 	ft.hold(owner)
-	ft.s.announce(owner)
+	ft.s.Announce(owner)
 	if got := ft.pushesOf(assistantwire.NotifyInput, 1, time.Second); len(got) != 1 {
 		t.Fatalf("owner plan pushes = %d, want 1", len(got))
 	}
@@ -538,9 +540,9 @@ func TestResumableReusedIDDoesNotInheritAnotherOccurrence(t *testing.T) {
 				}()
 				ft.waitPending(1)
 			case "pending":
-				ft.s.record(old)
+				ft.s.Record(old)
 			case "resolved":
-				ft.s.record(old)
+				ft.s.Record(old)
 				if err := ft.st.FinishInteraction(context.Background(), old.ID, "resolved", &proto.Resolution{Allow: proto.Bool(true)}); err != nil {
 					t.Fatal(err)
 				}
@@ -667,11 +669,11 @@ func TestOldLocalCompletionCannotFinalizeReplacement(t *testing.T) {
 	replacement := original
 	replacement.CreatedAt = original.CreatedAt.Add(time.Second)
 	cardbooktest.PendNode(&ft.s.fleet.cards, original, func(context.Context, *cardbook.Card, proto.Interaction, proto.Resolution) error {
-		ft.s.record(replacement)
+		ft.s.Record(replacement)
 		cardbooktest.PendNode(&ft.s.fleet.cards, replacement, ft.s.answerNodeCard)
 		return nil
 	})
-	ft.s.record(original)
+	ft.s.Record(original)
 	if err := ft.s.resolve(original.ID, proto.Resolution{Allow: proto.Bool(true)}); err != nil {
 		t.Fatal(err)
 	}
@@ -881,7 +883,7 @@ func TestFinishPreparedCannotFinishReplacement(t *testing.T) {
 		t.Fatal("the first occurrence did not end")
 	}
 	replacement := pendCard(ft.s, cardbooktest.Card{Ix: second})
-	if err := resolveFlow.Publish(resolvePortFor(ft.s), old, "expired"); err != nil {
+	if err := (approvaldurable.ResolveFlow{}).Publish(resolvePortFor(ft.s), old, "expired"); err != nil {
 		t.Fatal(err)
 	}
 	if !ft.s.fleet.cards.IsCurrent(replacement) {
@@ -1034,29 +1036,31 @@ func TestResumableReclaimedAsTheGraceEnds(t *testing.T) {
 // The grace period ends while an answer given meanwhile is being written: the answer stands, not cancelled over, and
 // the hook that comes back reads it.
 func TestResumableAnswerWrittenAsTheGraceEnds(t *testing.T) {
-	ft, st := slowEndTest(t, "ix_a", 300*time.Millisecond)
-	s := ft.s
-	answered := make(chan error, 1)
-	yes := true
-	go func() { answered <- s.resolve("ix_a", proto.Resolution{Allow: &yes}) }()
-	select {
-	case <-st.entered: // the answer is being written
-	case <-time.After(5 * time.Second):
-		t.Fatal("the answer was never written")
-	}
-	time.Sleep(400 * time.Millisecond) // the grace runs out meanwhile
-	close(st.release)
-	if err := <-answered; err != nil {
-		t.Fatal(err)
-	}
-	ft.waitPending(0)
-	if got := st.written(); !slices.Equal(got, []string{"resolved"}) {
-		t.Fatalf("written %v: the grace end cancelled over the answer", got)
-	}
-	r, err := s.waitInteraction(context.Background(), resumable("ix_a"))
-	if err != nil || r.Allow == nil || !*r.Allow {
-		t.Fatalf("the hook back got %+v %v", r, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ft, st := slowEndTest(t, "ix_a", 300*time.Millisecond)
+		s := ft.s
+		answered := make(chan error, 1)
+		yes := true
+		go func() { answered <- s.resolve("ix_a", proto.Resolution{Allow: &yes}) }()
+		select {
+		case <-st.entered: // the answer is being written
+		case <-time.After(5 * time.Second):
+			t.Fatal("the answer was never written")
+		}
+		elapse(400 * time.Millisecond)
+		close(st.release)
+		if err := <-answered; err != nil {
+			t.Fatal(err)
+		}
+		ft.waitPending(0)
+		if got := st.written(); !slices.Equal(got, []string{"resolved"}) {
+			t.Fatalf("written %v: the grace end cancelled over the answer", got)
+		}
+		r, err := s.waitInteraction(context.Background(), resumable("ix_a"))
+		if err != nil || r.Allow == nil || !*r.Allow {
+			t.Fatalf("the hook back got %+v %v", r, err)
+		}
+	})
 }
 
 // hubCards are the cards the hub holds after what it was told, kept as fleet_link.go keeps them: a card is added by
@@ -1190,7 +1194,7 @@ func TestEndToldAgainLeavesANewerCardUnderTheSameID(t *testing.T) {
 			ft.hold(newer)
 			shown := make(chan struct{})
 			go func() {
-				ft.s.show(newer)
+				ft.s.ShowCard(newer)
 				close(shown)
 			}()
 			select {
@@ -1199,7 +1203,7 @@ func TestEndToldAgainLeavesANewerCardUnderTheSameID(t *testing.T) {
 			}
 		})
 	}
-	ft.s.show(old) // ended before it reached the hub: not held
+	ft.s.ShowCard(old) // ended before it reached the hub: not held
 	waitFor(t, "the newer card told", func() bool { return len(ft.toldOf(assistantwire.EventFleetInteraction)) == 2 })
 	if cards := ft.hubCards(); !cards[old.ID] {
 		t.Fatalf("the newer card was taken off the hub: told %s", ft.toldText())

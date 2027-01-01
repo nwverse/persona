@@ -90,7 +90,7 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 			core/inbox.history=pinned core/inbox.history-refresh=pinned core/inbox.selection-actions=pinned`, ""},
 		{"core/overview.header", "core/overview.follow-all=pinned", ""},
 		{"core/tasks.board-toolbar", "core/tasks.board-find=pinned core/tasks.open-detail=pinned module/task-workspace/board-mode=hidden module/task-workspace/panorama=hidden", ""},
-		{"core/tasks.direction-okr", "module/task-workspace/direction-okr=pinned module/task-workspace/direction-okr-collection=hidden", ""},
+		{"core/tasks.direction-okr", "module/task-workspace/direction-okr=pinned", ""},
 		{"core/tasks.detail-toolbar", `
 			core/tasks.split=hidden core/tasks.merge=hidden core/tasks.parent=hidden
 			core/tasks.subtask=hidden core/tasks.trace=hidden core/tasks.add-gate=hidden
@@ -110,10 +110,10 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 		{"core/devices.actions", `
 			core/devices.view-mode=pinned core/devices.load-definition=pinned core/devices.add-computer=pinned
 			core/devices.copy-setup=pinned core/devices.share-setup=pinned core/devices.connection-details=pinned
-			core/devices.paired-devices=pinned`, `
+			core/devices.paired-devices=pinned core/devices.work-dir=hidden`, `
 			core/devices.view-mode=pinned core/devices.load-definition=hidden core/devices.add-computer=pinned
 			core/devices.copy-setup=pinned core/devices.share-setup=pinned core/devices.connection-details=pinned
-			core/devices.paired-devices=pinned`},
+			core/devices.paired-devices=pinned core/devices.work-dir=hidden`},
 		{"core/projects.spaces-actions", `
 			core/projects.space-history=pinned core/projects.space-new-chat=pinned core/projects.space-refresh=pinned
 			core/projects.space-pin=more core/projects.space-mute=more core/projects.space-edit-readme=more

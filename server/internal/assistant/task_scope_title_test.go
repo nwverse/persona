@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -31,7 +32,7 @@ func supervisionTurnItem(todo Todo, at time.Time) proto.Item {
 	return proto.Item{
 		ID: "m2", Seq: 2, TS: at, Role: "user", Kind: proto.KindText,
 		Text: prompts.RenderSupervise(prompts.Supervise{
-			Entries: []prompts.SuperviseEntry{{ID: todo.ID, Title: todo.Title, Kind: sigStalled}},
+			Entries: []prompts.SuperviseEntry{{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigStalled}},
 		}),
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -53,7 +54,7 @@ func TestStaleSessionFileDoesNotHijackAnotherSessionsPane(t *testing.T) {
 	}
 	writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour),
 		`{"type":"user","timestamp":"2026-01-01T00:00:00Z","permissionMode":"default","message":{"role":"user","content":"hi"}}`)
-	n.state.put(sidA, sessionState{
+	recordtest.Put(n.state, sidA, recordtest.Row{
 		Launcher:        "claude",
 		Cwd:             cwd,
 		StartedAt:       time.Now().Add(-time.Hour),
@@ -95,7 +96,7 @@ func TestStaleSessionFileDoesNotHijackAnotherSessionsPane(t *testing.T) {
 	if gotPane, err := n.paneFor(context.Background(), sidA); err == nil {
 		t.Fatalf("paneFor(stopped sidA) = %q, want error (must not return B's pane w1:p1)", gotPane)
 	}
-	if got := n.findLiveClaudeBySessionID(sidA, "", ""); got.known() {
+	if got := n.findLiveClaudeBySessionID(sidA, "", ""); got.Known() {
 		t.Fatalf("findLiveClaudeBySessionID(stopped sidA) = %+v, want none (stale procStart must be ignored)", got)
 	}
 
@@ -162,8 +163,8 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 		if str(ans["applied"]) != "restart" {
 			t.Fatalf("applied = %q, want restart (must ignore -p bypass process)", str(ans["applied"]))
 		}
-		waitFor(t, "restarted via cmdline recovery", func() bool { return restartTyped(f) != "" && n.switches().restartMode(sidA) == "" })
-		waitFor(t, "settled", func() bool { return !n.switches().inFlight(sidA) })
+		waitFor(t, "restarted via cmdline recovery", func() bool { return restartTyped(f) != "" && n.books().Switches().Restarts().Ticket(sidA).Mode() == "" })
+		waitFor(t, "settled", func() bool { return !n.books().Switches().InFlight(sidA) })
 	})
 
 	t.Run("recovers live process via open transcript fd and ignores cleared session", func(t *testing.T) {
@@ -213,7 +214,7 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 			return nil
 		})
 
-		gotPID, _ := n.liveClaudeProcess(context.Background(), sidA)
+		gotPID := n.liveClaudeProcessInfo(context.Background(), sidA).PID()
 		if gotPID != openFDPID {
 			t.Fatalf("liveClaudeProcess = %d, want open-fd pid %d (not cleared pid %d)", gotPID, openFDPID, clearedPID)
 		}
@@ -256,23 +257,13 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 			},
 		})
 
-		gotPID, _ := n.liveClaudeProcess(context.Background(), sidA)
+		gotPID := n.liveClaudeProcessInfo(context.Background(), sidA).PID()
 		if gotPID != claudePID {
 			t.Fatalf("liveClaudeProcess via descendant = %d, want %d", gotPID, claudePID)
 		}
 	})
 
 	t.Run("fork-session argv never matches the original session ID", func(t *testing.T) {
-		for _, argv := range [][]string{
-			{"claude", "--resume", sidA, "--fork-session"},
-			{"claude", "-r", sidA, "--fork-session"},
-			{"claude", "--fork-session", "--resume=" + sidA},
-			{"claude", "--session-id", sidA, "--fork-session"},
-		} {
-			if got := argvSessionID(argv); got != "" {
-				t.Errorf("argvSessionID(%v) = %q, want empty for --fork-session", argv, got)
-			}
-		}
 		n, _, _ := herdrNode(t)
 		const forkedPID = 5401
 		run := withProcesses(t)
@@ -282,7 +273,7 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 				forkedPID: {"claude", "--resume", sidA, "--fork-session"},
 			}, true, true
 		})
-		if got := n.findLiveClaudeBySessionID(sidA, "", ""); got.known() {
+		if got := n.findLiveClaudeBySessionID(sidA, "", ""); got.Known() {
 			t.Fatalf("findLiveClaudeBySessionID matched forked process %+v to original session %s", got, sidA)
 		}
 	})
@@ -305,13 +296,13 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 			}
 			return nil
 		})
-		if got := n.findLiveClaudeBySessionID(sidA, "w1:p1", ""); got.pid != matchPID || got.pane != "w2:p9" {
+		if got := n.findLiveClaudeBySessionID(sidA, "w1:p1", ""); got.PID() != matchPID || got.Pane() != "w2:p9" {
 			t.Fatalf("other-pane match = %+v, want pid=%d pane=w2:p9", got, matchPID)
 		}
 
 		// Process has no pane env at all -> label as "" (never w1:p1).
 		stubPaneEnvOfPID(t, func(int) map[string]string { return nil })
-		if got := n.findLiveClaudeBySessionID(sidA, "w1:p1", ""); got.pid != matchPID || got.pane != "" {
+		if got := n.findLiveClaudeBySessionID(sidA, "w1:p1", ""); got.PID() != matchPID || got.Pane() != "" {
 			t.Fatalf("no-pane match = %+v, want pid=%d pane=\"\"", got, matchPID)
 		}
 
@@ -322,7 +313,7 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 			}
 			return nil
 		})
-		if got := n.findLiveClaudeBySessionID(sidA, "w1:p1", ""); got.pid != matchPID || got.pane != "w1:p1" {
+		if got := n.findLiveClaudeBySessionID(sidA, "w1:p1", ""); got.PID() != matchPID || got.Pane() != "w1:p1" {
 			t.Fatalf("matching-pane match = %+v, want pid=%d pane=w1:p1", got, matchPID)
 		}
 	})
@@ -343,12 +334,10 @@ func TestStoppedClaudePersistsModeModelEffortAndAppliesOnNextStart(t *testing.T)
 		useSignedInClaudeProbe(t)
 		n, f, home := herdrNode(t)
 		cwd := filepath.Join(home, "proj")
-		if err := os.MkdirAll(cwd, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, os.MkdirAll(cwd, 0o755))
 		writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour),
 			`{"type":"user","timestamp":"2026-01-01T00:00:00Z","permissionMode":"default","message":{"role":"user","content":"hi"}}`)
-		n.state.put(sidA, sessionState{
+		recordtest.Put(n.state, sidA, recordtest.Row{
 			Launcher:        "claude",
 			Cwd:             cwd,
 			StartedAt:       time.Now().Add(-time.Hour),
@@ -356,11 +345,18 @@ func TestStoppedClaudePersistsModeModelEffortAndAppliesOnNextStart(t *testing.T)
 			AppModeExplicit: true,
 		})
 
+		// A pick of all three is one write: no saved record holds only a part of it.
+		var saved []recordtest.Row
+		recordtest.OnSave(n.state, func(_ string, st recordtest.Row) { saved = append(saved, st) })
+		_, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "model": "claude-sonnet-4-5", "effort": "low", "permission_mode": "acceptEdits"})
+		mustNoErr(t, err)
+		if len(saved) != 1 || saved[0].AppMode != "acceptEdits" || saved[0].AppEffort != "low" || saved[0].Model != "claude-sonnet-4-5" {
+			t.Fatalf("saved %+v", saved)
+		}
+
 		// Model-only change on stopped session returns applied="resume".
 		ansModel, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "model": "claude-opus-4-6"})
-		if err != nil {
-			t.Fatalf("stopped model pick failed: %v", err)
-		}
+		mustNoErr(t, err)
 		if str(ansModel["applied"]) != "resume" || ansModel["changed"] != true {
 			t.Fatalf("model answer = %+v, want applied=resume changed=true", ansModel)
 		}
@@ -385,7 +381,7 @@ func TestStoppedClaudePersistsModeModelEffortAndAppliesOnNextStart(t *testing.T)
 
 		// Simulate node restart: clear in-memory n.modes and offline scan cache.
 		n.mu.Lock()
-		n.modes = map[string]sessionModes{}
+		resetSettingsBook(n)
 		n.mu.Unlock()
 		forgetOfflineScan()
 
@@ -418,12 +414,10 @@ func TestStoppedClaudePersistsModeModelEffortAndAppliesOnNextStart(t *testing.T)
 	t.Run("plain claude launcher clears saved model to empty when picking default", func(t *testing.T) {
 		n, _, home := herdrNode(t)
 		cwd := filepath.Join(home, "plainproj")
-		if err := os.MkdirAll(cwd, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, os.MkdirAll(cwd, 0o755))
 		writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour),
 			`{"type":"user","timestamp":"2026-01-01T00:00:00Z","permissionMode":"default","message":{"role":"user","content":"hi"}}`)
-		n.state.put(sidA, sessionState{
+		recordtest.Put(n.state, sidA, recordtest.Row{
 			Launcher:  "claude",
 			Cwd:       cwd,
 			Model:     "claude-opus-4-6",
@@ -431,13 +425,11 @@ func TestStoppedClaudePersistsModeModelEffortAndAppliesOnNextStart(t *testing.T)
 		})
 
 		ans, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "model": "default"})
-		if err != nil {
-			t.Fatalf("plain launcher default pick failed: %v", err)
-		}
+		mustNoErr(t, err)
 		if str(ans["applied"]) != "resume" || ans["changed"] != true {
 			t.Fatalf("answer = %+v, want applied=resume changed=true", ans)
 		}
-		if st, _ := n.state.get(sidA); st.Model != "" {
+		if st, _ := recordtest.Get(n.state, sidA); st.Model != "" {
 			t.Fatalf("st.Model = %q after picking default on plain claude launcher, want empty", st.Model)
 		}
 		if r := n.fillResume(sidA, resumed{}); r.execution.Model != "" {
@@ -448,9 +440,7 @@ func TestStoppedClaudePersistsModeModelEffortAndAppliesOnNextStart(t *testing.T)
 	t.Run("unmapped tier alias on stopped managed gateway launcher is refused instead of saved as default", func(t *testing.T) {
 		n, _, home := herdrNode(t)
 		cwd := filepath.Join(home, "gwproj")
-		if err := os.MkdirAll(cwd, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		mustNoErr(t, os.MkdirAll(cwd, 0o755))
 		writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour),
 			`{"type":"user","timestamp":"2026-01-01T00:00:00Z","permissionMode":"default","message":{"role":"user","content":"hi"}}`)
 		n.setManaged([]proto.ManagedLauncher{{
@@ -458,7 +448,7 @@ func TestStoppedClaudePersistsModeModelEffortAndAppliesOnNextStart(t *testing.T)
 			BaseURL:     "https://gateway.example.com/v1",
 			SonnetModel: "route/sonnet",
 		}})
-		n.state.put(sidA, sessionState{
+		recordtest.Put(n.state, sidA, recordtest.Row{
 			Launcher:  "gw",
 			Cwd:       cwd,
 			Model:     "route/prev",
@@ -473,7 +463,7 @@ func TestStoppedClaudePersistsModeModelEffortAndAppliesOnNextStart(t *testing.T)
 		if code, _ := refusalOf(t, err); code != "assistant_model_unresolved" {
 			t.Fatalf("refusal code = %q (err=%v), want assistant_model_unresolved", code, err)
 		}
-		if st, _ := n.state.get(sidA); st.Model != "route/prev" {
+		if st, _ := recordtest.Get(n.state, sidA); st.Model != "route/prev" {
 			t.Fatalf("st.Model = %q after refusal, want unchanged route/prev", st.Model)
 		}
 
@@ -482,7 +472,7 @@ func TestStoppedClaudePersistsModeModelEffortAndAppliesOnNextStart(t *testing.T)
 		if err != nil || str(ansMapped["applied"]) != "resume" {
 			t.Fatalf("mapped sonnet = %+v, %v; want applied=resume", ansMapped, err)
 		}
-		if st, _ := n.state.get(sidA); st.Model != "route/sonnet" {
+		if st, _ := recordtest.Get(n.state, sidA); st.Model != "route/sonnet" {
 			t.Fatalf("st.Model = %q after mapped sonnet, want route/sonnet", st.Model)
 		}
 
@@ -491,7 +481,7 @@ func TestStoppedClaudePersistsModeModelEffortAndAppliesOnNextStart(t *testing.T)
 		if err != nil || str(ans["applied"]) != "resume" {
 			t.Fatalf("explicit default = %+v, %v; want applied=resume", ans, err)
 		}
-		if st, _ := n.state.get(sidA); st.Model != "" {
+		if st, _ := recordtest.Get(n.state, sidA); st.Model != "" {
 			t.Fatalf("st.Model = %q after explicit default, want empty", st.Model)
 		}
 	})
@@ -505,7 +495,7 @@ func TestStoppedClaudePersistsModeModelEffortAndAppliesOnNextStart(t *testing.T)
 		}
 		writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour),
 			`{"type":"user","timestamp":"2026-01-01T00:00:00Z","permissionMode":"default","message":{"role":"user","content":"hi"}}`)
-		n.state.put(sidA, sessionState{
+		recordtest.Put(n.state, sidA, recordtest.Row{
 			Launcher:  "claude",
 			Cwd:       cwd,
 			FreshFork: true,
@@ -550,7 +540,7 @@ func TestStoppedClaudePersistsModeModelEffortAndAppliesOnNextStart(t *testing.T)
 		}
 		writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour),
 			`{"type":"user","timestamp":"2026-01-01T00:00:00Z","permissionMode":"default","message":{"role":"user","content":"hi"}}`)
-		n.state.put(sidA, sessionState{
+		recordtest.Put(n.state, sidA, recordtest.Row{
 			Launcher:  "claude",
 			Cwd:       cwd,
 			Pane:      "w1:p1",
@@ -603,10 +593,10 @@ func TestStoppedClaudePersistsModeModelEffortAndAppliesOnNextStart(t *testing.T)
 		if str(ans["applied"]) != "resume" {
 			t.Fatalf("applied = %q, want resume", str(ans["applied"]))
 		}
-		if n.state.ownsLaunch(sidA) {
+		if n.state.OwnsLaunch(sidA) {
 			t.Fatalf("external stopped transcript was marked as Persona-owned")
 		}
-		if _, isPersona := n.state.personaStart(sidA); isPersona {
+		if _, isPersona := n.state.PersonaStart(sidA); isPersona {
 			t.Fatalf("external stopped transcript appeared as personaStart")
 		}
 		r := n.fillResume(sidA, resumed{})

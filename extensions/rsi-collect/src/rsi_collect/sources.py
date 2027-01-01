@@ -2,7 +2,9 @@
 
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+import hashlib
 import json
+import re
 import os
 from pathlib import Path
 import sqlite3
@@ -61,6 +63,12 @@ def recent(value, since):
     try:
         if isinstance(value, (float, int)):
             return value >= since.timestamp()
+        # Go's RFC3339Nano drops trailing zeros from On-Call milliseconds.
+        # Python 3.10 needs three or six fractional digits for fromisoformat.
+        if isinstance(value, str) and value.endswith("Z"):
+            short = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.([0-9]{1,2})Z", value)
+            if short:
+                value = f"{short[1]}.{short[2].ljust(3, '0')}Z"
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)) >= since
     except (AttributeError, ValueError, OverflowError):
@@ -72,13 +80,41 @@ def bundle(source, chat, identity, messages, actions):
             "messages": messages, "actions": actions}
 
 
-def file_bundles(root, allowlist, since):
-    for name in ("drops", "cases"):
+def oncall_bundle(folder, meta, chat):
+    ids = {key: meta.get(key) for key in ("case_id", "run_id", "issue_id")}
+    if not all(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value)
+               for value in ids.values()):
+        raise ValueError("Invalid on-call identifiers")
+    event = ids["case_id"] + "/" + ids["run_id"]
+    if (meta.get("event_key") != event or meta.get("status") not in ("completed", "failed")
+            or folder.name != "oncall-" + hashlib.sha256(event.encode()).hexdigest()):
+        raise ValueError("Invalid on-call round")
+    records = []
+    for file in ("messages.jsonl", "actions.jsonl"):
+        text = read(folder / file)
+        if text is None:
+            raise ValueError("Incomplete on-call round")
+        values = [json.loads(line) for line in text.splitlines() if line.strip()]
+        if not all(isinstance(item, dict) for item in values):
+            raise ValueError("Invalid on-call records")
+        records.append(values)
+    if not records[1]:
+        raise ValueError("Missing on-call outcome")
+    return {**bundle("feishu-oncall", chat, event, *records), **ids, "status": meta["status"]}
+
+
+def file_bundles(root, allowlist, since, *, rounds_only=False):
+    for name in (("cases",) if rounds_only else ("drops", "cases")):
         base = root / name
         if base.is_symlink():
             continue
         for folder, dirs, files in os.walk(base):
             dirs[:] = sorted(d for d in dirs if not (Path(folder) / d).is_symlink())
+            if rounds_only:
+                if Path(folder) == base:
+                    dirs[:] = [d for d in dirs if re.fullmatch("oncall-[0-9a-f]{64}", d)]
+                    continue
+                dirs.clear()
             if "meta.json" not in files:
                 continue
             dirs.clear()
@@ -88,6 +124,13 @@ def file_bundles(root, allowlist, since):
             if not admit(chat, meta.get("chat_type"), allowlist):
                 continue
             if not recent(meta.get("updated_at", meta.get("created_at")), since):
+                continue
+            if name == "cases" and folder.parent == base and re.fullmatch("oncall-[0-9a-f]{64}", folder.name):
+                if meta.get("format") != "feishu-oncall/v1":
+                    raise ValueError("Unknown on-call format")
+                yield oncall_bundle(folder, meta, chat)
+                continue
+            if rounds_only or meta.get("format") == "feishu-oncall/v1":
                 continue
             yield bundle(name, chat, meta.get("event_key", folder.name),
                          jsonl(folder / "messages.jsonl"), jsonl(folder / "actions.jsonl"))
@@ -175,7 +218,11 @@ def botmux_bundles(root, allowlist, since):
         yield bundle("botmux", chat, meta.get("sessionId", folder.name), messages, actions)
 
 
-def collect(config, since):
+def collect(config, since, *, rounds_only=False):
+    if rounds_only:
+        root = Path(config["case_store_dir"]).expanduser().resolve()
+        yield from file_bundles(root, config["chat_ids"], since, rounds_only=True)
+        return
     if config["case_store_dir"]:
         root = Path(config["case_store_dir"]).expanduser().resolve()
         yield from file_bundles(root, config["chat_ids"], since)

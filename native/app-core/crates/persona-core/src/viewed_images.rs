@@ -1,11 +1,14 @@
 //! The rendered viewed-image leaf of `ViewedImages.of`, from the existing lines input. This is not the whole
 //! `ChatLine` projection: FoldImage.ref synthesis, UI loading and actual tool execution stay outside this slice.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
+
+use crate::turns;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Input {
@@ -89,12 +92,11 @@ pub struct ViewedLine {
     pub kind: String,
 }
 
-fn source(input: &Value) -> Option<String> {
+fn source(input: &Value) -> Option<&str> {
     input
         .get("file_path")
         .and_then(Value::as_str)
         .filter(|path| !path.is_empty())
-        .map(str::to_owned)
 }
 
 fn picture(path: &str) -> bool {
@@ -158,15 +160,45 @@ fn fold_key(image: &FoldImage) -> String {
     .unwrap_or_else(|| format!("i:{}", image.item_id.as_deref().unwrap_or(&image.tool_use_id)))
 }
 
+// Match the intersection of the two item schemas without materializing JSON for image data, tool inputs or
+// fold images. Fields absent from this leaf (notably wake, text and timestamps) must remain absent on the turn.
+fn turn_item(item: &Item) -> turns::Item {
+    turns::Item {
+        id: item.id.clone(),
+        seq: item.seq,
+        role: item.role.clone(),
+        kind: item.kind.clone(),
+        tool_use_id: item.tool_use_id.clone(),
+        task: item.task.as_ref().map(|task| turns::Task {
+            kind: task.kind.clone(),
+        }),
+        fold: item.fold.as_ref().map(|fold| turns::Fold {
+            tools: fold.tools,
+            thoughts: fold.thoughts,
+            through_seq: fold.through_seq,
+            through_id: fold.through_id.clone(),
+            until: fold.until.clone(),
+        }),
+        ts: None,
+        text: None,
+        queued: None,
+        wake: None,
+        client_msg_id: None,
+        from: None,
+        injected: None,
+        compact: None,
+        model_refusal: None,
+    }
+}
+
 /// Projects the viewed strip from the first tool group in the first represented turn. Every call/fold step in that
 /// group contributes its images in order; later turns have separate viewed lines and are outside this leaf.
 pub fn project(input: &Input) -> Option<ViewedLine> {
-    let turn_input: crate::turns::Input = serde_json::from_value(serde_json::json!({"items": input.items})).ok()?;
-    let turns = crate::turns::project(&turn_input);
-    let (owner, groups) = turns.as_array()?.iter().find_map(|turn| {
+    let items: Vec<_> = input.items.iter().map(turn_item).collect();
+    let (owner, groups) = turns::visit(&items, |turn| {
         let mut groups = Vec::new();
         let mut has_user = false;
-        for id in turn["ordered_ids"].as_array()?.iter().filter_map(Value::as_str) {
+        for id in turn.ordered_ids() {
             let is_user = input.items.iter().any(|item| {
                 item.id == id
                     && item.role == "user"
@@ -189,22 +221,30 @@ pub fn project(input: &Input) -> Option<ViewedLine> {
                 groups.push(group.to_owned());
             }
         }
-        (!groups.is_empty()).then_some((turn, groups))
-    })?;
-    let owner = input
-        .line_id
-        .as_deref()
-        .or_else(|| owner.get("user_ids")?.as_array()?.first()?.as_str())
-        .or_else(|| owner.get("id")?.as_str())?;
+        if groups.is_empty() {
+            ControlFlow::Continue(())
+        } else {
+            let owner = input.line_id.as_deref().unwrap_or_else(|| turn.owner());
+            ControlFlow::Break((format!("vi-{owner}"), groups))
+        }
+    })
+    .break_value()?;
 
-    let mut results: std::collections::BTreeMap<&str, Vec<&Item>> = std::collections::BTreeMap::new();
-    let mut images: std::collections::BTreeMap<&str, Vec<&ImagePayload>> = std::collections::BTreeMap::new();
+    // A non-agent result can supersede the error bit but not the last agent status for that call.
+    let mut results = BTreeMap::new();
+    let mut agents = BTreeMap::new();
+    let mut images: BTreeMap<&str, Vec<&ImagePayload>> = BTreeMap::new();
     for item in &input.items {
         let Some(id) = item.tool_use_id.as_deref() else {
             continue;
         };
         match item.kind.as_str() {
-            "tool_result" => results.entry(id).or_default().push(item),
+            "tool_result" => {
+                results.insert(id, item);
+                if let Some(task) = item.task.as_ref().filter(|task| task.kind == "agent") {
+                    agents.insert(id, task);
+                }
+            }
             "image" => {
                 if let Some(image) = &item.image {
                     images.entry(id).or_default().push(image);
@@ -271,17 +311,10 @@ pub fn project(input: &Input) -> Option<ViewedLine> {
             };
             represented = true;
             let is_read = item.tool_name.as_deref() == Some("Read");
-            let path = is_read
-                .then(|| source(&item.tool_input.clone().unwrap_or(Value::Null)))
-                .flatten();
-            let calls_images = images.get(id).into_iter().flatten().copied().collect::<Vec<_>>();
-            let result = results.get(id).and_then(|items| items.last());
-            let agent = results.get(id).and_then(|items| {
-                items
-                    .iter()
-                    .rev()
-                    .find_map(|item| item.task.as_ref().filter(|task| task.kind == "agent"))
-            });
+            let path = is_read.then(|| item.tool_input.as_ref().and_then(source)).flatten();
+            let calls_images = images.get(id).map_or(&[][..], Vec::as_slice);
+            let result = results.get(id);
+            let agent = agents.get(id);
             let running = agent.map_or(result.is_none(), |task| {
                 !matches!(
                     task.status.as_deref(),
@@ -291,13 +324,13 @@ pub fn project(input: &Input) -> Option<ViewedLine> {
             let error = result.is_some_and(|item| item.is_error == Some(true))
                 || agent.is_some_and(|task| matches!(task.status.as_deref(), Some("failed" | "error")));
             if !calls_images.is_empty() {
-                let file = (calls_images.len() == 1).then_some(path.as_deref()).flatten();
+                let file = (calls_images.len() == 1).then_some(path).flatten();
                 for image in calls_images {
                     if let Some(key) = key(file, image) {
                         add(key);
                     }
                 }
-            } else if !running && !error && path.as_deref().is_some_and(picture) {
+            } else if !running && !error && path.is_some_and(picture) {
                 add(format!("p:{}", path?));
             }
         }
@@ -306,9 +339,68 @@ pub fn project(input: &Input) -> Option<ViewedLine> {
         return None;
     }
     Some(ViewedLine {
-        id: format!("vi-{owner}"),
+        id: owner,
         image_ids,
         is_input: false,
         kind: "viewed".into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn first_group_uses_last_result_and_last_agent_status_independently() {
+        for status in ["running", "failed", "completed"] {
+            for error in [true, false] {
+                for owner in [Some("override"), None] {
+                    let input: Input = serde_json::from_value(json!({"line_id":owner, "items":[
+                        {"id":"intro","seq":1,"kind":"text","role":"user"},
+                        {"id":"q","seq":2,"kind":"text","role":"user"},
+                        {"id":"c","seq":3,"kind":"tool_use","role":"assistant","tool_name":"Read",
+                         "tool_use_id":"t","tool_input":{"file_path":"a.PNG"}},
+                        {"id":"r1","seq":4,"kind":"tool_result","role":"user","tool_use_id":"t",
+                         "is_error":true,"task":{"kind":"agent","status":status}},
+                        {"id":"r2","seq":5,"kind":"tool_result","role":"user","tool_use_id":"t","is_error":error},
+                        {"id":"later","seq":6,"kind":"text","role":"user"},
+                        {"id":"d","seq":7,"kind":"tool_use","role":"assistant","tool_name":"Read",
+                         "tool_use_id":"u","tool_input":{"file_path":"b.PNG"}},
+                        {"id":"r3","seq":8,"kind":"tool_result","role":"user","tool_use_id":"u"}
+                    ]}))
+                    .unwrap();
+                    let expected = (status == "completed" && !error).then(|| {
+                        json!({"id":format!("vi-{}", owner.unwrap_or("q")), "image_ids":["p:a.PNG"],
+                               "type":"viewed", "is_input":false})
+                    });
+                    assert_eq!(project(&input).map(|line| json!(line)), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn typed_turn_input_matches_the_previous_json_bridge() {
+        for kind in ["image", "tool_use", "tool_result", "fold", "notice"] {
+            for tool in [None, Some("call")] {
+                for task in [Value::Null, json!({"kind":"agent", "status":"running"})] {
+                    let input: Input = serde_json::from_value(json!({"items":[
+                        {"id":"a#0", "seq":1, "role":"user", "kind":kind, "tool_use_id":tool, "task":task,
+                         "tool_input":{"file_path":"test.png"}, "image":{"data":"test"},
+                         "fold":{"tools":2, "thoughts":1, "until":"2026-01-01T01:00:00Z"}},
+                        {"id":"a#1", "seq":1, "role":"user", "kind":"text"}
+                    ]}))
+                    .unwrap();
+                    let legacy = serde_json::from_value(json!({"items":input.items})).unwrap();
+                    let direct = turns::Input {
+                        items: input.items.iter().map(turn_item).collect(),
+                        frozen: None,
+                        options: Default::default(),
+                    };
+                    assert_eq!(turns::project(&direct), turns::project(&legacy));
+                }
+            }
+        }
+    }
 }

@@ -119,6 +119,7 @@ type GitHubPRStatus struct {
 	mergedAt            *time.Time
 	checks              string
 	conflicts           bool
+	mergeable           bool
 	terminalAt          time.Time
 	currentHeadReviewed *bool
 	submittedReview     SubmittedReview
@@ -137,6 +138,7 @@ func (s GitHubPRStatus) Review() string                        { return s.review
 func (s GitHubPRStatus) ChangesRequestedAt() *time.Time        { return s.changesRequestedAt }
 func (s GitHubPRStatus) MergedAt() *time.Time                  { return s.mergedAt }
 func (s GitHubPRStatus) Checks() string                        { return s.checks }
+func (s GitHubPRStatus) Mergeable() bool                       { return s.mergeable && !s.conflicts }
 func (s GitHubPRStatus) Conflicts() bool                       { return s.conflicts }
 func (s GitHubPRStatus) TerminalAt() time.Time                 { return s.terminalAt }
 func (s GitHubPRStatus) CurrentHeadReviewed() *bool            { return s.currentHeadReviewed }
@@ -224,6 +226,7 @@ func ReadGitHubPRStatus(ctx context.Context, get Getter, repo string, number int
 		draft:     pr.Draft,
 		review:    "pending",
 		checks:    "none",
+		mergeable: pr.Mergeable != nil && *pr.Mergeable,
 		conflicts: pr.MergeableState == "dirty" || pr.Mergeable != nil && !*pr.Mergeable,
 	}
 	if pr.Merged {
@@ -947,8 +950,9 @@ func readGitHubChecks(ctx context.Context, get Getter, repo, headSHA string) (st
 			}
 			baseKey := NormalizedFailingCheckIdentity(item.name, item.id)
 			key := baseKey
-			if item.conclusion == "cancelled" && key != "" {
-				// Cancellation is not a real failed re-run: suffix its identity so a later genuine
+			stopped := item.conclusion == "cancelled" || item.conclusion == "timed_out"
+			if stopped && key != "" {
+				// A cancelled or timed out run is not a real failed one: suffix its identity so a later genuine
 				// failure observed without the intervening pending snapshot announces as a new episode.
 				key += ":cancelled"
 			}
@@ -956,7 +960,7 @@ func readGitHubChecks(ctx context.Context, get Getter, repo, headSHA string) (st
 				digestSeen[key] = true
 				digest = append(digest, key)
 			}
-			if item.conclusion != "cancelled" {
+			if !stopped {
 				allCancelled = false
 			}
 			if item.fromStatus {

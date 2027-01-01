@@ -16,9 +16,10 @@ func TestCodexAssistantOwnSessionAndGroupCleanup(t *testing.T) {
 	r := newSpaceRig(t)
 	cwd := filepath.Join(r.state, identity.SpaceHealth)
 	r.n.mu.Lock()
-	r.n.modes, r.n.metas, r.n.bgScans = map[string]sessionModes{}, map[string]quickMeta{}, map[string]*bgScan{}
+	resetSettingsBook(r.n)
+	r.n.transcriptMetaCache.ClearMetaAndScans()
 	r.n.mu.Unlock()
-	p, err := r.n.spawnCodex("", cwd, "codex", false, false)
+	p, err := r.n.spawnCodex(cwd, "codex", false, "")
 	if err != nil {
 		t.Fatal(err)
 	}

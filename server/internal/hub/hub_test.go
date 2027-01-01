@@ -268,17 +268,11 @@ func newTestHubWithDeployCtx(t *testing.T, deployCtx context.Context) *Hub {
 	h := withLive(&Hub{
 		deployCtx: deployCtx, cfg: cfg, version: "test", logger: log.New(io.Discard, "", 0),
 		byID: map[string]*Machine{}, clients: map[*client]struct{}{},
-		push: newPusher(cfg.dir, nil, func(string, ...any) {}),
 		// fake nodes start sessions they never list: do not wait the full listedWaitMax on each start
 		listedWait: 50 * time.Millisecond,
 	})
+	testPush(h)
 	playManagerAsks(h) // its own cards wait for h.resolve (fleet_helpers_test.go)
-	h.push.quiesce = &h.quiesce
-	h.push.revoked = h.devtok.devices.Revoked
-	h.push.web.quiesce = &h.quiesce
-	h.push.web.revoked = h.devtok.devices.Revoked
-	h.push.hubID = h.hubID
-	h.push.onZeroAccepted = h.pushZeroAccepted
 	h.upd = newUpdater(h)
 	h.upd.Dir = filepath.Join(cfg.dir, "update")
 	h.upd.Exec = func(string) error { return errors.New("exec is not run in tests") }
@@ -404,7 +398,7 @@ func TestPhoneToolsDeviceRouting(t *testing.T) {
 	h.mu.Lock()
 	delete(h.clients, iphone)
 	h.mu.Unlock()
-	h.revoked(iphone.device)
+	h.devtok.devices.RevokeCredential(iphone.device, h.revocationDeps())
 	if len(h.phoneToolList()) != 0 {
 		t.Fatal("revoked credential retained tools")
 	}

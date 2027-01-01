@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -35,7 +36,7 @@ func spinning(base time.Time, i int, activity ...string) proto.Session {
 		State: proto.StateWorking, UpdatedAt: at, Activity: line, ActivityAt: &at}
 }
 
-func kindsOf(list []superviseSignal) []string {
+func kindsOf(list []supervisequeue.Signal) []string {
 	var out []string
 	for _, g := range list {
 		out = append(out, g.Kind)
@@ -49,7 +50,7 @@ func TestNoProgressWhileOnlySleepingAndPolling(t *testing.T) {
 	s := withKnowledge(&Service{})
 	base := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
 	task := Todo{ID: "t", Supervision: &Supervision{Supervisor: "main", ExpectMinutes: 10}} // 30 minutes
-	var first superviseSignal
+	var first supervisequeue.Signal
 	for i := 0; i <= 40; i++ {
 		now := base.Add(time.Duration(i) * time.Minute)
 		c := spinning(base, i)
@@ -68,7 +69,7 @@ func TestNoProgressWhileOnlySleepingAndPolling(t *testing.T) {
 			t.Fatalf("minute %d: the same stretch changed its key: %q, then %q", i, first.Key, g.Key)
 		}
 	}
-	if first.Kind != sigNoProgress || first.Minutes != 30 || first.Calls != 30 || first.Waits != 30 ||
+	if first.Kind != supervisequeue.SigNoProgress || first.Minutes != 30 || first.Calls != 30 || first.Waits != 30 ||
 		!strings.Contains(first.Detail, "./scripts/status.sh") || !strings.Contains(first.Detail, "在等待") {
 		t.Fatalf("the signal = %+v", first)
 	}
@@ -479,8 +480,8 @@ func TestNoProgressReachesTheSupervisor(t *testing.T) {
 			f.setSessions("box", c)
 			s.superviseWatch(ctx, now)
 			seen := supervisionOf(s, f, todo.ID)
-			failSupervisionIf(t, slices.Contains(seen.pending, sigStalled) || seen.told[todo.ID+"|"+sigStalled] != "", "edit=%v minute %d: stalled for a session that moves", edit, i)
-			if slices.Contains(seen.pending, sigNoProgress) || seen.told[todo.ID+"|"+sigNoProgress] != "" {
+			failSupervisionIf(t, slices.Contains(seen.pending, supervisequeue.SigStalled) || seen.told[todo.ID+"|"+supervisequeue.SigStalled] != "", "edit=%v minute %d: stalled for a session that moves", edit, i)
+			if slices.Contains(seen.pending, supervisequeue.SigNoProgress) || seen.told[todo.ID+"|"+supervisequeue.SigNoProgress] != "" {
 				raisedAt = i
 			}
 		}
@@ -568,10 +569,10 @@ func TestNoProgressSuperviseWatchBindsSharedSessionByTask(t *testing.T) {
 	f.setSessions("box", spinning(base, 30, pollActivity(30)))
 	s.superviseWatch(ctx, base.Add(30*time.Minute))
 
-	var got superviseSignal
+	var got supervisequeue.Signal
 	s.supervise.mu.Lock()
 	for _, g := range s.supervise.pending {
-		if g.Todo == second.ID && g.Kind == sigNoProgress {
+		if g.Todo == second.ID && g.Kind == supervisequeue.SigNoProgress {
 			got = g
 		}
 	}

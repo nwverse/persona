@@ -9,6 +9,10 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 )
 
 // writeMigratedCodexApp writes the App's global state as the migrated App leaves it: the migration markers, but no
@@ -27,9 +31,7 @@ func writeMigratedCodexApp(t *testing.T, home, dbSQL string) {
 	if out, err := exec.Command(sqlite, filepath.Join(home, "state_5.sqlite"), dbSQL).CombinedOutput(); err != nil {
 		t.Fatalf("sqlite3: %v: %s", err, out)
 	}
-	codexAppDBs.Lock()
-	clear(codexAppDBs.byHome) // read the database again now, not after codexAppDBRefresh
-	codexAppDBs.Unlock()
+	appdb.StateRows.Reset()
 }
 
 // A chat the migrated App writes only to the state database (no legacy sidebar keys) is still an App sidebar chat:
@@ -73,7 +75,7 @@ func TestCodexAppMigratedSharedStampWithoutRollout(t *testing.T) {
 	if !ok || chat.SpaceKind != "codex_app" || chat.Title != "Shared App chat" {
 		t.Fatalf("the database-only shared App chat: title=%q kind=%q listed=%v", chat.Title, chat.SpaceKind, ok)
 	}
-	if !codexDesktopChat(codexSource{home: home, thread: appMigrated}) {
+	if !(*codexRound)(nil).Chat(codexdaemon.NewSource(home, appMigrated, "")) {
 		t.Fatal("the shared App chat was not eligible for App-bus delivery")
 	}
 	if _, ok := rows[appExec]; ok {
@@ -91,12 +93,12 @@ func TestCodexAppProjectFromMigratedDatabase(t *testing.T) {
 		 CREATE TABLE project_roots (project_id TEXT, root TEXT);
 		 INSERT INTO projects VALUES ('dbp1', 'Beta');
 		 INSERT INTO project_roots VALUES ('dbp1', '`+root+`');`)
-	app := loadCodexAppState(home)
-	pid, name := app.project(appMigrated, filepath.Join(root, "migrated"))
+	app := codexdesktop.LoadSidebar(home, codexDesktopProjectSnapshot)
+	pid, name := app.Project(appMigrated, filepath.Join(root, "migrated"))
 	if pid != "dbp1" || name != "Beta" {
 		t.Fatalf("project = %q %q, want the database project dbp1 Beta", pid, name)
 	}
-	if pid, _ := app.project(appMigrated, t.TempDir()); pid != "" {
+	if pid, _ := app.Project(appMigrated, t.TempDir()); pid != "" {
 		t.Fatalf("a cwd outside every root fell into %q, want the ungrouped fallback", pid)
 	}
 }
@@ -158,7 +160,7 @@ func TestCodexAppChatWithoutRolloutIsNoSubagent(t *testing.T) {
 	home, _ := startFakeCodexBus(t, "")
 	writeMigratedCodexApp(t, home, migratedAppWithSubagents(t.TempDir(), time.Now().Add(-time.Hour).Truncate(time.Millisecond)))
 	for id, want := range map[string]bool{appMigrated: true, appSubagent: false, appGuardian: false, appReview: false} {
-		if got := codexDesktopChat(codexSource{home: home, thread: id}); got != want {
+		if got := (*codexRound)(nil).Chat(codexdaemon.NewSource(home, id, "")); got != want {
 			t.Errorf("codexDesktopChat(%s) = %v, want %v", id, got, want)
 		}
 	}

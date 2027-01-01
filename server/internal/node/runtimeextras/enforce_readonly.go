@@ -431,16 +431,6 @@ func AssistantROLauncherDecision(isAgy bool, helloMain, requested string, suppor
 	return effective, supportsLauncher(effective)
 }
 
-// ReadonlyWriteMode filters the mode a read-only-bound session may persist: default/plan are allowed (plan then
-// clears itself elsewhere), while any non-default/non-plan mode write is ignored so a concurrent read-only bind
-// cannot be overwritten by a stale mode ack.
-func ReadonlyWriteMode(dispatch, enforced bool, mode string) string {
-	if (dispatch || enforced) && mode != "" && mode != proto.ModeDefault && mode != proto.ModePlan {
-		return ""
-	}
-	return mode
-}
-
 // ForkCandidateIDs extracts the two valid candidate session ids a strict fork reply can carry: the outer id and the
 // nested row id. Both are returned (outer first) when well-formed, distinct from the source and not excluded by the
 // caller (pre-existing owners, another connection's owner or already persisted state), so a mismatched reply can
@@ -471,9 +461,9 @@ func OwnerIDSet[V any](owners map[string]V) map[string]bool {
 
 // ForkExcludedID builds the strict-fork exclusion predicate: ids owned before the fork window, ids currently owned
 // by another connection (otherOwner must report live ownership under the registry lock), or already present in state.
-func ForkExcludedID(owned map[string]bool, otherOwner func(string) bool, knownState func(string) bool) func(string) bool {
+func ForkExcludedID(owned func(string) bool, otherOwner func(string) bool, knownState func(string) bool) func(string) bool {
 	return func(id string) bool {
-		if owned[id] {
+		if owned(id) {
 			return true
 		}
 		if otherOwner != nil && otherOwner(id) {

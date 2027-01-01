@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
@@ -40,22 +39,12 @@ func (n *Node) claudeOpenElsewhereExcept(id string, excludePids ...int) (pid int
 	if id == "" {
 		return 0, "", false
 	}
-	owned := make(map[int]struct{}, len(excludePids))
-	for _, exclude := range excludePids {
-		if exclude > 0 {
-			owned[exclude] = struct{}{}
-		}
+	procs := n.liveClaudes()
+	evidence := make([]claude.BgProc, 0, len(procs))
+	for _, c := range procs {
+		evidence = append(evidence, claudeEvidence(c))
 	}
-	for _, c := range n.liveClaudes() {
-		if c.SessionID != id {
-			continue
-		}
-		if claudeSessionPidOwned(c.pid, owned) {
-			continue // the node's own warm process tree wrote this session record
-		}
-		return c.pid, whereOpen(c.Entrypoint), true
-	}
-	return 0, "", false
+	return claude.OpenElsewhere(evidence, id, excludePids...)
 }
 
 // claudeProc is a running claude's sessions/<pid>.json: the session it has open and how it runs it.
@@ -100,7 +89,7 @@ var runningPIDsFrom = 200 // a variable so tests can take the list for a few fil
 // read again only once it changed (claudefiles.go). Most files there are left by claudes that exited; on Linux those
 // whose pid no process has are passed over by name (runningPIDs), so a pass costs what the running claudes cost.
 func (n *Node) liveClaudes() []claudeProc {
-	return n.liveClaudesInDirs(n.existingClaudeDirs())
+	return n.liveClaudesInDirs(n.claudeDirsOwner().ExistingDirs())
 }
 
 func (n *Node) liveClaudesInDirs(configDirs []string) []claudeProc {
@@ -140,7 +129,7 @@ func (n *Node) liveClaudesIn(pass *claudeRound) []claudeProc {
 // without directory or session-file errors.
 func (n *Node) liveClaudesCheckedIn(pass *claudeRound) ([]claudeProc, bool) {
 	if pass == nil {
-		return n.liveClaudesInDirsChecked(n.existingClaudeDirs())
+		return n.liveClaudesInDirsChecked(n.claudeDirsOwner().ExistingDirs())
 	}
 	if !pass.liveClaudesSet {
 		pass.liveClaudes, pass.liveClaudesComplete = n.liveClaudesInDirsChecked(n.existingClaudeDirsIn(pass))
@@ -190,18 +179,18 @@ func (n *Node) liveClaudeForPID(pid int) (claudeProc, bool) {
 	if n.sessionScope != nil {
 		dirs = []string{n.sessionScope.claude}
 	} else {
-		if dir := n.procConfigDirOf(pid); dir != "" {
+		if dir := n.claudeDirsOwner().ProcessConfigDir(pid); dir != "" {
 			dirs = append(dirs, dir)
 		}
-		dirs = append(dirs, n.existingClaudeDirs()...)
-		if def := n.defaultClaudeDir(); def != "" {
+		dirs = append(dirs, n.claudeDirsOwner().ExistingDirs()...)
+		if def := n.claudeDirsOwner().DefaultDir(); def != "" {
 			dirs = append(dirs, def)
 		}
 	}
 	seen := map[string]bool{}
 	name := filepath.Join("sessions", strconv.Itoa(filePID)+".json")
 	for _, dir := range dirs {
-		f := n.claudeSessionFileIn(dir, name)
+		f := n.claudeDirsOwner().SessionFileIn(dir, name)
 		if f == "" || seen[f] {
 			continue
 		}
@@ -223,54 +212,13 @@ func (n *Node) liveClaudeForPID(pid int) (claudeProc, bool) {
 	return claudeProc{}, false
 }
 
-// Where a claude outside Persona's panes has a session open: the open_elsewhere refusal's `where`, which the hub says
-// in the app's language (apierr openElsewhereKeys, rpc-errors.open_elsewhere_*), and its words here.
-const (
-	whereDesktop    = "desktop"
-	whereTerminal   = "terminal"
-	whereProgram    = "program"
-	whereOther      = "other"
-	whereAgentsList = "agents_list" // a parked session's pane on Claude Code's agents list (claudebg.go)
-)
-
-var whereNames = map[string]string{
-	whereDesktop:  "Claude 桌面版",
-	whereTerminal: "电脑上的一个终端",
-	whereProgram:  "电脑上的另一个程序",
-	whereOther:    "电脑上的另一个地方",
-}
-
-// whereOpen is where a claude runs, from its entrypoint. The desktop app writes "claude-desktop" and, in some builds,
-// a suffix ("claude-desktop-3p"); all of them are the desktop app.
-func whereOpen(entrypoint string) string {
-	switch {
-	case desktopEntrypoint(entrypoint):
-		return whereDesktop
-	case entrypoint == "cli":
-		return whereTerminal
-	case strings.HasPrefix(entrypoint, "sdk"):
-		return whereProgram
-	default:
-		return whereOther
-	}
-}
-
-// desktopEntrypoint: the claude runs in Claude's desktop app.
-func desktopEntrypoint(entrypoint string) bool {
-	return strings.HasPrefix(entrypoint, "claude-desktop")
-}
-
 // openElsewhereRefusal is the refusal for a resume of a session open in another client, nil when none has it open,
-// passing over the processes in excludePids (claudeOpenElsewhereExcept). Its words name no device.
+// passing over the processes in excludePids (claudeOpenElsewhereExcept). Its words name no device. The `where` value
+// and the fallback wording are the Claude driver's; the node attaches the RPC vocabulary and pid data.
 func (n *Node) openElsewhereRefusal(id string, excludePids ...int) error {
 	pid, where, ok := n.claudeOpenElsewhereExcept(id, excludePids...)
 	if !ok {
 		return nil
 	}
-	w := whereNames[where]
-	if w != "" && w[0] < 0x80 {
-		w = " " + w // "in the Claude desktop app" in Chinese: a space between Chinese and a Latin word
-	}
-	return refusal(openElsewhere, "这个会话正在"+w+"里开着，Persona 不会再起一个 Claude 同时写它：在"+w+
-		"里接着用，或者先在那边关掉它再发。这次没有发送。", map[string]any{"pid": pid, "where": where})
+	return refusal(openElsewhere, claude.OpenElsewhereMessage(where), map[string]any{"pid": pid, "where": where})
 }

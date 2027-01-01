@@ -27,6 +27,9 @@ import { nativeIcon } from "../../ui/ExtensionNative";
 import { scopeLocal, useNativeState, type NativeLocal } from "./native-state";
 import "./code-view.css";
 
+/** A size in the page's text size (--text-scale); a runtime style the build's rewrite never sees (src/lib/text-scale.ts). */
+const scaledPx = (px: number) => `calc(${px}px * var(--text-scale, 1))`;
+
 /** What a code component needs from the page: to send an action with values, and which one is under way. */
 export interface CodeHandlers {
   /** Sends an action. A page that can tell resolves to whether it was done (false: not sent, cancelled or failed); a
@@ -65,7 +68,7 @@ export function Avatar({ avatar, name, size = 28 }: { avatar?: WireAvatar; name:
   return (
     <span
       className="flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-accent-tint font-medium text-accent-ink"
-      style={{ width: size, height: size, fontSize: Math.round(size * 0.42) }}
+      style={{ width: size, height: size, fontSize: scaledPx(Math.round(size * 0.42)) }}
     >
       {signedUrl && !failed ? <img src={signedUrl} alt="" referrerPolicy="no-referrer" loading="lazy" onError={() => setFailed(true)} className="size-full object-cover" /> : initials(avatar?.text, name)}
     </span>

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compaction"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -34,7 +35,7 @@ import (
 // hub keeps them until then: a message that fails to go out leaves them for the next one).
 func (n *Node) turnContext(id string, c contextAnswer) (block string, commit func()) {
 	// A snapshot may have been prefetched before idle-aware compaction completed.
-	if st, ok := n.state.get(id); ok && st.RecoveryPending != "" && c.requested && st.RecoveryPending != c.requestedRecoveryID && n.peer != nil {
+	if st, ok := n.state.Get(id); ok && st.RecoveryPending() != "" && c.requested && st.RecoveryPending() != c.requestedRecoveryID && n.peer != nil {
 		c = n.assistantContext(id)
 	}
 	n.mu.Lock()
@@ -42,13 +43,8 @@ func (n *Node) turnContext(id string, c contextAnswer) (block string, commit fun
 	n.mu.Unlock()
 	block, next, _ := assistant.DeliveryBlock(seen, openIndex, c.Text)
 	snapshot := block != ""
-	st, _ := n.state.get(id)
-	if c.RecoveryID == "" || st.RecoveryPending != c.RecoveryID {
-		c.Recovery, c.RecoveryID = "", ""
-	}
-	if c.Recovery != "" {
-		block = strings.TrimSpace(block + "\n\n" + c.Recovery)
-	}
+	st, _ := n.state.Get(id)
+	block, c.RecoveryID, c.Recovery = nodeassistant.RecoveryBlock(st, block, c.RecoveryID, c.Recovery)
 	if c.ViewErrors != "" {
 		block = strings.TrimSpace(block + "\n" + c.ViewErrors)
 	}
@@ -58,9 +54,9 @@ func (n *Node) turnContext(id string, c contextAnswer) (block string, commit fun
 	}
 	return block, func() {
 		if c.clientMsgID != "" {
-			n.echoes.memories.Record(scope, c.clientMsgID, c.MemoryInjections, time.Now())
+			n.echoes.RecordMemory(scope, c.clientMsgID, c.MemoryInjections, time.Now())
 		}
-		n.state.contextDelivered(id, c.Recovery, c.RecoveryID)
+		n.state.ContextDelivered(id, c.Recovery, c.RecoveryID)
 		if len(c.Receipts) > 0 {
 			n.ackViewErrors(id, c.Receipts)
 		}
@@ -98,7 +94,7 @@ func (n *Node) contextOlder(id string, answer contextAnswer) bool {
 // contextCompacted forgets what conversation id has seen: its old blocks were summarized away,
 // and marks its frozen opening record for replacement on the next start/resume/send.
 func (n *Node) contextCompacted(id string) {
-	n.state.contextCompacted(id, newUUID)
+	n.state.ContextCompacted(id, newUUID)
 	n.mu.Lock()
 	delete(n.ctxSent, id)
 	p := n.processes.Session(id)
@@ -107,8 +103,7 @@ func (n *Node) contextCompacted(id string) {
 	if p != nil {
 		p.SupervisionForgotten()
 	}
-	n.forgetFallback(id)     // the refused turns are summarized away: its own model again (#3788)
-	n.clearModelRecovery(id) // the temporary switch ended with the refused turns (#7824)
+	n.processes.ContextReplaced(n.recoveryRecords(), id)
 }
 
 // toolsAtStart notes the tools a conversation's process started with (claude's init) and says so when they differ
@@ -158,24 +153,24 @@ func (n *Node) assistantContextForCwd(turn context.Context, id, cwd, query, clie
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	st, _ := n.state.get(id)
-	res := contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending}
-	params := map[string]any{"session_id": id, "recovery_id": st.RecoveryPending, "prepare_recovery": true}
+	st, _ := n.state.Get(id)
+	res := contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending()}
+	params := map[string]any{"session_id": id, "recovery_id": st.RecoveryPending(), "prepare_recovery": true}
 	cid := strings.TrimSpace(clientMsgID)
 	if cid != "" {
 		params["client_msg_id"] = cid
 	}
-	kind, _ := turn.Value(messageSourceKindKey{}).(string)
-	if turn.Value(supervisionDeliveryKey{}) == true {
+	kind := assistant.SourceKind(turn)
+	if assistant.IsSupervision(turn) {
 		kind = proto.SourceSupervision // Includes recovered supervision deliveries.
 	}
 	if kind != "" {
 		params["message_source_kind"] = kind
 	}
-	if st.RecoveryPending != "" {
-		params["checkpoint"] = compaction.Recovery(n.dir, id, st.CompactProfile, st.DiscussionLedger)
+	if st.RecoveryPending() != "" {
+		params["checkpoint"] = compaction.Recovery(n.dir, id, st.CompactProfile(), st.DiscussionLedger())
 	}
-	if dir := cmp.Or(strings.TrimSpace(cwd), strings.TrimSpace(st.Cwd)); dir != "" {
+	if dir := cmp.Or(strings.TrimSpace(cwd), strings.TrimSpace(st.Cwd())); dir != "" {
 		params["cwd"] = dir
 	}
 	if q := strings.TrimSpace(query); q != "" {
@@ -183,11 +178,11 @@ func (n *Node) assistantContextForCwd(turn context.Context, id, cwd, query, clie
 	}
 	if err := n.peer.Call(ctx, "assistant.context", params, &res); err != nil {
 		n.logger.Printf("assistant context: %v", err)
-		return contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending}
+		return contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending()}
 	}
 	res.clientMsgID = cid
 	if res.CompactInstructions != nil {
-		n.state.saveCompactInstructions(id, res.CompactProfile, *res.CompactInstructions)
+		n.state.SaveCompactInstructions(id, res.CompactProfile, *res.CompactInstructions)
 	}
 	if string(res.Receipts) == "null" {
 		res.Receipts = nil

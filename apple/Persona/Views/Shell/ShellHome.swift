@@ -468,8 +468,7 @@ struct ShellNeedsYou: View {
         #if os(iOS)
         if model.hiddenNavigationPages.contains(.inbox) { return agents }
         #endif
-        let inbox = InboxStore.shared.scopedItems
-            .filter { !$0.isDone && $0.triage == .action }
+        let inbox = InboxStore.shared.scopedNeedsYou
             .sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
             .map(Line.inbox)
         return agents + inbox
@@ -677,6 +676,7 @@ struct ShellNeedsYou: View {
     }
 
     private func agentName(_ ix: Interaction) -> String {
+        if let bot = ix.botName { return bot }
         if let t = ix.sessionTitle, !t.isEmpty { return t }
         return ix.cwd.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Agent"
     }

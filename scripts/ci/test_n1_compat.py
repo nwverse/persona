@@ -13,6 +13,8 @@ import n1_compat  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
 import host_bash  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test"))
+import fake_exe  # noqa: E402
 
 
 class ChoosePreviousTests(unittest.TestCase):
@@ -36,12 +38,12 @@ class WorkflowTagTests(unittest.TestCase):
 
     def fetch_steps(self):
         workflow = yaml.safe_load((n1_compat.ROOT / ".github/workflows/server-test.yml").read_text(encoding="utf-8"))
-        for name in ("server", "build"):
+        for name in ("build",):
             steps = workflow["jobs"][name]["steps"]
             names = [step.get("name") for step in steps]
             at = names.index("Fetch the latest stable release tags for the N-1 check")
             self.assertLess(at, names.index("Server checks"))
-            self.assertEqual(steps[at]["if"], "matrix.shard == 'build'")
+            self.assertEqual(steps[at]["if"], "matrix.shard == 'build-n1'")
             yield name, steps[at]["run"]
 
     def test_the_build_shards_fetch_the_previous_stable_release_into_a_shallow_checkout(self):
@@ -59,7 +61,7 @@ class WorkflowTagTests(unittest.TestCase):
                                    capture_output=True, timeout=60)
                     with patch.object(n1_compat, "ROOT", checkout):
                         tags = n1_compat.stable_tags_with_commits()
-                    self.assertEqual(len(tags), 2)
+                    self.assertEqual(len(tags), 1)
                     head = self.git("-C", str(checkout), "rev-parse", "HEAD")
                     self.assertEqual(n1_compat.choose_previous(tags, head), expected)
 
@@ -96,8 +98,7 @@ class WorkflowTagTests(unittest.TestCase):
             hooks_dir = repo / "scripts" / "hooks"
             hooks_dir.mkdir(parents=True)
             hook = hooks_dir / "post-checkout"
-            hook.write_text(f"#!/bin/sh\necho ran > '{marker}'\n", encoding="utf-8")
-            hook.chmod(0o755)
+            fake_exe.write(hook, f"#!/bin/sh\necho ran > '{marker}'\n")
             self.git("-C", str(repo), "add", "-A")
             self.git("-C", str(repo), "commit", "-q", "-m", "v0.10.0")
             self.git("-C", str(repo), "tag", "v0.10.0")

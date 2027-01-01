@@ -11,6 +11,8 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -303,7 +305,13 @@ func TestRestoreLocked(t *testing.T) {
 		t.Fatalf("an expired row: keep %v cleanup %q", keep, cleanup)
 	}
 
-	ix.ToolName = "restores_itself"
+	ix.OwnerProposal = true
+	ix.ApprovalBatchID = "oab_restore_self"
+	ix.ApprovalItemID = ""
+	ix.ToolName = ownercard.BatchTool
+	ix.ID = ownercard.ActionInteractionID(ix.ApprovalBatchID, "")
+	st.rows[ix.ID] = st.rows["ix1"]
+	delete(st.rows, "ix1")
 	if snap, _ := c.ReadForRestore(ctx, st, ix); snap.Found() {
 		t.Fatal("read the row of a card that comes back by itself")
 	}
@@ -330,7 +338,7 @@ func TestFinalizeUnrestoredEndsTheCard(t *testing.T) {
 	if got := st.rows["ix1"].state; got != db.PreparedApprovalExpired {
 		t.Fatalf("row %q, want expired", got)
 	}
-	want := []string{"end ix1 expired", "resolved ix1", "journal ix1 expired finalized"}
+	want := []string{"end ix1 expired by " + db.EndedByExpired, "resolved ix1", "journal ix1 expired finalized"}
 	if !slices.Equal(h.asked, want) {
 		t.Fatalf("asked %q, want %q", h.asked, want)
 	}
@@ -555,10 +563,10 @@ func TestPreparedApprovalReadWithClockAndLifecyclePaths(t *testing.T) {
 			t.Fatalf("RestoreLocked(lifecycle live) = (keep=%v, cleanup=%q, armed=%v), want (true, \"\", %v)", keep, cleanup, armed, goDeadline)
 		}
 
-		// RetainWaitingWithAbort keeps the live PG row even though pgLiveExp < time.Now().
-		retained, err := c.RetainWaitingWithAbort(ctx, JournalEntry{ID: ixLive.ID, CreatedAt: created}, func() bool { return false }, nil)
+		// retainWaitingWithAbort keeps the live PG row even though pgLiveExp < time.Now().
+		retained, err := c.retainWaitingWithAbort(ctx, JournalEntry{ID: ixLive.ID, CreatedAt: created}, func() bool { return false }, nil)
 		if err != nil || !retained {
-			t.Fatalf("RetainWaitingWithAbort(lifecycle live) = (%v, %v), want (true, nil)", retained, err)
+			t.Fatalf("retainWaitingWithAbort(lifecycle live) = (%v, %v), want (true, nil)", retained, err)
 		}
 
 		// FinishExpired finishes an unexpired PG row as 'cancelled' (NOT 'expired') even though pgLiveExp < time.Now().
@@ -567,15 +575,15 @@ func TestPreparedApprovalReadWithClockAndLifecyclePaths(t *testing.T) {
 			t.Fatalf("FinishExpired(lifecycle live) state = %q, want %q", got, db.PreparedApprovalCancelled)
 		}
 
-		// PG-expired row (pgDeadExp < pgNow): RetainWaitingWithAbort rejects, ReadForRestore/RestoreLocked returns expired,
+		// PG-expired row (pgDeadExp < pgNow): retainWaitingWithAbort rejects, ReadForRestore/RestoreLocked returns expired,
 		// and FinishExpired marks it 'expired' even when Manager Go clock is behind PG (pgDeadExp > time.Now()).
 		ixDead, envDead := makeRow(t, "ix_lc_dead")
 		st.rows[ixDead.ID] = preparedRow{state: db.PreparedApprovalPending, createdAt: created, expiresAt: pgDeadExp, envelope: envDead}
 		st.records[ixDead.ID] = &db.InteractionRecord{Interaction: ixDead, Status: "pending"}
 
-		retained, err = c.RetainWaitingWithAbort(ctx, JournalEntry{ID: ixDead.ID, CreatedAt: created}, func() bool { return false }, nil)
+		retained, err = c.retainWaitingWithAbort(ctx, JournalEntry{ID: ixDead.ID, CreatedAt: created}, func() bool { return false }, nil)
 		if err != nil || retained {
-			t.Fatalf("RetainWaitingWithAbort(lifecycle PG-expired) = (%v, %v), want (false, nil)", retained, err)
+			t.Fatalf("retainWaitingWithAbort(lifecycle PG-expired) = (%v, %v), want (false, nil)", retained, err)
 		}
 		snapDead, err := c.ReadForRestore(ctx, st, ixDead)
 		if err != nil || !snapDead.Found() {
@@ -617,8 +625,8 @@ func TestPreparedApprovalReadWithClockAndLifecyclePaths(t *testing.T) {
 		if keep, _, cleanup := c.RestoreLocked(ixLive, snap, func(_ approvalops.Operation, dl time.Time) { armed = dl }); !keep || cleanup != "" || !armed.Equal(goDeadline) {
 			t.Fatalf("RestoreLocked(plain live) = (%v, %q, %v)", keep, cleanup, armed)
 		}
-		if retained, err := c.RetainWaitingWithAbort(ctx, JournalEntry{ID: ixLive.ID, CreatedAt: created}, func() bool { return false }, nil); err != nil || !retained {
-			t.Fatalf("RetainWaitingWithAbort(plain live) = (%v, %v), want (true, nil)", retained, err)
+		if retained, err := c.retainWaitingWithAbort(ctx, JournalEntry{ID: ixLive.ID, CreatedAt: created}, func() bool { return false }, nil); err != nil || !retained {
+			t.Fatalf("retainWaitingWithAbort(plain live) = (%v, %v), want (true, nil)", retained, err)
 		}
 		c.FinishExpired(ctx, ixLive)
 		if got := st.rows[ixLive.ID].state; got != db.PreparedApprovalCancelled {
@@ -628,8 +636,8 @@ func TestPreparedApprovalReadWithClockAndLifecyclePaths(t *testing.T) {
 		ixExp, envExp := makeRow(t, "ix_plain_exp")
 		st.rows[ixExp.ID] = preparedRow{state: db.PreparedApprovalPending, createdAt: created, expiresAt: now.Add(-time.Minute), envelope: envExp}
 		st.records[ixExp.ID] = &db.InteractionRecord{Interaction: ixExp, Status: "pending"}
-		if retained, err := c.RetainWaitingWithAbort(ctx, JournalEntry{ID: ixExp.ID, CreatedAt: created}, func() bool { return false }, nil); err != nil || retained {
-			t.Fatalf("RetainWaitingWithAbort(plain expired) = (%v, %v), want (false, nil)", retained, err)
+		if retained, err := c.retainWaitingWithAbort(ctx, JournalEntry{ID: ixExp.ID, CreatedAt: created}, func() bool { return false }, nil); err != nil || retained {
+			t.Fatalf("retainWaitingWithAbort(plain expired) = (%v, %v), want (false, nil)", retained, err)
 		}
 		c.FinishExpired(ctx, ixExp)
 		if got := st.rows[ixExp.ID].state; got != db.PreparedApprovalExpired {
@@ -643,15 +651,26 @@ type drUncertainJournalHost struct {
 	onFinish func(context.Context, proto.Interaction, string, string, bool)
 }
 
-func (h *drUncertainJournalHost) FinishJournal(ctx context.Context, ix proto.Interaction, status, text string, finalized bool) {
-	h.fakeHost.FinishJournal(ctx, ix, status, text, finalized)
-	if h.onFinish != nil {
-		h.onFinish(ctx, ix, status, text, finalized)
+func (h *drUncertainJournalHost) Journal() (JournalSteps, JournalPort) {
+	return &drJournalSteps{h: h}, nil
+}
+
+type drJournalSteps struct {
+	JournalSteps
+	h *drUncertainJournalHost
+}
+
+func (s *drJournalSteps) Finished(jp JournalPort, ctx context.Context, ix proto.Interaction, status, text string, finalized bool) JournalEntry {
+	s.h.fakeHost.Journal()
+	if s.h.onFinish != nil {
+		s.h.onFinish(ctx, ix, status, text, finalized)
 	}
+	return JournalEntry{}
 }
 
 type drUncertainJournalPort struct {
 	*platformtest.FakeBase
+	cards         cardbook.Book
 	retainDurable func(context.Context, JournalEntry) (bool, error)
 	reconcile     func(context.Context)
 	delivered     chan JournalEntry
@@ -670,22 +689,18 @@ func (p *drUncertainJournalPort) FinishRecovered(entry JournalEntry) error {
 func (p *drUncertainJournalPort) RevokeDetachedGrant(context.Context, JournalEntry) error {
 	return nil
 }
-func (p *drUncertainJournalPort) RetainDetachedWaiting(context.Context, JournalEntry) (bool, error) {
-	return false, nil
-}
+func (p *drUncertainJournalPort) Cards() *cardbook.Book { return &p.cards }
 func (p *drUncertainJournalPort) RetainDurableWaiting(ctx context.Context, entry JournalEntry) (bool, error) {
 	return p.retainDurable(ctx, entry)
 }
-func (p *drUncertainJournalPort) OwnsDetachedWaiting(JournalEntry) bool { return false }
-func (p *drUncertainJournalPort) OwnsDurableWaiting(JournalEntry) bool  { return false }
-func (p *drUncertainJournalPort) RestoreInteractions(context.Context)   {}
+func (p *drUncertainJournalPort) RestoreInteractions(context.Context) {}
 func (p *drUncertainJournalPort) ReconcileInterrupted(ctx context.Context) {
 	p.reconcile(ctx)
 }
 func (p *drUncertainJournalPort) HistoryTimeout() time.Duration { return time.Second }
 
 // DR promotion transitions in-flight prepared_approvals to 'uncertain'. On restart,
-// JournalFlow.Recover -> RetainWaitingWithAbort must mark the surviving journal entry
+// JournalFlow.Recover -> retainWaitingWithAbort must mark the surviving journal entry
 // "failed" with journalUncertainApplyText and NEVER rewrite it as "cancelled / nothing applied".
 func TestJournalFlowRecoverDRUncertainNeverCancelled(t *testing.T) {
 	ctx := t.Context()
@@ -728,10 +743,10 @@ func TestJournalFlowRecoverDRUncertainNeverCancelled(t *testing.T) {
 	c := New(host)
 	port.reconcile = func(rCtx context.Context) { c.ReconcileInterrupted(rCtx) }
 	port.retainDurable = func(rCtx context.Context, entry JournalEntry) (bool, error) {
-		return c.RetainWaitingWithAbort(rCtx, entry, func() bool { return false }, nil)
+		return c.retainWaitingWithAbort(rCtx, entry, func() bool { return false }, nil)
 	}
 
-	flow.Recover(port, ctx)
+	flow.recover(port, ctx)
 
 	var delivered JournalEntry
 	select {
@@ -751,7 +766,9 @@ func TestJournalFlowRecoverDRUncertainNeverCancelled(t *testing.T) {
 	if got := st.rows[ix.ID].state; got != db.PreparedApprovalUncertain {
 		t.Fatalf("prepared_approvals state mutated to %q, want uncertain", got)
 	}
-	if !slices.Contains(host.asked, "end "+ix.ID+" failed") {
+	if !slices.ContainsFunc(host.asked, func(asked string) bool {
+		return strings.HasPrefix(asked, "end "+ix.ID+" failed by ")
+	}) {
 		t.Fatalf("expected interaction end as failed, asked=%q", host.asked)
 	}
 
@@ -759,10 +776,62 @@ func TestJournalFlowRecoverDRUncertainNeverCancelled(t *testing.T) {
 	baseHost2, st2 := storedHost(t)
 	st2.rows[ix.ID] = preparedRow{state: db.PreparedApprovalUncertain, createdAt: created.Add(-time.Hour), expiresAt: expires, envelope: env}
 	c2 := New(baseHost2)
-	keep, err := c2.RetainWaitingWithAbort(ctx, JournalEntry{
+	keep, err := c2.retainWaitingWithAbort(ctx, JournalEntry{
 		ID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID, CreatedAt: created.Add(time.Minute),
 	}, func() bool { return false }, nil)
 	if err != nil || keep || len(baseHost2.asked) != 0 {
 		t.Fatalf("mismatched occurrence should not finalize: keep=%v err=%v asked=%q", keep, err, baseHost2.asked)
 	}
+}
+
+func TestWithOnRegisteredChainsCallbacks(t *testing.T) {
+	var order []string
+	ctx := WithOnRegistered(context.Background(), func() { order = append(order, "outer") })
+	ctx = WithOnRegistered(ctx, func() { order = append(order, "inner") })
+	NotifyOnRegistered(ctx)
+	NotifyOnRegistered(ctx)
+	if !slices.Equal(order, []string{"outer", "inner"}) {
+		t.Fatalf("callback order = %v, want [outer inner] once", order)
+	}
+}
+
+func TestFinalizeWaitOutcomePreservesUncertainTextAndMarksPreRegistrationErrors(t *testing.T) {
+	t.Run("post_registration_uncertain_preserves_outcome_text_without_not_applied", func(t *testing.T) {
+		out, err := FinalizeWaitOutcome(
+			approvalops.Outcome{Text: "already executing; inspect before retry"},
+			nil,
+			ErrExecutionUncertain,
+			false,
+			true,
+			nil,
+		)
+		if !errors.Is(err, ErrExecutionUncertain) || errors.Is(err, approvalops.ErrNotApplied) {
+			t.Fatalf("err = %v, want ErrExecutionUncertain without ErrNotApplied", err)
+		}
+		if !out.CardRegistered || out.Text != "already executing; inspect before retry" {
+			t.Fatalf("outcome = %+v, want CardRegistered=true and preserved text", out)
+		}
+	})
+
+	t.Run("pre_registration_wait_error_wraps_not_applied", func(t *testing.T) {
+		boom := errors.New("history insert failed")
+		out, err := FinalizeWaitOutcome(approvalops.Outcome{}, boom, nil, false, false, nil)
+		if !errors.Is(err, boom) || !errors.Is(err, approvalops.ErrNotApplied) || out.CardRegistered {
+			t.Fatalf("got (%+v, %v), want ErrNotApplied wrapping boom with CardRegistered=false", out, err)
+		}
+	})
+
+	t.Run("pre_registration_caller_cancel_preserves_cancel_without_not_applied", func(t *testing.T) {
+		out, err := FinalizeWaitOutcome(approvalops.Outcome{}, context.Canceled, nil, false, false, context.Canceled)
+		if !errors.Is(err, context.Canceled) || errors.Is(err, approvalops.ErrNotApplied) || out.CardRegistered {
+			t.Fatalf("got (%+v, %v), want bare context.Canceled with CardRegistered=false", out, err)
+		}
+	})
+
+	t.Run("refused_without_card_preserves_flag", func(t *testing.T) {
+		out, err := FinalizeWaitOutcome(approvalops.Outcome{Text: "burst refused", RefusedWithoutCard: true}, nil, nil, false, false, nil)
+		if err != nil || out.CardRegistered || !out.RefusedWithoutCard || out.Text != "burst refused" {
+			t.Fatalf("got (%+v, %v), want RefusedWithoutCard=true and CardRegistered=false", out, err)
+		}
+	})
 }

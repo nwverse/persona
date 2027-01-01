@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -72,11 +73,11 @@ func TestAgyNativeCompactionRecoversNextInput(t *testing.T) {
 	n, host := agyRecoveryRuntime(t)
 	const id = "agy-" + agyTestID
 	cwd := filepath.Join(n.home, ".persona", "assistant")
-	n.state.put(id, sessionState{Cwd: cwd, Launcher: agyAgent, RuntimeAssistant: true})
+	recordtest.Put(n.state, id, recordtest.Row{Cwd: cwd, Launcher: agyAgent, RuntimeAssistant: true})
 	file := agyTestFile(t, n.agyDataRoot(), agyTestID, agyRecoveryHistory)
 	row := proto.Session{SessionID: id, Cwd: cwd, Status: proto.StatusDone, Rev: 1}
 	refreshAgyRecoveryRow(t, n, host, row)
-	if st, _ := n.state.get(id); st.RecoveryPending != "" {
+	if st, _ := recordtest.Get(n.state, id); st.RecoveryPending != "" {
 		t.Fatal("reading history at startup armed recovery")
 	}
 	_, commit := n.turnContext(id, contextAnswer{Text: agyRecoverySnapshot})
@@ -87,7 +88,7 @@ func TestAgyNativeCompactionRecoversNextInput(t *testing.T) {
 	agyTestAppend(t, file, checkpoint+nextPlanner)
 	row.Rev++
 	refreshAgyRecoveryRow(t, n, host, row)
-	st, _ := n.state.get(id)
+	st, _ := recordtest.Get(n.state, id)
 	n.mu.Lock()
 	_, hasBaseline := n.ctxSent[id]
 	n.mu.Unlock()
@@ -98,7 +99,7 @@ func TestAgyNativeCompactionRecoversNextInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertAgyRecoveryInput(t, host)
-	if st, _ := n.state.get(id); st.RecoveryPending != "" {
+	if st, _ := recordtest.Get(n.state, id); st.RecoveryPending != "" {
 		t.Fatal("delivery did not consume recovery")
 	}
 	agyTestWrite(t, file, agyRecoveryHistory)
@@ -107,7 +108,7 @@ func TestAgyNativeCompactionRecoversNextInput(t *testing.T) {
 	agyTestAppend(t, file, checkpoint+nextPlanner)
 	row.Rev++
 	refreshAgyRecoveryRow(t, n, host, row)
-	if st, _ := n.state.get(id); st.RecoveryPending != "" {
+	if st, _ := recordtest.Get(n.state, id); st.RecoveryPending != "" {
 		t.Fatal("another observation of the same checkpoint armed recovery")
 	}
 }
@@ -125,12 +126,12 @@ func TestAgySupervisedCompactionBeforeRowRefresh(t *testing.T) {
 		return nil, nil
 	}
 	host.mu.Unlock()
-	prepared, err := n.assistantSend(t.Context(), "", cwd, agyAgent, "", nil, "", "", modelExecution{Strict: true})
+	prepared, err := n.admitAssistant(t.Context(), assistantMessage{cwd: cwd, launcher: agyAgent}, modelExecution{Strict: true})
 	if err != nil || prepared != id {
 		t.Fatalf("prepare supervised conversation = %q, %v", prepared, err)
 	}
 	refreshAgyRecoveryRow(t, n, host, row)
-	if _, err := n.assistantSend(t.Context(), id, cwd, agyAgent, "First question", nil, "", "", modelExecution{Strict: true}); err != nil {
+	if _, err := n.admitAssistant(t.Context(), assistantMessage{id: id, cwd: cwd, launcher: agyAgent, text: "First question"}, modelExecution{Strict: true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -138,7 +139,7 @@ func TestAgySupervisedCompactionBeforeRowRefresh(t *testing.T) {
 	agyTestFile(t, n.agyDataRoot(), agyTestID,
 		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"First question"}`+"\n"+
 			`{"step_index":1,"type":"CHECKPOINT","source":"SYSTEM","created_at":"2026-11-21T10:00:02Z"}`+"\n")
-	if _, err := n.assistantSend(t.Context(), id, cwd, agyAgent, "Follow up", nil, "", "", modelExecution{Strict: true}); err != nil {
+	if _, err := n.admitAssistant(t.Context(), assistantMessage{id: id, cwd: cwd, launcher: agyAgent, text: "Follow up"}, modelExecution{Strict: true}); err != nil {
 		t.Fatal(err)
 	}
 	assertAgyRecoveryInput(t, host)
@@ -155,7 +156,7 @@ func TestAgyExplicitCompactionRecoversOnce(t *testing.T) {
 			n, host := agyRecoveryRuntime(t)
 			const id = "agy-" + agyTestID
 			cwd := filepath.Join(n.home, ".persona", "assistant")
-			n.state.put(id, sessionState{Cwd: cwd, Launcher: agyAgent, RuntimeAssistant: true})
+			recordtest.Put(n.state, id, recordtest.Row{Cwd: cwd, Launcher: agyAgent, RuntimeAssistant: true})
 			file := agyTestFile(t, n.agyDataRoot(), agyTestID, agyRecoveryHistory)
 			row := proto.Session{SessionID: id, Cwd: cwd, Status: proto.StatusDone, Rev: 1}
 			refreshAgyRecoveryRow(t, n, host, row)
@@ -165,7 +166,7 @@ func TestAgyExplicitCompactionRecoversOnce(t *testing.T) {
 			}
 			row.Rev++
 			refreshAgyRecoveryRow(t, n, host, row)
-			waitFor(t, "explicit compaction to settle", func() bool { return !n.runtimes.compacting(id) })
+			waitFor(t, "explicit compaction to settle", func() bool { return n.runtimes.activeCompaction(id) == nil })
 			if _, err := nodeCall(t, n, "assistant.send", map[string]any{"session_id": id, "text": "Follow up"}); err != nil {
 				t.Fatal(err)
 			}
@@ -177,7 +178,7 @@ func TestAgyExplicitCompactionRecoversOnce(t *testing.T) {
 				`{"step_index":4,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Follow up"}`+"\n")
 			row.Rev++
 			refreshAgyRecoveryRow(t, n, host, row)
-			st, _ := n.state.get(id)
+			st, _ := recordtest.Get(n.state, id)
 			n.mu.Lock()
 			_, hasBaseline := n.ctxSent[id]
 			n.mu.Unlock()
@@ -188,7 +189,7 @@ func TestAgyExplicitCompactionRecoversOnce(t *testing.T) {
 			agyTestAppend(t, file, `{"step_index":5,"type":"CHECKPOINT","source":"SYSTEM","created_at":"2026-11-21T10:00:05Z"}`+"\n")
 			row.Rev++
 			refreshAgyRecoveryRow(t, n, host, row)
-			if st, _ := n.state.get(id); st.RecoveryPending == "" {
+			if st, _ := recordtest.Get(n.state, id); st.RecoveryPending == "" {
 				t.Fatal("the next native checkpoint did not arm recovery")
 			}
 		})
@@ -199,14 +200,14 @@ func TestAgyNonAssistantCompactionLeavesContextAlone(t *testing.T) {
 	n, host := agyRecoveryRuntime(t)
 	const id = "agy-" + agyTestID
 	cwd := filepath.Join(n.home, "project")
-	n.state.put(id, sessionState{Cwd: cwd, Launcher: agyAgent})
+	recordtest.Put(n.state, id, recordtest.Row{Cwd: cwd, Launcher: agyAgent})
 	file := agyTestFile(t, n.agyDataRoot(), agyTestID, agyRecoveryHistory)
 	row := proto.Session{SessionID: id, Cwd: cwd, Status: proto.StatusDone, Rev: 1, StartedByPersona: true}
 	refreshAgyRecoveryRow(t, n, host, row)
 	agyTestAppend(t, file, `{"step_index":2,"type":"CHECKPOINT","source":"SYSTEM","created_at":"2026-11-21T10:00:02Z"}`+"\n")
 	row.Rev++
 	refreshAgyRecoveryRow(t, n, host, row)
-	if st, _ := n.state.get(id); st.RecoveryPending != "" {
+	if st, _ := recordtest.Get(n.state, id); st.RecoveryPending != "" {
 		t.Fatal("a non-assistant session armed recovery")
 	}
 }

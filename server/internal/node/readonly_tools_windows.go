@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -45,7 +47,7 @@ func refreshReadonlySocket(ctx context.Context, n *Node, owner *socketOwner, pat
 
 func refreshReadonlyGrants(ctx context.Context, n *Node, owner *socketOwner, binding *socketBinding, granted map[string]string) {
 	for _, home := range n.readonlySocketHomes() {
-		sid, err := readonlyCodexSID(home)
+		sid, err := readonlyreport.CodexSID(home)
 		if err != nil || granted[home] == sid.String() {
 			continue
 		}
@@ -53,7 +55,7 @@ func refreshReadonlyGrants(ctx context.Context, n *Node, owner *socketOwner, bin
 			if owner.endpoints[binding.path].binding != binding || !binding.matchesPath() {
 				return net.ErrClosed
 			}
-			return allowReadonlyCodexSocket(binding.path, home)
+			return readonlyreport.AllowReadonlyCodexSocket(binding.path, home)
 		})
 		switch {
 		case err == nil:
@@ -70,9 +72,8 @@ func refreshReadonlyGrants(ctx context.Context, n *Node, owner *socketOwner, bin
 // network inventories. This work never runs on the node startup path.
 func (n *Node) readonlySocketHomes() []string {
 	homes := []string{n.codexHome()}
-	if r := n.codices; r != nil {
-		r.mu.Lock()
-		for _, home := range r.byPane {
+	if r := n.codexPool; r != nil {
+		for _, home := range r.BoundHomes() {
 			if len(homes) == 16 {
 				break
 			}
@@ -80,7 +81,6 @@ func (n *Node) readonlySocketHomes() []string {
 				homes = append(homes, home)
 			}
 		}
-		r.mu.Unlock()
 	}
 	return slices.DeleteFunc(homes, func(home string) bool { return !filepath.IsAbs(home) || strings.HasPrefix(home, `\\`) })
 }
@@ -132,7 +132,7 @@ func (n *Node) readonlyAgentCaller(pid int, req sockRequest) string {
 // Ownership comes from the kernel peer and a discovered, still-current Codex
 // process for the same pane and thread, never from the request's environment.
 func (n *Node) readonlyAgentBinding(pid int, req sockRequest) (session, pane, thread string) {
-	if pid <= 1 || n.codices == nil {
+	if pid <= 1 || n.codexPool == nil {
 		return "", "", ""
 	}
 	type root struct {
@@ -140,11 +140,10 @@ func (n *Node) readonlyAgentBinding(pid int, req sockRequest) (session, pane, th
 		pid         int
 	}
 	var roots []root
-	n.codices.mu.Lock()
-	for pane, pid := range n.codices.byPanePID {
-		roots = append(roots, root{pane, n.codices.byPanePIDStart[pane], pid})
+	pids, starts := n.codexPool.PaneProcesses()
+	for pane, pid := range pids {
+		roots = append(roots, root{pane, starts[pane], pid})
 	}
-	n.codices.mu.Unlock()
 	for _, ancestor := range readonlyProcessLineage(pid) {
 		for _, root := range roots {
 			if root.pid != ancestor || root.start == "" || procStartMarkOf(root.pid) != root.start {

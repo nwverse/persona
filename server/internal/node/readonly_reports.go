@@ -14,13 +14,14 @@ import (
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func readonlyReportArgs(binary string) []string { return readonlyreport.Args(binary) }
 
 func (n *Node) readonlyReportsReasonOn(goos, launcher string, argv []string, mode string, enforced bool) string {
-	managed, _ := n.managedLauncher(launcher)
+	managed, _ := n.managed.Launcher(launcher)
 	return readonlyreport.UnavailableReason(goos, codexModeIsReadOnly(mode) || enforced, n.bin,
 		codexOnRemote(argv) || n.codexScriptRemote(launcher, argv), codexOnRemote(managed.Args), launchhook.Configured(os.Environ()))
 }
@@ -32,7 +33,7 @@ func (n *Node) paneGrants() panes.GrantStore {
 // sweeping is what a sweep or a check of the grants knows besides the panes; resolved is resolveCodexRows' answer. A
 // connection that has ended sweeps nothing: its view is old, and its successor shares the grants (carry.go).
 func (n *Node) sweeping(resolved readonlyreport.CodexSessions) readonlyreport.Sweeping {
-	return readonlyreport.NewSweeping(n.serveCtx, resolved, n.state != nil && n.state.isLoading(), n.stateReady, n.hosts)
+	return readonlyreport.NewSweeping(n.serveCtx, resolved, n.state != nil && n.state.IsLoading(), n.stateReady, n.hosts)
 }
 
 // sweepingGrants is paneGrants for an operation that sweeps.
@@ -41,12 +42,15 @@ func (n *Node) sweepingGrants(resolved readonlyreport.CodexSessions) panes.Grant
 }
 
 func (n *Node) codexPublicForPane(pane, raw string) string {
-	return readonlyreport.CodexPanePublicID(pane, raw, n.codices == nil, n.legacyCodexHome(), n.home, n.codexPaneHome, func(id string) (string, string, bool) { src, ok := n.codexSource(id); return src.home, src.thread, ok }, n.codexPublicID, n.codexRolloutHomes, func(home, raw string) bool { return rolloutPath(home, raw) != "" })
+	return readonlyreport.CodexPanePublicID(pane, raw, n.codexPool == nil, n.legacyCodexHome(), n.home, n.codexPaneHome, func(id string) (string, string, bool) {
+		src, ok := n.codexPool.Source(id)
+		return src.Home(), src.Thread(), ok
+	}, n.codexPool.PublicID, n.codexRolloutHomes, func(home, raw string) bool { return rolloutPath(home, raw) != "" })
 }
 
 // codexSessionOf is the public ID of the session a Codex row runs. It locks the Codex registry and may look for files.
 func (n *Node) codexSessionOf(id string, a host.Agent) string {
-	return readonlyreport.ResolveCodexSession(id, a, func(pub, raw string) bool { src, ok := n.codexSource(pub); return ok && src.thread == raw }, n.codexPublicForPane)
+	return readonlyreport.ResolveCodexSession(id, a, func(pub, raw string) bool { src, ok := n.codexPool.Source(pub); return ok && src.Thread() == raw }, n.codexPublicForPane)
 }
 
 // resolveCodexRows resolves the rows a sweep or a check is about to judge grants by, before the panes' lock is taken. rows
@@ -74,19 +78,19 @@ func (n *Node) reissueReadonlyReportsFor(ctx context.Context, c net.Conn, req so
 	if refused := n.launchKeyRefusal(req); refused != nil {
 		return refused
 	}
-	var st sessionState
+	var st record.View
 	var ok bool
 	if n.state != nil {
-		st, ok = n.state.get(req.SessionID)
+		st, ok = n.state.Get(req.SessionID)
 	}
-	argv, _ := n.codexArgv(st.Launcher)
-	target := readonlyreport.NewReissueTarget(st.Pane, st.Visitor,
-		n.readonlyReportsReasonOn(runtime.GOOS, st.Launcher, argv, st.AppMode, st.DispatchReadonly), n.bin)
+	argv, _ := n.codexArgv(st.Launcher())
+	target := readonlyreport.NewReissueTarget(st.Pane(), st.Visitor(),
+		n.readonlyReportsReasonOn(runtime.GOOS, st.Launcher(), argv, st.AppMode(), st.DispatchReadonly()), n.bin)
 	return readonlyreport.HandleHerdrReissue(req.SessionID, n.ownPane(req.Pane), ok, target, n.issueReadonlyReports,
-		func(token, pane, session string, grace time.Duration) {
-			n.bindPane(pane, session)
-			n.readonlyReports.Make().BindWithGrace(token, pane, session, false, grace)
-		})
+		func(token, pane, session string, grace time.Duration) bool {
+			return n.reissueReadonlyGrant(token, pane, session, grace, time.Now)
+		},
+		func(token string) { n.readonlyReports.Make().Revoke(token) })
 }
 
 // checkReadonlyGrant looks token up for an RPC of kind. A Codex row that changed after it was resolved says nothing of the
@@ -127,7 +131,7 @@ func (n *Node) readonlyReportRPC(ctx context.Context, req sockRequest) any {
 				params.ToolSet = assistantwire.ReadonlyReportsToolSet
 				return n.discoverMCP(ctx, params)
 			},
-			func(session string) bool { return n.guestOf(session) != nil },
+			func(session string) bool { return n.guests(nil).Tools(session) != nil },
 			func(ctx context.Context, session, pane, opID string, args json.RawMessage, guest bool) any {
 				if guest {
 					return reportRefused()

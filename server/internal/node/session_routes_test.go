@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -71,7 +72,7 @@ func TestSessionRoutesRuntimeAndAppServer(t *testing.T) {
 	rt := dialRuntime(t, n, paseoHello())
 
 	rtAt := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
-	asAt := time.Date(2026, 11, 28, 10, 5, 0, 0, time.UTC)
+
 	_ = rt.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
 		{
 			"session_id": "paseo-only", "agent": "claude", "title": "Single route",
@@ -98,19 +99,13 @@ func TestSessionRoutesRuntimeAndAppServer(t *testing.T) {
 	}
 
 	// Add a connected app-server that also has the thread loaded and joined.
-	shared := &codexRemote{
-		n:     n,
-		spec:  proto.CodexServer{ID: "shared-as", Home: home},
-		ready: true,
-		threads: map[string]remoteThread{
-			thread:       {id: thread, status: proto.StatusIdle, joined: true, lastDelta: asAt},
-			singleThread: {id: singleThread, status: proto.StatusIdle, joined: false, lastDelta: asAt},
-		},
+	_, shared := connectRemoteFixture(t, n, home, "shared-as", thread, singleThread)
+	if err := shared.Join(t.Context(), shared.LoadedThreads()[thread].PublicID(), true); err != nil {
+		t.Fatal(err)
 	}
-	n.codices.mu.Lock()
-	n.codices.remotes["shared-as"] = shared
-	n.codices.mu.Unlock()
-
+	fixtureTurn(shared, thread, "live")
+	fixtureEvent(shared, thread, "item/agentMessage/delta", map[string]any{"turnId": "live", "itemId": "sample", "delta": "text"})
+	asAt := shared.LoadedThreads()[thread].LastDelta().UTC()
 	all := listed(t, n)
 	routes, present := wireRoutesOf(t, all["paseo-c1"])
 	if !present {
@@ -128,15 +123,14 @@ func TestSessionRoutesRuntimeAndAppServer(t *testing.T) {
 	if routes, present := wireRoutesOf(t, all["paseo-only"]); present {
 		t.Fatalf("single-route runtime session carried routes: %+v", routes)
 	}
-	singleID := n.codexPublicID(home, singleThread)
+	singleID := n.codexPool.PublicID(home, singleThread)
 	if routes, present := wireRoutesOf(t, all[singleID]); present {
 		t.Fatalf("single-route app-server session carried routes: %+v", routes)
 	}
 
 	// Removing the app-server drops routes back to omitted.
-	n.codices.mu.Lock()
-	delete(n.codices.remotes, "shared-as")
-	n.codices.mu.Unlock()
+	fixtureDisconnect(shared)
+	waitFor(t, "app-server removed", func() bool { return fixtureRemote(n, "shared-as") == nil })
 	if routes, present := wireRoutesOf(t, listed(t, n)["paseo-c1"]); present {
 		t.Fatalf("after removing second route, session still carried routes: %+v", routes)
 	}
@@ -150,26 +144,16 @@ func TestSessionRoutesMultipleAppServersSameHomeOnly(t *testing.T) {
 	})
 	home2 := canonicalCodexHome(t.TempDir(), n.home)
 
-	t1 := time.Date(2026, 11, 28, 11, 0, 0, 0, time.UTC)
-	t2 := time.Date(2026, 11, 28, 11, 2, 0, 0, time.UTC)
-	n.codices.mu.Lock()
-	n.codices.remotes["as-1"] = &codexRemote{
-		n: n, spec: proto.CodexServer{ID: "as-1", Home: home1}, ready: true,
-		threads: map[string]remoteThread{thread: {id: thread, status: proto.StatusWorking, joined: true, lastDelta: t1}},
-	}
-	n.codices.remotes["as-2"] = &codexRemote{
-		n: n, spec: proto.CodexServer{ID: "as-2", Home: home1}, ready: true,
-		threads: map[string]remoteThread{thread: {id: thread, status: proto.StatusIdle, joined: false, created: t2}},
-	}
-	// Another Codex home holding the same raw thread UUID must not leak into home1's row.
-	n.codices.remotes["as-other-home"] = &codexRemote{
-		n: n, spec: proto.CodexServer{ID: "as-other-home", Home: home2}, ready: true,
-		threads: map[string]remoteThread{thread: {id: thread, status: proto.StatusIdle, joined: true, lastDelta: t2}},
-	}
-	n.codices.mu.Unlock()
-
-	pubID := n.codexPublicID(home1, thread)
-	// Doctor reports multi-app-server sessions even before sessions.list populates n.codices.threads.
+	first := fixtureOwner(t, n, home1, "as-1", thread, true)
+	fixtureTurn(first, thread, "live")
+	fixtureEvent(first, thread, "item/agentMessage/delta", map[string]any{"turnId": "live", "itemId": "sample", "delta": "text"})
+	t1 := first.LoadedThreads()[thread].LastDelta().UTC()
+	second := fixtureOwner(t, n, home1, "as-2", thread, false)
+	t2 := second.LoadedThreads()[thread].Created().UTC()
+	// A second home holding the same raw UUID must not appear in the first row.
+	fixtureOwner(t, n, home2, "as-other-home", thread, true)
+	pubID := n.codexPool.PublicID(home1, thread)
+	// Doctor reports multi-app-server sessions even before sessions.list populates n.codexPool.threads.
 	if docList := n.doctorSessionRoutesList(); len(docList) != 1 || docList[0].SessionID != pubID || len(docList[0].Routes) != 2 {
 		t.Fatalf("doctorSessionRoutesList before list = %+v, want 1 entry for %s with 2 routes", docList, pubID)
 	}
@@ -264,7 +248,7 @@ func TestDoctorListsMultiRouteSessions(t *testing.T) {
 	if n.doctorOptions().SessionRoutes == nil {
 		t.Fatal("n.doctorOptions() did not wire SessionRoutes")
 	}
-	fastOpts := DoctorOptions{
+	fastOpts := doctor.Options{
 		Dir:             n.dir,
 		Bin:             n.bin,
 		NodeSock:        filepath.Join(n.dir, "n.sock"),
@@ -273,7 +257,7 @@ func TestDoctorListsMultiRouteSessions(t *testing.T) {
 		ClaudeProbe:     func(context.Context) (string, bool) { return "2.1.5", false },
 		SessionRoutes:   n.sessionRoutesCheckIn,
 	}
-	n.doctorAt = func() DoctorOptions { return fastOpts }
+	n.doctorAt = func() doctor.Options { return fastOpts }
 
 	// With only one route, node.doctor does not emit session-routes.
 	out, err := n.handle(context.Background(), "node.doctor", json.RawMessage(`{"preflight":false,"locale":"en"}`))
@@ -281,22 +265,17 @@ func TestDoctorListsMultiRouteSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := json.Marshal(out)
-	var rep DoctorReport
+	var rep doctor.Report
 	if err := json.Unmarshal(b, &rep); err != nil {
 		t.Fatal(err)
 	}
-	if slices.ContainsFunc(rep.Checks, func(c DoctorCheck) bool { return c.Name == "session-routes" }) {
+	if slices.ContainsFunc(rep.Checks, func(c doctor.Check) bool { return c.Name == "session-routes" }) {
 		t.Fatalf("single-route node emitted session-routes check: %+v", rep.Checks)
 	}
 
 	// Adding a second route (app-server) causes Doctor to list the session and its routes.
-	n.codices.mu.Lock()
-	n.codices.remotes["shared-as"] = &codexRemote{
-		n: n, spec: proto.CodexServer{ID: "shared-as", Home: home}, ready: true,
-		threads: map[string]remoteThread{thread: {id: thread, status: proto.StatusIdle, joined: true}},
-	}
-	n.codices.mu.Unlock()
 
+	fixtureOwner(t, n, home, "shared-as", thread, true)
 	for _, tc := range []struct {
 		locale string
 		substr string
@@ -310,12 +289,12 @@ func TestDoctorListsMultiRouteSessions(t *testing.T) {
 			t.Fatal(err)
 		}
 		b, _ = json.Marshal(out)
-		var locRep DoctorReport
+		var locRep doctor.Report
 		if err := json.Unmarshal(b, &locRep); err != nil {
 			t.Fatal(err)
 		}
 		c := doctorCheckNamed(t, locRep, "session-routes")
-		if c.Status != DoctorOK || c.State != "" {
+		if c.Status != doctor.DoctorOK || c.State != "" {
 			t.Errorf("locale %s: status=%q state=%q, want ok and empty state", tc.locale, c.Status, c.State)
 		}
 		if !strings.Contains(c.Detail, tc.substr) {

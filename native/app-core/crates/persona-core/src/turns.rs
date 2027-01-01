@@ -4,6 +4,11 @@
 //! user-picture placement and the turn boundaries: ordinary and queued messages, and the wake of an idle agent, which
 //! starts a turn of its own (#9140). Times are caller-supplied item timestamps; no clock or IO is read.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fmt::Write;
+use std::ops::ControlFlow;
+
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -61,25 +66,14 @@ fn compaction_notice(item: &Item, text: &str) -> bool {
     item.kind == "notice" && item.task.is_none() && item.wake != Some(true) && item.text.as_deref() == Some(text)
 }
 
-/// Fold the boundary, its summary and any immediately following idle note before constructing rows. These are one
-/// inspectable compaction step on Apple, not separate notices in the exchange's work.
-fn compactions(items: &[Item]) -> Vec<Item> {
-    let mut out: Vec<Item> = Vec::with_capacity(items.len());
-    let mut open: Option<usize> = None;
-    for item in items {
+/// Only the boundary row participates in turn grouping. Apple also collects the folded notes for display, but
+/// neither their text nor the synthesized trigger is read by this projection. Keep the original items borrowed.
+fn compactions(items: &mut Vec<&Item>) {
+    let mut open = false;
+    items.retain(|item| {
         if item.compact.is_some() || compaction_notice(item, COMPACTED_TEXT) {
-            let mut boundary = item.clone();
-            let compact = boundary.compact.get_or_insert(Compaction {
-                trigger: None,
-                notes: None,
-            });
-            compact
-                .notes
-                .get_or_insert_with(Vec::new)
-                .push(item.text.clone().unwrap_or_else(|| COMPACTED_TEXT.to_owned()));
-            out.push(boundary);
-            open = Some(out.len() - 1);
-            continue;
+            open = true;
+            return true;
         }
         let continued = compaction_notice(item, CONTINUED_TEXT);
         let idle = item.kind == "notice"
@@ -87,33 +81,13 @@ fn compactions(items: &[Item]) -> Vec<Item> {
                 .text
                 .as_deref()
                 .is_some_and(|text| text.starts_with("Compacted while idle"));
-        if continued || idle {
-            if let Some(index) = open {
-                let compact = out[index].compact.as_mut().expect("open compaction");
-                compact
-                    .notes
-                    .get_or_insert_with(Vec::new)
-                    .push(item.text.clone().unwrap_or_default());
-                if idle {
-                    compact.trigger = Some("idle".to_owned());
-                }
-                continue;
-            }
-            if continued {
-                let mut boundary = item.clone();
-                boundary.compact = Some(Compaction {
-                    trigger: None,
-                    notes: Some(vec![item.text.clone().unwrap_or_else(|| CONTINUED_TEXT.to_owned())]),
-                });
-                out.push(boundary);
-                open = Some(out.len() - 1);
-                continue;
-            }
+        if open && (continued || idle) {
+            return false;
         }
-        open = None;
-        out.push(item.clone());
-    }
-    out
+        // A standalone continuation opens a boundary too, but an idle note by itself does not.
+        open = continued;
+        true
+    });
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -129,8 +103,9 @@ pub struct Injected {
 /// `MessageSource.protectsUser`: the first leading message-source envelope is authoritative. An explicit user author,
 /// malformed JSON or a non-string/missing kind vetoes legacy injection classification, even over explicit metadata.
 fn context_prefix(text: &str) -> Option<(&'static str, &str)> {
+    let text = text.strip_prefix('<')?;
     for tag in CONTEXT_TAGS {
-        let Some(rest) = text.strip_prefix(&format!("<{tag}")) else {
+        let Some(rest) = text.strip_prefix(tag) else {
             continue;
         };
         if rest
@@ -199,7 +174,7 @@ fn find_balanced_context_end(text: &str) -> Option<(usize, usize)> {
     best_close
 }
 
-fn protects_user(text: &str) -> bool {
+pub(crate) fn protects_user(text: &str) -> bool {
     let mut rest = text.trim_start();
     while let Some((_, after_open)) = context_prefix(rest) {
         let Some((attributes, after_attributes)) = after_open.split_once('>') else {
@@ -240,7 +215,7 @@ fn protects_user(text: &str) -> bool {
     false
 }
 
-fn leading_context_stripped(text: &str) -> &str {
+pub(crate) fn leading_context_stripped(text: &str) -> &str {
     let mut rest = text.trim();
     while let Some((_, after_open)) = context_prefix(rest) {
         let Some((attributes, after_attributes)) = after_open.split_once('>') else {
@@ -272,7 +247,10 @@ fn is_supervision(item: &Item) -> bool {
     if item.client_msg_id.is_some() || item.from.is_some() {
         return false;
     }
-    let text = leading_context_stripped(text);
+    supervision_template(leading_context_stripped(text))
+}
+
+pub(crate) fn supervision_template(text: &str) -> bool {
     let Some((head, rest)) = text.split_once('\n') else {
         return false;
     };
@@ -312,11 +290,11 @@ enum Kind {
     Recap,
 }
 
-#[derive(Debug, Clone)]
-struct Row {
-    id: String,
+#[derive(Debug)]
+struct Row<'a> {
+    id: Cow<'a, str>,
     kind: Kind,
-    entry: Option<String>,
+    entry: Option<&'a str>,
     queued: bool,
     supervision: bool,
     wake: bool,
@@ -328,7 +306,7 @@ struct Row {
     thoughts: i64,
 }
 
-impl Row {
+impl Row<'_> {
     fn user_input(&self) -> bool {
         self.kind == Kind::User || (self.kind == Kind::Image && self.entry.is_some())
     }
@@ -346,8 +324,7 @@ impl Row {
     }
 }
 
-fn row(item: &Item) -> Option<Row> {
-    let timestamp = || item.ts.as_deref().and_then(utc_timestamp);
+fn row(item: &Item) -> Option<Row<'_>> {
     let kind = match item.kind.as_str() {
         "text" if item.role == "user" => Kind::User,
         "text" => Kind::Assistant,
@@ -357,66 +334,72 @@ fn row(item: &Item) -> Option<Row> {
         "recap" => Kind::Recap,
         _ => return None,
     };
+    let timestamp = item.ts.as_deref().and_then(utc_timestamp);
     Some(Row {
-        id: item.id.clone(),
+        id: Cow::Borrowed(&item.id),
         kind,
         entry: ((kind == Kind::User) || (kind == Kind::Image && item.role == "user" && item.tool_use_id.is_none()))
-            .then(|| item.id.split('#').next().unwrap_or(&item.id).to_owned()),
+            .then(|| item.id.split('#').next().unwrap_or(&item.id)),
         queued: item.queued == Some(true),
         supervision: is_supervision(item),
         wake: item.wake == Some(true),
         refusal: item.model_refusal.is_some(),
         interrupt: item.task.is_none() && item.text.as_deref().is_some_and(|text| text.contains("中断")), // i18n-ignore: hub notice
-        start: timestamp(),
-        end: timestamp(),
+        start: timestamp,
+        end: timestamp,
         tools: 0,
         thoughts: 0,
     })
 }
 
-fn rows(items: &[Item]) -> Vec<Row> {
+fn rows<'a>(items: &'a [Item]) -> Vec<Row<'a>> {
     let mut ordered = Vec::with_capacity(items.len());
-    let mut pictures = Vec::new();
+    let mut pictures: Vec<&Item> = Vec::new();
     for item in items {
         let picture = item.kind == "image" && item.role == "user" && item.tool_use_id.is_none();
         if picture {
-            if pictures.first().is_some_and(|first: &Item| first.seq != item.seq) {
+            if pictures.first().is_some_and(|first| first.seq != item.seq) {
                 ordered.append(&mut pictures);
             }
-            pictures.push(item.clone());
-            continue;
-        }
-        if let Some(first) = pictures.first() {
-            if item.kind == "text" && item.role == "user" && item.seq == first.seq {
-                ordered.push(item.clone());
-                ordered.append(&mut pictures);
-            } else {
-                ordered.append(&mut pictures);
-                ordered.push(item.clone());
-            }
+            pictures.push(item);
+        } else if item.kind == "text"
+            && item.role == "user"
+            && pictures.first().is_some_and(|first| first.seq == item.seq)
+        {
+            ordered.push(item);
+            ordered.append(&mut pictures);
         } else {
-            ordered.push(item.clone());
+            ordered.append(&mut pictures);
+            ordered.push(item);
         }
     }
     ordered.extend(pictures);
-    let ordered = compactions(&ordered);
-    let mut rows = Vec::new();
-    let mut tools: Vec<Row> = Vec::new();
-    let mut thinking: Vec<Row> = Vec::new();
-    let flush_thoughts = |rows: &mut Vec<Row>, tools: &mut Vec<Row>, thinking: &mut Vec<Row>| {
+    compactions(&mut ordered);
+    // Index the visible prefix, after the frozen cut. The last matching result wins even when it has no timestamp.
+    let mut results = HashMap::new();
+    for item in &ordered {
+        if item.kind == "tool_result"
+            && let Some(id) = item.tool_use_id.as_deref()
+        {
+            results.insert(id, item.ts.as_deref());
+        }
+    }
+    let mut rows = Vec::with_capacity(ordered.len());
+    let mut tools = Vec::new();
+    let mut thinking = Vec::new();
+    let flush_thoughts = |rows: &mut Vec<Row<'a>>, tools: &mut Vec<Row<'a>>, thinking: &mut Vec<Row<'a>>| {
         if tools.is_empty() {
             rows.append(thinking);
         } else {
             tools.append(thinking);
         }
     };
-    let flush_run = |rows: &mut Vec<Row>, tools: &mut Vec<Row>| {
+    let flush_run = |rows: &mut Vec<Row<'a>>, tools: &mut Vec<Row<'a>>| {
         if tools.is_empty() {
             return;
         }
-        let id = format!("tools-{}", tools[0].id);
         rows.push(Row {
-            id,
+            id: Cow::Owned(format!("tools-{}", tools[0].id)),
             kind: Kind::Tool,
             entry: None,
             queued: false,
@@ -432,21 +415,18 @@ fn rows(items: &[Item]) -> Vec<Row> {
         });
         tools.clear();
     };
-    for item in &ordered {
+    for item in ordered {
         match item.kind.as_str() {
             "tool_use" => {
                 flush_thoughts(&mut rows, &mut tools, &mut thinking);
                 let timestamp = item.ts.as_deref().and_then(utc_timestamp);
-                let result_end = ordered
-                    .iter()
-                    .rfind(|other| {
-                        other.kind == "tool_result"
-                            && other.tool_use_id.is_some()
-                            && other.tool_use_id == item.tool_use_id
-                    })
-                    .and_then(|result| result.ts.as_deref().and_then(utc_timestamp));
+                let result_end = item
+                    .tool_use_id
+                    .as_deref()
+                    .and_then(|id| results.get(id).copied().flatten())
+                    .and_then(utc_timestamp);
                 tools.push(Row {
-                    id: item.id.clone(),
+                    id: Cow::Borrowed(&item.id),
                     kind: Kind::Tool,
                     entry: None,
                     queued: false,
@@ -469,7 +449,7 @@ fn rows(items: &[Item]) -> Vec<Row> {
                 flush_thoughts(&mut rows, &mut tools, &mut thinking);
                 let timestamp = item.ts.as_deref().and_then(utc_timestamp);
                 tools.push(Row {
-                    id: item.id.clone(),
+                    id: Cow::Borrowed(&item.id),
                     kind: Kind::Tool,
                     entry: None,
                     queued: false,
@@ -492,9 +472,9 @@ fn rows(items: &[Item]) -> Vec<Row> {
                 if item.task.as_ref().is_some_and(|task| task.kind == "agent") && item.wake == Some(true) {
                     flush_thoughts(&mut rows, &mut tools, &mut thinking);
                     flush_run(&mut rows, &mut tools);
-                    let timestamp = || item.ts.as_deref().and_then(utc_timestamp);
+                    let timestamp = item.ts.as_deref().and_then(utc_timestamp);
                     rows.push(Row {
-                        id: item.id.clone(),
+                        id: Cow::Borrowed(&item.id),
                         kind: Kind::Notice,
                         entry: None,
                         queued: false,
@@ -502,8 +482,8 @@ fn rows(items: &[Item]) -> Vec<Row> {
                         wake: true,
                         refusal: false,
                         interrupt: false,
-                        start: timestamp(),
-                        end: timestamp(),
+                        start: timestamp,
+                        end: timestamp,
                         tools: 0,
                         thoughts: 0,
                     });
@@ -522,57 +502,62 @@ fn rows(items: &[Item]) -> Vec<Row> {
     rows
 }
 
-#[derive(Debug, Clone, Default)]
-struct Turn {
-    id: String,
-    users: Vec<Row>,
-    process: Vec<Row>,
-    answer: Option<Row>,
-    trailing: Vec<Row>,
-    /// The wake that opened this turn (a background task's notice, or a subagent's report); empty when a message did.
-    wakes: Vec<Row>,
-    steps: Vec<Row>,
-    ordered: Vec<Row>,
+/// Rows outlive the visit. A row in multiple lists (e.g. the opening wake) needs just one ID and timestamp pair.
+#[derive(Default)]
+pub(crate) struct Turn<'a> {
+    id: &'a str,
+    users: Vec<&'a Row<'a>>,
+    steps: Vec<&'a Row<'a>>,
+    trailing: Vec<&'a Row<'a>>,
+    wake: Option<&'a str>,
+    ordered: Vec<&'a Row<'a>>,
 }
 
-impl Turn {
-    fn close(mut self) -> Self {
-        self.steps = self.process.clone();
-        if let Some(index) = self.process.iter().rposition(Row::assistant) {
-            self.answer = Some(self.process.remove(index));
-        }
-        self
+impl Turn<'_> {
+    pub(crate) fn owner(&self) -> &str {
+        self.users.first().map_or(self.id, |row| &row.id)
     }
 
-    fn timestamp(&self, last: bool) -> Option<i128> {
-        if last {
-            self.steps.iter().chain(&self.trailing).rev().find_map(Row::last_ts)
-        } else {
-            self.users.iter().chain(&self.steps).find_map(Row::first_ts)
-        }
+    pub(crate) fn ordered_ids(&self) -> impl Iterator<Item = &str> {
+        self.ordered.iter().map(|row| row.id.as_ref())
     }
 
-    fn json(&self) -> Value {
-        let ids = |rows: &[Row]| rows.iter().map(|row| Value::String(row.id.clone())).collect::<Vec<_>>();
-        serde_json::json!({
-            "id": self.id,
-            "user_ids": ids(&self.users),
-            "process_ids": ids(&self.process),
-            "answer_id": self.answer.as_ref().map(|row| &row.id),
-            "trailing_ids": ids(&self.trailing),
-            "wake_ids": ids(&self.wakes),
-            // A turn has no pending wake and no tail since #9140 (a wake opens its own turn); the keys keep the
-            // corpus's shape.
-            "has_pending_wake": false,
-            "tail_ids": [],
-            "ordered_ids": ids(&self.ordered),
-            "tool_count": self.process.iter().map(|row| row.tools).sum::<i64>(),
-            "thought_count": self.process.iter().map(|row| row.thoughts).sum::<i64>()
-                + self.process.iter().filter(|row| row.kind == Kind::Thinking).count() as i64,
-            "interim_count": self.process.iter().filter(|row| row.assistant()).count(),
-            "start": self.timestamp(false).and_then(timestamp_text),
-            "end": self.timestamp(true).and_then(timestamp_text),
-        })
+    fn json(mut self) -> Value {
+        // The answer participates in timestamps and order, but not in process IDs or counts.
+        let start = self.users.iter().chain(&self.steps).find_map(|row| row.start);
+        let end = self.steps.iter().chain(&self.trailing).rev().find_map(|row| row.end);
+        let answer = self
+            .steps
+            .iter()
+            .rposition(|row| row.assistant())
+            .map(|i| self.steps.remove(i));
+        let tools = self.steps.iter().map(|row| row.tools).sum::<i64>();
+        let thoughts = self.steps.iter().map(|row| row.thoughts).sum::<i64>()
+            + self.steps.iter().filter(|row| row.kind == Kind::Thinking).count() as i64;
+        let interim = self.steps.iter().filter(|row| row.assistant()).count();
+
+        // Move the finished arrays and timestamps into the object. json! would serialize them all over again.
+        let ids = |rows: &[&Row<'_>]| Value::Array(rows.iter().map(|row| Value::from(row.id.as_ref())).collect());
+        let mut fields = serde_json::Map::new();
+        fields.insert("id".into(), self.id.into());
+        fields.insert("user_ids".into(), ids(&self.users));
+        fields.insert("process_ids".into(), ids(&self.steps));
+        fields.insert("answer_id".into(), answer.map(|row| row.id.as_ref()).into());
+        fields.insert("trailing_ids".into(), ids(&self.trailing));
+        fields.insert(
+            "wake_ids".into(),
+            Value::Array(self.wake.into_iter().map(Value::from).collect()),
+        );
+        // A wake opens its own turn (#9140). Keep the old keys for the corpus.
+        fields.insert("has_pending_wake".into(), false.into());
+        fields.insert("tail_ids".into(), Value::Array(Vec::new()));
+        fields.insert("ordered_ids".into(), ids(&self.ordered));
+        fields.insert("tool_count".into(), tools.into());
+        fields.insert("thought_count".into(), thoughts.into());
+        fields.insert("interim_count".into(), interim.into());
+        fields.insert("start".into(), start.and_then(timestamp_text).into());
+        fields.insert("end".into(), end.and_then(timestamp_text).into());
+        Value::Object(fields)
     }
 }
 
@@ -591,95 +576,73 @@ pub fn project(input: &Input) -> Value {
             .unwrap_or(input.items.len());
         &input.items[..end]
     });
+    let mut blocks = Vec::new();
+    let _: ControlFlow<()> = visit(items, |turn| {
+        blocks.push(turn.json());
+        ControlFlow::Continue(())
+    });
+    Value::Array(blocks)
+}
+
+/// Share turn boundaries with leaves that only need the first matching group, not a JSON transcript.
+pub(crate) fn visit<B>(items: &[Item], mut emit: impl FnMut(Turn<'_>) -> ControlFlow<B>) -> ControlFlow<B> {
     let rows = rows(items);
-    let mut current: Option<Turn> = None;
+    let mut current: Option<Turn<'_>> = None;
     let mut message_entry = None;
     let mut supervision_round = false;
-    let mut blocks: Vec<Value> = Vec::new();
-    let close = |current: &mut Option<Turn>, blocks: &mut Vec<Value>| {
-        if let Some(turn) = current.take() {
-            blocks.push(turn.close().json());
-        }
-    };
-    for row in rows {
+    for row in &rows {
         if row.user_input() {
             let same = current
                 .as_ref()
                 .and_then(|turn| turn.ordered.last())
-                .is_some_and(Row::user_input)
+                .is_some_and(|last| last.user_input())
                 && row.entry == message_entry;
-            if let Some(turn) = current
-                .as_mut()
-                .filter(|_| same || (row.queued && !row.supervision && !supervision_round))
+            if !same
+                && (!row.queued || row.supervision || supervision_round)
+                && let Some(turn) = current.take()
             {
-                turn.users.push(row.clone());
-                turn.ordered.push(row.clone());
-            } else {
-                close(&mut current, &mut blocks);
-                current = Some(Turn {
-                    id: row.id.clone(),
-                    users: vec![row.clone()],
-                    ordered: vec![row.clone()],
-                    ..Turn::default()
-                });
+                emit(turn)?;
             }
+            let turn = current.get_or_insert_with(|| Turn {
+                id: &row.id,
+                ..Turn::default()
+            });
+            turn.users.push(row);
+            turn.ordered.push(row);
             if !same {
                 supervision_round = row.supervision;
             }
-            message_entry = row.entry.clone();
+            message_entry = row.entry;
             continue;
         }
-        match row.kind {
-            Kind::Recap => {
-                close(&mut current, &mut blocks);
-                blocks.push(serde_json::json!({"row_id": row.id}));
-            }
-            Kind::Notice => {
-                if row.refusal {
-                    let turn = current.get_or_insert_with(|| Turn {
-                        id: row.id.clone(),
-                        ..Turn::default()
-                    });
-                    turn.trailing.push(row);
-                } else if row.wake {
-                    // The turn before the wake was over and keeps its last words as its answer: the work the wake
-                    // started is a turn of its own that opens with it, after a recap too (#9140).
-                    close(&mut current, &mut blocks);
-                    current = Some(Turn {
-                        id: row.id.clone(),
-                        process: vec![row.clone()],
-                        wakes: vec![row.clone()],
-                        ordered: vec![row],
-                        ..Turn::default()
-                    });
-                } else if current.is_none() {
-                    current = Some(Turn {
-                        id: row.id.clone(),
-                        process: vec![row.clone()],
-                        ordered: vec![row],
-                        ..Turn::default()
-                    });
-                } else if let Some(turn) = current.as_mut() {
-                    if row.interrupt {
-                        turn.trailing.push(row);
-                    } else {
-                        turn.process.push(row.clone());
-                        turn.ordered.push(row);
-                    }
-                }
-            }
-            _ => {
-                let turn = current.get_or_insert_with(|| Turn {
-                    id: row.id.clone(),
-                    ..Turn::default()
-                });
-                turn.process.push(row.clone());
-                turn.ordered.push(row);
-            }
+        let notice = row.kind == Kind::Notice;
+        let wake = notice && !row.refusal && row.wake;
+        // A recap closes a turn but is not itself part of this projection. A wake opens a new turn (#9140).
+        if (row.kind == Kind::Recap || wake)
+            && let Some(turn) = current.take()
+        {
+            emit(turn)?;
+        }
+        if row.kind == Kind::Recap {
+            continue;
+        }
+        let trailing = notice && (row.refusal || !wake && row.interrupt && current.is_some());
+        let turn = current.get_or_insert_with(|| Turn {
+            id: &row.id,
+            wake: wake.then_some(&row.id),
+            ..Turn::default()
+        });
+        if trailing {
+            turn.trailing.push(row);
+        } else {
+            turn.steps.push(row);
+            turn.ordered.push(row);
         }
     }
-    close(&mut current, &mut blocks);
-    Value::Array(blocks.into_iter().filter(|block| block.get("id").is_some()).collect())
+    if let Some(turn) = current {
+        emit(turn)?;
+    }
+    ControlFlow::Continue(())
 }
 
 /// Answer selection mutation: choosing the first assistant row must disagree with the fixture corpus.
@@ -708,15 +671,22 @@ pub(crate) fn timestamp_text(nanoseconds: i128) -> Option<String> {
     let days = seconds.div_euclid(86_400);
     let time = seconds.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
+    // A valid local date can cross the four-digit RFC 3339 year range in UTC.
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
     let fraction = nanoseconds.rem_euclid(1_000_000_000);
-    let mut result = format!(
+    let mut result = String::with_capacity(if fraction == 0 { 20 } else { 30 });
+    write!(
+        result,
         "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}",
         time / 3600,
         time % 3600 / 60,
         time % 60
-    );
+    )
+    .unwrap();
     if fraction != 0 {
-        result += &format!(".{fraction:09}");
+        write!(result, ".{fraction:09}").unwrap();
         while result.ends_with('0') {
             result.pop();
         }

@@ -14,33 +14,11 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
-// publishedAutoHandoffExtensions are the standard built-ins whose same-ID
-// packages are published on the official marketplace. Issue #41259 (Phase
-// U3-1) opted the first 14 in, and Wave C6 (#36339) adds recording now that
-// extensions/recording/ ships as a standalone official package.
-var publishedAutoHandoffExtensions = []string{
-	"briefing",
-	"cache-monitor",
-	"deepseek-speech",
-	"github",
-	"imessage",
-	"knowledge-history",
-	"mail",
-	"openai-speech",
-	"outbound-style",
-	"proposal-brief",
-	"recording",
-	"second-opinion",
-	"volc",
-	"web-publishing",
-	"weekly-review",
-}
-
-// githubCILogHost is the one network destination the approved GitHub A2
-// package adds to the legacy built-in grant (see extmgr.githubCILogHost). It
-// still requires the owner's one-time permission confirmation; the unattended
-// path fails closed instead of granting it silently.
-const githubCILogHost = "*.blob.core.windows.net"
+// publishedAutoHandoffExtensions are the compiled standard built-ins whose
+// same-ID packages are published on the official marketplace. All previously
+// bundled standard extensions have been retired into standalone extensions/*
+// packages (#51770).
+var publishedAutoHandoffExtensions []string
 
 func registeredStandardManifest(t *testing.T, id string) (builtinext.StandardExtension, *extension.Manifest, bool) {
 	t.Helper()
@@ -161,28 +139,13 @@ func TestPublishedExtensionsRealManifestHandoffParity(t *testing.T) {
 			}
 
 			// Permissions: the market package may only ask for what the built-in
-			// already granted, apart from the one approved GitHub A2 host, which
-			// the owner confirms and the unattended path never grants silently.
+			// already granted.
 			added := addedNetworkHosts(builtin.Permissions.Network, market.Permissions.Network)
-			switch id {
-			case "github":
-				if !slices.Equal(added, []string{githubCILogHost}) {
-					t.Fatalf("github added network hosts = %v, want only %s", added, githubCILogHost)
-				}
-				covered := market.Permissions
-				covered.Network = slices.DeleteFunc(slices.Clone(covered.Network), func(host string) bool {
-					return host == githubCILogHost
-				})
-				if !builtin.Permissions.Covers(covered) {
-					t.Error("github package asks for something beyond the approved CI-log host")
-				}
-			default:
-				if len(added) != 0 {
-					t.Errorf("unexpected new network hosts %v", added)
-				}
-				if !builtin.Permissions.Covers(market.Permissions) {
-					t.Error("market permissions are not covered by the built-in grant (would require consent)")
-				}
+			if len(added) != 0 {
+				t.Errorf("unexpected new network hosts %v", added)
+			}
+			if !builtin.Permissions.Covers(market.Permissions) {
+				t.Error("market permissions are not covered by the built-in grant (would require consent)")
 			}
 		})
 	}

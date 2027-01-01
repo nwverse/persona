@@ -13,7 +13,7 @@ import (
 // same directory and ownership rules on the row at the point of publication.
 func (n *Node) nativeQuestionVisible(row proto.Session, own func() ownPersona) bool {
 	if n.state != nil && (row.Cwd == "" || row.PaneID == "") {
-		if st, ok := n.state.personaStart(row.SessionID); ok {
+		if st, ok := n.state.PersonaStart(row.SessionID); ok {
 			n.restoreSessionCwd(&row, st)
 		}
 	}
@@ -32,16 +32,14 @@ func (n *Node) nativeQuestionRow(ctx context.Context, id string) (proto.Session,
 		cwd := n.reportedAgentCwd(ctx, id, a)
 		return proto.Session{SessionID: id, Cwd: cwd, PaneID: a.PaneID}, true
 	}
-	return n.lastCodexRow(id)
+	return n.codexPool.LastRow(id)
 }
 
 func (n *Node) desktopQuestionUnavailable(id string) bool {
-	if n.codices == nil {
+	if n.codexPool == nil {
 		return false
 	}
-	n.codices.mu.Lock()
-	defer n.codices.mu.Unlock()
-	return n.codices.unknownDesktopAsks[id]
+	return n.codexPool.QuestionUnknown(id)
 }
 
 func (n *Node) nativeQuestionReadUnknown(ctx context.Context, id string) bool {
@@ -78,7 +76,7 @@ func (n *Node) nativeQuestionFacts(ctx context.Context) []proto.CodexQuestionFac
 		}
 		t.mu.Lock()
 		for _, f := range t.asks.Facts() {
-			if f.CreatedAt.IsZero() || time.Since(f.CreatedAt) > codexAskMaxAge {
+			if f.CreatedAt.IsZero() || time.Since(f.CreatedAt) > codexask.AskMaxAge {
 				continue
 			}
 			f.SessionID = proto.CodexSessionID(id)

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
@@ -79,7 +81,7 @@ func TestTodoAfterReadySinglePrereqTodoCompleteRoutesToMainNotBackground(t *test
 	failSupervisionIf(t, len(sendsToConversation(f, "bg1")) != 0, "background supervisor got %d wakes, want 0", len(sendsToConversation(f, "bg1")))
 	// Safety: dependent to-do must remain open with no auto-started Agent.
 	afterDep := todoNow(s, dep.ID)
-	if afterDep.DoneAt != nil || todoHasActiveAgent(afterDep) {
+	if afterDep.DoneAt != nil || todobook.TodoHasActiveAgent(afterDep) {
 		t.Fatalf("dependent to-do was silently closed or started: %+v", afterDep)
 	}
 	if len(f.starts) != 0 {
@@ -100,8 +102,8 @@ func TestTodoAfterReadyMultiPrereqPartialAndTaskReviewAccepted(t *testing.T) {
 
 	s.superviseTodo(ctx, dep.ID, "conv1", nil, 0)
 	_, err := reviewErr(s, dep.ID, map[string]any{
-		"verdict": "parked", "waiting_on": parkExternalEvent, "reason": "Wait for both upstream tasks",
-		"evidence": map[string]any{"kind": parkExternalEvent, "next_actor": "external", "target": p1.ID, "url": "https://persona.example/todos/" + p1.ID, "wake": "All prerequisites settle"},
+		"verdict": "parked", "waiting_on": todobook.ParkExternalEvent, "reason": "Wait for both upstream tasks",
+		"evidence": map[string]any{"kind": todobook.ParkExternalEvent, "next_actor": "external", "target": p1.ID, "url": "https://persona.example/todos/" + p1.ID, "wake": "All prerequisites settle"},
 	})
 	failSupervisionIf(t, err != nil, "park: %v", err)
 	s.superviseTodo(ctx, p1.ID, "conv1", nil, 0)
@@ -119,7 +121,7 @@ func TestTodoAfterReadyMultiPrereqPartialAndTaskReviewAccepted(t *testing.T) {
 	requireNoTodoReadyQueued(t, s, "premature wake after partial satisfaction / cancellation")
 	failSupervisionIf(t, len(sendsToConversation(f, "conv1")) != 0, "premature wake after partial satisfaction / cancellation: %v", sendsToConversation(f, "conv1"))
 
-	failSupervisionIf(t, !todoNow(s, dep.ID).parkedAfter(), "early park release")
+	failSupervisionIf(t, !todoNow(s, dep.ID).ParkedAfter(), "early park release")
 	// The second completion unblocks dep and raises a separate decision for depCancelled.
 	if closed, err := s.reviewDoneTodo(ctx, p2.ID, "accepted", true); err != nil || !closed {
 		t.Fatalf("accept p2: closed=%v err=%v", closed, err)
@@ -137,7 +139,7 @@ func TestTodoAfterReadyMultiPrereqPartialAndTaskReviewAccepted(t *testing.T) {
 	if !strings.Contains(msg, p3.ID+"，已取消") || !strings.Contains(msg, "调整依赖") {
 		t.Fatalf("cancelled prerequisite did not explain the decision:\n%s", msg)
 	}
-	waitFor(t, "dependency park released", func() bool { return todoNow(s, dep.ID).Supervision.parking() == nil })
+	waitFor(t, "dependency park released", func() bool { return todoNow(s, dep.ID).Supervision.Parking() == nil })
 	got := prompts.RenderSnapshot(prompts.Snapshot{Tasks: s.snapshotTasksIncludingRecent(ctx, "", false)})
 	for _, want := range []string{"子项 2/5 已完成", "前置已就绪，待执行或收口", "前置阻塞，待处置（1 项已取消）"} {
 		if !strings.Contains(got, want) {
@@ -316,7 +318,7 @@ func TestTodoAfterReadySkipsAlreadyStartedDependent(t *testing.T) {
 	if err := s.linkTodoAgent(ctx, dep2.ID, "box", "agent_dep2", "Started meanwhile", "/code/app", "claude"); err != nil {
 		t.Fatalf("linkTodoAgent dep2: %v", err)
 	}
-	if _, ok := s.digestEntry(ctx, superviseSignal{Todo: dep2.ID, Kind: sigTodoReady, Key: todoReadyKey(dep2), To: "conv1"}, "https://persona.example"); ok {
+	if _, ok := s.digestEntry(ctx, supervisequeue.Signal{Todo: dep2.ID, Kind: supervisequeue.SigTodoReady, Key: todoReadyKey(dep2), To: "conv1"}, "https://persona.example"); ok {
 		t.Fatal("digestEntry did not drop stale todo_ready after dependent gained an active Agent")
 	}
 }
@@ -329,18 +331,18 @@ func TestTodoAfterReadyLinkedWait(t *testing.T) {
 	err := s.linkTodoAgent(ctx, dep.ID, "box", "worker", "Resume", "/code/app", "claude")
 	failSupervisionIf(t, err != nil, "link: %v", err)
 	w := &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitDependency, Target: assistantwire.TaskWaitTarget{Ref: pre.ID}, Reason: "Await source"}
-	err = s.recordTaskRuntimeReport(ctx, todoNow(s, dep.ID), "box", "worker", upReportProgress, assistantwire.TaskPhaseWaiting, w, "", nil, time.Now())
+	err = s.recordTaskRuntimeReport(ctx, todoNow(s, dep.ID), "box", "worker", supervisequeue.UpReportProgress, assistantwire.TaskPhaseWaiting, w, "", nil, time.Now())
 	failSupervisionIf(t, err != nil, "wait: %v", err)
 	closed, err := s.reviewDoneTodo(ctx, pre.ID, "accepted", true)
 	failSupervisionIf(t, !closed || err != nil, "accept: %v", err)
 	waitFor(t, "resume linked wait", func() bool { return len(sendsToConversation(f, "conv1")) == 1 && todoNow(s, dep.ID).WaitState == nil })
 	msg := sendsToConversation(f, "conv1")[0]
 	failSupervisionIf(t, !strings.Contains(msg, "agent_send 让原 Agent 继续，不要重新派发") || strings.Contains(msg, "未自动启动"), "wrong resume instructions: %s", msg)
-	err = s.recordTaskRuntimeReport(ctx, todoNow(s, dep.ID), "box", "worker", upReportProgress, assistantwire.TaskPhaseWaiting, w, "", nil, time.Now())
+	err = s.recordTaskRuntimeReport(ctx, todoNow(s, dep.ID), "box", "worker", supervisequeue.UpReportProgress, assistantwire.TaskPhaseWaiting, w, "", nil, time.Now())
 	failSupervisionIf(t, err != nil, "new wait: %v", err)
 	s.evaluateTodoAfterDependents(ctx, pre.ID)
 	requireNoTodoReadyQueued(t, s, "duplicate completion")
-	failSupervisionIf(t, !todoNow(s, dep.ID).waitingAfter(), "replay cleared newer wait")
+	failSupervisionIf(t, !todoNow(s, dep.ID).WaitingAfter(), "replay cleared newer wait")
 }
 
 func TestTodoAfterReadyRoutesToOwningLeader(t *testing.T) {
@@ -375,6 +377,22 @@ func TestTodoAfterReadyRoutesToOwningLeader(t *testing.T) {
 	}
 }
 
+// Reload the latest task snapshots over the same store, without any in-memory wake state.
+func restartTodoReadyService(t *testing.T, previous *Service, rootID, preID, depID string) (*Service, *fakeHub) {
+	t.Helper()
+	s, f := newTodoReadyService(t, previous.store())
+	root, pre, dep := todoNow(previous, rootID), todoNow(previous, preID), todoNow(previous, depID)
+	if dep.ReopenedAt != nil {
+		trunc := dep.ReopenedAt.UTC().Truncate(time.Microsecond)
+		dep.ReopenedAt = &trunc
+	}
+	s.todos.mu.Lock()
+	s.todos.loaded = true
+	s.todos.todos = map[string]*Todo{root.ID: &root, pre.ID: &pre, dep.ID: &dep}
+	s.todos.mu.Unlock()
+	return s, f
+}
+
 func TestTodoAfterReadyRestartAndResweepIdempotency(t *testing.T) {
 	st := &memStore{}
 	s1, f1 := newTodoReadyService(t, st)
@@ -402,18 +420,7 @@ func TestTodoAfterReadyRestartAndResweepIdempotency(t *testing.T) {
 		t.Fatalf("repeated sweeps emitted %d wakes, want 1", got)
 	}
 
-	// Simulate Hub restart: brand-new Service sharing the same persistent store and reloaded todos.
-	s2, f2 := newTodoReadyService(t, st)
-	rootCopy, preCopy, depCopy := todoNow(s1, root.ID), todoNow(s1, pre.ID), todoNow(s1, dep.ID)
-	s2.todos.mu.Lock()
-	s2.todos.loaded = true
-	s2.todos.todos = map[string]*Todo{
-		root.ID: &rootCopy,
-		pre.ID:  &preCopy,
-		dep.ID:  &depCopy,
-	}
-	s2.todos.mu.Unlock()
-
+	s2, f2 := restartTodoReadyService(t, s1, root.ID, pre.ID, dep.ID)
 	s2.sweepTodoAfterReady(ctx)
 	s2.superviseWatch(ctx, time.Now())
 	requireNoTodoReadyQueued(t, s2, "restarted service re-emitted")
@@ -481,8 +488,8 @@ func TestTodoAfterReadyFailedStartAndRequireAcceptedGateAndUpdatedAfterSet(t *te
 
 		// Record accepted review and close via reviewDoneTodo.
 		if _, _, err := s.updateSupervision(ctx, pre.ID, func(v *Supervision) bool {
-			v.State = reviewAccepted
-			v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: reviewAccepted})
+			v.State = todobook.ReviewAccepted
+			v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewAccepted})
 			return true
 		}); err != nil {
 			t.Fatal(err)
@@ -564,7 +571,7 @@ func TestTodoAfterReadyFallbackWithoutSupervisionPolicyGoesToMainNotBackground(t
 	}
 
 	cfg := s.settings(ctx)
-	sig := superviseSignal{Todo: dep.ID, Kind: sigTodoReady, Key: todoReadyKey(dep), To: "lead_no_policy"}
+	sig := supervisequeue.Signal{Todo: dep.ID, Kind: supervisequeue.SigTodoReady, Key: todoReadyKey(dep), To: "lead_no_policy"}
 	if got := s.digestTarget(ctx, cfg, sig); got != "conv1" {
 		t.Fatalf("digestTarget(todo_ready without supervision_policy) = %q, want conv1 (not bg1)", got)
 	}
@@ -709,7 +716,7 @@ func TestTodoAfterReadyRepoStoreUnavailableFailsClosedAndRetriesAfterRecovery(t 
 			s.supervise.timer.Stop()
 			s.supervise.timer, s.supervise.timerAt = nil, time.Time{}
 		}
-		sigID := dep.ID + "|" + sigTodoReady
+		sigID := dep.ID + "|" + supervisequeue.SigTodoReady
 		g, ok := s.supervise.pending[sigID]
 		if !ok {
 			s.supervise.mu.Unlock()
@@ -767,7 +774,7 @@ func TestTodoAfterReadyRepoStoreUnavailableFailsClosedAndRetriesAfterRecovery(t 
 			s.supervise.timer.Stop()
 			s.supervise.timer, s.supervise.timerAt = nil, time.Time{}
 		}
-		sigID := dep.ID + "|" + sigTodoReady
+		sigID := dep.ID + "|" + supervisequeue.SigTodoReady
 		g := s.supervise.pending[sigID]
 		g.At = time.Now().Add(-10 * time.Second)
 		s.supervise.pending[sigID] = g
@@ -808,7 +815,7 @@ func TestTodoAfterReadyReopenDependentClearsWakeStateAndAllowsNextWake(t *testin
 
 		waitForTodoReadyReceipt(t, s, dep)
 		initialKey := todoReadyKey(dep)
-		initialDelivery := wakeDeliveryKey(superviseSignal{Todo: dep.ID, Kind: sigTodoReady, Key: initialKey})
+		initialDelivery := wakeDeliveryKey(supervisequeue.Signal{Todo: dep.ID, Kind: supervisequeue.SigTodoReady, Key: initialKey})
 
 		// Close and reopen dep (and reopen pre) without running any prune sweep in between.
 		if _, err := s.editTodo(ctx, dep.ID, db.TodoEdit{Done: &done}); err != nil {
@@ -830,7 +837,7 @@ func TestTodoAfterReadyReopenDependentClearsWakeStateAndAllowsNextWake(t *testin
 
 		// Reopening starts a new round while preserving the old receipt.
 		requireTodoDeliveryState(t, s, initialDelivery, todoruntime.Acked())
-		sigID := dep.ID + "|" + sigTodoReady
+		sigID := dep.ID + "|" + supervisequeue.SigTodoReady
 		s.supervise.mu.Lock()
 		_, stillPending := s.supervise.pending[sigID]
 		_, stillSent := s.supervise.sent[sigID]
@@ -864,21 +871,7 @@ func TestTodoAfterReadyReopenDependentClearsWakeStateAndAllowsNextWake(t *testin
 			t.Fatalf("re-sweep duplicated reopened wake: got %d, want 2", got)
 		}
 
-		s2, f2 := newTodoReadyService(t, st)
-		rootCopy, preCopy, depCopy := todoNow(s, root.ID), todoNow(s, pre.ID), todoNow(s, dep.ID)
-		if depCopy.ReopenedAt != nil {
-			trunc := depCopy.ReopenedAt.UTC().Truncate(time.Microsecond)
-			depCopy.ReopenedAt = &trunc
-		}
-		s2.todos.mu.Lock()
-		s2.todos.loaded = true
-		s2.todos.todos = map[string]*Todo{
-			root.ID: &rootCopy,
-			pre.ID:  &preCopy,
-			dep.ID:  &depCopy,
-		}
-		s2.todos.mu.Unlock()
-
+		s2, f2 := restartTodoReadyService(t, s, root.ID, pre.ID, dep.ID)
 		s2.sweepTodoAfterReady(ctx)
 		requireNoTodoReadyQueued(t, s2, "restarted service re-emitted")
 		if got := len(sendsToConversation(f2, "conv1")); got != 0 {
@@ -952,7 +945,7 @@ func waitForTodoReadyReceipt(t *testing.T, s *Service, dep Todo) {
 	if err != nil || key == "" {
 		t.Fatalf("expected a readiness round for %s, err=%v", dep.ID, err)
 	}
-	delivery := wakeDeliveryKey(superviseSignal{Todo: dep.ID, Kind: sigTodoReady, Key: key})
+	delivery := wakeDeliveryKey(supervisequeue.Signal{Todo: dep.ID, Kind: supervisequeue.SigTodoReady, Key: key})
 	waitFor(t, "acknowledged readiness wake "+key, func() bool {
 		return todoDeliveryState(t, s, delivery) == todoruntime.Acked()
 	})
@@ -968,7 +961,7 @@ func requireNoTodoReadyQueued(t *testing.T, s *Service, why string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, g := range b.pending {
-		if g.Kind == sigTodoReady {
+		if g.Kind == supervisequeue.SigTodoReady {
 			t.Fatalf("%s: a todo_ready wake for %s is queued", why, g.Todo)
 		}
 	}
@@ -983,8 +976,8 @@ func setTodoUserCheckForTest(t *testing.T, s *Service, id string, at time.Time) 
 	if cur == nil {
 		t.Fatalf("todo %s missing", id)
 	}
-	cur.Supervision = &Supervision{State: reviewUserCheck, UpdatedAt: at,
-		Reviews: []TaskReview{{At: at, Verdict: reviewAccepted, UserCheck: true}}}
+	cur.Supervision = &Supervision{State: todobook.ReviewUserCheck, UpdatedAt: at,
+		Reviews: []TaskReview{{At: at, Verdict: todobook.ReviewAccepted, UserCheck: true}}}
 	s.todos.todos[id] = cur
 }
 
@@ -992,19 +985,41 @@ func TestTodoDeliveredUserCheckAdvisory(t *testing.T) {
 	ctx := context.Background()
 	roundAt := time.Date(2026, 12, 12, 3, 0, 0, 0, time.UTC)
 
-	t.Run("ordinary after edge emits one supervisor advisory and never starts", func(t *testing.T) {
-		st := &memStore{}
+	setup := func(t *testing.T, st Store, gated bool) (*Service, *fakeHub, Todo, Todo, Todo) {
+		t.Helper()
 		s, f := newTodoReadyService(t, st)
 		root := createRequestAndPiece(t, s, "conv1", "Release train", "", "", nil)
+		if gated {
+			s.todos.mu.Lock()
+			s.todos.todos[root.ID].RequireAcceptedAfter = true
+			s.todos.mu.Unlock()
+		}
 		pre := createRequestAndPiece(t, s, "conv1", "Stats delivered", "", root.ID, nil)
 		dep := createRequestAndPiece(t, s, "conv1", "Follow-up investigation", "Read the stats", root.ID, []string{pre.ID})
 		setTodoUserCheckForTest(t, s, pre.ID, roundAt)
+		return s, f, root, pre, dep
+	}
 
+	deliveredKey := func(pre Todo) string {
+		return "delivered:after:" + pre.ID + "@uc:" + pre.ID + "@2026-12-12T03:00:00Z"
+	}
+	requireIdle := func(t *testing.T, s *Service, f *fakeHub, dep Todo) {
+		t.Helper()
+		if starts := f.started(); len(starts) != 0 {
+			t.Fatalf("delivered advisory auto-started agents: %d", len(starts))
+		}
+		if after := todoNow(s, dep.ID); after.DoneAt != nil || todobook.TodoHasActiveAgent(after) {
+			t.Fatalf("dependent was closed or started: %+v", after)
+		}
+	}
+
+	t.Run("ordinary after edge emits one supervisor advisory and never starts", func(t *testing.T) {
+		s, f, _, pre, dep := setup(t, &memStore{}, false)
 		prereqs, key, err := s.checkTodoDeliveredRound(ctx, todoNow(s, dep.ID))
 		if err != nil || key == "" || len(prereqs) != 1 || prereqs[0].Reason != "user_check" {
 			t.Fatalf("delivered round = %+v %q err=%v", prereqs, key, err)
 		}
-		if want := "delivered:after:" + pre.ID + "@uc:" + pre.ID + "@2026-12-12T03:00:00Z"; key != want {
+		if want := deliveredKey(pre); key != want {
 			t.Fatalf("delivered key = %q, want %q", key, want)
 		}
 
@@ -1016,12 +1031,7 @@ func TestTodoDeliveredUserCheckAdvisory(t *testing.T) {
 				t.Errorf("delivered wake missing %q:\n%s", want, msg)
 			}
 		}
-		if len(f.starts) != 0 {
-			t.Fatalf("delivered advisory auto-started agents: %d", len(f.starts))
-		}
-		if after := todoNow(s, dep.ID); after.DoneAt != nil || todoHasActiveAgent(after) {
-			t.Fatalf("dependent was closed or started: %+v", after)
-		}
+		requireIdle(t, s, f, dep)
 
 		// Repeated evaluation and a sweep must not duplicate the advisory.
 		s.evaluateTodoDeliveredDependents(ctx, pre.ID)
@@ -1033,18 +1043,7 @@ func TestTodoDeliveredUserCheckAdvisory(t *testing.T) {
 	})
 
 	t.Run("request-gated part_of edge stays blocked", func(t *testing.T) {
-		st := &memStore{}
-		s, f := newTodoReadyService(t, st)
-		root := createRequestAndPiece(t, s, "conv1", "Gated request", "", "", nil)
-		s.todos.mu.Lock()
-		rootRow := s.todos.todos[root.ID]
-		rootRow.RequireAcceptedAfter = true
-		s.todos.todos[root.ID] = rootRow
-		s.todos.mu.Unlock()
-		pre := createRequestAndPiece(t, s, "conv1", "Gated prereq", "", root.ID, nil)
-		dep := createRequestAndPiece(t, s, "conv1", "Gated dependent", "", root.ID, []string{pre.ID})
-		setTodoUserCheckForTest(t, s, pre.ID, roundAt)
-
+		s, f, _, pre, dep := setup(t, &memStore{}, true)
 		if _, key, err := s.checkTodoDeliveredRound(ctx, todoNow(s, dep.ID)); err != nil || key != "" {
 			t.Fatalf("gated edge must not get a delivered advisory: key=%q err=%v", key, err)
 		}
@@ -1056,12 +1055,7 @@ func TestTodoDeliveredUserCheckAdvisory(t *testing.T) {
 	})
 
 	t.Run("new user_check round rotates the key after rework", func(t *testing.T) {
-		st := &memStore{}
-		s, _ := newTodoReadyService(t, st)
-		root := createRequestAndPiece(t, s, "conv1", "Root", "", "", nil)
-		pre := createRequestAndPiece(t, s, "conv1", "Prereq", "", root.ID, nil)
-		dep := createRequestAndPiece(t, s, "conv1", "Dependent", "", root.ID, []string{pre.ID})
-		setTodoUserCheckForTest(t, s, pre.ID, roundAt)
+		s, _, _, pre, dep := setup(t, &memStore{}, false)
 		_, first, err := s.checkTodoDeliveredRound(ctx, todoNow(s, dep.ID))
 		if err != nil || first == "" {
 			t.Fatalf("first round err=%v key=%q", err, first)
@@ -1074,45 +1068,48 @@ func TestTodoDeliveredUserCheckAdvisory(t *testing.T) {
 		}
 	})
 
-	t.Run("persistent blocker store stays strict while the advisory fires", func(t *testing.T) {
+	t.Run("persistent blocker store stays strict while the advisory fires across restarts", func(t *testing.T) {
 		st := newMemBlockerStore()
-		s, f := newTodoReadyService(t, st)
-		root := createRequestAndPiece(t, s, "conv1", "Root", "", "", nil)
-		pre := createRequestAndPiece(t, s, "conv1", "Prereq", "", root.ID, nil)
-		dep := createRequestAndPiece(t, s, "conv1", "Dependent", "", root.ID, []string{pre.ID})
-		setTodoUserCheckForTest(t, s, pre.ID, roundAt)
-		if _, err := st.UpsertTodoBlocker(ctx, db.TodoBlockerRow{
-			ID: "blk_test_delivered", TodoID: dep.ID, Kind: topology.TodoDone, TargetRef: pre.ID,
-			State: db.TodoBlockerStateActive, LegacyAfter: true, CreatedAt: time.Now().UTC(),
-		}); err != nil {
-			t.Fatal(err)
+		s, _, root, pre, dep := setup(t, st, false)
+		key := deliveredKey(pre)
+		delivery := wakeDeliveryKey(supervisequeue.Signal{Todo: dep.ID, Kind: supervisequeue.SigTodoReady, Key: key})
+		box, _ := s.todoOutbox()
+		if _, found, err := box.Lookup(ctx, delivery); err != nil || found {
+			t.Fatalf("expected no advisory before restart: found=%t err=%v", found, err)
 		}
 
-		// The strict readiness predicate still sees the active blocker: user_check is not final closure.
-		strict, err := s.readTodoReadiness(ctx, todoNow(s, dep.ID), PlanTask{}, true)
-		if err != nil || strict.ready() {
-			t.Fatalf("strict readiness must stay false under user_check: %+v err=%v", strict, err)
-		}
-
-		// Reconciliation must not resolve the blocker from a user_check observation.
-		if _, err := s.ReconcileTodoBlockers(ctx, pre.ID); err != nil {
-			t.Fatal(err)
-		}
-		rows, err := st.ListTodoBlockersByTodo(ctx, dep.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, row := range rows {
-			if row.Kind == topology.TodoDone && row.State != db.TodoBlockerStateActive {
-				t.Fatalf("user_check must not satisfy the persisted blocker: %+v", row)
+		// Restart before the first sweep, then again after the recovered advisory is acknowledged.
+		for _, want := range []int{1, 0} {
+			var f *fakeHub
+			s, f = restartTodoReadyService(t, s, root.ID, pre.ID, dep.ID)
+			if strict, err := s.readTodoReadiness(ctx, todoNow(s, dep.ID), PlanTask{}, true); err != nil || strict.ready() {
+				t.Fatalf("strict readiness must stay false under user_check: %+v err=%v", strict, err)
 			}
-		}
-
-		// The separate advisory still reaches the supervisor exactly once.
-		s.sweepTodoAfterReady(ctx)
-		waitFor(t, "blocker-store delivered advisory", func() bool { return len(sendsToConversation(f, "conv1")) == 1 })
-		if len(f.starts) != 0 {
-			t.Fatalf("advisory under blocker store auto-started agents: %d", len(f.starts))
+			if _, err := s.ReconcileTodoBlockers(ctx, pre.ID); err != nil {
+				t.Fatal(err)
+			}
+			s.sweepTodoAfterReady(ctx)
+			if want == 1 {
+				waitFor(t, "recovered advisory receipt", func() bool {
+					return todoDeliveryState(t, s, delivery) == todoruntime.Acked()
+				})
+			} else {
+				requireTodoDeliveryState(t, s, delivery, todoruntime.Acked())
+			}
+			s.sweepTodoAfterReady(ctx)
+			requireNoTodoReadyQueued(t, s, "duplicate delivered advisory")
+			if got := sendsToConversation(f, "conv1"); len(got) != want || (want == 1 && !strings.Contains(got[0], dep.ID)) {
+				t.Fatalf("want %d advisories for %s, got %q", want, dep.ID, got)
+			}
+			if _, got, err := s.checkTodoDeliveredRound(ctx, todoNow(s, dep.ID)); err != nil || got != key {
+				t.Fatalf("reloaded advisory round = %q, want %q, err=%v", got, key, err)
+			}
+			requireIdle(t, s, f, dep)
+			rows, err := st.ListTodoBlockersByTodo(ctx, dep.ID)
+			if err != nil || len(rows) != 1 || rows[0].Kind != topology.TodoDone || rows[0].TargetRef != pre.ID ||
+				!rows[0].LegacyAfter || rows[0].State != db.TodoBlockerStateActive {
+				t.Fatalf("expected an active todo_done blocker: %+v err=%v", rows, err)
+			}
 		}
 	})
 }
@@ -1175,7 +1172,7 @@ func TestTodoAfterReadyCanonicalAttention(t *testing.T) {
 			s.evaluateTodoAfterDependents(ctx, pre.ID)
 			s.sweepTodoAfterReady(ctx)
 			requireNoTodoReadyQueued(t, s, "duplicate canonical wake")
-			got := wakeupDigests(f, "conv1", dep.ID, sigTodoReady)
+			got := wakeupDigests(f, "conv1", dep.ID, supervisequeue.SigTodoReady)
 			if len(got) != 1 || !strings.Contains(got[0], pre.ID+"，"+want) || !strings.Contains(got[0], "调整依赖") {
 				t.Fatalf("expected one decision wake for %s, got %q", want, got)
 			}

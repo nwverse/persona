@@ -411,11 +411,32 @@
 @theme { --breakpoint-xs: 340px; }
 /* The composer's tools and chips, one height for all (docs/design/DESIGN_SYSTEM.md "Web bottom row"). */
 @theme { --spacing-composer-tool: 30px; }
-/* The task cards' type scale by role (docs/design/task-cards.md §4.1): the card and row title, the meta line, the chip / label, and secondary meta. The sizes the cards already used, now named; iOS Theme.Font bodyStrong / caption / label. */
-@theme { --text-card-title: 14.5px; --text-card-title--letter-spacing: -.01em; --text-meta: 13px; --text-tree-row: 12.5px; --text-label: 12px; --text-submeta: 11.5px; }
+/* The task cards' type scale by role (docs/design/task-cards.md §4.1): integer steps on the 11 / 12 / 13 / 14 / 15 px
+   ladder (14 px is body copy: text-body, the same size as text-sm, so new code names the role), with paired integer line heights (unitless ratios so --text-scale scales
+   leading proportionally) and size-tuned tracking. */
+@theme {
+  --text-card-title: 15px;
+  --text-card-title--line-height: calc(22 / 15);
+  --text-card-title--letter-spacing: -.01em;
+  --text-body: 14px;
+  --text-body--line-height: calc(20 / 14);
+  --text-body--letter-spacing: -.006em;
+  --text-meta: 13px;
+  --text-meta--line-height: calc(20 / 13);
+  --text-meta--letter-spacing: -.005em;
+  --text-tree-row: 13px;
+  --text-tree-row--line-height: calc(18 / 13);
+  --text-tree-row--letter-spacing: -.005em;
+  --text-label: 12px;
+  --text-label--line-height: calc(16 / 12);
+  --text-label--letter-spacing: 0em;
+  --text-submeta: 11px;
+  --text-submeta--line-height: calc(16 / 11);
+  --text-submeta--letter-spacing: .01em;
+}
 @layer components {
-  .font-mono, code, pre, kbd, samp, .state-tally > span { letter-spacing: normal; }
-  .uppercase:is(.text-submeta, .text-\[11px\], .text-\[10\.5px\]) { letter-spacing: .06em; }
+  .font-mono, code, pre, kbd, samp, .state-tally > span, .cm-scroller { --tw-tracking: normal; letter-spacing: normal; }
+  .uppercase:is(.text-submeta, .text-\[11px\], .text-\[10\.5px\]) { --tw-tracking: .06em; letter-spacing: .06em; }
 }
 @theme inline {
   --color-page: var(--page);
@@ -487,8 +508,8 @@
   --sidebar-fold-open-ease: ease-out;
   --sidebar-fold-close-ease: ease-in;
 
-  --font-sans: Inter, "Inter Fallback", "Inter Fallback DejaVu", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", "JetBrains Mono Fallback", "SF Mono", "DejaVu Sans Mono", "Liberation Mono", ui-monospace, Menlo, Consolas, monospace;
+  --font-sans: Inter, "Inter Fallback", "Inter Fallback DejaVu", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "JetBrains Mono Fallback", "SF Mono", "DejaVu Sans Mono", "Liberation Mono", ui-monospace, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", monospace;
 }
 
 :root { --font-literary: "LXGW WenKai", "Kaiti SC", "STKaiti", "Noto Serif CJK SC", "Source Han Serif SC", Georgia, serif; }
@@ -501,19 +522,26 @@
 .font-system { font-family: system-ui, sans-serif; }
 .font-mono { font-family: var(--font-mono); }
 
+html, body {
+  text-autospace: normal;
+}
+
 body, .font-sans {
   font-feature-settings: "cv02", "cv03", "cv04", "cv05", "cv11";
 }
-.font-mono, code, pre, kbd, samp, .state-tally > span {
+.font-mono, code, pre, kbd, samp, .state-tally > span, .cm-scroller {
   font-feature-settings: "liga" 0, "calt" 0;
+  text-autospace: no-autospace;
 }
 /* Strict CJK breaks belong to prose, not code tokens or keyboard hints. */
-code, pre, kbd, samp { line-break: auto; }
+code, pre, kbd, samp, .cm-scroller { line-break: auto; }
 
 body {
   background: var(--page);
   color: var(--ink);
   font-family: var(--font-sans);
+  font-size: var(--text-meta);
+  line-height: var(--text-meta--line-height);
   font-synthesis: style;
   line-break: strict;
   font-optical-sizing: auto;
@@ -523,7 +551,6 @@ body {
 }
 
 /* ── Keyframes & Interactive Surfaces ──────────────────── */
-@keyframes shimmer-text{0%{background-position:150%}to{background-position:-50%}}
 /* the band is four labels wide and moves two to the right; its copy, one label wide, moves two back */
 @keyframes chat-shimmer-band{0%{transform:translateX(-87.5%)}to{transform:translateX(-37.5%)}}
 @keyframes chat-shimmer-hold{0%{transform:translateX(350%)}to{transform:translateX(150%)}}
@@ -536,7 +563,6 @@ body {
    animationiteration event, and the page a style recalc, every cycle; at 100 turns that is once a minute or so, not every
    turn. --busy-cycles tells the reduced-motion rule below how many turns one cycle is. */
 @keyframes spin-long{to{transform:rotate(100turn)}}
-@keyframes orbit-dash-long{to{stroke-dashoffset:-10000}}
 @property --busy-cycles { syntax: "<number>"; inherits: false; initial-value: 1; }
 @keyframes indeterminate{0%{transform:translateX(-100%)}to{transform:translateX(300%)}}
 @keyframes pixel-on{0%,to{opacity:.15}18%,42%{opacity:1}62%{opacity:.15}}
@@ -560,9 +586,10 @@ body {
 /* ── Persona additions ──────────────────────────────────── */
 /* The Unread / Just finished dot is the documented state color (DESIGN_SYSTEM.md "Agent state colors", StatusPalette
    .unread.dot, #27865): light --green is a text green, too dark to tell from the idle dot at mark size. Dark keeps
-   --green, which already reads clearly against --ink-3. */
-[data-terminal-scheme="light"], :root { --status-working: var(--orange); --status-waiting: color-mix(in srgb, var(--status-working) 55%, var(--ink-3)); --status-arc: #bf600e; --status-unread: #218653; --status-idle: color-mix(in srgb, var(--ink-3) 78%, var(--canvas)); --neutral-bubble: #e8e8ed; --term-magenta: #8b31a3; --term-cyan: #0a6877; --term-bg: #1b1c1f; --term-fg: #e6e7e9; }
-[data-terminal-scheme="dark"], .dark { --status-arc: var(--status-working); --status-unread: var(--green); --status-idle: var(--ink-3); --neutral-bubble: #222226; --term-magenta: #d896ec; --term-cyan: #5ac3d1; --term-bg: #141517; --term-fg: #e6e7e9; }
+   --green, which already reads clearly against --ink-3. --status-waiting is a distinct amber-gold so the 12 px clock
+   stands cleanly apart from the grey idle dot in both schemes while staying quieter than the spinning working arc. */
+[data-terminal-scheme="light"], :root { --status-working: var(--orange); --status-waiting: #915400; --status-arc: #bf600e; --status-unread: #218653; --status-idle: color-mix(in srgb, var(--ink-3) 78%, var(--canvas)); --neutral-bubble: #e8e8ed; --term-magenta: #8b31a3; --term-cyan: #0a6877; --term-bg: #1b1c1f; --term-fg: #e6e7e9; }
+[data-terminal-scheme="dark"], .dark { --status-waiting: #dda152; --status-arc: var(--status-working); --status-unread: var(--green); --status-idle: var(--ink-3); --neutral-bubble: #222226; --term-magenta: #d896ec; --term-cyan: #5ac3d1; --term-bg: #141517; --term-fg: #e6e7e9; }
 
 /* Tones (#19395, src/ui/tone.ts): each scheme's neutral palette, chosen separately for light and dark. They apply to the
    page; terminals with their own scheme keep the base palettes above. --tone-canvas / --tone-page are what frosted glass
@@ -1117,6 +1144,9 @@ body {
 [data-conv-indent="dot"] .sidebar-direction-children { padding-inline-start: calc(var(--sidebar-disclosure) + --spacing(2)); }
 [data-conv-indent="dot"] .sidebar-conversation-children::before,
 [data-conv-indent="dot"] .sidebar-direction-children::before { inset-inline-start: calc(8px - var(--sidebar-disclosure) / 2); }
+/* When core/navigation.conversation-direction-todo-tree restores the pre-#45605 to-do tree, let TreeBranch own its own indent without a duplicate vertical guide. */
+.sidebar-direction-children:has(> [data-direction-todo-tree]) { padding-inline-start: 0; }
+.sidebar-direction-children:has(> [data-direction-todo-tree])::before { display: none; }
 /* The sidebar's top-level headings (#10637): Pages, Persona chats, Personal Agents and Agents each take a box this tall,
    whatever they carry beside their title, so they stand evenly apart, folded or not (iOS's SidebarHeadingBox, #10561).
    24px is the tallest control a heading carries, the Agents title row's fold-all button (`size-6`); a touch screen's 44
@@ -1140,8 +1170,9 @@ body {
 .dark { --project-other: #4bbfcc; }
 /* The user's own messages: iOS Agents' pale blue (apple/Shared/Design/Styles/Glass.swift, ColorSpec.blue, #2672);
    a message relayed from another conversation and a tool's inline detail keep the neutral gray. */
-@theme inline { --color-user-bubble: var(--user-bubble); --color-neutral-bubble: var(--neutral-bubble); --color-status-waiting: var(--status-waiting); }
+@theme inline { --color-user-bubble: var(--user-bubble); --color-neutral-bubble: var(--neutral-bubble); --color-status-waiting: var(--status-waiting); --color-status-working: var(--status-working); }
 @keyframes breathe{0%,to{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.82)}}
+@keyframes bg-pulse{0%,to{opacity:.95}50%{opacity:.42}}
 @keyframes slide-up{0%{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:none}}
 /* a Feishu message a Pin jumped to: lit, then gone */
 @keyframes pin-flash{0%,35%{opacity:.9}to{opacity:0}}
@@ -1188,12 +1219,11 @@ body {
     animation: chat-shimmer-hold 2.2s linear infinite;
   }
   .attachment-shimmer {
-    background-image: linear-gradient(105deg, transparent 22%, color-mix(in srgb, var(--surface) 68%, transparent) 50%, transparent 78%);
-    background-size: 220% 100%;
-    animation: shimmer-text 1.5s linear infinite;
+    background: linear-gradient(105deg, transparent 15%, color-mix(in srgb, var(--surface) 68%, transparent) 50%, transparent 85%);
+    animation: indeterminate 1.5s linear infinite;
   }
   .dark .attachment-shimmer {
-    background-image: linear-gradient(105deg, transparent 22%, color-mix(in srgb, var(--ink) 14%, transparent) 50%, transparent 78%);
+    background: linear-gradient(105deg, transparent 15%, color-mix(in srgb, var(--ink) 14%, transparent) 50%, transparent 85%);
   }
   .attachment-progress-fill {
     width: 34%;
@@ -1290,8 +1320,8 @@ button:disabled { cursor: default; }
   .card-interactive:active { transform: none; }
 }
 
-/* Assistant prose (react-markdown): reading first, no bubble. */
-.prose-j { min-width: 0; max-width: 100%; font-size: 14px; line-height: 1.7; letter-spacing: -.01em; color: var(--ink); overflow-wrap: anywhere; }
+/* Assistant prose (react-markdown): reading first, no bubble. Keep 400 Regular so non-variable CJK fallback fonts (such as PingFang SC) do not snap up to 500 Medium. */
+.prose-j { min-width: 0; max-width: 100%; font-size: 14px; font-weight: 400; line-height: 1.7; letter-spacing: -.01em; color: var(--ink); overflow-wrap: anywhere; }
 [data-work-detail] [data-answer] .prose-j { color: var(--ink-3); }
 [data-work-detail] [data-answer] .prose-j code { color: var(--ink-2); }
 [data-work-detail] [data-answer] .prose-j :is(a, pre) code { color: inherit; }
@@ -1308,11 +1338,9 @@ button:disabled { cursor: default; }
     line-height: 1.7 !important;
   }
 }
-[data-chat-scroll] [data-bubble-text]:not(:where([data-work-detail] *, .card-ui *, [data-export-sheet] *)):lang(zh) { line-height: 1.65; text-autospace: normal; }
+[data-chat-scroll] [data-bubble-text]:not(:where([data-work-detail] *, .card-ui *, [data-export-sheet] *)):lang(zh) { line-height: 1.65; }
 [data-chat-scroll] [data-answer]:not(:where([data-work-detail] *, .card-ui *, [data-export-sheet] *)) > .prose-j:not(.prose-compact):lang(zh) {
   letter-spacing: normal;
-  & :is(p, li, blockquote, th, td):not(:where(.card-ui *, [data-export-sheet] *)) { text-autospace: normal; }
-  & :is(code, pre, kbd, samp):not(:where(.card-ui *, [data-export-sheet] *)) { text-autospace: no-autospace; }
   & > p { margin-block: .8em; }
   & > :is(ul, ol) { margin-block: .7em; }
   & li:not(:where(.card-ui *, [data-export-sheet] *)) { margin-block: .3em; }
@@ -1488,9 +1516,9 @@ a.path-link { text-decoration-color: transparent; }
    draw Chinese in a serif (NSimSun on Windows; Linux falls back to Noto CJK on its own). The monospaced faces come first:
    a CJK face has proportional Latin letters. Its ink is a step quieter than --ink, a long way from --ink-2 (iOS
    Theme.Reply.codeInk; theme-contrast.test.ts keeps it readable). At .88em the mono face matches the optical size of body text. */
-.prose-j code { font-family: var(--font-inline-code, "JetBrains Mono", "JetBrains Mono Fallback", ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "PingFang SC", "Microsoft YaHei", monospace); font-size: .88em; color: color-mix(in srgb, var(--ink) 55%, var(--ink-2)); }
+.prose-j code { font-family: var(--font-inline-code, "JetBrains Mono", "JetBrains Mono Fallback", ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", monospace); font-size: .88em; color: color-mix(in srgb, var(--ink) 55%, var(--ink-2)); }
 .prose-j:where(.prose-compact, .card-ui *, [data-export-sheet] *, [data-work-detail] *) code { font-size: .94em; }
-.prose-j pre { margin: .7em 0; background: var(--inset); border-radius: 10px; box-shadow: var(--shadow-hairline); padding: 10px 12px; overflow-x: auto; font-size: 12.5px; line-height: 1.6; }
+.prose-j pre { margin: .7em 0; background: var(--inset); border-radius: 10px; box-shadow: var(--shadow-hairline); padding: 10px 12px; overflow-x: auto; font-size: var(--text-label); line-height: 1.6; }
 .prose-j pre code { font-family: var(--font-mono); font-size: inherit; }
 /* A code block with its title bar (#2984, CodeBar): the box is the wrap's, the pre sits in it. */
 .prose-j .code-block { margin: .7em 0; max-width: 100%; background: var(--inset); border-radius: 10px; box-shadow: var(--shadow-hairline); overflow: clip; }
@@ -1717,7 +1745,7 @@ a.path-link { text-decoration-color: transparent; }
   @media (pointer: coarse) { --tool-gap-max: 8px; }
   @container composer (width >= 420px) { --tool-words: 56px; }
   .touch-hit::before { inset-inline: min(0px, max(50% - 22px, 1px - var(--tool-gap))); }
-  &:not([data-dictating]):has(> :nth-child(10)) {
+  &:not([data-dictating]):has(> :nth-child(9)):where(:has(> :nth-child(10), > [data-ui-placement="core/composer.quota-ring"])) {
     --tools: 8;
     .touch-hit::before { inset-inline: calc(var(--tool-gap) / -2); }
     [data-ui-placement="core/composer.model"] { min-width: 0; }
@@ -1734,8 +1762,18 @@ a.path-link { text-decoration-color: transparent; }
       [data-ui-placement="core/composer.model"] > :last-child > * { height: 100%; align-items: center; }
       [data-ui-placement="core/composer.model"] [data-pill-engine] { order: -1; }
     }
+    @container composer (width < 297px) { [data-ui-placement="core/composer.model"] { padding-inline: 0; } }
   }
   &:not([data-dictating]):has(> :nth-child(14)) { --tools: 12; }
+  /* The quota ring gives way first (ComposerQuotaRing.tsx wraps its words away), and leaves a row that has no room for
+     one button more: Stop and Send stay in reach. */
+  @container composer (width < 297px) { &:has(> :nth-child(11)) > [data-ui-placement="core/composer.quota-ring"] { display: none; } }
+  @container composer (width < 328px) { &:has(> :nth-child(12)) > [data-ui-placement="core/composer.quota-ring"] { display: none; } }
+  @container composer (width < 359px) { &:has(> :nth-child(13)) > [data-ui-placement="core/composer.quota-ring"] { display: none; } }
+  @container composer (width < 390px) { &:has(> :nth-child(14)) > [data-ui-placement="core/composer.quota-ring"] { display: none; } }
+  @container composer (width < 421px) { &:has(> :nth-child(15)) > [data-ui-placement="core/composer.quota-ring"] { display: none; } }
+  /* Send's area for a finger then ends with the row. */
+  &:not([data-dictating]):has(> :nth-child(9)):has(> [data-ui-placement="core/composer.quota-ring"]) > :last-child::before { inset-inline-end: 0; }
 }
 /* The same for a ✕ in a tile's top-right corner (an attachment's remove): the area grows out of the corner instead, up
    through the 6 px gap above a row of tiles (no further) and right as far as touch-hit reaches, and only --hit-in-x /
@@ -1850,24 +1888,47 @@ select:not([multiple], [size], .appearance-none) {
 .status-mark[data-shape="wait"] { --mark-clock-size: var(--mark-clock); display: inline-flex; width: var(--mark-clock-size); height: var(--mark-clock-size); margin: calc((var(--mark-size) - var(--mark-clock-size)) / 2); color: var(--mark-color); border-radius: 0; }
 .status-mark[data-shape="wait"][data-size="sm"] { --mark-clock-size: var(--mark-clock-sm); }
 .status-mark[data-shape="wait"] > svg { width: 100%; height: 100%; }
+.status-mark[data-shape="bg"] { --mark-clock-size: var(--mark-clock); display: inline-flex; width: var(--mark-clock-size); height: var(--mark-clock-size); margin: calc((var(--mark-size) - var(--mark-clock-size)) / 2); color: var(--mark-color); border-radius: 0; animation: bg-pulse 2.4s ease-in-out infinite; }
+.status-mark[data-shape="bg"][data-size="sm"] { --mark-clock-size: var(--mark-clock-sm); }
+.status-mark[data-shape="bg"] > svg { width: 100%; height: 100%; }
 .status-mark[data-shape="arc"] { width: var(--mark-spin-size); height: var(--mark-spin-size); margin: calc((var(--mark-size) - var(--mark-spin-size)) / 2); color: var(--status-arc); border-radius: 0; will-change: transform; --busy-cycles: 100; animation: spin-long calc(var(--mark-spin-dur) * 100) linear infinite; }
-.status-mark.sidebar-persona-orbit[data-shape="arc"] {
-  --mark-color: var(--orange);
+.status-mark.sidebar-persona-orbit[data-shape="arc"],
+.status-mark.sidebar-persona-orbit[data-shape="bg"] {
   --mark-spin-size: var(--sidebar-persona-orbit);
   position: absolute;
   inset: calc((100% - var(--sidebar-persona-orbit)) / 2);
+  width: var(--mark-spin-size);
+  height: var(--mark-spin-size);
   margin: 0;
   pointer-events: none;
 }
+.status-mark.sidebar-persona-orbit[data-shape="arc"] { --mark-color: var(--orange); }
+.status-mark.sidebar-persona-orbit[data-shape="bg"] { color: var(--mark-color); border-radius: 9999px; }
 .status-mark.sidebar-persona-orbit[data-orbit-shape="tile"] {
   --mark-spin-size: var(--sidebar-tile-orbit, 24px);
   inset: calc((100% - var(--mark-spin-size)) / 2);
+  border-radius: calc(var(--mark-spin-size) / 4 + 1px);
+  padding: 1.5px;
+  overflow: hidden;
   will-change: auto;
   animation: none;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+}
+.status-mark.sidebar-persona-orbit[data-orbit-shape="tile"][data-shape="bg"] {
+  padding: 0;
+  overflow: visible;
+  mask: none;
+  box-shadow: inset 0 0 0 1.5px var(--mark-color);
+  animation: bg-pulse 2.4s ease-in-out infinite;
 }
 .sidebar-tile-orbit-track {
+  position: absolute;
+  inset: -50%;
+  background: conic-gradient(transparent 255deg, currentColor 260deg 355deg, transparent);
+  will-change: transform;
   --busy-cycles: 100;
-  animation: orbit-dash-long calc(var(--mark-spin-dur) * 100) linear infinite;
+  animation: spin-long calc(var(--mark-spin-dur) * 100) linear infinite;
 }
 /* Under reduced motion the arc carries .busy-motion (lib/busy-motion.ts): it turns at 2.4s instead of freezing. */
 /* A folded group's tally: the mark, then a monospace count (ui/StatusMark.tsx StateTally). */

@@ -230,7 +230,8 @@ struct InboxRow: View {
     }
 }
 
-/// The AI twin's reply under an inbox row: one tap sends it as it is, Edit opens it in the draft sheet.
+/// The AI twin's reply under an inbox row: folded to four lines, so Send and Edit both open `InboxDraftSheet`
+/// for the full text and sender choice; the list never sends the folded preview directly.
 struct InboxDraftCard: View {
     var draft: String
     /// Status moves made with it (document items), one line each.
@@ -270,8 +271,11 @@ struct DraftSurface: ViewModifier {
 
 /// An agent waiting on the user, among the inbox rows: which agent, what it asks, then what it waits for (red, as
 /// Needs You is everywhere) and on which machine. The label sits under the title so the title keeps the width.
+/// A bot's row names the bot and, below, which of its chats asks (#50237).
 struct InboxAgentRow: View {
     var interaction: Interaction
+    /// The asking session's own row; nil while no list has it.
+    var session: Session?
     var machine: Machine?
     var machineName: String
 
@@ -279,24 +283,27 @@ struct InboxAgentRow: View {
         let ix = interaction
         // What it asks, by card kind (the plan's title, the terminal dialog's question); older hubs that filled
         // neither keep the old summary / first-question fallback.
-        let asks = ix.askLine(includeToolName: false) ?? ix.summary ?? ix.questions?.first?.question
+        let words = ix.askLine(includeToolName: false) ?? ix.summary ?? ix.questions?.first?.question
+        // A question's Markdown marks are not its words. A command keeps every character: there `*` means something.
+        let asks = ix.kind == .question ? words.map(Fmt.plain) : words
+        let waits = ix.botPlace(session) ?? ix.title
         HStack(alignment: .top, spacing: Theme.Space.m) {
             // The rounded square of the Agents rows (SessionAvatar), with what kind of request it is.
             SessionAvatar(machine: machine, state: .needsYou, size: 40, symbol: ix.symbol, dot: false)
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 HStack(spacing: Theme.Space.sm) {
-                    Text(ix.sessionTitle?.isEmpty == false ? ix.sessionTitle! : (ix.cwd.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Agent"))
+                    Text(ix.botName ?? (ix.sessionTitle?.isEmpty == false ? ix.sessionTitle : nil) ?? (ix.cwd.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Agent"))
                         .font(Theme.Font.heading).lineLimit(1)
                     Spacer(minLength: 4)
                     Text(WhenText.text(of: ix.createdAt)).font(Theme.Font.caption).foregroundStyle(.secondary).fixedSize()
                 }
                 if let asks, !asks.isEmpty {
                     Text(asks).font(Theme.Font.secondary).foregroundStyle(.primary.opacity(0.9)).lineLimit(2) // see InboxRow
-                    (Text(ix.title).fontWeight(.semibold).foregroundStyle(StatusPalette.needsYou.text)
+                    (Text(waits).fontWeight(.semibold).foregroundStyle(StatusPalette.needsYou.text)
                         + Text(" · " + machineName).foregroundStyle(.secondary))
                         .font(Theme.Font.caption).lineLimit(1)
                 } else {
-                    Text(ix.title).font(Theme.Font.secondaryStrong).foregroundStyle(StatusPalette.needsYou.text).lineLimit(1)
+                    Text(waits).font(Theme.Font.secondaryStrong).foregroundStyle(StatusPalette.needsYou.text).lineLimit(1)
                     Text(machineName).font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }

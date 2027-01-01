@@ -17,6 +17,6 @@ func TestDefaultGoalRefusedOn(t *testing.T) {
 		!models.DefaultGoalRefusedOn(term, map[string]any{}, models.StartAgent{Agent: "codex", Source: "codex_app"}) ||
 		!models.DefaultGoalRefusedOn(paseo, map[string]any{}, models.StartAgent{Agent: "codex", Source: "zshrc"}) ||
 		!models.DefaultGoalRefusedOn(term, map[string]any{"host": proto.EngineCindy}, models.StartAgent{Agent: "codex"}) {
-		t.Fatal("defaultGoalRefusedOn mismatch")
+		t.Fatal("models.DefaultGoalRefusedOn mismatch")
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // Cache byte limits bound findCache's live heap across file texts, known entry snapshots and directory listings.
@@ -27,6 +28,7 @@ const (
 	findDirListingFixedBytes   = int64(160)
 	findDirEntryFixedBytes     = int64(64)
 	findWalkFixedBytes         = int64(512)
+	findReadBufBytes           = 512 << 10 // a larger file's read buffer is not kept for the next one
 )
 
 // findSettle: a file changed this recently is not kept. A write within the same mtime tick and of the same size
@@ -64,23 +66,24 @@ type findText struct {
 // length changes) always take the same path as uncached searches.
 func newFindText(st fileStat, raw string) *findText {
 	t := &findText{stat: st, raw: raw}
-	var mask uint32
-	for i := 0; i < len(raw); i++ {
-		ch := raw[i]
-		if ch >= 0x80 {
-			lower := fold(raw)
-			t.same = lower == raw
-			if !t.same && len(lower) == len(raw) {
-				t.asciiChanges = asciiFoldChanges(raw, lower)
-			}
-			return t
-		}
-		if ch >= 'A' && ch <= 'Z' {
-			mask |= 1 << (ch - 'A')
+	n, upper := asciiFoldPrefix(raw)
+	if n == len(raw) {
+		t.same = upper == 0
+		t.asciiChanges = upper
+		return t
+	}
+	// Only the rest is folded in full, from the last rune before it, which it may combine with.
+	_, last := utf8.DecodeLastRuneInString(raw[:n])
+	rest := raw[n-last:]
+	lower := foldUnicode(rest)
+	if lower == rest {
+		t.same = upper == 0
+		t.asciiChanges = upper
+	} else if len(lower) == len(rest) {
+		if changes := asciiFoldChanges(rest, lower); changes != 0 {
+			t.asciiChanges = upper | changes
 		}
 	}
-	t.same = mask == 0
-	t.asciiChanges = mask
 	return t
 }
 
@@ -193,13 +196,16 @@ type findCache struct {
 	dirBytes   int64 // under walkMu: estimated bytes held by dirs
 	walked     bool
 	walk       *dirWalk
-	walkBytes  int64        // under walkMu: retained pointer arrays in walk and scratch
+	ranked     *rankedWalk  // under walkMu: the last ranked walk's order, while its listings hold
+	walkBytes  int64        // under walkMu: retained pointer arrays in walk, ranked and scratch
 	scratch    [2][]*dirEnt // the files and days a walk gathers, reused by the next one
 	// staleChecked says whether this walkGen was scanned for listings from an older walk. Once none remain,
 	// same-generation eviction can take any key without another map-wide search for a stale one.
 	staleChecked    bool
 	staleCheckedGen uint64
 
+	// readBuf lends readText the buffer a file is read into before its text is copied out.
+	readBuf sync.Pool
 	// reads counts the files text read from disk (tests tell by it what a search did not have to read).
 	reads atomic.Int64
 	// dirReads counts os.ReadDir calls performed by probeDir (tests verify steady-state walks do not thrash).
@@ -268,13 +274,15 @@ func (c *findCache) expireDirs() {
 		return
 	}
 	c.dirTimer = nil
+	c.dropRankedLocked()
 	c.dropWalkLocked()
 	c.dirs, c.dirBytes = nil, 0
 	c.dirCharge.reserve(cacheDirs, 0)
 }
 
+// dropWalkLocked lets go of Find's walk and the scratch. A kept ranked order stays, with its share of walkBytes.
 func (c *findCache) dropWalkLocked() {
-	c.walk, c.walked, c.walkBytes = nil, false, 0
+	c.walk, c.walked, c.walkBytes = nil, false, c.ranked.held()
 	c.scratch = [2][]*dirEnt{}
 }
 
@@ -282,6 +290,9 @@ func (c *findCache) dropWalkLocked() {
 // them only if every referenced listing is still charged to the cache.
 func (c *findCache) trimToWalkBudgetLocked() {
 	limit := c.dirCharge.reserve(cacheDirs, min(c.dirsLimit(), c.dirBytes+c.walkBytes))
+	if c.dirBytes+c.walkBytes > limit {
+		c.dropRankedLocked()
+	}
 	if c.incomplete || c.dirBytes+c.walkBytes > limit {
 		c.dropWalkLocked()
 	}
@@ -295,7 +306,7 @@ func (c *findCache) accountWalkLocked() {
 	if c.walk == nil {
 		return
 	}
-	n := findWalkFixedBytes
+	n := findWalkFixedBytes + c.ranked.held()
 	adding := func(entries []*dirEnt) { n += int64(cap(entries)) * 8 }
 	if w := c.walk; w != nil {
 		adding(w.files)
@@ -362,10 +373,13 @@ type dirWalk struct {
 }
 
 type dirListing struct {
-	stat  fileStat
-	ents  []dirEnt
-	gen   uint64
-	bytes int64
+	failed  bool // an I/O failure is distinct from a valid uncached directory
+	stat    fileStat
+	ents    []dirEnt
+	gen     uint64
+	checked uint64 // the ranked walk that found stat unchanged before it went down the tree
+	bytes   int64
+	ranked  bool // the kept ranked order points into ents, so it goes when this listing does
 }
 
 // dirEnt is a directory's child with what the searches would otherwise work out for every file on every search.
@@ -415,17 +429,27 @@ func under(rel, sub string) bool {
 
 // listDir returns a directory's entries sorted by name, and whether they were read now rather than kept; rel is the
 // directory's path relative to the data dir ("" for itself). Called with walkMu held.
-func (c *findCache) listDir(dir, rel string) ([]dirEnt, bool) {
-	l := c.probeDir(dir, rel)
-	return l.ents, c.keepDir(dir, l)
+func (e *Engine) listDir(ctx context.Context, dir, rel string) ([]dirEnt, bool) {
+	l := e.probeDir(dir, rel)
+	if l.failed {
+		searchStatsFromContext(ctx).noteInterrupted()
+	}
+	return l.ents, e.find.keepDir(dir, l)
 }
 
 // probeDir reads the cache without mutating it so sibling directories
 // can be checked concurrently. The walk owner publishes after the batch.
-func (c *findCache) probeDir(dir, rel string) *dirListing {
+func (e *Engine) probeDir(dir, rel string) *dirListing {
+	c := &e.find
 	fi, err := os.Stat(dir)
 	if err != nil {
-		return &dirListing{}
+		// OpenReadOnly permits an initially absent archive. Once it appears,
+		// losing the root is an interruption just like losing a child directory.
+		empty := rel == "" && e.Store.missingAtOpen.Load() && os.IsNotExist(err)
+		return &dirListing{failed: !empty}
+	}
+	if rel == "" {
+		e.Store.missingAtOpen.Store(false)
 	}
 	st := fileStat{path: dir, mod: fi.ModTime().UnixNano(), size: fi.Size()}
 	if l := c.dirs[dir]; l != nil && l.stat == st {
@@ -446,7 +470,7 @@ func (c *findCache) probeDir(dir, rel string) *dirListing {
 		}
 		ents = append(ents, newDirEnt(rel, d.Name(), d.IsDir()))
 	}
-	l := &dirListing{ents: ents}
+	l := &dirListing{ents: ents, failed: err != nil}
 	l.bytes = dirListingBytes(dir, l)
 	if err == nil && !settling(st) {
 		l.stat = st
@@ -472,6 +496,9 @@ func (c *findCache) removeDirLocked(dir string) bool {
 	}
 	if l.gen == c.walkGen {
 		c.incomplete = true
+	}
+	if l.ranked {
+		c.dropRankedLocked()
 	}
 	c.dropWalkLocked()
 	c.dirBytes -= l.bytes
@@ -513,7 +540,7 @@ func (c *findCache) pruneDirsLocked(gen uint64) bool {
 		}
 	}
 	if pruned {
-		c.dirCharge.reserve(cacheDirs, c.dirBytes)
+		c.dirCharge.reserve(cacheDirs, c.dirBytes+c.walkBytes)
 	}
 	return pruned
 }
@@ -524,17 +551,23 @@ func (c *findCache) keepDir(dir string, l *dirListing) bool {
 		return false
 	}
 	c.removeDirLocked(dir)
+	if l.failed {
+		c.dropRankedLocked()
+	}
 	c.dropWalkLocked()
 	limit := c.dirsLimit()
-	if l.stat.path == "" || l.bytes > limit {
+	if l.failed || l.stat.path == "" || l.bytes > limit {
 		c.incomplete = true
-		c.dirCharge.reserve(cacheDirs, c.dirBytes)
+		c.dirCharge.reserve(cacheDirs, c.dirBytes+c.walkBytes)
 		return true
 	}
-	grant := c.dirCharge.reserve(cacheDirs, min(limit, c.dirBytes+l.bytes))
+	grant := c.dirCharge.reserve(cacheDirs, min(limit, c.dirBytes+c.walkBytes+l.bytes))
+	if c.dirBytes+c.walkBytes+l.bytes > grant { // a listing is worth more than an order made from the others
+		c.dropRankedLocked()
+	}
 	if l.bytes > grant {
 		c.incomplete = true
-		c.dirCharge.reserve(cacheDirs, c.dirBytes)
+		c.dirCharge.reserve(cacheDirs, c.dirBytes+c.walkBytes)
 		return true
 	}
 	for c.dirBytes+l.bytes > grant && c.evictDirLocked(dir) {
@@ -544,7 +577,7 @@ func (c *findCache) keepDir(dir string, l *dirListing) bool {
 	}
 	c.dirs[dir] = l
 	c.dirBytes += l.bytes
-	c.dirCharge.reserve(cacheDirs, c.dirBytes)
+	c.dirCharge.reserve(cacheDirs, c.dirBytes+c.walkBytes)
 	return true
 }
 
@@ -691,12 +724,23 @@ func (c *findCache) readText(p string, gen uint64, st fileStat, stats *searchRun
 	stats.noteDiskRead()
 	// The text is read through one handle between two stats of it, so it is kept only under the stat of the file
 	// it came from: a stat by path and a read by path could be two files.
-	raw, read, kept, err := readStable(p)
+	buf, _ := c.readBuf.Get().(*[]byte)
+	if buf == nil {
+		buf = new([]byte)
+	} else if int64(cap(*buf)) < st.size+bytes.MinRead {
+		*buf = nil // too small: a new one of the file's size, where growing this one would double it
+	}
+	raw, read, kept, err := readStableInto(p, *buf)
 	if err != nil {
 		return nil, st, false
 	}
 	st = read
-	s := string(searchableReplayText(p, raw))
+	s := string(searchableReplayText(p, raw)) // a copy: nothing kept points into raw, which the next read overwrites
+	if cap(raw) <= findReadBufBytes {
+		clear(raw) // a deleted file's text does not stay behind in an idle buffer
+		*buf = raw[:0]
+		c.readBuf.Put(buf)
+	}
 	t := newFindText(st, s)
 	t.gen = gen
 	if !kept || settling(st) {

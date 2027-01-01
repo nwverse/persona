@@ -42,9 +42,20 @@ mod binding {
         registry::dispatch(handle, action.as_ref())
     }
 
+    // Synchronous request/reply: call from a serial background executor, not the UI thread.
+    #[napi(catch_unwind)]
+    pub fn core_sync(handle: i64, command: Uint8ArraySlice<'_>) -> Result<Uint8Array> {
+        registry::sync(handle, command.as_ref()).map(Into::into)
+    }
+
     #[napi(catch_unwind)]
     pub fn core_drain(handle: i64, chat: String) -> Result<Uint8Array> {
         registry::drain(handle, &chat).map(Into::into)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_drain_launch(handle: i64, scope: String) -> Result<Uint8Array> {
+        registry::drain_launch(handle, &scope).map(Into::into)
     }
 
     #[napi(catch_unwind)]
@@ -81,6 +92,32 @@ mod binding {
     pub fn core_project_agent_views(input: String) -> Result<String> {
         let fleet: persona_core::state::LegacyFleet = from_json(&input)?;
         to_json(&serde_json::json!({"views": persona_core::state::legacy_views(&fleet)}))
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_needs_you(input: String) -> Result<String> {
+        let projection =
+            persona_core::needs_you::project(&from_json(&input)?).map_err(napi_ohos::Error::from_reason)?;
+        to_json(&projection)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_entries(input: String) -> Result<String> {
+        let projection = persona_core::entries::project(&from_json(&input)?).map_err(napi_ohos::Error::from_reason)?;
+        to_json(&projection)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_session_search(input: String) -> Result<String> {
+        let snapshot = serde_json::from_str(&input)
+            .map_err(|_| napi_ohos::Error::from_reason("session_search: invalid snapshot"))?;
+        let hits = persona_core::session_search::project(&snapshot).map_err(napi_ohos::Error::from_reason)?;
+        to_json(&hits)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_inbox(input: String) -> Result<String> {
+        persona_core::inbox::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }
 
     #[napi(catch_unwind)]

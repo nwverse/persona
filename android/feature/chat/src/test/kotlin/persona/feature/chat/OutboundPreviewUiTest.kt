@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -37,6 +38,7 @@ import persona.core.contracts.MessagePreview
 import persona.core.contracts.MessagePreviewReply
 import persona.core.designsystem.PersonaTheme
 import persona.core.domain.answer.AnswerAction
+import persona.core.domain.answer.AnswerBuilder
 import persona.core.domain.answer.AnswerDraft
 import persona.core.domain.answer.OutboundDraftHash
 import persona.core.domain.answer.outboundPreviewSummary
@@ -220,6 +222,7 @@ class OutboundPreviewUiTest {
         rule.onNodeWithTag("outbound-preview-sender").assertTextContains("Persona Bot", substring = true)
         rule.onNodeWithTag("outbound-preview-attachments").assertTextContains("report.pdf", substring = true)
         rule.onNodeWithTag("outbound-preview-reply").assertTextContains("Quoted original", substring = true)
+        // The complete editable draft is the body source, and the server-cut preview notice stays visible (U1-V5).
         rule.onNodeWithTag("outbound-preview-truncation-notice").assertIsDisplayed()
             .assertTextContains("800", substring = true)
         // The body appears once, in the preview block; the editor section keeps only its Edit text control.
@@ -280,6 +283,79 @@ class OutboundPreviewUiTest {
         rule.onNodeWithTag("outbound-preview-expand").assertIsDisplayed().performClick()
         rule.waitForIdle()
         rule.onNodeWithText("Allow").assertIsEnabled()
+    }
+
+    @Test
+    fun serverTruncatedPreviewBlocksAllowBeforeAndAfterExpandEvenWithAttachments() {
+        val shortPrefix = "Short cut prefix"
+        val longPrefix = (1..8).joinToString("\n") { "Truncated line $it" }
+        val cases = listOf(
+            MessagePreview(body = shortPrefix, truncated = true, truncationReason = "preview_cap", attachments = listOf("a.pdf")),
+            MessagePreview(body = longPrefix, truncated = true, truncationReason = "preview_cap"),
+            MessagePreview(body = shortPrefix, truncated = true, originalRunes = 8001),
+        )
+        for (preview in cases) {
+            val card = Interaction(
+                id = "ix-truncated-${preview.body?.length}", machineId = "m1", sessionId = "s1", kind = "permission",
+                toolName = "lark_send", outwardWrite = true, alwaysHonored = true, messagePreview = preview,
+            )
+            val state = OutboundPreviewExpandState()
+            assertFalse(phoneOutboundActionAllowed(card, AnswerAction.Allow, state))
+            assertFalse(phoneOutboundActionAllowed(card, AnswerAction.Always, state))
+            assertFalse(phoneOutboundActionAllowed(card, AnswerAction.OwnerReply, state))
+            assertTrue(phoneOutboundActionAllowed(card, AnswerAction.Deny, state))
+            // Expanding only reveals the received prefix; the missing tail never arrives.
+            state.expanded = true
+            assertFalse(phoneOutboundActionAllowed(card, AnswerAction.Allow, state))
+            assertFalse(phoneOutboundActionAllowed(card, AnswerAction.Always, state))
+        }
+    }
+
+    @Test
+    fun completeEditableDraftSupersedesTruncatedPreview() {
+        val card = Interaction(
+            id = "ix-editable-truncated", machineId = "m1", sessionId = "s1", kind = "permission",
+            toolName = "lark_send", outwardWrite = true,
+            editableText = "Complete edited draft",
+            messagePreview = MessagePreview(body = "cut prefix", truncated = true),
+        )
+        val state = OutboundPreviewExpandState()
+        assertTrue(phoneOutboundActionAllowed(card, AnswerAction.Allow, state))
+        assertTrue(phoneOutboundActionAllowed(card, AnswerAction.Always, state))
+    }
+
+    @Test
+    fun truncatedPreviewKeepsAllowDisabledAfterExpandingInTheForm() {
+        val body = (1..8).joinToString("\n") { "Truncated phone line $it" }
+        val card = Interaction(
+            id = "ix-truncated-ui", machineId = "m1", sessionId = "s1", kind = "permission",
+            toolName = "lark_send", outwardWrite = true,
+            messagePreview = MessagePreview(body = body, truncated = true, truncationReason = "preview_cap"),
+        )
+        rule.setContent {
+            PersonaTheme(darkTheme = false, reduceMotion = true) {
+                Column(Modifier.width(380.dp)) {
+                    InteractionForm(
+                        interaction = card,
+                        machine = null,
+                        draft = AnswerDraft(),
+                        update = {},
+                        busy = false,
+                        uncertain = false,
+                        full = true,
+                        onAnswer = { _, _, _ -> },
+                        onTerminal = null,
+                        onExpand = {},
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithTag("outbound-preview-truncation-notice").assertIsDisplayed()
+        rule.onNodeWithText("Allow").assertIsNotEnabled()
+        rule.onNodeWithTag("outbound-preview-expand").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Allow").assertIsNotEnabled()
     }
 
     @Test
@@ -490,4 +566,150 @@ class OutboundPreviewUiTest {
         assertEquals("expanded summary shows all lines", 6, expanded.lineCount)
         assertFalse(expanded.hasVisualOverflow)
     }
+
+    @Test
+    fun editableDraftIsBodySourceShowsTruncationNoticeAndKeepsAllowEnabled() {
+        val card = Interaction(
+            id = "ix-editable-truncated-ui", machineId = "m1", sessionId = "s1", kind = "permission",
+            toolName = "lark_send", outwardWrite = true,
+            editableText = "Server editable draft",
+            messagePreview = MessagePreview(
+                body = "cut prefix",
+                truncated = true,
+                truncationReason = "preview_cap",
+                originalRunes = 1000,
+            ),
+        )
+        rule.setContent {
+            PersonaTheme(darkTheme = false, reduceMotion = true) {
+                Column(Modifier.width(380.dp)) {
+                    InteractionForm(
+                        interaction = card,
+                        machine = null,
+                        draft = AnswerDraft(),
+                        update = {},
+                        busy = false,
+                        uncertain = false,
+                        full = true,
+                        onAnswer = { _, _, _ -> },
+                        onTerminal = null,
+                        onExpand = {},
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+        // A non-blank editable draft stays approvable, and the truncated preview notice is still shown.
+        rule.onNodeWithTag("outbound-preview-truncation-notice").assertIsDisplayed()
+            .assertTextContains("message too long for the preview", substring = true)
+        rule.onNodeWithText("Allow").assertIsEnabled()
+
+        // The non-blank edited draft remains approvable and binds approved_text_sha256.
+        val edited = "Revised complete draft"
+        val built = AnswerBuilder.build(card, AnswerAction.Allow, AnswerDraft(editedText = edited))
+        assertTrue(built.allowed)
+        assertEquals(edited, built.resolution?.editedText)
+        assertEquals(OutboundDraftHash.sha256Hex(edited), built.resolution?.approvedTextSha256)
+    }
+
+    @Test
+    fun blankEditableTextWithTruncatedPreviewStaysFailClosedAndShowsNotice() {
+        val body = (1..8).joinToString("\n") { "Blank editable line $it" }
+        val card = Interaction(
+            id = "ix-blank-editable-truncated", machineId = "m1", sessionId = "s1", kind = "permission",
+            toolName = "lark_send", outwardWrite = true, alwaysHonored = true,
+            editableText = "   \n ",
+            messagePreview = MessagePreview(
+                body = body,
+                truncated = true,
+                truncationReason = "summary_cap",
+                originalRunes = 4000,
+            ),
+        )
+        val state = OutboundPreviewExpandState()
+        assertFalse(phoneOutboundActionAllowed(card, AnswerAction.Allow, state))
+        assertFalse(phoneOutboundActionAllowed(card, AnswerAction.Always, state))
+        assertFalse(phoneOutboundActionAllowed(card, AnswerAction.OwnerReply, state))
+        state.expanded = true
+        assertFalse(phoneOutboundActionAllowed(card, AnswerAction.Allow, state))
+        rule.setContent {
+            PersonaTheme(darkTheme = false, reduceMotion = true) {
+                Column(Modifier.width(380.dp)) {
+                    InteractionForm(
+                        interaction = card,
+                        machine = null,
+                        draft = AnswerDraft(),
+                        update = {},
+                        busy = false,
+                        uncertain = false,
+                        full = true,
+                        onAnswer = { _, _, _ -> },
+                        onTerminal = null,
+                        onExpand = {},
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithTag("outbound-preview-truncation-notice").assertIsDisplayed()
+            .assertTextContains("message too long for the summary", substring = true)
+        rule.onNodeWithText("Allow").assertIsNotEnabled()
+        rule.onNodeWithTag("outbound-preview-expand").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Allow").assertIsNotEnabled()
+    }
+
+    @Test
+    fun truncationNoticeLocalizesAllFourReasonsWithoutRawEnumCodes() {
+        val expected = linkedMapOf(
+            "transport_cap" to "cut for transport",
+            "preview_cap" to "message too long for the preview",
+            "summary_cap" to "message too long for the summary",
+            "card_cap" to "message too long for the card",
+        )
+        val base = Interaction(
+            id = "ix-truncation-reasons", machineId = "m1", sessionId = "s1", kind = "permission",
+            toolName = "lark_send", outwardWrite = true,
+            messagePreview = MessagePreview(
+                body = "Truncated prefix",
+                truncated = true,
+                truncationReason = expected.keys.first(),
+                originalRunes = 4321,
+            ),
+        )
+        var card by mutableStateOf(base)
+        rule.setContent {
+            PersonaTheme(darkTheme = false, reduceMotion = true) {
+                Column(Modifier.width(380.dp)) { OutboundPreviewBlock(card) }
+            }
+        }
+        rule.waitForIdle()
+        fun noticeText(): String = rule.onNodeWithTag("outbound-preview-truncation-notice")
+            .fetchSemanticsNode().config[SemanticsProperties.Text].joinToString("\n") { it.text }
+        for ((reason, label) in expected) {
+            rule.runOnIdle {
+                card = base.copy(
+                    messagePreview = base.messagePreview!!.copy(truncationReason = reason),
+                )
+            }
+            rule.waitForIdle()
+            rule.onNodeWithTag("outbound-preview-truncation-notice").assertIsDisplayed()
+                .assertTextContains(label, substring = true)
+                .assertTextContains("4321", substring = true)
+            val rendered = noticeText()
+            assertFalse("raw reason $reason leaked: $rendered", rendered.contains(reason))
+            assertFalse("raw reason suffix leaked: $rendered", rendered.contains("_cap"))
+        }
+        // An unknown legacy reason never leaks its raw code either.
+        rule.runOnIdle {
+            card = base.copy(
+                messagePreview = base.messagePreview!!.copy(truncationReason = "legacy_raw_reason", originalRunes = 99),
+            )
+        }
+        rule.waitForIdle()
+        rule.onNodeWithTag("outbound-preview-truncation-notice").assertIsDisplayed()
+            .assertTextContains("99", substring = true)
+        assertFalse(noticeText().contains("legacy_raw_reason"))
+    }
+
 }

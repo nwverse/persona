@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 )
 
@@ -16,7 +17,7 @@ import (
 // message and on the first idle send after a compaction. Any other send keeps the process and the list it has.
 // opening is the record whose list the process advertises, nil when it has none. checked is false when the hub did not answer.
 func (n *Node) staleCatalog(ctx context.Context, p *nodeassistant.Process, opening *record.OpeningRecord) (stale, checked bool) {
-	return localext.Stale(ctx, n.discoverMCP, n.guestMCPSessionID(p.ID()), p.StartedWith().Cwd, p.StartedWith().ToolSet, p.StartedWith().Guest, func() string {
+	return localext.Stale(ctx, n.discoverMCP, n.guests(nil).MCPSessionID(p.ID()), p.StartedWith().Cwd, p.StartedWith().ToolSet, p.StartedWith().Guest, func() string {
 		return opening.ListDigest(p.StartupCatalog())
 	})
 }
@@ -24,7 +25,7 @@ func (n *Node) staleCatalog(ctx context.Context, p *nodeassistant.Process, openi
 // Every launch, including retries and cold compactions, starts with a fresh snapshot.
 // No predecessor still owns the session when the launch path reaches this point.
 func (n *Node) launchCatalog(ctx context.Context, id, cwd, set string, guest, claudePrewarm bool) string {
-	return localext.ProbePrepareAndWarm(ctx, &n.toolVisibility, n.discoverMCP, n.guestMCPSessionID(id), id, cwd, set, guest, func() {
+	return localext.ProbePrepareAndWarm(ctx, &n.toolVisibility, n.discoverMCP, n.guests(nil).MCPSessionID(id), id, cwd, set, guest, func() {
 		if claudePrewarm && !guest {
 			n.prewarmMCPDiscovery(id, true, localext.ClaudePrewarmQuery(id, cwd, set))
 		}
@@ -49,21 +50,18 @@ func (n *Node) localAssistantProc(id string) *nodeassistant.Process {
 // in its opening record, or offered when it has none yet, which then goes into the record. rt is the runtime running
 // it, nil for a process of this node's.
 func (n *Node) openingTools(id string, rt *runtimeConn, offered string) (list string, pinned bool) {
-	st, _ := n.state.get(id)
-	if st.Guest != nil || st.Visitor {
+	st, _ := n.state.Get(id)
+	if !mcpcatalog.KeepsOpeningList(st) {
 		return "", false
 	}
 	digest := ""
 	if rt != nil {
-		list, pinned = rt.toolLists.Offer(id, st.Opening, nil, st.AwaitingFirstMessage, offered)
+		list, pinned = rt.toolLists.Offer(id, st.Opening(), nil, st.AwaitingFirstMessage(), offered)
 	} else if p := n.localAssistantProc(id); p != nil {
-		list, digest, pinned = p.OfferTools(st.Opening, st.AwaitingFirstMessage, offered)
+		list, digest, pinned = p.OfferTools(st.Opening(), st.AwaitingFirstMessage(), offered)
 	}
-	if pinned && !st.AwaitingFirstMessage && st.Opening.LacksTools() {
-		n.state.update(id, func(cur *sessionState) (changed bool) {
-			cur.Opening, changed = cur.Opening.RecordTools(st.Opening, list, digest)
-			return changed
-		})
+	if mcpcatalog.RecordsOpeningList(st, pinned) {
+		n.state.SaveOpeningTools(id, st.Opening().Revision(), list, digest)
 	}
 	return list, pinned
 }
@@ -77,7 +75,7 @@ func (n *Node) offerOpeningTools(ctx context.Context, c net.Conn, req sockReques
 	}
 	id, assistant, rt := n.mcpSession(c, req)
 	id = n.canonicalAssistantSession(id)
-	guest, _, _, _, _ := n.guestSessionInfo(id, "")
+	guest, _, _, _, _ := n.guests(nil).Resolve(id, "")
 	if guest || !assistant || rt != nil && (n.runtimeCallerImpersonates(c, rt, id) || n.runtimeCallerImpersonates(c, rt, req.SessionID)) {
 		return reply
 	}

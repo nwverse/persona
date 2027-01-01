@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -85,7 +86,7 @@ func TestTransferRoutesAreForFullDevicesOnly(t *testing.T) {
 		method, path, _ := strings.Cut(p, " ")
 		path = strings.ReplaceAll(path, "{id}", "x")
 		for _, role := range []string{roleAnswer, roleLink, roleLinkPair, federation.RolePeer, federation.RolePeerPair} {
-			if allowed(principal{Role: role}, method, path) {
+			if httpauth.Allowed(role, method, path) {
 				t.Errorf("%s may %s", role, p)
 			}
 		}

@@ -4,18 +4,14 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sysmon"
 )
 
 // Machine monitoring (docs/server/machines.md): system goes out with node.info, metrics every proto.MetricEvery.
-
-func (n *Node) system(ctx context.Context) *proto.System {
-	n.sysOnce.Do(func() { n.sys = sysmon.ReadSystem(ctx) })
-	s := n.sys
-	return &s
-}
 
 func (n *Node) sampleMetrics(ctx context.Context) {
 	epoch := n.resident.NextMetricsEpoch()
@@ -34,12 +30,12 @@ func (n *Node) sampleMetrics(ctx context.Context) {
 	for i := 1; ; i++ {
 		start := time.Now()
 		s := c.Sample(start.Round(time.Second))
-		if procs, ok := hostproc.CountUserProcesses(isClaudeCmd); ok { // nil off Linux: the hub then skips its process cap, never reads zero
+		if procs, ok := hostproc.CountUserProcesses(claude.IsClaudeCmd); ok { // nil off Linux: the hub then skips its process cap, never reads zero
 			s.ClaudeProcs = &procs
 		}
 		s.Problems, s.Disks = n.health.Problems(start, n.home, n.dir, n.logf), n.health.Disks() // local health and writable disks
 		s.RuntimePools = n.runtimes.runtimePools()
-		s.FrameGateBackpressure = n.termManager().FrameGateBackpressureSample() // lock-free local terminal totals
+		s.FrameGateBackpressure = termhost.FrameGateBackpressureSample() // lock-free local terminal totals
 		took += time.Since(start)
 		if i == 30 { // the cost, once per node start (docs/server/machines.md "Overhead")
 			n.logger.Printf("metrics: a sample takes %v on average", (took / 30).Round(10*time.Microsecond))

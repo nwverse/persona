@@ -159,6 +159,96 @@ nonisolated enum AnswerApp: Hashable, Sendable {
     }
 }
 
+/// The additive `message_preview` of a single outward send/reply (server `proto.ApprovalMessagePreview`). Only the
+/// fields the approval card reads are decoded; the rest of the wire object is ignored.
+nonisolated struct ApprovalMessagePreview: Codable, Hashable, Sendable {
+    var channel: String?
+    var targetName: String?
+    var targetID: String?
+    var mentions: [String]?
+    var subject: String?
+    /// Quoted reply context as the hub formats it (sender and text).
+    var replyPreview: String?
+    /// Message body preserving newlines; empty when the send has no text (for example attachment-only mail).
+    var body: String?
+    var attachments: [String]?
+    /// True only when the body exceeded the server's extraction/transport cap.
+    var truncated: Bool?
+    var truncationReason: String?
+    /// Original rune count when known; absent when extraction was incomplete, so the UI must not invent a number.
+    var originalRunes: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case channel, subject, body, attachments, truncated, mentions
+        case targetName = "target_name"
+        case targetID = "target_id"
+        case replyPreview = "reply_preview"
+        case truncationReason = "truncation_reason"
+        case originalRunes = "original_runes"
+    }
+
+    /// Recipient name, falling back to the id when the hub sent no resolved name.
+    var targetDisplay: String? {
+        let name = targetName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !name.isEmpty { return name }
+        let id = targetID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return id.isEmpty ? nil : id
+    }
+
+    var visibleMentions: [String] {
+        (mentions ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            // The hub may send labels already prefixed with "@" (for example "@all"); the card adds its own "@".
+            .map { $0.replacingOccurrences(of: "^@+", with: "", options: .regularExpression) }
+            .filter { !$0.isEmpty }
+    }
+
+    var replyDisplay: String? {
+        let reply = replyPreview?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return reply.isEmpty ? nil : reply
+    }
+
+    /// Whether the preview carries canonical context rows (recipient, mentions, reply, subject, attachments, body).
+    var hasVisibleContent: Bool {
+        targetDisplay != nil || !visibleMentions.isEmpty || replyDisplay != nil
+            || subject?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            || !(attachments ?? []).allSatisfy { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            || (body?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+    }
+}
+
+/// Static display facts from the node's command gate for a `gated_command` card (server `proto.GatedCommandSummary`).
+/// The presence of this trusted field is what matters to the outbound body review: a gated command can be a degraded
+/// gated Lark send with no canonical preview or editable draft. Every subfield decodes leniently, and a present but
+/// malformed whole payload still decodes to a non-nil empty summary so the gate is never silently lost and the full
+/// card fails closed instead of reopening Allow (U1 P0-1).
+nonisolated struct GatedCommandSummary: Codable, Hashable, Sendable {
+    var risk: String? = nil
+    var script: Bool? = nil
+    var references: [String]? = nil
+    var interpreters: [String]? = nil
+    var lineCount: Int? = nil
+    var localFiles: Bool? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case risk, script, references, interpreters
+        case lineCount = "line_count"
+        case localFiles = "local_files"
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        risk = c.decodeLossyIfPresent(String.self, forKey: .risk)
+        script = c.decodeLossyIfPresent(Bool.self, forKey: .script)
+        references = c.decodeLossyIfPresent([String].self, forKey: .references)
+        interpreters = c.decodeLossyIfPresent([String].self, forKey: .interpreters)
+        lineCount = c.decodeLossyIfPresent(Int.self, forKey: .lineCount)
+        localFiles = c.decodeLossyIfPresent(Bool.self, forKey: .localFiles)
+    }
+}
+
 nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var machineID: String
@@ -191,7 +281,15 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     /// External app that alone takes this card's answer when Persona cannot (`answer_in`, #41220).
     var answerIn: AnswerApp? = nil
     var questionSourceUnavailable: Bool?
+    /// The bot whose chat asks, as on that chat's session (`Session.bot`, #50237). Absent on other cards and from older hubs.
+    var bot: SessionBot? = nil
     var answerDelivery: String?
+    /// RFC 3339 timestamp when the hub queued this interaction's answer (#19397).
+    var answerQueuedAt: Date? = nil
+    /// Stable preflight reason code explaining why a queued answer is waiting (#19397).
+    var answerWaitReason: String? = nil
+    /// Whether the manager can interrupt the current turn to deliver the queued answer now (#19397).
+    var canInterruptAnswer: Bool? = nil
     var plan: String?
     /// The permission mode a plan-mode start goes on in after approval (#3784). Older hubs and sessions omit it.
     var planThen: String?
@@ -217,13 +315,45 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var lintReport: VoiceLintReport? = nil
     /// Canonical LF-normalized SHA-256 digest of the server-frozen outbound draft.
     var draftSHA256: String? = nil
+    /// Canonical preview of a single outward message (body, attachments and truncation). Server-owned; nil on older
+    /// hubs and on calls the gate cannot parse unambiguously. The card's `summary` never substitutes for this body.
+    var messagePreview: ApprovalMessagePreview? = nil
+    /// Trusted server flag for an outward write; runtimes and nodes cannot declare it. Absent on older hubs.
+    var outwardWrite: Bool? = nil
+    /// Trusted node command-gate summary (`gated_command`). A present non-null value marks a gated command, which can
+    /// be a degraded gated Lark send without a canonical body; malformed payloads decode to an empty non-nil summary.
+    var gatedCommand: GatedCommandSummary? = nil
+    /// The eight outward message channels the hub names (`proto.OutwardMessageChannel`).
+    static let outwardMessageChannels: Set<String> = [
+        "message_send", "larkx_send", "larkx_send_dm", "larkx_edit",
+        "mail_send", "collab_send", "mcp_outward", "larkcli",
+    ]
+    /// True when `toolName` names one of the eight outward message channels (`proto.OutwardMessageChannel`).
+    static func isOutwardMessageChannel(_ toolName: String?) -> Bool {
+        guard let tool = toolName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return false }
+        return outwardMessageChannels.contains(tool)
+    }
+    /// True when the card writes outward: the trusted flag, a canonical preview, a non-blank editable draft, or one of
+    /// the eight outward message channels (`proto.Interaction.IsOutwardCard`). Outward cards never quick-approve from a
+    /// faceless or compact surface; the complete card shows the message before Allow.
+    var isOutwardCard: Bool {
+        if outwardWrite == true || messagePreview != nil { return true }
+        if editableText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false { return true }
+        return Self.isOutwardMessageChannel(toolName)
+    }
     /// The card's class and its secondary actions as the hub declares them (#24198, `CardActions`); absent from a hub
     /// before it, and from one in a shape this build cannot read: the app's own rules then.
     var card: PendingCard? = nil
     /// True when the card offers explicit outbound sender identities to pick from.
     var hasSenderOptions: Bool { !(senderOptions ?? []).isEmpty }
-    /// True when the card carries an editable outbound message body.
-    var hasEditableText: Bool { editableText != nil }
+    /// True when the card carries a non-blank `default_sender` identity (including cards without `sender_options`).
+    var hasDefaultSender: Bool {
+        defaultSender?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+    /// True when the card carries a non-blank editable outbound message body.
+    var hasEditableText: Bool {
+        editableText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
     /// True when the card carries blocking voice-lint findings requiring owner review and acknowledgement.
     var hasVoiceLintHardBlocks: Bool { !(lintReport?.hardBlocks ?? []).isEmpty }
     /// True when the card carries any voice-lint diagnostics (hard blocks, soft hints, or pre-card auto-fixes).
@@ -239,9 +369,11 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var requiresInteractiveApproval: Bool {
         kind == .permission && (hasSenderOptions || hasEditableText || hasVoiceLintHardBlocks)
     }
-    /// True when the in-chat permission card should render `OutboundPermissionForm` (all interactive approval cards plus non-blocking voice-lint diagnostics or draft-hash binding).
+    /// True when the in-chat permission card should render `OutboundPermissionForm` (all interactive approval cards,
+    /// a read-only default sender identity, non-blocking voice-lint diagnostics, or draft-hash binding).
     var usesOutboundPermissionForm: Bool {
-        requiresInteractiveApproval || (kind == .permission && (hasVoiceLintDiagnostics || hasDraftSHA256))
+        requiresInteractiveApproval
+            || (kind == .permission && (hasVoiceLintDiagnostics || hasDraftSHA256 || hasDefaultSender))
     }
     /// Form fields or password-run inputs that route to `PermissionInputForm`.
     var requiresFieldInput: Bool { !(fields ?? []).isEmpty || isSecretRun }
@@ -251,9 +383,15 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var requiresFullCardReview: Bool { requiresReview == true || card?.requiresReview == true }
     /// Something to fill in or confirm before it can be allowed: every quick Allow (lists, menus, Siri, notifications,
     /// Live Activity, urgent call, and the watch) is off. The password card counts even without its field, so no path
-    /// allows it without a password, and so do MCP forms/links, hand-off cards, interactive outbound approval cards, and
-    /// cards marked `requires_review`.
-    var requiresInput: Bool { requiresFieldInput || isSecretHandoff || kind == .elicitation || requiresInteractiveApproval || requiresFullCardReview }
+    /// allows it without a password, and so do MCP forms/links, hand-off cards, interactive outbound approval cards,
+    /// cards marked `requires_review`, and every outward message card (quick surfaces do not show the message body).
+    var requiresInput: Bool {
+        requiresFieldInput || isSecretHandoff || kind == .elicitation || requiresInteractiveApproval
+            || requiresFullCardReview || isOutwardCard || outboundMessageReview?.isBlocked == true
+    }
+    /// Whether a faceless or compact surface (notification, Siri, watch, Live Activity, urgent call, list preview
+    /// card) may one-tap allow this card. Outward cards always open the complete card instead.
+    var allowsQuickApproval: Bool { !requiresInput }
     /// Who asks when it is not Claude Code: "codex" / "traex" (a card read off a Codex TUI, docs/integrations/codex.md「Questions and approvals」).
     var agent: String?
     /// Why the agent asks for this permission, in its words.
@@ -417,10 +555,11 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var screenDialog: ScreenParser.Dialog? { dialog?.parsed ?? screen.flatMap(ScreenParser.dialog) }
 
     enum CodingKeys: String, CodingKey {
-        case id, kind, questions, plan, summary, format, screen, cwd, dialog, secret, fields, agent, reason, delegating, delegate, manager
+        case id, kind, questions, plan, summary, format, screen, cwd, dialog, secret, fields, agent, reason, delegating, delegate, manager, bot
         case mirrorOf = "mirror_of"
         case suggestion, canCancel = "can_cancel"
         case canQueueAnswer = "can_queue_answer", answerDelivery = "answer_delivery"
+        case answerQueuedAt = "answer_queued_at", answerWaitReason = "answer_wait_reason", canInterruptAnswer = "can_interrupt_answer"
         case terminalOnly = "terminal_only", answerIn = "answer_in", questionSourceUnavailable = "question_source_unavailable"
         case planThen = "plan_then"
         case machineID = "machine_id", sessionID = "session_id", sessionTitle = "session_title", taskTitle = "task_title",
@@ -435,6 +574,8 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
              ownerProposal = "owner_proposal", noExpiry = "no_expiry", ownerApprovalPhrases = "owner_approval_phrases",
              noHandBack = "no_hand_back", requiresReview = "requires_review", senderOptions = "sender_options", defaultSender = "default_sender",
              editableText = "editable_text", lintReport = "lint_report", draftSHA256 = "draft_sha256",
+             messagePreview = "message_preview", outwardWrite = "outward_write",
+             gatedCommand = "gated_command",
              card, contextView = "context_view",
              reviewReport = "review_report", reviewCount = "review_count", reviewBlockingCount = "blocking_count",
              reviewerSessionID = "reviewer_session_id", reviewerLauncher = "reviewer_launcher",
@@ -470,7 +611,11 @@ nonisolated extension Interaction {
             answerIn = nil
         }
         questionSourceUnavailable = try c.decodeIfPresent(Bool.self, forKey: .questionSourceUnavailable)
+        bot = c.decodeLossyIfPresent(SessionBot.self, forKey: .bot)
         answerDelivery = try c.decodeIfPresent(String.self, forKey: .answerDelivery)
+        answerQueuedAt = Self.decodeAnswerQueuedAt(in: c)
+        answerWaitReason = c.decodeLossyIfPresent(String.self, forKey: .answerWaitReason)
+        canInterruptAnswer = c.decodeLossyIfPresent(Bool.self, forKey: .canInterruptAnswer)
         plan = try c.decodeIfPresent(String.self, forKey: .plan)
         planThen = try c.decodeIfPresent(String.self, forKey: .planThen)
         toolInput = try c.decodeIfPresent(JSONValue.self, forKey: .toolInput)
@@ -522,6 +667,15 @@ nonisolated extension Interaction {
         // Lenient voice-lint decode: an unrecognized or malformed payload never drops the card.
         lintReport = c.decodeLossyIfPresent(VoiceLintReport.self, forKey: .lintReport)
         draftSHA256 = c.decodeLossyIfPresent(String.self, forKey: .draftSHA256)
+        messagePreview = c.decodeLossyIfPresent(ApprovalMessagePreview.self, forKey: .messagePreview)
+        outwardWrite = c.decodeLossyIfPresent(Bool.self, forKey: .outwardWrite)
+        // A present, non-null gated_command must stay non-nil even when its shape is malformed: dropping the gate would
+        // reopen the full-card Allow path for a degraded gated send. Absent or explicit null stays nil.
+        if c.contains(.gatedCommand), (try? c.decodeNil(forKey: .gatedCommand)) != true {
+            gatedCommand = c.decodeLossyIfPresent(GatedCommandSummary.self, forKey: .gatedCommand) ?? GatedCommandSummary()
+        } else {
+            gatedCommand = nil
+        }
         // One in a shape this build does not know never takes the card with it.
         card = c.decodeLossyIfPresent(PendingCard.self, forKey: .card)
         reviewReport = try c.decodeIfPresent(String.self, forKey: .reviewReport)
@@ -536,6 +690,7 @@ nonisolated extension Interaction {
             reviewKind = nil
         }
         reviewContentHash = try c.decodeIfPresent(String.self, forKey: .reviewContentHash)
+        if isWithheld { self = withheld() }
     }
 
     // Explicit rather than synthesized so created_at uses the occurrence box's exact RFC3339 text.
@@ -558,7 +713,11 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(terminalOnly, forKey: .terminalOnly)
         try c.encodeIfPresent(answerIn?.rawValue, forKey: .answerIn)
         try c.encodeIfPresent(questionSourceUnavailable, forKey: .questionSourceUnavailable)
+        try c.encodeIfPresent(bot, forKey: .bot)
         try c.encodeIfPresent(answerDelivery, forKey: .answerDelivery)
+        try c.encodeIfPresent(answerQueuedAt, forKey: .answerQueuedAt)
+        try c.encodeIfPresent(answerWaitReason, forKey: .answerWaitReason)
+        try c.encodeIfPresent(canInterruptAnswer, forKey: .canInterruptAnswer)
         try c.encodeIfPresent(plan, forKey: .plan)
         try c.encodeIfPresent(planThen, forKey: .planThen)
         try c.encodeIfPresent(toolInput, forKey: .toolInput)
@@ -605,6 +764,9 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(editableText, forKey: .editableText)
         try c.encodeIfPresent(lintReport, forKey: .lintReport)
         try c.encodeIfPresent(draftSHA256, forKey: .draftSHA256)
+        try c.encodeIfPresent(messagePreview, forKey: .messagePreview)
+        try c.encodeIfPresent(outwardWrite, forKey: .outwardWrite)
+        try c.encodeIfPresent(gatedCommand, forKey: .gatedCommand)
         try c.encodeIfPresent(card, forKey: .card)
         try c.encodeIfPresent(reviewReport, forKey: .reviewReport)
         try c.encodeIfPresent(reviewCount, forKey: .reviewCount)
@@ -614,6 +776,21 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(reviewerModel, forKey: .reviewerModel)
         try c.encodeIfPresent(reviewKind, forKey: .reviewKind)
         try c.encodeIfPresent(reviewContentHash, forKey: .reviewContentHash)
+    }
+
+    /// Empty, unparseable, or placeholder (e.g. Go zero-time) timestamps decode as nil rather than failing the
+    /// interaction or falling back to the 1970 epoch, so older or malformed records never invent an elapsed duration.
+    private static func decodeAnswerQueuedAt(in c: KeyedDecodingContainer<CodingKeys>) -> Date? {
+        guard c.contains(.answerQueuedAt), (try? c.decodeNil(forKey: .answerQueuedAt)) != true else { return nil }
+        if let raw = try? c.decode(String.self, forKey: .answerQueuedAt) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let date = JSON.parseDate(trimmed), date.isMeaningful else { return nil }
+            return date
+        }
+        if let date = try? c.decode(Date.self, forKey: .answerQueuedAt), date.isMeaningful {
+            return date
+        }
+        return nil
     }
 }
 
@@ -796,6 +973,7 @@ nonisolated struct Resolution: Codable, Sendable, Equatable {
 
     static let dismissed = Resolution(dismiss: true)
     static let cancelled = Resolution(cancel: true)
+    static let interruptAndDeliver = Resolution(action: AnswerDelivery.interruptAndDeliverAction)
 
     static func permissionAllow(
         always: Bool = false,

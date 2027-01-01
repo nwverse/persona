@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -433,19 +436,23 @@ func TestAgyMetaCacheRejectsEscapingLogsLink(t *testing.T) {
 }
 
 // codexDirBlockedBeforePollCache reproduces the previous ordering for the per-row baseline.
-func codexDirBlockedBeforePollCache(n *Node, home string) bool {
-	n.codices.mu.Lock()
-	patterns := slices.Clone(n.codices.blockedDirs)
-	def, legacy := n.defaultCodexHomesLocked(nil)
-	n.codices.mu.Unlock()
+func codexDirBlockedBeforePollCache(n *Node, home string, blocked []string) bool {
+
+	patterns := slices.Clone(blocked)
+	def := canonicalCodexHome(n.codexHome(), n.home)
+	legacy := n.codexPool.Inventory().LegacyHome
+
 	if len(patterns) == 0 {
 		return false
 	}
-	return n.codexDirBlockedBy(home, canonicalCodexHome(home, n.home), def, legacy, patterns, nil)
+	return codexhome.BlockedCanonical(n.home, home, canonicalCodexHome(home, n.home), def, legacy, patterns, func(raw string) string {
+		return canonicalCodexHome(raw, n.home)
+	})
 }
 
 func BenchmarkCodexPollDirectoryFilter(b *testing.B) {
-	n := &Node{home: b.TempDir(), codices: newCodexRegistry()}
+	n := &Node{home: b.TempDir(), codexPool: codexdaemon.NewRegistry()}
+	n.bindCodex()
 	home := n.codexHome()
 	if err := os.Mkdir(home, 0o700); err != nil {
 		b.Fatal(err)
@@ -458,12 +465,12 @@ func BenchmarkCodexPollDirectoryFilter(b *testing.B) {
 		{"configured-blocklist", []string{home}},
 	} {
 		b.Run(config.name, func(b *testing.B) {
-			n.codices.blockedDirs = config.patterns
+			n.codexPool.SetBlockedDirs(config.patterns)
 			b.Run("before", func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
 					for range 400 {
-						if codexDirBlockedBeforePollCache(n, home) {
+						if codexDirBlockedBeforePollCache(n, home, config.patterns) {
 							b.Fatal("default home was blocked")
 						}
 					}
@@ -474,7 +481,7 @@ func BenchmarkCodexPollDirectoryFilter(b *testing.B) {
 				for b.Loop() {
 					pass := newListRound()
 					for range 400 {
-						if n.codexDirBlockedIn(home, pass.files()) {
+						if n.codexPool.DirBlocked(home, pass.files().realPath) {
 							b.Fatal("default home was blocked")
 						}
 					}
@@ -546,12 +553,12 @@ func BenchmarkListAssistantChecks(b *testing.B) {
 		id := "agy-" + conversation
 		room := filepath.Join(roomRoot, conversation)
 		mkdir(room)
-		n.state.put(id, sessionState{Cwd: room, Launcher: agyAgent})
+		recordtest.Put(n.state, id, recordtest.Row{Cwd: room, Launcher: agyAgent})
 		fixture[i] = proto.Session{SessionID: id, Cwd: room, Agent: agyAgent, SourceKind: proto.SourceRuntime, Status: proto.StatusDone, UpdatedAt: now}
 	}
 	n.runtimes = newRuntimeRegistry()
 	h := n.runtimes.add(nil)
-	h.ready, h.hello.Runtime = true, agyRuntimeID
+	readyAs(h, agyRuntimeID, "")
 	n.runtimes.setSessions(h, fixture[:runtimeCount])
 	for i := range stoppedCount {
 		id := fmt.Sprintf("22222222-2222-4222-8222-%012d", i)
@@ -563,8 +570,8 @@ func BenchmarkListAssistantChecks(b *testing.B) {
 		if err := os.WriteFile(path, nil, 0o600); err != nil {
 			b.Fatal(err)
 		}
-		n.setPath(id, path)
-		n.state.put(id, sessionState{Cwd: cwd})
+		n.localTranscripts.Paths().SetNow(id, path)
+		recordtest.Put(n.state, id, recordtest.Row{Cwd: cwd})
 		fixture[runtimeCount+i] = proto.Session{SessionID: id, Cwd: cwd, Agent: "claude", Status: proto.StatusOffline}
 	}
 

@@ -13,6 +13,45 @@ import org.gradle.api.tasks.testing.Test
  * A test task that is UP-TO-DATE ran last time with the same inputs, so its pictures are still the ones it drew.
  */
 fun Project.configureFilteredTestRuns() {
+    // Opt-in intra-module test fork parallelism and worker heap/recycle tuning for high-CPU/memory CI runners (#50718,
+    // #51464, #52100); local builds keep their 16 GB-friendly defaults. Modules whose tests require serial execution
+    // declare explicit `maxParallelForks = 1` overrides (e.g. :core:domain shadow JNI counters); tasks that only need
+    // per-class JVM isolation (`forkEvery = 1`, e.g. :core:data testDebugUnitTest) keep `forkEvery = 1` even when CI
+    // raises `persona.testForkEvery`, while still allowing separate isolated worker JVMs to run in parallel.
+    val configuredForks = parsePositiveIntProperty("persona.testMaxParallelForks")
+    val configuredForkEvery = parsePositiveLongProperty("persona.testForkEvery")
+    val configuredMaxHeap = providers.gradleProperty("persona.testMaxHeapSize").orNull?.trim()?.takeIf { it.isNotEmpty() }
+    val configuredTestCpus = parsePositiveIntProperty("persona.testJvmCpus")
+    if (configuredMaxHeap != null) {
+        require(Regex("""[1-9][0-9]*[mMgG]""").matches(configuredMaxHeap)) {
+            "persona.testMaxHeapSize must look like 1536m or 2g (got '$configuredMaxHeap')"
+        }
+    }
+    if (configuredForks != null && configuredForks > 1) {
+        tasks.withType(Test::class.java).configureEach {
+            maxParallelForks = configuredForks
+        }
+    }
+    if (configuredForkEvery != null || configuredMaxHeap != null || configuredTestCpus != null) {
+        // Apply after build scripts configure module defaults (such as forkEvery = 40 / maxHeapSize = "1536m") while
+        // preserving strict per-class isolation (forkEvery == 1L).
+        afterEvaluate {
+            tasks.withType(Test::class.java).configureEach {
+                if (configuredForkEvery != null && forkEvery > 1L) {
+                    forkEvery = configuredForkEvery
+                }
+                if (configuredMaxHeap != null && !maxHeapSize.isNullOrEmpty()) {
+                    maxHeapSize = configuredMaxHeap
+                }
+                if (configuredTestCpus != null) {
+                    // Bound each forked test JVM's GC/JIT/ForkJoin thread pool on multi-pod shared heavy nodes so
+                    // concurrent Robolectric workers do not spawn 30-core GC pools per fork (#52100).
+                    jvmArgs("-XX:ActiveProcessorCount=$configuredTestCpus")
+                }
+            }
+        }
+    }
+
     // The requested tasks and their options are part of the configuration cache's key, so reading them here is safe.
     val filtered = gradle.startParameter.taskRequests.any { request ->
         request.args.any { it == "--tests" || it.startsWith("--tests=") }
@@ -22,3 +61,24 @@ fun Project.configureFilteredTestRuns() {
         outputs.doNotCacheIf("a --tests run draws screenshots, which the build cache does not hold") { true }
     }
 }
+
+private fun Project.parsePositiveIntProperty(name: String): Int? {
+    val raw = providers.gradleProperty(name).orNull?.trim()
+    if (raw.isNullOrEmpty()) return null
+    val parsed = raw.toIntOrNull()
+    require(parsed != null && parsed >= 1) {
+        "$name must be a positive integer (got '$raw')"
+    }
+    return parsed
+}
+
+private fun Project.parsePositiveLongProperty(name: String): Long? {
+    val raw = providers.gradleProperty(name).orNull?.trim()
+    if (raw.isNullOrEmpty()) return null
+    val parsed = raw.toLongOrNull()
+    require(parsed != null && parsed >= 1L) {
+        "$name must be a positive integer (got '$raw')"
+    }
+    return parsed
+}
+

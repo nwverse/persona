@@ -63,7 +63,9 @@ func (s *Service) StartCalendarAuth(ctx context.Context, botID string) (store.Pe
 	if !ok {
 		return store.PendingCalendarAuth{}, fmt.Errorf("bot %q not found", botID)
 	}
-	if err := s.ensureKeyRing(ctx); err != nil {
+	// Read-only first: a locked bot cannot start calendar OAuth, and we must
+	// not mint a replacement key before that failure (it would block restore).
+	if err := s.ensureKeyRing(ctx, false); err != nil {
 		return store.PendingCalendarAuth{}, fmt.Errorf("load sealing key: %w", err)
 	}
 	cfg, _ = st.GetBot(botID)
@@ -71,7 +73,7 @@ func (s *Service) StartCalendarAuth(ctx context.Context, botID string) (store.Pe
 		return store.PendingCalendarAuth{}, errors.New("请先绑定该机器人的飞书 App ID 和 App Secret，再授权飞书日历")
 	}
 	if store.IsSealed(cfg.AppSecret) || st.BotSecretError(botID) != "" {
-		return store.PendingCalendarAuth{}, errors.New("机器人应用凭据已锁定，请先检查本地加密密钥")
+		return store.PendingCalendarAuth{}, errors.New("机器人应用凭据仍处于锁定状态：请先接回保留的数据，或重新填写该机器人的 App Secret")
 	}
 
 	region := feishu.NormalizeRegion(cfg.Domain)
@@ -101,6 +103,11 @@ func (s *Service) StartCalendarAuth(ctx context.Context, botID string) (store.Pe
 		Status:          store.CalAuthStatusPending,
 		CreatedAt:       now,
 		UpdatedAt:       now,
+	}
+	// The Feishu begin succeeded; provision the key only now, immediately
+	// before persisting the device code.
+	if err := s.ensureKeyRing(ctx, true); err != nil {
+		return store.PendingCalendarAuth{}, fmt.Errorf("load sealing key: %w", err)
 	}
 	saved, err := st.SaveCalendarAuth(auth)
 	if err != nil {
@@ -135,16 +142,15 @@ func (s *Service) PollCalendarAuthOnce(ctx context.Context, botID string) (store
 		return auth.Redacted(), true, nil
 	}
 
-	if err := s.ensureKeyRing(ctx); err != nil {
+	if err := s.ensureKeyRing(ctx, false); err != nil {
 		s.logf("feishu-bots: calendar auth keyring warning (%s): %v", botID, err)
 	}
 	if secErr := st.CalendarAuthSecretError(botID); secErr != "" {
-		auth.Status = store.CalAuthStatusFailed
-		auth.LastError = "日历授权设备码解密失败：" + secErr
-		auth.DeviceCode = ""
-		saved, _ := st.SaveCalendarAuth(auth)
+		// Preserve the sealed device code instead of clearing it; the owner
+		// must reconnect retained data or restart calendar auth explicitly.
+		auth.LastError = "日历授权设备码仍被锁定，密文已保留：" + secErr
 		s.stopCalAuthPoller(botID)
-		return saved.Redacted(), true, nil
+		return auth.Redacted(), true, nil
 	}
 	if store.IsSealed(auth.DeviceCode) {
 		auth.LastError = "加密密钥尚未就绪，暂无法轮询日历授权"
@@ -361,6 +367,9 @@ func (s *Service) resumePendingCalendarAuths() {
 		if auth.Status != store.CalAuthStatusPending {
 			continue
 		}
+		if store.CalendarAuthCredentialsLocked(auth) || st.CalendarAuthSecretError(auth.BotID) != "" {
+			continue
+		}
 		if !auth.ExpiresAt.IsZero() && !now.Before(auth.ExpiresAt) {
 			auth.Status = store.CalAuthStatusExpired
 			auth.LastError = "飞书日历授权链接已过期，请重新点击一键授权飞书日历。"
@@ -368,8 +377,28 @@ func (s *Service) resumePendingCalendarAuths() {
 			_, _ = st.SaveCalendarAuth(auth)
 			continue
 		}
-		s.startCalAuthPoller(auth.BotID)
+		s.resumeCalAuthPoller(auth.BotID)
 	}
+}
+
+// resumeCalAuthPoller skips a bot whose calendar poller is already running;
+// check and registration are atomic under s.mu.
+func (s *Service) resumeCalAuthPoller(botID string) {
+	s.mu.Lock()
+	if _, running := s.calAuthPollers[botID]; running {
+		s.mu.Unlock()
+		return
+	}
+	baseCtx := s.ctx
+	if baseCtx == nil {
+		s.mu.Unlock()
+		return
+	}
+	pctx, cancel := context.WithCancel(baseCtx)
+	handle := &pollerHandle{cancel: cancel}
+	s.calAuthPollers[botID] = handle
+	s.mu.Unlock()
+	go s.runCalAuthPoller(pctx, botID, handle)
 }
 
 func (s *Service) startCalAuthPoller(botID string) {

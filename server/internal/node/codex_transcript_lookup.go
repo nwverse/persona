@@ -11,10 +11,10 @@ import (
 var codexTranscriptGlob = filepath.Glob
 
 func (n *Node) oldCodexTranscriptIn(id string, pass *rolloutRound) string {
-	if n.codices == nil || len(id) != len("c0de-")+32 || !validID(id) {
+	if n.codexPool == nil || len(id) != len("c0de-")+32 || !validID(id) {
 		return ""
 	}
-	cfg := n.codexInventory()
+	cfg := n.codexPool.Inventory()
 	var homes []string
 	skippedUnavailable := false
 	for _, configured := range cfg.Homes {
@@ -32,12 +32,12 @@ func (n *Node) oldCodexTranscriptIn(id string, pass *rolloutRound) string {
 		homes = append(homes, home)
 	}
 	lookup := n.opaqueTranscriptLookup()
-	deadline := time.Now().Add(n.codexHomeListBudget())
+	deadline := time.Now().Add(n.CodexHomeListBudget())
 	scan := func(home string) ([]string, bool) {
-		paths, failure := n.codices.index.probeWithFailure(home, deadline, func() []string {
+		paths, failure := n.codexPool.Index().ProbeWithFailure(home, deadline, func() []string {
 			return lookup.ScanPatterns(home)
 		})
-		if failure.reason != "" {
+		if failure.Reason() != "" {
 			pass.markHomeUnavailable(home, failure)
 			return nil, true
 		}
@@ -46,20 +46,18 @@ func (n *Node) oldCodexTranscriptIn(id string, pass *rolloutRound) string {
 	return lookup.Resolve(id, cfg.LegacyHome, homes, scan, !skippedUnavailable)
 }
 
-// opaqueTranscriptLookup binds the node's shared oldCache map and mutex to the
-// node-free state machine. First-use initialization runs under n.mu so concurrent
-// callers share one map instead of racing or replacing each other's reference.
+// opaqueTranscriptLookup returns the node's shared opaque-id resolver. First
+// use under n.mu builds it once, so concurrent callers share one ledger
+// serialized by the lookup's own mutex.
 func (n *Node) opaqueTranscriptLookup() *codexhistory.OpaqueLookup {
 	n.mu.Lock()
-	cache := n.oldCache
-	if cache == nil {
-		cache = map[string]codexhistory.OpaqueEntry{}
-		n.oldCache = cache
+	defer n.mu.Unlock()
+	if n.opaqueLookup == nil {
+		n.opaqueLookup = codexhistory.NewOpaqueLookup(
+			codexhistory.WithOpaqueGlob(func(pattern string) ([]string, error) { return codexTranscriptGlob(pattern) }),
+			codexhistory.WithOpaqueLog(n.logf),
+			codexhistory.WithOpaqueThreadID(rolloutThreadID),
+		)
 	}
-	n.mu.Unlock()
-	return codexhistory.NewOpaqueLookup(cache, &n.mu,
-		codexhistory.WithOpaqueGlob(func(pattern string) ([]string, error) { return codexTranscriptGlob(pattern) }),
-		codexhistory.WithOpaqueLog(n.logf),
-		codexhistory.WithOpaqueThreadID(rolloutThreadID),
-	)
+	return n.opaqueLookup
 }

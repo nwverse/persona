@@ -170,9 +170,8 @@ func TestWorkAnswerDeliveryFailureNotifiesSupervisor(t *testing.T) {
 	if code := resolveWorkAnswerBus(t, ft, ix, true, "Blue"); code < 400 {
 		t.Fatalf("held answer acknowledged: %d", code)
 	}
-	ft.s.relays.mu.Lock()
-	defer ft.s.relays.mu.Unlock()
-	messages := ft.s.relays.st.Queue["supervisor"]
+	rs := relayNow(t, ft.s)
+	messages := rs.Queue["supervisor"]
 	if len(messages) != 1 || !strings.Contains(messages[0].Text, ix.ID) || !messages[0].Internal || messages[0].Owner {
 		t.Fatalf("missing failure notice: %+v", messages)
 	}

@@ -46,8 +46,7 @@ func TestLiveFirstPrompt(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			n, home := testNode(t)
 			n.dir = filepath.Join(home, ".persona")
-			n.metas = map[string]quickMeta{}
-			n.bgScans = map[string]*bgScan{}
+			n.transcriptMetaCache.ClearMetaAndScans()
 			n.logger = log.New(os.Stdout, "", 0)
 			cwd := mkdir(t, filepath.Join(home, "project"))
 			config := mkdir(t, filepath.Join(home, "claude-test"))
@@ -64,7 +63,7 @@ func TestLiveFirstPrompt(t *testing.T) {
 			pane, id := created.RootPane.ID, newUUID()
 			h := &firstPromptLiveHost{herdrHost: newTestHerdrHost(c, nil), pasteOnly: pasteOnly}
 			n.hosts = host.NewRegistry(h)
-			n.paths[id] = filepath.Join(config, "projects", nonAlnum.ReplaceAllString(cwd, "-"), id+".jsonl")
+			n.localTranscripts.Paths().SetNow(id, filepath.Join(config, "projects", nonAlnum.ReplaceAllString(cwd, "-"), id+".jsonl"))
 			// Isolated profile/settings: no production hooks or MCPs, and no settings/default writes to the real profile.
 			cmd := "CLAUDE_CONFIG_DIR=" + shellQuote(config) + " HERDR_AGENT=claude " + shellQuote(launcher) +
 				" --session-id " + id + " --name First-prompt-test --setting-sources '' --strict-mcp-config --mcp-config '{\"mcpServers\":{}}'" +
@@ -101,7 +100,7 @@ func TestLiveFirstPrompt(t *testing.T) {
 			}
 			var counts firstPromptLiveCounts
 			waitWithin(t, time.Minute, "test Agent reply", func() bool {
-				counts = countFirstPromptLive(n.paths[id])
+				counts = countFirstPromptLive(n.localTranscripts.Paths().Path(id))
 				return counts.Replies > 0
 			})
 			if counts.Prompts != 1 || counts.Images != 1 || h.pastes != 1 {

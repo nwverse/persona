@@ -46,16 +46,20 @@ import persona.core.designsystem.JIcon
 import persona.core.designsystem.JIconButton
 import persona.core.designsystem.JSidebarFooterActions
 import persona.core.designsystem.JSidebarNewChat
+import persona.core.designsystem.JSidebarStatusMark
+import persona.core.designsystem.JStatusDot
 import persona.core.designsystem.JTag
 import persona.core.designsystem.JSearchField
-import persona.core.designsystem.JStatusDot
 import persona.core.designsystem.LocalCompactSidebarHeader
 import persona.core.designsystem.PersonaTheme
+import persona.core.designsystem.SidebarRowMarkKind
 import persona.core.designsystem.Status
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.foldToggle
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcon
+import persona.core.designsystem.resolveSidebarRowMarkKind
+import persona.core.domain.sort.isBackgroundOnly
 import persona.core.moduleapi.SecondaryAction
 import persona.core.moduleapi.SecondaryPlacementRegion
 import persona.core.moduleapi.rememberSecondaryPlacement
@@ -78,7 +82,6 @@ internal fun NarrowSidebarHead(
     onCopyMain: () -> Unit,
     onEditMainTags: (() -> Unit)?,
     onDiagnosticsMain: (() -> Unit)?,
-    showMainShortcut: Boolean,
 ) {
     val headPadding = Modifier
         .padding(horizontal = Tokens.Space.s)
@@ -94,7 +97,6 @@ internal fun NarrowSidebarHead(
             onCopyMain = onCopyMain,
             onEditMainTags = onEditMainTags,
             onDiagnosticsMain = onDiagnosticsMain,
-            showMainShortcut = showMainShortcut,
         )
     }
     val plainHead: @Composable () -> Unit = {
@@ -130,7 +132,6 @@ private fun NarrowSidebarHeaderTrailing(
     onCopyMain: () -> Unit,
     onEditMainTags: (() -> Unit)?,
     onDiagnosticsMain: (() -> Unit)?,
-    showMainShortcut: Boolean,
 ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         val searchPlacement = rememberSecondaryPlacement(SecondaryPlacementRegion.SidebarHeader)
@@ -143,7 +144,7 @@ private fun NarrowSidebarHeaderTrailing(
                 modifier = Modifier.testTag("sidebar-header-search"),
             )
         }
-        if (showMainShortcut) NarrowMainChatButton(
+        NarrowMainChatButton(
             main = main,
             selected = mainSelected,
             onMain = onMain,
@@ -171,6 +172,15 @@ private fun NarrowMainChatButton(
     val mainEditTags = onEditTags?.takeIf { tagsPlacement.shown(SecondaryAction.MainEditTags) }
     val palette = PersonaTheme.palette
     val status = main?.conversationStatus()
+    val markKind = if (main != null && status != null) {
+        resolveSidebarRowMarkKind(
+            status = status,
+            backgroundOnly = main.isBackgroundOnly(),
+            backgroundWaiting = main.backgroundWaiting,
+        )
+    } else {
+        SidebarRowMarkKind.StatusDot
+    }
     val pending = main?.pendingInteractions ?: 0
     val title = stringResource(R.string.assistant_main_conversation)
     val actionsLabel = stringResource(R.string.assistant_conversation_actions)
@@ -210,12 +220,12 @@ private fun NarrowMainChatButton(
         }
         when {
             pending > 0 -> JBadge(pending, Modifier.align(Alignment.TopEnd))
-            status == Status.Working || status == Status.NeedsYou || status == Status.Unread -> JStatusDot(
+            status != null && (status == Status.Working || status == Status.NeedsYou || status == Status.Unread || markKind != SidebarRowMarkKind.StatusDot) -> JSidebarStatusMark(
                 status = status,
+                kind = markKind,
                 modifier = Modifier.align(Alignment.TopEnd).padding(top = Tokens.Space.xs, end = Tokens.Space.xs),
-                size = Tokens.Size.dotS,
-                spinning = status == Status.Working,
-                breathes = false,
+                dotSize = Tokens.Size.dotS,
+                iconSize = Tokens.Size.markXS,
             )
         }
     }
@@ -362,7 +372,6 @@ internal fun sidebarChatsFoldSummary(groups: ConversationGroups): SidebarChatsFo
     var unread = 0
     for (session in listed) {
         if (session.sessionId in groups.externalDirections) continue
-        if (groups.conversationHome(session)?.running == true) working = true
         when (session.conversationStatus()) {
             Status.Working -> working = true
             Status.NeedsYou -> if ((groups.counts[session.sessionId]?.needsYou ?: 0) == 0) directNeedsYou++
@@ -610,7 +619,6 @@ internal fun SidebarDrawerTopBar(
     onDiagnosticsMain: (() -> Unit)?,
     onFullSearch: () -> Unit,
     onFoldColumn: (() -> Unit)?,
-    showMainShortcut: Boolean = true,
 ) {
     LaunchedEffect(arranging) {
         if (arranging && searchVisible) onSearchVisibleChange(false)
@@ -636,7 +644,6 @@ internal fun SidebarDrawerTopBar(
             onCopyMain = onCopyMain,
             onEditMainTags = onEditMainTags,
             onDiagnosticsMain = onDiagnosticsMain,
-            showMainShortcut = showMainShortcut,
         )
         if (!arranging && (searchVisible || query.isNotBlank())) {
             NarrowSidebarInlineSearch(

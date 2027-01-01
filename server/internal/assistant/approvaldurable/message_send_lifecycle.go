@@ -76,12 +76,21 @@ type onRegisteredKey struct{}
 
 // WithOnRegistered attaches a one-shot callback invoked right after a sync prepared card is
 // persisted and registered in the live fleet map (before blocking for an owner click).
+// Any callback already attached to ctx runs first so nested observers compose cleanly.
 func WithOnRegistered(ctx context.Context, fn func()) context.Context {
 	if fn == nil {
 		return ctx
 	}
+	prev, _ := ctx.Value(onRegisteredKey{}).(func())
 	var once sync.Once
-	return context.WithValue(ctx, onRegisteredKey{}, func() { once.Do(fn) })
+	return context.WithValue(ctx, onRegisteredKey{}, func() {
+		once.Do(func() {
+			if prev != nil {
+				prev()
+			}
+			fn()
+		})
+	})
 }
 
 // NotifyOnRegistered triggers any callback installed via WithOnRegistered (idempotently).
@@ -89,6 +98,29 @@ func NotifyOnRegistered(ctx context.Context) {
 	if fn, ok := ctx.Value(onRegisteredKey{}).(func()); ok && fn != nil {
 		fn()
 	}
+}
+
+// FinalizeWaitOutcome reconciles a prepared card wait result while preserving outcome.Text
+// (for example, uncertain-execution diagnostics after owner approval) and stamping whether
+// a card was registered. Pre-registration failures with a live caller context wrap
+// approval.ErrNotApplied so callers can distinguish them from post-approval uncertainty.
+func FinalizeWaitOutcome(outcome approvalops.Outcome, waitErr, resultErr error, waiting, registered bool, callerErr error) (approvalops.Outcome, error) {
+	outcome.CardRegistered = registered
+	if errors.Is(waitErr, ErrApprovalClarifying) {
+		text := approvalops.ClarifyingText
+		if waiting {
+			text = approvalops.WaitingText
+		}
+		return approvalops.Outcome{Clarifying: true, Text: text, CardRegistered: true}, nil
+	}
+	err := waitErr
+	if err == nil {
+		err = resultErr
+	}
+	if err != nil && !registered && callerErr == nil && !errors.Is(err, approvalops.ErrNotApplied) && !errors.Is(err, approvalops.ErrStale) {
+		err = fmt.Errorf("%w: %w", approvalops.ErrNotApplied, err)
+	}
+	return outcome, err
 }
 
 type logicalConversationReader interface {
@@ -851,6 +883,12 @@ func (c *Component) finishLogicalInteractionRoute(ctx context.Context, id string
 	}
 }
 
+// abortJournal drives the journal abort through the host's current steps/port.
+func (c *Component) abortJournal(ctx context.Context, ix proto.Interaction) {
+	steps, jp := c.host.Journal()
+	steps.Aborted(jp, ctx, ix)
+}
+
 func (c *Component) abortJournalEntry(ctx context.Context, ix proto.Interaction, abortJournal func(context.Context, proto.Interaction)) {
 	if abortJournal != nil {
 		abortJournal(context.WithoutCancel(ctx), ix)
@@ -882,7 +920,7 @@ func (c *Component) finishWithdrawnOccurrence(ctx context.Context, ix proto.Inte
 		}
 		return matched, nil
 	}
-	if rerr := c.host.RecordEndBy(ix, "cancelled", db.EndedByWithdrawn, r); rerr != nil {
+	if rerr := c.host.RecordEndOccurrenceStrictBy(ix, "cancelled", db.EndedByWithdrawn, r); rerr != nil {
 		return false, rerr
 	}
 	return true, nil
@@ -1023,7 +1061,6 @@ func (c *Component) WithdrawMessageSend(
 	liveIx *proto.Interaction,
 	releaseAdmission func(),
 	p ResolvePort,
-	abortJournal func(context.Context, proto.Interaction),
 	onNonLiveFinalized func(proto.Interaction, proto.Resolution),
 ) (string, error) {
 	_, _, rec, err := c.AuthorizeMessageSendWithdraw(ctx, id, physM, physS, reason, liveIx, aliases)
@@ -1035,7 +1072,7 @@ func (c *Component) WithdrawMessageSend(
 		wait := held.Wait()
 		switch held.Found() {
 		case cardbook.WithdrawNone:
-			return c.WithdrawNonLiveMessageSend(ctx, id, reason, rec, time.Now().UTC(), abortJournal, onNonLiveFinalized)
+			return c.WithdrawNonLiveMessageSend(ctx, id, reason, rec, time.Now().UTC(), c.abortJournal, onNonLiveFinalized)
 		case cardbook.WithdrawSettled:
 			if releaseAdmission != nil {
 				releaseAdmission()
@@ -1321,11 +1358,10 @@ func (c *Component) HandleAsyncReserveFailure(ctx context.Context, id string, cr
 func (c *Component) CancelAsyncPlaceholder(
 	ctx context.Context,
 	ix proto.Interaction,
-	abortJournal func(context.Context, proto.Interaction),
 	finishCancel func(context.Context, proto.Interaction),
 ) {
 	if c.IsWithdrawn(ctx, ix.ID) {
-		abortJournal(ctx, ix)
+		c.abortJournal(ctx, ix)
 		return
 	}
 	c.CancelComposing(ctx, ix.ID, ix.CreatedAt)

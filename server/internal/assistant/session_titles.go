@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
@@ -17,17 +18,8 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// isGenericInteractionTitle reports whether title is empty or a generic placeholder
-// (e.g. "Persona", "Claude Code", "assistant") rather than a real conversation, direction, or task title.
-func isGenericInteractionTitle(title string) bool {
-	t := strings.TrimSpace(title)
-	if t == "" || t == "." {
-		return true
-	}
-	return strings.EqualFold(t, "persona") ||
-		strings.EqualFold(t, "claude code") ||
-		strings.EqualFold(t, "assistant")
-}
+// isGenericInteractionTitle: title names no conversation, direction or task.
+func isGenericInteractionTitle(title string) bool { return fleetinventory.GenericTitle(title) }
 
 func interactionTrackPolicyBlocked(pol sceneuse.TrackPolicy) bool {
 	return pol.Redacts() || pol.DeniesMainRead() || pol.ConfirmsOutbound()
@@ -41,7 +33,7 @@ func (s *Service) interactionSessionIsAssistant(machine string, sess proto.Sessi
 	if sess.Assistant {
 		return true
 	}
-	if m, ok := s.fleetMachine(machine); ok && fleetIsAssistant(m, sess) {
+	if m, ok := s.fleetMachineByID(machine, false); ok && fleetIsAssistant(m, sess) {
 		return true
 	}
 	return false
@@ -49,14 +41,7 @@ func (s *Service) interactionSessionIsAssistant(machine string, sess proto.Sessi
 
 // cachedDirectorySessionSupervised checks active task supervision strictly from loaded in-memory todo state (zero DB).
 func (s *Service) cachedDirectorySessionSupervised(machine, sid string) (supervised, loaded bool) {
-	key := [2]string{s.canonical(machine), sid}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	if !s.todos.loaded {
-		return false, false
-	}
-	t := s.todos.todos[s.todos.activeBySession[key]]
-	return t != nil && t.DoneAt == nil && t.Supervision != nil && t.Supervision.Supervisor != "", true
+	return s.todos.supervisionStatus([2]string{s.canonical(machine), sid})
 }
 
 // cachedHiddenByDirectory evaluates agents.hidden_dirs strictly from in-memory caches (zero DB, zero hub RPC).
@@ -94,7 +79,7 @@ func (s *Service) cachedHiddenByDirectory(machine string, sess proto.Session, ha
 	if len(patterns) == 0 {
 		return false
 	}
-	m, _ := s.fleetMachine(machine)
+	m, _ := s.fleetMachineByID(machine, false)
 	if home == "" {
 		home = m.Home
 	}
@@ -187,7 +172,7 @@ func (s *Service) interactionSpacePolicyBlocked(ctx context.Context, hintMachine
 		if !s.fleetOn() {
 			return s.session(ctx, mid, sid)
 		}
-		m, ok := s.fleetMachine(mid)
+		m, ok := s.fleetMachineByID(mid, false)
 		if !ok {
 			return proto.Session{}, false
 		}
@@ -283,6 +268,19 @@ func (s *Service) resolveInteractionLinkTitle(ix proto.Interaction, allowNonTask
 	return "", ""
 }
 
+// TitlePolicy decides from memory whether the title of session sid on machine is kept back from cards and lists about it: a Just me turn runs, its
+// directory is hidden, or it is in a space that is kept back. cwd is where the asker says it runs. known: an explicit cwd or space, the asker's or the
+// live node session's, let the space policy be verified. sess is that session, the zero one without hasSess.
+func (s *Service) TitlePolicy(machine, sid, cwd string) (sess proto.Session, hasSess, known, kept bool) {
+	if sess, hasSess = s.lookupNodeSession(machine, sid); !hasSess {
+		sess = proto.Session{}
+	}
+	space := runSpace(sess)
+	kept = s.meetingHooks().JustMeNow(machine, sid) || sess.HiddenByDirectory() || s.cachedHiddenByDirectory(machine, sess, hasSess, cwd) ||
+		s.cachedSpaceBlocked(identity.SpaceAt(cwd)) || s.cachedSpaceBlocked(space)
+	return sess, hasSess, cwd != "" || sess.Cwd != "" || space != "", kept
+}
+
 // resolveInteractionSessionTitleCached is the pure in-memory hot-path resolver used by withTask:
 // zero DB, zero hub RPC, zero map cloning, nil-hub safe, and fail-closed when space or main identity cannot be verified.
 func (s *Service) resolveInteractionSessionTitleCached(ix proto.Interaction) proto.Interaction {
@@ -298,25 +296,10 @@ func (s *Service) resolveInteractionSessionTitleCached(ix proto.Interaction) pro
 		return ix
 	}
 	ix = ix.WithOwnTitle(ix.SessionTitle) // it names nothing, until it is given a to-do's
-	if ix.Private || s.meetingHooks().JustMeNow(ix.MachineID, ix.SessionID) {
+	sess, hasSess, localSpaceKnown, kept := s.TitlePolicy(ix.MachineID, ix.SessionID, ix.Cwd)
+	if ix.Private || kept {
 		return ix
 	}
-	sess, hasSess := s.lookupNodeSession(ix.MachineID, ix.SessionID)
-	if (hasSess && sess.HiddenByDirectory()) || s.cachedHiddenByDirectory(ix.MachineID, sess, hasSess, ix.Cwd) {
-		return ix
-	}
-	if ix.Cwd != "" && s.cachedSpaceBlocked(identity.SpaceAt(ix.Cwd)) {
-		return ix
-	}
-	sessSpace := ""
-	if hasSess {
-		sessSpace = runSpace(sess)
-		if s.cachedSpaceBlocked(sessSpace) {
-			return ix
-		}
-	}
-	// Require explicit cwd or space on the interaction or live node session to verify space policy in-memory.
-	localSpaceKnown := ix.Cwd != "" || (hasSess && (sess.Cwd != "" || sessSpace != ""))
 	cfg, hasCfg := s.cachedSettingsRead()
 	isMain := cfg.Main != "" && ix.SessionID == cfg.Main
 	mainChecked := hasCfg || (hasSess && !s.interactionSessionIsAssistant(ix.MachineID, sess))
@@ -534,7 +517,7 @@ func (s *Service) feishuAgentPlaceParts(ctx context.Context, ix proto.Interactio
 	agent = transcript.Title(ix.SessionTitle)
 	sess, listed := s.nodeSession(ix.MachineID, ix.SessionID)
 	if listed {
-		if m, found := s.fleetMachine(ix.MachineID); found {
+		if m, found := s.fleetMachineByID(ix.MachineID, false); found {
 			sess.Assistant = fleetIsAssistant(m, sess)
 		}
 		if sess.HerdrTabName() != "" {
@@ -560,7 +543,7 @@ func (s *Service) feishuAgentPlaceParts(ctx context.Context, ix proto.Interactio
 	}
 	agent = clip(oneLine(agent), 70)
 	if ix.Kind == proto.IxScreen {
-		if m, ok := s.fleetMachine(ix.MachineID); ok && m.Name != "" {
+		if m, ok := s.fleetMachineByID(ix.MachineID, false); ok && m.Name != "" {
 			return agent, clip(oneLine(m.Name), 40), secondary
 		}
 	}

@@ -180,7 +180,7 @@ func TestHiddenDirectoryColdSupervision(t *testing.T) {
 	}
 	// Finish first-load publication before the synthetic database closes.
 	published := make(chan struct{})
-	ft.s.inOrder(func() { close(published) })
+	ft.s.logicalHistory().InOrder(func() { close(published) })
 	select {
 	case <-published:
 	case <-time.After(5 * time.Second):
@@ -251,8 +251,8 @@ func TestHiddenDirectoryKeepsStandingApproval(t *testing.T) {
 			ix.Questions[0].Options = []proto.QuestionOption{{Label: "Continue"}, {Label: "Not now"}}
 			ix.ToolInput, _ = json.Marshal(map[string]any{"questions": ix.Questions})
 			p := pendCard(e.s, cardbooktest.Card{Ix: ix})
-			e.s.record(ix)
-			e.s.announce(ix)
+			e.s.Record(ix)
+			e.s.Announce(ix)
 			record, err := database.InteractionRecord(t.Context(), ix.ID)
 			if err != nil {
 				t.Fatal(err)

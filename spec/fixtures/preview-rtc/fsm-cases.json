@@ -1,0 +1,247 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "negotiate_connected_degrade_close",
+      "capable": true,
+      "timeout_ms": 4000,
+      "initial": {
+        "state": "idle",
+        "reason": ""
+      },
+      "steps": [
+        {
+          "op": "offer",
+          "at_ms": 0,
+          "epoch": 1,
+          "generation": 1,
+          "state": "connecting",
+          "accepted": true,
+          "reason": ""
+        },
+        {
+          "op": "answer",
+          "at_ms": 500,
+          "epoch": 1,
+          "generation": 2,
+          "state": "connecting",
+          "accepted": true,
+          "reason": ""
+        },
+        {
+          "op": "candidate",
+          "at_ms": 1000,
+          "epoch": 1,
+          "generation": 3,
+          "state": "connecting",
+          "accepted": true,
+          "reason": ""
+        },
+        {
+          "op": "connected",
+          "at_ms": 1500,
+          "epoch": 1,
+          "generation": 4,
+          "state": "webrtc",
+          "accepted": true,
+          "reason": ""
+        },
+        {
+          "op": "degrade",
+          "at_ms": 1500,
+          "epoch": 1,
+          "generation": 5,
+          "degrade_reason": "error",
+          "state": "degraded_cdp",
+          "accepted": true,
+          "reason": "error"
+        },
+        {
+          "op": "offer",
+          "at_ms": 1500,
+          "epoch": 1,
+          "generation": 6,
+          "state": "degraded_cdp",
+          "accepted": true,
+          "reason": "error"
+        },
+        {
+          "op": "close",
+          "at_ms": 1500,
+          "state": "closed",
+          "reason": "closed"
+        },
+        {
+          "op": "close",
+          "at_ms": 1500,
+          "state": "closed",
+          "reason": "closed"
+        }
+      ]
+    },
+    {
+      "name": "ice_timeout_bounded",
+      "capable": true,
+      "timeout_ms": 4000,
+      "initial": {
+        "state": "idle",
+        "reason": ""
+      },
+      "steps": [
+        {
+          "op": "offer",
+          "at_ms": 0,
+          "epoch": 1,
+          "generation": 1,
+          "state": "connecting",
+          "accepted": true,
+          "reason": ""
+        },
+        {
+          "op": "candidate",
+          "at_ms": 3500,
+          "epoch": 1,
+          "generation": 2,
+          "state": "connecting",
+          "accepted": true,
+          "reason": ""
+        },
+        {
+          "op": "tick",
+          "at_ms": 4000,
+          "state": "degraded_cdp",
+          "reason": "ice_timeout"
+        },
+        {
+          "op": "connected",
+          "at_ms": 4000,
+          "epoch": 1,
+          "generation": 3,
+          "state": "degraded_cdp",
+          "accepted": true,
+          "reason": "ice_timeout"
+        }
+      ]
+    },
+    {
+      "name": "capability_absent_falls_back",
+      "capable": false,
+      "timeout_ms": 4000,
+      "initial": {
+        "state": "degraded_cdp",
+        "reason": "capability_absent"
+      },
+      "steps": [
+        {
+          "op": "offer",
+          "at_ms": 0,
+          "epoch": 1,
+          "generation": 1,
+          "state": "degraded_cdp",
+          "accepted": true,
+          "reason": "capability_absent"
+        },
+        {
+          "op": "connected",
+          "at_ms": 10,
+          "epoch": 1,
+          "generation": 2,
+          "state": "degraded_cdp",
+          "accepted": true,
+          "reason": "capability_absent"
+        },
+        {
+          "op": "close",
+          "at_ms": 10,
+          "state": "closed",
+          "reason": "closed"
+        }
+      ]
+    },
+    {
+      "name": "stale_generation_and_epoch_rejected",
+      "capable": true,
+      "timeout_ms": 4000,
+      "initial": {
+        "state": "idle",
+        "reason": ""
+      },
+      "steps": [
+        {
+          "op": "offer",
+          "at_ms": 0,
+          "epoch": 2,
+          "generation": 5,
+          "state": "connecting",
+          "accepted": true
+        },
+        {
+          "op": "connected",
+          "at_ms": 100,
+          "epoch": 2,
+          "generation": 5,
+          "state": "connecting",
+          "accepted": false,
+          "changed": false
+        },
+        {
+          "op": "answer",
+          "at_ms": 100,
+          "epoch": 1,
+          "generation": 99,
+          "state": "connecting",
+          "accepted": false,
+          "changed": false
+        },
+        {
+          "op": "answer",
+          "at_ms": 100,
+          "epoch": 2,
+          "generation": 4,
+          "state": "connecting",
+          "accepted": false,
+          "changed": false
+        },
+        {
+          "op": "connected",
+          "at_ms": 200,
+          "epoch": 2,
+          "generation": 6,
+          "state": "webrtc",
+          "accepted": true,
+          "reason": ""
+        },
+        {
+          "op": "offer",
+          "at_ms": 300,
+          "epoch": 3,
+          "generation": 1,
+          "state": "webrtc",
+          "accepted": true,
+          "reason": ""
+        }
+      ]
+    },
+    {
+      "name": "unknown_degrade_reason_normalizes_to_error",
+      "capable": true,
+      "timeout_ms": 1000,
+      "initial": {
+        "state": "idle",
+        "reason": ""
+      },
+      "steps": [
+        {
+          "op": "degrade",
+          "at_ms": 0,
+          "epoch": 1,
+          "generation": 1,
+          "degrade_reason": "bogus",
+          "state": "degraded_cdp",
+          "accepted": true,
+          "reason": "error"
+        }
+      ]
+    }
+  ]
+}

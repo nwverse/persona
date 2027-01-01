@@ -6,10 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
-	"strings"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -20,6 +16,9 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"slices"
+	"strings"
+	"time"
 )
 
 // Automatic cross-machine failover (#15119): moves main, leaders, and default routines when a computer stays offline.
@@ -126,7 +125,7 @@ func (s *Service) machineFallbackEvidence(ctx context.Context, machine, id strin
 	return mf, true
 }
 
-func (s *Service) machineFallbackValid(ctx context.Context, machine, id string, c *db.LogicalConversation, p logicalSwitchRequest) bool {
+func (s *Service) machineFallbackValid(ctx context.Context, machine, id string, c *db.LogicalConversation, p convswitch.LogicalSwitchRequest) bool {
 	mf := p.MachineFallback
 	onTarget := func(name string) bool { return s.physicalSameMachine(name, p.MachineID) }
 	if mf == nil || mf.TargetMachine != p.MachineID || !s.isFailoverEligibleOffline(ctx, machine, id) ||
@@ -142,7 +141,7 @@ func (s *Service) machineFallbackValid(ctx context.Context, machine, id string, 
 		current.History == mf.History && current.TailSeq == mf.TailSeq
 }
 
-func (s *Service) machineFallbackReady(ctx context.Context, c *db.LogicalConversation, p logicalSwitchRequest) bool {
+func (s *Service) machineFallbackReady(ctx context.Context, c *db.LogicalConversation, p convswitch.LogicalSwitchRequest) bool {
 	target, err := s.logicalTarget(ctx, p.MachineID, p.Launcher)
 	if err != nil || !target.SupervisionPolicy {
 		return false
@@ -155,7 +154,7 @@ func (s *Service) cancelMachineFallback(ctx context.Context, st logicalhistory.L
 	op := c.Switch
 	cancelled, err := st.CancelConversationSwitch(ctx, c.MachineID, c.SessionID, op.OperationID, op.ExpectedEpoch, "machine failover conditions changed")
 	if cancelled {
-		s.afterLogicalSwitchCancel(ctx, st, c.MachineID, c.SessionID)
+		s.logicalHistory().AfterLogicalSwitchCancel(ctx, st, c.MachineID, c.SessionID)
 	}
 	return err
 }
@@ -244,7 +243,7 @@ func (s *Service) machineFallbackSweep(ctx context.Context, now time.Time) {
 			continue
 		}
 		if !known {
-			row = proto.Session{MachineID: machine, SessionID: id, Assistant: true, LogicalPlaceholder: true, Launcher: cfg.Launcher, PermissionMode: cmp.Or(cfg.DefaultPermissionMode, "default")}
+			row = proto.Session{MachineID: machine, SessionID: id, Assistant: true, LogicalPlaceholder: true, Launcher: cfg.Launcher, PermissionMode: cmp.Or(cfg.Permissions.DefaultMode(), "default")}
 		}
 		before := models.ExecutionNow(machine, row, c)
 		if before.Machine != evidence.SourceMachine || proto.IsAgyAccountLauncher(before.Launcher) {
@@ -291,7 +290,7 @@ func (s *Service) settleMachineFallbacks(ctx context.Context, state *convswitch.
 // wakeRelaysFor clears delivery backoff for sid and immediately drains its queued relay messages
 // after a cross-machine failover rebind.
 func (s *Service) wakeRelaysFor(machine, sid string) {
-	if !s.delivery().Woken(context.Background(), sid) {
+	if !s.relays.Woken(context.Background(), sid) {
 		return
 	}
 	row := proto.Session{MachineID: machine, SessionID: sid, Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle}
@@ -305,32 +304,6 @@ func (s *Service) wakeRelaysFor(machine, sid string) {
 		}
 	}
 	s.drainRelays(machine, []proto.Session{row})
-}
-
-// machineFallbackScheduleMachine returns a backup computer for an unbound default scheduled
-// routine when defMachine has been offline past assistant.machine_fallback_minutes.
-func (s *Service) machineFallbackScheduleMachine(ctx context.Context, defMachine string, now time.Time) string {
-	cfg := s.settings(ctx)
-	fallbacks := cfg.Fallbacks.Machines()
-	if len(fallbacks) == 0 || defMachine == "" {
-		return defMachine
-	}
-	if !s.machinePhysicallyOffline(ctx, defMachine) {
-		return defMachine
-	}
-	offlineAt, tracked := s.nodeOfflineSince(defMachine)
-	if !tracked || now.Sub(offlineAt) < machineFallbackThreshold(cfg) {
-		return defMachine
-	}
-	for _, cand := range fallbacks {
-		if cand == "" || cand == defMachine {
-			continue
-		}
-		if s.machinePhysicallyOnline(ctx, cand) {
-			return cand
-		}
-	}
-	return defMachine
 }
 
 // ---- assistant.machine_fallbacks and assistant.machine_fallback_minutes in persona_settings ----

@@ -104,8 +104,9 @@ nonisolated enum NotificationActions {
 
     /// Whether a button may settle the displayed occurrence: not one its task's supervisor holds, not one marked
     /// read-only (`terminal_only` / `question_source_unavailable`, #41220), not a same-ID replacement the app already
-    /// knows about, and never a silent Allow for cards requiring interactive input, sender selection, or full-card
-    /// review (`requires_review: true`). An unknown card is checked against the hub before Allow (`resolveAction`).
+    /// knows about, and never a silent Allow for cards requiring interactive input, sender selection, full-card
+    /// review (`requires_review: true`), or any outward message card. An unknown card is checked against the hub
+    /// before Allow (`resolveAction`).
     static func answerable(_ id: String, occurrence: String? = nil, action: String? = nil,
                            requiresReview: Bool = false, among cards: some Sequence<Interaction>) -> Bool {
         let isQuickApprove = action == allow || action == approvePlan
@@ -114,7 +115,7 @@ nonisolated enum NotificationActions {
             if let occurrence, card.createdAtWire != occurrence { return false }
             if !card.answerableHere { return false }
             if card.codexSourceBlock != nil { return false }
-            if isQuickApprove, card.requiresInput { return false }
+            if isQuickApprove, !card.allowsQuickApproval { return false }
         }
         return true
     }
@@ -201,6 +202,7 @@ nonisolated enum NotificationActions {
                 try await $0.send(key, text: text, clientMsgID: id.uuidString, opID: id)
             }
         } catch {
+            if BotBlocked.refused(error) { await AppModel.shared.keepAsDraft(text, for: key) }
             await reportFailure(id: id.uuidString, title: failureTitle(action: reply), error: error)
         }
     }

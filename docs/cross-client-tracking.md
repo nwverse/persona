@@ -23,6 +23,7 @@
 | [inbox-twin-computer-and-retry](#inbox-twin-computer-and-retry) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [workspace-project-groups](#workspace-project-groups) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [orca-bot-rows](#orca-bot-rows) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `gap` |
+| [orca-bot-chats](#orca-bot-chats) | `P2` | `feature` | `shipped` | `gap` | `gap` | `gap` | `gap` |
 | [reply-visualizations](#reply-visualizations) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [rewind-any-point](#rewind-any-point) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 | [selective-background-unread](#selective-background-unread) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
@@ -33,6 +34,7 @@
 | [progressive-context-inspector](#progressive-context-inspector) | `P2` | `feature` | `gap` | `experiment` | `gap` | `gap` | `experiment` |
 | [persona-chat-total](#persona-chat-total) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `experiment` |
 | [subscription-quota-account-label](#subscription-quota-account-label) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
+| [verified-queue-handoff](#verified-queue-handoff) | `P1` | `sync-fix` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
 | [quiet-relay-deliver-now](#quiet-relay-deliver-now) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `gap` | `experiment` |
 | [park-watch-auto-approve](#park-watch-auto-approve) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `experiment` |
 | [task-dependencies-and-one-todo-home](#task-dependencies-and-one-todo-home) | `P1` | `sync-fix` | `gap` | `gap` | `gap` | `gap` | `experiment` |
@@ -101,6 +103,7 @@
 | [partial-plan-dismissal](#partial-plan-dismissal) | `P2` | `sync-fix` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [assistant-computer-migration](#assistant-computer-migration) | `P1` | `feature` | `experiment` | `experiment` | `experiment` | `gap` | `gap` |
 | [passed-up-conversation-cards](#passed-up-conversation-cards) | `P1` | `sync-fix` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
+| [machine-work-dir](#machine-work-dir) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
 
 ## Item profiles
 
@@ -187,6 +190,28 @@
    - Issues: [#41188](https://github.com/nwverse/persona/issues/41188)
    - Paths: `server/internal/agents/bot_row.go`, `server/internal/extmgr/orcabots_rows.go`, `server/internal/node/agentexec/termhost/orcahost/roster.go`, `spec/fixtures/agent-bots/rows.json`
 
+### orca-bot-chats
+
+**Title:** Open the bot chat that asks, switch between a bot's chats and start a new one · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Open the session each entry of `bot.waiting` names, and say so when one names none (docs/protocol/protocol.md, "An Orca bot's row"). A normal tap still opens the Home Chat.
+   - Keep the server's order of the bots, and take the filter for those that wait and its count from `state=needs_you`, never from unread.
+   - Name the bot and the chat on Inbox cards (`interaction.bot`, `session_title`) and in the chat's header.
+   - List, open and start a bot's chats only when `chatsAvailable` and `canCreate` say so ("A bot's chats"), one kept `clientId` for each new chat.
+2. **Impact**: People with several bots reach the question that waits in one step, find a bot's other chats, and start one from any of their apps without making two.
+3. **Rollout**: The header's chat switcher (`core/conversation.bot-chats`) starts hidden on every client. Rows of an older server name no waiting chats and offer none of the new actions; clients then open the Home Chat as before.
+4. **Client status**:
+   - **Server** (`shipped`): Rows, order, counts, chat list and one chat per request, measured on an isolated Orca 1.4.327 (#50238).
+   - **Web** (`gap`): In review as #50325 (#50239).
+   - **iOS** (`gap`): In review as #50297 (#50237).
+   - **Android** (`gap`): Merged in #50313, with #50642, #50652 and #50724 (#50240). The chat switcher is off by default. Not verified on a phone yet.
+   - **Harmony** (`gap`): No Bots list yet.
+5. **Exit bar**: Every client that lists bots reaches a question in the Home Chat, a side chat and a closed chat, and a new chat asked for twice or without an answer is one chat.
+6. **Evidence**:
+   - Issues: [#50237](https://github.com/nwverse/persona/issues/50237), [#50238](https://github.com/nwverse/persona/issues/50238), [#50239](https://github.com/nwverse/persona/issues/50239), [#50240](https://github.com/nwverse/persona/issues/50240)
+   - Paths: `server/internal/agents/bot_chats.go`, `server/internal/node/agentexec/termhost/orcahost/botchats.go`, `spec/fixtures/agent-bots/chats.json`, `spec/fixtures/agent-bots/order.json`
+
 ### reply-visualizations
 
 **Title:** Draw HTML visualization pages in a reply · **Priority:** `P2` · **Kind:** `feature`
@@ -227,7 +252,7 @@
 5. **Exit bar**: Every client replays rewind_points.json.
 6. **Evidence**:
    - Issues: [#40310](https://github.com/nwverse/persona/issues/40310), [#41719](https://github.com/nwverse/persona/issues/41719)
-   - Paths: `server/internal/transcript/rewind_point.go`, `server/internal/node/assistant_rewind.go`, `apple/Shared/RewindPoints.swift`, `apple/Persona/Views/Rewind/RewindPointSheet.swift`, `web/src/lib/rewind-points.ts`, `web/src/pages/rewind/RewindPicker.tsx`, `spec/fixtures/rewind-edit/rewind_points.json`
+   - Paths: `server/internal/transcript/rewind_point.go`, `server/internal/node/assistant/rewind.go`, `apple/Shared/RewindPoints.swift`, `apple/Persona/Views/Rewind/RewindPointSheet.swift`, `web/src/lib/rewind-points.ts`, `web/src/pages/rewind/RewindPicker.tsx`, `spec/fixtures/rewind-edit/rewind_points.json`
 
 ### selective-background-unread
 
@@ -388,7 +413,27 @@
 5. **Exit bar**: Verify and ship the server and Web change; add native secondary-label rendering or record a product decision.
 6. **Evidence**:
    - Issues: [#28999](https://github.com/nwverse/persona/issues/28999), [#30829](https://github.com/nwverse/persona/issues/30829)
-   - Paths: `server/internal/proto/usagewindows.go`, `server/internal/node/usagewindows_codex.go`, `integrations/antigravity/src/usage.ts`, `web/src/views/UsagePopover.tsx`, `harmony/entry/src/main/ets/core/SubscriptionQuota.ts`, `harmony/entry/src/main/ets/components/FoldInspectorPanel.ets`, `harmony/entry/src/main/ets/models/ResourcesModel.ets`, `harmony/entry/src/main/ets/models/MachineSubscriptionUsage.ets`, `harmony/entry/src/main/ets/components/MachineSubscriptionCards.ets`, `harmony/entry/src/main/ets/core/ResourcesCore.ts`, `harmony/entry/src/main/ets/components/ResourcesPage.ets`, `harmony/tests/subscription-usage.test.mjs`, `harmony/tests/overview-resources.test.mjs`, `docs/server/usage-windows.md`
+   - Paths: `server/internal/proto/usagewindows.go`, `server/internal/node/agentexec/usagequota/codex.go`, `integrations/antigravity/src/usage.ts`, `web/src/views/UsagePopover.tsx`, `harmony/entry/src/main/ets/core/SubscriptionQuota.ts`, `harmony/entry/src/main/ets/components/FoldInspectorPanel.ets`, `harmony/entry/src/main/ets/models/ResourcesModel.ets`, `harmony/entry/src/main/ets/models/MachineSubscriptionUsage.ets`, `harmony/entry/src/main/ets/components/MachineSubscriptionCards.ets`, `harmony/entry/src/main/ets/core/ResourcesCore.ts`, `harmony/entry/src/main/ets/components/ResourcesPage.ets`, `harmony/tests/subscription-usage.test.mjs`, `harmony/tests/overview-resources.test.mjs`, `docs/server/usage-windows.md`
+
+### verified-queue-handoff
+
+**Title:** Keep queued follow-ups through a temporary read failure · **Priority:** `P1` · **Kind:** `sync-fix`
+
+1. **Client changes** (`sync-fix`):
+   - Retain claimed queue receipts when capabilities.queue_unverified is true and hide stale actions until the next verified snapshot.
+   - Pass the displayed queue_revision as expected_queue_revision on Send now, including confirmation retries.
+2. **Impact**: A long turn can outlive the queue projection. A later submission can carry the same text as the one the owner saw.
+3. **Rollout**: Update Web and the node together. A guarded Codex node refreshes and refuses an unversioned Send now request.
+4. **Client status**:
+   - **Server** (`experiment`): Renew live projections, report uncertainty and compare a click with the ordered submission IDs under the write lock.
+   - **Web** (`experiment`): Preserve the displayed revision and keep claimed rows through an unverified full snapshot.
+   - **iOS** (`gap`): Verify native queue handoff and forward the displayed revision for Codex Send now.
+   - **Android** (`gap`): Verify native queue handoff and forward the displayed revision for Codex Send now.
+   - **Harmony** (`gap`): Verify native queue handoff and forward the displayed revision for Codex Send now.
+5. **Exit bar**: Verify that each client retains queued evidence through a failed read and refuses a changed head.
+6. **Evidence**:
+   - Issues: [#21867](https://github.com/nwverse/persona/issues/21867), [#40262](https://github.com/nwverse/persona/issues/40262)
+   - Paths: `server/internal/proto/codex.go`, `server/internal/node/agentexec/codex/codexcache/renewal_test.go`, `web/src/views/chat/ChatView.queue-restore.test.tsx`, `web/src/views/chat/QueuePanel.send-now-background.test.tsx`
 
 ### quiet-relay-deliver-now
 
@@ -809,12 +854,12 @@
    - **Server** (`n/a`): Server owns HTTP/WebSocket event streams and replay contracts; `native/app-core` is a shared client-side Rust core library for mobile platforms.
    - **Web** (`n/a`): Web runs TypeScript in the browser/Electron renderer and does not embed the native mobile `native/app-core` FFI library.
    - **iOS** (`gap`): `ProductionContinuityShadow.swift` links `PersonaCore` in `#if DEBUG && os(iOS)` shadow mode only; Release builds remain on Swift continuity code.
-   - **Android** (`gap`): `RustContinuityAdapter.kt` exists and runs in DEBUG/tests, but Release `ContinuityAdapters.kt` hardcodes `KotlinContinuityAdapter`.
-   - **Harmony** (`shipped`): `CoreContinuityDriver.ts`, `NativeCore.ets`, `PersonaCore.ts`, and `TranscriptModel.ets` drive production chat continuity, gap-fill recovery, `ListOp` item deltas, and snapshot continuity through `native/app-core` (`libpersona_core_ohos.so`), alongside `CoreProjections.ts` and `AgentListAdapter.ts`.
+   - **Android** (`gap`): `RustContinuityAdapter.kt` and the opt-in `ShadowSyncDriverAdapter.kt` compare with Kotlin in DEBUG/tests. Release keeps `KotlinContinuityAdapter` and `OkHttpHubConnection` authoritative.
+   - **Harmony** (`shipped`): `CoreContinuityDriver.ts` drives chat continuity and snapshot recovery. `CoreSyncDriver.ts` supplies event socket retry and cursor decisions through the same `libpersona_core_ohos.so` registry with a TypeScript fallback. `CoreProjections.ts` and `AgentListAdapter.ts` handle projections.
 5. **Exit bar**: iOS, Android, and Harmony Release builds drive production chat continuity and recovery through `native/app-core` with zero shadow parity regressions.
 6. **Evidence**:
-   - Issues: [#6793](https://github.com/nwverse/persona/issues/6793)
-   - Paths: `native/app-core/Cargo.toml`, `apple/Persona/App/ProductionContinuityShadow.swift`, `apple/Packages/PersonaCore/Sources/PersonaCore/CoreContinuityShadow.swift`, `android/core/data/src/release/kotlin/persona/core/data/ContinuityAdapters.kt`, `android/core/data/src/main/kotlin/persona/core/data/RustContinuityAdapter.kt`, `harmony/entry/src/main/ets/core/CoreContinuityDriver.ts`, `harmony/entry/src/main/ets/core/CoreProjections.ts`, `harmony/entry/src/main/ets/core/PersonaCore.ts`, `harmony/entry/src/main/ets/core/AgentListAdapter.ts`, `harmony/entry/src/main/ets/platform/NativeCore.ets`, `harmony/entry/src/main/ets/models/TranscriptModel.ets`, `docs/plans/plan-rust-core.md`
+   - Issues: [#6793](https://github.com/nwverse/persona/issues/6793), [#51872](https://github.com/nwverse/persona/issues/51872)
+   - Paths: `native/app-core/Cargo.toml`, `harmony/entry/src/main/ets/core/CoreSyncDriver.ts`, `harmony/entry/src/main/ets/models/ClientConnectionController.ets`, `android/core/data/src/debug/kotlin/persona/core/data/ShadowSyncDriverAdapter.kt`, `apple/Persona/App/ProductionContinuityShadow.swift`, `apple/Packages/PersonaCore/Sources/PersonaCore/CoreContinuityShadow.swift`, `android/core/data/src/release/kotlin/persona/core/data/ContinuityAdapters.kt`, `android/core/data/src/main/kotlin/persona/core/data/RustContinuityAdapter.kt`, `harmony/entry/src/main/ets/core/CoreContinuityDriver.ts`, `harmony/entry/src/main/ets/core/CoreProjections.ts`, `harmony/entry/src/main/ets/core/PersonaCore.ts`, `harmony/entry/src/main/ets/core/AgentListAdapter.ts`, `harmony/entry/src/main/ets/platform/NativeCore.ets`, `harmony/entry/src/main/ets/models/TranscriptModel.ets`, `docs/plans/plan-rust-core.md`
 
 ### extension-client-platforms
 
@@ -1362,7 +1407,7 @@
 5. **Exit bar**: An update shows an owner version, keeps its original link and allows a restore while the page is active.
 6. **Evidence**:
    - Issues: [#26440](https://github.com/nwverse/persona/issues/26440), [#26444](https://github.com/nwverse/persona/issues/26444), [#26825](https://github.com/nwverse/persona/issues/26825)
-   - Paths: `server/internal/hub/artifacts_http.go`, `server/internal/hub/artifacts_test.go`, `web/src/views/artifacts/PublishedPages.tsx`, `apple/Persona/Views/WebPublishing/UploadArtifactModel.swift`, `harmony/entry/src/main/ets/components/WebPublishPage.ets`, `harmony/entry/src/main/ets/core/WebPublish.ts`, `harmony/tests/web-publish-versions.test.mjs`
+   - Paths: `server/internal/hub/artifacts/artifacts_http.go`, `server/internal/hub/artifacts_test.go`, `web/src/views/artifacts/PublishedPages.tsx`, `apple/Persona/Views/WebPublishing/UploadArtifactModel.swift`, `harmony/entry/src/main/ets/components/WebPublishPage.ets`, `harmony/entry/src/main/ets/core/WebPublish.ts`, `harmony/tests/web-publish-versions.test.mjs`
 
 ### published-pages-owner-device-enrollment
 
@@ -1381,7 +1426,7 @@
 5. **Exit bar**: Every client with a Published pages screen explains `owner_enrollment_required` with who can allow the device and a Retry, in its own localized text.
 6. **Evidence**:
    - Issues: [#27892](https://github.com/nwverse/persona/issues/27892), [#27909](https://github.com/nwverse/persona/issues/27909)
-   - Paths: `server/internal/db/owner_subjects.go`, `server/internal/hub/artifacts_http.go`, `web/src/views/artifacts/PublishedPages.tsx`, `web/src/views/artifacts/ArtifactSignIn.tsx`, `docs/server/web-publishing.md`, `harmony/entry/src/main/ets/core/WebPublish.ts`, `harmony/entry/src/main/ets/components/WebPublishPage.ets`, `harmony/tests/wave47-automation-guards-enrollment.test.mjs`
+   - Paths: `server/internal/db/owner_subjects.go`, `server/internal/hub/artifacts/artifacts_http.go`, `web/src/views/artifacts/PublishedPages.tsx`, `web/src/views/artifacts/ArtifactSignIn.tsx`, `docs/server/web-publishing.md`, `harmony/entry/src/main/ets/core/WebPublish.ts`, `harmony/entry/src/main/ets/components/WebPublishPage.ets`, `harmony/tests/wave47-automation-guards-enrollment.test.mjs`
 
 ### meeting-bot-attendance-switch
 
@@ -1780,6 +1825,7 @@
 1. **Client changes** (`sync-fix`):
    - List a card passed up to the owner (no longer `delegating`, with `delegate` words) from another Persona conversation in the main chat's Needs you, count it once and answer it in place.
    - Keep a card its reviewer still holds, and a question asked of the owner in that conversation, out of the main chat.
+   - Keep out a card whose asking session is muted, by itself or with its space, or hidden, by an Agent-folder rule or by hand, as `persona_cards` does.
 2. **Impact**: A direction's question no longer waits unseen after the main chat was told that the user is asked.
 3. **Rollout**: The rule reads existing wire fields, so no hub change is needed and older clients keep today's behavior.
 4. **Client status**:
@@ -1792,3 +1838,25 @@
 6. **Evidence**:
    - Issues: [#49160](https://github.com/nwverse/persona/issues/49160)
    - Paths: `spec/fixtures/passed-up-cards/cases.json`, `web/src/lib/main-chat-cards.ts`, `android/core/domain/src/main/kotlin/persona/core/domain/tasks/TrayNeedsYou.kt`
+
+### machine-work-dir
+
+**Title:** Per-computer work folder setting · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Show the computer's active work folder, source badge (default, custom, environment override, or degraded), and any pending restart change inside a collapsed Advanced group in the computer's Configuration section.
+   - Call `GET`/`PUT /api/v1/machines/{mid}/work-dir` (capability `work_dir_v1`) with `{"path": "<absolute path>"}` to save or `{"path": ""}` to reset to default; never switch live and explain that existing files are not moved automatically.
+   - Disable editing with a clear reason when offline, unsupported (`node_outdated` / missing route), read-only, or overridden by `PERSONA_WORK_DIR`, and map structured error codes cleanly.
+2. **Impact**: People on multi-drive computers can keep large rebuildable work trees (`scratch/`, `task-workspaces/`, `repos/`) outside the Persona state directory and recover remotely from a degraded config.
+3. **Rollout**: Opt-in per-computer setting under Configuration › Advanced (collapsed by default); untouched installs keep the default state directory with no behavior change.
+4. **Client status**:
+   - **Server** (`shipped`): PR 1 (#51165) and PR 2a (#51272) add `machine.work_dir.get`/`set` (`work_dir_v1`), manager relay `GET`/`PUT /api/v1/machines/{mid}/work-dir`, strict path/junction validation, and recoverable degraded startup.
+   - **Web** (`shipped`): Collapsed Advanced disclosure on MachineDetail Configuration tab with `WorkDirSetting`, `useWorkDir` request fencing, localized error mapping (`en`/`zh-Hans`/`ja`), and full unit/fencing tests.
+   - **iOS** (`gap`): Follow-up slice will expose the per-computer work folder setting in native machine configuration.
+   - **Android** (`gap`): Follow-up slice will expose the per-computer work folder setting in native machine configuration.
+   - **Harmony** (`gap`): Follow-up slice will expose the per-computer work folder setting in native machine configuration.
+   - **Desktop**: Web client covers desktop usage inside MachineDetail; native follow-up is not yet scheduled.
+5. **Exit bar**: Clients read and write `/api/v1/machines/{mid}/work-dir` with restart-deferred semantics, degraded recovery, and clear offline/unsupported/env-override states.
+6. **Evidence**:
+   - Issues: [#51147](https://github.com/nwverse/persona/issues/51147), [#51165](https://github.com/nwverse/persona/issues/51165), [#51272](https://github.com/nwverse/persona/issues/51272)
+   - Paths: `server/internal/proto/machine_work_dir.go`, `server/internal/devices/work_dir.go`, `server/internal/node/machineops/work_dir_setting.go`, `web/src/views/machines/WorkDirSetting.tsx`, `web/src/views/machines/useWorkDir.ts`, `web/src/views/machines/MachineDetail.tsx`

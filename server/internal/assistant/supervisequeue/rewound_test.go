@@ -17,11 +17,11 @@ import (
 func TestEverySupervisionKindSaysWhatSettlesIt(t *testing.T) {
 	followedUp := []string{"check", "failed", "inbox", "leader_stuck", "mergetrain_turn", "owner_cannot_answer", "owner_words", "park_decided", "pr_merged", "recovered",
 		"report", "started"}
-	files, err := filepath.Glob("../*.go")
+	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	constant, kinds := regexp.MustCompile(`\bsig[A-Z]\w*\s*=\s*"([a-z_]+)"`), []string{}
+	constant, kinds := regexp.MustCompile(`\bSig[A-Z]\w*\s*=\s*"([a-z_]+)"`), []string{}
 	for _, name := range files {
 		if strings.HasSuffix(name, "_test.go") {
 			continue
@@ -35,7 +35,7 @@ func TestEverySupervisionKindSaysWhatSettlesIt(t *testing.T) {
 		}
 	}
 	if len(kinds) < 50 {
-		t.Fatalf("found %d kinds in the assistant's source", len(kinds))
+		t.Fatalf("found %d kinds in the source", len(kinds))
 	}
 	for _, kind := range kinds {
 		if listed := slices.Contains(followedUp, kind); listed != (SettledBy(kind, false, false) == ByFollowUp()) {

@@ -4,6 +4,9 @@ import java.util.Locale
 import persona.core.contracts.Interaction
 import persona.core.contracts.NotifyEvent
 import persona.core.contracts.parseTime
+import persona.core.domain.answer.blocksQuickAllow
+import persona.core.domain.answer.hasFieldsForm
+import persona.core.domain.answer.requiresFullPreviewReview
 import persona.spacepro.state.PopupSuppression
 
 /** Where a resident card appears in space. */
@@ -187,12 +190,13 @@ class SpatialPopupCardRouter(
             val interaction = pendingInteractions.firstOrNull { it.id == interactionId }
             // The hub broadcasts the interaction first and opens the alert lease with this event. A receipt sent for a
             // card that was already on screen arrived before the lease existed, so it is repeated here.
-            repeatReceiptIfShown(interactionId)
             if (interaction != null) {
-                val item = popupItemFromInteraction(interaction, nowMs)
-                    ?: return PopupDecision.Ignored("filtered_interaction")
-                return enqueue(item, nowMs, suppression)
+                // Route through onInteractionEvent so same-ID projection changes replace and filtered updates drop
+                // stale cards exactly like a live interaction event; a filtered update never repeats a receipt.
+                if (popupItemFromInteraction(interaction, nowMs) != null) repeatReceiptIfShown(interactionId)
+                return onInteractionEvent(interaction, nowMs, suppression)
             }
+            repeatReceiptIfShown(interactionId)
             val id = interactionId.takeIf { it.isNotEmpty() }
                 ?: event.id?.trim()?.takeIf { it.isNotEmpty() }
                 ?: deliveryId
@@ -260,11 +264,26 @@ class SpatialPopupCardRouter(
         nowMs: Long,
         suppression: PopupSuppression = state.suppression,
     ): PopupDecision {
-        val item = popupItemFromInteraction(interaction, nowMs) ?: return PopupDecision.Ignored("filtered_interaction")
+        val item = popupItemFromInteraction(interaction, nowMs)
+        if (item == null) {
+            // A later update can make an already pending card filtered (display mirror or supervisor-held); drop the
+            // stale resident item so it cannot linger with an older approval surface.
+            if (state.pendingItems.any { it.id == interaction.id }) {
+                removeItem(interaction.id, PopupHideReason.Resolved, nowMs)
+            }
+            return PopupDecision.Ignored("filtered_interaction")
+        }
         val existing = state.pendingItems.firstOrNull { it.id == item.id }
         if (existing != null) {
             // A notify frame can overtake the interaction; its placeholder has no actions, so the full card replaces it.
-            if (existing.source == PopupSource.Interaction) return PopupDecision.Duplicate(item.id)
+            if (existing.source == PopupSource.Interaction) {
+                // Same-ID projection changes (secret flag, fields form, outward/truncated/review floor) must replace the
+                // active item so its approval surface is re-evaluated fail-closed; only an identical event is a duplicate.
+                if (existing.copy(createdAtMs = item.createdAtMs) == item) return PopupDecision.Duplicate(item.id)
+                val replacement = item.copy(createdAtMs = existing.createdAtMs)
+                replacePending(item.id, replacement)
+                return PopupDecision.Replaced(replacement)
+            }
             replacePending(item.id, item)
             return PopupDecision.Replaced(item)
         }
@@ -708,17 +727,17 @@ class SpatialPopupCardRouter(
         const val BACKLOG_SUMMARY_KIND = "backlog_summary"
 
         private val APPROVE_PHRASES = setOf(
-            "同意", "允许", "批准", "确认", "确认同意", "可以", "好", "好的", "approve", "allow", "yes", "ok",
+            "同意", "允许", "批准", "确认", "确认同意", "可以", "好", "好的", "approve", "allow", "yes", "ok", // i18n-ignore: on-device popup voice command tokens
         )
         private val DENY_PHRASES = setOf(
-            "不同意", "不允许", "先别允许", "先别同意", "不要", "拒绝", "不行", "deny", "reject", "no",
+            "不同意", "不允许", "先别允许", "先别同意", "不要", "拒绝", "不行", "deny", "reject", "no", // i18n-ignore: on-device popup voice command tokens
             "don't allow", "dont allow",
         )
-        private val DISMISS_PHRASES = setOf("跳过", "先不管", "关闭", "dismiss", "skip", "close")
+        private val DISMISS_PHRASES = setOf("跳过", "先不管", "关闭", "dismiss", "skip", "close") // i18n-ignore: on-device popup voice command tokens
 
         /** Exact whole-sentence voice token; negation is checked before approval and there is no substring matching. */
         fun parsePopupVoiceCommand(text: String): PopupVoiceCommand {
-            val normalized = text.trim().lowercase(Locale.ROOT).trimEnd('。', '.', '！', '!', '，', ',')
+            val normalized = text.trim().lowercase(Locale.ROOT).trimEnd('。', '.', '！', '!', '，', ',') // i18n-ignore: CJK/ASCII punctuation trimming for voice input
             if (normalized.isEmpty()) return PopupVoiceCommand.Unrecognized
             return when {
                 normalized in DENY_PHRASES -> PopupVoiceCommand.Deny
@@ -789,10 +808,23 @@ internal fun popupItemFromInteraction(interaction: Interaction, nowMs: Long): Po
         blocking = priority == PopupPriority.Urgent && timeoutMs == null,
         createdAtMs = parseTime(interaction.createdAt)?.toEpochMilli() ?: nowMs,
         createdAt = interaction.createdAt?.takeIf(String::isNotBlank),
-        approvable = kind == "permission" && !secret &&
-            interaction.editableText.isNullOrEmpty() && interaction.senderOptions.isNullOrEmpty(),
+        approvable = isResidentPopupApprovable(interaction),
     )
 }
+
+/**
+ * Single fail-closed source of truth for whether a resident popup may offer one-tap Approve (U1-V2, An1). Every
+ * structured-fields form (including optional-only ones), secret card, command input, outward/truncated card or
+ * review-required card opens the full card instead; only a plain permission card stays one-pinch approvable.
+ */
+internal fun isResidentPopupApprovable(interaction: Interaction): Boolean =
+    interaction.kind == "permission" &&
+        interaction.secret != true &&
+        !interaction.hasFieldsForm &&
+        interaction.fields.isNullOrEmpty() &&
+        !interaction.isCommandInput &&
+        !interaction.blocksQuickAllow &&
+        !interaction.requiresFullPreviewReview
 
 /**
  * Whether [interaction] may only be approved with a pinch. This mirrors the hub's `voiceInteractionIsL2`

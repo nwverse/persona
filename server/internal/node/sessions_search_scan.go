@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"maps"
 	"os"
 	"path/filepath"
@@ -22,7 +23,7 @@ import (
 // scanOffline's 7-day window or small-file grace: content search reaches further back than the list does.
 func (n *Node) searchClaudeCandidates(ctx context.Context) []sessionexec.SearchCandidate {
 	files := n.globProjects("*", "*.jsonl")
-	keep := n.keptSessions()
+	keep := n.listPolicy.KeepSnapshot()
 	n.mu.Lock()
 	forked := maps.Clone(n.forked)
 	n.mu.Unlock()
@@ -36,32 +37,22 @@ func (n *Node) searchClaudeCandidates(ctx context.Context) []sessionexec.SearchC
 			break
 		}
 		id := strings.TrimSuffix(filepath.Base(p), ".jsonl")
-		if !validID(id) || n.isRoundFork(id) || seen[id] {
+		if !validID(id) || n.processes.RoundParent(n.state, id) != "" || seen[id] {
 			continue
 		}
 		st, err := os.Stat(p)
 		if err != nil {
 			continue
 		}
-		if title, cwd, eligible, ok := sessionsearch.GetCachedCandidate(p, st); ok {
-			seen[id] = true
-			if eligible {
-				out = append(out, sessionexec.SearchCandidate{ID: id, Harness: "claude", Cwd: cwd, Title: title, Mtime: st.ModTime(), Path: p})
-			}
+		seen[id] = true
+		inDesktop := desktop.Listed(id)
+		assistant, ok := n.claudeCandidateAllowed(elig, id, filepath.Base(filepath.Dir(p)), p, st, inDesktop)
+		if !ok || assistant { // assistant_search already covers the assistant's own conversations (the plan's "Which sessions")
 			continue
 		}
-		inDesktop := desktop.Listed(id)
-		base := filepath.Base(filepath.Dir(p))
-		assistant, ok := n.claudeCandidateAllowed(elig, id, base, p, st, inDesktop)
-		title, cwd, eligible := "", "", false
-		if ok && !assistant { // assistant_search already covers the assistant's own conversations (the plan's "Which sessions")
-			m := n.metaQuick(p, st)
-			title, cwd, eligible = n.claudeAgentEligible(elig, id, p, st, m, assistant, inDesktop)
-		}
-		sessionsearch.PutCachedCandidate(p, st, id, title, cwd, eligible)
-		seen[id] = true
-		if eligible {
-			n.setPath(id, p)
+		// Decided anew by each search: what is read of a file is kept (metaQuick), while the rules, the filters and the kept sessions change.
+		if title, cwd, eligible := n.claudeAgentEligible(elig, id, p, st, n.metaQuick(p, st), false, inDesktop); eligible {
+			n.localTranscripts.Paths().SetNow(id, p)
 			out = append(out, sessionexec.SearchCandidate{ID: id, Harness: "claude", Cwd: cwd, Title: title, Mtime: st.ModTime(), Path: p})
 		}
 	}
@@ -72,9 +63,9 @@ func (n *Node) searchClaudeCandidates(ctx context.Context) []sessionexec.SearchC
 // Agent work (codexAgentEligible), one candidate per logical thread at its newest segment, with any older
 // continuation segments of the same thread kept for a search of their own (SearchCandidate.OlderCodexSegments).
 func (n *Node) searchCodexCandidates(ctx context.Context) []sessionexec.SearchCandidate {
-	keep := n.keptSessions()
+	keep := n.listPolicy.KeepSnapshot()
 	var out []sessionexec.SearchCandidate
-	for _, home := range n.codexInventory().Homes {
+	for _, home := range n.codexPool.Inventory().Homes {
 		if err := ctx.Err(); err != nil {
 			break
 		}
@@ -100,8 +91,8 @@ func (n *Node) searchCodexCandidates(ctx context.Context) []sessionexec.SearchCa
 			if !validID(id) {
 				continue
 			}
-			sid := codexSourceID(canonical, id, legacy) // the session id the node lists the thread under
-			if !n.codexAgentEligible(sid, newest.path, newest.cwd, keep) {
+			sid := codexhome.SourceID(canonical, id, legacy) // the session id the node lists the thread under
+			if !n.codexAgentEligible(sid, newest.path, newest.cwd, keep) || n.restBlocked(sid, newest.cwd, keep) {
 				continue
 			}
 			var older []string
@@ -117,9 +108,9 @@ func (n *Node) searchCodexCandidates(ctx context.Context) []sessionexec.SearchCa
 // searchCodexAppCandidates lists every Codex App chat with no rollout this node would consider its own Agent
 // work, across every Codex home it reads.
 func (n *Node) searchCodexAppCandidates(ctx context.Context) []sessionexec.SearchCandidate {
-	keep := n.keptSessions()
+	keep := n.listPolicy.KeepSnapshot()
 	var out []sessionexec.SearchCandidate
-	for _, home := range n.codexInventory().Homes {
+	for _, home := range n.codexPool.Inventory().Homes {
 		if err := ctx.Err(); err != nil {
 			break
 		}
@@ -237,8 +228,8 @@ func (n *Node) searchTranscript(id, path string) (*transcript.File, []proto.Item
 		return nil, nil, err
 	}
 	if n.state != nil {
-		if st, ok := n.state.get(id); ok && st.hasRewound() {
-			st.restoreRewound(f)
+		if st, ok := n.state.Get(id); ok && st.HasRewound() {
+			st.RestoreRewound(f)
 		}
 	}
 	items, _ := f.LoadedItems()

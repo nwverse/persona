@@ -33,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/featurechoice"
 	"github.com/nwverse/persona/server/internal/assistant/settings/mainbackground"
 	"github.com/nwverse/persona/server/internal/assistant/settings/modulevalues"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/settings/processpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
 	"github.com/nwverse/persona/server/internal/assistant/settings/prvalidation"
@@ -129,8 +130,8 @@ func (s *Service) assistantRel() string {
 // modelSettings are the settings in effect as the models read them (settingsView).
 func (s *Service) modelSettings(ctx context.Context) models.SettingsView {
 	v := s.settings(ctx)
-	return models.NewSettingsView(v.MachineID, v.Main, v.mainRouteMachine(), v.Launcher, v.DefaultPermissionMode, v.Fallbacks.SavedLaunchers(), v.Features.On(featurechannel.FeatureCollaborationRoles())).
-		WithPermissionTier(v.PermissionTier, permissionTierOf(v)).
+	return models.NewSettingsView(v.MachineID, v.Main, v.mainRouteMachine(), v.Launcher, v.Permissions.DefaultMode(), v.Fallbacks.SavedLaunchers(), v.Features.On(featurechannel.FeatureCollaborationRoles())).
+		WithPermissionTier(v.Permissions.SavedTier(), v.Permissions.Tier()).WithPermissionState(v.Permissions.State(v.ParkWatchAutoApprove)).
 		WithMainCompactWindow(v.MainCompact.Window()).
 		WithCompactTracked(func(machine, sid string) bool {
 			return s.compactRole(ctx, v, machine, sid) != "" || s.supervisionRoleOf(ctx, sid).IsLeader()
@@ -161,13 +162,10 @@ type Settings struct {
 	Modules  modulevalues.Settings  `json:"-"`
 	Retired  retired.Settings       `json:"-"`
 	assistantwire.InboxPaceSettings
-	MachineID string `json:"machine_id"`
-	Launcher  string `json:"launcher"`
-	// DefaultPermissionMode applies to new non-guest conversations and stopped Claude Code resumes without an explicit mode.
-	DefaultPermissionMode string `json:"default_permission_mode,omitempty"`
-	// PermissionTier is Persona's unified four-tier global permission setting: default, acceptEdits, auto, or bypassPermissions.
-	PermissionTier string            `json:"permission_tier,omitempty"`
-	Zone           timezone.Settings `json:"-"` // a segment, like Tools
+	MachineID   string               `json:"machine_id"`
+	Launcher    string               `json:"launcher"`
+	Permissions permissions.Settings `json:"-"`
+	Zone        timezone.Settings    `json:"-"` // a segment, like Tools
 	// Notes, once edited in the app, replace manager.json's assistant.notes.
 	Notes *string `json:"notes,omitempty"`
 	// OwnerAliases are the names the user adds for kb.owner and the Inbox's triage (settings.OwnerAliasesKey).
@@ -240,18 +238,13 @@ type Settings struct {
 	// (#2559). nil is on (the default).
 	StartRequestedTasks     *bool  `json:"start_requested_tasks,omitempty"`
 	TaskWorkspacePreference string `json:"task_workspace_preference,omitempty"`
-	// ReadonlyMode leaves runtime protection unchanged unless the owner opts into prompt-only task constraints.
-	ReadonlyMode string `json:"readonly_mode,omitempty"`
-	// OrchestrationPolicy selects the autonomy tier: "guided" (the default) or "autonomous" (opt-in full autonomy,
-	// owner Settings REST only). The retired "model_led" reads as guided (retireModelLedPolicy rewrites it once).
-	OrchestrationPolicy string `json:"orchestration_policy,omitempty"`
 
 	// MaxReworkRounds configures the stalled/low-ROI rework cap per task before
 	// escalating to needs_user (and the autonomous rework ROI reminder threshold).
 	// Nil / <= 0 defaults to maxReworkRounds (2). Always bounded by [1, maxTotalReworkRounds].
 	MaxReworkRounds *int `json:"max_rework_rounds,omitempty"`
 	// SentinelRecovery enables bounded automatic resume nudges (default on) when a supervised task's turn ends on the
-	// runtime "No response requested." sentinel (#18675). An explicit false restores the historical sigUnjudged stop.
+	// runtime "No response requested." sentinel (#18675). An explicit false restores the historical supervisequeue.SigUnjudged stop.
 	SentinelRecovery *bool `json:"sentinel_recovery,omitempty"`
 	// SentinelRecoveryMaxNudges caps the automatic resume nudges per recovery episode (default 2, clamped to [1,3]).
 	SentinelRecoveryMaxNudges *int  `json:"sentinel_recovery_max_nudges,omitempty"`
@@ -285,13 +278,13 @@ type Settings struct {
 	MinutesDays *int `json:"minutes_days,omitempty"`
 	// KBTopics is retained on Settings for rolling-upgrade compatibility with older stored profiles and PUT payloads;
 	// knowledge point organization by topic is always on.
-	KBTopics                      *bool `json:"kb_topics,omitempty"`
-	FoldRoutineRelayReplies       *bool `json:"fold_routine_relay_replies,omitempty"` // quiet routine relay reports in main chat
-	RoutineRelayPushQuiet         *bool `json:"routine_relay_push_quiet,omitempty"`   // internal decoupled push flag (#37328); nil falls back to legacy coupled condition until migrated
-	AgentNotesDispatch            *bool `json:"agent_notes_dispatch,omitempty"`
-	AgentNotesDispatchBytes       *int  `json:"agent_notes_dispatch_bytes,omitempty"`
-	AgentMemorySearch             *bool `json:"agent_memory_search,omitempty"`
-	AutoApproveReversibleSettings *bool `json:"auto_approve_reversible_settings,omitempty"`
+	KBTopics                *bool `json:"kb_topics,omitempty"`
+	FoldRoutineRelayReplies *bool `json:"fold_routine_relay_replies,omitempty"` // quiet routine relay reports in main chat
+	RoutineRelayPushQuiet   *bool `json:"routine_relay_push_quiet,omitempty"`   // internal decoupled push flag (#37328); nil falls back to legacy coupled condition until migrated
+	AgentNotesDispatch      *bool `json:"agent_notes_dispatch,omitempty"`
+	AgentNotesDispatchBytes *int  `json:"agent_notes_dispatch_bytes,omitempty"`
+	AgentMemoryCrossProject *bool `json:"agent_memory_cross_project,omitempty"`
+	AgentMemorySearch       *bool `json:"agent_memory_search,omitempty"`
 	// TodosV2 retains the old Labs preference for binary rollback.
 	TodosV2 *bool `json:"todos_v2,omitempty"`
 	// RestartAutoResume resumes only supervised sessions proven interrupted by a manager or node restart.
@@ -387,6 +380,8 @@ type Settings struct {
 	// InboxSignals: new Inbox messages the judge links to a supervised task reach its supervisor as the signal inbox
 	// (#4293, supervise_inbox.go). nil is off (the default): each one is a supervisor turn.
 	InboxSignals *bool `json:"inbox_signals,omitempty"`
+	// Only the owner-confirmed settings tool writes this grant. Keep it out of profile PATCH.
+	InboxReconcileOverride *bool `json:"inbox_reconcile_override,omitempty"`
 	// InboxTodoForward: deterministically forward PR/Issue Inbox items to the bound open to-do's Agent without LLM
 	// calls (#12492, inbox_forward.go). nil is off (the default): zero automatic forwards until opted in.
 	InboxTodoForward *bool `json:"inbox_todo_forward,omitempty"`
@@ -521,7 +516,7 @@ type settingsFields Settings
 
 // SettingSegments lists the parts of the profile their own packages keep (settingshape.Segment).
 func (v *Settings) SettingSegments() []settingshape.Segment {
-	return []settingshape.Segment{&v.Tools, &v.WatchStall, &v.IdleCompact, &v.MainCompact, &v.Rotation, &v.Keepalive, &v.Closing, &v.Archiving, &v.DirectionIdle, &v.FreshSegment, &v.Process, &v.PRValidation, &v.Following, &v.Carry, &v.Prompt, &v.ToolBudgets, &v.Instructions, &v.SupervisionPrompts, &v.UsageOutcomes, &v.Knowledge, &v.Topics, &v.Visual, &v.Evidence, &v.NextStep, &v.Promises, &v.Rulebooks, &v.Factbooks, &v.Naming, &v.Schedules, &v.Fallbacks, &v.Delivery, &v.DeployVerify, &v.OutboundVoice, &v.OutboundCompose, &v.MainBackground, &v.Zone, &v.ReplyWake, &v.DaemonAlert, &v.Workspaces, &v.Pages, &v.TaskQuiet, &v.Lists, &v.Groups, &v.DispatchPolicy, &v.StartDefaults, &v.Features, &v.Modules, &v.Retired}
+	return []settingshape.Segment{&v.Tools, &v.WatchStall, &v.IdleCompact, &v.MainCompact, &v.Rotation, &v.Keepalive, &v.Closing, &v.Archiving, &v.DirectionIdle, &v.FreshSegment, &v.Process, &v.PRValidation, &v.Following, &v.Carry, &v.Prompt, &v.ToolBudgets, &v.Instructions, &v.SupervisionPrompts, &v.UsageOutcomes, &v.Knowledge, &v.Topics, &v.Visual, &v.Evidence, &v.NextStep, &v.Promises, &v.Rulebooks, &v.Factbooks, &v.Naming, &v.Schedules, &v.Fallbacks, &v.Delivery, &v.DeployVerify, &v.OutboundVoice, &v.OutboundCompose, &v.MainBackground, &v.Zone, &v.ReplyWake, &v.DaemonAlert, &v.Workspaces, &v.Pages, &v.TaskQuiet, &v.Lists, &v.Groups, &v.DispatchPolicy, &v.StartDefaults, &v.Features, &v.Modules, &v.Retired, &v.Permissions}
 }
 
 func (v Settings) MarshalJSON() ([]byte, error) {
@@ -737,9 +732,8 @@ func (v Settings) hasTaskWorkspaceSettings() (bool, []string) {
 	return on, leaders
 }
 
-// directPromptOn is whether the main conversation has the direct prompt profile. It joins the tier, which the profile
-// holds, and the switch, which promptprofile does.
-func (v Settings) directPromptOn() bool { return v.Prompt.Direct(v.promptAutonomous()) }
+// directPromptOn is whether the main conversation has the direct prompt profile (assistant.prompt_direct).
+func (v Settings) directPromptOn() bool { return v.Prompt.Direct() }
 
 func (v Settings) restartAutoResumeOn() bool { return settings.BoolOn(v.RestartAutoResume) }
 func (s *Service) collaborationRolesEnabled(ctx context.Context) bool {
@@ -753,7 +747,7 @@ func (s *Service) reversibleSettingsEnabled(ctx context.Context) bool {
 }
 
 func (s *Service) autoApproveReversibleSettings(ctx context.Context, v Settings) bool {
-	return dispatchcap.EffectiveReversibleSettings(v.PermissionTier, v.AutoApproveReversibleSettings, s.hello(ctx).Assistant.AutoApproveReversibleSettings)
+	return v.Permissions.ApprovesReversible(s.hello(ctx).Assistant.AutoApproveReversibleSettings)
 }
 
 func (v Settings) todosV2AutoSeenMode() string {
@@ -805,7 +799,7 @@ func (v Settings) todosV2DigestWindowMinutes() int {
 // prEventsRouteToAgentOn reports whether assistant.pr_events_route_to_agent is enabled (off by default; on under autonomous).
 func (s *Service) prEventsRouteToAgentOn(ctx context.Context) bool {
 	v := s.settings(ctx)
-	return autonomy.BoolSetting(v.OrchestrationPolicy, "assistant.pr_events_route_to_agent", v.PREventsRouteToAgent)
+	return autonomy.BoolSetting(v.Permissions.SavedPolicy(), "assistant.pr_events_route_to_agent", v.PREventsRouteToAgent)
 }
 
 // A snapshot pins one effective profile for this manager, including nested readers.
@@ -820,10 +814,7 @@ func (s *Service) settings(ctx context.Context) Settings {
 
 func (s *Service) effective(ctx context.Context, v Settings) Settings {
 	v.Groups.ShowGroups()
-	if v.PermissionTier != "" {
-		v.DefaultPermissionMode = dispatchcap.EffectiveDefaultPermissionMode(v.PermissionTier, v.DefaultPermissionMode)
-		v.OrchestrationPolicy = dispatchcap.EffectiveOrchestrationPolicy(v.PermissionTier, v.OrchestrationPolicy)
-	}
+	v.Permissions = v.Permissions.Projected()
 	return s.profileDefaults(ctx, v)
 }
 
@@ -1227,15 +1218,15 @@ type assistantView struct {
 
 	AutoFreshSegment *assistantwire.AutoFreshSegmentSettings `json:"auto_fresh_segment,omitempty"`
 	// StartRequestedTasks is in effect, like MainTasksQuiet.
-	StartRequestedTasks             bool     `json:"start_requested_tasks"`
-	HerdrTerminalReclaim            bool     `json:"herdr_terminal_reclaim"`
-	HerdrTerminalGraceMinutes       int      `json:"herdr_terminal_grace_minutes"`
-	TaskWorkspacePreference         string   `json:"task_workspace_preference"`
-	AgentReplyWakeDefault           string   `json:"agent_reply_wake_default"`
-	ReadonlyMode                    string   `json:"readonly_mode"`
-	ExtensionInstructionsMode       string   `json:"extension_instructions_mode"`
-	PermissionTier                  string   `json:"permission_tier"`
-	PermissionTierExplicit          bool     `json:"permission_tier_explicit,omitempty"`
+	StartRequestedTasks       bool   `json:"start_requested_tasks"`
+	HerdrTerminalReclaim      bool   `json:"herdr_terminal_reclaim"`
+	HerdrTerminalGraceMinutes int    `json:"herdr_terminal_grace_minutes"`
+	TaskWorkspacePreference   string `json:"task_workspace_preference"`
+	AgentReplyWakeDefault     string `json:"agent_reply_wake_default"`
+	ReadonlyMode              string `json:"readonly_mode"`
+	ExtensionInstructionsMode string `json:"extension_instructions_mode"`
+	PermissionTier            string `json:"permission_tier"`
+	assistantwire.PermissionStateView
 	PermissionTiers                 []string `json:"permission_tiers,omitempty"`
 	OrchestrationPolicy             string   `json:"orchestration_policy"`
 	OrchestrationPolicyNotice       string   `json:"orchestration_policy_notice,omitempty"` // model_led_retired: model_led was moved to guided
@@ -1275,6 +1266,7 @@ type assistantView struct {
 	AgentNotesDispatchBytes       int      `json:"agent_notes_dispatch_bytes"`
 	assistantwire.ToolBudgetsView          // effective tool and pinned skill budgets
 	AgentBackgroundSearch         bool     `json:"agent_background_search"`
+	AgentMemoryCrossProject       bool     `json:"agent_memory_cross_project"`
 	AgentMemorySearch             bool     `json:"agent_memory_search"`
 	ConversationTopicsContext     bool     `json:"conversation_topics_context"`
 	ConversationTopicsAuto        bool     `json:"conversation_topics_auto"`
@@ -1446,6 +1438,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	}
 	v.Leaders = s.listedDirectionLeaders(ctx, v.Leaders)
 	v.Lists.SetMigrated(false)
+	v.Lists.ClearGroupPinOrigins()
 	v.MainSelection, v.RoutineRelayPushQuiet = "", nil
 	sp := ""
 	if len(space) > 0 {
@@ -1472,15 +1465,15 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	policy := supervisionDigestPolicyOf(v)
 	retention, reclaimOnPRMerged, reclaimOnArchive := s.managedWorkspace().ReclaimPolicy(ctx)
 	staleThresholds := staleTodoThresholdsOf(v)
-	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), settingsFields: settingsFields(v), Manager: s.managerIdentity(), DirectionLimit: leadersMost, ConversationGroupsConditional: convtags.GroupWritesSupported(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: v.TaskQuiet.Main(), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(), FeatureChannels: v.Features.Channels(s.healthOn()),
+	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), settingsFields: settingsFields(v), Manager: s.managerIdentity(), DirectionLimit: leadersMost, ConversationGroupsConditional: convtags.GroupWritesSupported(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: v.TaskQuiet.Main(), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(), FeatureChannels: v.Features.Channels(),
 		InternalFleetAutonomy:         s.hello(ctx).Assistant.InternalFleetAutonomy,
 		TodoReadMetadata:              todoReadMetadataOf(v),
 		ApprovalPlainExplain:          v.ApprovalPlainExplain != nil && *v.ApprovalPlainExplain,
-		PromptWorkerSlim:              v.Prompt.WorkerSlim(v.promptAutonomous()),
+		PromptWorkerSlim:              v.Prompt.WorkerSlim(),
 		ApprovalMirrorMain:            quietOn(v.ApprovalMirrorMain),
 		ApprovalInlinePreview:         quietOn(v.ApprovalInlinePreview),
 		ApprovalInlinePreviewMaxChars: proto.ApprovalInlinePreviewMaxChars(v.ApprovalInlinePreviewMaxChars),
-		ApprovalMirrorTools:           approvalMirrorToolNames(v),
+		ApprovalMirrorTools:           settings.MirrorToolNames(s.settings(ctx).ApprovalMirrorTools),
 		StartRequestedTasks:           quietOn(v.StartRequestedTasks), RecordingDays: recordingAudioDaysOf(v), RecordingAudioDays: recordingAudioDaysOf(v),
 		HerdrTerminalReclaim:      v.Closing.Reclaims(),
 		HerdrTerminalGraceMinutes: v.Closing.GraceMinutes(),
@@ -1504,12 +1497,12 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		WorkspaceCleanupRetention:       retention,
 		WorkspaceReclaimOnPRMerged:      reclaimOnPRMerged,
 		WorkspaceReclaimOnArchive:       reclaimOnArchive,
-		ReadonlyMode:                    readonlyModeOf(v),
+		ReadonlyMode:                    v.Permissions.Readonly(),
 		ExtensionInstructionsMode:       v.Instructions.Mode(),
-		PermissionTier:                  permissionTierOf(v),
-		PermissionTierExplicit:          v.PermissionTier != "",
+		PermissionTier:                  v.Permissions.Tier(),
+		PermissionStateView:             v.Permissions.StateView(s.lang(ctx), v.ParkWatchAutoApprove),
 		PermissionTiers:                 dispatchcap.PermissionTierStrings(),
-		OrchestrationPolicy:             orchestrationPolicyOf(v),
+		OrchestrationPolicy:             v.Permissions.Policy(),
 		OrchestrationPolicyNotice:       s.modelLedRetiredNotice(),
 		MaxReworkRounds:                 maxReworkRoundsOf(v),
 		AutopullIdleDirections:          autopullIdleDirectionsOf(v),
@@ -1522,12 +1515,13 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MainBackgroundHoldsTurn:         v.MainBackground.HoldsTurn(),
 		MainBackgroundToNotifications:   v.MainBackground.ToNotifications(),
 		WorkGuide:                       v.Prompt.WorkGuide(),
-		PromptRuntimeSlim:               v.Prompt.RuntimeSlim(v.promptAutonomous()),
+		PromptRuntimeSlim:               v.Prompt.RuntimeSlim(),
 		UsageTaskOutcomes:               v.UsageOutcomes.On(),
 		AgentNotesDispatch:              v.NotesEnabled(),
-		AgentNotesDispatchBytes:         v.NotesBudget(),
+		AgentNotesDispatchBytes:         settings.AgentNotesDispatchBudget(v.AgentNotesDispatchBytes),
 		ToolBudgetsView:                 v.ToolBudgets.View(),
 		AgentBackgroundSearch:           v.Knowledge.BackgroundSearch(),
+		AgentMemoryCrossProject:         settings.BoolOn(v.AgentMemoryCrossProject),
 		AgentMemorySearch:               settings.BoolOn(v.AgentMemorySearch),
 		ConversationTopicsContext:       v.Topics.Context(),
 		ConversationTopicsAuto:          v.Topics.Auto(),
@@ -1597,7 +1591,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		RuleSuggestionsEnabled:          quietOn(v.RuleSuggestionsEnabled),
 		InboxSignals:                    v.InboxSignals != nil && *v.InboxSignals,
 		InboxTodoForward:                v.InboxTodoForward != nil && *v.InboxTodoForward,
-		PREventsRouteToAgent:            autonomy.BoolSetting(v.OrchestrationPolicy, "assistant.pr_events_route_to_agent", v.PREventsRouteToAgent),
+		PREventsRouteToAgent:            autonomy.BoolSetting(v.Permissions.SavedPolicy(), "assistant.pr_events_route_to_agent", v.PREventsRouteToAgent),
 		MainSupervisesOwnTasks:          !s.independentSupervision(v),
 		SupervisionBatchMinutes:         supervisionBatchViewMinutes(v, policy),
 		SupervisionDigestEnabled:        supervisionDigestSwitchOn(v),
@@ -1614,15 +1608,15 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ParkWatchAutoApprove:            parkWatchAutoApproveOn(v),
 		View:                            watchstall.Projection(v.WatchStall),
 		UrgentRelay:                     v.UrgentRelay,
-		RelayMaxHops:                    v.relayHopLimit(),
+		RelayMaxHops:                    autonomy.EffectiveRelayMaxHops(v.Permissions.SavedPolicy(), v.RelayMaxHops),
 		RelayQueueAlertMinutes:          relaypriority.AlertMinutesOf(v.RelayQueueAlertMinutes),
 		RelayNoInterruptOwnerTurn:       relaypriority.BoolPtrOn(v.RelayNoInterruptOwnerTurn),
 		AutoSupervisionMessages:         autoSupervisionOf(v),
 		AutoSupervisionMode:             supervisionModeOf(v),
 		SupervisionTriage:               v.supervisionTriageOn(),
-		PromptContextDedup:              v.Prompt.ContextDedup(v.promptAutonomous()),
-		ScheduleConclusionRelay:         v.Schedules.ConclusionRelay(v.promptAutonomous()),
-		ScheduleLauncherFallback:        v.Schedules.LauncherFallback(v.promptAutonomous()),
+		PromptContextDedup:              v.Prompt.ContextDedup(),
+		ScheduleConclusionRelay:         v.Schedules.ConclusionRelay(v.Permissions.SavedAutonomous()),
+		ScheduleLauncherFallback:        v.Schedules.LauncherFallback(v.Permissions.SavedAutonomous()),
 		NextSuggestions:                 v.NextStep.On()}
 	if out.ConversationGroupsConditional && out.Groups.SavedGroups() == nil {
 		// An empty writable snapshot is [] on the wire. Leave the unset list in the stored profile alone.
@@ -1661,7 +1655,7 @@ func (s *Service) viewConversations(ctx context.Context, v Settings, withArchive
 	host := sidebar.NewConversationViewHost(
 		s.device,
 		func(ctx context.Context, machine string) ([]proto.Session, bool) {
-			m, found := s.fleetMachine(machine)
+			m, found := s.fleetMachineByID(machine, false)
 			if !found {
 				return nil, false
 			}
@@ -1746,14 +1740,14 @@ func (s *Service) preserveOfflineConversations(ctx context.Context, v Settings, 
 			return s.fleet.rep.sessions
 		},
 		func(missing []string) map[[2]string]time.Time {
-			return s.seenTimesFor(missing)
+			return s.fleet.list.SeenForIDs(missing)
 		},
 		func(missing []string) map[string]time.Time {
 			return s.tasks.memory.LastActivity(missing)
 		},
 		convtags.RowTags,
 	).WithOfflineMetadata(
-		s.titleOf, s.titleMachine, s.physicalAliases, models.FillRequestedModel, models.ReconcileFoldedEffort,
+		s.titleOf, s.titleMachine, s.PhysicalAliases, models.FillRequestedModel, models.ReconcileFoldedEffort,
 	).WithOfflineDedupe(func(rows []proto.Session) []proto.Session { return s.dedupeAssistantConversations(v, rows) })
 	return sidebar.PreserveOffline(ctx, machineFilter, v.MachineID, v.Main, v.BackgroundSupervisor, v.normalizedPins(), existing, host)
 }
@@ -1815,7 +1809,7 @@ func (s *Service) profileRoutes() {
 				out.BackgroundSeen = s.notifyLog().BackgroundSeen(ctx)
 			}
 			out.ConversationPinCapabilities = caps
-			if !isExt && fullRole(r) && space == SpaceHealth && s.healthOn() && out.settingsFields.Features.On(featurechannel.FeatureHealthMainChat()) {
+			if !isExt && fullRole(r) && space == SpaceHealth && s.healthOn() {
 				out.Conversations, out.MainSessionID = s.healthTell().ProjectMainChat(ctx, out.Conversations, s.Session)
 			}
 			membership.Apply(out.Conversations, out.Manager, s.sameMachine)

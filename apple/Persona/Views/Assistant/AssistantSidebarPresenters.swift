@@ -142,6 +142,7 @@ struct AssistantSidebarPresenters: ViewModifier {
     @Environment(AppModel.self) private var model
     #if os(iOS)
     @Environment(\.padRouter) private var router
+    @Environment(\.shell) private var shell
     #endif
     let ui: AssistantSidebarUI
     let open: (SessionKey) -> Void
@@ -196,6 +197,7 @@ struct AssistantSidebarPresenters: ViewModifier {
         #if os(iOS)
         if ui.pickedSettings {
             ui.pickedSettings = false
+            shell?.drawer.close()
             model.selectedTab = .settings
             return
         }
@@ -203,6 +205,10 @@ struct AssistantSidebarPresenters: ViewModifier {
             ui.pickedPlace = nil
             if let router {
                 router.show(place)
+            } else if let shell {
+                shell.select(0, animated: false)
+                shell.show(place)
+                shell.drawer.close()
             } else if place == .inbox {
                 model.selectedTab = .mail
             }
@@ -210,6 +216,7 @@ struct AssistantSidebarPresenters: ViewModifier {
         }
         if let agent = ui.pickedAgent {
             ui.pickedAgent = nil
+            shell?.drawer.close()
             model.open(agent) // the Agents' chat, beside the sidebar as a notification's would (#4206)
             return
         }
@@ -280,16 +287,21 @@ final class SidebarFeed {
 
     private struct HistoryCacheKey: Equatable {
         var sessions: [Session]
+        /// Byte-exact session tags alongside `sessions`, because `Session`'s synthesized `==` compares
+        /// `tags: [String]?` with Swift's canonical Unicode equality whereas `ConversationGroups` matches
+        /// group tags byte-for-byte via `ExactText`.
+        var exactTags: [[ExactText]?]
         var main: SessionKey?
         var pins: [String]
         var background: String?
         var order: [String]
         var tasks: AssistantTaskChats
         var includeTasks: Bool
+        var groups: [ConversationGroup]
     }
 
     private var lastHistoryKey: HistoryCacheKey?
-    private var lastHistory: (pinned: [Session], recent: [Session])?
+    private var lastHistory: (pinned: [Session], groups: [ConversationGroups.Section], recent: [Session])?
 
     #if DEBUG
     /// Number of times `arrange` ran on a cache miss (tests).
@@ -323,16 +335,19 @@ final class SidebarFeed {
         return computed
     }
 
-    /// Cached phone-history `(pinned, recent)` projection, skipping filter/sort passes on unchanged redraws.
+    /// Cached phone-history `(pinned, groups, recent)` projection, skipping filter/sort passes on unchanged redraws.
     func history(_ all: [Session], main: SessionKey?, pins: [String], background: String?, order: [String],
-                 tasks: AssistantTaskChats, includeTasks: Bool) -> (pinned: [Session], recent: [Session]) {
-        let key = HistoryCacheKey(sessions: all, main: main, pins: pins, background: background,
-                                  order: order, tasks: tasks, includeTasks: includeTasks)
+                 tasks: AssistantTaskChats, includeTasks: Bool,
+                 groups: [ConversationGroup] = []) -> (pinned: [Session], groups: [ConversationGroups.Section], recent: [Session]) {
+        let exactTags = groups.isEmpty ? [] : all.map { $0.tags?.map(ExactText.init) }
+        let key = HistoryCacheKey(sessions: all, exactTags: exactTags, main: main, pins: pins, background: background,
+                                  order: order, tasks: tasks, includeTasks: includeTasks, groups: groups)
         if let lastHistory, lastHistoryKey == key {
             return lastHistory
         }
         let computed = AssistantSidebarGroups.history(all, main: main, pins: pins, background: background,
-                                                      order: order, tasks: tasks, includeTasks: includeTasks)
+                                                      order: order, tasks: tasks, includeTasks: includeTasks,
+                                                      groups: groups)
         lastHistoryKey = key
         lastHistory = computed
         #if DEBUG

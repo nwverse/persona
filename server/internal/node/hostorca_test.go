@@ -25,9 +25,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
@@ -113,9 +118,6 @@ func TestMain(m *testing.M) {
 			code = nodeTestMain(m)
 		}
 	}
-	if externalAdapterStageDir != "" {
-		_ = os.RemoveAll(externalAdapterStageDir)
-	}
 	code = codexhome.CheckTempFixtures(code, "", "cxbus")
 	cleanupHome()
 	os.Exit(code)
@@ -183,7 +185,7 @@ func nodeTestModes() (code int, done bool) {
 		if f := os.Getenv("NODE_TEST_PREFLIGHT_STARTED"); f != "" {
 			_ = os.WriteFile(f, []byte(time.Now().Format(time.RFC3339Nano)), 0o600)
 		}
-		preflightChild(os.Args[1:], os.Stdout)
+		PreflightChild(os.Args[1:], os.Stdout)
 		return 0, true
 	}
 	return 0, false
@@ -217,6 +219,11 @@ func nodeTestMain(m *testing.M) int {
 	// Nor the user's Codex catalog: a model recovery on a Codex list runs no `codex debug models` (a test that wants
 	// windows gives its own, assistant_fallback_window.go).
 	codexDebugModels = func(context.Context, *Node, string) ([]byte, error) { return nil, errors.New("no codex in tests") }
+	// A list refresh can outlive the fake bus. Never start an installed app-server
+	// against a fixture home in the background. Model tests supply their own catalog.
+	desktopCatalog = codexdesktop.NewCatalog(func(ctx context.Context, home string) (map[string]agentexec.CodexModelEfforts, error) {
+		return codexdesktop.ReadAppModels(ctx, home, func() (string, error) { return "", errors.New("no desktop CLI in tests") })
+	})
 	// Codex app-server usage probes are opt-in per Node (WithCodexUsageCLI); zero and New fixtures stay disconnected.
 	claudeUsageCommand = func(context.Context, string, []string, []string, bool) (*exec.Cmd, error) {
 		return nil, errors.New("no claude in tests")
@@ -230,7 +237,7 @@ func nodeTestMain(m *testing.M) int {
 	// Nor the user's T3 Code: its home points nowhere and its command line is not found (a test that wants one sets
 	// its own).
 	os.Setenv("T3CODE_HOME", "/tmp/persona-test-no-t3code")
-	t3codeBin = func() string { return "" }
+	t3code.Bin = func() string { return "" }
 	// Nor the user's login shell on macOS, where the account's bash or zsh decides the node's shell (loginShellProgram,
 	// #16217): the fixtures write ~/.zshrc, so a developer whose login shell is bash would run them in a bash that
 	// never reads it. zsh, as on most Macs; a test that wants another sets SHELL, or macLoginShell for an unset one.
@@ -436,7 +443,7 @@ func TestOrcaSendsToForegroundAgy(t *testing.T) {
 	acpRow := "agy-" + agyTestID
 	n.runtimes = newRuntimeRegistry()
 	companion := n.runtimes.add(nil) // a call that reached it would fail: it has no peer
-	companion.ready, companion.hello.Runtime = true, agyAgent
+	readyAs(companion, agyAgent, "")
 	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: orcaCwd, Status: proto.StatusIdle}})
 	file := agyTestFile(t, n.agyDataRoot(), agyTestID, `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-01-01T00:00:00Z","content":"<USER_REQUEST>\nFix the auth bug\n</USER_REQUEST>"}`+"\n")
 	o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", ""))
@@ -551,7 +558,7 @@ func TestOrcaSendAfterTheAgentExited(t *testing.T) {
 	if tr := o.Trace("terminal.send"); len(tr) != 0 {
 		t.Errorf("typed: %v", tr)
 	}
-	time.Sleep(orcaProcsMaxAge)
+	staleScan(n.hosts.Get(host.Orca).(*orcaHost))
 	if m := byID(listSessions(t, n)); m[sidA].PaneID != "" {
 		t.Errorf("an exited agent still listed live: %+v", m[sidA])
 	}
@@ -945,7 +952,7 @@ func TestNotRunningOnAnEngineWithoutResume(t *testing.T) {
 	n.claudeStart, n.claudeReady = 200*time.Millisecond, 200*time.Millisecond
 	exit()
 	procs.set("tab1:leaf1") // suspended: no claude in front
-	time.Sleep(orcaProcsMaxAge)
+	staleScan(n.hosts.Get(host.Orca).(*orcaHost))
 	listSessions(t, n)
 	_, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "hello"})
 	if code, data := refusalOf(t, err); code != "agent_not_in_front" || data["delivered"] != "none" {
@@ -958,11 +965,9 @@ func TestNotRunningOnAnEngineWithoutResume(t *testing.T) {
 		t.Errorf("wrote %+v", w)
 	}
 	o.SetTerminals() // the terminal closed: a message is refused, Resume brings it back in a new one with its launcher
-	n.state.mu.Lock()
-	st := n.state.Sessions[sidA]
+	st := recordtest.Of(n.state, sidA)
 	st.Launcher = "claude-gpt"
-	n.state.Sessions[sidA] = st
-	n.state.mu.Unlock()
+	recordtest.Set(n.state, sidA, st)
 	_, err = request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "hello"})
 	if code, _ := refusalOf(t, err); code != agentStopped {
 		t.Fatalf("a message to a stopped agent: %v", err)
@@ -979,9 +984,7 @@ func TestNotRunningOnAnEngineWithoutResume(t *testing.T) {
 	}
 	const cx = "0e000000-0000-4000-8000-0000000000fe" // a Codex Persona started, exited: its rollout is no Claude transcript
 	writeRollout(t, n.home, cx, orcaCwd, time.Now(), time.Now().Add(-time.Minute))
-	n.state.mu.Lock()
-	n.state.Sessions[cx] = sessionState{Launcher: "codex", Cwd: orcaCwd}
-	n.state.mu.Unlock()
+	recordtest.Set(n.state, cx, recordtest.Row{Launcher: "codex", Cwd: orcaCwd})
 	o.Reset()
 	_, err = request(t, n, "session.send", map[string]any{"session_id": cx, "text": "hello"})
 	if code, _ := refusalOf(t, err); code != agentStopped {
@@ -1003,7 +1006,6 @@ func TestNotRunningOnAnEngineWithoutResume(t *testing.T) {
 	})
 	exitHerdr()
 	hc.setTerminals()
-	time.Sleep(time.Second) // past the failed-list cache
 	listSessions(t, hn)
 	_, err = request(t, hn, "session.start", map[string]any{"resume_session_id": sidA})
 	if isRefusal(err, "not_running") {
@@ -1098,8 +1100,8 @@ func TestOrcaHookPaneBinding(t *testing.T) {
 	if hook(sidA); boundTo(n, pane) != sidA {
 		t.Error("an Orca pane not bound on an Orca machine")
 	}
-	receipt := func() bool { st, _ := n.state.get(sidA); return st.OrcaTerminal != nil }
-	n.state.put(sidA, sessionState{Pane: pane, OrcaTerminal: &orcaTerminalOwner{}})
+	receipt := func() bool { st, _ := recordtest.Get(n.state, sidA); return st.OrcaTerminal != nil }
+	recordtest.Put(n.state, sidA, recordtest.Row{Pane: pane, OrcaTerminal: &recordwire.OrcaTerminal{}})
 	token := bindReadonlyReport(t, n, pane, sidA)
 	if hook(sidA); !receipt() || !n.readonlyReports.Make().Has(token) {
 		t.Error("a repeated hook ended the pane's grant or its terminal receipt")

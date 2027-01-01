@@ -24,6 +24,10 @@ import { useWidth } from "../../lib/use-width";
 import { dragAxis } from "../../lib/drawer";
 import { annotationText, isV17Chart } from "../../lib/extension-chart-v17";
 import { lazyPage } from "../../lib/lazy-page";
+import { useTextScale } from "../../ui/text-scale-factor";
+
+/** A size in the page's text size (--text-scale); a runtime style the build's rewrite never sees (src/lib/text-scale.ts). */
+const scaledPx = (px: number) => `calc(${px}px * var(--text-scale, 1))`;
 
 // UI v17's engine (reference bands and lines, mixed kinds, a right axis, gaps) draws only the charts that use one of
 // those fields, which few do: a chunk of its own, fetched when the first such chart draws, so the idle tier
@@ -107,6 +111,8 @@ function ShareChart({ item, compact, shares }: { item: UIItem; compact?: boolean
 }
 
 function XYChart({ item, compact }: { item: UIItem; compact?: boolean }) {
+  // FONT as drawn at the page's text size (useTextScale), for measuring labels to fit: axis room, thinning, notes.
+  const font = FONT * useTextScale();
   const all = item.series ?? [];
   const kind: XYKind = item.kind === "line" || item.kind === "area" || item.kind === "candlestick" ? item.kind : "bar";
   // a candlestick has one series (the hub checks it); a point that is not a whole candle is drawn as its close
@@ -145,7 +151,7 @@ function XYChart({ item, compact }: { item: UIItem; compact?: boolean }) {
   const axis = kind === "candlestick" ? niceTicks(mn, mx, compact ? 2 : 4, false) : valueAxis(mn, mx, kind, compact ? 2 : 4);
   // the numbers on the right take what the widest needs
   const maxVol = volume ? Math.max(1, ...(series[0]?.points ?? []).map((p) => p.volume ?? 0)) : 1;
-  const axisW = compact ? 0 : Math.max(28, ...[...axis.ticks, ...(volume ? [maxVol] : [])].map((v) => labelWidth(compactNumber(v), FONT) + 8));
+  const axisW = compact ? 0 : Math.max(28, ...[...axis.ticks, ...(volume ? [maxVol] : [])].map((v) => labelWidth(compactNumber(v), font) + 8));
   const plotW = Math.max(0, width - axisW);
   const y = useMemo(() => linear(axis.lo, axis.hi, H, TOP), [axis.lo, axis.hi, H]);
   const zero = y(Math.max(axis.lo, Math.min(axis.hi, 0)));
@@ -163,8 +169,8 @@ function XYChart({ item, compact }: { item: UIItem; compact?: boolean }) {
   );
   const shown = useMemo(() => {
     if (plotW <= 0) return [];
-    return compact && !compactWeek ? edgeLabels(labels, plotW, FONT) : thinLabels(labels, xs, plotW, FONT);
-  }, [compact, compactWeek, labels, xs, plotW]);
+    return compact && !compactWeek ? edgeLabels(labels, plotW, font) : thinLabels(labels, xs, plotW, font);
+  }, [compact, compactWeek, labels, xs, plotW, font]);
 
   // bars: a group's width, each bar at most 24px (compact 16px), 2px apart; a candle at most 12px
   const m = stacked ? 1 : series.length;
@@ -301,7 +307,7 @@ function XYChart({ item, compact }: { item: UIItem; compact?: boolean }) {
               axis.ticks.map((v) => (
                 <g key={v}>
                   <line x1={0} x2={plotW} y1={y(v)} y2={y(v)} stroke={v === 0 && kind !== "candlestick" ? "var(--line-strong)" : "var(--line)"} strokeWidth={1} shapeRendering="crispEdges" />
-                  <text x={plotW + 6} y={y(v)} dy="0.35em" fontSize={FONT} fill="var(--ink-3)" className="tabular-nums">
+                  <text x={plotW + 6} y={y(v)} dy="0.35em" style={{ fontSize: scaledPx(FONT) }} fill="var(--ink-3)" className="tabular-nums">
                     {compactNumber(v)}
                   </text>
                 </g>
@@ -402,7 +408,7 @@ function XYChart({ item, compact }: { item: UIItem; compact?: boolean }) {
                 return <rect key={i} x={xs[i] - candleW / 2} y={top} width={candleW} height={Math.max(0, volTop + volH - top)} fill={!c || c.up ? candles.up : candles.down} fillOpacity={0.45} />;
               })}
             {volume && !compact && (
-              <text x={plotW + 6} y={volTop + volH / 2} dy="0.35em" fontSize={FONT} fill="var(--ink-3)" className="tabular-nums">
+              <text x={plotW + 6} y={volTop + volH / 2} dy="0.35em" style={{ fontSize: scaledPx(FONT) }} fill="var(--ink-3)" className="tabular-nums">
                 {compactNumber(maxVol)}
               </text>
             )}
@@ -423,13 +429,13 @@ function XYChart({ item, compact }: { item: UIItem; compact?: boolean }) {
 
             {/* labels under the plot: thinned so none overlap; the first and last flush with the edges */}
             {shown.map((i) => {
-              const text = annotationText(labels[i], plotW - 12, FONT);
-              const w = labelWidth(text, FONT);
+              const text = annotationText(labels[i], plotW - 12, font);
+              const w = labelWidth(text, font);
               const anchor = xs[i] - w / 2 < 0 ? "start" : xs[i] + w / 2 > plotW ? "end" : "middle";
               const tx = anchor === "start" ? 0 : anchor === "end" ? plotW : xs[i];
               const dim = hover !== null && hover !== i;
               return (
-                <text key={i} x={tx} y={full + 13} textAnchor={anchor} fontSize={FONT} fill="var(--ink-3)" opacity={dim ? 0.55 : 1} className="tabular-nums">
+                <text key={i} x={tx} y={full + 13} textAnchor={anchor} style={{ fontSize: scaledPx(FONT) }} fill="var(--ink-3)" opacity={dim ? 0.55 : 1} className="tabular-nums">
                   {text}
                 </text>
               );

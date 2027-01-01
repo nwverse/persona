@@ -54,6 +54,23 @@ func IsSuperviseRound(text string) bool {
 	return in != nil && in.State == "supervise"
 }
 
+// superviseLevel is the level a supervision message's own marker line gives. That line stands before every task, so the
+// first one is it: a level quoted later, in an agent's words or a task's notes, is not. Messages from before levels were
+// added are routine triage too.
+func superviseLevel(text string) string {
+	for line := range strings.SplitSeq(text, "\n") {
+		switch strings.TrimRight(line, " \t\r") {
+		case `<persona-supervision level="info" />`:
+			return "info"
+		case `<persona-supervision level="triage" />`:
+			return "triage"
+		case `<persona-supervision level="user" />`:
+			return "user"
+		}
+	}
+	return "triage"
+}
+
 // SupervisionEventHeader keeps the Manager-written heading, instructions and
 // round marker when a supervision digest's detail is stored separately.
 func SupervisionEventHeader(text string) string {
@@ -198,14 +215,7 @@ func ParseInjected(text string) *proto.Injected {
 		if m == nil || !strings.Contains(rest, superviseMarker) {
 			return nil
 		}
-		level := "triage" // Messages from before levels were added are routine triage too.
-		for _, candidate := range []string{"info", "triage", "user"} {
-			if strings.Contains(rest, `<persona-supervision level="`+candidate+`" />`) {
-				level = candidate
-				break
-			}
-		}
-		return &proto.Injected{Kind: proto.InjectedSystem, State: "supervise", Level: level, Line: "督办：" + m[1] + " 个派出去的任务要处理"}
+		return &proto.Injected{Kind: proto.InjectedSystem, State: "supervise", Level: superviseLevel(rest), Line: "督办：" + m[1] + " 个派出去的任务要处理"}
 	case strings.HasPrefix(head, "📥 收件箱事件「"):
 		// Only hubs that write it mark it: it is not in the shared fixtures the apps' own recognition runs.
 		m := inboxHeadRe.FindStringSubmatch(head)
@@ -430,6 +440,37 @@ func ParseAskLaterAnswers(text string) []AskTodoChoice {
 		out := make([]AskTodoChoice, 0, len(raw))
 		for _, entry := range raw {
 			if choice, ok := splitAskLaterAnswer(entry, questions); ok {
+				out = append(out, choice)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// ParseAskTodoAnswers extracts owner choices from an ask_todo_answered notice (classified by ParseInjected).
+func ParseAskTodoAnswers(text string) []AskTodoChoice {
+	lines := strings.Split(text, "\n")
+	for i, l := range lines {
+		thread := strings.HasPrefix(l, "用户在这条待办绑定的飞书话题里回复了：")
+		if !thread && !strings.HasPrefix(l, "用户在这条待办里记下了决定：") {
+			continue
+		}
+		raw := parseAskLaterBullets(lines[i+1:])
+		out := make([]AskTodoChoice, 0, len(raw))
+		for _, entry := range raw {
+			reason := ""
+			if j := strings.LastIndex(entry, "（理由："); j >= 0 {
+				reason = strings.TrimSuffix(entry[j+len("（理由："):], "）")
+				entry = entry[:j]
+			}
+			choice, ok := splitAskLaterAnswer(entry, nil)
+			// A Lark topic reply carries only the choice, no question prefix; the to-do branch still needs " → ".
+			if !ok && thread {
+				choice, ok = AskTodoChoice{Choice: entry}, entry != ""
+			}
+			if ok {
+				choice.Reason = reason
 				out = append(out, choice)
 			}
 		}

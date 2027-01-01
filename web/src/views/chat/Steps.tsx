@@ -5,7 +5,8 @@ import { compactionLabel, compactionNoteText } from "../../lib/compaction";
 import { clock } from "../../lib/format";
 import { openPanel, useReadOnlyFile } from "../../lib/panel";
 import { getSession } from "../../lib/store";
-import { taskLabel, taskPill, taskSubject, wakeSummary, type Tone } from "../../lib/tasks";
+import { wakeSummary, type Tone } from "../../lib/tasks";
+import { taskLabel, taskPill, taskSubject } from "../../lib/task-more";
 import type { Item } from "../../lib/types";
 import { Collapse, copyText, cx } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
@@ -178,7 +179,7 @@ export function NoticeRow({ item, mid, sid }: { item: Item; mid: string; sid: st
         ) : task.kind === "agent" ? (
           detailText && (
             <FoldedReport id={`notice:${item.id}`} text={detailText} className="text-[12px] leading-relaxed">
-              <MarkdownOnDemand text={detailText} small mid={mid} cwd={getSession(mid, sid)?.cwd} />
+              <MarkdownOnDemand text={detailText} small mid={mid} sid={sid} cwd={getSession(mid, sid)?.cwd} />
             </FoldedReport>
           )
         ) : (

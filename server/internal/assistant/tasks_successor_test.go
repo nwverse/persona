@@ -245,7 +245,7 @@ func newAgentOf(item assistantwire.FeedItem) string {
 func linkedSuccessors(s *Service, todo string) []string {
 	var out []string
 	for _, a := range todoNow(s, todo).Agents {
-		if a.SessionID != "sec00001" && a.active() {
+		if a.SessionID != "sec00001" && a.Active() {
 			out = append(out, a.SessionID)
 		}
 	}
@@ -554,7 +554,7 @@ func TestRoleStageStartLeavesAnOwnerAnswerAlone(t *testing.T) {
 	was := answer
 	ctx := answer.WithProbe(t.Context(), func(_, _ *agentdelivery.DecisionAnswerReceipt) error { saves++; return nil })
 	resolved := assistantwire.ResolvedLaunchWire{Machine: "box", Todo: todo.ID, Runtime: "claude", LegacyLauncher: "claude", Workdir: "/code"}
-	if _, err := s.startRoleWorker(ctx, todo, resolved, nil, nil, "Check the fix.", "Review", ""); err != nil {
+	if _, err := s.startRoleWorker(ctx, todo, assistantwire.RolePipelineStage{Kind: assistantwire.RoleStageReview, ReadOnly: true}, resolved, nil, nil, "Check the fix.", "Review", ""); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(startCalls(f)) - before; n != 1 || saves != 0 || answer != was {

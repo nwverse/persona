@@ -121,7 +121,8 @@ class Backend:
     def login_finish(self):
         if self.finish_error:
             raise self.finish_error
-        return {"id": ME, "name": "我的账号"}, {"cookies": {"session": "s"}}
+        account = getattr(self, "account", None) or {"id": ME, "name": "我的账号"}
+        return dict(account), {"cookies": {"session": "s"}}
 
     def logout(self):
         pass
@@ -145,14 +146,14 @@ class Backend:
             raise self.reaction_error
         return {i: list(self.owner_reacted.get(i, [])) for i in msg_ids}
 
-    def send(self, chat, text, root, mentions=(), reply_in_thread=_MISSING, at_all=False):
+    def send(self, chat, text, root, mentions=(), reply_in_thread=_MISSING, at_all=False, thread_chat=None):
         if self.send_error:
             raise self.send_error
         given = reply_in_thread is not _MISSING
         self.sent.append((chat, text, root) if not mentions else (chat, text, root, mentions))
         self.sent_calls.append({"chat": chat, "text": text, "root": root, "mentions": list(mentions),
                                 "reply_in_thread": reply_in_thread if given else True,
-                                "reply_in_thread_given": given, "at_all": at_all})
+                                "reply_in_thread_given": given, "at_all": at_all, "thread_chat": thread_chat})
         return self.send_result
 
     def edit_message(self, chat, message_id, text, mentions=(), at_all=False):
@@ -240,6 +241,26 @@ def message(msg_id, chat, position, sender="u_a", text="你好", kind="dm", at_m
             "in_topic": in_topic}
 
 
+def sqlite_files_bytes(db_path):
+    """Bytes of the main database and its WAL sidecar (when present). In WAL mode recent writes may only be in -wal."""
+    chunks = []
+    for suffix in ("", "-wal"):
+        path = db_path + suffix
+        if os.path.exists(path):
+            with open(path, "rb") as handle:
+                chunks.append(handle.read())
+    return b"".join(chunks)
+
+
+def assert_no_plaintext_on_disk(testcase, db_path, secret):
+    """The privacy contract covers both the main file and the WAL sidecar after pruning/checkpointing."""
+    for suffix in ("", "-wal"):
+        path = db_path + suffix
+        if os.path.exists(path):
+            with open(path, "rb") as handle:
+                testcase.assertNotIn(secret.encode(), handle.read(), "plaintext left in %s" % path)
+
+
 class MediaMimeTest(unittest.TestCase):
     def test_specific_hints_win_over_generic_byte_signatures(self):
         docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -266,6 +287,47 @@ class MediaMimeTest(unittest.TestCase):
         self.assertEqual(mime_type("text/html\r\nX-Evil: 1"), "")
         self.assertEqual(media_mime("file", b"unknown bytes", "text/html\r\nX-Evil: 1"), "application/octet-stream")
         self.assertEqual(media_mime("file", b"\x89PNG\r\n\x1a\n...", "application/octet-stream"), "image/png")
+
+
+class StoreWalTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = os.path.join(self.dir.name, "x.db")
+        self.store = Store(self.path)
+        self.addCleanup(self.store.close)
+
+    def test_wal_pragmas(self):
+        db = self.store._db
+        self.assertEqual(str(db.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "wal")
+        self.assertEqual(db.execute("PRAGMA synchronous").fetchone()[0], 1)  # NORMAL
+        self.assertEqual(db.execute("PRAGMA busy_timeout").fetchone()[0], 5000)
+        self.assertEqual(db.execute("PRAGMA secure_delete").fetchone()[0], 1)
+
+    def test_prune_checkpoints_and_wipes_the_wal_sidecar(self):
+        secret = "WAL_PRUNE_SENTINEL_51421"
+        self.store.upsert_message(
+            message("m_old", "c1", 1, text=secret, at=time.time() - 9 * 86400), "u_me", True)
+        self.store.upsert_message(
+            message("m_new", "c1", 2, text="keep", at=time.time() - 2 * 86400), "u_me", True)
+        self.assertIn(secret.encode(), sqlite_files_bytes(self.path))
+        self.store.prune(time.time() - 7 * 86400)
+        self.assertEqual([m["id"] for m in self.store.after(0, 10)], ["m_new"])
+        assert_no_plaintext_on_disk(self, self.path, secret)
+
+    def test_close_checkpoints_the_wal_sidecar(self):
+        secret = "WAL_CLOSE_SENTINEL_51421"
+        self.store.upsert_message(message("m1", "c1", 1, text=secret), "u_me", True)
+        self.store.close()
+        wal_path = self.path + "-wal"
+        # A clean close checkpoints and truncates/removes the WAL sidecar; the retained row lives in the main file.
+        if os.path.exists(wal_path):
+            self.assertEqual(os.path.getsize(wal_path), 0)
+        reopened = Store(self.path)
+        try:
+            self.assertEqual([m["id"] for m in reopened.after(0, 10)], ["m1"])
+        finally:
+            reopened.close()
 
 
 class ConnectorTest(unittest.TestCase):
@@ -323,6 +385,19 @@ class ConnectorTest(unittest.TestCase):
         context = self.c._agent_context(request)
         self.assertIn("chat_id=g1 chat_kind=group open_chat_id=oc_group_123", context)
         self.assertEqual(self.backend.chat_info_calls, ["g1"])
+
+    def test_direct_agent_context_includes_the_open_chat_id_feishu_gives(self):
+        self.sign_in()
+        for chat, info, shown in (("d1", {"name": "小明", "open_chat_id": "oc_direct_1"}, " open_chat_id=oc_direct_1"),
+                                  ("d2", {"name": "小明"}, "")):
+            with self.subTest(chat):
+                self.backend.chats[chat] = info
+                request = message("m-" + chat, chat, 1, sender=ME, text="/agent check")
+                self.c.on_message(request)
+                self.backend.chat_info_calls.clear()
+                for _ in range(2):  # Also an answer without an id is not asked for again at once.
+                    self.assertIn("\nchat_id=%s chat_kind=direct%s\n" % (chat, shown), self.c._agent_context(request))
+                self.assertEqual(self.backend.chat_info_calls, [chat])
 
     def test_message_emotions_read_only_known_chat_rows_and_match_legacy_text(self):
         def lookup(ids):
@@ -2167,49 +2242,257 @@ class ConnectorTest(unittest.TestCase):
         self.assertNotIn("my_reactions=", refreshed[0])
         self.assertTrue(refreshed[2].startswith("[id=m3 my_reactions=DONE] 小明（"))
 
-    def test_cached_typing_pseudo_reaction_is_filtered_from_owner_reactions(self):
+    def test_cached_typing_standard_reaction_is_preserved_in_owner_reactions(self):
         self.sign_in()
         now = time.time()
         self.c.on_message(message("m1", "c1", 1, text="收到请回复", at=now - 30))
-        # A reactions row cached before this change can still carry Feishu's Typing pseudo-reaction.
-        self.c.store._db.execute("INSERT INTO reactions (id, mine, checked_at) VALUES (?, ?, ?)",
-                                 ("m1", json.dumps(["Typing", "OK", "DONE"]), now))
+        self.c.store._db.execute("INSERT INTO reactions (account, id, mine, checked_at) VALUES (?, ?, ?, ?)",
+                                 (ME, "m1", json.dumps(["Typing", "OK", "DONE"]), now))
         self.c.store._db.commit()
-        self.assertEqual(self.c.store.owner_reactions(["m1"]), {"m1": (["OK", "DONE"], now)})
-        self.c.store.set_owner_reactions("m2", ["Typing", "THUMBSUP"], now)
-        self.assertEqual(self.c.store.owner_reactions(["m2"]), {"m2": (["THUMBSUP"], now)})
+        self.assertEqual(self.c.store.owner_reactions(["m1"], account=ME), {"m1": (["Typing", "OK", "DONE"], now)})
+        self.c.store.set_owner_reactions("m2", ["Typing", "THUMBSUP"], now, account=ME)
+        self.assertEqual(self.c.store.owner_reactions(["m2"], account=ME), {"m2": (["Typing", "THUMBSUP"], now)})
 
         with mock.patch("larkx_persona.connector.time.time", return_value=now):
             lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
             thing = self.thing("c1")
-        self.assertTrue(lines[0].startswith("[id=m1 my_reactions=OK,DONE] "))
+        self.assertTrue(lines[0].startswith("[id=m1 my_reactions=Typing,OK,DONE] "))
         self.assertEqual(thing["owner_response"],
-                         {"kind": "reaction", "reaction": "OK", "on": "m1", "position": "reaction:m1:OK"})
+                         {"kind": "reaction", "reaction": "Typing", "on": "m1", "position": "reaction:m1:Typing"})
         self.assertEqual(self.backend.reaction_lookups, [])
 
-    def test_cached_typing_only_pseudo_reaction_is_not_reported(self):
+    def test_cached_typing_only_standard_reaction_is_reported(self):
         self.sign_in()
         now = time.time()
         self.c.on_message(message("m1", "c1", 1, text="收到请回复", at=now - 30))
-        self.c.store._db.execute("INSERT INTO reactions (id, mine, checked_at) VALUES (?, ?, ?)",
-                                 ("m1", json.dumps(["Typing"]), now))
+        self.c.store._db.execute("INSERT INTO reactions (account, id, mine, checked_at) VALUES (?, ?, ?, ?)",
+                                 (ME, "m1", json.dumps(["Typing"]), now))
         self.c.store._db.commit()
 
         with mock.patch("larkx_persona.connector.time.time", return_value=now):
             lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
             thing = self.thing("c1")
-        self.assertTrue(lines[0].startswith("[id=m1] "))
-        self.assertNotIn("my_reactions=", lines[0])
-        self.assertNotIn("owner_response", thing)
+        self.assertTrue(lines[0].startswith("[id=m1 my_reactions=Typing] "))
+        self.assertEqual(thing["owner_response"],
+                         {"kind": "reaction", "reaction": "Typing", "on": "m1", "position": "reaction:m1:Typing"})
         self.assertEqual(self.backend.reaction_lookups, [])
+
+    def test_logout_and_account_switch_do_not_leak_cached_typing_reaction(self):
+        self.backend.account = {"id": "u_acct_a", "name": "Account A"}
+        self.sign_in()
+        self.assertEqual(self.c._account_id, "u_acct_a")
+        gen_a = self.c._account_gen
+        now = time.time()
+        self.c.on_message(message("m1", "c1", 1, text="收到请回复", at=now - 30))
+        self.backend.owner_reacted["m1"] = ["Typing"]
+        with mock.patch("larkx_persona.connector.time.time", return_value=now):
+            lines_a = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
+            thing_a = self.thing("c1")
+        self.assertTrue(lines_a[0].startswith("[id=m1 my_reactions=Typing] "))
+        self.assertEqual(thing_a["owner_response"],
+                         {"kind": "reaction", "reaction": "Typing", "on": "m1", "position": "reaction:m1:Typing"})
+        self.assertEqual(self.c.store.owner_reactions(["m1"], account="u_acct_a"), {"m1": (["Typing"], now)})
+
+        # Real logout clears owner reaction cache, account identity, and advances generation.
+        self.c.logout({})
+        gen_out = self.c._account_gen
+        self.assertEqual(self.c._account_id, "")
+        self.assertGreater(gen_out, gen_a)
+        self.assertEqual(self.c.store._db.execute("SELECT COUNT(*) FROM reactions").fetchone()[0], 0)
+
+        self.backend.owner_reacted.clear()
+        self.backend.reaction_lookups.clear()
+        self.backend.account = {"id": "u_acct_b", "name": "Account B"}
+        self.sign_in()
+        self.assertEqual(self.c._account_id, "u_acct_b")
+        self.assertGreater(self.c._account_gen, gen_out)
+        with mock.patch("larkx_persona.connector.time.time", return_value=now + 1):
+            lines_b = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
+            thing_b = self.thing("c1")
+        self.assertNotIn("my_reactions=", lines_b[0])
+        self.assertNotIn("owner_response", thing_b)
+        self.assertEqual(self.backend.reaction_lookups, [["m1"]])
+
+    def test_same_account_logout_and_relogin_clears_cached_typing_reaction(self):
+        self.backend.account = {"id": "u_acct_a", "name": "Account A"}
+        self.sign_in()
+        self.assertEqual(self.c._account_id, "u_acct_a")
+        gen_1 = self.c._account_gen
+        now = time.time()
+        self.c.on_message(message("m1", "c1", 1, text="收到请回复", at=now - 30))
+        self.backend.owner_reacted["m1"] = ["Typing"]
+        with mock.patch("larkx_persona.connector.time.time", return_value=now):
+            lines_1 = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
+        self.assertTrue(lines_1[0].startswith("[id=m1 my_reactions=Typing] "))
+
+        self.c.logout({})
+        gen_out = self.c._account_gen
+        self.assertGreater(gen_out, gen_1)
+        self.assertEqual(self.c.store._db.execute("SELECT COUNT(*) FROM reactions").fetchone()[0], 0)
+
+        self.backend.owner_reacted.clear()
+        self.backend.reaction_lookups.clear()
+        self.sign_in()
+        self.assertEqual(self.c._account_id, "u_acct_a")
+        self.assertGreater(self.c._account_gen, gen_out)
+        with mock.patch("larkx_persona.connector.time.time", return_value=now + 1):
+            lines_2 = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
+            thing_2 = self.thing("c1")
+        self.assertNotIn("my_reactions=", lines_2[0])
+        self.assertNotIn("owner_response", thing_2)
+        self.assertEqual(self.backend.reaction_lookups, [["m1"]])
+
+    def test_legacy_reactions_table_without_account_migrates_without_reusing_unowned_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            db_path = os.path.join(d, "legacy.db")
+            raw = sqlite3.connect(db_path)
+            raw.executescript("""
+                CREATE TABLE reactions (id TEXT PRIMARY KEY, mine TEXT NOT NULL DEFAULT '[]', checked_at REAL NOT NULL DEFAULT 0);
+                INSERT INTO reactions VALUES ('m1', '["Typing"]', 1800000000.0);
+            """)
+            raw.commit()
+            raw.close()
+            migrated = Store(db_path)
+            self.addCleanup(migrated.close)
+            cols = {r["name"] for r in migrated._db.execute("PRAGMA table_info(reactions)")}
+            self.assertIn("account", cols)
+            self.assertEqual(migrated.owner_reactions(["m1"], account=ME), {})
+            migrated.set_owner_reactions("m1", ["Typing"], 1800000010.0, account="u_acct_a")
+            self.assertEqual(migrated.owner_reactions(["m1"], account="u_acct_a"), {"m1": (["Typing"], 1800000010.0)})
+            self.assertEqual(migrated.owner_reactions(["m1"], account="u_acct_b"), {})
+
+    def test_in_flight_reaction_refresh_vs_logout_and_relogin_or_switch_is_atomic(self):
+        now = time.time()
+        self.c.on_message(message("m1", "c1", 1, text="收到请回复", at=now - 30))
+
+        for mode, next_account, fail_lookup in (
+            ("same_account_relogin", {"id": "u_acct_a", "name": "Account A"}, False),
+            ("different_account_switch", {"id": "u_acct_b", "name": "Account B"}, False),
+            ("error_fallback_after_logout", {"id": "u_acct_b", "name": "Account B"}, True),
+        ):
+            with self.subTest(mode=mode):
+                self.backend.account = {"id": "u_acct_a", "name": "Account A"}
+                self.sign_in()
+                self.assertEqual(self.c._account_id, "u_acct_a")
+                gen_before = self.c._account_gen
+                if fail_lookup:
+                    # Seed a stale cached Typing reaction for u_acct_a so error fallback would return it if unfenced.
+                    self.c.store.set_owner_reactions("m1", ["Typing"], now - 300, account="u_acct_a")
+
+                entered, release = threading.Event(), threading.Event()
+                lock_free_during_network = []
+                worker_result = []
+
+                def slow_lookup(ids):
+                    # Verify self._lock is NOT held during the network call.
+                    acquired = self.c._lock.acquire(blocking=False)
+                    if acquired:
+                        self.c._lock.release()
+                    lock_free_during_network.append(acquired)
+                    entered.set()
+                    if not release.wait(5):
+                        raise TimeoutError("barrier timed out")
+                    if fail_lookup:
+                        raise HTTPReactionError(status_code=503)
+                    return {"m1": ["Typing"]}
+
+                def run_read():
+                    worker_result.append(self.c._read_owner_reactions([self.c.store.message("m1")], now))
+
+                with mock.patch.object(self.backend, "owner_reactions", side_effect=slow_lookup):
+                    t = threading.Thread(target=run_read, daemon=True)
+                    t.start()
+                    self.assertTrue(entered.wait(5))
+                    # Logout clears table and advances generation; then re-login or switch account.
+                    self.c.logout({})
+                    self.assertEqual(self.c.store._db.execute("SELECT COUNT(*) FROM reactions").fetchone()[0], 0)
+                    self.backend.account = next_account
+                    self.sign_in()
+                    self.assertEqual(self.c._account_id, next_account["id"])
+                    self.assertGreater(self.c._account_gen, gen_before)
+                    release.set()
+                    t.join(5)
+                    self.assertFalse(t.is_alive())
+
+                self.assertEqual(lock_free_during_network, [True])
+                self.assertEqual(worker_result, [{}])
+                self.assertEqual(self.c.store._db.execute("SELECT COUNT(*) FROM reactions").fetchone()[0], 0)
+                self.assertEqual(self.c.store.owner_reactions(["m1"], account="u_acct_a"), {})
+                self.assertEqual(self.c.store.owner_reactions(["m1"], account="u_acct_b"), {})
+
+    def test_direct_account_switch_during_login_window_never_writes_new_account_typing_to_old_account(self):
+        self.backend.account = {"id": "u_acct_a", "name": "Account A"}
+        self.sign_in()
+        self.assertEqual(self.c._account_id, "u_acct_a")
+        gen_a = self.c._account_gen
+        now = time.time()
+        self.c.on_message(message("m1", "c1", 1, text="收到请回复", at=now - 30))
+
+        # Prepare direct A -> B sign-in (without prior logout): B has Typing on m1.
+        self.backend.account = {"id": "u_acct_b", "name": "Account B"}
+        self.backend.owner_reacted["m1"] = ["Typing"]
+        self.backend.reaction_lookups.clear()
+        self.backend.poll = "done"
+
+        paused_after_finish, resume_login = threading.Event(), threading.Event()
+        orig_save = self.c._save_credentials
+        login_errors = []
+
+        def pause_before_begin(saved):
+            orig_save(saved)
+            paused_after_finish.set()
+            if not resume_login.wait(5):
+                raise TimeoutError("login barrier timed out")
+
+        def run_switch():
+            try:
+                self.c.login_step({"step": "scan"})
+            except Exception as err:
+                login_errors.append(err)
+
+        with mock.patch.object(self.c, "_save_credentials", side_effect=pause_before_begin):
+            t = threading.Thread(target=run_switch, daemon=True)
+            t.start()
+            self.assertTrue(paused_after_finish.wait(5))
+            # Between backend.login_finish() and _begin(B): old session A is already invalidated.
+            self.assertEqual(self.c._account_id, "")
+            self.assertFalse(self.c._signed_in)
+            self.assertGreater(self.c._account_gen, gen_a)
+            with mock.patch("larkx_persona.connector.time.time", return_value=now):
+                mid_lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
+                mid_thing = self.thing("c1")
+            self.assertNotIn("my_reactions=", mid_lines[0])
+            self.assertNotIn("owner_response", mid_thing)
+            self.assertEqual(self.backend.reaction_lookups, [])
+            self.assertEqual(self.c.store.owner_reactions(["m1"], account="u_acct_a"), {})
+            resume_login.set()
+            t.join(5)
+            self.assertFalse(t.is_alive())
+        self.assertEqual(login_errors, [])
+        self.assertEqual(self.c._account_id, "u_acct_b")
+
+        # Switching back to A (with A having no reactions) never surfaces B's Typing.
+        self.backend.account = {"id": "u_acct_a", "name": "Account A"}
+        self.backend.owner_reacted.clear()
+        self.backend.reaction_lookups.clear()
+        self.sign_in()
+        self.assertEqual(self.c._account_id, "u_acct_a")
+        with mock.patch("larkx_persona.connector.time.time", return_value=now + 1):
+            back_lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
+            back_thing = self.thing("c1")
+        self.assertNotIn("my_reactions=", back_lines[0])
+        self.assertNotIn("owner_response", back_thing)
+        self.assertEqual(self.backend.reaction_lookups, [["m1"]])
 
     def test_larkx_messages_degrades_gracefully_offline_and_on_reaction_lookup_errors(self):
+        self.sign_in()
         now = time.time()
         self.c.on_message(message("m1", "c1", 1, text="先确认一下", at=now - 60))
         self.c.on_message(message("m2", "c1", 2, text="还有一条", at=now - 30))
-        self.c.store.set_owner_reactions("m1", ["OK"], now - 300)
+        self.c.store.set_owner_reactions("m1", ["OK"], now - 300, account=ME)
 
-        # Signed out: reads local SQLite cache without calling the backend.
+        # Disconnected/expired session for the same account: reads local SQLite cache without calling the backend.
+        self.c._signed_in = False
         with mock.patch("larkx_persona.connector.time.time", return_value=now):
             offline = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
         self.assertEqual(self.backend.reaction_lookups, [])
@@ -2218,7 +2501,7 @@ class ConnectorTest(unittest.TestCase):
         self.assertNotIn("my_reactions=", offline[1])
 
         # Signed in with upstream failure: degrades to cached reactions and honors shared backoff.
-        self.sign_in()
+        self.c._signed_in = True
         self.backend.reaction_error = HTTPReactionError(status_code=503)
         with mock.patch("larkx_persona.connector.time.time", return_value=now):
             degraded = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
@@ -2597,6 +2880,17 @@ class ConnectorTest(unittest.TestCase):
             "name: 本地会话", "kind: dm", "mute: muted", "unread: 1", "last_position: 2",
         ])
 
+        self.c.store.upsert_feed_chat({
+            "id": "c3", "name": "话题大群", "kind": "group", "mute": "normal",
+            "unread": 0, "read_position": 0, "last_position": 900, "last_at": now,
+        }, now)
+        self.backend.chats["c3"] = {"name": "话题大群", "kind": "group", "mute": "muted",
+                                    "last_position": 0, "unread": 25}
+        live_unread = self.c.tools_call({"name": "larkx_chat_info", "args": {"chat": "c3"}})["text"]
+        self.assertEqual(live_unread.splitlines(), [
+            "name: 话题大群", "kind: group", "mute: muted", "unread: 25", "last_position: 900",
+        ])
+
         with self.assertRaises(RpcError) as ctx:
             self.c.tools_call({"name": "larkx_chat_info", "args": {"chat": "unknown_chat"}})
         self.assertEqual(ctx.exception.code, "invalid_params")
@@ -2860,15 +3154,15 @@ class ConnectorTest(unittest.TestCase):
         self.c.on_message(message("m_old", "c1", 1, text=sentinel, at=old))
         self.c.on_message(message("m_new", "c1", 2, text="keep me", at=recent))
         db_path = os.path.join(self.dir.name, "x.db")
-        with open(db_path, "rb") as f:
-            self.assertIn(sentinel.encode(), f.read())
+        # In WAL mode the just-written rows can still live only in the -wal sidecar, so scan both files.
+        self.assertIn(sentinel.encode(), sqlite_files_bytes(db_path))
 
         self.c._prune()
         kept = [m["id"] for m in self.c.store.after(0, 10)]
         self.assertEqual(kept, ["m_new"])
-        # PRAGMA secure_delete = ON + VACUUM removes deleted plaintext bytes from the SQLite file on disk.
-        with open(db_path, "rb") as f:
-            self.assertNotIn(sentinel.encode(), f.read())
+        # PRAGMA secure_delete = ON + VACUUM + wal_checkpoint(TRUNCATE) removes deleted plaintext from both the
+        # main database and the WAL sidecar file on disk.
+        assert_no_plaintext_on_disk(self, db_path, sentinel)
 
     def test_archive_idle_falls_back_to_age_pruning(self):
         self.sign_in()
@@ -3369,6 +3663,87 @@ class ConnectorTest(unittest.TestCase):
         self.backend.restore_error = Expired()
         self.c._boot()
         self.assertIn("失效", self.c.status({})["error"])
+
+    def test_edited_post_live_update_marks_dirty_without_retriggering_new_message_hooks(self):
+        self.sign_in()
+        initial = message(
+            "m_post_edit", "g1", 1, kind="group", sender="u_bot", msg_type="POST",
+            text="[富文本] Working",
+        )
+        initial["sender_type"] = "bot"
+        initial["markdown"] = "[富文本] Working"
+        initial["parts"] = [{"kind": "text", "text": "Working", "block": "paragraph", "block_id": "1"}]
+        with (
+            mock.patch.object(self.c, "_maybe_hook", return_value=False) as hook_mock,
+            mock.patch.object(self.c, "_maybe_agent", return_value=False) as agent_mock,
+            mock.patch.object(self.c, "_maybe_guest_dm") as guest_mock,
+            mock.patch.object(self.c, "_maybe_auto_react") as react_mock,
+        ):
+            self.c._on_live(initial)
+            self.assertEqual(self.c.store.chat("g1")["unread"], 1)
+            self.assertEqual((hook_mock.call_count, agent_mock.call_count, guest_mock.call_count, react_mock.call_count),
+                             (1, 1, 1, 1))
+
+            # Re-delivering the unchanged message does not mark dirty or re-trigger hooks.
+            self.c._dirty.clear()
+            self.c._on_live(dict(initial))
+            self.assertFalse(self.c._dirty.is_set())
+            self.assertEqual(self.c.store.chat("g1")["unread"], 1)
+            self.assertEqual((hook_mock.call_count, agent_mock.call_count, guest_mock.call_count, react_mock.call_count),
+                             (1, 1, 1, 1))
+
+            # In-place edit updates SQLite and marks _dirty, but does not increment unread or re-run live hooks.
+            edited = dict(
+                initial,
+                text="[富文本] Done\n/agent do not retrigger",
+                markdown="[富文本] Done\n**Result**",
+                media=[{"kind": "image", "key": "img_done"}],
+                mentions=[{"id": ME, "label": "@Me", "start": 0, "end": 3}],
+                parts=[{"kind": "text", "text": "Done", "block": "paragraph", "block_id": "1"}],
+                at_me=True,
+            )
+            self.c._dirty.clear()
+            self.c._on_live(edited)
+            self.assertTrue(self.c._dirty.is_set())
+            self.assertEqual(self.c.store.chat("g1")["unread"], 1)
+            self.assertEqual((hook_mock.call_count, agent_mock.call_count, guest_mock.call_count, react_mock.call_count),
+                             (1, 1, 1, 1))
+
+        row = self.c.store.message("m_post_edit")
+        self.assertEqual(row["text"], edited["text"])
+        self.assertEqual(row["markdown"], edited["markdown"])
+        self.assertEqual(row["media"], edited["media"])
+        self.assertEqual(row["mentions"], edited["mentions"])
+        self.assertEqual(row["parts"], edited["parts"])
+        self.assertTrue(row["at_me"])
+        self.assertEqual(len(self.c.store.after(0, 10)), 1)
+
+    def test_history_refreshes_edited_post_message_in_place(self):
+        self.sign_in()
+        initial = message("m_hist_post", "c1", 1, sender="u_bot", msg_type="POST", text="[富文本] Working")
+        initial["markdown"] = "[富文本] Working"
+        initial["parts"] = [{"kind": "text", "text": "Working", "block": "paragraph", "block_id": "1"}]
+        self.c.on_message(initial)
+        self.c._dirty.clear()
+
+        edited = dict(
+            initial,
+            text="[富文本] Completed\nAll checks passed",
+            markdown="[富文本] Completed\n**All checks passed**",
+            media=[{"kind": "image", "key": "img_ok"}],
+            mentions=[{"id": ME, "label": "@Me", "start": 0, "end": 3}],
+            parts=[{"kind": "text", "text": "All checks passed", "block": "paragraph", "block_id": "1"}],
+            at_me=True,
+            edit_mark="2:1700000005000",
+        )
+        self.backend.older = {1: edited}
+        page = self.c._history("c1", None, 50)
+        self.assertEqual(page["messages"][0]["text"], edited["text"])
+        self.assertTrue(self.c._dirty.is_set())
+        row = self.c.store.message("m_hist_post")
+        self.assertEqual((row["text"], row["markdown"], row["media"], row["mentions"], row["parts"]),
+                         (edited["text"], edited["markdown"], edited["media"], edited["mentions"], edited["parts"]))
+        self.assertEqual(len(self.c.store.after(0, 10)), 1)
 
 
 class CalendarTest(unittest.TestCase):

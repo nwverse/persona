@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
@@ -91,11 +92,11 @@ func (s *Service) automaticCompactPolicy(ctx context.Context) prompts.AutoCompac
 func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool, settings Settings) prompts.AssistantClaudeMD {
 	hello := s.hello(ctx)
 	compact := assistantsettings.ReadCompact(ctx, s.store())
-	d := prompts.AssistantClaudeMD{ModelLed: settings.modelLedOn(), Autonomous: settings.autonomousOn(), Owner: strings.TrimSpace(hello.Owner), Assistant: hello.AssistantName, Notes: s.notes(ctx), ExtraDirs: s.knowledge.ExtraDirs(ctx),
+	d := prompts.AssistantClaudeMD{ModelLed: settings.Permissions.Autonomous(), Autonomous: settings.Permissions.Autonomous(), Owner: strings.TrimSpace(hello.Owner), Assistant: hello.AssistantName, Notes: s.notes(ctx), ExtraDirs: s.knowledge.ExtraDirs(ctx),
 		KnowledgeDir: s.knowledge.Dir(), LarkCLI: larkCLI, Language: answerLanguage(hello.Locale), VisualAnswersDensity: settings.Visual.Density(),
 		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentcall().Prompt(ctx),
 		CollaborationRoles: settings.Features.On(featurechannel.FeatureCollaborationRoles()), SOTAToolSurface: s.sotaToolSurfaceOn(ctx), WriteBoundary: !s.commandGate.Features().Boundary().IsZero(),
-		PromptRuntimeSlim: settings.Prompt.RuntimeSlim(settings.promptAutonomous()), Direct: settings.directPromptOn(), AutoMemoryOff: hello.Assistant.AutoMemoryOff, PrimaryMemoryWriter: s.knowledge.MemoryRetainConfigured(), CompactMode: compact.Mode, CompactCustom: compact.Custom}
+		PromptRuntimeSlim: settings.Prompt.RuntimeSlim(), Direct: settings.directPromptOn(), AutoMemoryOff: hello.Assistant.AutoMemoryOff, PrimaryMemoryWriter: s.knowledge.MemoryRetainConfigured(), CompactMode: compact.Mode, CompactCustom: compact.Custom}
 	phoneTools := s.phoneTools(ctx)
 	phoneNames := make([]string, len(phoneTools))
 	for i, tool := range phoneTools {
@@ -200,7 +201,7 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 		sum := sha256.Sum256([]byte(own))
 		pluginParams["base_digest"] = hex.EncodeToString(sum[:16])
 		supervisionRef = prompts.RenderSupervisionReference(settings.supervisionParts(supervisionrole.RoleMain()))
-		promptProfile = promptprofile.ProfileFor(d.Direct, d.PromptRuntimeSlim && !settings.autonomousOn())
+		promptProfile = promptprofile.ProfileFor(d.Direct, d.PromptRuntimeSlim && !settings.Permissions.Autonomous())
 	}
 	if err := s.appCall(ctx, AppPlugins, PluginsAssistant, pluginParams, &plugins); err != nil {
 		return "", false, err
@@ -620,7 +621,7 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 	default:
 		mode, _ := params["permission_mode"].(string)
 		if mode == "" {
-			mode = cmp.Or(s.settings(ctx).DefaultPermissionMode, proto.ModeBypass)
+			mode = cmp.Or(s.settings(ctx).Permissions.DefaultMode(), proto.ModeBypass)
 			params["permission_mode"] = mode
 		}
 		if explicitPermission != "" {
@@ -1330,6 +1331,9 @@ func (s *Service) SendParams(ctx context.Context, p SendParams) (map[string]any,
 // place (a channel's "answer again"), which preempts nothing.
 func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (map[string]any, error) {
 	received := time.Now()
+	if err := s.workspaceTurns().CheckFollowup(ctx, s.canonical(p.MachineID), p.SessionID, s.callerSpaceKnown); err != nil {
+		return nil, badRequest(i18n.Err("http-status.forbidden"))
+	}
 	if s.healthWriteDisabled(ctx, p.MachineID, p.SessionID) {
 		return nil, badRequest(errHealthDisabled)
 	}
@@ -1432,8 +1436,8 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 		if owner {
 			s.endHeldChannelRuns(p.MachineID, p.SessionID)
 			s.ownerInterjects(p.SessionID, params)
-			if clarifyingCardOf(ctx) == "" && hasContent {
-				clarifyFlow.OwnerSpoke(resolvePortFor(s), p.MachineID, p.SessionID)
+			if v, _ := ctx.Value(clarifyingCardKey{}).(string); v == "" && hasContent {
+				(approvaldurable.ClarifyFlow{}).OwnerSpoke(resolvePortFor(s), p.MachineID, p.SessionID)
 			}
 		}
 	}
@@ -1564,7 +1568,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 			// Let Claude's current default take its place. Non-Claude returned above with its legacy generic mode intact.
 			delete(params, "permission_mode")
 		}
-		mode := cmp.Or(cfg.DefaultPermissionMode, proto.ModeBypass)
+		mode := cmp.Or(cfg.Permissions.DefaultMode(), proto.ModeBypass)
 		if s.startPermissionModeSupported(ctx, executionMachine, used, mode) {
 			params[assistantwire.DefaultPermissionModeParam] = mode
 		}
@@ -1894,7 +1898,7 @@ func (s *Service) externalSessionScope(ctx context.Context, machine, sid string)
 			return false
 		}
 		if sess.Cwd != "" {
-			m, known := s.fleetMachine(machine)
+			m, known := s.fleetMachineByID(machine, false)
 			if !known || !fleetIsAssistant(m, sess) {
 				return false
 			}

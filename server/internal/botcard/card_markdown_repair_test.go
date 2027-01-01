@@ -443,6 +443,174 @@ func TestProtectMarkdownURLsLongLabelClippedBeforeEscaping(t *testing.T) {
 	}
 }
 
+func TestProtectMarkdownURLsMultiURLSameLine(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "counterexample bare url with leading underscore before bare url with trailing underscore",
+			in:   "https://one.example/_b https://two.example/c_",
+			want: "[one.example/&#95;b](https://one.example/_b) [two.example/c&#95;](https://two.example/c_)",
+		},
+		{
+			name: "bare url with double underscore before bare url with trailing double underscore",
+			in:   "https://one.example/__b https://two.example/c__",
+			want: "[one.example/&#95;&#95;b](https://one.example/__b) [two.example/c&#95;&#95;](https://two.example/c__)",
+		},
+		{
+			name: "real outer italic underscore across two plain urls trims closing underscore",
+			in:   "_https://one.example/a https://two.example/b_",
+			want: "_https://one.example/a https://two.example/b_",
+		},
+		{
+			name: "real outer italic underscore across two protected urls trims closing underscore",
+			in:   "_https://one.example/a_x https://two.example/b_y_",
+			want: "_[one.example/a&#95;x](https://one.example/a_x) [two.example/b&#95;y](https://two.example/b_y)_",
+		},
+		{
+			name: "real outer double underscore across protected and plain urls trims closing double underscore",
+			in:   "__https://one.example/a_x https://two.example/b__",
+			want: "__[one.example/a&#95;x](https://one.example/a_x) https://two.example/b__",
+		},
+		{
+			name: "bare url with double asterisk before bare url with trailing double asterisk",
+			in:   "https://one.example/a**b https://two.example/c**",
+			want: "[one.example/a&#42;&#42;b](https://one.example/a**b) [two.example/c&#42;&#42;](https://two.example/c**)",
+		},
+		{
+			name: "bare url with double tilde before bare url with trailing double tilde",
+			in:   "https://one.example/a~~b https://two.example/c~~",
+			want: "[one.example/a&#126;&#126;b](https://one.example/a~~b) [two.example/c&#126;&#126;](https://two.example/c~~)",
+		},
+		{
+			name: "bare url with single asterisk before bare url with trailing single asterisk",
+			in:   "https://one.example/a*b https://two.example/c*",
+			want: "[one.example/a&#42;b](https://one.example/a*b) [two.example/c&#42;](https://two.example/c*)",
+		},
+		{
+			name: "real outer bold across two plain urls trims closing bold",
+			in:   "**https://one.example/a https://two.example/b**",
+			want: "**https://one.example/a https://two.example/b**",
+		},
+		{
+			name: "real outer bold across two protected urls trims closing bold",
+			in:   "**https://one.example/a_x https://two.example/b_y**",
+			want: "**[one.example/a&#95;x](https://one.example/a_x) [two.example/b&#95;y](https://two.example/b_y)**",
+		},
+		{
+			name: "real outer strikethrough across two plain urls trims closing strikethrough",
+			in:   "~~https://one.example/a https://two.example/b~~",
+			want: "~~https://one.example/a https://two.example/b~~",
+		},
+		{
+			name: "real outer strikethrough across two protected urls trims closing strikethrough",
+			in:   "~~https://one.example/a_x https://two.example/b_y~~",
+			want: "~~[one.example/a&#95;x](https://one.example/a_x) [two.example/b&#95;y](https://two.example/b_y)~~",
+		},
+		{
+			name: "real outer bold-italic across two protected urls trims closing triple asterisk",
+			in:   "***https://one.example/a_x https://two.example/b_y***",
+			want: "***[one.example/a&#95;x](https://one.example/a_x) [two.example/b&#95;y](https://two.example/b_y)***",
+		},
+		{
+			name: "escaped underscore before bare url does not strip trailing underscore",
+			in:   `\_https://two.example/c_`,
+			want: `\_[two.example/c&#95;](https://two.example/c_)`,
+		},
+		{
+			name: "escaped bold delimiter before bare url does not strip trailing double asterisk",
+			in:   `\**https://two.example/c**`,
+			want: `\**[two.example/c&#42;&#42;](https://two.example/c**)`,
+		},
+		{
+			name: "escaped single asterisk before bare url does not strip trailing asterisk",
+			in:   `\*https://two.example/c*`,
+			want: `\*[two.example/c&#42;](https://two.example/c*)`,
+		},
+		{
+			name: "escaped strikethrough delimiter before bare url does not strip trailing double tilde",
+			in:   `\~~https://two.example/c~~`,
+			want: `\~~[two.example/c&#126;&#126;](https://two.example/c~~)`,
+		},
+		{
+			name: "even backslash before underscore still trims closing underscore",
+			in:   `\\_https://two.example/c_`,
+			want: `\\_https://two.example/c_`,
+		},
+		{
+			name: "even backslash before double asterisk still trims closing double asterisk",
+			in:   `\\**https://two.example/c**`,
+			want: `\\**https://two.example/c**`,
+		},
+		{
+			name: "inline code underscore before bare url does not strip trailing underscore",
+			in:   "`_` https://two.example/c_",
+			want: "`_` [two.example/c&#95;](https://two.example/c_)",
+		},
+		{
+			name: "inline code double asterisk before bare url does not strip trailing double asterisk",
+			in:   "`**` https://two.example/c**",
+			want: "`**` [two.example/c&#42;&#42;](https://two.example/c**)",
+		},
+		{
+			name: "inline code double tilde before bare url does not strip trailing double tilde",
+			in:   "`~~` https://two.example/c~~",
+			want: "`~~` [two.example/c&#126;&#126;](https://two.example/c~~)",
+		},
+		{
+			name: "inline code single asterisk before bare url does not strip trailing asterisk",
+			in:   "`*` https://two.example/c*",
+			want: "`*` [two.example/c&#42;](https://two.example/c*)",
+		},
+		{
+			name: "explicit link containing double asterisk does not corrupt subsequent bare url",
+			in:   "[doc](https://one.example/a**b) https://two.example/c**",
+			want: "[doc](https://one.example/a**b) [two.example/c&#42;&#42;](https://two.example/c**)",
+		},
+		{
+			name: "explicit link containing double tilde does not corrupt subsequent bare url",
+			in:   "[doc](https://one.example/a~~b) https://two.example/c~~",
+			want: "[doc](https://one.example/a~~b) [two.example/c&#126;&#126;](https://two.example/c~~)",
+		},
+		{
+			name: "explicit link containing underscore does not corrupt subsequent bare url",
+			in:   "[doc](https://one.example/_b) https://two.example/c_",
+			want: "[doc](https://one.example/_b) [two.example/c&#95;](https://two.example/c_)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := protectMarkdownURLs(tc.in)
+			if got != tc.want {
+				t.Fatalf("protectMarkdownURLs(%q)\ngot  %q\nwant %q", tc.in, got, tc.want)
+			}
+			if again := protectMarkdownURLs(got); again != got {
+				t.Fatalf("protectMarkdownURLs not idempotent:\nfirst  %q\nsecond %q", got, again)
+			}
+			if strings.Contains(got, "%5F") || strings.Contains(got, "%5f") || strings.Contains(got, "%7E") || strings.Contains(got, "%7e") {
+				t.Fatalf("RFC 3986 unreserved char was percent-encoded: %q", got)
+			}
+			if hasUnescapedExternalHTTPImage(got) {
+				t.Fatalf("protectMarkdownURLs fabricated an unescaped external HTTP image: %q", got)
+			}
+
+			c1 := CardMarkdown(tc.in)
+			if c2 := CardMarkdown(c1); c2 != c1 {
+				t.Fatalf("CardMarkdown not idempotent on %q:\nfirst  %q\nsecond %q", tc.in, c1, c2)
+			}
+			if strings.Contains(c1, "%5F") || strings.Contains(c1, "%5f") || strings.Contains(c1, "%7E") || strings.Contains(c1, "%7e") {
+				t.Fatalf("CardMarkdown percent-encoded RFC 3986 unreserved char: %q", c1)
+			}
+			if hasUnescapedExternalHTTPImage(c1) {
+				t.Fatalf("CardMarkdown fabricated an unescaped external HTTP image: %q", c1)
+			}
+		})
+	}
+}
+
 func TestCardMarkdownAndRenderAnswerIntegration(t *testing.T) {
 	in := strings.Join([]string{
 		"**结论：**已完成修复，见 https://example.com/docs/my_guide_(v2) 和 [维基](https://en.wikipedia.org/wiki/Go_(programming_language))。",
@@ -801,6 +969,348 @@ func TestCardMarkdownExternalImagesRapid(t *testing.T) {
 		} else {
 			if strings.Contains(once, "![") {
 				t.Fatalf("non-hosted image survived CardMarkdown: %q -> %q", doc, once)
+			}
+		}
+	})
+}
+
+func TestListNestedIndentedCodeBlocks(t *testing.T) {
+	cases := []struct {
+		name              string
+		in                string
+		wantCard          string
+		wantQuoteChanged  bool
+		wantQuoteContains []string
+	}{
+		{
+			name: "unordered list item baseCol=2 followed by blank line and 6-space indented code",
+			in: strings.Join([]string{
+				"- item with `prose_cmd`",
+				"",
+				"      # comment",
+				"      ---",
+				"      **label:**text",
+				"      https://code.example.invalid/a_b",
+				"      ![ext](https://code.example.invalid/pic.png)",
+				"      <raw>",
+				"      `stay_code`",
+				"      | k | v |",
+				"      |---|---|",
+				"      | 1 | 2 |",
+				"",
+				"      still_in_code **keep:**raw",
+				"",
+				"  back to list prose **label:**text and <tag>",
+			}, "\n"),
+			wantCard: strings.Join([]string{
+				"- item with `prose_cmd`",
+				"",
+				"      # comment",
+				"      ---",
+				"      **label:**text",
+				"      https://code.example.invalid/a_b",
+				"      ![ext](https://code.example.invalid/pic.png)",
+				"      <raw>",
+				"      `stay_code`",
+				"      | k | v |",
+				"      |---|---|",
+				"      | 1 | 2 |",
+				"",
+				"      still_in_code **keep:**raw",
+				"",
+				"  back to list prose **label**:text and &#60;tag>",
+			}, "\n"),
+			wantQuoteChanged:  true,
+			wantQuoteContains: []string{"\u201Cprose_cmd\u201D", "      `stay_code`"},
+		},
+		{
+			name: "ordered list items baseCol=3 and baseCol=4 indented code thresholds",
+			in: strings.Join([]string{
+				"1. first",
+				"",
+				"       **keep3:**raw <raw3>",
+				"",
+				"    2. nested ordered **fix:**ok",
+				"10. tenth",
+				"",
+				"        **keep4:**raw <raw4>",
+				"",
+				"    - nested bullet **fix2:**ok",
+			}, "\n"),
+			wantCard: strings.Join([]string{
+				"1. first",
+				"",
+				"       **keep3:**raw <raw3>",
+				"",
+				"    2. nested ordered **fix**:ok",
+				"10. tenth",
+				"",
+				"        **keep4:**raw <raw4>",
+				"",
+				"    - nested bullet **fix2**:ok",
+			}, "\n"),
+		},
+		{
+			name: "two-level nested list shifts indented code with listIndent and stays idempotent",
+			in: strings.Join([]string{
+				"- outer",
+				"  - inner",
+				"",
+				"        # heading in code",
+				"        **keep:**raw <tag>",
+				"        https://code.example.invalid/x_y",
+				"        | c1 | c2 |",
+				"        |---|---|",
+				"        | a | b |",
+				"",
+				"  - sibling **fix:**ok <tag>",
+			}, "\n"),
+			wantCard: strings.Join([]string{
+				"- outer",
+				"    - inner",
+				"",
+				"          # heading in code",
+				"          **keep:**raw <tag>",
+				"          https://code.example.invalid/x_y",
+				"          | c1 | c2 |",
+				"          |---|---|",
+				"          | a | b |",
+				"",
+				"    - sibling **fix**:ok &#60;tag>",
+			}, "\n"),
+		},
+		{
+			name: "tab-indented code inside shifted two-level nested list stays idempotent",
+			in: strings.Join([]string{
+				"- outer",
+				"  - inner",
+				"",
+				"\t\t**keep_tab:**raw <tab>",
+				"",
+				"  - after **fix:**ok",
+			}, "\n"),
+			wantCard: strings.Join([]string{
+				"- outer",
+				"    - inner",
+				"",
+				"          **keep_tab:**raw <tab>",
+				"",
+				"    - after **fix**:ok",
+			}, "\n"),
+		},
+		{
+			name: "baseCol+3 fence opens real fenced block whereas blank-preceded baseCol+4 fence is indented code",
+			in: strings.Join([]string{
+				"- item",
+				"",
+				"     ```go",
+				"     **in_real_fence:**raw <tag>",
+				"     ```",
+				"",
+				"      ```go",
+				"      **in_indented_fake_fence:**raw <tag>",
+				"  outdented prose **after_fake_fence:**ok <tag>",
+			}, "\n"),
+			wantCard: strings.Join([]string{
+				"- item",
+				"",
+				"     ```go",
+				"     **in_real_fence:**raw <tag>",
+				"     ```",
+				"",
+				"      ```go",
+				"      **in_indented_fake_fence:**raw <tag>",
+				"  outdented prose **after_fake_fence**:ok &#60;tag>",
+			}, "\n"),
+		},
+		{
+			name: "normal four-space nested lists after blank lines are not misclassified as indented code",
+			in: strings.Join([]string{
+				"- a",
+				"",
+				"    - **label:**text <tag>",
+				"",
+				"1. b",
+				"",
+				"    2. **label2:**text <tag>",
+			}, "\n"),
+			wantCard: strings.Join([]string{
+				"- a",
+				"",
+				"    - **label**:text &#60;tag>",
+				"",
+				"1. b",
+				"",
+				"    2. **label2**:text &#60;tag>",
+			}, "\n"),
+		},
+		{
+			name: "exiting list-nested indented code into four-space nested list parses sub-item normally",
+			in: strings.Join([]string{
+				"- top",
+				"",
+				"      code_line_1 <raw>",
+				"",
+				"      code_line_2 <raw>",
+				"",
+				"    - sub **label:**text <tag>",
+			}, "\n"),
+			wantCard: strings.Join([]string{
+				"- top",
+				"",
+				"      code_line_1 <raw>",
+				"",
+				"      code_line_2 <raw>",
+				"",
+				"    - sub **label**:text &#60;tag>",
+			}, "\n"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := CardMarkdown(tc.in)
+			if got != tc.wantCard {
+				t.Fatalf("CardMarkdown mismatch:\ngot:\n%s\nwant:\n%s", got, tc.wantCard)
+			}
+			if again := CardMarkdown(got); again != got {
+				t.Fatalf("CardMarkdown not idempotent:\nfirst:\n%s\nsecond:\n%s", got, again)
+			}
+			if tables := CountMarkdownTables(got); tables != 0 {
+				t.Fatalf("CountMarkdownTables(CardMarkdown(in)) = %d, want 0:\n%s", tables, got)
+			}
+			if tc.wantQuoteChanged {
+				q, changed := QuoteInlineCode(tc.in)
+				if !changed {
+					t.Fatalf("QuoteInlineCode unexpectedly returned changed=false")
+				}
+				for _, wantSub := range tc.wantQuoteContains {
+					if !strings.Contains(q, wantSub) {
+						t.Fatalf("QuoteInlineCode missing %q in:\n%s", wantSub, q)
+					}
+				}
+				if q2, changed2 := QuoteInlineCode(q); changed2 || q2 != q {
+					t.Fatalf("QuoteInlineCode not idempotent: changed2=%v", changed2)
+				}
+			}
+		})
+	}
+}
+
+func TestCardMarkdownListNestedIndentedCodeRapid(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		nested := rapid.Bool().Draw(rt, "nested")
+		outerMarker := rapid.SampledFrom([]string{"- ", "1. ", "10. "}).Draw(rt, "outerMarker")
+		innerMarker := rapid.SampledFrom([]string{"- ", "1. "}).Draw(rt, "innerMarker")
+		extraSpaces := rapid.IntRange(0, 2).Draw(rt, "extraSpaces")
+		hasInnerBlank := rapid.Bool().Draw(rt, "hasInnerBlank")
+		hasFakeFence := rapid.Bool().Draw(rt, "hasFakeFence")
+		hasRealFence := rapid.Bool().Draw(rt, "hasRealFence")
+		hasSublistAfter := rapid.Bool().Draw(rt, "hasSublistAfter")
+
+		var (
+			lines   []string
+			baseCol int
+		)
+		lines = append(lines, outerMarker+"outer item")
+		baseCol = len(outerMarker)
+		if nested {
+			innerIndent := rapid.SampledFrom([]int{baseCol, baseCol + 1, 4}).Draw(rt, "innerIndent")
+			if innerIndent >= baseCol+4 {
+				innerIndent = baseCol
+			}
+			lines = append(lines, strings.Repeat(" ", innerIndent)+innerMarker+"inner item")
+			baseCol = innerIndent + len(innerMarker)
+		}
+
+		codeIndent := strings.Repeat(" ", baseCol+4+extraSpaces)
+		sentinelPayloads := []string{
+			"# indented_heading",
+			"---",
+			"**code_label:**text",
+			"https://sentinel-code.example.invalid/a_b_(1)",
+			"![ext](https://sentinel-code.example.invalid/img.png)",
+			"<raw_code_tag>",
+			"`code_span_untouched`",
+			"| ch1 | ch2 |",
+			"|---|---|",
+			"| v1 | v2 |",
+		}
+
+		lines = append(lines, "")
+		if hasFakeFence {
+			lines = append(lines, codeIndent+"```go")
+		}
+		for _, p := range sentinelPayloads {
+			lines = append(lines, codeIndent+p)
+		}
+		if hasInnerBlank {
+			lines = append(lines, "", codeIndent+"**after_blank_in_code:**raw <tag2>")
+		}
+
+		if hasRealFence {
+			fenceIndent := strings.Repeat(" ", baseCol+3)
+			lines = append(lines,
+				"",
+				fenceIndent+"```txt",
+				fenceIndent+"**in_fence:**raw <ftag>",
+				fenceIndent+"```",
+			)
+		}
+
+		if hasSublistAfter {
+			subIndent := strings.Repeat(" ", baseCol)
+			lines = append(lines, "", subIndent+"- **sub_label:**after <subtag>")
+		} else {
+			lines = append(lines, "", "Tail prose **tail_label:**after <tailtag> and `tail_cmd`.")
+		}
+
+		doc := strings.Join(lines, "\n")
+
+		// 1. CardMarkdown must be strictly idempotent and preserve all indented-code payloads verbatim.
+		c1 := CardMarkdown(doc)
+		c2 := CardMarkdown(c1)
+		if c2 != c1 {
+			rt.Fatalf("CardMarkdown not idempotent:\ninput:\n%s\nfirst:\n%s\nsecond:\n%s", doc, c1, c2)
+		}
+		for _, p := range sentinelPayloads {
+			if !strings.Contains(c1, p) {
+				rt.Fatalf("indented code payload %q altered by CardMarkdown:\ninput:\n%s\noutput:\n%s", p, doc, c1)
+			}
+		}
+		if hasInnerBlank && !strings.Contains(c1, "**after_blank_in_code:**raw <tag2>") {
+			rt.Fatalf("indented code after inner blank altered:\ninput:\n%s\noutput:\n%s", doc, c1)
+		}
+		if hasRealFence && !strings.Contains(c1, "**in_fence:**raw <ftag>") {
+			rt.Fatalf("baseCol+3 fenced code altered:\ninput:\n%s\noutput:\n%s", doc, c1)
+		}
+
+		// 2. Exited prose / sub-list must be repaired normally (not swallowed by fake fence or indented code).
+		if hasSublistAfter {
+			if !strings.Contains(c1, "**sub_label**:after &#60;subtag>") {
+				rt.Fatalf("sub-list after indented code was not repaired:\ninput:\n%s\noutput:\n%s", doc, c1)
+			}
+		} else {
+			if !strings.Contains(c1, "**tail_label**:after &#60;tailtag>") {
+				rt.Fatalf("tail prose after indented code was not repaired:\ninput:\n%s\noutput:\n%s", doc, c1)
+			}
+		}
+
+		// 3. No pipe table from indented code may leak into CountMarkdownTables before or after CardMarkdown.
+		if got := CountMarkdownTables(doc); got != 0 {
+			rt.Fatalf("CountMarkdownTables(doc) = %d, want 0:\n%s", got, doc)
+		}
+		if got := CountMarkdownTables(c1); got != 0 {
+			rt.Fatalf("CountMarkdownTables(CardMarkdown(doc)) = %d, want 0:\n%s", got, c1)
+		}
+
+		// 4. QuoteInlineCode must leave indented code spans untouched and be idempotent.
+		if q1, changed := QuoteInlineCode(doc); changed {
+			if !strings.Contains(q1, "`code_span_untouched`") {
+				rt.Fatalf("QuoteInlineCode rewrote inline code inside list-nested indented code:\n%s", q1)
+			}
+			if q2, changed2 := QuoteInlineCode(q1); changed2 || q2 != q1 {
+				rt.Fatalf("QuoteInlineCode not idempotent:\nq1:\n%s\nq2:\n%s", q1, q2)
 			}
 		}
 	})

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"slices"
 	"strings"
@@ -226,7 +227,9 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 		if assistant && ctx.Value(asideCallerKey{}) == nil && s.agentCallerSpace(ctx, machine, session) == "" && !s.isBackgroundSession(ctx, session) {
 			ctx = connector.WithWorkspaceDiscovery(ctx, machine, session)
 		}
-		tools := s.mcpTools(ctx, assistant)
+		callerSpace, spaceKnown, binding := s.extensionSpaceCall(ctx, machine, session)
+		visitorID := s.visitor(ctx, machine, session)
+		tools := s.mcpTools(connector.WithSpaceToolCallScope(ctx, assistant, callerSpace, spaceKnown, visitorID != "", session, binding), assistant)
 		if !assistant {
 			tools = readAccess(s).Append(ctx, s.canonical(machine), session, tools)
 			if s.waitUntilAvailable(ctx, machine, session) {
@@ -288,10 +291,10 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			tools = append(tools, s.inboxReadTools(ctx, machine, session, false)...)
 			tools = append(tools, s.webPublish.port.AgentDiscoveryTools(ctx, s.id, firstNonEmpty(s.canonical(machine), machine), s.machineTrust, session)...)
 		}
-		cfg := s.a2aConfig(ctx)
-		_, hasA2A := s.a2aStore()
-		if hasA2A == nil && (session == "" && s.a2aMachineAllowed(ctx, cfg, s.canonical(machine)) ||
-			s.a2aToolAllowed(ctx, cfg, a2aRef{s.canonical(machine), session})) {
+		cfg := s.a2aHop.A2AConfig(ctx)
+		_, hasA2A := s.a2aHop.A2AStore()
+		if hasA2A == nil && (session == "" && s.a2aHop.A2AMachineAllowed(ctx, cfg, s.canonical(machine)) ||
+			s.a2aHop.A2AToolAllowed(ctx, cfg, a2ahop.Ref{s.canonical(machine), session})) {
 			tools = append(tools, toolsNamed(assistantwire.A2AToolNames)...)
 			if !assistant && s.laneAgent(ctx, machine, session) {
 				tools = append(tools, toolsNamed([]string{assistantwire.ResourceLaneTool})...)
@@ -300,8 +303,6 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 		if assistant && toolSetOf(ctx) == toolSetSupervise {
 			tools = roundTools(tools, s.independentSupervision(s.settings(ctx)) && s.isBackgroundCallerOn(ctx, machine, session))
 		}
-		callerSpace, spaceKnown, binding := s.extensionSpaceCall(ctx, machine, session)
-		visitorID := s.visitor(ctx, machine, session)
 		tools = exttools.FilterSpaceTools(ctx, tools, s.ext, exttools.NewSpaceCall(assistant, callerSpace, spaceKnown, session, false, visitorID != ""), binding)
 		prefs := s.ToolSettings(ctx)
 		tools = foldadapt.FilterBaselineForToolSet(toolSetOf(ctx), prefs.Folds(), tools, s.toolFoldingScene(ctx, machine, session, assistant, false, tools), prefs.SensitiveMode(), s.ext, visibility.Allowlist)
@@ -437,7 +438,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		return s.toolSecretStoreFor(ctx, machine, session, args, assistant)
 	}
 	if assistantwire.IsA2ATool(name) {
-		return s.a2aTool(toolscope.Caller(ctx, assistant), a2aRef{s.canonical(machine), session}, name, args)
+		return s.a2aTool(toolscope.Caller(ctx, assistant), a2ahop.Ref{s.canonical(machine), session}, name, args)
 	}
 	if name == fileTransferTool { // Agents' and assistant conversations' alike (file_transfer.go)
 		return s.fileTransferToolCall(ctx, machine, session, args, assistant)
@@ -466,7 +467,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	// Attach the conversation's caller-space/guest policy to the dispatch context. The manager enforces it against
 	// its own atomic offer resolution (extmgr/serve.go), so discovery and execution cannot diverge in a registry race.
 	_, callerGuest, guestErr := s.guestOf(ctx, machine, session)
-	if callerGuest || visitor != "" {
+	if guestErr != nil || callerGuest || visitor != "" {
 		spaceKnown = false // guests and visitors never take the owner's main-space or binding path
 	}
 	ctx = connector.WithSpaceToolCallScope(ctx, assistant, callerSpace, spaceKnown, callerGuest, session, connector.SpaceBinding(binding))
@@ -747,6 +748,7 @@ func (s *Service) externalSources() *externalsources.Component {
 		IsGuest:                       s.isGuest,
 		IsPageRoutineConversation:     s.isPageRoutineConversation,
 		KnownSpace:                    s.knownSpace,
+		SourceRequiresChosenSender:    s.requiresChosenSender,
 		SavedLeaders:                  s.externalSourceLeaders,
 		MainOn:                        s.externalSourceMainOn,
 		OwnerTurnTexts: func(ctx context.Context, machine, session string) ([]string, bool) {
@@ -756,9 +758,9 @@ func (s *Service) externalSources() *externalsources.Component {
 		TodosChanged:     s.todosChanged,
 		ToolsNamed:       s.externalSourceToolsNamed,
 		TrackTitle:       s.externalSourceTrackTitle,
-		WaitPreparedCard: s.waitPreparedCard,
+		WaitPreparedCard: preparedFor(s).Wait,
 		WatchesChanged:   s.broadcastWatchesChanged,
-	}).WithSendFactNotifier(s.approvalDurable().NotifySentRow).
+	}).WithSendFactNotifier(s.Durable().NotifySentRow).
 		WithLeaderCaller(s.externalSourceLeaderCaller)
 }
 
@@ -905,7 +907,7 @@ func (s *Service) boundaryConstraintRefusal(ctx context.Context, machine, sessio
 		isConn = s.ext.ConnectorTool(name)
 		known, readOnly = s.ext.ToolAccess(name)
 	}
-	m, _ := s.fleetMachine(machine)
+	m, _ := s.fleetMachineByID(machine, false)
 	bc, cwd := s.sessionBoundaryContext(ctx, machine, session)
 	if reason, refused := gates.RefuseHubTool(bc, m.Home, cwd, name, args, isConn, known, readOnly); refused {
 		return proto.TextResult(reason, true), true

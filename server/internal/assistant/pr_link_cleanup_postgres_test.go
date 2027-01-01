@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -39,7 +40,7 @@ func TestPRLifecycleDemotionReopensSatisfiedDependentPostgres(t *testing.T) {
 	if err != nil || len(summary.ResolvedIDs) != 1 {
 		t.Fatalf("delivery merge did not satisfy the dependent: %+v, %v", summary, err)
 	}
-	s.todoReadyTold(ctx, []superviseSignal{{Todo: dep.ID, Kind: sigTodoReady, Key: todoReadyKey(dep), To: "conv1"}})
+	s.todoReadyTold(ctx, []supervisequeue.Signal{{Todo: dep.ID, Kind: supervisequeue.SigTodoReady, Key: todoReadyKey(dep), To: "conv1"}})
 	rows, err := st.ListTodoBlockersByTodo(ctx, dep.ID)
 	if err != nil || len(rows) != 1 || rows[0].State != db.TodoBlockerStateSatisfied || rows[0].EdgeEpoch != 1 {
 		t.Fatalf("seed satisfied blocker = %+v, %v", rows, err)
@@ -54,7 +55,7 @@ func TestPRLifecycleDemotionReopensSatisfiedDependentPostgres(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0].State != db.TodoBlockerStateActive || rows[0].EdgeEpoch != 2 || rows[0].ResolvedAt != nil || rows[0].ObservedAt != nil || rows[0].WakePending {
 		t.Fatalf("reopened blocker = %+v, %v; want active epoch 2", rows, err)
 	}
-	if recorded, err := s.todoReadyWakeRecorded(ctx, dep.ID, todoReadyKey(dep)); err != nil || recorded {
+	if recorded, err := s.todos.markers.ReadyRecorded(ctx, dep.ID, todoReadyKey(dep)); err != nil || recorded {
 		t.Fatalf("old wake marker survived SQL reopen: %v, %v", recorded, err)
 	}
 	if prereqs, ready, err := s.checkTodoAfterReady(ctx, dep); err != nil || ready {

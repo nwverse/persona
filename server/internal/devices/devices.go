@@ -133,6 +133,9 @@ type Options struct {
 	// HiddenAgentDirsChanged is told after a machine's hidden Agent folders changed (agentdirs.go), outside every
 	// lock of the devices: the assistant shows the sessions again by the new rules.
 	HiddenAgentDirsChanged func(machine string)
+	// ArchivedRow is the row that the archive has of session on machine, if it has one, which says that it is from Orca when any record of
+	// it ever did; read is false while the archive has not been read. It waits for nothing. Nil: there is no archive.
+	ArchivedRow func(machine, session string) (row proto.Session, archived, read bool)
 	// Location is the user's time zone ("today" of the token usage); nil: the machine's.
 	Location func() *time.Location
 	// UpdateHandoffGrace bounds how long a node update waits for natural idle before refusing new headless turns.
@@ -241,6 +244,7 @@ type Devices struct {
 	fleetUpdates fleetUpdates
 	tailcat      tailcatDialer
 	engines      engineChoices
+	linkRouting  linkRoutingBook // the owner-wide cross-machine link routing config (link_routing.go)
 	// clipboard: the machines the user turned clipboard sharing on for (clipboard.go).
 	clipboard machineSwitches
 	// fileTransfer: the machines the user turned file transfer on for (transfer_settings.go).
@@ -260,6 +264,10 @@ type Devices struct {
 
 	// nodeSpans: the traces handed to each computer lately and the spans taken from their nodes (node_spans.go).
 	nodeSpans nodeSpanRelay
+
+	// annualReviewSeenMu guards cross-device annual review seen_year updates and the no-DB in-memory fallback.
+	annualReviewSeenMu   sync.Mutex
+	annualReviewSeenYear int
 
 	cfgChanged chan struct{} // closed when the hub's handover changes (meshWait)
 
@@ -908,6 +916,9 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (_ json.R
 	if m == nil {
 		return nil, &rpc.Error{Code: devicewire.CodeNoDevice, Message: fmt.Sprintf("no machine %q", p.MachineID)}
 	}
+	if err := m.refuseBlockedBot(ctx, p.Method, p.Params); err != nil {
+		return nil, err // not held either
+	}
 	held := d.heldCallOf(ctx, m, p) // the owner's message to an Agent, kept in order or held for its computer (held.go)
 	if held != nil {
 		if err := d.holdBehind(ctx, held); err != nil {
@@ -1054,6 +1065,9 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (_ json.R
 				}
 			}
 		}
+	}
+	if p.Method == "sessions.history" {
+		out = m.historyTold(out)
 	}
 	if p.Method == "node.doctor" || p.Method == "node.doctor.fix" {
 		out = m.enrichDoctor(ctx, p.Method, params, out)

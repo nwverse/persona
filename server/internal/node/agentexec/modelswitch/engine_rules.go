@@ -1,36 +1,18 @@
 package modelswitch
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // stretchGrace is how long after leaving a session its last activity still counts.
 const stretchGrace = 2 * time.Minute
-
-// IsSwitchEngine reports whether engine participates in cross-engine switching.
-func IsSwitchEngine(engine string) bool {
-	return agentexec.SupportsEngineSwitch(agentexec.Family(engine))
-}
-
-// AgentEngine is the engine a live agent runs; "" for any other kind.
-func AgentEngine(a host.Agent) string {
-	if engine := firstNonEmpty(a.Agent, "claude"); IsSwitchEngine(engine) {
-		return engine
-	}
-	return ""
-}
 
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {
@@ -39,21 +21,6 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
-}
-
-// EngineUnsupported is the refusal for a session that cannot switch engines.
-func EngineUnsupported(why string) error {
-	return refusal(proto.CodeSwitchUnsupported, "only a Claude Code, Codex, or Antigravity Agent running in a terminal Persona drives can switch to another engine: "+why)
-}
-
-// SwitchUnsupported is the refusal for a launcher switch that cannot run.
-func SwitchUnsupported(why string) error {
-	return refusal(proto.CodeSwitchUnsupported, "only a Claude Code Agent running in a terminal can switch to another launcher: "+why)
-}
-
-// SwitchUnderWay is the refusal while a switch is already moving.
-func SwitchUnderWay() error {
-	return refusal(proto.CodeSwitchUnderWay, "the agent is moving to another launcher right now: try again once it runs")
 }
 
 // EngineName is the human name for an engine.
@@ -69,21 +36,6 @@ func EngineName(agent string) string {
 	return agent
 }
 
-// AsSwitchError keeps a coded switch_* error, otherwise classifies err as unsupported.
-func AsSwitchError(err error, unsupported func(why string) error) error {
-	if err == nil {
-		return nil
-	}
-	var re *rpc.Error
-	if errors.As(err, &re) && strings.HasPrefix(re.Code, "switch_") {
-		return err
-	}
-	if unsupported == nil {
-		return err
-	}
-	return unsupported(err.Error())
-}
-
 // AbsConfigDir resolves a config directory to an absolute cleaned path.
 func AbsConfigDir(d, home string) (string, bool) {
 	d = proto.ExpandHome(strings.TrimSpace(d), home)
@@ -93,34 +45,9 @@ func AbsConfigDir(d, home string) (string, bool) {
 	return filepath.Clean(d), true
 }
 
-// CdFirstKey marks a start that changes directory before its typed command.
-type cdFirstKey struct{}
-
-// WithCdFirst marks ctx for a cd-first switch start.
-func WithCdFirst(ctx context.Context) context.Context {
-	return context.WithValue(ctx, cdFirstKey{}, true)
-}
-
-// CdFirst reports whether ctx carries the cd-first marker.
-func CdFirst(ctx context.Context) bool { v, _ := ctx.Value(cdFirstKey{}).(bool); return v }
-
-// EngineHistoryKey carries earlier engine stretches into a switch start.
-type engineHistoryKey struct{}
-
-// WithEngineHistory attaches legs to ctx.
-func WithEngineHistory(ctx context.Context, legs []proto.EngineLeg) context.Context {
-	return context.WithValue(ctx, engineHistoryKey{}, slices.Clone(legs))
-}
-
-// EngineHistoryOf returns the attached legs.
-func EngineHistoryOf(ctx context.Context) ([]proto.EngineLeg, bool) {
-	legs, ok := ctx.Value(engineHistoryKey{}).([]proto.EngineLeg)
-	return slices.Clone(legs), ok
-}
-
 // UnconfirmedStart wraps a start error whose message delivery is unknown.
-func UnconfirmedStart(err error, deliveredUnknown string) error {
-	b, _ := json.Marshal(map[string]string{"delivered": deliveredUnknown})
+func UnconfirmedStart(err error) error {
+	b, _ := json.Marshal(map[string]string{"delivered": "unknown"})
 	return &rpc.Error{Message: err.Error(), Data: b}
 }
 

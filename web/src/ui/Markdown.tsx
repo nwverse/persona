@@ -4,14 +4,16 @@ import remarkGfm from "./remark-gfm-parse";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import remarkMath from "remark-math";
 import type { Pluggable, PluggableList } from "unified";
-import { linkRoute, type LinkRoute } from "../lib/links";
+import { currentHubAddresses, linkRoute, openLink, type LinkRoute } from "../lib/links";
 import { activatePendingLink, auxClickLink, clickLink, linkHref, parseConversationScheme, prefetchLink, resolveConversationMatch } from "../lib/link-more";
+import type { LinkRoutingContext } from "../lib/link-routing-engine";
+import { canShowLinkRoutingPicker } from "../lib/link-routing-picker-state";
 import { useResolvedLink } from "../lib/use-link";
 import { isMachineRef, isWindowsDrivePath, resolveRef, windowsFilePath } from "../lib/machine-refs";
 import { linkLine } from "../lib/file-links";
 import { sameManager, useLinkManager } from "../lib/manager-choice";
 import { useReadOnlyFile } from "../lib/panel";
-import { useStore, type State } from "../lib/store";
+import { larkOn, useStore, type State } from "../lib/store";
 import { conversationTitle } from "../lib/conversations";
 import { sessionTitle } from "../lib/format";
 import type { Session } from "../lib/types";
@@ -36,8 +38,13 @@ import { assistantBlocks, cardTooLarge, type AssistantBlock } from "../lib/assis
 import { MachinePathLink, openPathRef, pathHref, prefixGlyph, textPaths, useFileLabel, writtenText } from "./PathLinks";
 import { bareSessionLabel, conversationPrefix, sessionTarget, type SessionTarget } from "./session-links";
 import { hasMath } from "./markdown-syntax";
+import { loadSerifFontFaces } from "./font-faces";
 import { usePathLinks } from "../lib/path-presence";
+import { usePeopleLookup } from "../lib/people-lookup";
+import { extractMarkdownPersonCandidates, parsePersonaPersonHref } from "../lib/person-refs";
+import { PersonPill } from "./PersonPill";
 import { StreamChunk } from "./stream/Chunk";
+import type { ChunkPathLinks } from "./stream/chunk-path-links";
 import { longMarkdownBlocks, type LongMarkdownBlock } from "./stream/chunks";
 import { codeHighlight, hasLanguageFence, HighlightWanted, useAskHighlight, useBlockHighlight, useHighlight } from "./stream/highlight";
 import { useKatexStyle, useMath } from "./stream/math";
@@ -54,7 +61,7 @@ import "./markdown-links.css";
 import "./stream/stream.css";
 import { ReplyQuote, rehypeLinkedCode } from "./ReplyBlocks";
 import { ReplyStreaming } from "./reply-streaming";
-import { rehypeAgentEmbeds, rehypePathLinks, rehypeTableBreaks } from "./markdown-rehype";
+import { rehypeAgentEmbeds, rehypePathLinks, rehypePersonPills, rehypeTableBreaks } from "./markdown-rehype";
 import { applyOverrideRehype, compileMarkdownSync, markdownPrepKey, prepareMarkdown, type MarkdownCompileRequest } from "./markdown-compile";
 import type { RenderRoot } from "./markdown-ir";
 import { renderMarkdown } from "./markdown-render";
@@ -66,6 +73,8 @@ import { SLOP } from "../lib/drawer";
 export { trimURL, splitCode, normalizeMath, linkify, hasMath } from "./markdown-syntax";
 export { rehypeTableBreaks } from "./markdown-rehype";
 export const LONG_REPLY_BLOCK_VIRTUALIZE_CHARS = 64 * 1024;
+const EMPTY_PLUGINS: Pluggable[] = [];
+const EMPTY_STRINGS: string[] = [];
 // The oversized-reply block virtualizer (and @tanstack/react-virtual) loads on demand, only for a finished reply past
 // LONG_REPLY_BLOCK_VIRTUALIZE_CHARS.
 const VirtualReplyMarkdown = lazy(() => import("./VirtualReplyMarkdown"));
@@ -76,6 +85,7 @@ const VirtualReplyMarkdown = lazy(() => import("./VirtualReplyMarkdown"));
 export function markdownUrl(url: string): string {
   if (isWindowsDrivePath(url)) return url;
   if (parseConversationScheme(url)) return url;
+  if (parsePersonaPersonHref(url)) return url;
   const kind = linkRoute(url).kind;
   return kind === "session" || kind === "app" ? url : defaultUrlTransform(url);
 }
@@ -120,7 +130,7 @@ const ENTITY_GLYPHS: Partial<Record<LinkRoute["kind"], IconName>> = {
 // A web link opens where it belongs (lib/links.ts): Feishu documents in the side panel (read as the chat's manager),
 // conversations in place, pages in a new tab. ⌘ / Ctrl / middle click is always the browser's new tab.
 // `line`: a path a message names at a line (src/a.ts:12, PathLinks.tsx, or `#L12` in a Markdown link) opens there.
-function Link({ href, children, mid, cwd, line, title: hover, detected, readOnly, draft }: { href?: string; children?: React.ReactNode; mid?: string; cwd?: string; line?: number; title?: string; detected?: boolean; readOnly?: boolean; draft?: boolean }) {
+function Link({ href, children, mid, sid, cwd, line, title: hover, detected, readOnly, draft }: { href?: string; children?: React.ReactNode; mid?: string; sid?: string; cwd?: string; line?: number; title?: string; detected?: boolean; readOnly?: boolean; draft?: boolean }) {
   const viewer = useContext(MarkdownFileLinks);
   const sourceCtx = useReviewSourceContext();
   const openFile = draft ? null : viewer;
@@ -162,7 +172,10 @@ function Link({ href, children, mid, cwd, line, title: hover, detected, readOnly
   // A draft shows exactly the written label, without cached titles or document prefetch.
   const glyph = draft ? undefined : route && ENTITY_GLYPHS[route.kind];
   const label = !draft && typeof children === "string" ? children.trim() : undefined;
-  const link = { href, hover, glyph, manager, children, draft };
+  const routingContext: LinkRoutingContext | undefined = mid
+    ? { sourceMachineId: mid, sessionId: sid, manager, surface: "message" }
+    : undefined;
+  const link = { href, hover, glyph, manager, children, draft, routingContext };
   if (route?.kind === "task" && route.id.startsWith("todo_") && label &&
       (label === route.id || label === href || label === `/todos/${route.id}`)) {
     return <CachedTodoLink {...link} id={route.id} manager={route.manager ?? manager} />;
@@ -180,6 +193,7 @@ type InlineLinkProps = {
   glyph?: IconName;
   manager?: string;
   children?: React.ReactNode;
+  routingContext?: LinkRoutingContext;
 };
 
 const todoByIdCache = new WeakMap<State["todos"], Map<string, State["todos"][number][]>>();
@@ -359,7 +373,7 @@ function CachedSessionLink({ route, ...link }: InlineLinkProps & { route: Sessio
   return <InlineLink {...link} glyph={glyph} hover={route.sid}>{route.at ? t("ui-markdown.link_message", { name: view.name }) : view.name}</InlineLink>;
 }
 
-function InlineLink({ href, hover, glyph, manager, children, draft }: InlineLinkProps) {
+function InlineLink({ href, hover, glyph, manager, children, draft, routingContext }: InlineLinkProps) {
   const resolved = useResolvedLink(href, manager);
   const resolvedHref = resolved?.href;
   const pending = Boolean(resolved?.pending);
@@ -367,7 +381,10 @@ function InlineLink({ href, hover, glyph, manager, children, draft }: InlineLink
   const effectiveGlyph = draft ? glyph : kind ? (kind === "agent" ? "agent" : "chat") : glyph;
   const title = textOf(children).trim();
   const label = title && title !== href ? title : undefined;
-  return (
+  const externalWeb = Boolean(href && linkRoute(href).kind === "web");
+  const readOnlySession = useStore((s) => s.readOnlySession);
+  const routingAvailable = externalWeb && Boolean(routingContext) && !readOnlySession;
+  const anchor = (
     <a
       href={resolvedHref}
       role={pending ? "link" : undefined}
@@ -376,15 +393,31 @@ function InlineLink({ href, hover, glyph, manager, children, draft }: InlineLink
       className={effectiveGlyph ? "entity-link" : undefined}
       target="_blank"
       rel="noreferrer noopener"
-      onClick={(e) => clickLink(e, href, label, manager)}
+      onClick={(e) => clickLink(e, href, label, manager, routingContext)}
       onAuxClick={pending ? (e) => auxClickLink(e, href, label, manager) : undefined}
       onKeyDown={pending ? (e) => activatePendingLink(e, href, label, manager) : undefined}
+      onContextMenu={routingAvailable ? (e) => {
+        if (e.shiftKey) return;
+        // When the governed host is hidden or unmounted, do not claim the event: the browser's native menu stays.
+        if (!canShowLinkRoutingPicker()) return;
+        e.preventDefault();
+        e.stopPropagation();
+        void import("../lib/link-routing-interaction").then((interaction) =>
+          interaction.openLinkRoutingContextMenu({
+            url: href!,
+            title: label,
+            manager,
+            context: { ...routingContext!, gesture: "context" },
+            openLocal: () => openLink(href!, label, manager),
+          }));
+      } : undefined}
       onPointerEnter={draft ? undefined : () => prefetchLink(href, manager)}
       onFocus={draft || !pending ? undefined : () => prefetchLink(href, manager)}
     >
       {effectiveGlyph ? prefixGlyph(children, <Icon name={effectiveGlyph} className="path-link-glyph" />) : children}
     </a>
   );
+  return anchor;
 }
 
 const MD_LINK_PATH = /[^/\\]\.(?:md|markdown|mdx|mkd)$/i;
@@ -643,6 +676,12 @@ const SHARE_PREVIEW_COMPONENTS: Components = {
 
 // A run of a reply's pictures (#9475), drawn by its own chunk; Components' type lists HTML's elements only.
 (markdownComponents as Record<string, unknown>)["reply-images"] = ({ node }: { node?: never }) => <ReplyImagesRun node={node} />;
+(markdownComponents as Record<string, unknown>)["person-pill"] = ({ node }: { node?: HastNode }) => {
+  const query = typeof node?.properties?.dataQuery === "string" ? node.properties.dataQuery : "";
+  const fallback = typeof node?.properties?.dataFallback === "string" ? node.properties.dataFallback : query;
+  if (!query) return null;
+  return <PersonPill query={query} fallback={fallback} />;
+};
 
 // A table cell's words fit on one line in what a long cell keeps (7em less its padding, about 5.5em of text): the cell
 // doesn't wrap and needs no minimum width, so a column of numbers or names is as narrow as they are (audit item 77).
@@ -712,6 +751,9 @@ function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: 
   // Verse starts wrapped; every other fence starts unwrapped. Keep an explicit click separate from that default so a
   // streaming block whose language arrives after it first mounted ("" → poetry) still adopts the verse default.
   const verse = label === "poetry" || label === "poem";
+  useEffect(() => {
+    if (verse) void loadSerifFontFaces();
+  }, [verse]);
   const [wrappedOverride, setWrapped] = useState<boolean | null>(null);
   const wrapped = wrappedOverride ?? verse;
   const [copied, setCopied] = useState(false);
@@ -1009,8 +1051,8 @@ function TableBlock({ children, ref: _ref, ...rest }: React.ComponentProps<"tabl
 // does not mount the links again.
 const linkComponents = new Map<string, Components>();
 
-function componentsFor(mid: string, cwd: string | undefined, readOnly = false): Components {
-  const k = `${mid}\0${cwd ?? "\u0001"}${readOnly ? "\0ro" : ""}`;
+function componentsFor(mid: string, sid: string | undefined, cwd: string | undefined, readOnly = false): Components {
+  const k = `${mid}\0${sid ?? ""}\0${cwd ?? "\u0001"}${readOnly ? "\0ro" : ""}`;
   let c = linkComponents.get(k);
   if (!c) {
     c = {
@@ -1018,7 +1060,7 @@ function componentsFor(mid: string, cwd: string | undefined, readOnly = false): 
       a: ({ href, children, node }) => {
         const line = Number(node?.properties?.dataLine) || undefined;
         const title = typeof node?.properties?.title === "string" ? node.properties.title : undefined;
-        return <Link href={href} mid={mid} cwd={cwd} line={line} title={title} detected={node?.properties?.dataPathLink === true} readOnly={readOnly || undefined}>{children}</Link>;
+        return <Link href={href} mid={mid} sid={sid} cwd={cwd} line={line} title={title} detected={node?.properties?.dataPathLink === true} readOnly={readOnly || undefined}>{children}</Link>;
       },
       img: (props) => {
         const src = typeof props.src === "string" ? props.src : "";
@@ -1061,7 +1103,7 @@ function componentsFor(mid: string, cwd: string | undefined, readOnly = false): 
 // `outward`: words a card will send for others to read once allowed (a GitHub comment, #24195): drawn so that nothing
 // that goes out is hidden. A link shows where it really goes beside its words, a picture is never loaded (it would
 // tell its host who looked) and shows as a link instead, and raw HTML stays literal text, as everywhere here.
-export type MarkdownProps = { text: string; small?: boolean; compact?: boolean; mid?: string; cwd?: string; streaming?: boolean; fade?: boolean; skipFade?: boolean; lineBreaks?: boolean; askImages?: boolean; readOnly?: boolean; replyItem?: string; outward?: boolean; sharePreview?: boolean;
+export type MarkdownProps = { text: string; small?: boolean; compact?: boolean; mid?: string; sid?: string; cwd?: string; streaming?: boolean; fade?: boolean; skipFade?: boolean; lineBreaks?: boolean; askImages?: boolean; readOnly?: boolean; replyItem?: string; outward?: boolean; sharePreview?: boolean;
   /** Owning conversation + segment identity for block-level virtualization of an oversized finished reply. */
   virtualSessionKey?: string; virtualSegmentKey?: string; virtualFoldState?: string };
 const MAX_RICH_TEXT_CHARS = 250_000;
@@ -1187,7 +1229,7 @@ function LongMarkdown({ text, ...props }: RenderProps) {
 
 
 
-function RichMarkdown({ text, pictureText, small, compact, mid, cwd, streaming, fade, skipFade, lineBreaks, askImages, readOnly, replyItem, outward, sharePreview, over }: RenderProps) {
+function RichMarkdown({ text, pictureText, small, compact, mid, sid, cwd, streaming, fade, skipFade, lineBreaks, askImages, readOnly, replyItem, outward, sharePreview, over }: RenderProps) {
   const inheritedReadOnly = useReadOnlyFile();
   const openFile = useContext(MarkdownFileLinks);
   const ro = Boolean(readOnly || inheritedReadOnly);
@@ -1196,10 +1238,10 @@ function RichMarkdown({ text, pictureText, small, compact, mid, cwd, streaming, 
   const { components: previewComponents, sharePreviewUrl, REMARK_SHARE_PREVIEW } = draftLinks ? DRAFT_PREVIEW : PUBLIC_PREVIEW;
   const components = useMemo<Components>(() => {
     if (sharePreview) return previewComponents;
-    const base = mid ? componentsFor(mid, cwd, ro) : markdownComponents;
+    const base = mid ? componentsFor(mid, sid, cwd, ro) : markdownComponents;
     const merged = over ? { ...base, ...over.components } : base;
     return outward ? { ...merged, ...OUTWARD_COMPONENTS } : merged;
-  }, [mid, cwd, ro, over, outward, sharePreview, previewComponents]);
+  }, [mid, sid, cwd, ro, over, outward, sharePreview, previewComponents]);
   const motion = useReplyMotion() && !skipFade;
   const fadeOnce = Boolean(fade && !streaming) && motion;
   const wordFade = useWordFade(Boolean(streaming) && motion, fadeOnce, text);
@@ -1243,6 +1285,18 @@ function RichMarkdown({ text, pictureText, small, compact, mid, cwd, streaming, 
     ? textPaths(settled).filter((path) => !path.startsWith("/") || !sessionTarget(linkRoute(path)))
     : [], [mainThreadMarkdown, settled, mid, sharePreview]);
   const { linkable, key, stat } = usePathLinks(sharePreview ? undefined : mid, cwd, paths);
+  const peopleCandidates = useMemo(
+    () => (mainThreadMarkdown && !sharePreview && !outward && !streaming ? extractMarkdownPersonCandidates(text) : EMPTY_STRINGS),
+    [mainThreadMarkdown, sharePreview, outward, streaming, text],
+  );
+  const { resolvedQueries: resolvedPeople } = usePeopleLookup(
+    mainThreadMarkdown && !sharePreview && !outward && !streaming,
+    peopleCandidates,
+  );
+  const personPlugin = useMemo(
+    () => (resolvedPeople.length > 0 ? [rehypePersonPills((q) => resolvedPeople.includes(q))] : EMPTY_PLUGINS),
+    [resolvedPeople],
+  );
   // Code is highlighted by its blocks (CodeBlock), or with the switch off by rehype-highlight over the whole reply.
   const fenced = useMemo(() => hasLanguageFence(text), [text]);
   const inBlock = codeHighlight.inBlock;
@@ -1263,15 +1317,27 @@ function RichMarkdown({ text, pictureText, small, compact, mid, cwd, streaming, 
   // Keep the viewer scoped to the entire reply even when other blocks are unmounted. Draft link behavior is carried
   // by the dedicated draft anchor/components, not by this picture context.
   const picturesContext = useMemo(() => ({ text: pictureText, ask: Boolean(askImages), mid, cwd, replyItem }), [pictureText, askImages, mid, cwd, replyItem]);
-  // Keep file labels intact while the message is being written. Reuse the plugin list when there are no paths.
+  // Keep file labels intact while the message is being written.
   const compactFileLinks = Boolean(key && !streaming);
-  const rehypePlugins = useMemo<PluggableList>(
-    () =>
+  const hub = linkedHub();
+  // The plugin list around the path-link/person-pill step. It does not depend on lookup answers, so sealed chunks stay put.
+  const pluginsWith = useMemo(
+    () => (pathLinks: Pluggable[]): PluggableList =>
       sharePreview
         ? [...(highlight ? [highlight] : [])]
-        : [...(wantsAgentEmbed ? [rehypeAgentEmbeds] : []), ...(images ? [[images, { local: Boolean(mid) }] as [typeof images, { local: boolean }]] : []), ...(katex ? [katex] : []), ...(highlight ? [highlight] : []), ...(key ? [rehypePathLinks(linkable, (path) => compactFileLinks && stat(path)?.kind === "file")] : []), rehypeTableBreaks, rehypeLinkedCode, ...(over ? over.rehype : [])],
+        : [...(wantsAgentEmbed ? [rehypeAgentEmbeds] : []), ...(images ? [[images, { local: Boolean(mid) }] as [typeof images, { local: boolean }]] : []), ...(katex ? [katex] : []), ...(highlight ? [highlight] : []), ...pathLinks, rehypeTableBreaks, rehypeLinkedCode, ...(over ? over.rehype : [])],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [key, highlight, katex, images, wantsAgentEmbed, Boolean(mid), compactFileLinks, over, sharePreview],
+    [highlight, katex, images, wantsAgentEmbed, Boolean(mid), over, sharePreview, hub],
+  );
+  // The answers as `key` has them, copied: sealed chunks are compared with what they were drawn from.
+  const links = useMemo<ChunkPathLinks | null>(
+    () => (key ? { linkable, files: new Set(compactFileLinks ? paths.filter((path) => stat(path)?.kind === "file") : []), asked: new Map() } : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [key, compactFileLinks],
+  );
+  const rehypePlugins = useMemo(
+    () => pluginsWith([...(links ? [rehypePathLinks(links.linkable, (path) => links.files.has(path))] : []), ...personPlugin]),
+    [pluginsWith, links, personPlugin],
   );
   const urlTransform = sharePreview ? sharePreviewUrl : !outward && (mid || openFile) ? machineMarkdownUrl : markdownUrl;
   const chunks = prepared.chunks;
@@ -1299,7 +1365,7 @@ function RichMarkdown({ text, pictureText, small, compact, mid, cwd, streaming, 
       >
         {chunks ? (
           chunks.map((c, index) => (
-            <StreamChunk key={c.start} start={c.start} content={c.content} remarkPlugins={remarkPlugins} rehypePlugins={rehypePlugins} components={components} urlTransform={urlTransform} fade={wordFade} plain={Boolean(wordFade && !streaming)} wholeDocument={chunks.length === 1} streaming={Boolean(streaming)} sealed={index < chunks.length - 1} pendingCard={index === chunks.length - 1 ? pendingCard : undefined} />
+            <StreamChunk key={c.start} start={c.start} content={c.content} remarkPlugins={remarkPlugins} rehypePlugins={pluginsWith} links={links} people={resolvedPeople} components={components} urlTransform={urlTransform} fade={wordFade} plain={Boolean(wordFade && !streaming)} wholeDocument={chunks.length === 1} streaming={Boolean(streaming)} sealed={index < chunks.length - 1} pendingCard={index === chunks.length - 1 ? pendingCard : undefined} />
           ))
         ) : cacheOn ? (
           <FinishedMarkdown
@@ -1333,6 +1399,10 @@ function RichMarkdown({ text, pictureText, small, compact, mid, cwd, streaming, 
     </HighlightWanted.Provider>
   );
 }
+
+/** What links and pictures read as they are drawn without following it: the hub's addresses and whether Lark is on, known
+ *  from its hello on. What is kept from an earlier render is drawn again when this changes. */
+const linkedHub = () => `${larkOn()} ${currentHubAddresses().map((a) => a.origin + a.base).join(" ")}`;
 
 type FinishedMarkdownProps = {
   text: string;
@@ -1390,13 +1460,15 @@ function FinishedMarkdown({
   let fallbackPrepared: ReturnType<typeof prepareMarkdown> | undefined;
   if (!worker && !prepared) {
     fallbackPrepared = prepareMarkdown(text, { lineBreaks, sharePreview });
-    prepared = rememberPreparedMarkdown(prepKey, { paths: fallbackPrepared.paths, hasMath: fallbackPrepared.hasMath });
+    prepared = rememberPreparedMarkdown(prepKey, { paths: fallbackPrepared.paths, people: fallbackPrepared.people, hasMath: fallbackPrepared.hasMath });
   }
   const paths = useMemo(() => {
     if (sharePreview || !mid || !prepared) return [];
     return prepared.paths.filter((path) => !path.startsWith("/") || !sessionTarget(linkRoute(path)));
   }, [sharePreview, mid, prepared]);
   const { linkable, key, stat } = usePathLinks(sharePreview ? undefined : mid, cwd, paths);
+  const peopleCandidates = useMemo(() => (sharePreview || outward || !prepared ? [] : prepared.people ?? []), [sharePreview, outward, prepared]);
+  const { key: peopleKey, resolvedQueries: resolvedPeople } = usePeopleLookup(!sharePreview && !outward, peopleCandidates);
   // The worker runs KaTeX itself (katex: auto); the fallback waits for the main-thread rehype-katex plugin as before.
   const hasMathHere = Boolean(prepared?.hasMath);
   const katexPlugin = useMath(!worker && hasMathHere);
@@ -1404,7 +1476,7 @@ function FinishedMarkdown({
   const linkablePaths = useMemo(() => (key ? paths.filter((path) => linkable(path)) : []), [key, paths, linkable]);
   const shortenPaths = useMemo(() => (key ? paths.filter((path) => stat(path)?.kind === "file") : []), [key, paths, stat]);
   const imagesMode: "" | "web" | "local" = imagesPlugin ? (mid ? "local" : "web") : "";
-  const pluginKey = `${sharePreview ? "sharePreview" : ""}|${lineBreaks ? "lineBreaks" : ""}|${outward ? "outward" : ""}|${openFile ? "file" : ""}|${worker ? "katex:auto" : katexPlugin ? "katex" : ""}|${highlightPlugin ? "highlight" : ""}|${imagesMode ? (mid ? "images:local" : "images") : ""}|${wantsAgentEmbed ? "agent-embed" : ""}|${mid && ro ? "ro" : ""}|${key}${over ? over.key : ""}`;
+  const pluginKey = `${sharePreview ? "sharePreview" : ""}|${lineBreaks ? "lineBreaks" : ""}|${outward ? "outward" : ""}|${openFile ? "file" : ""}|${worker ? "katex:auto" : katexPlugin ? "katex" : ""}|${highlightPlugin ? "highlight" : ""}|${imagesMode ? (mid ? "images:local" : "images") : ""}|${wantsAgentEmbed ? "agent-embed" : ""}|${mid && ro ? "ro" : ""}|${key}|${peopleKey}${over ? over.key : ""}`;
   const compileKey = markdownKey(text, pluginKey, sharePreview ? undefined : mid, sharePreview ? undefined : cwd);
   const cachedTree = getCompiledMarkdown(compileKey);
   const [asyncState, setAsyncState] = useState<{ key: string; tree: RenderRoot } | null>(null);
@@ -1419,6 +1491,7 @@ function FinishedMarkdown({
     agentEmbeds: wantsAgentEmbed,
     linkable: linkablePaths,
     shorten: shortenPaths,
+    people: resolvedPeople,
   });
   const finalize = (tree: RenderRoot): RenderRoot => (over ? applyOverrideRehype(tree, over.rehype, text) : tree);
   let syncTree: RenderRoot | undefined;
@@ -1437,7 +1510,7 @@ function FinishedMarkdown({
     void compileInWorker(request(), controller.signal).then(
       (result) => {
         // A finished result is kept even if the block unmounted (or moved on) as it arrived, so a remount is cached.
-        rememberPreparedMarkdown(prepKey, { paths: result.paths, hasMath: result.hasMath });
+        rememberPreparedMarkdown(prepKey, { paths: result.paths, people: result.people, hasMath: result.hasMath });
         const tree = rememberCompiledMarkdown(compileKey, finalize(result.tree));
         if (!controller.signal.aborted) setAsyncState({ key: compileKey, tree });
       },
@@ -1454,7 +1527,12 @@ function FinishedMarkdown({
   useEffect(() => {
     if (freshTree) onTreeReady?.(text);
   }, [freshTree, text, onTreeReady]);
-  if (tree) return renderMarkdown(tree, components, urlTransform);
+  const hub = linkedHub();
+  // A path answer or a plugin load renders this block again while the tree on screen stays the same: with the same
+  // elements React skips what is in it.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const drawn = useMemo(() => (tree ? renderMarkdown(tree, components, urlTransform) : null), [tree, components, urlTransform, hub]);
+  if (tree) return drawn;
   if (fallback) return fallback;
   return <MarkdownText text={text} small={small} compact={compact} />;
 }

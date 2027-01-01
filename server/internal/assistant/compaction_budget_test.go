@@ -1,17 +1,19 @@
 package assistant
 
 import (
-	"context"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestCompactionEscalationAndOutputTruncationInDigestAndHandoff(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	f := newFakeHub().withMachine()
 	f.devices = append(f.devices, Device{ID: "mac", Name: "Mac", Online: true, Reachable: true})
 	now := time.Now().UTC()
@@ -19,7 +21,7 @@ func TestCompactionEscalationAndOutputTruncationInDigestAndHandoff(t *testing.T)
 		{SessionID: "worker-272k", MachineID: "mac", Status: proto.StatusIdle, UpdatedAt: now},
 	}
 	s := newTestService(t, f)
-	s.setSessions("mac", f.sessions["mac"])
+	listRows(s, "mac", f.sessions["mac"])
 
 	todo := Todo{
 		ID:        "todo_compact_1",
@@ -31,7 +33,7 @@ func TestCompactionEscalationAndOutputTruncationInDigestAndHandoff(t *testing.T)
 		Supervision: &Supervision{
 			Round:      1,
 			Supervisor: "conv1",
-			State:      reviewPending,
+			State:      todobook.ReviewPending,
 			AutoReview: &AutoReview{
 				Round:    1,
 				State:    autoBlocking,
@@ -49,9 +51,9 @@ func TestCompactionEscalationAndOutputTruncationInDigestAndHandoff(t *testing.T)
 	s.compactionCycles.ObserveSession("mac", "worker-272k", true, now.Add(2*time.Minute))
 
 	longDetail := "HEAD_DETAIL: starting run\n" + strings.Repeat("repeated diagnostic log entry\n", 250) + "TAIL_DETAIL: panicked on exit"
-	e, ok := s.digestEntry(ctx, superviseSignal{
+	e, ok := s.digestEntry(ctx, supervisequeue.Signal{
 		Todo:   todo.ID,
-		Kind:   sigReview,
+		Kind:   supervisequeue.SigReview,
 		Detail: longDetail,
 		At:     now,
 	}, "")
@@ -66,11 +68,11 @@ func TestCompactionEscalationAndOutputTruncationInDigestAndHandoff(t *testing.T)
 			t.Errorf("e.Detail missing %q:\n%s", want, e.Detail)
 		}
 	}
-	if e.Review == nil || len(e.Review.Findings) > 4000 {
-		t.Fatalf("e.Review.Findings exceeded cap: %d", len(e.Review.Findings))
-	}
-	if !strings.Contains(e.Review.Findings, "HEAD_FINDING:") || !strings.Contains(e.Review.Findings, "TAIL_FINDING:") {
-		t.Fatalf("e.Review.Findings lost head or tail:\n%s", e.Review.Findings)
+	rendered := s.renderQueuedDigest(ctx, s.settings(ctx).Main, []prompts.SuperviseEntry{e})
+	const lastFinding = "TAIL_FINDING: fix migration.sql"
+	head, tail := strings.Index(rendered, "HEAD_FINDING:"), strings.Index(rendered, lastFinding)
+	if head < 0 || tail <= head || tail+len(lastFinding)-head > 4000 {
+		t.Fatalf("rendered findings lost the head or tail, or exceeded the budget:\n%s", rendered)
 	}
 
 	handoffText := handoffResultDetail(&taskHandoff{

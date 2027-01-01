@@ -5,12 +5,15 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/sessionhost"
@@ -53,7 +56,7 @@ func TestCodexRunnerHandoverCarriesSendNowDoubt(t *testing.T) {
 	a.logger = log.New(logs, "A ", 0)
 	fhA := withFakeHub(t, a)
 	fhA.setCatalog("launch", nil)
-	t.Cleanup(func() { a.gates().close() })
+	t.Cleanup(func() { a.gates().Close() })
 
 	execution := modelExecution{StartupContext: ctx, Strict: true}
 	execution.Source.Role, execution.Source.Routine = "routine", "job"
@@ -72,7 +75,9 @@ func TestCodexRunnerHandoverCarriesSendNowDoubt(t *testing.T) {
 		return thread == codexHandoverTestThread
 	})
 	a.codexNotified(c, "turn/started", json.RawMessage(`{"threadId":"`+codexHandoverTestThread+`","turn":{"id":"turn-1"}}`))
-	a.codexQueues.Remember(codexHandoverTestThread, []string{"first", "second"}, time.Now())
+	c.RememberQueue(ctx, codexHandoverTestThread)
+	_, revision, _, _ := c.ProjectCodexQueue(codexHandoverTestThread, codexHandoverTestThread, codexdaemon.QueueCacheTTL, func() {})
+	ctx = context.WithValue(ctx, queueRevisionKey{}, revision)
 
 	// First Send now steers qa; the scripted first delete fails, so delivery is uncertain.
 	err = a.assistantSendNow(ctx, codexHandoverTestThread)
@@ -85,7 +90,7 @@ func TestCodexRunnerHandoverCarriesSendNowDoubt(t *testing.T) {
 	if !ok {
 		t.Fatal("the runner was not handed over")
 	}
-	blob, err := codexRunner{agent: runnerRuntimeCodex}.handOff(dir, p, cursor, nil)
+	blob, err := codexRunner{agent: runnerRuntimeCodex}.handOff(dir, p, cursor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +105,7 @@ func TestCodexRunnerHandoverCarriesSendNowDoubt(t *testing.T) {
 	b.logger = log.New(logs, "B ", 0)
 	fhB := withFakeHub(t, b)
 	fhB.setCatalog("launch", nil)
-	t.Cleanup(func() { b.gates().close() })
+	t.Cleanup(func() { b.gates().Close() })
 
 	listed, err := runnerSessionHost{dataDir: dir}.List(ctx)
 	if err != nil {
@@ -125,9 +130,9 @@ func TestCodexRunnerHandoverCarriesSendNowDoubt(t *testing.T) {
 	if !b.restoreRunner(ctx, runnerSessionHost{dataDir: dir}, entry, stream) {
 		t.Fatal("restoreRunner failed")
 	}
-	q, err := b.assistantQueueProc(codexHandoverTestThread)
-	if err != nil {
-		t.Fatal(err)
+	q := b.localSessionProc(codexHandoverTestThread)
+	if q == nil || !q.Alive() {
+		t.Fatal("no process was taken over")
 	}
 	t.Cleanup(func() {
 		q.Stop()
@@ -137,9 +142,9 @@ func TestCodexRunnerHandoverCarriesSendNowDoubt(t *testing.T) {
 		}
 	})
 
-	submission, message, inDoubt := q.Codex().DoubtedSend(codexHandoverTestThread)
-	if !inDoubt || submission != "qa" || message != "client-qa" {
-		t.Fatalf("B did not receive the pending removal identity: %v %q %q", inDoubt, submission, message)
+	submission, message, steerUnknown := q.Codex().DoubtedSend(codexHandoverTestThread)
+	if steerUnknown || submission != "qa" || message != "client-qa" {
+		t.Fatalf("B did not receive the pending removal identity: %v %q %q", steerUnknown, submission, message)
 	}
 
 	// Retry on B reconciles the already-steered qa; it must not steer again.
@@ -192,5 +197,23 @@ func TestCodexHandoverOldSnapshotWithoutDoubt(t *testing.T) {
 	}
 	if _, present := raw["send_now_doubt"]; present {
 		t.Fatalf("old snapshot unexpectedly carries doubt state: %v", raw["send_now_doubt"])
+	}
+}
+
+// The legacy removal field is a delete authorization. A missing steer
+// receipt must survive a round trip without granting it to older readers.
+func TestCodexHandoverUnacknowledgedSteer(t *testing.T) {
+	pending := agentexec.CodexLink{SendNowSubmission: "qa", SendNowMessage: "ca", SendNowUnknown: true}
+	raw, err := json.Marshal(newSendNowDoubt(pending))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire codexHandoverSendNowDoubt
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatal(err)
+	}
+	var got agentexec.CodexLink
+	if wire.restore(&got); wire.SubmissionID != "" || !reflect.DeepEqual(got, pending) {
+		t.Fatalf("handover=%s restored=%+v", raw, got)
 	}
 }

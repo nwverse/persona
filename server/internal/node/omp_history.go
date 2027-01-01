@@ -42,13 +42,13 @@ func (n *Node) ompDiskAny(id string) (light.DiskSession, bool) {
 // a live omp pane may still be writing is left to the live row, exactly as the live list does.
 func (n *Node) ompHistory(q historywire.Query, ownedOnly bool, runtimeIDs map[string]bool) []sessionhistory.Item[historywire.Row] {
 	dir := filepath.Join(light.AgentDir(n.home), "sessions")
-	keep := n.keptSessions()
+	keep := n.listPolicy.KeepSnapshot()
 	var out []sessionhistory.Item[historywire.Row]
 	for _, d := range n.ompFull().Sessions(dir) {
 		if d.ID == "" || runtimeIDs[d.ID] || n.ompDiskWrittenByLivePane(d) {
 			continue
 		}
-		if ownedOnly && !n.state.ownsLaunch(d.ID) {
+		if ownedOnly && !n.state.OwnsLaunch(d.ID) {
 			continue
 		}
 		updated := d.Modified

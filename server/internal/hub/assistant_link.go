@@ -22,10 +22,14 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/hub/routeowner"
+	"github.com/nwverse/persona/server/internal/hub/routeowner/lists"
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
+	"github.com/nwverse/persona/server/internal/hub/transcripttext"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -57,15 +61,16 @@ type assistantState struct {
 	toolsFresh bool
 
 	helloMu       sync.Mutex
-	lastHello     string      // the hello answer it last got (manager.hello, manager.updated), as JSON
-	updating      atomic.Bool // a manager.updated check is on its way
-	skipTaskDelay atomic.Bool // tests: settle tasks immediately for this hub's assistant
-
+	lastHello     string                 // the hello answer it last got (manager.hello, manager.updated), as JSON
+	updating      atomic.Bool            // a manager.updated check is on its way
+	skipTaskDelay atomic.Bool            // tests: settle tasks immediately for this hub's assistant
+	replyNotices  transcripttext.Notices // what the managers' feeds said of placeholders' recovery notices (http.go)
+	tasks         federation.Validators  // which manager answers each merged task list was built from (task_reads.go)
 }
 
 // authorizeProjectTodo asks the managers whose ptc_ credential tok is (httpauth/ptc.go); the verdict's manager decides.
 func (h *Hub) authorizeProjectTodo(ctx context.Context, tok string) (principal, bool, error) {
-	v, id, err := httpauth.PTCAsk(ctx, tok, h.listManagers, h.busConnOf, func(err error) bool { return errors.Is(err, errBusOffline) })
+	v, id, err := httpauth.PTCAsk(ctx, tok, h.lists().Managers, h.busConnOf, func(err error) bool { return errors.Is(err, errBusOffline) })
 	if v == nil {
 		return principal{}, false, err
 	}
@@ -155,16 +160,16 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			})
 			continue
 		}
-		if pattern == todoRevisionRoute { // the pushed read's cheap validator, merged over every manager
-			api.HandleFunc(pattern, h.mergeTodoRevision)
+		if pattern == lists.TodoRevisionRoute { // the pushed read's cheap validator, merged over every manager
+			api.HandleFunc(pattern, h.lists().TodoRevision)
 			continue
 		}
 		if key, ok := mergedLists[pattern]; ok { // the todos: every manager's
-			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { h.mergeList(w, r, key, h.forwardHTTP) })
+			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { h.lists().Merge(w, r, key, h.forwardHTTP) })
 			continue
 		}
-		if pattern == todoPlacesRoute || pattern == assistantwire.TaskWorkspaceWave0Places { // the To-dos places: every manager's, joined (todo_view.go); the module alias is the same read
-			api.HandleFunc(pattern, h.mergeTodoPlaces)
+		if pattern == lists.TodoPlacesRoute || pattern == assistantwire.TaskWorkspaceWave0Places { // the To-dos places: every manager's, joined (todo_view.go); the module alias is the same read
+			api.HandleFunc(pattern, h.lists().TodoPlaces)
 			continue
 		}
 		if pattern == "POST /api/v1/assistant/conversations" {
@@ -190,7 +195,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		case strings.Contains(pattern, "/assistant/conversations/{id}"):
 			by = h.byConversation
 		case routeowner.TodoOwnerRoute(pattern):
-			by = h.byTodo
+			by = h.managerSelector().ByTodo
 		}
 		if kind := clientop.GroupKind(pattern); kind != "" {
 			api.HandleFunc(pattern, h.conversationGroupWrite(kind, by))
@@ -214,7 +219,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 				if restrictedAgentData(r) {
 					if m := h.localMachine(r.PathValue("mid")); m != nil {
 						if s, ok := m.session(r.PathValue("sid")); !ok || s.Archived {
-							writeErr(w, http.StatusNotFound, errDeleteUnknown)
+							writeErr(w, http.StatusNotFound, sessioncache.ErrDeleteUnknown)
 							return
 						}
 					}
@@ -239,8 +244,8 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		if slices.Contains(storedTerminalTexts, pattern) {
 			relay = h.withoutTerminalControls(relay)
 		}
-		if kind, ok := meetingReceiptRoutes[pattern]; ok {
-			relay = clientop.OwnedReceipt(func(w http.ResponseWriter, r *http.Request) (string, bool) { return h.owner(w, r, by) }, withManager, func(next http.HandlerFunc) http.HandlerFunc { return h.withBodyIDReceipt(kind, next) }, func(w http.ResponseWriter, r *http.Request) { h.forwardHTTP(w, r, managerOfContext(r)) })
+		if receipt, ok := assistantwire.RecordingBodyIDReceipt(pattern); ok {
+			relay = clientop.OwnedReceipt(func(w http.ResponseWriter, r *http.Request) (string, bool) { return h.owner(w, r, by) }, withManager, func(next http.HandlerFunc) http.HandlerFunc { return h.withBodyIDReceipt(string(receipt.Kind), next) }, func(w http.ResponseWriter, r *http.Request) { h.forwardHTTP(w, r, managerOfContext(r)) })
 		}
 		if todoReceipt {
 			relay = h.withTodoReceipt(todoKind, relay) // todo_receipts.go
@@ -348,7 +353,7 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	// machine's archived rows apart from its list (fleet.archived, fleet_link.go). TodoAnswerDelivery: it settles the
 	// receipts of recorded answers (todo.answer_delivery, todo_receipts.go).
 	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true, UIPlacementHubScope: h.hubID(),
-		SessionsPatch: proto.DecodeChangedSessions, IncompleteSessions: true, TodosTold: proto.DecodeChangedSessions, ContextViewPush: true, QuestionBodyPush: true, TodoAnswerDelivery: true,
+		SessionsPageBytes: h.busMaxMessage(), SessionsPatch: proto.DecodeChangedSessions, IncompleteSessions: true, TodosTold: proto.DecodeChangedSessions, ContextViewPush: true, QuestionBodyPush: true, TodoAnswerDelivery: true,
 		ModelOverrideWrites: true, ModelSwitchAll: true, NotifyOccurrences: true, UnverifiedP0Held: true, LookBundles: true, SlimSnapshot: true, ArchivedPatch: true, CacheInvalidationEvents: true}
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes
@@ -364,7 +369,7 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	}
 	// The address the apps are told the hub's links start with (hello.go): the managers write theirs from it (#36081).
 	out.PublicURL = strings.TrimRight(strings.TrimSpace(h.cfg.PublicURL), "/")
-	out.Assistant = assistantwire.Placement{MachineID: h.defaultAssistantMachine(), Standby: h.peerComponent().IsMember() || h.drQuarantined(), DRQuarantine: h.drQuarantined()}
+	out.Assistant = assistantwire.Placement{MachineID: h.defaultAssistantMachine(), Standby: h.peerComponent().IsMember() || h.admin.dr.Quarantined(), DRQuarantine: h.admin.dr.Quarantined()}
 	out.Assistant.Machines = h.machineIDs()
 	out.PersonaView, out.HTMLViews = true, true // for a manager from before #5509, which still reads them
 	if !h.assistant.skipTaskDelay.Load() {
@@ -381,7 +386,7 @@ func (h *Hub) pushGradingForHello(ctx context.Context, id string) (bool, *assist
 	if h == nil || h.push == nil {
 		return false, nil, nil
 	}
-	cfg, baseCfg := h.push.effectiveGradingFor(ctx, id)
+	cfg, baseCfg := h.push.EffectiveGradingFor(ctx, id)
 	if !cfg.Enabled {
 		return false, nil, nil
 	}
@@ -398,8 +403,8 @@ func (h *Hub) pushGradingForHello(ctx context.Context, id string) (bool, *assist
 		ReportLevel:     cfg.Cards.ReportLevel,
 	}
 	return true, cards, &assistantwire.PushGradingSnapshot{
-		Effective: wirePushGradingEffective(cfg),
-		Base:      wirePushGradingEffective(baseCfg),
+		Effective: pushburst.WireGradingEffective(cfg),
+		Base:      pushburst.WireGradingEffective(baseCfg),
 	}
 }
 
@@ -607,7 +612,7 @@ func (h *Hub) appTool(ctx context.Context, from, app string, params json.RawMess
 		if m == nil {
 			return nil, fmt.Errorf("%w %q", assistantwire.ErrNoDevice, a.MachineID)
 		}
-		res, err = h.toolPersonaSettings(ctx, from, m, a.SessionID, a.Arguments, h.mcpWaitReporter(from, a.MachineID, callID))
+		res, err = h.selfSettings().Run(ctx, from, m.cfg.ID, a.SessionID, a.Arguments, h.mcpWaitReporter(from, a.MachineID, callID))
 	default:
 		return nil, fmt.Errorf("app %s has no tool %s", app, a.Name)
 	}
@@ -705,7 +710,7 @@ func init() {
 		return out, busCodedError(err)
 	})
 	handleTypedBus(assistantwire.NotifyMethod, assistantwire.MethodNotify+": ", func(h *Hub, ctx context.Context, c *busConn, p assistantwire.NotifyRequest) (assistantwire.NotifyResult, error) {
-		if h.drQuarantined() {
+		if h.admin.dr.Quarantined() {
 			return assistantwire.NotifyResult{}, &rpc.Error{Code: h.admin.dr.ErrorCode(), Message: "hub is in disaster-recovery quarantine safe mode"}
 		}
 		from, id := c.managerID(), p.Notification.ID
@@ -738,7 +743,7 @@ func init() {
 			}
 			return assistantwire.NotifyResult{}, busCodedError(err)
 		}
-		res := notifyAnswer(out)
+		res := pushburst.NotifyAnswer(out)
 		if id != "" {
 			h.handedOver.RememberResult(ctx, h.store, from, id, res, h.logf)
 		}
@@ -749,17 +754,6 @@ func init() {
 		return res, busCodedError(err)
 	})
 	// ws.broadcast is relayBroadcastFrom's (bus_forward.go).
-}
-
-// notifyAnswer adapts the root transport outcome to the pure answer rule in pushburst.
-func notifyAnswer(out *pushOutcome) assistantwire.NotifyResult {
-	if out == nil {
-		return pushburst.NotifyAnswer(nil)
-	}
-	return pushburst.NotifyAnswer(&pushburst.NotifyOutcome{
-		Devices: out.devices, Reachable: out.reachable, Kept: out.kept, Held: out.held, Dropped: out.dropped,
-		GradingBasis: out.gradingBasis,
-	})
 }
 
 // busCodedError puts what the assistant's code tells errors apart by on the wire as a code: a machine the hub does
@@ -803,7 +797,7 @@ func (h *Hub) managerHelloFor(ctx context.Context, id string) assistantwire.Hell
 func (h *Hub) assistantNameFor(ctx context.Context, id string) string {
 	name := h.customManagerName(ctx, id)
 	if id == h.defaultOwner(ctx) {
-		name = h.resolveSignInIdentity(ctx, h.userLang(), "").identity.AssistantName
+		name = h.resolveAssistantDisplayName(ctx, h.userLang())
 	}
 	// A look package's name is someone else's text: one line, no tags, at most 64 characters, before any prompt says it.
 	name = strings.Join(strings.Fields(strings.Map(func(r rune) rune {

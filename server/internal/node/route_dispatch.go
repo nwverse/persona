@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -11,30 +10,23 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// errCodexMultipleOwners is returned by codexOwner when more than one ready app-server of the same Codex home
-// has a thread loaded and the caller did not specify a manager-leased route (#12604).
-var errCodexMultipleOwners = errors.New("仅查看：多个 app-server 声称运行这个会话，不能确定发送目标") // i18n-ignore
 
 // codeRouteUnavailable is returned when a manager-leased route is no longer live/loaded on this node (#12604).
 const codeRouteUnavailable = "route_unavailable"
 
-type sessionRouteKey struct{}
-
 func withSessionRoute(ctx context.Context, route proto.SessionRouteRef) context.Context {
-	return context.WithValue(ctx, sessionRouteKey{}, route)
+	return context.WithValue(ctx, sessionexec.RouteKey{}, route)
 }
 
 func sessionRouteFrom(ctx context.Context) (proto.SessionRouteRef, bool) {
-	route, ok := ctx.Value(sessionRouteKey{}).(proto.SessionRouteRef)
+	route, ok := ctx.Value(sessionexec.RouteKey{}).(proto.SessionRouteRef)
 	return route, ok && route.Valid()
 }
 
@@ -69,82 +61,12 @@ func admissionFrom(ctx context.Context) sessionexec.Admission {
 	return a
 }
 
-func codexOwnerRefusal(err error, fallback string) error {
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		return re
-	}
-	return refusal("codex_read_only", firstNonEmpty(err.Error(), fallback), nil)
-}
-
 func parseRouteParamStrict(params json.RawMessage) (proto.SessionRouteRef, bool, bool) {
 	return runtimeextras.ParseRouteParamStrict(params)
 }
 
-func remoteRouteID(c *codexRemote) proto.SessionRouteID {
-	if c == nil {
-		return ""
-	}
-	if c.spec.ID != "" {
-		return proto.SessionRouteID(c.spec.ID)
-	}
-	return proto.SessionRouteID(c.spec.Endpoint)
-}
-
-// codexOwnerCtx returns the app-server owning session id, honoring a manager-leased app_server route in ctx (#12604).
-// Without an explicit app_server route in ctx, it keeps codexOwner's existing local rules unchanged.
-func (n *Node) codexOwnerCtx(ctx context.Context, id string) (*codexRemote, remoteThread, error) {
-	route, ok := sessionRouteFrom(ctx)
-	if !ok || route.Kind != proto.SessionRouteAppServer {
-		return n.codexOwner(id)
-	}
-	return n.codexOwnerByRoute(id, route)
-}
-
-func (n *Node) codexOwnerByRoute(id string, route proto.SessionRouteRef) (*codexRemote, remoteThread, error) {
-	if n.codexBlocked(id) {
-		return nil, remoteThread{}, errors.New("会话 ID 与另一来源重复，不能判断操作目标")
-	}
-	if n.codices == nil {
-		return nil, remoteThread{}, routeUnavailable(route)
-	}
-	src, known := n.codexSource(id)
-	threadID := src.thread
-	home := src.home
-	if !known {
-		threadID = n.runtimeCodexThreadOf(id)
-		if threadID == "" {
-			return nil, remoteThread{}, routeUnavailable(route)
-		}
-	}
-
-	n.codices.mu.Lock()
-	var remotes []*codexRemote
-	for _, c := range n.codices.remotes {
-		remotes = append(remotes, c)
-	}
-	n.codices.mu.Unlock()
-
-	for _, c := range remotes {
-		if remoteRouteID(c) != route.ID {
-			continue
-		}
-		if home != "" && c.spec.Home != home {
-			continue
-		}
-		c.mu.Lock()
-		t, has := c.threads[threadID]
-		ready := c.ready
-		c.mu.Unlock()
-		if ready && has && !t.provisional {
-			return c, t, nil
-		}
-	}
-	return nil, remoteThread{}, routeUnavailable(route)
-}
-
-// runtimeCodexThreadOf returns the Codex thread UUID named by a connected runtime session id, if any.
-func (n *Node) runtimeCodexThreadOf(id string) string {
+// RuntimeThread returns the Codex thread UUID named by a connected runtime session id, if any.
+func (n *Node) RuntimeThread(id string) string {
 	if n.runtimes == nil || id == "" {
 		return ""
 	}
@@ -168,25 +90,6 @@ func (n *Node) runtimeCodexThreadOf(id string) string {
 	return ""
 }
 
-// codexSessionIDForRoute maps a session ID (which may be a runtime session ID sharing a Codex thread) to the
-// Codex public session ID on the leased app-server route, falling back to id if already a Codex ID or unavailable.
-func (n *Node) codexSessionIDForRoute(id string, route proto.SessionRouteRef) string {
-	if _, known := n.codexSource(id); known {
-		return id
-	}
-	c, t, err := n.codexOwnerByRoute(id, route)
-	if err != nil {
-		return id
-	}
-	if t.publicID != "" {
-		return t.publicID
-	}
-	if pub := n.registerCodex(c.spec.Home, t.id, t.path); pub != "" {
-		return pub
-	}
-	return id
-}
-
 // The pane on a dialog answer is a constraint, never authority to type. A host
 // scan can omit a slow pane, so confirm a missing binding once before refusing.
 func (n *Node) confirmCodexPane(ctx context.Context, id, pane string, expected proto.SessionRouteRef) bool {
@@ -194,7 +97,7 @@ func (n *Node) confirmCodexPane(ctx context.Context, id, pane string, expected p
 	// already rejects a lease that selects the runtime instead.
 	if _, live := n.agent(id); !live {
 		h, ref, err := n.paneHost(pane)
-		_, known := n.codexSource(id)
+		_, known := n.codexPool.Source(id)
 		if !known || err != nil || ref.Kind != host.Herdr && ref.Kind != host.HerdrCore || n.refreshHostForPaneStrict(ctx, h, pane) != nil {
 			return false
 		}
@@ -223,74 +126,6 @@ func (n *Node) codexTerminalControlRoute(method, id string) proto.SessionRouteRe
 		}
 	}
 	return terminalAgentRoute(a).Ref()
-}
-
-// codexLoadedSummary aggregates status and core metadata across ready app-server instances holding id's thread
-// when multiple instances claim it, so a manager with session_route_leases_v1 gets accurate row metadata while
-// older managers still see ReadOnlyReason = errCodexMultipleOwners.
-func (n *Node) codexLoadedSummary(id string) (remoteThread, bool) {
-	if n.codices == nil {
-		return remoteThread{}, false
-	}
-	src, known := n.codexSource(id)
-	if !known {
-		return remoteThread{}, false
-	}
-	n.codices.mu.Lock()
-	var remotes []*codexRemote
-	for _, c := range n.codices.remotes {
-		if c.spec.Home == src.home {
-			remotes = append(remotes, c)
-		}
-	}
-	n.codices.mu.Unlock()
-
-	var best remoteThread
-	found := false
-	statusRank := func(st string) int {
-		switch st {
-		case proto.StatusWorking:
-			return 3
-		case proto.StatusBlocked:
-			return 2
-		case proto.StatusDone, proto.StatusIdle:
-			return 1
-		default:
-			return 0
-		}
-	}
-	for _, c := range remotes {
-		c.mu.Lock()
-		t, ok := c.threads[src.thread]
-		ready := c.ready
-		c.mu.Unlock()
-		if !ready || !ok || t.provisional {
-			continue
-		}
-		if !found {
-			best, found = t, true
-			continue
-		}
-		if statusRank(t.status) > statusRank(best.status) {
-			best.status = t.status
-		}
-		if (t.status == proto.StatusWorking || t.status == proto.StatusBlocked) && t.externalTurn {
-			best.externalTurn = true
-		}
-		if best.title == "" {
-			best.title = t.title
-		}
-		if best.cwd == "" {
-			best.cwd = t.cwd
-		}
-		if best.model == "" {
-			best.model = t.model
-		}
-		if best.parent == "" {
-			best.parent = t.parent
-		}
-	}
-	return best, found
 }
 
 // runtimeForRoute finds the specific connected runtime matching a manager-leased runtime route (#12604).
@@ -345,6 +180,20 @@ func (n *Node) paneForRoute(id string, route proto.SessionRouteRef) (string, err
 	return "", routeUnavailable(route)
 }
 
+// terminalRouteAliasSession resolves a companion address a manager leased a terminal route for
+// (agy-<conversation>) to the pane-derived row id the route names. An address no live pane shows,
+// or a lease for another pane, stays unresolved so paneForRoute refuses it as before.
+func (n *Node) terminalRouteAliasSession(id string, route proto.SessionRouteRef) string {
+	if _, ok := agyConversationID(id); !ok {
+		return id
+	}
+	rowID, a, _ := n.agyOpenIn(id)
+	if rowID == "" || terminalRouteID(a.PaneID) != route.ID || a.AgentStatus == proto.StatusOffline {
+		return id
+	}
+	return rowID
+}
+
 // codexServes reports whether an app-server answers for session id: the one the manager's route names, or, without a
 // route, that of a Codex which no terminal here runs. A session a connected runtime lists is the runtime's, also when
 // its thread is in this machine's own Codex inventory (a Codex CLI process the runtime hosts, #12604).
@@ -368,7 +217,7 @@ func (n *Node) turnOwner(ctx context.Context, id string, route proto.SessionRout
 		return n.resolveAssistant(ctx, id, n.assistantInput(hubAt))
 	}
 	if n.codexServes(id, route, hasRoute) {
-		return codexTurn{n}, agentexec.SessionBinding(id), nil
+		return n.codexPool, agentexec.SessionBinding(id), nil
 	}
 	paneNamed := hasRoute && route.Kind != proto.SessionRouteRuntime // by the manager: no plugin and no work agent is asked
 	if err := n.awaitStateLoaded(ctx); err != nil {
@@ -414,28 +263,6 @@ func (n *Node) turnOwner(ctx context.Context, id string, route proto.SessionRout
 	return turn, agentexec.SessionBinding(id), nil
 }
 
-// codexTurn interrupts a Codex thread through the driver of the app-server connection that has it, or through the Codex
-// App for a chat of the App. Which one is settled under the thread's write lock, after a message on its way in.
-type codexTurn struct{ n *Node }
-
-func (o codexTurn) Interrupt(ctx context.Context, b agentexec.Binding, req agentexec.InterruptRequest) (agentexec.InterruptOutcome, error) {
-	id := string(b.SessionID)
-	defer o.n.execution().Writes().Take(id)()
-	c, t, err := o.n.codexOwnerCtx(ctx, id)
-	if errors.Is(err, errCodexNoOwner) {
-		if src, ok := o.n.codexSource(id); ok && codexDesktopChat(src) {
-			return o.n.cdxDriver().ChatTurn(toCdxSource(src)).Interrupt(ctx, b, req)
-		}
-	}
-	if err != nil {
-		return 0, codexOwnerRefusal(err, "仅查看")
-	}
-	if t.parent != "" {
-		return 0, codexdaemon.ErrNoTurn // its parent's to stop
-	}
-	return c.turns.Interrupt(ctx, agentexec.SessionBinding(t.id), req)
-}
-
 // runtimeTurn interrupts a session of the plugin connected as h, unless h is no longer what the lookup found.
 type runtimeTurn struct {
 	n           *Node
@@ -447,7 +274,7 @@ type runtimeTurn struct {
 func (o runtimeTurn) Interrupt(ctx context.Context, b agentexec.Binding, req agentexec.InterruptRequest) (agentexec.InterruptOutcome, error) {
 	id := string(b.SessionID)
 	desktop := isAgyDesktopSessionID(id)
-	ctx = withRuntimeDispatchCtx(ctx, o.gen, o.leased)
+	ctx = runtimeextras.WithRuntimeDispatchCtx(ctx, o.gen, o.leased)
 	if desktop {
 		ctx = runtimeextras.WithRuntimeDesktopDispatchCtx(ctx, o.gen, o.leased, o.memRev)
 	}
@@ -479,7 +306,7 @@ func (o terminalTurn) Interrupt(ctx context.Context, b agentexec.Binding, req ag
 			return agentexec.InterruptRequested, nil
 		}
 	}
-	if err := n.switchingRefusal(id); err != nil { // as keys says it, before the turn's state
+	if err := n.switching().Refusal(id); err != nil { // as keys says it, before the turn's state
 		return 0, err
 	}
 	// Resolve once, then judge the agent on that actual route. paneFor may discover a host agent or an outside
@@ -505,7 +332,7 @@ func (o terminalTurn) Interrupt(ctx context.Context, b agentexec.Binding, req ag
 	}
 	qPath := n.transcriptPath(id)
 	qStat, _ := os.Stat(qPath) // nil without a transcript
-	n.suggests.Drop(id)
+	n.listPolicy.Suggestions().Drop(id)
 	if err != nil {
 		return 0, err
 	}
@@ -523,7 +350,10 @@ func (o terminalTurn) Interrupt(ctx context.Context, b agentexec.Binding, req ag
 		n.forgetMeta(qPath)
 		n.notifySessionsSoon()
 		if qStat != nil {
-			n.watchQueueSettle(qPath, qStat.Size(), qStat.ModTime())
+			transcripttail.GoWatchQueueChanges(&n.firstWait, n.firstPromptParent, qPath, qStat.Size(), qStat.ModTime(), func() {
+				n.forgetMeta(qPath)
+				n.notifySessionsSoon()
+			})
 		}
 	}
 	return outcome, nil

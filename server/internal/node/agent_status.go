@@ -62,7 +62,7 @@ func (c codexCLI) status(id string, a host.Agent, _ time.Time, _ *listRound) str
 		a.AgentStatus != proto.StatusDone && a.AgentStatus != proto.StatusIdle && a.AgentStatus != proto.StatusUnknown {
 		return a.AgentStatus
 	}
-	if _, t, err := c.n.codexOwner(id); err == nil && t.status == proto.StatusWorking {
+	if _, t, err := c.n.codexPool.Owner(id); err == nil && t.Status() == proto.StatusWorking {
 		return proto.StatusWorking
 	}
 	if codex.SpinnerTitle(a.RawTitle) {
@@ -109,7 +109,7 @@ func (n *Node) codexRolloutWorkingOverBlocked(ctx context.Context, id, pane, pat
 	if latest.IsZero() || !latest.After(blockedSince.Add(codexBlockedStaleGrace)) || now.Sub(latest) >= codexFreshWorking {
 		return false
 	}
-	if _, t, err := n.codexOwner(id); err == nil && t.status == proto.StatusBlocked {
+	if _, t, err := n.codexPool.Owner(id); err == nil && t.Status() == proto.StatusBlocked {
 		return false
 	}
 	if n.cx.hasApproval(id) || n.cx.hasBlockingAsk(id, path) {
@@ -271,5 +271,5 @@ func restingClaude(a host.Agent, status string) bool {
 func (n *Node) isDriving(id string) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.driving[id]
+	return n.settings.Driving(id)
 }

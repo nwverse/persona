@@ -55,7 +55,7 @@ func TestHerdrAgentOnlyInHerdrPanes(t *testing.T) {
 	n, _ := testNode(t)
 	d := "~/.claude-work"
 	n.claudeStartDir.Store(&d)
-	if got := n.launcherCommand("claude"); got != `CLAUDE_CONFIG_DIR="$HOME"/.claude-work claude` {
+	if got := n.launcherConfig().LauncherCommand("claude"); got != `CLAUDE_CONFIG_DIR="$HOME"/.claude-work claude` {
 		t.Errorf("headless launcher command %q", got)
 	}
 }
@@ -157,6 +157,7 @@ func TestHerdrStartSaysWhenHerdrDoesNotRecogniseClaude(t *testing.T) {
 func TestHerdrStartPastTheTrustDialogSaysWhenHerdrDoesNotRecogniseClaude(t *testing.T) {
 	n, f, home := herdrNode(t)
 	withStartWaits(n, time.Minute, 1500*time.Millisecond)
+	n.readyPoll = 20 * time.Millisecond
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
 	f.reply("agent.get", herdrFail{Code: "agent_not_found", Message: "agent target w1:p2 not found"})

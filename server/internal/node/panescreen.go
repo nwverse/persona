@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -72,7 +73,7 @@ func (n *Node) readScreen(ctx context.Context, id string, lines int, source stri
 		return text, a.AgentStatus, false, err
 	}
 	if lines == screen.DialogLines && source == "visible" { // a screen card's read: what the answer will read too (#6318)
-		classify := card && liveCodexApprovalPane(a)
+		classify := card && codexask.LiveApprovalPane(a)
 		var checkpoint uint64
 		if classify {
 			checkpoint = n.cx.childApprovalCheckpoint()
@@ -212,7 +213,7 @@ func (n *Node) screenRefresh(id string) int64 {
 		pane = a.PaneID
 	} else if p, ok := strings.CutPrefix(id, panePrefix); ok {
 		pane = p
-	} else if p, ok := n.keptPane(id); ok {
+	} else if p, ok := n.reclaimer().KeptPane(id); ok {
 		pane = p.PaneID
 	}
 	if pane == "" {

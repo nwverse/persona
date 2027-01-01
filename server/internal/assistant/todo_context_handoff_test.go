@@ -16,9 +16,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-
 	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol/plancheck"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -725,7 +725,7 @@ func TestTodoContextHandoffPostgresWriteFailureKeepsPredecessor(t *testing.T) {
 				t.Fatalf("failed snapshot write stopped %d predecessors and launched %d replacements", stopped, started)
 			}
 			current := todoNow(e.s, todo.ID)
-			if len(current.Agents) != 1 || current.Agents[0].SessionID != "agent01" || !current.Agents[0].active() {
+			if len(current.Agents) != 1 || current.Agents[0].SessionID != "agent01" || !current.Agents[0].Active() {
 				t.Fatalf("failed snapshot write changed the predecessor link: %+v", current.Agents)
 			}
 			saved, err := database.ListTodoContextHandoffs(t.Context(), todo.ID)
@@ -1086,7 +1086,7 @@ func TestTodoContextHandoffSnapshotIsCommittedBeforeStop(t *testing.T) {
 	}
 	result := decodeTodoHandoffResponse(t, response)
 	if seen == nil || seen.ID != string(result.Handoff.ID) || seen.DeliveryStatus != handoffDeliveryPending ||
-		seen.BriefRevision != handoffBriefRevision(&brief) || seen.SupersedesID != string(prior.ID) ||
+		seen.BriefRevision != brief.HandoffRevision() || seen.SupersedesID != string(prior.ID) ||
 		seen.Summary != result.Handoff.Summary || !strings.Contains(seen.Summary, "pre-stop failure") ||
 		strings.Contains(seen.Summary, "post-stop failure") {
 		t.Fatalf("snapshot visible at stop = %+v", seen)
@@ -1104,7 +1104,7 @@ func TestTodoContextHandoffReviewRegressions(t *testing.T) {
 		ft.sessions("mac", pendingRow)
 
 		// switchPlan refuses immediately instead of queueing.
-		refused, why := ft.s.agentSwitch().SwitchPlanForTest(context.Background(), Device{ID: "mac", Name: "Mac", Reachable: true}, pendingRow, "work")
+		refused, why := switchComponent(ft).SwitchPlanForTest(context.Background(), Device{ID: "mac", Name: "Mac", Reachable: true}, pendingRow, "work")
 		if !refused || !strings.Contains(why, "unresolved approval") {
 			t.Fatalf("agents_switch plan = refused %v (%s), want refused for unresolved approval", refused, why)
 		}
@@ -1112,7 +1112,7 @@ func TestTodoContextHandoffReviewRegressions(t *testing.T) {
 		// A queued switch whose session later gains an unresolved approval is dropped by runSwitchQueue.
 		k := ft.s.switchQ.PutQueuedForTest("mac", "s1wait0002", "sub", "work", time.Now().UTC())
 
-		ft.s.agentSwitch().RunQueueForTest(context.Background(), "mac")
+		switchComponent(ft).RunQueueForTest(context.Background(), "mac")
 		_, items, _, _ := ft.s.switchQ.QueueStateForTest()
 		_, stillQueued := items[k]
 		if stillQueued {
@@ -1635,7 +1635,7 @@ func TestDispatchControlledHandoffWritesPostgres(t *testing.T) {
 		t.Fatalf("a start nobody asked for took the to-do out of Someday: %v", left.SomedayUntil)
 	}
 	report := func(mid, sid string) error {
-		return service.appendReportFeed(db.WithDispatchWriter(ctx, todo.ID, mid, sid), "m1", todo.ID, reportBody{Kind: upReportDone, Text: "ready"})
+		return service.appendReportFeed(db.WithDispatchWriter(ctx, todo.ID, mid, sid), "m1", todo.ID, reportBody{Kind: supervisequeue.UpReportDone, Text: "ready"})
 	}
 	if err := report("box", "agent01"); !errors.Is(err, db.ErrTodoRunChanged) {
 		t.Fatalf("old report: %v", err)
@@ -1650,7 +1650,7 @@ func TestDispatchControlledHandoffWritesPostgres(t *testing.T) {
 
 func TestDispatchPendingTransferPostgres(t *testing.T) {
 	database, _, todo, brief, _ := qualityHandoffFixture(t)
-	plancheck.PendingTransfer(t, database, todo.ID, handoffBriefRevision(&brief))
+	plancheck.PendingTransfer(t, database, todo.ID, brief.HandoffRevision())
 }
 
 func TestDispatchRetryAndReplacementExchangePostgres(t *testing.T) {

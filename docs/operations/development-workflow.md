@@ -21,8 +21,17 @@ This is the complete change flow and local check reference for people and Agents
   DEBUG launch arguments + `xcrun simctl io <udid> screenshot`, and actually look at it; compiling is not enough (`docs/operations/testing.md`).
 - **Screenshots go in the PR, never in the repository**: review evidence (light / dark, before / after, UI test captures) is shown in the
   PR body or a comment, not committed to `main`, docs included, and never pushed on a branch of their own (`artifacts/*`, `pr-assets/*`:
-  every clone fetches them; `docs/operations/collaboration.md`, "Screenshots in PRs"). Only generated README / store images
-  (`docs/assets/`) and app resources are committed. `scripts/test/test_no_committed_screenshots.py` blocks new ones.
+  every clone fetches them; `docs/operations/collaboration.md`, "Screenshots in PRs"). Do not commit images or videos under `docs/`;
+  only app resources and website assets live in Git. `scripts/test/test_no_committed_screenshots.py` blocks new ones.
+
+## Tiered pre-submit independent read-only review
+
+- **High-risk, Core, permission, security, state-machine, concurrency, cross-client or more than 3 changed files**: before handoff, an independent read-only review role checks the diff against the base `REVIEW.md` and every applicable ancestor `REVIEW.md` clause by clause. Fix every blocking finding and repeat the read-only pass; allow at most 2-3 rework rounds before stopping for maintainer guidance.
+- **Low-risk, at most 3 non-Core files, or pure docs and small tests**: a lightweight independent read-only subagent self-checks the diff and the applicable `REVIEW.md` clauses, reporting any concrete failure or gap. The author fixes findings before handoff; this lighter pass never substitutes for the high-risk independent review.
+
+## `REVIEW.md` update discipline
+
+Prefer a mechanical gate, ratchet or test over prose. Add a short `REVIEW.md` rule only when a defect class recurs or has high severity, and state its trigger condition, failure mechanism and required correction. Keep every `REVIEW.md` within its size budget, remove stale or superseded entries, and follow the root `REVIEW.md` F1/F2 anti-rot and mechanics rules.
 
 <!-- moved-from: CLAUDE.md "Development workflow" -->
 ## Development workflow

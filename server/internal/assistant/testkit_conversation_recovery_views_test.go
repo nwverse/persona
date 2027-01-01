@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -801,7 +800,7 @@ func (d *dispatchPolicyHarness) send(t *testing.T, from, to, args string) string
 	return res.Content[0].Text
 }
 
-// relayCount counts the PutSetting calls on relayKey of a newCountingRelayStore, and reads its serialized size.
+// relayCount counts the PutSetting calls on relayStateKey of a newCountingRelayStore, and reads its serialized size.
 type relayCount struct {
 	mem        *memStore
 	cntMu      sync.Mutex
@@ -811,7 +810,7 @@ type relayCount struct {
 func newCountingRelayStore() (*memOver, *relayCount) {
 	c := &relayCount{mem: &memStore{}}
 	return &memOver{memStore: c.mem, putSetting: func(ctx context.Context, key string, v any) error {
-		if key == relayKey {
+		if key == relayStateKey {
 			c.cntMu.Lock()
 			c.relayWrite++
 			c.cntMu.Unlock()
@@ -827,7 +826,7 @@ func (c *relayCount) writes() int {
 }
 
 func (c *relayCount) raw() []byte {
-	stored, _ := c.mem.Raw(relayKey)
+	stored, _ := c.mem.Raw(relayStateKey)
 	return slices.Clone(stored)
 }
 
@@ -886,41 +885,28 @@ func triesOf(f *fakeHub, ids *[]string) []string {
 	return append([]string(nil), (*ids)...)
 }
 
-func (s *Service) deliverRelay(ctx context.Context, machine, to string, msg relayMsg) error {
-	if held, err := s.holdMainBackground(ctx, to, msg); held {
-		return err
-	}
-	res, round, err := s.sendRelay(ctx, machine, to, msg)
-	if err != nil || res.Queued {
-		return err
-	}
-	if round {
-		s.superviseRoundAnswered(to, res)
-	}
-	s.relayDelivered(ctx, to, msg)
-	return nil
+func (s *Service) deliverRelay(ctx context.Context, machine, to string, msg relay.Message) error {
+	return s.tryDirectRelay(ctx, machine, to, &msg)
 }
 
 func drainingNow(s *Service, id string) bool {
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	return s.relays.sending.Sending(id)
+	return s.relays.ExecutionView(context.Background(), id, false).Sending
 }
 
-// markSending has the first message of id's queue on its way; the caller holds the lock.
-func markSending(b *relayBook, id string) {
-	relay.Begin(&b.sending, id, append(slices.Clone(b.st.Queue[id]), relayMsg{}), 0)
-}
-
-// relayFacts is what the relay remembers of its tries; the caller holds the lock.
-func relayFacts(s *Service) db.DeliveryTries {
-	return s.relays.tries.Snapshot(time.Time{}, math.MaxInt, math.MaxInt)
+// relayFacts is what the relay remembers of its tries, as the next hub is given it.
+func relayFacts(s *Service) (tries db.DeliveryTries) {
+	_, raw, err := s.relays.ExportMemory()
+	if err == nil {
+		err = json.Unmarshal(raw, &tries)
+	}
+	if err != nil {
+		panic(err)
+	}
+	return tries
 }
 
 func drainFinished(s *Service, id string) bool {
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	return !s.relays.sending.Sending(id) && s.relays.inflightCount.Load() == 0
+	return !drainingNow(s, id) && s.relays.InflightCount() == 0
 }
 
 func drainRelayTest(t *testing.T, s *Service, c proto.Session) {
@@ -929,30 +915,24 @@ func drainRelayTest(t *testing.T, s *Service, c proto.Session) {
 	waitFor(t, "the relay drain", func() bool { return drainFinished(s, c.SessionID) })
 }
 
-func stopRelayTimer(s *Service, to string) {
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	if timer := s.relays.holds[to]; timer != nil {
-		timer.Stop()
-		delete(s.relays.holds, to)
-	}
-}
+// stopRelayTimer stops the timers of s: a drain that conversation to waits for comes only by the test itself.
+func stopRelayTimer(s *Service, _ string) { s.relays.StopHolds() }
 
 func advanceRelayLook(t *testing.T, s *Service, to string, looks int) {
 	t.Helper()
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	q := s.relays.st.Queue[to]
-	if len(q) == 0 || q[0].Looks != looks || q[0].TriedAt.IsZero() || q[0].LookAfter.IsZero() {
-		t.Fatalf("want a queued relay waiting after %d checks, got %+v", looks, q)
-	}
-	q[0].LookAfter = time.Now().Add(-time.Second)
+	editRelay(t, s, func(st *savedRelay) {
+		q := st.Queue[to]
+		if len(q) == 0 || q[0].Looks != looks || q[0].TriedAt.IsZero() || q[0].LookAfter.IsZero() {
+			t.Fatalf("want a queued relay waiting after %d checks, got %+v", looks, q)
+		}
+		q[0].LookAfter = time.Now().Add(-time.Second)
+	})
 }
 
-func savedRelay(t *testing.T, store *memStore, to string) relayMsg {
+func storedMessage(t *testing.T, store *memStore, to string) relay.Message {
 	t.Helper()
-	var state relayState
-	if ok, err := store.Setting(t.Context(), relayKey, &state); !ok || err != nil || len(state.Queue[to]) != 1 {
+	var state savedRelay
+	if ok, err := store.Setting(t.Context(), relayStateKey, &state); !ok || err != nil || len(state.Queue[to]) != 1 {
 		t.Fatalf("read saved relay to %s: found %v, err %v, state %+v", to, ok, err, state)
 	}
 	return state.Queue[to][0]
@@ -963,48 +943,48 @@ func savedRelay(t *testing.T, store *memStore, to string) relayMsg {
 // Callbacks never consult testing.TB or the registry.
 type testRelayFixtures struct {
 	mu     sync.Mutex
-	limits relayTimings
-	books  []*relayBook
+	limits relay.Timing
+	books  []*atomic.Pointer[relay.Timing]
 }
 
 var relayFixtures sync.Map // testing.TB -> *testRelayFixtures
 
 func relayFixturesFor(t testing.TB) *testRelayFixtures {
-	v, loaded := relayFixtures.LoadOrStore(t, &testRelayFixtures{limits: defaultRelayTimings()})
+	v, loaded := relayFixtures.LoadOrStore(t, &testRelayFixtures{limits: relay.New(relay.Hosts{}, nil, nil, nil).Timings()})
 	if !loaded {
 		t.Cleanup(func() { relayFixtures.Delete(t) })
 	}
 	return v.(*testRelayFixtures)
 }
 
-func bindRelayTimings(t testing.TB, b *relayBook) {
+func bindRelayTimings(t testing.TB, b *atomic.Pointer[relay.Timing]) {
 	f := relayFixturesFor(t)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	limits := f.limits
-	b.timingOverride.Store(&limits)
+	b.Store(&limits)
 	f.books = append(f.books, b)
 }
 
-func updateRelayTimings(t testing.TB, change func(*relayTimings)) {
+func updateRelayTimings(t testing.TB, change func(*relay.Timing)) {
 	f := relayFixturesFor(t)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	change(&f.limits)
 	limits := f.limits
 	for _, b := range f.books {
-		b.timingOverride.Store(&limits)
+		b.Store(&limits)
 	}
 }
 
 func presenceTimes(t testing.TB, present, decision time.Duration) {
 	t.Helper()
-	updateRelayTimings(t, func(l *relayTimings) { l.present, l.decision = present, decision })
+	updateRelayTimings(t, func(l *relay.Timing) { l.Present, l.Decision = present, decision })
 }
 
 func ownerTurnTimes(t *testing.T, startWait, max time.Duration) {
 	t.Helper()
-	updateRelayTimings(t, func(l *relayTimings) { l.start, l.maxTurn = startWait, max })
+	updateRelayTimings(t, func(l *relay.Timing) { l.Start, l.MaxTurn = startWait, max })
 }
 
 func stopHolds(t *testing.T, s *Service) {
@@ -1012,24 +992,23 @@ func stopHolds(t *testing.T, s *Service) {
 	quiesceRelaysBeforeRestore(t, s)
 }
 
-func stopRelayCallbacks(b *relayBook) {
-	b.holdCallbacks.Close(&b.mu, &b.holds)
+func stopRelayCallbacks(s *Service) {
+	s.stopping.Store(true)
+	s.relays.StopHolds()
 }
 
 func quiesceRelaysBeforeRestore(t testing.TB, s *Service) {
 	t.Helper()
 	t.Cleanup(func() {
-		stopRelayCallbacks(&s.relays)
-		waitFor(t, "relay drains to finish", func() bool { return s.relays.inflightCount.Load() == 0 })
+		stopRelayCallbacks(s)
+		waitFor(t, "relay drains to finish", func() bool { return s.relays.InflightCount() == 0 })
 	})
 }
 
 // queuedRelays is a copy of conversation id's queue.
-func queuedRelays(s *Service, id string) []relayMsg {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return append([]relayMsg(nil), b.st.Queue[id]...)
+func queuedRelays(s *Service, id string) []relay.Message {
+	v, _ := s.relays.ReadSignals(context.Background())
+	return v.Queues[id]
 }
 
 const quotedWords = "please ship the export fix before Friday, and keep the old format working"
@@ -1149,26 +1128,25 @@ func (d *dispatchPolicyHarness) planIn(t *testing.T, id string, over map[string]
 // markHandedOver puts the hand-over mark of #11699 on conversation id directly, as a hand-over sent into it would.
 func (d *dispatchPolicyHarness) markHandedOver(t *testing.T, id string) {
 	t.Helper()
-	b := &d.s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !d.s.relayLocked(context.Background()) {
-		t.Fatal("the relay state did not load")
-	}
-	if b.st.Handed == nil {
-		b.st.Handed = map[string]time.Time{}
-	}
-	b.st.Handed[id] = time.Now().UTC()
+	editRelay(t, d.s, func(rs *savedRelay) {
+		if !d.s.relays.EnsureLoaded(context.Background()) {
+			t.Fatal("the relay state did not load")
+		}
+		if rs.Handed == nil {
+			rs.Handed = map[string]time.Time{}
+		}
+		rs.Handed[id] = time.Now().UTC()
+	})
 }
 
 // stubCandidateSource is a fixed candidate source for the seam test; err makes it unreadable.
 type stubCandidateSource struct {
-	rows      map[string]startCandidate
+	rows      map[string]models.Candidate
 	err       error
 	requested *[][]string
 }
 
-func (s stubCandidateSource) candidates(_ context.Context, _ string, names []string) (map[string]startCandidate, error) {
+func (s stubCandidateSource) StartCandidates(_ context.Context, _ string, names []string) (map[string]models.Candidate, error) {
 	if s.requested != nil {
 		*s.requested = append(*s.requested, slices.Clone(names))
 	}
@@ -1179,17 +1157,17 @@ func (s stubCandidateSource) candidates(_ context.Context, _ string, names []str
 }
 
 // stubStartDefaults makes s ask fn for every task start's defaults; seen are the facts each start gave, in order.
-func stubStartDefaults(s *Service, fn func(StartFacts) (StartDefaults, bool)) (seen func() []StartFacts) {
+func stubStartDefaults(s *Service, fn func(models.StartFacts) (models.StartDefaults, bool)) (seen func() []models.StartFacts) {
 	var mu sync.Mutex
-	var facts []StartFacts
-	s.startDefaultsFor = func(_ context.Context, f StartFacts) (StartDefaults, bool, error) {
+	var facts []models.StartFacts
+	s.startDefaultsFor = func(_ context.Context, f models.StartFacts) (models.StartDefaults, bool, error) {
 		mu.Lock()
 		facts = append(facts, f)
 		mu.Unlock()
 		d, ok := fn(f)
 		return d, ok, nil
 	}
-	return func() []StartFacts {
+	return func() []models.StartFacts {
 		mu.Lock()
 		defer mu.Unlock()
 		return slices.Clone(facts)
@@ -1210,11 +1188,11 @@ func saveTiers(t *testing.T, s *Service, tiers map[string]models.ModelTier) {
 }
 
 // fullDefaults asks for everything: ultracode, effort max, a goal from done_when, and these presets in order.
-func fullDefaults(presets ...string) StartDefaults {
+func fullDefaults(presets ...string) models.StartDefaults {
 	on := true
-	d := StartDefaults{Ultracode: &on, Effort: "max", Goal: startdefaults.GoalFromDoneWhen, By: "Example"}
+	d := models.StartDefaults{Ultracode: &on, Effort: "max", Goal: startdefaults.GoalFromDoneWhen, By: "Example"}
 	for _, p := range presets {
-		d.Presets = append(d.Presets, PresetChoice{Name: p})
+		d.Presets = append(d.Presets, models.PresetChoice{Name: p})
 	}
 	return d
 }
@@ -1540,7 +1518,7 @@ func styleFleet(s *Service, machine string, list ...proto.Session) *fleetDevs {
 	fd := newFleetDevs()
 	fd.add(machine, machine)
 	s.devs = &styleNodes{fleetDevs: fd}
-	m, _ := s.fleetMachine(machine)
+	m, _ := s.fleetMachineByID(machine, false)
 	for i := range list {
 		list[i].Cwd, list[i].Assistant = m.AssistantCwd(), true
 	}

@@ -164,6 +164,41 @@ items:
         - server/internal/extmgr/orcabots_rows.go
         - server/internal/node/agentexec/termhost/orcahost/roster.go
         - spec/fixtures/agent-bots/rows.json
+  - id: orca-bot-chats
+    title: Open the bot chat that asks, switch between a bot's chats and start a new one
+    priority: P2
+    kind: feature
+    client_changes:
+      - Open the session each entry of `bot.waiting` names, and say so when one names none (docs/protocol/protocol.md, "An Orca bot's row"). A normal tap still opens the Home Chat.
+      - Keep the server's order of the bots, and take the filter for those that wait and its count from `state=needs_you`, never from unread.
+      - Name the bot and the chat on Inbox cards (`interaction.bot`, `session_title`) and in the chat's header.
+      - List, open and start a bot's chats only when `chatsAvailable` and `canCreate` say so ("A bot's chats"), one kept `clientId` for each new chat.
+    impact: People with several bots reach the question that waits in one step, find a bot's other chats, and start one from any of their apps without making two.
+    rollout: The header's chat switcher (`core/conversation.bot-chats`) starts hidden on every client. Rows of an older server name no waiting chats and offer none of the new actions; clients then open the Home Chat as before.
+    clients:
+      server:
+        status: shipped
+        note: Rows, order, counts, chat list and one chat per request, measured on an isolated Orca 1.4.327 (#50238).
+      web:
+        status: gap
+        note: "In review as #50325 (#50239)."
+      ios:
+        status: gap
+        note: "In review as #50297 (#50237)."
+      android:
+        status: gap
+        note: "Merged in #50313, with #50642, #50652 and #50724 (#50240). The chat switcher is off by default. Not verified on a phone yet."
+      harmony:
+        status: gap
+        note: No Bots list yet.
+    exit_bar: Every client that lists bots reaches a question in the Home Chat, a side chat and a closed chat, and a new chat asked for twice or without an answer is one chat.
+    evidence:
+      issues: [50237, 50238, 50239, 50240]
+      paths:
+        - server/internal/agents/bot_chats.go
+        - server/internal/node/agentexec/termhost/orcahost/botchats.go
+        - spec/fixtures/agent-bots/chats.json
+        - spec/fixtures/agent-bots/order.json
   - id: reply-visualizations
     title: Draw HTML visualization pages in a reply
     priority: P2
@@ -232,7 +267,7 @@ items:
       issues: [40310, 41719]
       paths:
         - server/internal/transcript/rewind_point.go
-        - server/internal/node/assistant_rewind.go
+        - server/internal/node/assistant/rewind.go
         - apple/Shared/RewindPoints.swift
         - apple/Persona/Views/Rewind/RewindPointSheet.swift
         - web/src/lib/rewind-points.ts
@@ -555,7 +590,7 @@ items:
       issues: [28999, 30829]
       paths:
         - server/internal/proto/usagewindows.go
-        - server/internal/node/usagewindows_codex.go
+        - server/internal/node/agentexec/usagequota/codex.go
         - integrations/antigravity/src/usage.ts
         - web/src/views/UsagePopover.tsx
         - harmony/entry/src/main/ets/core/SubscriptionQuota.ts
@@ -568,6 +603,39 @@ items:
         - harmony/tests/subscription-usage.test.mjs
         - harmony/tests/overview-resources.test.mjs
         - docs/server/usage-windows.md
+  - id: verified-queue-handoff
+    title: Keep queued follow-ups through a temporary read failure
+    priority: P1
+    kind: sync-fix
+    client_changes:
+      - Retain claimed queue receipts when capabilities.queue_unverified is true and hide stale actions until the next verified snapshot.
+      - Pass the displayed queue_revision as expected_queue_revision on Send now, including confirmation retries.
+    impact: A long turn can outlive the queue projection. A later submission can carry the same text as the one the owner saw.
+    rollout: Update Web and the node together. A guarded Codex node refreshes and refuses an unversioned Send now request.
+    clients:
+      server:
+        status: experiment
+        note: Renew live projections, report uncertainty and compare a click with the ordered submission IDs under the write lock.
+      web:
+        status: experiment
+        note: Preserve the displayed revision and keep claimed rows through an unverified full snapshot.
+      ios:
+        status: gap
+        note: Verify native queue handoff and forward the displayed revision for Codex Send now.
+      android:
+        status: gap
+        note: Verify native queue handoff and forward the displayed revision for Codex Send now.
+      harmony:
+        status: gap
+        note: Verify native queue handoff and forward the displayed revision for Codex Send now.
+    exit_bar: Verify that each client retains queued evidence through a failed read and refuses a changed head.
+    evidence:
+      issues: [21867, 40262]
+      paths:
+        - server/internal/proto/codex.go
+        - server/internal/node/agentexec/codex/codexcache/renewal_test.go
+        - web/src/views/chat/ChatView.queue-restore.test.tsx
+        - web/src/views/chat/QueuePanel.send-now-background.test.tsx
   - id: quiet-relay-deliver-now
     title: Deliver kept quiet conversation messages now
     priority: P2
@@ -1558,15 +1626,18 @@ items:
         note: "`ProductionContinuityShadow.swift` links `PersonaCore` in `#if DEBUG && os(iOS)` shadow mode only; Release builds remain on Swift continuity code."
       android:
         status: gap
-        note: "`RustContinuityAdapter.kt` exists and runs in DEBUG/tests, but Release `ContinuityAdapters.kt` hardcodes `KotlinContinuityAdapter`."
+        note: "`RustContinuityAdapter.kt` and the opt-in `ShadowSyncDriverAdapter.kt` compare with Kotlin in DEBUG/tests. Release keeps `KotlinContinuityAdapter` and `OkHttpHubConnection` authoritative."
       harmony:
         status: shipped
-        note: "`CoreContinuityDriver.ts`, `NativeCore.ets`, `PersonaCore.ts`, and `TranscriptModel.ets` drive production chat continuity, gap-fill recovery, `ListOp` item deltas, and snapshot continuity through `native/app-core` (`libpersona_core_ohos.so`), alongside `CoreProjections.ts` and `AgentListAdapter.ts`."
+        note: "`CoreContinuityDriver.ts` drives chat continuity and snapshot recovery. `CoreSyncDriver.ts` supplies event socket retry and cursor decisions through the same `libpersona_core_ohos.so` registry with a TypeScript fallback. `CoreProjections.ts` and `AgentListAdapter.ts` handle projections."
     exit_bar: iOS, Android, and Harmony Release builds drive production chat continuity and recovery through `native/app-core` with zero shadow parity regressions.
     evidence:
-      issues: [6793]
+      issues: [6793, 51872]
       paths:
         - native/app-core/Cargo.toml
+        - harmony/entry/src/main/ets/core/CoreSyncDriver.ts
+        - harmony/entry/src/main/ets/models/ClientConnectionController.ets
+        - android/core/data/src/debug/kotlin/persona/core/data/ShadowSyncDriverAdapter.kt
         - apple/Persona/App/ProductionContinuityShadow.swift
         - apple/Packages/PersonaCore/Sources/PersonaCore/CoreContinuityShadow.swift
         - android/core/data/src/release/kotlin/persona/core/data/ContinuityAdapters.kt
@@ -2700,7 +2771,7 @@ items:
     evidence:
       issues: [26440, 26444, 26825]
       paths:
-        - server/internal/hub/artifacts_http.go
+        - server/internal/hub/artifacts/artifacts_http.go
         - server/internal/hub/artifacts_test.go
         - web/src/views/artifacts/PublishedPages.tsx
         - apple/Persona/Views/WebPublishing/UploadArtifactModel.swift
@@ -2736,7 +2807,7 @@ items:
       issues: [27892, 27909]
       paths:
         - server/internal/db/owner_subjects.go
-        - server/internal/hub/artifacts_http.go
+        - server/internal/hub/artifacts/artifacts_http.go
         - web/src/views/artifacts/PublishedPages.tsx
         - web/src/views/artifacts/ArtifactSignIn.tsx
         - docs/server/web-publishing.md
@@ -3505,6 +3576,7 @@ items:
     client_changes:
       - List a card passed up to the owner (no longer `delegating`, with `delegate` words) from another Persona conversation in the main chat's Needs you, count it once and answer it in place.
       - Keep a card its reviewer still holds, and a question asked of the owner in that conversation, out of the main chat.
+      - Keep out a card whose asking session is muted, by itself or with its space, or hidden, by an Agent-folder rule or by hand, as `persona_cards` does.
     impact: A direction's question no longer waits unseen after the main chat was told that the user is asked.
     rollout: The rule reads existing wire fields, so no hub change is needed and older clients keep today's behavior.
     clients:
@@ -3530,3 +3602,40 @@ items:
         - spec/fixtures/passed-up-cards/cases.json
         - web/src/lib/main-chat-cards.ts
         - android/core/domain/src/main/kotlin/persona/core/domain/tasks/TrayNeedsYou.kt
+  - id: machine-work-dir
+    title: Per-computer work folder setting
+    priority: P2
+    kind: feature
+    client_changes:
+      - Show the computer's active work folder, source badge (default, custom, environment override, or degraded), and any pending restart change inside a collapsed Advanced group in the computer's Configuration section.
+      - "Call `GET`/`PUT /api/v1/machines/{mid}/work-dir` (capability `work_dir_v1`) with `{\"path\": \"<absolute path>\"}` to save or `{\"path\": \"\"}` to reset to default; never switch live and explain that existing files are not moved automatically."
+      - Disable editing with a clear reason when offline, unsupported (`node_outdated` / missing route), read-only, or overridden by `PERSONA_WORK_DIR`, and map structured error codes cleanly.
+    impact: People on multi-drive computers can keep large rebuildable work trees (`scratch/`, `task-workspaces/`, `repos/`) outside the Persona state directory and recover remotely from a degraded config.
+    rollout: Opt-in per-computer setting under Configuration › Advanced (collapsed by default); untouched installs keep the default state directory with no behavior change.
+    clients:
+      server:
+        status: shipped
+        note: PR 1 (#51165) and PR 2a (#51272) add `machine.work_dir.get`/`set` (`work_dir_v1`), manager relay `GET`/`PUT /api/v1/machines/{mid}/work-dir`, strict path/junction validation, and recoverable degraded startup.
+      web:
+        status: shipped
+        note: Collapsed Advanced disclosure on MachineDetail Configuration tab with `WorkDirSetting`, `useWorkDir` request fencing, localized error mapping (`en`/`zh-Hans`/`ja`), and full unit/fencing tests.
+      ios:
+        status: gap
+        note: Follow-up slice will expose the per-computer work folder setting in native machine configuration.
+      android:
+        status: gap
+        note: Follow-up slice will expose the per-computer work folder setting in native machine configuration.
+      harmony:
+        status: gap
+        note: Follow-up slice will expose the per-computer work folder setting in native machine configuration.
+    desktop_note: Web client covers desktop usage inside MachineDetail; native follow-up is not yet scheduled.
+    exit_bar: Clients read and write `/api/v1/machines/{mid}/work-dir` with restart-deferred semantics, degraded recovery, and clear offline/unsupported/env-override states.
+    evidence:
+      issues: [51147, 51165, 51272]
+      paths:
+        - server/internal/proto/machine_work_dir.go
+        - server/internal/devices/work_dir.go
+        - server/internal/node/machineops/work_dir_setting.go
+        - web/src/views/machines/WorkDirSetting.tsx
+        - web/src/views/machines/useWorkDir.ts
+        - web/src/views/machines/MachineDetail.tsx

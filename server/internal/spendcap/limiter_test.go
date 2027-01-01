@@ -406,6 +406,92 @@ func TestMidnightSpringForwardDailyWindowDoesNotResetEarly(t *testing.T) {
 	})
 }
 
+func TestLimiterEastOfUTCRepeatedMidnightRolloverAndBreaker(t *testing.T) {
+	t.Parallel()
+
+	amman, err := time.LoadLocation("Asia/Amman")
+	if err != nil {
+		t.Fatalf("load Asia/Amman: %v", err)
+	}
+	// Asia/Amman falls back on 2021-10-29 at 01:00 (+03:00 EEST) -> 00:00 (+02:00 EET).
+	// First 2021-10-29 00:00 is 2021-10-28 21:00:00 UTC; next day 2021-10-30 00:00 is 2021-10-29 22:00:00 UTC (25h window).
+	now := time.Date(2021, 10, 28, 20, 59, 0, 0, time.UTC)
+	lim := spendcap.New(
+		spendcap.WithClock(func() time.Time { return now }),
+		spendcap.WithLocation(func() *time.Location { return amman }),
+		spendcap.WithPolicy(assistantwire.SpendingCapPolicy{
+			Enabled: true,
+			Action:  assistantwire.SpendingCapActionStop,
+			Daily:   assistantwire.SpendingCapWindowConfig{MaxCalls: int64Ptr(1)},
+		}),
+	)
+
+	ctx := context.Background()
+	finish1, err := lim.BeginModelCall(ctx, "gpt-5", "model_api")
+	if err != nil {
+		t.Fatalf("2021-10-28 23:59 EEST call unexpectedly blocked: %v", err)
+	}
+	finish1("gpt-5", aiwire.Usage{InputTokens: 10, OutputTokens: 5}, true, false)
+	if _, err := lim.BeginModelCall(ctx, "gpt-5", "model_api"); !spendcap.IsExceeded(err) {
+		t.Fatalf("second call on 2021-10-28 err = %v, want ExceededError", err)
+	}
+
+	// Advance 2 minutes into the first pass of 2021-10-29 00:01:00 +03:00 EEST (21:01:00 UTC).
+	now = time.Date(2021, 10, 28, 21, 1, 0, 0, time.UTC)
+	finish2, err := lim.BeginModelCall(ctx, "gpt-5", "model_api")
+	if err != nil {
+		t.Fatalf("2021-10-29 00:01 EEST call unexpectedly blocked (failed rollover): %v", err)
+	}
+
+	wantStart := time.Date(2021, 10, 28, 21, 0, 0, 0, time.UTC)
+	wantReset := time.Date(2021, 10, 29, 22, 0, 0, 0, time.UTC)
+	snap := lim.Snapshot().Daily
+	if !snap.PeriodStart.Equal(wantStart) || !snap.ResetsAt.Equal(wantReset) || snap.ResetsAt.Sub(snap.PeriodStart) != 25*time.Hour {
+		t.Fatalf("2021-10-29 daily bounds = [%s, %s) (%s), want [%s, %s) (25h)",
+			snap.PeriodStart.UTC(), snap.ResetsAt.UTC(), snap.ResetsAt.Sub(snap.PeriodStart), wantStart, wantReset)
+	}
+
+	// Breach the 2021-10-29 cap during the first 00:xx EEST pass (21:05:00 UTC) and check breaker at 21:06:00 UTC.
+	now = time.Date(2021, 10, 28, 21, 5, 0, 0, time.UTC)
+	finish2("gpt-5", aiwire.Usage{InputTokens: 10, OutputTokens: 5}, true, false)
+	if _, err := lim.BeginModelCall(ctx, "gpt-5", "model_api"); !spendcap.IsExceeded(err) {
+		t.Fatalf("post-breach call at 00:05 EEST err = %v, want ExceededError", err)
+	}
+
+	checkAt := time.Date(2021, 10, 28, 21, 6, 0, 0, time.UTC)
+	bs := lim.BreakerSnapshots(checkAt)
+	if len(bs) != 1 || bs[0].State() != breakerreg.StateOpen {
+		t.Fatalf("BreakerSnapshots(%s) = %+v, want single StateOpen", checkAt, bs)
+	}
+}
+
+func TestRepeatedMidnightAtMonthStart(t *testing.T) {
+	t.Parallel()
+
+	loc, err := time.LoadLocation("Asia/Gaza")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// October 2004 began twice at 00:00, first at UTC+3, then at UTC+2.
+	start := time.Date(2004, 9, 30, 21, 0, 0, 0, time.UTC)
+	end := time.Date(2004, 10, 31, 22, 0, 0, 0, time.UTC)
+	now := start.Add(-time.Minute)
+	lim := spendcap.New(
+		spendcap.WithClock(func() time.Time { return now }),
+		spendcap.WithLocation(func() *time.Location { return loc }),
+	)
+	if got := lim.Snapshot().Monthly.ResetsAt; !got.Equal(start) {
+		t.Errorf("September resets at %s, want %s", got, start)
+	}
+	for _, elapsed := range []time.Duration{time.Minute, time.Hour + time.Minute} {
+		now = start.Add(elapsed)
+		snap := lim.Snapshot().Monthly
+		if !snap.PeriodStart.Equal(start) || !snap.ResetsAt.Equal(end) {
+			t.Errorf("at %s got [%s, %s), want [%s, %s)", now, snap.PeriodStart, snap.ResetsAt, start, end)
+		}
+	}
+}
+
 func TestMidnightSpringForwardMonthlyWindowDoesNotResetEarly(t *testing.T) {
 	t.Parallel()
 
@@ -527,4 +613,252 @@ func TestMidnightFallBackAndSkippedDayWindows(t *testing.T) {
 	if apiaSnap.PeriodStart.After(dec29) || !dec29.Before(apiaSnap.ResetsAt) || !apiaSnap.ResetsAt.Equal(dec31Start) {
 		t.Fatalf("Pacific/Apia 2011-12-29 bounds = [%s, %s), want ResetsAt=%s", apiaSnap.PeriodStart, apiaSnap.ResetsAt, dec31Start)
 	}
+}
+
+func TestLimiterFloat64PrecisionReachesExactUSDAndSafetyCaps(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	t.Run("10_calls_of_0.01_reach_0.10_cap", func(t *testing.T) {
+		var notices []assistantwire.SpendingCapNotice
+		lim := spendcap.New(
+			spendcap.WithClock(func() time.Time { return fixedNow }),
+			spendcap.WithPricer(func(string) *proto.ModelPrice {
+				return &proto.ModelPrice{Input: 1.00}
+			}),
+			spendcap.WithNotify(func(_ context.Context, n assistantwire.SpendingCapNotice) {
+				notices = append(notices, n)
+			}),
+			spendcap.WithPolicy(assistantwire.SpendingCapPolicy{
+				Enabled: true,
+				Action:  assistantwire.SpendingCapActionStop,
+				Daily:   assistantwire.SpendingCapWindowConfig{MaxCostUSD: floatPtr(0.10)},
+			}),
+		)
+
+		for i := range 10 {
+			finish, err := lim.BeginModelCall(ctx, "m", "model_api")
+			if err != nil {
+				t.Fatalf("call %d unexpectedly blocked: %v", i+1, err)
+			}
+			finish("m", aiwire.Usage{InputTokens: 10_000}, true, false)
+		}
+		if len(notices) != 1 {
+			t.Fatalf("notices after 10 calls = %d, want 1", len(notices))
+		}
+		if _, err := lim.BeginModelCall(ctx, "m", "model_api"); err == nil {
+			t.Fatal("11th call should have been rejected")
+		} else if se, ok := spendcap.AsExceeded(err); !ok || se.Metric() != assistantwire.SpendingCapMetricCostUSD {
+			t.Fatalf("11th call err = %v, want ExceededError metric=%s", err, assistantwire.SpendingCapMetricCostUSD)
+		}
+		if bs := lim.BreakerSnapshots(fixedNow); len(bs) != 1 || bs[0].State() != breakerreg.StateOpen {
+			t.Fatalf("BreakerSnapshots = %+v, want single StateOpen", bs)
+		}
+	})
+
+	t.Run("500_calls_of_0.015_reach_7.50_cap", func(t *testing.T) {
+		var notices []assistantwire.SpendingCapNotice
+		lim := spendcap.New(
+			spendcap.WithClock(func() time.Time { return fixedNow }),
+			spendcap.WithPricer(func(string) *proto.ModelPrice {
+				return &proto.ModelPrice{Output: 15.00}
+			}),
+			spendcap.WithNotify(func(_ context.Context, n assistantwire.SpendingCapNotice) {
+				notices = append(notices, n)
+			}),
+			spendcap.WithPolicy(assistantwire.SpendingCapPolicy{
+				Enabled: true,
+				Action:  assistantwire.SpendingCapActionStop,
+				Daily:   assistantwire.SpendingCapWindowConfig{MaxCostUSD: floatPtr(7.50)},
+			}),
+		)
+
+		for i := range 500 {
+			finish, err := lim.BeginModelCall(ctx, "m", "model_api")
+			if err != nil {
+				t.Fatalf("call %d unexpectedly blocked: %v", i+1, err)
+			}
+			finish("m", aiwire.Usage{OutputTokens: 1_000}, true, false)
+		}
+		if len(notices) != 1 {
+			t.Fatalf("notices after 500 calls = %d, want 1", len(notices))
+		}
+		if _, err := lim.BeginModelCall(ctx, "m", "model_api"); err == nil {
+			t.Fatal("501st call should have been rejected")
+		} else if se, ok := spendcap.AsExceeded(err); !ok || se.Metric() != assistantwire.SpendingCapMetricCostUSD {
+			t.Fatalf("501st call err = %v, want ExceededError metric=%s", err, assistantwire.SpendingCapMetricCostUSD)
+		}
+	})
+
+	t.Run("11_calls_of_0.015_reach_0.165_cap", func(t *testing.T) {
+		var notices []assistantwire.SpendingCapNotice
+		lim := spendcap.New(
+			spendcap.WithClock(func() time.Time { return fixedNow }),
+			spendcap.WithPricer(func(string) *proto.ModelPrice {
+				return &proto.ModelPrice{Output: 15.00}
+			}),
+			spendcap.WithNotify(func(_ context.Context, n assistantwire.SpendingCapNotice) {
+				notices = append(notices, n)
+			}),
+			spendcap.WithPolicy(assistantwire.SpendingCapPolicy{
+				Enabled: true,
+				Action:  assistantwire.SpendingCapActionStop,
+				Daily:   assistantwire.SpendingCapWindowConfig{MaxCostUSD: floatPtr(0.165)},
+			}),
+		)
+
+		for i := range 11 {
+			finish, err := lim.BeginModelCall(ctx, "m", "model_api")
+			if err != nil {
+				t.Fatalf("call %d unexpectedly blocked: %v", i+1, err)
+			}
+			finish("m", aiwire.Usage{OutputTokens: 1_000}, true, false)
+		}
+		if len(notices) != 1 {
+			t.Fatalf("notices after 11 calls = %d, want 1", len(notices))
+		}
+		if _, err := lim.BeginModelCall(ctx, "m", "model_api"); err == nil {
+			t.Fatal("12th call should have been rejected")
+		} else if se, ok := spendcap.AsExceeded(err); !ok || se.Metric() != assistantwire.SpendingCapMetricCostUSD {
+			t.Fatalf("12th call err = %v, want ExceededError metric=%s", err, assistantwire.SpendingCapMetricCostUSD)
+		}
+	})
+
+	t.Run("safety_fallback_enforce_10_calls_of_0.01_reach_0.10_cap", func(t *testing.T) {
+		lim := spendcap.New(
+			spendcap.WithClock(func() time.Time { return fixedNow }),
+			spendcap.WithPricer(func(string) *proto.ModelPrice {
+				return &proto.ModelPrice{Input: 1.00}
+			}),
+			spendcap.WithPolicy(assistantwire.SpendingCapPolicy{
+				Enabled: false,
+				Action:  assistantwire.SpendingCapActionStop,
+			}),
+			spendcap.WithSafetyDailyCap(assistantwire.BudgetModeEnforce, 0.10),
+		)
+
+		for i := range 10 {
+			finish, err := lim.BeginModelCall(ctx, "m", "model_api")
+			if err != nil {
+				t.Fatalf("call %d unexpectedly blocked: %v", i+1, err)
+			}
+			finish("m", aiwire.Usage{InputTokens: 10_000}, true, false)
+		}
+		if _, err := lim.BeginModelCall(ctx, "m", "model_api"); err == nil {
+			t.Fatal("11th non-P0 call should have been rejected by safety cap")
+		} else if se, ok := spendcap.AsExceeded(err); !ok || se.Metric() != assistantwire.SpendingCapMetricCostUSD {
+			t.Fatalf("11th non-P0 call err = %v, want ExceededError metric=%s", err, assistantwire.SpendingCapMetricCostUSD)
+		}
+		if bs := lim.BreakerSnapshots(fixedNow); len(bs) != 1 || bs[0].State() != breakerreg.StateOpen {
+			t.Fatalf("BreakerSnapshots = %+v, want single StateOpen", bs)
+		}
+	})
+
+	t.Run("negative_control_sub_cap_does_not_trip_prematurely", func(t *testing.T) {
+		var notices []assistantwire.SpendingCapNotice
+		lim := spendcap.New(
+			spendcap.WithClock(func() time.Time { return fixedNow }),
+			spendcap.WithPricer(func(string) *proto.ModelPrice {
+				return &proto.ModelPrice{Input: 0.01}
+			}),
+			spendcap.WithNotify(func(_ context.Context, n assistantwire.SpendingCapNotice) {
+				notices = append(notices, n)
+			}),
+			spendcap.WithPolicy(assistantwire.SpendingCapPolicy{
+				Enabled: true,
+				Action:  assistantwire.SpendingCapActionStop,
+				Daily:   assistantwire.SpendingCapWindowConfig{MaxCostUSD: floatPtr(0.10)},
+			}),
+		)
+
+		finish, err := lim.BeginModelCall(ctx, "m", "model_api")
+		if err != nil {
+			t.Fatalf("first call unexpectedly blocked: %v", err)
+		}
+		finish("m", aiwire.Usage{InputTokens: 9_999_999}, true, false)
+		if len(notices) != 0 {
+			t.Fatalf("notices = %d, want 0 below cap ($0.09999999 < $0.10)", len(notices))
+		}
+		if snap := lim.Snapshot().Daily; snap.Breached {
+			t.Fatalf("daily unexpectedly breached at cost=%.12f", snap.EstimatedCostUSD)
+		}
+		finish2, err := lim.BeginModelCall(ctx, "m", "model_api")
+		if err != nil {
+			t.Fatalf("second call should be admitted below cap: %v", err)
+		}
+		finish2("m", aiwire.Usage{}, false, false)
+	})
+
+	t.Run("large_1M_cap_does_not_trip_1e-8_below_and_trips_at_exact_cap", func(t *testing.T) {
+		var notices []assistantwire.SpendingCapNotice
+		lim := spendcap.New(
+			spendcap.WithClock(func() time.Time { return fixedNow }),
+			spendcap.WithPricer(func(string) *proto.ModelPrice {
+				return &proto.ModelPrice{Input: 0.01}
+			}),
+			spendcap.WithNotify(func(_ context.Context, n assistantwire.SpendingCapNotice) {
+				notices = append(notices, n)
+			}),
+			spendcap.WithPolicy(assistantwire.SpendingCapPolicy{
+				Enabled: true,
+				Action:  assistantwire.SpendingCapActionStop,
+				Daily:   assistantwire.SpendingCapWindowConfig{MaxCostUSD: floatPtr(1_000_000)},
+			}),
+		)
+
+		// 99_999_999_999_999 tokens at $0.01 / 1M = $999,999.99999999 ($1e-8 below $1,000,000).
+		lim.RecordAgentUsage(ctx, "m1", "m", "test", 99_999_999_999_999, 0, 0, 0, 0)
+		if len(notices) != 0 {
+			t.Fatalf("notices = %d, want 0 below $1,000,000 cap ($999,999.99999999)", len(notices))
+		}
+		if snap := lim.Snapshot().Daily; snap.Breached {
+			t.Fatalf("daily unexpectedly breached at cost=%.12f", snap.EstimatedCostUSD)
+		}
+		finish, err := lim.BeginModelCall(ctx, "m", "model_api")
+		if err != nil {
+			t.Fatalf("call $1e-8 below $1,000,000 cap should be admitted: %v", err)
+		}
+
+		// Adding 1 more token reaches 100_000_000_000_000 tokens ($1,000,000.00 exactly).
+		finish("m", aiwire.Usage{InputTokens: 1}, true, false)
+		if len(notices) != 1 {
+			t.Fatalf("notices after reaching $1,000,000 cap = %d, want 1", len(notices))
+		}
+		if _, err := lim.BeginModelCall(ctx, "m", "model_api"); err == nil {
+			t.Fatal("call after reaching $1,000,000 cap should have been rejected")
+		} else if se, ok := spendcap.AsExceeded(err); !ok || se.Metric() != assistantwire.SpendingCapMetricCostUSD {
+			t.Fatalf("post-cap call err = %v, want ExceededError metric=%s", err, assistantwire.SpendingCapMetricCostUSD)
+		}
+		if bs := lim.BreakerSnapshots(fixedNow); len(bs) != 1 || bs[0].State() != breakerreg.StateOpen {
+			t.Fatalf("BreakerSnapshots = %+v, want single StateOpen", bs)
+		}
+
+		// Direct single-shot 100_000_000_000_000 tokens ($1,000,000.00) also trips cleanly.
+		var directNotices []assistantwire.SpendingCapNotice
+		directLim := spendcap.New(
+			spendcap.WithClock(func() time.Time { return fixedNow }),
+			spendcap.WithPricer(func(string) *proto.ModelPrice {
+				return &proto.ModelPrice{Input: 0.01}
+			}),
+			spendcap.WithNotify(func(_ context.Context, n assistantwire.SpendingCapNotice) {
+				directNotices = append(directNotices, n)
+			}),
+			spendcap.WithPolicy(assistantwire.SpendingCapPolicy{
+				Enabled: true,
+				Action:  assistantwire.SpendingCapActionStop,
+				Daily:   assistantwire.SpendingCapWindowConfig{MaxCostUSD: floatPtr(1_000_000)},
+			}),
+		)
+		directLim.RecordAgentUsage(ctx, "m1", "m", "test", 100_000_000_000_000, 0, 0, 0, 0)
+		if len(directNotices) != 1 {
+			t.Fatalf("direct notices = %d, want 1", len(directNotices))
+		}
+		if _, err := directLim.BeginModelCall(ctx, "m", "model_api"); err == nil {
+			t.Fatal("direct call after $1,000,000 cap should have been rejected")
+		} else if se, ok := spendcap.AsExceeded(err); !ok || se.Metric() != assistantwire.SpendingCapMetricCostUSD {
+			t.Fatalf("direct post-cap call err = %v, want ExceededError metric=%s", err, assistantwire.SpendingCapMetricCostUSD)
+		}
+	})
 }

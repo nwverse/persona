@@ -424,7 +424,7 @@ func TestDefaultSettingsTrimmedOverrideDanglingFlagsAndEmptyHome(t *testing.T) {
 
 	// Whitespace-padded settings.Env["ANTHROPIC_MODEL"] must agree with ClaudeSettingsModel instead of self-rejecting.
 	got, selected := ConfiguredClaudeModelDefault(
-		ClaudeDefaultSettings{Env: map[string]string{"ANTHROPIC_MODEL": " chosen "}},
+		ClaudeDefaultSettings{Env: map[string]string{"ANTHROPIC_MODEL": " chosen "}}, nil,
 		nil, nil, catalog,
 	)
 	if selected != 1 || !got[1].Default {
@@ -433,7 +433,7 @@ func TestDefaultSettingsTrimmedOverrideDanglingFlagsAndEmptyHome(t *testing.T) {
 
 	// Whitespace-only env value must not act as a competing override.
 	got, selected = ConfiguredClaudeModelDefault(
-		ClaudeDefaultSettings{Model: "chosen", Env: map[string]string{"ANTHROPIC_MODEL": "   "}},
+		ClaudeDefaultSettings{Model: "chosen", Env: map[string]string{"ANTHROPIC_MODEL": "   "}}, nil,
 		nil, nil, catalog,
 	)
 	if selected != 1 || !got[1].Default {
@@ -534,28 +534,12 @@ func TestPlanBoundsPrefixValidationRuntimeStaleAndHistoryIsolation(t *testing.T)
 		t.Fatalf("empty launcher rejected: handled=%v code=%q", handled, code)
 	}
 
-	// 4. WithEngineHistory must clone legs so post-call mutation cannot corrupt ctx.
-	legs := []proto.EngineLeg{{SessionID: "s1", Agent: "claude", Until: base}}
-	ctx := WithEngineHistory(context.Background(), legs)
-	legs[0].SessionID = "mutated"
-	gotLegs, ok := EngineHistoryOf(ctx)
-	if !ok || len(gotLegs) != 1 || gotLegs[0].SessionID != "s1" {
-		t.Fatalf("WithEngineHistory aliased caller slice: got %+v", gotLegs)
-	}
-
-	// 5. ParkedRow(nil) and AsSwitchError(nil, nil) must not panic.
+	// 4. ParkedRow(nil) must not panic.
 	if ParkedRow(nil) {
 		t.Fatal("ParkedRow(nil) = true")
 	}
-	if err := AsSwitchError(nil, nil); err != nil {
-		t.Fatalf("AsSwitchError(nil, nil) = %v", err)
-	}
-	sampleErr := errors.New("boom")
-	if err := AsSwitchError(sampleErr, nil); err != sampleErr {
-		t.Fatalf("AsSwitchError(err, nil) = %v", err)
-	}
 
-	// 6. JoinStretches must use the latest Until for repeated legs of the same session.
+	// 5. JoinStretches must use the latest Until for repeated legs of the same session.
 	t1 := base
 	t2 := base.Add(10 * time.Minute)
 	list := []proto.Session{

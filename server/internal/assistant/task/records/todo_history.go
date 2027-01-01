@@ -40,7 +40,8 @@ type TodoHistory[T any] struct {
 	written  map[string]bool // notes published independently of the ledger
 	handoffs map[string]*T   // minimal retained handoff records for cold parents, keyed by parent id
 	historyCache[todoDetail[T]]
-	states historyCache[todoState] // every to-do's, open ones too (States)
+	states    historyCache[todoState] // every to-do's, open ones too (States)
+	statesSeq todoStateSeqTracker     // monotonic todo_list_seq validation for steady-state States fast-path
 }
 
 type todoDetail[T any] struct {
@@ -253,6 +254,48 @@ func SelectLocked[T, R any](rows map[string]*T, ids map[string]bool, keep func(*
 		}
 	} else {
 		for _, t := range rows {
+			add(t)
+		}
+	}
+	return out
+}
+
+// SelectMergedLocked projects hot and extra rows without mutating either map, with hot taking
+// precedence over extra when an ID appears in both.
+func SelectMergedLocked[T, R any](hot, extra map[string]*T, ids map[string]bool, keep func(*T) bool, project func(*T) (R, bool)) []R {
+	if len(extra) == 0 {
+		return SelectLocked(hot, ids, keep, project)
+	}
+	n := len(hot) + len(extra)
+	if ids != nil {
+		n = min(n, len(ids))
+	}
+	if keep != nil {
+		n = 0
+	}
+	out := make([]R, 0, n)
+	add := func(t *T) {
+		if t != nil && (keep == nil || keep(t)) {
+			if v, ok := project(t); ok {
+				out = append(out, v)
+			}
+		}
+	}
+	if ids != nil {
+		for id := range ids {
+			if t := hot[id]; t != nil {
+				add(t)
+			} else {
+				add(extra[id])
+			}
+		}
+		return out
+	}
+	for _, t := range hot {
+		add(t)
+	}
+	for id, t := range extra {
+		if hot[id] == nil {
 			add(t)
 		}
 	}

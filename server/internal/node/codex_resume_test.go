@@ -5,6 +5,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,9 +30,8 @@ func TestCodexHistoryIsReadOnlyWhenStopped(t *testing.T) {
 		t.Fatalf("history row = %+v (%+v)", s, s.Capabilities)
 	}
 
-	n.codices.mu.Lock()
-	n.codices.liveRollouts = map[string]string{startThread: codexHolderCLI}
-	n.codices.mu.Unlock()
+	fixtureHolder(n, startThread, codexHolderCLI)
+
 	if s := byID(listSessions(t, n))[startThread]; s.Capabilities.Send || s.ReadOnlyReason == stoppedReason {
 		t.Errorf("held open by a Codex CLI: %+v", s)
 	}
@@ -38,9 +39,8 @@ func TestCodexHistoryIsReadOnlyWhenStopped(t *testing.T) {
 	if code, _ := refusalOf(t, err); code != "codex_read_only" {
 		t.Errorf("held open: %v", err)
 	}
-	n.codices.mu.Lock()
-	n.codices.liveRollouts = nil
-	n.codices.mu.Unlock()
+
+	fixtureHolder(n, "", "")
 
 	f.reset()
 	_, err = request(t, n, "session.send", map[string]any{"session_id": startThread, "text": "go on", "launcher": "claude"})
@@ -70,7 +70,7 @@ func TestCodexHistoryResumesOnAStart(t *testing.T) {
 	if file := got(); strings.Join(file.Argv, " ") != "codex -m gpt-6 resume "+startThread || file.Prompt != "" {
 		t.Errorf("ran %q with %q", file.Argv, file.Prompt)
 	}
-	if st, _ := n.state.get(startThread); st.Launcher != "cx" || st.Cwd != cwd {
+	if st, _ := recordtest.Get(n.state, startThread); st.Launcher != "cx" || st.Cwd != cwd {
 		t.Errorf("state = %+v", st)
 	}
 }
@@ -90,18 +90,18 @@ func TestCodexDesktopThreadIsNotResumedInATerminal(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "rollout-2026-11-02T10-00-00-"+startThread+".jsonl"), append(append(meta, '\n'), append([]byte(done), '\n')...), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.codices = newCodexRegistry()
+	resetCodexPool(n)
 	appRunning := true
-	n.codices.scan = func() []codexProcess {
+	setProcesses(n, func() []codexdiscovery.Process {
 		if appRunning {
-			return []codexProcess{{pid: 4242, home: filepath.Join(home, ".codex"), endpoint: "stdio://", desktop: true}}
+			return []codexdiscovery.Process{{PID: 4242, Home: filepath.Join(home, ".codex"), Endpoint: "stdio://", Desktop: true}}
 		}
 		return nil
-	}
-	n.codices.checked = func() ([]codexProcess, bool) { return n.codices.scan(), true }
-	fixtureCodexIndex(n.codices)
-	n.configureCodex(proto.CodexConfig{})
-	n.discoverCodex()
+	})
+
+	fixtureCodexIndex(n)
+	n.codexPool.Configure(proto.CodexConfig{})
+	n.codexPool.Discover()
 
 	if s := byID(listSessions(t, n))[startThread]; s.Capabilities == nil || s.Capabilities.Send || s.Capabilities.Terminal ||
 		s.Capabilities.Takeover == nil || s.Capabilities.Takeover.CanResume || s.Capabilities.Takeover.Reason != "app_running" {
@@ -113,7 +113,7 @@ func TestCodexDesktopThreadIsNotResumedInATerminal(t *testing.T) {
 	}
 
 	appRunning = false
-	n.discoverCodex()
+	n.codexPool.Discover()
 	if s := byID(listSessions(t, n))[startThread]; s.Capabilities == nil || s.Capabilities.Send || !s.Capabilities.Terminal ||
 		s.Capabilities.Takeover == nil || !s.Capabilities.Takeover.CanResume || !s.Capabilities.Takeover.AppOwned {
 		t.Fatalf("idle unowned Codex App thread should be resumable: %+v (%+v)", s, s.Capabilities)
@@ -140,7 +140,7 @@ func TestCodexSharedOriginDoesNotResumeInATerminal(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := writeCodexTestRollout(t, home, remoteOther, cwd, "persona", "vscode", time.Now())
-	id := n.registerCodex(home, remoteOther, path)
+	id := n.codexPool.Register(home, remoteOther, path)
 	_, err := request(t, n, "session.start", map[string]any{"resume_session_id": id})
 	if code, _ := refusalOf(t, err); code != "codex_read_only" {
 		t.Fatalf("resume of a sidebar-confirmed App thread = %v", err)
@@ -153,9 +153,9 @@ func TestCodexResumeChecksHoldersAgain(t *testing.T) {
 	n, f, _ := codexHistoryNode(t)
 	listSessions(t, n)
 	path := n.codexPath(startThread)
-	n.codices.mu.Lock()
-	n.codices.checked = func() ([]codexProcess, bool) { return []codexProcess{{pid: os.Getpid()}}, true }
-	n.codices.mu.Unlock()
+
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return []codexdiscovery.Process{{PID: os.Getpid()}}, true })
+
 	f.reset()
 	// This test process holds the rollout open: it is "a Codex" that has it open now.
 	h, err := os.Open(path)
@@ -188,7 +188,7 @@ func TestCodexUnconfirmedResumeIsNotStartedAgain(t *testing.T) {
 	if _, err := request(t, n, "session.start", map[string]any{"resume_session_id": startThread}); err == nil {
 		t.Fatal("a Codex that never showed was confirmed")
 	}
-	if st, _ := n.state.get(startThread); st.Launcher != "codex" || st.Cwd != cwd || st.Pane != "w1:p2" {
+	if st, _ := recordtest.Get(n.state, startThread); st.Launcher != "codex" || st.Cwd != cwd || st.Pane != "w1:p2" {
 		t.Errorf("state after an unconfirmed resume = %+v", st)
 	}
 	_, err := request(t, n, "session.start", map[string]any{"resume_session_id": startThread})
@@ -217,9 +217,9 @@ func TestCodexResumeLauncherStaysInTheHome(t *testing.T) {
 func TestCodexResumeRefusedWhenProcessesCannotBeListed(t *testing.T) {
 	n, f, _ := codexHistoryNode(t)
 	listSessions(t, n)
-	n.codices.mu.Lock()
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, false }
-	n.codices.mu.Unlock()
+
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, false })
+
 	f.reset()
 	_, err := request(t, n, "session.start", map[string]any{"resume_session_id": startThread})
 	if code, _ := refusalOf(t, err); code != codexResumeRefused {
@@ -264,7 +264,7 @@ func TestCodexResumeUsesRequestedHost(t *testing.T) {
 						n.hosts = host.NewRegistry(n.hosts.Get(host.Herdr), &launchHost{setHost: newSetHost(host.Orca)})
 					}
 					n.eng.name, n.eng.set = proto.LegacyEngine(choice), &choice
-					n.state.put(startThread, sessionState{Pane: tc.pane})
+					recordtest.Put(n.state, startThread, recordtest.Row{Pane: tc.pane})
 					f.reset()
 					got := resumeFile(f, cwd)
 					var err error
@@ -306,7 +306,7 @@ func TestCodexResumeUsesRequestedHost(t *testing.T) {
 					if file := got(); strings.Join(file.Argv, " ") != "codex -m gpt-6 resume "+startThread || file.Prompt != "" {
 						t.Fatalf("ran %q with %q", file.Argv, file.Prompt)
 					}
-					if st, _ := n.state.get(startThread); st.Pane != "w1:p2" || st.Launcher != "cx" || st.Cwd != cwd {
+					if st, _ := recordtest.Get(n.state, startThread); st.Pane != "w1:p2" || st.Launcher != "cx" || st.Cwd != cwd {
 						t.Fatalf("state = %+v", st)
 					}
 				})

@@ -31,6 +31,7 @@ type hubMachine struct {
 
 // hubSession is what the dispatcher reads of a session in the hub's list.
 type hubSession struct {
+	MachineID           string `json:"machine_id"`
 	SessionID           string `json:"session_id"`
 	Model               string `json:"model,omitempty"`
 	Launcher            string `json:"launcher,omitempty"`
@@ -41,6 +42,7 @@ type hubSession struct {
 	StartError          string `json:"start_error"`
 	TurnError           string `json:"turn_error"`
 	TurnErrorKind       string `json:"turn_error_kind"`
+	TurnErrorResetsAt   string `json:"turn_error_resets_at"`
 	PendingInteractions int    `json:"pending_interactions"`
 	BackgroundWorking   bool   `json:"background_working"`
 	UpdatedAt           string `json:"updated_at"`
@@ -86,7 +88,7 @@ type hubTurn struct {
 type hubAPI interface {
 	Machines(ctx context.Context) ([]hubMachine, error)
 	CreateSession(ctx context.Context, req sessionRequest) (string, error)
-	// Session returns nil when the hub no longer lists the session.
+	// A nil Session means the list had no matching row. It says nothing about whether the agent stopped.
 	Session(ctx context.Context, machineID, sessionID string) (*hubSession, error)
 	LastTurn(ctx context.Context, machineID, sessionID string, readReply bool) (hubTurn, error)
 	SendMessage(ctx context.Context, machineID, sessionID, text string) error
@@ -235,6 +237,9 @@ func (c *hubClient) CreateSession(ctx context.Context, req sessionRequest) (stri
 }
 
 func (c *hubClient) Session(ctx context.Context, machineID, sessionID string) (*hubSession, error) {
+	if machineID == "" || sessionID == "" {
+		return nil, nil
+	}
 	var out struct {
 		Sessions []hubSession `json:"sessions"`
 	}
@@ -242,8 +247,9 @@ func (c *hubClient) Session(ctx context.Context, machineID, sessionID string) (*
 	if err := c.do(ctx, http.MethodGet, "/api/v1/sessions?"+q.Encode(), nil, &out); err != nil {
 		return nil, err
 	}
+	// Older hubs may ignore the query and return an ordinary page. Session IDs are local to a computer.
 	for i := range out.Sessions {
-		if out.Sessions[i].SessionID == sessionID {
+		if out.Sessions[i].MachineID == machineID && out.Sessions[i].SessionID == sessionID {
 			return &out.Sessions[i], nil
 		}
 	}

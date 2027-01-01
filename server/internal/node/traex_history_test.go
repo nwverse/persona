@@ -3,6 +3,9 @@ package node
 import (
 	"context"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,8 +15,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -57,7 +60,7 @@ func TestTraexOfflineSessionKeepsThreadModelAndEffort(t *testing.T) {
 		ALTER TABLE threads ADD COLUMN reasoning_effort TEXT;
 		UPDATE threads SET model = 'example-fast', reasoning_effort = 'xhigh';`)
 	invalidateCodexPaginated(n.traexHome())
-	n.state.put(threadMain, sessionState{Launcher: traexAgent, Cwd: identity.AssistantDir(n.home)})
+	recordtest.Put(n.state, threadMain, recordtest.Row{Launcher: traexAgent, Cwd: identity.AssistantDir(n.home)})
 	rows := n.traexSessionsIn(nil, nil)
 	if len(rows) != 1 {
 		t.Fatalf("got %d offline sessions, want one", len(rows))
@@ -79,7 +82,7 @@ func TestTraexPaginatedHistoryListsAndReadsWithoutRollouts(t *testing.T) {
 		rows[0].Title != "Inspect the export" || rows[0].Status != proto.StatusOffline {
 		t.Fatalf("paginated conversation = %+v", rows)
 	}
-	if fileExists(n.codexAppHistoryFile(codexSource{home: n.traexHome(), thread: threadMain})) {
+	if fileExists(n.codexAppHistoryFile(codexdaemon.NewSource(n.traexHome(), threadMain, ""))) {
 		t.Fatal("listing a cold conversation synchronously projected its history")
 	}
 	if got := n.traexSessionsIn(map[string]bool{threadMain: true}, nil); len(got) != 0 {
@@ -166,9 +169,9 @@ func TestTraexNonPaginatedRunningTurnCompletesInPlace(t *testing.T) {
 	turn := historyTurn{thread: threadMain, id: "turn-1", ordinal: 7, status: "inProgress",
 		items: [][2]string{userItem("u1", "Inspect the export")}}
 	writeCodexHistory(t, home, []historyTurn{turn})
-	db := codexHistoryDBPath(home)
+	db := codexhistory.HistoryDBPath(home, codexNumberedDBGlob)
 	path := filepath.Join(t.TempDir(), "history.jsonl")
-	row := codexAppThread{ID: threadMain, includeRunning: true, Paginated: false}
+	row := appdb.Thread{ID: threadMain, IncludeRunning: true, Paginated: false}
 	f := transcript.NewFile(path)
 	project := func(status string) string {
 		t.Helper()

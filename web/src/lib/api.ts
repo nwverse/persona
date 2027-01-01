@@ -1,3 +1,5 @@
+import { botNews } from "./bot-shut";
+import { errorObjectHasTerminalStop } from "./api-errors";
 import { type SignOutDiagnostics, type SignOutReason, storedCredentials, storeCredentials, compatibleEnvelope } from "./compatibility";
 // REST client for the hub. The page is served by the hub itself (same origin), so every path is relative.
 
@@ -756,6 +758,7 @@ function throwHttpError(
   }
   const msg = typeof data.error === "string" && data.error ? data.error : `HTTP ${res.status}`;
   noteCompat409(res.status, data);
+  if (data.code === "bot_blocked" && authMatches(owner, token, false, isAuthContextCurrent)) botNews({ refused: path });
   throw new ApiError(res.status, msg, data, isJson, hubRequestId(res), path, retryAfterOf(res.headers), readFailed);
 }
 
@@ -915,9 +918,10 @@ export function isAbort(e: unknown): e is DOMException {
 /** Whether the request may not have reached a running hub: fetch failed, or something in front of it answered 502/503/504. */
 export function isTransient(e: unknown): boolean {
   if (isNetworkFailure(e)) return true; // fetch: the connection failed (an abort is a DOMException); a page bug is no gap
-  // the hub's own errors carry a code or say what was delivered (a machine offline, a node timing out): those are
-  // answers, not gaps
-  return e instanceof ApiError && [502, 503, 504].includes(e.status) && (!e.isJson || (!e.code && e.body.delivered === undefined));
+  if (!(e instanceof ApiError) || ![502, 503, 504].includes(e.status)) return false;
+  if (!e.isJson) return true;
+  if (e.code || e.body.delivered !== undefined || e.body.retryable === false) return false;
+  return !errorObjectHasTerminalStop(e.body);
 }
 
 const RESTART_GAP_CODES = new Set([

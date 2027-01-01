@@ -159,7 +159,7 @@ func (h *Hub) quiesceGate(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if h.drQuarantined() {
+		if h.admin.dr.Quarantined() {
 			writeErrCode(w, http.StatusServiceUnavailable, h.admin.dr.ErrorCode(), errors.New("hub is in disaster-recovery quarantine safe mode"))
 			return
 		}
@@ -209,7 +209,7 @@ func (h *Hub) resumeDevelopmentWriters() {
 	h.resumeExtReportSave()
 	h.wakeHelloWriters()
 	h.wakePhoneWrites()
-	h.scheduleDeviceSessionFinishes()
+	h.deviceFinishes.Schedule(h.deviceSessionWriter())
 	h.lockTests.wake()
 	h.resumeMachineEntries()
 	h.resumePushWriters()

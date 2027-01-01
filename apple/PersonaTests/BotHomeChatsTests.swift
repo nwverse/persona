@@ -92,6 +92,49 @@ struct BotHomeChatsTests {
         #expect(sideRoundTrip.bot == side.bot)
     }
 
+    /// `untitled` (#50238): nobody named the chat, so the word Orca shows for one is in no list, and stays what the wire says.
+    @Test func aChatNobodyNamedIsNotListedUnderOrcasWordForIt() throws {
+        func chat(_ title: String, _ untitled: String, status: String = "idle") throws -> Session {
+            try decodeSession(#"{"machine_id":"studio","session_id":"s","title":"\#(title)","cwd":"/code/bot","status":"\#(status)","state":"idle","bot":{"id":"bot-1","name":"Research bot"\#(untitled)}}"#)
+        }
+        let new = try chat("Grok Chat", #","untitled":true"#), earlier = try chat("Home", #","untitled":true"#, status: "offline")
+        #expect(new.displayTitle == "新聊天" && earlier.displayTitle == "之前的聊天")
+        #expect(new.title == "Grok Chat" && new.fullSearchTitle(preferTab: false) == "新聊天")
+        #expect(new != (try chat("Grok Chat", "")), "named since: the row is drawn again")
+        #expect(try JSONDecoder().decode(Session.self, from: JSONEncoder().encode(new)).bot?.untitled == true)
+        for title in ["Home", "Grok Chat"] { #expect(try chat(title, "").displayTitle == title && chat(title, #","untitled":3"#).displayTitle == title) }
+    }
+
+    /// A bot's card goes by the bot in the Overview, and once answered by no word of Orca's in the Inbox History (#50237).
+    @Test func aBotsCardElsewhereShowsTheBotAndNoPlaceholder() throws {
+        func card(_ untitled: String) -> String {
+            #"{"id":"c","machine_id":"studio","session_id":"s","session_title":"Home","kind":"question","questions":[{"question":"Roll back?","options":[{"label":"Yes"}],"multi_select":false}],"bot":{"id":"bot-1","name":"Research bot"\#(untitled)}}"#
+        }
+        let unnamed = card(#","untitled":true"#), named = card("")
+        let waiting = try JSON.decoder.decode(Interaction.self, from: Data(unnamed.utf8))
+        #expect(OverviewNeedsYouBuilder.build(interactions: [waiting], todos: []).map(\.title) == ["Research bot"])
+        func recorded(_ card: String) throws -> String? {
+            let record = try JSON.decoder.decode(InteractionRecord.self, from: Data((#"{"status":"resolved","interaction":"# + card + "}").utf8))
+            return InboxHistoryAnswered.answers([record], pending: []).first?.sessionTitle
+        }
+        #expect(try recorded(unnamed) == nil)
+        #expect(try recorded(named) == "Home", "its owner's name for it")
+    }
+
+    /// What a launch shows before the server answers names no bot's chat by its card: the server may have taken the title back
+    /// since (#50596). Its session's row and every other card come back as they were.
+    @Test func aSavedCardOfABotKeepsNoTitle() throws {
+        func card(_ bot: String) throws -> Interaction {
+            try JSON.decoder.decode(Interaction.self, from: Data((#"{"id":"c","machine_id":"studio","session_id":"s","session_title":"Paint","kind":"question","questions":[],"created_at":"2026-12-30T01:00:01.000000001Z""# + bot + "}").utf8))
+        }
+        let row = try session("s", state: "needs_you", bot: botJSON(home: false))
+        let asked = try card(#","bot":{"id":"bot-1","name":"Research bot"}"#), plain = try card("")
+        let saved = SnapshotStore.DevSnapshot(machines: [], sessions: [row], interactions: [asked, plain])
+        let back = try JSON.decoder.decode(SnapshotStore.DevSnapshot.self, from: JSON.encoder.encode(saved))
+        #expect(back.interactions.map(\.sessionTitle) == [nil, "Paint"] && back.interactions[0].bot == asked.bot)
+        #expect(back.interactions[0].createdAtWire == asked.createdAtWire && back.sessions.map(\.title) == [row.title])
+    }
+
     @Test func absentAndMalformedBotValuesReadAsNoneWithoutDroppingSession() throws {
         let plain = try decodeSession(
             #"{"machine_id":"studio","session_id":"s-plain","title":"Plain","cwd":"/code/app","status":"idle","state":"idle"}"#

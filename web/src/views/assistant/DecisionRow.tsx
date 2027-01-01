@@ -18,6 +18,7 @@ import { EvidenceLinks } from "./EvidenceLink";
 import { DecisionReply, decisionReplyTarget } from "./DecisionReply";
 import { acceptBrief, type AskAnswer } from "../../lib/accept-brief";
 import { blockedChoice, recordedRefusal } from "../../lib/answer-taken";
+import { dropDecisionReplyDraft, hasDecisionReplyDraft } from "../../lib/card-drafts";
 import { parseDecisionBody, type DecisionBody } from "../../lib/decision-body";
 import { clock, when } from "../../lib/format";
 import { navigate } from "../../lib/router";
@@ -284,6 +285,7 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
     const request = todo.manager ? acceptBrief(todo.id, ask.asked_at, body, todo.manager) : acceptBrief(todo.id, ask.asked_at, body);
     request.then(
       (res) => {
+        dropDecisionReplyDraft(todo.id, ask.asked_at, todo.manager);
         setAnswering({ state: "done", text: res === "handled" ? t("assistant-brief.handled") : res === "recorded" ? t("assistant-brief.recorded_not_delivered") : res === "pending" ? t("assistant-brief.recorded_pending_delivery") : done });
         onAnswered?.();
         if (res === "handled") void refreshTodos(); // acceptBrief reads them again only when the hub took it
@@ -375,8 +377,14 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
   const [expanded, setExpanded] = useState(false);
   // the review detail's own fold: reset with the round, like the rest of the card
   const [evidenceOpen, setEvidenceOpen] = useState(false);
-  // the custom answer opens on request (#23364) and stays open for the round, so nothing typed is ever put away
-  const [writing, setWriting] = useState(false);
+  // the custom answer opens on request (#23364) and stays open for the round, so nothing typed is ever put away;
+  // a persisted draft for this round reopens the editor automatically after switching chats, folding the tray, or reloading
+  const [writing, setWritingState] = useState(() => hasDecisionReplyDraft(todo.id, ask.asked_at, todo.manager));
+  const [autoFocusReply, setAutoFocusReply] = useState(false);
+  const setWriting = (open: boolean) => {
+    setAutoFocusReply(open);
+    setWritingState(open);
+  };
   // Opening the editor cancels an outstanding confirmation even on touch,
   // where tapping an option need not focus the button or dispatch blur.
   useLayoutEffect(() => {
@@ -387,10 +395,11 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
   useLayoutEffect(() => {
     setExpanded(false);
     setEvidenceOpen(false);
-    setWriting(false);
+    setWritingState(hasDecisionReplyDraft(todo.id, ask.asked_at, todo.manager));
+    setAutoFocusReply(false);
     setArmed(null);
     setFocusKeys(null);
-  }, [todo.id, ask.asked_at]);
+  }, [todo.id, ask.asked_at, todo.manager]);
   const activeKeys = focusKeys?.length === fit ? focusKeys : null;
   const focusedChoice = activeKeys?.indexOf("↵") ?? null;
   const defaultChoice = keys && !writing && !disabled && armed === null && recommended
@@ -425,12 +434,17 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
   // what makes it the owner's call, in the decision queue's words (todos.decision_queue_*)
   const mark = ask.why_owner === "irreversible" ? t("assistant-decisionrow.irreversible") : ask.why_owner === "visible_to_others" ? t("assistant-decisionrow.visible_to_others") : "";
 
+  const inlineCollapse = Boolean(hideTitle && collapse);
+  const questionEl = (
+    <div ref={questionClamp.ref} data-decision-question className={cx(`text-card-title leading-snug font-semibold select-text whitespace-pre-wrap [overflow-wrap:anywhere] [[data-assistant-tray=needs]_&]:text-[13.5px] [[data-assistant-tray=needs]_&]:font-medium${expanded || direct && !longQuestion ? "" : direct ? " line-clamp-[30]" : " line-clamp-2"}`, inlineCollapse && "min-w-0 flex-1")}>
+      <DecisionContent text={questionText} mid={mediaMachine} format="inline" />
+    </div>
+  );
+
   return (
     <div data-needs-row={rowKey} data-decision-row={ask.why_owner || ""} className={cx("@container/decision flex min-w-0 flex-col gap-1.5 px-3 py-2.5 [[data-assistant-tray=needs]_&]:bg-transparent [[data-assistant-tray=needs]_&]:shadow-none", dock ? "rounded-card bg-surface shadow-card" : "rounded-control bg-field")}>
       {!hideTitle && <CardHead word={t("assistant-tasks.review_needs_user")} name={todo.title} onName={open} nameTitle={t("assistant-brief.open_row", { title: todo.title })} right={collapse} wrapName={!collapse} />}
-      <div ref={questionClamp.ref} data-decision-question className={`text-card-title leading-snug font-semibold select-text whitespace-pre-wrap [overflow-wrap:anywhere] [[data-assistant-tray=needs]_&]:text-[13.5px] [[data-assistant-tray=needs]_&]:font-medium${expanded || direct && !longQuestion ? "" : direct ? " line-clamp-[30]" : " line-clamp-2"}`}>
-        <DecisionContent text={questionText} mid={mediaMachine} format="inline" />
-      </div>
+      {inlineCollapse ? <div className="flex min-w-0 items-start gap-2">{questionEl}{collapse}</div> : questionEl}
       {/* the owner's way in and the risk, directly under the decision itself: seen in the first second */}
       {(ask.link || ask.links?.length || mark || canExpand) && (
         <div data-decision-links className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
@@ -655,8 +669,9 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
           )}
           {replyTarget && !kept && (writing || replyDone || replyBusy || replyUncertain) && (
             <DecisionReply
-              autoFocus={writing}
+              autoFocus={autoFocusReply}
               onClose={() => {
+                setAutoFocusReply(false);
                 setWriting(false);
                 if (keys && document.activeElement === document.body) {
                   choiceList.current?.closest<HTMLElement>("[data-choice-start]")?.focus({ preventScroll: true });

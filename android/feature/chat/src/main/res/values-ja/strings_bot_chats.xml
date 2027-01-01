@@ -1,0 +1,32 @@
+<resources>
+    <string name="chat_bot_chats">ボットのチャット</string>
+    <string name="chat_bot_chats_title">%1$sのチャット</string>
+    <string name="chat_bot_chats_automatic">自動実行</string>
+    <string name="chat_bot_chats_closed">終了済み</string>
+    <string name="chat_bot_chats_empty">チャットはまだありません</string>
+    <string name="chat_bot_chats_offline">オフラインです。接続が戻ると、このボットのチャットが表示されます。</string>
+    <string name="chat_bot_chats_new_elsewhere">このボットとの新しいチャットはOrcaで始めてください。</string>
+    <string name="chat_bot_chat_not_listed">準備中…</string>
+    <string name="chat_bot_chat_elsewhere">Orcaで開いてください</string>
+    <string name="chat_bot_chat_opening">開いています…</string>
+    <string name="chat_bot_chat_new">新しいチャット</string>
+    <string name="chat_bot_chat_new_retry">新しいチャットを再試行</string>
+    <string name="chat_bot_chat_unconfirmed">新しいチャットはまだ確認できていません。再試行しても同じチャットの続きになり、2つ目は作られません。</string>
+    <string name="chat_bot_chat_unresolved">新しいチャットが作られたか確認できません。もう1つ始める前に、一覧で確かめてください。</string>
+    <string name="chat_bot_chat_another">もう1つ始める</string>
+    <string name="chat_bot_replaced">%1$sは新しいメインチャットを始めました。下書きとここで送るメッセージは、このチャットに残ります。</string>
+    <string name="chat_bot_answered_there">このチャットは終了しているため、回答は%1$sのメインチャットに届きます。下書きとここで送るメッセージは、このチャットに残ります。</string>
+    <string name="chat_bot_replaced_open">新しいメインチャットを開く</string>
+    <string name="chat_bot_chat_starting">作成中…</string>
+    <string name="chat_bot_in_orca">このボットは Orca で操作してください</string>
+    <string name="chat_bot_in_orca_why">このボットのフォルダーをコンピューター側でブロックしているため、チャットはここに表示されず、メッセージの送信や回答もできません。</string>
+    <string name="chat_bot_in_orca_why_kept">このボットのフォルダーをコンピューター側でブロックしているため、チャットはここに表示されず、メッセージの送信や回答もできません。このスマートフォンで書いた内容は残っています。</string>
+    <string name="chat_bot_in_orca_default">このボット</string>
+    <string name="chat_bot_in_orca_draft">下書き</string>
+    <string name="chat_bot_in_orca_unsent">未送信</string>
+    <string name="chat_bot_in_orca_uncertain">届いたかどうか確認できません</string>
+    <string name="chat_delivery_bot_in_orca">未送信：このボットは Orca で操作してください</string>
+    <plurals name="chat_bot_in_orca_files">
+        <item quantity="other">下書きにファイルが %1$d 件あります</item>
+    </plurals>
+</resources>

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -62,10 +63,8 @@ func TestBriefItemIsWrittenWithoutLark(t *testing.T) {
 func TestBriefRowsNameTheChatTheyCameFrom(t *testing.T) {
 	e := newBriefRunEnvWith(t, true, func(e *briefRunEnv) {
 		e.later("1", "todo_a", "新接口用 snake_case 还是 camelCase？", time.Hour)
-		e.s.fleet.mu.Lock()
 		pendCard(e.s, cardbooktest.Card{Ix: proto.Interaction{ID: "ix_bare", Kind: proto.IxQuestion,
 			Questions: []proto.Question{{Question: "不在哪个会话里的问题"}}, CreatedAt: time.Now().Add(-time.Minute)}})
-		e.s.fleet.mu.Unlock()
 	})
 	items := e.briefItems()
 	var b briefBody
@@ -196,7 +195,7 @@ func TestBriefFeedReadsCurrentAcceptanceRounds(t *testing.T) {
 		"reopened":  {ID: "reopened", ReopenedAt: &closed},
 		"accepted":  {ID: "accepted"},
 		"automatic": {ID: "automatic", DoneAt: &closed, DoneBy: db.DoneByAuto},
-		"retry":     {ID: "retry", Supervision: &Supervision{State: reviewUserCheck, Reviews: []TaskReview{{At: old, Verdict: reviewAccepted, UserCheck: true}}}},
+		"retry":     {ID: "retry", Supervision: &Supervision{State: todobook.ReviewUserCheck, Reviews: []TaskReview{{At: old, Verdict: todobook.ReviewAccepted, UserCheck: true}}}},
 	}
 	// An old closed task, including one that still has a verification ask, can fall
 	// outside the actual list the web reads when the page opens.

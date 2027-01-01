@@ -67,8 +67,7 @@ Stay within the issue. List other worthwhile work at the end of the PR and leave
 ### Language
 
 - Use natural English throughout, including comments, docs (`scripts/ci/docs_english_ratchet.py`), commits, PR titles and bodies,
-  issues and discussions. Keep `README.md` and `README.zh-CN.md` equivalent in the same PR. Generate both sets of images with
-  `scripts/assets/make_readme_assets.py`.
+  issues and discussions. Keep `README.md` and `README.zh-CN.md` equivalent in the same PR, without committing images under `docs/`.
 - All user-facing strings ship together in `en`, `zh-Hans` and `ja` through [localization resources](docs/protocol/i18n.md).
   Use `apple/Shared/Localization/Localizable.xcstrings`, `web/src/i18n/locales/`, Android `res/values*/strings.xml`
   and `server/internal/i18n/locales/`. On Apple use `String(localized:)` / `Text`, run
@@ -121,10 +120,10 @@ Declare `//persona:layer` in each new server package. Use `python3 scripts/gen/n
   The [PICO Space Pro APK](android/spacepro/CLAUDE.md) stands alone outside phone `feature` and `module` directories. Its temporary
   `android` root at `android/spacepro/` keeps all 22 exclusions governed, including 11 registered window hosts, conversation/composer,
   top-level Settings, host control builders and 5 protected names.
-- Meet the quality bar of a top App Store app. Inspect light and dark simulator screenshots of every changed screen (watch included)
-  via DEBUG launch args and `xcrun simctl io <udid> screenshot` (`docs/operations/testing.md`). Show review captures in the PR body or
-  comments, never committed to `main` or separate branches (`artifacts/*`, `pr-assets/*`, `docs/operations/collaboration.md`,
-  "Screenshots in PRs"); only `docs/assets/` and app resources belong in git (`scripts/test/test_no_committed_screenshots.py`).
+- Meet the quality bar of a top App Store app. Check changed screens on every affected client, OS and form factor (including watch).
+  Headless Linux cannot replace real OS/device checks. Inspect scrubbed light/dark screenshots for each target and attach them
+  to the PR body or comments, never in git. Missing coverage or screenshots must block merge (P1).
+  See [UI evidence](docs/review/ux-invariants.md#ui-acceptance-by-platform-p1) and `docs/operations/testing.md` for Apple captures.
 
 ## Build and verify
 

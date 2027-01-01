@@ -5,6 +5,9 @@ package node
 import (
 	"bytes"
 	"context"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"log"
 	"net"
 	"path/filepath"
@@ -163,25 +166,22 @@ func TestSessionsListMarksIncompleteWhileReadyRuntimeHasNotListed(t *testing.T) 
 		c1, c2 := net.Pipe()
 		t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })
 		rc := n.runtimes.add(rpc.New("node", c2))
-		rc.ready, rc.hello = true, h
+		rc.ready = true
+		rc.acceptHello(h)
 		return rc
 	}
 	conn := addRuntime(runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Name: "Antigravity"})
 
 	// Non-publishing sessionList must not toggle the transition log state.
 	_ = n.sessionList(context.Background(), false)
-	if logs.Len() != 0 || n.listIncomplete.Load() {
-		t.Fatalf("non-publishing sessionList toggled log state: incomplete=%v logs=%q", n.listIncomplete.Load(), logs.String())
+	if logs.Len() != 0 || n.inventory.Incomplete() {
+		t.Fatalf("non-publishing sessionList toggled log state: incomplete=%v logs=%q", n.inventory.Incomplete(), logs.String())
 	}
-	n.mu.Lock()
-	n.lastList = "stale-complete-key"
-	n.mu.Unlock()
+	n.inventory.SetKey("stale-complete-key")
 	if out, err := request(t, n, "sessions.list", map[string]any{}); err != nil || out["incomplete"] != true {
 		t.Fatalf("sessions.list with unlisted runtime = (%+v, %v), want incomplete=true", out, err)
 	}
-	n.mu.Lock()
-	cleared := n.lastList == ""
-	n.mu.Unlock()
+	cleared := n.inventory.Key() == ""
 	if !cleared {
 		t.Fatal("incomplete sessions.list reply did not clear n.lastList")
 	}
@@ -215,9 +215,9 @@ func TestSessionsListMarksIncompleteWhenCodexHomeUnavailable(t *testing.T) {
 		slowRoot := t.TempDir()
 		slowHome := canonicalCodexHome(filepath.Join(slowRoot, ".codex"), n.home)
 		writeThread(t, slowRoot, "aaaa0000-0000-4000-8000-000000000001", n.home, "first")
-		n.configureCodex(proto.CodexConfig{Homes: []string{slowHome}})
+		n.codexPool.Configure(proto.CodexConfig{Homes: []string{slowHome}})
 		entered, unblock := blockCodexGlobsFor(t, n, slowHome, &codexAppDBGlob)
-		n.indexCodexHome(slowHome, time.Time{})
+		n.IndexCodexHome(slowHome, time.Time{})
 		<-entered
 
 		call := func() map[string]any {
@@ -265,13 +265,48 @@ func TestWriterSnapshotListFences(t *testing.T) {
 		n.resetSignals()
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
-		r := n.codices
-		r.writerScan, r.writers = advance(0)
-		// Row decoration probes locks after the list has copied the writer maps.
-		n.takeovers.lockHeld = func(codexSource) bool {
-			r.mu.Lock()
-			r.writerScan, r.writers = advance(r.listSeq)
-			r.mu.Unlock()
+		r := n.codexPool
+		var passes uint64
+		var previous codexhome.WriterSnapshot
+		var active bool
+		var release chan struct{}
+		var done chan struct{}
+		advanceWriter := func(at uint64) {
+			_, snapshot := advance(at)
+			if active && snapshot == previous {
+				return
+			}
+			active, previous = true, snapshot
+			if release != nil {
+				close(release)
+				<-done
+				release = nil
+				return
+			}
+			if snapshot == (codexhome.WriterSnapshot{}) {
+				entered := make(chan struct{})
+				release, done = make(chan struct{}), make(chan struct{})
+				setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { close(entered); <-release; return nil, true })
+				go func() { defer close(done); r.Discover() }()
+				<-entered
+				return
+			}
+			setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, snapshot.Observed() })
+			r.Discover()
+		}
+		defer func() {
+			if release != nil {
+				close(release)
+				<-done
+			}
+		}()
+		advanceWriter(0)
+		writeFile(t, filepath.Join(n.codexHome(), "thread-writer-locks", startThread+".lock"), "")
+		prior := probeCodexWriterLock
+		t.Cleanup(func() { probeCodexWriterLock = prior })
+		probeCodexWriterLock = func(codexdaemon.Source) bool {
+			passes++
+			advanceWriter(passes)
 			if path == "poll" {
 				cancel()
 			}
@@ -279,17 +314,18 @@ func TestWriterSnapshotListFences(t *testing.T) {
 		}
 		switch path {
 		case "switch":
-			return !n.verifySwitchIdle(ctx), r.listSeq
+			return !n.verifySwitchIdle(ctx), passes
 		case "pull":
 			_, incomplete := n.sessionListWithCompleteness(ctx, false)
-			return incomplete, r.listSeq
+			return incomplete, passes
 		default:
 			n.events.Poke(true)
 			n.pollAgents(ctx)
-			if n.lastList == "" || n.listIncomplete.Load() != n.sessionProbeAt.IsZero() {
+			_, probeAt := n.inventory.Probe()
+			if n.inventory.Key() == "" || n.inventory.Incomplete() != probeAt.IsZero() {
 				t.Fatal("poll did not publish expected completeness")
 			}
-			return n.listIncomplete.Load(), r.listSeq
+			return n.inventory.Incomplete(), passes
 		}
 	})
 }

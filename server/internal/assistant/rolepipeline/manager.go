@@ -36,7 +36,7 @@ type ManagerHost interface {
 	CheckWorkerMode(machine, session, mode, planCap string) error
 	ApplyReceipt(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error)
 	NewWorktree(ctx context.Context, todoID string, stageIndex int, machine, cwd string, permit WorkspacePermit) (string, error)
-	StartWorker(ctx context.Context, todoID string, resolved assistantwire.ResolvedLaunchWire, pick, worker any, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error)
+	StartWorker(ctx context.Context, todoID string, stage assistantwire.RolePipelineStage, resolved assistantwire.ResolvedLaunchWire, pick, worker any, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error)
 	Delivery(todoID string) DeliveryHost
 	Dispatch(ctx context.Context, todoID string, p *assistantwire.RolePipeline) error
 	Unknown(err error) bool
@@ -388,7 +388,7 @@ func startWorkerAt(ctx context.Context, h ManagerHost, todoID string, p *assista
 			}
 		}
 		resolved.Workdir = cwd
-		message, title := StageMessageFor(h, ctx, todoID, cur, stageIndex), h.Title(todoID)
+		message, title := NewSessionStageMessageFor(h, ctx, todoID, cur, stageIndex), h.Title(todoID)
 		if !StillClaimed(ctx, h.Delivery(todoID), op) {
 			return
 		}
@@ -400,7 +400,7 @@ func startWorkerAt(ctx context.Context, h ManagerHost, todoID string, p *assista
 				return
 			}
 		}
-		c, err := h.StartWorker(ctx, todoID, resolved, pick, confirmed, message, title, startTransportKey(op))
+		c, err := h.StartWorker(ctx, todoID, cur.Stages[stageIndex], resolved, pick, confirmed, message, title, startTransportKey(op))
 		if h.Unknown(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || err == nil && c.SessionID == "" {
 			return
 		}
@@ -555,9 +555,14 @@ func SendStageMessage(ctx context.Context, h ManagerHost, todoID string, p *assi
 	return nil
 }
 
-// StageMessageFor is the compact handoff an advancing stage receives on an existing or newly started Agent.
+// StageMessageFor is the compact handoff an advancing stage receives on an existing Agent session.
 func StageMessageFor(h ManagerHost, ctx context.Context, todoID string, p *assistantwire.RolePipeline, stageIndex int) string {
 	return StageMessage(p, stageIndex, h.Lang(ctx), h.Title(todoID), h.Notes(todoID))
+}
+
+// NewSessionStageMessageFor is the compact handoff a newly started stage Agent receives.
+func NewSessionStageMessageFor(h ManagerHost, ctx context.Context, todoID string, p *assistantwire.RolePipeline, stageIndex int) string {
+	return NewSessionStageMessage(p, stageIndex, h.Lang(ctx), h.Title(todoID), h.Notes(todoID))
 }
 
 // HotSwap changes the current stage's role in place, keeping its workspace and permission ceiling. It is
@@ -1010,6 +1015,159 @@ func CreateDocumentOnly(ctx context.Context, h ManagerHost, todoID, title string
 	return h.Save(ctx, p, expected, now)
 }
 
+// ActivateReadyOperation promotes a Ready pipeline to Running when a queued task begins dispatch.
+func ActivateReadyOperation(ctx context.Context, h ManagerHost, todoID string, now time.Time) (*assistantwire.RolePipeline, error) {
+	return transitionPipelineState(ctx, h, todoID, assistantwire.RolePipelineReady, assistantwire.RolePipelineRunning, now)
+}
+
+// DeferReadyOperation moves a newly created Running pipeline to Ready while the task remains queued.
+func DeferReadyOperation(ctx context.Context, h ManagerHost, todoID string, now time.Time) (*assistantwire.RolePipeline, error) {
+	return transitionPipelineState(ctx, h, todoID, assistantwire.RolePipelineRunning, assistantwire.RolePipelineReady, now)
+}
+
+// ApplyPlanStartStage0 resolves stage-0 pipeline actions and initial prompt if needed.
+func ApplyPlanStartStage0(saved *assistantwire.RolePipeline, reuseTodo, lang, title, prompt string, readonly bool) (stage0 *assistantwire.RolePipelineStage, stageMsg string, recordInitial, created bool) {
+	created = saved != nil && reuseTodo == ""
+	if created && len(saved.Stages) > 0 && saved.Stages[0].PersonalAgent == nil {
+		if PreserveWritablePlanTask(saved.Stages[0].ReadOnly, readonly) {
+			return nil, "", true, true
+		}
+		return &saved.Stages[0], NewSessionStageMessage(saved, 0, lang, title, prompt), false, true
+	}
+	return nil, "", false, created
+}
+
+// StartPlannedDocument creates a plan task's collaboration pipeline without dispatching yet,
+// reporting whether a reused-todo stage 0 should be dispatched once the plan binding is saved.
+func StartPlannedDocument(ctx context.Context, h ManagerHost, todoID, title string, spec assistantwire.RolePipelineStartRequest, reuseTodo string, readonly bool, now time.Time) (*assistantwire.RolePipeline, bool, error) {
+	saved, err := CreateDocumentOnly(ctx, h, todoID, title, spec, now)
+	if err != nil {
+		return nil, false, err
+	}
+	dispatchReused := saved != nil && reuseTodo != "" && (len(spec.Stages) == 0 || spec.Stages[0].PersonalAgent == nil)
+	return saved, dispatchReused, nil
+}
+
+// DispatchPlannedReused dispatches stage 0 for reused-todo pipelines after their plan binding is persisted,
+// reporting per-task dispatch failures to onErr so callers can record the error, release claims, and skip fallback starts.
+func DispatchPlannedReused(ctx context.Context, h ManagerHost, pipelines map[int]*assistantwire.RolePipeline, todoID func(int) string, onErr func(int, error)) {
+	for i, saved := range pipelines {
+		if saved == nil {
+			continue
+		}
+		if id := todoID(i); id != "" {
+			if err := h.Dispatch(ctx, id, saved); err != nil && onErr != nil {
+				onErr(i, err)
+			}
+		}
+	}
+}
+
+// PreparePlannedPipeline creates a plan task's durable pipeline document and classifies whether
+// stage 0 prepares immediately, initializes after admission, or dispatches as a reused-todo pipeline.
+func PreparePlannedPipeline(ctx context.Context, h ManagerHost, todoID, todoTitle string, spec assistantwire.RolePipelineStartRequest, reuseTodo, lang, taskTitle, taskPrompt string, readonly bool, now time.Time,
+	prepareStage0 func(assistantwire.RolePipelineStage, string),
+	recordInitial func(*assistantwire.RolePipeline),
+	recordReused func(*assistantwire.RolePipeline),
+) (created bool, err error) {
+	saved, dispatchReused, err := StartPlannedDocument(ctx, h, todoID, todoTitle, spec, reuseTodo, readonly, now)
+	if err != nil {
+		return false, err
+	}
+	st0, msg0, initPipe, cp := ApplyPlanStartStage0(saved, reuseTodo, lang, taskTitle, taskPrompt, readonly)
+	if st0 != nil {
+		prepareStage0(*st0, msg0)
+	} else if initPipe {
+		recordInitial(saved)
+	} else if dispatchReused {
+		recordReused(saved)
+	}
+	return cp, nil
+}
+
+// ApplyPostSaveStage0 configures stage 0 on a plan task right before async start (either preparing initial stage 0
+// or recording roleStage for a reused-todo pipeline without altering permission resolution).
+func ApplyPostSaveStage0(initial, reused *assistantwire.RolePipeline, lang, title, prompt string, hasRoleStage bool,
+	prepare func(assistantwire.RolePipelineStage, string),
+	setStage func(*assistantwire.RolePipelineStage),
+) {
+	if initial != nil && len(initial.Stages) > 0 {
+		prepare(initial.Stages[0], NewSessionStageMessage(initial, 0, lang, title, prompt))
+	} else if reused != nil && len(reused.Stages) > 0 && !hasRoleStage {
+		st := reused.Stages[0]
+		setStage(&st)
+	}
+}
+
+// ReusedStageFor returns the active stage of a loaded pipeline when a reused-todo plan start has no roleStage yet.
+func ReusedStageFor(ctx context.Context, h ManagerHost, todoID string) *assistantwire.RolePipelineStage {
+	if !h.On(ctx) || todoID == "" {
+		return nil
+	}
+	p, err := h.Load(ctx, todoID)
+	if err != nil || p == nil || p.Current < 0 || p.Current >= len(p.Stages) {
+		return nil
+	}
+	st := p.Stages[p.Current]
+	return &st
+}
+
+// ResolveRestoredStage resolves the stage prompt and stage definition for a restored or retried plan start.
+func ResolveRestoredStage(p *assistantwire.RolePipeline, retry, roleInitial, restoreStage, personalStart, hasLauncherOrNoTier bool, lang, taskTitle, taskPrompt, todoTitle, todoNotes string) (stage *assistantwire.RolePipelineStage, msg string, prepare bool) {
+	if p == nil || p.Current < 0 || p.Current >= len(p.Stages) {
+		return nil, "", false
+	}
+	if retry && p.Current == 0 && hasLauncherOrNoTier {
+		st := p.Stages[0]
+		return &st, NewSessionStageMessage(p, 0, lang, taskTitle, taskPrompt), false
+	}
+	if !roleInitial || p.Current != 0 {
+		m := NewSessionStageMessage(p, p.Current, lang, todoTitle, todoNotes)
+		if restoreStage && !personalStart {
+			m = NewSessionStageMessage(p, p.Current, lang, taskTitle, taskPrompt)
+		}
+		st := p.Stages[p.Current]
+		return &st, m, true
+	}
+	return nil, "", false
+}
+
+// PrepareRestoreStage loads a queued plan task's pipeline, promotes Ready->Running, and reports the stage to prepare (or whether start should return).
+func PrepareRestoreStage(ctx context.Context, h ManagerHost, todoID string, restoreStage bool, now time.Time) (p *assistantwire.RolePipeline, personal, cancelTodo, proceed bool) {
+	p, err := h.Load(ctx, todoID)
+	if err != nil || p == nil || !h.On(ctx) {
+		return nil, false, false, false
+	}
+	if p.State == assistantwire.RolePipelineReady {
+		if promoted, actErr := ActivateReadyOperation(ctx, h, todoID, now); actErr == nil && promoted != nil {
+			p = promoted
+		}
+	}
+	if PersonalStage(p) {
+		return p, true, false, false
+	}
+	_, bound := StageSessionFor(p, p.Current)
+	if p.Delivery != nil || restoreStage && bound || p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework {
+		return p, false, restoreStage && p.State == assistantwire.RolePipelineCancelled, false
+	}
+	return p, false, false, true
+}
+
+func transitionPipelineState(ctx context.Context, h ManagerHost, todoID string, from, to assistantwire.RolePipelineState, now time.Time) (*assistantwire.RolePipeline, error) {
+	saved, _, err := Update(func() (*assistantwire.RolePipeline, error) { return h.Load(ctx, todoID) },
+		func(cur *assistantwire.RolePipeline, rev int64, at time.Time) (*assistantwire.RolePipeline, error) {
+			return h.Save(ctx, cur, rev, at)
+		}, now, func(cur *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
+			if cur == nil || cur.State != from {
+				return assistantwire.RolePipelineDecision{}, false, nil
+			}
+			cur.State = to
+			cur.UpdatedAt = now
+			return assistantwire.RolePipelineDecision{}, true, nil
+		})
+	return saved, err
+}
+
 // ReviewHeldUnread is why BlocksReviewOperation holds the review of a task whose pipeline could not be read just now.
 const ReviewHeldUnread = "Collaboration pipeline: review is on hold because its state could not be read."
 
@@ -1241,7 +1399,9 @@ func StartSeatWorker(ctx context.Context, h ManagerHost, todoID string, p *assis
 	if err := submitSeatStart(ctx, host, p, stage.Role, time.Now()); err != nil {
 		return proto.Session{}, err
 	}
-	c, err := h.StartWorker(ctx, todoID, resolved, pick, nil, prompt, title, seat.StartRPCKey)
+	seatStage := stage
+	seatStage.ReadOnly = true
+	c, err := h.StartWorker(ctx, todoID, seatStage, resolved, pick, nil, prompt, title, seat.StartRPCKey)
 	if h.Unknown(err) || seatStartUncertain(err) {
 		return proto.Session{}, errSeatStartPending
 	}

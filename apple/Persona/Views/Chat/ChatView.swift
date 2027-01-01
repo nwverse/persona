@@ -47,6 +47,7 @@ struct ChatView: View {
     #if os(iOS)
     @Environment(\.horizontalSizeClass) var horizontalSizeClass
     @Environment(\.leadingIconRailShown) var leadingRail
+    @Environment(\.duoFoldedCodexEdge) var duoFoldedCodexEdge
     @StoredValue(AssistantReplyPresentation.preferenceKey) var prefersMinimalReplies = AssistantReplyPresentation.enabledByDefault
     #endif
 
@@ -87,6 +88,8 @@ struct ChatView: View {
     /// Its side sessions' sheet and the side shown over it (#7944, `SideSessionsPresentation`): one reference, so the
     /// page's value stays as small as it was (`MainPagesStackTests`).
     @State var sideUI: SideSessionsUI
+    /// Its bot's chats, when it is a bot's (#50237): one reference too.
+    @State var botUI = BotChatsUI()
     #if os(iOS)
     /// The review page of this session's changes (#151).
     @State var reviewRequest: ReviewRequest?
@@ -178,6 +181,8 @@ struct ChatView: View {
     /// Bookkeeping written while scrolling (visible rows, finger down) and the cached lines: kept out of SwiftUI's
     /// state so writing it never re-renders the page.
     @State var scratch = ChatScratch()
+    /// Builds the rest of a long chat opened with only its newest blocks (`ChatTailFirst`).
+    @State var linesHydration = ChatTailFirst.Hydration()
     /// Keeps a tapped header in place while what it opens settles (`ChatPin`).
     @State var pin = ChatPin()
     /// ↓'s jump to the newest end, run on the list itself (#3027).
@@ -253,8 +258,11 @@ struct ChatView: View {
     @State var barsVertical = false
     /// The slim header's height while the actions are in the side column (`sideHeader`).
     @State var sideHeaderHeight: CGFloat = 0
-    /// The keyboard is up on the composer: the slim header gives its rows to the chat (`sideHeader`).
-    @State var composerTyping = false
+    /// The keyboard is up on the composer: the slim header gives its rows to the chat (`sideHeader`). Its own object, so
+    /// focusing or leaving the field redraws only the parts that read it (the footer, the side header, the floating
+    /// capsule) instead of the whole page with its transcript.
+    @State var composerFocus = ComposerTypingFocus()
+    var composerTyping: Bool { composerFocus.typing }
     /// Safari-style chrome (title row, agent strip, tabs): it follows the finger as the list scrolls and settles
     /// open or folded when the finger lifts. Its own object so the per-frame updates only redraw the header.
     @State var chrome = ChatChrome()
@@ -315,7 +323,7 @@ struct ChatView: View {
     /// that session directly without redirecting to its parent. `initialSubagent`: an embedded `parent@agent` subagent to
     /// show immediately when hosted by `SubagentDetailPage`.
     init(key: SessionKey, style: ChatStyle = .dev, itemManager: String? = nil, sidePage: Bool = false,
-         backgroundActivity: Bool = false, initialSubagent: Subagent? = nil, readingOwner: String? = nil) {
+         backgroundActivity: Bool = false, readOnlyTranscript: Bool = false, initialSubagent: Subagent? = nil, readingOwner: String? = nil) {
         self.readingOwner = readingOwner
         // Built again for the same path (a tree swap): the agent its header switched to, not the one it opened with.
         #if os(iOS)
@@ -334,12 +342,15 @@ struct ChatView: View {
         opened = key
         self.style = style
         self.itemManager = itemManager
-        self.backgroundActivity = backgroundActivity
+        self.readOnlyTranscript = readOnlyTranscript
+        self.backgroundActivity = backgroundActivity || readOnlyTranscript
     }
 
     /// Read-only Background activity of the main conversation. It shares the transcript store and every line renderer,
     /// but never becomes the visible chat and never acknowledges anything as seen.
     let backgroundActivity: Bool
+    /// Keep the read-only interaction policy but render the conversation's own timeline.
+    let readOnlyTranscript: Bool
 
     /// The session this page was opened with (the path's), which `switchTo` records its switches under.
     let opened: SessionKey
@@ -423,7 +434,12 @@ struct ChatView: View {
     typealias Body = AnyView
 
     var body: AnyView {
-        buildBody()
+        model.botBlocks.shuts(chat: key) ? blockedPage() : buildBody()
+    }
+
+    /// Its bot is blocked (#50237): the page stays, and shows and reads nothing of the chat.
+    @inline(never) func blockedPage() -> AnyView {
+        AnyView(BotBlockedChat(key: key) { [botUI] in botUI.showsChats = false })
     }
 
     @inline(never) func buildBody() -> AnyView {
@@ -616,7 +632,7 @@ struct ChatView: View {
         let replyModelAgent = liveModelState ? session?.agent : nil
         let activeModelFallback = liveModelState ? session?.modelFallback : nil
         let reportedModels = liveModelState ? session?.reportedModels : nil
-        let transcript = ChatScratch.Transcript(store, frozenCut: frozenCut)
+        let transcript = ChatScratch.Transcript(store, frozenCut: frozenCut, usesPublishedBlocks: usesPublishedBlocks)
         let phoneProcess = phoneProcessActive
         #if os(iOS)
         // All three presentations of Background activity can be outside the chat's environment.
@@ -700,6 +716,14 @@ struct ChatView: View {
             #endif
             return scratch.lines
         }
+        // A conversation shown again in a new page: its lines from when it was last shown, if nothing changed since.
+        let sharesLines = ChatLinesSwitchCache.eligible(style: style, backgroundActivity: backgroundActivity,
+                                                        readOnlyTranscript: readOnlyTranscript, viewingSubagent: viewing != nil,
+                                                        historyActive: historyActive)
+        let chatStore = store
+        if sharesLines, let kept = ChatLinesSwitchCache.shared.lookup(shownKey, store: chatStore, key: key, scope: scope) {
+            return restoreLines(kept, key: key, scope: scope, childRows: kids)
+        }
         #if DEBUG
         scratch.linesCacheMisses &+= 1
         #endif
@@ -751,11 +775,24 @@ struct ChatView: View {
             scratch.liveReplyBefore = nil
             scratch.cardReplyPlaces = [:]
             scratch.linesKey = key
+            scratch.tailWindow = nil
             #if DEBUG
             ChatScratch.debugLinesCacheObserver?(shownKey, false, 0)
             #endif
             return []
         }
+        // A long Agent chat just opened: its newest blocks first, the rest once they are on screen (`ChatTailFirst`).
+        let tailWindow = ChatTailFirst.window(blocks: blocks.count, firstProjection: !scratch.projectedOnce, conditions: .init(
+            agentChat: style == .dev,
+            landing: entry != nil,
+            plainTranscript: usesPublishedBlocks && frozen == nil && !historyActive,
+            aside: viewing != nil || backgroundActivity || readOnlyTranscript,
+            earlierEngines: !engineHistoryKey.isEmpty,
+            childSessions: !kids.isEmpty,
+            unsent: !store.pending.isEmpty || !store.arriving.isEmpty || !(session?.undelivered ?? []).isEmpty
+        ))
+        scratch.projectedOnce = true
+        if let tailWindow { blocks = Array(blocks.suffix(tailWindow.drawn)) }
         let u7Timeline: U7.LiveTimeline? = style == .assistant && branchView == nil
             ? ChatTimelineU7Store.shared.timeline(for: u7Conversation) : nil
         let u7ClearFloorSeq = store.clearFloorSeq ?? (style == .assistant ? TasksStore.shared.feedClearFloorSeq(for: u7Conversation) : nil)
@@ -786,11 +823,11 @@ struct ChatView: View {
         model.childIndex.seen = seen
         builder.childSessions = Dictionary(kids.map { ($0.key, $0) }, uniquingKeysWith: { _, newer in newer })
         builder.historyComplete = store.loadedOnce && !store.hasMore
-        let presentation: ChatLines.Presentation = backgroundActivity ? .backgroundActivity : .timeline
+        let presentation: ChatLines.Presentation = backgroundActivity && !readOnlyTranscript ? .backgroundActivity : .timeline
         let projection = builder.projection(Self.debugTrim(blocks), live: key.live, streaming: key.streaming,
                                             presentation: presentation, activityPolicy: splitPolicy)
         let feed = projection.feed(allFeed, for: presentation, evidence: evidence)
-        var lines = backgroundActivity ? projection.activity : projection.timeline
+        var lines = backgroundActivity && !readOnlyTranscript ? projection.activity : projection.timeline
         if plainMainChat {
             // Questions, replies and work needing the owner. Finished patrols and briefings stay in Background activity;
             // a live supervision round, plans, tasks, live cards and errors remain in the main timeline (#17129).
@@ -808,8 +845,8 @@ struct ChatView: View {
                                              reportedModels: reportedModels)
         #if os(iOS)
         // An Agent's long finished answers as several rows: one row many screens tall stuttered whenever it was on
-        // screen (#4970). Persona's own conversation keeps its boxed answers whole.
-        if style == .dev { lines = ChatLines.splitAnswers(lines) }
+        // screen (#4970). Assistant replies split after assistantTimeline / sourceRuns / hidingCloseout below.
+        if style == .dev { lines = ChatLines.splitAnswers(lines, skipBotmuxDecoded: isBotmuxSession && botmuxMode == .decoded) }
         #endif
         #if canImport(PersonaAgentSwitch)
         if style == .dev, viewing == nil, !backgroundActivity, branchView == nil {
@@ -848,7 +885,7 @@ struct ChatView: View {
             lines = ChatLines.mergeModeChanges(lines, modes, earliest: store.hasMore ? items.lazy.compactMap(\.ts).first ?? .distantFuture : nil)
         }
         if style == .assistant { // docs/assistant/unified-entry.md: the hub's items, quick results, a line for each day
-            if backgroundActivity {
+            if backgroundActivity && !readOnlyTranscript {
                 lines = ChatLines.quickResults(ChatLines.mergeActivityFeed(lines, feed, earliest: feedEarliest))
             } else {
                 // Dispatch links have no instruction list. Keep Persona's hand-offs as their own folded lines instead
@@ -861,14 +898,29 @@ struct ChatView: View {
         lines = ChatLines.sourceRuns(lines, compactBackgroundSources: key.compactBackgroundSources)
         // The card in the header says the closeout (#3612): the reply that carried the raw block shows without it.
         if key.closeout { lines = ChatLines.hidingCloseout(lines) }
+        #if os(iOS)
+        // Split long boxed Assistant replies after timeline/source/closeout transforms so a multi-screen reply never
+        // sits as a single direct child inside the flipped LazyVStack.
+        if style == .assistant {
+            lines = ChatLines.splitAnswers(lines, skipBotmuxDecoded: isBotmuxSession && botmuxMode == .decoded)
+        }
+        #endif
         if key.minimalReplies, frozen == nil, !historyActive, !scratch.lines.isEmpty,
            scratch.linesKey?.transcript.session == key.transcript.session, scratch.linesKey?.minimalReplies == true,
-           let answer = lines.last(where: { if case .row(let r) = $0.content { r.isAnswer } else { false } }),
+           let answer = lines.last(where: {
+               switch $0.content {
+               case .row(let r): r.isAnswer
+               case .answerPart(_, _, let index, _): index == 0
+               default: false
+               }
+           }),
            !scratch.lines.reversed().contains(where: { $0.id == answer.id }) {
             scratch.revealingReply = (answer.id, .now.addingTimeInterval(Theme.Motion.revealTime))
         }
         scratch.lines = lines
-        if !lines.isEmpty, scratch.presentationActive { SDKOperations.chatLinesReady(shownKey, lines.count) } // #40918
+        if !lines.isEmpty, scratch.presentationActive { // #40918
+            SDKOperations.chatLinesReady(shownKey, tailWindow?.estimatedLines(drawnLines: lines.count) ?? lines.count)
+        }
         scratch.processParents = phoneProcess ? Dictionary(lines.compactMap { line in
             line.processParentID.map { (line.id, $0) }
         }, uniquingKeysWith: { first, _ in first }) : [:]
@@ -877,7 +929,16 @@ struct ChatView: View {
                                         uniquingKeysWith: { _, newer in newer })
         scratch.liveReplyBefore = key.processLayout == nil ? nil : lines.last(where: { $0.liveReplyBefore })?.id
         scratch.cardReplyPlaces = CardReplyPlacement.places(in: lines)
-        scratch.linesKey = key
+        // Only the newest blocks: their key is not kept, so the next pass builds them all.
+        scratch.linesKey = tailWindow == nil ? key : nil
+        scratch.tailWindow = tailWindow
+        if tailWindow != nil { hydrateTailLater() }
+        if sharesLines, tailWindow == nil {
+            ChatLinesSwitchCache.shared.store(.init(lines: lines, processParents: scratch.processParents,
+                                                    planRowIDs: scratch.planRowIDs, liveReplyBefore: scratch.liveReplyBefore,
+                                                    cardReplyPlaces: scratch.cardReplyPlaces),
+                                              for: shownKey, store: chatStore, key: key, scope: scope)
+        }
         #if DEBUG
         ChatScratch.debugLinesCacheObserver?(shownKey, false, lines.count)
         #endif
@@ -885,6 +946,50 @@ struct ChatView: View {
                                                          streaming: key.streaming, running: key.live != nil,
                                                          frozen: frozen != nil, withheld: items.count - cut))
         return lines
+    }
+
+    /// Puts lines kept by `ChatLinesSwitchCache` in this page's scratch as `currentLines()` would have left them.
+    private func restoreLines(_ kept: ChatLinesSwitchCache.Projection, key: ChatScratch.LinesKey,
+                              scope: ChatReadingCheckpoint.Scope?, childRows: [Session]) -> [ChatLine] {
+        #if DEBUG
+        scratch.linesCacheHits &+= 1
+        #endif
+        #if canImport(PersonaAgentSwitch)
+        scratch.nextEngineWindow = nil
+        #endif
+        scratch.childRows = childRows
+        scratch.projectedOnce = true
+        scratch.lines = kept.lines
+        if !kept.lines.isEmpty, scratch.presentationActive { // #40918
+            SDKOperations.chatLinesReady(shownKey, kept.lines.count)
+        }
+        scratch.processParents = kept.processParents
+        scratch.reading.commit(kept.lines, scope: scope, style: style, visible: scratch.readingLines)
+        scratch.planRowIDs = kept.planRowIDs
+        scratch.liveReplyBefore = kept.liveReplyBefore
+        scratch.cardReplyPlaces = kept.cardReplyPlaces
+        scratch.linesKey = key
+        scratch.tailWindow = nil
+        #if DEBUG
+        ChatScratch.debugLinesCacheObserver?(shownKey, true, kept.lines.count)
+        #endif
+        return kept.lines
+    }
+
+    /// The list shows only the newest blocks of a chat just opened (`ChatTailFirst`) and they are on screen: the rest
+    /// of the chat is built on the next pass. Only the transcript's part of the page reads `linesHydration`.
+    func hydrateTail() {
+        guard scratch.showsTail else { return }
+        linesHydration.round &+= 1
+    }
+
+    /// The rest of the chat even if its first rows never report being drawn (the page went to the background first).
+    func hydrateTailLater() {
+        let scratch = scratch, hydration = linesHydration
+        Task { @MainActor in
+            try? await Task.sleep(for: ChatTailFirst.fallbackDelay)
+            if scratch.showsTail { hydration.round &+= 1 }
+        }
     }
 
     /// This chat's mode changes (`loadModeChanges`); frozen (the user reading back), only those up to `until`, the time
@@ -902,7 +1007,7 @@ struct ChatView: View {
         if let main = model.assistantMain?.sessionID, !main.isEmpty, shownKey.sessionID == main { return true }
         return ChatLines.foldsBackground(assistant: true, conversation: shownKey.sessionID,
                                          main: model.assistantMain?.sessionID, on: true,
-                                         leaders: Set(model.assistantLeaders))
+                                         leaders: model.assistantDomain.leaderSet(in: model.conversationOrderScope))
     }
 
     /// Server-side timeline policy for the current conversation (independent of local branch-history viewing so
@@ -1162,7 +1267,8 @@ struct ChatView: View {
 
     /// The Model Not Connected card for the line, when it is the turn's error: the last line, an answer or an API error.
     func turnErrorCard(_ line: ChatLine, lastLineID: String?, raw: String?, status: Int? = nil) -> ReadinessCard? {
-        guard let fix = turnFix(raw: raw, status: status), lastLineID == line.id else { return nil }
+        // The last line first: the fix reads the whole text (a memo keyed by all of it) for every reply drawn.
+        guard lastLineID == line.id, let fix = turnFix(raw: raw, status: status) else { return nil }
         let retry = fix.action == "retry" && !self.status.isActive && session?.canSend == true
         let canDrop = fix.action == "pick_model" && model.keepsConversationModelPick(key.group) && session?.modelPick != nil
         let followsDefault = AssistantModelChoice.followsDefault(isMain: key == model.assistantMain,
@@ -1280,6 +1386,8 @@ struct ChatView: View {
                     ReplyUsageFooter(item: item)
                 }
             }
+            .unfolding(Unfolding(revealing: minimalReplies && scratch.revealingReply?.id == item.id
+                                 && (scratch.revealingReply?.until ?? .distantPast) > .now))
         case .feed(let item): FeedLine(item: item, group: shownKey.group)
         case .quick(let result): QuickResultCard(result: result)
         case .placeMap(let result): PlaceMapCard(result: result)
@@ -1691,6 +1799,10 @@ struct ChatView: View {
         }
         if style == .dev, let host { hostedMenuItems(host) }
         if style == .dev, let session {
+            if headerVisibility(.botChats) == .more, showsBotChats {
+                Button { botUI.showsChats = true } label: { Label("Bot Chats", systemImage: Theme.Icon.agentChat).lineLimit(1) }
+                    .accessibilityIdentifier("chat-bot-chats")
+            }
             if headerVisibility(.overview) == .more, model.connection.shown == .online {
                 Button { overviewUI.openOverview() } label: {
                     Label("Session overview [Session Overview]", systemImage: Theme.Icon.info)
@@ -1891,7 +2003,7 @@ struct ChatView: View {
         let showBack = !hidesBack && !railOpensSidebar
         let hasFiles = panes.contains(.files)
         return ChatSideSessionsHost(parent: key, on: host == nil, ui: sideUI) {
-            CompactFloatingTopCapsule {
+            CompactFloatingTopChrome(leadingInset: Theme.Space.m, hasPrimary: showBack) {
                 if showBack {
                     Button(action: back) {
                         CompactFloatingTopIconLabel(
@@ -1906,6 +2018,7 @@ struct ChatView: View {
                         if backShowsList { CompactFloatingWaitingDot() }
                     }
                 }
+            } actions: {
                 CompactFloatingOfflineStatus(
                     connection: link,
                     id: "chat-top-connection"
@@ -1927,8 +2040,6 @@ struct ChatView: View {
                 }
                 .connectionDetails($showLink)
             }
-            .padding(.leading, Theme.Space.m)
-            .padding(.top, AssistantTopBar.topInset)
         }
     }
 
@@ -2024,31 +2135,38 @@ struct ChatView: View {
     /// The title keeps its native position and Share lives in the More menu. One additional pin fits beside them.
     var pinnedAgentAction: ConversationHeaderPlacement? {
         guard style == .dev, let session, let placements = conversationPlacements else { return nil }
+        // The one pin a bot's chat has room for is its chats' where the user pinned them; the others are in ⋯ as well.
+        if placements.visibility(of: ConversationHeaderPlacement.botChats.id) == .pinned, showsBotChats { return .botChats }
         return placements.entries.lazy.filter { $0.visibility == .pinned }
             .compactMap { ConversationHeaderPlacement(rawValue: $0.id.rawValue) }.first { action in
                 switch action {
                 case .files: self.panes.contains(.files) && self.pane != .files
                 case .rename: session.canRename
                 case .terminal: session.canTerminal
-                case .overview, .newChat, .share, .knowledge, .find, .contextDetails, .runHistory: false
+                case .botChats, .overview, .newChat, .share, .knowledge, .find, .contextDetails, .runHistory: false
                 }
             }
     }
 
+    /// Bot Chats is offered in a bot's own chat, once the server says it lists that bot's chats.
+    var showsBotChats: Bool { host == nil && BotDirectory.shared.target(BotAddress(session)) != nil }
+
     @ViewBuilder func pinnedAgentShortcut(compact: Bool) -> some View {
         if let action = pinnedAgentAction {
             switch action {
-            case .files, .rename, .terminal:
+            case .files, .rename, .terminal, .botChats:
                 let title: LocalizedStringKey = switch action {
                 case .files: "Files"
                 case .rename: "Rename Agent"
                 case .terminal: "Terminal"
+                case .botChats: "Bot Chats"
                 default: ""
                 }
                 let symbol: String = switch action {
                 case .files: SessionPane.files.symbol
                 case .rename: Theme.Icon.edit
                 case .terminal: Theme.Icon.terminal
+                case .botChats: Theme.Icon.agentChat
                 default: ""
                 }
                 Button {
@@ -2057,6 +2175,7 @@ struct ChatView: View {
                     case .files: withAnimation(Theme.Motion.standard) { pane = .files }
                     case .rename: if let session, session.canRename { renaming = session }
                     case .terminal: if session?.canTerminal == true { openTerminal() }
+                    case .botChats: botUI.showsChats = true
                     default: break
                     }
                 } label: {
@@ -2078,17 +2197,19 @@ struct ChatView: View {
     @ViewBuilder func pinnedAgentCapsuleShortcut() -> some View {
         if let action = pinnedAgentAction {
             switch action {
-            case .files, .rename, .terminal:
+            case .files, .rename, .terminal, .botChats:
                 let title: String = switch action {
                 case .files: String(localized: "Files")
                 case .rename: String(localized: "Rename Agent")
                 case .terminal: String(localized: "Terminal")
+                case .botChats: String(localized: "Bot Chats")
                 default: ""
                 }
                 let symbol: String = switch action {
                 case .files: SessionPane.files.symbol
                 case .rename: Theme.Icon.edit
                 case .terminal: Theme.Icon.terminal
+                case .botChats: Theme.Icon.agentChat
                 default: ""
                 }
                 ConversationTopBarCircleButton(
@@ -2101,6 +2222,7 @@ struct ChatView: View {
                     case .files: withAnimation(Theme.Motion.standard) { pane = .files }
                     case .rename: if let session, session.canRename { renaming = session }
                     case .terminal: if session?.canTerminal == true { openTerminal() }
+                    case .botChats: botUI.showsChats = true
                     default: break
                     }
                 }
@@ -2193,23 +2315,33 @@ struct ChatView: View {
         }
     }
 
+    func agentCapsuleSidebarButton() -> some View {
+        let showBack = !hidesBack && !railOpensSidebar && split?.drawer != true
+        return Group {
+            if showBack {
+                if backShowsList {
+                    ConversationTopBarCircleButton(
+                        symbol: backSymbol,
+                        label: backLabel,
+                        size: Theme.Size.wellL,
+                        font: Theme.Font.bodyStrong,
+                        circleStyle: .glass,
+                        action: back
+                    )
+                    .modifier(SidebarButtonID(active: true))
+                    .overlay(alignment: .topTrailing) { SidebarWaitingBadge() }
+                }
+            }
+        }
+    }
+
     func agentCapsuleLeading(includeBack: Bool, compact: Bool) -> some View {
         let showBack = includeBack && !hidesBack && !railOpensSidebar
         return HStack(spacing: Theme.Space.xs) {
             if showBack {
                 if backShowsList && split?.drawer == true {
                     AgentCapsuleDrawerFace(key: key, action: back)
-                } else if backShowsList {
-                    ConversationTopBarCircleButton(
-                        symbol: backSymbol,
-                        label: backLabel,
-                        size: Theme.Size.wellL,
-                        font: Theme.Font.bodyStrong,
-                        action: back
-                    )
-                    .modifier(SidebarButtonID(active: true))
-                    .overlay(alignment: .topTrailing) { SidebarWaitingBadge() }
-                } else {
+                } else if !backShowsList {
                     ConversationTopBarCircleButton(
                         symbol: backSymbol,
                         label: backLabel,
@@ -2226,8 +2358,9 @@ struct ChatView: View {
                     id: "task-detail.fullscreen"
                 ) { expand(key) }
             }
-            if let s = session, !s.assistant, (!compact || !showBack) {
-                CodingAgentAvatar(session: s, side: Theme.Size.well, ringColor: Theme.pageBackground, decorative: true)
+            // A bot is told by its own avatar, so a phone's header shows it beside ‹ as well (#50237).
+            if let s = session, !s.assistant, !compact || !showBack || s.isBot {
+                ChatHeaderAvatar(session: s, side: Theme.Size.well)
             }
         }
     }
@@ -2256,8 +2389,11 @@ struct ChatView: View {
     @ViewBuilder func headerRowOne() -> some View {
         #if os(iOS)
         let isCompact = horizontalSizeClass == .compact || pane != .chat
+        let standaloneSidebar = showsStandaloneSidebarButton
         ConversationCapsuleTopBar(compact: isCompact) {
-            agentCapsuleLeading(includeBack: true, compact: isCompact)
+            agentCapsuleSidebarButton()
+        } leading: {
+            agentCapsuleLeading(includeBack: !standaloneSidebar, compact: isCompact)
         } center: {
             agentCapsuleCenter()
         } trailing: {
@@ -2339,7 +2475,7 @@ struct ChatView: View {
     /// button there instead (#8603, #11636): the system's Show Sidebar is removed on the roots' column, since iOS drew it
     /// in the bar's title row, which the chat removes, and did not draw it again on a root after a pop.
     @ToolbarContentBuilder var sideBarItems: some ToolbarContent {
-        if !hidesBack && !systemBack && !railOpensSidebar {
+        if !hidesBack && !systemBack && !railOpensSidebar && !showsStandaloneSidebarButton {
             ToolbarItem(placement: .topBarLeading) {
                 // A hosting sheet's ✕ Close, its pushed page's ‹ Back, the panes' ‹ Back (#2625): as the header's would be;
                 // a root's Show Sidebar (`backSymbol`, `backLabel`).
@@ -2361,7 +2497,7 @@ struct ChatView: View {
                 }
             }
             #if os(iOS)
-            if pinnedAgentAction == .rename { pinnedAgentShortcut(compact: true) }
+            if pinnedAgentAction == .rename || pinnedAgentAction == .botChats { pinnedAgentShortcut(compact: true) }
             #endif
             Menu { moreMenuItems } label: { Label("More", systemImage: Theme.Icon.more) }
         }
@@ -2562,7 +2698,7 @@ struct ChatView: View {
         let devSession = style == .dev ? session.flatMap { $0.assistant ? nil : $0 } : nil
         return HStack(spacing: Theme.Space.s) {
             if let s = devSession {
-                CodingAgentAvatar(session: s, side: Theme.Size.iconS, ringColor: Theme.pageBackground, decorative: true)
+                ChatHeaderAvatar(session: s, side: Theme.Size.iconS)
             }
             VStack(alignment: devSession != nil ? .leading : .center, spacing: Theme.Space.xxs) {
                 HStack(spacing: Theme.Space.xs) {

@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"maps"
 	"net/http"
 	"sync"
@@ -85,14 +86,14 @@ func (svc *Service) loadAgentArchivesLocked(ctx context.Context) error {
 	}
 	records := map[string]agentArchive{}
 	if _, err := store.Setting(ctx, agentArchivesKey, &records); err != nil {
-		return err
+		return b.snapshot.Unread(err)
 	}
 	if records == nil {
 		records = map[string]agentArchive{}
 	}
 	idleclose.NormalizeLoadedArchiveTitles(records)
 	b.records, b.pending, b.loaded = records, map[string]bool{}, true
-	b.snapshot.Store(&records)
+	b.snapshot.First(&records, func() { fleetinventory.EachMachine(svc.devs, svc.HiddenAgentDirsChanged) })
 	return nil
 }
 
@@ -109,10 +110,6 @@ func (svc *Service) saveAgentArchivesLocked(ctx context.Context, records map[str
 	svc.agentArchives.snapshot.Store(&records)
 	return nil
 }
-
-// archiveSnapshot contains identity and display metadata, not stale runtime
-// controls. The source transcript remains on its computer and is read by ID.
-func archiveSnapshot(s proto.Session) proto.Session { return archiveread.Snapshot(s) }
 
 // archivedSessions includes archived and restored rows beyond the node's inventory window.
 func (svc *Service) archivedSessions(ctx context.Context, machine string, list []proto.Session, mark uint64) ([]proto.Session, bool, error) {
@@ -271,7 +268,7 @@ func (svc *Service) listArchivedSessions(w http.ResponseWriter, r *http.Request)
 	defer cancel()
 	mid := r.URL.Query().Get("machine_id")
 	if mid != "" {
-		if m, ok := svc.fleetMachine(mid); !ok {
+		if m, ok := svc.fleetMachineByID(mid, false); !ok {
 			apierr.Write(w, http.StatusNotFound, i18n.Err("devices-api.unknown_machine"))
 			return
 		} else {
@@ -298,7 +295,7 @@ func (svc *Service) listArchivedSessions(w http.ResponseWriter, r *http.Request)
 		if changed {
 			svc.publishList(m.ID)
 		}
-		for _, row := range list {
+		for _, row := range fleetinventory.WithoutBlockedBots(m.ID, list, svc.agentDirs) {
 			if ctx.Err() != nil {
 				return
 			}
@@ -343,7 +340,7 @@ func (svc *Service) writeAgentArchiveError(w http.ResponseWriter, err error) {
 // machine id; a refusal when there is no such machine or session, or it is an assistant conversation (those archive
 // in their own API). Every other agent, whatever its runtime, archives the same way.
 func (svc *Service) agentArchiveTarget(ctx context.Context, mid, sid string) (proto.Session, error) {
-	m, ok := svc.fleetMachine(mid)
+	m, ok := svc.fleetMachineByID(mid, false)
 	if !ok {
 		return proto.Session{}, archiveRefusal(http.StatusNotFound, "", i18n.Err("devices-api.unknown_machine"))
 	}
@@ -365,7 +362,7 @@ func (svc *Service) agentArchiveTarget(ctx context.Context, mid, sid string) (pr
 				return !found || screencard.Ended(latest) || svc.agentArchives.snapshot.Archived(row.MachineID, latest)
 			}))
 			if row.State == proto.StateNeedsYou && row.PendingInteractions == 0 {
-				row.State, row.BackgroundWorking = stateWithBackground(agentState(row, row.SeenAt), row)
+				row.State, row.BackgroundWorking = fleetstate.StateWithBackground(fleetstate.AgentState(row, row.SeenAt), row)
 			}
 		}
 		return row, nil
@@ -472,7 +469,7 @@ func (svc *Service) noteAgentArchiveAt(ctx context.Context, s proto.Session, arc
 		b.unlock()
 		return time.Time{}, err
 	}
-	snapshot := archiveSnapshot(s)
+	snapshot := archiveread.Snapshot(s)
 	snapshot.SessionID = archiveread.SessionIDOf(s) // a pane's row: its conversation's own id
 	key := runtimeListID(s.MachineID, snapshot.SessionID)
 	prev := b.records[key]
@@ -482,7 +479,7 @@ func (svc *Service) noteAgentArchiveAt(ctx context.Context, s proto.Session, arc
 	}
 	next := maps.Clone(b.records)
 	rec, changedAt := idleclose.BuildArchiveRecord(prev, snapshot, s, archived, time.Now().UTC(), archiveSourceFrom(ctx))
-	next[key] = rec
+	next[key] = rec.Continues(s.MachineID, s, b.records)
 	if err := svc.saveAgentArchivesLocked(ctx, next); err != nil {
 		b.unlock()
 		return time.Time{}, err
@@ -495,7 +492,7 @@ func (svc *Service) noteAgentArchiveAt(ctx context.Context, s proto.Session, arc
 	if archived {
 		svc.withdrawScreenCards(s, func(proto.Interaction) bool { return svc.agentArchives.snapshot.Archived(s.MachineID, s) })
 		svc.endDepartedCodexQuestions(s.MachineID)
-		markArchivedSessionRead(svc, ctx, s)
+		svc.fleet.list.MarkArchiveRead(ctx, activityHost{svc}, s)
 		if !s.Assistant && s.Cwd != "" && s.Status == proto.StatusOffline {
 			svc.managedWorkspace().ReclaimOnArchiveAsync(ctx, s.MachineID, snapshot.SessionID, s.Cwd)
 		}

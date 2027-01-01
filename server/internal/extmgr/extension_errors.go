@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/programerr"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -46,13 +47,19 @@ func writeExtensionResponseError(w http.ResponseWriter, r *http.Request, status 
 		}
 		return
 	}
+	message, program := programerr.Message(err)
+	if message != "" { // written for people: clients show it as it is
+		writeCode(w, status, code, message, map[string]any{"user_message": message})
+		return
+	}
 	fallback := "extension-status.failed"
-	if code == "plugin_failed" {
+	if code == "plugin_failed" && !program {
 		fallback = "extension-status.view_invalid"
 	} else if strings.Contains(r.URL.Path, "/-/auth") {
 		fallback = "extension-status.auth_failed"
 	}
-	summary, detail := extensionErrorCopy(i18n.OfWriter(w).Or(i18n.FromRequest(r)), err, fallback)
+	l := i18n.OfWriter(w).Or(i18n.FromRequest(r))
+	summary, detail := extensionErrorCopy(l, err, fallback)
 	extra := map[string]any{}
 	if detail != "" {
 		extra["detail"] = detail
@@ -79,6 +86,11 @@ func writeExtensionResponseErr(w http.ResponseWriter, r *http.Request, status in
 }
 
 func writeExtensionChangeError(w http.ResponseWriter, r *http.Request, status int, code string, err error) {
+	if errors.Is(err, extension.ErrStorageChoiceRequired) {
+		status, code, err = http.StatusConflict, "storage_choice_required", extension.ErrStorageChoiceRequired
+	} else if errors.Is(err, extension.ErrStorageChoiceChanged) {
+		status, code, err = http.StatusConflict, "restore_changed", extension.ErrStorageChoiceChanged
+	}
 	if errors.Is(err, errNeedsTriageModel) {
 		status, code = http.StatusConflict, "needs_triage_model"
 	}

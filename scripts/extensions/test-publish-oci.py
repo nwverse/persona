@@ -32,6 +32,189 @@ fake_oci = load("test_oci", "test-oci.py")
 SHA = "1" * 40
 
 
+class StableReleaseTests(CatalogFixture, unittest.TestCase):
+    def release(self, version, persona, name="demo"):
+        return {"manifest": dict(self.entry["manifest"], id=name, version=version, engines={"persona": persona}),
+                "packages": copy.deepcopy(self.entry["packages"])}
+
+    def plan(self, current, prior):
+        with mock.patch.object(publisher, "source_inventory", return_value=[catalog.entry_inventory(current)]):
+            return publisher.desired_entries({"extensions": [prior]}, "versions")
+
+    def test_retains_only_the_newest_compatible_winner_across_successive_publishes(self):
+        old = self.release("1.2.4", ">=202612250000")
+        expired = self.release("1.2.5", ">=202612250000 <202612300703")
+        previous = dict(self.release("1.0.0", ""), releases=[expired, old, self.release("1.2.3", ">=202612240000")])
+        previous["packages"][0]["url"] = "oci:example.invalid/demo"
+        for patch in (0, 1):
+            current = self.release(f"2.0.{patch}", ">=202612310000")
+            previous = publisher.published_entry(current, previous)
+            self.assertEqual(previous["releases"], [current, old])
+            catalog.validate_releases(previous, "demo")
+            self.assertEqual(self.plan(current, previous), [])
+        with mock.patch.dict(os.environ, PERSONA_RELEASE_BUILD="202612310000"):
+            self.assertEqual(self.plan(current, previous)[0]["packages"], current["packages"])
+            self.assertEqual(publisher.published_entry(current, previous)["releases"], [current])
+
+    def test_per_platform_winners_and_explicit_withdrawals(self):
+        current = self.release("3.0.0", ">=202612310000")
+        newest = self.release("2.1.0", ">=202612250000")
+        newest["packages"][0]["platforms"] = ["linux-arm64"]
+        older = self.release("2.0.0", ">=202612240000")
+        previous = dict(self.entry, releases=[newest, older])
+        self.assertEqual(catalog.retained_releases(current, previous), [newest, older])
+        for name, version in (("voice", "1.6.1"), ("knowledge-history", "2.0.0")):
+            old = self.release(version, ">=202612250000", name)
+            previous = dict(self.release("1.0.0", "", name), releases=[old])
+            entry = publisher.published_entry(self.release("3.0.0", ">=202612310000", name), previous)
+            self.assertEqual(len(entry["releases"]), 1)
+            self.assertTrue(catalog.withdrawn(old))
+            self.assertEqual(catalog.deferred_entry(previous), self.release("1.0.0", "", name))
+
+    def test_windows_only_winners_survive_a_floor_increase(self):
+        current = self.release("3.0.0", ">=202612310000")
+        linux = self.release("2.3.0", ">=202612250000")
+        amd = self.release("2.2.0", ">=202612250000")
+        arm = self.release("2.1.0", ">=202612250000")
+        for entry, platform in ((linux, "linux-amd64"), (amd, "windows-amd64"), (arm, "windows-arm64")):
+            entry["packages"][0]["platforms"] = [platform]
+        prior = dict(self.entry, releases=[linux, amd, arm])
+        self.assertEqual(catalog.retained_releases(current, prior), [linux, amd, arm])
+
+    def test_metadata_only_recovery_uses_exact_signed_history_once(self):
+        base = self.release("0.1.1", ">=202612230238", "health")
+        old = self.release("0.1.17", ">=202612250045", "health")
+        current = self.release("0.1.24", ">=202612310000", "health")
+        base["packages"][0]["url"] = "oci:example.invalid/health"
+        prior = dict(base, releases=[current])
+        self.write_signed(dict(self.body, extensions=[dict(base, releases=[old])]))
+        self.addCleanup(catalog.recover_release.cache_clear)
+        with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(self.catalog_path.read_bytes())) as get:
+            self.assertEqual(self.plan(current, prior)[0]["packages"], current["packages"])
+            restored = publisher.published_entry(current, prior)
+            self.assertEqual(restored["releases"], [current, old])
+            get.assert_called_once()
+        catalog.recover_release.cache_clear()
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError):
+            self.assertEqual(self.plan(current, restored), [])
+
+    def test_published_package_gate_checks_unchanged_fallback_and_changed_current(self):
+        checker = load("check_program_version", "check-program-version.py")
+        manifest = dict(self.entry["manifest"], runtime={"command": {"linux-amd64": "bin/demo"}})
+        newer = self.release("1.3.0", ">=202612310000")
+        for answer, fallback in (("1.2.3", True), ("1.2.2", True), ("1.2.2", False)):
+            script = (b"#!/bin/sh\nread request\necho '" + catalog.canonical_json({
+                "id": "version", "result": {"id": "demo", "protocol": 1, "version": answer}}).strip() + b"'\n")
+            data = archive(manifest, [("bin/demo", script, 0o755)])
+            server = fake_oci.FakeRegistry()
+            _, ref = server.preload(data)
+            package = publisher.package_descriptor("demo", ref, oci.digest(data)[7:], len(data), "any")
+            entry = dict(self.entry, manifest=manifest, packages=[package])
+            if fallback:
+                entry["releases"] = [newer]
+            plan = {"entries": [] if fallback else [entry]}
+            body = {"extensions": [entry]}
+            registry = server.client(credential=None, username=None)
+            with self.subTest(answer=answer, fallback=fallback), mock.patch.object(oci, "Registry", return_value=registry):
+                if answer == "1.2.3":
+                    checker.check_published(body, plan, "linux-amd64")
+                    server.blobs.clear()
+                    with self.assertRaises(oci.Missing):
+                        checker.check_published(body, plan, "linux-amd64")
+                else:
+                    with self.assertRaisesRegex(ValueError, "initialize reported '1.2.2'"):
+                        checker.check_published(body, plan, "linux-amd64")
+
+    @mock.patch.object(catalog, "WITHDRAWN", {("demo", "2.0.0")})
+    def test_withdrawal_rechecks_a_deferred_fallback_even_when_it_is_now_current(self):
+        checker = load("check_program_version", "check-program-version.py")
+        plan = {"entries": [], "failed_extensions": [{"id": "demo"}]}
+        with mock.patch.object(oci, "verify_package", side_effect=oci.Missing):
+            with self.assertRaises(oci.Missing):
+                checker.check_published({"extensions": [self.entry]}, plan, "linux-amd64")
+
+    def test_published_handshake_ignores_interleaved_reverse_rpc_requests_and_notifications(self):
+        checker = load("check_program_version", "check-program-version.py")
+        manifest = dict(self.entry["manifest"], runtime={"command": {"linux-amd64": "bin/demo"}})
+        reverse_req = catalog.canonical_json({
+            "id": "p1", "method": "connector.secrets.load", "params": {"contribution": "demo"},
+        }).strip()
+        notification = catalog.canonical_json({"method": "connector.changed", "params": {}}).strip()
+        event = catalog.canonical_json({"event": "ui.badge", "params": {"contribution": "demo", "tone": "neutral"}}).strip()
+        ok_reply = catalog.canonical_json({
+            "id": "version", "result": {"id": "demo", "protocol": 1, "version": "1.2.3"},
+        }).strip()
+        bad_reply = catalog.canonical_json({
+            "id": "version", "result": {"id": "demo", "protocol": 1, "version": "1.2.2"},
+        }).strip()
+
+        # Reverse request, notification, event, and reply written together in one burst.
+        burst_script = (
+            b"#!/bin/sh\nread request\nprintf '%s\\n%s\\n%s\\n%s\\n' '"
+            + reverse_req + b"' '" + notification + b"' '" + event + b"' '" + ok_reply + b"'\n"
+        )
+        checker.check_handshake(archive(manifest, [("bin/demo", burst_script, 0o755)]), manifest, "linux-amd64", 202612310739)
+
+        # Synchronous connector.secrets.load during initialize receives an empty-secret reply and completes.
+        sync_script = (
+            b"#!/bin/sh\nread request\nprintf '%s\\n' '" + reverse_req + b"'\n"
+            b"read secret_reply\n"
+            b"case \"$secret_reply\" in *'\"id\":\"p1\"'*'\"result\"'*) printf '%s\\n' '" + ok_reply + b"' ;; "
+            b"*) echo '{\"id\":\"version\",\"error\":{\"message\":\"bad secret reply\"}}' ;; esac\n"
+        )
+        checker.check_handshake(archive(manifest, [("bin/demo", sync_script, 0o755)]), manifest, "linux-amd64", 202612310739)
+
+        # Reverse request first, then wrong initialize version still fails closed.
+        wrong_script = b"#!/bin/sh\nread request\nprintf '%s\\n%s\\n' '" + reverse_req + b"' '" + bad_reply + b"'\n"
+        with self.assertRaisesRegex(ValueError, "initialize reported '1.2.2'"):
+            checker.check_handshake(archive(manifest, [("bin/demo", wrong_script, 0o755)]), manifest, "linux-amd64", 202612310739)
+
+        # Reverse request followed by EOF without answering initialize fails closed.
+        eof_script = b"#!/bin/sh\nread request\nprintf '%s\\n' '" + reverse_req + b"'\n"
+        with self.assertRaisesRegex(ValueError, "exited before answering initialize"):
+            checker.check_handshake(archive(manifest, [("bin/demo", eof_script, 0o755)]), manifest, "linux-amd64", 202612310739)
+
+    def test_published_handshake_supplies_recording_bridge_env_placeholders(self):
+        checker = load("check_program_version", "check-program-version.py")
+        manifest = dict(self.entry["manifest"], id="recording", version="1.2.11",
+                        runtime={"command": {"linux-amd64": "bin/recording"}})
+        ok_reply = catalog.canonical_json({
+            "id": "version", "result": {"id": "recording", "protocol": 1, "version": "1.2.11"},
+        }).strip()
+        script = (
+            b"#!/bin/sh\nread request\n"
+            b"for v in PERSONA_SESSION_BRIDGE_SOCKET PERSONA_SESSION_BRIDGE_TOKEN "
+            b"PERSONA_AUDIO_BRIDGE_SOCKET PERSONA_AUDIO_BRIDGE_TOKEN "
+            b"PERSONA_TRANSCRIPTION_BRIDGE_SOCKET PERSONA_TRANSCRIPTION_BRIDGE_TOKEN; do\n"
+            b"  eval \"val=\\$$v\"\n"
+            b"  [ -n \"$val\" ] || { echo '{\"id\":\"version\",\"error\":{\"message\":\"missing '\"$v\"'\"}}'; exit 0; }\n"
+            b"done\n"
+            b"printf '%s\\n' '" + ok_reply + b"'\n"
+        )
+        checker.check_handshake(archive(manifest, [("bin/recording", script, 0o755)]), manifest, "linux-amd64", 202612310739)
+
+    def test_published_handshake_supplies_node_machine_selection_and_active_contributions(self):
+        checker = load("check_program_version", "check-program-version.py")
+        manifest = dict(
+            self.entry["manifest"],
+            id="imessage",
+            version="1.0.7",
+            runtime={"command": {"linux-amd64": "bin/imessage"}},
+            node={"machines": "machines"},
+            contributes={"connectors": [{"id": "imessage"}]},
+        )
+        ok_reply = catalog.canonical_json({
+            "id": "version", "result": {"id": "imessage", "protocol": 1, "version": "1.0.7"},
+        }).strip()
+        script = (
+            b"#!/bin/sh\nread request\n"
+            b"case \"$request\" in *'\"machines\": [\"handshake-machine\"]'*'\"connectors\": [\"imessage\"]'*) "
+            b"printf '%s\\n' '" + ok_reply + b"' ;; "
+            b"*) echo '{\"id\":\"version\",\"error\":{\"code\":\"permission_denied\",\"message\":\"missing machine\"}}' ;; esac\n"
+        )
+        checker.check_handshake(archive(manifest, [("bin/imessage", script, 0o755)]), manifest, "linux-amd64", 202612310739)
+
+
 class ManagedSecretsCompatibilityTests(unittest.TestCase):
     def setUp(self):
         self.old = {"id": "demo", "version": "1.0.0", "engines": {"persona": ">=202612071708"},

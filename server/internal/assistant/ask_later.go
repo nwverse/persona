@@ -6,6 +6,7 @@ import (
 	"errors"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -68,11 +69,6 @@ func (s *Service) loadAskLaterLocked(ctx context.Context) bool {
 	return askround.Load(ctx, s, &s.askLaters)
 }
 
-// saveAskLaterLocked writes the records (askround.Save); s.askLaters's lock is held.
-func (s *Service) saveAskLaterLocked(ctx context.Context) error {
-	return askround.Save(ctx, s, &s.askLaters)
-}
-
 // askLaterSpoke notes that the owner wrote in session while its questions asked without waiting were up (UserSpoke).
 func (s *Service) askLaterSpoke(ctx context.Context, session string) {
 	if session == "" {
@@ -87,7 +83,7 @@ func (s *Service) askLaterSpoke(ctx context.Context, session string) {
 	if !askround.Spoke(b, session, time.Now().UTC()) {
 		return
 	}
-	if err := s.saveAskLaterLocked(context.WithoutCancel(ctx)); err != nil {
+	if err := askround.Save(context.WithoutCancel(ctx), s, b); err != nil {
 		s.logf("ask_user without waiting: keep that the user wrote in %s: %v", short(session), err) // kept in memory
 	}
 }
@@ -140,10 +136,10 @@ func (s *Service) askLaterEnded(ctx context.Context, q *question, r proto.Resolu
 	title := "提问「" + clip(oneLine(questionLine(ix)), 40) + "」" // i18n-ignore: a label of the relay queue, as a task notice's
 	// The owner's answer goes in though they are talking in the conversation (relayMsg.Owner); a card that closed or
 	answered := len(r.Answers) > 0 && r.Outcome() == proto.OutcomeAnswered
-	msg := relayMsg{From: ix.ID, FromTitle: title, Tool: askAnswerTool, Text: text, At: time.Now().UTC(), Owner: answered}
+	msg := relay.Message{From: ix.ID, FromTitle: title, Tool: relay.AskAnswerTool, Text: text, At: time.Now().UTC(), Owner: answered}
 	if answered {
 		msg.CardQuestion, msg.CardAnswer = cardpolicy.AskAnswerSummary(ix, r)
-		s.schedule().TrackScheduledAnswer(ctx, ix, msg.askDeliveryID(ix.SessionID))
+		s.schedule().TrackScheduledAnswer(ctx, ix, askDeliveryID(msg, ix.SessionID))
 	}
 	if err := s.relayToAskerMsg(ctx, a, msg, s.queueRelaySaved); err != nil {
 		if time.Since(ix.ExpiresAt) < askround.AskLaterKeep {
@@ -183,7 +179,7 @@ func (s *Service) askLaterMessage(ctx context.Context, ix proto.Interaction, r p
 		return text, true
 	}
 	b.List()[i].Message, b.List()[i].EndedAt = text, time.Now().UTC()
-	if err := s.saveAskLaterLocked(ctx); err != nil {
+	if err := askround.Save(ctx, s, b); err != nil {
 		s.logf("ask_user %s: keep how it ended: %v", ix.ID, err)
 		b.List()[i].Message, b.List()[i].EndedAt = "", time.Time{}
 		return "", false

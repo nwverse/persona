@@ -79,15 +79,13 @@ func TestDirectionTreeSessionsAreAdditiveActiveOnlyAndCountsUnchanged(t *testing
 	if got, want := directionSessionIDs(a.Sessions), []string{"chat-a", "chat-opened"}; !slices.Equal(got, want) {
 		t.Fatalf("active direction sessions: got %v, want %v; all=%+v", got, want, a.Sessions)
 	}
-	if a.Counts != beforeDirections[0].Counts || a.Running != beforeDirections[0].Running || !reflect.DeepEqual(a.Tasks, beforeDirections[0].Tasks) {
-		t.Fatalf("filings changed counts/running/tasks: before=%+v after=%+v", beforeDirections[0], a)
-	}
 	if got := directionMustRead(t, e.s, "", "conv_lead_a"); !slices.Contains(directionSessionIDs(got.Sessions), "chat-b") {
 		t.Fatalf("quiet session disappeared from the direction read: %+v", got.Sessions)
 	}
 
-	// Remove only the additive field: every old direction field remains byte-for-byte equivalent. A known-key
-	// decoder also accepts the new payload, as older clients do.
+	// Strip the additive sessions and executing fields before comparing the legacy shape byte-for-byte.
+	// A filed session can change both additive values without changing the legacy activity flag.
+	// The known-key decoder accepts both additions while keeping the same counts, running signal, and tasks.
 	beforeMaps, afterMaps := directionFilingTreeMaps(t, beforeRaw), directionFilingTreeMaps(t, afterRaw)
 	if len(beforeMaps) != len(afterMaps) {
 		t.Fatalf("direction count changed: %d then %d", len(beforeMaps), len(afterMaps))
@@ -102,8 +100,10 @@ func TestDirectionTreeSessionsAreAdditiveActiveOnlyAndCountsUnchanged(t *testing
 	}
 	for i := range beforeMaps {
 		additiveRaw, _ := json.Marshal(afterMaps[i])
-		delete(beforeMaps[i], "sessions")
-		delete(afterMaps[i], "sessions")
+		for _, row := range []map[string]json.RawMessage{beforeMaps[i], afterMaps[i]} {
+			delete(row, "sessions")
+			delete(row, "executing")
+		}
 		if !reflect.DeepEqual(beforeMaps[i], afterMaps[i]) {
 			t.Fatalf("old fields changed at %d:\nbefore=%v\nafter=%v", i, beforeMaps[i], afterMaps[i])
 		}

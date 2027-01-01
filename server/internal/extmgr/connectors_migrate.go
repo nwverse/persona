@@ -21,7 +21,7 @@ import (
 // connector a verified successor declares while the saved owner is that extension).
 func (h *Manager) yieldOwnConnector(id string) {
 	if !slices.Contains(connector.MigratableConnectors, id) {
-		if !h.successorRule().Matches(id) {
+		if !h.successorRule().Matches("connectors", id) {
 			return
 		}
 	}
@@ -64,7 +64,11 @@ func (h *Manager) removeExtensionConnector(id string) {
 	ch := h.connectorChange(id)
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
-	if h.successorRule().KeepHubConnector(id, h.connectors.Get(id)) {
+	if _, feeds := h.successorRule().Feeds(id); feeds {
+		h.feeds.Set(id, nil)
+		return
+	}
+	if h.successorRule().KeepHubConnector("connectors", id, h.connectors.Get(id)) {
 		return
 	}
 	if id == mailID {

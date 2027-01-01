@@ -38,9 +38,9 @@ func TestLarkFPFixesPermissionModes(t *testing.T) {
 			n.setPolicy(olCfg(), time.Now().Add(time.Hour))
 			n.editPolicy(func(c *proto.AssistantLark) { c.Gates = []proto.CommandGate{exampleGate("")} })
 			n.processes.Register(testThread, "", testProc(agentexec.ProcessStart{ID: testThread, Agent: "claude", Origin: tc.origin, Cwd: cwd}))
-			n.persistModes(testThread, tc.mode, "")
+			n.writeModes(testThread, "", tc.mode, "", false, false)
 			if tc.health {
-				n.gates().markSpace(testThread)
+				n.gates().MarkSpace(testThread)
 			}
 			fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
 			decision, reason, err := n.larkCheck(context.Background(), testThread, cwd, tc.command,

@@ -7,6 +7,8 @@ import (
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
+	skydivectl "github.com/nwverse/persona/server/internal/skydive/controller"
 	"slices"
 	"strings"
 	"sync"
@@ -69,6 +71,10 @@ type conversation struct {
 	// 1), and toneLast what its last session read (under mu).
 	toneConv string
 	toneLast toneStyle
+	// skydive is the call's opt-in co-pilot state; nil for calls that did not negotiate Skydive.
+	skydive atomic.Pointer[skydivectl.Call]
+	// skydivePollDone is closed when the independent hub-state poll goroutine has exited (under mu).
+	skydivePollDone chan struct{}
 	// meeting: a meeting call (meeting.go), set by negotiate before anything else runs; nil for any other. Its fields
 	// are under mu. dictation is an unbound, text-only session (dictation.go): it keeps protocol 1's internal shape so
 	// no target, run, observation, suspension or hold path can run, while ready still negotiates protocol 2's features.
@@ -289,6 +295,12 @@ func (pl *Plugin) converse(ctx context.Context, app *websocket.Conn, role string
 		_ = app.CloseNow()
 		<-loopsDone // the conversation is over once its runs and what it says are (GET /health counts it till then)
 		<-loopsDone
+		c.mu.Lock()
+		pollDone := c.skydivePollDone
+		c.mu.Unlock()
+		if pollDone != nil {
+			<-pollDone
+		}
 	}()
 	if err := c.begin(calls); err != nil {
 		c.logf("start failed after %v: %s", logDur(time.Since(c.log.opened)), failure(err))
@@ -412,6 +424,17 @@ func (c *conversation) begin(calls []string) error {
 		return err
 	}
 	w := newWire(p.Dialect)
+	if start.Skydive != nil && start.Skydive.Enabled && !c.dictation && c.meeting == nil {
+		req := skydivecore.Request{Video: start.Skydive.Video, FunctionCalling: true, ToolResult: true, Interruption: true, Mode: true}
+		caps, err := negotiateSkydive(w, req)
+		if err != nil {
+			return err
+		}
+		sk := skydivectl.NewCall(caps, req.Video, start.Skydive.Mode, start.Skydive.LeaseEpoch,
+			start.Skydive.ApprovalRevision, skydivectl.DefaultVideoLimits(), c.handleSkydiveInterrupt)
+		c.skydive.Store(sk)
+		c.startSkydivePolling(sk)
+	}
 	if c.dictation {
 		if _, ok := w.(liveWire); !ok {
 			return errNoLiveUpstream // dictation uses the existing live-dialect text-only negotiation, not another protocol
@@ -686,6 +709,9 @@ func (c *conversation) shutdown() {
 		c.logf("%s", listened)
 	}
 	c.logf("conversation closed %s", c.summary(lines))
+	if sk := c.skydive.Load(); sk != nil {
+		sk.Stop()
+	}
 	if archive != nil {
 		c.pl.startArchive(archive)
 	}

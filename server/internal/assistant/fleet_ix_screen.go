@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/db"
@@ -72,7 +73,7 @@ func (s *Service) createScreenInteraction(machine string, sess proto.Session) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	// Give native hooks and the Codex approval reader time to claim the dialog.
-	if wait := screencard.ProbeDelay(sess.Agent, s.hasHooks(machine, sess), screenCardCodexWait, screenCardHookWait); wait > 0 {
+	if wait := screencard.ProbeDelay(sess.Agent, s.fleet.list.HasHooks(machine, sess), screenCardCodexWait, screenCardHookWait); wait > 0 {
 		time.Sleep(wait)
 	}
 	cur, ok := s.nodeSession(machine, sess.SessionID)
@@ -139,7 +140,7 @@ func (s *Service) createScreenInteraction(machine string, sess proto.Session) {
 		return
 	}
 	back, told, handed := got.Back(), got.Told(), got.Owners()
-	s.record(ix)
+	s.Record(ix)
 	if !s.fleet.cards.IsCurrent(p) {
 		return
 	}
@@ -151,16 +152,16 @@ func (s *Service) createScreenInteraction(machine string, sess proto.Session) {
 		return // Reconnecting a terminal must not lose a question held by its supervisor.
 	}
 	if back || d == nil || handed {
-		s.show(ix) // back: pushed before the node's connection ended (#4252); no dialog: the real card rings later (#4450)
+		s.ShowCard(ix) // back: pushed before the node's connection ended (#4252); no dialog: the real card rings later (#4450)
 		if back {
 			go s.channelInteractionBack(ix)
 		}
 	} else {
-		s.announce(ix)
+		s.Announce(ix)
 	}
 	if d == nil {
-		s.fleet.mu.Lock()
-		defer s.fleet.mu.Unlock()
+		s.fleet.upgradeMu.Lock()
+		defer s.fleet.upgradeMu.Unlock()
 		if s.runCtx().Err() == nil {
 			s.fleet.upgrades.Add(1)
 			go func() {
@@ -226,7 +227,7 @@ func (s *Service) screenGone(machine string, row proto.Session, card *cardbook.C
 
 func (s *Service) finishScreen(card *cardbook.Card) {
 	ix, reason := s.fleet.cards.Withdrawn(card)
-	if err := s.recordEndOccurrenceStrictBy(ix, "cancelled", db.EndedByCleared, &proto.Resolution{Dismiss: true, Reason: reason}); err != nil {
+	if err := s.RecordEndOccurrenceStrictBy(ix, "cancelled", db.EndedByCleared, &proto.Resolution{Dismiss: true, Reason: reason}); err != nil {
 		s.logf("record screen card withdrawal: %v", err)
 	}
 	s.finishLogicalInteractionRoute(ix.ID)
@@ -306,7 +307,7 @@ func (s *Service) ringScreenUpgradeIfDue(ix proto.Interaction, card *cardbook.Ca
 		return true
 	}
 	if now, ring := s.fleet.cards.Ring(card); ring {
-		s.announce(now)
+		s.Announce(now)
 	}
 	return true
 }
@@ -370,8 +371,8 @@ func (s *Service) screenDialog(ctx context.Context, machine, session string) (st
 var screenCardCodexWait, screenCardHookWait = 3 * time.Second, 1500 * time.Millisecond
 
 // heldDeclined is the notice for the conversation whose message to Agent sess the owner declined on its card (#25941).
-func heldDeclined(locale string, sess proto.Session, h dialogwire.HeldSend) relayMsg {
+func heldDeclined(locale string, sess proto.Session, h dialogwire.HeldSend) relay.Message {
 	text := prompts.RenderRelayRefused(prompts.RelayRefused{Language: answerLanguage(locale), Tool: "agent_send", ID: sess.SessionID,
 		Title: agentLabel(sess), Code: "owner_declined", Excerpt: clip(oneLine(h.Text), 120)})
-	return relayMsg{From: sess.SessionID, FromTitle: agentLabel(sess), Tool: relayRefusedTool, Text: text, At: time.Now().UTC()}
+	return relay.Message{From: sess.SessionID, FromTitle: agentLabel(sess), Tool: relay.RefusedTool, Text: text, At: time.Now().UTC()}
 }

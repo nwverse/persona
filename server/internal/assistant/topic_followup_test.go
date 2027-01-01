@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -73,7 +74,7 @@ func TestLinkedTopicFollowupReachesAgentAndCurrentSupervisor(t *testing.T) {
 				s, f, task, now := linkedFollowupTask(t, database, database)
 				setSettings(t, s, func(cfg *Settings) { cfg.Leaders = []string{"current"} })
 				if parked {
-					parkFor(t, s, task.ID, "Waiting for the upstream result", parkExternalEvent, "2d")
+					parkFor(t, s, task.ID, "Waiting for the upstream result", todobook.ParkExternalEvent, "2d")
 				}
 				ledger, _ := json.Marshal(todoNow(s, task.ID).Supervision)
 				sends := len(sentToAgent(f))
@@ -368,7 +369,7 @@ func TestLinkedTopicFollowupQueuedCopyIsInvalidatedByRebinding(t *testing.T) {
 	requireSupervisionOK(t, err)
 	_, err = s.bindThread(context.Background(), task.ID, *task.Thread, nil)
 	requireSupervisionOK(t, err)
-	g.queuedCopy = true
+	g.QueuedCopy = true
 	_, ok = s.digestEntry(t.Context(), g, "")
 	flushLinkedFollowup(s)
 	failSupervisionIf(t, ok || len(f.notices()) != 0, "old binding's queued notification survived rebinding: %v %v", ok, f.notices())
@@ -504,7 +505,7 @@ func TestLinkedTopicFollowupOtherParticipantDoesNotSatisfyNamedWait(t *testing.T
 	if len(sentToAgent(f)) != before+1 || !slices.Contains(pendingKinds(s, task.ID), "topic_followup") {
 		t.Fatal("a follow-up from someone other than the awaited person did not wake the Agent and supervisor")
 	}
-	p := todoNow(s, task.ID).Supervision.parking()
+	p := todoNow(s, task.ID).Supervision.Parking()
 	if p == nil || p.Reply != nil {
 		t.Fatal("the unrelated participant was recorded as satisfying the named person's wait")
 	}
@@ -704,7 +705,7 @@ func TestLinkedTopicFollowupProvisionalSentIsNotAnAck(t *testing.T) {
 	stopRelayTimer(s, "conv1")
 	unseen(false)
 	own, reopened, at := s.queuedDigestSignals("conv1")[0], todoNow(s, task.ID), now.Add(time.Minute)
-	own.queuedCopy, reopened.ReopenedAt = true, &at
+	own.QueuedCopy, reopened.ReopenedAt = true, &at
 	for _, record := range []string{"told", "ended"} { // the topic's next look ends the record of what is marked as told
 		current, _ := s.topicFollowupSignalHolds(t.Context(), todoNow(s, task.ID), own)
 		holds, err := s.topicFollowupSignalHolds(t.Context(), reopened, own)
@@ -728,7 +729,7 @@ func TestLinkedTopicFollowupBusySupervisorKeepsTypedWorkPending(t *testing.T) {
 	f.setSessions("server", proto.Session{SessionID: "conv1", Assistant: true, Status: proto.StatusWorking})
 	flushLinkedFollowup(s)
 	holdDigest(s)
-	if len(f.notices()) != 0 || s.queuedFor("conv1") != 0 ||
+	if len(f.notices()) != 0 || s.relays.QueueCount("conv1") != 0 ||
 		!slices.Contains(pendingKinds(s, task.ID), "topic_followup") ||
 		linkedFollowupStoredPending(t, database, task.ID)["supervisor_told"] == true {
 		t.Fatal("busy supervisor received an unchecked rendered relay or a false acknowledgment")

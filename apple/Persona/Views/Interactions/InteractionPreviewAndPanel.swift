@@ -91,8 +91,14 @@ extension Interaction {
         return session.agentLabel
     }
 
-    /// The line under a card's title in a list: its session's title; a sessionless card says where it comes from.
+    /// The line under a card's title in a list: its session's title; a sessionless card says where it comes from. A bot's
+    /// says which of its chats asks (#50237), by the caller's name for it from the session's own row when it has one.
     func placeLine(machine: String?, sessionTitleOverride: String? = nil) -> String {
+        if botName != nil {
+            let chat = sessionTitleOverride ?? botChatName(nil)
+            if requestHomeKey != sessionKey, let chat { return botPlace(in: chat) }
+            return [chat, machine].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        }
         if requestHomeKey != sessionKey {
             let title = sessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if foldedAs == SideFold.side || foldedSide != nil, !title.isEmpty {
@@ -306,25 +312,62 @@ struct SendingMark: View {
     }
 }
 
-/// What the hub says about delivery while it still holds the question (#18270).
+/// What the hub says about delivery while it still holds the question (#18270, #19397).
 struct AnswerDeliveryRow: View {
-    var delivery: AnswerDelivery
+    var interaction: Interaction
+    var canInterrupt = false
+    var interrupting = false
+    var onSend: () -> Void = {}
+
+    private var queuedAt: Date? {
+        guard interaction.answerDeliveryState == .queued,
+              let at = interaction.answerQueuedAt, at.isMeaningful else { return nil }
+        return at
+    }
+
+    private var showsInterruptButton: Bool {
+        canInterrupt && interaction.canInterruptQueuedAnswer
+    }
 
     var body: some View {
-        Text(message)
+        if showsInterruptButton {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                statusText
+                Button(action: onSend) {
+                    HStack(spacing: Theme.Space.xs) {
+                        if interrupting {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Text("Interrupt and deliver")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .themedButton()
+                .controlSize(.small)
+                .disabled(interrupting)
+                .accessibilityIdentifier("answer-delivery-interrupt")
+            }
+        } else {
+            statusText
+        }
+    }
+
+    @ViewBuilder private var statusText: some View {
+        if queuedAt != nil {
+            VisibleTimelineView(interval: 1) { now in
+                statusLabel(now: now)
+            }
+        } else {
+            statusLabel(now: .now)
+        }
+    }
+
+    private func statusLabel(now: Date) -> some View {
+        Text(AnswerDelivery.statusLine(for: interaction, now: now) ?? "")
             .font(Theme.Font.caption)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityIdentifier("answer-delivery")
-    }
-
-    private var message: LocalizedStringKey {
-        switch delivery {
-        case .queued: "The answer is queued. It will be delivered when the Agent is idle."
-        case .unconfirmed: "Codex did not confirm the answer. Check the conversation or terminal before trying again."
-        case .inputDraft: "The terminal has a draft. Send or clear it there, then submit your answer again."
-        case .dialogOpen: "The terminal is waiting for a choice. Resolve it there, then submit your answer again."
-        }
     }
 }
 
@@ -406,7 +449,8 @@ extension InteractionPreviewCard {
     var title: String {
         if interaction.heldMessage != nil { return HeldMessage.kicker }
         if interaction.kind == .screen, let d = interaction.screenDialog {
-            return d.commandAsk != nil ? String(localized: "\(agentLabel) Is Waiting for Your Approval") : String(localized: "\(agentLabel) Has a Question")
+            let who = interaction.botName ?? agentLabel
+            return d.commandAsk != nil ? String(localized: "\(who) Is Waiting for Your Approval") : String(localized: "\(who) Has a Question")
         }
         return interaction.title
     }
@@ -432,6 +476,30 @@ extension InteractionPreviewCard {
     nonisolated static func permissionPresentation(for interaction: Interaction) -> QuickPermissionPresentation {
         guard interaction.requiresInput else { return .quickAllowDeny }
         return interaction.requiresFieldInput ? .openToFillIn : .openToReview
+    }
+
+    var canInterruptQueuedAnswer: Bool {
+        interaction.answerableHere
+            && (blocked ?? interaction.codexSourceBlock) == nil
+            && interaction.canInterruptQueuedAnswer
+            && model.canAnswer(interaction)
+    }
+
+    var isInterruptingQueuedAnswer: Bool {
+        interruptingUID == interaction.uid || model.isInterruptingAnswer(interaction.uid)
+    }
+
+    func sendQueuedInterrupt() {
+        guard canInterruptQueuedAnswer, !isInterruptingQueuedAnswer else { return }
+        Haptics.tap()
+        let uid = interaction.uid
+        interruptingUID = uid
+        Task {
+            defer {
+                if interruptingUID == uid { interruptingUID = nil }
+            }
+            await model.interruptQueuedAnswer(interaction)
+        }
     }
 }
 
@@ -581,6 +649,31 @@ extension InteractionPanel {
         }
     }
 
+    var canInterruptQueuedAnswer: Bool {
+        interaction.answerableHere
+            && !isLocked
+            && !isCardToRead
+            && interaction.canInterruptQueuedAnswer
+            && model.canAnswer(interaction)
+    }
+
+    var isInterruptingQueuedAnswer: Bool {
+        interruptingUID == interaction.uid || model.isInterruptingAnswer(interaction.uid)
+    }
+
+    func sendQueuedInterrupt() {
+        guard canInterruptQueuedAnswer, !isInterruptingQueuedAnswer else { return }
+        Haptics.tap()
+        let uid = interaction.uid
+        interruptingUID = uid
+        Task {
+            defer {
+                if interruptingUID == uid { interruptingUID = nil }
+            }
+            await model.interruptQueuedAnswer(interaction)
+        }
+    }
+
     func toggleFold() {
         Haptics.tap()
         if let dock { return dock.collapse() }
@@ -663,7 +756,8 @@ extension InteractionPanel {
             return String(localized: "The Agent Has Several Questions")
         }
         if interaction.kind == .screen, let d = interaction.screenDialog {
-            let name = model.session(interaction.sessionKey)?.agentLabel ?? "Claude"
+            let session = model.session(interaction.sessionKey)
+            let name = interaction.botName ?? session?.botName ?? session?.agentLabel ?? "Claude"
             return d.commandAsk != nil ? String(localized: "\(name) Is Waiting for Your Approval") : String(localized: "\(name) Has a Question")
         }
         return interaction.title(session: interaction.namesOnlyEngine ? model.session(interaction.sessionKey) : nil)

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -38,7 +40,7 @@ func TestSessionStartSpeedRefusalsPrecedeStartup(t *testing.T) {
 		{name: "agy work agent", speed: "fast", launcher: agyAgent, want: "agent_speed_unsupported"},
 		{name: "external adapter", speed: "fast", launcher: external, want: "agent_speed_unsupported"},
 		{name: "Claude desktop app", speed: "fast", launcher: claudeDesktopLauncher, want: "agent_speed_unsupported"},
-		{name: "Codex desktop app", speed: "fast", launcher: codexAppLauncher, want: "agent_speed_unsupported"},
+		{name: "Codex desktop app", speed: "fast", launcher: codexdesktop.Launcher, want: "agent_speed_unsupported"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, home := testNode(t)
@@ -204,15 +206,9 @@ func startSpeedFunction(t *testing.T, name, invocation string) {
 		t.Skip("no login shell")
 	}
 	shellLaunchers(t, name)
-	launcherCache.Lock()
-	oldSettings, oldScripts := launcherCache.settings, launcherCache.scripts
-	launcherCache.settings, launcherCache.scripts = map[string]string{}, map[string]string{}
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.settings, launcherCache.scripts = oldSettings, oldScripts
-		launcherCache.Unlock()
-	})
+	useTestDiscovery(t)
+	tkSetDiscoverySettings(map[string]string{})
+	tkSetDiscoveryScripts(map[string]string{})
 	home := os.Getenv("HOME")
 	zdotdir := os.Getenv("ZDOTDIR")
 	if zdotdir == "" {

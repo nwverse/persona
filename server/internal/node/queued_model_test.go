@@ -7,29 +7,20 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 const modelQueueTestPane = "w1:p1"
-
-func TestQueuedModelRestStatuses(t *testing.T) {
-	for status, want := range map[string]bool{
-		proto.StatusIdle: true, proto.StatusDone: true, proto.StatusInterrupted: true,
-		proto.StatusWorking: false, proto.StatusBlocked: false, proto.StatusUnknown: false,
-		proto.StatusOffline: false, "needs_you": false, "starting": false, "": false,
-	} {
-		if got := modelAtRest(status); got != want {
-			t.Errorf("modelAtRest(%q) = %v, want %v", status, got, want)
-		}
-	}
-}
 
 type modelQueueHost struct {
 	bareHost
@@ -98,11 +89,11 @@ func (h *modelQueueHost) typed() []string {
 	return append(slices.Clone(h.prompts), h.keys...)
 }
 
-func modelQueueFixture(t *testing.T, status string, record bool) (*Node, *modelQueueHost, func() []sessionState) {
+func modelQueueFixture(t *testing.T, status string, record bool) (*Node, *modelQueueHost, func() []recordtest.Row) {
 	t.Helper()
 	n, home := testNode(t)
-	n.modes, n.driving = map[string]sessionModes{}, map[string]bool{}
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	resetSettingsBook(n)
+	n.transcriptMetaCache.ClearMetaAndScans()
 	n.hooks = newHookTurns()
 	cwd := mkdir(t, filepath.Join(home, "project"))
 	f := &modelQueueHost{bareHost: bareHost{kind: host.Herdr}, agent: host.Agent{
@@ -111,28 +102,18 @@ func modelQueueFixture(t *testing.T, status string, record bool) (*Node, *modelQ
 	}}
 	n.hosts = host.NewRegistry(f)
 	f.setScreens(screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))
-	n.setPath(sidA, writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour), finishedTurn(cwd)...))
+	n.localTranscripts.Paths().SetNow(sidA, writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour), finishedTurn(cwd)...))
 	n.hooks.Agent(sidA, os.Getpid(), procStartMark(os.Getpid()), time.Now())
-	var mu sync.Mutex
-	var puts []sessionState
-	n.state.persist = func(_ string, state sessionState) {
-		mu.Lock()
-		defer mu.Unlock()
-		puts = append(puts, state)
-	}
+	saved := recordtest.Saves(n.state, sidA)
 	if record {
-		n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd, StartedAt: time.Now().Add(-time.Hour).UTC()})
+		recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd, StartedAt: time.Now().Add(-time.Hour).UTC()})
 	}
 	listSessions(t, n)
 	oldLook := modelLook
 	modelLook = time.Millisecond
 	t.Cleanup(func() { modelLook = oldLook })
 	t.Cleanup(func() { n.execution().Writes().Take(sidA)() })
-	return n, f, func() []sessionState {
-		mu.Lock()
-		defer mu.Unlock()
-		return slices.Clone(puts)
-	}
+	return n, f, saved
 }
 
 func queueTestModel(t *testing.T, n *Node, model string, effort string) map[string]any {
@@ -146,7 +127,7 @@ func queueTestModel(t *testing.T, n *Node, model string, effort string) map[stri
 
 func assertPendingModel(t *testing.T, n *Node, want string) *recordwire.QueuedModel {
 	t.Helper()
-	q := n.queuedModelOf(sidA)
+	q := n.switching().QueuedModel(sidA)
 	if q == nil || q.Model != want || q.Error != "" {
 		t.Fatalf("pending model = %+v, want %q without an error", q, want)
 	}
@@ -187,11 +168,11 @@ func claudeQueue(t *testing.T, status string, record bool) testkit.ModelQueue {
 		Request:         func(params map[string]any) (map[string]any, error) { return request(t, n, "session.modes", params) },
 		Queue:           func(model, effort string) map[string]any { return queueTestModel(t, n, model, effort) },
 		Pending:         func(want string) testkit.ModelPick { return *observedPick(assertPendingModel(t, n, want)) },
-		Queued:          func() *testkit.ModelPick { return observedPick(n.queuedModelOf(sidA)) },
+		Queued:          func() *testkit.ModelPick { return observedPick(n.switching().QueuedModel(sidA)) },
 		PickLauncher:    func() { pickTestLauncher(n) },
-		LauncherPending: func() bool { return n.pendingSwitch(sidA) != nil },
+		LauncherPending: func() bool { return n.switching().Pending(sidA) != nil },
 		Recorded: func() bool {
-			_, recorded := n.state.get(sidA)
+			_, recorded := recordtest.Get(n.state, sidA)
 			return recorded
 		},
 		ForgetProcess: func() { n.hooks.Forget(sidA) },
@@ -204,24 +185,24 @@ func claudeQueue(t *testing.T, status string, record bool) testkit.ModelQueue {
 		Rest:          func(status string) { n.atRest(sidA, status) },
 		DrainWrites:   func() { n.execution().Writes().Take(sidA)() },
 		RetryDelay: func() time.Duration {
-			s := n.switches()
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			return s.modelRetries[sidA].delay
+			if _, due := n.books().Picks().ObserveQueued(sidA, n.switching().QueuedModel(sidA).At, proto.StatusIdle); due {
+				return 0
+			}
+			return time.Second
 		},
-		Apply:       func() error { return n.applyQueuedModelLocked(t.Context(), sidA) },
+		Apply:       func() error { return n.terminalEdits().ApplyQueuedModelLocked(t.Context(), sidA) },
 		PickedModel: func() string { return n.pickedModel(sidA) },
 		Permission: func() string {
 			mode, _ := n.modesOf(sidA)
 			return mode
 		},
 		ReadLive:          func() { n.readLive(t.Context(), modelQueueTestPane) },
-		PermissionFailed:  func() bool { return n.switches().Permission(sidA).Failed() },
-		PendingPermission: func() string { return n.switches().Permission(sidA).Mode() },
-		RestartMode:       func() string { return n.switches().restartMode(sidA) },
-		PendingEffort:     func() string { return n.switches().EffortChange(sidA).Target() },
+		PermissionFailed:  func() bool { return n.books().Picks().Permission(sidA).Failed() },
+		PendingPermission: func() string { return n.books().Picks().Permission(sidA).Mode() },
+		RestartMode:       func() string { return n.books().Switches().Restarts().Ticket(sidA).Mode() },
+		PendingEffort:     func() string { return n.books().Picks().EffortChange(sidA).Target() },
 		MakeReadonly: func() {
-			n.state.update(sidA, func(st *sessionState) bool {
+			recordtest.Edit(n.state, sidA, func(st *recordtest.Row) bool {
 				st.DispatchReadonly = true
 				return true
 			})
@@ -230,9 +211,41 @@ func claudeQueue(t *testing.T, status string, record bool) testkit.ModelQueue {
 	}
 }
 
+// passingLauncher is a session whose launcher checks all pass: its fake host cannot start an agent.
+type passingLauncher struct{ switchSessions }
+
+func (s passingLauncher) Site(context.Context, string) (switchflow.Site, error) {
+	a, _ := s.n.agent(sidA)
+	h, ref, err := s.n.paneHost(a.PaneID)
+	return switchflow.NewSite(a, foregroundHost{h}, ref), err
+}
+
+// foregroundHost says what runs in front, as a host whose agents switch does.
+type foregroundHost struct{ host.Host }
+
+func (foregroundHost) PaneForeground(context.Context, host.PaneRef) ([]string, error) {
+	return nil, nil
+}
+
+func (passingLauncher) LauncherCLI(context.Context, string) (string, error) { return "claude", nil }
+func (s passingLauncher) CLI(string) switchflow.CLI {
+	c := claudeCLI{plainCLI{s.n}}
+	return switchflow.NewCLI("claude", "Claude Code", c, c, plannedLauncher{c}, c)
+}
+
+type plannedLauncher struct{ claudeCLI }
+
+func (plannedLauncher) PlanLauncher(context.Context, string, switchflow.Site, proto.PendingSwitch) (string, switchflow.Relaunch, error) {
+	return "/w", claudeRelaunch{}, nil
+}
+
 func pickTestLauncher(n *Node) {
-	defer n.execution().Writes().Take(sidA)()
-	n.putPendingSwitch(sidA, &proto.PendingSwitch{Launcher: "work", At: time.Now()})
+	b := n.books()
+	flow := switchflow.New(b.Switches(), b.Picks(), n.state, &n.panes, n.execution(), passingLauncher{switchSessions{n}}, switchTerminals{n: n},
+		switchConnection{n}, stopWait, n.logf)
+	if _, err := flow.Pick(context.Background(), sidA, "work", "", "", ""); err != nil {
+		panic(err)
+	}
 }
 
 func TestQueuedModelPickCancelAndLauncherExclusion(t *testing.T) {
@@ -248,7 +261,7 @@ func TestQueuedModelPickCancelAndLauncherExclusion(t *testing.T) {
 	}
 	saved := persisted()
 	raw, err := json.Marshal(saved[len(saved)-1])
-	var restored sessionState
+	var restored recordtest.Row
 	if err != nil || json.Unmarshal(raw, &restored) != nil || restored.PendingModel == nil ||
 		restored.PendingModel.Model != "opus" || restored.PendingModel.PID == 0 || restored.PendingSwitch != nil {
 		t.Fatalf("queued record did not round trip: %s, %v", raw, err)
@@ -256,17 +269,17 @@ func TestQueuedModelPickCancelAndLauncherExclusion(t *testing.T) {
 	queueTestModel(t, n, "haiku", "")
 	assertPendingModel(t, n, "haiku")
 	pickTestLauncher(n)
-	if n.queuedModelOf(sidA) != nil || n.pendingSwitch(sidA) == nil {
+	if n.switching().QueuedModel(sidA) != nil || n.switching().Pending(sidA) == nil {
 		t.Fatal("launcher pick did not replace the model queue")
 	}
 	queueTestModel(t, n, "opus", "")
 	reply, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "cancel_queued_model": true})
-	if err != nil || reply["cancelled"] != true || n.queuedModelOf(sidA) != nil {
+	if err != nil || reply["cancelled"] != true || n.switching().QueuedModel(sidA) != nil {
 		t.Fatalf("cancel = %v, %v", reply, err)
 	}
 	n.noteModel(sidA, "sonnet", n.transcriptModel(sidA))
 	queueTestModel(t, n, "opus", "")
-	if reply := queueTestModel(t, n, "sonnet", ""); reply["cancelled"] != true || n.queuedModelOf(sidA) != nil {
+	if reply := queueTestModel(t, n, "sonnet", ""); reply["cancelled"] != true || n.switching().QueuedModel(sidA) != nil {
 		t.Fatalf("reselecting the running model = %v", reply)
 	}
 	if got := f.typed(); len(got) != 0 {
@@ -279,11 +292,11 @@ func TestQueuedFailedPickKeepsLauncherSwitch(t *testing.T) {
 	pickTestLauncher(n)
 	writes := len(persisted())
 	failed := (&recordwire.QueuedModel{Model: "opus", At: time.Now()}).Failed("unknown model")
-	n.putQueuedModel(sidA, failed)
-	if n.pendingSwitch(sidA) == nil {
+	n.switching().QueueModel(sidA, failed)
+	if n.switching().Pending(sidA) == nil {
 		t.Fatal("a failed model pick cleared the launcher switch")
 	}
-	st, ok := n.state.get(sidA)
+	st, ok := recordtest.Get(n.state, sidA)
 	if !ok || st.PendingSwitch == nil || st.PendingModel == nil || st.PendingModel.Error == "" {
 		t.Fatalf("record after failed pick = %+v ok=%v", st, ok)
 	}
@@ -295,9 +308,9 @@ func TestQueuedFailedPickKeepsLauncherSwitch(t *testing.T) {
 func TestQueuedModelSameInstanceDoesNotWrite(t *testing.T) {
 	n, _, persisted := modelQueueFixture(t, proto.StatusWorking, true)
 	q := &recordwire.QueuedModel{Model: "opus", At: time.Now()}
-	n.putQueuedModel(sidA, q)
+	n.switching().QueueModel(sidA, q)
 	writes := len(persisted())
-	n.putQueuedModel(sidA, q)
+	n.switching().QueueModel(sidA, q)
 	if got := len(persisted()); got != writes {
 		t.Fatalf("same queued instance wrote again: %d vs %d", got, writes)
 	}
@@ -324,12 +337,12 @@ func TestQueuedModelExpiration(t *testing.T) {
 	queueTestModel(t, n, "opus", "")
 	q := *assertPendingModel(t, n, "opus")
 	q.At = time.Now().Add(-24*time.Hour - time.Second)
-	n.state.queueModel(sidA, &q)
+	n.state.QueueModel(sidA, &q)
 	if row := rowOf(t, n, sidA); row.PendingModelValue() != nil {
 		t.Fatal("expired pick still on the row")
 	}
 	n.execution().Writes().Take(sidA)()
-	if n.queuedModelOf(sidA) != nil || len(f.typed()) != 0 {
+	if n.switching().QueuedModel(sidA) != nil || len(f.typed()) != 0 {
 		t.Fatal("expired pick was retained or typed")
 	}
 }
@@ -366,7 +379,7 @@ func TestQueuedModelAbandonsRefusedOrOfflinePick(t *testing.T) {
 		n.execution().Writes().Take(sidA)()
 		row := proto.Session{SessionID: sidA, Agent: "claude", Status: proto.StatusOffline}
 		n.decorateIn(&row, nil)
-		if q := row.PendingModelValue(); q == nil || q.Error != errQueuedModelGone.Error() {
+		if q := row.PendingModelValue(); q == nil || string(q.Error) != modelpool.ErrQueuedModelGone.Error() {
 			t.Fatalf("offline queue = %+v", q)
 		}
 		if r := n.resumeWith(sidA, sendOpts{}); r.execution.Model == "opus" || r.launcher != "claude" {
@@ -400,14 +413,11 @@ func TestQueuedModelDoesNotApplyWhileDriving(t *testing.T) {
 
 func TestQueuedModelRefusesGuestSessions(t *testing.T) {
 	n, f, _ := modelQueueFixture(t, proto.StatusWorking, true)
-	if n.state.revokedGuests == nil {
-		n.state.revokedGuests = map[string]revokedGuest{}
-	}
-	n.state.revokedGuests[sidA] = revokedGuest{kind: "meeting"}
+	n.state.RevokeGuest(sidA, sessionassistant.GuestMeeting, "")
 	if _, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "model": "opus", "effort": "high", "queue": true}); err == nil {
 		t.Fatal("queued a model change for a guest session")
 	}
-	if n.queuedModelOf(sidA) != nil {
+	if n.switching().QueuedModel(sidA) != nil {
 		t.Fatal("a guest pick was queued")
 	}
 	row := rowOf(t, n, sidA)

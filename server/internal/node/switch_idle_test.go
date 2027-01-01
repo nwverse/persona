@@ -3,6 +3,7 @@ package node
 import (
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"net"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -135,10 +137,10 @@ func TestSwitchIdleWithoutAHerdrServer(t *testing.T) {
 func idleRestartNode(t *testing.T) (*Node, *fakeHerdr, string) {
 	t.Helper()
 	n, f, home := restartedNode(t)
-	n.codices = newCodexRegistry()
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	fixtureCodexIndex(n.codices)
-	n.configureCodex(proto.CodexConfig{})
+	resetCodexPool(n)
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+	fixtureCodexIndex(n)
+	n.codexPool.Configure(proto.CodexConfig{})
 	n.stateReady, n.runtimes = make(chan struct{}), newRuntimeRegistry()
 	close(n.stateReady)
 	n.eng.botmuxSaid.Store(true)
@@ -166,9 +168,9 @@ func TestVerifySwitchIdleRestartGone(t *testing.T) {
 	}{{"agent", false, false, true}, {"assistant", true, false, true}, {"corrupt fail-closed", false, true, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, f, home := idleRestartNode(t)
-			st := n.state.Sessions[sidA]
+			st := recordtest.Of(n.state, sidA)
 			st.RuntimeAssistant = tc.asst
-			n.state.Sessions[sidA] = st
+			recordtest.Set(n.state, sidA, st)
 			if tc.corrupt {
 				writeFile(t, filepath.Join(mkdir(t, filepath.Join(home, ".claude", "sessions")), "23456.json"), "{corrupt")
 			}
@@ -197,7 +199,7 @@ func TestNoHerdrServerIsNoEvidenceForCleanUp(t *testing.T) {
 	if !n.verifySwitchIdle(t.Context()) {
 		t.Fatal("the idle check does not take it for no terminals")
 	}
-	if err := n.refreshHostInventory(t.Context(), true); err == nil || errors.Is(err, host.ErrNotRunning) {
+	if err := n.RefreshHostInventory(t.Context(), true); err == nil || errors.Is(err, host.ErrNotRunning) {
 		t.Fatalf("the strict inventory: %v, want it refused", err)
 	}
 	if n.workspaceLaunchStopped(t.Context(), cwd, sidA, true, false) || (localWorkspaceHost{n}).Refresh(t.Context()) == nil {

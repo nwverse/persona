@@ -81,12 +81,22 @@ type fakeHost struct {
 	e       *kb.Engine
 	words   map[string][]string
 	machine map[string]string
+	changed *[]boundChange
+}
+
+type boundChange struct {
+	id, slug string
 }
 
 func (h fakeHost) Store() Store                               { return h.st }
 func (h fakeHost) Engine(context.Context) (*kb.Engine, error) { return h.e, nil }
 func (h fakeHost) Conversation(_ context.Context, id string) (string, []string, error) {
 	return h.machine[id], h.words[id], nil
+}
+func (h fakeHost) ProjectChanged(_ context.Context, id, slug string) {
+	if h.changed != nil {
+		*h.changed = append(*h.changed, boundChange{id, slug})
+	}
 }
 
 func newFakeHost(t *testing.T) fakeHost {

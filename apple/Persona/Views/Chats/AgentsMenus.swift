@@ -597,8 +597,17 @@ struct AgentsGroupingMenu: View, Equatable {
 /// tile, the name a level above the headers under it, how many there are, and a forward chevron, since it opens a page
 /// rather than folding. A lone capsule under the quick filters read as left over once the grouping joined the filter bar.
 struct AgentsPersonalHeading: View {
+    /// "2 need you, 12 agents": what waits first.
+    static func spoken(count: Int?, waiting: Int) -> String {
+        [waiting > 0 ? StateName.count(.needsYou, waiting) : nil, count.map { String(localized: "\($0) agents") }]
+            .compactMap { $0 }.joined(separator: ", ")
+    }
+
+
     /// How many personal agent conversations there are; nil while unknown.
     var count: Int?
+    /// How many of its bots wait for the user (`PersonalAgentEntryModel.waiting`).
+    var waiting = 0
     var open: () -> Void
     @Environment(\.compactList) private var compact
 
@@ -625,6 +634,12 @@ struct AgentsPersonalHeading: View {
                             .foregroundStyle(Color.secondary)
                             .contentTransition(.numericText(value: Double(count)))
                     }
+                    if waiting > 0 {
+                        Text(StateName.count(.needsYou, waiting))
+                            .font(compact ? CompactList.metaStrong : Theme.Font.labelHeavy)
+                            .foregroundStyle(StatusPalette.needsYou.text)
+                            .lineLimit(1)
+                    }
                 }
                 Spacer(minLength: Theme.Space.xs)
                 ThemedIcon(Theme.Icon.forward)
@@ -638,7 +653,7 @@ struct AgentsPersonalHeading: View {
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(String(localized: "Bots"))
-        .accessibilityValue(count.map { String(localized: "\($0) agents") } ?? "")
+        .accessibilityValue(Self.spoken(count: count, waiting: waiting))
         .accessibilityAddTraits(.isButton)
         .accessibilityIdentifier("agents.personal")
     }

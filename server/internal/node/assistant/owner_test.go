@@ -135,6 +135,19 @@ func TestAKeyNeverStandsBesideALaterName(t *testing.T) {
 	}
 }
 
+// A warm process that exited before it was kept has looked for itself here already: kept now, it would stay for good.
+func TestAnExitedProcessIsNotKeptWarm(t *testing.T) {
+	var o Owner
+	p, next := newProcess(agentexec.ProcessStart{}), newProcess(agentexec.ProcessStart{})
+	p.WaitedFor()
+	if o.KeepSpare(p) || o.Spare() != nil {
+		t.Fatal("an exited process is kept warm")
+	}
+	if !o.KeepSpare(next) || o.KeepSpare(newProcess(agentexec.ProcessStart{})) || o.Spare() != next {
+		t.Fatal("the first of two warm processes is the one kept")
+	}
+}
+
 // Writers hold the Node's mutex, here outer; readers hold nothing. Whatever they read while a conversation is named,
 // replaced or drained is one state of the tables, and what is left is what the writers did in turn. Run with -race.
 func TestOwnerAnswersWhileItsTablesChange(t *testing.T) {
@@ -177,8 +190,11 @@ func TestOwnerAnswersWhileItsTablesChange(t *testing.T) {
 				clear(sessions)
 				clear(keys)
 			case 5:
-				o.KeepSpare(p)
-				spare = p
+				if kept := o.KeepSpare(p); kept != (spare == nil) {
+					panic("a warm process took another's place")
+				} else if kept {
+					spare = p
+				}
 			case 6:
 				if o.TakeSpare() != spare {
 					panic("took another spare")
@@ -220,4 +236,22 @@ func TestOwnerAnswersWhileItsTablesChange(t *testing.T) {
 			rt.Fatalf("the tables are not what was done to them: %d sessions, %d keys", o.Count(), len(o.Keys()))
 		}
 	})
+}
+
+// A rewind that waited in vain for a process to end puts it back. Its exit may have come just then: it looked for the
+// process here already, so nothing would ever take it out again.
+func TestARewindPutsBackOnlyAProcessThatRuns(t *testing.T) {
+	var o Owner
+	exited, runs, other := newProcess(agentexec.ProcessStart{ID: "conv"}), newProcess(agentexec.ProcessStart{ID: "conv"}), newProcess(agentexec.ProcessStart{ID: "conv"})
+	exited.WaitedFor() // its group is still being swept: Exited is open
+	if o.StaysAfterRewind("conv", exited); o.Has("conv") {
+		t.Fatal("a rewind restored an exited process")
+	}
+	if o.StaysAfterRewind("conv", runs); o.Session("conv") != runs {
+		t.Fatal("the process that did not end lost its conversation")
+	}
+	o.Register("conv", "", other)
+	if o.StaysAfterRewind("conv", runs); o.Session("conv") != other {
+		t.Fatal("a rewind took the conversation from the process that has it")
+	}
 }

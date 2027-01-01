@@ -438,7 +438,7 @@
   padding: 24px;
 }
 .share-wm-center-text {
-  font-size: var(--share-wm-center-size, 2rem);
+  font-size: calc(var(--share-wm-center-size, 2rem) * var(--text-scale, 1));
   font-weight: 700;
   letter-spacing: 0.14em;
   transform: rotate(-22deg);

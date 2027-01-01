@@ -22,7 +22,7 @@ A computer you only chat from, or use another computer's Agents from, needs no L
 | --- | --- | --- | --- |
 | Install | `scripts/app/mac-link.sh install` builds the App with its helpers and registers both services | `persona-link install` or the release install command | `persona-link install --personad <personad.exe>` |
 | Connector | launchd `com.persona.link`, running `~/.persona/bin/persona-link` | systemd user `persona-link.service` | Scheduled task `Persona Link` and its supervisor |
-| Resident node | launchd `com.persona.node`, a separate service | systemd user `personad-node` | The same scheduled task |
+| Resident node | launchd `com.persona.node`, a separate service | systemd user `persona-node` | The same scheduled task |
 | Management | The menu bar App "Persona Link", or the CLI | The CLI | The tray icon, or the CLI |
 
 The connector always reads `PERSONA_HOME` in its service environment, otherwise its default data directory. Quitting the menu bar App or the tray does not stop the connector: the service keeps the computer reachable either way.
@@ -361,6 +361,29 @@ location /<prefix>/ {
 **Trade-off**: pinning trusts one hub public key; system trust trusts every CA in the system. Any CA that signs for this domain (a compromised or mistaken CA, or device management able to install roots on this computer) can impersonate the hub,
 obtain this computer's link credentials and connect hub streams to its resident node. This is the same as accessing the web app in a browser: better than plaintext, weaker than pinning. The proxy-to-hub hop is plaintext and must be on a trusted network (same machine or LAN).
 Prefer the hub's own TLS and fingerprint when possible; when hub TLS is enabled, pairing links always carry `fp` and won't use system trust.
+
+### Cloudflare Access service tokens
+
+If [Cloudflare Access](network.md#behind-cloudflare-access) protects the reverse proxy, configure the service token
+on the computer **before pairing**. Use a pairing link with system trust. Leave this setting empty for ordinary hubs.
+
+Supply the client ID on the first line and the secret on the second through a pipe or a private file.
+For example, with a file readable only by you, run
+
+```sh
+persona-link access set https://gateway.example CF-Access < service-token.txt
+persona-link access
+```
+
+Use the HTTPS origin alone, including any nonstandard port. Keep the path prefix in the pairing link.
+The header prefix `CF-Access` selects `CF-Access-Client-Id` and `CF-Access-Client-Secret`. Link adds these headers
+only to that origin's pairing request, health probes and control and stream WebSocket upgrades. It checks the
+certificate and hostname, rejects redirects and keeps Persona's pairing and device authentication. Pinned
+connections and passive mode never send the service token.
+
+Link stores one token in the private `link.json` (0600) across pairings. The command shows only the origin.
+Repeat `set` with new input to rotate it, or run `persona-link access clear` to remove it. Active Link reconnects
+on its next configuration check. Revoke the old token at the gateway separately.
 
 ## Outbound proxy
 

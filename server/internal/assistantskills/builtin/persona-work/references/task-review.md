@@ -28,7 +28,7 @@
 
 ## `rework`
 
-- `note` holds concrete instructions for the Agent, in the owner's language.
+- `note` is in the owner's language. Match the task's executing role `briefing_style` (shown as `brief: outcome` or `brief: guided` in the role snapshot): for `outcome` roles write only the unmet goal, a real counterexample, the red lines and acceptance criteria; do not prescribe the fix, file layout or step order. For `guided` roles you may spell out the steps. If the role has no explicit style or you cannot tell it, keep the previous concrete-instruction style. The Agent first decides whether this is a single-point omission or a design problem and reports its basis; only ask for the same-class check when the cause is design-level.
 - `rework_kind`: `external_input` for external review, conflict or owner scope changes (skips the stalled cap); `substantive_new` for a new issue after progress (resets stalled count); `repeated_error`, `low_roi_edge` or omission count toward the stalled cap. At most 10 rounds total.
 - With `substantive_new`, set `quality_defect: true` for an unmet existing criterion or a worker-introduced defect. It counts toward model escalation. Use `needs_user` for pending approval.
 
@@ -58,6 +58,7 @@
 
 ## `parked`
 
+- Parking does not interrupt a running Agent. For external waits, `task_review` refuses to park if any Agent is still executing a turn, has background or queued work, or cannot be confirmed idle.
 - For queryable external status (config, releases, CI, PRs, approvals), prefer read-only `evidence.watch` (`kind: watch`). Example: `watch: {machine: "computer", command: "gh run view 42 --json status", trigger: "changed"}`.
 - To accept a timed recheck if the watch needs approval, set `recheck_url_if_approval_required` to the job's source URL and give an explicit `until`. The receipt has `watch_fallback: "approval_required"` and the recheck time.
 

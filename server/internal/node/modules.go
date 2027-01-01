@@ -3,11 +3,14 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"sync/atomic"
 
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/node/screenport"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // hubModules is the run-time module switch as this computer's hub announced it (node.configure's hub_features, by the
@@ -46,8 +49,8 @@ func (n *Node) applyHubModules(features []string) {
 	changed, terms := n.syncExtraEngineHostsLocked(on)
 	n.eng.use.Unlock()
 
-	if !screenport.On(nodeModules()) {
-		n.endScreenLinks()
+	if !screenLinksOn() {
+		n.links.EndAll()
 		screenport.EndAll(n.media)
 	}
 	if wasOn != on {
@@ -56,52 +59,23 @@ func (n *Node) applyHubModules(features []string) {
 		default:
 		}
 	}
-	n.finishTermStreams(terms, "the machine's terminal engine is unavailable: module engines-extra is switched off")
+	n.terms.End(n.peer, terms, "the machine's terminal engine is unavailable: module engines-extra is switched off")
 	if changed && !n.sessionListingPending.Load() {
 		n.publishSessionsSoon()
 	}
 }
 
+func screenLinksOn() bool { return screenport.On(nodeModules()) }
+
 // screenLinks are the screen-share module's sessions (screenport), nil when this build has none or the hub switched
 // the module off: a live screen is then the plain relayed stream, as in a build without it.
-func (n *Node) screenLinks() screenport.Links {
-	if n.links == nil || !screenport.On(nodeModules()) {
-		return nil
-	}
-	return n.links
+func (n *Node) screenLinks() screenport.Links { return n.links.Active(screenLinksOn()) }
+
+// BindScreenProvider lets the host offer an owner-approved source after node.configure.
+// Stop it on deselection. A guest cannot bind itself or choose the approved machine.
+func (n *Node) BindScreenProvider(selected wireids.MachineID, dial func(context.Context) (net.Conn, error)) (func(), bool) {
+	return n.links.BindProvider(screenLinksOn, selected, dial)
 }
-
-func (n *Node) screenSession(pair string) screenport.Session {
-	if links := n.screenLinks(); links != nil {
-		return links.Get(pair)
-	}
-	return nil
-}
-
-func (n *Node) endScreenLinks() {
-	n.linksMu.Lock()
-	defer n.linksMu.Unlock()
-	if n.links != nil {
-		n.links.EndAll()
-	}
-}
-
-// nodeScreenHost adapts the live Node to screenport.Host for the screen-share module's per-node service. Every method
-// reads n lazily: n.streams is created when the node starts serving, after New builds the media service.
-type nodeScreenHost struct{ n *Node }
-
-func (h *nodeScreenHost) Logf() func(string, ...any) {
-	if h.n.logger != nil {
-		return h.n.logger.Printf
-	}
-	return func(string, ...any) {}
-}
-
-func (h *nodeScreenHost) Streams() screenport.StreamHost { return h.n.streams }
-
-func (h *nodeScreenHost) AwakeWatch() func() { return awake.watch() }
-
-func (h *nodeScreenHost) Session(pair string) screenport.Session { return h.n.screenSession(pair) }
 
 // screenMedia returns the per-node screen-share media service when this build has the module and the hub has it on;
 // nil in a trimmed build or after the switch turns it off. Callers treat nil as "plain RFB relay only".
@@ -125,10 +99,13 @@ func init() {
 	nodeRPC("screen.helper_install", func(n *Node, ctx context.Context, params json.RawMessage) (any, error) {
 		return n.screenMethod(ctx, "screen.helper_install", params)
 	})
+	nodeRPC("preview.rtc.signal", func(n *Node, ctx context.Context, sig nodeproto.PreviewRTCSignal) (nodeproto.PreviewRTCSignalResult, error) {
+		return screenport.PreviewRTCSignal(n.screenMedia(), ctx, sig)
+	})
 }
 
 // screenVideoStatus is the computer/browser screen_video status through the module's Status port; nil when the
-// screen-share module is absent or switched off. screen_input stays a core status (inputhelper.go).
+// screen-share module is absent or switched off. screen_input stays a core status (machineops/inputhelper).
 func screenVideoStatus(ctx context.Context) *proto.ScreenVideo {
 	st := screenport.StatusFor(nodeModules())
 	if st == nil {

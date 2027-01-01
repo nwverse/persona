@@ -238,7 +238,8 @@ type (
 		Items []kbwire.Item `json:"items"`
 	}
 	DocTitleParams struct {
-		URL string `json:"url"`
+		URL     string `json:"url"`
+		Account string `json:"account,omitempty"`
 	}
 	DocTitleResult struct {
 		Title string `json:"title"`

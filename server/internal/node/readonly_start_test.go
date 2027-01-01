@@ -20,8 +20,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/mcpserver"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -46,14 +49,15 @@ func bindReadonlyReport(t *testing.T, n *Node, pane, session string) string {
 	n.mu.Unlock()
 	tok, err := n.issueReadonlyReports()
 	mustNoErr(t, err)
-	n.panes.BindGrant(n.paneGrants(), tok, pane, session)
+	n.panes.BindGrant(n.paneGrants(), tok, pane, session, 0)
 	return tok
 }
 
 func TestReadOnlyCodexLauncherDiscovery(t *testing.T) {
 	skipPOSIXOnWindows(t, "codex launchers from ~/.zshrc and PATH scripts")
 	t.Run("zshrc", func(t *testing.T) {
-		list := byName(listFrom(t, "alias codex-unsafe='codex --yolo'\nalias codex-safe='codex --model example'\n"))
+		rows, _, _, _ := localShell.Merge(asNode(t, "alias codex-unsafe='codex --yolo'\nalias codex-safe='codex --model example'\n", launchers.ListScript))
+		list := byName(rows)
 		if !list["codex-unsafe"].ReadonlyUnsupported || list["codex-safe"].Agent != "codex" || list["codex-safe"].ReadonlyUnsupported {
 			t.Fatalf("shell launchers: %+v", list)
 		}
@@ -63,12 +67,12 @@ func TestReadOnlyCodexLauncherDiscovery(t *testing.T) {
 		bad := filepath.Join(dir, "codex-unsafe")
 		writeScript(t, bad, "#!/bin/sh\nexec codex -c sandbox_mode=workspace-write \"$@\"\n", 0o755)
 		writeScript(t, filepath.Join(dir, "codex-safe"), "#!/bin/sh\nexec codex --model example \"$@\"\n", 0o755)
-		list, _, _ := pathLaunchers(dir, nil)
+		list, _, _ := launchers.ScanPath(dir, nil)
 		byName := byName(list)
 		if !byName["codex-unsafe"].ReadonlyUnsupported || byName["codex-safe"].Source != "path" || byName["codex-safe"].ReadonlyUnsupported {
 			t.Fatalf("PATH launchers: %+v", list)
 		}
-		if !codexPathReadonlyUnsupported(bad) || codexPathReadonlyUnsupported(filepath.Join(dir, "codex-safe")) {
+		if !launchers.CodexPathReadonlyUnsupported(bad) || launchers.CodexPathReadonlyUnsupported(filepath.Join(dir, "codex-safe")) {
 			t.Fatal("read-only start disagrees with PATH discovery")
 		}
 	})
@@ -124,7 +128,7 @@ func TestReadOnlyCodexTerminalStart(t *testing.T) {
 			if tc.mode == "plan" {
 				wantMode = "plan"
 			}
-			if st, _ := n.state.get(startThread); st.AppMode != wantMode {
+			if st, _ := recordtest.Get(n.state, startThread); st.AppMode != wantMode {
 				t.Fatalf("saved mode = %q, want %q", st.AppMode, wantMode)
 			}
 		})
@@ -221,7 +225,7 @@ func TestReadonlyReportingWorkerMCP(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "mcp")
-	cmd.Env = append(withoutEnv(os.Environ(), []string{"HOME", "PERSONA_HOME"}), "HOME="+home, "PERSONA_HOME="+readonlyHome,
+	cmd.Env = append(modelswitch.WithoutEnv(os.Environ(), []string{"HOME", "PERSONA_HOME"}), "HOME="+home, "PERSONA_HOME="+readonlyHome,
 		nodeclient.ReadonlyReportTokenEnv+"="+token,
 		"PERSONA_TOOL_SET="+assistantwire.ReadonlyReportsToolSet, "PERSONA_A2A_TOKEN=", "PERSONA_ASSISTANT=0",
 		"PERSONA_SESSION_ID=forged", "PERSONA_MCP_EXCLUDE_A2A=0", nodeclient.HerdrPaneEnv+"=w9:p9",
@@ -286,7 +290,7 @@ func sweepNode(t *testing.T, look func(*Node)) (n *Node, row host.Agent, token, 
 	root := t.TempDir()
 	writeThread(t, root, remoteOther, n.home, "hi")
 	home = canonicalCodexHome(filepath.Join(root, ".codex"), n.home)
-	n.configureCodex(proto.CodexConfig{Homes: []string{home}})
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{home}})
 	n.hosts = host.NewRegistry(newSetHost(host.Orca), newSetHost(host.Botmux))
 	glob := rolloutGlob
 	t.Cleanup(func() { rolloutGlob = glob })
@@ -389,7 +393,7 @@ func TestReadonlyGrantOfAPaneBoundDuringAScanStays(t *testing.T) {
 	n, row, _, home := sweepNode(t, func(n *Node) {
 		n.panes.Promote(n.paneGrants(), w, thread, time.Now())
 	})
-	thread = n.registerCodex(home, remoteOther, rolloutPath(home, remoteOther))
+	thread = n.codexPool.Register(home, remoteOther, rolloutPath(home, remoteOther))
 	token, err := n.issueReadonlyReports()
 	mustNoErr(t, err)
 	n.panes.AddWait(n.paneGrants(), w, token)
@@ -430,7 +434,7 @@ func TestReadonlyGrantsFollowTheHostsThatAnswer(t *testing.T) {
 		t.Fatal("botmux off kept the grant of its pane, or ended one of a host that did not answer")
 	}
 	kept := true // as the switch ends the terminals, before the scan for its new list, which sweeps too
-	n.setTermStream(sidA, newTestStream(func() { kept = n.readonlyReports.Get().Has(waits) }, nil))
+	n.terms.Set(sidA, newTestStream(func() { kept = n.readonlyReports.Get().Has(waits) }, nil))
 	mustNoErr(t, n.useEngineChoice(t.Context(), proto.EngineChoice{Hosts: []string{}}))
 	if n.engLists.Wait(); kept {
 		t.Fatal("a switch of every host kept a grant of the old ones")
@@ -517,7 +521,7 @@ func TestReadOnlyCodexResume(t *testing.T) {
 			n, host, cwd := codexHistoryNode(t)
 			listSessions(t, n)
 			if tc.savedMode != "" {
-				n.state.put(startThread, sessionState{Launcher: "code-alias", Cwd: cwd, AppMode: tc.savedMode})
+				recordtest.Put(n.state, startThread, recordtest.Row{Launcher: "code-alias", Cwd: cwd, AppMode: tc.savedMode})
 			}
 			host.reset()
 			got := resumeFile(host, cwd)
@@ -555,7 +559,7 @@ func TestReadOnlyCodexResume(t *testing.T) {
 				t.Fatalf("resumed with %q and %q, want %q", file.Argv, file.Prompt, want)
 			}
 			requireReadonlyReportGrant(t, n, file.ReadonlyReportToken, startThread, wantMode)
-			if st, _ := n.state.get(startThread); st.AppMode != wantMode {
+			if st, _ := recordtest.Get(n.state, startThread); st.AppMode != wantMode {
 				t.Fatalf("resumed mode = %q, want %q", st.AppMode, wantMode)
 			}
 		})
@@ -736,5 +740,55 @@ func TestReadOnlyRuntimeStartReachesReadonlyRuntime(t *testing.T) {
 		if err := json.Unmarshal(raw, &start); err != nil || start["permission_mode"] != "plan" {
 			t.Fatalf("start lost the plan mode: %s (%v)", raw, err)
 		}
+	}
+}
+
+// A late Herdr restore reissue for a session that no longer owns its pane must
+// not move the pane back or revoke the grant the newer session holds. With an
+// empty pane (after a restart) the same atomic bind still grants the token.
+func TestReissueGrantDoesNotStealPaneOrRevokeNewGrant(t *testing.T) {
+	n, _, _ := startNode(t)
+	pane := "w1:p1"
+
+	// Session B owns the pane and holds its bound grant.
+	tokB := bindReadonlyReport(t, n, pane, sidB)
+
+	// A's restore token was issued (unbound) before the reissue arrives late.
+	lateA, err := n.readonlyReports.Make().Issue(n.bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if granted := n.reissueReadonlyGrant(lateA, pane, sidA, readonlyreport.ReissueGrace, time.Now); granted {
+		t.Fatal("the late reissue bound despite the pane being held by another session")
+	}
+	if got := boundTo(n, pane); got != sidB {
+		t.Fatalf("pane moved back to %q, want %s", got, sidB)
+	}
+	reg := n.readonlyReports.Get()
+	gB, ok := reg.Grant(tokB)
+	if !ok || gB.Session() != sidB || gB.Pane() != pane {
+		t.Fatalf("new session's grant was revoked or rebound: %+v ok=%v", gB, ok)
+	}
+	gA, ok := reg.Grant(lateA)
+	if !ok || gA.Session() != "" || gA.Pane() != "" {
+		t.Fatalf("late token must stay unbound, got %+v ok=%v", gA, ok)
+	}
+
+	// An empty pane after a restart binds the session and grants normally.
+	empty := "w1:p2"
+	tokC, err := n.readonlyReports.Make().Issue(n.bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if granted := n.reissueReadonlyGrant(tokC, empty, sidA, readonlyreport.ReissueGrace, time.Now); !granted {
+		t.Fatal("reissue to an empty pane was refused")
+	}
+	if got := boundTo(n, empty); got != sidA {
+		t.Fatalf("empty pane bound to %q, want %s", got, sidA)
+	}
+	gC, ok := reg.Grant(tokC)
+	if !ok || gC.Session() != sidA || gC.Pane() != empty {
+		t.Fatalf("restored grant not bound: %+v ok=%v", gC, ok)
 	}
 }

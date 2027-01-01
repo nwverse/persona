@@ -21,6 +21,10 @@ func TestMain(m *testing.M) {
 	if os.Getenv("SYNCSUCC_TEST_PLUGIN") == "" {
 		os.Exit(m.Run())
 	}
+	if at := os.Getenv("SYNCSUCC_TEST_SPEAKS"); at != "" {
+		_ = serve.Serve(context.Background(), os.Stdin, os.Stdout, speaking(at))
+		return
+	}
 	_ = serve.Serve(context.Background(), os.Stdin, os.Stdout, serve.Program{ID: "example", Version: "1.0.0",
 		Namespaces: map[string]serve.Handler{"lark_tokens": func(context.Context, string, json.RawMessage) (any, error) {
 			return wire.LarkTenantTokenResult{AccessToken: "synthetic", ExpiresIn: 7200}, nil
@@ -33,12 +37,19 @@ type callStarted struct {
 	command string
 	proc    *host.Proc
 	ctx     context.Context
+	// asked is called whenever the process is asked for.
+	asked func(*host.Proc)
 }
 
 func (r *callStarted) Record(_ context.Context, id string) (extension.Record, bool) {
 	return extension.Record{ID: id, Source: extension.SourceBuiltin, Granted: extension.Permissions{Storage: &extension.StoragePermission{}}}, true
 }
-func (r *callStarted) Proc(string) *host.Proc { return r.proc }
+func (r *callStarted) Proc(string) *host.Proc {
+	if r.asked != nil {
+		r.asked(r.proc)
+	}
+	return r.proc
+}
 func (r *callStarted) Apply(context.Context, string) error {
 	r.proc = host.Start(r.ctx, host.Spec{ID: "example", Name: "Example", RPC: true, OnCall: true, Command: r.command,
 		Env: []string{"SYNCSUCC_TEST_PLUGIN=1"}})
@@ -73,6 +84,33 @@ func TestStartRunsAProgramThatOnlyCallsStart(t *testing.T) {
 	defer cancel()
 	records, err := syncsucc.New(r, "example", errMissing).Start(ctx)
 	if err != nil || records == nil {
+		t.Fatalf("start: %v", err)
+	}
+}
+
+// The program that Start answers for still runs when its storage is opened, also when nothing else holds it.
+func TestStartKeepsTheProgramUntilItsStorageIsOpen(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newCallStarted(t, self)
+	r.asked = func(p *host.Proc) {
+		for limit := time.After(2 * time.Second); p.Run() != ""; { // it is up: give it time to end if it may
+			changes := p.Changes()
+			if p.Run() == "" {
+				return
+			}
+			select {
+			case <-changes:
+			case <-limit:
+				return
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	if records, err := syncsucc.New(r, "example", errMissing).Start(ctx); err != nil || records == nil {
 		t.Fatalf("start: %v", err)
 	}
 }

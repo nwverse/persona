@@ -7,7 +7,7 @@
 // Beside that single-pane surface the panel has a second, "Full view" (docs/integrations/terminal.md "Full herdr UI"): herdr's own
 // client with its sidebar, tabs and splits (terminal/FullTerminal.tsx). The header's switch chooses, and the two give
 // way to each other with a short slide and fade. Each surface draws its own controls into the header's slot.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { resumeAgent, useResume } from "../../lib/agent-resume";
 import { isStoppedAgent, sessionTitle, activityOf } from "../../lib/format";
@@ -15,6 +15,23 @@ import { machineWithHub } from "../../lib/mesh";
 import { registerShortcut } from "../../lib/shortcuts";
 import { getSession, useStore } from "../../lib/store";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { LINK_ROUTING_CHOOSE_MACHINE, projectLinkRouting } from "../link/link-routing-placements";
+
+const LinkRoutingPickerHost = lazy(() =>
+  import("../link/LinkRoutingPickerOverlay").then((m) => ({ default: m.LinkRoutingPickerHost })),
+);
+
+function TerminalLinkRoutingHost() {
+  const placements = usePublicUIPlacements();
+  const projection = useMemo(() => projectLinkRouting(placements, "regular"), [placements]);
+  return (
+    projection.showChooseMachine && (
+      <Suspense fallback={null}>
+        <LinkRoutingPickerHost data-ui-placement={LINK_ROUTING_CHOOSE_MACHINE} formFactor="regular" />
+      </Suspense>
+    )
+  );
+}
 import { NARROW, useMedia } from "../../lib/viewport";
 import { lineCount } from "../../lib/terminal";
 import { isPaneAddress } from "../../lib/terminals";
@@ -529,7 +546,7 @@ export function PaneTerminal({
             v?.dropping && "ring-2 ring-inset ring-accent",
           )}
         >
-          {snapshot?.unavailable && <p role="status" className="p-4 text-center text-ink-2">{t("chat-chatview.terminal_unsupported")}</p>}
+          {snapshot?.unavailable && <p role="status" className="p-4 text-center text-meta text-ink-2">{t("chat-chatview.terminal_unsupported")}</p>}
           {v && older.length > 0 && (
             <div className={cx("font-mono", !drawn && "w-max min-w-full")} style={rowsStyle(v.palette, v.fontFamily, v.fontSize)}>
               <DrawnRows rows={older} fold={drawn} fromEnd marks={v.marks} />
@@ -569,7 +586,7 @@ export function PaneTerminal({
                 <button
                   type="button"
                   onClick={() => feed.takeOver()}
-                  className="h-6 shrink-0 whitespace-nowrap rounded-chip bg-ink px-2.5 text-[12px] font-medium text-surface transition-transform duration-150 active:scale-[0.96]"
+                  className="min-h-6 shrink-0 whitespace-nowrap rounded-chip bg-ink px-2.5 py-0.5 text-label font-medium text-surface transition-transform duration-150 active:scale-[0.96]"
                 >
                   {t("session-terminalpanel.take_control")}
                 </button>
@@ -588,7 +605,7 @@ export function PaneTerminal({
             <button
               type="button"
               onClick={backToLatest}
-              className="pointer-events-auto inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-full bg-surface px-3 text-[12px] font-medium text-ink shadow-raised transition-transform duration-150 active:scale-[0.96]"
+              className="pointer-events-auto inline-flex min-h-7 items-center gap-1.5 whitespace-nowrap rounded-full bg-surface px-3 py-1 text-label font-medium text-ink shadow-raised transition-transform duration-150 active:scale-[0.96]"
               style={{ animation: "fade-up 180ms ease-out both" }}
             >
               <Icon name="arrowDown" size={13} />
@@ -818,6 +835,7 @@ export function TerminalPanel({
 
   return (
     <div ref={root} className="@container flex min-h-0 flex-1 flex-col">
+      <TerminalLinkRoutingHost />
       {standalone ? (
         <header data-terminal-header className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page/85 px-3 backdrop-blur-md">
           {onToggleSidebar && (
@@ -915,7 +933,7 @@ function ResumeLine({ mid, sid, closed }: { mid: string; sid: string; closed: bo
  */
 function HistoryStatus({ v, scheme, onLoad }: { v: FeedView; scheme?: "light" | "dark"; onLoad: () => void }) {
   const pill =
-    "inline-flex h-6 max-w-full items-center gap-1.5 self-end whitespace-nowrap rounded-full bg-surface/90 px-2.5 text-submeta text-ink-3 shadow-raised backdrop-blur-sm";
+    "inline-flex min-h-6 max-w-full items-center gap-1.5 self-end whitespace-nowrap rounded-full bg-surface/90 px-2.5 py-0.5 text-submeta text-ink-3 shadow-raised backdrop-blur-sm";
   const motion = { animation: "fade-in 160ms ease-out both" };
   if (v.loadingOlder) {
     const text = t("session-terminalpanel.loading_older");
@@ -997,7 +1015,7 @@ function ModeSwitch({ v, onChange }: { v: FeedView; onChange: (drive: boolean) =
       role="radiogroup"
       label={t("session-terminalpanel.mode_label")}
       data-grid={grid ? `${grid.cols}x${grid.rows}` : undefined}
-      className="flex h-7 shrink-0 items-center rounded-control p-0.5"
+      className="flex min-h-7 shrink-0 items-center rounded-control p-0.5"
       thumbClassName="rounded-chip"
     >
       {options.map(([label, value, title]) => {
@@ -1015,7 +1033,7 @@ function ModeSwitch({ v, onChange }: { v: FeedView; onChange: (drive: boolean) =
             title={title}
             onClick={() => onChange(value)}
             className={cx(
-              "relative z-[1] h-6 whitespace-nowrap rounded-chip px-2 text-label font-medium transition-colors duration-150",
+              "relative z-[1] min-h-6 whitespace-nowrap rounded-chip px-2 py-0.5 text-label font-medium transition-colors duration-150",
               drive === value ? (busy ? "text-ink-2" : "text-ink") : "text-ink-3 hover:text-ink",
             )}
           >

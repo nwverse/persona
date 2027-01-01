@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/utterance/utteranceadapt"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -57,25 +58,22 @@ func (h ownerWordsHost) TriageSetting(ctx context.Context, key string) []byte {
 	return h.s.settings(ctx).Modules.Of(key)
 }
 
-// sigOwnerWords tells a supervisor the owner's new words the triage attached to its task waiting on the owner (#29394).
-const sigOwnerWords = "owner_words"
-
 // Supervisor is where a supervision message about task goes ("" unsupervised); WakeSupervisor sends one (triage/wake.go).
 func (h ownerWordsHost) Supervisor(ctx context.Context, task string) string {
 	if t, ok := h.s.todoNow(task); ok && t.Supervision != nil {
-		return h.s.digestTarget(ctx, h.s.settings(ctx), superviseSignal{Todo: task, Kind: sigOwnerWords})
+		return h.s.digestTarget(ctx, h.s.settings(ctx), supervisequeue.Signal{Todo: task, Kind: supervisequeue.SigOwnerWords})
 	}
 	return ""
 }
 func (h ownerWordsHost) WakeSupervisor(task, key, detail string) {
-	h.s.signal(superviseSignal{Todo: task, Kind: sigOwnerWords, Key: key, Detail: detail})
+	h.s.signal(supervisequeue.Signal{Todo: task, Kind: supervisequeue.SigOwnerWords, Key: key, Detail: detail})
 }
 
 // TellLeader sends a direction's leader conversation the same message with no task (a standing instruction, #29466).
 func (h ownerWordsHost) TellLeader(ctx context.Context, direction, key, detail string) bool {
 	ok := h.s.validateSupervisorLead(ctx, direction) == nil // a current leader with a conversation of its own
 	if ok {
-		h.s.signal(superviseSignal{Kind: sigOwnerWords, To: direction, Key: key, Detail: detail})
+		h.s.signal(supervisequeue.Signal{Kind: supervisequeue.SigOwnerWords, To: direction, Key: key, Detail: detail})
 	}
 	return ok
 }
@@ -109,7 +107,7 @@ func (s *Service) searchOwnerLines(ctx context.Context, c proto.Session, rows []
 }
 
 func (h ownerWordsHost) AgentSessions(machine string, since time.Time) []proto.Session {
-	fm, known := h.s.fleetMachine(machine) // not under the devices' lock, where the filter runs
+	fm, known := h.s.fleetMachineByID(machine, false) // not under the devices' lock, where the filter runs
 	rows, _ := h.s.nodeSessionsWhere(machine, func(c *proto.Session) bool {
 		return !assistantRow(*c, fm, known) && !c.IsSubagent && !c.LogicalPlaceholder && !c.IsDeleted() &&
 			(c.UpdatedAt.IsZero() || !c.UpdatedAt.Before(since)) && runSpace(*c) != SpaceHealth
@@ -139,7 +137,7 @@ func (h ownerWordsHost) ActivityConversations(ctx context.Context) (map[[2]strin
 
 func (h ownerWordsHost) ActivityAgent(ctx context.Context, machine, session string) (string, string, bool) {
 	row, listed := h.s.nodeSession(machine, session)
-	fleet, known := h.s.fleetMachine(machine)
+	fleet, known := h.s.fleetMachineByID(machine, false)
 	if !listed || runSpace(row) != "" || assistantRow(row, fleet, known) || row.IsSubagent || row.LogicalPlaceholder || row.IsDeleted() || !h.ActivityVisible(ctx, row) {
 		return "", "", false
 	}
@@ -192,10 +190,7 @@ func (h ownerWordsHost) TaskViews(ctx context.Context, ids map[string]bool) (map
 	if err := h.s.ensureTodosLoaded(ctx); err != nil || len(ids) == 0 {
 		return nil, nil, err
 	}
-	h.s.todos.mu.RLock()
-	around := h.s.todosAroundLocked(ids)
-	h.s.todos.mu.RUnlock()
-	p, err := h.s.todoViewsOf(ctx, around, h.s.viewBook.Now())
+	p, err := h.s.todoViewsOf(ctx, h.s.todos.aroundIDs(ids), h.s.viewBook.Now())
 	return p.byID(), h.s.fleet.live.trays.RunningOf(h.s.settings(ctx).Main), err
 }
 

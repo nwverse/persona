@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/triagepace"
@@ -53,15 +54,6 @@ const (
 // MailAddress is a mail's sender or recipient.
 type MailAddress = assistantwire.MailAddress
 
-// ownCopy is a copy of *p of its own; nil for nil.
-func ownCopy[T any](p *T) *T {
-	if p == nil {
-		return nil
-	}
-	c := *p
-	return &c
-}
-
 // inboxBook is the Inbox's items with what the flows around them keep. The items, their lock, the saves and the user's
 // rules are the ledger's; what is declared here is guarded as each field says ("under mu" is the ledger's hold), and
 // leaves with the flow that uses it (#43790).
@@ -83,7 +75,6 @@ type inboxBook struct {
 	handingOff            sync.Map        // item id -> *sync.Mutex: hand-offs of one item, one at a time (inbox_handoff.go)
 	botHandoff            sync.Mutex      // one pass forwarding explicit owner bot mentions to the main conversation
 	telling               sync.Map        // item id -> *sync.Mutex: deliveries to one item's conversation, one at a time (deliverNotes)
-	watchWakes            sync.Map        // session id -> externalWatchWakeMark: active same-chat or dedicated external watch wake (inbox_external_watch.go)
 	foldering             sync.Mutex      // one folder pass at a time
 	cardSends             cardLocks       // a message card's id → the lock its "Send" holds (sendFromCard)
 	// translation is the translation component (internal/assistant/inboxtranslate), with the translations made and the
@@ -106,6 +97,7 @@ type inboxBook struct {
 	cfg      assistantwire.InboxConfig // the hub's (InboxConfigMethod), as last read
 	cfgAt    time.Time
 	cfgEpoch uint64 // Only a settings notification fences an outstanding fresh read.
+	cfgRead  source.ConfigReader
 
 	links *inboxlink.Linker
 
@@ -116,13 +108,7 @@ type inboxBook struct {
 	// Deterministic PR/Issue to-do auto-forwarding state (inbox_forward.go).
 	forwarding         sync.Mutex
 	forwardAgain       atomic.Bool
-	forwardStoreMu     sync.Mutex // serializes ledger DB load and save (lock order: forwardStoreMu -> forwardMu)
-	forwardMu          sync.Mutex
-	forwardLoaded      bool
-	forwardGen         uint64
-	forwardLedger      map[string]inboxTodoForwardRecord
-	forwardPending     map[string]inboxTodoForwardRecord
-	forwardInFlight    map[string]bool
+	forwards           inboxlink.ForwardLedger
 	taskTerm           taskapp.TerminalQueue
 	debounceWake       inboxautoagent.WakeAlarm         // single coalesced timer waking handInbox when chat debounce elapses
 	autoStartWake      inboxautoagent.WakeAlarm         // single coalesced timer waking checkInboxAutoAgents for sub-minute delays
@@ -141,16 +127,37 @@ func (b *inboxBook) assemble(host inboxHost) {
 	b.Book = ledger.New(host, host, host, &b.hardBrakes, new(taskapp.MainHandoffTitleState), host, host)
 	b.Book.SetThreadTargets(host)
 	b.externalWake = make(chan struct{}, 1)
-	b.sources = source.NewDesk(b.Book, sourceHost{b})
-	b.links = inboxlink.NewLinker(b.Book)
+	sh := sourceHost{Base: host.s, s: host.s, b: b}
+	b.sources = source.NewDesk(b.Book, sh, source.ExtensionRules(func() any { return host.s.ext })).
+		WithFacts(sh.inboxConfig, sh.entityReconContext)
+	b.links = inboxlink.NewLinker(b.Book, b.sources.Rules)
 	b.sorter = assist.NewSorter(b.Book, b.sources, &b.pace)
 }
 
 // inboxLinks is what the tasks know the Inbox's items by.
 func (s *Service) inboxLinks() *inboxlink.Linker { return s.inbox.links }
 
-// sourceHost is what the sources need of the flows here. The ledger's hold guards what it reads.
-type sourceHost struct{ b *inboxBook }
+// sourceHost is what the sources need of the flows here. The ledger's hold guards what it reads. Its two fact readers
+// are injected into the desk rather than declared on source.Host, so the host surface stays at OwnerActive and Claim.
+type sourceHost struct {
+	platform.Base
+	s *Service
+	b *inboxBook
+}
+
+func (h sourceHost) inboxConfig(ctx context.Context) assistantwire.InboxConfig {
+	return h.s.inboxConfig(ctx)
+}
+
+func (h sourceHost) entityReconContext(ctx context.Context) source.EntityStates {
+	cfg, err := h.s.inboxConfigFresh(ctx)
+	if err != nil {
+		return source.EntityStates{}
+	}
+	return source.NewEntityStates(cfg.Visibility, cfg.Agent.Enabled, func(src string) bool {
+		return h.s.inboxVisibilityProviderAllowed(cfg.Visibility, src)
+	})
+}
 
 func (h sourceHost) OwnerActive(chat string, at, now time.Time) {
 	h.b.activeChats.Record(chat, at, now)

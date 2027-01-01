@@ -1599,25 +1599,58 @@ func (s *State) EntryEvidence(e *entry.Entry) []entry.Evidence {
 	return ev[:len(ev):len(ev)]
 }
 
+// EntryEvidenceStrict is EntryEvidence for fail-closed write paths: if e's full
+// evidence is lazily externalized and the sidecar read fails or the record is
+// missing, it returns an error instead of falling back to the single
+// representative row.
+func (s *State) EntryEvidenceStrict(e *entry.Entry) ([]entry.Evidence, error) {
+	if e == nil {
+		return nil, nil
+	}
+	if s == nil || s.evLazy == nil {
+		return e.Evidence, nil
+	}
+	meta, lazy := entryIsLazy(e, s.evLazy)
+	if !lazy || meta.count <= len(e.Evidence) {
+		return e.Evidence, nil
+	}
+	if s.evSidecar == nil {
+		return nil, fmt.Errorf("evidence sidecar missing for lazy entry %s", e.ID)
+	}
+	ev, ok, err := s.evSidecar.lookup(e.ID)
+	if err != nil {
+		return nil, fmt.Errorf("evidence sidecar read %s: %w", e.ID, err)
+	}
+	if !ok || len(ev) == 0 {
+		return nil, fmt.Errorf("evidence sidecar missing record %s", e.ID)
+	}
+	return ev[:len(ev):len(ev)], nil
+}
+
 // ForEachEntryEvidence visits every entry matching filter (nil means all non-nil entries) with its
 // complete evidence slice. Under lazy evidence mode, externalized entries are streamed in a single
-// sequential pass without building a large in-memory map, keeping peak heap minimal.
+// sequential pass without building a large in-memory map, keeping peak heap minimal. If sidecar
+// streaming fails mid-way or the file cannot be opened, ForEachEntryEvidence logs the error and
+// fallback count and invokes fn once with the resident representative slice e.Evidence for each
+// unvisited externalized entry (already-visited entries are never invoked twice).
 //
 // Contract: fn runs while the evidence sidecar read lock (es.ioMu.RLock) may be held; callbacks MUST
 // NOT re-enter State write paths or evSidecar mutations. Callers that must abort on sidecar I/O or
 // corruption errors should call ForEachEntryEvidenceE instead.
 func (s *State) ForEachEntryEvidence(filter func(e *entry.Entry) bool, fn func(e *entry.Entry, ev []entry.Evidence)) {
-	if err := s.ForEachEntryEvidenceE(filter, fn); err != nil {
-		log.Printf("enkeep-memory: evidence sidecar stream failed: %v", err)
-	}
+	_ = s.forEachEntryEvidence(filter, fn, true)
 }
 
 // ForEachEntryEvidenceE is ForEachEntryEvidence returning any sidecar I/O or corruption error
-// encountered while streaming externalized entries, instead of silently falling back to single-row
-// representative slices.
+// encountered while streaming externalized entries, without falling back to resident representative
+// slices on error.
 //
 // Contract: fn runs while es.ioMu.RLock may be held and MUST NOT re-enter State write paths or evSidecar.
 func (s *State) ForEachEntryEvidenceE(filter func(e *entry.Entry) bool, fn func(e *entry.Entry, ev []entry.Evidence)) error {
+	return s.forEachEntryEvidence(filter, fn, false)
+}
+
+func (s *State) forEachEntryEvidence(filter func(e *entry.Entry) bool, fn func(e *entry.Entry, ev []entry.Evidence), fallbackOnErr bool) error {
 	if s == nil || fn == nil || len(s.Entries) == 0 {
 		return nil
 	}
@@ -1648,13 +1681,16 @@ func (s *State) ForEachEntryEvidenceE(filter func(e *entry.Entry) bool, fn func(
 	if err := s.evSidecar.streamLazy(
 		func(id string) bool { _, ok := lazyWant[id]; return ok },
 		func(id string, ev []entry.Evidence) {
-			if e := lazyWant[id]; e != nil {
+			if e := lazyWant[id]; e != nil && !visited[id] {
 				visited[id] = true
 				fn(e, ev)
 			}
 		},
 	); err != nil {
-		return err
+		if !fallbackOnErr {
+			return err
+		}
+		log.Printf("enkeep-memory: evidence sidecar stream failed (%d entries falling back to resident representative): %v", len(lazyWant)-len(visited), err)
 	}
 	for id, e := range lazyWant {
 		if !visited[id] {
@@ -1774,6 +1810,64 @@ func (s *State) EntryBand0ExclusionReason(e *entry.Entry) string {
 // EntryPassesBand0SecondaryGate reports entry.PassesBand0SecondaryGate(e) in O(1) without touching disk.
 func (s *State) EntryPassesBand0SecondaryGate(e *entry.Entry) bool {
 	return s.EntryBand0ExclusionReason(e) == ""
+}
+
+// EntryIsCorrectionForCount preserves the pre-relaxation correction meaning
+// for violation counts, hard promotion and weekly reports. A fast_hot marker
+// only means "requirement pending disposition"; durable calm statements also
+// need direct self-correction evidence before they count as corrections.
+func (s *State) EntryIsCorrectionForCount(e *entry.Entry) bool {
+	if e == nil || s.entryDiscarded(e) {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(e.Type), "correction") || s.entryOrdinaryCorrection(e) || entry.SupervisorRepeatDay(e, "") != ""
+}
+
+func (s *State) EntryCorrectionForEvidence(e *entry.Entry, ev entry.Evidence) bool {
+	if e == nil || s.entryDiscarded(e) {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(e.Type), "correction") || s.entryOrdinaryCorrection(e) || s.SupervisorMarkedEvidence(e, ev)
+}
+
+func (s *State) entryDiscarded(e *entry.Entry) bool {
+	d := e.ResolvedDisposition()
+	return d != nil && d.Action == "discard"
+}
+
+func (s *State) correctionDay(e *entry.Entry) string {
+	if d := entry.FastHotDay(e); d != "" {
+		return d
+	}
+	if d := e.ResolvedDisposition(); d != nil && d.Action != "discard" {
+		return d.PendingDay
+	}
+	return ""
+}
+
+func (s *State) entryOrdinaryCorrection(e *entry.Entry) bool {
+	return s != nil && s.correctionDay(e) != "" && s.EntryPassesBand0SecondaryGate(e) && s.EntryHasDirectSelfCorrection(e)
+}
+
+// SupervisorMarkedEvidence reports whether ev itself is verified owner speech on a supervisor-marked day.
+func (s *State) SupervisorMarkedEvidence(e *entry.Entry, ev entry.Evidence) bool {
+	if s == nil || entry.SupervisorRepeatDay(e, ev.Day) == "" {
+		return false
+	}
+	q := strings.TrimSpace(s.QuoteOf(ev))
+	return q != "" && entry.IsVerifiedOwnerEvidenceResolved(ev, s.QuoteHint(ev.Ref), q, true)
+}
+
+// EntryCorrectionDay returns the ordinary occurrence day, falling back to the repeat-mark day
+// when the ordinary correction path does not qualify.
+func (s *State) EntryCorrectionDay(e *entry.Entry) string {
+	if e == nil || s.entryDiscarded(e) {
+		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(e.Type), "correction") || s.entryOrdinaryCorrection(e) {
+		return s.correctionDay(e)
+	}
+	return entry.SupervisorRepeatDay(e, "")
 }
 
 // EntryAllHistoryEvidence reports whether e has at least one evidence row and every row has Era == EraHistory,

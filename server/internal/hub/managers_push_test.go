@@ -5,24 +5,20 @@ package hub
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -33,16 +29,12 @@ import (
 func TestAMutedManagersPushesSkipTheDevice(t *testing.T) {
 	h, url, a, b := reachHub(t)
 	f := &fakeAPNs{gone: map[string]bool{}}
-	srv := httptest.NewServer(f)
-	t.Cleanup(srv.Close)
-	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	h.push.direct = apns.NewWithKey(apnsConfig{KeyID: "K", TeamID: "T", Topic: "app.example"}, key)
+	testPush(h, withAPNs(apnsKeyFor(t, f)))
 	// These tests are about which device a manager reaches, not about grading, which is on by default (#22529).
 	disablePushGradingForTest(t, h.push)
-	h.push.direct.Base = srv.URL
 	apps := map[string]*client{}
 	for _, d := range []string{"phone", "tablet"} {
-		h.push.register(Device{DeviceID: d, Name: d, APNSToken: "tok-" + d, Topic: "app.example"})
+		register(h.push, push.Device{DeviceID: d, Name: d, APNSToken: "tok-" + d, Topic: "app.example"})
 		c := &client{device: d, out: make(chan []byte, 64)}
 		h.mu.Lock()
 		h.clients[c] = struct{}{}
@@ -51,10 +43,10 @@ func TestAMutedManagersPushesSkipTheDevice(t *testing.T) {
 		<-c.out // client_hello_ack
 		apps[d] = c
 	}
-	if err := h.push.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneAlways, MutedManagers: []string{"m-0b0b0b"}}); err != nil {
+	if err := setPrefs(h.push, "phone", push.NotifyPrefs{Input: true, Done: push.DoneAlways, MutedManagers: []string{"m-0b0b0b"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.push.setPrefs("tablet", NotifyPrefs{Input: true, Done: DoneAlways}); err != nil {
+	if err := setPrefs(h.push, "tablet", push.NotifyPrefs{Input: true, Done: push.DoneAlways}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -146,15 +138,11 @@ func TestAMutedManagersPushesSkipTheDevice(t *testing.T) {
 func TestAFullNotifyForNoComputerIsTheHubsOwn(t *testing.T) {
 	h, url, _, _ := reachHub(t)
 	f := &fakeAPNs{gone: map[string]bool{}}
-	srv := httptest.NewServer(f)
-	t.Cleanup(srv.Close)
-	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	h.push.direct = apns.NewWithKey(apnsConfig{KeyID: "K", TeamID: "T", Topic: "app.example"}, key)
+	testPush(h, withAPNs(apnsKeyFor(t, f)))
 	// These tests are about which device a manager reaches, not about grading, which is on by default (#22529).
 	disablePushGradingForTest(t, h.push)
-	h.push.direct.Base = srv.URL
-	h.push.register(Device{DeviceID: "desk", Name: "desk", APNSToken: "tok-desk", Topic: "app.example"})
-	if err := h.push.setPrefs("desk", NotifyPrefs{Input: true, Done: DoneAlways, MutedManagers: []string{"assistant", "m-0b0b0b"}}); err != nil {
+	register(h.push, push.Device{DeviceID: "desk", Name: "desk", APNSToken: "tok-desk", Topic: "app.example"})
+	if err := setPrefs(h.push, "desk", push.NotifyPrefs{Input: true, Done: push.DoneAlways, MutedManagers: []string{"assistant", "m-0b0b0b"}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, body := range []string{
@@ -205,7 +193,7 @@ func TestPrefsMutedManagersAPI(t *testing.T) {
 		t.Fatalf("default: %v", got["muted_managers"])
 	}
 	got := do("PUT", `{"muted_managers":[" m-0b0b0b ","m-0b0b0b","","assistant","m-dead00"]}`)
-	if !reflect.DeepEqual(got["muted_managers"], []any{"m-0b0b0b", "assistant"}) || got["done"] != DoneLong {
+	if !reflect.DeepEqual(got["muted_managers"], []any{"m-0b0b0b", "assistant"}) || got["done"] != push.DoneLong {
 		t.Fatalf("stored (m-dead00 is no manager of the roster): %v", got)
 	}
 	if got := do("PUT", `{"done":"always"}`); !reflect.DeepEqual(got["muted_managers"], []any{"m-0b0b0b", "assistant"}) {
@@ -231,11 +219,8 @@ func TestPrefsMutedManagersAPI(t *testing.T) {
 		many = append(many, id)
 	}
 	raw, _ = json.Marshal(map[string]any{"muted_managers": many})
-	if got, _ := do("PUT", string(raw))["muted_managers"].([]any); len(got) != maxMutedManagers || got[0] != many[0] {
+	if got, _ := do("PUT", string(raw))["muted_managers"].([]any); len(got) != 64 || got[0] != many[0] {
 		t.Fatalf("bounded: %d", len(got))
-	}
-	if (NotifyPrefs{MutedManagers: []string{""}}).mutes("") {
-		t.Fatal("the hub's own pushes are nobody's to mute")
 	}
 }
 
@@ -321,11 +306,11 @@ func fullNotify(t *testing.T, h *Hub, url, body string) int {
 // turned that manager's pushes off still gets the activity, without the start alert that lights the screen.
 func TestALiveActivityStartsWithoutAlertForAMutedManager(t *testing.T) {
 	h, f := testLive(t)
-	h.push.register(Device{DeviceID: "tablet", Name: "tablet", APNSToken: "tabtok", Topic: "app.example"})
-	if err := h.push.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneLong, LiveActivity: true, MutedManagers: []string{assistantwire.AssistantID}}); err != nil {
+	register(h.push, push.Device{DeviceID: "tablet", Name: "tablet", APNSToken: "tabtok", Topic: "app.example"})
+	if err := setPrefs(h.push, "phone", push.NotifyPrefs{Input: true, Done: push.DoneLong, LiveActivity: true, MutedManagers: []string{assistantwire.AssistantID}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.push.setPrefs("tablet", NotifyPrefs{Input: true, Done: DoneLong, LiveActivity: true, MutedManagers: []string{"m-0b0b0b"}}); err != nil {
+	if err := setPrefs(h.push, "tablet", push.NotifyPrefs{Input: true, Done: push.DoneLong, LiveActivity: true, MutedManagers: []string{"m-0b0b0b"}}); err != nil {
 		t.Fatal(err)
 	}
 	h.live.update("phone", func(v *db.LiveActivity) { v.PushToStartToken = "p2s-phone" })

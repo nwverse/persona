@@ -1,82 +1,8 @@
-// Pure view-model helpers for Direction OKR trend cards. The server owns every business judgment and measurement
-// calculation; this module only selects the primary series, reconstructs the trend from ordered intervals and formats
-// values for display.
-import { formatNumber } from "../../../i18n";
-import type {
-  OkrEvidence,
-  OkrMetricBoard,
-  OkrMetricSpec,
-  OkrSeriesState,
-  OkrWindowSummary,
-} from "../api";
-
-export type OkrTimeWindow = "24h" | "7d" | "30d" | "all";
-
-export const OKR_TIME_WINDOWS: readonly OkrTimeWindow[] = ["24h", "7d", "30d", "all"];
-
-export interface OkrTrendPoint {
-  id: string;
-  index: number;
-  label: string;
-  value: number;
-  /** Single-interval delta from the previous observation (zero for the starting point). */
-  eventDelta: number;
-  occurredAt?: string;
-}
-
-export interface OkrWindowValues {
-  available: boolean;
-  hasTimestamps: boolean;
-  delta: number | null;
-  eventCount: number | null;
-}
-
-export type OkrDataFreshness = "fresh" | "stale" | "missing" | "untrusted" | "provisional";
-
-export interface OkrFreshnessStatus {
-  state: OkrDataFreshness;
-  lastMeasuredAt?: string;
-}
-
-/** Picks the primary comparable series, falling back to the first series. */
-export function selectPrimarySeries(metricBoard: OkrMetricBoard): OkrSeriesState | null {
-  if (!metricBoard.series.length) return null;
-  if (metricBoard.primary_series_id) {
-    const exact = metricBoard.series.find((s) => s.series.id === metricBoard.primary_series_id);
-    if (exact) return exact;
-  }
-  const primary = metricBoard.series.find((s) => s.series.role === "primary");
-  return primary ?? metricBoard.series[0] ?? null;
-}
-
-/** Returns true only when the series carries a real current measurement rather than an absent baseline fallback. */
-export function hasOkrCurrentMeasurement(seriesState: OkrSeriesState | null): boolean {
-  if (!seriesState) return false;
-  if (seriesState.current == null || !Number.isFinite(seriesState.current)) return false;
-  if (seriesState.measurement_trust === "missing") return false;
-  if (seriesState.target_status === "no_measurement" || seriesState.target_status === "no_baseline") return false;
-  if (
-    (seriesState.measurement_trust === "untrusted" ||
-      seriesState.measurement_trust === "definition_changed") &&
-    !seriesState.current_observation_id &&
-    (seriesState.recent_entries?.length ?? 0) === 0
-  ) {
-    return false;
-  }
-  return true;
-}
-
-/** Returns true when the metric or series has a usable starting value. */
-export function hasOkrBaselineValue(
-  metric: OkrMetricSpec,
-  seriesState: OkrSeriesState | null,
-): boolean {
-  if (!seriesState) return metric.baseline !== undefined && Number.isFinite(metric.baseline);
-  if (seriesState.target_status === "no_baseline") return false;
-  if (metric.baseline !== undefined && Number.isFinite(metric.baseline)) return true;
-  if (seriesState.baseline_observation_id) return true;
-  return hasOkrCurrentMeasurement(seriesState);
-}
+// Pure view-model helpers for the lightweight direction OKR and the independent metrics board.
+// The server owns every business rule; this module only orders imported/read points for the chart, merges
+// paginated lists and formats values for display. It never derives status, scores or progress.
+import { formatDate, formatNumber } from "../../../i18n";
+import type { OkrMetricPoint, OkrPage, OkrProgressNote } from "../api";
 
 /** Formats a numeric metric value with its unit. */
 export function formatOkrValue(value: number | null | undefined, unit?: string): string {
@@ -104,186 +30,147 @@ export function formatOkrDelta(delta: number | null | undefined, unit?: string):
   return `${sign}${formatted} ${unit}`;
 }
 
-/** Reconstructs ordered trend points from the server's interval ledger. */
-export function buildTrendPoints(seriesState: OkrSeriesState): OkrTrendPoint[] {
-  const entries = seriesState.recent_entries ?? [];
-  const hasCurrent = hasOkrCurrentMeasurement(seriesState);
-  if (!hasCurrent && entries.length === 0) return [];
-
-  const entriesSum = entries.reduce((acc, entry) => acc + entry.delta, 0);
-  const currentNum = seriesState.current ?? seriesState.baseline;
-  const startValue = entries.length > 0 ? currentNum - entriesSum : seriesState.baseline;
-
-  const points: OkrTrendPoint[] = [
-    {
-      id: seriesState.baseline_observation_id || "baseline",
-      index: 0,
-      label: "B0",
-      value: startValue,
-      eventDelta: 0,
-      occurredAt: undefined,
-    },
-  ];
-
-  let running = startValue;
-  entries.forEach((entry, index) => {
-    running += entry.delta;
-    points.push({
-      id: entry.to_obs_id || entry.id,
-      index: index + 1,
-      label: `#${index + 1}`,
-      value: running,
-      eventDelta: entry.delta,
-      occurredAt: entry.to_measured_at || entry.from_measured_at,
-    });
-  });
-
-  if (
-    hasCurrent &&
-    entries.length === 0 &&
-    seriesState.current_observation_id &&
-    seriesState.current_observation_id !== seriesState.baseline_observation_id &&
-    seriesState.current != null
-  ) {
-    points.push({
-      id: seriesState.current_observation_id,
-      index: 1,
-      label: "#1",
-      value: seriesState.current,
-      eventDelta: seriesState.net_change ?? 0,
-      occurredAt: seriesState.last_measured_at,
-    });
-  }
-
-  return points;
+export interface OkrChartPoint {
+  id: string;
+  label: string;
+  value: number;
+  at?: string;
+  order?: number;
+  note?: string;
 }
 
-const WINDOW_MS: Record<Exclude<OkrTimeWindow, "all">, number> = {
-  "24h": 24 * 60 * 60 * 1000,
-  "7d": 7 * 24 * 60 * 60 * 1000,
-  "30d": 30 * 24 * 60 * 60 * 1000,
-};
+function parseTime(at?: string): number | null {
+  if (!at) return null;
+  const ms = Date.parse(at);
+  return Number.isFinite(ms) ? ms : null;
+}
 
-/** Filters trend points by a time window and reports the window's net change. */
-export function filterTrendWindow(
-  points: readonly OkrTrendPoint[],
-  window: OkrTimeWindow,
-  nowMs: number,
-): { points: OkrTrendPoint[]; summary: OkrWindowValues } {
-  if (points.length === 0) {
-    return {
-      points: [],
-      summary: { available: false, hasTimestamps: false, delta: null, eventCount: null },
-    };
-  }
-  const eventPoints = points.slice(1);
-  if (window === "all") {
-    const delta = eventPoints.reduce((acc, point) => acc + point.eventDelta, 0);
-    return {
-      points: [...points],
-      summary: {
-        available: true,
-        hasTimestamps: eventPoints.some((point) => Boolean(point.occurredAt)),
-        delta,
-        eventCount: eventPoints.length,
-      },
-    };
-  }
+function compareId(a: { id: string }, b: { id: string }): number {
+  return a.id.localeCompare(b.id);
+}
 
-  const cutoff = nowMs - WINDOW_MS[window];
-  const hasCompleteTimestamps =
-    eventPoints.length > 0 &&
-    eventPoints.every((point) => {
-      if (!point.occurredAt) return false;
-      return Number.isFinite(Date.parse(point.occurredAt));
-    });
-  if (!hasCompleteTimestamps) {
-    return {
-      points: [...points],
-      summary: { available: false, hasTimestamps: false, delta: null, eventCount: null },
-    };
-  }
+/**
+ * Canonical reading order, matching the server scan (SortKey descending): timed points come first, newest
+ * time first; order-only legacy readings follow by descending order; readings with neither time nor order
+ * come last. The chart order and the "latest value" pick use this same rule.
+ */
+export function compareMetricPoints(a: OkrMetricPoint, b: OkrMetricPoint): number {
+  const ta = parseTime(a.at);
+  const tb = parseTime(b.at);
+  if (ta !== null && tb !== null) return tb - ta || compareId(a, b);
+  if (ta !== null) return -1;
+  if (tb !== null) return 1;
+  const oa = a.order;
+  const ob = b.order;
+  if (oa != null && ob != null) return ob - oa || compareId(a, b);
+  if (oa != null) return -1;
+  if (ob != null) return 1;
+  return compareId(a, b);
+}
 
-  const inWindow = eventPoints.filter((point) => {
-    const timestamp = Date.parse(point.occurredAt!);
-    return Number.isFinite(timestamp) && timestamp >= cutoff;
+export function orderMetricPoints(points: readonly OkrMetricPoint[]): OkrMetricPoint[] {
+  return [...points].sort(compareMetricPoints);
+}
+
+/** Latest reading under the canonical order; null when there are no points. Zero is a real value. */
+export function latestMetricPoint(points: readonly OkrMetricPoint[]): OkrMetricPoint | null {
+  if (points.length === 0) return null;
+  return orderMetricPoints(points)[0] ?? null;
+}
+
+/**
+ * Builds chart points in chronological order with compact axis labels. Readings without a recorded time (legacy
+ * order-only imports) are labelled by their order and never given a fabricated timestamp.
+ */
+export function buildChartPoints(points: readonly OkrMetricPoint[]): OkrChartPoint[] {
+  return orderMetricPoints(points).map((point, index) => {
+    const time = parseTime(point.at);
+    const label =
+      time !== null
+        ? formatDate(new Date(time), { month: "short", day: "numeric" })
+        : `#${point.order ?? index + 1}`;
+    return {
+      id: point.id,
+      label,
+      value: point.value,
+      ...(point.at ? { at: point.at } : {}),
+      ...(point.order !== undefined ? { order: point.order } : {}),
+      ...(point.note ? { note: point.note } : {}),
+    };
   });
-  const firstIndex = inWindow.length > 0 ? points.indexOf(inWindow[0]!) : -1;
-  const anchor = firstIndex > 0 ? points[firstIndex - 1]! : points[points.length - 1]!;
-  const slice = inWindow.length > 0 ? [anchor, ...inWindow] : [anchor];
-  const delta = inWindow.reduce((acc, point) => acc + point.eventDelta, 0);
+}
+
+/**
+ * Progress notes newest-first. Notes missing `at` (legacy data) keep their incoming stable position after timed
+ * notes; the server normally sends notes newest-first already.
+ */
+export function sortProgressNotes(notes: readonly OkrProgressNote[]): OkrProgressNote[] {
+  return [...notes].sort((a, b) => {
+    const ta = parseTime(a.at);
+    const tb = parseTime(b.at);
+    if (ta === null && tb === null) return 0;
+    if (ta === null) return 1;
+    if (tb === null) return -1;
+    return tb - ta || compareId(a, b);
+  });
+}
+
+/** Appends incoming items that are not already present, keyed by stable id. */
+export function mergeItemsById<T extends { id: string }>(
+  existing: readonly T[],
+  incoming: readonly T[],
+): T[] {
+  const seen = new Set(existing.map((item) => item.id));
+  const merged = [...existing];
+  for (const item of incoming) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    merged.push(item);
+  }
+  return merged;
+}
+
+/** Short placeholder code for tasks that cannot be titled (deleted or no access). */
+export function shortTaskId(id: string): string {
+  const trimmed = id.trim();
+  const bare = trimmed.split(/[_-]/).filter(Boolean).pop() ?? trimmed;
+  const tail = bare.slice(-8);
+  return tail || trimmed.slice(-8);
+}
+
+export interface OkrNotePageState {
+  items: OkrProgressNote[];
+  cursor?: string;
+  loading: boolean;
+  /** True once the server returned no further cursor. */
+  exhausted: boolean;
+}
+
+export interface OkrPointPageState {
+  items: OkrMetricPoint[];
+  cursor?: string;
+  loading: boolean;
+  exhausted: boolean;
+}
+
+export function notePageState(page?: OkrPage<OkrProgressNote>): OkrNotePageState {
+  const items = sortProgressNotes(page?.items ?? []);
+  const cursor = page?.next_cursor;
   return {
-    points: slice,
-    summary: { available: true, hasTimestamps: true, delta, eventCount: inWindow.length },
+    items,
+    ...(cursor ? { cursor } : {}),
+    loading: false,
+    exhausted: !cursor,
   };
 }
 
-function windowSummary(seriesState: OkrSeriesState, window: OkrTimeWindow): OkrWindowSummary | undefined {
-  return seriesState.windows?.find((item) => item.window === window);
-}
-
-/** Resolves the server's authoritative full-ledger window summary. */
-export function resolveOkrWindowValues(
-  seriesState: OkrSeriesState,
-  window: OkrTimeWindow,
-): OkrWindowValues {
-  const summary = windowSummary(seriesState, window);
-  if (!hasOkrCurrentMeasurement(seriesState)) {
-    return { available: false, hasTimestamps: false, delta: null, eventCount: null };
-  }
-  if (window === "all") {
-    return {
-      available: true,
-      hasTimestamps: summary?.has_timestamps ?? seriesState.has_timestamps ?? false,
-      delta: summary?.delta ?? seriesState.net_change ?? null,
-      eventCount: summary?.event_count ?? null,
-    };
-  }
-  if (!summary || !summary.available || !summary.has_timestamps) {
-    return { available: false, hasTimestamps: false, delta: null, eventCount: null };
-  }
+export function pointPageState(page?: OkrPage<OkrMetricPoint>): OkrPointPageState {
+  const items = page?.items ?? [];
+  const cursor = page?.next_cursor;
   return {
-    available: true,
-    hasTimestamps: true,
-    delta: summary.delta,
-    eventCount: summary.event_count,
+    items,
+    ...(cursor ? { cursor } : {}),
+    loading: false,
+    exhausted: !cursor,
   };
-}
-
-/** True for timed windows only when the server says the full-ledger rollup is usable. */
-export function isOkrTimedWindowAvailable(
-  seriesState: OkrSeriesState | null,
-  window: OkrTimeWindow,
-): boolean {
-  if (window === "all") return true;
-  if (!seriesState) return false;
-  return resolveOkrWindowValues(seriesState, window).available;
-}
-
-/** Derives the display freshness from the server's measured timestamp and state. */
-export function deriveOkrFreshness(seriesState: OkrSeriesState | null): OkrFreshnessStatus {
-  if (!seriesState) return { state: "missing" };
-  const lastMeasuredAt = seriesState.last_measured_at || undefined;
-  if (seriesState.measurement_trust === "untrusted" || seriesState.measurement_trust === "definition_changed") {
-    return { state: "untrusted", lastMeasuredAt };
-  }
-  if (seriesState.freshness_state === "missing" || !lastMeasuredAt) {
-    return { state: "missing", lastMeasuredAt };
-  }
-  if (seriesState.freshness_state === "stale") {
-    return { state: "stale", lastMeasuredAt };
-  }
-  if (seriesState.measurement_trust === "provisional") {
-    return { state: "provisional", lastMeasuredAt };
-  }
-  return { state: "fresh", lastMeasuredAt };
-}
-
-/** Collects key-result judgment milestones in reverse chronological order. */
-export function extractMilestones(evidence: readonly OkrEvidence[] | undefined): OkrEvidence[] {
-  if (!evidence?.length) return [];
-  return evidence
-    .filter((item) => item.kind === "milestone")
-    .slice()
-    .sort((a, b) => (b.occurred_at ?? "").localeCompare(a.occurred_at ?? ""));
 }

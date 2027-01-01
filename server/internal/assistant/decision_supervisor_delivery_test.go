@@ -13,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -64,7 +66,7 @@ func stillWaiting(t *testing.T, s *Service, f *fakeHub, id string, sent int, whe
 	if delivered := workerSends(f)[sent:]; len(delivered) != 0 {
 		t.Fatalf("%s: the worker was told a choice: %q", when, delivered)
 	}
-	if todoNow(s, id).Supervision.State != reviewNeedsUser {
+	if todoNow(s, id).Supervision.State != todobook.ReviewNeedsUser {
 		t.Fatalf("%s: the decision left needs_user", when)
 	}
 }
@@ -349,7 +351,7 @@ func TestSupervisorChoiceFromOlderHubHandsBack(t *testing.T) {
 		t.Fatalf("an id-less exact choice did not pause the default: %+v", got)
 	}
 	waitFor(t, "the id-less hand-off", func() bool {
-		return signalled(s, f, todo.ID, sigDecisionReply, "task_decided")
+		return signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided")
 	})
 	sentNotice(s, supervisorRef(), "", assistantwire.ConversationDelivered)
 	stillWaiting(t, s, f, todo.ID, sent, "an id-less delivered notice")
