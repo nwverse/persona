@@ -9,8 +9,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/causaltrace"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/telemetry"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -563,12 +565,93 @@ func TestCountTodosLightDoesNotTriggerDifferOrPushLoopWithColdChild(t *testing.T
 	if got := e.must("GET", "/api/v1/tasks/revision", "").Header().Get("ETag"); got != rev {
 		t.Fatalf("task revision drifted after countTodosLight: got %q, want %q", got, rev)
 	}
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/tasks", nil)
+	assertEarly304TaskList(t, s, etag)
+}
+
+func assertEarly304TaskList(t *testing.T, s *Service, etag string) {
+	t.Helper()
+	ring := causaltrace.NewRing(64)
+	reqCtx, endReq := causaltrace.StartSpan(t.Context(), ring, causaltrace.ProcessManager, "assistant", "bus", "http.request", "", "lin_early304_check")
+	tc, _ := causaltrace.FromContext(reqCtx)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/tasks", nil).WithContext(reqCtx)
 	req.Header.Set("If-None-Match", etag)
 	res := httptest.NewRecorder()
 	s.ServeHTTP(res, req)
+	endReq(nil, "")
 	if res.Code != http.StatusNotModified || res.Header().Get("ETag") != etag {
-		t.Fatalf("conditional GET /api/v1/tasks after countTodosLight = %d etag=%q, want 304 %q", res.Code, res.Header().Get("ETag"), etag)
+		t.Fatalf("conditional GET /api/v1/tasks = %d etag=%q, want 304 %q", res.Code, res.Header().Get("ETag"), etag)
+	}
+	spans, _ := ring.Query(tc.TraceID(), 64)
+	var lookups, builds, encodes int
+	for _, sp := range spans {
+		if sp.Component() != telemetry.ListTasks {
+			continue
+		}
+		switch sp.Method() {
+		case "list.lookup":
+			lookups++
+		case telemetry.PhaseBuild:
+			builds++
+		case telemetry.PhaseEncode:
+			encodes++
+		}
+	}
+	if lookups != 1 || builds != 0 || encodes != 0 {
+		t.Fatalf("conditional GET /api/v1/tasks did not take early-304 fast path: lookup=%d build=%d encode=%d (want 1/0/0)", lookups, builds, encodes)
+	}
+}
+
+// Regression for staggered JustFinished wakes when no client rereads after the first push:
+// full list read caches A (+10m) and B (+20m) -> A expires and pushes (clearing v.told) ->
+// background countTodosLight runs without clobbering v.listed -> B expires and MUST still push.
+func TestStaggeredJustFinishedWakesAfterPushWithoutClientReread(t *testing.T) {
+	f := newFakeHub().withMachine()
+	d := newFleetDevs()
+	d.add("mac", "Mac")
+	s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), Devices: d}))
+	e := &todoEnv{t: t, s: s, f: f}
+	setTodosV2Enabled(t, s, false)
+	clock := todoViewClock(e)
+	s.fleet.live.counts.todos.after = clock.After
+
+	idA := e.create("Staggered A").ID
+	idB := e.create("Staggered B").ID
+	for _, id := range []string{idA, idB} {
+		if closed, err := s.reviewDoneTodoWithSupervision(t.Context(), id, "Reviewed", true, nil, true); err != nil || !closed {
+			t.Fatalf("accept delivery %s: closed=%v err=%v", id, closed, err)
+		}
+	}
+	doneA := clock.Now().Add(-24*time.Hour + 10*time.Minute).UTC()
+	doneB := clock.Now().Add(-24*time.Hour + 20*time.Minute).UTC()
+	s.todos.mu.Lock()
+	s.todos.todos[idA].DoneAt = &doneA
+	s.todos.todos[idA].UpdatedAt = doneA
+	s.todos.todos[idB].DoneAt = &doneB
+	s.todos.todos[idB].UpdatedAt = doneB
+	s.todos.mu.Unlock()
+	clock.advance(time.Minute)
+
+	views := todoViewsNow(e)
+	if views[idA].Section != assistantwire.TodoListSectionJustFinished || views[idB].Section != assistantwire.TodoListSectionJustFinished {
+		t.Fatalf("precondition failed: views A=%+v B=%+v", views[idA], views[idB])
+	}
+	sent := todosSent(e)
+
+	// 1. A reaches 24h: ViewWake pushes once (Pushed clears v.told; no client rereads).
+	clock.advance(views[idA].NextChangeAt.Sub(clock.Now()) + todosSettle)
+	if got := todosSent(e); got != sent+1 {
+		t.Fatalf("A expiring sent %d todos pushes, want 1", got-sent)
+	}
+
+	// 2. Background recount runs with no client reread.
+	if err := s.countTodosLight(t.Context()); err != nil {
+		t.Fatalf("countTodosLight: %v", err)
+	}
+
+	// 3. B reaches 24h: partial ViewWake MUST still detect JustFinished -> Done and push.
+	clock.advance(views[idB].NextChangeAt.Sub(clock.Now()) + todosSettle)
+	if got := todosSent(e); got != sent+2 {
+		t.Fatalf("B expiring after A's push without client reread sent %d total pushes, want 2", got-sent)
 	}
 }
 

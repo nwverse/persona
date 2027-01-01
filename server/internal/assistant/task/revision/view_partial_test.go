@@ -225,3 +225,106 @@ func TestViewSeedStartupViewsColdStartPostWriteAndFence(t *testing.T) {
 		t.Fatalf("post-write SeedStartupViews missed wake clocks: next=%+v wakeAt=%v", v.next, v.wakeAt)
 	}
 }
+
+// Regression for staggered time-based wakes with no client reread between pushes:
+// full read of A (10m) and B (20m) -> A wakes and pushes (Pushed clears v.told while keeping B's wake)
+// -> optional background SeedStartupViews -> B wakes and MUST still report changed=true without
+// overwriting full-snapshot classes (e.g. parent with cold children).
+func TestViewStaggeredWakesAfterPushDoNotDropSecondPush(t *testing.T) {
+	classJustFinished := projection.ClassOf(assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseDone, Section: assistantwire.TodoListSectionJustFinished})
+	classDone := projection.ClassOf(assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseDone, Section: assistantwire.TodoListSectionDone})
+	classParentFull := projection.ClassOf(assistantwire.TodoSummary{
+		Phase: assistantwire.TodoPhaseWorking,
+		Steps: &assistantwire.TodoStepCount{Done: 2, Total: 3},
+	})
+	classParentLight := projection.ClassOf(assistantwire.TodoSummary{
+		Phase: assistantwire.TodoPhaseWorking,
+		Steps: &assistantwire.TodoStepCount{Done: 0, Total: 1},
+	})
+
+	for _, runRecount := range []bool{true, false} {
+		name := "without_recount"
+		if runRecount {
+			name = "with_recount"
+		}
+		t.Run(name, func(t *testing.T) {
+			now := time.Unix(1_800_000_000, 0).UTC()
+			v, h := newTestView(now)
+			h.loaded = true
+			book := &Book{}
+
+			wakeA := now.Add(10 * time.Minute)
+			wakeB := now.Add(20 * time.Minute)
+			v.CommitSeen(h, book, v.Gen(), book.Writes(), map[string]ListedClass{
+				"a":      NewListedClass(classJustFinished, [32]byte{1}, time.Time{}),
+				"b":      NewListedClass(classJustFinished, [32]byte{2}, time.Time{}),
+				"parent": NewListedClass(classParentFull, [32]byte{3}, time.Time{}),
+			}, map[string]time.Time{
+				"a": wakeA,
+				"b": wakeB,
+			}, nil, false, false, true)
+
+			// 1. A expires at +10m: partial commit detects change, updates v.listed["a"], and push clears v.told.
+			if changed := v.CommitPartial(h, book, v.Gen(), book.Writes(),
+				map[string]ListedClass{"a": NewListedClass(classDone, [32]byte{11}, time.Time{})},
+				map[string]time.Time{},
+				map[string]bool{"a": true}, nil, false, false); !changed {
+				t.Fatal("first staggered wake (A) did not report changed=true")
+			}
+			v.Pushed(h)
+			if !v.next["b"].Equal(wakeB) {
+				t.Fatalf("Pushed dropped B's wake clock: next=%+v", v.next)
+			}
+
+			// 2. No client reread; optional background recount runs SeedStartupViews with light parent class.
+			if runRecount {
+				v.SeedStartupViews(h, book, v.Gen(), book.Writes(),
+					map[string]ListedClass{
+						"a":      NewListedClass(classDone, [32]byte{11}, time.Time{}),
+						"b":      NewListedClass(classJustFinished, [32]byte{2}, time.Time{}),
+						"parent": NewListedClass(classParentLight, [32]byte{99}, time.Time{}),
+					},
+					map[string]time.Time{"b": wakeB}, false, false)
+				if v.told["parent"] != classParentFull {
+					t.Fatalf("SeedStartupViews corrupted full-snapshot v.told[parent]: got %+v, want %+v", v.told["parent"], classParentFull)
+				}
+				if v.listed["parent"].task != ([32]byte{3}) {
+					t.Fatalf("SeedStartupViews altered v.listed[parent] fingerprint: got %x", v.listed["parent"].task)
+				}
+			}
+
+			// 3. B expires at +20m: partial commit MUST still detect JustFinished -> Done and report changed=true.
+			if changed := v.CommitPartial(h, book, v.Gen(), book.Writes(),
+				map[string]ListedClass{"b": NewListedClass(classDone, [32]byte{22}, time.Time{})},
+				map[string]time.Time{},
+				map[string]bool{"b": true}, nil, false, false); !changed {
+				t.Fatal("second staggered wake (B) after push without client reread missed changed=true")
+			}
+		})
+	}
+}
+
+// If background SeedStartupViews runs at gen == 0 before the first full list read after Run starts,
+// the first full CommitSeen must still report changed=true once so connected clients get the startup push.
+func TestViewSeedStartupViewsPreservesFirstStartTellAtGenZero(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0).UTC()
+	v, h := newTestView(now)
+	h.running = true
+	h.loaded = true
+	book := &Book{}
+
+	classWorking := projection.ClassOf(assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseWorking})
+	listed := map[string]ListedClass{"a": NewListedClass(classWorking, [32]byte{1}, time.Time{})}
+
+	v.SeedStartupViews(h, book, v.Gen(), book.Writes(), listed, nil, false, false)
+	if v.listed != nil {
+		t.Fatal("SeedStartupViews populated v.listed on cold start")
+	}
+
+	if changed := v.CommitSeen(h, book, v.Gen(), book.Writes(), listed, nil, nil, false, false, false); !changed {
+		t.Fatal("first full CommitSeen at gen==0 after SeedStartupViews must still report changed=true")
+	}
+	if changed := v.CommitSeen(h, book, v.Gen(), book.Writes(), listed, nil, nil, false, false, false); changed {
+		t.Fatal("second full CommitSeen at gen==0 must not repeat the startup tell")
+	}
+}

@@ -62,7 +62,8 @@ type View struct {
 	listed map[string]ListedClass      // the latest stable views, kept across pushes for revision reads
 	next   map[string]time.Time        // each to-do's next_change_at, as last worked out
 	// listedWrites records the book write revision of the latest whole-list commit into v.listed.
-	listedWrites uint64
+	listedWrites  uint64
+	startupSeeded bool // SeedStartupViews initialized v.told at gen == 0 before the first commitSeen
 	// listedMoves records the moves count observed before the latest whole-list commit so a fresh full-list
 	// read during Settle can serve early 304s until another run change advances moves.
 	listedMoves              uint64
@@ -198,7 +199,7 @@ func (v *View) Pushed(h Host) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.gen++
-	v.told, v.differs = nil, false
+	v.told, v.differs, v.startupSeeded = nil, false, false
 	v.armWakeLocked(h)
 }
 
@@ -241,10 +242,24 @@ func (v *View) SeedStartupViews(h Host, book *Book, gen, writes uint64, listed m
 		return
 	}
 	if v.listed != nil && v.listedWrites == writes {
+		// Restore missing v.told baseline entries from the full-list snapshot so staggered
+		// partial wakes after Pushed() do not drop transitions when no client rereads, while
+		// preserving full-snapshot classes (e.g. cold children in Class.Steps) and v.listed.
+		if v.told == nil {
+			v.told = make(map[string]projection.Class, len(v.listed))
+		}
+		for id, row := range v.listed {
+			if _, ok := v.told[id]; !ok {
+				v.told[id] = row.view
+			}
+		}
 		return
 	}
 	if v.told == nil {
 		v.told = make(map[string]projection.Class, len(listed))
+		if gen == 0 {
+			v.startupSeeded = true
+		}
 		v.next = make(map[string]time.Time, len(next))
 		maps.Copy(v.next, next)
 	} else {
@@ -280,13 +295,21 @@ func (v *View) commitSeen(h Host, book *Book, gen, writes, moves uint64, hasMove
 		return false
 	}
 
-	changed := gen == 0 && v.told == nil && h.ViewRunning()
+	changed := gen == 0 && (v.told == nil || v.startupSeeded) && h.ViewRunning()
+	v.startupSeeded = false
 	if v.told == nil {
 		v.told = make(map[string]projection.Class, len(listed))
 	}
+	sameWriteFull := !whole && v.listed != nil && v.listedWrites == writes
 	for id, row := range listed {
-		if was, ok := v.told[id]; ok && was != row.view {
-			changed = true
+		if was, ok := v.told[id]; ok {
+			if was != row.view {
+				changed = true
+			}
+		} else if sameWriteFull {
+			if prev, ok := v.listed[id]; ok && prev.view != row.view {
+				changed = true
+			}
 		}
 		v.told[id] = row.view
 	}

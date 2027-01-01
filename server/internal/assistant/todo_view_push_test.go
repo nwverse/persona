@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -675,11 +674,5 @@ func TestPartialRecheckWithHistoricalRowKeepsEarly304Stable(t *testing.T) {
 		t.Fatalf("task revision flipped after active-to-cold partial recheck: got %q, want %q", got, rev)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/tasks", nil)
-	req.Header.Set("If-None-Match", etag)
-	res := httptest.NewRecorder()
-	e.s.ServeHTTP(res, req)
-	if res.Code != http.StatusNotModified || res.Header().Get("ETag") != etag {
-		t.Fatalf("conditional GET /api/v1/tasks after partial recheck = %d etag=%q, want 304 %q", res.Code, res.Header().Get("ETag"), etag)
-	}
+	assertEarly304TaskList(t, e.s, etag)
 }
