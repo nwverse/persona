@@ -192,18 +192,26 @@ internal fun TaskWorkspaceContent(
             TaskWorkspaceProjection.buildOpenTaskCards(board, state.taskSummaries, state.directions)
         } ?: LinkedHashMap()
     }
-    // Resolve linked-task titles and status from the current workspace projection, then from
+    // OKR linked tasks resolve only from this round's active-task snapshot (plus the live board
+    // projection) and lazily fetched details. The accumulated taskSummaries map feeds board,
+    // decision and hierarchy rows but must never leak stale titles into OKR rows.
+    val okrCardsById = remember(state.effectiveBoard, state.activeTaskSummaries, state.directions) {
+        state.effectiveBoard?.let { board ->
+            TaskWorkspaceProjection.buildOpenTaskCards(board, state.activeTaskSummaries, state.directions)
+        } ?: LinkedHashMap()
+    }
+    // Resolve linked-task titles and status from the active workspace snapshot, then from
     // lazily fetched live details. OKR state never persists titles; unresolved ids fail closed.
     val okrTaskResolver: (String) -> OkrLinkedTask? = remember(
-        openCardsById,
-        state.taskSummaries,
+        okrCardsById,
+        state.activeTaskSummaries,
         state.okr.linkedTaskDetails,
     ) {
         { taskId ->
             resolveOkrLinkedTask(
                 taskId,
-                openCardsById,
-                state.taskSummaries,
+                okrCardsById,
+                state.activeTaskSummaries,
                 state.okr.linkedTaskDetails,
             )
         }

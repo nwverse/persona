@@ -697,24 +697,198 @@ class TaskWorkspaceModelsTest {
     }
 
     @Test
-    fun taskSummariesAreReplacedByAuthoritativeActiveRefresh() = runTest {
-        val first = TaskList(
-            tasks = listOf(summary("t1", "First title")),
-            counts = TaskListCounts(open = 1, closed = 0, needsYou = 0),
+    fun taskSummariesAccumulateAcrossRefreshesWhileActiveSnapshotIsReplaced() = runTest {
+        val fake = FakeTaskWorkspaceApi(
+            openTasks = TaskList(
+                tasks = listOf(summary("t1", "First title")),
+                counts = TaskListCounts(open = 1, closed = 0, needsYou = 0),
+            ),
         )
-        val fake = FakeTaskWorkspaceApi(openTasks = first)
         val model = TaskWorkspaceModel(api = fake)
 
         model.loadAll(active = true)
         assertEquals("First title", model.state.value.taskSummaries["t1"]?.title?.raw)
+        assertEquals("First title", model.state.value.activeTaskSummaries["t1"]?.title?.raw)
 
-        // The active-only refresh omits the now-closed task; the stale title must be pruned.
+        // A later active page omits the task: the authoritative snapshot is replaced, but the
+        // accumulated map keeps the title so board/decision/governance rows do not regress.
         fake.openTasks = TaskList(
             tasks = emptyList(),
             counts = TaskListCounts(open = 0, closed = 0, needsYou = 0),
         )
         model.loadAll(active = true)
-        assertNull(model.state.value.taskSummaries["t1"])
+        assertEquals("First title", model.state.value.taskSummaries["t1"]?.title?.raw)
+        assertNull(model.state.value.activeTaskSummaries["t1"])
+    }
+
+    @Test
+    fun taskSummariesBeyondSinglePageSurviveLaterRefresh() = runTest {
+        val firstPage = (1..205).map { summary("t_$it", "Title $it") }
+        val fake = FakeTaskWorkspaceApi(
+            openTasks = TaskList(
+                tasks = firstPage,
+                counts = TaskListCounts(open = 205, closed = 0, needsYou = 0),
+            ),
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.loadAll(active = true)
+        assertEquals(205, model.state.value.taskSummaries.size)
+        assertEquals(205, model.state.value.activeTaskSummaries.size)
+
+        // The next page only carries two tasks (one renamed). Merge must retain every prior id
+        // while the active snapshot contains exactly this page.
+        fake.openTasks = TaskList(
+            tasks = listOf(
+                summary("t_1", "Renamed one"),
+                summary("t_2", "Renamed two"),
+            ),
+            counts = TaskListCounts(open = 205, closed = 0, needsYou = 0),
+        )
+        model.loadAll(active = true)
+
+        assertEquals(205, model.state.value.taskSummaries.size)
+        assertEquals("Renamed one", model.state.value.taskSummaries["t_1"]?.title?.raw)
+        assertEquals("Title 205", model.state.value.taskSummaries["t_205"]?.title?.raw)
+        assertEquals(setOf("t_1", "t_2"), model.state.value.activeTaskSummaries.keys)
+    }
+
+    @Test
+    fun hierarchyHydratedSummariesSurviveActiveRefresh() = runTest {
+        val fake = FakeTaskWorkspaceApi(
+            openTasks = TaskList(
+                tasks = emptyList(),
+                counts = TaskListCounts(open = 0, closed = 0, needsYou = 0),
+            ),
+            hierarchy = WorkspaceHierarchy(
+                taskId = "t_parent",
+                parent = summary("t_root", "Root task"),
+                childItems = listOf(summary("t_child", "Child task")),
+            ),
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.loadAll(active = true)
+
+        model.loadHierarchy("t_parent")
+        assertEquals("Root task", model.state.value.taskSummaries["t_root"]?.title?.raw)
+        assertEquals("Child task", model.state.value.taskSummaries["t_child"]?.title?.raw)
+
+        fake.openTasks = TaskList(
+            tasks = listOf(summary("t_other", "Other active task")),
+            counts = TaskListCounts(open = 1, closed = 0, needsYou = 0),
+        )
+        model.loadAll(active = true)
+
+        // Hierarchy-hydrated parent/child titles survive the refresh for board/hierarchy rows.
+        assertEquals("Root task", model.state.value.taskSummaries["t_root"]?.title?.raw)
+        assertEquals("Child task", model.state.value.taskSummaries["t_child"]?.title?.raw)
+        assertEquals(setOf("t_other"), model.state.value.activeTaskSummaries.keys)
+    }
+
+    @Test
+    fun okrLinkedTaskInActiveSnapshotSkipsDetailFetch() = runTest {
+        val fake = FakeTaskWorkspaceApi(
+            openTasks = TaskList(
+                tasks = listOf(summary("t_active", "Active title")),
+                counts = TaskListCounts(open = 1, closed = 0, needsYou = 0),
+            ),
+            directionOkr = { dir, _ -> snapshotWire(dir, linkedTaskIds = listOf("t_active")) },
+            taskDetail = { id, _ -> sampleTaskDetail(id, "Should not be fetched") },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.loadAll(active = true)
+        model.selectDirection("dir_1")
+
+        model.loadLinkedTaskDetails(listOf("t_active"))
+
+        assertTrue("active snapshot must resolve without a detail request", fake.taskDetailCallIds.isEmpty())
+        assertNull(model.state.value.okr.linkedTaskDetails["t_active"])
+        val resolved = resolveOkrLinkedTask(
+            "t_active",
+            emptyMap(),
+            model.state.value.activeTaskSummaries,
+            emptyMap(),
+        )
+        assertEquals("Active title", resolved?.title)
+    }
+
+    @Test
+    fun okrLinkedTaskLeavingActiveSnapshotFetchesLiveDetailInsteadOfCachedSummary() = runTest {
+        val fake = FakeTaskWorkspaceApi(
+            openTasks = TaskList(
+                tasks = listOf(summary("t_closed", "Stale cached title")),
+                counts = TaskListCounts(open = 1, closed = 0, needsYou = 0),
+            ),
+            directionOkr = { dir, _ -> snapshotWire(dir, linkedTaskIds = listOf("t_closed")) },
+            taskDetail = { id, _ -> sampleTaskDetail(id, "Fresh live title", CoreTaskPhase.Done) },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.loadAll(active = true)
+
+        // The task leaves the active page; its title remains only in the accumulated cache.
+        fake.openTasks = TaskList(
+            tasks = emptyList(),
+            counts = TaskListCounts(open = 0, closed = 0, needsYou = 0),
+        )
+        model.loadAll(active = true)
+        assertEquals("Stale cached title", model.state.value.taskSummaries["t_closed"]?.title?.raw)
+        assertNull(model.state.value.activeTaskSummaries["t_closed"])
+
+        model.selectDirection("dir_1")
+
+        // The OKR resolver must not read the accumulated cache; it fails closed before fetch.
+        assertNull(
+            resolveOkrLinkedTask(
+                "t_closed",
+                emptyMap(),
+                model.state.value.activeTaskSummaries,
+                model.state.value.okr.linkedTaskDetails,
+            ),
+        )
+
+        model.loadLinkedTaskDetails(listOf("t_closed"))
+
+        assertEquals(listOf("t_closed"), fake.taskDetailCallIds)
+        assertEquals(
+            "Fresh live title",
+            model.state.value.okr.linkedTaskDetails["t_closed"]?.title,
+        )
+        // The board-facing accumulated cache stays untouched by the OKR detail fetch.
+        assertEquals(
+            "Stale cached title",
+            model.state.value.taskSummaries["t_closed"]?.title?.raw,
+        )
+    }
+
+    @Test
+    fun okrLinkedTaskDetail404KeepsPlaceholderAndPreservesAccumulatedSummary() = runTest {
+        val fake = FakeTaskWorkspaceApi(
+            openTasks = TaskList(
+                tasks = listOf(summary("t_gone", "Cached title")),
+                counts = TaskListCounts(open = 1, closed = 0, needsYou = 0),
+            ),
+            directionOkr = { dir, _ -> snapshotWire(dir, linkedTaskIds = listOf("t_gone")) },
+            taskDetailFailure = HubFailure(
+                HubError.Server,
+                message = "not found",
+                status = 404,
+                code = "not_found",
+            ),
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.loadAll(active = true)
+        fake.openTasks = TaskList(
+            tasks = emptyList(),
+            counts = TaskListCounts(open = 0, closed = 0, needsYou = 0),
+        )
+        model.loadAll(active = true)
+        model.selectDirection("dir_1")
+
+        model.loadLinkedTaskDetails(listOf("t_gone"))
+
+        assertNull(model.state.value.okr.linkedTaskDetails["t_gone"])
+        assertTrue("loading cleared", "t_gone" !in model.state.value.okr.loadingLinkedTaskIds)
+        // Board/decision/hierarchy still own the accumulated title independently of OKR.
+        assertEquals("Cached title", model.state.value.taskSummaries["t_gone"]?.title?.raw)
     }
 
     @Test
@@ -944,6 +1118,8 @@ internal class FakeTaskWorkspaceApi(
     var overviewFailure: Throwable? = null,
     var taskDetail: (suspend (String, String?) -> CoreTaskDetail)? = null,
     var taskDetailFailure: Throwable? = null,
+    var hierarchy: WorkspaceHierarchy = WorkspaceHierarchy(),
+    var taskDetailCallIds: MutableList<String> = mutableListOf(),
     var openTasks: TaskList = TaskList(
         tasks = emptyList(),
         counts = TaskListCounts(open = 0, closed = 0, needsYou = 0),
@@ -974,7 +1150,7 @@ internal class FakeTaskWorkspaceApi(
     }
 
     override suspend fun getHierarchy(taskId: String, manager: String?): WorkspaceHierarchy =
-        WorkspaceHierarchy(taskId = taskId)
+        hierarchy.copy(taskId = taskId)
 
     override suspend fun setParent(taskId: String, partOf: String, manager: String?): WorkspaceHierarchyLink =
         WorkspaceHierarchyLink(taskId = taskId, partOf = partOf)
@@ -1031,6 +1207,7 @@ internal class FakeTaskWorkspaceApi(
     }
 
     override suspend fun getTaskDetail(taskId: String, manager: String?): CoreTaskDetail {
+        taskDetailCallIds += taskId
         taskDetailFailure?.let { throw it }
         return taskDetail?.invoke(taskId, manager) ?: sampleTaskDetail(taskId, taskId)
     }

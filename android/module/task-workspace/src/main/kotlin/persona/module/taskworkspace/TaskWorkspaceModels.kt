@@ -615,7 +615,12 @@ data class TaskWorkspaceUiState(
     val directions: List<WorkspaceDirectionItem> = emptyList(),
     val repositories: List<WorkspaceRepositoryItem> = emptyList(),
     val profile: WorkspaceProfileResponse? = null,
+    // Accumulated summaries: merged across active pages and hierarchy hydration so board,
+    // decision and governance rows keep titles for tasks beyond the single-page cap.
     val taskSummaries: Map<String, TaskSummary> = emptyMap(),
+    // Exact snapshot of the latest active-task fetch (replaced wholesale). OKR linked-task
+    // resolution reads only this map plus lazily fetched details, never the accumulated cache.
+    val activeTaskSummaries: Map<String, TaskSummary> = emptyMap(),
     val historyExpanded: Boolean = false,
     val historyStatus: WorkspaceHistoryStatus = WorkspaceHistoryStatus.Done,
     val historyItems: List<WorkspaceHistoryItem> = emptyList(),
@@ -839,10 +844,13 @@ class TaskWorkspaceModel(
 
             _state.update { prev ->
                 val loadedBoard = (boardResult as? TaskWorkspaceOutcome.Loaded)?.value
-                // The active-task fetch is authoritative for this refresh: replace rather than
-                // merge so a task that closed or left the scope loses its stale title/phase.
-                val nextSummaries = if (tasksResult is TaskWorkspaceOutcome.Loaded) {
-                    tasksResult.value.tasks.associateBy { it.id.raw }
+                // The active-task page is the authoritative snapshot for OKR linked-task
+                // resolution and is replaced wholesale. The accumulated map is merged so titles
+                // hydrated by earlier pages or hierarchy requests survive the single-page cap.
+                val activeSummaries = (tasksResult as? TaskWorkspaceOutcome.Loaded)?.value
+                    ?.tasks?.associateBy { it.id.raw }
+                val nextSummaries = if (activeSummaries != null) {
+                    prev.taskSummaries + activeSummaries
                 } else {
                     prev.taskSummaries
                 }
@@ -862,6 +870,7 @@ class TaskWorkspaceModel(
                     repositories = (reposResult as? TaskWorkspaceOutcome.Loaded)?.value?.repositories ?: prev.repositories,
                     profile = (profileResult as? TaskWorkspaceOutcome.Loaded)?.value ?: prev.profile,
                     taskSummaries = nextSummaries,
+                    activeTaskSummaries = activeSummaries ?: prev.activeTaskSummaries,
                     decisionsLoading = false,
                     decisionsOutcome = decisionsResult,
                     selectedDecisionTaskIds = keptSelection,
@@ -1129,7 +1138,7 @@ class TaskWorkspaceModel(
             if (start.directionId != cleanDir || _state.value.scopeKey != scopeId) return
             val generation = start.okrSnapshotGen
             if (taskId in start.linkedTaskDetails || taskId in start.loadingLinkedTaskIds) continue
-            if (_state.value.taskSummaries[taskId] != null) continue
+            if (_state.value.activeTaskSummaries[taskId] != null) continue
 
             _state.update { prev ->
                 prev.copy(

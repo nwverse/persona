@@ -259,6 +259,7 @@ class TaskWorkspaceUiAndShotsTest {
                 WorkspaceRepositoryItem(id = "repo_persona", name = "nwverse/persona"),
             ),
             taskSummaries = summaries,
+            activeTaskSummaries = summaries,
             historyExpanded = historyExpanded,
             historyItems = if (historyExpanded) {
                 listOf(
@@ -1123,6 +1124,88 @@ class TaskWorkspaceUiAndShotsTest {
         rule.onNodeWithTag("task-workspace-okr-overview").assertDoesNotExist()
 
         selectedDirection = null
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h2400dp-xhdpi")
+    @Test
+    fun okrLinkedTaskIgnoresAccumulatedSummaryWithoutActiveSnapshot() {
+        val ensureCalls = mutableListOf<List<String>>()
+        var uiState by mutableStateOf(
+            sampleState().copy(
+                selectedDirectionId = "dir_mobile",
+                // The accumulated board cache still carries the title, but this round's active
+                // task page no longer includes the linked task.
+                activeTaskSummaries = emptyMap(),
+                okr = sampleOkrUiState(expanded = setOf("kr_startup")),
+            ),
+        )
+        rule.setContent {
+            val layers = remember { InWindowLayers() }
+            PersonaTheme(darkTheme = false, reduceMotion = true) {
+                CompositionLocalProvider(LocalInWindowLayers provides layers) {
+                    Box(
+                        Modifier
+                            .testTag("shot")
+                            .width(360.dp)
+                            .height(2400.dp)
+                            .background(PersonaTheme.palette.background),
+                    ) {
+                        TaskWorkspaceContent(
+                            state = uiState,
+                            active = true,
+                            onBack = {},
+                            onRefresh = {},
+                            onSelectTab = {},
+                            onSelectGrouping = {},
+                            onUpdateSearch = {},
+                            onSelectDirection = {},
+                            onToggleRepository = {},
+                            onSetStaleOnly = {},
+                            onClearFilters = {},
+                            onToggleHistory = {},
+                            onSelectHistoryStatus = {},
+                            onLoadMoreHistory = {},
+                            onRetryHistory = {},
+                            onOpenTask = {},
+                            onLoadHierarchy = {},
+                            onReorganizeTask = { _, _, _, done -> done() },
+                            onSetParent = { _, _, done -> done() },
+                            onDetachParent = { _, done -> done() },
+                            onSplitTask = { _, _, done -> done() },
+                            onMergeTask = { _, _, done -> done() },
+                            onDismissMutationFeedback = {},
+                            onToggleDecisionItem = {},
+                            onToggleDecisionGroup = {},
+                            onSubmitDecisionBatch = { _, _ -> },
+                            onQuickDecisionOption = { _, _ -> },
+                            onDismissDecisionReceipt = {},
+                            onToggleKr = { id ->
+                                uiState = uiState.copy(
+                                    okr = uiState.okr.copy(
+                                        expandedKrIds = uiState.okr.expandedKrIds + id,
+                                    ),
+                                )
+                            },
+                            onLoadMoreNotes = {},
+                            onLoadMorePoints = {},
+                            onEnsureLinkedTasks = { ids -> ensureCalls += ids },
+                        )
+                        InWindowLayerHost(layers)
+                    }
+                }
+            }
+        }
+
+        rule.waitForIdle()
+        assertTrue(ensureCalls.flatten().contains("t_epic"))
+        // The stale accumulated title must not leak into the OKR zone; it renders the
+        // non-interactive short-ID placeholder until a live detail arrives.
+        rule.onNode(
+            hasText("Android Task Workspace module") and
+                hasAnyAncestor(hasTestTag("task-workspace-okr-panel")),
+        ).assertDoesNotExist()
+        rule.onNodeWithTag("task-workspace-okr-task-placeholder-t_epic").assertIsDisplayed()
+        rule.onNodeWithTag("task-workspace-okr-task-t_epic").assertDoesNotExist()
     }
 
     @Config(sdk = [35], qualifiers = "zh-rCN-w360dp-h2200dp-xhdpi")
