@@ -323,6 +323,17 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
                         )
                         AssistDraftBus.claim(AssistDraftTarget.Session(target))
                         navigator.navigate(conversationRoute(target, assistant = true))
+                    },
+                    peopleLookup = wiring?.peopleLookup,
+                    canOpenMessagingSource = ::supportsNativeMessagingSource,
+                    onOpenMessagingChat = { source, conversationId ->
+                        if (supportsNativeMessagingSource(source)) {
+                            if (conversationId.isNotBlank()) {
+                                navigator.navigate(LarkChatRoute(conversationId))
+                            } else {
+                                navigator.navigate(LarkMessagesRoute)
+                            }
+                        }
                     }),
                 renderStyle = if (assistant) ChatRenderStyle.Assistant else ChatRenderStyle.Agent,
                 historyReadOnly = historyOnly,

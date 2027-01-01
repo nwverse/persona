@@ -32,8 +32,11 @@ class TestRunsTest {
             maxHeapSize = "1536m"
             forkEvery = 40
         }
-        val isolated = project.tasks.register("isolatedTest", Test::class.java) {
+        val isolatedSerial = project.tasks.register("isolatedSerialTest", Test::class.java) {
             maxParallelForks = 1
+            forkEvery = 1
+        }
+        val isolatedParallel = project.tasks.register("isolatedParallelTest", Test::class.java) {
             forkEvery = 1
         }
         val plain = project.tasks.register("plainTest", Test::class.java) {}
@@ -46,8 +49,12 @@ class TestRunsTest {
         assertEquals("2048m", robolectric.get().maxHeapSize)
 
         // Strict per-class isolation (forkEvery == 1) and explicit maxParallelForks = 1 are preserved.
-        assertEquals(1, isolated.get().maxParallelForks)
-        assertEquals(1L, isolated.get().forkEvery)
+        assertEquals(1, isolatedSerial.get().maxParallelForks)
+        assertEquals(1L, isolatedSerial.get().forkEvery)
+
+        // Per-class isolation (forkEvery == 1) without an explicit maxParallelForks = 1 runs isolated JVMs in parallel.
+        assertEquals(12, isolatedParallel.get().maxParallelForks)
+        assertEquals(1L, isolatedParallel.get().forkEvery)
 
         // Plain tasks without an explicit module forkEvery/maxHeapSize keep their defaults.
         assertEquals(12, plain.get().maxParallelForks)

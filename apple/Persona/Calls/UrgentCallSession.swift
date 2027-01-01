@@ -1,6 +1,7 @@
 #if os(iOS)
 import Foundation
 import Observation
+import PersonaWire
 import os
 
 /// One answered urgent call (docs/assistant/urgent-call.md "Flow"), one turn at a time: Persona says what happened and

@@ -2,6 +2,7 @@
 import AVFoundation
 import Foundation
 import OSLog
+import PersonaWire
 import UIKit
 import UserNotifications
 

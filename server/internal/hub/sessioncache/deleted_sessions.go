@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sessionlist"
 )
 
 // Deleting a conversation (issue #801) only takes it out of the apps' lists: the hub notes when (settings
@@ -226,9 +227,16 @@ func (v DeletionView) Lookup(id string) (time.Time, bool) { at, ok := v.notes[id
 func (v DeletionView) Hides(row proto.Session) bool {
 	return proto.SessionHiddenByDeletion(row, v.notes)
 }
+
 func (v DeletionView) LegacyInput(id, owner string, kept []proto.Session, told Told) LegacyMachineInput {
 	return NewLegacyMachineInput(id, owner, kept, v.notes, told)
 }
+
 func (v DeletionView) ResolveInfo(raw json.RawMessage, callErr error, row proto.Session, listed bool, mid, sid, owner string) (json.RawMessage, error) {
 	return ResolveInfo(raw, callErr, row, listed, mid, sid, owner, v.notes)
+}
+
+// Controllable never treats a short-lived history read as a grant to modify a session.
+func Controllable(s proto.Session, listed bool, deletions func() DeletionView) bool {
+	return listed && !sessionlist.SpaceSession(&s) && !s.HiddenByDirectory() && !s.IsDeleted() && !deletions().Hides(s)
 }

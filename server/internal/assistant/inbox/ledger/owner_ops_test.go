@@ -1,6 +1,7 @@
 package ledger
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -76,5 +77,109 @@ func TestRoundStagedAreRefs(t *testing.T) {
 
 	if len(r.Staged()) != 1 {
 		t.Fatal("Staged must keep length and order")
+	}
+}
+
+// A chain is at most maxParentDepth parents long, the todo or session on top counted.
+func TestInboxParentDepth(t *testing.T) {
+	var ids []string
+	for i := 0; i <= MaxParentDepth+1; i++ {
+		ids = append(ids, fmt.Sprint("i", i))
+	}
+	var nodes []*item
+	for _, id := range ids {
+		nodes = append(nodes, &item{ID: id, Source: "mail", Kind: record.KindMail, Title: id, UpdatedAt: time.Now()})
+	}
+	b, _, _ := loaded(t, nodes...)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.items["i0"].Parent = &record.InboxParent{Kind: record.ParentTodo, ID: "t1", By: ParentByUser}
+	for i := 1; i < MaxParentDepth; i++ { // i1 … i7 under i0: i7 has 8 levels above it (i6 … i0, t1)
+		if err := b.ParentFits(ids[i], ids[i-1]); err != nil {
+			t.Fatalf("%s under %s: %v", ids[i], ids[i-1], err)
+		}
+		b.items[ids[i]].Parent = &record.InboxParent{Kind: ParentInbox, ID: ids[i-1], By: ParentByUser}
+	}
+	if err := b.ParentFits(ids[MaxParentDepth], ids[MaxParentDepth-1]); err != ErrParentDeep {
+		t.Fatalf("9 levels: %v", err)
+	}
+}
+
+// The most specific policy wins: a sender's over its chat's; a policy of another source or value does not apply.
+func TestPolicyOfPrecedence(t *testing.T) {
+	b, _, _ := loaded(t)
+	setPolicy := func(p InboxPolicy) {
+		t.Helper()
+		if _, _, kept, err := b.SetPolicy(t.Context(), p); err != nil || !kept {
+			t.Fatalf("policy was not saved: %v", err)
+		}
+	}
+	groupItem := func(id, feed, sender, tier string) *record.InboxItem {
+		return &record.InboxItem{ID: id, Source: "lark", Kind: "group", Tier: tier, Lark: &assistantwire.InboxLark{FeedID: feed, IsGroup: true, SenderID: sender}}
+	}
+	it := groupItem("lark:f1:2", "f1", "u1", record.TierFYI)
+	setPolicy(InboxPolicy{Source: "lark", Tag: "chat", Value: "f1", Name: "示例项目群", Tier: record.TierNoise})
+	setPolicy(InboxPolicy{Source: "mail", Tag: "sender", Value: "u1", Tier: record.TierAction})
+
+	b.mu.Lock()
+	if p := b.policyOfLocked(it); p == nil || p.Tag != "chat" {
+		t.Fatalf("chat policy: %+v", p)
+	}
+	b.mu.Unlock()
+	setPolicy(InboxPolicy{Source: "lark", Tag: "sender", Value: "u1", Name: "示例同事", Tier: record.TierAction, Twin: TwinFirst})
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if p := b.policyOfLocked(it); p == nil || p.Tag != "sender" || b.policyTwinLocked(it) != TwinFirst {
+		t.Fatalf("sender policy: %+v", p)
+	}
+	if p := b.policyOfLocked(groupItem("x", "f2", "u2", record.TierFYI)); p != nil {
+		t.Fatalf("another chat got %+v", p)
+	}
+}
+
+func cappedItems(now time.Time) []*record.InboxItem {
+	items := []*record.InboxItem{
+		{ID: "mail:open-1", Source: "mail", Kind: record.KindMail, Title: "open", Last: "o1"},
+		{ID: "mail:open-2", Source: "mail", Kind: record.KindMail, Title: "open", Last: "o2"},
+	}
+	gh := now.Add(-time.Second)
+	items = append(items, &record.InboxItem{ID: "github:done", Source: "github", Kind: "pr", Title: "pr", Last: "g", DoneAt: &gh,
+		Connector: &assistantwire.InboxConnector{Thread: "t"}})
+	for i := range ListDone + 20 {
+		at := now.Add(-time.Minute - time.Duration(i)*time.Second)
+		switch i {
+		case 5, ListDone: // done at the same moment as the one before it (the second pair across the cut)
+			at = now.Add(-time.Minute - time.Duration(i-1)*time.Second)
+		}
+		items = append(items, &record.InboxItem{ID: fmt.Sprintf("mail:d%03d", i), Source: "mail", Kind: record.KindMail, Title: "filed",
+			Last: "d", DoneAt: &at, DoneBy: "user"})
+	}
+	aged := now.Add(-KeepDone - time.Minute)
+	return append(items, &record.InboxItem{ID: "mail:aged", Source: "mail", Kind: record.KindMail, Title: "filed long ago", Last: "a",
+		DoneAt: &aged, DoneBy: "user"})
+}
+
+// Folders count the list's window, not the list: a folder also counts its done items past the cut (GET
+// /api/v1/inbox/folders and the inbox_folders tool say how many items a folder has, not how many rows are listed).
+func TestInboxFoldersCountTheWindow(t *testing.T) {
+	now := time.Now()
+	items := cappedItems(now)
+	for _, it := range items {
+		if it.Connector == nil {
+			it.Folder = "work"
+		}
+	}
+	b, _, _ := loaded(t, items...)
+	listed := 0
+	for _, it := range b.List(NewListQuery(false)).Items() {
+		if it.Folder == "work" {
+			listed++
+		}
+	}
+	_, folders := b.PathState(false, nil, nil, false)
+	// two open items and ListDone+20 done within the window (mail:aged is past it); the list has the newest
+	// ListDone of the done ones
+	if len(folders) != 1 || folders[0].Count() != 2+ListDone+20 || folders[0].Open() != 2 || listed != 2+ListDone {
+		t.Fatalf("folders %+v, %d listed in the folder", folders, listed)
 	}
 }

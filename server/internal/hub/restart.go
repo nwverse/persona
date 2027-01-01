@@ -53,8 +53,8 @@ func (h *Hub) beginStop() {
 		if h.quiesce.switching.Load() {
 			ctx = withQuiesceHeld(ctx)
 		}
-		h.saveDevicesWarm(ctx)
-		h.saveMachineEntries(ctx) // and what each one has, each machine last seen as of now (machine_entries.go)
+		h.reg().SaveDevicesWarm(ctx)
+		h.reg().SaveMachineEntries(ctx) // and what each one has, each machine last seen as of now (machine_entries.go)
 		return nil
 	})
 }

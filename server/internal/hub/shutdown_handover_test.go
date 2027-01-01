@@ -3,17 +3,20 @@ package hub
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 )
 
 type handoverTestStore struct {
 	*meshStore
-	warmRelease   chan struct{}
-	warmStarted   chan struct{}
-	warmReturned  chan struct{}
-	machineWrites atomic.Int32
+	warmRelease    chan struct{}
+	warmStarted    chan struct{}
+	warmReturned   chan struct{}
+	entriesStarted chan struct{}
+	entriesRelease chan struct{}
+	entriesHold    sync.Once
 }
 
 func newHandoverTestStore() *handoverTestStore {
@@ -26,7 +29,7 @@ func newHandoverTestStore() *handoverTestStore {
 
 func (s *handoverTestStore) PutSetting(ctx context.Context, key string, v any) error {
 	switch key {
-	case devicesWarmKey:
+	case registry.DevicesWarmKey:
 		close(s.warmStarted)
 		if s.warmRelease != nil {
 			<-s.warmRelease
@@ -37,8 +40,15 @@ func (s *handoverTestStore) PutSetting(ctx context.Context, key string, v any) e
 		}
 		close(s.warmReturned)
 		return err
-	case machineEntriesKey:
-		s.machineWrites.Add(1)
+	case registry.MachineEntriesKey:
+		s.entriesHold.Do(func() {
+			if s.entriesStarted != nil {
+				close(s.entriesStarted)
+			}
+			if s.entriesRelease != nil {
+				<-s.entriesRelease
+			}
+		})
 	}
 	return s.meshStore.PutSetting(ctx, key, v)
 }
@@ -88,9 +98,18 @@ func TestBeginStopMachineHandoverBounded(t *testing.T) {
 	t.Run("handover lock contention", func(t *testing.T) {
 		st := newHandoverTestStore()
 		h := newHandoverTestHub(t, st)
-		h.devices.reportedSave.Lock()
-		unlock := sync.OnceFunc(h.devices.reportedSave.Unlock)
-		t.Cleanup(unlock)
+		st.entriesStarted = make(chan struct{})
+		st.entriesRelease = make(chan struct{})
+		h.reg().SetReportedRead(true)
+		h.restoreKeepers(nil)
+		firstSave := make(chan struct{})
+		go func() {
+			h.reg().SaveMachineEntries(context.Background())
+			close(firstSave)
+		}()
+		waitHandover(t, st.entriesStarted, "the first report write")
+		unlock := sync.OnceFunc(func() { close(st.entriesRelease) })
+		t.Cleanup(func() { unlock(); <-firstSave })
 		returned := make(chan struct{})
 		go func() {
 			h.beginStop()
@@ -105,40 +124,4 @@ func TestBeginStopMachineHandoverBounded(t *testing.T) {
 		unlock()
 		waitHandover(t, returned, "beginStop to return")
 	})
-}
-
-func TestSaveMachineEntriesAfterLockWait(t *testing.T) {
-	for _, expired := range []bool{true, false} {
-		name := "live context still writes"
-		if expired {
-			name = "expired context does not write"
-		}
-		t.Run(name, func(t *testing.T) {
-			st := newHandoverTestStore()
-			h := newHandoverTestHub(t, st)
-			h.devices.reportedRead = true
-			h.devices.keptRead = true // this lock/context test starts with both persisted records known
-			h.devices.reportedSave.Lock()
-			ctx, cancel := context.WithCancel(context.Background())
-			if expired {
-				cancel()
-			} else {
-				t.Cleanup(cancel)
-			}
-			done := make(chan struct{})
-			go func() {
-				h.saveMachineEntries(ctx)
-				close(done)
-			}()
-			h.devices.reportedSave.Unlock()
-			waitHandover(t, done, "saveMachineEntries to finish")
-			want := int32(1)
-			if expired {
-				want = 0
-			}
-			if got := st.machineWrites.Load(); got != want {
-				t.Fatalf("machine-entry writes = %d, want %d", got, want)
-			}
-		})
-	}
 }

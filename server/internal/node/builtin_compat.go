@@ -11,15 +11,14 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Only hubs predating builtin_programs call these names. Keep their vocabulary
-// fixed so adding a program method never exposes another direct RPC.
+// legacyBuiltinMethod maps the old built-in RPC names to their program id and method.
 func legacyBuiltinMethod(name string) (id, method string) {
 	switch name {
 	case "computer.status", "computer.call", "computer.inspect", "computer.install", "computer.grant", "computer.cancel",
 		"computer.clipboard", "computer.cursor", "computer.nolock", "computer.lock":
 		return "cua", strings.TrimPrefix(name, "computer.")
 	case "browser.status", "browser.install", "browser.open", "browser.cancel", "browser.call",
-		"browser.download_info", "browser.download_chunk", "browser.cookies.list", "browser.cookies.import", "browser.cookies.clear":
+		"browser.download_info", "browser.download_chunk", "browser.cookies.list", "browser.cookies.import", "browser.cookies.clear", "browser.cookies.export":
 		return "ego", strings.TrimPrefix(name, "browser.")
 	case "connector.list", "connector.chats", "connector.older", "connector.changes", "connector.search":
 		return imessagewire.ID, name
@@ -32,15 +31,12 @@ func (n *Node) legacyBuiltinCall(ctx context.Context, name string, params json.R
 	if id == "" {
 		return nil, fmt.Errorf("unknown method %s", name)
 	}
-	// A leased package takes precedence for old and current callers alike. The host is looked up without
-	// creating one: a node that never handled plugin.node.* keeps the built-in reader only.
+	if out, ok, err := n.preview.RemoteCookiesForCall(ctx, id, method, params, n.logf); ok {
+		return out, err
+	}
 	if program.CanHandoff(id) {
 		if ph := program.Lookup(n.dir); ph != nil {
-			call := proto.PluginNodeCall{
-				ID:     proto.PluginNodeExtensionID(id),
-				Method: method,
-				Params: proto.PluginNodeCallParams(params),
-			}
+			call := proto.PluginNodeCall{ID: proto.PluginNodeExtensionID(id), Method: method, Params: proto.PluginNodeCallParams(params)}
 			if out, ok, err := ph.CallHandoff(ctx, call); ok {
 				return out, err
 			}

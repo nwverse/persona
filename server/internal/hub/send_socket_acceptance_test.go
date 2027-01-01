@@ -223,8 +223,7 @@ func TestSendReceiptOverHTTPAndWebSocket(t *testing.T) {
 	m.mu.Lock()
 	m.peer, m.online, m.info.Home = peer, true, info.Home
 	m.mu.Unlock()
-	h.machines = append(h.machines, m)
-	h.byID["box"] = m
+	h.reg().AddRosterMachine("box", m)
 	h.cfg.Machines = []MachineConfig{{ID: "box", Name: "Test computer", Kind: "local"}}
 	editSessions(m, func([]proto.Session) []proto.Session {
 		return []proto.Session{

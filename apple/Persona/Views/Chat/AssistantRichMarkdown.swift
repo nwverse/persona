@@ -28,7 +28,7 @@ struct AssistantRichMarkdown: View {
         #endif
         let parts = pieces
         if conversation == nil || parts.isEmpty {
-            LinkedMarkdown(plain: memo.markdown, paths: memo.paths, key: memoKey)
+            LinkedMarkdown(plain: memo.markdown, paths: memo.paths, key: memoKey, peopleCandidates: memo.peopleCandidates)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .chatBoxed(Theme.ChatBox.persona, on: boxed)
         } else {

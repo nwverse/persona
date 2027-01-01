@@ -131,7 +131,7 @@ func TestManagerPackageHandoverDoesNotFollowDevicesOwner(t *testing.T) {
 			h.bus.current = map[string]*busConn{}
 			for _, id := range []string{assistantwire.AssistantID, "carrier", "remote"} {
 				h.bus.current[id] = &busConn{presence: busPresence{Capabilities: []string{devicewire.DevelopmentPackagesCapability}}}
-				cfg := h.devicesConfigFor(id)
+				cfg := h.reg().ConfigForManager(id)
 				if id == assistantwire.AssistantID {
 					if cfg.ManagerFromGeneration != 0 || cfg.DevelopmentTarget != nil {
 						t.Fatalf("Assistant must not follow an independent Manager package: %+v", cfg)
@@ -194,16 +194,16 @@ func TestDevelopmentPackagesRequireConfirmedAdoptionAndManagerAuth(t *testing.T)
 		t.Fatal("current platform absence must identify the commit")
 	}
 	h.bus.current = map[string]*busConn{"remote": {presence: busPresence{Capabilities: []string{devicewire.DevelopmentPackagesCapability}}}}
-	cfg := h.devicesConfigFor("remote")
+	cfg := h.reg().ConfigForManager("remote")
 	if cfg.DevelopmentTarget == nil || *cfg.DevelopmentTarget != target || cfg.DevelopmentHold {
 		t.Fatalf("confirmed handover: %+v", cfg.DevelopmentTarget)
 	}
-	if cfg := h.devicesConfigFor("older"); !cfg.DevelopmentHold || cfg.HubVersion != "" || cfg.AutoUpdateNodes {
+	if cfg := h.reg().ConfigForManager("older"); !cfg.DevelopmentHold || cfg.HubVersion != "" || cfg.AutoUpdateNodes {
 		t.Fatal("an older manager must not deploy this version from its release source")
 	}
 	held := func() {
 		t.Helper()
-		if cfg := h.devicesConfigFor("remote"); !cfg.DevelopmentHold || cfg.DevelopmentTarget != nil || cfg.AutoUpdateNodes || cfg.HubVersion != "" {
+		if cfg := h.reg().ConfigForManager("remote"); !cfg.DevelopmentHold || cfg.DevelopmentTarget != nil || cfg.AutoUpdateNodes || cfg.HubVersion != "" {
 			t.Fatal("unconfirmed development identity escaped in configuration")
 		}
 		get("manifest.json", token, http.StatusGone)

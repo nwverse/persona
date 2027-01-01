@@ -1,7 +1,10 @@
 package node
 
 import (
+	"os"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/procinfo"
 )
@@ -26,3 +29,7 @@ func procGone(pid int, start string) bool { return hostproc.ProcGone(pid, start)
 
 // runningPIDs lists running pids from /proc on Linux (nil elsewhere); tests swap it to say who runs.
 var runningPIDs = hostproc.RunningPIDs
+
+// nodeLineage is this node's process and its ancestors (a variable for tests, whose runtimes run in the node's
+// process).
+var nodeLineage = func() []int { return toolgate.Lineage(os.Getpid(), parentPID) }

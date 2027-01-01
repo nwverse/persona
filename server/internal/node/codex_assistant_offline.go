@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
@@ -22,7 +24,7 @@ func (n *Node) resolvedCodexAssistantDir(id, storedCwd string, pass *codexRound)
 		}
 		return ""
 	}
-	if n.state == nil || n.codices == nil || !validID(id) || n.sessionListingPending.Load() {
+	if n.state == nil || n.codexPool == nil || !validID(id) || n.sessionListingPending.Load() {
 		return ""
 	}
 	current, ok := n.state.Get(id)
@@ -36,26 +38,26 @@ func (n *Node) resolvedCodexAssistantDir(id, storedCwd string, pass *codexRound)
 	if manager != nil && *manager == "" || manager == nil && n.sessionScope == nil {
 		return ""
 	}
-	source, _ := n.codexSource(id)
-	registry := n.codices
-	registry.mu.Lock()
-	miss, cached := registry.assistantMisses.Get(id)
-	registry.mu.Unlock()
-	if cached && miss.Source() == codexhome.NewAssistantSource(source.home, source.thread, source.path) && miss.Manager() == manager && time.Now().Before(miss.Until()) {
+	source, _ := n.codexPool.Source(id)
+	registry := n.codexPool
+
+	miss, cached := registry.AssistantMiss(id)
+
+	if cached && miss.Source() == codexhome.NewAssistantSource(source.Home(), source.Thread(), source.Path()) && miss.Manager() == manager && time.Now().Before(miss.Until()) {
 		return ""
 	}
 
 	rollout := n.offlineCodexAssistantSource(id, source, pass.rolloutFacts())
 	cwd := n.verifiedCodexAssistantDir(id, rollout, manager, pass)
 	if cwd == "" {
-		if !pass.rolloutFacts().homeUnavailable(rollout.home) && (rollout.home != "" || pass == nil || len(pass.rollouts.unavailableHomes) == 0) {
-			registry.mu.Lock()
-			registry.assistantMisses.Put(id, codexhome.NewAssistantMiss(codexhome.NewAssistantSource(source.home, source.thread, source.path), manager, time.Now().Add(codexAssistantRetry)))
-			registry.mu.Unlock()
+		if !pass.rolloutFacts().homeUnavailable(rollout.Home()) && (rollout.Home() != "" || pass == nil || len(pass.rollouts.unavailableHomes) == 0) {
+
+			registry.RecordAssistantMiss(id, codexhome.NewAssistantMiss(codexhome.NewAssistantSource(source.Home(), source.Thread(), source.Path()), manager, time.Now().Add(codexAssistantRetry)))
+
 		}
 		return ""
 	}
-	if source.home == "" && n.registerCanonicalCodex(rollout.home, rollout.thread, rollout.path) != id {
+	if source.Home() == "" && n.codexPool.RegisterCanonical(rollout.Home(), rollout.Thread(), rollout.Path()) != id {
 		return ""
 	}
 	return n.state.ReuseCodexDirectory(id, cwd, current.CreationID(), current.Incarnation(), current.TodoCreationID(), manager, n.assistantManagerID.Load)
@@ -99,67 +101,66 @@ func (n *Node) codexAssistantResumeDir(id string, st record.View) (string, error
 	return cwd, n.checkAssistantDir(cwd, n.assistantManagerID.Load())
 }
 
-func (n *Node) offlineCodexAssistantSource(id string, src codexSource, pass *rolloutRound) codexSource {
-	if src.home != "" {
-		src.path = rolloutPathIn(src.home, src.thread, pass)
+func (n *Node) offlineCodexAssistantSource(id string, src codexdaemon.Source, pass *rolloutRound) codexdaemon.Source {
+	if src.Home() != "" {
+		src = src.WithPath(rolloutPathIn(src.Home(), src.Thread(), pass))
 		return src
 	}
 	if !strings.HasPrefix(id, "c0de-") {
-		src.home = n.legacyCodexHome()
-		src.thread = id
-		src.path = rolloutPathIn(src.home, id, pass)
+		src = codexdaemon.NewSource(n.legacyCodexHome(), id, src.Path())
+		src = src.WithPath(rolloutPathIn(src.Home(), id, pass))
 		return src
 	}
 	if path := n.oldCodexTranscriptIn(id, pass); path != "" {
-		for _, home := range n.codexInventory().Homes {
+		for _, home := range n.codexPool.Inventory().Homes {
 			if codexhome.AssistantRolloutIn(home, path) {
 				meta, _ := metaOfIn(home, path, pass)
-				return codexSource{home: home, thread: meta.threadID, path: path}
+				return codexdaemon.NewSource(home, meta.threadID, path)
 			}
 		}
 	}
 	return src
 }
 
-func (n *Node) codexAssistantResumeSource(id string, pass *rolloutRound) (codexSource, bool) {
-	if n.codices == nil || !validID(id) || n.codexBlocked(id) {
-		return codexSource{}, false
+func (n *Node) codexAssistantResumeSource(id string, pass *rolloutRound) (codexdaemon.Source, bool) {
+	if n.codexPool == nil || !validID(id) || n.codexBlocked(id) {
+		return codexdaemon.Source{}, false
 	}
-	src, known := n.codexSource(id)
+	src, known := n.codexPool.Source(id)
 	if known {
-		if path, err := resolveCodexRolloutPath(src.path, pass.files()); err == nil {
-			src.path = path
+		if path, err := resolveCodexRolloutPath(src.Path(), pass.files()); err == nil {
+			src = src.WithPath(path)
 		} else {
-			src.path = rolloutPathIn(src.home, src.thread, pass)
+			src = src.WithPath(rolloutPathIn(src.Home(), src.Thread(), pass))
 		}
 	} else {
 		src = n.offlineCodexAssistantSource(id, src, pass)
 	}
-	if src.home == "" || !rolloutUUID(src.thread) || !n.codices.matchesSourceID(id, src) ||
-		!codexhome.AssistantRolloutIn(src.home, src.path) || !n.scopedTranscript(src.path) {
-		return codexSource{}, false
+	if src.Home() == "" || !rolloutUUID(src.Thread()) || !n.codexPool.MatchesSourceID(id, src) ||
+		!codexhome.AssistantRolloutIn(src.Home(), src.Path()) || !n.scopedTranscript(src.Path()) {
+		return codexdaemon.Source{}, false
 	}
-	if info, err := pass.files().stat(src.path); err != nil || !info.Mode().IsRegular() ||
-		rolloutThreadIDIn(src.home, src.path, pass) != src.thread {
-		return codexSource{}, false
+	if info, err := pass.files().stat(src.Path()); err != nil || !info.Mode().IsRegular() ||
+		rolloutThreadIDIn(src.Home(), src.Path(), pass) != src.Thread() {
+		return codexdaemon.Source{}, false
 	}
-	if n.registerCanonicalCodex(src.home, src.thread, src.path) != id {
-		return codexSource{}, false
+	if n.codexPool.RegisterCanonical(src.Home(), src.Thread(), src.Path()) != id {
+		return codexdaemon.Source{}, false
 	}
 	return src, true
 }
 
-func (n *Node) verifiedCodexAssistantDir(id string, src codexSource, manager *string, pass *codexRound) string {
-	if src.path == "" || !n.codices.matchesSourceID(id, src) || n.codexBlocked(id) ||
-		filepath.Base(filepath.Dir(src.path)) == "archived_sessions" ||
-		!sessionScopeWithin(filepath.Join(src.home, "sessions"), src.path) || !n.scopedTranscript(src.path) {
+func (n *Node) verifiedCodexAssistantDir(id string, src codexdaemon.Source, manager *string, pass *codexRound) string {
+	if src.Path() == "" || !n.codexPool.MatchesSourceID(id, src) || n.codexBlocked(id) ||
+		filepath.Base(filepath.Dir(src.Path())) == "archived_sessions" ||
+		!sessionScopeWithin(filepath.Join(src.Home(), "sessions"), src.Path()) || !n.scopedTranscript(src.Path()) {
 		return ""
 	}
-	if info, err := pass.rolloutFacts().files().stat(src.path); err != nil || !info.Mode().IsRegular() {
+	if info, err := pass.rolloutFacts().files().stat(src.Path()); err != nil || !info.Mode().IsRegular() {
 		return ""
 	}
-	meta, ok := readRolloutMeta(src.path)
-	if !ok || !meta.valid || meta.threadID != src.thread || meta.sub {
+	meta, ok := readRolloutMeta(src.Path())
+	if !ok || !meta.valid || meta.threadID != src.Thread() || meta.sub {
 		return ""
 	}
 	// Backfilling a stored directory uses the current link target.
@@ -167,7 +168,7 @@ func (n *Node) verifiedCodexAssistantDir(id string, src codexSource, manager *st
 	if cwd == "" {
 		return ""
 	}
-	origin := codexdesktop.ReadOriginNow(src.path)
+	origin := codexdesktop.ReadOriginNow(src.Path())
 	if origin.Originator() != codexAssistantClient || origin.CLI() || origin.Source() == "cli" || origin.Source() == "tui" ||
 		origin.Exec() || origin.Guardian() || origin.Sub() || origin.AgentCreated() || desktopOriginThread(origin, src, pass) {
 		return ""
@@ -182,7 +183,7 @@ func (n *Node) ownedCodexAssistantDir(cwd string, manager *string, pass *listFS)
 	return codexhome.OwnedAssistantDir(cwd, manager, n.assistantDirScope(), assistantDirResolver(pass))
 }
 
-func (n *Node) codexAssistantOwnedElsewhere(id string, src codexSource) bool {
+func (n *Node) codexAssistantOwnedElsewhere(id string, src codexdaemon.Source) bool {
 	n.mu.Lock()
 	_, agent := n.panes.View().AgentOK(id)
 	proc := n.processes.Has(id)
@@ -192,14 +193,28 @@ func (n *Node) codexAssistantOwnedElsewhere(id string, src codexSource) bool {
 		isClaudeTranscript(cachedPath, id) || n.processes.RoundParent(n.state, id) != "" {
 		return true
 	}
-	if _, _, known := n.runtimes.belongs(id); known || n.runtimes.codexThreads()[src.thread].session != "" {
+	if _, _, known := n.runtimes.belongs(id); known || n.runtimes.codexThreads()[src.Thread()].session != "" {
 		return true
 	}
-	n.codices.mu.Lock()
-	held := n.codices.liveRollouts[id] != ""
-	n.codices.mu.Unlock()
-	if _, _, err := n.codexSourceOwner(src); held || !errors.Is(err, errCodexNoOwner) {
+	held := n.codexPool.LiveRollout(id) != ""
+	if _, _, err := n.codexPool.SourceOwner(src); held || !errors.Is(err, codexdaemon.ErrNoOwner) {
 		return true
 	}
-	return n.codexWriterLockHeldIn(src, nil) || n.codexHeldNow(src.path) || len(n.globProjects("*", id+".jsonl")) > 0
+	return n.codexWriterLockHeldIn(src, nil) || n.codexHeldNow(src.Path()) || len(n.globProjects("*", id+".jsonl")) > 0
+}
+
+// codexAssistantRecord checks saved ownership and the registered transcript before falling back to runtime discovery.
+func (n *Node) codexAssistantRecord(id string, st record.View, pass *listRound) (bool, string) {
+	if cwd := n.resolvedCodexAssistantDir(id, st.Cwd(), pass.codexFacts()); cwd != "" {
+		if st.Cwd() == "" {
+			return true, cwd
+		}
+		return true, ""
+	}
+	if st.CanRestoreCodexAssistant() && (st.OriginKnown() || identity.IsAssistantDir(st.Cwd())) {
+		if _, known := n.codexPool.Source(id); known || st.Launcher() == "codex" || strings.HasPrefix(id, "c0de-") {
+			return true, ""
+		}
+	}
+	return false, ""
 }

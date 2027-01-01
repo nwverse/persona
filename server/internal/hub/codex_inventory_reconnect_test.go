@@ -65,7 +65,7 @@ func TestCodexInventoryKeptAcrossReconnect(t *testing.T) {
 			// The first connection: the hub hands it what it has, then keeps what the node reports (the user joined a
 			// thread on app-server "one").
 			report(devicewire.State{Connected: true})
-			m := h.machineByID("box")
+			m := h.reg().MachineByID("box")
 			handed(m)
 			event(m, kept)
 			intact("while connected", m.codexConfig(context.Background()))
@@ -77,7 +77,7 @@ func TestCodexInventoryKeptAcrossReconnect(t *testing.T) {
 				h2.store = h.store
 				h = h2
 				report(devicewire.State{Connected: true})
-				m = h.machineByID("box")
+				m = h.reg().MachineByID("box")
 			}
 			for _, s := range tc.between {
 				report(s)

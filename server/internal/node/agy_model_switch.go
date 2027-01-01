@@ -17,8 +17,11 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -133,30 +136,30 @@ func (n *Node) switchOrchDeps() agy.SwitchOrchDeps {
 	d.SwitchingRefusal = n.switching().Refusal
 	d.TakeWrites = func(id string) func() { return n.execution().Writes().Take(id) }
 	d.Agent = n.agent
-	d.WorkSentRecent = func(pane string, at time.Time) bool { return n.workSent.recent(pane, at) }
+	d.WorkSentRecent = func(pane string, at time.Time) bool { return n.workSent.Recent(pane, at) }
 	d.CheckPane = func(ctx context.Context, pane, kind, clearDraft string) error {
-		return n.checkPaneFor(ctx, pane, kind, sendOpts{ClearDraft: clearDraft})
+		return n.terminalInput().Check(ctx, pane, n.cli(kind), inputwire.SendOptions{ClearDraft: clearDraft})
 	}
 	d.StartNotice = panebind.StartNotice
 	d.BusyRefusal = func() error {
-		return refusal(notDelivered, "Agent is busy; wait for the current turn to finish before switching model or effort", nil)
+		return sessionexec.Refusal(termflow.NotDelivered, "Agent is busy; wait for the current turn to finish before switching model or effort", nil)
 	}
 	d.DraftRefusal = func() error {
-		return refusal(screen.InputDraft, "Terminal input box has an unsent draft; clear it before switching model or effort", nil)
+		return sessionexec.Refusal(screen.InputDraft, "Terminal input box has an unsent draft; clear it before switching model or effort", nil)
 	}
-	d.UnreadBoxRefusal = unreadBoxRefusal
+	d.UnreadBoxRefusal = termflow.UnreadBoxRefusal
 	d.ModesUnsupported = func() error {
-		return refusal(proto.CodeModesUnsupported, i18n.T(i18n.Default, "rpc-errors.modes_unsupported"), nil)
+		return sessionexec.Refusal(proto.CodeModesUnsupported, i18n.T(i18n.Default, "rpc-errors.modes_unsupported"), nil)
 	}
 	d.NoPaneForModes = n.noPaneForModes
 
-	d.HostPrompt = n.hostPrompt
-	d.DeliveryRefusal = deliveryRefusal
-	d.Uncertain = uncertain
+	d.HostPrompt = n.paneIO().HostPrompt
+	d.DeliveryRefusal = termflow.Botmux(botmuxRejection).Refusal
+	d.Uncertain = sessionexec.Uncertain
 	d.TypeInput = func(pane, cmd string) { n.execution().Input().Typed(pane, cmd) }
 	d.Sleep = func(ctx context.Context) bool { return sleepCtx(ctx, modelLook) }
 	d.ReadPane = n.readPane
-	d.SendKeys = func(ctx context.Context, pane, keys string) error { return n.sendKeys(ctx, pane, keys) }
+	d.SendKeys = func(ctx context.Context, pane, keys string) error { return n.paneIO().SendKeys(ctx, pane, keys) }
 
 	d.NoteSwitch = n.noteAgySwitch
 	d.RuntimeModelEffort = n.agyRuntimeModelEffort
@@ -306,10 +309,10 @@ func (n *Node) agyPaneModesCall(ctx context.Context, id string, a host.Agent, pa
 		return err
 	}
 	if err := p.Orchestrator.Validate(); err != nil {
-		return refusal("invalid_orchestrator_model", err.Error(), nil)
+		return sessionexec.Refusal("invalid_orchestrator_model", err.Error(), nil)
 	}
 	if !p.Orchestrator.Empty() {
-		return refusal("orchestrator_override_unsupported", "Live Antigravity terminal sessions do not support per-session Orchestrator Planner/Executor changes; configure defaults in Antigravity Settings (~/.gemini/antigravity-cli/settings.json) or start a new terminal session", nil)
+		return sessionexec.Refusal("orchestrator_override_unsupported", "Live Antigravity terminal sessions do not support per-session Orchestrator Planner/Executor changes; configure defaults in Antigravity Settings (~/.gemini/antigravity-cli/settings.json) or start a new terminal session", nil)
 	}
 	return n.setAgyPaneModes(ctx, id, a, p.Model, p.PermissionMode, p.Effort)
 }
@@ -365,7 +368,7 @@ func (c agyCLI) Busy(ctx context.Context, id string) string {
 	if !live {
 		return ""
 	}
-	return modelswitch.AgyBusy(a.AgentStatus, c.n.workSent.recent(a.PaneID, time.Now()), starting)
+	return modelswitch.AgyBusy(a.AgentStatus, c.n.workSent.Recent(a.PaneID, time.Now()), starting)
 }
 
 func (c agyCLI) StillOpen(id string) error {
@@ -384,7 +387,7 @@ func (c agyCLI) Departure(id, pane string) (leg, native string) {
 }
 
 func (c agyCLI) ComeBack(ctx context.Context, m *switchflow.Move) error {
-	launch, err := c.n.launcherFor(c.n.startKind(ctx))
+	launch, err := c.n.launcherFor(c.n.StartKind(ctx))
 	if err != nil {
 		return err
 	}
@@ -412,7 +415,7 @@ func (c agyCLI) CheckLauncher(ctx context.Context, launcher, _ string) error {
 		return err
 	}
 	if isDesktopLauncher(launcher) {
-		return refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s does not run Antigravity in a terminal", launcher), nil)
+		return sessionexec.Refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s does not run Antigravity in a terminal", launcher), nil)
 	}
 	return nil // fresh checks the model
 }
@@ -420,7 +423,7 @@ func (c agyCLI) CheckLauncher(ctx context.Context, launcher, _ string) error {
 func (c agyCLI) Fresh(ctx context.Context, ps proto.PendingSwitch) (model, effort string, err error) {
 	effort = modelswitch.PickedEffort(ps.Effort)
 	if model, err = c.n.agyPaneStartModel(ctx, ps.Launcher, ps.Model, effort); err != nil {
-		return "", "", refusal(proto.CodeSwitchModelLocked, fmt.Sprintf("launcher %s would not run model %s: %v", ps.Launcher, ps.Model, err), nil)
+		return "", "", sessionexec.Refusal(proto.CodeSwitchModelLocked, fmt.Sprintf("launcher %s would not run model %s: %v", ps.Launcher, ps.Model, err), nil)
 	}
 	return model, effort, nil
 }
@@ -448,7 +451,7 @@ func (c agyCLI) Parked(_ context.Context, p *switchflow.Plan, id string) (cwd, m
 }
 
 func (c agyCLI) StartLeg(ctx context.Context, m *switchflow.Move, h *recordwire.Handoff, cwd, prompt string) (string, error) {
-	launch, err := c.n.launcherFor(c.n.startKind(ctx))
+	launch, err := c.n.launcherFor(c.n.StartKind(ctx))
 	if err != nil {
 		return "", err
 	}

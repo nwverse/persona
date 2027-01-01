@@ -2,6 +2,7 @@ import Foundation
 import LiveCommunicationKit
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Outgoing calls in Phone › Recents (#9887, docs/apple/calls.md "Recents and intents"): the system writes a call into
 /// Recents for its members, so an outgoing call reports who it is with (the owner as the local member, the call's handle

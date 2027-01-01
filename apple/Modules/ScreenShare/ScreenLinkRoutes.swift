@@ -2,6 +2,7 @@
 import CryptoKit
 import Foundation
 import Network
+import PersonaWire
 import os
 import PersonaScreenKit
 

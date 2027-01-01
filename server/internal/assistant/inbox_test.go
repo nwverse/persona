@@ -207,7 +207,7 @@ func TestInboxKeptAcrossRestarts(t *testing.T) {
 			t.Fatalf("%s %s before the inbox was read: %d %v", c.method, c.path, code, out)
 		}
 	}
-	if _, err := again.InboxRepoMutes(ctx, assistantwire.InboxRepoMutes{Source: "github", Set: true, Repos: []string{}}); !errors.Is(err, errInboxUnavailable) {
+	if _, err := again.inbox.organizer.InboxRepoMutes(ctx, assistantwire.InboxRepoMutes{Source: "github", Set: true, Repos: []string{}}); !errors.Is(err, errInboxUnavailable) {
 		t.Fatalf("the mutes set before they were read: %v", err)
 	}
 	again.inbox.Save(ctx, again.inbox.inboxRefs([]*record.InboxItem{{ID: "example:1", Title: "覆盖"}}))
@@ -216,8 +216,8 @@ func TestInboxKeptAcrossRestarts(t *testing.T) {
 	}
 	h.st.fail = nil
 	again.inboxReady(ctx)
-	if list := again.inboxList(true); len(list) != 1 || list[0].ID != "example:1" || len(again.listedMutes()) != 1 {
-		t.Fatalf("after the restart: %+v, mutes %+v", list, again.listedMutes())
+	if list := again.inboxList(true); len(list) != 1 || list[0].ID != "example:1" || len(again.inbox.organizer.ListedMutes()) != 1 {
+		t.Fatalf("after the restart: %+v, mutes %+v", list, again.inbox.organizer.ListedMutes())
 	}
 }
 

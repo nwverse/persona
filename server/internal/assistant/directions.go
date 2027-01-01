@@ -173,7 +173,7 @@ func (s *Service) directionsSync(ctx context.Context) {
 		host := s.directionMachine(ctx, cfg, id)
 		// Routing may fall back to the manager. Never record a deleted location as this
 		// direction's host: a later reconciliation would mistake that guess for deletion proof.
-		if len(deleted) != 0 && slices.ContainsFunc(s.physicalAliases(host), func(alias string) bool {
+		if len(deleted) != 0 && slices.ContainsFunc(s.PhysicalAliases(host), func(alias string) bool {
 			row, ok := lookupRuntimeListID(deleted, alias, id)
 			return ok && !row.Hidden
 		}) {

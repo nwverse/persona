@@ -16,7 +16,7 @@ import (
 // conversation, not a second one. A state alone is not: a guest's is written before its first process starts, and
 // one that failed to start left nothing to resume; its start asked again starts it.
 func (n *Node) knowsConversation(id string) bool {
-	return n.localSessionProc(id) != nil || n.transcriptPath(id) != ""
+	return n.localSessionProc(id) != nil || n.TranscriptPath(id) != ""
 }
 
 func (n *Node) localSessionProc(id string) *nodeassistant.Process {
@@ -83,7 +83,7 @@ func (n *Node) deleteRoom(ctx context.Context, params json.RawMessage) (any, err
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return nil, err
 	}
-	room, err := n.guests(nil).CheckDeletion(params, runtimeIDRe, n.transcriptPath)
+	room, err := n.guests(nil).CheckDeletion(params, runtimeIDRe, n.TranscriptPath)
 	if err != nil {
 		return nil, err
 	}

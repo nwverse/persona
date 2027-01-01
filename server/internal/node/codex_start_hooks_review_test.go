@@ -15,11 +15,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -31,7 +34,7 @@ func reviewFixture(t *testing.T, setup codexapptest.ReviewSetup) codexapptest.Re
 	t.Helper()
 	var n *Node
 	var f *fakeHerdr
-	var rf *remoteFixture
+	var rf *codexdriver.Server
 	var cwd, thread string
 	if setup.Prepared {
 		n, f, cwd, rf, _ = codexStartSettingsFixture(t)
@@ -86,7 +89,7 @@ func reviewFixture(t *testing.T, setup codexapptest.ReviewSetup) codexapptest.Re
 	})
 	r := codexapptest.ReviewFixture{
 		Thread: cmp.Or(thread, startThread), Frame: frame, Composer: cxReady, Loading: cxLoading, MCP: cxMCP,
-		Trace: f.trace, Show: show, Code: rpcCode, IsWait: isCodexWaitID, IsReview: isCodexHooksReviewRefusal,
+		Trace: f.trace, Show: show, Code: runtimeextras.RPCCode, IsWait: isCodexWaitID, IsReview: isCodexHooksReviewRefusal,
 		Sent:      func(string) []map[string]any { return nil },
 		Files:     func() []codexStartFile { mu.Lock(); defer mu.Unlock(); return slices.Clone(files) },
 		Abandoned: func() int { return len(n.codexAbandoned) },
@@ -133,9 +136,9 @@ func reviewFixture(t *testing.T, setup codexapptest.ReviewSetup) codexapptest.Re
 		}
 	}
 	if rf != nil {
-		r.Sent = rf.sent
+		r.Sent = rf.Sent
 		r.Used = func() {
-			rf.responds(func(method string, p map[string]any) (any, bool) {
+			rf.Responds(func(method string, p map[string]any) (any, bool) {
 				return map[string]any{"data": []any{map[string]any{"id": "existing"}}}, method == "thread/turns/list"
 			})
 		}
@@ -150,7 +153,7 @@ func reviewFixture(t *testing.T, setup codexapptest.ReviewSetup) codexapptest.Re
 		if setup.Prepared {
 			argv := []string{"codex"}
 			if readOnly {
-				rf.responds(codexapptest.ReadOnlyReviewServer(remoteRaw))
+				rf.Responds(codexapptest.ReadOnlyReviewServer(remoteRaw))
 
 				var e error
 				argv, e = n.codexReadonlyArgs("codex", argv, mode)

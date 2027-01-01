@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/startplan"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -42,9 +43,9 @@ func TestWSSessionsUseFleetAfterRegistration(t *testing.T) {
 			receiveWithin(t, store.entered, time.Second, "registration")
 			m := newMachine(h, MachineConfig{ID: "joined"})
 			m.sessions = []proto.Session{{SessionID: "current", Status: proto.StatusIdle}}
-			h.fleet.mu.Lock()
-			h.machines, h.byID[m.cfg.ID] = []*Machine{m}, m
-			h.fleet.mu.Unlock()
+
+			h.reg().SetRosterMachine(m.cfg.ID, m)
+
 			close(store.release)
 			var seen bool
 			for {
@@ -229,7 +230,7 @@ func TestHTTPStartErrorsAndOffset(t *testing.T) {
 		(&Hub{}).startSession(w, r)
 		var reply struct{ Error string }
 		requireNoError(t, json.Unmarshal(w.Body.Bytes(), &reply))
-		var request sessionStartRequest
+		var request startplan.Request
 		expected := json.Unmarshal([]byte(body), &request)
 		requireEqual(t, w.Code, 400, "status")
 		requireEqual(t, reply.Error, expected.Error(), "decoder detail")

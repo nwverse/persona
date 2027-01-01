@@ -12,13 +12,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -41,21 +40,17 @@ type codexTakeoverPlan struct {
 	Cwd                string `json:"cwd"`
 	TranscriptPath     string `json:"transcript_path"`
 	ContinuationPrompt string `json:"continuation_prompt"`
-	source             codexSource
+	source             codexdaemon.Source
 	writers            []codexWriter
 }
 
 type codexTakeovers struct {
 	codextakeover.Book[codexTakeoverPlan]
 	// Tests replace the OS boundary, never the confirmation and identity checks.
-	writers  func(codexSource) ([]codexWriter, error)
-	shared   func(context.Context, codexSource) ([]string, error)
+	writers  func(codexdaemon.Source) ([]codexWriter, error)
+	shared   func(context.Context, codexdaemon.Source) ([]string, error)
 	stop     func(context.Context, codexWriter) error
-	lockHeld func(codexSource) bool
-}
-
-func takeoverRefusal(key string) error {
-	return refusal("codex_takeover_"+key, i18n.Err("codex-takeover."+key).Error(), nil)
+	lockHeld func(codexdaemon.Source) bool
 }
 
 // probeCodexWriterLock is codexWriterLockHeldOS, indirected so tests can count OS flock probes.
@@ -65,23 +60,23 @@ var probeCodexWriterLock = codexWriterLockHeldOS
 // <home>/thread-writer-locks. When <thread>.lock is absent from the directory listing, the
 // thread cannot hold a writer lock, avoiding per-row os.Open syscalls on every 1s list pass.
 // Present lock files are still flock-probed once per pass; nil-pass callers always probe directly.
-func (n *Node) codexWriterLockHeldIn(src codexSource, pass *codexRound) bool {
+func (n *Node) codexWriterLockHeldIn(src codexdaemon.Source, pass *codexRound) bool {
 	if n != nil && n.takeovers.lockHeld != nil {
 		return n.takeovers.lockHeld(src)
 	}
-	if src.home == "" || src.thread == "" {
+	if src.Home() == "" || src.Thread() == "" {
 		return false
 	}
 	if pass == nil {
 		return probeCodexWriterLock(src)
 	}
-	key := codexWriterLockKey{home: src.home, thread: src.thread}
+	key := codexWriterLockKey{home: src.Home(), thread: src.Thread()}
 	if held, ok := pass.writerLocks[key]; ok {
 		return held
 	}
-	names, ok := pass.writerLockNames(src.home)
+	names, ok := pass.writerLockNames(src.Home())
 	held := false
-	if !ok || names[src.thread+".lock"] {
+	if !ok || names[src.Thread()+".lock"] {
 		held = probeCodexWriterLock(src)
 	}
 	if pass.writerLocks == nil {
@@ -94,83 +89,65 @@ func (n *Node) codexWriterLockHeldIn(src codexSource, pass *codexRound) bool {
 // codexLiveCannotQuit reports whether discoverCodex saw the rollout's current holder as a process that cannot be
 // gracefully exited without OS signals (ordinary external terminal, Windows, or app-server).
 func (n *Node) codexLiveCannotQuit(id string) bool {
-	if n == nil || n.codices == nil {
+	if n == nil || n.codexPool == nil {
 		return false
 	}
-	n.codices.mu.Lock()
-	canQuit, tracked := n.codices.liveCanQuit[id]
-	n.codices.mu.Unlock()
-	return tracked && !canQuit
+	return n.codexPool.QuitBlocked(id)
 }
 
 // codexDesktopConflict reports whether a Codex App process could still own or write threads in src.home.
 // When fresh is false and pass is non-nil, desktop bus availability is reused from the per-home list pass cache.
-func (n *Node) codexDesktopConflict(src codexSource, fresh bool, pass *codexRound) bool {
-	if src.home == "" {
+func (n *Node) codexDesktopConflict(src codexdaemon.Source, fresh bool, pass *codexRound) bool {
+	if src.Home() == "" {
 		return true
 	}
 	if !fresh && pass != nil {
-		if pass.desktopBusAvailable(src.home) {
+		if pass.desktopBusAvailable(src.Home()) {
 			return true
 		}
-	} else if codexdesktop.CodexDesktopBusAvailable(src.home) {
+	} else if codexdesktop.CodexDesktopBusAvailable(src.Home()) {
 		return true
 	}
-	if n == nil || n.codices == nil {
+	if n == nil || n.codexPool == nil {
 		return false
 	}
 	if !fresh {
-		n.codices.mu.Lock()
-		conflict := n.codices.stdioHomes[src.home]
-		n.codices.mu.Unlock()
-		return conflict
+		return n.codexPool.StdioRunning(src.Home())
 	}
-	n.codices.mu.Lock()
-	checked, scan := n.codices.checked, n.codices.scan
-	n.codices.mu.Unlock()
-	var procs []codexProcess
-	complete := true
-	switch {
-	case checked != nil:
-		procs, complete = checked()
-	case scan != nil:
-		procs = scan()
-	default:
-		procs, complete = scanCodexProcessesChecked()
-	}
+	procs, complete := n.codexPool.Scan()
 	if !complete {
 		return true
 	}
 	for _, p := range procs {
-		if p.endpoint == "stdio://" && canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home) == src.home {
+		if p.Endpoint == "stdio://" && canonicalCodexHome(firstNonEmpty(p.Home, n.codexHome()), n.home) == src.Home() {
 			return true
 		}
 	}
 	return false
 }
 
-func (n *Node) takeoverSource(id string) (codexSource, bool) {
-	src, ok := n.codexSource(id)
-	if !ok || n.codexBlocked(id) || n.isAssistantSession(id) || n.ownedAssistantSource(src.thread) {
-		return codexSource{}, false
+func (n *Node) takeoverSource(id string) (codexdaemon.Source, bool) {
+	src, ok := n.codexPool.Source(id)
+	if !ok || n.codexBlocked(id) || n.isAssistantSession(id) || n.ownedAssistantSource(src.Thread()) {
+		return codexdaemon.Source{}, false
 	}
 	if _, live := n.agent(id); live {
-		return codexSource{}, false
+		return codexdaemon.Source{}, false
 	}
 	o := codexThreadOriginIn(src, nil)
 	if (!o.CLI() && !o.Desktop() && !o.Interactive()) || o.Exec() || o.Sub() || o.Parent() != "" || o.Guardian() {
-		return codexSource{}, false
+		return codexdaemon.Source{}, false
 	}
-	if o.CLI() && (src.path == "" || !n.codices.matchesSourceID(id, src)) {
-		return codexSource{}, false
+	if o.CLI() && (src.Path() == "" || !n.codexPool.MatchesSourceID(id, src)) {
+		return codexdaemon.Source{}, false
 	}
-	if o.Desktop() && src.path == "" {
+	if o.Desktop() && src.Path() == "" {
 		if _, hasAppRow := codexAppThreadOfIn(src, nil); !hasAppRow {
-			return codexSource{}, false
+			return codexdaemon.Source{}, false
 		}
 	}
-	if _, _, err := n.codexOwner(id); !errors.Is(err, errCodexNoOwner) {
-		return codexSource{}, false
+	if _, _, err := n.codexPool.Owner(id); !errors.Is(err, codexdaemon.ErrNoOwner) {
+		return codexdaemon.Source{}, false
 	}
 	return src, true
 }
@@ -185,10 +162,10 @@ func (n *Node) codexEncryptedFailed(id string, m quickMeta) bool {
 // terminal engine for it.
 func (n *Node) takeoverHost(ctx context.Context) (context.Context, error) {
 	if n == nil || n.hosts == nil {
-		return ctx, noEngineRefusal()
+		return ctx, termflow.NoEngineRefusal()
 	}
 	var candidates []string
-	if start := n.startKind(ctx); start != "" && !proto.RuntimeEngine(start) {
+	if start := n.StartKind(ctx); start != "" && !proto.RuntimeEngine(start) {
 		candidates = append(candidates, start)
 	}
 	for _, kind := range n.engineChoice().Hosts {
@@ -216,7 +193,7 @@ func (n *Node) takeoverHost(ctx context.Context) (context.Context, error) {
 	if firstErr != nil {
 		return ctx, firstErr
 	}
-	return ctx, noEngineRefusal()
+	return ctx, termflow.NoEngineRefusal()
 }
 
 // canContinueCodex reports whether this node can at least start a fresh session for continuation.
@@ -224,7 +201,7 @@ func (n *Node) canContinueCodex(ctx context.Context) bool {
 	if n == nil || n.hosts == nil {
 		return false
 	}
-	kind := n.startKind(ctx)
+	kind := n.StartKind(ctx)
 	if kind == "" {
 		return false
 	}
@@ -239,12 +216,12 @@ func (n *Node) canContinueCodex(ctx context.Context) bool {
 }
 
 // The listing is advisory. Preparation and commit both inspect the actual writer and lock again.
-func (n *Node) codexTakeoverRowIn(id string, src codexSource, m quickMeta, running bool, pass *codexRound) *proto.CodexTakeover {
+func (n *Node) codexTakeoverRowIn(id string, src codexdaemon.Source, m quickMeta, running bool, pass *codexRound) *proto.CodexTakeover {
 	o := codexThreadOriginIn(src, pass)
 	if (!o.CLI() && !o.Desktop() && !o.Interactive()) || o.Exec() || o.Sub() || o.Parent() != "" || o.Guardian() {
 		return nil
 	}
-	if o.CLI() && (src.path == "" || !n.codices.matchesSourceID(id, src)) {
+	if o.CLI() && (src.Path() == "" || !n.codexPool.MatchesSourceID(id, src)) {
 		return nil
 	}
 	desktop := desktopOriginThread(o, src, pass)
@@ -252,19 +229,19 @@ func (n *Node) codexTakeoverRowIn(id string, src codexSource, m quickMeta, runni
 		if running {
 			return nil
 		}
-		if src.path == "" {
+		if src.Path() == "" {
 			t, ok := codexAppThreadOfIn(src, pass.rolloutFacts())
 			if !ok || t.Cwd == "" || n.codexAppHistoryPath(src, pass.rolloutFacts()) == "" {
 				return nil
 			}
 		} else if m.cwd == "" {
-			if rm, ok := metaOfIn(src.home, src.path, pass.rolloutFacts()); !ok || rm.cwd == "" {
+			if rm, ok := metaOfIn(src.Home(), src.Path(), pass.rolloutFacts()); !ok || rm.cwd == "" {
 				return nil
 			}
 		}
 	}
 	_, hostErr := n.takeoverHost(context.Background())
-	hasShared := n.codexSharedRemoteIn(src.home, pass.rolloutFacts().files()) != nil
+	hasShared := n.codexPool.SharedRemote(src.Home(), pass.rolloutFacts().files().realPath) != nil
 	canResumeTarget := hostErr == nil || hasShared
 	if !canResumeTarget && !n.canContinueCodex(context.Background()) {
 		return nil
@@ -274,17 +251,17 @@ func (n *Node) codexTakeoverRowIn(id string, src codexSource, m quickMeta, runni
 	var desktopAppRunning, desktopComplete bool
 	if desktop {
 		if pass != nil {
-			desktopAppRunning = pass.desktopRunning(n, src.home)
+			desktopAppRunning = pass.desktopRunning(n, src.Home())
 			desktopComplete = true
 		} else {
-			desktopAppRunning, desktopComplete = n.codexAppRunningNow(src.home)
+			desktopAppRunning, desktopComplete = n.codexPool.AppRunningNow(src.Home())
 		}
 	}
 	writerLockHeld := n.codexWriterLockHeldIn(src, pass)
 	decision := codextakeover.DecideRow(codextakeover.NewRowFacts(
 		running, encryptedFailed, canResumeTarget, desktop,
 		desktopAppRunning, desktopComplete,
-		src.path == "" || src.thread != id || n.codexTurnRunning(src, m) || writerLockHeld,
+		src.Path() == "" || src.Thread() != id || codexdesktop.TurnRunning(src.Path(), m.turnOpen && !m.turnClosed) || writerLockHeld,
 		writerLockHeld,
 		runtime.GOOS == "windows" || n.codexLiveCannotQuit(id),
 	))
@@ -302,28 +279,28 @@ func encryptedCodexFailure(text string) bool {
 func (n *Node) prepareCodexTakeover(ctx context.Context, id string) (*codexTakeoverPlan, error) {
 	src, ok := n.takeoverSource(id)
 	if !ok {
-		return nil, takeoverRefusal("unsupported")
+		return nil, codexdaemon.TakeoverRefusal("unsupported")
 	}
-	if _, err := n.takeoverHost(ctx); err != nil && n.codexSharedRemoteIn(src.home, nil) == nil && !n.canContinueCodex(ctx) {
+	if _, err := n.takeoverHost(ctx); err != nil && n.codexPool.SharedRemote(src.Home(), nil) == nil && !n.canContinueCodex(ctx) {
 		return nil, err
 	}
-	plan := codexTakeoverPlan{TranscriptPath: src.path, source: src}
-	if src.path != "" {
-		st, err := os.Stat(src.path)
+	plan := codexTakeoverPlan{TranscriptPath: src.Path(), source: src}
+	if src.Path() != "" {
+		st, err := os.Stat(src.Path())
 		if err != nil {
 			return nil, err
 		}
-		plan.Cwd = n.meta(src.path, st).cwd
+		plan.Cwd = n.meta(src.Path(), st).cwd
 	} else if t, ok := codexAppThreadOfIn(src, nil); ok {
 		_ = n.refreshCodexAppHistory(id)
 		plan.TranscriptPath, plan.Cwd = n.codexAppHistoryPath(src, nil), t.Cwd
 	}
 	if plan.TranscriptPath == "" || plan.Cwd == "" {
-		return nil, takeoverRefusal("unsupported")
+		return nil, codexdaemon.TakeoverRefusal("unsupported")
 	}
 	state := n.codexTakeoverRowIn(id, src, n.takeoverMeta(plan.TranscriptPath), false, nil)
 	if state == nil {
-		return nil, takeoverRefusal("unsupported")
+		return nil, codexdaemon.TakeoverRefusal("unsupported")
 	}
 	writers, err := n.takeoverWriters(src)
 	unavailable := err != nil
@@ -331,7 +308,7 @@ func (n *Node) prepareCodexTakeover(ctx context.Context, id string) (*codexTakeo
 	if !state.Running && n.codexWriterLockHeldIn(src, nil) {
 		state.Running, unavailable = true, true
 	}
-	if state.AppOwned && (state.Running || n.codexTurnRunning(src, n.takeoverMeta(src.path)) || n.codexRemoteConnecting(src.home)) {
+	if state.AppOwned && (state.Running || n.takeoverMeta(src.Path()).desktopRunning(src.Path()) || n.codexPool.Connecting(src.Home())) {
 		unavailable = true
 	}
 	if state.Running && (runtime.GOOS == "windows" || n.codexLiveCannotQuit(id)) {
@@ -368,27 +345,27 @@ func (n *Node) commitCodexTakeover(ctx context.Context, id, token string, confir
 	defer func() {
 		if err != nil && encryptedCodexFailure(err.Error()) {
 			n.takeovers.Fail(id)
-			session, err = nil, takeoverRefusal("continue_only")
+			session, err = nil, codexdaemon.TakeoverRefusal("continue_only")
 		}
 	}()
 	plan, ok := n.takeovers.Consume(token, id, time.Now())
 	if !ok {
-		return nil, takeoverRefusal("expired")
+		return nil, codexdaemon.TakeoverRefusal("expired")
 	}
 	if key := codextakeover.Uncovered(plan.CodexTakeover, confirm); key != "" {
-		return nil, takeoverRefusal(key)
+		return nil, codexdaemon.TakeoverRefusal(key)
 	}
 	src, ok := n.takeoverSource(id)
-	if !ok || src != plan.source || src.path == "" || !n.codices.matchesSourceID(id, src) {
-		return nil, takeoverRefusal("changed")
+	if !ok || src != plan.source || src.Path() == "" || !n.codexPool.MatchesSourceID(id, src) {
+		return nil, codexdaemon.TakeoverRefusal("changed")
 	}
 	if n.takeoverDesktopConflict(src) {
-		return nil, takeoverRefusal("writer_busy")
+		return nil, codexdaemon.TakeoverRefusal("writer_busy")
 	}
 	hostCtx, hostErr := n.takeoverHost(ctx)
-	var shared *codexRemote
+	var shared *codexdaemon.Remote
 	if hostErr != nil {
-		if shared = n.codexSharedRemoteIn(src.home, nil); shared == nil {
+		if shared = n.codexPool.SharedRemote(src.Home(), nil); shared == nil {
 			return nil, hostErr
 		}
 	}
@@ -398,7 +375,7 @@ func (n *Node) commitCodexTakeover(ctx context.Context, id, token string, confir
 		}
 	}
 	if !n.takeoverWritersAre(src, plan.writers) {
-		return nil, takeoverRefusal("changed")
+		return nil, codexdaemon.TakeoverRefusal("changed")
 	}
 	var argv []string
 	if hostErr == nil {
@@ -412,7 +389,7 @@ func (n *Node) commitCodexTakeover(ctx context.Context, id, token string, confir
 	}
 	for _, writer := range plan.writers {
 		if !confirm {
-			return nil, takeoverRefusal("confirmation_required")
+			return nil, codexdaemon.TakeoverRefusal("confirmation_required")
 		}
 		if err := stop(ctx, writer); err != nil {
 			return nil, err
@@ -423,18 +400,18 @@ func (n *Node) commitCodexTakeover(ctx context.Context, id, token string, confir
 		return n.takeoverWritersAre(src, nil) && !n.codexWriterLockHeldIn(src, nil) && !n.takeoverDesktopConflict(src)
 	}
 	if !released() {
-		return nil, takeoverRefusal("writer_busy")
+		return nil, codexdaemon.TakeoverRefusal("writer_busy")
 	}
-	if err := settledTakeoverTranscript(ctx, src.path, takeoverRefusal("writer_busy")); err != nil {
+	if err := settledTakeoverTranscript(ctx, src.Path(), codexdaemon.TakeoverRefusal("writer_busy")); err != nil {
 		return nil, err
 	}
 	if !released() {
-		return nil, takeoverRefusal("writer_busy")
+		return nil, codexdaemon.TakeoverRefusal("writer_busy")
 	}
 	if err := n.restoreArchivedCodex(ctx, id); err != nil {
 		return nil, err
 	}
-	src.path = firstNonEmpty(n.codexPath(id), src.path)
+	src = src.WithPath(firstNonEmpty(n.codexPath(id), src.Path()))
 	if hostErr != nil {
 		// No terminal engine launcher is available: cold-activate directly on the shared app-server.
 		return n.takeOverCold(ctx, shared, id, src, plan.Cwd)
@@ -443,40 +420,40 @@ func (n *Node) commitCodexTakeover(ctx context.Context, id, token string, confir
 }
 
 // takeoverWritersAre reports whether exactly the writers in want write src's thread now. One that cannot be told is not.
-func (n *Node) takeoverWritersAre(src codexSource, want []codexWriter) bool {
+func (n *Node) takeoverWritersAre(src codexdaemon.Source, want []codexWriter) bool {
 	current, err := n.takeoverWriters(src)
 	return err == nil && slices.Equal(current, want)
 }
 
-func (n *Node) takeoverDesktopConflict(src codexSource) bool {
-	return desktopOriginThread(readCodexOriginIn(src.path, nil), src, nil) && n.codexDesktopConflict(src, true, nil)
+func (n *Node) takeoverDesktopConflict(src codexdaemon.Source) bool {
+	return desktopOriginThread(readCodexOriginIn(src.Path(), nil), src, nil) && n.codexDesktopConflict(src, true, nil)
 }
 
 // takeoverAppQuit refuses while the Codex App runs, or may run.
-func (n *Node) takeoverAppQuit(src codexSource) error {
-	running, complete := n.codexAppRunningNow(src.home)
+func (n *Node) takeoverAppQuit(src codexdaemon.Source) error {
+	running, complete := n.codexPool.AppRunningNow(src.Home())
 	switch {
 	case running:
-		return takeoverRefusal("app_running")
+		return codexdaemon.TakeoverRefusal("app_running")
 	case !complete:
-		return takeoverRefusal("unavailable")
+		return codexdaemon.TakeoverRefusal("unavailable")
 	}
 	return nil
 }
 
 // takeoverAppClosed refuses a thread the Codex App still has a hand in.
-func (n *Node) takeoverAppClosed(src codexSource) error {
-	if n.codexRemoteConnecting(src.home) {
-		return takeoverRefusal("writer_busy")
+func (n *Node) takeoverAppClosed(src codexdaemon.Source) error {
+	if n.codexPool.Connecting(src.Home()) {
+		return codexdaemon.TakeoverRefusal("writer_busy")
 	}
 	if err := n.takeoverAppQuit(src); err != nil {
 		return err
 	}
-	if _, err := os.Stat(src.path); err != nil {
-		return takeoverRefusal("changed")
+	if _, err := os.Stat(src.Path()); err != nil {
+		return codexdaemon.TakeoverRefusal("changed")
 	}
-	if n.codexTurnRunning(src, n.takeoverMeta(src.path)) {
-		return takeoverRefusal("writer_busy")
+	if n.takeoverMeta(src.Path()).desktopRunning(src.Path()) {
+		return codexdaemon.TakeoverRefusal("writer_busy")
 	}
 	return nil
 }
@@ -491,8 +468,8 @@ func (n *Node) takeoverEntry(ctx context.Context, id string, plan codexTakeoverP
 	if argv, err = shared(ctx, src); err != nil {
 		return nil, err
 	}
-	if src.thread != id && src.home != "" && !codextakeover.HasLeadingEnvArg(argv, "CODEX_HOME") {
-		argv = append([]string{"CODEX_HOME=" + src.home}, argv...)
+	if src.Thread() != id && src.Home() != "" && !codextakeover.HasLeadingEnvArg(argv, "CODEX_HOME") {
+		argv = append([]string{"CODEX_HOME=" + src.Home()}, argv...)
 	}
 	if plan.AppOwned {
 		if err := n.takeoverAppQuit(src); err != nil {
@@ -500,14 +477,14 @@ func (n *Node) takeoverEntry(ctx context.Context, id string, plan codexTakeoverP
 		}
 	}
 	if !n.takeoverWritersAre(src, plan.writers) {
-		return nil, takeoverRefusal("changed")
+		return nil, codexdaemon.TakeoverRefusal("changed")
 	}
 	return argv, nil
 }
 
 // takeOverCold has the shared app-server load the thread, without a terminal.
-func (n *Node) takeOverCold(ctx context.Context, shared *codexRemote, id string, src codexSource, cwd string) (*proto.Session, error) {
-	if err := shared.coldResume(ctx, id, src, cwd); err != nil {
+func (n *Node) takeOverCold(ctx context.Context, shared *codexdaemon.Remote, id string, src codexdaemon.Source, cwd string) (*proto.Session, error) {
+	if err := shared.ColdResume(ctx, id, src, cwd); err != nil {
 		return nil, err
 	}
 	for _, s := range n.codexSessions(map[string]bool{}) {
@@ -519,8 +496,8 @@ func (n *Node) takeOverCold(ctx context.Context, shared *codexRemote, id string,
 		SessionID:        id,
 		Agent:            "codex",
 		SourceKind:       "codex_app_server",
-		SourceInstanceID: shared.spec.ID,
-		SourceThreadID:   src.thread,
+		SourceInstanceID: shared.Spec().ID,
+		SourceThreadID:   src.Thread(),
 		Cwd:              cwd,
 		Status:           proto.StatusDone,
 		Attached:         true,
@@ -529,8 +506,8 @@ func (n *Node) takeOverCold(ctx context.Context, shared *codexRemote, id string,
 }
 
 // takeOverInTab resumes the thread in a new tab: the source terminal is neither adopted nor typed into.
-func (n *Node) takeOverInTab(ctx context.Context, id string, src codexSource, cwd string, argv []string) (*proto.Session, error) {
-	launch, err := n.launcherFor(n.startKind(ctx))
+func (n *Node) takeOverInTab(ctx context.Context, id string, src codexdaemon.Source, cwd string, argv []string) (*proto.Session, error) {
+	launch, err := n.launcherFor(n.StartKind(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -538,14 +515,14 @@ func (n *Node) takeOverInTab(ctx context.Context, id string, src codexSource, cw
 	if err != nil {
 		return nil, err
 	}
-	argv = codextakeover.HomeArgv(argv, src.home, canonicalCodexHome(n.codexHome(), n.home))
+	argv = codextakeover.HomeArgv(argv, src.Home(), canonicalCodexHome(n.codexHome(), n.home))
 	st := codexResume{launcher: "codex", cwd: cwd}
 	if err := n.resumeCodex(ctx, launch, id, st, argv, "", ws, n.resumeTabName(id)); err != nil {
 		return nil, err
 	}
 	a, ok := n.agent(id)
 	if !ok {
-		return nil, takeoverRefusal("writer_busy")
+		return nil, codexdaemon.TakeoverRefusal("writer_busy")
 	}
 	// A running TUI is not yet a usable resumed thread: the requested folder may still need its trust dialog answered
 	// before the remote app-server loads it.
@@ -568,55 +545,45 @@ func (n *Node) waitCodexTakeover(ctx context.Context, id, pane string) error {
 	for {
 		if err := n.waitCodexBox(wait, pane, codexTakeoverWait); err != nil {
 			if wait.Err() != nil {
-				return takeoverRefusal("not_ready")
+				return codexdaemon.TakeoverRefusal("not_ready")
 			}
 			return err
 		}
 		// The TUI can briefly draw an empty composer before its trust dialog.
 		// Only the original thread loaded and joined on the shared server proves readiness.
-		if c, thread, err := n.codexOwner(id); err == nil {
-			if !thread.joined {
-				if err := c.join(wait, id, false); err != nil {
+		if c, thread, err := n.codexPool.Owner(id); err == nil {
+			if !thread.Joined() {
+				if err := c.Join(wait, id, false); err != nil {
 					return err
 				}
 			}
-			if route, _ := n.codexRoute(id); route == codexdaemon.RouteAppServer {
+			if route, _ := n.codexPool.Route(id, n.state, n.codexArgv); route == codexdaemon.RouteAppServer {
 				return nil
 			}
-		} else if !errors.Is(err, errCodexNoOwner) {
+		} else if !errors.Is(err, codexdaemon.ErrNoOwner) {
 			return err
 		}
 		if !sleepCtx(wait, codexStartPoll) {
-			return takeoverRefusal("not_ready")
+			return codexdaemon.TakeoverRefusal("not_ready")
 		}
 	}
 }
 
-func (n *Node) takeoverWriters(src codexSource) ([]codexWriter, error) {
+func (n *Node) takeoverWriters(src codexdaemon.Source) ([]codexWriter, error) {
 	if n.takeovers.writers != nil {
 		return n.takeovers.writers(src)
 	}
 	// Discovery's shared process snapshot lasts ten seconds, which is unsafe at a writer handoff.
 	hostproc.InvalidateProcSnapshot()
-	n.codices.mu.Lock()
-	scan := n.codices.checked
-	n.codices.mu.Unlock()
-	if scan == nil {
-		scan = scanCodexProcessesChecked
-	}
-	procs, complete := scan()
+	procs, complete := n.codexPool.Scan()
 	files, read := scanOpenRollouts(procs)
 	if !complete || !read {
-		return nil, takeoverRefusal("unavailable")
+		return nil, codexdaemon.TakeoverRefusal("unavailable")
 	}
-	disco := make([]codexdiscovery.Process, 0, len(procs))
-	for _, p := range procs {
-		disco = append(disco, codexDiscoveryFromProcess(p))
-	}
-	writers, blocked := codextakeover.CorrelateWriters(disco, files, src.home, src.thread,
+	writers, blocked := codextakeover.CorrelateWriters(procs, files, src.Home(), src.Thread(),
 		codexdesktop.PathWithin, rolloutThreadID, procStartMark)
 	if blocked != "" {
-		return nil, takeoverRefusal(blocked)
+		return nil, codexdaemon.TakeoverRefusal(blocked)
 	}
 	out := make([]codexWriter, 0, len(writers))
 	for _, w := range writers {
@@ -625,49 +592,30 @@ func (n *Node) takeoverWriters(src codexSource) ([]codexWriter, error) {
 	return out, nil
 }
 
-// codexDiscoveryFromProcess maps the node codexProcess onto the leaf discovery
-// shape (the reverse of mapCodexDiscoveryProcess).
-func codexDiscoveryFromProcess(p codexProcess) codexdiscovery.Process {
-	return codexdiscovery.Process{
-		PID:          p.pid,
-		Home:         p.home,
-		Endpoint:     p.endpoint,
-		Pane:         p.pane,
-		HerdrSession: p.herdrSession,
-		Desktop:      p.desktop,
-		TmuxPane:     p.tmuxPane,
-		TmuxSocket:   p.tmuxSocket,
-		HerdrCore:    p.herdrCore,
-		TernPane:     p.ternPane,
-		OrcaHandle:   p.orcaHandle,
-		OrcaPane:     p.orcaPane,
-	}
-}
-
-func (n *Node) sharedTakeoverCodex(ctx context.Context, src codexSource) ([]string, error) {
-	socket := filepath.Join(src.home, "app-server-control", "app-server-control.sock")
+func (n *Node) sharedTakeoverCodex(ctx context.Context, src codexdaemon.Source) ([]string, error) {
+	socket := filepath.Join(src.Home(), "app-server-control", "app-server-control.sock")
 	if _, err := codexdaemon.SocketPath(socket); err != nil {
-		dir := n.codexDaemonDir()
+		dir := n.codexPool.DaemonDir()
 		if dir == "" {
-			return nil, takeoverRefusal("shared_unavailable")
+			return nil, codexdaemon.TakeoverRefusal("shared_unavailable")
 		}
 		start, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(start, "codex", "app-server", "daemon", "start")
 		cmd.Dir = dir
-		cmd.Env = append(modelswitch.WithoutEnv(os.Environ(), []string{"CODEX_HOME"}), "CODEX_HOME="+src.home)
+		cmd.Env = append(modelswitch.WithoutEnv(os.Environ(), []string{"CODEX_HOME"}), "CODEX_HOME="+src.Home())
 		// Output may contain local account/configuration details; it must not reach the API.
 		if err := cmd.Run(); err != nil {
-			return nil, takeoverRefusal("shared_unavailable")
+			return nil, codexdaemon.TakeoverRefusal("shared_unavailable")
 		}
 	}
 	if _, _, err := codexdaemon.ValidateEndpoint("unix://" + socket); err != nil {
-		return nil, takeoverRefusal("shared_unavailable")
+		return nil, codexdaemon.TakeoverRefusal("shared_unavailable")
 	}
-	n.discoverCodex()
+	n.codexPool.Discover()
 	argv := []string{"codex", "--remote", "unix://" + socket}
-	if src.home != "" && src.home != canonicalCodexHome(n.codexHome(), n.home) {
-		argv = append([]string{"CODEX_HOME=" + src.home}, argv...)
+	if src.Home() != "" && src.Home() != canonicalCodexHome(n.codexHome(), n.home) {
+		argv = append([]string{"CODEX_HOME=" + src.Home()}, argv...)
 	}
 	return argv, nil
 }
@@ -696,4 +644,8 @@ func (n *Node) codexTakeoverCall(ctx context.Context, method string, params json
 	}
 	s, err := n.commitCodexTakeover(ctx, p.SessionID, p.Token, p.ConfirmStop)
 	return map[string]any{"session": s}, err
+}
+
+func (m quickMeta) desktopRunning(path string) bool {
+	return codexdesktop.TurnRunning(path, m.turnOpen && !m.turnClosed)
 }

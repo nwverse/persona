@@ -31,7 +31,7 @@ func TestRememberedKindCoversItsFolderTreeOverTheBus(t *testing.T) {
 	t.Cleanup(clear)
 	h.assistant.skipTaskDelay.Store(true)
 	box := connectTaskNode(t, h, "box")
-	m := h.machineByID("box")
+	m := h.reg().MachineByID("box")
 	m.mu.Lock()
 	box.items, m.info.Home, m.info.HomeReal = []proto.Item{{Role: "user", Kind: proto.KindText, Text: "Proceed"}}, "/home/me", "/data/home/me"
 	m.mu.Unlock()

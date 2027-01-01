@@ -3,6 +3,7 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -31,7 +32,7 @@ func TestCodexWriterLockHeldInRealFlockOnExistingFile(t *testing.T) {
 	if err := os.Chtimes(lockDir, old, old); err != nil {
 		t.Fatal(err)
 	}
-	src := codexSource{home: home, thread: threadID}
+	src := codexdaemon.NewSource(home, threadID, "")
 	at := time.Now().Add(time.Hour)
 
 	// Cold pass caches lockDir names and sees the existing file unlocked.

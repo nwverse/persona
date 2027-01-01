@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -60,11 +62,11 @@ func (n *Node) assistantAsideRPC(ctx context.Context, p assistantAsideParams) (a
 	}
 	parent, ok := n.sideParent(ctx, p.SessionID)
 	if !ok {
-		return assistantAsideResult{}, refusal("aside_unsupported", "This conversation is not on this computer's list", nil)
+		return assistantAsideResult{}, sessionexec.Refusal("aside_unsupported", "This conversation is not on this computer's list", nil)
 	}
 	agent, reason := n.asideRefusal(parent)
 	if reason != "" {
-		return assistantAsideResult{}, refusal("aside_unsupported", reason, nil)
+		return assistantAsideResult{}, sessionexec.Refusal("aside_unsupported", reason, nil)
 	}
 	side := n.cli(agent).(sideSource) // asideRefusal let it through
 	if copied, err := side.copySide(ctx, parent, p); copied != nil || err != nil {
@@ -142,7 +144,7 @@ func (c claudeCLI) copySide(ctx context.Context, parent proto.Session, p assista
 	if err == nil {
 		return &assistantAsideResult{SessionID: id, MidTurn: midTurn}, nil
 	}
-	if code := rpcCode(err); code == "fork_unsupported" || code == "fork_turn_running" {
+	if code := runtimeextras.RPCCode(err); code == "fork_unsupported" || code == "fork_turn_running" {
 		return nil, nil // its only turn still running, or a transcript the copy cannot read
 	}
 	return nil, err
@@ -194,10 +196,10 @@ type assistantAsideLinkParams struct {
 // conversation, so the list folds it there. Only a conversation the node runs as a side chat is linked.
 func (n *Node) assistantAsideLinkRPC(_ context.Context, p assistantAsideLinkParams) (map[string]bool, error) {
 	if p.SessionID == "" || p.SideOf == "" || p.SessionID == p.SideOf {
-		return nil, refusal("aside_unsupported", "A side chat and its conversation are needed", nil)
+		return nil, sessionexec.Refusal("aside_unsupported", "A side chat and its conversation are needed", nil)
 	}
 	if n.assistantOrigin(p.SessionID) != originAside {
-		return nil, refusal("aside_unsupported", "That conversation is not a side chat", nil)
+		return nil, sessionexec.Refusal("aside_unsupported", "That conversation is not a side chat", nil)
 	}
 	n.markSide(p.SessionID, p.SideOf)
 	return map[string]bool{"ok": true}, nil

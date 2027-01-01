@@ -21,3 +21,22 @@ page bounds have separate server regression tests.
 The `query` alias equals `input.query` for the existing replay readers. Unknown
 operators stay literal text. The existing `since:48h` and `since:2d` aliases both
 mean the 24-hour window; this change does not silently redefine that client rule.
+
+## Web palette compatibility
+
+`web-compat.json` keeps two Web-derived native regressions separate from the 32
+shared server queries. Each case contains a complete `input` (no shared context)
+and the ordered `expected` hits. Only `input` goes to the projection.
+
+- `legacy_offline_errors`: without a published view or explicit state, a failed
+  start or turn takes precedence over offline, but stopping a turn does not.
+  A missing state and a null state are equivalent.
+- `herdr_display_titles`: with the default tab preference, a named Herdr tab
+  replaces a blank title or a shell prompt, not a descriptive title. The raw
+  title and tab name remain searchable as location evidence.
+
+Use `agentSearchHit`, `activityOf` and `runtimeOrder` as in the Web parity test
+for independent expectations. Run `scripts/ci/core.sh` for Rust, C11 and both
+ArkTS host paths, and `./gradlew :core:rustcore:test` from `android/` for host
+JNI. Add new Web-only cases to this file and pin their names in the replays;
+do not change the original server corpus or its manifest.

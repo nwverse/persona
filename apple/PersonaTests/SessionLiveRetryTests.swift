@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import Persona
 import PersonaKit
+import PersonaWire
 
 /// Claude Code's live status can report a model request retry while the turn is still working (#887). A watched
 /// Agent chat shows that error and its attempt count immediately, and shows nothing extra for ordinary live work.

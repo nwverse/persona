@@ -151,7 +151,7 @@ func New(ctx context.Context, appID, contribution string, platform Platform, hos
 		if err != nil || key == "" {
 			return policy{}, err
 		}
-		doc, _, found, err := s.loadReceipt(ctx, key)
+		doc, found, err := s.loadReceipt(ctx, key)
 		if err != nil || !found || doc.Generation != current.Generation || doc.Pair != current.Pair || doc.CardText == "" || doc.MessageID != card {
 			return policy{}, err
 		}

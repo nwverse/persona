@@ -1,0 +1,214 @@
+package persona.core.data
+
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Test
+import persona.core.contracts.Hello
+import persona.core.contracts.PeopleLookupChangedEvent
+import persona.core.contracts.ServerEvent
+import persona.core.contracts.api.ConnectionState
+import persona.core.contracts.api.HubConnection
+import persona.core.contracts.api.MessagingSourceID
+import persona.core.contracts.api.PeopleLookupApi
+import persona.core.contracts.api.PeopleLookupCard
+import persona.core.contracts.api.PeopleLookupFeature
+import persona.core.contracts.api.PeopleLookupPersonID
+import persona.core.contracts.api.PeopleLookupState
+import persona.core.contracts.api.PeopleLookupUserID
+import persona.core.contracts.api.ResolvedPerson
+import persona.core.contracts.api.SocketHello
+import persona.core.contracts.generated.ExtensionID
+import persona.core.contracts.generated.ExtensionMessagingChatOpened
+import persona.core.contracts.generated.ExtensionPeopleLookupContributionID
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class PeopleLookupRepositoryTest {
+    private class FakeHubConnection(initialFeatures: List<String>) : HubConnection {
+        override val state = MutableStateFlow(ConnectionState.Online)
+        override val events = MutableSharedFlow<ServerEvent>(extraBufferCapacity = 32)
+        override var lastHello: Hello? = Hello(features = initialFeatures)
+        override val currentHello = MutableStateFlow<SocketHello?>(SocketHello(1L, Hello(features = initialFeatures)))
+        override fun reconnect() = Unit
+        override fun send(message: JsonObject): Boolean = false
+
+        fun pushHello(features: List<String>, resumed: Boolean?) {
+            val h = Hello(features = features, resumed = resumed)
+            lastHello = h
+            currentHello.value = SocketHello((currentHello.value?.generation ?: 0L) + 1L, h)
+            events.tryEmit(h)
+        }
+    }
+
+    private class FakePeopleLookupApi : PeopleLookupApi {
+        var stateCalls = 0
+        var available = true
+        var failResolve = false
+        val resolveBatches = mutableListOf<List<String>>()
+        val directory = mutableMapOf<String, ResolvedPerson>()
+
+        override suspend fun state(): PeopleLookupState {
+            stateCalls++
+            return PeopleLookupState(available = available)
+        }
+
+        override suspend fun resolve(queries: List<String>, source: String?): List<ResolvedPerson> {
+            resolveBatches += queries
+            if (failResolve) error("transient timeout")
+            return queries.mapNotNull { directory[it] }
+        }
+
+        override suspend fun card(
+            extension: ExtensionID,
+            contribution: ExtensionPeopleLookupContributionID,
+            id: PeopleLookupPersonID,
+        ): PeopleLookupCard = PeopleLookupCard(found = true, id = id, name = "Card ${id.raw}")
+
+        override suspend fun avatar(path: String): ByteArray = byteArrayOf(1, 2, 3)
+
+        override suspend fun openChat(messagingSource: MessagingSourceID, userId: PeopleLookupUserID): ExtensionMessagingChatOpened =
+            ExtensionMessagingChatOpened(conversationId = "conv_${userId.raw}")
+    }
+
+    private fun person(query: String, name: String) = ResolvedPerson(
+        query = query,
+        extension = ExtensionID("dir"),
+        contribution = ExtensionPeopleLookupContributionID("corp"),
+        id = PeopleLookupPersonID("id_$query"),
+        name = name,
+        handle = query,
+        sourceLabel = "Directory",
+        hasCard = true,
+    )
+
+    @Test fun ignoresQueriesWhenFeatureFlagIsAbsent() = runTest {
+        val conn = FakeHubConnection(initialFeatures = emptyList())
+        val api = FakePeopleLookupApi().apply { directory["alice"] = person("alice", "Alice") }
+        val repo = PeopleLookupRepository("hub/1", api, conn, backgroundScope, now = { testScheduler.currentTime })
+
+        repo.ask(listOf("alice"))
+        advanceTimeBy(PeopleLookupRepository.DEBOUNCE_MS + 10)
+        runCurrent()
+
+        assertEquals(0, api.stateCalls)
+        assertEquals(0, api.resolveBatches.size)
+        assertNull(repo.resolved("alice"))
+    }
+
+    @Test fun debouncesBatchesUpToThirtyAndCachesPositiveAndNegativeHits() = runTest {
+        val conn = FakeHubConnection(initialFeatures = listOf(PeopleLookupFeature))
+        val api = FakePeopleLookupApi().apply {
+            for (i in 1..35) directory["u$i"] = person("u$i", "User $i")
+        }
+        val repo = PeopleLookupRepository("hub/1", api, conn, backgroundScope, now = { testScheduler.currentTime })
+
+        val queries = (1..35).map { "u$it" } + listOf("u1", "missing_user")
+        repo.ask(queries.take(15))
+        repo.ask(queries.drop(15))
+        advanceTimeBy(PeopleLookupRepository.DEBOUNCE_MS + 10)
+        runCurrent()
+
+        assertEquals(1, api.stateCalls)
+        assertEquals(2, api.resolveBatches.size)
+        assertEquals(30, api.resolveBatches[0].size)
+        assertEquals(6, api.resolveBatches[1].size)
+        assertEquals("User 1", repo.resolved("u1")?.name)
+        assertEquals("User 35", repo.resolved("u35")?.name)
+        assertNull(repo.resolved("missing_user"))
+
+        // Positive and negative cache hits skip re-querying within TTL.
+        repo.ask(listOf("u1", "missing_user"))
+        advanceTimeBy(PeopleLookupRepository.DEBOUNCE_MS + 10)
+        runCurrent()
+        assertEquals(2, api.resolveBatches.size)
+
+        // After 60s negative TTL expires, missing_user is re-queried while u1 stays positively cached (5m).
+        api.directory["missing_user"] = person("missing_user", "Newly Added")
+        advanceTimeBy(PeopleLookupRepository.NEGATIVE_TTL_MS + 10)
+        repo.ask(listOf("u1", "missing_user"))
+        advanceTimeBy(PeopleLookupRepository.DEBOUNCE_MS + 10)
+        runCurrent()
+        assertEquals(3, api.resolveBatches.size)
+        assertEquals(listOf("missing_user"), api.resolveBatches.last())
+        assertEquals("Newly Added", repo.resolved("missing_user")?.name)
+
+        // After 5m positive TTL expires, u1 is re-queried.
+        advanceTimeBy(PeopleLookupRepository.POSITIVE_TTL_MS + 10)
+        repo.ask(listOf("u1"))
+        advanceTimeBy(PeopleLookupRepository.DEBOUNCE_MS + 10)
+        runCurrent()
+        assertEquals(4, api.resolveBatches.size)
+        assertEquals(listOf("u1"), api.resolveBatches.last())
+    }
+
+    @Test fun transientResolveFailureDoesNotWriteNegativeCache() = runTest {
+        val conn = FakeHubConnection(initialFeatures = listOf(PeopleLookupFeature))
+        val api = FakePeopleLookupApi().apply {
+            directory["alice"] = person("alice", "Alice")
+            failResolve = true
+        }
+        val repo = PeopleLookupRepository("hub/1", api, conn, backgroundScope, now = { testScheduler.currentTime })
+
+        repo.ask(listOf("alice"))
+        advanceTimeBy(PeopleLookupRepository.DEBOUNCE_MS + 10)
+        runCurrent()
+        assertNull(repo.resolved("alice"))
+        assertEquals(1, api.resolveBatches.size)
+
+        // Next attempt succeeds immediately without waiting for negative TTL.
+        api.failResolve = false
+        repo.ask(listOf("alice"))
+        advanceTimeBy(PeopleLookupRepository.DEBOUNCE_MS + 10)
+        runCurrent()
+        assertEquals(2, api.resolveBatches.size)
+        assertEquals("Alice", repo.resolved("alice")?.name)
+    }
+
+    @Test fun invalidatesCachesOnPeopleLookupChangedAndNonResumedReconnectButKeepsOnResumedHello() = runTest {
+        val conn = FakeHubConnection(initialFeatures = listOf(PeopleLookupFeature))
+        val api = FakePeopleLookupApi().apply {
+            directory["alice"] = person("alice", "Alice")
+        }
+        val repo = PeopleLookupRepository("hub/1", api, conn, backgroundScope, now = { testScheduler.currentTime })
+
+        repo.ask(listOf("alice", "ghost"))
+        advanceTimeBy(PeopleLookupRepository.DEBOUNCE_MS + 10)
+        runCurrent()
+        assertNotNull(repo.resolved("alice"))
+        assertNull(repo.resolved("ghost"))
+        val revBefore = repo.revision.value
+
+        // Resumed hello preserves positive/negative cache and only clears state cache.
+        conn.pushHello(listOf(PeopleLookupFeature), resumed = true)
+        runCurrent()
+        assertNotNull(repo.resolved("alice"))
+        assertEquals(revBefore, repo.revision.value)
+
+        // Non-resumed hello clears both positive and negative caches and bumps revision.
+        conn.pushHello(listOf(PeopleLookupFeature), resumed = false)
+        runCurrent()
+        assertNull(repo.resolved("alice"))
+        assertEquals(revBefore + 1L, repo.revision.value)
+
+        // Re-populate and then broadcast people_lookup_changed.
+        api.directory["ghost"] = person("ghost", "Ghost Found")
+        repo.ask(listOf("alice", "ghost"))
+        advanceTimeBy(PeopleLookupRepository.DEBOUNCE_MS + 10)
+        runCurrent()
+        assertEquals("Ghost Found", repo.resolved("ghost")?.name)
+
+        val revBeforeChanged = repo.revision.value
+        conn.events.tryEmit(PeopleLookupChangedEvent)
+        runCurrent()
+        assertNull(repo.resolved("alice"))
+        assertNull(repo.resolved("ghost"))
+        assertEquals(revBeforeChanged + 1L, repo.revision.value)
+    }
+}

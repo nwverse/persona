@@ -36,7 +36,7 @@ func TestSendCodexDesktopUnavailableNeverHoldsSilently(t *testing.T) {
 	lang := i18n.Lang("ja")
 	ctx, queued := sessionexec.WithQueuedFlag(i18n.With(context.Background(), lang))
 
-	d := NewDriver(idleChats{}, t.Logf)
+	d := NewDriver(idleChats{}, idleChats{}, t.Logf)
 	err := d.SendOrHoldCodexDesktop(ctx, src, NewMessage("", "hello", nil, "", lang))
 	if *queued {
 		t.Fatalf("unavailable delivery silently held: queued=%t err=%v", *queued, err)
@@ -66,4 +66,4 @@ func (idleChats) TurnState(context.Context, Source) (bool, string) { return fals
 func (idleChats) QueuePaused(context.Context, Source) bool         { return false }
 func (idleChats) Queued(Source, string)                            {}
 func (idleChats) Undelivered(Source, string, error, error)         {}
-func (idleChats) Changed()                                         {}
+func (idleChats) Notify()                                          {}

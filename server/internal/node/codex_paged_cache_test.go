@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -124,9 +125,9 @@ func TestSessionListInMixedSessionsConstantTraexLookups(t *testing.T) {
 	const rounds = 3
 
 	n, _, home := herdrNode(t)
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.configureCodex(proto.CodexConfig{})
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	n.codexPool.Configure(proto.CodexConfig{})
 
 	traexHome := n.traexHome()
 	if err := os.MkdirAll(traexHome, 0o700); err != nil {
@@ -247,7 +248,7 @@ func TestTraexThreadInReusesPassSnapshot(t *testing.T) {
 func BenchmarkFindOwnTranscriptPathMixed500(b *testing.B) {
 	const nSessions = 500
 	n, home := testNode(b)
-	n.codices = newCodexRegistry()
+	resetCodexPool(n)
 	claudeDir := filepath.Join(home, ".claude", "projects", "work")
 	agyDir := filepath.Join(home, "agy-brain")
 	if err := os.MkdirAll(claudeDir, 0o700); err != nil {

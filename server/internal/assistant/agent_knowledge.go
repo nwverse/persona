@@ -66,9 +66,9 @@ func (s *Service) todoAllowsOwnerContext(ctx context.Context, todo Todo, planTas
 	}
 	return knowledge.AllowOwnerContext(guest, s.visitorTodo(ctx, todo.ID), convs, func(c string) (bool, bool) { return s.notOwnerSession(ctx, "", c) })
 }
-func (s *Service) withTodoAgentNotes(ctx context.Context, m Device, cwd, todoID string, planTask *PlanTask, prompt string) string {
+func (s *Service) withTodoAgentNotes(ctx context.Context, m Device, cwd, todoID string, planTask *PlanTask, reopen *Todo, prompt string) string {
 	todo, ok := s.todoNow(todoID)
-	if !s.settings(ctx).NotesEnabled() || !ok || todo.Origin == "" || todo.DoneAt != nil || !s.todoAllowsOwnerContext(ctx, todo, planTask) {
+	if !s.settings(ctx).NotesEnabled() || !ok || todo.Origin == "" || (todo.DoneAt != nil && (reopen == nil || reopen.ID != todo.ID || !hubClosedTask(reopen) || !hubClosedTask(&todo) || !sameInstant(*todo.DoneAt, *reopen.DoneAt))) || !s.todoAllowsOwnerContext(ctx, todo, planTask) {
 		return prompt
 	}
 	return s.withAgentNotes(ctx, m, cwd, todo.ID, agentdelivery.CopyOrZero(planTask).AgentNotes, prompt)

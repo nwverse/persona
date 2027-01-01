@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	pathgate "github.com/nwverse/persona/server/internal/node/secgate/paths"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
@@ -463,18 +464,18 @@ func TestAgentSandboxCoversPathGuard(t *testing.T) {
 		"data/proj/edge.token"}
 	sandboxOnly := []string{".hub.json.12345", "managers/m1/manager.log", "extensions/run/notes/proxy.sock", "run/hub-edge.sock"}
 	for _, rel := range both {
-		if !dataSecret(rel) || !closed(rel) {
-			t.Errorf("%s: path guard %v, sandbox %v; want both", rel, dataSecret(rel), closed(rel))
+		if !pathgate.DataSecret(rel) || !closed(rel) {
+			t.Errorf("%s: path guard %v, sandbox %v; want both", rel, pathgate.DataSecret(rel), closed(rel))
 		}
 	}
 	for _, rel := range neither {
-		if dataSecret(rel) || closed(rel) {
-			t.Errorf("%s: path guard %v, sandbox %v; want neither", rel, dataSecret(rel), closed(rel))
+		if pathgate.DataSecret(rel) || closed(rel) {
+			t.Errorf("%s: path guard %v, sandbox %v; want neither", rel, pathgate.DataSecret(rel), closed(rel))
 		}
 	}
 	for _, rel := range sandboxOnly {
-		if dataSecret(rel) || !closed(rel) {
-			t.Errorf("%s: path guard %v, sandbox %v; want the sandbox only", rel, dataSecret(rel), closed(rel))
+		if pathgate.DataSecret(rel) || !closed(rel) {
+			t.Errorf("%s: path guard %v, sandbox %v; want the sandbox only", rel, pathgate.DataSecret(rel), closed(rel))
 		}
 	}
 }

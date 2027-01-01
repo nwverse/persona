@@ -1,7 +1,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/machineops"
 	"path/filepath"
 	"sync"
 	"time"
@@ -9,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/claudeplugin"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/machineops"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -118,7 +118,7 @@ func (n *Node) seePluginAsk(id, pane, text string) {
 
 func (n *Node) answerPluginAsk(id, pane, rev string, keys []string, k pluginAskKeeper, plugin string) {
 	claude.AnswerPluginAskFlow(id, pane, rev, plugin, keys, k,
-		n.pluginAskSession, n.dialogScreen, n.sendKeys, n.forgetDialog,
+		n.pluginAskSession, n.dialogScreen, n.paneIO().SendKeys, n.ForgetDialog,
 		func() {
 			if n.events != nil {
 				n.events.Poke(true)

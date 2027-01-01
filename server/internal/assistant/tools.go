@@ -435,9 +435,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "inbox_suggest":
 		return s.toolInboxSuggest(ctx, self, args)
 	case "inbox_folders":
-		return s.toolInboxFolders(ctx, args) // inbox_folders.go
+		return s.inboxOrganizer().ToolFolders(ctx, args)
 	case "inbox_move":
-		return s.toolInboxMove(ctx, args)
+		return s.inboxOrganizer().ToolMove(ctx, args)
 	case "inbox_post":
 		if s.isPageRoutineConversation(ctx, machine, self) {
 			return "", errors.New("inbox_post is not available to a dashboard routine; update the dashboard with page patch instead")
@@ -1265,7 +1265,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", err
 		}
 		intent.TodoID = targetTodo.ID
-		if _, err := s.checkPlanRepositoryDuplicatesForPolicy(ctx, []PlanTask{intent}, s.autonomousOrchestration(ctx)); err != nil {
+		if _, err := s.checkPlanRepositoryDuplicateWarnings(ctx, []PlanTask{intent}, nil); err != nil {
 			return "", err
 		}
 		if err := s.checkDispatchReuseForStart(ctx, self, intent, origin.Request); err != nil {
@@ -1539,7 +1539,14 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if swapped != "" {
 			note = " Note: " + swapped + "." + note
 		}
-		if repoDupWarnings, err := s.checkPlanRepositoryDuplicatesForPolicy(sctx, []PlanTask{intent}, s.autonomousOrchestration(sctx)); err != nil {
+		// Identity for the late start check uses only a title the caller actually resolved (the target to-do);
+		// a title model-derived from the prompt stays empty and is hint-only. Cwd is still the original directory,
+		// before the optional new-worktree switch below.
+		if targetTodo.ID != "" {
+			intent.Title = targetTodo.Title
+		}
+		intent.Machine, intent.Cwd = am.ID, a.Cwd
+		if repoDupWarnings, err := s.checkPlanRepositoryDuplicateWarnings(sctx, []PlanTask{intent}, nil); err != nil {
 			return "", err
 		} else if len(repoDupWarnings) > 0 {
 			note = " " + strings.Join(repoDupWarnings, " ") + note
@@ -2161,7 +2168,7 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	ix = s.resolveAskUserSessionTitle(ctx, ix, sessionRow, hasSessionRow)
 	if decisionbrief.AskUserRequired(a.DecisionScope, a.OwnerAction) {
 		if ix.TodoID == "" {
-			ix = s.bindInteractionTodo(ctx, ix)
+			ix = s.BindInteractionTodo(ctx, ix)
 		}
 		intent := decisionbrief.AskIntent(ix)
 		release, err := s.reserveDecision(ctx, ix.ID, string(ix.TodoID), &intent)
@@ -2188,7 +2195,7 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 		}
 		return text, err
 	}
-	r, err := s.ask(ctx, ix)
+	r, err := s.Ask(ctx, ix)
 	if errors.Is(err, errUserSpoke) {
 		return prompts.RenderQuestionUserSpoke(), nil
 	}
@@ -2230,7 +2237,7 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 // expires it) and waits for the answer (Action); when ctx ends first the question is withdrawn. An ask_user question
 // may instead let go of the turn while a message waits for its conversation (errReleased, ask_release.go): its card
 // then stays up, and its end is told to the conversation as a message.
-func (s *Service) ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
+func (s *Service) Ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
 	if err := mcpdedup.StartCodeApproval(ctx); err != nil {
 		return proto.Resolution{}, err
 	}
@@ -2272,7 +2279,7 @@ func (s *Service) ask(ctx context.Context, ix proto.Interaction) (proto.Resoluti
 		s.publish(context.WithoutCancel(ctx))
 	}()
 	if q.release != nil {
-		go s.releaseHeldAsks(ix.SessionID) // a message may be waiting behind this turn already
+		go s.ReleaseHeldAsks(ix.SessionID) // a message may be waiting behind this turn already
 	}
 	select {
 	case r := <-q.answer:
@@ -2749,14 +2756,16 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 			card, sample, _ = s.devs.MachineResources(m.ID)
 		}
 		list, muted, listErr := s.sessionsMuted(ctx, m.ID)
-		if stale, silent := s.silentNode(m, sample, now); stale {
-			unresponsive = append(unresponsive, fmt.Sprintf("%s (nothing reported for %s)", m.Name, silent.Round(time.Second)))
-		} else if placementrank.StatusTimedOut(m, card) {
-			unresponsive = append(unresponsive, m.Name+" (status timed out)")
-		} else if !m.Online && !m.Reachable {
-			offline = append(offline, m.Name)
-		} else if apierr.NodeCode(listErr) == "timeout" {
-			unresponsive = append(unresponsive, m.Name+" (session list timed out)")
+		if phys, physical := s.logicalHistory().PhysicalDeviceState(m); physical {
+			if stale, silent := s.silentNode(phys, sample, now); stale {
+				unresponsive = append(unresponsive, fmt.Sprintf("%s (nothing reported for %s)", m.Name, silent.Round(time.Second)))
+			} else if placementrank.StatusTimedOut(phys, card) {
+				unresponsive = append(unresponsive, m.Name+" (status timed out)")
+			} else if !phys.Online && !phys.Reachable {
+				offline = append(offline, m.Name)
+			} else if apierr.NodeCode(listErr) == "timeout" {
+				unresponsive = append(unresponsive, m.Name+" (session list timed out)")
+			}
 		}
 		for _, c := range list {
 			if ctx.Err() != nil {
