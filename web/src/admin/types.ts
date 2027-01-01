@@ -526,6 +526,23 @@ export interface StorageOffer {
   occupied?: boolean;
 }
 
+export interface MailNameCandidate {
+  generation: string;
+  display_name: string;
+}
+
+export interface MailNameAccount {
+  account_id: string;
+  email: string;
+  provider: string;
+  candidates: MailNameCandidate[];
+}
+
+export interface MailNameRecoveryView {
+  accounts: MailNameAccount[];
+  pending: boolean;
+}
+
 export interface AdminExtension {
   reconnect?: StorageOffer;
   keep_data_reason?: string;

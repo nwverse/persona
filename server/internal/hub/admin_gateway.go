@@ -28,7 +28,7 @@ func nonNilSlice[T any](s []T) []T { return httpauth.NonNilSlice(s) }
 
 type networkField = httpauth.NetworkField
 
-func editNetworkSection(o *jsonObject, section string, fields []networkField) error {
+func editNetworkSection(o *httpauth.JSONObject, section string, fields []networkField) error {
 	return httpauth.EditNetworkSection(o, section, fields)
 }
 

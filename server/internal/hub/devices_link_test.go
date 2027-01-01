@@ -37,7 +37,7 @@ func TestConfiguredDevicesOwner(t *testing.T) {
 	requireEqual(t, h.reg().MachineOwner("computer"), owner, "unassigned machine ownership")
 	requireEqual(t, newMachine(h, MachineConfig{ID: "computer"}).ownerOrCarrier(), owner, "unreported machine carrier")
 	requireEqual(t, h.relayOwner(nil), owner, "unassigned relay carrier")
-	requireEqual(t, h.defaultManager(context.Background()), assistantwire.AssistantID, "default assistant manager")
+	requireEqual(t, h.managerDirectory().Default(context.Background()), assistantwire.AssistantID, "default assistant manager")
 	requireEqual(t, len(h.devicesHello(owner).Machines), 1, "selected carrier handover")
 	requireEqual(t, len(h.devicesHello(assistantwire.AssistantID).Machines), 0, "assistant machine handover")
 }

@@ -477,7 +477,7 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 		if c, ok := n.liveClaudeForPID(hostPID); !ok || c.SessionID != sidB {
 			t.Fatalf("liveClaudeForPID(%d) = %+v, %v; want verified container session %s", hostPID, c, ok, sidB)
 		}
-		if gotPane, err := n.paneFor(context.Background(), sidA); err == nil {
+		if gotPane, err := n.terminalRoutes().PaneFor(context.Background(), sidA); err == nil {
 			t.Fatalf("paneFor(stopped sidA) = %q, want error (must not hijack B's pane w1:p1)", gotPane)
 		}
 		f.reset()

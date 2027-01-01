@@ -43,9 +43,11 @@ vi.mock("./store", async () => {
 
 import {
   askPeople,
+  peopleLookupPrefixes,
   resetPeopleLookup,
   resolvedPerson,
   usePeopleLookup,
+  usePeopleLookupPrefixes,
   type ResolvedPerson,
 } from "./people-lookup";
 
@@ -176,5 +178,82 @@ describe("people-lookup reconnect cache invalidation", () => {
     await flush();
     expect(resolvedPerson("@bob")?.name).toBe("Bob v2");
     expect(hub.apiMock.mock.calls.filter(([p]) => p === "/people-lookup/resolve")).toHaveLength(2);
+  });
+
+  it("publishes provider-declared prefixes from /people-lookup/state and clears them on reset", async () => {
+    function PrefixProbe() {
+      const prefixes = usePeopleLookupPrefixes(true);
+      return <div data-prefixes={prefixes.join(",")} />;
+    }
+    hub.apiMock.mockImplementation((path: string) => {
+      if (path === "/people-lookup/state") {
+        return Promise.resolve({
+          available: true,
+          providers: [
+            { extension: "custom-dir", contribution: "corp", name: "Corp", prefixes: ["Dir", "corp"] },
+            { extension: "github", contribution: "github", name: "GitHub", prefixes: ["gh", "github"] },
+          ],
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    act(() => {
+      root.render(<PrefixProbe />);
+    });
+    await flush();
+
+    expect(peopleLookupPrefixes()).toEqual(["corp", "dir", "gh", "github"]);
+    expect(host.querySelector("[data-prefixes]")?.getAttribute("data-prefixes")).toBe("corp,dir,gh,github");
+
+    act(() => {
+      resetPeopleLookup();
+    });
+    expect(peopleLookupPrefixes()).toEqual([]);
+  });
+
+  it("falls back to bare IDs for source-less persona://person/<id> on older hubs and sends full URI on newer hubs", async () => {
+    const sentBatches: string[][] = [];
+    let supportsSourceless = false;
+    hub.apiMock.mockImplementation((path: string, opts?: { json?: { queries?: string[] } }) => {
+      if (path === "/people-lookup/state") {
+        return Promise.resolve({
+          available: true,
+          ...(supportsSourceless ? { supports_sourceless_uri: true } : {}),
+          providers: [{ extension: "larkx", contribution: "larkx", name: "Lark", prefixes: ["lark"] }],
+        });
+      }
+      if (path === "/people-lookup/resolve") {
+        const queries = opts?.json?.queries ?? [];
+        sentBatches.push(queries);
+        return Promise.resolve({
+          matches: queries.map((q) => ({
+            query: q,
+            extension: "larkx",
+            contribution: "larkx",
+            id: "u_alice",
+            name: "Alice",
+            source_label: "Lark",
+          })),
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    // Older hub (no supports_sourceless_uri): sends bare "alice" on the wire, caches under "persona://person/alice".
+    askPeople(["persona://person/alice"]);
+    await flush();
+    expect(sentBatches).toEqual([["alice"]]);
+    expect(resolvedPerson("persona://person/alice")?.name).toBe("Alice");
+    expect(resolvedPerson("persona://person/alice")?.query).toBe("persona://person/alice");
+
+    // Newer hub (supports_sourceless_uri: true): sends full "persona://person/alice" verbatim.
+    sentBatches.length = 0;
+    supportsSourceless = true;
+    resetPeopleLookup();
+    askPeople(["persona://person/alice"]);
+    await flush();
+    expect(sentBatches).toEqual([["persona://person/alice"]]);
+    expect(resolvedPerson("persona://person/alice")?.name).toBe("Alice");
   });
 });

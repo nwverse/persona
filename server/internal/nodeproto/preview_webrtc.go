@@ -210,6 +210,15 @@ type PreviewRTCSignalResult struct {
 	Candidates []PreviewRTCICECandidate `json:"candidates,omitempty"`
 }
 
+// PreviewVideoFrame is one JPEG-encoded preview picture and the CSS pixel size it shows, delivered from the node
+// core's active preview tab to the screen-share module's WebRTC video track. JPEG owns its bytes and is never
+// mutated after delivery.
+type PreviewVideoFrame struct {
+	JPEG   []byte
+	Width  int
+	Height int
+}
+
 // PreviewInputEvent is one validated preview input or control event carried by the WebRTC DataChannel. Its JSON
 // shape matches the preview stream's web-to-node message schema so both input paths share one validation and
 // dispatch contract; Kind uses the same "t" field as the preview stream. resize is mapped to the preview tab's

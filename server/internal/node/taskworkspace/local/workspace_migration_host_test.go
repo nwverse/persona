@@ -61,7 +61,6 @@ type a2Host struct {
 }
 
 var _ ManagedPathHost = a2Host{}
-var _ WorkspacePathHost = a2Host{}
 
 func newA2Host(home, dir string) a2Host {
 	return a2Host{home: home, dir: dir}
@@ -121,14 +120,6 @@ func a2HomeRel(p, home string) (string, bool) {
 	return "", false
 }
 
-func (h a2Host) VisiblePath(p string) string {
-	return localpath.VisiblePath(p, h.home)
-}
-
-func (h a2Host) HomeSpelling(p string) string {
-	return localpath.HomeSpelling(p, h.home)
-}
-
 func (h a2Host) SessionScopeAllows(p string) bool {
 	if h.scopeDir == "" {
 		return true
@@ -150,22 +141,6 @@ func (h a2Host) GuardAgentDirectory(_ context.Context, p string) error {
 		}
 	}
 	return nil
-}
-
-func (h a2Host) ResolvePath(p string) string {
-	p = proto.ExpandHome(strings.TrimSpace(p), h.home)
-	if p == "" || !filepath.IsAbs(p) {
-		return ""
-	}
-	resolved, err := a2RealPath(p)
-	if err != nil {
-		return filepath.Clean(p)
-	}
-	return resolved
-}
-
-func (h a2Host) FolderKey(p string) string {
-	return filepath.Clean(p)
 }
 
 // spaceSettings adapts the host's launcher/settings fakes to the owner's
@@ -224,18 +199,14 @@ func (a2Host) GitIdentity(context.Context, string) (proto.RepositoryIdentity, er
 	return proto.RepositoryIdentity{}, nil
 }
 func (a2Host) ProcessBusy(context.Context, string) (bool, error) { return false, nil }
-func (a2Host) CheckoutOwner(string) string                       { return "" }
+func (a2Host) WorkspaceAgent(string) (string, string)            { return "", "" }
 func (a2Host) Refresh(context.Context) error                     { return nil }
 func (a2Host) RuntimeSessions() []proto.Session                  { return nil }
-func (a2Host) Sessions(context.Context) []proto.Session          { return nil }
+func (a2Host) Sessions(context.Context, bool) []proto.Session    { return nil }
 func (a2Host) AgentCwd(context.Context, string, string) (string, bool) {
 	return "", false
 }
 func (a2Host) DesktopLauncher(string) bool { return false }
-func (a2Host) StartFailed(error) bool      { return false }
-func (a2Host) LaunchStopped(context.Context, string, string, bool, bool) bool {
-	return false
-}
 func (a2Host) StartSession(context.Context, json.RawMessage) (*proto.Session, any, error) {
 	return nil, nil, nil
 }

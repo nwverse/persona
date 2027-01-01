@@ -40,7 +40,7 @@ func mapClaudeStopErr(ctx context.Context, err error) error {
 	}
 }
 
-func (n *Node) closeOutsideClaudeCLI(ctx context.Context, id string) (bool, error) {
+func (n *Node) CloseOutsideClaudeCLI(ctx context.Context, id string) (bool, error) {
 	var found claudeProc
 	outside := func(sid string) (claude.BgProc, bool) {
 		c, ok := n.outsideClaude(sid)

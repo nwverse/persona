@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/runtimebind"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -65,7 +66,8 @@ type runtimeRegistry struct {
 	unlisted map[string]runtimereg.Unlisted
 	// away: runtime id -> the rows of its last list whose conversation is a Claude transcript here, listed as not
 	// running for a while after it left (runtimeaway.go).
-	away map[string]runtimereg.Away
+	away       map[string]runtimereg.Away
+	codexHomes runtimereg.CodexHomeRetention
 	// forkLines caches each Claude transcript's fork lineage by path (runtimeunlisted.go).
 	forkLines *runtimereg.ForkLineCache
 	// rejoins: when the runtime socket opened and when each built-in companion the node relaunches last left, to tell
@@ -3626,7 +3628,7 @@ func (b *runtimeRegistry) checkDispatchLocked(h *runtimeConn, id string, isDeskt
 	}
 	ownerMismatch := b.owner[id] != nil && b.owner[id] != h && (!handover || handoverFrom == nil || b.owner[id] != handoverFrom)
 	if len(owners) > 1 || (len(owners) == 1 && owners[0] != h) || ownerMismatch {
-		return 0, refusal("runtime_ambiguous", "multiple Antigravity Desktop companions match session "+id, nil)
+		return 0, sessionexec.Refusal("runtime_ambiguous", "multiple Antigravity Desktop companions match session "+id, nil)
 	}
 	if (leased || liveHandover) && (!liveOnH || (liveHandover && b.owner[id] != h)) {
 		return 0, b.awayErr(rtLabel)

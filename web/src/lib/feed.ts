@@ -389,6 +389,24 @@ export function sentByPersona(it: FeedItem): boolean {
   return it.kind === "routed" && it.body?.from === "assistant";
 }
 
+/** Whether a `routed` feed item carries a fail-visible body lock (interrupted, still_running, owner provenance, or an
+ *  assistant-authored non-inbox receipt missing both non-blank `text` and `new_agent`), matching server
+ *  `timelineRoutedFacts` so unverdicted fallback coalescing fails closed. */
+export function hasLockedRoutedBody(it: FeedItem): boolean {
+  const b = it.body;
+  if (!b) return false;
+  if (b.interrupted === true || b.still_running === true
+    || b.owner_quoted === true || b.owner_subscribed === true
+    || b.owner_referenced === true || Boolean(b.owner_reference)) return true;
+  return sentByPersona(it) && !isInboxAutoForwardFeed(it) && !field(it, "text")?.trim() && !field(it, "new_agent");
+}
+
+/** Fallback timeline class for an unverdicted automated `routed` feed item, matching server `timelineRoutedFacts`. */
+export function routedFallbackTimelineClass(it: FeedItem): "inbox_auto_forward" | "settled_dispatch" | "supervision" {
+  if (isInboxAutoForwardFeed(it)) return "inbox_auto_forward";
+  return field(it, "new_agent") || field(it, "new_agent_machine") ? "settled_dispatch" : "supervision";
+}
+
 const INBOX_AUTO_FORWARD_PREFIX = /^Inbox auto-forward \(([^)]+)\):/;
 
 /** The persisted audit status of an Inbox auto-forward receipt, including historical text-only rows. */

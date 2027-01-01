@@ -8,7 +8,9 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
 	"github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -17,7 +19,7 @@ import (
 // once and asks it from there; plainCLI has the answers of a CLI with nothing of its own to say.
 type cliSource interface {
 	// owner acts in the pane of m's session.
-	owner(m paneSend) paneOwner
+	owner(m paneSend) termflow.Driver
 	// status is that of a, the live agent of session id: the CLI's own signs over its host's word.
 	status(id string, a host.Agent, now time.Time, pass *listRound) string
 	// live completes r, the row of a live pane.
@@ -43,15 +45,15 @@ type cliSource interface {
 	// fillWindow completes a row's context window from what this CLI's managed launcher or usage source knows.
 	fillWindow(s *proto.Session, pass *agyRound)
 	// paneReady checks pane is ready for this CLI's typed input before a send; the CLI owns its box and dialog rules.
-	paneReady(ctx context.Context, pane string, opts sendOpts) error
+	PaneReady(ctx context.Context, pane string, opts inputwire.SendOptions) error
 	// steerGate reports whether a steer may press Escape into this CLI's pane now.
-	steerGate(id string) bool
+	SteerGate(id string) bool
 	// readsClaudeFile says its fixed instructions are those written for CLAUDE.md, not for AGENTS.md.
 	readsClaudeFile() bool
 	spareRules
 	coldCompaction
 	// steerBeforeEscape runs this CLI's check immediately before the steer Escape; nil when it has none.
-	steerBeforeEscape(ctx context.Context, id, pane string, opts sendOpts) error
+	SteerBeforeEscape(ctx context.Context, id, pane string, opts inputwire.SendOptions) error
 	// checkUltracodeStart refuses a new session of this CLI that asks for ultracode where it cannot be had.
 	checkUltracodeStart(ctx context.Context) error
 }
@@ -101,7 +103,10 @@ func (n *Node) cli(agent string) cliSource {
 // plainCLI is a CLI the node knows no more of than its pane or its runtime says.
 type plainCLI struct{ n *Node }
 
-func (plainCLI) owner(m paneSend) paneOwner { return m }
+func (plainCLI) owner(m paneSend) termflow.Driver {
+	input := m.n.terminalInput()
+	return termflow.NewPlain(input, m.n.cli(m.kind), m.n, m.n, m.id, m.msg, m.opts, m.skills)
+}
 func (plainCLI) live(r *listedPane) liveRow { return r }
 func (plainCLI) status(_ string, a host.Agent, _ time.Time, _ *listRound) string {
 	return a.AgentStatus

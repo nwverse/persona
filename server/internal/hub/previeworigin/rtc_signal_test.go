@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/hub/previeworigin"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type rtcNodeCall struct {
@@ -214,6 +215,74 @@ func TestRTCSignalRelayPreservesRoutedAndNodeResult(t *testing.T) {
 	rec = rtcPost(t, mux, validRTCOffer)
 	if got := decodeRTCSignalResponse(t, rec); !got.Routed {
 		t.Fatalf("node response routed=false overrode hub decision: %+v", got)
+	}
+}
+
+// A node answer that is valid JSON but not a JSON object (an array, number or string) cannot be relayed with the
+// hub-owned routed field; the hub answers 502 instead of forwarding a malformed response.
+func TestRTCSignalRejectsNonObjectNodeResult(t *testing.T) {
+	caps := []string{nodeproto.Preview, nodeproto.PreviewWebRTCV1}
+	for _, reply := range []string{`[]`, `123`, `"x"`, `null`} {
+		t.Run(reply, func(t *testing.T) {
+			node := &rtcNode{reply: json.RawMessage(reply)}
+			mux := rtcTestMux(caps, func(*http.Request) bool { return true }, node)
+			rec := rtcPost(t, mux, validRTCOffer)
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("node reply %s: status = %d (%s), want 502", reply, rec.Code, rec.Body.String())
+			}
+			if len(node.calls) != 1 || node.calls[0].method != previeworigin.RTCMethodSignal {
+				t.Fatalf("node reply %s: node calls = %+v, want one %s", reply, node.calls, previeworigin.RTCMethodSignal)
+			}
+		})
+	}
+}
+
+func TestLivePreviewWebRTCFollowsLiveModuleSwitch(t *testing.T) {
+	withCaps := previeworigin.NodeInfo{Protocol: 1, Capabilities: []string{nodeproto.Preview, nodeproto.PreviewWebRTCV1}}
+	on := []string{"modules", "module." + rtcPolicyModuleID}
+	cases := []struct {
+		name     string
+		info     previeworigin.NodeInfo
+		features []string
+		want     bool
+	}{
+		{name: "protocol 0", info: previeworigin.NodeInfo{Protocol: 0, Capabilities: withCaps.Capabilities}, features: on},
+		{name: "capability absent", info: previeworigin.NodeInfo{Protocol: 1, Capabilities: []string{nodeproto.Preview}}, features: on},
+		{name: "legacy manager without modules marker", info: withCaps, want: true},
+		{name: "module on", info: withCaps, features: on, want: true},
+		{name: "live module switch-off", info: withCaps, features: []string{"modules"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := previeworigin.LivePreviewWebRTC(tc.info, rtcModuleState(tc.features)); got != tc.want {
+				t.Fatalf("LivePreviewWebRTC(%+v, features=%v) = %t, want %t", tc.info, tc.features, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMachinePreviewWebRTCWireField(t *testing.T) {
+	raw, err := json.Marshal(proto.Machine{PreviewWebRTC: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if string(fields["preview_webrtc"]) != "true" {
+		t.Fatalf("PreviewWebRTC true JSON = %s, want preview_webrtc=true", raw)
+	}
+	raw, err = json.Marshal(proto.Machine{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields = nil
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields["preview_webrtc"]; ok {
+		t.Fatalf("zero PreviewWebRTC JSON includes preview_webrtc: %s", raw)
 	}
 }
 

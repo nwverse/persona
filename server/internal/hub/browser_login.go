@@ -148,7 +148,7 @@ func (h *Hub) browserDeps() httpauth.BrowserDeps {
 		},
 		Miss: h.browserMiss,
 
-		RandomToken: randomToken,
+		RandomToken: httpauth.RandomToken,
 		RandomHex:   randomHex,
 		HashToken:   hashToken,
 
@@ -173,7 +173,9 @@ func (h *Hub) browserDeps() httpauth.BrowserDeps {
 			who := principalOf(r.Context())
 			return httpauth.BrowserApprover{ID: who.ID, Name: who.Name, Allowed: mayTrust(who)}
 		},
-		Auth: h.auth,
+		Auth: func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { h.requestAuth().Wrap(next).ServeHTTP(w, r) })
+		},
 
 		AutoEnroll: h.autoEnrollBrowserLogin,
 		ReplaceToken: func(ctx context.Context, newID, kind, old string) string {

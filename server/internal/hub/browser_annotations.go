@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sessionlist"
 )
 
 type annotationSendKey struct{}
@@ -51,7 +52,7 @@ func (h *Hub) annotationTarget(m *Machine, sid string) bool {
 	}
 	row, ok := m.session(sid)
 	if !ok || row.SessionID != sid || row.Archived || row.Starting || row.AwaitingFirstMessage || row.LogicalPlaceholder ||
-		row.HiddenByDirectory() || spaceSession(&row) || row.ReadOnlyReason != "" ||
+		row.HiddenByDirectory() || sessionlist.SpaceSession(&row) || row.ReadOnlyReason != "" ||
 		row.Capabilities != nil && !row.Capabilities.Send {
 		return false
 	}

@@ -94,12 +94,13 @@ func testRepoIdentity(t *testing.T, name string) repository.Identity {
 
 type testHost struct{ Host }
 
-func (testHost) RealPath(path string) (string, error)         { return realPath(path), nil }
-func (testHost) OffLimits(string) error                       { return nil }
-func (testHost) OffLimitsResolved(string) error               { return nil }
-func (testHost) VisiblePath(p string) string                  { return p }
-func (testHost) AgentRunningIn(string) (string, string, bool) { return "", "", false }
-func (testHost) WorkspaceTerminalIn(string) bool              { return false }
+func (testHost) RealPath(path string) (string, error)           { return realPath(path), nil }
+func (testHost) OffLimits(string) error                         { return nil }
+func (testHost) OffLimitsResolved(string) error                 { return nil }
+func (testHost) AgentRunningIn(string) (string, string, bool)   { return "", "", false }
+func (testHost) WorkspacePaneCwds() []string                    { return nil }
+func (testHost) WorkspaceAgent(string) (string, string)         { return "", "" }
+func (testHost) Sessions(context.Context, bool) []proto.Session { return nil }
 func testService(s *Service) *Service {
 	if s.state == nil {
 		s.state = new(State)

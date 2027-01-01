@@ -5,7 +5,7 @@
 import { openAgentMore } from "../../test/agent-menu";
 import { act, useEffect, useReducer } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { Outgoing } from "../shell/chat/Composer";
 import { openFirstScreenGateForRoute } from "../../lib/first-screen-gate";
 import type { AssistantInfo, Item, Machine, Session } from "../../lib/types";
@@ -119,6 +119,7 @@ vi.mock("../../ui/atoms", async (importOriginal) => ({
 const { ChatView } = await import("../shell/chat/ChatView");
 const { toast } = await import("../../ui/atoms");
 const { t } = await import("../../i18n");
+const { onDraftEvent } = await import("../../lib/drafts");
 const { applyCompleteSessions, getSession, getState, onHubEvent, send, setOutbox, subscribe } = await import("../../lib/store");
 const { setRoute } = await import("../../lib/feed");
 const { acceptOutgoing, checkOutbox, FAILED_RETENTION_MS, keepFailed, keepOutgoing, outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, SENT_GRACE_MS, startOutboxRechecks } = await import("../../lib/outbox");
@@ -2034,14 +2035,18 @@ describe("a message the assistant keeps after it could not go in", () => {
     expect(bubble?.querySelector('[role="status"]')).not.toBeNull();
     expect([...bubble!.querySelectorAll('[role="status"] button')].map((b) => b.textContent)).toEqual([t("chat-outboxbubbles.delete")]);
   });
-  it("one that gave up offers Retry and Delete, and hides once the transcript has it", async () => {
+  it("one that gave up offers Retry, Edit and Delete, and hides once the transcript has it", async () => {
     captured.session = { machine_id: "hub", session_id: "c1", title: "Persona", cwd: "/code", state: "idle", status: "idle", assistant: true,
-      undelivered: [{ ...kept, state: "failed" }] } as Session;
+      undelivered: [{ ...kept, state: "failed", delete_only: false }] } as Session;
     await letKeptChunkIn();
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant />)); await flush();
     const bubble = host.querySelector('[data-undelivered="k1"]');
     expect(bubble?.querySelector('[role="alert"]')?.textContent).toContain(t("chat-undeliveredbubbles.failed", { reason: kept.error }));
     expect([...bubble!.querySelectorAll('[role="alert"] button')].map((b) => b.textContent)).toEqual([t("chat-outboxbubbles.retry"), t("chat-outboxbubbles.delete")]);
+    const draft = vi.fn();
+    onTestFinished(onDraftEvent("hub/c1", draft));
+    act(() => bubble!.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-messageactions.edit")}"]`)!.click());
+    expect(draft).toHaveBeenCalledWith({ type: "replace", text: kept.text });
     const previous = transcript.items;
     transcript.items = [{ id: "u1", seq: 1, role: "user", kind: "text", text: "Synthetic kept message", client_msg_id: "k1", ts: "2026-11-17T10:05:00Z" }];
     try {
@@ -2068,9 +2073,20 @@ describe("a message the assistant keeps after it could not go in", () => {
     } as Session;
     await letKeptChunkIn();
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant={assistant} />)); await flush();
-    const line = host.querySelector('[data-undelivered="k1"] [role="alert"]');
+    const bubble = host.querySelector('[data-undelivered="k1"]')!;
+    const line = bubble.querySelector('[role="alert"]');
     expect(line?.querySelector("span")?.textContent).toBe(error);
     expect([...line!.querySelectorAll("button")].map((b) => b.textContent)).toEqual([t("chat-outboxbubbles.delete")]);
+    expect(bubble.textContent).toContain(kept.text);
+    expect(bubble.querySelector(`button[aria-label="${t("chat-messageactions.copy_message")}"]`)).not.toBeNull();
+    const draft = vi.fn();
+    onTestFinished(onDraftEvent("hub/c1", draft));
+    const edit = bubble.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-messageactions.edit")}"]`);
+    act(() => edit?.click());
+    expect(draft).not.toHaveBeenCalled();
+    expect(edit).toBeNull();
+    act(() => bubble.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-messageactions.quote")}"]`)!.click());
+    expect(draft).toHaveBeenCalledWith(expect.objectContaining({ type: "quote", text: kept.text, from: t("chat-messageactions.me") }));
   });
 });
 

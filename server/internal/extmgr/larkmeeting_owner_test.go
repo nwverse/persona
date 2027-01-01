@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botport"
 )
 
@@ -56,7 +57,7 @@ func TestTheOwnersMeetingGrantIsGivenOnlyForTheOwnerPairedNow(t *testing.T) {
 			grants := &fakeOwnerGrants{}
 			h.bots.mu.Lock()
 			h.bots.loaded = true
-			h.bots.set = FeishuBotSettings{Enabled: true, Owner: &BotOwner{OpenID: "ou_owner"}, Features: BotFeatures{Meetings: !c.off}}
+			h.bots.set = FeishuBotSettings{Enabled: true, Owner: &BotOwner{OpenID: "ou_owner"}, Features: assistantwire.FeishuFeatures{Meetings: !c.off}}
 			h.bots.mu.Unlock()
 			h.bots.syncMu.Lock()
 			h.bots.sync = grants

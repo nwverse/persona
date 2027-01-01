@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	claudepeer "github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -83,10 +84,10 @@ func (n *Node) sendThroughDesktopApp(ctx context.Context, id, text string, image
 func (n *Node) desktopOpenElsewhere(id string) error {
 	for _, c := range n.liveClaudes() {
 		if c.SessionID == id && claude.DesktopAppSpare(claudeEvidence(c)) {
-			return n.openElsewhereRefusal(id, c.pid)
+			return n.OpenElsewhereRefusal(id, c.pid)
 		}
 	}
-	return n.openElsewhereRefusal(id)
+	return n.OpenElsewhereRefusal(id)
 }
 
 // probeDesktopClaude is what runs transcript cur now, and which input it has.
@@ -121,11 +122,11 @@ func (n *Node) desktopWentOn(ctx context.Context, id string) string {
 // sendWentOn sends the message for transcript id, which its desktop session went on from, as one to the transcript
 // the session runs now (cur): the inbox of its claude, or the app opens it (sendThroughDesktopApp), never a claude
 // --resume of id in a terminal beside the app's session. The settings queued for id go with it.
-func (n *Node) sendWentOn(ctx context.Context, id, cur, text string, images []proto.Image, opts sendOpts) error {
+func (n *Node) sendWentOn(ctx context.Context, id, cur, text string, images []proto.Image, opts inputwire.SendOptions) error {
 	log.Printf("send %s: its desktop session went on in %s", id, cur)
 	n.transferDesktopSettings(id, cur)
 	ctx = context.WithValue(context.WithValue(ctx, startHostKey{}, ""), wentOnKey{}, id)
-	return n.send(ctx, cur, text, images, opts)
+	return n.sender().Send(ctx, cur, text, images, opts)
 }
 
 func (n *Node) transferDesktopSettings(oldID, newID string) {

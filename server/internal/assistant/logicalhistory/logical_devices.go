@@ -245,6 +245,59 @@ func (c *Component) PhysicalDevices() ports.Devices {
 	return c.devices.DeviceLayer()
 }
 
+// IsPureLogicalAlias reports whether id has no physical device entry in PhysicalDevices()
+// and exists only as a logical conversation root.
+func (c *Component) IsPureLogicalAlias(id string) bool {
+	if id == "" {
+		return false
+	}
+	phys := c.PhysicalDevices()
+	if phys == nil || phys.Has(id) {
+		return false
+	}
+	if _, ok := phys.Summary(id); ok {
+		return false
+	}
+	rows, _, err := c.ReadLogicalIndex(true)
+	return err == nil && fleetinventory.HasRoot(rows, id)
+}
+
+// PhysicalDeviceState reconciles a hub-reported device against the local physical transport summary
+// so logical-conversation transport projections cannot mark an offline physical host online/reachable.
+// The boolean result is false when d is confirmed to be a pure logical alias with no physical host.
+func (c *Component) PhysicalDeviceState(d assistantwire.Device) (assistantwire.Device, bool) {
+	phys := c.PhysicalDevices()
+	if phys == nil || d.ID == "" {
+		return d, true
+	}
+	if sum, ok := phys.Summary(d.ID); ok {
+		d.Online = d.Online && sum.Online
+		d.Reachable = d.Reachable && sum.Reachable
+		if !d.Reachable && sum.StatusTimedOut {
+			d.StatusTimedOut = true
+		}
+		return d, true
+	}
+	if c.IsPureLogicalAlias(d.ID) {
+		d.Online = false
+		d.Reachable = false
+		d.StatusTimedOut = false
+		return d, false
+	}
+	return d, true
+}
+
+// PhysicalConnectedAt returns the physical connection timestamp for machine when reachable is true.
+func (c *Component) PhysicalConnectedAt(machine string, reachable bool) time.Time {
+	if !reachable || machine == "" {
+		return time.Time{}
+	}
+	if phys := c.PhysicalDevices(); phys != nil {
+		return phys.ConnectedAt(machine)
+	}
+	return time.Time{}
+}
+
 // ReconnectGrace identifies a retained device snapshot, which can report online
 // while a source read would wait for the new connection.
 func (c *Component) ReconnectGrace(machine string) bool {
@@ -482,11 +535,11 @@ func (d *logicalDevices) Shown(machine string) (devices.Shown, bool) {
 }
 
 func (d *logicalDevices) ConnectedAt(machine string) time.Time {
-	if target, ok := d.liveTarget(machine); ok {
-		return d.Devices.ConnectedAt(target)
-	}
 	if d.Devices.Has(machine) {
 		return d.Devices.ConnectedAt(machine)
+	}
+	if target, ok := d.liveTarget(machine); ok {
+		return d.Devices.ConnectedAt(target)
 	}
 	if rows, _, err := d.s.ReadLogicalIndex(false); err == nil {
 		if active, ok := fleetinventory.ActiveMachine(rows, machine); ok {

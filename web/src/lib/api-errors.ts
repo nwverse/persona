@@ -11,6 +11,9 @@ export interface APIErrorInfo {
   /** Likely to pass if tried again later (5xx, rate limits, timeouts); false when someone has to act (login, a bad
    *  request); undefined when the text does not say. */
   transient?: boolean;
+  /** True when a structured error body only mentions safety/refusal markers in diagnostic or echo fields without a
+   *  direct refusal conclusion (#51937): automatic retry stays off without attributing the failure to safeguards. */
+  unconfirmed?: boolean;
   requestId?: string;
   session?: string;
   /** What to fix, when the words say (not_logged_in / auth_failed / model_route / tool_search_unsupported): the hub's
@@ -198,9 +201,38 @@ function errorValueHasAccountRestriction(v: unknown, depth: number): boolean {
   return false;
 }
 
+const TERMINAL_STOP_TOKENS = new Set([
+  "safeguards_refusal",
+  "account_hold",
+]);
+
+const STRUCTURED_ERROR_CODE_FIELDS = ["type", "code", "status", "reason", "error_code", "subcode"] as const;
+const MAX_DIRECT_ERROR_DEPTH = 2;
+
+function isTerminalStopToken(raw: unknown): boolean {
+  const token = normalizeAccountRestrictionToken(raw);
+  return token !== null && TERMINAL_STOP_TOKENS.has(token);
+}
+
+/** Collects the root error body and bounded explicit `error` / `response.error` envelope objects, ignoring arbitrary
+ *  sibling or diagnostic fields such as `trace`, `request`, or `echo`. */
+function directErrorObjects(root: Record<string, unknown>): Record<string, unknown>[] {
+  const result: Record<string, unknown>[] = [];
+  const seen = new Set<Record<string, unknown>>();
+  const visit = (obj: Record<string, unknown>, depth: number) => {
+    if (depth > MAX_DIRECT_ERROR_DEPTH || seen.has(obj)) return;
+    seen.add(obj);
+    result.push(obj);
+    if (isPlainObject(obj.error)) visit(obj.error, depth + 1);
+    if (isPlainObject(obj.response) && isPlainObject(obj.response.error)) visit(obj.response.error, depth + 1);
+  };
+  visit(root, 0);
+  return result;
+}
+
 export function errorObjectHasAccountRestriction(obj: Record<string, unknown>, depth = 0): boolean {
   if (depth > 4) return false;
-  for (const field of ["type", "code", "status", "reason", "error_code", "subcode"] as const) {
+  for (const field of STRUCTURED_ERROR_CODE_FIELDS) {
     if (isAccountRestrictionToken(obj[field])) return true;
   }
   if ("error" in obj && errorValueHasAccountRestriction(obj.error, depth + 1)) return true;
@@ -216,15 +248,26 @@ export function errorObjectHasAccountRestriction(obj: Record<string, unknown>, d
   return false;
 }
 
-/** Whether a gateway error body directly reports a terminal model stop (a refusal or an account restriction) that a
- *  retry cannot undo. Only direct stop fields and a message that opens with the refusal count; quoted diagnostics and
- *  nested traces do not. */
+/** Whether a gateway or hub error body explicitly marks the failure non-retryable (`retryable: false`) on the root
+ *  object or a bounded explicit `error` / `response.error` envelope, without attributing a specific stop cause. */
+export function errorObjectIsNonRetryable(obj: Record<string, unknown>): boolean {
+  return directErrorObjects(obj).some((target) => target.retryable === false);
+}
+
+/** Whether a gateway error body directly reports a terminal model stop (a refusal or an account restriction) on the
+ *  root object or a bounded explicit `error` / `response.error` envelope that a retry cannot undo. Quoted diagnostics
+ *  and nested traces do not count. */
 export function errorObjectHasTerminalStop(obj: Record<string, unknown>): boolean {
-  const stopType = (obj.stop_details as { type?: unknown } | undefined)?.type;
-  const message = (obj.error as { message?: unknown } | undefined)?.message;
-  const refusal = [obj.stop_reason, stopType].some(value => typeof value === "string" && value.trim().toLowerCase() === "refusal")
-    || (typeof message === "string" && /^(?:the model['’]s\s+)?safety classifier refused\b/i.test(message.trim()));
-  return refusal || errorObjectHasAccountRestriction(obj);
+  for (const target of directErrorObjects(obj)) {
+    const stopType = isPlainObject(target.stop_details) ? target.stop_details.type : undefined;
+    const message = target.message;
+    const refusal = [target.stop_reason, stopType].some(value => typeof value === "string" && STOP_REFUSAL_REASONS.has(value.trim().toLowerCase()))
+      || (typeof message === "string" && /^(?:the model['’]s\s+)?safety classifier refused\b/i.test(message.trim()));
+    if (refusal) return true;
+    if (STRUCTURED_ERROR_CODE_FIELDS.some((field) => isTerminalStopToken(target[field]))) return true;
+    if (errorObjectHasAccountRestriction(target)) return true;
+  }
+  return false;
 }
 
 /** Whether text carries a structured API error envelope explicitly reporting an account suspension or disablement
@@ -408,16 +451,200 @@ const REFUSAL_MARKERS = ["safeguards flagged", "[frontier_llm]", "safety classif
   "flagged for possible cybersecurity risk", "flagged for possible biological risk", "limited access to this content for safety reasons",
   "safeguards sometimes flag", "prohibited content guidelines", '"stop_reason":"refusal"', '"stop_reason": "refusal"'];
 
-/** A turn the model's safeguards declined, whichever service says so: the hub's safetyrefusal.Text, held to the same
- *  samples (its testdata/texts.json). */
-export function safeguardsError(text?: string): boolean {
-  const s = (text ?? "").toLowerCase();
-  return REFUSAL_MARKERS.some((m) => s.includes(m)) || (s.includes("can't help with this") && s.includes("start a new session to continue"));
+const STOP_REASON_REFUSAL_RE = /"stop_reason"\s*:\s*"refusal"/;
+const STOP_REFUSAL_REASONS = new Set(["refusal", "content_filter"]);
+const DIRECT_ERROR_TEXT_KEYS = new Set(["message", "detail", "reason", "code", "type", "status"]);
+
+type SafeguardsEvidence = "none" | "confirmed" | "ambiguous";
+type JsonObject = Record<string, unknown>;
+
+function isPlainObject(v: unknown): v is JsonObject {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-function fixCode(s: string, status?: number, restricted?: boolean): string | undefined {
+function hasRefusalMarker(lower: string): boolean {
+  return (
+    REFUSAL_MARKERS.some((m) => lower.includes(m)) ||
+    STOP_REASON_REFUSAL_RE.test(lower) ||
+    (lower.includes("can't help with this") && lower.includes("start a new session to continue"))
+  );
+}
+
+/** Single-pass scan for balanced top-level JSON object/array blocks in `text`, returning parsed blocks and outside text. */
+function extractEmbeddedJson(text: string): { outside: string; values: Array<JsonObject | unknown[]> } | null {
+  const stack: Array<{ close: string; start: number }> = [];
+  const candidates: Array<{ start: number; end: number }> = [];
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"' && stack.length > 0) {
+      inString = true;
+    } else if (ch === "{" || ch === "[") {
+      stack.push({ close: ch === "{" ? "}" : "]", start: i });
+    } else if (stack.length > 0 && ch === stack[stack.length - 1].close) {
+      const top = stack.pop()!;
+      if (stack.length === 0) {
+        candidates.push({ start: top.start, end: i });
+      }
+    }
+  }
+  const values: Array<JsonObject | unknown[]> = [];
+  const outsideParts: string[] = [];
+  let cursor = 0;
+  let attempts = 0;
+  for (const { start, end } of candidates) {
+    if (attempts >= 8) break;
+    attempts++;
+    try {
+      const parsed: unknown = JSON.parse(text.slice(start, end + 1));
+      if (isPlainObject(parsed) || Array.isArray(parsed)) {
+        outsideParts.push(text.slice(cursor, start));
+        values.push(parsed);
+        cursor = end + 1;
+      }
+    } catch {
+      // Not valid JSON (e.g. bracketed tags like "[frontier_llm]"); skip.
+    }
+  }
+  if (values.length === 0) return null;
+  outsideParts.push(text.slice(cursor));
+  return { outside: outsideParts.join("\n"), values };
+}
+
+function hasObjectStopRefusal(obj: JsonObject): boolean {
+  for (const [rawKey, val] of Object.entries(obj)) {
+    const key = rawKey.toLowerCase();
+    if (key === "stop_reason" && typeof val === "string" && STOP_REFUSAL_REASONS.has(val.trim().toLowerCase())) {
+      return true;
+    }
+    if (key === "stop_details" && isPlainObject(val)) {
+      for (const [dk, dv] of Object.entries(val)) {
+        if (dk.toLowerCase() === "type" && typeof dv === "string" && dv.trim().toLowerCase() === "refusal") {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function stringHasDirectSafeguards(val: string, depth: number, directTexts: string[]): boolean {
+  if (depth <= 3 && (val.includes("{") || val.includes("["))) {
+    const nested = classifySafeguardsEvidence(val, depth + 1);
+    if (nested === "confirmed") return true;
+    if (nested === "ambiguous") return false;
+  }
+  const lower = val.toLowerCase();
+  if (hasRefusalMarker(lower)) return true;
+  directTexts.push(lower);
+  return false;
+}
+
+function errorEntryHasDirectSafeguards(val: unknown, depth: number, directTexts: string[]): boolean {
+  if (depth > 3) return false;
+  if (typeof val === "string") return stringHasDirectSafeguards(val, depth, directTexts);
+  if (isPlainObject(val)) return objectHasDirectSafeguards(val, depth, directTexts);
+  if (Array.isArray(val)) return val.some((item) => errorEntryHasDirectSafeguards(item, depth + 1, directTexts));
+  return false;
+}
+
+function objectHasDirectSafeguards(obj: JsonObject, depth: number, directTexts: string[]): boolean {
+  if (depth > 3) return false;
+  if (hasObjectStopRefusal(obj)) return true;
+  for (const [rawKey, val] of Object.entries(obj)) {
+    const key = rawKey.toLowerCase();
+    if (key === "error") {
+      if (errorEntryHasDirectSafeguards(val, depth + 1, directTexts)) return true;
+    } else if (key === "response" && isPlainObject(val)) {
+      for (const [rk, rv] of Object.entries(val)) {
+        if (rk.toLowerCase() === "error" && errorEntryHasDirectSafeguards(rv, depth + 1, directTexts)) {
+          return true;
+        }
+      }
+    } else if (DIRECT_ERROR_TEXT_KEYS.has(key) && typeof val === "string") {
+      if (stringHasDirectSafeguards(val, depth + 1, directTexts)) return true;
+    }
+  }
+  return false;
+}
+
+function valueHasAnySafeguards(val: unknown, depth: number, allTexts: string[]): boolean {
+  if (depth > 6 || val === null || val === undefined) return false;
+  if (typeof val === "string") {
+    const lower = val.toLowerCase();
+    if (hasRefusalMarker(lower)) return true;
+    if (depth <= 4 && (val.includes("{") || val.includes("["))) {
+      const embedded = extractEmbeddedJson(val);
+      if (embedded && embedded.values.some((v) => valueHasAnySafeguards(v, depth + 1, allTexts))) {
+        return true;
+      }
+    }
+    allTexts.push(lower);
+    return false;
+  }
+  if (Array.isArray(val)) {
+    return val.some((item) => valueHasAnySafeguards(item, depth + 1, allTexts));
+  }
+  if (isPlainObject(val)) {
+    if (hasObjectStopRefusal(val)) return true;
+    return Object.values(val).some((child) => valueHasAnySafeguards(child, depth + 1, allTexts));
+  }
+  return false;
+}
+
+function classifySafeguardsEvidence(text?: string, depth = 0): SafeguardsEvidence {
+  const raw = text ?? "";
+  const lower = raw.toLowerCase();
+  const hasJsonDelimiters = raw.includes("{") || raw.includes("[");
+  const rawMarker = hasRefusalMarker(lower);
+  if (!rawMarker && !hasJsonDelimiters) return "none";
+  if (depth > 3) return rawMarker ? "confirmed" : "none";
+  const embedded = hasJsonDelimiters ? extractEmbeddedJson(raw) : null;
+  if (!embedded) return rawMarker ? "confirmed" : "none";
+  if (hasRefusalMarker(embedded.outside.toLowerCase())) return "confirmed";
+  const directTexts: string[] = [];
+  const confirmed = embedded.values.some((value) =>
+    Array.isArray(value)
+      ? value.some((item) => isPlainObject(item) && objectHasDirectSafeguards(item, depth, directTexts))
+      : objectHasDirectSafeguards(value, depth, directTexts),
+  );
+  if (confirmed || (directTexts.length > 0 && hasRefusalMarker(directTexts.join("\n")))) {
+    return "confirmed";
+  }
+  if (rawMarker) return "ambiguous";
+  const allTexts: string[] = [];
+  const anyDecoded = embedded.values.some((value) => valueHasAnySafeguards(value, depth, allTexts));
+  if (anyDecoded || (allTexts.length > 0 && hasRefusalMarker(allTexts.join("\n")))) {
+    return "ambiguous";
+  }
+  return "none";
+}
+
+/** A turn the model's safeguards declined, whichever service says so: the hub's safetyrefusal.Text, held to the same
+ *  samples (its testdata/texts.json). Quoted refusal markers that appear only in JSON diagnostic/echo fields (such as
+ *  `trace`, `input`, or `request`) are treated as ambiguous rather than a confirmed safeguards refusal (#51937). */
+export function safeguardsError(text?: string): boolean {
+  return classifySafeguardsEvidence(text) === "confirmed";
+}
+
+function fixCode(
+  s: string,
+  status?: number,
+  restricted?: boolean,
+  safeguards: SafeguardsEvidence = classifySafeguardsEvidence(s),
+): string | undefined {
+  if (unrecoverableError(s)) return undefined;
   if (restricted ?? accountRestrictedError(s)) return ACCOUNT_RESTRICTED_CODE;
-  if (safeguardsError(s)) return "safeguards";
+  if (agyQuotaLimit(s)) return undefined;
+  if (safeguards === "confirmed") return "safeguards";
+  if (safeguards === "ambiguous") return undefined;
   if ((status === 400 || s.includes("not representable")) && TOOL_SEARCH.some((m) => s.includes(m))) return "tool_search_unsupported";
   if (inlineMediaBudgetError(s)) return MEDIA_BUDGET_CODE;
   if (imageLimitError(s)) return IMAGE_LIMIT_CODE;
@@ -529,13 +756,16 @@ function parseAPIErrorWith(text: string | undefined, precomputedRestricted: bool
   else return null;
   const status = extractStatus(body);
   const lower = body.toLowerCase();
-  const [reason, transient] = explain(lower, status, restricted);
+  const safeguards = classifySafeguardsEvidence(body);
+  const unconfirmed = safeguards === "ambiguous" && !unrecoverableError(lower) && !restricted && !agyQuotaLimit(lower);
+  const [reason, transient] = explain(lower, status, restricted, safeguards);
   return {
     status,
     reason,
     transient,
+    ...(unconfirmed ? { unconfirmed: true } : {}),
     ...responseIds(body),
-    code: fixCode(lower, status, restricted),
+    code: fixCode(lower, status, restricted, safeguards),
     raw: t,
   };
 }
@@ -556,15 +786,21 @@ export function parseRetryAPIError(text?: string): APIErrorInfo | null {
   const normalized = raw.startsWith("API Error:") ? raw : raw === "API Error" ? "API Error:" : `API Error: ${raw}`;
   const info = parseAPIErrorWith(normalized, restricted);
   if (!info) return null;
-  const dropped = info.status === undefined && info.code === undefined && DROPPED_RE.test(raw) && !/time(?:d )?out/i.test(raw);
+  const dropped = info.status === undefined && info.code === undefined && !info.unconfirmed && DROPPED_RE.test(raw) && !/time(?:d )?out/i.test(raw);
   return dropped ? { ...info, reason: t("lib-api-errors.connection_dropped"), transient: true, raw } : { ...info, raw };
 }
 
-function explain(s: string, status?: number, restricted?: boolean): [string, boolean | undefined] {
+function explain(
+  s: string,
+  status?: number,
+  restricted?: boolean,
+  safeguards: SafeguardsEvidence = classifySafeguardsEvidence(s),
+): [string, boolean | undefined] {
   if (unrecoverableError(s)) return [t("lib-api-errors.conversation_invalid"), false];
   if (restricted ?? accountRestrictedError(s)) return [t("lib-api-errors.account_restricted"), false];
   if (agyQuotaLimit(s)) return [t("lib-usage-limit.short"), false];
-  if (fixCode(s, status, restricted) === "safeguards") return [t("lib-api-errors.safeguards"), false];
+  if (safeguards === "confirmed") return [t("lib-api-errors.safeguards"), false];
+  if (safeguards === "ambiguous") return [t("lib-api-errors.unconfirmed_failure"), false];
   if (inlineMediaBudgetError(s)) return [t("lib-api-errors.media_budget_exceeded"), false];
   if (imageLimitError(s)) return [t("lib-api-errors.images_too_large"), false];
   if (contextTooLongError(s)) return [t("lib-api-errors.context_too_long"), false];

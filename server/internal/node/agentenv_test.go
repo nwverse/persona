@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -247,7 +248,7 @@ func TestAgentStartInRealShellsHasTheNodesDirectoryOnly(t *testing.T) {
 			for _, l := range launchers {
 				for _, resume := range []bool{false, true} {
 					spec := claudeLaunch{Launcher: l}
-					line := n.agentCommand(withHerdrAgent(typedHerdrAgent(&herdrHost{}, "claude", bin),
+					line := n.agentCommand(classic.WithHerdrAgent(classic.TypedHerdrAgent(&herdrHost{}, "claude", bin),
 						n.claudeCommandLine(spec, "--session-id "+startID, shellQuote)), shellQuote, bin)
 					if resume {
 						argv, ok := n.claudeResumeArgv(spec, startID)

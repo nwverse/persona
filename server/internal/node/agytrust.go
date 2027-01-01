@@ -5,6 +5,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 )
 
 // agy's folder-trust dialog, start notice, welcome screen, and overlay clearing live in
@@ -21,7 +23,7 @@ var (
 )
 
 func agyEligibilityRefusal(ctx context.Context) error {
-	return refusal(notDelivered, i18n.T(i18n.From(ctx), "rpc-errors.agy_eligibility"), map[string]any{
+	return sessionexec.Refusal(termflow.NotDelivered, i18n.T(i18n.From(ctx), "rpc-errors.agy_eligibility"), map[string]any{
 		"reason": "agy_eligibility", "retryable": false,
 	})
 }
@@ -36,9 +38,9 @@ func (n *Node) agyTrustPorts(exited *paneStartExit) panebind.TrustPorts {
 		ReadPane: func(ctx context.Context, pane string) (string, error) {
 			return n.readPane(ctx, pane, "visible", 40)
 		},
-		SendKeys: n.sendKeys,
+		SendKeys: n.paneIO().SendKeys,
 		PaneStatus: func(ctx context.Context, pane string) (string, string, bool) {
-			a, err := n.paneAgent(ctx, pane)
+			a, err := n.paneIO().PaneAgent(ctx, pane)
 			if err != nil || a == nil {
 				return "", "", false
 			}

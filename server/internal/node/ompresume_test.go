@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -180,8 +181,8 @@ func TestOmpAnExtensionsResumeReadsTheSessionFile(t *testing.T) {
 		return request(t, n, "session.start", map[string]any{"cwd": cwd, "launcher": "omp", "agent_type": "omp",
 			"resume_session_id": id, "resume_outside_health": true})
 	}
-	if _, err := start(inSpace); rpcCode(err) != proto.CodeResumeUnknown {
-		t.Fatalf("the extension's resume of an omp session in the health space: %v (code %q)", err, rpcCode(err))
+	if _, err := start(inSpace); runtimeextras.RPCCode(err) != proto.CodeResumeUnknown {
+		t.Fatalf("the extension's resume of an omp session in the health space: %v (code %q)", err, runtimeextras.RPCCode(err))
 	}
 	if tabs := f.trace("tab.create"); len(tabs) != 0 {
 		t.Fatalf("a refused resume opened a tab: %v", tabs)

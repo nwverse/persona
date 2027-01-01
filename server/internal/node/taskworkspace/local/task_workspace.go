@@ -672,7 +672,7 @@ func (e *Executor) inspectOccupancy(ctx context.Context, reconcile bool) *taskwo
 			if reconcile && !row.Starting && row.SessionID != "" &&
 				(row.Status == proto.StatusInterrupted || row.Status == proto.StatusOffline ||
 					row.Status == proto.StatusIdle || row.Status == proto.StatusDone) &&
-				e.n.host.LaunchStopped(ctx, root, row.SessionID, false, false) {
+				e.n.LaunchStopped(ctx, root, row.SessionID, false, false) {
 				continue
 			}
 			return taskworkspace.FailureReason("worktree_in_use", "inspect", j.OperationID, "", root,

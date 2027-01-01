@@ -85,6 +85,7 @@ func nodeRunner(script string) func(context.Context, conversationInput) ([]label
 			node = "node"
 		}
 		cmd := exec.CommandContext(ctx, node, script)
+		cmd.WaitDelay = 50 * time.Millisecond
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
 		if os.Getenv("PERSONA_EXTENSION_SANDBOXED") == "1" {
 			cmd.Env = append(cmd.Env, "HTTP_PROXY="+os.Getenv("HTTP_PROXY"), "HTTPS_PROXY="+os.Getenv("HTTPS_PROXY"), "NODE_USE_ENV_PROXY=1")
@@ -246,10 +247,10 @@ func (c *conversations) lookup(ctx context.Context, p entriesEnvelope) <-chan []
 	}
 	ch := make(chan []labeledEntry, 1)
 	go func() {
+		defer close(ch)
 		if entries, err := c.run(ctx, in); err == nil {
 			ch <- entries
 		}
-		close(ch)
 	}()
 	return ch
 }

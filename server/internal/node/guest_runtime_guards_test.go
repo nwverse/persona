@@ -32,6 +32,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -994,7 +995,7 @@ func TestGuestRuntimeGuardsRound6Regressions(t *testing.T) {
 	}
 
 	// P1-3: sendLocked and continueInRuntime refuse guest/meeting-room sessions.
-	if err := n.sendLocked(context.Background(), mergeID, "hi", nil, sendOpts{}); !errors.Is(err, assistantguest.ErrRoomRecord) {
+	if err := n.sender().SendLocked(context.Background(), mergeID, "hi", nil, inputwire.SendOptions{}); !errors.Is(err, assistantguest.ErrRoomRecord) {
 		t.Fatalf("sendLocked(guest room) = %v, want errRoomRecord", err)
 	}
 	if err := n.continueInRuntime(context.Background(), mergeID, "hi", nil, "m1"); !errors.Is(err, assistantguest.ErrRoomRecord) {
@@ -1002,7 +1003,7 @@ func TestGuestRuntimeGuardsRound6Regressions(t *testing.T) {
 	}
 	extGuestID := "66666666-7777-4888-8999-000000000002"
 	recordtest.Put(n.state, extGuestID, recordtest.Row{Launcher: "claude", Cwd: guestDir, Guest: []string{"kb_search"}})
-	if err := n.sendLocked(context.Background(), extGuestID, "hi", nil, sendOpts{}); !errors.Is(err, assistantguest.ErrAgent) {
+	if err := n.sender().SendLocked(context.Background(), extGuestID, "hi", nil, inputwire.SendOptions{}); !errors.Is(err, assistantguest.ErrAgent) {
 		t.Fatalf("sendLocked(ext guest) = %v, want errGuestAgent", err)
 	}
 
@@ -1040,7 +1041,7 @@ func TestGuestRuntimeGuardsRound6Regressions(t *testing.T) {
 	}
 
 	// P2-3: agyHeldCall refuses session.send for a guest session.
-	if _, err := n.agyHeldCall(context.Background(), "session.send", extGuestID, "pane-1", host.Agent{}, nil, paneMessage{}); !errors.Is(err, assistantguest.ErrAgent) {
+	if _, err := n.agyHeldCall(context.Background(), "session.send", extGuestID, "pane-1", host.Agent{}, nil, inputwire.Message{}); !errors.Is(err, assistantguest.ErrAgent) {
 		t.Fatalf("agyHeldCall(session.send, guest) = %v, want errGuestAgent", err)
 	}
 
@@ -1135,7 +1136,7 @@ func TestGuestRuntimeGuardsRound7Regressions(t *testing.T) {
 	n.state.BeginLoad()
 	shortCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
-	if err := n.sendLocked(shortCtx, loadingGuestID, "hi", nil, sendOpts{}); !errors.Is(err, context.DeadlineExceeded) {
+	if err := n.sender().SendLocked(shortCtx, loadingGuestID, "hi", nil, inputwire.SendOptions{}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("sendLocked during state.isLoading() = %v, want DeadlineExceeded", err)
 	}
 	if _, _, err := n.forkWith(shortCtx, loadingGuestID, "", forkOptions{}); !errors.Is(err, context.DeadlineExceeded) {

@@ -2,6 +2,7 @@ package codexdaemon
 
 import (
 	"slices"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -51,6 +52,8 @@ func (n *Registry) finishCodexHomeRemoval(homes []string, closed []*Remote, noti
 			n.native.Delete(homes...)
 		}
 		r.Index().Forget(homes)
+		r.noteExternalHomes(homes)
+		r.pruneGonePrunedHomes(time.Now())
 	}
 	if !notify {
 		return

@@ -13,9 +13,11 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/setupservice"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/netaddr"
 	"github.com/nwverse/persona/server/internal/pgdocker"
 	"github.com/nwverse/persona/server/internal/update"
@@ -180,7 +182,7 @@ func newSetupEnv(out io.Writer, o setupOptions) (*setupEnv, error) {
 		getenv:      identity.Getenv,
 		sleep:       time.Sleep,
 		inspectPID:  update.InspectLinuxProcessExe,
-		isContainer: inContainer,
+		isContainer: httpauth.InContainer,
 		builtinCode: func(ctx context.Context, cfg *Config) (string, error) {
 			code, _, err := builtinCode(ctx, cfg)
 			return code, err
@@ -230,7 +232,7 @@ var setupStepNames = map[string]string{
 // programs, and carries detail and next as they read.
 func (e *setupEnv) report(step string, ok bool, detail, next string) {
 	if e.o.json {
-		b, _ := marshalNoEscape(map[string]any{"step": step, "ok": ok, "detail": detail, "next": next})
+		b, _ := managerconf.MarshalNoEscape(map[string]any{"step": step, "ok": ok, "detail": detail, "next": next})
 		_, _ = e.out.Write(append(b, '\n'))
 		return
 	}
@@ -358,7 +360,7 @@ func (e *setupEnv) database(ctx context.Context, cfg *setupConfig) error {
 		port = e.dbPort // a container on the host's network (db.sh): its port is the one it was made with
 	}
 	dbURL := pgdocker.URL(password, port)
-	if err := editHubJSON(e.root, func(o *jsonObject) error { return o.Set("database_url", dbURL) }); err != nil {
+	if err := httpauth.EditHubJSON(e.root, func(o *httpauth.JSONObject) error { return o.Set("database_url", dbURL) }); err != nil {
 		return e.fail("database", e.writeFailed(e.hubJSON(), err), i18n.T(e.l, "hub-setup.check_permissions"))
 	}
 	cfg.DatabaseURL = dbURL

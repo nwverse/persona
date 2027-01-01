@@ -27,6 +27,7 @@ import (
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -37,7 +38,7 @@ import (
 
 // assistantHasResumeTranscript also checks the selected Claude profile when discovery misses it.
 func (n *Node) assistantHasResumeTranscript(id, configDir string, checkClaudeProfile bool) bool {
-	if n.transcriptPath(id) != "" {
+	if n.TranscriptPath(id) != "" {
 		return true
 	}
 	if !checkClaudeProfile || !n.claudeResumeFallback(id, configDir, true) {
@@ -74,7 +75,7 @@ func assistantStartupRefusal(err error) error {
 	if errors.Is(err, errAssistantOriginUnknown) {
 		data = map[string]any{"reason": assistantwire.ReasonOriginUnavailable}
 	}
-	return host.Mark(refusal(assistantwire.CodeAssistantStartFailed, err.Error(), data), err)
+	return host.Mark(sessionexec.Refusal(assistantwire.CodeAssistantStartFailed, err.Error(), data), err)
 }
 
 // spawnAssistant starts the conversation's process for its launcher's agent: claude -p (startClaude) or codex
@@ -250,7 +251,7 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 		return nil, nodekit.ErrVisitorWarm
 	}
 	if router && (spare || round.anchor != "") {
-		return nil, refusal(assistantwire.CodeRouterRuntimeUnsupported, "router session cannot use a warm spare or supervision round", nil)
+		return nil, sessionexec.Refusal(assistantwire.CodeRouterRuntimeUnsupported, "router session cannot use a warm spare or supervision round", nil)
 	}
 	if visitor && proto.IsExternalLauncher(launcher) {
 		n.logf("%s", nodekit.VisitorUnisolatedLog(id, launcher))
@@ -500,7 +501,7 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 	if err != nil {
 		return nil, fmt.Errorf("prepare assistant MCP config: %w", err)
 	}
-	itself := resume && n.profiles().ClaudeItself(id, launcher, n.transcriptPath(id))
+	itself := resume && n.profiles().ClaudeItself(id, launcher, n.TranscriptPath(id))
 	if itself {
 		n.logger.Printf("assistant %s: started on the Agent SDK: resumes with claude itself in its recorded profile, not the claude launcher", short(id))
 	}

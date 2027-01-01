@@ -13,8 +13,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/keptentry"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -102,7 +104,7 @@ func (h *Hub) keptEntryFull(ctx context.Context, o, mid string) (json.RawMessage
 	if err != nil {
 		return nil, err
 	}
-	if len(out.Entry) == 0 || machineEntryID(out.Entry) != mid {
+	if len(out.Entry) == 0 || httpauth.MachineEntryID(out.Entry) != mid {
 		return nil, fmt.Errorf("%s gave no entry for %q", o, mid)
 	}
 	return out.Entry, nil
@@ -123,7 +125,7 @@ func (h *Hub) editKeptMachineIf(ctx context.Context, mid string, check func(json
 				return nil, err
 			}
 		}
-		obj, err := parseJSONObject(entry)
+		obj, err := managerconf.ParseObject(entry)
 		if err != nil {
 			return nil, err
 		}
@@ -159,19 +161,19 @@ func hubJSONEntry(dir, mid string) (raw json.RawMessage, listed bool, err error)
 		}
 		return nil, false, err
 	}
-	o, err := parseJSONObject(b)
+	o, err := managerconf.ParseObject(b)
 	if err != nil {
 		return nil, false, err
 	}
 	if _, listed = o.Get("machines"); !listed {
 		return nil, false, nil
 	}
-	list, err := machineEntries(o)
+	list, err := httpauth.MachineEntries(o)
 	if err != nil {
 		return nil, true, err
 	}
 	for _, raw := range list {
-		if machineEntryID(raw) == mid {
+		if httpauth.MachineEntryID(raw) == mid {
 			return raw, true, nil
 		}
 	}
@@ -208,7 +210,9 @@ func (h *Hub) HubJSONEntry(mid string) (json.RawMessage, bool, error) {
 	return hubJSONEntry(h.cfg.dir, mid)
 }
 
-func (h *Hub) MarshalEntry(mc MachineConfig) (json.RawMessage, error) { return marshalNoEscape(mc) }
+func (h *Hub) MarshalEntry(mc MachineConfig) (json.RawMessage, error) {
+	return managerconf.MarshalNoEscape(mc)
+}
 func (h *Hub) KeeperGet(ctx context.Context, owner, mid string) (json.RawMessage, error) {
 	got, err := keeperCall(ctx, h, owner, devicewire.MachinesGetMethod, devicewire.MachineRef{MachineID: mid})
 	return got.Entry, err
@@ -236,14 +240,14 @@ func (h *Hub) DefaultMachineError() error                    { return errDefault
 
 func (h *Hub) MoveEntriesOutOfHubJSON(ids []string) ([]json.RawMessage, error) {
 	var moved []json.RawMessage
-	err := editHubJSON(h.cfg.dir, func(obj *jsonObject) error {
-		list, err := machineEntries(obj)
+	err := httpauth.EditHubJSON(h.cfg.dir, func(obj *httpauth.JSONObject) error {
+		list, err := httpauth.MachineEntries(obj)
 		if err != nil {
 			return err
 		}
 		kept := make([]json.RawMessage, 0, len(list))
 		for _, raw := range list {
-			if containsID(ids, machineEntryID(raw)) {
+			if containsID(ids, httpauth.MachineEntryID(raw)) {
 				moved = append(moved, raw)
 				continue
 			}
@@ -261,13 +265,13 @@ func (h *Hub) MoveEntriesOutOfHubJSON(ids []string) ([]json.RawMessage, error) {
 }
 
 func (h *Hub) AppendEntryToHubJSON(entry json.RawMessage) error {
-	return editHubJSON(h.cfg.dir, func(o *jsonObject) error {
-		list, err := machineEntries(o)
+	return httpauth.EditHubJSON(h.cfg.dir, func(o *httpauth.JSONObject) error {
+		list, err := httpauth.MachineEntries(o)
 		if err != nil {
 			return err
 		}
 		for _, raw := range list {
-			if machineEntryID(raw) == machineEntryID(entry) {
+			if httpauth.MachineEntryID(raw) == httpauth.MachineEntryID(entry) {
 				return nil
 			}
 		}
@@ -284,4 +288,4 @@ func containsID(ids []string, id string) bool {
 	return false
 }
 
-func (h *Hub) EntryID(raw json.RawMessage) string { return machineEntryID(raw) }
+func (h *Hub) EntryID(raw json.RawMessage) string { return httpauth.MachineEntryID(raw) }

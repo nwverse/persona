@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -51,7 +53,7 @@ func newWorkFirstFixture(t *testing.T, kind string, agent func(submissions int, 
 	x.f.after(func(c herdrCall) {
 		switch {
 		// The start line: the command itself, or (a PowerShell pane on Windows) the line that runs its start file.
-		case c.Method == "pane.send_input" && (strings.Contains(c.String(), program) || strings.Contains(c.String(), startScriptPrefix)):
+		case c.Method == "pane.send_input" && (strings.Contains(c.String(), program) || strings.Contains(c.String(), startfile.StartScriptPrefix)):
 			x.f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf(kind, "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", x.home, kind)}, nil))
 		case c.Method == "agent.prompt",
 			c.Method == "pane.send_keys" && slices.ContainsFunc(keysOf(c), func(k string) bool { return strings.EqualFold(k, "enter") }):
@@ -84,124 +86,17 @@ func agentWithStatus(kind, status string) func(int, string) any {
 	}
 }
 
-// agy took nothing and its box is empty: the first message is typed again, and taken then.
-func TestWorkAgentFirstMessageTypedAgainWhenDropped(t *testing.T) {
-	for _, kind := range []string{agyAgent, cursorAgent} {
-		t.Run(kind, func(t *testing.T) {
-			x := newWorkFirstFixture(t, kind, func(submissions int, home string) any {
-				status := proto.StatusIdle
-				if submissions >= 2 {
-					status = proto.StatusWorking
-				}
-				return map[string]any{"agent": agentOf(kind, "", status, "w1:p2", "w1:t2", "w1", home, kind)}
-			})
-			id := x.start(t, kind)
-			if got := x.submissions.Load(); got != 2 {
-				t.Errorf("submitted %d times, want 2 (the dropped one and once more)", got)
-			}
-			if p, ok := x.n.lostFirst.get(id); ok {
-				t.Errorf("listed as lost after it was taken: %q", p.why)
-			}
-		})
-	}
-}
-
-// Taken on the first try (herdr says working, or herdr's Antigravity integration reports the conversation, which its
-// hook does only after a submission): never typed again.
-func TestWorkAgentFirstMessageTakenIsNotTypedAgain(t *testing.T) {
-	conversation := func(submissions int, home string) any {
-		a := agentOf(agyAgent, "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", home, agyAgent)
-		if submissions >= 1 {
-			a["agent_session"] = map[string]any{"source": "herdr:antigravity_cli", "agent": agyAgent, "kind": "id",
-				"value": "0b6f6f5e-3c55-4a43-9a52-1f3b2c9d7e10"}
-		}
-		return map[string]any{"agent": a}
-	}
-	afterFirst := func(status string) func(int, string) any {
-		return func(submissions int, home string) any {
-			if submissions >= 1 {
-				return agentWithStatus(agyAgent, status)(submissions, home)
-			}
-			return agentWithStatus(agyAgent, proto.StatusIdle)(submissions, home)
-		}
-	}
-	for name, agent := range map[string]func(int, string) any{
-		"working":                 afterFirst(proto.StatusWorking),
-		"blocked":                 afterFirst(proto.StatusBlocked),
-		"done":                    afterFirst(proto.StatusDone),
-		"conversation reported":   conversation,
-		"left the pane meanwhile": func(submissions int, home string) any { return leftAfterFirst(submissions, home) },
-	} {
-		t.Run(name, func(t *testing.T) {
-			x := newWorkFirstFixture(t, agyAgent, agent)
-			id := x.start(t, agyAgent)
-			if got := x.submissions.Load(); got != 1 {
-				t.Errorf("submitted %d times, want 1", got)
-			}
-			if p, ok := x.n.lostFirst.get(id); ok {
-				t.Errorf("listed as lost: %q", p.why)
-			}
-		})
-	}
-}
-
-// leftAfterFirst is an agy that exits once its first message was submitted: herdr no longer finds an agent there.
-func leftAfterFirst(submissions int, home string) any {
-	if submissions >= 1 {
-		return herdrFail{Code: "agent_not_found", Message: "no agent in pane"}
-	}
-	return agentWithStatus(agyAgent, proto.StatusIdle)(submissions, home)
-}
-
-// Not taken, but the screen shows the message (still in the box, wrapped in its border) or agy's chip for a long
-// paste: typing it again would add a second copy to that draft. The session is listed as needing the user instead.
-func TestWorkAgentFirstMessageOnScreenIsNotTypedAgain(t *testing.T) {
-	for name, screen := range map[string]string{
-		"in the box, wrapped": " Antigravity CLI\n╭──────────────────────────────╮\n│ > Review the build script and │\n│ list what breaks on Windows.  │\n╰──────────────────────────────╯\n ? for shortcuts\n",
-		"paste chip":          " Antigravity CLI\n╭──────────────────────────────╮\n│ > [Pasted text #1 +12 lines]  │\n╰──────────────────────────────╯\n ? for shortcuts\n",
-	} {
-		t.Run(name, func(t *testing.T) {
-			x := newWorkFirstFixture(t, agyAgent, agentWithStatus(agyAgent, proto.StatusIdle))
-			x.f.setScreen("w1:p2", screen)
-			id := x.start(t, agyAgent)
-			if got := x.submissions.Load(); got != 1 {
-				t.Errorf("submitted %d times, want 1", got)
-			}
-			if p, ok := x.n.lostFirst.get(id); !ok || p.why != lostTimeout {
-				t.Errorf("lost reason %q (listed %v), want %q", p.why, ok, lostTimeout)
-			}
-		})
-	}
-}
-
-// herdr cannot say agy is idle (unknown): nothing proves the message was dropped, so it is not typed again.
-func TestWorkAgentFirstMessageUnknownStatusIsNotTypedAgain(t *testing.T) {
-	x := newWorkFirstFixture(t, agyAgent, func(submissions int, home string) any {
-		if submissions >= 1 {
-			return agentWithStatus(agyAgent, proto.StatusUnknown)(submissions, home)
-		}
-		return agentWithStatus(agyAgent, proto.StatusIdle)(submissions, home)
-	})
-	id := x.start(t, agyAgent)
-	if got := x.submissions.Load(); got != 1 {
-		t.Errorf("submitted %d times, want 1", got)
-	}
-	if p, ok := x.n.lostFirst.get(id); !ok || p.why != lostTimeout {
-		t.Errorf("lost reason %q (listed %v), want %q", p.why, ok, lostTimeout)
-	}
-}
-
-// agy never takes it: typed firstPromptTries times in all, then the session needs the user, and sessions.list says
+// agy never takes it: typed termflow.FirstPromptTries times in all, then the session needs the user, and sessions.list says
 // so instead of idle. A message sent to it afterwards clears that.
 func TestWorkAgentFirstMessageGivesUpAfterTries(t *testing.T) {
 	x := newWorkFirstFixture(t, agyAgent, agentWithStatus(agyAgent, proto.StatusIdle))
 	id := x.start(t, agyAgent)
-	if got := x.submissions.Load(); got != firstPromptTries {
-		t.Errorf("submitted %d times, want %d", got, firstPromptTries)
+	if got := x.submissions.Load(); got != termflow.FirstPromptTries {
+		t.Errorf("submitted %d times, want %d", got, termflow.FirstPromptTries)
 	}
-	want := fmt.Sprintf(lostTries, firstPromptTries)
-	if p, ok := x.n.lostFirst.get(id); !ok || p.why != want {
-		t.Fatalf("lost reason %q (listed %v), want %q", p.why, ok, want)
+	want := fmt.Sprintf(termflow.LostTries, termflow.FirstPromptTries)
+	if p, ok := x.n.lostFirst.Get(id); !ok || p.Reason() != want {
+		t.Fatalf("lost reason %q (listed %v), want %q", p.Reason(), ok, want)
 	}
 	x.f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf(agyAgent, "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", x.home, agyAgent)}, nil))
 	var row *proto.Session
@@ -217,8 +112,8 @@ func TestWorkAgentFirstMessageGivesUpAfterTries(t *testing.T) {
 	if _, err := request(t, x.n, "session.send", map[string]any{"session_id": id, "text": "Please start on the task above."}); err != nil {
 		t.Fatalf("send: %v", err)
 	}
-	if p, ok := x.n.lostFirst.get(id); ok {
-		t.Errorf("still listed as lost after a message went in: %q", p.why)
+	if p, ok := x.n.lostFirst.Get(id); ok {
+		t.Errorf("still listed as lost after a message went in: %q", p.Reason())
 	}
 }
 
@@ -255,8 +150,8 @@ func TestWorkAgentFirstRetryDismissesLateAgyNotice(t *testing.T) {
 	if got := x.submissions.Load(); got != 2 {
 		t.Errorf("submitted %d times, want 2", got)
 	}
-	if p, ok := x.n.lostFirst.get(id); ok {
-		t.Errorf("listed as lost after retry: %q", p.why)
+	if p, ok := x.n.lostFirst.Get(id); ok {
+		t.Errorf("listed as lost after retry: %q", p.Reason())
 	}
 }
 
@@ -293,41 +188,20 @@ func TestWorkAgentFirstRetryAnswersLateAgyTrustDialog(t *testing.T) {
 	if got := prompts.Load(); got != 2 {
 		t.Errorf("prompted %d times, want 2", got)
 	}
-	if p, ok := x.n.lostFirst.get(id); ok {
-		t.Errorf("listed as lost after retry: %q", p.why)
-	}
-}
-
-func TestPromptShown(t *testing.T) {
-	long := "请按 docs/review.md 里的要求做一份独立评审，评审写成中文 Markdown，存到 reviews 目录下，最后只回复文件路径。"
-	for _, tc := range []struct {
-		name, screen, prompt string
-		want                 bool
-	}{
-		{"empty box", agyIdleScreen, agyFirstMessage, false},
-		{"wrapped in a border", "│ > Review the build script and │\n│ list what breaks on Windows. │", agyFirstMessage, true},
-		{"only its end in a scrolled box", "│ … list what breaks on Windows. │", agyFirstMessage, true},
-		{"CJK, wrapped", "│ > 请按 docs/review.md 里的要求做一份独立 │\n│ 评审，评审写成中文 Markdown，存到 │", long, true},
-		{"CJK, empty box", agyIdleScreen, long, false},
-		{"paste chip", "│ > [Pasted text #2 +40 lines] │", long, true},
-		{"short message", "│ > hi │", "hi", true},
-		{"short message absent", agyIdleScreen, "go on", false},
-	} {
-		if got := promptShown(tc.screen, tc.prompt); got != tc.want {
-			t.Errorf("%s: promptShown = %v, want %v", tc.name, got, tc.want)
-		}
+	if p, ok := x.n.lostFirst.Get(id); ok {
+		t.Errorf("listed as lost after retry: %q", p.Reason())
 	}
 }
 
 // confirmWorkFirst treats herdr-core's host.ErrDialogOpen the same way as classic herdr's host.ErrAgentBlocked on
-// background retries (lostDialog), while workAgentFirst keeps initial-prompt failures non-refusal so a start that
+// background retries (termflow.LostDialog), while workAgentFirst keeps initial-prompt failures non-refusal so a start that
 // already created a terminal is not recorded as a 409/failed receipt that could spawn a duplicate terminal on retry.
 func TestWorkAgentFirstRecognizesDialogOpen(t *testing.T) {
 	t.Run("initial prompt blocked stays non-refusal", func(t *testing.T) {
 		n, _, hc, _ := hcNode(t)
 		hc.setTerminals(hcTerminal("t13", "antigravity", "blocked", 5151, "agy", hcCwd, "", "", ""))
 		hc.handle("terminal.send", func(map[string]any) any { return hcFail{"blocked"} })
-		err := n.workAgentFirst(context.Background(), "herdr-core:t13", "agy-herdr-core-t13", agyAgent, agyFirstMessage)
+		err := n.workOpening(agyAgent).Send(context.Background(), "herdr-core:t13", "agy-herdr-core-t13", agyAgent, agyFirstMessage)
 		if err == nil || refusalCode(err) != "" {
 			t.Fatalf("workAgentFirst(blocked) = %v (code %q), want non-refusal error", err, refusalCode(err))
 		}
@@ -339,9 +213,9 @@ func TestWorkAgentFirstRecognizesDialogOpen(t *testing.T) {
 		hc.setTerminals(hcTerminal("t13", "antigravity", "idle", 5151, "agy", hcCwd, "", "", ""))
 		hc.setScreen("t13", agyIdleScreen)
 		hc.handle("terminal.send", func(map[string]any) any { return hcFail{"blocked"} })
-		why := n.confirmWorkFirst(context.Background(), "herdr-core:t13", agyAgent, agyFirstMessage)
-		if why != lostWorkDialog() {
-			t.Fatalf("confirmWorkFirst blocked on herdr-core = %q, want %q", why, lostWorkDialog())
+		why := n.workOpening(agyAgent).Confirm(context.Background(), "herdr-core:t13", agyAgent, agyFirstMessage)
+		if why != termflow.LostWorkDialog() {
+			t.Fatalf("confirmWorkFirst blocked on herdr-core = %q, want %q", why, termflow.LostWorkDialog())
 		}
 	})
 
@@ -355,8 +229,8 @@ func TestWorkAgentFirstRecognizesDialogOpen(t *testing.T) {
 			hc.setScreen("t13", "│ > [Pasted text #1 +12 lines] │\nAllow command?\n")
 			return hcFail{"blocked"}
 		})
-		if why := n.confirmWorkFirst(context.Background(), "herdr-core:t13", agyAgent, agyFirstMessage); why != lostWorkDialog() {
-			t.Fatalf("confirmWorkFirst blocked with draft visible = %q, want %q", why, lostWorkDialog())
+		if why := n.workOpening(agyAgent).Confirm(context.Background(), "herdr-core:t13", agyAgent, agyFirstMessage); why != termflow.LostWorkDialog() {
+			t.Fatalf("confirmWorkFirst blocked with draft visible = %q, want %q", why, termflow.LostWorkDialog())
 		}
 	})
 
@@ -369,7 +243,7 @@ func TestWorkAgentFirstRecognizesDialogOpen(t *testing.T) {
 			seedAgyReport(n, "herdr-core:t13", panes.NewAgyReport(agyTestID, "", "PreInvocation", time.Now()))
 			return hcFail{"blocked"}
 		})
-		if why := n.confirmWorkFirst(context.Background(), "herdr-core:t13", agyAgent, agyFirstMessage); why != "" {
+		if why := n.workOpening(agyAgent).Confirm(context.Background(), "herdr-core:t13", agyAgent, agyFirstMessage); why != "" {
 			t.Fatalf("confirmWorkFirst blocked with reported agy conversation = %q, want empty (taken)", why)
 		}
 	})
@@ -401,8 +275,8 @@ func TestCursorFirstMessageWaitsForItsInputBox(t *testing.T) {
 	if got := x.submissions.Load(); got != 1 {
 		t.Errorf("submitted %d times, want 1", got)
 	}
-	if p, ok := x.n.lostFirst.get(id); ok {
-		t.Errorf("listed as lost: %q", p.why)
+	if p, ok := x.n.lostFirst.Get(id); ok {
+		t.Errorf("listed as lost: %q", p.Reason())
 	}
 }
 

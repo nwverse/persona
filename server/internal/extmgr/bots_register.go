@@ -4,11 +4,11 @@ import (
 	"context"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/botport"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
@@ -310,9 +310,9 @@ func (h *Manager) finishFeishuRegistration(ctx context.Context, reg botRegistrat
 	body := i18n.T(l, "hub-bots_chat.paired_body")
 	card := botcard.NewCard(i18n.T(l, "hub-bots_chat.paired"), botcard.Green, i18n.T(l, "hub-bots_chat.paired")).Markdown(body)
 	key := "registered-" + reg.AppID // the greeting lands once however often a failed finish is tried again
-	msgID, chatID, err := api.SendUser(ctx, reg.OpenID, "interactive", card.JSON(), cutUTF8(key+":c", feishuMaxUUID))
+	msgID, chatID, err := api.SendUser(ctx, reg.OpenID, "interactive", card.JSON(), botguard.CutUTF8(key+":c", botguard.MaxUUID))
 	if botcard.CardRejected(err) {
-		msgID, chatID, err = api.SendUser(ctx, reg.OpenID, "text", botcard.TextContent(body), cutUTF8(key+":t", feishuMaxUUID))
+		msgID, chatID, err = api.SendUser(ctx, reg.OpenID, "text", botcard.TextContent(body), botguard.CutUTF8(key+":t", botguard.MaxUUID))
 	}
 	if err != nil {
 		return "", err

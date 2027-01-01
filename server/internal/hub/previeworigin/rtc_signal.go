@@ -300,6 +300,15 @@ func LiveNodeInfo(info NodeInfo, state taskcaps.ModuleState) NodeInfo {
 	return info
 }
 
+// LivePreviewWebRTC reports whether a node's preview WebRTC capability is live for the manager: the handshake
+// protocol is known, the node advertises preview_webrtc_v1, and the capability is not withdrawn by a live module
+// switch-off. Machine snapshots use it to project preview_webrtc without keeping a cached capability when the
+// optional screen-share module is off.
+func LivePreviewWebRTC(info NodeInfo, state taskcaps.ModuleState) bool {
+	live := LiveNodeInfo(info, state)
+	return live.Protocol > 0 && slices.Contains(live.Capabilities, nodeproto.PreviewWebRTCV1)
+}
+
 // NegotiateRTCTransport chooses the preview transport for one hub/node pair. An old hub has no signaling route and
 // keeps CDP even when the node announces PreviewWebRTCV1; a node without PreviewWebRTCV1 is never called and
 // degrades to the Phase 1 CDP stream without an error. Only a hub and a node that both support WebRTC negotiate it.
@@ -351,7 +360,7 @@ func previewRTCSignal(deps Deps) func(http.ResponseWriter, *http.Request, Machin
 			deps.CallErr(w, r, err)
 			return
 		}
-		if trimmed := strings.TrimSpace(string(out)); trimmed != "" && trimmed != "null" {
+		if trimmed := strings.TrimSpace(string(out)); trimmed != "" {
 			relayRTCSignalNodeResult(w, []byte(trimmed))
 			return
 		}
