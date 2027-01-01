@@ -119,9 +119,6 @@ func IsVerifiedOwnerEvidenceResolved(ev Evidence, hint SessionQuoteHint, quote s
 	if ev.Who != WhoSelf || !strings.EqualFold(strings.TrimSpace(ev.Role), evidenceRoleUser) {
 		return false
 	}
-	if IsNonOwnerOrUnverifiedSpeaker(ev.Speaker) {
-		return false
-	}
 	if ev.Reported || strings.EqualFold(strings.TrimSpace(ev.Era), EraHistory) {
 		return false
 	}
@@ -142,14 +139,13 @@ func IsVerifiedOwnerEvidenceResolved(ev Evidence, hint SessionQuoteHint, quote s
 		strings.HasPrefix(refLower, "seed") {
 		return false
 	}
-	sessionHint := OwnerSessionHint(ev, hint)
-	if sessionHint.SessionClass.IsUntrusted() {
+	if hint.SessionClass.IsUntrusted() {
 		return false
 	}
-	if ClassifyOwnerQuote(ev, sessionHint, ProfileStrict) != OwnerQuoteDirect {
+	if ClassifyOwnerQuote(ev, hint, ProfileStrict) != OwnerQuoteDirect {
 		return false
 	}
-	ch := ChannelOfWithHint(ev, UnitMeta{}, sessionHint)
+	ch := ChannelOfWithHint(ev, UnitMeta{}, hint)
 	return ch == ChannelCorrect || ch == ChannelTyped || ch == ChannelConfirm
 }
 
@@ -157,7 +153,6 @@ func IsVerifiedOwnerEvidenceResolved(ev Evidence, hint SessionQuoteHint, quote s
 // gate used by automatic supersession and other rule-changing decisions. Its source
 // conditions and channel restrictions stay identical to the pre-S2 predicate.
 func IsDirectUserCorrectionEvidenceResolved(ev Evidence, hint SessionQuoteHint, quote string, quoteResolved bool) bool {
-	hint = OwnerSessionHint(ev, hint)
 	if !IsVerifiedOwnerEvidenceResolved(ev, hint, quote, quoteResolved) {
 		return false
 	}

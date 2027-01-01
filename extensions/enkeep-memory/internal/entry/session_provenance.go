@@ -284,49 +284,43 @@ func isPersonaDispatchedHint(hint SessionQuoteHint) bool {
 	return hint.ByPersona || orig == "notice" || rel == "persona" || rel == "persona_strong"
 }
 
-// OwnerSessionHint applies the per-row session-class precedence used by author
-// classification: the evidence row's own class wins when present; an empty class
-// falls back to the whole-conversation hint. Persona dispatch, relay, revocation
-// and weak-path signals remain untouched and still fail closed.
-func OwnerSessionHint(ev Evidence, hint SessionQuoteHint) SessionQuoteHint {
-	if strings.TrimSpace(hint.StickyBy) == ReasonRevokedUnverifiedLegacy {
-		hint.SessionClass = ""
-		return hint
-	}
-	if strings.TrimSpace(string(ev.SessionClass)) != "" {
-		hint.SessionClass = ev.SessionClass
-	}
-	return hint
-}
-
 // ResolveEvidenceSessionProvenance is the single source of truth for managed, revoked, and unverified status.
 func ResolveEvidenceSessionProvenance(ev Evidence, hint SessionQuoteHint) EvidenceSessionProvenance {
 	// A per-message unresolved-speaker mark is decisive: session metadata may neither promote
 	// that row to owner nor turn it into a definite non-owner/automated row.
-	if strings.TrimSpace(ev.Speaker) == norm.UnverifiedSpeaker {
+	speaker := strings.TrimSpace(ev.Speaker)
+	if speaker == norm.UnverifiedSpeaker {
 		return EvidenceSessionProvenance{Unverified: true}
 	}
-	if isPersonaDispatchedHint(hint) ||
-		isManagedSessionClass(hint.SessionClass) || ev.Authority == AuthAutomatedDispatch ||
-		isManagedSessionClass(ev.SessionClass) {
+	if strings.TrimSpace(hint.StickyBy) == ReasonRevokedUnverifiedLegacy || IsNonOwnerOrUnverifiedSpeaker(speaker) {
+		return EvidenceSessionProvenance{Unverified: true}
+	}
+	evClass := ev.SessionClass
+	if !evClass.Valid() {
+		evClass = ""
+	}
+	// Explicit dispatch/relay marks cannot be overridden by a row's old class.
+	ownerRow := ev.Who == WhoSelf && strings.EqualFold(strings.TrimSpace(ev.Role), "user") &&
+		!ev.Reported && ev.Authority != AuthReportedByOther && ev.Authority != AuthAIInferred
+	ownClass := evClass == SessionDirectHuman || evClass == SessionCodingAgent
+	overrideDispatch := ownerRow && ownClass && (hint.SessionClass == SessionDispatchedTask || hint.SessionClass == SessionMetaDev)
+	if isPersonaDispatchedHint(hint) || ev.Authority == AuthAutomatedDispatch ||
+		isManagedSessionClass(evClass) || (isManagedSessionClass(hint.SessionClass) && !overrideDispatch) {
 		cls := hint.SessionClass
-		if !isManagedSessionClass(cls) && isManagedSessionClass(ev.SessionClass) {
-			cls = ev.SessionClass
+		if !isManagedSessionClass(cls) && isManagedSessionClass(evClass) {
+			cls = evClass
 		}
 		if cls == "" {
-			cls = ev.SessionClass
+			cls = evClass
 		}
 		if cls == "" {
 			cls = SessionDispatchedTask
 		}
 		return EvidenceSessionProvenance{Class: cls, Managed: true}
 	}
-	if hint.SessionClass == "" && strings.TrimSpace(hint.StickyBy) == ReasonRevokedUnverifiedLegacy {
-		return EvidenceSessionProvenance{Unverified: true}
-	}
 	// Only the evidence row's own class can fill the effective class. Session hints remain
 	// exclusion signals above, but must not promote an old row whose own class is empty.
-	cls := ev.SessionClass
+	cls := evClass
 	if strings.TrimSpace(ev.Source) == SrcAgent && cls == "" && strings.Contains(strings.ToLower(strings.TrimSpace(ev.Ref)), "enkeep.ses_") {
 		return EvidenceSessionProvenance{LegacyEnkeep: true}
 	}

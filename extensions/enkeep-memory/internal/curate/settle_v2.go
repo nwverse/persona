@@ -1346,8 +1346,7 @@ func qualifyingFastCorrectionRowWithQuote(base, staged *store.State, rows []entr
 			continue
 		}
 		hint := mergedSessionQuoteHint(base, staged, ref)
-		sessionHint := entry.OwnerSessionHint(*ev, hint)
-		if sessionHint.SessionClass.IsUntrusted() || entry.HasWeakTaskTodoPath(hint.Cwd) ||
+		if hint.SessionClass.IsUntrusted() || entry.HasWeakTaskTodoPath(hint.Cwd) ||
 			strings.EqualFold(strings.TrimSpace(hint.FirstMsgRelay), "persona_weak") ||
 			strings.EqualFold(strings.TrimSpace(hint.FirstMsgRelay), "weak") {
 			continue
@@ -1356,14 +1355,14 @@ func qualifyingFastCorrectionRowWithQuote(base, staged *store.State, rows []entr
 		if src == entry.SrcAgent || strings.HasPrefix(refLower, "agents/") {
 			prof = entry.ProfileStrict
 		}
-		if entry.ClassifyOwnerQuote(*ev, sessionHint, prof) != entry.OwnerQuoteDirect {
+		if entry.ClassifyOwnerQuote(*ev, hint, prof) != entry.OwnerQuoteDirect {
 			continue
 		}
 		quote, redacted := resolveFastCorrectionQuote(base, staged, *ev)
 		if redacted || quote == "" || isNonDirectCorrectionText("", quote) {
 			continue
 		}
-		ch := entry.ChannelOfWithHint(*ev, entry.UnitMeta{}, sessionHint)
+		ch := entry.ChannelOfWithHint(*ev, entry.UnitMeta{}, hint)
 		if ch == entry.ChannelCorrect {
 			if hasVerifiableCorrectionCue(quote, "") || (ev.Chg && MatchesFastFactCue(quote)) {
 				return ev, quote

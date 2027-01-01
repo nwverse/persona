@@ -90,6 +90,42 @@ func TestSupersedeLaterWinsBothOrders(t *testing.T) {
 	})
 }
 
+func TestSupersedeDispatchedOwnerDateUsesUnifiedResolution(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		session       entry.SessionClass
+		wantOwnerWins bool
+	}{
+		{name: "ordinary dispatched row counts", session: entry.SessionDispatchedTask, wantOwnerWins: true},
+		{name: "scheduled row never counts", session: entry.SessionScheduled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := lockedCurator(t)
+			a := aiAct(entry.World, "later AI repetition", "chats/ai", "2026-12-30", "assistant repeated old mode")
+			b := act(entry.World, "owner changed mode", "agents/host-a/ses-owner", "2026-12-24", "verify the source and change mode")
+			b.Evidence[0].Who = entry.WhoSelf
+			b.Evidence[0].Authority = entry.AuthDirectSelfCorrection
+			b.Evidence[0].SessionClass = entry.SessionDirectHuman
+			c.St.S.Entries["e-ai"] = a
+			c.St.S.Entries["e-owner"] = b
+			c.St.S.SeenSessions = map[string]*store.SeenSession{
+				"host-a/ses-owner": {SessionClass: tc.session},
+			}
+			if err := c.supersede("e-ai", "e-owner", "2026-12-24", "t"); err != nil {
+				t.Fatal(err)
+			}
+			a, b = c.St.S.Entries["e-ai"], c.St.S.Entries["e-owner"]
+			if tc.wantOwnerWins {
+				if !b.Live() || a.Live() {
+					t.Fatalf("owner date should keep B live: a=%+v b=%+v", a, b)
+				}
+			} else if a.Live() || !b.Live() {
+				t.Fatalf("scheduled row must not change all-evidence winner: a=%+v b=%+v", a, b)
+			}
+		})
+	}
+}
+
 func TestInvalidateRemainsPureExecution(t *testing.T) {
 	c := lockedCurator(t)
 	laterID := c.Observe(act(entry.World, "project-x later statement", "chats/c2", "2026-12-25", "quote-later"), "t")

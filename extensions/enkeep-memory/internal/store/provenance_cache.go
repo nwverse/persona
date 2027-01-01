@@ -8,9 +8,10 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 )
 
-const CurrentProvenanceCacheVersion = 1
+const CurrentProvenanceCacheVersion = 2
 
 // ProvenanceChange records before/after JSON snapshots of one modified entry or rule.
 type ProvenanceChange struct {
@@ -381,14 +382,43 @@ func isAutomatedSummaryRef(st *State, ref string) bool {
 	return p.Managed || p.Unverified
 }
 
+func isAutomatedSummaryLeaf(st *State, cold *ColdEntryBatchLookup, lf entry.MemberLeafEvent) bool {
+	e := st.Entries[lf.LeafID]
+	if e == nil {
+		e = cold.Lookup(lf.LeafID)
+	}
+	if e != nil {
+		found, automated := false, false
+		for _, ev := range st.EntryEvidence(e) {
+			if ev.Ref != lf.Ref || ev.Day != lf.Day || ev.QuoteRef != lf.QuoteRef {
+				continue
+			}
+			if lf.QuoteRef == "" && lf.QuoteHash != "" && entry.QuoteNormHash(norm.Q(st.QuoteOf(ev))) != lf.QuoteHash {
+				continue
+			}
+			found = true
+			p := entry.ResolveEvidenceSessionProvenance(ev, st.QuoteHint(ev.Ref))
+			automated = automated || p.Managed || p.Unverified
+		}
+		if found {
+			return automated
+		}
+	}
+	return isAutomatedSummaryRef(st, lf.Ref)
+}
+
 func scrubMemberSummaryAutomated(st *State, ms *entry.MemberSummary) bool {
 	if st == nil || ms == nil {
 		return false
 	}
 	changed := false
+	cold := st.NewColdEntryBatchLookup()
+	defer cold.Close()
 	if ms.Ledger != nil {
 		n := len(ms.Ledger.Leaves)
-		ms.Ledger.Leaves = slices.DeleteFunc(ms.Ledger.Leaves, func(lf entry.MemberLeafEvent) bool { return isAutomatedSummaryRef(st, lf.Ref) })
+		ms.Ledger.Leaves = slices.DeleteFunc(ms.Ledger.Leaves, func(lf entry.MemberLeafEvent) bool {
+			return isAutomatedSummaryLeaf(st, cold, lf)
+		})
 		changed = changed || len(ms.Ledger.Leaves) != n
 	}
 	if ms.Overview != nil {

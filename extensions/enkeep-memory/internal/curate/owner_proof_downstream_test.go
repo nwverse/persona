@@ -84,6 +84,32 @@ func TestUnverifiedAgentEvidenceDoesNotDriveFastAutoOverwrite(t *testing.T) {
 	}
 }
 
+func TestFastAndDailyShareSessionPrecedenceVetoes(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		class   entry.SessionClass
+		speaker string
+		want    bool
+	}{
+		{name: "ordinary dispatched", class: entry.SessionDispatchedTask, want: true},
+		{name: "scheduled", class: entry.SessionScheduled},
+		{name: "program speaker", class: entry.SessionDispatchedTask, speaker: "Persona"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := syntheticAgentOwnerEvidence(true)
+			ev.Speaker = tc.speaker
+			st := &store.State{SeenSessions: map[string]*store.SeenSession{
+				"synthetic-host/synthetic-session": {SessionClass: tc.class},
+			}}
+			fast, _ := qualifyingFastCorrectionRowWithQuote(st, &store.State{}, []entry.Evidence{ev})
+			daily := entry.IsVerifiedOwnerEvidenceResolved(ev, st.QuoteHint(ev.Ref), ev.Quote, true)
+			if (fast != nil) != tc.want || daily != tc.want {
+				t.Fatalf("fast=%v daily=%v, want both %v", fast != nil, daily, tc.want)
+			}
+		})
+	}
+}
+
 func TestUnverifiedAgentEvidenceDoesNotEnableConflictSupersession(t *testing.T) {
 	run := func(t *testing.T, verified bool) *ledger.LedgerRule {
 		t.Helper()
