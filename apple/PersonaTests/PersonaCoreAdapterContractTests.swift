@@ -3,6 +3,7 @@ import PersonaCore
 import Synchronization
 import Testing
 @testable import Persona
+import PersonaWire
 
 private actor AdapterItemResponses {
     enum Failure: Error { case timeout, wrongRequest, cancelled }

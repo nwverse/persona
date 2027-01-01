@@ -386,7 +386,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 			return s.mcpCall(asideSourceContext(ctx, session, parent, name, args), machine, parent, name, args, true)
 		}
 	}
-	if res, refused := s.inboxModelRefusal(ctx, machine, session, origin, name); refused {
+	if res, refused := s.inboxAccess().ModelRefusal(ctx, machine, session, origin, name); refused {
 		return res
 	}
 	ctx, visitor, refusal, refused := larkxdm.VisitorCall(ctx, name, args, assistant, s.visitor(ctx, machine, session)) // its own alone
@@ -748,7 +748,7 @@ func (s *Service) externalSources() *externalsources.Component {
 		IsGuest:                       s.isGuest,
 		IsPageRoutineConversation:     s.isPageRoutineConversation,
 		KnownSpace:                    s.knownSpace,
-		SourceRequiresChosenSender:    s.requiresChosenSender,
+		SourceRequiresChosenSender:    s.inboxAccess().RequiresChosenSender,
 		SavedLeaders:                  s.externalSourceLeaders,
 		MainOn:                        s.externalSourceMainOn,
 		OwnerTurnTexts: func(ctx context.Context, machine, session string) ([]string, bool) {
@@ -758,9 +758,9 @@ func (s *Service) externalSources() *externalsources.Component {
 		TodosChanged:     s.todosChanged,
 		ToolsNamed:       s.externalSourceToolsNamed,
 		TrackTitle:       s.externalSourceTrackTitle,
-		WaitPreparedCard: s.waitPreparedCard,
+		WaitPreparedCard: preparedFor(s).Wait,
 		WatchesChanged:   s.broadcastWatchesChanged,
-	}).WithSendFactNotifier(s.approvalDurable().NotifySentRow).
+	}).WithSendFactNotifier(s.Durable().NotifySentRow).
 		WithLeaderCaller(s.externalSourceLeaderCaller)
 }
 

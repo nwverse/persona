@@ -165,7 +165,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(s), r.Context(), r.PathValue("id"), in.Text, strings.TrimSpace(in.ClientMsgID), nil, expected); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(s), r.Context(), r.PathValue("id"), in.Text, strings.TrimSpace(in.ClientMsgID), nil, expected); err != nil {
 			switch {
 			case errors.Is(err, cardbook.ErrCannotAsk):
 				apierr.Write(w, http.StatusGone, err)
@@ -576,9 +576,9 @@ func (s *Service) channelClarifyAt(ctx context.Context, ch, id, text, clientMsgI
 	}
 	var err error
 	if expected == nil {
-		err = clarifyFlow.ClarifyAt(resolvePortFor(s), ctx, id, text, clientMsgID, origin, nil)
+		err = (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(s), ctx, id, text, clientMsgID, origin, nil)
 	} else {
-		err = clarifyFlow.ClarifyAt(resolvePortFor(s), ctx, id, text, clientMsgID, origin, expected)
+		err = (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(s), ctx, id, text, clientMsgID, origin, expected)
 	}
 	if err != nil {
 		if errors.Is(err, cardbook.ErrCannotAsk) {
@@ -591,7 +591,9 @@ func (s *Service) channelClarifyAt(ctx context.Context, ch, id, text, clientMsgI
 
 func (s *Service) reactionGate() toolscope.ReactionEligibility {
 	return toolscope.ReactionEligibility{
-		Visitor: s.visitor, Aside: s.asideAuthority, InboxModel: s.isInboxModelCall,
+		Visitor: s.visitor, Aside: s.asideAuthority, InboxModel: func(ctx context.Context, machine, session, originHint string) bool {
+			return s.inboxAccess().IsModelCall(ctx, machine, session, originHint)
+		},
 		Guest: s.guestOf, IsRoom: s.isRoom, Session: s.session, MeetingRoomCwd: sessionauth.IsMeetingRoomCwd,
 		VisibilityRole: s.toolVisibilityRole, FoldingScene: s.toolFoldingScene,
 	}

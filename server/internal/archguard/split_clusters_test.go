@@ -49,6 +49,13 @@ var movedClusters = []struct {
 	// runner_handover.go owns the concrete RecordStore singleton, assistant.go uses Owner, and
 	// resident_reload.go plus resident_transport{,_unix,_other}.go stay root.
 	{"node", "node/resident", nil, nil},
+	// Runtime connection identity, cross-connection session ownership, read-only start windows, worker attestation,
+	// and per-runtime presence/claims state (#33387). The root package talks to Directory and Conn solely through
+	// exported methods and value snapshots; the old unexported registry/conn types and runtimes_registry.go stay out.
+	{"node", "node/resident/runtimeowner", []string{"runtimes_registry"}, []string{
+		"Directory", "Conn", "runtimeConn", "runtimeRegistry",
+		"runtimeHello", "runtimeLauncher", "runtimeWorkspace", "runtimeTraits",
+	}},
 	// The unified Agent execution contracts (Wave 1 Track D1, #33403): the purpose-aware launcher resolver, the typed
 	// Registry and the orthogonal capability interfaces (ModelInvoker, Starter, Sender, Discoverer, HistoryReader,
 	// UsageReader, HookInstaller, Checkpointer, Restorer, …). node root consumes them through eleven files (modelrun.go
@@ -78,7 +85,7 @@ var movedClusters = []struct {
 	// The local-extension coarse domain (W8-1b #33387) absorbs the former node/mcpcatalog micro-package whole
 	// (CacheKey/Query/Snapshots and the prepare/evict/clear path) and the former node/memoryselect micro-package
 	// (guest-only exact memory-file selection), plus the node root's clearest-boundary skill/memory/MCP/plugin pure
-	// cores. mcp_tools_changes.go, local_routes.go and tool_visibility.go stay as root wiring. Probe is in
+	// cores. mcp_tools_changes.go and local_socket.go stay as root wiring. Probe is in
 	// autoScanNameSkip because the root still declares its own launcher Probe type in launcherprobe.go (an unrelated
 	// family probe); the catalog Probe moved to localext.
 	{"node", "node/localext", nil, nil},
@@ -118,6 +125,13 @@ var movedClusters = []struct {
 	// stems are not prefixes; the exact moved names and the claudepeer_ family are.
 	{"node", "node/agentexec/claude", []string{"claude_desktop_envs.go", "claudepeer_other.go",
 		"claudepeer_windows.go", "claudepeer_"}, nil},
+	// The gate owns policy epochs and approvals. The hook and Claude plugin
+	// packages own local requests and plugin interactions, respectively.
+	{"node", "node/larkgate/approval", []string{"larkgate.go", "larkgate_edit.go", "larkgate_env.go"}, []string{"larkCheck", "larkCheckOutcomeCore", "larkCheckOutcome", "assistantLarkEnv", "assistantLarkEnvWithLease", "assistantLarkEnvNamed", "assistantRuntimeEnv"}},
+	{"node", "node/larkgate", []string{"larkgate_refresh.go", "larkgate_host_methods.go"}, []string{"inboxLarkOutbound", "larkCLIOnlyCommand", "larkCLIReadonlyReply"}},
+	{"node", "node/hooks", []string{"scriptcli.go", "local_routes.go", "inbox_policy.go"}, []string{"scriptInteractionID", "notifyBodyMost", "cutRunes"}},
+	{"node", "node/agentexec/claude/ccplugin", []string{"globalhooks_shim.go", "ccplugin.go", "ccplugin_perm.go", "ccplugin_peer_other.go", "ccplugin_peer_unix.go", "ccplugin_peer_windows.go"},
+		[]string{"installGlobalHooks", "uninstallGlobalHooks", "globalHookEvents", "splitOwned", "stripGroup", "pluginAsks", "pluginAskPane", "pluginAskKeeper", "ccPluginPermDoneRequest", "ccPluginPermissionDone", "ccPluginPermission"}},
 	// Claude Code's ultracode switch (#33387): what was seen of it per process, the queued switch and the command that
 	// makes it. The root keeps ultracodeport.go, which answers what the package asks of the node.
 	{"node", "node/agentexec/claude/ultracode", []string{"ultracode.go", "ultracode_history.go"},
@@ -137,6 +151,12 @@ var movedClusters = []struct {
 	{"node", "node/agentexec/termhost", []string{"hostherdrcore_stream.go", "hostherdrcore_launch.go",
 		"hostherdr_launch.go", "hostherdr_layout.go", "hostherdr_sessions.go", "hostherdr_stream.go",
 		"hostherdr_watch.go", "orca_close_darwin.go", "orca_close_linux.go", "orca_close_other.go"}, nil},
+	// Common input, ordering and stopping for all terminal drivers.
+	{"node", "node/sessionexec/terminal", []string{"send.go", "sendsafe.go", "send_dialog_refusal.go", "typedstart.go", "firstprompt.go", "workagent_first.go", "worksent.go", "retire.go", "stopped.go"}, []string{"typedStart", "lostPrompts", "lostPrompt", "workFirst", "workSent", "workAgentPaneOwner", "workAgentSwitchOwner", "terminalTurn", "retireActivityGuard", "paneOwner", "a2aIdleKey", "a2aPriorityKey", "a2aPriorityOpts"}},
+	{"node", "node/sessionexec", nil, []string{"admissionKey", "sessionRouteKey", "deliveredNone", "deliveredUnknown", "refusal", "uncertain", "maybeDelivered", "deliveredOf"}},
+	{"node", "node/sessionexec/inputwire", nil, []string{"sendOpts", "paneMessage"}},
+	{"node", "node/agentexec/termhost", []string{"hosttmux.go", "hostherdrcore_program.go"}, []string{"tmuxHost", "herdrCoreHost", "herdrRoute", "herdrSession", "herdrSessions"}},
+	{"node", "node/runtimeextras", nil, []string{"runtimeDispatchCtx"}},
 	// Only the shared close paths moved. Stop, launch and session presentation have separate owners.
 	{"node", "node/agentexec/termhost/reclaim", []string{"finished_close.go", "close_after_exit.go", "close_occupant.go"}, nil},
 	{"node", "node/agentexec/termhost/reclaim", nil, []string{"finishedClock", "herdrTabMark", "finishedPane", "finishedTerminal", "finishedRestState", "keptPaneLook", "terminalOccupant", "orcaShell", "orcaTaskProcess"}},
@@ -158,8 +178,7 @@ var movedClusters = []struct {
 	// Admission is in autoScanNameSkip; every other immediate export is auto-checked.
 	{"node", "node/sessionexec", nil, nil},
 	// The Wave-4 Lark gateway extraction (#34265, #33387) moved thirteen root files into the sibling
-	// internal/larkgate, now internal/node/larkgate after W10-2c. The root keeps the larkgate.go entry plus the
-	// edit/env/host-method/refresh files, gateproxy.go (the *Node side of the gate proxy) and larkcli_runtime.go, so the broad
+	// internal/larkgate, now internal/node/larkgate after W10-2c. The approval and launch files are listed above. The broad
 	// larkgate_ stem is unsafe; each exact moved basename is a prefix and the 375 exported names are additionally
 	// auto-checked.
 	{"node", "node/larkgate", []string{"larkcli_flags_generated.go", "larkcligate.go", "lark_family.go",
@@ -187,8 +206,7 @@ var movedClusters = []struct {
 	// assistant_start.go, hooks.go and node.go keep the turn wiring.
 	{"node", "node/turnresume", []string{"assistant_answer_again"}, nil},
 	// The Lark permission-tier gateway and its pass/readonly/redact parts were retired from the root and re-homed in
-	// larkgateport (#16558, retirement #33414); larkgate.go, hooks.go, larkcli_runtime.go and the larkgate_host_methods/
-	// usage files stay root. The permission_tier_gateway family must not reappear.
+	// larkgateport (#16558, retirement #33414). The permission_tier_gateway family must not reappear.
 	{"node", "node/larkgateport", []string{"permission_tier_gateway"}, nil},
 
 	// --- Other recent symbol extractions from surviving node-root files (names-only locks) ---
@@ -247,6 +265,8 @@ var movedClusters = []struct {
 	// card's commands and the 1Password CLI gate, with all their state. The root keeps secrets_rpc.go, which hands over
 	// the requests, whether the node is resident and what it knows of a launcher.
 	{"node", "node/secgate/secrets", []string{"op_gate", "secretenv", "secretrun", "secret_fill"}, nil},
+	{"node", "node/secgate/paths", []string{"pathguard", "writeguard"}, nil},
+	{"node", "node/secgate/tools", []string{"clicall", "tool_visibility"}, nil},
 	// The ego browser program moved whole into the optional computer-use module (W8-2a #33387): browser.go and the
 	// browser_cookies/fill family now live in modules/computer-use/nodebrowser, behind the strongly typed
 	// node/computerport BrowserBridge. The root keeps browser_bridge.go (the bridge lookup plus the machine-wide
@@ -403,7 +423,7 @@ var movedClusters = []struct {
 	{"assistant", "assistant/agentnaming", []string{"agent_naming.go", "agent_naming_receipt", "agent_naming_request",
 		"agent_naming_tool", "desktop_start_naming"}, nil},
 	// The owner style component (#7891): the owner's own words as style samples for a reply draft and the outbound
-	// tone adaptation. inbox_visibility.go keeps the accessor and the inbox's visibility rules, and kernel/assembly
+	// tone adaptation. inbox_visibility.go keeps the accessor, and inbox/assist/access owns the item visibility rules; kernel/assembly
 	// supplies the Host and registers the tone route through kernel/seam; neither matches a prefix. The root's
 	// integration tests of both keep their files' names.
 	{"assistant", "assistant/ownerstyle", []string{"owner_style_samples", "outbound_tone"}, nil},
@@ -1200,8 +1220,8 @@ var movedClusters = []struct {
 	// library inboxsend. The root keeps lowercase forwarders (legacyReplyPolicyConfig,
 	// replyPolicyConfigOf, validReplyRoute, validReplyPolicyConfig, strictReplyPolicyCategory,
 	// strictReplyPolicyClassifierOutput, compileReplyPolicy and replyRoute's legacy branch) so
-	// call sites and root white-box/integration tests stay untouched; inbox_reply_policy.go
-	// remains and matches no file prefix. The root's historical ReplyRoute* constants stay as
+	// call sites and root white-box/integration tests stay untouched; the gates now live in
+	// inbox/assist/reply_policy.go and match no prefix here. The root's historical ReplyRoute* constants stay as
 	// the wire-value aliases and are not in the list.
 	{"assistant", "assistant/inboxsend", nil, []string{
 		"LegacyReplyRouteOwnerDraft", "LegacyReplyRouteBot", "LegacyReplyRouteOwnerOnly", "LegacyReplyRouteNoReply",

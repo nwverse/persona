@@ -5,6 +5,7 @@ package node
 import (
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -31,21 +33,18 @@ func TestOfflineCodexAssistantRejectsUnprovenOwnership(t *testing.T) {
 		}},
 		{name: "live agent", alter: func(_ *testing.T, n *Node, _ string) { seedLiveAgent(n, id, host.Agent{PaneID: "pane"}) }},
 		{name: "live rollout", alter: func(_ *testing.T, n *Node, path string) {
-			n.codices.liveRollouts = map[string]string{id: path}
+			fixtureHolder(n, id, codexHolderCLI)
 		}},
-		{name: "cold external owner", alter: func(_ *testing.T, n *Node, _ string) {
-			delete(n.codices.threads, id)
-			n.codices.remotes["external"] = &codexRemote{
-				spec: proto.CodexServer{Home: n.codexInventory().LegacyHome}, ready: true,
-				threads: map[string]remoteThread{id: {}},
-			}
+		{name: "cold external owner", alter: func(t *testing.T, n *Node, _ string) {
+			fixtureOwner(t, n, n.codexPool.Inventory().LegacyHome, "external", id, false)
 		}},
 		{name: "external resume", alter: func(_ *testing.T, n *Node, _ string) {
 			recordtest.Edit(n.state, id, func(st *recordtest.Row) bool { st.ExternalResume = true; return true })
 		}},
-		{name: "runtime owner", alter: func(_ *testing.T, n *Node, _ string) {
-			n.runtimes = newRuntimeRegistry()
-			n.runtimes.owner[id] = n.runtimes.add(nil)
+		{name: "runtime owner", alter: func(t *testing.T, n *Node, _ string) {
+			n.runtimes = newRuntimeDir()
+			h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "rt"})
+			n.runtimes.SetSessions(h, []proto.Session{{SessionID: id}})
 		}},
 		{name: "stored runtime owner", alter: func(_ *testing.T, n *Node, _ string) {
 			recordtest.Edit(n.state, id, func(st *recordtest.Row) bool { st.EngineRuntime = proto.EnginePaseo; return true })
@@ -71,7 +70,7 @@ func TestOfflineCodexAssistantRejectsUnprovenOwnership(t *testing.T) {
 		{name: "subagent", payload: map[string]any{"thread_source": "subagent"}},
 		{name: "guardian", payload: map[string]any{"source": map[string]any{"subagent": map[string]string{"other": "guardian"}}}},
 		{name: "identity conflict", alter: func(_ *testing.T, n *Node, _ string) {
-			n.configureCodex(proto.CodexConfig{BlockedIDs: []string{id}})
+			n.codexPool.Configure(proto.CodexConfig{BlockedIDs: []string{id}})
 		}},
 		{name: "Claude identity conflict", alter: func(t *testing.T, n *Node, _ string) {
 			writeFile(t, filepath.Join(n.home, ".claude", "projects", "project", id+".jsonl"), "{}\n")
@@ -96,7 +95,7 @@ func TestOfflineCodexAssistantRejectsUnprovenOwnership(t *testing.T) {
 			for _, pass := range []*listRound{nil, newListRound()} {
 				n := remoteAssistantTestNode(t)
 				path := writeOfflineAssistantHeader(t, n.home, id, identity.HealthDir(n.home), tc.payload)
-				n.registerCodex(n.codexHome(), id, path)
+				n.codexPool.Register(n.codexHome(), id, path)
 				recordtest.Put(n.state, id, recordtest.Row{Launcher: "codex", Tasks: []string{"should stay untouched"}})
 				if tc.alter != nil {
 					tc.alter(t, n, path)
@@ -190,8 +189,8 @@ func TestOfflineCodexAssistantScopedManager(t *testing.T) {
 	const other = "019a0000-2000-7000-8000-33333333330b"
 	for _, pass := range []*listRound{nil, newListRound()} {
 		n := scopedTestNode(t)
-		n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-		fixtureCodexIndex(n.codices)
+		setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+		fixtureCodexIndex(n)
 		n.sessionScope.dir = filepath.Join(n.dir, ".persona", "assistant-m-abcdef")
 		now := time.Now()
 		day := filepath.Join(n.sessionScope.codex, "sessions", filepath.FromSlash(now.Format("2006/01/02")))
@@ -285,7 +284,7 @@ func TestOfflineCodexAssistantConfiguredManager(t *testing.T) {
 func TestOfflineCodexAssistantOldManagerStoredDirectories(t *testing.T) {
 	n, trace := offlineCodexProcessTest(t, testThread)
 	n.assistantManagerID.Store(nil)
-	n.configureCodex(proto.CodexConfig{})
+	n.codexPool.Configure(proto.CodexConfig{})
 	if _, err := request(t, n, "node.configure", map[string]any{"machine_id": "box"}); err != nil {
 		t.Fatal(err)
 	}

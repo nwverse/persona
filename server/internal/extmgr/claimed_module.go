@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr/moduleslot"
+	"github.com/nwverse/persona/server/internal/extmgr/storage"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -196,7 +197,7 @@ func (h *Manager) refreshClaimedModuleEvidenceAfterUpgrade(ctx context.Context, 
 // installation timestamp; the quick/scope and device pseudonyms do, so a reinstall invalidates old device consent and
 // quick tickets without changing the durable business namespace.
 func claimedProviderIdentity(managerID string, p *extension.Extension) modapi.InstallationIdentity {
-	ownerRef, dataInstallationRef := recordInitializationRefs(managerID, p.Record.StorageKey())
+	ownerRef, dataInstallationRef := storage.RecordInitializationRefs(managerID, p.Record.StorageKey())
 	generation := p.Record.InstalledAt.UTC().UnixMicro()
 	return modapi.InstallationIdentity{
 		DataOwnerRef:         ownerRef,

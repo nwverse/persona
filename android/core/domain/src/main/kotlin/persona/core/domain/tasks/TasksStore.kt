@@ -384,6 +384,11 @@ class TasksStore(
      */
     private val earlierNeeds = mutableMapOf<String, Long>()
     val feeds: StateFlow<Map<String, List<FeedItem>>> = _feeds.asStateFlow()
+    private val _feedTimelineEntries =
+        MutableStateFlow<Map<String, List<persona.core.contracts.generated.TimelineEntryMeta>>>(emptyMap())
+    /** Authoritative feed `timeline_entries` display metadata per conversation, kept in session memory only (#37328). */
+    val feedTimelineEntries: StateFlow<Map<String, List<persona.core.contracts.generated.TimelineEntryMeta>>> =
+        _feedTimelineEntries.asStateFlow()
     private val _taskCards = MutableStateFlow<Map<String, List<persona.core.contracts.AssistantTaskCard>>>(emptyMap())
     val taskCards: StateFlow<Map<String, List<persona.core.contracts.AssistantTaskCard>>> = _taskCards.asStateFlow()
     private val _trays = MutableStateFlow<Map<String, ConversationTray>>(emptyMap())
@@ -1628,6 +1633,7 @@ class TasksStore(
             (plan.conversation == conversation || id in refs) && planReads[id]?.owner != read.owner && !feedChanges.changedSince(read.changes, planKey(id))
         }
         _taskCards.update { it - conversation }
+        _feedTimelineEntries.update { it - conversation }
         if (!feedChanges.changedSince(read.changes, trayKey(conversation))) _trays.update { it - conversation }
         feedOwners[conversation] = read.owner
         feedPending.remove(conversation)
@@ -1773,7 +1779,74 @@ class TasksStore(
                 held + (read.conversation to merged.values.toList())
             }
         }
+        if (pages.timelineEntries.isNotEmpty()) {
+            val moved = movedFrom(read)
+            val eligible = pages.timelineEntries.filter { entry ->
+                val itemId = entry.anchor.itemId?.raw?.takeIf(String::isNotBlank)
+                itemId == null || !feedChanges.changedSince(read.changes, if (moved) toldKey(read.owner, itemId) else cardKey(itemId))
+            }
+            if (eligible.isNotEmpty()) {
+                mergeFeedTimelineEntries(read.conversation, eligible)
+            }
+        }
         cards.snapshot(read.conversation, pages.views, pages.viewActions, pages.viewBlocks.toList())
+    }
+
+    /**
+     * Called holding [feedLock]: merges authoritative feed `timeline_entries` for [conversation].
+     * Conflicting duplicate entries for the same item inside a single incoming batch are retained as a list so
+     * downstream resolution fails closed rather than silently letting a later entry overwrite a lock.
+     */
+    private fun mergeFeedTimelineEntries(
+        conversation: String,
+        incoming: List<persona.core.contracts.generated.TimelineEntryMeta>,
+    ) {
+        if (conversation.isBlank() || incoming.isEmpty()) return
+        val incomingByKey = LinkedHashMap<String, MutableList<persona.core.contracts.generated.TimelineEntryMeta>>()
+        for (entry in incoming) {
+            val key = entry.anchor.itemId?.raw?.takeIf(String::isNotBlank) ?: entry.id.raw
+            if (key.isBlank()) continue
+            val bucket = incomingByKey.getOrPut(key) { ArrayList(1) }
+            if (entry !in bucket) bucket += entry
+        }
+        if (incomingByKey.isEmpty()) return
+        _feedTimelineEntries.update { held ->
+            val merged = LinkedHashMap<String, MutableList<persona.core.contracts.generated.TimelineEntryMeta>>()
+            for (entry in held[conversation].orEmpty()) {
+                val key = entry.anchor.itemId?.raw?.takeIf(String::isNotBlank) ?: entry.id.raw
+                if (key.isBlank()) continue
+                val bucket = merged.getOrPut(key) { ArrayList(1) }
+                if (entry !in bucket) bucket += entry
+            }
+            for ((key, batchEntries) in incomingByKey) {
+                merged[key] = batchEntries
+            }
+            val next = merged.values.flatten()
+            if (held[conversation] == next) held else held + (conversation to next)
+        }
+    }
+
+    /** Called holding [feedLock]: prunes retained feed `timeline_entries` to item ids still held in [feeds]. */
+    private fun pruneFeedTimelineEntries(feeds: Map<String, List<FeedItem>>) {
+        _feedTimelineEntries.update { held ->
+            if (held.isEmpty()) return@update held
+            var changed = false
+            val next = LinkedHashMap<String, List<persona.core.contracts.generated.TimelineEntryMeta>>(held.size)
+            for ((conversation, entries) in held) {
+                val keptIds = feeds[conversation]?.mapTo(HashSet()) { it.id }
+                if (keptIds == null) {
+                    changed = true
+                    continue
+                }
+                val filtered = entries.filter { entry ->
+                    val itemId = entry.anchor.itemId?.raw?.takeIf(String::isNotBlank)
+                    itemId == null || itemId in keptIds
+                }
+                if (filtered.size != entries.size) changed = true
+                if (filtered.isNotEmpty()) next[conversation] = filtered
+            }
+            if (changed) next else held
+        }
     }
 
     /** Called holding [feedLock]: whose [plan] is; null: not known. */
@@ -2088,6 +2161,7 @@ class TasksStore(
         for (conversation in inactive.dropLast(1)) {
             if (count <= maxInactiveFeeds && chars <= maxFeedTextChars) return
             feeds.remove(conversation)
+            _feedTimelineEntries.update { it - conversation }
             feedUse.remove(conversation)
             fullFeedReads.remove(conversation)
             feedFloors.remove(conversation)
@@ -2141,15 +2215,22 @@ class TasksStore(
         read?.conversation?.let(::useFeed)
         forgetFeeds(next)
         _feeds.value = next
+        pruneFeedTimelineEntries(next)
         if (current.any { it.kind == "task" || it.kind == "receipt" }) reloadTodos()
     }
 
     /** A card an event brought: whose it is by then goes by the manager that sent it. */
-    private fun told(item: FeedItem) {
+    private fun told(
+        item: FeedItem,
+        timelineEntries: List<persona.core.contracts.generated.TimelineEntryMeta> = emptyList(),
+    ) {
         val (moved, room) = synchronized(feedLock) {
             val owner = api.feedPages(item.conversation).owner
             feedChanges.note(toldKey(owner, item.id))
             received(listOf(item))
+            if (timelineEntries.isNotEmpty()) {
+                mergeFeedTimelineEntries(item.conversation, timelineEntries)
+            }
             val shown = item.conversation in activeConversations
             val read = shown || item.conversation in feedReaders
             (read && feedOwners[item.conversation] != owner) to
@@ -3407,7 +3488,7 @@ class TasksStore(
                                 if (e.item.conversation.isNotBlank()) noteHealthConversation(e.item.conversation)
                             }
                         }
-                        told(e.item)
+                        told(e.item, e.timelineEntries)
                         if (e.item.kind == "task") ensureTodo(e.item.ref, e.item.todoWriteSeq)
                         e.item.plan?.let(::ensurePlanTodos)
                     }

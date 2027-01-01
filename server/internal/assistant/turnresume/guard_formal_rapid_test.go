@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -22,7 +21,7 @@ import (
 
 // This is the executable stateful model of the four invariants across the
 // channel run lifecycle, durable anchors, persisted reloads and interruption
-// notices. It drives the real production sourcechat.Guard, channelroute.Anchors,
+// notices. It drives the real production sourcechat.Guard, channel.Anchors,
 // channel.Run transitions and turnresume channel-notice decision; the expected
 // answers are computed independently from the persisted JSON snapshot.
 
@@ -74,8 +73,8 @@ type formalTestState struct {
 }
 
 type formalPersisted struct {
-	Runs          []*channel.Run       `json:"runs,omitempty"`
-	ChannelAnchor channelroute.Anchors `json:"channel_anchor,omitempty"`
+	Runs          []*channel.Run  `json:"runs,omitempty"`
+	ChannelAnchor channel.Anchors `json:"channel_anchor,omitempty"`
 }
 
 type formalTarget struct {
@@ -297,7 +296,7 @@ func formalNotice(st formalTestState, te db.TurnExecution) (channelAnchor, bool)
 
 type formalSM struct {
 	runs    []*channel.Run
-	anchors channelroute.Anchors
+	anchors channel.Anchors
 	seq     int64
 	now     time.Time
 	h       *resumeHarness
@@ -306,7 +305,7 @@ type formalSM struct {
 
 func newFormalSM() *formalSM {
 	return &formalSM{
-		anchors: channelroute.Anchors{},
+		anchors: channel.Anchors{},
 		now:     time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC),
 		h:       newResumeHarness(),
 		cover:   map[string]int{},

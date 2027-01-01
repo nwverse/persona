@@ -161,8 +161,8 @@ func TestPlanStartUncoveredSuspectedCandidateReplacesCoveredPrimary(t *testing.T
 	if code, body := resumeHTTPJSON(t, s, http.MethodPatch, "/api/v1/todos/"+bID, map[string]any{"title": title}); code != http.StatusOK {
 		t.Fatalf("rename B = %d %s", code, body)
 	}
-	// B remains active but outside the plan's cwd, so it is an uncovered suspected overlap rather than
-	// a confirmed same-scope match.
+	// B stays active with the same title but outside the plan's cwd. The narrowed duplicate rule makes it an
+	// advisory hint only: it must not replace the read-only confirmation raised by A.
 	h.resumeFakeHub.mu.Lock()
 	for i := range h.resumeFakeHub.sessions["box"] {
 		if h.resumeFakeHub.sessions["box"][i].SessionID == bSession {
@@ -180,7 +180,7 @@ func TestPlanStartUncoveredSuspectedCandidateReplacesCoveredPrimary(t *testing.T
 
 	code, body := resumeHTTPJSON(t, s, http.MethodPost, taskPlansPath+planID+"/start", map[string]any{})
 	if code != http.StatusConflict {
-		t.Fatalf("plain Start = %d %s, want 409 for uncovered B", code, body)
+		t.Fatalf("plain Start = %d %s, want 409 for the read-only primary A", code, body)
 	}
 	var conflict struct {
 		Conflicts []assistantwire.PlanTaskOverlap `json:"conflicts"`
@@ -188,8 +188,11 @@ func TestPlanStartUncoveredSuspectedCandidateReplacesCoveredPrimary(t *testing.T
 	if err := json.Unmarshal(body, &conflict); err != nil || len(conflict.Conflicts) != 1 {
 		t.Fatalf("decode conflict: %v %s", err, body)
 	}
-	if got := conflict.Conflicts[0].TodoID.String(); got != bID {
-		t.Fatalf("primary conflict = %s, want uncovered B %s (covered A %s must not mask it)", got, bID, aID)
+	if got := conflict.Conflicts[0].TodoID.String(); got != aID {
+		t.Fatalf("primary conflict = %s, want read-only A %s (other-scope B %s must not block)", got, aID, bID)
+	}
+	if strings.Contains(string(body), bID) {
+		t.Fatalf("other-scope B %s must not appear in the blocking conflict body: %s", bID, body)
 	}
 
 	code, body = resumeHTTPJSON(t, s, http.MethodPost, taskPlansPath+planID+"/start",
@@ -205,7 +208,7 @@ func TestPlanStartUncoveredSuspectedCandidateReplacesCoveredPrimary(t *testing.T
 	for _, distinct := range started.Plan.Tasks[0].DistinctFrom {
 		seen[distinct.TodoID] = true
 	}
-	if !seen[aID] || !seen[bID] {
-		t.Fatalf("owner override retained only %v, want both A %s and B %s", seen, aID, bID)
+	if !seen[aID] {
+		t.Fatalf("owner override dropped the read-only separation for A %s: %+v", aID, started.Plan.Tasks[0].DistinctFrom)
 	}
 }

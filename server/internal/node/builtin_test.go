@@ -1,14 +1,8 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
-	"log"
-	"os"
-	"path/filepath"
-	"slices"
-	"strings"
-	"testing"
-
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/node/computerport"
@@ -16,13 +10,29 @@ import (
 	"github.com/nwverse/persona/server/internal/node/iphoneport"
 	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
+	"log"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
 )
 
-// The built-in programs answer plugin.node.call exactly as their old method names do: the same JSON, the same errors
-// (#1830 step 5). Only what changes nothing on this machine is run here: no install, grant, lock or cookie import.
-func TestBuiltinProgramsAnswerLikeTheirOldNames(t *testing.T) {
-	n, _ := testNode(t) // the old names go through handle's prelude: a node with its state
+func check(t *testing.T, ok bool, format string, args ...any) {
+	t.Helper()
+	if !ok {
+		t.Errorf(format, args...)
+	}
+}
+func cookieTestNode(t *testing.T) *Node {
+	n, _ := testNode(t)
 	n.dir, n.logger = filepath.Join(n.home, ".persona"), log.New(os.Stderr, "", 0)
+	return n
+}
+func TestBuiltinProgramsAnswerLikeTheirOldNames(t *testing.T) {
+	n := cookieTestNode(t)
 	for _, c := range []struct {
 		old, id, method string
 		params          any
@@ -34,7 +44,6 @@ func TestBuiltinProgramsAnswerLikeTheirOldNames(t *testing.T) {
 		{"computer.nolock", "cua", "nolock", map[string]any{"on": false}},
 		{"browser.status", "ego", "status", map[string]any{}},
 		{"browser.call", "ego", "call", map[string]any{}},
-		// imessage keeps the connector protocol's names (#1830 step 6); not a Mac here: the same list and refusals.
 		{"connector.list", "imessage", "connector.list", map[string]any{}},
 		{"connector.chats", "imessage", "connector.chats", map[string]any{"id": "imessage", "limit": 5}},
 		{"connector.changes", "imessage", "connector.changes", map[string]any{"id": "imessage"}},
@@ -42,36 +51,23 @@ func TestBuiltinProgramsAnswerLikeTheirOldNames(t *testing.T) {
 		oldOut, oldErr := pluginCall(t, n, c.old, c.params)
 		raw, _ := json.Marshal(c.params)
 		newOut, newErr := pluginCall(t, n, "plugin.node.call", proto.PluginNodeCall{ID: proto.PluginNodeExtensionID(c.id), Method: c.method, Params: proto.PluginNodeCallParams(raw)})
-		if (oldErr == nil) != (newErr == nil) || (oldErr != nil && oldErr.Error() != newErr.Error()) {
-			t.Errorf("%s: errors %v / %v", c.old, oldErr, newErr)
-			continue
-		}
-		if oldErr != nil {
+		if oldErr != nil || newErr != nil {
+			check(t, oldErr != nil && newErr != nil && oldErr.Error() == newErr.Error(), "%s: errors %v / %v", c.old, oldErr, newErr)
 			continue
 		}
 		a, _ := json.Marshal(oldOut)
 		b, _ := json.Marshal(newOut)
-		if !sameIgnoringChecked(t, a, b) {
-			t.Errorf("%s: %s\n  plugin.node.call: %s", c.old, a, b)
-		}
+		check(t, sameIgnoringChecked(t, a, b), "%s: %s\n  plugin.node.call: %s", c.old, a, b)
 	}
-	// A method the program does not have: unknown either way (the hub's "personad is too old" reads "unknown method").
-	if _, err := pluginCall(t, n, "computer.nope", map[string]any{}); err == nil || err.Error() != "unknown method computer.nope" {
-		t.Errorf("computer.nope: %v", err)
-	}
-	// With the computer-use module built in (and its composition root linked into the test binary), an unknown cua
-	// method is unknown-method; in a trimmed build the whole slot is unavailable first.
-	_, err := pluginCall(t, n, "plugin.node.call", proto.PluginNodeCall{ID: "cua", Method: "nope"})
+	_, err := pluginCall(t, n, "computer.nope", map[string]any{})
+	check(t, err != nil && err.Error() == "unknown method computer.nope", "computer.nope: %v", err)
+	_, err = pluginCall(t, n, "plugin.node.call", proto.PluginNodeCall{ID: "cua", Method: "nope"})
+	wantErr := "unavailable"
 	if computerport.Cua(moduleswitch.Set{}) != nil {
-		if err == nil || !strings.Contains(err.Error(), "unknown method") {
-			t.Errorf("cua nope: %v", err)
-		}
-	} else if err == nil || !strings.Contains(err.Error(), "unavailable") {
-		t.Errorf("cua nope in a trimmed build: %v", err)
+		wantErr = "unknown method"
 	}
+	check(t, err != nil && strings.Contains(err.Error(), wantErr), "cua nope: %v", err)
 }
-
-// sameIgnoringChecked: two answers alike but for when they were checked (status says when it looked).
 func sameIgnoringChecked(t *testing.T, a, b []byte) bool {
 	t.Helper()
 	var x, y map[string]any
@@ -84,83 +80,86 @@ func sameIgnoringChecked(t *testing.T, a, b []byte) bool {
 	jb, _ := json.Marshal(y)
 	return string(ja) == string(jb)
 }
-
 func TestEveryOldNameIsABuiltinMethod(t *testing.T) {
 	src, err := os.ReadFile("builtin.go")
-	if err != nil {
-		t.Fatal(err)
-	}
+	check(t, err == nil, "read builtin.go: %v", err)
 	for _, row := range []struct{ prefix, id, methods string }{
 		{"computer.", "cua", "status call inspect install grant cancel clipboard cursor nolock lock"},
-		{"browser.", "ego", "status install open cancel call download_info download_chunk cookies.list cookies.import cookies.clear"},
+		{"browser.", "ego", "status install open cancel call download_info download_chunk cookies.list cookies.import cookies.clear cookies.export"},
 		{"", "imessage", "connector.list connector.chats connector.older connector.changes connector.search"},
 	} {
 		for _, method := range strings.Fields(row.methods) {
 			name := row.prefix + method
 			id, short := legacyBuiltinMethod(name)
-			if id != row.id || short != method || !strings.Contains(string(src), `"`+method+`"`) {
-				t.Errorf("%s mapped to %q %q", name, id, short)
-			}
+			check(t, id == row.id && short == method && strings.Contains(string(src), `"`+method+`"`), "%s mapped to %q %q", name, id, short)
 		}
 	}
 	for _, name := range []string{"iphone.status", "connector.call", "computer.nope", "browser.cookies"} {
-		if id, _ := legacyBuiltinMethod(name); id != "" {
-			t.Errorf("unexpected direct method %s", name)
-		}
+		id, _ := legacyBuiltinMethod(name)
+		check(t, id == "", "unexpected direct method %s", name)
 	}
 }
-
-// The node says it has the built-in programs; the hub never starts them as packages, and a sync leaves no trace of
-// them on disk.
 func TestBuiltinProgramsInInfoAndNeverAPackage(t *testing.T) {
 	n, _ := pluginTestNode(t)
-	if !slices.Equal(program.IDs(), []string{"cua", "ego", "imessage", "iphone"}) {
-		t.Fatalf("builtin_programs %v", program.IDs())
-	}
-	// The advertised list follows the same port presence as builtinProgramsInfo: a trimmed build omits cua and ego.
+	check(t, slices.Equal(program.IDs(), []string{"cua", "ego", "imessage", "iphone"}), "builtin_programs %v", program.IDs())
 	var want []string
-	if computerport.Cua(moduleswitch.Set{}) != nil {
-		want = append(want, "cua")
+	for _, p := range []struct {
+		id string
+		on bool
+	}{
+		{"cua", computerport.Cua(moduleswitch.Set{}) != nil}, {"ego", computerport.Browser(moduleswitch.Set{}) != nil},
+		{"imessage", imessageport.Serve(moduleswitch.Set{}) != nil}, {"iphone", iphoneport.Get(moduleswitch.Set{}) != nil},
+	} {
+		if p.on {
+			want = append(want, p.id)
+		}
 	}
-	if computerport.Browser(moduleswitch.Set{}) != nil {
-		want = append(want, "ego")
-	}
-	if imessageport.Serve(moduleswitch.Set{}) != nil {
-		want = append(want, "imessage")
-	}
-	if iphoneport.Get(moduleswitch.Set{}) != nil {
-		want = append(want, "iphone")
-	}
-	if got := builtinProgramsInfo(); !slices.Equal(got, want) {
-		t.Fatalf("node.info's builtin_programs %v, want %v", got, want)
-	}
+	check(t, slices.Equal(builtinProgramsInfo(), want), "node.info's builtin_programs %v, want %v", builtinProgramsInfo(), want)
 	for _, id := range program.IDs() {
 		s := proto.PluginNodeStart{ID: proto.PluginNodeExtensionID(id), Version: "1.0.0", Command: "x", RPC: true, Keep: extension.KeepLease}
 		if program.CanHandoff(id) {
-			// A hand-off id (imessage, #16271) is not refused as a package: without an uploaded package the start
-			// reports "missing", and plugins_handoff_test.go covers the successful start and routing.
 			res, err := pluginCall(t, n, "plugin.node.start", s)
-			if err != nil {
-				t.Errorf("handoff id %s start: %v", id, err)
-			}
-			if st := res.(proto.PluginNodeState); st.State != program.StateMissing {
-				t.Errorf("handoff id %s without a package: %+v", id, st)
-			}
+			st, _ := res.(proto.PluginNodeState)
+			check(t, err == nil && st.State == program.StateMissing, "handoff id %s start: %v %+v", id, err, res)
 			continue
 		}
-		if _, err := pluginCall(t, n, "plugin.node.start", s); err == nil || !strings.Contains(err.Error(), "built into") {
-			t.Errorf("start %s: %v", id, err)
-		}
+		_, err := pluginCall(t, n, "plugin.node.start", s)
+		check(t, err != nil && strings.Contains(err.Error(), "built into"), "start %s: %v", id, err)
 	}
-	if _, err := pluginCall(t, n, "plugin.node.sync", proto.PluginNodeSync{Programs: []proto.PluginNodeProgram{}, Installed: []string{"cua", "ego"}}); err != nil {
-		t.Fatal(err)
-	}
+	_, err := pluginCall(t, n, "plugin.node.sync", proto.PluginNodeSync{Programs: []proto.PluginNodeProgram{}, Installed: []string{"cua", "ego"}})
+	check(t, err == nil, "plugin.node.sync: %v", err)
 	for _, id := range program.IDs() {
-		if _, err := os.Stat(filepath.Join(n.dir, program.DirName, id)); !os.IsNotExist(err) {
-			t.Errorf("%s has a directory: %v", id, err)
-		}
+		_, err := os.Stat(filepath.Join(n.dir, program.DirName, id))
+		check(t, os.IsNotExist(err), "%s has a directory: %v", id, err)
 	}
-	if _, err := os.Stat(filepath.Join(n.dir, "plugins")); !os.IsNotExist(err) {
-		t.Errorf("the hub's plugins directory was made: %v", err)
+	_, err = os.Stat(filepath.Join(n.dir, "plugins"))
+	check(t, os.IsNotExist(err), "the hub's plugins directory was made: %v", err)
+}
+func TestRemoteBrowserCookieProfileRoutesToRemoteAdapter(t *testing.T) {
+	n := cookieTestNode(t)
+	raw := json.RawMessage(`{"profile":"bogus"}`)
+	_, err := pluginCall(t, n, "browser.cookies.list", raw)
+	check(t, err != nil && strings.Contains(err.Error(), "unknown profile"), "browser.cookies.list remote profile: %v", err)
+	_, err = pluginCall(t, n, "plugin.node.call", proto.PluginNodeCall{ID: "ego", Method: "cookies.list", Params: proto.PluginNodeCallParams(raw)})
+	check(t, err != nil && strings.Contains(err.Error(), "unknown profile"), "plugin.node.call remote profile: %v", err)
+}
+func TestLegacyBrowserCookiesExportRoutesRemoteProfileWithoutEgo(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake browser script uses sh")
 	}
+	n := cookieTestNode(t)
+	script := `#!/usr/bin/env bash
+while IFS= read -r -d '' req <&3; do id=$(printf '%s' "$req" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); method=$(printf '%s' "$req" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p'); case "$method" in Browser.getVersion) res='{"product":"Chrome/131.0"}' ;; Storage.getCookies) res='{"cookies":[{"name":"sid","value":"fake-s3cr3t","domain":".example.com","path":"/","expires":0,"session":true,"secure":true,"httpOnly":false,"sameSite":""}]}' ;; Target.getTargets) res='{"targetInfos":[]}' ;; *) res='{}' ;; esac; printf '{"id":%s,"result":%s}\0' "$id" "$res" >&4; [ "$method" = "Browser.close" ] && exit 0; done`
+	bin := fakeexe.WriteMode(t, filepath.Join(t.TempDir(), "fake-chrome"), script, 0o755)
+	t.Setenv("PERSONA_CHROME", bin)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	withFakeBrowserBridge(t, nil)
+	raw, _ := json.Marshal(map[string]any{"profile": "remote_strict", "sites": []string{"example.com"}})
+	out, err := n.legacyBuiltinCall(context.Background(), "browser.cookies.export", raw)
+	check(t, err == nil, "remote export without ego: %v", err)
+	exp, ok := out.(*proto.BrowserCookieExport)
+	check(t, ok && exp.Profile == proto.BrowserCookieProfileRemoteStrict && len(exp.Cookies) == 1 && exp.Cookies[0].Value == "fake-s3cr3t", "remote export without ego = %#v", out)
+	raw, _ = json.Marshal(map[string]any{"sites": []string{"example.com"}})
+	_, err = n.legacyBuiltinCall(context.Background(), "browser.cookies.export", raw)
+	check(t, err != nil && strings.Contains(err.Error(), "unavailable"), "assistant export without ego = %v, want unavailable", err)
 }

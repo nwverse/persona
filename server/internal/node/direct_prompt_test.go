@@ -12,7 +12,10 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/larkgate/approval"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -34,17 +37,17 @@ func TestDirectPromptPrepareTracksTheProfile(t *testing.T) {
 	params := map[string]any{"dir": ".persona/assistant", "claude_md": "# Persona\n", "prompt_profile": "direct", "supervision_reference": "the complete policy"}
 	cwd := prepare(params)
 	ref := filepath.Join(cwd, prompts.SupervisionReferenceFile)
-	if got, err := os.ReadFile(ref); err != nil || string(got) != "the complete policy" || !n.preparedPrompt(cwd).direct {
-		t.Fatalf("direct prepare: reference %q %v, direct %v", got, err, n.preparedPrompt(cwd).direct)
+	if got, err := os.ReadFile(ref); err != nil || string(got) != "the complete policy" || !n.preparations.Direct(cwd) {
+		t.Fatalf("direct prepare: reference %q %v, direct %v", got, err, n.preparations.Direct(cwd))
 	}
-	n.assistantPrepared = nil // a node restart: only the manager's next prepare says the profile again
-	if n.preparedPrompt(cwd).direct {
+	n.preparations = toolgate.Preparations{} // a node restart: only the manager's next prepare says the profile again
+	if n.preparations.Direct(cwd) {
 		t.Fatal("a directory not prepared since the node started counted as direct")
 	}
 	delete(params, "prompt_profile")
 	prepare(params)
 	main := modelExecution{IsMain: true, SupervisionRole: assistantwire.SupervisionRoleMain, SupervisionInstructions: "the complete policy", StyleInstructions: testToneCard}
-	if n.preparedPrompt(cwd).direct || n.localSystemLayer(cwd, main) != nodeassistant.JoinInstructionRemainderAndPolicy(prompts.RenderGuidedSupervisionPointer(), testToneCard) {
+	if n.preparations.Direct(cwd) || n.localSystemLayer(cwd, main) != nodeassistant.JoinInstructionRemainderAndPolicy(prompts.RenderGuidedSupervisionPointer(), testToneCard) {
 		t.Fatal("guided prepare must doctor.Shorten the main policy without enabling direct tools")
 	}
 	inbox, side, leader := main, main, main
@@ -64,8 +67,8 @@ func TestDirectPromptPrepareTracksTheProfile(t *testing.T) {
 	}
 	params["prompt_profile"] = "standard"
 	cwd = prepare(params)
-	if got, err := os.ReadFile(ref); err != nil || string(got) != "the complete policy" || n.preparedPrompt(cwd).direct || n.localSystemLayer(cwd, main) != main.systemLayer() {
-		t.Fatalf("standard prepare failed: %q %v %v", got, err, n.preparedPrompt(cwd).direct)
+	if got, err := os.ReadFile(ref); err != nil || string(got) != "the complete policy" || n.preparations.Direct(cwd) || n.localSystemLayer(cwd, main) != main.systemLayer() {
+		t.Fatalf("standard prepare failed: %q %v %v", got, err, n.preparations.Direct(cwd))
 	}
 }
 
@@ -140,7 +143,7 @@ func TestDirectPromptLeaderMark(t *testing.T) {
 
 // directGateCheck runs the command gate for testThread in a default-mode conversation whose process started with the
 // direct launch or not (procDirect), in a directory the manager prepared as direct or standard (dirDirect).
-func directGateCheck(t *testing.T, procDirect, dirDirect bool, origin, cmd string, setup ...func(*Node, string) string) (larkCheckOutcome, int) {
+func directGateCheck(t *testing.T, procDirect, dirDirect bool, origin, cmd string, setup ...func(*Node, string) string) (approval.Outcome, int) {
 	t.Helper()
 	n, fh, home, work := newBypassScriptPolicyTestNode(t, autoApprovePolicy, proto.ModeDefault, false)
 	cwd := work
@@ -151,8 +154,12 @@ func directGateCheck(t *testing.T, procDirect, dirDirect bool, origin, cmd strin
 	}
 	n.mu.Lock()
 	n.processes.Register(testThread, "", startedLike(n.processes.Session(testThread), func(s *procNow) { s.Direct, s.Cwd, s.Origin = procDirect, cwd, origin }))
-	n.assistantPrepared = map[string]assistantPrepareState{assistantPrepareDir(cwd): {direct: dirDirect}}
 	n.mu.Unlock()
+	profile := ""
+	if dirDirect {
+		profile = nodekit.PromptProfileDirect
+	}
+	n.preparations.Store(cwd, toolgate.Preparation{}.WithPrompt(false, profile, ""))
 	res := autoApproveCheck(t, n, cwd, cmd)
 	return res, len(fh.interactions())
 }
@@ -168,14 +175,14 @@ func TestDirectPromptDynamicCommandName(t *testing.T) {
 		`"$TOOLS_DIR/run" --summary`,
 		`command -v "$REPORT_BIN" && $REPORT_BIN --summary`,
 	} {
-		if res, cards := directGateCheck(t, true, true, "", cmd); cards != 0 || res.decision != "" {
-			t.Errorf("direct launch %s: decision=%q reason=%q cards=%d, want the usual flow", cmd, res.decision, res.reason, cards)
+		if res, cards := directGateCheck(t, true, true, "", cmd); cards != 0 || res.Decision() != "" {
+			t.Errorf("direct launch %s: decision=%q reason=%q cards=%d, want the usual flow", cmd, res.Decision(), res.Reason(), cards)
 		}
 		if res, cards := directGateCheck(t, false, true, "", cmd); cards != 1 {
-			t.Errorf("standard launch %s: decision=%q cards=%d, want a card", cmd, res.decision, cards)
+			t.Errorf("standard launch %s: decision=%q cards=%d, want a card", cmd, res.Decision(), cards)
 		}
 		if res, cards := directGateCheck(t, true, false, "", cmd); cards != 1 {
-			t.Errorf("standard directory %s: decision=%q cards=%d, want a card", cmd, res.decision, cards)
+			t.Errorf("standard directory %s: decision=%q cards=%d, want a card", cmd, res.Decision(), cards)
 		}
 	}
 }
@@ -193,7 +200,7 @@ func TestDirectPromptDynamicCommandNameStillAsks(t *testing.T) {
 		return spaceDir
 	}
 	inRemote := func(n *Node, _ string) string {
-		n.gates().MarkRemote(testThread)
+		n.commandLink().Proxy().MarkRemote(testThread)
 		return ""
 	}
 	asGuest := func(n *Node, _ string) string {
@@ -248,11 +255,11 @@ func TestDirectPromptDynamicCommandNameStillAsks(t *testing.T) {
 		}
 		std, stdCards := directGateCheck(t, false, true, tc.origin, tc.cmd, setups...)
 		res, cards := directGateCheck(t, true, true, tc.origin, tc.cmd, setups...)
-		if cards != stdCards || res.decision != std.decision {
-			t.Errorf("%s (%s): direct decision=%q cards=%d, standard decision=%q cards=%d", tc.name, tc.cmd, res.decision, cards, std.decision, stdCards)
+		if cards != stdCards || res.Decision() != std.Decision() {
+			t.Errorf("%s (%s): direct decision=%q cards=%d, standard decision=%q cards=%d", tc.name, tc.cmd, res.Decision(), cards, std.Decision(), stdCards)
 		}
-		if cards != 1 && res.decision != "deny" {
-			t.Errorf("%s (%s): decision=%q reason=%q cards=%d, want a card or a refusal", tc.name, tc.cmd, res.decision, res.reason, cards)
+		if cards != 1 && res.Decision() != "deny" {
+			t.Errorf("%s (%s): decision=%q reason=%q cards=%d, want a card or a refusal", tc.name, tc.cmd, res.Decision(), res.Reason(), cards)
 		}
 	}
 }
@@ -261,24 +268,24 @@ func TestDirectPromptDynamicCommandNameStillAsks(t *testing.T) {
 func TestDirectSessionChecksProcAndDirectory(t *testing.T) {
 	n, _ := testNode(t)
 	cwd := t.TempDir()
-	if n.directSession("") || n.directSession("missing") {
+	if n.DirectSession("") || n.DirectSession("missing") {
 		t.Fatal("empty or missing session counted as direct")
 	}
 	n.mu.Lock()
 	n.processes.Register("std", "", testProc(agentexec.ProcessStart{ID: "std", Cwd: cwd, Direct: false}))
 	n.processes.Register("dir", "", testProc(agentexec.ProcessStart{ID: "dir", Cwd: cwd, Direct: true}))
-	n.assistantPrepared = map[string]assistantPrepareState{assistantPrepareDir(cwd): {direct: true}}
+	n.preparations.Store(cwd, toolgate.Preparation{}.WithPrompt(false, nodekit.PromptProfileDirect, ""))
 	n.mu.Unlock()
-	if n.directSession("std") {
+	if n.DirectSession("std") {
 		t.Fatal("non-direct process counted as direct")
 	}
-	if !n.directSession("dir") {
+	if !n.DirectSession("dir") {
 		t.Fatal("direct process in direct directory did not count as direct")
 	}
 	n.mu.Lock()
-	n.assistantPrepared[assistantPrepareDir(cwd)] = assistantPrepareState{direct: false}
+	n.preparations.Store(cwd, toolgate.Preparation{})
 	n.mu.Unlock()
-	if n.directSession("dir") {
+	if n.DirectSession("dir") {
 		t.Fatal("direct process in standard directory counted as direct")
 	}
 }
@@ -287,7 +294,7 @@ func TestDirectSessionChecksProcAndDirectory(t *testing.T) {
 func TestDirectDynamicNameConditions(t *testing.T) {
 	cfg := proto.AssistantLark{Gates: []proto.CommandGate{{Command: "ol"}}}
 	base := larkgate.LarkVerdict{Other: true, Dynamic: true}
-	if !directDynamicName(cfg, base, `$TOOL --summary`, false) {
+	if !larkgate.DirectDynamicName(cfg, base, `$TOOL --summary`, false) {
 		t.Fatal("a bare dynamic program name was not let through")
 	}
 	for name, tc := range map[string]struct {
@@ -325,7 +332,7 @@ func TestDirectDynamicNameConditions(t *testing.T) {
 		"ssh remote dynamic": {base, `ssh host "$TOOL"`, false},
 		"unparsable":         {base, `$TOOL "--summary`, false},
 	} {
-		if directDynamicName(cfg, tc.v, tc.cmd, tc.held) {
+		if larkgate.DirectDynamicName(cfg, tc.v, tc.cmd, tc.held) {
 			t.Errorf("%s: let through", name)
 		}
 	}

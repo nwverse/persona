@@ -137,59 +137,70 @@ impl Input {
             })
             .filter_map(|item| item.reference.as_deref())
             .collect();
-        self.todos
-            .iter()
-            .filter_map(|t| {
-                let plan = plan_slots.get(&t.id);
-                let here = Some(&self.conversation);
-                if self.conversation != self.main
-                    && t.origin.as_ref() != here
-                    && t.supervision.as_ref().and_then(|s| s.supervisor.as_ref()) != here
-                    && t.effective_direction_id.as_ref() != here
-                    && t.direction_id.as_ref() != here
-                    && plan.is_none()
-                    && !cards.contains(t.id.as_str())
-                {
-                    return None;
-                }
-                let view = self.view(t);
-                let superseded = covered.contains(&t.id)
-                    || t.failed_start_superseded == Some(true)
-                    || view.and_then(|v| v.reason.as_deref()) == Some("superseded");
-                let (at, order) = plan.map_or((t.created_at, Order::Task(&t.id)), |(p, i, _)| {
-                    (p.created_at, Order::Plan(&p.id, *i))
-                });
-                let failed = t.failed(view)
-                    || (!t.closed()
-                        && t.agents.is_empty()
-                        && plan.is_some_and(|(p, _, step)| {
-                            t.plan_id.as_ref() == Some(&p.id)
-                                && step.error.as_ref().is_some_and(|error| !error.is_empty())
-                        }));
-                let starting = t.plan_id.is_some() || plan.is_some_and(|(p, _, _)| p.state != "dismissed");
-                Some(Slot {
-                    todo: t,
-                    view,
-                    at,
-                    order,
-                    starting,
-                    failed,
-                    superseded,
-                })
+        let mut slots = Vec::with_capacity(if self.conversation == self.main {
+            self.todos.len()
+        } else {
+            0
+        });
+        slots.extend(self.todos.iter().filter_map(|t| {
+            let plan = plan_slots.get(&t.id);
+            let here = Some(&self.conversation);
+            if self.conversation != self.main
+                && t.origin.as_ref() != here
+                && t.supervision.as_ref().and_then(|s| s.supervisor.as_ref()) != here
+                && t.effective_direction_id.as_ref() != here
+                && t.direction_id.as_ref() != here
+                && plan.is_none()
+                && !cards.contains(t.id.as_str())
+            {
+                return None;
+            }
+            let view = self.view(t);
+            let superseded = covered.contains(&t.id)
+                || t.failed_start_superseded == Some(true)
+                || view.and_then(|v| v.reason.as_deref()) == Some("superseded");
+            let (at, order) = plan.map_or((t.created_at, Order::Task(&t.id)), |(p, i, _)| {
+                (p.created_at, Order::Plan(&p.id, *i))
+            });
+            let failed = t.failed(view)
+                || (!t.closed()
+                    && t.agents.is_empty()
+                    && plan.is_some_and(|(p, _, step)| {
+                        t.plan_id.as_ref() == Some(&p.id) && step.error.as_ref().is_some_and(|error| !error.is_empty())
+                    }));
+            let starting = t.plan_id.is_some() || plan.is_some_and(|(p, _, _)| p.state != "dismissed");
+            Some(Slot {
+                todo: t,
+                view,
+                at,
+                order,
+                starting,
+                failed,
+                superseded,
             })
-            .collect()
+        }));
+        slots
+    }
+
+    fn allows_cross_chat_space(&self, space: Option<&str>) -> bool {
+        match space {
+            None | Some("") => true,
+            Some(id) => self
+                .excluded_cross_chat_spaces
+                .as_ref()
+                .is_some_and(|excluded| !excluded.contains(id)),
+        }
     }
 
     fn waiting_plans(&self, policy: ReviewPolicy) -> Vec<String> {
-        // Apple and web also show unscoped pending plans from other conversations in Main.
-        // A space-specific plan stays in its own conversation. Android lists local plans only.
+        // Exclusions only affect other conversations in Main. Android always stays local.
         let cross_chat = matches!(policy, ReviewPolicy::Apple) && self.conversation == self.main;
         let mut plans: Vec<_> = self
             .plans
             .values()
             .filter(|plan| {
                 (plan.conversation == self.conversation
-                    || (cross_chat && plan.space.as_ref().is_none_or(String::is_empty)))
+                    || (cross_chat && self.allows_cross_chat_space(plan.space.as_deref())))
                     && (plan.state == "open"
                         || (plan.state == "started"
                             && plan.tasks.iter().any(|task| task.permission_deferred == Some(true))))
@@ -209,7 +220,7 @@ impl Input {
                     && item
                         .body
                         .as_ref()
-                        .is_some_and(|b| b.sent_at.is_none() && b.filed_at.is_none() && b.dismissed_at.is_none())
+                        .is_none_or(|b| b.sent_at.is_none() && b.filed_at.is_none() && b.dismissed_at.is_none())
             })
             .map(|item| format!("message:{}", item.id))
             .collect()
@@ -363,12 +374,19 @@ pub fn project(input: &Input) -> Result<Projection, &'static str> {
     let first: Vec<_> = asking.into_iter().map(|(_, key)| key).collect();
     let messages = input.messages();
     let shared = mobile_lists(input, &rows, &first, &messages, &dock, ReviewPolicy::Apple);
-    let android = mobile_lists(input, &rows, &first, &messages, &dock, ReviewPolicy::Android);
+    // Only plans (cross-chat visibility and time anchors) and overdue reviews can change Android's
+    // lists. In the common case avoid a second stable sort and a second owned copy of every key.
+    let android = (!input.plans.is_empty()
+        || rows
+            .iter()
+            .any(|r| matches!(r.place, Place::Review { overdue: true, .. })))
+    .then(|| mobile_lists(input, &rows, &first, &messages, &dock, ReviewPolicy::Android))
+    .filter(|lists| *lists != shared);
     let tray = tray::project(input, &rows, &dock);
     let mut shelved: Vec<_> = rows.iter().filter(|row| row.place == Place::Shelved).collect();
     shelved.sort_by_key(|row| (row.rank, Reverse(row.slot.at)));
     Ok(Projection {
-        android: (android != shared).then_some(android),
+        android,
         shared,
         shelved: shelved.iter().map(|row| row.key.clone()).collect(),
         finished: tray.finished.keys(),

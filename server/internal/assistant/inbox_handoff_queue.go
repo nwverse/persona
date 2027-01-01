@@ -58,7 +58,7 @@ func (s *Service) validateQueuedHandoff(ctx context.Context, in queuedInboxHando
 		return ledger.ErrNoItem
 	}
 	if !in.Main {
-		allowed, err := s.inboxRefModelAllowed(ctx, r)
+		allowed, err := s.inboxAccess().RefAllowed(ctx, r)
 		if err != nil {
 			return err
 		}

@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// The system's side faked (#9290): what `PersonaCalls` asked of it, and the actions and audio callbacks a test hands
 /// back, as LiveCommunicationKit's delegate would.

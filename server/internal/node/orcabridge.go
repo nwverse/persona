@@ -9,11 +9,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -172,7 +174,7 @@ func (local orcaBridgeLocal) PublishChats(chats map[string]string) { local.runti
 func (local orcaBridgeLocal) PublishBotHomes(h *orcahost.BotHomes) { local.runtime.setOrcaBotHomes(h) }
 func (l orcaBridgeLocal) BotsChanged(c map[string]proto.BotRef)    { l.OfBots(c, l.runtime.tellOrcaBots) }
 func (local orcaBridgeLocal) Watched(id string) bool {
-	_, ok := local.runtime.reg.watches.Load().Watched(id)
+	_, ok := local.runtime.reg.Book().Watched(id)
 	return ok
 }
 func (orcaBridgeLocal) Preview(text string) string                    { return runtimeextras.BridgePreview(text) }
@@ -181,7 +183,7 @@ func (orcaBridgeLocal) Pictures(paths []string) []proto.Image         { return o
 func (orcaBridgeLocal) ToolSummary(name string, input json.RawMessage) string {
 	return toolSummary(name, input)
 }
-func (orcaBridgeLocal) ReadonlyStartUnsupported() error { return readonlyStartUnsupported() }
+func (orcaBridgeLocal) ReadonlyStartUnsupported() error { return termflow.ReadonlyStartUnsupported() }
 func (orcaBridgeLocal) PicturePreview(img *proto.Image, size int) (*proto.Image, error) {
 	return filelocal.PreviewSessionImage(img, size)
 }
@@ -196,14 +198,14 @@ func (orcaBridgeLocal) StartID(requested string) string {
 func (n *Node) orcaBotCall(ctx context.Context, method string, raw json.RawMessage) (_ any, _ error, done bool) {
 	dirs := n.claudeDirsOwner()
 	if !strings.HasPrefix(method, "agentbot.") {
-		return orca.AboutChats(ctx, method, raw, orca.NewChats(orcaBookPath, n.codexInventory, codexSourceID), n.orcaBotHomes(), n.sessionFolder, dirs)
+		return orca.AboutChats(ctx, method, raw, orca.NewChats(orcaBookPath, n.codexPool.Inventory, codexhome.SourceID), n.orcaBotHomes(), n.sessionFolder, dirs)
 	}
 	bots := new(orcahost.NodeBots)
 	if n.runtimeHost != nil {
 		bots = &n.runtimeHost.orca().bots
 	}
 	answer, err := bots.Handle(ctx, method, raw, orcaClient, n.orcaChatSessions(), orca.KeptBotQuestions(orcaBookPath()), n.inventory.Probe, n.notifySessionsSoon,
-		orcahost.BlocksChats(n.sessionBlocked, n.sessionCwd, dirs.BlocksAgents))
+		orcahost.BlocksChats(n.Blocked, n.sessionCwd, dirs.BlocksAgents))
 	return answer, err, true
 }
 

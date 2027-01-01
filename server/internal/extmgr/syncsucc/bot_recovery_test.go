@@ -130,9 +130,6 @@ func TestAStoredPackageCannotKeepTheHubsChannel(t *testing.T) {
 // The signed successor may be installed before it has the bot. Until it does, the hub calls it for nothing: no message,
 // edit or typing hint. Once it is the saved owner the same calls get as far as its program, which is not here.
 func TestTheHubCallsOnlyTheOwnersProgram(t *testing.T) {
-	if !botport.InBuild() {
-		t.Skip("the lark module is not in this build")
-	}
 	spec, err := extension.ParseMarket(extension.Official.Spec)
 	if err != nil {
 		t.Fatal(err)

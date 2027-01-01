@@ -159,7 +159,7 @@ Persona enforces the following boundaries against parent-domain cookie tossing:
 
 - **App auth and public sharing do not use cookies**: the web App stores its bearer token in origin-isolated `localStorage` (`web/src/lib/api.ts`) and sends `Authorization: Bearer …`; the public share viewer authenticates via URL capability tokens and `server/internal/shareproxy/shareproxy.go` strips inbound `Cookie` and rejects upstream `Set-Cookie`; isolated dev previews already use host-only `__Host-persona_preview` (`server/internal/hub/preview_origin.go`).
 - **`__Host-` prefix over HTTPS**: every cookie the hub accepts over HTTPS uses the `__Host-` prefix (`Secure`, `Path=/`, no `Domain` attribute), which browsers refuse to accept from any sibling subdomain:
-  - Hub admin session (`server/internal/hub/admin_auth.go`, `server/internal/hub/httpauth/admin_service.go`, `server/internal/compat/legacy.go`): `__Host-persona_admin` (`HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/`, host-only; [admin.md](../operations/admin.md) ("Admin password and sessions")).
+  - Hub admin session (`server/internal/hub/httpauth/admin_gate.go`, `server/internal/hub/httpauth/admin_service.go`, `server/internal/compat/legacy.go`): `__Host-persona_admin` (`HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/`, host-only; [admin.md](../operations/admin.md) ("Admin password and sessions")).
   - Web shell selection (`server/internal/hub/web_shells.go`, `web/src/views/settings/WebShellPicker.tsx`, `web/src/sw.ts`): `__Host-persona_web_shell` (`Secure`, `SameSite=Lax`, `Path=/`, host-only; [extensions.md](../extensions/extensions.md) ("Web shells")).
   - Published-page owner sign-in, on the publishing origin only (`server/internal/hub/artifacts/artifacts_state.go`): `__Host-persona_owner` (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, host-only, 30-day sliding expiry; [web-publishing.md](web-publishing.md) ("Owner sign-in")). The hub passes this one cookie, by its exact name, only to a page's `__persona/` and `__state/` routes and drops every other cookie a page sets; a request with two of them is a visitor. A plain-HTTP loopback publishing origin in development uses `persona_owner_dev` (`HttpOnly`, `SameSite=Lax`, `Path=/`).
 - **Duplicate cookie names fail closed**: cookie readers inspect `r.CookiesNamed(...)` instead of first-match `r.Cookie(...)`. If a request carries more than one cookie with the active relevant name (in any order, in one or multiple `Cookie` headers), it is treated as tampered: hub admin treats the request as signed out (`401` / `logged_in: false`), and web shell selection falls back to the built-in Web UI.
@@ -2003,10 +2003,9 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   state, so the `Service` gains no field: the root makes it at each use through `s.inboxVisibility()`, whose `Host`
   over `platform.Base` the root answers in `inbox_visibility.go`. The `Host` asks the extension manager about a tool in
   its own words (the source it reads, whether its provider declares the boundary's preflight), so no root type is in
-  its signatures. The Inbox's side of the boundary stays in `inbox_visibility.go`, because it reads and writes the
-  Inbox's book under its lock and names the Inbox's item, book and write, which wait for the Inbox plan's steps S8 and
-  S9: an item's exclusion with its merged members, the quarantine, the check before a model reads an item, the reply
-  preview and the owner style's inbox checks. The root's integration tests of the boundary run it through a whole
+  its signatures. The Inbox's side of the boundary now lives in `inbox/assist/access`: an item's exclusion with its merged members, the
+  quarantine, the check before a model reads an item, the reply preview and the owner style's inbox checks. The root
+  `inbox_visibility.go` is the narrow Host adapter and the construction of the tool-call component. The root's integration tests of the boundary run it through a whole
   `Service` and stay in the root; the component's own tests run on a `platformtest.FakeBase`.
 - **The memory dreaming** is `assistant/memorydream` (#7891): the loop that settles the runs a restart or a lost reply
   left open and runs the two passes (the preferences pass, which turns the owner's new words in the idle main

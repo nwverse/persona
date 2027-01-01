@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
-"""Check that Android Release variants exclude debug/test projections without a device."""
+"""Check that Android Release variants exclude debug/test projections and sync exports without a device."""
 from __future__ import annotations
 
 import argparse
 import subprocess
 from pathlib import Path
+
+# Storage uses dispatch/drain, not its own JNI entry point. Pin the entire reviewed surface so a new
+# observer or a device instrumentation method cannot enter the app under a different name.
+RELEASE_JNI = {"Java_persona_core_rustcore_NativeBridge_" + name for name in (
+    "create", "dispatch", "drain", "drainLaunch", "flush", "destroy", "projectTurns",
+    "projectStreamChunks", "projectStreamRepair", "projectPlainOpenFence", "projectTaskIndex", "projectViewedImages",
+)}
 
 SHADOW_SYMBOLS = {
     "Java_persona_core_rustcore_NativeBridge_projectSort": "sort shadow",
@@ -12,8 +19,36 @@ SHADOW_SYMBOLS = {
     "Java_persona_core_rustcore_NativeBridge_projectState": "state replay",
     "Java_persona_core_rustcore_NativeBridge_projectEntries": "Assistant entries replay",
     "persona_core_project_entries": "Assistant entries C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectTriage": "To-do triage replay",
+    "persona_core_project_triage": "To-do triage C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectSidebarChats": "sidebar chats replay",
+    "persona_core_project_sidebar_chats": "sidebar chats C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectFoldChanges": "changed files replay",
+    "persona_core_project_fold_changes": "changed files C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectFoldSources": "web sources replay",
+    "persona_core_project_fold_sources": "web sources C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectBackgroundFold": "background fold replay",
+    "persona_core_project_background_fold": "background fold C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectSessionSearch": "session search replay",
+    "persona_core_project_session_search": "session search C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectChatSearch": "chat search replay",
+    "persona_core_project_chat_search": "chat search C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectInbox": "Inbox replay",
+    "persona_core_project_inbox": "Inbox C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectDeepLinks": "deep links replay",
+    "persona_core_project_deep_links": "deep links C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectSideFold": "side-session replay",
+    "persona_core_project_side_fold": "side-session C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectCardActions": "pending card replay",
+    "persona_core_project_card_actions": "pending card C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectModelNames": "model name replay",
+    "persona_core_project_model_names": "model name C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectFileKinds": "file kind replay",
+    "persona_core_project_file_kinds": "file kind C replay",
     "Java_persona_core_rustcore_NativeBridge_projectAnswer": "answer shadow",
     "Java_persona_core_rustcore_NativeBridge_displayAnswer": "answer shadow",
+    "Java_persona_core_rustcore_NativeBridge_sync": "sync shadow",
+    "persona_core_sync": "sync C entry point",
 }
 
 
@@ -24,16 +59,22 @@ def main() -> None:
     args = parser.parse_args()
     found = False
     libraries = sorted(args.root.glob("*/libpersona_core.so"))
-    if not libraries:
-        raise SystemExit(f"Release native guard found no libraries under {args.root}")
+    if {library.parent.name for library in libraries} != {"arm64-v8a", "x86_64"}:
+        raise SystemExit("Release native guard requires exactly arm64-v8a and x86_64")
+    for abi in ("arm64-v8a", "x86_64"):
+        if not (args.root / abi / "libpersona_core.so").is_file():
+            raise SystemExit(f"Release native guard missing library for {abi}")
     for library in libraries:
-        output = subprocess.check_output([str(args.readelf), "--dyn-syms", str(library)], text=True)
+        output = subprocess.check_output([str(args.readelf), "--dyn-syms", "--wide", str(library)], text=True)
         exported = sorted(symbol for symbol in SHADOW_SYMBOLS if symbol in output)
-        print(f"{library}: DEBUG-only exports={exported or 'none'}")
+        jni = {word for word in output.split() if word.startswith("Java_")}
+        print(f"{library}: reviewed JNI={len(jni)}, DEBUG-only exports={exported or 'none'}")
+        if jni != RELEASE_JNI:
+            raise SystemExit(f"{library}: unexpected JNI={sorted(jni - RELEASE_JNI)}, missing={sorted(RELEASE_JNI - jni)}")
         found |= bool(exported)
     if found:
-        raise SystemExit("Release Android native libraries must not export debug/test projections")
-    print("PASS: Release Android native libraries have no debug/test projection exports")
+        raise SystemExit("Release Android native libraries must not export debug/test projections or sync symbols")
+    print("PASS: Release Android native libraries have no debug/test projection or sync exports")
 
 
 if __name__ == "__main__":

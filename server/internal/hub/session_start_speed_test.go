@@ -60,7 +60,7 @@ func TestSessionStartServiceTierHTTPContract(t *testing.T) {
 		return map[string]any{}, nil
 	})
 	const body = `{"machine_id":"box","cwd":"/code","launcher":"codex","agent_type":"codex","service_tier":"ultrafast"}`
-	m := h.localMachine("box")
+	m := h.reg().MachineByID("box")
 	m.mu.Lock()
 	m.info.Protocol = nodeproto.Version
 	m.info.Capabilities = []string{nodeproto.SessionStartSpeed}

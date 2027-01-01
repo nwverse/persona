@@ -6,6 +6,9 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -60,11 +63,11 @@ func (n *Node) assistantAsideRPC(ctx context.Context, p assistantAsideParams) (a
 	}
 	parent, ok := n.sideParent(ctx, p.SessionID)
 	if !ok {
-		return assistantAsideResult{}, refusal("aside_unsupported", "This conversation is not on this computer's list", nil)
+		return assistantAsideResult{}, sessionexec.Refusal("aside_unsupported", "This conversation is not on this computer's list", nil)
 	}
 	agent, reason := n.asideRefusal(parent)
 	if reason != "" {
-		return assistantAsideResult{}, refusal("aside_unsupported", reason, nil)
+		return assistantAsideResult{}, sessionexec.Refusal("aside_unsupported", reason, nil)
 	}
 	side := n.cli(agent).(sideSource) // asideRefusal let it through
 	if copied, err := side.copySide(ctx, parent, p); copied != nil || err != nil {
@@ -142,7 +145,7 @@ func (c claudeCLI) copySide(ctx context.Context, parent proto.Session, p assista
 	if err == nil {
 		return &assistantAsideResult{SessionID: id, MidTurn: midTurn}, nil
 	}
-	if code := rpcCode(err); code == "fork_unsupported" || code == "fork_turn_running" {
+	if code := runtimeextras.RPCCode(err); code == "fork_unsupported" || code == "fork_turn_running" {
 		return nil, nil // its only turn still running, or a transcript the copy cannot read
 	}
 	return nil, err
@@ -167,19 +170,19 @@ func (c agyCLI) sideMode(id string) string { return c.n.assistantModeOf(id) }
 // A runtime's listed row may not name its launcher; the manager needs it to start the side on the same engine.
 func (c agyCLI) sideLauncher(s proto.Session) string {
 	if h := c.n.agyAsideRuntime(s); h != nil {
-		return firstNonEmpty(h.helloLauncher(), agyAgent)
+		return firstNonEmpty(h.HelloLauncher(), agyAgent)
 	}
 	return ""
 }
 
 // agyAsideRuntime is the assistant-capable Antigravity runtime behind conversation s, when it can run a side chat's
 // new conversation; nil for another engine, or an Antigravity runtime without caps.assistant.
-func (n *Node) agyAsideRuntime(s proto.Session) *runtimeConn {
-	h, _, _ := n.runtimes.belongs(s.SessionID)
+func (n *Node) agyAsideRuntime(s proto.Session) *runtimeowner.Conn {
+	h, _, _ := n.runtimes.Belongs(s.SessionID)
 	if h == nil && s.Launcher != "" {
 		h = n.assistantRuntime(s.Launcher)
 	}
-	if h == nil || !h.assistant() || h.agent() != agyAgent {
+	if h == nil || !h.Assistant() || h.Agent() != agyAgent {
 		return nil
 	}
 	return h
@@ -194,14 +197,11 @@ type assistantAsideLinkParams struct {
 // conversation, so the list folds it there. Only a conversation the node runs as a side chat is linked.
 func (n *Node) assistantAsideLinkRPC(_ context.Context, p assistantAsideLinkParams) (map[string]bool, error) {
 	if p.SessionID == "" || p.SideOf == "" || p.SessionID == p.SideOf {
-		return nil, refusal("aside_unsupported", "A side chat and its conversation are needed", nil)
+		return nil, sessionexec.Refusal("aside_unsupported", "A side chat and its conversation are needed", nil)
 	}
 	if n.assistantOrigin(p.SessionID) != originAside {
-		return nil, refusal("aside_unsupported", "That conversation is not a side chat", nil)
+		return nil, sessionexec.Refusal("aside_unsupported", "That conversation is not a side chat", nil)
 	}
 	n.markSide(p.SessionID, p.SideOf)
 	return map[string]bool{"ok": true}, nil
 }
-
-// Shared refusal for guest and closed-worker socket commands.
-const asideScriptRefusal = "this conversation cannot use this command"

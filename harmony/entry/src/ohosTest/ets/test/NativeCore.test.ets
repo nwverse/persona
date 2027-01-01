@@ -2,6 +2,8 @@ import { describe, it, expect } from '@ohos/hypium';
 import { util } from '@kit.ArkTS';
 import native from 'libpersona_core_ohos.so';
 import { nativeTestModuleContext } from './NativeContext';
+import { registerNativeCoreSync } from '../../../main/ets/platform/NativeCore';
+import { CoreSyncDriver, socketOpening, syncFrameMeta } from '../../../main/ets/core/CoreSyncDriver';
 import type { Action, ChatEvent, ChatPatch, ChatSnapshot, Effect, Request, WireBatch } from '../generated/Wire';
 import { decodeChatPatch, decodeEffect, encodeAction } from '../generated/Wire';
 
@@ -201,6 +203,25 @@ export default function nativeCoreTests(): void {
       }
       expect(cases).assertEqual(39);
       expect(steps).assertEqual(95);
+    });
+    it('sync_task_pool_reuses_the_native_handle_and_resumes_without_fallback', 0, async (): Promise<void> => {
+      expect(registerNativeCoreSync()).assertTrue();
+      let fallback = false;
+      const driver = CoreSyncDriver.open({ retry: (): void => {}, phase: (): void => {}, fallback: (): void => { fallback = true; } });
+      if (!driver) throw new Error('sync runtime unavailable');
+      try {
+        const open = socketOpening(await driver.step({ kind: 'connect', config: { hub: 1, credential: 1 } }));
+        if (!open) throw new Error('no native socket decision');
+        const frame: Record<string, Object> = { type: 'hello', event_stream: 'fixture', event_seq: 7 };
+        await driver.step({ kind: 'frame', generation: open.generation, meta: syncFrameMeta(frame) });
+        await driver.step({ kind: 'background' });
+        const resumed = socketOpening(await driver.step({ kind: 'foreground' }));
+        if (!resumed) throw new Error('no native resume decision');
+        expect(resumed.generation).assertEqual(open.generation + 2);
+        expect(resumed.query[1]).assertDeepEquals(['event_stream', 'fixture']);
+        expect(resumed.query[2]).assertDeepEquals(['event_seq', '7']);
+        expect(fallback).assertEqual(false);
+      } finally { driver.close(); }
     });
     it('a_repeated_item_is_one_update_and_close_is_idempotent', 0, async (): Promise<void> => {
       const chat = 'update';

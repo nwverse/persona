@@ -152,12 +152,12 @@ func TestDirectionFilingIgnoresSessionComputerOwnershipWhenSelectingManager(t *t
 			Body: []byte(`{"code":"session_not_found","error":"the default manager cannot see this session"}`)}, nil
 	})
 	owner := connectFakeManager(t, h, srv, ownerID) // its generic answer is 200, which must never be used here
-	if _, err := h.moveMachine(context.Background(), "mb", ownerID); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", ownerID); err != nil {
 		t.Fatal(err)
 	}
 	owner.report(t, "mb")
 	eventually(t, 5*time.Second, "the other manager owns mb", func() bool {
-		return h.machineOwner("mb") == ownerID && h.localMachine("mb") != nil
+		return h.reg().MachineOwner("mb") == ownerID && h.reg().MachineByID("mb") != nil
 	})
 
 	for _, tc := range []struct {

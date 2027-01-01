@@ -41,12 +41,12 @@ func reachHub(t *testing.T) (*Hub, string, *guardManager, *guardManager) {
 	}
 	a := connectGuardManager(t, h, srv.URL, assistantwire.AssistantID, answer("a", false))
 	b := connectGuardManager(t, h, srv.URL, "m-0b0b0b", answer("b", true))
-	if _, err := h.moveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}})
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"}})
-	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.localMachine("ma") != nil && h.localMachine("mb") != nil })
+	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.reg().MachineByID("ma") != nil && h.reg().MachineByID("mb") != nil })
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "ma", Sessions: []proto.Session{{MachineID: "ma", SessionID: "s3", Title: "A-SESSION"}}})
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "mb", Sessions: []proto.Session{{MachineID: "mb", SessionID: "b1", Title: "B-SESSION"}}})
 	for _, c := range []struct {
@@ -108,6 +108,10 @@ func TestAnExtensionsTokenActsOnlyAsItsManager(t *testing.T) {
 		name, method, path, body string
 		header                   map[string]string
 	}{
+		{"names A: skydive state", "GET", "/api/v1/skydive/state", "", namesA},
+		{"names A: skydive mode", "POST", "/api/v1/skydive/mode", "{}", namesA},
+		{"names A: skydive stop", "POST", "/api/v1/skydive/emergency-stop", "{}", namesA},
+		{"A's machine: skydive batch", "POST", "/api/v1/machines/ma/skydive/batch", "{}", nil},
 		{"names A: a merged list", "GET", "/api/v1/inbox", "", namesA},
 		{"names A: a paged list", "GET", "/api/v1/inbox/done", "", namesA},
 		{"names A by query: a manager route", "GET", "/api/v1/assistant?manager=assistant", "", nil},
@@ -406,7 +410,7 @@ func TestExtensionSelfMarketRefreshStaysOnTokenManager(t *testing.T) {
 // route checks its body/query.
 func TestEveryExtensionRouteIsBounded(t *testing.T) {
 	bounded := map[string]string{
-		"GET /api/v1/kb/{kind}": "manager", "GET /api/v1/kb/{kind}/{id}": "manager", "GET /api/v1/kb/chats/{id}/context": "manager",
+		"GET /api/v1/kb/{kind}": "manager", "GET /api/v1/kb/{kind}/{id}": "manager", "GET /api/v1/kb/chats/{id}/context": "manager", "GET /api/v1/skydive/state": "manager", "POST /api/v1/skydive/mode": "manager", "POST /api/v1/skydive/emergency-stop": "manager", "POST /api/v1/machines/{mid}/skydive/batch": "path",
 		"GET /api/v1/kb/chats/{id}/days/{day}": "manager", "GET /api/v1/kb/moments/{id}": "manager", "GET /api/v1/kb-search": "manager", "GET /api/v1/kb/recent": "manager", // relayed to the token's own manager; kb.read gates it and the read hides restricted entries
 		"PUT /api/v1/kb/{kind}/{id}": "manager", "PUT /api/v1/kb/docs/{id}/content": "manager",
 		"GET /api/v1/inbox": "manager", "GET /api/v1/inbox/done": "manager", "GET /api/v1/inbox/done/days": "manager", "GET /api/v1/inbox/{id}": "manager", "GET /api/v1/inbox/mutes": "manager",
@@ -604,7 +608,7 @@ func newExtensionSocketHub(t *testing.T) *Hub {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "mac", Name: "mac", Kind: "local"})
 	m.sessions = []proto.Session{{MachineID: "mac", SessionID: "conv"}}
-	h.machines, h.byID["mac"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("mac", m)
 	return h
 }
 

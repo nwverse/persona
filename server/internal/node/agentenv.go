@@ -4,8 +4,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/larkgate/approval"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 )
@@ -28,38 +29,14 @@ func envValue(env []string, k string) string {
 // node generates for its Agents (mcp.json, the hooks: generatedFiles) name the directory too, for a shell that takes
 // neither.
 
-// assistantOnlyEnv is what an Agent never takes over from its pane: what the node gives the assistant's processes alone
-// (assistant_start.go, assistant_codex_spawn.go, assistant_mcp.go, assistant/guest, larkgate_env.go), and what a
-// running Claude Code sets for every program it runs, marking it as that Claude's. The older spelling of each Persona
-// variable goes too (assistantOnlyEnvNames). An Agent that wants CLAUDE_CODE_AUTO_COMPACT_WINDOW or ENABLE_TOOL_SEARCH
-// gets them from its launcher or Claude Code's settings, not from the pane.
-var assistantOnlyEnv = []string{
-	modelSourceEnv, modelswitch.ModelSourceBinEnv,
-	"PERSONA_ASSISTANT", "PERSONA_ASSISTANT_BIN", "PERSONA_SESSION_ID", "PERSONA_SPACE", trackKindEnv, categoriesEnv, categoriesFileEnv, "PERSONA_GUEST",
-	"PERSONA_MAIN_WRITE_BOUNDARY", "PERSONA_DISPATCH_READONLY", // only the main conversation or a readonly dispatch sets these for its own hooks
-	"CLAUDE_CODE_AUTO_COMPACT_WINDOW", "ENABLE_TOOL_SEARCH",
-	"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
-	"CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_EFFORT",
-	"CLAUDE_PID", "CLAUDE_PLUGIN_DATA",
-}
-
 // startupOnlyEnv is what a start tab's shell is given only for its startup files (startShellEnv, startenv.go): the
 // typed start line unsets it again, so the Agent, and the shell the tab keeps once it exits, have the environment
 // the user's own terminals have; the Agent mark the tab also starts with (agentMarkEnv) stays. Nothing an Agent's own
 // shells read: they are not interactive and load none of those frameworks.
 var startupOnlyEnv = []string{"DISABLE_AUTO_UPDATE", "DISABLE_UPDATE_PROMPT", "ZSH_DISABLE_COMPFIX", "POWERLEVEL9K_DISABLE_CONFIGURATION_WIZARD"}
 
-// assistantOnlyEnvNames is assistantOnlyEnv with each Persona variable's older spelling after it.
 func assistantOnlyEnvNames() []string {
-	var out []string
-	for _, k := range assistantOnlyEnv {
-		current, legacy := compat.EnvNames(k)
-		out = append(out, current)
-		if legacy != current {
-			out = append(out, legacy)
-		}
-	}
-	return out
+	return modelswitch.AssistantEnvNames(approval.TrackKindEnv, categoriesEnv)
 }
 
 // rootAssign is `PERSONA_HOME=<dir> `, quoted with q: in front of a command another process runs (a pane's shell,
@@ -90,7 +67,7 @@ func (n *Node) agentCommand(cmd string, q func(string) string, shells ...string)
 }
 
 func (n *Node) agentCommandWithOpGuard(cmd string, q func(string) string, opGuard bool, shells ...string) string {
-	if n.dir == "" || !takesAssign(shells...) {
+	if n.dir == "" || !classic.TakesAssign(shells...) {
 		return cmd
 	}
 	fish := false

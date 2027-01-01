@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// A message sent from the phone shows as a pending bubble until its copy in the transcript arrives (ChatStore.merge).
 @MainActor

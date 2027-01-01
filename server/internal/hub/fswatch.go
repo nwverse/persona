@@ -60,7 +60,7 @@ func cleanFsWatch(cwd string, paths []string, git bool) fsWatchReq {
 // the computer's own id, which fsWatchSync and fsChanged look it up by, so an absorbed id reaches the node too; and by
 // the id asked with, so panels of one page that watch a folder by both ids keep their own sets and events.
 func (h *Hub) fsWatchSet(c *client, machineID string, req fsWatchReq) {
-	m := h.localMachine(machineID)
+	m := h.reg().MachineByID(machineID)
 	if m == nil {
 		return
 	}
@@ -215,7 +215,7 @@ func (h *Hub) fsWatchRelease(c *client) {
 	c.fsw = nil
 	c.mu.Unlock()
 	for id := range ids {
-		if m := h.localMachine(id); m != nil {
+		if m := h.reg().MachineByID(id); m != nil {
 			h.queueFSWatchSync(m)
 		}
 	}
@@ -285,9 +285,9 @@ func (h *Hub) fsWatchClients() []*client {
 // node connection forced a resend. A node from before this (no fs.watch) answers with an error that is only logged,
 // the panels then refresh by hand as they always did.
 func (h *Hub) fsWatchSync(m *Machine) {
-	if h.localMachine(m.cfg.ID) != m {
+	if h.reg().MachineByID(m.cfg.ID) != m {
 		h.markFSWatchForce(m.cfg.ID)
-		if current := h.localMachine(m.cfg.ID); current != nil {
+		if current := h.reg().MachineByID(m.cfg.ID); current != nil {
 			h.queueFSWatchSync(current)
 		}
 		return // a removed instance has no union of its own to send any more
@@ -309,7 +309,7 @@ func (h *Hub) fsWatchSync(m *Machine) {
 	}
 	p.Generation = h.nextFSWatchGeneration(m.cfg.ID)
 	err := m.call(ctx, "fs.watch", p, nil)
-	if current := h.localMachine(m.cfg.ID); current != m {
+	if current := h.reg().MachineByID(m.cfg.ID); current != m {
 		h.markFSWatchForce(m.cfg.ID)
 		if current != nil {
 			// The old in-flight call may still have landed on the recreated node. It cannot be unsent, so the current

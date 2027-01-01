@@ -40,24 +40,24 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 		// Clean static command is allowed without card in default mode.
 		nDef, fhDef, _, workDef := newBypassScriptPolicyTestNode(t, policy, proto.ModeDefault, false)
 		resStatic := autoApproveCheck(t, nDef, workDef, `node /opt/tools/mycli.js inspect item1`)
-		if resStatic.decision != "allow" || len(fhDef.interactions()) != 0 {
-			t.Fatalf("static allow in default: decision=%q cards=%d, want allow/0", resStatic.decision, len(fhDef.interactions()))
+		if resStatic.Decision() != "allow" || len(fhDef.interactions()) != 0 {
+			t.Fatalf("static allow in default: decision=%q cards=%d, want allow/0", resStatic.Decision(), len(fhDef.interactions()))
 		}
 
 		// P0 regression: dynamic command attack (`mycli ok; "$CMD" im +messages-send ...`) MUST fail closed
 		// for custom allow rules in default mode (raises approval card instead of returning allow).
 		nAtk, fhAtk, _, workAtk := newBypassScriptPolicyTestNode(t, policy, proto.ModeDefault, false)
 		resAtk := autoApproveCheck(t, nAtk, workAtk, dynamicConnectorAttack)
-		if resAtk.decision == "allow" || len(fhAtk.interactions()) != 1 {
+		if resAtk.Decision() == "allow" || len(fhAtk.interactions()) != 1 {
 			t.Fatalf("default mode dynamic attack must fail closed with 1 card: decision=%q cards=%d",
-				resAtk.decision, len(fhAtk.interactions()))
+				resAtk.Decision(), len(fhAtk.interactions()))
 		}
 		// Dynamic variable loop also fails closed for rules.allow in default mode.
 		nLoop, fhLoop, _, workLoop := newBypassScriptPolicyTestNode(t, policy, proto.ModeDefault, false)
 		resLoop := autoApproveCheck(t, nLoop, workLoop, dynamicLoopCmd)
-		if resLoop.decision == "allow" || len(fhLoop.interactions()) != 1 {
+		if resLoop.Decision() == "allow" || len(fhLoop.interactions()) != 1 {
 			t.Fatalf("default mode dynamic loop must fail closed for rules.allow: decision=%q cards=%d",
-				resLoop.decision, len(fhLoop.interactions()))
+				resLoop.Decision(), len(fhLoop.interactions()))
 		}
 
 		// Bare-name executable allow rule must allow bare `mycli` in default mode, while rejecting
@@ -68,14 +68,14 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 			},
 		}
 		nBare, fhBare, _, workBare := newBypassScriptPolicyTestNode(t, bareExecPolicy, proto.ModeDefault, false)
-		if res := autoApproveCheck(t, nBare, workBare, `mycli status`); res.decision != "allow" || len(fhBare.interactions()) != 0 {
-			t.Fatalf("bare mycli allow in default: decision=%q cards=%d, want allow/0", res.decision, len(fhBare.interactions()))
+		if res := autoApproveCheck(t, nBare, workBare, `mycli status`); res.Decision() != "allow" || len(fhBare.interactions()) != 0 {
+			t.Fatalf("bare mycli allow in default: decision=%q cards=%d, want allow/0", res.Decision(), len(fhBare.interactions()))
 		}
 		for _, bypassAttempt := range []string{`./mycli status`, `/tmp/x/mycli status`, `PATH=/tmp/evil mycli status`} {
 			nTry, fhTry, _, workTry := newBypassScriptPolicyTestNode(t, bareExecPolicy, proto.ModeDefault, false)
 			resTry := autoApproveCheck(t, nTry, workTry, bypassAttempt)
-			if resTry.decision == "allow" || len(fhTry.interactions()) != 0 {
-				t.Fatalf("bare allow must not match %q: decision=%q cards=%d", bypassAttempt, resTry.decision, len(fhTry.interactions()))
+			if resTry.Decision() == "allow" || len(fhTry.interactions()) != 0 {
+				t.Fatalf("bare allow must not match %q: decision=%q cards=%d", bypassAttempt, resTry.Decision(), len(fhTry.interactions()))
 			}
 		}
 
@@ -84,8 +84,8 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 		for _, smugCmd := range []string{`mycli ok && other-command`, `mycli ok && other-command mycli`, `rm -rf mycli`} {
 			nSmug, fhSmug, _, workSmug := newBypassScriptPolicyTestNode(t, policy, proto.ModeDefault, false)
 			resSmug := autoApproveCheck(t, nSmug, workSmug, smugCmd)
-			if resSmug.decision == "allow" {
-				t.Fatalf("regex allow must not allow smuggling %q: decision=%q cards=%d", smugCmd, resSmug.decision, len(fhSmug.interactions()))
+			if resSmug.Decision() == "allow" {
+				t.Fatalf("regex allow must not allow smuggling %q: decision=%q cards=%d", smugCmd, resSmug.Decision(), len(fhSmug.interactions()))
 			}
 		}
 
@@ -99,19 +99,19 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 		}
 		nCombo, fhCombo, _, workCombo := newBypassScriptPolicyTestNode(t, combinedPolicy, proto.ModeBypass, false)
 		resComboLoop := autoApproveCheck(t, nCombo, workCombo, dynamicLoopCmd)
-		if resComboLoop.decision != "allow" || len(fhCombo.interactions()) != 0 {
+		if resComboLoop.Decision() != "allow" || len(fhCombo.interactions()) != 0 {
 			t.Fatalf("full access + rules on dynamic loop: decision=%q cards=%d, want allow/0",
-				resComboLoop.decision, len(fhCombo.interactions()))
+				resComboLoop.Decision(), len(fhCombo.interactions()))
 		}
 		resComboDeny := autoApproveCheck(t, nCombo, workCombo, `F=--force; git push "$F" origin main`)
-		if resComboDeny.decision != "deny" || len(fhCombo.interactions()) != 0 {
+		if resComboDeny.Decision() != "deny" || len(fhCombo.interactions()) != 0 {
 			t.Fatalf("const-var force push under full access+rules: decision=%q cards=%d, want deny/0",
-				resComboDeny.decision, len(fhCombo.interactions()))
+				resComboDeny.Decision(), len(fhCombo.interactions()))
 		}
 		resComboRmF := autoApproveCheck(t, nCombo, workCombo, `rm -f /tmp/demo`)
-		if resComboRmF.decision != "deny" || resComboRmF.reason != "rm -f blocked" || len(fhCombo.interactions()) != 0 {
+		if resComboRmF.Decision() != "deny" || resComboRmF.Reason() != "rm -f blocked" || len(fhCombo.interactions()) != 0 {
 			t.Fatalf("bare rm -f caught by /bin/rm prefix under full access: decision=%q reason=%q cards=%d",
-				resComboRmF.decision, resComboRmF.reason, len(fhCombo.interactions()))
+				resComboRmF.Decision(), resComboRmF.Reason(), len(fhCombo.interactions()))
 		}
 
 		// Configurable executables tool lists work uniformly for both allowlist pipelines (default mode)
@@ -123,20 +123,20 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 			},
 		}
 		nDefTools, fhDefTools, _, workDefTools := newBypassScriptPolicyTestNode(t, toolListPolicy, proto.ModeDefault, false)
-		if res := autoApproveCheck(t, nDefTools, workDefTools, `git status && go test ./... | rg PASS`); res.decision != "allow" || len(fhDefTools.interactions()) != 0 {
-			t.Fatalf("allow-dev-tools pipeline in default: decision=%q cards=%d, want allow/0", res.decision, len(fhDefTools.interactions()))
+		if res := autoApproveCheck(t, nDefTools, workDefTools, `git status && go test ./... | rg PASS`); res.Decision() != "allow" || len(fhDefTools.interactions()) != 0 {
+			t.Fatalf("allow-dev-tools pipeline in default: decision=%q cards=%d, want allow/0", res.Decision(), len(fhDefTools.interactions()))
 		}
-		if res := autoApproveCheck(t, nDefTools, workDefTools, `git status && rm -f /tmp/demo`); res.decision != "deny" || res.reason != "Destructive tool blocked." {
-			t.Fatalf("deny-destructive-tools in default: decision=%q reason=%q", res.decision, res.reason)
+		if res := autoApproveCheck(t, nDefTools, workDefTools, `git status && rm -f /tmp/demo`); res.Decision() != "deny" || res.Reason() != "Destructive tool blocked." {
+			t.Fatalf("deny-destructive-tools in default: decision=%q reason=%q", res.Decision(), res.Reason())
 		}
 		nBypTools, fhBypTools, _, workBypTools := newBypassScriptPolicyTestNode(t, toolListPolicy, proto.ModeBypass, false)
 		for _, badTool := range []string{`rm -f /tmp/demo`, `dd if=/dev/zero of=/tmp/x bs=1 count=1`, `shred -u /tmp/x`} {
-			if res := autoApproveCheck(t, nBypTools, workBypTools, badTool); res.decision != "deny" || len(fhBypTools.interactions()) != 0 {
-				t.Fatalf("deny-destructive-tools in full access (%q): decision=%q cards=%d", badTool, res.decision, len(fhBypTools.interactions()))
+			if res := autoApproveCheck(t, nBypTools, workBypTools, badTool); res.Decision() != "deny" || len(fhBypTools.interactions()) != 0 {
+				t.Fatalf("deny-destructive-tools in full access (%q): decision=%q cards=%d", badTool, res.Decision(), len(fhBypTools.interactions()))
 			}
 		}
-		if res := autoApproveCheck(t, nBypTools, workBypTools, `ls -la && git status`); res.decision == "deny" || len(fhBypTools.interactions()) != 0 {
-			t.Fatalf("ordinary commands in full access with denylist: decision=%q cards=%d", res.decision, len(fhBypTools.interactions()))
+		if res := autoApproveCheck(t, nBypTools, workBypTools, `ls -la && git status`); res.Decision() == "deny" || len(fhBypTools.interactions()) != 0 {
+			t.Fatalf("ordinary commands in full access with denylist: decision=%q cards=%d", res.Decision(), len(fhBypTools.interactions()))
 		}
 	})
 
@@ -167,8 +167,8 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 			}
 			// Harmless 2>&1 and > /dev/null still pass with 0 cards.
 			for _, okCmd := range []string{`git status 2>&1`, `git status > /dev/null`} {
-				if res := autoApproveCheck(t, nDef, workDef, okCmd); res.decision != "allow" || len(fhDef.interactions()) != 0 {
-					t.Fatalf("%s (%q): decision=%q cards=%d, want allow/0", ac.name, okCmd, res.decision, len(fhDef.interactions()))
+				if res := autoApproveCheck(t, nDef, workDef, okCmd); res.Decision() != "allow" || len(fhDef.interactions()) != 0 {
+					t.Fatalf("%s (%q): decision=%q cards=%d, want allow/0", ac.name, okCmd, res.Decision(), len(fhDef.interactions()))
 				}
 			}
 			// Static write redirections must never be allowed by custom allow rules.
@@ -177,8 +177,8 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 				`git status >> /tmp/out.log`,
 				`git status > ` + sshLink,
 			} {
-				if res := autoApproveCheck(t, nDef, workDef, badCmd); res.decision == "allow" {
-					t.Fatalf("%s must not allow static write redir %q: decision=%q", ac.name, badCmd, res.decision)
+				if res := autoApproveCheck(t, nDef, workDef, badCmd); res.Decision() == "allow" {
+					t.Fatalf("%s must not allow static write redir %q: decision=%q", ac.name, badCmd, res.Decision())
 				}
 			}
 		}
@@ -213,14 +213,14 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 			`PATH=` + aliasDir + ` del -f /tmp/demo`,
 			`env PATH=` + aliasDir + ` del -f /tmp/demo`,
 		} {
-			if res := autoApproveCheck(t, nByp, workByp, cmd); res.decision != "deny" || res.reason != "rm blocked" || len(fhByp.interactions()) != 0 {
-				t.Fatalf("full access symlink alias (%q): decision=%q reason=%q cards=%d, want deny/0", cmd, res.decision, res.reason, len(fhByp.interactions()))
+			if res := autoApproveCheck(t, nByp, workByp, cmd); res.Decision() != "deny" || res.Reason() != "rm blocked" || len(fhByp.interactions()) != 0 {
+				t.Fatalf("full access symlink alias (%q): decision=%q reason=%q cards=%d, want deny/0", cmd, res.Decision(), res.Reason(), len(fhByp.interactions()))
 			}
 		}
 		// Ambient PATH bare-name alias blocked in Full access.
 		t.Setenv("PATH", aliasDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-		if res := autoApproveCheck(t, nByp, workByp, `del -f /tmp/demo`); res.decision != "deny" || res.reason != "rm blocked" || len(fhByp.interactions()) != 0 {
-			t.Fatalf("full access ambient PATH symlink alias: decision=%q reason=%q cards=%d, want deny/0", res.decision, res.reason, len(fhByp.interactions()))
+		if res := autoApproveCheck(t, nByp, workByp, `del -f /tmp/demo`); res.Decision() != "deny" || res.Reason() != "rm blocked" || len(fhByp.interactions()) != 0 {
+			t.Fatalf("full access ambient PATH symlink alias: decision=%q reason=%q cards=%d, want deny/0", res.Decision(), res.Reason(), len(fhByp.interactions()))
 		}
 	})
 
@@ -234,8 +234,8 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 		}
 		nDeny, fhDeny, _, workDeny := newBypassScriptPolicyTestNode(t, policyDeny, proto.ModeBypass, false)
 		res := autoApproveCheck(t, nDeny, workDeny, `mycli ok && lark-cli im +chat-messages-list --chat-id oc_1`)
-		if res.decision != "deny" || res.reason != "lark-cli blocked by rule" || len(fhDeny.interactions()) != 0 {
-			t.Fatalf("ineligible allow shadowed deny: decision=%q reason=%q cards=%d", res.decision, res.reason, len(fhDeny.interactions()))
+		if res.Decision() != "deny" || res.Reason() != "lark-cli blocked by rule" || len(fhDeny.interactions()) != 0 {
+			t.Fatalf("ineligible allow shadowed deny: decision=%q reason=%q cards=%d", res.Decision(), res.Reason(), len(fhDeny.interactions()))
 		}
 
 		// [allow(mycli), confirm(lark-cli)] in Full access MUST raise confirm card.
@@ -248,8 +248,8 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 		nConf, fhConf, _, workConf := newBypassScriptPolicyTestNode(t, policyConfirm, proto.ModeBypass, false)
 		fhConf.answer = answerYes
 		res = autoApproveCheck(t, nConf, workConf, `mycli ok && lark-cli im +chat-messages-list --chat-id oc_1`)
-		if res.decision != "allow" || len(fhConf.interactions()) != 1 {
-			t.Fatalf("ineligible allow shadowed confirm: decision=%q cards=%d, want allow after 1 card", res.decision, len(fhConf.interactions()))
+		if res.Decision() != "allow" || len(fhConf.interactions()) != 1 {
+			t.Fatalf("ineligible allow shadowed confirm: decision=%q cards=%d, want allow after 1 card", res.Decision(), len(fhConf.interactions()))
 		}
 	})
 
@@ -276,8 +276,8 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 			`g"i"t push --"f"orce origin main`,
 		} {
 			res := autoApproveCheck(t, n, work, cmd)
-			if res.decision != "deny" || len(fh.interactions()) != 0 || res.reason != "Force push is blocked by policy." {
-				t.Fatalf("cmd=%q: decision=%q reason=%q cards=%d", cmd, res.decision, res.reason, len(fh.interactions()))
+			if res.Decision() != "deny" || len(fh.interactions()) != 0 || res.Reason() != "Force push is blocked by policy." {
+				t.Fatalf("cmd=%q: decision=%q reason=%q cards=%d", cmd, res.Decision(), res.Reason(), len(fh.interactions()))
 			}
 		}
 		for _, rmCmd := range []string{
@@ -288,15 +288,15 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 			`echo ok && rm -f /tmp/demo`,
 		} {
 			res := autoApproveCheck(t, n, work, rmCmd)
-			if res.decision != "deny" || len(fh.interactions()) != 0 || res.reason != "Forced rm is blocked by policy." {
-				t.Fatalf("rmCmd=%q: decision=%q reason=%q cards=%d", rmCmd, res.decision, res.reason, len(fh.interactions()))
+			if res.Decision() != "deny" || len(fh.interactions()) != 0 || res.Reason() != "Forced rm is blocked by policy." {
+				t.Fatalf("rmCmd=%q: decision=%q reason=%q cards=%d", rmCmd, res.Decision(), res.Reason(), len(fh.interactions()))
 			}
 		}
 
 		// 2. Redirection into protected prod path denied with 0 cards.
 		resRedir := autoApproveCheck(t, n, work, "echo x > "+filepath.Join(prodDir, "config"))
-		if resRedir.decision != "deny" || len(fh.interactions()) != 0 || resRedir.reason != "Prod writes are blocked." {
-			t.Fatalf("redir into prod: decision=%q reason=%q cards=%d", resRedir.decision, resRedir.reason, len(fh.interactions()))
+		if resRedir.Decision() != "deny" || len(fh.interactions()) != 0 || resRedir.Reason() != "Prod writes are blocked." {
+			t.Fatalf("redir into prod: decision=%q reason=%q cards=%d", resRedir.Decision(), resRedir.Reason(), len(fh.interactions()))
 		}
 
 		// 3. Unresolved dynamic flag & conditional branch overwrite conservatively raise confirm cards even under Full access.
@@ -306,9 +306,9 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 			`F=--force; true || F=safe; git push "$F" origin main`,
 		} {
 			resDyn := autoApproveCheck(t, n, work, dynCmd)
-			if resDyn.decision != "allow" || len(fh.interactions()) != i+1 {
+			if resDyn.Decision() != "allow" || len(fh.interactions()) != i+1 {
 				t.Fatalf("dynamic/conditional flag (%q): decision=%q cards=%d, want allow after card %d",
-					dynCmd, resDyn.decision, len(fh.interactions()), i+1)
+					dynCmd, resDyn.Decision(), len(fh.interactions()), i+1)
 			}
 		}
 
@@ -322,18 +322,18 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 		} {
 			resDynPath := autoApproveCheck(t, n, work, dynPathCmd)
 			wantCards := 4 + idx
-			if resDynPath.decision != "allow" || len(fh.interactions()) != wantCards {
+			if resDynPath.Decision() != "allow" || len(fh.interactions()) != wantCards {
 				t.Fatalf("dynamic path (%q): decision=%q cards=%d, want allow after card %d",
-					dynPathCmd, resDynPath.decision, len(fh.interactions()), wantCards)
+					dynPathCmd, resDynPath.Decision(), len(fh.interactions()), wantCards)
 			}
 		}
 
 		// 5. Custom confirm raises a phone card even in Full access.
 		resConfirm := autoApproveCheck(t, n, work, `kubectl apply -f prod.yaml`)
 		cards := fh.interactions()
-		if resConfirm.decision != "allow" || len(cards) != 8 {
+		if resConfirm.Decision() != "allow" || len(cards) != 8 {
 			t.Fatalf("custom confirm under full access: decision=%q cards=%d, want allow after 8th card",
-				resConfirm.decision, len(cards))
+				resConfirm.Decision(), len(cards))
 		}
 		if !strings.Contains(cards[7].Summary, "[confirm-kube-apply]") || !strings.Contains(cards[7].Summary, "Cluster change needs confirmation.") {
 			t.Fatalf("confirm card summary missing rule label/reason: %q", cards[7].Summary)
@@ -348,9 +348,9 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 		}, proto.ModeBypass, false)
 		fhGitExec.answer = answerYes
 		resDynExec := autoApproveCheck(t, nGitExec, workGitExec, `"$GIT" push --force origin main`)
-		if resDynExec.decision != "allow" || len(fhGitExec.interactions()) != 1 {
+		if resDynExec.Decision() != "allow" || len(fhGitExec.interactions()) != 1 {
 			t.Fatalf("single-executable dynamic command under full access: decision=%q cards=%d, want 1 card",
-				resDynExec.decision, len(fhGitExec.interactions()))
+				resDynExec.Decision(), len(fhGitExec.interactions()))
 		}
 	})
 
@@ -364,15 +364,15 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 		fh.answer = answerYes
 		api := newFakeAPI(t)
 		n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].Env[c.Gates[0].BaseEnv] = api.URL })
-		t.Cleanup(n.gates().Close)
+		t.Cleanup(n.commandLink().Proxy().Close)
 		res := autoApproveCheck(t, n, work, `ol POST /conversations/c1/messages '{"text":"hi"}'`)
-		if res.decision != "allow" || len(fh.interactions()) != 1 {
-			t.Fatalf("proxied confirm: decision=%q cards=%d, want allow after 1 card", res.decision, len(fh.interactions()))
+		if res.Decision() != "allow" || len(fh.interactions()) != 1 {
+			t.Fatalf("proxied confirm: decision=%q cards=%d, want allow after 1 card", res.Decision(), len(fh.interactions()))
 		}
-		if got := n.gates().Pending(); len(got) != 1 {
+		if got := n.commandLink().Proxy().Pending(); len(got) != 1 {
 			t.Fatalf("%d one-use proxy grants after custom confirm approval, want 1", len(got))
 		}
-		base, release, err := n.gates().OpenIn("ol", testThread, true, false) // in a space only this conversation's grant counts
+		base, release, err := n.commandLink().Proxy().OpenIn("ol", testThread, true, false) // in a space only this conversation's grant counts
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -384,7 +384,7 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 		if got := api.requests(); len(got) != 1 || got[0].Method != "POST" || got[0].Path != path || got[0].Body != `{"text":"hi"}` {
 			t.Fatalf("the API got %+v", got)
 		}
-		if got := n.gates().Pending(); len(got) != 0 {
+		if got := n.commandLink().Proxy().Pending(); len(got) != 0 {
 			t.Fatalf("%d grants left after the approved write", len(got))
 		}
 	})
@@ -400,20 +400,20 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 
 		// Compound smuggling (`mycli ok && rm -rf /tmp/demo`) must not match either executable or regex allow.
 		resSmuggle := autoApproveCheck(t, n, work, `mycli ok && rm -rf /tmp/demo`)
-		if resSmuggle.decision == "allow" || len(fh.interactions()) != 0 {
-			t.Fatalf("compound smuggling must not match allow: decision=%q cards=%d", resSmuggle.decision, len(fh.interactions()))
+		if resSmuggle.Decision() == "allow" || len(fh.interactions()) != 0 {
+			t.Fatalf("compound smuggling must not match allow: decision=%q cards=%d", resSmuggle.Decision(), len(fh.interactions()))
 		}
 
 		// Command touching lark-cli must NOT be allowed by custom regex allow; connector_gate still asks.
 		resConnector := autoApproveCheck(t, n, work, `mycli ok && lark-cli im +messages-send --chat-id oc_1 --text hi`)
-		if len(fh.interactions()) != 1 || resConnector.decision == "allow" {
-			t.Fatalf("custom allow must never bypass connector_gate: decision=%q cards=%d", resConnector.decision, len(fh.interactions()))
+		if len(fh.interactions()) != 1 || resConnector.Decision() == "allow" {
+			t.Fatalf("custom allow must never bypass connector_gate: decision=%q cards=%d", resConnector.Decision(), len(fh.interactions()))
 		}
 
 		// Command touching credentials (~/.lark-cli) is denied at Level 1 before custom rules.
 		resCred := autoApproveCheck(t, n, work, `cat ~/.lark-cli/config.json && mycli ok`)
-		if resCred.decision != "deny" {
-			t.Fatalf("credential redline must deny before custom allow: decision=%q reason=%q", resCred.decision, resCred.reason)
+		if resCred.Decision() != "deny" {
+			t.Fatalf("credential redline must deny before custom allow: decision=%q reason=%q", resCred.Decision(), resCred.Reason())
 		}
 	})
 
@@ -426,8 +426,8 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 		assertClampedDefault := func(t *testing.T, label string, n *Node, fh *fakeHub, cwd string) {
 			t.Helper()
 			res := autoApproveCheck(t, n, cwd, `mycli status`)
-			if res.decision == "allow" {
-				t.Fatalf("%s: custom allow rule must be clamped, got decision=%q cards=%d", label, res.decision, len(fh.interactions()))
+			if res.Decision() == "allow" {
+				t.Fatalf("%s: custom allow rule must be clamped, got decision=%q cards=%d", label, res.Decision(), len(fh.interactions()))
 			}
 		}
 
@@ -441,7 +441,7 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 
 		// Remote runtime
 		nRemote, fhRemote, _, workRemote := newBypassScriptPolicyTestNode(t, policy, proto.ModeDefault, false)
-		nRemote.gates().MarkRemote(testThread)
+		nRemote.commandLink().Proxy().MarkRemote(testThread)
 		assertClampedDefault(t, "remote", nRemote, fhRemote, workRemote)
 
 		// Guest
@@ -463,8 +463,8 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 			t.Fatal(err)
 		}
 		resInv := autoApproveCheck(t, nInv, workInv, dynamicConnectorAttack)
-		if resInv.decision != "deny" || len(fhInv.interactions()) != 0 {
-			t.Fatalf("invalidated node must fail closed to deny, got decision=%q cards=%d", resInv.decision, len(fhInv.interactions()))
+		if resInv.Decision() != "deny" || len(fhInv.interactions()) != 0 {
+			t.Fatalf("invalidated node must fail closed to deny, got decision=%q cards=%d", resInv.Decision(), len(fhInv.interactions()))
 		}
 	})
 }
@@ -639,13 +639,13 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "runtime row bypass", func() bool {
-			row, _, ok := n.runtimes.rowOf(sid)
+			row, _, ok := n.runtimes.RowOf(sid)
 			return ok && row.PermissionMode == proto.ModeBypass
 		})
 
 		setPolicy := func(p proto.CommandGatePolicy) {
 			n.mu.Lock()
-			n.setPolicy(proto.AssistantLark{Policy: p}, n.policy.Snapshot().FetchedAt())
+			n.setPolicy(proto.AssistantLark{Policy: p}, n.commands.Policy().Snapshot().FetchedAt())
 			n.setPolicy(n.policyConfig(), time.Now().Add(time.Hour))
 
 			n.mu.Unlock()
@@ -778,7 +778,7 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 		// 5. P0 regression: dynamic command attack MUST fail closed and open a card in default mode.
 		cfgAllow := olCfg()
 		cfgAllow.Policy = allowOnlyPolicy
-		n.setPolicy(cfgAllow, n.policy.Snapshot().FetchedAt())
+		n.setPolicy(cfgAllow, n.commands.Policy().Snapshot().FetchedAt())
 		fh.answer = func(proto.Interaction) proto.Resolution {
 			no := false
 			return proto.Resolution{Allow: &no}
@@ -822,13 +822,13 @@ func TestCustomRulesSurviveAnInvalidRule(t *testing.T) {
 				cards += raised
 				got := "runs" // the gate has no objection
 				switch {
-				case raised > 0 && res.decision != "allow":
+				case raised > 0 && res.Decision() != "allow":
 					got = "card"
-				case res.decision == "deny":
+				case res.Decision() == "deny":
 					got = "refused"
 				}
 				if got != tc.want {
-					t.Errorf("%q: got %s (decision=%q cards=%d), want %s", tc.command, got, res.decision, raised, tc.want)
+					t.Errorf("%q: got %s (decision=%q cards=%d), want %s", tc.command, got, res.Decision(), raised, tc.want)
 				}
 			}
 			if got := strings.Count(logged.String(), "assistant.command_gate.rules: rules[2] (\""+invalid.Name+"\")"); got != 1 {

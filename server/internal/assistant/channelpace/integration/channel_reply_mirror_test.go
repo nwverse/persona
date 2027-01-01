@@ -174,7 +174,7 @@ func (h *channelReplyMirrorHub) snapshotFeishuPosts() []map[string]any {
 	return slices.Clone(h.feishuPosts)
 }
 
-func newMirrorTestService(t *testing.T, hub *channelReplyMirrorHub, anchors channelroute.Anchors) *assistant.Service {
+func newMirrorTestService(t *testing.T, hub *channelReplyMirrorHub, anchors channel.Anchors) *assistant.Service {
 	t.Helper()
 	store := &platformtest.ChannelStore{}
 	seedSettings(t, store)
@@ -245,7 +245,7 @@ func TestChannelReplySuppressesDuplicateMirrorAndRelayOmitsAskedElsewhere(t *tes
 		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: relayText, Source: convSrc},
 		{ID: "a1", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: wrapUp},
 	}
-	anchors := channelroute.Anchors(nil).With(machine, "m1", assistantwire.ChannelAnchor{
+	anchors := channel.Anchors(nil).With(machine, "m1", assistantwire.ChannelAnchor{
 		Contribution: "chat_a", ReplyTo: "msg-a-1", Private: true, Sequence: 1,
 	})
 	hub := newChannelReplyMirrorHub(items, true)
@@ -305,7 +305,7 @@ func TestFailedChannelReplyDoesNotSuppressMirror(t *testing.T) {
 		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: relayText, Source: convSrc},
 		{ID: "a1", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: wrapUp},
 	}
-	anchors := channelroute.Anchors(nil).With(machine, "m1", assistantwire.ChannelAnchor{
+	anchors := channel.Anchors(nil).With(machine, "m1", assistantwire.ChannelAnchor{
 		Contribution: "chat_a", ReplyTo: "msg-a-2", Private: true, Sequence: 1,
 	})
 	hub := newChannelReplyMirrorHub(items, false)

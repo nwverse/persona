@@ -8,8 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
-	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -679,7 +679,7 @@ func TestA2AAcceptsOneLaunchPerMessageID(t *testing.T) {
 	}
 	start := func() (*a2ahop.Task, error) {
 		return s.a2aHop.A2AStart(t.Context(), st, cfg, parent, a2ahop.Ref{Machine: "box"}, "launch", "", "Inspect the build.", true,
-			&a2ahop.Launch{CWD: "/code/project", Pending: true})
+			admittedA2ALaunch(t, s, t.Context(), "/code/project", "codex", ""))
 	}
 	task, err := start()
 	if err != nil {
@@ -694,7 +694,7 @@ func TestA2AAcceptsOneLaunchPerMessageID(t *testing.T) {
 		return !task.Launch.Pending
 	})
 	if task.Launch.Pending || task.Events[0].Delivery != relaypriority.A2AUncertain || len(h.starts) != 1 ||
-		h.starts[0]["permission_mode"] != "plan" {
+		h.starts[0]["permission_mode"] != "default" {
 		t.Fatalf("launch: %+v; starts %+v", task, h.starts)
 	}
 	retry, err := start()
@@ -1116,7 +1116,7 @@ func TestA2ADefaultSubagentLaunchCrossMachineAndSameMachineCrossHarness(t *testi
 		"machine_id": "box", "cwd": "/code/app", "launcher": "codex",
 		"message_id": "default-cross-launch", "text": "Run Linux integration tests.",
 	})
-	res := s.mcpCall(ctx, parent.Ref.Machine, parent.Ref.Session, "a2a_send", raw, false)
+	res := s.mcpCall(devicewire.WithSourcePermission(ctx, testSourcePermission(parent.Ref.Session, "a2a_send", raw, "prompting")), parent.Ref.Machine, parent.Ref.Session, "a2a_send", raw, false)
 	if res.IsError {
 		t.Fatalf("default cross-machine A2A launch failed: %s", resultText(res))
 	}
@@ -1145,7 +1145,10 @@ func TestA2ADefaultSubagentLaunchCrossMachineAndSameMachineCrossHarness(t *testi
 		t.Fatalf("same-machine cross-harness A2A launch failed: %s", resultText(resSame))
 	}
 
-	// 3. Escalating permission_mode (including "auto" and "bypassPermissions") under prompting attestation is refused.
+	// 3. A prompting observation cannot exceed the session's current default mode.
+	h.mu.Lock()
+	h.sessions[parent.Ref.Machine][0].PermissionMode = proto.ModeDefault
+	h.mu.Unlock()
 	for _, mode := range []string{"acceptEdits", "auto", "bypassPermissions"} {
 		rawEsc, _ := json.Marshal(map[string]any{
 			"machine_id": "box", "cwd": "/code/app", "permission_mode": mode,
@@ -1203,7 +1206,7 @@ func TestA2ASubagentPersistenceAndVisibilityDecoupling(t *testing.T) {
 
 	// Launch a cross-machine subagent via A2A.
 	tk, err := s.a2aHop.A2AStart(ctx, st, cfg, parent, a2ahop.Ref{Machine: "box"}, "launch-sub", "", "Inspect failing tests.", true,
-		&a2ahop.Launch{CWD: "/code/project", Pending: true, Subagent: true})
+		admittedA2ALaunch(t, s, ctx, "/code/project", "codex", ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1274,7 +1277,7 @@ func TestA2ASubagentPersistenceAndVisibilityDecoupling(t *testing.T) {
 	grandchildArgs, _ := json.Marshal(map[string]any{
 		"machine_id": "mac", "cwd": "/code/project", "message_id": "grandchild", "text": "Nested launch.",
 	})
-	if gc := restarted.mcpCall(ctx, subRef.Machine, subRef.Session, "a2a_send", grandchildArgs, false); !gc.IsError || !strings.Contains(resultText(gc), "does not dispatch") {
+	if gc := restarted.mcpCall(devicewire.WithSourcePermission(ctx, testSourcePermission(subRef.Session, "a2a_send", grandchildArgs, "prompting")), subRef.Machine, subRef.Session, "a2a_send", grandchildArgs, false); !gc.IsError || !strings.Contains(resultText(gc), "does not dispatch") {
 		t.Fatalf("A2A subagent bypassed depth-1 guardrail: %s", resultText(gc))
 	}
 	doneArgs, _ := json.Marshal(map[string]any{
@@ -1475,7 +1478,7 @@ func TestDelegatedA2AReads(t *testing.T) {
 	}
 	ctx := t.Context()
 	raw := json.RawMessage(`{"machine_id":"box","cwd":"/code/app","message_id":"scoped-read","text":"Review the notes.","read_scopes":{"tools":["extx_find"]}}`)
-	res := s.mcpCall(ctx, parent.Ref.Machine, parent.Ref.Session, "a2a_send", raw, true)
+	res := s.mcpCall(devicewire.WithSourcePermission(ctx, testSourcePermission(parent.Ref.Session, "a2a_send", raw, "prompting")), parent.Ref.Machine, parent.Ref.Session, "a2a_send", raw, true)
 	var view assistantwire.A2ATaskView
 	if res.IsError || json.Unmarshal([]byte(resultText(res)), &view) != nil {
 		t.Fatal(res.Content)

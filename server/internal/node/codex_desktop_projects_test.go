@@ -3,12 +3,15 @@
 package node
 
 import (
+	desktopws "github.com/nwverse/persona/server/internal/node/taskworkspace/desktop"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -47,16 +50,16 @@ func TestCodexNativeProjectsDriveSessionCatalogAndGrouping(t *testing.T) {
 	if _, listed := rows[appArchived]; listed {
 		t.Fatal("archived native thread listed")
 	}
-	if a, b := rows[appChat], rows[appOld]; a.SpaceID != codexDesktopProjectID(home, "a") ||
-		b.SpaceID != codexDesktopProjectID(home, "b") || a.SpaceID == b.SpaceID ||
+	if a, b := rows[appChat], rows[appOld]; a.SpaceID != desktopws.ProjectID(home, "a") ||
+		b.SpaceID != desktopws.ProjectID(home, "b") || a.SpaceID == b.SpaceID ||
 		a.SpaceName != "First project" || b.SpaceName != "Second project" || a.RepoRoot != b.RepoRoot {
 		t.Fatalf("projects sharing directory = %+v, %+v", a, b)
 	}
-	if a, b := rows[appExec], rows[appDeleted]; a.SpaceID != codexDesktopProjectID(home, "multi") ||
+	if a, b := rows[appExec], rows[appDeleted]; a.SpaceID != desktopws.ProjectID(home, "multi") ||
 		a.SpaceID != b.SpaceID || a.RepoRoot != root || b.RepoRoot != other || a.SpaceIndex != 3 || b.SpaceIndex != 3 {
 		t.Fatalf("multi-root project placement = %+v, %+v", a, b)
 	}
-	workspaces, sources, errs := n.desktopWorkspaces()
+	workspaces, sources, errs := n.desktopWorkspace().Workspaces()
 	if len(workspaces) != 4 || sources != 1 || len(errs) != 0 {
 		t.Fatalf("native-only catalog = %+v, %d, %+v", workspaces, sources, errs)
 	}
@@ -66,8 +69,11 @@ func TestCodexNativeProjectsDriveSessionCatalogAndGrouping(t *testing.T) {
 		}
 	}
 	// A fresh state loader still finds native-only memberships after the desktop JSON has disappeared.
-	codexAppStates.Delete(home)
-	if app := loadCodexAppState(home); app == nil || len(app.sidebar) != 4 || app.assigned[appOld] != "b" {
+	snapshot, err := codexDesktopProjectSnapshot(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if app := codexdesktop.NewSidebar(snapshot); app == nil || len(app.Threads()) != 4 || app.Assignment(appOld) != "b" {
 		t.Fatalf("native state after cache reset = %+v", app)
 	}
 }
@@ -85,13 +91,13 @@ func TestCodexAppStateRefreshesNativeAssignmentsWithoutJSONChange(t *testing.T) 
 		`CREATE TABLE threads (id TEXT PRIMARY KEY, project_id TEXT, archived INTEGER);`+
 		`INSERT INTO threads VALUES ('`+appChat+`', 'native', 0);`)
 	beforeJSON, _ := os.ReadFile(state)
-	first := loadCodexAppState(home)
-	if first == nil || first.assigned[appChat] != "legacy" || first.assigned[appOld] != "legacy" || first.inNoProject(appChat) || first.projects["legacy"].Name() != "First name" {
+	first := codexdesktop.LoadSidebar(home, codexDesktopProjectSnapshot)
+	if first == nil || first.Assignment(appChat) != "legacy" || first.Assignment(appOld) != "legacy" || first.InNoProject(appChat) || sidebarName(first, "legacy") != "First name" {
 		t.Fatalf("merged state = %+v", first)
 	}
 	projectSQL(t, home, `UPDATE projects SET name = 'Renamed project' WHERE id = 'native'; UPDATE threads SET project_id = 'other';`)
-	second := loadCodexAppState(home)
-	if second == nil || second == first || second.assigned[appChat] != "other" || second.projects["legacy"].Name() != "Renamed project" {
+	second := codexdesktop.LoadSidebar(home, codexDesktopProjectSnapshot)
+	if second == nil || second == first || second.Assignment(appChat) != "other" || sidebarName(second, "legacy") != "Renamed project" {
 		t.Fatalf("native changes did not refresh state: %+v", second)
 	}
 	afterJSON, _ := os.ReadFile(state)
@@ -99,7 +105,7 @@ func TestCodexAppStateRefreshesNativeAssignmentsWithoutJSONChange(t *testing.T) 
 		t.Fatal("read modified legacy desktop state")
 	}
 	projectSQL(t, home, `ALTER TABLE projects RENAME COLUMN name TO broken_name;`)
-	if stale := loadCodexAppState(home); stale != second {
+	if stale := codexdesktop.LoadSidebar(home, codexDesktopProjectSnapshot); stale != second {
 		t.Fatal("failed native refresh discarded the last complete sidebar state")
 	}
 }
@@ -113,12 +119,12 @@ func TestCodexAppStateFindsNativeProjectsWhenSQLiteBecomesAvailable(t *testing.T
 	projectSQL(t, home, nativeProjectSchema+`INSERT INTO projects VALUES ('native', 'Current name', 0);`)
 	previousPath := os.Getenv("PATH")
 	t.Setenv("PATH", t.TempDir())
-	if first := loadCodexAppState(home); first == nil || first.projects["legacy"].Name() != "Old name" {
+	if first := codexdesktop.LoadSidebar(home, codexDesktopProjectSnapshot); first == nil || sidebarName(first, "legacy") != "Old name" {
 		t.Fatalf("legacy state without SQLite = %+v", first)
 	}
 	t.Setenv("PATH", previousPath)
 	expireProjectCatalog(home)
-	if recovered := loadCodexAppState(home); recovered == nil || recovered.projects["legacy"].Name() != "Current name" {
+	if recovered := codexdesktop.LoadSidebar(home, codexDesktopProjectSnapshot); recovered == nil || sidebarName(recovered, "legacy") != "Current name" {
 		t.Fatalf("reader recovery with unchanged files = %+v", recovered)
 	}
 }
@@ -140,9 +146,13 @@ func TestCodexAppStateClearsOnlyMigratedNativeUnassignments(t *testing.T) {
 		`INSERT INTO projects VALUES ('native', 'Saved project', 0);`+
 		`CREATE TABLE threads (id TEXT PRIMARY KEY, project_id TEXT, archived INTEGER);`+
 		`INSERT INTO threads VALUES ('`+appChat+`', NULL, 0), ('`+appOld+`', NULL, 0), ('`+appExec+`', NULL, 0);`)
-	state := loadCodexAppState(home)
-	if state == nil || state.assigned[appChat] != "" || !state.inNoProject(appChat) ||
-		state.assigned[appOld] != "legacy" || state.inNoProject(appOld) || state.listed(appExec) {
+	state := codexdesktop.LoadSidebar(home, codexDesktopProjectSnapshot)
+	if state == nil || state.Assignment(appChat) != "" || !state.InNoProject(appChat) ||
+		state.Assignment(appOld) != "legacy" || state.InNoProject(appOld) || state.Listed(appExec) {
 		t.Fatalf("migration-aware unassignment = %+v", state)
 	}
+}
+func sidebarName(a *codexdesktop.Sidebar, id string) string {
+	p, _ := a.Lookup(id)
+	return p.Name()
 }

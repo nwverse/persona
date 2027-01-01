@@ -38,7 +38,7 @@ func (n *Node) leaveLimitQuestion(ctx context.Context, id, pane string) {
 		return
 	}
 	n.logf("session %s: Claude Code asks what to do about its usage limit; the launcher switch answers stop and wait", id)
-	if err := n.sendKeys(ctx, pane, keys...); err != nil {
+	if err := n.paneIO().SendKeys(ctx, pane, keys...); err != nil {
 		n.logf("session %s: answering the usage-limit question: %v", id, err)
 		return
 	}

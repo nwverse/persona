@@ -13,6 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
@@ -146,12 +149,8 @@ func TestCodexDesktopWorkingQuestionOwnerRefresh(t *testing.T) {
 	appChatRow(t, n)
 	card := onlyCard(t, n)
 	src := *card.desktop
-	_, c := connectRemoteFixture(t, n, src.home, "running-owner", src.thread)
-	c.mu.Lock()
-	current := c.threads[src.thread]
-	current.turn, current.status = "turn-a", proto.StatusWorking
-	c.threads[src.thread] = current
-	c.mu.Unlock()
+	_, c := connectRemoteFixture(t, n, src.Home(), "running-owner", src.Thread())
+	fixtureTurn(c, src.Thread(), "turn-a")
 	row := appChatRow(t, n)
 	after := onlyCard(t, n)
 	if row.SourceKind != "codex_app_server" || !row.Capabilities.AnswerQuestions || after.ix.ID != card.ix.ID ||
@@ -161,16 +160,16 @@ func TestCodexDesktopWorkingQuestionOwnerRefresh(t *testing.T) {
 }
 
 // ownedAppQuestion is a question of an App chat an app-server also runs, in the state change leaves the thread.
-func ownedAppQuestion(t *testing.T, n *Node, change func(*remoteThread)) (codexCard, *remoteFixture) {
+func ownedAppQuestion(t *testing.T, n *Node, turn string) (codexCard, *codexdriver.Server) {
 	t.Helper()
 	appChatRow(t, n)
 	src := *onlyCard(t, n).desktop
-	f, c := connectRemoteFixture(t, n, src.home, "running-owner", src.thread)
-	c.mu.Lock()
-	thread := c.threads[src.thread]
-	change(&thread)
-	c.threads[src.thread] = thread
-	c.mu.Unlock()
+	f, c := connectRemoteFixture(t, n, src.Home(), "running-owner", src.Thread())
+	if turn == "" {
+		fixtureStatus(c, src.Thread(), proto.StatusWorking)
+	} else {
+		fixtureTurn(c, src.Thread(), turn)
+	}
 	appChatRow(t, n)
 	return onlyCard(t, n), f
 }
@@ -185,7 +184,7 @@ func TestCodexDesktopUnavailablePreflightRetriesWhenQueued(t *testing.T) {
 	appChatRow(t, n)
 	card := onlyCard(t, n)
 	pass := newListRound()
-	pass.rollouts.markHomeUnavailable(card.desktop.home, codexhome.HomeFailure{})
+	pass.rollouts.markHomeUnavailable(card.desktop.Home(), codexhome.HomeFailure{})
 	n.codexSessionsIn(map[string]bool{}, pass)
 	err := n.answerCodexDesktop(t.Context(), id, &card, appAnswer(card, "Blue"), true, true)
 	checkDesktopAnswerWait(t, err, "transcript_unavailable")
@@ -202,7 +201,7 @@ func TestCodexDesktopQuestionWaitsBehindHeldMessage(t *testing.T) {
 	appendLines(t, rollout, cxToday(cxAsyncItemLine))
 	appChatRow(t, n)
 	card := onlyCard(t, n)
-	thread := codexdesktop.DesktopQueue.ThreadFor(toCdxSource(*card.desktop))
+	thread := codexdesktop.DesktopQueue.ThreadFor(card.desktop.Desktop())
 	thread.SeedHeld([]codexdesktop.Message{codexdesktop.NewMessage("", "held", nil, "", "")}, true)
 	defer thread.SeedHeld(nil, false)
 	err := n.answerCodexDesktop(t.Context(), id, &card, appAnswer(card, "Blue"), true, true)
@@ -215,10 +214,10 @@ func TestCodexDesktopQuestionWaitsBehindHeldMessage(t *testing.T) {
 func TestCodexDesktopQuestionWaitsForOwnerWithoutTurnID(t *testing.T) {
 	n, id, bus, rollout := appEffortChat(t)
 	appendLines(t, rollout, cxToday(cxAsyncItemLine))
-	card, f := ownedAppQuestion(t, n, func(t *remoteThread) { t.status, t.turn = proto.StatusWorking, "" })
+	card, f := ownedAppQuestion(t, n, "")
 	err := n.answerCodexDesktop(t.Context(), id, &card, appAnswer(card, "Blue"), true, true)
 	checkDesktopAnswerWait(t, err, "working")
-	if f.count("turn/steer")+f.count("turn/start")+f.count("thread/queue/add") != 0 || len(bus.turns) != 0 {
+	if f.Count("turn/steer")+f.Count("turn/start")+f.Count("thread/queue/add") != 0 || len(bus.turns) != 0 {
 		t.Fatal("submitted an answer without a pinned turn")
 	}
 }
@@ -226,10 +225,10 @@ func TestCodexDesktopQuestionWaitsForOwnerWithoutTurnID(t *testing.T) {
 func TestCodexDesktopWorkingQuestionSteersOnlyOwningTurn(t *testing.T) {
 	n, id, bus, rollout := appEffortChat(t)
 	appendLines(t, rollout, cxToday(`{"timestamp":"2026-11-01T13:40:28.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-a"}}`), cxToday(cxAsyncItemLine))
-	card, f := ownedAppQuestion(t, n, func(t *remoteThread) { t.status, t.turn = proto.StatusWorking, "turn-a" })
+	card, f := ownedAppQuestion(t, n, "turn-a")
 	var steered map[string]any
-	f.mu.Lock()
-	f.response = func(method string, p map[string]any) (any, bool) {
+	f.Mu.Lock()
+	f.Response = func(method string, p map[string]any) (any, bool) {
 		if method != "turn/steer" {
 			return nil, false
 		}
@@ -237,14 +236,14 @@ func TestCodexDesktopWorkingQuestionSteersOnlyOwningTurn(t *testing.T) {
 		appendLine(t, rollout, cxUserLine(p["input"].([]any)[0].(map[string]any)["text"].(string)))
 		return map[string]any{"turnId": "turn-a"}, true
 	}
-	f.mu.Unlock()
+	f.Mu.Unlock()
 	if err := n.answerCodexDesktop(t.Context(), id, &card, appAnswer(card, "Blue"), true, true); err != nil {
 		t.Fatal(err)
 	}
-	if f.count("turn/steer") != 1 || steered["expectedTurnId"] != "turn-a" || steered["threadId"] != card.desktop.thread || steered["clientUserMessageId"] == "" {
+	if f.Count("turn/steer") != 1 || steered["expectedTurnId"] != "turn-a" || steered["threadId"] != card.desktop.Thread() || steered["clientUserMessageId"] == "" {
 		t.Fatalf("wrong delivery: %v", steered)
 	}
-	if f.count("turn/start")+f.count("thread/queue/add") != 0 || len(bus.turns) != 0 {
+	if f.Count("turn/start")+f.Count("thread/queue/add") != 0 || len(bus.turns) != 0 {
 		t.Fatal("the answer went in a second way")
 	}
 }
@@ -271,7 +270,7 @@ func TestCodexDesktopQuestionSurvivesPartialInventory(t *testing.T) {
 		}
 	}
 	pass := newListRound()
-	pass.rolloutFacts().markHomeUnavailable(first.desktop.home, codexhome.HomeFailure{})
+	pass.rolloutFacts().markHomeUnavailable(first.desktop.Home(), codexhome.HomeFailure{})
 	n.codexSessionsIn(map[string]bool{}, pass)
 	check(true)
 	appChatRow(t, n)
@@ -289,13 +288,15 @@ func TestCodexDesktopQuestionSurvivesPartialInventory(t *testing.T) {
 func TestCodexOlderInventoryCannotHideNewerQuestion(t *testing.T) {
 	n, id, _, rollout := appEffortChat(t)
 	appendLine(t, rollout, cxToday(cxAsyncItemLine))
+	stale := n.codexPool.BeginList()
 	appChatRow(t, n)
 	first := onlyCard(t, n)
-	r := n.codices
+	r := n.codexPool
 	pass := newListRound()
-	pass.rolloutFacts().markHomeUnavailable(first.desktop.home, codexhome.HomeFailure{})
+	pass.rolloutFacts().markHomeUnavailable(first.desktop.Home(), codexhome.HomeFailure{})
 	// A read that started before the latest healthy scan finishes after it.
-	r.publishQuestionSources(r.savedSeq-1, pass.codexFacts(), map[string]proto.Session{}, map[string]codexSource{})
+	cdx := pass.codexFacts()
+	r.PublishList(stale, cdx.coverage, cdx.questionArchives, cdx.unavailable, cdx.rolloutFacts().unavailableHomes, cdx.rolloutFacts().refreshingHomes, map[string]proto.Session{}, map[string]codexdaemon.Source{})
 	card := onlyCard(t, n)
 	if card.ix.QuestionSourceUnavailable || card.ix.ID != first.ix.ID || n.desktopQuestionUnavailable(id) {
 		t.Fatal("late partial scan replaced healthy inventory")

@@ -93,8 +93,7 @@ func screenNode(t *testing.T, h *Hub, vnc string, newNode bool, refuse string, s
 	m := newMachine(h, MachineConfig{ID: "m1", Name: "mac"})
 	m.peer, m.online, m.streams = hubSide, true, hubMux
 	m.info = proto.NodeInfo{OS: "darwin"}
-	h.byID["m1"] = m
-	h.machines = append(h.machines, m)
+	h.reg().AddRosterMachine("m1", m)
 	h.ext.report.Store(&extwire.Report{Machines: map[string]extwire.MachineExtras{"m1": {ScreenPort: true}}})
 }
 

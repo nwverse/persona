@@ -8,6 +8,9 @@ import (
 	"net"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -47,20 +50,20 @@ func TestAgyDesktopAndRemoteRuntimeForConfirmedMissing(t *testing.T) {
 			}
 
 			if tc.name == agyDesktopRuntimeID {
-				if _, err := n.handle(context.Background(), "session.info", json.RawMessage(`{"session_id":"`+tc.sid+`"}`)); rpcCode(err) != "runtime_away" {
-					t.Fatalf("pre-list desktop session.info(%s) = %q (%v), want runtime_away", tc.sid, rpcCode(err), err)
+				if _, err := n.handle(context.Background(), "session.info", json.RawMessage(`{"session_id":"`+tc.sid+`"}`)); runtimeextras.RPCCode(err) != "runtime_away" {
+					t.Fatalf("pre-list desktop session.info(%s) = %q (%v), want runtime_away", tc.sid, runtimeextras.RPCCode(err), err)
 				}
 				if err := rt.peer.Notify("runtime.sessions", map[string]any{"sessions": []any{}}); err != nil {
 					t.Fatal(err)
 				}
-				waitFor(t, "desktop initial list", func() bool { return n.runtimes.hasListedRuntimePrefix(tc.sid) })
+				waitFor(t, "desktop initial list", func() bool { return n.runtimes.HasListedRuntimePrefix(tc.sid) })
 			}
 			_, err := n.handle(context.Background(), "session.info", json.RawMessage(`{"session_id":"`+tc.sid+`"}`))
-			if rpcCode(err) != codeNotFound || !confirmedMissingFlag(err) {
+			if runtimeextras.RPCCode(err) != codeNotFound || !confirmedMissingFlag(err) {
 				t.Fatalf("session.info(%s) = code %q confirmed=%v (%v), want not_found with confirmed_missing=true",
-					tc.sid, rpcCode(err), confirmedMissingFlag(err), err)
+					tc.sid, runtimeextras.RPCCode(err), confirmedMissingFlag(err), err)
 			}
-			if gone := n.runtimes.goneOf(tc.sid); rpcCode(gone) != codeNotFound {
+			if gone := n.runtimes.GoneOf(tc.sid); runtimeextras.RPCCode(gone) != codeNotFound {
 				t.Fatalf("goneOf(%s) = %v, want cached not_found", tc.sid, gone)
 			}
 		})
@@ -70,17 +73,17 @@ func TestAgyDesktopAndRemoteRuntimeForConfirmedMissing(t *testing.T) {
 func TestAgyDesktopAndRemotePendingRuntimeStopFailsClosed(t *testing.T) {
 	cases := []struct {
 		name  string
-		hello runtimeHello
+		hello runtimewire.Hello
 		sid   string
 	}{
 		{
 			name:  "antigravity-desktop",
-			hello: runtimeHello{Runtime: agyDesktopRuntimeID, Agent: agyDesktopRuntimeID, Name: "Antigravity Desktop"},
+			hello: runtimewire.Hello{Runtime: agyDesktopRuntimeID, Agent: agyDesktopRuntimeID, Name: "Antigravity Desktop"},
 			sid:   "desktop-agy-11111111-2222-4333-8444-555555555555",
 		},
 		{
 			name:  "agy-remote",
-			hello: runtimeHello{Runtime: "agy-remote", Agent: agyAgent, Name: "Antigravity Remote"},
+			hello: runtimewire.Hello{Runtime: "agy-remote", Agent: agyAgent, Name: "Antigravity Remote"},
 			sid:   "agyr-11111111-2222-4333-8444-555555555555",
 		},
 	}
@@ -90,11 +93,8 @@ func TestAgyDesktopAndRemotePendingRuntimeStopFailsClosed(t *testing.T) {
 			n, _, _ := herdrNode(t)
 			compSide, nodeSide := net.Pipe()
 			t.Cleanup(func() { _ = compSide.Close(); _ = nodeSide.Close() })
-			n.runtimes = newRuntimeRegistry()
-			conn := n.runtimes.add(rpc.New("node", nodeSide))
-			conn.ready = true
-			conn.sessionsListed = false
-			conn.acceptHello(tc.hello)
+			n.runtimes = newRuntimeDir()
+			linkRuntime(t, n.runtimes, rpc.New("node", nodeSide), 0, tc.hello)
 
 			_, err := request(t, n, "session.stop", map[string]any{"session_id": tc.sid})
 			if code, _ := refusalOf(t, err); code != "runtime_away" {
@@ -105,19 +105,19 @@ func TestAgyDesktopAndRemotePendingRuntimeStopFailsClosed(t *testing.T) {
 }
 
 func TestAgyDesktopAndRemoteListedAndAssistantPrefixLookup(t *testing.T) {
-	reg := newRuntimeRegistry()
-	addConn := func(hello runtimeHello, listed bool) *runtimeConn {
+	reg := newRuntimeDir()
+	addConn := func(hello runtimewire.Hello, listed bool) *runtimeowner.Conn {
 		compSide, nodeSide := net.Pipe()
 		t.Cleanup(func() { _ = compSide.Close(); _ = nodeSide.Close() })
-		c := reg.add(rpc.New("node", nodeSide))
-		c.ready = true
-		c.sessionsListed = listed
-		c.acceptHello(hello)
+		c := linkRuntime(t, reg, rpc.New("node", nodeSide), 0, hello)
+		if listed {
+			reg.SetSessions(c, nil)
+		}
 		return c
 	}
 
-	desktop := addConn(runtimeHello{Runtime: agyDesktopRuntimeID, Agent: agyDesktopRuntimeID, Name: "Antigravity Desktop"}, true)
-	remoteHello := runtimeHello{Runtime: "agy-remote", Agent: agyAgent, Name: "Antigravity Remote"}
+	desktop := addConn(runtimewire.Hello{Runtime: agyDesktopRuntimeID, Agent: agyDesktopRuntimeID, Name: "Antigravity Desktop"}, true)
+	remoteHello := runtimewire.Hello{Runtime: "agy-remote", Agent: agyAgent, Name: "Antigravity Remote"}
 	remoteHello.Caps.Assistant = true
 	remoteHello.Caps.RemoteAgent = true
 	remote := addConn(remoteHello, true)
@@ -126,22 +126,22 @@ func TestAgyDesktopAndRemoteListedAndAssistantPrefixLookup(t *testing.T) {
 	remoteSID := "agyr-11111111-2222-4333-8444-555555555555"
 	cliSID := "agy-11111111-2222-4333-8444-555555555555"
 
-	if got := reg.listedByPrefix(desktopSID); len(got) != 1 || got[0] != desktop {
+	if got := reg.ListedByPrefix(desktopSID); len(got) != 1 || got[0] != desktop {
 		t.Fatalf("listedByPrefix(%s) = %v, want [%v]", desktopSID, got, desktop)
 	}
-	if got := reg.listedByPrefix(remoteSID); len(got) != 1 || got[0] != remote {
+	if got := reg.ListedByPrefix(remoteSID); len(got) != 1 || got[0] != remote {
 		t.Fatalf("listedByPrefix(%s) = %v, want [%v]", remoteSID, got, remote)
 	}
-	if got := reg.listedByPrefix(cliSID); len(got) != 0 {
+	if got := reg.ListedByPrefix(cliSID); len(got) != 0 {
 		t.Fatalf("listedByPrefix(%s) unexpectedly matched %v", cliSID, got)
 	}
-	if got, ok := reg.assistantRuntimeByPrefix(remoteSID); !ok || got != remote {
+	if got, ok := reg.AssistantRuntimeByPrefix(remoteSID); !ok || got != remote {
 		t.Fatalf("assistantRuntimeByPrefix(%s) = (%v, %v), want (%v, true)", remoteSID, got, ok, remote)
 	}
-	if got, ok := reg.assistantRuntimeByPrefix(cliSID); ok || got != nil {
+	if got, ok := reg.AssistantRuntimeByPrefix(cliSID); ok || got != nil {
 		t.Fatalf("assistantRuntimeByPrefix(%s) unexpectedly matched (%v, %v)", cliSID, got, ok)
 	}
-	if got, ok := reg.assistantRuntimeByPrefix(desktopSID); ok || got != nil {
+	if got, ok := reg.AssistantRuntimeByPrefix(desktopSID); ok || got != nil {
 		t.Fatalf("assistantRuntimeByPrefix(%s) unexpectedly matched (%v, %v)", desktopSID, got, ok)
 	}
 }

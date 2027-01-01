@@ -265,11 +265,35 @@ export function samePreviewSize(a: PreviewSize, b: PreviewSize): boolean {
   return a.w === b.w && a.h === b.h && a.dpr === b.dpr && a.mobile === b.mobile;
 }
 
+/** The logical CSS viewport a decoded frame header maps to, or null when the frame belongs to another viewport
+ *  generation. Current nodes emit the exact logical `(w, h)`; pre-change nodes emitted physical pixel headers
+ *  (`Math.round(w * dpr)`, `Math.round(h * dpr)`, with Chromium screencast metadata rounding within +/-1 px) on
+ *  high-DPI displays, so those are accepted too (when `dpr > 1`) and normalized to the requested logical viewport
+ *  for display and input coordinate mapping. */
+export function frameLogicalSize(
+  frame: { w: number; h: number },
+  viewport: { w: number; h: number; dpr?: number; mobile?: boolean } | null | undefined,
+): { w: number; h: number } | null {
+  if (!viewport) return { w: frame.w, h: frame.h };
+  if (frame.w === viewport.w && frame.h === viewport.h) return { w: viewport.w, h: viewport.h };
+  const dpr = viewport.dpr ?? 1;
+  if (dpr > 1) {
+    const physicalW = Math.round(viewport.w * dpr);
+    const physicalH = Math.round(viewport.h * dpr);
+    if (Math.abs(frame.w - physicalW) <= 1 && Math.abs(frame.h - physicalH) <= 1) {
+      return { w: viewport.w, h: viewport.h };
+    }
+  }
+  return null;
+}
+
 /** Whether a decoded frame's logical CSS dimensions still match the requested viewport. Frames from a previous
  *  viewport generation (arriving after a resize) are rejected rather than drawn or used for input mapping. */
-export function frameMatchesViewport(frame: { w: number; h: number }, viewport: { w: number; h: number } | null | undefined): boolean {
-  if (!viewport) return true;
-  return frame.w === viewport.w && frame.h === viewport.h;
+export function frameMatchesViewport(
+  frame: { w: number; h: number },
+  viewport: { w: number; h: number; dpr?: number; mobile?: boolean } | null | undefined,
+): boolean {
+  return frameLogicalSize(frame, viewport) !== null;
 }
 
 /** The preview's tokenless WebSocket address (callers sign via `signSocketURL` before opening the socket). */
@@ -475,7 +499,7 @@ export function stepSelectOption(options: readonly PreviewSelectOption[], from: 
 
 /** What the node says, as JSON. */
 export type PreviewMessage =
-  | { t: "ready"; browser: string; w: number; h: number }
+  | { t: "ready"; browser: string; w: number; h: number; session?: string; tab?: string }
   | { t: "page"; url: string; title: string; loading: boolean; back: boolean; forward: boolean }
   | { t: "external"; url: string }
   | { t: "failed"; url: string; error: string }

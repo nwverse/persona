@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
@@ -57,6 +58,15 @@ func memoInbox(t *testing.T, items []*record.InboxItem) *inboxHub {
 	return h
 }
 
+// This independent shape also pins the member order of the response.
+type listReference struct {
+	AsOf          time.Time                         `json:"as_of"`
+	Items         []record.InboxItem                `json:"items"`
+	StoredSources *assistantwire.InboxStoredSources `json:"stored_sources,omitempty"`
+	Triage        assist.TriageStatus               `json:"triage"`
+	AIVisible     bool                              `json:"ai_visible,omitempty"`
+}
+
 // getInbox is GET /api/v1/inbox's body, and the body apierr.WriteJSON wrote of the same list at the same as_of.
 func getInbox(t *testing.T, h *inboxHub, query string) (got, want []byte) {
 	t.Helper()
@@ -72,13 +82,13 @@ func getInbox(t *testing.T, h *inboxHub, query string) (got, want []byte) {
 		t.Fatal(err)
 	}
 	items, _ := h.Service.inboxListAt(query == "?sources=all")
-	stored, known := h.Service.inboxStoredSources(context.Background())
+	stored, known := h.Service.inbox.organizer.StoredSources(context.Background())
 	var presence *assistantwire.InboxStoredSources
 	if known {
 		presence = &stored
 	}
 	ref := httptest.NewRecorder()
-	apierr.WriteJSON(ref, inboxListResponse{AsOf: head.AsOf, Items: items, StoredSources: presence, Triage: h.Service.inboxTriage()})
+	apierr.WriteJSON(ref, listReference{AsOf: head.AsOf, Items: items, StoredSources: presence, Triage: h.Service.inboxTriage()})
 	return w.Body.Bytes(), ref.Body.Bytes()
 }
 

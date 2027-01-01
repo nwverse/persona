@@ -32,7 +32,7 @@ func TestExtensionTokensNeverSeeTheHealthSpace(t *testing.T) {
 		{MachineID: "mb", SessionID: "bd", Title: "HEALTH-DIR", Cwd: "/home/me/.persona/health/notes", Assistant: true},
 		{MachineID: "mb", SessionID: "bm", Title: "HEALTH-MOVED", Cwd: "/work/project", Space: "health"},
 	}})
-	eventually(t, 5*time.Second, "mb's sessions", func() bool { _, ok := h.localMachine("mb").session("bd"); return ok })
+	eventually(t, 5*time.Second, "mb's sessions", func() bool { _, ok := h.reg().MachineByID("mb").session("bd"); return ok })
 	cards := []proto.Interaction{
 		{ID: "ix_ok", MachineID: "mb", SessionID: "b1", Cwd: "/work/project", Kind: proto.IxQuestion, Summary: "OK-CARD"},
 		{ID: "ix_private", MachineID: "mb", SessionID: "b1", Cwd: "/work/project", Kind: proto.IxQuestion, Private: true, Summary: "PRIVATE-CARD"},
@@ -91,7 +91,7 @@ func TestExtensionsAreNotToldWhatTheyAreNotShown(t *testing.T) {
 	health := identity.HealthDir("/home/me")
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "ma", Sessions: []proto.Session{{MachineID: "ma", SessionID: "s3", Title: "A's work"},
 		{MachineID: "ma", SessionID: "sh", Title: "HEALTH-CONVERSATION", Cwd: health, Assistant: true, Space: "health"}}})
-	eventually(t, 5*time.Second, "ma's sessions", func() bool { _, ok := h.localMachine("ma").session("sh"); return ok })
+	eventually(t, 5*time.Second, "ma's sessions", func() bool { _, ok := h.reg().MachineByID("ma").session("sh"); return ok })
 	cards := []proto.Interaction{
 		{ID: "ix_health_cwd", MachineID: "ma", SessionID: "s3", Cwd: health, Kind: proto.IxQuestion, Summary: "HEALTH-CWD-CARD"},
 		{ID: "ix_health", MachineID: "ma", SessionID: "sh", Kind: proto.IxQuestion, Summary: "HEALTH-CARD"},
@@ -142,12 +142,12 @@ func TestAnExtensionResumesOnlyAListedChatOutsideTheHealthSpace(t *testing.T) {
 	// at all the hub answers that id 503, retryable: TestAnExtensionsResumeBeforeTheComputersListIsRetryable.)
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"},
 		Info: proto.NodeInfo{Version: "test", Protocol: nodeproto.Version, Capabilities: []string{nodeproto.Sessions}}})
-	eventually(t, 5*time.Second, "mb's node", func() bool { return h.localMachine("mb").nodeReported() })
+	eventually(t, 5*time.Second, "mb's node", func() bool { return h.reg().MachineByID("mb").nodeReported() })
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "mb", Sessions: []proto.Session{
 		{MachineID: "mb", SessionID: "b1", Title: "B-SESSION", Cwd: "/work/project"},
 		{MachineID: "mb", SessionID: "bh", Title: "HEALTH-SESSION", Cwd: "/home/me/.persona/health", Assistant: true, Space: "health"},
 	}})
-	eventually(t, 5*time.Second, "mb's sessions", func() bool { _, ok := h.localMachine("mb").session("bh"); return ok })
+	eventually(t, 5*time.Second, "mb's sessions", func() bool { _, ok := h.reg().MachineByID("mb").session("bh"); return ok })
 	starts := func(id string) int {
 		n := 0
 		for _, l := range reached(b) {
@@ -195,7 +195,7 @@ func extensionResumeHub(t *testing.T, caps []string, start func(params string) (
 		}
 		return map[string]any{}, nil
 	})
-	if _, err := h.moveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	var info proto.NodeInfo
@@ -204,7 +204,7 @@ func extensionResumeHub(t *testing.T, caps []string, start func(params string) (
 	}
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"}, Info: info})
 	eventually(t, 5*time.Second, "mb as reported", func() bool {
-		m := h.localMachine("mb")
+		m := h.reg().MachineByID("mb")
 		return m != nil && m.ownerID() == "m-0b0b0b" && (caps == nil || m.announces(nodeproto.Sessions))
 	})
 	return h, srv.URL, b
@@ -264,7 +264,7 @@ func TestAnExtensionResumesAnUnlistedChatOnlyThroughItsComputersCheck(t *testing
 		{MachineID: "mb", SessionID: "b1", Title: "B-SESSION", Cwd: "/work/project", Status: proto.StatusOffline},
 		{MachineID: "mb", SessionID: "bh", Title: "HEALTH-SESSION", Cwd: "/home/me/.persona/health", Assistant: true, Space: "health"},
 	}})
-	eventually(t, 5*time.Second, "mb's sessions", func() bool { _, ok := h.localMachine("mb").session("bh"); return ok })
+	eventually(t, 5*time.Second, "mb's sessions", func() bool { _, ok := h.reg().MachineByID("mb").session("bh"); return ok })
 	resume := func(id string) string {
 		return `{"machine_id":"mb","launcher":"claude","cwd":"/work/project","resume_session_id":"` + id + `","prompt":"go on","resume_outside_health":false}`
 	}
@@ -326,7 +326,7 @@ func TestAnExtensionsResumeBeforeTheComputersListIsRetryable(t *testing.T) {
 		h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "mb", Sessions: []proto.Session{
 			{MachineID: "mb", SessionID: "b1", Title: "B-SESSION", Cwd: "/work/project", Status: proto.StatusOffline},
 		}})
-		eventually(t, 5*time.Second, "mb's sessions", func() bool { _, ok := h.localMachine("mb").session("b1"); return ok })
+		eventually(t, 5*time.Second, "mb's sessions", func() bool { _, ok := h.reg().MachineByID("mb").session("b1"); return ok })
 		if code, body := extDo(t, url, http.MethodPost, "/api/v1/sessions", resume, nil); code != http.StatusOK {
 			t.Fatalf("node %v, once listed: %d %s", caps, code, body)
 		}
@@ -359,7 +359,7 @@ func TestAnExtensionsResumeIsDecidedAfterTheRequestsOtherChecks(t *testing.T) {
 		{MachineID: "mb", SessionID: "b1", Title: "B-SESSION", Cwd: "/work/project", Status: proto.StatusOffline},
 		{MachineID: "mb", SessionID: "bh", Title: "HEALTH-SESSION", Cwd: "/home/me/.persona/health", Assistant: true, Space: "health"},
 	}})
-	eventually(t, 5*time.Second, "mb's sessions", func() bool { _, ok := h.localMachine("mb").session("bh"); return ok })
+	eventually(t, 5*time.Second, "mb's sessions", func() bool { _, ok := h.reg().MachineByID("mb").session("bh"); return ok })
 	const unlisted = "6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b"
 	answers := map[string]string{}
 	for _, id := range []string{"bh", unlisted, "b1"} {
@@ -405,7 +405,7 @@ func TestAnExtensionsResumeFollowsTheControlRule(t *testing.T) {
 		{MachineID: "mb", SessionID: "bdel", Title: "DELETED", Cwd: "/work/project", Status: proto.StatusOffline, UpdatedAt: long},
 	}})
 	eventually(t, 5*time.Second, "mb's sessions", func() bool {
-		s, ok := h.localMachine("mb").session("bhidden")
+		s, ok := h.reg().MachineByID("mb").session("bhidden")
 		return ok && s.HiddenByDirectory()
 	})
 	for _, id := range []string{"bdel", deletedUnlisted} {
@@ -452,7 +452,7 @@ func TestAnExtensionsResumeWhileTheEngineIsAwayIsTheOwnersAnswer(t *testing.T) {
 		return nil, &rpc.Error{Code: "engine_missing", Message: away}
 	})
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "mb", Sessions: []proto.Session{}})
-	eventually(t, 5*time.Second, "mb's list", func() bool { return h.localMachine("mb").hadList() })
+	eventually(t, 5*time.Second, "mb's list", func() bool { return h.reg().MachineByID("mb").hadList() })
 	resume := `{"machine_id":"mb","launcher":"paseo-claude","cwd":"/work/project","resume_session_id":"7a1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a40","prompt":"go on"}`
 	extCode, extBody := extDo(t, url, http.MethodPost, "/api/v1/sessions", resume, nil)
 	ownerCode, ownerBody := ownerDo(t, h, url, http.MethodPost, "/api/v1/sessions", resume, nil)
@@ -576,7 +576,7 @@ func TestExtensionCardActionsRefuseHiddenPendingCards(t *testing.T) {
 		{MachineID: "mb", SessionID: "b1", Title: "B-SESSION", Cwd: "/work/project"},
 		{MachineID: "mb", SessionID: "bh", Title: "HEALTH-SESSION", Cwd: health, Assistant: true, Space: "health"},
 	}})
-	eventually(t, 5*time.Second, "mb's sessions", func() bool { _, ok := h.localMachine("mb").session("bh"); return ok })
+	eventually(t, 5*time.Second, "mb's sessions", func() bool { _, ok := h.reg().MachineByID("mb").session("bh"); return ok })
 	cards := []proto.Interaction{
 		{ID: "ix_ok", MachineID: "mb", SessionID: "b1", Cwd: "/work/project", Kind: proto.IxQuestion, Summary: "OK-CARD"},
 		{ID: "ix_health", MachineID: "mb", SessionID: "bh", Kind: proto.IxQuestion, Summary: "HEALTH-CARD"},
@@ -625,7 +625,7 @@ func TestTheUsersOwnExtensionReadsTheTracks(t *testing.T) {
 		{MachineID: "mb", SessionID: "b1", Title: "B-SESSION", Cwd: "/work/project"},
 		{MachineID: "mb", SessionID: "bh", Title: "HEALTH-SESSION", Cwd: "/home/me/.persona/health", Assistant: true, Space: "health"},
 	}})
-	eventually(t, 5*time.Second, "mb's sessions", func() bool { _, ok := h.localMachine("mb").session("bh"); return ok })
+	eventually(t, 5*time.Second, "mb's sessions", func() bool { _, ok := h.reg().MachineByID("mb").session("bh"); return ok })
 	for _, ix := range []proto.Interaction{
 		{ID: "ix_private", MachineID: "mb", SessionID: "b1", Cwd: "/work/project", Kind: proto.IxQuestion, Private: true, Summary: "PRIVATE-CARD"},
 		{ID: "ix_health", MachineID: "mb", SessionID: "bh", Kind: proto.IxQuestion, Summary: "HEALTH-CARD"},

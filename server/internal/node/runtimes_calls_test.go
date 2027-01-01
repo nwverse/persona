@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"sync/atomic"
 	"testing"
 )
@@ -123,7 +124,7 @@ func TestRuntimeSessionItemsSingleflightCoalescesAndIsolatesCancel(t *testing.T)
 		flightCanceled := make(chan struct{}, 1)
 
 		n := &Node{}
-		h := saidHello(&runtimeConn{hello: runtimeHello{Runtime: "fake-rt"}})
+		h := linkRuntime(t, newRuntimeDir(), nil, 0, runtimewire.Hello{Runtime: "fake-rt"})
 		key, ok := normalizeSessionItemsKey(h, "rt-2", json.RawMessage(`{"session_id":"rt-2","before_seq":0}`))
 		if !ok {
 			t.Fatal("expected valid key")

@@ -6,9 +6,14 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -23,7 +28,7 @@ type codexAbandonedStart struct {
 	workspace string
 	session   string // only a fresh thread explicitly identified by this pane
 	// thread is session's when the start made it and its first message never went in: closed only while nobody has used it.
-	thread *codexPreparedThread
+	thread *codexdaemon.PreparedThread
 }
 
 // used reports that somebody may have used the thread that the start made. Its rollout alone does not tell. Codex is asked
@@ -32,16 +37,12 @@ func (s codexAbandonedStart) used(n *Node) bool {
 	if s.thread == nil {
 		return false
 	}
-	c, t, err := n.codexOwner(s.session)
-	if err != nil {
-		c = s.thread.server
-	}
-	return t.turn != "" || !codexstart.Unused(s.thread.path, codexRolloutReader) || codexstart.HasTurn(s.thread.raw, c.wire.Call)
+	return s.thread.Used(n.codexPool, s.session)
 }
 
 // dropCodexStart closes the tab of a start that failed and puts away the thread it made: prepared, or the one the start
 // names. What could not be closed is kept, so that the next start of the same kind (key) finishes it first.
-func (n *Node) dropCodexStart(ctx context.Context, key string, start codexAbandonedStart, prepared *codexPreparedThread) error {
+func (n *Node) dropCodexStart(ctx context.Context, key string, start codexAbandonedStart, prepared *codexdaemon.PreparedThread) error {
 	_, isOrca := start.launch.(*orcaHost)
 	b, closed := localws.LaunchFrom(ctx), !isOrca
 	if b != nil && b.Fresh() && isOrca && !start.used(n) {
@@ -60,9 +61,9 @@ func (n *Node) dropCodexStart(ctx context.Context, key string, start codexAbando
 	}
 	rejected := start.session
 	if prepared != nil {
-		rejected = prepared.public
+		rejected = prepared.Public()
 		if start.thread == nil {
-			prepared.discard()
+			prepared.Discard()
 		}
 	}
 	if b != nil && closed {
@@ -77,12 +78,12 @@ func (n *Node) dropCodexStart(ctx context.Context, key string, start codexAbando
 // thread that nobody has used is closed and put away again, so that nothing stays behind that nobody looks after, and
 // the refusal says that it is safe to start again. One that was used, or could not be put away whole, stays: the refusal
 // names it, and is one that nobody repeats by itself. A message that may have gone in leaves everything as it is.
-func (n *Node) firstMessageFailed(ctx context.Context, key string, start codexAbandonedStart, prepared *codexPreparedThread, err error) error {
+func (n *Node) firstMessageFailed(ctx context.Context, key string, start codexAbandonedStart, prepared *codexdaemon.PreparedThread, err error) error {
 	var refused *rpc.Error
-	if adoptedPane(ctx) != nil || !errors.As(err, &refused) || deliveredOf(refused) == deliveredUnknown {
+	if adoptedPane(ctx) != nil || !errors.As(err, &refused) || sessionexec.DeliveredOf(refused) == sessionexec.DeliveredUnknown {
 		return err
 	}
-	lang, words := i18n.From(ctx), i18n.Args{"reason": refused.Message, "session": prepared.public, "pane": start.created.Pane.String()}
+	lang, words := i18n.From(ctx), i18n.Args{"reason": refused.Message, "session": prepared.Public(), "pane": start.created.Pane.String()}
 	dropErr := n.dropCodexStart(ctx, key, start, prepared)
 	if dropErr == nil {
 		return &rpc.Error{Code: refused.Code, Message: i18n.T(lang, "node-codex-start.first_message_put_away", words), Data: refused.Data}
@@ -91,7 +92,7 @@ func (n *Node) firstMessageFailed(ctx context.Context, key string, start codexAb
 	if errors.Is(dropErr, codexstart.ErrUsed) {
 		words["why"] = i18n.T(lang, "node-codex-start.first_message_used")
 	}
-	return refusal(proto.CodeAgentStartStalled, i18n.T(lang, "node-codex-start.first_message_left", words), nil)
+	return sessionexec.Refusal(proto.CodeAgentStartStalled, i18n.T(lang, "node-codex-start.first_message_left", words), nil)
 }
 
 // closeAbandonedCodex serializes cleanup only when failed panes are pending. Independent starts do not hold
@@ -144,11 +145,11 @@ func (n *Node) failedCodexSession(ctx context.Context, pane string, began time.T
 	} else if len(threads) > 1 {
 		return "" // no unique writer identity
 	} else {
-		a, err := n.paneAgent(ctx, pane)
+		a, err := n.paneIO().PaneAgent(ctx, pane)
 		if err != nil || a == nil || a.Agent != "codex" || !validID(a.SessionID()) {
 			return ""
 		}
-		id = n.codexPublicID(n.codexPaneHome(pane), a.SessionID())
+		id = n.codexPool.PublicID(n.codexPaneHome(pane), a.SessionID())
 	}
 	if owner := held.owner[id]; owner != "" && owner != pane {
 		return ""
@@ -177,7 +178,7 @@ func (n *Node) closeFailedCodexStart(ctx context.Context, start codexAbandonedSt
 	}
 	defer unlock()
 	return codexstart.CloseUnused(ctx, closing, failed, func() bool { return start.used(n) },
-		func() { start.thread.path = ""; start.thread.discard() }) // it was archived just now, or Codex did not answer
+		func() { start.thread.KeepRollout(); start.thread.Discard() }) // it was archived just now, or Codex did not answer
 }
 
 // failedCodexStart is a failed start's session on this node (codexstart.FailedSession).
@@ -195,7 +196,7 @@ func (f failedCodexStart) Stopped() { f.n.state.Stopped(f.session, proto.StopExi
 
 func (f failedCodexStart) Archive(ctx context.Context) (bool, error) {
 	_, err := f.n.nativeArchive(ctx, f.session, true)
-	return rpcCode(err) == nativeArchiveBusy, err
+	return runtimeextras.RPCCode(err) == nativeArchiveBusy, err
 }
 
 func (f failedCodexStart) RunsElsewhere() bool {
@@ -204,7 +205,7 @@ func (f failedCodexStart) RunsElsewhere() bool {
 }
 
 func (f failedCodexStart) Interrupt(ctx context.Context) error {
-	return f.n.interruptCodex(ctx, f.session)
+	return f.n.codexPool.InterruptSession(ctx, f.session)
 }
 
 func (f failedCodexStart) Release() {
@@ -225,7 +226,7 @@ func (f failedCodexStart) PaneGone(ctx context.Context) bool {
 		return false
 	}
 	// Host.Snapshot can substitute a cached named-session layout; only query this pane's actual server.
-	layout, err := layoutOf(ctx, target.Client(), target.SessionName())
+	layout, err := classic.LayoutOf(ctx, target.Client(), target.SessionName())
 	if err != nil || layout == nil {
 		return false
 	}

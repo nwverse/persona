@@ -40,7 +40,15 @@ var SpeedMarkers = [][]byte{[]byte(`"service_tier"`), []byte("Fast mode "), []by
 
 // SessionSpeed reads only runtime records. In particular, assistant text quoting a confirmation is not evidence.
 func SessionSpeed(line []byte) SpeedObservation {
-	if bytes.Contains(line, []byte(`"service_tier"`)) {
+	hasServiceTier := bytes.Contains(line, []byte(`"service_tier"`))
+	hasSpeed := bytes.Contains(line, []byte("Fast mode ")) || bytes.Contains(line, []byte(`"speed"`))
+	if !hasServiceTier && !hasSpeed {
+		return SpeedObservation{}
+	}
+	if isPureRequestMetaLine(line) {
+		return SpeedObservation{}
+	}
+	if hasServiceTier {
 		var e struct {
 			Type      string    `json:"type"`
 			Timestamp time.Time `json:"timestamp"`
@@ -63,7 +71,7 @@ func SessionSpeed(line []byte) SpeedObservation {
 			}
 		}
 	}
-	if !bytes.Contains(line, []byte("Fast mode ")) && !bytes.Contains(line, []byte(`"speed"`)) {
+	if !hasSpeed {
 		return SpeedObservation{}
 	}
 	var e struct {

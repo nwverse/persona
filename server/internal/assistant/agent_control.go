@@ -1017,6 +1017,9 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if decodeErr != nil && (a.ReportID == "" || readonlyStop) {
 		return "", supervisequeue.InvalidReport(supervisequeue.FormatReportArgsError(decodeErr))
 	}
+	if ref, ok := s.manualReviewer(ctx, machine, session); ok && decodeErr == nil && !readonlyStop {
+		return s.reviewHost().Report(ctx, ref, a, now)
+	}
 	if readonlyStop {
 		if a.ReportID == "" || a.ReportTask == "" {
 			return "", errNoSupervisor
@@ -1038,7 +1041,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			}
 		}
 		if at, ok := reportedWaitDeadline(waiting, now, s.location(ctx)); ok && reportedTimedAction(waiting, now, s.location(ctx)) && !todobook.CloseoutOwnPRWork.MatchString(waiting) && (a.Kind == supervisequeue.UpReportBlocked || reportedWaitIntent(waiting)) {
-			a.Wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitDate, Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetTime, Ref: at.Format(time.RFC3339)}, Reason: knowledge.ClipBytes(oneLine(waiting), 600), Until: at}
+			a.Wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitDate, Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetTime, Ref: at.UTC().Format(time.RFC3339Nano)}, Reason: knowledge.ClipBytes(oneLine(waiting), 600), Until: at}
 		} else if deployment := todobook.ReportedDeploymentWait(waiting); deployment != nil {
 			candidate := &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Ref: deployment.Commit}, Reason: knowledge.ClipBytes(oneLine(waiting), 600)}
 			if todobook.RuntimeDeploymentWait(candidate) == nil {

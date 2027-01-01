@@ -467,7 +467,7 @@ func TestWeeklyReport(t *testing.T) {
 	now := time.Date(2026, 11, 16, 1, 0, 0, 0, time.UTC)
 	a.c.St.S.Runs = append(a.c.St.S.Runs, &store.Run{ID: "w45", Kind: "weekly", Period: "2026-W45", Finished: "x"})
 	// Nothing took effect in W45: no push.
-	if err := a.weeklyTick(context.Background(), now); err != nil {
+	if err := a.weeklyTick(context.Background(), now, "2026-W45"); err != nil {
 		t.Fatal(err)
 	}
 	if len(h.sent) != 0 {
@@ -482,7 +482,7 @@ func TestWeeklyReport(t *testing.T) {
 	a.c.St.S.Entries[ids["ask"]].Effective = "2026-11-12T20:00:00Z"
 	a.c.St.S.Readings = append(a.c.St.S.Readings, entry.Reading{Code: "R1", Period: "2026-11-15", Num: 2, Den: 5, Measure: false})
 	next := time.Date(2026, 11, 17, 9, 0, 0, 0, time.UTC)
-	if err := a.weeklyTick(context.Background(), next); err != nil {
+	if err := a.weeklyTick(context.Background(), next, "2026-W46"); err != nil {
 		t.Fatal(err)
 	}
 	if len(h.sent) != 1 {
@@ -512,7 +512,7 @@ func TestWeeklyReport(t *testing.T) {
 		t.Errorf("the report page does not show the full text: %s", v)
 	}
 	// Looked at once a week.
-	if err := a.weeklyTick(context.Background(), next.Add(time.Hour)); err != nil || len(h.sent) != 1 {
+	if err := a.weeklyTick(context.Background(), next.Add(time.Hour), "2026-W46"); err != nil || len(h.sent) != 1 {
 		t.Errorf("sent again: %d %v", len(h.sent), err)
 	}
 	// Chinese, by build: the cards note only once.

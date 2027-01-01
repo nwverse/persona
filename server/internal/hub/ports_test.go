@@ -83,7 +83,7 @@ func portNodeAt(t *testing.T, h *Hub, sessions []proto.Session, addr func(port i
 	m := newMachine(h, MachineConfig{ID: "m1", Name: "dev box"})
 	m.peer, m.online, m.streams = hubSide, true, hubMux
 	m.sessions = sessions
-	h.byID["m1"] = m
+	h.reg().PutMachine("m1", m)
 	return m
 }
 
@@ -275,7 +275,7 @@ func TestForwardedPortRefusals(t *testing.T) {
 	if got := post("/api/v1/machines/m1/ports/" + strconv.Itoa(closed) + "/open"); got != http.StatusNotFound {
 		t.Errorf("open a closed port: %d", got)
 	}
-	h.byID["m1"].sessions[0].Ports = append(h.byID["m1"].sessions[0].Ports, proto.Port{Port: closed}) // listed, then stopped
+	h.reg().MachineByID("m1").sessions[0].Ports = append(h.reg().MachineByID("m1").sessions[0].Ports, proto.Port{Port: closed}) // listed, then stopped
 	if got := connect(closed, "test-token"); got != http.StatusNotFound {
 		t.Errorf("a listed port that is gone: %d", got)
 	}
@@ -342,7 +342,7 @@ func TestTheLiveScreenTakesTheAppsDeviceToken(t *testing.T) {
 	mac.info = proto.NodeInfo{OS: "darwin"}
 	mac.mu.Unlock()
 	h.mu.Lock()
-	h.machines = append(h.machines, mac)
+	h.reg().ReplaceRosterOrder(append(h.reg().MachinesNow(), mac))
 	h.mu.Unlock()
 	// The plugin cua is on for m1 and keeps a watched Mac awake (its default): the manager's report says so.
 	h.ext.report.Store(&extwire.Report{Machines: map[string]extwire.MachineExtras{"m1": {ScreenPort: true}}, ScreenKeepAwake: true})

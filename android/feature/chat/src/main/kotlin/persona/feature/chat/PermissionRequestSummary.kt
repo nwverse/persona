@@ -251,17 +251,15 @@ fun OutboundPreviewBlock(
                 }
             }
         }
-        // The editable draft is the text that will be submitted, so the preview's own cut is not a completeness
-        // problem for the card; do not show the "incomplete" notice next to the complete draft.
-        if (preview.bodySource != OutboundBodySource.EditableText) {
-            preview.truncationNotice?.let { notice ->
-                Text(
-                    notice.text(),
-                    style = type.caption,
-                    color = palette.cautionText,
-                    modifier = Modifier.testTag("outbound-preview-truncation-notice"),
-                )
-            }
+        // The truncation notice stays visible even when a complete editable draft is the submitted body: the
+        // owner must still see that the server-cut preview was truncated (U1-V5).
+        preview.truncationNotice?.let { notice ->
+            Text(
+                notice.text(),
+                style = type.caption,
+                color = palette.cautionText,
+                modifier = Modifier.testTag("outbound-preview-truncation-notice"),
+            )
         }
     }
 }

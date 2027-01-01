@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/sessionhistory"
@@ -131,12 +132,12 @@ func (n *Node) cursorReadCalls(ctx context.Context, method, id string, params js
 		return res, err, true
 	case "session.watch":
 		n.cursorWatchWith(rpc.ConnContext(ctx), id, snap, stored)
-		return okResult(nil), nil, true
+		return runtimeextras.OKResult(nil), nil, true
 	case "session.unwatch":
 		n.cursorUnwatch(id)
-		return okResult(nil), nil, true
+		return runtimeextras.OKResult(nil), nil, true
 	case "session.seen":
-		return okResult(nil), nil, true
+		return runtimeextras.OKResult(nil), nil, true
 	}
 	return nil, nil, false
 }
@@ -175,7 +176,7 @@ func (n *Node) cursorWatchWith(parent context.Context, id string, snap func() (*
 			}
 			now, err := snap()
 			if err != nil {
-				if rpcCode(err) == codeNotFound && stored {
+				if runtimeextras.RPCCode(err) == codeNotFound && stored {
 					return
 				}
 				continue

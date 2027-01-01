@@ -177,11 +177,11 @@ func TestInboxBusAnswersKeepTheirBytes(t *testing.T) {
 	helloed := make(chan struct{})
 	close(helloed)
 	b := &BusHub{svc: h.Service, helloed: helloed}
-	repos, err := h.Service.InboxRepoMutes(ctx, assistantwire.InboxRepoMutes{Source: "github"})
+	repos, err := h.Service.inbox.organizer.InboxRepoMutes(ctx, assistantwire.InboxRepoMutes{Source: "github"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	mutes, err := h.Service.InboxSourceMutes(ctx, "github")
+	mutes, err := h.Service.inbox.organizer.InboxSourceMutes(ctx, "github")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,8 +198,8 @@ func TestInboxBusAnswersKeepTheirBytes(t *testing.T) {
 			map[string]any{"repos": repos}},
 		{assistantwire.MethodInboxMutes, `{"source":"github","from_a_newer_peer":1}`, busBytes(t, map[string]any{"mutes": mutes}),
 			map[string]any{"mutes": mutes}},
-		{assistantwire.MethodInboxPost, `{"from_a_newer_peer":1}`, busBytes(t, map[string]any{"on": h.Service.inboxPostOn(ctx)}),
-			map[string]any{"on": h.Service.inboxPostOn(ctx)}},
+		{assistantwire.MethodInboxPost, `{"from_a_newer_peer":1}`, busBytes(t, map[string]any{"on": h.Service.inbox.posts.On(ctx)}),
+			map[string]any{"on": h.Service.inbox.posts.On(ctx)}},
 		{assistantwire.MethodInboxPost, `{"on":false}`, `{"on":false}`, map[string]any{"on": false}},
 		{assistantwire.MethodInboxPost, `{"on":null}`, `{"on":false}`, map[string]any{"on": false}},
 		{assistantwire.MethodInboxTriagePreview, `{"source":"github","things":[],"from_a_newer_peer":1}`, `{"verdicts":[]}`,

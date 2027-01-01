@@ -232,7 +232,7 @@ Both sides ignore a message type they don't know.
 - Old hubs send neither: both fields are absent from the status JSON, and `persona-link status` displays the hub id. An `endpoints` message containing a name but no addresses does not clear candidate addresses.
 
 **Pending confirmation** (#4655)
-- A computer added through **Add Computer** on the phone / web is pending until the user taps **This is my computer** (`hub/machine_trust.go`). The hub hands pending machine ids to the manager (`pending` in `devices.config`),
+- A computer added through **Add Computer** on the phone / web is pending until the user taps **This is my computer** (`hub/machinecards/trust/lifecycle.go`). The hub hands pending machine ids to the manager (`pending` in `devices.config`),
   and the manager's `endpoints` to that computer's link carries `pending: true`; once confirmed (or rejected or expired), the hub hands over the config again and the manager sends `endpoints` without `pending`.
 - `endpoints` is per machine: every message describes that computer's current state; absent `pending` means confirmed. persona-link updates `pending` in its status line accordingly.
 - Old hubs don't send it: status omits `pending` and shows confirmed (Persona Link's status page already handles this in #4198). Passive mode (hub connects to computer) doesn't have it yet.

@@ -83,6 +83,14 @@ impl Meter {
 
 pub(super) const SAMPLES: usize = 1_000;
 
+/// Identical scalar prefixes for the stream splitter, repair and full Markdown parser.
+pub(super) fn mixed_reply() -> String {
+    "## Progress 🦀\n\nA **bold** step with `code`, $x+y$ and [details](path).\n\n\
+     ```rust\nlet x = 1;\n\nprintln!(\"{x}\");\n```\n\n\
+     | Name | Value |\n| --- | ---: |\n| Café | 42 |\n\n"
+        .repeat(32)
+}
+
 pub(super) fn bench(name: &str, n: usize, mut sample: impl FnMut(usize, &mut Meter)) {
     let mut meter = Meter {
         pass: Pass::Warm,
@@ -90,7 +98,8 @@ pub(super) fn bench(name: &str, n: usize, mut sample: impl FnMut(usize, &mut Met
         calls: 0,
         bytes: 0,
     };
-    for (pass, count) in [(Pass::Warm, 100), (Pass::Time, n), (Pass::Count, n)] {
+    // Real disk batches use fewer samples than the in-memory projections.
+    for (pass, count) in [(Pass::Warm, n.min(100)), (Pass::Time, n), (Pass::Count, n)] {
         meter.pass = pass;
         for i in 0..count {
             sample(i, &mut meter);

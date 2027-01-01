@@ -18,7 +18,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
@@ -56,9 +55,9 @@ type storedPreferences struct {
 	ThreadTopics *assistantwire.ChannelTopics                   `json:"thread_topics"`
 }
 type storedChannelState struct {
-	Runs          []*channel.Run       `json:"runs"`
-	Seen          map[string][]string  `json:"seen"`
-	ChannelAnchor channelroute.Anchors `json:"channel_anchor"`
+	Runs          []*channel.Run      `json:"runs"`
+	Seen          map[string][]string `json:"seen"`
+	ChannelAnchor channel.Anchors     `json:"channel_anchor"`
 }
 
 func managerDatabase(t *testing.T, dsn string) *db.DB {

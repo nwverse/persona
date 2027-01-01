@@ -97,9 +97,6 @@ func (n *Node) orcaAgentWorktreeRemove(ctx context.Context, h *orcaHost, tree *o
 	return h.RemoveAgentWorktree(ctx, tree, deleteBranch, force, func() { _ = n.refreshHosts(ctx, h) })
 }
 
-func orcaUnreachable(err error) bool { return orcahost.Unreachable(err) }
-func orcaErr(err error) error        { return orcahost.RuntimeError(err) }
-
 // Processes is a scan of the agent processes no older than maxAge.
 func (h *orcaHost) Processes(maxAge time.Duration) (map[string][]orcahost.Process, error) {
 	return h.ProcessesIf(maxAge, nil)
@@ -135,9 +132,8 @@ func (orcaLocal) ShellName(pid int) string {
 // Bracketed paste markers, and what an ESC inside the text becomes (Orca's own sanitizeAgentPromptText): an ESC in the
 // text could end the paste early and turn the rest into keys.
 const (
-	pasteStart  = "\x1b[200~"
-	pasteEnd    = "\x1b[201~"
-	inertEscape = "<ESC>"
+	pasteStart = "\x1b[200~"
+	pasteEnd   = "\x1b[201~"
 )
 
 // orcaPasteGap is how long the agent gets to take a paste before the enter that submits it: a base, a little more per

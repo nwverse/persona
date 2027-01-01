@@ -18,6 +18,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -97,10 +101,9 @@ func TestAgyOutsideTerminalTakesTheMessage(t *testing.T) {
 		return agyLockMissing
 	}, nil)
 	acpRow := "agy-" + agyTestID
-	n.runtimes = newRuntimeRegistry()
-	companion := n.runtimes.add(nil) // a call that reached it would fail: it has no peer
-	readyAs(companion, agyAgent, "")
-	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Status: proto.StatusIdle}})
+	n.runtimes = newRuntimeDir()
+	companion := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent}) // a call that reached it would fail: it has no peer
+	n.runtimes.SetSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Status: proto.StatusIdle}})
 	calls := fakeAgyTerminal(t, "tok-1", http.StatusOK)
 
 	res, err := request(t, n, "session.send", map[string]any{"session_id": acpRow, "text": "从手机来的", "client_msg_id": "c1"})
@@ -160,7 +163,7 @@ func TestAgyOutsideTerminalRefusals(t *testing.T) {
 		code        string
 	}{
 		{name: "no token", token: "", status: http.StatusOK, code: codeAgyInTerminal},
-		{name: "the token is refused", token: "stale", status: http.StatusUnauthorized, code: notDelivered},
+		{name: "the token is refused", token: "stale", status: http.StatusUnauthorized, code: termflow.NotDelivered},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			n, _, _ := herdrNode(t)
@@ -173,7 +176,7 @@ func TestAgyOutsideTerminalRefusals(t *testing.T) {
 				}
 				return agyLockMissing
 			}, nil)
-			n.runtimes = newRuntimeRegistry()
+			n.runtimes = newRuntimeDir()
 			calls := fakeAgyTerminal(t, c.token, c.status)
 			_, err := request(t, n, "session.send", map[string]any{"session_id": "agy-" + agyTestID, "text": "x", "client_msg_id": "c1"})
 			if refusalCode(err) != c.code {
@@ -201,7 +204,7 @@ func TestMarkAgyExitedKeepsAReachableTerminalSendable(t *testing.T) {
 		{SessionID: "agy-" + agyOtherTestID, Agent: agyAgent, Status: proto.StatusIdle, Capabilities: caps},
 	}
 	h := newAgyCompanion(n)
-	n.runtimes.setSessionList(h, rows, agyRowExtras{}, nil)
+	n.runtimes.SetSessionList(h, rows, runtimewire.AgyRowExtras{}, nil)
 	list := append([]proto.Session(nil), rows...)
 	n.markAgyExitedIn(list, nil)
 	if c := list[0].Capabilities; list[0].ReadOnlyReason != "" || c == nil || !c.Read || !c.Send || !c.Interrupt || !caps.Send || c.Model == nil || *c.Model {
@@ -215,10 +218,10 @@ func TestMarkAgyExitedKeepsAReachableTerminalSendable(t *testing.T) {
 // A call that went out and got no answer may have reached agy: it is said as maybe delivered, so the echo record stays
 // and nothing resends it; any other failure is a refusal with nothing delivered.
 func TestAgyOutsideErrorSaysWhatMayHaveArrived(t *testing.T) {
-	if err := agyOutsideError(errAgyUnconfirmed); !maybeDelivered(err) {
+	if err := agyOutsideError(errAgyUnconfirmed); !sessionexec.MaybeDelivered(err) {
 		t.Fatalf("no answer: %v", err)
 	}
-	if err := agyOutsideError(errors.New("HTTP 401, unauthenticated")); refusalCode(err) != notDelivered || maybeDelivered(err) {
+	if err := agyOutsideError(errors.New("HTTP 401, unauthenticated")); refusalCode(err) != termflow.NotDelivered || sessionexec.MaybeDelivered(err) {
 		t.Fatalf("a refused call: %v", err)
 	}
 }
@@ -238,17 +241,16 @@ func TestAgyOutsideTerminalWaitsForTheCompanionsTurn(t *testing.T) {
 		return agyLockMissing
 	}, func() time.Time { return now })
 	acpRow := "agy-" + agyTestID
-	n.runtimes = newRuntimeRegistry()
-	companion := n.runtimes.add(nil)
-	readyAs(companion, agyAgent, agyAgent)
-	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Status: proto.StatusIdle}})
+	n.runtimes = newRuntimeDir()
+	companion := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent, Agent: agyAgent})
+	n.runtimes.SetSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Status: proto.StatusIdle}})
 	calls := fakeAgyTerminal(t, "tok-1", http.StatusOK)
 
 	refused := func(when string) {
 		t.Helper()
 		for _, method := range []string{"session.send", "session.interrupt"} {
 			_, err := request(t, n, method, map[string]any{"session_id": acpRow, "text": "x", "client_msg_id": "c-" + when})
-			if code, data := refusalOf(t, err); code != notDelivered || data["reason"] != "agy_acp_active" {
+			if code, data := refusalOf(t, err); code != termflow.NotDelivered || data["reason"] != "agy_acp_active" {
 				t.Fatalf("%s %s: %v", when, method, err)
 			}
 		}
@@ -256,7 +258,7 @@ func TestAgyOutsideTerminalWaitsForTheCompanionsTurn(t *testing.T) {
 			t.Fatalf("%s: the language server was called: %+v", when, calls())
 		}
 	}
-	finish := n.runtimes.agyWorkBegin(companion, "session.send", acpRow)
+	finish := n.runtimes.AgyWorkBegin(companion, "session.send", acpRow)
 	refused("during the companion's turn")
 	finish(nil, true)
 	now = now.Add(panebind.ExportSettleWindow / 2)
@@ -276,7 +278,7 @@ func TestAgyOutsideTerminalWaitsForTheCompanionsTurn(t *testing.T) {
 
 func TestSteerAgyOutsideTerminal(t *testing.T) {
 	n, _, _ := herdrNode(t)
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = newRuntimeDir()
 	calls := fakeAgyTerminal(t, "tok-1", http.StatusOK)
 	old := agySummaryStatusFn
 	t.Cleanup(func() { agySummaryStatusFn = old })
@@ -286,7 +288,7 @@ func TestSteerAgyOutsideTerminal(t *testing.T) {
 		}
 		return "CASCADE_RUN_STATUS_IDLE", false, nil
 	}
-	_, err, handled := n.agyOutsideCall(t.Context(), "session.send", "agy-"+agyTestID, json.RawMessage(`{"steer":true}`), paneMessage{Text: "next"})
+	_, err, handled := n.agyOutsideCall(t.Context(), "session.send", "agy-"+agyTestID, json.RawMessage(`{"steer":true}`), inputwire.Message{Text: "next"})
 	got := calls()
 	if !handled || err != nil || len(got) != 2 || got[0].path != agyLSService+"CancelCascadeInvocation" || got[1].path != agyLSService+"SendUserCascadeMessage" {
 		t.Fatalf("handled %v, err %v, calls %v", handled, err, got)
@@ -308,9 +310,7 @@ func TestAgyOutsideTerminalModesRefusal(t *testing.T) {
 			}, nil)
 			row := "agy-" + agyTestID
 			h := newAgyCompanion(n)
-			h.hello.Runtime = agyAgent
-			saidHello(h)
-			n.runtimes.setSessions(h, []proto.Session{{SessionID: row, Agent: agyAgent, Status: proto.StatusIdle}})
+			n.runtimes.SetSessions(h, []proto.Session{{SessionID: row, Agent: agyAgent, Status: proto.StatusIdle}})
 			calls := fakeAgyTerminal(t, c.token, http.StatusOK)
 			_, err := request(t, n, "session.modes", map[string]any{"session_id": row, "model": "gemini-4-neon-medium"})
 			if refusalCode(err) != c.code || (c.code == codeAgyInTerminal && !strings.Contains(err.Error(), "persona-node agy")) ||
@@ -328,10 +328,9 @@ func TestMarkAgyExitedClearsModelControlsOnTerminalRows(t *testing.T) {
 	fakeAgyTerminal(t, "tok-1", http.StatusOK)
 	caps := &proto.SessionCapabilities{Read: true, Send: true, Interrupt: true, Model: proto.Bool(true), Modes: proto.Bool(true), PermissionModes: proto.PermissionModeSetOf(proto.ModeDefault, proto.ModePlan), ModelQueue: true}
 	rows := []proto.Session{{SessionID: "agy-" + agyTestID, Agent: agyAgent, Status: proto.StatusIdle, Capabilities: caps, Efforts: []string{"low"}}, {SessionID: "agy-" + agyOtherTestID, Agent: agyAgent, Status: proto.StatusIdle, Capabilities: caps, Efforts: []string{"low"}}}
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	readyAs(h, agyRuntimeID, "")
-	n.runtimes.setSessionList(h, rows, agyRowExtras{}, nil)
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID})
+	n.runtimes.SetSessionList(h, rows, runtimewire.AgyRowExtras{}, nil)
 	list := append([]proto.Session(nil), rows...)
 	n.markAgyExitedIn(list, nil)
 	if list[0].ReadOnlyReason != "" || list[1].ReadOnlyReason != proto.ReadOnlyAgyTerminal || list[0].Capabilities == list[1].Capabilities || list[0].Capabilities == caps {

@@ -1232,6 +1232,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			if priorReply != nil && verdict == todobook.ReviewNeedsUser {
 				v.State = todobook.ReviewPending
 			}
+			v.DecideReview(r.Verdict, r.At)
 			v.Reviews = append(v.Reviews, r)
 			if verdict == todobook.ReviewNeedsUser && len(preparedVisual) > 0 {
 				v.DecisionAskKey = r.At.UTC().Format(time.RFC3339Nano)

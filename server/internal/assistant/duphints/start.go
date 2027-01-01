@@ -148,6 +148,6 @@ func StartNote(self string, t Task, w Work, starting *Starts, words func(convers
 	return "\n\nPossible duplicates on this computer (work already going on, in any conversation). This start went ahead: " +
 		"look at them (agent_read, the to-do) now. If it is the same work, cancel the new task (task_review cancelled) and " +
 		"send what is new to the Agent already on it (agent_send with these ids, exact: copy them) or to the conversation " +
-		"that supervises it; if it is different work, say why in your answer, and give distinct_from on the next start." +
+		"that supervises it; if it is different work, proceed and say why in your answer." +
 		b.String()
 }

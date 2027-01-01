@@ -33,10 +33,10 @@ type busNode struct {
 }
 
 func (b *busNode) Call(ctx context.Context, method string, params, out any) error {
-	if b.h.isRevokedID(b.id) {
+	if b.h.machineAccess().RevokedID(b.id) {
 		return rpc.NotSent(&rpc.Error{Code: "machine_revoked", Message: "machine is revoked"})
 	}
-	owner := b.h.machineOwner(b.id)
+	owner := b.h.reg().MachineOwner(b.id)
 	if route, ok := ctx.Value(sendRouteKey{}).(sendRoute); ok && method == "session.send" && route.owner != owner {
 		return rpc.NotSent(b.h.sendOwnerChanged(ctx))
 	}
@@ -56,7 +56,14 @@ func (b *busNode) Call(ctx context.Context, method string, params, out any) erro
 	if err != nil {
 		return rpc.NotSent(err)
 	}
-	p := devicewire.NodeCall{MachineID: b.id, Method: method, Params: raw, StreamVersion: streamVersion, ContentTaintAttested: contentTaintAttested(ctx)}
+	p := devicewire.NodeCall{
+		MachineID:            b.id,
+		Method:               method,
+		Params:               raw,
+		StreamVersion:        streamVersion,
+		ContentTaintAttested: contentTaintAttested(ctx),
+		Backfill:             method == "session.items" && devicewire.IsBackfillRead(ctx),
+	}
 	if method == "session.interrupt" {
 		attachNodeCaller(ctx, &p)
 	}
@@ -115,7 +122,7 @@ func (b *busNode) Notify(event string, params any) error {
 	if err != nil {
 		return err
 	}
-	if err := b.h.notifyBus(b.h.machineOwner(b.id), devicewire.EventNotify, devicewire.NodeEvent{MachineID: b.id, Event: event, Params: raw}); err != nil {
+	if err := b.h.notifyBus(b.h.reg().MachineOwner(b.id), devicewire.EventNotify, devicewire.NodeEvent{MachineID: b.id, Event: event, Params: raw}); err != nil {
 		return fmt.Errorf("%s: %w", b.id, errManagerOffline)
 	}
 	return nil

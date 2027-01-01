@@ -1,5 +1,6 @@
 #if os(iOS)
 import Foundation
+import PersonaWire
 
 // One system call's rules (#9290), for both kinds: the owner calling Persona and Persona's urgent call. Pure: no
 // LiveCommunicationKit, no audio. `PersonaCalls` feeds it what the system, the engine and the page did, and carries out

@@ -1,10 +1,17 @@
 import native from 'libpersona_core_ohos.so';
+import { systemDateTime } from '@kit.BasicServicesKit';
+import { taskpool } from '@kit.ArkTS';
+import { registerSyncCoreFactory } from '../core/CoreSyncDriver';
+import type { SyncCoreClient } from '../core/CoreSyncDriver';
+import type { SyncCommand, SyncReply } from '../core/rustcore/WireTypes';
 import {
   hasContinuityCoreFactory,
   registerContinuityCoreFactory
 } from '../core/CoreContinuityDriver';
 import type { ContinuityCoreClient } from '../core/CoreContinuityDriver';
 import { PersonaCore } from '../core/PersonaCore';
+import { registerStorageCoreFactory, storageDiagnostic } from '../core/CoreStorageDriver';
+import { NativeStorage, eraseCoreDirectory } from './NativeStorage';
 import {
   attachCoreProjectionTarget,
   clearCoreProjectionCaches,
@@ -25,6 +32,55 @@ import { bindRecentsCoreHooks } from '../models/AssistantRecentChats';
 import { bindAgentSetupCoreHooks } from '../models/AgentLaunchChoices';
 import { AgentViewCore } from '../models/AgentViews';
 import { bindAgentNeedsYouCore } from '../models/AgentAttention';
+import { bindSessionSearchCore, clearSessionSearchCore } from '../core/AssistantSearch';
+import { bindInboxCore, clearInboxCore } from '../core/InboxSectionProjection';
+import { bindSidebarChatsCore, clearSidebarChatsCore } from '../core/SidebarChatProjection';
+import { bindFoldChangesCore, clearFoldChangesCore } from '../core/FoldChangesProjection';
+import type { ProjectionWorker } from '../core/BackgroundProjection';
+
+// Keep the registered functions themselves transferable. Never send the registry, model or a closure to another isolate.
+@Concurrent
+function projectSessionSearch(input: string): string {
+  try {
+    return native.coreProjectSessionSearch(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectInbox(input: string): string {
+  try {
+    return native.coreProjectInbox(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectSidebarChats(input: string): string {
+  try {
+    return native.coreProjectSidebarChats(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectFoldChanges(input: string): string {
+  try {
+    return native.coreProjectFoldChanges(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+function projectionWorker(hook: ((input: string) => string) | undefined): ProjectionWorker | undefined {
+  if (!hook) return undefined;
+  return async (input: string): Promise<string> => {
+    return await taskpool.execute(new taskpool.Task(hook, input)) as string;
+  };
+}
 
 let targetsAttached: boolean = false;
 
@@ -58,17 +114,45 @@ function ensureProjectionTargetsAttached(): void {
       projectTaskIndex: hooks.coreProjectTaskIndex
     });
     bindAgentNeedsYouCore(hooks.coreProjectNeedsYou);
+    bindSessionSearchCore(projectionWorker(hooks.coreProjectSessionSearch));
+    bindInboxCore(projectionWorker(hooks.coreProjectInbox));
+    bindSidebarChatsCore(projectionWorker(hooks.coreProjectSidebarChats));
+    bindFoldChangesCore(projectionWorker(hooks.coreProjectFoldChanges));
     if (hooks.coreProjectAgentViews) {
       AgentViewCore.fallback = hooks.coreProjectAgentViews;
     }
   });
   registerCoreProjectionCacheClearer((): void => {
     clearInteractionDecisionCaches();
+    clearSessionSearchCore();
+    clearInboxCore();
+    clearSidebarChatsCore();
+    clearFoldChangesCore();
   });
+}
+
+// Probe each optional export separately. An older module can throw on lookup as well as on call.
+function displayReplay(available: () => boolean, project: (input: string) => string): ((input: string) => string) | undefined {
+  try {
+    if (!available()) return undefined;
+  } catch (_) {
+    return undefined;
+  }
+  return (input: string): string => {
+    try {
+      return project(input);
+    } catch (_) {
+      return '';
+    }
+  };
 }
 
 function buildNativeCoreHooks(): CoreProjectionHooks {
   const hooks: CoreProjectionHooks = {};
+  hooks.coreProjectModelNames = displayReplay(() => typeof native.coreProjectModelNames === 'function',
+    (input: string): string => native.coreProjectModelNames(input));
+  hooks.coreProjectFileKinds = displayReplay(() => typeof native.coreProjectFileKinds === 'function',
+    (input: string): string => native.coreProjectFileKinds(input));
   try {
     if (typeof native.coreProjectSort === 'function') {
       hooks.coreProjectSort = (input: string): string => native.coreProjectSort(input);
@@ -109,13 +193,99 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     if (typeof native.coreProjectMarkdown === 'function') {
       hooks.coreProjectMarkdown = (input: string): string => native.coreProjectMarkdown(input);
     }
-    // Probe last so an older module cannot prevent other hooks from binding. An unavailable result is
-    // distinct from a successful empty tray; never replace the existing reader with a zero count.
+    // Probe optional replays last. A failed call must not replace a valid result with a zero tray.
     if (typeof native.coreProjectEntries === 'function') {
       hooks.coreProjectEntries = (input: string): string => {
         try {
           return native.coreProjectEntries(input);
         } catch (_) {
+          return '';
+        }
+      };
+    }
+    if (typeof native.coreProjectTriage === 'function') {
+      hooks.coreProjectTriage = (input: string): string => {
+        try {
+          return native.coreProjectTriage(input);
+        } catch (_) {
+          // A failed replay is unavailable, not a successful snapshot with zero tasks.
+          return '';
+        }
+      };
+    }
+    if (typeof native.coreProjectSidebarChats === 'function') {
+      hooks.coreProjectSidebarChats = projectSidebarChats;
+    }
+    if (typeof native.coreProjectSessionSearch === 'function') {
+      hooks.coreProjectSessionSearch = projectSessionSearch;
+    }
+    if (typeof native.coreProjectChatSearch === 'function') {
+      hooks.coreProjectChatSearch = (input: string): string => {
+        try {
+          return native.coreProjectChatSearch(input);
+        } catch (_) {
+          // No projection available. A successful item with no searchable fields still returns JSON.
+          return '';
+        }
+      };
+    }
+    if (typeof native.coreProjectInbox === 'function') {
+      hooks.coreProjectInbox = projectInbox;
+    }
+    if (typeof native.coreProjectFoldChanges === 'function') {
+      hooks.coreProjectFoldChanges = projectFoldChanges;
+    }
+    // Replay only. Keep optional probes after the hooks used on production paths.
+    if (typeof native.coreProjectFoldSources === 'function') {
+      hooks.coreProjectFoldSources = (input: string): string => {
+        try {
+          return native.coreProjectFoldSources(input);
+        } catch (_) {
+          return '';
+        }
+      };
+    }
+    if (typeof native.coreProjectCardActions === 'function') {
+      hooks.coreProjectCardActions = (input: string): string => {
+        try {
+          return native.coreProjectCardActions(input);
+        } catch (_) {
+          // Do not turn a failed replay into a successful result with no card.
+          return '';
+        }
+      };
+    }
+    if (typeof native.coreProjectDeepLinks === 'function') {
+      hooks.coreProjectDeepLinks = (input: string): string => {
+        try {
+          return native.coreProjectDeepLinks(input);
+        } catch (_) {
+          // Unavailable is distinct from a JSON refusal. This replay never navigates.
+          return '';
+        }
+      };
+    }
+    if (typeof native.coreProjectSideFold === 'function') {
+      hooks.coreProjectSideFold = (input: string): string => {
+        try {
+          return native.coreProjectSideFold(input);
+        } catch (_) {
+          // Signal the pure-TS fallback. A successful empty inventory is still JSON.
+          return '';
+        }
+      };
+    }
+  } catch (_) {
+    return hooks;
+  }
+  // Probe independently: an older native module may throw on access to an absent symbol.
+  try {
+    if (typeof native.coreProjectBackgroundFold === 'function') {
+      hooks.coreProjectBackgroundFold = (input: string): string => {
+        try {
+          return native.coreProjectBackgroundFold(input);
+        } catch (_) {
+          // No verdict: leave folding to the pure-TS reader, never hide a round on error.
           return '';
         }
       };
@@ -129,7 +299,7 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
 /**
  * Registers all already-exported `libpersona_core_ohos.so` projection symbols once into `CoreProjections`
  * and propagates them to `StreamMarkdown`, `InteractionDecision`, `AssistantRecentChats`,
- * `AgentLaunchChoices`, `MessageImageGallery`, `Domain`, `AgentAttention` and `AgentViewCore`.
+ * `AgentLaunchChoices`, `MessageImageGallery`, `Domain`, `AgentAttention`, `AssistantSearch`, Inbox and `AgentViewCore`.
  */
 export function registerNativeCoreProjections(): string[] {
   ensureProjectionTargetsAttached();
@@ -158,6 +328,19 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectAgentViews) names.push('coreProjectAgentViews');
   if (hooks.coreProjectNeedsYou) names.push('coreProjectNeedsYou');
   if (hooks.coreProjectEntries) names.push('coreProjectEntries');
+  if (hooks.coreProjectTriage) names.push('coreProjectTriage');
+  if (hooks.coreProjectSidebarChats) names.push('coreProjectSidebarChats');
+  if (hooks.coreProjectFoldChanges) names.push('coreProjectFoldChanges');
+  if (hooks.coreProjectFoldSources) names.push('coreProjectFoldSources');
+  if (hooks.coreProjectBackgroundFold) names.push('coreProjectBackgroundFold');
+  if (hooks.coreProjectSessionSearch) names.push('coreProjectSessionSearch');
+  if (hooks.coreProjectChatSearch) names.push('coreProjectChatSearch');
+  if (hooks.coreProjectInbox) names.push('coreProjectInbox');
+  if (hooks.coreProjectDeepLinks) names.push('coreProjectDeepLinks');
+  if (hooks.coreProjectSideFold) names.push('coreProjectSideFold');
+  if (hooks.coreProjectCardActions) names.push('coreProjectCardActions');
+  if (hooks.coreProjectModelNames) names.push('coreProjectModelNames');
+  if (hooks.coreProjectFileKinds) names.push('coreProjectFileKinds');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');
@@ -197,4 +380,57 @@ export function resetNativeCoreContinuity(): void {
 
 export function nativeCoreContinuityAvailable(): boolean {
   return hasContinuityCoreFactory();
+}
+
+/** Older bindings keep continuity and the relational cache. Erasure must still work without a runtime. */
+export function registerNativeCoreStorage(): boolean {
+  try {
+    if (typeof native.coreConfig === 'function' && typeof native.coreCreate === 'function' &&
+      typeof native.coreDispatch === 'function' && typeof native.coreDrain === 'function' &&
+      typeof native.coreDrainLaunch === 'function' && typeof native.coreFlush === 'function' &&
+      typeof native.coreClose === 'function') {
+      registerStorageCoreFactory((): NativeStorage => new NativeStorage(), eraseCoreDirectory);
+      return true;
+    }
+  } catch (_) {
+    storageDiagnostic('probe');
+  }
+  registerStorageCoreFactory(null, eraseCoreDirectory);
+  storageDiagnostic('unavailable');
+  return false;
+}
+
+// Only the handle and owned command bytes cross isolates. The runtime registry is process-wide.
+@Concurrent
+function runSync(handle: number, bytes: Uint8Array): Uint8Array {
+  return native.coreSync(handle, bytes);
+}
+
+async function executeSync(handle: number, bytes: Uint8Array): Promise<Uint8Array> {
+  return await taskpool.execute(new taskpool.Task(runSync, handle, bytes)) as Uint8Array;
+}
+
+class NativeSyncClient implements SyncCoreClient {
+  private readonly core = new PersonaCore();
+
+  open(): void {
+    // A sync-only runtime never dispatches chat actions or receives wakes.
+    this.core.open({ changed: (): void => {}, run: (): void => {} });
+  }
+
+  now(): number { return systemDateTime.getUptime(systemDateTime.TimeType.STARTUP); }
+  sync(command: SyncCommand): Promise<SyncReply> { return this.core.sync(command, executeSync); }
+  close(): void { this.core.close(); }
+}
+
+export function registerNativeCoreSync(): boolean {
+  registerSyncCoreFactory(null);
+  try {
+    if (typeof native.coreSync !== 'function' || typeof native.coreCreate !== 'function' ||
+      typeof native.coreConfig !== 'function' || typeof native.coreClose !== 'function') return false;
+    registerSyncCoreFactory((): SyncCoreClient => new NativeSyncClient());
+    return true;
+  } catch (_) {
+    return false;
+  }
 }

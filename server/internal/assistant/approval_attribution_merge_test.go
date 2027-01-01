@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -170,8 +171,8 @@ func TestRecoveredApprovalWithoutLiveCardRecordsCleared(t *testing.T) {
 	ft := newFleetTest(t)
 	preparedTestConversation(ft)
 	ix := detachedTestCard("ix_recovery_no_live_attribution")
-	ft.s.record(ix)
-	entry := putTerminalOccurrenceJournal(t, ft, ix, "cancelled", approvalRestartCancelledText)
+	ft.s.Record(ix)
+	entry := putTerminalOccurrenceJournal(t, ft, ix, "cancelled", prompts.ApprovalRestartCancelledText)
 	st := &restoreMem{fleetMem: ft.st}
 	restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
 	if err := restarted.approvals.FinishRecoveredEntry(resolvePortFor(restarted), entry); err != nil {
@@ -195,7 +196,7 @@ func TestRecoveredTerminalApprovalKeepsOutcomeAttribution(t *testing.T) {
 			ft := newFleetTest(t)
 			preparedTestConversation(ft)
 			ix := detachedTestCard("ix_recovery_retained_" + tc.status)
-			ft.s.record(ix)
+			ft.s.Record(ix)
 			entry := putTerminalOccurrenceJournal(t, ft, ix, tc.status, "The retained terminal outcome is delivered after restart.")
 			st := &restoreMem{fleetMem: ft.st}
 			restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})

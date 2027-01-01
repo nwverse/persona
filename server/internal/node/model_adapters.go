@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -160,7 +161,7 @@ func (h claudeModelsHost) StartSettings(ctx context.Context, launcher, ours, cwd
 }
 
 func (h claudeModelsHost) OwnSettings(ctx context.Context, launcher string) (arg, shown string, known bool) {
-	if nativeHerdrCoreHost(h.n.startKind(ctx)) {
+	if nativeHerdrCoreHost(h.n.StartKind(ctx)) {
 		return "", "", false // PowerShell profile functions are not POSIX launcher aliases
 	}
 	if arg = h.n.launcherConfig(ctx).LauncherOwnSettings(ctx, launcher); arg != "" {
@@ -233,7 +234,7 @@ func (h ompModelsHost) UserChoice() (model, effort string) {
 type agyModelsHost struct{ launcherFacts }
 
 func (h agyModelsHost) CompanionOnly(ctx context.Context) bool {
-	return launchers.AssistantPurpose(ctx) || h.n.startKind(ctx) == agyAgent
+	return launchers.AssistantPurpose(ctx) || h.n.StartKind(ctx) == agyAgent
 }
 
 func (h agyModelsHost) DataRoot() string { return h.n.agyDataRoot() }
@@ -283,43 +284,43 @@ func (a nativeAgyAccount) Companion(root string) (agymodels.Companion, bool) {
 	if a.n.runtimes == nil || !filepath.IsAbs(root) {
 		return nil, false
 	}
-	h := a.n.runtimes.launcherRuntime(agyAgent)
-	if h == nil || (!a.n.isBuiltinAgyRuntime(h) && !h.localAgyRuntime()) || h.agent() != agyAgent || h.remoteAgent() {
+	h := a.n.runtimes.LauncherRuntime(agyAgent)
+	if h == nil || (!a.n.isBuiltinAgyRuntime(h) && !h.LocalAgyRuntime()) || h.Agent() != agyAgent || h.RemoteAgent() {
 		return nil, false
 	}
-	h.mu.Lock()
-	ok := h.ready && h.peer != nil && h.daemon == "" && !h.hello.Caps.RemoteAgent && h.hello.Caps.Models
-	h.mu.Unlock()
-	if dir := h.agyDataDir(); !ok || !filepath.IsAbs(dir) || !sameDir(dir, root) {
+	at := h.Facts()
+	hello := at.Hello()
+	ok := at.Ready() && h.Peer() != nil && at.Daemon() == "" && !hello.Caps.RemoteAgent && hello.Caps.Models
+	if dir := h.AgyDataDir(); !ok || !filepath.IsAbs(dir) || !sameDir(dir, root) {
 		return nil, false
 	}
-	gen, err := a.n.runtimes.checkPeerGen(h, false, 0, false)
+	gen, err := a.n.runtimes.CheckPeerGen(h, false, 0, false)
 	return nativeAgyCompanion{n: a.n, h: h, gen: gen, root: root}, err == nil
 }
 
 // nativeAgyCompanion is the verified companion at one generation of its connection and account.
 type nativeAgyCompanion struct {
 	n    *Node
-	h    *runtimeConn
+	h    *runtimeowner.Conn
 	gen  uint64
 	root string
 }
 
-func (c nativeAgyCompanion) ID() string { return fmt.Sprintf("%d\x00%d", c.h.serial, c.gen) }
+func (c nativeAgyCompanion) ID() string { return fmt.Sprintf("%d\x00%d", c.h.Serial(), c.gen) }
 
 func (c nativeAgyCompanion) Models(ctx context.Context, refresh bool) (proto.LauncherModels, error) {
 	ctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
 	var res proto.LauncherModels
-	err := c.h.peer.Call(ctx, "launchers.models", map[string]any{"launcher": agyAgent, "refresh": refresh}, &res)
+	err := c.h.Peer().Call(ctx, "launchers.models", map[string]any{"launcher": agyAgent, "refresh": refresh}, &res)
 	res.Models = runtimeextras.CleanLauncherModels(res.Models, maxLauncherModels, maxLauncherText, runtimeextras.ClipText, validModes)
 	return res, err
 }
 
 func (c nativeAgyCompanion) Same() bool {
-	_, err := c.n.runtimes.checkPeerGen(c.h, false, c.gen, true)
-	dir := c.h.agyDataDir()
-	return err == nil && (c.n.isBuiltinAgyRuntime(c.h) || c.h.localAgyRuntime()) &&
+	_, err := c.n.runtimes.CheckPeerGen(c.h, false, c.gen, true)
+	dir := c.h.AgyDataDir()
+	return err == nil && (c.n.isBuiltinAgyRuntime(c.h) || c.h.LocalAgyRuntime()) &&
 		filepath.IsAbs(dir) && sameDir(dir, c.root) && sameDir(dir, c.n.agyDataRoot())
 }
 
@@ -408,12 +409,9 @@ func (w agyModelRunWire) Runtime(name string) (managed, hasRuntime, builtin bool
 		return managed, false, false, "", ""
 	}
 	if !n.isBuiltinAgyRuntime(rt) {
-		return managed, true, false, rt.label(), ""
+		return managed, true, false, rt.Label(), ""
 	}
-	rt.mu.Lock()
-	runtimeName := rt.hello.Runtime
-	rt.mu.Unlock()
-	return managed, true, true, "", n.runtimeQuotaScope(runtimeName, name)
+	return managed, true, true, "", n.runtimeQuotaScope(rt.Facts().Hello().Runtime, name)
 }
 
 func (w agyModelRunWire) QuotaScope(name string) string {

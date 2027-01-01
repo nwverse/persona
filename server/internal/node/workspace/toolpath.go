@@ -121,6 +121,17 @@ func (p *ToolPath) Reset(path string) {
 	p.base, p.dirs = &path, nil
 }
 
+// Current returns the node's configured search path, including hub additions.
+// Before a node has initialized its tool path it has no directories to add.
+func (p *ToolPath) Current() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.base == nil {
+		return ""
+	}
+	return p.joined()
+}
+
 // WithoutExtra strips the configured directories while path still is what Reset or SetExtra produced.
 func (p *ToolPath) WithoutExtra(path string) (base string, resident bool) {
 	p.mu.Lock()

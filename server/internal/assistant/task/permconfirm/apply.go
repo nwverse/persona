@@ -227,7 +227,7 @@ func ConfirmPlanTasks[T any](
 	setExcluded func(int),
 	markDeferred func(*T, bool),
 	prepareStage func(int, *T, assistantwire.RolePipelineStage),
-	applyConfirmed func(*T, assistantwire.TaskPermissionPreview),
+	applyConfirmed func(t *T, fresh assistantwire.TaskPermissionPreview, readingStage bool),
 ) error {
 	_ = ctx
 	w := review.review
@@ -250,10 +250,11 @@ func ConfirmPlanTasks[T any](
 			continue
 		}
 		if !isSkipped(t) && !slices.Contains(skipIndices, i) {
-			if stage, ok := review.InitialStage(i); ok {
+			stage, ok := review.InitialStage(i)
+			if ok {
 				prepareStage(i, t, stage)
 			}
-			applyConfirmed(t, fresh)
+			applyConfirmed(t, fresh, ok && stage.ReadOnly)
 		}
 	}
 	return nil

@@ -424,6 +424,37 @@ class ReleaseMergeGateTests(unittest.TestCase):
                 with self.assertRaisesRegex(gate.ReleaseMergeError, "could not verify"):
                     gate.require_verified("nwverse/persona", 7, COMMIT, "release: v0.9.2-beta.2", runner=bad_artifacts)
 
+    def test_stable_release_receipt_supersedes_must_match_descriptor(self):
+        pin = "0.30.0=" + "e" * 40
+        stable_title = "release: v0.31.0"
+        self.descriptor = dict(version="0.31.0", channel="release", bridge="none",
+                               commit=self.target, supersedes=[pin])
+        self.plan = dict(self.descriptor, repository=self.repo, pr=7, source_commit=COMMIT, merge_commit=MERGE,
+                         build=202612151000, policy_sha256=hashlib.sha256(b"policy").hexdigest(),
+                         artifacts=[{"name": "latest.json", "sha256": "a" * 64}])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.json"
+            path.write_text(json.dumps(self.plan), encoding="utf-8")
+            self.proof = gate.checks.receipt(path, 121, 901, "d" * 64)
+
+        def stable_pr_runner(command, **kwargs):
+            if "/pulls/" in command[2]:
+                return json.dumps({**self.pr(), "title": stable_title})
+            return self.successful(command, **kwargs)
+
+        self.assertEqual(
+            gate.require_verified(self.repo, 7, COMMIT, stable_title, runner=stable_pr_runner),
+            self.proof,
+        )
+        # Leading 'v' in proof matches canonical pin in descriptor.
+        with patch.dict(self.proof, {"supersedes": ["v" + pin]}):
+            gate.require_verified(self.repo, 7, COMMIT, stable_title, runner=stable_pr_runner)
+        # Missing or altered supersedes in proof fails closed.
+        for mutated in ([], ["0.29.0=" + "f" * 40]):
+            with self.subTest(mutated=mutated), patch.dict(self.proof, {"supersedes": mutated}):
+                with self.assertRaisesRegex(gate.ReleaseMergeError, "supersedes"):
+                    gate.require_verified(self.repo, 7, COMMIT, stable_title, runner=stable_pr_runner)
+
 
 if __name__ == "__main__":
     unittest.main()

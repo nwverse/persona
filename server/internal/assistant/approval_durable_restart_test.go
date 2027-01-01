@@ -28,11 +28,11 @@ func preparedRestartHarness(t *testing.T, st Store, f *fakeHub, d *fleetDevs, or
 	})
 	ctx := context.Background()
 	if order == "scheduler_first" {
-		s.approvals.Recover(journalPort(s), ctx)
-		s.restoreInteractions(ctx)
+		s.approvals.RecoverManager(journalPort(s), taskFailTimeout)
+		s.RestoreInteractions(ctx)
 	} else {
-		s.restoreInteractions(ctx)
-		s.approvals.Recover(journalPort(s), ctx)
+		s.RestoreInteractions(ctx)
+		s.approvals.RecoverManager(journalPort(s), taskFailTimeout)
 	}
 	return s
 }
@@ -378,8 +378,8 @@ func TestPreparedExtmgrConnectorCardSurvivesRestartAndInterruptedCrashFailsClose
 		ext2 := &durableExtStub{}
 		restarted := newRestartedService(t, Options{Hub: ft.f, Devices: ft.d, Store: func() Store { return st }, Logf: testLogf(t)})
 		restarted.SetExtensions(ext2)
-		restarted.restoreInteractions(context.Background())
-		restarted.approvals.Recover(journalPort(restarted), context.Background())
+		restarted.RestoreInteractions(context.Background())
+		restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 
 		pending := restarted.pendingInteractions()
 		if len(pending) != 1 || pending[0].ID != ix.ID {
@@ -462,8 +462,8 @@ func TestPreparedExtmgrConnectorCardSurvivesRestartAndInterruptedCrashFailsClose
 		ext2 := &durableExtStub{}
 		restarted := newRestartedService(t, Options{Hub: ft.f, Devices: ft.d, Store: func() Store { return st }, Logf: testLogf(t)})
 		restarted.SetExtensions(ext2)
-		restarted.restoreInteractions(context.Background())
-		restarted.approvals.Recover(journalPort(restarted), context.Background())
+		restarted.RestoreInteractions(context.Background())
+		restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 
 		if pending := restarted.pendingInteractions(); len(pending) != 0 {
 			t.Fatalf("interrupted executing card restored as pending: %+v", pending)
@@ -533,8 +533,8 @@ func TestPreparedExtmgrConnectorCardSurvivesRestartAndInterruptedCrashFailsClose
 		ext2 := &durableExtStub{}
 		restarted := newRestartedService(t, Options{Hub: ft.f, Devices: ft.d, Store: func() Store { return st }, Logf: testLogf(t)})
 		restarted.SetExtensions(ext2)
-		restarted.restoreInteractions(context.Background())
-		restarted.approvals.Recover(journalPort(restarted), context.Background())
+		restarted.RestoreInteractions(context.Background())
+		restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 
 		pending := restarted.pendingInteractions()
 		if len(pending) != 1 || pending[0].ID != ix.ID {

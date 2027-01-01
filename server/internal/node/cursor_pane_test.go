@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -413,7 +414,7 @@ func TestStartFollowsTheSessionAScanFinds(t *testing.T) {
 					rt := ompExtensionIdle(t, rh, "omp-late")
 					name = func() {
 						_ = rt.peer.Notify("runtime.sessions", map[string]any{"sessions": []any{map[string]any{"session_id": real, "status": "idle", "pane_id": a.PaneID, "cwd": cwd}}})
-						waitFor(t, "the extension's list", func() bool { return rh.reg.ownerOf(real) != nil })
+						waitFor(t, "the extension's list", func() bool { return rh.reg.OwnerOf(real) != nil })
 					}
 				}
 				f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
@@ -771,7 +772,7 @@ func TestCursorHoldResumeUpdatesOnLinkAndSwitch(t *testing.T) {
 		t.Fatalf("n.launches[%q].ID = %q, want %q", pane, launchAfterLink.ID, linkedID)
 	}
 	second := parseCursorResumeReport(t, f.trace("pane.report_agent_session")[1])
-	wantCmd1 := withHerdrAgent(resumeHerdrAgent(cursorAgent), "cursor-agent --model gpt-5.3-codex --trust --force --resume "+cursorPaneConv)
+	wantCmd1 := classic.WithHerdrAgent(resumeHerdrAgent(cursorAgent), "cursor-agent --model gpt-5.3-codex --trust --force --resume "+cursorPaneConv)
 	wantArgv1 := inAgentEnv(n.dir, wantCmd1, dquote)
 	if second.PaneID != pane || second.Agent != cursorAgent || second.AgentSessionID != linkedID ||
 		len(second.ResumeArgv) != 2 || second.ResumeArgv[0] != "eval" || second.ResumeArgv[1] != wantArgv1 {
@@ -788,7 +789,7 @@ func TestCursorHoldResumeUpdatesOnLinkAndSwitch(t *testing.T) {
 		t.Fatalf("n.launches[%q].ID after switch = %q, want %q", pane, launchAfterSwitch.ID, switchedID)
 	}
 	third := parseCursorResumeReport(t, f.trace("pane.report_agent_session")[2])
-	wantCmd2 := withHerdrAgent(resumeHerdrAgent(cursorAgent), "cursor-agent --model gpt-5.3-codex --trust --force --resume "+cursorPaneOther)
+	wantCmd2 := classic.WithHerdrAgent(resumeHerdrAgent(cursorAgent), "cursor-agent --model gpt-5.3-codex --trust --force --resume "+cursorPaneOther)
 	wantArgv2 := inAgentEnv(n.dir, wantCmd2, dquote)
 	if third.AgentSessionID != switchedID || len(third.ResumeArgv) != 2 || third.ResumeArgv[1] != wantArgv2 {
 		t.Fatalf("switched resume report:\ngot:  %+v\nwant: %s", third, wantArgv2)
@@ -849,7 +850,7 @@ func TestCursorBackfillResumeAfterRestart(t *testing.T) {
 		t.Fatalf("backfill reports = %v, want 1 (Persona-started only)", got)
 	}
 	rep := parseCursorResumeReport(t, got[0])
-	wantCmd := withHerdrAgent(resumeHerdrAgent(cursorAgent), "cursor-agent --model gpt-5.3-codex --trust --force --resume "+cursorPaneConv)
+	wantCmd := classic.WithHerdrAgent(resumeHerdrAgent(cursorAgent), "cursor-agent --model gpt-5.3-codex --trust --force --resume "+cursorPaneConv)
 	wantArgv := inAgentEnv(n.dir, wantCmd, dquote)
 	if rep.PaneID != personaPane || rep.Source != termherdr.ResumeSource || rep.Agent != cursorAgent || rep.AgentSessionID != personaID ||
 		len(rep.ResumeArgv) != 2 || rep.ResumeArgv[0] != "eval" || rep.ResumeArgv[1] != wantArgv {

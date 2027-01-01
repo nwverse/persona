@@ -22,6 +22,13 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+// NodeFeaturesBroadcast identifies only the module list the Hub pushes when a
+// manager joins. It is independent of session dispatch, even on a core-only Hub.
+func NodeFeaturesBroadcast[V any](method string, params map[string]V) bool {
+	_, features := params["hub_features"]
+	return method == nodeproto.MethodConfigure && len(params) == 1 && features
+}
+
 // The HTTP handler, manager, node, filesystem and runtime socket are real.
 // Only the last runtime is a fixture. Never run a developer's installed CLI.
 func FolderOnStandaloneNode(t *testing.T, attach func(*testing.T, *rpc.Peer, []assistantwire.ConfiguredLauncher, string) func() Post) {

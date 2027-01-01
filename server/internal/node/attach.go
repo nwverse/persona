@@ -324,9 +324,9 @@ func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), ext
 			// W6-3b: Claude plugin permission ledger and session-level active-ask
 			// book outlive this Connection generation. Every Node of the process
 			// binds the same tables before serving plugin/hook requests.
-			n.ccPlugins.bindPermLedger(kernel.Approvals())
-			n.activeAsksShared, n.codices.kept = kernel.ActiveAsks(), kernel.KeptAnswers()
-			n.codices.archiveWatch = kernel.QuestionArchives()
+			n.pluginApprovals = kernel.Approvals()
+			n.activeAsksShared = kernel.ActiveAsks()
+			n.codexPool.BindResident(kernel.KeptAnswers(), kernel.QuestionArchives())
 			share.joins(n) // conversations go on from one connection to the next (assistant_keep.go)
 			n.spool = sp   // what standby took goes to this connection first (spool.go)
 			// The connection outlives a transport that ends, for the manager to resume (attach_resume.go). It writes on c

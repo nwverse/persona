@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -211,12 +212,14 @@ func (s bankState) observationFilter(a access, tags []string) any {
 	return map[string]any{"or": choices}
 }
 
+func recallQuery(q string) string { return strings.ToValidUTF8(q[max(0, len(q)-8192):], "") }
+
 func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, error) {
 	result := recallResult{Candidates: []candidate{}}
 	if err := p.access.validate(); err != nil {
 		return result, err
 	}
-	if strings.TrimSpace(p.Query) == "" || len(p.Query) > 8192 || p.Limit < 1 || p.Limit > 500 || p.MaxTokens < 0 || p.MaxTokens > 8192 {
+	if strings.TrimSpace(p.Query) == "" || p.Limit < 1 || p.Limit > 500 || p.MaxTokens < 0 || p.MaxTokens > 8192 {
 		return result, invalid("Recall requires a bounded query, result limit, and token budget.")
 	}
 	ctx, cancel := e.deadline(ctx)
@@ -443,11 +446,11 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 		return out, err
 	}
 	spaceID := a.SpaceID
-	query := strings.TrimSpace(p.Query)
+	env.Query = recallQuery(p.Query)
 	// A semantic entries page always needs a query. The host's unfiltered pool
 	// refresh sends no query and stays empty; it must not become a broad
 	// semantic page.
-	if query == "" {
+	if strings.TrimSpace(env.Query) == "" {
 		return out, nil
 	}
 	// The adapter projects facts only; an explicit non-fact layer cannot be
@@ -458,29 +461,26 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	if len(a.Scopes) == 0 {
 		return out, nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	timeout := entriesInteractiveTimeout
 	if p.AllSharedProjects {
 		timeout = sharedProjectsTimeout
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeout(cmp.Or(ctx, context.Background()), timeout)
 	defer cancel()
 	var extra <-chan []labeledEntry
+	var revocation uint64
 	deadline, _ := ctx.Deadline()
-	extraCtx, stop := context.WithTimeout(ctx, min(1500*time.Millisecond, time.Until(deadline)-100*time.Millisecond))
+	extraCtx, stop := context.WithTimeout(ctx, min(2400*time.Millisecond, time.Until(deadline)-100*time.Millisecond))
 	defer stop()
-	if spaceID == "main" && e.mu != nil {
-		e.mu.RLock()
-		extra = e.conversations.lookup(extraCtx, env)
-		e.mu.RUnlock()
+	if spaceID == "main" && cfg.conversations != nil {
+		revocation = cfg.conversations.revocation.Load()
+		extra = cfg.conversations.lookup(extraCtx, env)
 	}
 	// The cursor is fingerprint:offset[:token]. Without a held answer, recall
 	// again. The fingerprint still rejects a different result.
 	version, position, _ := strings.Cut(p.After, ":")
 	offset, token, _ := strings.Cut(position, ":")
-	res, err := e.recall(ctx, recallRequest{access: a, Query: p.Query, Limit: 500, held: e.recalls.get(token)})
+	res, err := e.recall(ctx, recallRequest{access: a, Query: env.Query, Limit: 500, held: e.recalls.get(token)})
 	if err != nil {
 		return out, err
 	}
@@ -493,6 +493,9 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 		select {
 		case res.response.extra = <-extra:
 		case <-extraCtx.Done():
+			if len(extra) > 0 { // Only this reader can drain a buffered result.
+				res.response.extra = <-extra
+			}
 		}
 	}
 	for _, row := range res.response.extra {
@@ -539,16 +542,14 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 		entries[i].Rank = 1000 - i
 	}
 	start := 0
-	fingerprint := digest([]any{env.ContractVersion, env.DatasetID, env.Scope, env.Project, env.Visibility, env.Topic, spaceID, a.Visibility, a.Scopes, p.Query, p.Domain, p.Layers, entries, labels})
-	if len(res.response.extra) > 0 {
-		fingerprint = digest([]any{fingerprint, env.CallerScene, cfg.ConversationEnabled, cfg.ConversationBank, cfg.Projects, cfg.ConversationIDs, cfg.Forget, cfg.RecallMinScore})
-	}
+	fingerprint := digest([]any{env.ContractVersion, env.DatasetID, env.Scope, env.Project, env.Visibility, env.Topic, spaceID, a.Visibility, a.Scopes, p.Query, p.Domain, p.Layers, entries, labels, env.CallerScene, cfg.ConversationEnabled, cfg.ConversationBank, cfg.Projects, cfg.Excluded, cfg.ConversationIDs, cfg.Forget, cfg.RecallMinScore, revocation})
 	if p.AllSharedProjects {
 		fingerprint = digest([]any{fingerprint, "all_shared_projects"})
 	}
 	if p.After != "" {
 		n, err := strconv.Atoi(offset)
-		if err != nil || version != fingerprint || n < 1 || n >= len(entries) {
+		if err != nil || version != fingerprint || n < 1 || n >= len(entries) ||
+			(cfg.conversations != nil && spaceID == "main" && revocation != cfg.conversations.revocation.Load()) {
 			return out, invalid("Memory cursor is invalid or stale.")
 		}
 		start = n
@@ -745,6 +746,7 @@ func (e *engine) recallRPC(ctx context.Context, raw json.RawMessage) (any, error
 		}
 		legacy.topic = legacy.Topic
 		legacy.separate = legacy.Project != "" || legacy.Topic != ""
+		legacy.Query = recallQuery(legacy.Query)
 		return e.recall(ctx, legacy.recallRequest)
 	}
 	var env entriesEnvelope
@@ -755,7 +757,7 @@ func (e *engine) recallRPC(ctx context.Context, raw json.RawMessage) (any, error
 	if err != nil {
 		return nil, err
 	}
-	result, err := e.recall(ctx, recallRequest{access: a, Query: env.Query, Limit: env.Limit, MaxTokens: header.MaxTokens})
+	result, err := e.recall(ctx, recallRequest{access: a, Query: recallQuery(env.Query), Limit: env.Limit, MaxTokens: header.MaxTokens})
 	for i := range result.Candidates {
 		c := &result.Candidates[i]
 		c.Visibility = canonicalVisibility(c.Visibility)

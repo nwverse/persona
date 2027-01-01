@@ -13,6 +13,22 @@ afterEach(() => {
 });
 
 describe("readable hub errors", () => {
+  it("preserves a body read abort on a message POST", async () => {
+    const res = new Response(null, { status: 202 });
+    const abort = new DOMException("aborted", "AbortError");
+    vi.spyOn(res, "text").mockRejectedValue(abort);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res));
+    await expect(api("/sessions/m/s/messages", { method: "POST", token: "test-token" })).rejects.toBe(abort);
+  });
+
+  it("keeps a lost response stream transient for unrelated operations", async () => {
+    const res = new Response(null, { status: 502 });
+    vi.spyOn(res, "text").mockRejectedValue(new TypeError("connection lost"));
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res));
+    const error = await api("/interactions/i1/resolve", { method: "POST", token: "test-token" }).catch(e => e);
+    expect(isTransient(error)).toBe(true);
+  });
+
   it("keeps the original CLI failure identifier visible with its readable reason", () => {
     const message = "The source application rejected the reply text before sending.";
     const error = new ApiError(502, message, { code: "inbox_send_failed", error: message, delivered: "none", retryable: true,

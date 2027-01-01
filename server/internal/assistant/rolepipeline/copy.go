@@ -39,6 +39,10 @@ func copyCached(p *assistantwire.RolePipeline) *assistantwire.RolePipeline {
 	out.HotSwapReceipts = maps.Clone(p.HotSwapReceipts)
 	out.StageHeads = slices.Clone(p.StageHeads)
 	out.StageSessions = slices.Clone(p.StageSessions)
+	out.ReviewStart = copyPtr(p.ReviewStart)
+	if out.ReviewStart != nil {
+		out.ReviewStart.Tracked = slices.Clone(out.ReviewStart.Tracked)
+	}
 	out.ReceiptNudge = copyPtr(p.ReceiptNudge)
 	out.RecoveryOps = copyEach(p.RecoveryOps, func(op *assistantwire.RolePipelineRecoveryOp) {
 		op.DeliveryTarget = copyPtr(op.DeliveryTarget)

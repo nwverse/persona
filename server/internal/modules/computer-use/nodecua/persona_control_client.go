@@ -173,14 +173,17 @@ type controlService struct {
 	// protectedTarget is overridable in tests; production uses protectedapps.
 	protectedTarget func(app string, pid, windowID int) bool
 	// resolveAppByPID resolves a pid-only target to its app/bundle from the node's window/app list. Nil means
-	// unavailable, and a pid-only tree read is then fail-closed. Tests inject a fake resolver.
+	// unavailable, and a pid-only target is then fail-closed. Tests inject a fake resolver.
 	resolveAppByPID func(pid int) (app string, bundleID string)
+	// resolveAppByWindowID resolves a window-only target to its app/bundle. Nil or an empty identity fails closed.
+	resolveAppByWindowID func(windowID int) (app string, bundleID string)
 }
 
 var controlSvc = newControlService()
 
 func newControlService() *controlService {
-	return &controlService{arbiter: newArbiter(), protectedTarget: protectedAppName}
+	return &controlService{arbiter: newArbiter(), protectedTarget: protectedAppName,
+		resolveAppByPID: defaultResolveAppByPID, resolveAppByWindowID: defaultResolveAppByWindowID}
 }
 
 // ControlStatus builds the node's persona_control status without opening a connection.
@@ -283,8 +286,18 @@ func (s *controlService) control(ctx context.Context, req proto.PersonaControlRe
 		return &proto.PersonaControlResult{OK: true, Op: req.Op, Status: &st}, nil
 
 	case "open_lease":
-		protected := s.protectedTarget(req.App, req.PID, req.WindowID)
+		supplied := req.App
+		app, bundle, unresolved := s.resolveTargetIdentity(supplied, req.PID, req.WindowID)
+		if unresolved != "" {
+			return &proto.PersonaControlResult{OK: false, Op: req.Op, Code: controlCodeProtected,
+				Reason: unresolved}, nil
+		}
+		protected := s.targetProtectedAll(supplied, app, bundle, req.PID, req.WindowID)
 		s.arbiter.SetProtected(protected)
+		if app != "" {
+			req.App = app
+		}
+		target.App = app
 		d := s.arbiter.Acquire(req.Session, target, req.ApprovalRevision)
 		if !d.Accepted {
 			return s.decisionResult(req.Op, d, nil), nil
@@ -308,22 +321,33 @@ func (s *controlService) control(ctx context.Context, req proto.PersonaControlRe
 		}
 		return s.decisionResult(req.Op, d, nil), nil
 
+	case "screen":
+		// Read-only native screen snapshot for protected-screen checks. It needs no lease and never writes.
+		resp, _, err := s.callHelper(ctx, req)
+		if err != nil {
+			return s.unavailableResult(req.Op, err), nil
+		}
+		if resp == nil || !resp.OK || resp.Screen == nil {
+			return s.wireFailure(req.Op, resp), nil
+		}
+		return s.wireResult(req.Op, *resp, nil, false, req.Session, target), nil
+
 	case "tree":
 		// Defense in depth: never read a protected target's tree even if the hub gate was bypassed.
-		app := req.App
-		if app == "" && req.PID != 0 {
-			if s.resolveAppByPID != nil {
-				app, _ = s.resolveAppByPID(req.PID)
-			}
-			if app == "" {
-				return &proto.PersonaControlResult{OK: false, Op: "tree", Code: controlCodeProtected,
-					Reason: "target pid could not be resolved to a running app"}, nil
-			}
+		supplied := req.App
+		app, bundle, unresolved := s.resolveTargetIdentity(supplied, req.PID, req.WindowID)
+		if unresolved != "" {
+			return &proto.PersonaControlResult{OK: false, Op: "tree", Code: controlCodeProtected,
+				Reason: unresolved}, nil
 		}
-		if s.protectedTarget(app, req.PID, req.WindowID) {
+		if s.targetProtectedAll(supplied, app, bundle, req.PID, req.WindowID) {
 			return &proto.PersonaControlResult{OK: false, Op: "tree", Code: controlCodeProtected,
 				Reason: "protected app"}, nil
 		}
+		if app != "" {
+			req.App = app
+		}
+		target.App = app
 		resp, img, err := s.callHelper(ctx, req)
 		if err != nil {
 			return s.unavailableResult(req.Op, err), nil
@@ -399,6 +423,18 @@ func (s *controlService) control(ctx context.Context, req proto.PersonaControlRe
 
 // executeWrite resolves optional secrets, validates every primitive through the arbiter and forwards the batch.
 func (s *controlService) executeWrite(ctx context.Context, req proto.PersonaControlRequest, target controlTarget, secrets *proto.ComputerSecretFill) (*proto.PersonaControlResult, error) {
+	supplied := req.App
+	app, bundle, unresolved := s.resolveTargetIdentity(supplied, req.PID, req.WindowID)
+	if unresolved != "" {
+		return &proto.PersonaControlResult{OK: false, Op: req.Op, Code: controlCodeProtected, Reason: unresolved}, nil
+	}
+	if s.targetProtectedAll(supplied, app, bundle, req.PID, req.WindowID) {
+		return &proto.PersonaControlResult{OK: false, Op: req.Op, Code: controlCodeProtected, Reason: "protected app"}, nil
+	}
+	if app != "" {
+		req.App = app
+		target.App = app
+	}
 	actions := req.Actions
 	if req.Action != nil {
 		actions = append([]proto.PersonaControlAction{*req.Action}, actions...)
@@ -655,6 +691,7 @@ func (s *controlService) wireResult(op string, resp controlWireResponse, rawImg 
 		Code:              resp.Code,
 		Reason:            resp.Reason,
 		Tree:              resp.Tree,
+		Screen:            resp.Screen,
 		LeaseEpoch:        resp.LeaseEpoch,
 		HumanEpoch:        resp.HumanEpoch,
 		ApprovalRevision:  resp.ApprovalRevision,

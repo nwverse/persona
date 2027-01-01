@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extmgr/sandboxmedia"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -40,18 +41,6 @@ type extConnectorDurableMeta struct {
 	OutboundReviewState proto.OutboundReviewState `json:"outbound_review_state,omitempty"`
 	// The original call's connector context and owner mark (connector_call_origin.go), restored for actions.do.
 	connectorCallOriginMeta
-}
-
-type extSettingDurableArgs struct {
-	Action string          `json:"action"`
-	Key    string          `json:"key"`
-	Value  json.RawMessage `json:"value,omitempty"`
-	ID     string          `json:"id,omitempty"`
-}
-
-type extSettingDurableMeta struct {
-	Proposal       string `json:"proposal"`
-	ExpectedDigest string `json:"expected_digest"`
 }
 
 func buildConnectorDurable(
@@ -113,7 +102,8 @@ func buildSettingDurable(
 	if sensitive && key != "mail.accounts" {
 		return nil
 	}
-	rawArgs, err := json.Marshal(extSettingDurableArgs{Action: action, Key: key, Value: value, ID: id})
+	rawArgs, err := json.Marshal(extwire.SettingDurableArgs{Action: action, Key: key,
+		Value: extwire.SettingValueDocument(value), ID: extwire.SettingID(id)})
 	if err != nil {
 		return nil
 	}
@@ -121,7 +111,7 @@ func buildSettingDurable(
 	if err != nil {
 		return nil
 	}
-	d, err = d.WithMeta(extSettingDurableMeta{
+	d, err = d.WithMeta(extwire.SettingDurableMeta{
 		Proposal:       proposal,
 		ExpectedDigest: expectedDigest,
 	})
@@ -303,11 +293,11 @@ func (h *Manager) executeDurableSetting(ctx context.Context, d approval.Durable,
 	if (!r.UserAllowed() && !(!d.Private() && proto.AutonomousAllowed(ix, r, time.Now()))) || (d.Private() && r.Remembered) {
 		return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
 	}
-	var a extSettingDurableArgs
+	var a extwire.SettingDurableArgs
 	if err := json.Unmarshal(d.CanonicalArgs(), &a); err != nil {
 		return "", fmt.Errorf("%w: invalid durable setting arguments: %v", approval.ErrNotApplied, err)
 	}
-	var meta extSettingDurableMeta
+	var meta extwire.SettingDurableMeta
 	if err := json.Unmarshal(d.Meta(), &meta); err != nil || meta.Proposal == "" {
 		return "", fmt.Errorf("%w: invalid durable setting metadata", approval.ErrNotApplied)
 	}
@@ -326,11 +316,11 @@ func (h *Manager) executeDurableSetting(ctx context.Context, d approval.Durable,
 	var err error
 	switch {
 	case a.Action == "set" && current.set != nil:
-		fresh, err = current.set(ctx, a.Value)
+		fresh, err = current.set(ctx, json.RawMessage(a.Value))
 	case a.Action == "add" && current.add != nil:
-		fresh, err = current.add(ctx, a.Value)
+		fresh, err = current.add(ctx, json.RawMessage(a.Value))
 	case a.Action == "remove" && current.remove != nil:
-		fresh, err = current.remove(ctx, a.ID)
+		fresh, err = current.remove(ctx, string(a.ID))
 	default:
 		return "", approval.ErrStale
 	}

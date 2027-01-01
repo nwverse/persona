@@ -14,6 +14,9 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -221,22 +224,22 @@ func assertFileRefusalDelivery(t *testing.T, err error) *rpc.Error {
 		Delivered string `json:"delivered"`
 		Retryable *bool  `json:"retryable"`
 	}
-	if err := json.Unmarshal(refusal.Data, &data); err != nil || data.Delivered != deliveredNone || data.Retryable == nil || *data.Retryable {
+	if err := json.Unmarshal(refusal.Data, &data); err != nil || data.Delivered != sessionexec.DeliveredNone || data.Retryable == nil || *data.Retryable {
 		t.Errorf("file refusal must report no delivery and explicit non-retryability: %s (%v)", refusal.Data, err)
 	}
 	return refusal
 }
 
-func dialBuiltinAgyForPromptFiles(t *testing.T, n *Node, instance string, capOverrides map[string]any) (*fakeRuntime, *runtimeConn) {
+func dialBuiltinAgyForPromptFiles(t *testing.T, n *Node, instance string, capOverrides map[string]any) (*fakeRuntime, *runtimeowner.Conn) {
 	t.Helper()
 	n.runtimeHost.agy().mu.Lock()
 	n.runtimeHost.agy().instance = instance
 	n.runtimeHost.agy().mu.Unlock()
 	fr := dialRuntime(t, n, builtinAgyInboxHello(instance, capOverrides))
-	var conn *runtimeConn
+	var conn *runtimeowner.Conn
 	waitFor(t, "built-in agy registered for prompt files", func() bool {
 		conn = n.runtimeOf(agyAgent)
-		return conn != nil && conn.ready
+		return conn != nil && conn.Facts().Ready()
 	})
 	return fr, conn
 }
@@ -350,7 +353,7 @@ func TestPromptFilesLocalBuiltinAgyValidationAndDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "built-in agy session listed", func() bool {
-		_, _, ok := n.runtimes.rowOf(started.ID)
+		_, _, ok := n.runtimes.RowOf(started.ID)
 		return ok
 	})
 	for _, launcher := range []string{"agy", ""} {
@@ -475,8 +478,8 @@ func TestPromptFilesLocalBuiltinAgyAudienceAndPathGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "audience sessions listed", func() bool {
-		_, _, ok1 := n.runtimes.rowOf(inboxSession)
-		_, _, ok2 := n.runtimes.rowOf(guestSession)
+		_, _, ok1 := n.runtimes.RowOf(inboxSession)
+		_, _, ok2 := n.runtimes.RowOf(guestSession)
 		return ok1 && ok2
 	})
 
@@ -621,10 +624,9 @@ func TestPromptFilesUnsupportedRuntimesRemainRefused(t *testing.T) {
 		n, hub := runtimeNode(t)
 		n.machineID = "box"
 		assistantHub(hub)
-		_, conn := dialBuiltinAgyForPromptFiles(t, n, "daemon-inst", nil)
-		conn.mu.Lock()
-		conn.daemon = "remote-daemon"
-		conn.mu.Unlock()
+		daemonHello := runtimewire.Hello{Runtime: "remote-daemon", Agent: agyAgent, Launcher: agyAgent}
+		daemonHello.Caps.Assistant, daemonHello.Caps.Start, daemonHello.Caps.Send = true, true, true
+		linkDaemon(t, n.runtimes, nil, "remote-daemon", daemonHello)
 		cwd := resolved(t, t.TempDir())
 		writeFile(t, filepath.Join(cwd, "notes.txt"), "data")
 		sel := makeSelection(n.machineID, cwd, "agy")
@@ -705,9 +707,9 @@ func TestPromptFilesUnsupportedRuntimesRemainRefused(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "dsh and agy sessions listed", func() bool {
-			_, _, ok1 := n.runtimes.rowOf("session-dsh-1")
-			_, _, ok2 := n.runtimes.rowOf("agy-remote-latched")
-			_, _, ok3 := n.runtimes.rowOf("agy-own-1")
+			_, _, ok1 := n.runtimes.RowOf("session-dsh-1")
+			_, _, ok2 := n.runtimes.RowOf("agy-remote-latched")
+			_, _, ok3 := n.runtimes.RowOf("agy-own-1")
 			return ok1 && ok2 && ok3
 		})
 		recordtest.Put(n.state, "agy-remote-latched", recordtest.Row{Cwd: cwd, Launcher: "agy", RemoteAgent: true})
@@ -822,7 +824,7 @@ func TestPromptFilesManagedAgyStrictMultiTurnAndCwdDriftAndSecrets(t *testing.T)
 			t.Fatal(err)
 		}
 		waitFor(t, "managed agy session listed", func() bool {
-			_, _, ok := n.runtimes.rowOf("agy-managed-strict-1")
+			_, _, ok := n.runtimes.RowOf("agy-managed-strict-1")
 			return ok
 		})
 
@@ -867,7 +869,7 @@ func TestPromptFilesManagedAgyStrictMultiTurnAndCwdDriftAndSecrets(t *testing.T)
 			t.Fatal(err)
 		}
 		waitFor(t, "drift assistant session listed", func() bool {
-			_, _, ok := n.runtimes.rowOf("agy-asst-drift-1")
+			_, _, ok := n.runtimes.RowOf("agy-asst-drift-1")
 			return ok
 		})
 		recordtest.Put(n.state, "agy-asst-drift-1", recordtest.Row{Cwd: asstDir, Launcher: "my-agy", RuntimeAssistant: true})

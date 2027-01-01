@@ -617,6 +617,12 @@ test('TranscriptSnapshotWorker offloads boundedTranscriptCache via taskpool with
   const encoded = await packTranscriptSnapshot(snap);
   assert.equal(sdkState.taskpoolExecutions, 1);
   assert.equal(JSON.parse(encoded).history, 'h-taskpool');
+  const both = await packTranscriptSnapshot(snap, true);
+  assert.equal(both.local, encoded);
+  assert.equal(both.itemsJson, JSON.stringify(snap.items));
+  const overtaken = await packTranscriptSnapshot({...snap, covered: 0}, true);
+  assert.equal(overtaken.itemsJson, undefined);
+  assert.equal(sdkState.taskpoolExecutions, 3, 'only one task for both caches per publication');
 
   // Safe fallback if taskpool throws
   sdkState.taskpoolFail = true;

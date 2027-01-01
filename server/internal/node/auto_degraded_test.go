@@ -3,6 +3,13 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -10,8 +17,13 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/resident"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // A Cursor runtime modes readback applies model and effort independently: a
@@ -31,7 +43,7 @@ func TestCursorPartialSelection(t *testing.T) {
 		}
 		return map[string]any{"ok": true}, nil
 	}
-	conn := n.runtimes.ready()[0]
+	conn := n.runtimes.Ready()[0]
 	call := func(params map[string]any) {
 		b, _ := json.Marshal(params)
 		if _, err, handled := n.runtimeHandle(t.Context(), conn, "session.modes", b); !handled || err != nil {
@@ -54,16 +66,166 @@ func TestCursorPartialSelection(t *testing.T) {
 	}
 }
 
-// saidHello is a hand-made connection as it is once the node accepted its hello.
-func saidHello(h *runtimeConn) *runtimeConn {
-	h.acceptHello(h.hello)
+func newRuntimeDir() *runtimeowner.Directory {
+	return runtimeowner.NewWith(resident.NewCardTimes(""), nil, runtimeowner.NewTiming().WithPresenceNow(func() time.Time { return agyPresenceNow() }))
+}
+
+type testFatal interface {
+	Helper()
+	Fatal(args ...any)
+}
+
+// linkRuntime connects a runtime to b as process pid (0: unknown): its connection is opened, its hello taken, and it is a
+// full connection from then on.
+func linkRuntime(t testFatal, b *runtimeowner.Directory, peer *rpc.Peer, pid int, hello runtimewire.Hello) *runtimeowner.Conn {
+	t.Helper()
+	spec := runtimeowner.NewOpenConn(peer).WithPID(pid)
+	if pid > 0 {
+		spec = spec.WithProcID(osproc.Identify(pid))
+	}
+	return linkRuntimeSpec(t, b, spec, hello)
+}
+
+// linkDaemon is linkRuntime for a daemon connection dialed by the node.
+func linkDaemon(t testFatal, b *runtimeowner.Directory, peer *rpc.Peer, daemon string, hello runtimewire.Hello) *runtimeowner.Conn {
+	t.Helper()
+	if hello.Runtime == "" {
+		hello.Runtime = daemon
+	}
+	return linkRuntimeSpec(t, b, runtimeowner.NewOpenConn(peer).WithDaemon(daemon), hello)
+}
+
+func linkRuntimeSpec(t testFatal, b *runtimeowner.Directory, spec runtimeowner.OpenConn, hello runtimewire.Hello) *runtimeowner.Conn {
+	t.Helper()
+	h := b.Open(spec)
+	_, _, err := b.RegisterHello(h, hello, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return h
 }
 
-// readyAs is saidHello for a connection registered as runtime, running agent.
-func readyAs(h *runtimeConn, runtime, agent string) {
-	h.hello.Runtime, h.hello.Agent, h.ready = runtime, agent, true
-	saidHello(h)
+// linkAgy is linkRuntime for an Antigravity that runs the assistant, with what else caps names: "builtin" is Persona's own
+// runtime, "env", "guest" and "inbox" its assistant environment, guest isolation and inbox policy.
+func linkAgy(t testing.TB, b *runtimeowner.Directory, pid int, instance, caps string) *runtimeowner.Conn {
+	t.Helper()
+	hello := runtimewire.Hello{Runtime: agyRuntimeID, Agent: agyAgent, Instance: instance}
+	c := &hello.Caps
+	c.Assistant, c.AssistantEnvironment = true, strings.Contains(caps, "env")
+	c.GuestIsolation, c.InboxPolicy = strings.Contains(caps, "guest"), strings.Contains(caps, "inbox")
+	h := linkRuntime(t, b, nil, pid, hello)
+	h.MarkAgy(strings.Contains(caps, "builtin"), false)
+	return h
+}
+
+// attestWorker has process pid proven to work session id of h.
+func attestWorker(t testing.TB, b *runtimeowner.Directory, h *runtimeowner.Conn, id string, pid int) {
+	t.Helper()
+	if err := b.BindAttestedAssistantWorkerChecked(h, id, pid, false, false, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// closedWorker is process pid as b keeps it once its session's authority ended.
+func closedWorker(b *runtimeowner.Directory, pid int) (runtimeowner.AssistantWorker, bool) {
+	ws := b.ClosedAssistantWorkers()
+	i := slices.IndexFunc(ws, func(w runtimeowner.AssistantWorker) bool { return w.PID() == pid })
+	if i < 0 {
+		return runtimeowner.AssistantWorker{}, false
+	}
+	return ws[i], true
+}
+
+// anySession lets a runtime report the worker of every session.
+func anySession(string) bool { return true }
+
+// rememberRuntimeSession records session id as known to belong to runtime rt (without keeping a live connection).
+func rememberRuntimeSession(t testing.TB, b *runtimeowner.Directory, rt, label, id string) {
+	t.Helper()
+	h := linkRuntime(t, b, nil, 0, runtimewire.Hello{Runtime: rt, Name: label})
+	b.Claim(h, id)
+	b.Remove(h)
+}
+
+// dialRuntimeAs connects a fake runtime over an in-process pipe with an explicit daemon/pid/sameUser identity.
+func dialRuntimeAs(t *testing.T, n *Node, daemon string, pid int, sameUser bool, hello map[string]any) *fakeRuntime {
+	t.Helper()
+	serverEnd, clientEnd := net.Pipe()
+	n.runtimeHost.bgWG.Go(func() { n.runtimeHost.serveStream(n.runtimeHost.ctx, serverEnd, daemon, pid, sameUser) })
+	return runtimeOn(t, clientEnd, hello)
+}
+
+func runtimeNodeTimed(t *testing.T, timing runtimeowner.Timing) (*Node, *runtimeHub) {
+	t.Helper()
+	rh := testRuntimeHost(t, "test", filepath.Join(shortTempDir(t), "r.sock"))
+	rh.logger, rh.reg = log.New(io.Discard, "", 0), runtimeowner.NewWith(resident.NewCardTimes(""), nil, timing)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() { cancel(); rh.waitDone() })
+	if err := listenTestRuntime(ctx, rh); err != nil {
+		t.Fatal(err)
+	}
+	return runtimeNodeOn(t, rh)
+}
+
+func runtimeRepoNodeTimed(t *testing.T, timing runtimeowner.Timing) *runtimeRepo {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_AUTHOR_NAME", "Sample Dev")
+	t.Setenv("GIT_AUTHOR_EMAIL", "dev@example.com")
+	t.Setenv("GIT_COMMITTER_NAME", "Sample Dev")
+	t.Setenv("GIT_COMMITTER_EMAIL", "dev@example.com")
+	n, _ := runtimeNodeTimed(t, timing)
+	if err := n.useEngine(context.Background(), proto.EnginePaseo); err != nil {
+		t.Fatal(err)
+	}
+	r := &runtimeRepo{n: n}
+	r.repo = resolved(t, mkdir(t, filepath.Join(t.TempDir(), "proj")))
+	r.trees = filepath.Join(resolved(t, t.TempDir()), "worktrees", "abcd1234")
+	runPullGit(t, r.repo, "init", "--initial-branch=main")
+	if err := os.WriteFile(filepath.Join(r.repo, "app.txt"), []byte("one\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runPullGit(t, r.repo, "add", "app.txt")
+	runPullGit(t, r.repo, "commit", "-m", "first")
+	runPullGit(t, r.repo, "branch", "spare")
+	r.rt = dialRuntime(t, n, paseoWorkspacesHello())
+	r.rt.answer = func(method string, params json.RawMessage) (any, error) {
+		var p map[string]any
+		_ = json.Unmarshal(params, &p)
+		switch method {
+		case "workspace.prepare":
+			return map[string]any{"checkouts": r.trees}, nil
+		case "workspace.create":
+			r.creates.Add(1)
+			branch, name := str(p["branch"]), str(p["name"])
+			if branch == "" {
+				branch = fmt.Sprintf("generated-%d", r.creates.Load())
+			}
+			if name == "" {
+				name = branch
+			}
+			dest := filepath.Join(r.trees, name)
+			args := []string{"worktree", "add", "--", dest, branch}
+			if p["create_branch"] == true {
+				args = []string{"worktree", "add", "-b", branch, "--", dest, str(p["base"])}
+			}
+			if err := os.MkdirAll(r.trees, 0o755); err != nil {
+				return nil, err
+			}
+			if _, err := git(context.Background(), str(p["cwd"]), args...); err != nil {
+				return nil, err
+			}
+			return map[string]any{"workspace": map[string]any{"workspace_id": fmt.Sprintf("wks_new%d", r.creates.Load()), "title": branch,
+				"cwd": dest, "kind": "worktree", "branch": branch, "space_id": "prj_1", "space_name": "proj", "repo_root": r.repo, "owned": true}}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	r.mainWorkspace = map[string]any{"workspace_id": "wks_main", "title": "main", "cwd": r.repo, "kind": "checkout", "branch": "main",
+		"space_id": "prj_1", "space_name": "proj", "repo_root": r.repo}
+	_ = r.rt.peer.Notify("runtime.workspaces", map[string]any{"workspaces": []any{r.mainWorkspace}})
+	waitFor(t, "the runtime's workspaces", func() bool { return n.isRuntimeWorkspace("wks_main") })
+	return r
 }
 
 // The agent a hello names decides, not the runtime id it is hosted under: a Cursor in Antigravity Desktop has its model
@@ -80,8 +242,8 @@ func TestNamedAgentOutranksItsHostsRuntimeID(t *testing.T) {
 	setRuntimeAnswer(host, func(method string, _ json.RawMessage) (any, error) {
 		return map[string]any{"ok": true, "model": "m2"}, nil
 	})
-	conn := n.runtimes.ready()[0]
-	if !conn.traits().stopMarks {
+	conn := n.runtimes.Ready()[0]
+	if !conn.Traits().StopMarks {
 		t.Error("the host's stops are no longer marked")
 	}
 	if _, err, handled := n.runtimeHandle(t.Context(), conn, "session.modes", json.RawMessage(`{"session_id":"`+id+`","model":"m2"}`)); !handled || err != nil {
@@ -110,16 +272,16 @@ func TestReplacedConnectionsLateModelIsNotKept(t *testing.T) {
 	n, _ := runtimeNode(t)
 	hello := assistantRuntimeHello()
 	hello["runtime"], hello["name"], hello["launcher"], hello["agent"] = "cursor-cli", "Cursor CLI", "cursor", cursorAgent
+	hello["instance"] = "cursor-late-inst"
 	hello["caps"].(map[string]any)["model"], hello["caps"].(map[string]any)["modes"] = true, true
 	host := dialRuntime(t, n, hello)
 	const id = "cursor-rt-late"
 	recordtest.Put(n.state, id, recordtest.Row{Launcher: cursorAgent, Cwd: "/tmp/proj", Model: "m1"})
-	conn := n.runtimes.ready()[0]
+	conn := n.runtimes.Ready()[0]
 	setRuntimeAnswer(host, func(method string, _ json.RawMessage) (any, error) {
 		if method == "session.modes" {
-			n.runtimes.mu.Lock()
-			conn.superseded = true
-			n.runtimes.mu.Unlock()
+			// Replace conn with a newer connection of the same runtime before returning the late answer.
+			linkRuntime(t, n.runtimes, nil, 0, conn.Facts().Hello())
 			n.state.RecordRuntimeModelEffort(id, modelswitch.RuntimeModelChange(cursorAgent, "newer", "", "newer", ""))
 		}
 		return map[string]any{"ok": true, "model": "late"}, nil
@@ -258,8 +420,8 @@ func TestAutoDegradedEndToEnd(t *testing.T) {
 			}
 			return map[string]any{"permission_mode": p.PermissionMode}, nil
 		}
-		ready := n.runtimes.ready()
-		var conn *runtimeConn
+		ready := n.runtimes.Ready()
+		var conn *runtimeowner.Conn
 		if len(ready) > 0 {
 			conn = ready[0]
 		}

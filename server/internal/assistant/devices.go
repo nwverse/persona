@@ -42,7 +42,7 @@ func (b *BusHub) localDeviceCall(ctx context.Context, p DeviceCall) (json.RawMes
 	if p.ShareDelegation != nil {
 		ctx = devicewire.WithShareDelegation(ctx, *p.ShareDelegation)
 	}
-	out, err := d.CallNode(ctx, p.Device, p.Method, p.Params)
+	out, err := d.CallNode(devicewire.WithBackfillCall(ctx, p.Method, p.Backfill), p.Device, p.Method, p.Params)
 	if errors.Is(err, devices.ErrNoMachine) {
 		err = beforeNodeWrite(devicewire.SessionPolicyMethod(p.Method), err)
 	}

@@ -1616,8 +1616,10 @@ class ServerTestGoFlagsTests(unittest.TestCase):
         # The module and standard-extension directories the optional steps look for.
         for module in ("voice", "lark"):
             (self.root / "server/internal/modules" / module).mkdir(parents=True)
-        for extension in ("recording", "github", "imessage"):
+        for extension in ("github", "imessage"):
             (self.root / "server/extensions" / extension).mkdir(parents=True)
+        (self.root / "server/internal/modules/all").mkdir(parents=True, exist_ok=True)
+        (self.root / "server/internal/modules/all/recording.go").write_text("package all\n")
         self.environment = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
                                 TMPDIR=str(fixtures), FIXTURE_STEPS=str(self.steps), GOFLAGS="-mod=readonly")
         self.environment.pop("PERSONA_GO_TEST_DWARF", None)
@@ -1726,7 +1728,8 @@ ci_run_step() {
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(build_rows[:4], compile_rows)
         labels = [row[0] for row in build_rows]
-        for required in ("Server programs with build-tags.txt", "Tunnel tests with build-tags.txt",
+        for required in ("Server programs with build-tags.txt", "Server programs with build-tags.txt (darwin/arm64)",
+                         "Tunnel tests with build-tags.txt",
                          "Core-only hub smoke", "Builds without each module", "Extension schema and SDK bundle",
                          "Go SDK tests", "Sample extension tests", "Core-only sample extension",
                          "Scheduled job sample"):

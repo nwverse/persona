@@ -3,12 +3,14 @@ package node
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"os"
 	"path/filepath"
 	"sort"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
@@ -35,12 +37,12 @@ func (n *Node) refreshCodexAppHistoryCtx(ctx context.Context, id string) error {
 	}
 	release, err := codexhistory.LockFileWithWait(p+".lock", codexAppHistoryLockWait)
 	if err != nil {
-		n.logf("codex app history %s: %v", src.thread, err)
+		n.logf("codex app history %s: %v", src.Thread(), err)
 		return err
 	}
 	defer release()
 	mark, size := codexhistory.ReadMark(p)
-	db := codexhistory.HistoryDBPath(src.home, codexNumberedDBGlob)
+	db := codexhistory.HistoryDBPath(src.Home(), codexNumberedDBGlob)
 	history := ""
 	if db != "" {
 		history = fileStamp(db) + fileStamp(db+"-wal")
@@ -79,20 +81,20 @@ func (n *Node) refreshCodexAppHistoryCtx(ctx context.Context, id string) error {
 		codexhistory.AppHistoryFailures.Clear(p)
 	}
 	if err != nil {
-		n.logf("codex app history %s: %v", src.thread, err)
+		n.logf("codex app history %s: %v", src.Thread(), err)
 		return err
 	}
 	n.mu.Lock()
 	n.transcriptMetaCache.Metas().Delete(p)
 	n.mu.Unlock()
 	live := map[string]appdb.Thread{}
-	for id, row := range codexAppThreads(src.home) {
+	for id, row := range codexAppThreads(src.Home()) {
 		live[id] = row
 	}
-	for id, row := range codexPaginatedThreads(src.home) {
+	for id, row := range codexPaginatedThreads(src.Home()) {
 		live[id] = row
 	}
-	pruneCodexAppHistory(filepath.Dir(p), codexhome.CodexHomeTag(src.home), live)
+	pruneCodexAppHistory(filepath.Dir(p), codexhome.CodexHomeTag(src.Home()), live)
 	return nil
 }
 
@@ -112,10 +114,8 @@ type codexAppSearchCandidate struct {
 // ("" when it cannot be named), legacy the home whose threads keep their raw ids.
 func (n *Node) codexSearchHome(home string) (canonical, legacy string) {
 	canonical = canonicalCodexHome(home, n.home)
-	if r := n.codices; r != nil {
-		r.mu.Lock()
-		legacy = r.config.LegacyHome
-		r.mu.Unlock()
+	if r := n.codexPool; r != nil {
+		legacy = r.LegacyHome()
 	}
 	return canonical, legacy
 }
@@ -128,7 +128,7 @@ func (n *Node) codexSearchHome(home string) (canonical, legacy string) {
 func (n *Node) codexAppSearchFile(ctx context.Context, id string) (path string, skip, ok bool) {
 	src, _, found := n.codexAppHistoryChat(id)
 	if !found {
-		_, known := n.codexSource(id)
+		_, known := n.codexPool.Source(id)
 		return "", known, false
 	}
 	if err := n.refreshCodexAppHistoryCtx(ctx, id); err != nil {
@@ -160,8 +160,8 @@ func (n *Node) codexAppSearchCandidates(home string, keep map[string]bool) []cod
 			return
 		}
 		seen[thread] = true
-		id := codexSourceID(canonical, thread, legacy)
-		path := n.codexAppHistoryFile(codexSource{home: canonical, thread: thread})
+		id := codexhome.SourceID(canonical, thread, legacy)
+		path := n.codexAppHistoryFile(codexdaemon.NewSource(canonical, thread, ""))
 		if !n.codexAgentEligible(id, path, t.Cwd, keep) || n.restBlocked(id, t.Cwd, keep) {
 			return
 		}

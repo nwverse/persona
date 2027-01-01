@@ -1,5 +1,6 @@
 import MarkdownUI
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 struct RootView: View {

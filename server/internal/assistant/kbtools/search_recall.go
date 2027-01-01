@@ -121,8 +121,6 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	if !memoryQueryAllowed(query) {
 		return nil, recallDenied
 	}
-	// Search only the user's own words; an all-quote message keeps the original.
-	query = stripQuotedReply(query)
 	space := ""
 	if guest != "" {
 		space = guest

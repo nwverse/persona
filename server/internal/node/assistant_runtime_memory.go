@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/localpath"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantmemory "github.com/nwverse/persona/server/internal/node/assistant/memory"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -32,7 +33,7 @@ func (n *Node) recordedRuntimeSessionCwd(session string) string {
 		}
 	}
 	if n.runtimes != nil {
-		if row, _, ok := n.runtimes.rowOf(session); ok && row.Cwd != "" {
+		if row, _, ok := n.runtimes.RowOf(session); ok && row.Cwd != "" {
 			return row.Cwd
 		}
 	}
@@ -52,11 +53,11 @@ func (n *Node) localMemoryOff(ctx context.Context, cwd string) bool {
 }
 
 func (n *Node) sharedMemoryOff(ctx context.Context) bool {
-	return n.assistantLark(ctx).AutoMemoryOff
+	return n.commandLink().Config(ctx).AutoMemoryOff
 }
 
 func (n *Node) primaryMemoryWriter(ctx context.Context) bool {
-	return n.assistantLark(ctx).PrimaryMemoryWriter
+	return n.commandLink().Config(ctx).PrimaryMemoryWriter
 }
 
 func (n *Node) memoryTools() []proto.Tool {
@@ -116,7 +117,7 @@ func (d w123MemoryDeps) ValidName(name string) bool {
 }
 
 func (d w123MemoryDeps) InboxWriteRefusal() string {
-	return inboxMemoryWriteRefusal
+	return hooks.InboxMemoryWriteRefusal
 }
 
 // memoryHost is the narrow adapter between the memory owner and node-root facts. The owner never imports the root

@@ -2,12 +2,15 @@ package node
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"io"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
@@ -43,7 +46,7 @@ func codexAppThreadsWithCursor(home string, pending bool) (map[string]appdb.Thre
 		return before.Rows(), before.Cursor()
 	}
 
-	app := loadCodexAppState(home)
+	app := codexdesktop.LoadSidebar(home, codexDesktopProjectSnapshot)
 	db := ""
 	if app != nil || pending { // a cold archive check needs no sidebar (#50470)
 		db = codexAppDBPath(home)
@@ -53,7 +56,7 @@ func codexAppThreadsWithCursor(home string, pending bool) (map[string]appdb.Thre
 		files = fileStamp(db) + fileStamp(db+"-wal")
 		stamp = files + "archive-only"
 		if app != nil {
-			stamp = files + "sidebar:" + strings.Join(app.sidebar, ",")
+			stamp = files + "sidebar:" + strings.Join(app.Threads(), ",")
 		}
 	}
 	if stamp == before.Stamp() {
@@ -64,7 +67,7 @@ func codexAppThreadsWithCursor(home string, pending bool) (map[string]appdb.Thre
 	var questions *codexdesktop.QuestionArchives
 	if db != "" && app != nil {
 		var err error
-		if rows, err = readCodexAppThreads(context.Background(), db, app.sidebar); err != nil {
+		if rows, err = readCodexAppThreads(context.Background(), db, app.Threads()); err != nil {
 			return before.Rows(), before.Cursor()
 		}
 	}
@@ -148,11 +151,11 @@ func readCodexThreads(ctx context.Context, db, where string) (map[string]appdb.T
 }
 
 func (n *Node) linkCodexSidesIn(list []proto.Session, pass *rolloutRound) {
-	if n.codices == nil || len(list) == 0 {
+	if n.codexPool == nil || len(list) == 0 {
 		return
 	}
-	cfg := n.codexInventory()
-	deadline := time.Now().Add(n.codexHomeListBudget())
+	cfg := n.codexPool.Inventory()
+	deadline := time.Now().Add(n.CodexHomeListBudget())
 	var parents map[string]string
 	for _, home := range cfg.Homes {
 		if pass.homeUnavailable(home) {
@@ -173,11 +176,11 @@ func (n *Node) linkCodexSidesIn(list []proto.Session, pass *rolloutRound) {
 			if parents == nil {
 				parents = make(map[string]string)
 			}
-			parents[codexSourceID(home, id, cfg.LegacyHome)] = codexSourceID(home, row.AttachedParent, cfg.LegacyHome)
+			parents[codexhome.SourceID(home, id, cfg.LegacyHome)] = codexhome.SourceID(home, row.AttachedParent, cfg.LegacyHome)
 		}
 	}
 	desktop.LinkSideSessions(list, parents)
-	n.codexPendingRows(list)
+	n.codexPool.PendingRows(list)
 }
 
 // querySQLite runs q against a SQLite database with the system sqlite3 and decodes the json rows into into
@@ -196,11 +199,11 @@ func readSQLiteJSON(ctx context.Context, db string, input io.Reader, into any, q
 	return sqlitecli.ReadJSON(ctx, sqlite, db, input, into, query...)
 }
 
-func codexAppThreadOfIn(src codexSource, pass *rolloutRound) (appdb.Thread, bool) {
-	if src.path != "" {
+func codexAppThreadOfIn(src codexdaemon.Source, pass *rolloutRound) (appdb.Thread, bool) {
+	if src.Path() != "" {
 		return appdb.Thread{}, false
 	}
-	t, ok := pass.appThreads(src.home)[src.thread]
+	t, ok := pass.appThreads(src.Home())[src.Thread()]
 	return t, ok
 }
 
@@ -212,63 +215,12 @@ func (n *Node) registerCodexAppThreads(home string, pass *listFS) {
 	if archives, ok := appdb.StateRows.Extra(home).(*codexdesktop.QuestionArchives); ok && archives != nil {
 		archives.Verify()
 	}
-	if len(threads) == 0 || n.codices == nil {
+	if len(threads) == 0 || n.codexPool == nil {
 		return
 	}
 	canonical := canonicalCodexHome(home, n.home)
 	if canonical == "" || (n.sessionScope != nil && !nodeassistant.SameScopePath(canonical, n.sessionScope.codex)) {
 		return
 	}
-	r := n.codices
-	r.mu.Lock()
-	if cursor.Generation() > 0 && len(r.threads) > 0 && r.appThreadsGen[home] == cursor {
-		r.mu.Unlock()
-		return
-	}
-	legacy := r.config.LegacyHome
-	existing := make(map[string]codexSource, len(threads))
-	for _, t := range threads {
-		if !validID(t.ID) {
-			continue
-		}
-		id := codexSourceID(canonical, t.ID, legacy)
-		if cur, ok := r.threads[id]; ok {
-			existing[t.ID] = cur
-		}
-	}
-	r.mu.Unlock()
-	for _, t := range threads {
-		if !validID(t.ID) {
-			continue
-		}
-		if cur, known := existing[t.ID]; known {
-			if cur.path == stripWinExtendedPath(cur.path) &&
-				(t.RolloutPath == "" || appdb.SameOrCompressedRolloutPath(cur.path, t.RolloutPath, home, canonical)) {
-				continue
-			}
-		}
-		path := ""
-		if t.RolloutPath != "" {
-			if resolved, err := resolveCodexRolloutPath(t.RolloutPath, pass); err == nil {
-				path = resolved
-				if !codexdesktop.PathWithin(path, canonical) {
-					// The App names the rollout as it reached its home, which may be through a link (macOS's /var, a
-					// linked ~/.codex). The rollout scan registers the same file under the resolved home, so register
-					// it resolved too, or the two spellings of one file contend for the chat's path.
-					path = realPath(path)
-				}
-			}
-		}
-		n.registerCanonicalCodex(canonical, t.ID, path)
-	}
-	if cursor.Generation() > 0 {
-		r.mu.Lock()
-		if r.config.LegacyHome == legacy {
-			if r.appThreadsGen == nil {
-				r.appThreadsGen = map[string]appdb.Cursor{}
-			}
-			r.appThreadsGen[home] = cursor
-		}
-		r.mu.Unlock()
-	}
+	n.codexPool.RegisterAppThreads(home, canonical, threads, cursor, func(path string) (string, error) { return resolveCodexRolloutPath(path, pass) })
 }

@@ -10,8 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/localpath"
 	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -27,7 +30,7 @@ func TestDesktopStartsRefuseScopedNode(t *testing.T) {
 	if got, added := n.withDesktopLauncher(list); added || len(got) != 1 {
 		t.Fatal("scoped node offered Claude desktop")
 	}
-	if got, added := n.withCodexAppLauncher(list); added || len(got) != 1 {
+	if got, added := codexdesktop.OfferLauncher(list, n.sessionScope != nil, n.codexHome(), codexAppCLI); added || len(got) != 1 {
 		t.Fatal("scoped node offered Codex App")
 	}
 	params := runtimeStartParams{Cwd: filepath.Join(t.TempDir(), "must-not-exist"), Prompt: "hello"}
@@ -37,7 +40,7 @@ func TestDesktopStartsRefuseScopedNode(t *testing.T) {
 	for _, start := range []func(context.Context, runtimeStartParams, string) (*proto.Session, error){desktop, n.newCodexAppChat} {
 		_, err := start(context.Background(), params, "")
 		var re *rpc.Error
-		if !errors.As(err, &re) || re.Code != "desktop_scope_unavailable" || deliveredOf(re) != deliveredNone {
+		if !errors.As(err, &re) || re.Code != "desktop_scope_unavailable" || sessionexec.DeliveredOf(re) != sessionexec.DeliveredNone {
 			t.Fatalf("scoped creation = %v", err)
 		}
 	}
@@ -55,14 +58,14 @@ func TestClaudeDesktopExplicitEnvironmentRefusesBeforeCreationOrResume(t *testin
 		"claude-environment:other-profile:aaaaaaaa-0000-4000-8000-000000000001",
 		"codex-project:profile:project-id",
 		"unknown-project",
-		"claude-project:" + codexdesktop.FolderKey(t.TempDir()),
+		"claude-project:" + localpath.FolderKey(t.TempDir()),
 	} {
 		for _, resume := range []string{"", id} {
 			dir := filepath.Join(t.TempDir(), "must-not-be-created")
 			_, err := startDesktop(t, n, map[string]any{"cwd": dir, "launcher": claudeDesktopLauncher,
 				"desktop_project_id": projectID, "resume_session_id": resume, "prompt": "must not send"})
 			var re *rpc.Error
-			if !errors.As(err, &re) || deliveredOf(re) != deliveredNone ||
+			if !errors.As(err, &re) || sessionexec.DeliveredOf(re) != sessionexec.DeliveredNone ||
 				(re.Code != "claude_desktop_project_unsupported" && re.Code != "claude_desktop_project_mismatch") {
 				t.Fatalf("project %q resume %q: %v", projectID, resume, err)
 			}
@@ -84,7 +87,7 @@ func TestClaudeDesktopLegacyDirectoryProjectMatchesActualSessionDirectory(t *tes
 	shellLaunchers(t)
 	root := t.TempDir()
 	dir := filepath.Join(root, "child")
-	projectID := "claude-project:" + codexdesktop.FolderKey(root)
+	projectID := "claude-project:" + localpath.FolderKey(root)
 	s, err := startDesktop(t, n, map[string]any{"cwd": dir, "launcher": claudeDesktopLauncher, "desktop_project_id": projectID})
 	if err != nil || s.Cwd != dir || len(app.seeded()) != 1 {
 		t.Fatalf("matching legacy directory project: %+v, %v", s, err)
@@ -100,7 +103,7 @@ func TestClaudeDesktopLegacyDirectoryProjectMatchesActualSessionDirectory(t *tes
 func checkDesktopCreationError(t *testing.T, err error, id string) {
 	t.Helper()
 	var re *rpc.Error
-	if !errors.As(err, &re) || re.Code != "desktop_start_incomplete" || deliveredOf(re) != deliveredUnknown {
+	if !errors.As(err, &re) || re.Code != "desktop_start_incomplete" || sessionexec.DeliveredOf(re) != sessionexec.DeliveredUnknown {
 		t.Fatalf("created session failure must prevent creation retry: %v", err)
 	}
 	var data struct {
@@ -145,25 +148,25 @@ func TestDesktopFirstMessageFailurePreservesCreatedSession(t *testing.T) {
 func TestCodexAppFirstMessageFailurePreservesCreatedSession(t *testing.T) {
 	n, _, seed, _ := codexAppNode(t)
 	codexdesktop.OpenCodexThread = func(string) error { return errors.New("desktop window unavailable") }
-	_, err := startCodexApp(t, n, map[string]any{"cwd": t.TempDir(), "launcher": codexAppLauncher, "prompt": "hello"})
+	_, err := startCodexApp(t, n, map[string]any{"cwd": t.TempDir(), "launcher": codexdesktop.Launcher, "prompt": "hello"})
 	seeds := seed.seeded()
 	if len(seeds) != 1 {
 		t.Fatalf("created %d sessions", len(seeds))
 	}
-	checkDesktopCreationError(t, err, n.codexPublicID(n.codexHome(), seeds[0].thread))
+	checkDesktopCreationError(t, err, n.codexPool.PublicID(n.codexHome(), seeds[0].thread))
 }
 
 func TestCodexAppMetadataFailurePreservesCreatedSession(t *testing.T) {
 	n, bus, _, opened := codexAppNode(t)
-	n.codices = newCodexRegistry()
-	n.configureCodex(proto.CodexConfig{LegacyHome: n.codexHome()})
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: n.codexHome()})
 	id := newUUID()
 	bus.later = id
-	seedCodexAppChat = func(context.Context, string, string, string, string) (string, error) {
+	codexdesktop.StartChat = func(context.Context, string, string, string, string) (string, error) {
 		return id, errors.New("thread/name/set failed after thread/start succeeded")
 	}
-	_, err := startCodexApp(t, n, map[string]any{"cwd": t.TempDir(), "launcher": codexAppLauncher, "prompt": "hello"})
-	checkDesktopCreationError(t, err, n.codexPublicID(n.codexHome(), id))
+	_, err := startCodexApp(t, n, map[string]any{"cwd": t.TempDir(), "launcher": codexdesktop.Launcher, "prompt": "hello"})
+	checkDesktopCreationError(t, err, n.codexPool.PublicID(n.codexHome(), id))
 	var re *rpc.Error
 	if !errors.As(err, &re) || !strings.Contains(string(re.Data), `"first_message_delivered":"none"`) {
 		t.Fatal("a pre-send failure claimed that a message might have been sent")
@@ -174,8 +177,8 @@ func TestCodexAppMetadataFailurePreservesCreatedSession(t *testing.T) {
 		`<persona-context kind="skill" ref="old-selection">review</persona-context>`,
 		`<persona-context kind="skill">review</persona-context>`,
 	} {
-		_, err := request(t, n, "session.send", map[string]any{"session_id": n.codexPublicID(n.codexHome(), id), "skill_owner": "agents:helper", "text": text})
-		if code, data := refusalOf(t, err); code != "skill_unavailable" || data["delivered"] != deliveredNone {
+		_, err := request(t, n, "session.send", map[string]any{"session_id": n.codexPool.PublicID(n.codexHome(), id), "skill_owner": "agents:helper", "text": text})
+		if code, data := refusalOf(t, err); code != "skill_unavailable" || data["delivered"] != sessionexec.DeliveredNone {
 			t.Fatalf("desktop retry accepted an unavailable skill: %v (%v)", err, data)
 		}
 	}
@@ -187,7 +190,7 @@ func TestCodexAppMetadataFailurePreservesCreatedSession(t *testing.T) {
 		t.Fatalf("refused skill reached the desktop: %v", turn)
 	default:
 	}
-	if err := n.send(ctx, n.codexPublicID(n.codexHome(), id), "hello", nil, sendOpts{}); err != nil {
+	if err := n.sender().Send(ctx, n.codexPool.PublicID(n.codexHome(), id), "hello", nil, inputwire.SendOptions{}); err != nil {
 		t.Fatalf("retry could not reach the original desktop thread: %v", err)
 	}
 	select {
