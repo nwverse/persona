@@ -825,7 +825,9 @@ still ends its current membership as before.
 ### Direction identity (#52733)
 
 The manager migration `20270101151946_direction_successions.sql` adds only `assistant_direction_successions`: one row for
-each time a conversation takes over a direction another one led. Existing directions, settings, tasks and history are not
+each time a conversation takes over a direction another one led. **No manager writes a row yet**: a handoff still ends one
+direction and begins another until OKR, usage, settings and tasks are stored by the direction's id, because a takeover
+recorded earlier would hide what the new lead stores under its own id in between. Existing directions, settings, tasks and history are not
 rewritten, and `assistant.directions` stays keyed by the conversation that leads now. A seat without a row is named from
 the seats before it (`supervisionstore.Identities`): a conversation pinned again goes on with the direction it was the
 last to lead, and any other seat begins one named after its conversation, or after the seat when that name belongs to a
