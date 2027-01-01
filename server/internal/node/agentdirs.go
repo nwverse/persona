@@ -186,11 +186,7 @@ func (h claudeDirHost) SaveBlockedAgentDirs(patterns []string) {
 	h.n.saveBlockedAgentDirs(patterns)
 }
 
-func (h claudeDirHost) InvalidateOfflineCache() {
-	offlineCache.Lock()
-	offlineCache.at = time.Time{}
-	offlineCache.Unlock()
-}
+func (h claudeDirHost) InvalidateOfflineCache() { forgetOfflineScan() }
 
 var (
 	_ machineops.ClaudeDirEnvironment  = claudeDirHost{}

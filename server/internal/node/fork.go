@@ -546,9 +546,7 @@ func (n *Node) forkMade(newID, dst string) {
 	if !n.isAssistantSession(newID) && n.state != nil {
 		n.state.MarkFreshFork(newID)
 	}
-	offlineCache.Lock()
-	offlineCache.at = time.Time{} // listed at once, not with the next scan
-	offlineCache.Unlock()
+	forgetOfflineScan() // listed at once, not with the next scan
 	n.notifySessions()
 }
 func forkTitle(title, first string) string {
