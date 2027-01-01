@@ -159,11 +159,14 @@ func liveStartRound(t *testing.T, n *Node, c *herdr.Client, work, launcher, vari
 	if variant == "daemon" {
 		wantRoute = codexdaemon.RouteAppServer
 	}
-	if err := lc.until(30*time.Second, "route "+wantRoute, func() bool { route, _ := n.codexRoute(s.SessionID); return route == wantRoute }); err != nil {
-		route, note := n.codexRoute(s.SessionID)
+	if err := lc.until(30*time.Second, "route "+wantRoute, func() bool {
+		route, _ := n.codexPool.Route(s.SessionID, n.state, n.codexArgv)
+		return route == wantRoute
+	}); err != nil {
+		route, note := n.codexPool.Route(s.SessionID, n.state, n.codexArgv)
 		return fmt.Errorf("%v: %s (%s)", err, route, note)
 	}
-	if _, note := n.codexRoute(s.SessionID); variant == "config" && (!strings.Contains(note, launcher) || !strings.Contains(note, "-c")) {
+	if _, note := n.codexPool.Route(s.SessionID, n.state, n.codexArgv); variant == "config" && (!strings.Contains(note, launcher) || !strings.Contains(note, "-c")) {
 		return fmt.Errorf("the note does not say why: %q", note)
 	}
 	// It answers its first message, and the next one from the phone.

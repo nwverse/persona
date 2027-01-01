@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"io"
 	"path/filepath"
 	"slices"
@@ -158,34 +159,13 @@ func (n *Node) assistantSessionRoute(id string, pass *listRound) (assistant bool
 			if ((st.RuntimeAssistant() || len(st.Guest()) > 0 && n.guestPaths(pass).Extension(st.Cwd())) && st.Pane() == "") || n.guestPaths(pass).RoomFor(st.GuestKind(), st.Cwd()) {
 				return true, "" // a guest by its directory and the tools its record names: a revoked one has none
 			}
-			if cwd := n.resolvedCodexAssistantDir(id, st.Cwd(), pass.codexFacts()); cwd != "" {
-				if st.Cwd() == "" {
-					return true, cwd
-				}
-				return true, ""
-			}
-			if st.CanRestoreCodexAssistant() && (st.OriginKnown() || identity.IsAssistantDir(st.Cwd())) {
-				if _, known := n.codexSource(id); known || st.Launcher() == "codex" || strings.HasPrefix(id, "c0de-") {
-					return true, ""
-				}
+			if matched, dir := n.codexAssistantRecord(id, st, pass); matched {
+				return true, dir
 			}
 		}
 	}
-	// Only this node's own assistant directories, under any spelling of its data directory: another Persona's on this
-	// computer have the same shape (#22961).
-	// For a registered non-assistant Codex source without a runtime Claude transcript alias, findOwnTranscriptPath
-	// takes its codexSource branch and can only return a Codex rollout or codex-app-history path; skip that full
-	// lookup unless src.path itself lies in an assistant project directory.
-	checkTranscript := true
-	if !compat.IsAssistantTranscript(knownPath) && !(hasState && identity.IsAssistantDir(st.Cwd())) && n.runtimes.TranscriptOf(id) == "" {
-		if src, isCodex := n.codexSource(id); isCodex {
-			checkTranscript = src.path != "" && pass.ownPersona(n).assistantProject(filepath.Base(filepath.Dir(src.path)))
-		}
-	}
-	if checkTranscript {
-		if p := n.transcriptPathIn(id, pass); p != "" && pass.ownPersona(n).assistantProject(filepath.Base(filepath.Dir(p))) {
-			return true, ""
-		}
+	if n.assistantTranscriptMatches(id, knownPath, hasState, st, pass) {
+		return true, ""
 	}
 	// A conversation an agent runtime runs (assistant_runtime.go), listed before this node kept its state.
 	if s, _, ok := n.runtimes.rowOf(id); ok && identity.IsAssistantDir(s.Cwd) && !s.IsAssistantSubagent() {
@@ -1603,7 +1583,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 	}
 	if !resume && !hasInput && execution.Strict && origin == "task" && p.NativeCodex() != nil {
 		raw, model := p.Codex().Thread()
-		if err := nodekit.PrepareScheduledCodex(ctx, raw, model, p.Codex().Call, codexMethodMissing, func() bool {
+		if err := nodekit.PrepareScheduledCodex(ctx, raw, model, p.Codex().Call, codexdaemon.MethodMissing, func() bool {
 			_, ok := n.codexAssistantResumeSource(id, nil)
 			return ok
 		}); err != nil {
@@ -2428,10 +2408,10 @@ func (n *Node) clearExitErrorBy(p *nodeassistant.Process) {
 
 // emitDelta is emitLive by id, for what no process of n's sends: a terminal's, a remote app-server's, a rewind's clear.
 func (n *Node) emitDelta(id, text string) {
-	n.emitDeltaItem(id, text, "")
+	n.Delta(id, text, "")
 }
 
-func (n *Node) emitDeltaItem(id, text, itemID string) {
+func (n *Node) Delta(id, text, itemID string) {
 	n.deltaOrder.Lock()
 	defer n.deltaOrder.Unlock()
 	n.notifyDeltaItem(id, text, itemID)
@@ -2594,7 +2574,7 @@ func (n *Node) assistantSessionsIn(pass *listRound) []proto.Session {
 			n.assistantSpeedRow(p.Codex(), &s)
 			// Project the persistent queue even while paused or idle; the cache also carries hidden counts.
 			if threadID != "" {
-				s.Queued, queueRevision, queueInternal, queueUnverified = p.Codex().ProjectCodexQueue(s.SessionID, threadID, codexQueueCacheTTL, func() { n.notifySessionsSoon() })
+				s.Queued, queueRevision, queueInternal, queueUnverified = p.Codex().ProjectCodexQueue(s.SessionID, threadID, codexdaemon.QueueCacheTTL, func() { n.notifySessionsSoon() })
 				s.SetQueuedInternal(queueInternal)
 			}
 		}
@@ -2710,4 +2690,24 @@ func (n *Node) ProcState(id string) (bool, bool, bool) {
 		return false, false, false
 	}
 	return p.TurnResumeState()
+}
+
+func (n *Node) assistantTranscriptMatches(id, knownPath string, hasState bool, st record.View, pass *listRound) bool {
+	// Only this node's own assistant directories, under any spelling of its data directory: another Persona's on this
+	// computer have the same shape (#22961).
+	// For a registered non-assistant Codex source without a runtime Claude transcript alias, findOwnTranscriptPath
+	// takes its codexSource branch and can only return a Codex rollout or codex-app-history path; skip that full
+	// lookup unless src.path itself lies in an assistant project directory.
+	checkTranscript := true
+	if !compat.IsAssistantTranscript(knownPath) && !(hasState && identity.IsAssistantDir(st.Cwd())) && n.runtimes.TranscriptOf(id) == "" {
+		if src, isCodex := n.codexPool.Source(id); isCodex {
+			checkTranscript = src.Path() != "" && pass.ownPersona(n).assistantProject(filepath.Base(filepath.Dir(src.Path())))
+		}
+	}
+	if checkTranscript {
+		if p := n.transcriptPathIn(id, pass); p != "" && pass.ownPersona(n).assistantProject(filepath.Base(filepath.Dir(p))) {
+			return true
+		}
+	}
+	return false
 }

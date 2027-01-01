@@ -28,7 +28,7 @@ const captured = vi.hoisted(() => ({
 
 vi.mock("../shell/chat/Composer", async (importOriginal) => ({
   ...await importOriginal<typeof import("../shell/chat/Composer")>(),
-  Composer: () => <textarea aria-label="composer" data-composer-input />,
+  Composer: ({ top }: { top?: React.ReactNode }) => <>{top}<textarea aria-label="composer" data-composer-input /></>,
 }));
 // one transcript for every render; a test swaps its items and draws again
 const transcript = vi.hoisted(() => ({ items: [] as unknown[], loading: false, firstRead: true, error: "", hasMore: false, streaming: "" }));
@@ -106,6 +106,7 @@ let bodies: { client_msg_id: string; text: string; images?: { mime: string; data
 let compactCalls: string[];
 let clearCalls: string[];
 let switchCalls: { url: string; body: Record<string, unknown> }[];
+let relayDeliverCalls: string[];
 let reply: () => Response;
 let host: HTMLDivElement;
 let root: Root;
@@ -146,8 +147,13 @@ beforeEach(() => {
   compactCalls = [];
   clearCalls = [];
   switchCalls = [];
+  relayDeliverCalls = [];
   vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    if (url.endsWith("/relays/deliver") && init?.method === "POST") {
+      relayDeliverCalls.push(url);
+      return Promise.resolve(json({ queued_count: 0 }));
+    }
     if (url.endsWith("/compact") && init?.method === "POST") {
       compactCalls.push(url);
       return Promise.resolve(json({ ok: true }));
@@ -1117,5 +1123,95 @@ describe("explicit account restrictions in ChatView (#51866)", () => {
     expect(captured.session.model_pick).toEqual({ launcher: "example-launcher", model: "example-model" });
     expect(host.textContent).toContain("Queued follow-up");
     expect(bodies).toHaveLength(0);
+  });
+
+  it("leaves no Deliver now or Resume updates action active in ChatView under account restriction (#52050)", async () => {
+    const raw = 'API Error: 429 {"error":{"type":"account_suspended"}}';
+    captured.session = {
+      ...IDLE,
+      assistant: true,
+      status: "idle",
+      state: "idle",
+      turn_error: raw,
+      turn_error_code: "account_restricted",
+      updates_paused: true,
+      updates_paused_count: 1,
+      queued: ["来自「日报」（不唤醒）：备忘"],
+      queued_relayed: 1,
+    };
+    transcript.items = [msg("u1", 1, "user", "Check account"), msg("e1", 2, "assistant", raw)];
+    await draw(true);
+
+    await waitFor(() => {
+      expect(banner()).not.toBeNull();
+      expect(host.querySelector('[data-testid="refusal-updates-paused"]')).not.toBeNull();
+      expect(host.querySelector("[data-queue-relayed-summary]")).not.toBeNull();
+    });
+    expect(host.querySelector("[data-queue-deliver-now]")).toBeNull();
+    expect(host.querySelector('[data-testid="resume-updates"]')).toBeNull();
+
+    // Expanding the relayed group keeps queued messages readable without posting.
+    act(() => host.querySelector<HTMLElement>("[data-queue-relayed-summary]")!.click());
+    expect(host.textContent).toContain("备忘");
+    expect(relayDeliverCalls).toEqual([]);
+    expect(bodies).toHaveLength(0);
+  });
+
+  it("hides QueuePanel Deliver now when account restriction appears only on the trailing transcript message (#52050)", async () => {
+    const raw = 'API Error: 429 {"error":{"type":"account_suspended"}}';
+    captured.session = {
+      ...IDLE,
+      assistant: true,
+      status: "idle",
+      state: "idle",
+      queued: ["来自「日报」（不唤醒）：备忘"],
+      queued_relayed: 1,
+    };
+    transcript.items = [msg("u1", 1, "user", "Check account"), msg("e1", 2, "assistant", raw)];
+    await draw(true);
+
+    await waitFor(() => {
+      expect(banner()).not.toBeNull();
+      expect(host.querySelector("[data-queue-relayed-summary]")).not.toBeNull();
+    });
+    expect(host.querySelector("[data-queue-deliver-now]")).toBeNull();
+
+    act(() => host.querySelector<HTMLElement>("[data-queue-relayed-summary]")!.click());
+    expect(host.textContent).toContain("备忘");
+    expect(relayDeliverCalls).toEqual([]);
+  });
+
+  it("keeps standalone RefusalUpdatesPausedLine and QueuePanel delivery actions suppressed after dismissing a transcript-only account restriction banner (#52050)", async () => {
+    const raw = 'API Error: 429 {"error":{"type":"account_suspended"}}';
+    captured.session = {
+      ...IDLE,
+      assistant: true,
+      status: "idle",
+      state: "idle",
+      updates_paused: true,
+      updates_paused_count: 1,
+      queued: ["来自「日报」（不唤醒）：备忘"],
+      queued_relayed: 1,
+    };
+    transcript.items = [msg("u1", 1, "user", "Check account"), msg("e1", 2, "assistant", raw)];
+    await draw(true);
+
+    await waitFor(() => {
+      expect(banner()).not.toBeNull();
+      expect(host.querySelector('[data-testid="refusal-updates-paused"]')).not.toBeNull();
+      expect(host.querySelector("[data-queue-relayed-summary]")).not.toBeNull();
+    });
+    expect(host.querySelector("[data-queue-deliver-now]")).toBeNull();
+    expect(host.querySelector('[data-testid="resume-updates"]')).toBeNull();
+
+    // Dismiss the error banner so ChatView renders the standalone RefusalUpdatesPausedLine branch.
+    act(() => banner()!.querySelector<HTMLButtonElement>('[aria-label="关闭错误提示"]')!.click());
+    await waitFor(() => {
+      expect(banner()).toBeNull();
+      expect(host.querySelector('[data-testid="refusal-updates-paused"]')).not.toBeNull();
+    });
+    expect(host.querySelector('[data-testid="resume-updates"]')).toBeNull();
+    expect(host.querySelector("[data-queue-deliver-now]")).toBeNull();
+    expect(relayDeliverCalls).toEqual([]);
   });
 });

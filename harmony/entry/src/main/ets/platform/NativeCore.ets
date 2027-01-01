@@ -126,12 +126,42 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
         }
       };
     }
+    if (typeof native.coreProjectTriage === 'function') {
+      hooks.coreProjectTriage = (input: string): string => {
+        try {
+          return native.coreProjectTriage(input);
+        } catch (_) {
+          // A failed replay is unavailable, not a successful snapshot with zero tasks.
+          return '';
+        }
+      };
+    }
+    if (typeof native.coreProjectSidebarChats === 'function') {
+      hooks.coreProjectSidebarChats = (input: string): string => {
+        try {
+          return native.coreProjectSidebarChats(input);
+        } catch (_) {
+          // A rejected snapshot must not look like five empty sections.
+          return '';
+        }
+      };
+    }
     if (typeof native.coreProjectSessionSearch === 'function') {
       hooks.coreProjectSessionSearch = (input: string): string => {
         try {
           return native.coreProjectSessionSearch(input);
         } catch (_) {
           // A missing module or rejected snapshot is not a successful search with no hits.
+          return '';
+        }
+      };
+    }
+    if (typeof native.coreProjectInbox === 'function') {
+      hooks.coreProjectInbox = (input: string): string => {
+        try {
+          return native.coreProjectInbox(input);
+        } catch (_) {
+          // Keep the current list on rejection. An empty Inbox is a valid JSON object.
           return '';
         }
       };
@@ -174,7 +204,10 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectAgentViews) names.push('coreProjectAgentViews');
   if (hooks.coreProjectNeedsYou) names.push('coreProjectNeedsYou');
   if (hooks.coreProjectEntries) names.push('coreProjectEntries');
+  if (hooks.coreProjectTriage) names.push('coreProjectTriage');
+  if (hooks.coreProjectSidebarChats) names.push('coreProjectSidebarChats');
   if (hooks.coreProjectSessionSearch) names.push('coreProjectSessionSearch');
+  if (hooks.coreProjectInbox) names.push('coreProjectInbox');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

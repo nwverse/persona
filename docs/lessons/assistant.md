@@ -2334,8 +2334,16 @@ move, looking up either of the first two by the root id can miss the record; cop
 - Resolve retained records through the logical segment index before merging them into a root, and keep the root's
   `MachineID` on that view. If an old record names the public session but a machine no longer present in the segment
   list, bind it only when that session id identifies exactly one live root; never guess between same-named roots.
-- Owner actions must update the book key that actually holds the message. A Retry sends to the currently `Active()`
-  physical segment, while Delete removes the stored copy and publishes so the derived `input_delivery_failed` block
-  clears after the last failure.
+- Owner actions must update the book key that actually holds the message. A kept Retry enters the logical send, relay and
+  transcript-read paths with the public root coordinates; `logicalCall` chooses the active segment. An Agent-held Retry
+  does not cross that boundary, so its wake, readiness check and claim payload are rebound to the active machine/session
+  while the stored key and sequence remain the settlement identity. Delete removes the stored copy and publishes so the
+  derived `input_delivery_failed` block clears after the last failure.
+- Resolve ownership before marking an owner row busy. A public root id may combine with any of that root's machines, but
+  an unrelated machine does not inherit the root; only the display resolver keeps the unique-public stale-machine
+  fallback. A segment session id must match that segment's own machine: testing machine and session membership
+  independently can stitch together two unrelated segments. Search only the resolved root's root/segment pairs,
+  preflight alias-expanded pairs against other roots, and treat multiple roots or multiple matching rows as ambiguous.
+  The physical index's one pointer per key is not enough to prove uniqueness.
 - Merging segment copies is not permission to discard `waiting` records. Only a terminal failure with no logical
   `reason` produces `input_delivery_failed`; ordinary `receipt_expired` queue rows keep their existing semantics.

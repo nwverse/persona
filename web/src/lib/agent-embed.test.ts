@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   isTrustedAgentEmbedPath,
   localFileURLToHtmlPath,
@@ -271,6 +271,64 @@ describe("agent-embed document shim, Tailwind rewrite, theme mapping, and CSP", 
     expect(clampAgentEmbedHeight(620, true)).toBe(450);
     expect(clampAgentEmbedHeight(620, false)).toBe(620);
     expect(clampAgentEmbedHeight(1200, false)).toBe(800);
+  });
+
+  it("focuses the associated control with preventScroll on label click without interfering with nested interactive elements or disabled controls", () => {
+    const html = [
+      '<!DOCTYPE html><html><body>',
+      '<input type="radio" id="tab-one" name="tabs" checked>',
+      '<input type="radio" id="tab-two" name="tabs">',
+      '<input type="radio" id="tab-disabled" name="tabs" disabled>',
+      '<label id="lbl-two" for="tab-two"><span>Tab Two</span></label>',
+      '<label id="lbl-nested" for="tab-one"><a id="nested-link" href="#x">Help</a></label>',
+      '<label id="lbl-disabled" for="tab-disabled">Disabled</label>',
+      '<label id="lbl-wrap"><input id="wrapped-check" type="checkbox"><span>Wrapped</span></label>',
+      '</body></html>',
+    ].join("");
+    const built = buildAgentEmbedDocument({
+      html,
+      nonce: "nonce-label-focus",
+      theme: { dark: false, vars: {} },
+    });
+
+    const doc = new DOMParser().parseFromString(built.srcDoc, "text/html");
+    const shimCode = doc.head.querySelector("script[data-persona-agent-embed-shim]")?.textContent ?? "";
+    expect(shimCode).toContain("preventScroll:true");
+
+    const runShim = new Function("document", "window", shimCode) as (d: Document, w: Window) => void;
+    const fakeWin = {
+      addEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+      parent: null,
+    } as unknown as Window;
+    runShim(doc, fakeWin);
+
+    const radioTwo = doc.getElementById("tab-two") as HTMLInputElement;
+    const radioOne = doc.getElementById("tab-one") as HTMLInputElement;
+    const radioDisabled = doc.getElementById("tab-disabled") as HTMLInputElement;
+    const wrappedCheck = doc.getElementById("wrapped-check") as HTMLInputElement;
+    const focusTwo = vi.spyOn(radioTwo, "focus");
+    const focusOne = vi.spyOn(radioOne, "focus");
+    const focusDisabled = vi.spyOn(radioDisabled, "focus");
+    const focusWrapped = vi.spyOn(wrappedCheck, "focus");
+
+    // Clicking a child inside <label for="tab-two"> with a pointer (detail > 0) focuses the radio with preventScroll and suppresses focus-visible outline.
+    doc.querySelector("#lbl-two span")!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+    expect(focusTwo).toHaveBeenCalledTimes(1);
+    expect(focusTwo).toHaveBeenCalledWith({ preventScroll: true, focusVisible: false });
+
+    // Keyboard / programmatic click (detail === 0) on a wrapped label preserves keyboard focus-visible while still preventing scroll.
+    doc.querySelector("#lbl-wrap span")!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 0 }));
+    expect(focusWrapped).toHaveBeenCalledTimes(1);
+    expect(focusWrapped).toHaveBeenCalledWith({ preventScroll: true });
+
+    // Clicking a nested link inside a label does not steal focus to the label's control.
+    doc.getElementById("nested-link")!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    expect(focusOne).not.toHaveBeenCalled();
+
+    // Clicking a label for a disabled control does not call focus.
+    doc.getElementById("lbl-disabled")!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    expect(focusDisabled).not.toHaveBeenCalled();
   });
 
   it.skipIf(!process.env.AGENT_EMBED_REAL_SAMPLE)("injects shim cleanly into an external real HTML sample", () => {

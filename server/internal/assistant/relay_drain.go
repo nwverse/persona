@@ -331,7 +331,7 @@ func (s *Service) deliverPicked(fenced context.Context, d *relaySend) (lost bool
 			d.keep, d.retry = true, lookWait
 			if !d.Placeholder && !d.ParkedQueue && supervisequeue.NoteUnreadable((*relay.Stored)(&d.msg), relay.ApprovalResultFrom, relay.AskAnswerTool, d.Session, relay.LookLimit, now, relay.QueuedMaxWait) {
 				if strings.HasPrefix(d.msg.From, relay.ApprovalResultFrom) {
-					d.then = func(ctx context.Context) { s.approvalUnconfirmed(ctx, machine, id, d.msg, true) }
+					d.then = func(ctx context.Context) { approvaldurable.NotifyUnconfirmed(ctx, s, s, machine, id, d.msg, true) }
 				} else {
 					d.unreadableAnswer = true
 				}
@@ -384,7 +384,7 @@ func (s *Service) deliverPicked(fenced context.Context, d *relaySend) (lost bool
 		d.keep = true
 	}
 	if !d.stale && !d.keep {
-		d.msg, d.retry, d.err = s.tryQueuedApprovalRelay(ctx, machine, id, &d.original)
+		d.msg, d.retry, d.err = journalPort(s).TryQueued(ctx, machine, id, &d.original)
 		d.keep = d.retry > 0
 		if relaySuppressed(d.err) { // restored after a restart or a reconnect, or left by a withdrawal that did not reach it
 			d.stale, d.suppressed, d.keep, d.retry, d.err = true, true, false, 0, nil // leaves unsent: nothing replayed, nobody pushed
@@ -429,7 +429,7 @@ func (s *Service) judgePicked(ctx context.Context, d *relaySend) {
 		}
 	} else if d.confirmExhausted && strings.HasPrefix(d.msg.From, relay.ApprovalResultFrom) {
 		s.logf("relay to %s: message %s: %v; it leaves the queue and the owner is told", short(id), relay.MessageID(id, d.msg), approvaldurable.ErrResultUnconfirmed)
-		d.then = func(ctx context.Context) { s.approvalUnconfirmed(ctx, machine, id, d.msg, false) }
+		d.then = func(ctx context.Context) { approvaldurable.NotifyUnconfirmed(ctx, s, s, machine, id, d.msg, false) }
 	} else if d.confirmExhausted {
 		s.logf("relay to %s: supervision send unconfirmed after %d confirmation cycle(s); retiring stuck queue head", short(id), d.msg.ConfirmFails)
 		d.then = func(ctx context.Context) {

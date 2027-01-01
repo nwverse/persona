@@ -433,7 +433,7 @@
 5. **Exit bar**: Verify that each client retains queued evidence through a failed read and refuses a changed head.
 6. **Evidence**:
    - Issues: [#21867](https://github.com/nwverse/persona/issues/21867), [#40262](https://github.com/nwverse/persona/issues/40262)
-   - Paths: `server/internal/proto/codex.go`, `server/internal/node/codexqueue/renewal_test.go`, `web/src/views/chat/ChatView.queue-restore.test.tsx`, `web/src/views/chat/QueuePanel.send-now-background.test.tsx`
+   - Paths: `server/internal/proto/codex.go`, `server/internal/node/agentexec/codex/codexcache/renewal_test.go`, `web/src/views/chat/ChatView.queue-restore.test.tsx`, `web/src/views/chat/QueuePanel.send-now-background.test.tsx`
 
 ### quiet-relay-deliver-now
 

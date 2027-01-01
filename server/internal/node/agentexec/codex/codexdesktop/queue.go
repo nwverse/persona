@@ -206,8 +206,8 @@ func SubmissionPending(ctx context.Context, call codex.ModelCall, thread, id str
 			Next string `json:"nextCursor"`
 		}
 		if err := call(ctx, "thread/queue/list", params, &page); err != nil {
-			var rejected *codexError
-			methodMissing := errors.As(err, &rejected) && rejected.code == -32601
+			var rejected *serverError
+			methodMissing := errors.As(err, &rejected) && rejected.Code == -32601
 			if pageNum == 0 && strings.Contains(strings.ToLower(err.Error()), "method not found") {
 				methodMissing = true
 			}

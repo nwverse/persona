@@ -97,7 +97,7 @@ func (s *Service) toolAskUserWithdraw(ctx context.Context, machine, self string,
 		}
 		return approvaldurable.WithdrawPendingAskCard(ctx, ix, machine, self, cardpolicy.SafeInteractionSummary(ix), reason, cardanswer.ErrNotPending, s.resolve, s.endedStatus, s.recordTerminalAsk)
 	}
-	out, routeMsg, err := s.approvalDurable().LookupNonLiveWithdraw(ctx, id, machine, self, hasTerm, origin, session, status, why)
+	out, routeMsg, err := s.Durable().LookupNonLiveWithdraw(ctx, id, machine, self, hasTerm, origin, session, status, why)
 	if routeMsg {
 		return s.withdrawMessageSend(ctx, machine, self, id, reason)
 	}
@@ -122,7 +122,7 @@ func (s *Service) deliverWithdrawnQuestion(q *question, ix proto.Interaction, ca
 
 func (s *Service) withdrawOneShotMessageSend(ctx context.Context, machine, self string, qIx proto.Interaction, q *question, reason string) (string, error) {
 	physM, physS := physicalCallerOf(ctx, machine, self)
-	return s.approvalDurable().WithdrawOneShotMessageSend(ctx, qIx, physM, physS, reason, s.physicalAliases, cardanswer.ErrNotPending,
+	return s.Durable().WithdrawOneShotMessageSend(ctx, qIx, physM, physS, reason, s.PhysicalAliases, cardanswer.ErrNotPending,
 		func() (string, string) {
 			s.questions.mu.Lock()
 			defer s.questions.mu.Unlock()
@@ -153,8 +153,8 @@ func (s *Service) withdrawMessageSend(ctx context.Context, machine, self, id, re
 	if liveIx, ok := s.pendingIx(id); ok {
 		livePtr = &liveIx
 	}
-	return s.approvalDurable().WithdrawMessageSend(ctx, id, physM, physS, reason, s.physicalAliases, livePtr, release, resolvePortFor(s), s.approvalJournalAborted, func(ix proto.Interaction, r proto.Resolution) {
-		s.channelsEnded(ix, &r)
+	return s.Durable().WithdrawMessageSend(ctx, id, physM, physS, reason, s.PhysicalAliases, livePtr, release, resolvePortFor(s), func(ix proto.Interaction, r proto.Resolution) {
+		s.ChannelsEnded(ix, &r)
 		s.cardBurstTracker().OnResolved(s.cardBurstScope(context.Background(), ix), ix, r, "cancelled")
 		s.interactionResolvedSoon(context.Background(), InteractionResolved{Interaction: ix, Resolution: r, Status: "cancelled"})
 	})

@@ -72,6 +72,43 @@ func (c *Controller) GrantLease(leaseEpoch, approvalRevision int64) error {
 	return nil
 }
 
+// BindLease applies an authoritative lease binding. A strictly newer lease epoch grants a fresh lease, the active
+// lease epoch accepts a strictly newer approval revision, and an identical active binding is a no-op. Stale, revoked or
+// non-positive bindings fail closed; stopped and paused states refuse every binding.
+func (c *Controller) BindLease(leaseEpoch, approvalRevision int64) error {
+	if leaseEpoch <= 0 || approvalRevision <= 0 {
+		return &skydive.Error{Code: skydive.CodeLeaseRequired, Message: "lease_epoch and approval_revision must be positive"}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.state.Mode == skydive.ModeEmergencyStop || c.state.Phase == skydive.PhaseStopped {
+		return &skydive.Error{Code: skydive.CodeStopped, Message: "emergency stop is latched; reset before granting a lease"}
+	}
+	if c.state.HumanPreempted || c.state.Phase == skydive.PhasePaused {
+		return &skydive.Error{Code: skydive.CodePaused, Message: "co-pilot is paused after human preemption; reset before granting a lease"}
+	}
+	switch {
+	case leaseEpoch == c.state.LeaseEpoch:
+		if c.state.Revoked {
+			return &skydive.Error{Code: skydive.CodeStaleLease, Message: "lease is revoked"}
+		}
+		if approvalRevision < c.state.ApprovalRevision {
+			return &skydive.Error{Code: skydive.CodeStaleApproval, Message: "approval_revision must not go backwards"}
+		}
+		c.state.ApprovalRevision = approvalRevision
+		return nil
+	case leaseEpoch > c.state.LeaseEpoch && leaseEpoch > c.leaseFloor:
+		c.leaseFloor = leaseEpoch
+		c.state.LeaseEpoch = leaseEpoch
+		c.state.ApprovalRevision = approvalRevision
+		c.state.Revoked = false
+		c.state.Reason = ""
+		return nil
+	default:
+		return &skydive.Error{Code: skydive.CodeStaleLease, Message: "lease_epoch must increase monotonically"}
+	}
+}
+
 // AuthorizeBatch checks that a control batch's bindings still match the active lease and that the controller is not
 // stopped or paused. It is the fail-closed gate before any ControlBatch reaches the native control channel.
 func (c *Controller) AuthorizeBatch(leaseEpoch, approvalRevision int64) error {
@@ -258,17 +295,43 @@ func (c *Controller) HumanPreempted(humanEpoch int64) skydive.Report {
 // explicit owner action after an emergency stop or human preemption. It clears both latches, increments the
 // generation and raises the lease floor to the last lease epoch so an old batch can never replay; entering
 // autopilot again still requires a new lease.
-func (c *Controller) Reset() skydive.State {
+func (c *Controller) Reset() skydive.State { return c.ResetAt(0, 0, 0, 0) }
+
+// ResetAt clears the latches as an authoritative owner reset at generation and humanEpoch. The generation, human
+// epoch and lease floors only move forward, so a delayed snapshot at or below this generation can never re-trigger a
+// reset or regress an epoch. Positive leaseEpoch and approvalRevision bind the authoritative lease of that generation
+// without changing the co-pilot mode.
+func (c *Controller) ResetAt(generation, humanEpoch, leaseEpoch, approvalRevision int64) skydive.State {
 	c.mu.Lock()
 	if c.state.LeaseEpoch > c.leaseFloor {
 		c.leaseFloor = c.state.LeaseEpoch
 	}
-	generation := c.state.Generation + 1
+	next := c.state.Generation + 1
+	if generation > next {
+		next = generation
+	}
+	if humanEpoch < c.state.HumanEpoch {
+		humanEpoch = c.state.HumanEpoch
+	}
+	oldLease, oldApproval := c.state.LeaseEpoch, c.state.ApprovalRevision
+	oldLatched := c.state.Mode == skydive.ModeEmergencyStop || c.state.Phase == skydive.PhaseStopped ||
+		c.state.HumanPreempted || c.state.Phase == skydive.PhasePaused
 	c.state = skydive.State{
 		Mode:       skydive.ModeCopilot,
 		Phase:      skydive.PhaseRunning,
-		HumanEpoch: c.state.HumanEpoch,
-		Generation: generation,
+		HumanEpoch: humanEpoch,
+		Generation: next,
+	}
+	if leaseEpoch > 0 && approvalRevision > 0 &&
+		(leaseEpoch > c.leaseFloor || leaseEpoch == c.leaseFloor && leaseEpoch == oldLease && !oldLatched) {
+		if leaseEpoch == oldLease && oldApproval > approvalRevision {
+			approvalRevision = oldApproval
+		}
+		if leaseEpoch > c.leaseFloor {
+			c.leaseFloor = leaseEpoch
+		}
+		c.state.LeaseEpoch = leaseEpoch
+		c.state.ApprovalRevision = approvalRevision
 	}
 	c.queue = nil
 	cancels := c.takeInFlightLocked()

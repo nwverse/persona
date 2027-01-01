@@ -321,17 +321,19 @@ func TestTaskWorkspaceRunsTheOwnerWordsTriage(t *testing.T) {
 	}
 }
 
-func TestOKRManifestKeepsOnlyTheReadBoard(t *testing.T) {
+func TestOKRManifestDeclaresNewStoreRoutesAndTools(t *testing.T) {
 	h := &testHost{mux: http.NewServeMux(), records: newMemoryRecords()}
 	if err := (Module{}).Register(h); err != nil {
 		t.Fatal(err)
 	}
 	info := (Module{}).Info()
-	wantCollections := []string{"okr_state", "okr_observations", "okr_evidence", "okr_rollups"}
+	wantCollections := []string{
+		"direction_okr", "direction_metrics",
+		"okr_state", "okr_observations", "okr_evidence", "okr_rollups",
+	}
 	if !slices.Equal(info.RecordCollections, wantCollections) {
 		t.Fatalf("record_collections = %v, want %v", info.RecordCollections, wantCollections)
 	}
-	// The frozen collections stay declared and the reconcile job is gone.
 	if wantJobs := []string{"owner-words-triage", "owner-words-progress"}; !slices.Equal(info.BackgroundJobs, wantJobs) {
 		t.Fatalf("background_jobs = %v, want %v", info.BackgroundJobs, wantJobs)
 	}
@@ -339,41 +341,43 @@ func TestOKRManifestKeepsOnlyTheReadBoard(t *testing.T) {
 		t.Fatal("the retired okr-collection-reconcile job was registered")
 	}
 
-	readRoute := "GET " + modapi.TaskWorkspacePath + "/okr/directions/{id}"
-	if !slices.Contains(info.HubRoutes, readRoute) || !slices.Contains(h.routes, readRoute) {
-		t.Fatalf("read route missing: declared=%v registered=%v", slices.Contains(info.HubRoutes, readRoute), slices.Contains(h.routes, readRoute))
+	newRoute := "GET " + modapi.TaskWorkspacePath + "/directions/{id}/okr"
+	oldRoute := "GET " + modapi.TaskWorkspacePath + "/okr/directions/{id}"
+	for _, route := range []string{newRoute, oldRoute} {
+		if !slices.Contains(info.HubRoutes, route) || !slices.Contains(h.routes, route) {
+			t.Fatalf("route missing: %q declared=%v registered=%v", route,
+				slices.Contains(info.HubRoutes, route), slices.Contains(h.routes, route))
+		}
 	}
 	var okrRoutes []string
 	for _, route := range h.routes {
-		if strings.Contains(route, "/okr/") {
+		if strings.Contains(route, "/okr") {
 			okrRoutes = append(okrRoutes, route)
 		}
 	}
-	if !slices.Equal(okrRoutes, []string{readRoute}) {
-		t.Fatalf("registered okr routes = %v, want only %q", okrRoutes, readRoute)
-	}
-	for _, route := range info.HubRoutes {
-		if strings.Contains(route, "/okr/") && route != readRoute {
-			t.Errorf("retired okr route remains in manifest: %s", route)
-		}
+	if want := []string{newRoute, oldRoute}; !slices.Equal(okrRoutes, want) {
+		t.Fatalf("registered okr routes = %v, want %v", okrRoutes, want)
 	}
 
-	readTool := "workspace_okr_get"
-	if !slices.Contains(info.MCPTools, readTool) {
-		t.Fatalf("read tool missing from manifest: %v", info.MCPTools)
+	wantTools := []string{
+		"workspace_okr_get",
+		"workspace_okr_save",
+		"workspace_okr_note",
+		"workspace_metrics_save",
+		"workspace_metrics_record",
 	}
 	var okrTools []string
 	for _, tool := range h.tools {
-		if strings.HasPrefix(tool.Name, "workspace_okr_") {
+		if strings.HasPrefix(tool.Name, "workspace_okr_") || strings.HasPrefix(tool.Name, "workspace_metrics_") {
 			okrTools = append(okrTools, tool.Name)
 		}
 	}
-	if !slices.Equal(okrTools, []string{readTool}) {
-		t.Fatalf("registered okr tools = %v, want only %q", okrTools, readTool)
+	if !slices.Equal(okrTools, wantTools) {
+		t.Fatalf("registered okr/metrics tools = %v, want %v", okrTools, wantTools)
 	}
-	for _, name := range info.MCPTools {
-		if strings.HasPrefix(name, "workspace_okr_") && name != readTool {
-			t.Errorf("retired okr tool remains in manifest: %s", name)
+	for _, name := range wantTools {
+		if !slices.Contains(info.MCPTools, name) {
+			t.Errorf("tool %s missing from manifest: %v", name, info.MCPTools)
 		}
 	}
 }

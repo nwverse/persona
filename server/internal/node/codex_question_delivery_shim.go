@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -27,7 +26,7 @@ func (n *Node) deliverCodexQuestion(ctx context.Context, session string, card *c
 	if !live {
 		return refusal(proto.CodexAnswerGone, "The Agent has ended.", nil)
 	}
-	joined := n.codexJoined(session)
+	joined := n.codexPool.Joined(session)
 	var s screen.CodexScreen
 	if !joined {
 		s, err = n.codexScreen(ctx, card.pane)
@@ -109,11 +108,11 @@ func (n *Node) deliverCodexQuestion(ctx context.Context, session string, card *c
 		return refusal(proto.CodexAnswerGone, "This session is no longer available.", nil)
 	}
 	if protocol {
-		err = n.sendCodexInterjection(ctx, session, msg)
+		err = n.codexPool.SendInterjection(ctx, session, msg)
 	} else if native {
 		err = n.deliverNativeCodexQuestion(ctx, card, r)
 	} else if joined {
-		err = n.sendCodex(ctx, session, msg, nil)
+		err = n.codexPool.Send(ctx, session, msg, nil)
 	} else {
 		err = n.submitCodexQuestionReply(ctx, card.pane, msg)
 	}
@@ -184,11 +183,11 @@ func awaitInterruptedQuestion(ctx context.Context, tail *codexTail, original tra
 // by it while an explicit owner action interrupts, settles and sends that answer.
 func (n *Node) interruptCodexAnswer(ctx context.Context, session, pane string, joined bool) error {
 	if joined {
-		c, t, err := n.codexOwnerCtx(ctx, session)
+		c, t, err := n.codexPool.OwnerCtx(ctx, session)
 		if err != nil {
 			return err
 		}
-		_, err = c.turns.Interrupt(ctx, agentexec.SessionBinding(t.id), agentexec.InterruptRequest{})
+		err = c.InterruptThread(ctx, t.ID())
 		if err != nil && !errors.Is(err, codexdaemon.ErrNoTurn) {
 			return refusal(proto.AnswerUnconfirmed, "The interrupt was not confirmed. Check the Agent before trying again.", nil)
 		}

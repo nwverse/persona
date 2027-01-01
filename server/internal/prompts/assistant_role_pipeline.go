@@ -8,6 +8,7 @@ type RoleStagePrompt struct {
 	Role, Kind                              string
 	Turn, Title, Notes, Previous, Reference string
 	ReadOnly                                bool
+	NewSession                              bool
 	Prompt                                  string
 	Rework                                  bool
 	Round                                   int

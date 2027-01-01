@@ -145,7 +145,7 @@ conversation's own settings set keeps its value, and nothing else of that file (
 along. The skill picker reads the same list. Every other profile is one the user or a launcher set up (`~/.claude`,
 the node's `CLAUDE_CONFIG_DIR`, `claude_start_dir`, a wrapper's `CLAUDE_CONFIG_DIR`, an explicit `config_dir`
 elsewhere) and nothing changes there; choosing `default` or `legacy` for a new conversation keeps the global file.
-Guests keep their own isolation (`node/assistant_user_setup.go`; `TestPrivateProfileExcludesTheHomeClaudeInstructions`,
+Guests keep their own isolation (`node/assistant/user_setup.go`; `TestPrivateProfileExcludesTheHomeClaudeInstructions`,
 `TestPrivateProfileCarriesTheUserSkillSwitchesOff`, `TestClaudeStartDirIsTheUserProfile`,
 `TestSkillCatalogMatchesThePrivateProfileSettings`, `TestGuestSettingsIgnoreThePrivateProfileAdditions`).
 

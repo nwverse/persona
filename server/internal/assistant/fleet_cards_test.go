@@ -1295,7 +1295,7 @@ func TestTerminalDismissalHistoryNamesTerminal(t *testing.T) {
 	ix := proto.Interaction{ID: "terminal-plan", MachineID: "mac", SessionID: "session", Kind: proto.IxPlan,
 		ToolName: "ExitPlanMode", CreatedAt: at, ExpiresAt: at.Add(time.Hour), Resumable: true}
 	pendCard(ft.s, cardbooktest.Card{Ix: ix})
-	ft.s.record(ix)
+	ft.s.Record(ix)
 	ft.event("mac", "interaction.dismiss", map[string]any{"id": ix.ID})
 	status, res, err := ft.st.InteractionOutcome(context.Background(), ix.ID)
 	if err != nil {
@@ -1315,7 +1315,7 @@ func TestTerminalPlanResultClearsTheCardWithoutApprovingAnything(t *testing.T) {
 			ix := proto.Interaction{ID: "plan", MachineID: "mac", SessionID: "session", Kind: proto.IxPlan,
 				ToolName: "ExitPlanMode", CreatedAt: at, ExpiresAt: at.Add(time.Hour), Resumable: true}
 			p := pendCard(s, cardbooktest.Card{Ix: ix})
-			s.record(ix)
+			s.Record(ix)
 			if trigger == "sessions" {
 				ft.sessions("mac", proto.Session{SessionID: "session", Status: proto.StatusWorking})
 			} else {
@@ -1381,7 +1381,7 @@ func TestTerminalPermissionResultClearsTheCard(t *testing.T) {
 	ix := proto.Interaction{ID: "perm", MachineID: "mac", SessionID: "session", Kind: proto.IxPermission, OutwardWrite: true, ToolName: "Bash",
 		ToolUseID: "bash-call", CreatedAt: at, ExpiresAt: at.Add(time.Hour), Resumable: true}
 	p := pendCard(s, cardbooktest.Card{Ix: ix})
-	s.record(ix)
+	s.Record(ix)
 	noID := pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "perm-no-id", MachineID: "mac", SessionID: "session", Kind: proto.IxPermission, OutwardWrite: true,
 		ToolName: "Bash", CreatedAt: at}})
 	ft.sessions("mac", proto.Session{SessionID: "session", Status: proto.StatusWorking})

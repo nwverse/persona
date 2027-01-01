@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -298,13 +299,13 @@ func TestEngineSwitchBackResumesTheEarlierSession(t *testing.T) {
 	useSignedInClaudeProbe(t)
 	n, f, _, cwd, until := codexSwitchNode(t)
 	// Persona joined the Codex thread on its app-server: it does not join it again once the conversation moved on.
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	n.configureCodex(proto.CodexConfig{}) // ~/.codex is the legacy home: its thread ids are the session ids
-	n.codices.mu.Lock()
-	n.codices.config.Joined = map[string]string{sidB: "daemon"}
-	n.codices.mu.Unlock()
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+	n.codexPool.Configure(proto.CodexConfig{}) // ~/.codex is the legacy home: its thread ids are the session ids
+
+	n.codexPool.Configure(proto.CodexConfig{Joined: map[string]string{sidB: "daemon"}})
+
 	listSessions(t, n)
 	f.reset()
 	n.state.QueueLauncher(sidB, &proto.PendingSwitch{Launcher: "claude", Agent: "claude", At: time.Now()})
@@ -335,9 +336,9 @@ func TestEngineSwitchBackResumesTheEarlierSession(t *testing.T) {
 	if b, _ := recordtest.Get(n.state, sidB); b.EngineHistory != nil || b.PendingSwitch != nil {
 		t.Errorf("the Codex thread's record = %+v", b)
 	}
-	n.codices.mu.Lock()
-	_, rejoins := n.codices.config.Joined[sidB]
-	n.codices.mu.Unlock()
+
+	_, rejoins := n.codexPool.Inventory().Joined[sidB]
+
 	if rejoins {
 		t.Error("the Codex thread the conversation moved on from is still joined again on a reconnect")
 	}
@@ -898,10 +899,10 @@ func engineSwitchToAnUnrecordedCodexThread(t *testing.T, taken bool) {
 	n, f, home, cwd, _ := switchNode(t, proto.StatusIdle, longTurn)
 	until := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
 	writeThread(t, home, thread, cwd, "earlier, in Codex")
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	n.configureCodex(proto.CodexConfig{})
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+	n.codexPool.Configure(proto.CodexConfig{})
 	n.state.TransferEngineHistory(sidA, []proto.EngineLeg{{SessionID: thread, Agent: "codex", Until: until}})
 	listSessions(t, n)
 	n.state.QueueLauncher(sidA, &proto.PendingSwitch{Launcher: "cx", Agent: "codex", At: time.Now()})

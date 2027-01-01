@@ -131,6 +131,16 @@ fn rejects_malformed_input_even_for_nonmatching_rows() {
         ("machine_id", json!("x/y")),
         ("session_id", json!("\t")),
         ("title", json!(88)),
+        ("space_kind", json!([])),
+        ("host", json!(true)),
+        ("slot_id", json!(3)),
+        ("tab_id", json!({})),
+        ("slot_name", json!(false)),
+        ("bot", json!([true])),
+        ("bot", json!({"untitled":1})),
+        ("locallySeen", json!("true")),
+        ("start_error_code", json!(42)),
+        ("turn_error_kind", json!({})),
         ("status", json!("")),
         ("goal", json!({"objective":3})),
         ("goal", json!(["not an object"])),
@@ -407,6 +417,189 @@ fn interrupted_legacy_rows_are_idle_unless_a_card_or_explicit_state_takes_preced
     check_row(&row, &[("state:working", 35), ("status:offline", 0)]);
     let future = json!({"machine_id":"m", "session_id":"s", "status":"future"});
     check_row(&future, &[("state:unknown", 35), ("state:idle", 0)]);
+}
+
+#[test]
+fn web_compat_ranked_snapshots() {
+    let doc: Value = serde_json::from_str(include_str!(
+        "../../../../../spec/fixtures/session-search/web-compat.json"
+    ))
+    .unwrap();
+    let cases = doc["cases"].as_array().unwrap();
+    let names = ["legacy_offline_errors", "herdr_display_titles"];
+    assert_eq!(cases.len(), names.len());
+    for (case, name) in cases.iter().zip(names) {
+        assert_eq!(case["name"], name);
+        assert_eq!(run(&case["input"]).unwrap(), case["expected"], "{name}");
+    }
+}
+
+fn check_activity(row: &Value, expected: &str) {
+    let bonus = if expected == "offline" { 0 } else { 5 };
+    for state in ["idle", "offline", "needs_you", "working", "unread", "unknown"] {
+        let score = if state == expected { 30 + bonus } else { 0 };
+        check_row(row, &[(&format!("state:{state}"), score)]);
+    }
+    check_row(row, &[("", 1 + bonus)]);
+}
+
+#[test]
+fn web_compat_legacy_errors_only_override_passive_host_activity() {
+    // Expected activity without / with a failure, independently of the search decoder.
+    for (status, normal, failed) in [
+        ("offline", "offline", "idle"),
+        ("done", "unread", "idle"),
+        ("future", "unknown", "idle"),
+        ("interrupted", "idle", "idle"),
+        ("idle", "idle", "idle"),
+        ("blocked", "needs_you", "needs_you"),
+        ("working", "working", "working"),
+    ] {
+        for (errors, failure) in [
+            (json!({"start_error":"refused"}), true),
+            (json!({"start_error_code":"unavailable"}), true),
+            (json!({"turn_error":"retry"}), true),
+            (json!({"turn_error":"retry","turn_error_kind":"usage_limit"}), true),
+            (json!({"turn_error":" ","turn_error_kind":"Stopped"}), true),
+            (json!({"turn_error":"cancel","turn_error_kind":"stopped"}), false),
+            (
+                json!({"start_error":"x","turn_error":"cancel","turn_error_kind":"stopped"}),
+                true,
+            ),
+            (json!({"turn_error_kind":"transient","turn_error_code":"retry"}), false),
+            (json!({"start_error":"","start_error_code":"","turn_error":""}), false),
+            (json!({}), false),
+        ] {
+            for pending in [0, 2] {
+                let mut row = errors.clone();
+                row["machine_id"] = json!("m");
+                row["session_id"] = json!("s");
+                row["status"] = json!(status);
+                row["pending_interactions"] = json!(pending);
+                let inferred = if pending > 0 {
+                    "needs_you"
+                } else if failure {
+                    failed
+                } else {
+                    normal
+                };
+                check_activity(&row, inferred);
+                row["state"] = Value::Null;
+                check_activity(&row, inferred);
+                for explicit in ["offline", "unread", "working", "unknown"] {
+                    row["state"] = json!(explicit);
+                    check_activity(&row, explicit);
+                }
+                row["view"] = json!({"phase":"working", "rank":30});
+                check_activity(&row, "working");
+                row["view"] = json!({"phase":"idle", "rank":42, "reason":{"kind":"not_running"}});
+                check_activity(&row, "offline");
+            }
+        }
+    }
+}
+
+#[test]
+fn web_compat_error_evidence_is_not_the_activity_state() {
+    let mut row = json!({"machine_id":"m", "session_id":"s", "status":"offline", "start_error_code":"refused"});
+    check_row(&row, &[("is:error", 0), ("is:idle", 35)]);
+    row["start_error_code"] = Value::Null;
+    row["turn_error"] = json!("cancelled");
+    row["turn_error_kind"] = json!("stopped");
+    check_row(&row, &[("is:error", 30), ("status:offline", 30)]);
+    row["state"] = json!("");
+    check_activity(&row, "unknown");
+    row["turn_error_kind"] = Value::Null;
+    check_activity(&row, "idle");
+}
+
+#[test]
+fn web_compat_seen_done_rows_and_untitled_chats_do_not_gain_a_tab_or_unread_status() {
+    let mut row = json!({
+        "machine_id":"m", "session_id":"s", "status":"done", "locallySeen":true,
+        "title":null, "slot_id":null, "tab_id":"t", "space_kind":null, "slot_name":"Orchard", "cwd":"/work/Cedar"
+    });
+    check_activity(&row, "idle");
+    check_row(&row, &[("orch", 105), ("cedar", 65)]);
+    row["bot"] = json!({"untitled":true});
+    check_row(&row, &[("orch", 65), ("cedar", 65)]);
+    row["view"] = json!({"phase":"done", "rank":20, "reason":{"kind":"unseen"}});
+    check_activity(&row, "idle");
+    row["locallySeen"] = json!(false);
+    check_activity(&row, "unread");
+}
+
+#[test]
+fn web_compat_query_and_title_trim_the_same_characters() {
+    for (space, plain_score) in [(" ", 105), ("\u{3000}", 105), ("\u{feff}", 105), ("\u{85}", 85)] {
+        let title = format!("{space}Orchard Grove");
+        let mut row = json!({"machine_id":"m", "session_id":"s", "status":"working", "title":title});
+        let query = format!("{space}orch");
+        let checks = [(query.as_str(), 105), ("orch", plain_score)];
+        check_row(&row, &checks);
+        row["title"] = json!("user@host:~/work");
+        row["slot_id"] = json!("tab");
+        row["slot_name"] = json!(title);
+        check_row(&row, &checks);
+    }
+}
+
+#[test]
+fn web_compat_tab_promotion_preserves_the_displaced_title_as_location_evidence() {
+    // sessionTitle with preferTab off: space_kind overrides host; neither ID is trimmed.
+    for (kind, host, supported) in [
+        ("herdr", "orca", true),
+        ("herdr-core", "", true),
+        ("", "herdr", true),
+        ("", "herdr-core", true),
+        ("", "", true),
+        ("", "orca", false),
+        ("orca", "herdr", false),
+        ("Herdr", "", false),
+        ("herdr ", "", false),
+    ] {
+        for (slot, tab, linked) in [
+            ("a", "", true),
+            ("", "b", true),
+            ("a", "b", true),
+            (" ", "", true),
+            ("", "", false),
+        ] {
+            // The original prefix comes from the directory for a blank title, otherwise from the title itself.
+            for (title, original, replaceable) in [
+                ("", "cedar", true),
+                (" \t\u{3000}\u{feff}", "cedar", true),
+                ("  user@host:~/work  ", "user@", true),
+                ("_9.a-b@host-2:/", "_9.", true),
+                ("user@host:~", "user@", true),
+                ("user@host: path", "user@", true),
+                ("user@host:\t\tpath: a@b", "user@", true),
+                ("  Review  ", "review", false),
+                ("Contact user@host: /work", "contact", false),
+                ("user@host:relative", "user@", false),
+                ("user@host:  ", "user@", false),
+                ("user@host:/x\ny", "user@", false),
+                ("user@host: x\ry", "user@", false),
+                ("-user@host:/work", "-user", false),
+                ("user@.host:/work", "user@", false),
+                ("usér@host:/work", "usér", false),
+                ("user@host:\u{a0}path", "user@", false),
+            ] {
+                let mut row = json!({
+                    "machine_id":"m", "session_id":"s", "status":"working", "cwd":"/work/Cedar", "title":title,
+                    "space_kind":kind, "host":host, "slot_id":slot, "tab_id":tab, "slot_name":" \u{feff}Orchard Grove\t"
+                });
+                let scores = if supported && linked && replaceable {
+                    (105, 85, 65)
+                } else {
+                    (65, 65, 105)
+                };
+                check_row(&row, &[("ORCh", scores.0), ("grove", scores.1), (original, scores.2)]);
+                row["slot_name"] = json!(" \t");
+                check_row(&row, &[(original, 105), ("orch", 0)]);
+            }
+        }
+    }
 }
 
 #[test]

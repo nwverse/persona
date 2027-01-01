@@ -1,0 +1,53 @@
+//! Serde's derived struct decoder also accepts positional arrays. A projection record must be
+//! a JSON object, including when the array would have exactly the right number of fields.
+
+use std::{fmt, marker::PhantomData, ops::Deref};
+
+use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+use serde::{Deserialize, Deserializer};
+
+/// Parse the wire instant once, before either filtering or sorting a snapshot.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(try_from = "String")]
+pub(super) struct Time(pub i128);
+
+impl TryFrom<String> for Time {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        crate::state::utc_timestamp(&value)
+            .map(Self)
+            .ok_or("invalid RFC 3339 timestamp")
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Record<T>(T);
+
+impl<T> Deref for Record<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Record<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+            type Value = Record<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a projection object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Record)
+            }
+        }
+
+        deserializer.deserialize_map(Fields(PhantomData))
+    }
+}

@@ -69,7 +69,7 @@ func (r *AdmissionRecovery) Tracks(plan string, index int, todo, snapshot string
 // VisitAdmission runs the recovery action only for a claim from the first pass.
 type VisitAdmission func(plan string, index int, todo string, snapshot string, apply func() error)
 
-func (r *AdmissionRecovery) Recover(scan func(VisitAdmission)) error {
+func (r *AdmissionRecovery) Recover(busy func(string) bool, scan func(VisitAdmission)) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.Load() {
@@ -80,6 +80,11 @@ func (r *AdmissionRecovery) Recover(scan func(VisitAdmission)) error {
 	scan(func(plan string, index int, todo string, snapshot string, apply func() error) {
 		key := admissionClaim{plan, todo, index, snapshot}
 		if r.pending != nil && !r.pending[key] {
+			return
+		}
+		// Local ownership is per to-do, but multiple plans may still need a probe.
+		if busy(todo) {
+			pending[key] = true
 			return
 		}
 		if err := apply(); err != nil {
@@ -94,6 +99,42 @@ func (r *AdmissionRecovery) Recover(scan func(VisitAdmission)) error {
 	return errors.Join(failures...)
 }
 
+// Retry gives unfinished startup work one bounded pass before the regular sweep.
+func (r *AdmissionRecovery) Retry(ctx context.Context, timeout time.Duration, before time.Time, recoverClaims func(context.Context, time.Time) error, logf func(string, ...any)) {
+	if r.Load() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if err := recoverClaims(ctx, before); err != nil {
+		logf("admission queue: recover stale claims: %v", err)
+	}
+}
+
+// StaleClosedAdmission checks durable state because a previous manager may have
+// reopened or deleted the to-do without removing its closed launch receipt.
+func StaleClosedAdmission(ctx context.Context, store interface {
+	GetTodo(context.Context, string) (*db.TodoRow, error)
+}, id string, marked bool) (bool, error) {
+	if !marked {
+		return false, nil
+	}
+	if store == nil {
+		return false, startfailure.ErrStillPending
+	}
+	row, err := store.GetTodo(ctx, id)
+	if errors.Is(err, db.ErrTodoNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if row == nil {
+		return false, startfailure.ErrStillPending
+	}
+	return row.DoneAt == nil, nil
+}
+
 // Loop retries a failed startup pass on the next tick. Unrelated work
 // continues even if a single store write keeps failing.
 func (r *AdmissionRecovery) Loop(ctx context.Context, interval, timeout time.Duration, before time.Time, recoverClaims func(context.Context, time.Time) error, sweep func(context.Context), logf func(string, ...any)) {
@@ -104,13 +145,7 @@ func (r *AdmissionRecovery) Loop(ctx context.Context, interval, timeout time.Dur
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if !r.Load() {
-				rctx, cancel := context.WithTimeout(ctx, timeout)
-				if err := recoverClaims(rctx, before); err != nil {
-					logf("admission queue: recover stale claims: %v", err)
-				}
-				cancel()
-			}
+			r.Retry(ctx, timeout, before, recoverClaims, logf)
 			sweep(ctx)
 		}
 	}

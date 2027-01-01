@@ -5,6 +5,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"log"
 	"os"
 	"path/filepath"
@@ -75,7 +76,7 @@ func TestCodexRunnerHandoverCarriesSendNowDoubt(t *testing.T) {
 	})
 	a.codexNotified(c, "turn/started", json.RawMessage(`{"threadId":"`+codexHandoverTestThread+`","turn":{"id":"turn-1"}}`))
 	c.RememberQueue(ctx, codexHandoverTestThread)
-	_, revision, _, _ := c.ProjectCodexQueue(codexHandoverTestThread, codexHandoverTestThread, codexQueueCacheTTL, func() {})
+	_, revision, _, _ := c.ProjectCodexQueue(codexHandoverTestThread, codexHandoverTestThread, codexdaemon.QueueCacheTTL, func() {})
 	ctx = context.WithValue(ctx, queueRevisionKey{}, revision)
 
 	// First Send now steers qa; the scripted first delete fails, so delivery is uncertain.

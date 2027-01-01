@@ -13,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
-	"github.com/nwverse/persona/server/internal/node/usagezst"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -184,7 +183,7 @@ func (o RewindRequest) Codex(ctx context.Context, id string, p *Process, rows *r
 	if newPath := reverted.Thread.Path; newPath != "" {
 		deadline := time.Now().Add(3 * time.Second)
 		for {
-			if _, whole := codexhistory.ReadSessionMeta(newPath, usagezst.OpenFile); whole {
+			if _, whole := codexhistory.ReadSessionMeta(newPath, transcript.OpenRollout); whole {
 				break
 			}
 			if time.Now().After(deadline) {

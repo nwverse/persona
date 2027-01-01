@@ -36,10 +36,10 @@ func TestJournalResultOrigin(t *testing.T) {
 				var flow JournalFlow
 				flow.DeliverResults(p)
 				flow.DeliverResults(p)
-				if got := len(p.deliveries()); got != tc.deliveries || flow.Retry {
-					t.Fatalf("got %d deliveries, retry=%v, want %d and no retry", got, flow.Retry, tc.deliveries)
+				if got := len(p.deliveries()); got != tc.deliveries || flow.retry {
+					t.Fatalf("got %d deliveries, retry=%v, want %d and no retry", got, flow.retry, tc.deliveries)
 				}
-				got, found, err := flow.Find(p, t.Context(), func(a JournalEntry) bool { return a.ID == entry.ID })
+				got, found, err := flow.find(p, t.Context(), func(a JournalEntry) bool { return a.ID == entry.ID })
 				if err != nil || found != (tc.status == "failed") || (found && !got.SameResult(entry)) {
 					t.Fatalf("journal after delivery: found=%v, entry=%+v, err=%v", found, got, err)
 				}
@@ -80,11 +80,11 @@ func TestJournalWithoutOriginRetriesOnlyUnfinishedWork(t *testing.T) {
 		check := func(history, revocations int32, pending bool) {
 			t.Helper()
 			synctest.Wait()
-			p.flow.Mu.Lock()
-			retry := p.flow.Retry
-			p.flow.Mu.Unlock()
+			p.flow.mu.Lock()
+			retry := p.flow.retry
+			p.flow.mu.Unlock()
 			finished, revoked := p.history.Load(), p.revocations.Load()
-			got, found, err := p.flow.Find(p, t.Context(), func(a JournalEntry) bool { return a.ID == entry.ID })
+			got, found, err := p.flow.find(p, t.Context(), func(a JournalEntry) bool { return a.ID == entry.ID })
 			if err != nil || found != pending || (found && got.Finalized != (history == 2)) ||
 				finished != history || revoked != revocations || retry != pending || len(p.deliveries()) != 0 {
 				t.Fatalf("found=%v finalized=%v history=%d revocations=%d retry=%v deliveries=%d err=%v",

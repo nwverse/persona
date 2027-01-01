@@ -1,5 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  AGENT_EMBED_MAX_HEIGHT_NARROW,
+  AGENT_EMBED_MAX_HEIGHT_WIDE,
+  AGENT_EMBED_MIN_HEIGHT,
+  clampAgentEmbedHeight,
+  releaseAgentEmbedPendingShrink,
+  stepAgentEmbedResize,
+  type AgentEmbedResizeState,
+} from "./agent-embed-doc";
+import {
   assignAwaitingSteps,
   interactionAwaitsCall,
   resolveAwaitingCall,
@@ -886,5 +895,205 @@ describe("real Web UX state machines (MBT)", () => {
     expect(coverage.sameAsLastFalse).toBeGreaterThan(0);
     expect(coverage.sameAsLastNull).toBeGreaterThan(0);
     expect(coverage.versions).toBeGreaterThan(0);
+  });
+
+  it("agent-embed resize transitions hold U4 visibility, deferred-shrink, and anchor-emission invariants over 100 seeds x 40 steps", () => {
+    type EmbedAction =
+      | { kind: "resize"; rawHeight: number; narrow: boolean; visible: boolean; scrollable: boolean; belowSpace: number }
+      | { kind: "scroll_release"; visible: boolean; scrollable: boolean; belowSpace: number }
+      | { kind: "reset" };
+
+    interface EmbedObserved {
+      kind: EmbedAction["kind"];
+      changed: boolean;
+      dispatchAnchor: boolean;
+      captureAnchor: boolean;
+      renderedHeight: number;
+      pendingShrink: number | null;
+      settled: boolean;
+    }
+
+    const HEIGHTS = [0, 30, 48, 160, 260, 320, 450, 600, 800, 1200] as const;
+    const BELOW_SPACES = [0, 0.4, 20, 80, 200, 500] as const;
+
+    const model: MbtModel<AgentEmbedResizeState, EmbedAction, EmbedObserved> = {
+      name: "agent-embed-resize",
+      initial: () => ({ settled: false, renderedHeight: 160, pendingShrink: null }),
+      actions: (_state, rng) => [
+        {
+          kind: "resize",
+          rawHeight: rng.pick(HEIGHTS),
+          narrow: rng.bool(0.35),
+          visible: rng.bool(0.75),
+          scrollable: rng.bool(0.8),
+          belowSpace: rng.pick(BELOW_SPACES),
+        },
+        {
+          kind: "scroll_release",
+          visible: rng.bool(0.75),
+          scrollable: rng.bool(0.8),
+          belowSpace: rng.pick(BELOW_SPACES),
+        },
+        { kind: "reset" },
+      ],
+      step: (state, action) => {
+        if (action.kind === "reset") {
+          const next: AgentEmbedResizeState = { settled: false, renderedHeight: 160, pendingShrink: null };
+          return {
+            state: next,
+            observed: { kind: "reset", changed: false, dispatchAnchor: false, captureAnchor: false, ...next },
+          };
+        }
+        if (action.kind === "resize") {
+          const res = stepAgentEmbedResize(state, {
+            rawHeight: action.rawHeight,
+            narrowViewport: action.narrow,
+            visible: action.visible,
+            scrollable: action.scrollable,
+            belowSpace: action.belowSpace,
+          });
+          return {
+            state: res.state,
+            observed: {
+              kind: "resize",
+              changed: res.changed,
+              dispatchAnchor: res.dispatchAnchor,
+              captureAnchor: res.captureAnchor,
+              ...res.state,
+            },
+          };
+        }
+        const res = releaseAgentEmbedPendingShrink(state, {
+          visible: action.visible,
+          scrollable: action.scrollable,
+          belowSpace: action.belowSpace,
+        });
+        return {
+          state: res.state,
+          observed: {
+            kind: "scroll_release",
+            changed: res.changed,
+            dispatchAnchor: res.dispatchAnchor,
+            captureAnchor: res.captureAnchor,
+            ...res.state,
+          },
+        };
+      },
+      invariants: ({ stateBefore, action, observed }) => {
+        const problems: string[] = [];
+        if (observed.renderedHeight < AGENT_EMBED_MIN_HEIGHT || observed.renderedHeight > AGENT_EMBED_MAX_HEIGHT_WIDE) {
+          problems.push(`renderedHeight out of bounds: ${observed.renderedHeight}`);
+        }
+        if (
+          action.kind === "resize" &&
+          action.narrow &&
+          observed.pendingShrink === null &&
+          observed.renderedHeight > AGENT_EMBED_MAX_HEIGHT_NARROW
+        ) {
+          problems.push(`narrow viewport exceeded cap without pendingShrink: ${observed.renderedHeight}`);
+        }
+        if (
+          action.kind === "resize" &&
+          action.narrow &&
+          observed.pendingShrink !== null &&
+          observed.pendingShrink > AGENT_EMBED_MAX_HEIGHT_NARROW
+        ) {
+          problems.push(`narrow viewport pendingShrink exceeded cap: ${observed.pendingShrink}`);
+        }
+        if (observed.pendingShrink !== null && observed.pendingShrink >= observed.renderedHeight) {
+          problems.push(`pendingShrink (${observed.pendingShrink}) must stay strictly below renderedHeight (${observed.renderedHeight})`);
+        }
+        if (!observed.changed && (observed.dispatchAnchor || observed.captureAnchor)) {
+          problems.push("no-op height transition must never dispatch persona:html-card-resize or capture anchor");
+        }
+        if (action.kind === "resize") {
+          if (!stateBefore.settled && (observed.dispatchAnchor || observed.captureAnchor)) {
+            problems.push("initial settle must not dispatch persona:html-card-resize");
+          }
+          if (!action.visible) {
+            if (observed.dispatchAnchor || observed.captureAnchor) {
+              problems.push("off-screen resize must not dispatch persona:html-card-resize or capture anchor");
+            }
+            if (observed.pendingShrink !== null) {
+              problems.push("off-screen resize must not retain deferred pendingShrink");
+            }
+            const targetH = clampAgentEmbedHeight(action.rawHeight, action.narrow);
+            if (observed.renderedHeight !== targetH) {
+              problems.push(`off-screen resize must apply target height immediately: got ${observed.renderedHeight}, want ${targetH}`);
+            }
+          }
+          if (stateBefore.settled && action.visible && action.scrollable) {
+            const shrinkApplied = stateBefore.renderedHeight - observed.renderedHeight;
+            if (shrinkApplied > Math.floor(Math.max(0, action.belowSpace))) {
+              problems.push(`visible bottom-edge shrink (${shrinkApplied}) exceeded available belowSpace (${action.belowSpace})`);
+            }
+          }
+        }
+        if (action.kind === "scroll_release") {
+          if (observed.renderedHeight > stateBefore.renderedHeight) {
+            problems.push("scroll_release must never grow renderedHeight");
+          }
+          const shrinkApplied = stateBefore.renderedHeight - observed.renderedHeight;
+          if (action.scrollable && shrinkApplied > Math.floor(Math.max(0, action.belowSpace))) {
+            problems.push(`scroll_release shrink (${shrinkApplied}) exceeded available belowSpace (${action.belowSpace})`);
+          }
+          if (!action.scrollable && stateBefore.pendingShrink !== null && observed.pendingShrink !== null) {
+            problems.push("non-scrollable release must clear pendingShrink immediately");
+          }
+          if (observed.dispatchAnchor) {
+            problems.push("scroll_release must never dispatch persona:html-card-resize (must not cancel navigation)");
+          }
+          if ((!action.visible || !action.scrollable) && observed.captureAnchor) {
+            problems.push("off-screen or non-scrollable scroll_release must not capture top anchor");
+          }
+        }
+        if (observed.changed && observed.renderedHeight === stateBefore.renderedHeight && stateBefore.settled) {
+          problems.push("post-settle changed flag must match an actual renderedHeight delta");
+        }
+        return problems;
+      },
+    };
+
+    const coverage = {
+      initialSettles: 0,
+      visibleGrows: 0,
+      deferredShrinkNoOp: 0,
+      deferredShrinkPartial: 0,
+      scrollReleasePartial: 0,
+      scrollReleaseComplete: 0,
+      offscreenResizes: 0,
+      nonScrollableShrinks: 0,
+      steps: 0,
+    };
+    for (let i = 0; i < 100; i++) {
+      const seed = 4000 + i;
+      const result = runMbt(model, seed, { steps: 40 });
+      expect(result.ok, `seed ${seed}: ${result.violation?.message ?? ""}`).toBe(true);
+      expect(result.steps).toHaveLength(40);
+      for (const step of result.steps) {
+        coverage.steps++;
+        const { action, stateBefore, stateAfter, observed } = step;
+        if (action.kind === "resize") {
+          if (!stateBefore.settled) coverage.initialSettles++;
+          else if (!action.visible) coverage.offscreenResizes++;
+          else if (stateAfter.renderedHeight > stateBefore.renderedHeight) coverage.visibleGrows++;
+          else if (stateAfter.pendingShrink !== null && !observed.changed) coverage.deferredShrinkNoOp++;
+          else if (stateAfter.pendingShrink !== null && observed.changed) coverage.deferredShrinkPartial++;
+          else if (!action.scrollable && stateAfter.renderedHeight < stateBefore.renderedHeight) coverage.nonScrollableShrinks++;
+        } else if (action.kind === "scroll_release" && observed.changed) {
+          if (stateAfter.pendingShrink === null) coverage.scrollReleaseComplete++;
+          else coverage.scrollReleasePartial++;
+        }
+      }
+    }
+    expect(coverage.steps).toBe(4000);
+    expect(coverage.initialSettles).toBeGreaterThan(0);
+    expect(coverage.visibleGrows).toBeGreaterThan(0);
+    expect(coverage.deferredShrinkNoOp).toBeGreaterThan(0);
+    expect(coverage.deferredShrinkPartial).toBeGreaterThan(0);
+    expect(coverage.scrollReleasePartial).toBeGreaterThan(0);
+    expect(coverage.scrollReleaseComplete).toBeGreaterThan(0);
+    expect(coverage.offscreenResizes).toBeGreaterThan(0);
+    expect(coverage.nonScrollableShrinks).toBeGreaterThan(0);
   });
 });

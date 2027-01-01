@@ -447,7 +447,7 @@ func TestCloseUnavailableInternalReviewerFailsClosed(t *testing.T) {
 			e := newRouteEnv(t, nil, true)
 			ix := askQuestion("ix_unavailable_reviewer", "standalone-q")
 			ix.ToolName = "AskUserQuestion"
-			e.s.record(ix)
+			e.s.Record(ix)
 			done := cardbooktest.AnswersTo(t, &e.s.fleet.cards, pendCard(e.s, cardbooktest.Card{Ix: ix}))
 			failSupervisionIf(t, !e.s.closeUnavailableInternalReviewer(ix, cardAgentQuestion, tc.to, tc.home), "unavailable reviewer was not recognized")
 			select {
@@ -844,9 +844,9 @@ func TestHandNonOwnerCardQueuedDefersHoldAndRecoversAfterPriorTurnEnds(t *testin
 		return map[string]any{"session_id": "conv1", "queued": true}, nil
 	})
 	head := queuedRelays(e.s, "conv1")[0]
-	updated, wait, err := e.s.tryQueuedRelayText(ctx, "server", "conv1", &head, head)
+	updated, wait, err := e.s.TryQueuedRelayText(ctx, "server", "conv1", &head, head)
 	if err != nil || wait <= 0 || !updated.DeliveryQueued {
-		t.Fatalf("tryQueuedRelayText(queued=true) = (queued=%v, wait=%v, err=%v), want DeliveryQueued=true wait>0 err=nil", updated.DeliveryQueued, wait, err)
+		t.Fatalf("TryQueuedRelayText(queued=true) = (queued=%v, wait=%v, err=%v), want DeliveryQueued=true wait>0 err=nil", updated.DeliveryQueued, wait, err)
 	}
 	e.s.supervise.mu.Lock()
 	activeHold := e.s.supervise.holds["conv1"]

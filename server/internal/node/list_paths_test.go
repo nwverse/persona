@@ -3,6 +3,7 @@ package node
 import (
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -22,7 +23,8 @@ import (
 )
 
 func TestCodexListPassSkipsPathLookupsWithEmptyBlocklist(t *testing.T) {
-	n := &Node{home: t.TempDir(), codices: newCodexRegistry()}
+	n := &Node{home: t.TempDir(), codexPool: codexdaemon.NewRegistry()}
+	n.bindCodex()
 	pass := newListRound()
 	calls := 0
 	pass.fs.evalPath = func(path string) (string, error) {
@@ -31,7 +33,7 @@ func TestCodexListPassSkipsPathLookupsWithEmptyBlocklist(t *testing.T) {
 	}
 	for range 3 {
 		for _, home := range []string{n.codexHome(), filepath.Join(n.home, "other")} {
-			if n.codexDirBlockedIn(home, pass.files()) {
+			if n.codexPool.DirBlocked(home, pass.files().realPath) {
 				t.Fatalf("empty blocklist denied %q", home)
 			}
 		}
@@ -42,10 +44,11 @@ func TestCodexListPassSkipsPathLookupsWithEmptyBlocklist(t *testing.T) {
 }
 
 func TestCodexListPassRefreshesDefaultHomeBetweenRounds(t *testing.T) {
-	n := &Node{home: t.TempDir(), codices: newCodexRegistry()}
+	n := &Node{home: t.TempDir(), codexPool: codexdaemon.NewRegistry()}
+	n.bindCodex()
 	before, after, legacy := t.TempDir(), t.TempDir(), t.TempDir()
-	n.codices.config.LegacyHome = canonicalCodexHome(legacy, n.home)
-	n.codices.blockedDirs = []string{before, after, legacy}
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: canonicalCodexHome(legacy, n.home)})
+	n.codexPool.SetBlockedDirs([]string{before, after, legacy})
 	defaultHome := n.codexHome()
 	pointLink := func(target string) {
 		t.Helper()
@@ -72,7 +75,7 @@ func TestCodexListPassRefreshesDefaultHomeBetweenRounds(t *testing.T) {
 		for range 3 {
 			for _, dir := range []string{before, after, legacy} {
 				want := dir != target && dir != legacy
-				if got := n.codexDirBlockedIn(dir, pass.files()); got != want || got != n.codexDirBlockedIn(dir, nil) {
+				if got := n.codexPool.DirBlocked(dir, pass.files().realPath); got != want || got != n.codexPool.DirBlocked(dir, nil) {
 					t.Fatalf("block decision for %q with default %q = %t, want %t", dir, target, got, want)
 				}
 			}

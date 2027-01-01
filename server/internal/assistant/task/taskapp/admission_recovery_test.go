@@ -64,13 +64,14 @@ func TestAdmissionRecoveryInterleavings(t *testing.T) {
 			}
 			seen := map[int]bool{}
 			failed := false
-			err := recovery.Recover(func(visit VisitAdmission) {
+			busy := rapid.Bool().Draw(rt, "busy")
+			err := recovery.Recover(func(string) bool { return busy }, func(visit VisitAdmission) {
 				for i, g := range generation {
 					if settled[i] {
 						continue
 					}
 					visit("plan", i, "todo", string(rune('a'+g)), func() error {
-						if want, ok := outstanding[i]; !ok || want != g || seen[i] {
+						if want, ok := outstanding[i]; busy || !ok || want != g || seen[i] {
 							rt.Fatalf("unexpected settlement %d/%d", i, g)
 						}
 						seen[i] = true
@@ -88,7 +89,7 @@ func TestAdmissionRecoveryInterleavings(t *testing.T) {
 				}
 			})
 			for i := range outstanding {
-				if !seen[i] {
+				if !busy && !seen[i] {
 					rt.Fatal("lost outstanding claim")
 				}
 			}

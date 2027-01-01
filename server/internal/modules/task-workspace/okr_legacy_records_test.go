@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,17 +15,17 @@ import (
 	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr/okrwire"
 )
 
-// commitCountRecords wraps the in-memory records store and counts Commit batches so tests can prove the retained
-// read path never writes back into the frozen collections.
 type commitCountRecords struct {
 	*memoryRecords
-	commits int
+	commits atomic.Int64
 }
 
 func (c *commitCountRecords) Commit(ctx context.Context, req modapi.RecordCommitRequest) (modapi.RecordCommitResult, error) {
-	c.commits++
+	c.commits.Add(1)
 	return c.memoryRecords.Commit(ctx, req)
 }
+
+func (c *commitCountRecords) commitCount() int64 { return c.commits.Load() }
 
 type fakeLeadAuthority struct {
 	tenure string
@@ -42,133 +43,36 @@ func (l *fakeLeadAuthority) AuthorizeDirectionLead(_ context.Context, _ modapi.T
 	return modapi.WorkspaceTenureID(l.tenure), nil
 }
 
-// seedLegacyBoard writes frozen records directly (as the retired writers once did) and returns the store and the
-// seeded direction/tenure/cycle. It is test setup only: production code under test stays read-only.
-func seedLegacyBoard(t *testing.T) (*commitCountRecords, *okrStore, string, string, string) {
+type fakeDirectionReader struct {
+	dirs map[string]modapi.WorkspaceDirection
+	err  error
+}
+
+var errTestNoDirection = errors.New("no such direction: GET /api/v1/assistant/leaders lists them")
+
+func (f *fakeDirectionReader) Direction(_ context.Context, id modapi.WorkspaceDirectionID) (modapi.WorkspaceDirection, error) {
+	if f.err != nil {
+		return modapi.WorkspaceDirection{}, f.err
+	}
+	if d, ok := f.dirs[string(id)]; ok {
+		return d, nil
+	}
+	return modapi.WorkspaceDirection{}, errTestNoDirection
+}
+
+func newTestStore(t *testing.T) (*commitCountRecords, *okrStore, *fakeDirectionReader, *fakeLeadAuthority) {
 	t.Helper()
 	records := &commitCountRecords{memoryRecords: newMemoryRecords()}
 	store := newOKRStore(records)
 	fixedNow := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 	store.now = func() time.Time { return fixedNow }
-
-	const direction, tenure, cycleID = "dir-legacy", "tenure-legacy", "cycle-legacy"
-	start := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
-	cycle := okrwire.CycleSnapshot{
-		Cycle: okrwire.Cycle{
-			ID:          okrwire.CycleID(cycleID),
-			Title:       "Legacy wave",
-			Objective:   "Reduce latency",
-			Phase:       "tracking",
-			Status:      "active",
-			PeriodStart: start,
-			PeriodEnd:   start.Add(7 * 24 * time.Hour),
-		},
-		Metrics: []okrwire.MetricSpec{{
-			ID:                "latency",
-			DirectionID:       okrwire.DirectionID(direction),
-			Title:             "P95 latency",
-			Unit:              "ms",
-			Direction:         "lower_is_better",
-			Baseline:          okrFloatPtr(100),
-			Target:            okrFloatPtr(80),
-			DefinitionVersion: "v1",
-		}},
-		Series: []okrwire.MetricSeries{{
-			ID:              "primary",
-			MetricID:        "latency",
-			EnvFingerprint:  "linux-amd64",
-			Role:            okrwire.SeriesPrimary,
-			ExpectedCadence: 24 * time.Hour,
-		}},
-		Revision:  3,
-		UpdatedAt: fixedNow,
-	}
-	pointer := okrActivePointer{
-		DirectionID: okrwire.DirectionID(direction),
-		TenureID:    okrwire.TenureID(tenure),
-		CycleID:     okrwire.CycleID(cycleID),
-		UpdatedAt:   fixedNow,
-	}
-	controls := okrwire.ControlsState{
-		DirectionID: okrwire.DirectionID(direction),
-		TenureID:    okrwire.TenureID(tenure),
-		Controls:    okrwire.Controls{CollectionAuthorized: true},
-		Revision:    1,
-	}
-	order := uint64(1)
-	observation := okrwire.Observation{
-		ID:             "obs-1",
-		SeriesID:       "primary",
-		Value:          90,
-		MeasuredAt:     fixedNow,
-		EnvFingerprint: "linux-amd64",
-		MainlineOrder:  &order,
-		IdempotencyKey: "obs-1",
-		Quality:        okrwire.QualityVerified,
-	}
-	rollup := okrwire.SeriesState{
-		Series:    okrwire.MetricSeries{ID: "primary", MetricID: "latency"},
-		UpdatedAt: fixedNow,
-	}
-
-	// Inject fields removed by later contracts into the stored cycle and rollup JSON. Go's decoder ignores unknown
-	// fields, so the board must still render the legacy records.
-	cycleData := mustMarshal(t, withLegacyCycleFields(t, cycle))
-	rollupData := mustMarshal(t, withLegacyRollupFields(t, rollup))
-
-	ops := []modapi.RecordOperation{
-		seedOpWithData(okrStateCollection, okrActiveKey(direction, tenure), okrActivePrefix(direction), mustMarshal(t, pointer)),
-		seedOpWithData(okrStateCollection, okrCycleKey(direction, tenure, cycleID), okrDirectionCyclePrefix(direction), cycleData),
-		seedOpWithData(okrStateCollection, okrControlsKey(direction, tenure), okrControlsPrefix(direction), mustMarshal(t, controls)),
-		seedOpWithData(okrObservationCollection, "obs-1", okrObservationPrefix(direction, tenure, cycleID), mustMarshal(t, observation)),
-		seedOpWithData(okrRollupCollection, "rollup-primary", okrRollupPrefix(direction, tenure, cycleID), rollupData),
-	}
-
-	// Historical evidence is seeded into the frozen evidence collection but no retained route reads it.
-	evidence := map[string]any{
-		"id":          "old-change",
-		"kind":        "change",
-		"occurred_at": fixedNow.Format("2006-01-02T15:04:05.000000000Z"),
-		"change":      map[string]any{"id": "old-change", "state": "verified_self", "order": 1},
-	}
-	evidenceData, err := json.Marshal(evidence)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ops = append(ops, modapi.RecordOperation{
-		Op:         modapi.RecordOpPut,
-		Collection: modapi.RecordCollection(okrEvidenceCollection),
-		Key:        okrKey("evidence-old-change"),
-		Expected:   0,
-		Data:       evidenceData,
-	})
-
-	if _, err := records.Commit(context.Background(), modapi.RecordCommitRequest{Ops: ops}); err != nil {
-		t.Fatalf("seed records: %v", err)
-	}
-	// Reset the counter so the assertions measure only the retained read path.
-	records.commits = 0
-	return records, store, direction, tenure, cycleID
-}
-
-func withLegacyCycleFields(t *testing.T, cycle okrwire.CycleSnapshot) map[string]any {
-	t.Helper()
-	m := mustDecodeMap(t, mustMarshal(t, cycle))
-	metrics := m["metrics"].([]any)
-	metricMap := metrics[0].(map[string]any)
-	metricMap["budget_limit"] = 120
-	metricMap["noise_policy"] = map[string]any{"absolute_threshold": 1}
-	m["legacy_unknown"] = "ignored"
-	return m
-}
-
-func withLegacyRollupFields(t *testing.T, rollup okrwire.SeriesState) map[string]any {
-	t.Helper()
-	m := mustDecodeMap(t, mustMarshal(t, rollup))
-	m["verified_self"] = -10
-	m["budget_status"] = "exceeded"
-	m["attribution_status"] = "mixed"
-	return m
+	reader := &fakeDirectionReader{dirs: map[string]modapi.WorkspaceDirection{
+		"dir-legacy": {ID: "dir-legacy", TenureID: "tenure-legacy"},
+	}}
+	store.directions = reader
+	lead := &fakeLeadAuthority{tenure: "tenure-legacy"}
+	store.lead = lead
+	return records, store, reader, lead
 }
 
 func seedOpWithData(collection, key string, sortPrefix, data []byte) modapi.RecordOperation {
@@ -182,17 +86,6 @@ func seedOpWithData(collection, key string, sortPrefix, data []byte) modapi.Reco
 	}
 }
 
-func okrFloatPtr(v float64) *float64 { return &v }
-
-func mustDecodeMap(t *testing.T, raw []byte) map[string]any {
-	t.Helper()
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
-		t.Fatal(err)
-	}
-	return m
-}
-
 func mustMarshal(t *testing.T, value any) []byte {
 	t.Helper()
 	data, err := json.Marshal(value)
@@ -202,117 +95,373 @@ func mustMarshal(t *testing.T, value any) []byte {
 	return data
 }
 
-// TestBoardReadsFrozenLegacyRecords proves the GET board assembly decodes old cycles, observations and rollups, and
-// that reading never commits a write back into the four frozen collections.
-func TestBoardReadsFrozenLegacyRecords(t *testing.T) {
-	records, store, direction, tenure, _ := seedLegacyBoard(t)
+func okrFloatPtr(v float64) *float64 { return &v }
 
-	board, err := store.board(t.Context(), okrwire.DirectionQuery{
-		DirectionID: okrwire.DirectionID(direction),
-		TenureID:    okrwire.TenureID(tenure),
-	})
-	if err != nil {
-		t.Fatalf("board with legacy records: %v", err)
-	}
-	if board.Cycle == nil || board.Cycle.Cycle.ID != "cycle-legacy" {
-		t.Fatalf("board cycle missing: %+v", board.Cycle)
-	}
-	if len(board.Metrics) != 1 || len(board.Metrics[0].Series) != 1 {
-		t.Fatalf("board metrics = %+v", board.Metrics)
-	}
-	series := board.Metrics[0].Series[0]
-	if series.Current == nil || *series.Current != 90 {
-		t.Fatalf("current = %v, want 90", series.Current)
-	}
-	if series.LastMeasuredAt.IsZero() {
-		t.Fatal("last measured at missing")
-	}
-	if !board.Controls.CollectionAuthorized {
-		t.Fatalf("stored controls not read: %+v", board.Controls)
-	}
-	if records.commits != 0 {
-		t.Fatalf("board read committed %d batches; reads must not write", records.commits)
-	}
-
-	// The frozen evidence record stays byte-identical after the board read.
-	evidence, err := store.get(t.Context(), okrEvidenceCollection, "evidence-old-change")
-	if err != nil || evidence == nil {
-		t.Fatalf("evidence record lost: %v %+v", err, evidence)
-	}
-	if !strings.Contains(string(evidence.Data), `"old-change"`) {
-		t.Fatalf("evidence mutated: %s", evidence.Data)
-	}
-}
-
-// TestOKRGetToolRequiresLeadAuthority proves the read-only MCP tool enforces the same live-lead seat as the retired
-// write tools and serves the board only after authorization.
-func TestOKRGetToolRequiresLeadAuthority(t *testing.T) {
-	_, store, direction, _, _ := seedLegacyBoard(t)
-	tool := mustFindOKRTool(t, store)
-
-	call := func() modapi.ToolCall {
-		return modapi.ToolCall{Args: modapi.ToolArgs(`{"direction_id":"` + direction + `"}`)}
-	}
-
-	// No authority port: fail closed with a forbidden error.
-	if _, err := tool.Run(t.Context(), call()); !errors.Is(err, errOKRForbidden) {
-		t.Fatalf("missing lead authority error = %v, want forbidden", err)
-	}
-
-	// Authority rejects the caller.
-	denied := &fakeLeadAuthority{err: errors.New("not the lead seat")}
-	store.lead = denied
-	if _, err := tool.Run(t.Context(), call()); !errors.Is(err, errOKRForbidden) {
-		t.Fatalf("denied lead error = %v, want forbidden", err)
-	}
-	if denied.calls != 1 || string(denied.dir) != direction {
-		t.Fatalf("authority not consulted for %q: calls=%d dir=%q", direction, denied.calls, denied.dir)
-	}
-
-	// Authorized lead gets the read board.
-	allowed := &fakeLeadAuthority{tenure: "tenure-legacy"}
-	store.lead = allowed
-	result, err := tool.Run(t.Context(), call())
-	if err != nil {
-		t.Fatalf("authorized get: %v", err)
-	}
-	if !strings.Contains(result.Text, `"cycle-legacy"`) {
-		t.Fatalf("tool result missing board cycle: %s", result.Text)
-	}
-	if allowed.calls != 1 {
-		t.Fatalf("authority calls = %d, want 1", allowed.calls)
-	}
-}
-
-func mustFindOKRTool(t *testing.T, store *okrStore) modapi.MCPTool {
+// seedEligibleLegacy writes an active, visible, accepted legacy cycle with one KR, a primary series and a second
+// control series, plus verified/suspect/invalid observations and one order-only reading.
+func seedEligibleLegacy(t *testing.T, records *commitCountRecords, direction, tenure, cycleID string) {
 	t.Helper()
-	for _, tool := range okrTools(store, testPrompts{}) {
-		if tool.Name == "workspace_okr_get" {
-			return tool
+	fixedNow := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	start := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	verifiedAt := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
+	cycle := okrwire.CycleSnapshot{
+		Cycle: okrwire.Cycle{
+			ID:          okrwire.CycleID(cycleID),
+			Title:       "Legacy wave",
+			Objective:   "Reduce latency",
+			Phase:       okrwire.CyclePhaseTracking,
+			Status:      okrwire.CycleStatusActive,
+			PeriodStart: start,
+			PeriodEnd:   start.Add(7 * 24 * time.Hour),
+		},
+		KeyResults: []okrwire.CycleKeyResult{{
+			ID:             "kr-old",
+			Title:          "Cut p95",
+			Status:         okrwire.KeyResultMet,
+			Acceptance:     "p95 below 100ms",
+			Reason:         "We shipped the cache",
+			Gap:            "none",
+			Next:           "keep watching",
+			Evidence:       []okrwire.KeyResultEvidenceLink{{Title: "PR", URL: "https://example.test/pr/1"}},
+			VerifiedCommit: "abc123",
+			VerifiedAt:     verifiedAt,
+			MetricIDs:      []okrwire.MetricID{"latency"},
+		}},
+		Metrics: []okrwire.MetricSpec{{
+			ID: "latency", DirectionID: okrwire.DirectionID(direction), Title: "P95 latency", Unit: "ms",
+			Direction: okrwire.LowerIsBetter, Baseline: okrFloatPtr(100), Target: okrFloatPtr(80), DefinitionVersion: "v1",
+		}},
+		Series: []okrwire.MetricSeries{
+			{ID: "primary", MetricID: "latency", EnvFingerprint: "linux-amd64", Role: okrwire.SeriesPrimary},
+			{ID: "control", MetricID: "latency", EnvFingerprint: "linux-arm64", Role: okrwire.SeriesControl},
+		},
+		Revision:  3,
+		UpdatedAt: fixedNow,
+	}
+	pointer := okrActivePointer{
+		DirectionID: okrwire.DirectionID(direction), TenureID: okrwire.TenureID(tenure),
+		CycleID: okrwire.CycleID(cycleID), UpdatedAt: fixedNow,
+	}
+	controls := okrwire.ControlsState{
+		DirectionID: okrwire.DirectionID(direction), TenureID: okrwire.TenureID(tenure),
+		Controls: okrwire.Controls{UIVisible: true, TargetAccepted: true, CollectionAuthorized: false},
+		Revision: 1,
+	}
+	observations := []okrwire.Observation{
+		{ID: "obs-1", SeriesID: "primary", Value: 90, MeasuredAt: fixedNow, Quality: okrwire.QualityVerified},
+		{ID: "obs-2", SeriesID: "control", Value: 110, MeasuredAt: fixedNow.Add(time.Hour), Quality: okrwire.QualitySuspect},
+		{ID: "obs-3", SeriesID: "primary", Value: 120, MeasuredAt: fixedNow.Add(2 * time.Hour), Quality: okrwire.QualityInvalid},
+	}
+	orderOnly := uint64(7)
+	observations = append(observations, okrwire.Observation{
+		ID: "obs-4", SeriesID: "primary", Value: 95, MainlineOrder: &orderOnly,
+	})
+
+	ops := []modapi.RecordOperation{
+		seedOpWithData(okrStateCollection, okrActiveKey(direction, tenure), okrActivePrefix(direction), mustMarshal(t, pointer)),
+		seedOpWithData(okrStateCollection, okrCycleKey(direction, tenure, cycleID), okrDirectionCyclePrefix(direction), mustMarshal(t, cycle)),
+		seedOpWithData(okrStateCollection, okrControlsKey(direction, tenure), okrControlsPrefix(direction), mustMarshal(t, controls)),
+	}
+	for _, obs := range observations {
+		ops = append(ops, seedOpWithData(okrObservationCollection, string(obs.ID),
+			okrObservationPrefix(direction, tenure, cycleID), mustMarshal(t, obs)))
+	}
+	// Importable KR status evidence.
+	evidence := legacyEvidence{
+		ID: "kr-status-abcdef0123456789-r3", Reference: "kr-old", OccurredAt: fixedNow.Add(-time.Hour),
+		Kind: "milestone", Title: "status changed",
+	}
+	ops = append(ops, seedOpWithData(okrEvidenceCollection, "e-key",
+		okrEvidencePrefix(direction, tenure, cycleID), mustMarshal(t, evidence)))
+	if _, err := records.Commit(context.Background(), modapi.RecordCommitRequest{Ops: ops}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	records.commits.Store(0)
+}
+
+func TestLegacyImportMapsEligibleCycleOnce(t *testing.T) {
+	records, store, _, _ := newTestStore(t)
+	seedEligibleLegacy(t, records, "dir-legacy", "tenure-legacy", "cycle-legacy")
+
+	receipt, err := store.ensureLegacyImport(t.Context(), "dir-legacy")
+	if err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	if !receipt.ImportedOKR || !receipt.ImportedMetrics || receipt.SourceTenureID != "tenure-legacy" ||
+		receipt.SourceCycleID != "cycle-legacy" || receipt.SourceDigest == "" {
+		t.Fatalf("receipt incomplete: %+v", receipt)
+	}
+	if records.commitCount() != 1 {
+		t.Fatalf("import commits = %d, want 1", records.commitCount())
+	}
+
+	okr, _, err := store.loadOKR(t.Context(), "dir-legacy")
+	if err != nil || okr == nil {
+		t.Fatalf("okr missing: %v %+v", err, okr)
+	}
+	if !okr.Enabled || okr.Objective != "Reduce latency" || len(okr.KeyResults) != 1 {
+		t.Fatalf("okr mapping: %+v", okr)
+	}
+	kr := okr.KeyResults[0]
+	if kr.ID != "kr-old" || kr.Status != "met" || len(kr.Criteria) != 1 || kr.Criteria[0] != "p95 below 100ms" {
+		t.Fatalf("KR mapping: %+v", kr)
+	}
+	if len(kr.LinkedTaskIDs) != 0 {
+		t.Fatalf("linked_task_ids must be empty, got %+v", kr.LinkedTaskIDs)
+	}
+
+	notes, err := store.latestNotes(t.Context(), "dir-legacy", "kr-old", 10)
+	if err != nil || len(notes) != 1 {
+		t.Fatalf("notes = %v err=%v", notes, err)
+	}
+	if !strings.Contains(notes[0].Text, "We shipped the cache") || !strings.Contains(notes[0].Text, "https://example.test/pr/1") {
+		t.Fatalf("merged note text: %q", notes[0].Text)
+	}
+	if !strings.HasPrefix(notes[0].ID, "legacy-") {
+		t.Fatalf("legacy note id = %q", notes[0].ID)
+	}
+
+	metrics, _, err := store.loadMetrics(t.Context(), "dir-legacy")
+	if err != nil || metrics == nil {
+		t.Fatalf("metrics missing: %v", err)
+	}
+	if !metrics.Enabled || len(metrics.Metrics) != 2 {
+		t.Fatalf("metrics = %+v", metrics.Metrics)
+	}
+	byID := map[string]metric{}
+	for _, m := range metrics.Metrics {
+		byID[m.ID] = m
+	}
+	if _, ok := byID["latency"]; !ok {
+		t.Fatalf("primary series must keep metric id: %+v", metrics.Metrics)
+	}
+	var secondary *metric
+	for i := range metrics.Metrics {
+		if metrics.Metrics[i].ID != "latency" {
+			secondary = &metrics.Metrics[i]
 		}
 	}
-	t.Fatal("workspace_okr_get tool not registered")
-	return modapi.MCPTool{}
+	if secondary == nil || !strings.Contains(secondary.Title, "P95 latency") || !strings.Contains(secondary.Title, "linux-arm64") {
+		t.Fatalf("secondary metric title must be distinguishable: %+v", metrics.Metrics)
+	}
+
+	points, _, _, err := store.scanPointsPage(t.Context(), "dir-legacy", "latency", 100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := map[float64]bool{}
+	var orderPoint *metricPoint
+	for i := range points {
+		values[points[i].Value] = true
+		if points[i].At == nil && points[i].Order != nil {
+			orderPoint = &points[i]
+		}
+	}
+	if !values[90] || !values[95] || values[120] {
+		t.Fatalf("points must keep valid readings and drop invalid: %v", values)
+	}
+	if orderPoint == nil || *orderPoint.Order != 7 {
+		t.Fatalf("order-only point missing: %+v", orderPoint)
+	}
+	for _, p := range points {
+		if p.MetricID != "latency" {
+			if !strings.Contains(p.Note, "suspect") {
+				t.Fatalf("suspect quality must be annotated: %+v", p)
+			}
+		}
+	}
+
+	// Second access is idempotent: no second import commit and no legacy_changed for unchanged old collections.
+	again, err := store.ensureLegacyImport(t.Context(), "dir-legacy")
+	if err != nil || again.SourceDigest != receipt.SourceDigest {
+		t.Fatalf("second ensure: %+v %v", again, err)
+	}
+	if records.commitCount() != 1 {
+		t.Fatalf("second access committed %d batches", records.commitCount())
+	}
+	changed, err := store.legacyChanged(t.Context(), "dir-legacy")
+	if err != nil || changed {
+		t.Fatalf("legacyChanged = %v err=%v", changed, err)
+	}
 }
 
-// TestOKRGetRouteServesBoard asserts the sole remaining HTTP route reads the board over HTTP.
-func TestOKRGetRouteServesBoard(t *testing.T) {
-	_, store, direction, _, _ := seedLegacyBoard(t)
+func TestLegacyImportSkipDoesNotFallBackToOtherTenure(t *testing.T) {
+	records, store, _, _ := newTestStore(t)
+	// Newer winner tenure is hidden; an older fully eligible tenure exists and must not be used as fallback.
+	seedEligibleLegacy(t, records, "dir-legacy", "tenure-new", "cycle-new")
+	// Rewrite the winner controls as hidden by replacing the seeded key (same logical key).
+	hidden := okrwire.ControlsState{
+		DirectionID: "dir-legacy", TenureID: "tenure-new",
+		Controls: okrwire.Controls{UIVisible: false, TargetAccepted: true},
+	}
+	existing, err := store.get(t.Context(), okrStateCollection, okrControlsKey("dir-legacy", "tenure-new"))
+	if err != nil || existing == nil {
+		t.Fatalf("seeded controls missing: %v", err)
+	}
+	if _, err := records.Commit(context.Background(), modapi.RecordCommitRequest{Ops: []modapi.RecordOperation{
+		{Op: modapi.RecordOpPut, Collection: okrStateCollection, Key: okrKey(okrControlsKey("dir-legacy", "tenure-new")),
+			Expected: expectedRevision(existing), SortKey: []byte(okrControlsKey("dir-legacy", "tenure-new")), Data: mustMarshal(t, hidden)},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := store.ensureLegacyImport(t.Context(), "dir-legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receipt.SkippedReason != legacySkipNotVisible {
+		t.Fatalf("skip reason = %q", receipt.SkippedReason)
+	}
+	if okr, _, _ := store.loadOKR(t.Context(), "dir-legacy"); okr != nil {
+		t.Fatalf("hidden winner must not import OKR, got %+v", okr)
+	}
+}
+
+func TestLegacyProjectionEnabledAndDisabled(t *testing.T) {
+	records, store, _, _ := newTestStore(t)
+	seedEligibleLegacy(t, records, "dir-legacy", "tenure-legacy", "cycle-legacy")
+
+	board, err := store.legacyProjection(t.Context(), "dir-legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !board.Controls.UIVisible || !board.Controls.TargetAccepted || board.Cycle == nil {
+		t.Fatalf("enabled projection: %+v", board)
+	}
+	if board.Cycle.Cycle.ID != "direction-okr" || board.Cycle.Cycle.Phase != okrwire.CyclePhaseTracking ||
+		board.Cycle.Cycle.Status != okrwire.CycleStatusActive {
+		t.Fatalf("cycle identity wrong: %+v", board.Cycle.Cycle)
+	}
+	if len(board.Cycle.KeyResults) != 1 || board.Cycle.KeyResults[0].Acceptance != "p95 below 100ms" {
+		t.Fatalf("projected KRs: %+v", board.Cycle.KeyResults)
+	}
+
+	// Disable through the new store; projection must hide the cycle while retaining data.
+	if _, err := store.saveOKR(t.Context(), okrSaveInput{
+		DirectionID: "dir-legacy", Enabled: boolPtr(false),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	board, err = store.legacyProjection(t.Context(), "dir-legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if board.Controls.UIVisible || board.Controls.TargetAccepted || board.Cycle != nil {
+		t.Fatalf("disabled projection: %+v", board)
+	}
+	if _, _, err := store.loadOKR(t.Context(), "dir-legacy"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOldRouteIgnoresLegacyQueryParameters(t *testing.T) {
+	records, store, _, _ := newTestStore(t)
+	seedEligibleLegacy(t, records, "dir-legacy", "tenure-legacy", "cycle-legacy")
 	routes := okrRoutes(store)
-	if len(routes) != 1 || routes[0].method != http.MethodGet ||
-		routes[0].path != "/okr/directions/{id}" {
-		t.Fatalf("routes = %+v, want only GET /okr/directions/{id}", routes)
+	var oldRoute *workspaceRoute
+	for i := range routes {
+		if routes[i].path == "/okr/directions/{id}" {
+			oldRoute = &routes[i]
+		}
+	}
+	if oldRoute == nil {
+		t.Fatal("old route missing")
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/v1/modules/task-workspace/okr/directions/{id}", routes[0].handle)
+	mux.HandleFunc("GET /api/v1/modules/task-workspace/okr/directions/{id}", oldRoute.handle)
 	req := httptest.NewRequest(http.MethodGet,
-		"/api/v1/modules/task-workspace/okr/directions/"+direction+"?tenure_id=tenure-legacy", nil)
+		"/api/v1/modules/task-workspace/okr/directions/dir-legacy?tenure_id=x&presentation=1&view=list&page=2&observation_id=o1", nil)
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), `"cycle-legacy"`) {
-		t.Fatalf("body missing cycle: %s", rec.Body.String())
+	body := rec.Body.String()
+	if strings.Contains(body, "presentation") || strings.Contains(body, "collection_binding") {
+		t.Fatalf("deprecated fields leaked: %s", body)
+	}
+	if !strings.Contains(body, `"direction-okr"`) {
+		t.Fatalf("cycle id missing: %s", body)
 	}
 }
+
+func TestNewOKRRouteServesPaginatedResponse(t *testing.T) {
+	_, store, _, _ := newTestStore(t)
+	store.ensureLegacyImport(t.Context(), "dir-legacy")
+	if _, err := store.saveOKR(t.Context(), okrSaveInput{
+		DirectionID: "dir-legacy", Enabled: boolPtr(true), Objective: strPtr("O"),
+		KeyResults: &[]keyResultPatch{{ID: "kr1", Title: strPtr("KR")}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		if _, err := store.appendNote(t.Context(), okrNoteInput{
+			DirectionID: "dir-legacy", KRID: "kr1", ID: "n" + string(rune('a'+i)), Text: "note",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	routes := okrRoutes(store)
+	var newRoute *workspaceRoute
+	for i := range routes {
+		if routes[i].path == "/directions/{id}/okr" {
+			newRoute = &routes[i]
+		}
+	}
+	if newRoute == nil {
+		t.Fatal("new route missing")
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/modules/task-workspace/directions/{id}/okr", newRoute.handle)
+	req := httptest.NewRequest(http.MethodGet,
+		"/api/v1/modules/task-workspace/directions/dir-legacy/okr?kr_id=kr1&limit=2", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var page okrPage[progressNote]
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 2 || page.NextCursor == "" {
+		t.Fatalf("page = %+v", page)
+	}
+}
+
+func TestOKRGetToolRequiresLeadAuthority(t *testing.T) {
+	records, store, _, lead := newTestStore(t)
+	seedEligibleLegacy(t, records, "dir-legacy", "tenure-legacy", "cycle-legacy")
+	tool := mustFindTool(t, store, "workspace_okr_get")
+
+	lead.err = modapi.ErrWorkspaceLeadUnauthorized
+	if _, err := tool.Run(t.Context(), modapi.ToolCall{Args: modapi.ToolArgs(`{"direction_id":"dir-legacy"}`)}); err == nil ||
+		!strings.Contains(err.Error(), okrCodeUnauthorized) {
+		t.Fatalf("denied error = %v", err)
+	}
+	lead.err = nil
+	result, err := tool.Run(t.Context(), modapi.ToolCall{Args: modapi.ToolArgs(`{"direction_id":"dir-legacy"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(result.Text, `"Reduce latency"`) {
+		t.Fatalf("tool result missing objective: %s", result.Text)
+	}
+	if lead.calls < 2 {
+		t.Fatalf("authority calls = %d", lead.calls)
+	}
+}
+
+func mustFindTool(t *testing.T, store *okrStore, name string) modapi.MCPTool {
+	t.Helper()
+	for _, tool := range okrTools(store, testPrompts{}) {
+		if tool.Name == name {
+			return tool
+		}
+	}
+	t.Fatalf("tool %s not registered", name)
+	return modapi.MCPTool{}
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func strPtr(v string) *string { return &v }

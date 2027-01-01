@@ -123,11 +123,9 @@ func (s *Call) SetMode(mode skydive.Mode, leaseEpoch, approvalRevision int64) (s
 		return skydive.Report{State: st}, &skydive.Error{Code: skydive.CodePaused, Message: "co-pilot is paused after human preemption"}
 	}
 	if mode == skydive.ModeAutopilot && leaseEpoch > 0 && approvalRevision > 0 {
-		if st.LeaseEpoch != leaseEpoch || st.ApprovalRevision != approvalRevision || st.Revoked {
-			if err := s.ctrl.GrantLease(leaseEpoch, approvalRevision); err != nil {
-				s.ClearVideo()
-				return skydive.Report{State: s.ctrl.Snapshot()}, err
-			}
+		if err := s.ctrl.BindLease(leaseEpoch, approvalRevision); err != nil {
+			s.ClearVideo()
+			return skydive.Report{State: s.ctrl.Snapshot()}, err
 		}
 	}
 	report, err := s.ctrl.SetMode(mode)
@@ -210,7 +208,10 @@ func callLatched(st skydive.State) bool {
 }
 
 // Reconcile applies an authoritative hub state snapshot to the local controller. A stop or human preemption fires
-// the interruption hook and clears queued video frames; a mode change or owner reset updates the local state.
+// the interruption hook and clears queued video frames. A latched call stays fail-closed until an owner reset proves
+// a strictly newer generation with a non-decreasing human epoch; stale running snapshots never clear or regress the
+// local state. An unchanged autopilot applies a newer lease epoch or approval revision without regressing on stale
+// values.
 func (s *Call) Reconcile(st skydive.State) skydive.Report {
 	if !st.Mode.Valid() {
 		cur := s.ctrl.Snapshot()
@@ -232,15 +233,35 @@ func (s *Call) Reconcile(st skydive.State) skydive.Report {
 		return s.EmergencyStop(reason)
 	}
 	if st.HumanPreempted || st.Phase == skydive.PhasePaused {
+		if st.HumanEpoch < cur.HumanEpoch {
+			if callLatched(cur) {
+				s.ClearVideo()
+			}
+			return skydive.Report{State: cur}
+		}
 		if cur.HumanPreempted && cur.Phase == skydive.PhasePaused && cur.Mode == skydive.ModeCopilot {
 			s.ClearVideo()
 			return skydive.Report{State: cur}
 		}
 		return s.HumanPreempted(st.HumanEpoch)
 	}
-	if callLatched(cur) {
-		s.ctrl.Reset()
+	if st.Generation < cur.Generation || st.HumanEpoch < cur.HumanEpoch {
+		if callLatched(cur) {
+			s.ClearVideo()
+		}
+		return skydive.Report{State: cur}
+	}
+	if st.Generation > cur.Generation {
+		s.ClearVideo()
+		var leaseEpoch, approvalRevision int64
+		if st.Mode == skydive.ModeAutopilot && st.LeaseEpoch > 0 && st.ApprovalRevision > 0 {
+			leaseEpoch, approvalRevision = st.LeaseEpoch, st.ApprovalRevision
+		}
+		s.ctrl.ResetAt(st.Generation, st.HumanEpoch, leaseEpoch, approvalRevision)
 		cur = s.ctrl.Snapshot()
+	} else if callLatched(cur) {
+		s.ClearVideo()
+		return skydive.Report{State: cur}
 	}
 	if st.Mode != cur.Mode {
 		if st.Mode == skydive.ModeAutopilot && st.LeaseEpoch > 0 && st.ApprovalRevision > 0 {
@@ -248,6 +269,11 @@ func (s *Call) Reconcile(st skydive.State) skydive.Report {
 				return report
 			}
 		} else if report, err := s.SetMode(st.Mode, 0, 0); err == nil {
+			return report
+		}
+	} else if st.Mode == skydive.ModeAutopilot && st.LeaseEpoch > 0 && st.ApprovalRevision > 0 &&
+		(st.LeaseEpoch > cur.LeaseEpoch || st.LeaseEpoch == cur.LeaseEpoch && st.ApprovalRevision > cur.ApprovalRevision) {
+		if report, err := s.SetMode(st.Mode, st.LeaseEpoch, st.ApprovalRevision); err == nil {
 			return report
 		}
 	}

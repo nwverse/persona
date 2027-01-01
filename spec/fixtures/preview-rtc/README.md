@@ -1,21 +1,28 @@
 # Remote browser preview WebRTC signaling (`preview_webrtc_v1`)
 
-Shared cases for the remote browser preview's WebRTC signaling contract and fallback state machine (RFC #51948,
-Track B, slice B2.1). The Go hub package `server/internal/hub/previeworigin` replays every file here:
-`rtc_rolling_test.go` loads `signaling.json`, `fsm-cases.json` and `rolling-upgrade.json` and asserts the expected
-values, alongside the `rapid` property tests and route authorization tests in `rtc_fsm_test.go` and
-`rtc_signal_test.go`.
+Shared cases for the remote browser preview's WebRTC signaling contract, fallback state machine and DataChannel
+input bridge (RFC #51948, Track B, slices B2.1 and B2.2). The Go hub package `server/internal/hub/previeworigin`
+replays `signaling.json`, `fsm-cases.json` and `rolling-upgrade.json` through `rtc_rolling_test.go`, alongside the
+property and route authorization tests in `rtc_fsm_test.go` and `rtc_signal_test.go`. The Go node module
+`server/internal/modules/screen-share/nodescreen` replays `signaling.json` and `fsm-cases.json` against its peer
+validation and state machine, and replays `datachannel.json` against its DataChannel decoder and bridge dispatch.
 
 - `signaling.json`: versioned, strictly additive signaling envelopes (offer, answer, trickle ICE candidate and
   degrade) bound to a preview session and tab with a positive monotonic `(epoch, generation)` pair. Invalid shapes
   fail closed with the listed error substring; unknown future fields stay readable.
-- `fsm-cases.json`: deterministic transitions of the reference transport/fallback state machine (`idle`/`connecting`
-  -> `webrtc` -> `degraded_cdp`/`closed`), the bounded ICE/connect timeout, monotonic degradation, stale-generation
-  rejection, idempotent close and capability-absent fallback to the Phase 1 CDP stream. In B2.1 the machine is the
-  property-tested reference model; Hub runtime wiring lands in a later slice.
+- `fsm-cases.json`: deterministic transitions of the transport/fallback state machine (`idle`/`connecting` ->
+  `webrtc` -> `degraded_cdp`/`closed`), the bounded connect timeout, monotonic degradation, stale-generation
+  rejection, idempotent close and capability-absent fallback to the Phase 1 CDP stream. The hub keeps the reference
+  model; the node peer enforces the same transitions at runtime.
 - `rolling-upgrade.json`: `New Hub + Old Node` and `Old Hub + New Node` transport negotiation. The capability
-  `preview_webrtc_v1` is additive and optional and is not in the default node `Announced` list until the B2.2
-  handler ships; the cases construct capability lists explicitly. A node without it is never called and stays on
+  `preview_webrtc_v1` is additive, optional and never in the static node `Announced` list: a node announces it in
+  `node.info` dynamically only while the screen-share module is active and its media service implements the node's
+  signaling port. The cases construct capability lists explicitly. A node without it is never called and stays on
   CDP without an error, and an old hub has no signaling route so a node stays on CDP.
+- `datachannel.json`: version 1 DataChannel input/control events on the `input` and `control` channels covering all
+  15 event kinds (mouse, wheel, key, text, cmd, nav, reload, back, forward, select_choose, select_close, dialog,
+  resize, degrade, heartbeat), the 65536-byte message bound and fail-closed rejection cases. Valid cases also round
+  trip through the versioned binary frame (`version=1`, one-byte kind tag, big-endian uint32 payload length, JSON
+  payload).
 
 Expected values are authored here, never generated from the implementation under test (#51948).
