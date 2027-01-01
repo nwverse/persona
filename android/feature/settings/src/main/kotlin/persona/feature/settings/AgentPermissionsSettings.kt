@@ -1268,11 +1268,13 @@ internal fun LazyListScope.permissionPolicySections(
                     role = Role.RadioButton,
                     titleAccessory = {
                         Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs), verticalAlignment = Alignment.CenterVertically) {
-                            if (isSaved) JTag(stringResource(DsR.string.designsystem_perm_saved), status = Status.Unknown)
-                            if (isUnsaved) JTag(stringResource(DsR.string.designsystem_perm_unsaved), status = Status.NeedsYou)
-                            if (preset == PermissionPreset.StrictControl && !isSaved && !isUnsaved) {
+                            // The server defines Developer velocity as RecommendedPreset; keep the
+                            // recommendation visible alongside the saved/unsaved state tags.
+                            if (preset == PermissionPreset.DeveloperVelocity) {
                                 JTag(stringResource(DsR.string.designsystem_perm_preset_recommended), status = Status.Unknown)
                             }
+                            if (isSaved) JTag(stringResource(DsR.string.designsystem_perm_saved), status = Status.Unknown)
+                            if (isUnsaved) JTag(stringResource(DsR.string.designsystem_perm_unsaved), status = Status.NeedsYou)
                         }
                     },
                     modifier = Modifier.testTag("permission-policy-preset-${preset.wire}"),

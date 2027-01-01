@@ -313,18 +313,23 @@ data class PermissionMigrationView(
     val needsAttention: Boolean get() = notice != PermissionMigrationNotice.None
 }
 
-/** Plain-language kind of migration notice the Permissions home shows; raw server diagnostics are never shown. */
+/**
+ * Plain-language kind of migration notice the Permissions home shows; raw server diagnostics are never shown.
+ * The server owns the needs-user state: a clean legacy projection (`source=legacy_migration`,
+ * `legacy_mixed=false`, `reconciliation_required=false`) needs no banner, so only a migration that the
+ * server marks as needing reconciliation (or as mixed) produces a notice.
+ */
 enum class PermissionMigrationNotice { None, LegacyMigration, LegacyMixed, ReconciliationRequired, InvalidStoredPolicy }
 
-/** The migration notice for [migration]; null and explicit policies need no notice. */
+/** The migration notice for [migration]; null and clean projections need no notice. */
 fun permissionMigrationNotice(migration: PermissionMigrationView?): PermissionMigrationNotice {
     if (migration == null) return PermissionMigrationNotice.None
+    if (!migration.reconciliationRequired && !migration.legacyMixed) return PermissionMigrationNotice.None
     return when {
         migration.source == PermissionMigrationSource.InvalidStoredPolicy -> PermissionMigrationNotice.InvalidStoredPolicy
         migration.legacyMixed || migration.source == PermissionMigrationSource.LegacyMixed -> PermissionMigrationNotice.LegacyMixed
-        migration.reconciliationRequired -> PermissionMigrationNotice.ReconciliationRequired
-        migration.source != PermissionMigrationSource.ExplicitPolicy -> PermissionMigrationNotice.LegacyMigration
-        else -> PermissionMigrationNotice.None
+        migration.source == PermissionMigrationSource.LegacyMigration -> PermissionMigrationNotice.LegacyMigration
+        else -> PermissionMigrationNotice.ReconciliationRequired
     }
 }
 
@@ -347,6 +352,24 @@ sealed interface PermissionPolicyWrite {
     data class Document(val policy: PermissionPolicy) : PermissionPolicyWrite {
         override val json: JsonObject get() = policy.toJsonObject()
     }
+}
+
+/**
+ * Decodes one `permission_policy` write payload: a selectable preset object (`{"preset":"..."}`)
+ * or a complete policy document. The preset and document forms are mutually exclusive, so a payload
+ * mixing `preset` with blocks, naming a non-selectable or unknown preset, or missing any required
+ * block decodes to null instead of producing a malformed write.
+ */
+fun decodePermissionPolicyWrite(element: JsonElement?): PermissionPolicyWrite? {
+    val root = element as? JsonObject ?: return null
+    if ("preset" in root) {
+        if (root.size != 1) return null
+        val raw = (root["preset"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+        val preset = PermissionPreset.fromWire(raw)
+        return if (preset.selectable) PermissionPolicyWrite.Preset(preset) else null
+    }
+    val policy = decodePermissionPolicyDocument(root) ?: return null
+    return PermissionPolicyWrite.Document(policy)
 }
 
 /** The safe zero-setup policy the server's `DefaultPolicy` projects (matches none of the three presets). */
@@ -996,5 +1019,29 @@ object PermissionMigrationViewSerializer : KSerializer<PermissionMigrationView?>
     override fun serialize(encoder: Encoder, value: PermissionMigrationView?) {
         val output = encoder as? JsonEncoder ?: return
         output.encodeJsonElement(value?.toJsonObject() ?: JsonNull)
+    }
+}
+
+/**
+ * Wire serializer for [PermissionPolicyWrite] on `AssistantConfigUpdate.permission_policy`: encodes the
+ * typed preset/document union as the server's policy object and decodes only a valid preset or complete
+ * document, keeping preset/document mutual exclusion in the type layer.
+ */
+object PermissionPolicyWriteSerializer : KSerializer<PermissionPolicyWrite?> {
+    override val descriptor: SerialDescriptor = JsonElement.serializer().descriptor.nullable
+
+    override fun deserialize(decoder: Decoder): PermissionPolicyWrite? {
+        val input = decoder as? JsonDecoder ?: return null
+        val element = try {
+            input.decodeJsonElement()
+        } catch (_: Throwable) {
+            return null
+        }
+        return decodePermissionPolicyWrite(element)
+    }
+
+    override fun serialize(encoder: Encoder, value: PermissionPolicyWrite?) {
+        val output = encoder as? JsonEncoder ?: return
+        output.encodeJsonElement(value?.json ?: JsonNull)
     }
 }

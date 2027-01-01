@@ -198,7 +198,7 @@ class PermissionPolicyWritesTest {
 
             server.enqueue(MockResponse().setBody("""{"manager":"assistant","permission_tier":"auto","orchestration_policy":"guided"}"""))
             val config: AssistantConfig = api.updateConfig(AssistantConfigUpdate(
-                permissionPolicy = PermissionPolicyWrite.Preset(PermissionPreset.StrictControl).json,
+                permissionPolicy = PermissionPolicyWrite.Preset(PermissionPreset.StrictControl),
             ))
             assertNull(config.permissionPolicy)
             assertNull(config.permissionMigration)

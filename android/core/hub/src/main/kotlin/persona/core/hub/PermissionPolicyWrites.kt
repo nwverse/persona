@@ -72,7 +72,7 @@ class PermissionPolicyWrites(
         confirmed: Boolean,
     ): PermissionPolicyWriteResult {
         val update = AssistantConfigUpdate(
-            permissionPolicy = write.json,
+            permissionPolicy = write,
             confirmAutonomous = if (confirmed) true else null,
         )
         val answer = try {

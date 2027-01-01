@@ -81,9 +81,9 @@ class AssistantConfigUpdateSplitSerializerTest {
             mainTasksQuiet = true,
             defaultPermissionMode = "plan",
             permissionTier = persona.core.contracts.api.PermissionTier.AcceptEdits,
-            permissionPolicy = kotlinx.serialization.json.buildJsonObject {
-                put("preset", kotlinx.serialization.json.JsonPrimitive("developer_velocity"))
-            },
+            permissionPolicy = persona.core.contracts.api.PermissionPolicyWrite.Preset(
+                persona.core.contracts.api.PermissionPreset.DeveloperVelocity,
+            ),
             agentCardSupervision = "all",
             agentCardsToOwner = false,
             supervisionBatchMinutes = 15,

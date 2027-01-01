@@ -5,6 +5,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -19,9 +21,6 @@ import javax.xml.parsers.DocumentBuilderFactory
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -47,6 +46,7 @@ import persona.core.contracts.api.PermissionAutomationTier
 import persona.core.contracts.api.PermissionCredentialDomain
 import persona.core.contracts.api.PermissionCredentialTier
 import persona.core.contracts.api.PermissionExternalTier
+import persona.core.contracts.api.PermissionMigrationNotice
 import persona.core.contracts.api.PermissionMigrationSource
 import persona.core.contracts.api.PermissionMigrationView
 import persona.core.contracts.api.PermissionPersonalDomain
@@ -59,7 +59,6 @@ import persona.core.contracts.api.PermissionWorkspaceTier
 import persona.core.contracts.api.Run
 import persona.core.contracts.api.ScheduledTask
 import persona.core.contracts.api.TriageSwitches
-import persona.core.contracts.api.decodePermissionPolicyDocument
 import persona.core.contracts.api.defaultPermissionPolicy
 import persona.core.contracts.api.permissionMatchingPreset
 import persona.core.contracts.api.permissionPresetPolicy
@@ -154,13 +153,15 @@ private fun echoUpdate(
     migration: PermissionMigrationView? = null,
 ): AssistantConfig {
     val written = update.permissionPolicy ?: error("write must carry permission_policy")
-    val presetWire = (written["preset"] as? JsonPrimitive)?.contentOrNull
-    val projection = if (presetWire != null) {
-        val preset = PermissionPreset.fromWire(presetWire)
-        PermissionPolicyProjection(preset, permissionPresetPolicy(preset) ?: error("unknown preset"))
-    } else {
-        val policy = decodePermissionPolicyDocument(written) ?: error("invalid policy document")
-        PermissionPolicyProjection(permissionMatchingPreset(policy), policy)
+    val projection = when (written) {
+        is PermissionPolicyWrite.Preset -> PermissionPolicyProjection(
+            written.preset,
+            permissionPresetPolicy(written.preset) ?: error("unknown preset"),
+        )
+        is PermissionPolicyWrite.Document -> PermissionPolicyProjection(
+            permissionMatchingPreset(written.policy),
+            written.policy,
+        )
     }
     return base.copy(
         permissionPolicy = projection,
@@ -256,7 +257,7 @@ class PermissionPolicyModelTest {
         model.confirmEscalation()
         assertEquals(1, fake.updates.size)
         val write = fake.updates.single()
-        assertEquals(JsonObject(mapOf("preset" to JsonPrimitive("full_custody"))), write.permissionPolicy)
+        assertEquals(PermissionPolicyWrite.Preset(PermissionPreset.FullCustody), write.permissionPolicy)
         assertEquals(true, write.confirmAutonomous)
 
         val saved = model.state.value
@@ -339,10 +340,8 @@ class PermissionPolicyModelTest {
         model.save()
         assertEquals(1, fake.updates.size)
         val write = fake.updates.single()
-        val json = write.permissionPolicy!!
-        assertNull("reconciliation must not send a preset", json["preset"])
+        assertEquals(PermissionPolicyWrite.Document(policy), write.permissionPolicy)
         assertNull("reconciliation never escalates", write.confirmAutonomous)
-        assertEquals(policy, decodePermissionPolicyDocument(json))
         val after = model.state.value
         assertFalse(after.dirty)
         assertFalse(after.reconciliationPending)
@@ -370,9 +369,9 @@ class PermissionPolicyModelTest {
         model.save()
         assertEquals(1, fake.updates.size)
         val write = fake.updates.single()
-        val json = write.permissionPolicy!!
-        assertNull(json["preset"])
-        val sent = decodePermissionPolicyDocument(json)!!
+        val document = write.permissionPolicy as? PermissionPolicyWrite.Document
+            ?: error("a modified legacy draft writes a complete document")
+        val sent = document.policy
         assertEquals(PermissionAutomationTier.Draft, sent.trigger.automationTier)
         assertEquals(policy.workspace, sent.workspace)
         assertFalse(model.state.value.dirty)
@@ -388,7 +387,7 @@ class PermissionPolicyModelTest {
         reconfirmModel.load()
         reconfirmModel.reconfirmMigration()
         assertEquals(1, reconfirmFake.updates.size)
-        assertEquals(policy, decodePermissionPolicyDocument(reconfirmFake.updates.single().permissionPolicy!!))
+        assertEquals(PermissionPolicyWrite.Document(policy), reconfirmFake.updates.single().permissionPolicy)
         assertNull(reconfirmFake.updates.single().confirmAutonomous)
         assertEquals(PermissionPolicySaveStatus.Saved, reconfirmModel.state.value.status)
 
@@ -401,7 +400,7 @@ class PermissionPolicyModelTest {
         downgradeModel.downgradeToStrictControl()
         assertEquals(1, downgradeFake.updates.size)
         assertEquals(
-            JsonObject(mapOf("preset" to JsonPrimitive("strict_control"))),
+            PermissionPolicyWrite.Preset(PermissionPreset.StrictControl),
             downgradeFake.updates.single().permissionPolicy,
         )
         assertNull(downgradeFake.updates.single().confirmAutonomous)
@@ -409,6 +408,60 @@ class PermissionPolicyModelTest {
         assertEquals(PermissionPreset.StrictControl, after.savedPreset)
         assertEquals(PermissionPolicySaveStatus.Saved, after.status)
         assertFalse(after.reconciliationPending)
+    }
+
+    @Test fun cleanLegacyMigrationNeedsNoReconciliationOrBanner() = runBlocking {
+        val fake = FakePermissionAssistant(
+            policyConfig(
+                PermissionPreset.Custom,
+                migration = PermissionMigrationView(
+                    PermissionMigrationSource.LegacyMigration,
+                    legacyMixed = false,
+                    reconciliationRequired = false,
+                ),
+                policy = customPolicy(),
+            ),
+        )
+        val model = PermissionPolicyModel(fake)
+        model.load()
+        val state = model.state.value
+        assertEquals(PermissionMigrationNotice.None, state.migrationNotice)
+        assertFalse(state.reconciliationPending)
+        assertFalse(state.dirty)
+        assertEquals(PermissionPolicySaveStatus.Saved, state.status)
+        assertFalse("a clean legacy profile must not enable Save or Reconfirm", state.saveEnabled)
+        model.reconfirmMigration()
+        model.save()
+        assertTrue("clean legacy state must not write on reconfirm or unchanged save", fake.updates.isEmpty())
+    }
+
+    @Test fun legacyMigrationNeedingReconciliationEnablesReconfirm() = runBlocking {
+        val policy = customPolicy()
+        val fake = FakePermissionAssistant(
+            policyConfig(
+                PermissionPreset.Custom,
+                migration = PermissionMigrationView(
+                    PermissionMigrationSource.LegacyMigration,
+                    legacyMixed = false,
+                    reconciliationRequired = true,
+                ),
+                policy = policy,
+            ),
+        )
+        fake.updateHandler = { update -> echoUpdate(fake.config, update) }
+        val model = PermissionPolicyModel(fake)
+        model.load()
+        val loaded = model.state.value
+        assertEquals(PermissionMigrationNotice.LegacyMigration, loaded.migrationNotice)
+        assertTrue(loaded.reconciliationPending)
+        assertEquals(PermissionPolicySaveStatus.NeedsConfirmation, loaded.status)
+        assertTrue(loaded.saveEnabled)
+
+        model.reconfirmMigration()
+        assertEquals(1, fake.updates.size)
+        assertEquals(PermissionPolicyWrite.Document(policy), fake.updates.single().permissionPolicy)
+        assertFalse(model.state.value.reconciliationPending)
+        assertEquals(PermissionPolicySaveStatus.Saved, model.state.value.status)
     }
 
     @Test fun failedRefreshPreservesCachedSavedAndDraftAndReloadRecovers() = runBlocking {
@@ -573,6 +626,10 @@ class PermissionPolicyUiTest {
         rule.waitForIdle()
     }
 
+    private fun rowTexts(tag: String): List<String> =
+        rule.onNodeWithTag(tag).fetchSemanticsNode().config.getOrNull(SemanticsProperties.Text)
+            ?.map { it.text }.orEmpty()
+
     @Test fun unifiedHomeRendersFourBlocksPresetsHardBoundariesAndCopyBoundary() {
         val model = loadedModel(policyConfig(PermissionPreset.StrictControl))
         showPolicy(model)
@@ -673,6 +730,88 @@ class PermissionPolicyUiTest {
         rule.onNodeWithTag("permission-policy-save").assertIsEnabled()
         rule.onNodeWithTag("permission-policy-discard").assertIsNotEnabled()
         rule.onNodeWithTag("permission-policy-unsaved-banner").assertDoesNotExist()
+    }
+
+    @Test fun recommendedTagMarksDeveloperVelocityNotStrictControl() {
+        val model = loadedModel(policyConfig(PermissionPreset.StrictControl))
+        showPolicy(model)
+
+        assertTrue("Recommended" in rowTexts("permission-policy-preset-developer_velocity"))
+        assertFalse("Recommended" in rowTexts("permission-policy-preset-strict_control"))
+        assertFalse("Recommended" in rowTexts("permission-policy-preset-full_custody"))
+        assertTrue("Saved" in rowTexts("permission-policy-preset-strict_control"))
+        assertFalse("Saved" in rowTexts("permission-policy-preset-developer_velocity"))
+    }
+
+    @Test fun recommendedTagStaysVisibleAlongsideSavedAndUnsavedTags() {
+        val model = loadedModel(policyConfig(PermissionPreset.DeveloperVelocity))
+        model.selectPreset(PermissionPreset.FullCustody)
+        showPolicy(model)
+
+        val developer = rowTexts("permission-policy-preset-developer_velocity")
+        assertTrue("Recommended" in developer)
+        assertTrue("Saved" in developer)
+        assertFalse("Unsaved" in developer)
+
+        val custody = rowTexts("permission-policy-preset-full_custody")
+        assertTrue("Unsaved" in custody)
+        assertFalse("Recommended" in custody)
+        assertFalse("Recommended" in rowTexts("permission-policy-preset-strict_control"))
+    }
+
+    @Test fun recommendedTagRemainsAfterEditingASavedDeveloperVelocityDraft() {
+        val model = loadedModel(policyConfig(PermissionPreset.DeveloperVelocity))
+        model.setConfirmHighRisk(false)
+        showPolicy(model)
+
+        val developer = rowTexts("permission-policy-preset-developer_velocity")
+        assertTrue("Recommended" in developer)
+        assertTrue("Saved" in developer)
+        assertFalse("Unsaved" in developer)
+        rule.onNodeWithTag("permission-policy-unsaved-banner").assertIsDisplayed()
+    }
+
+    @Test fun cleanLegacyMigrationShowsNoBannerAndDisablesReconfirm() {
+        val model = loadedModel(
+            policyConfig(
+                PermissionPreset.Custom,
+                migration = PermissionMigrationView(
+                    PermissionMigrationSource.LegacyMigration,
+                    legacyMixed = false,
+                    reconciliationRequired = false,
+                ),
+                policy = customPolicy(),
+            ),
+        )
+        showPolicy(model)
+
+        rule.onNodeWithTag("permission-policy-migration").assertDoesNotExist()
+        rule.onNodeWithTag("permission-policy-reconfirm").assertDoesNotExist()
+        rule.onNodeWithTag("permission-policy-downgrade").assertDoesNotExist()
+        rule.onNodeWithTag("permission-policy-unsaved-banner").assertDoesNotExist()
+        rule.onNodeWithText("Saved on server").assertIsDisplayed()
+        rule.onNodeWithTag("permission-policy-save").assertIsNotEnabled()
+        rule.onNodeWithTag("permission-policy-discard").assertIsNotEnabled()
+    }
+
+    @Test fun legacyMigrationNeedingReconciliationShowsBanner() {
+        val model = loadedModel(
+            policyConfig(
+                PermissionPreset.Custom,
+                migration = PermissionMigrationView(
+                    PermissionMigrationSource.LegacyMigration,
+                    legacyMixed = false,
+                    reconciliationRequired = true,
+                ),
+                policy = customPolicy(),
+            ),
+        )
+        showPolicy(model)
+
+        rule.onNodeWithTag("permission-policy-migration").assertIsDisplayed()
+        rule.onNodeWithText("Needs confirmation").assertIsDisplayed()
+        rule.onNodeWithTag("permission-policy-reconfirm").assertIsEnabled()
+        rule.onNodeWithTag("permission-policy-save").assertIsEnabled()
     }
 
     @Test fun confirmDialogStatesEscalationBoundariesAndInvokesConfirm() {

@@ -48,7 +48,8 @@ internal data class AssistantConfigUpdateConversationGroup(
 internal data class AssistantConfigUpdatePermissionsGroup(
     @SerialName("default_permission_mode") val defaultPermissionMode: String? = null,
     @SerialName("permission_tier") val permissionTier: PermissionTier? = null,
-    @SerialName("permission_policy") val permissionPolicy: JsonObject? = null,
+    @Serializable(with = PermissionPolicyWriteSerializer::class)
+    @SerialName("permission_policy") val permissionPolicy: PermissionPolicyWrite? = null,
     @SerialName("agent_card_supervision") val agentCardSupervision: String? = null,
     @SerialName("agent_cards_to_owner") val agentCardsToOwner: Boolean? = null,
     @SerialName("owner_reply_approval") val ownerReplyApproval: Boolean? = null,

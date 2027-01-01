@@ -38,6 +38,7 @@ import persona.core.contracts.api.PermissionWorkspaceTier
 import persona.core.contracts.api.decodePermissionMigrationView
 import persona.core.contracts.api.decodePermissionPolicyDocument
 import persona.core.contracts.api.decodePermissionPolicyProjection
+import persona.core.contracts.api.decodePermissionPolicyWrite
 import persona.core.contracts.api.defaultPermissionPolicy
 import persona.core.contracts.api.permissionMatchingPreset
 import persona.core.contracts.api.permissionMigrationNotice
@@ -297,22 +298,43 @@ class PermissionPolicyWireTest {
         assertEquals(PermissionMigrationNotice.None, permissionMigrationNotice(
             PermissionMigrationView(PermissionMigrationSource.ExplicitPolicy, legacyMixed = false, reconciliationRequired = false),
         ))
+        // A fresh or clean legacy profile (source=legacy_migration, legacy_mixed=false,
+        // reconciliation_required=false) needs no banner and never enables Reconfirm.
+        val cleanLegacy = PermissionMigrationView(
+            PermissionMigrationSource.LegacyMigration,
+            legacyMixed = false,
+            reconciliationRequired = false,
+        )
+        assertEquals(PermissionMigrationNotice.None, permissionMigrationNotice(cleanLegacy))
+        assertFalse(cleanLegacy.needsAttention)
         assertEquals(PermissionMigrationNotice.LegacyMigration, permissionMigrationNotice(
-            PermissionMigrationView(PermissionMigrationSource.LegacyMigration, legacyMixed = false, reconciliationRequired = false),
+            PermissionMigrationView(PermissionMigrationSource.LegacyMigration, legacyMixed = false, reconciliationRequired = true),
         ))
         assertEquals(PermissionMigrationNotice.LegacyMixed, permissionMigrationNotice(
             PermissionMigrationView(PermissionMigrationSource.LegacyMixed, legacyMixed = true, reconciliationRequired = true),
         ))
         assertEquals(PermissionMigrationNotice.ReconciliationRequired, permissionMigrationNotice(
-            PermissionMigrationView(PermissionMigrationSource.LegacyMigration, legacyMixed = false, reconciliationRequired = true),
+            PermissionMigrationView(PermissionMigrationSource.ExplicitPolicy, legacyMixed = false, reconciliationRequired = true),
         ))
         assertEquals(PermissionMigrationNotice.InvalidStoredPolicy, permissionMigrationNotice(
             PermissionMigrationView(PermissionMigrationSource.InvalidStoredPolicy, legacyMixed = false, reconciliationRequired = true),
         ))
-        // An unknown source from a newer server stays conservative: the owner still sees a migration notice.
-        val unknown = PermissionMigrationView(PermissionMigrationSource.Unknown("future_source"), legacyMixed = false, reconciliationRequired = false)
-        assertEquals(PermissionMigrationNotice.LegacyMigration, unknown.notice)
-        assertTrue(unknown.needsAttention)
+        // The server's reconciliation state is authoritative: an unknown source needs no banner when the
+        // server says no reconciliation is required, and shows one when it does.
+        val unknownClean = PermissionMigrationView(
+            PermissionMigrationSource.Unknown("future_source"),
+            legacyMixed = false,
+            reconciliationRequired = false,
+        )
+        assertEquals(PermissionMigrationNotice.None, unknownClean.notice)
+        assertFalse(unknownClean.needsAttention)
+        val unknownNeedsReconciliation = PermissionMigrationView(
+            PermissionMigrationSource.Unknown("future_source"),
+            legacyMixed = false,
+            reconciliationRequired = true,
+        )
+        assertEquals(PermissionMigrationNotice.ReconciliationRequired, unknownNeedsReconciliation.notice)
+        assertTrue(unknownNeedsReconciliation.needsAttention)
     }
 
     @Test fun personalScopeSummaryFiltersStrictlyByEnforcedDimensions() {
@@ -413,7 +435,7 @@ class PermissionPolicyWireTest {
     }
 
     @Test fun permissionPolicyUpdateWritesOnlyItsOwnField() {
-        val update = AssistantConfigUpdate(permissionPolicy = PermissionPolicyWrite.Preset(PermissionPreset.FullCustody).json)
+        val update = AssistantConfigUpdate(permissionPolicy = PermissionPolicyWrite.Preset(PermissionPreset.FullCustody))
         val written = JsonCodec.encodeToJsonElement(AssistantConfigUpdateSerializer, update).jsonObject
         assertEquals(setOf("permission_policy"), written.keys)
         assertEquals("full_custody", written.getValue("permission_policy").jsonObject.getValue("preset").jsonPrimitive.content)
@@ -421,10 +443,53 @@ class PermissionPolicyWireTest {
             written.containsKey("permission_tier") || written.containsKey("default_permission_mode") || written.containsKey("orchestration_policy"))
 
         val confirmed = AssistantConfigUpdate(
-            permissionPolicy = PermissionPolicyWrite.Preset(PermissionPreset.FullCustody).json,
+            permissionPolicy = PermissionPolicyWrite.Preset(PermissionPreset.FullCustody),
             confirmAutonomous = true,
         )
         val confirmedJson = JsonCodec.encodeToJsonElement(AssistantConfigUpdateSerializer, confirmed).jsonObject
         assertEquals(setOf("permission_policy", "confirm_autonomous"), confirmedJson.keys)
+    }
+
+    @Test fun permissionPolicyWriteIsTypedAndRejectsMixedPresetAndDocument() {
+        val preset = PermissionPolicyWrite.Preset(PermissionPreset.DeveloperVelocity)
+        assertEquals("""{"preset":"developer_velocity"}""", preset.json.toString())
+        assertEquals(preset, decodePermissionPolicyWrite(preset.json))
+
+        val document = PermissionPolicyWrite.Document(defaultPermissionPolicy())
+        assertEquals(document, decodePermissionPolicyWrite(document.json))
+
+        // A payload mixing a preset with blocks is rejected by the typed decoder.
+        val mixed = buildJsonObject {
+            put("preset", "developer_velocity")
+            put("workspace", buildJsonObject {
+                put("tier", "full_access")
+                put("confirm_high_risk_changes", true)
+            })
+        }
+        assertNull(decodePermissionPolicyWrite(mixed))
+        // Only the three selectable presets are valid writes; custom and unknown tokens are rejected.
+        assertNull(decodePermissionPolicyWrite(buildJsonObject { put("preset", "custom") }))
+        assertNull(decodePermissionPolicyWrite(buildJsonObject { put("preset", "future_preset") }))
+        assertNull(decodePermissionPolicyWrite(buildJsonObject { put("preset", "developer_velocity"); put("extra", true) }))
+        // An incomplete document is rejected as well.
+        assertNull(decodePermissionPolicyWrite(buildJsonObject {
+            put("workspace", buildJsonObject {
+                put("tier", "ask_every_time")
+                put("confirm_high_risk_changes", true)
+            })
+        }))
+
+        // The update wire round-trips both write forms through the typed property.
+        val update = AssistantConfigUpdate(permissionPolicy = document, confirmAutonomous = true)
+        val encoded = JsonCodec.encodeToJsonElement(AssistantConfigUpdateSerializer, update).jsonObject
+        assertEquals(document.json, encoded.getValue("permission_policy"))
+        val decoded = JsonCodec.decodeFromJsonElement(AssistantConfigUpdateSerializer, encoded)
+        assertEquals(document, decoded.permissionPolicy)
+        assertEquals(true, decoded.confirmAutonomous)
+
+        val presetUpdate = AssistantConfigUpdate(permissionPolicy = preset)
+        val presetJson = JsonCodec.encodeToJsonElement(AssistantConfigUpdateSerializer, presetUpdate).jsonObject
+        assertEquals("""{"preset":"developer_velocity"}""", presetJson.getValue("permission_policy").toString())
+        assertEquals(preset, JsonCodec.decodeFromJsonElement(AssistantConfigUpdateSerializer, presetJson).permissionPolicy)
     }
 }

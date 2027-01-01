@@ -20,7 +20,6 @@ import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonEncoder
 import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -487,10 +486,12 @@ data class AssistantConfigUpdate(
     @SerialName("permission_tier") val permissionTier: PermissionTier? = null,
     /**
      * Canonical 3+1 permission policy write (`permission_policy` on `PUT /api/v1/assistant`, RFC #51621):
-     * one of the three selectable presets or a complete policy document. Never mixed with legacy permission
-     * fields; an escalation pairs with [confirmAutonomous] = `true`. Null leaves the policy unchanged.
+     * a typed [PermissionPolicyWrite] that is either one of the three selectable presets or a complete
+     * policy document, so the two forms cannot be mixed at the type level. Never mixed with legacy
+     * permission fields; an escalation pairs with [confirmAutonomous] = `true`. Null leaves the policy unchanged.
      */
-    @SerialName("permission_policy") val permissionPolicy: JsonObject? = null,
+    @Serializable(with = PermissionPolicyWriteSerializer::class)
+    @SerialName("permission_policy") val permissionPolicy: PermissionPolicyWrite? = null,
     @SerialName("agent_card_supervision") val agentCardSupervision: String? = null,
     @SerialName("agent_cards_to_owner") val agentCardsToOwner: Boolean? = null,
     @SerialName("owner_reply_approval") val ownerReplyApproval: Boolean? = null,
