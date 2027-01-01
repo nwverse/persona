@@ -82,13 +82,13 @@ func (r *restNode) learns() {
 	})
 }
 
-// roster has the bots read, as the extensions' manager does. blocked: the bot's folder is, as the computer has it.
+// roster has the bots read by the door that the extensions' manager takes (CallNode). blocked: the bot's folder is, as the computer has it.
 func (r *restNode) roster(blocked bool) {
 	r.t.Helper()
 	r.mu.Lock()
 	r.bots = proto.OrcaBotRoster{Running: true, Bots: []proto.OrcaBot{{BotID: "b1", Name: "Helper", Folder: "/bots/helper", Blocked: blocked}}}
 	r.mu.Unlock()
-	if _, err := r.d.Call(r.t.Context(), devicewire.NodeCall{MachineID: r.m.cfg.ID, Method: "agentbot.roster", TimeoutMS: 2000}); err != nil {
+	if _, err := r.d.CallNode(r.t.Context(), r.m.cfg.ID, "agentbot.roster", nil); err != nil {
 		r.t.Fatal(err)
 	}
 }
@@ -353,7 +353,7 @@ func TestWhatOpensTheQuestionsAboutTheRest(t *testing.T) {
 	m := offlineMachine(d, "mac", "Studio Mac")
 	roster := func(running bool, bots ...proto.OrcaBot) {
 		raw, _ := json.Marshal(proto.OrcaBotRoster{Running: running, Bots: bots})
-		m.noteRoster(raw)
+		m.noteRoster("agentbot.roster", raw)
 	}
 	want := func(what string, is bool) {
 		t.Helper()
@@ -375,10 +375,55 @@ func TestWhatOpensTheQuestionsAboutTheRest(t *testing.T) {
 	want("it has no bots any more", false)
 	m.takeRows(botNode().sessions())
 	want("its Home Chat was listed there once", true)
-	m.noteRoster(json.RawMessage(`"not a roster"`))
+	m.noteRoster("agentbot.roster", json.RawMessage(`"not a roster"`))
 	want("an answer that cannot be read", true)
+	m.noteRoster("agentbot.describe", json.RawMessage(`{"running":true}`))
+	want("another answer", true)
 	block(t, m, "")
 	want("lifted", false)
+}
+
+// A roster counts by whichever door it was asked for: the manager's own, which the extensions' manager takes, and the hub's.
+func TestARosterCountsByEitherDoor(t *testing.T) {
+	for door, read := range map[string]func(r *restNode) error{
+		"the manager's": func(r *restNode) error {
+			_, err := r.d.CallNode(r.t.Context(), r.m.cfg.ID, "agentbot.roster", nil)
+			return err
+		},
+		"the hub's": func(r *restNode) error {
+			_, err := r.d.Call(r.t.Context(), devicewire.NodeCall{MachineID: r.m.cfg.ID, Method: "agentbot.roster", TimeoutMS: 2000})
+			return err
+		},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			up := make(chan struct{})
+			close(up)
+			r := newRestNode(t, newMemStore(), "mac", up, restFolders())
+			t.Cleanup(func() { later(time.Minute) })
+			r.answers(whoseTheyAre, nil)
+			later(time.Second)
+			block(t, r.m, "/bots/helper")
+			r.learns()
+			if err := read(r); err != nil { // Orca does not run there
+				t.Fatal(door, err)
+			}
+			later(time.Second)
+			r.want(door+" door, Orca does not run", "", "")
+			r.mu.Lock()
+			r.bots = proto.OrcaBotRoster{Running: true, Bots: []proto.OrcaBot{{BotID: "b1", Folder: "/bots/helper", Blocked: true}}}
+			r.mu.Unlock()
+			if err := read(r); err != nil {
+				t.Fatal(door, err)
+			}
+			later(time.Second)
+			r.want(door+" door", allOfRest, "bots")
+			if err := read(r); err != nil {
+				t.Fatal(door, err)
+			}
+			later(time.Minute)
+			r.want(door+" door, the same roster again", "", "bots")
+		})
+	}
 }
 
 // Of a bot that is gone the computer may still have the chats, and not where it lived. What is known here of that holds. When nothing is, nobody

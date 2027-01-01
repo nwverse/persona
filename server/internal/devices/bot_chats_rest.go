@@ -136,11 +136,13 @@ func (r *restAsks) unanswered(now time.Time) {
 	r.failed++
 }
 
-// noteRoster takes from out, the computer's answer to agentbot.roster on its way to who asked, whether a bot is blocked there. It is only what
-// opens the questions about the rest of the archive, and says of no session whose it is. A computer whose Orca does not run says nothing.
-func (m *Machine) noteRoster(out json.RawMessage) {
+// noteRoster takes from out, the computer's answer to method on its way to who asked, whether a bot is blocked there when it is its roster. The
+// extensions' manager reads that by CallNode, when the computer connects, when its bots change and every half minute; the hub would by Call. It
+// is only what opens the questions about the rest of the archive, and says of no session whose it is. A computer whose Orca does not run says
+// nothing.
+func (m *Machine) noteRoster(method string, out json.RawMessage) {
 	var roster proto.OrcaBotRoster
-	if json.Unmarshal(out, &roster) != nil || !roster.Running {
+	if method != "agentbot.roster" || json.Unmarshal(out, &roster) != nil || !roster.Running {
 		return
 	}
 	c, blocked, homes := &m.botChats, false, []string(nil)
