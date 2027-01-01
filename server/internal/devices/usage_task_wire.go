@@ -173,7 +173,7 @@ func (d *Devices) buildTaskDetail(ctx context.Context, todoID string, q usageTas
 		// supervision review row and first active dispatch on demand since the
 		// list projection only fetched them for attributed candidates.
 		agg = &taskUsageAgg{models: map[modelKey]*modelAgg{}}
-		if st, ok := d.opts.Store.(usageTaskStore); ok && todoID != "" {
+		if st, ok := d.usageTaskStore(); ok && todoID != "" {
 			if _, loaded := factsBundle.supervision[todoID]; !loaded {
 				if rows, err := st.TodoSupervisionReviewsByIDs(ctx, []string{todoID}); err == nil && len(rows) > 0 {
 					supCopy := make(map[string]db.TodoSupervisionRow, len(factsBundle.supervision)+len(rows))
@@ -222,7 +222,7 @@ func (d *Devices) buildTaskDetail(ctx context.Context, todoID string, q usageTas
 	out.Events = eventsForTask(todoID, factsBundle)
 	// Dispatch advice is a detail-only indexed read for this single todo;
 	// memory-only stores and read failures yield an omitted/empty slice.
-	if st, ok := d.opts.Store.(usageTaskStore); ok {
+	if st, ok := d.usageTaskStore(); ok {
 		out.Advice = d.loadDispatchAdvice(ctx, st, todoID)
 	}
 	return out, nil
@@ -468,10 +468,11 @@ func (d *Devices) buildCoverageGaps(ctx context.Context, q usageTaskQuery, from,
 		Gaps:              []devicewire.UsageCoverageGap{},
 		FieldMissingRates: []devicewire.UsageMissingRate{},
 	}
-	if _, ok := d.opts.Store.(usageTaskStore); !ok {
+	st, ok := d.usageTaskStore()
+	if !ok {
 		return out, nil
 	}
-	records, _, err := d.loadDeduplicatedRecords(ctx, q, from, to)
+	records, _, err := d.loadDeduplicatedRecords(ctx, st, q, from, to)
 	if err != nil {
 		return out, err
 	}

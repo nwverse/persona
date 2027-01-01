@@ -399,7 +399,7 @@ func isQuotaProvider(p string) bool { return headroom.IsQuotaProvider(p) }
 // ANTHROPIC_BASE_URL in launchers.zshrc or a managed launcher) against configured channels, admission-group
 // launchers, or enabled usage gateway sources. Official Anthropic endpoints never match a third-party gateway pool.
 func (s *Component) GatewayPoolFor(ctx context.Context, machine, launcher string) (GatewayQuotaPool, bool) {
-	if pool, ok := s.host.GatewayPool(ctx, launcher); ok {
+	if pool, ok := s.GatewayPool(ctx, launcher); ok {
 		return pool, true
 	}
 	view, _ := s.managedLaunchersView(ctx)

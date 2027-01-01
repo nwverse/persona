@@ -34,13 +34,6 @@ func (h blockingDraftHub) ArtifactsDraftSubmit(ctx context.Context, req assistan
 	}
 }
 
-type publishingSwitchHost struct {
-	*fakeHost
-	hub webpublishadapt.HubClient
-}
-
-func (h publishingSwitchHost) HubClient() webpublishadapt.HubClient { return h.hub }
-
 func TestPublishingToolArguments(test *testing.T) {
 	manager := integration.Manager(test)
 	ctx := test.Context()
@@ -48,7 +41,7 @@ func TestPublishingToolArguments(test *testing.T) {
 	hub.stateSetRes.Status = assistantwire.ArtifactStateStatusApplied
 	hub.stateDelRes.Status = assistantwire.ArtifactStateStatusApplied
 	hub.guestRes.Status = assistantwire.ArtifactStateStatusApplied
-	port := webpublishadapt.Bind(newFakeHost(hub), func() any { return manager }, nil)
+	port := bindTestPort(newFakeHost(hub), func() any { return manager }, nil)
 	call := func(args string) assistantwire.WebPublishResult {
 		test.Helper()
 		text, err := port.Call(ctx, "machine", "chat", assistantwire.ArtifactToolName, json.RawMessage(args))
@@ -97,7 +90,7 @@ func TestPublishingToolArguments(test *testing.T) {
 func TestReviewSharesRejectsRestartBetweenPlanAndRender(t *testing.T) {
 	manager := integration.Manager(t)
 	restarted := false
-	port := webpublishadapt.Bind(newFakeHost(newFakeHubClient()), func() any { return manager }, func(_ context.Context, _, _ string, _, out any) error {
+	port := bindTestPort(newFakeHost(newFakeHubClient()), func() any { return manager }, func(_ context.Context, _, _ string, _, out any) error {
 		integration.Admin(t, manager, "POST", "/api/v1/extensions/"+webpublishadapt.ID+"/-/restart", "{}", 200)
 		integration.Ready(t, manager)
 		restarted = true
@@ -134,7 +127,7 @@ func TestHotWebPublishingSettlesStateAndGuestAppend(test *testing.T) {
 				Status: assistantwire.ArtifactStateStatusPendingConfirmation, PendingID: "pending", ArtifactID: "page", Enabled: true,
 			}
 			host := newFakeHost(hub)
-			port := webpublishadapt.Bind(host, func() any { return manager }, nil)
+			port := bindTestPort(host, func() any { return manager }, nil)
 			host.askFn = func(ctx context.Context, card proto.Interaction) (proto.Resolution, error) {
 				integration.Check(test, manager.SwitchModuleAlias(ctx, assistantwire.ModuleSwitchUpdate{Module: webpublishadapt.ID, State: "disabled"}, "test"))
 				event, err := json.Marshal(assistantwire.ArtifactStateSettledEvent{
@@ -188,7 +181,7 @@ func TestHotWebPublishingSettlesTheOriginalCall(t *testing.T) {
 				}
 				return proto.Resolution{Dismiss: true}, nil
 			}
-			port := webpublishadapt.Bind(publishingSwitchHost{host, hub}, func() any { return manager }, nil)
+			port := bindTestPort(host, func() any { return manager }, nil, webpublishadapt.WithHubClient(func() webpublishadapt.HubClient { return hub }))
 			port.SetExternalReviews(func(context.Context) bool { return true })
 			set := func(state assistantwire.ModuleSwitchState) {
 				t.Helper()
@@ -288,7 +281,7 @@ func TestPublishingCallerBoundary(t *testing.T) {
 			hub := newFakeHubClient()
 			host := newFakeHost(hub)
 			tc.mutate(host)
-			port := webpublishadapt.Bind(host, func() any { return manager }, nil)
+			port := bindTestPort(host, func() any { return manager }, nil)
 			for _, args := range []string{
 				`{"html":"<p>Example</p>","title":"Example"}`,
 				`{"action":"list"}`,

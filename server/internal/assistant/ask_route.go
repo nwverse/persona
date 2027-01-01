@@ -450,9 +450,10 @@ func (s *Service) routeAsk(ix proto.Interaction) bool {
 	if !routable(ix) {
 		s.rememberDelegated(ix) // a restart keeps the statement as the supervisor's, so its repeat still goes to the owner
 	}
-	if v, suppressed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID); suppressed {
+	if v, suppressed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID); suppressed && !v.JustNoticed() {
 		s.noteCardBurstCoalesced(ix, v, "supervisor_route")
 	} else {
+		s.NoteCardBurstTripped(ix, v) // no-op unless the threshold verdict just tripped
 		s.signalAsk(todo, ladder[0], ix, 0)
 	}
 	return true

@@ -25,6 +25,12 @@ export const AUTH_AUTO_FEATURE = "launcher_auth_auto";
  *  offers and sends them only when this flag is listed. */
 export const LAUNCHER_REMOTE_BASE_URLS_FEATURE = "launcher_remote_base_urls";
 
+/** The hub's hello feature for opt-in hub-relayed model gateway routing (`hub_relay` and `hub_relay_machines`,
+ *  server/internal/proto/features_launcher_hub_relay.go). */
+export const LAUNCHER_HUB_RELAY_FEATURE = "launcher_hub_relay";
+
+export type HubRelayMode = "off" | "all" | "selected";
+
 /** Claude Code's thinking levels (proto.EffortLevels), in order. */
 export const EFFORT_LEVELS = EFFORT_IDS;
 
@@ -89,6 +95,10 @@ export interface ProviderView extends ScopeView {
   remote_base_url?: string;
   /** Per-computer Base URL overrides keyed by machine ID (models_launchers_baseurl.go). */
   machine_base_urls?: Record<string, string>;
+  /** Opt-in hub-relayed model gateway routing policy for remote computers ("off" | "all" | "selected"). */
+  hub_relay?: HubRelayMode;
+  /** Machine IDs enabled for hub relay when hub_relay is "selected". */
+  hub_relay_machines?: string[];
   model?: string;
   small_model?: string;
   subagent_model?: string;
@@ -165,6 +175,10 @@ export interface ProviderForm {
   remote_base_url: string;
   /** Per-computer Base URL overrides; kept as ordered rows so unknown/offline machine IDs stay preserved. */
   machine_base_urls: MachineBaseUrlRow[];
+  /** Opt-in hub-relayed model gateway routing mode for remote computers. */
+  hub_relay: HubRelayMode;
+  /** Machine IDs when hub_relay is "selected". */
+  hub_relay_machines: string[];
   /** "auto" (a hub with `launcher_auth_auto`): the connection check finds the method, `auth_found`. */
   auth: "auto" | AuthMethod;
   /** What the connection check found the gateway signs in with while `auth` is "auto"; "" until then. Cleared whenever
@@ -219,6 +233,8 @@ export function newForm(): ProviderForm {
     base_url: "",
     remote_base_url: "",
     machine_base_urls: [],
+    hub_relay: "off",
+    hub_relay_machines: [],
     // the check finds it (a hub without launcher_auth_auto takes Bearer, withoutAutoAuth)
     auth: "auto",
     auth_found: "",
@@ -324,6 +340,8 @@ export function formFromView(v: ProviderView): ProviderForm {
       .filter(([, url]) => typeof url === "string" && url.trim() !== "")
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([machine_id, url]) => ({ machine_id, url })),
+    hub_relay: v.hub_relay === "all" || v.hub_relay === "selected" ? v.hub_relay : "off",
+    hub_relay_machines: [...(v.hub_relay_machines ?? [])],
     auth: storedAuth(v),
     key_by_reference: !!v.key_reference,
     models,
@@ -481,23 +499,53 @@ export function isLoopbackBaseUrl(raw: string): boolean {
   return false;
 }
 
-/** Whether the form has any configured remote URL or per-computer override row (including half-edited rows). */
-export function hasConfiguredRemoteBaseUrls(f: Pick<ProviderForm, "remote_base_url" | "machine_base_urls">): boolean {
-  return !!f.remote_base_url.trim() || f.machine_base_urls.some((row) => !!row.machine_id.trim() || !!row.url.trim());
+/** Launchers and Messages direct API providers can use hub-relayed model gateways; Responses/Chat direct APIs cannot. */
+export function supportsHubRelay(f: Pick<ProviderForm, "kind" | "api">): boolean {
+  return f.kind !== "api" || !f.api || f.api === "messages";
 }
 
-/** Whether the form provides at least one usable cross-computer address (either remote_base_url or a complete machine row). */
-export function hasEffectiveRemoteBaseUrls(f: Pick<ProviderForm, "remote_base_url" | "machine_base_urls">): boolean {
-  return !!f.remote_base_url.trim() || f.machine_base_urls.some((row) => !!row.machine_id.trim() && !!row.url.trim());
+/** Whether the form has any configured remote URL, per-computer override row, or supported hub relay enabled. */
+export function hasConfiguredRemoteBaseUrls(
+  f: Pick<ProviderForm, "remote_base_url" | "machine_base_urls"> & Partial<Pick<ProviderForm, "kind" | "api" | "hub_relay">>,
+): boolean {
+  const relayOn =
+    (f.kind === undefined || supportsHubRelay({ kind: f.kind, api: f.api ?? "messages" })) &&
+    (f.hub_relay === "all" || f.hub_relay === "selected");
+  return (
+    !!f.remote_base_url.trim() ||
+    f.machine_base_urls.some((row) => !!row.machine_id.trim() || !!row.url.trim()) ||
+    relayOn
+  );
+}
+
+/** Whether the form provides at least one usable cross-computer path (remote_base_url, complete machine row, or supported hub relay). */
+export function hasEffectiveRemoteBaseUrls(
+  f: Pick<ProviderForm, "remote_base_url" | "machine_base_urls"> &
+    Partial<Pick<ProviderForm, "kind" | "api" | "hub_relay" | "hub_relay_machines">>,
+): boolean {
+  const relayAllowed = f.kind === undefined || supportsHubRelay({ kind: f.kind, api: f.api ?? "messages" });
+  const relayReady =
+    relayAllowed &&
+    (f.hub_relay === "all" || (f.hub_relay === "selected" && (f.hub_relay_machines ?? []).some((m) => !!m.trim())));
+  return (
+    relayReady ||
+    !!f.remote_base_url.trim() ||
+    f.machine_base_urls.some((row) => !!row.machine_id.trim() && !!row.url.trim())
+  );
 }
 
 /** Launchers and Messages direct API providers can be delivered to remote computers; Responses/Chat direct APIs run on the server unless already configured. */
-export function supportsRemoteBaseUrls(f: Pick<ProviderForm, "kind" | "api" | "remote_base_url" | "machine_base_urls">): boolean {
+export function supportsRemoteBaseUrls(
+  f: Pick<ProviderForm, "kind" | "api" | "remote_base_url" | "machine_base_urls"> & Partial<Pick<ProviderForm, "hub_relay">>,
+): boolean {
   return f.kind !== "api" || f.api === "messages" || hasConfiguredRemoteBaseUrls(f);
 }
 
-/** True when a loopback main URL still lacks any cross-computer address and warrants plain-language guidance. */
-export function needsLoopbackRemoteHint(f: Pick<ProviderForm, "kind" | "api" | "base_url" | "remote_base_url" | "machine_base_urls">): boolean {
+/** True when a loopback main URL still lacks any cross-computer path and warrants plain-language guidance. */
+export function needsLoopbackRemoteHint(
+  f: Pick<ProviderForm, "kind" | "api" | "base_url" | "remote_base_url" | "machine_base_urls"> &
+    Partial<Pick<ProviderForm, "hub_relay" | "hub_relay_machines">>,
+): boolean {
   return supportsRemoteBaseUrls(f) && isLoopbackBaseUrl(f.base_url) && !hasEffectiveRemoteBaseUrls(f);
 }
 
@@ -812,6 +860,7 @@ export function providerBody(
   old: ProviderView | null,
   clearLegacyChat = false,
   remoteBaseUrls = true,
+  hubRelayOn = true,
 ): Record<string, unknown> {
   const api = f.kind === "api";
   const chat = api && f.api === "chat";
@@ -882,6 +931,14 @@ export function providerBody(
     } else if (Object.keys(nextMachineUrls).length > 0) {
       body.machine_base_urls = nextMachineUrls;
     }
+  }
+  if (hubRelayOn && supportsHubRelay(f)) {
+    const nextMode: HubRelayMode = f.hub_relay === "all" || f.hub_relay === "selected" ? f.hub_relay : "off";
+    const prevMode: HubRelayMode = old?.hub_relay === "all" || old?.hub_relay === "selected" ? old.hub_relay : "off";
+    const nextMachines = nextMode === "selected" ? f.hub_relay_machines.map((m) => m.trim()).filter(Boolean) : [];
+    const prevMachines = prevMode === "selected" ? (old?.hub_relay_machines ?? []).map((m) => m.trim()).filter(Boolean) : [];
+    if (old ? nextMode !== prevMode : nextMode !== "off") body.hub_relay = nextMode;
+    if (old ? !sameJSON(nextMachines, prevMachines) : nextMachines.length > 0) body.hub_relay_machines = nextMachines;
   }
   return body;
 }

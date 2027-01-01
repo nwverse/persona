@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/usageattrib"
 )
@@ -21,18 +22,9 @@ func parsePositiveInt(s string) (int, error) {
 	return n, nil
 }
 
-// Compile-time check: *db.DB satisfies the narrow read surface.
-var _ usageTaskStore = (*db.DB)(nil)
-
-// usageTaskStore is the data-read surface the task-outcomes handler needs.
-// The switch gate itself is the shared usageTaskOutcomesEnabled
-// (usage_task_outcomes_gate.go, aligned with the Hub dispatch assembly #33452)
-// and reads the same assistant profile through Store.Setting. *db.DB satisfies
-// this interface; tests supply a fake. It is intentionally narrow/read-only.
-type usageTaskStore interface {
+// usageTaskTodoStore is the todo/supervision/work-event/routing read surface that stays on *db.DB.
+type usageTaskTodoStore interface {
 	Setting(ctx context.Context, key string, out any) (bool, error)
-	UsageBucketsRange(ctx context.Context, from, to time.Time, machines, models, agents, dirs []string) ([]db.UsageBucketRow, error)
-	UsageSessionShardsRange(ctx context.Context, from, to time.Time, machines []string) ([]db.UsageSessionShardRow, error)
 	ListAllTodoAgents(ctx context.Context) ([]db.TodoAgentRow, error)
 	ListTodos(ctx context.Context) ([]db.TodoRow, error)
 	TodoSupervisionReviewsByIDs(ctx context.Context, todoIDs []string) ([]db.TodoSupervisionRow, error)
@@ -44,6 +36,51 @@ type usageTaskStore interface {
 	// (active executions and inactive shadow/trial candidates), newest first.
 	// Detail path only; the query is todo_id-indexed and bounded.
 	ModelRoutingsForTodo(ctx context.Context, todoID string, limit int) ([]db.ModelRoutingRow, error)
+}
+
+type usageTaskBucketStore interface {
+	UsageBucketsRange(ctx context.Context, from, to time.Time, machines, models, agents, dirs []string) ([]usagestore.UsageBucketRow, error)
+	UsageSessionShardsRange(ctx context.Context, from, to time.Time, machines []string) ([]usagestore.UsageSessionShardRow, error)
+}
+
+type usageTaskStoreAdapter struct {
+	usageTaskTodoStore
+	usageTaskBucketStore
+}
+
+// Compile-time check: *db.DB paired with *usagestore.Store satisfies the narrow read surface.
+var (
+	_ usageTaskTodoStore   = (*db.DB)(nil)
+	_ usageTaskBucketStore = (*usagestore.Store)(nil)
+	_ usageTaskStore       = usageTaskStoreAdapter{}
+)
+
+// usageTaskStore is the data-read surface the task-outcomes handler needs.
+// The switch gate itself is the shared usageTaskOutcomesEnabled
+// (usage_task_outcomes_gate.go, aligned with the Hub dispatch assembly #33452)
+// and reads the same assistant profile through Store.Setting. Production *db.DB
+// is adapted with usagestore.StoreOf; tests supply a fake implementing usageTaskStore.
+// It is intentionally narrow/read-only.
+type usageTaskStore interface {
+	usageTaskTodoStore
+	usageTaskBucketStore
+}
+
+func (d *Devices) usageTaskStore() (usageTaskStore, bool) {
+	if d == nil || d.opts.Store == nil {
+		return nil, false
+	}
+	if st, ok := d.opts.Store.(usageTaskStore); ok {
+		return st, true
+	}
+	todoSt, ok := d.opts.Store.(usageTaskTodoStore)
+	if !ok {
+		return nil, false
+	}
+	if us := d.resolveUsageStore(); us != nil {
+		return usageTaskStoreAdapter{usageTaskTodoStore: todoSt, usageTaskBucketStore: us}, true
+	}
+	return nil, false
 }
 
 // usageTaskQuery is the parsed, validated request parameters.
