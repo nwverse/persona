@@ -54,7 +54,7 @@ func (n *Node) startCleanup() codexterminal.Cleanup {
 		WaitDriver: n.waitDriver(),
 		Identity:   n.identityReader(),
 		Queue:      &n.failedStarts,
-		Reports:    n.readonlyReports.Make(), PaneGrants: readonlyreport.NewPaneGrants(&n.readonlyReports),
+		Reports:    n.reportGrants.Make(), PaneGrants: readonlyreport.NewPaneGrants(&n.reportGrants),
 		Site: cleanupSite{n},
 	}
 }
@@ -124,7 +124,7 @@ func (p startRecords) WaitContext(ctx context.Context) codexterminal.WaitContext
 }
 
 func (p startRecords) Clearing(ctx context.Context) bool { return clearingSession(ctx) != nil }
-func (p startRecords) Bind(pane, id string)              { p.n.bindPaneSeen(pane, id, time.Now) }
+func (p startRecords) Bind(pane, id string)              { p.n.BindPaneSeen(pane, id, time.Now) }
 func (p startRecords) Alias(id string) string            { return p.n.resolveAlias(id) }
 func (p startRecords) Place(ctx context.Context, l host.Launcher, pane, id string) record.StartPlace {
 	return startPlaceOf(ctx, l, pane, id)
@@ -227,6 +227,11 @@ func (p *reviewStart) Take(pane, id string, claimed bool) (codexterminal.Starter
 }
 
 func (*Node) ReportChannel(token string) codexdaemon.Report { return readonlyreport.NewChannel(token) }
+func (n *Node) UnavailableReason(goos, launcher string, argv []string, mode string, enforced bool) string {
+	return n.reportLaunch().UnavailableReason(goos, launcher, argv, mode, enforced)
+}
+func (n *Node) Issue() (string, error) { return n.reports().Issue() }
+
 func (*Node) RecordChannel(ctx context.Context, verified bool) {
 	readonlyreport.RecordStartChannel(ctx, verified)
 }

@@ -4,18 +4,18 @@ import { pendingPlanCounts } from "../../../lib/pending-plan-counts";
 import { useFeed } from "../../../lib/feed";
 import { chooseAgentRowStyle, chooseAgentSort, useAgentRowStyle, type AgentRowStyle, useAgentSort, useAgentsDisplay, useBotmuxHidden, useHideAgentIntroducedUnread, useSelectiveOnlyUnread, type AgentSort, type AgentsDisplay } from "../../../lib/agents-display";
 import { priorityOrder, priorityTrees, useActivityDates, useActivityPhases, useActivityRanks, useStabilizedActivityOrder } from "../../../lib/agent-sort";
-import { smartAgentOrder, smartPriorityTrees, useSmartFocusRevision } from "../../../lib/smart-agent-sort";
+import { useSmartFocusRevisionLazy as useSmartFocusRevision, useSmartSortModule } from "../../../lib/sidebar-lazy-helpers";
 import { endSplitDrag, startSplitDrag } from "../../../lib/split-drag";
 import { useChannels } from "../../../lib/channel-source";
 import { canMoveConversationToAgents, endPlacementDrag, readPlacementDrag, startPlacementDrag, useActivePlacementDrag } from "../../../lib/conversation-placement";
 import { useSpaceOrder } from "../../../lib/space-order";
-import { arrangePageList, SidebarPageList } from "../../SidebarPageList";
+import { arrangePageList, SidebarPageList } from "../../SidebarPageListLazy";
 import { SidebarRowDisplayButton } from "../../SidebarDisplayControls";
 import { keepAgentsSnapshot, useAgentsSnapshot, type AgentsSnapshot } from "../../../lib/agents-snapshot";
 import { useSidebarEngaged } from "../../../lib/sidebar-engaged";
 import { setChatList, useChatList } from "../../../lib/agent-chat-list";
-import { SectionAdd } from "../../SectionAdd";
-import { AgentsAdd } from "../../agents/AgentsAdd";
+import { SectionAdd } from "../../SectionAddLazy";
+import { AgentsAdd } from "../../agents/AgentsAddLazy";
 import { resolveBotLocateTarget, useHasOmittedBotHomes, useSidebarBotHomes } from "../../agents/bot-homes";
 import { isSidebarAgent } from "../../../lib/sidebar-agent";
 import { launchDisplayEngine } from "../../../lib/new-agent-open";
@@ -60,7 +60,7 @@ import { mergeLeaderCountsWithSubtasks } from "../../../lib/conversation-subtask
 import { useConversationSubtaskStatuses } from "../../use-conversation-subtask-status";
 import { directionExecuting, conversationDirections, hasConversationHomes, secretaryDirection, useDirectionTree } from "../../../lib/direction-tree";
 import { useSidebarConversationTreeEnabled } from "../../../lib/sidebar-conversation-tree";
-import { hasVisibleDirectionChildren, sidebarConversations, SidebarConversationRow, SidebarDirectionRow, SidebarDirectionsSection, SidebarMainChatTasks, type DirectionDragHeaderProps, type SidebarDirectionEntry } from "../../SidebarDirections";
+import { hasVisibleDirectionChildren, sidebarConversations, SidebarConversationRow, SidebarDirectionRow, SidebarDirectionsSection, SidebarMainChatTasks, type DirectionDragHeaderProps, type SidebarDirectionEntry } from "../../SidebarDirectionsLazy";
 import { conversationPage } from "../../../lib/conversation-page";
 import { href, navigate, onLinkClick, routePath, showsSession, type Route } from "../../../lib/router";
 import { useScrollMemory } from "../../../lib/scroll-memory";
@@ -129,14 +129,14 @@ import { BADGE_CLASS, DOT_CLASS, type GoFn, GroupCount, HISTORY_ICON, holdsRow, 
 import { NavPageIcon } from "../../extensions/NavPageIcon";
 import { InGroupFill, InSidebarRoot, NavRow, PersonalAgents, PersonaRow, SessionRow, SidebarConversationsPlacementContext, SidebarFooterLink, SubHeading, UnreadTally, unreadShown, unreadShown as conversationUnread } from "./SidebarRows";
 import { SnapshotMenu, SnapshotNote } from "../../SidebarSnapshot";
-import { GROUP_FILL, groupFill } from "../../SidebarTree";
-import { GroupBranch, LooseSection, MachineSection, OtherConversationsSection, RepoMachineSection, SessionTally, ShellSpaceSection, type SpaceMenuFn, type WorkspaceTreeActions, SpaceSection, TodoTreeView } from "../../SidebarTree";
+import { GROUP_FILL, groupFill } from "../../SidebarTreeLazy";
+import { GroupBranch, LooseSection, MachineSection, OtherConversationsSection, RepoMachineSection, SessionTally, ShellSpaceSection, type SpaceMenuFn, type WorkspaceTreeActions, SpaceSection, TodoTreeView, useSidebarTreeModule } from "../../SidebarTreeLazy";
 import { CollapseButton, PagesTally } from "./SidebarRail";
 import type { PageSection } from "../../../lib/sidebar-pages";
 import { WindowedRows } from "../../WindowedRows";
 import { scoped, useScope, useScoped, useScopedInteractions, useScopedMachines, useScopedTodos } from "../../../lib/current-assistant";
 import { useTodoRead } from "../../../lib/todo-owner-needs";
-import { AssistantSwitcher } from "../../AssistantSwitcher";
+import { AssistantSwitcher } from "../../AssistantSwitcherLazy";
 import { useSidebarTerminalGrace } from "../../sidebar-terminal-grace";
 import { sidebarPending } from "../../sidebar-pending";
 import { usePendingWorkSessions } from "../../sidebar-pending-sessions";
@@ -1978,15 +1978,16 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
   const machineOrder = useMemo(() => machines.map((m) => m.id), [machines]);
   // smart / priority ordering: keep comparator identity stable across session clicks so open GroupedSessions never
   // rebuild their SectionLists or discard loaded pages; smartAgentOrder reads live focus scores on mode/list updates.
+  const boundedSmartMod = useSmartSortModule(sort === "smart" && grouping !== "state");
   const rowOrder = useMemo(
     () => (
-      sort === "smart" && grouping !== "state"
-        ? { compare: smartAgentOrder({ pins, mutes }) }
+      sort === "smart" && grouping !== "state" && boundedSmartMod
+        ? { compare: boundedSmartMod.smartAgentOrder({ pins, mutes }) }
         : sort === "priority" && grouping !== "state"
           ? { compare: priorityOrder() }
           : machineSessionPresentation(machines)
     ),
-    [machines, sort, grouping, pins, mutes],
+    [machines, sort, grouping, pins, mutes, boundedSmartMod],
   );
   const rowNeedsYou = useCallback((s: Session) => s.view ? s.view.counted === true : runtimeNeedsYou(s) && !rowCards(getState().interactions, s.machine_id, s.session_id).heldOnly, []);
   const filterMenu = useAgentFilterMenu();
@@ -2422,6 +2423,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   // drawn as it is, with no word about them
   const todosFailed = !chatList && todosUnread && grouping === "todo" && todosSupported !== false;
   const shownGrouping = todosSupported === false && grouping === "todo" ? "machine" : todosFailed ? "state" : grouping;
+  useSidebarTreeModule(!folded || closing);
   const catalog = useWorkspaceCatalog(shownGrouping === "repo");
   const agentRepos = useAgentReposModule(shownGrouping === "repo");
   const byTodo = shownGrouping === "todo" && !chatList;
@@ -2475,15 +2477,16 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const priorityOn = sort === "priority" && shownGrouping !== "state";
   // the hub's order of the spaces, the iPhone's (#19150): By machine takes it where the hub sends one
   const spaceOrder = useSpaceOrder(priorityOn || smartOn);
+  const smartMod = useSmartSortModule(smartOn);
   const bySmart = useMemo(
-    () => (smartOn ? smartAgentOrder({ pins, mutes, rankOf: activityRanks, dateOf: activityDates }) : undefined),
+    () => (smartOn && smartMod ? smartMod.smartAgentOrder({ pins, mutes, rankOf: activityRanks, dateOf: activityDates }) : undefined),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- focusRev triggers smart comparator refresh when not hovered
-    [smartOn, pins, mutes, activityRanks, activityDates, focusRev],
+    [smartOn, smartMod, pins, mutes, activityRanks, activityDates, focusRev],
   );
   const smartTrees = useMemo(
-    () => (smartOn ? smartPriorityTrees({ pins, mutes, rankOf: activityRanks, dateOf: activityDates }, spaceOrder) : undefined),
+    () => (smartOn && smartMod ? smartMod.smartPriorityTrees({ pins, mutes, rankOf: activityRanks, dateOf: activityDates }, spaceOrder) : undefined),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- focusRev triggers smart tree refresh when not hovered
-    [smartOn, pins, mutes, activityRanks, activityDates, spaceOrder, focusRev],
+    [smartOn, smartMod, pins, mutes, activityRanks, activityDates, spaceOrder, focusRev],
   );
   const priority = useMemo(() => (priorityOn ? priorityTrees(activityRanks, activityDates, spaceOrder) : undefined), [priorityOn, activityRanks, activityDates, spaceOrder]);
   // the rule Forward to takes too while the sidebar has drawn nothing (lib/agent-row-order.ts)

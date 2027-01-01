@@ -86,7 +86,7 @@ func (n *Node) waitDriver() codexterminal.WaitDriver {
 		Exec:        n.execution(),
 		Pool:        n.codexPool,
 		Scan:        &n.waitScan,
-		WaitGrants:  readonlyreport.NewWaitGrants(&n.readonlyReports, n.serveCtx),
+		WaitGrants:  readonlyreport.NewWaitGrants(&n.reportGrants, n.serveCtx),
 		Files:       n,
 		Binding:     n,
 		Rows:        terminalPaneHost{n},
@@ -105,14 +105,14 @@ func (n *Node) PromoteWaiting(w *panes.Wait, thread string) bool {
 	var attached bool
 	if state == nil {
 		n.mu.Lock()
-		grants := readonlyreport.NewWaitGrants(&n.readonlyReports, n.serveCtx) // the look outlasts its connection by a round
+		grants := readonlyreport.NewWaitGrants(&n.reportGrants, n.serveCtx) // the look outlasts its connection by a round
 		attached = n.panes.Promote(grants, w, thread, time.Now())
 		n.mu.Unlock()
 	} else {
 		attached = state.PromoteWait(w, thread, func(promote func(*panes.PaneBook, panes.GrantStore, time.Time)) {
 			n.mu.Lock()
 			defer n.mu.Unlock()
-			grants := readonlyreport.NewWaitGrants(&n.readonlyReports, n.serveCtx)
+			grants := readonlyreport.NewWaitGrants(&n.reportGrants, n.serveCtx)
 			promote(&n.panes, grants, time.Now())
 		})
 	}

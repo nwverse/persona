@@ -100,7 +100,7 @@ func (n Starter) Launch(ctx context.Context, launch host.Launcher, cwd, launcher
 	}
 	runs := n.OwnEffort(ctx, argv, n.Terminal.Environment(launch), cwd, execution)
 	readOnly := codex.ModeIsReadOnly(mode) || execution.EnforceReadonly
-	reason := n.Grants.ReadonlyReportsReasonOn(runtime.GOOS, launcher, argv, mode, execution.EnforceReadonly)
+	reason := n.Grants.UnavailableReason(runtime.GOOS, launcher, argv, mode, execution.EnforceReadonly)
 	if reason != "" && readOnly {
 		n.IO.Logf("codex %s: local read-only reporting channel unavailable: %s", launcher, reason)
 	}
@@ -110,7 +110,7 @@ func (n Starter) Launch(ctx context.Context, launch host.Launcher, cwd, launcher
 	var reportToken string
 	if localReports {
 		var err error
-		if reportToken, err = n.Grants.IssueReadonlyReports(); err != nil {
+		if reportToken, err = n.Grants.Issue(); err != nil {
 			return nil, err
 		}
 		defer func() {
@@ -542,8 +542,8 @@ type ReviewSite interface {
 type StartGrants interface {
 	ReportChannel(string) codexdaemon.Report
 	RecordChannel(context.Context, bool)
-	ReadonlyReportsReasonOn(string, string, []string, string, bool) string
-	IssueReadonlyReports() (string, error)
+	UnavailableReason(string, string, []string, string, bool) string
+	Issue() (string, error)
 }
 
 type waitContext struct {

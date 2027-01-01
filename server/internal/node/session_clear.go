@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -238,7 +239,7 @@ func (n *Node) restartClearedSession(ctx context.Context, site clearSite, owner 
 	mark := owner.releaseForClear(site, p)
 	// The cleared conversation restarts with a fresh session id; drop the old session's in-memory fold "Always"
 	// grants with it (fold_grants.go).
-	n.foldGrants.ClearSession(p.id)
+	n.flow.Folds().ClearSession(p.id)
 
 	retryCtx := context.WithValue(ctx, retryStartKey{}, p.before.Retry())
 	freshCtx := context.WithValue(retryCtx, sessionClearKey{}, p)
@@ -333,7 +334,7 @@ func (c claudeCLI) checkComposer(ctx context.Context, site clearSite, _ *session
 func (c claudeCLI) releaseForClear(site clearSite, p *sessionClearLaunch) string {
 	n := c.n
 	n.mu.Lock()
-	n.panes.ClearPane(n.paneGrants(), site.Agent().PaneID, p.id)
+	n.panes.ClearPane(readonlyreport.NewPaneGrants(&n.reportGrants), site.Agent().PaneID, p.id)
 	mark := n.terminals.Owner(n.state, n.panes.View(), site.Agent())
 	n.mu.Unlock()
 	return mark
@@ -420,7 +421,7 @@ func (c codexCLI) prepareClear(ctx context.Context, site clearSite, p *sessionCl
 		return switchflow.AsSwitchError(err, clearUnsupported)
 	}
 	if argv, _ := n.codexCommands().Launcher(ctx, p.launcher); !codexask.IsWaitID(p.id) {
-		if _, err := n.codexReadonlyArgs(p.launcher, argv, p.mode); err != nil {
+		if _, err := n.reportLaunch().CodexArgs(p.launcher, argv, p.mode); err != nil {
 			return clearUnsupported(err.Error())
 		}
 	}
@@ -445,7 +446,7 @@ func (c codexCLI) checkComposer(ctx context.Context, site clearSite, _ *sessionC
 func (c codexCLI) releaseForClear(site clearSite, p *sessionClearLaunch) string {
 	n := c.n
 	n.mu.Lock()
-	n.panes.ClearPane(n.paneGrants(), site.Agent().PaneID, p.id)
+	n.panes.ClearPane(readonlyreport.NewPaneGrants(&n.reportGrants), site.Agent().PaneID, p.id)
 	mark := n.terminals.Owner(n.state, n.panes.View(), site.Agent())
 	n.mu.Unlock()
 	return mark
@@ -553,7 +554,7 @@ func (c agyCLI) releaseForClear(site clearSite, p *sessionClearLaunch) string {
 	n := c.n
 	n.mu.Lock()
 	known := append(slices.Clone(p.agyCleared), p.agyConversation, panebind.ReportedConversation(site.Agent()))
-	p.agyCleared = n.panes.ClearAgyPane(n.paneGrants(), site.Agent().PaneID, p.id, known...)
+	p.agyCleared = n.panes.ClearAgyPane(readonlyreport.NewPaneGrants(&n.reportGrants), site.Agent().PaneID, p.id, known...)
 	delete(n.agyShown, p.id)
 	mark := n.terminals.Owner(n.state, n.panes.View(), site.Agent())
 	n.mu.Unlock()

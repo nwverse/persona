@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
@@ -23,9 +24,9 @@ func (n *Node) listenOnce(ctx context.Context) (net.Listener, error) {
 		return nil, err
 	}
 	context.AfterFunc(ctx, func() { owner.close(nil) })
-	refreshReadonlySocket(ctx, n, owner, path)
+	readonlyreport.RefreshSocket(ctx, owner, path, n.hookSource(), n.codexPool, n.logger)
 	go owner.serve(ctx, path, n.logf, nil, func(c net.Conn, binding *socketBinding) {
 		go n.serveHookConn(ctx, c, binding)
 	})
-	return owner.binding(path), nil
+	return owner.Binding(path), nil
 }

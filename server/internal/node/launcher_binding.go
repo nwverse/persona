@@ -92,8 +92,8 @@ func (LocalCLI) Fallback(path string, argv []string) ([]string, error) {
 func (LocalCLI) Sandbox(argv, run, env []string) ([]string, []string, sandbox.AgentStatus) {
 	home, _ := os.UserHomeDir()
 	cwd, _ := os.Getwd()
-	inner := func() *sandbox.StatusReason { return codexInnerReason(argv, env, cwd, home) }
-	return wrapAgent("codex-start", home, identity.DataDir(home), cwd, nil, inner, run, env,
+	inner := func() *sandbox.StatusReason { return secgate.CodexInnerReason(argv, env, cwd, home) }
+	return secgate.WrapAgent("codex-start", home, identity.DataDir(home), cwd, nil, inner, run, env,
 		func(format string, a ...any) { codexstart.StartNotef(os.Stderr, format, a...) })
 }
 

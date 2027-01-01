@@ -196,7 +196,7 @@ func countGenuineUserTurns(items []proto.Item) int {
 // timelineImportanceFingerprint asks the models owner for the timeline purpose binding fingerprint that judgments
 // are cached by.
 func (c *Component) timelineImportanceFingerprint(ctx context.Context) (string, error) {
-	return c.host.PurposeModelFingerprint(ctx, models.PurposeTimelineImportance)
+	return c.host.TimelineModels().ModelFingerprint(ctx, models.PurposeTimelineImportance)
 }
 
 func (c *Component) loadHighlightItemMeta(ctx context.Context, machine, session, history string, inputs []proto.UserInputPosition, stars []saved.Star) map[string]db.ConversationItemSummary {

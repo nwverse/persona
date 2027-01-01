@@ -562,6 +562,9 @@ func newRecordingAPIError(code, message string) recordingAPIError {
 }
 
 func writeAPIError(w http.ResponseWriter, status int, code, message string) {
+	if n, ok := w.(interface{ NoteErrorCode(int, string) }); ok {
+		n.NoteErrorCode(status, code)
+	}
 	writeJSON(w, status, newRecordingAPIError(code, message))
 }
 

@@ -99,6 +99,18 @@ export function hostLookColors(rgba) {
   return send(15, rgba);
 }
 
+export function hostNavigation(input) {
+  return project(12, 'navigation', input);
+}
+
+export function hostUsageWindows(input) {
+  return project(12, 'usage_windows', input);
+}
+
+export function hostAgentNames(input) {
+  return project(12, 'agent_names', input);
+}
+
 function project(command, kind, input) {
   // Validate a single JSON document without discarding duplicate keys in the raw host replay.
   JSON.parse(input);

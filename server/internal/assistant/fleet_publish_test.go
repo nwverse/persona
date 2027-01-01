@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
@@ -254,8 +255,8 @@ func TestFleetLogicalIndexUnknownRead(t *testing.T) {
 				s := ft.s
 				if mode.apart {
 					old := proto.Session{MachineID: "mac", SessionID: "archived", Agent: "claude"}
-					if err := store.PutSetting(context.Background(), agentArchivesKey, map[string]agentArchive{
-						runtimeListID("mac", "archived"): {Session: archiveread.KeepSession(archiveread.Snapshot(old)), Archived: true},
+					if err := store.PutSetting(context.Background(), agentarchive.SettingKey, map[string]archiveread.Record{
+						archiveread.RuntimeListID("mac", "archived"): {Session: archiveread.KeepSession(archiveread.Snapshot(old)), Archived: true},
 					}); err != nil {
 						t.Fatal(err)
 					}
@@ -287,7 +288,7 @@ func TestFleetLogicalIndexUnknownRead(t *testing.T) {
 					t.Fatalf("listedSessions returned %v for an unknown list", err)
 				}
 				checkMarks("listedSessions")
-				if _, _, err := s.archivedInventory(context.Background(), "mac"); !errors.Is(err, errUnknownSessionList) {
+				if _, _, err := s.archives().Inventory(context.Background(), "mac"); !errors.Is(err, errUnknownSessionList) {
 					t.Fatalf("archivedInventory returned %v for an unknown list", err)
 				}
 				checkMarks("archivedInventory")

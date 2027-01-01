@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
@@ -227,7 +228,7 @@ func (n *Node) resumeOtherWith(ctx context.Context, id string, st codexResume, t
 			return err
 		}
 	}
-	if argv, err = n.codexReadonlyArgs(st.launcher, argv, st.mode); err != nil {
+	if argv, err = n.reportLaunch().CodexArgs(st.launcher, argv, st.mode); err != nil {
 		return err // Refuse conflicting permissions before creating a workspace, tab or attachment.
 	}
 	argv = codexTaskArgs(codexterminal.ExecutionArgs(argv, n.codexCommands().OwnEffort(ctx, argv, codexPaneEnv(launch), st.cwd, modelswitch.Execution{Model: st.model, Effort: st.effort})), st.instructions)
@@ -267,16 +268,16 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 	}
 	var reportToken string
 	keepReports := false
-	if !st.visitor && n.ReadonlyReportsReasonOn(runtime.GOOS, st.launcher, argv, st.mode, st.readonly) == "" {
+	if !st.visitor && n.reportLaunch().UnavailableReason(runtime.GOOS, st.launcher, argv, st.mode, st.readonly) == "" {
 		var err error
-		reportToken, err = n.IssueReadonlyReports()
+		reportToken, err = n.reports().Issue()
 		if err != nil {
 			return err
 		}
-		argv = codexstart.InsertBeforeDashDash(argv, readonlyReportArgs(n.bin))
+		argv = codexstart.InsertBeforeDashDash(argv, readonlyreport.Args(n.bin))
 		defer func() {
 			if !keepReports {
-				n.readonlyReports.Make().Revoke(reportToken)
+				n.reportGrants.Make().Revoke(reportToken)
 			}
 		}()
 	}
@@ -329,8 +330,8 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 		return err // the tab is closed: no pane to bind
 	}
 	defer typed.Done()
-	n.bindPaneSeen(pane, id, func() time.Time { return time.Time{} }) // the pane runs this thread (kept in its state): no guessing another rollout for it
-	n.panes.BindGrant(n.paneGrants(), reportToken, pane, id, 0)
+	n.BindPaneSeen(pane, id, func() time.Time { return time.Time{} }) // the pane runs this thread (kept in its state): no guessing another rollout for it
+	n.panes.BindGrant(readonlyreport.NewPaneGrants(&n.reportGrants), reportToken, pane, id, 0)
 	if src, ok := n.codexPool.Source(id); ok && src.Home() != "" && n.codexPool != nil {
 		n.codexPool.BindPane(pane, src.Home())
 	}

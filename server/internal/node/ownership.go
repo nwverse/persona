@@ -36,8 +36,8 @@ type paneStart struct {
 	at      time.Time
 }
 
-// noteSessionStart remembers a SessionStart hook from a pane (rule 2).
-func (n *Node) noteSessionStart(pane, id string) {
+// NoteSessionStart remembers a SessionStart hook from a pane (rule 2).
+func (n *Node) NoteSessionStart(pane, id string) {
 	if pane == "" || !validID(id) {
 		return
 	}

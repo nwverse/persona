@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 usage() {
   printf '%s\n' \
-    'Usage: scripts/ci/android.sh [--lane full|lint-core-module|lint-feature-chat|lint-feature-settings|lint-feature-agents|lint-feature-assistant|lint-feature-other|lint-app|lint-platform|lint-spacepro|build-apk|build-guards|test-feature-chat-shots|test-feature-chat-core|test-feature-settings-shots-1|test-feature-settings-shots-2|test-feature-settings-core|test-feature-assistant-shots|test-feature-assistant-core|test-feature-agents|test-feature-other|test-core-hub|test-core-other|test-modules|test-app-debug-shots|test-app-debug-core|test-app-release-shots|test-app-release-core|test-platform-spacepro|core-alone-test-shots|core-alone-test-core|core-alone-lint|hub-edition-core-only|hub-edition-full|compile-release] [--profile]' \
+    'Usage: scripts/ci/android.sh [--lane full|lint-core-module|lint-feature-chat|lint-feature-settings|lint-feature-agents|lint-feature-assistant|lint-feature-other|lint-app|lint-platform|lint-spacepro|build-apk|build-guards|test-feature-chat-shots|test-feature-chat-core|test-feature-settings-shots-1|test-feature-settings-shots-2|test-feature-settings-core|test-feature-assistant-shots-1|test-feature-assistant-shots-2|test-feature-assistant-core|test-feature-agents|test-feature-other|test-core-hub|test-core-other|test-modules|test-app-debug-shots|test-app-debug-core|test-app-release-shots|test-app-release-core|test-platform-spacepro|core-alone-test-shots|core-alone-test-core|core-alone-lint|hub-edition-core-only|hub-edition-full|compile-release] [--profile]' \
     '       scripts/ci/android.sh --help' \
     'Requires Bash, Python 3, timeout (or gtimeout), JAVA_HOME pointing to JDK 21,' \
     'and ANDROID_HOME (or ANDROID_SDK_ROOT) pointing to an installed Android SDK.' \
@@ -17,16 +17,16 @@ usage() {
     'Install the Android Rust targets: rustup target add --toolchain 1.98.0 aarch64-linux-android x86_64-linux-android' \
     'Accept SDK licenses using sdkmanager --licenses if required by your SDK tools.' \
     'Toolchain versions are read from android/gradle/libs.versions.toml.' \
-    'No arguments runs the original complete verification. Thirty-three CI lanes partition every check cleanly:' \
+    'No arguments runs the original complete verification. Thirty-four CI lanes partition every check cleanly:' \
     'nine disjoint lint lanes (lint-core-module, lint-feature-chat, lint-feature-settings, lint-feature-agents, lint-feature-assistant, lint-feature-other, lint-app, lint-platform, lint-spacepro);' \
     'build-apk (debug APK and :app:moduleGuard) and build-guards (parallel checker tests and guards, build-logic :convention:test);' \
-    'seventeen disjoint unit-test lanes (test-feature-chat-shots, test-feature-chat-core, test-feature-settings-shots-1,' \
-    'test-feature-settings-shots-2, test-feature-settings-core, test-feature-assistant-shots, test-feature-assistant-core, test-feature-agents,' \
+    'eighteen disjoint unit-test lanes (test-feature-chat-shots, test-feature-chat-core, test-feature-settings-shots-1,' \
+    'test-feature-settings-shots-2, test-feature-settings-core, test-feature-assistant-shots-1, test-feature-assistant-shots-2, test-feature-assistant-core, test-feature-agents,' \
     'test-feature-other, test-core-hub, test-core-other, test-modules, test-app-debug-shots, test-app-debug-core,' \
     'test-app-release-shots, test-app-release-core, test-platform-spacepro);' \
     'split empty-module-list lanes (core-alone-test-shots, core-alone-test-core, and core-alone-lint); and split disposable real-hub client lanes' \
     '(hub-edition-core-only and hub-edition-full).' \
-    'Together the thirty-three lanes run every included module test once (release unit tests included) and every Android module lint once.' \
+    'Together the thirty-four lanes run every included module test once (release unit tests included) and every Android module lint once.' \
     'compile-release compiles only the Kotlin the release APK compiles (:app:compileReleaseKotlin and the' \
     'modules it depends on), as the PR-time check does (#27133): no NDK, Rust, lint, tests or signing.' \
     '--profile writes Gradle timing reports to android/build/reports/profile/.' \
@@ -72,7 +72,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 case $LANE in
-  full|lint-core-module|lint-feature-chat|lint-feature-settings|lint-feature-agents|lint-feature-assistant|lint-feature-other|lint-app|lint-platform|lint-spacepro|build-apk|build-guards|test-feature-chat-shots|test-feature-chat-core|test-feature-settings-shots-1|test-feature-settings-shots-2|test-feature-settings-core|test-feature-assistant-shots|test-feature-assistant-core|test-feature-agents|test-feature-other|test-core-hub|test-core-other|test-modules|test-app-debug-shots|test-app-debug-core|test-app-release-shots|test-app-release-core|test-platform-spacepro|core-alone-test-shots|core-alone-test-core|core-alone-lint|hub-edition-core-only|hub-edition-full|compile-release) ;;
+  full|lint-core-module|lint-feature-chat|lint-feature-settings|lint-feature-agents|lint-feature-assistant|lint-feature-other|lint-app|lint-platform|lint-spacepro|build-apk|build-guards|test-feature-chat-shots|test-feature-chat-core|test-feature-settings-shots-1|test-feature-settings-shots-2|test-feature-settings-core|test-feature-assistant-shots-1|test-feature-assistant-shots-2|test-feature-assistant-core|test-feature-agents|test-feature-other|test-core-hub|test-core-other|test-modules|test-app-debug-shots|test-app-debug-core|test-app-release-shots|test-app-release-core|test-platform-spacepro|core-alone-test-shots|core-alone-test-core|core-alone-lint|hub-edition-core-only|hub-edition-full|compile-release) ;;
   *) usage >&2; exit 2 ;;
 esac
 

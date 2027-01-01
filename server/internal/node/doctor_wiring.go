@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -92,13 +93,13 @@ func ensureDoctorPorts(opts *doctor.Options) {
 		}
 	}
 	if opts.SandboxOn == nil {
-		opts.SandboxOn = agentSandboxOn
+		opts.SandboxOn = doctor.SandboxOn
 	}
 	if opts.SandboxProbe == nil {
-		opts.SandboxProbe = agentSandboxProbe
+		opts.SandboxProbe = secgate.AgentSandboxProbe
 	}
 	if opts.ReadSandboxStatus == nil {
-		opts.ReadSandboxStatus = sandboxStatusPort
+		opts.ReadSandboxStatus = doctor.ReadSandboxStatus
 	}
 	if opts.CheckAgyHooks == nil {
 		opts.CheckAgyHooks = func(o doctor.Options) doctor.Check { return checkAgyHooks(o) }
@@ -106,16 +107,6 @@ func ensureDoctorPorts(opts *doctor.Options) {
 	if opts.FixAgyHooks == nil {
 		opts.FixAgyHooks = fixAgyHooks
 	}
-}
-
-// sandboxStatusPort adapts the root's richer persisted record to the doctor shape.
-func sandboxStatusPort(dir string) map[string]doctor.SandboxStatus {
-	root := readAgentSandboxStatus(dir)
-	out := make(map[string]doctor.SandboxStatus, len(root))
-	for k, v := range root {
-		out[k] = doctor.SandboxStatus{At: v.At, AgentStatus: v.AgentStatus}
-	}
-	return out
 }
 
 // Node-owned Claude plugin status/fix wiring. The state classification and

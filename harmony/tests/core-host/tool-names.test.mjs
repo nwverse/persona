@@ -67,13 +67,18 @@ test('NativeCore: optional tool hook replays 81/81, survives a partial bind and 
   assert.equal(hook('{"check":"subject","input":null,"input":{}}'), '');
   assert.equal(JSON.parse(hook('{"check":"arguments","input":{"x":{"n":-0.0}}}'))[0].value, '{"n":-0}');
   assert.equal(projectToolNamesOrFallback('{}', JSON.parse, pure), 'Get PR comments');
+  // The real naming fallback can submit a task. Drain it before replacing the fake.
+  await new Promise(resolve => setImmediate(resolve));
   native.coreProjectToolNames = () => { throw new Error('unavailable'); };
   assert.equal(hook(input), '');
   assert.equal(projectToolNamesOrFallback(input, JSON.parse, pure), 'Get PR comments');
+  await new Promise(resolve => setImmediate(resolve));
   native.coreProjectToolNames = () => 'bad JSON';
   assert.equal(projectToolNamesOrFallback(input, JSON.parse, pure), 'Get PR comments');
+  await new Promise(resolve => setImmediate(resolve));
   native.coreProjectToolNames = () => '{}';
   assert.equal(projectToolNamesOrFallback(input, () => undefined, pure), 'Get PR comments');
+  await new Promise(resolve => setImmediate(resolve));
   resetNativeCoreProjections();
   assert.equal(hasCoreProjection('coreProjectToolNames'), false);
   assert.equal(projectToolNamesOrFallback(input, JSON.parse, pure), 'Get PR comments');

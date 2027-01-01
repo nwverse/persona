@@ -102,6 +102,7 @@ const flush = async () => {
 async function load(stored?: string) {
   if (stored !== undefined) localStorage.setItem("persona.startPage", stored);
   const page = await import("./start-page");
+  page.primeNavigationSync(await import("./navigation-sync"));
   const visibilityWrite = await import("./sidebar-visibility-write");
   const hello = async (extra: Record<string, unknown> = {}) => {
     features = Array.isArray(extra.features) ? extra.features : [];
@@ -117,7 +118,7 @@ async function load(stored?: string) {
 // load() can still spend seconds evaluating the graph, and the two-device test calls it three times. No socket is
 // connected, no request is made and no state is asserted here; every test resets these modules before its own load.
 beforeAll(async () => {
-  await Promise.all([import("./start-page"), import("./sidebar-visibility-write"), import("./store"), import("../views/settings/StartPage")]);
+  await Promise.all([import("./start-page"), import("./navigation-sync"), import("./sidebar-visibility-write"), import("./store"), import("../views/settings/StartPage")]);
 });
 
 describe("startRoute", () => {

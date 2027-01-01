@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 // jsdom has no matchMedia (the sidebar's modules read it when they load) and no ResizeObserver (its highlight)
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
@@ -17,6 +17,10 @@ import { reset } from "../lib/store";
 import { clearBinding, resetAllBindings, setBinding, setShortcutEnabled } from "../lib/shortcuts-edit";
 import { useShortcuts } from "../lib/use-shortcuts";
 import { Sidebar, SidebarRail } from "./shell/navigation/Sidebar";
+import { preloadAssistantSwitcher } from "./AssistantSwitcherLazy";
+import { preloadSidebarPageList } from "./SidebarPageListLazy";
+
+beforeAll(() => Promise.all([preloadAssistantSwitcher(), preloadSidebarPageList()]));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

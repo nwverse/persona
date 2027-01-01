@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex/livereply"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -182,9 +183,9 @@ func batch(msg string, index int, final bool, delta string) []byte {
 }
 
 func turnHook(n *Node, event string) {
-	raw, _ := json.Marshal(hookInput{SessionID: liveSession, PromptID: livePrompt, HookEventName: event,
+	raw, _ := json.Marshal(hookwire.Input{SessionID: liveSession, PromptID: livePrompt, HookEventName: event,
 		PermissionMode: "auto", LastAssistantMessage: "Mountain 1."})
-	_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: raw})
+	_, _ = n.hookRequest(context.Background(), sockRequest{Kind: "hook", Input: raw}, nil, nil)
 }
 
 // A reply that ends in a tool call: its lines stream as Claude shows them, a growing session.delta, and stay while the
@@ -284,8 +285,8 @@ func TestLiveReplyEndsAtTheNextPrompt(t *testing.T) {
 	n, _, _, ev := replyNode(t, true)
 	n.displayHook(batch(liveFirst, 0, false, "Sea 1: waves.\n"))
 	ev.wait(t, 1)
-	raw, _ := json.Marshal(hookInput{SessionID: liveSession, PromptID: "0965f16d-0000-4000-8000-000000000009", HookEventName: "UserPromptSubmit", Prompt: "Something else."})
-	_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: raw})
+	raw, _ := json.Marshal(hookwire.Input{SessionID: liveSession, PromptID: "0965f16d-0000-4000-8000-000000000009", HookEventName: "UserPromptSubmit", Prompt: "Something else."})
+	_, _ = n.hookRequest(context.Background(), sockRequest{Kind: "hook", Input: raw}, nil, nil)
 	if got := ev.wait(t, 2); got[1] != "delta:" {
 		t.Fatalf("after the next prompt: %q", got)
 	}
@@ -430,8 +431,8 @@ func TestLiveReplyDoneOnceLandedWhole(t *testing.T) {
 	n.refresh(liveSession, f)
 	ev.wait(t, 4)
 	// the Stop of a turn the batches do not name (a wake's), then the wake
-	raw, _ := json.Marshal(hookInput{SessionID: liveSession, PromptID: "0965f16d-0000-4000-8000-00000000000a", HookEventName: "Stop"})
-	_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: raw})
+	raw, _ := json.Marshal(hookwire.Input{SessionID: liveSession, PromptID: "0965f16d-0000-4000-8000-00000000000a", HookEventName: "Stop"})
+	_, _ = n.hookRequest(context.Background(), sockRequest{Kind: "hook", Input: raw}, nil, nil)
 	appendLines(t, path, endLine("wake"))
 	n.refresh(liveSession, f)
 	got := ev.wait(t, 5)

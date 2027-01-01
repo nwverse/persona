@@ -308,7 +308,7 @@ func TestCodexRewindDismissesPendingPlan(t *testing.T) {
 			f.Mu.Unlock()
 
 			codexRemotePendingPlan(t, c, hub)
-			if !n.activeAsks.Active(id) {
+			if !n.flow.Asks().Active(id) {
 				t.Fatal("expected pending plan card to be active before rewind")
 			}
 
@@ -318,12 +318,12 @@ func TestCodexRewindDismissesPendingPlan(t *testing.T) {
 				if err == nil || f.Count("thread/revert") != 1 {
 					t.Fatalf("expected rewind to fail at thread/revert, got err=%v count=%d", err, f.Count("thread/revert"))
 				}
-				if !n.activeAsks.Active(id) {
+				if !n.flow.Asks().Active(id) {
 					t.Fatal("failed rewind dismissed the pending plan card")
 				}
 
 				answers <- proto.Resolution{Cancel: true}
-				waitFor(t, "canceled plan card cleared", func() bool { return !n.activeAsks.Active(id) })
+				waitFor(t, "canceled plan card cleared", func() bool { return !n.flow.Asks().Active(id) })
 				return
 			}
 			if tc.failAfterSync {
@@ -333,7 +333,7 @@ func TestCodexRewindDismissesPendingPlan(t *testing.T) {
 			} else if err != nil {
 				t.Fatalf("rewind failed: %v", err)
 			}
-			waitFor(t, "plan card withdrawn after rewind", func() bool { return !n.activeAsks.Active(id) })
+			waitFor(t, "plan card withdrawn after rewind", func() bool { return !n.flow.Asks().Active(id) })
 
 			yes := true
 			answers <- proto.Resolution{Approve: &yes}
