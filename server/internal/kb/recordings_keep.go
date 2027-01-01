@@ -38,6 +38,12 @@ func (e *Engine) DeleteRecording(rawID string, now time.Time) (bool, error) {
 		return false, badRecording("id must be a UUID")
 	}
 	st := e.Store
+	deleted := false
+	defer func() {
+		if deleted {
+			st.notifyContextDelete(KindRecording, id)
+		}
+	}()
 	st.recMu.Lock()
 	defer st.recMu.Unlock()
 	t := st.tombstones()
@@ -65,6 +71,7 @@ func (e *Engine) DeleteRecording(rawID string, now time.Time) (bool, error) {
 	e.unindex(KindRecording, []string{id})
 	st.bumpCountsVersion()
 	st.notify(KindRecording, id, "metadata")
+	deleted = true
 	return true, st.publishPrivateSummary(KindRecording, id)
 }
 

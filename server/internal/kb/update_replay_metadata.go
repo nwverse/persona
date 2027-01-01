@@ -29,14 +29,14 @@ const (
 func (s *Store) writeProjectReplayMetadata(project *Project) error {
 	path := s.entityPath(KindProject, project.Slug)
 	var current map[string]json.RawMessage
-	if _, err := readJSON(path, &current); err != nil {
+	if _, err := s.readCodecJSON(path, &current); err != nil {
 		return err
 	}
 	fields := entityMap(project)
 	if applied := current[replayMetadataKey]; applied != nil {
 		fields[replayMetadataKey] = applied
 	}
-	return writeJSON(path, fields)
+	return s.writeEntityJSON(KindProject, project.Slug, path, fields)
 }
 
 func withoutReplayMetadata(raw json.RawMessage) json.RawMessage {

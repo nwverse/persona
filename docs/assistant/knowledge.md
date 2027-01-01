@@ -2280,6 +2280,27 @@ At 396,000 lines (36,000 day files): cold Find 0.25 s → 0.15 s for a rare or a
 has 18 days there, fewer than the first round reads); `kb_search` for an absent word 0.74 s → 0.10 s; the first index takes 2 s and 27 MB. With
 the one repeated line the benchmarks used before, the 4M index is 22 MB and builds in 14 s: measure an index on text that varies.
 
+## Optional storage and context SPIs (`BlobCodec` and `ContextBackend`)
+
+Local plaintext Markdown and JSON files under `~/.persona/data` (with the PostgreSQL index) remain the sole default
+source of truth for self-hosted Persona installations. `server/internal/kbwire` and `server/internal/kb` expose two
+minimal, domain-neutral, disabled-by-default Go interfaces for deployments that want opt-in storage-layer envelope
+codecs or external context indexing without embedding vendor SDKs in Persona Core:
+
+- **`BlobCodec` (`Store.SetBlobCodec`)**: defines `Seal(ctx, scope, aad, plaintext)` and `Open(ctx, scope, aad, ciphertext)`
+  with opaque `KeyScope` tags (`ScopePersonal = "personal"` and `SharedKeyScope(groupID)` producing `"shared:<group_id>"`).
+  The default `IdentityBlobCodec` (and an unset `nil` codec) keeps the unchanged plaintext fast path with zero extra
+  allocation or format change. When configured, core entity metadata (`meta.json`, `<id>.json`) and summaries
+  (`summary.md`) are sealed before atomic temp-file replacement and opened on read with deterministic AAD
+  (`kb/v1/<kind>/<id>/<file>`). Any `Seal` or `Open` error fails closed without corrupting or overwriting existing files.
+- **`ContextBackend` (`Store.SetContextBackend`, `Store.SearchExternalContext`)**: defines post-commit mutation callbacks
+  (`PutEntity(ctx, EntityEnvelope)` and `DeleteEntity(ctx, EntityRef)`) and federated external retrieval
+  (`SearchContext(ctx, ContextQuery)` returning `[]ContextHit`), with `NoopContextBackend` (and unset `nil`) as the
+  zero-overhead default. All `PutEntity` and `DeleteEntity` callbacks run strictly *after* local atomic file commits and
+  *after* every `Store` lock has been released, so external backends cannot deadlock re-entrant reads or affect local
+  crash recovery; callback errors never roll back committed local files and can be observed via
+  `Store.SetContextBackendErrorHandler`.
+
 ## Pages (checked with real data 2026-10-31)
 
 - All six type pills fit in one row (drop icons first, then wrap if needed), not a horizontal scroll view (the navigation bar mistakes it for the page's scroll view, also pushing events offscreen).

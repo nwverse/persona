@@ -66,6 +66,12 @@ func (e *Engine) DeleteProject(slug string, now time.Time) (TrashEntry, error) {
 	}
 	st := e.Store
 	defer st.SearchIndexPurge() // a deleted project's text leaves the search index at its next update
+	var deletedSlugs []string
+	defer func() {
+		for _, s := range deletedSlugs {
+			st.notifyContextDelete(KindProject, s)
+		}
+	}()
 	st.applyMu.Lock()
 	defer st.applyMu.Unlock()
 	p, ok := st.Project(slug)
@@ -184,6 +190,7 @@ func (e *Engine) DeleteProject(slug string, now time.Time) (TrashEntry, error) {
 	}
 	e.unindex(KindProject, append([]string{p.Slug}, entry.Merged...))
 	st.notify(KindProject, p.Slug, "metadata")
+	deletedSlugs = append([]string{p.Slug}, entry.Merged...)
 	st.syncIndexIfRelevant()
 	return entry, nil
 }
@@ -229,6 +236,12 @@ func (e *Engine) RestoreProject(id string) (TrashEntry, error) {
 		return TrashEntry{}, ErrReadOnly
 	}
 	st := e.Store
+	var restoredSlug string
+	defer func() {
+		if restoredSlug != "" {
+			st.notifyContextPut(KindProject, restoredSlug, nil, "", false)
+		}
+	}()
 	st.applyMu.Lock()
 	defer st.applyMu.Unlock()
 	var entry TrashEntry
@@ -310,6 +323,7 @@ func (e *Engine) RestoreProject(id string) (TrashEntry, error) {
 	}
 	e.index(KindProject, p.Slug, p.Name, p.Tagging, p.OneLine, p.Updated)
 	st.notify(KindProject, p.Slug, "metadata")
+	restoredSlug = p.Slug
 	st.syncIndexIfRelevant()
 	return entry, nil
 }

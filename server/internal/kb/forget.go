@@ -291,13 +291,19 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 		}
 	}
 	var forgottenChats, forgottenPeople []string
+	var forgottenItems []EntityRef
 	var syncIndex bool
 	defer func() {
 		for _, id := range forgottenChats {
 			e.Store.noteCommunicationStyle(KindChat, id, false)
+			e.Store.notifyContextDelete(KindChat, id)
 		}
 		for _, id := range forgottenPeople {
 			e.Store.noteCommunicationStyle(KindPerson, id, false)
+			e.Store.notifyContextDelete(KindPerson, id)
+		}
+		for _, ref := range forgottenItems {
+			e.Store.notifyContextDelete(string(ref.Kind), string(ref.ID))
 		}
 		if syncIndex {
 			e.Store.syncIndexIfExists()
@@ -343,6 +349,7 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 					return out, err
 				}
 			}
+			forgottenItems = append(forgottenItems, EntityRef{Kind: ContextEntityKind(kind), ID: ContextEntityID(id)})
 		}
 	}
 	for _, id := range out.Posts {

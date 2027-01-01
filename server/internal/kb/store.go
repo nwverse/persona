@@ -412,6 +412,14 @@ type Store struct {
 	chatFactsIdx chatFactsIndex
 	sources      sourceCatalogCache
 	reads        readIndexes
+
+	// spiMu guards optional, disabled-by-default SPI hooks (spi_hooks.go). It is a leaf lock; hooks are
+	// copied under spiMu.RLock and never invoked while holding any Store lock.
+	spiMu             sync.RWMutex
+	blobCodec         BlobCodec
+	blobScope         func(kind, id, relPath string) KeyScope
+	contextBackend    ContextBackend
+	contextBackendErr func(op string, ref EntityRef, err error)
 }
 
 // MutationVersion returns the store's monotonic write counter for cache invalidation.
@@ -583,6 +591,14 @@ func (s *Store) readMetaStrict(p string, out any) (bool, error) {
 		}
 		return false, err
 	}
+	if codec, _ := s.blobCodecConfig(); codec != nil {
+		if kind, id, file, ok := s.blobTarget(p); ok {
+			raw, err = s.openBlob(kind, id, file, raw)
+			if err != nil {
+				return false, &fs.PathError{Op: "open metadata", Path: p, Err: err}
+			}
+		}
+	}
 	if err := json.Unmarshal(raw, out); err != nil {
 		return false, &fs.PathError{Op: "decode metadata", Path: p, Err: err}
 	}
@@ -609,6 +625,10 @@ func writeFile(p string, data []byte) error {
 	if err := checkSummaryBytes(p, data); err != nil {
 		return err
 	}
+	return writeFileRaw(p, data)
+}
+
+func writeFileRaw(p string, data []byte) error {
 	dir := filepath.Dir(p)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -667,7 +687,7 @@ func (s *Store) PutChat(c *Chat) error { return s.putEntity(KindChat, c.ID, c, &
 
 func (s *Store) Person(id string) (*Person, bool) {
 	var p Person
-	ok, err := readJSON(s.path(KindPerson, id, "meta.json"), &p)
+	ok, err := s.readCodecJSON(s.path(KindPerson, id, "meta.json"), &p)
 	if !ok || err != nil {
 		return nil, false
 	}
@@ -685,7 +705,7 @@ func (s *Store) PersonStrict(id string) (*Person, bool, error) {
 		return nil, false, fmt.Errorf("invalid person id %q", id)
 	}
 	var p Person
-	ok, err := readRegularJSONStrict(s.path(KindPerson, id, "meta.json"), &p)
+	ok, err := s.readCodecJSONStrict(s.path(KindPerson, id, "meta.json"), &p)
 	if err != nil || !ok {
 		return nil, false, err
 	}
@@ -736,7 +756,7 @@ func (s *Store) PutProject(p *Project) error {
 func (s *Store) Item(kind, id string) (*Item, bool) {
 	s.itemFullReads.Add(1)
 	var it Item
-	ok, err := readJSON(filepath.Join(s.Dir, kind, SafeID(id)+".json"), &it)
+	ok, err := s.readCodecJSON(filepath.Join(s.Dir, kind, SafeID(id)+".json"), &it)
 	if !ok || err != nil {
 		return nil, false
 	}
@@ -757,7 +777,7 @@ func (s *Store) ItemStrict(kind, id string) (*Item, bool, error) {
 		return nil, false, fmt.Errorf("invalid item %q/%q", kind, id)
 	}
 	var it Item
-	ok, err := readRegularJSONStrict(filepath.Join(s.Dir, kind, SafeID(id)+".json"), &it)
+	ok, err := s.readCodecJSONStrict(filepath.Join(s.Dir, kind, SafeID(id)+".json"), &it)
 	if err != nil || !ok {
 		return nil, false, err
 	}
@@ -816,7 +836,10 @@ func (s *Store) scanIDs(kind string) ([]string, error) {
 
 // Summary is the compressed context of a chat, person or project ("" when there is none yet).
 func (s *Store) Summary(kind, id string) string {
-	raw, _ := os.ReadFile(s.path(kind, id, "summary.md"))
+	raw, ok, err := s.readSummaryBytes(kind, id)
+	if err != nil || !ok {
+		return ""
+	}
 	return string(raw)
 }
 

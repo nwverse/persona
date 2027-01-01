@@ -129,7 +129,7 @@ func (s *Store) readMeetingViewLocked(id string) (*Meeting, error) {
 
 func (s *Store) readEntityJSON(kind, id string, out any) (bool, error) {
 	if kind != KindRecording {
-		return readJSON(s.entityPath(kind, id), out)
+		return s.readCodecJSON(s.entityPath(kind, id), out)
 	}
 	raw, err := s.recordingRead(id, "meta.json")
 	if err != nil || raw == nil {

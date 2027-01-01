@@ -97,6 +97,7 @@ func (s *Store) removeExpiredDoc(id string, now time.Time, days int) (bool, erro
 	s.metaMu.Unlock()
 	if removed {
 		s.notify(KindDoc, id, "metadata")
+		s.notifyContextDelete(KindDoc, id)
 	}
 	return removed, err
 }

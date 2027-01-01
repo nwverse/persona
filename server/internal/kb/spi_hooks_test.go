@@ -1,0 +1,687 @@
+package kb
+
+import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// testAEADCodec is a standard-library AES-256-GCM BlobCodec keyed by KeyScope.
+type testAEADCodec struct {
+	mu         sync.Mutex
+	keys       map[KeyScope][]byte
+	failSeal   atomic.Bool
+	failOpen   atomic.Bool
+	sealCalls  atomic.Int64
+	openCalls  atomic.Int64
+	seenScopes map[KeyScope]int
+	seenAADs   map[string]int
+}
+
+func newTestAEADCodec(t *testing.T, scopes ...KeyScope) *testAEADCodec {
+	t.Helper()
+	c := &testAEADCodec{
+		keys:       make(map[KeyScope][]byte),
+		seenScopes: make(map[KeyScope]int),
+		seenAADs:   make(map[string]int),
+	}
+	for _, sc := range scopes {
+		key := make([]byte, 32)
+		if _, err := io.ReadFull(rand.Reader, key); err != nil {
+			t.Fatalf("rand key: %v", err)
+		}
+		c.keys[sc] = key
+	}
+	return c
+}
+
+func (c *testAEADCodec) aeadFor(scope KeyScope) (cipher.AEAD, error) {
+	c.mu.Lock()
+	key, ok := c.keys[scope]
+	c.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("unknown key scope %q", scope)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
+func (c *testAEADCodec) Seal(ctx context.Context, scope KeyScope, aad []byte, plaintext []byte) ([]byte, error) {
+	c.sealCalls.Add(1)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !scope.Valid() {
+		return nil, fmt.Errorf("invalid scope %q", scope)
+	}
+	if c.failSeal.Load() {
+		return nil, errors.New("injected seal failure")
+	}
+	aead, err := c.aeadFor(scope)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	c.seenScopes[scope]++
+	c.seenAADs[string(aad)]++
+	c.mu.Unlock()
+	// Prefix with a magic header + nonce + GCM ciphertext+tag so tests can verify ciphertext format cleanly.
+	out := make([]byte, 0, 4+len(nonce)+len(plaintext)+aead.Overhead())
+	out = append(out, 'E', 'N', 'V', '1')
+	out = append(out, nonce...)
+	out = aead.Seal(out, nonce, plaintext, aad)
+	return out, nil
+}
+
+func (c *testAEADCodec) Open(ctx context.Context, scope KeyScope, aad []byte, ciphertext []byte) ([]byte, error) {
+	c.openCalls.Add(1)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !scope.Valid() {
+		return nil, fmt.Errorf("invalid scope %q", scope)
+	}
+	if c.failOpen.Load() {
+		return nil, errors.New("injected open failure")
+	}
+	aead, err := c.aeadFor(scope)
+	if err != nil {
+		return nil, err
+	}
+	headerLen := 4 + aead.NonceSize()
+	if len(ciphertext) < headerLen || string(ciphertext[:4]) != "ENV1" {
+		return nil, errors.New("invalid envelope header")
+	}
+	nonce := ciphertext[4:headerLen]
+	return aead.Open(nil, nonce, ciphertext[headerLen:], aad)
+}
+
+type recordedContextBackend struct {
+	mu            sync.Mutex
+	puts          []EntityEnvelope
+	deletes       []EntityRef
+	searchHits    []ContextHit
+	searchQueries []ContextQuery
+	onPut         func(EntityEnvelope) error
+	onDelete      func(EntityRef) error
+	onSearch      func(context.Context, ContextQuery) ([]ContextHit, error)
+}
+
+func (b *recordedContextBackend) PutEntity(ctx context.Context, env EntityEnvelope) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.puts = append(b.puts, env)
+	cb := b.onPut
+	b.mu.Unlock()
+	if cb != nil {
+		return cb(env)
+	}
+	return nil
+}
+
+func (b *recordedContextBackend) DeleteEntity(ctx context.Context, ref EntityRef) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.deletes = append(b.deletes, ref)
+	cb := b.onDelete
+	b.mu.Unlock()
+	if cb != nil {
+		return cb(ref)
+	}
+	return nil
+}
+
+func (b *recordedContextBackend) SearchContext(ctx context.Context, q ContextQuery) ([]ContextHit, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	b.searchQueries = append(b.searchQueries, q)
+	cb := b.onSearch
+	hits := append([]ContextHit(nil), b.searchHits...)
+	b.mu.Unlock()
+	if cb != nil {
+		return cb(ctx, q)
+	}
+	return hits, nil
+}
+
+func TestKeyScopeValidationAndDefaults(t *testing.T) {
+	if !ScopePersonal.Valid() {
+		t.Fatalf("ScopePersonal must be valid")
+	}
+	shared, err := SharedKeyScope("team-alpha")
+	if err != nil {
+		t.Fatalf("SharedKeyScope(team-alpha): %v", err)
+	}
+	if shared != "shared:team-alpha" || !shared.Valid() {
+		t.Fatalf("unexpected shared scope %q", shared)
+	}
+	for _, bad := range []string{"", " ", "\t", "a\nb", "a\rb", "a\x00b", "a\x7fb"} {
+		if _, err := SharedKeyScope(bad); err == nil {
+			t.Errorf("SharedKeyScope(%q) succeeded, want error", bad)
+		}
+	}
+	for _, badScope := range []KeyScope{"", " ", "shared:", "shared:  ", "personal\n", "personal\x00"} {
+		if badScope.Valid() {
+			t.Errorf("KeyScope(%q).Valid() = true, want false", badScope)
+		}
+	}
+
+	var id IdentityBlobCodec
+	plain := []byte("plaintext-record")
+	sealed, err := id.Seal(context.Background(), ScopePersonal, []byte("aad"), plain)
+	if err != nil || !bytes.Equal(sealed, plain) {
+		t.Fatalf("IdentityBlobCodec.Seal = (%q, %v), want %q", sealed, err, plain)
+	}
+	opened, err := id.Open(context.Background(), ScopePersonal, []byte("aad"), sealed)
+	if err != nil || !bytes.Equal(opened, plain) {
+		t.Fatalf("IdentityBlobCodec.Open = (%q, %v), want %q", opened, err, plain)
+	}
+	if _, err := id.Seal(context.Background(), KeyScope(""), nil, plain); err == nil {
+		t.Fatalf("IdentityBlobCodec.Seal accepted empty scope")
+	}
+
+	var noop NoopContextBackend
+	if err := noop.PutEntity(context.Background(), EntityEnvelope{Kind: KindProject, ID: "p1"}); err != nil {
+		t.Fatalf("NoopContextBackend.PutEntity: %v", err)
+	}
+	if err := noop.DeleteEntity(context.Background(), EntityRef{Kind: KindProject, ID: "p1"}); err != nil {
+		t.Fatalf("NoopContextBackend.DeleteEntity: %v", err)
+	}
+	hits, err := noop.SearchContext(context.Background(), ContextQuery{Query: "test"})
+	if err != nil || hits != nil {
+		t.Fatalf("NoopContextBackend.SearchContext = (%v, %v), want (nil, nil)", hits, err)
+	}
+}
+
+func TestStoreDefaultPlaintextAndNoopUnchanged(t *testing.T) {
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	chat := &Chat{ID: "chat-plain", Source: "mail", SourceID: "m1", Kind: "dm", Name: "Plain Chat", Created: now}
+	if err := st.PutChat(chat); err != nil {
+		t.Fatal(err)
+	}
+	person := &Person{ID: "person-plain", Source: "mail", SourceID: "u1", Name: "Plain Person"}
+	if err := st.PutPerson(person); err != nil {
+		t.Fatal(err)
+	}
+	proj := &Project{Slug: "proj-plain", Name: "Plain Project", Kind: "short", Status: "active", Created: now}
+	if err := st.PutProject(proj); err != nil {
+		t.Fatal(err)
+	}
+	item := &Item{Kind: KindDoc, ID: "doc-plain", Title: "Plain Doc", Content: "plaintext doc body", Seen: now}
+	if err := st.PutItem(item); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSummary(KindProject, "proj-plain", "Plain summary text"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify on-disk bytes remain standard plaintext JSON and Markdown.
+	chatRaw, err := os.ReadFile(st.path(KindChat, "chat-plain", "meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid(chatRaw) || !strings.Contains(string(chatRaw), `"Plain Chat"`) {
+		t.Fatalf("chat meta.json is not plaintext JSON: %q", string(chatRaw))
+	}
+	sumRaw, err := os.ReadFile(st.path(KindProject, "proj-plain", "summary.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(sumRaw) != "Plain summary text\n" {
+		t.Fatalf("summary.md = %q, want plaintext", string(sumRaw))
+	}
+	if got := st.Summary(KindProject, "proj-plain"); got != "Plain summary text\n" {
+		t.Fatalf("Store.Summary = %q", got)
+	}
+	hits, err := st.SearchExternalContext(context.Background(), ContextQuery{Query: "anything"})
+	if err != nil || hits != nil {
+		t.Fatalf("SearchExternalContext without backend = (%v, %v), want (nil, nil)", hits, err)
+	}
+}
+
+func TestStoreBlobCodecAEADRoundTripTamperAndCrossEntityAAD(t *testing.T) {
+	sharedScope, err := SharedKeyScope("workspace-42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	codec := newTestAEADCodec(t, ScopePersonal, sharedScope)
+
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetBlobCodec(codec, func(kind, id, relPath string) KeyScope {
+		if kind == KindProject && id == "shared-proj" {
+			return sharedScope
+		}
+		return ScopePersonal
+	})
+
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.PutChat(&Chat{
+		ID: "chat-secret", Source: "mail", SourceID: "s1", Kind: "dm", Name: "TOPSECRET_CHAT_NAME", Created: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutPerson(&Person{
+		ID: "person-secret", Source: "mail", SourceID: "p1", Name: "TOPSECRET_PERSON_NAME", Note: "confidential note",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutProject(&Project{
+		Slug: "shared-proj", Name: "TOPSECRET_PROJECT_NAME", Kind: "short", Status: "active", Created: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutProject(&Project{
+		Slug: "other-proj", Name: "OTHER_PROJECT_NAME", Kind: "short", Status: "active", Created: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutItem(&Item{
+		Kind: KindDoc, ID: "doc-secret", Title: "TOPSECRET_DOC_TITLE", Content: "TOPSECRET_DOC_BODY", Seen: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSummary(KindProject, "shared-proj", "TOPSECRET_SUMMARY_BODY"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify on-disk files are encrypted and contain none of the plaintext keywords.
+	checks := []struct {
+		path   string
+		secret string
+	}{
+		{st.path(KindChat, "chat-secret", "meta.json"), "TOPSECRET_CHAT_NAME"},
+		{st.path(KindPerson, "person-secret", "meta.json"), "TOPSECRET_PERSON_NAME"},
+		{st.path(KindProject, "shared-proj", "meta.json"), "TOPSECRET_PROJECT_NAME"},
+		{st.entityPath(KindDoc, "doc-secret"), "TOPSECRET_DOC_BODY"},
+		{st.path(KindProject, "shared-proj", "summary.md"), "TOPSECRET_SUMMARY_BODY"},
+	}
+	for _, tc := range checks {
+		raw, err := os.ReadFile(tc.path)
+		if err != nil {
+			t.Fatalf("read %s: %v", tc.path, err)
+		}
+		if !bytes.HasPrefix(raw, []byte("ENV1")) {
+			t.Fatalf("%s does not start with ciphertext header ENV1", tc.path)
+		}
+		if bytes.Contains(raw, []byte(tc.secret)) {
+			t.Fatalf("%s leaked plaintext %q on disk", tc.path, tc.secret)
+		}
+	}
+
+	// Verify reads decrypt transparently (including cold reads via fresh Store with same codec).
+	stCold, err := NewStore(st.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stCold.SetBlobCodec(codec, func(kind, id, relPath string) KeyScope {
+		if kind == KindProject && id == "shared-proj" {
+			return sharedScope
+		}
+		return ScopePersonal
+	})
+
+	if c, ok, err := stCold.ChatStrict("chat-secret"); err != nil || !ok || c.Name != "TOPSECRET_CHAT_NAME" {
+		t.Fatalf("ChatStrict = (%+v, %v, %v)", c, ok, err)
+	}
+	if p, ok, err := stCold.PersonStrict("person-secret"); err != nil || !ok || p.Name != "TOPSECRET_PERSON_NAME" {
+		t.Fatalf("PersonStrict = (%+v, %v, %v)", p, ok, err)
+	}
+	if pr, ok, err := stCold.ProjectStrict("shared-proj"); err != nil || !ok || pr.Name != "TOPSECRET_PROJECT_NAME" {
+		t.Fatalf("ProjectStrict = (%+v, %v, %v)", pr, ok, err)
+	}
+	if it, ok, err := stCold.ItemStrict(KindDoc, "doc-secret"); err != nil || !ok || it.Content != "TOPSECRET_DOC_BODY" {
+		t.Fatalf("ItemStrict = (%+v, %v, %v)", it, ok, err)
+	}
+	if items := stCold.Items(KindDoc); len(items) != 1 || items[0].Title != "TOPSECRET_DOC_TITLE" {
+		t.Fatalf("Items(docs) with codec = %+v", items)
+	}
+	if sum := stCold.Summary(KindProject, "shared-proj"); sum != "TOPSECRET_SUMMARY_BODY\n" {
+		t.Fatalf("Summary = %q", sum)
+	}
+
+	// Verify expected AAD format and scopes were observed.
+	codec.mu.Lock()
+	if codec.seenScopes[sharedScope] == 0 || codec.seenScopes[ScopePersonal] == 0 {
+		t.Fatalf("expected both personal and shared scopes, got %+v", codec.seenScopes)
+	}
+	for _, wantAAD := range []string{
+		"kb/v1/chats/chat-secret/meta.json",
+		"kb/v1/people/person-secret/meta.json",
+		"kb/v1/projects/shared-proj/meta.json",
+		"kb/v1/projects/shared-proj/summary.md",
+		"kb/v1/docs/doc-secret/doc-secret.json",
+	} {
+		if codec.seenAADs[wantAAD] == 0 {
+			t.Fatalf("missing expected AAD %q in %+v", wantAAD, codec.seenAADs)
+		}
+	}
+	codec.mu.Unlock()
+
+	// Verify Seal failure is fail-closed and preserves existing file bytes intact.
+	origBytes, err := os.ReadFile(st.path(KindChat, "chat-secret", "meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	codec.failSeal.Store(true)
+	if err := st.PutChat(&Chat{
+		ID: "chat-secret", Source: "mail", SourceID: "s1", Kind: "dm", Name: "SHOULD_NOT_WRITE", Created: now,
+	}); err == nil {
+		t.Fatalf("PutChat succeeded while Seal failed")
+	}
+	codec.failSeal.Store(false)
+	afterFailBytes, err := os.ReadFile(st.path(KindChat, "chat-secret", "meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(origBytes, afterFailBytes) {
+		t.Fatalf("failed Seal modified existing on-disk file")
+	}
+
+	// Tampering ciphertext causes *Strict methods to fail closed.
+	flipLastByte := func(path string) {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw[len(raw)-1] ^= 0xff
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	flipLastByte(st.path(KindChat, "chat-secret", "meta.json"))
+	stCold.meta.drop(st.path(KindChat, "chat-secret", "meta.json"))
+	if _, _, err := stCold.ChatStrict("chat-secret"); err == nil {
+		t.Fatalf("ChatStrict accepted tampered ciphertext")
+	}
+
+	flipLastByte(st.path(KindPerson, "person-secret", "meta.json"))
+	if _, _, err := stCold.PersonStrict("person-secret"); err == nil {
+		t.Fatalf("PersonStrict accepted tampered ciphertext")
+	}
+
+	flipLastByte(st.entityPath(KindDoc, "doc-secret"))
+	if _, _, err := stCold.ItemStrict(KindDoc, "doc-secret"); err == nil {
+		t.Fatalf("ItemStrict accepted tampered ciphertext")
+	}
+
+	// Cross-entity ciphertext swap (same scope, different entity AAD) must fail closed.
+	if err := st.PutProject(&Project{
+		Slug: "proj-a", Name: "Project A", Kind: "short", Status: "active", Created: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutProject(&Project{
+		Slug: "proj-b", Name: "Project B", Kind: "short", Status: "active", Created: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	projACipher, err := os.ReadFile(st.path(KindProject, "proj-a", "meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(st.path(KindProject, "proj-b", "meta.json"), projACipher, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stCold.meta.drop(st.path(KindProject, "proj-b", "meta.json"))
+	if _, _, err := stCold.ProjectStrict("proj-b"); err == nil {
+		t.Fatalf("ProjectStrict accepted ciphertext copied from another entity (AAD mismatch)")
+	}
+}
+
+func TestStoreContextBackendCallbacksLockFreeAndSearch(t *testing.T) {
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{Store: st}
+	backend := &recordedContextBackend{
+		searchHits: []ContextHit{
+			{Kind: KindProject, ID: "proj-ctx", Title: "Context Project", Snippet: "semantic hit", Score: 0.92, Source: "external-index"},
+		},
+	}
+
+	var reentrantChecks atomic.Int64
+	var errCount atomic.Int64
+	// Re-entering Store read and write-lock paths inside PutEntity/DeleteEntity proves no Store lock is held.
+	backend.onPut = func(env EntityEnvelope) error {
+		switch string(env.Kind) {
+		case KindChat:
+			if c, ok := st.Chat(string(env.ID)); !ok || c == nil {
+				return fmt.Errorf("reentrant Chat(%s) failed", env.ID)
+			}
+		case KindPerson:
+			if p, ok := st.Person(string(env.ID)); !ok || p == nil {
+				return fmt.Errorf("reentrant Person(%s) failed", env.ID)
+			}
+		case KindProject:
+			if p, ok := st.Project(string(env.ID)); !ok || p == nil {
+				return fmt.Errorf("reentrant Project(%s) failed", env.ID)
+			}
+		case KindDoc:
+			if it, ok := st.Item(KindDoc, string(env.ID)); !ok || it == nil {
+				return fmt.Errorf("reentrant Item(%s) failed", env.ID)
+			}
+		}
+		// Explicitly verify metaMu and mu are unlocked by acquiring and releasing them cleanly.
+		st.metaMu.Lock()
+		st.mu.Lock()
+		st.mu.Unlock()
+		st.metaMu.Unlock()
+		reentrantChecks.Add(1)
+		return nil
+	}
+	backend.onDelete = func(ref EntityRef) error {
+		st.metaMu.Lock()
+		st.mu.Lock()
+		st.mu.Unlock()
+		st.metaMu.Unlock()
+		_ = st.IDs(string(ref.Kind))
+		reentrantChecks.Add(1)
+		return nil
+	}
+
+	st.SetContextBackend(backend)
+	st.SetContextBackendErrorHandler(func(op string, ref EntityRef, err error) {
+		errCount.Add(1)
+	})
+
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.PutChat(&Chat{
+		ID: "chat-ctx", Source: "mail", SourceID: "c1", Connector: "conn-1", Kind: "dm", Name: "Ctx Chat", Created: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutPerson(&Person{
+		ID: "person-ctx", Source: "mail", SourceID: "p1", Connector: "conn-1", Name: "Ctx Person",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutProject(&Project{
+		Slug: "proj-ctx", Name: "Ctx Project", Kind: "short", Status: "active", Created: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutItem(&Item{
+		Kind: KindDoc, ID: "doc-ctx", Source: "conn-1", Title: "Ctx Doc", Content: "hello world", Seen: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSummary(KindProject, "proj-ctx", "Updated context summary"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Delete paths: DeleteProject and ForgetSource.
+	if _, err := eng.DeleteProject("proj-ctx", now.Add(time.Minute)); err != nil {
+		t.Fatalf("DeleteProject: %v", err)
+	}
+	if _, err := eng.ForgetSource("conn-1"); err != nil {
+		t.Fatalf("ForgetSource: %v", err)
+	}
+
+	backend.mu.Lock()
+	puts := append([]EntityEnvelope(nil), backend.puts...)
+	deletes := append([]EntityRef(nil), backend.deletes...)
+	backend.mu.Unlock()
+
+	if errCount.Load() != 0 {
+		t.Fatalf("unexpected callback errors: %d", errCount.Load())
+	}
+	if reentrantChecks.Load() < 8 {
+		t.Fatalf("expected >=8 lock-free reentrant callback checks, got %d", reentrantChecks.Load())
+	}
+
+	seenPut := map[string]bool{}
+	var sawSummary bool
+	for _, env := range puts {
+		seenPut[string(env.Kind)+"/"+string(env.ID)] = true
+		if env.Kind == KindProject && env.ID == "proj-ctx" && strings.Contains(env.Summary, "Updated context summary") {
+			sawSummary = true
+		}
+	}
+	for _, want := range []string{"chats/chat-ctx", "people/person-ctx", "projects/proj-ctx", "docs/doc-ctx"} {
+		if !seenPut[want] {
+			t.Errorf("missing PutEntity callback for %s (got %+v)", want, seenPut)
+		}
+	}
+	if !sawSummary {
+		t.Errorf("expected PutSummary callback to carry summary text, got %+v", puts)
+	}
+
+	seenDelete := map[string]bool{}
+	for _, ref := range deletes {
+		seenDelete[string(ref.Kind)+"/"+string(ref.ID)] = true
+	}
+	for _, want := range []string{"projects/proj-ctx", "chats/chat-ctx", "people/person-ctx", "docs/doc-ctx"} {
+		if !seenDelete[want] {
+			t.Errorf("missing DeleteEntity callback for %s (got %+v)", want, seenDelete)
+		}
+	}
+
+	// Verify backend error never rolls back local committed file and reaches error handler.
+	backend.mu.Lock()
+	backend.onPut = func(EntityEnvelope) error { return errors.New("backend unavailable") }
+	backend.mu.Unlock()
+	if err := st.PutProject(&Project{
+		Slug: "proj-keep", Name: "Keep Local", Kind: "short", Status: "active", Created: now,
+	}); err != nil {
+		t.Fatalf("PutProject failed when ContextBackend returned error: %v", err)
+	}
+	if errCount.Load() != 1 {
+		t.Fatalf("expected error handler to observe 1 error, got %d", errCount.Load())
+	}
+	if pr, ok := st.Project("proj-keep"); !ok || pr.Name != "Keep Local" {
+		t.Fatalf("local committed project missing after callback error: (%+v, %v)", pr, ok)
+	}
+
+	// SearchExternalContext happy path and context cancellation.
+	hits, err := st.SearchExternalContext(context.Background(), ContextQuery{
+		Query: "semantic",
+		Kinds: []ContextEntityKind{KindProject},
+		Limit: 5,
+	})
+	if err != nil || len(hits) != 1 || hits[0].ID != "proj-ctx" {
+		t.Fatalf("SearchExternalContext = (%+v, %v)", hits, err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := st.SearchExternalContext(canceledCtx, ContextQuery{Query: "semantic"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SearchExternalContext(canceled) = %v, want context.Canceled", err)
+	}
+}
+
+func TestStoreSPIHooksConcurrentRace(t *testing.T) {
+	codec := newTestAEADCodec(t, ScopePersonal)
+	backend := &recordedContextBackend{
+		searchHits: []ContextHit{{Kind: KindProject, ID: "p0", Title: "P0", Score: 1.0}},
+	}
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetBlobCodec(codec, nil)
+	st.SetContextBackend(backend)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	const workers = 6
+	const iters = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*iters*3)
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			slug := fmt.Sprintf("race-proj-%d", id)
+			for i := 0; i < iters; i++ {
+				if err := st.PutProject(&Project{
+					Slug:    slug,
+					Name:    fmt.Sprintf("Project %d-%d", id, i),
+					Kind:    "short",
+					Status:  "active",
+					Created: now,
+				}); err != nil {
+					errs <- err
+					return
+				}
+				if err := st.PutSummary(KindProject, slug, fmt.Sprintf("summary %d-%d", id, i)); err != nil {
+					errs <- err
+					return
+				}
+				if pr, ok, err := st.ProjectStrict(slug); err != nil || !ok || pr == nil {
+					errs <- fmt.Errorf("ProjectStrict(%s) = (%v, %v, %v)", slug, pr, ok, err)
+					return
+				}
+				if sum := st.Summary(KindProject, slug); !strings.HasPrefix(sum, "summary ") {
+					errs <- fmt.Errorf("Summary(%s) = %q", slug, sum)
+					return
+				}
+				if _, err := st.SearchExternalContext(context.Background(), ContextQuery{Query: slug, Limit: 2}); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if codec.sealCalls.Load() == 0 || codec.openCalls.Load() == 0 {
+		t.Fatalf("expected non-zero codec calls, got seal=%d open=%d", codec.sealCalls.Load(), codec.openCalls.Load())
+	}
+}
