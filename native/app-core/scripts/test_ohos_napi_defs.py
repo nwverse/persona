@@ -32,6 +32,7 @@ RECORDS = [
     "function coreProjectSidebarChats(input: string): string",
     "function coreProjectFoldChanges(input: string): string",
     "function coreProjectFoldSources(input: string): string",
+    "function coreProjectBackgroundFold(input: string): string",
     "function coreProjectSessionSearch(input: string): string",
     "function coreProjectChatSearch(input: string): string",
     "function coreProjectInbox(input: string): string",

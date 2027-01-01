@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/feed"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/senders"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -395,7 +396,7 @@ func TestInboxSuggestionSelectedSenderDispatchRetryAndGuards(t *testing.T) {
 		}
 		lastRow, lt := st.lastAudit()
 		if lastRow.Connector != "larkcli" || lastRow.Action != "message_send" || lastRow.MessageRef != "om_example_user_1" ||
-			lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceSuggestion || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" || lastRow.Authored != "model" ||
+			lt["kind"] != "user_direct" || lt["surface"] != senders.SurfaceSuggestion || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" || lastRow.Authored != "model" ||
 			lastRow.ToneCard != "tc_00000000000000f3" || lastRow.ToneCardVersion != 2 || st.audit[len(st.audit)-2].ToneCard != "" { // the suggestion's card (#28985); the bot's attempt none
 			t.Fatalf("suggestion SentAsUser row = %+v let_through=%v", lastRow, lt)
 		}
@@ -532,7 +533,7 @@ func TestInboxReplySelectedSenderDispatchAndLegacyCompat(t *testing.T) {
 			t.Fatalf("reply outbound req = %+v", sent)
 		}
 		lastRow, lt := st.lastAudit()
-		if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceReply || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" || lastRow.Authored != "owner" ||
+		if lt["kind"] != "user_direct" || lt["surface"] != senders.SurfaceReply || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" || lastRow.Authored != "owner" ||
 			lastRow.ToneCard != "" || lastRow.ToneCardVersion != 0 {
 			t.Fatalf("reply SentAsUser let_through = %v, authored %q, card %q", lt, lastRow.Authored, lastRow.ToneCard)
 		}
@@ -618,7 +619,7 @@ func TestInboxHandoffCardSelectedSender(t *testing.T) {
 		t.Fatalf("handoff outbound req = %+v", sent)
 	}
 	lastRow, lt := st.lastAudit()
-	if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceHandoff || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" ||
+	if lt["kind"] != "user_direct" || lt["surface"] != senders.SurfaceHandoff || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" ||
 		lastRow.Authored != "model_edited" || lastRow.ToneCard != "tc_00000000000000f4" || lastRow.ToneCardVersion != 5 { // the suggestion, edited (#28305), with its card (#28985)
 		t.Fatalf("handoff SentAsUser let_through = %v, authored %q, card %q", lt, lastRow.Authored, lastRow.ToneCard)
 	}
@@ -814,7 +815,7 @@ func TestInboxTaskDraftCardSelectedSender(t *testing.T) {
 		t.Fatalf("card reply did not send or mark card sent: sent=%d", len(larkCLI.sentList()))
 	}
 	lastRow, lt := st.lastAudit()
-	if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceTaskDraft || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" ||
+	if lt["kind"] != "user_direct" || lt["surface"] != senders.SurfaceTaskDraft || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" ||
 		lastRow.Authored != "model_edited" || lastRow.ToneCard != "tc_00000000000000f1" || lastRow.ToneCardVersion != 3 { // the card's draft, edited (#28305), with the twin's card (#28985)
 		t.Fatalf("task_draft SentAsUser let_through = %v, authored %q, card %q", lt, lastRow.Authored, lastRow.ToneCard)
 	}
@@ -877,7 +878,7 @@ func TestInboxLegacyReplyPolicyPassthroughWithSelectedSender(t *testing.T) {
 		t.Fatalf("policy mirror outbound req = %+v", sent)
 	}
 	lastRow, lt := st.lastAudit()
-	if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceReply || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" || lastRow.Authored != "model" ||
+	if lt["kind"] != "user_direct" || lt["surface"] != senders.SurfaceReply || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" || lastRow.Authored != "model" ||
 		lastRow.ToneCard != "tc_00000000000000f5" || lastRow.ToneCardVersion != 4 {
 		t.Fatalf("policy mirror SentAsUser let_through = %v, authored %q, card %q (the suggestion's, #28305, #28985)", lt, lastRow.Authored, lastRow.ToneCard)
 	}

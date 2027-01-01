@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/post"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -73,7 +74,7 @@ func TestInboxPostSharedDatabaseOrdersExistingCommit(t *testing.T) {
 	}
 	posted, deleted := make(chan error, 1), make(chan error, 1)
 	go func() {
-		_, err := blue.postToInbox(ctx, "server", "work-0000-0000", inboxPostArgs{Title: "Already committed result", Summary: "inbox-commit-control", Reason: "owner asked"}, time.Now())
+		_, _, err := blue.inbox.posts.Post(ctx, "server", "work-0000-0000", post.NewArgs("Already committed result", "inbox-commit-control", "", "owner asked", ""), time.Now())
 		posted <- err
 	}()
 	waitFor(t, "Inbox transaction at its database barrier", func() bool {
@@ -129,10 +130,10 @@ func TestInboxPostSharedDatabaseCannotCommitAfterDeletion(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
 			const machine, id, private = "server", "work-0000-0000", "late-private-result"
-			var prior inboxPosted
+			var priorID string
 			if saved {
 				var err error
-				prior, err = green.postToInbox(ctx, machine, id, inboxPostArgs{Title: "Saved result", Summary: "saved before deletion", Reason: "owner asked"}, time.Now())
+				priorID, _, err = green.inbox.posts.Post(ctx, machine, id, post.NewArgs("Saved result", "saved before deletion", "", "owner asked", ""), time.Now())
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -147,7 +148,7 @@ func TestInboxPostSharedDatabaseCannotCommitAfterDeletion(t *testing.T) {
 			blue.setStore(func() Store { return overrideDB(st.DB, st) })
 			done := make(chan error, 1)
 			go func() {
-				_, err := blue.postToInbox(ctx, machine, id, inboxPostArgs{Title: private, Summary: private, Reason: "late callback"}, time.Now())
+				_, _, err := blue.inbox.posts.Post(ctx, machine, id, post.NewArgs(private, private, "", "late callback", ""), time.Now())
 				done <- err
 			}()
 			select {
@@ -180,11 +181,11 @@ func TestInboxPostSharedDatabaseCannotCommitAfterDeletion(t *testing.T) {
 			blue.inbox.Release()
 			if saved {
 				var raw []byte
-				if err := database.QueryRow(ctx, `SELECT data FROM inbox_items WHERE id=$1`, prior.id).Scan(&raw); err != nil || !strings.Contains(string(raw), "saved before deletion") {
+				if err := database.QueryRow(ctx, `SELECT data FROM inbox_items WHERE id=$1`, priorID).Scan(&raw); err != nil || !strings.Contains(string(raw), "saved before deletion") {
 					t.Errorf("previously saved derived row changed: %s %v", raw, err)
 				}
 			}
-			if _, err := blue.postToInbox(ctx, machine, "main-0000-0000", inboxPostArgs{Title: "Live control", Summary: "ordinary post", Reason: "owner asked"}, time.Now()); err != nil {
+			if _, _, err := blue.inbox.posts.Post(ctx, machine, "main-0000-0000", post.NewArgs("Live control", "ordinary post", "", "owner asked", ""), time.Now()); err != nil {
 				t.Fatalf("ordinary conversation was blocked: %v", err)
 			}
 		})
@@ -199,7 +200,7 @@ func TestInboxPostSharedDatabaseDoesNotExposePendingPost(t *testing.T) {
 			defer cancel()
 			const private = "uncommitted-private-post"
 			if saved {
-				if _, err := green.postToInbox(ctx, "server", "work-0000-0000", inboxPostArgs{Title: "Saved result", Summary: "previous derived result", Reason: "owner asked"}, time.Now()); err != nil {
+				if _, _, err := green.inbox.posts.Post(ctx, "server", "work-0000-0000", post.NewArgs("Saved result", "previous derived result", "", "owner asked", ""), time.Now()); err != nil {
 					t.Fatal(err)
 				}
 				blue.inbox.look().SetLoaded(false)
@@ -228,7 +229,7 @@ func TestInboxPostSharedDatabaseDoesNotExposePendingPost(t *testing.T) {
 			blue.setStore(func() Store { return overrideDB(st.DB, st) })
 			posted := make(chan error, 1)
 			go func() {
-				_, err := blue.postToInbox(ctx, "server", "work-0000-0000", inboxPostArgs{Title: private, Summary: private, Reason: "late callback"}, time.Now())
+				_, _, err := blue.inbox.posts.Post(ctx, "server", "work-0000-0000", post.NewArgs(private, private, "", "late callback", ""), time.Now())
 				posted <- err
 			}()
 			select {
@@ -300,7 +301,7 @@ func TestInboxPostDetachedCommitPreservesConcurrentReadAndNotes(t *testing.T) {
 			blue, green, database := sharedDeletionServices(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
-			prior, err := green.postToInbox(ctx, "server", "work-0000-0000", inboxPostArgs{Title: "Saved result", Summary: "previous result", Reason: "owner asked"}, time.Now())
+			priorID, _, err := green.inbox.posts.Post(ctx, "server", "work-0000-0000", post.NewArgs("Saved result", "previous result", "", "owner asked", ""), time.Now())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -316,7 +317,7 @@ func TestInboxPostDetachedCommitPreservesConcurrentReadAndNotes(t *testing.T) {
 			blue.setStore(func() Store { return overrideDB(st.DB, st) })
 			posted := make(chan error, 1)
 			go func() {
-				_, err := blue.postToInbox(ctx, "server", "work-0000-0000", inboxPostArgs{Title: "New post", Summary: "next-result-body", Reason: "owner asked"}, time.Now())
+				_, _, err := blue.inbox.posts.Post(ctx, "server", "work-0000-0000", post.NewArgs("New post", "next-result-body", "", "owner asked", ""), time.Now())
 				posted <- err
 			}()
 			select {
@@ -336,7 +337,7 @@ func TestInboxPostDetachedCommitPreservesConcurrentReadAndNotes(t *testing.T) {
 				t.Fatal(ctx.Err())
 			}
 			blue.inbox.Hold()
-			live := blue.inbox.look().Items()[prior.id]
+			live := blue.inbox.look().Items()[priorID]
 			if live == nil {
 				blue.inbox.Release()
 				t.Fatal("missing existing derived row")
@@ -365,7 +366,7 @@ func TestInboxPostDetachedCommitPreservesConcurrentReadAndNotes(t *testing.T) {
 				t.Fatal(ctx.Err())
 			}
 			var raw []byte
-			if err := database.QueryRow(ctx, `SELECT data FROM inbox_items WHERE id=$1`, prior.id).Scan(&raw); err != nil {
+			if err := database.QueryRow(ctx, `SELECT data FROM inbox_items WHERE id=$1`, priorID).Scan(&raw); err != nil {
 				t.Fatal(err)
 			}
 			var final record.InboxItem

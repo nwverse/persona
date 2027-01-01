@@ -121,7 +121,7 @@ func (n *Node) codexThreadUnheld(ctx context.Context, id string, src codexdaemon
 func (n *Node) codexStopUnheld(ctx context.Context, id string, src codexdaemon.Source, opaqueUnregistered bool) bool {
 	lockHeld := func(s codexdaemon.Source) bool { return n.codexWriterLockHeldIn(s, nil) }
 	if !opaqueUnregistered {
-		return n.codexPool.ThreadUnheld(ctx, id, src, func() bool { return n.runtimes.holdsNativeThread(id, src.Thread()) },
+		return n.codexPool.ThreadUnheld(ctx, id, src, func() bool { return n.runtimes.HoldsNativeThread(id, src.Thread()) },
 			lockHeld, func() bool { writers, err := n.takeoverWriters(src); return err == nil && len(writers) == 0 })
 	}
 	var writersOverride func(codexdaemon.Source) (bool, bool)
@@ -131,6 +131,6 @@ func (n *Node) codexStopUnheld(ctx context.Context, id string, src codexdaemon.S
 			return err == nil && len(w) == 0, true
 		}
 	}
-	return n.codexPool.OpaqueUnheld(ctx, id, n.runtimes.retainedCodexHomes(),
-		func(legacy string, homes []string) bool { return n.runtimes.holdsCodexThread(id, "", legacy, homes) }, lockHeld, writersOverride)
+	return n.codexPool.OpaqueUnheld(ctx, id, n.runtimes.RetainedCodexHomes(),
+		func(legacy string, homes []string) bool { return n.runtimes.HoldsCodexThread(id, "", legacy, homes) }, lockHeld, writersOverride)
 }

@@ -6,13 +6,16 @@ import json
 from pathlib import Path
 
 from tag_release import advance_latest
+import release_pr
 
 
 def promote_stable(repository, tag, manifest_path, plan_path, gh="gh"):
     plan = json.loads(plan_path.read_text())
     digests = {item["name"]: item["sha256"] for item in plan["artifacts"]}
-    if not plan["pr"] or digests.get("latest.json") != hashlib.sha256(manifest_path.read_bytes()).hexdigest():
+    raw_manifest = manifest_path.read_bytes()
+    if not plan["pr"] or digests.get("latest.json") != hashlib.sha256(raw_manifest).hexdigest():
         raise ValueError("stable manifest differs from the verified publication plan")
+    release_pr.verify_manifest_supersedes(json.loads(raw_manifest), plan.get("supersedes"))
     return advance_latest(repository, tag, manifest_path, plan, gh)
 
 

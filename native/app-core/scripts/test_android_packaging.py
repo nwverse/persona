@@ -91,6 +91,8 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'persona_core_project_fold_changes',
                                'Java_persona_core_rustcore_NativeBridge_projectFoldSources',
                                'persona_core_project_fold_sources',
+                               'Java_persona_core_rustcore_NativeBridge_projectBackgroundFold',
+                               'persona_core_project_background_fold',
                                'Java_persona_core_rustcore_NativeBridge_projectSessionSearch',
                                'persona_core_project_session_search',
                                'Java_persona_core_rustcore_NativeBridge_projectChatSearch',

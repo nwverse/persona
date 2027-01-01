@@ -24,6 +24,8 @@ import (
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc/osproctest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -826,26 +828,26 @@ func TestWatchFollowsASessionTheListMissed(t *testing.T) {
 // A runtime in a named session's pane (pi's extension) names it qualified; its row joins the herdr pane's, and a
 // pane in the node's own session is taken without the session.
 func TestRuntimePanesOfNamedSessions(t *testing.T) {
-	reg := &runtimeRegistry{conns: map[int]*runtimeConn{1: {
-		sessions: []proto.Session{{SessionID: "s1", Status: proto.StatusIdle}, {SessionID: "s2", Status: proto.StatusIdle}},
-		panes:    map[string]string{"s1": "@build:w4:p1", "s2": "@work:w4:p1"},
-	}}}
+	reg := newRuntimeDir()
+	h := linkRuntime(t, reg, nil, 0, runtimewire.Hello{Runtime: "pi"})
+	rows := []proto.Session{{SessionID: "s1", Status: proto.StatusIdle}, {SessionID: "s2", Status: proto.StatusIdle}}
+	reg.TakeSessionList(h, runtimeowner.NewListPush(rows).WithNotes(runtimeowner.NewRowNotes().WithPanes(map[string]string{"s1": "@build:w4:p1", "s2": "@work:w4:p1"})), nil)
 	own := func(p string) string { return strings.TrimPrefix(p, "@work:") }
 	for pane, want := range map[string]string{"@build:w4:p1": "s1", "w4:p1": "s2", "@review:w4:p1": ""} {
-		if got := reg.sessionInPane(pane, own); got != want {
+		if got := reg.SessionInPane(pane, own); got != want {
 			t.Errorf("sessionInPane(%q) = %q, want %q", pane, got, want)
 		}
 	}
 	// An extension that does not name the session sends HERDR_PANE_ID bare: on a node of its own session (where a bare
 	// pane from a client is the default server's) it still joins the pane of the same id.
-	reg.conns[1].panes = map[string]string{"s1": "w4:p1"}
+	reg.TakeSessionList(h, runtimeowner.NewListPush(rows).WithNotes(runtimeowner.NewRowNotes().WithPanes(map[string]string{"s1": "w4:p1"})), nil)
 	ownSession := func(p string) string {
 		if rest, ok := strings.CutPrefix(p, "@work:"); ok {
 			return rest
 		}
 		return "@default:" + p
 	}
-	if got := reg.sessionInPane("w4:p1", ownSession); got != "s1" {
+	if got := reg.SessionInPane("w4:p1", ownSession); got != "s1" {
 		t.Errorf("a bare hint on a node of its own session: %q, want s1", got)
 	}
 }

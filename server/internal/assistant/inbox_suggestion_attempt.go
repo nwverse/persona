@@ -7,6 +7,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/senders"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
@@ -49,9 +50,9 @@ func suggestionSendOnly(ctx context.Context) bool {
 func (s *Service) confirmSuggestionReply(ctx context.Context, id string, answer ledger.Response, in suggestionReq, judged *record.InboxReplyPolicySnapshot, judgeErr error) (record.InboxItem, bool, error) {
 	clientID := inboxcontext.SuggestionConfirmClientID(in.ClientID, id, in.Version, in.AcknowledgeTarget, validClientID, namedClientID)
 	approved := in.SelectedSender
-	existing := inboxSelectedSenderFromCtx(ctx)
+	existing := senders.FromContext(ctx)
 	if approved == "" && existing != nil {
-		approved = existing.key
+		approved = existing.Key()
 	}
 	c, out, err := s.inbox.ConfirmReply(ctx, id, answer, ledger.NewReplyRequest(clientID, in.Changes, in.SelectedSender, approved))
 	if c == nil {
@@ -59,12 +60,12 @@ func (s *Service) confirmSuggestionReply(ctx context.Context, id string, answer 
 	}
 	if subject, ask := c.Subject(); ask && err == nil {
 		if judged == nil && judgeErr == nil {
-			judged, judgeErr = s.gateReplyPolicySend(ctx, c.Policy(), subject, c.Text())
+			judged, judgeErr = s.inbox.replyPolicy.GateSend(ctx, c.Policy(), subject, c.Text())
 		}
 		fresh, freshErr := s.inboxConfigFresh(ctx)
 		out, err = c.Authorize(ctx, judged, judgeErr, ledger.NewReplyRules(fresh.ReplyPolicy, fresh.Visibility), freshErr)
 	}
-	var sender *inboxSelectedSender
+	var sender *senders.Selection
 	if to, chosen := c.Destination(); chosen && err == nil {
 		var transport *record.ReplyTransport
 		if sender, transport, err = s.prepareSelectedReply(ctx, c, to, in.SelectedSender); err != nil {
@@ -94,13 +95,13 @@ func (s *Service) confirmSuggestionReply(ctx context.Context, id string, answer 
 
 // prepareSelectedReply renders the reply as the chosen sender puts it out. The transport is nil when that send was
 // delivered before: only the item is still to be settled.
-func (s *Service) prepareSelectedReply(ctx context.Context, c *ledger.Confirmation, to record.ReplyDestination, key proto.SenderKey) (*inboxSelectedSender, *record.ReplyTransport, error) {
+func (s *Service) prepareSelectedReply(ctx context.Context, c *ledger.Confirmation, to record.ReplyDestination, key proto.SenderKey) (*senders.Selection, *record.ReplyTransport, error) {
 	state, err := s.userDirectSendState(ctx, replySendID(c.ID(), c.Text(), c.ClientID(), nil, c.Mentions()...))
 	switch {
 	case err != nil:
 		return nil, nil, record.ErrReplyUnrecorded()
 	case state == db.SendStateDelivered:
-		return &inboxSelectedSender{key: key}, nil, nil
+		return senders.NewSelection(key), nil, nil
 	case state != "":
 		return nil, nil, record.ErrReplyInDoubt()
 	}
@@ -108,7 +109,7 @@ func (s *Service) prepareSelectedReply(ctx context.Context, c *ledger.Confirmati
 	if err != nil {
 		return nil, nil, record.ErrInvalidSender
 	}
-	chosen, err := s.resolveSelectedInboxSender(ctx, to, c.Text(), mentions, key)
+	chosen, err := s.inboxSenders().Resolve(ctx, to, c.Text(), mentions, key, senders.Expected(ctx))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -121,25 +122,25 @@ func (s *Service) prepareSelectedReply(ctx context.Context, c *ledger.Confirmati
 		replyTo = ""
 	}
 	hash := outboundvoice.ComputeInboxTransportPayloadHash(chosen.Connector, chosen.OptionKey, to.Channel(), cmp.Or(chosen.DispatchTarget, to.Target()), chosen.ResolvedTarget, replyTo, to.InThread(), send, mentions, visiblewrite.RendererVersionV1)
-	return &inboxSelectedSender{key: key, spec: to, resolved: &chosen}, record.NewReplyTransport(hash, send, send, mentions), nil
+	return senders.NewResolvedSelection(key, to, chosen), record.NewReplyTransport(hash, send, send, mentions), nil
 }
 
 // sendConfirmedReply sends the stored attempt through the shared reply path, which leaves the item to the settlement.
-func (s *Service) sendConfirmedReply(ctx context.Context, c *ledger.Confirmation, sender, existing *inboxSelectedSender, policy *assistantwire.InboxReplyPolicyConfig) error {
+func (s *Service) sendConfirmedReply(ctx context.Context, c *ledger.Confirmation, sender, existing *senders.Selection, policy *assistantwire.InboxReplyPolicyConfig) error {
 	a := c.Attempt()
 	ctx = context.WithValue(ctx, suggestionReplyOnly{}, c)
 	ctx = context.WithValue(ctx, suggestionReplyPolicyBeforeSend{}, cloneReplyPolicyForSend(policy))
 	if sender != nil {
-		surface := inboxSurfaceSuggestion
+		surface := senders.SurfaceSuggestion
 		if a.Conversation != nil {
-			surface = inboxSurfaceHandoff
-		} else if existing != nil && existing.surface != "" {
-			surface = existing.surface
+			surface = senders.SurfaceHandoff
+		} else if existing != nil && existing.Surface() != "" {
+			surface = existing.Surface()
 		}
-		if sender.resolved != nil {
-			ctx = withResolvedInboxSender(ctx, sender.key, surface, sender.spec, *sender.resolved)
+		if frozen, destination, resolved := sender.Resolved(); resolved {
+			ctx = senders.WithResolved(ctx, sender.Key(), surface, destination, *frozen)
 		} else {
-			ctx = withInboxSelectedSender(ctx, sender.key, surface)
+			ctx = senders.WithSelection(ctx, sender.Key(), surface)
 		}
 	}
 	id := c.ID()

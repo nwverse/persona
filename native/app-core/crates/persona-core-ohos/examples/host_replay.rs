@@ -4,9 +4,9 @@
 //! records every callback. `harmony/tests/core-host/replay.test.mjs` and `transport.test.mjs` are its clients. The
 //! transport command also decodes raw payloads directly with `persona_core::transport`. The state command projects
 //! existing session/hub fixtures through `persona_core::state`. The projection command covers entries, triage, sidebar chats,
-//! fold changes and sources, session and chat search, deep links, Inbox, side fold, Needs You, answer/display,
-//! stream chunks, task indexes and turns. None loads the NAPI library or proves its glue (argument conversion,
-//! thread-safe functions), which only a device build links.
+//! fold changes and sources, background folds, session and chat search, deep links, Inbox, side fold, pending cards,
+//! model names, file kinds, Needs You, answer/display, stream chunks, task indexes and turns. Only a device build
+//! links the NAPI library and exercises its argument conversion and thread-safe functions.
 //!
 //! # Framing
 //!
@@ -435,6 +435,24 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
             let run = serde_json::from_value(input.clone()).map_err(|_| "fold_sources: invalid run")?;
             serde_json::to_string(&persona_core::fold_sources::project(&run)).map_err(|e| e.to_string())
         }
+        "background_fold" | "model_names" | "file_kinds" => {
+            // Preserve duplicate fields in the dispatcher and the raw request passed to NAPI.
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Request<'a> {
+                #[serde(rename = "kind")]
+                _kind: &'a str,
+                #[serde(borrow)]
+                input: &'a serde_json::value::RawValue,
+            }
+            let request: Request = serde_json::from_slice(bytes).map_err(|_| format!("{kind}: invalid request"))?;
+            let project = match kind {
+                "model_names" => persona_core::model_names::project_json,
+                "file_kinds" => persona_core::file_kinds::project_json,
+                _ => persona_core::background_fold::project_json,
+            };
+            project(request.input.get()).map_err(str::to_owned)
+        }
         "session_search" => {
             let input = serde_json::from_value(input.clone()).map_err(|_| "session_search: invalid snapshot")?;
             let hits = persona_core::session_search::project(&input).map_err(|e| format!("session_search: {e}"))?;
@@ -455,24 +473,6 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
         "deep_links" => persona_core::deep_links::project_json(&input.to_string()).map_err(str::to_owned),
         "side_fold" => persona_core::side_fold::project_json(&input.to_string()).map_err(str::to_owned),
         "card_actions" => persona_core::card_actions::project_json(&input.to_string()).map_err(str::to_owned),
-        "model_names" | "file_kinds" => {
-            // A Value would hide duplicate fields in the envelope or the request passed to NAPI.
-            #[derive(serde::Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Request<'a> {
-                #[serde(rename = "kind")]
-                _kind: &'a str,
-                #[serde(borrow)]
-                input: &'a serde_json::value::RawValue,
-            }
-            let request: Request<'_> = serde_json::from_slice(bytes).map_err(|_| format!("{kind}: invalid input"))?;
-            let project = if kind == "model_names" {
-                persona_core::model_names::project_json
-            } else {
-                persona_core::file_kinds::project_json
-            };
-            project(request.input.get()).map_err(str::to_owned)
-        }
         "answer" => {
             let input: persona_core::answer::Input = serde_json::from_value(input.clone())
                 .map_err(|error| format!("answer: input does not decode: {error}"))?;

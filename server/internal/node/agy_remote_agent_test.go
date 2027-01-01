@@ -100,9 +100,9 @@ func TestAgyRemoteRuntimeIsExternalAndLatchesRemote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !h.remoteAgent() || h.assistantEnvironment() || n.isBuiltinAgyRuntime(h) || n.runtimeSupportsInbox(h) {
+	if !h.RemoteAgent() || h.AssistantEnvironment() || n.isBuiltinAgyRuntime(h) || n.runtimeSupportsInbox(h) {
 		t.Fatalf("remoteAgent=%v assistantEnvironment=%v builtinAgy=%v inbox=%v; want true/false/false/false",
-			h.remoteAgent(), h.assistantEnvironment(), n.isBuiltinAgyRuntime(h), n.runtimeSupportsInbox(h))
+			h.RemoteAgent(), h.AssistantEnvironment(), n.isBuiltinAgyRuntime(h), n.runtimeSupportsInbox(h))
 	}
 
 	allow := true

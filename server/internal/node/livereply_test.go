@@ -113,7 +113,7 @@ func replyNode(t *testing.T, watched bool) (*Node, *transcript.File, string, *li
 	t.Helper()
 	n := codexTestNode(t)
 	home := n.home
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = newRuntimeDir()
 	dir := mkdir(t, filepath.Join(home, ".claude", "projects", "-work"))
 	path := filepath.Join(dir, liveSession+".jsonl")
 	writeFile(t, path, livePromptLine("Write six lines about the sea, list the folder, then six about mountains.")+"\n")
@@ -759,7 +759,7 @@ func TestAgyACPDeltaHonorsSwitchAndWatch(t *testing.T) {
 		"caps": map[string]any{"send": true, "interrupt": true}})
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": acp, "status": "working"}}})
 	waitFor(t, "listed", func() bool { _, ok := listed(t, n)[acp]; return ok })
-	conn := n.runtimes.ownerOf(acp)
+	conn := n.runtimes.OwnerOf(acp)
 	send := func(text string) {
 		n.runtimeEvent(conn, "session.delta", json.RawMessage(`{"session_id":"`+acp+`","text":"`+text+`"}`))
 	}
@@ -792,10 +792,7 @@ func TestAgyACPDeltaHonorsSwitchAndWatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	send("off")
-	n.runtimes.mu.Lock()
-	_, noted := n.runtimes.agyWork[conv]
-	n.runtimes.mu.Unlock()
-	if !noted {
+	if !n.runtimes.AgyCompanionOwnsWrite(conv, time.Now(), time.Now()) {
 		t.Fatal("the turn's presence was not recorded with the switch off")
 	}
 	// On again.

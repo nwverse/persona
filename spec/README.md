@@ -65,6 +65,7 @@ spec/
     speakers-names/   speaker display-name four-row table (including also) and roster edit rules (naming, auto-merge, undo, no chains, clear), checked by the hub (web and mock later)
     tool-names/       tool names, subjects and arguments in words, checked by Android (iOS later)
     sidebar-chats/    ordered directions, pins, chat groups, Waiting and Recent in the Persona sidebar
+    background-fold/  which settled background rounds stay visible, why, and which item is marked
     session-search/   ranked runtime session hits from a query, a complete local snapshot and an explicit clock
     chat-search/      searchable fields and index text per hub item, checked by Go, Web, Android and the shared Rust core
     screen-link/      the live screen's session wire, checked by the node (Go) and the iPhone (PersonaScreenKit)
@@ -104,6 +105,7 @@ spec/
 | link-routing | Shared URL host classification (`url-classification.json`), replayed by the Go node policy and the Web link-routing engine, and the link-routing wire samples (`config.json`) checked by the hub and the web app |
 | counts | [README](fixtures/counts/README.md): the surface table, every place a count is drawn on each client, the count it draws and whether drawing the manager's view would show today's number, held to the code by `scripts/test/test_counts_surfaces.py`; and the agreement report, which compares what the iOS and Android needs-you replays count (`scripts/test/counts_agreement.py`, #11900) |
 | sidebar-chats | [Sidebar sections](fixtures/sidebar-chats/README.md): directions, pinned chats, ordered tag groups, Waiting and Recent. Web, Apple and [the Rust projection](../native/app-core/README.md#sidebar-chats-52106) share all 39 cases, replayed through C11, host JNI and the ArkTS host. Client-specific folding is separate. |
+| background-fold | [Settled background rounds](fixtures/background-fold/README.md): fold, lock and display mark for 20 shared cases. Go and Web are the reference readers. Rust, C11, host JNI and the ArkTS host replay the original inputs. |
 | session-search | [README](fixtures/session-search/README.md): 32 ranked runtime session queries (#7624). Go, Web and [the native projection](../native/app-core/README.md#runtime-session-search-51974) compare the complete ordered hits, including the C11, host JNI and ArkTS host replays. The [native manifest](../native/app-core/tests/session_search_manifest.json) pins only case names and order. |
 | chat-search | [README](fixtures/chat-search/README.md): 20 hub items with ordered `[group, text]` fields and a nullable plain-text index. Rust, the independent C11 client, host JNI and the registered ArkTS host hook compare both outputs to [the original cases](fixtures/chat-search/cases.json). The [native manifest](../native/app-core/tests/chat_search_manifest.json) pins only names and order. |
 | chat-export | [README](fixtures/chat-export/README.md): a conversation exported as Markdown (#7375): who wrote each part, merged replies, work steps on and off, cut text and fences, written by the web app |

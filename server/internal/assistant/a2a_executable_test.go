@@ -257,7 +257,7 @@ func TestA2ALaunchAndDispatchStartExecutable(t *testing.T) {
 	cases := []struct {
 		name     string
 		launcher string
-		mode     string // the a2a_send launch's permission mode; "" is plan, which a terminal agy start cannot hold
+		mode     string
 		setup    func(t *testing.T, s *Service, h *a2aTestHub) context.Context
 		wantExec bool
 		wantInfo bool
@@ -451,20 +451,15 @@ func TestA2ALaunchAndDispatchStartExecutable(t *testing.T) {
 				}
 				var prompt string
 				if mode == "a2a_launch" {
-					// Managed snapshot is carried in ctx; a2aLaunch runs its start goroutine on s.runCtx(), so persist
-					// managed launchers in the store when a test exercises managed snapshots.
+					// The launch goroutine uses s.runCtx(). Persist the managed launchers from this call.
 					if snap, ok := ctx.Value(models.ManagedSnapshotKey{}).([]models.StoredLauncher); ok {
 						if err := st.PutSetting(t.Context(), models.LaunchersManagedKey, snap); err != nil {
 							t.Fatal(err)
 						}
 					}
 					cfg := s.a2aHop.A2AConfig(ctx)
-					if tc.mode != "plan" && tc.mode != "" {
-						// A mode above plan needs the caller's live attestation, as a2a_send checks it (#9671).
-						ctx = devicewire.WithSourcePermission(ctx, testSourcePermission("caller-0001", "a2a_send", nil, "bypass"))
-					}
 					tk, err := s.a2aHop.A2AStart(ctx, st, cfg, a2aSessionCaller(a2ahop.Ref{"mac", "caller-0001"}), a2ahop.Ref{Machine: "box"}, "launch-1", "", "Run checks.", true,
-						&a2ahop.Launch{CWD: "/code/app", Launcher: tc.launcher, PermissionMode: tc.mode, Pending: true})
+						admittedA2ALaunch(t, s, ctx, "/code/app", tc.launcher, tc.mode))
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -570,7 +565,7 @@ func TestA2AExecutableMissingMetadataDoesNotBlock(t *testing.T) {
 		ctx := t.Context()
 		cfg := s.a2aHop.A2AConfig(ctx)
 		tk, err := s.a2aHop.A2AStart(ctx, st, cfg, a2aSessionCaller(a2ahop.Ref{"mac", "caller-0001"}), a2ahop.Ref{Machine: "box"}, "slow-list", "", "Run checks.", true,
-			&a2ahop.Launch{CWD: "/code/app", Launcher: "codex", Pending: true})
+			admittedA2ALaunch(t, s, ctx, "/code/app", "codex", ""))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -579,6 +574,9 @@ func TestA2AExecutableMissingMetadataDoesNotBlock(t *testing.T) {
 			cur, err := a2ahop.DecodeA2A(st.A2AGet(ctx, tk.ID))
 			return err == nil && cur != nil && !cur.Launch.Pending
 		})
+		if len(h.started()) != 1 {
+			t.Fatal("expected one resolved launch")
+		}
 		prompt, _ := h.starts[0]["prompt"].(string)
 		if got := a2aPromptExecutable(t, prompt); got != h.info["box"].Executable {
 			t.Fatalf("slow launchers.list lost codex executable: got %q", got)
@@ -685,7 +683,7 @@ func TestGoldenA2AMessageCallerLanguages(t *testing.T) {
 				State: "submitted",
 			}, a2ahop.Body{
 				Wake:   true,
-				Launch: &a2ahop.Launch{CWD: "/code/app", Launcher: "codex", Pending: true, Subagent: true},
+				Launch: admittedA2ALaunch(t, s, t.Context(), "/code/app", "codex", ""),
 				Events: []a2ahop.Event{{Seq: 1, ID: "launch-1", Kind: "message", State: "submitted", Text: "Run the Linux checks.", Delivery: relaypriority.A2AQueued}},
 			})
 			processMemA2A(t, s, st, s.a2aHop.A2AConfig(t.Context()), tk.ID)
@@ -693,7 +691,28 @@ func TestGoldenA2AMessageCallerLanguages(t *testing.T) {
 				cur, err := a2ahop.DecodeA2A(st.A2AGet(t.Context(), tk.ID))
 				return err == nil && cur != nil && !cur.Launch.Pending
 			})
+			if len(h.started()) != 1 {
+				t.Fatal("expected one resolved launch")
+			}
 			golden(t, "a2a_message.launch_codex."+locale, h.starts[0]["prompt"].(string))
 		})
 	}
+}
+
+// Delivery fixtures carry the same resolved snapshot as a new tool request.
+func admittedA2ALaunch(t *testing.T, s *Service, ctx context.Context, cwd, launcher, mode string) *a2ahop.Launch {
+	t.Helper()
+	caller := a2ahop.Ref{"mac", "caller-0001"}
+	dev, _ := s.machineByName(ctx, "box")
+	launch := &a2ahop.Launch{CWD: cwd, Launcher: launcher, PermissionMode: mode, Pending: true, Subagent: true}
+	class := "prompting"
+	if mode == proto.ModeBypass {
+		class = "bypass"
+	}
+	raw, _ := json.Marshal(launch)
+	ctx = devicewire.WithSourcePermission(ctx, testSourcePermission(caller.Session, "a2a_send", raw, class))
+	if err := s.resolveA2ALaunch(ctx, caller, dev, launch, raw); err != nil {
+		t.Fatal(err)
+	}
+	return launch
 }

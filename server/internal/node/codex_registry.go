@@ -538,7 +538,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 				last, ok = proto.Session{SessionID: id, Agent: "codex", AgentName: filepath.Base(src.Home()), SourceThreadID: src.Thread()}, true
 			}
 		}
-		if ok && !seen[id] && !pass.runtimeOf(src.Thread()).live &&
+		if ok && !seen[id] && !pass.runtimeOf(src.Thread()).Live &&
 			(!n.listPolicy.Filtered(n.home, "codex", src.Path()) || n.listPolicy.KeepHas(id)) {
 			seen[id] = true
 			if last.Status == proto.StatusOffline && cdx.coverage.Carries(src.Home(), cdx.rollouts.unavailableHomes[src.Home()]) {
@@ -583,7 +583,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 		// codexThreadOriginIn always uses the App DB row when present, so skipping known DB guardians
 		// before listedCodexSource/isAssistantSessionIn avoids per-row filesystem and assistant checks.
 		claim := pass.runtimeOf(src.Thread())
-		if !claim.live {
+		if !claim.Live {
 			if t, ok := codexAppThreadOfIn(src, cdx.rolloutFacts()); ok && codexdesktop.AppRowOrigin(t).Guardian() {
 				continue
 			}
@@ -600,8 +600,8 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 		}
 		// A runtime's session is this thread: the conversation is listed once, as that session. While the session
 		// runs, always; once it does not, unless another program has the thread (elsewhere, below).
-		if claim.live {
-			noteRuntimePlan(claim.session, id, src)
+		if claim.Live {
+			noteRuntimePlan(claim.Session, id, src)
 			suppressed[id] = true
 			continue
 		}
@@ -860,9 +860,9 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 		if withdrawn := n.withdrawnQueuedIDs(id); len(withdrawn) > 0 {
 			s.SetWithdrawnQueuedIDs(withdrawn)
 		}
-		if claim.session != "" {
+		if claim.Session != "" {
 			if !elsewhere {
-				noteRuntimePlan(claim.session, id, src)
+				noteRuntimePlan(claim.Session, id, src)
 				suppressed[id] = true
 				continue // nothing else has the thread: the runtime's session, though not running, is the conversation
 			}
@@ -870,7 +870,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 		}
 		n.decorateCodexSessionIn(&s, src, cfg.LegacyHome, projects, cdx)
 		if s.IsSubagent && len(pass.runtimes) > 0 {
-			if root := origin.Root(); pass.runtimeOf(s.ParentThreadID).session != "" || pass.runtimeOf(root).session != "" {
+			if root := origin.Root(); pass.runtimeOf(s.ParentThreadID).Session != "" || pass.runtimeOf(root).Session != "" {
 				adopted = append(adopted, adoption{len(out), s.ParentThreadID, root})
 			}
 		}
@@ -935,11 +935,11 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 	// A subagent of a thread a runtime's session is (codex_thread): that session is its parent and its root, in place
 	// of the thread's own row, which is not listed.
 	for _, a := range adopted {
-		if c := pass.runtimeOf(a.parent); c.session != "" && !own[a.parent] {
-			out[a.row].ParentSessionID = c.session
+		if c := pass.runtimeOf(a.parent); c.Session != "" && !own[a.parent] {
+			out[a.row].ParentSessionID = c.Session
 		}
-		if c := pass.runtimeOf(a.root); c.session != "" && !own[a.root] {
-			out[a.row].RootSessionID = c.session
+		if c := pass.runtimeOf(a.root); c.Session != "" && !own[a.root] {
+			out[a.row].RootSessionID = c.Session
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].SessionID < out[j].SessionID })

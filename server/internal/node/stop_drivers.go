@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -20,12 +21,17 @@ var (
 
 func (n *Node) stops() termflow.Stops {
 	state := termflow.NewStopState(switchSessions{n}, n, n, n.state, &n.panes, &n.readonlyReports, &n.inventory, n.peer != nil)
-	return termflow.NewStops(n.terminalInput(), state, n.reclaimer(), n, n, n, n, engineRuntimes, stopRounds, stopWait)
+	kinds := runtimeowner.EngineKinds()
+	engines := make(map[string]string, len(kinds))
+	for _, kind := range kinds {
+		engines[kind] = runtimeowner.EngineRuntime(kind)
+	}
+	return termflow.NewStops(n.terminalInput(), state, n.reclaimer(), n, n, n, n, engines, stopRounds, stopWait)
 }
 
 func (n *Node) StopAddress(id string) (valid, runtimeID, owned bool) {
-	h, _, known := n.runtimes.belongs(id)
-	return validID(id) || n.agyPaneRow(id), runtimeIDRe.MatchString(id), h != nil || known
+	h, _, known := n.runtimes.Belongs(id)
+	return validID(id) || n.agyPaneRow(id), runtimeowner.ValidID(id), h != nil || known
 }
 
 func (n *Node) ForeignTerminal(id string) bool {
@@ -107,7 +113,7 @@ func (n *Node) ResolveStopRuntime(ctx context.Context, id string) error {
 	if !ok {
 		return nil
 	}
-	if h, _, known := n.runtimes.belongs(id); h != nil || known {
+	if h, _, known := n.runtimes.Belongs(id); h != nil || known {
 		return nil
 	}
 	if n.hasOwnSession(id) || n.agyPaneRow(id) ||
@@ -147,15 +153,15 @@ func (n *Node) agyPaneRow(id string) bool {
 // connected without pushing its initial runtime.sessions list yet, so stop fails closed with runtime_away instead
 // of assuming the session is already gone.
 func (n *Node) pendingRuntimeForStop(id string) (string, bool) {
-	isDesktop := isAgyDesktopSessionID(id)
+	isDesktop := runtimeowner.IsAgyDesktopSessionID(id)
 	if n.runtimes != nil {
-		if isDesktop && n.runtimes.hasPreHelloConn() {
+		if isDesktop && n.runtimes.HasPreHelloConn() {
 			return agyDesktopRuntimeID, true
 		}
-		if label, pending := n.runtimes.unlistedRuntimeByPrefix(id); pending {
+		if label, pending := n.runtimes.UnlistedRuntimeByPrefix(id); pending {
 			return label, true
 		}
-		if !isDesktop && n.runtimes.hasListedRuntimePrefix(id) {
+		if !isDesktop && n.runtimes.HasListedRuntimePrefix(id) {
 			return "", false
 		}
 	}

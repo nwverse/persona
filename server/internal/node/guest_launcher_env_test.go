@@ -216,7 +216,7 @@ func TestGuestSocketGuardsAroundLauncherBootstrap(t *testing.T) {
 	n, _ := testNode(t)
 	n.home = home
 	n.dir = filepath.Dir(nodeclient.SocketPath())
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = newRuntimeDir()
 	n.setManaged([]proto.ManagedLauncher{
 		{Name: "gw", BaseURL: "https://gw.example.com", Model: "m1", APIKey: "sk-test-gw"},
 		{Name: "other-gw", BaseURL: "https://other.example.com", Model: "m1", APIKey: "sk-test-other"},

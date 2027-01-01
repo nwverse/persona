@@ -21,7 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -131,7 +130,7 @@ func TestLarkCLIReadonlySocket(t *testing.T) {
 	})
 	// Even an upstream read rating must not authorize downloads or exports.
 	writeExecutable(t, n.policyConfig().CLI.Bin, "#!/bin/sh\ncase \"$*\" in\n*' --help') echo 'Risk: read';;\n*) echo \"$*\" >> "+shellQuote(calls)+";;\nesac\n")
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = newRuntimeDir()
 	if _, err := n.listenOnce(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -169,15 +168,11 @@ func TestLarkCLIReadonlySocket(t *testing.T) {
 	hookPeerPID = old
 	const id = "agy-socket-worker"
 	recordtest.Put(n.state, id, recordtest.Row{Launcher: agyAgent, RuntimeAssistant: true, Guest: []string{"meeting_say"}, GuestKind: sessionassistant.GuestMeeting})
-	h := n.runtimes.add(nil)
-	h.ready, h.pid, h.procID = true, os.Getppid(), osproc.Identify(os.Getppid())
-	h.hello.Runtime, h.hello.Agent, h.hello.Caps.Assistant, h.hello.Caps.GuestIsolation = agyRuntimeID, agyAgent, true, true
-	saidHello(h)
-	h.attestedPIDs = map[string]attestedWorker{id: {pid: os.Getpid(), procID: osproc.Identify(os.Getpid())}}
-	h.assistantPIDs = map[string]int{id: os.Getpid()}
+	h := linkAgy(t, n.runtimes, os.Getppid(), "", "guest")
+	attestWorker(t, n.runtimes, h, id, os.Getpid())
 	run("--version", false)
 	recordtest.Put(n.state, id, recordtest.Row{Launcher: agyAgent, RuntimeAssistant: true})
-	n.runtimes.demoteAttestedWorker(h, id)
+	n.runtimes.DemoteAttestedWorker(h, id)
 	run("--version", false)
 }
 

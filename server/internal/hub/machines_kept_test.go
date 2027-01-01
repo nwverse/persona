@@ -188,16 +188,16 @@ func TestAManagerKeepsItsOwnList(t *testing.T) {
 	}
 
 	// The admin page's add goes to the manager's own list, not hub.json.
-	requireNoError(t, h.addMachine(&MachineConfig{ID: "lap", Name: "Lap", Kind: kindLink}, "admin"))
+	requireNoError(t, h.enrollment().Add(&MachineConfig{ID: "lap", Name: "Lap", Kind: kindLink}, "admin"))
 	if ids := ownListIDs(t, file); len(ids) != 2 || len(hubJSONMachines(t, h.cfg.dir)) != 0 || h.keptBy("lap") != devicesOwner {
 		t.Fatalf("after the add: own list %v, hub.json %v", ids, hubJSONMachines(t, h.cfg.dir))
 	}
-	if err := h.addMachine(&MachineConfig{ID: "lap", Name: "Lap", Kind: kindLink}, "admin"); err == nil {
+	if err := h.enrollment().Add(&MachineConfig{ID: "lap", Name: "Lap", Kind: kindLink}, "admin"); err == nil {
 		t.Fatal("the same id added twice")
 	}
 	mirror(t, h, "lap")
 	// An edit goes to its list (got, changed, put back).
-	if kept, err := h.editKeptMachine(ctx, "lap", map[string]any{"name": "Laptop"}); !kept || err != nil {
+	if kept, err := h.machineTrust().EditKept(ctx, "lap", map[string]any{"name": "Laptop"}); !kept || err != nil {
 		t.Fatalf("edit: %v %v", kept, err)
 	}
 	list, _, _, _ := managerconf.OwnMachines(file)
@@ -209,7 +209,7 @@ func TestAManagerKeepsItsOwnList(t *testing.T) {
 	m.mu.Lock()
 	connectedAt := m.connectedAt
 	m.mu.Unlock()
-	if got, err := h.renameMachine(ctx, "box", "Studio box", "admin", "admin"); err != nil || got != "Studio box" {
+	if got, err := h.naming().Rename(ctx, "box", "Studio box", "admin", "admin"); err != nil || got != "Studio box" {
 		t.Fatalf("rename a kept machine: %q %v", got, err)
 	}
 	list, _, _, _ = managerconf.OwnMachines(file)
@@ -246,7 +246,7 @@ func TestAManagerKeepsItsOwnList(t *testing.T) {
 		t.Fatal("box forgotten with its manager away")
 	}
 	// Added meanwhile: to hub.json, and into its own list when it is back.
-	requireNoError(t, h.addMachine(&MachineConfig{ID: "desk", Name: "Desk", Kind: kindLink}, "admin"))
+	requireNoError(t, h.enrollment().Add(&MachineConfig{ID: "desk", Name: "Desk", Kind: kindLink}, "admin"))
 	if ids := hubJSONMachines(t, h.cfg.dir); len(ids) != 1 || ids[0] != "desk" {
 		t.Fatalf("added with its manager away: hub.json %v", ids)
 	}
@@ -476,7 +476,7 @@ func TestSettleOwnListAsTheKeeperHasIt(t *testing.T) {
 	}
 
 	// It holds its list: its hand-over carries none, the computers waiting to be confirmed still.
-	if cfg := h.reg().ConfigForManager(a.id); cfg.Machines != nil || !cfg.MachinesOwn || cfg.PendingUnknown != h.trustUnknown() {
+	if cfg := h.reg().ConfigForManager(a.id); cfg.Machines != nil || !cfg.MachinesOwn || cfg.PendingUnknown != h.trust.Unknown() {
 		t.Fatalf("the hand-over to a keeper: %+v", cfg)
 	}
 
@@ -551,7 +551,7 @@ func TestADedicatedKeptMachineNeverGoesToTheCarrier(t *testing.T) {
 	h, srv := keptHub(t, `{"machines":[]}`)
 	b := connectKeeper(t, h, srv, "m-0b0b0b")
 	c := connectKeeper(t, h, srv, "m-0c0c0c")
-	requireNoError(t, h.addOwnedLocalMachine(ctx, &MachineConfig{ID: "ded", Name: "Ded", Kind: "local"}, b.id))
+	requireNoError(t, h.enrollment().AddOwnedLocal(ctx, &MachineConfig{ID: "ded", Name: "Ded", Kind: "local"}, b.id))
 	if b.has("ded") == nil || h.keptBy("ded") != b.id {
 		t.Fatalf("the dedicated machine is not in b's own list: kept by %q", h.keptBy("ded"))
 	}
@@ -713,7 +713,7 @@ func TestOnlineKeptRemovalAllowsNextMove(t *testing.T) {
 	a := connectKeeper(t, h, srv, "m-0a0a0a", json.RawMessage(`{"id":"other","kind":"ssh"}`))
 	b := connectKeeper(t, h, srv, "m-0b0b0b")
 	keep(t, h, "other", a.id)
-	requireNoError(t, h.addOwnedLocalMachine(t.Context(), &MachineConfig{ID: "ded", Kind: "local"}, a.id))
+	requireNoError(t, h.enrollment().AddOwnedLocal(t.Context(), &MachineConfig{ID: "ded", Kind: "local"}, a.id))
 	if _, ok := h.reg().ReportedEntryOf(a.id, "ded"); !ok || h.reg().ReservedOwner("ded") != a.id || a.has("ded") == nil {
 		t.Fatal("missing dedicated machine before removal")
 	}

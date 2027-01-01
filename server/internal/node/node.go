@@ -87,6 +87,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/resident/listpush"
 	"github.com/nwverse/persona/server/internal/node/resident/ownerlines"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/resident/update"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -454,13 +455,13 @@ type Node struct {
 	// tracking each own their synchronization; pendingIxSessions stores immutable snapshots.
 	agyIdlePolicy     compactbeforeinput.AgyIdlePolicy
 	agyQuota          compactbeforeinput.AgyQuotaGate
-	agyIdle           agy.IdleCompactor[*runtimeConn]
+	agyIdle           agy.IdleCompactor[*runtimeowner.Conn]
 	pendingIxSessions atomic.Pointer[map[string]bool]
 	// carriedFailures came with the conversations taken over, resumed once this connection's session state is loaded.
 	carriedFailures []nodeassistant.Carried
 
 	// The active manager session uses the registry belonging to its process's runtime services.
-	runtimes       *runtimeRegistry
+	runtimes       *runtimeowner.Directory
 	runtimeHost    *RuntimeHost
 	autoCompanions bool
 	// resident is the process-long L1 kernel shared by every Node generation (nil on standalone/test Nodes).
@@ -706,7 +707,7 @@ func New(version string, args ...any) (*Node, error) {
 		codexPaste:          codexstart.DefaultPasteTiming(),
 		hooks:               newHookTurns(),
 		codexPool:           codexdaemon.NewRegistry(),
-		runtimes:            newRuntimeRegistry(),
+		runtimes:            runtimeowner.NewWith(nil, nil, runtimeowner.NewTiming().WithPresenceNow(func() time.Time { return agyPresenceNow() })),
 	}
 	n.claudeDirs = machineops.NewClaudeDirs(claudeDirHost{n: n}, claudeDirHost{n: n}, claudeDirHost{n: n}, claudeDirHost{n: n}, machineops.HostProcessSource{})
 	n.ownerLines.Bind(ownerLineNode{n}, dir, n.logger.Printf)
@@ -945,7 +946,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	if local != nil {
 		n.runtimeHost = local.runtime
 		n.runtimes = local.runtime.reg
-		n.runtimes.noteCodexHomes(n.codexPool.KnownExternalHomes()...)
+		n.runtimes.NoteCodexHomes(n.codexPool.KnownExternalHomes()...)
 	}
 
 	go n.watchClaudePlugin(ctx) // claudeplugin.go
@@ -1293,7 +1294,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	if strings.HasPrefix(method, "assistant.segment.") {
 		switch method {
 		case "assistant.segment.turn", "assistant.segment.interrupt":
-			return nodeassistant.W122SegmentInterrupt(n.segmentOps().Turns(n.state, runtimeSessionID), ctx, method, params, n.checkLiveAssistantDir)
+			return nodeassistant.W122SegmentInterrupt(n.segmentOps().Turns(n.state, runtimeowner.SessionID), ctx, method, params, n.checkLiveAssistantDir)
 		case "assistant.segment.check", "assistant.segment.prepare", "assistant.segment.receipt", "assistant.segment.input", "assistant.segment.retire", "assistant.segment.restore":
 			return n.assistantSegment(ctx, method, params)
 		}
@@ -1656,7 +1657,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return nil, i18n.Err("model-queue.separate_request")
 			}
 			// A runtime queues its own (Antigravity, #38181): the request goes on to it below.
-			if _, _, runtime := n.runtimes.belongs(p.SessionID); !runtime {
+			if _, _, runtime := n.runtimes.Belongs(p.SessionID); !runtime {
 				if hasRoute && route.Kind != proto.SessionRouteTerminal {
 					return nil, sessionexec.RouteUnavailable(route)
 				}
@@ -1960,7 +1961,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		dctx := runtimeextras.WithRuntimeDispatchCtx(ctx, gen, true)
-		if isAgyDesktopSessionID(targetSID) {
+		if runtimeowner.IsAgyDesktopSessionID(targetSID) {
 			dctx = runtimeextras.WithRuntimeDesktopDispatchCtx(ctx, gen, true, memRev)
 		}
 		if res, err, handled := n.runtimeHandle(dctx, h, method, cleanParams); handled {
@@ -1981,7 +1982,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	} else if method == "session.info" && p.CheckStopped && !hasRoute && validID(p.SessionID) && n.knownSession(p.SessionID) {
 		// A retained native launch can outlive its transcript. Never ask arbitrary
 		// runtime peers to claim that ID just to inspect its current ownership.
-		if h, label, owned := n.runtimes.belongs(p.SessionID); owned && h == nil {
+		if h, label, owned := n.runtimes.Belongs(p.SessionID); owned && h == nil {
 			return nil, n.runtimeAway(ctx, label)
 		}
 		return n.sessionStopCheck(ctx, p.SessionID)
@@ -1995,7 +1996,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err // the runtime would take the message without the switch (sessionexec/switchflow/launcher.go)
 		}
 		dctx := runtimeextras.WithRuntimeDispatchCtx(ctx, gen, false)
-		if isAgyDesktopSessionID(p.SessionID) {
+		if runtimeowner.IsAgyDesktopSessionID(p.SessionID) {
 			dctx = runtimeextras.WithRuntimeDesktopDispatchCtx(ctx, gen, false, memRev)
 		}
 		if res, err, handled := n.runtimeHandle(dctx, h, method, params); handled {
@@ -2158,7 +2159,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if p.NewSessionID != "" {
 			// A start under a given id (a meeting's room, its follow-up: made once, also across a restart). One the
 			// node has already is that conversation: nothing is sent again.
-			if p.SessionID != "" || !validID(p.NewSessionID) && (p.VisitorRuntime == "" || !runtimeSessionID(p.NewSessionID)) {
+			if p.SessionID != "" || !validID(p.NewSessionID) && (p.VisitorRuntime == "" || !runtimeowner.SessionID(p.NewSessionID)) {
 				return nil, errors.New("bad new_session_id")
 			}
 			if err := n.awaitStateLoaded(ctx); err != nil {
@@ -3579,7 +3580,7 @@ func (n *Node) interruptStopLossMatches() []string {
 	active, pinned := nodeassistant.StopLossGroups(n.processes.ProvisionalIdentities())
 	var rtSessions []proto.Session
 	if n.runtimes != nil {
-		rtSessions = n.runtimes.appendSessions(nil)
+		rtSessions = n.runtimes.AppendSessions(nil)
 	}
 	return n.stopLoss.SweepAndInterrupt(active, rtSessions, n.lookupStopLossSession, n.stopLossProtected, func(id string) error {
 		return n.interruptAssistantTarget(id, pinned[id]...)
@@ -3994,5 +3995,5 @@ func (n *Node) bindCodex() {
 	r.Transcripts(n, n, n, n)
 	r.Execution(appServerWire{}, n.codexApp, (*codexRound)(nil), n)
 	r.Connect(n.peer, n.state, n.execution())
-	r.ObserveExternalHomes(func(homes []string) { n.runtimes.noteCodexHomes(homes...) })
+	r.ObserveExternalHomes(func(homes []string) { n.runtimes.NoteCodexHomes(homes...) })
 }

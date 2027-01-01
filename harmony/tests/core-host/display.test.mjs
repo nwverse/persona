@@ -59,6 +59,7 @@ for (const { domain, key, project, binding, cases, count, invalid } of suites) {
     }
     const duplicate = domain === 'file_kinds' ? '"name":"a","name":"b"' : '"operation":"display","id":"a","id":"b"';
     await assert.rejects(host.projectionJSON(`{"kind":"${domain}","input":{${duplicate}}}`), new RegExp(domain + ':'));
+    assert.equal(getCoreProjections()[key](`{${duplicate}}`), '', 'the registered hook must preserve duplicate fields');
     const raw = JSON.stringify(cases[0][0]);
     await assert.rejects(host.projectionJSON(`{"kind":"unknown","kind":"${domain}","input":${raw}}`), new RegExp(domain + ':'));
     await assert.rejects(host.projectionJSON(`{"kind":"${domain}","input":{},"input":${raw}}`), new RegExp(domain + ':'));

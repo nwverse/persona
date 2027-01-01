@@ -6,70 +6,30 @@ import (
 	"fmt"
 
 	"github.com/nwverse/persona/server/internal/buswire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/wireids"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust"
 )
 
-// ---- kind service's credentials (service.go there) ----
+const kindService = "service"
 
-// connectorCred is a service machine's pin and credential, opened for the manager.
-func (h *Hub) connectorCred(ctx context.Context, machine string) (devicewire.ConnectorCred, error) {
-	if h.isMachineRevoked(wireids.MachineID(machine), "") {
-		return devicewire.ConnectorCred{}, errors.New("machine is revoked")
-	}
-	cs := h.centerStore()
-	if cs == nil {
-		return devicewire.ConnectorCred{}, errors.New("no database")
-	}
-	row, err := cs.ConnectorCredential(ctx, machine)
-	if err != nil {
-		return devicewire.ConnectorCred{}, err
-	}
-	if row == nil {
-		return devicewire.ConnectorCred{MachineID: machine}, nil
-	}
-	tok, err := h.openKey(row.Token)
-	if err != nil {
-		return devicewire.ConnectorCred{}, fmt.Errorf("读不出连接器的凭据：%w", err)
-	}
-	return devicewire.ConnectorCred{MachineID: machine, FP: row.FP, Token: tok, Version: row.Version}, nil
+func (h *Hub) connectors() trust.Connectors[*Machine, *busConn] {
+	return trust.NewConnectors(h.machineAccess(), h.reg(), h.centerStore(), connectorIO{h})
 }
 
-// keepConnectorCred seals and keeps what pairing made.
-func (h *Hub) keepConnectorCred(ctx context.Context, c devicewire.ConnectorCred) error {
-	if h.isMachineRevoked(wireids.MachineID(c.MachineID), "") {
-		return errors.New("machine is revoked")
-	}
-	cs := h.centerStore()
-	if cs == nil {
-		return errors.New("no database")
-	}
-	if mc := h.knownEntry(c.MachineID); mc == nil || mc.Kind != kindService {
-		// Pairing for an entry being added: it is written to hub.json right after.
-		if mc != nil {
-			return fmt.Errorf("%s is not of kind service", c.MachineID)
-		}
-	}
-	sealed, err := h.sealKey(c.Token)
-	if err != nil {
-		return err
-	}
-	return cs.SaveConnectorCredential(ctx, db.ConnectorCredential{MachineID: c.MachineID, FP: c.FP, Token: sealed,
-		Version: clip(oneLine(c.Version), 80)})
-}
+// connectorIO keeps the hub's key and manager transport at the edge.
+type connectorIO struct{ h *Hub }
 
-// pairConnector has the machine's manager (the carrier for one being added) pair a service machine's connector (the
-// admin page); it keeps the credential (devices.connector_paired, its own machine's only).
-func (h *Hub) pairConnector(ctx context.Context, pairLink, id, address, proxyURL string) (string, string, error) {
-	if h.isMachineRevoked(wireids.MachineID(id), "") {
-		return "", "", errors.New("machine is revoked")
+func (p connectorIO) OpenToken(token string) (string, error) {
+	tok, err := p.h.openKey(token)
+	if err != nil {
+		return "", fmt.Errorf("读不出连接器的凭据：%w", err)
 	}
-	owner := h.reg().MachineOwner(id)
-	_ = h.waitDevicesFor(ctx, owner) // the hub just started: its manager is on its way
-	out, err := buswire.Call(ctx, h.managerCaller(owner), devicewire.PairConnectorMethod, devicewire.PairConnector{
-		Link: pairLink, MachineID: id, Address: address, Proxy: proxyURL,
-	})
+	return tok, nil
+}
+func (p connectorIO) SealToken(token string) (string, error) { return p.h.sealKey(token) }
+func (p connectorIO) Pair(ctx context.Context, owner string, req devicewire.PairConnector) (string, string, error) {
+	_ = p.h.waitDevicesFor(ctx, owner)
+	out, err := buswire.Call(ctx, p.h.managerCaller(owner), devicewire.PairConnectorMethod, req)
 	if errors.Is(err, errBusOffline) {
 		return "", "", errAssistantOffline
 	}
@@ -78,5 +38,3 @@ func (h *Hub) pairConnector(ctx context.Context, pairLink, id, address, proxyURL
 	}
 	return out.Address, out.Version, nil
 }
-
-const kindService = "service"

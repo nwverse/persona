@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -885,7 +886,7 @@ func TestAutomaticRetryDoesNotPreserveGeneratedModelOnFallback(t *testing.T) {
 		t.Fatalf("automatic retry starts %v, want old generated model only on first start and native default on fallback", starts)
 	}
 }
-func TestPolicyPresetKeepsAssignmentPermissionForTaskSpawn(t *testing.T) {
+func TestPolicyPresetTaskSpawnUsesCurrentModeWithoutChangingAssignment(t *testing.T) {
 	for _, c := range []struct {
 		name              string
 		beforeStart       string
@@ -893,12 +894,11 @@ func TestPolicyPresetKeepsAssignmentPermissionForTaskSpawn(t *testing.T) {
 		presetLauncher    string
 		bindingPermission string
 		wantStored        string
-		wantSpawn         string
 	}{
-		{"unchanged default", "acceptEdits", "", "other", "", "acceptEdits", "acceptEdits"},
-		{"changed default", "plan", "", "other", "", "plan", "plan"},
-		{"explicit caller mode preserved on Allow all", "acceptEdits", "acceptEdits", "first", "", "acceptEdits", "acceptEdits"},
-		{"explicit plan on Allow all", "acceptEdits", "plan", "first", "plan", "plan", "plan"},
+		{"unchanged default", "acceptEdits", "", "other", "", "acceptEdits"},
+		{"changed default", "plan", "", "other", "", "plan"},
+		{"explicit caller mode preserved on Allow all", "acceptEdits", "acceptEdits", "first", "", "acceptEdits"},
+		{"explicit plan on Allow all", "acceptEdits", "plan", "first", "plan", "plan"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, f := restartHub(t)
@@ -918,15 +918,15 @@ func TestPolicyPresetKeepsAssignmentPermissionForTaskSpawn(t *testing.T) {
 			todo, first := startRestartPlan(t, s, f, id, nil)
 			parent := todoNow(s, todo).Agents[0]
 			cwd, _ := first["cwd"].(string)
-			if first["permission_mode"] != c.wantSpawn {
-				t.Fatalf("parent permission_mode %v, want %q", first["permission_mode"], c.wantSpawn)
+			if first["permission_mode"] != c.wantStored {
+				t.Fatalf("parent permission_mode %v, want %q", first["permission_mode"], c.wantStored)
 			}
 			agent := "claude"
 			if c.presetLauncher == "other" {
 				agent = "codex"
 			}
-			f.setSessions("box", proto.Session{SessionID: parent.SessionID, MachineID: "box", Agent: agent, Launcher: c.presetLauncher, Cwd: cwd, Status: proto.StatusWorking})
-			if res := s.mcpCall(context.Background(), "box", parent.SessionID, "task_spawn", json.RawMessage(spawnArgs), false); res.IsError {
+			f.setSessions("box", proto.Session{SessionID: parent.SessionID, MachineID: "box", Agent: agent, Launcher: c.presetLauncher, Cwd: cwd, Status: proto.StatusWorking, PermissionMode: c.wantStored})
+			if res := s.mcpCall(devicewire.WithSourcePermission(t.Context(), testSourcePermission(parent.SessionID, "task_spawn", json.RawMessage(spawnArgs), "prompting")), "box", parent.SessionID, "task_spawn", json.RawMessage(spawnArgs), false); res.IsError {
 				t.Fatalf("task_spawn failed: %+v", res.Content)
 			}
 			stored, err := s.loadPlan(context.Background(), id)
@@ -937,8 +937,8 @@ func TestPolicyPresetKeepsAssignmentPermissionForTaskSpawn(t *testing.T) {
 				t.Fatalf("stored assignment permission %q, want caller-owned %q", got, c.wantStored)
 			}
 			starts := startsOf(f)
-			if got := starts[len(starts)-1]["permission_mode"]; got != c.wantSpawn {
-				t.Fatalf("task_spawn permission_mode %v, want the assignment's effective %q (starts %v)", got, c.wantSpawn, starts)
+			if got := starts[len(starts)-1]["permission_mode"]; got != c.wantStored {
+				t.Fatalf("task_spawn permission_mode %v, want the current verified %q (starts %v)", got, c.wantStored, starts)
 			}
 		})
 	}

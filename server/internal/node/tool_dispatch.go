@@ -5,11 +5,12 @@ import (
 	"encoding/json"
 	"net"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func (n *Node) toolCLI() toolgate.CLI[runtimeConn] {
+func (n *Node) toolCLI() toolgate.CLI[runtimeowner.Conn] {
 	transport := gateHost{n}
 	return toolgate.NewCLI(n.agentCallers(), n.catalog(), &n.preparations, n.home, callerTools, toolMailSaveAttachment, portSources{n}, portSources{n}, transport, transport)
 }

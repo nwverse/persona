@@ -157,7 +157,7 @@ func TestPersonaStartedSessionsWaitForInitialConfiguration(t *testing.T) {
 				t.Fatal(err)
 			}
 			waitFor(t, "runtime inventory", func() bool {
-				_, _, found := n.runtimes.rowOf(local)
+				_, _, found := n.runtimes.RowOf(local)
 				return found
 			})
 			n.notifySessions()
@@ -211,7 +211,7 @@ func TestPersonaStartedSessionsKeepCompanionStartWithoutProvenance(t *testing.T)
 		return history(method, params)
 	}
 	runtime.mu.Unlock()
-	waitFor(t, "companion launcher", func() bool { return n.runtimes.launcherRuntime(launcher) != nil })
+	waitFor(t, "companion launcher", func() bool { return n.runtimes.LauncherRuntime(launcher) != nil })
 	if _, err := nodeCall(t, n, "node.configure", map[string]any{
 		"machine_id": "m1", "persona_started_sessions_only": true,
 	}); err != nil {

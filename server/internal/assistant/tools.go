@@ -184,7 +184,7 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 	if err := s.guardRefusal(ctx, call.MachineID, call.SessionID, call.Name); err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
-	if res, refused := s.inboxModelRefusal(ctx, call.MachineID, call.SessionID, "", call.Name); refused {
+	if res, refused := s.inboxAccess().ModelRefusal(ctx, call.MachineID, call.SessionID, "", call.Name); refused {
 		return res
 	}
 	args := call.Arguments
@@ -442,7 +442,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if s.isPageRoutineConversation(ctx, machine, self) {
 			return "", errors.New("inbox_post is not available to a dashboard routine; update the dashboard with page patch instead")
 		}
-		return s.toolInboxPost(ctx, machine, self, args) // inbox_post.go
+		return s.inboxPosts().Tool(ctx, machine, self, args) // inbox_post.go
 	case "inbox_replay":
 		return s.toolInboxReplay(ctx, args)
 	case "message_send":
