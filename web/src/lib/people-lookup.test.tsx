@@ -12,7 +12,7 @@ function expandFixtureString(v: FixtureString): string {
 }
 
 const peopleLookupBoundsFixture = JSON.parse(
-  readFileSync(resolve(process.cwd(), "../spec/fixtures/people-lookup-bounds/cases.json"), "utf8"),
+  readFileSync(resolve(import.meta.dirname, "../../../spec/fixtures/people-lookup-bounds/cases.json"), "utf8"),
 ) as {
   version: number;
   client_wire_cases: {
