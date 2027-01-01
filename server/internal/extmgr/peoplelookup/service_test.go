@@ -121,7 +121,7 @@ func TestServiceStateResolveCacheCoalesceAndCard(t *testing.T) {
 										URL:       "http://insecure.example.com/alice",
 									})
 								}
-								if q == "bob" || q == "lark:bob" {
+								if q == "bob" || q == "persona://person/lark/bob" {
 									res.Matches = append(res.Matches, wire.PeopleLookupMatch{
 										Query:         q,
 										ID:            wire.PeopleLookupPersonID("u_bob"),
@@ -130,7 +130,7 @@ func TestServiceStateResolveCacheCoalesceAndCard(t *testing.T) {
 										AvatarAccount: "acct_1",
 									})
 								}
-								if q == "bad_media" || q == "lark:bad_media" {
+								if q == "bad_media" || q == "persona://person/lark/bad_media" {
 									res.Matches = append(res.Matches, wire.PeopleLookupMatch{
 										Query:     q,
 										ID:        wire.PeopleLookupPersonID("u_bad"),
@@ -456,7 +456,7 @@ func TestServicePrioritizesMessagingDirectoryProvidersOverNonMessaging(t *testin
 }
 
 func TestServiceSourceScopedBareQueryPreservesExplicitContext(t *testing.T) {
-	var seenQueries []string
+	var ghSeen, noPrefixSeen []string
 	svc := New(
 		func() []Provider {
 			return []Provider{
@@ -472,16 +472,44 @@ func TestServiceSourceScopedBareQueryPreservesExplicitContext(t *testing.T) {
 							return nil
 						}
 						p := params.(wire.PeopleLookupResolveParams)
-						seenQueries = append(seenQueries, p.Queries...)
+						ghSeen = append(ghSeen, p.Queries...)
 						res := out.(*wire.PeopleLookupResolveResult)
 						for _, q := range p.Queries {
-							// Strict provider: only resolves explicit prefix queries, rejects bare "octocat".
-							if q == "gh:octocat" || q == "github:octocat" {
+							// Strict/pre-upgrade provider: only accepts explicit persona://person/<prefix>/<id>, rejects bare "octocat" and source-less URI.
+							if q == "persona://person/gh/octocat" || q == "persona://person/github/octocat" {
 								res.Matches = append(res.Matches, wire.PeopleLookupMatch{
 									Query:       q,
 									ID:          wire.PeopleLookupPersonID("octocat"),
 									Name:        "The Octocat",
 									SourceLabel: "GitHub",
+								})
+							}
+						}
+						return nil
+					},
+				),
+				// Third-party provider that omits optional `prefixes` and only accepts bare IDs.
+				NewProvider(
+					"custom-dir",
+					wire.PeopleLookupContributionID("corp"),
+					"Corp",
+					nil,
+					"",
+					"custom-dir",
+					func(ctx context.Context, method string, params, out any) error {
+						if method != methodResolve {
+							return nil
+						}
+						p := params.(wire.PeopleLookupResolveParams)
+						noPrefixSeen = append(noPrefixSeen, p.Queries...)
+						res := out.(*wire.PeopleLookupResolveResult)
+						for _, q := range p.Queries {
+							if q == "alice" {
+								res.Matches = append(res.Matches, wire.PeopleLookupMatch{
+									Query:       q,
+									ID:          wire.PeopleLookupPersonID("u_alice"),
+									Name:        "Alice Corp",
+									SourceLabel: "Corp",
 								})
 							}
 						}
@@ -498,15 +526,25 @@ func TestServiceSourceScopedBareQueryPreservesExplicitContext(t *testing.T) {
 	mux := http.NewServeMux()
 	svc.RegisterRoutes(mux)
 
-	do := func(body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest("POST", "/api/v1/people-lookup/resolve", strings.NewReader(body))
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, req)
 		return w
 	}
 
-	// Unscoped bare query stays bare and is rejected by the strict provider.
-	w := do(`{"queries":["octocat"]}`)
+	// State advertises supports_sourceless_uri for new-client -> old-hub compatibility negotiation.
+	sw := do("GET", "/api/v1/people-lookup/state", "")
+	var st stateResponse
+	if err := json.Unmarshal(sw.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if !st.SupportsSourcelessURI {
+		t.Fatalf("expected supports_sourceless_uri=true in state response, got %+v", st)
+	}
+
+	// Unscoped bare query stays bare and is rejected by the strict GitHub provider.
+	w := do("POST", "/api/v1/people-lookup/resolve", `{"queries":["octocat"]}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("unscoped bare = %d %s", w.Code, w.Body.String())
 	}
@@ -517,13 +555,38 @@ func TestServiceSourceScopedBareQueryPreservesExplicitContext(t *testing.T) {
 	if len(res.Matches) != 0 {
 		t.Fatalf("unscoped bare should not match strict provider, got %+v", res.Matches)
 	}
-	if len(seenQueries) != 1 || seenQueries[0] != "octocat" {
-		t.Fatalf("unscoped seenQueries = %v, want [octocat]", seenQueries)
+	if len(ghSeen) != 1 || ghSeen[0] != "octocat" {
+		t.Fatalf("unscoped ghSeen = %v, want [octocat]", ghSeen)
 	}
 
-	// Source-scoped bare query receives explicit prefix on the wire and returns the caller's original query key.
-	seenQueries = nil
-	w = do(`{"queries":["octocat"],"source":"gh"}`)
+	// Source-less explicit persona://person/octocat is rewritten to persona://person/<prefix>/octocat
+	// for providers with declared prefixes (compatible with pre-upgrade extensions) and stripped to bare
+	// "alice" for providers without declared prefixes, while returning the caller's original query key.
+	svc.Invalidate()
+	ghSeen, noPrefixSeen = nil, nil
+	w = do("POST", "/api/v1/people-lookup/resolve", `{"queries":["persona://person/alice","persona://person/octocat"]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("sourceless URI = %d %s", w.Code, w.Body.String())
+	}
+	res = resolveResponse{}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Matches) != 2 ||
+		res.Matches[0].Query != "persona://person/alice" || res.Matches[0].Extension != "custom-dir" ||
+		res.Matches[1].Query != "persona://person/octocat" || res.Matches[1].Extension != "github" {
+		t.Fatalf("sourceless URI matches = %+v", res.Matches)
+	}
+	if len(noPrefixSeen) != 2 || noPrefixSeen[0] != "alice" || noPrefixSeen[1] != "octocat" {
+		t.Fatalf("noPrefixSeen for sourceless URIs = %v, want [alice octocat]", noPrefixSeen)
+	}
+	if len(ghSeen) != 1 || ghSeen[0] != "persona://person/github/octocat" {
+		t.Fatalf("ghSeen for sourceless URI = %v, want [persona://person/github/octocat]", ghSeen)
+	}
+
+	// Source-scoped bare query wraps with persona://person/<matching-prefix>/<id> for providers with prefixes.
+	ghSeen = nil
+	w = do("POST", "/api/v1/people-lookup/resolve", `{"queries":["octocat"],"source":"gh"}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("source=gh bare = %d %s", w.Code, w.Body.String())
 	}
@@ -534,7 +597,25 @@ func TestServiceSourceScopedBareQueryPreservesExplicitContext(t *testing.T) {
 	if len(res.Matches) != 1 || res.Matches[0].Query != "octocat" || res.Matches[0].ID != "octocat" {
 		t.Fatalf("source=gh bare match = %+v, want query=octocat id=octocat", res.Matches)
 	}
-	if len(seenQueries) != 1 || seenQueries[0] != "gh:octocat" {
-		t.Fatalf("source=gh seenQueries = %v, want [gh:octocat]", seenQueries)
+	if len(ghSeen) != 1 || ghSeen[0] != "persona://person/gh/octocat" {
+		t.Fatalf("source=gh ghSeen = %v, want [persona://person/gh/octocat]", ghSeen)
+	}
+
+	// Source-scoped bare query for a provider WITHOUT declared prefixes must NOT fabricate a prefix.
+	svc.Invalidate()
+	noPrefixSeen = nil
+	w = do("POST", "/api/v1/people-lookup/resolve", `{"queries":["alice"],"source":"custom-dir"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("source=custom-dir bare = %d %s", w.Code, w.Body.String())
+	}
+	res = resolveResponse{}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Matches) != 1 || res.Matches[0].Query != "alice" || res.Matches[0].Extension != "custom-dir" {
+		t.Fatalf("source=custom-dir bare match = %+v, want query=alice from custom-dir", res.Matches)
+	}
+	if len(noPrefixSeen) != 1 || noPrefixSeen[0] != "alice" {
+		t.Fatalf("noPrefixSeen for source=custom-dir = %v, want bare [alice] (no fabricated prefix)", noPrefixSeen)
 	}
 }

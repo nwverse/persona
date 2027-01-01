@@ -46,6 +46,7 @@ import persona.core.contracts.api.PeopleLookupActionKind
 import persona.core.contracts.api.PeopleLookupCard
 import persona.core.contracts.api.PeopleLookupField
 import persona.core.contracts.api.PeopleLookupPersonID
+import persona.core.contracts.api.PeopleLookupPrefix
 import persona.core.contracts.api.PeopleLookupStore
 import persona.core.contracts.api.PeopleLookupUserID
 import persona.core.contracts.api.ResolvedPerson
@@ -67,7 +68,7 @@ class PeopleLookupUiTest {
         initial: Map<String, ResolvedPerson>,
         private val cardResult: PeopleLookupCard? = null,
         private val openedConversationId: String = "conv_99",
-        private val declaredPrefixes: Set<String> = emptySet(),
+        private val declaredPrefixes: Set<PeopleLookupPrefix> = emptySet(),
     ) : PeopleLookupStore {
         override val scopeKey: String = "test-hub"
         override val revision = MutableStateFlow(1L)
@@ -76,7 +77,7 @@ class PeopleLookupUiTest {
         val cardRequests = mutableListOf<PeopleLookupPersonID>()
         private val entries = LinkedHashMap(initial)
 
-        override fun prefixes(): Set<String> = declaredPrefixes
+        override fun prefixes(): Set<PeopleLookupPrefix> = declaredPrefixes
 
         override fun ask(queries: Collection<String>) {
             askedBatches += queries.toList()
@@ -164,7 +165,7 @@ class PeopleLookupUiTest {
         val dirPerson = alice.copy(query = "dir:octocat", id = PeopleLookupPersonID("u_dir_octo"), name = "Dir Octocat")
         val store = FakePeopleStore(
             initial = mapOf("alice_chen" to alice, "@bob.42" to bob, "dir:octocat" to dirPerson),
-            declaredPrefixes = setOf("dir"),
+            declaredPrefixes = setOf(PeopleLookupPrefix.parse("dir")),
         )
         val openedPeople = mutableListOf<ResolvedPerson>()
         val host = PeopleLookupHost(store = store, onOpenPerson = { openedPeople += it })

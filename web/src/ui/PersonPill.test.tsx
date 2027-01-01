@@ -225,6 +225,55 @@ describe("Markdown inline person pills and profile card popover", () => {
     expect(document.body.querySelector("[data-testid='person-card-popover']")).toBeNull();
   });
 
+  it("renders provider-declared shorthands (including uppercase/@ variants) through StreamChunk after streaming finishes", async () => {
+    const dirAlice: ResolvedPerson = {
+      query: "dir:alice",
+      extension: "custom-dir",
+      contribution: "corp",
+      id: "u_alice",
+      name: "Alice Dir",
+      handle: "dir:alice",
+      source_label: "Corp",
+      has_card: false,
+    };
+    apiMock.mockImplementation((path: string, opts?: { json?: { queries?: string[] } }) => {
+      if (path === "/people-lookup/state") {
+        return Promise.resolve({
+          available: true,
+          supports_sourceless_uri: true,
+          providers: [{ extension: "custom-dir", contribution: "corp", name: "Corp", prefixes: ["dir"] }],
+        });
+      }
+      if (path === "/people-lookup/resolve") {
+        const wanted = new Set(opts?.json?.queries ?? []);
+        return Promise.resolve({ matches: wanted.has("dir:alice") ? [dirAlice] : [] });
+      }
+      return Promise.resolve({});
+    });
+
+    const md = "First paragraph.\n\nPlease check with `DIR:@alice` and keep `localhost:8080` as code.";
+    // Start in streaming mode so Markdown locks into the StreamChunk path (streamed.current = true).
+    act(() => {
+      root.render(<Markdown text={md} streaming />);
+    });
+    await flush(120);
+    expect(apiMock).not.toHaveBeenCalled();
+    expect(host.querySelector("[data-person-pill]")).toBeNull();
+
+    // Streaming settles: still rendered via StreamChunk; normalized `DIR:@alice` -> `dir:alice` must become a pill.
+    act(() => {
+      root.render(<Markdown text={md} streaming={false} />);
+    });
+    await flush(200);
+
+    const pills = [...host.querySelectorAll<HTMLButtonElement>("[data-person-pill]")];
+    expect(pills).toHaveLength(1);
+    expect(pills[0].querySelector(".person-pill-name")?.textContent).toBe("Alice Dir");
+    expect(pills[0].getAttribute("data-person-query")).toBe("dir:alice");
+    const remainingCode = [...host.querySelectorAll("code")].map((el) => el.textContent);
+    expect(remainingCode).toEqual(["localhost:8080"]);
+  });
+
   it("navigates to /messages/source/<source>/<conversation_id> when clicking open_chat", async () => {
     const match: ResolvedPerson = {
       query: "alice_chen",

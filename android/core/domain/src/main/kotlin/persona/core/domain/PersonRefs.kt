@@ -2,6 +2,7 @@ package persona.core.domain
 
 import java.net.URLDecoder
 import java.util.Locale
+import persona.core.contracts.api.PeopleLookupPrefix
 
 /** One plain-text `@handle` candidate with its `[start, end)` range in the scanned string. */
 data class PersonTextRef(
@@ -113,24 +114,23 @@ object PersonRefs {
 
     private val INLINE_CODE_SCAN_RE = Regex("""(?<!`)`([^`\n]{2,64})`(?!`)""")
 
-    private fun normalizeAllowedPrefixes(allowedPrefixes: Collection<String>): Set<String> {
-        if (allowedPrefixes.isEmpty()) return emptySet()
-        val out = HashSet<String>(allowedPrefixes.size)
-        for (raw in allowedPrefixes) {
-            val p = raw.trim().lowercase(Locale.ROOT)
-            if (p.isNotEmpty()) out.add(p)
-        }
-        return out
-    }
-
-    private fun parseExplicitPrefixPerson(raw: String, allowedPrefixes: Set<String>): PersonCandidate? {
+    private fun parseExplicitPrefixPerson(raw: String, allowedPrefixes: Set<PeopleLookupPrefix>): PersonCandidate? {
         if (allowedPrefixes.isEmpty()) return null
         val m = EXPLICIT_PREFIX_RE.matchEntire(raw) ?: return null
-        val source = m.groupValues[1].lowercase(Locale.ROOT)
-        if (source !in allowedPrefixes) return null
+        val prefix = PeopleLookupPrefix.parseOrNull(m.groupValues[1]) ?: return null
+        if (prefix !in allowedPrefixes) return null
         val id = m.groupValues[2]
         if (".." in id || "__" in id || "--" in id) return null
-        return PersonCandidate(query = "$source:$id", source = source)
+        return PersonCandidate(query = "${prefix.raw}:$id", source = prefix.raw)
+    }
+
+    /** Extracts `<id>` from a source-less `persona://person/<id>` query, or null otherwise. */
+    fun sourcelessPersonaPersonId(query: String): String? {
+        if (!query.startsWith("persona://person/", ignoreCase = true)) return null
+        val rest = query.substring("persona://person/".length)
+        if (rest.isEmpty() || '/' in rest) return null
+        val id = rest.trim()
+        return id.takeIf { it.isNotEmpty() }
     }
 
     /** Parses an explicit `persona://person/<source>/<id>` or source-less `persona://person/<id>` URI,
@@ -150,12 +150,11 @@ object PersonRefs {
     /** Returns a [PersonCandidate] if an inline code span token [raw] is a plausible person handle, or null.
      *  When [allowedPrefixes] is non-empty (from active `people_lookup` provider state), also accepts
      *  `<prefix>:<id>` shorthands whose prefix is declared by a running provider. */
-    fun codePersonCandidate(raw: String, allowedPrefixes: Collection<String> = emptySet()): PersonCandidate? {
+    fun codePersonCandidate(raw: String, allowedPrefixes: Set<PeopleLookupPrefix> = emptySet()): PersonCandidate? {
         val s = raw.trim()
         if (s.length < 2 || s.length > 64) return null
         if (DISALLOWED_CODE_CHARS_RE.containsMatchIn(s)) {
-            val normalized = normalizeAllowedPrefixes(allowedPrefixes)
-            return parsePersonaPersonHref(s) ?: parseExplicitPrefixPerson(s, normalized)
+            return parsePersonaPersonHref(s) ?: parseExplicitPrefixPerson(s, allowedPrefixes)
         }
         val hasAt = s.startsWith("@")
         val core = if (hasAt) s.substring(1) else s
@@ -189,9 +188,8 @@ object PersonRefs {
     }
 
     /** Collects unique candidate queries from Markdown [source], skipping fenced code blocks. */
-    fun extractMarkdownCandidates(source: String, allowedPrefixes: Collection<String> = emptySet()): List<String> {
+    fun extractMarkdownCandidates(source: String, allowedPrefixes: Set<PeopleLookupPrefix> = emptySet()): List<String> {
         if (source.isEmpty()) return emptyList()
-        val normalized = normalizeAllowedPrefixes(allowedPrefixes)
         val queries = LinkedHashSet<String>()
         val withoutFences = FENCE_BLOCK_RE.replace(source, "\n")
 
@@ -200,7 +198,7 @@ object PersonRefs {
         }
 
         for (m in INLINE_CODE_SCAN_RE.findAll(withoutFences)) {
-            codePersonCandidate(m.groupValues[1], normalized)?.let { queries.add(it.query) }
+            codePersonCandidate(m.groupValues[1], allowedPrefixes)?.let { queries.add(it.query) }
         }
 
         val plainText = INLINE_CODE_SCAN_RE.replace(withoutFences, " ")

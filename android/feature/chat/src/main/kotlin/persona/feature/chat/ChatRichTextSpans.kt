@@ -46,6 +46,7 @@ import org.intellij.markdown.ast.ASTNode
 import org.intellij.markdown.ast.findChildOfType
 import org.intellij.markdown.ast.getTextInNode
 import org.intellij.markdown.flavours.gfm.GFMTokenTypes
+import persona.core.contracts.api.PeopleLookupPrefix
 import persona.core.contracts.api.PeopleLookupStore
 import persona.core.contracts.api.ResolvedPerson
 import persona.core.designsystem.PersonaFonts
@@ -183,7 +184,7 @@ internal fun scanRichTextInlines(
     root: ASTNode?,
     content: String,
     resolvePerson: ((String) -> ResolvedPerson?)? = null,
-    allowedPersonPrefixes: Set<String> = emptySet(),
+    allowedPersonPrefixes: Set<PeopleLookupPrefix> = emptySet(),
 ): RichTextInlineScan {
     if (root == null || content.isEmpty()) return RichTextInlineScan(content.length, emptyMap(), emptyMap())
     val chips = LinkedHashMap<Int, FileChipInlineSpec>()

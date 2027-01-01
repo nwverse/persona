@@ -70,14 +70,25 @@ const PERSONA_PERSON_RE = /^persona:\/\/person\/(?:([a-z0-9][a-z0-9_-]{0,31})\/)
  *  `http://...`, or JSON/YAML `key:val` code tokens are never treated as person candidates. */
 const EXPLICIT_PREFIX_RE = /^([a-z0-9][a-z0-9_-]{0,31}):@?([A-Za-z0-9][A-Za-z0-9._-]{0,62}[A-Za-z0-9])$/i;
 
-function normalizeAllowedPrefixes(allowedPrefixes?: Iterable<string>): Set<string> | null {
-  if (!allowedPrefixes) return null;
+/** Manifest-valid `people_lookup` source prefix (`^[a-z0-9][a-z0-9_-]{0,31}$`). */
+const VALID_PREFIX_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+/** Canonicalize raw provider-declared prefixes from `/api/v1/people-lookup/state` into a
+ *  deduplicated, sorted lowercase list (the single normalization helper shared by Web callers). */
+export function normalizePeopleLookupPrefixes(rawPrefixes?: Iterable<string>): string[] {
+  if (!rawPrefixes) return [];
   const set = new Set<string>();
-  for (const raw of allowedPrefixes) {
+  for (const raw of rawPrefixes) {
     const p = raw.trim().toLowerCase();
-    if (p) set.add(p);
+    if (p && VALID_PREFIX_RE.test(p)) set.add(p);
   }
-  return set.size > 0 ? set : null;
+  return [...set].sort();
+}
+
+function prefixSetOf(allowedPrefixes?: Iterable<string>): Set<string> | null {
+  if (!allowedPrefixes) return null;
+  const list = normalizePeopleLookupPrefixes(allowedPrefixes);
+  return list.length > 0 ? new Set(list) : null;
 }
 
 /** Parse an explicit `<prefix>:<id>` shorthand when `<prefix>` is declared by an active provider. */
@@ -90,6 +101,15 @@ function parseExplicitPrefixPerson(raw: string, allowedPrefixes?: ReadonlySet<st
   const id = m[2];
   if (id.includes("..") || id.includes("__") || id.includes("--")) return null;
   return { query: `${source}:${id}`, source };
+}
+
+/** Extract `<id>` from a source-less `persona://person/<id>` query, or null for source-scoped URIs / other strings. */
+export function sourcelessPersonaPersonID(query: string): string | null {
+  if (!query.toLowerCase().startsWith("persona://person/")) return null;
+  const rest = query.slice("persona://person/".length);
+  if (!rest || rest.includes("/")) return null;
+  const id = rest.trim();
+  return id || null;
 }
 
 /** Parse an explicit persona://person/... URI. Preserves the full URI (including source-less
@@ -120,7 +140,7 @@ export function codePersonCandidate(
   // Never match whitespace, paths, URLs, flags, env vars, or punctuation-heavy expressions,
   // except explicit `persona://person/...` URIs and provider-declared `<prefix>:<id>` shorthands.
   if (/[\s/\\:=<>()[\]{};,'"`!?*#$%^&+|~]/.test(s)) {
-    const allowed = allowedPrefixes instanceof Set ? allowedPrefixes : normalizeAllowedPrefixes(allowedPrefixes);
+    const allowed = prefixSetOf(allowedPrefixes);
     return parsePersonaPersonHref(s) ?? parseExplicitPrefixPerson(s, allowed);
   }
   const hasAt = s.startsWith("@");
@@ -185,7 +205,7 @@ export function splitTextPersonRefs(
  *  Skips fenced code blocks so code examples never trigger lookups. */
 export function extractMarkdownPersonCandidates(source: string, allowedPrefixes?: Iterable<string>): string[] {
   if (!source) return [];
-  const allowed = normalizeAllowedPrefixes(allowedPrefixes);
+  const allowed = prefixSetOf(allowedPrefixes);
   const queries = new Set<string>();
   // Strip fenced code blocks (```...``` or ~~~...~~~) before scanning.
   const withoutFences = source.replace(/^[ \t]*(?:`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^[ \t]*(?:`{3,}|~{3,})[ \t]*$|\Z)/gm, "\n");

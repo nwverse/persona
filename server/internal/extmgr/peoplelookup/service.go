@@ -77,8 +77,9 @@ func NewProvider(
 }
 
 type stateResponse struct {
-	Available bool            `json:"available"`
-	Providers []providerState `json:"providers"`
+	Available             bool            `json:"available"`
+	SupportsSourcelessURI bool            `json:"supports_sourceless_uri,omitempty"`
+	Providers             []providerState `json:"providers"`
 }
 
 type providerState struct {
@@ -270,8 +271,9 @@ func (s *Service) getState(w http.ResponseWriter, r *http.Request) {
 	}
 	list := s.providers()
 	out := stateResponse{
-		Available: len(list) > 0,
-		Providers: make([]providerState, 0, len(list)),
+		Available:             len(list) > 0,
+		SupportsSourcelessURI: true,
+		Providers:             make([]providerState, 0, len(list)),
 	}
 	for _, p := range list {
 		out.Providers = append(out.Providers, providerState{
@@ -411,34 +413,70 @@ func (s *Service) resolveAcrossProviders(ctx context.Context, providers []Provid
 	return out
 }
 
-// providerWireQuery returns the query forwarded to p. When the caller explicitly scoped
-// POST /api/v1/people-lookup/resolve with a non-empty `source`, bare queries (no prefix, no
-// leading "@", no persona://person/ URI) are wrapped with the provider's own explicit prefix
-// so providers that reject bare words during unscoped resolution still honor source-scoped calls.
+// parseSourcelessPersonaURI extracts <id> from a source-less "persona://person/<id>" URI.
+// Returns ("", false) for source-scoped "persona://person/<source>/<id>" URIs or any other string.
+func parseSourcelessPersonaURI(q string) (string, bool) {
+	if !strings.HasPrefix(strings.ToLower(q), "persona://person/") {
+		return "", false
+	}
+	rest := q[len("persona://person/"):]
+	if rest == "" || strings.ContainsRune(rest, '/') {
+		return "", false
+	}
+	id := strings.TrimSpace(rest)
+	if id == "" {
+		return "", false
+	}
+	return id, true
+}
+
+// providerWireQuery returns the query forwarded to p while preserving bidirectional
+// rolling-upgrade compatibility across old/new clients, hubs, and extensions:
+//
+//   - Source-less explicit `persona://person/<id>` URIs are rewritten to the standard
+//     manifest-declared `persona://person/<prefix>/<id>` form when p declares `prefixes`,
+//     so pre-upgrade extensions (which expect a `<prefix>/<id>` segment) still resolve them,
+//     and stripped to bare `<id>` when p declares no `prefixes`.
+//   - Bare queries in an explicit `source`-scoped resolve request are similarly wrapped as
+//     `persona://person/<prefix>/<id>` only when p declares `prefixes` (preferring the
+//     matching `targetSource` prefix, else `p.prefixes[0]`). Providers that omit `prefixes`
+//     keep receiving the bare query untouched so the hub never fabricates unsupported syntax.
+//   - Unscoped bare queries stay bare so providers with global public namespaces (like GitHub)
+//     can continue rejecting bare words while older clients remain unaffected on directory providers.
+//
+// Callers always receive their original `q` back in `resolvedPerson.Query`.
 func providerWireQuery(p Provider, q, targetSource string) string {
+	if id, ok := parseSourcelessPersonaURI(q); ok {
+		if len(p.prefixes) == 0 {
+			return id
+		}
+		prefix := p.prefixes[0]
+		if targetSource != "" {
+			for _, pf := range p.prefixes {
+				if strings.EqualFold(pf, targetSource) {
+					prefix = pf
+					break
+				}
+			}
+		}
+		return "persona://person/" + prefix + "/" + id
+	}
 	if targetSource == "" || strings.HasPrefix(q, "@") ||
 		strings.HasPrefix(strings.ToLower(q), "persona://person/") ||
 		strings.ContainsRune(q, ':') {
 		return q
 	}
-	prefix := targetSource
-	if len(p.prefixes) > 0 {
-		matchedPrefix := false
-		for _, pf := range p.prefixes {
-			if strings.EqualFold(pf, targetSource) {
-				prefix = pf
-				matchedPrefix = true
-				break
-			}
-		}
-		if !matchedPrefix {
-			prefix = p.prefixes[0]
-		}
-	}
-	if prefix == "" {
+	if len(p.prefixes) == 0 {
 		return q
 	}
-	return prefix + ":" + q
+	prefix := p.prefixes[0]
+	for _, pf := range p.prefixes {
+		if strings.EqualFold(pf, targetSource) {
+			prefix = pf
+			break
+		}
+	}
+	return "persona://person/" + prefix + "/" + q
 }
 
 func (s *Service) resolveWithProvider(ctx context.Context, p Provider, queries []string, targetSource, lang string) map[string]resolvedPerson {

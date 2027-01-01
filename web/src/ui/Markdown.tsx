@@ -1367,7 +1367,7 @@ function RichMarkdown({ text, pictureText, small, compact, mid, sid, cwd, stream
       >
         {chunks ? (
           chunks.map((c, index) => (
-            <StreamChunk key={c.start} start={c.start} content={c.content} remarkPlugins={remarkPlugins} rehypePlugins={pluginsWith} links={links} people={resolvedPeople} components={components} urlTransform={urlTransform} fade={wordFade} plain={Boolean(wordFade && !streaming)} wholeDocument={chunks.length === 1} streaming={Boolean(streaming)} sealed={index < chunks.length - 1} pendingCard={index === chunks.length - 1 ? pendingCard : undefined} />
+            <StreamChunk key={c.start} start={c.start} content={c.content} remarkPlugins={remarkPlugins} rehypePlugins={pluginsWith} links={links} people={resolvedPeople} peoplePrefixes={peoplePrefixes} components={components} urlTransform={urlTransform} fade={wordFade} plain={Boolean(wordFade && !streaming)} wholeDocument={chunks.length === 1} streaming={Boolean(streaming)} sealed={index < chunks.length - 1} pendingCard={index === chunks.length - 1 ? pendingCard : undefined} />
           ))
         ) : cacheOn ? (
           <FinishedMarkdown

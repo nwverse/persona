@@ -5,7 +5,7 @@ import { parseStandaloneAgentEmbedTag } from "../lib/agent-embed";
 import { isMachineRef } from "../lib/machine-refs";
 import { codePathRef, findPathRefs, splitAtRefs, type PathRef } from "../lib/path-refs";
 import { optionValue, pathNames } from "../lib/path-labels";
-import { codePersonCandidate, findTextPersonRefs, parsePersonaPersonHref, splitTextPersonRefs } from "../lib/person-refs";
+import { codePersonCandidate, findTextPersonRefs, normalizePeopleLookupPrefixes, parsePersonaPersonHref, splitTextPersonRefs } from "../lib/person-refs";
 
 // The little of hast these plugins need.
 type HNode = { type: string; tagName?: string; value?: string; properties?: Record<string, unknown>; children?: HNode[] };
@@ -79,7 +79,8 @@ function isMath(n: HNode) {
  * Never touches fenced code blocks (`<pre>`), math, or ordinary links.
  */
 export function rehypePersonPills(matched: (query: string) => boolean, allowedPrefixes?: Iterable<string>) {
-  const prefixes = allowedPrefixes ? new Set(Array.from(allowedPrefixes, (p) => p.trim().toLowerCase()).filter(Boolean)) : undefined;
+  const normalized = allowedPrefixes ? normalizePeopleLookupPrefixes(allowedPrefixes) : [];
+  const prefixes = normalized.length ? new Set(normalized) : undefined;
   return () => (tree: HNode) => walkPeople(tree, matched, prefixes);
 }
 

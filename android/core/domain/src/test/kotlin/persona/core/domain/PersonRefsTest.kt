@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import persona.core.contracts.api.PeopleLookupPrefix
 
 class PersonRefsTest {
     @Test fun parsesExplicitPersonaPersonUris() {
@@ -48,7 +49,11 @@ class PersonRefsTest {
         assertNull(PersonRefs.codePersonCandidate("dir:alice_chen"))
 
         // With provider-declared prefixes (including third-party prefixes like `dir`), `<prefix>:<id>` is accepted.
-        val declared = setOf("github", "gh", "dir")
+        val declared = setOf(
+            PeopleLookupPrefix.parse("github"),
+            PeopleLookupPrefix.parse("gh"),
+            PeopleLookupPrefix.parse("dir"),
+        )
         assertEquals(
             PersonCandidate("github:octocat", "github"),
             PersonRefs.codePersonCandidate("github:octocat", declared),
@@ -144,7 +149,10 @@ class PersonRefsTest {
             Duplicate `morganlin` and @alice_chen should be deduplicated.
         """.trimIndent()
 
-        val candidates = PersonRefs.extractMarkdownCandidates(md, setOf("github", "dir"))
+        val candidates = PersonRefs.extractMarkdownCandidates(
+            md,
+            setOf(PeopleLookupPrefix.parse("github"), PeopleLookupPrefix.parse("dir")),
+        )
         assertEquals(
             listOf(
                 "persona://person/dana",
@@ -158,5 +166,15 @@ class PersonRefsTest {
             candidates,
         )
         assertTrue(candidates.none { "fenced" in it || "tilde" in it })
+    }
+
+    @Test fun peopleLookupPrefixParsesCanonicalValuesAndRejectsInvalidOnes() {
+        assertEquals("dir", PeopleLookupPrefix.parse(" Dir ").raw)
+        assertEquals("my_ext-1", PeopleLookupPrefix.parse("MY_EXT-1").raw)
+        assertNull(PeopleLookupPrefix.parseOrNull(""))
+        assertNull(PeopleLookupPrefix.parseOrNull("   "))
+        assertNull(PeopleLookupPrefix.parseOrNull("-leading"))
+        assertNull(PeopleLookupPrefix.parseOrNull("bad prefix"))
+        assertNull(PeopleLookupPrefix.parseOrNull("a".repeat(33)))
     }
 }
