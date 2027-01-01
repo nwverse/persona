@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -24,9 +23,6 @@ import (
 // once, here, and sends each method it declares below to the fake when the fake has that method. Its method set is the
 // database's, as the fake's was, so the code's type assertions on the store see what they saw. A fake method it would
 // not send panics in OverrideDB, naming the method to add below.
-
-// The store the manager runs on returns each decision as recorded. agentdelivery.SaveDecision would otherwise fall back in silence.
-var _ agentdelivery.DecisionSaver = (*repositorystore.Store)(nil)
 
 // DBOverride is a database whose methods declared below go to the fake when the fake has them.
 type DBOverride struct {

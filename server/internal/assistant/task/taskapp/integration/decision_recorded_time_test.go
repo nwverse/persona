@@ -9,9 +9,15 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// The store the manager runs on returns each decision as recorded. agentdelivery.SaveDecision would otherwise fall back in
+// silence. The check is not in platformtest, which the packages agentdelivery imports use in their tests.
+var _ agentdelivery.DecisionSaver = (*repositorystore.Store)(nil)
 
 // lateDecisionStore records every decision at recordedAt, as Postgres does for an owner decision that waited for a
 // cancel intent.
