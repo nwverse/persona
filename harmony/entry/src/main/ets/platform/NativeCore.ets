@@ -152,6 +152,10 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
   // Probe each replay separately. Neither older symbols nor these new ones may hide a sibling.
   bindLinkRouting(hooks);
   bindPermissionTitle(hooks);
+  hooks.coreProjectInjected = displayReplay(() => typeof native.coreProjectInjected === 'function',
+    (input: string): string => native.coreProjectInjected(input));
+  hooks.coreProjectStarPrompt = displayReplay(() => typeof native.coreProjectStarPrompt === 'function',
+    (input: string): string => native.coreProjectStarPrompt(input));
   hooks.coreProjectModelNames = displayReplay(() => typeof native.coreProjectModelNames === 'function',
     (input: string): string => native.coreProjectModelNames(input));
   hooks.coreProjectFileKinds = displayReplay(() => typeof native.coreProjectFileKinds === 'function',
@@ -378,6 +382,8 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectCardActions) names.push('coreProjectCardActions');
   if (hooks.coreProjectLinkRouting) names.push('coreProjectLinkRouting');
   if (hooks.coreProjectPermissionTitle) names.push('coreProjectPermissionTitle');
+  if (hooks.coreProjectInjected) names.push('coreProjectInjected');
+  if (hooks.coreProjectStarPrompt) names.push('coreProjectStarPrompt');
   if (hooks.coreProjectModelNames) names.push('coreProjectModelNames');
   if (hooks.coreProjectFileKinds) names.push('coreProjectFileKinds');
   if (hooks.coreProjectCountsViews) names.push('coreProjectCountsViews');

@@ -7,7 +7,7 @@ One Rust library under the iOS, Android and HarmonyOS clients' native UIs. Desig
 
 | Crate | What it is |
 | --- | --- |
-| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `recents`, `turns` / `task_index` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
+| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `injected` / `star_prompt` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `recents`, `turns` / `task_index` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
 | `persona-core-runtime` | Runs `persona-core` on one worker thread. `dispatch` is lock-free on the caller: it pushes an encoded action onto the worker's channel, with the pending count and stop flag in atomics. The worker applies actions, sends requests to the client and builds each chat's patch. `changed` wakes the client once per batch, and the client pulls the patch with `drain`. `wire` holds every type that crosses the boundary. |
 | `persona-core-ffi` | The entry points, built as `libpersona_core`: C functions for Swift (`include/persona_core.h`) and JNI functions for Android's `persona.core.rustcore.NativeBridge`. Each catches panics and returns its failure value. The JNI dispatch moves the action bytes into the worker's channel without a second copy. |
 | `persona-core-ohos` | HarmonyOS's single NAPI library. Its default host build tests the close-safe runtime registry and all shared fixtures; the `ohos` feature adds ohos-rs's NAPI entry points and thread-safe callbacks, supplied by the device runtime. |
@@ -137,6 +137,7 @@ emulator results never fill the physical-device column.
 | `side_fold` | [15 inventories and pages](../../spec/fixtures/side-fold/README.md), bounded graph and state models | Full 15, debug/test only | Full 15, independent C11 client | | Full 15 through both the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52194) | No device run |
 | `card_actions` | [33 pending cards and 4 direction and review cases](../../spec/fixtures/card-actions/README.md), bounded decisions and interaction states | 33 + 4, debug/test only | 33 + 4, independent C11 client | | 33 + 4 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52322) | No device run |
 | `link_routing` / `permission_title` | [50 hosts](../../spec/fixtures/link-routing/url-classification.json) and [16 titles](../../spec/fixtures/permission-title/cases.json), malformed inputs and bounded matrices | All 66, debug/test only | All 66, independent C11 client | | All 66 through both the helper and registered hooks | Export and declaration checked, module not loaded | No production consumer (#52421) | No device run |
+| `injected` / `star_prompt` | [18 current notices or non-matches](../../spec/fixtures/injected/README.md) and [13 device steps](../../spec/fixtures/star-prompt/README.md), malformed inputs and bounded matrices | All 31, debug/test only | All 31, independent C11 client | | All 31 through both the helper and registered hooks | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52502) | No device run |
 | `model_names` / `file_kinds` | [164 model operations](../../spec/fixtures/model-names/README.md), [208 extensions in two spellings and 10 plain files](../../spec/fixtures/file-kinds/README.md), rejection and bounded matrices | All 590, debug/test only | All 590, independent C11 client | | All 590 through both the helper and registered hooks | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52423) | No device run |
 | `counts_views` / `token_count` | [14 kept-view events](../../spec/fixtures/counts/README.md#kept-views), [26 labels](../../spec/fixtures/token-count/README.md), malformed requests and bounded matrices | All 40, debug/test only | All 40, independent C11 client | | All 40 through both the helper and registered hooks | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52479) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -679,6 +680,68 @@ as the Rust result, so an upstream policy change fails the test rather than sile
 - HarmonyOS matches 11 extra commands involving task aliases, deletions or multiple trailing slashes. Rust follows
   the shared Web table and falls back to the command. Platform-specific routes stay outside the shared core.
 
+## Legacy notices and device prompts (#52502)
+
+These two replays are for native client maintainers. Run them off the UI thread. They have no clock, storage,
+network, navigation or UI dependency. The [native manifest](tests/injected_star_prompt_manifest.json) records only
+names in order. Rust, C11, host JNI and the ArkTS host compare the entire result, not just the state name.
+
+- `injected` accepts `{text}` **after** the caller has selected unmarked user text without an app message ID or
+  peer sender. The hub's structured metadata wins. Never pass a whole item or use this compatibility parser to
+  infer provenance for a new message. It strips only leading context blocks. An owner marker or unreadable metadata
+  in the first source block vetoes recognition. It matches the [legacy grammar](../../docs/protocol/protocol.md#messages-injected-by-persona).
+  A match includes `kind`, `state` and the canonical fixture `line`, omitting empty `title`, `machine` and `detail`.
+  Only scheduled runs can have detail. There is no inferred `todo_id`. Ordinary text successfully returns JSON
+  `null`. Reject more than 64 KiB of UTF-8 text or a request over 512 KiB rather than classifying a prefix.
+- `star_prompt` accepts `{state,now,event}` (at most 4 KiB), returning `{state,pill,card,toast}`. All fields are
+  required, including explicit nulls for no event or no cooldown. Supply nonnegative signed 32-bit launch counts
+  and thresholds and nonnegative signed 64-bit Unix milliseconds. Keep the original JSON digits across JS bridges
+  outside the safe integer range. The first threshold is 20. Later doubles at least once from `max(1,threshold)`
+  until past the count or capped at the signed maximum, and waits 259,200,000 ms. The card can return at equality.
+  Star suppresses all three prompts, not the launch count. Onboarding records `welcomed` even after Star. Screen
+  conditions and persistence stay with the host.
+
+An invalid request returns an empty C buffer, a non-null empty JNI string or a NAPI error. The optional
+`projectInjectedOrFallback` and `projectStarPromptOrFallback` hooks call the supplied fallback on an unavailable
+symbol, an exception, an empty string or a decoder returning `undefined`, **not** on a decoded `null`. Neither C/JNI
+pair ships in Android Release. No production page switches readers.
+
+The [injected corpus](../../spec/fixtures/injected/README.md) removes the frozen `system_lost_tasks` from its
+original position and appends [the current case](../../spec/fixtures/injected/split/lost_tasks.json) last. Of the
+18 results, 15 are notices and three are null. The optional [Go/Web batch](tests/injected_differential.mjs) checks
+these and 3,280 combinations of context, source, title, marker, schedule, body, wake and restart inputs against
+`prompts.ParseInjected` and Web `parseInjected` with the real zh-Hans catalog. Three additional probes pin Go-only
+recognition of the English stopped-task variant, localized wake marker and usage-limit continuation. Rust and Web
+leave those three as ordinary text. Ten other probes cover ambiguous leading context or source metadata. The
+native fallback keeps all ten visible. These readers still match the task notice after each prefix:
+
+| Prefix condition | Go | Web | Android Kotlin |
+| --- | --- | --- | --- |
+| `/>` inside a quoted title | yes | no | no |
+| `>` in a title before the user source attribute | no | yes | yes |
+| Reaction with a conflicting relay ID | yes | yes | no |
+| Owner `author` followed by non-owner `Author` | yes | no | no |
+| Non-owner `author` followed by owner `Author` | no | yes | yes |
+| Only `Kind`, or a whitespace-only `kind` | yes | no | no |
+| Numeric `author` | no | yes | no |
+| Null `author` | yes | yes | no |
+| Numeric source title | no | yes | yes |
+
+Run from `native/app-core` with Go, Python 3, Node.js 24 and the locked Web dependencies installed:
+
+```sh
+cargo test --locked -p persona-core --test injected_star_prompt -- --include-ignored --nocapture
+```
+
+`InjectedStarPromptBindingFixtureTest` compares the host JNI results with Android's Kotlin implementations. Its
+legacy fallback still says the node restarted, not Persona on the assistant's computer. Check the frozen line
+separately on the one fixture and on 0 through 6 stopped tasks, plus 2,336 matching text variations. All
+[13 prompt cases](../../spec/fixtures/star-prompt/README.md) match. The 18,480-step matrix covers six event inputs,
+eight flag combinations, five cooldowns, eleven launch counts and seven thresholds. Of these, 18,200 match Kotlin;
+280 try to increment the maximum count. A separate pair checks the last safe cooldown start and the next millisecond.
+Where Kotlin wraps an increment or a deadline negative, Rust rejects the transition instead of persisting a negative
+state. No Android reader changes.
+
 ## Model names and file kinds (#52423)
 
 For client maintainers comparing local display rules, not for choosing a model or opening a file. Both projections
@@ -952,6 +1015,7 @@ snapshots, `persona_core_project_fold_changes` and `persona_core_project_fold_so
 summaries (including swapped-manifest controls), `persona_core_project_side_fold` for all 15 inventories and pages,
 `persona_core_project_background_fold` for all 20 settled rounds,
 `persona_core_project_link_routing` for 50 classifications and `persona_core_project_permission_title` for 16 titles,
+`persona_core_project_injected` for the 18 current cases and `persona_core_project_star_prompt` for 13 steps,
 `persona_core_project_answer` and
 `persona_core_display_answer` for all 15 question + 9 recommendation cases (complete conditional expected objects,
 invalid page/option and the U+200B boundaries), `persona_core_project_stream_chunks` for all 21 complete
@@ -978,7 +1042,8 @@ inputs and the executable stay under the ignored `native/app-core/target/` direc
 Android's `:core:rustcore` tests build a host copy of
 the library and replay the same continuity, transport, sort, Needs You, entries, triage, sidebar chats, session search,
 chat search, Inbox, fold changes and sources, deep links, side fold, card actions, background folds, model names,
-file kinds, link classification, permission titles, kept views, token counts, state and static-turn fixtures through the real JNI
+file kinds, link classification, permission titles, kept views, token counts, injected messages, star prompts,
+state and static-turn fixtures through the real JNI
 binding. `StateBindingFixtureTest` (#9691) compares the exact two `session_state` and eleven `hub_state` complete
 expected objects through `NativeBridge.projectState`. The pure fixture adapter in `persona_core::state` is shared with
 the ArkTS host helper; no second state machine, persisted client state or production adapter is introduced. The JNI
@@ -1256,7 +1321,7 @@ The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAg
 `coreProjectEntries`, `coreProjectTriage`, `coreProjectSidebarChats`, `coreProjectFoldChanges`, `coreProjectFoldSources`,
 `coreProjectBackgroundFold`, `coreProjectSessionSearch`, `coreProjectChatSearch`,
 `coreProjectInbox`, `coreProjectDeepLinks`, `coreProjectSideFold`, `coreProjectCardActions`, `coreProjectLinkRouting`,
-`coreProjectPermissionTitle`, `coreProjectModelNames`, `coreProjectFileKinds`, `coreProjectAnswer`,
+`coreProjectPermissionTitle`, `coreProjectInjected`, `coreProjectStarPrompt`, `coreProjectModelNames`, `coreProjectFileKinds`, `coreProjectAnswer`,
 `coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),
 `coreProjectViewedImages` (#9577), `coreProjectRecents` (#9584), `coreProjectTaskIndex` and `coreProjectTurns`; their
@@ -1283,7 +1348,7 @@ a loaded NAPI module, NAPI argument conversion or callbacks, a HAP/HDC run or a 
 turn helper evidence does not replace #8808's real Linux NAPI addon loader. The production HarmonyOS `coreProjectSort`
 consumer is a separate merged adapter (#9066), exercised on the host by `agent-sort-adapter.test.mjs`.
 The HarmonyOS entries, triage, fold sources, deep links, card actions, side and background folding,
-chat search, link classification, permission title, model-name and file-kind hooks remain replay-only.
+chat search, link classification, permission title, injected, star prompt, model-name and file-kind hooks remain replay-only.
 For the equivalent client computations,
 see [Android comparisons and HarmonyOS consumers](#android-comparisons-and-harmonyos-consumers-52150).
 

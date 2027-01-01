@@ -2178,6 +2178,92 @@ static void check_link_and_title(const char *fixtures, const char *manifest_path
     jfree(manifest);
 }
 
+/* Current readers remove the named frozen copy, then append the split row. Never
+ * substitute just the expected line: replay the replacement's own input, too. */
+static JValue *current_injected(const char *fixtures, const JValue *base) {
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/injected/split/lost_tasks.json", fixtures);
+    JValue *split = load_json(path);
+    const JValue *replaces = jget(split, "replaces"), *rows = jget(split, "cases");
+    const JValue *name = jat(replaces, 0), *replacement = jat(rows, 0);
+    JValue *current = NULL;
+    long version = 0;
+    if (jint(jget(split, "version"), &version) && version == 1 &&
+        base && base->kind == J_ARRAY && jcount(base) == 18 && jcount(replaces) == 1 && jcount(rows) == 1 &&
+        jstr(name) && !strcmp(jstr(name), "system_lost_tasks") && jstr(jget(replacement, "name")) &&
+        jequal(name, jget(replacement, "name")) && jstr(jget(jat(base, 11), "name")) &&
+        jequal(name, jget(jat(base, 11), "name"))) {
+        current = jnew(J_ARRAY);
+        for (size_t i = 0; i < jcount(base); ++i) {
+            const JValue *row = jat(base, i);
+            if (!jstr(jget(row, "name"))) break;
+            if (!jequal(name, jget(row, "name"))) jpush(current, jclone(row));
+        }
+        jpush(current, jclone(replacement));
+    }
+    jfree(split);
+    return current;
+}
+
+static void check_injected_and_star(const char *fixtures, const char *manifest_path) {
+    JValue *manifest = load_json(manifest_path);
+    if (!manifest || manifest->kind != J_OBJECT || jcount(manifest) != 2) {
+        fail("injected and star", "manifest", "expected two suites");
+        jfree(manifest);
+        return;
+    }
+    for (int star = 0; star <= 1; ++star) {
+        const char *domain = star ? "star-prompt" : "injected";
+        Projection project = star ? persona_core_project_star_prompt : persona_core_project_injected;
+        const size_t count = star ? 13 : 18;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s/cases.json", fixtures, domain);
+        JValue *doc = load_json(path);
+        const JValue *base = jget(doc, "cases"), *names = jget(manifest, domain);
+        JValue *current = star ? NULL : current_injected(fixtures, base);
+        const JValue *cases = star ? base : current;
+        long version = 0;
+        if (!jint(jget(doc, "version"), &version) || version != 1 || !ordered_manifest_matches(cases, names, count)) {
+            fail(domain, "manifest", "version, split, names or order differ");
+        } else {
+            reject_swapped_names(domain, "cases.json", cases, names);
+            if (!star && ordered_manifest_matches(base, names, count)) fail(domain, "split", "frozen order passed");
+            size_t matched = 0;
+            for (size_t i = 0; i < count; ++i) {
+                const JValue *row = jat(cases, i), *expected = jget(row, "expected");
+                const char *name = jstr(jat(names, i));
+                JValue *input = star ? jnew(J_OBJECT) : jclone(jget(row, "input"));
+                if (star && (!jset(input, "state", jclone(jget(row, "state"))) ||
+                             !jset(input, "now", jclone(jget(row, "now"))) ||
+                             !jset(input, "event", jclone(jget(row, "event"))))) fail(domain, name, "missing input");
+                JValue *actual = project_case(project, input);
+                /* Parsed JSON null is a J_NULL node. A missing or empty buffer is NULL. */
+                if (!actual || !expected || !jequal(actual, expected)) {
+                    fail(domain, name, "complete result differs");
+                } else {
+                    ++matched;
+                    JValue *wrong = expected->kind == J_NULL ? jnew(J_OBJECT) : jclone(expected);
+                    if (!jset(wrong, star ? "toast" : "line", jstring("wrong")) || jequal(actual, wrong))
+                        fail(domain, name, "wrong expectation not detected");
+                    jfree(wrong);
+                }
+                jfree(actual);
+                jfree(input);
+            }
+            printf("c-abi: %s %zu/%zu complete results; swapped manifest rejected\n", domain, matched, count);
+        }
+        expect_empty(project, domain, "invalid_utf8", "\xff");
+        expect_empty(project, domain, "invalid_json", "not JSON");
+        expect_empty(project, domain, "positional", star ? "[0,{},null]" : "[\"\"]");
+        expect_empty(project, domain, "duplicate", star ?
+                     "{\"now\":1,\"now\":2,\"event\":null,\"state\":{\"launches\":0,\"threshold\":20,\"snoozedUntil\":null,"
+                     "\"pillHidden\":false,\"done\":false,\"welcomed\":false}}" : "{\"text\":\"\",\"text\":\"\"}");
+        jfree(current);
+        jfree(doc);
+    }
+    jfree(manifest);
+}
+
 static void check_owner_paths(const char *fixtures) {
     const char *domain = "deep-links/owner-paths";
     char path[4096];
@@ -3312,11 +3398,11 @@ static void check_storage(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 15) {
+    if (argc != 16) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
-                        "<background fold manifest> <link and title manifest> <counts manifest>\n");
+                        "<background fold manifest> <link and title manifest> <counts manifest> <injected and star manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -3335,6 +3421,7 @@ int main(int argc, char **argv) {
         "card-actions/cases.json", "card-actions/leader-and-review.json",
         "background-fold/cases.json",
         "link-routing/url-classification.json", "permission-title/cases.json",
+        "injected/cases.json", "injected/split/lost_tasks.json", "star-prompt/cases.json",
         "model-names/names.json", "file-kinds/kinds.json",
         "counts/views.json", "token-count/cases.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
@@ -3374,6 +3461,7 @@ int main(int argc, char **argv) {
     check_model_names(argv[1]);
     check_file_kinds(argv[1]);
     check_counts(argv[1], argv[14]);
+    check_injected_and_star(argv[1], argv[15]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();
@@ -3392,6 +3480,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, sidebar-chats 39, fold changes 13, fold sources 11, deep-links 28+4+78+12, side-fold 15, card-actions 33+4, background-fold 20, link-routing 50, permission-title 16, model-names 164, file-kinds 426, counts-views 14, token-count 26, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, sidebar-chats 39, fold changes 13, fold sources 11, deep-links 28+4+78+12, side-fold 15, card-actions 33+4, background-fold 20, link-routing 50, permission-title 16, model-names 164, file-kinds 426, counts-views 14, token-count 26, injected 18, star-prompt 13, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }

@@ -1,0 +1,37 @@
+{
+  "injected": [
+    "task_done",
+    "task_needs",
+    "task_interrupted_after_needs",
+    "task_done_reporting",
+    "task_failed",
+    "task_title_with_brackets",
+    "followup_once_late",
+    "followup_daily_kb",
+    "followup_interval_continued",
+    "followup_interval_push_asked",
+    "followup_wake",
+    "snapshot_before",
+    "snapshot_before_persona",
+    "contexts_before_persona",
+    "user_bell_without_marker",
+    "user_alarm_plain",
+    "plain_text",
+    "system_lost_tasks"
+  ],
+  "star-prompt": [
+    "a_fresh_install_shows_only_the_pill",
+    "a_launch_counts_and_reaches_the_threshold",
+    "the_card_waits_below_the_threshold",
+    "later_doubles_the_threshold_and_waits_three_days",
+    "later_doubles_past_the_launches_so_far",
+    "the_wait_holds_even_past_the_threshold",
+    "the_card_returns_after_the_wait",
+    "star_turns_every_prompt_off",
+    "launches_still_count_after_star",
+    "hiding_the_pill_leaves_the_card",
+    "onboarding_shows_the_toast_once",
+    "onboarding_again_shows_no_toast",
+    "no_toast_after_star"
+  ]
+}

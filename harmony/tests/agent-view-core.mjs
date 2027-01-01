@@ -70,6 +70,14 @@ export function hostPermissionTitle(input) {
   return project(12, 'permission_title_raw', JSON.stringify(input));
 }
 
+export function hostInjected(input) {
+  return project(12, 'injected_raw', JSON.stringify(input));
+}
+
+export function hostStarPrompt(input) {
+  return project(12, 'star_prompt_raw', JSON.stringify(input));
+}
+
 export function hostModelNames(input) {
   return project(12, 'model_names', input);
 }

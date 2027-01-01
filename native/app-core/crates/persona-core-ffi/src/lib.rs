@@ -629,6 +629,26 @@ pub unsafe extern "C" fn persona_core_project_permission_title(input: *const u8,
     unsafe { replay_json(input, length, persona_core_domain::permission_title::project_json) }
 }
 
+/// Legacy text recognition. An ordinary message returns owned JSON `null`.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_injected(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::injected::project_json) }
+}
+
+/// Replays one caller-timed device prompt event without persisting state.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_star_prompt(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::star_prompt::project_json) }
+}
+
 /// Replays one display operation. Even an empty label is JSON, not the failure sentinel.
 ///
 /// # Safety

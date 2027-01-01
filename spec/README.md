@@ -18,7 +18,7 @@ spec/
     terminal/         终端
     wire/             协议解码
     wire-envelope/    WebSocket 共享 Envelope 的宽容解码，iOS 源码推导并由 Rust / Kotlin host JNI 回放
-    injected/         hub 注入给模型的消息怎么认
+    injected/         legacy notification recognition, with the current restart wording under split/
     plan-continuation/ a to-do several plans ran: the cards each plan's line keeps, checked by the web, iOS and Android
     comments/         comment blocks a message leads with (web and iOS)
     sync/             chat sync scenarios: hub state, frames with faults, what each device shows
@@ -100,7 +100,7 @@ spec/
 | terminal | 见各自 [README](fixtures/terminal/README.md) |
 | wire | 见各自 [README](fixtures/wire/README.md). The `items`, `items_after`, `items_range` cases and the `items` events are also replayed by the shared Rust core's `transport` decoders (`native/app-core`, `cargo test`), #7385 |
 | wire-envelope | [README](fixtures/wire-envelope/README.md): a narrow, source-derived current-iOS WebSocket Envelope slice (#8955), replayed by Rust and real host Kotlin/JNI; no iOS execution or production transport change |
-| injected | 见各自 [README](fixtures/injected/README.md)：hub 注入给模型的消息（任务通知、定时任务……）怎么认 |
+| injected | [Old-hub fallback](fixtures/injected/README.md): Rust, C11, host JNI and the ArkTS host replay [all 18 cases](fixtures/injected/cases.json) after removing the frozen restart row and appending [its replacement](fixtures/injected/split/lost_tasks.json), as Go, Web and Apple do. The Android reader retains the original line. |
 | review | [README](fixtures/review/README.md): the node's real `git.review` answers, empty `header` and base `hash` left out, written by the node's test and decoded by iOS (#8733) |
 | comments | [README](fixtures/comments/README.md): the `> Comment N` / `Code comment N` / `Element comment N` blocks a message leads with, written and read back by the web app and the iOS app (#151) |
 | attention | [README](fixtures/attention/README.md): Persona Link's "Needs you" summary counts what the web app's badge counts, checked by Go and the web app |
@@ -137,7 +137,7 @@ spec/
 | provider-import-link | [README](fixtures/provider-import-link/README.md): provider import links (cindy v1), the payload and fragment the web builds for a provider and what the hub reads from a link, checked by Go, the mock hub and the web app (#5420) |
 | deep-links | [README](fixtures/deep-links/README.md): the [route table](../docs/protocol/deep-links.md) (#9926) shared by the hub, iOS, Android (#9932), Web and Desktop. [Rust](../native/app-core/README.md#deep-links-52246), C11, host JNI and the ArkTS host replay 28 canonical paths, 4 link pairs and 78 page or refusal results, including the 14 pinned Desktop routes. The [native manifest](../native/app-core/tests/deep_links_manifest.json) fixes only the names and order within each section. A separate [owner path suite](fixtures/deep-links/owner-paths.json) checks 12 Web-derived Settings URLs. |
 | card-actions | [README](fixtures/card-actions/README.md): the Go hub's pending card classes and secondary actions. [Rust](../native/app-core/README.md#pending-card-actions-52322), C11, host JNI and the ArkTS host replay the same 33 inputs in [manifest order](../native/app-core/tests/card_actions_manifest.json) and four [direction and review regressions](fixtures/card-actions/leader-and-review.json). No client dispatch or UI change. |
-| star-prompt | [README](fixtures/star-prompt/README.md): when the GitHub star prompts show, the empty Agents pill, the milestone card after enough Agents started and the onboarding toast, checked by the web app and Android (#5761; iOS with #5910) |
+| star-prompt | [Device prompt policy](fixtures/star-prompt/README.md): Android Kotlin and the [native core](../native/app-core/README.md#legacy-notices-and-device-prompts-52502) compare [13 complete steps](fixtures/star-prompt/cases.json), including pill, card and toast. Rust, C11, host JNI and the ArkTS host check the [ordered names](../native/app-core/tests/injected_star_prompt_manifest.json) for both this domain and injected. Web no longer shows these prompts. |
 | meeting-echo | [README](fixtures/meeting-echo/README.md): which transcript lines of a meeting are Persona's own answer heard by the microphone (they overlap a stretch it spoke in and their words match what it said; a stretch saved without text keeps the time rule), checked by the hub and the iOS app (#5905) |
 | meeting-transcription-problems | [README](fixtures/meeting-transcription-problems/README.md): why the hub isn't transcribing a meeting (#13446): the transcription contribution's error code, the `problem` code the manager passes on (refused, busy, unreachable, failed) and what the phone's fallback notice makes of it, checked by the hub and the iOS app |
 | minutes-overview | [README](fixtures/minutes-overview/README.md): the minutes' summary card (#6563), which places of a text are bold (each `strong` entry's first occurrence after the one before), how a client cleans a malformed overview and when it falls back to the minutes as before, and the hub's Markdown of the same minutes, checked by the hub, the mock hub, the iPhone and the web |

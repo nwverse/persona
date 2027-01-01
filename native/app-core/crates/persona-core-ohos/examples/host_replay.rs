@@ -476,7 +476,14 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
         "deep_links" => persona_core::deep_links::project_json(&input.to_string()).map_err(str::to_owned),
         "side_fold" => persona_core::side_fold::project_json(&input.to_string()).map_err(str::to_owned),
         "card_actions" => persona_core::card_actions::project_json(&input.to_string()).map_err(str::to_owned),
-        "link_routing" | "permission_title" | "link_routing_raw" | "permission_title_raw" => {
+        "link_routing"
+        | "permission_title"
+        | "injected"
+        | "star_prompt"
+        | "link_routing_raw"
+        | "permission_title_raw"
+        | "injected_raw"
+        | "star_prompt_raw" => {
             // Registered hooks pass the raw NAPI string, even if it is malformed JSON.
             // Also accept the usual object envelope without erasing duplicate fields.
             #[derive(serde::Deserialize)]
@@ -493,12 +500,14 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
             } else {
                 request.input.get()
             };
-            if matches!(kind, "link_routing" | "link_routing_raw") {
-                persona_core::link_routing::project_json(raw)
-            } else {
-                persona_core::permission_title::project_json(raw)
-            }
-            .map_err(str::to_owned)
+            let project = match kind.strip_suffix("_raw").unwrap_or(kind) {
+                "link_routing" => persona_core::link_routing::project_json,
+                "permission_title" => persona_core::permission_title::project_json,
+                "injected" => persona_core::injected::project_json,
+                "star_prompt" => persona_core::star_prompt::project_json,
+                _ => return Err("projection: unknown projection kind".into()),
+            };
+            project(raw).map_err(str::to_owned)
         }
         "answer" => {
             let input: persona_core::answer::Input = serde_json::from_value(input.clone())
