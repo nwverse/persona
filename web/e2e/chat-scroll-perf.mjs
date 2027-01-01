@@ -495,6 +495,12 @@ async function scenarioStream(browser) {
     await page.waitForTimeout(200);
     await perfReset(page);
     const socket = session.getSocket();
+    if (!socket) {
+      return {
+        name: "stream", verdict: "fail", failures: ["stream scenario has no live WebSocket"], budget: BUDGETS.stream, metrics: {},
+        errors: session.errors, outside: session.outside.slice(0, 5),
+      };
+    }
     let seq = ITEMS.at(-1).seq + 1;
     let deltas = 0;
     let pushed = 0;
@@ -504,15 +510,14 @@ async function scenarioStream(browser) {
       while (!stop && Date.now() - streamStarted < STREAM_MS) {
         deltas++;
         const written = Math.min(STREAM_REPLY.length, deltas * 90);
-        socket?.send(JSON.stringify({ type: "delta", machine_id: MID, session_id: SID, text: STREAM_REPLY.slice(0, written) }));
+        socket.send(JSON.stringify({ type: "delta", machine_id: MID, session_id: SID, text: STREAM_REPLY.slice(0, written) }));
         if (deltas % 12 === 0) {
           const call = `live${seq}`;
           const from = seq - 1;
-          socket?.send(JSON.stringify({ type: "items", machine_id: MID, session_id: SID, history: "perf-fixture", from_seq: from, to_seq: seq + 1, items: [
-            { id: `${call}#u`, seq, ts: ts(seq), role: "assistant", kind: "tool_use", tool_name: "Bash", tool_use_id: call, tool_input: { command: "git status" } },
-            { id: `${call}#r`, seq: seq + 1, ts: ts(seq + 1), role: "user", kind: "tool_result", tool_use_id: call, text: "clean" },
+          socket.send(JSON.stringify({ type: "items", machine_id: MID, session_id: SID, history: "perf-fixture", from_seq: from, to_seq: seq, items: [
+            { id: `${call}#0`, seq, ts: ts(seq), role: "user", kind: "text", text: "live-stream-item-ok", queued: true },
           ] }));
-          seq += 2;
+          seq += 1;
           pushed++;
         }
         await new Promise((done) => setTimeout(done, 60));
@@ -533,15 +538,28 @@ async function scenarioStream(browser) {
     const downJump = backwardJumps(downSamples, 1);
     const upTravel = scrollDistance(upSamples);
     const downTravel = scrollDistance(downSamples);
-    const streamState = await page.evaluate(() => ({
-      hasStreamText: document.querySelector("[data-chat-scroll]")?.textContent?.includes("attendance-followups is pushed") ?? false,
-      virtualCount: Number(document.querySelector("[data-virtual-transcript]")?.dataset.virtualCount ?? 0),
-    }));
+    // Settle at the newest end so live rows pushed below the streamed reply are mounted when checked.
+    await page.evaluate((chat) => {
+      const scroller = document.querySelector(chat);
+      scroller.scrollTop = scroller.scrollHeight;
+      scroller.dispatchEvent(new Event("scroll"));
+    }, CHAT);
+    await page.waitForTimeout(400);
+    const streamState = await page.evaluate(() => {
+      const text = document.querySelector("[data-chat-scroll]")?.textContent ?? "";
+      return {
+        hasStreamText: text.includes("attendance-followups is pushed"),
+        hasLiveItem: text.includes("live-stream-item-ok"),
+        virtualCount: Number(document.querySelector("[data-virtual-transcript]")?.dataset.virtualCount ?? 0),
+      };
+    });
     const failures = [];
     if (session.errors.length) failures.push(`page errors: ${session.errors[0]}`);
     if (session.outside.length) failures.push(`requests left the origin: ${session.outside[0]}`);
     if (deltas < 20) failures.push(`stream sent only ${deltas} deltas`);
     if (pushed < 1) failures.push("stream pushed no live items");
+    if (!streamState.hasStreamText) failures.push("streamed reply text never appeared in the transcript");
+    if (!streamState.hasLiveItem) failures.push("pushed live item never appeared in the transcript");
     if (upTravel > -100) failures.push(`wheel up sweep during streaming moved only ${upTravel} px`);
     if (downTravel < 100) failures.push(`wheel down sweep during streaming moved only ${downTravel} px`);
     if (upJump.count) failures.push(`wheel up sweep during streaming jumped backward ${upJump.count} times (worst ${upJump.worst} px)`);
@@ -550,7 +568,7 @@ async function scenarioStream(browser) {
     return {
       name: "stream", verdict: failures.length ? "fail" : "pass", failures, budget: BUDGETS.stream,
       metrics: {
-        ...metrics, deltas, liveItems: pushed, streamMs, hasStreamText: streamState.hasStreamText, virtualCountAfter: streamState.virtualCount,
+        ...metrics, deltas, liveItems: pushed, streamMs, hasStreamText: streamState.hasStreamText, hasLiveItem: streamState.hasLiveItem, virtualCountAfter: streamState.virtualCount,
         upTravel, downTravel, upBackwardJumps: upJump.count, downBackwardJumps: downJump.count, upWorstJump: upJump.worst, downWorstJump: downJump.worst,
         upJumpDetails: upJump.details, downJumpDetails: downJump.details,
       },
