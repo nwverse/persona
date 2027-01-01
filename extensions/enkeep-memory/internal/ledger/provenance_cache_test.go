@@ -90,6 +90,13 @@ func TestLedgerEnsureProvenanceCacheClearsPollutedAndIsIdempotent(t *testing.T) 
 	if !rep2.Skipped || rep2.RulesUpdated != 0 {
 		t.Fatalf("second EnsureProvenanceCache was not a no-op: %+v", rep2)
 	}
+
+	// A v1 ledger cache must also rerun once.
+	ls.ProvenanceCacheVersion = 1
+	rep3 := EnsureProvenanceCache(ls, st)
+	if rep3.Skipped || rep3.VersionFrom != 1 || rep3.VersionTo != CurrentProvenanceCacheVersion || rep3.RulesScanned == 0 {
+		t.Fatalf("v1 ledger EnsureProvenanceCache did not recompute: %+v", rep3)
+	}
 }
 
 // M1: selective ledger recompute leaves untouched rules intact, follows MergedInto on retired

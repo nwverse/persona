@@ -129,7 +129,7 @@ func TestTerminalReclaimAfterOrdinaryArchive(t *testing.T) {
 	if res.Code != http.StatusOK {
 		t.Fatalf("archive failed: %d %s", res.Code, res.Body)
 	}
-	archived, found, err := ft.s.archivedRow(ctx, "mac", row.SessionID)
+	archived, found, err := ft.s.archives().Lookup(ctx, "mac", row.SessionID)
 	if err != nil || !found || !archived.Archived || archived.ArchiveChangedAt == nil {
 		t.Fatalf("archive did not record its time: %v", err)
 	}

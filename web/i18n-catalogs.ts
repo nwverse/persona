@@ -22,8 +22,8 @@ import { flatten } from "./src/i18n/locales/flatten";
 import { clientPartMatcher, type ClientPart } from "./src/i18n/startup-keys";
 
 type Kind = "client" | ClientPart | "admin" | "modules" | `module-${string}`;
-const KINDS: readonly string[] = ["client", "client-startup", "client-early", "client-rest", "admin", "modules"] satisfies Kind[];
-const isKind = (kind: string): kind is Kind => KINDS.includes(kind) || /^module-[a-z][a-z0-9-]*$/.test(kind);
+const KINDS = ["client", "client-startup", "client-early", "client-rest", "admin", "modules"] as const satisfies readonly Kind[];
+const isKind = (kind: string): kind is Kind => (KINDS as readonly string[]).includes(kind) || /^module-[a-z][a-z0-9-]*$/.test(kind);
 type Catalog = Record<string, string>;
 
 /** The languages t() falls back to, in order: FALLBACK_LANG and SOURCE_LANG of src/i18n/index.ts (a test checks). */
@@ -341,21 +341,39 @@ export function catalogModule(metaPath: string, kind: Kind, inline: boolean | "f
   ].join("\n");
 }
 
+/** Where the file form's JSON is kept. */
+export const catalogCacheDir = fileURLToPath(new URL("./node_modules/.cache/persona-i18n-catalogs/", import.meta.url));
+
 /**
  * The file form's JSON, written once under web/node_modules/.cache and named by its content: concurrent runs write
  * the same bytes, and an edit (Vitest's watch mode) gets a file of its own instead of changing one a worker may be
  * reading.
  */
 export function catalogJSONFile(json: string): string {
-  const dir = fileURLToPath(new URL("./node_modules/.cache/persona-i18n-catalogs/", import.meta.url));
-  const file = join(dir, `${createHash("sha256").update(json).digest("hex").slice(0, 24)}.json`);
+  const file = join(catalogCacheDir, `${createHash("sha256").update(json).digest("hex").slice(0, 24)}.json`);
   if (!existsSync(file)) {
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(catalogCacheDir, { recursive: true });
     const partial = `${file}.${process.pid}.partial`;
     writeFileSync(partial, json);
     renameSync(partial, file);
   }
   return file;
+}
+
+/**
+ * Writes every language's file form before the first test. A CI shard begins with an empty cache, and Vitest's main
+ * process would otherwise write each file the first time a test asks for that catalog: creating a file can wait for tens
+ * of seconds on a busy CI host, and this write holds every worker meanwhile (#52631). A checkout that has run its tests
+ * has the files; after an edit, a changed catalog is written when it is read.
+ */
+function writeTestCatalogs() {
+  if (existsSync(catalogCacheDir) && readdirSync(catalogCacheDir).some((name) => name.endsWith(".json"))) return;
+  const locales = fileURLToPath(new URL("./src/i18n/locales/", import.meta.url));
+  for (const entry of readdirSync(locales, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const meta = join(locales, entry.name, "_meta.json");
+    for (const kind of [...KINDS, ...moduleIds(meta).map((id) => `module-${id}` as const)]) catalogModule(meta, kind, "file");
+  }
 }
 
 /** Whether Vite is building (not serving): set by configResolved. */
@@ -373,6 +391,9 @@ function catalogsPlugin(testRunner: boolean): Plugin {
     enforce: "pre",
     configResolved(config) {
       building = config.command === "build";
+    },
+    configureServer() {
+      if (testRunner) writeTestCatalogs();
     },
     resolveId(source, importer) {
       const [path, query] = source.split("?");

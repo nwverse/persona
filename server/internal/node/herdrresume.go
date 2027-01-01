@@ -120,7 +120,7 @@ func (n *Node) herdrCodexLauncher(spec agentLaunch, q func(string) string) strin
 	name, prefix := spec.Launcher, ""
 	if !spec.Visitor {
 		argv, _ := n.codexArgv(name)
-		if n.readonlyReportsReasonOn(runtime.GOOS, name, argv, spec.Mode, spec.DispatchReadonly) == "" {
+		if n.reportLaunch().UnavailableReason(runtime.GOOS, name, argv, spec.Mode, spec.DispatchReadonly) == "" {
 			prefix = readonlyreport.HerdrRestoreFlag + " "
 		}
 	}
@@ -132,22 +132,22 @@ func (n *Node) herdrCodexLauncher(spec agentLaunch, q func(string) string) strin
 	return prefix + codexstart.RestoreLauncher(name, words, managed, q)
 }
 
-func herdrCodexRestore(args []string) (codexStartFile, error) {
+func herdrCodexRestore(args []string) (codexstart.StartFile, error) {
 	argv, token, err := readonlyreport.RestoreCodexArgs(args, func(name string) ([]string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		out, err := localShell.Scan(ctx, append(codexPaneEnv(&herdrHost{}), codexStartMarker)...)
+		out, err := localShell.Scan(ctx, append(codexPaneEnv(&herdrHost{}), codexstart.StartMarker)...)
 		if err != nil {
 			return nil, err
 		}
 		_, launchers, _, _ := localShell.Merge(string(out))
 		words := codexstart.RestoredLauncher(name, launchers)
 		if words == nil {
-			return nil, fmt.Errorf("%s Codex launcher %q not found", codexStartError, name)
+			return nil, fmt.Errorf("%s Codex launcher %q not found", codexstart.StartErrorPrefix, name)
 		}
 		return words, nil
 	}, readonlyreport.NewRestorePorts(
-		runtime.GOOS, launchhook.Configured(os.Environ()), codexOnRemote, readonlyreport.HerdrPaneFromEnv(),
+		runtime.GOOS, launchhook.Configured(os.Environ()), codexstart.OnRemote, readonlyreport.HerdrPaneFromEnv(),
 		func(session, pane string) (string, string, error) {
 			key, err := readLaunchKey(nodeclient.LaunchKeyPath())
 			if err != nil {
@@ -159,9 +159,9 @@ func herdrCodexRestore(args []string) (codexStartFile, error) {
 		func(format string, a ...any) { codexstart.StartNotef(os.Stderr, format, a...) },
 	))
 	if err != nil {
-		return codexStartFile{}, err
+		return codexstart.StartFile{}, err
 	}
-	return codexStartFile{Argv: argv, Agent: classic.HerdrAgentName("codex"), ReadonlyReportToken: token}, nil
+	return codexstart.StartFile{Argv: argv, Agent: classic.HerdrAgentName("codex"), ReadonlyReportToken: token}, nil
 }
 
 // agentResumeArgv builds the resume_argv for any Persona-started agent, as herdr's restore starts its kind again.
@@ -291,8 +291,8 @@ func (n *Node) reportResumeLater(pane string, spec agentLaunch, movedFrom ...str
 	})
 }
 
-// resumeOnSessionStart follows a Persona-started agent to its new session.
-func (n *Node) resumeOnSessionStart(pane, id string) {
+// ResumeOnSessionStart follows a Persona-started agent to its new session.
+func (n *Node) ResumeOnSessionStart(pane, id string) {
 	if pane == "" || !validID(id) {
 		return
 	}
@@ -322,9 +322,9 @@ func (n *Node) reportCursorResumeMove(m launchMove, spec agentLaunch) {
 	}
 }
 
-// followClaudeResumeMode keeps the resume command of a Claude Persona started in an explicit mode on the mode it runs in
+// FollowClaudeResumeMode keeps the resume command of a Claude Persona started in an explicit mode on the mode it runs in
 // now; pick is the owner's own choice of it.
-func (n *Node) followClaudeResumeMode(id, mode string, pick bool) {
+func (n *Node) FollowClaudeResumeMode(id, mode string, pick bool) {
 	if mode == "" || !validID(id) || validModes(mode, "") != nil {
 		return
 	}
@@ -409,7 +409,7 @@ func (n *Node) resolveClaudeResume(ctx context.Context, u herdr.Unreported, spec
 		if spec.Settings, err = n.isolatedSettingsFile(spec.ID, st.Cwd, spec.ConfigDir, spec.Settings, spec.Hooks == "", true); err != nil {
 			return spec, fmt.Errorf("visitor settings could not be prepared for %s: %w", spec.ID, err)
 		}
-	} else if spec.Settings, spec.AdditionalDirs, err = n.localWorkspace().ApplySpaceClaudeLaunch(ctx, n.workspaceHost(), spaceLaunchSettings(n), st.Launcher, st.Cwd, spec.Settings, nil); err != nil {
+	} else if spec.Settings, spec.AdditionalDirs, err = n.localWorkspace().ApplySpaceClaudeLaunch(ctx, n.workspacePathGuard(), spaceLaunchSettings(n), st.Launcher, st.Cwd, spec.Settings, nil); err != nil {
 		return spec, fmt.Errorf("Space isolation could not be restored for %s: %w", spec.ID, err)
 	}
 	if spec.DispatchReadonly && spec.Hooks == "" {

@@ -36,10 +36,6 @@ func (cursorInboxPolicy) LocalCommandAllowed(home, name string, args []string, c
 	return (&Node{home: home}).inboxReadOnlyLocalCommand(name, args, cwd, piped)
 }
 
-func (h nodeCursorBridgeHost) ReadonlyPolicy() cursor.ReadonlyPolicy {
-	return cursorInboxPolicy{}
-}
-
 func (n *Node) setCursorHistory(on bool) (waitHooks func()) {
 	waitHooks = func() {}
 	if !n.cursor.SetHistoryEnabled(on) {
@@ -186,8 +182,8 @@ func (n *Node) cursorAnswer(ctx context.Context, session, id string, createdAt t
 		func(ctx context.Context, pane string) (string, error) {
 			return n.readPane(ctx, pane, "visible", 60)
 		}, n.execution().Writes(), n.paneIO(), &n.workSent,
-		func(session, id string) { n.cx.hold(session, id) },
-		func(session, id string) { n.cx.dismiss(session, id) })
+		func(session, id string) { n.questionBook.Hold(session, id) },
+		func(session, id string) { n.questionBook.Dismiss(session, id) })
 	if err == nil {
 		n.notifySessionsSoon()
 	}

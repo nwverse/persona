@@ -51,7 +51,7 @@ type outsideAskCacheEntry = claude.OutsideAskCacheEntry
 
 // pendingOutsideAsk is the open AskUserQuestion call c waits on; the cache/read driver is in the sink.
 func (n *Node) pendingOutsideAsk(c claudeProc) *proto.Item {
-	return claude.PendingOutsideAsk(&n.cx.outsideAskCache, &n.cx.mu, c.SessionID, n.TranscriptPath(c.SessionID), c.Status)
+	return claude.PendingOutsideAsk(&n.outsideQuestions, &n.outsideQuestionsMu, c.SessionID, n.TranscriptPath(c.SessionID), c.Status)
 }
 
 // outsideAskCard builds the card for c's open AskUserQuestion, false when a hook/plugin/dialog already owns it or the
@@ -62,11 +62,11 @@ func (n *Node) outsideAskCard(c claudeProc) (proto.Interaction, bool) {
 		return proto.Interaction{}, false
 	}
 	call := n.pendingOutsideAsk(c)
-	if call == nil || n.activeAskTable().CoversAsk(id, call.ToolUseID) || n.approvalLedger().CoversAsk(id, call.ToolUseID) {
+	if call == nil || n.flow.Asks().CoversAsk(id, call.ToolUseID) || n.approvalLedger().CoversAsk(id, call.ToolUseID) {
 		return proto.Interaction{}, false
 	}
 	var ix proto.Interaction
-	if !hooks.QuestionInteraction(hookInput{ToolInput: hookwire.Payload(call.ToolInput)}, &ix) || proto.HasDuplicateQuestionText(ix.Questions) {
+	if !hooks.QuestionInteraction(hookwire.Input{ToolInput: hookwire.Payload(call.ToolInput)}, &ix) || proto.HasDuplicateQuestionText(ix.Questions) {
 		return proto.Interaction{}, false // alike-worded questions are answered with a reply
 	}
 	var metaTitle, metaCwd string
@@ -82,7 +82,7 @@ func (n *Node) outsideAskCard(c claudeProc) (proto.Interaction, bool) {
 
 // outsideAnswer sends the phone answer through the session inbox; the flow is in the sink, node supplies effects.
 func (n *Node) outsideAnswer(ctx context.Context, session, id string, r proto.Resolution) error {
-	return claude.OutsideAnswerFlow(ctx, session, id, r, n.cx.dismiss, func() *proto.Interaction {
+	return claude.OutsideAnswerFlow(ctx, session, id, r, n.questionBook.Dismiss, func() *proto.Interaction {
 		if c, ok := n.outsideClaude(session); ok && c.Status == "waiting" {
 			if ix, ok := n.outsideAskCard(c); ok && ix.ID == id {
 				return &ix
@@ -91,7 +91,7 @@ func (n *Node) outsideAnswer(ctx context.Context, session, id string, r proto.Re
 		return nil
 	}, agentPromptLanguage, func(ctx context.Context, text string) (bool, error) {
 		return n.sendOutsidePriority(ctx, session, text, nil, peerNow)
-	}, n.cx.hold, func() error { return sessionexec.Refusal(screen.PromptChanged, outsideAskGone, nil) })
+	}, n.questionBook.Hold, func() error { return sessionexec.Refusal(screen.PromptChanged, outsideAskGone, nil) })
 }
 
 // outsideAskGone refuses an answer to a question the session no longer waits on.

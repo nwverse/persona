@@ -28,7 +28,7 @@ const (
 	// Max bounds the records; past it the oldest go first.
 	Max = 200
 	// Prefix is the prefix of every to-do a question became; the lifecycle package owns the same convention.
-	Prefix = "todo_ask_"
+	Prefix = askroundwire.AskTodoPrefix
 )
 
 // ClaimHold is how long a claimed answer holds off another before it counts as lost: longer than a send takes. A
@@ -85,7 +85,7 @@ func (b *AskTodoBook) SetLoaded(loaded bool) { b.loaded = loaded }
 func ID(ix proto.Interaction) string { return Prefix + strings.TrimPrefix(ix.ID, "ix_") }
 
 // IsAskTodo: id is a to-do that came from a question.
-func IsAskTodo(id string) bool { return len(id) >= len(Prefix) && id[:len(Prefix)] == Prefix }
+func IsAskTodo(id string) bool { return askroundwire.IsAskTodo(id) }
 
 // Load reads the records once; the caller holds the lock. false when the store could not be read (they stay unloaded,
 // and the next call tries again). A book with no store is loaded empty.

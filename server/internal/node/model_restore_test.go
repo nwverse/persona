@@ -265,13 +265,13 @@ func TestRestoreModelWaitsOutPermissionRequest(t *testing.T) {
 		return proto.Resolution{Allow: &yes}
 	}
 	e.fh.mu.Unlock()
-	raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", SessionID: rsID, ToolName: "Bash",
+	raw, _ := json.Marshal(hookwire.Input{HookEventName: "PermissionRequest", SessionID: rsID, ToolName: "Bash",
 		ToolUseID: "toolu_synthetic", ToolInput: hookwire.Payload(`{"command":"true"}`)})
 	done := make(chan error, 1)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_, err := e.n.handleHook(ctx, sockRequest{Input: raw, Attempt: "a1"})
+		_, err := e.n.hookRequest(ctx, sockRequest{Input: raw, Attempt: "a1"}, nil, nil)
 		done <- err
 	}()
 	select {

@@ -48,7 +48,7 @@
 - **No timeout / header-size settings**: `ReadTimeout`, `ReadHeaderTimeout`, `WriteTimeout`, `IdleTimeout`, `MaxHeaderBytes` all unset (zoekt `ReadHeaderTimeout` / `MaxHeaderBytes`: zero matches).
   Go defaults: no timeout, `http.DefaultMaxHeaderBytes` = 1 MB.
 - **Client addresses unused**: zero `RemoteAddr` or `X-Forwarded-*` matches across `server/`, no source-IP logic.
-- Only this TCP listener; node `~/.persona/node.sock` is a Unix socket (`server/internal/node/hooks.go:80`), unrelated to phones.
+- Only this TCP listener; node `~/.persona/node.sock` is a Unix socket (`server/internal/node/local_socket.go`), unrelated to phones.
 
 ### 1.3 Dual stack [Fact + Assessment]
 

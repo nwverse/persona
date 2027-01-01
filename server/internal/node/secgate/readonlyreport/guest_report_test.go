@@ -35,7 +35,7 @@ func (h *guestCaptureHost) GuestOf(string) bool {
 	return h.guestSession
 }
 
-func (h *guestCaptureHost) AcceptReport(_ context.Context, _, _, _ string, _ json.RawMessage, guest bool) any {
+func (h *guestCaptureHost) AcceptReport(_ context.Context, _, _, _ string, _ json.RawMessage, guest bool) proto.ToolResult {
 	h.acceptCalled = true
 	h.acceptGuest = guest
 	if guest {

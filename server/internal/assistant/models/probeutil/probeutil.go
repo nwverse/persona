@@ -48,6 +48,15 @@ func SameProbeGateway(stored proto.ManagedLauncher, override, reqAPI string, req
 	if reqAgent != nil {
 		eff.Agent = strings.TrimSpace(*reqAgent)
 	}
+	// A Responses or Codex provider saved before its base gained /v1 may still echo its bare stored address,
+	// while LaunchBaseURL now returns the canonical versioned base. Compare both through the shared gateway
+	// rule, which keeps endpoint-shaped overrides distinct, so the stored key and headers follow the same
+	// gateway even when a probe switches the protocol to chat or messages.
+	if stored.AgentType() == "codex" || stored.API == "responses" || eff.AgentType() == "codex" || eff.API == "responses" {
+		if proto.CanonicalProtocolGatewayURL(b, "responses") == proto.CanonicalProtocolGatewayURL(launch, "responses") {
+			return true
+		}
+	}
 	u, err := url.Parse(launch)
 	if err != nil || u.Host == "" || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" {
 		return false

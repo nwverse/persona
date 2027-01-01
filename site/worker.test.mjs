@@ -540,7 +540,7 @@ test("/extensions/catalog.json is the slim catalog, most downloaded first", asyn
   ], { downloads_updated_at: "2026-11-11T00:00:00Z" })));
   const r = await catalog();
   assert.equal(r.status, 200);
-  assert.deepEqual(calls, ["https://raw.githubusercontent.com/nwverse/persona-extensions/main/persona-extensions.json"]);
+  assert.deepEqual(calls, ["https://raw.githubusercontent.com/nwverse/persona/catalog/persona-extensions.json"]);
   const d = await r.json();
   assert.deepEqual(d.extensions.map((e) => e.id), ["github", "markets", "weather"]);
   assert.equal(d.downloads_updated_at, "2026-11-11T00:00:00Z");
@@ -606,6 +606,25 @@ test("a catalog generated from the legacy distribution repository is still shown
   const d = await r.json();
   assert.equal(d.source_commit, "old");
   assert.equal(d.extensions[0].source, "https://github.com/nwverse/persona/tree/main/extensions/github");
+});
+
+test("falls back to legacy distribution catalog when monorepo catalog branch returns 404", async () => {
+  edge();
+  const calls = upstream((url) => {
+    if (url === "https://raw.githubusercontent.com/nwverse/persona/catalog/persona-extensions.json") {
+      return new Response("not found", { status: 404 });
+    }
+    return Response.json(index([entry("github", "GitHub", {}, { homepage: undefined })],
+      { generation: { repository: "nwverse/persona", source_commit: "fallback" } }));
+  });
+  const r = await catalog();
+  assert.equal(r.status, 200);
+  assert.deepEqual(calls, [
+    "https://raw.githubusercontent.com/nwverse/persona/catalog/persona-extensions.json",
+    "https://raw.githubusercontent.com/nwverse/persona-extensions/main/persona-extensions.json",
+  ]);
+  const d = await r.json();
+  assert.equal(d.source_commit, "fallback");
 });
 
 test("a catalog generated from another repository is not shown", async () => {

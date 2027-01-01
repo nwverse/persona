@@ -419,7 +419,7 @@ the normal underlying call checks for those launches. Current nodes never set th
 
 **Folded meta-call approval equivalence.** When tool folding is active, an Agent's Claude Code sees the two
 meta-tools (they are deliberately absent from `--allowedTools`, so every meta call reaches the PermissionRequest
-hook). The node hook (`node/hooks.go`) unpacks the `persona_tool_call` / `persona_call` envelope with the shared
+hook). The node hook (`node/hook_permission.go`) unpacks the `persona_tool_call` / `persona_call` envelope with the shared
 pure mapping `compat.FoldInnerCall` / `FoldCanonicalName` and builds the card from the real inner tool name and
 arguments: the card title resolves through the hub's normal Persona-tool title catalog and the risk/decision
 classification sees the original action. The same canonical mapping is applied at the other display/tracking
@@ -428,7 +428,7 @@ sites named in the design — tool-view correlation (`node/tool_views.go`), runt
 empty names or non-object arguments.
 
 For an Agent session, choosing "Always" on such a card records only `foldGrants[sessionID][innerName]` in the
-node's process-memory table (`node/nodekit/fold_grants.go`): a later meta-call wrapping the same original name is allowed
+node's process-memory table (`node/hooks/fold_grants.go`): a later meta-call wrapping the same original name is allowed
 by the hook without another card, while a different inner name still gets its own card. The hook never emits an
 `addRules` rule for `persona_tool_call` (or `persona_call`), so "Always" cannot widen into a wildcard over every
 folded tool; a malformed envelope grants nothing and also writes no meta rule. The table is memory-only, bounded
@@ -821,6 +821,21 @@ as a conversation id; outside directions are therefore not a supported rollback 
 conversation-backed directions keep their old behavior. Rolling forward again rejoins bindings that remain in the
 table to the surviving direction records; an owner or older manager removing a direction from `assistant.leaders`
 still ends its current membership as before.
+
+### Direction identity (#52733)
+
+The manager migration `20270101151946_direction_successions.sql` adds only `assistant_direction_successions`: one row for
+each time a conversation takes over a direction another one led. **No manager writes a row yet**: a handoff still ends one
+direction and begins another until OKR, usage, settings and tasks are stored by the direction's id, because a takeover
+recorded earlier would hide what the new lead stores under its own id in between. Existing directions, settings, tasks and history are not
+rewritten, and `assistant.directions` stays keyed by the conversation that leads now. A seat without a row is named from
+the seats before it (`supervisionstore.Identities`): a conversation pinned again goes on with the direction it was the
+last to lead, and any other seat begins one named after its conversation, or after the seat when that name belongs to a
+direction the conversation handed over. An older manager therefore needs to write nothing, and cannot lose an id by
+rewriting settings. A handoff it makes is an end and a new direction, as before.
+
+The table is separate because the [N-1 rules](../operations/n1-compatibility.md) keep new triggers and unique indexes off
+a table an older manager writes. Each seat can be continued once, so two takeovers of one direction cannot both commit.
 
 ### Launcher default models (#4663)
 

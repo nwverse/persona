@@ -166,7 +166,7 @@ func runBots(t *testing.T, o *orcaisotest.Runtime) *botsNode {
 	go func() { served <- n.peer.Serve(ctx, nodeEnd) }()
 	go func() {
 		const poll, bots = 50 * time.Millisecond, 200 * time.Millisecond
-		ran <- orcahost.NewBridge(o.Client, bridgeEnd, n, t.Logf).Run(ctx, "test", "inst", poll, poll, bots)
+		ran <- orcahost.NewBridge(o.Client, bridgeEnd, orcahost.NewBridgeDeps(n, n, func(img *proto.Image, _ int) (*proto.Image, error) { return img, nil }), t.Logf).Run(ctx, "test", "inst", poll, poll, bots)
 	}()
 	t.Cleanup(func() {
 		cancel()

@@ -223,7 +223,7 @@ func (c claudeCLI) CheckLauncher(ctx context.Context, launcher, model string) er
 	if err := c.n.launcherRuns(ctx, launcher, "claude"); err != nil {
 		return err
 	}
-	if err := c.n.codexFunctionLauncher(ctx, launcher, true); err != nil {
+	if err := c.n.codexCommands().FunctionLauncher(ctx, launcher, true); err != nil {
 		return sessionexec.Refusal(proto.CodeSwitchOtherAgent, err.Error(), nil)
 	}
 	return c.n.launcherTakes(ctx, launcher, model)
@@ -387,7 +387,7 @@ func (c claudeCLI) Process(ctx context.Context, id string) switchflow.Process {
 // the terminal host when sure.
 func (c claudeCLI) Gone(ctx context.Context, id string, t switchflow.RestartTicket, sure bool) (why, code string, err error) {
 	n := c.n
-	hp, hs := n.hooks.Process(id)
+	hp, hs := n.flow.Turns().Process(id)
 	a, _ := n.agent(id)
 	why, code = t.Gone(processAlive(t.Proc().PID(), t.Proc().Start()), a.PaneID, hp, hs, hp > 0 && processAlive(hp, hs))
 	if why != "" || !sure || t.Proc().PID() > 0 {
@@ -470,10 +470,10 @@ func (n *Node) needsModeRestart(id, mode string) bool {
 }
 
 func (n *Node) canBypassKnownIn(ctx context.Context, id string, pass *claudeRound) (canBypass, known bool) {
-	if n.hooks.CanBypass(id) {
+	if n.flow.Turns().CanBypass(id) {
 		return true, true
 	}
-	if hp, hs := n.hooks.Process(id); hp > 0 && processAlive(hp, hs) {
+	if hp, hs := n.flow.Turns().Process(id); hp > 0 && processAlive(hp, hs) {
 		return false, true
 	}
 	var proc claude.LiveProc
@@ -483,9 +483,9 @@ func (n *Node) canBypassKnownIn(ctx context.Context, id string, pass *claudeRoun
 		pid, start := n.agentProcessIn(id, pass)
 		proc = claude.NewLiveProc(pid, start, "", 0, nil)
 	}
-	if proc.PID() > 0 && n.hooks != nil {
-		n.hooks.Agent(id, proc.PID(), proc.Start(), time.Now())
-		if n.hooks.CanBypass(id) {
+	if proc.PID() > 0 && n.flow.Turns() != nil {
+		n.flow.Turns().Agent(id, proc.PID(), proc.Start(), time.Now())
+		if n.flow.Turns().CanBypass(id) {
 			return true, true
 		}
 	}
@@ -617,7 +617,7 @@ func liveClaudeCanBypass(p claude.LiveProc) bool {
 }
 
 func (n *Node) agentProcessIn(id string, pass *claudeRound) (pid int, start string) {
-	if pid, start := n.hooks.Process(id); pid > 0 && processAlive(pid, start) {
+	if pid, start := n.flow.Turns().Process(id); pid > 0 && processAlive(pid, start) {
 		return pid, start
 	}
 	if c, ok := n.liveClaudeByIDIn(id, pass); ok {
