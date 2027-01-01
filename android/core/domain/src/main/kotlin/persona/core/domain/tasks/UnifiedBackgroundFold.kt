@@ -1,8 +1,10 @@
 package persona.core.domain.tasks
 
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.intOrNull
 import persona.core.contracts.FeedItem
 import persona.core.contracts.Interaction
 import persona.core.contracts.Item
@@ -258,6 +260,85 @@ private val allowedRoutedTimelineClasses = setOf(
 private fun FeedItem.bodyBoolean(key: String): Boolean =
     ((body as? JsonObject)?.get(key) as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull == true
 
+private fun JsonObject.nonEmptyArray(key: String): Boolean =
+    (this[key] as? JsonArray)?.isNotEmpty() == true
+
+private fun JsonObject.positiveInt(key: String): Boolean =
+    ((this[key] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull ?: 0) > 0
+
+private fun JsonObject.boolTrue(key: String): Boolean =
+    (this[key] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull == true
+
+private fun JsonObject.nonBlankString(key: String): Boolean =
+    (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.isNotBlank() == true
+
+private fun JsonObject.nestedBoolTrue(parent: String, key: String): Boolean =
+    (this[parent] as? JsonObject)?.boolTrue(key) == true
+
+private fun JsonObject.nestedPositiveInt(parent: String, key: String): Boolean =
+    (this[parent] as? JsonObject)?.positiveInt(key) == true
+
+/**
+ * Defensive body check matching server `timelineTodayFacts` / `timelineBriefFacts` (#45498): ensures a `today` or
+ * `brief` card with failures, pending items, unread counts, or incomplete evidence stays fail-visible.
+ */
+private fun isSafeTodayBriefingBody(item: FeedItem): Boolean {
+    if (hasNestedOwnerProvenance(item.body)) return false
+    if (automatedFeedOwnerBlockFlags.any { item.bodyBoolean(it) }) return false
+    val obj = item.body as? JsonObject ?: return false
+    return when (item.kind) {
+        "today" -> {
+            val date = (obj["date"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+            if (date.isEmpty()) return false
+            if (!item.ref.isNullOrBlank() && item.ref != date) return false
+            if (obj.nonEmptyArray("failed") || obj.positiveInt("failed_total")) return false
+            if (obj.nonEmptyArray("due_today") || obj.nonEmptyArray("pending_review") ||
+                obj.nonEmptyArray("waiting") || obj.positiveInt("working") ||
+                obj.nonEmptyArray("at_me") || obj.positiveInt("unread")
+            ) return false
+            true
+        }
+        "brief" -> {
+            if (!obj.nonBlankString("title") && !obj.nonBlankString("at")) return false
+            if (obj.nonEmptyArray("failed") || obj.positiveInt("failed_total")) return false
+            if (obj.nonEmptyArray("waiting") || obj.nonEmptyArray("progress") || obj.positiveInt("progress_total") ||
+                obj.nonEmptyArray("later") || obj.positiveInt("later_total") ||
+                obj.nonEmptyArray("deferred_supervision") || obj.nonEmptyArray("pr_followups")
+            ) return false
+            val hasUnhandledAccept = (obj["accept"] as? JsonArray)?.any { elem ->
+                (elem as? JsonObject)?.boolTrue("handled") != true
+            } == true
+            if (hasUnhandledAccept) return false
+            val hasActiveDirections = (obj["directions"] as? JsonArray)?.any { elem ->
+                val dir = elem as? JsonObject ?: return@any false
+                dir.positiveInt("open") || dir.positiveInt("active") ||
+                    dir.positiveInt("undispatched") || dir.nonEmptyArray("waits")
+            } == true
+            if (hasActiveDirections) return false
+            if (obj.boolTrue("waiting_unknown") || obj.nestedBoolTrue("confirmations", "unknown") ||
+                obj.nestedBoolTrue("north_star", "partial") || obj.nestedPositiveInt("north_star", "interruptions") ||
+                obj.nonBlankString("notice")
+            ) return false
+            true
+        }
+        else -> false
+    }
+}
+
+/**
+ * Defensive body check matching server `timelineNoticeFacts` (#45498): only an explicit non-error completion notice
+ * (`state == "done"`, `!is_error`) without owner provenance may fold under an adopted policy.
+ */
+private fun isSafeTaskDoneNoticeBody(item: FeedItem): Boolean {
+    if (item.kind != "notice") return false
+    if (hasNestedOwnerProvenance(item.body)) return false
+    if (automatedFeedOwnerBlockFlags.any { item.bodyBoolean(it) }) return false
+    val obj = item.body as? JsonObject ?: return false
+    if (obj.boolTrue("is_error")) return false
+    val state = (obj["state"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+    return state == "done"
+}
+
 private const val MAX_OWNER_PROVENANCE_SCAN_DEPTH = 16
 private const val MAX_OWNER_PROVENANCE_SCAN_NODES = 256
 
@@ -425,15 +506,66 @@ private fun eligibleAutomatedFeedClass(
     return fallbackClass
 }
 
+private data class FeedFoldEligibility(
+    val classId: TimelineEntryClass,
+    /** True when this card folds into a background group even as a standalone row (policy-inside briefing/notice). */
+    val standaloneFoldable: Boolean,
+)
+
 /**
- * Post-interleave unified background coalescing pass (#52315): merges consecutive background fold rows
- * ([UnifiedBackgroundGroup], [BackgroundRound], [UnifiedFoldMember.ServerFold]) and eligible automated assistant
- * `routed` feed receipts ([AssistantExtra.Feed]) into a single [UnifiedBackgroundGroup] summary row, bridging day
- * dividers inside a run so interleaved automated `routed` receipts never split adjacent background groups.
+ * Decides whether a `today_briefing` (`today` / `brief`) or `task_done_notice` (`notice`) feed card may join a
+ * background group under an adopted timeline policy (#45498).
+ *
+ * Requires:
+ * - an adopted, valid [timelinePolicy] (`null` or unadopted accounts always stay in the timeline);
+ * - an authoritative, non-conflicting, movable server [TimelineEntryMeta] whose class is placed `inside`;
+ * - matching feed kind and clean fail-closed body evidence (failures, pending items, unread/incomplete cards stay out).
+ */
+private fun eligibleVerdictedFeedClass(
+    item: FeedItem,
+    timelinePolicy: TimelineReadPolicy?,
+    feedTimelineEntries: List<TimelineEntryMeta>,
+): TimelineEntryClass? {
+    if (timelinePolicy == null || !timelinePolicy.valid) return null
+    if (item.kind != "today" && item.kind != "brief" && item.kind != "notice") return null
+    val (meta, conflictedOrLocked) = resolveFeedTimelineMeta(item, feedTimelineEntries)
+    if (conflictedOrLocked || meta == null) return null
+    val assessment = assessTimelineEntry(meta, timelinePolicy)
+    if (assessment.disposition != TimelineDisposition.Inside) return null
+    val classId = assessment.classId ?: return null
+    return when (classId) {
+        TimelineEntryClass.TodayBriefing -> classId.takeIf { isSafeTodayBriefingBody(item) }
+        TimelineEntryClass.TaskDoneNotice -> classId.takeIf { isSafeTaskDoneNoticeBody(item) }
+        else -> null
+    }
+}
+
+private fun eligibleFeedFold(
+    item: FeedItem,
+    timelinePolicy: TimelineReadPolicy?,
+    feedTimelineEntries: List<TimelineEntryMeta>,
+    active: ActivePendingSignals?,
+): FeedFoldEligibility? {
+    eligibleAutomatedFeedClass(item, timelinePolicy, feedTimelineEntries, active)?.let {
+        return FeedFoldEligibility(classId = it, standaloneFoldable = false)
+    }
+    eligibleVerdictedFeedClass(item, timelinePolicy, feedTimelineEntries)?.let {
+        return FeedFoldEligibility(classId = it, standaloneFoldable = true)
+    }
+    return null
+}
+
+/**
+ * Post-interleave unified background coalescing pass (#52315, #45498): merges consecutive background fold rows
+ * ([UnifiedBackgroundGroup], [BackgroundRound], [UnifiedFoldMember.ServerFold]), eligible automated assistant
+ * `routed` feed receipts, and policy-verdicted `today_briefing` / `task_done_notice` feed cards ([AssistantExtra.Feed])
+ * into a [UnifiedBackgroundGroup] summary row, bridging day dividers inside a run so interleaved background items
+ * never split adjacent background groups.
  *
  * Preserves fail-visible invariants: a lone automated `routed` receipt with no adjacent background member keeps its
  * standalone line; user-authored `routed` bubbles, `relay == "answer"`, interrupted/still-running receipts, `new_agent`
- * dispatches, active `task`/`plan` cards, and locked/unconfirmed entries never fold.
+ * dispatches, active `task`/`plan` cards, unadopted accounts' briefings/notices, and locked/failed/pending/unverdicted
+ * entries never fold.
  */
 fun coalesceBackgroundLines(
     lines: List<ChatLine>,
@@ -455,7 +587,7 @@ fun coalesceBackgroundLines(
         val collapsedKeep: List<ChatLine>,
         val existingGroupId: String?,
         val sharedClass: TimelineEntryClass?,
-        val onlyAutomatedFeed: Boolean,
+        val standaloneFoldable: Boolean,
         val rawLines: List<ChatLine>,
     )
 
@@ -534,7 +666,7 @@ fun coalesceBackgroundLines(
                     collapsedKeep = collapsedKeep,
                     existingGroupId = payload.id,
                     sharedClass = sharedTimelineClass(payload.members),
-                    onlyAutomatedFeed = false,
+                    standaloneFoldable = false,
                     rawLines = raw,
                 ) to null
             }
@@ -578,7 +710,7 @@ fun coalesceBackgroundLines(
                     collapsedKeep = collapsedKeep,
                     existingGroupId = null,
                     sharedClass = memberTimelineClass(member),
-                    onlyAutomatedFeed = false,
+                    standaloneFoldable = false,
                     rawLines = raw,
                 ) to null
             }
@@ -590,26 +722,26 @@ fun coalesceBackgroundLines(
                     collapsedKeep = emptyList(),
                     existingGroupId = null,
                     sharedClass = memberTimelineClass(payload),
-                    onlyAutomatedFeed = false,
+                    standaloneFoldable = false,
                     rawLines = listOf(line),
                 ) to null
             }
             is AssistantExtra.Feed -> {
                 i++
-                val feedClass = eligibleAutomatedFeedClass(payload.item, policy, combinedFeedMeta, folding.active)
-                if (feedClass != null) {
+                val eligibility = eligibleFeedFold(payload.item, policy, combinedFeedMeta, folding.active)
+                if (eligibility != null) {
                     val member = UnifiedFoldMember.Feed(
                         item = payload.item,
                         category = automatedBackgroundFeedCategory(payload.item),
-                        timelineClass = feedClass,
+                        timelineClass = eligibility.classId,
                     )
                     units += Unit(
                         members = listOf(member),
                         expandedLines = listOf(line),
                         collapsedKeep = emptyList(),
                         existingGroupId = null,
-                        sharedClass = feedClass,
-                        onlyAutomatedFeed = true,
+                        sharedClass = eligibility.classId,
+                        standaloneFoldable = eligibility.standaloneFoldable,
                         rawLines = listOf(line),
                     ) to null
                 } else {
@@ -659,7 +791,7 @@ fun coalesceBackgroundLines(
             if (lastDay != null) bridgedDay = lastDay
             j = k + 1
         }
-        if (run.size == 1) {
+        if (run.size == 1 && !run.single().standaloneFoldable) {
             // Preserve a single unit untouched (including a lone automated routed receipt or lone round/server fold).
             out += run.single().rawLines
             idx = j
