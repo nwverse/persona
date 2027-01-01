@@ -137,6 +137,7 @@ inbox.write          DELETE /api/v1/inbox/policies/{id}
 -                    DELETE /api/v1/machines/{id}
 -                    DELETE /api/v1/machines/{mid}/agy-profiles
 -                    DELETE /api/v1/machines/{mid}/browser/cookies
+-                    DELETE /api/v1/machines/{mid}/browser/profiles/{profile}/cookies
 -                    DELETE /api/v1/machines/{mid}/cloud
 -                    DELETE /api/v1/machines/{mid}/computer/apps/revoke/{bundle}
 -                    DELETE /api/v1/machines/{mid}/computer/apps/{bundle}
@@ -551,6 +552,7 @@ machines.read        GET /api/v1/machines/{id}/usage
 -                    GET /api/v1/machines/{mid}/botmux
 -                    GET /api/v1/machines/{mid}/browser
 -                    GET /api/v1/machines/{mid}/browser/cookies
+-                    GET /api/v1/machines/{mid}/browser/profiles/{profile}/cookies
 -                    GET /api/v1/machines/{mid}/browsers
 -                    GET /api/v1/machines/{mid}/claude-dirs
 -                    GET /api/v1/machines/{mid}/claude-live-replies
@@ -1216,6 +1218,8 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/machines/{mid}/agy-profiles
 -                    POST /api/v1/machines/{mid}/browser/cookies
 -                    POST /api/v1/machines/{mid}/browser/cookies/sync
+-                    POST /api/v1/machines/{mid}/browser/profiles/cookies/sync
+-                    POST /api/v1/machines/{mid}/browser/profiles/{profile}/cookies
 -                    POST /api/v1/machines/{mid}/browser/{action}
 -                    POST /api/v1/machines/{mid}/claude/{sid}/takeover
 -                    POST /api/v1/machines/{mid}/cleanup

@@ -21,6 +21,7 @@ pub mod cache_window;
 #[cfg(feature = "chat-search")]
 pub mod chat_search;
 pub mod continuity;
+pub mod deep_links;
 pub mod entries;
 pub mod fold_changes;
 pub mod fold_sources;

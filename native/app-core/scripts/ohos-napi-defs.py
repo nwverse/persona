@@ -58,6 +58,7 @@ SIGNATURES = {
     "coreProjectSessionSearch": [("input", "string")],
     "coreProjectChatSearch": [("input", "string")],
     "coreProjectInbox": [("input", "string")],
+    "coreProjectDeepLinks": [("input", "string")],
     "coreProjectAnswer": [("input", "string")],
     "coreDisplayAnswer": [("label", "string")],
     "coreProjectStreamChunks": [("input", "string")],

@@ -195,7 +195,7 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     if (typeof native.coreProjectInbox === 'function') {
       hooks.coreProjectInbox = projectInbox;
     }
-    // Replay only. Keep both optional probes after the hooks used on production paths.
+    // Replay only. Keep optional probes after the hooks used on production paths.
     if (typeof native.coreProjectFoldChanges === 'function') {
       hooks.coreProjectFoldChanges = (input: string): string => {
         try {
@@ -210,6 +210,16 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
         try {
           return native.coreProjectFoldSources(input);
         } catch (_) {
+          return '';
+        }
+      };
+    }
+    if (typeof native.coreProjectDeepLinks === 'function') {
+      hooks.coreProjectDeepLinks = (input: string): string => {
+        try {
+          return native.coreProjectDeepLinks(input);
+        } catch (_) {
+          // Unavailable is distinct from a JSON refusal. This replay never navigates.
           return '';
         }
       };
@@ -259,6 +269,7 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectSessionSearch) names.push('coreProjectSessionSearch');
   if (hooks.coreProjectChatSearch) names.push('coreProjectChatSearch');
   if (hooks.coreProjectInbox) names.push('coreProjectInbox');
+  if (hooks.coreProjectDeepLinks) names.push('coreProjectDeepLinks');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');
