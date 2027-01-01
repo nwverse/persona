@@ -132,21 +132,72 @@ func TestCloneLogicalMethodParamsAside(t *testing.T) {
 }
 
 func TestPublicBranchOrAsideReply(t *testing.T) {
-	raw := json.RawMessage(`{"session_id":"new-side-id","parent":"phys-seg-2","record":"rec","agent":"agy"}`)
-	got := PublicBranchOrAsideReply("assistant.aside", raw, "logical-1")
+	sameMachine := func(a, b string) bool { return a == b }
+	sameBoxConv := &db.LogicalConversation{
+		MachineID: "box", SessionID: "logical-1",
+		Segments: []logwire.Segment{
+			{ID: "seg-1", Ordinal: 1, MachineID: "box", SessionID: "logical-1", State: "retired"},
+			{ID: "seg-2", Ordinal: 2, MachineID: "box", SessionID: "phys-seg-2", State: "active"},
+		},
+	}
+	sameActive := sameBoxConv.Segments[1]
+
+	// Same-machine updated node already returns parent=logical-1 and source=phys-seg-2: keep untouched.
+	newNodeRaw := json.RawMessage(`{"session_id":"","parent":"logical-1","source":"phys-seg-2","record":"rec","agent":"agy"}`)
+	if got := PublicBranchOrAsideReply("assistant.aside", newNodeRaw, sameBoxConv, sameActive, sameMachine); string(got) != string(newNodeRaw) {
+		t.Fatalf("same-machine updated node reply altered: %s", got)
+	}
+
+	// Same-machine older node ignores side_of and returns parent=phys-seg-2 without source:
+	// keep untouched so assistant.aside_link passes side_of=phys-seg-2 and preserves old-node restriction inheritance.
+	oldNodeRaw := json.RawMessage(`{"session_id":"","parent":"phys-seg-2","record":"rec","agent":"agy"}`)
+	if got := PublicBranchOrAsideReply("assistant.aside", oldNodeRaw, sameBoxConv, sameActive, sameMachine); string(got) != string(oldNodeRaw) {
+		t.Fatalf("same-machine old node reply altered: %s", got)
+	}
+
+	// Cross-machine active segment: side chat starts on c.MachineID where remote phys-seg-3 does not exist.
+	// Rewrite parent to logical-1 and swap source to newest local segment on c.MachineID (phys-local-2).
+	crossConv := &db.LogicalConversation{
+		MachineID: "box", SessionID: "logical-1",
+		Segments: []logwire.Segment{
+			{ID: "seg-1", Ordinal: 1, MachineID: "box", SessionID: "logical-1", State: "retired"},
+			{ID: "seg-2", Ordinal: 2, MachineID: "box", SessionID: "phys-local-2", State: "retired"},
+			{ID: "seg-3", Ordinal: 3, MachineID: "remote", SessionID: "phys-remote-3", State: "active"},
+		},
+	}
+	crossRaw := json.RawMessage(`{"session_id":"","parent":"phys-remote-3","source":"phys-remote-3","record":"rec","agent":"agy"}`)
+	crossGot := PublicBranchOrAsideReply("assistant.aside", crossRaw, crossConv, crossConv.Segments[2], sameMachine)
 	var decoded map[string]any
-	if err := json.Unmarshal(got, &decoded); err != nil {
+	if err := json.Unmarshal(crossGot, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if decoded["session_id"] != "new-side-id" || decoded["parent"] != "logical-1" || decoded["record"] != "rec" {
-		t.Fatalf("rewritten aside reply = %+v", decoded)
+	if decoded["parent"] != "logical-1" || decoded["source"] != "phys-local-2" || decoded["record"] != "rec" {
+		t.Fatalf("cross-machine rewritten reply = %+v, want parent=logical-1 source=phys-local-2", decoded)
 	}
-	fork := json.RawMessage(`{"session_id":"branch-id","parent":"phys-seg-2"}`)
-	if string(PublicBranchOrAsideReply("session.fork", fork, "logical-1")) != string(fork) {
-		t.Fatalf("session.fork reply unexpectedly altered: %s", PublicBranchOrAsideReply("session.fork", fork, "logical-1"))
+
+	// Cross-machine with only root segment on c.MachineID: rewrite parent to logical-1 and drop remote source.
+	crossRootOnly := &db.LogicalConversation{
+		MachineID: "box", SessionID: "logical-1",
+		Segments: []logwire.Segment{
+			{ID: "seg-1", Ordinal: 1, MachineID: "box", SessionID: "logical-1", State: "retired"},
+			{ID: "seg-2", Ordinal: 2, MachineID: "remote", SessionID: "phys-remote-2", State: "active"},
+		},
+	}
+	crossRootGot := PublicBranchOrAsideReply("assistant.aside", crossRaw, crossRootOnly, crossRootOnly.Segments[1], sameMachine)
+	decoded = nil
+	if err := json.Unmarshal(crossRootGot, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["parent"] != "logical-1" || decoded["source"] != nil {
+		t.Fatalf("cross-machine root-only reply = %+v, want parent=logical-1 and omitted source", decoded)
+	}
+
+	fork := json.RawMessage(`{"session_id":"branch-id","parent":"phys-remote-3"}`)
+	if string(PublicBranchOrAsideReply("session.fork", fork, crossConv, crossConv.Segments[2], sameMachine)) != string(fork) {
+		t.Fatalf("session.fork reply unexpectedly altered: %s", PublicBranchOrAsideReply("session.fork", fork, crossConv, crossConv.Segments[2], sameMachine))
 	}
 	noParent := json.RawMessage(`{"session_id":"new-side-id"}`)
-	if string(PublicBranchOrAsideReply("assistant.aside", noParent, "logical-1")) != string(noParent) {
-		t.Fatalf("reply without parent unexpectedly altered: %s", PublicBranchOrAsideReply("assistant.aside", noParent, "logical-1"))
+	if string(PublicBranchOrAsideReply("assistant.aside", noParent, crossConv, crossConv.Segments[2], sameMachine)) != string(noParent) {
+		t.Fatalf("reply without parent unexpectedly altered: %s", PublicBranchOrAsideReply("assistant.aside", noParent, crossConv, crossConv.Segments[2], sameMachine))
 	}
 }

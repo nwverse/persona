@@ -12,17 +12,10 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Side chats of assistant conversations (docs/assistant/assistant.md "Side chats"; the manager's aside.go). The owner
-// asks a question beside an assistant conversation (the main chat, a direction's lead, an ordinary chat) without
-// interrupting it. Its history stays separate while its model, permission mode and tools match the source. The manager
-// attributes its Persona tool calls to the source; the prompt requests read-only behavior unless the user asks to act.
-//
-// The node makes the side's starting point; the manager starts and names it:
-//   - a Claude Code conversation is copied as a Branch is (fork.go), up to its last finished turn when one is running,
-//     under the id the manager chose and noted first, with the side's origin and its link (record.View.SideOf);
-//   - any other (Codex, and an Antigravity runtime with caps.assistant) gets a read-only record of the conversation,
-//     which the manager puts in the first message of a new conversation of the same launcher, then links
-//     (assistant.aside_link). Other runtime engines still use their existing unsupported response.
+// Side chats of assistant conversations (docs/assistant/assistant.md "Side chats"; the manager's aside.go).
+// The node makes the side's starting point and the manager starts/names it: Claude Code is copied (fork.go)
+// under the manager's chosen id with its side link (record.View.SideOf); Codex and assistant-capable Antigravity
+// runtimes return a read-only record for the manager to start and link (assistant.aside_link).
 
 const (
 	originAside  = "aside" // the manager's OriginAside: a side chat of another assistant conversation
@@ -50,7 +43,8 @@ type assistantAsideResult struct {
 	Agent          string `json:"agent,omitempty"`
 	Launcher       string `json:"launcher,omitempty"`
 	Model          string `json:"model,omitempty"`
-	Parent         string `json:"parent,omitempty"` // the conversation's segment the side was made from, which its link names
+	Parent         string `json:"parent,omitempty"` // logical or segment parent id the side links to
+	Source         string `json:"source,omitempty"` // physical segment the record came from when Parent differs
 	Cwd            string `json:"cwd,omitempty"`
 	PermissionMode string `json:"permission_mode,omitempty"`
 	Effort         string `json:"effort,omitempty"`
@@ -69,8 +63,11 @@ func (n *Node) assistantAsideRPC(ctx context.Context, p assistantAsideParams) (a
 	if reason != "" {
 		return assistantAsideResult{}, sessionexec.Refusal("aside_unsupported", reason, nil)
 	}
+	source := ""
 	if p.SideOf == "" || p.SideOf == p.NewSessionID {
 		p.SideOf = parent.SessionID
+	} else if p.SideOf != parent.SessionID {
+		source = parent.SessionID
 	}
 	side := n.cli(agent).(sideSource) // asideRefusal let it through
 	if copied, err := side.copySide(ctx, parent, p); copied != nil || err != nil {
@@ -94,7 +91,7 @@ func (n *Node) assistantAsideRPC(ctx context.Context, p assistantAsideParams) (a
 		effort = firstValidEffort(agent, parent.Effort, m.EffortFor(model), st.AppEffort(), modelswitch.InheritedModelEffort(model, st.Model(), st.ModelEffort(), agySameModel))
 	}
 	return assistantAsideResult{Record: n.sideRecord(ctx, parent), Agent: agent, Launcher: launcher, Model: model,
-		Parent: p.SideOf, Cwd: cwd, PermissionMode: mode, Effort: effort, ConfigDir: st.ConfigDir()}, nil
+		Parent: p.SideOf, Source: source, Cwd: cwd, PermissionMode: mode, Effort: effort, ConfigDir: st.ConfigDir()}, nil
 }
 
 // asideRefusal is the agent of assistant conversation s, or why it cannot have a side chat.
@@ -189,12 +186,12 @@ func (n *Node) agyAsideRuntime(s proto.Session) *runtimeowner.Conn {
 }
 
 type assistantAsideLinkParams struct {
-	SessionID string `json:"session_id"` // the side chat the manager started
-	SideOf    string `json:"side_of"`    // the conversation it was opened from
+	SessionID string `json:"session_id"`          // the side chat the manager started
+	SideOf    string `json:"side_of"`             // the conversation it was opened from
+	SourceID  string `json:"source_id,omitempty"` // optional active segment whose restrictions also apply
 }
 
-// assistantAsideLinkRPC links a side chat the manager started (a Codex one, under the id Codex chose) to its
-// conversation, so the list folds it there. Only a conversation the node runs as a side chat is linked.
+// assistantAsideLinkRPC links a manager-started side chat to SideOf and inherits restrictions from SourceID too.
 func (n *Node) assistantAsideLinkRPC(_ context.Context, p assistantAsideLinkParams) (map[string]bool, error) {
 	if p.SessionID == "" || p.SideOf == "" || p.SessionID == p.SideOf {
 		return nil, sessionexec.Refusal("aside_unsupported", "A side chat and its conversation are needed", nil)
@@ -202,9 +199,8 @@ func (n *Node) assistantAsideLinkRPC(_ context.Context, p assistantAsideLinkPara
 	if n.assistantOrigin(p.SessionID) != originAside {
 		return nil, sessionexec.Refusal("aside_unsupported", "That conversation is not a side chat", nil)
 	}
-	n.markSide(p.SessionID, p.SideOf)
+	n.markSide(p.SessionID, p.SideOf, p.SourceID)
 	return map[string]bool{"ok": true}, nil
 }
 
-// Shared refusal for guest and closed-worker socket commands.
-const asideScriptRefusal = "this conversation cannot use this command"
+const asideScriptRefusal = "this conversation cannot use this command" // guest and closed-worker socket refusal

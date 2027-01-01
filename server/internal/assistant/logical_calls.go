@@ -598,7 +598,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		return nil, true, managerhost.FinishLogicalError(err, dispatched, sideEffect)
 	}
 	if method == "session.fork" || method == DeviceAssistantAside {
-		return logicalhistory.PublicBranchOrAsideReply(method, out, c.SessionID), true, nil
+		return logicalhistory.PublicBranchOrAsideReply(method, out, c, active, s.physicalSameMachine), true, nil
 	}
 	if method == proto.MethodSessionSwarm {
 		return swarmboard.RewriteLogicalBoard(out, c.MachineID, c.SessionID, active.MachineID, active.SessionID), true, nil

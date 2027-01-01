@@ -370,9 +370,9 @@ func TestLogicalAsideHistoricalHealingAndPromotion(t *testing.T) {
 	})
 }
 
-// Opening a new side chat on a switched logical conversation works for both record-based (Codex/Antigravity)
-// and Claude-forked paths, including rolling upgrades where an older node ignores side_of and replies with
-// the physical segment ID.
+// Opening a new side chat on a switched logical conversation works for both record-based (updated node with
+// logical side_of + source_id, and older rolling-upgrade node that ignores side_of/source_id and links to the
+// physical segment to keep restriction inheritance intact) and Claude-forked paths.
 func TestLogicalAsideOpenRecordAndForkPaths(t *testing.T) {
 	const (
 		agyLogicalID    = "10000000-0000-4000-8000-000000000201"
@@ -380,6 +380,9 @@ func TestLogicalAsideOpenRecordAndForkPaths(t *testing.T) {
 		agyNewSide      = "agy-10000000-0000-4000-8000-000000000203"
 		claudeLogicalID = "10000000-0000-4000-8000-000000000211"
 		claudePhysSeg   = "10000000-0000-4000-8000-000000000212"
+		codexLogicalID  = "10000000-0000-4000-8000-000000000221"
+		codexPhysSeg    = "codex-10000000-0000-4000-8000-000000000222"
+		codexNewSide    = "codex-10000000-0000-4000-8000-000000000223"
 	)
 
 	store := &logicalAsideStore{handoffTestStore: newHandoffTestStore()}
@@ -400,6 +403,13 @@ func TestLogicalAsideOpenRecordAndForkPaths(t *testing.T) {
 			makeTestSegment("c2", 2, "box", claudePhysSeg, "claude", "claude", "", "", "h4", "active"),
 		},
 	})
+	store.putConv(&db.LogicalConversation{
+		MachineID: "box", SessionID: codexLogicalID, Epoch: 2, Revision: 8,
+		Segments: []logwire.Segment{
+			makeTestSegment("x1", 1, "box", codexLogicalID, "claude", "claude", "", "", "h5", "retired"),
+			makeTestSegment("x2", 2, "box", codexPhysSeg, "codex", "codex", "", "", "h6", "active"),
+		},
+	})
 
 	devs := &logicalAsideDevices{
 		lookupTestDevices: &lookupTestDevices{Devices: devices.New(devices.Options{}), rows: map[string][]proto.Session{"box": nil}},
@@ -408,6 +418,7 @@ func TestLogicalAsideOpenRecordAndForkPaths(t *testing.T) {
 	devs.rows["box"] = []proto.Session{
 		{MachineID: "box", SessionID: agyPhysSeg, Assistant: true, Cwd: dir, Agent: "agy", Launcher: "agy", Status: proto.StatusIdle, Title: "Agy switched"},
 		{MachineID: "box", SessionID: claudePhysSeg, Assistant: true, Cwd: dir, Agent: "claude", Launcher: "claude", Status: proto.StatusIdle, Title: "Claude switched"},
+		{MachineID: "box", SessionID: codexPhysSeg, Assistant: true, Cwd: dir, Agent: "codex", Launcher: "codex", Status: proto.StatusIdle, Title: "Codex switched"},
 	}
 
 	var forkedSideID string
@@ -418,14 +429,22 @@ func TestLogicalAsideOpenRecordAndForkPaths(t *testing.T) {
 		case aside.DeviceAssistantAside:
 			sid, _ := params["session_id"].(string)
 			if sid == agyPhysSeg {
-				// Simulate an older node that ignores side_of and returns physical segment ID in parent.
+				// Updated node echoes side_of as parent and returns active segment as source.
+				sideOf, _ := params["side_of"].(string)
 				return map[string]any{
 					"record": "record of agy segment", "agent": "agy", "launcher": "agy",
-					"cwd": dir, "parent": agyPhysSeg,
+					"cwd": dir, "parent": sideOf, "source": agyPhysSeg,
+				}, nil
+			}
+			if sid == codexPhysSeg {
+				// Older node ignores side_of and returns physical segment ID in parent (no source).
+				return map[string]any{
+					"record": "record of codex segment", "agent": "codex", "launcher": "codex",
+					"cwd": dir, "parent": codexPhysSeg,
 				}, nil
 			}
 			if sid == claudePhysSeg {
-				// Simulate an older node that ignores side_of on Claude fork and binds ParentAgentID to claudePhysSeg.
+				// Older node ignores side_of on Claude fork and binds ParentAgentID to claudePhysSeg.
 				newID, _ := params["new_session_id"].(string)
 				forkedSideID = newID
 				row := proto.Session{MachineID: machine, SessionID: newID, Assistant: true, Cwd: dir, Agent: "claude", Status: proto.StatusIdle}
@@ -437,7 +456,17 @@ func TestLogicalAsideOpenRecordAndForkPaths(t *testing.T) {
 			}
 		case assistant.DeviceAssistantSend:
 			if params["session_id"] == nil || params["session_id"] == "" {
-				// Record-based side starts as agyNewSide; retired agyLogicalID is absent from node list so
+				launcher, _ := params["launcher"].(string)
+				if launcher == "codex" {
+					// Older node links codexNewSide to codexPhysSeg; logicalDevices remaps ParentAgentID -> codexLogicalID.
+					row := proto.Session{MachineID: machine, SessionID: codexNewSide, Assistant: true, Cwd: dir, Agent: "codex", Status: proto.StatusIdle}
+					row.SetParentAgentID(codexPhysSeg)
+					devs.mu.Lock()
+					devs.rows[machine] = append(devs.rows[machine], row)
+					devs.mu.Unlock()
+					return map[string]any{"session_id": codexNewSide}, nil
+				}
+				// Updated node links agyNewSide to agyLogicalID; retired agyLogicalID is absent from node list so
 				// LinkPersonaSides leaves ParentAgentID empty and manager restores it from OriginRef.
 				devs.mu.Lock()
 				devs.rows[machine] = append(devs.rows[machine], proto.Session{
@@ -458,27 +487,23 @@ func TestLogicalAsideOpenRecordAndForkPaths(t *testing.T) {
 		_ = peer.Notify(assistantwire.EventFleetSessionsResync, assistantwire.FleetSessionsResync{MachineID: "box"})
 	}
 
-	// Open record-based (Antigravity) side on switched logical conversation.
-	reqAgy := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations/"+agyLogicalID+"/aside",
-		strings.NewReader(`{"text":"Quick question on agy"}`))
-	reqAgy.Header.Set(assistant.RoleHeader, "full")
-	wAgy := httptest.NewRecorder()
-	svc.ServeHTTP(wAgy, reqAgy)
-	if wAgy.Code != http.StatusOK {
-		t.Fatalf("open agy aside: %d %s", wAgy.Code, wAgy.Body.String())
+	for _, tc := range []struct {
+		name, id, body string
+	}{
+		{"agy_updated_node", agyLogicalID, `{"text":"Quick question on agy"}`},
+		{"codex_old_node", codexLogicalID, `{"text":"Quick question on codex"}`},
+		{"claude_fork", claudeLogicalID, `{"text":"Quick question on claude"}`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations/"+tc.id+"/aside", strings.NewReader(tc.body))
+		req.Header.Set(assistant.RoleHeader, "full")
+		w := httptest.NewRecorder()
+		svc.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("open %s aside: %d %s", tc.name, w.Code, w.Body.String())
+		}
 	}
 
-	// Open Claude-forked side on switched logical conversation.
-	reqClaude := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations/"+claudeLogicalID+"/aside",
-		strings.NewReader(`{"text":"Quick question on claude"}`))
-	reqClaude.Header.Set(assistant.RoleHeader, "full")
-	wClaude := httptest.NewRecorder()
-	svc.ServeHTTP(wClaude, reqClaude)
-	if wClaude.Code != http.StatusOK {
-		t.Fatalf("open claude aside: %d %s", wClaude.Code, wClaude.Body.String())
-	}
-
-	var sawAgyAside, sawAgyLink, sawClaudeAside bool
+	var sawAgyAside, sawAgyLink, sawCodexAside, sawCodexLink, sawClaudeAside bool
 	for _, c := range devs.recordedCalls() {
 		if c.method == aside.DeviceAssistantAside && c.params["session_id"] == agyPhysSeg {
 			if c.params["side_of"] != agyLogicalID {
@@ -487,10 +512,22 @@ func TestLogicalAsideOpenRecordAndForkPaths(t *testing.T) {
 			sawAgyAside = true
 		}
 		if c.method == aside.DeviceAssistantAsideLink && c.params["session_id"] == agyNewSide {
-			if c.params["side_of"] != agyLogicalID {
-				t.Fatalf("agy assistant.aside_link side_of = %v, want %s", c.params["side_of"], agyLogicalID)
+			if c.params["side_of"] != agyLogicalID || c.params["source_id"] != agyPhysSeg {
+				t.Fatalf("agy assistant.aside_link = %+v, want side_of=%s source_id=%s", c.params, agyLogicalID, agyPhysSeg)
 			}
 			sawAgyLink = true
+		}
+		if c.method == aside.DeviceAssistantAside && c.params["session_id"] == codexPhysSeg {
+			if c.params["side_of"] != codexLogicalID {
+				t.Fatalf("codex assistant.aside side_of = %v, want %s", c.params["side_of"], codexLogicalID)
+			}
+			sawCodexAside = true
+		}
+		if c.method == aside.DeviceAssistantAsideLink && c.params["session_id"] == codexNewSide {
+			if c.params["side_of"] != codexPhysSeg || c.params["source_id"] != nil {
+				t.Fatalf("old-node codex assistant.aside_link = %+v, want side_of=%s without source_id", c.params, codexPhysSeg)
+			}
+			sawCodexLink = true
 		}
 		if c.method == aside.DeviceAssistantAside && c.params["session_id"] == claudePhysSeg {
 			if c.params["side_of"] != claudeLogicalID {
@@ -499,21 +536,25 @@ func TestLogicalAsideOpenRecordAndForkPaths(t *testing.T) {
 			sawClaudeAside = true
 		}
 	}
-	if !sawAgyAside || !sawAgyLink || !sawClaudeAside || forkedSideID == "" {
-		t.Fatalf("missing expected node calls: agyAside=%v agyLink=%v claudeAside=%v forkedSideID=%q calls=%+v",
-			sawAgyAside, sawAgyLink, sawClaudeAside, forkedSideID, devs.recordedCalls())
+	if !sawAgyAside || !sawAgyLink || !sawCodexAside || !sawCodexLink || !sawClaudeAside || forkedSideID == "" {
+		t.Fatalf("missing expected node calls: agyAside=%v agyLink=%v codexAside=%v codexLink=%v claudeAside=%v forkedSideID=%q calls=%+v",
+			sawAgyAside, sawAgyLink, sawCodexAside, sawCodexLink, sawClaudeAside, forkedSideID, devs.recordedCalls())
 	}
 
-	// Both new side chats fold cleanly under their respective logical parents.
-	waitFleetCondition(t, "both new logical side chats folded", capRows, resync, func() bool {
+	// All three new side chats fold cleanly under their respective logical parents.
+	waitFleetCondition(t, "all new logical side chats folded", capRows, resync, func() bool {
 		rows := capRows.rows("box")
 		agyParent, okAP := rowByID(rows, agyLogicalID)
 		agySide, okAS := rowByID(rows, agyNewSide)
+		codexParent, okXP := rowByID(rows, codexLogicalID)
+		codexSide, okXS := rowByID(rows, codexNewSide)
 		claudeParent, okCP := rowByID(rows, claudeLogicalID)
 		claudeSide, okCS := rowByID(rows, forkedSideID)
-		return okAP && okAS && okCP && okCS &&
+		return okAP && okAS && okXP && okXS && okCP && okCS &&
 			agySide.ParentAgentID() == agyLogicalID && agySide.FoldedUnder() == agyLogicalID && agySide.FoldedAs() == proto.FoldedAsSide &&
 			agyParent.Children().Sides == 1 &&
+			codexSide.ParentAgentID() == codexLogicalID && codexSide.FoldedUnder() == codexLogicalID && codexSide.FoldedAs() == proto.FoldedAsSide &&
+			codexParent.Children().Sides == 1 &&
 			claudeSide.ParentAgentID() == claudeLogicalID && claudeSide.FoldedUnder() == claudeLogicalID && claudeSide.FoldedAs() == proto.FoldedAsSide &&
 			claudeParent.Children().Sides == 1
 	})
