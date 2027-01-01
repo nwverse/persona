@@ -1289,7 +1289,7 @@ see [Android comparisons and HarmonyOS consumers](#android-comparisons-and-harmo
 
 ## Release hot paths on a Linux host
 
-From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs five ignored tests serially with
+From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs six ignored tests serially with
 `cargo test --locked --offline --release`. Populate the pinned toolchain and Cargo cache first (on a fresh connected
 host, run `cargo fetch --locked` in `native/app-core`). No new crate, runtime instrumentation or CI time limit is
 required. Set `PERSONA_BENCH_RAW=1` for the per-iteration nanoseconds as well as the summary. Compare builds on the
@@ -1336,6 +1336,63 @@ are outside the clock. Corpus rows time the entire loop, including dropping each
   backlog is available and its allocations are counted. Time through worker exit, including real syncs; exclude
   setup, dispatch and the final CRC, generation and last-turn checks. A separate live-reader stress test covers
   interleaving with disk IO. Do not compare backlog timing to a single launch save or to a dispatch-only span.
+
+### Twelve shared projection workloads (#52526)
+
+For native client maintainers. These exercise the existing pure Rust APIs on the host, not necessarily production
+readers on a phone. No new client switch. Prepare each input once. Single-snapshot results live past the stop
+time; a corpus iteration includes dropping each result. The outer JSON codecs are not timed. JSON **inside** a
+projection, such as a count view or search receipt, is part of its work.
+
+| Case | One timed iteration |
+| --- | --- |
+| `side_fold.512+128` | 128 groups, each with a root, a side, its child, a tab worker and a card on the child. Check the separate home and chat targets. |
+| `background_fold.514` | One settled patrol with 256 call/result pairs, including 64 dispatch envelopes, 16 failed tools and a final reply. |
+| `fold_changes.96` | 32 patches and 64 single-line replacements in 25-line edits, grouped into 32 files. |
+| `fold_sources.68` | Four opened pages and 64 six-hit searches alternating JSON and text, with overlapping URLs and late titles. |
+| `deep_links.parse78` | All 78 parse cases, requesting Desktop filtering for the 29 cases with a route or refusal. |
+| `link_routing.urls50` | Classify the 50 original hosts and malformed URLs without resolving or opening them. |
+| `model_names.corpus164` | 56 display labels, 31 attribution comparisons and 77 compact labels. |
+| `file_kinds.paths426` | 208 extensions as lowercase filenames and uppercase paths, plus 10 plain names. |
+| `card_actions.corpus37` | 33 pending card inputs and four direction and review cases. |
+| `permission_title.corpus16` | All 16 tool, command and fallback choices, without translation. |
+| `counts_views.8x8` | A newer revision in a reverse-ordered snapshot of eight hubs with eight managers each, six metrics per view. |
+| `token_count.labels52` | Both rounding policies on the 26 shared signed token counts. |
+
+Use two clean trees with the same lockfile and features. The optional `--no-run` flag emits Cargo JSON so an
+experiment can pin the exact executables rather than globbing stale files. In each tree, from its root:
+
+```sh
+native/app-core/scripts/bench-hotpaths.sh --no-run > "$out/build.jsonl"
+jq -sr '[.[] | select(.reason == "compiler-artifact" and .profile.test and .executable != null)
+    | select(.target.name == "hotpaths" or .target.name == "persona_core_runtime")]
+    | sort_by(.manifest_path | split("/")[-2])[] | .executable' "$out/build.jsonl" > "$out/binaries"
+```
+
+Use separate, empty output directories outside the checkout. For each run use the same logical CPU and fixed
+crate order on both builds. Each run uses the four selected executables:
+
+```sh
+while IFS= read -r binary; do
+    PERSONA_BENCH_RAW=1 taskset -c "$cpu" "$binary" hotpaths --ignored --nocapture --test-threads=1 || exit 1
+done < "$out/binaries"
+```
+
+Collect all six tests and 46 rows per run. Alternate A/B and B/A three times; do not include initial profiling runs. Pool each case's
+nanoseconds across six runs per build and take rank `ceil(n * p / 100)` for p50 and p99, without trimming.
+Average the corresponding six allocation passes separately. Neither a CI timing gate nor a device latency estimate.
+
+For a byte comparison, build `cargo build --locked --offline --release -p persona-core-ffi` in `native/app-core`
+on both revisions. From the candidate root, pass **trusted local builds** to the optional host check:
+
+```sh
+python3 -I native/app-core/tests/hotpath_differential.py "$before/libpersona_core.so" "$after/libpersona_core.so"
+```
+
+The check compares returned C buffers before decoding them, including empty error buffers, JSON refusal reasons
+and the original bytes of kept views. It also checks the original expectations and exercises session search,
+which shares the model reference parser. It requires different binaries and counts successful generated requests
+per projection so that two broken adapters cannot pass by rejecting every input.
 
 ### Before and after (#51759)
 
