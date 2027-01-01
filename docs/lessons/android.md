@@ -1,5 +1,11 @@
 # Lessons: Android
 
+## Sample at the caller of a JVM-only reader (#52883)
+
+The same domain jar reaches Debug and Release. A callback in `injectedOf` would ship even when nobody
+installs it. Sample the actual return value where Android has build variants. Put cross-module method
+references in the Debug app and compare unshrunk synthetic members against the base, not just the APK.
+
 ## Replay the original quota instant and reset string (#52757)
 
 `liveAccounts` compares sample ages in whole epoch seconds and treats an invalid reset as absent. Reformatting

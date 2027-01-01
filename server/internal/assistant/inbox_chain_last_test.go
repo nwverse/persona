@@ -55,7 +55,7 @@ func chains(t *testing.T, a inboxSince) map[string]chainOf {
 func entries(texts ...string) []record.InboxChainEntry {
 	out := make([]record.InboxChainEntry, len(texts))
 	for i, s := range texts {
-		out[i] = record.InboxChainEntry{ID: "c" + s, Kind: ChainSent, Text: s}
+		out[i] = record.InboxChainEntry{ID: "c" + s, Kind: record.ChainSent, Text: s}
 	}
 	return out
 }

@@ -110,7 +110,7 @@ func TestMutedInboxOnlyExactWaitWakesSupervisor(t *testing.T) {
 				if it.TodoForward == nil || it.TodoForward.Status != TodoForwardFallback || !hasFallbackDelivery(s, f, "conv1", it.ID) {
 					t.Fatalf("explicit muted wait did not reach supervisor: %+v", it.TodoForward)
 				}
-				if it.NowKey() != NowDoneMuted {
+				if it.NowKey() != record.NowDoneMuted {
 					t.Fatal("exception reopened an ordinary muted notification")
 				}
 				if scenario == "exact" && todoNow(s, task.ID).Supervision.Parking() == nil {

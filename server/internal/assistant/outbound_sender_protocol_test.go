@@ -1425,7 +1425,7 @@ esac
 				Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
 				Suggestion: &record.InboxSuggestion{
 					Version: 1, Kind: record.SuggestReply, Text: "@Alice Chen @Carol please check",
-					Mentions: []InboxMention{{ID: "7000000000000000001", Name: "Alice Chen"}, {ID: "7000000000000000002", Name: "Carol"}},
+					Mentions: []connector.InboxMention{{ID: "7000000000000000001", Name: "Alice Chen"}, {ID: "7000000000000000002", Name: "Carol"}},
 				},
 			}
 			h.Service.inbox.Release()
@@ -1522,7 +1522,7 @@ esac
 			Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
 			Suggestion: &record.InboxSuggestion{
 				Version: 1, Kind: record.SuggestReply, Text: "请@Alice Chen看下",
-				Mentions: []InboxMention{{ID: "7000000000000000001", Name: "Alice Chen"}},
+				Mentions: []connector.InboxMention{{ID: "7000000000000000001", Name: "Alice Chen"}},
 			},
 		}
 		h.Service.inbox.look().Items()["larkcli:native_reply"] = &record.InboxItem{
@@ -1530,7 +1530,7 @@ esac
 			Connector: &InboxConnector{Thread: "larkcli:chat:oc_synthetic_group", CanReply: true},
 			Suggestion: &record.InboxSuggestion{
 				Version: 1, Kind: record.SuggestReply, Text: "请@Alice Chen、@Bob 和 @Helper Bot确认",
-				Mentions: []InboxMention{{ID: "7000000000000000001", Name: "Alice Chen"}, {ID: "ou_synthetic_bob_direct", Name: "Bob"}},
+				Mentions: []connector.InboxMention{{ID: "7000000000000000001", Name: "Alice Chen"}, {ID: "ou_synthetic_bob_direct", Name: "Bob"}},
 			},
 		}
 		h.Service.inbox.Release()

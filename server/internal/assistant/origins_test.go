@@ -614,7 +614,7 @@ func TestAgentWebPublishDiscoveryAndExternalOriginRefusal(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.inbox.Hold()
-	s.inbox.look().Items()["lark:c1:1"] = &record.InboxItem{ID: "lark:c1:1", Source: "lark", Chain: []record.InboxChainEntry{{Kind: ChainAgent, Link: &record.InboxChainLink{Type: LinkSession, MachineID: "server", SessionID: "ag-inbox"}}}}
+	s.inbox.look().Items()["lark:c1:1"] = &record.InboxItem{ID: "lark:c1:1", Source: "lark", Chain: []record.InboxChainEntry{{Kind: record.ChainAgent, Link: &record.InboxChainLink{Type: record.LinkSession, MachineID: "server", SessionID: "ag-inbox"}}}}
 	s.inbox.look().SetLoaded(true)
 	s.inbox.Release()
 	s.originSet(ctx, "server", "conv-lark", conversationhistory.OriginLarkAgent, "chat1", "")

@@ -32,7 +32,7 @@ func TestInboxEscalates(t *testing.T) {
 	h.Service.inbox.look().Items()[it.ID] = it
 	if got := h.Service.inbox.escalate(now.Add(-time.Hour), now); len(got) != 1 || it.Agent == nil || it.Agent.State != record.AgentQueued ||
 		it.Agent.Task != "张三问 1013 合了没有" || it.Agent.Of != "12" || it.Handling == nil || it.Handling.State != record.HandlingLooking ||
-		it.Section() != StatusWorking {
+		it.Section() != record.StatusWorking {
 		t.Fatalf("escalated %d: agent %+v handling %+v", len(got), it.Agent, it.Handling)
 	}
 	if got := h.Service.inbox.escalate(now.Add(-time.Hour), now); len(got) != 0 {
@@ -179,8 +179,8 @@ func TestInboxAgentDoneWithoutADraft(t *testing.T) {
 	h.Service.inbox.look().Items()[it.ID] = it
 	h.f.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusIdle})
 	h.Service.sweepInboxAgents(context.Background(), InboxAgentConfig{}, time.Now())
-	if it.Agent.State != AgentFailed || it.Agent.Error != "做完了但没有给出建议" || it.Handling == nil || it.Handling.State != HandlingFailed ||
-		it.Section() != StatusAction || it.Chain[len(it.Chain)-1].Kind != ChainFailed {
+	if it.Agent.State != AgentFailed || it.Agent.Error != "做完了但没有给出建议" || it.Handling == nil || it.Handling.State != record.HandlingFailed ||
+		it.Section() != record.StatusAction || it.Chain[len(it.Chain)-1].Kind != record.ChainFailed {
 		t.Fatalf("agent = %+v", it.Agent)
 	}
 }

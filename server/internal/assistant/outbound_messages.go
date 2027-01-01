@@ -17,8 +17,8 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/replyflow"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext/history"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
@@ -231,7 +231,7 @@ type sentDraftKey struct{} // the model's draft a reply with the default sender 
 // row (#28305): a confirmed suggestion, else the card's or handed draft the request named (sentDraft); nil for any
 // other reply and for an automatic send, audited before it goes out.
 func inboxDraftSent(ctx context.Context) *assistantwire.InboxDraftSent {
-	confirmation, _ := ctx.Value(suggestionReplyOnly{}).(*ledger.Confirmation)
+	confirmation, _ := replyflow.ConfirmationFrom(ctx)
 	var a *record.InboxSuggestionAttempt
 	if confirmation != nil {
 		a = confirmation.Attempt()

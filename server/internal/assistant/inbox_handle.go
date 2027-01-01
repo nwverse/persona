@@ -104,7 +104,7 @@ func (s *Service) deliverPending(ctx context.Context) {
 	b := &s.inbox
 	cfg := s.inboxConfig(ctx).Agent
 	now := time.Now()
-	clearInboxDebouncesForCfg(ctx, s, cfg, now)
+	s.inbox.timing.ClearDebounces(ctx, cfg, now)
 	for _, r := range b.OwedNotes(now, cfg, &b.activeChats) {
 		s.deliverNotes(ctx, r)
 	}

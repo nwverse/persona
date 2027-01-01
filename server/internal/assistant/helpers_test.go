@@ -58,7 +58,7 @@ func (c *cardLocks) waiting(id string) int {
 
 // triageOne is triage reporting only whether it changed the item.
 func (s *Service) triageOne(ctx context.Context, it *record.InboxItem) bool {
-	return s.triage(ctx, s.inboxRef(it)) != nil
+	return s.inbox.triage.One(ctx, s.inboxRef(it)) != nil
 }
 
 // replyInbox is replyInboxFrom from the app with a derived send id.

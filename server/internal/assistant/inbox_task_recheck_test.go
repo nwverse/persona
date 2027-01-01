@@ -34,7 +34,7 @@ func taskRecheckHub(t *testing.T) (*inboxHub, todobook.Todo, *record.InboxItem) 
 	it := actionItem("example:old", time.Now().Add(-72*time.Hour))
 	it.Agent = &record.InboxAgent{State: record.AgentDrafted, MachineID: "box", SessionID: "processing", Of: it.Last,
 		Draft: "The fix is being checked.", Note: "Keep this draft."}
-	it.Handling = &InboxHandling{State: record.HandlingDone}
+	it.Handling = &assistantwire.InboxHandling{State: record.HandlingDone}
 	it.Recap = "The investigation traced the crash to screen rotation."
 	it.Context = "The original human message reports a login crash when rotating the screen."
 	it.Suggestion = &record.InboxSuggestion{Kind: record.SuggestReply, Text: it.Agent.Draft, Version: 3}

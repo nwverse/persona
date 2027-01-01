@@ -2111,7 +2111,7 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 					t.Fatalf("items=%d want %d", got, count)
 				}
 				for _, it := range s.inbox.look().Items() {
-					if it.Kind != "ci_failed" || it.Open() || (it.NowKey() == NowDoneMuted) != (mode == "mute") {
+					if it.Kind != "ci_failed" || it.Open() || (it.NowKey() == record.NowDoneMuted) != (mode == "mute") {
 						t.Fatalf("kind=%s state=%s", it.Kind, it.NowKey())
 					}
 				}

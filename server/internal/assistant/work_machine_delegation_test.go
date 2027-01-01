@@ -175,7 +175,7 @@ func TestInboxResumesOnLegacyWorkMachine(t *testing.T) {
 	now := time.Now()
 	it := actionItem("event", now)
 	it.Agent = &record.InboxAgent{State: record.AgentRunning, MachineID: "work", SessionID: "twin-session", StartedAt: &now}
-	it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "work", SessionID: "twin-session"}
+	it.Handling = &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "work", SessionID: "twin-session"}
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[it.ID] = it
 	it.Tell(record.InboxNote{Name: prompts.NoteInstructed, Text: "Update"}, true, now)
@@ -194,7 +194,7 @@ func TestInboxResumesOnLegacyWorkMachine(t *testing.T) {
 	if it.Agent == nil || it.Agent.MachineID != "work" || it.Agent.SessionID != "twin-session" || len(it.Agent.Lost) != 0 || len(it.Agent.Pending) != 0 {
 		t.Fatalf("legacy work conversation lost or undelivered: agent=%+v", it.Agent)
 	}
-	if it.Handling == nil || it.Handling.State == HandlingFailed {
+	if it.Handling == nil || it.Handling.State == record.HandlingFailed {
 		t.Fatalf("legacy work conversation failed: handling=%+v", it.Handling)
 	}
 	// A running twin on a legacy work computer stays listed and active across sweeps.

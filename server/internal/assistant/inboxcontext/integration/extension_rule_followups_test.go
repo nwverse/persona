@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -152,7 +153,7 @@ func TestRestartedInboxHonoursExtensionTwinPolicyOnVisibleRowPostgres(t *testing
 		Title: "N1 failed", Where: "N1 twin chat", Preview: "N1 failed preview", Tier: record.TierAction,
 		StartedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour), Last: "om_n1_failed",
 		Lark:     &assistant.InboxLark{FeedID: "chat-n1-twin", IsGroup: true, SenderID: "ou_n1"},
-		Handling: &assistant.InboxHandling{State: assistant.HandlingFailed, Error: "timed out"},
+		Handling: &assistantwire.InboxHandling{State: record.HandlingFailed, Error: "timed out"},
 	}
 	seedPG(failed)
 	if code, _, raw := callWorkContext(t, svc, http.MethodPost, "/api/v1/inbox/policies",
