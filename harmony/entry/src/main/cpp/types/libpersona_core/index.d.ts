@@ -22,6 +22,7 @@ export interface PersonaCoreNative {
   coreProjectSidebarChats(input: string): string;
   coreProjectSessionSearch(input: string): string;
   coreProjectInbox(input: string): string;
+  coreProjectDeepLinks(input: string): string;
   coreProjectAnswer(input: string): string;
   coreDisplayAnswer(label: string): string;
   coreProjectStreamChunks(input: string): string;

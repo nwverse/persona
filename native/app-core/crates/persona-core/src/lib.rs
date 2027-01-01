@@ -15,6 +15,7 @@ pub mod answer;
 pub mod cache_format;
 pub mod cache_window;
 pub mod continuity;
+pub mod deep_links;
 pub mod entries;
 #[rustfmt::skip]
 pub mod ids_wire;

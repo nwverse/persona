@@ -65,3 +65,4 @@ link). A page without `hub` opens on the hub the app is showing.
 | Web | `parse` (the web treats a case's only hub as its own origin; cases with two hubs are iPhone's and Android's) |
 | Desktop | `parse` cases with a `route` (accepted, handing on that route) and app-link cases that are `unsafe` (refused) |
 | Android | `parse` |
+| [Rust core and native host bindings](../../../native/app-core/README.md#deep-links-52246) | All three sections, including the optional Desktop `route` assertions; no production navigation change |

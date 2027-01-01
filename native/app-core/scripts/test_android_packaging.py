@@ -89,7 +89,8 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'persona_core_project_sidebar_chats',
                                'Java_persona_core_rustcore_NativeBridge_projectSessionSearch',
                                'persona_core_project_session_search',
-                               'Java_persona_core_rustcore_NativeBridge_projectInbox', 'persona_core_project_inbox'):
+                               'Java_persona_core_rustcore_NativeBridge_projectInbox', 'persona_core_project_inbox',
+                               'Java_persona_core_rustcore_NativeBridge_projectDeepLinks', 'persona_core_project_deep_links'):
                     lib.write_text(valid + symbol + '\n')
                     result = run()
                     self.assertNotEqual(result.returncode, 0)
