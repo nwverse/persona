@@ -2076,7 +2076,8 @@ the task's, with no wake-on, inbox source or space) starts its writable tasks wi
   conversation the node gave another id or Agent than asked, which the task does not keep. A proven conversation never
   gets the snapshot, and a launcher whose type cannot be read now starts nothing but keeps the snapshot out. Each save
   of the task list lets a trusted task go of any conversation that ran without that trust or proof (the first owner
-  save, another prompt or location, facts or a state note removed, an earlier definition restored), so a kept
+  save, another prompt or location, facts or a state note removed, an earlier definition restored, or another title,
+  since the prompts already in the conversation carry the old one), so a kept
   conversation is still proven after a hub restart without further stored state.
 - **Whole-conversation content check.** The hub reads the whole conversation (failing closed when coverage is
   incomplete) and rejects any turn that read web, mail, Inbox, chat/agent-transcript or other external content,

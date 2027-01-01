@@ -106,8 +106,17 @@ func (h *proofNode) Call(ctx context.Context, machine, method string, params, ou
 		h.show(sess)
 		return nil
 	case assistantwire.DeviceSessionItems:
+		// Two items a page, the newest page first, as a node pages a long conversation.
 		items, _ := h.LastTurnItems(ctx, machine, session)
-		raw, _ := json.Marshal(map[string]any{"items": items, "has_more": false})
+		if before, _ := p["before_seq"].(int); before > 0 {
+			items = slices.DeleteFunc(items, func(it proto.Item) bool { return it.Seq >= before })
+		}
+		start := max(0, len(items)-2)
+		page := map[string]any{"items": items[start:], "has_more": start > 0}
+		if start > 0 {
+			page["next_before_seq"] = items[start].Seq
+		}
+		raw, _ := json.Marshal(page)
 		return json.Unmarshal(raw, out)
 	}
 	return h.fallbackHost.Call(ctx, machine, method, params, out)
@@ -306,6 +315,64 @@ func TestRunConversationOfAnUnknownLauncherStaysClean(t *testing.T) {
 	})
 }
 
+// The run prompts in a conversation carry the title the task had then, and under any other title they read as another
+// task's. So a renamed task starts a new conversation rather than waiting for Start in every round from then on.
+func TestRenamedTaskStartsANewCleanConversation(t *testing.T) {
+	rename := func(x *Task) { x.Title = "Weekly dependency update" }
+	t.Run("between runs", func(t *testing.T) {
+		proofTest(t, "gateway-a", func(t *testing.T, h *proofNode) {
+			first := h.run(t, false)
+			h.settle(first)
+			if again := h.run(t, false); again != first || !h.startsWork(first) {
+				t.Fatalf("an unchanged task keeps its conversation and starts work: %q after %q", again, first)
+			}
+			h.settle(first)
+			h.edit(t, rename)
+			for range 2 {
+				if session := h.run(t, false); session == first || !h.startsWork(session) {
+					t.Fatalf("a renamed task should start work in a new conversation: %q after %q", session, first)
+				}
+				h.settle(h.task(t).RunSessionID)
+			}
+		})
+	})
+	t.Run("while its conversation starts", func(t *testing.T) {
+		proofTest(t, "gateway-a", func(t *testing.T, h *proofNode) {
+			h.starting = func(string, bool) { h.edit(t, rename) }
+			first := h.run(t, false)
+			h.starting = nil
+			h.settle(first)
+			if second := h.run(t, false); second == first || !h.startsWork(second) {
+				t.Fatalf("the prompt under the old title should not stay in the task's conversation: %q after %q", second, first)
+			}
+		})
+	})
+	t.Run("not trusted", func(t *testing.T) {
+		proofTest(t, "gateway-a", func(t *testing.T, h *proofNode) {
+			h.edit(t, func(x *Task) { x.ClearOwnerTrust() })
+			first := h.run(t, false)
+			h.settle(first)
+			h.edit(t, rename)
+			if second := h.run(t, false); second != first {
+				t.Fatalf("a task that waits for Start anyway keeps its conversation: %q after %q", second, first)
+			}
+		})
+	})
+}
+
+// A whole conversation is read newest page first and returned oldest item first.
+func TestReadWholeConversationIsInOrder(t *testing.T) {
+	proofTest(t, "gateway-a", func(t *testing.T, h *proofNode) {
+		for range 3 {
+			h.settle(h.run(t, false))
+		}
+		items, complete := h.c.readWholeConversation(t.Context(), "mac", h.task(t).RunSessionID)
+		if !complete || len(items) != 6 || !slices.IsSortedFunc(items, func(a, b proto.Item) int { return a.Seq - b.Seq }) {
+			t.Fatalf("complete = %v, items = %+v", complete, items)
+		}
+	})
+}
+
 // Every way a task comes to be trusted while it has a conversation that ran without that trust lets go of it, at the
 // save, so neither a crash nor another path in between can leave it bound.
 func TestTrustedTaskLetsGoOfAnUnprovenConversation(t *testing.T) {
@@ -397,6 +464,8 @@ func TestRunConversationProofProperty(t *testing.T) {
 		"no state":         func(x *Task) { x.StateNote = NextTaskState(x.StateNote, "", time.Now()) },
 		"untrusted prompt": func(x *Task) { x.Prompt = "injected" },
 		"prompt back":      func(x *Task) { x.Prompt = "Update dependencies" },
+		"rename":           func(x *Task) { x.Title = "Weekly dependency update" },
+		"title back":       func(x *Task) { x.Title = "Dependency update" },
 		"owner save":       func(x *Task) { *x = x.WithOwnerConfigTrust() },
 		"remember":         func(x *Task) { saved = *x },
 		"restore":          func(x *Task) { *x = saved },

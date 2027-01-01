@@ -111,7 +111,8 @@ func (c *Component) OwnerRunOmitsSnapshot(ctx context.Context, machine, session 
 // carried the snapshot, so its next run starts a new one. It keeps the conversation the last save already had under the
 // same trust, and the one a round just started unless that start was left unproven. Every other way to bind one ends
 // here too: trust first given or given to another definition, a source, facts or state note taken away, an earlier
-// definition restored. The execution record stays: it holds no conversation content.
+// definition restored. So does another title: the prompts already there carry the old one, and conversationClean takes a
+// run prompt under another title for another task's. The execution record stays: it holds no conversation content.
 func (sc *Schedule) releaseUnprovenRunsLocked(tasks []Task) {
 	byID := func(list []Task, id string) Task {
 		if i := slices.IndexFunc(list, func(t Task) bool { return t.ID == id }); i >= 0 {
@@ -133,7 +134,7 @@ func (sc *Schedule) releaseUnprovenRunsLocked(tasks []Task) {
 		}
 		saved := byID(sc.persistedTasks, t.ID)
 		if saved.RunSessionID == t.RunSessionID {
-			if saved.ownerTrusted() && !ownerConfigChanged(saved, *t) {
+			if saved.ownerTrusted() && !ownerConfigChanged(saved, *t) && saved.Label() == t.Label() {
 				continue
 			}
 		} else if sc.startProofLocked(*t) != runUnproven {
@@ -143,10 +144,11 @@ func (sc *Schedule) releaseUnprovenRunsLocked(tasks []Task) {
 	}
 }
 
-// startProofLocked is what the round that started t's conversation proved of it.
+// startProofLocked is what the round that started t's conversation proved of it: nothing when its prompt went out under
+// another title than t's.
 func (sc *Schedule) startProofLocked(t Task) runProof {
 	for _, r := range sc.rounds[RoundKey(t.RunMachineID, t.RunSessionID)] {
-		if r.Task == t.ID {
+		if r.Task == t.ID && r.label == t.Label() {
 			return r.proof
 		}
 	}

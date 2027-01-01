@@ -198,7 +198,7 @@ func (c *Component) itemReadsExternal(it proto.Item, label string, strict bool) 
 // conversation is not proven clean.
 const maxConversationPages = 200
 
-// readWholeConversation pages from the newest items to the start, failing closed when any page is unreadable, partial,
+// readWholeConversation pages from the newest items to the start and returns them oldest first, failing closed when any page is unreadable, partial,
 // fallback, or cannot be walked further despite has_more.
 func (c *Component) readWholeConversation(ctx context.Context, machine, session string) (items []proto.Item, complete bool) {
 	first := c.readTaskStateHistoryPage(ctx, machine, session, 0)
@@ -227,6 +227,7 @@ func (c *Component) readWholeConversation(ctx context.Context, machine, session 
 		if lastSeq > 0 && lastSeq >= before {
 			return nil, false
 		}
+		var earlier []proto.Item
 		for _, it := range page.items {
 			if it.Seq > 0 && seen[it.Seq] {
 				continue
@@ -234,8 +235,9 @@ func (c *Component) readWholeConversation(ctx context.Context, machine, session 
 			if it.Seq > 0 {
 				seen[it.Seq] = true
 			}
-			items = append(items, it)
+			earlier = append(earlier, it)
 		}
+		items = append(earlier, items...)
 		first = page
 		pages++
 		if !page.hasMore {
