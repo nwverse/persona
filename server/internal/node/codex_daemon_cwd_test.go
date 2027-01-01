@@ -151,7 +151,7 @@ func TestCodexSharedDaemonTakeoverAndRecovery(t *testing.T) {
 				t.Fatal("daemon fixture must be the selected Codex executable")
 			}
 			if action == "start" {
-				if _, err := n.sharedTakeoverCodex(t.Context(), codexdaemon.NewSource(home, "", "")); refusalCode(err) != "codex_takeover_shared_unavailable" {
+				if _, err := n.handoff().Shared(t.Context(), codexdaemon.NewSource(home, "", "")); refusalCode(err) != "codex_takeover_shared_unavailable" {
 					t.Fatalf("takeover error = %v, want the fixture's launch failure", err)
 				}
 			} else if err := codexdaemon.RestartDaemon(t.Context(), n.DaemonCLI(), n.codexPool.DaemonDir(), home); err == nil {

@@ -97,9 +97,7 @@ func (n *Node) PrepareImages(text string, images []proto.Image) (string, []strin
 	return n.attachOriginalImageNotes(text, images), paths, nil
 }
 
-func (n *Node) RolloutPath(home, id string) string { return rolloutPathIn(home, id, nil) }
-func (n *Node) ThreadID(home, path string) string  { return rolloutThreadIDIn(home, path, nil) }
-func (n *Node) Invalidate(home string)             { invalidateCodexPaginated(home) }
+func (n *Node) Invalidate(home string) { invalidateCodexPaginated(home) }
 func (n *Node) Selection(id string) (string, string) {
 	m := n.metaOf(id)
 	return m.model, m.effort

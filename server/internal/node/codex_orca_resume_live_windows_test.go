@@ -26,7 +26,6 @@ package node
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,6 +38,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask/codexdialog"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/orcart"
@@ -68,7 +70,7 @@ func TestOrcaCodexResumeLiveWindows(t *testing.T) {
 	n, _, home := herdrNode(t)
 	paneEnvOfPID = realPaneEnv
 	firstPromptWait, firstPromptRecover, firstPromptPoll = firstWait, firstRecover, firstPoll
-	n.codexPaste = codexstart.DefaultPasteTiming()
+	n.composerInput = codexdialog.NewInput(codexstart.DefaultPasteTiming())
 	home = localpath.LongPath(home)
 	n.home, n.dir, n.bin = home, filepath.Join(home, ".persona"), bin
 	n.shellSettled = false // a real shell: wait for it as a start does (shellsettle.go)
@@ -164,7 +166,7 @@ func TestOrcaCodexResumeLiveWindows(t *testing.T) {
 	first := decodeSessions(t, []any{res["session"]})[0]
 	id := first.SessionID
 	t.Logf("started thread %s in %s after %s", id, first.PaneID, time.Since(began).Round(100*time.Millisecond))
-	path := n.codexPath(id)
+	path := n.identityReader().Path(id)
 	if path == "" {
 		t.Fatalf("no rollout for %s", id)
 	}
@@ -178,11 +180,11 @@ func TestOrcaCodexResumeLiveWindows(t *testing.T) {
 	if err := waitLive(ctx, time.Minute, func() bool {
 		_ = n.refreshHosts(ctx)
 		_, live := n.agent(id)
-		return !live && !n.codexHeldNow(path)
+		return !live && !n.handoff().HeldNow(path)
 	}); err != nil {
 		t.Fatalf("thread %s still runs or is held: %v", id, err)
 	}
-	if !n.codexResumableIn(ctx, id, nil) {
+	if !n.handoff().Resumable(ctx, id, n.inspectList(nil)) {
 		t.Errorf("the exited thread is not offered Resume")
 	}
 	before, _ := os.Stat(path)
@@ -242,7 +244,7 @@ func TestOrcaCodexResumeLiveWindows(t *testing.T) {
 	if proc.OrcaPane != pane.ID {
 		t.Errorf("the Codex runs in pane %q, the resume answered %q", proc.OrcaPane, pane.ID)
 	}
-	if got := n.codexPath(id); got != path {
+	if got := n.identityReader().Path(id); got != path {
 		t.Errorf("the thread's rollout moved: %s, was %s", got, path)
 	}
 	t.Logf("resumed screen:\n%s", liveScreen(ctx, n, resumed.PaneID))
@@ -260,9 +262,9 @@ func TestOrcaCodexResumeLiveWindows(t *testing.T) {
 	waitLiveReply(t, path, off)
 	model.sawInput(t, msg)
 	var threads []string
-	for _, r := range rollouts(codexHome) {
-		if sameDir(r.cwd, work) {
-			threads = append(threads, r.id)
+	for _, r := range codexhistory.Rollouts(codexHome) {
+		if sameDir(r.Cwd, work) {
+			threads = append(threads, r.ID)
 		}
 	}
 	if len(threads) != 1 || threads[0] != id {
@@ -387,7 +389,7 @@ func probeLiveResume(ctx context.Context, t *testing.T, n *Node, h *orcaHost, id
 		}
 		bound := boundTo(n, pane.String())
 		live, ok := n.agent(id)
-		look, lookOK := n.codexPaneIdentity(*a, bound, false, map[string]host.Agent{}, time.Now().Add(2*time.Second))
+		look, lookOK := n.identityReader().PaneIdentity(*a, bound, false, map[string]host.Agent{}, time.Now().Add(2*time.Second), "")
 		src, srcOK := n.codexPool.Source(id)
 		t.Logf("probe: pid %d pane %q: host agent %q status %q reported %q; bound %q; node agent %v (%q); identity %+v ok %v; source %v home %q thread %q path %q",
 			p.PID, p.OrcaPane, a.Agent, a.AgentStatus, a.SessionID(), bound, ok, live.PaneID, look, lookOK, srcOK, src.Home(), src.Thread(), src.Path())

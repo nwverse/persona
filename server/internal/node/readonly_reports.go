@@ -8,6 +8,10 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/hooks"
@@ -21,10 +25,10 @@ import (
 
 func readonlyReportArgs(binary string) []string { return readonlyreport.Args(binary) }
 
-func (n *Node) readonlyReportsReasonOn(goos, launcher string, argv []string, mode string, enforced bool) string {
+func (n *Node) ReadonlyReportsReasonOn(goos, launcher string, argv []string, mode string, enforced bool) string {
 	managed, _ := n.managed.Launcher(launcher)
-	return readonlyreport.UnavailableReason(goos, codexModeIsReadOnly(mode) || enforced, n.bin,
-		codexOnRemote(argv) || n.codexScriptRemote(launcher, argv), codexOnRemote(managed.Args), launchhook.Configured(os.Environ()))
+	return readonlyreport.UnavailableReason(goos, codex.ModeIsReadOnly(mode) || enforced, n.bin,
+		codexstart.OnRemote(argv) || n.codexCommands().ScriptRemote(launcher, argv), codexstart.OnRemote(managed.Args), launchhook.Configured(os.Environ()))
 }
 
 func (n *Node) paneGrants() panes.GrantStore {
@@ -43,10 +47,10 @@ func (n *Node) sweepingGrants(resolved readonlyreport.CodexSessions) panes.Grant
 }
 
 func (n *Node) codexPublicForPane(pane, raw string) string {
-	return readonlyreport.CodexPanePublicID(pane, raw, n.codexPool == nil, n.legacyCodexHome(), n.home, n.codexPaneHome, func(id string) (string, string, bool) {
+	return readonlyreport.CodexPanePublicID(pane, raw, n.codexPool == nil, n.identityReader().LegacyHome(), n.home, n.codexPaneHome, func(id string) (string, string, bool) {
 		src, ok := n.codexPool.Source(id)
 		return src.Home(), src.Thread(), ok
-	}, n.codexPool.PublicID, n.codexRolloutHomes, func(home, raw string) bool { return rolloutPath(home, raw) != "" })
+	}, n.codexPool.PublicID, n.codexRolloutHomes, func(home, raw string) bool { return codexhistory.RolloutPath(home, raw) != "" })
 }
 
 // codexSessionOf is the public ID of the session a Codex row runs. It locks the Codex registry and may look for files.
@@ -63,8 +67,8 @@ func (n *Node) resolveCodexRows(rows map[string]host.Agent) readonlyreport.Codex
 	return n.readonlyReports.Get().ResolveCodex(rows, n.codexSessionOf)
 }
 
-// issueReadonlyReports sweeps, then issues a grant with no lock held: that identifies and opens the node's binary.
-func (n *Node) issueReadonlyReports() (string, error) {
+// IssueReadonlyReports sweeps, then issues a grant with no lock held: that identifies and opens the node's binary.
+func (n *Node) IssueReadonlyReports() (string, error) {
 	n.panes.SweepGrants(n.sweepingGrants(n.resolveCodexRows(nil)))
 	n.mu.Lock()
 	bin := n.bin
@@ -86,8 +90,8 @@ func (n *Node) reissueReadonlyReportsFor(ctx context.Context, c net.Conn, req so
 	}
 	argv, _ := n.codexArgv(st.Launcher())
 	target := readonlyreport.NewReissueTarget(st.Pane(), st.Visitor(),
-		n.readonlyReportsReasonOn(runtime.GOOS, st.Launcher(), argv, st.AppMode(), st.DispatchReadonly()), n.bin)
-	return readonlyreport.HandleHerdrReissue(req.SessionID, n.ownPane(req.Pane), ok, target, n.issueReadonlyReports,
+		n.ReadonlyReportsReasonOn(runtime.GOOS, st.Launcher(), argv, st.AppMode(), st.DispatchReadonly()), n.bin)
+	return readonlyreport.HandleHerdrReissue(req.SessionID, n.ownPane(req.Pane), ok, target, n.IssueReadonlyReports,
 		func(token, pane, session string, grace time.Duration) bool {
 			return n.reissueReadonlyGrant(token, pane, session, grace, time.Now)
 		},

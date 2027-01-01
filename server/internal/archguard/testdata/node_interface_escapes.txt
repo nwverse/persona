@@ -5,7 +5,6 @@
 #
 # This list only loses lines: python3 scripts/ci/lower_baselines.py --only node-interface-escapes drops the ones that
 # are gone.
-agentexec/codex/codexspare.Port.Lock lock-method
 assistant.GateDeps.EditableCall any-result
 assistant.GateDeps.LockSkills lock-method
 assistant.GateDeps.UnlockSkills lock-method

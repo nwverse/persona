@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -112,7 +113,7 @@ func TestCodexDesktopWindowsRejectsUnmatchedProfile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, ".codex-global-state.json"), []byte(`{}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if newListRound().codexFacts().desktopAvailable(home) || codexdesktop.CodexDesktopAvailable(home) {
+	if newListRound().codexFacts().Available(home) || codexdesktop.CodexDesktopAvailable(home) {
 		t.Fatal("listing or sending advertised desktop delivery for an unmatched profile")
 	}
 }

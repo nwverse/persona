@@ -5,6 +5,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // codexHistoryPreviewThread returns the current physical key only when the App and
@@ -18,7 +19,7 @@ func codexHistoryPreviewThread(src codexdaemon.Source, t appdb.Thread) string {
 	}
 	segments, err := codexhistory.Segments(src.Home(), codexhistory.Thread{
 		ID: t.ID, Paginated: t.Paginated, RolloutPath: t.RolloutPath,
-	}, codexRolloutReader)
+	}, transcript.OpenRollout)
 	if err != nil || len(segments) < 2 {
 		return ""
 	}

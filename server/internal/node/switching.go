@@ -328,7 +328,7 @@ func (s switchSessions) Held(id string) switchflow.Held {
 		switchflow.HeldByGuest:     guest,
 		switchflow.HeldByVisitor:   n.sessionFlags().Visitor(id),
 		switchflow.HeldByAppServer: n.externalCodex(id),
-		switchflow.HeldAsCodex:     n.codexPath(id) != "",
+		switchflow.HeldAsCodex:     n.identityReader().Path(id) != "",
 		switchflow.HeldAsTraex:     n.traexPath(id) != "",
 		switchflow.HeldByRuntime:   h != nil || known,
 		switchflow.HeldUnread:      unread,

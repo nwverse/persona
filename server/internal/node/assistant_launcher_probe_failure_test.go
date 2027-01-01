@@ -73,7 +73,7 @@ func TestAssistantLauncherProbeFailureClosesStart(t *testing.T) {
 			if refused(err, true); agent != "" {
 				t.Fatalf("failed probe resolved to %q", agent)
 			}
-			refused(n.codexFunctionLauncher(t.Context(), "probe_failure", true), false)
+			refused(n.codexCommands().FunctionLauncher(t.Context(), "probe_failure", true), false)
 			_, err = nodeCall(t, n, "assistant.send", map[string]any{"launcher": "probe_failure", "cwd": filepath.Join(n.dir, "assistant"), "text": "hello", "model_fingerprint": "probe-test"})
 			refused(err, true)
 			_, err = n.spawnClaude("probe-refused", filepath.Join(n.dir, "assistant"), "probe_failure", false, false, cliExec())

@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"net"
 	"os"
 	"path/filepath"
@@ -14,6 +12,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/herdr"
@@ -666,9 +668,7 @@ func TestA2AAgentCallerEmptyEnvPanePIDFallbackAndBoundaries(t *testing.T) {
 		"another-agent": {PaneID: "w9:p9", Agent: "claude", ForegroundPID: 3900},
 		asstID:          {PaneID: "w8:p8", Agent: "codex", ForegroundPID: 3800},
 	})
-	n.codexPanePIDs = map[string]codexPanePID{
-		"w2:p2": {pid: 3200, start: "mark-3200", checked: time.Now()},
-	}
+	n.paneProcessesSeen.Remember("w2:p2", codexterminal.PanePID{PID: 3200, Start: "mark-3200", Checked: time.Now()})
 	n.processes.Register(asstID, "", testProc(agentexec.ProcessStart{}))
 	n.mu.Unlock()
 

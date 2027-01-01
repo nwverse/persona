@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
@@ -34,7 +36,7 @@ func ModelSourceLaunch(args []string) error {
 	cwd, _ := os.Getwd()
 	home, _ := os.UserHomeDir()
 	argv, env := modelswitch.CodexModelSource(args, env, cwd, home)
-	if err := guardCodexWritableSymlinks(context.Background(), argv, env, cwd, home); err != nil {
+	if err := codexterminal.GuardWritable(context.Background(), argv, env, cwd, home); err != nil {
 		return err
 	}
 	exe, env, err = codexstart.StartProgram(exe, true, env)

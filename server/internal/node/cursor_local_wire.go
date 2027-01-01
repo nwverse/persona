@@ -186,8 +186,8 @@ func (n *Node) cursorAnswer(ctx context.Context, session, id string, createdAt t
 		func(ctx context.Context, pane string) (string, error) {
 			return n.readPane(ctx, pane, "visible", 60)
 		}, n.execution().Writes(), n.paneIO(), &n.workSent,
-		func(session, id string) { n.cx.hold(session, id) },
-		func(session, id string) { n.cx.dismiss(session, id) })
+		func(session, id string) { n.questionBook.Hold(session, id) },
+		func(session, id string) { n.questionBook.Dismiss(session, id) })
 	if err == nil {
 		n.notifySessionsSoon()
 	}

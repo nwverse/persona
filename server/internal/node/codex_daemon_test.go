@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask/codexdialog"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
@@ -155,14 +157,14 @@ func daemonQuestion(t *testing.T, n *Node, more string) string {
 // An async question of a joined thread is answered with the reply envelope as a message on the app-server.
 func TestCodexDaemonAsyncAnswer(t *testing.T) {
 	n, f, _, _ := daemonPane(t)
-	old := codexPoll
-	codexPoll = 10 * time.Millisecond
-	t.Cleanup(func() { codexPoll = old })
+	old := codexdialog.Poll
+	codexdialog.Poll = 10 * time.Millisecond
+	t.Cleanup(func() { codexdialog.Poll = old })
 	path := daemonQuestion(t, n, "")
 	n.codexPool.JoinPanes(context.Background(), n.codexPool.ObserveExits(&n.codexPanes))
 	waitFor(t, "joined", func() bool { return n.codexPool.Joined(remoteRaw) })
-	cards := n.codexCardsNow(context.Background(), "")
-	if len(cards) != 1 || !cards[0].ask.Async {
+	cards := n.codexQuestions().Open(context.Background(), "")
+	if len(cards) != 1 || !cards[0].Ask.Async {
 		t.Fatalf("cards %+v", cards)
 	}
 	go func() { // the app-server records the reply as the user's message
@@ -173,7 +175,7 @@ func TestCodexDaemonAsyncAnswer(t *testing.T) {
 			appendLine(t, path, cxUserLine(inputText(s[0])))
 		}
 	}()
-	err := n.codexAnswer(context.Background(), remoteRaw, cards[0].ix.ID, proto.Resolution{Answers: map[string]string{"Which color should the banner be?": "Blue"}})
+	err := n.codexAnswer(context.Background(), remoteRaw, cards[0].Interaction.ID, proto.Resolution{Answers: map[string]string{"Which color should the banner be?": "Blue"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,15 +193,15 @@ func TestCodexDaemonBusyAnswerSteersWithoutQueueOrTerminal(t *testing.T) {
 			if mode == "explicit interrupt" {
 				method = "turn/start"
 			}
-			old := codexPoll
-			codexPoll = 10 * time.Millisecond
-			t.Cleanup(func() { codexPoll = old })
+			old := codexdialog.Poll
+			codexdialog.Poll = 10 * time.Millisecond
+			t.Cleanup(func() { codexdialog.Poll = old })
 			path := daemonQuestion(t, n, "\n"+`{"type":"event_msg","payload":{"type":"task_started","turn_id":"busy-turn"}}`)
 			n.codexPool.JoinPanes(context.Background(), n.codexPool.ObserveExits(&n.codexPanes))
 			waitFor(t, "joined", func() bool { return n.codexPool.Joined(remoteRaw) })
 			fixtureTurn(c, remoteRaw, "busy-turn")
-			cards := n.codexCardsNow(context.Background(), "")
-			if len(cards) != 1 || !cards[0].ask.Async {
+			cards := n.codexQuestions().Open(context.Background(), "")
+			if len(cards) != 1 || !cards[0].Ask.Async {
 				t.Fatalf("cards %+v", cards)
 			}
 			if mode == "explicit interrupt" {
@@ -226,10 +228,10 @@ func TestCodexDaemonBusyAnswerSteersWithoutQueueOrTerminal(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			if !cards[0].ix.CanAnswerWorking {
+			if !cards[0].Interaction.CanAnswerWorking {
 				t.Fatal("joined async card cannot answer while working")
 			}
-			err := n.codexAnswerAtDelivery(ctx, remoteRaw, cards[0].ix.ID, cards[0].ix.CreatedAt, resolution, true, true)
+			err := n.answerInteraction(ctx, remoteRaw, cards[0].Interaction.ID, cards[0].Interaction.CreatedAt, resolution, true, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -245,7 +247,7 @@ func TestCodexDaemonBusyAnswerSteersWithoutQueueOrTerminal(t *testing.T) {
 			if f.Count("thread/queue/add") != 0 || f.Count("turn/start") != wantStart || f.Count("turn/interrupt") != wantInterrupt || f.Count("turn/steer") != wantSteer {
 				t.Fatal("answer queued, restarted or interrupted the turn")
 			}
-			_ = n.codexAnswerAtDelivery(ctx, remoteRaw, cards[0].ix.ID, cards[0].ix.CreatedAt, resolution, true, true)
+			_ = n.answerInteraction(ctx, remoteRaw, cards[0].Interaction.ID, cards[0].Interaction.CreatedAt, resolution, true, true)
 			if f.Count(method) != 1 {
 				t.Fatal("duplicate answer delivery")
 			}

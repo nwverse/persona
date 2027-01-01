@@ -84,7 +84,8 @@ func TestCodexEffortInheritedRunsTheCodexCLI(t *testing.T) {
 			shim: "#!/bin/sh\nexport CODEX_HOME=/elsewhere\n" + codexShim[len("#!/bin/sh\n"):], cli: machO,
 		}, links: map[string]string{"bin/codex": shim}},
 		{name: "a shim without the CLI", files: map[string]string{shim: codexShim}, links: map[string]string{"bin/codex": shim}},
-		{name: "no codex on PATH"},
+		// A global npm installation may also put codex in /usr/bin.
+		{name: "no codex on PATH", rc: `PATH="$HOME/bin"`},
 		{name: "a wrapper only in the engine's panes, elsewhere", files: map[string]string{"bin/codex": machO, "wrap/codex": wrapper}, rc: inPanes, inherit: true},
 		{name: "a wrapper the engine's panes put first", files: map[string]string{"bin/codex": machO, "wrap/codex": wrapper}, rc: inPanes,
 			pane: codexPaneEnv(&herdrHost{})},
@@ -112,7 +113,7 @@ func TestCodexEffortInheritedRunsTheCodexCLI(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if got := n.codexEffortInherited(context.Background(), []string{"codex"}, tc.pane, filepath.Join(home, "repo"), "high"); got != tc.inherit {
+				if got := n.codexCommands().EffortInherited(context.Background(), []string{"codex"}, tc.pane, filepath.Join(home, "repo"), "high"); got != tc.inherit {
 					t.Fatalf("inherited %v, want %v", got, tc.inherit)
 				}
 			})
@@ -131,7 +132,7 @@ func TestCodexEffortInheritedChecksACodexByItsPath(t *testing.T) {
 	native := writeExecutable(t, filepath.Join(home, "native", "codex"), machO)
 	script := writeExecutable(t, filepath.Join(home, "wrap", "codex"), "#!/bin/sh\nexec "+native+" --profile other \"$@\"\n")
 	for exe, want := range map[string]bool{native: true, script: false, filepath.Join(home, "missing", "codex"): false} {
-		if got := n.codexEffortInherited(context.Background(), []string{exe}, nil, filepath.Join(home, "repo"), "high"); got != want {
+		if got := n.codexCommands().EffortInherited(context.Background(), []string{exe}, nil, filepath.Join(home, "repo"), "high"); got != want {
 			t.Errorf("%s: inherited %v, want %v", exe, got, want)
 		}
 	}

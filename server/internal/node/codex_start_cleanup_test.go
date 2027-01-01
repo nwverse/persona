@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -35,7 +37,7 @@ func TestCodexStalledStartClosesBeforeRetry(t *testing.T) {
 	if got := strings.Join(lifecycle, ","); got != "tab.create,tab.close,tab.create,tab.close" {
 		t.Fatalf("a retry opened beside an abandoned pane: %s", got)
 	}
-	if len(n.codexAbandoned) != 0 {
+	if n.failedStarts.Pending("") != 0 {
 		t.Fatal("closed panes remain pending")
 	}
 }
@@ -54,14 +56,14 @@ func TestCodexStalledCleanupFailureBlocksAnotherTab(t *testing.T) {
 	}
 	f.reply("tab.close", map[string]any{})
 	_, _ = request(t, n, "session.start", map[string]any{"cwd": "~/proj", "launcher": "codex", "prompt": "do the task"})
-	if got := len(f.trace("tab.create")); got != 2 || len(n.codexAbandoned) != 0 {
-		t.Fatalf("cleanup did not release retry: %d tabs, %d pending", got, len(n.codexAbandoned))
+	if got := len(f.trace("tab.create")); got != 2 || n.failedStarts.Pending("") != 0 {
+		t.Fatalf("cleanup did not release retry: %d tabs, %d pending", got, n.failedStarts.Pending(""))
 	}
 }
 
 func TestCodexCancelledWaitStillCloses(t *testing.T) {
 	n, f := stalledCodexNode(t)
-	codexStartWait = time.Minute
+	codexterminal.StartWait = time.Minute
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	f.after(func(c herdrCall) {
@@ -69,11 +71,11 @@ func TestCodexCancelledWaitStillCloses(t *testing.T) {
 			cancel()
 		}
 	})
-	_, err := n.startCodex(ctx, n.defaultHost().(host.Launcher), filepath.Join(filepath.Dir(n.dir), "proj"), "codex", []string{"codex"}, modelExecution{}, "do the task", "w1", "", "")
+	_, err := n.codexStarter().Launch(ctx, n.defaultHost().(host.Launcher), filepath.Join(filepath.Dir(n.dir), "proj"), "codex", []string{"codex"}, modelExecution{}, "do the task", "w1", "", "")
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancellation lost: %v", err)
 	}
-	if len(f.trace("tab.close")) != 1 || len(n.codexAbandoned) != 0 {
+	if len(f.trace("tab.close")) != 1 || n.failedStarts.Pending("") != 0 {
 		t.Fatal("cancelled request prevented cleanup")
 	}
 }
@@ -86,8 +88,8 @@ func TestCodexRetryAfterAbandonedPaneWasRemoved(t *testing.T) {
 			_, _ = request(t, n, "session.start", map[string]any{"cwd": "~/proj", "launcher": "codex", "prompt": "do the task"})
 			f.reply("tab.close", herdrFail{Code: missing, Message: "already gone"})
 			_, _ = request(t, n, "session.start", map[string]any{"cwd": "~/proj", "launcher": "codex", "prompt": "do the task"})
-			if len(f.trace("tab.create")) != 2 || len(n.codexAbandoned) != 0 {
-				t.Fatalf("gone pane blocked retry: %d tabs, %d pending", len(f.trace("tab.create")), len(n.codexAbandoned))
+			if len(f.trace("tab.create")) != 2 || n.failedStarts.Pending("") != 0 {
+				t.Fatalf("gone pane blocked retry: %d tabs, %d pending", len(f.trace("tab.create")), n.failedStarts.Pending(""))
 			}
 		})
 	}
@@ -106,8 +108,8 @@ func TestCodexCleanupNeedsFreshProofPaneIsGone(t *testing.T) {
 				f.reply("session.snapshot", snapshot(nil, nil, nil, []any{shellPane("w1:p2", "w1:t3", "w1", "", "")}))
 			}
 			_, err := request(t, n, "session.start", map[string]any{"cwd": "~/proj", "launcher": "codex", "prompt": "do the task"})
-			if code, _ := refusalOf(t, err); code != proto.CodeAgentStartStalled || len(f.trace("tab.create")) != 1 || len(n.codexAbandoned) != 1 {
-				t.Fatalf("uncertain cleanup released retry: %v, %d tabs, %d pending", err, len(f.trace("tab.create")), len(n.codexAbandoned))
+			if code, _ := refusalOf(t, err); code != proto.CodeAgentStartStalled || len(f.trace("tab.create")) != 1 || n.failedStarts.Pending("") != 1 {
+				t.Fatalf("uncertain cleanup released retry: %v, %d tabs, %d pending", err, len(f.trace("tab.create")), n.failedStarts.Pending(""))
 			}
 		})
 	}

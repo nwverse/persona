@@ -6,6 +6,9 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
+	"github.com/nwverse/persona/server/internal/nodeclient"
+
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -91,4 +94,8 @@ func (g codexApprovals) MemoryRefusal(id, origin string, paths []string, grantRo
 }
 func (g codexApprovals) Ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
 	return g.n.askCodexOwner(ctx, g.c, ix)
+}
+
+func (n *Node) codexBoundaryCommand(key string) string {
+	return codexhooks.CommandLineFor(n.dir, n.bin, nodeclient.CodexBoundaryCommand) + " " + key
 }

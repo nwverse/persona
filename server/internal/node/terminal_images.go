@@ -13,11 +13,11 @@ func (n *Node) RefreshPaneAfterExit(pane string, herdrOnly bool) {
 	h, _ := n.hosts.Pane(pane)
 	if h, ok := h.(*herdrHost); ok {
 		h.NamedSessions().EvictPane(pane)
-		n.codexWaitEnded(n.panes.EvictPane(n.paneGrants(), pane))
+		n.waitDriver().Ended(n.panes.EvictPane(n.paneGrants(), pane))
 	} else if herdrOnly {
 		return
 	} else {
-		n.codexWaitEnded(n.panes.EvictAgent(n.paneGrants(), pane))
+		n.waitDriver().Ended(n.panes.EvictAgent(n.paneGrants(), pane))
 	}
 	n.panesChanged()
 	n.notifySessionsSoon()

@@ -130,12 +130,3 @@ func TestClaudeTerminalSpeed(t *testing.T) {
 		t.Fatalf("only enable and disable should go to Claude: %v", sent)
 	}
 }
-
-func TestTerminalSpeedConfirmation(t *testing.T) {
-	refused := "■ Speed 'ultrafast' is unavailable for example. Available: standard, priority."
-	target := codexTerminalSettings{tier: "ultrafast"}
-	if codexTerminalOutcome(refused, refused, target) != nil ||
-		codexTerminalOutcome(refused, refused+"\n"+refused, target) == nil {
-		t.Fatal("did not distinguish current runtime refusals from old screen text")
-	}
-}

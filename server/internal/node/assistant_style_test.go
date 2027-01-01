@@ -341,7 +341,7 @@ func TestStyleInstructionsNeverReachAnAgentStart(t *testing.T) {
 	if st, ok := recordtest.Get(n.state, s.SessionID); !ok || st.StyleInstructions != "" || st.TaskInstructions != rules {
 		t.Fatalf("an Agent's state = %+v", st)
 	}
-	if raw, err := os.ReadFile(n.codexPath(s.SessionID)); err == nil && strings.Contains(string(raw), "tone-card") {
+	if raw, err := os.ReadFile(n.identityReader().Path(s.SessionID)); err == nil && strings.Contains(string(raw), "tone-card") {
 		t.Fatal("the card reached an Agent's transcript")
 	}
 }

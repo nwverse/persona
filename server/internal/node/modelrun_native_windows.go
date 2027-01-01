@@ -18,7 +18,7 @@ func (n *Node) nativeModelRunCodexCommand(ctx context.Context, launcher string, 
 	if !ok {
 		return nil, false, nil
 	}
-	if codexReadonlyConflict(codexwrapper.CodexArgvSkipAssignments(words)) {
+	if codexwrapper.CodexReadonlyConflict(codexwrapper.CodexArgvSkipAssignments(words)) {
 		return nil, true, errors.New("model.run: cannot isolate Codex launcher")
 	}
 	spec, handled, err := modelpool.BuildNativeCodexSpec(words, args, os.Environ(), func(name string) string { return agentPrograms.OnDisk(name) })

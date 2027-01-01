@@ -679,6 +679,7 @@ func withFakeHub(t *testing.T, n *Node) *fakeHub {
 
 func codexTestNode(t testing.TB) *Node {
 	n, _ := testNode(t)
+	n.runtimes = newRuntimeDir()
 
 	resetSettingsBook(n)
 	n.transcriptMetaCache.ClearMetaAndScans()

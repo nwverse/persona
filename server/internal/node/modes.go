@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
@@ -335,7 +337,7 @@ type conversationRuntime struct {
 }
 
 func (r conversationRuntime) BarsCodexMode(ctx context.Context, execution modelswitch.Execution) bool {
-	return r.mode == proto.ModeBypass && codexModeIsReadOnly(r.st.AppMode()) || r.n.codexMainBarred(ctx, execution, r.st, r.proc)
+	return r.mode == proto.ModeBypass && codex.ModeIsReadOnly(r.st.AppMode()) || r.n.codexMainBarred(ctx, execution, r.st, r.proc)
 }
 
 // EditBlocked does not count Codex's background terminals as work, unless the mode needs a new process: that one
@@ -740,7 +742,7 @@ func (n *Node) updateTerminalModes(ctx context.Context, e *modesEdit) error {
 	if mode != "" && n.isReadonlyProtected(nil, id) {
 		return modelpool.ReadonlyModesRefused(ctx)
 	}
-	if n.codexPath(id) != "" || n.traexPath(id) != "" { // not driven through an app-server: no way to set either
+	if n.identityReader().Path(id) != "" || n.traexPath(id) != "" { // not driven through an app-server: no way to set either
 		return sessionexec.Refusal("modes_unsupported", "Codex / TRAE CLI 的会话不支持在手机上改权限模式和思考强度", nil)
 	}
 	if e.queued == nil && mode == "" {
@@ -919,7 +921,7 @@ func (n *Node) saveStoppedClaudeSettings(ctx context.Context, id, model, mode, e
 	if !validID(id) || model == "" && mode == "" && effort == "" || notOrdinary() {
 		return false, false, nil
 	}
-	if _, outside := n.outsideClaude(id); outside || n.externalCodex(id) || n.codexPath(id) != "" || n.traexPath(id) != "" {
+	if _, outside := n.outsideClaude(id); outside || n.externalCodex(id) || n.identityReader().Path(id) != "" || n.traexPath(id) != "" {
 		return false, false, nil
 	}
 	if h, _, known := n.runtimes.Belongs(id); h != nil || known {

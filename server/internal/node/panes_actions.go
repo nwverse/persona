@@ -232,7 +232,7 @@ func adoptedPane(ctx context.Context) *host.Created {
 	return a.created
 }
 
-// paneShells are the shells that read what a start types (typedHerdrAgent): the programs in front of the pane the
+// paneShells are the shells that read what a start types (classic.TypedHerdrAgent): the programs in front of the pane the
 // user picked, else the shell the host opened, falling back to herdr's shell when the host does not report one.
 func paneShells(ctx context.Context, created *host.Created) []string {
 	if a, ok := ctx.Value(adoptedPaneKey{}).(adopted); ok {
@@ -469,4 +469,14 @@ func (n *Node) gitOp(ctx context.Context, dir, op string) (proto.PaneGitResult, 
 		return res, errors.New("op must be fetch, pull or push")
 	}
 	return res, nil
+}
+
+// paneOf is the pane bound to session id, "" for none.
+func (n *Node) paneOf(id string) string {
+	for pane, sid := range n.panes.View().All() {
+		if sid == id {
+			return pane
+		}
+	}
+	return ""
 }

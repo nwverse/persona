@@ -19,6 +19,11 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask/codexdialog"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelhttp"
@@ -116,8 +121,8 @@ func serveFakeCodexAppServer(t *testing.T, openThread func() *nodekit.CodexError
 	codexapptest.Serve(t, openThread, func(path, thread, cwd string) {
 		writeOfflineAssistantHeaderAt(t, path, thread, cwd, nil)
 	}, func(home, id string) (string, string) {
-		path := rolloutPath(home, id)
-		return path, rolloutThreadID(home, path)
+		path := codexhistory.RolloutPath(home, id)
+		return path, codexhistory.RolloutThreadID(home, path)
 	})
 }
 
@@ -363,9 +368,9 @@ func setupTaskCodexCLI(t *testing.T, n *Node) string {
 // withShortCodexWaits shortens how long a Codex start waits for its thread and how long a switch looks for a late one.
 func withShortCodexWaits(t *testing.T, start, late time.Duration) {
 	t.Helper()
-	oldStart, oldLate := codexStartWait, lateCodexWait
-	codexStartWait, lateCodexWait = start, late
-	t.Cleanup(func() { codexStartWait, lateCodexWait = oldStart, oldLate })
+	oldStart, oldLate := codexterminal.StartWait, lateCodexWait
+	codexterminal.StartWait, lateCodexWait = start, late
+	t.Cleanup(func() { codexterminal.StartWait, lateCodexWait = oldStart, oldLate })
 }
 
 // codexSwitchNode is switchNode after a switch to Codex: Claude Code session sidA (its transcript in ~/proj, its
@@ -391,10 +396,10 @@ func codexSwitchNode(t *testing.T) (n *Node, f *fakeHerdr, home, cwd string, unt
 // codexComesUp plays Codex in pane: once codex-start is typed there, it keeps what the file held (the words, message
 // and directory), and, when up, the thread shows: a new one (switchedThread, its rollout beginning with the file's
 // message) or the one resumed, listed in the pane from then on.
-func codexComesUp(t *testing.T, f *fakeHerdr, home, pane string, up bool) func() []codexStartFile {
+func codexComesUp(t *testing.T, f *fakeHerdr, home, pane string, up bool) func() []codexstart.StartFile {
 	t.Helper()
 	var mu sync.Mutex
-	var files []codexStartFile
+	var files []codexstart.StartFile
 	f.after(func(c herdrCall) {
 		if c.Method != "pane.send_input" || str(c.Params["pane_id"]) != pane {
 			return
@@ -403,7 +408,7 @@ func codexComesUp(t *testing.T, f *fakeHerdr, home, pane string, up bool) func()
 		if path == "" {
 			return
 		}
-		var file codexStartFile
+		var file codexstart.StartFile
 		if b, err := os.ReadFile(path); err != nil || json.Unmarshal(b, &file) != nil {
 			return
 		}
@@ -421,10 +426,10 @@ func codexComesUp(t *testing.T, f *fakeHerdr, home, pane string, up bool) func()
 		}
 		f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("codex", thread, proto.StatusIdle, pane, "w1:t1", "w1", file.Dir, "")}, nil))
 	})
-	return func() []codexStartFile {
+	return func() []codexstart.StartFile {
 		mu.Lock()
 		defer mu.Unlock()
-		return append([]codexStartFile(nil), files...)
+		return append([]codexstart.StartFile(nil), files...)
 	}
 }
 
@@ -508,7 +513,7 @@ func event(typ string) string {
 }
 
 // resumeFile answers the tab the resume opens: it records what codex-start was given and lists the Codex in its pane.
-func resumeFile(f *fakeHerdr, cwd string) func() codexStartFile {
+func resumeFile(f *fakeHerdr, cwd string) func() codexstart.StartFile {
 	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}})
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
@@ -516,7 +521,7 @@ func resumeFile(f *fakeHerdr, cwd string) func() codexStartFile {
 	// startup failure can still replace this screen on their own fake host.
 	f.setScreen("w1:p2", cxReady)
 	var mu sync.Mutex
-	var file codexStartFile
+	var file codexstart.StartFile
 	f.after(func(c herdrCall) {
 		if c.Method != "pane.send_input" {
 			return
@@ -529,7 +534,7 @@ func resumeFile(f *fakeHerdr, cwd string) func() codexStartFile {
 			f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("codex", "", proto.StatusWorking, "w1:p2", "w1:t2", "w1", cwd, "")}, nil))
 		}
 	})
-	return func() codexStartFile { mu.Lock(); defer mu.Unlock(); return file }
+	return func() codexstart.StartFile { mu.Lock(); defer mu.Unlock(); return file }
 }
 
 func stalledCodexNode(t *testing.T) (*Node, *fakeHerdr) {
@@ -542,9 +547,9 @@ func stalledCodexNode(t *testing.T) (*Node, *fakeHerdr) {
 	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
 	f.reply("agent.get", map[string]any{"agent": agentOf("codex", "", proto.StatusBlocked, "w1:p2", "w1:t2", "w1", cwd, "")})
 	f.setScreen("w1:p2", "Codex is waiting for setup\n")
-	old := codexStartWait
-	codexStartWait = 0
-	t.Cleanup(func() { codexStartWait = old })
+	old := codexterminal.StartWait
+	codexterminal.StartWait = 0
+	t.Cleanup(func() { codexterminal.StartWait = old })
 	return n, f
 }
 
@@ -600,12 +605,12 @@ func codexWaitHerdr(t *testing.T) (*Node, *fakeHerdr, string, *[]string) {
 
 func withCodexWaits(t *testing.T) {
 	t.Helper()
-	oldTick, oldBox, oldFirst, oldGone, oldStartPoll, oldPause := codexWaitTick, codexBoxWait, codexFirstWait, codexWaitGone, codexStartPoll, codexDialogPause
-	codexWaitTick, codexBoxWait, codexFirstWait, codexWaitGone = time.Hour, 5*time.Second, 5*time.Second, 2
-	codexStartPoll, codexDialogPause = 20*time.Millisecond, 20*time.Millisecond
+	oldTick, oldBox, oldFirst, oldGone, oldStartPoll, oldPause := codexterminal.WaitTick, codexterminal.BoxWait, codexterminal.FirstWait, codexterminal.WaitGone, codexterminal.StartPoll, codexdialog.DialogPause
+	codexterminal.WaitTick, codexterminal.BoxWait, codexterminal.FirstWait, codexterminal.WaitGone = time.Hour, 5*time.Second, 5*time.Second, 2
+	codexterminal.StartPoll, codexdialog.DialogPause = 20*time.Millisecond, 20*time.Millisecond
 	t.Cleanup(func() {
-		codexWaitTick, codexBoxWait, codexFirstWait, codexWaitGone = oldTick, oldBox, oldFirst, oldGone
-		codexStartPoll, codexDialogPause = oldStartPoll, oldPause
+		codexterminal.WaitTick, codexterminal.BoxWait, codexterminal.FirstWait, codexterminal.WaitGone = oldTick, oldBox, oldFirst, oldGone
+		codexterminal.StartPoll, codexdialog.DialogPause = oldStartPoll, oldPause
 	})
 }
 
@@ -636,15 +641,7 @@ func writeWaitRollout(t *testing.T, home, cwd, thread string, at time.Time, firs
 }
 
 func clearRolloutCache(home string) {
-	rolloutCaches.Lock()
-	for h, c := range rolloutCaches.byHome {
-		if h == home || strings.HasPrefix(h, home) || strings.HasPrefix(home, h) {
-			c.lock("test-expire-waiting-rollouts")
-			c.at = time.Time{}
-			c.unlock()
-		}
-	}
-	rolloutCaches.Unlock()
+	codexhistory.Expire(home, false)
 }
 
 const (
@@ -672,9 +669,9 @@ func cxBox(text string) string {
 // codexNode is a node on a fake herdr with one live Codex session whose rollout holds lines.
 func codexNode(t *testing.T, status string, lines ...string) (*Node, *fakeHerdr, string) {
 	t.Helper()
-	oldStep, oldPoll, oldConfirm := codexStep, codexPoll, codexConfirm
-	codexStep, codexPoll, codexConfirm = 5*time.Millisecond, 10*time.Millisecond, time.Second
-	t.Cleanup(func() { codexStep, codexPoll, codexConfirm = oldStep, oldPoll, oldConfirm })
+	oldStep, oldPoll, oldConfirm := codexdialog.Step, codexdialog.Poll, codexdialog.Confirm
+	codexdialog.Step, codexdialog.Poll, codexdialog.Confirm = 5*time.Millisecond, 10*time.Millisecond, time.Second
+	t.Cleanup(func() { codexdialog.Step, codexdialog.Poll, codexdialog.Confirm = oldStep, oldPoll, oldConfirm })
 	n, f, home := herdrNode(t)
 	day := time.Now()
 	dir := filepath.Join(home, ".codex", "sessions", day.Format("2006"), day.Format("01"), day.Format("02"))

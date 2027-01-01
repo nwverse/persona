@@ -14,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
-	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -289,17 +288,9 @@ func (n *Node) startAsyncIn(kind, id, cwd, launcher, prompt, workspaceID, mode, 
 	if n.starts.get(id) != nil {
 		return nil, fmt.Errorf("session %s is already starting", id)
 	}
-	cwd, launcher, err := n.checkStart(cwd, launcher, "", mode, effort, "")
+	cwd, launcher, err := n.checkAsyncStart(cwd, launcher, mode, effort)
 	if err != nil {
 		return nil, err
-	}
-	if err := n.codexFunctionLauncher(context.Background(), launcher, false); err != nil {
-		return nil, err
-	}
-	if _, ok := n.codexLauncher(context.Background(), launcher); ok {
-		// Codex picks its thread's id when it gets the first message: there is no id to answer with yet. The app
-		// starts a Codex with its first message and waits (codex_start.go).
-		return nil, sessionexec.Refusal("codex_needs_prompt", "新建 Codex 会话要连第一条消息一起发（更新 App 后再试）。", nil)
 	}
 	now := time.Now().UTC()
 	spec := &startSpec{kind: kind, cwd: cwd, launcher: launcher, prompt: prompt, workspaceID: workspaceID, mode: mode,
@@ -365,4 +356,12 @@ func (n *Node) runAsyncStart(ctx context.Context, id string, r *startRec) *proto
 		n.notifySessions()
 	}()
 	return &s
+}
+
+func (n *Node) checkAsyncStart(cwd, launcher, mode, effort string) (string, string, error) {
+	cwd, launcher, err := n.checkStart(cwd, launcher, "", mode, effort, "")
+	if err != nil {
+		return "", "", err
+	}
+	return cwd, launcher, n.codexCommands().CheckAsync(context.Background(), launcher)
 }

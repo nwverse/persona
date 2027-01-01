@@ -4,11 +4,12 @@ package node
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
@@ -298,7 +299,7 @@ func TestCodexVisibleApprovalWithQuestionHistoryAndActivityKeepsBlocked(t *testi
 	if row := paneRow(t, n, sid); row.Status != proto.StatusBlocked {
 		t.Fatalf("visible approval with rollout activity: got %s, want blocked", row.Status)
 	}
-	if !n.cx.hasApproval(sid) {
+	if !n.questionBook.HasApproval(sid) {
 		t.Fatal("expected screen check to record active approval")
 	}
 
@@ -307,11 +308,11 @@ func TestCodexVisibleApprovalWithQuestionHistoryAndActivityKeepsBlocked(t *testi
 	if err := os.WriteFile(rollout, []byte(body+askLine), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cards := n.codexCardsNow(context.Background(), "")
+	cards := n.codexQuestions().Open(context.Background(), "")
 	if len(cards) == 0 {
 		t.Fatal("expected open question card")
 	}
-	if !n.cx.hasApproval(sid) {
+	if !n.questionBook.HasApproval(sid) {
 		t.Fatal("open rollout question cleared cached approval without reading the screen")
 	}
 }

@@ -284,7 +284,7 @@ var nodeIDMints = map[string]string{
 	"ccplugin.Delivery.Send":                     "a message to Claude Code's channel plugin",
 	"ccplugin.Delivery.Settings":                 "a message to Claude Code's channel plugin",
 	"Node.prepareClaudeTakeover":                 "a takeover's token (the takeover resumes the session's own id)",
-	"Node.prepareCodexTakeover":                  "a takeover's token (the takeover resumes the session's own id)",
+	"codexhandoff.Driver.Prepare":                "a takeover's token (the takeover resumes the session's own id)",
 	"Node.runtimeAsk":                            "a runtime's question's key",
 	"Node.sourceClaudeSettingsFor":               "a settings file's name",
 	"Node.startClaude":                           "an interactive bridge launch that owns stdin inputs, not a session",
@@ -313,6 +313,7 @@ var nodeIDMintDirs = []struct{ dir, prefix string }{
 	{filepath.Join("..", "node", "hooks"), "hooks."},
 	{filepath.Join("..", "node", "agentexec", "codex", "codexdaemon"), "codexdaemon."},
 	{filepath.Join("..", "node", "agentexec", "codex", "codexdesktop"), "codexdesktop."},
+	{filepath.Join("..", "node", "agentexec", "codex", "codextakeover", "codexhandoff"), "codexhandoff."},
 }
 
 // TestEveryIDTheNodeMakesIsListed: see nodeIDMints.

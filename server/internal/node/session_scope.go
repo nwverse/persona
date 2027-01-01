@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/transcript"
+
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -97,7 +99,7 @@ func (n *Node) scopedTranscriptAllows(path string) bool {
 		return false
 	}
 	defer f.Close()
-	reader, closeReader, err := codexRolloutReader(f)
+	reader, closeReader, err := transcript.OpenRollout(f)
 	if err != nil {
 		return false
 	}

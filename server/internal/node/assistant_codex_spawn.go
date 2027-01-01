@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sync/atomic"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexspare"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -235,20 +237,14 @@ func (n *Node) realDir(dir string) string {
 	return real
 }
 
-// codexSparePort is one send's access to the node primitives codexspare needs
-// to reconcile a fresh Codex cold start after a recycled adopted spare.
-type codexSparePort struct{ n *Node }
-
-func (p codexSparePort) AbandonFreshStart(id string) {
-	p.n.state.AbandonStart(id)
-	p.n.mu.Lock()
-	p.n.localTranscripts.Paths().Delete(id)
-	p.n.settings.Delete(id)
-	p.n.mu.Unlock()
-	p.n.ultracodeBook.Forget(id)
+func (n *Node) abandonFreshStart(id string) {
+	n.state.AbandonStart(id)
+	n.mu.Lock()
+	n.localTranscripts.Paths().Delete(id)
+	n.settings.Delete(id)
+	n.mu.Unlock()
+	n.ultracodeBook.Forget(id)
 }
-
-func (p codexSparePort) Lock(id string) func() { return p.n.assistantExec().Life().Take(id) }
 
 // codexCommandDeps adapts the node's launcher registry and shell lookup to
 // the Codex command builder.
@@ -274,4 +270,19 @@ func (d codexCommandDeps) LaunchArgv(provider proto.ManagedLauncher, args []stri
 func (d codexCommandDeps) ShellFlag(shell string) string { return shellFlag(shell) }
 func (d codexCommandDeps) AppServerScript(launcher string) string {
 	return d.n.codexAppServerScript(launcher)
+}
+
+func (n *Node) coldAssistantID(resume bool, agent, id string) string {
+	start, abandoned := codexspare.BeforeColdStart(resume, agent, id)
+	if abandoned != "" {
+		n.abandonFreshStart(abandoned)
+	}
+	return start
+}
+
+func spawnedAssistantID(p *nodeassistant.Process, id, locked string) (string, bool) {
+	if id == "" {
+		id = p.ID()
+	}
+	return id, codexspare.NeedsFinalLock(locked, id)
 }

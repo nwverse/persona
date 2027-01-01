@@ -47,6 +47,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask/codexdialog"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/orcart"
@@ -88,13 +89,14 @@ func TestOrcaCodexLiveMultilineSend(t *testing.T) {
 	defer cancel()
 
 	n, _, _ := herdrNode(t)
-	n.codexPaste = codexstart.DefaultPasteTiming() // the fixture leaves the paste to the host; this is the real terminal
+	timing := codexstart.DefaultPasteTiming() // the fixture leaves the paste to the host; this is the real terminal
 	if os.Getenv("PERSONA_LIVE_TIMED_ENTER") == "1" {
-		n.codexPaste.Waits = false // the hosts' paste and timed Enter, as before #19710
+		timing.Waits = false // the hosts' paste and timed Enter, as before #19710
 	}
 	if d, err := time.ParseDuration(os.Getenv("PERSONA_LIVE_SHOW_WAIT")); err == nil {
-		n.codexPaste.ShowBase, n.codexPaste.PerRune = d, 0 // a box that shows the paste later than this gets no Enter
+		timing.ShowBase, timing.PerRune = d, 0 // a box that shows the paste later than this gets no Enter
 	}
+	n.composerInput = codexdialog.NewInput(timing)
 	oc := &orcart.Client{MetaPath: meta}
 	st, err := oc.Probe(ctx)
 	if err != nil {
@@ -169,7 +171,7 @@ func TestOrcaCodexLiveMultilineSend(t *testing.T) {
 		taken = liveRolloutHas(marker, began)
 		return taken
 	})
-	s, _ := n.codexScreen(ctx, pane)
+	s, _ := n.composer().Screen(ctx, pane)
 	t.Logf("after: Codex took the message (its rollout has it): %v; screen view %q, draft %q", taken, s.View, s.Draft)
 	t.Logf("screen:\n%s", liveScreen(ctx, n, pane))
 	switch os.Getenv("PERSONA_LIVE_WANT") {
@@ -215,14 +217,14 @@ func liveSteps(ctx context.Context, t *testing.T, n *Node, h *orcaHost, pane hos
 		return err
 	}
 	sleepCtx(ctx, orcaPasteGap(msg)) // as orcaHost.Prompt waits before its enter
-	s, _ := n.codexScreen(ctx, pane.String())
+	s, _ := n.composer().Screen(ctx, pane.String())
 	t.Logf("after the paste and %s: view %q, draft %q\n%s", orcaPasteGap(msg), s.View, s.Draft, liveScreen(ctx, n, pane.String()))
 	if err := h.c.Send(ctx, term.Target(), "\r"); err != nil {
 		return err
 	}
-	for _, d := range []time.Duration{codexStep, time.Second, 3 * time.Second} {
+	for _, d := range []time.Duration{codexdialog.Step, time.Second, 3 * time.Second} {
 		sleepCtx(ctx, d)
-		s, _ = n.codexScreen(ctx, pane.String())
+		s, _ = n.composer().Screen(ctx, pane.String())
 		t.Logf("%s after the enter: view %q, draft %q\n%s", d, s.View, s.Draft, liveScreen(ctx, n, pane.String()))
 	}
 	if raw, err := h.c.Read(ctx, term.Target()); err == nil {
@@ -253,7 +255,7 @@ func liveCodexComposer(ctx context.Context, t *testing.T, n *Node, pane string) 
 				return false
 			}
 		}
-		s, err := n.codexScreen(ctx, pane)
+		s, err := n.composer().Screen(ctx, pane)
 		return err == nil && s.View == screen.CodexComposer && s.Draft == ""
 	})
 }

@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
@@ -78,7 +80,7 @@ func (n *Node) resumeInTerminal(ctx context.Context, cwd string, argv []string, 
 	}
 	defer os.RemoveAll(dir)
 	file := filepath.Join(dir, "start.json")
-	b, _ := json.Marshal(codexStartFile{Argv: nodekit.VisitorArgv(n.bin, id, argv, n.sessionFlags().Visitor)})
+	b, _ := json.Marshal(codexstart.StartFile{Argv: nodekit.VisitorArgv(n.bin, id, argv, n.sessionFlags().Visitor)})
 	if err := os.WriteFile(file, b, 0o600); err != nil {
 		return nil, err
 	}

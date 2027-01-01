@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
 	"github.com/nwverse/persona/server/internal/host"
 )
 
@@ -20,7 +22,7 @@ func TestCodexNativeStartupSkipsUpdateAndConfirmsCompletePrompt(t *testing.T) {
 		t.Run(fmt.Sprintf("partial=%v", partial), func(t *testing.T) {
 			n, f := stalledCodexNode(t)
 			withCodexWaits(t)
-			codexStartWait = time.Second
+			codexterminal.StartWait = time.Second
 			home := filepath.Dir(n.dir)
 			cwd := filepath.Join(home, "proj")
 			prompt := "Context 中文 🧪\n\nAll lines, quotes \" and $HOME stay literal.\nFinal line."
@@ -37,7 +39,7 @@ func TestCodexNativeStartupSkipsUpdateAndConfirmsCompletePrompt(t *testing.T) {
 					f.setScreen("w1:p2", cxReady)
 				}
 			})
-			session, err := n.startCodex(context.Background(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, modelExecution{}, prompt, "w1", "", "")
+			session, err := n.codexStarter().Launch(context.Background(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, modelExecution{}, prompt, "w1", "", "")
 			if partial {
 				if err == nil || len(f.trace("tab.close", "pane.close")) == 0 {
 					t.Fatalf("partial first message succeeded or left its pane: %+v %v", session, err)

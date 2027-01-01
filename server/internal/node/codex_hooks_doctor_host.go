@@ -4,7 +4,8 @@ import (
 	"context"
 	"os"
 	"slices"
-	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 
@@ -21,7 +22,14 @@ func (r codexHookRemote) Trust(ctx context.Context) ([]codexhooks.HooksListEntry
 	return r.remote.CodexHooksTrust(ctx, doctor.DoctorDialTimeout)
 }
 
-type codexHookSource struct{ n *Node }
+type codexHookSource struct {
+	n *Node
+	*codexhome.HomeIndex
+}
+
+func (n *Node) hookSource() codexHookSource {
+	return codexHookSource{n: n, HomeIndex: codexhooks.HomeProbes}
+}
 
 func (s codexHookSource) Homes() []string {
 	homes := s.n.codexPool.Inventory().Homes
@@ -50,15 +58,11 @@ func (s codexHookSource) Remotes() []doctor.HomeRemote {
 
 func (s codexHookSource) DefaultHome() string { return s.n.codexHome() }
 
-func (s codexHookSource) Probe(home string, deadline time.Time, read func() []string) ([]string, bool) {
-	return codexHookHomes.Probe(home, deadline, read)
-}
-
 func (n *Node) fixCodexHooks(_ context.Context) (bool, error) {
 	if n.sessionScope != nil || n.dir == "" || n.bin == "" {
 		return false, nil
 	}
-	source := codexHookSource{n: n}
+	source := n.hookSource()
 	homes := source.Homes()
 	if len(homes) == 0 {
 		home := n.codexHome()
@@ -71,13 +75,13 @@ func (n *Node) fixCodexHooks(_ context.Context) (bool, error) {
 }
 
 func codexHooksCheckFromNode(sock, home string) func(context.Context, i18n.Lang) (doctor.Check, bool) {
-	source := codexHookSource{n: &Node{home: home}}
+	source := (&Node{home: home}).hookSource()
 	return doctor.CodexHooksCheckFromNode(sock, home, source)
 }
 
 func codexHooksFixFor(home, dir, bin string) func(context.Context) (bool, error) {
 	return func(_ context.Context) (bool, error) {
-		source := codexHookSource{n: &Node{home: home, dir: dir, bin: bin}}
+		source := (&Node{home: home, dir: dir, bin: bin}).hookSource()
 		homes := source.Homes()
 		if len(homes) == 0 {
 			if st, err := os.Stat(source.DefaultHome()); err != nil || !st.IsDir() {

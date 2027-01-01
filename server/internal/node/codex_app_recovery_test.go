@@ -5,13 +5,16 @@ package node
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 
@@ -29,8 +32,8 @@ func writeCodexAppFinishedRollout(t *testing.T, codexHome, threadID, cwd string,
 
 func codexAppRecoveryNode(t *testing.T, listed bool, extraLines ...string) (*Node, *fakeHerdr, string, string) {
 	t.Helper()
-	codexResumes.Delete(startThread)
-	t.Cleanup(func() { codexResumes.Delete(startThread) })
+	codexhandoff.ClearUnconfirmed(startThread)
+	t.Cleanup(func() { codexhandoff.ClearUnconfirmed(startThread) })
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	codexHome := filepath.Join(home, ".codex")
@@ -91,8 +94,8 @@ func TestCodexAppIdleUnownedOffersContinueTakeoverAndResume(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return nil, nil }
-			plan, err := n.prepareCodexTakeover(context.Background(), startThread)
+			n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return nil, nil }}
+			plan, err := n.handoff().Prepare(context.Background(), startThread)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -109,16 +112,16 @@ func TestCodexAppIdleUnownedOffersContinueTakeoverAndResume(t *testing.T) {
 
 			// 2. Take over requires explicit confirmation that the App will no longer own the chat.
 			var sharedCalls int
-			n.takeovers.shared = func(context.Context, codexdaemon.Source) ([]string, error) {
+			n.writerSystem = sharedFixture{n.handoff().OS, func(context.Context, codexdaemon.Source) ([]string, error) {
 				sharedCalls++
 				return []string{"codex", "--remote", "unix:///shared/socket"}, nil
-			}
-			if _, err := n.commitCodexTakeover(context.Background(), startThread, plan.Token, false); refusalCode(err) != "codex_takeover_app_confirmation_required" || sharedCalls != 0 {
+			}}
+			if _, err := n.handoff().Commit(context.Background(), startThread, plan.Token, false); refusalCode(err) != "codex_takeover_app_confirmation_required" || sharedCalls != 0 {
 				t.Fatalf("unconfirmed App takeover = %v (sharedCalls=%d)", err, sharedCalls)
 			}
 
 			// Confirmed takeover resumes the thread in a Persona-managed terminal on the shared app-server.
-			plan, err = n.prepareCodexTakeover(context.Background(), startThread)
+			plan, err = n.handoff().Prepare(context.Background(), startThread)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -129,7 +132,7 @@ func TestCodexAppIdleUnownedOffersContinueTakeoverAndResume(t *testing.T) {
 					takeoverTestOwner(t, n)
 				}
 			})
-			session, err := n.commitCodexTakeover(context.Background(), startThread, plan.Token, true)
+			session, err := n.handoff().Commit(context.Background(), startThread, plan.Token, true)
 			if err != nil {
 				t.Fatalf("confirmed App takeover failed: %v", err)
 			}
@@ -165,15 +168,15 @@ func TestCodexAppRecoveryRefusesResumeWhenAppRunningOrLiveWriter(t *testing.T) {
 		}
 
 		// Continue in a new session still prepares safely.
-		n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return nil, nil }
-		plan, err := n.prepareCodexTakeover(context.Background(), startThread)
+		n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return nil, nil }}
+		plan, err := n.handoff().Prepare(context.Background(), startThread)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if plan.CanResume || plan.Reason != "app_running" || plan.Cwd != cwd || plan.ContinuationPrompt == "" {
 			t.Fatalf("running App plan = %+v", plan)
 		}
-		if _, err := n.commitCodexTakeover(context.Background(), startThread, plan.Token, true); refusalCode(err) != "codex_takeover_app_running" {
+		if _, err := n.handoff().Commit(context.Background(), startThread, plan.Token, true); refusalCode(err) != "codex_takeover_app_running" {
 			t.Fatalf("commit while App running = %v", err)
 		}
 		if _, err := request(t, n, "session.start", map[string]any{"resume_session_id": startThread}); refusalCode(err) != "codex_read_only" {
@@ -187,13 +190,13 @@ func TestCodexAppRecoveryRefusesResumeWhenAppRunningOrLiveWriter(t *testing.T) {
 	t.Run("app starts between prepare and commit", func(t *testing.T) {
 		n, f, _, _ := codexAppRecoveryNode(t, false)
 		codexHome := filepath.Join(n.home, ".codex")
-		n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return nil, nil }
-		n.takeovers.shared = func(context.Context, codexdaemon.Source) ([]string, error) {
+		n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return nil, nil }}
+		n.writerSystem = sharedFixture{n.handoff().OS, func(context.Context, codexdaemon.Source) ([]string, error) {
 			t.Fatal("shared daemon should not start when App is already running")
 			return nil, nil
-		}
+		}}
 		listSessions(t, n)
-		plan, err := n.prepareCodexTakeover(context.Background(), startThread)
+		plan, err := n.handoff().Prepare(context.Background(), startThread)
 		if err != nil || !plan.CanResume {
 			t.Fatalf("prepare = %+v err=%v", plan, err)
 		}
@@ -201,7 +204,7 @@ func TestCodexAppRecoveryRefusesResumeWhenAppRunningOrLiveWriter(t *testing.T) {
 			return []codexdiscovery.Process{{PID: 6060, Home: codexHome, Desktop: true}}
 		})
 
-		if _, err := n.commitCodexTakeover(context.Background(), startThread, plan.Token, true); refusalCode(err) != "codex_takeover_app_running" {
+		if _, err := n.handoff().Commit(context.Background(), startThread, plan.Token, true); refusalCode(err) != "codex_takeover_app_running" {
 			t.Fatalf("TOCTOU App start was not refused: %v", err)
 		}
 		if calls := f.trace("tab.create", "pane.send_input"); len(calls) != 0 {
@@ -248,8 +251,8 @@ func TestCodexAppRecoveryRefusesResumeWhenAppRunningOrLiveWriter(t *testing.T) {
 		n, _, _, _ := codexAppRecoveryNode(t, false)
 		listSessions(t, n)
 		setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, false })
-		n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return nil, nil }
-		plan, err := n.prepareCodexTakeover(context.Background(), startThread)
+		n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return nil, nil }}
+		plan, err := n.handoff().Prepare(context.Background(), startThread)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -287,15 +290,15 @@ func TestCodexAppRecoveryEncryptedContextFallsBackToContinue(t *testing.T) {
 		if want := i18n.T(i18n.Default, codexDesktopContinueOnlyKey); row.ReadOnlyReason != want {
 			t.Fatalf("read_only_reason = %q, want %q", row.ReadOnlyReason, want)
 		}
-		n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return nil, nil }
-		plan, err := n.prepareCodexTakeover(context.Background(), startThread)
+		n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return nil, nil }}
+		plan, err := n.handoff().Prepare(context.Background(), startThread)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if plan.CanResume || plan.Reason != "encrypted_context" || plan.Cwd != cwd || plan.ContinuationPrompt == "" {
 			t.Fatalf("encrypted plan = %+v", plan)
 		}
-		if _, err := n.commitCodexTakeover(context.Background(), startThread, plan.Token, true); refusalCode(err) != "codex_takeover_continue_only" {
+		if _, err := n.handoff().Commit(context.Background(), startThread, plan.Token, true); refusalCode(err) != "codex_takeover_continue_only" {
 			t.Fatalf("encrypted commit = %v", err)
 		}
 		if _, err := request(t, n, "session.start", map[string]any{"resume_session_id": startThread}); refusalCode(err) != "codex_read_only" {
@@ -309,20 +312,20 @@ func TestCodexAppRecoveryEncryptedContextFallsBackToContinue(t *testing.T) {
 		listSessions(t, n)
 		resumeFile(f, cwd)
 		f.setScreen("w1:p2", cxReady)
-		n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return nil, nil }
-		n.takeovers.shared = func(context.Context, codexdaemon.Source) ([]string, error) {
+		n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return nil, nil }}
+		n.writerSystem = sharedFixture{n.handoff().OS, func(context.Context, codexdaemon.Source) ([]string, error) {
 			return []string{"codex", "--remote", "unix:///shared/socket"}, nil
-		}
+		}}
 		f.after(func(c herdrCall) {
 			if c.Method == "pane.send_input" && strings.Contains(str(c.Params["text"]), "codex-start") {
-				f.setScreen("w1:p2", codexStartError+" invalid_encrypted_content")
+				f.setScreen("w1:p2", codexstart.StartErrorPrefix+" invalid_encrypted_content")
 			}
 		})
-		plan, err := n.prepareCodexTakeover(context.Background(), startThread)
+		plan, err := n.handoff().Prepare(context.Background(), startThread)
 		if err != nil || !plan.CanResume {
 			t.Fatalf("prepare = %+v err=%v", plan, err)
 		}
-		if _, err := n.commitCodexTakeover(context.Background(), startThread, plan.Token, true); refusalCode(err) != "codex_takeover_continue_only" {
+		if _, err := n.handoff().Commit(context.Background(), startThread, plan.Token, true); refusalCode(err) != "codex_takeover_continue_only" {
 			t.Fatalf("late encrypted failure = %v", err)
 		}
 		f.reply("session.snapshot", snapshot(nil, nil, nil, nil))

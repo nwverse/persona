@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/host"
@@ -138,7 +140,7 @@ func TestTranscriptPathTakesTheRolloutStatFromThePass(t *testing.T) {
 	n := remoteTestNode(t)
 	const thread = "0e000000-0000-4000-8000-000000000021"
 	writeRollout(t, n.home, thread, "/work/app", time.Now(), time.Now(), event("task_started"))
-	path := rolloutPath(n.codexHome(), thread)
+	path := codexhistory.RolloutPath(n.codexHome(), thread)
 	id := n.codexPool.Register(n.codexHome(), thread, path)
 	if path == "" || id == "" {
 		t.Fatalf("rollout %q registered as %q", path, id)

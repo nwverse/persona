@@ -5,13 +5,14 @@ package node
 import (
 	"context"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"net"
 	"os"
 	osexec "os/exec"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -84,7 +85,7 @@ func TestLiveCodexNativeArchive(t *testing.T) {
 	}
 	id := n.codexPool.Register(home, thread, "")
 	at := func() string {
-		p := rolloutPath(home, thread)
+		p := codexhistory.RolloutPath(home, thread)
 		if p == "" {
 			return "missing"
 		}

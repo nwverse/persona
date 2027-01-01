@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -123,7 +125,7 @@ func TestNodeSessionScopeRejectsExternalCodexDiscovery(t *testing.T) {
 		t.Fatalf("inventory: %+v", cfg)
 	}
 	writeRollout(t, n.home, remoteRaw, "/original/assistant", time.Now(), time.Now())
-	if got := n.codexPool.Register(filepath.Join(n.home, ".codex"), remoteRaw, rolloutPath(filepath.Join(n.home, ".codex"), remoteRaw)); got != "" {
+	if got := n.codexPool.Register(filepath.Join(n.home, ".codex"), remoteRaw, codexhistory.RolloutPath(filepath.Join(n.home, ".codex"), remoteRaw)); got != "" {
 		t.Fatalf("external rollout registered: %s", got)
 	}
 	if got := n.TranscriptPath(remoteRaw); got != "" {
@@ -135,7 +137,7 @@ func TestNodeSessionScopeRejectsExternalCodexDiscovery(t *testing.T) {
 	// A private profile retains its own transcript over a node restart.
 	privateHome := filepath.Join(n.dir, "fixture")
 	writeRollout(t, privateHome, remoteOther, n.sessionScope.dir, time.Now(), time.Now())
-	source := rolloutPath(filepath.Join(privateHome, ".codex"), remoteOther)
+	source := codexhistory.RolloutPath(filepath.Join(privateHome, ".codex"), remoteOther)
 	destination := filepath.Join(n.sessionScope.codex, "sessions", time.Now().Format("2006/01/02"), filepath.Base(source))
 	if err := os.MkdirAll(filepath.Dir(destination), 0700); err != nil {
 		t.Fatal(err)

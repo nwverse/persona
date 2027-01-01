@@ -47,13 +47,13 @@ func (n *Node) captureForegroundStall(o *panes.ForegroundStallObservation) {
 // The manager fills PendingInteractions. The node can already see these
 // local approvals and asks, even when the pane host still says Working.
 func (n *Node) WaitsForInput(id string) bool {
-	return n.questionWaits(id) || n.cx.hasApproval(id) || n.cx.hasOutsideAsk(id) || n.AllowDialog(id) != ""
+	return n.questionWaits(id) || n.questionBook.HasApproval(id) || n.questionBook.HasOutsideAsk(id) || n.AllowDialog(id) != ""
 }
 
 // waitsOnNotice: all that is known to wait in session id is what its terminal showed after an allow, and that is the
 // notice or /effort picker on its screen, text: dismiss_notice may close it.
 func (n *Node) WaitsOnNotice(id, text string) bool {
-	return !n.questionWaits(id) && !n.cx.hasApproval(id) && !n.cx.hasOutsideAsk(id) && n.AllowDialog(id) == screen.DialogHead(text) &&
+	return !n.questionWaits(id) && !n.questionBook.HasApproval(id) && !n.questionBook.HasOutsideAsk(id) && n.AllowDialog(id) == screen.DialogHead(text) &&
 		(screen.NoticeOnly(text) || screen.EffortPickerShown(text))
 }
 

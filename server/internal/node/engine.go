@@ -136,7 +136,7 @@ func (n *Node) startWhenConfigured(ctx context.Context) {
 	}
 	go n.herdrAtStart(ctx)
 	go n.pollAgents(ctx)
-	go n.watchCodexCards(ctx)
+	go n.codexQuestions().Watch(ctx)
 	go n.termManager().SweepFits(ctx) // a terminal an earlier run left at a phone's size gets its size back (termhost/fitmgr.go)
 	n.watchEngine(ctx)
 }
@@ -378,7 +378,7 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 	n.panes.SwitchHosts(n.sweepingGrants(readonlyreport.CodexSessions{})) // no row is left to resolve
 	gen := n.inventory.SwitchGeneration(&n.outsideListGen)                // a list begun before the switch is not published after it
 	n.panePIDs = map[string]panePID{}
-	n.codexPanePIDs = nil
+	n.paneProcessesSeen.Clear()
 	n.processSessions = nil
 	terms := n.terms.Take(func(string) bool { return true })
 	n.mu.Unlock()

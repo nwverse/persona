@@ -10,8 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/proto"
 	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
@@ -25,7 +26,7 @@ func TestOldCodexOpaqueTranscriptReadableWithoutInventory(t *testing.T) {
 			writeRollout(t, base, remoteRaw, "/wanted", old, old,
 				`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"retained old transcript"}]}}}`)
 			home := canonicalCodexHome(filepath.Join(base, ".codex"), n.home)
-			path := rolloutPath(home, remoteRaw)
+			path := codexhistory.RolloutPath(home, remoteRaw)
 			if path == "" {
 				t.Fatal("fixture not found")
 			}
@@ -92,7 +93,7 @@ func TestOldCodexOpaqueTranscriptRejectsOtherHomesAndEscapingSymlinks(t *testing
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(rolloutPath(home, remoteRaw), filepath.Join(dir, "rollout-old-"+remoteRaw+".jsonl")); err != nil {
+	if err := os.Symlink(codexhistory.RolloutPath(home, remoteRaw), filepath.Join(dir, "rollout-old-"+remoteRaw+".jsonl")); err != nil {
 		t.Fatal(err)
 	}
 	allowedID := codexhome.SourceID(allowed, remoteRaw, n.codexPool.Inventory().LegacyHome)

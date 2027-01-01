@@ -306,7 +306,7 @@ func (n *Node) launchersModels(ctx context.Context, params json.RawMessage) (any
 	modelCtx := launchers.WithPurpose(withStartHost(ctx, p.Host), p.Purpose) // in that host (#8140)
 	res, err := n.launcherModels(modelCtx, p.Name, p.AgentType, p.Refresh)
 	if err == nil && res.Agent == "codex" && n.terminalStartSpeedSupported(modelCtx, p.Name) {
-		_, res.SupportsStartServiceTier = n.codexLauncher(modelCtx, p.Name)
+		_, res.SupportsStartServiceTier = n.codexCommands().Launcher(modelCtx, p.Name)
 	}
 	return res, err
 }

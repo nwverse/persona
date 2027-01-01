@@ -27,7 +27,7 @@ hooks (PreToolUse / PermissionRequest) ▶ interaction ────────�
 ```
 
 - **Locating**: session id from the herdr claude integration → pane bound by a hook → `~/.claude/sessions/<pid>.json` → newest transcript in the same directory as fallback
-  (`node/sessions.go` `setAgents` / `sessionFromProcess` / `guessSession`). Codex uses herdr's id or the newest rollout in the same directory (`node/codex.go`).
+  (`node/sessions.go` `setAgents` / `sessionFromProcess` / `guessSession`). Codex uses herdr's id or the newest rollout in the same directory (`node/agentexec/codex/codexhistory/rollouts.go`).
 - **Parsing**: `server/internal/transcript/transcript.go` (Claude), `codex.go` (Codex / compatible Codex forks). One JSONL line → 0..n `proto.Item`s, append-only, never modified.
 - **Paging**: `File.PageTurns` (used by the App, pages by "one question, one answer"), `File.Page`, `File.After` (incremental / backfill, capped at 500).
 - **Push**: when the first subscriber arrives, the hub has node `session.watch(since=lastSeq recorded by the hub)`; each subscription additionally starts `sendBacklog(since=the App's lastSeq)`.

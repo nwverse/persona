@@ -197,9 +197,9 @@ func TestCodexHooksDoctorChecksEveryHome(t *testing.T) {
 	}
 	release := make(chan struct{})
 	defer close(release)
-	codexHookHomes.Probe(other, time.Now(), func() []string { <-release; return nil })
+	codexhooks.HomeProbes.Probe(other, time.Now(), func() []string { <-release; return nil })
 	n.bin = "personad"
-	n.EnsureCodexHooks([]string{other, realPath(n.codexHome())})
+	n.hookDriver().EnsureCodexHooks([]string{other, realPath(n.codexHome())})
 	installed, _ := os.ReadFile(filepath.Join(n.codexHome(), "hooks.json"))
 	if c, _ := n.codexHooksCheckIn(context.Background(), "en"); !strings.Contains(string(installed), "--persona-home") || len(c.Items) != 1 || !strings.Contains(c.Items[0], other) {
 		t.Fatalf("blocked home affected the healthy home: %+v", c)
@@ -275,12 +275,12 @@ func TestCodexHookReportsTurnsWithoutRebindingToSubagents(t *testing.T) {
 		t.Helper()
 		report.Event = event
 		body, _ := json.Marshal(report)
-		if !n.handleCodexHook(sockRequest{Pane: pane, Input: body}) {
+		if !n.hookDriver().Handle(pane, body) {
 			t.Fatalf("%s was refused", event)
 		}
 	}
 	send("SessionStart")
-	id := n.codexHookPane(a)
+	id := n.hookBook.Pane(a)
 	src, ok := n.codexPool.Source(id)
 	if !ok || src.Thread() != remoteRaw || src.Path() != path || id == remoteRaw {
 		t.Fatalf("profile binding = %q, %+v", id, src)
@@ -292,7 +292,7 @@ func TestCodexHookReportsTurnsWithoutRebindingToSubagents(t *testing.T) {
 	} {
 		send(step.event)
 		var row proto.Session
-		n.codexHook(id).apply(&row, quickMeta{})
+		n.hookBook.Get(id).Apply(&row, time.Time{}, "")
 		if row.Status != step.status || row.Cwd != n.home {
 			t.Fatalf("%s gave status %q, cwd %q", step.event, row.Status, row.Cwd)
 		}
@@ -300,7 +300,7 @@ func TestCodexHookReportsTurnsWithoutRebindingToSubagents(t *testing.T) {
 	report.AgentID = remoteOther
 	send("SubagentStart")
 	send("SubagentStop")
-	if got := n.codexHookPane(a); got != id || n.codexHook(id).status != proto.StatusDone {
+	if got := n.hookBook.Pane(a); got != id || n.hookBook.Get(id).Status != proto.StatusDone {
 		t.Fatalf("subagent changed parent pane or turn: %q", got)
 	}
 	n.codexPool.BindPane(pane, home)
@@ -309,13 +309,13 @@ func TestCodexHookReportsTurnsWithoutRebindingToSubagents(t *testing.T) {
 		{PaneID: pane, ForegroundPID: 42, AgentSession: &host.AgentSession{Kind: "id", Value: remoteOther}},
 		{PaneID: pane, ForegroundPID: 42, Title: "Resumed | Work"},
 	} {
-		match, ok := n.codexPaneIdentity(current, id, false, nil, time.Now().Add(time.Second))
-		if !ok || match.id != n.codexPool.PublicID(home, remoteOther) {
+		match, ok := n.identityReader().PaneIdentity(current, id, false, nil, time.Now().Add(time.Second), "")
+		if !ok || match.ID != n.codexPool.PublicID(home, remoteOther) {
 			t.Fatalf("current pane lost to cached hook: %+v", match)
 		}
 	}
 	a.ForegroundPID++
-	if got := n.codexHookPane(a); got != "" {
+	if got := n.hookBook.Pane(a); got != "" {
 		t.Fatalf("another process inherited %q", got)
 	}
 	// Codex internal guardian approval-review and one-shot exec hooks are ignored before registering or mutating state.
@@ -326,7 +326,7 @@ func TestCodexHookReportsTurnsWithoutRebindingToSubagents(t *testing.T) {
 		rp := filepath.Join(home, "sessions", "2026", "01", "01", "rollout-"+src.id+".jsonl")
 		writeFile(t, rp, src.meta+"\n")
 		body, _ := json.Marshal(codexhooks.Report{Event: "UserPromptSubmit", SessionID: src.id, Cwd: n.home, TranscriptPath: rp, ParentPID: 42})
-		if n.handleCodexHook(sockRequest{Pane: pane, Input: body}) {
+		if n.hookDriver().Handle(pane, body) {
 			t.Fatalf("guardian/exec hook %s was accepted", src.id)
 		}
 	}

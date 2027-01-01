@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
@@ -149,7 +151,7 @@ func TestCodexSharedRemoteInAndDesktopRunningUsePass(t *testing.T) {
 	pass.codex.desktop[alias] = false
 	pass.codex.desktopQueue[alias] = ""
 	for range 3 {
-		if !pass.codexFacts().desktopRunning(n, alias) {
+		if !(sidebarView{n, pass.codexFacts()}).Running(alias) {
 			t.Fatal("desktopRunning did not recognize aliased desktop home")
 		}
 	}
@@ -259,7 +261,7 @@ func TestCodexSessionsInEarlySkipsDBGuardians(t *testing.T) {
 	if !pass.codex.apps[home].Listed(normalID) {
 		t.Fatal("missing listed chat")
 	}
-	pass.rollouts.looks[home] = &missLook{}
+	pass.rollouts.Looks[home] = &codexhistory.MissLook{}
 	pass.codex.checkedRolloutPaths = map[string]bool{home: true}
 
 	rows := n.codexSessionsIn(map[string]bool{}, pass)
@@ -322,37 +324,7 @@ func TestUltracodeRowOfflineSkipsAssistantProbe(t *testing.T) {
 }
 
 func TestCodexTailStatFastPathPromptTitleAndDirStamps(t *testing.T) {
-	// 1. codexTail.read fast path skips re-reading settled unchanged file, reads new lines immediately.
 	dir := t.TempDir()
-	path := filepath.Join(dir, "rollout.jsonl")
-	if err := os.WriteFile(path, []byte(`{"type":"session_meta"}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	old := time.Now().Add(-time.Hour)
-	if err := os.Chtimes(path, old, old); err != nil {
-		t.Fatal(err)
-	}
-	tail := (&codexCards{}).tail("stat-fast-path", path)
-	if !tail.read() || tail.cursor.Off() <= 0 {
-		t.Fatalf("initial codexTail.read failed: off=%d", tail.cursor.Off())
-	}
-	prevOff := tail.cursor.Off()
-	if !tail.read() || tail.cursor.Off() != prevOff {
-		t.Fatalf("unchanged codexTail.read changed off %d -> %d", prevOff, tail.cursor.Off())
-	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.WriteString(`{"type":"event_msg","payload":{"type":"agent_message","message":"hi"}}` + "\n"); err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	f.Close()
-	if !tail.read() || tail.cursor.Off() <= prevOff {
-		t.Fatalf("appended line not read by codexTail.read: off=%d prev=%d", tail.cursor.Off(), prevOff)
-	}
-
 	// 2. untitled reuses cached promptTitle and still falls back when promptTitleSet is false.
 	var sCached proto.Session
 	untitled(&sCached, quickMeta{first: "ignored", promptTitle: "cached-title", promptTitleSet: true})
@@ -371,7 +343,7 @@ func TestCodexTailStatFastPathPromptTitleAndDirStamps(t *testing.T) {
 	pass := newListRound()
 	statCount := 0
 	pass.fs.statPath = func(p string) (os.FileInfo, error) { statCount++; return os.Stat(p) }
-	stamps := dirStampsIn(dirs, pass.files())
+	stamps := codexhistory.DirectoryStamps(dirs, pass.files().stat)
 	if len(stamps) != 3 || stamps[0] != 0 || stamps[1] != 0 || stamps[2] != 0 {
 		t.Fatalf("dirStampsIn missing month = %v, want all zeros", stamps)
 	}
@@ -466,14 +438,12 @@ func TestCodexWriterLockHeldInUsesDirNamesAndMemoizesPerPass(t *testing.T) {
 	home := canonicalCodexHome(t.TempDir(), n.home)
 	lockDir := filepath.Join(home, "thread-writer-locks")
 
-	origProbe := probeCodexWriterLock
 	probes := map[string]int{}
 	lockedSet := map[string]bool{}
-	probeCodexWriterLock = func(src codexdaemon.Source) bool {
+	observeLocks(t, n, func(src codexdaemon.Source) bool {
 		probes[src.Thread()]++
 		return lockedSet[src.Thread()]
-	}
-	t.Cleanup(func() { probeCodexWriterLock = origProbe })
+	})
 
 	at := time.Now().Add(time.Hour)
 	absentA := codexdaemon.NewSource(home, "44444444-4444-4444-8444-000000000001", "")
@@ -484,7 +454,7 @@ func TestCodexWriterLockHeldInUsesDirNamesAndMemoizesPerPass(t *testing.T) {
 	// 1. Missing lockDir: zero OS lock probes, one stat on lockDir.
 	pass, stats, reads := countedPollDirNamesPass(t, n, at)
 	for _, src := range []codexdaemon.Source{absentA, absentB} {
-		if n.codexWriterLockHeldIn(src, pass.codexFacts()) {
+		if n.handoff().OS.Held(src, n.inspectRound(pass.codexFacts())) {
 			t.Fatalf("missing lockDir reported %s held", src.Thread())
 		}
 	}
@@ -510,13 +480,13 @@ func TestCodexWriterLockHeldInUsesDirNamesAndMemoizesPerPass(t *testing.T) {
 	// Cold pass reads lockDir once, probes present files once even when asked twice, never probes absent files.
 	pass, _, reads = countedPollDirNamesPass(t, n, at)
 	for range 2 {
-		if n.codexWriterLockHeldIn(absentA, pass.codexFacts()) || n.codexWriterLockHeldIn(absentB, pass.codexFacts()) {
+		if n.handoff().OS.Held(absentA, n.inspectRound(pass.codexFacts())) || n.handoff().OS.Held(absentB, n.inspectRound(pass.codexFacts())) {
 			t.Fatal("absent lock file reported held")
 		}
-		if !n.codexWriterLockHeldIn(presentHeld, pass.codexFacts()) {
+		if !n.handoff().OS.Held(presentHeld, n.inspectRound(pass.codexFacts())) {
 			t.Fatal("held lock file reported free")
 		}
-		if n.codexWriterLockHeldIn(presentFree, pass.codexFacts()) {
+		if n.handoff().OS.Held(presentFree, n.inspectRound(pass.codexFacts())) {
 			t.Fatal("free lock file reported held")
 		}
 	}
@@ -528,10 +498,10 @@ func TestCodexWriterLockHeldInUsesDirNamesAndMemoizesPerPass(t *testing.T) {
 	// 3. Warm pass: 0 directory reads, still probes existing lock file and observes lock state flip without dir change.
 	lockedSet[presentFree.Thread()] = true
 	pass, _, reads = countedPollDirNamesPass(t, n, at.Add(time.Second))
-	if !n.codexWriterLockHeldIn(presentFree, pass.codexFacts()) {
+	if !n.handoff().OS.Held(presentFree, n.inspectRound(pass.codexFacts())) {
 		t.Fatal("warm pass missed newly acquired lock on existing .lock file")
 	}
-	if n.codexWriterLockHeldIn(absentA, pass.codexFacts()) {
+	if n.handoff().OS.Held(absentA, n.inspectRound(pass.codexFacts())) {
 		t.Fatal("absent thread falsely held on warm pass")
 	}
 	if reads[lockDir] != 0 || probes[absentA.Thread()] != 0 || probes[presentFree.Thread()] != 2 {
@@ -548,12 +518,12 @@ func TestCodexWriterLockHeldInUsesDirNamesAndMemoizesPerPass(t *testing.T) {
 	}
 	lockedSet[absentA.Thread()] = true
 	pass, _, reads = countedPollDirNamesPass(t, n, at.Add(2*time.Second))
-	if !n.codexWriterLockHeldIn(absentA, pass.codexFacts()) || reads[lockDir] != 1 || probes[absentA.Thread()] != 1 {
+	if !n.handoff().OS.Held(absentA, n.inspectRound(pass.codexFacts())) || reads[lockDir] != 1 || probes[absentA.Thread()] != 1 {
 		t.Fatalf("newly created lock file: held probe=%d reads=%d, want 1 each", probes[absentA.Thread()], reads[lockDir])
 	}
 
 	// 5. Nil pass always probes directly.
-	if !n.codexWriterLockHeldIn(absentA, nil) || probes[absentA.Thread()] != 2 {
+	if !n.handoff().OS.Held(absentA, n.inspectRound(nil)) || probes[absentA.Thread()] != 2 {
 		t.Fatalf("nil pass did not probe directly: probes=%d", probes[absentA.Thread()])
 	}
 
@@ -566,19 +536,19 @@ func TestCodexWriterLockHeldInUsesDirNamesAndMemoizesPerPass(t *testing.T) {
 		return os.Stat(p)
 	}
 	lockedSet[absentB.Thread()] = true
-	if !n.codexWriterLockHeldIn(absentB, pass.codexFacts()) || probes[absentB.Thread()] != 1 {
+	if !n.handoff().OS.Held(absentB, n.inspectRound(pass.codexFacts())) || probes[absentB.Thread()] != 1 {
 		t.Fatalf("lockDir stat error did not fall back to direct probe: probes=%d", probes[absentB.Thread()])
 	}
 
-	// 7. Test hook n.takeovers.lockHeld takes precedence over pass.
+	// 7. The injected writer probe takes precedence over pass.
 	hookCalled := 0
-	n.takeovers.lockHeld = func(src codexdaemon.Source) bool {
+	n.writerSystem = lockFixture{n.handoff().OS, func(src codexdaemon.Source) bool {
 		hookCalled++
 		return src.Thread() == absentB.Thread()
-	}
-	t.Cleanup(func() { n.takeovers.lockHeld = nil })
+	}}
+	t.Cleanup(func() { n.writerSystem = nil })
 	pass, _, _ = countedPollDirNamesPass(t, n, at.Add(4*time.Second))
-	if !n.codexWriterLockHeldIn(absentB, pass.codexFacts()) || hookCalled != 1 {
+	if !n.handoff().OS.Held(absentB, n.inspectRound(pass.codexFacts())) || hookCalled != 1 {
 		t.Fatalf("takeovers.lockHeld hook not respected: hookCalled=%d", hookCalled)
 	}
 }

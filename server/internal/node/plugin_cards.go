@@ -140,8 +140,8 @@ func (n *Node) runCCPluginPermission(entry *resident.Perm, claude claudeProc, in
 }
 
 func (n *Node) BeforePluginQuestion(ctx context.Context, sid string) {
-	if n.cx.hasOutsideAsk(sid) {
-		n.syncCodexCards(ctx)
+	if n.questionBook.HasOutsideAsk(sid) {
+		n.codexQuestions().Publish(ctx)
 	}
 }
 
@@ -213,12 +213,12 @@ func (n *Node) outsideAskIDFor(sessionID, toolUseID string) string {
 
 func (n *Node) DismissOutsideAskFor(sessionID, toolUseID string) {
 	if id := n.outsideAskIDFor(sessionID, toolUseID); id != "" {
-		n.cx.dismiss(sessionID, id)
+		n.questionBook.Dismiss(sessionID, id)
 	}
 }
 
 func (n *Node) HoldOutsideAskFor(sessionID, toolUseID string) {
 	if id := n.outsideAskIDFor(sessionID, toolUseID); id != "" {
-		n.cx.hold(sessionID, id)
+		n.questionBook.Hold(sessionID, id)
 	}
 }

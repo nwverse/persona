@@ -5,6 +5,8 @@ import (
 	"os"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
@@ -76,7 +78,7 @@ func (c codexCLI) status(id string, a host.Agent, _ time.Time, _ *listRound) str
 const codexBlockedStaleGrace = 10 * time.Second
 
 // codexFreshWorking: how recently a Codex rollout must have had turn activity to override a stale host blocked status.
-const codexFreshWorking = 45 * time.Second
+const codexFreshWorking = codexhooks.FreshWorking
 
 // noteBlockedAt records when session id entered StatusBlocked (or clears it once it leaves), returning the entry time.
 func (n *Node) noteBlockedAt(id string, blocked bool, now time.Time) time.Time {
@@ -112,7 +114,7 @@ func (n *Node) codexRolloutWorkingOverBlocked(ctx context.Context, id, pane, pat
 	if _, t, err := n.codexPool.Owner(id); err == nil && t.Status() == proto.StatusBlocked {
 		return false
 	}
-	if n.cx.hasApproval(id) || n.cx.hasBlockingAsk(id, path) {
+	if n.questionBook.HasApproval(id) || n.questionBook.HasBlockingAsk(id, path) {
 		return false
 	}
 	if pane == "" || n.hosts == nil {
@@ -126,7 +128,7 @@ func (n *Node) codexRolloutWorkingOverBlocked(ctx context.Context, id, pane, pat
 	}
 	if d := screen.ReadCodex(text); d.Approval != nil || d.Question != nil || d.View == screen.CodexTranscript {
 		if d.Approval != nil {
-			n.cx.setApproval(id, true)
+			n.questionBook.SetApproval(id, true)
 		}
 		return false
 	}

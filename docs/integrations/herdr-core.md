@@ -129,7 +129,7 @@ isolating the four issues in "Why not combine by default":
 ### Windows program starts (#22310)
 
 On Windows, Claude/Codex starts and resumes prepare their launch before creating a terminal
-(`node/hostherdrcore_program_windows.go`, `control.go`, `codex_start.go`, `retire.go`). The Create row above describes
+(`node/hostherdrcore_program_windows.go`, `control.go`, `node/agentexec/codex/codexstart/codexterminal/launch.go`, `retire.go`). The Create row above describes
 the unchanged Unix path. Windows `terminal.run` receives explicit `argv`, `cwd`, `env`, and `no_parent`, retaining
 layout placement and conflict cleanup. There is no shell settling, start script or command paste. Only Persona's
 generated launcher line is unquoted, without executing shell expansions.

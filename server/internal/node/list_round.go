@@ -56,12 +56,10 @@ func newListRound() *listRound {
 		real: map[string]string{}, stats: map[string]codexStat{},
 		evalPath: filepath.EvalSymlinks, statPath: os.Stat,
 	}
-	rollouts := &rolloutRound{fs: fs, unavailableHomes: map[string]string{}, refreshingHomes: map[string]bool{},
-		rolloutSnapshots: map[string]*rolloutSnapshot{}, paginated: map[string]map[string]appdb.Thread{},
-		looks: map[string]*missLook{}, titles: map[string]*codexhistory.TitleSnapshot{}}
+	rollouts := &rolloutRound{Pass: codexhistory.NewPass(fs.stat), fs: fs, paginated: map[string]map[string]appdb.Thread{}}
 	codex := &codexRound{rollouts: rollouts, unavailable: map[string]bool{}, liveRows: map[string]proto.Session{},
 		desktop: map[string]bool{}, desktopQueue: map[string]string{}, desktopRun: map[string]bool{}, apps: map[string]*codexdesktop.Sidebar{},
-		checkedRolloutPaths: map[string]bool{}, writerLockDirs: map[string]writerLockDirEntry{}}
+		checkedRolloutPaths: map[string]bool{}}
 	return &listRound{fs: fs, rollouts: rollouts, codex: codex, claude: &claudeRound{}, agy: &agyRound{}}
 }
 

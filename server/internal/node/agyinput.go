@@ -72,7 +72,7 @@ func (n *Node) inputOrchDeps() agy.InputOrchDeps {
 		Conversation:      n.agyConversation,
 		ValidConversation: sessionassistant.UUIDPattern.MatchString,
 		RootFor:           n.agyRootFor,
-		Store:             &n.cx.input,
+		Store:             &n.commandInputs,
 		PaneProcesses:     n.paneProcesses,
 		ProcessChildren: func(ctx context.Context) (map[int][]int, error) {
 			procs, err := listProcs(ctx)
@@ -91,7 +91,7 @@ func (n *Node) inputOrchDeps() agy.InputOrchDeps {
 		},
 		PaneTitle:        func(s *proto.Session, conversation string) { n.agyPaneTitleIn(s, conversation, nil) },
 		CompanionDriving: n.agyCompanionDriving,
-		Dismiss:          n.cx.dismiss,
+		Dismiss:          n.questionBook.Dismiss,
 		Logf:             n.logf,
 		Refusal: func(code, message string, data json.RawMessage) error {
 			var m map[string]any

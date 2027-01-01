@@ -21,7 +21,7 @@ func checkGlobalPermissionHooksIn(configDir, dataDir string, lang i18n.Lang) doc
 }
 
 func (n *Node) codexHooksCheckIn(ctx context.Context, lang i18n.Lang) (doctor.Check, bool) {
-	return doctor.CodexHooksCheck(ctx, lang, codexHookSource{n: n})
+	return doctor.CodexHooksCheck(ctx, lang, n.hookSource())
 }
 
 func checkGeneratedTest(opts doctor.Options) []doctor.Check {

@@ -678,7 +678,14 @@ func TestCodexQuickRestartInSameHerdrCorePaneDoesNotInheritClosedThread(t *testi
 			Pid: 41001, Name: "codex", Argv: []string{"codex", "resume", oldID}, Cwd: workDir,
 		},
 	}
-	var servedRestart atomic.Bool
+	// Add an independent marker to the same terminal snapshot as the new PID.
+	// A previously queued push cannot contain this pane, even if it arrives after terminal.list returns.
+	markerDir := t.TempDir()
+	marker := herdrcore.Terminal{
+		Address: "t2", Argv: []string{"zsh"}, Cwd: markerDir, State: "live", Pid: 43000, Cols: 120, Rows: 40,
+		Status:     &herdrcore.Status{App: "codex", State: "idle"},
+		Foreground: &herdrcore.Foreground{Pid: 43001, Name: "codex", Argv: []string{"codex"}, Cwd: markerDir},
+	}
 	listenQuestionCore(t, filepath.Join(filepath.Dir(n.codexHome), "hc.sock"), func(method string, _ map[string]any) (any, string) {
 		termMu.Lock()
 		term := curTerm
@@ -686,7 +693,7 @@ func TestCodexQuickRestartInSameHerdrCorePaneDoesNotInheritClosedThread(t *testi
 		switch method {
 		case "terminal.list":
 			if term.Foreground != nil && term.Foreground.Pid == 42002 {
-				servedRestart.Store(true)
+				return map[string]any{"terminals": []herdrcore.Terminal{term, marker}}, ""
 			}
 			return map[string]any{"terminals": []herdrcore.Terminal{term}}, ""
 		case "terminal.get":
@@ -704,20 +711,23 @@ func TestCodexQuickRestartInSameHerdrCorePaneDoesNotInheritClosedThread(t *testi
 		return row.PaneID == corePane && row.CodexRoute == "app_server"
 	})
 
-	// Inspect EVERY emitted sessions.changed frame after herdr-core serves the restarted PID
-	// to guarantee zero intermediate snapshots leak oldID on herdr-core:t1.
+	// Inspect the first push built from the restarted scan and every push after it,
+	// including deltas that omit the marker. The marker is independent of t1's identity.
 	var leakMu sync.Mutex
 	var leaked []proto.Session
 	var sawPostRestartFrame atomic.Bool
 	n.mu.Lock()
 	n.heard = func(name, params string) {
-		if name != "sessions.changed" || !servedRestart.Load() {
+		if name != "sessions.changed" {
 			return
 		}
 		var body struct {
 			Sessions []proto.Session `json:"sessions"`
 		}
 		if json.Unmarshal([]byte(params), &body) == nil {
+			if !sawPostRestartFrame.Load() && !slices.ContainsFunc(body.Sessions, func(r proto.Session) bool { return r.PaneID == "herdr-core:t2" }) {
+				return
+			}
 			sawPostRestartFrame.Store(true)
 			for _, r := range body.Sessions {
 				if r.SessionID == oldID && r.PaneID == corePane {

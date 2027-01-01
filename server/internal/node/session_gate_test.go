@@ -5,9 +5,6 @@ package node
 import (
 	"bytes"
 	"context"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"log"
 	"net"
 	"path/filepath"
@@ -16,6 +13,10 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
@@ -289,16 +290,14 @@ func TestWriterSnapshotListFences(t *testing.T) {
 		}()
 		advanceWriter(0)
 		writeFile(t, filepath.Join(n.codexHome(), "thread-writer-locks", startThread+".lock"), "")
-		prior := probeCodexWriterLock
-		t.Cleanup(func() { probeCodexWriterLock = prior })
-		probeCodexWriterLock = func(codexdaemon.Source) bool {
+		observeLocks(t, n, func(codexdaemon.Source) bool {
 			passes++
 			advanceWriter(passes)
 			if path == "poll" {
 				cancel()
 			}
 			return false
-		}
+		})
 		switch path {
 		case "switch":
 			return !n.verifySwitchIdle(ctx), passes

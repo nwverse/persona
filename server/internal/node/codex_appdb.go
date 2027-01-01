@@ -2,12 +2,13 @@ package node
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"io"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
@@ -158,12 +159,12 @@ func (n *Node) linkCodexSidesIn(list []proto.Session, pass *rolloutRound) {
 	deadline := time.Now().Add(n.CodexHomeListBudget())
 	var parents map[string]string
 	for _, home := range cfg.Homes {
-		if pass.homeUnavailable(home) {
+		if pass.reads().HomeUnavailable(home) {
 			continue
 		}
 		ok, absent, failure := n.codexListHomeStatus(home, deadline, pass)
 		if !ok {
-			pass.markHomeUnavailable(home, failure)
+			pass.reads().MarkHomeUnavailable(home, failure)
 			continue
 		}
 		if absent {

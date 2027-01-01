@@ -60,8 +60,8 @@ func TestCodexApprovalCaptureKeepsNativeOwnershipAfterAnswer(t *testing.T) {
 			seedLiveAgent(n, rootID, host.Agent{Agent: "codex", Cwd: home, PaneID: "w1:p1", AgentStatus: proto.StatusBlocked, ForegroundPID: 7})
 			checkFallback := func(want bool) {
 				t.Helper()
-				cards := n.codexCardsNow(t.Context(), rootID)
-				if (len(cards) == 1 && strings.HasPrefix(cards[0].ix.ID, "cxa_")) != want {
+				cards := n.codexQuestions().Open(t.Context(), rootID)
+				if (len(cards) == 1 && strings.HasPrefix(cards[0].Interaction.ID, "cxa_")) != want {
 					t.Fatalf("want terminal approval fallback %v: %+v", want, cards)
 				}
 			}
@@ -106,7 +106,7 @@ func TestCodexApprovalCaptureKeepsNativeOwnershipAfterAnswer(t *testing.T) {
 			// Codex's screen has not repainted yet. Capture between answer and
 			// serverRequest/resolved, then again after the settlement arrived.
 			checkOwned(true)
-			oldCheckpoint := n.cx.childApprovalCheckpoint()
+			oldCheckpoint := n.questionBook.ChildApprovalCheckpoint()
 			params, err := json.Marshal(map[string]any{"threadId": requestThread, "requestId": 17})
 			if err != nil {
 				t.Fatal(err)
@@ -114,7 +114,7 @@ func TestCodexApprovalCaptureKeepsNativeOwnershipAfterAnswer(t *testing.T) {
 			fixtureNotice(remote, agentexec.CodexMessage{Method: "serverRequest/resolved", Params: params})
 			if child {
 				a, _ := n.agent(rootID)
-				n.codexOwnsApprovalScreen(rootID, a, screen.ReadCodex(approvalComposer), oldCheckpoint)
+				n.codexQuestions().OwnsApprovalScreen(rootID, a, screen.ReadCodex(approvalComposer), oldCheckpoint)
 			}
 			checkOwned(true)
 

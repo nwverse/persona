@@ -334,7 +334,7 @@ var movedClusters = []struct {
 	// node/codexdesktop compatibility shell: callers now import the implementation directly at node/agentexec/codex/codexdesktop.
 	{"node", "node/agentexec/codex/codexdesktop", nil, nil},
 	{"node", "node/codexrewrite", nil, nil},
-	{"node", "node/codexspare", nil, nil},
+	{"node", "node/agentexec/codex/codexspare", nil, nil},
 	// Echo matching (#34102), git hunk staging (#33223), exact batch-approval gate (#33796), optional launch hook
 	// (#31362) and permission-mode runtime extras (#30756) each extracted from retained send/scan, git-tool, lark
 	// message, launch and runtimehost/runtimes root files. W8-1a (#33387) folded the flat node/githunk micro-package

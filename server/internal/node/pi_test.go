@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
@@ -392,7 +394,7 @@ func TestPiResumedInHerdr(t *testing.T) {
 	f.reply("session.snapshot", snapshot(nil, []any{map[string]any{"tab_id": "w1:t1", "workspace_id": "w1", "label": "agent-1"}}, nil, nil))
 	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
 	cmdRe := regexp.MustCompile(` tab-start '?([^' ]+)'?$`)
-	started := make(chan codexStartFile, 1)
+	started := make(chan codexstart.StartFile, 1)
 	fresh := make(chan *fakeRuntime, 1)
 	f.after(func(c herdrCall) {
 		if c.Method != "pane.send_input" {
@@ -402,7 +404,7 @@ func TestPiResumedInHerdr(t *testing.T) {
 		if m == nil {
 			return
 		}
-		var sf codexStartFile
+		var sf codexstart.StartFile
 		b, _ := os.ReadFile(m[1])
 		_ = json.Unmarshal(b, &sf)
 		started <- sf

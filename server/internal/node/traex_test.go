@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/host"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -126,27 +125,3 @@ const (
 	threadOld      = "01a00000-0000-7000-8000-00000000000c"
 	threadNew      = "01a00000-0000-7000-8000-00000000000d"
 )
-
-// Codex writes its thread_spawn subagents' rollouts next to the conversation, in the same directory and newer.
-func TestCodexSessionSkipsSubagents(t *testing.T) {
-	now := time.Now()
-	n := &Node{home: t.TempDir()}
-	writeMetaRollout(t, n.codexHome(), threadMain, `{"id":"`+threadMain+`","session_id":"`+threadMain+`","cwd":"/work/app","source":"cli","thread_source":"user"}`, now.Add(-time.Hour))
-	writeMetaRollout(t, n.codexHome(), threadNew, `{"id":"`+threadNew+`","session_id":"`+threadMain+`","parent_thread_id":"`+threadMain+`","cwd":"/work/app","source":{"subagent":{"thread_spawn":{"parent_thread_id":"`+threadMain+`","depth":1}}},"thread_source":"subagent"}`, now)
-	if got := n.codexSession(host.Agent{Cwd: "/work/app"}, map[string]host.Agent{}); got != threadMain {
-		t.Fatalf("codexSession = %s, want the conversation", got)
-	}
-	if got := mainThread(n.codexHome(), threadNew); got != threadMain {
-		t.Fatalf("a subagent maps to %s", got)
-	}
-	if got := mainThread(n.codexHome(), threadMain); got != threadMain {
-		t.Fatalf("the conversation maps to %s", got)
-	}
-
-	// A rollout older than the scan window is still read on demand.
-	old := time.Date(2020, 1, 2, 3, 4, 5, 0, time.Local)
-	writeMetaRollout(t, n.codexHome(), threadOld, `{"id":"`+threadOld+`","session_id":"`+threadMain+`","cwd":"/work/app","source":{"subagent":{"other":"guardian"}}}`, old)
-	if got := mainThread(n.codexHome(), threadOld); got != threadMain {
-		t.Fatalf("an old subagent maps to %s", got)
-	}
-}

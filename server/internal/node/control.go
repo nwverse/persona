@@ -1,6 +1,10 @@
 package node
 
 import (
+	codexcli "github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
+
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -17,7 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
-	codexcli "github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
@@ -117,7 +120,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	codex := false
 	explicitSpeed := proto.FasterSpeed(execution.Speed) || execution.ServiceTier != ""
 	if explicitSpeed {
-		argv, codex = n.codexLauncher(ctx, launcher)
+		argv, codex = n.codexCommands().Launcher(ctx, launcher)
 		if execution.ServiceTier != "" {
 			if !codex {
 				return nil, unsupportedStartSpeed(launcher, execution.ServiceTier)
@@ -177,14 +180,14 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			return nil, assistantguest.ErrAgent
 		}
 	}
-	if resume != "" && validID(resume) && n.codexPath(resume) != "" && !n.isAssistantSession(resume) {
+	if resume != "" && validID(resume) && n.identityReader().Path(resume) != "" && !n.isAssistantSession(resume) {
 		if _, live := n.agent(resume); !live { // a Codex thread nothing runs (codex_resume.go)
-			s, err := n.resumeCodexSession(ctx, resume, launcher, prompt, mode)
+			s, err := n.handoff().Resume(ctx, resume, launcher, prompt, mode)
 			if err = n.noteUnisolatedVisitorStart(before, visitor, s, err, "codex"); err != nil {
 				return nil, err
 			}
 			return s, nil
-		} else if codexModeIsReadOnly(mode) {
+		} else if codexcli.ModeIsReadOnly(mode) {
 			return nil, termflow.ReadonlyStartUnsupported() // CLI flags cannot constrain a process that is already running.
 		}
 	}
@@ -263,7 +266,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		}
 	}
 	if !explicitSpeed {
-		argv, codex = n.codexLauncher(ctx, launcher)
+		argv, codex = n.codexCommands().Launcher(ctx, launcher)
 	}
 	if !codex && kind == "codex" && nativeHerdrCoreHost(n.StartKind(ctx)) {
 		argv, codex = []string{launcher}, true
@@ -292,7 +295,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	if codex && execution.SecretTicket != "" { // Codex would start without the values (secgate/secrets)
 		return nil, secrets.RefuseStart()
 	}
-	if mode == "plan" || execution.EnforceReadonly || (codex && codexModeIsReadOnly(mode)) {
+	if mode == "plan" || execution.EnforceReadonly || (codex && codexcli.ModeIsReadOnly(mode)) {
 		if codex {
 			if argv, err = n.codexReadonlyArgs(launcher, argv, mode); err != nil {
 				return nil, err
@@ -322,7 +325,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	resumeWithTranscript := false
 	if resume != "" {
 		if a, ok := n.agent(resume); ok && !(a.Agent == "claude" && n.paneProcessStopped(ctx, resume, a.PaneID)) {
-			if codexModeIsReadOnly(mode) && a.Agent == "codex" {
+			if codexcli.ModeIsReadOnly(mode) && a.Agent == "codex" {
 				return nil, termflow.ReadonlyStartUnsupported() // A live thread without a local rollout cannot acquire CLI flags either.
 			}
 			n.starts.recovered(resume)
@@ -374,7 +377,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	var instructionFile, instructionChannel string
 	if execution.TaskInstructions != "" {
 		switch {
-		case codex && len(codexTaskConfig(execution.TaskInstructions)) < termherdr.MaxResumeArgv-2048 &&
+		case codex && len(codexterminal.TaskConfig(execution.TaskInstructions)) < termherdr.MaxResumeArgv-2048 &&
 			n.taskCodexChannel(ctx, launcher, cwd, argv, codexPaneEnv(launch)):
 			instructionChannel = "codex"
 			argv = codexTaskArgs(argv, execution.TaskInstructions)
@@ -402,11 +405,11 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 	if codex { // codex_start.go
 		if resume != "" { // a Codex thread is resumed above: this id is not one
-			return nil, sessionexec.Refusal(codexResumeRefused, "找不到这个 Codex 会话的记录，没法接着它：请在电脑上恢复（codex resume）。", nil)
+			return nil, sessionexec.Refusal(codexhandoff.ResumeRefused, "找不到这个 Codex 会话的记录，没法接着它：请在电脑上恢复（codex resume）。", nil)
 		}
-		s, err := n.startCodex(ctx, launch, cwd, launcher, argv, execution, prompt, ws, tabName, mode)
+		s, err := n.codexStarter().Launch(ctx, launch, cwd, launcher, argv, execution, prompt, ws, tabName, mode)
 		if err == nil && strings.TrimSpace(prompt) != "" {
-			n.codexGoalAfterStart(s.SessionID, s.PaneID, execution.Goal) // its first message is in (codex_start_goal.go)
+			n.terminalGoal().AfterStart(s.SessionID, s.PaneID, execution.Goal) // its first message is in (codex_start_goal.go)
 		}
 		if err = n.noteUnisolatedVisitorStart(before, visitor, s, err, "codex"); err != nil {
 			return nil, err
@@ -551,7 +554,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 	instructionFile := req.InstructionFile
 	instructionChannel := req.InstructionChannel
 	visitor := req.Visitor
-	if err := n.codexFunctionLauncher(ctx, launcher, true); err != nil {
+	if err := n.codexCommands().FunctionLauncher(ctx, launcher, true); err != nil {
 		return nil, err
 	}
 	id := resume

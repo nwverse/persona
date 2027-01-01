@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask/codexdialog"
+
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
@@ -27,9 +29,9 @@ func cxUserLine(text string) string {
 	return `{"timestamp":"2026-11-01T13:41:00.000Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"` + r.Replace(text) + `"}]}}}`
 }
 
-func onlyCard(t *testing.T, n *Node) codexCard {
+func onlyCard(t *testing.T, n *Node) codexdialog.Card {
 	t.Helper()
-	cards := n.codexCardsNow(context.Background(), "")
+	cards := n.codexQuestions().Open(context.Background(), "")
 	if len(cards) != 1 {
 		t.Fatalf("cards %+v", cards)
 	}
@@ -61,11 +63,11 @@ func codexTUI(t *testing.T, f *fakeHerdr, path string) *[]string {
 func TestCodexCardsListed(t *testing.T) {
 	n, f, _ := codexNode(t, proto.StatusBlocked, cxAsyncCall, cxAsyncOut)
 	f.setScreen(cxPane, screenFixture(t, "codex-0.163.0-exec-approval-120.txt"))
-	cards := n.codexCardsNow(context.Background(), "")
+	cards := n.codexQuestions().Open(context.Background(), "")
 	if len(cards) != 2 {
 		t.Fatalf("cards %+v", cards)
 	}
-	q, a := cards[0].ix, cards[1].ix
+	q, a := cards[0].Interaction, cards[1].Interaction
 	if q.Kind != proto.IxQuestion || q.Agent != "codex" || q.ToolName != "request_user_input_async" || len(q.Questions) != 1 ||
 		q.Questions[0].Question != "Which color should the banner be?" || q.Questions[0].Options[2].Label != "Blue" {
 		t.Errorf("question card %+v", q)
@@ -77,7 +79,7 @@ func TestCodexCardsListed(t *testing.T) {
 	// Not blocked: the screen is not read for an approval.
 	seedLiveAgent(n, cxID, host.Agent{Agent: "codex", PaneID: cxPane, AgentStatus: proto.StatusIdle})
 	f.reset()
-	if cards := n.codexCardsNow(context.Background(), ""); len(cards) != 1 || len(f.trace("pane.read")) != 0 {
+	if cards := n.codexQuestions().Open(context.Background(), ""); len(cards) != 1 || len(f.trace("pane.read")) != 0 {
 		t.Errorf("idle: cards %d, reads %v", len(cards), f.trace("pane.read"))
 	}
 }
@@ -101,12 +103,12 @@ func TestOSC7501GatesPeriodicCodexApprovalReads(t *testing.T) {
 			a.OSC7501 = tc.report
 			seedLiveAgent(n, cxID, a)
 			f.reset()
-			cards := n.codexCardsNow(t.Context(), "")
-			if len(cards) == 0 || len(cards[0].ix.Questions) != 1 {
+			cards := n.codexQuestions().Open(t.Context(), "")
+			if len(cards) == 0 || len(cards[0].Interaction.Questions) != 1 {
 				t.Fatalf("lost rollout question: %+v", cards)
 			}
 			if tc.approve {
-				if len(cards) != 2 || cards[1].approval == nil || len(cards[1].approval.Options) < 2 {
+				if len(cards) != 2 || cards[1].Approval == nil || len(cards[1].Approval.Options) < 2 {
 					t.Fatalf("missing screen approval options: %+v", cards)
 				}
 			} else if reads := f.trace("pane.read"); len(cards) != 1 || len(reads) != 0 {
@@ -121,7 +123,7 @@ func TestCodexAnswerAsync(t *testing.T) {
 	f.setScreen(cxPane, cxEmpty)
 	sent := codexTUI(t, f, path)
 	card := onlyCard(t, n)
-	err := n.codexAnswer(context.Background(), cxID, card.ix.ID, proto.Resolution{Answers: map[string]string{"Which color should the banner be?": "Green"}})
+	err := n.codexAnswer(context.Background(), cxID, card.Interaction.ID, proto.Resolution{Answers: map[string]string{"Which color should the banner be?": "Green"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +135,7 @@ func TestCodexAnswerAsync(t *testing.T) {
 		call("pane.send_text", map[string]any{"pane_id": cxPane, "text": pasteStart + want + pasteEnd}),
 		call("pane.send_keys", map[string]any{"pane_id": cxPane, "keys": []string{"enter"}}),
 	})
-	if cards := n.codexCardsNow(context.Background(), ""); len(cards) != 0 {
+	if cards := n.codexQuestions().Open(context.Background(), ""); len(cards) != 0 {
 		t.Errorf("still listed: %+v", cards)
 	}
 }
@@ -142,7 +144,7 @@ func TestCodexTimestamplessQuestionAnswersOriginalOccurrence(t *testing.T) {
 	n, f, path := codexNode(t, proto.StatusIdle, cxTimestamplessAsk)
 	f.setScreen(cxPane, cxEmpty)
 	sent := codexTUI(t, f, path)
-	card := onlyCard(t, n).ix
+	card := onlyCard(t, n).Interaction
 	answers := map[string]string{"Which color?": "Green"}
 	if err := n.codexAnswerAt(context.Background(), cxID, card.ID, card.CreatedAt, proto.Resolution{Answers: answers}); err != nil {
 		t.Fatalf("the displayed occurrence could not be answered: %v (code %s)", err, refusalCode(err))
@@ -156,19 +158,14 @@ func TestCodexTimestamplessQuestionDoesNotReannounce(t *testing.T) {
 	n, _, _ := codexNode(t, proto.StatusIdle, cxTimestamplessAsk)
 	hub := newScriptHub(t, answerWith(proto.Resolution{}), notifyOK)
 	n.peer = hub.n.peer
-	n.syncCodexCards(context.Background())
+	_, first := n.codexQuestions().Publish(context.Background())
 	waitFor(t, "the first timestamp-less Codex interaction list", func() bool {
 		hub.mu.Lock()
 		defer hub.mu.Unlock()
 		return len(hub.codexLists) == 1
 	})
-	n.cx.mu.Lock()
-	first := n.cx.sentOccurrences
-	n.cx.mu.Unlock()
-	n.syncCodexCards(context.Background())
-	n.cx.mu.Lock()
-	second := n.cx.sentOccurrences
-	n.cx.mu.Unlock()
+
+	_, second := n.codexQuestions().Publish(context.Background())
 	if second != first {
 		t.Fatalf("one open question changed occurrence between polls:\nfirst  %q\nsecond %q", first, second)
 	}
@@ -184,13 +181,13 @@ func TestCodexTimestamplessQuestionReplacementGetsANewOccurrence(t *testing.T) {
 	n, f, path := codexNode(t, proto.StatusIdle, cxTimestamplessAsk)
 	f.setScreen(cxPane, cxEmpty)
 	sent := codexTUI(t, f, path)
-	first := onlyCard(t, n).ix
+	first := onlyCard(t, n).Interaction
 	appendLine(t, path, cxUserLine("moving on"))
-	if cards := n.codexCardsNow(context.Background(), ""); len(cards) != 0 {
+	if cards := n.codexQuestions().Open(context.Background(), ""); len(cards) != 0 {
 		t.Fatalf("the answered timestamp-less question is still open: %+v", cards)
 	}
 	appendLine(t, path, cxTimestamplessAsk)
-	second := onlyCard(t, n).ix
+	second := onlyCard(t, n).Interaction
 	if !second.CreatedAt.After(first.CreatedAt) {
 		t.Fatalf("a reopened same-ID question kept the old occurrence: first=%s second=%s", first.CreatedAt, second.CreatedAt)
 	}
@@ -204,7 +201,7 @@ func TestCodexSkipPublicationRequiresAnAsyncSourceTimestamp(t *testing.T) {
 	n, f, path := codexNode(t, proto.StatusIdle, cxAsyncCall, cxAsyncOut, cxTimestamplessAsk, cxSyncCall)
 	hub := newScriptHub(t, answerWith(proto.Resolution{}), notifyOK)
 	n.peer = hub.n.peer
-	n.syncCodexCards(t.Context())
+	n.codexQuestions().Publish(t.Context())
 	waitFor(t, "Codex card inventory", func() bool {
 		hub.mu.Lock()
 		defer hub.mu.Unlock()
@@ -226,7 +223,7 @@ func TestCodexSkipPublicationRequiresAnAsyncSourceTimestamp(t *testing.T) {
 	}
 	assertTrace(t, f.trace("pane.send_text", "pane.send_keys"), nil)
 	appendLine(t, path, `{"type":"event_msg","payload":{"type":"task_complete"}}`)
-	if cards := n.codexCardsNow(t.Context(), cxID); len(cards) != 2 {
+	if cards := n.codexQuestions().Open(t.Context(), cxID); len(cards) != 2 {
 		t.Fatalf("turn completion did not withdraw only the blocking question: %+v", cards)
 	}
 }
@@ -237,12 +234,12 @@ func TestCodexAnswerAsyncWithSingleRowFooter(t *testing.T) {
 			n, f, path := codexNode(t, proto.StatusIdle, cxAsyncCall, cxAsyncOut)
 			f.setScreen(cxPane, "• Done.\n\n› Ask Codex to do anything\n  GPT-6-Astra high Fast · ~/project · Review project    ⚠ 1 warning · f2 to view\n")
 			sent := codexTUI(t, f, path)
-			err := n.codexAnswer(t.Context(), cxID, onlyCard(t, n).ix.ID, proto.Resolution{Answers: map[string]string{"Which color should the banner be?": answer}})
+			err := n.codexAnswer(t.Context(), cxID, onlyCard(t, n).Interaction.ID, proto.Resolution{Answers: map[string]string{"Which color should the banner be?": answer}})
 			if err != nil {
 				t.Fatal(err)
 			}
 			want := transcript.CodexReplyMessage([]transcript.CodexReply{{QuestionItemID: transcript.QuestionItemID("call_a1", 0), Question: "Which color should the banner be?", Answer: answer}})
-			if len(*sent) != 1 || (*sent)[0] != want || len(n.codexCardsNow(t.Context(), "")) != 0 {
+			if len(*sent) != 1 || (*sent)[0] != want || len(n.codexQuestions().Open(t.Context(), "")) != 0 {
 				t.Fatalf("answer was not taken once by its conversation: %q", *sent)
 			}
 		})
@@ -254,7 +251,7 @@ func TestCodexAnswerAsyncControls(t *testing.T) {
 	n, f, path := codexNode(t, proto.StatusIdle, cxAsyncCall, cxAsyncOut)
 	f.setScreen(cxPane, cxEmpty)
 	sent := codexTUI(t, f, path)
-	err := n.codexAnswer(context.Background(), cxID, onlyCard(t, n).ix.ID, proto.Resolution{Answers: map[string]string{"Which color should the banner be?": "Green\u009b201~\u009bZ\x7f"}})
+	err := n.codexAnswer(context.Background(), cxID, onlyCard(t, n).Interaction.ID, proto.Resolution{Answers: map[string]string{"Which color should the banner be?": "Green\u009b201~\u009bZ\x7f"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +267,7 @@ func TestCodexAnswerAsyncStates(t *testing.T) {
 	t.Run("draft", func(t *testing.T) {
 		n, f, _ := codexNode(t, proto.StatusIdle, cxAsyncCall)
 		f.setScreen(cxPane, cxBox("half typed"))
-		err := n.codexAnswer(context.Background(), cxID, onlyCard(t, n).ix.ID, answer)
+		err := n.codexAnswer(context.Background(), cxID, onlyCard(t, n).Interaction.ID, answer)
 		if refusalCode(err) != screen.InputDraft || len(f.trace("pane.send_text", "pane.send_keys")) != 0 {
 			t.Errorf("err %v, typed %v", err, f.trace("pane.send_text", "pane.send_keys"))
 		}
@@ -278,7 +275,7 @@ func TestCodexAnswerAsyncStates(t *testing.T) {
 	t.Run("approval", func(t *testing.T) {
 		n, f, _ := codexNode(t, proto.StatusIdle, cxAsyncCall)
 		f.setScreen(cxPane, screenFixture(t, "codex-0.163.0-exec-approval-120.txt"))
-		err := n.codexAnswer(context.Background(), cxID, onlyCard(t, n).ix.ID, answer)
+		err := n.codexAnswer(context.Background(), cxID, onlyCard(t, n).Interaction.ID, answer)
 		if refusalCode(err) != screen.DialogOpen || len(f.trace("pane.send_text", "pane.send_keys")) != 0 {
 			t.Errorf("err %v, typed %v", err, f.trace("pane.send_text", "pane.send_keys"))
 		}
@@ -291,7 +288,7 @@ func TestCodexAnswerAsyncStates(t *testing.T) {
 			n, f, path := codexNode(t, proto.StatusIdle, cxAsyncCall)
 			f.screenSteps(cxPane, isKeys(c.key), screenFixture(t, c.fixture), cxEmpty)
 			sent := codexTUI(t, f, path)
-			if err := n.codexAnswer(context.Background(), cxID, onlyCard(t, n).ix.ID, answer); err != nil {
+			if err := n.codexAnswer(context.Background(), cxID, onlyCard(t, n).Interaction.ID, answer); err != nil {
 				t.Fatal(err)
 			}
 			keys := f.trace("pane.send_keys")
@@ -303,7 +300,7 @@ func TestCodexAnswerAsyncStates(t *testing.T) {
 	t.Run("answered at the computer", func(t *testing.T) {
 		n, f, path := codexNode(t, proto.StatusIdle, cxAsyncCall)
 		f.setScreen(cxPane, cxEmpty)
-		id := onlyCard(t, n).ix.ID
+		id := onlyCard(t, n).Interaction.ID
 		appendLine(t, path, cxUserLine("green please"))
 		err := n.codexAnswer(context.Background(), cxID, id, answer)
 		if refusalCode(err) != screen.PromptChanged || len(f.trace("pane.send_text", "pane.send_keys")) != 0 {
@@ -331,7 +328,7 @@ func TestCodexAnswerApproval(t *testing.T) {
 			f.screenSteps(cxPane, isKeys(c.keys), screenFixture(t, "codex-0.163.0-exec-approval-120.txt"), cxEmpty)
 			sent := codexTUI(t, f, path)
 			card := onlyCard(t, n)
-			if err := n.codexAnswer(context.Background(), cxID, card.ix.ID, c.r); err != nil {
+			if err := n.codexAnswer(context.Background(), cxID, card.Interaction.ID, c.r); err != nil {
 				t.Fatal(err)
 			}
 			if keys := f.trace("pane.send_keys"); len(keys) == 0 || keys[0] != call("pane.send_keys", map[string]any{"pane_id": cxPane, "keys": []string{c.keys}}) {
@@ -345,7 +342,7 @@ func TestCodexAnswerApproval(t *testing.T) {
 	t.Run("changed", func(t *testing.T) {
 		n, f, _ := codexNode(t, proto.StatusBlocked)
 		f.setScreen(cxPane, screenFixture(t, "codex-0.163.0-exec-approval-120.txt"))
-		id := onlyCard(t, n).ix.ID
+		id := onlyCard(t, n).Interaction.ID
 		f.setScreen(cxPane, screenFixture(t, "codex-0.153.4-exec-approval-120.txt")) // another command's approval
 		err := n.codexAnswer(context.Background(), cxID, id, proto.Resolution{Allow: &yes})
 		if refusalCode(err) != screen.PromptChanged || len(f.trace("pane.send_keys")) != 0 {
@@ -360,17 +357,17 @@ func TestCodexAnswerRejectsAnEarlierOccurrence(t *testing.T) {
 	f.setScreen(cxPane, approval)
 	first := onlyCard(t, n)
 	f.setScreen(cxPane, cxEmpty)
-	if cards := n.codexCardsNow(context.Background(), cxID); len(cards) != 0 {
+	if cards := n.codexQuestions().Open(context.Background(), cxID); len(cards) != 0 {
 		t.Fatalf("empty-screen transition left cards: %+v", cards)
 	}
 	f.setScreen(cxPane, approval)
 	replacement := onlyCard(t, n)
-	if replacement.ix.ID != first.ix.ID || !replacement.ix.CreatedAt.After(first.ix.CreatedAt) {
-		t.Fatalf("fixture did not create a later same-ID occurrence: first=%+v replacement=%+v", first.ix, replacement.ix)
+	if replacement.Interaction.ID != first.Interaction.ID || !replacement.Interaction.CreatedAt.After(first.Interaction.CreatedAt) {
+		t.Fatalf("fixture did not create a later same-ID occurrence: first=%+v replacement=%+v", first.Interaction, replacement.Interaction)
 	}
 	allow := true
 	_, err := request(t, n, "codex.answer", map[string]any{
-		"session_id": cxID, "id": first.ix.ID, "created_at": first.ix.CreatedAt,
+		"session_id": cxID, "id": first.Interaction.ID, "created_at": first.Interaction.CreatedAt,
 		"resolution": proto.Resolution{Allow: &allow},
 	})
 	if refusalCode(err) != screen.PromptChanged || len(f.trace("pane.send_keys", "pane.send_text")) != 0 {
@@ -429,10 +426,10 @@ func TestCodexAnswerOverlay(t *testing.T) {
 		}
 	})
 	card := onlyCard(t, n)
-	if card.ix.Questions[0].Header != "Color" || card.ix.Questions[1].Options[1].Description != "two lines" {
-		t.Errorf("card %+v", card.ix)
+	if card.Interaction.Questions[0].Header != "Color" || card.Interaction.Questions[1].Options[1].Description != "two lines" {
+		t.Errorf("card %+v", card.Interaction)
 	}
-	err := n.codexAnswer(context.Background(), cxID, card.ix.ID, proto.Resolution{Answers: map[string]string{
+	err := n.codexAnswer(context.Background(), cxID, card.Interaction.ID, proto.Resolution{Answers: map[string]string{
 		"Which color should the banner be?": "Blue", "How tall should it be?": "Medium\x15",
 	}})
 	if err != nil {
@@ -451,7 +448,7 @@ func TestCodexAnswerOverlayBusy(t *testing.T) {
 	n, f, _ := codexNode(t, proto.StatusBlocked, cxSyncCall)
 	notes := strings.Replace(screenFixture(t, "codex-0.153.4-plan-question-notes-120.txt"), "› Add notes", "› Purp", 1)
 	f.setScreen(cxPane, notes)
-	err := n.codexAnswer(context.Background(), cxID, onlyCard(t, n).ix.ID, proto.Resolution{Answers: map[string]string{
+	err := n.codexAnswer(context.Background(), cxID, onlyCard(t, n).Interaction.ID, proto.Resolution{Answers: map[string]string{
 		"Which color should the banner be?": "Red", "How tall should it be?": "Small",
 	}})
 	if refusalCode(err) != screen.DialogOpen || len(f.trace("pane.send_text", "pane.send_keys")) != 0 {
@@ -516,7 +513,7 @@ func TestCodexAnswerOverlayFromLaterQuestion(t *testing.T) {
 		}
 	})
 	card := onlyCard(t, n)
-	err := n.codexAnswer(context.Background(), cxID, card.ix.ID, proto.Resolution{Answers: map[string]string{
+	err := n.codexAnswer(context.Background(), cxID, card.Interaction.ID, proto.Resolution{Answers: map[string]string{
 		"Which color should the banner be?": "Red", "How tall should it be?": "Small",
 	}})
 	if err != nil {
@@ -534,7 +531,7 @@ func TestCodexAnswerOverlayFromLaterQuestion(t *testing.T) {
 func TestCodexCardsOfJoinedThreads(t *testing.T) {
 	n, f, _ := codexNode(t, proto.StatusBlocked, cxAsyncCall, cxSyncCall)
 	f.setScreen(cxPane, screenFixture(t, "codex-0.163.0-exec-approval-120.txt"))
-	if cards := n.codexCardsNow(context.Background(), ""); len(cards) != 2 {
+	if cards := n.codexQuestions().Open(context.Background(), ""); len(cards) != 2 {
 		t.Fatalf("to begin with: %+v", cards) // the async and the overlay question (an overlay hides any approval)
 	}
 	resetCodexPool(n)
@@ -545,8 +542,8 @@ func TestCodexCardsOfJoinedThreads(t *testing.T) {
 	}
 	remote := fixtureOwner(t, n, home, "daemon", cxID, true)
 	f.reset()
-	cards := n.codexCardsNow(context.Background(), "")
-	if len(cards) != 1 || cards[0].ask == nil || !cards[0].ask.Async {
+	cards := n.codexQuestions().Open(context.Background(), "")
+	if len(cards) != 1 || cards[0].Ask == nil || !cards[0].Ask.Async {
 		t.Errorf("joined: %+v", cards)
 	}
 	if len(f.trace("pane.read")) != 0 {
@@ -559,7 +556,7 @@ func TestCodexCardsOfJoinedThreads(t *testing.T) {
 	fixtureDisconnect(remote)
 	waitFor(t, "old daemon disconnected", func() bool { return fixtureRemote(n, "daemon") == nil })
 	fixtureOwner(t, n, home, "daemon", cxID, false)
-	if cards := n.codexCardsNow(context.Background(), ""); len(cards) != 2 {
+	if cards := n.codexQuestions().Open(context.Background(), ""); len(cards) != 2 {
 		t.Errorf("seen on an app-server but not joined: %+v", cards)
 	}
 	if route, note := n.codexPool.Route(cxID, n.state, n.codexArgv); route != codexdaemon.RouteTerminal || note == "" {
@@ -573,8 +570,8 @@ func TestCodexSyncListsSameIDReplacementWithoutAnEmptySync(t *testing.T) {
 	n.peer = hub.n.peer
 	approval := screenFixture(t, "codex-0.163.0-exec-approval-120.txt")
 	f.setScreen(cxPane, approval)
-	first := onlyCard(t, n).ix
-	n.syncCodexCards(context.Background())
+	first := onlyCard(t, n).Interaction
+	n.codexQuestions().Publish(context.Background())
 	waitFor(t, "the first Codex interaction list", func() bool {
 		hub.mu.Lock()
 		defer hub.mu.Unlock()
@@ -582,11 +579,10 @@ func TestCodexSyncListsSameIDReplacementWithoutAnEmptySync(t *testing.T) {
 	})
 	// A targeted answer scan observed A gone, but no empty full sync ran before B
 	// appeared. Only A's occurrence cache is cleared; its ID remains in cx.sent.
-	n.cx.mu.Lock()
-	n.cx.created.ClearID(first.ID)
-	n.cx.mu.Unlock()
+	f.setScreen(cxPane, "› ")
+	_ = n.codexQuestions().Open(context.Background(), cxID)
 	f.setScreen(cxPane, approval)
-	n.syncCodexCards(context.Background())
+	n.codexQuestions().Publish(context.Background())
 	waitFor(t, "the same-ID replacement Codex interaction list", func() bool {
 		hub.mu.Lock()
 		defer hub.mu.Unlock()
@@ -603,15 +599,16 @@ func TestCodexSyncListsSameIDReplacementWithoutAnEmptySync(t *testing.T) {
 // A card handed back to the computer stays off the phone while Codex asks it, and the same approval asked again
 // later is a new card (#3766: the hand-back used to keep it off the phone until the node restarted).
 func TestCodexDismissedApprovalComesBack(t *testing.T) {
+	var listed string
 	const hold = 150 * time.Millisecond
 	n, f, _ := codexNode(t, proto.StatusBlocked)
-	n.cx.holdFor = hold
+	n.questionBook = questionCards(hold)
 	approval := screenFixture(t, "codex-0.163.0-exec-approval-120.txt")
 	f.setScreen(cxPane, approval)
-	id := onlyCard(t, n).ix.ID
-	n.syncCodexCards(context.Background())
-	if n.cx.sent != id {
-		t.Fatalf("listed %q, want %q", n.cx.sent, id)
+	id := onlyCard(t, n).Interaction.ID
+	listed, _ = n.codexQuestions().Publish(context.Background())
+	if listed != id {
+		t.Fatalf("listed %q, want %q", listed, id)
 	}
 	if err := n.codexAnswer(context.Background(), cxID, id, proto.Resolution{Dismiss: true}); err != nil {
 		t.Fatal(err)
@@ -619,69 +616,71 @@ func TestCodexDismissedApprovalComesBack(t *testing.T) {
 
 	// Still asked on the computer for well past codexHold: each sync sees it again, so it stays the computer's.
 	for end := time.Now().Add(4 * hold); time.Now().Before(end); time.Sleep(hold / 5) {
-		n.syncCodexCards(context.Background())
-		if n.cx.sent != "" {
-			t.Fatalf("still asked on the computer but listed: %q", n.cx.sent)
+		listed, _ = n.codexQuestions().Publish(context.Background())
+		if listed != "" {
+			t.Fatalf("still asked on the computer but listed: %q", listed)
 		}
 	}
 
 	// Answered at the computer (one screen read without it), then the same approval asked again at once: a new card.
 	f.setScreen(cxPane, cxEmpty)
-	n.syncCodexCards(context.Background())
+	n.codexQuestions().Publish(context.Background())
 	f.setScreen(cxPane, approval)
-	n.syncCodexCards(context.Background())
-	if n.cx.sent != id {
-		t.Fatalf("the same approval asked again: listed %q, want %q", n.cx.sent, id)
+	listed, _ = n.codexQuestions().Publish(context.Background())
+	if listed != id {
+		t.Fatalf("the same approval asked again: listed %q, want %q", listed, id)
 	}
 }
 
 // A screen read that fails says nothing about the dialog: a handed-back card is not forgotten for it.
 func TestCodexDismissedApprovalKeptOverAFailedRead(t *testing.T) {
+	var listed string
 	n, f, _ := codexNode(t, proto.StatusBlocked)
 	f.setScreen(cxPane, screenFixture(t, "codex-0.163.0-exec-approval-120.txt"))
-	id := onlyCard(t, n).ix.ID
+	id := onlyCard(t, n).Interaction.ID
 	if err := n.codexAnswer(context.Background(), cxID, id, proto.Resolution{Dismiss: true}); err != nil {
 		t.Fatal(err)
 	}
 	seedLiveAgent(n, cxID, host.Agent{Agent: "codex", PaneID: cxPane, AgentStatus: proto.StatusWorking, Cwd: "/private/tmp/project"})
-	n.syncCodexCards(context.Background()) // not blocked: the screen is not read
+	n.codexQuestions().Publish(context.Background()) // not blocked: the screen is not read
 	seedLiveAgent(n, cxID, host.Agent{Agent: "codex", PaneID: cxPane, AgentStatus: proto.StatusBlocked, Cwd: "/private/tmp/project"})
-	n.syncCodexCards(context.Background())
-	if n.cx.sent != "" {
-		t.Fatalf("listed again without the dialog having gone: %q", n.cx.sent)
+	listed, _ = n.codexQuestions().Publish(context.Background())
+	if listed != "" {
+		t.Fatalf("listed again without the dialog having gone: %q", listed)
 	}
 }
 
 // An approval answered on the phone and asked again right after its dialog left the screen is listed at once, not
 // after codexHold (#4585): one screen read with no approval on it ends the hold. A question card keeps its hold.
 func TestCodexAnsweredApprovalAskedAgainIsListedAtOnce(t *testing.T) {
+	var listed string
 	yes := true
 	n, f, path := codexNode(t, proto.StatusBlocked)
 	approval := screenFixture(t, "codex-0.163.0-exec-approval-120.txt")
 	f.screenSteps(cxPane, isKeys("1"), approval, cxEmpty)
 	_ = codexTUI(t, f, path)
-	id := onlyCard(t, n).ix.ID
+	id := onlyCard(t, n).Interaction.ID
 	if err := n.codexAnswer(context.Background(), cxID, id, proto.Resolution{Allow: &yes}); err != nil {
 		t.Fatal(err)
 	}
-	n.syncCodexCards(context.Background()) // the dialog is gone: a screen read without it
-	if n.cx.sent != "" {
-		t.Fatalf("listed with no dialog: %q", n.cx.sent)
+	listed, _ = n.codexQuestions().Publish(context.Background()) // the dialog is gone: a screen read without it
+	if listed != "" {
+		t.Fatalf("listed with no dialog: %q", listed)
 	}
 	f.setScreen(cxPane, approval) // Codex asks the same approval again
-	n.syncCodexCards(context.Background())
-	if n.cx.sent != id {
-		t.Fatalf("the same approval asked again: listed %q, want %q at once", n.cx.sent, id)
+	listed, _ = n.codexQuestions().Publish(context.Background())
+	if listed != id {
+		t.Fatalf("the same approval asked again: listed %q, want %q at once", listed, id)
 	}
 
 	// Held but never seen gone (the screen not read: the session not blocked), it stays held.
-	n.cx.hold(cxID, id)
+	n.questionBook.Hold(cxID, id)
 	seedLiveAgent(n, cxID, host.Agent{Agent: "codex", PaneID: cxPane, AgentStatus: proto.StatusWorking, Cwd: "/private/tmp/project"})
-	n.syncCodexCards(context.Background())
+	n.codexQuestions().Publish(context.Background())
 	seedLiveAgent(n, cxID, host.Agent{Agent: "codex", PaneID: cxPane, AgentStatus: proto.StatusBlocked, Cwd: "/private/tmp/project"})
-	n.syncCodexCards(context.Background())
-	if n.cx.sent != "" {
-		t.Fatalf("listed during its hold without the dialog having gone: %q", n.cx.sent)
+	listed, _ = n.codexQuestions().Publish(context.Background())
+	if listed != "" {
+		t.Fatalf("listed during its hold without the dialog having gone: %q", listed)
 	}
 }
 
@@ -693,7 +692,7 @@ func TestTerminalCodexAnswerWaitsBeforeTyping(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			n, f, path := codexNode(t, proto.StatusIdle, cxAsyncCall, cxAsyncOut)
 			f.setScreen(cxPane, screenText+cxEmpty)
-			card := onlyCard(t, n).ix
+			card := onlyCard(t, n).Interaction
 			params := map[string]any{
 				"session_id": cxID, "id": card.ID, "created_at": card.CreatedAt, "wait_until_idle": true,
 				"resolution": proto.Resolution{Answers: map[string]string{"Which color should the banner be?": "Green"}},
@@ -709,7 +708,7 @@ func TestTerminalCodexAnswerWaitsBeforeTyping(t *testing.T) {
 			if _, err := request(t, n, "codex.answer", params); err != nil {
 				t.Fatal(err)
 			}
-			if len(*sent) != 1 || len(n.codexCardsNow(t.Context(), cxID)) != 0 {
+			if len(*sent) != 1 || len(n.codexQuestions().Open(t.Context(), cxID)) != 0 {
 				t.Fatalf("expected one confirmed answer, sent %q", *sent)
 			}
 		})
@@ -738,7 +737,7 @@ func TestTerminalCodexAnswerRequiresMatchingReceipt(t *testing.T) {
 			defer cancel()
 			result := make(chan error, 1)
 			go func() {
-				result <- n.codexAnswerAtMode(ctx, cxID, card.ix.ID, card.ix.CreatedAt,
+				result <- n.codexAnswerAtMode(ctx, cxID, card.Interaction.ID, card.Interaction.CreatedAt,
 					proto.Resolution{Answers: map[string]string{"Which color should the banner be?": "Green"}}, true)
 			}()
 			var reply string
@@ -752,7 +751,7 @@ func TestTerminalCodexAnswerRequiresMatchingReceipt(t *testing.T) {
 			select {
 			case err := <-result:
 				t.Fatalf("answer completed before a receipt: %v", err)
-			case <-time.After(3 * codexPoll):
+			case <-time.After(3 * codexdialog.Poll):
 			}
 
 			want := ""
@@ -783,7 +782,7 @@ func TestTerminalCodexAnswerChecksRolloutWhileScreenLooksIdle(t *testing.T) {
 	const done = `{"type":"event_msg","payload":{"type":"task_complete","turn_id":"busy"}}`
 	n, f, path := codexNode(t, proto.StatusIdle, cxAsyncCall, cxAsyncOut, start)
 	f.setScreen(cxPane, cxEmpty)
-	card := onlyCard(t, n).ix
+	card := onlyCard(t, n).Interaction
 	answers := proto.Resolution{Answers: map[string]string{"Which color should the banner be?": "Green"}}
 	if err := n.codexAnswerAtMode(t.Context(), cxID, card.ID, card.CreatedAt, answers, true); refusalCode(err) != proto.CodexAnswerBusy {
 		t.Fatalf("active rollout answer = %v (%s)", err, refusalCode(err))
@@ -873,7 +872,7 @@ func TestTerminalCodexNativeBusyAnswer(t *testing.T) {
 				return pane
 			}
 			f.setScreen(cxPane, collapsed)
-			card := n.codexCardsNow(t.Context(), cxID)[0]
+			card := n.codexQuestions().Open(t.Context(), cxID)[0]
 			answer := "Green"
 			if outcome == "custom" || outcome == "custom draft" {
 				answer = "Golden kiwi"
@@ -895,7 +894,7 @@ func TestTerminalCodexNativeBusyAnswer(t *testing.T) {
 					writes++
 					f.setScreen(cxPane, collapsed)
 					if outcome == "confirmed" || outcome == "inline code" || outcome == "custom" {
-						msg, err := codexReplyText(&card, resolution)
+						msg, err := codexdialog.ReplyText(&card, resolution)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -905,7 +904,7 @@ func TestTerminalCodexNativeBusyAnswer(t *testing.T) {
 			})
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			err := n.codexAnswerAtDelivery(ctx, cxID, card.ix.ID, card.ix.CreatedAt, resolution, true, outcome != "legacy manager")
+			err := n.answerInteraction(ctx, cxID, card.Interaction.ID, card.Interaction.CreatedAt, resolution, true, outcome != "legacy manager")
 			want := ""
 			if outcome != "confirmed" && outcome != "inline code" && outcome != "custom" {
 				want = proto.CodexAnswerBusy
@@ -928,11 +927,21 @@ func TestTerminalCodexNativeBusyAnswer(t *testing.T) {
 				t.Fatalf("submissions=%d, texts=%d", writes, texts)
 			}
 			if want == "" { // A second delivery for the resolved occurrence cannot type again.
-				_ = n.codexAnswerAtDelivery(ctx, cxID, card.ix.ID, card.ix.CreatedAt, resolution, true, outcome != "legacy manager")
+				_ = n.answerInteraction(ctx, cxID, card.Interaction.ID, card.Interaction.CreatedAt, resolution, true, outcome != "legacy manager")
 				if writes != 1 {
 					t.Fatalf("duplicate submission: %d", writes)
 				}
 			}
 		})
 	}
+}
+
+func (n *Node) codexAnswer(ctx context.Context, session, id string, r proto.Resolution) error {
+	return n.answerInteraction(ctx, session, id, time.Time{}, r, false, false)
+}
+func (n *Node) codexAnswerAt(ctx context.Context, session, id string, at time.Time, r proto.Resolution) error {
+	return n.answerInteraction(ctx, session, id, at, r, false, false)
+}
+func (n *Node) codexAnswerAtMode(ctx context.Context, session, id string, at time.Time, r proto.Resolution, wait bool) error {
+	return n.answerInteraction(ctx, session, id, at, r, wait, false)
 }

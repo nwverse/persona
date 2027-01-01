@@ -34,7 +34,7 @@ func (o ownerLineNode) Echoed(session string, items []proto.Item) []proto.Item {
 }
 
 func (o ownerLineNode) TranscriptDirs() (projects, codexHomes []string) {
-	return o.n.projectDirs(), []string{o.n.codexHome(), o.n.legacyCodexHome()}
+	return o.n.projectDirs(), []string{o.n.codexHome(), o.n.identityReader().LegacyHome()}
 }
 
 // ownerLinePoll answers what the report asks of the sessions one list pass found.

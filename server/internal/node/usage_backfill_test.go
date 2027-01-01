@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/usageledger"
 	"github.com/nwverse/persona/server/internal/node/usagezst"
 	"github.com/nwverse/persona/server/internal/node/usagezst/zsttest"
@@ -215,7 +217,7 @@ func TestUsageZstWireBackfill(t *testing.T) {
 	t.Cleanup(usagezst.SetLimitsForTest(32<<10, 2, 0))
 	bombPath := filepath.Join(archived, "rollout-2026-01-01T00-00-00-019b5000-0000-7000-8000-000000000003.jsonl.zst")
 	zsttest.WriteRollout(t, bombPath, zsttest.BombRollout("019b5000-0000-7000-8000-000000000003", repoDir, day.Add(5*time.Minute), 256<<10), true, time.Time{})
-	expireRollouts(filepath.Join(home, ".codex"), true)
+	codexhistory.Expire(filepath.Join(home, ".codex"), true)
 	if _, bombPuts := runWire(); len(bombPuts) != 0 {
 		t.Fatalf("capped bomb sent %d backfill puts (must abort without marking done): %s", len(bombPuts), bombPuts[0])
 	}

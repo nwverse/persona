@@ -294,11 +294,11 @@ func TestBackwardClockAndNilGuardsInEndpointStateHookAndBackoff(t *testing.T) {
 	nilRL.NoteReached(testEP)
 
 	// HookState: backward clock must not keep a stopped or dead-parent hook fresh; nil alive fails closed.
-	stoppedHook := codexdaemon.NewHookState(proto.StatusWorking, codexhooks.EventStop, false, t0, 123)
+	stoppedHook := codexhooks.NewHookState(proto.StatusWorking, codexhooks.EventStop, false, t0, 123)
 	if stoppedHook.Active(t0.Add(-time.Hour), 10*time.Minute, func(int) bool { return false }) {
 		t.Fatal("stopped hook must not stay fresh on backward wall-clock step")
 	}
-	deadHook := codexdaemon.NewHookState(proto.StatusWorking, codexhooks.EventPreTool, false, t0, 123)
+	deadHook := codexhooks.NewHookState(proto.StatusWorking, codexhooks.EventPreTool, false, t0, 123)
 	if deadHook.Active(t0.Add(-time.Hour), 10*time.Minute, func(int) bool { return false }) {
 		t.Fatal("dead-parent hook must not stay fresh on backward wall-clock step")
 	}
@@ -338,7 +338,7 @@ func TestRapidCodexDaemonClockAndBackoffInvariants(t *testing.T) {
 		if !rb.Due(spec.ID, spec, back, "p") {
 			rt.Fatalf("RetryBook.Due false on backward step -%ds", backSec)
 		}
-		h := codexdaemon.NewHookState(proto.StatusWorking, codexhooks.EventStop, false, t0, 1)
+		h := codexhooks.NewHookState(proto.StatusWorking, codexhooks.EventStop, false, t0, 1)
 		if h.Active(back, time.Hour, func(int) bool { return false }) {
 			rt.Fatalf("stopped HookState active on backward step -%ds", backSec)
 		}

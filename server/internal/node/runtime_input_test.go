@@ -109,7 +109,7 @@ func TestRuntimeCommandInputRoundTrip(t *testing.T) {
 	if json.Unmarshal(card.ToolInput, &in) != nil || in != want {
 		t.Fatalf("wrong card input: %s", card.ToolInput)
 	}
-	n.syncCodexCards(context.Background())
+	n.codexQuestions().Publish(context.Background())
 	waitFor(t, "codex.interactions", func() bool {
 		hub.mu.Lock()
 		defer hub.mu.Unlock()

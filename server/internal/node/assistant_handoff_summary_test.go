@@ -12,6 +12,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -132,7 +134,7 @@ func TestAssistantHandoffCodexThread(t *testing.T) {
 	const thread = "11111111-2222-4333-8444-555555555555"
 	home := t.TempDir()
 	writeMetaRollout(t, home, thread, `{"id":"`+thread+`","cwd":"/work/app","source":"cli"}`, time.Now())
-	path := rolloutPath(home, thread)
+	path := codexhistory.RolloutPath(home, thread)
 	id := n.codexPool.Register(home, thread, path)
 	native, got := n.handoffReference(id)
 	if id == thread || native != thread || path == "" || got != path {

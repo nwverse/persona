@@ -241,7 +241,7 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 			runtimeextras.SettleDownstreamArchived(&s)
 		}
 		hasCard := n.activeAskTable().Active(id) || n.approvalLedger().HasActive(id)
-		asked := s.Capabilities.Send && s.PaneID == "" && n.cx.hasOutsideAsk(id)
+		asked := s.Capabilities.Send && s.PaneID == "" && n.questionBook.HasOutsideAsk(id)
 		// Reconcile the pane-less held records before deriving the card capability.
 		held := s.PaneID == "" && n.heldConfirmed(id, c)
 		if hasCard || asked || held {

@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"os/exec"
 
@@ -11,31 +10,12 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodels"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
-	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The Codex model-cache/config persistence and reconciliation core lives in
 // agentexec/codex/codexmodel (node-free). This file keeps the node refusal
 // payload for invalid config and the Node/process launcher/CLI probes.
-
-// validateCodexConfigModel fails fast when <home>/config.toml sets a non-empty `model` that is not a valid slug.
-func validateCodexConfigModel(home string) error {
-	raw := codexmodel.ReadConfigRawModel(home)
-	if raw == "" || proto.ValidModelID(raw) {
-		return nil
-	}
-	data := map[string]any{"model": raw}
-	sug := codexmodel.SuggestSlug(home, raw)
-	var msg string
-	if sug != "" {
-		data["suggestion"] = sug
-		msg = fmt.Sprintf("Codex config.toml sets invalid model %q (use slug %q instead). Fix it in Settings › Codex Settings or pick an explicit model.", raw, sug)
-	} else {
-		msg = fmt.Sprintf("Codex config.toml sets invalid model %q. Fix it in Settings › Codex Settings or pick an explicit model.", raw)
-	}
-	return sessionexec.Refusal(proto.CodeCodexInvalidConfigModel, msg, data)
-}
 
 func (n *Node) codexAppLauncherModels(ctx context.Context, refresh bool) (proto.LauncherModels, error) {
 	home := n.codexHome()

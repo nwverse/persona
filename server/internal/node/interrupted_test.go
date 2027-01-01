@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
+
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -100,7 +102,7 @@ func TestRecordRunningKeepsRanAt(t *testing.T) {
 func TestNoteResumeFailed(t *testing.T) {
 	n, _ := testNode(t)
 	for id, err := range map[string]error{
-		"gone":  sessionexec.Refusal(codexResumeRefused, "Codex could not find its session", nil),
+		"gone":  sessionexec.Refusal(codexhandoff.ResumeRefused, "Codex could not find its session", nil),
 		"fine":  nil,
 		"maybe": modelswitch.UnconfirmedStart(errors.New("no answer from the pane")),
 		"kept":  withKeptTab(sessionexec.Refusal(proto.CodeAgentStartStalled, "stalled", nil), "w1:p1", time.Now()),

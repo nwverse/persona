@@ -1,9 +1,11 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"os"
 	"path/filepath"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usageledger"
@@ -19,8 +21,8 @@ func (n *Node) usageAdapters() []usagemeterlocal.UsageSource {
 
 func recentUsageRollouts(home string) []string {
 	var paths []string
-	for _, r := range rolloutSegments(home) {
-		paths = append(paths, r.path)
+	for _, r := range codexhistory.RolloutSegments(home) {
+		paths = append(paths, r.Path)
 	}
 	return paths
 }
@@ -52,7 +54,7 @@ func codexUsageSource(path, legacy string) string {
 	for dir := filepath.Dir(path); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
 		if base := filepath.Base(dir); base == "sessions" || base == "archived_sessions" {
 			home := canonicalCodexHome(filepath.Dir(dir), "")
-			if id := rolloutThreadID(home, path); id != "" && home != "" {
+			if id := codexhistory.RolloutThreadID(home, path); id != "" && home != "" {
 				return codexhome.SourceID(home, id, legacy)
 			}
 			break

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 
 	"github.com/nwverse/persona/server/internal/host"
@@ -108,7 +110,7 @@ func (n *Registry) Discover() {
 				if !codexdesktop.PathWithin(path, home) { // Windows paths do not tell case apart (codex_desktop.go)
 					continue
 				}
-				if thread := n.history.ThreadID(home, path); thread != "" {
+				if thread := codexhistory.RolloutThreadID(home, path); thread != "" {
 					if n.discovery.SessionBlocked(p.HerdrSession) {
 						id := n.PublicID(home, thread)
 						if !n.discovery.KeepThread(id, p.HerdrSession) {

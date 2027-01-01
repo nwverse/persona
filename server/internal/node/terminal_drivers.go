@@ -40,7 +40,7 @@ func (n *Node) AppInput(ctx context.Context, id string, msg inputwire.Message, s
 	}
 	if route, ok := sessionexec.RouteFrom(ctx); !ok || route.Kind != proto.SessionRouteTerminal {
 		if n.externalCodex(id) {
-			if n.codexResumableIn(ctx, id, nil) { // nothing runs it: a stopped agent takes no messages (stopped.go, #4754)
+			if n.handoff().Resumable(ctx, id, n.inspectList(nil)) { // nothing runs it: a stopped agent takes no messages (stopped.go, #4754)
 				return true, termflow.StoppedRefusal(id)
 			}
 			return true, telemetry.NodeSendOf(ctx).Via("codex_app").Handed(n.codexPool.SendInput(ctx, id, msg.Text, msg.Images, steer))
@@ -119,7 +119,9 @@ func (n *Node) AssistantInput(id string) bool {
 	return n.isAssistantSession(id) || n.runtimeAssistant(id)
 }
 
-func (n *Node) RequiresResume(id string) bool { return n.codexPath(id) != "" || n.traexPath(id) != "" }
+func (n *Node) RequiresResume(id string) bool {
+	return n.identityReader().Path(id) != "" || n.traexPath(id) != ""
+}
 
 func (n *Node) CanOpen(id string) bool { return n.freshFork(id) || n.desktopSession(id) }
 

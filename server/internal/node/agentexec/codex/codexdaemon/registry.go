@@ -332,8 +332,8 @@ func (n *Registry) logf(format string, args ...any) {
 	}
 }
 
-func (r *Registry) Local(home, dir, bin, version, root string, allowTemp bool, logger *log.Logger) {
-	r.home, r.dir, r.bin, r.version, r.root, r.allowTempCodexHomes, r.logger = home, dir, bin, version, root, allowTemp, logger
+func (r *Registry) Local(home, dir, bin, version, root string, logger *log.Logger) {
+	r.home, r.dir, r.bin, r.version, r.root, r.logger = home, dir, bin, version, root, logger
 }
 func (r *Registry) Discovery(table ProcessTable, discovery DiscoveryFacts, activity ActivityFacts, homes HomeIndex, hooks Hooks, claims Claims, index *codexhome.HomeIndex) {
 	r.index = index
@@ -351,3 +351,6 @@ func (r *Registry) Transcripts(scope TranscriptScope, history History, updates S
 func (r *Registry) Execution(wire WireFactory, app *codexdesktop.Driver, desktop Desktop, models ModelSelections) {
 	r.wireFactory, r.app, r.desktop, r.models = wire, app, desktop, models
 }
+
+// AllowTemporaryHomes sets the local discovery policy before workers start.
+func (r *Registry) AllowTemporaryHomes(allow bool) { r.allowTempCodexHomes = allow }

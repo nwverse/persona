@@ -124,7 +124,7 @@ func (n *Node) launcherModelsAgent(ctx context.Context, name, agentType string) 
 	if kind := n.launcherConfig().CatalogAgent(name, agentType); kind != "" {
 		return kind
 	}
-	if _, ok := n.codexLauncher(ctx, name); ok {
+	if _, ok := n.codexCommands().Launcher(ctx, name); ok {
 		return "codex"
 	}
 	if !runtimeowner.ShellLauncherNames()[name] {

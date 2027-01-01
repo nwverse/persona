@@ -16,8 +16,9 @@ import (
 func TestPathGuardAgentCredentials(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
-	n := &Node{home: home, allowTempCodexHomes: true, codexPool: codexdaemon.NewRegistry()}
+	n := &Node{home: home, codexPool: codexdaemon.NewRegistry()}
 	n.bindCodex()
+	n.codexPool.AllowTemporaryHomes(true)
 	testSetKnown(n, []string{"~/.claude-work"})
 	testSeedFound(n, []string{filepath.Join(home, "profiles/claude-team")})
 	n.codexPool.Configure(proto.CodexConfig{Homes: []string{"~/codex-work"}})

@@ -326,7 +326,7 @@ func (n *Node) settleSessionStart(ctx context.Context, method string, p *session
 		}
 	}
 	if t := n.panes.View().Attached(p.SessionID); t != "" { // the thread a waiting Codex became since the client looked
-		p.SessionID, params = t, codexask.WithSessionID(params, t)
+		params = p.targetSession(t, params)
 	}
 	params = n.resolveCallAliases(method, p, params)
 	p.ClearContentTaint = p.ClearContentTaint && nodekit.ClearContentTaintExact(params)
@@ -335,10 +335,7 @@ func (n *Node) settleSessionStart(ctx context.Context, method string, p *session
 			return nil, release, err
 		}
 	}
-	if err := n.identityConflict(method, p); err != nil {
-		return nil, release, err
-	}
-	if err := n.checkExternalResume(ctx, p.ResumeSessionID, p.Host); err != nil {
+	if err := n.checkStartSource(ctx, method, p); err != nil {
 		return nil, release, err
 	}
 	route, hasRoute, err := callRoute(ctx, params)
@@ -426,10 +423,10 @@ func (n *Node) resolveCallAliases(method string, p *sessionStartParams, params j
 		return params
 	}
 	if id := n.resolveSessionAlias(method, p.SessionID); p.SessionID != "" && id != p.SessionID {
-		p.SessionID, params = id, codexask.WithSessionID(params, id)
+		params = p.targetSession(id, params)
 	}
 	if id := n.resolveAlias(p.ResumeSessionID); p.ResumeSessionID != "" && id != p.ResumeSessionID {
-		p.ResumeSessionID, params = id, codexask.WithParam(params, "resume_session_id", id)
+		params = p.targetResume(id, params)
 	}
 	return params
 }
@@ -1001,7 +998,8 @@ func (n *Node) stopReviews() {
 	}
 }
 
-func (n *Node) askCodexReview(ctx context.Context, ix proto.Interaction) proto.Resolution {
+func (p reviewSite) Ask(ctx context.Context, ix proto.Interaction) proto.Resolution {
+	n := p.n
 	res, ok, err := nodeassistant.AskResumableWith(ctx, ix, n.handsOn != nil, time.Until(ix.ExpiresAt), nodeclient.ResumeRetry, time.Now,
 		func(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
 			if seat := n.reviewSeat(); seat.connected() {
@@ -1013,4 +1011,19 @@ func (n *Node) askCodexReview(ctx context.Context, ix proto.Interaction) proto.R
 		return proto.Resolution{Dismiss: true}
 	}
 	return res
+}
+
+func (p *sessionStartParams) targetSession(id string, raw json.RawMessage) json.RawMessage {
+	p.SessionID = id
+	return codexask.WithSessionID(raw, id)
+}
+func (p *sessionStartParams) targetResume(id string, raw json.RawMessage) json.RawMessage {
+	p.ResumeSessionID = id
+	return codexask.WithParam(raw, "resume_session_id", id)
+}
+func (n *Node) checkStartSource(ctx context.Context, method string, p *sessionStartParams) error {
+	if err := n.identityConflict(method, p); err != nil {
+		return err
+	}
+	return n.handoff().CheckExternal(ctx, p.ResumeSessionID, p.Host)
 }

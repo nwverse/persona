@@ -35,7 +35,7 @@ It also rules out writing a second indexer inside Persona. This plan answers how
   claudes' `CLAUDE_CONFIG_DIR`, the hub's list), minus blocked directories and folders (`ClaudeDirs.Blocked`,
   `ClaudeDirs.CwdBlocked` in `server/internal/node/machineops/claude_dirs.go`).
 - **Codex and compatible CLIs**: `<home>/sessions/YYYY/MM/DD/rollout-*.jsonl` and `<home>/archived_sessions/`
-  (`codexPath` in `server/internal/node/codex.go`).
+  (`Identity.Path` in `server/internal/node/agentexec/codex/codexstart/codexterminal/paths.go`).
 - **Codex App**: the App deletes rollouts once a chat's history moves into its SQLite database (#3305). The node reads
   that database with the system `sqlite3`, read-only (`codexAppThreads`, `server/internal/node/codex_appdb.go`), and
   writes the history back as rollout lines in its own state directory (`codexAppHistoryPath`,
@@ -139,7 +139,7 @@ redacted or clipped, so a word past the cut is found and a credential that cross
 fails (the line changed since the page was read), the item gives no hit.
 
 **A continued Codex thread is one session.** A thread continued into a new rollout keeps its older segments as
-separate files (`rolloutSegments`, `server/internal/node/codex.go`; the list follows the newest). The scan takes a
+separate files (`rolloutSegments`, `server/internal/node/agentexec/codex/codexstart/codexterminal/paths.go`; the list follows the newest). The scan takes a
 thread's segments together, newest first, and the thread counts toward `limit` only once every segment has been
 searched; one the budget cut short is returned with what was found and `partial: true` on its row. `session.items`
 opens a thread at its newest file, so a hit in an older segment cannot land on its item today: it is returned with

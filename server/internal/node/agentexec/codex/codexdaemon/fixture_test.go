@@ -196,8 +196,6 @@ type sessionFacts struct{}
 func (sessionFacts) OtherProduct(string) bool                                                   { return false }
 func (sessionFacts) RuntimeThread(string) string                                                { return "" }
 func (sessionFacts) Participants(string) (bool, bool)                                           { return false, false }
-func (sessionFacts) RolloutPath(string, string) string                                          { return "" }
-func (sessionFacts) ThreadID(string, string) string                                             { return "" }
 func (sessionFacts) Invalidate(string)                                                          {}
 func (sessionFacts) Selection(string) (string, string)                                          { return "", "" }
 func (sessionFacts) Current(string, os.FileInfo) (string, string)                               { return "", "" }
@@ -233,7 +231,8 @@ func (sessionFacts) PrepareImages(text string, images []proto.Image) (string, []
 	return text, paths, nil
 }
 func fixtureRegistry(r *Registry, home string) *Registry {
-	r.Local(home, filepath.Join(home, ".persona"), "", "", "", true, log.New(io.Discard, "", 0))
+	r.Local(home, filepath.Join(home, ".persona"), "", "", "", log.New(io.Discard, "", 0))
+	r.AllowTemporaryHomes(true)
 	p := panes.SeededForTest(nil, map[string]host.Agent{}, nil)
 	var settings modelpool.Settings
 	var f sessionFacts

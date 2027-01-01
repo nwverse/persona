@@ -8,9 +8,11 @@ import (
 	"os"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	pathgate "github.com/nwverse/persona/server/internal/node/secgate/paths"
@@ -292,7 +294,7 @@ func (s codexStopSource) UnlistedCodex(id string) (bool, string, bool) {
 	if !ok || src.Path() == "" {
 		return ok, "", false
 	}
-	return true, metaOf(src.Home(), src.Path()).cwd, s.n.codexRolloutFresh(src.Path())
+	return true, codexhistory.MetaOf(src.Home(), src.Path()).Cwd, s.n.codexRolloutFresh(src.Path())
 }
 
 func (n *Node) codexRolloutFresh(path string) bool {
@@ -333,26 +335,20 @@ func (s codexStopSource) StopProof(ctx context.Context, id string, idleDaemon bo
 	records := launchRecordSource{n}
 	return localws.RunStableStopProof(ctx, observe, func() localws.LaunchStateStamp { return records.StateStamp(id) }, clear, records.RefreshForLaunch, func(ctx context.Context) bool {
 		src, ok := n.codexPool.Source(id)
-		if !ok || !rolloutUUID(src.Thread()) || src.Home() == "" || !n.codexPool.MatchesSourceID(id, src) ||
-			n.codexRolloutFresh(src.Path()) || codexAppOriginIn(src, nil) && n.codexDesktopConflict(src, true, nil) {
+		if !ok || !codexrewrite.IsUUID(src.Thread()) || src.Home() == "" || !n.codexPool.MatchesSourceID(id, src) ||
+			n.codexRolloutFresh(src.Path()) || codexAppOriginIn(src, nil) && n.handoff().DesktopConflict(src, true, n.inspectRound(nil)) {
 			return false
 		}
 		if !idleDaemon {
 			return n.codexThreadUnheld(ctx, id, src)
 		}
-		if src.Path() == "" || n.runtimes.HoldsNativeThread(id, src.Thread()) || n.codexWriterLockHeldIn(src, nil) {
+		if src.Path() == "" || n.runtimes.HoldsNativeThread(id, src.Thread()) || n.handoff().OS.Held(src, n.inspectRound(nil)) {
 			return false
 		}
 		ready := n.codexPool.ReadyHome(src.Home())
 		if !ready {
 			return false
 		}
-		if n.takeovers.writers != nil {
-			writers, err := n.takeovers.writers(src)
-			return err == nil && len(writers) == 0
-		}
-		hostproc.InvalidateProcSnapshot()
-		open, complete := n.codexOpenNow(src.Path(), true)
-		return !open && complete
+		return n.handoff().OS.CLIClosed(src)
 	})
 }

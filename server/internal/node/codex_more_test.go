@@ -5,12 +5,13 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -229,7 +230,7 @@ func TestCodexRolloutNoLongerHeldGoesOffline(t *testing.T) {
 			t.Fatalf("held: %q", got)
 		}
 		held, complete = false, false
-		if got := status(); got != want || !n.sessionListIncomplete(nil, true) || !n.codexLiveCannotQuit(n.codexPool.Register(home, remoteRaw, path)) {
+		if got := status(); got != want || !n.sessionListIncomplete(nil, true) || !n.handoff().QuitBlocked(n.codexPool.Register(home, remoteRaw, path)) {
 			t.Fatalf("partial discovery lost hold: %q", got)
 		}
 		complete = true

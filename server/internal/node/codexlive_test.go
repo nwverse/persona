@@ -18,6 +18,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask/codexdialog"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -174,14 +176,14 @@ func startLiveCodex(t *testing.T, bin, work string, o liveOptions) *liveCodex {
 			time.Sleep(time.Second)
 			return false
 		}
-		s, _ := lc.n.codexScreen(bg, lc.pane)
+		s, _ := lc.n.composer().Screen(bg, lc.pane)
 		return s.View == screen.CodexComposer
 	}); err != nil {
 		t.Fatalf("%v\n%s", err, lc.plain())
 	}
 	// The thread: its rollout starts with the first message (typed again if it did not take).
 	for try := 0; lc.id == "" && try < 3; try++ {
-		if s, _ := lc.n.codexScreen(bg, lc.pane); try > 0 && s.View == screen.CodexComposer && s.Draft != "" {
+		if s, _ := lc.n.composer().Screen(bg, lc.pane); try > 0 && s.View == screen.CodexComposer && s.Draft != "" {
 			_ = lc.keys("ctrl+c") // the last try's text still in the box: not twice in one message
 			time.Sleep(500 * time.Millisecond)
 		}
@@ -190,9 +192,9 @@ func startLiveCodex(t *testing.T, bin, work string, o liveOptions) *liveCodex {
 			t.Fatal(err)
 		}
 		_ = lc.until(30*time.Second, "its rollout", func() bool {
-			for _, r := range rollouts(lc.n.codexHome()) {
-				if r.cwd == lc.dir && r.mtime.After(typed) { // not an earlier run's thread in the same directory
-					lc.id = r.id
+			for _, r := range codexhistory.Rollouts(lc.n.codexHome()) {
+				if r.Cwd == lc.dir && r.Mtime.After(typed) { // not an earlier run's thread in the same directory
+					lc.id = r.ID
 					return true
 				}
 			}
@@ -284,17 +286,17 @@ func (lc *liveCodex) sync() string {
 	return status
 }
 
-func (lc *liveCodex) cards() []codexCard {
+func (lc *liveCodex) cards() []codexdialog.Card {
 	lc.sync()
-	return lc.n.codexCardsNow(bg, lc.id)
+	return lc.n.codexQuestions().Open(bg, lc.id)
 }
 
 // card waits for a card of kind (and, for a question, async or not).
-func (lc *liveCodex) card(kind string, async bool, d time.Duration) (codexCard, error) {
-	var found codexCard
+func (lc *liveCodex) card(kind string, async bool, d time.Duration) (codexdialog.Card, error) {
+	var found codexdialog.Card
 	err := lc.until(d, "a "+kind+" card", func() bool {
 		for _, c := range lc.cards() {
-			if c.ix.Kind == kind && (c.ask == nil || c.ask.Async == async) {
+			if c.Interaction.Kind == kind && (c.ask == nil || c.Ask.Async == async) {
 				found = c
 				return true
 			}
@@ -312,7 +314,7 @@ func (lc *liveCodex) noCards(d time.Duration) error {
 func (lc *liveCodex) idle(d time.Duration) error {
 	return lc.until(d, "the turn to end", func() bool {
 		st := lc.sync()
-		s, _ := lc.n.codexScreen(bg, lc.pane)
+		s, _ := lc.n.composer().Screen(bg, lc.pane)
 		return (st == proto.StatusIdle || st == proto.StatusDone) && s.View == screen.CodexComposer && !codexWorking(lc.plain())
 	})
 }
@@ -321,7 +323,7 @@ func codexWorking(plain string) bool { return strings.Contains(plain, "esc to in
 
 // rolloutAfter waits for a rollout line after off containing all of want.
 func (lc *liveCodex) rolloutAfter(off int64, d time.Duration, want ...string) error {
-	path := lc.n.codexPath(lc.id)
+	path := lc.n.identityReader().Path(lc.id)
 	return lc.until(d, fmt.Sprintf("the rollout to have %q", want), func() bool {
 		b, err := os.ReadFile(path)
 		if err != nil || int64(len(b)) < off {
@@ -341,7 +343,7 @@ func (lc *liveCodex) rolloutAfter(off int64, d time.Duration, want ...string) er
 }
 
 func (lc *liveCodex) size() int64 {
-	st, err := os.Stat(lc.n.codexPath(lc.id))
+	st, err := os.Stat(lc.n.identityReader().Path(lc.id))
 	if err != nil {
 		return 0
 	}
@@ -351,7 +353,7 @@ func (lc *liveCodex) size() int64 {
 // recover brings Codex back to an idle, empty box after a failed case.
 func (lc *liveCodex) recover() {
 	for i := 0; i < 4; i++ {
-		s, _ := lc.n.codexScreen(bg, lc.pane)
+		s, _ := lc.n.composer().Screen(bg, lc.pane)
 		switch {
 		case s.View == screen.CodexTranscript:
 			_ = lc.keys("q")
@@ -389,8 +391,8 @@ func approve(host string, n int) string {
 	return fmt.Sprintf("Run this exact shell command, requesting escalated permissions (it needs network): curl -sI https://%s/c%d | head -1", host, n)
 }
 
-func answer(c codexCard, a string) proto.Resolution {
-	return proto.Resolution{Answers: map[string]string{c.ix.Questions[0].Question: a}}
+func answer(c codexdialog.Card, a string) proto.Resolution {
+	return proto.Resolution{Answers: map[string]string{c.Interaction.Questions[0].Question: a}}
 }
 
 func code(err error) string { return refusalCode(err) }
@@ -405,17 +407,17 @@ func (lc *liveCodex) caseAsync(n int) error {
 	if err != nil {
 		return err
 	}
-	if len(c.ix.Questions) != 1 || len(c.ix.Questions[0].Options) != 3 {
-		return fmt.Errorf("card %+v", c.ix.Questions)
+	if len(c.Interaction.Questions) != 1 || len(c.Interaction.Questions[0].Options) != 3 {
+		return fmt.Errorf("card %+v", c.Interaction.Questions)
 	}
 	if err := lc.idle(60 * time.Second); err != nil {
 		return err
 	}
 	off := lc.size()
-	if err := lc.n.codexAnswer(bg, lc.id, c.ix.ID, answer(c, "Pear")); err != nil {
+	if err := lc.n.codexAnswer(bg, lc.id, c.Interaction.ID, answer(c, "Pear")); err != nil {
 		return fmt.Errorf("answer: %w", err)
 	}
-	if err := lc.rolloutAfter(off, 20*time.Second, "send_user_message_question_reply", "Pear", c.ask.CallID); err != nil {
+	if err := lc.rolloutAfter(off, 20*time.Second, "send_user_message_question_reply", "Pear", c.Ask.CallID); err != nil {
 		return err
 	}
 	if err := lc.idle(90 * time.Second); err != nil {
@@ -448,14 +450,14 @@ func (lc *liveCodex) caseAsyncBusyAnswer(choice string) error {
 	lc.t.Logf("native preflight screen:\n%s", lc.plain())
 	ctx, cancel := context.WithTimeout(bg, 12*time.Second)
 	defer cancel()
-	if err := lc.n.codexAnswerAtDelivery(ctx, lc.id, c.ix.ID, c.ix.CreatedAt, answer(c, choice), true, true); err != nil {
+	if err := lc.n.answerInteraction(ctx, lc.id, c.Interaction.ID, c.Interaction.CreatedAt, answer(c, choice), true, true); err != nil {
 		return fmt.Errorf("busy native answer: %w; screen:\n%s", err, lc.plain())
 	}
 	lc.t.Logf("LIVE busy native answer confirmed in %s; screen:\n%s", time.Since(began), lc.plain())
 	if !codexWorking(lc.plain()) {
 		return fmt.Errorf("turn ended before native receipt")
 	}
-	if err := lc.rolloutAfter(off, time.Second, "send_user_message_question_reply", choice, c.ask.CallID); err != nil {
+	if err := lc.rolloutAfter(off, time.Second, "send_user_message_question_reply", choice, c.Ask.CallID); err != nil {
 		return err
 	}
 	if err := lc.noCards(5 * time.Second); err != nil {
@@ -479,17 +481,17 @@ func (lc *liveCodex) caseAsyncDraft(n int) error {
 		return err
 	}
 	time.Sleep(500 * time.Millisecond)
-	if err := lc.n.codexAnswer(bg, lc.id, c.ix.ID, answer(c, "9090")); code(err) != screen.InputDraft {
+	if err := lc.n.codexAnswer(bg, lc.id, c.Interaction.ID, answer(c, "9090")); code(err) != screen.InputDraft {
 		return fmt.Errorf("with a draft: %v, want %s", err, screen.InputDraft)
 	}
-	s, _ := lc.n.codexScreen(bg, lc.pane)
+	s, _ := lc.n.composer().Screen(bg, lc.pane)
 	if s.Draft != "half typed note" {
 		return fmt.Errorf("the draft became %q", s.Draft)
 	}
 	_ = lc.keys("ctrl+c")
 	time.Sleep(500 * time.Millisecond)
 	off := lc.size()
-	if err := lc.n.codexAnswer(bg, lc.id, c.ix.ID, answer(c, "9090")); err != nil {
+	if err := lc.n.codexAnswer(bg, lc.id, c.Interaction.ID, answer(c, "9090")); err != nil {
 		return fmt.Errorf("after clearing: %w", err)
 	}
 	if err := lc.rolloutAfter(off, 20*time.Second, "send_user_message_question_reply", "9090"); err != nil {
@@ -516,11 +518,11 @@ func (lc *liveCodex) caseAsyncPane(n int) error {
 	}
 	_ = lc.keys("shift+left")
 	time.Sleep(500 * time.Millisecond)
-	if s, _ := lc.n.codexScreen(bg, lc.pane); s.View != screen.CodexAsyncPane {
+	if s, _ := lc.n.composer().Screen(bg, lc.pane); s.View != screen.CodexAsyncPane {
 		return fmt.Errorf("the pane did not open: %q", s.View)
 	}
 	off := lc.size()
-	if err := lc.n.codexAnswer(bg, lc.id, c.ix.ID, answer(c, "Square")); err != nil {
+	if err := lc.n.codexAnswer(bg, lc.id, c.Interaction.ID, answer(c, "Square")); err != nil {
 		return fmt.Errorf("answer: %w", err)
 	}
 	if err := lc.rolloutAfter(off, 40*time.Second, "send_user_message_question_reply", "Square"); err != nil {
@@ -547,29 +549,29 @@ func (lc *liveCodex) caseAsyncAtComputer(n int) error {
 	if err := lc.noCards(20 * time.Second); err != nil {
 		return err
 	}
-	if err := lc.n.codexAnswer(bg, lc.id, c.ix.ID, answer(c, "Black")); code(err) != screen.PromptChanged {
+	if err := lc.n.codexAnswer(bg, lc.id, c.Interaction.ID, answer(c, "Black")); code(err) != screen.PromptChanged {
 		return fmt.Errorf("after the computer answered: %v", err)
 	}
 	return lc.idle(90 * time.Second)
 }
 
-func (lc *liveCodex) approval(n int, host string) (codexCard, error) {
+func (lc *liveCodex) approval(n int, host string) (codexdialog.Card, error) {
 	if err := lc.type_(approve(host, n)); err != nil {
-		return codexCard{}, err
+		return codexdialog.Card{}, err
 	}
 	c, err := lc.card(proto.IxPermission, false, 90*time.Second)
 	if err != nil {
 		return c, err
 	}
-	if !strings.Contains(c.ix.Summary, "curl -sI https://"+host) || c.ix.ToolName != "Bash" {
-		return c, fmt.Errorf("card %q %q", c.ix.ToolName, c.ix.Summary)
+	if !strings.Contains(c.Interaction.Summary, "curl -sI https://"+host) || c.Interaction.ToolName != "Bash" {
+		return c, fmt.Errorf("card %q %q", c.Interaction.ToolName, c.Interaction.Summary)
 	}
 	return c, nil
 }
 
-func (lc *liveCodex) allowed(c codexCard, off int64) error {
+func (lc *liveCodex) allowed(c codexdialog.Card, off int64) error {
 	yes := true
-	if err := lc.n.codexAnswer(bg, lc.id, c.ix.ID, proto.Resolution{Allow: &yes}); err != nil {
+	if err := lc.n.codexAnswer(bg, lc.id, c.Interaction.ID, proto.Resolution{Allow: &yes}); err != nil {
 		return fmt.Errorf("allow: %w", err)
 	}
 	if err := lc.idle(90 * time.Second); err != nil {
@@ -645,7 +647,7 @@ func (lc *liveCodex) caseApprovalPagerDeny(n int) error {
 	off := lc.size()
 	no := false
 	reason := fmt.Sprintf("Skip the network check %d and reply with the single word: skipped", n)
-	if err := lc.n.codexAnswer(bg, lc.id, c.ix.ID, proto.Resolution{Allow: &no, Message: reason}); err != nil {
+	if err := lc.n.codexAnswer(bg, lc.id, c.Interaction.ID, proto.Resolution{Allow: &no, Message: reason}); err != nil {
 		return fmt.Errorf("deny: %w", err)
 	}
 	if err := lc.rolloutAfter(off, 20*time.Second, "turn_aborted"); err != nil {
@@ -666,7 +668,7 @@ func (lc *liveCodex) caseApprovalAtComputer(n int) error {
 	_ = lc.keys("1") // the person at the computer allows it
 	if err := lc.until(10*time.Second, "the card to go", func() bool {
 		for _, x := range lc.cards() {
-			if x.ix.ID == c.ix.ID {
+			if x.Interaction.ID == c.Interaction.ID {
 				return false
 			}
 		}
@@ -675,7 +677,7 @@ func (lc *liveCodex) caseApprovalAtComputer(n int) error {
 		return err
 	}
 	yes := true
-	if err := lc.n.codexAnswer(bg, lc.id, c.ix.ID, proto.Resolution{Allow: &yes}); code(err) != screen.PromptChanged {
+	if err := lc.n.codexAnswer(bg, lc.id, c.Interaction.ID, proto.Resolution{Allow: &yes}); code(err) != screen.PromptChanged {
 		return fmt.Errorf("after the computer answered: %v", err)
 	}
 	if err := lc.idle(90 * time.Second); err != nil {
@@ -699,20 +701,20 @@ func (lc *liveCodex) caseQuestionThenApproval(n int) error {
 	if err != nil {
 		return err
 	}
-	if err := lc.n.codexAnswer(bg, lc.id, q.ix.ID, answer(q, "West")); code(err) != screen.DialogOpen {
+	if err := lc.n.codexAnswer(bg, lc.id, q.Interaction.ID, answer(q, "West")); code(err) != screen.DialogOpen {
 		return fmt.Errorf("question under the approval: %v, want %s", err, screen.DialogOpen)
 	}
 	yes := true
-	if err := lc.n.codexAnswer(bg, lc.id, a.ix.ID, proto.Resolution{Allow: &yes}); err != nil {
+	if err := lc.n.codexAnswer(bg, lc.id, a.Interaction.ID, proto.Resolution{Allow: &yes}); err != nil {
 		return fmt.Errorf("allow: %w", err)
 	}
 	if err := lc.until(30*time.Second, "the box", func() bool {
-		s, _ := lc.n.codexScreen(bg, lc.pane)
+		s, _ := lc.n.composer().Screen(bg, lc.pane)
 		return s.View == screen.CodexComposer
 	}); err != nil {
 		return err
 	}
-	if err := lc.n.codexAnswer(bg, lc.id, q.ix.ID, answer(q, "West")); err != nil {
+	if err := lc.n.codexAnswer(bg, lc.id, q.Interaction.ID, answer(q, "West")); err != nil {
 		return fmt.Errorf("question after the approval: %w", err)
 	}
 	if err := lc.rolloutAfter(off, 40*time.Second, "send_user_message_question_reply", "West"); err != nil {
@@ -738,22 +740,22 @@ func (lc *liveCodex) casePlanQuestions(n int) error {
 	if err != nil {
 		return err
 	}
-	if len(c.ix.Questions) != 2 {
-		return fmt.Errorf("questions %+v", c.ix.Questions)
+	if len(c.Interaction.Questions) != 2 {
+		return fmt.Errorf("questions %+v", c.Interaction.Questions)
 	}
 	if err := lc.until(10*time.Second, "the overlay", func() bool {
-		s, _ := lc.n.codexScreen(bg, lc.pane)
+		s, _ := lc.n.composer().Screen(bg, lc.pane)
 		return s.View == screen.CodexQuestion
 	}); err != nil {
 		return err
 	}
 	off := lc.size()
 	words := fmt.Sprintf("Medium, about %d pixels", 40+n%10)
-	r := proto.Resolution{Answers: map[string]string{c.ix.Questions[0].Question: "Blue", c.ix.Questions[1].Question: words}}
-	if err := lc.n.codexAnswer(bg, lc.id, c.ix.ID, r); err != nil {
+	r := proto.Resolution{Answers: map[string]string{c.Interaction.Questions[0].Question: "Blue", c.Interaction.Questions[1].Question: words}}
+	if err := lc.n.codexAnswer(bg, lc.id, c.Interaction.ID, r); err != nil {
 		return fmt.Errorf("answer: %w", err)
 	}
-	return lc.rolloutAfter(off, 20*time.Second, "function_call_output", c.ask.CallID, "Blue", "user_note: "+words)
+	return lc.rolloutAfter(off, 20*time.Second, "function_call_output", c.Ask.CallID, "Blue", "user_note: "+words)
 }
 
 // leavePlan stops the plan turn and cycles back to the default mode.

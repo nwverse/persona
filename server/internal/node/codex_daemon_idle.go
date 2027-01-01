@@ -1,15 +1,14 @@
 package node
 
 import (
-	"maps"
 	"os"
 	"slices"
-	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // CodexHookTurnIn: a hook reported a turn in home that has not ended. A hook that names no home is
@@ -23,29 +22,22 @@ func (n *Node) CodexHookTurnIn(home string) bool {
 		}
 	}
 
-	var here []codexHookState
-	n.mu.Lock()
-	hooks := maps.Clone(n.codexHooks)
-	n.mu.Unlock()
+	var here []codexhooks.Observation
+	hooks := n.hookBook.Snapshot()
 	for id, hook := range hooks {
-		hookHome := firstNonEmpty(hook.Home, codexHomeOf(hook.TranscriptPath))
+		hookHome := firstNonEmpty(hook.Home, codexmodel.HomeOf(hook.TranscriptPath))
 		if hookHome == "" && sources[id] || hookHome != "" && canonicalCodexHome(hookHome, n.home) == home {
 			here = append(here, hook)
 		}
 	}
-	return slices.ContainsFunc(here, codexHookState.activeTurn)
-}
-
-func (hook codexHookState) activeTurn() bool {
-	return codexdaemon.NewHookState(hook.status, hook.Event, hook.subagent, hook.At, hook.ParentPID).
-		Active(time.Now(), codexFreshWorking, osproc.AliveMine)
+	return slices.ContainsFunc(here, codexhooks.Observation.Active)
 }
 
 func (n *Node) RecentRollouts(home string) ([]string, bool) {
-	rollouts, ok := rolloutsIn(home, nil)
+	rollouts, ok := codexhistory.RolloutsIn(home, nil)
 	paths := make([]string, 0, len(rollouts))
 	for _, s := range rollouts {
-		paths = append(paths, s.path)
+		paths = append(paths, s.Path)
 	}
 	return paths, ok
 }

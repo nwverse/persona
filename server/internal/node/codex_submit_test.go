@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask/codexdialog"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -21,9 +23,9 @@ func TestCodexSendSubmission(t *testing.T) {
 				t.Run(outcome, func(t *testing.T) {
 					n, f, _ := codexNode(t, proto.StatusBlocked)
 					success := outcome == "consumed"
-					codexConfirm = 50 * time.Millisecond
+					codexdialog.Confirm = 50 * time.Millisecond
 					if success {
-						codexConfirm = 10 * time.Second
+						codexdialog.Confirm = 10 * time.Second
 					}
 					f.setScreen(cxPane, cxEmpty)
 					fallback := route == "blocked fallback"
@@ -65,7 +67,7 @@ func TestCodexSendSubmission(t *testing.T) {
 						t.Errorf("key count = %d, want %d; must not retry Enter or clear input", got, enters)
 					}
 					if !success {
-						s, readErr := n.codexScreen(t.Context(), cxPane)
+						s, readErr := n.composer().Screen(t.Context(), cxPane)
 						if readErr != nil || s.View != screen.CodexComposer || s.Draft != text {
 							t.Fatalf("draft changed: screen %+v, err %v", s, readErr)
 						}
@@ -115,7 +117,7 @@ func TestCodexGoalPromptSubmission(t *testing.T) {
 	for _, route := range []string{"host prompt", "blocked fallback"} {
 		t.Run(route, func(t *testing.T) {
 			n, f, _ := codexNode(t, proto.StatusBlocked)
-			codexConfirm = 5 * time.Second
+			codexdialog.Confirm = 5 * time.Second
 			f.setScreen(cxPane, goalEmpty)
 			fallback := route == "blocked fallback"
 			if fallback {

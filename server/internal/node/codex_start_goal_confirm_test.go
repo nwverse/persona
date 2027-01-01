@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask/codexdialog"
 )
 
 // cxTranscriptView is Codex's Ctrl+T pager: a view over the composer, which hides the input box from a screen read.
@@ -22,12 +24,12 @@ const cxTranscriptView = "T R A N S C R I P T\n  • Working on the task\n\n  q 
 func codexStartedForGoal(t *testing.T) (*Node, *fakeHerdr) {
 	t.Helper()
 	withCodexGoalWait(t, 300*time.Millisecond) // its cleanup restores codexConfirm too
-	codexConfirm = time.Second                 // two or three screen looks (codexStep), short enough for -count
+	codexdialog.Confirm = time.Second          // two or three screen looks (codexStep), short enough for -count
 	n, f, _, _ := codexStartHerdr(t, 100*time.Millisecond)
 	n.logger = log.New(io.Discard, "", 0)
 	f.setScreen("w1:p2", cxEmpty)
 	startCodexWithGoal(t, n, "")
-	if n.codexPath(startThread) == "" {
+	if n.identityReader().Path(startThread) == "" {
 		t.Fatal("the new thread's rollout is not found")
 	}
 	f.reset()
@@ -73,7 +75,7 @@ func TestCodexStartGoalConfirmedFromRolloutWithoutAnEmptyComposer(t *testing.T) 
 				f.setScreen("w1:p2", tc.screen)
 				appendCodexRollout(t, n, codexGoalEvent(goal))
 			})
-			out := n.codexStartGoal(context.Background(), startThread, "w1:p2", goal, func() {})
+			out := n.terminalGoal().Reserve(startThread, "w1:p2", goal)(context.Background())
 			if !out.Set() {
 				t.Fatalf("the goal this thread's rollout recorded was not confirmed: %+v", out)
 			}
@@ -97,7 +99,7 @@ func TestCodexStartGoalUnrelatedRolloutEventsDoNotConfirm(t *testing.T) {
 		}},
 		{"a new goal in another thread", func(t *testing.T, n *Node) {
 			const other = "019a0000-0000-7000-8000-00000000beef"
-			dir := filepath.Dir(n.codexPath(startThread))
+			dir := filepath.Dir(n.identityReader().Path(startThread))
 			meta, _ := json.Marshal(map[string]any{"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "type": "session_meta",
 				"payload": map[string]any{"id": other, "cwd": "/tmp/other", "cli_version": startRolloutVersion}})
 			body := string(meta) + "\n" + string(codexGoalEventAt(other, goal, time.Now())) + "\n"
@@ -112,7 +114,7 @@ func TestCodexStartGoalUnrelatedRolloutEventsDoNotConfirm(t *testing.T) {
 				f.setScreen("w1:p2", cxTranscriptView)
 				tc.event(t, n)
 			})
-			out := n.codexStartGoal(context.Background(), startThread, "w1:p2", goal, func() {})
+			out := n.terminalGoal().Reserve(startThread, "w1:p2", goal)(context.Background())
 			if out.Set() || out.Fallback() {
 				t.Fatalf("an unrelated goal event decided the submission: %+v", out)
 			}
@@ -140,7 +142,7 @@ func TestCodexStartGoalRecoveryNeverSubmitsTwice(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withCodexGoalWait(t, 300*time.Millisecond)
-			codexConfirm = time.Second
+			codexdialog.Confirm = time.Second
 			n, f, _, _ := codexStartHerdr(t, 100*time.Millisecond)
 			n.logger = log.New(io.Discard, "", 0)
 			f.setScreen("w1:p2", cxEmpty)

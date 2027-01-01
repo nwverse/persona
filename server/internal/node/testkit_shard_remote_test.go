@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
@@ -62,7 +64,7 @@ func writeOfflineAssistantHeader(t *testing.T, base, raw, cwd string, data map[s
 	t.Helper()
 	now := time.Now()
 	writeRollout(t, base, raw, cwd, now, now)
-	path := rolloutPath(filepath.Join(base, ".codex"), raw)
+	path := codexhistory.RolloutPath(filepath.Join(base, ".codex"), raw)
 	writeOfflineAssistantHeaderAt(t, path, raw, cwd, data)
 	return path
 }
@@ -108,14 +110,15 @@ func setCheckedProcesses(n *Node, scan checkedProcesses) {
 		resetCodexPool(n)
 	}
 	n.codexTable = scan
-	n.codexPool.Discovery(scan, n, n, n, n, n, n.codexPool.Index())
+	n.codexPool.Discovery(scan, n, n, n, n.hookDriver(), n, n.codexPool.Index())
 }
 func resetCodexPool(n *Node) {
 	n.codexPool = codexdaemon.NewRegistry()
+	n.codexPool.AllowTemporaryHomes(true)
 	n.bindCodex()
 }
 func fixtureIndex(n *Node, index *codexhome.HomeIndex) {
-	n.codexPool.Discovery(n.codexTable, n, n, n, n, n, index)
+	n.codexPool.Discovery(n.codexTable, n, n, n, n.hookDriver(), n, index)
 }
 func fixtureRemote(n *Node, id string) *codexdaemon.Remote { return fixtureRemotes(n)[id] }
 func fixtureRemotes(n *Node) map[string]*codexdaemon.Remote {
@@ -147,7 +150,7 @@ func (d fixtureDiscovery) Processes() ([]codexdiscovery.Process, bool) {
 }
 func (d fixtureDiscovery) discover() {
 	r := d.codexPool
-	r.Discovery(d, d, d, d.Node, d.Node, d.Node, r.Index())
+	r.Discovery(d, d, d, d.Node, d.Node.hookDriver(), d.Node, r.Index())
 	r.Discover()
 }
 func fixturePaneProcess(n *Node, home, pane string, pid int, start string) {
@@ -165,7 +168,7 @@ func fixtureHolder(n *Node, id, holder string) {
 		src = codexdaemon.NewSource(n.codexHome(), id, "")
 	}
 	if src.Path() == "" {
-		src = src.WithPath(rolloutPath(src.Home(), src.Thread()))
+		src = src.WithPath(codexhistory.RolloutPath(src.Home(), src.Thread()))
 	}
 	if src.Path() == "" {
 		src = src.WithPath(filepath.Join(src.Home(), "sessions", "2026", "01", "01", "rollout-2026-01-01T00-00-00-"+src.Thread()+".jsonl"))

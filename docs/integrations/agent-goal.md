@@ -132,9 +132,9 @@ below; nothing else about goals changes.
 
 ### Codex
 
-A brand-new Codex start (`codex_start.go`, the terminal route) takes a goal the same way: the start passes the task as
+A brand-new Codex start (`node/agentexec/codex/codexstart/codexterminal/launch.go`, the terminal route) takes a goal the same way: the start passes the task as
 Codex's first message, waits until the rollout has it, and then the node types Codex's own `/goal <objective>` into the
-Codex terminal (`node/codex_start_goal.go`). Before typing, it checks the Codex screen as a send does (no draft in the
+Codex terminal (`node/agentexec/codex/codexstart/codexterminal/goal.go`). Before typing, it checks the Codex screen as a send does (no draft in the
 box, no approval or question open) and holds the session's typing lock until the command is in, so a message sent
 right after the start comes behind it. Codex takes `/goal` at once, also mid-turn, and records it in the rollout:
 

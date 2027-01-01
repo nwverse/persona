@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -76,7 +79,7 @@ func TestWindowsHerdrPromptDoesNotSubmitIntoADialog(t *testing.T) {
 func TestCodexStartKeepsTheCompleteFirstMessageOutOfTerminalInput(t *testing.T) {
 	n, f := stalledCodexNode(t)
 	withCodexWaits(t)
-	codexStartWait = 3 * time.Second
+	codexterminal.StartWait = 3 * time.Second
 	cwd := filepath.Join(filepath.Dir(n.dir), "proj")
 	home := filepath.Dir(cwd)
 	prompt := "方向 · 合成测试 · 说明\n\nContext body 🧪\nLast line: 中文 and \"quotes\" $HOME"
@@ -90,7 +93,7 @@ func TestCodexStartKeepsTheCompleteFirstMessageOutOfTerminalInput(t *testing.T) 
 		if path == "" {
 			return
 		}
-		var start codexStartFile
+		var start codexstart.StartFile
 		b, err := os.ReadFile(path)
 		if err != nil || json.Unmarshal(b, &start) != nil {
 			t.Error("could not inspect the launch file")
@@ -101,7 +104,7 @@ func TestCodexStartKeepsTheCompleteFirstMessageOutOfTerminalInput(t *testing.T) 
 		mu.Unlock()
 		writeWaitRollout(t, home, cwd, startThread, time.Now(), start.Prompt)
 	})
-	session, err := n.startCodex(context.Background(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, modelExecution{}, prompt, "w1", "", "")
+	session, err := n.codexStarter().Launch(context.Background(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, modelExecution{}, prompt, "w1", "", "")
 	if err != nil || session.SessionID != startThread {
 		t.Fatalf("complete first message not matched: %+v %v", session, err)
 	}

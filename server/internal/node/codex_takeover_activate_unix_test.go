@@ -7,8 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"net"
 	"os"
 	"path/filepath"
@@ -18,6 +16,11 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -116,12 +119,12 @@ func TestCodexTakeoverRespectsActiveThreadWriterLock(t *testing.T) {
 		t.Fatalf("flock setup: %v", err)
 	}
 
-	n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return nil, nil }
+	n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return nil, nil }}
 	s := byID(listSessions(t, n))[startThread]
 	if s.Capabilities.Takeover == nil || !s.Capabilities.Takeover.Running || s.Capabilities.Takeover.CanResume || s.Capabilities.Takeover.Reason != "unavailable" {
 		t.Fatalf("locked thread takeover cap = %+v", s.Capabilities.Takeover)
 	}
-	plan, err := n.prepareCodexTakeover(context.Background(), startThread)
+	plan, err := n.handoff().Prepare(context.Background(), startThread)
 	if err != nil || !plan.Running || plan.CanResume || plan.Reason != "unavailable" || plan.ContinuationPrompt == "" {
 		t.Fatalf("locked thread prepare = (%+v, %v)", plan, err)
 	}
@@ -134,7 +137,7 @@ func TestCodexTakeoverRespectsActiveThreadWriterLock(t *testing.T) {
 	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_UN); err != nil {
 		t.Fatal(err)
 	}
-	plan, err = n.prepareCodexTakeover(context.Background(), startThread)
+	plan, err = n.handoff().Prepare(context.Background(), startThread)
 	if err != nil || plan.Running || !plan.CanResume {
 		t.Fatalf("unlocked thread prepare = (%+v, %v)", plan, err)
 	}
@@ -142,11 +145,11 @@ func TestCodexTakeoverRespectsActiveThreadWriterLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	sharedCalled := false
-	n.takeovers.shared = func(context.Context, codexdaemon.Source) ([]string, error) {
+	n.writerSystem = sharedFixture{n.handoff().OS, func(context.Context, codexdaemon.Source) ([]string, error) {
 		sharedCalled = true
 		return []string{"codex", "--remote", "unix:///shared/socket"}, nil
-	}
-	if _, err := n.commitCodexTakeover(context.Background(), startThread, plan.Token, false); refusalCode(err) != "codex_takeover_writer_busy" {
+	}}
+	if _, err := n.handoff().Commit(context.Background(), startThread, plan.Token, false); refusalCode(err) != "codex_takeover_writer_busy" {
 		t.Fatalf("relocked commit err = %v, want codex_takeover_writer_busy", err)
 	}
 	_ = cwd
@@ -158,7 +161,7 @@ func TestCodexTakeoverRespectsActiveThreadWriterLock(t *testing.T) {
 // ComposerQuitReady (#33387, W10-1a3).
 
 func TestCodexTakeoverSafeQuitTmuxPane(t *testing.T) {
-	writer := codexWriter{os.Getpid(), procStartMark(os.Getpid())}
+	writer := codexhandoff.Writer{PID: os.Getpid(), Start: procStartMark(os.Getpid())}
 	if writer.Start == "" {
 		t.Skip("procStartMark unavailable")
 	}
@@ -229,18 +232,15 @@ esac
 			n := remoteTestNode(t)
 			n.hosts = host.NewRegistry(termhost.NewTmuxHost(tmux.Client{Bin: bin}))
 
-			oldRead := readCodexWriterProcess
-			oldFG := checkTmuxWriterForeground
-			readCodexWriterProcess = func(pid int) (codexdiscovery.Process, bool) {
+			driver := n.handoff()
+			read := func(pid int) (codexdiscovery.Process, bool) {
 				return codexdiscovery.Process{PID: pid, TmuxPane: "%11", TmuxSocket: "/tmp/tmux-501/work"}, true
 			}
-			checkTmuxWriterForeground = func(int, int, string) bool { return tc.fgOK }
-			t.Cleanup(func() {
-				readCodexWriterProcess = oldRead
-				checkTmuxWriterForeground = oldFG
-			})
+			foreground := func(int, int, string) bool { return tc.fgOK }
+			driver.Verify = foregroundProbe{writerProbe{driver.Verify, read}, foreground}
+			n.writerSystem = driver
 
-			send, err := n.prepareCodexWriterQuit(context.Background(), writer)
+			send, err := n.handoff().OS.PrepareQuit(context.Background(), writer)
 			if !tc.wantPrepare {
 				if refusalCode(err) != "codex_takeover_unavailable" {
 					t.Fatalf("prepare err = %v, want codex_takeover_unavailable", err)
@@ -285,23 +285,20 @@ esac
 		}
 		n := remoteTestNode(t)
 		n.hosts = host.NewRegistry(termhost.NewTmuxHost(tmux.Client{Bin: bin}))
-		oldRead := readCodexWriterProcess
-		oldFG := checkTmuxWriterForeground
-		readCodexWriterProcess = func(pid int) (codexdiscovery.Process, bool) {
+		driver := n.handoff()
+		read := func(pid int) (codexdiscovery.Process, bool) {
 			return codexdiscovery.Process{PID: pid, TmuxPane: "%11"}, true
 		}
 		// Prepare calls verifyOwner (#1 -> true), send calls pre-read verifyOwner (#2 -> true),
 		// then post-read verifyOwner (#3 -> false, simulating exit during capture-pane).
 		fgCalls := 0
-		checkTmuxWriterForeground = func(int, int, string) bool {
+		foreground := func(int, int, string) bool {
 			fgCalls++
 			return fgCalls <= 2
 		}
-		t.Cleanup(func() {
-			readCodexWriterProcess = oldRead
-			checkTmuxWriterForeground = oldFG
-		})
-		send, err := n.prepareCodexWriterQuit(context.Background(), writer)
+		driver.Verify = foregroundProbe{writerProbe{driver.Verify, read}, foreground}
+		n.writerSystem = driver
+		send, err := n.handoff().OS.PrepareQuit(context.Background(), writer)
 		if err != nil {
 			t.Fatalf("prepare err = %v", err)
 		}
@@ -315,7 +312,7 @@ esac
 }
 
 func TestCodexTakeoverSafeQuitHerdrHerdrCoreAndTernPanes(t *testing.T) {
-	writer := codexWriter{os.Getpid(), procStartMark(os.Getpid())}
+	writer := codexhandoff.Writer{PID: os.Getpid(), Start: procStartMark(os.Getpid())}
 	if writer.Start == "" {
 		t.Skip("procStartMark unavailable")
 	}
@@ -339,11 +336,12 @@ func TestCodexTakeoverSafeQuitHerdrHerdrCoreAndTernPanes(t *testing.T) {
 			}
 			n := remoteTestNode(t)
 			n.hosts = host.NewRegistry(fh)
-			oldRead := readCodexWriterProcess
-			readCodexWriterProcess = func(int) (codexdiscovery.Process, bool) { return tc.proc, true }
-			t.Cleanup(func() { readCodexWriterProcess = oldRead })
+			driver := n.handoff()
+			read := func(int) (codexdiscovery.Process, bool) { return tc.proc, true }
+			driver.Verify = writerProbe{driver.Verify, read}
+			n.writerSystem = driver
 
-			send, err := n.prepareCodexWriterQuit(context.Background(), writer)
+			send, err := n.handoff().OS.PrepareQuit(context.Background(), writer)
 			if err != nil {
 				t.Fatalf("prepare err = %v", err)
 			}
@@ -368,7 +366,7 @@ func TestCodexTakeoverSafeQuitHerdrHerdrCoreAndTernPanes(t *testing.T) {
 
 			// Draft appearing before send refuses without pressing ctrl+d.
 			fh.keysSent = nil
-			send, err = n.prepareCodexWriterQuit(context.Background(), writer)
+			send, err = n.handoff().OS.PrepareQuit(context.Background(), writer)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -379,7 +377,7 @@ func TestCodexTakeoverSafeQuitHerdrHerdrCoreAndTernPanes(t *testing.T) {
 
 			// Process leaving pane before send refuses with changed without pressing ctrl+d.
 			fh.readText = emptyComposer
-			send, err = n.prepareCodexWriterQuit(context.Background(), writer)
+			send, err = n.handoff().OS.PrepareQuit(context.Background(), writer)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -390,7 +388,7 @@ func TestCodexTakeoverSafeQuitHerdrHerdrCoreAndTernPanes(t *testing.T) {
 
 			// Process exiting DURING the screen-read RPC right before SendKeys must refuse without sending ctrl+d to a shell.
 			fh.pids = []int{writer.PID}
-			send, err = n.prepareCodexWriterQuit(context.Background(), writer)
+			send, err = n.handoff().OS.PrepareQuit(context.Background(), writer)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -415,13 +413,14 @@ func TestCodexTakeoverSafeQuitHerdrHerdrCoreAndTernPanes(t *testing.T) {
 		}
 		n := remoteTestNode(t)
 		n.hosts = host.NewRegistry(fh)
-		oldRead := readCodexWriterProcess
-		readCodexWriterProcess = func(int) (codexdiscovery.Process, bool) {
+		driver := n.handoff()
+		read := func(int) (codexdiscovery.Process, bool) {
 			return codexdiscovery.Process{PID: writer.PID, Pane: "w1:p2"}, true
 		}
-		t.Cleanup(func() { readCodexWriterProcess = oldRead })
+		driver.Verify = writerProbe{driver.Verify, read}
+		n.writerSystem = driver
 
-		if _, err := n.prepareCodexWriterQuit(context.Background(), writer); refusalCode(err) != "codex_takeover_unavailable" {
+		if _, err := n.handoff().OS.PrepareQuit(context.Background(), writer); refusalCode(err) != "codex_takeover_unavailable" {
 			t.Fatalf("scrolled herdr viewport masked live draft: err=%v sources=%v", err, fh.readSources)
 		}
 	})
@@ -429,7 +428,7 @@ func TestCodexTakeoverSafeQuitHerdrHerdrCoreAndTernPanes(t *testing.T) {
 
 func TestCodexTakeoverExternalTerminalNeverSignalsAndOffersContinue(t *testing.T) {
 	n, _, cwd := codexHistoryNode(t)
-	path := rolloutPath(n.codexHome(), startThread)
+	path := codexhistory.RolloutPath(n.codexHome(), startThread)
 	f, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -443,25 +442,42 @@ func TestCodexTakeoverExternalTerminalNeverSignalsAndOffersContinue(t *testing.T
 
 	n.codexPool.Discover()
 
-	oldRead := readCodexWriterProcess
-	readCodexWriterProcess = func(pid int) (codexdiscovery.Process, bool) {
+	driver := n.handoff()
+	read := func(pid int) (codexdiscovery.Process, bool) {
 		return codexdiscovery.Process{PID: pid, Home: n.codexHome()}, true
 	}
-	t.Cleanup(func() { readCodexWriterProcess = oldRead })
+	driver.Verify = writerProbe{driver.Verify, read}
+	n.writerSystem = driver
 
 	s := byID(listSessions(t, n))[startThread]
 	if s.Capabilities.Takeover == nil || !s.Capabilities.Takeover.Running || s.Capabilities.Takeover.CanResume || s.Capabilities.Takeover.Reason != "unavailable" {
 		t.Fatalf("ordinary external terminal cap = %+v, want {Running:true CanResume:false Reason:unavailable}", s.Capabilities.Takeover)
 	}
-	plan, err := n.prepareCodexTakeover(context.Background(), startThread)
+	plan, err := n.handoff().Prepare(context.Background(), startThread)
 	if err != nil || !plan.Running || plan.CanResume || plan.Reason != "unavailable" || plan.ContinuationPrompt == "" {
 		t.Fatalf("ordinary external terminal prepare = (%+v, %v)", plan, err)
 	}
-	if _, err := n.commitCodexTakeover(context.Background(), startThread, plan.Token, true); refusalCode(err) != "codex_takeover_continue_only" {
+	if _, err := n.handoff().Commit(context.Background(), startThread, plan.Token, true); refusalCode(err) != "codex_takeover_continue_only" {
 		t.Fatalf("commit on ordinary external terminal = %v, want codex_takeover_continue_only", err)
 	}
 	// Verify the current process is still alive (zero OS signals sent) and state stayed intact.
 	if s.Status == proto.StatusOffline || cwd == "" {
 		t.Fatalf("unexpected state: %+v", s)
 	}
+}
+
+type writerProbe struct {
+	codexhandoff.Verification
+	read func(int) (codexdiscovery.Process, bool)
+}
+
+func (p writerProbe) WriterProcess(pid int) (codexdiscovery.Process, bool) { return p.read(pid) }
+
+type foregroundProbe struct {
+	codexhandoff.Verification
+	foreground func(int, int, string) bool
+}
+
+func (p foregroundProbe) Foreground(pid, pane int, tty string) bool {
+	return p.foreground(pid, pane, tty)
 }

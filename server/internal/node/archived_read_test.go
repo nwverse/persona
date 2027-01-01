@@ -3,12 +3,14 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
@@ -62,8 +64,8 @@ func TestCodexSQLiteArchivedHidesSessionAndMarksLivePaneIdle(t *testing.T) {
 	writeAppRollout(t, home, appOld, project, now)
 	writeAppRollout(t, home, appArchived, project, now)
 	writeCodexApp(t, home, project, codexAppSchema+
-		codexAppRow(appOld, rolloutPath(home, appOld), project, "Active in DB", now, 0)+
-		codexAppRow(appArchived, rolloutPath(home, appArchived), project, "Archived in DB", now, 1))
+		codexAppRow(appOld, codexhistory.RolloutPath(home, appOld), project, "Active in DB", now, 0)+
+		codexAppRow(appArchived, codexhistory.RolloutPath(home, appArchived), project, "Archived in DB", now, 1))
 	n.codexPool.Configure(proto.CodexConfig{Homes: []string{home}, LegacyHome: home})
 
 	// Prime the App DB cache (as normal inventory refreshes do) and verify codexSessions lists appOld while hiding appArchived.
@@ -148,7 +150,7 @@ func TestCodexLivePaneArchivedInArchivedSessionsBecomesIdle(t *testing.T) {
 	home := n.codexHome()
 	cwd := t.TempDir()
 	writeRollout(t, n.home, remoteRaw, cwd, time.Now(), time.Now())
-	active := rolloutPath(home, remoteRaw)
+	active := codexhistory.RolloutPath(home, remoteRaw)
 	archived := filepath.Join(home, "archived_sessions", filepath.Base(active))
 	if err := os.MkdirAll(filepath.Dir(archived), 0o700); err != nil {
 		t.Fatal(err)
@@ -156,7 +158,7 @@ func TestCodexLivePaneArchivedInArchivedSessionsBecomesIdle(t *testing.T) {
 	if err := os.Rename(active, archived); err != nil {
 		t.Fatal(err)
 	}
-	expireRollouts(home, true)
+	codexhistory.Expire(home, true)
 
 	seedLiveAgents(n, map[string]host.Agent{
 		remoteRaw: {
@@ -285,8 +287,8 @@ func TestCodexOwnerThreadsWhileTheHomeCannotBeRead(t *testing.T) {
 	}
 	unreadable := func() []proto.Session {
 		pass := newListRound()
-		pass.rollouts.index = n.codexPool.Index()
-		pass.rolloutFacts().markHomeUnavailable(src.Home(), codexhome.NewHomeFailure("rollout_cache_busy"))
+		pass.rollouts.Index = n.codexPool.Index()
+		pass.rolloutFacts().reads().MarkHomeUnavailable(src.Home(), codexhome.NewHomeFailure("rollout_cache_busy"))
 		return n.codexSessionsIn(map[string]bool{}, pass)
 	}
 

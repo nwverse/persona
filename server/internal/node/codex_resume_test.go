@@ -5,12 +5,14 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -152,7 +154,7 @@ func TestCodexSharedOriginDoesNotResumeInATerminal(t *testing.T) {
 func TestCodexResumeChecksHoldersAgain(t *testing.T) {
 	n, f, _ := codexHistoryNode(t)
 	listSessions(t, n)
-	path := n.codexPath(startThread)
+	path := n.identityReader().Path(startThread)
 
 	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return []codexdiscovery.Process{{PID: os.Getpid()}}, true })
 
@@ -164,7 +166,7 @@ func TestCodexResumeChecksHoldersAgain(t *testing.T) {
 	}
 	defer h.Close()
 	_, err = request(t, n, "session.start", map[string]any{"resume_session_id": startThread})
-	if code, _ := refusalOf(t, err); code != codexResumeRefused {
+	if code, _ := refusalOf(t, err); code != codexhandoff.ResumeRefused {
 		t.Fatalf("resumed a thread held open right now: %v", err)
 	}
 	if got := f.trace("tab.create"); len(got) != 0 {
@@ -180,7 +182,7 @@ func TestCodexUnconfirmedResumeIsNotStartedAgain(t *testing.T) {
 	listSessions(t, n)
 	old := codexResumeWait
 	codexResumeWait = 300 * time.Millisecond
-	t.Cleanup(func() { codexResumeWait = old; codexResumes.Delete(startThread) })
+	t.Cleanup(func() { codexResumeWait = old; codexhandoff.ClearUnconfirmed(startThread) })
 	f.reset()
 	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}})
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
@@ -192,7 +194,7 @@ func TestCodexUnconfirmedResumeIsNotStartedAgain(t *testing.T) {
 		t.Errorf("state after an unconfirmed resume = %+v", st)
 	}
 	_, err := request(t, n, "session.start", map[string]any{"resume_session_id": startThread})
-	if code, _ := refusalOf(t, err); code != codexResumeRefused {
+	if code, _ := refusalOf(t, err); code != codexhandoff.ResumeRefused {
 		t.Fatalf("second resume: %v", err)
 	}
 	if got := f.trace("tab.create"); len(got) != 1 {
@@ -207,7 +209,7 @@ func TestCodexResumeLauncherStaysInTheHome(t *testing.T) {
 	n, _, _ := codexHistoryNode(t)
 	ctx := t.Context()
 	for launcher, want := range map[string]string{"": "codex", "claude": "codex", "cx": "cx", "rem": "codex", "home": "codex", "nope": "codex"} {
-		if got := n.codexResumeLauncher(ctx, launcher); got != want {
+		if got := n.handoff().ResumeLauncher(ctx, launcher); got != want {
 			t.Errorf("%q: %q, want %q", launcher, got, want)
 		}
 	}
@@ -222,7 +224,7 @@ func TestCodexResumeRefusedWhenProcessesCannotBeListed(t *testing.T) {
 
 	f.reset()
 	_, err := request(t, n, "session.start", map[string]any{"resume_session_id": startThread})
-	if code, _ := refusalOf(t, err); code != codexResumeRefused {
+	if code, _ := refusalOf(t, err); code != codexhandoff.ResumeRefused {
 		t.Fatalf("resumed without knowing who holds it: %v", err)
 	}
 	if got := f.trace("tab.create"); len(got) != 0 {
@@ -270,7 +272,7 @@ func TestCodexResumeUsesRequestedHost(t *testing.T) {
 					var err error
 					if direct {
 						var session *proto.Session
-						session, err = n.resumeCodexSession(withStartHost(context.Background(), tc.explicit), startThread, "cx", "", "")
+						session, err = n.handoff().Resume(withStartHost(context.Background(), tc.explicit), startThread, "cx", "", "")
 						if err == nil && (session == nil || session.SessionID != startThread || session.PaneID != "w1:p2") {
 							t.Fatalf("resumed session = %+v", session)
 						}
@@ -287,7 +289,7 @@ func TestCodexResumeUsesRequestedHost(t *testing.T) {
 					if !tc.wantResume {
 						want := "codex_read_only"
 						if direct {
-							want = codexResumeRefused
+							want = codexhandoff.ResumeRefused
 						}
 						if tc.wantCode != "" {
 							want = tc.wantCode

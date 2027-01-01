@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexwrapper"
@@ -57,30 +59,30 @@ func (n *Node) codexArgvScriptReadonlyUnsupported(launcher string, argv []string
 	}
 	return codexwrapper.CodexArgvScriptReadonlyUnsupported(launcher, codexwrapper.CodexShimArgv(argv, mprobe.DefaultDiscovery.ScriptPath("codex")), n.bin, codexdiscovery.IsCLIExecutable, launchers.CodexPathReadonlyUnsupported,
 		func(p string) (bool, bool, bool, bool) { return launchers.CodexScriptStaticAudit(p, n.home) },
-		n.codexScriptProgram, mprobe.DefaultDiscovery.ScriptPath(launcher), n.cachedCodexReadonlyUnsupported("codex"), n.codexCanonicalBin())
+		n.codexCommands().ScriptProgram, mprobe.DefaultDiscovery.ScriptPath(launcher), n.cachedCodexReadonlyUnsupported("codex"), n.codexCommands().CanonicalBin())
 }
 
 // codexReadonlyArgs constrains a terminal Codex without changing other modes or the launcher's own arguments.
 func (n *Node) codexReadonlyArgs(launcher string, argv []string, mode string) ([]string, error) {
-	if !codexModeIsReadOnly(mode) {
+	if !codex.ModeIsReadOnly(mode) {
 		return argv, nil
 	}
 	if l, ok := n.managed.Launcher(launcher); ok {
 		// Managed arguments are prepended later by `personad launch`; checking its wrapper argv alone misses them.
-		if codexReadonlyConflict(l.Args) {
+		if codexwrapper.CodexReadonlyConflict(l.Args) {
 			return nil, n.codexReadonlyRefusal(launcher, "", "")
 		}
 	}
-	if codexReadonlyConflict(argv) {
+	if codexwrapper.CodexReadonlyConflict(argv) {
 		return nil, n.codexReadonlyRefusal(launcher, "", "")
 	}
 	if n.codexArgvScriptReadonlyUnsupported(launcher, argv) {
-		reason, script := n.codexWrapperDoubt(launcher, argv, true)
+		reason, script := n.codexCommands().WrapperDoubt(launcher, argv, true)
 		return nil, n.codexReadonlyRefusal(launcher, reason, script)
 	}
 	// Codex 0.167 no longer accepts the thread API's legacy "untrusted" CLI policy.
 	// "never" disallows approval-based escalation out of the read-only sandbox.
-	return append(slices.Clone(codexwrapper.CodexShimArgv(argv, mprobe.DefaultDiscovery.ScriptPath("codex"))), codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()...), nil
+	return append(slices.Clone(codexwrapper.CodexShimArgv(argv, mprobe.DefaultDiscovery.ScriptPath("codex"))), codex.SpecFor(codex.CapabilityReadOnly).CLIReadOnlyArgs()...), nil
 }
 
 // codexReadonlyRefusal lists alternatives whose discovered arguments can accept the same read-only constraint.
@@ -89,10 +91,10 @@ func (n *Node) codexReadonlyRefusal(launcher, reason, script string) error {
 	var names []string
 	plain := false
 	for name, argv := range discovered {
-		if name == launcher || len(argv) == 0 || codexReadonlyConflict(argv) {
+		if name == launcher || len(argv) == 0 || codexwrapper.CodexReadonlyConflict(argv) {
 			continue
 		}
-		if l, ok := n.managed.Launcher(name); ok && (l.Withheld || l.AgentType() != "codex" || codexReadonlyConflict(l.Args)) {
+		if l, ok := n.managed.Launcher(name); ok && (l.Withheld || l.AgentType() != "codex" || codexwrapper.CodexReadonlyConflict(l.Args)) {
 			continue
 		}
 		if n.codexArgvScriptReadonlyUnsupported(name, argv) {
@@ -115,7 +117,7 @@ func (n *Node) codexReadonlyRefusal(launcher, reason, script string) error {
 func (n *Node) withManagedCodexReadonly(list []proto.Launcher) []proto.Launcher {
 	var blocked []string
 	for _, l := range n.managed.CatalogEntries() {
-		if l.AgentType() == "codex" && codexReadonlyConflict(l.Args) {
+		if l.AgentType() == "codex" && codexwrapper.CodexReadonlyConflict(l.Args) {
 			blocked = append(blocked, l.Name)
 		}
 	}
@@ -142,5 +144,3 @@ func (n *Node) cachedCodexReadonlyUnsupported(name string) bool {
 	}
 	return false
 }
-
-func codexReadonlyConflict(argv []string) bool { return codexwrapper.CodexReadonlyConflict(argv) }
