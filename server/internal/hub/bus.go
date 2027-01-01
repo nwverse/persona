@@ -640,8 +640,7 @@ func (h *Hub) resumeBusEpochs() {
 }
 
 func (h *Hub) swapActiveBusConnLocked(c *busConn, p busPresence, epoch int64) (old *busConn, prev busPresence, reason string) {
-	old = h.bus.current[c.ident.ID]
-	if old != nil {
+	if old = h.bus.current[c.ident.ID]; old != nil {
 		prev = old.presence
 	}
 	if old == c {
@@ -924,6 +923,7 @@ func (h *Hub) handleManagerHandover(ctx context.Context, c *busConn, p assistant
 		}
 		curPresence := c.presence
 		h.bus.mu.Unlock()
+		h.bus.initialHello.Changed() // promotion publishes capabilities without another hello
 		if old != nil && old != c {
 			old.close(bus.CloseReplaced, cmp.Or(closeReason, "handover confirmed"))
 		}
