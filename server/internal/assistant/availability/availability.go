@@ -132,6 +132,7 @@ type waitBook struct {
 	// replay was seen for whose session.user_spoke has not come yet.
 	sent     map[string]time.Time
 	replayed map[[2]string]time.Time
+	shadowed map[string]time.Time // the messages the front lane was asked about, by client_msg_id (front_lane.go)
 	// waiting is len(waits): the session lists are not looked at while nobody waits.
 	waiting atomic.Int32
 }
@@ -184,6 +185,25 @@ func (c *Component) AvailStartedBy(machine, session, source string, now time.Tim
 	b.inputs[k] = availInput{source: source, until: now.Add(AvailInputFor)}
 }
 
+// stateNow is what machine's conversation is doing (the wait states above).
+func (c *Component) stateNow(r assistantwire.SessionRef) string {
+	sess, listed := c.host.NodeSession(r.MachineID, r.SessionID)
+	working := listed && sess.Status == proto.StatusWorking
+	// A round still in the book of a conversation its node lists as stopped never ended (interrupted, its process
+	// gone): the conversation is idle.
+	source, _, onRound := c.host.OpenRound(r.MachineID, r.SessionID)
+	onRound = onRound && (!listed || working)
+	switch {
+	case onRound && source == RoundOwner:
+		return waitOwnerRound
+	case onRound:
+		return WaitBackground
+	case working:
+		return waitUnknownRound
+	}
+	return WaitIdle
+}
+
 // AvailOwnerSpoke: the owner's message for machine's assistant conversation was accepted. The earliest one without a
 // reply is what the reply wait is measured from.
 func (s *Component) AvailOwnerSpoke(r assistantwire.SessionRef, now time.Time) {
@@ -191,8 +211,7 @@ func (s *Component) AvailOwnerSpoke(r assistantwire.SessionRef, now time.Time) {
 		return
 	}
 	k := [2]string{r.MachineID, r.SessionID}
-	c, listed := s.host.NodeSession(r.MachineID, r.SessionID)
-	working := listed && c.Status == proto.StatusWorking
+	state := s.stateNow(r)
 	tasks := s.host.OpenTasks()
 	b := &s.book
 	b.mu.Lock()
@@ -208,19 +227,6 @@ func (s *Component) AvailOwnerSpoke(r assistantwire.SessionRef, now time.Time) {
 		w.fresh = false
 		b.waits[k] = w
 	} else {
-		// A round still in the book of a conversation its node lists as stopped never ended (interrupted, its
-		// process gone): the conversation is idle.
-		source, _, onRound := s.host.OpenRound(r.MachineID, r.SessionID)
-		onRound = onRound && (!listed || working)
-		state := WaitIdle
-		switch {
-		case onRound && source == RoundOwner:
-			state = waitOwnerRound
-		case onRound:
-			state = WaitBackground
-		case working:
-			state = waitUnknownRound
-		}
 		b.waits[k] = availWait{at: now, state: state, tasks: tasks, fresh: true}
 		b.waiting.Store(int32(len(b.waits)))
 	}
@@ -556,7 +562,10 @@ type AvailabilityStats struct {
 	// QueueWait: seconds a system message waited in a conversation's queue, by kind, and what waits now.
 	QueueWait queueWaits `json:"queue_wait"`
 	// AskOutcome: by card kind, then by who answered: how many and after how long.
-	AskOutcome map[string]map[string]waitStats `json:"ask_outcome"`
+	// FrontLaneShadow: where the front lane would have sent the owner's messages (front_lane.go); absent when none
+	// was recorded.
+	FrontLaneShadow *frontLaneShadow                `json:"front_lane_shadow,omitempty"`
+	AskOutcome      map[string]map[string]waitStats `json:"ask_outcome"`
 	// Supervision: per model and effort the reviewer ran on, the tasks it accepted, those reopened within a day and
 	// their rework rounds; per day and supervisor conversation, the tasks accepted next to the output
 	// tokens it generated (availability_supervision.go, #5086).
@@ -824,6 +833,7 @@ func SummarizeAvailability(hours int, since time.Time, events []db.WorkEvent, lo
 		}
 		out.AskOutcome[k[0]][k[1]] = waitsOf(v)
 	}
+	out.FrontLaneShadow = summarizeFrontLaneShadow(since, events)
 	out.Supervision = SummarizeSupervision(since, since.Add(time.Duration(hours)*time.Hour), events, loc)
 	return out
 }

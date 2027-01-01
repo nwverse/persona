@@ -413,6 +413,8 @@ var ModelPurposes = []ModelPurpose{
 	sharedModelPurpose(ModelPurpose{ID: "kb.topics", Group: "group_processing", Kind: "api"}, "kb"), // knowledge points by topic (kb/topics.go)
 	sharedModelPurpose(ModelPurpose{ID: "assistant.title", Group: "group_processing", Kind: "api"}, "kb"),
 	sharedModelPurpose(ModelPurpose{ID: "assistant.route", Group: "group_processing", Kind: "api"}, "kb"), // Suggest a supervisor for a new agent (agent_route.go).
+	// Who takes an owner's message while the main conversation works (availability/front_lane.go): Processing's model until given its own.
+	inheritedModelPurpose(ModelPurpose{ID: assistantwire.PurposeReception, Group: "group_processing", Kind: "api"}, "kb"),
 	sharedModelPurpose(ModelPurpose{ID: "agent.title", Group: "group_processing", Kind: "api"}, "kb"),
 	sharedModelPurpose(ModelPurpose{ID: "todo.title", Group: "group_processing", Kind: "api"}, "kb"), // a task's todo (assistant/todo_titles.go)
 	// A meeting or note named while it records (kb/recording_title.go, #8873): a few short calls a recording.

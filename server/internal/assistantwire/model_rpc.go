@@ -94,6 +94,10 @@ const PurposeOwnerWordsProgressRead = "owner_words.progress_read"
 // tool-free API call: an API purpose under Processing (kb), following it until it is given its own.
 const PurposeOutboundCompose = "outbound.compose"
 
+// PurposeReception decides who takes a message the owner sends while the main conversation works, in one short call
+// without tools (the front lane, #52083).
+const PurposeReception = "assistant.reception"
+
 // Sorting's operations (docs/assistant/model-config.md "Sorting's operations"): background calls that ran and were
 // counted as Sorting (inbox.triage) itself. Each is an API purpose under Sorting with its own record, so its model can
 // be set apart and its calls are counted on their own; with nothing saved it follows Sorting's model, fallbacks and

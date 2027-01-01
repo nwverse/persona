@@ -29,8 +29,10 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Older managers offered to turn new chats into directions. Their stored offers can still be
@@ -93,6 +95,17 @@ func (s *Service) routeLeaders(ctx context.Context) []routeLeader {
 	return convpins.FilterRouteLeaders(cfg.Leaders, cfg.Main, func(id string) (bool, bool, routeLeader) {
 		d, _, loaded := s.directions().Snapshot(ctx, id)
 		return loaded, d.Outside != nil, routeLeader{ID: id, Title: titles[id].Title(), Project: d.Project}
+	})
+}
+
+// frontLaneLeads are the leads an owner's message in the main conversation may go to now: those that conversation may
+// reach, whose computer is there and whose model is not out of its limit.
+func (s *Service) frontLaneLeads(ctx context.Context, cfg Settings) []modapi.OwnerMessageLead {
+	space, known := s.selfSpace(ctx, cfg.Main)
+	return convpins.ReachableLeads(s.routeLeaders(ctx), known, func(l routeLeader) (modapi.OwnerMessageLead, bool) {
+		c, listed := s.session(ctx, s.directionMachine(ctx, cfg, l.ID), l.ID)
+		d, _ := s.device(ctx, c.MachineID)
+		return modapi.OwnerMessageLead{ID: wireids.ConversationID(l.ID), Title: l.Title, Project: l.Project}, listed && d.Online && d.Reachable && !s.crossSpaceDenied(ctx, space, spaceOf(c)) && limitOfTurn(c).TurnErrorKind != proto.TurnErrorUsageLimit
 	})
 }
 

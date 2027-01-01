@@ -416,7 +416,7 @@ func TestReportToSupervisorDeliveryPRRepairMem(t *testing.T) {
 			Role string   `json:"role"`
 			URLs []string `json:"urls"`
 		}
-		decErr = decodeTaskRepositoryInput(args, &in)
+		decErr = repository.DecodeInput(args, &in)
 		failSupervisionIf(t, decErr != nil || in.ID != todo.ID || in.Role != "delivery" || len(in.URLs) != 1 || in.URLs[0] != artifactPR, "repair JSON rejected or wrong target: %+v %v", in, decErr)
 		var detail string
 		for _, g := range storedSupervisePending(t, s) {

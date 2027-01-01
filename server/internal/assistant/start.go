@@ -42,6 +42,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -1435,6 +1436,9 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 		s.setConversationOriginDevice(p.SessionID, string(p.OriginDeviceID))
 		if owner {
 			s.endHeldChannelRuns(p.MachineID, p.SessionID)
+			if (p.Human || p.ReplyInput || p.ChannelOwner) && own && !marked && hasContent && id != "" {
+				s.shadowFrontLane(ctx, p, id, text)
+			}
 			s.ownerInterjects(p.SessionID, params)
 			if v, _ := ctx.Value(clarifyingCardKey{}).(string); v == "" && hasContent {
 				(approvaldurable.ClarifyFlow{}).OwnerSpoke(resolvePortFor(s), p.MachineID, p.SessionID)
@@ -1442,6 +1446,22 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 		}
 	}
 	return params, err
+}
+
+// shadowFrontLane measures who could take the owner's message id, sent while the main conversation works (#52083).
+func (s *Service) shadowFrontLane(ctx context.Context, p SendParams, id, text string) {
+	cfg := s.settings(ctx)
+	router, ok := s.moduleKernel(ctx).OwnerMessageRouter()
+	if !ok || p.SessionID != cfg.Main || !cfg.Features.On(featurechannel.FeatureFrontLaneShadow()) {
+		return
+	}
+	s.availability().ShadowFrontLane(assistantwire.SessionRef{MachineID: p.MachineID, SessionID: p.SessionID}, id, func(ctx context.Context) modapi.OwnerMessageRoute {
+		doing, _ := s.session(ctx, p.MachineID, p.SessionID)
+		return router.RouteOwnerMessage(ctx, modapi.OwnerMessage{Text: text, Doing: strings.TrimSpace(doing.Activity + "\n" + doing.LastText), Leads: s.frontLaneLeads(ctx, cfg),
+			Ask: func(ctx context.Context, system, input string, out any) error {
+				return s.models().PurposeModel(assistantwire.PurposeReception).JSONMax(ctx, system, input, routeMaxTokens, out)
+			}})
+	})
 }
 
 // ownerInterjects: params are the owner's own message to conversation id, ready to send. On a round they did not

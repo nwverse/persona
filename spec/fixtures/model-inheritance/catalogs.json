@@ -1444,6 +1444,27 @@
       {
         "category_id": "kb",
         "effective": {"model": "claude-sonnet-5-5", "provider": "launcher.screening"},
+        "fields": ["provider", "model", "effort"],
+        "group": "Processing",
+        "id": "assistant.reception",
+        "inheritance": {
+          "kind": "child",
+          "model_state": "inherited",
+          "overridden_fields": [],
+          "parent_id": "kb",
+          "root_id": "kb"
+        },
+        "kind": "api",
+        "machine_id": "server",
+        "name": "Messages while Persona is busy",
+        "override": {},
+        "parent": "kb",
+        "provider_ids": ["launcher.screening", "launcher.shared", "launcher.claude"],
+        "revision": 0
+      },
+      {
+        "category_id": "kb",
+        "effective": {"model": "claude-sonnet-5-5", "provider": "launcher.screening"},
         "fields": [],
         "group": "Processing",
         "id": "agent.title",

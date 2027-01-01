@@ -18,6 +18,7 @@ func managerFields() []managerField {
 		{name: "rpg_role_icons", feature: featurechannel.FeatureRPGRoleIcons()},
 		{name: "main_context_menu", feature: featurechannel.FeatureMainContextMenu()},
 		{name: "main_tray_exclude_directions", feature: featurechannel.FeatureMainTrayExcludeDirections()},
+		{name: "front_lane_shadow", feature: featurechannel.FeatureFrontLaneShadow()},
 		{name: "timeline_highlights", feature: featurechannel.FeatureTimelineHighlights()},
 		{name: "agents_highlights", feature: featurechannel.FeatureAgentsHighlights()},
 		{name: "collaboration_roles", feature: featurechannel.FeatureCollaborationRoles()},
@@ -66,6 +67,7 @@ func moduleNeeds() []moduleNeed {
 // marks them so Labs can say so before a channel turns them on.
 func modelCallers() []featurechannel.Feature {
 	return []featurechannel.Feature{
+		featurechannel.FeatureFrontLaneShadow(),
 		featurechannel.FeatureTimelineHighlights(),
 		featurechannel.FeatureCollaborationRoles(),
 		featurechannel.FeatureMemoryDreaming(),

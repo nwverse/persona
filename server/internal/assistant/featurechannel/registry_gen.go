@@ -54,6 +54,12 @@ func FeatureMainTrayExcludeDirections() Feature {
 	return Feature{feature: "main_tray_exclude_directions"}
 }
 
+// FeatureFrontLaneShadow is front_lane_shadow: Measure who could take the owner's messages while the main
+// conversation works, without changing where they go.
+func FeatureFrontLaneShadow() Feature {
+	return Feature{feature: "front_lane_shadow"}
+}
+
 // FeatureHideLeaderViewBar is hide_leader_view_bar: The direction timeline bar hide switch, retired with the bar.
 func FeatureHideLeaderViewBar() Feature {
 	return Feature{feature: "hide_leader_view_bar"}
@@ -258,6 +264,7 @@ func RegistryAll() Registry {
 		NewEntry(FeatureRPGRoleIcons(), StageBeta()),
 		NewEntry(FeatureMainContextMenu(), StageBeta()),
 		NewEntry(FeatureMainTrayExcludeDirections(), StageDev()),
+		NewEntry(FeatureFrontLaneShadow(), StageDev()).OfKind(KindAdditive()),
 		NewEntry(FeatureHideLeaderViewBar(), StageRemoved(ToggleOn())),
 		NewEntry(FeatureHealthMainChat(), StageRemoved(ToggleOff())),
 		NewEntry(FeatureTimelineHighlights(), StageBeta()),

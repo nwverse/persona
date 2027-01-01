@@ -55,6 +55,7 @@ module deepseek-speech
 module outbound-style
 module proposal-brief
 module captures
+module front-lane
 # Module roots, standard extensions and portable driver clients.
 go server/extensions/lark/... lark
 go server/internal/modules/*/... *

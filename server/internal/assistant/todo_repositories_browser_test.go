@@ -27,7 +27,7 @@ func TestTodoRepositoryBrowserHarness(t *testing.T) {
 	s, _ := repositoryService(t, database)
 	for _, raw := range []string{`{"url":"https://github.com/example/web","name":"Example Web"}`, `{"url":"https://gitlab.example.com/example/subgroup/api","provider":"gitlab","name":"Example API"}`} {
 		var in repositoryInput
-		if err := decodeTaskRepositoryInput([]byte(raw), &in); err != nil {
+		if err := repository.DecodeInput([]byte(raw), &in); err != nil {
 			t.Fatal(err)
 		}
 		binding, err := in.binding()

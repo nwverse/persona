@@ -65,6 +65,7 @@ class CoreOnlySmokeDiscoveryTests(unittest.TestCase):
                 "captures",
                 "computer-use",
                 "engines-extra",
+                "front-lane",
                 "github",
                 "imessage",
                 "lark",

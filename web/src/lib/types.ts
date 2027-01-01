@@ -1927,6 +1927,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   hide_leader_view_bar?: UILabChoice;
   /** Hide tasks owned by resident directions from the main conversation's non-Needs-you task trays; null until chosen. */
   main_tray_exclude_directions?: UILabChoice;
+  /** Measure who could take the owner's messages while the main conversation works; null until chosen. */
+  front_lane_shadow?: UILabChoice;
   /** Derived-sidebar chat rows open the derived work popover on plain click; null means the historical default (on). */
   sidebar_derived_click_popover?: UILabChoice;
   /** The feature channel and what it decides; omitted by managers without `feature_channels`. */

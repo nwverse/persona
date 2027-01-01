@@ -3014,6 +3014,33 @@ follows the same durable-hold model in `held_operations` (`kind = "start"`, `ses
   owner (Retry checks once more → `unconfirmed` if still unknown/unsupported, then a second Retry starts it).
 - **Not yet held**: starting a new Agent on an offline computer (#10674) and dispatching a to-do to one (#10675).
 
+## Front lane (#52083)
+
+The main conversation runs one turn at a time, so a message the owner sends during a turn waits for it. The front lane is
+to answer such a message beside it, or hand it to a direction lead. So far it only measures (step 0): with the Labs
+switch `front_lane_shadow` on (off by default), each message the owner sends to the main conversation while it works is
+also put to the lane, and where it would have gone is counted. Delivery does not wait for the lane and does not change.
+
+| Outcome | When |
+| --- | --- |
+| `answer` | Reading what is there can answer it, and nothing has to be done |
+| `route` | It clearly belongs to one current lead |
+| `steer` | It corrects, narrows or stops what the main conversation is doing |
+| `main` | Everything else, and every doubt: an error, an answer after 2 seconds, an outcome or a lead that does not exist |
+
+- **Who decides.** The built-in module `front-lane` (`server/internal/modules/all/front_lane.go`) through
+  `modapi.OwnerMessageRouter`. The rules are in `server/internal/assistant/conversation/frontlane`, which knows nothing of
+  typing, voice or delivery. A
+  message that opens with one lead's whole name and a colon goes to that lead without a model. Otherwise it is one call
+  of the model use `assistant.reception`, which follows Processing until it is given its own. Without the module, and
+  with the switch off, nothing is asked.
+- **What it reads.** The message (at most 2,000 characters), the last text and activity of the main conversation, and the
+  leads that conversation may reach now: not one in a space it may not read, on a computer that is away, or at its usage
+  limit.
+- **What is counted.** Only the owner's own messages (not a shared link, another person's words or an automatic message),
+  and a retry once. One `front_lane_shadow` work event each, kept 30 days: what the conversation was doing, the outcome,
+  what decided and the milliseconds. No text, no lead and no message id.
+
 ## Availability metrics (#4924)
 
 Step M1 of `docs/design/proposals/main-chat-availability.md`: four numbers that say whether the main chat stays
@@ -3032,6 +3059,9 @@ an app or a briefing yet. Each number in one sentence:
   (median, 90th percentile, longest), for all conversations and for the main one alone, plus what is queued right now.
 - **Ask outcome** (`ask_outcome`): per card kind, how many cards each of the owner, a supervisor, the delegate, a
   standing authorization or the default at a decision's deadline answered, and after how many seconds.
+- **Front lane in shadow** (`front_lane_shadow`, "Front lane" below): who would have taken the owner's messages that came
+  while the main conversation worked, by what it was doing, what decided, and how long the decision took. Absent when
+  none was recorded.
 
 How they are recorded (`server/internal/assistant/availability/availability.go`): each is a row in `session_work_events`, kept 30
 days as the triage statistics are, with no new table, no model call and no transcript read. One row per answered

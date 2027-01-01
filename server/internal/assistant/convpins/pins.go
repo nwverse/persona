@@ -37,6 +37,21 @@ func FilterRouteLeaders[R any](leaders []string, mainID string, inspect func(id 
 	return out
 }
 
+// ReachableLeads keeps the leads that inspect lets through, in order; none when the space they are judged from is not
+// known.
+func ReachableLeads[L, R any](leads []L, known bool, inspect func(L) (R, bool)) []R {
+	if !known {
+		return nil
+	}
+	var out []R
+	for _, l := range leads {
+		if lead, ok := inspect(l); ok {
+			out = append(out, lead)
+		}
+	}
+	return out
+}
+
 func Normalize(pins []assistantwire.ConversationPin, main, background string, valid func(string) bool) []assistantwire.ConversationPin {
 	if len(pins) == 0 {
 		return nil
