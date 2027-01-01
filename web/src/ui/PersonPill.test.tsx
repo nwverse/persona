@@ -108,6 +108,18 @@ describe("Markdown inline person pills and profile card popover", () => {
         source_label: "GitHub",
         has_card: false,
       },
+      {
+        query: "dir:octocat",
+        extension: "custom-dir",
+        contribution: "corp",
+        id: "octocat",
+        name: "Dir Octocat",
+        handle: "dir:octocat",
+        subtitle: "Corp",
+        avatar_url: "/api/v1/avatars/custom-dir/b2N0b2NhdA",
+        source_label: "Corp",
+        has_card: false,
+      },
     ];
     const fullCard: PeopleLookupCard = {
       found: true,
@@ -133,8 +145,9 @@ describe("Markdown inline person pills and profile card popover", () => {
         return Promise.resolve({
           available: true,
           providers: [
-            { extension: "github", contribution: "github", name: "GitHub" },
-            { extension: "larkx", contribution: "larkx", name: "Lark" },
+            { extension: "custom-dir", contribution: "corp", name: "Corp", prefixes: ["dir"] },
+            { extension: "github", contribution: "github", name: "GitHub", prefixes: ["github", "gh"] },
+            { extension: "larkx", contribution: "larkx", name: "Lark", prefixes: ["lark"] },
           ],
         });
       }
@@ -150,26 +163,29 @@ describe("Markdown inline person pills and profile card popover", () => {
 
     act(() => {
       root.render(
-        <Markdown text="Sync with `alice_chen`, @octocat, and keep `return` and `plain_var` as code." />,
+        <Markdown text="Sync with `alice_chen`, `dir:octocat`, @octocat, and keep `return`, `localhost:8080`, and `plain_var` as code." />,
       );
     });
 
-    await flush(150);
+    await flush(200);
 
     const pills = [...host.querySelectorAll<HTMLButtonElement>("[data-person-pill]")];
-    expect(pills).toHaveLength(2);
+    expect(pills).toHaveLength(3);
 
     // Displays real display `name`, NOT raw id/handle.
     expect(pills[0].textContent).toBe("Alice Chen");
     expect(pills[0].textContent).not.toContain("u_alice");
     expect(pills[0].querySelector("img")?.getAttribute("src")).toContain("/api/v1/avatars/larkx/YWxpY2U");
 
-    expect(pills[1].textContent).toBe("The Octocat");
-    expect(pills[1].querySelector("img")?.getAttribute("src")).toContain("/api/v1/avatars/github/b2N0b2NhdA");
+    expect(pills[1].textContent).toBe("Dir Octocat");
+    expect(pills[1].getAttribute("data-person-query")).toBe("dir:octocat");
+
+    expect(pills[2].textContent).toBe("The Octocat");
+    expect(pills[2].querySelector("img")?.getAttribute("src")).toContain("/api/v1/avatars/github/b2N0b2NhdA");
 
     // Unmatched code tokens remain ordinary <code> elements.
     const remainingCode = [...host.querySelectorAll("code")].map((el) => el.textContent);
-    expect(remainingCode).toEqual(["return", "plain_var"]);
+    expect(remainingCode).toEqual(["return", "localhost:8080", "plain_var"]);
 
     // Clicking pill opens the profile card popover and loads on-demand details.
     await act(async () => {
@@ -196,7 +212,7 @@ describe("Markdown inline person pills and profile card popover", () => {
 
     // Clicking outside also dismisses the popover.
     await act(async () => {
-      pills[1].click();
+      pills[2].click();
       await vi.dynamicImportSettled();
     });
     await vi.waitFor(() => {
@@ -207,6 +223,55 @@ describe("Markdown inline person pills and profile card popover", () => {
       document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
     });
     expect(document.body.querySelector("[data-testid='person-card-popover']")).toBeNull();
+  });
+
+  it("renders provider-declared shorthands (including uppercase/@ variants) through StreamChunk after streaming finishes", async () => {
+    const dirAlice: ResolvedPerson = {
+      query: "dir:alice",
+      extension: "custom-dir",
+      contribution: "corp",
+      id: "u_alice",
+      name: "Alice Dir",
+      handle: "dir:alice",
+      source_label: "Corp",
+      has_card: false,
+    };
+    apiMock.mockImplementation((path: string, opts?: { json?: { queries?: string[] } }) => {
+      if (path === "/people-lookup/state") {
+        return Promise.resolve({
+          available: true,
+          supports_sourceless_uri: true,
+          providers: [{ extension: "custom-dir", contribution: "corp", name: "Corp", prefixes: ["dir"] }],
+        });
+      }
+      if (path === "/people-lookup/resolve") {
+        const wanted = new Set(opts?.json?.queries ?? []);
+        return Promise.resolve({ matches: wanted.has("dir:alice") ? [dirAlice] : [] });
+      }
+      return Promise.resolve({});
+    });
+
+    const md = "First paragraph.\n\nPlease check with `DIR:@alice` and keep `localhost:8080` as code.";
+    // Start in streaming mode so Markdown locks into the StreamChunk path (streamed.current = true).
+    act(() => {
+      root.render(<Markdown text={md} streaming />);
+    });
+    await flush(120);
+    expect(apiMock).not.toHaveBeenCalled();
+    expect(host.querySelector("[data-person-pill]")).toBeNull();
+
+    // Streaming settles: still rendered via StreamChunk; normalized `DIR:@alice` -> `dir:alice` must become a pill.
+    act(() => {
+      root.render(<Markdown text={md} streaming={false} />);
+    });
+    await flush(200);
+
+    const pills = [...host.querySelectorAll<HTMLButtonElement>("[data-person-pill]")];
+    expect(pills).toHaveLength(1);
+    expect(pills[0].querySelector(".person-pill-name")?.textContent).toBe("Alice Dir");
+    expect(pills[0].getAttribute("data-person-query")).toBe("dir:alice");
+    const remainingCode = [...host.querySelectorAll("code")].map((el) => el.textContent);
+    expect(remainingCode).toEqual(["localhost:8080"]);
   });
 
   it("navigates to /messages/source/<source>/<conversation_id> when clicking open_chat", async () => {

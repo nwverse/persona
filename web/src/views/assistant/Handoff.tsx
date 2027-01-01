@@ -1,7 +1,7 @@
 // What a hand-off is, and how the conversation's feed lines group into hand-off runs and background folds: what the first
 // screen needs of them. Their cards are in HandoffGroup.tsx.
 import { createContext, lazy, type ReactNode, Suspense, useEffect, useRef, useState } from "react";
-import { field, isConfirmedInboxAutoForward, isInboxAutoForwardFeed, lockedByBody, sentByPersona, startFailure, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
+import { field, hasLockedRoutedBody, isConfirmedInboxAutoForward, isInboxAutoForwardFeed, lockedByBody, routedFallbackTimelineClass, sentByPersona, startFailure, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { isSettledDispatchedFeed } from "../../lib/dispatched-feed";
 import { isLegacyCodexRouteFeed } from "../../lib/compatibility";
 export { isSettledDispatchedFeed, isSettledDispatchedTodo, planTaskRun, planTaskTodo } from "../../lib/dispatched-feed";
@@ -273,9 +273,10 @@ export function isInboxAutoForward(item: FeedItem): boolean {
 
 /** Whether a feed item is an automated background routing/auto-forward receipt eligible to coalesce into an inline
  *  background fold group. Strictly excludes user-authored routed messages, owner answer relays (`relay === "answer"`),
- *  failed/fallback/unconfirmed Inbox delivery audits, and non-routed cards (plans, tasks, decisions, notices, errors). */
+ *  interrupted/still-running/owner-referenced/incomplete receipts, failed/fallback/unconfirmed Inbox delivery audits,
+ *  and non-routed cards (plans, tasks, decisions, notices, errors). */
 export function isAutomatedBackgroundFeed(item: FeedItem): boolean {
-  if (!sentByPersona(item) || item.body?.relay === "answer") return false;
+  if (!sentByPersona(item) || item.body?.relay === "answer" || hasLockedRoutedBody(item)) return false;
   if (isInboxAutoForwardFeed(item) && !isConfirmedInboxAutoForward(item)) return false;
   return true;
 }
@@ -313,8 +314,7 @@ function isSourceCoalescedFeedDisplay(
   if (opts.foldClasses !== undefined) {
     if (insideBody) return true;
     if (!isAutomatedBackgroundFeed(item)) return false;
-    const classId = isInboxAutoForward(item) ? "inbox_auto_forward" : "settled_dispatch";
-    return opts.foldClasses.has(classId);
+    return opts.foldClasses.has(routedFallbackTimelineClass(item));
   }
   return isAutomatedBackgroundFeed(item) || insideBody;
 }

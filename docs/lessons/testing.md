@@ -810,6 +810,11 @@ Run `scripts/ci/wire_types_ratchet.py` alongside the generator and fixture check
 The model reset fixture passed with `true`, `false` and `null` while the merge gate rejected the generated `*bool`.
 Reference a named `x-tristate` boolean from the nullable field to keep the closed Go type and the same JSON values.
 
+## Check the JSON shape of a Rust enum, not just its vocabulary (#52322)
+
+Serde can decode `{"question":null}` as a unit variant even when the contract requires the string `"question"`.
+Decode the string before matching the enum and test both forms. Otherwise a malformed interaction can gain actions.
+
 ## Compare page identity separately from a Desktop route (#52246)
 
 A missing `route` in the deep-link fixture makes no assertion about Desktop. For example, a Live Activity row

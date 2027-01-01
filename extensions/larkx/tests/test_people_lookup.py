@@ -56,6 +56,8 @@ class PeopleLookupTest(unittest.TestCase):
         self.assertEqual(parse_lark_person_query("@alice"), "alice")
         self.assertEqual(parse_lark_person_query("lark:alice"), "alice")
         self.assertEqual(parse_lark_person_query("feishu:u_1"), "u_1")
+        self.assertEqual(parse_lark_person_query("persona://person/alice"), "alice")
+        self.assertEqual(parse_lark_person_query("persona://person/"), "")
         self.assertEqual(parse_lark_person_query("persona://person/lark/alice"), "alice")
         self.assertEqual(parse_lark_person_query("persona://person/github/octocat"), "")
         self.assertEqual(parse_lark_person_query("github:octocat"), "")

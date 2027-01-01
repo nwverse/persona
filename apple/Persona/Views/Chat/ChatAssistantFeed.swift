@@ -184,8 +184,8 @@ extension ChatLines {
             static let production = Rule(
                 matchesKind: { kind, classId in
                     switch (kind, classId) {
-                    case (.routed, .settledDispatch), (.routed, .inboxAutoForward), (.task, .settledDispatch),
-                         (.plan, .settledDispatch), (.answered, .answeredReceipt):
+                    case (.routed, .supervision), (.routed, .settledDispatch), (.routed, .inboxAutoForward),
+                         (.task, .settledDispatch), (.plan, .settledDispatch), (.answered, .answeredReceipt):
                         true
                     default:
                         false
