@@ -713,4 +713,200 @@ func TestPartialOrGappedPagesDoNotAdvanceOrPersistCursor(t *testing.T) {
 			t.Fatalf("saved after recovery = %+v, want After=100", saved)
 		}
 	})
+
+	t.Run("cleared conversation with clear_floor_seq reads past first page and persists cursor", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "cache", savedFolder)
+		src := &filteredPagesSource{
+			fakeHubSource: &fakeHubSource{
+				machines: []hubMachine{{ID: "m1", Kind: "local"}},
+				msgs:     map[string][]wire.AssistantMessage{"chat": {{Seq: 50, At: now, Role: "assistant", Text: "ok"}}},
+				cwd:      "/work",
+			},
+			pages: map[int]itemsPage{
+				0: {
+					// Hub clamps after_seq=0 to clear_floor_seq=30 and returns from_seq=30 with more_after=true.
+					Items:         []hubSessionItem{wrote(35, "/work/trip/post-clear-1.md"), said(36, "/work/trip/post-clear-1.md")},
+					ClearFloorSeq: 30,
+					FromSeq:       intPtr(30),
+					ToSeq:         50,
+					MoreAfter:     true,
+					History:       "h2",
+				},
+				50: {
+					Items:         []hubSessionItem{wrote(60, "/work/trip/post-clear-2.md"), said(61, "/work/trip/post-clear-2.md")},
+					ClearFloorSeq: 30,
+					FromSeq:       intPtr(50),
+					ToSeq:         80,
+					MoreAfter:     false,
+					History:       "h2",
+				},
+			},
+		}
+		c := NewCollector(src, "/home/alex-example", func() time.Time { return now })
+		c.saved.dir = dir
+		c.firstWait = 5 * time.Second
+		focus := Focus{ID: "chat"}
+
+		files, done, err := c.Show(context.Background(), focus, false)
+		if err != nil || !done {
+			t.Fatalf("Show = (%+v, done=%v, err=%v)", files, done, err)
+		}
+		if len(files) != 2 {
+			t.Fatalf("files = %+v, want 2 post-clear artifacts across both pages", files)
+		}
+		saved := c.saved.load(focus)
+		if saved == nil || saved.After != 80 {
+			t.Fatalf("saved = %+v, want After=80", saved)
+		}
+		c.mu.Lock()
+		afterVal, wholeVal := c.conversations[focus].after, c.conversations[focus].whole
+		c.mu.Unlock()
+		if afterVal != 80 || !wholeVal {
+			t.Fatalf("after cleared read: after=%d whole=%v, want after=80 whole=true", afterVal, wholeVal)
+		}
+	})
+
+	t.Run("cleared conversation with clear_floor_seq and a real gap still rejects gap", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "cache", savedFolder)
+		src := &filteredPagesSource{
+			fakeHubSource: &fakeHubSource{
+				machines: []hubMachine{{ID: "m1", Kind: "local"}},
+				cwd:      "/work",
+			},
+			pages: map[int]itemsPage{
+				0: {
+					// Clear floor is 30, but from_seq=45 leaves [31..45] missing.
+					Items:         []hubSessionItem{wrote(50, "/work/trip/after-gap.md"), said(51, "/work/trip/after-gap.md")},
+					ClearFloorSeq: 30,
+					FromSeq:       intPtr(45),
+					ToSeq:         60,
+					MoreAfter:     false,
+					History:       "h2",
+				},
+			},
+		}
+		c := NewCollector(src, "/home/alex-example", func() time.Time { return now })
+		c.saved.dir = dir
+		c.firstWait = 5 * time.Second
+		focus := Focus{MachineID: "m1", ID: "s1"}
+
+		if _, done, err := c.Show(context.Background(), focus, false); err != nil || !done {
+			t.Fatalf("Show: done=%v err=%v", done, err)
+		}
+		if saved := c.saved.load(focus); saved != nil {
+			t.Fatalf("gapped clear-floor page persisted cache: %+v, want nil", saved)
+		}
+		c.mu.Lock()
+		afterVal, wholeVal := c.conversations[focus].after, c.conversations[focus].whole
+		c.mu.Unlock()
+		if afterVal != 0 || wholeVal {
+			t.Fatalf("gapped clear-floor page advanced cursor: after=%d whole=%v, want after=0 whole=false", afterVal, wholeVal)
+		}
+	})
+
+	t.Run("repeated refreshes while partial do not duplicate cited or runs", func(t *testing.T) {
+		src := &filteredPagesSource{
+			fakeHubSource: &fakeHubSource{
+				machines: []hubMachine{{ID: "m1", Kind: "local"}},
+				msgs:     map[string][]wire.AssistantMessage{"chat": {{Seq: 95, At: now, Role: "assistant", Text: "ok"}}},
+				cwd:      "/work",
+			},
+			pages: map[int]itemsPage{
+				0: {
+					Items: []hubSessionItem{
+						{Seq: 85, TS: now, Kind: "tool_use", ToolUseID: "run-1", ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"python3 draw.py --out /work/trip/chart.png"}`)},
+						{Seq: 86, TS: now.Add(time.Second), Kind: "tool_result", ToolUseID: "run-1"},
+						said(90, "/work/trip/chart.png"),
+					},
+					FromSeq:   intPtr(80),
+					ToSeq:     100,
+					MoreAfter: false,
+					Partial:   true,
+					History:   "h1",
+				},
+			},
+		}
+		clock := func() time.Time { return now }
+		c := NewCollector(src, "/home/alex-example", clock)
+		c.firstWait = 5 * time.Second
+		focus := Focus{ID: "chat"}
+
+		for range 5 {
+			files, done, err := c.Show(context.Background(), focus, false)
+			if err != nil || !done || len(files) != 1 {
+				t.Fatalf("Show: files=%+v done=%v err=%v", files, done, err)
+			}
+			now = now.Add(time.Minute)
+		}
+		c.mu.Lock()
+		cv := c.conversations[focus]
+		citedCount, runsCount := len(cv.cited), len(cv.runs)
+		c.mu.Unlock()
+		if citedCount != 1 || runsCount != 1 {
+			t.Fatalf("repeated partial refreshes duplicated state: cited=%d runs=%d, want 1 and 1", citedCount, runsCount)
+		}
+	})
+
+	t.Run("rising clear_floor_seq without history change discards pre-clear artifacts", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "cache", savedFolder)
+		src := &filteredPagesSource{
+			fakeHubSource: &fakeHubSource{
+				machines: []hubMachine{{ID: "m1", Kind: "local"}},
+				msgs:     map[string][]wire.AssistantMessage{"chat": {{Seq: 50, At: now, Role: "assistant", Text: "ok"}}},
+				cwd:      "/work",
+			},
+			pages: map[int]itemsPage{
+				0: {
+					Items:     []hubSessionItem{wrote(10, "/work/trip/pre-clear.md"), said(11, "/work/trip/pre-clear.md")},
+					FromSeq:   intPtr(0),
+					ToSeq:     20,
+					MoreAfter: false,
+					History:   "h1",
+				},
+			},
+		}
+		clock := func() time.Time { return now }
+		c := NewCollector(src, "/home/alex-example", clock)
+		c.saved.dir = dir
+		c.firstWait = 5 * time.Second
+		focus := Focus{ID: "chat"}
+
+		if files, done, err := c.Show(context.Background(), focus, false); err != nil || !done || len(files) != 1 || files[0].Title != "pre-clear.md" {
+			t.Fatalf("initial read: files=%+v done=%v err=%v", files, done, err)
+		}
+
+		// Conversation is cleared at seq 30 (even if history stays the same).
+		src.mu.Lock()
+		src.pages[20] = itemsPage{
+			Items:         []hubSessionItem{wrote(35, "/work/trip/fresh.md"), said(36, "/work/trip/fresh.md")},
+			ClearFloorSeq: 30,
+			FromSeq:       intPtr(30),
+			ToSeq:         40,
+			MoreAfter:     false,
+			History:       "h1",
+		}
+		src.pages[0] = itemsPage{
+			Items:         []hubSessionItem{wrote(35, "/work/trip/fresh.md"), said(36, "/work/trip/fresh.md")},
+			ClearFloorSeq: 30,
+			FromSeq:       intPtr(30),
+			ToSeq:         40,
+			MoreAfter:     false,
+			History:       "h1",
+		}
+		src.mu.Unlock()
+		now = now.Add(time.Minute)
+		c.Show(context.Background(), focus, false)
+		for until := time.Now().Add(5 * time.Second); time.Now().Before(until); time.Sleep(5 * time.Millisecond) {
+			files, _, err := c.Show(context.Background(), focus, false)
+			if err == nil && len(files) == 1 && files[0].Title == "fresh.md" {
+				saved := c.saved.load(focus)
+				if saved == nil || saved.After != 40 || saved.ClearFloor != 30 {
+					t.Fatalf("saved after clear = %+v, want After=40 ClearFloor=30", saved)
+				}
+				return
+			}
+		}
+		files, _, err := c.Show(context.Background(), focus, false)
+		t.Fatalf("after clear_floor_seq rose: files=%+v err=%v, want [fresh.md] only", files, err)
+	})
 }

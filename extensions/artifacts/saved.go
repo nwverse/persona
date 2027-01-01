@@ -46,20 +46,21 @@ type savedRun struct {
 }
 
 type savedConversation struct {
-	Rules   int         `json:"rules"`
-	Focus   Focus       `json:"focus"`
-	Host    string      `json:"host"`
-	Cwd     string      `json:"cwd,omitempty"`
-	Home    string      `json:"home,omitempty"`
-	After   int         `json:"after"`
-	History string      `json:"history"`
-	Start   time.Time   `json:"start"` // when it was last read from its start
-	Files   []savedFile `json:"files,omitempty"`
-	Cited   []savedFile `json:"cited,omitempty"`
-	Wrote   []savedFile `json:"wrote,omitempty"`
-	Names   []string    `json:"names,omitempty"`
-	Said    []string    `json:"said,omitempty"`
-	Runs    []savedRun  `json:"runs,omitempty"`
+	Rules      int         `json:"rules"`
+	Focus      Focus       `json:"focus"`
+	Host       string      `json:"host"`
+	Cwd        string      `json:"cwd,omitempty"`
+	Home       string      `json:"home,omitempty"`
+	After      int         `json:"after"`
+	ClearFloor int         `json:"clear_floor,omitempty"`
+	History    string      `json:"history"`
+	Start      time.Time   `json:"start"` // when it was last read from its start
+	Files      []savedFile `json:"files,omitempty"`
+	Cited      []savedFile `json:"cited,omitempty"`
+	Wrote      []savedFile `json:"wrote,omitempty"`
+	Names      []string    `json:"names,omitempty"`
+	Said       []string    `json:"said,omitempty"`
+	Runs       []savedRun  `json:"runs,omitempty"`
 }
 
 // savedStore keeps one file for each conversation in dir; "" keeps nothing.
@@ -172,7 +173,7 @@ func sortedNames(names map[string]bool) (out []string) {
 // keep is what is kept of cv.
 func (cv *conversation) keep(focus Focus) *savedConversation {
 	saved := &savedConversation{
-		Rules: savedRules, Focus: focus, Host: cv.host, Cwd: cv.cwd, After: cv.after, History: cv.history, Start: cv.start,
+		Rules: savedRules, Focus: focus, Host: cv.host, Cwd: cv.cwd, After: cv.after, ClearFloor: cv.clearFloor, History: cv.history, Start: cv.start,
 		Files: savedFiles(sortedArtifacts(cv.files), nil), Cited: savedFiles(cv.cited, nil), Wrote: savedFiles(sortedArtifacts(cv.wrote), cv.created),
 		Names: sortedNames(cv.names), Said: sortedNames(cv.said),
 	}
@@ -188,7 +189,7 @@ func (cv *conversation) keep(focus Focus) *savedConversation {
 // restore is the conversation as it was kept. Every path goes through the path policy again.
 func (c *Collector) restore(saved *savedConversation, at place) *conversation {
 	cv := emptyConversation()
-	cv.host, cv.cwd, cv.after, cv.history, cv.start = saved.Host, saved.Cwd, saved.After, saved.History, saved.Start
+	cv.host, cv.cwd, cv.after, cv.clearFloor, cv.history, cv.start = saved.Host, saved.Cwd, saved.After, saved.ClearFloor, saved.History, saved.Start
 	file := func(f savedFile) (Artifact, bool) {
 		art, ok := c.artifact(f.Path, true, at.machineID, at.name, f.At)
 		art.UpdateCount = max(f.Count, 1)
