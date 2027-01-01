@@ -56,8 +56,8 @@ func TestDocumentCommentsMentionParticipationCursorAndDedup(t *testing.T) {
 	}
 	// The mention renders as "@某人", marked "（@了我）" because this mention_user is the watching user themself
 	// (documentRawText); the comment's notice kind is carried into Context for the model to read.
-	if !strings.Contains(first.Preview, "@某人（@了我）") || !strings.Contains(first.Context, "Notice: mention") {
-		t.Fatalf("mention rendering/notice missing: %+v", first)
+	if !strings.Contains(first.Preview, "@某人（@了我）") || !strings.Contains(first.Context, "Notice: mention") || !first.Mentioned {
+		t.Fatalf("mention rendering/notice/flag missing: %+v", first)
 	}
 	if c.pollDocuments(context.Background()) {
 		t.Fatal("same comments were collected twice")
@@ -78,8 +78,20 @@ func TestDocumentCommentsMentionParticipationCursorAndDedup(t *testing.T) {
 	if things[0].Last != "reply_new@2030-01-02T10:03:00Z" {
 		t.Fatalf("last after a reply = %q", things[0].Last)
 	}
-	if !strings.Contains(things[0].Context, "Notice: reply") {
-		t.Fatalf("a plain reply's notice: %+v", things[0])
+	if !strings.Contains(things[0].Context, "Notice: reply") || things[0].Mentioned {
+		t.Fatalf("a plain reply's notice or mention flag: %+v", things[0])
+	}
+
+	// Read for the first time in one round, the comment that mentions the owner and its reply are both new.
+	c = docTestConnector(t, "comments_reply")
+	t.Setenv("LARKCLI_FAKE_PHASE", "reply")
+	if err := c.SetOptions(json.RawMessage(`{"documents":["` + link + `"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	c.pollDocuments(context.Background())
+	things, err = c.Collect(context.Background())
+	if err != nil || len(things) != 1 || things[0].Last != "reply_new@2030-01-02T10:03:00Z" || !things[0].Mentioned {
+		t.Fatalf("things = %+v, err = %v; want the reply, with the mention before it", things, err)
 	}
 }
 

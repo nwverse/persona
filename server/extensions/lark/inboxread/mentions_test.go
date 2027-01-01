@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -179,5 +180,66 @@ func TestInboxContextOrdersPositionlessSearchResults(t *testing.T) {
 	want := formats.InboxContext(contextLines([]cli.Message{request, followup}, "", 0), contextLines([]cli.Message{ack}, "", 0))
 	if got != want {
 		t.Fatalf("search without positions:\n%s\nwant\n%s", got, want)
+	}
+}
+
+// Mentioned is what a watch rule's "me" reads (#33379). The kind "mention" cannot stand in for it: an @all and a
+// message to the connected bot have that kind too.
+func TestInboxThingReportsOnlyTheOwnersOwnMention(t *testing.T) {
+	const peer, topic = "ou_example_peer", "omt_example_topic"
+	owner := cli.Mention{ID: "ou_example_user", Key: "@_user_1", Name: "Example User"}
+	everyone := cli.Mention{ID: "all", Key: "@_all", Name: "everyone"}
+	bot := cli.Mention{ID: "cli_example", Name: "Example Bot"}
+	message := func(id, at, content string, mentions ...cli.Mention) cli.Message {
+		m := addressedMessage(id, peer, "Example Peer", content, "", mentions)
+		m.CreateTime, m.MessagePosition = at, strings.NewReplacer("-", "", "T", "", ":", "", "Z", "").Replace(at)
+		return m
+	}
+	const first, second = "2030-01-01T00:01:00Z", "2030-01-01T00:02:00Z"
+	direct := message("om_direct", first, `"Lunch today?"`)
+	direct.ChatType = "p2p"
+	handoff := addressedMessage("om_handoff", owner.ID, owner.Name, `"@Example Bot tell @Example User"`, topic, []cli.Mention{bot, owner})
+	handoff.CreateTime = first
+	asked := message("om_asked", first, `"@Example User please review"`, owner)
+	announced := message("om_announced", first, `"@_all the release is out"`, everyone)
+	for _, tc := range []struct {
+		name            string
+		search, history []cli.Message
+		kind            string
+		want            bool
+	}{
+		{"the owner by id", []cli.Message{asked}, nil, "mention", true},
+		{"the owner in a card", []cli.Message{message("om_card", first, `{"elements":[{"tag":"at","user_id":"ou_example_user"}]}`)}, nil, "mention", true},
+		{"everyone only", []cli.Message{announced}, nil, "mention", false},
+		{"the bot only", []cli.Message{message("om_bot", first, `"@Example Bot deploy it"`, bot)}, nil, "mention", false},
+		{"a namesake beside everyone", []cli.Message{message("om_namesake", first, `"@_all @Example User"`, everyone,
+			cli.Mention{ID: "ou_example_namesake", Name: owner.Name})}, nil, "mention", false},
+		{"a direct chat", []cli.Message{direct}, nil, "dm", false},
+		{"the owner's handoff to the bot", []cli.Message{handoff}, nil, "bot_handoff", false},
+		{"an earlier new message", []cli.Message{asked, message("om_later", second, `"@_all thanks"`, everyone)}, nil, "mention", true},
+		{"a later message only the history has", []cli.Message{announced},
+			[]cli.Message{message("om_later", second, `"@Example User please check"`, owner)}, "mention", true},
+		{"only the background history", []cli.Message{message("om_later", second, `"@_all thanks"`, everyone)},
+			[]cli.Message{message("om_old", "2029-12-31T00:00:00Z", `"@Example User please check"`, owner)}, "mention", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := addressedTestConnector(t, tc.search, slices.Concat(tc.search, tc.history))
+			if _, err := c.pollChat(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			things, err := c.Collect(context.Background())
+			if err != nil || len(things) != 1 || things[0].Kind != tc.kind || things[0].Mentioned != tc.want {
+				t.Fatalf("things = %+v, err = %v; want one %q with mentioned %v", things, err, tc.kind, tc.want)
+			}
+		})
+	}
+
+	// A replayed message reports its own mention, not that of another one in its conversation.
+	announced.CreateTime = second
+	c := addressedTestConnector(t, []cli.Message{asked, announced}, []cli.Message{asked, announced})
+	things, err := c.ReplayMessages(context.Background(), asked.ChatID, "2030-01-01T00:00:00Z", "2030-01-01T00:05:00Z",
+		[]string{asked.MessageID, announced.MessageID})
+	if err != nil || len(things) != 2 || !things[0].Mentioned || things[1].Mentioned {
+		t.Fatalf("replayed things = %+v, err = %v; want only the first one mentioned", things, err)
 	}
 }
