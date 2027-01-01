@@ -166,7 +166,8 @@ func (s *tieredScan) lanes(o searchOrder, extra []scanCandidate) scanLanes {
 		lanes[3] = append(lanes[3], scanCandidate{d: d})
 	}
 	lanes[4] = extra
-	for _, lane := range lanes[1:] {
+	for laneIdx := 1; laneIdx < len(lanes); laneIdx++ {
+		lane := lanes[laneIdx]
 		for start := 0; start < len(lane); start += scanBatch {
 			if s.stopped() {
 				return l
@@ -180,6 +181,12 @@ func (s *tieredScan) lanes(o searchOrder, extra []scanCandidate) scanLanes {
 				if t := s.spill[d.rel]; t != nil {
 					c.st = fileTime{mod: t.stat.mod, size: t.stat.size, ok: true}
 					return
+				}
+				if !c.extra && s.knownStats != nil {
+					if st, ok := s.knownStats[d.rel]; ok && st.ok {
+						c.st = st
+						return
+					}
 				}
 				if !c.extra && s.req.directory != nil && !s.req.dirty[d.rel] {
 					c.st = s.req.directory.snap.stamp(d.rel)
@@ -196,7 +203,21 @@ func (s *tieredScan) lanes(o searchOrder, extra []scanCandidate) scanLanes {
 				}
 			})
 		}
+		// Drop non-day entries that the active index filter already rules out before sorting,
+		// so huge overflow scans do not spend O(N log N) sorting excluded files.
+		if s.filter != nil {
+			kept := lane[:0]
+			for _, c := range lane {
+				if !c.extra && c.st.ok && !s.req.dirty[c.d.rel] && s.filter.skip(c.d.rel, c.st) {
+					s.stats.noteIndexExcluded()
+					continue
+				}
+				kept = append(kept, c)
+			}
+			lane = kept
+		}
 		sortByTime(lane)
+		lanes[laneIdx] = lane
 	}
 	return l
 }
@@ -217,10 +238,41 @@ func (p *searchPlan) scan(order searchOrder, extraDirs []string) {
 	for !s.stopped() {
 		batch = lanes.next(batch[:0])
 		if len(batch) == 0 {
-			return
+			break
 		}
 		p.scanBatch(batch, &g)
 	}
+	if s.verifySkippedDays && len(g.skippedDays) > 0 && !s.stopped() {
+		s.verifyMissingDays(g.skippedDays, workers)
+	}
+}
+
+func (s *tieredScan) verifyMissingDays(days []*dirEnt, workers int) {
+	each(len(days), workers, func(i int) {
+		d := days[i]
+		if s.stopped() || !s.eligible(d.rel) {
+			return
+		}
+		st := s.req.statCandidate(d.rel, d.fullPath(s.engine.Store.Dir))
+		if !st.ok && !s.req.dirty[d.rel] {
+			s.stats.noteInterrupted()
+		}
+		s.stats.noteStat()
+	})
+}
+
+func (s *tieredScan) needDayStatCheck(c *scanCandidate) bool {
+	if !s.verifySkippedDays || c.st.ok {
+		return false
+	}
+	rel := c.d.rel
+	if s.knownStats != nil && s.knownStats[rel].ok {
+		return false
+	}
+	if s.req.directory != nil && !s.req.dirty[rel] && s.req.directory.snap.stamp(rel).ok {
+		return false
+	}
+	return true
 }
 
 // scanGroup is the files read between two merges, its slices reused by the next one.
@@ -229,6 +281,7 @@ type scanGroup struct {
 	readNext     func(i int) // readUnlessFull, bound once: groups of a single file are common
 	files        []*scanCandidate
 	got          []groupRead // of files; all zero between groups, so no text outlives its merge
+	skippedDays  []*dirEnt   // unstat'd overflow days skipped by dayCanRank/skipDate, verified for missing-file completeness
 	workers      int
 	size         int // how many files the next group takes
 	quiet        int // texts read since the last match
@@ -309,6 +362,9 @@ func (p *searchPlan) scanBatch(batch []*scanCandidate, g *scanGroup) {
 			d := c.d
 			if d.day {
 				if d.name == skipDate {
+					if s.needDayStatCheck(c) {
+						g.skippedDays = append(g.skippedDays, d)
+					}
 					batch = batch[1:]
 					continue
 				}
@@ -322,6 +378,9 @@ func (p *searchPlan) scanBatch(batch []*scanCandidate, g *scanGroup) {
 						if at.Before(worst.Recency) || at.Equal(worst.Recency) && d.rel >= worst.Path {
 							skipDate = d.name
 						}
+					}
+					if s.needDayStatCheck(c) {
+						g.skippedDays = append(g.skippedDays, d)
 					}
 					batch = batch[1:]
 					continue
@@ -386,7 +445,12 @@ func (s *tieredScan) readCandidate(c *scanCandidate) (*findText, bool) {
 	countOnly := false
 	if !c.extra {
 		if d.day && s.filter != nil {
-			if s.req.directory != nil && !s.req.dirty[d.rel] {
+			if !st.ok && s.knownStats != nil {
+				if ks, ok := s.knownStats[d.rel]; ok && ks.ok {
+					st = ks
+				}
+			}
+			if !st.ok && s.req.directory != nil && !s.req.dirty[d.rel] {
 				st = s.req.directory.snap.stamp(d.rel)
 			}
 			if !st.ok {

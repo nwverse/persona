@@ -51,7 +51,7 @@ import (
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/outboundhookwire"
-	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/permissionmodel"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/update"
 )
@@ -60,6 +60,15 @@ import (
 // this machine — and the plugin host running them. A plugin's contributions plug into the hub where they belong: a
 // connector into the connector registry, a voice plugin into the app's voice conversation (relayed under
 // /api/v1/plugins/<id>/…).
+
+// MCPToolAudience returns the declared contributes.mcp_tools[].audience class for each offered tool by canonical name ("" when omitted).
+func (h *Manager) MCPToolAudience() map[string]string {
+	out := make(map[string]string)
+	for _, t := range h.offeredTools(context.Background()) {
+		out[string(t.item.ID)] = t.item.Audience
+	}
+	return out
+}
 
 // ExtensionConfig is hub.json's plugins[]: a process the hub runs next to itself (docs/extensions/extensions.md "Extensions in
 // hub.json"). The hub starts it, restarts it when it exits and relays /api/v1/plugins/{id}/… to the HTTP server it
@@ -473,8 +482,7 @@ func (ps *extensions) legacySocket(c ExtensionConfig) string {
 	return filepath.Join(ps.root, c.ID+".sock")
 }
 
-// maxSocketPath is the longest path a Unix socket can have here: sockaddr_un's sun_path less its NUL (macOS 103
-// bytes, Linux 107).
+// maxSocketPath is the longest path a Unix socket can have here: sockaddr_un's sun_path less its NUL (macOS 103 bytes, Linux 107).
 const maxSocketPath = len(syscall.RawSockaddrUnix{}.Path) - 1
 
 // checkSocketPath fails, saying what to do, when path is too long for a Unix socket here; binding it would fail with
@@ -624,10 +632,8 @@ func (ps *extensions) runtimeAt(id string) *hubExtension {
 	return ps.byID[id]
 }
 
-// OutboundProviders returns the live outbound hook providers for the running
-// extensions that declare an active outbound contribution. The assistant
-// re-invokes it per prepare/observe snapshot; all manifest and process rules
-// live in extmgr/outboundhooks.
+// OutboundProviders returns the live outbound hook providers for the running extensions that declare an active outbound contribution. The
+// assistant re-invokes it per prepare/observe snapshot; all manifest and process rules live in extmgr/outboundhooks.
 func (h *Manager) OutboundProviders() []outboundhookwire.Provider {
 	if h == nil || !h.startedNow() || h.extensions == nil || h.extensions.reg == nil {
 		return nil
@@ -644,9 +650,8 @@ func (h *Manager) OutboundProviders() []outboundhookwire.Provider {
 	})
 }
 
-// OutboundContributors lists every installed, enabled outbound contributor,
-// independent of process liveness. Discovery and grant rules live in
-// extmgr/outboundhooks; the mode bridge uses this for model-route ownership.
+// OutboundContributors lists every installed, enabled outbound contributor, independent of process liveness. Discovery and grant rules live
+// in extmgr/outboundhooks; the mode bridge uses this for model-route ownership.
 func (h *Manager) OutboundContributors() []outboundhookwire.Contributor {
 	if h == nil || h.extensions == nil || h.extensions.reg == nil {
 		return nil
@@ -747,7 +752,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	reg.Reserve("looks", extension.BuiltinLooks...)
 	reg.Reserve("looks", extension.RetiredLookIDs...)
 	// Reserve the claimed host catalog even when an offer has no prompt file.
-	reg.Reserve(mcpToolsPoint, prompts.ToolNames()...)
+	reg.Reserve(mcpToolsPoint, permissionmodel.BuiltinToolNames()...)
 	if policy := h.opts.ClaimedModule; policy != nil && h.opts.HostTools != nil {
 		for _, tool := range h.opts.HostTools(string(policy.Contract().ID)) {
 			reg.Reserve(mcpToolsPoint, string(tool.ID))
@@ -815,11 +820,10 @@ func (h *Manager) dataDirOrTemp() string {
 	return os.TempDir()
 }
 
-// hasUnconfirmedUpgrade reports whether this Hub or Manager runtime currently has an unconfirmed upgrade
-// marker on disk (Hub pending/adoption, standalone Manager launchd activation, an unpromoted Manager
-// development worker trial, or a worker supervised by an older N-1 supervisor that does not advertise
-// reused-tool rollback support). While true, Registry stays in legacy tools/<slot>/machine-<name>-<hash>
-// layout across both Load and Install/Upgrade so N-1 watchdog, edge, or supervisor rollbacks stay usable.
+// hasUnconfirmedUpgrade reports whether this Hub or Manager runtime currently has an unconfirmed upgrade marker on disk (Hub
+// pending/adoption, standalone Manager launchd activation, an unpromoted Manager development worker trial, or a worker supervised by an
+// older N-1 supervisor that does not advertise reused-tool rollback support). While true, Registry stays in legacy
+// tools/<slot>/machine-<name>-<hash> layout across both Load and Install/Upgrade so N-1 watchdog, edge, or supervisor rollbacks stay usable.
 func hasUnconfirmedUpgrade(dir string, build update.Build) bool {
 	if dir == "" {
 		return false
@@ -1128,9 +1132,8 @@ func (ps *extensions) changed(c extension.Change) {
 	// statement of this hook via h.scheduleRegistryChanged; nothing scheduler-specific remains at the tail.
 }
 
-// Startup-watch outcomes. They are untyped constants (not a named primitive
-// type) because extmgr's app-named-primitive ratchet is full; the values are
-// local control-flow verdicts, not domain value objects.
+// Startup-watch outcomes. They are untyped constants (not a named primitive type) because extmgr's app-named-primitive ratchet is full; the
+// values are local control-flow verdicts, not domain value objects.
 const (
 	watchConfirmed      = iota // the new version came up (or has no program to run)
 	watchRolledBack            // the rollback commit and data restore succeeded
@@ -1228,10 +1231,9 @@ func (ps *extensions) watchUpgrade(ctx context.Context, p *extension.Extension, 
 	return watchUncertain, "startup did not confirm within the health window"
 }
 
-// runtimeContext is the long-lived lifecycle context for extension processes and manager-owned restarts. Once the
-// manager has started, processes follow ps.ctx (or h.ctx), never a caller's short-lived HTTP or RPC request context.
-// When no manager context has been attached (isolated unit tests), it detaches cancellation from fallback so request
-// teardown cannot kill the process.
+// runtimeContext is the long-lived lifecycle context for extension processes and manager-owned restarts. Once the manager has started,
+// processes follow ps.ctx (or h.ctx), never a caller's short-lived HTTP or RPC request context. When no manager context has been attached
+// (isolated unit tests), it detaches cancellation from fallback so request teardown cannot kill the process.
 func (ps *extensions) runtimeContext(fallback context.Context) context.Context {
 	ps.mu.Lock()
 	ctx := ps.ctx
@@ -2439,11 +2441,10 @@ func hubDirectURL(listen string) string {
 	return "http://" + net.JoinHostPort(host, port)
 }
 
-// roleChanged restarts plugins that run connectors or APIs so initialize receives the new extension.HubInfo.Role.
-// Local voice extensions are intentionally kept warm in standby: while a mesh member forwards voice traffic to the
-// primary hub when the primary is healthy, keeping the enabled local voice process running lets the member fall back
-// immediately with zero cold-start delay if the primary hub is unreachable or its voice extension is unavailable.
-// Idle `personad voice` opens no hub WebSocket, runs no background timers, and serves only local /health probes.
+// roleChanged restarts plugins that run connectors or APIs so initialize receives the new extension.HubInfo.Role. Local voice extensions
+// are intentionally kept warm in standby: while a mesh member forwards voice traffic to the primary hub when the primary is healthy,
+// keeping the enabled local voice process running lets the member fall back immediately with zero cold-start delay if the primary hub is
+// unreachable or its voice extension is unavailable. Idle `personad voice` opens no hub WebSocket, runs no background timers, and serves only local /health probes.
 func (ps *extensions) roleChanged(ctx context.Context) {
 	if ps == nil {
 		return
@@ -2463,11 +2464,10 @@ func (ps *extensions) roleChanged(ctx context.Context) {
 	}
 }
 
-// connectorSwitched restarts the extension whose connector id the user just switched on or off: its program got the
-// connectors that were on at initialize (active.connectors) and is never told again, so one that works for a connector
-// by itself (a listener, replies) would go on after the switch (docs/extensions/extensions.md "Turning contributions
-// on and off"). Only one that runs now (an extension that is off has no process and no connectors registered); the
-// hub's own connectors restart nothing. Called once the choice is kept, outside the manager's locks.
+// connectorSwitched restarts the extension whose connector id the user just switched on or off: its program got the connectors that were on
+// at initialize (active.connectors) and is never told again, so one that works for a connector by itself (a listener, replies) would go on
+// after the switch (docs/extensions/extensions.md "Turning contributions on and off"). Only one that runs now (an extension that is off has
+// no process and no connectors registered); the hub's own connectors restart nothing. Called once the choice is kept, outside the manager's locks.
 func (ps *extensions) connectorSwitched(ctx context.Context, id string, on bool) {
 	if ps == nil || ps.h == nil || ps.h.connectors == nil {
 		return
