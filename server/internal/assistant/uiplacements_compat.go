@@ -4,13 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistant/navprefs"
 	"github.com/nwverse/persona/server/internal/assistant/navprefs/navprefshttp"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementshttp"
-	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
@@ -27,42 +25,6 @@ func (s *Service) navigationRoutes() {
 	}, func(ctx context.Context) bool {
 		return s.moduleKernel(ctx).Loaded(modapi.PersonalTodosModule)
 	})
-}
-
-// Older clients automatically add unrecognized cards and sidebar pages. A declaration marked default-hidden belongs
-// only to the placement contract, regardless of which client reads these original feeds.
-func legacyUIPlacementFeed(places []extmgr.UIPlace) []extmgr.UIPlace {
-	return slices.DeleteFunc(places, func(place extmgr.UIPlace) bool {
-		return place.DefaultHidden && (place.Placement == "overview_card" || place.Placement == "nav_page")
-	})
-}
-
-// overviewLayout is Overview as the owner arranged it, for the clients that draw it as it comes. nil without a database
-// or when the record can't be read: the client then draws Overview as it did before.
-func (s *Service) overviewLayout(ctx context.Context, places []extmgr.UIPlace) any {
-	st := s.store()
-	if st == nil {
-		return nil
-	}
-	s.navMu.Lock()
-	var n navprefs.Record
-	_, err := st.Setting(ctx, navigationKey, &n)
-	s.navMu.Unlock()
-	if err != nil {
-		s.logf("overview layout: %v", err)
-		return nil
-	}
-	var cards []navprefs.OverviewCard
-	for _, p := range places {
-		if p.Placement == "overview_card" {
-			cards = append(cards, navprefs.OverviewCard{Extension: p.Extension, ID: p.ID})
-		}
-	}
-	var prefs []navprefs.OverviewPlace
-	if n.Overview != nil {
-		prefs = *n.Overview
-	}
-	return navprefs.OverviewLayout{Phone: n.OverviewPhone != nil && *n.OverviewPhone, Items: navprefs.ResolveOverview(cards, prefs)}
 }
 
 // showInSidebar puts keys in the navigation record's shown (and takes them out of hidden), and tells the apps

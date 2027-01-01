@@ -31,10 +31,10 @@ func TestResolveOverviewFixture(t *testing.T) {
 	}
 	for _, c := range fixture.Cases {
 		t.Run(c.Name, func(t *testing.T) {
-			var cards []navprefs.OverviewCard
+			var cards []navprefs.OverviewPlace
 			for _, key := range c.Cards {
 				extension, id, _ := strings.Cut(key, "/")
-				cards = append(cards, navprefs.OverviewCard{Extension: extension, ID: id})
+				cards = append(cards, navprefs.OverviewPlace{Extension: extension, ID: id})
 			}
 			got := navprefs.ResolveOverview(cards, c.Prefs)
 			if !reflect.DeepEqual(got, c.Items) {
@@ -63,5 +63,19 @@ func TestOverviewPhoneIsItsOwnField(t *testing.T) {
 	r.Apply(navprefs.Record{OverviewPhone: &off})
 	if *r.OverviewPhone {
 		t.Fatal("not turned off")
+	}
+}
+
+func TestOverviewLayoutCarriesEveryField(t *testing.T) {
+	on := true
+	r := navprefs.Record{OverviewPhone: &on, Overview: &[]navprefs.OverviewPlace{
+		{Extension: "ats", ID: "queue-card", Hidden: true, Span: "full"}, {Section: "computers"}, {Section: "tokens"}, {Section: "knowledge"}, {Section: "persona"}}}
+	got, err := json.Marshal(r.OverviewLayout([]navprefs.OverviewPlace{{Extension: "ats", ID: "queue-card"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"phone":true,"items":[{"extension":"ats","id":"queue-card","hidden":true,"span":"full"},{"section":"computers"},{"section":"tokens"},{"section":"knowledge"},{"section":"persona"}]}`
+	if string(got) != want {
+		t.Fatalf("got %s", got)
 	}
 }

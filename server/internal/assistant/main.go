@@ -28,6 +28,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/navprefs/navprefshttp"
+	"github.com/nwverse/persona/server/internal/assistant/navprefs/uiexport"
 	"github.com/nwverse/persona/server/internal/assistant/nodeupdate"
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/owndb"
@@ -501,7 +503,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		Timezone:     svc.userTZ,
 		OnSendFact:   svc.Durable().NotifySentRow,
 		DRQuarantine: bh.drQuarantined,
-		Pages:        pages, LegacyUIPlaces: legacyUIPlacementFeed, OverviewLayout: svc.overviewLayout, PublicURL: func() string { return svc.hello(context.Background()).PublicURL }}, bh, svc)
+		Pages:        pages, ExportUI: uiexport.New(func() navprefshttp.Store { return svc.store() }, &svc.navMu, svc.logf), PublicURL: func() string { return svc.hello(context.Background()).PublicURL }}, bh, svc)
 	svc.backgroundComponents.prepareOutbound = extmgr.OutboundPreparer(ext)
 	bh.opts.Extensions = ext.SocketRelay(extmgr.Options{DialRelay: dialRelay, AssistantSocket: svc.ServeSocket, Logf: logf})
 	if ext != nil {

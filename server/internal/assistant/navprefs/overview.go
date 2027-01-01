@@ -3,34 +3,40 @@ package navprefs
 import (
 	"slices"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // OverviewSections are Overview's own sections every arrangement has, in their default order, as the web names them
 // (SECTIONS in web/src/lib/overview-cards.ts).
 var OverviewSections = []string{"computers", "tokens", "knowledge", "persona"}
 
-// OverviewCard is a card there is now: the extension that draws it and the card's id.
-type OverviewCard struct{ Extension, ID string }
-
-// OverviewLayout is Overview as the user arranged it, resolved against the cards there are now, for a client that draws
-// it as it comes (GET /api/v1/extensions/-/ui?overview=1, docs/protocol/protocol.md "Navigation").
-type OverviewLayout struct {
-	// Phone says the user's phones follow Items (Record.OverviewPhone).
-	Phone bool `json:"phone"`
-	// Items are every card in cards and every section, each once, in order. One a client does not draw is passed over.
-	Items []OverviewPlace `json:"items"`
+// OverviewLayout is r's Overview resolved against cards, as the apps that draw it as it comes get it.
+func (r Record) OverviewLayout(cards []OverviewPlace) extwire.OverviewLayout {
+	var prefs []OverviewPlace
+	if r.Overview != nil {
+		prefs = *r.Overview
+	}
+	resolved := ResolveOverview(cards, prefs)
+	items := make([]extwire.OverviewItem, len(resolved))
+	for i, e := range resolved {
+		items[i] = extwire.OverviewItem{Extension: wireids.ExtensionID(e.Extension), ID: extwire.OverviewCardID(e.ID),
+			Section: e.Section, Hidden: e.Hidden, Span: e.Span}
+	}
+	return extwire.OverviewLayout{Phone: r.OverviewPhone != nil && *r.OverviewPhone, Items: items}
 }
 
-// ResolveOverview is prefs resolved against cards by the rule every client's editor arranges by
+// ResolveOverview is prefs resolved against cards, the ones there are now (Extension and ID), by the rule every client's editor arranges by
 // (spec/fixtures/navigation/overview-arrangement.json holds them to it):
 //   - an entry keeps its place, whether it is hidden and its width; a card not there now is left out;
 //   - a section prefs do not name follows its default predecessor, hidden once prefs place any of OverviewSections;
 //   - a card prefs do not name follows the last card placed (none: the end), hidden once anything is arranged. The
 //     hub's own cards ("-pages") were each added to Overview by the user, so they start shown.
-func ResolveOverview(cards []OverviewCard, prefs []OverviewPlace) []OverviewPlace {
+func ResolveOverview(cards, prefs []OverviewPlace) []OverviewPlace {
 	there := make(map[string]bool, len(cards))
 	for _, c := range cards {
-		there[c.Extension+"/"+c.ID] = true
+		there[c.key()] = true
 	}
 	out := make([]OverviewPlace, 0, len(cards)+len(prefs)+len(OverviewSections))
 	placed := make(map[string]bool, cap(out))
@@ -76,7 +82,7 @@ func ResolveOverview(cards []OverviewCard, prefs []OverviewPlace) []OverviewPlac
 	return out
 }
 
-func validDashboardCard(c OverviewCard) bool {
+func validDashboardCard(c OverviewPlace) bool {
 	return c.Extension == "-pages" && validOverviewCard(c.Extension, c.ID)
 }
 

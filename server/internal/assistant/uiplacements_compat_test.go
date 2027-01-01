@@ -10,13 +10,10 @@ import (
 	"slices"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementshttp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/extmgr"
-	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // navigationHub keeps what the service broadcasts, whole.
@@ -165,63 +162,5 @@ func TestUIPlacementsLegacyNavigationDoesNotChangeTheNewRow(t *testing.T) {
 	}
 	if string(reread.Layout.Revision) != after["revision"] {
 		t.Fatalf("GET reinitialized an accepted row: revision %s", reread.Layout.Revision)
-	}
-}
-
-type legacyPlaceSource struct{ extmgr.Pages }
-
-func (legacyPlaceSource) Places(context.Context, i18n.Lang, string, bool) []extmgr.UIPlace {
-	return []extmgr.UIPlace{
-		{Extension: extmgr.PagesExtension, ID: "existing-card", Placement: "overview_card"},
-		{Extension: extmgr.PagesExtension, ID: "new-card", Placement: "overview_card", DefaultHidden: true},
-		{Extension: extmgr.PagesExtension, ID: "existing-page", Placement: "nav_page"},
-		{Extension: extmgr.PagesExtension, ID: "new-page", Placement: "nav_page", DefaultHidden: true},
-	}
-}
-
-func TestUIPlacementsLegacyFeedsFilterAtExport(t *testing.T) {
-	ext := extmgr.New(extmgr.Options{
-		Dir: t.TempDir(), Pages: legacyPlaceSource{}, LegacyUIPlaces: legacyUIPlacementFeed,
-		Config: &extmgr.Config{}, Logf: testLogf(t),
-	})
-	runCtx, cancel := context.WithCancel(t.Context())
-	stopped := make(chan error, 1)
-	go func() { stopped <- ext.Run(runCtx) }()
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-stopped:
-		case <-time.After(5 * time.Second):
-			t.Error("extensions Manager did not stop")
-		}
-	})
-	ctx, timeout := context.WithTimeout(runCtx, 5*time.Second)
-	defer timeout()
-	for _, path := range []string{"/api/v1/extensions/-/ui", "/api/v1/plugins/-/ui"} {
-		r, w := httptest.NewRequest(http.MethodGet, path+"?pages_overview=1", nil).WithContext(ctx), httptest.NewRecorder()
-		r.Header.Set(assistantwire.RoleHeader, "full") // as the hub relays a full device: no role is no authority (#32077)
-		ext.ServeHTTP(w, r)
-		if w.Code != http.StatusOK {
-			t.Fatalf("legacy feed %s: %d %s", path, w.Code, w.Body)
-		}
-		var feed struct {
-			UI []struct {
-				Extension string `json:"extension"`
-				Plugin    string `json:"plugin"`
-				ID        string `json:"id"`
-			} `json:"ui"`
-		}
-		if err := json.Unmarshal(w.Body.Bytes(), &feed); err != nil {
-			t.Fatal(err)
-		}
-		var ids []string
-		for _, place := range feed.UI {
-			if place.Extension == extmgr.PagesExtension || place.Plugin == extmgr.PagesExtension {
-				ids = append(ids, place.ID)
-			}
-		}
-		if !slices.Equal(ids, []string{"existing-card", "existing-page"}) {
-			t.Fatalf("%s published %v", path, ids)
-		}
 	}
 }
