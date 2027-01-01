@@ -569,6 +569,21 @@ fn differential_against_go_web_and_desktop() {
         output.status
     );
     let reference: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let schemes = reference["schemes"].as_array().unwrap();
+    assert_eq!(schemes.len(), 2);
+    for case in schemes {
+        let expected = &case["result"];
+        assert_eq!(
+            expected,
+            &json!({"page":{"page":"conversation","id":"older"},"route":"/j/older"})
+        );
+        assert_eq!(run(&parse(case["url"].as_str().unwrap())), *expected);
+    }
+    println!(
+        "Web and Desktop app schemes: {}/{} matched",
+        schemes.len(),
+        schemes.len()
+    );
     for (source, inputs) in [("go", &writes), ("web", &reads), ("desktop", &refusals)] {
         let expected = reference[source].as_array().unwrap();
         assert_eq!(inputs.len(), expected.len());

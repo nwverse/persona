@@ -442,8 +442,9 @@ cargo test --locked -p persona-core --test deep_links_projection differential_ag
 
 The runner adds a test with `go test -overlay` to call the existing fixture adapter, `Web` and `App` (600 writes).
 It loads Web's `appPage`, `linkRoute` and `pageOfPath` and Desktop's `parseDeepLink` (948 page and route checks,
-plus 114 Desktop refusals). The JS readers do not classify native rejection reasons. Those and overlapping
-paired hub addresses are checked independently against the native contract.
+plus 114 Desktop refusals). It also checks both app schemes against Web's `APP_SCHEMES` and Desktop.
+The JS readers do not classify native rejection reasons. Those and overlapping paired hub addresses are
+checked independently against the native contract.
 
 ## Android comparisons and HarmonyOS consumers (#52150)
 

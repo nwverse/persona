@@ -60,9 +60,14 @@ try {
     }
     return null;
   }
+  const { APP_SCHEMES } = await server.ssrLoadModule('/src/lib/compatibility.ts');
   const desktop = url => parseDeepLink(url)?.route;
+  const schemes = Array.from(APP_SCHEMES, scheme => {
+    const url = `${scheme.toUpperCase()}://Open/j/older?token=discard`;
+    return { url, result: { page: page({ url, hubs: [] }), route: desktop(url) } };
+  });
   process.stdout.write(JSON.stringify({
-    go, web: reads.map(r => ({ page: page(r), route: desktop(r.url) })),
+    go, schemes, web: reads.map(r => ({ page: page(r), route: desktop(r.url) })),
     desktop: refusals.map(r => desktop(r.url) ?? null),
   }));
 } finally {
