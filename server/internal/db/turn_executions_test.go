@@ -318,6 +318,114 @@ func TestInterruptedTurnsPagesUnfinishedRowsBeforeStart(t *testing.T) {
 	}
 }
 
+// A continuation claimed by the current Hub incarnation must still be observed
+// by the periodic sweep after it is interrupted again. The time fence applies
+// only to unclaimed rows; claim_token identifies the live recovery state.
+func TestInterruptedTurnsIncludesCurrentProcessClaimedResumingRow(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	turn, fence := turnResumeTestRow(t, d, "owner-current-resume")
+	claim, err := d.ClaimTurnResume(ctx, fence, "token-current", time.Minute)
+	if err != nil || claim == nil || claim.Reason != TurnClaimOK {
+		t.Fatalf("claim: %+v err=%v", claim, err)
+	}
+	// The row was created after the manager started: the old created_at < started
+	// fence must exclude it, and only the claimed-resuming OR clause can include it.
+	rows, err := d.InterruptedTurns(ctx, time.Now().Add(-time.Hour), TurnExecution{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if row.ClientMsgID == turn.ClientMsgID {
+			if row.State != TurnResuming || row.ClaimToken != "token-current" {
+				t.Fatalf("row=%+v", row)
+			}
+			return
+		}
+	}
+	t.Fatalf("claimed resuming row missing from current-process sweep: %+v", rows)
+}
+
+// A retryable refusal reopens a current-process row as recoverable without a
+// claim token. The sweep must select exactly that refused state, but not a
+// normal pending/running row created after the manager started.
+func TestInterruptedTurnsIncludesCurrentProcessRefusedRow(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	turn, fence := turnResumeTestRow(t, d, "owner-refused")
+	claim, err := d.ClaimTurnResume(ctx, fence, "token-refused", time.Minute)
+	if err != nil || claim == nil || claim.Reason != TurnClaimOK {
+		t.Fatalf("claim: %+v err=%v", claim, err)
+	}
+	if ok, err := d.ReopenRefusedTurn(ctx, *claim.Turn); err != nil || !ok {
+		t.Fatalf("reopen: ok=%v err=%v", ok, err)
+	}
+
+	if err := d.AdoptConversation(ctx, "m", "chat-pending", "segment-pending", "claude", "source-pending"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RecordOwnerTurnInput(ctx, "m", "chat-pending", "owner-pending", 1, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := d.InterruptedTurns(ctx, time.Now().Add(-time.Hour), TurnExecution{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var refused, pending bool
+	for _, row := range rows {
+		switch row.ClientMsgID {
+		case turn.ClientMsgID:
+			refused = true
+			if row.State != TurnRecoverable || row.Reason != TurnResumeRefused || row.ClaimToken != "" {
+				t.Fatalf("refused row=%+v", row)
+			}
+		case "owner-pending":
+			pending = true
+		}
+	}
+	if !refused || pending {
+		t.Fatalf("refused=%v pending=%v, rows=%+v", refused, pending, rows)
+	}
+}
+
+// MarkTurnCheckpoint can leave a current-process row recoverable with an empty
+// reason after the checkpoint itself succeeds but the immediate claim is
+// deferred. The sweep must select every recoverable row, while ordinary
+// current-process pending/running rows stay excluded.
+func TestInterruptedTurnsIncludesCurrentProcessCheckpointedRecoverableRow(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	turn, _ := turnResumeTestRow(t, d, "owner-checkpointed")
+
+	if err := d.AdoptConversation(ctx, "m", "chat-pending", "segment-pending", "claude", "source-pending"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RecordOwnerTurnInput(ctx, "m", "chat-pending", "owner-pending", 1, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := d.InterruptedTurns(ctx, time.Now().Add(-time.Hour), TurnExecution{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var checkpointed, pending bool
+	for _, row := range rows {
+		switch row.ClientMsgID {
+		case turn.ClientMsgID:
+			checkpointed = true
+			if row.State != TurnRecoverable || row.Reason != "" || row.ClaimToken != "" {
+				t.Fatalf("checkpointed row=%+v", row)
+			}
+		case "owner-pending":
+			pending = true
+		}
+	}
+	if !checkpointed || pending {
+		t.Fatalf("checkpointed=%v pending=%v, rows=%+v", checkpointed, pending, rows)
+	}
+}
+
 // A refusal before delivery allows one further claim; the count and the reason are the row's,
 // so any later manager reads the same budget.
 func TestReopenRefusedTurnAllowsOneMoreClaim(t *testing.T) {

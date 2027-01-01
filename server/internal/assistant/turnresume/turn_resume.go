@@ -15,6 +15,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
@@ -79,6 +81,132 @@ func resumeStallManual(executionState string, sinceUpdate time.Duration) bool {
 		return false
 	}
 	return sinceUpdate > turnResumeStallAfterGone
+}
+
+// sameProcessRestartEvidence proves that a settled end event was caused by a
+// node/runtime restart or worker kill, rather than an ordinary silent system
+// round. A StopCause from the row/end event is authoritative. For external
+// runtimes, a dead execution plus the runtime's server-restart notice is
+// evidence; an agy worker killed by SIGTERM/SIGKILL during a companion upgrade
+// is the direct crash evidence. Unknown or merely idle evidence fails closed.
+func sameProcessRestartEvidence(end *proto.Session, row proto.Session, listed bool, execution proto.AssistantExecution, executionKnown bool, items []proto.Item) bool {
+	// A cached stop cause is not proof while the physical process is live or
+	// the execution state cannot be read. Fail closed before trusting either
+	// the end event or the session row.
+	if !executionKnown || continuationProcessLive(execution.State) {
+		return false
+	}
+	if end != nil && end.Capabilities != nil && end.Capabilities.StopCause == proto.StopRestart {
+		return true
+	}
+	if listed && row.Capabilities != nil && row.Capabilities.StopCause == proto.StopRestart {
+		return true
+	}
+	if executionKnown && execution.StopCause == proto.StopRestart && !continuationProcessLive(execution.State) {
+		return true
+	}
+	if hasTrailingServerRestartNotice(items) {
+		return true
+	}
+	if end != nil && turnrecovery.CleanWorkerProcessExit(*end) {
+		return true
+	}
+	return false
+}
+
+// hasTrailingServerRestartNotice accepts only a restart notice at the end of
+// the current segment. Compaction metadata may follow it; any later turn
+// activity or interruption proves the earlier notice belongs to an older
+// segment and must not justify rewriting a later stop as a restart.
+func hasTrailingServerRestartNotice(items []proto.Item) bool {
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		if meta, _ := transcript.IsCompactionMetaItem(it); meta {
+			continue
+		}
+		return transcript.IsServerRestartNotice(it)
+	}
+	return false
+}
+
+// currentTurnEvidenceItems limits transcript evidence to the turn being settled.
+// The first assessment can stop at an InterruptedNotice before a trailing
+// ServerRestartNotice is seen, while earlier rounds on the same page must not
+// become evidence for the current input.
+func currentTurnEvidenceItems(items []proto.Item, boundary transcript.TurnResumeBoundary, t db.TurnExecution) []proto.Item {
+	if t.State == db.TurnResuming && t.ClaimToken != "" {
+		continuationID := transcript.AutoResumeClientIDPrefix + t.ClaimToken
+		for i, it := range items {
+			if it.Role == "user" && it.ClientMsgID == continuationID {
+				return subsequentTurnSegment(items, i+1, it)
+			}
+		}
+		return nil
+	}
+
+	ownerSeq := boundary.OwnerSeq()
+	if ownerSeq <= 0 {
+		return nil
+	}
+	var start int
+	for i, it := range items {
+		if it.Seq == ownerSeq {
+			start = i + 1
+			break
+		}
+	}
+	if start == 0 {
+		return boundary.OwnerItems(items)
+	}
+	return subsequentTurnSegment(items, start, items[start-1])
+}
+
+func subsequentTurnSegment(items []proto.Item, start int, owner proto.Item) []proto.Item {
+	var out []proto.Item
+	inOwnerOpening := true
+	for _, it := range items[start:] {
+		if it.Role == "user" && it.ToolUseID == "" &&
+			(it.Kind == proto.KindText || it.Kind == proto.KindImage) {
+			if inOwnerOpening && isSameOwnerPromptPart(owner, it) {
+				continue
+			}
+			inOwnerOpening = false
+			break
+		}
+		inOwnerOpening = false
+		out = append(out, it)
+	}
+	return out
+}
+
+// isSameOwnerPromptPart is the local equivalent of transcript's unexported
+// multipart-opening predicate. The transcript package stays frozen; only the
+// narrow delivery/ID/sequence check needed to scope restart evidence lives here.
+func isSameOwnerPromptPart(owner, it proto.Item) bool {
+	if it.Queued != owner.Queued || it.Withdrawn || it.Wake || it.From != "" || it.Injected != nil ||
+		prompts.ItemSource(it) != nil || prompts.ParseInjected(it.Text) != nil {
+		return false
+	}
+	if owner.ClientMsgID != "" && it.ClientMsgID != owner.ClientMsgID &&
+		!(it.Kind == proto.KindImage && it.ClientMsgID == "") {
+		return false
+	}
+	ownerPrefix := settledInputPrefix(owner.ID)
+	itemPrefix := settledInputPrefix(it.ID)
+	if ownerPrefix != "" && itemPrefix != "" && ownerPrefix != itemPrefix {
+		return false
+	}
+	if owner.Seq > 0 || it.Seq > 0 {
+		return it.Seq > 0 && it.Seq == owner.Seq
+	}
+	return ownerPrefix != "" && ownerPrefix == itemPrefix && it.ID != owner.ID
+}
+
+func settledInputPrefix(id string) string {
+	if i := strings.LastIndexByte(id, '#'); i > 0 {
+		return id[:i]
+	}
+	return ""
 }
 
 // turnResumeLoop is active-only and deliberately slow: a live model request is
@@ -297,9 +425,13 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		return
 	}
 	var execution proto.AssistantExecution
+	executionKnown := false
 	if !endEvent {
 		raw, err := c.host.ReadOnlyPhysical(ctx, active.MachineID, "assistant.execution", map[string]any{"session_id": active.SessionID})
-		if err != nil || json.Unmarshal(raw, &execution) != nil || continuationProcessLive(execution.State) {
+		if err == nil && json.Unmarshal(raw, &execution) == nil {
+			executionKnown = true
+		}
+		if err != nil || !executionKnown || continuationProcessLive(execution.State) {
 			return
 		}
 		if execution.State != proto.ExecutionStopped && (execution.State != proto.ExecutionOffline ||
@@ -314,6 +446,19 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		if execution.StopCause != proto.StopUnknown {
 			cause = execution.StopCause
 		}
+	}
+	if endEvent && (transcript.IsSystemTurnID(t.ClientMsgID) || t.State == db.TurnResuming) {
+		raw, err := c.host.ReadOnlyPhysical(ctx, active.MachineID, "assistant.execution", map[string]any{"session_id": active.SessionID})
+		if err == nil && json.Unmarshal(raw, &execution) == nil {
+			executionKnown = true
+		}
+	}
+	restartEvidence := false
+	if endEvent {
+		restartEvidence = sameProcessRestartEvidence(end, row, listed, execution, executionKnown, nil)
+	}
+	if restartEvidence && cause == proto.StopUnknown {
+		cause = proto.StopRestart
 	}
 	if !endEvent && t.State == db.TurnResuming {
 		// A cached stop may refer to the original turn. Native execution reads
@@ -376,8 +521,27 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		// A done or idle row lists no stop cause, so the first list after a restart cannot tell the restart from a
 		// stop. The node's own record can. A restart, or no answer yet, is left to the startup sweep.
 		raw, err := c.host.ReadOnlyPhysical(ctx, active.MachineID, "assistant.execution", map[string]any{"session_id": active.SessionID})
-		if err != nil || json.Unmarshal(raw, &execution) != nil || execution.State == proto.ExecutionUnknown || execution.StopCause == proto.StopRestart {
+		if err == nil && json.Unmarshal(raw, &execution) == nil {
+			executionKnown = true
+		}
+		if err != nil || !executionKnown || execution.State == proto.ExecutionUnknown ||
+			(execution.StopCause == proto.StopRestart &&
+				!transcript.IsSystemTurnID(t.ClientMsgID) && t.State != db.TurnResuming) {
 			return
+		}
+	}
+	// Recompute evidence after fetching the transcript: a trailing runtime
+	// restart notice can sit after the InterruptedNotice that ended the first
+	// assessment. Current-process recoverable rows, including checkpoints whose
+	// claim was deferred, use the same transcript proof.
+	evidenceScope := (endEvent && (transcript.IsSystemTurnID(t.ClientMsgID) || t.State == db.TurnResuming)) ||
+		(!endEvent && t.State == db.TurnRecoverable)
+	if evidenceScope {
+		evidenceItems := currentTurnEvidenceItems(pageItems, boundary, t)
+		restartEvidence = sameProcessRestartEvidence(end, row, listed, execution, executionKnown, evidenceItems)
+		if restartEvidence && cause != proto.StopRestart {
+			cause = proto.StopRestart
+			boundary, reason = assess(pageItems)
 		}
 	}
 	switch reason {
@@ -399,7 +563,7 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 			c.manual(ctx, t, "continuation ended without a final answer", boundary.OwnerItemID())
 			return
 		}
-		if endEvent {
+		if endEvent && !restartEvidence {
 			return
 		}
 		restart := reason == transcript.TurnResumeEligible && boundary.ContinuationInterrupted() && t.ClaimToken != "" && t.UpdatedAt.Before(started) &&
@@ -420,18 +584,34 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 	if endEvent {
 		// A stop during teardown leaves the row for startup, as does a synthetic no-output
 		// or stopped error. Only the startup sweep can dispatch.
-		if reason != transcript.TurnResumeEligible || ctx.Err() != nil || cause == proto.StopRestart {
+		systemSettle := transcript.IsSystemTurnID(t.ClientMsgID) &&
+			reason == transcript.TurnResumeEligible && ctx.Err() == nil &&
+			restartEvidence &&
+			(end.TurnError == "" || turnrecovery.CleanWorkerProcessExit(*end)) &&
+			(end.Status == proto.StatusIdle || end.Status == proto.StatusDone || end.Status == proto.StatusInterrupted) &&
+			!proto.HasQueuedInput(*end) && !todoruntime.BackgroundRunning(*end) &&
+			(c.queuedFor == nil || c.queuedFor(t.Session) == 0)
+		if reason != transcript.TurnResumeEligible || ctx.Err() != nil ||
+			(cause == proto.StopRestart && !systemSettle) {
 			return
 		}
 		switch {
 		case end.TurnError == "" && end.Status != proto.StatusInterrupted && end.Status != proto.StatusOffline &&
 			transcript.TurnReachedUser(boundary.OwnerItems(pageItems)):
 			c.finish(ctx, t, db.TurnDone, "the turn reached the owner")
+			return
 		case restsWithFailure(boundary, end.TurnError, end.TurnErrorKind):
 			// The session's error must belong to this owner turn.
 			c.finish(ctx, t, db.TurnNeedsManual, failedTurn)
+			return
+		case systemSettle:
+			// A manager-initiated relay can be killed by a node/runtime restart while the Hub
+			// itself stays up. Its row was created after this manager's start, so the startup
+			// sweep does not own it; settle it here through the same one-shot fence. A real
+			// error, Stop, queued input or visible handoff has already settled above.
+		default:
+			return
 		}
-		return
 	}
 	if reason == transcript.TurnResumeNoOwner {
 		if execution.State == proto.ExecutionOffline {

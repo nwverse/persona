@@ -518,7 +518,12 @@ func (s *fakeTurnStore) InterruptedTurns(ctx context.Context, started time.Time,
 		return cmp.Or(a.UpdatedAt.Compare(b.UpdatedAt), cmp.Compare(a.ClientMsgID, b.ClientMsgID))
 	}
 	rows = slices.DeleteFunc(rows, func(t db.TurnExecution) bool {
-		return !t.CreatedAt.Before(started) || after.ClientMsgID != "" && key(t, after) <= 0
+		ownedResuming := t.State == db.TurnResuming && t.ClaimToken != ""
+		ownedRecoverable := t.State == db.TurnRecoverable
+		if !t.CreatedAt.Before(started) && !ownedResuming && !ownedRecoverable {
+			return true
+		}
+		return after.ClientMsgID != "" && key(t, after) <= 0
 	})
 	slices.SortFunc(rows, key)
 	return rows[:min(limit, len(rows))], err
@@ -601,20 +606,24 @@ func (s *fakeTurnStore) Setting(_ context.Context, _ string, _ any) (bool, error
 
 type fakeTurnHost struct {
 	platform.Base
-	store          *fakeTurnStore
-	execution      proto.AssistantExecution
-	items          []proto.Item
-	fullItems      map[string]proto.Item
-	historyRow     proto.Session
-	historyOK      bool
-	adopted        bool
-	sentMethods    []string
-	sentParams     []map[string]any
-	sendErr        error
-	appCalls       int
-	appMethods     []string
-	appParams      []map[string]any
-	restartNotices []db.TurnExecution
+	store            *fakeTurnStore
+	execution        proto.AssistantExecution
+	executionErr     error
+	executionErrOnce error
+	executionCalls   int
+	items            []proto.Item
+	fullItems        map[string]proto.Item
+	historyRow       proto.Session
+	historyOK        bool
+	adopted          bool
+	queuedFor        int
+	sentMethods      []string
+	sentParams       []map[string]any
+	sendErr          error
+	appCalls         int
+	appMethods       []string
+	appParams        []map[string]any
+	restartNotices   []db.TurnExecution
 }
 
 func (h *fakeTurnHost) Store() platform.Store               { return h.store }
@@ -648,6 +657,13 @@ func (h *fakeTurnHost) AdoptOrdinary(_ context.Context, machine, id string, row 
 func (h *fakeTurnHost) ReadOnlyPhysical(_ context.Context, _, method string, params any) (json.RawMessage, error) {
 	switch method {
 	case "assistant.execution":
+		h.executionCalls++
+		if h.executionErr != nil {
+			return nil, h.executionErr
+		}
+		if h.executionErrOnce != nil && h.executionCalls == 1 {
+			return nil, h.executionErrOnce
+		}
 		return json.Marshal(h.execution)
 	case assistantwire.DeviceSessionItems:
 		return json.Marshal(turnResumePage{Items: h.items})
