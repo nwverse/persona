@@ -303,8 +303,8 @@ func TestWebAuthnOriginPolicy(t *testing.T) {
 		wantOK bool
 		wantRP string
 	}{
-		{"bare ipv4 http", "10.199.197.229:18660", false, "", false, ""},
-		{"bare ipv4 https", "10.199.197.229:18662", true, "", false, ""},
+		{"bare ipv4 http", "198.51.100.10:18660", false, "", false, ""},
+		{"bare ipv4 https", "198.51.100.10:18662", true, "", false, ""},
 		{"loopback ipv4", "127.0.0.1:18660", false, "", false, ""},
 		{"loopback ipv6", "[::1]:18660", false, "", false, ""},
 		{"http domain rejected", "hub.example.com:18660", false, "", false, ""},
@@ -363,7 +363,7 @@ func TestAdminWebAuthnEndToEnd(t *testing.T) {
 	}
 
 	// 1. Bare IP origin is refused cleanly.
-	rec := doReq(closed, http.MethodPost, "/api/v1/admin/webauthn/register/begin", map[string]any{"name": "YubiKey"}, true, "10.199.197.229:18662")
+	rec := doReq(closed, http.MethodPost, "/api/v1/admin/webauthn/register/begin", map[string]any{"name": "YubiKey"}, true, "198.51.100.10:18662")
 	if rec.Code != http.StatusBadRequest || !bytes.Contains(rec.Body.Bytes(), []byte("webauthn_unsupported_origin")) {
 		t.Fatalf("bare IP register/begin: status=%d body=%s", rec.Code, rec.Body.String())
 	}
