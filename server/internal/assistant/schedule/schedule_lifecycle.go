@@ -94,7 +94,7 @@ func matchesRun(items []proto.Item, r ScheduleRun, key string) bool {
 }
 
 func (c *Component) runSucceeded(ctx context.Context, run ScheduleRun, s proto.Session, key string) ([]proto.Item, bool) {
-	items, ok := c.host.LastTurnItems(ctx, run.MachineID, run.SessionID)
+	items, ok := c.lastTurnItems(ctx, run.MachineID, run.SessionID)
 	reject := func(reason string) ([]proto.Item, bool) {
 		c.host.Logf("scheduled run confirmation rejected run_id=%s session_id=%s reason=%s", run.ID, run.SessionID, reason)
 		return nil, false
@@ -144,7 +144,7 @@ func (c *Component) runSucceeded(ctx context.Context, run ScheduleRun, s proto.S
 }
 
 func (c *Component) markRunWorking(ctx context.Context, run ScheduleRun, key string) bool {
-	items, read := c.host.LastTurnItems(ctx, run.MachineID, run.SessionID)
+	items, read := c.lastTurnItems(ctx, run.MachineID, run.SessionID)
 	if !read || !matchesRun(items, run, key) {
 		return false
 	}
@@ -317,7 +317,7 @@ func (c *Component) ReconcileRun(ctx context.Context, machine, sid string) {
 	if !ok || c.transientRetryPending(ctx, machine, sid, s) {
 		return // the hub is about to go on with the turn that failed: its error is no run's outcome yet
 	}
-	items, read := c.host.LastTurnItems(ctx, machine, sid)
+	items, read := c.lastTurnItems(ctx, machine, sid)
 	if !read || !closedRun(s, items) {
 		return
 	}

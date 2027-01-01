@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -125,7 +126,7 @@ func (n *Node) inKeptTerminal(ctx context.Context, id, cwd string) context.Conte
 	if err != nil || len(names) == 0 || !reclaim.AllShells(names) {
 		return ctx // something else is in front: someone is using it
 	}
-	if cwd != "" && !keptShellIn(launch, paneDir(p), cwd) {
+	if cwd != "" && !keptShellIn(launch, scan.PaneDir(p), cwd) {
 		return ctx
 	}
 	log.Printf("resume %s: in the terminal it left (%s)", id, p.PaneID)

@@ -414,7 +414,7 @@ func TestTaskTurnEndingInAnErrorFailsAndRetriesOnce(t *testing.T) {
 			} else {
 				n.items = []proto.Item{{Role: "assistant", Kind: "text", Text: "API Error: 503 upstream attempt budget is exhausted"}}
 			}
-			h.runRetry = 50 * time.Millisecond
+			h.schedule().SchedState().RunRetry = 50 * time.Millisecond
 			h.schedule().SetTurnPoll(20 * time.Millisecond)
 			setTasks(h, schedule.Task{ID: "p", Title: "值守", Prompt: "go", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
 
@@ -472,7 +472,7 @@ func testTaskSilentTurnFailsAndRetriesOnce(t *testing.T, prompt string, selected
 	t.Helper()
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
-	h.runRetry = 50 * time.Millisecond
+	h.schedule().SchedState().RunRetry = 50 * time.Millisecond
 	h.schedule().SetTurnPoll(20 * time.Millisecond)
 	setTasks(h)
 	requestBody := map[string]any{"title": "早报", "repeat": "interval", "every_minutes": 30, "enabled": true}
@@ -599,7 +599,7 @@ func TestTaskPromptOnlyTurnIsNotJudgedSilent(t *testing.T) {
 	h := newStorelessService(t, n)
 	synctest.Test(t, func(t *testing.T) { // polls and waits in virtual time; Wait runs the poll due with the checks first
 		t.Cleanup(func() { <-time.After(schedule.RunWatchTimeout) }) // its watch, still going, ends in the bubble
-		h.runRetry = 50 * time.Millisecond
+		h.schedule().SchedState().RunRetry = 50 * time.Millisecond
 		h.schedule().SetTurnPoll(time.Second)
 		setTasks(h, schedule.Task{ID: "p", Title: "早报", Prompt: "给我今天的早报", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
 		n.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusIdle, State: proto.StateIdle, Assistant: true,
@@ -637,7 +637,7 @@ func TestTaskFlapMidTurnIsNotJudgedSilent(t *testing.T) {
 	h := newStorelessService(t, n)
 	synctest.Test(t, func(t *testing.T) { // polls and waits in virtual time; Wait runs the poll due with the checks first
 		t.Cleanup(func() { <-time.After(schedule.RunWatchTimeout) }) // its watch, still going, ends in the bubble
-		h.runRetry = 50 * time.Millisecond
+		h.schedule().SchedState().RunRetry = 50 * time.Millisecond
 		h.schedule().SetTurnPoll(time.Second)
 		// No items yet when the run is sent: the watcher's "before" is the empty conversation, so the prompt landing
 		// changes the last item, which is what made the old order end the wait on the first idle poll.
@@ -702,7 +702,7 @@ func TestTaskSwitchedOffOrDeletedAfterFailureIsNotRetried(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			n := newFakeHub().withMachine()
 			h := newStorelessService(t, n)
-			h.runRetry = 50 * time.Millisecond
+			h.schedule().SchedState().RunRetry = 50 * time.Millisecond
 			h.schedule().SetTurnPoll(20 * time.Millisecond)
 			n.items = []proto.Item{{Role: "assistant", Kind: "text", Text: "API Error: 503 upstream attempt budget is exhausted"}}
 			setTasks(h, schedule.Task{ID: "p", Title: "值守", Prompt: "go", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
@@ -753,7 +753,7 @@ func TestTaskSwitchedOffOrDeletedAfterFailureIsNotRetried(t *testing.T) {
 func TestTaskFailingBeforeTheWatcherSeesItWorking(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
-	h.runRetry = time.Hour // the retry: not within this test (nothing here would end its turn; its watcher would poll on)
+	h.schedule().SchedState().RunRetry = time.Hour // the retry: not within this test (nothing here would end its turn; its watcher would poll on)
 	h.schedule().SetTurnPoll(20 * time.Millisecond)
 	setTasks(h, schedule.Task{ID: "p", Title: "值守", Prompt: "go", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})
 	n.items = []proto.Item{{ID: "before", Role: "assistant", Kind: "text", Text: "old"}}

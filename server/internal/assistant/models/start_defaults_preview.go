@@ -62,7 +62,7 @@ func (c *Component) PreviewStartDefaults(ctx context.Context, policy startdefaul
 			preview.Tier = sampled
 		}
 	}
-	_, ok := c.host.MachineByName(ctx, facts.Machine)
+	_, ok := c.machineByName(ctx, facts.Machine)
 	if !ok {
 		return nil, http.StatusNotFound, ErrUnknownMachine
 	}
@@ -86,7 +86,7 @@ func (c *Component) PreviewStartDefaults(ctx context.Context, policy startdefaul
 	// omitted where the real start already knows the launcher cannot accept one; a rule's explicit goal still applies.
 	goal, byDefault := startdefaults.GoalSource(d.Goal, matched, agent, false, facts.DoneWhen)
 	if byDefault {
-		if current, ok := c.host.MachineByName(ctx, facts.Machine); ok && DefaultGoalRefusedOn(current, params, fit) {
+		if current, ok := c.machineByName(ctx, facts.Machine); ok && DefaultGoalRefusedOn(current, params, fit) {
 			goal = false
 		}
 	}

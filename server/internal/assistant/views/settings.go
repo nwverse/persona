@@ -38,3 +38,20 @@ func (s DashboardSettings) Saved() bool { return s.v.Dashboards != nil }
 
 // Image is the saved value as an undo compares it: null tells "never set" from a saved default.
 func (s DashboardSettings) Image() json.RawMessage { return settingshape.Image(s.v.Dashboards) }
+
+// SettingsView is the immutable slice of assistant settings views reads, constructed by the root from its effective /
+// last-good profile snapshot via NewSettingsView. Unexported fields avoid growing app-exported-record.
+type SettingsView struct {
+	dashboards         bool
+	timelineHighlights bool
+	zoneName           string
+}
+
+// NewSettingsView builds a SettingsView from the root's effective/last-good settings snapshot.
+func NewSettingsView(dashboards, timelineHighlights bool, zoneName string) SettingsView {
+	return SettingsView{dashboards: dashboards, timelineHighlights: timelineHighlights, zoneName: zoneName}
+}
+
+func (v SettingsView) dashboardsOn() bool         { return v.dashboards }
+func (v SettingsView) timelineHighlightsOn() bool { return v.timelineHighlights }
+func (v SettingsView) zone() string               { return v.zoneName }

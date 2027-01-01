@@ -78,6 +78,17 @@ var memoryNameRe = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._-]{0,100}\.md$`)
 // ValidName reports whether name is an allowed memory file name.
 func ValidName(name string) bool { return memoryNameRe.MatchString(name) }
 
+// OneMemory reports whether cwd is an assistant's own directory whose memory
+// is shared by every profile, rather than a space's directory.
+func OneMemory(cwd string) bool {
+	cwd = filepath.Clean(cwd)
+	if identity.IsAssistantDir(cwd) {
+		return identity.SpaceOf(cwd) == ""
+	}
+	real, err := filepath.EvalSymlinks(cwd)
+	return err == nil && identity.IsAssistantDir(real) && identity.SpaceOf(real) == ""
+}
+
 // Dir is the memory directory for cwd without merging other profiles' copies. The assistant's own directory has one,
 // whichever Claude profile a conversation runs in: the project's memory in the node's default config directory, a
 // fixed place that does not depend on which directories exist (#9440). Any other directory (the Health space) keeps

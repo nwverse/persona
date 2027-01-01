@@ -125,7 +125,7 @@ func (c *Component) startScheduledConversation(ctx context.Context, task, snapsh
 	startedAt := time.Now()
 	var newID string
 	if clean || briefing {
-		newID = c.host.NewGuestSessionID()
+		newID = newSessionUUID()
 		if clean {
 			c.NoteCleanRound(newID, task.ID)
 		}

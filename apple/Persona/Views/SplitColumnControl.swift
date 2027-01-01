@@ -499,6 +499,7 @@ struct SplitColumnControl: UIViewControllerRepresentable {
         func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
             guard drags, drag == nil, !state.isAnimatingToggle,
                   let split, split.view.window != nil, split.presentedViewController == nil,
+                  !MessageLiftActiveMark.isActive(in: split.view),
                   let pan = recognizer as? UIPanGestureRecognizer else { return false }
             if recognizer === open {
                 // A page that can go back keeps its edge (SwipeBack); the column comes from its button there.
@@ -564,7 +565,7 @@ struct SplitColumnControl: UIViewControllerRepresentable {
             guard let page = split.viewController(for: .secondary) else { return false }
             var queue: [UIViewController] = [page]
             while let next = queue.popLast() {
-                if let nav = next as? UINavigationController, nav.viewControllers.count > 1, nav.view.window != nil { return true }
+                if let nav = next as? UINavigationController, nav.canSwipeBack, nav.view.window != nil { return true }
                 queue.append(contentsOf: next.children)
             }
             return false

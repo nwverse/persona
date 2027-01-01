@@ -4,9 +4,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // workTurnGrace is the tolerance for an agent's report TurnAt versus the session's updated-at timestamp: the two
@@ -50,7 +50,7 @@ func WorkOf(l i18n.Lang, sess proto.Session, reported *proto.WorkState, asking m
 		return &proto.WorkState{Phase: proto.WorkWorking}
 	}
 	ix, asks := asking[sess.SessionID]
-	if asks && ix.ToolName != assistantwire.WorkCardTool { // the agent asks itself: that is what it waits for
+	if asks && !toolcaps.ForQuestion(ix.ToolName).Work() { // the agent asks itself: that is what it waits for
 		return &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, Line: InteractionWorkLine(l, ix)}
 	}
 	if sess.Status == proto.StatusBlocked && !asks {

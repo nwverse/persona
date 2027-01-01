@@ -364,7 +364,7 @@ func (n *Node) commitAssistantTasks(p *nodeassistant.Process, change nodeassista
 		o := ownerOf(p, n)
 		here = o.state.CommitProcessTasks(p.ID(), func(recorded bool) (launch recordwire.AssistantLaunch, tasks []string, save, applied bool) {
 			o.mu.Lock()
-			tasks, save, applied = o.seat().ChangeTasks(p, change, recorded, o.assistantState.recoveryClosed)
+			tasks, save, applied = o.seat().ChangeTasks(p, change, recorded, o.processes.RecoveryClosed())
 			o.mu.Unlock()
 			return nodeassistant.LaunchOf(p, p.ID()), tasks, save, applied
 		})

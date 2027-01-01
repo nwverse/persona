@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/engineport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
@@ -342,7 +343,7 @@ func TestBotmuxOwnerConfigureSyncsHost(t *testing.T) {
 	later := &bmxStubHost{}
 	n.eng.mu.Lock()
 	n.hosts.Set(later)
-	n.syncBotmuxOwner()
+	n.eng.botmux.SyncOwner(n.hosts)
 	n.eng.mu.Unlock()
 	if got := later.ownerValue(); got != bmxOwner {
 		t.Fatalf("a new host got owner %q, want %q", got, bmxOwner)
@@ -413,7 +414,7 @@ func TestHostRemovalDuringAListBuild(t *testing.T) {
 			for range 50 {
 				held = map[string]bool{sidA: true}
 				n.hosts.Set(stub)
-				n.eng.botmux = nil
+				n.eng.botmux = scan.BotmuxChoice{}
 				seedLiveAgents(n, map[string]host.Agent{sidA: bmxAgent(sidA, "claude", proto.StatusIdle)})
 				setAgentsListMarker(n, sidA, true)
 				started, done := make(chan struct{}), make(chan struct{})
@@ -486,25 +487,6 @@ func TestBotmuxDeliveryRefusalSeams(t *testing.T) {
 	swapBotmuxSeams(t, &bmxService{daemonDown: func(error) (string, string, bool) { return "cli_test_app", "daemon offline", true }}, true)
 	if r := termflow.Botmux(botmuxRejection).Refusal(base); r == nil {
 		t.Fatal("daemon-down error must become a refusal")
-	}
-}
-
-// decorateBotmuxTurns is the node bridge to the shared transcript decorator; the wiring keeps its output.
-func TestBotmuxBridgeDecorateAndChanged(t *testing.T) {
-	items := []proto.Item{{Seq: 1, Kind: proto.KindText, Botmux: &proto.Botmux{Text: "old"}}}
-	turns := []transcript.BotmuxTurn{{Seq: 1, Replies: []transcript.BotmuxTurnReply{{Text: "new"}}}}
-	out := decorateBotmuxTurns(items, turns, "tid")
-	if len(out) != 1 {
-		t.Fatalf("decorate returned %d items", len(out))
-	}
-
-	before := []proto.Item{{Seq: 1, Botmux: &proto.Botmux{Text: "a"}}}
-	after := []proto.Item{{Seq: 1, Botmux: &proto.Botmux{Text: "b"}}}
-	if changed := botmuxChangedItems(before, after); len(changed) != 1 {
-		t.Fatalf("changed = %d, want 1", len(changed))
-	}
-	if changed := botmuxChangedItems(before, before); changed != nil {
-		t.Fatalf("unchanged must be nil, got %v", changed)
 	}
 }
 

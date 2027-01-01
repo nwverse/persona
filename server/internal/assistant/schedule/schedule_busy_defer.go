@@ -293,13 +293,13 @@ func (c *Component) deferBusyScheduledDispatchWithSettleToken(ctx context.Contex
 	busySince := cmp.Or(d.BusySince, now)
 	attempts := d.BusyAttempts + 1
 	retryLater := func(nextSettleToken string) {
-		if !c.host.IsStopping() && c.host.RunCtx().Err() == nil {
+		if !c.isStopping() && c.host.RunCtx().Err() == nil {
 			retryWait := w
 			retryDispatch := *d
 			retryDispatch.BusySince = busySince
 			retryWait.Dispatch = &retryDispatch
 			time.AfterFunc(c.RecoveryDelay(), func() {
-				if c.host.IsStopping() || c.host.RunCtx().Err() != nil {
+				if c.isStopping() || c.host.RunCtx().Err() != nil {
 					return
 				}
 				c.sched.startInflight()

@@ -356,6 +356,30 @@ var movedClusters = []struct {
 	{"assistant", "assistant/archiverecovery", []string{"kb_archive_recovery"}, nil},
 	{"assistant", "assistant/kbsent", []string{"kb_sent"}, nil}, // into the knowledge-ui module, now knowledge-history (#14407), back to the core as its own package (#16266)
 	{"db", "assistant/repositorystore", []string{"todo_repositories", "workspace_naming", "task_workspaces"}, nil},
+	// Supervised background jobs persistence (#34788, #52567): the first bounded-context store extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d), removing internal/bgjobwire from internal/db.
+	{"db", "assistant/bgjob/jobstore", []string{"supervised_jobs"}, []string{
+		"ErrJobChanged", "jobColumns", "managementMode",
+		"SupervisedJobsByProbe", "SupervisorJobs", "SupervisedJob", "SupervisedJobByDedupKey",
+		"DueSupervisedJobs", "SupervisedJobsWritable", "SaveSupervisedJob", "WakeSupervisedJobs",
+	}},
+	// Quick-capture persistence (#34788, #52623): extracted out of internal/db onto db.Executor / db.NewExecutor(d)
+	// directly implementing captureswire.Store, removing internal/captureswire and db.CapturesWireStore from internal/db.
+	{"db", "assistant/captures/capturestore", []string{"captures.go", "captures_wire.go"}, []string{
+		"Capture", "CaptureFilter", "CapturesWireStore", "NewCapturesWireStore",
+		"captureColumns", "scanCapture", "nullJSON",
+		"toWireCapture", "fromWireCapture", "toDBCaptureFilter", "toWireCaptureFilter",
+		"toDBStatuses", "toWireStatuses",
+		"InsertCapture", "Captures", "CapturesToSort", "SetCaptureResult",
+	}},
+	// Workspace board, activity journal, and machine snapshot persistence (#34788, #52638): extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d), removing internal/workspaceboard from internal/db.
+	{"db", "workspaceboard/boardstore", []string{"workspace_board"}, []string{
+		"ErrWorkspaceBoardConflict", "seedWorkspaceBoard", "readWorkspaceBoard", "decodeWorkspaceBoard",
+		"WorkspaceBoard", "WorkspaceBoardInUse", "SaveWorkspaceBoard",
+		"WorkspaceBoardActivity", "WorkspaceBoardActivityDetail",
+		"ListWorkspaceSnapshots", "SaveWorkspaceSnapshot",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

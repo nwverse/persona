@@ -7,14 +7,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
-	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
-	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,50 +21,35 @@ import (
 type ViewsPorts = viewsPorts
 
 type viewsPorts struct {
-	AgentCallerSpace                     func(ctx context.Context, machine string, self string) string
-	AssistantID                          func() string
-	BroadcastFeedItem                    func(ctx context.Context, conversation string, item assistantwire.FeedItem)
-	CanonicalMachine                     func(machine string) string
-	ConfirmOutboundOrErr                 func(ctx context.Context, machine string, self string, targetMachine string, targetSession string, tool string, text string, summary string, args json.RawMessage, nothing string) error
-	ConversationAvailable                func(ctx context.Context, machine string, id string) error
-	ConversationEvent                    func(ctx context.Context, conversation string, ev any)
-	ConversationSpace                    func(ctx context.Context, id string) (string, bool)
-	DashboardsSetting                    func(ctx context.Context) bool
-	DenyMainRead                         func(ctx context.Context, space string) bool
-	DetachPendingApprovalsOnOwnerMessage func(machine string, session string)
-	ExitRedacts                          func(ctx context.Context, text string, sid string, space string) bool
-	GuestOf                              func(ctx context.Context, machine string, session string) ([]string, bool, error)
-	HealthCardAction                     func(w http.ResponseWriter, r *http.Request, st views.ViewActionStore, conversation string, key string, in wire.ViewActionInput)
-	IsBackground                         func(ctx context.Context, id string) bool
-	LastTurnAPIError                     func(ctx context.Context, machine string, sid string) string
-	TimelineHistory                      func(ctx context.Context) views.TimelineHistoryStore
-	MainChat                             func(ctx context.Context) (string, string)
-	OpenTaskPlansForSession              func(ctx context.Context, session string) []time.Time
-	OutwardReader                        func(ctx context.Context, machine string, session string) bool
-	OwnerInterjects                      func(id string, params map[string]any)
-	OwnerWordsProgress                   func() modapi.OwnerWordsProgressPort
-	PageRoutines                         func() views.PageRoutines
-	PendingInteractionsForSession        func(machine string, session string) []proto.Interaction
-	PushPageAlert                        func(ctx context.Context, n assistantwire.Notification)
-	LogicalTimelinePage                  func(ctx context.Context, conversation *db.LogicalConversation, before *int, limit int) (items []proto.Item, hasMore bool, err error)
-	RedactedNotice                       func(ctx context.Context, l i18n.Lang, space string) (string, string)
-	RunTaskNow                           func(ctx context.Context, id string, now time.Time) (proto.Session, error)
-	SameMachine                          func(a string, b string) bool
-	SendModel                            func(ctx context.Context, machine string, sid string, p map[string]any, lang i18n.Lang) error
-	SendOnce                             func(ctx context.Context, machine string, params map[string]any) error
-	ShowInSidebar                        func(ctx context.Context, keys []string) error
-	StartingPageScope                    func(ctx context.Context, machine, session string) (outward, routine, starting bool)
-	SupervisionHoldKey                   func(ctx context.Context, self string) string
-	TimelineHighlightsEnabled            func(ctx context.Context) bool
-	PurposeModelFingerprint              func(ctx context.Context, purpose string) (string, error)
-	TimelineImportancePurposeModel       func() *ai.Client
-	UserSpoke                            func(ctx context.Context, r assistantwire.SessionRef)
-	ViewActionRetryable                  func(l i18n.Lang, err error) (bool, string)
-	WaitTurnEndTracked                   func(ctx context.Context, machine string, sid string, onReady func(), rebuilt bool, baselines ...scheduledrun.Baseline) (bool, bool)
-	ZoneName                             func(ctx context.Context) string
-
-	InfoTagFailure func(err error) string
-	ModelPaused    func(err error) (paused, quota bool)
+	AgentCallerSpace              func(ctx context.Context, machine string, self string) string
+	AssistantID                   func() string
+	BroadcastFeedItem             func(ctx context.Context, conversation string, item assistantwire.FeedItem)
+	CanonicalMachine              func(machine string) string
+	ConfirmOutboundOrErr          func(ctx context.Context, machine string, self string, targetMachine string, targetSession string, tool string, text string, summary string, args json.RawMessage, nothing string) error
+	ConversationAvailable         func(ctx context.Context, machine string, id string) error
+	ConversationEvent             func(ctx context.Context, conversation string, ev any)
+	ConversationSpace             func(ctx context.Context, id string) (string, bool)
+	DenyMainRead                  func(ctx context.Context, space string) bool
+	ExitRedacts                   func(ctx context.Context, text string, sid string, space string) bool
+	GuestOf                       func(ctx context.Context, machine string, session string) ([]string, bool, error)
+	HandleModuleCardAction        func(w http.ResponseWriter, r *http.Request, st views.ViewActionStore, conversation string, key string, in wire.ViewActionInput) bool
+	IsBackgroundSupervisor        func(ctx context.Context, session string) bool
+	TimelineHistory               func(ctx context.Context) views.TimelineHistoryStore
+	MainChat                      func(ctx context.Context) (string, string)
+	OpenTaskPlansForSession       func(ctx context.Context, session string) []time.Time
+	OutwardReader                 func(ctx context.Context, machine string, session string) bool
+	PrepareOwnerSend              func(ctx context.Context, machine string, conversation string, params map[string]any, lang i18n.Lang, preempt bool) error
+	PageRoutines                  func() views.PageRoutines
+	PendingInteractionsForSession func(machine string, session string) []proto.Interaction
+	LogicalTimelinePage           func(ctx context.Context, conversation *db.LogicalConversation, before *int, limit int) (items []proto.Item, hasMore bool, err error)
+	RedactedNotice                func(ctx context.Context, l i18n.Lang, space string) (string, string)
+	SameMachine                   func(a string, b string) bool
+	Schedule                      func() views.ScheduleRefresh
+	SendOnce                      func(ctx context.Context, machine string, params map[string]any) error
+	ShowInSidebar                 func(ctx context.Context, keys []string) error
+	StartingPageScope             func(ctx context.Context, machine, session string) (outward, routine, starting bool)
+	TimelineModels                func() views.TimelineModels
+	ViewSettings                  func(ctx context.Context) views.SettingsView
 }
 
 // NewViews constructs the views component on the root's narrow ports. Required collaborator and authorization ports
@@ -126,16 +108,8 @@ func (h viewsHost) ConversationSpace(ctx context.Context, id string) (string, bo
 	return h.viewsPorts.ConversationSpace(ctx, id)
 }
 
-func (h viewsHost) DashboardsSetting(ctx context.Context) bool {
-	return h.viewsPorts.DashboardsSetting(ctx)
-}
-
 func (h viewsHost) DenyMainRead(ctx context.Context, space string) bool {
 	return h.viewsPorts.DenyMainRead(ctx, space)
-}
-
-func (h viewsHost) DetachPendingApprovalsOnOwnerMessage(machine string, session string) {
-	h.viewsPorts.DetachPendingApprovalsOnOwnerMessage(machine, session)
 }
 
 func (h viewsHost) ExitRedacts(ctx context.Context, text string, sid string, space string) bool {
@@ -146,18 +120,12 @@ func (h viewsHost) GuestOf(ctx context.Context, machine string, session string) 
 	return h.viewsPorts.GuestOf(ctx, machine, session)
 }
 
-func (h viewsHost) HealthCardAction(w http.ResponseWriter, r *http.Request, st views.ViewActionStore, conversation string, key string, in wire.ViewActionInput) {
-	h.viewsPorts.HealthCardAction(w, r, st, conversation, key, in)
+func (h viewsHost) HandleModuleCardAction(w http.ResponseWriter, r *http.Request, st views.ViewActionStore, conversation string, key string, in wire.ViewActionInput) bool {
+	return h.viewsPorts.HandleModuleCardAction(w, r, st, conversation, key, in)
 }
 
-func (h viewsHost) InfoTagFailure(err error) string { return h.viewsPorts.InfoTagFailure(err) }
-
-func (h viewsHost) IsBackground(ctx context.Context, id string) bool {
-	return h.viewsPorts.IsBackground(ctx, id)
-}
-
-func (h viewsHost) LastTurnAPIError(ctx context.Context, machine string, sid string) string {
-	return h.viewsPorts.LastTurnAPIError(ctx, machine, sid)
+func (h viewsHost) IsBackgroundSupervisor(ctx context.Context, session string) bool {
+	return h.viewsPorts.IsBackgroundSupervisor(ctx, session)
 }
 
 func (h viewsHost) TimelineHistory(ctx context.Context) views.TimelineHistoryStore {
@@ -165,10 +133,6 @@ func (h viewsHost) TimelineHistory(ctx context.Context) views.TimelineHistorySto
 }
 
 func (h viewsHost) MainChat(ctx context.Context) (string, string) { return h.viewsPorts.MainChat(ctx) }
-
-func (h viewsHost) ModelPaused(err error) (paused, quota bool) {
-	return h.viewsPorts.ModelPaused(err)
-}
 
 func (h viewsHost) OpenTaskPlansForSession(ctx context.Context, session string) []time.Time {
 	return h.viewsPorts.OpenTaskPlansForSession(ctx, session)
@@ -178,12 +142,8 @@ func (h viewsHost) OutwardReader(ctx context.Context, machine string, session st
 	return h.viewsPorts.OutwardReader(ctx, machine, session)
 }
 
-func (h viewsHost) OwnerInterjects(id string, params map[string]any) {
-	h.viewsPorts.OwnerInterjects(id, params)
-}
-
-func (h viewsHost) OwnerWordsProgress() modapi.OwnerWordsProgressPort {
-	return h.viewsPorts.OwnerWordsProgress()
+func (h viewsHost) PrepareOwnerSend(ctx context.Context, machine string, conversation string, params map[string]any, lang i18n.Lang, preempt bool) error {
+	return h.viewsPorts.PrepareOwnerSend(ctx, machine, conversation, params, lang, preempt)
 }
 
 func (h viewsHost) PageRoutines() views.PageRoutines {
@@ -198,10 +158,6 @@ func (h viewsHost) PendingInteractionsForSession(machine string, session string)
 	return h.viewsPorts.PendingInteractionsForSession(machine, session)
 }
 
-func (h viewsHost) PushPageAlert(ctx context.Context, n assistantwire.Notification) {
-	h.viewsPorts.PushPageAlert(ctx, n)
-}
-
 func (h viewsHost) LogicalTimelinePage(ctx context.Context, conversation *db.LogicalConversation, before *int, limit int) ([]proto.Item, bool, error) {
 	return h.viewsPorts.LogicalTimelinePage(ctx, conversation, before, limit)
 }
@@ -210,15 +166,9 @@ func (h viewsHost) RedactedNotice(ctx context.Context, l i18n.Lang, space string
 	return h.viewsPorts.RedactedNotice(ctx, l, space)
 }
 
-func (h viewsHost) RunTaskNow(ctx context.Context, id string, now time.Time) (proto.Session, error) {
-	return h.viewsPorts.RunTaskNow(ctx, id, now)
-}
-
 func (h viewsHost) SameMachine(a string, b string) bool { return h.viewsPorts.SameMachine(a, b) }
 
-func (h viewsHost) SendModel(ctx context.Context, machine string, sid string, p map[string]any, lang i18n.Lang) error {
-	return h.viewsPorts.SendModel(ctx, machine, sid, p, lang)
-}
+func (h viewsHost) Schedule() views.ScheduleRefresh { return h.viewsPorts.Schedule() }
 
 func (h viewsHost) SendOnce(ctx context.Context, machine string, params map[string]any) error {
 	return h.viewsPorts.SendOnce(ctx, machine, params)
@@ -232,32 +182,8 @@ func (h viewsHost) StartingPageScope(ctx context.Context, machine, session strin
 	return h.viewsPorts.StartingPageScope(ctx, machine, session)
 }
 
-func (h viewsHost) SupervisionHoldKey(ctx context.Context, self string) string {
-	return h.viewsPorts.SupervisionHoldKey(ctx, self)
-}
+func (h viewsHost) TimelineModels() views.TimelineModels { return h.viewsPorts.TimelineModels() }
 
-func (h viewsHost) TimelineHighlightsEnabled(ctx context.Context) bool {
-	return h.viewsPorts.TimelineHighlightsEnabled(ctx)
+func (h viewsHost) ViewSettings(ctx context.Context) views.SettingsView {
+	return h.viewsPorts.ViewSettings(ctx)
 }
-
-func (h viewsHost) PurposeModelFingerprint(ctx context.Context, purpose string) (string, error) {
-	return h.viewsPorts.PurposeModelFingerprint(ctx, purpose)
-}
-
-func (h viewsHost) TimelineImportancePurposeModel() *ai.Client {
-	return h.viewsPorts.TimelineImportancePurposeModel()
-}
-
-func (h viewsHost) UserSpoke(ctx context.Context, r assistantwire.SessionRef) {
-	h.viewsPorts.UserSpoke(ctx, r)
-}
-
-func (h viewsHost) ViewActionRetryable(l i18n.Lang, err error) (bool, string) {
-	return h.viewsPorts.ViewActionRetryable(l, err)
-}
-
-func (h viewsHost) WaitTurnEndTracked(ctx context.Context, machine string, sid string, onReady func(), rebuilt bool, baselines ...scheduledrun.Baseline) (bool, bool) {
-	return h.viewsPorts.WaitTurnEndTracked(ctx, machine, sid, onReady, rebuilt, baselines...)
-}
-
-func (h viewsHost) ZoneName(ctx context.Context) string { return h.viewsPorts.ZoneName(ctx) }

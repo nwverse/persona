@@ -1142,8 +1142,9 @@ func (r *pageRequest) pageRefresh(ctx context.Context, p *db.AssistantPageRow) (
 // or the run fails.
 func (s *Component) runPageRefresh(watchCtx context.Context, pageID, routineID string, runID int64, tapAt time.Time) {
 	defer s.retireUnfinishedRefresh(pageID, runID)
+	sched := s.host.Schedule()
 	runCtx, cancelRun := context.WithTimeout(watchCtx, 2*time.Minute)
-	sess, err := s.host.RunTaskNow(runCtx, routineID, time.Now())
+	sess, err := sched.RunTaskNow(runCtx, routineID, time.Now())
 	cancelRun()
 	startAt := time.Now()
 	if err != nil {
@@ -1159,7 +1160,7 @@ func (s *Component) runPageRefresh(watchCtx context.Context, pageID, routineID s
 		return
 	}
 	s.notePageRefreshStarted(pageID, runID, startAt)
-	ended, _ := s.host.WaitTurnEndTracked(watchCtx, sess.MachineID, sess.SessionID, func() {
+	ended, _ := sched.WaitTurnEndTracked(watchCtx, sess.MachineID, sess.SessionID, func() {
 		s.notePageRefreshWatching(pageID, runID)
 	}, false)
 	if watchCtx.Err() != nil {
@@ -1168,7 +1169,7 @@ func (s *Component) runPageRefresh(watchCtx context.Context, pageID, routineID s
 	failed := !ended
 	if !failed {
 		checkCtx, cancelCheck := context.WithTimeout(context.Background(), 10*time.Second)
-		if s.host.LastTurnAPIError(checkCtx, sess.MachineID, sess.SessionID) != "" {
+		if sched.LastTurnAPIError(checkCtx, sess.MachineID, sess.SessionID) != "" {
 			failed = true
 		} else if c, ok := s.host.Session(checkCtx, sess.MachineID, sess.SessionID); ok && c.TurnError != "" {
 			failed = true

@@ -56,6 +56,13 @@ func WatchInput(in assistantwire.ExternalWatchInput) (assistantwire.ExternalWatc
 	if err != nil {
 		return zero, err
 	}
+	debounce, err := watchDebounce(in.DebounceSeconds)
+	if err != nil {
+		return zero, err
+	}
+	if delay > 0 && debounce > 0 {
+		return zero, errors.New("debounce_seconds cannot be combined with delay_seconds")
+	}
 	cooldown, err := watchCooldown(in.CooldownSeconds)
 	if err != nil {
 		return zero, err
@@ -99,6 +106,7 @@ func WatchInput(in assistantwire.ExternalWatchInput) (assistantwire.ExternalWatc
 		AckText:         ackText,
 		RunIf:           runIf,
 		DelaySeconds:    delay,
+		DebounceSeconds: debounce,
 		CooldownSeconds: cooldown,
 	}, nil
 }
@@ -146,6 +154,14 @@ func watchDelay(seconds int) (int, error) {
 		return 0, errors.New("delay_seconds must be between 0 and 3600")
 	}
 	return delay.Wire(), nil
+}
+
+func watchDebounce(seconds int) (int, error) {
+	debounce, invalid := outcome.Unpack(externalbinding.ParseWatchDebounce(seconds))
+	if invalid != nil {
+		return 0, errors.New("debounce_seconds must be between 0 and 3600")
+	}
+	return debounce.Wire(), nil
 }
 
 func watchCooldown(seconds int) (int, error) {

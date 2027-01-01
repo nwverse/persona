@@ -147,9 +147,9 @@ func (f *hubST) appCall(_ context.Context, app, method string, _ any) (any, erro
 }
 
 // hostST is the schedule's Host as the root's Service answered it on hub f for these tests: hostL4 with the
-// route-only answers (tagsTestHost) and the owner's requests (briefingOwnerHost), and the settings the test saved.
+// route-only answers (tagsTestHost) and the settings the test saved.
 type hostST struct {
-	*briefingOwnerHost
+	*tagsTestHost
 	f        *hubST
 	settings settingsST
 }
@@ -166,7 +166,7 @@ func newServiceOnST(t testing.TB, f *hubST, st platform.Store) *Component {
 	l4.models = models.New(mh)
 	// As the root's withSettings (fake_test.go): the fake hub's launchers are each taken as opted in.
 	l4.models.AllowAllDiscovered(true)
-	c.host = &hostST{briefingOwnerHost: &briefingOwnerHost{&tagsTestHost{l4}}, f: f}
+	c.host = &hostST{tagsTestHost: &tagsTestHost{l4}, f: f}
 	c.ScheduleRoutes()
 	return c
 }

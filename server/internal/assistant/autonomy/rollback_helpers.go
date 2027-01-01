@@ -33,6 +33,7 @@ func DigestWatch(watch w.ExternalWatch) (string, error) {
 		Status          w.ExternalWatchStatus `json:"status"`
 		NewConversation bool                  `json:"new_conversation"`
 		Space           string                `json:"space"`
+		DebounceSeconds int                   `json:"debounce_seconds,omitempty"`
 	}{
 		ID:              watch.ID,
 		Title:           watch.Title,
@@ -44,6 +45,7 @@ func DigestWatch(watch w.ExternalWatch) (string, error) {
 		Status:          watch.Status,
 		NewConversation: watch.NewConversation,
 		Space:           watch.Space,
+		DebounceSeconds: watch.DebounceSeconds,
 	})
 	if err != nil {
 		return "", err
