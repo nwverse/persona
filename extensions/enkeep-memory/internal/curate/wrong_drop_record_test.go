@@ -23,12 +23,12 @@ func wrongDropFixture(t *testing.T) (*Curator, *entry.Entry, entry.Evidence, ent
 		return time.Date(2027, 1, 3, 4, 0, 0, 0, time.UTC)
 	}}
 	owner := entry.Evidence{
-		Source: entry.SrcAgent, Ref: "agents/synthetic/direct", Day: "2027-01-01", N: 7,
+		Source: entry.SrcChat, Ref: "chats/synthetic-direct", Day: "2027-01-01", N: 7,
 		Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfStatement,
 		SessionClass: entry.SessionDirectHuman, Quote: "synthetic direct statement",
 	}
 	unverified := owner
-	unverified.Ref = "agents/synthetic/unverified"
+	unverified.Ref = "chats/synthetic-unverified"
 	unverified.N = 8
 	unverified.Who = ""
 	unverified.Authority = ""
@@ -61,8 +61,8 @@ func TestWrongLineageBlockRecordsEachEvidenceOnce(t *testing.T) {
 		if r.BlockedBy != "lr-synthetic" || r.MarkedAt != "2027-01-02" || r.Day != "2027-01-03" {
 			t.Fatalf("missing drop/tombstone metadata: %+v", r)
 		}
-		if !strings.Contains(r.Source, "i-wrong|agents/synthetic/") {
-			t.Fatalf("source lacks entry and evidence coordinates: %q", r.Source)
+		if r.Source != "chats/synthetic-direct" && r.Source != "chats/synthetic-unverified" {
+			t.Fatalf("source must contain only the evidence ref: %q", r.Source)
 		}
 		if r.Owner {
 			owners++
@@ -100,6 +100,18 @@ func TestFastPendingTombstoneRecordsSameDrop(t *testing.T) {
 	}
 }
 
+func TestFastForgottenEvidenceNotRecordedWithTombstone(t *testing.T) {
+	c, e, _, _ := wrongDropFixture(t)
+	c.St.S.ForgottenSources = map[string]uint64{"synthetic": 1}
+	ts := c.St.S.WrongLineages[0]
+	if c.applyLiveDeltaFastObserveLocked(store.LiveDeltaEvent{Entry: e}, []entry.LineageTombstone{ts}) {
+		t.Fatal("forgotten observation was applied")
+	}
+	if len(c.St.S.Rejections) != 0 {
+		t.Fatalf("forgotten source was recorded again: %+v", c.St.S.Rejections)
+	}
+}
+
 func TestObserveWrongLineageDropRecordsAtEntryGate(t *testing.T) {
 	c, _, owner, _ := wrongDropFixture(t)
 	e := &entry.Entry{ID: "i-wrong", Facet: entry.World, Grain: entry.Action, Text: "synthetic blocked claim", Evidence: []entry.Evidence{owner}}
@@ -132,14 +144,71 @@ func TestWrongLineageDropRecordsLazyEvidenceCoordinates(t *testing.T) {
 	if len(rows) != 2 {
 		t.Fatalf("rejections=%d, want both externalized evidence rows", len(rows))
 	}
-	for _, n := range []string{"#7#0", "#8#0"} {
+	for _, want := range []string{"chats/synthetic-direct", "chats/synthetic-unverified"} {
 		found := false
 		for _, r := range rows {
-			found = found || strings.Contains(r.Source, n)
+			found = found || r.Source == want
 		}
 		if !found {
-			t.Fatalf("missing evidence coordinate %s in %+v", n, rows)
+			t.Fatalf("missing externalized evidence source %s in %+v", want, rows)
 		}
+	}
+}
+
+func TestColdWrongLineageTargetRecordsIncomingEvidence(t *testing.T) {
+	_, _, owner, _ := wrongDropFixture(t)
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := "synthetic cold lineage claim"
+	id := EntryID(entry.World, entry.Action, text, "")
+	old := &entry.Entry{
+		ID: id, Facet: entry.World, Grain: entry.Action, Text: text, Status: entry.Dormant,
+		Origin: entry.Behavior, First: "2026-09-01", Last: "2026-09-01", Count: 1,
+		Updated: "2026-09-01T00:00:00Z", LedgerRef: "lr-cold-only", Evidence: []entry.Evidence{owner},
+	}
+	st.Lock()
+	st.S.Entries[id] = old
+	if err := st.RetierStreaming("2027-01-03"); err != nil {
+		st.Unlock()
+		t.Fatal(err)
+	}
+	st.Unlock()
+	reopened, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.S.Entries[id] != nil || !reopened.HasColdTier() || reopened.ColdLoaded() {
+		t.Fatal("fixture did not produce an unloaded cold target")
+	}
+	c := &Curator{St: reopened, Cfg: Defaults(), Loc: time.UTC, Now: func() time.Time {
+		return time.Date(2027, 1, 3, 4, 0, 0, 0, time.UTC)
+	}}
+	c.St.S.WrongLineages = []entry.LineageTombstone{{LedgerRef: "lr-cold-only", MarkedAt: "2027-01-02"}}
+	incoming := &entry.Entry{Facet: entry.World, Grain: entry.Action, Text: text, Evidence: []entry.Evidence{owner}}
+	c.St.Lock()
+	got := c.Observe(incoming, "cold-test")
+	c.St.Unlock()
+	if got != "" || len(c.St.S.Rejections) != 1 || c.St.S.Rejections[0].Source != owner.Ref {
+		t.Fatalf("cold target drop not recorded: id=%q rows=%+v", got, c.St.S.Rejections)
+	}
+}
+
+func TestNearWrongLineageDropRecordsAtEntryGate(t *testing.T) {
+	c, e, _, _ := wrongDropFixture(t)
+	e.Text = "archive potting soil receipts in the garden binder carefully"
+	ts := entry.LineageTombstone{
+		TextFingerprint: "archive potting soil receipts in the garden binder careful",
+		NearScope:       store.EntryObjectScope(e), MarkedAt: "2027-01-02",
+	}
+	c.St.S.WrongLineages = []entry.LineageTombstone{ts}
+	if !c.wrongLineageBlocks(e, e.ID, true, e) {
+		t.Fatal("near tombstone did not block the candidate")
+	}
+	if len(c.St.S.Rejections) != 2 || !strings.HasPrefix(c.St.S.Rejections[0].BlockedBy, "fp-") {
+		t.Fatalf("near match was not attributed to its text fingerprint: %+v", c.St.S.Rejections)
 	}
 }
 

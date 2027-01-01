@@ -169,6 +169,12 @@ type Rule struct {
 
 const RejectionWrongLineageBlock = "WRONG_LINEAGE_BLOCK"
 
+// RejectionExpired reports whether a rejection belongs in monthly cold archives.
+// Wrong-lineage drop rows stay hot so their stable keys still deduplicate rereads.
+func RejectionExpired(r Rejection, cut string) bool {
+	return r.Day != "" && r.Day < cut && r.Code != RejectionWrongLineageBlock
+}
+
 // Rejection is an answer item the checks threw away, kept with the reason so a rule change can be judged.
 // Wrong-lineage drop rows leave Claim empty and use the optional metadata below.
 type Rejection struct {
