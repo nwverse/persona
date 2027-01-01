@@ -159,6 +159,12 @@ PersonaCoreBytes persona_core_project_input_clip(const uint8_t *input, size_t le
 // rewind point or read-only branch projection. Never executes a rewind. No Android Release export.
 PersonaCoreBytes persona_core_project_rewind_edit(const uint8_t *input, size_t length);
 // Off-thread host/debug replays, all excluded from Android Release.
+// {nodes, edges?, folded?, layout?, direction?, options?} -> {at, size, edges, order, depth, folds, frames} in slots.
+PersonaCoreBytes persona_core_project_graph_layout(const uint8_t *input, size_t length);
+// {hub} -> published progress, or {transcription?, minutes_state?, has_minutes} -> line and optional minute counts.
+PersonaCoreBytes persona_core_project_minutes_wait(const uint8_t *input, size_t length);
+// {prompt_cache, now, price?} -> {expired, extra_usd}. Missing prices yield JSON null for the amount, not failure.
+PersonaCoreBytes persona_core_project_prompt_cache(const uint8_t *input, size_t length);
 // One {rows, projects?, reader?} or {managers: [{manager, rows, projects?, reader?}, ...]} -> TodoPlaces.
 // The default hub reader rolls up immediate step alerts. apple_fallback uses only the carrier's own alert.
 PersonaCoreBytes persona_core_project_todo_counts(const uint8_t *input, size_t length);

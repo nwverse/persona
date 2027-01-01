@@ -89,7 +89,7 @@ func inboxGroupStateTestItem(h *inboxHub, id string, withConversation bool) *rec
 	}
 	if withConversation {
 		it.Agent = &record.InboxAgent{State: record.AgentRunning, MachineID: "server", SessionID: "session-1", Of: inboxGroupStateLast}
-		it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingDone,
+		it.Handling = &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingDone,
 			MachineID: "server", SessionID: "session-1", Since: &now}
 	}
 	h.Service.inbox.Hold()
@@ -218,7 +218,7 @@ func TestInboxGroupStateHandledRepliedNotifiesOnce(t *testing.T) {
 	assertInboxGroupStateContent(t, before, it)
 }
 
-// The reply's position outlives the chain's cap (#8424): once chainMax later steps at the same Last push its
+// The reply's position outlives the chain's cap (#8424): once record.ChainMax later steps at the same Last push its
 // self_replied entry out of the chain, the same report repeated is still not another reply. It adds no entry, note or
 // wake, and leaves the follow-up, the suggestion and the draft the conversation has since as they are.
 func TestInboxGroupStateRepliedOnceAfterChainEviction(t *testing.T) {
@@ -240,15 +240,15 @@ func TestInboxGroupStateRepliedOnceAfterChainEviction(t *testing.T) {
 	}
 
 	// The conversation goes on at the same position: a check made and due, a suggestion with its old-App draft, and
-	// chainMax steps of its own, which push the reply's entry out of the chain.
+	// record.ChainMax steps of its own, which push the reply's entry out of the chain.
 	h.Service.inbox.Hold()
 	checkAt := time.Now().UTC().Add(3 * time.Hour).Truncate(time.Second)
-	it.Follow = &InboxFollow{Who: "Example teammate", Next: "Wait for the synthetic answer", CheckAt: &checkAt, Checks: 2, Due: true}
+	it.Follow = &assistantwire.InboxFollow{Who: "Example teammate", Next: "Wait for the synthetic answer", CheckAt: &checkAt, Checks: 2, Due: true}
 	it.SuggestSeq++
 	it.Suggestion = &record.InboxSuggestion{Version: it.SuggestSeq, Kind: record.SuggestReply, Text: "Later synthetic reply", At: time.Now().UTC()}
 	it.Agent.State, it.Agent.Draft = record.AgentDrafted, "Later synthetic reply"
-	for i := range chainMax {
-		h.Service.inbox.ChainAdd(it, record.InboxChainEntry{Kind: ChainReported, Via: record.ViaAssistant, Text: "Synthetic step " + strconv.Itoa(i)})
+	for i := range record.ChainMax {
+		h.Service.inbox.ChainAdd(it, record.InboxChainEntry{Kind: record.ChainReported, Via: record.ViaAssistant, Text: "Synthetic step " + strconv.Itoa(i)})
 	}
 	evicted, last := len(inboxGroupStateSelfReplies(it)) == 0, it.Last
 	pending, wake, deferred := len(it.Agent.Pending), it.Agent.Wake, it.Agent.DeferredAt

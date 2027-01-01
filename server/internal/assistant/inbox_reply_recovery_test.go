@@ -145,7 +145,7 @@ func TestInboxReplyRetryUsesFirstIdentityAndEditedPayload(t *testing.T) {
 				t.Fatalf("failure: %d %v", code, out)
 			}
 			a := recoveryAttempt(t, h, it, 1)
-			if a.Status != suggestionFailed || !a.Retryable || a.RetryAfter != 30 || a.Text != "Edited reply" || a.ClientID != recoveryFirstID {
+			if a.Status != record.SuggestionFailed || !a.Retryable || a.RetryAfter != 30 || a.Text != "Edited reply" || a.ClientID != recoveryFirstID {
 				t.Fatalf("attempt: %+v", a)
 			}
 			h.Service.inbox.Hold()
@@ -161,7 +161,7 @@ func TestInboxReplyRetryUsesFirstIdentityAndEditedPayload(t *testing.T) {
 			if code != 200 || len(calls) != 2 || calls[0].ClientID != recoveryFirstID || calls[1].ClientID != recoveryFirstID || calls[1].Text != "Edited reply" {
 				t.Fatalf("retry: %d %v calls=%+v", code, out, calls)
 			}
-			if a := recoveryAttempt(t, h, it, 1); a.Status != suggestionSent || a.Retryable {
+			if a := recoveryAttempt(t, h, it, 1); a.Status != record.SuggestionSent || a.Retryable {
 				t.Fatalf("success: %+v", a)
 			}
 			if code, _ := suggestionCall(t, h, it.ID, `{"version":1,"action":"confirm"}`); code != 409 || len(c.calls()) != 2 {
@@ -260,7 +260,7 @@ func TestInboxUnknownProofSurvivesResolvedHistory(t *testing.T) {
 		t.Fatal(code)
 	}
 	c.answer(&rpc.Error{Code: assistantwire.CodeInboxSendFailed})
-	for i := range chainMax + 1 {
+	for i := range record.ChainMax + 1 {
 		if _, err := suggestTool(t, h, fmt.Sprintf(`{"kind":"reply","text":"Different failed action %d"}`, i)); err != nil {
 			t.Fatal(err)
 		}
@@ -339,9 +339,9 @@ func TestInboxActiveHistoricalBindingSettlesOnlyItsAliases(t *testing.T) {
 					t.Fatal("owned sender did not finish")
 				}
 				after := recoveryAttempt(t, h, it, version)
-				want := suggestionSent
+				want := record.SuggestionSent
 				if failed {
-					want = suggestionFailed
+					want = record.SuggestionFailed
 				}
 				h.Service.inbox.Hold()
 				current := it.Listed()
@@ -369,7 +369,7 @@ func TestInboxActiveHistoricalBindingSettlesOnlyItsAliases(t *testing.T) {
 						if current.DoneAt == nil || current.DoneBy != "replied" {
 							t.Fatalf("handed alias did not use the existing replied policy: %+v", current)
 						}
-					} else if current.Now != NowWaiting || current.Follow == nil || current.Handling.State != record.HandlingWaiting || current.DoneAt != nil {
+					} else if current.Now != record.NowWaiting || current.Follow == nil || current.Handling.State != record.HandlingWaiting || current.DoneAt != nil {
 						t.Fatalf("processing alias did not wait for the other side: %+v", current)
 					}
 					if code, _ := suggestionCall(t, h, it.ID, fmt.Sprintf(`{"version":%d,"action":"confirm"}`, version)); code != 409 || len(c.calls()) != 1 {
@@ -454,7 +454,7 @@ func TestInboxHistoricalAliasSettlesWhenReservationCannotSend(t *testing.T) {
 				}
 			}
 			a := recoveryAttempt(t, h, it, version)
-			if a.Status != suggestionFailed || !a.Retryable || a.ClientID != recoveryFirstID || len(c.calls()) != 0 {
+			if a.Status != record.SuggestionFailed || !a.Retryable || a.ClientID != recoveryFirstID || len(c.calls()) != 0 {
 				t.Fatalf("confirmed-none did not unlock its valid current alias: %+v calls=%+v", a, c.calls())
 			}
 			if code, out := suggestionCall(t, h, it.ID, fmt.Sprintf(`{"version":%d,"action":"confirm","client_id":%q}`, version, recoveryFreshID)); code != 200 || len(c.calls()) != 1 || c.calls()[0].ClientID != recoveryFirstID || c.calls()[0].Text != "Edited reply" {
@@ -572,9 +572,9 @@ func TestInboxReplyCompletionDoesNotMoveReplacementOrFiling(t *testing.T) {
 						t.Fatalf("old completion changed newer work:\nbefore=%+v\nafter=%+v", before, after)
 					}
 					a := recoveryAttempt(t, h, it, 1)
-					want := suggestionSent
+					want := record.SuggestionSent
 					if failed {
-						want = suggestionFailed
+						want = record.SuggestionFailed
 					}
 					if a.Status != want || len(c.calls()) != 1 {
 						t.Fatalf("old outcome=%+v calls=%+v", a, c.calls())
@@ -882,7 +882,7 @@ func TestInboxReplySurvivesMetadataRollbackWhileSending(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("sender did not finish")
 	}
-	if a := recoveryAttempt(t, h, it, 1); a.Status != suggestionSent {
+	if a := recoveryAttempt(t, h, it, 1); a.Status != record.SuggestionSent {
 		t.Fatalf("outcome lost after metadata rollback: %+v", a)
 	}
 }
@@ -907,7 +907,7 @@ func TestInboxReplyAttemptReconstruction(t *testing.T) {
 	loaded := s.inbox.look().Items()[it.ID]
 	a := record.SuggestionAttempt(loaded, 1)
 	s.inbox.Release()
-	if a == nil || a.Status != suggestionFailed || a.ClientID != recoveryFirstID || a.Text != "Edited reply" {
+	if a == nil || a.Status != record.SuggestionFailed || a.ClientID != recoveryFirstID || a.Text != "Edited reply" {
 		t.Fatalf("stored failed attempt: %+v", a)
 	}
 	c.answer(nil)

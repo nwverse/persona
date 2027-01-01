@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/clientapps"
@@ -607,7 +608,7 @@ func followingViews(items []record.InboxItem) []inboxread.FollowView {
 			since = &t
 		}
 		views = append(views, inboxread.NewFollowView(it.ID, it.Title, it.Where, it.Now, it.Open(),
-			it.Now == NowFollowUpAsk, it.Now == NowCheckDue, it.Follow, since))
+			it.Now == record.NowFollowUpAsk, it.Now == record.NowCheckDue, it.Follow, since))
 	}
 	return views
 }

@@ -16,7 +16,7 @@ import (
 	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
 )
 
-// The hub updating itself to the publisher's release (docs/operations/hub-update.md"Updating"): check the manifest every hour, download and verify, wait until the assistant and every agent are idle, swap the binary (keeping the old
+// The hub updating itself to the publisher's release (docs/operations/hub-update.md"Updating"): check the manifest every hour, download and verify, allow time for interrupted work to finish, swap the binary (keeping the old
 // one), restart into the new one, and check that computers can reconnect with each connection kind in use;
 // otherwise go back to the old binary, by the new process itself or by the old one's watchdog. A build that went
 // back is not tried again automatically. Then the nodes follow, through deploy.go.
@@ -71,9 +71,9 @@ func newUpdater(h *Hub) *updater {
 	u.Exec, u.FrontWait = execHubBinary, updateprogram.NewFrontWait(h.machineName, h.logf)
 	if h.slot != nil {
 		u.Exec = h.slotExec
-		u.FrontWait.WatchSlot(h.slot, u.CanHandoverIdle, func() error { return h.verifyIdleRoster(true) }, hubActivity{h}.CheckRefreshIdle)
+		u.FrontWait.WatchSlot(h.slot, u.CanHandoverIdle, hubActivity{h}.CheckRefreshIdle)
 		u.Handover = func(ctx context.Context, target string, build int64) error {
-			return hubedge.RunChildHandoverSwitch(ctx, h.slot, target, build, !u.ForceRequested(), h.cfg != nil && h.cfg.Assistant.StartsBuiltin(),
+			return hubedge.RunChildHandoverSwitch(ctx, h.slot, target, build, !u.ForceRequested(), u.FrontWait.Deadline(), h.cfg != nil && h.cfg.Assistant.StartsBuiltin(),
 				func() bool { return h.bus.handover.IsHolding(busAssistant) },
 				func(cctx context.Context, method string, params, out any) error {
 					return h.callBusAsIs(cctx, busAssistant, method, params, out)

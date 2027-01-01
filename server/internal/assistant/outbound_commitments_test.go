@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/replyflow"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -667,7 +668,7 @@ func TestOutboundPromiseInboxFreshDeliveryUsesActualSendTime(t *testing.T) {
 			text := "I'll share the results later."
 			const clientID = "44444444-4444-4444-8444-444444444444"
 			intent := []map[string]any{{
-				"reply":   map[string]any{"id": replySendID(it.ID, text, clientID, nil), "topic": topic, "url": topicURL, "text": text},
+				"reply":   map[string]any{"id": replyflow.ReplySendID(it.ID, text, clientID, nil), "topic": topic, "url": topicURL, "text": text},
 				"promise": true, "prepared_at": time.Now().Add(-3 * time.Hour).UTC(),
 			}}
 			mustDo(t, h.Service.store().PutSetting(ctx, "assistant.outbound_commitments", intent))
@@ -1011,7 +1012,7 @@ func TestOutboundPromiseUntrackedOldProviderReplayCannotFulfillNewerPromise(t *t
 	it := openItem(t, h)
 	const oldText = "The earlier results are available."
 	// The provider remembers a successful update from before tracking started; its first intent is created on retry.
-	sendID := replySendID(it.ID, oldText, "old-untracked-update", nil)
+	sendID := replyflow.ReplySendID(it.ID, oldText, "old-untracked-update", nil)
 	_, err := h.in.sendOnce(sendID, func() error {
 		return c.Reply(ctx, connector.InboxReply{Thread: it.Connector.Thread, Text: oldText})
 	})

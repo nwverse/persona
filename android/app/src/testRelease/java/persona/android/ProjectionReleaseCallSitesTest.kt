@@ -8,6 +8,7 @@ import org.junit.Test
 class ProjectionReleaseCallSitesTest {
     @Test fun compileTimeStubsContainNoSyntheticCallbacks() {
         for (name in listOf("persona.core.data.ProjectionAdapters", "persona.android.ui.ShellLinkProjectionKt",
+            "persona.android.DesignProjectionBindingKt", "persona.core.designsystem.DesignProjectionsKt",
             "persona.feature.chat.ChatProjectionsKt", "persona.feature.settings.SettingsProjectionsKt")) {
             val stub = Class.forName(name, false, javaClass.classLoader)
             assertFalse(name, stub.declaredMethods.any { it.isSynthetic || it.name.contains("\$lambda") })
@@ -19,6 +20,9 @@ class ProjectionReleaseCallSitesTest {
         for (name in listOf("persona/core/data/AnsweredSessionsKt", "persona/feature/assistant/AssistantFullSearchKt",
             "persona/feature/agents/AgentHistoryKt", "persona/feature/chat/ChatPageStateKt", "persona/feature/chat/ChildSessionCardsKt",
             "persona/feature/chat/InteractionPanelKt", "persona/feature/chat/ChatModelPillKt", "persona/feature/chat/ReplyModelLabelKt",
+            "persona/android/PersonaApp", "persona/core/designsystem/StarPromptStore", "persona/core/designsystem/AgentMarkOfKt",
+            "persona/core/domain/StarPromptKt", "persona/core/domain/InjectedMessagesKt", "persona/core/domain/lines/LineItem",
+            "persona/feature/chat/ChatSearchKt", "persona/feature/chat/InjectedLineKt", "persona/feature/chat/ProgressAgentMetaKt",
             "persona/core/data/SidebarNavigationRepository", "persona/feature/settings/SidebarVisibilityKt",
             "persona/android/quota/QuotaSnapshotKt", "persona/core/domain/usage/UsageRulesKt",
             "persona/feature/chat/ReplyTranslationHost", "persona/feature/chat/ReplyTranslationManagerKt",
@@ -48,6 +52,10 @@ class ProjectionReleaseCallSitesTest {
                     "persona/core/data/ShadowUsageWindowsAdapter", "persona/core/data/ShadowReplyLanguageAdapter",
                     "projectNavigation", "projectUsageWindows", "projectReplyLanguage", "sidebarAlias", "restoredSidebarKeys",
                     "persona/feature/settings/SettingsProjectionsKt", "observeSidebarVisibility", "observeReplyLanguage",
+                    "persona/core/data/ShadowInjectedAdapter", "persona/core/data/ShadowStarPromptAdapter",
+                    "persona/core/data/ShadowAgentNamesAdapter", "projectInjected", "projectStarPrompt", "projectAgentNames",
+                    "persona/core/designsystem/DesignProjections", "persona/android/DesignProjectionBindingKt", "installDesignProjections",
+                    "observeDesignDecisions", "observeInjected", "observeStarPrompt", "observeExecutionName", "observeSessionName",
                     "persona/feature/chat/ChatProjectionsKt", "observeToolPresentation", "observeChatWebLink", "observePermissionTitle",
                     "persona/core/navigation/ShadowLinkDecisionKt", "shadowLinkDecision",
                     "persona/android/ui/ShellLinkProjectionKt", "observeShellLink")) {

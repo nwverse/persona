@@ -6,21 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"reflect"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/autostart"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/confirm"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/senders"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/suggestion"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
-	"github.com/nwverse/persona/server/internal/assistant/inboxsend"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -102,95 +99,10 @@ func (s *Service) inboxSuggestionRoutes() {
 // instruction at version 0 is also accepted when no suggestion is current. full is false for an answer-only device
 // (the watch): it may only confirm a reply or a conclusion, as text.
 func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionReq, full bool) (record.InboxItem, error) {
-	ackTarget, err := inboxcontext.ValidateSuggestionActionFields(in.Action, suggestConfirm, in.AcknowledgeTarget, in.SelectedSender != "", full,
-		func() bool { return senders.ValidKey(in.SelectedSender) }, errAnswerOnly, record.ErrInvalidSender, record.ErrSuggestionStale)
-	if err != nil {
-		return record.InboxItem{}, err
-	}
-	inboxCfg := s.inboxConfig(ctx)
-	haveFreshCfg := false
-	var preVeto *record.InboxReplyPolicySnapshot
-	var vetoErr error
-	b := &s.inbox
-	if in.Action == suggestConfirm {
-		p, out, err := b.PreviewConfirm(id, in.Version, in.Text, in.SelectedSender, in.Changes)
-		if err != nil {
-			return out, err
-		}
-		if p.Covered() {
-			if inboxCfg, preVeto, vetoErr, out, err = s.authorizeConfirm(ctx, id, in, full, p); err != nil {
-				return out, err
-			}
-			haveFreshCfg = true
-		} else if p.Found() {
-			// Local to-do/conclusion operations need fresh configuration only when a visibility boundary is configured.
-			// With no such boundary, retain upstream's behavior during a reply-policy configuration outage.
-			freshCfg, err := s.inboxConfigFresh(ctx)
-			if err == nil {
-				inboxCfg, haveFreshCfg = freshCfg, true
-			} else if inboxCfg.Visibility != nil {
-				return record.InboxItem{}, record.ErrCannotReply
-			}
-		}
-	}
-	answer := ledger.NewResponse(in.Version, in.Text, ledger.NewReplyRules(inboxCfg.ReplyPolicy, inboxCfg.Visibility)).AcknowledgeTarget(ackTarget)
-	if !full {
-		answer = answer.AnswerOnly(haveFreshCfg && !inboxCfg.AgentPrefixesUnreadable, inboxCfg.AgentPrefixes)
-	}
-	var todoFields db.PersonalTodoFieldsEdit
-	var fieldsErr error
-	if in.Action == suggestConfirm {
-		if out, reply, err := s.confirmSuggestionReply(ctx, id, answer, in, preVeto, vetoErr); reply {
-			return out, err
-		}
-		if in.SelectedSender != "" {
-			out, _ := b.SnapshotItemListed(id)
-			return out, record.ErrInvalidSender
-		}
-		todoFields, fieldsErr = inboxTodoFields(in.Section)
-	}
-	a, out, err := b.Respond(ctx, id, in.Action, answer, inboxCfg.Agent.Enabled, fieldsErr)
-	if err != nil {
-		return out, err
-	}
-	r := a.Ref()
-	g := a.Suggestion()
-	to, note, title := a.Handed()
-	if !a.Execute() {
-		if a.Tell() {
-			s.tellSoon(ctx, r)
-		}
-		if note != nil {
-			s.tellHandoff(ctx, id, title, *to, *note)
-		}
-		if a.Archived() {
-			settleInboxSpawnedTodos(ctx, s, id, inboxcontext.TriggerArchived)
-		}
-		return out, nil
-	}
-	text, edited := a.Text()
-	switch {
-	case g.Kind == SuggestAgent && to != nil:
-		return s.confirmHandedAgent(ctx, r, g, text, edited, in.StartNew, in.Readonly, *to, title)
-	case g.Kind == SuggestAgent:
-		return startConfirmedInboxAgent(ctx, s, r, g, text, edited, false, in.StartNew, in.Readonly)
-	case g.Kind == SuggestHandoff:
-		return s.confirmHandoff(ctx, r, g, text, edited, in.ClientID)
-	case g.Kind == SuggestTodo:
-		due := g.Due
-		if in.Due != nil {
-			due = strings.TrimSpace(*in.Due)
-		}
-		out, err := s.confirmTodo(ctx, r, text, due, todoFields, a.Note())
-		if err != nil {
-			b.GiveBack(r, g)
-		}
-		return out, err
-	}
-	return record.InboxItem{}, record.ErrSuggestionStale
+	return s.inbox.suggestions.Act(ctx, id, suggestion.NewRequest(in.Version, in.Action, in.Text, in.Changes, in.Due, in.Section,
+		in.StartNew, in.Readonly, in.ClientID, in.SelectedSender, in.AcknowledgeTarget), full)
 }
 
-// ConfirmAutomatic confirms a persisted automatic suggestion through the normal action path.
 func (s *Service) ConfirmAutomatic(ctx context.Context, id string, version int) error {
 	_, err := s.actOnSuggestion(ctx, id, suggestionReq{Version: version, Action: suggestConfirm}, true)
 	return err
@@ -199,48 +111,9 @@ func (s *Service) ConfirmAutomatic(ctx context.Context, id string, version int) 
 // authorizeConfirm reads the rules a confirmed reply or Agent start goes by, and judges the user's own text under them.
 // The edit veto runs before consuming any card or reserving a send, and a second fresh read closes a policy transition
 // during its model call. A veto that is to be recorded on the reply comes back as judgeErr.
-func (s *Service) authorizeConfirm(ctx context.Context, id string, in suggestionReq, full bool, p ledger.ConfirmPreview) (cfg assistantwire.InboxConfig, judged *record.InboxReplyPolicySnapshot, judgeErr error, out record.InboxItem, err error) {
-	b := &s.inbox
-	unread := func(fallback error) error {
-		if !full {
-			return errAnswerOnly
-		}
-		return fallback
-	}
-	before, readErr := s.inboxConfigFresh(ctx)
-	if readErr != nil {
-		err = unread(record.ErrReplyPolicyBlocked)
-		return
-	}
-	if item, hidden := b.Excluded(id, before.Visibility); hidden {
-		out, err = item, record.ErrCannotReply
-		return
-	}
-	legacy, refusal := inboxsend.IsLegacyReplyPolicyConfig(before.ReplyPolicy), record.ErrReplyPolicyBlocked
-	if legacy {
-		refusal = record.ErrReplyPolicyDenied
-		judgeErr = s.inbox.replyPolicy.VetoEdited(ctx, id, assist.NewEdit(in.Version, in.Action, in.Text), before.ReplyPolicy)
-	} else if subject, edited := p.Edited(); edited {
-		if policy := record.CompileReplyPolicy(before.ReplyPolicy); b.PolicyCovers(id, policy) {
-			judged, judgeErr = s.inbox.replyPolicy.GateSend(ctx, policy, subject, strings.TrimSpace(*in.Text))
-		}
-	}
-	if cfg, readErr = s.inboxConfigFresh(ctx); readErr != nil {
-		err = unread(refusal)
-		return
-	}
-	moved, item, hidden := b.RulesMoved(id, ledger.NewReplyRules(before.ReplyPolicy, before.Visibility), ledger.NewReplyRules(cfg.ReplyPolicy, cfg.Visibility))
-	switch {
-	case hidden != nil:
-		out, err = item, hidden
-	case legacy && judgeErr != nil:
-		err = judgeErr
-	case judgeErr != nil && p.Reply() && !moved && record.CompileReplyPolicy(cfg.ReplyPolicy).Enabled() && reflect.DeepEqual(before.ReplyPolicy, cfg.ReplyPolicy):
-		// the refusal is recorded on the reply's attempt
-	case judgeErr != nil || moved || b.AgentRefused(id, in.Version, cfg.ReplyPolicy):
-		err = refusal
-	}
-	return
+func (s *Service) authorizeConfirm(ctx context.Context, id string, in suggestionReq, full bool, p ledger.ConfirmPreview) (assistantwire.InboxConfig, *record.InboxReplyPolicySnapshot, error, record.InboxItem, error) {
+	return confirm.Authorize(ctx, s.inbox.Book, s.inbox.replyPolicy, s.inboxConfigFresh,
+		id, in.Version, in.Action, in.Text, full, p)
 }
 
 func executeInboxAgentConfirm(ctx context.Context, s *Service, r ledger.Ref, g *record.InboxSuggestion, text, callerSession string,
@@ -307,7 +180,7 @@ func startConfirmedInboxAgent(ctx context.Context, s *Service, r ledger.Ref, g *
 		return end.Item(), nil
 	}
 	if n := end.Notify(); n != nil {
-		sendInboxAutoAgentNotification(ctx, s, *n)
+		s.inbox.timing.Notify(ctx, *n)
 	}
 	if err == nil {
 		s.tellSoon(ctx, r)
@@ -315,106 +188,66 @@ func startConfirmedInboxAgent(ctx context.Context, s *Service, r ledger.Ref, g *
 	return end.Item(), err
 }
 
-func reconcileInboxAutoStarts(ctx context.Context, s *Service) {
-	b := &s.inbox
-	if !b.Loaded() {
+// autoStartHost adapts the Agent-start confirmation and hub notification to inbox/assist/autostart.
+type autoStartHost struct{ s *Service }
+
+func (h autoStartHost) RunCtx() context.Context { return h.s.runCtx() }
+func (h autoStartHost) FreshConfig(ctx context.Context) (assistantwire.InboxConfig, error) {
+	return h.s.inboxConfigFresh(ctx)
+}
+func (h autoStartHost) Config(ctx context.Context) assistantwire.InboxConfig {
+	return h.s.inboxConfig(ctx)
+}
+func (h autoStartHost) Location(ctx context.Context) *time.Location { return h.s.location(ctx) }
+func (h autoStartHost) HandInbox(ctx context.Context)               { h.s.handInbox(ctx) }
+func (h autoStartHost) Stopping() bool                              { return h.s.stopping.Load() }
+func (h autoStartHost) StartConfirmed(ctx context.Context, r ledger.Ref, g *record.InboxSuggestion, text string, edited, auto bool, startNew, readonly *bool) (record.InboxItem, error) {
+	return startConfirmedInboxAgent(ctx, h.s, r, g, text, edited, auto, startNew, readonly)
+}
+func (h autoStartHost) Notify(ctx context.Context, n assistantwire.Notification) {
+	if h.s.hub == nil {
 		return
 	}
-	cfg, err := s.inboxConfigFresh(ctx)
-	if err != nil {
-		cfg = s.inboxConfig(ctx)
+	if _, err := h.s.hub.NotifyRequest(ctx, NotifyRequest{Notification: n}); err != nil {
+		h.s.logf("inbox auto-agent notification %s: %v", n.ID, err)
 	}
-	loc, now := s.location(ctx), time.Now()
-	b.ReconcileAutoStarts(ctx, cfg.Agent, now, loc)
-	syncInboxAutoStartWake(s, cfg.Agent, now)
 }
 
-func clearInboxDebouncesForCfg(ctx context.Context, s *Service, cfg InboxAgentConfig, now time.Time, only ...inboxMove) {
-	b := &s.inbox
-	if !inboxautoagent.HasAnyChatDebounce(cfg) {
-		b.debounceWake.Stop()
-	}
-	var among func(id, last string) bool
-	if len(only) > 0 {
-		among = func(id, last string) bool { return slices.Contains(only, source.NewMove(id, last)) }
-	}
-	b.EndQuiet(ctx, now, cfg, &b.activeChats, among)
-}
+var _ autostart.Host = autoStartHost{}
 
-func syncInboxDebounceWake(s *Service, cfg InboxAgentConfig, now time.Time) {
-	b := &s.inbox
-	if !b.Loaded() || !(cfg.Enabled && inboxautoagent.HasAnyChatDebounce(cfg)) {
-		b.debounceWake.Stop()
-		return
-	}
-	inboxautoagent.SyncFutureDebounceWake(&b.debounceWake, b.QuietEnds(), now, func() { s.handInbox(s.runCtx()) })
-}
-
-func syncInboxAutoStartWake(s *Service, cfg InboxAgentConfig, now time.Time) {
-	b := &s.inbox
-	if !b.Loaded() || !(cfg.Enabled) {
-		b.autoStartWake.Stop()
-		return
-	}
-	inboxautoagent.SyncFutureDebounceWake(&b.autoStartWake, b.AutoStarts(), now, func() { checkInboxAutoAgents(s.runCtx(), s, time.Now(), false) })
-}
-
-func syncInboxDeliveryWake(s *Service, cfg InboxAgentConfig, now time.Time) {
-	b := &s.inbox
-	if !b.Loaded() || !(cfg.Enabled && !s.stopping.Load()) {
-		b.deliveryWake.Stop()
-		return
-	}
-	inboxautoagent.SyncFutureDebounceWake(&b.deliveryWake, b.DeliveryEnds(), now, func() {
-		if !s.stopping.Load() {
-			s.handInbox(s.runCtx())
-		}
-	})
-}
-
+// checkInboxAutoAgents is the supervision pass's entry to the timing component. Other Inbox files call the component
+// directly; this one-line entry exists because supervise_signals.go is outside the Inbox and may not reach its book.
 func checkInboxAutoAgents(ctx context.Context, s *Service, now time.Time, wakeDebounced ...bool) {
-	b := &s.inbox
-	if !b.Loaded() {
-		return
-	}
-	cands, debounceDeadlines, running := b.AutoStartsPlanned()
-	if (len(wakeDebounced) == 0 || wakeDebounced[0]) && len(debounceDeadlines) > 0 {
-		inboxautoagent.CollectDebounceWake(&b.debounceWake, debounceDeadlines, now, func() { s.handInbox(s.runCtx()) })
-	}
-	if len(cands) == 0 {
-		b.autoStartWake.Stop()
-		return
-	}
-	loc := s.location(ctx)
-	inboxautoagent.RunDueAutoStartSweep(cands,
-		ledger.AutoStart.At, ledger.AutoStart.ID, now, running,
-		func() (assistantwire.InboxConfig, bool) { c, err := s.inboxConfigFresh(ctx); return c, err == nil },
-		func(c assistantwire.InboxConfig) bool { return c.Agent.Enabled },
-		func(c assistantwire.InboxConfig) int { return inboxautoagent.AutoAgentConcurrency(c.Agent) },
-		func() { reconcileInboxAutoStarts(ctx, s) },
-		func(c assistantwire.InboxConfig) { syncInboxAutoStartWake(s, c.Agent, time.Now()) },
-		func(cand ledger.AutoStart, stepCfg assistantwire.InboxConfig) {
-			it, g, ok := b.BeginAutoStart(ctx, cand, stepCfg.Agent, ledger.NewReplyRules(stepCfg.ReplyPolicy, stepCfg.Visibility), now, loc)
-			if !ok {
-				return
-			}
-			_, _ = startConfirmedInboxAgent(ctx, s, it, &g, g.Text, false, true, nil, nil)
-			b.EndAutoStart(cand.ID())
-		})
+	s.inbox.timing.Check(ctx, now, wakeDebounced...)
 }
 
-func notifyAutoAgentReady(ctx context.Context, s *Service, id string, version, triggerSeq int) {
-	if r, ok := s.inbox.AgentReady(id, version, triggerSeq); ok {
-		sendInboxAutoAgentNotification(ctx, s, r.Notice())
-		r.Told(ctx)
-	}
-}
+type suggestionHost struct{ s *Service }
 
-func sendInboxAutoAgentNotification(ctx context.Context, s *Service, n assistantwire.Notification) {
-	if s.hub == nil {
-		return
-	}
-	if _, err := s.hub.NotifyRequest(ctx, NotifyRequest{Notification: n}); err != nil {
-		s.logf("inbox auto-agent notification %s: %v", n.ID, err)
-	}
+func (h suggestionHost) Config(ctx context.Context) assistantwire.InboxConfig {
+	return h.s.inboxConfig(ctx)
+}
+func (h suggestionHost) FreshConfig(ctx context.Context) (assistantwire.InboxConfig, error) {
+	return h.s.inboxConfigFresh(ctx)
+}
+func (h suggestionHost) TellSoon(ctx context.Context, r ledger.Ref) { h.s.tellSoon(ctx, r) }
+func (h suggestionHost) TellHandoff(ctx context.Context, id, title string, to assistantwire.SessionRef, note record.InboxNote) {
+	h.s.tellHandoff(ctx, id, title, to, note)
+}
+func (h suggestionHost) SettleArchived(ctx context.Context, id string) {
+	settleInboxSpawnedTodos(ctx, h.s, id, inboxcontext.TriggerArchived)
+}
+func (h suggestionHost) ConfirmHandedAgent(ctx context.Context, r ledger.Ref, g *record.InboxSuggestion, text string, edited bool, startNew, readonly *bool, to assistantwire.SessionRef, title string) (record.InboxItem, error) {
+	return h.s.confirmHandedAgent(ctx, r, g, text, edited, startNew, readonly, to, title)
+}
+func (h suggestionHost) StartAgent(ctx context.Context, r ledger.Ref, g *record.InboxSuggestion, text string, edited, auto bool, startNew, readonly *bool) (record.InboxItem, error) {
+	return startConfirmedInboxAgent(ctx, h.s, r, g, text, edited, auto, startNew, readonly)
+}
+func (h suggestionHost) ConfirmHandoff(ctx context.Context, r ledger.Ref, g *record.InboxSuggestion, text string, edited bool, clientID string) (record.InboxItem, error) {
+	return h.s.confirmHandoff(ctx, r, g, text, edited, clientID)
+}
+func (h suggestionHost) ConfirmTodo(ctx context.Context, r ledger.Ref, text, due string, fields db.PersonalTodoFieldsEdit, note *string) (record.InboxItem, error) {
+	return h.s.confirmTodo(ctx, r, text, due, fields, note)
+}
+func (h suggestionHost) TodoFields(section *string) (db.PersonalTodoFieldsEdit, error) {
+	return inboxTodoFields(section)
 }

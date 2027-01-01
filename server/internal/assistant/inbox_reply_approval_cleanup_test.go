@@ -24,7 +24,7 @@ func TestInboxReplyApprovalStaleCleanupRemovesOnlyItsWarning(t *testing.T) {
 				base := "Original note\n" + explanation
 				s.inbox.Hold()
 				it.Suggestion.Note = base
-				it.Chain = []record.InboxChainEntry{{ID: "existing-check", Kind: ChainCheck, Text: explanation}}
+				it.Chain = []record.InboxChainEntry{{ID: "existing-check", Kind: record.ChainCheck, Text: explanation}}
 				if legacy {
 					legacyApprovalDraft(it)
 				}
@@ -132,7 +132,7 @@ func TestInboxReplyApprovalStaleCleanupFailureProtectsNotesAndChain(t *testing.T
 						it.Suggestion.Note = "New explanation"
 					}
 				case "new chain":
-					it.Chain = append(it.Chain, record.InboxChainEntry{ID: "new-check", Kind: ChainCheck, Text: "A new check"})
+					it.Chain = append(it.Chain, record.InboxChainEntry{ID: "new-check", Kind: record.ChainCheck, Text: "A new check"})
 				}
 				newer, _ := json.Marshal(it)
 				s.inbox.Release()
@@ -227,7 +227,7 @@ func TestInboxReplyApprovalStaleCleanupSurvivesRestart(t *testing.T) {
 				t.Errorf("restart kept the obsolete note: %q", note)
 			}
 			for _, e := range got.Chain {
-				if e.Kind == ChainCheck && strings.Contains(e.Text, "hour") {
+				if e.Kind == record.ChainCheck && strings.Contains(e.Text, "hour") {
 					t.Error("restart kept the obsolete check")
 				}
 			}
@@ -251,7 +251,7 @@ func TestInboxReplyApprovalStaleCleanupPreservesUnownedText(t *testing.T) {
 			it.ReplyApproval = &record.InboxReplyApproval{Version: 0, Explanation: "An older waiting-time explanation",
 				PreviousReason: it.Reason, Notified: true}
 			it.Urgent, it.Reason = true, it.ReplyApproval.Explanation
-			it.Chain = []record.InboxChainEntry{{ID: "existing-check", Kind: ChainCheck, Text: it.ReplyApproval.Explanation}}
+			it.Chain = []record.InboxChainEntry{{ID: "existing-check", Kind: record.ChainCheck, Text: it.ReplyApproval.Explanation}}
 			if legacy {
 				legacyApprovalDraft(it)
 			}

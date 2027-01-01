@@ -37,6 +37,7 @@ import { resetSavedPrompts } from "../../lib/saved-prompts";
 import { SETTINGS_CATEGORY_GROUPS } from "../../lib/settings/compat-routes";
 import { resetHiddenNavPages, setNavPageHidden } from "../../lib/sidebar-display";
 import { adoptSidebarPrefs, getSidebarPrefs, resetSidebarPrefs } from "../../lib/sidebar-pages";
+import { primeNavigationSync } from "../../lib/start-page";
 import { connect, reset as resetStore } from "../../lib/store";
 import {
   publicPlacementsSnapshot,
@@ -260,6 +261,8 @@ const overlay = (testId: string): HTMLElement | null => {
 
 beforeAll(async () => {
   await loadPages();
+  // Keep setup/teardown sidebar resets from queueing a lazy hub sync that lands during the zero-network preview test.
+  primeNavigationSync(await import("../../lib/navigation-sync"));
 }, 60_000);
 
 beforeEach(async () => {
