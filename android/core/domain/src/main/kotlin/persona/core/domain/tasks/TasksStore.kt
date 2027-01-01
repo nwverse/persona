@@ -345,6 +345,11 @@ class TasksStore(
      * re-read across the full retained window (including older pages before a tail floor).
      */
     private val todoTimelineReprojectConversations = mutableSetOf<String>()
+    /**
+     * Per-conversation item ids of older retained todo-dependent feed timeline verdicts that are still awaiting
+     * authoritative older-range reprojection (held as fail-closed locked/unknown tombstones until covered or pruned).
+     */
+    private val todoTimelineUncoveredIds = mutableMapOf<String, MutableSet<String>>()
     /** How often a conversation's feed was cut or forgotten: a read on its way meanwhile does not bring that back. */
     private val feedCuts = mutableMapOf<String, Int>()
     /** The conversations whose feed is being read, and what else was asked for meanwhile ([askFeed]). Guards itself. */
@@ -1583,26 +1588,52 @@ class TasksStore(
                 val todosChangedDuringRead = feedChanges.changedSince(read.changes, TODO_TIMELINE_KEY)
                 val staleTodoVerdicts = todosChangedDuringRead && pages.timelineEntries.any(::isTodoDependentFeedEntry)
                 val complete = start.first && read.cuts == feedCuts[conversation]
-                if (complete && !staleTodoVerdicts) fullFeedReads.remove(conversation)
-                if (staleTodoVerdicts && conversation in activeConversations) {
+                val heldEntries = _feedTimelineEntries.value[conversation].orEmpty()
+                val droppedByLivePush = start.first && !todosChangedDuringRead &&
+                    pages.timelineEntries.any { entry ->
+                        if (!isTodoDependentFeedEntry(entry)) return@any false
+                        val itemId = entry.anchor.itemId?.raw?.takeIf(String::isNotBlank) ?: return@any false
+                        val itemChanged = feedChanges.changedSince(read.changes, if (moved != null) toldKey(read.owner, itemId) else cardKey(itemId))
+                        if (!itemChanged) return@any false
+                        heldEntries.any {
+                            it.anchor.itemId?.raw == itemId &&
+                                it.eligibility == persona.core.contracts.generated.TimelineEligibility.LockedOutside &&
+                                it.lockReason == persona.core.contracts.generated.TimelineLockReason.UnknownValue
+                        }
+                    }
+                if (complete && !staleTodoVerdicts && !droppedByLivePush) fullFeedReads.remove(conversation)
+                if ((staleTodoVerdicts || droppedByLivePush) && conversation in activeConversations) {
                     askFeed(conversation, FeedAsk(latest = true, whole = true))
                 }
                 // On tail-supported managers, a whole read only fetches the tail and pending pages: any retained
                 // todo-dependent verdict from an older page not covered by this response cannot be trusted until
-                // that older range is re-read, so evict it and trigger an earlier-range pass when the page wants it.
+                // that older range is re-read, so retain a fail-closed locked/unknown tombstone for it and keep
+                // push fencing active until its older range reconciles.
                 val coveredIds = if (start.first) {
                     pages.timelineEntries.mapNotNullTo(HashSet()) { it.anchor.itemId?.raw?.takeIf(String::isNotBlank) }
                 } else {
                     null
                 }
-                val reprojectEarlier = start.first && !todosChangedDuringRead &&
-                    conversation in todoTimelineReprojectConversations &&
-                    evictUncoveredTodoDependentTimelineEntries(conversation, coveredIds.orEmpty())
-                if (complete && !todosChangedDuringRead && !staleTodoVerdicts) {
-                    todoTimelineReprojectConversations.remove(conversation)
+                val uncoveredIds = if (start.first && !todosChangedDuringRead && conversation in todoTimelineReprojectConversations) {
+                    tombstoneUncoveredTodoDependentTimelineEntries(conversation, coveredIds.orEmpty())
+                } else {
+                    emptySet()
+                }
+                val reprojectEarlier = uncoveredIds.isNotEmpty()
+                if (complete && !todosChangedDuringRead && !staleTodoVerdicts && !droppedByLivePush) {
+                    if (reprojectEarlier) {
+                        todoTimelineUncoveredIds[conversation] = uncoveredIds.toMutableSet()
+                    } else {
+                        todoTimelineUncoveredIds.remove(conversation)
+                        todoTimelineReprojectConversations.remove(conversation)
+                    }
                 }
                 // It reaches what the hub had told of before: with the cards held from before it, one unbroken feed.
-                val joined = moved == null && had != null && had === read.mark && had.at?.let { oldest?.isAfter(it) } == false
+                // A whole read triggered only for todo timeline reprojection (`read.mark == null && had != null` while
+                // `feedFloors` was not cut) still joins the previously held older history when `oldest <= had.at`.
+                val joined = moved == null && had != null &&
+                    (had === read.mark || (reprojectEarlier && had.owner == read.owner && (!had.byHub || had.connection == read.connection))) &&
+                    had.at?.let { oldest?.isAfter(it) } == false
                 val gone = moved ?: if (tail == null) emptySet() else goneBefore(read, if (start.first) oldest else floor, start.first && !joined, pages)
                 val heldFrom = feedFloors[conversation]
                 val begins = if (start.first && !(complete && joined)) oldest else listOf(heldFrom, AssistantLines.time(since)).let { ends ->
@@ -1625,7 +1656,8 @@ class TasksStore(
                 } else if (next.at != null && had?.at?.isAfter(next.at) != true) {
                     feedMarks[conversation] = next
                 }
-                if (reprojectEarlier && oldest != null && conversation in activeConversations) {
+                val pendingUncovered = todoTimelineUncoveredIds[conversation]?.takeIf { it.isNotEmpty() }
+                if (pendingUncovered != null && oldest != null && conversation in activeConversations) {
                     val earliestHeld = _feeds.value[conversation].orEmpty()
                         .mapNotNull { AssistantLines.time(it.at) }
                         .minOrNull()
@@ -1671,6 +1703,7 @@ class TasksStore(
         _taskCards.update { it - conversation }
         _feedTimelineEntries.update { it - conversation }
         todoTimelineReprojectConversations.remove(conversation)
+        todoTimelineUncoveredIds.remove(conversation)
         if (!feedChanges.changedSince(read.changes, trayKey(conversation))) _trays.update { it - conversation }
         feedOwners[conversation] = read.owner
         feedPending.remove(conversation)
@@ -1834,6 +1867,10 @@ class TasksStore(
             }
             if (eligible.isNotEmpty()) {
                 mergeFeedTimelineEntries(read.conversation, eligible)
+                if (!todosChanged) {
+                    val refreshed = eligible.mapNotNullTo(HashSet()) { it.anchor.itemId?.raw?.takeIf(String::isNotBlank) }
+                    clearCoveredTodoTimelineUncoveredIds(read.conversation, refreshed)
+                }
             }
             if (todosChanged && pages.timelineEntries.any(::isTodoDependentFeedEntry)) {
                 fullFeedReads += read.conversation
@@ -1911,28 +1948,52 @@ class TasksStore(
     }
 
     /**
-     * Called holding [feedLock]: removes stale todo-dependent feed `timeline_entries` for [conversation] whose item id
-     * was not refreshed in [coveredItemIds] (e.g. older retained history outside a tail read), returning whether any
-     * entry was evicted. Evicted entries stay fail-closed (missing metadata under adopted policy) until their range is
-     * re-read rather than preserving stale locks or classes indefinitely.
+     * Called holding [feedLock]: converts stale todo-dependent feed `timeline_entries` for [conversation] whose item id
+     * was not refreshed in [coveredItemIds] (e.g. older retained history outside a tail read) into fail-closed
+     * `locked_outside` / `unknown` tombstones instead of deleting them, so both adopted (`timelinePolicy != null`) and
+     * legacy (`timelinePolicy == null`) folding keep them fail-visible until their older range is authoritatively
+     * re-read. Returns the uncovered item ids that still await older-range reconciliation.
      */
-    private fun evictUncoveredTodoDependentTimelineEntries(
+    private fun tombstoneUncoveredTodoDependentTimelineEntries(
         conversation: String,
         coveredItemIds: Set<String>,
-    ): Boolean {
-        var evicted = false
+    ): Set<String> {
+        val uncovered = LinkedHashSet<String>()
         _feedTimelineEntries.update { held ->
-            evicted = false
+            uncovered.clear()
             val entries = held[conversation] ?: return@update held
-            val kept = entries.filter { entry ->
+            var changed = false
+            val updated = entries.map { entry ->
                 val itemId = entry.anchor.itemId?.raw?.takeIf(String::isNotBlank)
-                val uncoveredTodoDependent = isTodoDependentFeedEntry(entry) && (itemId == null || itemId !in coveredItemIds)
-                if (uncoveredTodoDependent) evicted = true
-                !uncoveredTodoDependent
+                val isUncovered = isTodoDependentFeedEntry(entry) && (itemId == null || itemId !in coveredItemIds)
+                if (isUncovered) {
+                    if (itemId != null) uncovered += itemId
+                    val tombstone = entry.copy(
+                        eligibility = persona.core.contracts.generated.TimelineEligibility.LockedOutside,
+                        lockReason = persona.core.contracts.generated.TimelineLockReason.UnknownValue,
+                    )
+                    if (tombstone != entry) changed = true
+                    tombstone
+                } else {
+                    entry
+                }
             }
-            if (!evicted) held else if (kept.isEmpty()) held - conversation else held + (conversation to kept)
+            if (changed) held + (conversation to updated) else held
         }
-        return evicted
+        return uncovered
+    }
+
+    /** Called holding [feedLock]: clears older-range uncovered markers once their items have been re-projected. */
+    private fun clearCoveredTodoTimelineUncoveredIds(conversation: String, refreshedIds: Set<String>) {
+        if (refreshedIds.isEmpty()) return
+        val pending = todoTimelineUncoveredIds[conversation] ?: return
+        pending.removeAll(refreshedIds)
+        if (pending.isEmpty()) {
+            todoTimelineUncoveredIds.remove(conversation)
+            if (conversation !in fullFeedReads) {
+                todoTimelineReprojectConversations.remove(conversation)
+            }
+        }
     }
 
     /**
@@ -1989,6 +2050,25 @@ class TasksStore(
                 if (filtered.isNotEmpty()) next[conversation] = filtered
             }
             if (changed) next else held
+        }
+        if (todoTimelineUncoveredIds.isNotEmpty()) {
+            val iterator = todoTimelineUncoveredIds.entries.iterator()
+            while (iterator.hasNext()) {
+                val (conversation, pending) = iterator.next()
+                val keptIds = feeds[conversation]?.mapTo(HashSet()) { it.id }
+                if (keptIds == null) {
+                    iterator.remove()
+                    todoTimelineReprojectConversations.remove(conversation)
+                } else {
+                    pending.retainAll(keptIds)
+                    if (pending.isEmpty()) {
+                        iterator.remove()
+                        if (conversation !in fullFeedReads) {
+                            todoTimelineReprojectConversations.remove(conversation)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2313,6 +2393,7 @@ class TasksStore(
             feedUse.remove(conversation)
             fullFeedReads.remove(conversation)
             todoTimelineReprojectConversations.remove(conversation)
+            todoTimelineUncoveredIds.remove(conversation)
             feedFloors.remove(conversation)
             feedMarks.remove(conversation)
             feedPending.remove(conversation)
@@ -2376,13 +2457,22 @@ class TasksStore(
         val (moved, reproject, room) = synchronized(feedLock) {
             val owner = api.feedPages(item.conversation).owner
             feedChanges.note(toldKey(owner, item.id))
+            val existingMetaByKey = _feedTimelineEntries.value[item.conversation].orEmpty()
+                .groupBy { it.anchor.itemId?.raw?.takeIf(String::isNotBlank) ?: it.id.raw }
             received(listOf(item))
             var needsReproject = false
             if (timelineEntries.isNotEmpty()) {
                 val pendingTodoReproject = item.conversation in fullFeedReads ||
-                    item.conversation in todoTimelineReprojectConversations
+                    item.conversation in todoTimelineReprojectConversations ||
+                    !todoTimelineUncoveredIds[item.conversation].isNullOrEmpty()
                 val pushedTodoDependent = timelineEntries.any(::isTodoDependentFeedEntry)
-                val fenced = if (pendingTodoReproject && pushedTodoDependent) {
+                val conflictsWithHeldTodoDependent = timelineEntries.any { incomingEntry ->
+                    if (!isTodoDependentFeedEntry(incomingEntry)) return@any false
+                    val key = incomingEntry.anchor.itemId?.raw?.takeIf(String::isNotBlank) ?: incomingEntry.id.raw
+                    val existing = existingMetaByKey[key].orEmpty()
+                    existing.isNotEmpty() && existing.any { it != incomingEntry }
+                }
+                val fenced = if ((pendingTodoReproject && pushedTodoDependent) || conflictsWithHeldTodoDependent) {
                     fullFeedReads += item.conversation
                     todoTimelineReprojectConversations += item.conversation
                     needsReproject = true

@@ -55,11 +55,12 @@ import {
 import type { FeedPathOptions, PagedFeedSnapshot, TailPageLane, TailReadState } from '../core/FeedTailProtocol';
 import {
   advanceTailReadState, buildConversationFeedPath, buildNextFeedSyncPath, collectTimelineEntryItemIds,
-  ConversationCausality, ConversationFeedWindow, FeedPageOrder, conversationFeedWindow,
-  evictUncoveredTodoDependentFeedTimelineEntries, forgetConversationFeed, invalidateTodoDependentFeedTimelineEntries,
-  latestFeedInstant, mergeFeedRows, mergeFeedTimelineEntries, pruneFeedTimelineEntries, createInitialTailReadState,
-  DEFAULT_FEED_TAIL_LIMIT, hydrateFeedItemsWithPlans, MAIN_FEED_TAIL_LIMIT, parsePagedFeedSnapshot, resolveFeedItemPlan,
-  shouldPrunePendingPlans, supportsFeedTail, supportsFeedTimelineMetaForManager
+  conflictsWithHeldTodoDependentTimelineEntry, ConversationCausality, ConversationFeedWindow, FeedPageOrder,
+  conversationFeedWindow, forgetConversationFeed, invalidateTodoDependentFeedTimelineEntries, latestFeedInstant,
+  mergeFeedRows, mergeFeedTimelineEntries, pruneFeedTimelineEntries, pruneUncoveredTodoTimelineIds,
+  createInitialTailReadState, DEFAULT_FEED_TAIL_LIMIT, hydrateFeedItemsWithPlans, MAIN_FEED_TAIL_LIMIT,
+  parsePagedFeedSnapshot, resolveFeedItemPlan, shouldPrunePendingPlans, supportsFeedTail,
+  supportsFeedTimelineMetaForManager, tombstoneUncoveredTodoDependentFeedTimelineEntries
 } from '../core/FeedTailProtocol';
 
 export type { FeedPathOptions, PagedFeedSnapshot, TailPageLane, TailReadState };
@@ -387,7 +388,7 @@ export class AssistantFeedModel {
   private eventRefreshDueAt: number = 0;
   private refreshAfterFlight?: Promise<void>;
   private headRecoveryAttempts: number = 0;
-  private lastEventRefreshAt: number = 0; private lastTodosReadAt: number = 0; private todosDirty: boolean = false; private todoTimelineEpoch: number = 0; private todoReprojectPending: boolean = false;
+  private lastEventRefreshAt: number = 0; private lastTodosReadAt: number = 0; private todosDirty: boolean = false; private todoTimelineEpoch: number = 0; private todoReprojectPending: boolean = false; private todoUncoveredIds: Set<string> = new Set();
 
   private current(run: number): boolean {
     const client = this.client;
@@ -567,7 +568,7 @@ export class AssistantFeedModel {
     this.machineId = ''; this.owner = ''; this.conversationId = ''; this.pageRead = 0;
     this.clearEventRefreshTimer();
     this.headRecoveryAttempts = 0;
-    this.lastEventRefreshAt = 0; this.lastTodosReadAt = 0; this.todosDirty = false; this.todoTimelineEpoch = 0; this.todoReprojectPending = false;
+    this.lastEventRefreshAt = 0; this.lastTodosReadAt = 0; this.todosDirty = false; this.todoTimelineEpoch = 0; this.todoReprojectPending = false; this.todoUncoveredIds = new Set();
     this.setRouteAdmission(undefined);
     this.generation++;
     this.client = undefined; this.repository = undefined; this.refreshPromise = undefined; this.refreshRun = -1;
@@ -689,7 +690,8 @@ export class AssistantFeedModel {
       this.mergeItems([item]);
       const pushedMeta = Wire.rows(frame, 'timeline_entries');
       if (pushedMeta.length) {
-        const fence = this.todoReprojectPending || this.feedWindow.needsHead;
+        const fence = this.todoReprojectPending || this.todoUncoveredIds.size > 0 || this.feedWindow.needsHead ||
+          conflictsWithHeldTodoDependentTimelineEntry(this.timelineEntries, pushedMeta);
         this.timelineEntries = mergeFeedTimelineEntries(this.timelineEntries, pushedMeta, this.items, fence);
         if (fence && invalidateTodoDependentFeedTimelineEntries(pushedMeta).hasTodoDependent) { this.todoReprojectPending = true; this.feedWindow.requestHead(); }
       }
@@ -838,6 +840,7 @@ export class AssistantFeedModel {
   private mergeItems(incoming: Record<string, Object>[]): void {
     this.items = mergeFeedRows(this.items, incoming, this.timeline);
     if (this.timelineEntries.length) this.timelineEntries = pruneFeedTimelineEntries(this.timelineEntries, this.items);
+    if (this.todoUncoveredIds.size) this.todoUncoveredIds = pruneUncoveredTodoTimelineIds(this.todoUncoveredIds, this.items);
     // Receipts can arrive after the directory; enrich recovery rows when they do.
     void this.todoController.ensureRecoveryDetails();
   }
@@ -905,6 +908,10 @@ export class AssistantFeedModel {
       this.timelineEntries = mergeFeedTimelineEntries(this.timelineEntries, snapshot.timelineEntries, this.items, stale);
       if (stale && invalidateTodoDependentFeedTimelineEntries(snapshot.timelineEntries).hasTodoDependent) {
         this.todoReprojectPending = true; this.feedWindow.requestHead(); this.scheduleEventRefresh(this.generation, true);
+      } else if (!stale && this.todoUncoveredIds.size) {
+        const refreshed = new Set<string>();
+        collectTimelineEntryItemIds(snapshot.timelineEntries, refreshed);
+        this.todoUncoveredIds = pruneUncoveredTodoTimelineIds(this.todoUncoveredIds, this.items, refreshed);
       }
     }
     if (Wire.has(result, 'task_cards') && Array.isArray(result['task_cards'])) this.mergeTaskCards(Wire.rows(result, 'task_cards'));
@@ -981,8 +988,9 @@ export class AssistantFeedModel {
 
   private finishTodoReprojection(todoEpochBefore: number, covered: ReadonlySet<string>): void {
     if (!this.todoReprojectPending || todoEpochBefore !== this.todoTimelineEpoch) return;
-    const evicted = evictUncoveredTodoDependentFeedTimelineEntries(this.timelineEntries, covered);
-    if (evicted.evicted) this.timelineEntries = evicted.entries;
+    const res = tombstoneUncoveredTodoDependentFeedTimelineEntries(this.timelineEntries, covered);
+    if (res.changed) this.timelineEntries = res.entries;
+    this.todoUncoveredIds = pruneUncoveredTodoTimelineIds(new Set(res.uncoveredIds), this.items);
     this.todoReprojectPending = false;
   }
 

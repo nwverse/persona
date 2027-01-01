@@ -1526,22 +1526,303 @@ class FeedTailTest {
         )
 
         // Todo changes on another device: server now locks r-old-fwd outside.
-        // Hold the earlier-range re-read so we verify the stale older verdict is evicted after the tail pass
-        // (not left stale while awaiting the older range), and then converges to oldLocked once the earlier pass lands.
+        // Hold the earlier-range re-read so we verify the stale older verdict stays as a fail-closed
+        // locked_outside/unknown tombstone (never deleted into missing metadata, which legacy timelinePolicy==null
+        // mode would re-fold), keeps push fencing active during the gap, and then converges to oldLocked once the
+        // earlier pass lands.
         oldServerMeta = oldLocked
         val gate = CompletableDeferred<Unit>()
         earlierGate = gate
         connection.events.emit(TodosEvent())
 
         val afterTailBeforeEarlier = store.feedTimelineEntries.value["c"].orEmpty().associateBy { it.anchor.itemId?.raw }
-        assertEquals(null, afterTailBeforeEarlier["r-old-fwd"])
+        assertEquals(TimelineEligibility.LockedOutside, afterTailBeforeEarlier["r-old-fwd"]?.eligibility)
+        assertEquals(TimelineLockReason.UnknownValue, afterTailBeforeEarlier["r-old-fwd"]?.lockReason)
         assertEquals(recentSup, afterTailBeforeEarlier["r-recent-sup"])
+
+        // A delayed pre-change live push arriving in the gap between the tail read and readEarlier must still
+        // be fenced to locked_outside/unknown rather than restoring movable metadata.
+        connection.events.emit(
+            AssistantFeedEvent(
+                conversation = "c",
+                item = oldItem,
+                manager = "assistant",
+                timelineEntries = listOf(oldMovable),
+            ),
+        )
+        val afterGapPush = store.feedTimelineEntries.value["c"].orEmpty().associateBy { it.anchor.itemId?.raw }
+        assertEquals(TimelineEligibility.LockedOutside, afterGapPush["r-old-fwd"]?.eligibility)
+        assertEquals(TimelineLockReason.UnknownValue, afterGapPush["r-old-fwd"]?.lockReason)
 
         earlierGate = null
         gate.complete(Unit)
         val afterEarlier = store.feedTimelineEntries.value["c"].orEmpty().associateBy { it.anchor.itemId?.raw }
         assertEquals(oldLocked, afterEarlier["r-old-fwd"])
         assertEquals(recentSup, afterEarlier["r-recent-sup"])
+    }
+
+    /**
+     * Bounded seeded FSM property test (`REVIEW.md` New-FSM anti-rot): explores randomized interleavings of
+     * todo-audience/owner_requested edits (`TodosEvent`), delayed whole/tail/earlier HTTP responses, out-of-order
+     * live `AssistantFeedEvent` pushes (both movable and locked/active_task_card), and close/reopen cycles across
+     * 60 seeds (tail-supported and legacy non-tail managers).
+     *
+     * Invariants checked after every step and at quiescence:
+     * 1. Fail-closed safety: whenever the authoritative hub verdict for a retained todo-dependent item is locked
+     *    (`locked_outside`), the store never holds a stale `movable` verdict for it after the corresponding
+     *    `TodosEvent` has been delivered (including in legacy `timelinePolicy == null` mode, where missing metadata
+     *    would otherwise permit folding).
+     * 2. Quiescent convergence: once all queued reads and delayed events drain, every retained feed item's cached
+     *    `TimelineEntryMeta` equals the hub's authoritative verdict (both locked and unlocked/settled transitions).
+     * 3. No permanent push fencing: after convergence, a fresh post-reconciliation `movable` push is accepted
+     *    verbatim without triggering a redundant whole-feed reread.
+     */
+    @Test fun seededTodoTimelineReprojectionStateMachineMaintainsFailClosedSafetyAndConvergence() = runBlocking {
+        for (tailMode in listOf(false, true)) {
+            for (seed in 1..30) {
+                val rng = kotlin.random.Random(seed * 997 + if (tailMode) 17 else 0)
+                val oldItem = FeedItem(
+                    id = "r-old",
+                    conversation = "c",
+                    at = now.minusSeconds(3 * 86_400L).toString(),
+                    kind = "routed",
+                    ref = "todo-old",
+                    body = buildJsonObject {
+                        put("from", "assistant")
+                        put("inbox_item", "inbox-old")
+                        put("todo_forward_status", "forwarded")
+                        put("text", "Inbox auto-forward (forwarded): old")
+                    },
+                )
+                val recentFwd = FeedItem(
+                    id = "r-recent-fwd",
+                    conversation = "c",
+                    at = now.minusSeconds(30).toString(),
+                    kind = "routed",
+                    ref = "todo-recent",
+                    body = buildJsonObject {
+                        put("from", "assistant")
+                        put("inbox_item", "inbox-recent")
+                        put("todo_forward_status", "forwarded")
+                        put("text", "Inbox auto-forward (forwarded): recent")
+                    },
+                )
+                val recentDispatch = FeedItem(
+                    id = "r-recent-disp",
+                    conversation = "c",
+                    at = now.minusSeconds(20).toString(),
+                    kind = "routed",
+                    ref = "todo-disp",
+                    body = buildJsonObject {
+                        put("new_agent", "sess-fsm")
+                        put("new_agent_machine", "mac-1")
+                        put("text", "Successor dispatch")
+                    },
+                )
+                val recentSup = FeedItem(
+                    id = "r-recent-sup",
+                    conversation = "c",
+                    at = now.minusSeconds(10).toString(),
+                    kind = "routed",
+                    ref = "todo-recent",
+                    body = buildJsonObject {
+                        put("from", "assistant")
+                        put("text", "PR event: routine update")
+                    },
+                )
+                fun entry(
+                    id: String,
+                    cls: TimelineEntryClass,
+                    elig: TimelineEligibility,
+                    reason: TimelineLockReason? = null,
+                ) = TimelineEntryMeta(
+                    id = TimelineEntryID("feed:$id"),
+                    classId = cls,
+                    eligibility = elig,
+                    lockReason = reason,
+                    anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Feed, itemId = TimelineItemID(id)),
+                )
+
+                var oldLocked = false
+                var recentFwdLocked = false
+                var dispatchActive = false
+                fun authoritative(): Map<String, TimelineEntryMeta> = linkedMapOf(
+                    "r-old" to if (oldLocked) entry("r-old", TimelineEntryClass.InboxAutoForward, TimelineEligibility.LockedOutside, TimelineLockReason.OwnerContent)
+                    else entry("r-old", TimelineEntryClass.InboxAutoForward, TimelineEligibility.Movable),
+                    "r-recent-fwd" to if (recentFwdLocked) entry("r-recent-fwd", TimelineEntryClass.InboxAutoForward, TimelineEligibility.LockedOutside, TimelineLockReason.OwnerContent)
+                    else entry("r-recent-fwd", TimelineEntryClass.InboxAutoForward, TimelineEligibility.Movable),
+                    "r-recent-disp" to if (dispatchActive) entry("r-recent-disp", TimelineEntryClass.ActiveTaskCard, TimelineEligibility.LockedOutside, TimelineLockReason.Pending)
+                    else entry("r-recent-disp", TimelineEntryClass.SettledDispatch, TimelineEligibility.Movable),
+                    "r-recent-sup" to entry("r-recent-sup", TimelineEntryClass.Supervision, TimelineEligibility.Movable),
+                )
+
+                val inFlight = ArrayDeque<CompletableDeferred<Unit>>()
+                val delayedPushes = ArrayDeque<AssistantFeedEvent>()
+                var readCount = 0
+                val hub = object : TasksApi by Hub(emptyList()) {
+                    override fun feedPages(conversation: String) = object : FeedPageReader {
+                        override val owner = "assistant"
+                        override suspend fun tail(cursor: String?): FeedTail? {
+                            if (!tailMode) return null
+                            readCount++
+                            val snap = authoritative()
+                            val gate = CompletableDeferred<Unit>()
+                            inFlight.addLast(gate)
+                            gate.await()
+                            return FeedTail(
+                                page = FeedResponse(
+                                    items = listOf(recentFwd, recentDispatch, recentSup),
+                                    timelineEntries = listOf(snap.getValue("r-recent-fwd"), snap.getValue("r-recent-disp"), snap.getValue("r-recent-sup")),
+                                    watermark = now.toString(),
+                                ),
+                                oldest = recentFwd.at,
+                            )
+                        }
+
+                        override suspend fun read(since: String?, cursor: String?): FeedResponse {
+                            readCount++
+                            val snap = authoritative()
+                            val gate = CompletableDeferred<Unit>()
+                            inFlight.addLast(gate)
+                            gate.await()
+                            val allItems = listOf(oldItem, recentFwd, recentDispatch, recentSup)
+                            val sinceInstant = since?.let(Instant::parse)
+                            val matched = allItems.filter { sinceInstant == null || Instant.parse(it.at).isAfter(sinceInstant) }
+                            return FeedResponse(
+                                items = matched,
+                                timelineEntries = matched.map { snap.getValue(it.id) },
+                                watermark = now.toString(),
+                            )
+                        }
+                    }
+                }
+                val conn = Connection()
+                val store = TasksStore(hub, conn, CoroutineScope(Dispatchers.Unconfined), clock = Clock.fixed(now, ZoneOffset.UTC))
+                store.retainConversation("c")
+                store.load("c")
+                while (inFlight.isNotEmpty()) inFlight.removeFirst().complete(Unit)
+                if (tailMode) {
+                    store.loadEarlierFeed("c", null)
+                    while (inFlight.isNotEmpty()) inFlight.removeFirst().complete(Unit)
+                }
+
+                var chatOpen = true
+                var todosPendingSinceChange = false
+                fun assertSafety(step: Int) {
+                    val auth = authoritative()
+                    val heldItems = store.feeds.value["c"].orEmpty().mapTo(HashSet()) { it.id }
+                    val cached = store.feedTimelineEntries.value["c"].orEmpty().associateBy { it.anchor.itemId?.raw }
+                    if (!todosPendingSinceChange) {
+                        for ((id, want) in auth) {
+                            if (id !in heldItems) continue
+                            if (want.eligibility == TimelineEligibility.LockedOutside) {
+                                val got = cached[id]
+                                assertTrue(
+                                    "seed=$seed tail=$tailMode step=$step: item $id must fail closed (locked tombstone, not movable or missing) but was $got",
+                                    got != null && got.eligibility == TimelineEligibility.LockedOutside,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                repeat(24) { step ->
+                    when (rng.nextInt(6)) {
+                        0 -> { // Flip a todo-dependent authoritative state and emit TodosEvent (sometimes delayed)
+                            when (rng.nextInt(3)) {
+                                0 -> oldLocked = !oldLocked
+                                1 -> recentFwdLocked = !recentFwdLocked
+                                else -> dispatchActive = !dispatchActive
+                            }
+                            if (rng.nextBoolean()) {
+                                conn.events.emit(TodosEvent())
+                                todosPendingSinceChange = false
+                            } else {
+                                todosPendingSinceChange = true
+                            }
+                        }
+                        1 -> { // Capture a live push with current authoritative metadata (to deliver later out-of-order)
+                            val snap = authoritative()
+                            val pick = listOf(oldItem, recentFwd, recentDispatch)[rng.nextInt(3)]
+                            delayedPushes.addLast(
+                                AssistantFeedEvent("c", pick, "assistant", listOf(snap.getValue(pick.id))),
+                            )
+                        }
+                        2 -> { // Deliver a delayed push (only valid after TodosEvent has caught up or while pending)
+                            if (delayedPushes.isNotEmpty()) {
+                                val ev = delayedPushes.removeFirst()
+                                conn.events.emit(ev)
+                            }
+                        }
+                        3 -> { // Release one in-flight HTTP response
+                            if (inFlight.isNotEmpty()) inFlight.removeFirst().complete(Unit)
+                        }
+                        4 -> { // Flush any deferred TodosEvent
+                            if (todosPendingSinceChange) {
+                                conn.events.emit(TodosEvent())
+                                todosPendingSinceChange = false
+                            }
+                        }
+                        else -> { // Toggle chat open/closed
+                            if (chatOpen) {
+                                store.releaseConversation("c")
+                                chatOpen = false
+                            } else {
+                                store.retainConversation("c")
+                                store.load("c")
+                                chatOpen = true
+                            }
+                        }
+                    }
+                    assertSafety(step)
+                }
+
+                // Quiescence: ensure chat is open, deliver any pending TodosEvent, drain all in-flight reads.
+                if (!chatOpen) {
+                    store.retainConversation("c")
+                    store.load("c")
+                }
+                if (todosPendingSinceChange) {
+                    conn.events.emit(TodosEvent())
+                    todosPendingSinceChange = false
+                }
+                var drainGuard = 0
+                while (inFlight.isNotEmpty()) {
+                    check(drainGuard++ < 64) { "seed=$seed tail=$tailMode: reprojection did not terminate" }
+                    inFlight.removeFirst().complete(Unit)
+                }
+                // After quiescence, every retained item matches the hub's authoritative verdict.
+                val finalAuth = authoritative()
+                val finalHeld = store.feeds.value["c"].orEmpty().mapTo(HashSet()) { it.id }
+                val finalCached = store.feedTimelineEntries.value["c"].orEmpty().associateBy { it.anchor.itemId?.raw }
+                for ((id, want) in finalAuth) {
+                    if (id !in finalHeld) continue
+                    assertEquals("seed=$seed tail=$tailMode: quiescent mismatch for $id", want, finalCached[id])
+                }
+                // No permanent push fencing: a fresh movable push after quiescence is accepted without redundant reread.
+                val fresh = FeedItem(
+                    id = "r-fresh-$seed",
+                    conversation = "c",
+                    at = now.minusSeconds(5).toString(),
+                    kind = "routed",
+                    ref = "todo-fresh-$seed",
+                    body = buildJsonObject {
+                        put("from", "assistant")
+                        put("inbox_item", "inbox-fresh-$seed")
+                        put("todo_forward_status", "forwarded")
+                        put("text", "Inbox auto-forward (forwarded): fresh")
+                    },
+                )
+                val freshMeta = entry(fresh.id, TimelineEntryClass.InboxAutoForward, TimelineEligibility.Movable)
+                val readsBefore = readCount
+                conn.events.emit(AssistantFeedEvent("c", fresh, "assistant", listOf(freshMeta)))
+                assertEquals("seed=$seed tail=$tailMode: fresh post-quiescence push must not trigger reread", readsBefore, readCount)
+                assertEquals(
+                    freshMeta,
+                    store.feedTimelineEntries.value["c"].orEmpty().associateBy { it.anchor.itemId?.raw }[fresh.id],
+                )
+            }
+        }
     }
 
     private companion object {

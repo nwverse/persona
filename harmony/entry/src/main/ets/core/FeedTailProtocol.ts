@@ -562,26 +562,91 @@ export function collectTimelineEntryItemIds(
 }
 
 /**
- * Removes stale todo-dependent feed `timeline_entries` whose anchor `item_id` was not covered by a fresh
- * head/tail reprojection, keeping all other entries intact so older uncovered entries fail closed until re-read.
+ * Converts stale todo-dependent feed `timeline_entries` whose anchor `item_id` was not covered by a fresh
+ * head/tail reprojection into fail-closed `locked_outside` / `unknown` tombstones instead of deleting them,
+ * so both adopted (`policy != null`) and legacy (`policy == null`) folding keep them fail-visible until their
+ * older page is authoritatively re-read. Returns the uncovered item ids still awaiting reconciliation.
  */
-export function evictUncoveredTodoDependentFeedTimelineEntries(
+export function tombstoneUncoveredTodoDependentFeedTimelineEntries(
   entries: readonly Record<string, Object>[],
   coveredItemIds: ReadonlySet<string>
-): { readonly entries: Record<string, Object>[]; readonly evicted: boolean } {
-  if (!entries.length) return { entries: entries.slice(), evicted: false };
-  let evicted = false;
-  const kept = entries.filter((entry: Record<string, Object>): boolean => {
-    if (!isTodoDependentFeedTimelineEntry(entry)) return true;
+): { readonly entries: Record<string, Object>[]; readonly changed: boolean; readonly uncoveredIds: string[] } {
+  if (!entries.length) return { entries: entries.slice(), changed: false, uncoveredIds: [] };
+  let changed = false;
+  const uncoveredIds: string[] = [];
+  const next: Record<string, Object>[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!isTodoDependentFeedTimelineEntry(entry)) {
+      next.push(entry);
+      continue;
+    }
     const anchor = asRecord(entry['anchor']);
     const itemId = anchor ? asString(anchor['item_id']) : '';
     if (!itemId || !coveredItemIds.has(itemId)) {
-      evicted = true;
-      return false;
+      if (itemId) uncoveredIds.push(itemId);
+      if (asString(entry['eligibility']) !== 'locked_outside' || asString(entry['lock_reason']) !== 'unknown') {
+        changed = true;
+        const locked = copyRecord(entry);
+        locked['eligibility'] = 'locked_outside';
+        locked['lock_reason'] = 'unknown';
+        next.push(locked);
+      } else {
+        next.push(entry);
+      }
+    } else {
+      next.push(entry);
     }
-    return true;
+  }
+  return { entries: changed ? next : entries.slice(), changed, uncoveredIds };
+}
+
+/**
+ * Reports whether any todo-dependent entry in `incoming` disagrees with an already-held entry for the same item id
+ * (indicating a delayed/out-of-order live push for an existing item rather than a brand-new post-reconciliation item).
+ */
+export function conflictsWithHeldTodoDependentTimelineEntry(
+  existing: readonly Record<string, Object>[],
+  incoming: readonly Record<string, Object>[]
+): boolean {
+  if (!existing.length || !incoming.length) return false;
+  const existingByKey = new Map<string, Record<string, Object>[]>();
+  for (let i = 0; i < existing.length; i++) {
+    const key = feedTimelineEntryKey(existing[i]);
+    if (!key) continue;
+    let list = existingByKey.get(key);
+    if (!list) { list = []; existingByKey.set(key, list); }
+    list.push(existing[i]);
+  }
+  for (let i = 0; i < incoming.length; i++) {
+    const entry = incoming[i];
+    if (!isTodoDependentFeedTimelineEntry(entry)) continue;
+    const key = feedTimelineEntryKey(entry);
+    const held = key ? existingByKey.get(key) : undefined;
+    if (held && held.length > 0 && held.some((prev: Record<string, Object>): boolean => !sameFeedTimelineEntry(prev, entry))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Retains only uncovered ids still present in `items` and not yet refreshed in `refreshedIds`. */
+export function pruneUncoveredTodoTimelineIds(
+  uncovered: ReadonlySet<string>,
+  items: readonly Record<string, Object>[],
+  refreshedIds?: ReadonlySet<string>
+): Set<string> {
+  if (!uncovered.size) return new Set<string>();
+  const kept = new Set<string>();
+  for (let i = 0; i < items.length; i++) {
+    const id = asString(items[i]['id']);
+    if (id) kept.add(id);
+  }
+  const next = new Set<string>();
+  uncovered.forEach((id: string): void => {
+    if (kept.has(id) && !(refreshedIds && refreshedIds.has(id))) next.add(id);
   });
-  return { entries: evicted ? kept : entries.slice(), evicted };
+  return next;
 }
 
 /** Merge incoming feed `timeline_entries`, preserving intra-batch conflicts so callers fail closed. */
