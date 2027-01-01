@@ -14,6 +14,8 @@ import persona.core.domain.inbox.InboxGroup
 import persona.core.domain.inbox.InboxItem
 import persona.core.domain.inbox.InboxListResult
 import persona.core.domain.inbox.InboxListSettings
+import persona.core.domain.sort.AgentSession
+import persona.core.domain.sort.SideRollup
 import persona.core.domain.tasks.AssistantEntries
 import persona.core.domain.tasks.Triage
 import persona.core.inbox.InboxSnapshot
@@ -29,6 +31,21 @@ object ProjectionAdapters {
     private val entries = ShadowEntriesAdapter(worker)
     private val triage = ShadowTriageAdapter(worker)
     private val links = ShadowDeepLinksAdapter(worker)
+    private val sides = ShadowSideFoldAdapter(worker)
+    private val actions = ShadowCardActionsAdapter(worker)
+    private val models = ShadowModelNamesAdapter(worker)
+
+    fun sideFold(rows: List<AgentSession>, listed: List<AgentSession>, hierarchy: Boolean) = sides.rows(rows, listed, hierarchy)
+    fun sidePanel(parent: Session?, children: List<Session>, held: List<Session>, local: SideRollup) =
+        sides.panel(parent, children, held, local)
+    fun cardRoutes(cards: List<Interaction>, sideFold: Boolean) = sides.routes(cards, sideFold)
+    fun cardActions(card: Interaction, localDiscard: Boolean) = actions.interaction(card, localDiscard)
+    fun decisionCards(todos: List<Todo>, leaders: Set<String>, manager: String?) = actions.decisions(todos, leaders, manager)
+    fun modelCompact(full: String) = models.compact(full)
+    fun replyModel(answered: String, picked: String?) {
+        models.display(answered)
+        if (picked != null) models.same(picked, answered)
+    }
 
     fun entries(conversation: String, main: String?, todos: List<Todo>, sessions: List<Session>, cards: List<Interaction>,
         plans: Map<String, TaskPlan>, feed: List<FeedItem>, now: Long, restored: Map<String, Long>, hierarchy: Boolean,

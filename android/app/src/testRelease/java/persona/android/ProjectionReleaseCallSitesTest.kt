@@ -8,6 +8,8 @@ import org.junit.Test
 class ProjectionReleaseCallSitesTest {
     @Test fun unshrunkReleaseContainsNoCallsToObservers() {
         for (name in listOf("persona/core/data/AnsweredSessionsKt", "persona/feature/assistant/AssistantFullSearchKt",
+            "persona/feature/agents/AgentHistoryKt", "persona/feature/chat/ChatPageStateKt", "persona/feature/chat/ChildSessionCardsKt",
+            "persona/feature/chat/InteractionPanelKt", "persona/feature/chat/ChatModelPillKt", "persona/feature/chat/ReplyModelLabelKt",
             "persona/feature/inbox/InboxScreenKt", "persona/feature/chat/AssistantTraysKt", "persona/android/ui/ShellLinksKt")) {
             val root = checkNotNull(javaClass.getResource("/$name.class")) { name }
             // Suspend blocks, remembered calculations and Compose lambdas can move into generated siblings.
@@ -23,6 +25,8 @@ class ProjectionReleaseCallSitesTest {
                 for (ref in listOf("persona/core/data/ProjectionAdapters", "persona/core/rustcore/RustCoreProjections",
                     "persona/core/data/ShadowEntriesAdapter", "persona/core/data/ShadowTriageAdapter",
                     "persona/core/data/ShadowDeepLinksAdapter", "persona/core/data/ShadowProjectionWorker",
+                    "persona/core/data/ShadowSideFoldAdapter", "persona/core/data/ShadowCardActionsAdapter",
+                    "persona/core/data/ShadowModelNamesAdapter", "projectSideFold", "projectCardActions", "projectModelNames",
                     "persona/core/navigation/ShadowLinkDecisionKt", "shadowLinkDecision",
                     "persona/android/ui/ShellLinkProjectionKt", "observeShellLink")) {
                     assertFalse("$file -> $ref", code.contains(ref))

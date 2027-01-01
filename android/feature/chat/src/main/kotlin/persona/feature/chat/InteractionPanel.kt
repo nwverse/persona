@@ -279,8 +279,11 @@ internal fun Interaction.toDecisionKind(): DecisionKind = when (kind) {
     else -> DecisionKind.Other
 }
 
-internal fun Interaction.isLocalDiscard(blocked: String?): Boolean =
-    (blocked == null || !isManagerWorkCard) && (blocked != null || (kind == "question" && canCancel != true))
+internal fun Interaction.isLocalDiscard(blocked: String?): Boolean {
+    val local = (blocked == null || !isManagerWorkCard) && (blocked != null || (kind == "question" && canCancel != true))
+    if (persona.core.data.ProjectionAdapters.enabled && blocked == null) persona.core.data.ProjectionAdapters.cardActions(this, local)
+    return local
+}
 
 @Composable
 private fun Interaction.cardTitle(): String = when {
