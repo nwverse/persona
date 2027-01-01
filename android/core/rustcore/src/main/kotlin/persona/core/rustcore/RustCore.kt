@@ -160,6 +160,13 @@ internal object NativeBridge {
     /** Host/debug tool replay only. Failure is empty, unlike JSON null, an empty subject or an empty list. */
     @JvmStatic external fun projectToolNames(input: String): String
 
+    /** Off-thread host/debug replays only. A non-null empty string signals failure, not JSON null, false or []. */
+    @JvmStatic external fun projectNavigation(input: String): String
+
+    @JvmStatic external fun projectUsageWindows(input: String): String
+
+    @JvmStatic external fun projectAgentNames(input: String): String
+
     /** Projects a session_state or hub_state fixture through the pure host adapter. No runtime handle needed. */
     @JvmStatic external fun projectState(input: String): String
 

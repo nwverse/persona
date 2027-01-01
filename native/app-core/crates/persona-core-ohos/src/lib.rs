@@ -214,6 +214,21 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_navigation(input: String) -> Result<String> {
+        persona_core::navigation::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_usage_windows(input: String) -> Result<String> {
+        persona_core::usage_windows::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_agent_names(input: String) -> Result<String> {
+        persona_core::agent_names::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_answer(input: String) -> Result<String> {
         let input: persona_core::answer::Input = from_json(&input)?;
         let transition = persona_core::answer::project(&input)

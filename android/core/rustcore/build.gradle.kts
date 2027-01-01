@@ -145,6 +145,9 @@ tasks.withType<Test>().configureEach {
             .withPropertyName("linkRoutingPermissionTitleManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/tool_names_manifest.json"))
             .withPropertyName("toolNamesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/sidebar_usage_manifest.json"))
+            .withPropertyName("sidebarUsageManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        jvmArgs("-Xcheck:jni")
         filter {
             excludeTestsMatching("persona.core.rustcore.RustCoreBoundaryCostTest")
             excludeTestsMatching("persona.core.rustcore.KotlinCodecComparisonTest")

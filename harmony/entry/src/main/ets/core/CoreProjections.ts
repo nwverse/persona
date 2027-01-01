@@ -45,6 +45,10 @@ export interface CoreProjectionHooks {
   coreProjectTokenCount?: (input: string) => string;
   /** Optional tool display replay only. An empty string signals unavailability. */
   coreProjectToolNames?: (input: string) => string;
+  /** Off-thread replays only; the existing TypeScript readers still serve every page. */
+  coreProjectNavigation?: (input: string) => string;
+  coreProjectUsageWindows?: (input: string) => string;
+  coreProjectAgentNames?: (input: string) => string;
   coreProjectAnswer?: (input: string) => string;
   coreDisplayAnswer?: (label: string) => string;
   coreProjectStreamChunks?: (input: string) => string;
@@ -89,6 +93,9 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectCountsViews) next.coreProjectCountsViews = source.coreProjectCountsViews;
   if (source.coreProjectTokenCount) next.coreProjectTokenCount = source.coreProjectTokenCount;
   if (source.coreProjectToolNames) next.coreProjectToolNames = source.coreProjectToolNames;
+  if (source.coreProjectNavigation) next.coreProjectNavigation = source.coreProjectNavigation;
+  if (source.coreProjectUsageWindows) next.coreProjectUsageWindows = source.coreProjectUsageWindows;
+  if (source.coreProjectAgentNames) next.coreProjectAgentNames = source.coreProjectAgentNames;
   if (source.coreProjectAnswer) next.coreProjectAnswer = source.coreProjectAnswer;
   if (source.coreDisplayAnswer) next.coreDisplayAnswer = source.coreDisplayAnswer;
   if (source.coreProjectStreamChunks) next.coreProjectStreamChunks = source.coreProjectStreamChunks;
@@ -145,6 +152,9 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectCountsViews) merged.coreProjectCountsViews = hooks.coreProjectCountsViews;
   if (hooks.coreProjectTokenCount) merged.coreProjectTokenCount = hooks.coreProjectTokenCount;
   if (hooks.coreProjectToolNames) merged.coreProjectToolNames = hooks.coreProjectToolNames;
+  if (hooks.coreProjectNavigation) merged.coreProjectNavigation = hooks.coreProjectNavigation;
+  if (hooks.coreProjectUsageWindows) merged.coreProjectUsageWindows = hooks.coreProjectUsageWindows;
+  if (hooks.coreProjectAgentNames) merged.coreProjectAgentNames = hooks.coreProjectAgentNames;
   if (hooks.coreProjectAnswer) merged.coreProjectAnswer = hooks.coreProjectAnswer;
   if (hooks.coreDisplayAnswer) merged.coreDisplayAnswer = hooks.coreDisplayAnswer;
   if (hooks.coreProjectStreamChunks) merged.coreProjectStreamChunks = hooks.coreProjectStreamChunks;
@@ -210,6 +220,18 @@ export function projectTokenCountOrFallback<T>(input: string, decode: (json: str
 /** Replay only. A decoded null, empty subject or empty arguments array is a successful result. */
 export function projectToolNamesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectToolNames, input, decode, pureTS);
+}
+
+export function projectNavigationOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectNavigation, input, decode, pureTS);
+}
+
+export function projectUsageWindowsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectUsageWindows, input, decode, pureTS);
+}
+
+export function projectAgentNamesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectAgentNames, input, decode, pureTS);
 }
 
 export type LinkUrlClass = 'public' | 'private' | 'metadata' | 'invalid';

@@ -432,6 +432,9 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
     let kind: String = serde_json::from_str(frame.kind.get()).map_err(|_| "projection: kind is not a string")?;
     let kind = kind.as_str();
     match kind {
+        "navigation" => return persona_core::navigation::project_json(frame.input.get()).map_err(str::to_owned),
+        "usage_windows" => return persona_core::usage_windows::project_json(frame.input.get()).map_err(str::to_owned),
+        "agent_names" => return persona_core::agent_names::project_json(frame.input.get()).map_err(str::to_owned),
         "tool_names" => return persona_core::tool_names::project_json(frame.input.get()).map_err(str::to_owned),
         "model_names" => return persona_core::model_names::project_json(frame.input.get()).map_err(str::to_owned),
         "file_kinds" => return persona_core::file_kinds::project_json(frame.input.get()).map_err(str::to_owned),
