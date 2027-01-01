@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // Health (docs/assistant/health.md, #2691): the health space, apart from Persona's other conversations, like ChatGPT's Health. Its

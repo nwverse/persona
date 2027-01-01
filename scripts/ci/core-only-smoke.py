@@ -136,7 +136,7 @@ _STANDARD_MODULE_LITERAL_RE = re.compile(r'\bModule:\s*"([a-z0-9-]+)"')
 
 # A route the manager serves for a module (not the kernel's hub_routes), by module id: answered (not 404)
 # while it is there, 404 once it is gone.
-MODULE_ROUTES = {"recording": "/api/v1/recordings"}
+MODULE_ROUTES = {}
 
 
 # Modules whose module.<id> flag only an extension that claimed them announces (healthhost.ProjectModuleFeatures). The

@@ -2,9 +2,9 @@
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 lane="${1:-all}"
-usage='Usage: scripts/ci/server.sh [all|compile|build|build-compile|build-vet-1|build-vet-2|build-vet-3|build-vet-4|build-vet-5|build-vet-6|build-windows|build-windows-vet-1|build-windows-vet-2|build-windows-vet-3|build-windows-vet-4|build-windows-vet-5|build-windows-vet-6|build-tags|build-modules-1|build-modules-2|build-modules-3|build-modules-4|build-modules-5|build-modules-6|build-modules-7|build-modules-8|build-modules-9|build-modules-10|build-modules-test-1|build-modules-test-2|build-modules-test-3|build-modules-test-4|build-modules-test-5|build-modules-test-6|build-modules-test-7|build-modules-test-8|build-modules-test-9|build-modules-test-10|build-archguard|build-smoke|build-core-sample|build-schedule-sample|build-n1|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other]'
+usage='Usage: scripts/ci/server.sh [all|compile|build|build-compile|build-vet-1|build-vet-2|build-vet-3|build-vet-4|build-vet-5|build-vet-6|build-windows|build-windows-vet-1|build-windows-vet-2|build-windows-vet-3|build-windows-vet-4|build-windows-vet-5|build-windows-vet-6|build-tags|build-tags-darwin|build-modules-1|build-modules-2|build-modules-3|build-modules-4|build-modules-5|build-modules-6|build-modules-7|build-modules-8|build-modules-9|build-modules-10|build-modules-test-1|build-modules-test-2|build-modules-test-3|build-modules-test-4|build-modules-test-5|build-modules-test-6|build-modules-test-7|build-modules-test-8|build-modules-test-9|build-modules-test-10|build-archguard|build-smoke|build-core-sample|build-schedule-sample|build-n1|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other]'
 [ "$#" -le 1 ] || { printf '%s\n' "$usage" >&2; exit 2; }
-case "$lane" in all|compile|build|build-compile|build-vet-[1-6]|build-windows|build-windows-vet-[1-6]|build-tags|build-modules-[1-9]|build-modules-10|build-modules-test-[1-9]|build-modules-test-10|build-archguard|build-smoke|build-core-sample|build-schedule-sample|build-n1|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other) ;; *) printf 'Unknown server lane: %s\n%s\n' "$lane" "$usage" >&2; exit 2 ;; esac
+case "$lane" in all|compile|build|build-compile|build-vet-[1-6]|build-windows|build-windows-vet-[1-6]|build-tags|build-tags-darwin|build-modules-[1-9]|build-modules-10|build-modules-test-[1-9]|build-modules-test-10|build-archguard|build-smoke|build-core-sample|build-schedule-sample|build-n1|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other) ;; *) printf 'Unknown server lane: %s\n%s\n' "$lane" "$usage" >&2; exit 2 ;; esac
 # Go's build cache key holds each package's directory unless -trimpath is set: add it, so checkouts and worktrees
 # share compiled packages (#10614). The helper keeps the caller's GOFLAGS; vet clears -ldflags on its command line.
 GOFLAGS=$(sh scripts/test/go_trimpath.sh)
@@ -56,11 +56,23 @@ compile_steps() {
   compile_gofmt_step
 }
 
+build_tags_host_steps() {
+  # Throwaway compile check of release-tagged programs for the current Go target (-ldflags=-w skips DWARF without
+  # invalidating GOCACHE), followed by the tunnel tests exercising the tailscale.com subset in server/build-tags.txt.
+  # CI_BUILD_TAGS_PROCS optionally bounds `go build -p` on multi-pod shared heavy nodes (#52195).
+  ci_run 'Server programs with build-tags.txt' 600 bash -ec 'cd server; t="$(cat build-tags.txt)"; p=(); [ -n "${CI_BUILD_TAGS_PROCS:-}" ] && p=(-p "$CI_BUILD_TAGS_PROCS"); exec go build ${p[@]+"${p[@]}"} -ldflags=-w -tags "$t" ./cmd/...'
+  ci_run 'Tunnel tests with build-tags.txt' 300 bash -c 'cd server && go test -ldflags=-w -tags "$(cat build-tags.txt)" -count=1 -timeout=4m ./internal/buildtags/... ./internal/tunnel/...'
+}
+
+build_tags_darwin_step() {
+  # Throwaway darwin/arm64 cross-compile of release-tagged programs; runs in its own hosted lane (`build-tags-darwin`)
+  # with a dedicated Go build cache so host and darwin/arm64 builds never contend inside one pod (#52195).
+  ci_run 'Server programs with build-tags.txt (darwin/arm64)' 600 bash -ec 'cd server; t="$(cat build-tags.txt)"; p=(); [ -n "${CI_BUILD_TAGS_PROCS:-}" ] && p=(-p "$CI_BUILD_TAGS_PROCS"); exec env GOOS=darwin GOARCH=arm64 go build ${p[@]+"${p[@]}"} -ldflags=-w -tags "$t" ./cmd/...'
+}
+
 build_tags_steps() {
-  # Build release-tagged programs for the current Go target and darwin/arm64 concurrently, then run the tunnel tests
-  # exercising the tailscale.com subset selected by server/build-tags.txt.
-  ci_run 'Server programs with build-tags.txt' 600 bash -ec 'cd server; t="$(cat build-tags.txt)"; go build -tags "$t" ./cmd/... & p1=$!; GOOS=darwin GOARCH=arm64 go build -tags "$t" ./cmd/... & p2=$!; rc=0; wait "$p1" || rc=$?; wait "$p2" || rc=$?; exit "$rc"'
-  ci_run 'Tunnel tests with build-tags.txt' 300 bash -c 'cd server && go test -tags "$(cat build-tags.txt)" -count=1 -timeout=4m ./internal/buildtags/... ./internal/tunnel/...'
+  build_tags_host_steps
+  build_tags_darwin_step
 }
 
 build_smoke_steps() {
@@ -153,7 +165,11 @@ case "$lane" in
     ;;
 esac
 if [ "$lane" = build-tags ]; then
-  build_tags_steps
+  build_tags_host_steps
+  exit 0
+fi
+if [ "$lane" = build-tags-darwin ]; then
+  build_tags_darwin_step
   exit 0
 fi
 case "$lane" in
@@ -236,7 +252,7 @@ if [ "$lane" = all ] || [ "$lane" = node ]; then
   fi
   # Meeting recording (docs/architecture/core-and-modules.md "Recording"): left out, the server builds and the core's
   # tests of where it meets the extension pass (routes, capabilities and room tools absent; Core KB history reads stay).
-  if [ -d server/extensions/recording ]; then
+  if [ -f server/internal/modules/all/recording.go ]; then
     ci_run 'Server build without the recording module' 600 bash -c 'cd server && go build -tags persona_without_recording ./...'
     GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the recording module' 900 bash -c 'cd server && for t in persona_without_recording; do go test -tags "$t" -count=1 -timeout=6m ./internal/modules/all/... ./internal/assistant/meetingbook/... && go test -tags "$t" -count=1 -timeout=8m -run "Recording|Meeting|DayRecap|Evening|Minutes|Transcription|JustMe|Attendee|Bus|StartPath" ./internal/assistant/ ./internal/assistant/exttranscribe/ || exit 1; done'
   fi

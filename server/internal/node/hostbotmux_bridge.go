@@ -218,14 +218,14 @@ func (n *Node) botmuxThreads(agents []host.Agent) map[string]string {
 		best := map[string]hit{} // botmux id → its newest rollout
 		var pass *rolloutRound
 		var deadline time.Time
-		if kind == "codex" && n.codices != nil {
+		if kind == "codex" && n.codexPool != nil {
 			pass = newListRound().rollouts
 			pass.readHomesOf(n)
-			deadline = time.Now().Add(n.codexHomeListBudget())
+			deadline = time.Now().Add(n.CodexHomeListBudget())
 		}
 		for _, home := range homes {
 			var list []codexRollout
-			if kind == "codex" && n.codices != nil {
+			if kind == "codex" && n.codexPool != nil {
 				ok, absent, failure := n.codexHomeStatusWithFailure(home, deadline)
 				if !ok || absent {
 					if absent {
@@ -261,7 +261,7 @@ func (n *Node) botmuxThreads(agents []host.Agent) map[string]string {
 			}
 			id := h.thread
 			if kind == "codex" {
-				id = n.codexPublicID(h.home, id)
+				id = n.codexPool.PublicID(h.home, id)
 			}
 			out[a.PaneID] = id
 		}
@@ -271,11 +271,11 @@ func (n *Node) botmuxThreads(agents []host.Agent) map[string]string {
 
 // botmuxCodexHomes are the Codex homes this node reads (codex_registry.go), ~/.codex among them.
 func (n *Node) botmuxCodexHomes() []string {
-	if n.codices == nil {
+	if n.codexPool == nil {
 		return []string{n.codexHome()}
 	}
 	var homes []string
-	for _, h := range append(n.codexInventory().Homes, n.codexHome()) {
+	for _, h := range append(n.codexPool.Inventory().Homes, n.codexHome()) {
 		if h = canonicalCodexHome(h, n.home); h != "" && !slices.Contains(homes, h) {
 			homes = append(homes, h)
 		}
@@ -363,8 +363,8 @@ func (n *Node) applyBotmux(ctx context.Context, sessionID string, f *transcript.
 }
 
 func (n *Node) botmuxTranscriptID(sessionID string) string {
-	if source, ok := n.codexSource(sessionID); ok {
-		return source.thread
+	if source, ok := n.codexPool.Source(sessionID); ok {
+		return source.Thread()
 	}
 	return sessionID
 }

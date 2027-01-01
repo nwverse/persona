@@ -172,3 +172,23 @@ func EffectiveScopeMatches(machine, dir, repo, project, todoProject string, scra
 
 	return false
 }
+
+// SameDirectoryMatch reports whether one of the active agent locations runs on the same machine and in the exact
+// directory as the task, including host directories such as a home or "/". It is an identity signal, not a generic
+// similarity hint; the caller still requires the same title and a running Agent.
+func SameDirectoryMatch(machine, dir string, agents []Location, sameMachine func(string, string) bool) bool {
+	taskMachine := strings.TrimSpace(machine)
+	taskDir := cleanScopePath(dir)
+	if taskMachine == "" || taskDir == "" {
+		return false
+	}
+	for _, a := range agents {
+		if a.machine == "" || !sameMachine(taskMachine, a.machine) {
+			continue
+		}
+		if cleanScopePath(a.dir) == taskDir {
+			return true
+		}
+	}
+	return false
+}

@@ -10,23 +10,26 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
+	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // guestCaller reports whether the socket peer runs inside a guest process tree.
 func (n *Node) guestCaller(c net.Conn) bool {
 	guests := n.guests(nil)
-	if guests.Caller(n.assistantCaller(c)) {
+	if guests.Caller(n.assistantCallers().AssistantCaller(c)) {
 		return true
 	}
 	if c == nil || n.runtimes == nil {
 		return false
 	}
-	pid, err := peerPID(c)
+	pid, err := localrpc.PeerPID(c)
 	if err != nil {
 		return false
 	}
-	id, _, ok := n.runtimeWorkerSessionInLine(lineage(pid, parentPID), nil, parentPID)
+	id, _, ok := n.assistantCallers().RuntimeWorkerSessionInLine(toolgate.Lineage(pid, parentPID), nil, parentPID)
 	return guests.Caller(id, ok)
 }
 
@@ -36,27 +39,27 @@ func (n *Node) sessionPeer(c net.Conn) bool {
 	if c == nil {
 		return false
 	}
-	pid, err := peerPID(c)
+	pid, err := localrpc.PeerPID(c)
 	if err != nil {
 		return false
 	}
-	line := lineage(pid, parentPID)
-	if _, ok := assistantIn(line, n.localAssistantRoots()); ok || slices.ContainsFunc(line[1:], func(pid int) bool {
+	line := toolgate.Lineage(pid, parentPID)
+	if _, ok := runtimeextras.FirstMapMatch(line, n.assistantCallers().LocalAssistantRoots()); ok || slices.ContainsFunc(line[1:], func(pid int) bool {
 		_, ok := n.liveClaudeForPID(pid)
-		return ok || len(n.panesForKnownPID(pid)) > 0
+		return ok || len(n.agentCallers().PanesForKnownPID(pid)) > 0
 	}) {
 		return true
 	}
-	if n.runtimes == nil || n.runtimes.assistantIn(line) != nil {
+	if n.runtimes == nil || n.runtimes.AssistantIn(line) != nil {
 		return n.runtimes != nil
 	}
-	_, _, worker := n.runtimeWorkerSessionInLine(line, nil, parentPID)
+	_, _, worker := n.assistantCallers().RuntimeWorkerSessionInLine(line, nil, parentPID)
 	return worker
 }
 
 func (n *Node) guestOrUnloadedAssistantSockCaller(ctx context.Context, c net.Conn) bool {
 	kept := func() bool {
-		return n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) || n.sessionFlags().VisitorCommand(n.requestOf(c, 1))
+		return n.guestCaller(c) || n.assistantCallers().ClosedRuntimeWorkerCaller(c) || n.sessionFlags().VisitorCommand(n.requestOf(c, 1))
 	}
 	if kept() {
 		return true
@@ -70,14 +73,14 @@ func (n *Node) guestOrUnloadedAssistantSockCaller(ctx context.Context, c net.Con
 // localGuestLauncherBootstrap decides whether c is the initial managed-launcher bootstrap of a local guest and returns its
 // process.
 func (n *Node) localGuestLauncherBootstrap(ctx context.Context, c net.Conn, launcherName string) (*nodeassistant.Process, bool) {
-	if c == nil || strings.TrimSpace(launcherName) == "" || n.awaitStateLoaded(ctx) != nil || n.closedRuntimeWorkerCaller(c) {
+	if c == nil || strings.TrimSpace(launcherName) == "" || n.awaitStateLoaded(ctx) != nil || n.assistantCallers().ClosedRuntimeWorkerCaller(c) {
 		return nil, false
 	}
-	pid, err := peerPID(c)
+	pid, err := localrpc.PeerPID(c)
 	if err != nil {
 		return nil, false
 	}
-	id, local, ok := n.assistantOriginInLine(lineage(pid, parentPID), parentPID)
+	id, local, ok := n.assistantCallers().AssistantOriginInLine(toolgate.Lineage(pid, parentPID), parentPID)
 	if !ok || !local || id == "" {
 		return nil, false
 	}
@@ -86,8 +89,8 @@ func (n *Node) localGuestLauncherBootstrap(ctx context.Context, c net.Conn, laun
 
 // requestOf is visitorIn for the peer process or its parents alone.
 func (n *Node) requestOf(c net.Conn, from int) (session string, unsure []string) {
-	if pid, err := peerPID(c); err == nil {
-		return n.visitorIn(lineage(pid, parentPID), from, 0)
+	if pid, err := localrpc.PeerPID(c); err == nil {
+		return n.visitorIn(toolgate.Lineage(pid, parentPID), from, 0)
 	}
 	return "", nil
 }
@@ -104,7 +107,7 @@ func (n *Node) visitorIn(line []int, from, self int) (session string, unsure []s
 		above = origins.Below(above, nodeLineage(), self)
 		session, unsure = origins.Attribute(above, n.sessionsInLine(above))
 	}
-	return origins.Left(session, unsure, line, func(pid int) bool { return len(n.panesForKnownPID(pid)) > 0 })
+	return origins.Left(session, unsure, line, func(pid int) bool { return len(n.agentCallers().PanesForKnownPID(pid)) > 0 })
 }
 
 func (n *Node) visitorOrigins() assistantguest.Origins {
@@ -121,7 +124,7 @@ func (n *Node) visitorOrigins() assistantguest.Origins {
 		if listed {
 			runtime = h.id()
 			supported = n.runtimeSupportsGuest(h)
-			pid = runtimeConnPID(h)
+			pid, _ = n.runtimes.HostStatus(h)
 		}
 		if origins.Isolated(listed, supported, runtime, func() (alone bool) {
 			n.runtimes.VisitorsStart(func(p *nodekit.SessionProcesses, id string) { alone = p.Alone(id) }, id)
@@ -142,7 +145,7 @@ func (n *Node) visitorOrigins() assistantguest.Origins {
 // only until the visitor owner has enough evidence to identify the peer.
 func (n *Node) sessionsInLine(line []int) iter.Seq2[string, bool] {
 	return func(yield func(string, bool) bool) {
-		roots := n.localAssistantRoots()
+		roots := n.assistantCallers().LocalAssistantRoots()
 		for _, pid := range line {
 			if !yield(roots[pid], false) {
 				return
@@ -150,18 +153,18 @@ func (n *Node) sessionsInLine(line []int) iter.Seq2[string, bool] {
 			if c, ok := n.liveClaudeForPID(pid); ok && !yield(c.SessionID, false) {
 				return
 			}
-			for _, pane := range n.panesForKnownPID(pid) {
+			for _, pane := range n.agentCallers().PanesForKnownPID(pid) {
 				if !yield(n.paneCaller(pane), false) {
 					return
 				}
 			}
 		}
-		if id, _, ok := n.runtimeWorkerSessionInLine(line, nil, parentPID); ok && !yield(id, false) {
+		if id, _, ok := n.assistantCallers().RuntimeWorkerSessionInLine(line, nil, parentPID); ok && !yield(id, false) {
 			return
 		}
 		if n.state != nil {
 			for id := range n.state.Visitors() {
-				if a, runs := n.agent(id); runs && n.paneMatchesHostProcesses(context.Background(), a.PaneID, line) && !yield(id, true) {
+				if a, runs := n.agent(id); runs && n.agentCallers().PaneMatchesHostProcesses(context.Background(), a.PaneID, line) && !yield(id, true) {
 					return
 				}
 			}
@@ -183,7 +186,7 @@ func (n *Node) bindRequest(ctx context.Context, c net.Conn, req *sockRequest) bo
 	id, unsure := n.requestOf(c, 0)
 	id, ok := assistantguest.Binding(req.SessionID, id, unsure)
 	if id != "" {
-		assistantguest.Bind(req, id, n.paneCaller(req.Pane), n.taskCodexCaller(req.CodexThreadID))
+		assistantguest.Bind(req, id, n.paneCaller(req.Pane), n.agentCallers().TaskCodexCaller(req.CodexThreadID))
 	}
 	return ok
 }
@@ -194,8 +197,8 @@ func (n *Node) runtimeMayAsk(ctx context.Context, h *runtimeConn, session string
 	if n.awaitStateLoaded(ctx) != nil {
 		return false
 	}
-	pid := runtimeConnPID(h)
-	id, unsure := n.visitorIn(lineage(pid, parentPID), 0, pid)
+	pid, _ := n.runtimes.HostStatus(h)
+	id, unsure := n.visitorIn(toolgate.Lineage(pid, parentPID), 0, pid)
 	if !assistantguest.CanAsk(id, unsure, session, func(id string) bool { return n.runtimes.owns(h, id) }) {
 		return false
 	}

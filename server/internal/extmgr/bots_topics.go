@@ -709,7 +709,7 @@ var errBotReplyChat = &rpc.Error{Code: assistantwire.CodeChatDenied, Message: "f
 // parent's chat whatever chat_id says. It returns that chat. The chat is the one remembered for the message, else the
 // open platform's answer (read again by the client when it is busy or the network blips; then remembered, if it is a
 // chat the bot may use). A parent that is withdrawn or deleted cannot be replied to at all, so the send falls back to
-// the chat the call names (replyOrSend), which botSendChat checked: the chat returned is "" then. A chat that cannot be
+// the chat the call names (botguard.ReplyOrSend), which botSendChat checked: the chat returned is "" then. A chat that cannot be
 // told is refused. With no parent there is nothing to check.
 func (h *Manager) checkReplyParent(ctx context.Context, api botport.Client, set FeishuBotSettings, replyTo string) (string, error) {
 	if replyTo == "" {

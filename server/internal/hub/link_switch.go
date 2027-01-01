@@ -293,7 +293,7 @@ func (h *Hub) holdLinkSwitch(ctx context.Context, mids ...string) (func(), error
 func (h *Hub) holdManagerLinkSwitch(ctx context.Context, id string) (func(), error) {
 	var mids []string
 	for _, mc := range h.knownEntries() {
-		if h.entryOwner(mc.ID) == id {
+		if h.reg().EntryOwner(mc.ID) == id {
 			mids = append(mids, mc.ID)
 		}
 	}
@@ -369,8 +369,7 @@ func (h *Hub) beginLinkSwitch(ctx context.Context, c *busConn, p devicewire.Link
 	}
 	// Ordinary pairing checks the entry under this lock. Keep its temporary
 	// Link kind private until the audit commits or undo restores SSH.
-	h.machineAdd.Lock()
-	defer h.machineAdd.Unlock()
+	defer h.reg().BeginSwitchCommit()()
 	if err := ctx.Err(); err != nil {
 		return devicewire.LinkSwitchBegun{}, err
 	}
@@ -440,7 +439,7 @@ func (h *Hub) beginFailed(ctx context.Context, c *busConn, mid string, run *link
 // linkSwitchReady refuses a begin the hub cannot do now (devicewire's LinkSwitchCode*). The machine's switch is held.
 func (h *Hub) linkSwitchReady(ctx context.Context, c *busConn, p devicewire.LinkSwitchBegin, op string) error {
 	mid := p.MachineID
-	if mid == "" || h.ownsMachine(c, mid) != nil {
+	if mid == "" || h.reg().OwnsMachine(c, mid) != nil {
 		return linkSwitchNoMachine()
 	}
 	mc := h.knownEntry(mid)
@@ -529,7 +528,7 @@ func (h *Hub) endLinkSwitch(ctx context.Context, c *busConn, p devicewire.LinkSw
 	if err != nil {
 		return err
 	}
-	moved := h.ownsMachine(c, mid) != nil
+	moved := h.reg().OwnsMachine(c, mid) != nil
 	if moved {
 		// A former owner may revoke only its own latest, explicitly identified pairing credential.
 		if !rollBack || !st.known || !st.latest || st.manager != c.managerID() || p.PairHash != "" && p.PairHash != st.pairHash {
@@ -580,8 +579,7 @@ func (h *Hub) endLinkSwitch(ctx context.Context, c *busConn, p devicewire.LinkSw
 		}
 	} else {
 		step = switchRolledBack
-		h.machineAdd.Lock()
-		defer h.machineAdd.Unlock()
+		defer h.reg().BeginSwitchRollback()()
 		revoked, err := h.revokeLinkSwitch(ctx, mid, st.pairHash)
 		if err != nil {
 			return err
@@ -718,9 +716,9 @@ func (h *Hub) adminLinkSwitchRoutes(mux *http.ServeMux) {
 
 func (h *Hub) adminLinkSwitchDeps() httpauth.AdminLinkSwitchDeps {
 	return httpauth.AdminLinkSwitchDeps{
-		Owner:          h.machineOwner,
+		Owner:          h.reg().MachineOwner,
 		WaitForDevices: h.waitDevicesFor,
-		LocalMachine:   func(mid string) bool { return h.localMachine(mid) != nil },
+		LocalMachine:   func(mid string) bool { return h.reg().MachineByID(mid) != nil },
 		Forward:        h.forwardAdminHTTP,
 	}
 }

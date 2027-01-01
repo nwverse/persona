@@ -305,7 +305,7 @@
         {"file": "server/internal/assistant/profile_write.go", "match": "literal", "value": "in.TasksKernel", "count": 2},
         {"file": "server/internal/assistant/profile_write.go", "match": "literal", "value": "in.ExpectedTasksKernel", "count": 1},
         {"file": "server/internal/assistant/settings/labs_seen.go", "match": "literal", "value": "tasks_kernel_graduated", "count": 1},
-        {"file": "server/internal/assistant/profile_write.go", "match": "literal", "value": "jsonHasKey(raw, \"tasks_kernel\")", "count": 1},
+        {"file": "server/internal/assistant/profile_write.go", "match": "literal", "value": "settings.HasPatchKey(raw, \"tasks_kernel\")", "count": 1, "moved_from": {"file": "server/internal/assistant/profile_write.go", "match": "literal", "value": "jsonHasKey(raw, \"tasks_kernel\")", "count": 1}},
         {"file": "server/internal/assistant/settings/labs_seen.go", "match": "symbol", "value": "expectedTasksKernel", "count": 3}
       ],
       "consumers": [
@@ -2225,6 +2225,27 @@
         {"match": "symbol", "value": "submitWithWorkoutTask"}
       ],
       "evidence": [],
+      "state": "deprecated",
+      "removed_in": ""
+    }
+,
+    {
+      "id": "task-workspace.legacy-direction-okr-get",
+      "kind": "api",
+      "requires": {"evidence": ["historical-versions", "external-consumers", "client-replacement"]},
+      "providers": [
+        {"file": "server/internal/modules/task-workspace/module.json", "match": "route", "value": "GET /api/v1/modules/task-workspace/okr/directions/{id}", "count": 1},
+        {"file": "server/internal/assistantwire/task_workspace.go", "match": "literal", "value": "/okr/directions/{id}", "count": 1}
+      ],
+      "consumers": [
+        {"match": "route", "value": "GET /api/v1/modules/task-workspace/okr/directions/{id}"}
+      ],
+      "evidence": [
+        {"check": "historical-versions", "url": "https://github.com/nwverse/persona/blob/main/apple/Packages/TasksKernel/Sources/TaskWorkspace/TaskWorkspaceClient.swift"},
+        {"check": "external-consumers", "url": "https://github.com/nwverse/persona/blob/main/android/module/task-workspace/src/main/kotlin/persona/module/taskworkspace/TaskWorkspaceApi.kt"},
+        {"check": "client-replacement", "url": "https://github.com/nwverse/persona/issues/51120"},
+        {"check": "external-consumers", "url": "https://github.com/nwverse/persona/blob/main/scripts/mock/direction_okr_mock.py"}
+      ],
       "state": "deprecated",
       "removed_in": ""
     }

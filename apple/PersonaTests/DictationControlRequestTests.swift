@@ -3,6 +3,7 @@ import PersonaAssistant
 import SwiftUI
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Dictate to Persona's navigation and one-shot request, with no network or microphone (`FakeHub`, `FakeDictation`).
 @MainActor @Suite(.serialized) struct DictationControlRequestTests {

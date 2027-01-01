@@ -736,3 +736,394 @@ func TestPropertyCardExtractV2BoundsAndUTF8(t *testing.T) {
 		}
 	})
 }
+
+func TestExtractCardTablePersonsColumnExplicitNamesAndOpaqueRedaction(t *testing.T) {
+	card := map[string]any{
+		"schema": "2.0",
+		"body": map[string]any{
+			"elements": []any{
+				map[string]any{
+					"tag": "table",
+					"columns": []any{
+						map[string]any{"name": "task", "display_name": "Task", "data_type": "text"},
+						map[string]any{"name": "owners", "display_name": "Owners", "data_type": "persons"},
+						map[string]any{"name": "reviewer", "display_name": "Reviewer", "data_type": "persons"},
+					},
+					"rows": []any{
+						map[string]any{
+							"task": "Ship release",
+							"owners": []any{
+								map[string]any{"user_name": "Alice"},
+								map[string]any{"id": "ou_test_unknown", "name": "Bob"},
+								map[string]any{"id": map[string]any{"open_id": "ou_test_carol", "user_name": "Carol"}},
+								map[string]any{"user_name": map[string]any{"tag": "plain_text", "content": "Dana"}},
+							},
+							"reviewer": map[string]any{"user_name": "ou_test_bad", "name": "Eve"},
+						},
+						map[string]any{
+							"task": "Scrub opaque names",
+							"owners": []any{
+								map[string]any{"name": "ou_test_leak"},
+								map[string]any{"user_name": "ON_TEST_LEAK"},
+								map[string]any{"user_name": "cli_test_app"},
+								map[string]any{"id": map[string]any{"open_id": "ou_test_nested", "name": "Ou_Test_Nested_Leak"}},
+								"ou_test_raw_str",
+							},
+							"reviewer": map[string]any{"id": "ou_test_frank", "user_name": "Frank Explicit"},
+						},
+						map[string]any{
+							"task":     "Nested mention override",
+							"owners":   map[string]any{"id": map[string]any{"open_id": "ou_test_carol"}, "name": "Carol Fallback"},
+							"reviewer": map[string]any{"id": map[string]any{"open_id": "ou_test_carol", "user_name": "Carol Inner"}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	raw, err := json.Marshal(card)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("without mention map preserves explicit visible names and suppresses opaque IDs", func(t *testing.T) {
+		text, cov, reason := ExtractCardText(raw)
+		if cov != CardCoverageFull || reason != "" {
+			t.Fatalf("coverage = (%q, %q), want (full, \"\")", cov, reason)
+		}
+		want := strings.Join([]string{
+			"Task | Owners | Reviewer",
+			"Ship release | Alice, Bob, Carol, Dana | Eve",
+			"Scrub opaque names | Frank Explicit",
+			"Nested mention override | Carol Fallback | Carol Inner",
+		}, "\n")
+		if text != want {
+			t.Fatalf("ExtractCardText =\n%s\n\nwant:\n%s", text, want)
+		}
+		for _, leaked := range []string{
+			"ou_test_", "ON_TEST_", "cli_test_", "Ou_Test_",
+		} {
+			if strings.Contains(text, leaked) {
+				t.Fatalf("opaque person ID leaked (%s) in:\n%s", leaked, text)
+			}
+		}
+
+		body := ExtractCardBodyText(card)
+		wantBody := strings.Join([]string{
+			"Ship release",
+			"Alice",
+			"Bob",
+			"Carol",
+			"Dana",
+			"Eve",
+			"Scrub opaque names",
+			"Frank Explicit",
+			"Nested mention override",
+			"Carol Fallback",
+			"Carol Inner",
+		}, "\n")
+		if body != wantBody {
+			t.Fatalf("ExtractCardBodyText =\n%s\n\nwant:\n%s", body, wantBody)
+		}
+	})
+
+	t.Run("mention display name takes precedence over explicit names", func(t *testing.T) {
+		mentions := [][4]string{
+			{"@_user_1", "ou_test_carol", "open_id", "Carol Mention"},
+			{"@_user_2", "ou_test_frank", "open_id", "Frank Mention"},
+		}
+		got := extractMessageTextWithMentions(raw, mentions)
+		want := strings.Join([]string{
+			"Task | Owners | Reviewer",
+			"Ship release | Alice, Bob, Carol Mention, Dana | Eve",
+			"Scrub opaque names | Frank Mention",
+			"Nested mention override | Carol Mention | Carol Mention",
+		}, "\n")
+		if got != want {
+			t.Fatalf("extractMessageTextWithMentions =\n%s\n\nwant:\n%s", got, want)
+		}
+		for _, leaked := range []string{
+			"ou_test_", "ON_TEST_", "cli_test_", "Ou_Test_",
+		} {
+			if strings.Contains(got, leaked) {
+				t.Fatalf("opaque person ID leaked (%s) in:\n%s", leaked, got)
+			}
+		}
+	})
+}
+
+func TestExtractCardTableOptionsColumnSuppressesUnresolvedScalarsWhenDefined(t *testing.T) {
+	t.Run("column with options definitions suppresses unresolved scalar and map keys", func(t *testing.T) {
+		card := map[string]any{
+			"schema": "2.0",
+			"body": map[string]any{
+				"elements": []any{
+					map[string]any{
+						"tag": "table",
+						"columns": []any{
+							map[string]any{"name": "item", "display_name": "Item", "data_type": "text"},
+							map[string]any{
+								"name":         "status",
+								"display_name": "Status",
+								"data_type":    "options",
+								"options": []any{
+									map[string]any{"name": "opt_1", "text": "Approved"},
+									map[string]any{"value": "opt_2", "text": "Pending"},
+									map[string]any{"value": float64(1), "text": "Tier 1"},
+									map[string]any{"value": false, "text": "Disabled"},
+								},
+							},
+						},
+						"rows": []any{
+							map[string]any{"item": "stale string", "status": "opt_stale"},
+							map[string]any{"item": "stale number", "status": float64(999)},
+							map[string]any{"item": "stale bool", "status": true},
+							map[string]any{"item": "matched number and bool", "status": []any{float64(1), false, float64(2), true}},
+							map[string]any{
+								"item": "mixed array",
+								"status": []any{
+									"opt_1",
+									"opt_stale_arr",
+									float64(888),
+									true,
+									map[string]any{"value": "opt_2"},
+									map[string]any{"key": "opt_stale_map"},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+
+		raw, err := json.Marshal(card)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text, cov, reason := ExtractCardText(raw)
+		if cov != CardCoverageFull || reason != "" {
+			t.Fatalf("coverage = (%q, %q), want (full, \"\")", cov, reason)
+		}
+		want := strings.Join([]string{
+			"Item | Status",
+			"stale string",
+			"stale number",
+			"stale bool",
+			"matched number and bool | Tier 1, Disabled",
+			"mixed array | Approved, Pending",
+		}, "\n")
+		if text != want {
+			t.Fatalf("ExtractCardText =\n%s\n\nwant:\n%s", text, want)
+		}
+		for _, leaked := range []string{"opt_stale", "999", "888", "true", "opt_stale_arr", "opt_stale_map"} {
+			if strings.Contains(text, leaked) {
+				t.Fatalf("unresolved option scalar/key leaked (%s) in:\n%s", leaked, text)
+			}
+		}
+
+		body := ExtractCardBodyText(card)
+		wantBody := strings.Join([]string{
+			"stale string",
+			"stale number",
+			"stale bool",
+			"matched number and bool",
+			"Tier 1",
+			"Disabled",
+			"mixed array",
+			"Approved",
+			"Pending",
+		}, "\n")
+		if body != wantBody {
+			t.Fatalf("ExtractCardBodyText =\n%s\n\nwant:\n%s", body, wantBody)
+		}
+	})
+
+	t.Run("column without options definitions falls back to raw scalar text", func(t *testing.T) {
+		card := map[string]any{
+			"schema": "2.0",
+			"body": map[string]any{
+				"elements": []any{
+					map[string]any{
+						"tag": "table",
+						"columns": []any{
+							map[string]any{"name": "tag_col", "display_name": "Tag", "data_type": "options"},
+							map[string]any{"name": "empty_opts", "display_name": "EmptyOpts", "data_type": "options", "options": []any{}},
+						},
+						"rows": []any{
+							map[string]any{"tag_col": "Open", "empty_opts": float64(42)},
+							map[string]any{"tag_col": true, "empty_opts": []any{"Draft", float64(7), false}},
+						},
+					},
+				},
+			},
+		}
+
+		raw, err := json.Marshal(card)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text, cov, reason := ExtractCardText(raw)
+		if cov != CardCoverageFull || reason != "" {
+			t.Fatalf("coverage = (%q, %q), want (full, \"\")", cov, reason)
+		}
+		want := strings.Join([]string{
+			"Tag | EmptyOpts",
+			"Open | 42",
+			"true | Draft, 7, false",
+		}, "\n")
+		if text != want {
+			t.Fatalf("ExtractCardText =\n%s\n\nwant:\n%s", text, want)
+		}
+	})
+}
+
+func TestPropertyCardExtractTablePersonsAndOptions(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		mappedID := fmt.Sprintf("ou_test_map_%d", rapid.IntRange(1000, 999999).Draw(t, "mappedID"))
+		mappedName := fmt.Sprintf("MentionUser_%d", rapid.IntRange(1000, 999999).Draw(t, "mappedName"))
+		explicitName1 := fmt.Sprintf("ExplicitUserA_%d", rapid.IntRange(1000, 999999).Draw(t, "explicitName1"))
+		explicitName2 := fmt.Sprintf("ExplicitUserB_%d", rapid.IntRange(1000, 999999).Draw(t, "explicitName2"))
+		explicitName3 := fmt.Sprintf("ExplicitUserC_%d", rapid.IntRange(1000, 999999).Draw(t, "explicitName3"))
+
+		opaquePrefix := rapid.SampledFrom([]string{"ou_test_", "OU_TEST_", "on_test_", "ON_TEST_", "cli_test_", "CLI_TEST_"}).Draw(t, "opaquePrefix")
+		opaque1 := fmt.Sprintf("%sleak1_%d", opaquePrefix, rapid.IntRange(1000, 999999).Draw(t, "opaque1"))
+		opaque2 := fmt.Sprintf("%sleak2_%d", rapid.SampledFrom([]string{"ou_test_", "on_test_", "cli_test_"}).Draw(t, "opaquePrefix2"), rapid.IntRange(1000, 999999).Draw(t, "opaque2"))
+		opaque3 := fmt.Sprintf("%sleak3_%d", rapid.SampledFrom([]string{"OU_test_", "On_test_", "Cli_test_"}).Draw(t, "opaquePrefix3"), rapid.IntRange(1000, 999999).Draw(t, "opaque3"))
+
+		optKey1 := fmt.Sprintf("opt_k1_%d", rapid.IntRange(1000, 999999).Draw(t, "optKey1"))
+		optLabel1 := fmt.Sprintf("OptVisibleA_%d", rapid.IntRange(1000, 999999).Draw(t, "optLabel1"))
+		optKey2 := fmt.Sprintf("opt_k2_%d", rapid.IntRange(1000, 999999).Draw(t, "optKey2"))
+		optLabel2 := fmt.Sprintf("OptVisibleB_%d", rapid.IntRange(1000, 999999).Draw(t, "optLabel2"))
+
+		staleStrKey := fmt.Sprintf("opt_stale_%d", rapid.IntRange(1000, 999999).Draw(t, "staleStrKey"))
+		// Use a 7-digit integer so staleNumStr can never appear as a substring of 4..6-digit visible token suffixes.
+		staleNum := rapid.IntRange(7000000, 7999999).Draw(t, "staleNum")
+		staleNumStr := fmt.Sprintf("%d", staleNum)
+		staleBool := rapid.Bool().Draw(t, "staleBool")
+		staleMapKey := fmt.Sprintf("opt_map_stale_%d", rapid.IntRange(1000, 999999).Draw(t, "staleMapKey"))
+
+		fallbackScalar := fmt.Sprintf("RawFallback_%d", rapid.IntRange(1000, 999999).Draw(t, "fallbackScalar"))
+		useTextObjName := rapid.Bool().Draw(t, "useTextObjName")
+		useMapOptions := rapid.Bool().Draw(t, "useMapOptions")
+
+		var explicitNameVal any = explicitName1
+		if useTextObjName {
+			explicitNameVal = map[string]any{"tag": "plain_text", "content": explicitName1}
+		}
+
+		var definedOptions any
+		if useMapOptions {
+			definedOptions = map[string]any{
+				optKey1: optLabel1,
+				optKey2: map[string]any{"text": map[string]any{"content": optLabel2}},
+			}
+		} else {
+			definedOptions = []any{
+				map[string]any{"name": optKey1, "text": optLabel1},
+				map[string]any{"value": optKey2, "label": map[string]any{"tag": "plain_text", "content": optLabel2}},
+			}
+		}
+
+		card := map[string]any{
+			"schema": "2.0",
+			"body": map[string]any{
+				"elements": []any{
+					map[string]any{
+						"tag": "table",
+						"columns": []any{
+							map[string]any{"name": "owners", "display_name": "Owners", "data_type": "persons"},
+							map[string]any{"name": "status", "display_name": "Status", "data_type": "options", "options": definedOptions},
+							map[string]any{"name": "free_opt", "display_name": "FreeOpt", "data_type": "options"},
+						},
+						"rows": []any{
+							map[string]any{
+								"owners": []any{
+									mappedID,
+									map[string]any{"user_name": explicitNameVal},
+									map[string]any{"id": opaque1, "name": explicitName2},
+									map[string]any{"id": map[string]any{"open_id": opaque2, "user_name": explicitName3}},
+									map[string]any{"name": opaque1},
+									map[string]any{"user_name": opaque2},
+									map[string]any{"id": map[string]any{"open_id": opaque3, "name": opaque3}},
+									opaque3,
+								},
+								"status": []any{
+									optKey1,
+									staleStrKey,
+									float64(staleNum),
+									staleBool,
+									map[string]any{"value": optKey2},
+									map[string]any{"key": staleMapKey},
+								},
+								"free_opt": fallbackScalar,
+							},
+						},
+					},
+				},
+			},
+		}
+
+		raw, err := json.Marshal(card)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mentions := [][4]string{
+			{"@_user_1", mappedID, "open_id", mappedName},
+		}
+
+		out1 := extractMessageTextWithMentions(raw, mentions)
+		out2 := extractMessageTextWithMentions(raw, mentions)
+		if out1 != out2 {
+			t.Fatalf("non-deterministic output:\n1: %q\n2: %q", out1, out2)
+		}
+		if !utf8.ValidString(out1) {
+			t.Fatalf("output is not valid UTF-8")
+		}
+		if gotRunes := utf8.RuneCountInString(out1); gotRunes > maxCardExtractRunes {
+			t.Fatalf("output exceeded maxCardExtractRunes: %d > %d", gotRunes, maxCardExtractRunes)
+		}
+
+		// (1) ZERO opaque ID sentinels leak.
+		for _, leaked := range []string{mappedID, opaque1, opaque2, opaque3} {
+			if strings.Contains(out1, leaked) {
+				t.Fatalf("opaque person ID sentinel %q leaked in:\n%s", leaked, out1)
+			}
+		}
+		// (2) ZERO unresolved option key sentinels leak when len(optionLabels) > 0.
+		for _, leaked := range []string{optKey1, optKey2, staleStrKey, staleNumStr, fmt.Sprintf("%t", staleBool), staleMapKey} {
+			if strings.Contains(out1, leaked) {
+				t.Fatalf("unresolved/internal option sentinel %q leaked in:\n%s", leaked, out1)
+			}
+		}
+		// (3) All non-opaque explicit visible person names, mention-mapped names, matched option labels,
+		// and undefined-options raw fallback scalar are preserved.
+		for _, want := range []string{mappedName, explicitName1, explicitName2, explicitName3, optLabel1, optLabel2, fallbackScalar} {
+			if !strings.Contains(out1, want) {
+				t.Fatalf("expected visible token %q missing from:\n%s", want, out1)
+			}
+		}
+
+		// Verify ExtractCardText (without mentions) and ExtractCardBodyText uphold the same leak & preservation invariants.
+		textNoMentions, cov, reason := ExtractCardText(raw)
+		if cov != CardCoverageFull || reason != "" {
+			t.Fatalf("ExtractCardText coverage = (%q, %q), want (full, \"\")", cov, reason)
+		}
+		if !utf8.ValidString(textNoMentions) || utf8.RuneCountInString(textNoMentions) > maxCardExtractRunes {
+			t.Fatalf("ExtractCardText invalid UTF-8 or rune overflow")
+		}
+		body := ExtractCardBodyText(card)
+		for _, checkOut := range []string{textNoMentions, body} {
+			for _, leaked := range []string{mappedID, opaque1, opaque2, opaque3, optKey1, optKey2, staleStrKey, staleNumStr, fmt.Sprintf("%t", staleBool), staleMapKey} {
+				if strings.Contains(checkOut, leaked) {
+					t.Fatalf("sentinel %q leaked in:\n%s", leaked, checkOut)
+				}
+			}
+			for _, want := range []string{explicitName1, explicitName2, explicitName3, optLabel1, optLabel2, fallbackScalar} {
+				if !strings.Contains(checkOut, want) {
+					t.Fatalf("expected visible token %q missing from:\n%s", want, checkOut)
+				}
+			}
+		}
+	})
+}

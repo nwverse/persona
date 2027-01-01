@@ -20,7 +20,7 @@ func TestChildCompletionDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = append(h.machines, m), m
+	h.reg().AddRosterMachine("box", m)
 	connectAssistant(t, h)
 	app := &client{device: "phone", out: make(chan []byte, 1024)}
 	h.onClientMessage(context.Background(), app, []byte(`{"type":"client_hello","features":["ws_notify"]}`))

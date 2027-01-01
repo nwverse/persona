@@ -439,7 +439,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	}
 	var pendingGuest *runtimereg.PendingToken[*runtimeConn]
 	if visitorIsolated {
-		visitorTools := assistantguest.VisitorRuntimeTools(n.discoverMCP, ctx, cmp.Or(p.Resume, p.SessionID), false)
+		visitorTools := assistantguest.VisitorRuntimeTools(n.catalog().Discover, ctx, cmp.Or(p.Resume, p.SessionID), false)
 		pendingGuest = n.beginRuntimeGuestPolicy(h, params, sessionassistant.GuestVisitor, visitorTools, cmp.Or(p.Launcher, agyAgent), p.Cwd, assistantguest.VisitorAgentRoom, p.Resume, true)
 		pendingGuest.SetVisitorBinding(nodekit.ConfirmVisitor(ctx, n.peer))
 		defer n.runtimes.abortGuestStart(pendingGuest)

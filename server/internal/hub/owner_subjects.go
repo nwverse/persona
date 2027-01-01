@@ -156,7 +156,7 @@ func (h *Hub) machineNamesAndLiveSessions() (map[string]string, map[string]proto
 		}
 	}
 	live := map[string]proto.Session{}
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		if (names[m.cfg.ID] == "" || names[m.cfg.ID] == m.cfg.ID) && m.cfg.Name != "" {
 			names[m.cfg.ID] = m.cfg.Name
 		}
@@ -210,7 +210,7 @@ func (h *Hub) ownerSubjectDeps() httpauth.OwnerSubjectDeps {
 		},
 		MachineNamesAndLiveSessions: h.machineNamesAndLiveSessions,
 		SharingCapableManagers:      h.sharingCapableManagers,
-		HasLiveMachines:             func() bool { return len(h.machinesNow()) > 0 },
+		HasLiveMachines:             func() bool { return len(h.reg().MachinesNow()) > 0 },
 		FetchInventory: func(ctx context.Context, managerID, adminHash, machineID string, includeShares bool) (httpauth.OwnerInventory, bool) {
 			inv, ok := h.fetchManagerSharingInventory(ctx, managerID, adminHash, machineID, includeShares)
 			if !ok {

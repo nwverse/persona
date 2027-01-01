@@ -3,7 +3,10 @@ package transcript
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 var (
@@ -17,6 +20,8 @@ var (
 	sdkFastKeyIsSidechain = []byte("isSidechain")
 	sdkFastKeyIsMeta      = []byte("isMeta")
 	sdkFastKeyIsCompact   = []byte("isCompactSummary")
+	sdkFastKeyOrigin      = []byte("origin")
+	sdkFastKeyEntrypoint  = []byte("entrypoint")
 	sdkFastValUser        = []byte("user")
 	sdkFastValToolResult  = []byte("tool_result")
 	sdkFastValText        = []byte("text")
@@ -315,12 +320,13 @@ func tryParsePureRequestMeta(seq int, line []byte, meta *Meta) bool {
 // decoding. Non-sidechain user lines are never sdkMetaLine, so they clear sdkReply/sdkSession.
 // When Entrypoint is "sdk-cli" and sdkPending is non-empty, real tool_result blocks in
 // message.content remove their matching tool_use_id entries from sdkPending, while non-meta
-// large user prompts clear sdkPending (matching trackSDKTools).
+// large user text clears sdkPending only when full user-text parsing (paseoInput/userText)
+// would emit a Role=="user" && Kind==proto.KindText item (matching trackSDKTools).
 func (m *Meta) ObserveSkippedUserSDK(line []byte) {
 	if len(line) == 0 || m.Codex {
 		return
 	}
-	typ, sidechain, isMeta, isCompact, msgStart, msgEnd, ok := scanSkippedUserTopLevel(line)
+	typ, sidechain, isMeta, isCompact, entrypoint, originStart, originEnd, msgStart, msgEnd, ok := scanSkippedUserTopLevel(line)
 	if !ok {
 		return
 	}
@@ -333,10 +339,10 @@ func (m *Meta) ObserveSkippedUserSDK(line []byte) {
 	}
 	// User lines are never sdkMetaLine in parseLine (line 810 runs before the sidechain check).
 	m.sdkReply, m.sdkSession = "", ""
-	if sidechain || m.Entrypoint != "sdk-cli" || len(m.sdkPending) == 0 {
-		return
+	if entrypoint == "" {
+		entrypoint = m.Entrypoint
 	}
-	if isMeta || isCompact {
+	if (sidechain && !m.Sidechain) || entrypoint != "sdk-cli" || len(m.sdkPending) == 0 {
 		return
 	}
 	if msgStart < 0 || msgEnd <= msgStart || line[msgStart] != '{' {
@@ -346,73 +352,196 @@ func (m *Meta) ObserveSkippedUserSDK(line []byte) {
 	if !hasContent || contentStart >= contentEnd {
 		return
 	}
+	if originStart >= 0 && originEnd > originStart && len(m.agentCalls) > 0 {
+		// Probe agentPeer on a shallow copy so ObserveSkippedUserSDK only updates SDK tracking
+		// and does not mutate agentCalls/background/handback state.
+		if it, ok := m.cloneForSDKProbe().agentPeer(func(int, string, string) proto.Item { return proto.Item{} }, line[originStart:originEnd], line[contentStart:contentEnd]); ok {
+			if it.ToolUseID != "" {
+				delete(m.sdkPending, it.ToolUseID)
+			}
+			return
+		}
+	}
+	if isCompact {
+		return
+	}
+	if isMeta {
+		if originStart >= 0 && originEnd > originStart {
+			if _, ok := peerMessage(func(int, string, string) proto.Item { return proto.Item{} }, line[originStart:originEnd], line[contentStart:contentEnd]); ok {
+				clear(m.sdkPending)
+				return
+			}
+		}
+		if line[contentStart] == '[' {
+			clearSDKPendingFromContentArray(line, contentStart, contentEnd, entrypoint, sidechain, true, m.handbackCalls, m.sdkPending)
+		}
+		return
+	}
 	switch line[contentStart] {
 	case '[':
-		if clearSDKPendingFromContentArray(line, contentStart, contentEnd, m.sdkPending) {
-			clear(m.sdkPending)
-		}
+		clearSDKPendingFromContentArray(line, contentStart, contentEnd, entrypoint, sidechain, false, m.handbackCalls, m.sdkPending)
 	case '"':
-		// A non-empty string user prompt opens a new user text turn (matching trackSDKTools).
-		if contentEnd-contentStart > 2 && len(bytes.TrimSpace(line[contentStart+1:contentEnd-1])) > 0 {
+		if rawUserTextClearsSDKPending(line[contentStart:contentEnd], entrypoint, sidechain) {
 			clear(m.sdkPending)
 		}
 	}
 }
 
+func (m *Meta) cloneForSDKProbe() *Meta {
+	cp := &Meta{
+		taskCalls: m.taskCalls,
+	}
+	if len(m.agentCalls) > 0 {
+		cp.agentCalls = make(map[string]agentCall, len(m.agentCalls))
+		for k, v := range m.agentCalls {
+			cp.agentCalls[k] = v
+		}
+	}
+	return cp
+}
+
+// rawUserTextClearsSDKPending decodes one JSON string value (message.content or a content[]
+// text block) and reports whether full user-line parsing (paseoInput / userText) would emit a
+// Role=="user" && Kind==proto.KindText item, which is the exact condition under which
+// trackSDKTools clears sdkPending.
+func rawUserTextClearsSDKPending(raw []byte, entrypoint string, sidechain bool) bool {
+	if len(raw) <= 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return false
+	}
+	inner := raw[1 : len(raw)-1]
+	if len(bytes.TrimSpace(inner)) == 0 {
+		return false
+	}
+	var s string
+	if bytes.IndexByte(inner, '\\') < 0 {
+		s = string(inner)
+	} else if unmarshalLine(raw, &s) != nil {
+		return false
+	}
+	return userTextProducesUserTextItem(s, entrypoint, sidechain)
+}
+
+// userTextProducesUserTextItem mirrors parseLine's non-meta user text dispatch
+// (paseoInput -> userText) without mutating Meta, returning true iff at least one
+// Role=="user" && Kind==proto.KindText item would be emitted.
+func userTextProducesUserTextItem(s, entrypoint string, sidechain bool) bool {
+	if envelopes := paseoEnvelopes(s); envelopes != nil {
+		for _, e := range envelopes {
+			if (e.kind == "agent-message" || e.kind == "user-message") && strings.TrimSpace(e.body) != "" {
+				return true
+			}
+		}
+		return false
+	}
+	s = StripInterject(withoutT3CodeNote(s, entrypoint))
+	s = dropTagged(caveatRe, "<local-command-caveat>", dropTagged(pastedRe, "pasted_content", StripSnapshot(dropTagged(ViewErrorsRe, "<persona-view-errors", s))))
+	trimmed := legacyLarkAgent(strings.TrimSpace(s))
+	if trimmed == "" {
+		return false
+	}
+	if _, _, ok := CrossSession(trimmed); ok {
+		return true
+	}
+	if teammateRe.FindStringSubmatch(trimmed) != nil {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "<bash-input>") {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "<bash-stdout>") || strings.HasPrefix(trimmed, "<bash-stderr>") {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "<command-name>") || strings.HasPrefix(trimmed, "<command-message>") {
+		name := firstTag(trimmed, "command-name")
+		args := firstTag(trimmed, "command-args")
+		if name == "/effort" && isUltracodeCommand(args) && !sidechain {
+			return false
+		}
+		if strings.TrimSpace(name) == "/compact" {
+			return false
+		}
+		return true
+	}
+	if strings.HasPrefix(trimmed, "<local-command-stdout>") || strings.HasPrefix(trimmed, "<local-command-stderr>") {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "<task-notification>") {
+		return false
+	}
+	if trimmed == "[Request interrupted by user]" || trimmed == "[Request interrupted by user for tool use]" {
+		return false
+	}
+	text := tagRe.ReplaceAllStringFunc(trimmed, func(m string) string {
+		if strings.HasPrefix(m, "<system-reminder>") {
+			return ""
+		}
+		return m
+	})
+	return strings.TrimSpace(StripAutomaticPromptContext(text)) != ""
+}
+
 // scanSkippedUserTopLevel scans the top-level object of a skipped large user line for
-// type, isSidechain, isMeta, isCompactSummary, and the raw byte span of "message".
-func scanSkippedUserTopLevel(line []byte) (typ []byte, sidechain, isMeta, isCompact bool, msgStart, msgEnd int, ok bool) {
+// type, isSidechain, isMeta, isCompactSummary, entrypoint, and the raw byte spans of
+// "origin" and "message".
+func scanSkippedUserTopLevel(line []byte) (typ []byte, sidechain, isMeta, isCompact bool, entrypoint string, originStart, originEnd, msgStart, msgEnd int, ok bool) {
+	originStart, originEnd = -1, -1
 	msgStart, msgEnd = -1, -1
 	i := skipJSONSpace(line, 0)
 	if i >= len(line) || line[i] != '{' {
-		return nil, false, false, false, -1, -1, false
+		return nil, false, false, false, "", -1, -1, -1, -1, false
 	}
 	i++
 	for {
 		i = skipJSONSpace(line, i)
 		if i >= len(line) {
-			return nil, false, false, false, -1, -1, false
+			return nil, false, false, false, "", -1, -1, -1, -1, false
 		}
 		if line[i] == '}' {
-			return typ, sidechain, isMeta, isCompact, msgStart, msgEnd, true
+			return typ, sidechain, isMeta, isCompact, entrypoint, originStart, originEnd, msgStart, msgEnd, true
 		}
 		if line[i] == ',' {
 			i++
 			continue
 		}
 		if line[i] != '"' {
-			return nil, false, false, false, -1, -1, false
+			return nil, false, false, false, "", -1, -1, -1, -1, false
 		}
 		keyEnd := fastJSONStringEnd(line, i)
 		if keyEnd < 0 {
-			return nil, false, false, false, -1, -1, false
+			return nil, false, false, false, "", -1, -1, -1, -1, false
 		}
 		key := line[i+1 : keyEnd]
 		i = skipJSONSpace(line, keyEnd+1)
 		if i >= len(line) || line[i] != ':' {
-			return nil, false, false, false, -1, -1, false
+			return nil, false, false, false, "", -1, -1, -1, -1, false
 		}
 		i = skipJSONSpace(line, i+1)
 		if i >= len(line) {
-			return nil, false, false, false, -1, -1, false
+			return nil, false, false, false, "", -1, -1, -1, -1, false
 		}
 		switch line[i] {
 		case '"':
 			valEnd := fastJSONStringEnd(line, i)
 			if valEnd < 0 {
-				return nil, false, false, false, -1, -1, false
+				return nil, false, false, false, "", -1, -1, -1, -1, false
 			}
-			if bytes.Equal(key, sdkFastKeyType) {
+			switch {
+			case bytes.Equal(key, sdkFastKeyType):
 				typ = line[i+1 : valEnd]
+			case bytes.Equal(key, sdkFastKeyEntrypoint):
+				entrypoint = decodeJSONSimpleString(line[i:valEnd+1], line[i+1:valEnd])
 			}
 			i = valEnd + 1
 		case '{', '[':
 			valEnd := skipJSONComposite(line, i)
 			if valEnd < 0 {
-				return nil, false, false, false, -1, -1, false
+				return nil, false, false, false, "", -1, -1, -1, -1, false
 			}
-			if bytes.Equal(key, sdkFastKeyMessage) {
+			switch {
+			case bytes.Equal(key, sdkFastKeyMessage):
 				msgStart, msgEnd = i, valEnd
+			case bytes.Equal(key, sdkFastKeyOrigin):
+				originStart, originEnd = i, valEnd
 			}
 			i = valEnd
 		default:
@@ -507,43 +636,43 @@ func skipJSONSpaceRange(line []byte, i, limit int) int {
 }
 
 // scanContentBlockObject scans a single JSON object element inside message.content in one
-// pass, extracting only its direct "type", "tool_use_id", and non-empty "text" status while
+// pass, extracting only its direct "type", "tool_use_id", and raw JSON "text" span while
 // skipping nested "content" / "source" payloads without decoding them.
-func scanContentBlockObject(line []byte, objStart, limit int) (typRaw, typInner, idRaw, idInner []byte, hasNonBlankText bool, next int) {
+func scanContentBlockObject(line []byte, objStart, limit int) (typRaw, typInner, idRaw, idInner, textRaw []byte, next int) {
 	i := objStart + 1 // caller verified line[objStart] == '{'
 	for {
 		i = skipJSONSpaceRange(line, i, limit)
 		if i >= limit {
-			return nil, nil, nil, nil, false, -1
+			return nil, nil, nil, nil, nil, -1
 		}
 		if line[i] == '}' {
-			return typRaw, typInner, idRaw, idInner, hasNonBlankText, i + 1
+			return typRaw, typInner, idRaw, idInner, textRaw, i + 1
 		}
 		if line[i] == ',' {
 			i++
 			continue
 		}
 		if line[i] != '"' {
-			return nil, nil, nil, nil, false, -1
+			return nil, nil, nil, nil, nil, -1
 		}
 		keyEnd := fastJSONStringEnd(line, i)
 		if keyEnd < 0 || keyEnd >= limit {
-			return nil, nil, nil, nil, false, -1
+			return nil, nil, nil, nil, nil, -1
 		}
 		key := line[i+1 : keyEnd]
 		i = skipJSONSpaceRange(line, keyEnd+1, limit)
 		if i >= limit || line[i] != ':' {
-			return nil, nil, nil, nil, false, -1
+			return nil, nil, nil, nil, nil, -1
 		}
 		i = skipJSONSpaceRange(line, i+1, limit)
 		if i >= limit {
-			return nil, nil, nil, nil, false, -1
+			return nil, nil, nil, nil, nil, -1
 		}
 		switch line[i] {
 		case '"':
 			end := fastJSONStringEnd(line, i)
 			if end < 0 || end >= limit {
-				return nil, nil, nil, nil, false, -1
+				return nil, nil, nil, nil, nil, -1
 			}
 			switch {
 			case bytes.Equal(key, sdkFastKeyType):
@@ -551,73 +680,85 @@ func scanContentBlockObject(line []byte, objStart, limit int) (typRaw, typInner,
 			case bytes.Equal(key, sdkFastKeyToolUseID):
 				idRaw, idInner = line[i:end+1], line[i+1:end]
 			case bytes.Equal(key, sdkFastKeyText):
-				hasNonBlankText = len(bytes.TrimSpace(line[i+1:end])) > 0
+				textRaw = line[i : end+1]
 			}
 			i = end + 1
 		case '{', '[':
 			end := skipJSONComposite(line, i)
 			if end < 0 || end > limit {
-				return nil, nil, nil, nil, false, -1
+				return nil, nil, nil, nil, nil, -1
 			}
 			i = end
 		default:
 			for i < limit && line[i] != ',' && line[i] != '}' && line[i] != ' ' && line[i] != '\t' && line[i] != '\n' && line[i] != '\r' {
 				i++
 			}
+			switch {
+			case bytes.Equal(key, sdkFastKeyType):
+				typRaw, typInner = nil, nil
+			case bytes.Equal(key, sdkFastKeyToolUseID):
+				idRaw, idInner = nil, nil
+			case bytes.Equal(key, sdkFastKeyText):
+				textRaw = nil
+			}
 		}
 	}
 }
 
 // clearSDKPendingFromContentArray scans the JSON array at line[arrStart:arrEnd] (message.content)
-// in a single pass and deletes every direct element object whose top-level "type" is "tool_result"
-// by its top-level "tool_use_id" from pending. It returns true when the array also contains a
-// direct non-blank "text" block (meaning the user line carries a prompt that resets sdkPending).
-func clearSDKPendingFromContentArray(line []byte, arrStart, arrEnd int, pending map[string]bool) bool {
+// in a single pass, deleting each returned tool_result's tool_use_id from pending and clearing
+// pending whenever a non-meta direct "text" block would emit a Role=="user" && Kind==proto.KindText
+// item. Large tool_result content strings are skipped without decoding.
+func clearSDKPendingFromContentArray(line []byte, arrStart, arrEnd int, entrypoint string, sidechain, isMeta bool, handbackCalls, pending map[string]bool) {
 	i := skipJSONSpaceRange(line, arrStart+1, arrEnd)
 	if i >= arrEnd || line[i] == ']' {
-		return false
+		return
 	}
-	sawText := false
 	for {
-		if i >= arrEnd {
-			return sawText
+		if i >= arrEnd || len(pending) == 0 {
+			return
 		}
 		switch line[i] {
 		case '{':
-			typRaw, typInner, idRaw, idInner, hasNonBlankText, elemEnd := scanContentBlockObject(line, i, arrEnd)
+			typRaw, typInner, idRaw, idInner, textRaw, elemEnd := scanContentBlockObject(line, i, arrEnd)
 			if elemEnd < 0 {
-				return sawText
+				return
 			}
 			if len(typInner) > 0 {
 				isToolResult := bytes.Equal(typInner, sdkFastValToolResult)
-				isText := bytes.Equal(typInner, sdkFastValText)
+				isText := !isMeta && bytes.Equal(typInner, sdkFastValText)
 				if !isToolResult && !isText && bytes.IndexByte(typInner, '\\') >= 0 {
 					decoded := decodeJSONSimpleString(typRaw, typInner)
 					isToolResult = decoded == "tool_result"
-					isText = decoded == "text"
+					isText = !isMeta && decoded == "text"
 				}
 				if isToolResult {
 					if len(idInner) > 0 {
 						id := decodeJSONSimpleString(idRaw, idInner)
 						if id != "" {
-							delete(pending, id)
+							if handbackCalls[id] {
+								delete(handbackCalls, id)
+							} else {
+								delete(pending, id)
+							}
 						}
 					}
-				} else if isText && hasNonBlankText {
-					sawText = true
+				} else if isText && len(textRaw) > 2 && rawUserTextClearsSDKPending(textRaw, entrypoint, sidechain) {
+					clear(pending)
+					return
 				}
 			}
 			i = elemEnd
 		case '"':
 			end := fastJSONStringEnd(line, i)
 			if end < 0 || end >= arrEnd {
-				return sawText
+				return
 			}
 			i = end + 1
 		case '[':
 			end := skipJSONComposite(line, i)
 			if end < 0 || end > arrEnd {
-				return sawText
+				return
 			}
 			i = end
 		default:
@@ -627,10 +768,10 @@ func clearSDKPendingFromContentArray(line []byte, arrStart, arrEnd int, pending 
 		}
 		i = skipJSONSpaceRange(line, i, arrEnd)
 		if i >= arrEnd || line[i] == ']' {
-			return sawText
+			return
 		}
 		if line[i] != ',' {
-			return sawText
+			return
 		}
 		i = skipJSONSpaceRange(line, i+1, arrEnd)
 	}

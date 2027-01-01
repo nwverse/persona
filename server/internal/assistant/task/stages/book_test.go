@@ -5,13 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -387,5 +390,131 @@ func TestReportChannelPositiveVerificationPersistedAndFailClosed(t *testing.T) {
 	}
 	if contradictory.HasVerifiedReportChannel("box", "s1") {
 		t.Fatal("contradictory stage must fail closed")
+	}
+}
+
+type memOutboxSettings struct {
+	mu   sync.Mutex
+	rows map[string]json.RawMessage
+}
+
+func (m *memOutboxSettings) Setting(_ context.Context, key string, out any) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	raw, ok := m.rows[key]
+	if !ok {
+		return false, nil
+	}
+	return true, json.Unmarshal(raw, out)
+}
+
+func (m *memOutboxSettings) SettingsPrefix(_ context.Context, prefix string) (map[string]json.RawMessage, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := map[string]json.RawMessage{}
+	for k, v := range m.rows {
+		if strings.HasPrefix(k, prefix) {
+			out[k] = append(json.RawMessage(nil), v...)
+		}
+	}
+	return out, nil
+}
+
+func (m *memOutboxSettings) UpdateSetting(_ context.Context, key string, edit func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.rows == nil {
+		m.rows = map[string]json.RawMessage{}
+	}
+	next, err := edit(m.rows[key])
+	if err != nil || next == nil {
+		return m.rows[key], err
+	}
+	m.rows[key] = next
+	return next, nil
+}
+
+func TestDropMergedPRPending(t *testing.T) {
+	ctx := t.Context()
+	box := todoruntime.NewOutbox(&memOutboxSettings{})
+	type evWrap struct {
+		NodeQueue bool
+		Event     struct{ TodoID, PRURL, HeadSHA, Kind, EventID string }
+	}
+	mkEv := func(todoID, url, kind, id string, nodeQueue bool) (todoruntime.Key, evWrap) {
+		var w evWrap
+		w.NodeQueue = nodeQueue
+		w.Event.TodoID, w.Event.PRURL, w.Event.HeadSHA, w.Event.Kind, w.Event.EventID = todoID, url, "head1", kind, id
+		return todoruntime.NewKey(todoID, url+":"+kind+":"+id, todoruntime.PREvent()), w
+	}
+	kCI, pCI := mkEv("t1", prNow, inboxcontext.PREventCIFailure, "ci1", false)
+	kRev, pRev := mkEv("t1", prNow, inboxcontext.PREventReview, "rev1", false)
+	kNQWithdrawn, pNQWithdrawn := mkEv("t1", prNow, inboxcontext.PREventCIFailure, "nq-ok", true)
+	kNQUnsupported, pNQUnsupported := mkEv("t1", prNow, inboxcontext.PREventCIFailure, "nq-keep", true)
+	kOtherPR, pOtherPR := mkEv("t1", prNew, inboxcontext.PREventCIFailure, "ci2", false)
+	kOtherTask, pOtherTask := mkEv("t2", prNow, inboxcontext.PREventCIFailure, "ci3", false)
+	kWakePre := todoruntime.NewKey("t1", "wake-pre", todoruntime.PRStatusWake())
+	kWakeMerged := todoruntime.NewKey("t1", "wake-merged", todoruntime.PRMergeWake())
+	for _, item := range []struct {
+		k todoruntime.Key
+		v any
+	}{
+		{kCI, pCI}, {kRev, pRev}, {kNQWithdrawn, pNQWithdrawn}, {kNQUnsupported, pNQUnsupported},
+		{kOtherPR, pOtherPR}, {kOtherTask, pOtherTask},
+		{kWakePre, map[string]string{"kind": "pr_conflict", "pr_url": prNow}},
+		{kWakeMerged, map[string]string{"kind": "pr_merged", "pr_url": prNow}},
+	} {
+		e, _, err := box.Enqueue(ctx, item.k, item.v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if item.k == kNQWithdrawn || item.k == kNQUnsupported {
+			msgID := "msg-ok"
+			if item.k == kNQUnsupported {
+				msgID = "msg-keep"
+			}
+			if _, _, err := box.Dispatch(ctx, e, todoruntime.NewTransport(todoruntime.Worker(), msgID, "box", "s1")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var withdrew []string
+	err := stages.DropMergedPRPending(ctx, box, "t1", prNow, func(s string) string { return s },
+		inboxcontext.IsPreMergePREventKind,
+		func(raw json.RawMessage) bool {
+			var g map[string]string
+			return json.Unmarshal(raw, &g) == nil && g["kind"] == "pr_conflict" && taskapp.SamePR(g["pr_url"], prNow)
+		},
+		func(_, _, id string) (bool, error) {
+			withdrew = append(withdrew, id)
+			return id == "msg-ok", nil
+		},
+		func(string) func() { return func() {} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dropped := range []todoruntime.Key{kCI, kRev, kNQWithdrawn, kWakePre} {
+		if _, found, _ := box.Lookup(ctx, dropped); found {
+			t.Errorf("expected %v to be dropped", dropped)
+		}
+	}
+	for _, kept := range []todoruntime.Key{kNQUnsupported, kOtherPR, kOtherTask, kWakeMerged} {
+		if _, found, _ := box.Lookup(ctx, kept); !found {
+			t.Errorf("expected %v to be kept", kept)
+		}
+	}
+	if len(withdrew) != 2 {
+		t.Fatalf("withdrew calls = %v, want 2", withdrew)
+	}
+	// Retryable withdraw error keeps the envelope and propagates the error.
+	retryErr := stages.DropMergedPRPending(ctx, box, "t1", prNow, func(s string) string { return s },
+		inboxcontext.IsPreMergePREventKind, func(json.RawMessage) bool { return false },
+		func(_, _, _ string) (bool, error) { return false, errDown },
+		func(string) func() { return func() {} })
+	if !errors.Is(retryErr, errDown) {
+		t.Fatalf("expected withdraw error propagation, got %v", retryErr)
+	}
+	if _, found, _ := box.Lookup(ctx, kNQUnsupported); !found {
+		t.Fatal("failed withdraw must preserve NodeQueue envelope for retry")
 	}
 }

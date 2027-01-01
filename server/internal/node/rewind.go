@@ -157,7 +157,7 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 	if n.enforcedReadonlyRuntimeOf(id) != "" || n.runtimes.isPendingReadonly(n.readonlySessionIDs(nil, id)...) {
 		return nil, readonlyStartUnsupported()
 	}
-	if _, known := n.codexSource(id); known {
+	if _, known := n.codexPool.Source(id); known {
 		return n.rewindCodex(ctx, id, o)
 	}
 	pane, err := n.paneFor(ctx, id)

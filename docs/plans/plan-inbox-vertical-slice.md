@@ -390,7 +390,7 @@ repository and the facade; and the client steps wait for the client domain guard
 
 ### S3. Seams in quiet files
 - **Change:** pure moves in package assistant, in files no open PR touches. `clipRunesTo`
-  (`assistant/inbox_merge.go:50`, also used by the urgent-call files) and `cardLocks` (`assistant/inbox_hub.go`,
+  (`assistant/text.go`, also used by the urgent-call files) and `cardLocks` (`assistant/inbox_hub.go`,
   also used by `assistant/tasks.go`) move to neutral files. The Inbox half of `assistant/extension_context.go`
   (`inboxExtensionCache`, `inboxExtensionContext`) moves to an inbox-prefixed file; `projectExtensionContext` stays for
   `assistant/todo_outcome.go:542`. `assistant/tasks_draft_decisions.go` reads the book through the first two Reader
@@ -493,7 +493,7 @@ Every part waits for D3's gates, in this order.
   Decide that returns the next item with its events. Go cannot define methods on an alias of a non-local type, so
   package assistant could not keep calling the stored types' methods after a move, and they leave first: InboxItem's 11
   (open, tiered, listed, Listed, arrived, arrivedAfter and done in assistant/inbox.go; status and handled in
-  `assistant/inbox_events.go`; unfiled in `assistant/inbox_folders.go`; nowKey in `assistant/inbox_follow.go`), and
+  `assistant/inbox_events.go`; unfiled in `assistant/inbox/record/state.go`; nowKey in `assistant/inbox_follow.go`), and
   those of `InboxAgent` and `InboxMail`, become core behaviour or application functions, one file per PR when its file
   is quiet (X6).
 - **S8a, once the stored types have no methods:** the stored item moves unchanged, json tags kept, to

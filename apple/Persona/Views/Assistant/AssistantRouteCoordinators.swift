@@ -1,7 +1,7 @@
 #if os(iOS)
 import PersonaModuleAPI
-import PersonaWire
 #endif
+import PersonaWire
 import SwiftUI
 
 /// The Assistant stack's conversation-selection rules, pure so every launch and reconnect case can be tested.

@@ -18,6 +18,8 @@ import (
 	"time"
 	"weak"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
@@ -923,10 +925,11 @@ func scopedTestNode(t *testing.T) *Node {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.claudeDirs, n.codices = newTestClaudeDirs(n), newCodexRegistry()
-	n.configureCodex(proto.CodexConfig{})
+	n.claudeDirs = newTestClaudeDirs(n)
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{})
 	setFatalClaudeScan(n, t)
-	n.codices.scan = func() []codexProcess { t.Fatal("scoped node scanned the user's Codex processes"); return nil }
+	setProcesses(n, func() []codexdiscovery.Process { t.Fatal("scoped node scanned the user's Codex processes"); return nil })
 	return n
 }
 

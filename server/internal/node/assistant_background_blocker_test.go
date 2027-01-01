@@ -1881,7 +1881,7 @@ func TestAssistantMCPRegistrationAtStart(t *testing.T) {
 
 				const id = "11111111-2222-3333-4444-555555555555"
 				cwd := filepath.Join(n.home, ".persona", "assistant")
-				if err := n.syncAssistantSkills(cwd); err != nil {
+				if err := n.preparations.Sync(cwd, n.dir, n.home, n.bin, n.logger); err != nil {
 					t.Fatal(err)
 				}
 				if engine == "guest" {

@@ -270,7 +270,7 @@ func TestCodexExecutionArgsBeforePromptSeparator(t *testing.T) {
 }
 
 func TestCodexStartPreservesLauncherConfig(t *testing.T) {
-	if params, _ := codexStartParams([]string{"codex", "--model", "default"}, "/workspace", modelExecution{Model: "default"}); params == nil || params["model"] != nil {
+	if params, _ := codexdaemon.StartParams([]string{"codex", "--model", "default"}, "/workspace", modelswitch.Execution{Model: "default"}); params == nil || params["model"] != nil {
 		t.Fatalf("the placeholder of a legacy hub went to the shared daemon: %v", params) // its forms: codexstart, TestPlanArgsDefaultPlaceholder
 	}
 	for _, argv := range [][]string{
@@ -280,7 +280,7 @@ func TestCodexStartPreservesLauncherConfig(t *testing.T) {
 		if !codexstart.HasModelOrProfile(argv, codexstart.ValueFlags) || codexstart.OwnProcess(argv) == "" {
 			t.Fatalf("launcher configuration not detected: %q", argv)
 		}
-		if params, _ := codexStartParams(argv, "/workspace", modelExecution{}); params != nil {
+		if params, _ := codexdaemon.StartParams(argv, "/workspace", modelswitch.Execution{}); params != nil {
 			t.Fatalf("provider override must stay with the launcher: %v", params)
 		}
 		if got := codexExecutionArgs(argv, modelExecution{}); !slices.Equal(got, argv) {

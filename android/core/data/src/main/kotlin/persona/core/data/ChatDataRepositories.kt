@@ -91,7 +91,9 @@ class ChatDataRepositories internal constructor(
 
     private val job = SupervisorJob(parentScope.coroutineContext[Job])
     private val scope = CoroutineScope(parentScope.coroutineContext + job + Dispatchers.IO)
-    val snapshots = ListSnapshotStore(snapshotDirectory)
+    val snapshots = ListSnapshotStore(snapshotDirectory).also {
+        if (StorageAdapters.enabled) StorageAdapters.bind(items, it)
+    }
     val sessions = HubSessionsRepository(transport, connection, scope, snapshots, reconcileHeldRetries)
     val preferences = preferenceTransport?.let { remote ->
         HubPreferencesRepository(remote, scope, snapshots) { path ->

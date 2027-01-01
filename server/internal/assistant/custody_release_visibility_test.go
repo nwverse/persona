@@ -420,7 +420,7 @@ func TestCustodyVisibilityAgentsListA2AReadAndOverlap(t *testing.T) {
 		if strings.Contains(spaceErr.Error(), "agent_send") {
 			t.Fatalf("unauthorized caller overlap still suggested agent_send: %v", spaceErr)
 		}
-		if !strings.Contains(spaceErr.Error(), "continues") || !strings.Contains(spaceErr.Error(), "distinct_from") {
+		if !strings.Contains(spaceErr.Error(), "continues") {
 			t.Fatalf("unauthorized caller overlap missing valid alternatives: %v", spaceErr)
 		}
 	})

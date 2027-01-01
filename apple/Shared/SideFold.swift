@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// Side sessions live in their parent's chat (#7944, docs/apple/ios.md "Side sessions"): a Claude desktop app's side
 /// chat, /btw question or spawned session (`parent_agent_id`) is no row or count of its own once the hub folds them

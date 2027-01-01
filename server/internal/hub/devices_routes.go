@@ -112,12 +112,12 @@ func (h *Hub) transferSource(w http.ResponseWriter, r *http.Request) (ownerOf, b
 		writeErrCode(w, http.StatusBadRequest, "bad_request", errors.New("bad JSON: "+err.Error()))
 		return nil, false
 	}
-	if h.localMachine(req.From.Machine) == nil || h.localMachine(req.To.Machine) == nil {
+	if h.reg().MachineByID(req.From.Machine) == nil || h.reg().MachineByID(req.To.Machine) == nil {
 		writeErr(w, http.StatusNotFound, i18n.Err("devices-api.unknown_machine"))
 		return nil, false
 	}
-	owner := h.machineOwner(req.From.Machine)
-	if h.machineOwner(req.To.Machine) != owner {
+	owner := h.reg().MachineOwner(req.From.Machine)
+	if h.reg().MachineOwner(req.To.Machine) != owner {
 		writeErrCode(w, http.StatusConflict, "different_managers", errors.New("these two computers belong to different managers"))
 		return nil, false
 	}
@@ -166,7 +166,7 @@ func (h *Hub) deviceRoutesRelayed(api *http.ServeMux) {
 				writeErrCode(w, http.StatusForbidden, "forbidden", i18n.Err("hub-link_switch.forbidden"))
 				return
 			}
-			if h.localMachine(r.PathValue("mid")) == nil {
+			if h.reg().MachineByID(r.PathValue("mid")) == nil {
 				writeErr(w, http.StatusNotFound, i18n.Err("devices-api.unknown_machine"))
 				return
 			}
@@ -216,7 +216,7 @@ type claudeDirsState struct {
 
 func (m *Machine) claudeDirsState(ctx context.Context) claudeDirsState {
 	var st claudeDirsState
-	if err := m.hub.managerHTTP(ctx, m.hub.machineOwner(m.cfg.ID), http.MethodGet, "/api/v1/machines/"+m.cfg.ID+"/claude-dirs", nil, &st); err != nil {
+	if err := m.hub.managerHTTP(ctx, m.hub.reg().MachineOwner(m.cfg.ID), http.MethodGet, "/api/v1/machines/"+m.cfg.ID+"/claude-dirs", nil, &st); err != nil {
 		m.hub.logf("[%s] claude dirs: %v", m.cfg.ID, err)
 	}
 	return st
@@ -226,13 +226,13 @@ func (m *Machine) claudeDirsState(ctx context.Context) claudeDirsState {
 // "none blocked", or the PUT that follows would replace every pattern with just the one changed.
 func (m *Machine) readBlockedClaudeDirs(ctx context.Context) ([]string, error) {
 	var st claudeDirsState
-	if err := m.hub.managerHTTP(ctx, m.hub.machineOwner(m.cfg.ID), http.MethodGet, "/api/v1/machines/"+m.cfg.ID+"/claude-dirs", nil, &st); err != nil {
+	if err := m.hub.managerHTTP(ctx, m.hub.reg().MachineOwner(m.cfg.ID), http.MethodGet, "/api/v1/machines/"+m.cfg.ID+"/claude-dirs", nil, &st); err != nil {
 		return nil, fmt.Errorf("read blocked claude dirs: %w", err)
 	}
 	return st.Blocked, nil
 }
 
 func (m *Machine) setBlockedClaudeDirs(ctx context.Context, patterns []string) error {
-	return m.hub.managerHTTP(ctx, m.hub.machineOwner(m.cfg.ID), http.MethodPut, "/api/v1/machines/"+m.cfg.ID+"/claude-dirs/blocked",
+	return m.hub.managerHTTP(ctx, m.hub.reg().MachineOwner(m.cfg.ID), http.MethodPut, "/api/v1/machines/"+m.cfg.ID+"/claude-dirs/blocked",
 		map[string]any{"blocked": patterns}, nil)
 }

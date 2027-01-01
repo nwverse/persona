@@ -2,6 +2,7 @@ import SwiftUI
 import Testing
 import UIKit
 @testable import Persona
+import PersonaWire
 
 /// Every main page fits an iPhone's main-thread stack in a Debug build (#6735). A Debug build on a phone crashed on every
 /// launch into Agents: unoptimized, a function reserves a stack slot on entry for every opaque intermediate of a modifier

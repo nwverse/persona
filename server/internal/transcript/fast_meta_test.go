@@ -1,7 +1,11 @@
 package transcript
 
 import (
+	"encoding/json"
 	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -278,6 +282,260 @@ func TestObserveSkippedUserSDKClearsPendingToolsAndReply(t *testing.T) {
 			t.Fatal("non-sdk-cli line modified sdkPending")
 		}
 	})
+}
+
+func TestObserveSkippedUserSDKNonPromptParityWithParseLineAndNewFile(t *testing.T) {
+	t0 := time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC)
+	big := strings.Repeat("x", 12<<10)
+
+	marshalLine := func(t *testing.T, content any) []byte {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{
+			"type":       "user",
+			"uuid":       "u-large",
+			"parentUuid": "a1",
+			"sessionId":  "s1",
+			"entrypoint": "sdk-cli",
+			"timestamp":  t0.Add(2 * time.Second).Format(time.RFC3339),
+			"message": map[string]any{
+				"role":    "user",
+				"content": content,
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal line: %v", err)
+		}
+		if len(raw) <= 8<<10 {
+			t.Fatalf("test line too small (%d bytes), must exceed 8 KiB", len(raw))
+		}
+		return raw
+	}
+
+	// json.Marshal escapes '<' as \u003c and '>' as \u003e; also build raw unescaped variants
+	// to test both literal XML tags and JSON \u003c / \u003e escapes.
+	rawUserStringLine := func(t *testing.T, escapedJSONString string) []byte {
+		t.Helper()
+		raw := []byte(fmt.Sprintf(`{"type":"user","uuid":"u-large","parentUuid":"a1","sessionId":"s1","entrypoint":"sdk-cli","timestamp":%q,"message":{"role":"user","content":%s}}`,
+			t0.Add(2*time.Second).Format(time.RFC3339), escapedJSONString))
+		if len(raw) <= 8<<10 {
+			t.Fatalf("raw test line too small (%d bytes), must exceed 8 KiB", len(raw))
+		}
+		return raw
+	}
+
+	rawUserArrayLine := func(t *testing.T, contentArrayJSON string) []byte {
+		t.Helper()
+		raw := []byte(fmt.Sprintf(`{"type":"user","uuid":"u-large","parentUuid":"a1","sessionId":"s1","entrypoint":"sdk-cli","timestamp":%q,"message":{"role":"user","content":%s}}`,
+			t0.Add(2*time.Second).Format(time.RFC3339), contentArrayJSON))
+		if len(raw) <= 8<<10 {
+			t.Fatalf("raw array test line too small (%d bytes), must exceed 8 KiB", len(raw))
+		}
+		return raw
+	}
+
+	autoContextOnly := "<persona-context kind=\"context\" title=\"Messages that did not wake you\" url=\"\">\nOther conversations sent you these with conversation_send wake: false.\n" + big + "\n</persona-context>"
+
+	cases := []struct {
+		name        string
+		line        []byte
+		wantPending map[string]bool
+		reopenWake  bool // true for interrupt lines that call endTurn themselves; a wake re-opens the turn without clearing sdkPending so stop_hook_summary still tests sdkPending retention
+	}{
+		{
+			name:        "string task-notification unescaped",
+			line:        rawUserStringLine(t, fmt.Sprintf(`"<task-notification><task-id>bg1</task-id><status>completed</status><summary>%s</summary></task-notification>"`, big)),
+			wantPending: map[string]bool{"toolu_done": true, "toolu_open": true},
+		},
+		{
+			name:        "string task-notification json unicode escaped",
+			line:        marshalLine(t, fmt.Sprintf("<task-notification><task-id>bg2</task-id><status>completed</status><summary>%s</summary></task-notification>", big)),
+			wantPending: map[string]bool{"toolu_done": true, "toolu_open": true},
+		},
+		{
+			name:        "array text block task-notification unescaped",
+			line:        rawUserArrayLine(t, fmt.Sprintf(`[{"type":"text","text":"<task-notification><task-id>bg3</task-id><status>completed</status><summary>%s</summary></task-notification>"}]`, big)),
+			wantPending: map[string]bool{"toolu_done": true, "toolu_open": true},
+		},
+		{
+			name:        "array text block task-notification unicode escaped",
+			line:        marshalLine(t, []map[string]any{{"type": "text", "text": fmt.Sprintf("<task-notification><task-id>bg4</task-id><status>completed</status><summary>%s</summary></task-notification>", big)}}),
+			wantPending: map[string]bool{"toolu_done": true, "toolu_open": true},
+		},
+		{
+			name:        "string task-notification wrapped with persona-context and local-command-caveat",
+			line:        marshalLine(t, fmt.Sprintf("<persona-context>snapshot %s</persona-context>\n<local-command-caveat>caveat</local-command-caveat>\n<task-notification><task-id>bg5</task-id><status>completed</status><summary>done</summary></task-notification>", big)),
+			wantPending: map[string]bool{"toolu_done": true, "toolu_open": true},
+		},
+		{
+			name:        "string local-command-stdout",
+			line:        rawUserStringLine(t, fmt.Sprintf(`"<local-command-stdout>%s</local-command-stdout>"`, big)),
+			wantPending: map[string]bool{"toolu_done": true, "toolu_open": true},
+		},
+		{
+			name:        "string local-command-stderr",
+			line:        marshalLine(t, fmt.Sprintf("<local-command-stderr>%s</local-command-stderr>", big)),
+			wantPending: map[string]bool{"toolu_done": true, "toolu_open": true},
+		},
+		{
+			name:        "string bash-stdout",
+			line:        rawUserStringLine(t, fmt.Sprintf(`"<bash-stdout>%s</bash-stdout>"`, big)),
+			wantPending: map[string]bool{"toolu_done": true, "toolu_open": true},
+		},
+		{
+			name:        "string bash-stderr",
+			line:        marshalLine(t, fmt.Sprintf("<bash-stderr>%s</bash-stderr>", big)),
+			wantPending: map[string]bool{"toolu_done": true, "toolu_open": true},
+		},
+		{
+			name:        "string request interrupted by user padded with snapshot",
+			line:        marshalLine(t, fmt.Sprintf("<persona-context>%s</persona-context>\n[Request interrupted by user]", big)),
+			wantPending: map[string]bool{"toolu_done": true, "toolu_open": true},
+			reopenWake:  true,
+		},
+		{
+			name:        "string request interrupted by user for tool use padded with caveat",
+			line:        marshalLine(t, fmt.Sprintf("<local-command-caveat>%s</local-command-caveat>[Request interrupted by user for tool use]", big)),
+			wantPending: map[string]bool{"toolu_done": true, "toolu_open": true},
+			reopenWake:  true,
+		},
+		{
+			name:        "string compact slash command",
+			line:        marshalLine(t, fmt.Sprintf("<command-name>/compact</command-name><command-args>%s</command-args>", big)),
+			wantPending: map[string]bool{"toolu_done": true, "toolu_open": true},
+		},
+		{
+			name:        "string effort ultracode command padded with caveat",
+			line:        marshalLine(t, fmt.Sprintf("<local-command-caveat>%s</local-command-caveat><command-name>/effort</command-name><command-args>ultracode on</command-args>", big)),
+			wantPending: map[string]bool{"toolu_done": true, "toolu_open": true},
+		},
+		{
+			name:        "string system-reminder only",
+			line:        rawUserStringLine(t, fmt.Sprintf(`"<system-reminder>%s</system-reminder>"`, big)),
+			wantPending: map[string]bool{"toolu_done": true, "toolu_open": true},
+		},
+		{
+			name:        "string escaped whitespace only",
+			line:        rawUserStringLine(t, `"`+strings.Repeat(`\n\t `, 4<<10)+`"`),
+			wantPending: map[string]bool{"toolu_done": true, "toolu_open": true},
+		},
+		{
+			name:        "string persona-context snapshot only",
+			line:        marshalLine(t, fmt.Sprintf("<persona-context>%s</persona-context>\n<persona-view-errors>err</persona-view-errors>\n<pasted_content id=\"1\">\n</pasted_content id=\"1\">", big)),
+			wantPending: map[string]bool{"toolu_done": true, "toolu_open": true},
+		},
+		{
+			name:        "string automatic prompt context only",
+			line:        marshalLine(t, autoContextOnly),
+			wantPending: map[string]bool{"toolu_done": true, "toolu_open": true},
+		},
+		{
+			name:        "array tool_result plus system-reminder deletes only returned id",
+			line:        marshalLine(t, []map[string]any{{"type": "tool_result", "tool_use_id": "toolu_done", "content": big}, {"type": "text", "text": "<system-reminder>keep going</system-reminder>"}}),
+			wantPending: map[string]bool{"toolu_open": true},
+		},
+		{
+			name:        "array tool_result plus task-notification deletes only returned id",
+			line:        rawUserArrayLine(t, fmt.Sprintf(`[{"type":"tool_result","tool_use_id":"toolu_done","content":"%s"},{"type":"text","text":"<task-notification><task-id>bg6</task-id><status>completed</status><summary>ok</summary></task-notification>"}]`, big)),
+			wantPending: map[string]bool{"toolu_open": true},
+		},
+		{
+			name:        "string real user prompt clears sdkPending",
+			line:        marshalLine(t, fmt.Sprintf("<persona-context>snap</persona-context>\nplease review this change: %s", big)),
+			wantPending: map[string]bool{},
+		},
+		{
+			name:        "array real user text block clears sdkPending",
+			line:        marshalLine(t, []map[string]any{{"type": "text", "text": fmt.Sprintf("<system-reminder>note</system-reminder>\nplease inspect %s", big)}}),
+			wantPending: map[string]bool{},
+		},
+		{
+			name:        "array tool_result plus real user text block clears all sdkPending",
+			line:        marshalLine(t, []map[string]any{{"type": "tool_result", "tool_use_id": "toolu_done", "content": big}, {"type": "text", "text": "actually stop and do this instead"}}),
+			wantPending: map[string]bool{},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			initPending := map[string]bool{"toolu_done": true, "toolu_open": true}
+
+			// Fast skipped-line path.
+			fast := Meta{
+				Entrypoint: "sdk-cli",
+				sdkReply:   "a1",
+				sdkSession: "s1",
+				sdkPending: maps.Clone(initPending),
+			}
+			fast.ObserveSkippedUserSDK(tc.line)
+
+			// Full ParseLine path on the exact same starting state.
+			full := Meta{
+				Entrypoint: "sdk-cli",
+				sdkReply:   "a1",
+				sdkSession: "s1",
+				sdkPending: maps.Clone(initPending),
+			}
+			ParseLine(3, tc.line, &full)
+
+			if fast.sdkReply != full.sdkReply || fast.sdkSession != full.sdkSession {
+				t.Fatalf("sdkReply/sdkSession mismatch: fast=%q/%q full=%q/%q", fast.sdkReply, fast.sdkSession, full.sdkReply, full.sdkSession)
+			}
+			if !maps.Equal(fast.sdkPending, full.sdkPending) {
+				t.Fatalf("sdkPending mismatch vs ParseLine: fast=%v full=%v", fast.sdkPending, full.sdkPending)
+			}
+			if !maps.Equal(fast.sdkPending, tc.wantPending) {
+				t.Fatalf("sdkPending=%v, want %v", fast.sdkPending, tc.wantPending)
+			}
+
+			// End-to-end NewFile check with an assistant tool_use pair, this >8 KiB user line,
+			// an assistant reply, and a clean stop_hook_summary.
+			path := filepath.Join(t.TempDir(), "sdk.jsonl")
+			transcriptLines := []string{
+				fmt.Sprintf(`{"type":"user","uuid":"u1","sessionId":"s1","entrypoint":"sdk-cli","timestamp":%q,"message":{"role":"user","content":"start"}}`, t0.Format(time.RFC3339)),
+				fmt.Sprintf(`{"type":"assistant","uuid":"a1","parentUuid":"u1","sessionId":"s1","entrypoint":"sdk-cli","timestamp":%q,"message":{"id":"m1","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_done","name":"Read","input":{}},{"type":"tool_use","id":"toolu_open","name":"Bash","input":{}}]}}`, t0.Add(time.Second).Format(time.RFC3339)),
+				string(tc.line),
+			}
+			replyParent := "u-large"
+			if tc.reopenWake {
+				transcriptLines = append(transcriptLines,
+					fmt.Sprintf(`{"type":"user","uuid":"u-wake","parentUuid":"u-large","sessionId":"s1","entrypoint":"sdk-cli","timestamp":%q,"message":{"role":"user","content":"<task-notification><task-id>wake1</task-id><status>completed</status><summary>woke</summary></task-notification>"}}`, t0.Add(2500*time.Millisecond).Format(time.RFC3339)),
+				)
+				replyParent = "u-wake"
+			}
+			transcriptLines = append(transcriptLines,
+				fmt.Sprintf(`{"type":"assistant","uuid":"a2","parentUuid":%q,"sessionId":"s1","entrypoint":"sdk-cli","timestamp":%q,"message":{"id":"m2","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"reply"}]}}`, replyParent, t0.Add(3*time.Second).Format(time.RFC3339)),
+				fmt.Sprintf(`{"type":"system","subtype":"stop_hook_summary","uuid":"stop1","parentUuid":"a2","sessionId":"s1","entrypoint":"sdk-cli","timestamp":%q,"preventedContinuation":false}`, t0.Add(4*time.Second).Format(time.RFC3339)),
+			)
+			if err := os.WriteFile(path, []byte(strings.Join(transcriptLines, "\n")+"\n"), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			f := NewFile(path)
+			if _, err := f.Refresh(); err != nil {
+				t.Fatalf("Refresh: %v", err)
+			}
+			fileMeta := f.Meta()
+
+			// Replay with ObserveSkippedUserSDK on line 3 (mirroring transcripttail.Line).
+			var skippedMeta Meta
+			for idx, raw := range transcriptLines {
+				if idx == 2 {
+					skippedMeta.ObserveSkippedUserSDK([]byte(raw))
+					continue
+				}
+				ParseLine(idx+1, []byte(raw), &skippedMeta)
+			}
+
+			if skippedMeta.TurnOpen != fileMeta.TurnOpen || skippedMeta.TurnClosed != fileMeta.TurnClosed {
+				t.Fatalf("stop_hook_summary parity mismatch vs NewFile: skipped=(open:%v closed:%v) NewFile=(open:%v closed:%v)",
+					skippedMeta.TurnOpen, skippedMeta.TurnClosed, fileMeta.TurnOpen, fileMeta.TurnClosed)
+			}
+			wantClosed := len(tc.wantPending) == 0
+			if fileMeta.TurnClosed != wantClosed || fileMeta.TurnOpen != !wantClosed {
+				t.Fatalf("unexpected NewFile turn state: open=%v closed=%v, wantClosed=%v", fileMeta.TurnOpen, fileMeta.TurnClosed, wantClosed)
+			}
+		})
+	}
 }
 
 func BenchmarkParseLinePureRequestMetaFastPath(b *testing.B) {

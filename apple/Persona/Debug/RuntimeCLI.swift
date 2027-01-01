@@ -1,5 +1,6 @@
 #if DEBUG && (os(iOS) || os(visionOS))
 import Network
+import PersonaWire
 import SwiftUI
 import UIKit
 

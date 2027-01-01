@@ -232,16 +232,15 @@ func TestItemsOfMoreSessionsThatHaveNotWrittenYet(t *testing.T) {
 	}
 
 	// A thread a ready app-server has loaded, with no rollout yet.
-	n.codices = newCodexRegistry()
+	resetCodexPool(n)
 	codexHome := canonicalCodexHome(filepath.Join(home, ".codex"), home)
-	n.codices.config.LegacyHome = codexHome
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: codexHome})
 	const thread = "019a0000-0000-7000-8000-000000000001"
-	if id := n.registerCodex(codexHome, thread, ""); id != thread {
+	if id := n.codexPool.Register(codexHome, thread, ""); id != thread {
 		t.Fatalf("registered as %q", id)
 	}
 	gone("a Codex thread no app-server has loaded", thread)
-	n.codices.remotes = map[string]*codexRemote{"app": {n: n, spec: proto.CodexServer{ID: "app", Home: codexHome}, ready: true,
-		threads: map[string]remoteThread{thread: {id: thread, publicID: thread}}}}
+	fixtureOwner(t, n, codexHome, "app", thread, false)
 	empty("a Codex thread an app-server has loaded", thread)
 
 	// A Codex waiting row long open, which no host refresh has registered again yet; once it left its pane, gone.

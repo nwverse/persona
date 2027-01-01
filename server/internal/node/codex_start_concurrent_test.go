@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -34,8 +35,8 @@ func TestCodexStartKeepsRolloutHome(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			n, f := stalledCodexNode(t)
 			codexStartWait = time.Second
-			n.codices = newCodexRegistry()
-			n.configureCodex(proto.CodexConfig{})
+			resetCodexPool(n)
+			n.codexPool.Configure(proto.CodexConfig{})
 			cwd := filepath.Join(n.home, "proj")
 			root := n.home
 			if tc.alternate {
@@ -50,11 +51,11 @@ func TestCodexStartKeepsRolloutHome(t *testing.T) {
 			home := canonicalCodexHome(filepath.Join(root, ".codex"), n.home)
 			writeThread(t, root, rawID, cwd, prompt)
 			discover := func() {
-				n.configureCodex(proto.CodexConfig{Homes: []string{home}})
+				n.codexPool.Configure(proto.CodexConfig{Homes: []string{home}})
 				if tc.paneKnown {
-					n.codices.mu.Lock()
-					n.codices.byPane = map[string]string{"w1:p2": home}
-					n.codices.mu.Unlock()
+
+					n.codexPool.BindPane("w1:p2", home)
+
 				}
 			}
 			if tc.lateHome {
@@ -72,7 +73,7 @@ func TestCodexStartKeepsRolloutHome(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := codexSourceID(home, rawID, n.codexInventory().LegacyHome)
+			want := codexhome.SourceID(home, rawID, n.codexPool.Inventory().LegacyHome)
 			if s.SessionID != want || n.panes.View().Session("w1:p2") != want {
 				t.Fatalf("start returned %q, bound %q, want %q", s.SessionID, n.panes.View().Session("w1:p2"), want)
 			}

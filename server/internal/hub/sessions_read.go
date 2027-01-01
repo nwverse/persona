@@ -50,14 +50,14 @@ func (h *Hub) historySessions(w http.ResponseWriter, r *http.Request, named stri
 	window := q.Window
 	mid := q.Machine
 	em := extensionManager(r) // an extension's token: its manager's machines only
-	if em != "" && mid != "" && h.machineOwner(mid) != em {
+	if em != "" && mid != "" && h.reg().MachineOwner(mid) != em {
 		writeErrCode(w, http.StatusForbidden, codeOtherManager, errOtherManager)
 		return
 	}
 	noSpaces := h.spacesHidden(r)
 	var machines []historyread.Machine
-	for _, m := range h.machinesNow() {
-		owner := h.machineOwner(m.cfg.ID)
+	for _, m := range h.reg().MachinesNow() {
+		owner := h.reg().MachineOwner(m.cfg.ID)
 		if !sessioncache.HistoryInScope(m.cfg.ID, owner, mid, em, named) {
 			continue
 		}
@@ -112,15 +112,15 @@ func (h *Hub) decoratedArchivedSession(m *Machine, sid string) (proto.Session, b
 }
 
 func (h *Hub) exactFallbackRow(r *http.Request, opts sessionlist.Options, sid string) (any, bool) {
-	m := h.localMachine(opts.Machine)
+	m := h.reg().MachineByID(opts.Machine)
 	if m == nil {
 		return nil, false
 	}
-	mid, owner := m.cfg.ID, h.machineOwner(m.cfg.ID)
+	mid, owner := m.cfg.ID, h.reg().MachineOwner(m.cfg.ID)
 	return m.exactLookup.Resolve(r.Context(), opts, mid, owner, sid, sessioncache.ExactSource{
 		Recent: h.listCache.RecentStarts(), Caller: h.managerCaller(owner), Notify: h.notifyBusContext,
 		Archived: func() (proto.Session, bool) { return h.decoratedArchivedSession(m, sid) },
-		Deleted:  func() bool { return m.conversationDeleted(sid) || h.machineOwner(mid) != owner },
+		Deleted:  func() bool { return m.conversationDeleted(sid) || h.reg().MachineOwner(mid) != owner },
 		Hidden:   func(row proto.Session) bool { return h.deletions().For(mid).Hides(row) },
 		Listed:   func() bool { _, listed := m.session(sid); return listed },
 		Told:     func(row proto.Session) proto.Session { return h.toldTo(r).Row(mid, row) },
@@ -128,9 +128,9 @@ func (h *Hub) exactFallbackRow(r *http.Request, opts sessionlist.Options, sid st
 }
 
 func (h *Hub) rememberRecentStart(mid, manager string, row proto.Session) {
-	if m := h.localMachine(mid); m != nil {
+	if m := h.reg().MachineByID(mid); m != nil {
 		_, listed := m.session(row.SessionID)
-		h.listCache.RecentStarts().RecordIfUnlisted(m.cfg.ID, h.machineOwner(m.cfg.ID), manager, row, time.Now(), m.conversationDeleted(row.SessionID) || h.deletions().For(m.cfg.ID).Hides(row), listed)
+		h.listCache.RecentStarts().RecordIfUnlisted(m.cfg.ID, h.reg().MachineOwner(m.cfg.ID), manager, row, time.Now(), m.conversationDeleted(row.SessionID) || h.deletions().For(m.cfg.ID).Hides(row), listed)
 	}
 }
 
@@ -142,11 +142,11 @@ func (h *Hub) observeConversationStartReply(manager string, r *http.Request, res
 
 func (h *Hub) archivedSearchItems(r *http.Request, manager string, allowedMachines []string) []sessionlist.ArchivedItem {
 	sources := make([]sessioncache.ArchiveSource, 0)
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		mid := m.cfg.ID
 		sources = append(sources, sessioncache.ArchiveSource{
 			MachineID: mid,
-			Owner:     h.machineOwner(mid),
+			Owner:     h.reg().MachineOwner(mid),
 			Rows: func() (archived, kept []proto.Session, hidden func(proto.Session) bool) {
 				list, archived := m.keptWhole()
 				del := h.deletions().For(mid)
@@ -172,7 +172,7 @@ func (h *Hub) sessionInfo(w http.ResponseWriter, r *http.Request, m *Machine) {
 	row, listed := m.session(sid)
 	// The archive overlay and the offline fallback both use the hub row.
 	told := h.toldTo(r)
-	out, err = h.deletions().For(mid).ResolveInfo(out, err, told.Row(mid, row), listed, mid, sid, h.machineOwner(mid))
+	out, err = h.deletions().For(mid).ResolveInfo(out, err, told.Row(mid, row), listed, mid, sid, h.reg().MachineOwner(mid))
 	if status, code, msgKey, ok := sessioncache.InfoHTTPError(err); ok {
 		writeErrCode(w, status, code, i18n.Err(msgKey))
 		return
@@ -204,7 +204,7 @@ const (
 // repositoryOrigin asks p's computer for the directory's repository identity. Only a network remote is an origin:
 // a remote that is a local path names a directory of that one computer.
 func (h *Hub) repositoryOrigin(p sessionlist.Place) (string, int) {
-	m := h.machineByID(p.Machine)
+	m := h.reg().MachineByID(p.Machine)
 	if m == nil || p.Key == "" {
 		return "", originUnanswered
 	}
@@ -246,7 +246,7 @@ func (h *Hub) sessionCatalogOf(ctx context.Context, index *sessionlist.Index, op
 // machines in the hub's current fleet and each machine's listed then archived rows.
 func (h *Hub) spaceAttrs(machines map[string]bool, counted map[sessionlist.Place]sessionlist.PlaceCount) map[sessionlist.Place]spaceAttr {
 	var rows []sessioncache.SpaceRow
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		if !machines[m.cfg.ID] {
 			continue
 		}

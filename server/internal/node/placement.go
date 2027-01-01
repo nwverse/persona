@@ -702,18 +702,16 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 	n.resolve(m, contested) // the owner of every session live in two hosts (ownership.go)
 	// Codex panes: the thread named in the title (what the pane shows now: a /resume in Codex changes it), else what
 	// herdr's Codex integration or our own start said. An unidentified Codex in a herdr tab has its own waiting row.
-	if n.codices != nil {
-		n.codices.paneReads.retain(codex)
+	if n.codexPool != nil {
+		n.codexPaneReads.retain(codex)
 	}
-	paneDeadline := time.Now().Add(n.codexHomeListBudget())
+	paneDeadline := time.Now().Add(n.CodexHomeListBudget())
 	pidOf := func(a host.Agent) (int, string, time.Time) {
 		return codexhome.ResolvePanePID(a, procStartMarkOf, func(pane string) (int, string) {
-			if n.codices == nil {
+			if n.codexPool == nil {
 				return 0, ""
 			}
-			n.codices.mu.Lock()
-			defer n.codices.mu.Unlock()
-			return n.codices.byPanePID[pane], n.codices.byPanePIDStart[pane]
+			return n.codexPool.PaneProcess(pane)
 		})
 	}
 	baseM := m
@@ -873,7 +871,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 		for _, r := range releasedBindings {
 			n.state.LeaveSwitchPane(r[1], r[0])
 		}
-		n.observeCodexExitsWith(committedView, guessedCodex, unknownCodex)
+		n.codexPool.ObserveExitsWith(committedView, guessedCodex, unknownCodex)
 	}
 	// Session state moved to a pane's real id is written once mu is released: a write tells the hub (record.Store.Connect).
 	for _, do := range after {

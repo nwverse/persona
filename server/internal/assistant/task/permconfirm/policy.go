@@ -329,7 +329,14 @@ func ValidateExecutionGrant(grant db.TodoDecisionRow, launcher, host, tier, cwd,
 // CheckAdmittedWorkspace verifies that the admitted workspace path equals the authorized target: the execution
 // grant's workspace for a continuation bound to an execution decision, else the confirmed preview workspace. Every
 // bound task fails closed when the admitted path is missing, not absolute, or differs from the authorized target.
-func CheckAdmittedWorkspace(execDecisionID string, confirmation *assistantwire.TaskPermissionPreview, resolved *assistantwire.TaskWorkspaceResolved, grant db.TodoDecisionRow, grantOK bool) error {
+// Callers pass resolved with the machine that admitted it; when either resolved.Machine or grant.SourceMachine is
+// non-empty both must be set and name the same physical machine through sameMachine (exact string equality when it
+// is nil), so a legacy read-only grant cannot rebind onto another machine's isolated workspace. An empty
+// resolved.Machine is only valid when grant.SourceMachine is also empty.
+// A legacy grant recorded from a read-only role (readonlyGrant) may rebind to an admitted isolated workspace
+// (isolated): its absolute admitted path replaces the recorded workspace only for that explicit rebind, while any
+// confirmation still has to name the admitted target.
+func CheckAdmittedWorkspace(execDecisionID string, confirmation *assistantwire.TaskPermissionPreview, resolved *assistantwire.TaskWorkspaceResolved, grant db.TodoDecisionRow, grantOK, readonlyGrant, isolated bool, sameMachine func(string, string) bool) error {
 	if execDecisionID == "" && confirmation == nil {
 		return nil
 	}
@@ -337,11 +344,27 @@ func CheckAdmittedWorkspace(execDecisionID string, confirmation *assistantwire.T
 		return ErrExecutionPermissionChanged
 	}
 	if execDecisionID != "" {
-		if !grantOK || grant.ExecutionWorkspace == "" || !proto.NodeAbs(grant.ExecutionWorkspace) ||
-			resolved.Path != grant.ExecutionWorkspace {
+		if !grantOK || grant.ExecutionWorkspace == "" || !proto.NodeAbs(grant.ExecutionWorkspace) {
 			return ErrExecutionPermissionChanged
 		}
-		if confirmation != nil && confirmation.Workspace != "" && confirmation.Workspace != grant.ExecutionWorkspace {
+		if grant.SourceMachine != "" || resolved.Machine != "" {
+			same := sameMachine
+			if same == nil {
+				same = func(a, b string) bool { return a == b }
+			}
+			if grant.SourceMachine == "" || resolved.Machine == "" || !same(grant.SourceMachine, resolved.Machine) {
+				return ErrExecutionPermissionChanged
+			}
+		}
+		rebind := readonlyGrant && isolated
+		if !rebind && resolved.Path != grant.ExecutionWorkspace {
+			return ErrExecutionPermissionChanged
+		}
+		target := grant.ExecutionWorkspace
+		if rebind {
+			target = resolved.Path
+		}
+		if confirmation != nil && confirmation.Workspace != "" && confirmation.Workspace != target {
 			return ErrExecutionPermissionChanged
 		}
 		return nil
@@ -475,7 +498,7 @@ func CheckLaunchParams(execDecisionID string, p *assistantwire.TaskPermissionPre
 		return ErrExecutionPermissionChanged
 	}
 	if p != nil {
-		if err := CheckAdmittedWorkspace("", p, resolved, db.TodoDecisionRow{}, false); err != nil {
+		if err := CheckAdmittedWorkspace("", p, resolved, db.TodoDecisionRow{}, false, false, false, nil); err != nil {
 			return err
 		}
 		if params["cwd"] != p.Workspace || params["permission_mode"] != p.Effective {

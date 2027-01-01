@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// What This Computer Can Do on a machine's page (#3018, the web's NodeHealth, docs/server/machines.md「Doctor: what this computer can do」): the node's

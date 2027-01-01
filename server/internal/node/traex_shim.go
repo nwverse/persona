@@ -2,14 +2,16 @@ package node
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
@@ -42,7 +44,7 @@ func (n *Node) traexPath(id string) string { return n.traexPathIn(id, nil) }
 // traexPathIn is traexPath sharing the list pass's paginated snapshot, existence cache, and missLook.
 func (n *Node) traexPathIn(id string, pass *rolloutRound) string {
 	if _, ok := n.traexThreadIn(id, pass); ok {
-		p := n.codexAppHistoryFile(codexSource{home: n.traexHome(), thread: id})
+		p := n.codexAppHistoryFile(codexdaemon.NewSource(n.traexHome(), id, ""))
 		if transcriptFileExistsIn(p, pass.files()) {
 			return p
 		}

@@ -140,7 +140,7 @@ func (s *Service) createScreenInteraction(machine string, sess proto.Session) {
 		return
 	}
 	back, told, handed := got.Back(), got.Told(), got.Owners()
-	s.record(ix)
+	s.Record(ix)
 	if !s.fleet.cards.IsCurrent(p) {
 		return
 	}
@@ -152,12 +152,12 @@ func (s *Service) createScreenInteraction(machine string, sess proto.Session) {
 		return // Reconnecting a terminal must not lose a question held by its supervisor.
 	}
 	if back || d == nil || handed {
-		s.show(ix) // back: pushed before the node's connection ended (#4252); no dialog: the real card rings later (#4450)
+		s.ShowCard(ix) // back: pushed before the node's connection ended (#4252); no dialog: the real card rings later (#4450)
 		if back {
 			go s.channelInteractionBack(ix)
 		}
 	} else {
-		s.announce(ix)
+		s.Announce(ix)
 	}
 	if d == nil {
 		s.fleet.upgradeMu.Lock()
@@ -227,7 +227,7 @@ func (s *Service) screenGone(machine string, row proto.Session, card *cardbook.C
 
 func (s *Service) finishScreen(card *cardbook.Card) {
 	ix, reason := s.fleet.cards.Withdrawn(card)
-	if err := s.recordEndOccurrenceStrictBy(ix, "cancelled", db.EndedByCleared, &proto.Resolution{Dismiss: true, Reason: reason}); err != nil {
+	if err := s.RecordEndOccurrenceStrictBy(ix, "cancelled", db.EndedByCleared, &proto.Resolution{Dismiss: true, Reason: reason}); err != nil {
 		s.logf("record screen card withdrawal: %v", err)
 	}
 	s.finishLogicalInteractionRoute(ix.ID)
@@ -307,7 +307,7 @@ func (s *Service) ringScreenUpgradeIfDue(ix proto.Interaction, card *cardbook.Ca
 		return true
 	}
 	if now, ring := s.fleet.cards.Ring(card); ring {
-		s.announce(now)
+		s.Announce(now)
 	}
 	return true
 }

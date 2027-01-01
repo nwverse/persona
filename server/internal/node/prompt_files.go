@@ -57,7 +57,7 @@ func (n *Node) selectedFiles(ctx context.Context, text, cwd, launcher, runtime s
 	n.mu.Lock()
 	machine := n.machineID
 	n.mu.Unlock()
-	base, _, err := n.statSafe(cwd)
+	base, _, err := n.pathGuard().StatSafe(cwd)
 	if err != nil {
 		return nil, fileSelectionUnavailable(ctx)
 	}
@@ -70,7 +70,7 @@ func (n *Node) selectedFiles(ctx context.Context, text, cwd, launcher, runtime s
 		if path == "" || strings.TrimSpace(ref.Path) != ref.Path {
 			return nil, fileSelectionUnavailable(ctx)
 		}
-		real, st, e := n.statSafe(path)
+		real, st, e := n.pathGuard().StatSafe(path)
 		if e != nil || !st.Mode().IsRegular() {
 			return nil, fileSelectionUnavailable(ctx)
 		}
@@ -172,8 +172,8 @@ func (n *Node) checkSessionFileCwd(ctx context.Context, id, cwd, text string, st
 	if filepath.Clean(cwd) == filepath.Clean(known) {
 		return nil
 	}
-	realCwd, _, err1 := n.statSafe(cwd)
-	realKnown, _, err2 := n.statSafe(known)
+	realCwd, _, err1 := n.pathGuard().StatSafe(cwd)
+	realKnown, _, err2 := n.pathGuard().StatSafe(known)
 	if err1 != nil || err2 != nil || realCwd != realKnown {
 		return fileSelectionUnavailable(ctx)
 	}

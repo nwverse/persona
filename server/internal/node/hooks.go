@@ -71,7 +71,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		n.noteHerdrSessionID(sid, sess)
 		return nil, nil // a blocked named herdr session (herdrsessions.go): nothing reported, no card; Claude Code asks itself
 	}
-	if n.sessionBlocked(sid, in.Cwd) {
+	if n.Blocked(sid, in.Cwd) {
 		return nil, nil // a blocked Agent folder (agentdirs.go): nothing reported, no card; Claude Code asks itself
 	}
 	if req.ReportOnly && !n.takesReport(in) {
@@ -109,30 +109,30 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			return nil, nil
 		case "SubagentStop":
 			if !req.Resume {
-				return n.receipts.Observe(in, nil, nil), nil
+				return n.toolGate.Receipts().Observe(in, nil, nil), nil
 			}
 			return nil, nil
 		case "Stop", "SessionStart", "UserPromptSubmit":
 			noteLiveCategories(req.CategoriesFile)
-			n.receipts.Boundary(in.HookEventName, sid, string(in.AgentID), in.Source, req.Resume)
+			n.toolGate.Receipts().Boundary(in.HookEventName, sid, string(in.AgentID), in.Source, req.Resume)
 			if in.HookEventName == "SessionStart" && in.Source == "compact" && n.hooks.HasIdleCompact(sid) {
 				n.notifySessions()
 			}
 		case "PostToolUse", "PostToolUseFailure":
 			if in.ToolName == askTool && in.HookEventName == "PostToolUse" {
-				n.questions.Complete(in, time.Now())
+				n.toolGate.Questions().Complete(in, time.Now())
 			}
 			if n.peer != nil && !req.Resume && hooks.ReportedEvent(in) {
 				n.rememberTranscript(in)
 				n.notifyHookEvent(ctx, req, in, stopSig)
 			}
-			out := n.receipts.Result(in.HookEventName, hooks.PermissionScope(in), string(in.ToolUseID), hooks.PermissionKey(in))
+			out := n.toolGate.Receipts().Result(in.HookEventName, hooks.PermissionScope(in), string(in.ToolUseID), hooks.PermissionKey(in))
 			if !req.Resume && in.HookEventName == "PostToolUse" {
 				rows, at := n.inventory.Probe()
 				if time.Since(at) > sessionProbeInventoryMaxAge {
 					rows = nil
 				}
-				out = n.receipts.Observe(in, rows, out)
+				out = n.toolGate.Receipts().Observe(in, rows, out)
 				if events, noRef := larkgateport.PostToolLarkWriteEvents(in.ToolName, toolInput, []byte(in.ToolResponse), sid); n.peer != nil {
 					if len(events) > 0 {
 						gp := n.gates()
@@ -149,7 +149,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 				out = attach(sid, in.ToolName, out)
 			}
 			if !req.Resume && in.HookEventName == "PostToolUseFailure" && in.AgentID == "" && n.peer != nil {
-				out = n.receipts.ToolError(ctx, in, out, n.peer.Call)
+				out = n.toolGate.Receipts().ToolError(ctx, in, out, n.peer.Call)
 			}
 			return out, nil
 		}
@@ -196,7 +196,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		if in.ToolName == "EnterPlanMode" {
 			n.state.EnterPlanMode(sid, in.PermissionMode)
 		}
-		if name, ok := compat.PersonaMCPTool(in.ToolName); ok && !n.localToolVisibleThrough(ctx, n.canonicalAssistantSession(sid), name, toolfold.SOTAAuthority(name)) {
+		if name, ok := compat.PersonaMCPTool(in.ToolName); ok && !n.catalog().VisibleThrough(ctx, n.canonicalAssistantSession(sid), name, toolfold.SOTAAuthority(name)) {
 			return preToolDecision("deny", i18n.Err("assistant-tool_visibility.refused").Error()), nil
 		}
 	}
@@ -305,7 +305,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			return preToolDecision("deny", duplicateQuestionReason), nil
 		}
 		// Let Claude draw its own dialog. PermissionRequest below carries the phone card and its answer (#2382).
-		n.questions.Before(in, time.Now())
+		n.toolGate.Questions().Before(in, time.Now())
 		return nil, nil
 
 	case in.HookEventName == "PermissionRequest" && in.ToolName == "ExitPlanMode":
@@ -318,9 +318,9 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		n.prepareExitPlan(sid, in.ToolInput, &ix)
 		// The terminal's own dialog may decide the plan while the card still waits (the card is not always
 		// withdrawn then): the footer is watched from now, until the card is answered.
-		ctx, answered, stop := n.decided.Watch(ctx, in)
+		ctx, answered, stop := n.toolGate.Authorizer().Watch(ctx, in)
 		defer stop()
-		if n.decided.Grace(ctx, answered) {
+		if n.toolGate.Authorizer().Grace(ctx, answered) {
 			return nil, nil
 		}
 		decided := &hooks.TerminalDecision{}
@@ -338,7 +338,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		if !*res.Approve {
 			return permissionDecision(map[string]any{"behavior": "deny", "message": secgate.PlanDenyMessage(res)}), nil
 		}
-		n.receipts.Save(ix, res, hooks.PermissionScope(in), hooks.PermissionKey(in))
+		n.toolGate.Receipts().Save(ix, res, hooks.PermissionScope(in), hooks.PermissionKey(in))
 		mode := n.resolvePlanApproval(sid, in.PermissionMode, ix, res, false)
 		// A bare allow does not close the plan dialog; it needs updatedInput plus a setMode update (2.1.310).
 		return permissionDecision(secgate.PlanAllowDecision(in.ToolInput, mode)), nil
@@ -356,13 +356,13 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			hooks.Withdraw(n.peer, ix)
 			return nil, nil
 		}
-		ctx, otherAnswered, stopOther := n.decided.Watch(ctx, in)
+		ctx, otherAnswered, stopOther := n.toolGate.Authorizer().Watch(ctx, in)
 		defer stopOther()
-		ctx, questionAnswered, stopQuestion, toolUseID := n.questions.Watch(ctx, in, req.Attempt, req.Resume)
+		ctx, questionAnswered, stopQuestion, toolUseID := n.toolGate.Questions().Watch(ctx, in, req.Attempt, req.Resume)
 		defer stopQuestion()
 		answered := func() bool { return otherAnswered() || questionAnswered() }
 		ix.ToolUseID = toolUseID
-		if n.decided.Grace(ctx, answered) {
+		if n.toolGate.Authorizer().Grace(ctx, answered) {
 			if questionAnswered() {
 				// No new ask means askOnce cannot withdraw the resumable card retained by the hub (#2382).
 				hooks.Withdraw(n.peer, ix)
@@ -382,13 +382,13 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		var input map[string]any
 		_ = json.Unmarshal(in.ToolInput, &input)
 		n.state.ClearPlanSelfEntered(sid)
-		n.receipts.Save(ix, res, hooks.PermissionScope(in), hooks.PermissionKey(in))
+		n.toolGate.Receipts().Save(ix, res, hooks.PermissionScope(in), hooks.PermissionKey(in))
 		input["answers"] = res.Answers
 		return permissionDecision(map[string]any{"behavior": "allow", "updatedInput": input}), nil
 
 	case in.HookEventName == "PermissionRequest":
 		g := permissionGate{bashGate{n}, req}
-		return hooks.PermissionOutput(hooks.DecidePermission(ctx, &n.decided, g, g, g, in, ix))
+		return hooks.PermissionOutput(hooks.DecidePermission(ctx, n.toolGate.Authorizer(), g, g, g, in, ix))
 	}
 	return nil, nil
 }
@@ -544,7 +544,7 @@ func (n *Node) ask(ctx context.Context, ix proto.Interaction) (proto.Resolution,
 func (n *Node) askOnce(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
 	var origin string
 	if ix.SessionID != "" && n.peer != nil {
-		defer n.enterActiveAsk(ctx, ix)()
+		defer n.Enter(ctx, ix)()
 		origin = n.assistantOrigin(ix.SessionID)
 		if origin == "" {
 			if parent, _, ok := splitRuntimeChild(ix.SessionID); ok {
@@ -552,14 +552,14 @@ func (n *Node) askOnce(ctx context.Context, ix proto.Interaction) (proto.Resolut
 			}
 		}
 	}
-	return n.decided.Authorize(ctx, n.peer, ix, origin)
+	return n.toolGate.Authorizer().Authorize(ctx, n.peer, ix, origin)
 }
 
-// enterActiveAsk marks ix's session as holding an in-flight interaction.create RPC. When the session is currently
+// Enter marks ix's session as holding an in-flight interaction.create RPC. When the session is currently
 // listed via claudeSessions (outside Persona's managed panes), entering flushes sessions.changed (Capabilities.Approve
 // = true) to the wire before interaction.create reaches the hub so clients do not lock the card, and leaving pokes a
 // refresh once the last active interaction for that session finishes.
-func (n *Node) enterActiveAsk(ctx context.Context, ix proto.Interaction) func() {
+func (n *Node) Enter(ctx context.Context, ix proto.Interaction) func() {
 	id := ix.SessionID
 	first, leave := n.activeAskTable().Enter(ctx, ix)
 	if first && n.isOutsideListed(id) {
@@ -609,7 +609,7 @@ func (n *Node) paneCaller(pane string) string {
 }
 
 func (n *Node) replay() *hooks.Replay {
-	return hooks.NewReplay(n.peer, &n.ahead, &n.questions, n.ownPane, n.observeReplay, n.notifyCall, n.logf).
+	return hooks.NewReplay(n.peer, &n.ahead, n.toolGate.Questions(), n.ownPane, n.observeReplay, n.notifyCall, n.logf).
 		WithStopLoss(&n.stopLoss, n.lookupStopLossSession, func(pane string) string { id, _ := n.scriptSession(pane, ""); return id }, n.reportTodo)
 }
 
@@ -623,7 +623,7 @@ func (n *Node) observeReplay(req sockRequest, in hookInput, at time.Time) (strin
 		n.noteHerdrSessionID(sid, sess)
 		return "", false // a blocked named herdr session (herdrsessions.go): kept while the hub was away, never sent
 	}
-	if n.sessionBlocked(sid, in.Cwd) {
+	if n.Blocked(sid, in.Cwd) {
 		return "", false // a blocked Agent folder (agentdirs.go): kept while the hub was away, never sent
 	}
 	if req.ReportOnly && !n.takesReport(in) {
