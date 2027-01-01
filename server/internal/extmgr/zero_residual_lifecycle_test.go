@@ -507,7 +507,7 @@ func testRetainedRecovery(t *testing.T, cohort, action string) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := reg.Install(ctx, preview.ID, preview.Digest, "owner"); !errors.Is(err, extension.ErrIdentity) || reg.Snapshot(id) != nil {
+	if _, err := reg.Install(ctx, preview.ID, preview.Digest, "owner"); !errors.Is(err, map[bool]error{true: extension.ErrRetainedDataVersion, false: extension.ErrIdentity}[cohort == "major" || cohort == "minor"]) || reg.Snapshot(id) != nil { // #51430 major/minor: incompatible retained data
 		t.Fatalf("unconfirmed install: %v", err)
 	}
 	if code, _ := call(t, manager.routes(), "DELETE", remove, manager.cfg.Token, ""); code != 404 {
