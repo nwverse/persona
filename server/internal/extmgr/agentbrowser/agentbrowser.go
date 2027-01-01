@@ -470,6 +470,9 @@ func (r Revocation) Validate() error {
 			return errors.New("agent browser revocation task space is invalid")
 		}
 	}
+	if r.sessionID == "" && r.machineID == "" && len(r.taskSpaces) == 0 {
+		return errors.New("agent browser revocation requires a session, machine or task space scope")
+	}
 	return nil
 }
 

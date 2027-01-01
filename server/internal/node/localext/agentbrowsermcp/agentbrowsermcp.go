@@ -412,7 +412,7 @@ func (g *Gate) SetEnabled(enabled bool) error {
 	persistErr := g.persistLocked()
 	g.mu.Unlock()
 	var revokeErr error
-	if revoking {
+	if revoking && len(taskSpaces) > 0 {
 		revokeErr = g.notifyRevocation(revoker, revocation{reason: RevokeReasonGateOff, taskSpaces: taskSpaces})
 	}
 	if persistErr != nil {
@@ -436,7 +436,10 @@ func (g *Gate) KillSwitch() error {
 	g.err = nil
 	persistErr := g.persistLocked()
 	g.mu.Unlock()
-	revokeErr := g.notifyRevocation(revoker, revocation{reason: RevokeReasonKillSwitch, taskSpaces: taskSpaces})
+	var revokeErr error
+	if len(taskSpaces) > 0 {
+		revokeErr = g.notifyRevocation(revoker, revocation{reason: RevokeReasonKillSwitch, taskSpaces: taskSpaces})
+	}
 	if persistErr != nil {
 		return persistErr
 	}
@@ -475,7 +478,7 @@ func (g *Gate) SetAllowedSites(sites []string) error {
 	persistErr := g.persistLocked()
 	g.mu.Unlock()
 	var revokeErr error
-	if downgraded {
+	if downgraded && len(taskSpaces) > 0 {
 		revokeErr = g.notifyRevocation(revoker, revocation{reason: RevokeReasonPolicyDowngrade, taskSpaces: taskSpaces})
 	}
 	if persistErr != nil {

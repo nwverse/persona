@@ -684,6 +684,10 @@ func TestAgentBrowserActiveTaskSpaceCleanupOnRevocation(t *testing.T) {
 		t.Fatal("active spaces remained after revocations")
 	}
 	// Revoker errors propagate while local revocation still applied.
+	stNow, _ := g.State()
+	if !g.trackActive("s1", "rt-1", "mac", "main", stNow.RevocationGen()) {
+		t.Fatal("could not seed active space for revoker error test")
+	}
 	rec.err = errors.New("hub unavailable")
 	if err := g.KillSwitch(); err == nil {
 		t.Fatal("revoker error swallowed")
@@ -830,6 +834,13 @@ func TestAgentBrowserGateRevocationConcurrent(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+	stNow, err := g.State()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !g.trackActive("s1", "rt-1", "mac", "main", stNow.RevocationGen()) {
+		t.Fatal("could not seed active space before final kill switch")
+	}
 	if err := g.KillSwitch(); err != nil {
 		t.Fatal(err)
 	}
@@ -970,5 +981,33 @@ func TestAgentBrowserGateRevocationFencesInFlightCallAndReclaims(t *testing.T) {
 				t.Fatalf("in-flight reclaim notification missing task space %q: %+v", taskSpace, last)
 			}
 		})
+	}
+}
+
+func TestAgentBrowserGateRevocationWithoutActiveSpacesDoesNotNotifyUnscoped(t *testing.T) {
+	g, _ := testSetup(t)
+	enable(t, g)
+	rec := &revokeRecorder{}
+	g.SetRevoker(rec.record)
+	// Policy downgrade, gate off and kill switch with no local active task spaces must only bump the
+	// local generation; they must not send an unscoped revocation to the Hub that closes other computers.
+	if err := g.SetAllowedSites([]string{"https://other.example"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.SetEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.SetEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.KillSwitch(); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.events) != 0 {
+		t.Fatalf("empty gate revocation notified the Hub with unscoped events: %+v", rec.events)
+	}
+	st, _ := g.State()
+	if st.Enabled() || st.RevocationGen() != 3 {
+		t.Fatalf("gate state after three revocations = %+v", st)
 	}
 }

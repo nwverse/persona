@@ -323,6 +323,7 @@ func TestAgentBrowserRevocationFiltersAndRestoresOnFailure(t *testing.T) {
 	bridge.tracker.track(trackedSpace{MachineID: "mac", SessionID: "s3", Slot: "main", ExtID: AgentRunPrefix + "s3", TaskSpace: AgentSessionName("s3", "main"), Backend: "ego", Policy: policy}, bridge.tracker.Epoch())
 	for _, rev := range []Revocation{
 		{reason: "bogus"},
+		{reason: RevokeReasonKillSwitch},
 		{reason: RevokeReasonKillSwitch, sessionID: "../bad"},
 		{reason: RevokeReasonKillSwitch, taskSpaces: []string{"persona-x"}},
 	} {
@@ -335,12 +336,12 @@ func TestAgentBrowserRevocationFiltersAndRestoresOnFailure(t *testing.T) {
 	}
 	// Failed cleanup restores the tracked space for a later retry.
 	backend.err = errors.New("node unavailable")
-	res := ServeRevocation(context.Background(), Revocation{reason: RevokeReasonKillSwitch}, bridge)
+	res := ServeRevocation(context.Background(), Revocation{reason: RevokeReasonKillSwitch, machineID: "mac"}, bridge)
 	if !res.IsError || bridge.tracker.Len() != 1 {
 		t.Fatalf("failed cleanup result=%+v tracked=%d", res, bridge.tracker.Len())
 	}
 	backend.err = nil
-	if res := ServeRevocation(context.Background(), Revocation{reason: RevokeReasonKillSwitch}, bridge); res.IsError || bridge.tracker.Len() != 0 {
+	if res := ServeRevocation(context.Background(), Revocation{reason: RevokeReasonKillSwitch, machineID: "mac"}, bridge); res.IsError || bridge.tracker.Len() != 0 {
 		t.Fatalf("retry cleanup result=%+v tracked=%d", res, bridge.tracker.Len())
 	}
 	audit := (*logs)[len(*logs)-1]
@@ -367,7 +368,7 @@ func TestAgentBrowserActiveTrackerConcurrent(t *testing.T) {
 					_ = ServeRevocation(context.Background(), Revocation{reason: RevokeReasonPolicyDowngrade, sessionID: req.sessionID}, bridge)
 				}
 				if j%7 == 0 {
-					_ = ServeRevocation(context.Background(), Revocation{reason: RevokeReasonKillSwitch}, bridge)
+					_ = ServeRevocation(context.Background(), Revocation{reason: RevokeReasonKillSwitch, machineID: "mac"}, bridge)
 				}
 				_ = bridge.tracker.Active()
 				_ = bridge.tracker.Len()
@@ -375,7 +376,7 @@ func TestAgentBrowserActiveTrackerConcurrent(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	if res := ServeRevocation(context.Background(), Revocation{reason: RevokeReasonKillSwitch}, bridge); res.IsError || bridge.tracker.Len() != 0 {
+	if res := ServeRevocation(context.Background(), Revocation{reason: RevokeReasonKillSwitch, machineID: "mac"}, bridge); res.IsError || bridge.tracker.Len() != 0 {
 		t.Fatalf("final cleanup = %+v tracked=%d", res, bridge.tracker.Len())
 	}
 }
@@ -787,7 +788,7 @@ func TestRapidAgentBrowserTrackerRevocationStateMachine(t *testing.T) {
 		slots := []string{"main", "work"}
 		steps := rapid.IntRange(1, 30).Draw(rt, "steps")
 		for i := 0; i < steps; i++ {
-			op := rapid.SampledFrom([]string{"track", "revoke_session", "revoke_machine", "revoke_all"}).Draw(rt, "op")
+			op := rapid.SampledFrom([]string{"track", "revoke_session", "revoke_machine", "revoke_machine_reason"}).Draw(rt, "op")
 			switch op {
 			case "track":
 				m := rapid.SampledFrom(machines).Draw(rt, "machine")
@@ -820,13 +821,18 @@ func TestRapidAgentBrowserTrackerRevocationStateMachine(t *testing.T) {
 						delete(model, k)
 					}
 				}
-			case "revoke_all":
+			case "revoke_machine_reason":
+				m := rapid.SampledFrom(machines).Draw(rt, "machine")
 				reason := rapid.SampledFrom([]string{RevokeReasonKillSwitch, RevokeReasonGateOff, RevokeReasonPolicyDowngrade}).Draw(rt, "reason")
-				res := ServeRevocation(context.Background(), Revocation{reason: reason}, bridge)
+				res := ServeRevocation(context.Background(), Revocation{reason: reason, machineID: m}, bridge)
 				if res.IsError {
-					rt.Fatalf("revoke all failed: %+v", res)
+					rt.Fatalf("machine reason revoke failed: %+v", res)
 				}
-				model = map[string]trackedSpace{}
+				for k, sp := range model {
+					if sp.MachineID == m {
+						delete(model, k)
+					}
+				}
 			}
 			active := bridge.tracker.Active()
 			if len(active) != len(model) {
@@ -860,7 +866,7 @@ func TestAgentBrowserDownloadConcurrentSafety(t *testing.T) {
 			if res := Serve(ctx, req, bridge); res.IsError {
 				t.Errorf("concurrent download failed: %+v", res)
 			}
-			_ = ServeRevocation(context.Background(), Revocation{reason: RevokeReasonKillSwitch}, bridge)
+			_ = ServeRevocation(context.Background(), Revocation{reason: RevokeReasonKillSwitch, machineID: "mac"}, bridge)
 		}()
 	}
 	wg.Wait()
@@ -1099,7 +1105,7 @@ func TestAgentBrowserRevocationFencesInFlightRunAndReclaimsSpace(t *testing.T) {
 			done := make(chan proto.ToolResult, 1)
 			go func() { done <- Serve(context.Background(), req, bridge) }()
 			<-runEntered
-			rev, err := NewRevocation(RevokeReasonKillSwitch, "", "", nil)
+			rev, err := NewRevocation(RevokeReasonKillSwitch, "", "mac", nil)
 			if err != nil {
 				t.Fatal(err)
 			}

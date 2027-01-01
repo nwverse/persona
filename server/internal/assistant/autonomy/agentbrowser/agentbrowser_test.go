@@ -291,6 +291,7 @@ func TestAgentBrowserHubBridgeRunDownloadRejectsBadInputAndClosedSessions(t *tes
 		{"navigate action", func(h *testHost) {}, json.RawMessage(`{"action":"agent.browser.navigate","session_id":"s1","runtime_id":"rt-1","machine":"mac"}`)},
 		{"download traversal filename is forwarded only", func(h *testHost) {}, json.RawMessage(`{"action":"agent.browser.download","session_id":"s1","runtime_id":"rt-1","machine":"mac","filename":"../x"}`)},
 		{"revoke bad reason", func(h *testHost) {}, json.RawMessage(`{"action":"agent.browser.revoke","session_id":"s1","reason":"nope"}`)},
+		{"revoke unscoped", func(h *testHost) {}, json.RawMessage(`{"action":"agent.browser.revoke","reason":"kill_switch"}`)},
 		{"revoke bad task space", func(h *testHost) {}, json.RawMessage(`{"action":"agent.browser.revoke","session_id":"s1","reason":"kill_switch","task_spaces":["persona-x"]}`)},
 		{"revoke bad session", func(h *testHost) {}, json.RawMessage(`{"action":"agent.browser.revoke","session_id":"../x","reason":"kill_switch"}`)},
 	}
