@@ -213,18 +213,18 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 		return false, false, "", err
 	}
 	if queued == nil && !n.isAssistantSession(id) && !isGuest {
-		if c, t, ok := n.codexEffortThreadCtx(ctx, id); ok {
-			wait, err := n.setCodexSettings(ctx, id, c, t, model, mode, effort)
+		if c, t, ok := n.codexPool.EffortThreadCtx(ctx, id); ok {
+			wait, err := n.codexPool.SetSettings(ctx, id, c, t, model, mode, effort)
 			if wait {
 				return effort != "", false, "queued", nil
 			}
 			return false, err == nil && (mode != "" || strings.TrimSpace(model) != "" || strings.TrimSpace(effort) != ""), "", err
 		}
-		if src, found := n.codexSource(id); found && codexDesktopChat(src) {
+		if src, found := n.codexPool.Source(id); found && (*codexRound)(nil).Chat(src) {
 			if err := n.switching().Refusal(id); err != nil {
 				return false, false, "", err
 			}
-			if err := n.codexDesktopModes(ctx, id, src, model, mode, effort); err != nil {
+			if err := n.codexPool.DesktopModes(ctx, id, src, model, mode, effort); err != nil {
 				return false, false, "", err
 			}
 			return false, strings.TrimSpace(model) != "" || strings.TrimSpace(effort) != "", "", nil

@@ -76,7 +76,7 @@ func TestWorkspaceLegacyFirstRequestAndUnconfirmedReplay(t *testing.T) {
 					result, err := NewAgentWorktree(ctx, call, machine, cwd, "stage", "", false, permit)
 					return result.Path, err
 				},
-				StartWorkerFn: func(_ context.Context, _ string, launch assistantwire.ResolvedLaunchWire, _, _ any, _, _ string, _ proto.StartIdempotencyKey) (proto.Session, error) {
+				StartWorkerFn: func(_ context.Context, _ string, _ assistantwire.RolePipelineStage, launch assistantwire.ResolvedLaunchWire, _, _ any, _, _ string, _ proto.StartIdempotencyKey) (proto.Session, error) {
 					launches.Add(1)
 					if launch.Workdir != "/trees/stage" {
 						t.Errorf("launch path %q", launch.Workdir)

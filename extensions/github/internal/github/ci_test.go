@@ -603,3 +603,70 @@ func TestCIScheduledWorkflowOnDefaultBranchIsFYI(t *testing.T) {
 		t.Fatalf("expected scheduled main failure to be fyi, got tier=%q why=%q", th.Tier, th.Why)
 	}
 }
+
+// A newer failed run after the user read the CI notification makes the item unread again: GitHub sent no
+// notification for that run, so the follow-up is the one move the user has not seen (#52205).
+func TestCIFollowUpNewFailureResetsRead(t *testing.T) {
+	oldRecheck := ciRecheck
+	ciRecheck = 0
+	t.Cleanup(func() { ciRecheck = oldRecheck })
+	f := &fakeCI{branches: map[string]bool{"main": true}}
+	base := time.Now().Add(-2 * time.Hour).UTC().Truncate(time.Second)
+	f.noteAt("1", "CI workflow run failed for main branch", "example-org/example-repo", base)
+	c := f.server(t)
+	if _, _, err := c.poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	const thread = "ci:example-org/example-repo@main"
+	c.inbox.mu.Lock()
+	c.inbox.things[thread].Read = true
+	c.inbox.mu.Unlock()
+
+	failed := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	f.mu.Lock()
+	f.runs = map[string]string{"main": "[" + runJSON("CI", "completed", "failure", failed) + "]"}
+	f.mu.Unlock()
+	if !c.followUpCI(context.Background()) {
+		t.Fatal("the newer failed run should move the item")
+	}
+	th := things(t, c)[thread]
+	if th.Read {
+		t.Fatalf("a newer failed run must make a read CI item unread again: %+v", th)
+	}
+	if !th.At.Equal(failed) || th.Last != failed.Format(time.RFC3339) ||
+		th.Preview != "CI workflow run failed for main branch" {
+		t.Fatalf("the item did not join the newer failure: %+v", th)
+	}
+}
+
+// A CI item on one of my open PRs carries the PR's canonical URL as an external_object tag, and the tags
+// describeCI adds survive the notification assembly merge instead of being overwritten (#52205).
+func TestCIPRItemKeepsExternalObjectTag(t *testing.T) {
+	f := &fakeCI{branches: map[string]bool{"feat/x": true}}
+	f.note("1", "CI workflow run failed for feat/x branch", "example-org/example-repo")
+	c := f.server(t)
+	if _, _, err := c.poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	th := things(t, c)["ci:example-org/example-repo@feat/x"]
+	want := map[string]string{
+		connector.TagRepo:           "example-org/example-repo",
+		connector.TagBranch:         "feat/x",
+		connector.TagExternalObject: "https://github.com/example-org/example-repo/pull/5",
+	}
+	if len(th.Tags) != len(want) {
+		t.Fatalf("tags %+v, want exactly %v", th.Tags, want)
+	}
+	got := map[string]string{}
+	for _, tag := range th.Tags {
+		if _, dup := got[tag.Key]; dup {
+			t.Fatalf("duplicate tag key %q in %+v", tag.Key, th.Tags)
+		}
+		got[tag.Key] = tag.Value
+	}
+	for key, value := range want {
+		if got[key] != value {
+			t.Errorf("tag %s = %q, want %q (tags %+v)", key, got[key], value, th.Tags)
+		}
+	}
+}

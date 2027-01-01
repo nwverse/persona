@@ -31,7 +31,6 @@
    启动标签最后几行：
    | Last login: Mon Nov  9 22:01:13 on ttys004
    | [oh-my-zsh] Would you like to update? [Y/n]
-   还能重试 3 次。
 
 5. 任务「跑基准」（todo_8，signal=failed）：Agent 没开起来（终端运行不了「work」）；可换启动器：claude；在 box
    验收标准：未记录

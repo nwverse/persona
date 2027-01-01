@@ -208,11 +208,10 @@ func TestHubExtensionMachinesPairLinkThroughProxyE2E(t *testing.T) {
 	h.store = store
 	confirmed := MachineConfig{ID: "confirmed-box", Name: "Confirmed Box", Kind: kindLink}
 	m := newMachine(h, confirmed)
-	h.machines, h.byID[confirmed.ID] = append(h.machines, m), m
+	h.reg().AddRosterMachine(confirmed.ID, m)
 	h.cfg.Machines = append(h.cfg.Machines, confirmed)
 	h.cfg.Security.TrustedCIDRs = []string{"127.0.0.0/8", "::1/128"}
-	h.devices.entries = append([]MachineConfig(nil), h.cfg.Machines...)
-	h.devices.started = true
+	h.reg().ReplaceConfigEntries(h.cfg.Machines, true)
 	h.trust.pending = map[string]time.Time{}
 
 	tlsSrv := httptest.NewTLSServer(h.routes())
@@ -325,8 +324,7 @@ func setupExtensionMachinesHub(t *testing.T) (*Hub, *memPairTrustStore) {
 	h.store = store
 	h.bus.idents = store
 	h.cfg.Security.TrustedCIDRs = []string{"127.0.0.0/8", "::1/128"}
-	h.devices.entries = append([]MachineConfig(nil), h.cfg.Machines...)
-	h.devices.started = true
+	h.reg().ReplaceConfigEntries(h.cfg.Machines, true)
 	h.trust.pending = map[string]time.Time{}
 	rawCfg, err := json.Marshal(map[string]any{
 		"token":    h.cfg.Token,
@@ -392,16 +390,16 @@ func TestHubExtensionMachinesManagerBoundaryAndConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("manager A pair_link: %v", err)
 	}
-	if pairA.MachineID != "pac-alpha-1" || h.entryOwner("pac-alpha-1") != "m-alpha" {
-		t.Fatalf("unexpected machine_id/owner: %+v owner=%q", pairA, h.entryOwner("pac-alpha-1"))
+	if pairA.MachineID != "pac-alpha-1" || h.reg().EntryOwner("pac-alpha-1") != "m-alpha" {
+		t.Fatalf("unexpected machine_id/owner: %+v owner=%q", pairA, h.reg().EntryOwner("pac-alpha-1"))
 	}
 	namedA, err := h.hubMachinesPairLink(context.Background(), "m-alpha", "personal-agent-club",
 		json.RawMessage(`{"name":"Alpha Named","os":"linux"}`))
 	if err != nil {
 		t.Fatalf("manager A named pair_link: %v", err)
 	}
-	if namedA.MachineID != "alpha-named" || h.entryOwner("alpha-named") != "m-alpha" {
-		t.Fatalf("unexpected named pair_link: %+v owner=%q", namedA, h.entryOwner("alpha-named"))
+	if namedA.MachineID != "alpha-named" || h.reg().EntryOwner("alpha-named") != "m-alpha" {
+		t.Fatalf("unexpected named pair_link: %+v owner=%q", namedA, h.reg().EntryOwner("alpha-named"))
 	}
 	namedAURL, err := url.Parse(namedA.Link)
 	if err != nil || namedAURL.Query().Get("token") == "" {
@@ -432,8 +430,8 @@ func TestHubExtensionMachinesManagerBoundaryAndConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("manager B named pair_link: %v", err)
 	}
-	if namedB.MachineID != "alpha-named-2" || h.entryOwner("alpha-named-2") != "m-beta" || h.entryOwner("alpha-named") != "m-alpha" {
-		t.Fatalf("unexpected suffixed allocation: %+v ownerB=%q ownerA=%q", namedB, h.entryOwner("alpha-named-2"), h.entryOwner("alpha-named"))
+	if namedB.MachineID != "alpha-named-2" || h.reg().EntryOwner("alpha-named-2") != "m-beta" || h.reg().EntryOwner("alpha-named") != "m-alpha" {
+		t.Fatalf("unexpected suffixed allocation: %+v ownerB=%q ownerA=%q", namedB, h.reg().EntryOwner("alpha-named-2"), h.reg().EntryOwner("alpha-named"))
 	}
 	if pt, err := store.PairTokenByHash(context.Background(), hashToken(namedAToken)); err != nil || pt == nil {
 		t.Fatalf("m-alpha token was unexpectedly revoked when m-beta added same name: pt=%+v err=%v", pt, err)

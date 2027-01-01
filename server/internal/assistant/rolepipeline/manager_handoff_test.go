@@ -47,7 +47,7 @@ func (h *handoffTestHost) Dispatch(ctx context.Context, _ string, _ *assistantwi
 	return nil
 }
 
-func (h *handoffTestHost) StartWorker(ctx context.Context, _ string, _ assistantwire.ResolvedLaunchWire, _, _ any, _, _ string, _ proto.StartIdempotencyKey) (proto.Session, error) {
+func (h *handoffTestHost) StartWorker(ctx context.Context, _ string, _ assistantwire.RolePipelineStage, _ assistantwire.ResolvedLaunchWire, _, _ any, _, _ string, _ proto.StartIdempotencyKey) (proto.Session, error) {
 	h.mu.Lock()
 	h.startCalls++
 	h.startCtxErr = ctx.Err()

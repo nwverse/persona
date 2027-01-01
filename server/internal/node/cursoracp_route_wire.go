@@ -275,7 +275,7 @@ func (h nodeCursorBridgeHost) IsSessionDispatchReadonly(sessionID string) bool {
 	return ok && st.DispatchReadonly()
 }
 func (h nodeCursorBridgeHost) VerifyMCPAssistantLineage(workerPID int, assistantSessionID string) bool {
-	boundID, rt, ok := h.n.mcpAssistantOf(workerPID, nil, parentPID, assistantSessionID)
+	boundID, rt, ok := h.n.assistantCallers().MCPAssistantOf(workerPID, nil, parentPID, assistantSessionID)
 	return ok && rt == nil && boundID == assistantSessionID
 }
 func (h nodeCursorBridgeHost) IsAssistantOrRuntimeAssistant(sessionID string) bool {

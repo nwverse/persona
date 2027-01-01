@@ -101,7 +101,7 @@ func endCard(t *testing.T, h *Hub, f *guardManager, id string) {
 
 func stopHook(h *Hub, machine, sid string) {
 	raw, _ := json.Marshal(map[string]any{"session_id": sid, "event": "Stop", "cwd": "/work", "last_assistant_message": "SECRET-LAST-WORDS"})
-	h.localMachine(machine).onEvent("hook.event", raw)
+	h.reg().MachineByID(machine).onEvent("hook.event", raw)
 }
 
 func maSessions(h *Hub, rows ...proto.Session) {
@@ -176,7 +176,7 @@ func TestAgentChangedSaysATurnEnded(t *testing.T) {
 
 	// Another hook is no end, and a hook that names no session is nobody's.
 	raw, _ := json.Marshal(map[string]any{"session_id": "s3", "event": "PreToolUse"})
-	h.localMachine("ma").onEvent("hook.event", raw)
+	h.reg().MachineByID("ma").onEvent("hook.event", raw)
 	stopHook(h, "ma", "")
 	ear.want(t, "a hook that is not a Stop, a Stop of no session")
 }
@@ -417,10 +417,10 @@ func TestAgentChangedWaitingIsNotSentToAFormerManager(t *testing.T) {
 	if got := waiting(); !slices.Equal(got, []agentKey{was, {b.id, "mb", "b1"}}) {
 		t.Fatalf("waiting: %v", got)
 	}
-	if _, err := h.moveMachine(context.Background(), "ma", b.id); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "ma", b.id); err != nil {
 		t.Fatal(err)
 	}
-	if h.machineOwner("ma") != b.id {
+	if h.reg().MachineOwner("ma") != b.id {
 		t.Fatal("the computer did not move")
 	}
 	for _, k := range waiting() {
@@ -622,10 +622,10 @@ func TestAgentChangedWaitingForTheWriterIsWithdrawnOnceTheComputerMoves(t *testi
 	h.bus.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if _, err := h.moveMachine(ctx, "ma", b.id); err != nil {
+	if _, err := h.reg().MoveMachine(ctx, "ma", b.id); err != nil {
 		t.Fatal(err)
 	}
-	if h.machineOwner("ma") != b.id {
+	if h.reg().MachineOwner("ma") != b.id {
 		t.Fatal("the computer did not move")
 	}
 	agentSendOver(t, h, w, "the send to give up while the writer is still held")

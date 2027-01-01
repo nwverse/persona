@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -191,7 +192,7 @@ func TestGoldenInboxFolders(t *testing.T) {
 			h.Service.inbox.look().Items()["lark:f2:1"] = &record.InboxItem{ID: "lark:f2:1", Kind: KindBot, Title: "告警机器人", Last: "1", UpdatedAt: at,
 				Folder: "work/alerts", FolderBy: record.FolderByModel}
 		}
-		h.Service.fileFolders(ctx)
+		assist.FileFolders(ctx, h.Service.inbox.Book, organizerHost{h.Service})
 		goldenCall(t, "inbox_folders."+name, onlyCall(t, calls()))
 	}
 }

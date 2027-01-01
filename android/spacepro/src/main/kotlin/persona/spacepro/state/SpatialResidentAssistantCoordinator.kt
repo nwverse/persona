@@ -18,6 +18,7 @@ import kotlinx.serialization.json.JsonObject
 import persona.core.contracts.Interaction
 import persona.core.contracts.api.ConnectionState
 import persona.core.domain.answer.AnswerAction
+import persona.core.domain.answer.AnswerEntry
 import persona.core.hub.HubPhoneToolsTransport
 import persona.core.hub.OkHttpHubConnection
 import persona.spacepro.R
@@ -46,6 +47,7 @@ import persona.spacepro.ui.SpatialCommandBarController
 import persona.spacepro.ui.SpatialCommandBarState
 import persona.spacepro.ui.SpatialPopupCardRouter
 import persona.spacepro.ui.isL2Interaction
+import persona.spacepro.ui.isResidentPopupApprovable
 import persona.spacepro.voice.BargeInController
 import persona.spacepro.voice.MicSituation
 import persona.spacepro.voice.OfficeActionLevel
@@ -105,7 +107,7 @@ internal interface SpatialResidentHost {
     fun stopVoiceAndSend()
     fun cancelVoice()
     fun dispatchPrompt(text: String, hubGen: Long?): Boolean
-    fun resolve(interaction: Interaction, action: AnswerAction, hubGen: Long, spoken: Boolean)
+    fun resolve(interaction: Interaction, action: AnswerAction, hubGen: Long, spoken: Boolean, entry: AnswerEntry)
 
     /** Reads the pending cards over the existing connection and publishes them; null when it did not answer. */
     suspend fun fetchPending(hubGen: Long): List<Interaction>?
@@ -502,12 +504,15 @@ internal class SpatialResidentAssistantCoordinator(
         val interaction = item.takeIf { it.source == PopupSource.Interaction }
             ?.let { shown -> uiState.value.pendingInteractions.firstOrNull { it.id == shown.id } }
         val action = when (response) {
-            PopupResponse.Approve -> AnswerAction.Allow.takeIf { item.approvable && !spoken }
+            // Re-evaluate the shared fail-closed predicate against the live interaction, never a stale item flag.
+            PopupResponse.Approve -> AnswerAction.Allow.takeIf {
+                item.approvable && interaction != null && isResidentPopupApprovable(interaction) && !spoken
+            }
             PopupResponse.Deny -> denyAction(interaction)
             PopupResponse.Dismiss, PopupResponse.Snooze -> null
         }
         if (interaction != null && action != null) {
-            host.resolve(interaction, action, host.hubGen(), spoken)
+            host.resolve(interaction, action, host.hubGen(), spoken, AnswerEntry.Notification)
             if (action == AnswerAction.Allow) showNotice(R.string.spacepro_resident_approval_sent)
             later { showAgainIfStillPending(interaction) }
         } else if (response == PopupResponse.Approve) {

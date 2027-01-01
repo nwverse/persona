@@ -19,7 +19,7 @@ func (h *Hub) scopedQuestion(ix proto.Interaction) bool {
 }
 
 func (h *Hub) scopedPublicSession(machine, session string) bool {
-	m := h.localMachine(machine)
+	m := h.reg().MachineByID(machine)
 	if m == nil {
 		return false
 	}

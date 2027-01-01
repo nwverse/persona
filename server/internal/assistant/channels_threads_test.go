@@ -93,7 +93,7 @@ func TestChannelReplyCommandRouteNeedsOriginalAnchor(t *testing.T) {
 	if _, err := service.toolChannelReply(t.Context(), "server", session, json.RawMessage(`{"text":"Ambiguous"}`)); err == nil {
 		t.Fatal("a command route incorrectly established a common topic")
 	}
-	args := fmt.Appendf(nil, `{"text":"Done","anchor":%q}`, channelroute.AnchorID("examplechat", "first"))
+	args := fmt.Appendf(nil, `{"text":"Done","anchor":%q}`, channel.AnchorID("examplechat", "first"))
 	if _, err := service.toolChannelReply(t.Context(), "server", session, args); err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestChannelReplyCommandRouteNeedsOriginalAnchor(t *testing.T) {
 func TestChannelReplyUnbindDuringLookup(t *testing.T) {
 	store := &memStore{}
 	anchor := assistantwire.ChannelAnchor{Contribution: "examplechat", ReplyTo: "old", Sequence: 1}
-	state := storedChannels{ChannelAnchor: channelroute.Anchors(nil).With("server", "m1", anchor)}
+	state := storedChannels{ChannelAnchor: channel.Anchors(nil).With("server", "m1", anchor)}
 	if err := store.PutSetting(t.Context(), channelbook.StateKey, state); err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestChannelReplyUnbindDuringLookup(t *testing.T) {
 		err := service.ChannelUnbound(t.Context(), ChannelUnbound{Channel: "examplechat"})
 		return channelTransportList{Channels: []channel.View{{ID: "examplechat", Kind: channel.KindIM, Source: channel.SourcePlugin}}}, err
 	})
-	args := fmt.Appendf(nil, `{"text":"Done","anchor":%q}`, channelroute.AnchorID("examplechat", "old"))
+	args := fmt.Appendf(nil, `{"text":"Done","anchor":%q}`, channel.AnchorID("examplechat", "old"))
 	if _, err := service.toolChannelReply(t.Context(), "server", "m1", args); !errors.Is(err, channelpace.ErrAdmissionChanged) {
 		t.Fatalf("stale reply after unbind: %v", err)
 	}

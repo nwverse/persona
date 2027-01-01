@@ -400,7 +400,7 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 		guestKind = sessionassistant.GuestRuntimeKind(guestKind)
 	} else if visitorIsolated {
 		guestKind = sessionassistant.GuestVisitor
-		guestTools = assistantguest.VisitorRuntimeTools(n.discoverMCP, ctx, cmp.Or(id, sessionassistant.NewIDFrom(ctx)), true)
+		guestTools = assistantguest.VisitorRuntimeTools(n.catalog().Discover, ctx, cmp.Or(id, sessionassistant.NewIDFrom(ctx)), true)
 	}
 	if noOwnerData {
 		mode, public, policy, style = proto.ModeDefault, true, "", ""
@@ -465,8 +465,8 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 	if !supportsPolicy {
 		style = ""
 	}
-	prep := n.preparedPrompt(cwd)
-	resolvedPolicy := runtimeextras.RuntimeMainPolicy(main && isAgy && supportsPolicy, cmp.Or(prep.supervisionReference, prep.guidedReference), role, policy)
+	_, guided, supervision := n.preparations.OpeningReferences(cwd)
+	resolvedPolicy := runtimeextras.RuntimeMainPolicy(main && isAgy && supportsPolicy, cmp.Or(supervision, guided), role, policy)
 	if !noOwnerData {
 		n.assistantRuntimeSkillsForSend(cwd) // before the opening record lists them
 	}
@@ -866,7 +866,7 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 	if isAgy && id != "" && !noOwnerData && !originChanged {
 		// Warm the hub MCP snapshot while context building and agy ACP startup run,
 		// so session/resume's 5s preload timer hits the local cache or joins the in-flight RPC.
-		n.prewarmMCPDiscovery(id, true, localext.RuntimePrewarmQuery(id, cwd))
+		n.catalog().Prewarm(id, true, localext.RuntimePrewarmQuery(id, cwd))
 	}
 	isInbox := origin == originInbox || (!originKnown && st.Origin() == originInbox)
 	if !startedNew && !originChanged && isAgy {
@@ -1443,11 +1443,13 @@ func (d w123GateDeps) CheckOutcome(ctx context.Context, session, cwd, command st
 func (d w123GateDeps) ApplyEdit(ctx context.Context, cfg proto.AssistantLark, session string, card proto.LarkLetThrough, call any, edited string) error {
 	return d.n.applyLarkProxyEdit(ctx, cfg, session, card, call.(larkgate.LarkCall), edited)
 }
-func (d w123GateDeps) DirectoryPrepared(cwd string) bool { return d.n.assistantDirectoryPrepared(cwd) }
+func (d w123GateDeps) DirectoryPrepared(cwd string) bool { return d.n.preparations.Prepared(cwd) }
 func (d w123GateDeps) InstructionPrepared(cwd string) bool {
 	return d.n.assistantInstructionDirectoryPrepared(cwd)
 }
-func (d w123GateDeps) SyncSkillDir(cwd, target string) { d.n.syncRuntimeSkillDir(cwd, target) }
+func (d w123GateDeps) SyncSkillDir(cwd, target string) {
+	d.n.preparations.SyncRuntime(cwd, target, &d.n.assistantState.assistantSkillsMu, d.n.logger)
+}
 func (d w123GateDeps) LockSkills()                     { d.n.assistantState.assistantSkillsMu.Lock() }
 func (d w123GateDeps) UnlockSkills()                   { d.n.assistantState.assistantSkillsMu.Unlock() }
 func (d w123GateDeps) Logf(format string, args ...any) { d.n.logger.Printf(format, args...) }

@@ -199,7 +199,7 @@ func (h *Hub) onClientHello(c *client, data []byte) {
 	// The initial snapshot can precede client_hello. Refresh only affected
 	// lists on a locale change, after releasing the client and hub locks.
 	if lang := c.lang(); lang != wasLang && !c.listMode && (c.role == roleFull || c.role == roleReadOnly) {
-		for _, m := range h.machinesNow() {
+		for _, m := range h.reg().MachinesNow() {
 			if sessioncache.AttentionChanged(m.keptSessions(), wasLang, lang) {
 				h.snapshotSessions(c, m)
 			}
@@ -215,7 +215,7 @@ func (h *Hub) onClientHello(c *client, data []byte) {
 			c.hub.noteUserLang(deviceLangKey(c, msg.clientMeta), i18n.Lang(msg.Locale))
 		}
 		if c.role == roleFull && wasLang != c.lang() {
-			c.sendJSON(proto.NewMachinesEvent(localizedMachines(c.lang(), h.machineList())))
+			c.sendJSON(proto.NewMachinesEvent(localizedMachines(c.lang(), h.reg().MachineList())))
 		}
 		if !wasElicitation && c.has("elicitation") {
 			defer h.sendPendingInteractions(c, true)

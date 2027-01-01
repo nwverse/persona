@@ -48,7 +48,7 @@ func TestSessionModesPassesTheLauncherSwitch(t *testing.T) {
 				return map[string]any{}, nil
 			})
 			if tc.info != nil {
-				m := h.machineByID("box")
+				m := h.reg().MachineByID("box")
 				m.mu.Lock()
 				m.info = *tc.info
 				m.mu.Unlock()
@@ -128,7 +128,7 @@ func TestSessionModesSaysAnOldNodeCannotSwitchEngines(t *testing.T) {
 			modelsNode(t, h, MachineConfig{ID: "box"}, func(method string, p map[string]any) (any, error) {
 				return nil, &rpc.Error{Code: tc.code, Message: "the node's words", Data: json.RawMessage(`{"delivered":"none"}`)}
 			})
-			m := h.machineByID("box")
+			m := h.reg().MachineByID("box")
 			m.mu.Lock()
 			m.info = proto.NodeInfo{Version: "test", Protocol: 1, Capabilities: tc.caps}
 			m.mu.Unlock()

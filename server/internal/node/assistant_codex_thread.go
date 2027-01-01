@@ -8,8 +8,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -58,7 +61,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 	if link.ResumeHome != "" && home != link.ResumeHome {
 		return errors.New("Codex did not attest the expected home")
 	}
-	if native && !resume && n.codices != nil &&
+	if native && !resume && n.codexPool != nil &&
 		(home == "" || n.sessionScope != nil && !nodeassistant.SameScopePath(home, n.sessionScope.codex)) {
 		return errors.New("Codex did not attest an eligible home")
 	}
@@ -176,12 +179,12 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 		params["excludeTurns"] = true
 	}
 	before := n.sessionsBefore(c.Process().StartedWith().Visitor && !resume)
-	if before != nil && n.codices != nil {
-		n.codices.mu.Lock()
-		for sid, src := range n.codices.threads {
-			before[sid], before[src.thread] = true, true
+	if before != nil && n.codexPool != nil {
+
+		for sid, src := range n.codexPool.Sources() {
+			before[sid], before[src.Thread()] = true, true
 		}
-		n.codices.mu.Unlock()
+
 	}
 	timing.Mark("codex_thread_requested", true)
 	open := func() error { return c.OpenAssistantThread(ctx, method, params, res) }
@@ -208,10 +211,10 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 		return nodekit.ErrVisitorMismatch
 	}
 	timing.Mark("codex_thread_opened", true)
-	threadPath := stripWinExtendedPath(res.Thread().Path)
+	threadPath := localpath.StripWinExtendedPath(res.Thread().Path)
 	sessionID := res.Thread().ID
-	if native && !resume && n.codices != nil {
-		sessionID = n.registerCodexAssistant(home, res.Thread().ID, threadPath)
+	if native && !resume && n.codexPool != nil {
+		sessionID = n.codexPool.RegisterAssistant(home, res.Thread().ID, threadPath)
 		if sessionID == "" {
 			return errCodexAssistantThreadUnresolved
 		}
@@ -366,7 +369,7 @@ func (e assistantCodexSend) GrantStart(ctx context.Context, c *nodeassistant.Cod
 // plans by the whole text, and the projection strips the block.
 func (e assistantCodexSend) Enqueued(c *nodeassistant.CodexConn, thread, text string) {
 	n := ownerOf(c.Process(), e.n)
-	c.AppendQueuedText(text, codexQueueCacheTTL)
+	c.AppendQueuedText(text, codexdaemon.QueueCacheTTL)
 	c.RefreshQueue(thread, func() { n.notifySessionsSoon() })
 }
 

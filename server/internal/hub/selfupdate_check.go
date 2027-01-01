@@ -62,7 +62,7 @@ func (h *Hub) layerInputs() ([]updatelayers.ManagerInput, []updatelayers.NodeInp
 		managers = append(managers, updateprogram.LayerManager{ID: p.ID, Name: p.Name, Switch: p.Switch})
 	}
 	var nodes []updateprogram.LayerNode
-	for _, m := range h.machineList() {
+	for _, m := range h.reg().MachineList() {
 		nodes = append(nodes, updateprogram.LayerNode{ID: m.ID, Name: m.Name, DeployPhase: m.DeployPhase, LegacyRunners: m.LegacyRunners})
 	}
 	return updateprogram.LayerInputs(managers, nodes)
@@ -74,7 +74,7 @@ func (h *Hub) busyFleet() updateprogram.BusyFleet {
 	pendingCards, _ := h.reported.cards.Snapshot()
 	f := updateprogram.BusyFleet{Cards: pendingCards, LocalSlot: h.slot != nil,
 		HubOnly: h.slot != nil && !h.upd.nodesEnabled(), Lang: h.userLang()}
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		deploying := m.snapshot().Deploying
 		m.mu.Lock()
 		info := m.info
@@ -99,7 +99,7 @@ func (h *Hub) idleRefusalBusy(err error, shown []busyItem) []busyItem {
 	lang := h.userLang()
 	name := device
 	var sessions []busyItem
-	if m := h.machineByID(device); m != nil {
+	if m := h.reg().MachineByID(device); m != nil {
 		pendingCards, _ := h.reported.cards.Snapshot()
 		cards := updateprogram.UnwaitedCards(pendingCards)
 		m.mu.Lock()
@@ -122,10 +122,10 @@ func (h *Hub) verifyIdleRoster(reserve bool) error {
 // m.mu and only constructs an IdleSource; the checker performs every RPC after releasing that lock.
 func (h *Hub) verifyIdleOf(reserve bool, asked func(owner string) bool) error {
 	f := updateprogram.IdleFleet[*Machine]{
-		Machines: h.machinesNow,
+		Machines: h.reg().MachinesNow,
 		MissingEntry: func() (string, bool) {
 			for _, entry := range h.knownEntries() {
-				if h.machineByID(entry.ID) == nil {
+				if h.reg().MachineByID(entry.ID) == nil {
 					return entry.ID, true
 				}
 			}

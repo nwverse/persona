@@ -3,13 +3,11 @@ package hub
 import (
 	"net/http"
 	"slices"
-	"sync"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
-	"github.com/nwverse/persona/server/internal/hub/machinecards"
-	"github.com/nwverse/persona/server/internal/hub/machinecards/assignment"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -21,88 +19,22 @@ const viaHub = "hub" // a path through a member hub
 // pathInfo is a path as the admin page and the machine list show it (plan 5 "paths").
 type pathInfo = devicewire.PathInfo
 
-// fleet guards Hub.machines and Hub.byID, which a report replaces whole.
-type fleet struct {
-	mu sync.Mutex
-}
-
-// machineRoster is one immutable point-in-time read-only view of the fleet registry: the ordered machines every list
-// uses and the id index every lookup uses, copied together under fleet.mu at one instant. The slice and map are the
-// roster's private copies, never Hub's live ones, so a caller may range, index or overwrite its copy without touching
-// Hub state; the *Machine values stay shared because each guards its own fields with Machine.mu. A report replaces
-// Hub.machines/Hub.byID whole, so an old roster keeps its own point in time. This is the read boundary the next
-// baton's named add/switch command builds its consistent generation on.
-type machineRoster struct {
-	order []*Machine
-	index map[string]*Machine
-}
-
-// snapshotRoster builds one consistent immutable roster: order and index are the same fleet generation.
-func (h *Hub) snapshotRoster() machineRoster {
-	h.fleet.mu.Lock()
-	defer h.fleet.mu.Unlock()
-	r := machineRoster{order: slices.Clone(h.machines), index: make(map[string]*Machine, len(h.byID))}
-	for id, m := range h.byID {
-		r.index[id] = m
-	}
-	return r
-}
-
-// machinesNow is every machine the apps see, in order, as an independent slice copy. It is the order-only read;
-// callers that need order and index from one fleet generation use snapshotRoster.
-func (h *Hub) machinesNow() []*Machine {
-	h.fleet.mu.Lock()
-	defer h.fleet.mu.Unlock()
-	return slices.Clone(h.machines)
-}
-
-// machineByID is the machine an id the apps use stands for: one the manager reported, or the machine that has the
-// computer of a hub.json entry it absorbed. The point lookup takes fleet.mu for the single id, then the devices lock
-// for the absorption redirect; the two are never held together.
-func (h *Hub) machineByID(id string) *Machine {
-	if id == "" {
-		return nil
-	}
-	h.fleet.mu.Lock()
-	m := h.byID[id]
-	h.fleet.mu.Unlock()
-	if m != nil {
-		return m
-	}
-	d := &h.devices
-	d.mu.Lock()
-	to := d.absorbed[id]
-	d.mu.Unlock()
-	if to == "" {
-		return nil
-	}
-	h.fleet.mu.Lock()
-	defer h.fleet.mu.Unlock()
-	return h.byID[to]
-}
-
-// localMachine is machineByID (the name the request handlers use).
-func (h *Hub) localMachine(id string) *Machine { return h.machineByID(id) }
-
 // machineIDs are the ids localMachine knows: the machines now, and the hub.json entries another one absorbed (the
 // same computer: their id still reaches it), e.g. for the assistant, whose saved machine may be such an id. Not a
 // computer waiting to be confirmed (machine_trust.go): the assistant runs on none of those.
 func (h *Hub) machineIDs() []string {
 	out := []string{}
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		if !h.machineUntrusted(m.cfg.ID) && !h.isRevokedID(m.cfg.ID) {
 			out = append(out, m.cfg.ID)
 		}
 	}
-	d := &h.devices
-	d.mu.Lock()
-	absorbed := make([]string, 0, len(d.absorbed))
-	for from := range d.absorbed {
+	absorbed := make([]string, 0)
+	for from := range h.reg().AbsorbedSnapshot() {
 		if !slices.Contains(out, from) {
 			absorbed = append(absorbed, from)
 		}
 	}
-	d.mu.Unlock()
 	absorbed = slices.DeleteFunc(absorbed, func(from string) bool { return h.machineUntrusted(from) || h.isRevokedID(from) })
 	slices.Sort(absorbed) // the same order every time: the hello is compared with the last one
 	return append(out, absorbed...)
@@ -118,50 +50,14 @@ func (h *Hub) pathInfos(m *Machine) []pathInfo {
 	return slices.Clone(m.paths)
 }
 
-// machineList is the machines the apps see, each with the hub it is reached through and its paths. It builds one
-// immutable roster snapshot for the whole render so every card comes from the same fleet generation.
-func (h *Hub) machineList() []proto.Machine {
-	self, name := h.hubID(), h.hubName()
-	roster := h.snapshotRoster()
-	out := make([]proto.Machine, 0, len(roster.order))
-	for _, m := range roster.order {
-		if h.machineLeaving(m.cfg.ID) { // rejected, on its way out (machine_trust.go)
-			continue
-		}
-		s := m.snapshot()
-		if s.HubID == "" {
-			s.HubID, s.HubName = self, name
-		}
-		if s.Route == nil {
-			s.Route = &proto.MachineRoute{Via: kindName(m.kind())}
-		}
-		h.withTrust(&s, m.kind()) // trust, error_code (machine_trust.go)
-		// The unavailable-owner sentinel is internal, not a manager ID.
-		if owner := m.ownerOrCarrier(); owner != assignment.Unavailable {
-			s.Manager = owner
-		}
-		out = append(out, s)
-	}
-	return machinecards.DedupeByUID(out)
-}
-
 // recordEntries are this hub's hub.json computers as its mesh record lists them: how each one's manager says it
 // reaches it now (another manager's report of it counts for nothing).
 func (h *Hub) recordEntries() []federation.RecMachine {
-	d := &h.devices
-	d.mu.Lock()
-	reach := map[string]map[string]devicewire.RecMachine{} // by manager
-	for owner, list := range d.recEntries {
-		reach[owner] = map[string]devicewire.RecMachine{}
-		for _, e := range list {
-			reach[owner][e.ID] = e
-		}
-	}
-	d.mu.Unlock()
+	reach := h.reg().ReachSnapshot()
 	var out []federation.RecMachine
 	for _, mc := range h.knownEntries() {
-		e := reach[h.entryOwner(mc.ID)][mc.ID]
-		out = append(out, federation.RecMachine{ID: mc.ID, Cfg: mc.forMesh(), Kind: kindOf(mc), Avail: e.Avail, RTTMS: e.RTTMS})
+		e := reach[h.reg().EntryOwner(mc.ID)][mc.ID]
+		out = append(out, federation.RecMachine{ID: mc.ID, Cfg: registry.ForMesh(mc), Kind: kindOf(mc), Avail: e.Avail, RTTMS: e.RTTMS})
 	}
 	return out
 }
@@ -175,10 +71,81 @@ func (h *Hub) machineRoutes(api *http.ServeMux) {
 // assistantMachineForSession finds the machine whose listed session is an Assistant conversation. The manager's
 // snapshot owns the durable conversation; this only locates the node that can provide a live projection.
 func (h *Hub) assistantMachineForSession(sid string) (*Machine, bool) {
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		if row, ok := m.session(sid); ok && m.isAssistant(row) {
 			return m, true
 		}
 	}
 	return nil, false
 }
+
+// Compile-time checks for every runtime port Hub supplies to the registry.
+// A missing adapter method fails the build instead of a later type assertion.
+var (
+	_ registry.Host[*Machine, *busConn]   = (*Hub)(nil)
+	_ registry.MoveHost[*Machine]         = (*Hub)(nil)
+	_ registry.KeptHost[*Machine]         = (*Hub)(nil)
+	_ registry.RemovalHost[*Machine]      = (*Hub)(nil)
+	_ registry.ReportHost[*Machine]       = (*Hub)(nil)
+	_ registry.GoneHost[*Machine]         = (*Hub)(nil)
+	_ registry.ConnectionHost[*busConn]   = (*Hub)(nil)
+	_ registry.LiveHost                   = (*Hub)(nil)
+	_ registry.KeptRecoveryHost[*Machine] = (*Hub)(nil)
+	_ registry.WarmHost[*Machine]         = (*Hub)(nil)
+	_ registry.EntryHost[*Machine]        = (*Hub)(nil)
+	_ registry.BroadcastHost              = (*Hub)(nil)
+	_ registry.ConfigHost                 = (*Hub)(nil)
+)
+
+func (h *Hub) reg() *registry.Service[*Machine, *busConn] {
+	h.registryOnce.Do(func() {
+		h.machineRegistry = registry.New[*Machine, *busConn](h)
+	})
+	return h.machineRegistry
+}
+
+func (h *Hub) CarrierManager() string { return h.devicesOwner() }
+
+func (h *Hub) InitialEntries() []MachineConfig {
+	if h.cfg == nil {
+		return nil
+	}
+	return h.cfg.Machines
+}
+
+func (h *Hub) ConnectionManager(c *busConn) string { return c.managerID() }
+
+func (h *Hub) ConversationMachine(sid string) string {
+	id, _ := h.conversation(sid)
+	return id
+}
+
+func (h *Hub) MachinesWithSession(sid string) []*Machine {
+	var out []*Machine
+	for _, m := range h.reg().MachinesNow() {
+		if _, ok := m.session(sid); ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func (h *Hub) MachineID(m *Machine) string { return m.cfg.ID }
+
+func (h *Hub) HubIdentity() (string, string)                  { return h.hubID(), h.hubName() }
+func (h *Hub) MachineLeaving(id string) bool                  { return h.machineLeaving(id) }
+func (h *Hub) MachineSnapshot(m *Machine) proto.Machine       { return m.snapshot() }
+func (h *Hub) MachineKind(m *Machine) string                  { return m.kind() }
+func (h *Hub) MachineOwnerOrCarrier(m *Machine) string        { return m.ownerOrCarrier() }
+func (h *Hub) WithMachineTrust(s *proto.Machine, kind string) { h.withTrust(s, kind) }
+
+func (h *Hub) BroadcastMachines()              { h.broadcastMachines() }
+func (h *Hub) SessionsChanged(m *Machine)      { h.sessionsChanged(m) }
+func (h *Hub) Logf(format string, args ...any) { h.logf(format, args...) }
+
+func (h *Hub) BroadcastMachinesEvent(event any) { h.broadcast(event) }
+
+func (h *Hub) SetLeaving(id string, leaving bool) { h.setLeaving(id, leaving) }
+func (h *Hub) DevicesConfigChanged()              { h.devicesConfigChanged() }
+func (h *Hub) FleetClientsRefresh()               { h.fleetClientsRefresh() }
+func (h *Hub) MeshTouch()                         { h.peerComponent().MeshTouch() }

@@ -1,0 +1,191 @@
+{
+  "version": 1,
+  "max_message_bytes": 65536,
+  "cases": [
+    {
+      "name": "mouse_down",
+      "valid": true,
+      "channel": "input",
+      "payload": {"t": "mouse", "type": "down", "x": 10, "y": 20, "button": "left", "buttons": 1, "clicks": 1}
+    },
+    {
+      "name": "mouse_move",
+      "valid": true,
+      "channel": "input",
+      "payload": {"t": "mouse", "type": "move", "x": 12.5, "y": 22.5, "button": "none", "buttons": 1}
+    },
+    {
+      "name": "wheel",
+      "valid": true,
+      "channel": "input",
+      "payload": {"t": "wheel", "x": 10, "y": 20, "dx": 0, "dy": -120, "mods": 8}
+    },
+    {
+      "name": "key_down",
+      "valid": true,
+      "channel": "input",
+      "payload": {"t": "key", "type": "down", "key": "a", "code": "KeyA", "key_code": 65, "text": "a", "location": 0}
+    },
+    {
+      "name": "key_up",
+      "valid": true,
+      "channel": "input",
+      "payload": {"t": "key", "type": "up", "key": "a", "code": "KeyA", "key_code": 65}
+    },
+    {
+      "name": "text_paste",
+      "valid": true,
+      "channel": "input",
+      "payload": {"t": "text", "text": "hello"}
+    },
+    {
+      "name": "cmd_select_all",
+      "valid": true,
+      "channel": "control",
+      "payload": {"t": "cmd", "name": "selectAll"}
+    },
+    {
+      "name": "nav_url",
+      "valid": true,
+      "channel": "control",
+      "payload": {"t": "nav", "url": "http://localhost:5173/next"}
+    },
+    {
+      "name": "reload",
+      "valid": true,
+      "channel": "control",
+      "payload": {"t": "reload"}
+    },
+    {
+      "name": "back",
+      "valid": true,
+      "channel": "control",
+      "payload": {"t": "back"}
+    },
+    {
+      "name": "forward",
+      "valid": true,
+      "channel": "control",
+      "payload": {"t": "forward"}
+    },
+    {
+      "name": "select_choose",
+      "valid": true,
+      "channel": "control",
+      "payload": {"t": "select_choose", "id": 1, "index": 0}
+    },
+    {
+      "name": "select_close",
+      "valid": true,
+      "channel": "control",
+      "payload": {"t": "select_close", "id": 1}
+    },
+    {
+      "name": "dialog_accept",
+      "valid": true,
+      "channel": "control",
+      "payload": {"t": "dialog", "accept": true, "text": "ok"}
+    },
+    {
+      "name": "resize",
+      "valid": true,
+      "channel": "control",
+      "payload": {"t": "resize", "w": 500, "h": 600, "dpr": 2, "mobile": true}
+    },
+    {
+      "name": "degrade_error",
+      "valid": true,
+      "channel": "control",
+      "payload": {"t": "degrade", "reason": "error", "detail": "viewer chose cdp"}
+    },
+    {
+      "name": "heartbeat",
+      "valid": true,
+      "channel": "control",
+      "payload": {"t": "heartbeat", "seq": 4}
+    },
+    {
+      "name": "unknown_kind",
+      "valid": false,
+      "error": "unknown data channel event",
+      "channel": "input",
+      "payload": {"t": "features", "select": true}
+    },
+    {
+      "name": "unknown_mouse_type",
+      "valid": false,
+      "error": "mouse type",
+      "channel": "input",
+      "payload": {"t": "mouse", "type": "click", "x": 1, "y": 2}
+    },
+    {
+      "name": "unknown_mouse_button",
+      "valid": false,
+      "error": "mouse button",
+      "channel": "input",
+      "payload": {"t": "mouse", "type": "down", "x": 1, "y": 2, "button": "side"}
+    },
+    {
+      "name": "empty_text",
+      "valid": false,
+      "error": "text event needs text",
+      "channel": "input",
+      "payload": {"t": "text", "text": ""}
+    },
+    {
+      "name": "unknown_cmd",
+      "valid": false,
+      "error": "unknown edit command",
+      "channel": "control",
+      "payload": {"t": "cmd", "name": "paste"}
+    },
+    {
+      "name": "nav_control_character",
+      "valid": false,
+      "error": "nav url contains a control character",
+      "channel": "control",
+      "payload": {"t": "nav", "url": "http://localhost/\u0001"}
+    },
+    {
+      "name": "select_choose_missing_index",
+      "valid": false,
+      "error": "select_choose needs index",
+      "channel": "control",
+      "payload": {"t": "select_choose", "id": 1}
+    },
+    {
+      "name": "select_choose_negative_index",
+      "valid": false,
+      "error": "select_choose index is out of range",
+      "channel": "control",
+      "payload": {"t": "select_choose", "id": 1, "index": -1}
+    },
+    {
+      "name": "select_close_zero_id",
+      "valid": false,
+      "error": "select_close needs id",
+      "channel": "control",
+      "payload": {"t": "select_close", "id": 0}
+    },
+    {
+      "name": "resize_zero_width",
+      "valid": false,
+      "error": "resize dimensions are out of range",
+      "channel": "control",
+      "payload": {"t": "resize", "w": 0, "h": 600}
+    },
+    {
+      "name": "degrade_unknown_reason",
+      "valid": false,
+      "error": "unknown fallback reason",
+      "channel": "control",
+      "payload": {"t": "degrade", "reason": "nonsense"}
+    },
+    {
+      "name": "heartbeat_as_mouse_channel",
+      "valid": true,
+      "channel": "input",
+      "payload": {"t": "heartbeat", "seq": 1}
+    }
+  ]
+}

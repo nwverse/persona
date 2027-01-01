@@ -231,7 +231,7 @@ func TestZipForADownload(t *testing.T) {
 		t.Fatalf("the link is %q, want a link to ../a.txt", names["src/link"])
 	}
 	// Its file can be read back through the guard (the download), and nothing of it is in the home.
-	if _, _, err := n.statSafe(path); err != nil {
+	if _, _, err := n.pathGuard().StatSafe(path); err != nil {
 		t.Fatalf("the zip is not readable: %v", err)
 	}
 	_ = os.RemoveAll(filepath.Dir(path))

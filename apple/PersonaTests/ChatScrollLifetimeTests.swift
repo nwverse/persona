@@ -2,6 +2,7 @@ import SwiftUI
 import Testing
 import UIKit
 @testable import Persona
+import PersonaWire
 
 @MainActor @Suite(.serialized) struct ChatScrollLifetimeTests {
     @Test func olderFinderCannotDetachTheCurrentList() {

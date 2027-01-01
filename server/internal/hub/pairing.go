@@ -415,9 +415,12 @@ func (h *Hub) serveComputerCode(w http.ResponseWriter, r *http.Request, who prin
 		}
 	}
 	actor := trustActor(who)
-	h.machineAdd.Lock()
-	id, added, err := h.computerFor(r.Context(), machine, add, fromDevice, actor)
-	h.machineAdd.Unlock()
+	var id string
+	var added bool
+	var err error
+	h.reg().WithAddOrReuse(func() {
+		id, added, err = h.computerFor(r.Context(), machine, add, fromDevice, actor)
+	})
 	if err != nil {
 		writeAddMachineErr(w, err)
 		return
@@ -427,7 +430,7 @@ func (h *Hub) serveComputerCode(w http.ResponseWriter, r *http.Request, who prin
 		writeAddMachineErr(w, err)
 		return
 	}
-	reply := pairCodeReply{pairCode: p, Trust: db.TrustConfirmed, Added: added, Manager: h.entryOwner(id),
+	reply := pairCodeReply{pairCode: p, Trust: db.TrustConfirmed, Added: added, Manager: h.reg().EntryOwner(id),
 		Command: "persona-link pair '" + p.PairURL + "'", Install: h.computerInstall(p.PairURL)}
 	if h.machinePending(id) {
 		reply.Trust = trustPending

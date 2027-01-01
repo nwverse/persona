@@ -25,9 +25,9 @@ func (h archiveHost) OpenRegular(path, cwd string) (string, *os.File, os.FileInf
 
 func init() {
 	nodeRPC(proto.MethodFileArchiveList, func(n *Node, ctx context.Context, req proto.ArchiveListRequest) (*proto.ArchiveListResponse, error) {
-		return archiveops.List(ctx, archiveHost{filesHost: filesHost{n: n}}, req)
+		return archiveops.List(ctx, archiveHost{filesHost: n.filesHost()}, req)
 	})
 	nodeRPC(proto.MethodFileArchiveEntry, func(n *Node, ctx context.Context, req proto.ArchiveEntryRequest) (*proto.ArchiveEntryChunk, error) {
-		return archiveops.Entry(ctx, &n.archiveStreams, archiveHost{filesHost: filesHost{n: n}}, req)
+		return archiveops.Entry(ctx, &n.archiveStreams, archiveHost{filesHost: n.filesHost()}, req)
 	})
 }

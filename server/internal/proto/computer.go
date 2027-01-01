@@ -813,17 +813,38 @@ type BrowserCookieSite struct {
 	Expires time.Time `json:"expires,omitzero"` // the latest, zero when all are session cookies
 }
 
+// Browser cookie profiles. The empty profile is the existing assistant browser (ego lite on macOS, loopback CDP on
+// Linux) and keeps older clients and nodes working unchanged. remote_strict and remote_private_allowed name the two
+// isolated sidebar remote browser profiles.
+const (
+	BrowserCookieProfileAssistant            = ""
+	BrowserCookieProfileRemoteStrict         = "remote_strict"
+	BrowserCookieProfileRemotePrivateAllowed = "remote_private_allowed"
+)
+
+// BrowserCookiesParams is the request body shared by browser.cookies.list, import, clear and export. Profile is
+// optional; an older client omits it and gets the assistant browser, and a hub sends a non-empty profile only to a
+// node that advertises remote_browser_cookies_v1.
+type BrowserCookiesParams struct {
+	Profile string          `json:"profile,omitempty"`
+	Cookies []BrowserCookie `json:"cookies,omitempty"`
+	Sites   []string        `json:"sites,omitempty"`
+	All     bool            `json:"all,omitempty"`
+}
+
 // BrowserCookies answers browser.cookies.*: the sites now (after an import or a clear), and what was done.
 type BrowserCookies struct {
 	Sites    []BrowserCookieSite `json:"sites"`
 	Imported int                 `json:"imported,omitempty"`
 	Skipped  int                 `json:"skipped,omitempty"` // expired or malformed
 	Removed  int                 `json:"removed,omitempty"`
+	Profile  string              `json:"profile,omitempty"`
 }
 
 // BrowserCookieExport answers browser.cookies.export for cross-machine sync: only cookies for requested sites.
 type BrowserCookieExport struct {
 	Cookies []BrowserCookie `json:"cookies"`
+	Profile string          `json:"profile,omitempty"`
 }
 
 // ComputerJob is one install or grant the node runs in the background (docs/extensions/computer-use.md "One-tap installation").

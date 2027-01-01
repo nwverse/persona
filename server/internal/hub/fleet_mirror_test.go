@@ -45,7 +45,7 @@ func (d *mirrorDevices) SetKeep(map[string][]string)            {}
 func (d *mirrorDevices) Watched(string, string) bool            { return false } // no suggestions in these tests
 
 func (d *mirrorDevices) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
-	m := d.h.localMachine(id)
+	m := d.h.reg().MachineByID(id)
 	if m == nil {
 		return nil, devices.ErrNoMachine
 	}
@@ -56,7 +56,7 @@ func (d *mirrorDevices) CallNode(ctx context.Context, id, method string, params 
 
 func (d *mirrorDevices) List() []devices.Summary {
 	var out []devices.Summary
-	for _, m := range d.h.machinesNow() {
+	for _, m := range d.h.reg().MachinesNow() {
 		m.mu.Lock()
 		s := devices.Summary{ID: m.cfg.ID, Name: m.cfg.Name, Kind: m.cfg.Kind, Home: m.info.Home, DataDir: m.info.DataDir, Online: m.online, Reachable: m.online}
 		m.mu.Unlock()
@@ -86,7 +86,7 @@ func (d *mirrorDevices) MachineResources(string) (*proto.Machine, *proto.MetricS
 }
 
 func (d *mirrorDevices) Canonical(id string) string {
-	if m := d.h.localMachine(id); m != nil {
+	if m := d.h.reg().MachineByID(id); m != nil {
 		return m.cfg.ID
 	}
 	return id
@@ -98,7 +98,7 @@ func (d *mirrorDevices) AppendSessions(dst []proto.Session, id string) ([]proto.
 }
 
 func (d *mirrorDevices) Sessions(id string) ([]proto.Session, bool) {
-	m := d.h.localMachine(id)
+	m := d.h.reg().MachineByID(id)
 	if m == nil {
 		return nil, false
 	}
@@ -127,7 +127,7 @@ func (d *mirrorDevices) Session(id, session string) (proto.Session, bool) {
 }
 
 func (d *mirrorDevices) ConnectedAt(id string) time.Time {
-	if m := d.h.localMachine(id); m != nil {
+	if m := d.h.reg().MachineByID(id); m != nil {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		return m.connectedAt
@@ -265,7 +265,7 @@ func nodeAsks(ctx context.Context, m *Machine, method string, params json.RawMes
 }
 
 func (d *mirrorDevices) Follow(ctx context.Context, machine, session string, on bool) error {
-	m := d.h.localMachine(machine)
+	m := d.h.reg().MachineByID(machine)
 	if m == nil {
 		return devices.ErrNoMachine
 	}

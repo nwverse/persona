@@ -11,6 +11,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -344,7 +345,7 @@ func TestFeishuStaleCallbackCannotActOnReplacement(t *testing.T) {
 				ft := newFleetTestNoStore(t)
 				preparedTestConversation(ft)
 				first := proto.Interaction{ID: "ix_feishu_stale_callback", MachineID: "mac", SessionID: "s1",
-					Kind: proto.IxPermission, OutwardWrite: true, CanClarify: true, CreatedAt: time.Now().UTC()}
+					Kind: proto.IxPermission, OutwardWrite: true, EditableText: "Send the report", CanClarify: true, CreatedAt: time.Now().UTC()}
 				firstDone := startPreparedInteraction(t, ft, first, approvalops.Operation{})
 				p, _ := ft.s.fleet.cards.PinNamed(first.ID)
 
@@ -358,7 +359,7 @@ func TestFeishuStaleCallbackCannotActOnReplacement(t *testing.T) {
 						return
 					}
 					go func() {
-						out, err := ft.s.waitPreparedCard(context.Background(), replacement, approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
+						out, err := preparedFor(ft.s).Wait(context.Background(), replacement, approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
 							applies.Add(1)
 							return "replacement applied", nil
 						}})
@@ -376,7 +377,7 @@ func TestFeishuStaleCallbackCannotActOnReplacement(t *testing.T) {
 					return ok && current.Ix().CreatedAt.Equal(replacement.CreatedAt)
 				}
 				if !swapAfterGet {
-					resolveFlow.End(resolvePortFor(ft.s), p, cardbook.NewEnding("cancelled", "", "test replacement"))
+					(approvaldurable.ResolveFlow{}).End(resolvePortFor(ft.s), p, cardbook.NewEnding("cancelled", "", "test replacement"))
 					select {
 					case <-firstDone:
 					case <-time.After(5 * time.Second):
@@ -391,7 +392,7 @@ func TestFeishuStaleCallbackCannotActOnReplacement(t *testing.T) {
 				ft.f.answerAppBlocking(AppInteractions, assistantwire.InteractionsOwnerAction, func(json.RawMessage) (any, error) {
 					ownerActions.Add(1)
 					if swapAfterGet {
-						resolveFlow.End(resolvePortFor(ft.s), p, cardbook.NewEnding("cancelled", "", "test replacement after get"))
+						(approvaldurable.ResolveFlow{}).End(resolvePortFor(ft.s), p, cardbook.NewEnding("cancelled", "", "test replacement after get"))
 						startReplacement()
 						if ownerActionPoll(t, 5*time.Second, currentIsReplacement) {
 							swapped.Store(true)

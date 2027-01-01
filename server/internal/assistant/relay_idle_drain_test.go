@@ -357,7 +357,7 @@ func TestDigestRetriesAdvanceIdleRelaysAcrossTurns(t *testing.T) {
 			}
 			s.queueRelay("conv1", relay.Message{From: "conv2", Tool: "conversation_send", Text: "original-conversation", At: time.Now()})
 			s.queueRelay("conv1", relay.Message{From: "task", Tool: relay.SuperviseTool, Text: "original-supervision", At: time.Now()})
-			if err := s.deliverApprovalResult(t.Context(), approvaldurable.JournalEntry{ID: "approval-idle-relay", MachineID: "server", SessionID: "conv1", Status: "approved", Result: "original-approval"}); err != nil {
+			if err := journalPort(s).DeliverResult(t.Context(), approvaldurable.JournalEntry{ID: "approval-idle-relay", MachineID: "server", SessionID: "conv1", Status: "approved", Result: "original-approval"}); err != nil {
 				t.Fatal(err)
 			}
 			// All three have already waited: newly generated automatic traffic

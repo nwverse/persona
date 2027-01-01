@@ -11,7 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/usagezst"
+	"github.com/nwverse/persona/server/internal/transcript"
+
 	"github.com/nwverse/persona/server/internal/usagemeter"
 )
 
@@ -78,7 +79,7 @@ func (g *localUsageGuard) hasThreadHeader(path string) bool {
 		return false
 	}
 	defer f.Close()
-	r, closeReader, err := usagezst.OpenFile(f)
+	r, closeReader, err := transcript.OpenRollout(f)
 	if err != nil {
 		return false
 	}

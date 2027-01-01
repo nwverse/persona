@@ -108,8 +108,7 @@ func goldenMachines(h *Hub) {
 		{ID: "desk", Name: "台式机", Kind: "ssh"},
 	} {
 		m := newMachine(h, mc)
-		h.machines = append(h.machines, m)
-		h.byID[mc.ID] = m
+		h.reg().AddRosterMachine(mc.ID, m)
 	}
 }
 
@@ -158,10 +157,10 @@ func snapshotHubOn(t *testing.T, full bool, store Store) *Hub {
 		d, err := goldenSnapshot{}.Snapshot(context.Background(), a.TZ)
 		return map[string]any{"snapshots": []connector.SnapshotData{d}}, err
 	})
-	h.byID["server"].online = true
-	h.byID["laptop"].online = true
+	h.reg().MachineByID("server").online = true
+	h.reg().MachineByID("laptop").online = true
 	now := time.Now()
-	h.byID["server"].sessions = []proto.Session{
+	h.reg().MachineByID("server").sessions = []proto.Session{
 		{SessionID: "aaaaaaaa-1111", Cwd: "/code/demo", Title: "修登录", Status: proto.StatusBlocked, UpdatedAt: now},
 		{SessionID: "bbbbbbbb-2222", Cwd: "/code/demo", Title: "写文档", Status: proto.StatusDone, UpdatedAt: now},
 		{SessionID: "cccccccc-3333", Cwd: "/code/demo", Title: "跑测试", Status: proto.StatusWorking, UpdatedAt: now, SpaceName: "示例空间", SlotName: "测试"},
@@ -171,7 +170,7 @@ func snapshotHubOn(t *testing.T, full bool, store Store) *Hub {
 	for i := range 9 {
 		working = append(working, proto.Session{SessionID: "w" + string(rune('a'+i)), Cwd: "/code/w" + string(rune('a'+i)), Status: proto.StatusWorking, UpdatedAt: now})
 	}
-	h.byID["laptop"].sessions = working
+	h.reg().MachineByID("laptop").sessions = working
 	goldenKB(t, h)
 	at := time.Date(2099, 1, 2, 1, 30, 0, 0, time.UTC)
 	seedTasks(t, h, // the assistant's, which it reports to the hub
@@ -214,13 +213,13 @@ func TestGoldenAssistantContextMain(t *testing.T) {
 	putAssistantSettings(t, h, assistant.Settings{Main: "main-session", Zone: zoneNamed("Asia/Shanghai")})
 	setManagerJSON(t, h, "assistant.owner", "示例用户")
 	raw, _ := json.Marshal(map[string]string{"session_id": "main-session"})
-	res, err := nodeAsks(ctx, h.byID["server"], "assistant.context", raw)
+	res, err := nodeAsks(ctx, h.reg().MachineByID("server"), "assistant.context", raw)
 	if err != nil {
 		t.Fatal(err)
 	}
 	golden(t, "assistant_context.main", normalPrefixedSnapshot(t, contextOf(t, res)))
 	raw, _ = json.Marshal(map[string]string{"session_id": "side-session"})
-	res, _ = nodeAsks(ctx, h.byID["server"], "assistant.context", raw)
+	res, _ = nodeAsks(ctx, h.reg().MachineByID("server"), "assistant.context", raw)
 	golden(t, "assistant_context.side", normalPrefixedSnapshot(t, contextOf(t, res)))
 }
 
@@ -462,7 +461,7 @@ func TestAssistantContextViewErrorsAreTheConnectionsMachine(t *testing.T) {
 	ask := func(machine string, params map[string]any) assistantwire.ContextResult {
 		t.Helper()
 		raw, _ := json.Marshal(params)
-		res, err := nodeAsks(ctx, h.byID[machine], "assistant.context", raw)
+		res, err := nodeAsks(ctx, h.reg().MachineByID(machine), "assistant.context", raw)
 		if err != nil {
 			t.Fatal(err)
 		}

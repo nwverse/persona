@@ -22,7 +22,7 @@ func TestOwnedQuestionReplaysDurableOutcomeWithoutAnotherCard(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ft := newFleetTest(t)
 			ix := proto.Interaction{ID: "work_settled", Kind: proto.IxQuestion, CanCancel: true, ExpiresAt: time.Now().Add(time.Hour)}
-			ft.s.record(ix)
+			ft.s.Record(ix)
 			ft.s.recordEnd(ix.ID, tc.status, &tc.resolution)
 			for i := 0; i < 2; i++ {
 				r, err := ft.s.waitOwnedQuestion(context.Background(), ix)
@@ -77,7 +77,7 @@ func TestOwnedQuestionReattachesPendingWithoutAnnouncement(t *testing.T) {
 	ix := proto.Interaction{ID: "work_retry", Kind: proto.IxQuestion, ToolName: workCardTool,
 		CanCancel: true, ExpiresAt: time.Now().Add(time.Hour)}
 	pendCard(ft.s, cardbooktest.Card{Ix: ix})
-	ft.s.record(ix)
+	ft.s.Record(ix)
 	result, attached := make(chan proto.Resolution, 1), make(chan struct{})
 	go func() {
 		r, err := ft.s.waitOwnedQuestionReady(context.Background(), ix, attached)

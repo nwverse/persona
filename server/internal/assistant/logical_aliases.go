@@ -14,12 +14,12 @@ func (s *Service) physicalSameMachine(a, b string) bool {
 	return conversationhistory.SamePhysicalMachine(s.logicalHistory().PhysicalDevices(), a, b)
 }
 
-func (s *Service) physicalAliases(machine string) []string {
+func (s *Service) PhysicalAliases(machine string) []string {
 	return conversationhistory.PhysicalAliases(s.logicalHistory().PhysicalDevices(), machine)
 }
 
 func (s *Service) physicalLogicalConversation(ctx context.Context, st logicalhistory.LogicalConversationStore, machine, session string) (*db.LogicalConversation, error) {
-	return conversationhistory.PhysicalConversation(ctx, st.LogicalConversation, s.physicalAliases(machine), session)
+	return conversationhistory.PhysicalConversation(ctx, st.LogicalConversation, s.PhysicalAliases(machine), session)
 }
 
 // HistoryLogicalConversation is the logical conversation machine's physical session sid belongs to; nil without one

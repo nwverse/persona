@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -216,7 +218,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			}
 		}()
 	}
-	var prepared *codexPreparedThread
+	var prepared *codexdaemon.PreparedThread
 	// Read-only Windows tools authenticate against the local Codex process.
 	// A prepared shared thread would put its tool descendants under a daemon.
 	// When an external launch-exec hook is active, skip prepared shared threads for the same reason.
@@ -225,15 +227,19 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	// thread prepared on the shared daemon.
 	if execution.Visitor || execution.CodexEffortFallback == proto.CodexFallbackAnnounced {
 		runs.Effort = execution.Effort
-	} else if !hookActive && !(runtime.GOOS == "windows" && readOnly && !remote) && (clearingSession(ctx) != nil || execution.CompactHandoffID != "" || shouldPrepareCodexThread(argv, cwd, runs, dedicatedInstructions)) {
+	} else if !hookActive && !(runtime.GOOS == "windows" && readOnly && !remote) && (clearingSession(ctx) != nil || execution.CompactHandoffID != "" || codexdaemon.ShouldPrepareThread(argv, cwd, runs.Execution, dedicatedInstructions)) {
 		var err error
-		prepared, err = n.prepareCodexEffort(ctx, launch, argv, cwd, execution, reportToken)
+		var report codexdaemon.Report
+		if reportToken != "" {
+			report = readonlyreport.NewChannel(reportToken)
+		}
+		prepared, err = n.codexPool.PrepareEffort(ctx, launch, argv, cwd, execution.Execution, report, n, codexPaneEnv(launch))
 		if err != nil {
 			return nil, err
 		}
 		if err := ctx.Err(); err != nil {
 			if prepared != nil {
-				prepared.discard()
+				prepared.Discard()
 			}
 			return nil, err
 		}
@@ -247,21 +253,21 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	filePrompt := prompt
 	anchor := ""
 	if prepared != nil {
-		anchor = prepared.public
+		anchor = prepared.Public()
 		defer func() {
 			if !keep && prepared != nil {
-				prepared.discard()
+				prepared.Discard()
 			}
 		}()
 		if execution.CompactHandoffID != "" {
 			var err error
-			prompt, err = deliverCompactHandoff(ctx, prompt, execution.CompactHandoffID, prepared.injectHandoff)
+			prompt, err = deliverCompactHandoff(ctx, prompt, execution.CompactHandoffID, prepared.InjectHandoff)
 			if err != nil {
 				n.logf("could not confirm compact handoff import: %v", err)
 				return nil, startreceipt.UnknownOutcome()
 			}
 		}
-		argv = prepared.attachArgs(argv)
+		argv = prepared.AttachArgs(argv)
 		filePrompt = ""
 	} else {
 		if localReports {
@@ -271,9 +277,9 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		if localReports {
 			argv = codexstart.InsertBeforeDashDash(argv, readonlyreport.Args(n.bin))
 		}
-		if n.codexOnSharedDaemon(argv) && !hookActive {
+		if codexdaemon.UsesSharedDaemon(argv, n.bin) && !hookActive {
 			home, _ := codexstart.ConfigHomeForArgv(argv, n.home, n.codexHome())
-			if err := n.healCodexDaemonSocket(ctx, firstNonEmpty(home, n.codexHome())); err != nil {
+			if err := n.codexPool.HealDaemonSocket(ctx, firstNonEmpty(home, n.codexHome())); err != nil {
 				return nil, err // a new tab would only show Codex failing to connect after the startup wait
 			}
 		}
@@ -334,7 +340,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	if prepared != nil || waiting || deferPrompt {
 		err = n.waitCodexBox(ctx, pane, codexStartWait, &exited)
 		if prepared != nil {
-			id = prepared.raw
+			id = prepared.Raw()
 		} else if waiting && errors.Is(err, codexstart.ErrBoxLate) && clearingSession(ctx) == nil {
 			// Codex runs but its box has not come up yet: the row all the same, and its tab stays. Nothing is queued in it
 			// that could run later; the first message waits for the box itself (codexBoxFor).
@@ -357,7 +363,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		defer cancel()
 		p := codexstart.ReviewPorts{Host: h, Created: created, Session: anchor, RawThread: id, CardID: randHex(16), Wait: n.codexStartWait(pane, codexStartPoll, codexStartWait),
 			Ask: n.askCodexReview, Connected: func() bool { return n.reviewSeat().connected() },
-			Owners: func() map[string]string { return n.codexHeldThreads().owner }, MatchesThread: n.codexSessionMatchesThread}
+			Owners: func() map[string]string { return n.codexHeldThreads().owner }, MatchesThread: n.agentCallers().CodexSessionMatchesThread}
 		id, err = review.Wait(ctx, p, cwd, filePrompt, began)
 		if err != nil && review.Uncertain(filePrompt != "") {
 			keep = true
@@ -410,7 +416,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			}
 		}
 		if prepared != nil {
-			prepared.path = "" // the pane may still be using it
+			prepared.KeepRollout() // the pane may still be using it
 		}
 		return nil, codexstart.StartFailure(err, cleanupErr, lastLines(shown, 12))
 	}
@@ -423,7 +429,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		return s, nil
 	}
 	if prepared != nil {
-		id = prepared.public
+		id = prepared.Public()
 	} else {
 		defer n.panes.Unclaim(id)
 	}
@@ -436,7 +442,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	n.panes.BindGrant(n.paneGrants(), reportToken, pane, id, 0)
 	reportKeep = reportToken != "" && prepared == nil
 	_ = n.refreshHosts(ctx)
-	n.joinCodexPanes(ctx)
+	n.codexPool.JoinPanes(ctx, n.codexPool.ObserveExits(&n.codexPanes))
 	if prepared != nil {
 		keep = true
 		// This route can still withhold the first message if the terminal is in
@@ -452,16 +458,12 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		}
 		if prompt != "" {
 			if review != nil {
-				if n != prepared.server.n {
-					previous := prepared.server.spec
-					prepared.server = n.readyStartRemote(previous.Home, previous.Endpoint)
-				}
-				if prepared.server == nil || codexstart.HasTurn(prepared.raw, prepared.server.wire.Call) || !review.Ready(ctx) {
+				if !prepared.ReadyForReview(n.codexPool) || !review.Ready(ctx) {
 					return nil, startreceipt.UnknownOutcome()
 				}
 			}
-			if err := prepared.sendFirst(ctx, prompt, startedAt); err != nil {
-				return nil, n.firstMessageFailed(ctx, key, codexAbandonedStart{launch: launch, created: created, workspace: ws, session: prepared.public, thread: prepared}, prepared, err)
+			if err := prepared.SendFirst(ctx, prompt, startedAt); err != nil {
+				return nil, n.firstMessageFailed(ctx, key, codexAbandonedStart{launch: launch, created: created, workspace: ws, session: prepared.Public(), thread: prepared}, prepared, err)
 			}
 		}
 		// Commit the grant only after every prepared-start check and first send succeeds; failures revoke.
@@ -477,7 +479,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	s := n.sessionFor(id, a)
 	s.Agent = "codex"
 	if host.ParsePane(pane).Kind != host.Botmux {
-		s.CodexRoute, s.CodexRouteNote = n.codexRoute(id)
+		s.CodexRoute, s.CodexRouteNote = n.codexPool.Route(id, n.state, n.codexArgv)
 		n.codexPaneControls(s, n.metaOf(id))
 	}
 	return s, nil

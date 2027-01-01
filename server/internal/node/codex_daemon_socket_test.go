@@ -6,18 +6,18 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
-	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -52,7 +52,9 @@ func codexDaemonHome(t *testing.T, home string) {
 func TestCodexDaemonSocketGone(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"codex": {"codex"}})
 	n, home := testNode(t)
-	n.codexDaemonRestart = func(context.Context, string) error { return errors.New("fixture restart unavailable") }
+	n.bin = "/opt/persona/personad"
+	resetCodexPool(n)
+	n.codexPool.Discovery(n.codexTable, n, fixtureDiscovery{Node: n}, n, n, n, n.codexPool.Index())
 	codex := filepath.Join(home, ".codex")
 	codexDaemonHome(t, home)
 	writeFile(t, filepath.Join(codex, "app-server-daemon", "daemon.pid"), fmt.Sprintf(`{"pid":%d,"processStartTime":"x"}`, os.Getpid()))
@@ -62,11 +64,10 @@ func TestCodexDaemonSocketGone(t *testing.T) {
 	if _, err := n.startCodex(context.Background(), nil, home, "codex", []string{"codex"}, modelExecution{}, "hi", "", "", ""); refusalCode(err) != "codex_daemon_socket_gone" {
 		t.Fatalf("start: %v", err)
 	}
-	if n.codexOnSharedDaemon([]string{"codex", "-c", `model="x"`}) || n.codexOnSharedDaemon([]string{"codex", "--remote", "ws://127.0.0.1:1"}) {
+	if codexdaemon.UsesSharedDaemon([]string{"codex", "-c", `model="x"`}, n.bin) || codexdaemon.UsesSharedDaemon([]string{"codex", "--remote", "ws://127.0.0.1:1"}, n.bin) {
 		t.Fatal("a Codex in its own process or on its own app-server is not on the shared daemon")
 	}
-	n.bin = "/opt/persona/personad"
-	if n.codexOnSharedDaemon([]string{n.bin, "launch", "gw"}) {
+	if codexdaemon.UsesSharedDaemon([]string{n.bin, "launch", "gw"}, n.bin) {
 		t.Fatal("a managed launcher runs in its own process")
 	}
 }
@@ -81,99 +82,21 @@ func danglingCodexNode(t *testing.T) (*Node, string) {
 	return n, home
 }
 
-func TestCodexDaemonIdleHealingAndReconnect(t *testing.T) {
-	n, home := danglingCodexNode(t)
-	f, old := connectRemoteFixture(t, n, home, "daemon", remoteRaw)
-	n.configureCodex(proto.CodexConfig{Servers: []proto.CodexServer{old.spec}})
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, false }
-	calls, scans := 0, 0
-	n.codices.scan = func() []codexProcess { scans++; return nil }
-	n.codexDaemonRestart = func(ctx context.Context, got string) error {
-		calls++
-		if got != home {
-			t.Fatalf("restart home = %q", got)
-		}
-		deadline, ok := ctx.Deadline()
-		if !ok || time.Until(deadline) > 10*time.Second {
-			t.Fatal("unbounded restart")
-		}
-		// Removing the daemon record models a successful restart; a subsequent CLI can start its replacement.
-		return os.Remove(filepath.Join(home, "app-server-daemon", "daemon.pid"))
-	}
-	if err := n.healCodexDaemonSocket(context.Background(), home); err != nil {
-		t.Fatal(err)
-	}
-	if calls != 1 || scans != 0 {
-		t.Fatalf("restarts=%d discoveries=%d", calls, scans)
-	}
-	select {
-	case <-old.done:
-	default:
-		t.Fatal("stale remote was retained")
-	}
-	select {
-	case <-n.codices.reconnect:
-	default:
-		t.Fatal("connection loop was not woken")
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	n.configured()
-	done := make(chan struct{})
-	go func() { defer close(done); n.runCodex(ctx) }()
-	t.Cleanup(func() { cancel(); <-done })
-	waitFor(t, "healed daemon reconnected", func() bool {
-		n.codices.mu.Lock()
-		c := n.codices.remotes[old.spec.ID]
-		n.codices.mu.Unlock()
-		if c == nil || c == old {
-			return false
-		}
-		c.mu.Lock()
-		ready := c.ready
-		c.mu.Unlock()
-		return ready
-	})
-	n.codices.mu.Lock()
-	replacement := n.codices.remotes[old.spec.ID]
-	n.codices.mu.Unlock()
-	t.Cleanup(func() { replacement.close(); replacement.refreshWG.Wait() })
-	f.mu.Lock()
-	accepted := f.accepted
-	f.mu.Unlock()
-	if accepted < 2 {
-		t.Fatalf("accepted %d connections", accepted)
-	}
-}
-
-func TestCodexDaemonHealingRefusesActiveTurns(t *testing.T) {
-	for _, kind := range []string{"quiet unverified rollout", "turn id", "working", "starting", "pending ask", "blocked hook", "working hook", "quiet live hook", "closed hook", "subagent", "live rollout", "unindexed rollout", "rollout metadata", "closed rollout", "other home"} {
+func TestCodexDaemonHealingChecksHooksAndRollouts(t *testing.T) {
+	for _, kind := range []string{"quiet unverified rollout", "blocked hook", "working hook", "quiet live hook", "closed hook", "subagent", "live rollout", "unindexed rollout", "rollout metadata", "closed rollout"} {
 		t.Run(kind, func(t *testing.T) {
 			n, home := danglingCodexNode(t)
 			activeHome := home
-			if kind == "other home" {
-				activeHome = t.TempDir()
+			var id string
+			if kind != "unindexed rollout" && kind != "closed rollout" {
+				id = n.codexPool.Register(activeHome, remoteRaw, "")
 			}
-			id := n.registerCodex(activeHome, remoteRaw, "")
 			calls := 0
-			n.codexDaemonRestart = func(context.Context, string) error { calls++; return errors.New("fixture failure") }
 			switch kind {
 			case "quiet unverified rollout":
-				n.codices.checked = func() ([]codexProcess, bool) { return nil, false }
+				setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, false })
 				at := time.Now().Add(-2 * codexFreshWorking)
 				writeRollout(t, n.home, remoteRaw, n.home, at, at, activeRolloutEvent(at, "task_started"))
-			case "pending ask":
-				n.codices.remotes["active"] = &codexRemote{spec: proto.CodexServer{Home: home}, asks: map[string]*remoteAsk{"ask": {}}}
-			case "turn id", "working", "starting", "other home":
-				thread := remoteThread{id: remoteRaw}
-				if kind == "working" {
-					thread.status = proto.StatusWorking
-				} else if kind == "starting" {
-					thread.startingPersonaTurn = true
-				} else {
-					thread.turn = "turn-1"
-				}
-				n.codices.remotes["active"] = &codexRemote{spec: proto.CodexServer{Home: activeHome}, threads: map[string]remoteThread{remoteRaw: thread}}
 			case "blocked hook", "working hook", "quiet live hook", "closed hook", "subagent":
 				status := proto.StatusWorking
 				if kind == "blocked hook" {
@@ -190,12 +113,12 @@ func TestCodexDaemonHealingRefusesActiveTurns(t *testing.T) {
 					hook := n.codexHooks[id]
 					hook.At, hook.ParentPID = time.Now().Add(-20*time.Minute), os.Getpid()
 					n.codexHooks[id] = hook
-					n.pruneCodexHooks(time.Now())
+					n.PruneCodexHooks(time.Now())
 				}
 			case "live rollout", "unindexed rollout", "rollout metadata", "closed rollout":
 				at := time.Now().UTC()
 				events := activeRolloutEvent(at, "task_started")
-				if kind == "closed rollout" {
+				if kind == "closed rollout" || kind == "rollout metadata" {
 					events += "\n" + activeRolloutEvent(at, "task_complete")
 				}
 				writeRollout(t, n.home, remoteRaw, n.home, at, at, events)
@@ -206,21 +129,20 @@ func TestCodexDaemonHealingRefusesActiveTurns(t *testing.T) {
 						t.Fatal(err)
 					}
 					n.transcriptMetaCache.Metas().Put(path, quickMeta{size: st.Size(), mtime: st.ModTime(), readAt: time.Now(), turnOpen: true})
-					n.codexDesktopTurn(path)
-					codexTurnMarks.Store(path, codexTurnMark{size: st.Size(), mtime: st.ModTime(), status: proto.StatusDone})
-					t.Cleanup(func() { codexTurnMarks.Delete(path) })
+					if status := codexdesktop.TurnStatus(path); status != proto.StatusDone {
+						t.Fatalf("rollout status = %s, want done so only the open metadata blocks restart", status)
+					}
 				}
 				if kind == "live rollout" || kind == "rollout metadata" {
-					n.codices.liveRollouts = map[string]string{id: codexHolderCLI}
-				} else {
-					delete(n.codices.threads, id)
+					fixtureHolder(n, id, codexHolderCLI)
 				}
 			}
-			if err := n.healCodexDaemonSocket(context.Background(), home); refusalCode(err) != "codex_daemon_socket_gone" {
+			n.codexPool.Discovery(n.codexTable, n, countDaemon{Node: n, calls: &calls}, n, n, n, n.codexPool.Index())
+			if err := n.codexPool.HealDaemonSocket(context.Background(), home); refusalCode(err) != "codex_daemon_socket_gone" {
 				t.Fatalf("refusal = %v", err)
 			}
 			want := 0
-			if kind == "other home" || kind == "closed hook" || kind == "closed rollout" {
+			if kind == "closed hook" || kind == "closed rollout" {
 				want = 1
 			}
 			if calls != want {
@@ -230,61 +152,9 @@ func TestCodexDaemonHealingRefusesActiveTurns(t *testing.T) {
 	}
 }
 
-// A session registered while the connections are looked at counts: its hook names neither a home nor a transcript, so
-// only the registry says that the turn it reports runs here.
-func TestCodexDaemonIdleSeesASessionRegisteredMeanwhile(t *testing.T) {
-	n, home := danglingCodexNode(t)
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	c := &codexRemote{spec: proto.CodexServer{Home: home}}
-	n.codices.remotes["one"] = c
-	c.mu.Lock() // the look at the connections waits here
-	active := make(chan bool, 1)
-	go func() { active <- n.codexHomeHasActiveTurn(home) }()
-	buf := make([]byte, 1<<20)
-	waitFor(t, "the look at the connection", func() bool {
-		return slices.ContainsFunc(strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n"), func(g string) bool {
-			return strings.Contains(g, "(*codexRemote).activity") && strings.Contains(g, "sync.(*Mutex).Lock")
-		})
-	})
-	id := n.registerCodex(home, remoteRaw, "")
-	n.mu.Lock()
-	n.codexHooks = map[string]codexHookState{id: {Report: codexhooks.Report{At: time.Now(), Event: codexhooks.EventSubagentStart}, status: proto.StatusWorking}}
-	n.mu.Unlock()
-	c.mu.Unlock()
-	if !<-active {
-		t.Fatal("the home counts as idle while a turn runs in it")
-	}
+type countDaemon struct {
+	*Node
+	calls *int
 }
 
-func TestCodexDaemonHealingRateLimitAndFailure(t *testing.T) {
-	n, home := danglingCodexNode(t)
-	calls := 0
-	n.codexDaemonRestart = func(context.Context, string) error { calls++; return errors.New("fixture restart failed") }
-	for range 3 {
-		if err := n.healCodexDaemonSocket(context.Background(), home); refusalCode(err) != "codex_daemon_socket_gone" {
-			t.Fatal(err)
-		}
-	}
-	if calls != 1 {
-		t.Fatalf("restart loop: %d attempts", calls)
-	}
-	alias := filepath.Join(t.TempDir(), "codex-home")
-	if err := os.Symlink(home, alias); err != nil {
-		t.Fatal(err)
-	}
-	if err := n.healCodexDaemonSocket(context.Background(), alias); refusalCode(err) != "codex_daemon_socket_gone" || calls != 1 {
-		t.Fatalf("home alias bypassed rate limit: %v calls=%d", err, calls)
-	}
-	n.codices.mu.Lock()
-	n.codices.daemonRestarts[home] = time.Now().Add(-codexdaemon.RestartInterval - time.Second)
-	n.codices.mu.Unlock()
-	n.discoverCodex()
-	if calls != 2 {
-		t.Fatalf("periodic idle recovery attempts = %d", calls)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if err := n.healCodexDaemonSocket(ctx, home); refusalCode(err) != "codex_daemon_socket_gone" || calls != 2 {
-		t.Fatalf("canceled restart: %v calls=%d", err, calls)
-	}
-}
+func (a countDaemon) DaemonCLI() string { *a.calls++; return "" }

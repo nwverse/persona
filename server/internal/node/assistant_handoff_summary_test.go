@@ -128,12 +128,12 @@ func TestAssistantHandoffReferenceOnly(t *testing.T) {
 
 func TestAssistantHandoffCodexThread(t *testing.T) {
 	n, _ := testNode(t)
-	n.codices = newCodexRegistry()
+	resetCodexPool(n)
 	const thread = "11111111-2222-4333-8444-555555555555"
 	home := t.TempDir()
 	writeMetaRollout(t, home, thread, `{"id":"`+thread+`","cwd":"/work/app","source":"cli"}`, time.Now())
 	path := rolloutPath(home, thread)
-	id := n.registerCodex(home, thread, path)
+	id := n.codexPool.Register(home, thread, path)
 	native, got := n.handoffReference(id)
 	if id == thread || native != thread || path == "" || got != path {
 		t.Fatalf("key %q resolved to (%q, %q), want (%q, %q)", id, native, got, thread, path)

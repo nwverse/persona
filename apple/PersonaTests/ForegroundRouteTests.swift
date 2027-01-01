@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Foreground reads share the socket's route selection; they do not leave for an unavailable direct address while
 /// SSH is still starting. The held route deliberately ignores cancellation to exercise stale completions too.

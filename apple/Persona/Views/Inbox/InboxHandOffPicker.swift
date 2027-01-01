@@ -1,4 +1,5 @@
 #if os(iOS)
+import PersonaWire
 import SwiftUI
 
 /// The existing hand-off field in the detail bar and the instructions form.

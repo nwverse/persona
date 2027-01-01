@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"os"
 	"path/filepath"
@@ -70,7 +71,7 @@ func TestManagedLauncherCommandAndProbeUseVisibleProgram(t *testing.T) {
 	if !ok || len(argv) != 3 || argv[0] != n.bin || argv[1] != "launch" || argv[2] != "cx" {
 		t.Fatalf("managed codex argv = %v", argv)
 	}
-	if n.codexOnSharedDaemon(argv) {
+	if codexdaemon.UsesSharedDaemon(argv, n.bin) {
 		t.Fatalf("the managed wrapper was taken for a codex on the shared daemon: %v", argv)
 	}
 }

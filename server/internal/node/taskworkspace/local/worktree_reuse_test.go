@@ -20,8 +20,8 @@ type reuseTestHost struct {
 	refreshErr error
 }
 
-func (h reuseTestHost) Refresh(context.Context) error { return h.refreshErr }
-func (h reuseTestHost) CheckoutOwner(string) string   { return h.owner }
+func (h reuseTestHost) Refresh(context.Context) error          { return h.refreshErr }
+func (h reuseTestHost) WorkspaceAgent(string) (string, string) { return h.owner, "" }
 
 func newReuseFixture(t *testing.T) (*Service, string, string, proto.WorktreePrepare) {
 	t.Helper()

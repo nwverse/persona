@@ -36,6 +36,9 @@ type fakeNotifications struct {
 	notModifiedDetails int
 	requests           []string
 	posted             []string
+	// afterPage1, when set, runs after page 1 of a notifications answer is built, so a test can shift the list
+	// (GitHub pages by offset) before page 2 is requested.
+	afterPage1 func()
 }
 
 func (f *fakeNotifications) server(t *testing.T) *Connector {
@@ -106,6 +109,9 @@ func (f *fakeNotifications) server(t *testing.T) *Connector {
 			}
 			w.Header().Set("Last-Modified", "Mon, 02 Nov 2026 10:00:00 GMT")
 			b, _ := json.Marshal(all[from:to])
+			if page == 1 && f.afterPage1 != nil {
+				f.afterPage1()
+			}
 			_, _ = w.Write(b)
 		case r.Method == http.MethodPost:
 			b, _ := io.ReadAll(r.Body)
@@ -240,7 +246,7 @@ func TestNotificationsBecomeThings(t *testing.T) {
 	}
 
 	// Answered: my comment is the newest; the review request withdrawn without a review: read; the issue is gone
-	// from the unread list: read elsewhere.
+	// from the unread list: it counts once, and the next unconditional full scan settles it (two rounds).
 	f.notModified = false
 	c.inbox.fullAt = time.Time{}
 	f.comments["/repos/example-org/example-repo/issues/12/comments"] = `[{"user":{"login":"bob"},"body":"请看一下示例","created_at":"2026-11-02T08:59:00Z"},
@@ -251,8 +257,16 @@ func TestNotificationsBecomeThings(t *testing.T) {
 	if got["example-org/example-repo#12"].Done != connector.DoneReplied {
 		t.Errorf("answered: %+v", got["example-org/example-repo#12"])
 	}
+	if got["example-org/example-repo#7"].Read {
+		t.Errorf("one missing full scan must not mark the issue read: %+v", got)
+	}
+	if !c.inbox.unsure() {
+		t.Error("a missing thing should make the next poll read the whole list without a validator")
+	}
+	c.poll(context.Background())
+	got = things(t, c)
 	if !got["example-org/example-repo#7"].Read {
-		t.Errorf("no longer unread: %+v", got)
+		t.Errorf("missing from two list reads: %+v", got)
 	}
 }
 
@@ -338,7 +352,7 @@ func TestFewRequestsLeftReadsNoThreads(t *testing.T) {
 	f.mu.Unlock()
 	var ns []notification
 	_ = json.Unmarshal([]byte(f.notifications), &ns)
-	c.applyNotifications(context.Background(), ns, true, time.Now(), c.authGeneration(), c.inbox.optionsGen)
+	c.applyNotifications(context.Background(), ns, true, true, time.Now(), c.authGeneration(), c.inbox.optionsGen)
 	if len(f.requests) != before {
 		t.Fatalf("threads were read with few requests left: %v", f.requests[before:])
 	}
@@ -409,7 +423,8 @@ func TestUnreadThingPushedToSecondPageStaysUnread(t *testing.T) {
 }
 
 // When the pages stop early (the page cap, a page that fails, requests running low) the unread list is not
-// whole, so nothing is marked read elsewhere; a whole read afterwards does.
+// complete: a notification older than the oldest read is not counted as missing. Two complete scans in a row
+// confirm it read elsewhere.
 func TestNotificationPagesStopEarlyMarkNothingRead(t *testing.T) {
 	f := pagedPR()
 	f.notifications = "[" + note("1", "review_requested", "PullRequest", "https://api.github.com"+api12, t1) + "]"
@@ -432,12 +447,22 @@ func TestNotificationPagesStopEarlyMarkNothingRead(t *testing.T) {
 		if th := things(t, c)["example-org/example-repo#12"]; th.Read {
 			t.Fatalf("%s: marked read from a partial list: %+v", tc.name, th)
 		}
+		if c.inbox.marks["example-org/example-repo#12"].missing != 0 {
+			t.Fatalf("%s: an older notification was counted from an incomplete list", tc.name)
+		}
 	}
 	notificationPages, f.failPage, f.rateLeft = 10, 0, ""
 	c.inbox.fullAt = time.Time{}
 	c.poll(context.Background())
+	if th := things(t, c)["example-org/example-repo#12"]; th.Read {
+		t.Fatalf("first complete scan must count only once: %+v", th)
+	}
+	if !c.inbox.unsure() {
+		t.Fatal("a missing thing should force the next full scan")
+	}
+	c.poll(context.Background())
 	if th := things(t, c)["example-org/example-repo#12"]; !th.Read {
-		t.Fatalf("all three pages read: %+v", th)
+		t.Fatalf("missing from two complete scans: %+v", th)
 	}
 }
 
@@ -661,4 +686,123 @@ func TestUnsubmittedReviewsDoNotAdvanceLast(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The thing reports the PR's lifecycle state like the built-in connector: "open" for an open PR, "merged" and
+// "closed" for terminal ones (#52205).
+func TestTerminalPRReportsThreadState(t *testing.T) {
+	f := &fakeNotifications{prs: map[string]string{
+		api12: openPR(`{"login":"me"}`),
+		"/repos/example-org/example-repo/issues/12": `{"comments":0}`,
+	}, comments: map[string]string{}}
+	f.notifications = "[" + note("1", "review_requested", "PullRequest", "https://api.github.com"+api12, t1) + "]"
+	c := f.server(t)
+	c.now = func() time.Time { return time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC) }
+	c.poll(context.Background())
+	if th := things(t, c)["example-org/example-repo#12"]; th.ThreadState != "open" {
+		t.Fatalf("an open PR must report thread_state=open: %+v", th)
+	}
+
+	f.prs[api12] = strings.Replace(openPR(`{"login":"me"}`), `"merged":false`, `"merged":true`, 1)
+	f.notifications = "[" + note("1", "review_requested", "PullRequest", "https://api.github.com"+api12, t2) + "]"
+	c.inbox.fullAt = time.Time{}
+	c.poll(context.Background())
+	if th := things(t, c)["example-org/example-repo#12"]; th.ThreadState != "merged" || th.Done != connector.DoneRead {
+		t.Fatalf("a merged PR must report thread_state=merged: %+v", th)
+	}
+
+	closed := strings.Replace(openPR(`{"login":"me"}`), `"state":"open"`, `"state":"closed"`, 1)
+	f.prs[api12] = closed
+	f.notifications = "[" + note("1", "review_requested", "PullRequest", "https://api.github.com"+api12, "2026-11-02T10:00:00Z") + "]"
+	c.inbox.fullAt = time.Time{}
+	c.poll(context.Background())
+	if th := things(t, c)["example-org/example-repo#12"]; th.ThreadState != "closed" || th.Done != connector.DoneRead {
+		t.Fatalf("a closed PR must report thread_state=closed: %+v", th)
+	}
+}
+
+// Reply is offered only when the thread is unlocked and the current token allows writes. The lock is recorded on
+// the item when it is read, while the write scope is intersected at Collect time, so cached or restored items follow
+// a token swap immediately. Unknown scope headers (fine-grained tokens) keep the existing default that GitHub
+// remains the authority (#52205).
+func TestCanReplyIntersectsWriteScope(t *testing.T) {
+	pollPR := func(t *testing.T, prJSON string, scopes []string, scopesKnown bool) connector.InboxThing {
+		t.Helper()
+		f := &fakeNotifications{prs: map[string]string{
+			api12: prJSON,
+			"/repos/example-org/example-repo/issues/12": `{"comments":0}`,
+		}, comments: map[string]string{}}
+		f.notifications = "[" + note("1", "review_requested", "PullRequest", "https://api.github.com"+api12, t1) + "]"
+		c := f.server(t)
+		c.mu.Lock()
+		c.scopes, c.scopesKnown = scopes, scopesKnown
+		c.mu.Unlock()
+		if _, _, err := c.poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		return things(t, c)["example-org/example-repo#12"]
+	}
+
+	t.Run("read-only token hides reply", func(t *testing.T) {
+		th := pollPR(t, openPR(`{"login":"me"}`), []string{"notifications"}, true)
+		if th.CanReply {
+			t.Fatalf("a token without write scope must not offer reply: %+v", th)
+		}
+		if th.ReplyTo == "" {
+			t.Fatalf("the reply target should still be described: %+v", th)
+		}
+	})
+	t.Run("unknown scopes stay allowed", func(t *testing.T) {
+		th := pollPR(t, openPR(`{"login":"me"}`), nil, false)
+		if !th.CanReply {
+			t.Fatalf("unknown scope headers keep canWrite's default allowed: %+v", th)
+		}
+	})
+	t.Run("locked PR hides reply even with write scope", func(t *testing.T) {
+		locked := strings.Replace(openPR(`{"login":"me"}`), `"merged":false`, `"locked":true,"merged":false`, 1)
+		th := pollPR(t, locked, []string{"repo"}, true)
+		if th.CanReply {
+			t.Fatalf("a locked PR must not offer reply: %+v", th)
+		}
+	})
+	t.Run("cached item follows current scopes at collect", func(t *testing.T) {
+		f := &fakeNotifications{prs: map[string]string{
+			api12: openPR(`{"login":"me"}`),
+			"/repos/example-org/example-repo/issues/12": `{"comments":0}`,
+		}, comments: map[string]string{}}
+		f.notifications = "[" + note("1", "review_requested", "PullRequest", "https://api.github.com"+api12, t1) + "]"
+		c := f.server(t)
+		setScopes := func(scopes []string) {
+			c.mu.Lock()
+			c.scopes, c.scopesKnown = scopes, true
+			c.mu.Unlock()
+		}
+		setScopes([]string{"repo"})
+		if _, _, err := c.poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		const thread = "example-org/example-repo#12"
+		if th := things(t, c)[thread]; !th.CanReply {
+			t.Fatalf("write scope should offer reply right after the poll: %+v", th)
+		}
+
+		// The token is replaced with a read-only one without polling again: Collect must hide Reply at once.
+		setScopes([]string{"notifications"})
+		if th := things(t, c)[thread]; th.CanReply {
+			t.Fatalf("a cached item must not offer reply after the token loses write scope: %+v", th)
+		}
+		// The stored item keeps the thread-level capability; Collect only projects the current scope.
+		c.inbox.mu.Lock()
+		stored := c.inbox.things[thread].CanReply
+		c.inbox.mu.Unlock()
+		if !stored {
+			t.Fatalf("the cached item itself must keep the unlocked-thread flag: %+v", stored)
+		}
+
+		// Regaining write scope restores Reply without a new poll.
+		setScopes([]string{"repo"})
+		if th := things(t, c)[thread]; !th.CanReply {
+			t.Fatalf("reply should return when write scope is restored: %+v", th)
+		}
+	})
 }

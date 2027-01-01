@@ -6,23 +6,23 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/herdr"
-	"github.com/nwverse/persona/server/internal/localport"
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
-	"github.com/nwverse/persona/server/internal/proto"
 	"io"
 	"log"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/localport"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Universal boot helpers for every node compile shard. Mechanically split from the former
@@ -96,20 +96,6 @@ func init() {
 	exitNodeTest(0)
 }
 
-// W10-1e2: the codex remote private-Unix-socket fixture needs the Windows protected-DACL directory maker. That
-// wiring used to be a tagged init in runtimepipe_windows_test.go (`makePrivateDir = EnsurePrivateDir`); move it here
-// so every shard binary has the default. EnsurePrivateDir is windows-only, so route through the cross-platform
-// prepareNodeSocketDir (on Windows it is EnsurePrivateDir(parent of the given path)); pass a child name so the
-// directory made is the one the caller asked for. On non-Windows leave makePrivateDir nil, preserving the Unix layout.
-func init() {
-	if runtime.GOOS != "windows" {
-		return
-	}
-	makePrivateDir = func(dir string) error {
-		return prepareNodeSocketDir(filepath.Join(dir, "node.sock"))
-	}
-}
-
 // ownToolsRule is the --allowedTools of a Claude Agent Persona starts without its plugin: the Agent's own Persona tools
 // under both registered names (agentAllowedTools); with the plugin the no-ask rule of the current version's office
 // script follows (pluginToolsRule).
@@ -168,10 +154,6 @@ var listT0 = time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
 // and a hidden one.
 var codexCatalogBody = catalogJSON(catalogEntry("example-big", "list", "low", "high"), catalogEntry("example-plain", "list"),
 	catalogEntry("example-hidden", "hide", "low"))
-
-// makePrivateDir makes a directory this user's alone where mode bits can't say it (EnsurePrivateDir on Windows, set by
-// runtimepipe_windows_test.go).
-var makePrivateDir func(dir string) error
 
 // The made-up turn a pane is in the middle of: the last turn completed, the user wrote again, Codex ran a command and
 // is compacting its context (it has written the compaction, not yet anything after it).
