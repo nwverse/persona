@@ -160,8 +160,8 @@ import { goalCommand } from "../../../lib/goal-command";
 import { ACCOUNT_RESTRICTED_CODE, accountRestrictedError, compactResendKind } from "../../../lib/api-errors";
 import { canStartFreshSession, ASSISTANT_SEGMENTS_FEATURE, COMPACT_FEATURE } from "../../../lib/compaction";
 import type { OutgoingPayload } from "../../../lib/compact-resend";
-const compactResendMod = onDemand(() => import("../../../lib/compact-resend"));
-export const preloadCompactResend = () => compactResendMod.load();
+import { compactResendHelper } from "../../after-paint";
+export const preloadCompactResend = () => compactResendHelper.load();
 import { CLEAR_MAIN_FEATURE, clearMainContext, isClearCommand, mainCommands } from "../../../lib/main-clear";
 import { splitTurnAsks } from "../../../lib/turn-asks";
 import { focusedCardKey, focusedFirst } from "../../../lib/card-focus";
@@ -5472,7 +5472,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const retry = useCallback(() => deliver({ text: t("chat-chatview.continue_text"), images: [] }, uuid()), [deliver]);
   const retryEmpty = useCallback(async (user: UserMessage, signal: AbortSignal) => {
     const captured = user.client_msg_id ? deliveredPayloads.current.get(user.client_msg_id) : undefined;
-    const { resolveFailedTurnPayload } = await compactResendMod.load();
+    const { resolveFailedTurnPayload } = await compactResendHelper.load();
     const resolved = await resolveFailedTurnPayload({ user, captured }, mid, sid, undefined, signal);
     if (signal.aborted || chatNow.current !== `${mid}/${sid}`) return true;
     if (!resolved.ok) return false;
@@ -6292,7 +6292,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // the owner's message a safeguards refusal stopped (#38992), sent again only on their press and only while the turn had
   // done nothing yet: work already done must not be done twice. `refusedBanner` is when ErrorBanner says "Send again".
   const refusedBanner = assistant && bannerError?.info.code === "safeguards" && (turnFix ? Boolean(turnFix.resend) : true);
-  const compactResendLib = compactResendMod.useModule(Boolean(bannerError && (isBannerCompactResend || refusedBanner)));
+  const compactResendLib = compactResendHelper.useModule(Boolean(bannerError && (isBannerCompactResend || refusedBanner)));
   const compactResend = compactResendLib
     ? compactResendLib.compactResendSupport(session, {
         assistant,
@@ -6324,7 +6324,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   );
   const canResendRefused = resendsRefused && Boolean(compactResendLib?.canResendFailedTurn(failedTurnCandidate));
   const resendRefused = async () => {
-    const { resolveFailedTurnPayload } = await compactResendMod.load();
+    const { resolveFailedTurnPayload } = await compactResendHelper.load();
     const resolved = await resolveFailedTurnPayload(failedTurnCandidate, mid, sid);
     if (chatNow.current !== `${mid}/${sid}`) return true;
     return resolved.ok && deliver(resolved.payload, uuid());

@@ -63,6 +63,7 @@ export function standalonePages(dir = fileURLToPath(new URL("./modules/", import
 export const STARTUP_AFTER_PAINT: readonly string[] = [
   "app-after-render.ts",
   "lib/background-wait-detail.ts",
+  "lib/compact-resend.ts",
   "lib/feed-cache-idb.ts",
   "lib/navigation-sync.ts",
   "lib/sidebar-frames.ts",

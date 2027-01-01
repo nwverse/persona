@@ -33,6 +33,8 @@ export const SplitDropZones = lazyOverlay(() => import("./SplitDropZones").then(
 
 /** What to do about a turn that ended on a model error (lib/turn-error-help.ts), for its error card. */
 export const turnErrorHelp = onDemand(() => import("../lib/turn-error-help"));
+/** Eligibility & resend helpers for "Compact and send again" / safeguards resend (lib/compact-resend.ts), prefetched after paint. */
+export const compactResendHelper = onDemand(() => import("../lib/compact-resend"));
 
 export { RETRY_MS } from "./LazyPart";
 
@@ -196,7 +198,7 @@ const botBlocked = { preload: () => import("../lib/bot-blocked") };
  *  asks for with Data Saver on too: they are drawn when the network or the server is failing, when their own fetch
  *  would likely fail as well. And what closes the chats of a blocked bot, which is no convenience to save. */
 export function preloadAfterPaint(only?: "notice"): Promise<unknown> {
-  const parts = only === "notice" ? [LazyNotice, LazyHint, botBlocked] : [SplitDropZones, LazyNotice, LazyHint, LazyContextGroup, LazyQuoteStack, LazyReplyModelLabel, LazySentLine, LazyCompactDivider, { preload: preloadMessagesAfterPaint }, NavHistoryMenu, LazyNavHistoryTooltip, LazyEngineSwitchDivider, LazyModelChangeDivider, LazyCardReplyNote, LazySideRequestFrame, LazyCollapsedComposerModel, LazyPeerMessage, LazyLoopTick, LazyForwardBars, LazyForwardBlock, LazyForwardCards, { preload: turnErrorHelp.load }, botBlocked];
+  const parts = only === "notice" ? [LazyNotice, LazyHint, botBlocked] : [SplitDropZones, LazyNotice, LazyHint, LazyContextGroup, LazyQuoteStack, LazyReplyModelLabel, LazySentLine, LazyCompactDivider, { preload: preloadMessagesAfterPaint }, NavHistoryMenu, LazyNavHistoryTooltip, LazyEngineSwitchDivider, LazyModelChangeDivider, LazyCardReplyNote, LazySideRequestFrame, LazyCollapsedComposerModel, LazyPeerMessage, LazyLoopTick, LazyForwardBars, LazyForwardBlock, LazyForwardCards, { preload: turnErrorHelp.load }, { preload: compactResendHelper.load }, botBlocked];
   const all = Promise.all(parts.map((part) => part.preload()));
   all.catch(() => window.addEventListener("online", () => void preloadAfterPaint(only).catch(() => {}), { once: true }));
   return all;
