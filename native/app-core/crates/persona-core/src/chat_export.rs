@@ -23,6 +23,7 @@ const MAX_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
+    #[serde(deserialize_with = "retained")]
     items: Vec<Record<Message>>,
     meta: Record<Meta>,
     words: Record<Words>,
@@ -135,6 +136,14 @@ struct Message {
     withdrawn: bool,
 }
 
+// Filter once, before partial-history timestamps, duplicate-ID checks and tool
+// indices. A withdrawn draft is not a sent message or part of a retained result.
+fn retained<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Record<Message>>, D::Error> {
+    let mut items = Vec::<Record<Message>>::deserialize(d)?;
+    items.retain(|m| !m.withdrawn);
+    Ok(items)
+}
+
 #[derive(Deserialize)]
 struct Injection {
     line: Option<String>,
@@ -164,23 +173,49 @@ fn without_recovery(text: &str) -> Cow<'_, str> {
     if !text.contains("-context") {
         return Cow::Borrowed(text);
     }
-    let tags = pattern!(&format!(r"<(?:{})(?:\s+[^<>]*)?>", CONTEXT_TAGS.join("|")));
+    // compatibility.ts recognizes ECMAScript whitespace in both ends of a tag.
+    // Match from right to left. If an old envelope has more opens than closes,
+    // the last unmatched pair supplies the first close at the shallowest depth.
+    let tags = pattern!(&format!(r"<(/?)(?:{})([^<>]*)>", CONTEXT_TAGS.join("|")));
+    let tokens: Vec<_> = tags
+        .captures_iter(text)
+        .filter_map(|m| {
+            let full = m.get(0)?;
+            let attrs = m.get(2)?.as_str();
+            if !m[1].is_empty() {
+                trim(attrs).is_empty().then_some((full, None))
+            } else {
+                ((attrs.is_empty() || attrs.starts_with(web_whitespace)) && !attrs.ends_with('/'))
+                    .then_some((full, Some(attrs)))
+            }
+        })
+        .collect();
+    let mut closes = Vec::new();
+    let mut last_pair = None;
+    let mut pairs = Vec::new();
+    for (tag, attrs) in tokens.into_iter().rev() {
+        let Some(attrs) = attrs else {
+            closes.push(tag.end());
+            continue;
+        };
+        last_pair = closes.pop().or(last_pair);
+        if let Some(end) = last_pair {
+            pairs.push((tag.start(), end, attrs));
+        }
+    }
     let mut previous = 0;
     let mut scanned = 0;
     let mut result = String::new();
-    for tag in tags.find_iter(text) {
-        if tag.start() < scanned || tag.as_str().ends_with("/>") {
+    for (start, end, attrs) in pairs.into_iter().rev() {
+        if start < scanned {
             continue;
         }
-        let Some((_, end)) = turns::find_balanced_context_end(&text[tag.end()..]) else {
-            break;
-        };
-        scanned = tag.end() + end;
+        scanned = end;
         let mut kind = None;
         let mut title = None;
         let mut checkpoint = false;
         let mut url = false;
-        for m in pattern!(r#"(\w+)="([^"]*)""#).captures_iter(tag.as_str()) {
+        for m in pattern!(r#"(\w+)="([^"]*)""#).captures_iter(attrs) {
             match &m[1] {
                 "kind" => kind = Some(forward::decode(&m[2])),
                 "title" => title = Some(forward::decode(&m[2])),
@@ -198,7 +233,7 @@ fn without_recovery(text: &str) -> Cow<'_, str> {
                 None | Some("Compaction recovery" | "压缩恢复块" | "圧縮後の復元")
             );
         if kind.as_deref() == Some("compaction-recovery") || legacy {
-            result.push_str(&text[previous..tag.start()]);
+            result.push_str(&text[previous..start]);
             previous = scanned;
         }
     }
@@ -310,7 +345,7 @@ impl Input {
             if out.len() > MAX_BYTES {
                 return Err(INVALID);
             }
-            if item.withdrawn || matches!(item.kind, Kind::Fold | Kind::Recap) {
+            if matches!(item.kind, Kind::Fold | Kind::Recap) {
                 continue;
             }
             let (speaker, body) = if item.role == Role::User

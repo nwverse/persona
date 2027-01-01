@@ -145,7 +145,7 @@ impl<'a> Tools<'a> {
             if item.id.0.trim().is_empty() || !seen.insert(&item.id) {
                 return Err(INVALID);
             }
-            if !work || item.withdrawn {
+            if !work {
                 continue;
             }
             let Some(call) = item.call() else {
@@ -186,7 +186,9 @@ impl<'a> Tools<'a> {
                     if let Some(field) = field {
                         write!(out, ": {}", summary(&field, 80)).unwrap();
                     }
-                    if json.len() > 2 {
+                    // Empty containers and the empty JSON string have no indexed
+                    // keys; the SDK also supplies no input for numbers or booleans.
+                    if !matches!(json.as_str(), "" | "[]" | "{}" | "\"\"") {
                         args = Some(json);
                     }
                 }

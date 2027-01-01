@@ -124,6 +124,13 @@ function exportInputs() {
       item(3, 'image', { role: 'user', tool_use_id: 'call' })],
     [item(1, 'image', { role: 'user', tool_use_id: 'outside' }), item(2, 'image', { role: 'user', tool_use_id: 'outside' })],
     [user(1, '', { full_size: 100 }), item(2, 'thinking', { full_size: 20 })],
+    [user(1, 'withdrawn draft', { withdrawn: true }), reply(2, 'kept', { ts: '2026-11-11T09:00:00Z' })],
+    [user(1, 'withdrawn draft', { withdrawn: true })],
+    [item(1, 'tool_use', { tool_use_id: 't' }), item(2, 'tool_result', { role: 'user', tool_use_id: 't', withdrawn: true, text: 'withdrawn result' }),
+      item(3, 'image', { tool_use_id: 't', withdrawn: true })],
+    [user(1, '<persona-context kind="compaction-recovery">a<persona-context>nested</persona-context>\nKeep')],
+    [user(1, '<persona-context kind="compaction-recovery">omit</persona-context>\nKeep')],
+    ...[null, {}, [], ['a', 'b'], 'raw-input'].map(tool_input => [item(1, 'tool_use', { tool_input })]),
   ];
   for (const size of [1, 39, 40, 79, 80, 81, 3999, 4000, 4001, 4103]) {
     const text = '😀'.repeat(size);
@@ -158,7 +165,9 @@ test('live hub and Web readers vs the Rust host', async t => {
       unseen_result: !!row.unseen_result, asks: row.asks ?? '' };
     assert.deepEqual(actual, expected, `Go row ${i}: ${JSON.stringify(bots[i])}`);
     assert.equal(activityOf(row), actual.state);
-    if (i < 30) assert.equal(awaitsReply(row), actual.awaits_reply);
+    // The legacy Web view gives a refused start precedence over an inferred question.
+    // Compare the wire flag above for every row, and this distinct display rule separately.
+    assert.equal(awaitsReply(row), actual.awaits_reply && !row.start_error && !row.start_error_code, `Web reply ${i}`);
   }
   t.diagnostic(`${rows.length} Go session rows and Web activity projections`);
   const cards = cardInputs();
@@ -181,11 +190,45 @@ test('live hub and Web readers vs the Rust host', async t => {
     const words = { ...w, from: name => w.from.replace('{name}', name), cut: n => w.cut.replace('{n}', String(n)),
       partial: stamp => w.partial.replace('{from}', stamp) };
     const time = ts => Number.isNaN(Date.parse(ts)) ? '' : new Date(ts).toISOString().slice(0, 16).replace('T', ' ');
-    const expected = transcriptMarkdown(items, meta, { work, partial, words, time });
+    // Web exports history, including withdrawn drafts. Use only retained items for
+    // the common contract. Test Rust with the unfiltered rows as well, and pin the
+    // raw reader difference rather than assuming the Web exporter drops drafts.
+    const retained = items.filter(item => !item.withdrawn);
+    const expected = transcriptMarkdown(retained, meta, { work, partial, words, time });
     const actual = await core.projection('chat_export', input);
-    assert.equal(actual, expected, `Web Markdown ${i}`);
-    trace.push({ input, markdown: expected });
+    assert.equal(actual, expected, `retained Markdown ${i}`);
+    if (retained.length !== items.length) {
+      const history = transcriptMarkdown(items, meta, { work, partial, words, time });
+      if (items.some(item => item.withdrawn && item.kind === 'text')) assert.match(history, /withdrawn draft/);
+      assert.doesNotMatch(actual, /withdrawn draft|withdrawn result/);
+      assert.equal(await core.projection('chat_export', { ...input, items: retained }), expected);
+    }
+    trace.push({ input: { ...input, items: retained }, markdown: expected });
   }
+  assert.equal(trace.length, 133);
+  // Non-record scalar arguments and CRLF are outside the shared device format.
+  // Compare these raw inputs with the real Web reader, not with Kotlin's clipboard rules.
+  const boundary = [
+    ...[false, true, 0, 42, ''].map(tool_input => ({ kind: 'tool_use', tool_input })),
+    { kind: 'notice', text: 'one\r\ntwo' },
+    { kind: 'text', role: 'user', text: '<persona-context kind="compaction-recovery">omit</persona-context >Hi' },
+    { kind: 'text', role: 'user', text: '<persona-context>outer<persona-context kind="compaction-recovery">inner</persona-context>tail' },
+  ];
+  for (const patch of boundary) {
+    const input = { ...exports[1], items: [{ id: 'raw', seq: 1, role: 'assistant', ...patch }] };
+    const expected = transcriptMarkdown(input.items, input.meta, { work: true, words: input.words });
+    assert.equal(await core.projection('chat_export', input), expected, `Web boundary ${JSON.stringify(patch)}`);
+  }
+  // Enumerate unbalanced as well as balanced history, with quotes surrounding
+  // recovery spans and recovery spans surrounding quotes. Never hand the host an answer.
+  const tokens = ['<persona-context>', '<persona-context kind="compaction-recovery">', '</persona-context>'];
+  for (let i = 0; i < 3 ** 6; i++) {
+    const text = Array.from({ length: 6 }, (_, j) => tokens[Math.floor(i / 3 ** j) % 3] + j).join('');
+    const input = { ...exports[0], items: [{ id: 'context', seq: 1, role: 'user', kind: 'text', text }] };
+    const expected = transcriptMarkdown(input.items, input.meta, { work: false, words: input.words });
+    assert.equal(await core.projection('chat_export', input), expected, `Web recovery ${i}`);
+  }
+  t.diagnostic(`${boundary.length} raw Web export boundaries and ${3 ** 6} recovery layouts`);
   await core.end();
   if (process.env.PERSONA_CHAT_EXPORT_TRACE) {
     writeFileSync(process.env.PERSONA_CHAT_EXPORT_TRACE, JSON.stringify(trace), { flag: 'wx' });

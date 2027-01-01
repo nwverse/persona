@@ -104,8 +104,10 @@ pub(crate) fn sdk_arguments(raw: &RawValue, fields: &[&str]) -> Option<(String, 
                 _ => None,
             }
         }),
-        Part::Array(_) => None,
-        _ => return None,
+        Part::Array(_) | Part::Text(_) => None,
+        // Object.keys on a number or boolean has no enumerable properties.
+        Part::Atom(_) => return Some((String::new(), None)),
+        Part::Detached => return None,
     };
     let size = doc.encoded_size();
     Some((doc.render(size), subject))

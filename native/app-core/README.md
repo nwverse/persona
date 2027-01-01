@@ -1134,11 +1134,19 @@ contains names, not answers. Run these synchronous replays off the UI thread. No
 - `chat_export` takes `{meta, words, work, partial, items, time}` and returns one JSON string including its final
   newline. Supply `time: "utc"` to display RFC 3339 instants at UTC minute precision, or `"formatted"` for already
   formatted `ts` values. Provide the fixture's word templates and `partialUnknown` for partial history with no
-  usable time. The first usable time in retained order counts even when that item is not displayed. Pass unique item
+  usable time. Withdrawn items are not retained: exclude them before choosing the first timestamp, grouping messages
+  or pairing tool outputs. The first readable time on other items counts even for hidden work. Pass unique retained
   IDs and the original JSON field order for tool input. The SDK encoder preserves property order and number spelling;
   clip the pretty input and the result separately at 4,000 code points. A server cut takes the unnumbered warning.
   The host frame budget is 16 MiB; refuse oversize exports instead of claiming a complete file. Reading pages, device
   redaction, clipboard size limits and file writes stay with the caller.
+
+Outside the fixtures, the reference readers differ. Web exports the raw history, including withdrawn drafts. Space
+Pro skips their bodies but can still use their timestamps and tool attachments. The differential sends **retained**
+items to both readers and also feeds Rust the unfiltered input to check that the result is the same. For malformed
+scalar tool inputs the projection follows Web's `Object.keys`: a nonempty string has indexed characters, a boolean,
+number or empty string has no keys. Space Pro instead serializes every non-null scalar. The raw Web checks also cover
+CRLF notices and historical recovery tags; these are not claims of identical device clipboard behavior.
 
 The `chat-replay` feature reuses the existing regex dependency and stays out of Android Release. An invalid request
 returns an empty C buffer, a non-null empty JNI string or a NAPI error. Each optional ArkTS hook calls the supplied

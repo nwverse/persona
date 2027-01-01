@@ -809,7 +809,7 @@ class SpaceProWave39TranscriptMutationsTest {
         // Optional live differential. The trace carries the Web reader's Markdown, never Rust answers.
         System.getProperty("persona.chat.export.trace")?.let { path ->
             val trace = lenientJson.parseToJsonElement(File(path).readText()).jsonArray
-            assertEquals(93, trace.size)
+            assertEquals(5 + (12 + 10 + 10) * 4, trace.size)
             for ((i, entry) in trace.withIndex()) {
                 val input = entry.jsonObject.getValue("input").jsonObject
                 val header = input.getValue("meta").jsonObject

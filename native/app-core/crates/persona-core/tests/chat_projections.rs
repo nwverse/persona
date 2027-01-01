@@ -215,6 +215,93 @@ fn grouping_partial_history_and_localized_words_are_caller_controlled() {
 }
 
 #[test]
+fn no_withdrawn_timestamp_text_or_tool_output_survives_a_retained_export() {
+    let doc: Value = serde_json::from_str(EXPORT).unwrap();
+    let mut input = export_input(&doc, &doc["cases"][1]);
+    input["partial"] = json!(true);
+    input["words"]["partialUnknown"] = json!("No time");
+    input["items"] = json!([
+        {"id":"x", "role":"user", "kind":"text", "text":"draft", "withdrawn":true, "ts":"2026-01-01T00:00:00Z"},
+        {"id":"x", "role":"user", "kind":"image", "tool_use_id":"t", "withdrawn":true},
+        {"id":"r", "role":"user", "kind":"tool_result", "tool_use_id":"t", "text":"removed result", "withdrawn":true},
+        {"id":"x", "role":"assistant", "kind":"tool_use", "tool_use_id":"t", "ts":"2026-11-14T11:12:00Z"}]);
+    let kept = input["items"][3].clone();
+    let doc_with_tombstones = project(chat_export::project_json, &input);
+    input["items"] = json!([kept]);
+    assert_eq!(doc_with_tombstones, project(chat_export::project_json, &input));
+    assert!(
+        doc_with_tombstones
+            .as_str()
+            .unwrap()
+            .contains("Earliest retained message: 2026-11-14 11:12.")
+    );
+    input["items"][0]["withdrawn"] = json!(true);
+    assert!(
+        project(chat_export::project_json, &input)
+            .as_str()
+            .unwrap()
+            .ends_with("> No time\n")
+    );
+}
+
+#[test]
+fn malformed_and_empty_tool_arguments_do_not_drop_the_document() {
+    let doc: Value = serde_json::from_str(EXPORT).unwrap();
+    let mut input = export_input(&doc, &doc["cases"][1]);
+    input["items"] = json!([{"id":"call", "role":"assistant", "kind":"tool_use"}]);
+    for value in [
+        json!(null),
+        json!({}),
+        json!([]),
+        json!(""),
+        json!(12345),
+        json!(false),
+        json!(true),
+        json!("raw"),
+        json!(["a", "b"]),
+        json!({"command":"run"}),
+    ] {
+        input["items"][0]["tool_input"] = value.clone();
+        let got = project(chat_export::project_json, &input);
+        let text = got.as_str().unwrap();
+        let has_keys = value.as_object().is_some_and(|v| !v.is_empty())
+            || value.as_array().is_some_and(|v| !v.is_empty())
+            || value.as_str().is_some_and(|v| !v.is_empty());
+        assert_eq!(text.contains("**Input**"), has_keys, "{value}");
+        assert!(text.ends_with("</details>\n"));
+        if has_keys {
+            assert!(text.contains(&serde_json::to_string_pretty(&value).unwrap()));
+        }
+    }
+}
+
+#[test]
+fn recovery_spans_preserve_outer_quotes_and_skip_only_complete_frames() {
+    let doc: Value = serde_json::from_str(EXPORT).unwrap();
+    let mut input = export_input(&doc, &doc["cases"][0]);
+    let recovery = "<persona-context\u{a0}kind=\"compaction-recovery\">";
+    let close = "</persona-context\u{a0}>";
+    let quote = "<persona-context checkpoint=\"p\" url=\"\">";
+    for (source, kept) in [
+        (format!("{recovery}state{close}keep"), "keep".to_owned()),
+        (format!("{recovery}old{quote}nested{close}keep"), "keep".to_owned()),
+        (
+            format!("{recovery}old{quote}nested{close}keep{recovery}second{close}"),
+            "keep".to_owned(),
+        ),
+        (
+            format!("{quote}one{recovery}two{close}{close}"),
+            format!("{quote}one{recovery}two{close}{close}"),
+        ),
+        (format!("{recovery}unclosed"), format!("{recovery}unclosed")),
+    ] {
+        input["items"] = json!([{"id":"x", "role":"user", "kind":"text", "text":source}]);
+        let doc = project(chat_export::project_json, &input);
+        assert!(doc.as_str().unwrap().ends_with(&format!("## You\n\n{kept}\n")), "{doc}");
+    }
+}
+
+#[test]
 fn work_pairs_images_and_results_clips_code_points_and_never_guesses_missing_bytes() {
     let doc: Value = serde_json::from_str(EXPORT).unwrap();
     let mut input = export_input(&doc, &doc["cases"][1]);
