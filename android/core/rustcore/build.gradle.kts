@@ -123,6 +123,8 @@ tasks.withType<Test>().configureEach {
             .withPropertyName("backgroundFoldManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/session_search_manifest.json"))
             .withPropertyName("sessionSearchManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/chat_search_manifest.json"))
+            .withPropertyName("chatSearchManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/inbox_manifest.json"))
             .withPropertyName("inboxManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         filter {

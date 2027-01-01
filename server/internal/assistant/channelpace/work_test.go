@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
-	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -36,7 +35,7 @@ func (b *receiptBook) WorkPending(_ context.Context, session string) bool {
 func TestSupervisedChannelReceipts(t *testing.T) {
 	ctx := t.Context()
 	book := &receiptBook{open: true}
-	anchors := channelroute.Anchors{}.With("host", "parent", assistantwire.ChannelAnchor{Contribution: "example", ReplyTo: "request", Sequence: 1})
+	anchors := channel.Anchors{}.With("host", "parent", assistantwire.ChannelAnchor{Contribution: "example", ReplyTo: "request", Sequence: 1})
 	sends, settles := 0, 0
 	call := func(_ context.Context, method string, params, out any) error {
 		switch method {

@@ -5,7 +5,10 @@
 
 mod apple_text;
 mod compat;
+mod markdown_syntax;
 mod projection_input;
+#[cfg(any(feature = "chat-search", feature = "session-search"))]
+mod search_card;
 mod todo;
 
 // Generated from schema/wire/agent-view.schema.json by scripts/gen/extension_schema.py; kept byte for byte.
@@ -15,6 +18,8 @@ pub mod answer;
 pub mod background_fold;
 pub mod cache_format;
 pub mod cache_window;
+#[cfg(feature = "chat-search")]
+pub mod chat_search;
 pub mod continuity;
 pub mod entries;
 #[rustfmt::skip]

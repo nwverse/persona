@@ -137,6 +137,14 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_chat_search(input: String) -> Result<String> {
+        let item =
+            serde_json::from_str(&input).map_err(|_| napi_ohos::Error::from_reason("chat_search: invalid item"))?;
+        let projection = persona_core::chat_search::project(&item).map_err(napi_ohos::Error::from_reason)?;
+        to_json(&projection)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_inbox(input: String) -> Result<String> {
         persona_core::inbox::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }

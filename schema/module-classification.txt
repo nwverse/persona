@@ -1197,6 +1197,7 @@ go server/internal/node/steerrest core
 go server/internal/node/subagentlife core
 go server/internal/node/subagentlife/agentusage core
 go server/internal/node/subagentlife/integration core
+go server/internal/node/taskworkspace/desktop core
 go server/internal/node/taskworkspace/local core
 go server/internal/node/taskworkspace/local/managedworkspace core
 go server/internal/node/transcriptindex core

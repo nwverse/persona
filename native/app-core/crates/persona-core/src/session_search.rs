@@ -207,15 +207,7 @@ impl<'a> Query<'a> {
 // concatenated path keys, local collation, or the order the machines happened to report their rows.
 fn list_id(row: &Session) -> Result<String, &'static str> {
     let id = serde_json::to_string(&(&row.machine_id, &row.session_id)).map_err(|_| "invalid session key")?;
-    if !id.contains(['<', '>', '&', '\u{2028}', '\u{2029}']) {
-        return Ok(id);
-    }
-    Ok(id
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029"))
+    Ok(crate::projection_input::escape_json(id))
 }
 
 /// A rejected snapshot is distinct from a successful search with no hits (`[]`).

@@ -63,7 +63,7 @@ func init() {
 		return n.localWorkspace().PrepareScratchRPC(ctx, n.workspaceHost(), raw)
 	})
 	nodeRequest("workspace.resolve", func(n *Node, _ context.Context, raw json.RawMessage) (any, error) {
-		return n.localWorkspace().ResolveWorkspaceRPC(n.workspaceHost(), raw)
+		return n.localWorkspace().ResolveWorkspaceRPC(raw)
 	})
 	nodeRequest("workspace.create", func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
 		return n.localWorkspace().CreateWorkspaceProjectRPC(ctx, n.workspaceHost(), raw)

@@ -476,6 +476,21 @@ pub unsafe extern "C" fn persona_core_project_session_search(input: *const u8, l
     .unwrap_or_else(|_| PersonaCoreBytes::empty())
 }
 
+/// Ordered searchable fields and the nullable assistant index for one hub item. Host/debug only.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(all(feature = "chat-search", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_chat_search(input: *const u8, length: usize) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        let projection =
+            json_input(input, length).and_then(|input| persona_core_domain::chat_search::project(&input).ok());
+        projection.as_ref().map_or_else(PersonaCoreBytes::empty, json_output)
+    }))
+    .unwrap_or_else(|_| PersonaCoreBytes::empty())
+}
+
 /// Projects one Inbox operation. The caller frees the owned result, including an empty result on failure.
 ///
 /// # Safety

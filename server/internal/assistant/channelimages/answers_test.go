@@ -186,29 +186,34 @@ func TestAnswerImagePortPermissionsAndSSRFDefense(t *testing.T) {
 		nil,
 	)
 
-	if !port.CanSendLocalImage(t.Context(), "local-mac", dir, false) {
+	for _, r := range []*channel.Run{{MachineID: "local-mac", Ext: map[string]string{"chat_kind": "group"}}, {MachineID: "local-mac", Ext: map[string]string{"thread": "hidden"}}, {MachineID: "local-mac", TargetKind: channel.TargetAgent}} {
+		if _, ok := port.ResolveAnswerImage(t.Context(), "demo", r, shot); ok {
+			t.Fatal("non-private file read")
+		}
+	}
+	if !port.CanSendLocalImage(t.Context(), &channel.Run{MachineID: "local-mac"}, dir, false) {
 		t.Fatal("CanSendLocalImage(local assistant dir) = false, want true")
 	}
-	if !port.CanSendLocalImage(t.Context(), "local-mac", "", true) {
+	if !port.CanSendLocalImage(t.Context(), &channel.Run{MachineID: "local-mac"}, "", true) {
 		t.Fatal("CanSendLocalImage(local new conversation) = false, want true")
 	}
-	if port.CanSendLocalImage(t.Context(), "local-mac", filepath.Join(home, ".persona", "health"), false) {
+	if port.CanSendLocalImage(t.Context(), &channel.Run{MachineID: "local-mac"}, filepath.Join(home, ".persona", "health"), false) {
 		t.Fatal("CanSendLocalImage(non-assistant dir) = true, want false")
 	}
-	if port.CanSendLocalImage(t.Context(), "remote-link", dir, true) {
+	if port.CanSendLocalImage(t.Context(), &channel.Run{MachineID: "remote-link"}, dir, true) {
 		t.Fatal("CanSendLocalImage(remote machine) = true, want false")
 	}
 
 	// Owner DM on local machine reads valid local image.
-	if blob, ok := port.ResolveAnswerImage(t.Context(), "local-mac", true, shot); !ok || blob.MIME != "image/png" {
+	if blob, ok := port.ResolveAnswerImage(t.Context(), "demo", &channel.Run{MachineID: "local-mac"}, shot); !ok || blob.MIME != "image/png" {
 		t.Fatalf("ResolveAnswerImage(local, allowLocal=true) = (%s, %v), want image/png", blob.MIME, ok)
 	}
 	// Group/push/mirror (allowLocal=false) never reads local files.
-	if _, ok := port.ResolveAnswerImage(t.Context(), "local-mac", false, shot); ok {
+	if _, ok := port.ResolveAnswerImage(t.Context(), "demo", nil, shot); ok {
 		t.Fatal("ResolveAnswerImage(local, allowLocal=false) = true, want false")
 	}
 	// Remote machine never reads local files even when allowLocal=true.
-	if _, ok := port.ResolveAnswerImage(t.Context(), "remote-link", true, shot); ok {
+	if _, ok := port.ResolveAnswerImage(t.Context(), "demo", &channel.Run{MachineID: "remote-link"}, shot); ok {
 		t.Fatal("ResolveAnswerImage(remote-link, allowLocal=true) = true, want false")
 	}
 	// Non-http(s) schemes and private/loopback URLs (SSRF) are refused.
@@ -221,7 +226,7 @@ func TestAnswerImagePortPermissionsAndSSRFDefense(t *testing.T) {
 		"http://10.0.0.1/internal.png",
 		"relative/shot.png",
 	} {
-		if _, ok := port.ResolveAnswerImage(t.Context(), "local-mac", true, bad); ok {
+		if _, ok := port.ResolveAnswerImage(t.Context(), "demo", &channel.Run{MachineID: "local-mac"}, bad); ok {
 			t.Errorf("ResolveAnswerImage(%q) = true, want false", bad)
 		}
 	}
@@ -237,8 +242,8 @@ func TestAnswerImagePortPermissionsAndSSRFDefense(t *testing.T) {
 		},
 		nil,
 	)
-	blob, ok := webPort.ResolveAnswerImage(t.Context(), "remote-link", false, "https://pics.example/demo.png")
-	if !ok || blob.MIME != "image/png" || gotCaller != "channel:feishu" || gotURL != "https://pics.example/demo.png" {
+	blob, ok := webPort.ResolveAnswerImage(t.Context(), "demo", nil, "https://pics.example/demo.png")
+	if !ok || blob.MIME != "image/png" || gotCaller != "channel:demo" || gotURL != "https://pics.example/demo.png" {
 		t.Fatalf("web resolve = (%s, %v, caller=%q, url=%q)", blob.MIME, ok, gotCaller, gotURL)
 	}
 }

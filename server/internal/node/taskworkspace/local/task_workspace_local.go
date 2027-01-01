@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/taskworkspace/local/managedworkspace"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -77,7 +78,7 @@ func (n *Service) WorkspaceLocalSource(ctx context.Context, raw json.RawMessage)
 				return fail(repository.LocalSourceUnavailable)
 			}
 			if at != "" {
-				return taskworkspace.LocalSource{ExistingPath: n.host.VisiblePath(at)}, nil
+				return taskworkspace.LocalSource{ExistingPath: localpath.VisiblePath(at, n.home)}, nil
 			}
 			branch, local.ExistingBranch = ref, true
 		}

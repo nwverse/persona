@@ -55,6 +55,7 @@ SIGNATURES = {
     "coreProjectSidebarChats": [("input", "string")],
     "coreProjectBackgroundFold": [("input", "string")],
     "coreProjectSessionSearch": [("input", "string")],
+    "coreProjectChatSearch": [("input", "string")],
     "coreProjectInbox": [("input", "string")],
     "coreProjectAnswer": [("input", "string")],
     "coreDisplayAnswer": [("label", "string")],

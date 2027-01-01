@@ -6,6 +6,19 @@ use std::{fmt, marker::PhantomData, ops::Deref};
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer};
 
+/// Match Go's encoding/json escaping for exact wire metadata and session identity comparisons.
+#[cfg(any(feature = "chat-search", feature = "session-search"))]
+pub(crate) fn escape_json(json: String) -> String {
+    if !json.contains(['<', '>', '&', '\u{2028}', '\u{2029}']) {
+        return json;
+    }
+    json.replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 /// Parse the wire instant once, before either filtering or sorting a snapshot.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(try_from = "String")]
