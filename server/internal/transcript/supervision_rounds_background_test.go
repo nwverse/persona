@@ -311,6 +311,33 @@ func TestSupervisionRoundVisibilitiesFoldedBackgroundRounds(t *testing.T) {
 					closeItem(4),
 				},
 			},
+			{
+				name: "phone_notify with clipped input",
+				items: []proto.Item{
+					{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "Patrol", Source: &proto.MessageSource{Kind: proto.SourcePatrol, Title: "patrol"}},
+					{Seq: 2, TS: t0.Add(2 * time.Second), Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "pn", ToolName: "mcp__persona__phone_notify", ToolInput: json.RawMessage(`{"title":"Alert","zz_persona_clipped":true}`)},
+					toolRes(3, "pn", `{"sent":true}`, false),
+					closeItem(4),
+				},
+			},
+			{
+				name: "phone_notify with incomplete stored input",
+				items: []proto.Item{
+					{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "Patrol", Source: &proto.MessageSource{Kind: proto.SourcePatrol, Title: "patrol"}},
+					{Seq: 2, TS: t0.Add(2 * time.Second), Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "pn", ToolName: "mcp__persona__phone_notify", ToolInput: json.RawMessage(`{"title":"Alert"}`), FullSize: 4096},
+					toolRes(3, "pn", `{"sent":true}`, false),
+					closeItem(4),
+				},
+			},
+			{
+				name: "phone_notify with malformed input",
+				items: []proto.Item{
+					{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "Patrol", Source: &proto.MessageSource{Kind: proto.SourcePatrol, Title: "patrol"}},
+					{Seq: 2, TS: t0.Add(2 * time.Second), Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "pn", ToolName: "mcp__persona__phone_notify", ToolInput: json.RawMessage(`{invalid`)},
+					toolRes(3, "pn", `{"sent":true}`, false),
+					closeItem(4),
+				},
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -383,6 +410,7 @@ func TestSupervisionRoundVisibilitiesBackgroundGateRapid(t *testing.T) {
 			"visibility_user",
 			"notify_user_p0",
 			"phone_notify_owner_quote",
+			"phone_notify_unverifiable",
 			"ask_user",
 			"ask_escalate_owner",
 			"review_non_background",
@@ -411,6 +439,20 @@ func TestSupervisionRoundVisibilitiesBackgroundGateRapid(t *testing.T) {
 			mustFailOpen = true
 		case "phone_notify_owner_quote":
 			add(proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "h1", ToolName: "mcp__persona__phone_notify", ToolInput: json.RawMessage(`{"title":"Alert","body":"Ready","owner_quote":"Tell me when ready"}`)})
+			add(proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "h1", Text: `{"sent":true}`})
+			mustFailOpen = true
+		case "phone_notify_unverifiable":
+			badKind := rapid.SampledFrom([]string{"clipped", "incomplete", "malformed"}).Draw(rt, "phoneNotifyBadKind")
+			use := proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "h1", ToolName: "mcp__persona__phone_notify", ToolInput: json.RawMessage(`{"title":"Alert"}`)}
+			switch badKind {
+			case "clipped":
+				use.ToolInput = json.RawMessage(`{"title":"Alert","zz_persona_clipped":true}`)
+			case "incomplete":
+				use.FullSize = 4096
+			case "malformed":
+				use.ToolInput = json.RawMessage(`{invalid`)
+			}
+			add(use)
 			add(proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "h1", Text: `{"sent":true}`})
 			mustFailOpen = true
 		case "ask_user":

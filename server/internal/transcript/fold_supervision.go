@@ -237,7 +237,7 @@ func parseInternalReviewJSON(body string) bool {
 
 func isPotentialOwnerToolName(name string) bool {
 	switch name {
-	case "notify_user", "ask_user", "urgent_call", "ask_escalate", "task_review", "supervision_finish", "task_plan", "persona_call", "persona_tool_call":
+	case "notify_user", "phone_notify", "ask_user", "urgent_call", "ask_escalate", "task_review", "supervision_finish", "interaction_answer", "task_plan", "persona_call", "persona_tool_call":
 		return true
 	}
 	return false
@@ -331,6 +331,15 @@ func hasOwnerAlertAttemptInRange(items []proto.Item, start, end int, paired map[
 		switch name {
 		case "notify_user", "ask_user", "urgent_call":
 			return true
+		case "phone_notify":
+			trimmed := bytes.TrimSpace(input)
+			if len(trimmed) == 0 || trimmed[0] != '{' || bytes.Contains(trimmed, []byte(`"zz_persona_clipped"`)) {
+				return true
+			}
+			var args map[string]json.RawMessage
+			if json.Unmarshal(trimmed, &args) != nil {
+				return true
+			}
 		case "task_plan":
 			if res == nil || (!res.IsError && taskPlanNeedsStart(*res)) {
 				return true
