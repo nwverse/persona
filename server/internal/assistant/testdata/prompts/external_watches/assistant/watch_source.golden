@@ -1,6 +1,6 @@
 {
   "name": "watch_source",
-  "description": "Create, list, pause, resume, or delete deterministic watch rules over mail, Lark, GitHub, and subscriptions so incoming events match without model polling. Prefer this over `schedule_followup` (`every`) for watching external messages. On create, choose `on_match` explicitly (no default): `notify` pushes source, sender, title, and link directly with zero model calls when the owner only needs to know it arrived; `wake` wakes this or a new conversation to read, summarize, or follow up. Rules stay active until paused or deleted (`one_shot: false` default); set `one_shot: true` only when the owner asked for just the next match. Set `user_requested: true` only when explicitly requested by the owner in this turn (verified on the server; inferred or unattended creates/resumes show a phone confirmation card, or run cardless with an audit entry under `autonomous`; pause and delete stay cardless). Optional `run_if` runs an owner-approved local shell command on the node before notifying or waking (exit 0 proceeds; non-zero skips silently with zero model tokens; create or resume carrying `run_if` always requires an owner confirmation card). Optional `exclude_bots`, `match_body_only`, `delay_seconds`, and `cooldown_seconds` narrow matching, defer evaluation, or rate-limit consecutive triggers without waking a model (events arriving during cooldown are suppressed silently). For `on_match: \"wake\"`, optional `target_session_id` (and optional `target_machine_id`, defaulting to this computer) routes matches to an existing assistant conversation or coding Agent session instead of this conversation, mutually exclusive with `new_conversation: true`; creating or resuming a rule with an explicit target session always requires an owner confirmation card (`user_requested` cannot skip it) and is restricted to owner conversations. On a Lark source, optional `ack_text` is one fixed sentence the hub sends unchanged, as the owner, into the Lark chat or topic of each match with no model call; a create or resume that carries it always shows the owner a confirmation card (`user_requested` cannot skip it), and it replies at most once per chat or topic per hour and at most 10 times per hour per rule.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+  "description": "Create, list, pause, resume, or delete deterministic watch rules over mail, Lark, GitHub, and subscriptions so incoming events match without model polling. Prefer this over `schedule_followup` (`every`) for watching external messages. On create, choose `on_match` explicitly (no default): `notify` pushes source, sender, title, and link directly with zero model calls when the owner only needs to know it arrived; `wake` wakes this or a new conversation to read, summarize, or follow up. Rules stay active until paused or deleted (`one_shot: false` default); set `one_shot: true` only when the owner asked for just the next match. Set `user_requested: true` only when explicitly requested by the owner in this turn (verified on the server; inferred or unattended creates/resumes show a phone confirmation card, or run cardless with an audit entry under `autonomous`; pause and delete stay cardless). Optional `run_if` runs an owner-approved local shell command on the node before notifying or waking (exit 0 proceeds; non-zero skips silently with zero model tokens; create or resume carrying `run_if` always requires an owner confirmation card). Optional `tags` matches exact trusted structured event metadata (OR within a key, AND across keys, never inferred from body text; for example `{\"feed_group\": [\"listen\"]}`). Optional `exclude_bots`, `match_body_only`, `delay_seconds`, `debounce_seconds`, and `cooldown_seconds` narrow matching, defer evaluation, coalesce per-chat bursts after quiet trailing time (isolated by watch and source/account/chat; mutually exclusive with `delay_seconds`; direct messages and @mentions never wait), or rate-limit consecutive triggers without waking a model (events arriving during cooldown are suppressed silently). For `on_match: \"wake\"`, optional `target_session_id` (and optional `target_machine_id`, defaulting to this computer) routes matches to an existing assistant conversation or coding Agent session instead of this conversation, mutually exclusive with `new_conversation: true`; creating or resuming a rule with an explicit target session always requires an owner confirmation card (`user_requested` cannot skip it) and is restricted to owner conversations. On a Lark source, optional `ack_text` is one fixed sentence the hub sends unchanged, as the owner, into the Lark chat or topic of each match with no model call; a create or resume that carries it always shows the owner a confirmation card (`user_requested` cannot skip it), and it replies at most once per chat or topic per hour and at most 10 times per hour per rule.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
   "input_schema": {
     "type": "object",
     "properties": {
@@ -100,6 +100,18 @@
         },
         "description": "Match events whose structured source kind equals any of these exactly, case-insensitively (for example review_requested, comment, mention). Empty or omitted matches every kind."
       },
+      "tags": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
+        "minProperties": 1,
+        "description": "Optional exact structured event metadata tag filter (OR across values of the same key, AND across distinct keys; trusted connector metadata only, never inferred from message text; for example {\"feed_group\": [\"listen\"]}). Omit when not filtering by tags."
+      },
       "exclude_bots": {
         "type": "boolean",
         "description": "Default false. When true, skip events authored by bot or app senders before checking run_if or firing."
@@ -113,6 +125,12 @@
         "minimum": 0,
         "maximum": 3600,
         "description": "Optional delay in seconds (0-3600, default 0) to wait after event arrival before running run_if and firing on_match."
+      },
+      "debounce_seconds": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 3600,
+        "description": "Optional trailing debounce window in seconds (0-3600, default 0) per (watch, source/account/chat) that coalesces consecutive matching events until quiet for this many seconds. Mutually exclusive with delay_seconds; direct messages and @mentions bypass debounce and fire immediately."
       },
       "cooldown_seconds": {
         "type": "integer",

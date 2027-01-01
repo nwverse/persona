@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/bgjob/jobstore"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/settings/dispatchcatalog"
 	"github.com/nwverse/persona/server/internal/bgjobwire"
@@ -176,7 +177,7 @@ FROM supervised_jobs WHERE id=$1`, jobID, waitKey).Scan(&notified, &pending, &de
 		return notified && pending == 0 && delivered == 1
 	})
 
-	due, err := database.DueSupervisedJobs(ctx, time.Now().Add(time.Hour), "", "", "")
+	due, err := jobstore.New(database).DueSupervisedJobs(ctx, time.Now().Add(time.Hour), "", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}

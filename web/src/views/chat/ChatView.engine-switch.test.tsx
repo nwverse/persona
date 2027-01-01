@@ -114,6 +114,7 @@ describe("a conversation across engines", () => {
     transcript.hasMore = true;
     transcript.loadEarlier = async () => { older++; return undefined; };
     await open("b", [user("b", 1, 11, `${block("claude", "codex")}Now add the tests.`), said("b", 2, 12, "Tests added.")]);
+    await until(() => host.querySelector("[data-engine-switch]") !== null);
     // B still has older pages: they come first, and nothing of A is asked for
     expect(older).toBeGreaterThan(0);
     expect(asked).toEqual([]);
@@ -137,7 +138,7 @@ describe("a conversation across engines", () => {
       user("a", 1, 1, "Build a login page."), said("a", 2, 2, "The login page is in."),
       user("a", 3, 21, `${block("codex", "claude", true)}Review the tests.`), said("a", 4, 22, "They look right."),
     ]);
-    await until(() => host.querySelector("[data-engine-stretch='a']") !== null);
+    await until(() => host.querySelector("[data-engine-stretch='a']") !== null && host.querySelector("[data-engine-switch]") !== null);
     expect(asked).toEqual(["b"]);
     expect(reading()).toEqual(["Build a login page.", "The login page is in.", "⇄ summary", "Now add the tests.", "Tests added.", "⇄ resumed", "Review the tests.", "They look right."]);
     expect([...host.querySelectorAll("[data-engine-stretch]")].map((el) => el.getAttribute("data-engine-stretch"))).toEqual(["a", "b"]);
@@ -190,6 +191,7 @@ describe("a conversation across engines", () => {
     pages.b = [];
     vi.mocked(fetch).mockImplementation(() => new Promise((resolve) => { hold = () => resolve(new Response(JSON.stringify({ items: [] }), { status: 200 })); }));
     await open("a", [user("a", 1, 1, "Build a login page."), user("a", 3, 21, `${block("codex", "claude", true)}Review the tests.`)]);
+    await until(() => host.querySelector("[data-engine-switch]") !== null);
     expect(reading()).toEqual(["⇄ resumed", "Review the tests."]);
     hold();
   });

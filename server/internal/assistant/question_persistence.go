@@ -11,10 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func durableQuestion(ix proto.Interaction) bool {
-	return ix.Kind == proto.IxQuestion && (ix.ToolName == workCardTool || ix.ToolName == toolLoopCardTool || ix.ToolName == sessionReviewTool)
-}
-
 // These owner cards are reconstructed from snapshots. A successful response must
 // survive that reconstruction before the owner is allowed to act on it.
 func (s *Service) persistQuestion(card *cardbook.Card, ix proto.Interaction, status string, resolution proto.Resolution) error {

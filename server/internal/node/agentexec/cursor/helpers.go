@@ -55,24 +55,24 @@ func unwrapShell(cmd string) string {
 	return cmd
 }
 
-// Read-only proof lives with the node inbox policy; the node composition root wires these
-// narrow callbacks so the cursor adapter never imports node or constructs a Node stub.
-var (
-	PathAllowedProbe  func(home, arg, baseCwd string, recursive bool) bool
-	LocalBashProbe    func(home, command, cwd, launchCwd string) bool
-	LocalCommandProbe func(home, name string, args []string, cwd string, piped bool) bool
-)
-
-func pathAllowed(home, arg, baseCwd string, recursive bool) bool {
-	return PathAllowedProbe != nil && PathAllowedProbe(home, arg, baseCwd, recursive)
+// ReadonlyPolicy is the node's Inbox read-only proof: paths, whole Bash commands and individual local commands.
+// Cursor receives it from the active bridge host; the zero policy denies every probe.
+type ReadonlyPolicy interface {
+	PathAllowed(home, arg, baseCwd string, recursive bool) bool
+	LocalBashAllowed(home, command, cwd, launchCwd string) bool
+	LocalCommandAllowed(home, name string, args []string, cwd string, piped bool) bool
 }
 
-func localBashReadOnly(home, command, cwd, launchCwd string) bool {
-	return LocalBashProbe != nil && LocalBashProbe(home, command, cwd, launchCwd)
+func pathAllowed(p ReadonlyPolicy, home, arg, baseCwd string, recursive bool) bool {
+	return p != nil && p.PathAllowed(home, arg, baseCwd, recursive)
 }
 
-func localCommandAllowed(home, name string, args []string, cwd string, piped bool) bool {
-	return LocalCommandProbe != nil && LocalCommandProbe(home, name, args, cwd, piped)
+func localBashReadOnly(p ReadonlyPolicy, home, command, cwd, launchCwd string) bool {
+	return p != nil && p.LocalBashAllowed(home, command, cwd, launchCwd)
+}
+
+func localCommandAllowed(p ReadonlyPolicy, home, name string, args []string, cwd string, piped bool) bool {
+	return p != nil && p.LocalCommandAllowed(home, name, args, cwd, piped)
 }
 
 type ompItemsParams struct {

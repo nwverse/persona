@@ -44,6 +44,7 @@ import (
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
@@ -316,7 +317,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 	if s.ext != nil {
 		tools = slices.DeleteFunc(tools, func(t proto.Tool) bool { return !s.ext.ConnectorTool(t.Name) })
 	}
-	return slices.DeleteFunc(tools, func(t proto.Tool) bool { return isPrivateKnowledgeTool(t.Name) }), nil
+	return slices.DeleteFunc(tools, func(t proto.Tool) bool { return toolcaps.PrivateKnowledge(t.Name) }), nil
 }
 
 // guestRefuses refuses a guest conversation's call of a tool it was not given (and any call of one the hub cannot
@@ -332,7 +333,7 @@ func (s *Service) guestRefuses(ctx context.Context, machine, session, name strin
 		return proto.TextResult("tool unavailable for the moment: "+name, true), true
 	case !guest && guestHint:
 		return proto.TextResult("unknown tool "+name, true), true
-	case guest && (isPrivateKnowledgeTool(name) || !slices.Contains(allowed, name)):
+	case guest && (toolcaps.PrivateKnowledge(name) || !slices.Contains(allowed, name)):
 		return proto.TextResult("unknown tool "+name, true), true
 	}
 	if guest {
@@ -447,10 +448,10 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		tooltelemetry.RecognizeTool(ctx, name)
 		return s.outboundComposers().CallDocPrepareTool(ctx, machine, session, args)
 	}
-	if name == expandEventTool || knowledge.IsFolderTool(name) && !assistant {
+	if name == expandEventTool || toolcaps.ForTool(name).Folder() && !assistant {
 		return s.logicalHistory().Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
 	}
-	if slices.Contains(agentKnowledgeToolNames, name) {
+	if knowledgeRole := toolcaps.ForTool(name).Knowledge(); knowledgeRole.Private() && !toolcaps.ForTool(name).Folder() {
 		if assistant || !s.agentKnowledgeAllowed(ctx, machine, session) {
 			return proto.TextResult("unknown tool "+name, true)
 		}

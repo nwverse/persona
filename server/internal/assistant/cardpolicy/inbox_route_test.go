@@ -3,6 +3,8 @@ package cardpolicy
 import (
 	"errors"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 func TestOffloadInboxToBackgroundMatrix(t *testing.T) {
@@ -144,16 +146,16 @@ func TestOwnershipFromStateMatrix(t *testing.T) {
 
 func TestManagerOwnedQuestionMatrix(t *testing.T) {
 	for _, tool := range []string{"persona_triage", "persona_session_review", "persona_tool_loop"} {
-		if !ManagerOwnedQuestion("question", tool) {
+		if !ManagerOwnedQuestion("question", toolcaps.ForQuestion(tool)) {
 			t.Errorf("tool %q must be manager-owned", tool)
 		}
 	}
 	for _, kind := range []string{"permission", "plan", "screen", ""} {
-		if ManagerOwnedQuestion(kind, "persona_triage") {
+		if ManagerOwnedQuestion(kind, toolcaps.ForQuestion("persona_triage")) {
 			t.Errorf("kind %q must not be a manager question", kind)
 		}
 	}
-	if ManagerOwnedQuestion("question", "ask_user") {
+	if ManagerOwnedQuestion("question", toolcaps.ForQuestion("ask_user")) {
 		t.Fatal("a plain ask_user question is not manager-owned")
 	}
 }

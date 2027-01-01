@@ -102,7 +102,7 @@ fn settings(parts: &[&str], raw: &str, query: &Query) -> Option<Page> {
         .0
         .iter()
         .filter(|(k, v)| k == "manager" && !v.is_empty())
-        .map(|(_, v)| v.as_str())
+        .map(|(_, v)| v.as_ref())
         .chain(owner);
     let manager = owners.next();
     let other = if tab.is_integration() {
@@ -162,7 +162,7 @@ fn terminal(id: &str) -> Page {
 
 /// An empty host denotes a hub path, not a legacy app form.
 pub(super) fn page(host: &str, path: &Path<'_>, q: &Query) -> Option<Page> {
-    let parts: Vec<&str> = path.parts.iter().map(String::as_str).collect();
+    let parts: Vec<&str> = path.parts.iter().map(AsRef::as_ref).collect();
     let p = parts.as_slice();
     // A Settings subroute is opaque state, not a sequence of nonblank IDs. It may
     // include encoded whitespace. Path::parse has already checked every component.
@@ -239,7 +239,7 @@ pub(super) fn desktop(path: &Path<'_>, query: &Query, live: bool) -> String {
         if value.is_empty() || (live && key == "machine") {
             continue;
         }
-        match key.as_str() {
+        match key.as_ref() {
             "at" | "view" | "work" | "machine" | "manager" | "id" | "mode" | "date" | "range" | "tab" | "purpose"
             | "channel" | "extension" | "connector" | "plugin" | "state" => {}
             "text" if !text && path.allows_text && value.encode_utf16().count() <= 8192 => text = true,

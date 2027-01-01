@@ -23,11 +23,13 @@ import (
 )
 
 type fakeVisionGrounder struct {
-	mu     sync.Mutex
-	calls  []grounding.GroundRequest
-	result grounding.GroundResult
-	err    error
-	block  <-chan struct{}
+	mu        sync.Mutex
+	calls     []grounding.GroundRequest
+	result    grounding.GroundResult
+	err       error
+	block     <-chan struct{}
+	panics    bool
+	panicWith any
 }
 
 func (g *fakeVisionGrounder) Ground(ctx context.Context, req grounding.GroundRequest) (grounding.GroundResult, error) {
@@ -36,9 +38,14 @@ func (g *fakeVisionGrounder) Ground(ctx context.Context, req grounding.GroundReq
 	block := g.block
 	result := g.result
 	err := g.err
+	panics := g.panics
+	panicWith := g.panicWith
 	g.mu.Unlock()
 	if block != nil {
 		<-block
+	}
+	if panics {
+		panic(panicWith)
 	}
 	if err != nil {
 		return grounding.GroundResult{}, err
@@ -722,4 +729,150 @@ func TestGroundingRejectsNonCoordinateActAndPreservesSecrets(t *testing.T) {
 	if req := g.lastCall(); strings.Contains(req.Target, "not-a-secret") {
 		t.Fatalf("secret fill text leaked to grounder target: %q", req.Target)
 	}
+}
+
+const fakeGrounderPanicToken = "fake-grounder-panic-payload-token"
+
+type fakeGrounderPanic struct {
+	Detail string
+}
+
+// flakyVisionGrounder panics on its first call and returns a valid result on every later call.
+type flakyVisionGrounder struct {
+	mu        sync.Mutex
+	calls     int
+	panicWith any
+	result    grounding.GroundResult
+}
+
+func (g *flakyVisionGrounder) Ground(ctx context.Context, req grounding.GroundRequest) (grounding.GroundResult, error) {
+	g.mu.Lock()
+	g.calls++
+	call := g.calls
+	panicWith := g.panicWith
+	result := g.result
+	g.mu.Unlock()
+	if call == 1 {
+		panic(panicWith)
+	}
+	return result, nil
+}
+
+func (g *flakyVisionGrounder) callCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.calls
+}
+
+func TestVisionGrounderPanicFailsClosedWithoutLeak(t *testing.T) {
+	panics := []struct {
+		name  string
+		value any
+	}{
+		{"string panic", "grounder failure with " + fakeGrounderPanicToken},
+		{"non-string panic", fakeGrounderPanic{Detail: fakeGrounderPanicToken}},
+	}
+	for _, tc := range panics {
+		t.Run("callVisionGrounder/"+tc.name, func(t *testing.T) {
+			g := &fakeVisionGrounder{panics: true, panicWith: tc.value}
+			res, code, reason := callVisionGrounder(context.Background(), g, grounding.GroundRequest{
+				Protocol: proto.PersonaGroundingV1, Target: "query=Missing Button",
+			})
+			if code != controlCodeGroundingFailed || reason != "visual grounding failed" {
+				t.Fatalf("panic result code=%q reason=%q, want %q / %q", code, reason, controlCodeGroundingFailed, "visual grounding failed")
+			}
+			if res != (grounding.GroundResult{}) {
+				t.Fatalf("panic result carried a ground result: %+v", res)
+			}
+			if g.callCount() != 1 {
+				t.Fatalf("grounder calls = %d, want 1", g.callCount())
+			}
+			raw, _ := json.Marshal(res)
+			if strings.Contains(code+reason, fakeGrounderPanicToken) || strings.Contains(string(raw), fakeGrounderPanicToken) {
+				t.Fatalf("panic payload leaked into result: code=%q reason=%q raw=%s", code, reason, raw)
+			}
+		})
+		t.Run("persona_native_batch/"+tc.name, func(t *testing.T) {
+			h := &batchFakeHelper{tree: groundingTestTree(), screen: benignGroundingScreen(), screenImage: testGroundingPNG(t, 320, 240)}
+			svc := newBatchTestService(t, h)
+			g := &fakeVisionGrounder{panics: true, panicWith: tc.value}
+			setTestVisionGrounder(t, g)
+			openBatchLease(t, svc, "TextEdit", 1)
+			res, err := runGroundingBatch(t, svc, proto.PersonaGroundingV1)
+			if err != nil || res.OK || res.Code != controlCodeGroundingFailed || res.Batch == nil || !res.Batch.Halted {
+				t.Fatalf("panic batch result = %+v err=%v", res, err)
+			}
+			if res.Reason != "visual grounding failed" {
+				t.Fatalf("panic batch reason = %q, want %q", res.Reason, "visual grounding failed")
+			}
+			if len(res.Batch.Steps) == 0 || res.Batch.Steps[0].Code != controlCodeGroundingFailed ||
+				res.Batch.Steps[0].Reason != "visual grounding failed" {
+				t.Fatalf("panic step receipts = %+v", res.Batch.Steps)
+			}
+			if g.callCount() != 1 {
+				t.Fatalf("grounder calls = %d, want 1", g.callCount())
+			}
+			if helperActCalls(h) != 0 {
+				t.Fatalf("act dispatched after grounder panic: %d", helperActCalls(h))
+			}
+			raw, _ := json.Marshal(res)
+			if strings.Contains(string(raw), fakeGrounderPanicToken) {
+				t.Fatalf("panic payload leaked into batch receipt: %s", raw)
+			}
+		})
+	}
+}
+
+func TestGroundingSucceedsAfterVisionGrounderPanic(t *testing.T) {
+	t.Run("callVisionGrounder", func(t *testing.T) {
+		g := &flakyVisionGrounder{
+			panicWith: fakeGrounderPanic{Detail: fakeGrounderPanicToken},
+			result:    grounding.GroundResult{MarkID: 5, Confidence: 0.9},
+		}
+		req := grounding.GroundRequest{Protocol: proto.PersonaGroundingV1, Target: "query=Missing Button"}
+		if _, code, _ := callVisionGrounder(context.Background(), g, req); code != controlCodeGroundingFailed {
+			t.Fatalf("first call code = %q, want %q", code, controlCodeGroundingFailed)
+		}
+		res, code, reason := callVisionGrounder(context.Background(), g, req)
+		if code != "" || reason != "" {
+			t.Fatalf("second call code=%q reason=%q, want success", code, reason)
+		}
+		if res.MarkID != 5 || res.Confidence != 0.9 {
+			t.Fatalf("second call result = %+v", res)
+		}
+		if g.callCount() != 2 {
+			t.Fatalf("grounder calls = %d, want 2", g.callCount())
+		}
+	})
+	t.Run("persona_native_batch", func(t *testing.T) {
+		h := &batchFakeHelper{tree: groundingTestTree(), screen: benignGroundingScreen(), screenImage: testGroundingPNG(t, 320, 240)}
+		svc := newBatchTestService(t, h)
+		g := &flakyVisionGrounder{
+			panicWith: "grounder failure with " + fakeGrounderPanicToken,
+			result:    grounding.GroundResult{MarkID: 5, Confidence: 0.9},
+		}
+		setTestVisionGrounder(t, g)
+		openBatchLease(t, svc, "TextEdit", 1)
+		failed, err := runGroundingBatch(t, svc, proto.PersonaGroundingV1)
+		if err != nil || failed.OK || failed.Code != controlCodeGroundingFailed || failed.Batch == nil || !failed.Batch.Halted {
+			t.Fatalf("first batch result = %+v err=%v", failed, err)
+		}
+		if helperActCalls(h) != 0 {
+			t.Fatalf("act dispatched after grounder panic: %d", helperActCalls(h))
+		}
+		res, err := runGroundingBatch(t, svc, proto.PersonaGroundingV1)
+		if err != nil || !res.OK || res.Batch == nil || !res.Batch.OK || res.Batch.Halted {
+			t.Fatalf("second batch result = %+v err=%v", res, err)
+		}
+		if len(res.Batch.Steps) != 2 || res.Batch.Steps[0].Status != proto.ControlBatchStatusOK ||
+			res.Batch.Steps[1].Status != proto.ControlBatchStatusOK {
+			t.Fatalf("second batch steps = %+v", res.Batch.Steps)
+		}
+		if g.callCount() != 2 {
+			t.Fatalf("grounder calls = %d, want 2", g.callCount())
+		}
+		if helperActCalls(h) != 1 {
+			t.Fatalf("act calls = %d, want 1", helperActCalls(h))
+		}
+	})
 }

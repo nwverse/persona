@@ -310,7 +310,11 @@ func TestSettleAfterwards(t *testing.T) {
 		t.Fatal("woke the messages of a queue that cannot be read")
 	}
 	s.unread = false
-	if s.out().Woken(context.Background(), "none") || !s.out().Woken(context.Background(), "a") || s.tries.wait("a", "one", one, start, 0, gap) != 0 {
+	woke := 0
+	if s.out().Woken(context.Background(), "none", func() { woke++ }) || woke != 0 {
+		t.Fatal("ran onWake for an empty queue")
+	}
+	if !s.out().Woken(context.Background(), "a", func() { woke++ }) || woke != 1 || s.tries.wait("a", "one", one, start, 0, gap) != 0 {
 		t.Fatal("does not try what waits")
 	}
 	s.out().TurnSettling("none")

@@ -66,7 +66,15 @@ func (n *Node) dialogIn(ctx context.Context, pane string) (*screen.Dialog, error
 	if err != nil {
 		return nil, err
 	}
-	return screen.ParseDialog(text), nil
+	dialog := screen.ParseDialog(text)
+	if dialog != nil && strings.Contains(text, "• Queued follow-up inputs") && screen.ReadCodex(text).View == screen.CodexAsyncPane {
+		editor := dialog.Options[len(dialog.Options)-1]
+		if editor.Label != "Other" || editor.Detail != "" {
+			draft := strings.TrimSpace(editor.Label + "\n" + editor.Detail)
+			return nil, sessionexec.Refusal(screen.InputDraft, termflow.DraftMessage(draft), nil)
+		}
+	}
+	return dialog, nil
 }
 
 // answerable is d, read from pane, when it is the dialog with revision rev and may be answered; else the refusal. The
