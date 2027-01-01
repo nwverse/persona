@@ -295,7 +295,13 @@ func (c *Component) searchLoad(ctx context.Context, st searchStore) bool {
 	} else if !c.searchLoadLegacy(ctx, st, reset, loaded) {
 		return false
 	}
-	c.restoreRefusals(ctx, reset)
+	if !c.restoreRefusals(ctx, reset) {
+		c.search.mu.Lock()
+		c.search.loaded = false
+		c.search.refusalsDirty = false
+		c.search.mu.Unlock()
+		return false
+	}
 	return true
 }
 
@@ -332,6 +338,7 @@ func (c *Component) searchLoadLegacy(ctx context.Context, st searchStore, reset 
 	defer c.search.mu.Unlock()
 	c.search.cursors, c.search.readRev, c.search.readAt, c.search.retry, c.search.refusal, c.search.gone = nil, nil, nil, nil, nil, nil
 	c.search.missingRev = nil
+	c.search.refusalsDirty = false
 	c.search.init()
 	c.search.prefix, c.search.rebuild, c.search.rebuildGen = map[searchKey]string{}, false, ""
 	c.search.clearVerifyLocked()

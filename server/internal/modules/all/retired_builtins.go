@@ -60,10 +60,12 @@ func retiredBuiltins(extra ...extension.RetiredEvidence) map[string]extension.Re
 			extension.NewRetiredEvidence(extension.RetiredEvidenceSettingKey, "github_auth"),
 			extension.NewRetiredEvidence(extension.RetiredEvidenceConnectorSecret, "github")),
 		// Recording: active track recordings in Postgres prove prior recording use
-		// transactionally; recordings on disk in ~/.persona/data/recordings are also
-		// preserved across upgrades by modruntime.SavedData / OptInUpgradePreserveModules.
+		// transactionally; an enabled modules choice proves the opt-in module ran
+		// even when its sessions wrote only files under ~/.persona/data/recordings,
+		// which the upgrade seed preserves in the same enabled list.
 		"recording": extension.NewRetiredBuiltin(retiredRecordingManifest,
-			extension.NewRetiredEvidence(extension.RetiredEvidenceAccountTable, "assistant_space_recordings")),
+			extension.NewRetiredEvidence(extension.RetiredEvidenceAccountTable, "assistant_space_recordings"),
+			extension.NewRetiredEvidence(extension.RetiredEvidenceModuleEnabled, "recording")),
 	}
 }
 

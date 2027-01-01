@@ -330,11 +330,19 @@ func OwnerStartRequired(step string) bool {
 }
 
 // OwnerStartError returns the owner-start refusal for step unless the owner already started it.
+// Each owner-step kind uses copy that matches it: money and unknown steps never reuse the irreversible wording.
 func OwnerStartError(step string, ownerStarted bool) error {
 	if ownerStarted || !OwnerStartRequired(step) {
 		return nil
 	}
-	return i18n.Err("assistant-tasks.irreversible_plan_owner_start")
+	switch strings.ToLower(strings.TrimSpace(step)) {
+	case "money":
+		return i18n.Err("assistant-tasks.money_plan_owner_start")
+	case "irreversible":
+		return i18n.Err("assistant-tasks.irreversible_plan_owner_start")
+	default:
+		return i18n.Err("assistant-tasks.unknown_owner_step_owner_start")
+	}
 }
 
 // PickOwnerStep gives the most restrictive owner step across a batch of tasks:

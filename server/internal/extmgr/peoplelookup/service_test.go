@@ -121,7 +121,7 @@ func TestServiceStateResolveCacheCoalesceAndCard(t *testing.T) {
 										URL:       "http://insecure.example.com/alice",
 									})
 								}
-								if q == "bob" {
+								if q == "bob" || q == "persona://person/lark/bob" {
 									res.Matches = append(res.Matches, wire.PeopleLookupMatch{
 										Query:         q,
 										ID:            wire.PeopleLookupPersonID("u_bob"),
@@ -130,7 +130,7 @@ func TestServiceStateResolveCacheCoalesceAndCard(t *testing.T) {
 										AvatarAccount: "acct_1",
 									})
 								}
-								if q == "bad_media" {
+								if q == "bad_media" || q == "persona://person/lark/bad_media" {
 									res.Matches = append(res.Matches, wire.PeopleLookupMatch{
 										Query:     q,
 										ID:        wire.PeopleLookupPersonID("u_bad"),
@@ -302,5 +302,320 @@ func TestServiceStateResolveCacheCoalesceAndCard(t *testing.T) {
 	w = do("POST", "/api/v1/people-lookup/resolve", string(bytes.TrimSpace(raw)), "")
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("over-limit batch = %d, want 400", w.Code)
+	}
+}
+
+func TestServicePrioritizesMessagingDirectoryProvidersOverNonMessaging(t *testing.T) {
+	var callOrder []string
+	var mu sync.Mutex
+	record := func(name string) {
+		mu.Lock()
+		callOrder = append(callOrder, name)
+		mu.Unlock()
+	}
+
+	svc := New(
+		func() []Provider {
+			return []Provider{
+				// Alphabetically first ("github" < "larkx"), but no messagingSource.
+				NewProvider(
+					"github",
+					wire.PeopleLookupContributionID("github"),
+					"GitHub",
+					[]string{"github", "gh"},
+					"github",
+					"",
+					func(ctx context.Context, method string, params, out any) error {
+						if method != methodResolve {
+							return nil
+						}
+						record("github")
+						p := params.(wire.PeopleLookupResolveParams)
+						res := out.(*wire.PeopleLookupResolveResult)
+						for _, q := range p.Queries {
+							if q == "alice" || q == "github:octocat" || q == "@octocat" {
+								res.Matches = append(res.Matches, wire.PeopleLookupMatch{
+									Query:       q,
+									ID:          wire.PeopleLookupPersonID("gh_" + q),
+									Name:        "GitHub " + q,
+									SourceLabel: "GitHub",
+								})
+							}
+						}
+						return nil
+					},
+				),
+				// Alphabetically after "github", but owns a messagingSource (org directory).
+				NewProvider(
+					"larkx",
+					wire.PeopleLookupContributionID("larkx"),
+					"Lark",
+					[]string{"lark", "feishu", "larkx"},
+					"larkx",
+					"larkx",
+					func(ctx context.Context, method string, params, out any) error {
+						if method != methodResolve {
+							return nil
+						}
+						record("larkx")
+						p := params.(wire.PeopleLookupResolveParams)
+						res := out.(*wire.PeopleLookupResolveResult)
+						for _, q := range p.Queries {
+							if q == "alice" {
+								res.Matches = append(res.Matches, wire.PeopleLookupMatch{
+									Query:       q,
+									ID:          wire.PeopleLookupPersonID("ou_alice"),
+									Name:        "Alice (Org)",
+									SourceLabel: "Lark",
+								})
+							}
+						}
+						return nil
+					},
+				),
+			}
+		},
+		func(r *http.Request) string { return "en" },
+		func(r *http.Request) bool { return true },
+		nil,
+	)
+
+	mux := http.NewServeMux()
+	svc.RegisterRoutes(mux)
+
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		return w
+	}
+
+	// State endpoint reflects priority order: messaging directory ("larkx") before non-messaging ("github").
+	w := do("GET", "/api/v1/people-lookup/state", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("state = %d %s", w.Code, w.Body.String())
+	}
+	var st stateResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Providers) != 2 || st.Providers[0].Extension != "larkx" || st.Providers[1].Extension != "github" {
+		t.Fatalf("provider order = %+v, want [larkx, github]", st.Providers)
+	}
+
+	// When "alice" is matched by the messaging directory, github is never queried for "alice".
+	w = do("POST", "/api/v1/people-lookup/resolve", `{"queries":["alice"]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("resolve alice = %d %s", w.Code, w.Body.String())
+	}
+	var res resolveResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Matches) != 1 || res.Matches[0].Extension != "larkx" || res.Matches[0].Name != "Alice (Org)" {
+		t.Fatalf("alice match = %+v, want larkx org match", res.Matches)
+	}
+	if len(callOrder) != 1 || callOrder[0] != "larkx" {
+		t.Fatalf("callOrder for alice = %v, want [larkx] only", callOrder)
+	}
+
+	// Unmatched queries fall through from larkx to github in priority order.
+	callOrder = nil
+	w = do("POST", "/api/v1/people-lookup/resolve", `{"queries":["@octocat"]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("resolve @octocat = %d %s", w.Code, w.Body.String())
+	}
+	res = resolveResponse{}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Matches) != 1 || res.Matches[0].Extension != "github" {
+		t.Fatalf("@octocat match = %+v, want github fallback match", res.Matches)
+	}
+	if len(callOrder) != 2 || callOrder[0] != "larkx" || callOrder[1] != "github" {
+		t.Fatalf("callOrder for @octocat = %v, want [larkx github]", callOrder)
+	}
+
+	// Explicit source filter still targets only the requested provider, and forwards bare handles
+	// with explicit source-prefix context while preserving the caller's original query in matches.
+	callOrder = nil
+	w = do("POST", "/api/v1/people-lookup/resolve", `{"queries":["github:octocat"],"source":"gh"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("resolve source=gh = %d %s", w.Code, w.Body.String())
+	}
+	res = resolveResponse{}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Matches) != 1 || res.Matches[0].Extension != "github" {
+		t.Fatalf("source=gh match = %+v, want github", res.Matches)
+	}
+	if len(callOrder) != 1 || callOrder[0] != "github" {
+		t.Fatalf("callOrder for source=gh = %v, want [github]", callOrder)
+	}
+}
+
+func TestServiceSourceScopedBareQueryPreservesExplicitContext(t *testing.T) {
+	var ghSeen, noPrefixSeen []string
+	svc := New(
+		func() []Provider {
+			return []Provider{
+				NewProvider(
+					"github",
+					wire.PeopleLookupContributionID("github"),
+					"GitHub",
+					[]string{"github", "gh"},
+					"github",
+					"",
+					func(ctx context.Context, method string, params, out any) error {
+						if method != methodResolve {
+							return nil
+						}
+						p := params.(wire.PeopleLookupResolveParams)
+						ghSeen = append(ghSeen, p.Queries...)
+						res := out.(*wire.PeopleLookupResolveResult)
+						for _, q := range p.Queries {
+							// Strict/pre-upgrade provider: only accepts explicit persona://person/<prefix>/<id>, rejects bare "octocat" and source-less URI.
+							if q == "persona://person/gh/octocat" || q == "persona://person/github/octocat" {
+								res.Matches = append(res.Matches, wire.PeopleLookupMatch{
+									Query:       q,
+									ID:          wire.PeopleLookupPersonID("octocat"),
+									Name:        "The Octocat",
+									SourceLabel: "GitHub",
+								})
+							}
+						}
+						return nil
+					},
+				),
+				// Third-party provider that omits optional `prefixes` and only accepts bare IDs.
+				NewProvider(
+					"custom-dir",
+					wire.PeopleLookupContributionID("corp"),
+					"Corp",
+					nil,
+					"",
+					"custom-dir",
+					func(ctx context.Context, method string, params, out any) error {
+						if method != methodResolve {
+							return nil
+						}
+						p := params.(wire.PeopleLookupResolveParams)
+						noPrefixSeen = append(noPrefixSeen, p.Queries...)
+						res := out.(*wire.PeopleLookupResolveResult)
+						for _, q := range p.Queries {
+							if q == "alice" {
+								res.Matches = append(res.Matches, wire.PeopleLookupMatch{
+									Query:       q,
+									ID:          wire.PeopleLookupPersonID("u_alice"),
+									Name:        "Alice Corp",
+									SourceLabel: "Corp",
+								})
+							}
+						}
+						return nil
+					},
+				),
+			}
+		},
+		func(r *http.Request) string { return "en" },
+		func(r *http.Request) bool { return true },
+		nil,
+	)
+
+	mux := http.NewServeMux()
+	svc.RegisterRoutes(mux)
+
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		return w
+	}
+
+	// State advertises supports_sourceless_uri for new-client -> old-hub compatibility negotiation.
+	sw := do("GET", "/api/v1/people-lookup/state", "")
+	var st stateResponse
+	if err := json.Unmarshal(sw.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if !st.SupportsSourcelessURI {
+		t.Fatalf("expected supports_sourceless_uri=true in state response, got %+v", st)
+	}
+
+	// Unscoped bare query stays bare and is rejected by the strict GitHub provider.
+	w := do("POST", "/api/v1/people-lookup/resolve", `{"queries":["octocat"]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("unscoped bare = %d %s", w.Code, w.Body.String())
+	}
+	var res resolveResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Matches) != 0 {
+		t.Fatalf("unscoped bare should not match strict provider, got %+v", res.Matches)
+	}
+	if len(ghSeen) != 1 || ghSeen[0] != "octocat" {
+		t.Fatalf("unscoped ghSeen = %v, want [octocat]", ghSeen)
+	}
+
+	// Source-less explicit persona://person/octocat is rewritten to persona://person/<prefix>/octocat
+	// for providers with declared prefixes (compatible with pre-upgrade extensions) and stripped to bare
+	// "alice" for providers without declared prefixes, while returning the caller's original query key.
+	svc.Invalidate()
+	ghSeen, noPrefixSeen = nil, nil
+	w = do("POST", "/api/v1/people-lookup/resolve", `{"queries":["persona://person/alice","persona://person/octocat"]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("sourceless URI = %d %s", w.Code, w.Body.String())
+	}
+	res = resolveResponse{}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Matches) != 2 ||
+		res.Matches[0].Query != "persona://person/alice" || res.Matches[0].Extension != "custom-dir" ||
+		res.Matches[1].Query != "persona://person/octocat" || res.Matches[1].Extension != "github" {
+		t.Fatalf("sourceless URI matches = %+v", res.Matches)
+	}
+	if len(noPrefixSeen) != 2 || noPrefixSeen[0] != "alice" || noPrefixSeen[1] != "octocat" {
+		t.Fatalf("noPrefixSeen for sourceless URIs = %v, want [alice octocat]", noPrefixSeen)
+	}
+	if len(ghSeen) != 1 || ghSeen[0] != "persona://person/github/octocat" {
+		t.Fatalf("ghSeen for sourceless URI = %v, want [persona://person/github/octocat]", ghSeen)
+	}
+
+	// Source-scoped bare query wraps with persona://person/<matching-prefix>/<id> for providers with prefixes.
+	ghSeen = nil
+	w = do("POST", "/api/v1/people-lookup/resolve", `{"queries":["octocat"],"source":"gh"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("source=gh bare = %d %s", w.Code, w.Body.String())
+	}
+	res = resolveResponse{}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Matches) != 1 || res.Matches[0].Query != "octocat" || res.Matches[0].ID != "octocat" {
+		t.Fatalf("source=gh bare match = %+v, want query=octocat id=octocat", res.Matches)
+	}
+	if len(ghSeen) != 1 || ghSeen[0] != "persona://person/gh/octocat" {
+		t.Fatalf("source=gh ghSeen = %v, want [persona://person/gh/octocat]", ghSeen)
+	}
+
+	// Source-scoped bare query for a provider WITHOUT declared prefixes must NOT fabricate a prefix.
+	svc.Invalidate()
+	noPrefixSeen = nil
+	w = do("POST", "/api/v1/people-lookup/resolve", `{"queries":["alice"],"source":"custom-dir"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("source=custom-dir bare = %d %s", w.Code, w.Body.String())
+	}
+	res = resolveResponse{}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Matches) != 1 || res.Matches[0].Query != "alice" || res.Matches[0].Extension != "custom-dir" {
+		t.Fatalf("source=custom-dir bare match = %+v, want query=alice from custom-dir", res.Matches)
+	}
+	if len(noPrefixSeen) != 1 || noPrefixSeen[0] != "alice" {
+		t.Fatalf("noPrefixSeen for source=custom-dir = %v, want bare [alice] (no fabricated prefix)", noPrefixSeen)
 	}
 }
