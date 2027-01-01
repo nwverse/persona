@@ -39,6 +39,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/secrets"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
+	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistant/topics"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
@@ -1398,40 +1399,24 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 	t.Run("NewAvailability", func(t *testing.T) {
 		full := AvailabilityPorts{
 			AssistantConversation: func(string, string) bool { return false },
-			CloseRound:            func(string, string) (string, time.Time, bool) { return "", time.Time{}, false },
 			ConversationMachine:   func(context.Context, string) string { return "m1" },
-			IsBackground:          func(context.Context, string) bool { return false },
-			IsLeader:              func(context.Context, string) bool { return false },
-			IsMain:                func(context.Context, string) bool { return false },
-			Models:                func() *models.Component { return nil },
-			OpenRound:             func(string, string) (string, time.Time, bool) { return "", time.Time{}, false },
+			ConversationRole:      func(context.Context, string) supervisionrole.Role { return supervisionrole.RoleSide() },
 			OpenTasks:             func() int { return 0 },
 			QueuedConversations:   func(context.Context, time.Time) []availability.QueuedNow { return nil },
-			RenameRound:           func(string, string, string, string) bool { return false },
-			StartRound:            func(string, string, string, time.Time) {},
 			TaskAsks:              func(context.Context, time.Time) []availability.TaskAsk { return nil },
 			WorkEvent:             func(string, string, string, map[string]any) {},
-			WorkEvents:            func(context.Context, time.Time) ([]db.WorkEvent, bool, error) { return nil, true, nil },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewAvailability(nil, nonNilRoutes, nonNilSessions, full) })
 		assertMissingPortPanic(t, "Routes", func() { NewAvailability(nonNilBase, nil, nonNilSessions, full) })
 		assertMissingPortPanic(t, "SessionLookup", func() { NewAvailability(nonNilBase, nonNilRoutes, nil, full) })
 		assertRequiredPorts(t, full, []portDrop[AvailabilityPorts]{
 			{"AssistantConversation", func(p *AvailabilityPorts) { p.AssistantConversation = nil }},
-			{"CloseRound", func(p *AvailabilityPorts) { p.CloseRound = nil }},
 			{"ConversationMachine", func(p *AvailabilityPorts) { p.ConversationMachine = nil }},
-			{"IsBackground", func(p *AvailabilityPorts) { p.IsBackground = nil }},
-			{"IsLeader", func(p *AvailabilityPorts) { p.IsLeader = nil }},
-			{"IsMain", func(p *AvailabilityPorts) { p.IsMain = nil }},
-			{"Models", func(p *AvailabilityPorts) { p.Models = nil }},
-			{"OpenRound", func(p *AvailabilityPorts) { p.OpenRound = nil }},
+			{"ConversationRole", func(p *AvailabilityPorts) { p.ConversationRole = nil }},
 			{"OpenTasks", func(p *AvailabilityPorts) { p.OpenTasks = nil }},
 			{"QueuedConversations", func(p *AvailabilityPorts) { p.QueuedConversations = nil }},
-			{"RenameRound", func(p *AvailabilityPorts) { p.RenameRound = nil }},
-			{"StartRound", func(p *AvailabilityPorts) { p.StartRound = nil }},
 			{"TaskAsks", func(p *AvailabilityPorts) { p.TaskAsks = nil }},
 			{"WorkEvent", func(p *AvailabilityPorts) { p.WorkEvent = nil }},
-			{"WorkEvents", func(p *AvailabilityPorts) { p.WorkEvents = nil }},
 		}, func(p AvailabilityPorts) { NewAvailability(nonNilBase, nonNilRoutes, nonNilSessions, p) })
 		if NewAvailability(nonNilBase, nonNilRoutes, nonNilSessions, full) == nil {
 			t.Fatal("NewAvailability returned nil")
