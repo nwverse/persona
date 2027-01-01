@@ -12,9 +12,16 @@ import persona.core.contracts.generated.VoiceLintReport
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Transient
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.KeepGeneratedSerializer
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.descriptors.nullable
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -1839,6 +1846,65 @@ data class GatedCommandSummary(
     @SerialName("local_files") val localFiles: Boolean = false,
 )
 
+/**
+ * Closed-set outward review state (`proto.OutboundReviewState`, U1): classifies what an outward approval card
+ * authorizes and whether its content is complete enough to review without a canonical message preview. Every
+ * non-message state stays fail-closed; [Unknown] always fails closed.
+ */
+enum class OutboundReviewState(val wire: String) {
+    Message("message"),
+    ExternalOperationComplete("external_operation_complete"),
+    ExternalOperationIncomplete("external_operation_incomplete"),
+    OpaqueAgentProxy("opaque_agent_proxy"),
+    Unknown("unknown");
+
+    companion object {
+        /** The five closed wire values, in server order. */
+        val ALL: List<OutboundReviewState> = entries
+
+        /**
+         * Exact closed-set lookup mirroring `proto.ParseOutboundReviewState`: a known value stays as it is and any
+         * other value becomes [Unknown]. Never trims or case-folds (the wire is a closed lowercase set).
+         */
+        fun parse(raw: String): OutboundReviewState = entries.firstOrNull { it.wire == raw } ?: Unknown
+    }
+}
+
+/**
+ * Decodes `outbound_review_state` fail-closed without discarding its card. An absent key (the field default) or an
+ * empty string is the legacy hub's absent declaration (`null`); an explicit JSON `null`, any non-string JSON value
+ * (number, boolean, object or array), a case/whitespace variant and any unrecognized string decode to
+ * [OutboundReviewState.Unknown]. A nullable-typed serializer is used directly so kotlinx's `NullableSerializer`
+ * cannot short-circuit an explicit JSON `null` to Kotlin `null`.
+ */
+object OutboundReviewStateSerializer : KSerializer<OutboundReviewState?> {
+    // Nullable descriptor: WireSerializer.clean() keeps an explicit JSON null (a non-nullable descriptor would
+    // throw, get swallowed for an optional field and silently drop the key to its default Kotlin null).
+    override val descriptor: SerialDescriptor = JsonElement.serializer().descriptor.nullable
+
+    override fun deserialize(decoder: Decoder): OutboundReviewState? {
+        val jsonDecoder = decoder as? JsonDecoder
+        if (jsonDecoder == null) {
+            if (!decoder.decodeNotNullMark()) {
+                decoder.decodeNull()
+                return OutboundReviewState.Unknown
+            }
+            val raw = decoder.decodeString()
+            return if (raw.isEmpty()) null else OutboundReviewState.parse(raw)
+        }
+        val element = jsonDecoder.decodeJsonElement()
+        if (element is JsonNull) return OutboundReviewState.Unknown
+        val primitive = element as? JsonPrimitive ?: return OutboundReviewState.Unknown
+        if (!primitive.isString) return OutboundReviewState.Unknown
+        val raw = primitive.content
+        return if (raw.isEmpty()) null else OutboundReviewState.parse(raw)
+    }
+
+    override fun serialize(encoder: Encoder, value: OutboundReviewState?) {
+        if (value == null) encoder.encodeNull() else encoder.encodeString(value.wire)
+    }
+}
+
 @KeepGeneratedSerializer
 @Serializable(with = InteractionSerializer::class)
 data class Interaction(
@@ -1986,6 +2052,14 @@ data class Interaction(
      * blocked) even when its only outward signal was `message_preview`.
      */
     @kotlinx.serialization.Transient val degradedOutboundPreview: Boolean = false,
+    /**
+     * Server-authenticated outward review state (`proto.OutboundReviewState`, closed set): absent or empty on older
+     * hubs (`null`) keeps the legacy U1-V7 review floor; an explicit JSON null, non-string value or unrecognized
+     * string decodes fail-closed to [OutboundReviewState.Unknown] without discarding the card.
+     */
+    @SerialName("outbound_review_state")
+    @Serializable(with = OutboundReviewStateSerializer::class)
+    val outboundReviewState: OutboundReviewState? = null,
 ) {
     /** True when this card is an independent review card (`persona_session_review`). */
     val isSessionReview: Boolean get() = kind == "question" && toolName == SESSION_REVIEW_TOOL

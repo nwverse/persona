@@ -44,6 +44,27 @@ class OutboundQuickAllowGuardTest {
            "tool_name":"Bash","summary":"Run tests"}""",
     )
 
+    /** Wave U1: any declared outbound_review_state blocks one-tap Allow with requires_review=false and no outward marker. */
+    private val declaredStateCards: List<Pair<String, Interaction>> = listOf(
+        "message" to "message",
+        "external_operation_complete" to "external_operation_complete",
+        "external_operation_incomplete" to "external_operation_incomplete",
+        "opaque_agent_proxy" to "opaque_agent_proxy",
+        "unknown" to "unknown",
+    ).map { (label, wire) ->
+        label to JsonCodec.decodeFromString(
+            """{"id":"ix_state_$label","machine_id":"m1","session_id":"s1","kind":"permission",
+               "tool_name":"calendar_create","summary":"Create the calendar event",
+               "requires_review":false,"outbound_review_state":"$wire"}""",
+        )
+    }
+
+    private val unknownShapeStateCard: Interaction = JsonCodec.decodeFromString(
+        """{"id":"ix_state_shape","machine_id":"m1","session_id":"s1","kind":"permission",
+           "tool_name":"calendar_create","summary":"Create the calendar event",
+           "requires_review":false,"outbound_review_state":null}""",
+    )
+
     private fun fleetFor(card: Interaction) = FleetState(
         phase = "needsYou",
         needsYou = 1,
@@ -89,5 +110,46 @@ class OutboundQuickAllowGuardTest {
         val status = OngoingStatus.from(ConnectionState.Online, fleetFor(ordinaryCard), pending = listOf(ordinaryCard))
         val keys = status.action?.buttons?.mapNotNull { it.key }.orEmpty()
         assertTrue(keys.contains("allow"))
+    }
+
+    @Test
+    fun declaredOutboundReviewStateBlocksNotificationAndLockScreenAllowAcrossEveryState() {
+        val cards = declaredStateCards + ("explicit_json_null" to unknownShapeStateCard)
+        for ((label, card) in cards) {
+            assertTrue("$label blocksQuickAllow", card.blocksQuickAllow)
+            assertEquals("$label notification actions", listOf("deny"), NotificationPolicy.actions(card).map { it.key })
+            assertNull("$label notification allow resolution", NotificationPolicy.resolution(card, "allow", null))
+            assertEquals(false, NotificationPolicy.resolution(card, "deny", null)?.allow)
+
+            val status = OngoingStatus.from(ConnectionState.Online, fleetFor(card), pending = listOf(card))
+            val keys = status.action?.buttons?.mapNotNull { it.key }.orEmpty()
+            assertEquals("$label lock-screen buttons", listOf("deny"), keys)
+            assertTrue("$label lock screen hides allow", "allow" !in keys)
+
+            for (entry in listOf(
+                AnswerEntry.Notification, AnswerEntry.LockScreen, AnswerEntry.Watch, AnswerEntry.SiriShortcut,
+            )) {
+                val allow = AnswerBuilder.build(card, AnswerAction.Allow, AnswerDraft(), AnswerContext(entry = entry))
+                assertFalse("$label Allow must be refused on $entry", allow.allowed)
+                assertNull(allow.resolution)
+                val always = AnswerBuilder.build(card, AnswerAction.Always, AnswerDraft(), AnswerContext(entry = entry))
+                assertFalse("$label Always must be refused on $entry", always.allowed)
+                assertNull(always.resolution)
+            }
+            val deny = AnswerBuilder.build(card, AnswerAction.Deny, AnswerDraft(), AnswerContext(entry = AnswerEntry.Notification))
+            assertTrue("$label Deny stays available on Notification", deny.allowed)
+            assertEquals(false, deny.resolution?.allow)
+        }
+    }
+
+    @Test
+    fun declaredExternalOperationCompleteWithSummaryNeverOffersQuickAllow() {
+        val complete = declaredStateCards.first { it.first == "external_operation_complete" }.second
+        assertTrue(complete.blocksQuickAllow)
+        assertEquals(listOf("deny"), NotificationPolicy.actions(complete).map { it.key })
+        assertNull(NotificationPolicy.resolution(complete, "allow", null))
+        val full = AnswerBuilder.build(complete, AnswerAction.Allow, AnswerDraft(), AnswerContext(entry = AnswerEntry.Conversation))
+        assertTrue("full conversation card may still approve complete external operation", full.allowed)
+        assertEquals(true, full.resolution?.allow)
     }
 }

@@ -1,11 +1,14 @@
 package persona.core.contracts
 
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+
+private val PlainJson = Json { ignoreUnknownKeys = true }
 
 /** P0-01: Android decodes the canonical additive `message_preview` and ignores unknown/legacy payload shapes. */
 class OutboundPreviewWireTest {
@@ -123,5 +126,97 @@ class OutboundPreviewWireTest {
         assertEquals("ix-transient", decoded.id)
         assertNull(decoded.degradedPreviewChannel)
         assertEquals("message_send", ix.degradedPreviewChannel)
+    }
+
+    // ---- Wave U1: closed-set outbound_review_state decoding (PR #52151) ----
+
+    private fun interactionJson(reviewStateField: String = "", extra: String = ""): String {
+        val state = if (reviewStateField.isEmpty()) "" else ""","outbound_review_state":$reviewStateField"""
+        return """{"id":"ix-ors","machine_id":"m1","session_id":"s1","kind":"permission","tool_name":"calendar_create"$state$extra}"""
+    }
+
+    @Test
+    fun outboundReviewStateDecodesAllFiveClosedValuesExactlyAndRoundTrips() {
+        val expected = listOf(
+            "message" to OutboundReviewState.Message,
+            "external_operation_complete" to OutboundReviewState.ExternalOperationComplete,
+            "external_operation_incomplete" to OutboundReviewState.ExternalOperationIncomplete,
+            "opaque_agent_proxy" to OutboundReviewState.OpaqueAgentProxy,
+            "unknown" to OutboundReviewState.Unknown,
+        )
+        assertEquals(5, OutboundReviewState.ALL.size)
+        assertEquals(expected.map { it.first }, OutboundReviewState.ALL.map { it.wire })
+        for ((wire, state) in expected) {
+            val ix = JsonCodec.decodeFromString<Interaction>(interactionJson("\"$wire\""))
+            assertEquals("wire $wire", state, ix.outboundReviewState)
+            assertEquals("wire $wire id", "ix-ors", ix.id)
+            assertEquals(state, OutboundReviewState.parse(wire))
+            val encoded = JsonCodec.encodeToString(ix)
+            assertTrue(encoded, encoded.contains(""""outbound_review_state":"$wire""""))
+            assertEquals("round trip $wire", ix, JsonCodec.decodeFromString<Interaction>(encoded))
+        }
+        assertEquals(OutboundReviewState.Unknown, OutboundReviewState.parse("future_state"))
+    }
+
+    @Test
+    fun missingOutboundReviewStateKeyDecodesToLegacyNull() {
+        val ix = JsonCodec.decodeFromString<Interaction>(interactionJson())
+        assertNull(ix.outboundReviewState)
+        assertEquals("ix-ors", ix.id)
+        val encoded = JsonCodec.encodeToString(ix)
+        assertFalse(encoded, encoded.contains("outbound_review_state"))
+        assertNull(JsonCodec.decodeFromString<Interaction>(encoded).outboundReviewState)
+    }
+
+    @Test
+    fun emptyStringOutboundReviewStateDecodesToLegacyNull() {
+        val ix = JsonCodec.decodeFromString<Interaction>(interactionJson("\"\""))
+        assertNull(ix.outboundReviewState)
+        assertEquals("ix-ors", ix.id)
+    }
+
+    @Test
+    fun explicitJsonNullOutboundReviewStateDecodesToUnknownNotKotlinNull() {
+        val raw = interactionJson("null")
+        val viaCodec = JsonCodec.decodeFromString<Interaction>(raw)
+        assertEquals("explicit JSON null must decode to Unknown", OutboundReviewState.Unknown, viaCodec.outboundReviewState)
+        assertEquals("ix-ors", viaCodec.id)
+        // A plain Json instance (no coerceInputValues/explicitNulls tuning) must not short-circuit explicit null.
+        val viaPlain = PlainJson.decodeFromString<Interaction>(raw)
+        assertEquals("plain Json explicit null must decode to Unknown", OutboundReviewState.Unknown, viaPlain.outboundReviewState)
+    }
+
+    @Test
+    fun nonStringOutboundReviewStateDecodesToUnknownWithoutDiscardingCard() {
+        for (rawValue in listOf("123", "true", "false", "{}", "[]", "[1,2]", "{\"state\":\"message\"}")) {
+            val ix = JsonCodec.decodeFromString<Interaction>(interactionJson(rawValue, ""","summary":"Keep the card""""))
+            assertEquals("non-string $rawValue keeps card id", "ix-ors", ix.id)
+            assertEquals("non-string $rawValue keeps summary", "Keep the card", ix.summary)
+            assertEquals("non-string $rawValue decodes Unknown", OutboundReviewState.Unknown, ix.outboundReviewState)
+        }
+    }
+
+    @Test
+    fun outboundReviewStateOnlyMatchesExactLowercaseClosedValues() {
+        val variants = listOf(
+            "Message", "MESSAGE", " message ", " message", "message ", "message\\n", "\\tmessage",
+            "external_operation_complete ", " External_Operation_Complete", "EXTERNAL_OPERATION_COMPLETE",
+            "external_operation_incomplete ", "Opaque_Agent_Proxy", "Unknown", "unknown ", "future_state", "null",
+        )
+        for (variant in variants) {
+            val ix = JsonCodec.decodeFromString<Interaction>(interactionJson("\"$variant\""))
+            assertEquals("variant '$variant' must decode Unknown", OutboundReviewState.Unknown, ix.outboundReviewState)
+            assertEquals("variant '$variant' keeps card", "ix-ors", ix.id)
+        }
+    }
+
+    @Test
+    fun outboundReviewStateNullValueOmitsKeyWhenEncoding() {
+        val legacy = Interaction(id = "ix-ors-null-encode", kind = "permission", outboundReviewState = null)
+        val encoded = JsonCodec.encodeToString(legacy)
+        assertFalse(encoded, encoded.contains("outbound_review_state"))
+        assertNull(JsonCodec.decodeFromString<Interaction>(encoded).outboundReviewState)
+        val unknown = legacy.copy(outboundReviewState = OutboundReviewState.Unknown)
+        assertEquals(unknown, JsonCodec.decodeFromString<Interaction>(JsonCodec.encodeToString(unknown)))
     }
 }
