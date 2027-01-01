@@ -781,7 +781,6 @@ internal data class PermissionPolicyUiState(
     val notice: ResText? = null,
     val noticeError: Boolean = false,
     val pendingConfirmation: PermissionPolicyWrite? = null,
-    val editGeneration: Long = 0L,
     val manager: String? = null,
 ) {
     /** True when the hub projects the 3+1 policy and the home can render it. */
@@ -820,8 +819,9 @@ internal data class PermissionPolicyUiState(
  * echoed assistant view, then refresh the rest of the store so derived views stay consistent.
  *
  * Refresh preserves unsaved work: after the network read returns, dirtiness is rechecked against
- * the live state (and the draft edit generation), so edits made while Reload is in flight are
- * never overwritten. A failed refresh keeps the cached server projection and draft, and exposes
+ * the live state, so edits made while Reload is in flight are never overwritten. Discard resets the
+ * draft to the saved policy, so a refresh that returns a newer hub policy adopts it for both saved
+ * and draft. A failed refresh keeps the cached server projection and draft, and exposes
  * [PermissionPolicyUiState.loadError] with a working Reload action.
  */
 internal class PermissionPolicyModel(
@@ -834,7 +834,6 @@ internal class PermissionPolicyModel(
 
     suspend fun load() {
         val request = ++loadCounter
-        val startGeneration = mutable.value.editGeneration
         mutable.update { it.copy(loading = true) }
         val config = try {
             assistant.config()
@@ -867,9 +866,10 @@ internal class PermissionPolicyModel(
                 )
             }
             // Recheck after the refresh completes instead of trusting only what was captured before
-            // the await: a draft that is dirty now, or was edited while the read was in flight, wins.
-            val keepDraft = current.draft != null &&
-                (current.draft != current.savedPolicy || current.editGeneration != startGeneration)
+            // the await: a draft that still holds unsaved changes wins. Discard resets the draft to
+            // the saved policy, so a discarded draft is not preserved and adopts the newer hub
+            // projection; edits made after a discard differ from the saved policy again and win.
+            val keepDraft = current.draft != null && current.draft != current.savedPolicy
             current.copy(
                 loading = false,
                 loaded = true,
@@ -892,7 +892,6 @@ internal class PermissionPolicyModel(
             current.copy(
                 draft = next,
                 draftPreset = permissionMatchingPreset(next),
-                editGeneration = current.editGeneration + 1,
                 pendingConfirmation = null,
                 notice = null,
                 noticeError = false,
@@ -909,7 +908,6 @@ internal class PermissionPolicyModel(
             current.copy(
                 draft = preview,
                 draftPreset = preset,
-                editGeneration = current.editGeneration + 1,
                 pendingConfirmation = null,
                 notice = null,
                 noticeError = false,
@@ -954,7 +952,6 @@ internal class PermissionPolicyModel(
             current.copy(
                 draft = saved.policy,
                 draftPreset = saved.preset,
-                editGeneration = current.editGeneration + 1,
                 pendingConfirmation = null,
                 notice = null,
                 noticeError = false,
@@ -1078,7 +1075,6 @@ internal class PermissionPolicyModel(
                 loadError = null,
                 pendingConfirmation = null,
                 manager = config.manager?.takeIf(String::isNotBlank) ?: current.manager,
-                editGeneration = current.editGeneration + 1,
                 notice = ResText.of(DsR.string.designsystem_perm_saved_toast),
                 noticeError = false,
             )

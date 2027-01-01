@@ -541,6 +541,77 @@ class PermissionPolicyModelTest {
         assertNull(state.loadError)
     }
 
+    @Test fun discardDuringRefreshAdoptsNewerHubPolicyForSavedAndDraft() = runBlocking {
+        val fake = FakePermissionAssistant(policyConfig(PermissionPreset.StrictControl))
+        val model = PermissionPolicyModel(fake)
+        model.load()
+        assertFalse(model.state.value.dirty)
+
+        // The server now reports a newer saved policy; the refresh read is held open.
+        fake.config = policyConfig(PermissionPreset.DeveloperVelocity)
+        val gate = CompletableDeferred<Unit>()
+        val requested = CompletableDeferred<Unit>()
+        fake.gate = gate
+        fake.requested = requested
+        val job = launch { model.load() }
+        requested.await()
+
+        // The owner edits, then discards, while the refresh is still in flight.
+        model.selectPreset(PermissionPreset.FullCustody)
+        assertTrue(model.state.value.dirty)
+        model.discard()
+        assertFalse(model.state.value.dirty)
+        gate.complete(Unit)
+        job.join()
+
+        val state = model.state.value
+        assertEquals("newer server projection becomes saved", PermissionPreset.DeveloperVelocity, state.savedPreset)
+        assertEquals(
+            "a discarded draft must not survive the refresh",
+            permissionPresetPolicy(PermissionPreset.DeveloperVelocity),
+            state.draft,
+        )
+        assertEquals(PermissionPreset.DeveloperVelocity, state.selectedPreset)
+        assertFalse("discarded draft must not leave the page dirty", state.dirty)
+        assertFalse(state.saveEnabled)
+        assertFalse(state.discardEnabled)
+    }
+
+    @Test fun editAfterDiscardDuringRefreshIsPreserved() = runBlocking {
+        val fake = FakePermissionAssistant(policyConfig(PermissionPreset.StrictControl))
+        val model = PermissionPolicyModel(fake)
+        model.load()
+        assertFalse(model.state.value.dirty)
+
+        // The server now reports a newer saved policy; the refresh read is held open.
+        fake.config = policyConfig(PermissionPreset.DeveloperVelocity)
+        val gate = CompletableDeferred<Unit>()
+        val requested = CompletableDeferred<Unit>()
+        fake.gate = gate
+        fake.requested = requested
+        val job = launch { model.load() }
+        requested.await()
+
+        // The owner edits, discards, then makes a new edit while the refresh is in flight.
+        model.selectPreset(PermissionPreset.FullCustody)
+        model.discard()
+        model.selectPreset(PermissionPreset.FullCustody)
+        gate.complete(Unit)
+        job.join()
+
+        val state = model.state.value
+        assertEquals("newer server projection becomes saved", PermissionPreset.DeveloperVelocity, state.savedPreset)
+        assertEquals(
+            "the post-discard edit must not be overwritten by the refresh",
+            permissionPresetPolicy(PermissionPreset.FullCustody),
+            state.draft,
+        )
+        assertEquals(PermissionPreset.FullCustody, state.selectedPreset)
+        assertTrue(state.dirty)
+        assertTrue(state.saveEnabled)
+        assertTrue(state.discardEnabled)
+    }
+
     @Test fun cleanRefreshAdoptsNewServerProjectionIntoDraft() = runBlocking {
         val fake = FakePermissionAssistant(policyConfig(PermissionPreset.StrictControl))
         val model = PermissionPolicyModel(fake)
