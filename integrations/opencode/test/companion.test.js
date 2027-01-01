@@ -4706,11 +4706,12 @@ test('companion assistant session.start preserves context and memory_dir on turn
 })
 
 test('assistant worker sessionPid tracks worker.session across platforms, clears on retirement, and fences stale or failed workers', async (t) => {
+  const actualPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
+  t.after(() => Object.defineProperty(process, 'platform', actualPlatform))
+
   // 1) Windows (ownTools === false): seed.id stays undefined because withTools() is skipped;
   //    worker process restarts and retirement must still update and clear runtime.session_pids.
   {
-    const actualPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
-    t.after(() => Object.defineProperty(process, 'platform', actualPlatform))
     Object.defineProperty(process, 'platform', { ...actualPlatform, value: 'win32' })
 
     const n = await startFakeNode(t, { features: ['assistant_pids', 'prefer_running', 'visitor_run'] })
@@ -4775,8 +4776,6 @@ test('assistant worker sessionPid tracks worker.session across platforms, clears
   //    retiring() clears sessionPid, re-acquire republishes the replacement PID, and late events
   //    from the retired worker cannot overwrite or delete the replacement worker's PID.
   {
-    const actualPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
-    t.after(() => Object.defineProperty(process, 'platform', actualPlatform))
     Object.defineProperty(process, 'platform', { ...actualPlatform, value: 'linux' })
 
     const n = await startFakeNode(t, { features: ['assistant_pids', 'prefer_running', 'visitor_run'] })
