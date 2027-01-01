@@ -203,6 +203,15 @@ final class ControlSession {
         case "act", "batch":
             return executeWrite(request)
 
+        case "screen":
+            guard let snapshot = NativeScreenSnapshot.capture() else {
+                return ControlResult(ok: false, op: request.op, code: "screen_unavailable",
+                                     reason: "native screen snapshot unavailable")
+            }
+            var r = ControlResult(ok: true, op: request.op)
+            r.screen = snapshot
+            return r
+
         case "preempt":
             lock.lock()
             let d = arbiter.humanPreempt()
@@ -373,6 +382,27 @@ final class ControlSession {
                                       reason: "mouse-up target is unavailable")
             }
         case .fill:
+            let mode = action.fillMode ?? "type_text"
+            if mode == "set_value" {
+                guard let ref = action.ref, !ref.isEmpty else {
+                    return ActionFailure(code: "element_unavailable", reason: "set_value target has no ref")
+                }
+                lock.lock()
+                let index = treeIndex
+                lock.unlock()
+                guard AXTreeBuilder.setValue(ref: ref, value: action.text ?? "", index: index) else {
+                    return ActionFailure(code: "element_unavailable", reason: "set_value target value is not settable")
+                }
+                return nil
+            }
+            if let ref = action.ref, !ref.isEmpty {
+                lock.lock()
+                let index = treeIndex
+                lock.unlock()
+                guard AXTreeBuilder.focus(ref: ref, index: index) else {
+                    return ActionFailure(code: "element_unavailable", reason: "fill target could not be focused")
+                }
+            }
             if let text = action.text { hid.typeText(text) }
         case .press:
             hid.press(key: action.key ?? "return", modifiers: action.modifiers ?? [])
@@ -453,6 +483,46 @@ final class ControlSession {
         r.queueDepth = d.queueDepth
         if let accepted { r.accepted = accepted }
         return r
+    }
+}
+
+/// Captures the native screen snapshot (running apps and CGWindowList windows) used for protected-screen checks.
+enum NativeScreenSnapshot {
+    static func capture() -> ControlScreen? {
+        guard let info = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        let workspace = NSWorkspace.shared
+        let apps: [ControlScreenApp] = workspace.runningApplications
+            .filter { !$0.isTerminated }
+            .map { app in
+                ControlScreenApp(name: app.localizedName ?? "",
+                                 bundleID: app.bundleIdentifier ?? "",
+                                 pid: Int(app.processIdentifier),
+                                 running: true,
+                                 active: app.isActive)
+            }
+        let total = info.count
+        var windows: [ControlScreenWindow] = []
+        windows.reserveCapacity(total)
+        for (index, entry) in info.enumerated() {
+            guard let windowID = (entry[kCGWindowNumber as String] as? NSNumber)?.intValue,
+                  let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.intValue else { continue }
+            let appName = (entry[kCGWindowOwnerName as String] as? String) ?? ""
+            let title = (entry[kCGWindowName as String] as? String) ?? ""
+            let onScreen = (entry[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
+            let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            var bounds = ControlScreenRect(x: 0, y: 0, width: 0, height: 0)
+            if let raw = entry[kCGWindowBounds as String] as? NSDictionary,
+               let rect = CGRect(dictionaryRepresentation: raw as CFDictionary) {
+                bounds = ControlScreenRect(x: Double(rect.origin.x), y: Double(rect.origin.y),
+                                           width: Double(rect.size.width), height: Double(rect.size.height))
+            }
+            windows.append(ControlScreenWindow(windowID: windowID, appName: appName, title: title, pid: pid,
+                                               onScreen: onScreen, bounds: bounds, layer: layer,
+                                               zIndex: total - index))
+        }
+        return ControlScreen(apps: apps, windows: windows)
     }
 }
 

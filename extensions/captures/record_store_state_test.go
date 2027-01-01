@@ -48,6 +48,8 @@ type statefulRecordHub struct {
 	commitConflictHits int
 	lostReplyCount     int
 	lowerB64Calls      []string
+	upperB64Calls      []string
+	scanRowCounts      []int
 }
 
 func newStatefulRecordHub() *statefulRecordHub {
@@ -102,7 +104,7 @@ func (h *statefulRecordHub) RecordsScan(_ context.Context, p wire.RecordsScanPar
 	if limit <= 0 || limit > ext.RecordScanLimit {
 		return wire.RecordsScanResult{}, ext.ErrRecordInvalid
 	}
-	var lower []byte
+	var lower, upper []byte
 	if p.LowerB64 != "" {
 		decoded, err := base64.StdEncoding.Strict().DecodeString(p.LowerB64)
 		if err != nil || len(decoded) > ext.RecordSortKeyBytes {
@@ -111,13 +113,29 @@ func (h *statefulRecordHub) RecordsScan(_ context.Context, p wire.RecordsScanPar
 		lower = decoded
 		h.lowerB64Calls = append(h.lowerB64Calls, p.LowerB64)
 	}
+	if p.UpperB64 != "" {
+		decoded, err := base64.StdEncoding.Strict().DecodeString(p.UpperB64)
+		if err != nil || len(decoded) > ext.RecordSortKeyBytes {
+			return wire.RecordsScanResult{}, ext.ErrRecordInvalid
+		}
+		upper = decoded
+		h.upperB64Calls = append(h.upperB64Calls, p.UpperB64)
+	}
 	rows := make([]statefulRecord, 0, len(h.rows[p.Collection]))
 	for _, row := range h.rows[p.Collection] {
+		// Mirror the real Hub: Lower is sort_key >= lower (inclusive) and Upper is sort_key < upper (exclusive),
+		// in both sort orders.
 		if lower != nil && bytes.Compare(row.sortKey, lower) < 0 {
+			continue
+		}
+		if upper != nil && bytes.Compare(row.sortKey, upper) >= 0 {
 			continue
 		}
 		rows = append(rows, row)
 	}
+	// Number of rows the storage bound left the scan engine to order, before the sort and page cursor. This lets a
+	// test prove a deep page never re-scans the newer prefix.
+	h.scanRowCounts = append(h.scanRowCounts, len(rows))
 	sort.Slice(rows, func(i, j int) bool {
 		order := bytes.Compare(rows[i].sortKey, rows[j].sortKey)
 		if order == 0 {
@@ -135,10 +153,11 @@ func (h *statefulRecordHub) RecordsScan(_ context.Context, p wire.RecordsScanPar
 	offset := 0
 	if p.Cursor != "" {
 		parts := strings.Split(p.Cursor, "|")
-		if len(parts) != 5 || parts[0] != p.Collection || parts[1] != p.Order || parts[2] != p.LowerB64 {
+		if len(parts) != 6 || parts[0] != p.Collection || parts[1] != p.Order ||
+			parts[2] != p.LowerB64 || parts[3] != p.UpperB64 {
 			return wire.RecordsScanResult{}, ext.ErrRecordInvalid
 		}
-		boundHigh, err := strconv.ParseInt(parts[4], 10, 64)
+		boundHigh, err := strconv.ParseInt(parts[5], 10, 64)
 		if err != nil {
 			return wire.RecordsScanResult{}, ext.ErrRecordInvalid
 		}
@@ -151,7 +170,7 @@ func (h *statefulRecordHub) RecordsScan(_ context.Context, p wire.RecordsScanPar
 			h.cursorConflicts++
 			return wire.RecordsScanResult{}, &ext.Error{Code: "storage_conflict", Message: "snapshot moved"}
 		}
-		offset, err = strconv.Atoi(parts[3])
+		offset, err = strconv.Atoi(parts[4])
 		if err != nil || offset < 0 || offset > len(rows) {
 			return wire.RecordsScanResult{}, ext.ErrRecordInvalid
 		}
@@ -167,7 +186,7 @@ func (h *statefulRecordHub) RecordsScan(_ context.Context, p wire.RecordsScanPar
 	if end < len(rows) {
 		result.HasMore = true
 		result.NextCursor = strings.Join([]string{
-			p.Collection, p.Order, p.LowerB64, strconv.Itoa(end), strconv.FormatInt(currentHigh, 10),
+			p.Collection, p.Order, p.LowerB64, p.UpperB64, strconv.Itoa(end), strconv.FormatInt(currentHigh, 10),
 		}, "|")
 		if p.Cursor == "" && h.invalidateAfterPage > 0 {
 			h.invalidateAfterPage--
@@ -1385,4 +1404,121 @@ func TestHubRecordStoreHistoryPagingDuringConcurrentUpdates(t *testing.T) {
 	// Only a fresh traversal should include the insert. Both must see the update in its original position.
 	checkPages(first.Next, want[HistoryPageSize:])
 	checkPages("", append([]Capture{newer}, want...))
+}
+
+func TestHubRecordStoreHistoryPageScanUpperBoundSkipsNewerPrefix(t *testing.T) {
+	ctx := t.Context()
+	scope := testRecordScope()
+	hub := newStatefulRecordHub()
+	store := newStatefulStore(t, hub)
+	base := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+	const total = 5
+	for i := range total {
+		created := base.Add(time.Duration(i) * time.Minute)
+		insertStatefulCapture(t, store, hub, fmt.Sprintf("cap_bound_%d", i), fmt.Sprintf("op-bound-%05d", i), created)
+	}
+
+	first, err := store.HistoryPage(ctx, scope, "", 2)
+	if err != nil || len(first.Rows) != 2 || first.Next == "" {
+		t.Fatalf("first page=%+v err=%v", first.Rows, err)
+	}
+	if first.Rows[0].ID != "cap_bound_4" || first.Rows[1].ID != "cap_bound_3" {
+		t.Fatalf("first page order = %s,%s", first.Rows[0].ID, first.Rows[1].ID)
+	}
+	if len(hub.upperB64Calls) != 0 || len(hub.scanRowCounts) != 1 || hub.scanRowCounts[0] != total {
+		t.Fatalf("first page must scan the full newest prefix: upper=%v counts=%v", hub.upperB64Calls, hub.scanRowCounts)
+	}
+
+	// The cursor is the last row of page 1 (cap_bound_3). The storage scan must be bounded at that timestamp and must
+	// not even order the newer cap_bound_4 row. The cursor's own timestamp stays inside the exclusive upper so the ID
+	// tie-break can drop cap_bound_3 itself without dropping same-timestamp neighbours.
+	second, err := store.HistoryPage(ctx, scope, first.Next, 2)
+	if err != nil || len(second.Rows) != 2 {
+		t.Fatalf("second page=%+v err=%v", second.Rows, err)
+	}
+	if second.Rows[0].ID != "cap_bound_2" || second.Rows[1].ID != "cap_bound_1" {
+		t.Fatalf("second page order = %s,%s", second.Rows[0].ID, second.Rows[1].ID)
+	}
+	position, err := parseHistoryCursor(first.Next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if position.ID != "cap_bound_3" {
+		t.Fatalf("cursor id = %s, want cap_bound_3", position.ID)
+	}
+	wantUpper := base64.StdEncoding.EncodeToString(captureSortKey(position.CreatedAt.Add(time.Nanosecond)))
+	if len(hub.upperB64Calls) != 1 || hub.upperB64Calls[0] != wantUpper {
+		t.Fatalf("history scan upper = %v, want %s", hub.upperB64Calls, wantUpper)
+	}
+	// Rows left below/at the bound: cap_bound_3, cap_bound_2, cap_bound_1, cap_bound_0. The newer cap_bound_4 is
+	// excluded in storage; the cursor row is then removed by isOlderCapture.
+	if last := hub.scanRowCounts[len(hub.scanRowCounts)-1]; last != 4 {
+		t.Fatalf("deep page storage candidates = %d, want 4 (newer prefix rescanned)", last)
+	}
+
+	third, err := store.HistoryPage(ctx, scope, second.Next, 2)
+	if err != nil || len(third.Rows) != 1 || third.Rows[0].ID != "cap_bound_0" || third.Next != "" {
+		t.Fatalf("last page=%+v err=%v", third.Rows, err)
+	}
+	if last := hub.scanRowCounts[len(hub.scanRowCounts)-1]; last != 2 {
+		t.Fatalf("last page storage candidates = %d, want 2", last)
+	}
+}
+
+func TestHubRecordStoreHistoryPageTiesAcrossPageBoundary(t *testing.T) {
+	ctx := t.Context()
+	scope := testRecordScope()
+	hub := newStatefulRecordHub()
+	store := newStatefulStore(t, hub)
+	created := time.Date(2026, 12, 28, 9, 0, 0, 123456789, time.UTC)
+	ids := []string{"cap_tie_a", "cap_tie_b", "cap_tie_c", "cap_tie_d", "cap_tie_e"}
+	for i, id := range ids {
+		insertStatefulCapture(t, store, hub, id, fmt.Sprintf("op-tie-%05d", i), created)
+	}
+
+	seen := map[CaptureID]struct{}{}
+	var cursor HistoryCursor
+	for page := range 3 {
+		got, err := store.HistoryPage(ctx, scope, cursor, 2)
+		if err != nil {
+			t.Fatalf("page %d: %v", page, err)
+		}
+		for _, row := range got.Rows {
+			if _, dup := seen[row.ID]; dup {
+				t.Fatalf("capture %s returned on two pages", row.ID)
+			}
+			seen[row.ID] = struct{}{}
+		}
+		if page < 2 {
+			if got.Next == "" {
+				t.Fatalf("page %d missing next cursor", page)
+			}
+			cursor = got.Next
+		} else if got.Next != "" {
+			t.Fatalf("last page still has a next cursor: %q", got.Next)
+		}
+	}
+	if len(seen) != len(ids) {
+		t.Fatalf("seen %d captures, want %d (missing or duplicated across pages)", len(seen), len(ids))
+	}
+	for _, id := range ids {
+		if _, ok := seen[CaptureID(id)]; !ok {
+			t.Fatalf("capture %s missing from paged history", id)
+		}
+	}
+
+	// Every row shares the cursor timestamp. The exclusive upper must therefore sit one nanosecond above it
+	// (so all same-timestamp rows reach the scan) and the ID tie-break must drop the already-shown rows.
+	if len(hub.upperB64Calls) != 2 {
+		t.Fatalf("expected an upper bound on both older pages, got %v", hub.upperB64Calls)
+	}
+	for _, encoded := range hub.upperB64Calls {
+		raw, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Compare(raw, captureSortKey(created)) <= 0 {
+			t.Fatalf("upper %x must be strictly greater than the shared timestamp key %x", raw, captureSortKey(created))
+		}
+	}
 }

@@ -51,7 +51,7 @@ func TestUserCheckLeavesEverythingElseAlone(t *testing.T) {
 		"Agent at work":       {sessions: working, want: "running"},
 		"escalated, at work":  {doc: escalated, sessions: working, want: "running"},
 		"a real block": {doc: change(running, func(p *assistantwire.RolePipeline) {
-			if _, err := Decide(p, assistantwire.RolePipelineReceipt{Kind: assistantwire.RoleReceiptBlocked, Summary: "no access"}, now); err != nil {
+			if _, err := decideClean(p, assistantwire.RolePipelineReceipt{Kind: assistantwire.RoleReceiptBlocked, Summary: "no access"}, now); err != nil {
 				t.Fatal(err)
 			}
 		}), want: "blocked"},
@@ -343,7 +343,7 @@ func newUserCheckRun(t *testing.T, ft fataler, seats, rework bool) *userCheckRun
 		{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "notes.md"},
 		{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: devHead},
 	} {
-		if _, err := Decide(p, in, r.now); err != nil {
+		if _, err := decideClean(p, in, r.now); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -424,7 +424,7 @@ func (r *userCheckRun) step(op string) {
 			in = assistantwire.RolePipelineReceipt{StageIndex: r.m.stage, Kind: assistantwire.RoleReceiptBlocked, Summary: "no access"}
 		}
 		r.edit(func(p *assistantwire.RolePipeline) {
-			if _, err := Decide(p, in, r.now); err != nil {
+			if _, err := decideClean(p, in, r.now); err != nil {
 				r.t.Fatal(err)
 			}
 			if kind == "produced" {

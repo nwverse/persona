@@ -104,7 +104,7 @@ func (p *page) actionInbox(ctx context.Context, request *ext.UIRequest) (*wire.A
 	note := request.Values["note"]
 	link := request.Values["link"]
 	space := request.Values["space"]
-	if request.Action != actionSave && draftOversized(note, link) {
+	if request.Action != actionSave && draftOversized(note, link, space) {
 		// A full view would clear the local edits. Older clients cannot patch a single row.
 		warning := wordsFor(request.Locale).text("draft_before_leaving")
 		if request.UIVersion < 5 {
@@ -268,7 +268,7 @@ func (p *page) inboxView(ctx context.Context, locale string, state pageState, no
 	if problem != "" {
 		problemText = words.text(problem)
 	}
-	if draftOversized(note, link) {
+	if draftOversized(note, link, space) {
 		warning := words.text("draft_too_large")
 		if problemText == "" {
 			problemText = warning
@@ -331,8 +331,10 @@ func (p *page) inboxView(ctx context.Context, locale string, state pageState, no
 	return view, nil
 }
 
-func draftOversized(note, link string) bool {
-	return utf8.RuneCountInString(note) > fieldValueMost || utf8.RuneCountInString(link) > fieldValueMost
+func draftOversized(note, link, space string) bool {
+	return utf8.RuneCountInString(note) > fieldValueMost ||
+		utf8.RuneCountInString(link) > fieldValueMost ||
+		utf8.RuneCountInString(space) > fieldValueMost
 }
 
 func boundedFieldValue(value string) string {

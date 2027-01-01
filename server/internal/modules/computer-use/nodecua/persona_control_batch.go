@@ -8,12 +8,14 @@ package nodecua
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/protectedapps"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -148,6 +150,17 @@ func (s *controlService) executeBatch(ctx context.Context, req proto.PersonaCont
 				Code: code, Reason: failReason, TreeRevision: state.treeRevision, LeaseEpoch: d.LeaseEpoch,
 			})
 			break
+		}
+		if guardAct := batchStepWriteAction(step, prevFailed); guardAct != nil {
+			if code, reason := s.batchProtectedScreen(ctx, req, guardAct); code != "" {
+				halted = true
+				failCode, failReason = code, reason
+				receipts = append(receipts, proto.ControlBatchStepReceipt{
+					Index: i, ID: step.ID, Kind: step.Kind, Status: proto.ControlBatchStatusFailed,
+					Code: code, Reason: reason, TreeRevision: state.treeRevision, LeaseEpoch: req.LeaseEpoch,
+				})
+				break
+			}
 		}
 		if step.Kind == proto.ControlBatchKindRecover {
 			if !prevFailed {
@@ -334,13 +347,102 @@ func resolveBatchSecrets(secrets *proto.ComputerSecretFill, batch *proto.Control
 
 func collectControlBatchFillActions(steps []proto.ControlBatchStep, out *[]proto.PersonaControlAction) {
 	for _, step := range steps {
-		if step.Action != nil && step.Action.Op == "fill" {
+		if step.Action != nil && step.Action.Op == "fill" && step.Action.FillMode == proto.ControlFillModeSecret {
 			*out = append(*out, *step.Action)
 		}
 		if step.Fallback != nil {
 			collectControlBatchFillActions([]proto.ControlBatchStep{*step.Fallback}, out)
 		}
 	}
+}
+
+// batchStepWriteAction returns the write primitive a step will execute (an act step, or a recover fallback act
+// that will run because the previous step failed). Read-only find/wait/assert steps return nil.
+func batchStepWriteAction(step proto.ControlBatchStep, prevFailed bool) *proto.PersonaControlAction {
+	switch step.Kind {
+	case proto.ControlBatchKindAct:
+		return step.Action
+	case proto.ControlBatchKindRecover:
+		if prevFailed && step.Fallback != nil && step.Fallback.Kind == proto.ControlBatchKindAct {
+			return step.Fallback.Action
+		}
+	}
+	return nil
+}
+
+// batchProtectedScreen re-reads the native screen snapshot before a batch write step and applies the native
+// protected-screen rules. Any protected UI on screen or frontmost, or an unreadable snapshot, halts fail-closed with
+// the protected_app code.
+func (s *controlService) batchProtectedScreen(ctx context.Context, req proto.PersonaControlRequest, act *proto.PersonaControlAction) (string, string) {
+	screenReq := proto.PersonaControlRequest{Op: "screen", Session: req.Session}
+	resp, _, err := s.callHelper(ctx, screenReq)
+	if err != nil {
+		return controlCodeProtected, "protected screen could not be verified: " + err.Error()
+	}
+	if resp == nil || !resp.OK || resp.Screen == nil {
+		reason := "protected screen could not be verified"
+		if resp != nil {
+			if resp.Code != "" {
+				reason += " (" + resp.Code + ")"
+			}
+			if resp.Reason != "" {
+				reason += ": " + resp.Reason
+			}
+		}
+		return controlCodeProtected, reason
+	}
+	var snap struct {
+		Apps    []protectedapps.App    `json:"apps"`
+		Windows []protectedapps.Window `json:"windows"`
+	}
+	raw, err := json.Marshal(resp.Screen)
+	if err != nil {
+		return controlCodeProtected, "protected screen could not be verified: " + err.Error()
+	}
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return controlCodeProtected, "protected screen could not be verified: " + err.Error()
+	}
+	tool, args := batchActionGuardJSON(req, act)
+	if v := protectedapps.NativeCheck("this Mac", snap.Apps, snap.Windows, tool, args); v.Why != "" {
+		return controlCodeProtected, v.Why
+	}
+	return "", ""
+}
+
+// batchActionGuardJSON converts one native write primitive into the protectedapps action shape for NativeCheck.
+func batchActionGuardJSON(req proto.PersonaControlRequest, act *proto.PersonaControlAction) (string, json.RawMessage) {
+	args := map[string]any{}
+	if req.App != "" {
+		args["app"] = req.App
+	}
+	if req.PID != 0 {
+		args["pid"] = req.PID
+	}
+	if req.WindowID != 0 {
+		args["window_id"] = req.WindowID
+	}
+	tool := act.Op
+	switch act.Op {
+	case "fill":
+		if act.FillMode == proto.ControlFillModeSetValue {
+			tool = "set_value"
+		} else {
+			tool = "type_text"
+		}
+	case "press":
+		tool = "press_key"
+		args["key"] = act.Key
+	case "scroll":
+		args["direction"] = act.Direction
+		args["amount"] = act.Amount
+	case "click", "double_click", "right_click", "focus":
+		if act.X != 0 || act.Y != 0 {
+			args["x"] = act.X
+			args["y"] = act.Y
+		}
+	}
+	raw, _ := json.Marshal(args)
+	return tool, raw
 }
 
 func (s *controlService) executeBatchStep(ctx context.Context, state *batchExecState, step proto.ControlBatchStep) batchStepOutcome {
@@ -423,19 +525,20 @@ func (s *controlService) batchAct(ctx context.Context, state *batchExecState, st
 		}
 		act.Ref = ref
 	}
-	if act.Op == "fill" && act.Text == "" {
-		// The fill action may reference a find binding ($id) while the ticket was issued for that raw binding, or it
-		// may name the resolved element ref directly. Match both, then consume once so the value cannot be replayed.
-		v := state.secrets[rawRef]
-		if v == "" {
-			v = state.secrets[act.Ref]
+	if act.Op == "fill" && act.FillMode == proto.ControlFillModeSecret {
+		// Explicit secret-ticket fills only: plain type_text and set_value (including an empty value) never reach
+		// this branch. Match the raw find binding ($id) or the resolved ref, then consume once so it cannot replay.
+		v, ok := state.secrets[rawRef]
+		if !ok || v == "" {
+			v, ok = state.secrets[act.Ref]
 		}
-		if v == "" {
+		if !ok || v == "" {
 			return batchStepOutcome{code: "secret_unavailable", reason: "no approved value for target element"}
 		}
 		delete(state.secrets, rawRef)
 		delete(state.secrets, act.Ref)
 		act.Text = v
+		act.FillMode = proto.ControlFillModeTypeText
 	}
 	d := s.arbiter.BeginAction(state.req.LeaseEpoch, state.req.ApprovalRevision, state.treeRevision,
 		state.target, state.req.App, state.req.PID, state.req.WindowID, act)

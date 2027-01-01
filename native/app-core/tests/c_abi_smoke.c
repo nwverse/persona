@@ -2288,6 +2288,54 @@ done:
     jfree(doc);
 }
 
+/* ---------- side-session placement, root states and card destinations ---------- */
+
+static void check_side_fold(const char *fixtures, const char *manifest_path) {
+    const char *domain = "side-fold";
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/side-fold/cases.json", fixtures);
+    JValue *doc = load_json(path), *cases = jget(doc, "cases"), *names = load_json(manifest_path);
+    long version = -1;
+    if (!jint(jget(doc, "version"), &version) || version != 1 || jcount(cases) != 15 || jcount(names) != 15) {
+        fail(domain, "manifest", "version or count differs");
+        jfree(doc);
+        jfree(names);
+        return;
+    }
+    const char *seen[15];
+    size_t count = 0, matched = 0;
+    for (size_t i = 0; i < 15; i++) {
+        JValue *c = jat(cases, i);
+        const char *name = jstr(jget(c, "name")), *pinned = jstr(jat(names, i));
+        if (!name || !*name || !pinned || strcmp(name, pinned) || manifest_has(seen, count, name)) {
+            fail(domain, "manifest", "case name, uniqueness or order differs");
+            continue;
+        }
+        seen[count++] = name;
+        JValue *actual = project_case(persona_core_project_side_fold, jget(c, "input"));
+        JValue *expected = jget(c, "expected");
+        if (!actual || !expected || !jequal(actual, expected)) {
+            fail(domain, name, "fold, rows or cards differ");
+        } else {
+            matched++;
+            JValue *wrong = jclone(expected);
+            if (!jset(jat(jget(wrong, "rows"), 0), "state", jstring("wrong")) || jequal(actual, wrong)) {
+                fail(domain, name, "wrong row state not detected");
+            }
+            jfree(wrong);
+        }
+        jfree(actual);
+    }
+    if (matched != 15) fail(domain, "cases", "incomplete replay");
+    printf("c-abi: side-fold/cases.json %zu/15 results\n", matched);
+    jfree(names);
+    jfree(doc);
+    expect_empty(persona_core_project_side_fold, domain, "invalid_utf8", "\xff");
+    expect_empty(persona_core_project_side_fold, domain, "invalid_json", "not JSON");
+    expect_empty(persona_core_project_side_fold, domain, "missing_input", "{}");
+    expect_empty(persona_core_project_side_fold, domain, "positional_array", "[[],[],false]");
+}
+
 /* ---------- session search: one shared inventory and clock, one query at a time ---------- */
 
 static void check_search_web_compat(const char *fixtures) {
@@ -2953,10 +3001,10 @@ static void check_storage(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 11) {
+    if (argc != 12) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
-                        "<fold summary manifest> <deep links manifest> <card actions manifest>\n");
+                        "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -2971,6 +3019,7 @@ int main(int argc, char **argv) {
         "inbox/item_state.json", "inbox/hub_order.json", "inbox/sections.json", "inbox/filters.json", "inbox/agents.json",
         "inbox/ties.json", "inbox/status.json", "inbox/bar.json", "inbox/bar_landing.json", "inbox/bar_search.json",
         "sidebar-chats/cases.json", "fold-changes/cases.json", "fold-sources/cases.json", "deep-links/cases.json", "deep-links/owner-paths.json",
+        "side-fold/cases.json",
         "card-actions/cases.json", "card-actions/leader-and-review.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
@@ -3000,8 +3049,9 @@ int main(int argc, char **argv) {
     check_fold_summary(argv[1], fold_names, "fold-sources", "sources", 11, persona_core_project_fold_sources);
     jfree(fold_names);
     check_deep_links(argv[1], argv[9]);
+    check_side_fold(argv[1], argv[10]);
     check_owner_paths(argv[1]);
-    check_card_actions(argv[1], argv[10]);
+    check_card_actions(argv[1], argv[11]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();
@@ -3020,6 +3070,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, sidebar-chats 39, fold changes 13, fold sources 11, deep-links 28+4+78+12, card-actions 33+4, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, sidebar-chats 39, fold changes 13, fold sources 11, deep-links 28+4+78+12, side-fold 15, card-actions 33+4, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }

@@ -234,8 +234,7 @@ func validatePermissionPolicyPatch(patch *permissionPolicyPatch) error {
 			if item.Tier == nil && item.Scope == nil {
 				return fmt.Errorf("permission_policy personal %s must name a tier or scope", named.name)
 			}
-			if item.Scope != nil && item.Scope.PerTransactionCapCents == nil && item.Scope.DailyCapCents == nil &&
-				item.Scope.AllowedMerchants == nil && item.Scope.AllowedChannels == nil && item.Scope.AllowedRecipients == nil {
+			if item.Scope != nil && scopeLimitsPatchEmpty(*item.Scope) && item.Tier == nil {
 				return fmt.Errorf("permission_policy personal %s scope must name at least one field", named.name)
 			}
 			if item.Tier != nil && !item.Tier.Valid() {
@@ -288,6 +287,9 @@ func resolvePermissionPolicy(patch permissionPolicyPatch, current modelwire.Poli
 		return preset, nil
 	}
 	next := permissionmodel.ClonePolicy(current)
+	if isFullPolicyDocument(patch) {
+		next = modelwire.Policy{}
+	}
 	if patch.Trigger != nil {
 		if patch.Trigger.AutomationTier != nil {
 			next.Trigger.AutomationTier = *patch.Trigger.AutomationTier
@@ -337,6 +339,43 @@ func cloneRules(rules []modelwire.AutomationRuleSpec) []modelwire.AutomationRule
 	return out
 }
 
+// scopeLimitsPatchEmpty reports whether a scope object names none of the five scope fields.
+func scopeLimitsPatchEmpty(scope scopeLimitsPatch) bool {
+	return scope.PerTransactionCapCents == nil && scope.DailyCapCents == nil &&
+		scope.AllowedMerchants == nil && scope.AllowedChannels == nil && scope.AllowedRecipients == nil
+}
+
+// isFullPolicyDocument reports whether patch carries every block and domain of a complete 3+1 policy
+// document as serialized by modelwire.Policy. A complete document replaces the stored policy so omitted
+// optional members (empty scopes, rules, allowed actions and vault targets) cannot retain stale values.
+func isFullPolicyDocument(patch permissionPolicyPatch) bool {
+	if patch.Trigger == nil || patch.Trigger.AutomationTier == nil || patch.Trigger.ExternalTier == nil {
+		return false
+	}
+	if patch.Workspace == nil || patch.Workspace.Tier == nil || !patch.Workspace.ConfirmHighRiskChanges.Set() {
+		return false
+	}
+	if patch.Personal == nil || patch.Credentials == nil {
+		return false
+	}
+	for _, item := range []*personalDomainPolicyPatch{
+		patch.Personal.MoneySpending, patch.Personal.HealthPrivacy, patch.Personal.SpeakingAsOwner,
+	} {
+		if item == nil || item.Tier == nil || item.Scope == nil {
+			return false
+		}
+	}
+	for _, item := range []*credentialDomainPolicyPatch{
+		patch.Credentials.PasswordsLogin, patch.Credentials.SecondFactor,
+		patch.Credentials.DevicePhysicalLock, patch.Credentials.PolicySettingsMutation,
+	} {
+		if item == nil || item.Tier == nil {
+			return false
+		}
+	}
+	return true
+}
+
 func applyPersonalPatch(dst *modelwire.PersonalDomainPolicy, patch *personalDomainPolicyPatch) {
 	if patch == nil {
 		return
@@ -344,22 +383,27 @@ func applyPersonalPatch(dst *modelwire.PersonalDomainPolicy, patch *personalDoma
 	if patch.Tier != nil {
 		dst.Tier = *patch.Tier
 	}
-	if patch.Scope != nil {
-		if patch.Scope.PerTransactionCapCents != nil {
-			dst.Scope.PerTransactionCapCents = *patch.Scope.PerTransactionCapCents
-		}
-		if patch.Scope.DailyCapCents != nil {
-			dst.Scope.DailyCapCents = *patch.Scope.DailyCapCents
-		}
-		if patch.Scope.AllowedMerchants != nil {
-			dst.Scope.AllowedMerchants = slices.Clone(*patch.Scope.AllowedMerchants)
-		}
-		if patch.Scope.AllowedChannels != nil {
-			dst.Scope.AllowedChannels = slices.Clone(*patch.Scope.AllowedChannels)
-		}
-		if patch.Scope.AllowedRecipients != nil {
-			dst.Scope.AllowedRecipients = slices.Clone(*patch.Scope.AllowedRecipients)
-		}
+	if patch.Scope == nil {
+		return
+	}
+	if scopeLimitsPatchEmpty(*patch.Scope) {
+		dst.Scope = modelwire.ScopeLimits{}
+		return
+	}
+	if patch.Scope.PerTransactionCapCents != nil {
+		dst.Scope.PerTransactionCapCents = *patch.Scope.PerTransactionCapCents
+	}
+	if patch.Scope.DailyCapCents != nil {
+		dst.Scope.DailyCapCents = *patch.Scope.DailyCapCents
+	}
+	if patch.Scope.AllowedMerchants != nil {
+		dst.Scope.AllowedMerchants = slices.Clone(*patch.Scope.AllowedMerchants)
+	}
+	if patch.Scope.AllowedChannels != nil {
+		dst.Scope.AllowedChannels = slices.Clone(*patch.Scope.AllowedChannels)
+	}
+	if patch.Scope.AllowedRecipients != nil {
+		dst.Scope.AllowedRecipients = slices.Clone(*patch.Scope.AllowedRecipients)
 	}
 }
 
@@ -397,9 +441,9 @@ func PermissionPolicyEscalates(current, next modelwire.Policy) bool {
 	if addsRules(current.Trigger.AutomationRules, next.Trigger.AutomationRules) {
 		return true
 	}
-	if personalEscalates(current.Personal.MoneySpending, next.Personal.MoneySpending) ||
-		personalEscalates(current.Personal.HealthPrivacy, next.Personal.HealthPrivacy) ||
-		personalEscalates(current.Personal.SpeakingAsOwner, next.Personal.SpeakingAsOwner) {
+	if personalEscalates(modelwire.OutwardMoneySpending, current.Personal.MoneySpending, next.Personal.MoneySpending) ||
+		personalEscalates(modelwire.OutwardHealthPrivacy, current.Personal.HealthPrivacy, next.Personal.HealthPrivacy) ||
+		personalEscalates(modelwire.OutwardSpeakingAsOwner, current.Personal.SpeakingAsOwner, next.Personal.SpeakingAsOwner) {
 		return true
 	}
 	return credentialEscalates(current.Credentials.PasswordsLogin, next.Credentials.PasswordsLogin) ||
@@ -496,18 +540,96 @@ func addsRules(current, next []modelwire.AutomationRuleSpec) bool {
 	return false
 }
 
-func personalEscalates(current, next modelwire.PersonalDomainPolicy) bool {
+// Cap guard acceptance classes for money_spending scope limits.
+const (
+	capReject = iota
+	capZero
+	capPositive
+)
+
+// capAcceptanceOf classifies the amount pair accepted by the money_spending cap guard in
+// permissionmodel.Evaluate: positive caps accept zero and bounded amounts, zero caps accept only
+// zero amount and zero daily spend, and one non-positive cap rejects every target.
+func capAcceptanceOf(scope modelwire.ScopeLimits) int {
+	per, daily := scope.PerTransactionCapCents, scope.DailyCapCents
+	switch {
+	case per > 0 && daily > 0:
+		return capPositive
+	case per <= 0 && daily <= 0:
+		return capZero
+	default:
+		return capReject
+	}
+}
+
+// capsWiden reports whether next accepts any amount pair that current rejects.
+func capsWiden(current, next modelwire.ScopeLimits) bool {
+	switch capAcceptanceOf(current) {
+	case capReject:
+		return capAcceptanceOf(next) != capReject
+	case capZero:
+		return capAcceptanceOf(next) == capPositive
+	default:
+		if capAcceptanceOf(next) != capPositive {
+			return false
+		}
+		return next.PerTransactionCapCents > current.PerTransactionCapCents ||
+			next.DailyCapCents > current.DailyCapCents
+	}
+}
+
+// allowlistWidens reports whether changing the applicable allowlists for sub can accept a target
+// that current rejects. Adding a pattern can widen matches. Clearing a configured allowlist makes
+// the evaluator stop failing closed on targets that omit that field, so it widens whenever another
+// applicable allowlist remains configured; clearing every allowlist stays fail-closed.
+func allowlistWidens(sub modelwire.OutwardSubDomain, current, next modelwire.ScopeLimits) bool {
+	type dimension struct {
+		current, next []string
+	}
+	var dims []dimension
+	switch sub {
+	case modelwire.OutwardMoneySpending:
+		dims = []dimension{
+			{current.AllowedMerchants, next.AllowedMerchants},
+			{current.AllowedRecipients, next.AllowedRecipients},
+		}
+	case modelwire.OutwardHealthPrivacy, modelwire.OutwardSpeakingAsOwner:
+		dims = []dimension{
+			{current.AllowedChannels, next.AllowedChannels},
+			{current.AllowedRecipients, next.AllowedRecipients},
+		}
+	default:
+		return true
+	}
+	otherConfiguredNext := false
+	for _, d := range dims {
+		if len(d.next) > 0 {
+			otherConfiguredNext = true
+			break
+		}
+	}
+	for _, d := range dims {
+		if addsStrings(d.current, d.next) {
+			return true
+		}
+		if len(d.current) > 0 && len(d.next) == 0 && otherConfiguredNext {
+			return true
+		}
+	}
+	return false
+}
+
+func personalEscalates(sub modelwire.OutwardSubDomain, current, next modelwire.PersonalDomainPolicy) bool {
 	if personalRank(next.Tier) > personalRank(current.Tier) {
 		return true
 	}
 	if next.Tier != modelwire.PersonalAutoWithinScope || current.Tier != modelwire.PersonalAutoWithinScope {
 		return false
 	}
-	return next.Scope.PerTransactionCapCents > current.Scope.PerTransactionCapCents ||
-		next.Scope.DailyCapCents > current.Scope.DailyCapCents ||
-		addsStrings(current.Scope.AllowedMerchants, next.Scope.AllowedMerchants) ||
-		addsStrings(current.Scope.AllowedChannels, next.Scope.AllowedChannels) ||
-		addsStrings(current.Scope.AllowedRecipients, next.Scope.AllowedRecipients)
+	if sub == modelwire.OutwardMoneySpending && capsWiden(current.Scope, next.Scope) {
+		return true
+	}
+	return allowlistWidens(sub, current.Scope, next.Scope)
 }
 
 func credentialEscalates(current, next modelwire.CredentialDomainPolicy) bool {
@@ -675,6 +797,6 @@ func init() {
 			"requires explicit owner confirmation; legacy permission_tier and orchestration_policy stay readable for rolling upgrades.",
 		Value: `{"preset":"strict_control|developer_velocity|full_custody"} or {"trigger":{...},"workspace":{...},"personal":{...},"credentials":{...}}`,
 		Scope: assistantwire.SettingScopeAccount, Exposure: assistantwire.SettingExposureAdvanced,
-		Risk: assistantwire.SettingRiskHigh, Default: "preset:custom",
+		Risk: assistantwire.SettingRiskHigh, Default: "policy:custom",
 	}})
 }

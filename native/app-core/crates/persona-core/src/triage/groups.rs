@@ -72,7 +72,10 @@ fn components(keys: &[Vec<String>], include_plan: bool, side: impl Fn(usize) -> 
             parent[current] = root(&mut parent, other);
         }
     }
-    (0..keys.len()).map(|i| root(&mut parent, i)).collect()
+    for i in 0..parent.len() {
+        parent[i] = root(&mut parent, i);
+    }
+    parent
 }
 
 /// An initial failure needs a replacement; it cannot be one. The legacy hub's projection.Facts
@@ -164,9 +167,10 @@ fn partition(todos: &[&Todo], keys: &[Vec<String>], sessions: &Sessions<'_>, now
         (!t.open_concern()).then(|| placed[i].side(t, policy))
     });
     let mut result = Groups::default();
-    let mut rows = HashMap::<usize, Vec<usize>>::new();
+    // Roots are dense indices into the snapshot. No second hash table or per-group lookup is needed.
+    let mut rows = vec![Vec::new(); todos.len()];
     for (i, root) in roots.into_iter().enumerate() {
-        rows.entry(root).or_default().push(i);
+        rows[root].push(i);
         // Count individual placements, even when a more urgent sibling leads a different section.
         let d = &placed[i];
         match d.section {
@@ -177,8 +181,8 @@ fn partition(todos: &[&Todo], keys: &[Vec<String>], sessions: &Sessions<'_>, now
             _ => result.open += 1,
         }
     }
-    let mut ordered = Vec::with_capacity(rows.len());
-    for mut row in rows.into_values() {
+    let mut ordered = Vec::with_capacity(rows.iter().filter(|row| !row.is_empty()).count());
+    for mut row in rows.into_iter().filter(|row| !row.is_empty()) {
         row.sort_unstable_by_key(|&i| {
             let d = &placed[i];
             (d.section, d.rule == Rule::Superseded, Reverse(d.last), &todos[i].id)

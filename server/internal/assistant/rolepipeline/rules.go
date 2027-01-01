@@ -182,10 +182,12 @@ func Normalize(todoID string, title string, in assistantwire.RolePipelineStartRe
 	if rounds < 0 || rounds > reworksMost {
 		return nil, fmt.Errorf("%w: max_rework_rounds must be 0 to %d", ErrInvalid, reworksMost)
 	}
-	return &assistantwire.RolePipeline{
+	p := &assistantwire.RolePipeline{
 		TodoID: assistantwire.RolePipelineTodoID(todoID), Title: title, Stages: stages, MaxReworkRounds: rounds,
 		State: assistantwire.RolePipelineRunning, Current: 0, CreatedAt: now, UpdatedAt: now,
-	}, nil
+	}
+	p.ReviewByInstructions = !in.HoldReviews && PureReadOnly(p)
+	return p, nil
 }
 
 // Decide is the pure progression rule: contract, then pass, rework or wait. It appends the attempt and returns what
@@ -236,6 +238,10 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 		p.UpdatedAt = now
 		decision.State, decision.Reason = p.State, "blocked"
 		return decision, nil
+	}
+	if in.Supervisor == "" && len(withheldPasses(p)) > 0 {
+		// The reviewer had its say, and the stage is the supervisor's or waits for a new review.
+		return refuse("this review already gave a pass that does not count")
 	}
 	if stage.Contract.Commit {
 		if !fullCommitID(in.Head) {
@@ -297,8 +303,22 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 		decision.State, decision.ReworkRound = p.State, p.ReworkRounds
 		return decision, nil
 	}
+	fault, note := judgePass(p, in)
+	if fault != "" {
+		attempt.Reason = passWithheldPrefix + fault
+		if in.Supervisor != "" { // it can look again and answer again; nothing is lost
+			return refuse(attempt.Reason)
+		}
+		// The opinion stays on record, and nothing in the checkout is touched: the supervisor decides what becomes of it.
+		p.Attempts = appendAttempt(p.Attempts, attempt)
+		p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now
+		p.HandoffPending = false
+		p.UpdatedAt = now
+		decision.State, decision.Reason, decision.Withheld = p.State, attempt.Reason, true
+		return decision, nil
+	}
 	// Passed this stage.
-	attempt.Accepted = true
+	attempt.Accepted, attempt.CheckoutNote, decision.CheckoutNote = true, note, note
 	p.Attempts = appendAttempt(p.Attempts, attempt)
 	if stage.Contract.Commit && !stage.Contract.Verdict {
 		p.StageHeads = ensureStageHeads(p.StageHeads, len(p.Stages))
@@ -338,22 +358,8 @@ func ensureStageHeads(heads []string, n int) []string {
 // LastProducedHead is the newest accepted commit from a stage that produces one (commit without a verdict). A
 // reviewing or verifying stage may name only that commit.
 func LastProducedHead(p *assistantwire.RolePipeline) string {
-	for i := len(p.Attempts) - 1; i >= 0; i-- {
-		a := p.Attempts[i]
-		if !a.Accepted || a.Head == "" || a.StageIndex >= len(p.Stages) {
-			continue
-		}
-		st := p.Stages[a.StageIndex]
-		if st.Contract.Commit && !st.Contract.Verdict {
-			return a.Head
-		}
-	}
-	for i := len(p.StageHeads) - 1; i >= 0; i-- {
-		if i < len(p.Stages) && p.StageHeads[i] != "" && p.Stages[i].Contract.Commit && !p.Stages[i].Contract.Verdict {
-			return p.StageHeads[i]
-		}
-	}
-	return ""
+	head, _ := lastProduced(p)
+	return head
 }
 
 // PrepareHotSwap validates a hot-swap request against the pipeline and roles and applies the stage's role change.

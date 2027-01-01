@@ -4,6 +4,10 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/permissionmodel"
+	"github.com/nwverse/persona/server/internal/permissionmodel/modelwire"
 )
 
 func TestPortableSettings(t *testing.T) {
@@ -78,6 +82,84 @@ func TestCredentialBoundaries(t *testing.T) {
 	raw, err := json.Marshal([]any{profile.routines, profile.models, profile.layout, profile.checklist()})
 	if err != nil || strings.Contains(string(raw), "hidden") || !strings.Contains(string(raw), "personal-api") || !strings.Contains(string(raw), "unread") || !strings.Contains(string(raw), "feed") {
 		t.Fatalf("bad projection: %s", raw)
+	}
+}
+
+func policyBoolPtr(v bool) *bool { return &v }
+
+func TestPermissionPolicyExportRestoreRoundTrip(t *testing.T) {
+	strict, _ := permissionmodel.Preset(modelwire.PresetStrictControl)
+	dev, _ := permissionmodel.Preset(modelwire.PresetDeveloperVelocity)
+	custody, _ := permissionmodel.Preset(modelwire.PresetFullCustody)
+	custom := permissionmodel.DeveloperVelocityPreset()
+	custom.Trigger.AutomationRules = []modelwire.AutomationRuleSpec{{
+		ID: "r1", Source: "webhook", AllowedActions: []string{"read"}, TargetAllowlist: []string{"repo/*"},
+	}}
+	custom.Trigger.ExternalAllowedActions = []string{"send"}
+	custom.Personal.MoneySpending = modelwire.PersonalDomainPolicy{Tier: modelwire.PersonalAutoWithinScope,
+		Scope: modelwire.ScopeLimits{PerTransactionCapCents: 500, DailyCapCents: 1000,
+			AllowedMerchants: []string{"shop.example"}, AllowedRecipients: []string{"me@example.com"}}}
+	custom.Personal.HealthPrivacy = modelwire.PersonalDomainPolicy{Tier: modelwire.PersonalAutoWithinScope,
+		Scope: modelwire.ScopeLimits{AllowedChannels: []string{"clinic.example"}}}
+	custom.Personal.SpeakingAsOwner = modelwire.PersonalDomainPolicy{Tier: modelwire.PersonalAutoWithinScope,
+		Scope: modelwire.ScopeLimits{AllowedChannels: []string{"chat.example"}}}
+	custom.Credentials.PasswordsLogin = modelwire.CredentialDomainPolicy{Tier: modelwire.CredentialManagedVaultAutoFill,
+		AllowedVaultTargets: []string{"vault://login/*"}}
+	customEmpty := permissionmodel.DefaultPolicy()
+	customEmpty.Personal.MoneySpending = modelwire.PersonalDomainPolicy{Tier: modelwire.PersonalAutoWithinScope}
+	customEmpty.Personal.SpeakingAsOwner = modelwire.PersonalDomainPolicy{Tier: modelwire.PersonalFullDelegation}
+
+	stale := custom
+	stale.Trigger.AutomationRules = []modelwire.AutomationRuleSpec{{
+		ID: "stale", Source: "schedule", AllowedActions: []string{"write"}, TargetAllowlist: []string{"repo/stale"},
+	}}
+	stale.Trigger.ExternalAllowedActions = []string{"write"}
+	stale.Personal.MoneySpending.Scope.AllowedChannels = []string{"stale.example"}
+	stale.Personal.SpeakingAsOwner.Scope.AllowedRecipients = []string{"stale@example.com"}
+	stale.Credentials.PasswordsLogin.AllowedVaultTargets = []string{"vault://stale/*"}
+
+	for _, tc := range []struct {
+		name   string
+		policy modelwire.Policy
+		preset modelwire.PresetName
+	}{
+		{"strict_control", strict, modelwire.PresetStrictControl},
+		{"developer_velocity", dev, modelwire.PresetDeveloperVelocity},
+		{"full_custody", custody, modelwire.PresetFullCustody},
+		{"custom_scoped", custom, modelwire.PresetCustom},
+		{"custom_empty_scope", customEmpty, modelwire.PresetCustom},
+	} {
+		raw, err := json.Marshal(tc.policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stored any
+		if err := json.Unmarshal(raw, &stored); err != nil {
+			t.Fatal(err)
+		}
+		profile := newProfile()
+		profile.setting("assistant", map[string]any{"permission_policy": stored, "launcher": "claude"})
+		entry, ok := profile.preferences["assistant.permission_policy"].(map[string]any)
+		if !ok || entry["description"] == "" || entry["value"] == nil {
+			t.Fatalf("%s: exported permission_policy missing: %+v", tc.name, profile.preferences)
+		}
+		exported, err := json.Marshal(entry["value"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(exported), `"scope"`) {
+			t.Fatalf("%s: exported policy lost personal scope: %s", tc.name, exported)
+		}
+		restored, code, err := permissions.ValidatePermissionPolicyHTTP(exported, policyBoolPtr(true), stale)
+		if err != nil || code != "" {
+			t.Fatalf("%s: exported policy rejected on restore: code=%q err=%v\n%s", tc.name, code, err, exported)
+		}
+		if !permissionmodel.EqualPolicy(restored, tc.policy) {
+			t.Fatalf("%s: restored policy drifted:\ngot=%+v\nwant=%+v", tc.name, restored, tc.policy)
+		}
+		if preset := permissionmodel.MatchingPreset(restored); preset != tc.preset {
+			t.Fatalf("%s: restored preset %q, want %q", tc.name, preset, tc.preset)
+		}
 	}
 }
 

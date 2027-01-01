@@ -137,6 +137,27 @@ type PersonaControlRequest struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+// ControlFillMode is the closed set of fill semantics. Plain type_text focuses its target and types text; set_value
+// replaces the target field's value (including clearing it with an empty string); secret marks a fill whose text is
+// resolved on the node from a one-time fill ticket. Empty is accepted as the legacy type_text default.
+type ControlFillMode string
+
+const (
+	ControlFillModeTypeText ControlFillMode = "type_text"
+	ControlFillModeSetValue ControlFillMode = "set_value"
+	ControlFillModeSecret   ControlFillMode = "secret"
+)
+
+// Valid reports whether m is one of the closed fill modes (empty means legacy type_text).
+func (m ControlFillMode) Valid() bool {
+	switch m {
+	case "", ControlFillModeTypeText, ControlFillModeSetValue, ControlFillModeSecret:
+		return true
+	default:
+		return false
+	}
+}
+
 // PersonaControlAction is one typed batch primitive. The DSL is deliberately narrow: no arbitrary script runtime in
 // PR1; each op maps directly to a Persona Input HID/AX primitive. Text values are never logged; secrets arrive through
 // the existing zero-plaintext fill ticket (ComputerSecretFill) rather than this field.
@@ -149,6 +170,8 @@ type PersonaControlAction struct {
 	Y   int    `json:"y,omitempty"`
 	// Text is for fill; callers must not put approved secrets here (use the fill ticket).
 	Text string `json:"text,omitempty"`
+	// FillMode distinguishes type_text, set_value and secret-ticket fills. Only meaningful for op fill.
+	FillMode ControlFillMode `json:"fill_mode,omitempty"`
 	// Key is a named key (e.g. "return", "tab", "escape", "cmd+c").
 	Key string `json:"key,omitempty"`
 	// Button: left | right | middle.
@@ -534,8 +557,14 @@ func validateControlBatchAction(a *PersonaControlAction) error {
 		if strings.TrimSpace(a.Ref) == "" {
 			return errors.New("fill requires ref")
 		}
+		if !a.FillMode.Valid() {
+			return fmt.Errorf("unsupported fill_mode %q", a.FillMode)
+		}
+		if a.FillMode == ControlFillModeSecret && a.Text != "" {
+			return errors.New("secret fill must not carry raw text")
+		}
 		if a.Key != "" || a.Direction != "" || a.Amount != 0 {
-			return errors.New("fill accepts only ref, text and modifiers")
+			return errors.New("fill accepts only ref, text, fill_mode and modifiers")
 		}
 	case "press":
 		if strings.TrimSpace(a.Key) == "" {
@@ -637,6 +666,55 @@ type PersonaControlTree struct {
 	Elements []PersonaControlElement `json:"elements,omitempty"`
 	Removed  []string                `json:"removed,omitempty"`
 	Changed  []string                `json:"changed,omitempty"`
+	// Window is the resolved target window's global origin, point size and display scale (pixels per point). It is
+	// additive: older helpers omit it, and the hub fails closed on coordinate writes that cannot be mapped safely.
+	Window *PersonaControlWindow `json:"window,omitempty"`
+}
+
+// PersonaControlWindow is the resolved target window geometry in global display points plus its display's backing
+// scale (pixels per point), used to translate window-image pixel coordinates into global HID display points.
+type PersonaControlWindow struct {
+	X      float64 `json:"x"`
+	Y      float64 `json:"y"`
+	Width  float64 `json:"width"`
+	Height float64 `json:"height"`
+	Scale  float64 `json:"scale"`
+}
+
+// PersonaControlScreen is the native screen snapshot used for protected-screen checks without Cua Driver. Apps and
+// Windows use the same JSON fields as Cua Driver's list_apps and list_windows answers.
+type PersonaControlScreen struct {
+	Apps    []PersonaControlScreenApp    `json:"apps"`
+	Windows []PersonaControlScreenWindow `json:"windows"`
+}
+
+// PersonaControlScreenApp is one running app in PersonaControlScreen.
+type PersonaControlScreenApp struct {
+	Name    string `json:"name,omitempty"`
+	Bundle  string `json:"bundle_id,omitempty"`
+	PID     int    `json:"pid,omitempty"`
+	Running bool   `json:"running,omitempty"`
+	Active  bool   `json:"active,omitempty"`
+}
+
+// PersonaControlScreenWindow is one window in PersonaControlScreen.
+type PersonaControlScreenWindow struct {
+	WindowID int                       `json:"window_id,omitempty"`
+	AppName  string                    `json:"app_name,omitempty"`
+	Title    string                    `json:"title,omitempty"`
+	PID      int                       `json:"pid,omitempty"`
+	OnScreen bool                      `json:"is_on_screen,omitempty"`
+	Bounds   *PersonaControlScreenRect `json:"bounds,omitempty"`
+	Layer    int                       `json:"layer,omitempty"`
+	ZIndex   *int                      `json:"z_index,omitempty"`
+}
+
+// PersonaControlScreenRect is one window's bounds in global display points.
+type PersonaControlScreenRect struct {
+	X      float64 `json:"x"`
+	Y      float64 `json:"y"`
+	Width  float64 `json:"width"`
+	Height float64 `json:"height"`
 }
 
 // PersonaControlResult is the node's answer to one control op. Rejected carries a stable Code and a non-secret reason;
@@ -650,6 +728,12 @@ type PersonaControlResult struct {
 	Status *PersonaControlStatus `json:"status,omitempty"`
 	// Batch is the structured per-step receipt for a typed ControlBatch execution (persona_batch_v1).
 	Batch *ControlBatchReceipt `json:"batch,omitempty"`
+	// Screen is the native screen snapshot returned by op "screen".
+	Screen *PersonaControlScreen `json:"screen,omitempty"`
+	// Observation is the updated semantic tree read after a native write when observe was requested.
+	Observation *PersonaControlTree `json:"observation,omitempty"`
+	// ObservationFailure explains why a requested observe follow-up read could not be completed.
+	ObservationFailure string `json:"observation_error,omitempty"`
 	// Epoch fields echo the kernel's authoritative state after the op.
 	LeaseEpoch       int64 `json:"lease_epoch,omitempty"`
 	HumanEpoch       int64 `json:"human_epoch,omitempty"`

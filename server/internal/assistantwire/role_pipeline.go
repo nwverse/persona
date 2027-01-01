@@ -173,6 +173,8 @@ type RolePipelineVerifySeat struct {
 	Head         string                `json:"head,omitempty"`
 	Summary      string                `json:"summary,omitempty"`
 	Findings     []string              `json:"findings,omitempty"`
+	// ReadonlyMode is what holds the seat's Agent back (ResolvedLaunchWire.ReadonlyMode).
+	ReadonlyMode string `json:"readonly_mode,omitempty"`
 	// StartedAt: when this seat's read-only Agent was started, for the bounded timeout.
 	StartedAt time.Time `json:"started_at,omitzero"`
 }
@@ -202,6 +204,28 @@ type RolePipelineStage struct {
 	VerifyGeneration int `json:"verify_generation,omitempty"`
 }
 
+// Reviews reports a stage that judges others' work. It never counts as their author, whatever its Agent may do.
+func (s RolePipelineStage) Reviews() bool {
+	return len(s.ParallelRoles) > 0 || s.Kind == RolePipelineStageKindReview || s.Kind == RolePipelineStageKindVerify || s.Contract.Verdict
+}
+
+// RolePipelineCheckout is one reading of the checkout a review judges: where the work was made, not a copy.
+type RolePipelineCheckout struct {
+	StageIndex int                       `json:"stage_index"`
+	Round      int                       `json:"round"`
+	Generation int                       `json:"generation,omitempty"`
+	Key        proto.StartIdempotencyKey `json:"key,omitempty"`
+	Root       string                    `json:"root,omitempty"`
+	Head       string                    `json:"head,omitempty"`
+	// Tracked is each tracked file with an uncommitted change, as "XY path" in git's status letters, sorted.
+	Tracked []string `json:"tracked,omitempty"`
+	// Files names what is uncommitted or untracked, for people to read.
+	Files string `json:"files,omitempty"`
+	// Fault says why it cannot be told what the checkout holds; nothing else here means anything then.
+	Fault string    `json:"fault,omitempty"`
+	At    time.Time `json:"at"`
+}
+
 // RolePipelineReceipt is one stage's report. A manager accepts it only when the stage's contract holds; the
 // commit/artifact evidence is kept with the attempt.
 type RolePipelineReceipt struct {
@@ -225,6 +249,8 @@ type RolePipelineReceipt struct {
 	// Supervisor: the task's supervising conversation, when it hands in the result instead of the stage's Agent. Never
 	// read from a request.
 	Supervisor RolePipelineSessionID `json:"-"`
+	// Checkout is what the manager itself just read of the checkout under review. Never read from a request.
+	Checkout *RolePipelineCheckout `json:"-"`
 }
 
 // RolePipelineStageResult is what a task's supervisor hands in for a stage that did not start, or that was handed to it.
@@ -309,6 +335,8 @@ type RolePipelineAttempt struct {
 	Findings        []string              `json:"findings,omitempty"`
 	Accepted        bool                  `json:"accepted"`
 	Reason          string                `json:"reason,omitempty"`
+	// CheckoutNote: what the supervisor should know of the checkout behind a pass that counts, such as files left in it.
+	CheckoutNote string `json:"checkout_note,omitempty"`
 	// NotStarted: why the manager could not start the stage at all (RolePipelineNoReadonlyAgent and the ones after it), on
 	// a blocked one.
 	NotStarted string `json:"not_started,omitempty"`
@@ -501,9 +529,14 @@ type RolePipeline struct {
 	StageHeads []string `json:"stage_heads,omitempty"`
 	// StageSessions: the Agent each stage started on, for no-duplicate Stage 0 dispatch and compatible handoff.
 	StageSessions []RolePipelineStageSession `json:"stage_sessions,omitempty"`
-	CreatedAt     time.Time                  `json:"created_at"`
-	UpdatedAt     time.Time                  `json:"updated_at"`
-	Revision      int64                      `json:"revision,omitempty"`
+	// ReviewStart is the checkout as the current review began.
+	ReviewStart *RolePipelineCheckout `json:"review_start,omitempty"`
+	// ReviewByInstructions: every stage only reads because of its role. Nobody asked for a read-only task, so a review whose
+	// Agent cannot be held to read-only may run on its instructions. A pipeline with a writing stage needs no such mark.
+	ReviewByInstructions bool      `json:"review_by_instructions,omitempty"`
+	CreatedAt            time.Time `json:"created_at"`
+	UpdatedAt            time.Time `json:"updated_at"`
+	Revision             int64     `json:"revision,omitempty"`
 	// ReceiptNudge is the bounded automatic reminder progress for the current stage's missing receipt.
 	ReceiptNudge *RolePipelineReceiptNudge `json:"receipt_nudge,omitempty"`
 	// RecoveryOps keeps the last applied recovery requests by idempotency key.
@@ -554,6 +587,8 @@ type RolePipelineStageSession struct {
 	// stage in its place; both are empty when the role's own choice ran.
 	InsteadOf string `json:"instead_of,omitempty"`
 	Used      string `json:"used,omitempty"`
+	// ReadonlyMode is what holds a review's Agent back (ResolvedLaunchWire.ReadonlyMode).
+	ReadonlyMode string `json:"readonly_mode,omitempty"`
 }
 
 // RolePipelinePlanSpec is a planned task's request for a pipeline, from task_plan or the plan card's edit. Stages
@@ -569,6 +604,9 @@ type RolePipelineStartRequest struct {
 	Title           string              `json:"title,omitempty"`
 	Stages          []RolePipelineStage `json:"stages"`
 	MaxReworkRounds *int                `json:"max_rework_rounds,omitempty"`
+	// HoldReviews: the task itself was asked to only read, or its maker is not trusted to write, so its reviews need an
+	// Agent that is held to read-only. Never read from a request.
+	HoldReviews bool `json:"-"`
 }
 
 // RolePipelineReceiptRequest is POST /api/v1/tasks/{id}/pipeline/receipt.
@@ -604,6 +642,10 @@ type RolePipelineDecision struct {
 	ReworkRound int               `json:"rework_round,omitempty"`
 	// Waiting: a parallel verification seat's receipt was recorded and the group still waits for other seats.
 	Waiting bool `json:"waiting,omitempty"`
+	// Withheld: the receipt passed the stage, but the checkout does not bear it out, so it does not count.
+	Withheld bool `json:"withheld,omitempty"`
+	// CheckoutNote is the one of the pass just accepted.
+	CheckoutNote string `json:"checkout_note,omitempty"`
 }
 
 // RolePipelineRecoverRequest is POST /api/v1/todos/{id}/pipeline/recover: one user recovery action with an optional
