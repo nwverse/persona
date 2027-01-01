@@ -668,7 +668,7 @@ func (c *Component) matchDiscoveredEntry(machine string, l proto.Launcher, cfg d
 		}
 		machineRank := 0
 		switch {
-		case machine != "" && (em == machine || c.host.SameMachine(em, machine)):
+		case machine != "" && (em == machine || c.samePhysicalMachine(em, machine)):
 			machineRank = 2
 		case em == "*":
 			machineRank = 1
@@ -783,7 +783,7 @@ func (c *Component) pruneDisallowedHealthRecords(ctx context.Context, machineFil
 		if r == nil {
 			continue
 		}
-		if machineFilter != "" && machineFilter != "*" && r.Machine != machineFilter && !c.host.SameMachine(r.Machine, machineFilter) {
+		if machineFilter != "" && machineFilter != "*" && r.Machine != machineFilter && !c.samePhysicalMachine(r.Machine, machineFilter) {
 			continue
 		}
 		if rules.managed[r.Launcher] {
@@ -850,7 +850,7 @@ func (c *Component) DiscoveredToolsView(ctx context.Context, machineFilter strin
 	machines := []proto.DiscoveredMachineView{}
 
 	for _, mid := range machineIDs {
-		if filter != "" && mid != filter && !c.host.SameMachine(mid, filter) {
+		if filter != "" && mid != filter && !c.samePhysicalMachine(mid, filter) {
 			continue
 		}
 		dev := devByID[mid]
@@ -1086,11 +1086,11 @@ func (c *Component) pruneDisallowedModelPicks(ctx context.Context, machineFilter
 		if rules.managed[launcher] {
 			return false
 		}
-		if machineFilter != "" && machineFilter != "*" && machine != machineFilter && !c.host.SameMachine(machine, machineFilter) {
+		if machineFilter != "" && machineFilter != "*" && machine != machineFilter && !c.samePhysicalMachine(machine, machineFilter) {
 			return false
 		}
 		for mid, list := range rules.seen {
-			if mid != machine && !c.host.SameMachine(mid, machine) {
+			if mid != machine && !c.samePhysicalMachine(mid, machine) {
 				continue
 			}
 			for _, l := range list {

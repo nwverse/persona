@@ -23,7 +23,6 @@ import {
 } from "../../lib/annual-review-handoff";
 import { useShownManager } from "../../lib/manager-choice";
 import { modelDisplayName } from "../../lib/model-display";
-import { setCurrentNavTitle } from "../../lib/nav-stack";
 import { formatTokens, USAGE_COLOR } from "../../lib/tokens";
 import { projectName, sharePercent } from "../../lib/usage-projects";
 import { AgentMark } from "../../ui/AgentMark";
@@ -582,12 +581,6 @@ export function AnnualReviewPage({ year, onToggleSidebar }: AnnualReviewPageProp
       controller.abort();
     };
   }, [year, manager]);
-
-  useEffect(() => {
-    if (review) {
-      setCurrentNavTitle(t("annual-review.title", { year: review.year }));
-    }
-  }, [review]);
 
   const handleClose = useCallback(() => {
     if (review && !seenNotedRef.current && shouldMarkSeenOnClose(review)) {

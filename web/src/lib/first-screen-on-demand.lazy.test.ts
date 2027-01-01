@@ -111,9 +111,7 @@ describe("first-screen code loaded on demand", () => {
     expect(todosGate).toContain('import("./TodosSplitGateBody")');
   });
 
-  it("keeps nav-history overlays, connection pill details, full supervision digest parser and snoozed sidebar section off the first screen", () => {
-    expect(read("../views/shell/navigation/NavHistoryArrows.tsx")).not.toMatch(valueImport("NavHistoryMenu"));
-    expect(read("../views/after-paint.tsx")).toContain('import("./NavHistoryMenu")');
+  it("keeps connection pill details, full supervision digest parser and snoozed sidebar section off the first screen", () => {
     expect(read("../views/ConnectionPill.tsx")).not.toMatch(valueImport("ConnectionDetailsPopover"));
     expect(read("../views/ConnectionPill.tsx")).toContain('import("./ConnectionDetailsPopover")');
     expect(read("./connection.ts")).not.toMatch(valueImport("connection-details"));
