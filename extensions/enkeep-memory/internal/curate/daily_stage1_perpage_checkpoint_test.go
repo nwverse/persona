@@ -648,6 +648,7 @@ func TestStage1SourceCheckpointEndToEndRunDailyReuseAndExactMatch(t *testing.T) 
 
 	makeServer := func() *pagedKBServer {
 		return &pagedKBServer{
+			sentOrigin: "available",
 			convs: []map[string]any{
 				{"id": "spawn-keep", "title": "Supervisor Launch", "updated": dayStart.Add(2 * time.Hour), "origin": "spawned"},
 				{"id": "spawn-drop", "title": "Bot Heartbeat", "updated": dayStart.Add(2*time.Hour + time.Minute), "origin": "spawned"},

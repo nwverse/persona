@@ -564,7 +564,7 @@ func (h Hub) Day(ctx context.Context, chat, day string) (wire.KBDayResult, error
 	r, err := RunRPC(ctx, "kb.day", true, func(c context.Context) (wire.KBDayResult, error) {
 		return h.H.KBDay(c, wire.KBDayParams{ID: chat, Day: day})
 	})
-	if err == nil && len(r.Messages) > 0 {
+	if err == nil && len(r.Messages) > 0 && r.SentOrigin == "available" {
 		SaveSourceCheckpoint(ctx, key, r)
 	}
 	return r, mapReadErr(err)

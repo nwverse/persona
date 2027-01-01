@@ -127,8 +127,9 @@ func TestHubPeopleListCachesOnlyCompleteNonemptyTotal(t *testing.T) {
 func TestHubPeopleGetAndDayDoNotCacheEmptyResults(t *testing.T) {
 	const day = "2026-12-23"
 	srv := &pagedKBServer{
-		details: map[string]wire.KBDetail{"people/person-a": {Kind: "people", ID: "person-a"}},
-		dayMsgs: map[string][]wire.KBDayMessage{"chat-a": nil},
+		sentOrigin: "available",
+		details:    map[string]wire.KBDetail{"people/person-a": {Kind: "people", ID: "person-a"}},
+		dayMsgs:    map[string][]wire.KBDayMessage{"chat-a": nil},
 	}
 	hub := kbsrc.Hub{H: startPagedKBHub(t, srv)}
 	dir := t.TempDir()
@@ -236,6 +237,67 @@ func TestCachedHubDayKeepsSentCursorAndCounts(t *testing.T) {
 	}
 }
 
+func TestHubDayCacheRequiresSentOriginAvailable(t *testing.T) {
+	const day = "2026-12-23"
+	for _, origin := range []string{"missing_scope", "unavailable", ""} {
+		t.Run(originOrEmpty(origin), func(t *testing.T) {
+			srv := &pagedKBServer{
+				sentOrigin: origin,
+				dayMsgs: map[string][]wire.KBDayMessage{
+					"chat-a": {{N: 1, Text: "09:00 me: synthetic", SentBy: "assistant", SentLedgerID: 105}},
+				},
+			}
+			hub := kbsrc.Hub{H: startPagedKBHub(t, srv)}
+			dir := t.TempDir()
+			ctx, sc := hubSourceContext(t, dir, day)
+			defer sc.flush()
+			for i := 0; i < 2; i++ {
+				if _, err := hub.Day(ctx, "chat-a", day); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := hubDayCalls(srv, "chat-a"); got != 2 {
+				t.Fatalf("non-available origin was cached: calls=%d", got)
+			}
+			srv.mu.Lock()
+			srv.sentOrigin = "available"
+			srv.mu.Unlock()
+			read := func() (*store.State, string, *entrySourceCounts) {
+				st := &store.State{}
+				s := srcs.With(hub, hubapi.None{}, time.UTC)
+				s.Begin(st, day)
+				if _, err := s.Day(ctx, "chat-a", day); err != nil {
+					t.Fatal(err)
+				}
+				s.End(st, day, 1)
+				counts := &entrySourceCounts{}
+				if sent := st.Sources["S13/sent"]; sent != nil {
+					counts.sentUnits, counts.sentLines, counts.sentBytes = sent.Units, sent.Lines, sent.Bytes
+				}
+				return st, st.Cursors["S13/last_id"], counts
+			}
+			st1, cursor1, counts1 := read()
+			st2, cursor2, counts2 := read()
+			if cursor1 != "105|"+day || cursor2 != cursor1 || !reflect.DeepEqual(counts1, counts2) {
+				t.Fatalf("sent state differs: cursor=%q/%q counts=%+v/%+v", cursor1, cursor2, counts1, counts2)
+			}
+			if st1.Sources["S13/sent"] == nil || st2.Sources["S13/sent"] == nil || counts1.sentLines != 1 {
+				t.Fatalf("missing verified sent count: %+v / %+v", st1.Sources, st2.Sources)
+			}
+			if got := hubDayCalls(srv, "chat-a"); got != 3 {
+				t.Fatalf("available-origin reread/cache calls=%d, want 3", got)
+			}
+		})
+	}
+}
+
+func originOrEmpty(origin string) string {
+	if origin == "" {
+		return "empty"
+	}
+	return origin
+}
+
 type entrySourceCounts struct {
 	sentUnits, sentLines, sentBytes int
 	chatUnits, chatLines, chatBytes int
@@ -247,6 +309,7 @@ func TestHubCachePressureRestartDoesNotReread(t *testing.T) {
 		peopleEntries: []wire.KBEntry{{Kind: "people", ID: "person-a", Name: "Person A"}},
 		details:       map[string]wire.KBDetail{"people/person-a": {Kind: "people", ID: "person-a", Meta: []byte(`{"id":"person-a"}`)}},
 		dayMsgs:       map[string][]wire.KBDayMessage{"chat-a": {{N: 1, Text: "synthetic"}}},
+		sentOrigin:    "available",
 	}
 	hub := kbsrc.Hub{H: startPagedKBHub(t, srv)}
 	dir := t.TempDir()
