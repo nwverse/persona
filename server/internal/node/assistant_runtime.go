@@ -773,6 +773,9 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 	if remote {
 		n.commandLink().Proxy().MarkRemote(id)
 	}
+	if !noOwnerData && h.Assistant() && !h.IsAgyDesktopRuntime() {
+		n.commandLink().Proxy().MarkGateTools(id)
+	}
 	// Defer persisting st.Origin and mode changes across an origin-policy transition until session.send succeeds (or
 	// session.attest_origin atomically persists Origin=inbox), so a failed send neither weakens an existing Inbox
 	// session nor elevates its permission mode nor hides originChanged on retry.
@@ -1414,11 +1417,9 @@ func (d gateToolsDeps) EditableCall(cfg proto.AssistantLark, command, cwd string
 	return call, original, editable
 }
 func (d gateToolsDeps) CheckOutcome(ctx context.Context, session, cwd, command string, ix proto.Interaction) (nodeassistant.LarkGateOutcome, error) {
-	if p := d.n.processes.Session(session); p != nil {
-		if cx := p.NativeCodex(); cx != nil {
-			ctx = context.WithValue(ctx, codexApprovalOwner{}, cx)
-		}
-		if !p.StartedWith().WritePolicy.IsZero() {
+	if cx := d.n.processes.Session(session).NativeCodex(); cx != nil {
+		ctx = context.WithValue(ctx, codexApprovalOwner{}, cx)
+		if !cx.Process().StartedWith().WritePolicy.IsZero() {
 			ctx = hooks.WithWriteBoundaryVouched(ctx)
 		}
 	}

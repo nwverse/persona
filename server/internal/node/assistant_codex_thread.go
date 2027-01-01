@@ -121,7 +121,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 			if err := c.TrustBoundaryHook(ctx, n.codexBoundaryCommand(link.Key), cwd, config); err != nil {
 				return err
 			}
-		} else if !c.Process().StartedWith().Visitor && !c.Process().StartedWith().Guest && !execution.IsRouter() && c.Process().Origin() != originInbox && n.hasCommandGates(ctx) {
+		} else if !c.Process().StartedWith().Visitor && !c.Process().StartedWith().Guest && !execution.IsRouter() && c.Process().Origin() != originInbox && n.commandLink().HasCommandGates(ctx) {
 			c.TrustGateHook(ctx, n.codexBoundaryCommand(link.Key), cwd, config)
 		}
 		if mainCodex {
@@ -265,6 +265,9 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 		n.loadCodexModels(ctx, c)
 	}
 	c.TellGates(sessionID) // larkCheck records what it confirmed under this id: the addresses stand for it from now on
+	if native && c.Process().NativeCodexGateEligible() && !execution.IsRouter() && n.assistantOrigin(sessionID) != originInbox && !n.sessionFlags().Visitor(sessionID) && !n.sessionFlags().Router(sessionID) {
+		n.commandLink().Proxy().MarkGateTools(sessionID)
+	}
 	return nil
 }
 

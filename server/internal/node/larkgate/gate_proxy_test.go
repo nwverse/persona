@@ -20,9 +20,9 @@ import (
 // servingNode is a connection the proxy asks: its policy is the test's, and it confirms the writes of the
 // conversations in remote and tainted.
 type servingNode struct {
-	t                          *testing.T
-	policy                     execpolicy.PolicyStore
-	remote, tainted, gateTools string
+	t               *testing.T
+	policy          execpolicy.PolicyStore
+	remote, tainted string
 }
 
 func (n *servingNode) GatePolicy(context.Context, string) execpolicy.Snapshot {
@@ -32,7 +32,6 @@ func (n *servingNode) Policy() *execpolicy.PolicyStore { return &n.policy }
 func (n *servingNode) ObserveTransport()               {}
 func (n *servingNode) RemoteSession(s string) bool     { return s != "" && s == n.remote }
 func (n *servingNode) TaintConfirms(s string) bool     { return s != "" && s == n.tainted }
-func (n *servingNode) HasGateTools(s string) bool      { return s != "" && s == n.gateTools }
 func (n *servingNode) Peer() *rpc.Peer                 { return nil }
 func (n *servingNode) Logf(f string, a ...any)         { n.t.Logf(f, a...) }
 func (n *servingNode) SpendBatch(context.Context, uint64, string, proto.CommandGate, LarkCall) (proto.LarkLetThrough, bool) {
@@ -377,7 +376,7 @@ func TestGateNeedsPhoneIncludesToolHint(t *testing.T) {
 	g := r.node.policy.Snapshot().Config().Gates[0]
 	g.Tool = &proto.GateTool{Name: "chat_api", Description: "Run ex."}
 	r.node.publish(g)
-	r.node.gateTools = "conv-with-tool"
+	r.MarkGateTools("conv-with-tool")
 
 	cases := []struct {
 		name     string

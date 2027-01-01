@@ -83,8 +83,6 @@ type Endpoint interface {
 	RemoteSession(session string) bool
 	// TaintConfirms says whether session confirms its writes because external content reached it.
 	TaintConfirms(session string) bool
-	// HasGateTools says whether session exposes command-gate MCP tools.
-	HasGateTools(session string) bool
 	// SpendBatch uses up the one item of an approved batch that is exactly this call.
 	SpendBatch(ctx context.Context, generation uint64, session string, g proto.CommandGate, c LarkCall) (proto.LarkLetThrough, bool)
 	// ApproveLarkCLI answers lark-cli's shim, which asks before it runs. space and remote are the address's.
@@ -111,6 +109,8 @@ type Proxy struct {
 	spaces map[string]struct{}
 	// remotes latches conversations known to carry remote-runtime confirm-writes posture (MarkRemote).
 	remotes map[string]struct{}
+	// gateTools latches conversations that expose command-gate MCP tools (MarkGateTools).
+	gateTools map[string]struct{}
 
 	// reporting holds a slot for each report to the manager in flight (gateReportsMax).
 	reporting chan struct{}
@@ -426,6 +426,30 @@ func (p *Proxy) RemoteSession(session string) bool {
 	return ok && session != ""
 }
 
+// MarkGateTools latches that session exposes command-gate MCP tools.
+func (p *Proxy) MarkGateTools(session string) {
+	if p == nil || session == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.gateTools == nil {
+		p.gateTools = map[string]struct{}{}
+	}
+	p.gateTools[session] = struct{}{}
+}
+
+// HasGateTools reports whether session was latched as exposing command-gate MCP tools.
+func (p *Proxy) HasGateTools(session string) bool {
+	if p == nil || session == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, ok := p.gateTools[session]
+	return ok
+}
+
 // Close stops listening and forgets every address and grant (tests; the node's proxy lives as long as the node).
 func (p *Proxy) Close() {
 	defer p.sp.Close()
@@ -639,7 +663,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if owner, proof, rewrite, ok := p.take(n.Policy(), snapshot, gk, actual, body, isJSON, taintEnf); ok {
 			session, through, rewriteBody = cmp.Or(owner, session), proof, rewrite
 		} else if (gk.space || gk.remote || taintEnf || n.RemoteSession(session)) && !LarkGateRead(g, c) {
-			gateNeedsPhone(w, g, c, n.HasGateTools(session))
+			gateNeedsPhone(w, g, c, p.HasGateTools(session))
 			return
 		} else if rule, ok := FirstLarkForGate(g, c); ok {
 			through = proto.LarkLetThrough{Kind: proto.LarkThroughRule, Rule: &rule}
@@ -656,7 +680,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		owner, proof, rewrite, ok := p.take(n.Policy(), snapshot, gk, actual, body, isJSON, taintEnf)
 		if !ok {
-			gateNeedsPhone(w, g, c, n.HasGateTools(session))
+			gateNeedsPhone(w, g, c, p.HasGateTools(session))
 			return
 		}
 		session, through, rewriteBody = cmp.Or(owner, session), proof, rewrite
@@ -842,22 +866,24 @@ func (p *Proxy) Sources() *sourceproxy.Lazy {
 // Lease is one address a runner-hosted conversation's CLI reaches the proxy by (the key in its base), carried from one
 // node process to the next with the runner: the CLI keeps its environment. Only the handover record reads it, as JSON.
 type Lease struct {
-	key     string
-	command string
-	space   bool
-	remote  bool
+	key       string
+	command   string
+	space     bool
+	remote    bool
+	gateTools bool
 }
 
 // leaseRecord is a Lease in the handover record.
 type leaseRecord struct {
-	Key     string `json:"key"`
-	Command string `json:"command"`
-	Space   bool   `json:"space,omitempty"`
-	Remote  bool   `json:"remote,omitempty"`
+	Key       string `json:"key"`
+	Command   string `json:"command"`
+	Space     bool   `json:"space,omitempty"`
+	Remote    bool   `json:"remote,omitempty"`
+	GateTools bool   `json:"gate_tools,omitempty"`
 }
 
 func (l Lease) MarshalJSON() ([]byte, error) {
-	return json.Marshal(leaseRecord{l.key, l.command, l.space, l.remote})
+	return json.Marshal(leaseRecord{l.key, l.command, l.space, l.remote, l.gateTools})
 }
 
 func (l *Lease) UnmarshalJSON(b []byte) error {
@@ -865,7 +891,7 @@ func (l *Lease) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &r); err != nil {
 		return err
 	}
-	*l = Lease{r.Key, r.Command, r.Space, r.Remote}
+	*l = Lease{r.Key, r.Command, r.Space, r.Remote, r.GateTools}
 	return nil
 }
 
@@ -873,10 +899,11 @@ func (l *Lease) UnmarshalJSON(b []byte) error {
 func (p *Proxy) LeasesOf(session string) []Lease {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	_, gateTools := p.gateTools[session]
 	var out []Lease
 	for key, gk := range p.keys {
 		if gk.session == session {
-			out = append(out, Lease{key: key, command: gk.command, space: gk.space, remote: gk.remote})
+			out = append(out, Lease{key: key, command: gk.command, space: gk.space, remote: gk.remote, gateTools: gateTools})
 		}
 	}
 	slices.SortFunc(out, func(a, b Lease) int { return strings.Compare(a.key, b.key) })
@@ -911,6 +938,12 @@ func (p *Proxy) RestoreLeases(session string, leases []Lease) (func(), error) {
 				p.remotes = map[string]struct{}{}
 			}
 			p.remotes[session] = struct{}{}
+		}
+		if l.gateTools && session != "" {
+			if p.gateTools == nil {
+				p.gateTools = map[string]struct{}{}
+			}
+			p.gateTools[session] = struct{}{}
 		}
 		keys = append(keys, l.key)
 	}

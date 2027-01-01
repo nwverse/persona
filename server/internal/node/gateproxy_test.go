@@ -1489,53 +1489,6 @@ func TestGateGetDataWritesAreRefused(t *testing.T) {
 	}
 }
 
-func TestGateProxyPhoneHintFollowsSessionGateToolCapability(t *testing.T) {
-	n, _ := runtimeNode(t)
-	t.Cleanup(n.commandLink().Proxy().Close)
-	g := exampleGate("http://127.0.0.1:18000")
-	g.Auth = &proto.GateAuth{Header: "Authorization", Value: "Bearer ${EXAMPLE_TOKEN}"}
-	g.Tool = &proto.GateTool{Name: "chat_api", Description: "Run ex."}
-	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{g}}, time.Now().Add(time.Hour))
-
-	host := dialRuntime(t, n, assistantRuntimeHello())
-	runtimeSID := startedAssistant(t, n, host)
-
-	const visitorSID = "session-visitor-1"
-	n.state.AttestVisitor(visitorSID, "runtime", filepath.Join(n.home, ".persona", "assistant"), true)
-
-	claudeSID := "11111111-2222-3333-4444-555555555555"
-
-	cases := []struct {
-		name     string
-		session  string
-		wantHint bool
-	}{
-		{name: "runtime assistant exposes gate tool", session: runtimeSID, wantHint: true},
-		{name: "visitor runtime does not expose gate tool", session: visitorSID, wantHint: false},
-		{name: "claude assistant without gate tool", session: claudeSID, wantHint: false},
-		{name: "unnamed caller", session: "", wantHint: false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := n.HasGateTools(tc.session); got != tc.wantHint {
-				t.Fatalf("HasGateTools(%q) = %v, want %v", tc.session, got, tc.wantHint)
-			}
-			base, release, err := n.commandLink().Proxy().OpenIn("ex", tc.session, false, false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer release()
-			code, body := send(t, http.MethodPost, base+"/api/v1/notes", `{"text":"hi"}`)
-			if code != http.StatusForbidden {
-				t.Fatalf("status=%d body=%s, want 403", code, body)
-			}
-			if got := strings.Contains(body, "chat_api"); got != tc.wantHint {
-				t.Fatalf("body=%s, mentions chat_api=%v, want %v", body, got, tc.wantHint)
-			}
-		})
-	}
-}
-
 func TestGateNonAuthGetDataBodyScopedRule(t *testing.T) {
 	if _, err := exec.LookPath("curl"); err != nil {
 		t.Skip("no curl")

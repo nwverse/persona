@@ -213,6 +213,17 @@ func (o *Owner) Provisional(key string) *Process {
 	return o.byKey[key]
 }
 
+// NativeCodexGateEligible reports whether p is a live, non-guest, non-visitor,
+// non-router, non-inbox native Codex assistant process.
+func (p *Process) NativeCodexGateEligible() bool {
+	if p == nil || p.NativeCodex() == nil || p.Stopped() || !p.Attributable() {
+		return false
+	}
+	started := p.StartedWith()
+	_, _, model, origin := p.StartedAs()
+	return !started.Guest && !started.Visitor && started.Origin != modelswitch.OriginInbox && origin != modelswitch.OriginInbox && !model.IsRouter()
+}
+
 // NativeCodexGate returns the live, non-guest, non-visitor, non-router,
 // non-inbox native Codex assistant process for id, or nil. allowProvisional
 // allows startup discovery while p is only indexed under its provisional key
@@ -222,12 +233,7 @@ func (o *Owner) NativeCodexGate(id string, allowProvisional bool) *Process {
 		return nil
 	}
 	p := o.lookupNativeCodex(id, allowProvisional)
-	if p == nil || p.NativeCodex() == nil || p.Stopped() || !p.Attributable() {
-		return nil
-	}
-	started := p.StartedWith()
-	_, _, model, origin := p.StartedAs()
-	if started.Guest || started.Visitor || started.Origin == modelswitch.OriginInbox || origin == modelswitch.OriginInbox || model.IsRouter() {
+	if !p.NativeCodexGateEligible() {
 		return nil
 	}
 	return p

@@ -738,3 +738,113 @@ func TestNativeCodexBypassRuleOnlyCommandGatePolicy(t *testing.T) {
 		t.Fatalf("expected 2 confirmation cards for %s, got %+v", sid, cards)
 	}
 }
+
+func TestGateProxyPhoneHintScopedToGateToolCallers(t *testing.T) {
+	quietSkills(t)
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("uses unix socket and fake CLIs")
+	}
+
+	gate := proto.CommandGate{
+		Command:    "ex",
+		Script:     "example/scripts/ex.sh",
+		BaseEnv:    "EXAMPLE_BASE",
+		PathPrefix: "/api/v1",
+		Env:        map[string]string{"EXAMPLE_BASE": "http://127.0.0.1:18000", "EXAMPLE_TOKEN": "test-token"},
+		Auth:       &proto.GateAuth{Header: "Authorization", Value: "Bearer ${EXAMPLE_TOKEN}"},
+		Secret:     []string{"EXAMPLE_TOKEN"},
+		Tool:       &proto.GateTool{Name: "chat_api", Description: "Run ex."},
+	}
+
+	n := startNode(t, nil)
+	n.configure()
+	mgr := n.managed()
+	mgr.says(proto.AssistantLark{Gates: []proto.CommandGate{gate}})
+	n.must("assistant.lark.invalidate", map[string]any{})
+
+	postUnapproved := func(t *testing.T, base string, wantHint bool) {
+		t.Helper()
+		if base == "" {
+			t.Fatal("EXAMPLE_BASE missing from environment")
+		}
+		resp, err := http.Post(base+"/api/v1/notes", "application/json", strings.NewReader(`{"text":"hi"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("status=%d body=%s, want 403", resp.StatusCode, body)
+		}
+		if got := strings.Contains(string(body), "chat_api"); got != wantHint {
+			t.Fatalf("body=%s, mentions chat_api=%v, want %v", body, got, wantHint)
+		}
+	}
+
+	nodeHome := filepath.Dir(filepath.Dir(n.socket))
+	mainDir := filepath.Join(nodeHome, ".persona", "assistant")
+	if err := os.MkdirAll(mainDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(mainDir, ".claude", "skills", "example", "scripts", "ex.sh")
+	if err := os.MkdirAll(filepath.Dir(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeexe.WriteMode(t, script, "#!/bin/sh\nexit 0\n", 0o755)
+
+	// 1. Runtime assistant exposes gate tools -> proxy 403 mentions chat_api.
+	var runtimeBaseMu sync.Mutex
+	var runtimeBase string
+	rt := plugin{
+		id:   "dsh",
+		caps: map[string]bool{"start": true, "send": true, "interrupt": true, "assistant": true, "assistant_environment": true},
+		answer: func(_ *pluginConn, method string, raw json.RawMessage) (any, error) {
+			var req struct {
+				Cwd string            `json:"cwd"`
+				Env map[string]string `json:"env"`
+			}
+			_ = json.Unmarshal(raw, &req)
+			if base := req.Env["EXAMPLE_BASE"]; base != "" {
+				runtimeBaseMu.Lock()
+				runtimeBase = base
+				runtimeBaseMu.Unlock()
+			}
+			if method == "session.start" {
+				return map[string]any{
+					"session": map[string]any{
+						"session_id": "dsh-gate-hint-1", "cwd": req.Cwd, "agent": "dsh", "launcher": "dsh", "status": "idle",
+					},
+				}, nil
+			}
+			return map[string]any{"ok": true}, nil
+		},
+	}
+	n.connect(rt)
+	startAssistantReplyOf(t, n.ask("assistant.send", "", map[string]any{"launcher": "dsh", "cwd": mainDir, "text": "hello", "origin_known": true}))
+	n.until("runtime env received", func() bool {
+		runtimeBaseMu.Lock()
+		defer runtimeBaseMu.Unlock()
+		return runtimeBase != ""
+	})
+	runtimeBaseMu.Lock()
+	rtBase := runtimeBase
+	runtimeBaseMu.Unlock()
+	postUnapproved(t, rtBase, true)
+
+	// 2. Native Codex inbox assistant does NOT expose gate tools -> proxy 403 omits chat_api.
+	cli := n.installCodex()
+	const inboxThread = "019d0000-0000-7000-8000-00000000b099"
+	cli.finds("thread/start", threadAt(writeRollout(t, n.codexHome, inboxThread, mainDir)))
+	startAssistantReplyOf(t, n.ask("assistant.send", "", map[string]any{
+		"launcher": "codex", "cwd": mainDir, "text": "inbox message",
+		"origin": modelswitch.OriginInbox, "origin_known": true,
+	}))
+	n.until("inbox codex turn started", func() bool { return cli.count("turn/start") == 1 })
+	postUnapproved(t, cli.last().env("EXAMPLE_BASE"), false)
+
+	// 3. Claude assistant does NOT expose gate tools -> proxy 403 omits chat_api.
+	claude := n.installClaude(func(*cliRun, string) {})
+	startAssistantReplyOf(t, n.ask("assistant.send", "", map[string]any{"launcher": "claude", "cwd": mainDir, "text": "hello", "origin_known": true}))
+	n.until("claude started", func() bool { return len(claude.all()) == 1 })
+	postUnapproved(t, claude.last().env("EXAMPLE_BASE"), false)
+}
