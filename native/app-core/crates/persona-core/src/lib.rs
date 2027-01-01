@@ -33,9 +33,12 @@ pub mod fold_sources;
 pub mod ids_wire;
 pub mod inbox;
 pub mod item;
+#[cfg(feature = "link-routing")]
+pub mod link_routing;
 #[cfg(feature = "markdown")]
 pub mod markdown;
 pub mod needs_you;
+pub mod permission_title;
 pub mod recents;
 #[cfg(feature = "session-search")]
 pub mod session_search;

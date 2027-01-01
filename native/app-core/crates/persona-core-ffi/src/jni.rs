@@ -526,6 +526,47 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectCardAction
     .unwrap_or_default()
 }
 
+#[cfg(not(feature = "release-android"))]
+fn replay_json<'a>(
+    mut env: JNIEnv<'a>,
+    input: JString<'a>,
+    project: fn(&str) -> Result<String, &'static str>,
+) -> JString<'a> {
+    catch_unwind(AssertUnwindSafe(|| {
+        // An exception must propagate to the VM. Never attempt another allocation
+        // after NewStringUTF fails; only a rejected request needs an empty string.
+        if env.exception_check().ok()? {
+            return None;
+        }
+        let input: String = env.get_string(&input).ok()?.into();
+        let output = project(&input).unwrap_or_default();
+        env.new_string(output).ok()
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+#[cfg(all(feature = "link-routing", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectLinkRouting<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::link_routing::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectPermissionTitle<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::permission_title::project_json)
+}
+
 /// Projects a session_state or hub_state fixture through the same pure host adapter as ArkTS. Debug/test only: no
 /// Release Android export, production adapter or persisted client state.
 #[cfg(not(feature = "release-android"))]

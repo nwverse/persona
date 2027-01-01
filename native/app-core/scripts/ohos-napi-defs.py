@@ -62,6 +62,8 @@ SIGNATURES = {
     "coreProjectDeepLinks": [("input", "string")],
     "coreProjectSideFold": [("input", "string")],
     "coreProjectCardActions": [("input", "string")],
+    "coreProjectLinkRouting": [("input", "string")],
+    "coreProjectPermissionTitle": [("input", "string")],
     "coreProjectAnswer": [("input", "string")],
     "coreDisplayAnswer": [("label", "string")],
     "coreProjectStreamChunks": [("input", "string")],

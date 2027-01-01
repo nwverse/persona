@@ -33,6 +33,9 @@ export interface CoreProjectionHooks {
   coreProjectSideFold?: (input: string) => string;
   /** Optional replay only. An absent card is {}, not the empty-string failure sentinel. */
   coreProjectCardActions?: (input: string) => string;
+  /** Optional replays only. Failure is '', distinct from JSON "invalid" and {key: ""}. */
+  coreProjectLinkRouting?: (input: string) => string;
+  coreProjectPermissionTitle?: (input: string) => string;
   coreProjectAnswer?: (input: string) => string;
   coreDisplayAnswer?: (label: string) => string;
   coreProjectStreamChunks?: (input: string) => string;
@@ -70,6 +73,8 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectDeepLinks) next.coreProjectDeepLinks = source.coreProjectDeepLinks;
   if (source.coreProjectSideFold) next.coreProjectSideFold = source.coreProjectSideFold;
   if (source.coreProjectCardActions) next.coreProjectCardActions = source.coreProjectCardActions;
+  if (source.coreProjectLinkRouting) next.coreProjectLinkRouting = source.coreProjectLinkRouting;
+  if (source.coreProjectPermissionTitle) next.coreProjectPermissionTitle = source.coreProjectPermissionTitle;
   if (source.coreProjectAnswer) next.coreProjectAnswer = source.coreProjectAnswer;
   if (source.coreDisplayAnswer) next.coreDisplayAnswer = source.coreDisplayAnswer;
   if (source.coreProjectStreamChunks) next.coreProjectStreamChunks = source.coreProjectStreamChunks;
@@ -119,6 +124,8 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectDeepLinks) merged.coreProjectDeepLinks = hooks.coreProjectDeepLinks;
   if (hooks.coreProjectSideFold) merged.coreProjectSideFold = hooks.coreProjectSideFold;
   if (hooks.coreProjectCardActions) merged.coreProjectCardActions = hooks.coreProjectCardActions;
+  if (hooks.coreProjectLinkRouting) merged.coreProjectLinkRouting = hooks.coreProjectLinkRouting;
+  if (hooks.coreProjectPermissionTitle) merged.coreProjectPermissionTitle = hooks.coreProjectPermissionTitle;
   if (hooks.coreProjectAnswer) merged.coreProjectAnswer = hooks.coreProjectAnswer;
   if (hooks.coreDisplayAnswer) merged.coreDisplayAnswer = hooks.coreDisplayAnswer;
   if (hooks.coreProjectStreamChunks) merged.coreProjectStreamChunks = hooks.coreProjectStreamChunks;
@@ -147,18 +154,39 @@ export function getCoreProjections(): Readonly<CoreProjectionHooks> {
 
 // Replay only. A caller's decoder can reject an unsupported result by returning undefined.
 // Keep the pure-TS reader outside the try block so even a failing fallback runs only once.
-export function projectSideFoldOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  const project = activeHooks.coreProjectSideFold;
+function replayOrFallback<T>(project: ((input: string) => string) | undefined, input: string,
+  decode: (json: string) => T | undefined, fallback: () => T): T {
   if (project) {
     try {
       const result = project(input);
       const decoded = result ? decode(result) : undefined;
       if (decoded !== undefined) return decoded;
     } catch (_) {
-      return pureTS();
+      return fallback();
     }
   }
-  return pureTS();
+  return fallback();
+}
+
+export function projectSideFoldOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectSideFold, input, decode, pureTS);
+}
+
+export type LinkUrlClass = 'public' | 'private' | 'metadata' | 'invalid';
+
+// No TS classifier is available here. A missing or unknown class must never authorize a link.
+export function projectLinkRoutingOrFallback(input: string): LinkUrlClass {
+  return replayOrFallback<LinkUrlClass>(activeHooks.coreProjectLinkRouting, input, (json: string): LinkUrlClass | undefined => {
+    const value = JSON.parse(json) as string;
+    if (value === 'public' || value === 'private' || value === 'metadata' || value === 'invalid') return value;
+    return undefined;
+  }, (): LinkUrlClass => 'invalid');
+}
+
+/** Replay only. Readers with additional local routes must return undefined from decode for
+ * permission_run_fallback so pureTS can still name those actions. Do not replace the Hub summary. */
+export function projectPermissionTitleOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectPermissionTitle, input, decode, pureTS);
 }
 
 /** Optional off-thread replay. Leave the existing pure-TS reader in charge if native is unavailable. */

@@ -232,6 +232,33 @@ fn c_abi_card_actions_distinguishes_absence_from_a_bad_request() {
     unsafe { persona_core_bytes_free(empty) };
 }
 
+#[cfg(not(feature = "release-android"))]
+fn assert_replay_refuses_malformed(f: unsafe extern "C" fn(*const u8, usize) -> PersonaCoreBytes) {
+    for bad in [b"".as_slice(), b"\xff", b"[]", br#"{"expected":"public"}"#] {
+        assert!(call(f, bad).is_none());
+    }
+    let empty = unsafe { f(std::ptr::null(), 0) };
+    assert!(empty.data.is_null());
+    assert_eq!((empty.length, empty.capacity), (0, 0));
+    unsafe { persona_core_bytes_free(empty) };
+}
+
+#[cfg(all(feature = "link-routing", not(feature = "release-android")))]
+#[test]
+fn c_abi_invalid_link_is_a_successful_projection() {
+    use persona_core::persona_core_project_link_routing as link;
+    assert_eq!(project(link, &serde_json::json!({"url":""})), "invalid");
+    assert_replay_refuses_malformed(link);
+}
+
+#[cfg(not(feature = "release-android"))]
+#[test]
+fn c_abi_empty_permission_title_is_a_successful_projection() {
+    use persona_core::persona_core_project_permission_title as title;
+    assert_eq!(project(title, &serde_json::json!({})), serde_json::json!({"key":""}));
+    assert_replay_refuses_malformed(title);
+}
+
 #[test]
 fn c_abi_needs_you_distinguishes_zero_from_invalid_and_returns_owned_rows() {
     let doc: Value = serde_json::from_slice(&fs::read(fixtures().join("needs-you/cases.json")).unwrap()).unwrap();

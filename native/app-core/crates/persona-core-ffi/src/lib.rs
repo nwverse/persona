@@ -594,6 +594,41 @@ pub unsafe extern "C" fn persona_core_project_card_actions(input: *const u8, len
     .unwrap_or_else(PersonaCoreBytes::empty)
 }
 
+#[cfg(not(feature = "release-android"))]
+unsafe fn replay_json(
+    input: *const u8,
+    length: usize,
+    project: fn(&str) -> Result<String, &'static str>,
+) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        let json = std::str::from_utf8(unsafe { slice(input, length) }).ok()?;
+        Some(PersonaCoreBytes::from_vec(project(json).ok()?.into_bytes()))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_else(PersonaCoreBytes::empty)
+}
+
+/// Classifies a literal host without resolving or opening it.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(all(feature = "link-routing", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_link_routing(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::link_routing::project_json) }
+}
+
+/// Picks a localization key, never grants a permission.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_permission_title(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::permission_title::project_json) }
+}
+
 /// Applies one question-answer operation (`persona_core::answer::Input`). Returns the complete `Transition` JSON, or
 /// an empty buffer when the operation is not allowed to produce one (invalid page, out-of-range option). Pure
 /// function, same buffer ownership as `persona_core_project_sort`.

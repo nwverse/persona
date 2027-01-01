@@ -111,6 +111,11 @@ PersonaCoreBytes persona_core_project_side_fold(const uint8_t *input, size_t len
 // Projects a card_actions::Input off the UI thread. No card returns {}, not an empty buffer.
 // Does not execute any action. Not exported by Android Release.
 PersonaCoreBytes persona_core_project_card_actions(const uint8_t *input, size_t length);
+// Offline {url} -> JSON string (public, private, metadata or invalid), never permission to open.
+// These two replays run off the UI thread and are not exported by Android Release.
+PersonaCoreBytes persona_core_project_link_routing(const uint8_t *input, size_t length);
+// {tool_name?, command?} -> {key, values?: {what}}. An empty key is a successful result.
+PersonaCoreBytes persona_core_project_permission_title(const uint8_t *input, size_t length);
 // Applies one question-answer operation (answer::Input) and returns the complete Transition JSON. An operation that
 // cannot produce a transition (invalid page, out-of-range option) returns an empty buffer.
 PersonaCoreBytes persona_core_project_answer(const uint8_t *input, size_t length);
