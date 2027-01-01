@@ -380,11 +380,18 @@ still requires exactly 12 production JNI exports on each ABI.
   can move rows to Working after list projection. The bar skips incompatible group counts. Folder filters,
   extended mention rules and searches including `where` are not the shared list contract.
 
-HarmonyOS registers the two optional functions through `NativeCore` and executes them on `taskpool`. Synchronous
-readers immediately use TypeScript on a miss. A subsequent read can consume a validated result for the exact same
-input. Each projection retains at most one input and result pair, no original row objects. Reset, rebinding and
-memory pressure invalidate in-flight replies. More than 128 rows or an invalid response takes the original path,
-not a truncated list. The host tests use `host_replay`, not a device NAPI library.
+### HarmonyOS: equivalent computations, unchanged UI
+
+Like `CoreSyncDriver` (#51991) and `CoreStorageDriver` (#52059), this wiring changes where client logic runs.
+`AssistantSearch.ts` and `InboxWorkspace.ets` reuse equivalent pure computations. They change no ArkUI rendering,
+layout, theme, copy, controls, navigation or interactions. No screen waits for a result or receives a second
+update from Rust. A background completion only fills a disposable cache; it cannot mutate a row or publish UI state.
+
+`NativeCore` registers the two optional functions and runs them on `taskpool`. The synchronous reader immediately
+uses the existing TypeScript implementation on a miss, rejection, missing hook, incompatible input or invalid reply.
+A later read can reuse a validated result only for the exact same input. Each projection retains at most one
+input and result pair, no original row objects. Reset, rebinding and memory pressure invalidate in-flight replies.
+Above 128 rows the reader keeps the entire TypeScript result, never a truncated list.
 
 - `AssistantSearchSheet` uses `localAgentSearchMatches`. It matches literal words, including machine and tab names.
   Operator parsing, Markdown search and activity bonuses would change results. Only the already matched rows are
@@ -394,6 +401,13 @@ not a truncated list. The host tests use `host_replay`, not a device NAPI librar
   eligibility for Done history. The page keeps the loaded Done count and does not fabricate a row for day totals.
   The legacy Open choice, folder hierarchy, source labels, noise window, localized search, group ordering and
   lexicographic Done order cannot be delegated to the shared list without changing behavior.
+
+[Consumer equivalence tests](../../harmony/tests/core-host/client-projections.test.mjs) compare the immediate
+TypeScript result with a repeat read after real Rust replay. All 127 supported search sizes (2–128) must return
+the same row objects in order without a second TypeScript sort. All 384 Inbox combinations (32 section masks,
+six choices, with and without Done history) must produce a native plan and preserve choices, loaded counts,
+visible sections and row identity. Separate tests exercise registration, rejection and cache invalidation.
+These are host computation checks, not screenshots, on-device NAPI qualification or device speed measurements.
 
 ## Single-group sync driver
 
