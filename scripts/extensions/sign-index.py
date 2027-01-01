@@ -136,14 +136,33 @@ def check_mirror_advance(current_path, candidate_path, predecessor_path=None):
             if candidate_gen["base_catalog_hash"] != catalog.payload_hash(predecessor_payload):
                 raise ValueError("candidate base_catalog_hash does not match signed predecessor")
             return "advance"
-    # Catch-up path: current must be a validly signed earlier generation whose source_commit is an
-    # ancestor of candidate's source_commit (or identical commit on metadata/l10n refresh) and whose
-    # downloads_updated_at is not newer than candidate's.
+    # Catch-up path: current must be a validly signed earlier generation.
+    # - When both generations belong to the monorepo (nwverse/persona), verify source_commit ancestry
+    #   in the trusted monorepo history and non-regressing downloads_updated_at.
+    # - When current came from the retired standalone distribution repository (nwverse/persona-extensions)
+    #   and candidate is a newer monorepo (nwverse/persona) generation, current's source_commit lives in
+    #   the legacy repository and cannot exist in monorepo git history; accept the cross-repository
+    #   cutover catch-up as long as candidate is signed from SOURCE_REPOSITORY and downloads_updated_at
+    #   does not regress.
     current_gen = current_body.get("generation")
     if current_gen is not None:
         current_gen = catalog.validate_generation(current_gen)
+        cur_repo = current_gen["repository"]
+        cand_repo = candidate_gen["repository"]
         cur_sha = current_gen["source_commit"]
         cand_sha = candidate_gen["source_commit"]
+        # Always enforce non-regressing downloads_updated_at when both carry it.
+        cur_ts = current_body.get("downloads_updated_at")
+        cand_ts = candidate_body.get("downloads_updated_at")
+        if cur_ts and cand_ts and _parse_rfc3339(cand_ts) < _parse_rfc3339(cur_ts):
+            raise ValueError("candidate downloads_updated_at predates legacy mirror")
+        if cur_repo == catalog.DISTRIBUTION_REPOSITORY and cand_repo == catalog.SOURCE_REPOSITORY:
+            # Valid cross-repository catch-up from retired standalone distribution generation to monorepo.
+            return "advance"
+        if cur_repo != cand_repo:
+            raise ValueError(
+                "legacy mirror generation repository cannot transition to candidate; refusing to overwrite"
+            )
         if cur_sha != cand_sha:
             # Verify cur_sha is an ancestor of cand_sha in the trusted monorepo history; a concurrent
             # commit on another branch or a newer commit in the legacy repo fails closed.
@@ -153,11 +172,6 @@ def check_mirror_advance(current_path, candidate_path, predecessor_path=None):
                 raise ValueError(
                     "legacy mirror source_commit is not an ancestor of candidate; refusing to overwrite"
                 ) from None
-        # When both carry downloads_updated_at, never regress the signed timestamp.
-        cur_ts = current_body.get("downloads_updated_at")
-        cand_ts = candidate_body.get("downloads_updated_at")
-        if cur_ts and cand_ts and _parse_rfc3339(cand_ts) < _parse_rfc3339(cur_ts):
-            raise ValueError("candidate downloads_updated_at predates legacy mirror")
         if cur_sha == cand_sha and cur_ts and cand_ts and _parse_rfc3339(cand_ts) == _parse_rfc3339(cur_ts):
             # Same commit and same timestamp but different payload without matching predecessor hash:
             # only allow if candidate directly chains from current.

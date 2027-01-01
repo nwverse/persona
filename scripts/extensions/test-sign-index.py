@@ -552,7 +552,9 @@ class SigningTests(CatalogFixture, unittest.TestCase):
 
     def test_check_mirror_advance_allows_catchup_and_blocks_regression(self):
         # Catalog A (commit 1111..., older timestamp) -> B (commit 2222..., predecessor) -> C (commit 3333..., candidate)
-        def write_gen(name, commit, base_hash, ts=None, version="1.2.3"):
+        def write_gen(name, commit, base_hash, ts=None, version="1.2.3",
+                      repository=catalog.SOURCE_REPOSITORY,
+                      repository_id=catalog.SOURCE_REPOSITORY_ID):
             body = {
                 "market_version": 1,
                 "name": "Synthetic market",
@@ -560,8 +562,8 @@ class SigningTests(CatalogFixture, unittest.TestCase):
                 "signing_key": self.public,
                 "extensions": [dict(self.entry, manifest=dict(self.entry["manifest"], version=version))],
                 "generation": {
-                    "repository": catalog.SOURCE_REPOSITORY,
-                    "repository_id": catalog.SOURCE_REPOSITORY_ID,
+                    "repository": repository,
+                    "repository_id": repository_id,
                     "base_catalog_hash": base_hash,
                     "source_commit": commit,
                     "source_inventory_hash": "sha256:" + "2" * 64,
@@ -610,6 +612,25 @@ class SigningTests(CatalogFixture, unittest.TestCase):
         c1_diverged, _ = write_gen("c1_div.json", "1" * 40, h2, "2027-01-01T01:00:00Z", "1.2.4")
         with self.assertRaisesRegex(ValueError, "diverges at the same source_commit"):
             sign_index.check_mirror_advance(c1, c1_diverged, c2)
+
+        # Cross-repository catch-up: legacy mirror still carries a retired nwverse/persona-extensions
+        # generation whose commit is not in the monorepo, while candidate is a newer monorepo catalog.
+        legacy_gen, _ = write_gen(
+            "legacy_gen.json", "9" * 40, "sha256:" + "0" * 64, "2027-01-01T00:45:00Z", "1.2.0",
+            repository=catalog.DISTRIBUTION_REPOSITORY, repository_id=catalog.DISTRIBUTION_REPOSITORY_ID,
+        )
+        with mock.patch.object(sign_index.index, "git", side_effect=AssertionError("must not query monorepo git for legacy repo SHA")):
+            self.assertEqual(sign_index.check_mirror_advance(legacy_gen, c3, c2), "advance")
+            # Cross-repository catch-up still rejects timestamp regression.
+            with self.assertRaisesRegex(ValueError, "predates legacy mirror"):
+                sign_index.check_mirror_advance(legacy_gen, c3_older_ts, c2)
+            # Reversing from monorepo back to legacy distribution repository is rejected.
+            legacy_newer, _ = write_gen(
+                "legacy_newer.json", "9" * 40, h2, "2027-01-01T04:00:00Z", "1.2.6",
+                repository=catalog.DISTRIBUTION_REPOSITORY, repository_id=catalog.DISTRIBUTION_REPOSITORY_ID,
+            )
+            with self.assertRaisesRegex(ValueError, "generation repository cannot transition"):
+                sign_index.check_mirror_advance(c1, legacy_newer, c2)
 
         # Tampered/unsigned legacy mirror file fails closed.
         tampered = self.directory / "tampered.json"
