@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/browsercookieswire"
 )
 
 // Computer is a Mac the assistant may operate through Cua Driver (the built-in plugin cua, docs/extensions/computer-use.md). In
@@ -970,27 +972,56 @@ func (p *BrowserCookieProfile) UnmarshalJSON(b []byte) error {
 
 // BrowserCookiesParams is the request body shared by browser.cookies.list, import, clear and export. Profile is
 // optional; an older client omits it and gets the assistant browser, and a hub sends a non-empty profile only to a
-// node that advertises remote_browser_cookies_v1.
+// node that advertises remote_browser_cookies_v1. IncludeStorage is sent only to a node advertising
+// remote_browser_storage_state_v1 and makes browser.cookies.clear also clear the revoked sites' origin storage.
 type BrowserCookiesParams struct {
-	Profile BrowserCookieProfile `json:"profile,omitempty"`
-	Cookies []BrowserCookie      `json:"cookies,omitempty"`
-	Sites   []string             `json:"sites,omitempty"`
-	All     bool                 `json:"all,omitempty"`
+	Profile        BrowserCookieProfile `json:"profile,omitempty"`
+	Cookies        []BrowserCookie      `json:"cookies,omitempty"`
+	Sites          []string             `json:"sites,omitempty"`
+	All            bool                 `json:"all,omitempty"`
+	IncludeStorage bool                 `json:"include_storage,omitempty"`
 }
 
 // BrowserCookies answers browser.cookies.*: the sites now (after an import or a clear), and what was done.
 type BrowserCookies struct {
-	Sites    []BrowserCookieSite  `json:"sites"`
-	Imported int                  `json:"imported,omitempty"`
-	Skipped  int                  `json:"skipped,omitempty"` // expired or malformed
-	Removed  int                  `json:"removed,omitempty"`
-	Profile  BrowserCookieProfile `json:"profile,omitempty"`
+	Sites          []BrowserCookieSite  `json:"sites"`
+	Imported       int                  `json:"imported,omitempty"`
+	Skipped        int                  `json:"skipped,omitempty"` // expired or malformed
+	Removed        int                  `json:"removed,omitempty"`
+	ClearedOrigins int                  `json:"cleared_origins,omitempty"`
+	Profile        BrowserCookieProfile `json:"profile,omitempty"`
 }
 
 // BrowserCookieExport answers browser.cookies.export for cross-machine sync: only cookies for requested sites.
 type BrowserCookieExport struct {
 	Cookies []BrowserCookie      `json:"cookies"`
 	Profile BrowserCookieProfile `json:"profile,omitempty"`
+}
+
+// BrowserStorageState is the Playwright-compatible storage state payload accepted by the remote-profile
+// storage-state route: every entry must belong to one of the declared registrable sites (or an explicit loopback
+// origin matching a loopback site entry).
+type BrowserStorageState struct {
+	Sites   []string                                `json:"sites"`
+	Cookies []BrowserCookie                         `json:"cookies,omitempty"`
+	Origins []browsercookieswire.StorageStateOrigin `json:"origins,omitempty"`
+}
+
+// BrowserStorageStateImportParams is the request body of the node method browser.storage_state.import.
+type BrowserStorageStateImportParams struct {
+	Profile BrowserCookieProfile                    `json:"profile,omitempty"`
+	Sites   []string                                `json:"sites"`
+	Cookies []BrowserCookie                         `json:"cookies,omitempty"`
+	Origins []browsercookieswire.StorageStateOrigin `json:"origins,omitempty"`
+}
+
+// BrowserStorageStateImportResult answers browser.storage_state.import with value-free counts and the sites now.
+type BrowserStorageStateImportResult struct {
+	Sites               []BrowserCookieSite  `json:"sites"`
+	ImportedCookies     int                  `json:"imported_cookies"`
+	ImportedOrigins     int                  `json:"imported_origins"`
+	ImportedStorageKeys int                  `json:"imported_storage_keys"`
+	Profile             BrowserCookieProfile `json:"profile,omitempty"`
 }
 
 // ComputerJob is one install or grant the node runs in the background (docs/extensions/computer-use.md "One-tap installation").

@@ -28,10 +28,11 @@ const (
 	remoteSessionCookieTTL = 30 * 24 * time.Hour
 )
 
-// RemoteCookiesForCall routes a built-in browser.cookies.* call with a non-empty profile to the remote adapter and
-// reports handled=false for every other method and for the empty assistant-browser profile.
+// RemoteCookiesForCall routes a built-in browser.cookies.* call (and browser.storage_state.import) with a non-empty
+// profile to the remote adapter and reports handled=false for every other method and for the empty assistant-browser
+// profile.
 func (h *Hosts) RemoteCookiesForCall(ctx context.Context, id, method string, params json.RawMessage, logf func(string, ...any)) (any, bool, error) {
-	if id != "ego" || !strings.HasPrefix(method, "cookies.") || len(params) == 0 {
+	if id != "ego" || len(params) == 0 || !(strings.HasPrefix(method, "cookies.") || method == "storage_state.import") {
 		return nil, false, nil
 	}
 	var p proto.BrowserCookiesParams
@@ -55,17 +56,27 @@ func (h *Hosts) RemoteCookiesJSONForCall(ctx context.Context, id, method string,
 	return raw, true, err
 }
 
-// RemoteCookies serves browser.cookies.* for a non-empty remote profile. The empty assistant-browser profile never
-// reaches here: the node's builtin routing keeps it on the existing ego/linux-cdp path.
+// RemoteCookies serves browser.cookies.* and browser.storage_state.import for a non-empty remote profile. The empty
+// assistant-browser profile never reaches here: the node's builtin routing keeps it on the existing ego/linux-cdp path.
 func (h *Hosts) RemoteCookies(ctx context.Context, method string, params json.RawMessage, logf func(string, ...any)) (any, error) {
 	h.init()
 	var p proto.BrowserCookiesParams
-	if len(params) > 0 {
+	var sp proto.BrowserStorageStateImportParams
+	profileRaw := proto.BrowserCookieProfile("")
+	if method == "browser.storage_state.import" {
+		if len(params) > 0 {
+			if err := json.Unmarshal(params, &sp); err != nil {
+				return nil, err
+			}
+		}
+		profileRaw = sp.Profile
+	} else if len(params) > 0 {
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, err
 		}
+		profileRaw = p.Profile
 	}
-	profile, err := browsercookies.ValidateCookieProfile(string(p.Profile))
+	profile, err := browsercookies.ValidateCookieProfile(string(profileRaw))
 	if err != nil {
 		return nil, err
 	}
@@ -76,9 +87,9 @@ func (h *Hosts) RemoteCookies(ctx context.Context, method string, params json.Ra
 	case proto.BrowserCookieProfileRemotePrivateAllowed:
 		host = &h.remotePrivate
 	case proto.BrowserCookieProfileAssistant:
-		return nil, fmt.Errorf("browser.cookies: profile %q is not a remote browser profile", p.Profile)
+		return nil, fmt.Errorf("browser.cookies: profile %q is not a remote browser profile", profileRaw)
 	default:
-		return nil, fmt.Errorf("browser.cookies: unknown profile %q", p.Profile)
+		return nil, fmt.Errorf("browser.cookies: unknown profile %q", profileRaw)
 	}
 	if host.remote == nil || host.remote.allowPrivate != (profile == proto.BrowserCookieProfileRemotePrivateAllowed) {
 		return nil, errors.New("browser.cookies: remote browser host is unavailable")
@@ -92,9 +103,11 @@ func (h *Hosts) RemoteCookies(ctx context.Context, method string, params json.Ra
 	case "browser.cookies.import":
 		return host.remoteCookiesImport(ctx, profile, p.Cookies, logf)
 	case "browser.cookies.clear":
-		return host.remoteCookiesClear(ctx, profile, p.Sites, p.All, logf)
+		return host.remoteCookiesClear(ctx, profile, p.Sites, p.All, p.IncludeStorage, logf)
 	case "browser.cookies.export":
 		return host.remoteCookiesExport(ctx, profile, p.Sites, logf)
+	case "browser.storage_state.import":
+		return host.remoteStorageStateImport(ctx, profile, sp, logf)
 	default:
 		return nil, fmt.Errorf("unknown method %s", method)
 	}
@@ -171,14 +184,14 @@ func (host *Host) remoteCookiesImport(ctx context.Context, profile proto.Browser
 	return out, err
 }
 
-func (host *Host) remoteCookiesClear(ctx context.Context, profile proto.BrowserCookieProfile, sites []string, all bool, logf func(string, ...any)) (*proto.BrowserCookies, error) {
+func (host *Host) remoteCookiesClear(ctx context.Context, profile proto.BrowserCookieProfile, sites []string, all, includeStorage bool, logf func(string, ...any)) (*proto.BrowserCookies, error) {
 	normalized := browsercookies.NormalizeClearSites(sites)
 	if !all && len(normalized) == 0 {
 		return nil, errors.New("specify sites to clear or set all=true")
 	}
 	var out *proto.BrowserCookies
 	err := host.withRemoteCDP(ctx, logf, func(conn *cdpConn) error {
-		removed, err := remoteClearCookies(ctx, conn, normalized, all, logf)
+		removed, clearedOrigins, err := remoteClearCookies(ctx, conn, normalized, all, includeStorage, logf)
 		if err != nil {
 			return err
 		}
@@ -187,9 +200,10 @@ func (host *Host) remoteCookiesClear(ctx context.Context, profile proto.BrowserC
 			return err
 		}
 		out = &proto.BrowserCookies{
-			Sites:   browsercookies.SitesOf(browsercookies.RawCookiesOf(allCookies)),
-			Removed: removed,
-			Profile: profile,
+			Sites:          browsercookies.SitesOf(browsercookies.RawCookiesOf(allCookies)),
+			Removed:        removed,
+			ClearedOrigins: clearedOrigins,
+			Profile:        profile,
 		}
 		return nil
 	})
@@ -337,14 +351,22 @@ func remoteSetCookies(ctx context.Context, conn *cdpConn, cookies []browsercooki
 	return nil
 }
 
-func remoteClearCookies(ctx context.Context, conn *cdpConn, sites []string, clearAll bool, logf func(string, ...any)) (int, error) {
+func remoteClearCookies(ctx context.Context, conn *cdpConn, sites []string, clearAll, includeStorage bool, logf func(string, ...any)) (int, int, error) {
 	before, err := remoteGetAllCookies(ctx, conn)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
+	}
+	clearedOrigins := 0
+	if includeStorage {
+		origins := browsercookies.StorageStateClearOrigins(before, sites, clearAll)
+		clearedOrigins, err = remoteClearOriginStorage(ctx, conn, origins, clearAll, logf)
+		if err != nil {
+			return 0, 0, err
+		}
 	}
 	if clearAll {
 		if err := conn.call(ctx, "", "Storage.clearCookies", map[string]any{}, nil); err == nil {
-			return len(before), nil
+			return len(before), clearedOrigins, nil
 		}
 		removed := 0
 		err := withRemoteCDPTab(ctx, conn, func(tabSID string) error {
@@ -369,9 +391,9 @@ func remoteClearCookies(ctx context.Context, conn *cdpConn, sites []string, clea
 		})
 		if err != nil {
 			logf("remote cookies: clear all failed")
-			return 0, errors.New("could not clear cookies in the remote browser profile")
+			return 0, 0, errors.New("could not clear cookies in the remote browser profile")
 		}
-		return removed, nil
+		return removed, clearedOrigins, nil
 	}
 
 	var toDelete []browsercookieswire.CDPFullCookie
@@ -381,7 +403,7 @@ func remoteClearCookies(ctx context.Context, conn *cdpConn, sites []string, clea
 		}
 	}
 	if len(toDelete) == 0 {
-		return 0, nil
+		return 0, clearedOrigins, nil
 	}
 	removed := 0
 	err = withRemoteCDPTab(ctx, conn, func(tabSID string) error {
@@ -403,9 +425,40 @@ func remoteClearCookies(ctx context.Context, conn *cdpConn, sites []string, clea
 	})
 	if err != nil {
 		logf("remote cookies: clear sites failed")
-		return 0, errors.New("could not clear site cookies in the remote browser profile")
+		return 0, 0, errors.New("could not clear site cookies in the remote browser profile")
 	}
-	return removed, nil
+	return removed, clearedOrigins, nil
+}
+
+// remoteClearOriginStorage revokes origin storage (cookies, localStorage, IndexedDB, service workers and cache
+// storage) for every discovered origin. With clearAll it also asks Chromium to clear "*" where the build supports it.
+func remoteClearOriginStorage(ctx context.Context, conn *cdpConn, origins []string, clearAll bool, logf func(string, ...any)) (int, error) {
+	cleared := 0
+	err := withRemoteCDPTab(ctx, conn, func(tabSID string) error {
+		for _, origin := range origins {
+			if err := conn.call(ctx, tabSID, "Storage.clearDataForOrigin", map[string]any{
+				"origin":       origin,
+				"storageTypes": browsercookieswire.CDPOriginClearStorageTypes,
+			}, nil); err != nil {
+				logf("remote cookies: clear origin storage failed for %d origins", len(origins))
+				return errors.New("could not clear site storage in the remote browser profile")
+			}
+			cleared++
+		}
+		if clearAll {
+			if err := conn.call(ctx, tabSID, "Storage.clearDataForOrigin", map[string]any{
+				"origin":       "*",
+				"storageTypes": browsercookieswire.CDPOriginClearStorageTypes,
+			}, nil); err != nil {
+				logf("remote cookies: wildcard origin storage clear is not supported by this browser")
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return cleared, nil
 }
 
 // waitRemoteCookies waits briefly for Chromium's cookie store to make newly set cookies visible before reading the
