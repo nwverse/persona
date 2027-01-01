@@ -524,8 +524,8 @@ if args == ['tool', 'dist', 'list']:
         with patch.object(pool, "build_target", side_effect=lambda target: started.set()):
             pool.start()
             try:
-                self.assertFalse(started.wait(0.2))
                 pool.runtime_ready.set()
+                self.assertFalse(started.wait(0.2))
                 pool.web_ready.set()
                 self.assertTrue(started.wait(2))
             finally:
