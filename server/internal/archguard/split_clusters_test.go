@@ -388,6 +388,22 @@ var movedClusters = []struct {
 		"KBRetainCheckpoint", "KBRetainPurgeCandidates",
 		"SaveKBRetainProgress", "DiscardKBPurgeRetainProgress",
 	}},
+	// Token usage persistence (#34788, #52748): machine_usage, usage_dirs, usage_backfill, direction spans, and
+	// usage_session_shards extracted out of internal/db onto db.Executor / db.NewExecutor(d) and db.WriteBatches,
+	// removing internal/usagemeter from internal/db. usage_task_outcomes.go stays in internal/db solely for
+	// TodoSupervisionReviewsByIDs (todo_supervision), so only the three moved usage-table methods are locked there.
+	{"db", "devices/usagestore", []string{"usage.go", "usage_replay.go", "usage_directions.go"}, []string{
+		"UsageMinuteStep", "UsageRolledStep", "UsageHourStep",
+		"UsageWrite", "UsageRow", "UsageBy", "UsageSum", "UsageByMachine", "UsageByAgent", "UsageByModel",
+		"UsageSpan", "UsageDirRow", "UsageDirSpan", "UsageBackfill",
+		"UsageMeteredBefore", "UsageZstBackfillAgents", "UsageBackfillRecord", "UsageBackfillRecordFor",
+		"UsageDirectionSpan", "UsageBucketRow", "UsageSessionShardRow",
+		"AddUsage", "RecentRuntimeUsage", "PutUsage", "PutUsages",
+		"RollupUsage", "RollupUsageHours", "PruneUsage",
+		"UsageSeries", "UsageSpans", "UsageDirs", "PutUsageDirs", "UsageDirSpans",
+		"PutUsageBackfill", "PutUsageBackfillZst",
+		"UsageDirectionSpans", "UsageBucketsRange", "UsageSessionShardsRange", "DeleteUsageSessionShardsBefore",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

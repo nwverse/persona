@@ -270,7 +270,7 @@ func TestTaskWorkspaceScratchFlexibleHealthDetour(t *testing.T) {
 	}
 	blockWorkLauncher(s, "l4")
 	pl := newPlacement("l4", "enforce")
-	ctx := context.WithValue(context.Background(), placementKey{}, pl)
+	ctx := withPlacement(context.Background(), pl)
 	task := PlanTask{
 		Machine:       "l4",
 		MachinePolicy: machineFlexible,

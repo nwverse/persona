@@ -7,13 +7,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 )
 
 // Token usage by model (#23284, docs/server/machines.md "Token usage by project"): By project's ranges again, split by
 // model, and the columns the web stacks by model (the last 7 days, today's hours). Every machine's rows summed by
-// model (db.UsageSpans), so a range's models add up to the calendar's total for the same days. The hub folds the ids
+// model (usagestore.UsageSpans), so a range's models add up to the calendar's total for the same days. The hub folds the ids
 // of one model into one key and gives the five largest of the week their color slots; the apps only draw them.
 
 // usageModelKey is a model's id without what only says where it runs or which snapshot it is, its case kept, as the
@@ -97,11 +97,11 @@ type modelWeek struct {
 
 // usageModelWeek reads the week's days and today's hours by model.
 func (d *Devices) usageModelWeek(ctx context.Context, dayBounds, hourBounds []time.Time) (modelWeek, error) {
-	days, _, err := d.usageSpans(ctx, dayBounds, db.UsageByModel)
+	days, _, err := d.usageSpans(ctx, dayBounds, usagestore.UsageByModel)
 	if err != nil {
 		return modelWeek{}, err
 	}
-	hours, _, err := d.usageSpans(ctx, hourBounds, db.UsageByModel)
+	hours, _, err := d.usageSpans(ctx, hourBounds, usagestore.UsageByModel)
 	if err != nil {
 		return modelWeek{}, err
 	}

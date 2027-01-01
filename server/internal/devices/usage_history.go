@@ -10,8 +10,9 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Token usage history (docs/server/machines.md "Token usage history"): the calendar of tokens a day on the assistant's
@@ -32,11 +33,11 @@ const (
 	usagePaceDays = 7
 )
 
-// usageHistoryStore keeps the history: rolls the ten-minute rows past a week up into hours (db.RollupUsageHours) and
-// sums spans of time (db.UsageSpans). A usageStore without it drops the rows past a week.
+// usageHistoryStore keeps the history: rolls the ten-minute rows past a week up into hours (usagestore.RollupUsageHours) and
+// sums spans of time (usagestore.UsageSpans). A usageStore without it drops the rows past a week.
 type usageHistoryStore interface {
 	RollupUsageHours(ctx context.Context, before time.Time) (int64, error)
-	UsageSpans(ctx context.Context, bounds []time.Time, by db.UsageBy) ([]db.UsageSpan, error)
+	UsageSpans(ctx context.Context, bounds []time.Time, by usagestore.UsageBy) ([]usagestore.UsageSpan, error)
 }
 
 // UsageDay is one day of the calendar in the user's zone.
@@ -211,8 +212,8 @@ func usageHourBounds(now time.Time, loc *time.Location, n int) []time.Time {
 
 // usageSpans sums every machine's usage into the spans between bounds: from Postgres, or from memory (the last 26
 // hours) without it. stored: from Postgres.
-func (d *Devices) usageSpans(ctx context.Context, bounds []time.Time, by db.UsageBy) (spans []db.UsageSpan, stored bool, err error) {
-	if st, ok := d.opts.Store.(usageHistoryStore); ok {
+func (d *Devices) usageSpans(ctx context.Context, bounds []time.Time, by usagestore.UsageBy) (spans []usagestore.UsageSpan, stored bool, err error) {
+	if st, ok := d.usageHistoryStore(); ok {
 		qBounds, spanIndex := strictBounds(bounds)
 		if len(qBounds) < 2 {
 			return nil, true, nil
@@ -234,7 +235,7 @@ func (d *Devices) usageSpans(ctx context.Context, bounds []time.Time, by db.Usag
 }
 
 // spans is UsageSpans over the buckets in memory.
-func (u *usageBook) spans(bounds []time.Time, by db.UsageBy) []db.UsageSpan {
+func (u *usageBook) spans(bounds []time.Time, by usagestore.UsageBy) []usagestore.UsageSpan {
 	if len(bounds) < 2 {
 		return nil
 	}
@@ -242,7 +243,7 @@ func (u *usageBook) spans(bounds []time.Time, by db.UsageBy) []db.UsageSpan {
 		span                  int
 		machine, agent, model string
 	}
-	sums := map[key]*db.UsageSpan{}
+	sums := map[key]*usagestore.UsageSpan{}
 	u.mu.Lock()
 	for id, m := range u.machines {
 		for k, b := range m.buckets {
@@ -253,16 +254,16 @@ func (u *usageBook) spans(bounds []time.Time, by db.UsageBy) []db.UsageSpan {
 			i := sort.Search(len(bounds), func(i int) bool { return bounds[i].After(t) }) - 1
 			kk := key{span: i}
 			switch by {
-			case db.UsageByMachine:
+			case usagestore.UsageByMachine:
 				kk.machine = id
-			case db.UsageByAgent:
+			case usagestore.UsageByAgent:
 				kk.agent = k.agent
-			case db.UsageByModel:
+			case usagestore.UsageByModel:
 				kk.model = k.model
 			}
 			s := sums[kk]
 			if s == nil {
-				s = &db.UsageSpan{Span: i, Machine: kk.machine, Agent: kk.agent, Model: kk.model}
+				s = &usagestore.UsageSpan{Span: i, Machine: wireids.MachineID(kk.machine), Agent: kk.agent, Model: kk.model}
 				sums[kk] = s
 			}
 			s.Input += b.Input
@@ -273,18 +274,18 @@ func (u *usageBook) spans(bounds []time.Time, by db.UsageBy) []db.UsageSpan {
 		}
 	}
 	u.mu.Unlock()
-	out := make([]db.UsageSpan, 0, len(sums))
+	out := make([]usagestore.UsageSpan, 0, len(sums))
 	for _, s := range sums {
 		out = append(out, *s)
 	}
-	slices.SortFunc(out, func(a, b db.UsageSpan) int {
+	slices.SortFunc(out, func(a, b usagestore.UsageSpan) int {
 		return cmp.Or(cmp.Compare(a.Span, b.Span), cmp.Compare(a.Machine, b.Machine), cmp.Compare(a.Agent, b.Agent),
 			cmp.Compare(a.Model, b.Model))
 	})
 	return out
 }
 
-func spanTokens(s db.UsageSpan) UsageTokens {
+func spanTokens(s usagestore.UsageSpan) UsageTokens {
 	return UsageTokens{Input: s.Input, CacheWrite: s.CacheWrite, CacheRead: s.CacheRead, Output: s.Output, Requests: s.Requests}
 }
 
@@ -300,7 +301,7 @@ func (t *UsageTokens) plus(o UsageTokens) {
 func (d *Devices) usageDays(ctx context.Context, n int, now time.Time) (UsageDays, error) {
 	loc := d.location()
 	bounds := usageDayBounds(now, loc, n)
-	spans, stored, err := d.usageSpans(ctx, bounds, db.UsageSum)
+	spans, stored, err := d.usageSpans(ctx, bounds, usagestore.UsageSum)
 	if err != nil {
 		return UsageDays{}, err
 	}
@@ -321,11 +322,11 @@ func (d *Devices) usageDays(ctx context.Context, n int, now time.Time) (UsageDay
 func (d *Devices) usageHours(ctx context.Context, n int, now time.Time) (UsageHours, error) {
 	loc := d.location()
 	bounds := usageHourBounds(now, loc, n)
-	spans, stored, err := d.usageSpans(ctx, bounds, db.UsageByMachine)
+	spans, stored, err := d.usageSpans(ctx, bounds, usagestore.UsageByMachine)
 	if err != nil {
 		return UsageHours{}, err
 	}
-	byAgent, _, err := d.usageSpans(ctx, bounds, db.UsageByAgent)
+	byAgent, _, err := d.usageSpans(ctx, bounds, usagestore.UsageByAgent)
 	if err != nil {
 		return UsageHours{}, err
 	}
@@ -343,13 +344,14 @@ func (d *Devices) usageHours(ctx context.Context, n int, now time.Time) (UsageHo
 		tok := spanTokens(s)
 		out.Hours[s.Span].plus(tok)
 		out.Total.plus(tok)
-		sh := shares[s.Machine]
+		mid := string(s.Machine)
+		sh := shares[mid]
 		if sh == nil {
-			sh = &UsageMachineShare{ID: s.Machine}
-			if m := d.machineByID(s.Machine); m != nil {
+			sh = &UsageMachineShare{ID: mid}
+			if m := d.machineByID(mid); m != nil {
 				sh.Name = m.cfg.Name
 			}
-			shares[s.Machine] = sh
+			shares[mid] = sh
 		}
 		sh.plus(tok)
 	}
@@ -435,7 +437,7 @@ func (d *Devices) usagePace(ctx context.Context, now time.Time) (*devicewire.Usa
 		addSpan(cutoff, next, paceAfter)
 	}
 	addSpan(starts[n], now, paceToday)
-	spans, _, err := d.usageSpans(ctx, bounds, db.UsageSum)
+	spans, _, err := d.usageSpans(ctx, bounds, usagestore.UsageSum)
 	if err != nil {
 		return nil, err
 	}
@@ -462,7 +464,7 @@ func (d *Devices) usagePace(ctx context.Context, now time.Time) (*devicewire.Usa
 	for t := starts[0]; !t.After(starts[n]); t = t.Add(time.Hour) {
 		hours = append(hours, t)
 	}
-	byHour, _, err := d.usageSpans(ctx, hours, db.UsageSum)
+	byHour, _, err := d.usageSpans(ctx, hours, usagestore.UsageSum)
 	if err != nil {
 		return nil, err
 	}

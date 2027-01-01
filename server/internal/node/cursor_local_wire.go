@@ -36,10 +36,6 @@ func (cursorInboxPolicy) LocalCommandAllowed(home, name string, args []string, c
 	return (&Node{home: home}).inboxReadOnlyLocalCommand(name, args, cwd, piped)
 }
 
-func (h nodeCursorBridgeHost) ReadonlyPolicy() cursor.ReadonlyPolicy {
-	return cursorInboxPolicy{}
-}
-
 func (n *Node) setCursorHistory(on bool) (waitHooks func()) {
 	waitHooks = func() {}
 	if !n.cursor.SetHistoryEnabled(on) {
