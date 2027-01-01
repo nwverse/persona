@@ -1156,6 +1156,23 @@ own mappings. No new dependency from data to navigation or features is needed.
 exercise the same bounded FIFO with real JNI, failure injection and a blocked worker. Diagnostics contain
 only closed codes and counts. No callback is constructed in shared source sets for these observations.
 
+### Legacy notices, device prompts and agent names (#52883)
+
+- `sourceLabelIds` and `searchFields` sample the same item through `LineItem.injected` and `injectedOf`.
+  Only complete, unmarked user text without an app or peer sender is eligible. Leave explicit sources,
+  extension events and supervision local. The observer compares the entire notice or JSON `null` and
+  reports the frozen restart wording separately. It cannot change who sent a message or hide a row.
+- `StarPromptStore` supplies the actual immutable state, event, one clock reading and the returned step.
+  The worker compares all persisted fields, the pill, card and toast. It never reads preferences or opens a link.
+- The Debug app binds the design system to the data worker, not the reverse. Compare static session marks
+  and progress names separately, after the progress reader has chosen a provider. A descriptor or model
+  vendor badge is not a product name. Preserve local spellings even when only the case differs.
+
+[Observer tests](../../android/core/data/src/testDebug/kotlin/persona/core/data/NoticePromptNameProjectionTest.kt)
+cover real host JNI, malformed replies and a stalled queue. All comparisons use the existing Debug switch.
+[Release checks](../../android/app/src/testRelease/java/persona/android/ProjectionReleaseCallSitesTest.kt)
+inspect the callers, generated siblings and inert stubs before shrinking.
+
 ### HarmonyOS: equivalent computations, unchanged UI
 
 As with `CoreSyncDriver` (#51991), `CoreStorageDriver` (#52059) and `AssistantSearch` / `InboxWorkspace` (#52228),
@@ -1219,6 +1236,15 @@ Above 128 rows the reader keeps the entire TypeScript result, never a truncated 
   viewer and SVG does not become a bitmap. Text and binary fallback, edit eligibility and all permissions stay
   local. [Host tests](../../harmony/tests/core-host/navigation-usage-file-consumers.test.mjs) verify hits,
   disagreement, invalidation, malformed replies and late completion for all three readers.
+- `forwardPrefix` and `wireForwardBlock` (#52883) use separate one-entry slots for reading and writing.
+  A read must agree on every attribute, origin, adjacent group and the remaining message. Restore fresh
+  records in the local field order or keep the original parser. Only wire fields enter a write, never
+  local image or transfer handles. Do not reinterpret a different whitespace or escaping decision.
+- `whenForm` uses both exact instants and both host-resolved days. Different rounding and future-day
+  decisions stay local. `knownEngineOrEmpty` and `normalizeAgentID` can reuse only a product that maps
+  to the same static driver ID. Blank defaults, unknown IDs and descriptors still follow the client.
+  Each scalar slot keeps at most 16 answers. [Consumer tests](../../harmony/tests/core-host/forward-time-agent-consumers.test.mjs)
+  check skipped local work, rejected answers and stale tasks after clear, reset and rebind.
 
 [Sidebar and change tests](../../harmony/tests/core-host/sidebar-fold-consumers.test.mjs) use the real Rust helper
 with both readers per domain. They check all 39 sidebar and 13 change inputs, 2,016 sidebar combinations and
