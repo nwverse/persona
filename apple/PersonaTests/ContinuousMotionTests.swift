@@ -7,9 +7,9 @@ import Testing
 /// has the loop fails too: take it out rather than leave a stale line. Reads the sources, like `HoldSourceTests`.
 struct ContinuousMotionTests {
     private static let apple = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-    /// The app targets; `Packages/` (BeautifulUI) is a library with its own rules.
+    /// The app targets and their shared design sources. BeautifulUI has its own rules.
     private static let dirs = ["Persona", "Modules", "PersonaWatch", "PersonaWidgets", "PersonaWatchWidgets", "LiveActivity",
-                               "Shared", "Vision", "PersonaVisionWidgets", "PersonaLink"]
+                               "Shared", "Vision", "PersonaVisionWidgets", "PersonaLink", "Packages/PersonaDesign/Sources"]
     private static let loop = try! NSRegularExpression(
         pattern: #"repeatForever|TimelineView\(\.animation|phaseAnimator|repeatCount = \.infinity|startAnimating\(\)"#)
 

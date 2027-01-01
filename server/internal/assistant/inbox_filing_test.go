@@ -28,17 +28,17 @@ func filingItem(h *inboxHub, id string) *record.InboxItem {
 	it.Title = "Example"
 	now := time.Now().UTC()
 	changes := []DocChange{{Field: "status", Value: "complete"}}
-	it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, Since: &now}
+	it.Handling = &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, Since: &now}
 	it.Agent = &record.InboxAgent{State: record.AgentDrafted, Wake: true, Draft: "Keep this draft", Note: "Keep this context",
 		Changes: changes, DraftedAt: &now, StartedAt: &now, Back: record.HandlingWaiting, Lost: []string{"old-session"}}
 	it.Suggestion = &record.InboxSuggestion{Version: 7, Kind: record.SuggestReply, Text: it.Agent.Draft, Note: it.Agent.Note, Changes: changes, At: now}
 	for i := range 20 {
 		it.Agent.QueueNote(record.InboxNote{Name: prompts.NoteInstructed, Text: fmt.Sprintf("pending-%d", i)})
 	}
-	it.Chain = make([]record.InboxChainEntry, 1, chainMax+1)
+	it.Chain = make([]record.InboxChainEntry, 1, record.ChainMax+1)
 	it.Chain[0] = record.InboxChainEntry{ID: "c1", Kind: record.ChainReceived, Text: "Original message", At: now,
 		Link:     &record.InboxChainLink{Type: record.LinkSource, URL: "https://example.com/message"},
-		Messages: []InboxChainMessage{{Sender: "Example", Text: "Original message", At: &now}}}
+		Messages: []assistantwire.InboxChainMessage{{Sender: "Example", Text: "Original message", At: &now}}}
 	it.ChainSeq, it.SuggestSeq = 1, 7
 	h.Service.inbox.look().Items()[id] = it
 	return it
@@ -287,7 +287,7 @@ func TestInboxFilingTellsNobodyAfterATakeover(t *testing.T) {
 				defer b.Release()
 				it.Agent = &record.InboxAgent{State: record.AgentDrafted, MachineID: "server", SessionID: "new-conversation", Draft: "New draft", Wake: true}
 				it.Suggestion = &record.InboxSuggestion{Version: 8, Kind: record.SuggestReply, Text: "New draft", At: time.Now().UTC()}
-				it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "server", SessionID: "new-conversation"}
+				it.Handling = &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "server", SessionID: "new-conversation"}
 			}
 			st.failAll = tc.fails
 			failed := false

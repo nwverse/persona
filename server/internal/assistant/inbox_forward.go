@@ -594,7 +594,7 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *record.Inbo
 	}
 
 	if it.Source == source.PostSource && it.Kind == inboxcontext.DeploymentSkipKind {
-		if pending == nil && it.NowKey() != NowDoneMuted {
+		if pending == nil && it.NowKey() != record.NowDoneMuted {
 			if delivery, handled := s.forwardDeploymentSkipToWait(ctx, it, t, canonicalURL); handled {
 				return delivery
 			}
@@ -612,7 +612,7 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *record.Inbo
 	}
 
 	// An event is evidence for the supervisor to verify, not authorization to restart a parked worker.
-	if it.NowKey() == NowDoneMuted || t.Supervision != nil && t.Supervision.Parking() != nil {
+	if it.NowKey() == record.NowDoneMuted || t.Supervision != nil && t.Supervision.Parking() != nil {
 		if !inboxlink.ForwardWakesSupervisor(it.Kind, canonicalURL, needsUserWakeEligible(t), wait, inboxlink.PRStatusUrgent(todobook.PrFacts(t, canonicalURL))) {
 			return todoForwardDelivery{status: inboxlink.StatusVisible, commitLedger: true, reason: "read-only PR activity stays in the Inbox while parked"}
 		}
@@ -703,7 +703,7 @@ func (s *Service) retryUncertainInboxForward(ctx context.Context, it *record.Inb
 	}) {
 		return wait("original binding removed", false)
 	}
-	if todobook.TodoParking(t) != nil || it.NowKey() == NowDoneMuted {
+	if todobook.TodoParking(t) != nil || it.NowKey() == record.NowDoneMuted {
 		return wait("waiting for the original task to resume", true)
 	}
 	am, ok := s.device(ctx, pending.MachineID.String())

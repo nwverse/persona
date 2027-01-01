@@ -1,4 +1,5 @@
 import { legacyContextTag, legacyFileTag, legacyProduct } from './WireCompatibility.ts';
+import { projectedForwardBlock, projectedForwardPrefix } from './ForwardProjection.ts';
 
 /** The shared forward block contract from spec/fixtures/forward. Local image handles never go on the wire. */
 export type ForwardFields = Record<string,Object>;
@@ -29,6 +30,9 @@ export function forwardTimestamp(value:number):string {
    (offset===0?'Z':(offset<0?'-':'+')+pad(Math.floor(Math.abs(offset)/60))+':'+pad(Math.abs(offset)%60));
 }
 export function wireForwardBlock(source:ForwardFields,tag:string):string {
+ return projectedForwardBlock(source, tag, localForwardBlock);
+}
+function localForwardBlock(source:ForwardFields,tag:string):string {
  const value=(key:string):string=>typeof source[key]==='string'?source[key] as string:'';
  const keys=['kind','title','url','msg','role','author','chat','project','machine','time'];
  const attrs=keys.filter(k=>k==='kind'||k==='title'||!!value(k)).map(k=>k+'="'+wireContextAttribute(value(k))+'"').join(' ');
@@ -41,6 +45,9 @@ function unescapeWireContextBody(value:string):string {
  return value.replace(esc,'<$1');
 }
 export function forwardPrefix(input:string):ParsedForwardPrefix {
+ return projectedForwardPrefix(input, localForwardPrefix, forwardOrigin, forwardGroups);
+}
+function localForwardPrefix(input:string):ParsedForwardPrefix {
  const entries:ForwardFields[]=[];let rest=input;
  const tokRe=new RegExp('<(?:persona|' + legacyProduct + ')-context(?:\\s+[^<>]*)?>|<\\/(?:persona|' + legacyProduct + ')-context\\s*>','g');
  while(entries.length<60){

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
+	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -27,19 +28,16 @@ import (
 )
 
 // fakeHost is a Host on platformtest's FakeBase (the store, the log, the owner's hello, the computers and their
-// session lists). The node's calls go to answer; every node call, confirmation, not-done answer, supervision read,
-// NodeReady and launcher scope the component asks for is recorded whole.
+// session lists). The node's calls go to answer; every node call, confirmation, supervision read, NodeReady and
+// launcher scope the component asks for is recorded whole.
 type fakeHost struct {
 	*platformtest.FakeBase
 	mu            sync.Mutex
 	cards         []proto.Interaction
-	unresolved    map[string]bool // machine/session: an approval or a question the owner has not answered
-	readOnly      map[string]bool // session: stopped and read-only (StoppedAgent)
-	allow         bool            // what ConfirmOutbound answers
+	allow         bool // what Confirm answers
 	outcome       string
 	confirmErr    error
 	confirms      []confirmAsk
-	notDone       []notDoneAsk
 	supervised    bool
 	supervisedErr error
 	supervisions  []supervisionAsk
@@ -56,8 +54,6 @@ type confirmAsk struct {
 	machine, self, tool, text, summary string
 	input                              string
 }
-
-type notDoneAsk struct{ outcome, declined, nothing string }
 
 type supervisionAsk struct {
 	self    string
@@ -79,8 +75,7 @@ var mac = assistantwire.Device{ID: "mac", Name: "Mac"}
 // newHost is a fakeHost with the computer mac, connected, whose node announced both switches; the phone lets every
 // switch go.
 func newHost(t *testing.T) *fakeHost {
-	h := &fakeHost{FakeBase: platformtest.NewBase(t), unresolved: map[string]bool{}, readOnly: map[string]bool{},
-		allow: true, connected: map[string]bool{"mac": true},
+	h := &fakeHost{FakeBase: platformtest.NewBase(t), allow: true, connected: map[string]bool{"mac": true},
 		announced: map[string]bool{"mac/" + nodeproto.LauncherSwitchNow: true, "mac/" + nodeproto.LauncherSwitchIdle: true}}
 	h.SetDevices(mac)
 	h.SetSessions("mac")
@@ -98,6 +93,10 @@ func newHost(t *testing.T) *fakeHost {
 	return h
 }
 
+func newComponent(h *fakeHost, q *Queue) *Component {
+	return New(h, q, WithOutboundGate(h), WithLauncherScope(h))
+}
+
 func (h *fakeHost) nodeCalls() []nodeCall {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -105,7 +104,7 @@ func (h *fakeHost) nodeCalls() []nodeCall {
 }
 
 func (h *fakeHost) FindAgent(ctx context.Context, machine, id string) (assistantwire.Device, proto.Session, error) {
-	m, ok := h.MachineByName(ctx, machine)
+	m, ok := assistantwire.FindMachine(h.DeviceList(ctx), machine)
 	if !ok {
 		return assistantwire.Device{}, proto.Session{}, errors.New("no such computer")
 	}
@@ -113,15 +112,6 @@ func (h *fakeHost) FindAgent(ctx context.Context, machine, id string) (assistant
 		return m, c, nil
 	}
 	return assistantwire.Device{}, proto.Session{}, errors.New("no such agent")
-}
-
-func (h *fakeHost) MachineByName(ctx context.Context, name string) (assistantwire.Device, bool) {
-	for _, m := range h.DeviceList(ctx) {
-		if m.ID == name || m.Name == name {
-			return m, true
-		}
-	}
-	return assistantwire.Device{}, false
 }
 
 func (h *fakeHost) DecoratedSession(machine, sid string) (proto.Session, bool) {
@@ -134,51 +124,11 @@ func (h *fakeHost) PendingInteractions() []proto.Interaction {
 	return slices.Clone(h.cards)
 }
 
-func (h *fakeHost) SessionUnresolvedApproval(c proto.Session) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.unresolved[c.MachineID+"/"+c.SessionID]
-}
-
-func (h *fakeHost) ConfirmOutbound(_ context.Context, machine, self, tool, text, summary string, input json.RawMessage) (bool, string, error) {
+func (h *fakeHost) Confirm(_ context.Context, machine, self, tool, text, summary string, input json.RawMessage) (bool, string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.confirms = append(h.confirms, confirmAsk{machine, self, tool, text, summary, string(input)})
 	return h.allow, h.outcome, h.confirmErr
-}
-
-func (h *fakeHost) OutboundNotDone(outcome, declined, nothing string) string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.notDone = append(h.notDone, notDoneAsk{outcome, declined, nothing})
-	return "not done: " + nothing
-}
-
-func (h *fakeHost) SendParams(session, text string, dismissNotice bool) map[string]any {
-	p := map[string]any{"session_id": session, "text": text}
-	if dismissNotice {
-		p["dismiss_notice"] = true
-	}
-	return p
-}
-
-func (h *fakeHost) ExitText(text string) bool {
-	t := strings.TrimSpace(text)
-	return t == "/exit" || t == "/quit"
-}
-
-func (h *fakeHost) AutoContinueSource() *proto.MessageSource {
-	return &proto.MessageSource{Kind: proto.SourceAutoContinue}
-}
-
-func (h *fakeHost) StoppedAgent(c proto.Session) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.readOnly[c.SessionID]
-}
-
-func (h *fakeHost) Stopped(c proto.Session) bool {
-	return h.StoppedAgent(c) || c.Status == proto.StatusOffline || c.Status == proto.StatusInterrupted
 }
 
 func (h *fakeHost) LauncherScopeErr(_ context.Context, machine, launcher string) error {
@@ -242,7 +192,7 @@ func TestAgentSwitchMovesAnAgentAndSendsItsWords(t *testing.T) {
 	h.SetSessions("mac", agent("s1", "sub", proto.StatusIdle))
 	var q Queue
 	in := args(t, map[string]any{"machine": "Mac", "session_id": "s1", "launcher": " work ", "model": "m1", "effort": "high", "text": " go on "})
-	got, err := New(h, &q).AgentSwitch(context.Background(), "server", "conv1", in)
+	got, err := newComponent(h, &q).AgentSwitch(context.Background(), "server", "conv1", in)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +216,7 @@ func TestAgentSwitchContinuesAnAgentItsLimitStopped(t *testing.T) {
 	h.SetSessions("mac", limited("s1"))
 	h.supervised = true
 	in := args(t, map[string]any{"machine": "mac", "session_id": "s1", "launcher": "work"})
-	got, err := New(h, &Queue{}).AgentSwitch(context.Background(), "server", "conv1", in)
+	got, err := newComponent(h, &Queue{}).AgentSwitch(context.Background(), "server", "conv1", in)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,7 +234,6 @@ func TestAgentSwitchContinuesAnAgentItsLimitStopped(t *testing.T) {
 	equal(t, "supervision read", h.supervisions, []supervisionAsk{{"conv1", "mac", "s1"}})
 	equal(t, "node asked", h.ready, []readyAsk{{"mac", nodeproto.LauncherSwitchNow}})
 	equal(t, "scope asked", h.scopes, []scopeAsk{{"mac", "work"}})
-	equal(t, "not done", h.notDone, []notDoneAsk(nil))
 	equal(t, "log", h.Logs(), []string{"agent_switch s1 on mac: sub → work (from conv1)"})
 }
 
@@ -297,6 +246,8 @@ func TestAgentSwitchRefusals(t *testing.T) {
 	extension := agent("s1", "sub", proto.StatusIdle)
 	extension.SourceKind = "vscode"
 	offline := agent("s1", "sub", proto.StatusOffline)
+	readOnly := agent("s1", "sub", proto.StatusInterrupted)
+	readOnly.Capabilities = &proto.SessionCapabilities{Read: true}
 	for _, tc := range []struct {
 		name    string
 		row     proto.Session
@@ -310,7 +261,9 @@ func TestAgentSwitchRefusals(t *testing.T) {
 		{"no such agent", agent("s2", "sub", proto.StatusIdle), map[string]any{"launcher": "work", "text": "x"}, nil,
 			"no such agent", false},
 		{"an unresolved approval", agent("s1", "sub", proto.StatusIdle), map[string]any{"launcher": "work", "text": "x"},
-			func(h *fakeHost) { h.unresolved["mac/s1"] = true },
+			func(h *fakeHost) {
+				h.cards = []proto.Interaction{{ID: "ix1", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission}}
+			},
 			"s1 has an unresolved approval or question waiting for the owner: resolve it directly first; switching never grants or dismisses approvals. Nothing was done", false},
 		{"an assistant conversation", assistantRow, map[string]any{"launcher": "work", "text": "x"}, nil,
 			"that is an assistant conversation, not a coding agent: its launcher is chosen in Model settings. Nothing was done", false},
@@ -320,8 +273,7 @@ func TestAgentSwitchRefusals(t *testing.T) {
 			"s1 runs codex: only a Claude Code agent moves to another launcher. Nothing was done", false},
 		{"stopped", offline, map[string]any{"launcher": "work", "text": "x"}, nil,
 			"s1 has stopped, so it was not moved. agents_switch can make its next resume (the user's Resume, or agent_send with resume) come up on the launcher, or start a new agent with agent_start in its directory on that launcher. Nothing was done", false},
-		{"read-only", agent("s1", "sub", proto.StatusIdle), map[string]any{"launcher": "work", "text": "x"},
-			func(h *fakeHost) { h.readOnly["s1"] = true },
+		{"read-only", readOnly, map[string]any{"launcher": "work", "text": "x"}, nil,
 			"s1 has stopped, so it was not moved. agents_switch can make its next resume (the user's Resume, or agent_send with resume) come up on the launcher, or start a new agent with agent_start in its directory on that launcher. Nothing was done", false},
 		{"on it already", agent("s1", "work", proto.StatusIdle), map[string]any{"launcher": "work", "text": "x"}, nil,
 			"s1 runs on launcher work already: to go on, use agent_send. Nothing was done", false},
@@ -350,7 +302,7 @@ func TestAgentSwitchRefusals(t *testing.T) {
 			}
 			a := map[string]any{"machine": "mac", "session_id": "s1"}
 			maps.Copy(a, tc.args)
-			got, err := New(h, &Queue{}).AgentSwitch(context.Background(), "server", "conv1", args(t, a))
+			got, err := newComponent(h, &Queue{}).AgentSwitch(context.Background(), "server", "conv1", args(t, a))
 			if err == nil || err.Error() != tc.want || got != "" {
 				t.Fatalf("got %q, %v; want the error %q", got, err, tc.want)
 			}
@@ -369,12 +321,13 @@ func TestAgentSwitchTheOwnerDidNotLetGo(t *testing.T) {
 	h := newHost(t)
 	h.SetSessions("mac", agent("s1", "sub", proto.StatusIdle))
 	h.allow, h.outcome = false, proto.OutcomeDeclined
-	got, err := New(h, &Queue{}).AgentSwitch(context.Background(), "server", "conv1", args(t, map[string]any{"machine": "mac", "session_id": "s1", "launcher": "work", "text": "x"}))
-	if err != nil || got != "not done: the agent was not moved and nothing was sent" {
-		t.Fatalf("got %q, %v", got, err)
+	got, err := newComponent(h, &Queue{}).AgentSwitch(context.Background(), "server", "conv1", args(t, map[string]any{"machine": "mac", "session_id": "s1", "launcher": "work", "text": "x"}))
+	want := outboundonce.NotDone(proto.OutcomeDeclined,
+		"The user declined on the phone: the agent was not moved and nothing was sent.",
+		"the agent was not moved and nothing was sent")
+	if err != nil || got != want {
+		t.Fatalf("got %q, %v; want %q", got, err, want)
 	}
-	equal(t, "not done", h.notDone, []notDoneAsk{{proto.OutcomeDeclined,
-		"The user declined on the phone: the agent was not moved and nothing was sent.", "the agent was not moved and nothing was sent"}})
 	if calls := h.nodeCalls(); len(calls) != 0 {
 		t.Fatalf("node calls: %+v", calls)
 	}
@@ -392,7 +345,7 @@ func TestAgentSwitchDropsASwitchWhoseMessageDidNotGo(t *testing.T) {
 		}
 		return nil
 	}
-	_, err := New(h, &Queue{}).AgentSwitch(context.Background(), "server", "conv1", args(t, map[string]any{"machine": "mac", "session_id": "s1", "launcher": "work", "text": "x"}))
+	_, err := newComponent(h, &Queue{}).AgentSwitch(context.Background(), "server", "conv1", args(t, map[string]any{"machine": "mac", "session_id": "s1", "launcher": "work", "text": "x"}))
 	if err == nil || err.Error() != "s1 was not moved to work: busy. Nothing was sent" {
 		t.Fatalf("err %v", err)
 	}
@@ -408,7 +361,7 @@ func TestAgentSwitchDropsASwitchWhoseMessageDidNotGo(t *testing.T) {
 	off.OffLauncher = true
 	back.SetSessions("mac", off)
 	back.answer = h.answer
-	_, err = New(back, &Queue{}).AgentSwitch(context.Background(), "server", "conv1", args(t, map[string]any{"machine": "mac", "session_id": "s1", "launcher": "kimi", "text": "x"}))
+	_, err = newComponent(back, &Queue{}).AgentSwitch(context.Background(), "server", "conv1", args(t, map[string]any{"machine": "mac", "session_id": "s1", "launcher": "kimi", "text": "x"}))
 	if err == nil || err.Error() != "s1 was not moved to kimi: busy. Nothing was sent" {
 		t.Fatalf("the switch back: err %v", err)
 	}
@@ -437,7 +390,7 @@ func TestAgentSwitchOutlivesItsCaller(t *testing.T) {
 		callErrs = append(callErrs, cctx.Err())
 		return nil, nil
 	})
-	if _, err := New(h, &Queue{}).AgentSwitch(ctx, "server", "conv1", args(t, map[string]any{"machine": "mac", "session_id": "s1", "launcher": "work", "text": "x"})); err != nil {
+	if _, err := newComponent(h, &Queue{}).AgentSwitch(ctx, "server", "conv1", args(t, map[string]any{"machine": "mac", "session_id": "s1", "launcher": "work", "text": "x"})); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
@@ -455,7 +408,6 @@ func TestAgentsSwitchPreviewPlansEachAgentByItsState(t *testing.T) {
 	persona.StartedByPersona = true
 	stranger := agent("s5gone", "sub", proto.StatusOffline)
 	waiting := agent("s6wait", "sub", proto.StatusBlocked)
-	h.unresolved["mac/s6wait"] = true
 	assistantRow := agent("s7chat", "sub", proto.StatusIdle)
 	assistantRow.Assistant = true
 	looping := agent("sxloop", "sub", proto.StatusIdle)
@@ -468,7 +420,7 @@ func TestAgentsSwitchPreviewPlansEachAgentByItsState(t *testing.T) {
 		persona, stranger, waiting, assistantRow, agent("s8there", "work", proto.StatusIdle), agent("s9other", "kimi", proto.StatusIdle),
 		looping, archived)
 	h.SetSessions("box", elsewhere)
-	got, err := New(h, &Queue{}).AgentsSwitch(context.Background(), "server", "conv1",
+	got, err := newComponent(h, &Queue{}).AgentsSwitch(context.Background(), "server", "conv1",
 		args(t, map[string]any{"launcher": "work", "from_launcher": "sub", "machine": "Mac", "preview": true}))
 	if err != nil {
 		t.Fatal(err)
@@ -493,7 +445,7 @@ func TestAgentsSwitchPreviewPlansEachAgentByItsState(t *testing.T) {
 func TestAgentsSwitchPlansANamedAgentOnce(t *testing.T) {
 	h := newHost(t)
 	h.SetSessions("mac", agent("s1", "sub", proto.StatusIdle))
-	got, err := New(h, &Queue{}).AgentsSwitch(context.Background(), "server", "conv1", args(t, map[string]any{"launcher": "work", "preview": true,
+	got, err := newComponent(h, &Queue{}).AgentsSwitch(context.Background(), "server", "conv1", args(t, map[string]any{"launcher": "work", "preview": true,
 		"agents": []map[string]any{{"machine": "mac", "session_id": "s1"}, {"machine": "Mac", "session_id": "s1"}}}))
 	if err != nil {
 		t.Fatal(err)
@@ -520,7 +472,7 @@ func TestAgentsSwitchCarriesOutTheBatch(t *testing.T) {
 	}
 	var q Queue
 	in := args(t, map[string]any{"launcher": "work", "model": "m1"})
-	got, err := New(h, &q).AgentsSwitch(context.Background(), "server", "conv1", in)
+	got, err := newComponent(h, &q).AgentsSwitch(context.Background(), "server", "conv1", in)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -580,7 +532,6 @@ func TestAgentsSwitchCarriesOutTheBatch(t *testing.T) {
 	equal(t, "node asked", h.ready, []readyAsk{idle, idle, idle, idle, idle})
 	work := scopeAsk{"mac", "work"}
 	equal(t, "scope asked", h.scopes, []scopeAsk{work, work, work, work, work})
-	equal(t, "not done", h.notDone, []notDoneAsk(nil))
 	logs := h.Logs()
 	slices.Sort(logs)
 	equal(t, "log", logs, []string{
@@ -598,12 +549,13 @@ func TestAgentsSwitchTheOwnerDidNotLetGo(t *testing.T) {
 	h.SetSessions("mac", agent("s1", "sub", proto.StatusWorking))
 	h.allow, h.outcome = false, "expired"
 	var q Queue
-	got, err := New(h, &q).AgentsSwitch(context.Background(), "server", "conv1", args(t, map[string]any{"launcher": "work"}))
-	if err != nil || got != "not done: no agent was moved and nothing was sent" {
-		t.Fatalf("got %q, %v", got, err)
+	got, err := newComponent(h, &q).AgentsSwitch(context.Background(), "server", "conv1", args(t, map[string]any{"launcher": "work"}))
+	want := outboundonce.NotDone("expired",
+		"The user declined on the phone: no agent was moved and nothing was sent.",
+		"no agent was moved and nothing was sent")
+	if err != nil || got != want {
+		t.Fatalf("got %q, %v; want %q", got, err, want)
 	}
-	equal(t, "not done", h.notDone, []notDoneAsk{{"expired", "The user declined on the phone: no agent was moved and nothing was sent.",
-		"no agent was moved and nothing was sent"}})
 	if loaded, items, _, _ := q.QueueStateForTest(); loaded || len(items) != 0 || len(h.nodeCalls()) != 0 {
 		t.Fatalf("queued %v %+v, calls %+v", loaded, items, h.nodeCalls())
 	}
@@ -618,7 +570,6 @@ func TestQueueRunsAtTheEndOfATurnAndDropsWhatNoLongerApplies(t *testing.T) {
 		old := now.Add(-25 * time.Hour)
 		moved := agent("s4moved", "kimi", proto.StatusIdle)
 		waiting := agent("s6wait", "sub", proto.StatusBlocked)
-		h.unresolved["mac/s6wait"] = true
 		h.SetSessions("mac", agent("s1done", "sub", proto.StatusIdle), agent("s2busy", "sub", proto.StatusWorking),
 			agent("s3gone", "sub", proto.StatusOffline), moved, agent("s5there", "work", proto.StatusIdle), waiting,
 			agent("s7old", "sub", proto.StatusIdle), agent("s8other", "sub", proto.StatusIdle))
@@ -811,8 +762,7 @@ func TestTheUsageLimitQuestionAloneLetsTheSwitchGo(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHost(t)
 			h.cards = tc.cards
-			h.unresolved["mac/s1"] = true
-			c := New(h, &Queue{})
+			c := newComponent(h, &Queue{})
 			if got := c.limitQuestionOnly(blocked); got != tc.goes {
 				t.Fatalf("limitQuestionOnly = %v", got)
 			}
@@ -931,5 +881,35 @@ func TestQueuedLimitContinueWrapsSideConversation(t *testing.T) {
 				"message_source": &proto.MessageSource{Kind: proto.SourceAutoContinue},
 			}},
 		})
+	})
+}
+
+// Missing the outbound confirmation gate must fail closed for both AgentSwitch and AgentsSwitch, touching neither
+// the node nor the switch queue.
+func TestSwitchFailsClosedWithoutOutboundGate(t *testing.T) {
+	t.Run("AgentSwitch", func(t *testing.T) {
+		h := newHost(t)
+		h.SetSessions("mac", agent("s1", "sub", proto.StatusIdle))
+		got, err := New(h, &Queue{}, WithLauncherScope(h)).AgentSwitch(context.Background(), "server", "conv1",
+			args(t, map[string]any{"machine": "mac", "session_id": "s1", "launcher": "work", "text": "go on"}))
+		if err == nil || !strings.Contains(err.Error(), "outbound confirmation gate unavailable") || got != "" {
+			t.Fatalf("got %q, %v; want fail-closed outbound gate error", got, err)
+		}
+		if calls := h.nodeCalls(); len(calls) != 0 {
+			t.Fatalf("node calls: %+v", calls)
+		}
+	})
+	t.Run("AgentsSwitch", func(t *testing.T) {
+		h := newHost(t)
+		h.SetSessions("mac", agent("s1", "sub", proto.StatusWorking))
+		var q Queue
+		got, err := New(h, &q, WithLauncherScope(h)).AgentsSwitch(context.Background(), "server", "conv1",
+			args(t, map[string]any{"launcher": "work"}))
+		if err == nil || !strings.Contains(err.Error(), "outbound confirmation gate unavailable") || got != "" {
+			t.Fatalf("got %q, %v; want fail-closed outbound gate error", got, err)
+		}
+		if loaded, items, _, _ := q.QueueStateForTest(); loaded || len(items) != 0 || len(h.nodeCalls()) != 0 {
+			t.Fatalf("queued %v %+v, calls %+v", loaded, items, h.nodeCalls())
+		}
 	})
 }

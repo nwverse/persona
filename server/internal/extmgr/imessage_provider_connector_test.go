@@ -53,7 +53,7 @@ func requireOneIMessage(t *testing.T, h *Manager) connector.Connector {
 // hubJSON, when non-empty, sets manager.json's imessage.machine before the row is configured.
 func builtinIMessageConnectorHub(t *testing.T, hubJSON string) *Manager {
 	t.Helper()
-	h, _ := imessageMarketHub(t)
+	h := legacyIMessageMarketHub(t)
 	imessageNode(t, h, imessageConnectorAnswer)
 	if hubJSON != "" {
 		h.cfg.IMessage = &imessagewire.Config{Machine: hubJSON}
@@ -107,7 +107,6 @@ func installOfficialIMessageRow(t *testing.T, h *Manager, config string) *extens
 }
 
 func TestIMessageProviderConnectorOneAtATime(t *testing.T) {
-	needsIMessageModule(t) // the built-in connector does not exist in persona_without_imessage / persona_core_only
 	ctx := context.Background()
 
 	h := builtinIMessageConnectorHub(t, "")
@@ -150,7 +149,6 @@ func TestIMessageProviderConnectorOneAtATime(t *testing.T) {
 }
 
 func TestIMessageProviderConnectorBothOrders(t *testing.T) {
-	needsIMessageModule(t)
 	for _, early := range []bool{true, false} {
 		h := builtinIMessageConnectorHub(t, "")
 		old := requireOneIMessage(t, h)
@@ -169,7 +167,6 @@ func TestIMessageProviderConnectorBothOrders(t *testing.T) {
 }
 
 func TestIMessageProviderConnectorHandoffNeverZeroOrTwo(t *testing.T) {
-	needsIMessageModule(t)
 	h := builtinIMessageConnectorHub(t, "")
 	stageOfficialIMessageRow(t, h, `{"machines":["mac"]}`)
 
@@ -212,7 +209,6 @@ func TestIMessageProviderConnectorHandoffNeverZeroOrTwo(t *testing.T) {
 }
 
 func TestIMessageProviderConnectorRollbackNeverZeroOrTwo(t *testing.T) {
-	needsIMessageModule(t)
 	ctx := context.Background()
 	h := builtinIMessageConnectorHub(t, "")
 	reg := installOfficialIMessageRow(t, h, `{"machines":["mac"]}`)
@@ -276,7 +272,6 @@ func TestIMessageProviderConnectorRollbackNeverZeroOrTwo(t *testing.T) {
 // incumbent is dropped. This is the failure half of the Round-1 finding ("a failed package registration can leave
 // the id empty indefinitely").
 func TestIMessageProviderConnectorSwapFailurePreservesBuiltin(t *testing.T) {
-	needsIMessageModule(t)
 	h := builtinIMessageConnectorHub(t, "")
 	before := requireOneIMessage(t, h)
 	if !imessageOneConnectorIs(h, false) {
@@ -315,8 +310,7 @@ func (c *imessageBadReplaceConnector) Manifest() connector.Manifest {
 // built-in connector while the row is the built-in (the fallback is unchanged there), but with an approved row that has no
 // Mac of its own the manager.json fallback never applies: no built-in connector, and the package connector is the one.
 func TestIMessageProviderConnectorManagerJSONFallback(t *testing.T) {
-	needsIMessageModule(t)
-	h, _ := imessageMarketHub(t)
+	h := legacyIMessageMarketHub(t)
 	imessageNode(t, h, imessageConnectorAnswer)
 	h.cfg.IMessage = &imessagewire.Config{Machine: "mac"}
 
@@ -372,7 +366,6 @@ func TestIMessageProviderConnectorFromExtensionAdmission(t *testing.T) {
 // built-in connector row config_source=extension and auth_mode=none, and IntegrationConnectors attributes OwnerExtension
 // to the imessage built-in.
 func TestIMessageProviderConnectorListBuiltin(t *testing.T) {
-	needsIMessageModule(t)
 	ctx := context.Background()
 	h := builtinIMessageConnectorHub(t, "")
 	code, out := call(t, h.routes(), "GET", "/api/v1/connectors", h.cfg.Token, "")

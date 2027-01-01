@@ -10,27 +10,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// The words of the item's states that only the root still names; the tests below are the root's, moved unchanged.
-const (
-	DoneByMuted     = "muted"
-	NowCheckDue     = "check_due"
-	NowConfirmAgent = "confirm_agent"
-	NowConfirmReply = "confirm_reply"
-	NowDecide       = "decide"
-	NowDoneRead     = "done_read"
-	NowDoneReplied  = "done_replied"
-	NowDoneUser     = "done_user"
-	NowFYI          = "fyi"
-	NowFailed       = "failed"
-	NowFollowUpAsk  = "follow_up_ask"
-	NowLooking      = "looking"
-	NowNeedsYou     = "needs_you"
-	NowQueued       = "queued"
-	NowWaiting      = "waiting"
-	StatusAction    = "action"
-	StatusFYI       = "fyi"
-)
-
 // The manager and the apps share this table: the manager computes the key and section, the apps put the key in words.
 func TestInboxNowContract(t *testing.T) {
 	for _, tc := range inboxviewtest.ReadNowContract[InboxItem](t) {

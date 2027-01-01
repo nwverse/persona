@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/memorybridge"
@@ -21,7 +22,7 @@ func (c *Component) tensionBriefRoutes() {
 			WriteError(w, errConversationTopicsNotFound)
 			return
 		}
-		ctx := c.host.WithRequestDeviceMemo(r.Context())
+		ctx := models.WithRequestDeviceMemo(r.Context())
 		resolved, err := c.conversationTopicsFromRequest(ctx, r.PathValue("id"))
 		if err != nil {
 			WriteError(w, err)

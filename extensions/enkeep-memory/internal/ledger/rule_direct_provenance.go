@@ -1,6 +1,7 @@
 package ledger
 
 import (
+	"cmp"
 	"slices"
 	"sort"
 	"strings"
@@ -14,6 +15,7 @@ import (
 // HydratedWeeks/HydratedSceneTypes, EntryObservedProvenance, or member-summary aggregates.
 type directRuleProvenance struct {
 	quotes              int
+	days                int
 	weeks               []string
 	scenes              []string
 	quoteIDs            []string
@@ -28,7 +30,7 @@ func directRuleProvenanceWith(r *LedgerRule, st *store.State, batch *exportBatch
 	if r == nil || st == nil {
 		return out
 	}
-	weeks, scenes := map[string]bool{}, map[string]bool{}
+	days, weeks, scenes := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	visited := map[string]bool{}
 	seenQuotes := map[string]bool{}
 	scan := func(item *entry.Entry) {
@@ -72,8 +74,8 @@ func directRuleProvenanceWith(r *LedgerRule, st *store.State, batch *exportBatch
 			if sc := entry.SceneTypeOfEvidenceWithHint(ev, hint); sc != "" {
 				scenes[sc] = true
 			}
-			if d := dayPrefix(ev.Day); d > out.latestDay {
-				out.latestDay = d
+			if d := dayPrefix(ev.Day); len(d) == 10 {
+				days[d], out.latestDay = true, max(out.latestDay, d)
 			}
 		}
 		if contributed {
@@ -123,6 +125,35 @@ func directRuleProvenanceWith(r *LedgerRule, st *store.State, batch *exportBatch
 	}
 	sort.Strings(out.weeks)
 	sort.Strings(out.scenes)
+	out.days = len(days)
+	return out
+}
+
+type ProposedOwnerRule struct {
+	Rule           *LedgerRule
+	OwnerDays      int
+	LatestOwnerDay string
+	Backing        []*entry.Entry
+}
+
+func (s *State) ProposedOwnerRules(st *store.State, minDays int, extra []entry.LineageTombstone) []ProposedOwnerRule {
+	cands := s.Sorted(func(r *LedgerRule) bool {
+		return st != nil && r.Status == StatusProposed && r.MergedInto == "" && strings.TrimSpace(r.EffectiveText()) != ""
+	})
+	if len(cands) == 0 {
+		return nil
+	}
+	batch, out := newExportBatchCtxWithTombstones(s, st, "", DefaultPolicy(), false, extra), make([]ProposedOwnerRule, 0, len(cands))
+	for _, r := range cands {
+		if blocked, _ := s.isRuleBlockedBySafetyGatesWith(r, st, false, batch); !blocked {
+			if prov := directRuleProvenanceFor(r, st, batch); prov.days >= minDays {
+				out = append(out, ProposedOwnerRule{Rule: r, OwnerDays: prov.days, LatestOwnerDay: prov.latestDay, Backing: batch.backingEntries(r, st)})
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b ProposedOwnerRule) int {
+		return cmp.Or(cmp.Compare(b.OwnerDays, a.OwnerDays), cmp.Compare(b.LatestOwnerDay, a.LatestOwnerDay), cmp.Compare(a.Rule.ID, b.Rule.ID))
+	})
 	return out
 }
 

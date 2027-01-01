@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/replyflow"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -124,7 +125,7 @@ func TestInboxMailReadKeepsConclusionUntilGotIt(t *testing.T) {
 	b := newInbox()
 	it := b.liveItem(b.sources.Mail(a, msgs, now)[0])
 	it.Tier = record.TierFYI
-	it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestConclusion, Text: "只读结论", At: now}
+	it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestConclusion, Text: "只读结论", At: now}
 
 	msgs[0].Seen = true // opening the embedded body marks it seen; the next collection must not file the conclusion
 	changed := b.sources.Mail(a, msgs, now)
@@ -335,10 +336,10 @@ func TestInboxReplyInDoubtIsSentOnce(t *testing.T) {
 	}
 	// Derived: the item, the words and the moves (not the message answered: a retry after a new one came in is a
 	// retry, #1828); the app's own id when it gave one.
-	if replySendID("i", "收到", "", nil) != replySendID("i", "收到", "", nil) || replySendID("i", "收到", "", nil) == replySendID("i", "又一条", "", nil) {
+	if replyflow.ReplySendID("i", "收到", "", nil) != replyflow.ReplySendID("i", "收到", "", nil) || replyflow.ReplySendID("i", "收到", "", nil) == replyflow.ReplySendID("i", "又一条", "", nil) {
 		t.Fatal("the derived send id")
 	}
-	if a, b := replySendID("i", "收到", "00000000-0000-4000-8000-000000000001", nil), replySendID("i", "又一条", "00000000-0000-4000-8000-000000000001", nil); a != b {
+	if a, b := replyflow.ReplySendID("i", "收到", "00000000-0000-4000-8000-000000000001", nil), replyflow.ReplySendID("i", "又一条", "00000000-0000-4000-8000-000000000001", nil); a != b {
 		t.Fatal("the app's own send id was not taken")
 	}
 }
@@ -517,7 +518,7 @@ func TestInboxSaveFailureRollback(t *testing.T) {
 		}
 		st.failAll = false
 		h.Service.sweepInboxAgents(ctx, InboxAgentConfig{}, time.Now())
-		if it.Handling.State != HandlingFailed || !st.hasRow("a") {
+		if it.Handling.State != record.HandlingFailed || !st.hasRow("a") {
 			t.Fatalf("the next sweep did not settle it: %+v", it.Handling)
 		}
 	})
@@ -551,13 +552,13 @@ func TestInboxSaveFailureRollback(t *testing.T) {
 		h.Service.inbox.look().Items()["a"] = it
 		before := stateOf(h, it)
 		st.failAll = true
-		w := h.Service.triage(ctx, h.Service.inbox.inboxRef(it))
+		w := h.Service.inbox.triage.One(ctx, h.Service.inbox.inboxRef(it))
 		h.Service.inbox.SaveWrites(ctx, []*ledger.Write{w}, "its triage")
 		if w == nil || stateOf(h, it) != before || !it.Open() || it.TriagedAt != "" || st.hasRow("a") || changedTo(h, "a") {
 			t.Fatalf("the failed triage stuck: %+v", it)
 		}
 		st.failAll = false
-		h.Service.inbox.SaveWrites(ctx, []*ledger.Write{h.Service.triage(ctx, h.Service.inbox.inboxRef(it))}, "its triage")
+		h.Service.inbox.SaveWrites(ctx, []*ledger.Write{h.Service.inbox.triage.One(ctx, h.Service.inbox.inboxRef(it))}, "its triage")
 		if it.Open() || !st.hasRow("a") {
 			t.Fatalf("the next pass did not converge: open=%v", it.Open())
 		}
@@ -768,10 +769,10 @@ func TestInboxAdmitRollsBackFailedRows(t *testing.T) {
 	inboxWriteFails(st, false)
 	asked := len(model.asked())
 	collectAndAdmit(h)
-	if n := len(model.asked()) - asked; n != triageConcurrency {
-		t.Fatalf("the next round asked about %d, want %d", n, triageConcurrency)
+	if n := len(model.asked()) - asked; n != 4 {
+		t.Fatalf("the next round asked about %d, want %d", n, 4)
 	}
-	if n := listed(); n != triageConcurrency || len(st.ids) != triageConcurrency || h.in.kicks == 0 {
+	if n := listed(); n != 4 || len(st.ids) != 4 || h.in.kicks == 0 {
 		t.Fatalf("the next round: %d listed, stored %v, %d kick(s)", n, st.ids, h.in.kicks)
 	}
 }

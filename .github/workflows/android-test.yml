@@ -233,13 +233,19 @@ jobs:
           # build-logic convention outputs, instrumented plugin/classpath-snapshot transforms, and compiled init/applied
           # Groovy script classes under jars-9 (including setup-gradle@v4's build-result-capture plugin `dsl` dir;
           # ~94 MB zstd total with jars-9 adding ~56 KB, written once per build-script/build-logic hash on main by
-          # lint-spacepro; #52694, #52752, #52827). Kept separate from gradle-deps v3 and gradle-kotlin-dsl v1.
+          # lint-spacepro; #52694, #52752, #52827, #52936). Kept separate from gradle-deps v3 and gradle-kotlin-dsl v1.
+          # Prefix fallback (`restore-keys`) warms dependencies-accessors, transforms, jars-9, and convention/build when a
+          # PR edits `*.gradle.kts`, while `actions/cache/restore@v4` still sets `outputs.cache-hit` to `'false'` on a
+          # fallback hit so per-lane `gradle-cc-v3` restoration stays strictly gated on exact primary hits and `main`
+          # still saves the new primary key.
           path: |
             ~/.gradle/caches/9.8.2/dependencies-accessors
             ~/.gradle/caches/9.8.2/transforms
             ~/.gradle/caches/jars-9
             android/build-logic/convention/build
           key: ${{ runner.os }}-gradle-cc-base-v3-${{ hashFiles('android/**/*.gradle.kts', 'android/build-logic/convention/src/**', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-cc-base-v3-
       - name: Restore per-lane Gradle Configuration Cache
         id: gradle-cc
         if: steps.preinstalled.outputs.remote_gradle_cache == 'true' && steps.gradle-deps.outputs.cache-hit == 'true' && steps.gradle-cc-base.outputs.cache-hit == 'true' && matrix.lane != 'build-guards' && matrix.lane != 'build-apk'

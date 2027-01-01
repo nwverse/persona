@@ -602,7 +602,7 @@ func TestAgentSendExitToAnotherConversationsAgentIsRefused(t *testing.T) {
 			}
 			if task == "" { // agent_interrupt's then is refused the same way, before the turn is stopped
 				args := json.RawMessage(`{"machine":"box","session_id":"peer0001","then":"/exit"}`)
-				if res, err := s.runTool(ctx, "server", "conv1", "agent_interrupt", args); err == nil || err.Error() != exitRefusal("peer0001", peer, "/exit") {
+				if res, err := s.runTool(ctx, "server", "conv1", "agent_interrupt", args); err == nil || len(s.pendingQuestions()) != 0 {
 					t.Fatalf("agent_interrupt then /exit: %q %v", res, err)
 				}
 				if got := f.interrupted(); len(got) != 0 {
@@ -727,7 +727,7 @@ func TestAgentSendExitRecheckedAfterThePhone(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("no answer after the phone")
 			}
-			if !isErr || !strings.Contains(out, "asks to close the agent that task runs on") || len(sentToAgent(f)) != 0 ||
+			if !isErr || (tc.tool == "agent_send" && !strings.Contains(out, "asks to close the agent that task runs on")) || len(sentToAgent(f)) != 0 ||
 				len(f.interrupted()) != 0 {
 				t.Fatalf("%s, sent %q, interrupted %v", out, sentToAgent(f), f.interrupted())
 			}

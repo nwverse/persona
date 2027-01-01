@@ -293,7 +293,7 @@ func (s *Service) sendHandoffTo(ctx context.Context, to SessionRef, text, op str
 	return err
 }
 
-func handoffOp(it *record.InboxItem, op string) *InboxHandoff {
+func handoffOp(it *record.InboxItem, op string) *assistantwire.InboxHandoff {
 	return inboxreconcile.HandoffByOp(it.Handoffs, op)
 }
 
@@ -390,13 +390,13 @@ func (s *Service) confirmHandedAgent(ctx context.Context, r ledger.Ref, g *recor
 	var e *record.InboxChainEntry
 	switch {
 	case err != nil:
-		e = &record.InboxChainEntry{Kind: ChainFailed, At: now, Text: i18n.T(l, "assistant-inbox_chain.failed"),
+		e = &record.InboxChainEntry{Kind: record.ChainFailed, At: now, Text: i18n.T(l, "assistant-inbox_chain.failed"),
 			Detail: inboxreconcile.FormatAgentConfirmFailureReason(l, continued, err)}
 	case continued:
-		e = &record.InboxChainEntry{Kind: ChainAgent, At: now, TurnAt: turnFloor,
-			Text: inboxreconcile.AgentConfirmText(l, true, text), Detail: text, Link: &record.InboxChainLink{Type: LinkSession, MachineID: machine, SessionID: session}}
+		e = &record.InboxChainEntry{Kind: record.ChainAgent, At: now, TurnAt: turnFloor,
+			Text: inboxreconcile.AgentConfirmText(l, true, text), Detail: text, Link: &record.InboxChainLink{Type: record.LinkSession, MachineID: machine, SessionID: session}}
 	case hs.session == "": // the start's answer was lost on the way: the chain still says it started
-		e = &record.InboxChainEntry{Kind: ChainAgent, At: now, Text: inboxreconcile.AgentConfirmText(l, false, text)}
+		e = &record.InboxChainEntry{Kind: record.ChainAgent, At: now, Text: inboxreconcile.AgentConfirmText(l, false, text)}
 	default:
 		session = hs.session
 	}
@@ -527,10 +527,10 @@ func draftReplyWithAgent(s *Service, ctx context.Context, id string, in inboxcon
 	var out record.InboxItem
 	if now := time.Now().UTC(); err == nil {
 		out, err = b.DraftAgentStarted(ctx, id, postCfg.Visibility, postErr == nil,
-			InboxHandoff{MachineID: sess.MachineID, SessionID: sess.SessionID, At: now, PendingSuggestion: true, SourceOf: source, ReviewGeneration: generation},
-			record.InboxChainEntry{Kind: ChainHandling, At: now, Detail: clip(in.Instruction(), 200), Via: ViaUser,
+			assistantwire.InboxHandoff{MachineID: sess.MachineID, SessionID: sess.SessionID, At: now, PendingSuggestion: true, SourceOf: source, ReviewGeneration: generation},
+			record.InboxChainEntry{Kind: record.ChainHandling, At: now, Detail: clip(in.Instruction(), 200), Via: record.ViaUser,
 				Text: inboxcontext.DraftAgentChainText(b.UserLang(), sel.Tier(), cmp.Or(sess.Launcher, sel.Launcher()), cmp.Or(sess.Model, sel.Model())),
-				Link: &record.InboxChainLink{Type: LinkSession, MachineID: sess.MachineID, SessionID: sess.SessionID}})
+				Link: &record.InboxChainLink{Type: record.LinkSession, MachineID: sess.MachineID, SessionID: sess.SessionID}})
 	}
 	b.draftAgentStarting.End(id) // a write-back that waits for the hand-off finds it, or that there is none
 	if err != nil {
