@@ -687,6 +687,7 @@ func (s *Service) topics() *topics.Component {
 		return c
 	}
 	s.topicsComponent.CompareAndSwap(nil, assembly.NewTopics(s, s, newTopicsPorts(s),
+		topics.WithCollaborators(s.logicalHistory, s.models, func() *meetingbook.Port { p := s.guestBook(); return &p }, func() string { return s.id }),
 		topics.WithExtensionSource(func() any { return s.ext }),
 		topics.WithSpaceHidden(s.extensionHides),
 		topics.WithSpaceDomain(func(ctx context.Context, space string) string { return s.spaceProfile(ctx, space).Domain }),
@@ -696,30 +697,13 @@ func (s *Service) topics() *topics.Component {
 
 func newTopicsPorts(s *Service) assembly.TopicsPorts {
 	return assembly.TopicsPorts{
-		ConversationLink: func(session, machine string) string {
-			return s.logicalHistory().ConversationLink(session, machine, s.id)
-		},
-		AutoOn:              s.conversationTopicsAutoOn,
-		ContextOn:           s.conversationTopicsContextOn,
+		Settings:            s.conversationTopicsSettings,
 		ConversationEvent:   s.conversationEvent,
 		HistoryEligible:     s.historyEligible,
 		HistorySession:      s.historySession,
 		IsBackgroundSession: s.isBackgroundSession,
-		IsGuest:             s.isGuest,
-		KnowledgeModel:      func() topics.JSONModel { return s.models().PurposeModel("kb") },
-		LogicalChanged:      func() { s.logicalHistory().LogicalChanged() },
-		LogicalConversationSpace: func(ctx context.Context, c *db.LogicalConversation) (string, bool) {
-			return s.logicalHistory().LogicalConversationSpace(ctx, c)
-		},
-		LogicalFullItem: s.logicalFullItem,
-		LogicalHistoryPage: func(ctx context.Context, st topics.LogicalStore, c *db.LogicalConversation, p historyParams) (historyPage, error) {
-			return s.logicalHistoryPage(ctx, st, c, p)
-		},
 		NoteSpace:           s.conversationTopicNoteSpace,
 		Persistent:          s.conversationTopicBoardPersistent,
-		PhysicalAliases:     s.PhysicalAliases,
-		PhysicalHistoryCall: s.PhysicalHistoryCall,
-		PhysicalSameMachine: s.physicalSameMachine,
 		RecoverySpace:       s.conversationTopicsRecoverySpace,
 		RequestMachine:      s.conversationTopicRequestMachine,
 		SourceExecutionIdentity: func(ctx context.Context, machine string, row proto.Session, listed bool) (string, string) {
@@ -736,7 +720,6 @@ func newTopicsPorts(s *Service) assembly.TopicsPorts {
 		TodoJourney:                s.conversationTopicTodoJourney,
 		TodoOpen:                   s.conversationTopicTodoOpen,
 		TodoViews:                  s.conversationTopicTodoViews,
-		WithRequestDeviceMemo:      withRequestDeviceMemo,
 	}
 }
 

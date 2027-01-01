@@ -79,7 +79,7 @@ func (h knowledgeHost) OpenTodoProjects(ctx context.Context) ([]string, error) {
 	return h.s.openTodoProjects(ctx)
 }
 func (h knowledgeHost) InboxOfKBChat(ctx context.Context, c *kb.Chat) []knowledge.ChatInboxItem {
-	return h.s.inboxOfKBChat(ctx, c)
+	return h.s.inboxKBChats().OfChat(ctx, c)
 }
 
 func (h knowledgeHost) EveningClock() (int, int) {

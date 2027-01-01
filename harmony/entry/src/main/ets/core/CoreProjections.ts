@@ -59,9 +59,9 @@ export interface CoreProjectionHooks {
   /** Background reuse of the effective visibility mask and of window indices, never UI state. */
   coreProjectNavigation?: (input: string) => string;
   coreProjectUsageWindows?: (input: string) => string;
-  /** Off-thread replay only. */
+  /** Only reuse a name that identifies the same local driver. */
   coreProjectAgentNames?: (input: string) => string;
-  /** Optional off-thread message replays. A missing hook leaves the pure-TS reader in control. */
+  /** Optional background message readers. A missing hook leaves the pure-TS reader in control. */
   coreProjectForward?: (input: string) => string;
   coreProjectTimeRule?: (input: string) => string;
   coreProjectInputClip?: (input: string) => string;
@@ -281,12 +281,14 @@ export function projectReplyLanguageOrFallback<T>(input: string, decode: (json: 
   return replayOrFallback(activeHooks.coreProjectReplyLanguage, input, decode, pureTS);
 }
 
-export function projectForwardOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectForward, input, decode, pureTS);
+export function projectForwardOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectForward), input, decode, pureTS);
 }
 
-export function projectTimeRuleOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectTimeRule, input, decode, pureTS);
+export function projectTimeRuleOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectTimeRule), input, decode, pureTS);
 }
 
 export function projectInputClipOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
@@ -314,8 +316,9 @@ export function projectUsageWindowsOrFallback<T>(input: string, decode: (json: s
   return replayOrFallback(reader(cache, activeHooks.coreProjectUsageWindows), input, decode, pureTS);
 }
 
-export function projectAgentNamesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectAgentNames, input, decode, pureTS);
+export function projectAgentNamesOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectAgentNames), input, decode, pureTS);
 }
 
 export function projectTodoCountsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {

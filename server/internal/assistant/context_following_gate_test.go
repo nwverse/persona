@@ -53,8 +53,8 @@ func TestTakeSnapshotKeepsKnowledgeProjectAndFollowingSection(t *testing.T) {
 func TestSnapshotFollowingDisabledOmitsSectionAndItemTitles(t *testing.T) {
 	h := newInboxHub(t)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = false })
-	waiting := followingReviewItem("gate-disabled", &InboxFollow{Who: "对方", Next: "再问一次"},
-		&InboxHandling{State: record.HandlingWaiting}, record.TierAction)
+	waiting := followingReviewItem("gate-disabled", &assistantwire.InboxFollow{Who: "对方", Next: "再问一次"},
+		&assistantwire.InboxHandling{State: record.HandlingWaiting}, record.TierAction)
 	h.putItems(waiting)
 
 	text := followingGateSnapshot(t, h)
