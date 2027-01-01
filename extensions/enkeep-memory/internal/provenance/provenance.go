@@ -145,7 +145,7 @@ func isDirectInstantChatRef(ref string) bool {
 	}
 	switch ch {
 	case "lark", "larksync", "feishu",
-		"wechat", "openwechat", "wx", "weixin",
+		"wechat", "wx", "weixin",
 		"imessage", "telegram", "tg", "whatsapp",
 		"signal", "slack", "discord", "dingtalk", "qq", "orca":
 		return true
