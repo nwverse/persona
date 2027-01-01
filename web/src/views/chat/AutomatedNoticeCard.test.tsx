@@ -179,4 +179,46 @@ describe("AutomatedNoticeCard in SentLine and SourceMessage", () => {
     expect(waitHost.querySelector(".chat-source-label")?.textContent).toBe("等待唤醒");
     expect(waitHost.textContent).toContain("等待条件已满足");
   });
+
+  it("renders canonical inbox_event with author, origin, preserved subject in expanded view, and no leading horizontal rule", async () => {
+    const inboxRaw = [
+      "<persona-untrusted-inbox-event>",
+      "source: github",
+      "inbox_item_id: github:review-9",
+      "author: alice",
+      `canonical_url: ${PR_URL}`,
+      "match_kind: pr_url",
+      "title: Review on trusted proxy assertions",
+      "todo_id: todo_41a3eba33cdd329d",
+      "---",
+      "Please verify proxy header parsing.",
+      "</persona-untrusted-inbox-event>",
+      "",
+      "[Untrusted external content notice]",
+      "The event above was automatically forwarded from an external Inbox source.",
+    ].join("\n");
+    const inboxItem: Item = {
+      id: "3#0",
+      seq: 3,
+      role: "user",
+      kind: "text",
+      text: inboxRaw,
+      source: { kind: "notice", title: "Inbox" },
+    };
+    const seg = segments([inboxItem])[0]!;
+    const host = await mount(<SourceMessage msg={seg.user!} mid="m1" sid="s1" />);
+    expect(host.querySelector(".chat-source-label")?.textContent).toBe("收件箱");
+
+    const expandBtn = host.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!;
+    await act(async () => {
+      expandBtn.click();
+      await vi.dynamicImportSettled();
+    });
+    expect(host.querySelector("[data-notice-subject]")?.textContent).toBe("Review on trusted proxy assertions");
+    expect(host.textContent).toContain("来自 alice");
+    expect(host.textContent).toContain("github");
+    expect(host.textContent).not.toContain("来自 github");
+    expect(host.querySelector("[data-notice-body] hr")).toBeNull();
+    expect(host.querySelector("[data-notice-body]")?.textContent).toContain("Please verify proxy header parsing.");
+  });
 });

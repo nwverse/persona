@@ -80,6 +80,8 @@ export interface ParsedAutomatedNotice {
   reviewState?: string;
   /** Reviewer / sender / machine / lane / A2A sender identifier when applicable. */
   actor?: string;
+  /** External origin/source identifier (e.g. `github`, `lark`) when distinct from `actor`. */
+  sourceOrigin?: string;
   /** Rework / recovery round counters when present. */
   round?: number;
   maxRounds?: number;
@@ -250,9 +252,13 @@ function prTone(kind: PREventKind, reviewState?: string): NoticeTone {
 
 function parsePREvent(trimmed: string, raw: string): ParsedAutomatedNotice {
   const afterHeader = trimmed.slice(PR_EVENT_HEADER.length).replace(/^\r?\n/, "");
-  const safetyIdx = afterHeader.indexOf("\nSafety & boundary rules:");
-  const mainSection = safetyIdx >= 0 ? afterHeader.slice(0, safetyIdx) : afterHeader;
-  const lines = mainSection.split(/\r?\n/);
+  // Isolate `<untrusted_external_content>...</untrusted_external_content>` blocks first so
+  // trusted-protocol boilerplate removal (`Details:`, `External ... (untrusted):`, and trailing
+  // `Safety & boundary rules:`) can never truncate or delete lines inside reviewer/CI text.
+  const { items: rawItems, rest: trustedSection } = parseUntrustedBlocks(afterHeader);
+  const safetyIdx = trustedSection.search(/(?:^|\r?\n)Safety & boundary rules:/);
+  const mainTrusted = safetyIdx >= 0 ? trustedSection.slice(0, safetyIdx) : trustedSection;
+  const lines = mainTrusted.split(/\r?\n/);
 
   let taskTitle: string | undefined;
   let prKind: PREventKind = "unknown";
@@ -263,7 +269,7 @@ function parsePREvent(trimmed: string, raw: string): ParsedAutomatedNotice {
   let reviewer: string | undefined;
   let routingFallback: string | undefined;
 
-  const bodyLines: string[] = [];
+  const restLines: string[] = [];
   let inHeaders = true;
   for (const line of lines) {
     if (inHeaders) {
@@ -310,13 +316,15 @@ function parsePREvent(trimmed: string, raw: string): ParsedAutomatedNotice {
       }
       inHeaders = false;
     }
-    if (line.startsWith("Details: ")) continue;
-    if (/^External (?:CI output|PR review content|PR feedback) \(untrusted\):$/i.test(line.trim())) continue;
-    bodyLines.push(line);
+    const trimmedLine = line.trim();
+    if (!trimmedLine) continue;
+    if (trimmedLine.startsWith("Details: ")) continue;
+    if (/^External (?:CI output|PR review content|PR feedback) \(untrusted\):$/i.test(trimmedLine)) continue;
+    if (/^PR feedback \(\d+ comments and reviews\):$/i.test(trimmedLine)) continue;
+    if (/^Review notes in this batch refer to commit [0-9a-f]+\.?$/i.test(trimmedLine)) continue;
+    if (/^The PR is still open at the same commit after six hours\./i.test(trimmedLine)) continue;
+    restLines.push(trimmedLine);
   }
-
-  const rawBody = bodyLines.join("\n").trim();
-  const { items: rawItems, rest } = parseUntrustedBlocks(rawBody);
 
   const links: NoticeLink[] = [];
   if (prUrl) links.push({ kind: "pr", url: prUrl, label: compactPrLabel(prUrl) });
@@ -360,16 +368,6 @@ function parsePREvent(trimmed: string, raw: string): ParsedAutomatedNotice {
     }
   }
 
-  // Keep any meaningful non-boilerplate prose remaining outside untrusted tags (e.g. stale notice or fallback cause).
-  const restLines = rest
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) =>
-      l &&
-      !/^PR feedback \(\d+ comments and reviews\):$/i.test(l) &&
-      !/^Review notes in this batch refer to commit [0-9a-f]+\.?$/i.test(l) &&
-      !/^The PR is still open at the same commit after six hours\./i.test(l),
-    );
   const body = [routingFallback, ...restLines].filter(Boolean).join("\n") || undefined;
 
   return {
@@ -698,7 +696,9 @@ function parseInboxEvent(trimmed: string, raw: string): ParsedAutomatedNotice | 
   const m = INBOX_UNTRUSTED_RE.exec(cleaned);
   if (!m) return null;
   const inner = m[1]!.trim();
-  const trailing = m[2]?.trim();
+  const trailingRaw = m[2]?.trim();
+  // Drop the canonical trailing `[Untrusted external content notice]` boilerplate from ForwardEnvelopeEnd.
+  const trailing = trailingRaw && !trailingRaw.startsWith("[Untrusted external content notice]") ? trailingRaw : undefined;
   const meta: Record<string, string> = {};
   const bodyLines: string[] = [];
   let inMeta = true;
@@ -709,7 +709,9 @@ function parseInboxEvent(trimmed: string, raw: string): ParsedAutomatedNotice | 
         meta[kv[1]!] = kv[2]!.trim();
         continue;
       }
-      if (!line.trim()) {
+      const trimmedLine = line.trim();
+      if (!trimmedLine || trimmedLine === "---") {
+        // Consume the blank line or canonical `---` delimiter (forward_envelope.go:35) so Markdown doesn't draw a leading <hr>.
         inMeta = false;
         continue;
       }
@@ -718,12 +720,17 @@ function parseInboxEvent(trimmed: string, raw: string): ParsedAutomatedNotice | 
     bodyLines.push(line);
   }
   const url = safeHttp(meta.url || meta.canonical_url);
-  const links: NoticeLink[] = url ? [{ kind: "external", url, label: compactPrLabel(url) }] : [];
-  const body = bodyLines.join("\n").trim() || trailing || undefined;
+  const links: NoticeLink[] = url ? [{ kind: /\/(?:pull|pulls|merge_requests)\/\d+/i.test(url) ? "pr" : "external", url, label: compactPrLabel(url) }] : [];
+  const rawBody = bodyLines.join("\n").replace(/<\\\/persona-untrusted-inbox-event>/gi, "</persona-untrusted-inbox-event>").trim();
+  const body = rawBody || trailing || undefined;
+  const rawAuthor = meta.author && meta.author.toLowerCase() !== "unknown" ? meta.author : undefined;
+  const actor = rawAuthor || meta.sender || meta.from || undefined;
+  const sourceOrigin = meta.source || undefined;
   return {
     category: "inbox_event",
     tone: "info",
-    actor: meta.sender || meta.from || meta.source || undefined,
+    actor: actor || sourceOrigin,
+    sourceOrigin: actor && sourceOrigin && sourceOrigin !== actor ? sourceOrigin : undefined,
     taskTitle: meta.title || meta.subject || undefined,
     body,
     links,
@@ -759,37 +766,81 @@ const TASK_CONTINUATION_RE = /^Continue the existing to-do (\S+)\. Its earlier A
 const TODO_HANDOFF_TAG_RE = /\r?\n\r?\n<todo-handoff>\r?\n([\s\S]*?)\r?\n<\/todo-handoff>\s*$/;
 const TODO_CONTEXT_HANDOFF_END = "== End of to-do context handoff; the task prompt follows ==";
 
-// Trailing framework appendices appended by Persona when starting/dispatching a task:
+// Trailing framework appendices appended by Persona at the very end of a task prompt (outside fenced code blocks).
+// Each pattern is anchored to the end of the text (`\s*$`) so we peel only genuine trailing appendices in a loop
+// and never alter quoted or fenced example content earlier in the message.
 const TRAILING_APPENDICES: readonly RegExp[] = [
   // workspace_repositories.md
-  /\r?\n\r?\n(?:执行 Git 操作时，请使用目标仓库的 absolute_path。|For Git operations, use the absolute_path of the repository you intend to change\.|Git 操作には対象リポジトリの absolute_path を使用してください。)\r?\n<workspace_repositories>[\s\S]*?<\/workspace_repositories>/gu, // i18n-ignore: canonical workspace_repositories template
+  /\r?\n\r?\n(?:执行 Git 操作时，请使用目标仓库的 absolute_path。|For Git operations, use the absolute_path of the repository you intend to change\.|Git 操作には対象リポジトリの absolute_path を使用してください。)\r?\n<workspace_repositories>[\s\S]*?<\/workspace_repositories>\s*$/u, // i18n-ignore: canonical workspace_repositories template
   // task_files.md (full zh/en/ja)
-  /\r?\n\r?\n临时文件和草稿请放在仓库工作区外，例如操作系统的临时目录。\r?\n\r?\n（Persona：任务的结果是要交给用户的文件时[\s\S]*?传不过去。）/gu, // i18n-ignore: canonical task_files template
-  /\r?\n\r?\nKeep temporary files and drafts outside repository checkouts, for example in the OS temporary directory\.\r?\n\r?\n\(Persona: when the task's result is a file to hand to the user[\s\S]*?cannot be delivered\.\)/g,
-  /\r?\n\r?\n一時ファイルや下書きは、OS の一時ディレクトリなど、リポジトリの外に保存してください。\r?\n\r?\n（Persona：タスクの成果物がレポート[\s\S]*?配送されません。）/gu, // i18n-ignore: canonical task_files template
+  /\r?\n\r?\n临时文件和草稿请放在仓库工作区外，例如操作系统的临时目录。\r?\n\r?\n（Persona：任务的结果是要交给用户的文件时[\s\S]*?传不过去。）\s*$/u, // i18n-ignore: canonical task_files template
+  /\r?\n\r?\nKeep temporary files and drafts outside repository checkouts, for example in the OS temporary directory\.\r?\n\r?\n\(Persona: when the task's result is a file to hand to the user[\s\S]*?cannot be delivered\.\)\s*$/,
+  /\r?\n\r?\n一時ファイルや下書きは、OS の一時ディレクトリなど、リポジトリの外に保存してください。\r?\n\r?\n（Persona：タスクの成果物がレポート[\s\S]*?配送されません。）\s*$/u, // i18n-ignore: canonical task_files template
   // task_files.md (slim zh/en/ja)
-  /\r?\n\r?\n(?:如需交付文件，请在最终回复中为每个文件单独写一行 `file: <绝对路径>`。|For each deliverable file, give its own `file: <absolute path>` line in your final reply\.|納品ファイルは最終返信の独立した行に `file: <絶対パス>` の形式で記載してください。)/gu, // i18n-ignore: canonical slim task_files template
+  /\r?\n\r?\n(?:如需交付文件，请在最终回复中为每个文件单独写一行 `file: <绝对路径>`。|For each deliverable file, give its own `file: <absolute path>` line in your final reply\.|納品ファイルは最終返信の独立した行に `file: <絶対パス>` の形式で記載してください。)\s*$/u, // i18n-ignore: canonical slim task_files template
   // task_handoff.md (full)
-  /\r?\n\r?\nPersona task handoffs: [\s\S]*?(?=\r?\n\r?\n(?:临时文件和草稿|Keep temporary files|一時ファイルや下書き|如需交付文件|For each deliverable file|納品ファイルは|交付需要上线|Delivery requires a live result|納品には、本番環境|\(Persona:|$))/g,
+  /\r?\n\r?\nPersona task handoffs: [\s\S]*$/u,
   // task_handoff_slim.md / shared tool_permission
-  /\r?\n\r?\nSupervisor approval ≠ user consent\.\r?\n(?:Keep hub credentials private\.|请用简体中文回复。|Reply in [^\n]+\.|日本語で回答してください。)[\s\S]*?(?=\r?\n\r?\n(?:临时文件和草稿|Keep temporary files|一時ファイルや下書き|如需交付文件|For each deliverable file|納品ファイルは|$))/gu, // i18n-ignore: canonical slim task_handoff template
+  /\r?\n\r?\nSupervisor approval ≠ user consent\.\r?\n(?:Keep hub credentials private\.|请用简体中文回复。|Reply in [^\n]+\.|日本語で回答してください。)[\s\S]*$/u, // i18n-ignore: canonical slim task_handoff template
   // task_worker.md / task_leader.md
-  /\r?\n\r?\n\(Persona: (?:this task was handed to you by the leader of a larger task|you are the leader of this task)\.[\s\S]*?\)(?=\r?\n\r?\n|$)/g,
+  /\r?\n\r?\n\(Persona: (?:this task was handed to you by the leader of a larger task|you are the leader of this task)\.[\s\S]*?\)\s*$/,
   // task_delivery.md
-  /\r?\n\r?\n(?:Delivery requires a live result with evidence from the deployed environment\.[^\n]+|交付需要上线并实测。[^\n]+|納品には、本番環境への反映と実測結果が必要です。[^\n]+)/gu, // i18n-ignore: canonical task_delivery template
+  /\r?\n\r?\n(?:Delivery requires a live result with evidence from the deployed environment\.[^\n]+|交付需要上线并实测。[^\n]+|納品には、本番環境への反映と実測結果が必要です。[^\n]+)\s*$/u, // i18n-ignore: canonical task_delivery template
   // Inbox processing turn trailer
   INBOX_PROCESSING_TURN_RE,
 ];
 
+const FENCE_LINE_RE = /^ {0,3}(`{3,}|~{3,})/;
+
+/** Returns true if character offset `idx` in `text` falls inside an open Markdown fenced code block. */
+function isInsideCodeFence(text: string, idx: number): boolean {
+  let fenceChar = "";
+  let fenceLen = 0;
+  let pos = 0;
+  for (const line of text.split(/\r?\n/)) {
+    const lineEnd = pos + line.length;
+    if (pos >= idx) break;
+    if (!fenceChar) {
+      const m = FENCE_LINE_RE.exec(line);
+      if (m) {
+        fenceChar = m[1]![0]!;
+        fenceLen = m[1]!.length;
+      }
+    } else {
+      const trimmed = line.trim();
+      if (trimmed.length >= fenceLen && [...trimmed].every((c) => c === fenceChar)) {
+        fenceChar = "";
+        fenceLen = 0;
+      }
+    }
+    pos = lineEnd + 1;
+  }
+  return Boolean(fenceChar);
+}
+
+/** Checks whether the tail starting at `matchIndex` contains any Markdown fence delimiter (so we never swallow a fence). */
+function tailHasFence(text: string, startIndex: number): boolean {
+  for (const line of text.slice(startIndex).split(/\r?\n/)) {
+    if (FENCE_LINE_RE.test(line)) return true;
+  }
+  return false;
+}
+
 function stripTrailingAppendices(text: string): { body: string; stripped: boolean } {
   let current = text;
   let stripped = false;
-  for (const re of TRAILING_APPENDICES) {
-    re.lastIndex = 0;
-    const next = current.replace(re, "");
-    if (next !== current) {
-      current = next;
+  let changed = true;
+  // Peel genuine trailing appendices from the end outward, refusing any match inside or spanning a code fence.
+  while (changed) {
+    changed = false;
+    for (const re of TRAILING_APPENDICES) {
+      const m = re.exec(current);
+      if (!m || m.index === undefined) continue;
+      if (isInsideCodeFence(current, m.index) || tailHasFence(current, m.index)) continue;
+      current = current.slice(0, m.index).trimEnd();
       stripped = true;
+      changed = true;
+      break;
     }
   }
   return { body: current.trim(), stripped };
@@ -958,9 +1009,9 @@ function parseHandoffWrapper(trimmed: string, raw: string, hadLeadingContext: bo
     };
   }
 
-  // 3. Trailing `<todo-handoff>...</todo-handoff>` contract block
+  // 3. Trailing `<todo-handoff>...</todo-handoff>` contract block (only outside code fences)
   const handoffTag = TODO_HANDOFF_TAG_RE.exec(trimmed);
-  if (handoffTag) {
+  if (handoffTag && handoffTag.index !== undefined && !isInsideCodeFence(trimmed, handoffTag.index)) {
     const meta = parseTodoHandoffBlock(handoffTag[1]!);
     const { body } = stripTrailingAppendices(trimmed.slice(0, handoffTag.index));
     return {

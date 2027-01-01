@@ -349,6 +349,7 @@ export default function AutomatedNoticeCard({
       metaParts.push(t("chat-automated-notice.by_actor", { actor: notice.actor }));
     }
   }
+  if (notice.sourceOrigin) metaParts.push(notice.sourceOrigin);
   if (notice.recoveryOutageMin && notice.recoveryOutageMin > 0) {
     metaParts.push(t("chat-automated-notice.node_offline_min", { minutes: notice.recoveryOutageMin }));
   }
@@ -423,6 +424,13 @@ export default function AutomatedNoticeCard({
             </div>
           )}
         </header>
+      )}
+
+      {/* Subject heading for inbox_event (preserved in expanded view so expanding never drops the subject) */}
+      {notice.category === "inbox_event" && notice.taskTitle && (
+        <p data-notice-subject className="m-0 text-meta font-medium text-ink">
+          {notice.taskTitle}
+        </p>
       )}
 
       {/* Affected step for node recovery */}
