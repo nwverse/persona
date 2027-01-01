@@ -38,6 +38,7 @@ pub mod graph_layout;
 #[rustfmt::skip]
 pub mod ids_wire;
 pub mod inbox;
+pub mod inbox_sources;
 pub mod injected;
 pub mod input_clip;
 pub mod item;
@@ -53,9 +54,11 @@ pub mod needs_you;
 pub mod permission_title;
 pub mod pref_scope;
 pub mod prompt_cache;
+pub mod provider_import_link;
 pub mod recents;
 pub mod reply_language;
 pub mod rewind_edit;
+pub mod session_info;
 #[cfg(feature = "session-search")]
 pub mod session_search;
 pub mod side_fold;
@@ -80,3 +83,4 @@ pub mod viewed_images;
 pub mod wire_envelope;
 
 pub use item::Item;
+pub use projection_input::REPLAY_LIMIT;

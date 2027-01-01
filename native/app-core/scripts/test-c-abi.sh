@@ -15,6 +15,7 @@
 # filed to-do counts (11), preference scope (9), file types (2 byte probes and extension checks),
 # rewind/edit (36 eligibility decisions, 26 points, 8 branch views),
 # graph layouts (19), wait lines (17 plus 10 hub snapshots) and prompt cache estimates (6),
+# session info (53), provider import links (61) and Inbox sources (7),
 # plain_open_fence (5 explicit + 31 source-derived expectations, #9563), turns (57 static
 # cases with the checked-in current-iOS overlay applied by the client), task_index (5 complete expected objects plus
 # the background receipt), viewed_images
@@ -40,6 +41,7 @@ mkdir -p "$OUT"
   -I"$WORK/crates/persona-core-ffi/include" "$WORK/tests/c_abi_smoke.c" \
   -L"$WORK/target/release" -Wl,-rpath,"$WORK/target/release" -lpersona_core -lz -o "$OUT/c_abi_smoke"
 python3 -I "$WORK/tests/message_projection_cases.py" > "$OUT/message_cases.json"
+python3 -I "$WORK/tests/session_provider_inbox_cases.py" > "$OUT/session_provider_inbox_manifest.json"
 args=("$ROOT/spec/fixtures" "$WORK/tests/entries_manifest.json" \
   "$WORK/tests/session_search_manifest.json" "$WORK/tests/inbox_manifest.json" \
   "$WORK/tests/triage_manifest.json" "$WORK/tests/sidebar_chats_manifest.json" \
@@ -52,7 +54,8 @@ args=("$ROOT/spec/fixtures" "$WORK/tests/entries_manifest.json" \
   "$OUT/message_cases.json" "$WORK/tests/message_projection_manifest.json" \
   "$WORK/tests/todo_counts_pref_scope_file_types_manifest.json" \
   "$WORK/tests/rewind_edit_manifest.json" \
-  "$WORK/tests/graph_layout_minutes_wait_prompt_cache_manifest.json")
+  "$WORK/tests/graph_layout_minutes_wait_prompt_cache_manifest.json" \
+  "$OUT/session_provider_inbox_manifest.json")
 "$OUT/c_abi_smoke" "${args[@]}"
 # Verify the positional contract with the compiled client too. Keep older argument slots intact.
 expect_failure() {
@@ -67,6 +70,9 @@ expect_failure() {
 expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:22}" "${args[@]:23}"
 expect_failure 1 'FAIL graph_layout/manifest' "${args[@]:0:21}" "${args[22]}" "${args[21]}" "${args[@]:23}"
 printf 'test-c-abi: ok missing argument 23 (exit 2), swapped arguments 22/23 (exit 1)\n'
+expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:23}" "${args[@]:24}"
+expect_failure 1 'FAIL session_provider_inbox/manifest' "${args[@]:0:22}" "${args[23]}" "${args[22]}" "${args[@]:24}"
+printf 'test-c-abi: ok missing argument 24 (exit 2), swapped arguments 23/24 (exit 1)\n'
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
 python3 -I -c 'import pathlib,re,sys
 header=pathlib.Path(sys.argv[1]).read_text()

@@ -323,6 +323,12 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectMinutesWait(input));
   hooks.coreProjectPromptCache = displayReplay(() => typeof native.coreProjectPromptCache === 'function',
     (input: string): string => native.coreProjectPromptCache(input));
+  hooks.coreProjectSessionInfo = displayReplay(() => typeof native.coreProjectSessionInfo === 'function',
+    (input: string): string => native.coreProjectSessionInfo(input));
+  hooks.coreProjectProviderImportLink = displayReplay(() => typeof native.coreProjectProviderImportLink === 'function',
+    (input: string): string => native.coreProjectProviderImportLink(input));
+  hooks.coreProjectInboxSources = displayReplay(() => typeof native.coreProjectInboxSources === 'function',
+    (input: string): string => native.coreProjectInboxSources(input));
   hooks.coreProjectTodoCounts = displayReplay(() => typeof native.coreProjectTodoCounts === 'function',
     (input: string): string => native.coreProjectTodoCounts(input));
   hooks.coreProjectPrefScope = displayReplay(() => typeof native.coreProjectPrefScope === 'function',
@@ -543,6 +549,9 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectGraphLayout) names.push('coreProjectGraphLayout');
   if (hooks.coreProjectMinutesWait) names.push('coreProjectMinutesWait');
   if (hooks.coreProjectPromptCache) names.push('coreProjectPromptCache');
+  if (hooks.coreProjectSessionInfo) names.push('coreProjectSessionInfo');
+  if (hooks.coreProjectProviderImportLink) names.push('coreProjectProviderImportLink');
+  if (hooks.coreProjectInboxSources) names.push('coreProjectInboxSources');
   if (hooks.coreProjectTodoCounts) names.push('coreProjectTodoCounts');
   if (hooks.coreProjectPrefScope) names.push('coreProjectPrefScope');
   if (hooks.coreProjectFileTypesExt) names.push('coreProjectFileTypesExt');
