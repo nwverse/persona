@@ -225,6 +225,10 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
   hooks.coreProjectToolNames = optionalWorker(() => typeof native.coreProjectToolNames === 'function', projectToolNames);
   hooks.coreProjectSideFold = optionalWorker(() => typeof native.coreProjectSideFold === 'function', projectSideFold);
   hooks.coreProjectModelNames = optionalWorker(() => typeof native.coreProjectModelNames === 'function', projectModelNames);
+  hooks.coreProjectInjected = displayReplay(() => typeof native.coreProjectInjected === 'function',
+    (input: string): string => native.coreProjectInjected(input));
+  hooks.coreProjectStarPrompt = displayReplay(() => typeof native.coreProjectStarPrompt === 'function',
+    (input: string): string => native.coreProjectStarPrompt(input));
   hooks.coreProjectFileKinds = displayReplay(() => typeof native.coreProjectFileKinds === 'function',
     (input: string): string => native.coreProjectFileKinds(input));
   hooks.coreProjectCountsViews = displayReplay(() => typeof native.coreProjectCountsViews === 'function',
@@ -432,6 +436,8 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectCardActions) names.push('coreProjectCardActions');
   if (hooks.coreProjectLinkRouting) names.push('coreProjectLinkRouting');
   if (hooks.coreProjectPermissionTitle) names.push('coreProjectPermissionTitle');
+  if (hooks.coreProjectInjected) names.push('coreProjectInjected');
+  if (hooks.coreProjectStarPrompt) names.push('coreProjectStarPrompt');
   if (hooks.coreProjectModelNames) names.push('coreProjectModelNames');
   if (hooks.coreProjectFileKinds) names.push('coreProjectFileKinds');
   if (hooks.coreProjectCountsViews) names.push('coreProjectCountsViews');

@@ -44,7 +44,7 @@ func isHexSHA256(s string) bool {
 // release artifact served from public HTTPS URLs with complete archive and binary hashes.
 // Returns (params, skipReason, ok); skipReason is non-empty when a remote package was
 // ineligible due to an unsafe/non-HTTPS URL so callers can log why direct pull was skipped.
-func nodeUpdatePullParams(pkg nodePackage) (proto.NodeUpdatePullParams, string, bool) {
+func nodeUpdatePullParams(pkg nodePackage, pullURL *string) (proto.NodeUpdatePullParams, string, bool) {
 	if pkg.development != nil || pkg.path != "" {
 		return proto.NodeUpdatePullParams{}, "", false
 	}
@@ -66,34 +66,50 @@ func nodeUpdatePullParams(pkg nodePackage) (proto.NodeUpdatePullParams, string, 
 	if remote == "" {
 		return proto.NodeUpdatePullParams{}, "", false
 	}
-	var candidates []string
-	if pkg.flat {
-		if pinned := strings.TrimRight(update.ReleaseBase(base, version), "/"); pinned != "" {
-			candidates = append(candidates, pinned+"/"+url.PathEscape(remote))
-		} else if safeVersion.MatchString(pkg.dir) {
-			candidates = append(candidates, base+"/"+url.PathEscape(pkg.dir)+"/"+url.PathEscape(remote))
+	if pullURL != nil {
+		base = strings.TrimRight(strings.TrimSpace(*pullURL), "/")
+		if _, err := nodeupdate.ValidatePullURL(base); err != nil || strings.ContainsAny(base, "?#") {
+			return proto.NodeUpdatePullParams{}, "node_packages.pull_url requires a public HTTPS base URL", false
 		}
-		candidates = append(candidates, base+"/"+url.PathEscape(remote))
-	} else {
-		if !safeVersion.MatchString(pkg.dir) {
-			return proto.NodeUpdatePullParams{}, "", false
+		if !safeVersion.MatchString(version) {
+			return proto.NodeUpdatePullParams{}, "invalid release version for direct pull", false
 		}
-		candidates = append(candidates, base+"/"+url.PathEscape(pkg.dir)+"/"+url.PathEscape(remote))
 	}
-	urls := make([]string, 0, len(candidates))
+	var candidates []string
+	filename := "/" + url.PathEscape(remote)
+	allowFlat := pkg.flat || pullURL != nil
+	pinned := update.ReleaseBase(base, version)
+	if allowFlat && pinned != "" {
+		candidates = append(candidates, pinned+filename)
+	} else if safeVersion.MatchString(pkg.dir) {
+		candidates = append(candidates, base+"/"+url.PathEscape(pkg.dir)+filename)
+	} else if !allowFlat {
+		return proto.NodeUpdatePullParams{}, "", false
+	}
+	if allowFlat && (pullURL == nil || pinned == "") {
+		candidates = append(candidates, base+filename)
+	}
 	for _, raw := range candidates {
 		if _, err := nodeupdate.ValidatePullURL(raw); err != nil {
 			return proto.NodeUpdatePullParams{}, err.Error(), false
 		}
-		urls = append(urls, raw)
 	}
 	return proto.NodeUpdatePullParams{
 		Version:      version,
-		URLs:         urls,
+		URLs:         candidates,
 		Size:         pkg.file.Size,
 		SHA256:       strings.ToLower(strings.TrimSpace(pkg.file.SHA256)),
 		BinarySHA256: strings.ToLower(strings.TrimSpace(pkg.file.BinarySHA256)),
 	}, "", true
+}
+
+func (machine *Machine) directPullParams(pkg nodePackage, preflight bool) (proto.NodeUpdatePullParams, bool) {
+	pullURL := machine.d.config().NodePackagesPullURL
+	params, reason, ok := nodeUpdatePullParams(pkg, pullURL)
+	if reason != "" && (pullURL != nil || !preflight) {
+		machine.d.logf("[%s] node update direct pull %s skipped (%s); using hub RPC transfer", machine.cfg.ID, pkg.Version, reason)
+	}
+	return params, ok
 }
 
 func (m *Machine) canPullDeployment(pkg nodePackage, record nodeDeployRecord) bool {
@@ -106,7 +122,7 @@ func (m *Machine) canPullDeployment(pkg nodePackage, record nodeDeployRecord) bo
 	if !capable {
 		return false
 	}
-	_, _, ok := nodeUpdatePullParams(pkg)
+	_, ok := m.directPullParams(pkg, true)
 	return ok
 }
 
@@ -127,12 +143,7 @@ func (m *Machine) uploadOrPullNodeUpdate(
 		capable := nodeHas(m.info, nodeproto.NodeUpdatePull)
 		m.mu.Unlock()
 		if capable {
-			params, skipReason, ok := nodeUpdatePullParams(pkg)
-			if !ok {
-				if skipReason != "" {
-					m.d.logf("[%s] node update direct pull %s skipped (%s); using hub RPC transfer", m.cfg.ID, record.Target, skipReason)
-				}
-			} else {
+			if params, ok := m.directPullParams(pkg, false); ok {
 				if pullAttempted != nil {
 					*pullAttempted = true
 				}

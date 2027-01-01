@@ -116,6 +116,11 @@ PersonaCoreBytes persona_core_project_card_actions(const uint8_t *input, size_t 
 PersonaCoreBytes persona_core_project_link_routing(const uint8_t *input, size_t length);
 // {tool_name?, command?} -> {key, values?: {what}}. An empty key is a successful result.
 PersonaCoreBytes persona_core_project_permission_title(const uint8_t *input, size_t length);
+// Off-thread replays only; no Android Release exports. {text} for eligible, unmarked user text
+// (<= 64 KiB UTF-8) returns the legacy notice or JSON null. An empty buffer means failure.
+PersonaCoreBytes persona_core_project_injected(const uint8_t *input, size_t length);
+// {state, now, event} -> {state, pill, card, toast}. Unix milliseconds, explicit null for no event.
+PersonaCoreBytes persona_core_project_star_prompt(const uint8_t *input, size_t length);
 
 // Display only, never model selection. JSON operation: display {id} -> {name,context},
 // same {picked,answered} -> boolean, compact {input} -> string (including ""). No Android Release export.
