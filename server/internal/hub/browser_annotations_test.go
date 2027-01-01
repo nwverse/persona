@@ -36,7 +36,7 @@ func TestBrowserAnnotationTargetsAndReceipts(t *testing.T) {
 		}
 		return map[string]bool{"ok": true, "queued": p.Session == "queued"}, nil
 	})
-	m := h.byID["box"]
+	m := h.reg().MachineByID("box")
 	var prepares, spokes atomic.Int32
 	h.bus.idents = &memIdents{}
 	busMux := http.NewServeMux()
@@ -108,11 +108,11 @@ func TestBrowserAnnotationTargetsAndReceipts(t *testing.T) {
 	m.mu.Lock()
 	m.online = true
 	m.mu.Unlock()
-	h.setLeaving("box", true)
+	h.trust.MarkLeaving("box")
 	if w := post("box", "agent", 12, full); w.Code != http.StatusNotFound {
 		t.Fatalf("untrusted machine: %d %s", w.Code, w.Body)
 	}
-	h.setLeaving("box", false)
+	h.trust.ClearLeaving("box")
 	for _, p := range []principal{{Role: roleFull}, {Role: roleFull, ID: "browser", PairHash: "unredeemed"}, {Role: roleExtension, ID: "extension"}} {
 		if w := post("box", "conversation", 13, p); w.Code != http.StatusForbidden {
 			t.Fatalf("unpaired caller: %d %s", w.Code, w.Body)

@@ -746,7 +746,7 @@ func TestP0D1RedlineOverlapTrueDuplicatesAndReadonlyPreserved(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	origin := briefs.BriefRecord{Request: &briefs.BriefRequest{Conversation: "main", MessageID: "owner-turn", Via: []string{"main"}}}
 
-	newOverlapService := func(t *testing.T, readonlyExisting bool) (*assistant.Service, *p0d1MemStore) {
+	newOverlapService := func(t *testing.T, readonlyExisting, runningAgent bool) (*assistant.Service, *p0d1MemStore) {
 		t.Helper()
 		st := newP0D1MemStore()
 		hub := newP0D1SuperviseHub()
@@ -770,6 +770,15 @@ func TestP0D1RedlineOverlapTrueDuplicatesAndReadonlyPreserved(t *testing.T) {
 			if err := st.PutSetting(ctx, db.TodoStagesKey, map[string]any{"todo_dup": map[string]bool{"readonly": true}}); err != nil {
 				t.Fatal(err)
 			}
+		}
+		if runningAgent {
+			if _, err := st.LinkTodoAgentWithSource(ctx, "todo_dup", "box", "sess_dup", "Fix login crash", "/code/app", "claude", "", "", "", now); err != nil {
+				t.Fatal(err)
+			}
+			hub.setSessions("box", proto.Session{
+				SessionID: "sess_dup", MachineID: "box", Agent: "claude",
+				Status: proto.StatusWorking, State: proto.StateWorking, Cwd: "/code/app",
+			})
 		}
 		return newP0D1Service(t, hub, st), st
 	}
@@ -802,7 +811,7 @@ func TestP0D1RedlineOverlapTrueDuplicatesAndReadonlyPreserved(t *testing.T) {
 
 	// Rule 2: ReservedTodoID still confirms overlap as a hard identity match.
 	t.Run("ReservedTodoID confirms hard overlap", func(t *testing.T) {
-		s, st := newOverlapService(t, false)
+		s, st := newOverlapService(t, false, false)
 		seedP0D1OpenPlan(t, st, "plan_reserved", "app", []assistant.PlanTask{{
 			Title:          "Other",
 			ReservedTodoID: "todo_dup",
@@ -817,9 +826,9 @@ func TestP0D1RedlineOverlapTrueDuplicatesAndReadonlyPreserved(t *testing.T) {
 		assertHardCovered(t, s, "plan_reserved")
 	})
 
-	// Rule 3: InboxItem still confirms overlap as a hard identity match.
-	t.Run("InboxItem confirms hard overlap", func(t *testing.T) {
-		s, st := newOverlapService(t, false)
+	// Rule 3: a same Inbox item with a different title is advisory only and never produces an overlap card.
+	t.Run("InboxItem with a different title stays advisory", func(t *testing.T) {
+		s, st := newOverlapService(t, false, true)
 		seedP0D1OpenPlan(t, st, "plan_inbox", "app", []assistant.PlanTask{{
 			Title:     "Other",
 			InboxItem: "inbox_dup_1",
@@ -827,16 +836,14 @@ func TestP0D1RedlineOverlapTrueDuplicatesAndReadonlyPreserved(t *testing.T) {
 			Cwd:       "/code/app",
 			Prompt:    "Other work",
 		}})
-		overlaps := p0d1PlanOverlaps(t, s, "app", "plan_inbox")
-		if len(overlaps) != 1 || overlaps[0].TodoID != "todo_dup" || overlaps[0].Certainty != assistantwire.PlanOverlapCertaintyConfirmed {
-			t.Fatalf("InboxItem failed to confirm overlap: %+v", overlaps)
+		if overlaps := p0d1PlanOverlaps(t, s, "app", "plan_inbox"); len(overlaps) != 0 {
+			t.Fatalf("same Inbox item with a different title must not overlap: %+v", overlaps)
 		}
-		assertHardCovered(t, s, "plan_inbox")
 	})
 
 	// Rule 4: exact sameReq && sameTitle still confirms overlap.
-	t.Run("sameReq and sameTitle confirms overlap", func(t *testing.T) {
-		s, st := newOverlapService(t, false)
+	t.Run("sameReq and sameTitle with a running Agent confirms overlap", func(t *testing.T) {
+		s, st := newOverlapService(t, false, true)
 		seedP0D1OpenPlan(t, st, "plan_same_title", "app", []assistant.PlanTask{{
 			Title:       "  fix  login crash ",
 			DirectionID: "app",
@@ -852,8 +859,8 @@ func TestP0D1RedlineOverlapTrueDuplicatesAndReadonlyPreserved(t *testing.T) {
 	})
 
 	// Readonly-to-writable upgrade on sameReq && sameTitle stays suspected (never auto-covered).
-	t.Run("readonly to writable stays suspected", func(t *testing.T) {
-		s, st := newOverlapService(t, true)
+	t.Run("readonly to writable with a running Agent stays suspected", func(t *testing.T) {
+		s, st := newOverlapService(t, true, true)
 		seedP0D1OpenPlan(t, st, "plan_upgrade", "app", []assistant.PlanTask{{
 			Title:       "Fix login crash",
 			Readonly:    false,

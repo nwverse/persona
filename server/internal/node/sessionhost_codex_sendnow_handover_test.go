@@ -5,6 +5,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"log"
 	"os"
 	"path/filepath"
@@ -55,7 +56,7 @@ func TestCodexRunnerHandoverCarriesSendNowDoubt(t *testing.T) {
 	a.logger = log.New(logs, "A ", 0)
 	fhA := withFakeHub(t, a)
 	fhA.setCatalog("launch", nil)
-	t.Cleanup(func() { a.gates().Close() })
+	t.Cleanup(func() { a.commandLink().Proxy().Close() })
 
 	execution := modelExecution{StartupContext: ctx, Strict: true}
 	execution.Source.Role, execution.Source.Routine = "routine", "job"
@@ -75,7 +76,7 @@ func TestCodexRunnerHandoverCarriesSendNowDoubt(t *testing.T) {
 	})
 	a.codexNotified(c, "turn/started", json.RawMessage(`{"threadId":"`+codexHandoverTestThread+`","turn":{"id":"turn-1"}}`))
 	c.RememberQueue(ctx, codexHandoverTestThread)
-	_, revision, _, _ := c.ProjectCodexQueue(codexHandoverTestThread, codexHandoverTestThread, codexQueueCacheTTL, func() {})
+	_, revision, _, _ := c.ProjectCodexQueue(codexHandoverTestThread, codexHandoverTestThread, codexdaemon.QueueCacheTTL, func() {})
 	ctx = context.WithValue(ctx, queueRevisionKey{}, revision)
 
 	// First Send now steers qa; the scripted first delete fails, so delivery is uncertain.
@@ -104,7 +105,7 @@ func TestCodexRunnerHandoverCarriesSendNowDoubt(t *testing.T) {
 	b.logger = log.New(logs, "B ", 0)
 	fhB := withFakeHub(t, b)
 	fhB.setCatalog("launch", nil)
-	t.Cleanup(func() { b.gates().Close() })
+	t.Cleanup(func() { b.commandLink().Proxy().Close() })
 
 	listed, err := runnerSessionHost{dataDir: dir}.List(ctx)
 	if err != nil {

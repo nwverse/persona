@@ -21,7 +21,7 @@ func (h *Hub) terminalReplay(c *client, asked, session, requestID, epoch string,
 		c.sendTerm(reply)
 		return
 	}
-	m := h.localMachine(asked)
+	m := h.reg().MachineByID(asked)
 	if m == nil {
 		c.sendTerm(reply)
 		return

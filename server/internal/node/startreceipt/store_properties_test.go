@@ -227,7 +227,7 @@ func TestPropertyBeginFinishReceiptStateMachine(t *testing.T) {
 		case "delete_pre_dispatch":
 			code := rapid.SampledFrom([]string{
 				proto.CodeStartGoalUnsupported, proto.CodeCodexEffortTerminal,
-				"ultracode_unsupported", proto.CodeStopLossBlocked, proto.CodeAgyCompanionOffline,
+				"ultracode_unsupported", "readonly_unsupported", proto.CodeStopLossBlocked, proto.CodeAgyCompanionOffline,
 			}).Draw(rt, "code")
 			replay, finish, err := begin()
 			if err != nil || replay != nil || finish == nil {

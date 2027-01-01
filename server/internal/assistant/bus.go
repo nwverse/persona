@@ -777,6 +777,7 @@ func (b *BusHub) DefersNodeParams() bool {
 }
 
 func (b *BusHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+	p.Backfill = p.Backfill || devicewire.IsBackfillCall(ctx, p.Method)
 	if out, ok, err := b.localDeviceCall(ctx, p); ok { // the manager's own machines (devices.go)
 		return out, err
 	}
@@ -1228,12 +1229,8 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			// The caller's time bounds the manager's own steps before the node call too (#18578): a database that
 			// cannot answer the checks below answers CodeDeadline in time instead of holding the caller past its own
 			// timeout. The node call (d.Request) applies it again after any hold, as before.
-			pre := ctx
-			if p.TimeoutMS > 0 {
-				var cancel context.CancelFunc
-				pre, cancel = context.WithTimeout(ctx, time.Duration(p.TimeoutMS)*time.Millisecond)
-				defer cancel()
-			}
+			pre, cancel := devicewire.WithBackfillTimeout(ctx, p.Method, p.Backfill, time.Duration(p.TimeoutMS)*time.Millisecond)
+			defer cancel()
 			machine := d.Canonical(p.MachineID)
 			if method == devicewire.MethodCall && p.Method == "session.modes" {
 				release, commit, err := s.models().BeginPickEffort(pre, machine, p.Params)

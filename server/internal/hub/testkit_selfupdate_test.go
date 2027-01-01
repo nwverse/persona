@@ -51,7 +51,7 @@ func updatingHub(t *testing.T, p *fakePublisher, channel string) (*Hub, *Machine
 		}
 		return map[string]bool{"held": req["confirm"] == "quiet"}, nil
 	}, nil)
-	h.machines, h.byID["box"] = append(h.machines, m), m
+	h.reg().AddRosterMachine("box", m)
 	return h, m, target, execs
 }
 

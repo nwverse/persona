@@ -196,7 +196,7 @@ func TestCenterMemberForwardsEverything(t *testing.T) {
 		t.Fatalf("box's route %+v hub %s", r, ms["box"].HubID)
 	}
 	eventually(t, 5*time.Second, "the member drives none of its computers itself", func() bool {
-		return !member.h.machineByID("lap").isOnline()
+		return !member.h.reg().MachineByID("lap").isOnline()
 	})
 
 	// Through the member: the same list, with the credential the member issued (handed to the center).
@@ -584,7 +584,7 @@ func TestCenterTwoEntriesOneComputer(t *testing.T) {
 		}
 		// The merged list can publish before the byID/absorbed alias lookup converges after the ssh path exits;
 		// wait for the alias to resolve to the same machine (#27847).
-		m := center.h.machineByID("mac-ssh")
+		m := center.h.reg().MachineByID("mac-ssh")
 		return m != nil && m.cfg.ID == "mac"
 	})
 }
@@ -729,15 +729,15 @@ func TestCenterServiceConnector(t *testing.T) {
 	})
 	// A wrong code is refused.
 	bad := strings.Replace(fc.link(), fc.code, "wrong", 1)
-	if _, _, err := center.h.pairConnector(context.Background(), bad, "example-workstation", "", ""); err == nil || !strings.Contains(err.Error(), "配对码") {
+	if _, _, err := center.h.connectors().Pair(context.Background(), bad, "example-workstation", "", ""); err == nil || !strings.Contains(err.Error(), "配对码") {
 		t.Fatalf("a wrong code: %v", err)
 	}
 	// A link pinned to another key is refused before anything is sent.
 	otherPin := strings.Replace(fc.link(), url.QueryEscape(fc.fp), "AAAA", 1)
-	if _, _, err := center.h.pairConnector(context.Background(), otherPin, "example-workstation", "", ""); err == nil {
+	if _, _, err := center.h.connectors().Pair(context.Background(), otherPin, "example-workstation", "", ""); err == nil {
 		t.Fatal("paired with a connector of another key")
 	}
-	addr, version, err := center.h.pairConnector(context.Background(), fc.link(), "example-workstation", "", "")
+	addr, version, err := center.h.connectors().Pair(context.Background(), fc.link(), "example-workstation", "", "")
 	if err != nil || addr != fc.address || version != "test-connector" {
 		t.Fatalf("pair: %q %q %v", addr, version, err)
 	}
@@ -774,7 +774,7 @@ func TestCenterServiceConnector(t *testing.T) {
 	fc.mu.Lock()
 	fc.code = "code-again"
 	fc.mu.Unlock()
-	if _, _, err := center.h.pairConnector(context.Background(), fc.link(), "example-workstation", "", ""); err != nil {
+	if _, _, err := center.h.connectors().Pair(context.Background(), fc.link(), "example-workstation", "", ""); err != nil {
 		t.Fatalf("pair again: %v", err)
 	}
 	eventually(t, 15*time.Second, "example-workstation online again", func() bool {

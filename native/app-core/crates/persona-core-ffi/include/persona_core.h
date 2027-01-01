@@ -80,6 +80,52 @@ PersonaCoreBytes persona_core_project_needs_you(const uint8_t *input, size_t len
 // Projects an Assistant snapshot with caller-supplied now (entries::Input) into the shared rows, platform
 // differences, activity and complete tray. Not exported by Android Release libraries.
 PersonaCoreBytes persona_core_project_entries(const uint8_t *input, size_t length);
+// Projects one {operation, input} request: triage (section, rule, last), groups (rows and counts),
+// or related (ordered keys). The first two require input.now. Not exported by Android Release.
+PersonaCoreBytes persona_core_project_triage(const uint8_t *input, size_t length);
+// Projects sidebar_chats::Input off the UI thread into {directions, pinned, groups, waiting, recent}.
+// A successful empty sidebar has five empty arrays. Not exported by Android Release.
+PersonaCoreBytes persona_core_project_sidebar_chats(const uint8_t *input, size_t length);
+// Projects {items} for one settled background round into {folds, lock?, marked?} off the UI thread.
+// A failed call is not permission to fold. Not exported by Android Release.
+PersonaCoreBytes persona_core_project_background_fold(const uint8_t *input, size_t length);
+// Searches a session_search::Input off the UI thread. Returns an ordered JSON array of
+// {machine_id, session_id, score}, including [] for no hits. Not exported by Android Release.
+PersonaCoreBytes persona_core_project_session_search(const uint8_t *input, size_t length);
+// One hub item in, {fields: [[group, text], ...], index: string | null} out. Run off the UI thread.
+// An empty fields array is valid. Not exported by Android Release.
+PersonaCoreBytes persona_core_project_chat_search(const uint8_t *input, size_t length);
+// Project one unfolded {items} run off the UI thread. Success returns {changes: [...]} or
+// {sources: [...]}, including [] for no matches. Neither is exported by Android Release.
+PersonaCoreBytes persona_core_project_fold_changes(const uint8_t *input, size_t length);
+PersonaCoreBytes persona_core_project_fold_sources(const uint8_t *input, size_t length);
+// Projects {operation, input} for one Inbox snapshot or bar trace off the UI thread. inbox_list also takes
+// section_titles (caller-supplied headings keyed by section). Not exported by Android Release.
+PersonaCoreBytes persona_core_project_inbox(const uint8_t *input, size_t length);
+// One deep_links::Input: build {page}, links {base,page} or parse {url,hubs,desktop?} with an operation tag.
+// Rejected URLs return {page:null,reason,...}, not an empty buffer. Not exported by Android Release.
+PersonaCoreBytes persona_core_project_deep_links(const uint8_t *input, size_t length);
+// Replays {sessions, interactions, paged?} off the UI thread. Returns {fold, rows, cards}; a page has
+// no new fold entries. Not exported by Android Release libraries.
+PersonaCoreBytes persona_core_project_side_fold(const uint8_t *input, size_t length);
+// Projects a card_actions::Input off the UI thread. No card returns {}, not an empty buffer.
+// Does not execute any action. Not exported by Android Release.
+PersonaCoreBytes persona_core_project_card_actions(const uint8_t *input, size_t length);
+// Offline {url} -> JSON string (public, private, metadata or invalid), never permission to open.
+// These two replays run off the UI thread and are not exported by Android Release.
+PersonaCoreBytes persona_core_project_link_routing(const uint8_t *input, size_t length);
+// {tool_name?, command?} -> {key, values?: {what}}. An empty key is a successful result.
+PersonaCoreBytes persona_core_project_permission_title(const uint8_t *input, size_t length);
+
+// Display only, never model selection. JSON operation: display {id} -> {name,context},
+// same {picked,answered} -> boolean, compact {input} -> string (including ""). No Android Release export.
+PersonaCoreBytes persona_core_project_model_names(const uint8_t *input, size_t length);
+// JSON {name} -> {kind,color}. A null color inherits its surroundings. No Android Release export.
+PersonaCoreBytes persona_core_project_file_kinds(const uint8_t *input, size_t length);
+// Replay one {given:{kept},when} transition -> {kept,totals}. No Android Release export.
+PersonaCoreBytes persona_core_project_counts_views(const uint8_t *input, size_t length);
+// {tokens: int64, rounding?: "decimal" | "binary64"} -> {text}. No Android Release export.
+PersonaCoreBytes persona_core_project_token_count(const uint8_t *input, size_t length);
 // Applies one question-answer operation (answer::Input) and returns the complete Transition JSON. An operation that
 // cannot produce a transition (invalid page, out-of-range option) returns an empty buffer.
 PersonaCoreBytes persona_core_project_answer(const uint8_t *input, size_t length);

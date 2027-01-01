@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 )
 
 // A classic herdr pane reads its start line with the shell herdr actually opened, not the node's login shell.
@@ -177,23 +178,23 @@ func TestHerdrFishPaneStartFile(t *testing.T) {
 		t.Errorf("pane shells = %q, want fish %q", shells, fish)
 	}
 	line := n.claudeCommandLine(claudeLaunch{Launcher: "claude"}, "--session-id "+startID, shellQuote)
-	cmd := n.agentStartCommand(withHerdrAgent(typedHerdrAgent(launch, "claude", shells...), line), shellQuote, shells...)
+	cmd := n.agentStartCommand(classic.WithHerdrAgent(classic.TypedHerdrAgent(launch, "claude", shells...), line), shellQuote, shells...)
 	if strings.Contains(cmd, "unset ") {
 		t.Errorf("fish start command contains bash-only unset: %q", cmd)
 	}
-	typed, err := n.typeStart(ctx, launch, created, "w1", startID, cmd, shells...)
+	typed, err := n.starter(ctx, launch).Type(ctx, created, "w1", startID, cmd, true, shells...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer typed.done()
-	if typed.path == "" {
+	defer typed.Done()
+	if typed.Path() == "" {
 		t.Fatal("the start did not use a start file")
 	}
-	if !strings.HasPrefix(typed.line, "source ") {
-		t.Errorf("fish typed line = %q, want source", typed.line)
+	if !strings.HasPrefix(typed.Line(), "source ") {
+		t.Errorf("fish typed line = %q, want source", typed.Line())
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	command := exec.CommandContext(runCtx, fish, "-ic", typed.line)
+	command := exec.CommandContext(runCtx, fish, "-ic", typed.Line())
 	command.Env = []string{
 		"HOME=" + home,
 		"SHELL=/bin/bash",

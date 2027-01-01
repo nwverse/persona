@@ -1434,6 +1434,31 @@ extension ChatBackgroundRoundsTests {
         let direct: [String] = rows.compactMap { if case .feed(let value) = $0.content { value.id } else { nil } }
         #expect(direct == ["delegated-2", "sent-2", "relay-2", "auto-2"])
     }
+
+    @Test func supervisionRoutedReceiptJoinsAdoptedSupervisionGroup() throws {
+        let bucket = UIPlacementTimelineBucket(
+            scope: UIPlacementScope("ios:compact"),
+            entries: [UIPlacementTimelineEntry(classId: .supervision, position: .inside),
+                      UIPlacementTimelineEntry(classId: .settledDispatch, position: .outside)],
+            initialDisclosure: .collapsed, grouping: .sameClass, style: .compact)
+        let policy = try #require(UIPlacementTimelinePolicy.resolve(bucket: bucket))
+        let routed = FeedItem(
+            id: "routed-supervision",
+            conversation: "main",
+            at: Date(timeIntervalSince1970: 1_766_000_000),
+            kind: .routed,
+            ref: "todo-1",
+            body: .object(["from": .string("assistant"), "text": .string("[Persona PR Event — automated hub notification]")])
+        )
+        let meta = TimelineEntryMeta(
+            id: TimelineEntryID("feed:routed-supervision"),
+            classId: .supervision,
+            eligibility: .movable,
+            anchor: TimelineAnchor(sourceKind: .feed, itemId: TimelineItemID("routed-supervision"))
+        )
+        let evidence = ChatLines.FeedEvidence([meta], enabled: true, pending: nil)
+        #expect(evidence.allows(routed, policy: policy))
+    }
 }
 
 extension ChatBackgroundRoundsTests {
@@ -2760,6 +2785,225 @@ extension ChatDispatchTimelineRegressionTests {
             .init(category: .autoRouted, count: 1),
         ])
     }
+
+    @Test func supervisionRoutedReceiptsCoalesceWithAdjacentRoundsAcrossModes() throws {
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        func timedItem(_ seq: Int, role: String = "assistant", kind: ItemKind = .text, text: String = "Checked",
+                       at offset: TimeInterval) -> Item {
+            Item(id: "sup-\(seq)#0", seq: seq, ts: base.addingTimeInterval(offset), role: role, kind: kind, text: text)
+        }
+        // Unadopted default + adopted adjacent + adopted same_class:
+        // consecutive [supervision review round, PR event routed, rework routed, routine patrol/supervision round]
+        // coalesce into 1 unified background group with chronological members.
+        func makeRound(seqStart: Int, offset: TimeInterval, kind: String) -> [Item] {
+            var input = timedItem(seqStart, role: "user", text: "Automated check", at: offset)
+            if kind == "supervision" {
+                input.injected = Injected(kind: "system", state: "supervise", line: "Supervision check")
+            } else {
+                input.injected = Injected(kind: "followup", state: "daily", title: "Routine check",
+                                          line: "Routine check")
+            }
+            var progress = timedItem(seqStart + 1, text: "Checked progress", at: offset + 1)
+            progress.narration = true
+            return [input, progress]
+        }
+
+        // Consecutive [supervision round, PR event routed, rework routed, routine patrol round].
+        let transcript = makeRound(seqStart: 1, offset: 10, kind: "supervision")
+            + makeRound(seqStart: 10, offset: 30, kind: "patrol")
+        let prEvent = FeedItem(id: "routed-pr", conversation: "sample", at: base.addingTimeInterval(15),
+                               kind: .routed, ref: "sample-task",
+                               body: .object(["from": .string("assistant"),
+                                              "text": .string("[Persona PR Event] CI check completed")]))
+        let rework = FeedItem(id: "routed-rework", conversation: "sample", at: base.addingTimeInterval(20),
+                              kind: .routed, ref: "sample-task",
+                              body: .object(["from": .string("assistant"),
+                                             "text": .string("(Supervision: rework round 1/10)")]))
+        let transcriptMeta = [
+            TimelineEntryMeta(id: TimelineEntryID("tx:sup1"), classId: .supervision, eligibility: .movable,
+                              anchor: TimelineAnchor(sourceKind: .transcript, seq: 1, throughSeq: 2)),
+            TimelineEntryMeta(id: TimelineEntryID("tx:patrol1"), classId: .patrolFollowup, eligibility: .movable,
+                              anchor: TimelineAnchor(sourceKind: .transcript, seq: 10, throughSeq: 11)),
+        ]
+        let feedMeta = [
+            entry(prEvent, classId: .supervision),
+            entry(rework, classId: .supervision),
+        ]
+
+        // 1. Unadopted default folding: merges [supervision, prEvent, rework, patrol] into 1 group.
+        let blocks = ChatStore.rebuild(transcript, settled: nil).blocks
+        let unadoptedBuilder = ChatLines(openWork: [], foldSupervision: true, foldBackground: true, main: true)
+        let unadoptedEvidence = unadoptedBuilder.feedEvidence(feedMeta)
+        let unadoptedLines = unadoptedBuilder.assistantTimeline(
+            unadoptedBuilder.build(blocks, live: nil), feed: [prEvent, rework], evidence: unadoptedEvidence)
+        let unadoptedGroups = unadoptedLines.compactMap { line -> [BackgroundFoldMember]? in
+            if case .backgroundGroup(_, let members, _, _) = line.content { return members }
+            return nil
+        }
+        #expect(unadoptedGroups.count == 1)
+        #expect(unadoptedGroups.first?.count == 4)
+
+        // Also works without server feed metadata (legacy unadopted fallback).
+        let legacyGroups = unadoptedBuilder.assistantTimeline(
+            unadoptedBuilder.build(blocks, live: nil), feed: [prEvent, rework],
+            evidence: unadoptedBuilder.feedEvidence([])).compactMap { line -> [BackgroundFoldMember]? in
+                if case .backgroundGroup(_, let members, _, _) = line.content { return members }
+                return nil
+            }
+        #expect(legacyGroups.count == 1)
+        #expect(legacyGroups.first?.count == 4)
+
+        // 2. Adopted adjacent grouping: merges [supervision, prEvent, rework, patrol] into 1 group.
+        let adjacentBucket = UIPlacementTimelineBucket(
+            scope: UIPlacementScope("ios:compact"),
+            entries: [
+                UIPlacementTimelineEntry(classId: .supervision, position: .inside),
+                UIPlacementTimelineEntry(classId: .patrolFollowup, position: .inside),
+                UIPlacementTimelineEntry(classId: .settledDispatch, position: .outside),
+            ],
+            initialDisclosure: .collapsed, grouping: .adjacent, style: .compact)
+        let adjacentPolicy = try #require(UIPlacementTimelinePolicy.resolve(bucket: adjacentBucket))
+        let adjacentBuilder = ChatLines(openWork: [], foldSupervision: true, foldBackground: true, main: true,
+                                        timelinePolicy: adjacentPolicy, timelineEntries: transcriptMeta)
+        let adjacentLines = adjacentBuilder.assistantTimeline(
+            adjacentBuilder.build(blocks, live: nil), feed: [prEvent, rework],
+            evidence: adjacentBuilder.feedEvidence(feedMeta))
+        let adjacentGroups = adjacentLines.compactMap { line -> [BackgroundFoldMember]? in
+            if case .backgroundGroup(_, let members, _, _) = line.content { return members }
+            return nil
+        }
+        #expect(adjacentGroups.count == 1)
+        #expect(adjacentGroups.first?.count == 4)
+
+        // 3. Adopted same_class grouping: merges consecutive supervision rounds + supervision routed receipts into 1 group,
+        //    and also aligns BackgroundFoldCategory.autoRouted.timelineClass with .supervision.
+        #expect(BackgroundFoldCategory.autoRouted.timelineClass == .supervision)
+        let sameClassTranscript = makeRound(seqStart: 1, offset: 10, kind: "supervision")
+            + makeRound(seqStart: 10, offset: 30, kind: "supervision")
+        let sameClassMeta = [
+            TimelineEntryMeta(id: TimelineEntryID("tx:sup1"), classId: .supervision, eligibility: .movable,
+                              anchor: TimelineAnchor(sourceKind: .transcript, seq: 1, throughSeq: 2)),
+            TimelineEntryMeta(id: TimelineEntryID("tx:sup2"), classId: .supervision, eligibility: .movable,
+                              anchor: TimelineAnchor(sourceKind: .transcript, seq: 10, throughSeq: 11)),
+        ]
+        let sameClassBucket = UIPlacementTimelineBucket(
+            scope: UIPlacementScope("ios:compact"),
+            entries: [
+                UIPlacementTimelineEntry(classId: .supervision, position: .inside),
+                UIPlacementTimelineEntry(classId: .settledDispatch, position: .outside),
+            ],
+            initialDisclosure: .collapsed, grouping: .sameClass, style: .compact)
+        let sameClassPolicy = try #require(UIPlacementTimelinePolicy.resolve(bucket: sameClassBucket))
+        let sameClassBlocks = ChatStore.rebuild(sameClassTranscript, settled: nil).blocks
+        let sameClassBuilder = ChatLines(openWork: [], foldSupervision: true, foldBackground: true, main: true,
+                                         timelinePolicy: sameClassPolicy, timelineEntries: sameClassMeta)
+        let sameClassLines = sameClassBuilder.assistantTimeline(
+            sameClassBuilder.build(sameClassBlocks, live: nil), feed: [prEvent, rework],
+            evidence: sameClassBuilder.feedEvidence(feedMeta))
+        let sameClassGroups = sameClassLines.compactMap { line -> [BackgroundFoldMember]? in
+            if case .backgroundGroup(_, let members, _, _) = line.content { return members }
+            return nil
+        }
+        #expect(sameClassGroups.count == 1)
+        #expect(sameClassGroups.first?.count == 4)
+
+        // Setting supervision to .outside keeps the routed receipts directly visible.
+        let outsideBucket = UIPlacementTimelineBucket(
+            scope: UIPlacementScope("ios:compact"),
+            entries: [UIPlacementTimelineEntry(classId: .supervision, position: .outside)],
+            initialDisclosure: .collapsed, grouping: .adjacent, style: .compact)
+        let outsidePolicy = try #require(UIPlacementTimelinePolicy.resolve(bucket: outsideBucket))
+        let outsideResult = groupedFeedIDs([prEvent, rework], entries: feedMeta, policy: outsidePolicy,
+                                           feedEvidence: ChatLines.FeedEvidence(feedMeta, enabled: true, pending: nil))
+        #expect(outsideResult.grouped.isEmpty)
+        #expect(outsideResult.direct == [prEvent.id, rework.id])
+    }
+
+    @Test func unsafeAndProtectedRoutedReceiptsStayOutsideInBothEvidenceAndLegacyFallback() throws {
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        func routed(_ id: String, _ offset: TimeInterval, _ body: [String: JSONValue]) -> FeedItem {
+            FeedItem(id: id, conversation: "sample", at: base.addingTimeInterval(offset),
+                     kind: .routed, ref: "sample-task", body: .object(body))
+        }
+
+        let safe = routed("safe-sup", 1, ["from": .string("assistant"), "text": .string("Automated supervision note")])
+        let safeForward = routed("safe-fwd", 2, [
+            "from": .string("assistant"), "todo_forward_status": .string("forwarded"),
+            "text": .string("Inbox auto-forward (forwarded): sent"),
+        ])
+        let unsafeCards: [FeedItem] = [
+            routed("user-typed", 10, ["text": .string("User sent directly")]),
+            routed("relay-answer", 11, ["from": .string("assistant"), "relay": .string("answer"), "text": .string("Option A")]),
+            routed("user-relay-answer", 12, ["relay": .string("answer"), "answer": .string("Option A"), "text": .string("Option A")]),
+            routed("new-agent", 13, ["from": .string("assistant"), "new_agent": .string("sess-2"), "text": .string("Started successor")]),
+            routed("new-agent-machine", 14, ["from": .string("assistant"), "new_agent_machine": .string("box-1"), "text": .string("Started successor")]),
+            routed("empty-text", 15, ["from": .string("assistant"), "text": .string("")]),
+            routed("blank-text", 16, ["from": .string("assistant"), "text": .string("  \n\t ")]),
+            routed("missing-text", 17, ["from": .string("assistant")]),
+            routed("interrupted", 18, ["from": .string("assistant"), "interrupted": .bool(true), "text": .string("Stopped")]),
+            routed("still-running", 19, ["from": .string("assistant"), "still_running": .bool(true), "text": .string("Working")]),
+            routed("owner-quoted", 20, ["from": .string("assistant"), "owner_quoted": .bool(true), "text": .string("Quoted")]),
+            routed("owner-subscribed", 21, ["from": .string("assistant"), "owner_subscribed": .bool(true), "text": .string("Subscribed")]),
+            routed("owner-referenced", 22, ["from": .string("assistant"), "owner_referenced": .bool(true), "text": .string("Referenced")]),
+            routed("owner-reference", 23, ["from": .string("assistant"), "owner_reference": .string("owner"), "text": .string("Ref")]),
+            routed("nested-owner-quoted", 24, [
+                "from": .string("assistant"), "text": .string("Nested quote"),
+                "source": .object(["owner_quoted": .bool(true)]),
+            ]),
+            routed("nested-owner-ref", 25, [
+                "from": .string("assistant"), "text": .string("Nested ref"),
+                "meta": .object(["owner_reference": .object(["id": .string("owner-1")])]),
+            ]),
+            routed("failed-fwd", 26, [
+                "from": .string("assistant"), "todo_forward_status": .string("failed"),
+                "text": .string("Inbox auto-forward (failed): error"),
+            ]),
+            routed("fallback-fwd", 27, [
+                "from": .string("assistant"), "todo_forward_status": .string("fallback"),
+                "text": .string("Inbox auto-forward (fallback): queued to supervisor"),
+            ]),
+            routed("legacy-failed-fwd", 28, [
+                "from": .string("assistant"), "text": .string("Inbox auto-forward (failed): legacy text only"),
+            ]),
+            routed("inbox-item-unconfirmed", 29, [
+                "from": .string("assistant"), "inbox_item": .string("inb-1"), "text": .string("Forwarded"),
+            ]),
+        ]
+
+        // 1. With FeedEvidence certifying every card as movable supervision (fail-closed body safety still blocks all unsafe cards).
+        let supervisionEntries = ([safe, safeForward] + unsafeCards).map { card in
+            entry(card, classId: card.id.contains("fwd") ? .inboxAutoForward : .supervision)
+        }
+        let evidence = ChatLines.FeedEvidence(supervisionEntries, enabled: true, pending: nil)
+        #expect(evidence.allows(safe))
+        #expect(evidence.allows(safeForward))
+        for card in unsafeCards {
+            #expect(!evidence.allows(card), "FeedEvidence.allows must reject \(card.id)")
+        }
+        let withEvidence = groupedFeedIDs([safe, safeForward] + unsafeCards, entries: supervisionEntries,
+                                          feedEvidence: evidence)
+        #expect(withEvidence.grouped == [safe.id, safeForward.id])
+        #expect(withEvidence.direct == unsafeCards.map(\.id))
+
+        // 2. Legacy fallback path (feedEvidence == nil, timelineEntries == [], timelinePolicy == nil).
+        let legacy = groupedFeedIDs([safe, safeForward] + unsafeCards, entries: [], feedEvidence: nil)
+        #expect(legacy.grouped == [safe.id, safeForward.id])
+        #expect(legacy.direct == unsafeCards.map(\.id))
+
+        // 3. Adopted policy with feedEvidence == nil still runs body safety and rejects uncertified/unsafe cards.
+        let adoptedBucket = UIPlacementTimelineBucket(
+            scope: UIPlacementScope("ios:compact"),
+            entries: [
+                UIPlacementTimelineEntry(classId: .supervision, position: .inside),
+                UIPlacementTimelineEntry(classId: .inboxAutoForward, position: .inside),
+            ],
+            initialDisclosure: .collapsed, grouping: .adjacent, style: .compact)
+        let adoptedPolicy = try #require(UIPlacementTimelinePolicy.resolve(bucket: adoptedBucket))
+        let adoptedFallback = groupedFeedIDs([safe, safeForward] + unsafeCards, entries: supervisionEntries,
+                                             policy: adoptedPolicy, feedEvidence: nil)
+        #expect(adoptedFallback.grouped == [safe.id, safeForward.id])
+        #expect(adoptedFallback.direct == unsafeCards.map(\.id))
+    }
 }
 
 @MainActor
@@ -3210,8 +3454,8 @@ struct ChatDispatchTimelinePropertyTests {
 
         let baseMatches: @Sendable (FeedItem.Kind, TimelineEntryClass) -> Bool = { kind, classId in
             switch (kind, classId) {
-            case (.routed, .settledDispatch), (.routed, .inboxAutoForward), (.task, .settledDispatch),
-                 (.plan, .settledDispatch), (.answered, .answeredReceipt):
+            case (.routed, .supervision), (.routed, .settledDispatch), (.routed, .inboxAutoForward),
+                 (.task, .settledDispatch), (.plan, .settledDispatch), (.answered, .answeredReceipt):
                 true
             default:
                 false

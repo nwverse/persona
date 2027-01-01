@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sync/atomic"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
@@ -60,7 +62,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	if err := execution.check(agent); err != nil {
 		return nil, err
 	}
-	var source codexSource
+	var source codexdaemon.Source
 	if agent == "codex" && (resume || id != "") {
 		if !resume {
 			return nil, errCodexAssistantThreadUnresolved
@@ -81,7 +83,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	}
 	var catalog string
 	if id != "" {
-		catalog = n.launchCatalog(context.Background(), id, cwd, "", false, false)
+		catalog = n.catalog().Launch(context.Background(), id, cwd, "", false, false)
 	}
 	procOrigin := execution.Origin
 	if procOrigin == "" && !execution.OriginKnown && id != "" {
@@ -118,11 +120,11 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 		args = agentexec.VisitorCodexArgs(n.bin, n.dir, firstNonEmpty(visitorID, id, key), true)
 	}
 	cmd := n.codexAssistantCommand(shell, launcher, args, resume)
-	if source.home != "" {
-		cmd.Env = identity.Environment(cmd.Env, "CODEX_HOME="+source.home)
+	if source.Home() != "" {
+		cmd.Env = identity.Environment(cmd.Env, "CODEX_HOME="+source.Home())
 	}
 	cmd.Dir = root
-	gateEnv, releaseGates, nameGates := n.assistantLarkEnvNamed(cwd, id) // its addresses at the gate proxy go with the process
+	gateEnv, releaseGates, nameGates := n.commandLaunch().Pending(cwd, id) // its addresses at the gate proxy go with the process
 	categories := categoriesFromEnv(gateEnv)
 	started := false
 	defer func() { // from its start on the process lets go of them (CleanUp)
@@ -141,7 +143,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	defer runner.Abort()
 	var proc atomic.Pointer[nodeassistant.Process]
 	runner.OnRetire(codexRunnerRetire(n.dir, &proc))
-	gateEnv = nodeassistant.RunnerGateEnv(gateEnv, runner.Endpoints().GateBase, n.gates().Addr())
+	gateEnv = nodeassistant.RunnerGateEnv(gateEnv, runner.Endpoints().GateBase, n.commandLink().Proxy().Addr())
 	cmd.Env = identity.Environment(cmd.Env, gateEnv...)
 	cmd.Env = identity.Environment(cmd.Env, modelswitch.ModelSourceEnvironment(sourceSession(assistantModelSource(execution), id), n.bin)...)
 	if agent == "codex" {
@@ -164,7 +166,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 		processExecution.Execution, processExecution.opening, runner,
 		assistantCodexStart{n: n, id: id, root: root, resume: resume, spare: spare, main: execution.IsMain, startup: startup, timing: timing, proc: &proc}).
 		Resumes(resume).Holds(releaseGates).AsAppServer(agentexec.CodexLink{Key: key, VisitorID: agentexec.VisitorID(visitorID), MemDir: memDir,
-		ResumeHome: source.home, ResumeThread: source.thread, ResumePath: source.path}, nameGates))
+		ResumeHome: source.Home(), ResumeThread: source.Thread(), ResumePath: source.Path()}, nameGates))
 	started = p != nil
 	if err != nil {
 		return nil, err
@@ -203,7 +205,7 @@ func (s assistantCodexStart) OpenThread(p *nodeassistant.Process) error {
 	s.timing.Mark("codex_handshake", err == nil)
 	if err == nil && s.id == "" { // a new thread received its session ID as it opened
 		link := p.Codex().StartedWith()
-		p.CatalogTold(s.n.launchCatalog(ctx, firstNonEmpty(string(link.VisitorID), p.ID()), p.StartedWith().Cwd, "", false, false))
+		p.CatalogTold(s.n.catalog().Launch(ctx, firstNonEmpty(string(link.VisitorID), p.ID()), p.StartedWith().Cwd, "", false, false))
 	}
 	return err
 }

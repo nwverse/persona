@@ -1,4 +1,5 @@
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 /// The iPhone's ChatGPT-style shell (docs/apple/ios.md「New shell」): no tab bar. Assistant (the Persona assistant) and Agents (the Agents
@@ -20,13 +21,31 @@ struct ShellView: View {
     /// Where the system puts its bars down the side (iPhone Duo's outer display, the inner one on its side): the top
     /// bars are the side rail there (`ShellSideRail`); nil on every other iPhone.
     @State private var railEdge: HorizontalEdge?
+    /// Shared sidebar UI state so the folded Duo Codex overlay right rail's Search button drives the drawer's presenters.
+    @State private var sidebarUI = AssistantSidebarUI()
     /// Settings › Appearance › Sidebar (#24480): the Tab Bar layout lays the places along the foot. Nothing picked is
     /// the Tab Bar at this width (`NavigationLayout.effective`).
     @StoredValue(NavigationLayout.key) private var navigation = ""
+    /// Bottom-tab Conversation-first navigation (`PhoneChatTabs` + history-only drawer): never enabled where the
+    /// system puts its bars down the side (`railEdge != nil`, iPhone Duo's folded cover screen and landscape shell,
+    /// #4231 / #52107 / #52170). Assistant reading layout (`ChatLayout.reading`) is decoupled via `model.usesPhoneChats`.
+    nonisolated static func usesBottomPhoneChatsNavigation(railEdge: HorizontalEdge?, usesPhoneChats: Bool) -> Bool {
+        railEdge == nil && usesPhoneChats
+    }
+
     /// The Tab Bar layout, and so the bar along the foot: never where the system draws its bars down the side (the
     /// iPhone Duo keeps the rail it was given, #4231).
-    private var phoneChats: Bool { railEdge == nil && model.usesPhoneChats }
-    private var tabBar: Bool { phoneChats || (railEdge == nil && NavigationLayout.effective(picked: navigation, regular: false) == .tabs) }
+    static func usesBottomTabBar(railEdge: HorizontalEdge?, usesPhoneChats: Bool, navigation: String) -> Bool {
+        usesBottomPhoneChatsNavigation(railEdge: railEdge, usesPhoneChats: usesPhoneChats)
+            || (railEdge == nil && NavigationLayout.effective(picked: navigation, regular: false) == .tabs)
+    }
+
+    private var phoneChats: Bool {
+        Self.usesBottomPhoneChatsNavigation(railEdge: railEdge, usesPhoneChats: model.usesPhoneChats)
+    }
+    private var tabBar: Bool {
+        Self.usesBottomTabBar(railEdge: railEdge, usesPhoneChats: model.usesPhoneChats, navigation: navigation)
+    }
 
     private var showsMessages: Bool {
         tabBar ? ShellTabBar.showsMessages(on: model) : MessagesPreference.shared.shows
@@ -39,7 +58,27 @@ struct ShellView: View {
         @Bindable var model = model
         AssistantDrawerLayout(drawer: shell.drawer, enabled: shell.atRoot && !shell.phoneEditorOpen,
                               backdrop: Theme.Shell.drawer, pager: tabBar ? nil : shell.pager, edgeOpens: tabBar,
-                              history: phoneChats, sidebar: { sidebar }, page: content)
+                              history: phoneChats, codexRailEdge: railEdge, sidebar: { sidebar }, page: content, codexRail: {
+                                  #if os(iOS)
+                                  DuoFoldedCodexRail(
+                                      close: {
+                                          Haptics.tap()
+                                          shell.drawer.close()
+                                      },
+                                      newConversation: {
+                                          Haptics.tap()
+                                          go(.newConversation)
+                                      },
+                                      openSettings: {
+                                          Haptics.tap()
+                                          shell.drawer.close()
+                                          model.shellSettings = true
+                                      },
+                                      sharedUI: sidebarUI,
+                                      onOpenExtension: { go(.extensionPage($0)) }
+                                  )
+                                  #endif
+                              })
             .environment(\.shell, shell)
             .environment(\.shellRailEdge, railEdge)
             .readsVerticalBarEdge($railEdge)
@@ -54,9 +93,13 @@ struct ShellView: View {
                 shell.setPageCount(enabled ? 3 : 2)
             }
             .onChange(of: tabBar, initial: true) { _, on in shell.tabBar = on }
-            .onChange(of: phoneChats && shell.phoneEditorOpen ? model.assistantCurrent : nil) { old, new in
-                // Targeted opens can replace the chat in place without the old footer disappearing.
+            .onChange(of: shell.phoneEditorOpen ? model.assistantCurrent : nil) { old, new in
+                // Targeted opens can replace the chat in place without the old footer disappearing,
+                // including on folded iPhone Duo (`railEdge != nil`) where compact reading uses the inline editor.
                 if old != nil, old != new, shell.phoneEditorOpen { shell.phoneEditorOpen = false }
+            }
+            .onChange(of: model.usesPhoneChats) { _, on in
+                if !on { shell.phoneEditorOpen = false }
             }
             .onChange(of: phoneChats, initial: true) { _, on in
                 shell.phoneChats = on
@@ -188,7 +231,8 @@ struct ShellView: View {
                          openNewSpace: { go(.newSpace) },
                          openRecordingsPage: openRecordingsPage,
                          openStarred: openStarredPage,
-                         openPublishedPages: { go(.publishedPages) })
+                         openPublishedPages: { go(.publishedPages) },
+                         shared: sidebarUI)
             // Keep the drawer's route closures out of the page strip's opaque type (#6735, #12249).
             .stackSegment()
     }

@@ -1,5 +1,18 @@
 # HarmonyOS client lessons
 
+## Check the cold fold before reusing native line counts (#52366)
+
+For two changed lines separated by an unchanged line, the local edit estimate can count three replacements
+while the shared diff counts two. Validate the entire result against the first synchronous read before
+admitting a fold to the cache. On a repeat read, check both the returned file records and whether the old
+aggregation actually ran. Use `work_fold` for the raw reader and `fold` for inspection steps.
+
+## Reuse a permutation, not the rows (#52150)
+
+Two searches in different accounts can have the same timestamp sequence. A cached order must index the current
+matches, never retain the previous account's row objects. Test a cache hit with a new owner, equal millisecond
+times, different row identities and the same relative order. Prove the fallback sorter did not run on that hit.
+
 ## Check which badge projection answered (#51905)
 
 A correct badge count can hide a rejected Needs You snapshot: the AgentView fallback may return the same number.
@@ -175,6 +188,13 @@ exits at launch. The Agents list's quick filters list only states that have sess
 changes the set while the chosen filter keeps its key at a new position. Give the button a key made of its segments
 (a one-element `ForEach` keyed by the joined filter keys) so a different set builds a new button. Fixed segment lists
 need nothing. Reproduce it by launching with a filter selected while another state's count changes, not only by tapping.
+
+## An intact cache file may already be obsolete (#51976)
+
+The launch file coalesces writes for up to a minute. A committed held receipt or a roster deletion can be newer
+even within the same second. A valid checksum and timestamp prove neither ownership nor freshness. Check the
+current scoped row before accepting a file, and capture the pairing epoch before dispatching an asynchronous
+transcript packer: checking only at completion can admit an old page into a newly paired hub.
 
 ## Bound every value the relational store must read back
 

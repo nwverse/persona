@@ -14,7 +14,7 @@ Everyday-facing experiences stay simple:
 Much of the foundation already exists on `main`:
 - **Desktop session visibility**: `integrations/antigravity/desktop.mjs` (`lib/desktop.js`) connects to `~/.persona/runtime.sock` as local runtime `antigravity-desktop` (auto-supervised on macOS by `server/internal/node/agydesktopbridge.go`) and publishes Desktop conversations as `desktop-agy-<uuid>`.
 - **Agent-session web publishing**: `server/internal/assistant/webpublishadapt/{origin.go,port.go,card.go}`, `server/internal/hub/artifacts/artifacts_bus.go`, and `server/internal/db/artifacts.go` already allow eligible Agent sessions to draft published pages (`source_kind: "agent_session"`), enforce fail-closed external-origin exclusions, auto-bind single-owner hubs (`ResolveArtifactManagerOwner` with `system:auto` audit), and expose `action: "publish"`, `"list"` (scoped strictly to the calling Agent session's own pages and drafts), and `"withdraw"` (own pending drafts) while keeping `unpublish` and `from_view` assistant-only.
-- **Initial node caller plumbing**: `server/internal/node/clicall.go` (`runtimeAgentCaller`), `server/internal/node/agy_desktop_pids.go`, and `server/internal/mcpserver/mcpserver.go` already support `host_pids`, `hub_<port>.json` PID fallback, `ANTIGRAVITY_CONVERSATION_ID`, and `params._meta` conversation IDs.
+- **Initial node caller plumbing**: `server/internal/node/secgate/tools/agent.go` (`RuntimeAgentCaller`), `server/internal/node/agy_desktop_pids.go`, and `server/internal/mcpserver/mcpserver.go` already support `host_pids`, `hub_<port>.json` PID fallback, `ANTIGRAVITY_CONVERSATION_ID`, and `params._meta` conversation IDs.
 
 Seven concrete gaps remain before Desktop-opened conversations work reliably and safely end to end:
 1. **No MCP mounting / tool discovery**: Nothing writes a Persona MCP server entry into Antigravity's MCP configuration (`~/.gemini/config/mcp_config.json`), so Desktop conversations never discover `web_publish`.
@@ -177,7 +177,7 @@ Note: **No changes** to model selection (`model pick` / `requested_model`) in `s
   - `agy_desktop_mcp.go`: Safe reconciliation of Antigravity MCP config (`~/.gemini/config/mcp_config.json`), opt-out file, `node agy-desktop-mcp` CLI subcommand, test-isolated under `n.home`/`n.dir`.
   - `agy_desktop_pids.go`: Liveness check for fallback `hub_<port>.json` PIDs; yield to explicit `runtime.host_pids`.
   - `runtimes.go`, `runtimes_registry.go`, `runtimehost.go`: `hostProcIDs` (`osproc.ProcIdentity`), `hostPIDsSet`, `ownsLive` / `uniqueLiveSessionWithSuffix` (never falling back to `b.known`), `caps.verify_session` & `caps.resolve_call`.
-  - `clicall.go`, `hooks.go`, `node.go`, `agydesktopbridge.go`: Enforce Desktop allowlist on `mcp.tools`, `mcp.call`, `cli.call`; handle `mcp_scope: "desktop"` (`tools: []` for non-Desktop callers, no folding on Desktop); trigger Turn-1 verify/publish; trigger MCP config reconciliation when Desktop is present.
+  - `node/secgate/tools/clicall.go`, `hooks.go`, `node.go`, `agydesktopbridge.go`: Enforce Desktop allowlist on `mcp.tools`, `mcp.call`, `cli.call`; handle `mcp_scope: "desktop"` (`tools: []` for non-Desktop callers, no folding on Desktop); trigger Turn-1 verify/publish; trigger MCP config reconciliation when Desktop is present.
 - **`server/internal/mcpserver` & `server/internal/nodeclient` & `server/internal/assistantwire`**:
   - Forward `PERSONA_MCP_SCOPE` as `mcp_scope` on `mcp.tools` / `mcp.call`; define `ToolSetDesktop = "desktop"` on `MCPToolsQuery`.
 - **`server/internal/assistant`**:

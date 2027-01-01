@@ -182,8 +182,9 @@ describe("outboundBodyReview", () => {
     }
   });
 
-  it("allows non-message connector writes whose full summary is visible, even when review is required", () => {
+  it("fails closed for connector and proxy writes without a canonical preview, even with a visible summary", () => {
     for (const tool_name of [
+      "personaphone_run_task", "personaphone_steer_task", "chatgpt_write", "cursorcloud_launch",
       "monday_create_item", "monday_update_status", "jira_create_issue", "jira_create", "linear_create_issue",
       "linear_create", "asana_create_task", "notion_append", "clickup_update_status", "study_change_review_status",
       "chatgpt_plugin_install", "chatgpt_plugin_uninstall", "notion_write_page", "homeassistant_turn_on",
@@ -191,19 +192,26 @@ describe("outboundBodyReview", () => {
       "mail_move",
     ]) {
       for (const requires_review of [false, true]) {
-        const ix: Interaction = {
-          ...base, tool_name, outward_write: true, decision_class: "outward", requires_review,
-          summary: "Create the item in the workspace\nTitle: Ship the release",
-        };
-        expect(outboundBodyReview(ix)).toBeNull();
-        expect(outboundApprovalAllowed(ix)).toBe(true);
-        expect(isOutwardCard(ix)).toBe(true);
+        for (const editable_text of [undefined, "   \n\t"]) {
+          const ix: Interaction = {
+            ...base, tool_name, outward_write: true, decision_class: "outward", requires_review,
+            summary: "Create the item in the workspace\nTitle: Ship the release", editable_text,
+          };
+          const r = outboundBodyReview(ix);
+          expect(r?.blocked).toBe(true);
+          expect(r?.reasonKey).toBe("approval-action.message_preview_missing");
+          expect(outboundApprovalAllowed(ix)).toBe(false);
+          expect(isOutwardCard(ix)).toBe(true);
+        }
       }
     }
   });
 
-  it("blocks an outward card whose non-message tool has no visible summary", () => {
-    for (const tool_name of ["monday_create_item", "monday_update_status", "jira_create_issue", "remote_vcs", "custom_deploy"]) {
+  it("blocks an outward card whose connector or proxy tool has no visible summary", () => {
+    for (const tool_name of [
+      "personaphone_run_task", "personaphone_steer_task", "chatgpt_write", "cursorcloud_launch",
+      "monday_create_item", "monday_update_status", "jira_create_issue", "remote_vcs", "custom_deploy",
+    ]) {
       for (const summary of [undefined, "", "   \n\t"]) {
         const ix: Interaction = { ...base, tool_name, outward_write: true, decision_class: "outward", summary };
         const r = outboundBodyReview(ix);
@@ -306,16 +314,15 @@ describe("outboundBodyReview", () => {
     }
   });
 
-  it("fails closed for a non-null gated command boundary on connector and built-in outward writes, and allows null or undefined", () => {
+  it("fails closed for connector writes at every gated command value and keeps the built-in gated command boundary", () => {
     const connector = {
       ...base, tool_name: "monday_create_item", outward_write: true, summary: "Create monday item in board 7",
     };
-    expect(outboundBodyReview({ ...connector, gated_command: undefined })).toBeNull();
-    expect(outboundBodyReview({ ...connector, gated_command: null } as unknown as Interaction)).toBeNull();
-    for (const gated_command of ["", { risk: "write", line_count: 1 }, {}]) {
+    for (const gated_command of [undefined, null, "", { risk: "write", line_count: 1 }, {}]) {
       const r = outboundBodyReview({ ...connector, gated_command } as unknown as Interaction);
       expect(r?.blocked).toBe(true);
       expect(r?.reasonKey).toBe("approval-action.message_preview_missing");
+      expect(outboundApprovalAllowed({ ...connector, gated_command } as unknown as Interaction)).toBe(false);
     }
     for (const tool_name of ["Bash", "computer_run"]) {
       const builtin = { ...base, tool_name, outward_write: true, summary: "Run the command" };

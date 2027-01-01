@@ -207,6 +207,8 @@ jobs:
       - uses: actions/checkout@v4
         if: steps.owner.outputs.release_pr == 'false'
         with:
+          fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - name: Select reusable Release build
         if: steps.owner.outputs.release_pr == 'false'
@@ -216,7 +218,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
           COMMIT: ${{ github.sha }}
-        run: python3 scripts/release/resume_github_release.py prepare --repository "$GH_REPO" --tag "$RELEASE_TAG" --commit "$COMMIT" --resume "$RUNNER_TEMP/release-resume.json" --plan "$RUNNER_TEMP/plan.json" --output "$GITHUB_OUTPUT"
+          RELEASE_CHANNEL: ${{ contains(github.ref_name, '-') && 'beta' || 'release' }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release/resume_github_release.py prepare --repository "$GH_REPO" --tag "$RELEASE_TAG" --commit "$COMMIT" --resume "$RUNNER_TEMP/release-resume.json" --plan "$RUNNER_TEMP/plan.json" --output "$GITHUB_OUTPUT"
+          if [[ "$RELEASE_CHANNEL" = release ]] && [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["coordinated"])' "$RUNNER_TEMP/release-resume.json")" != True ]]; then
+            python3 scripts/operations/release_pr.py --repository "$GH_REPO" --channel release check-supersedes --plan "$RUNNER_TEMP/plan.json"
+          fi
       - name: Build release command-line programs
         if: steps.owner.outputs.release_pr == 'false' && steps.resume.outputs.coordinated == 'false'
         env:

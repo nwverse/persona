@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/clitext"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/managerconf"
 )
@@ -72,7 +73,7 @@ func managerMode(dir string, args []string, out io.Writer) error {
 		return err
 	}
 	if len(args) == 0 {
-		cfg, err := readHubJSON(dir)
+		cfg, err := httpauth.ReadHubJSON(dir)
 		if err != nil {
 			return err
 		}
@@ -93,13 +94,13 @@ func managerMode(dir string, args []string, out io.Writer) error {
 		return err
 	}
 	mode := args[0]
-	err := editHubJSON(dir, func(o *jsonObject) error {
+	err := httpauth.EditHubJSON(dir, func(o *httpauth.JSONObject) error {
 		a, err := o.Object("assistant")
 		if err != nil {
 			return err
 		}
 		if a == nil {
-			a = &jsonObject{}
+			a = &httpauth.JSONObject{}
 		}
 		if mode == AssistantModeChild {
 			a.Del("mode") // the default

@@ -142,6 +142,7 @@ struct AssistantSidebarPresenters: ViewModifier {
     @Environment(AppModel.self) private var model
     #if os(iOS)
     @Environment(\.padRouter) private var router
+    @Environment(\.shell) private var shell
     #endif
     let ui: AssistantSidebarUI
     let open: (SessionKey) -> Void
@@ -196,6 +197,7 @@ struct AssistantSidebarPresenters: ViewModifier {
         #if os(iOS)
         if ui.pickedSettings {
             ui.pickedSettings = false
+            shell?.drawer.close()
             model.selectedTab = .settings
             return
         }
@@ -203,6 +205,10 @@ struct AssistantSidebarPresenters: ViewModifier {
             ui.pickedPlace = nil
             if let router {
                 router.show(place)
+            } else if let shell {
+                shell.select(0, animated: false)
+                shell.show(place)
+                shell.drawer.close()
             } else if place == .inbox {
                 model.selectedTab = .mail
             }
@@ -210,6 +216,7 @@ struct AssistantSidebarPresenters: ViewModifier {
         }
         if let agent = ui.pickedAgent {
             ui.pickedAgent = nil
+            shell?.drawer.close()
             model.open(agent) // the Agents' chat, beside the sidebar as a notification's would (#4206)
             return
         }

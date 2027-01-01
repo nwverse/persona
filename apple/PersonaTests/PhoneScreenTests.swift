@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Phone Screen on the phone (#9314): finding its display on a picture where displays have different scales, and the
 /// session's start / windows / place / stop against a stand-in hub.

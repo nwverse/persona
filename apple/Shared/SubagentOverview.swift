@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// Pure projection of all subagents shown in Session Overview (#27, #14322):
 /// aggregates embedded `session.subagents` (`parent@agent`), same-machine folded children, and cross-machine A2A /

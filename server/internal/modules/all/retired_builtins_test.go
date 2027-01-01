@@ -58,7 +58,8 @@ func TestRetiredBuiltinListIsWellFormed(t *testing.T) {
 				extension.RetiredEvidencePriorManager,
 				extension.RetiredEvidenceSettingKey,
 				extension.RetiredEvidenceConnectorSecret,
-				extension.RetiredEvidenceAccountTable:
+				extension.RetiredEvidenceAccountTable,
+				extension.RetiredEvidenceModuleEnabled:
 			default:
 				t.Fatalf("%s: unknown evidence kind %q", id, proof.Kind())
 			}
@@ -70,7 +71,7 @@ func TestRetiredBuiltinListIsWellFormed(t *testing.T) {
 			t.Fatalf("%s missing the default-on receipt", id)
 		}
 	}
-	for _, id := range []string{"mail", "github"} {
+	for _, id := range []string{"mail", "github", "recording"} {
 		if !known[id] {
 			t.Fatalf("retired list missing %s", id)
 		}
@@ -83,6 +84,14 @@ func TestRetiredBuiltinListIsWellFormed(t *testing.T) {
 	githubEvidence, _ := extension.RetiredBuiltinEvidence("github")
 	if len(githubEvidence) != 2 {
 		t.Fatalf("github evidence = %+v, want setting key or connector proof", githubEvidence)
+	}
+	recordingEvidence, _ := extension.RetiredBuiltinEvidence("recording")
+	if len(recordingEvidence) != 2 ||
+		recordingEvidence[0].Kind() != extension.RetiredEvidenceAccountTable ||
+		recordingEvidence[0].Ref() != "assistant_space_recordings" ||
+		recordingEvidence[1].Kind() != extension.RetiredEvidenceModuleEnabled ||
+		recordingEvidence[1].Ref() != "recording" {
+		t.Fatalf("recording evidence = %+v, want the space-recordings table and module-enabled proofs", recordingEvidence)
 	}
 }
 

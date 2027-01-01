@@ -288,6 +288,11 @@ const (
 	// Persona-managed remote browser profile on the computer (docs/web/preview.md "Remote URL browser"). An older node
 	// rejects the url mode and the hub answers node_outdated before calling it.
 	PreviewURL = "preview_url_v1"
+	// RemoteBrowserCookiesV1: browser.cookies.list / import / clear / export accept the optional profile field, and
+	// remote_strict / remote_private_allowed serve the sidebar remote browser profiles over its existing pipe-backed
+	// Chromium (docs/web/preview.md). Older nodes reject or ignore the field, so the hub checks this capability before
+	// ever sending a non-empty profile.
+	RemoteBrowserCookiesV1 = "remote_browser_cookies_v1"
 	// OpenURL: node.browsers.list discovers installed browsers/profiles and node.open_url opens a URL in one of them
 	// natively on this computer (cross-machine link routing PR1). An older node omits it and the hub answers node_outdated.
 	OpenURL = "open_url_v1"
@@ -343,6 +348,11 @@ const (
 	// steps/timeouts, bound revisions and per-step receipts. Optional; old nodes omit it and the hub keeps the
 	// legacy tree/actions paths.
 	PersonaBatchV1 = "persona_batch_v1"
+	// PersonaNativeWriteV2: the node serves the safe native write contract: window-aware pid/window identity
+	// resolution, window geometry for window-local coordinate translation, typed fill modes (type_text, set_value,
+	// secret ticket), native screen snapshots for protected-screen checks, and observe follow-up reads. Optional;
+	// old persona_batch_v1-only nodes omit it and the hub fails closed instead of translating native writes.
+	PersonaNativeWriteV2 = "persona_native_write_v2"
 	// PersonaSkydiveV1: the node supports the Skydive real-time co-pilot channel: opt-in live screen frames,
 	// co-pilot/autopilot/emergency-stop mode state and immediate native HID human_preempted propagation. Optional and
 	// default off: old nodes omit it, a node announces it only when explicitly enabled, and the hub keeps Skydive
@@ -665,7 +675,7 @@ const MarkdownCloseout = "closeout.markdown.v1"
 const BoundaryConstraints = "boundary_constraints_v1"
 
 // Announced is what a node built from this code announces.
-var Announced = []string{MarkdownCloseout, BoundaryConstraints, TaskWorkspace, ScratchWorkspace, SpaceWorkspace, TaskInstructions, SourcePermissions, OwnerControls, SessionSkills, ShareProjection, ShareProjectionAgy, ShareInputTag, CreationReceipt, TodoCreationID, PersonaContracts, QueuedInternal, ManagerUpdateInventory, MCPWait, InTurnHook, Sessions, SessionExists, SessionsSearch, SessionEchoStatus, SessionImagePreview, OpenURL, ModelConfiguration, AssistantConfigDir, AssistantSupervisionInstructions, AssistantStyleInstructions, AssistantSegmentClear, AssistantServiceTier, SessionStartSpeed, SessionStartServiceTier, SessionStartModelAliases, TaskExecution, TaskInput, NodeUpdate, Engines, MachineUID, HerdrServer, PluginNodeCall, Ultracode, ModelQueue, HealthSpaces, Preview, PreviewURL, SecretRun, SecretRunEnv, Clipboard, SecretEnv, LauncherSwitch, ModelHTTP, EngineSwitch, ModelRun, LauncherSwitchNow, LauncherSwitchIdle, SessionClear, PaneCwd, NodeUpdateIdle, NodeUpdateDrain, NodeUpdateGzip, NodeUpdatePull, NativeIdle, PaneNewSpace, MachineDiagnose, MachineStorageUsage, WorkDirSetting, StartGoal, StartContinue, LauncherCheckAssistantTurn, StartAnswer, AssistantToolSearchFallback, AgentDirsBlocked, HerdrSessionsBlocked, PersonaStartedSessionsOnly, NodeLanes, GoalSync, ResumeOutsideHealth, DenyDirs, StartOpID, StartIdempotency, StartSessionID, VisitorIsolation, VisitorCodex, VisitorPiStart, VisitorBinding, VisitorGivenID, VisitorOpencode, OrcaBots, NodeInstance, BrowserSiteAllowlist, NetTunnel, BrowserSecretFill, SecretEnvLaunchers, LocalLaunchers, ComputerSecretFill, ComputerInspect, OwnerLines, DeliveryEvidence, MachinesExec, TelemetryRelay, TelemetryRelayOnDemand, StopLossSync, StopLossFallbackSeq, PersonaControlV1, PersonaControlTreeV1, PersonaHIDArbiterV1, PersonaBatchV1}
+var Announced = []string{MarkdownCloseout, BoundaryConstraints, TaskWorkspace, ScratchWorkspace, SpaceWorkspace, TaskInstructions, SourcePermissions, OwnerControls, SessionSkills, ShareProjection, ShareProjectionAgy, ShareInputTag, CreationReceipt, TodoCreationID, PersonaContracts, QueuedInternal, ManagerUpdateInventory, MCPWait, InTurnHook, Sessions, SessionExists, SessionsSearch, SessionEchoStatus, SessionImagePreview, OpenURL, ModelConfiguration, AssistantConfigDir, AssistantSupervisionInstructions, AssistantStyleInstructions, AssistantSegmentClear, AssistantServiceTier, SessionStartSpeed, SessionStartServiceTier, SessionStartModelAliases, TaskExecution, TaskInput, NodeUpdate, Engines, MachineUID, HerdrServer, PluginNodeCall, Ultracode, ModelQueue, HealthSpaces, Preview, PreviewURL, RemoteBrowserCookiesV1, SecretRun, SecretRunEnv, Clipboard, SecretEnv, LauncherSwitch, ModelHTTP, EngineSwitch, ModelRun, LauncherSwitchNow, LauncherSwitchIdle, SessionClear, PaneCwd, NodeUpdateIdle, NodeUpdateDrain, NodeUpdateGzip, NodeUpdatePull, NativeIdle, PaneNewSpace, MachineDiagnose, MachineStorageUsage, WorkDirSetting, StartGoal, StartContinue, LauncherCheckAssistantTurn, StartAnswer, AssistantToolSearchFallback, AgentDirsBlocked, HerdrSessionsBlocked, PersonaStartedSessionsOnly, NodeLanes, GoalSync, ResumeOutsideHealth, DenyDirs, StartOpID, StartIdempotency, StartSessionID, VisitorIsolation, VisitorCodex, VisitorPiStart, VisitorBinding, VisitorGivenID, VisitorOpencode, OrcaBots, NodeInstance, BrowserSiteAllowlist, NetTunnel, BrowserSecretFill, SecretEnvLaunchers, LocalLaunchers, ComputerSecretFill, ComputerInspect, OwnerLines, DeliveryEvidence, MachinesExec, TelemetryRelay, TelemetryRelayOnDemand, StopLossSync, StopLossFallbackSeq, PersonaControlV1, PersonaControlTreeV1, PersonaHIDArbiterV1, PersonaBatchV1, PersonaNativeWriteV2}
 
 // TelemetryRelay: the node answers telemetry.spans (proto.MethodTelemetrySpans) with the spans it kept for its manager,
 // and a call keeps it keeping them for a minute (docs/protocol/protocol.md "Spans a node relays"). A manager that

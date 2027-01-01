@@ -38,13 +38,11 @@ func (n *Node) setAgyBackgroundWait(s *proto.Session, conversation string, tasks
 		return
 	}
 	id := agyAgent + "-" + conversation
-	h := n.runtimes.ownerOf(id)
+	h := n.runtimes.OwnerOf(id)
 	if h == nil {
 		return
 	}
-	h.mu.Lock()
-	companion, worker := h.pid, h.agyACPPIDs[id]
-	h.mu.Unlock()
+	companion, worker := h.ACPWorker(id)
 	if companion <= 0 || worker <= 0 || companion == worker {
 		return
 	}

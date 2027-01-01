@@ -964,7 +964,7 @@ func (s *Service) assignPendingPlacementChecked(ctx context.Context, planID, con
 	if !candidate.preservePermission {
 		if candidate.CallerPermission != nil {
 			candidate.Permission = *candidate.CallerPermission
-			candidate.normalizeReadonlyPermission(s.settings(stage1Ctx).Permissions.Readonly())
+			candidate.normalizeReadonlyPermission()
 		}
 		candidate.Permission = dispatchcap.TaskDefault(fit, candidate.Readonly, candidate.Permission, configuredMode, nil)
 	}
@@ -982,6 +982,9 @@ func (s *Service) assignPendingPlacementChecked(ctx context.Context, planID, con
 	}
 	if candidate.Permission == "" && takesModes {
 		candidate.Permission = s.taskPermission(stage1Ctx, m.ID, nil)
+	}
+	if err := s.capPlacedContinuation(stage1Ctx, &candidate, m.ID); err != nil {
+		return stage1RefusalFail(placementrank.NewHTTPError(http.StatusUnprocessableEntity, continuationBlockerCode(err, "handoff_unavailable"), err, nil))
 	}
 	// Name the resolved launcher and model, not the task's possibly empty fields: a default-launcher task must never
 	// format a blank launcher in fixed_launcher_unhealthy, nor a tier task's model_route gate judge no model.

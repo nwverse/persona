@@ -2,8 +2,8 @@ import BeautifulUI
 import PersonaAssistant
 #if os(iOS)
 import PersonaModuleAPI
-import PersonaWire
 #endif
+import PersonaWire
 import SwiftUI
 
 /// The Persona tab: one personal assistant (a Claude session in ~/.persona/assistant on the hub's machine) that can reach the
@@ -1278,7 +1278,7 @@ struct AssistantView: View {
         // From an open conversation, New chat is the welcome page. The empty page after Clear context stays only
         // when New chat is tapped from that page (nothing is open) (#5100).
         model.forgetMainClearForNewChat(from: current)
-        if shell?.phoneChats == true { model.noteNewAssistantChat() }
+        if model.usesPhoneChats || shell?.phoneChats == true { model.noteNewAssistantChat() }
         withAnimation(Theme.Motion.reduced ? nil : Theme.Motion.standard) {
             starterEffort = nil
             model.assistantCurrent = nil

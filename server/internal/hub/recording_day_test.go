@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 )
 
 // recording_day is listed while the default manager (the one the recordings' routes go to) is connected and named the
@@ -48,11 +49,11 @@ func TestRecordingDayFollowsTheDefaultManager(t *testing.T) {
 	}
 
 	// Another manager made the default decides; gone, it is not listed.
-	if err := h.managerStore().PutSetting(context.Background(), managerDefaultKey, b.id); err != nil {
+	if err := h.managerStore().PutSetting(context.Background(), federation.ManagerDefaultKey, b.id); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = h.managerStore().PutSetting(context.Background(), managerDefaultKey, assistantwire.AssistantID)
+		_ = h.managerStore().PutSetting(context.Background(), federation.ManagerDefaultKey, assistantwire.AssistantID)
 	})
 	h.ownersChanged()
 	if !listed() {

@@ -60,7 +60,7 @@ export function shownUndelivered(row: Pick<Session, "undelivered"> | undefined, 
 }
 
 /** The owner's bubble a kept message draws as: the same while its chunk loads as once it is in (ChatView). */
-export const keptBubble = (m: UndeliveredMessage): UserMessage => ({ id: `undelivered:${m.id}`, client_msg_id: m.id, ...parseUserText(m.text), images: [] });
+export const keptBubble = (m: UndeliveredMessage): UserMessage => ({ id: `undelivered:${m.id}`, client_msg_id: m.id, deleteOnly: m.delete_only, ...parseUserText(m.text), images: [] });
 
 /** What a logical conversation's undelivered input amounts to (#17431): the one awaiting its receipt, how many wait,
  *  and the expired ones the owner has to act on. Only inputs with a `reason`; kept and held messages say it alone. */

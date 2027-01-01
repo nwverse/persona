@@ -2,6 +2,7 @@ package node
 
 import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 
 	"context"
 	"encoding/json"
@@ -51,8 +52,8 @@ func newNetTunnelRig(t *testing.T, managerAnnouncesNetTunnel bool) *netTunnelRig
 
 	n.dir = dir
 	n.logger = log.New(io.Discard, "", 0)
-	n.runtimes = newRuntimeRegistry()
-	n.codices = newCodexRegistry()
+	n.runtimes = newRuntimeDir()
+	resetCodexPool(n)
 	n.hosts = herdrHosts(&herdr.Client{Bin: filepath.Join(dir, "no-herdr")})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -172,8 +173,8 @@ func TestServeOwnsConnectionTunnels(t *testing.T) {
 	t.Cleanup(n.starts.close)
 	n.logger.SetOutput(io.Discard)
 	testSetScan(n, func() map[int]claude.ProcEnv { return nil })
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
 	target, err := net.Listen("tcp", "127.0.0.1:0")
 	mustErr(t, err)
 	defer target.Close()

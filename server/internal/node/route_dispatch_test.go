@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,20 +32,20 @@ func TestRouteDispatchTwoAppServersSameHome(t *testing.T) {
 	home := t.TempDir()
 	f1, _ := connectRemoteFixture(t, n, home, "as-1", remoteRaw)
 	f2, _ := connectRemoteFixture(t, n, home, "as-2", remoteRaw)
-	id := n.registerCodex(home, remoteRaw, "")
+	id := n.codexPool.Register(home, remoteRaw, "")
 
 	// Without a manager-chosen route (older manager), ambiguity stays refused and writes nothing.
 	if _, err := n.handle(context.Background(), "session.send", json.RawMessage(`{"session_id":"`+id+`","text":"older manager"}`)); err == nil {
 		t.Fatal("ambiguous multi-instance send without route unexpectedly succeeded")
 	}
-	if f1.count("turn/start")+f2.count("turn/start") != 0 {
-		t.Fatalf("unexpected writes without route: f1=%d f2=%d", f1.count("turn/start"), f2.count("turn/start"))
+	if f1.Count("turn/start")+f2.Count("turn/start") != 0 {
+		t.Fatalf("unexpected writes without route: f1=%d f2=%d", f1.Count("turn/start"), f2.Count("turn/start"))
 	}
 
-	// Listed row on the node keeps errCodexMultipleOwners read_only_reason (for older managers) while carrying
+	// Listed row on the node keeps codexdaemon.ErrMultipleOwners read_only_reason (for older managers) while carrying
 	// routes and loaded metadata so a session_route_leases_v1 manager can grant a lease and make it writable.
 	row := listed(t, n)[id]
-	if row.ReadOnlyReason != errCodexMultipleOwners.Error() || row.Capabilities.Send {
+	if row.ReadOnlyReason != codexdaemon.ErrMultipleOwners.Error() || row.Capabilities.Send {
 		t.Fatalf("node row should stay view-only for older managers: send=%v reason=%q", row.Capabilities.Send, row.ReadOnlyReason)
 	}
 	if len(row.Routes()) != 2 {
@@ -57,8 +60,8 @@ func TestRouteDispatchTwoAppServersSameHome(t *testing.T) {
 	if _, err := n.handle(context.Background(), "session.attach", attachParams); err != nil {
 		t.Fatalf("routed session.attach to as-1 failed: %v", err)
 	}
-	if f1.count("thread/resume") != 1 || f2.count("thread/resume") != 0 {
-		t.Fatalf("thread/resume counts after routed attach = (%d, %d), want (1, 0)", f1.count("thread/resume"), f2.count("thread/resume"))
+	if f1.Count("thread/resume") != 1 || f2.Count("thread/resume") != 0 {
+		t.Fatalf("thread/resume counts after routed attach = (%d, %d), want (1, 0)", f1.Count("thread/resume"), f2.Count("thread/resume"))
 	}
 
 	// With route naming as-1, session.send delivers exclusively to as-1.
@@ -70,8 +73,8 @@ func TestRouteDispatchTwoAppServersSameHome(t *testing.T) {
 	if _, err := n.handle(context.Background(), "session.send", params1); err != nil {
 		t.Fatalf("routed send to as-1 failed: %v", err)
 	}
-	if f1.count("turn/start") != 1 || f2.count("turn/start") != 0 {
-		t.Fatalf("turn/start counts after as-1 send = (%d, %d), want (1, 0)", f1.count("turn/start"), f2.count("turn/start"))
+	if f1.Count("turn/start") != 1 || f2.Count("turn/start") != 0 {
+		t.Fatalf("turn/start counts after as-1 send = (%d, %d), want (1, 0)", f1.Count("turn/start"), f2.Count("turn/start"))
 	}
 
 	// With route naming as-2, session.send delivers exclusively to as-2.
@@ -83,8 +86,8 @@ func TestRouteDispatchTwoAppServersSameHome(t *testing.T) {
 	if _, err := n.handle(context.Background(), "session.send", params2); err != nil {
 		t.Fatalf("routed send to as-2 failed: %v", err)
 	}
-	if f1.count("turn/start") != 1 || f2.count("turn/start") != 1 {
-		t.Fatalf("turn/start counts after as-2 send = (%d, %d), want (1, 1)", f1.count("turn/start"), f2.count("turn/start"))
+	if f1.Count("turn/start") != 1 || f2.Count("turn/start") != 1 {
+		t.Fatalf("turn/start counts after as-2 send = (%d, %d), want (1, 1)", f1.Count("turn/start"), f2.Count("turn/start"))
 	}
 
 	// With route naming an unavailable instance, refuse without falling back to either live instance.
@@ -98,8 +101,8 @@ func TestRouteDispatchTwoAppServersSameHome(t *testing.T) {
 	if !errors.As(err, &re) || re.Code != "route_unavailable" {
 		t.Fatalf("unavailable route err = %v, want rpc.Error code route_unavailable", err)
 	}
-	if f1.count("turn/start") != 1 || f2.count("turn/start") != 1 {
-		t.Fatalf("unavailable route wrote unexpectedly: (%d, %d)", f1.count("turn/start"), f2.count("turn/start"))
+	if f1.Count("turn/start") != 1 || f2.Count("turn/start") != 1 {
+		t.Fatalf("unavailable route wrote unexpectedly: (%d, %d)", f1.Count("turn/start"), f2.Count("turn/start"))
 	}
 }
 
@@ -150,8 +153,8 @@ func TestRouteDispatchRuntimeAndAppServerSwitch(t *testing.T) {
 		_ = json.Unmarshal(rtSends[0], &forwarded)
 	}
 	mu.Unlock()
-	if gotRTSends != 1 || f1.count("turn/start") != 0 {
-		t.Fatalf("after runtime-routed send: rt=%d as=%d, want (1, 0)", gotRTSends, f1.count("turn/start"))
+	if gotRTSends != 1 || f1.Count("turn/start") != 0 {
+		t.Fatalf("after runtime-routed send: rt=%d as=%d, want (1, 0)", gotRTSends, f1.Count("turn/start"))
 	}
 	if _, leaked := forwarded["route"]; leaked {
 		t.Fatalf("route param leaked to external runtime: %s", forwarded["route"])
@@ -169,18 +172,18 @@ func TestRouteDispatchRuntimeAndAppServerSwitch(t *testing.T) {
 	mu.Lock()
 	gotRTSends = len(rtSends)
 	mu.Unlock()
-	if gotRTSends != 1 || f1.count("turn/start") != 1 {
-		t.Fatalf("after app-server-routed send: rt=%d as=%d, want (1, 1)", gotRTSends, f1.count("turn/start"))
+	if gotRTSends != 1 || f1.Count("turn/start") != 1 {
+		t.Fatalf("after app-server-routed send: rt=%d as=%d, want (1, 1)", gotRTSends, f1.Count("turn/start"))
 	}
 }
 
 func TestCodexTerminalControlsWithAppServerLease(t *testing.T) {
 	const pane, tab, workspace, cwd = "w1:p1", "w1:t1", "w1", "/work/repo"
 	n, h, home := herdrNode(t)
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	fixtureCodexIndex(n.codices)
-	n.configureCodex(proto.CodexConfig{})
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	fixtureCodexIndex(n)
+	n.codexPool.Configure(proto.CodexConfig{})
 	now := time.Now()
 	writeRollout(t, home, remoteRaw, cwd, now, now, event("task_complete"))
 	remote, _ := connectRemoteFixture(t, n, n.codexHome(), "shared-app", remoteRaw)
@@ -226,8 +229,8 @@ func TestCodexTerminalControlsWithAppServerLease(t *testing.T) {
 		_, err := request(t, n, "session.send", map[string]any{
 			"session_id": remoteRaw, "text": "Check the build", "route": app, "route_epoch": "manager:1",
 		})
-		if err != nil || remote.count("turn/start") != 1 || len(h.trace("pane.send_keys", "pane.send_text")) != 0 {
-			t.Fatalf("chat did not stay on app-server: %v, starts=%d, pane calls=%v", err, remote.count("turn/start"), h.trace())
+		if err != nil || remote.Count("turn/start") != 1 || len(h.trace("pane.send_keys", "pane.send_text")) != 0 {
+			t.Fatalf("chat did not stay on app-server: %v, starts=%d, pane calls=%v", err, remote.Count("turn/start"), h.trace())
 		}
 	})
 	t.Run("app-server lease answers before and after a scan gap", func(t *testing.T) {
@@ -252,9 +255,9 @@ func TestCodexTerminalControlsWithAppServerLease(t *testing.T) {
 		}
 	})
 	t.Run("a runtime claim does not override the new terminal lease", func(t *testing.T) {
-		defer func(previous *runtimeRegistry) { n.runtimes = previous }(n.runtimes)
-		n.runtimes = newRuntimeRegistry()
-		n.runtimes.claim(n.runtimes.add(nil), remoteRaw)
+		defer func(previous *runtimeowner.Directory) { n.runtimes = previous }(n.runtimes)
+		n.runtimes = newRuntimeDir()
+		n.runtimes.Claim(n.runtimes.Add(nil), remoteRaw)
 		n.execution().Routes().Advance(remoteRaw, term, "manager:2")
 		h.reset()
 		assertStaleRouteNone(t, answer(t, app, "manager:1"))
@@ -269,7 +272,7 @@ func TestCodexTerminalControlsWithAppServerLease(t *testing.T) {
 			"session_id": remoteRaw, "force": true,
 			"route": proto.SessionRouteRef{Kind: proto.SessionRouteTerminal, ID: "herdr:missing"},
 		})
-		if refusalCode(err) != codeRouteUnavailable || len(h.trace("pane.send_keys", "tab.close")) != 0 {
+		if refusalCode(err) != sessionexec.CodeRouteUnavailable || len(h.trace("pane.send_keys", "tab.close")) != 0 {
 			t.Fatalf("close accepted a missing pane: %v, calls=%v", err, h.trace())
 		}
 	})
@@ -342,7 +345,7 @@ func TestNodeRouteEpochFencing(t *testing.T) {
 	home := t.TempDir()
 	f1, _ := connectRemoteFixture(t, n, home, "as-1", remoteRaw)
 	f2, _ := connectRemoteFixture(t, n, home, "as-2", remoteRaw)
-	id := n.registerCodex(home, remoteRaw, "")
+	id := n.codexPool.Register(home, remoteRaw, "")
 
 	// Manager handshake announces its process-scoped epoch prefix.
 	infoParams, _ := json.Marshal(nodeproto.NodeInfoQuery{
@@ -367,7 +370,7 @@ func TestNodeRouteEpochFencing(t *testing.T) {
 	r2 := proto.SessionRouteRef{Kind: proto.SessionRouteAppServer, ID: "as-2"}
 
 	// Epoch mgrA:1 on as-1 succeeds.
-	writes := func(f interface{ count(string) int }) int { return f.count("turn/start") + f.count("turn/steer") }
+	writes := func(f interface{ Count(string) int }) int { return f.Count("turn/start") + f.Count("turn/steer") }
 	if err := sendFenced(r1, "mgrA:1", "m1"); err != nil {
 		t.Fatalf("mgrA:1 failed: %v", err)
 	}
@@ -443,7 +446,7 @@ func TestNodeReportsExternalTurnOnCodexAppServer(t *testing.T) {
 	n := remoteTestNode(t)
 	home := t.TempDir()
 	f, _ := connectRemoteFixture(t, n, home, "as-1", remoteRaw)
-	id := n.registerCodex(home, remoteRaw, "")
+	id := n.codexPool.Register(home, remoteRaw, "")
 
 	// A turn started by Persona via session.send is NOT external.
 	sendParams, _ := json.Marshal(map[string]any{"session_id": id, "text": "from persona"})
@@ -455,7 +458,7 @@ func TestNodeReportsExternalTurnOnCodexAppServer(t *testing.T) {
 	}
 
 	// Complete the persona-started turn.
-	f.push(map[string]any{
+	f.Push(map[string]any{
 		"method": "turn/completed",
 		"params": map[string]any{
 			"threadId": remoteRaw,
@@ -468,7 +471,7 @@ func TestNodeReportsExternalTurnOnCodexAppServer(t *testing.T) {
 	})
 
 	// Now an external client starts a turn directly on the app-server (no Persona turn/start).
-	f.push(map[string]any{
+	f.Push(map[string]any{
 		"method": "turn/started",
 		"params": map[string]any{
 			"threadId": remoteRaw,
@@ -481,7 +484,7 @@ func TestNodeReportsExternalTurnOnCodexAppServer(t *testing.T) {
 	})
 
 	// External turn enters StatusBlocked (e.g. waitingOnApproval): ExternalTurn remains true.
-	f.push(map[string]any{
+	f.Push(map[string]any{
 		"method": "thread/status/changed",
 		"params": map[string]any{
 			"threadId": remoteRaw,
@@ -494,7 +497,7 @@ func TestNodeReportsExternalTurnOnCodexAppServer(t *testing.T) {
 	})
 
 	// When the external turn finishes, ExternalTurn clears.
-	f.push(map[string]any{
+	f.Push(map[string]any{
 		"method": "turn/completed",
 		"params": map[string]any{
 			"threadId": remoteRaw,

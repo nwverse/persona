@@ -1,0 +1,17 @@
+[
+  "side_folds_under_its_parent",
+  "a_side_that_needs_you_makes_its_parent_need_you",
+  "an_unseen_side_shows_on_its_parent",
+  "a_working_parent_stays_working_beside_an_unseen_side",
+  "a_side_of_a_side_folds_under_the_topmost_row",
+  "a_side_child_belongs_to_the_side",
+  "a_side_wins_over_a_tab_worker",
+  "an_offline_parent_still_holds_its_sides",
+  "an_archived_parent_leaves_its_sides_as_rows",
+  "a_parent_gone_from_the_list_leaves_its_side_a_row",
+  "assistant_rows_are_on_neither_end",
+  "sides_that_loop_fold_nothing",
+  "a_child_with_parent_agent_id_folds_as_a_child",
+  "a_codex_child_result_does_not_make_its_parent_unread",
+  "a_paged_row_with_only_the_rollup"
+]

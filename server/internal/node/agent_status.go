@@ -24,14 +24,14 @@ func (n *Node) agent(id string) (host.Agent, bool) {
 
 // escStops is Claude Code's answer (claude.EscStops), from its live row, the screen and the transcript. A row that names
 // no agent, or a pane that is not the tmux one of a Claude outside Persona's panes, keeps the Esc: nothing proves rest.
-func (c claudeSend) escStops(ctx context.Context, pane string, a host.Agent, live bool) bool {
+func (c claudeSend) EscStops(ctx context.Context, pane string, a host.Agent, live bool) bool {
 	n, id := c.n, c.id
 	if !live {
 		p, ok := n.outsideClaude(id)
 		return !ok || outsidePane(p) != pane || claude.EscStopsOutside(p.Status, func() bool { return n.dialogShown(ctx, pane) })
 	}
 	return a.Agent == "" || claude.EscStops(a.AgentStatus, func() bool { return n.waitsOnUser(ctx, id) }, func() (bool, error) {
-		p := n.transcriptPath(id)
+		p := n.TranscriptPath(id)
 		st, err := os.Stat(p) // no path is no transcript
 		if err != nil {
 			return false, err
@@ -62,7 +62,7 @@ func (c codexCLI) status(id string, a host.Agent, _ time.Time, _ *listRound) str
 		a.AgentStatus != proto.StatusDone && a.AgentStatus != proto.StatusIdle && a.AgentStatus != proto.StatusUnknown {
 		return a.AgentStatus
 	}
-	if _, t, err := c.n.codexOwner(id); err == nil && t.status == proto.StatusWorking {
+	if _, t, err := c.n.codexPool.Owner(id); err == nil && t.Status() == proto.StatusWorking {
 		return proto.StatusWorking
 	}
 	if codex.SpinnerTitle(a.RawTitle) {
@@ -109,7 +109,7 @@ func (n *Node) codexRolloutWorkingOverBlocked(ctx context.Context, id, pane, pat
 	if latest.IsZero() || !latest.After(blockedSince.Add(codexBlockedStaleGrace)) || now.Sub(latest) >= codexFreshWorking {
 		return false
 	}
-	if _, t, err := n.codexOwner(id); err == nil && t.status == proto.StatusBlocked {
+	if _, t, err := n.codexPool.Owner(id); err == nil && t.Status() == proto.StatusBlocked {
 		return false
 	}
 	if n.cx.hasApproval(id) || n.cx.hasBlockingAsk(id, path) {
@@ -138,7 +138,7 @@ func (n *Node) claudeTranscriptWorkingOverBlocked(ctx context.Context, id string
 	if !claude.AdvancedPastBlock(m.turnOpen, m.turnClosed, m.turnActivityAt, m.lastTextAt, blockedSince, now) {
 		return false
 	}
-	if n.activeAskTable().Active(id) || n.ccPlugins.hasActivePermission(id) || n.allowDialog(id) != "" {
+	if n.activeAskTable().Active(id) || n.approvalLedger().HasActive(id) || n.AllowDialog(id) != "" {
 		return false
 	}
 	if a.PaneID != "" && n.hosts != nil {
@@ -261,7 +261,7 @@ func (n *Node) ternClaudeStatusIn(id, pane string, hasFile bool, pass *claudeRou
 // dialogs and the dialogs it recognises as blocked, any other as the turn being over (#17042); its plain screen text
 // is enough to read a dialog. botmux sessions have no screen of theirs to read.
 func restingClaude(a host.Agent, status string) bool {
-	if a.Agent != "claude" || a.PaneID == "" || !screenPolledPane(a.PaneID) {
+	if a.Agent != "claude" || a.PaneID == "" || !claude.ScreenPolledPane(a.PaneID) {
 		return false
 	}
 	return status == proto.StatusDone || status == proto.StatusIdle || status == proto.StatusUnknown

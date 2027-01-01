@@ -28,7 +28,7 @@ func (n *machineFileInlineNode) mount(t *testing.T) *http.ServeMux {
 	t.Helper()
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "m1", Name: "workstation"})
-	h.byID["m1"] = m
+	h.reg().PutMachine("m1", m)
 
 	toNode, nodeIn := io.Pipe()
 	toHub, hubIn := io.Pipe()

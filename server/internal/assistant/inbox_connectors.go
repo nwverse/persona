@@ -4,7 +4,6 @@ import (
 	"context"
 	"maps"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 
@@ -12,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	inboxsource "github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -110,11 +110,6 @@ func (s *Service) setDocStatus(ctx context.Context, id string, ch DocChange) (re
 	return s.migratedDocStatus(ctx, &it, ch)
 }
 
-func inboxSourceFilter(q url.Values) (db.InboxSourceFilter, error) {
-	filter := db.InboxSourceFilter{Source: strings.TrimSpace(q.Get("source")), SourceLabel: strings.TrimSpace(q.Get("source_label"))}
-	return filter, assistantwire.CheckInboxSourceLabel(filter.SourceLabel)
-}
-
 func (s *Service) inboxSourceRoutes() {
 	s.handle("GET /api/v1/inbox/sources", func(w http.ResponseWriter, r *http.Request) {
 		if !s.inboxUp(w, r) {
@@ -144,7 +139,7 @@ func (s *Service) inboxSourceOptions(ctx context.Context, lang i18n.Lang) ([]ass
 		switch {
 		case label != "":
 			option.Name = i18n.InboxSourceLabelName(lang, label)
-		case source == inboxPostSource:
+		case source == inboxsource.PostSource:
 			option.Name = i18n.T(lang, "assistant-inbox_post.label")
 		}
 		seen[key] = option
@@ -153,13 +148,13 @@ func (s *Service) inboxSourceOptions(ctx context.Context, lang i18n.Lang) ([]ass
 	for _, option := range cfg.SourceOptions {
 		seen[db.InboxSourceLabel{Source: option.Source}] = option
 	}
-	for _, source := range []string{inboxPostSource, "lark", "mail"} {
+	for _, source := range []string{inboxsource.PostSource, "lark", "mail"} {
 		add(source, "")
 	}
 	for _, source := range cfg.Extensions {
 		add(source, "")
 	}
-	add(inboxPostSource, i18n.InboxScheduledSourceLabel)
+	add(inboxsource.PostSource, i18n.InboxScheduledSourceLabel)
 	for _, pair := range s.inbox.SourceLabels() {
 		add(pair[0], "")
 		add(pair[0], pair[1])
@@ -185,33 +180,8 @@ func (s *Service) inboxSourceOptions(ctx context.Context, lang i18n.Lang) ([]ass
 		return nil, err
 	}
 	for _, task := range sc.Tasks {
-		add(inboxPostSource, task.InboxSource)
+		add(inboxsource.PostSource, task.InboxSource)
 	}
 	sc.Mu.Unlock()
 	return slices.SortedFunc(maps.Values(seen), assistantwire.CompareInboxSourceOptions), nil
-}
-
-func (s *Service) inboxPresence(r *http.Request) *assistantwire.InboxStoredSources {
-	stored, known := s.inboxStoredSources(r.Context())
-	if !known {
-		return nil
-	}
-	return &stored
-}
-
-// inboxStoredSources reports every built-in source the manager retains, not only the sources in the bounded list.
-// Memory covers changes not saved yet; the store also covers completed history memory no longer holds. A failed store
-// read makes the answer unknown, never an empty archive, so clients keep their previous source entries visible.
-func (s *Service) inboxStoredSources(ctx context.Context) (assistantwire.InboxStoredSources, bool) {
-	out := s.inbox.SourcePresence()
-	if st := s.inboxDB(); st != nil {
-		stored, err := ledger.StoredSourcesFromStore(ctx, st)
-		if err != nil {
-			s.logf("inbox: stored sources: %v", err)
-			return assistantwire.InboxStoredSources{}, false
-		}
-		out.Lark = out.Lark || stored.Lark
-		out.Mail = out.Mail || stored.Mail
-	}
-	return out, true
 }

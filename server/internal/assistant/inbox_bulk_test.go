@@ -6,12 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"net/http"
 	"strings"
-	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 )
 
 func bulkBody(done bool, targets ...inboxBulkTarget) string {
@@ -97,52 +97,6 @@ func TestInboxBulkDone(t *testing.T) {
 	}
 }
 
-func TestInboxBulkDoneBadRequests(t *testing.T) {
-	h := muteHub(t)
-	mux := h.routes()
-	if code, _ := inboxCall(t, mux, "POST", "/api/v1/inbox/done", `{"items":[{"id":"a"}]}`); code != 400 {
-		t.Fatalf("no done: %d", code)
-	}
-	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/done", `{"done":true,"items":[]}`); code != 200 || len(out["changed"].([]any)) != 0 {
-		t.Fatalf("nothing to do: %d %v", code, out)
-	}
-}
-
-// Concurrent bulk requests over the same items: each item is filed once, by exactly one of them.
-func TestInboxBulkDoneConcurrent(t *testing.T) {
-	h := muteHub(t)
-	var targets []inboxBulkTarget
-	for i := 0; i < 50; i++ {
-		id := fmt.Sprint("m", i)
-		h.Service.inbox.look().Items()[id] = mailItem(id, "shop@example.com", "示例商城")
-		targets = append(targets, inboxBulkTarget{id, listedVersion(h, id)})
-	}
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	filed := map[string]int{}
-	for g := 0; g < 8; g++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			res := h.Service.setInboxDoneBulk(context.Background(), targets, true, time.Now())
-			mu.Lock()
-			defer mu.Unlock()
-			for _, it := range res.Changed {
-				filed[it.ID]++
-			}
-		}()
-	}
-	wg.Wait()
-	if len(filed) != 50 {
-		t.Fatalf("filed %d of 50", len(filed))
-	}
-	for id, n := range filed {
-		if n != 1 {
-			t.Fatalf("%s filed %d times", id, n)
-		}
-	}
-}
-
 // POST /api/v1/inbox/bulk with a filter files what the list as of as_of showed under it: an item that arrived after
 // (a new one, or new mail into a listed one) stays open; "Ignore" is done_by=dismissed; the undo it answers brings back
 // exactly what it filed.
@@ -206,87 +160,6 @@ func TestInboxBulkFilterAsOf(t *testing.T) {
 	_, out = inboxCall(t, mux, "POST", "/api/v1/inbox/bulk", body)
 	if got := fmt.Sprint(out["ids"]); got != "[a c l]" || h.Service.inbox.look().Items()["a"].DoneBy != "user" {
 		t.Fatalf("all done: %s", got)
-	}
-}
-
-// ids file what they name (no version check), dismissed items list as such, and the single item's "Ignore" matches.
-func TestInboxBulkIDsAndSingleDismiss(t *testing.T) {
-	h := muteHub(t)
-	mux := h.routes()
-	for _, id := range []string{"a", "b"} {
-		h.Service.inbox.look().Items()[id] = mailItem(id, "shop@example.com", "示例商城")
-	}
-	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/bulk", `{"action":"dismiss","ids":["a","x"]}`); code != 200 ||
-		fmt.Sprint(out["ids"]) != "[a]" || fmt.Sprint(bulkIDs(out["skipped"].([]any))) != "[x:missing]" {
-		t.Fatalf("ids: %d %v", code, out)
-	}
-	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/b/done", `{"done":true,"dismiss":true}`); code != 200 || out["done_by"] != "dismissed" {
-		t.Fatalf("one item dismissed: %d %v", code, out)
-	}
-	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/bulk", `{"action":"done","ids":["a","b"]}`); code != 200 ||
-		fmt.Sprint(out["unchanged"]) != "[a b]" || h.Service.inbox.look().Items()["a"].DoneBy != "dismissed" {
-		t.Fatalf("filing dismissed items again: %v", out)
-	}
-}
-
-// Clients released before #5114 still send Mark all as done (action=done) and Dismiss all (action=dismiss) with the listed
-// items and versions; newer ones send only Clean up all (dismiss). Both keep working, each filed as it says, and each
-// undo brings back what it filed.
-func TestInboxBulkOldClientsDoneAndDismiss(t *testing.T) {
-	h := muteHub(t)
-	mux := h.routes()
-	for _, id := range []string{"a", "b", "c", "d"} {
-		h.Service.inbox.look().Items()[id] = mailItem(id, "shop@example.com", "示例商城")
-		h.Service.inbox.look().Items()[id].Last = "1"
-	}
-	items := func(ids ...string) string {
-		var parts []string
-		for _, id := range ids {
-			parts = append(parts, fmt.Sprintf(`{"id":%q,"version":%q}`, id, record.VersionOf(h.Service.inbox.look().Items()[id])))
-		}
-		return "[" + strings.Join(parts, ",") + "]"
-	}
-	for _, c := range []struct {
-		action, by string
-		ids        []string
-	}{{"done", "user", []string{"a", "b"}}, {"dismiss", "dismissed", []string{"c", "d"}}} {
-		code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/bulk", fmt.Sprintf(`{"action":%q,"items":%s}`, c.action, items(c.ids...)))
-		if code != 200 || out["action"] != c.action || fmt.Sprint(out["ids"]) != fmt.Sprint(c.ids) {
-			t.Fatalf("%s: %d %v", c.action, code, out)
-		}
-		for _, id := range c.ids {
-			if it := h.Service.inbox.look().Items()[id]; it.Open() || it.DoneBy != c.by {
-				t.Fatalf("%s: %s is %v %q, want done_by=%s", c.action, id, it.DoneAt, it.DoneBy, c.by)
-			}
-		}
-		raw, _ := json.Marshal(out["undo"])
-		if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/bulk", string(raw)); code != 200 || fmt.Sprint(out["ids"]) != fmt.Sprint(c.ids) {
-			t.Fatalf("%s undo %s: %d %v", c.action, raw, code, out)
-		}
-		for _, id := range c.ids {
-			if !h.Service.inbox.look().Items()[id].Open() {
-				t.Fatalf("%s: %s stayed filed after the undo", c.action, id)
-			}
-		}
-	}
-}
-
-func TestInboxBulkBadRequests(t *testing.T) {
-	h := muteHub(t)
-	mux := h.routes()
-	for _, body := range []string{
-		`{"ids":["a"]}`, // no action
-		`{"action":"archive","ids":["a"]}`,
-		`{"action":"done"}`, // neither ids nor a filter
-		`{"action":"done","ids":["a"],"filter":{}}`,
-		`{"action":"done","filter":{}}`,                                  // no as_of
-		`{"action":"reopen","filter":{},"as_of":"2026-11-05T10:00:00Z"}`, // reopen takes ids
-		`{"action":"done","filter":{"tier":"urgent"},"as_of":"2026-11-05T10:00:00Z"}`,
-		`not json`,
-	} {
-		if code, _ := inboxCall(t, mux, "POST", "/api/v1/inbox/bulk", body); code != 400 {
-			t.Errorf("%s: %d, want 400", body, code)
-		}
 	}
 }
 

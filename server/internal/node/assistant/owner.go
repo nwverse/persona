@@ -25,6 +25,8 @@ const SpareMaxAge = 10 * time.Minute
 // authorizes it. The session life queue serializes replacement and retirement.
 // The idle-commit callback only edits the in-memory record.
 type Owner struct {
+	profileSeedMu sync.Mutex // serializes first starts without holding the process index lock
+
 	mu        sync.Mutex
 	bySession map[string]*Process
 	byKey     map[string]*Process

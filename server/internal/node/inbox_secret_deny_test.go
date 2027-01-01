@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
+	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 )
 
@@ -153,7 +154,7 @@ func TestInboxSecretDenyRulesResolveMissingTargets(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.home, n.dir = linked, filepath.Join(linked, ".persona")
-	rules := n.inboxSecretDenyRules()
+	rules := inboxpolicy.ReadRulesFromEntries(n.inboxSecretDenyEntries(false))
 	for _, tc := range []struct {
 		rel       string
 		directory bool
@@ -194,16 +195,16 @@ func TestInboxDenyManagedAgyProfileSecrets(t *testing.T) {
 	leftToken := profileToken("left")
 
 	wantPattern := filepath.ToSlash(profilesRoot) + "/**"
-	if patterns := n.inboxAgySecretDenyPaths(); !slices.Contains(patterns, wantPattern) {
+	if patterns := inboxpolicy.PatternsFromEntries(n.inboxSecretDenyEntries(true)); !slices.Contains(patterns, wantPattern) {
 		t.Fatalf("inboxAgySecretDenyPaths missing %q: %q", wantPattern, patterns)
 	}
 	wantRule := "Read(/" + wantPattern + ")"
-	if rules := n.inboxSecretDenyRules(); !slices.Contains(rules, wantRule) {
+	if rules := inboxpolicy.ReadRulesFromEntries(n.inboxSecretDenyEntries(false)); !slices.Contains(rules, wantRule) {
 		t.Fatalf("inboxSecretDenyRules missing %q: %q", wantRule, rules)
 	}
 
 	for _, p := range []string{workToken, leftToken, registry} {
-		if !n.inboxSecretPathDenied(p) {
+		if !n.inboxPolicyEngine().SecretPathDeniedFor(inboxpolicy.OwnSteps{}, p, "", false) {
 			t.Errorf("inboxSecretPathDenied(%s) = false, want true", p)
 		}
 	}
@@ -217,7 +218,7 @@ func TestInboxDenyManagedAgyProfileSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !n.inboxRuntimePermissionSecretDenied("read_file", raw, cwd) {
+	if !n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, "read_file", raw, cwd) {
 		t.Fatal("inboxRuntimePermissionSecretDenied allowed a managed OAuth token read")
 	}
 
@@ -225,14 +226,14 @@ func TestInboxDenyManagedAgyProfileSecrets(t *testing.T) {
 	link := filepath.Join(cwd, "token-link")
 	if err := os.Symlink(workToken, link); err != nil {
 		t.Skip("symlinks:", err)
-	} else if !n.inboxSecretPathDenied(link) {
+	} else if !n.inboxPolicyEngine().SecretPathDeniedFor(inboxpolicy.OwnSteps{}, link, "", false) {
 		t.Fatal("inboxSecretPathDenied allowed a symlink into the managed profiles folder")
 	}
 
 	// A lookalike sibling folder is not matched by the managed-profile rule.
 	sibling := filepath.Join(home, ".persona", "agy-profiles-backup", "notes.txt")
 	writeAgyProfileFixture(t, sibling, "ordinary")
-	if n.inboxSecretPathDenied(sibling) {
+	if n.inboxPolicyEngine().SecretPathDeniedFor(inboxpolicy.OwnSteps{}, sibling, "", false) {
 		t.Errorf("inboxSecretPathDenied(%s) = true, want false", sibling)
 	}
 }

@@ -1,4 +1,5 @@
 #if os(iOS)
+import PersonaWire
 import SwiftUI
 
 /// One current assistant's compact index. Snapshot text is loaded only while the secondary page is open.

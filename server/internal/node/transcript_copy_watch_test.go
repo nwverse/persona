@@ -55,7 +55,7 @@ func TestAWatchedSessionFollowsItsNewestCopy(t *testing.T) {
 	waitFor(t, "the new copy's reply", func() bool {
 		return slices.ContainsFunc(hub.got(), func(it proto.Item) bool { return it.Text == "Book the museum done" })
 	})
-	listed := n.transcriptPath(id) // what the session list's rev and updated_at read
+	listed := n.TranscriptPath(id) // what the session list's rev and updated_at read
 	n.mu.Lock()
 	streamed := n.localTranscripts.Files().Get(id).Where()
 	n.mu.Unlock()

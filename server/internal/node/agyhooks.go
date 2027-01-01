@@ -3,8 +3,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
-	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"net"
 	"os"
 	"path/filepath"
@@ -15,6 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -146,7 +146,7 @@ func (n *Node) hooksOrchDeps() agy.HooksOrchDeps {
 	d.SweepEnabled = n.sessionScope == nil && n.home != ""
 	d.DataRoot = n.agyDataRoot
 	d.Starting = func(pane string) bool { return n.agyStarting.Has(pane) }
-	d.PaneCaller = n.paneCaller
+	d.PaneCaller = n.PaneCaller
 	d.StateOwnsLaunch = func(id string) bool { return n.state != nil && n.state.OwnsLaunch(id) }
 	d.Agent = n.agent
 	d.Lock = n.mu.Lock
@@ -204,8 +204,8 @@ func (n *Node) authorizeAgyAgentMCP(ctx context.Context, c net.Conn, peerLine []
 	if n == nil {
 		return false
 	}
-	inRuntime := n.runtimes != nil && func() bool { h, i := n.runtimes.localIn(peerLine); return h != nil && i > 0 }()
-	isAsst := c != nil && func() bool { _, ok := n.assistantCaller(c); return ok }()
+	inRuntime := n.runtimes != nil && func() bool { h, i := n.runtimes.LocalIn(peerLine); return h != nil && i > 0 }()
+	isAsst := c != nil && func() bool { _, ok := n.assistantCallers().AssistantCaller(c); return ok }()
 	return runtimeextras.AuthorizeAgyAgentMCP(
 		runtimeextras.NewAgyAgentAuth(req.Pane, isDesktop, req.Assistant, req.Guest, inRuntime, isAsst).
 			WithLineage(peerLine, paneEnvOfPID, n.enginePaneRefs).

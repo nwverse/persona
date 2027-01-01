@@ -45,7 +45,7 @@ func TestHubAssistantSubagentExclusionAndAgentsListIsolation(t *testing.T) {
 	//    while a normal non-assistant coding Agent with agent_introduced=true keeps #19545 behavior.
 	h := newTestHub(t)
 	mac := newMachine(h, MachineConfig{ID: "mac"})
-	h.machines, h.byID["mac"] = []*Machine{mac}, mac
+	h.reg().SetRosterMachine("mac", mac)
 	at := func(n int) time.Time { return time.Unix(int64(5000+n), 0) }
 
 	asstParent := proto.Session{
@@ -124,7 +124,7 @@ func TestHubAssistantSubagentExclusionAndAgentsListIsolation(t *testing.T) {
 func TestBackgroundUnreadProjectionAndOriginAreIndependent(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "mac"})
-	h.machines, h.byID["mac"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("mac", m)
 	row := func(id string, intro, background bool) proto.Session {
 		r := proto.Session{MachineID: "mac", SessionID: id, State: proto.StateUnread, Status: proto.StatusDone}
 		r.SetAgentIntroduced(intro)
@@ -160,9 +160,9 @@ func TestBackgroundUnreadProjectionAndOriginAreIndependent(t *testing.T) {
 func TestBackgroundUnreadLegacyDisplayOnly(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "mac"})
-	h.machines, h.byID["mac"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("mac", m)
 	h.cfg.Machines = []MachineConfig{{ID: "mac"}}
-	_ = h.devices.owners.Transfer(context.Background(), nil, "mac", "owner", "")
+	h.restoreOwner("mac", "owner")
 	makeList := func(enabled bool) []proto.Session {
 		var list []proto.Session
 		for _, id := range []string{"routine", "job", "handoff", "owner"} {

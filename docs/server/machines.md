@@ -866,11 +866,23 @@ manager's own list if it keeps one, or in `hub.json`, and starts connecting imme
 diagnostics or credentials are recorded. The request shapes and roles are in
 [protocol.md](../protocol/protocol.md) "SSH computer setup".
 
+## Confirming a computer
+
+A signed-in device can add up to three computers awaiting confirmation. Each can connect to Persona Link while
+it waits, but cannot run work, start sessions or rename itself. Confirmation requires a full user identity with
+no pairing code. An extension with pairing permission can request a code only for its own manager.
+
+`hub/machinecards/trust` writes the pending row before publishing a new entry. It serializes confirmation,
+rejection and expiry after 24 hours. The state mutex protects only the pending, departing and unreadable states.
+The change mutex assigns the next turn before any wait, database call, manager request or notification.
+`hub/machinecards/registry` owns the entry transactions for adding or reusing, renaming, committing a switch
+and rolling one back. Revocations by machine ID and node UID share the same `machineremove.RevokeBook`.
+
 ## Renaming a computer
 
 A computer's name is its hub.json `name`; its id never changes. It can be renamed from the admin page, the web app's machine details, and the iOS, Android and HarmonyOS machine details (the row appears when the hub advertises the `machine_rename` capability), as well as the computer's
 Persona Link (`persona-link name`, the Windows tray) — see [protocol.md](../protocol/protocol.md) "Renaming a computer" and [link.md](../operations/link.md) "The computer's name". The hub writes hub.json and takes it at once:
-`hub/machine_rename.go` updates the entries it hands the manager and the name it shows (`Machine.name()`, never `cfg.Name`: the entry is read without a lock and stays as it was made); the manager keeps the machine
+`hub/machinecards/trust/rename.go` updates the entries it hands the manager and the name it shows (`Machine.name()`, never `cfg.Name`: the entry is read without a lock and stays as it was made); the manager keeps the machine
 when only the name changed (`sameConfig` ignores it) and tells the link (`endpoints`'s `machine_name`, part of `linkSays`); a member's rename reaches the center through its record: the manager renames the derived entry (`setName`, `devices/paths_group.go`) and the hub takes the devices state report's `Machine.Name` as-is for derived entries.
 
 ## Switching an ssh computer to Persona Link

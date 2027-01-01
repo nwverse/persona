@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use meter::{SAMPLES, bench};
 use persona_core::Item;
+use persona_core::cache_format::{self, Kind};
 use persona_core::continuity::{Batch, Gap, Reducer};
 use serde_json::json;
 
@@ -43,6 +44,126 @@ fn check(bytes: &[u8], expected: &str) {
     let patch: ChatPatch = wire::decode(bytes).unwrap();
     assert_eq!(patch.covered, ROWS);
     assert!(matches!(patch.ops.as_slice(), [ListOp::Update { index: 511, json, .. }] if json == expected));
+}
+
+// Two long exchanges. Match the disk codec's separate header and payload, without timing IO or a concatenation.
+fn cache() {
+    let reply = meter::mixed_reply();
+    let items: Vec<_> = (1..=128)
+        .map(|seq| {
+            if matches!(seq, 1 | 65) {
+                json!({"id":format!("row-{seq}"), "seq":seq, "role":"user", "kind":"text", "text":"Review this."})
+            } else {
+                line(seq, &reply)
+            }
+        })
+        .collect();
+    let snapshot = ChatSnapshot {
+        items_json: serde_json::to_string(&items).unwrap(),
+        history: Some("history".into()),
+        covered: 128,
+        has_more: Some(true),
+        loaded_once: true,
+    };
+    let payload = wire::encode(&snapshot);
+    let header = cache_format::encode_header(Kind::Chat, &payload);
+    let file = [header.as_slice(), &payload].concat();
+    assert_eq!(&header[..9], b"PCACHE01\x02");
+    assert_eq!(cache_format::decode(Kind::Chat, &file).unwrap(), payload);
+    bench(&format!("cache.crc32.{}B", payload.len()), SAMPLES, |_, meter| {
+        assert_eq!(
+            meter.run(|| cache_format::encode_header(Kind::Chat, black_box(&payload))),
+            header
+        );
+    });
+    bench("cache.encode128", SAMPLES, |_, meter| {
+        let encoded = meter.run(|| {
+            let bytes = wire::encode(black_box(&snapshot));
+            (cache_format::encode_header(Kind::Chat, &bytes), bytes)
+        });
+        assert_eq!(encoded.0, header);
+        assert_eq!(encoded.1, payload);
+    });
+    bench("cache.decode128", SAMPLES, |_, meter| {
+        let decoded: ChatSnapshot = meter.run(|| {
+            let bytes = cache_format::decode(Kind::Chat, black_box(&file)).unwrap();
+            wire::decode(bytes).unwrap()
+        });
+        assert_eq!(decoded, snapshot);
+    });
+}
+
+/// Queue a burst while the worker is busy, then run it on the metered thread. The producer threads
+/// race to enqueue, but not against the disk. Count actual worker allocations, not just dispatch copies.
+#[test]
+#[ignore = "host-only release benchmark with disk IO; see native/app-core/README.md"]
+fn storage_hotpaths() {
+    use std::fs;
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc::channel;
+    use wire::LaunchSnapshot;
+
+    assert!(!black_box(cfg!(debug_assertions)), "use --release");
+    struct Sandbox(std::path::PathBuf);
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let path = std::env::temp_dir().join(format!(
+        "persona-hotpaths-{:010}-{:016x}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&path).unwrap();
+    let sandbox = Sandbox(path);
+    let dir = &sandbox.0;
+    let force = wire::encode(&Action::FlushStorage);
+    let mut generation = 0;
+    println!("\ncase,n,mean_us,p50_us,p99_us,alloc_calls,requested_bytes");
+    bench("storage.backlog32", 24, |_, meter| {
+        generation += 1;
+        let (sender, receiver) = channel();
+        let rt = Runtime {
+            sender,
+            shared: Arc::default(),
+            worker: Mutex::new(None),
+            join_on_drop: false,
+        };
+        let mut worker = Worker::new(Arc::new(Quiet), rt.shared.clone());
+        worker.add_scope(String::new(), dir.to_str().unwrap().into());
+        std::thread::scope(|scope| {
+            for i in 0..4 {
+                let (rt, force) = (&rt, &force);
+                scope.spawn(move || {
+                    for turn in 0..8 {
+                        let snapshot = LaunchSnapshot {
+                            sessions_json: format!(r#"[{{"id":"{i}-{turn}"}}]"#),
+                            saved_at_unix: generation,
+                            ..Default::default()
+                        };
+                        assert!(rt.dispatch_owned(wire::encode(&Action::SaveLaunch {
+                            scope: String::new(),
+                            snapshot
+                        })));
+                        assert!(rt.dispatch(force));
+                    }
+                });
+            }
+        });
+        rt.stop();
+        assert_eq!(rt.shared.pending.load(Ordering::Acquire), 64);
+        meter.run(|| worker.run(receiver));
+        assert!(rt.flush(Duration::ZERO));
+        let bytes = fs::read(dir.join("snapshot.bin")).unwrap();
+        let snapshot: LaunchSnapshot = wire::decode(cache_format::decode(Kind::Launch, &bytes).unwrap()).unwrap();
+        assert_eq!(snapshot.saved_at_unix, generation);
+        assert!(snapshot.sessions_json.contains("-7"));
+    });
 }
 
 #[test]
@@ -81,6 +202,7 @@ fn hotpaths() {
     let push = |i: usize| &pushes[i % pushes.len()];
 
     println!("\ncase,n,mean_us,p50_us,p99_us,alloc_calls,requested_bytes");
+    cache();
     let mut reducer = Reducer::new();
     reducer.restore(
         Item::list_from_json(&snapshot.items_json).unwrap(),
@@ -101,7 +223,7 @@ fn hotpaths() {
     // publications exactly as on the threaded path. The reducer work and drain aren't charged to patch construction.
     let rt = Runtime::new(Arc::new(Quiet));
     let mut worker = Worker::new(Arc::new(Quiet), rt.shared.clone());
-    worker.action(&open);
+    worker.action(&open, |_| unreachable!());
     let first = rt.drain(CHAT);
     let patch: ChatPatch = wire::decode(&first).unwrap();
     assert_eq!(patch.ops.len(), ROWS as usize);

@@ -3,8 +3,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/quota"
@@ -25,6 +25,7 @@ import (
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -47,7 +48,7 @@ func (n *Node) quotaSources() orchestrator.Sources {
 	sources := orchestrator.NewSources(
 		n.usageCodexHomesReadable, // codexHomes
 		n.beginUsageCodexScan,     // beginCodexScan
-		nil,                       // codexHomeReadable (homes are filtered by codexHomes)
+		nil,                       // CodexHomeReadable (homes are filtered by codexHomes)
 		n.usageClaudeDirs,         // claudeDirs
 		func() []string { return n.claudeDirsOwner().DisposableDirs() },   // claudeDisposableDirs
 		func() []string { return n.claudeDirsOwner().PIDDirs() },          // claudeProcessDirs
@@ -64,8 +65,8 @@ func (n *Node) quotaSources() orchestrator.Sources {
 		n.builtinAgyExecutable, // builtinAgyPath
 		n.trackAgyProfileCall,  // trackProfileCall
 		func(token any) bool {
-			h, ok := token.(*runtimeConn)
-			return ok && runtimeConnClosed(h)
+			h, ok := token.(*runtimeowner.Conn)
+			return ok && runtimeowner.ConnClosed(h)
 		}, // hostClosed
 		probeLocalAgyUserStatus,                                 // localAgyStatus
 		func() []string { return desktopSeedEnv(os.Environ()) }, // seedEnv
@@ -122,7 +123,7 @@ func (n *Node) cursorActiveSince(since time.Time) bool {
 	if n.runtimes == nil {
 		return false
 	}
-	return slices.ContainsFunc(n.runtimes.appendSessions(nil), func(s proto.Session) bool {
+	return slices.ContainsFunc(n.runtimes.AppendSessions(nil), func(s proto.Session) bool {
 		return strings.EqualFold(s.Agent, "cursor") && (s.Status == proto.StatusWorking || s.UpdatedAt.After(since))
 	})
 }
@@ -131,18 +132,18 @@ func (n *Node) runtimeLaunchers() []proto.Launcher {
 	if n.runtimes == nil {
 		return nil
 	}
-	return n.runtimes.launchers()
+	return n.runtimes.Launchers()
 }
 
 // readableUsageCodexHomes filters unreachable homes with the index budget.
 func (n *Node) readableUsageCodexHomes(homes []string) []string {
-	if n.codices == nil || len(homes) == 0 {
+	if n.codexPool == nil || len(homes) == 0 {
 		return homes
 	}
-	deadline := time.Now().Add(n.codexHomeListBudget())
+	deadline := time.Now().Add(n.CodexHomeListBudget())
 	out := make([]string, 0, len(homes))
 	for _, home := range homes {
-		if n.codexHomeReadable(home, deadline) {
+		if n.CodexHomeReadable(home, deadline) {
 			out = append(out, home)
 		}
 	}
@@ -157,14 +158,13 @@ func (n *Node) usageCodexHomesReadable() []string {
 // usageCodexHomes are the default and registered Codex homes.
 func (n *Node) usageCodexHomes() []string {
 	homes := []string{n.codexHome()}
-	if r := n.codices; r != nil {
-		r.mu.Lock()
-		for _, h := range r.config.Homes {
+	if r := n.codexPool; r != nil {
+		cfg := r.Inventory()
+		for _, h := range cfg.Homes {
 			if h != "" && !usagequota.ContainsString(homes, h) {
 				homes = append(homes, h)
 			}
 		}
-		r.mu.Unlock()
 	}
 	return homes
 }
@@ -385,28 +385,12 @@ func codexUsageProxyEnv(ctx context.Context) []string {
 	return withShellProxyEnv(ctx, withSystemProxyEnv(ctx, nil))
 }
 
-type codexAppSessionAdapter struct {
-	app *codexStdio
-}
-
-func (a codexAppSessionAdapter) Call(ctx context.Context, method string, params any, out any) error {
-	if a.app == nil {
-		return errors.New("codex app session unavailable")
-	}
-	return a.app.call(ctx, method, params, out)
-}
-
-func (a codexAppSessionAdapter) Close() error {
-	a.app.close()
-	return nil
-}
-
 func (n *Node) startCodexAppSession(ctx context.Context, cli, home, tempDir string, env []string) (orchestrator.CodexAppSession, error) {
-	app, err := startCodexStdioWithEnv(ctx, cli, home, tempDir, env)
+	app, err := codexdesktop.OpenStdioWithEnv(ctx, cli, home, tempDir, env)
 	if err != nil {
 		return nil, err
 	}
-	return codexAppSessionAdapter{app: app}, nil
+	return app, nil
 }
 
 // WithUsageWindowClock replaces the clock used by one refresh's scans and stored sample time.
@@ -428,10 +412,9 @@ func (n *Node) usageWindowsRefresh(ctx context.Context, _ struct{}) (proto.Usage
 	return snapshot, err
 }
 
-func (n *Node) usageRuntimeReport(h *runtimeConn) orchestrator.RuntimeReport {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return orchestrator.NewRuntimeReport(h.hello.Runtime, h.daemon != "", h.builtinAgy, h.localAgy, h.pid, maps.Clone(h.agyACPPIDs))
+func (n *Node) usageRuntimeReport(h *runtimeowner.Conn) orchestrator.RuntimeReport {
+	at := h.Facts()
+	return orchestrator.NewRuntimeReport(at.Hello().Runtime, at.Daemon() != "", at.BuiltinAgy(), at.LocalAgy(), at.PID(), h.ACPWorkers())
 }
 
 // SystemCodexUsageCLI prefers the machine's Codex CLI and falls back to the Desktop bundle.

@@ -250,3 +250,21 @@ func TestButtonsInEveryLanguage(t *testing.T) {
 		}
 	}
 }
+
+func TestSuccessorShowsBodyAndBlocksClippedApproval(t *testing.T) {
+	ix := proto.Interaction{ID: "out", Kind: proto.IxPermission, ToolName: "message_send", Summary: "Send", CreatedAt: buttonsAt, MessagePreview: &proto.ApprovalMessagePreview{Body: "Actual message", TargetName: "Team"}}
+	ask := channel.NewAsk(channel.Feishu, ix, buttonsAt)
+	text, _, buttons := ButtonAsk(i18n.En, ix, ask, false, "")
+	if !strings.Contains(text, "Actual message") || !strings.Contains(text, "Team") || buttons == nil {
+		t.Fatalf("incomplete approval %q", text)
+	}
+	ix.MessagePreview.Truncated = true
+	ix.MessagePreview.OriginalRunes = 7200
+	text, _, clipped := ButtonAsk(i18n.En, ix, channel.NewAsk(channel.Feishu, ix, buttonsAt), false, "")
+	if clipped != nil || !strings.Contains(text, "7200") || !strings.Contains(text, "Actual message") {
+		t.Fatalf("unsafe clipped approval: %q", text)
+	}
+	if _, _, ok := ButtonPress(i18n.En, channel.Feishu, ix, 0, false, "", buttons.Token, "allow", true); ok {
+		t.Fatal("accepted old button after truncation")
+	}
+}

@@ -27,10 +27,10 @@ func (n *Node) sourceProxyLazy() *sourceproxy.Lazy {
 	if n == nil {
 		return nil
 	}
-	return n.gates().Sources()
+	return n.commandLink().Proxy().Sources()
 }
 func (n *Node) existingSourceProxy() *sourceproxy.Lazy {
-	return n.gateOwner().Existing().Sources()
+	return n.commands.Proxies().Existing().Sources()
 }
 func (n *Node) withSessionAgySource(ctx context.Context, id string) context.Context {
 	if sourceproxy.SourceFrom(ctx).Role == "" && id != "" && n.state != nil {
@@ -66,7 +66,7 @@ func (n *Node) sourceClaudeSettingsFor(ctx context.Context, launcher, cwd, setti
 		}
 		probe = mprobe.Probe{Env: modelswitch.ProviderEnv(managed, "", "", false), Args: managed.Args}
 	} else {
-		if nativeHerdrCoreHost(n.startKind(ctx)) {
+		if nativeHerdrCoreHost(n.StartKind(ctx)) {
 			return settings, nil // no verified profile endpoint; never probe a POSIX rc file for this launch
 		}
 		var err error

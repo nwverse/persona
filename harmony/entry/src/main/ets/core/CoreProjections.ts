@@ -12,6 +12,37 @@ export interface CoreProjectionHooks {
   coreProjectNeedsYou?: (input: string) => string;
   /** Optional snapshot replay only. The manager's conversation tray remains authoritative. */
   coreProjectEntries?: (input: string) => string;
+  /** Optional replay only. Never overrides the manager's To-do list or counts. */
+  coreProjectTriage?: (input: string) => string;
+  /** Background ordering of scoped Recent candidates. Never a synchronous replacement for sidebar state. */
+  coreProjectSidebarChats?: (input: string) => string;
+  /** Successful, unfolded file changes. The client checks equivalence before caching. */
+  coreProjectFoldChanges?: (input: string) => string;
+  /** Optional replay only. An empty string is failure, never a summary with no matches. */
+  coreProjectFoldSources?: (input: string) => string;
+  /** Replay only. An absent hook or an empty string leaves the pure-TS fold reader in control. */
+  coreProjectBackgroundFold?: (input: string) => string;
+  /** Optional local ranking. Empty string is failure, not a successful search with no hits. */
+  coreProjectSessionSearch?: (input: string) => string;
+  /** Optional per-item replay. An empty string signals failure, not an item with no fields. */
+  coreProjectChatSearch?: (input: string) => string;
+  /** The section bar can consume this projection after client-specific filtering. */
+  coreProjectInbox?: (input: string) => string;
+  /** Replay only. An empty string signals unavailability, never a rejected URL. */
+  coreProjectDeepLinks?: (input: string) => string;
+  /** Optional off-thread replay only. SideSessions continues to use the manager's placements. */
+  coreProjectSideFold?: (input: string) => string;
+  /** Optional replay only. An absent card is {}, not the empty-string failure sentinel. */
+  coreProjectCardActions?: (input: string) => string;
+  /** Optional replays only. Failure is '', distinct from JSON "invalid" and {key: ""}. */
+  coreProjectLinkRouting?: (input: string) => string;
+  coreProjectPermissionTitle?: (input: string) => string;
+  /** Display-only host replays. A successful empty label or false comparison is still JSON. */
+  coreProjectModelNames?: (input: string) => string;
+  coreProjectFileKinds?: (input: string) => string;
+  /** Optional replays only. Keep the existing view store and token reader in production. */
+  coreProjectCountsViews?: (input: string) => string;
+  coreProjectTokenCount?: (input: string) => string;
   coreProjectAnswer?: (input: string) => string;
   coreDisplayAnswer?: (label: string) => string;
   coreProjectStreamChunks?: (input: string) => string;
@@ -38,6 +69,23 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectAgentViews) next.coreProjectAgentViews = source.coreProjectAgentViews;
   if (source.coreProjectNeedsYou) next.coreProjectNeedsYou = source.coreProjectNeedsYou;
   if (source.coreProjectEntries) next.coreProjectEntries = source.coreProjectEntries;
+  if (source.coreProjectTriage) next.coreProjectTriage = source.coreProjectTriage;
+  if (source.coreProjectSidebarChats) next.coreProjectSidebarChats = source.coreProjectSidebarChats;
+  if (source.coreProjectFoldChanges) next.coreProjectFoldChanges = source.coreProjectFoldChanges;
+  if (source.coreProjectFoldSources) next.coreProjectFoldSources = source.coreProjectFoldSources;
+  if (source.coreProjectBackgroundFold) next.coreProjectBackgroundFold = source.coreProjectBackgroundFold;
+  if (source.coreProjectSessionSearch) next.coreProjectSessionSearch = source.coreProjectSessionSearch;
+  if (source.coreProjectChatSearch) next.coreProjectChatSearch = source.coreProjectChatSearch;
+  if (source.coreProjectInbox) next.coreProjectInbox = source.coreProjectInbox;
+  if (source.coreProjectDeepLinks) next.coreProjectDeepLinks = source.coreProjectDeepLinks;
+  if (source.coreProjectSideFold) next.coreProjectSideFold = source.coreProjectSideFold;
+  if (source.coreProjectCardActions) next.coreProjectCardActions = source.coreProjectCardActions;
+  if (source.coreProjectLinkRouting) next.coreProjectLinkRouting = source.coreProjectLinkRouting;
+  if (source.coreProjectPermissionTitle) next.coreProjectPermissionTitle = source.coreProjectPermissionTitle;
+  if (source.coreProjectModelNames) next.coreProjectModelNames = source.coreProjectModelNames;
+  if (source.coreProjectFileKinds) next.coreProjectFileKinds = source.coreProjectFileKinds;
+  if (source.coreProjectCountsViews) next.coreProjectCountsViews = source.coreProjectCountsViews;
+  if (source.coreProjectTokenCount) next.coreProjectTokenCount = source.coreProjectTokenCount;
   if (source.coreProjectAnswer) next.coreProjectAnswer = source.coreProjectAnswer;
   if (source.coreDisplayAnswer) next.coreDisplayAnswer = source.coreDisplayAnswer;
   if (source.coreProjectStreamChunks) next.coreProjectStreamChunks = source.coreProjectStreamChunks;
@@ -76,6 +124,23 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectAgentViews) merged.coreProjectAgentViews = hooks.coreProjectAgentViews;
   if (hooks.coreProjectNeedsYou) merged.coreProjectNeedsYou = hooks.coreProjectNeedsYou;
   if (hooks.coreProjectEntries) merged.coreProjectEntries = hooks.coreProjectEntries;
+  if (hooks.coreProjectTriage) merged.coreProjectTriage = hooks.coreProjectTriage;
+  if (hooks.coreProjectSidebarChats) merged.coreProjectSidebarChats = hooks.coreProjectSidebarChats;
+  if (hooks.coreProjectFoldChanges) merged.coreProjectFoldChanges = hooks.coreProjectFoldChanges;
+  if (hooks.coreProjectFoldSources) merged.coreProjectFoldSources = hooks.coreProjectFoldSources;
+  if (hooks.coreProjectBackgroundFold) merged.coreProjectBackgroundFold = hooks.coreProjectBackgroundFold;
+  if (hooks.coreProjectSessionSearch) merged.coreProjectSessionSearch = hooks.coreProjectSessionSearch;
+  if (hooks.coreProjectChatSearch) merged.coreProjectChatSearch = hooks.coreProjectChatSearch;
+  if (hooks.coreProjectInbox) merged.coreProjectInbox = hooks.coreProjectInbox;
+  if (hooks.coreProjectDeepLinks) merged.coreProjectDeepLinks = hooks.coreProjectDeepLinks;
+  if (hooks.coreProjectSideFold) merged.coreProjectSideFold = hooks.coreProjectSideFold;
+  if (hooks.coreProjectCardActions) merged.coreProjectCardActions = hooks.coreProjectCardActions;
+  if (hooks.coreProjectLinkRouting) merged.coreProjectLinkRouting = hooks.coreProjectLinkRouting;
+  if (hooks.coreProjectPermissionTitle) merged.coreProjectPermissionTitle = hooks.coreProjectPermissionTitle;
+  if (hooks.coreProjectModelNames) merged.coreProjectModelNames = hooks.coreProjectModelNames;
+  if (hooks.coreProjectFileKinds) merged.coreProjectFileKinds = hooks.coreProjectFileKinds;
+  if (hooks.coreProjectCountsViews) merged.coreProjectCountsViews = hooks.coreProjectCountsViews;
+  if (hooks.coreProjectTokenCount) merged.coreProjectTokenCount = hooks.coreProjectTokenCount;
   if (hooks.coreProjectAnswer) merged.coreProjectAnswer = hooks.coreProjectAnswer;
   if (hooks.coreDisplayAnswer) merged.coreDisplayAnswer = hooks.coreDisplayAnswer;
   if (hooks.coreProjectStreamChunks) merged.coreProjectStreamChunks = hooks.coreProjectStreamChunks;
@@ -100,6 +165,72 @@ export function resetCoreProjections(): void {
 
 export function getCoreProjections(): Readonly<CoreProjectionHooks> {
   return activeHooks;
+}
+
+// Replay only. A caller's decoder can reject an unsupported result by returning undefined.
+// Keep the pure-TS reader outside the try block so even a failing fallback runs only once.
+function replayOrFallback<T>(project: ((input: string) => string) | undefined, input: string,
+  decode: (json: string) => T | undefined, fallback: () => T): T {
+  if (project) {
+    try {
+      const result = project(input);
+      const decoded = result ? decode(result) : undefined;
+      if (decoded !== undefined) return decoded;
+    } catch (_) {
+      return fallback();
+    }
+  }
+  return fallback();
+}
+
+export function projectSideFoldOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectSideFold, input, decode, pureTS);
+}
+
+export function projectModelNamesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectModelNames, input, decode, pureTS);
+}
+
+export function projectFileKindsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectFileKinds, input, decode, pureTS);
+}
+
+export function projectCountsViewsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectCountsViews, input, decode, pureTS);
+}
+
+export function projectTokenCountOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectTokenCount, input, decode, pureTS);
+}
+
+export type LinkUrlClass = 'public' | 'private' | 'metadata' | 'invalid';
+
+// No TS classifier is available here. A missing or unknown class must never authorize a link.
+export function projectLinkRoutingOrFallback(input: string): LinkUrlClass {
+  return replayOrFallback<LinkUrlClass>(activeHooks.coreProjectLinkRouting, input, (json: string): LinkUrlClass | undefined => {
+    const value = JSON.parse(json) as string;
+    if (value === 'public' || value === 'private' || value === 'metadata' || value === 'invalid') return value;
+    return undefined;
+  }, (): LinkUrlClass => 'invalid');
+}
+
+/** Replay only. Readers with additional local routes must return undefined from decode for
+ * permission_run_fallback so pureTS can still name those actions. Do not replace the Hub summary. */
+export function projectPermissionTitleOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectPermissionTitle, input, decode, pureTS);
+}
+
+/** Optional off-thread replay. Leave the existing pure-TS reader in charge if native is unavailable. */
+export function projectBackgroundFoldOr(input: string, pureTS: () => string): string {
+  const hook = activeHooks.coreProjectBackgroundFold;
+  if (!hook) return pureTS();
+  let result: string;
+  try {
+    result = hook(input);
+  } catch (_) {
+    return pureTS();
+  }
+  return result || pureTS();
 }
 
 export function hasCoreProjection(name: CoreProjectionHookName): boolean {

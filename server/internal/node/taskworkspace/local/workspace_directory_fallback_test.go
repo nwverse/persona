@@ -7,13 +7,7 @@ import (
 	"testing"
 )
 
-type directoryResolveHost struct {
-	testHost
-}
-
-func (directoryResolveHost) ResolvePath(path string) string { return path }
-func (directoryResolveHost) SessionScopeAllows(string) bool { return true }
-func (directoryResolveHost) FolderKey(path string) string   { return path }
+type directoryResolveHost struct{ testHost }
 
 func TestWorkspaceResolveDirectoryFallback(t *testing.T) {
 	dir := t.TempDir()
@@ -48,7 +42,7 @@ func TestWorkspaceResolveDirectoryFallback(t *testing.T) {
 				}
 				return tc.fallback
 			}
-			w, err := s.ResolveWorkspace(directoryResolveHost{}, tc.path, false)
+			w, err := s.ResolveWorkspace(tc.path, false)
 			if called != tc.wantFallback {
 				t.Errorf("fallback called = %t, want %t", called, tc.wantFallback)
 			}

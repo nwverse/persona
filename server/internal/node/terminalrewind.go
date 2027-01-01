@@ -21,7 +21,7 @@ type rewindDeps struct {
 var _ termhost.RewindDeps = rewindDeps{}
 
 func (d rewindDeps) PlainScreen(pane string) bool    { return d.n.plainScreen(pane) }
-func (d rewindDeps) TranscriptPath(id string) string { return d.n.transcriptPath(id) }
+func (d rewindDeps) TranscriptPath(id string) string { return d.n.TranscriptPath(id) }
 
 func (d rewindDeps) MarkLooked(key string) bool {
 	d.n.dialogs.mu.Lock()
@@ -32,7 +32,7 @@ func (d rewindDeps) MarkLooked(key string) bool {
 }
 
 func (d rewindDeps) ReadPaneANSI(ctx context.Context, pane string, lines int) (string, error) {
-	return d.n.readPaneANSI(ctx, pane, "visible", lines)
+	return d.n.ReadPaneANSI(ctx, pane, "visible", lines)
 }
 
 func (d rewindDeps) ReadPaneRecent(ctx context.Context, pane string, lines int) (string, error) {

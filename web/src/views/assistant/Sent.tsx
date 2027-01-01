@@ -36,8 +36,9 @@ export function SentLine({ item, title, onOpenTask }: { item: FeedItem; title: s
   const text = field(item, "text") ?? "";
   const first = sentPreview(text);
   const label = sentTitle(item, title);
+  const preview = first && `· ${first}`;
   return (
-    <div data-testid="sent-line" className={cx("flex max-w-full flex-col self-start bg-field text-[12px] text-ink-2", open ? "w-full rounded-card" : "rounded-full")}>
+    <div data-testid="sent-line" className={cx("flex max-w-full flex-col self-start bg-field text-label text-ink-2", open ? "w-full rounded-card" : "rounded-full")}>
       <div className="flex min-w-0 items-center gap-1.5 px-3 py-1.5">
         <Icon name="send" size={12} className="shrink-0" />
         {onOpenTask ? (
@@ -48,7 +49,9 @@ export function SentLine({ item, title, onOpenTask }: { item: FeedItem; title: s
           <span className="max-w-[45%] shrink-0 truncate">{label}</span>
         )}
         <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left">
-          <span className="min-w-0 flex-1 truncate">{first && `· ${first}`}</span>
+          <span className="min-w-0 flex-1 truncate">
+            {text ? <Suspense fallback={preview}><SentText text={text} fallback={first} preview /></Suspense> : null}
+          </span>
           <Icon name="chevronRight" size={12} stroke={2.2} className="shrink-0 text-ink-3 transition-transform duration-200" style={{ transform: open ? "rotate(90deg)" : "none" }} />
         </button>
       </div>

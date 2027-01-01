@@ -4,7 +4,7 @@
 // transcript has no older page, read only; each later stretch opens with its switch divider.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Item, Session } from "../../lib/types";
 
 vi.hoisted(() => {
@@ -44,10 +44,12 @@ let asked: string[] = [];
 let host: HTMLDivElement;
 let root: Root;
 const flush = async () => {
+  await vi.dynamicImportSettled();
   for (let i = 0; i < 10; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 };
 /** Until `ok` (the stretches' module loads with the chat; a loaded machine takes a few turns), at most about a second. */
 const until = async (ok: () => boolean) => {
+  await vi.dynamicImportSettled();
   for (let i = 0; i < 200 && !ok(); i++) await act(async () => { await new Promise((r) => setTimeout(r, 5)); });
 };
 /** Opens the chat as a page does: the transcript loading, then its first page in (the chat lands at the end first). */
@@ -63,6 +65,12 @@ const reading = () =>
   [...host.querySelectorAll("[data-bubble-text], [data-answer], [data-engine-switch]")].map((el) =>
     el.hasAttribute("data-engine-switch") ? `⇄ ${el.getAttribute("data-engine-switch")}` : (el.textContent ?? "").trim(),
   );
+
+beforeAll(async () => {
+  // Preload lazy EngineSwitchDivider and EarlierStretches chunks outside individual tests so cold
+  // parallel Vitest transforms under core-only CI load cannot lag behind open()'s flush().
+  await Promise.all([import("./EngineSwitchDivider"), import("./EarlierStretches")]);
+}, 60_000);
 
 beforeEach(() => {
   localStorage.clear();
@@ -89,8 +97,9 @@ beforeEach(() => {
   root = createRoot(host);
 });
 
-afterEach(() => {
+afterEach(async () => {
   act(() => root.unmount());
+  await vi.dynamicImportSettled();
   host.remove();
   reset();
   vi.restoreAllMocks();

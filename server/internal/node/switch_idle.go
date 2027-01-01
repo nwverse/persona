@@ -6,14 +6,12 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func (n *Node) switchSourcesQuiet() bool {
-	if n.codices == nil || n.runtimes == nil || n.state == nil || n.state.IsLoading() || n.sessionScope != nil ||
+	if n.codexPool == nil || n.runtimes == nil || n.state == nil || n.state.IsLoading() || n.sessionScope != nil ||
 		n.inventory.Incomplete() || !n.canPublishSessionList() || AssistantsBusy() {
 		return false
 	}
@@ -31,35 +29,11 @@ func (n *Node) switchSourcesQuiet() bool {
 	}
 	n.starts.mu.Unlock()
 	_, starting := n.panes.View().Counts()
-	return starting == 0 && n.runtimes.switchPeers() != nil
+	return starting == 0 && n.runtimes.SwitchPeers() != nil
 }
 
 // switchPeers captures the exact runtime authorities. Nil means uncertain.
 // A package-only companion owns no sessions but must have no calls in flight.
-func (b *runtimeRegistry) switchPeers() map[*runtimeConn]*rpc.Peer {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, turn := range b.agyWork {
-		if turn.InFlight != 0 || turn.Active {
-			return nil
-		}
-	}
-	peers := make(map[*runtimeConn]*rpc.Peer, len(b.conns))
-	for _, c := range b.conns {
-		c.mu.Lock()
-		p := c.peer
-		packageOnly := c.updateOnly && !c.ready && len(c.sessions) == 0
-		ready := !c.updateOnly && c.ready && c.sessionsListed && c.hello.Caps.CheckIdle && !slices.ContainsFunc(c.sessions, proto.BlocksHubSwitch)
-		c.mu.Unlock()
-		if c.superseded || (!packageOnly && !ready) || p == nil || c.quarantined() || !p.Quiescent() {
-			return nil
-		}
-		if !packageOnly {
-			peers[c] = p
-		}
-	}
-	return peers
-}
 
 // verifySwitchIdle checks native sources separately from the visible list.
 // Neither a filtered display nor a grace-period Codex snapshot can attest idle.
@@ -78,20 +52,17 @@ func (n *Node) verifySwitchIdle(ctx context.Context) bool {
 		slices.ContainsFunc(rows, proto.BlocksHubSwitch) {
 		return false
 	}
-	r := n.codices
-	r.mu.Lock()
-	servers := maps.Clone(r.remotes)
-	cfg := codexhome.CloneConfig(r.config)
-	r.mu.Unlock()
+	r := n.codexPool
+	servers, cfg := r.Connections()
 	if len(servers) != len(cfg.Servers) {
 		return false
 	}
 	for _, spec := range cfg.Servers {
 		c := servers[spec.ID]
-		if c == nil || c.spec != spec || ctx.Err() != nil {
+		if c == nil || c.Spec() != spec || ctx.Err() != nil {
 			return false
 		}
-		facts, err := c.ObserveUpdateThreads(ctx)
+		facts, err := (codexUpdateReader{c}).ObserveUpdateThreads(ctx)
 		if err != nil {
 			return false
 		}
@@ -105,12 +76,12 @@ func (n *Node) verifySwitchIdle(ctx context.Context) bool {
 		if ctx.Err() != nil || n.codexHomeStalled(home) {
 			return false
 		}
-		if !n.codexHomeKnownAbsent(home) && n.codexHomeHasActiveTurn(home) {
+		if !n.codexHomeKnownAbsent(home) && n.codexPool.HomeHasActiveTurn(home) {
 			return false
 		}
 	}
 	b := n.runtimes
-	peers := b.switchPeers()
+	peers := b.SwitchPeers()
 	if peers == nil {
 		return false
 	}
@@ -119,10 +90,9 @@ func (n *Node) verifySwitchIdle(ctx context.Context) bool {
 			return false
 		}
 	}
-	current := b.switchPeers()
+	current := b.SwitchPeers()
 	same := current != nil && maps.Equal(peers, current)
-	r.mu.Lock()
-	same = same && maps.Equal(servers, r.remotes) && slices.Equal(cfg.Homes, r.config.Homes) && slices.Equal(cfg.Servers, r.config.Servers)
-	r.mu.Unlock()
+	connections, now := r.Connections()
+	same = same && maps.Equal(servers, connections) && slices.Equal(cfg.Homes, now.Homes) && slices.Equal(cfg.Servers, now.Servers)
 	return same && ctx.Err() == nil && n.outsideListGen.Load() == gen && !n.sessionListIncomplete(pass, false) && n.switchSourcesQuiet() && hostsCurrent()
 }

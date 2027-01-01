@@ -29,6 +29,7 @@ func (e errSentinel) Error() string { return string(e) }
 
 // fakeRecords is an in-memory structured-records backend with CAS revisions.
 type fakeRecords struct {
+	high     int64 // All bot records share one collection.
 	mu       sync.Mutex
 	records  map[string]map[string]fakeRecord
 	requests int
@@ -79,25 +80,29 @@ func (f *fakeRecords) RecordsCommit(_ context.Context, batch ext.RecordBatch) (w
 		return wire.RecordsCommitResult{}, errUnknownCommit
 	}
 	for _, op := range batch.Ops {
-		if op.Op == "put" {
-			expected, _ := strconv.ParseInt(op.ExpectedRevision, 10, 64)
-			coll := f.records[op.Collection]
-			rev := int64(0)
-			existing, ok := coll[op.Key]
-			if ok {
-				rev = existing.revision
-			}
-			if rev != expected {
-				return wire.RecordsCommitResult{}, errConflict
-			}
-			data, _ := base64.StdEncoding.DecodeString(*op.DataB64)
-			if f.records[op.Collection] == nil {
-				f.records[op.Collection] = map[string]fakeRecord{}
-			}
-			f.records[op.Collection][op.Key] = fakeRecord{revision: rev + 1, data: data}
+		expected, _ := strconv.ParseInt(op.ExpectedRevision, 10, 64)
+		if op.Op != "put" || f.records[op.Collection][op.Key].revision != expected {
+			return wire.RecordsCommitResult{}, errConflict
 		}
 	}
-	return wire.RecordsCommitResult{State: "committed"}, nil
+	head := wire.RecordCommitHead{Collection: receiptCollection}
+	for _, op := range batch.Ops {
+		data, _ := base64.StdEncoding.DecodeString(*op.DataB64)
+		if f.records[op.Collection] == nil {
+			f.records[op.Collection] = map[string]fakeRecord{}
+		}
+		if old, found := f.records[op.Collection][op.Key]; found && string(old.data) == string(data) {
+			continue
+		}
+		f.high++
+		head.Changed++
+		if head.FirstSeq == "" {
+			head.FirstSeq = ext.RecordSequence(f.high)
+		}
+		f.records[op.Collection][op.Key] = fakeRecord{revision: f.high, data: data}
+	}
+	head.HighSeq = ext.RecordSequence(f.high)
+	return wire.RecordsCommitResult{State: "committed", Heads: []wire.RecordCommitHead{head}}, nil
 }
 
 // seed inserts a record directly (simulating a previous process that crashed).
@@ -107,11 +112,8 @@ func (f *fakeRecords) seed(collection, key string, data []byte) {
 	if f.records[collection] == nil {
 		f.records[collection] = map[string]fakeRecord{}
 	}
-	rev := int64(1)
-	if existing, ok := f.records[collection][key]; ok {
-		rev = existing.revision + 1
-	}
-	f.records[collection][key] = fakeRecord{revision: rev, data: data}
+	f.high++
+	f.records[collection][key] = fakeRecord{revision: f.high, data: data}
 }
 
 func (f *fakeRecords) get(collection, key string) []byte {

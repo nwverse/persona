@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -145,7 +146,7 @@ func TestPowerShell7ScriptTargets(t *testing.T) {
 				t.Fatalf("exit: %v", err)
 			}
 			if ext == ".ps1" {
-				outer, _, err := writeStartScriptContent(t.TempDir(), "& "+powerShellQuote(path)+" 'exit'", "", windowsPowerShellPane)
+				outer, _, err := startfile.WriteStartScriptContent(t.TempDir(), "& "+powerShellQuote(path)+" 'exit'", "", agentUnsetNames(), windowsPowerShellPane)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -324,7 +325,7 @@ func TestPowerShell7StartFileIsShortSelfRemovingAndRestoresEnvironment(t *testin
 	n := &Node{dir: filepath.Join(t.TempDir(), "node ' 中文 [x]")}
 	want := strings.Repeat("long $'`&[] 中文\n", 200)
 	command = n.agentStartCommand(command+localShellArgs([]string{want}), powerShellQuote, windowsPowerShellPane)
-	path, content, err := writeStartScriptContent(n.dir, command, "", windowsPowerShellPane)
+	path, content, err := startfile.WriteStartScriptContent(n.dir, command, "", agentUnsetNames(), windowsPowerShellPane)
 	if err != nil {
 		t.Fatal(err)
 	}

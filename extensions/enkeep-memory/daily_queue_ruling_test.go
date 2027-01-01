@@ -124,7 +124,7 @@ func TestOldForcedBackoffDoesNotBlockYesterdayOrWeekly(t *testing.T) {
 		a.c.Cfg.WeeklyAt = "05:30"
 		seedValidCompletedDailyRun(a, "2026-12-06", time.Date(2026, 12, 7, 4, 0, 0, 0, time.UTC))
 		writeAppCheckpointMeta(t, a.c.St.Dir, oldDay, curate.DailyStageS2)
-		seedDailyBackoff(a, oldDay, 1, now.Add(time.Hour))
+		seedDailyBackoff(a, oldDay, len(dailyBackoffSchedule), now.Add(time.Hour))
 		a.tick(context.Background())
 		waitUntilIdle(t, a, 15*time.Second)
 		lastWeek := curate.ISOWeek("2026-12-06")

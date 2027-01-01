@@ -119,10 +119,10 @@ class ConcurrencyTests(unittest.TestCase):
 
     def test_heavy_matrices_keep_all_shards_with_bounded_parallelism(self):
         for filename, job, maximum, size in [('server-test.yml', 'server', 8, 8),
-                                              ('android-test.yml', 'android', 25, 25),
+                                              ('android-test.yml', 'android', 31, 31),
                                               ('core-test.yml', 'core', 3, 3),
-                                              ('scripts-tests.yml', 'scripts', 8, 8),
-                                              ('runtimes-test.yml', 'runtimes', 6, 6)]:
+                                              ('scripts-tests.yml', 'scripts', 12, 12),
+                                              ('runtimes-test.yml', 'runtimes', 9, 9)]:
             with self.subTest(filename=filename):
                 strategy = workflow(filename)['jobs'][job]['strategy']
                 self.assertEqual(int(strategy['max-parallel']), maximum)
@@ -131,13 +131,16 @@ class ConcurrencyTests(unittest.TestCase):
         runtimes_entries = workflow('runtimes-test.yml')['jobs']['runtimes']['strategy']['matrix']['include']
         self.assertEqual(
             [entry['shard'] for entry in runtimes_entries],
-            ['antigravity-1', 'antigravity-2', 'antigravity-3', 'opencode-1', 'opencode-2', 'sdk-and-integrations'],
+            ['antigravity-1', 'antigravity-2', 'antigravity-3', 'antigravity-4', 'antigravity-5', 'antigravity-6',
+             'opencode-1', 'opencode-2', 'sdk-and-integrations'],
         )
         for entry in runtimes_entries:
             if entry['shard'].startswith('antigravity-'):
                 self.assertLessEqual(int(entry['test_concurrency']), 3)
+                self.assertEqual(entry['runs-on'], 'persona-linux-fast')
+        self.assertEqual(workflow('scripts-tests.yml')['jobs']['scripts']['runs-on'], 'persona-linux-fast')
         server_build = workflow('server-test.yml')['jobs']['build']['strategy']
-        self.assertEqual(int(server_build['max-parallel']), 45)
+        self.assertEqual(int(server_build['max-parallel']), 46)
         self.assertEqual(server_build['fail-fast'], 'false')
 
     def test_core_workflow_saves_cargo_cache_on_main_push_and_dispatch(self):

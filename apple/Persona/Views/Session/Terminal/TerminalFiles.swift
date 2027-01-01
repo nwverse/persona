@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 import UniformTypeIdentifiers
 
 // Pictures and files pasted or dropped into a terminal the app drives (docs/integrations/terminal.md, section 18, as the web's

@@ -7,7 +7,6 @@ import { MANAGER_HEADER } from "../../lib/manager-choice";
 export const PRESET_IDS = ["daily", "development", "multi_machine", "read_only"] as const;
 export type OnboardPresetId = (typeof PRESET_IDS)[number];
 export const PRESET_KEYS = [
-  "assistant.readonly_mode",
   "assistant.task_workspace_preference",
   "assistant.auto_supervision_mode",
   "assistant.autopull_idle_directions",
@@ -216,7 +215,6 @@ const hasOnlyKeys = (v: Record<string, unknown>, allowed: readonly string[]): bo
 
 function allowedPresetTextValues(key: OnboardPresetKey): readonly string[] | null {
   switch (key) {
-    case "assistant.readonly_mode": return ["sandbox", "prompt"];
     case "assistant.task_workspace_preference": return ["prefer-existing", "prefer-new"];
     case "assistant.auto_supervision_mode": return ["all", "outcomes", "off"];
     default: return null;

@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -736,7 +737,7 @@ func TestManagedWatchdogUsesIndependentTransientService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"--user\n", "--collect\n", "--no-block\n", "--property=Type=exec\n", "--unit=persona-node-update-" + id, "--managed-ready"} {
+	for _, want := range []string{"--user\n", "--collect\n", "--no-block\n", "--property=Type=exec\n", "--property=UnsetEnvironment=GODEBUG\n", "--unit=persona-node-update-" + id, "--managed-ready"} {
 		if !strings.Contains(string(args), want) {
 			t.Fatalf("missing independent-service argument %q in %s", want, args)
 		}
@@ -750,6 +751,109 @@ func TestManagedWatchdogUsesIndependentTransientService(t *testing.T) {
 	}
 	if _, err := os.Stat(markerPath(m.exe)); !os.IsNotExist(err) {
 		t.Fatal("late managed startup recreated canceled transaction")
+	}
+}
+
+func TestSystemdUnitWatchdogArgsUnsetGODEBUG(t *testing.T) {
+	const (
+		backup = "/var/lib/persona/personad.node-update-backup-0123456789abcdef0123456789abcdef"
+		marker = "/var/lib/persona/personad.node-update-pending.json"
+		id     = "0123456789abcdef0123456789abcdef"
+	)
+	for _, scopeFlag := range []string{"--user", "--system"} {
+		t.Run(scopeFlag, func(t *testing.T) {
+			args := systemdUnitWatchdogArgs(scopeFlag, backup, marker, id)
+			if len(args) == 0 || args[0] != scopeFlag {
+				t.Fatalf("first arg = %v, want %q", args, scopeFlag)
+			}
+			sep := slices.Index(args, "--")
+			if sep <= 0 {
+				t.Fatalf("missing -- separator in %v", args)
+			}
+			opts := args[:sep]
+			for _, want := range []string{
+				scopeFlag,
+				"--quiet",
+				"--collect",
+				"--no-block",
+				"--unit=persona-node-update-" + id,
+				"--property=Type=exec",
+				"--property=UnsetEnvironment=GODEBUG",
+			} {
+				if !slices.Contains(opts, want) {
+					t.Fatalf("systemd-run options %v missing %q", opts, want)
+				}
+			}
+			wantCmd := []string{backup, "node-update-watch", marker, id, "--managed-ready"}
+			if gotCmd := args[sep+1:]; !slices.Equal(gotCmd, wantCmd) {
+				t.Fatalf("watchdog command = %v, want %v", gotCmd, wantCmd)
+			}
+		})
+	}
+}
+
+func TestManagedWatchdogUnsetsManagerGODEBUG(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("systemd-run transient services are Unix/Linux-only")
+	}
+	for _, tc := range []struct {
+		name  string
+		start func(string, string, string) error
+	}{
+		{name: "user", start: startSystemdWatchdog},
+		{name: "system", start: startSystemSystemdWatchdog},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Simulate a systemd manager whose global environment exports a removed Go 1.24+
+			// GODEBUG knob (GODEBUG=tlskyber=0), and honor --property=UnsetEnvironment=<VAR>
+			// just as systemd does before executing the transient service binary.
+			fakeBin := t.TempDir()
+			fake := "#!/bin/sh\n" +
+				"export GODEBUG=tlskyber=0\n" +
+				"while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do\n" +
+				"  case \"$1\" in\n" +
+				"    --property=UnsetEnvironment=*)\n" +
+				"      var=\"${1#--property=UnsetEnvironment=}\"\n" +
+				"      unset \"$var\"\n" +
+				"      ;;\n" +
+				"    -p)\n" +
+				"      shift\n" +
+				"      case \"$1\" in\n" +
+				"        UnsetEnvironment=*)\n" +
+				"          var=\"${1#UnsetEnvironment=}\"\n" +
+				"          unset \"$var\"\n" +
+				"          ;;\n" +
+				"      esac\n" +
+				"      ;;\n" +
+				"  esac\n" +
+				"  shift\n" +
+				"done\n" +
+				"[ \"$#\" -gt 0 ] || exit 2\n" +
+				"shift\n" +
+				"\"$@\" </dev/null >/dev/null 2>&1 &\n"
+			if err := os.WriteFile(filepath.Join(fakeBin, "systemd-run"), []byte(fake), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			m, data, _ := testManager(t)
+			m.startWatch = tc.start
+			id := receive(t, m, data, spec(data, "next"))
+			if _, err := m.Commit(context.Background(), id, nil); err != nil {
+				t.Fatalf("commit failed under manager GODEBUG=tlskyber=0: %v", err)
+			}
+			p, err := loadPending(markerPath(m.exe))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.WatchPID < 2 || p.WatchStart == "" {
+				t.Fatal("transient watchdog did not acknowledge readiness")
+			}
+			fresh := &Manager{exe: m.exe, version: "next"}
+			if err := fresh.Confirm("next"); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

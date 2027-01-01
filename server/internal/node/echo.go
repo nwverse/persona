@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/echomatch"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -38,11 +39,11 @@ import (
 
 func (n *Node) runtimeEchoOrigin(id string) (key string, serial int, gen uint64, isRuntime bool) {
 	if n.runtimes != nil && n.runtimeTranscript(id) == "" {
-		if h, g, ok := n.runtimes.ownerConnGen(id); ok {
-			return n.runtimeTrackKey(h, g, id), h.serial, g, true
+		if h, g, ok := n.runtimes.OwnerConnGen(id); ok {
+			return n.runtimeTrackKey(h, g, id), h.Serial(), g, true
 		}
-		if h, g, _, ok := n.runtimes.belongsGen(id); ok && h != nil {
-			return n.runtimeTrackKey(h, g, id), h.serial, g, true
+		if h, g, _, ok := n.runtimes.BelongsGen(id); ok && h != nil {
+			return n.runtimeTrackKey(h, g, id), h.Serial(), g, true
 		}
 	}
 	return id, 0, 0, false
@@ -126,7 +127,7 @@ func (n *Node) sendWithEchoKeyOwned(storeKey string, OwnerSerial int, OwnerGen u
 	if err == nil {
 		n.echoes.AcceptOwned(storeKey, OwnerSerial, OwnerGen, clientMsgID)
 	}
-	if err == nil || fresh && maybeDelivered(err) {
+	if err == nil || fresh && sessionexec.MaybeDelivered(err) {
 		if cur, ok := n.echoes.RecordOwned(storeKey, OwnerSerial, OwnerGen, clientMsgID); ok {
 			n.notifyEcho(cur) // found already (a push ran meanwhile): the hub hears the line too
 		}
@@ -218,7 +219,7 @@ func (n *Node) readEchoOwned(ctx context.Context, id, clientMsgID, lookupKey str
 	}
 	// Runtime and terminal-only sends can take paths that do not write to this transcript. Commands can succeed
 	// without a user line, and an unmatchable input cannot prove its own absence.
-	if _, _, runtime := n.runtimes.belongs(id); runtime || isCodexWaitID(id) || n.isAssistantSession(id) ||
+	if _, _, runtime := n.runtimes.Belongs(id); runtime || isCodexWaitID(id) || n.isAssistantSession(id) ||
 		strings.HasPrefix(strings.TrimSpace(r.Text), "/") || len(echomatch.Words(r.Text)) == 0 && r.Images == 0 && r.Literal == "" {
 		return unknown
 	}
@@ -240,21 +241,21 @@ func (n *Node) readEchoOwned(ctx context.Context, id, clientMsgID, lookupKey str
 
 // sendUnseen checks the original attempt again after acquiring the input lock. Another send can start a turn while
 // this one waits for that lock.
-func (n *Node) sendUnseen(ctx context.Context, id, text string, images []proto.Image, opts sendOpts, previous transcriptindex.EchoRecord) error {
-	unlock, err := n.inputTurn(ctx, id)
+func (n *Node) sendUnseen(ctx context.Context, id, text string, images []proto.Image, opts inputwire.SendOptions, previous transcriptindex.EchoRecord) error {
+	unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
 	if err != nil {
 		return echoUnconfirmed()
 	}
 	defer unlock()
-	check := n.readEcho(ctx, id, opts.ClientMsgID)
+	check := n.readEcho(ctx, id, string(opts.ClientMsgID))
 	if check.state == proto.EchoSeen {
 		return nil
 	}
 	if check.state != proto.EchoKnownUnseen || !check.record.SentAt.Equal(previous.SentAt) {
 		return echoUnconfirmed()
 	}
-	return n.sendWithEcho(id, opts.ClientMsgID, text, len(images), check.after, nil, &check.record, func() error {
-		return n.sendLocked(ctx, id, text, images, opts)
+	return n.sendWithEcho(id, string(opts.ClientMsgID), text, len(images), check.after, nil, &check.record, func() error {
+		return n.sender().SendLocked(ctx, id, text, images, opts)
 	})
 }
 

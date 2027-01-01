@@ -13,6 +13,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/tmux"
 )
 
 // TestLivePeerSend sends one message through the peer inbox of a claude started for the test (never a session the user
@@ -58,7 +60,7 @@ func TestLivePeerSend(t *testing.T) {
 	}
 	mode := os.Getenv("PERSONA_LIVE_MODE")
 	if os.Getenv("PERSONA_LIVE_CLASSIFY") != "" {
-		n := &Node{hosts: host.NewRegistry(newTmuxHost())}
+		n := &Node{hosts: host.NewRegistry(termhost.NewTmuxHost(tmux.Client{}))}
 		ownerCtx, _ := withOwnerDelivery(context.Background())
 		mode = n.peerAttest(ownerCtx, c, c.SessionID)
 	}

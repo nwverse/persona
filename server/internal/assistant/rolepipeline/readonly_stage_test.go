@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -36,7 +38,7 @@ func (h *reviewStartHost) ResolveLaunch(_ context.Context, _ string, d assistant
 func (h *reviewStartHost) ApplyReceipt(_ context.Context, _ string, in assistantwire.RolePipelineReceipt, _ int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	d, err := Decide(h.pipeline, in, now)
+	d, err := decideClean(h.pipeline, in, now)
 	return Clone(h.pipeline), d, err
 }
 
@@ -52,9 +54,10 @@ func reason(p *assistantwire.RolePipeline) string {
 	return SummaryWithFacts(p, nil, time.Now(), TaskFacts{Lang: "en"}).HumanReason
 }
 
-// The stage's record and what the owner reads say which Agent reviews, and which one it stands in for.
-func TestReviewOnAnotherAgentSaysSo(t *testing.T) {
+// The stage's record and what the owner reads say which Agent looks into the matter, and which one it stands in for.
+func TestInvestigationOnAnotherAgentSaysSo(t *testing.T) {
 	h := atReview(t)
+	h.pipeline.Stages[2].Kind = assistantwire.RoleStageInvestigate
 	h.resolved = assistantwire.ResolvedLaunchWire{Machine: "box", Workdir: "/code", Runtime: "claude", LegacyLauncher: "claude", Capability: "readonly",
 		ReadonlyFallback: &assistantwire.ReadonlyFallbackWire{Preferred: "Antigravity", Actual: "Claude Code", Reason: assistantwire.ReadonlyFallbackOutsideRole}}
 	p, _ := h.snapshot()
@@ -64,9 +67,9 @@ func TestReviewOnAnotherAgentSaysSo(t *testing.T) {
 		t.Fatalf("plan = %+v, %v", plan, err)
 	}
 	session := plan.Target
-	session.SessionID = "s_review"
+	session.SessionID = "s_look"
 	if !BindStageSession(p, session, time.Now()) {
-		t.Fatal("the review was not bound")
+		t.Fatal("the stage was not bound")
 	}
 	if got, _ := StageSessionFor(p, 2); got.Model != "" {
 		t.Fatalf("Claude Code is recorded on the role's model %q", got.Model)
@@ -83,14 +86,19 @@ func TestReviewOnAnotherAgentSaysSo(t *testing.T) {
 	}
 }
 
-// Reviews that run side by side are there to differ, so a seat whose Agent cannot be held to read-only fails as before.
-func TestOnlyAStageOfItsOwnRunsElsewhere(t *testing.T) {
+// A review runs on the Agent it is configured with, alone or side by side: only an investigation may look for another one.
+func TestOnlyAnInvestigationRunsElsewhere(t *testing.T) {
 	h := atReview(t)
 	h.refusal = &rpc.Error{Code: "readonly_unsupported"}
 	p, _ := h.snapshot()
-	if _, err := PlanStageDispatch(t.Context(), h, "t1", p, 2, time.Now()); err == nil || len(h.drafts) != 1 || !h.drafts[0].ReadonlyElsewhere {
+	if _, err := PlanStageDispatch(t.Context(), h, "t1", p, 2, time.Now()); err == nil || len(h.drafts) != 1 || h.drafts[0].ReadonlyElsewhere || !h.drafts[0].PipelineReview {
 		t.Fatalf("a review: %+v, %v", h.drafts, err)
 	}
+	p.Stages[2].Kind, p.Stages[2].Contract.Verdict = assistantwire.RoleStageInvestigate, false
+	if _, err := PlanStageDispatch(t.Context(), h, "t1", p, 2, time.Now()); err == nil || len(h.drafts) != 2 || !h.drafts[1].ReadonlyElsewhere || h.drafts[1].PipelineReview {
+		t.Fatalf("an investigation: %+v, %v", h.drafts, err)
+	}
+	p.Stages[2].Kind, p.Stages[2].Contract.Verdict = assistantwire.RoleStageReview, true
 	p.Stages[2].ReadOnly = false
 	if draft, _, _ := HandoffDraft(p, p.Stages[2], assistantwire.RolePipelineStageSession{}, "", "", h.ResolvedLaunchFor); draft.ReadonlyElsewhere {
 		t.Fatal("work that writes")
@@ -105,7 +113,7 @@ func TestOnlyAStageOfItsOwnRunsElsewhere(t *testing.T) {
 	seat := side.Stages[1]
 	seat.Role, seat.ReadOnly = "@qa", true
 	_, err := StartSeatWorker(t.Context(), h, "t1", side, seat, assistantwire.RolePipelineStageSession{MachineID: "box", Cwd: "/code"}, "head")
-	if err == nil || len(h.drafts) != 1 || !h.drafts[0].ReadonlyWork || h.drafts[0].ReadonlyElsewhere {
+	if err == nil || len(h.drafts) != 1 || !h.drafts[0].ReadonlyWork || h.drafts[0].ReadonlyElsewhere || !h.drafts[0].PipelineReview {
 		t.Fatalf("a seat: %+v, %v", h.drafts, err)
 	}
 }
@@ -221,5 +229,145 @@ func TestReviewThatCouldNotStartSaysWhy(t *testing.T) {
 				t.Fatalf("it cannot be tried again: %v", err)
 			}
 		})
+	}
+}
+
+// Who reviews and who wrote is the stage's to say, never what its Agent was allowed.
+func TestAReviewIsNoAuthorWhateverItsAgentMay(t *testing.T) {
+	review, dev := assistantwire.RolePipelineStage{Kind: assistantwire.RoleStageReview, ReadOnly: true}, assistantwire.RolePipelineStage{Kind: assistantwire.RoleStageImplement}
+	for _, capability := range []string{"readonly", "workspace", "full"} {
+		if !ResolvedStage(review, assistantwire.ResolvedLaunchWire{Capability: capability}).ReadOnly || ResolvedStage(dev, assistantwire.ResolvedLaunchWire{Capability: capability}).ReadOnly {
+			t.Errorf("capability %s decides who the author is", capability)
+		}
+	}
+	h := atReview(t)
+	p, _ := h.snapshot()
+	BindStageSession(p, assistantwire.RolePipelineStageSession{StageIndex: 2, MachineID: "box", SessionID: "s_review", Agent: "agy", Cwd: "/elsewhere", ReadOnly: true, ReadonlyMode: assistantwire.ReadonlyModeInstructions}, time.Now())
+	if writer, ok := latestWriter(p); !ok || writer.SessionID != "s_dev" {
+		t.Fatalf("rework goes to %+v", writer)
+	}
+}
+
+// A review on instructions starts in the mode of the work it reviews at most.
+func TestReviewOnInstructionsStaysWithinTheAuthorsMode(t *testing.T) {
+	for _, tc := range []struct{ writer, limit, want string }{
+		{proto.ModeDefault, "", proto.ModeDefault}, {"acceptEdits", "", "acceptEdits"}, {proto.ModeBypass, "", proto.ModeBypass},
+		{"", "", proto.ModeBypass}, {"", proto.ModeDefault, proto.ModeDefault},
+	} {
+		h := &writerLaunchHost{reviewStartHost: atReview(t)}
+		h.writer = assistantwire.ResolvedLaunchWire{Capability: "full", LegacyMode: tc.writer}
+		p, _ := h.snapshot()
+		h.resolved = assistantwire.ResolvedLaunchWire{Runtime: "agy", Capability: "readonly", ReadonlyMode: assistantwire.ReadonlyModeInstructions, PipelineReview: true, ReviewModeLimit: tc.limit}
+		plan, err := PlanStageDispatch(t.Context(), h, "t1", p, 2, time.Now())
+		if err != nil || plan.Target.ReadonlyMode != assistantwire.ReadonlyModeInstructions {
+			t.Fatalf("%+v, %v", plan, err)
+		}
+		if got := WorkerParams(plan.Resolved, true, func() dispatchcap.TaskLauncher { return allowAllLauncher{} }, "")["permission_mode"]; got != tc.want {
+			t.Errorf("author in %q, limit %q: the review starts in %v, want %s", tc.writer, tc.limit, got, tc.want)
+		}
+	}
+}
+
+// A refused review starts once more only when its computer says that nothing was started; any other answer is final here.
+func TestARefusedReviewStartsAgainOnlyWhenNothingRan(t *testing.T) {
+	review := assistantwire.ResolvedLaunchWire{Runtime: "agy", Capability: "readonly", PipelineReview: true}
+	refusal := func(code, data string) error { return &rpc.Error{Code: code, Data: json.RawMessage(data)} }
+	for _, tc := range []struct {
+		name     string
+		err      error
+		session  string
+		resolved assistantwire.ResolvedLaunchWire
+		starts   int
+	}{
+		{"nothing ran", refusal("readonly_unsupported", `{"delivered":"none"}`), "", review, 2},
+		{"may run", refusal("readonly_unsupported", `{"delivered":"unknown"}`), "", review, 1},
+		{"does not say", refusal("readonly_unsupported", `{}`), "", review, 1},
+		{"no data", refusal("readonly_unsupported", ""), "", review, 1},
+		{"names a session", refusal("readonly_unsupported", `{"delivered":"none"}`), "s_agy", review, 1},
+		{"another refusal", refusal("workspace_busy", `{"delivered":"none"}`), "", review, 1},
+		{"connection lost", errors.New("connection lost"), "", review, 1},
+		{"no review", refusal("readonly_unsupported", `{"delivered":"none"}`), "", assistantwire.ResolvedLaunchWire{Runtime: "agy", Capability: "readonly"}, 1},
+		{"on instructions already", refusal("readonly_unsupported", `{"delivered":"none"}`), "", review.WithReadonlyMode(assistantwire.ReadonlyModeInstructions), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &refusingHost{reviewStartHost: atReview(t), session: tc.session, err: tc.err}
+			_, resolved, err := startWorker(t.Context(), h, "t1", assistantwire.RolePipelineStage{}, tc.resolved, nil, nil, "look", "review", "key")
+			if len(h.started) != tc.starts || (err == nil) != (tc.starts == 2) {
+				t.Fatalf("%d starts, %v; want %d", len(h.started), err, tc.starts)
+			}
+			if again := h.started[len(h.started)-1]; tc.starts == 2 && (again.Runtime != "agy" || again.ReadonlyMode != assistantwire.ReadonlyModeInstructions || resolved.ReadonlyMode != again.ReadonlyMode) {
+				t.Errorf("started again as %+v, on record %+v", again, resolved)
+			}
+			if h.keys[0] != "key" || h.keys[len(h.keys)-1] != "key" {
+				t.Errorf("keys %v", h.keys)
+			}
+		})
+	}
+}
+
+// refusingHost answers the first start with err and takes the next.
+type refusingHost struct {
+	*reviewStartHost
+	session string
+	err     error
+	started []assistantwire.ResolvedLaunchWire
+	keys    []proto.StartIdempotencyKey
+}
+
+func (h *refusingHost) StartWorker(_ context.Context, _ string, _ assistantwire.RolePipelineStage, resolved assistantwire.ResolvedLaunchWire, _, _ any, _, _ string, key proto.StartIdempotencyKey) (proto.Session, error) {
+	h.started, h.keys = append(h.started, resolved), append(h.keys, key)
+	if len(h.started) == 1 {
+		return proto.Session{SessionID: h.session}, h.err
+	}
+	return proto.Session{SessionID: "s_agy"}, nil
+}
+
+type writerLaunchHost struct {
+	*reviewStartHost
+	writer assistantwire.ResolvedLaunchWire
+}
+
+func (h *writerLaunchHost) ResolvedLaunchFor(string, string) (assistantwire.ResolvedLaunchWire, bool) {
+	return h.writer, true
+}
+
+type allowAllLauncher struct{}
+
+func (allowAllLauncher) AllowAll() bool                     { return true }
+func (allowAllLauncher) AllowAllOver(string) bool           { return true }
+func (allowAllLauncher) SupportsPermissionMode(string) bool { return true }
+
+// Only work that may write anyway lets a review run on instructions. What the caller reads right now counts at the start.
+func TestWhoseReviewsMayRunOnInstructions(t *testing.T) {
+	for _, tc := range []struct {
+		name                                             string
+		inboxOrVisitor, noCaller, starting, out, reading bool
+		ceiling                                          string
+		want                                             bool
+	}{
+		{name: "the owner's conversation", starting: true, ceiling: "full", want: true},
+		{name: "the owner's own to-do", noCaller: true, want: true},
+		{name: "the inbox or a visitor", inboxOrVisitor: true, ceiling: "full"},
+		{name: "the inbox or a visitor, no caller", inboxOrVisitor: true, noCaller: true},
+		{name: "an outward conversation", out: true, ceiling: "full"},
+		{name: "started while reading outside text", starting: true, reading: true, ceiling: "full"},
+		{name: "a later stage while its conversation reads", reading: true, ceiling: "full", want: true},
+		{name: "a read-only caller", ceiling: "readonly"},
+	} {
+		if got := TrustsReviews(tc.inboxOrVisitor, !tc.noCaller, tc.starting, func() (bool, bool, string) { return tc.out, tc.reading, tc.ceiling }); got != tc.want {
+			t.Errorf("%s: %t, want %t", tc.name, got, tc.want)
+		}
+	}
+	asked, reviewer := []assistantwire.RolePipelineStage{{Role: "@review", Prompt: "look"}}, rulesTestRoles()
+	for _, readonly := range []bool{true, false} {
+		p, err := PreviewPlan(&assistantwire.RolePipelinePlanSpec{Enabled: true, Stages: asked}, "Look", readonly, 2, time.Now(), reviewer)
+		if err != nil || ReviewsOnInstructions(p, p.Stages[0]) == readonly {
+			t.Errorf("a task asked to only read: %t, may run on instructions; %v", readonly, err)
+		}
+	}
+	old, _ := PreviewPlan(&assistantwire.RolePipelinePlanSpec{Enabled: true, Stages: asked}, "Look", false, 2, time.Now(), reviewer)
+	old.ReviewByInstructions = false // from before it was recorded
+	if ReviewsOnInstructions(old, old.Stages[0]) {
+		t.Error("a document that cannot tell loosens the guard")
 	}
 }

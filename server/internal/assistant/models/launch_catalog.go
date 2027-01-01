@@ -1278,6 +1278,11 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 	if hostRuntime && !liveKnown {
 		caller.PromptReadonly = true
 	}
+	// A pipeline review runs on the Agent it is configured with. What can hold it back there is judged on that Agent
+	// below (reviewProtection) and never picks another one.
+	if draftIn.PipelineReview {
+		caller.PromptReadonly = true
+	}
 	_, shellChannel := proto.ShellChannelLauncher(strings.TrimSpace(draftIn.Channel))
 	// FailClosedReadonly (G19) skips the Antigravity companion/managed prompt-only soft grant for the dispatch
 	// entries; the resolver then refuses a prompt-only readonly pair with readonly_unsupported and the machine's
@@ -1326,6 +1331,9 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 			})
 		}
 		snap.Preset, snap.SpaceDefaults, snap.ModelDefaults, snap.Caller = presetInput, spaceDefs, modelDefs, caller
+		if draftIn.PipelineReview {
+			snap.ReadonlyUnsupported = nil
+		}
 		// spare a model_route failure on another model by the model this merge asks for, every layer included
 		snap.Unhealthy = c.dropSparedRouteFlags(ctx, d, snap.Unhealthy, mergedStartModel(req.DraftFn, draftIn, snap))
 		snap.SignedInStandIn = standIn
@@ -1473,18 +1481,9 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 			wire.Host = "companion"
 		}
 	}
-	if wire.Runtime == "agy" && wire.Capability == "readonly" && !hostRuntime && !caller.PromptReadonly {
-		effLauncher := cmp.Or(wire.LegacyLauncher, wire.Runtime)
-		managed := c.managedAgy(ctx, string(wire.Machine), effLauncher)
-		enforcedRow := !liveKnown || slices.ContainsFunc(list, func(l proto.Launcher) bool {
-			return l.Name == effLauncher && launcherEnforcesReadonly(l)
-		})
-		companionCapable := enforcedRow && (!liveKnown || companionRuns(nodeLaunchers, effLauncher, managed))
-		if wire.Host != "companion" || !companionCapable {
-			return assistantwire.ResolvedLaunchWire{}, pick, agyReadonlyRefusal(
-				lang, req.EntryPoint, targetName, effLauncher, wire.Host, rolesEnabled, companionCapable && wire.Host != "", list,
-			)
-		}
+	if wire.Capability == "readonly" && draftIn.PipelineReview {
+		wire = wire.WithReadonlyMode(assistantwire.ReadonlyModeInstructions)
+		wire.PipelineReview = true
 	}
 	if req.OutAgent != nil {
 		fit := c.resolvedStartAgent(ctx, targetMachine, list, liveKnown, wire)
@@ -2018,6 +2017,8 @@ func (c *Component) ResolveTaskSuccessor(sctx context.Context, m assistantwire.D
 	// Keep the independent restriction even without a collaboration role.
 	if prev != nil && prev.Capability == "readonly" {
 		req.Draft.Capability, req.Draft.ReadonlyWork, req.FailClosedReadonly = "readonly", true, true
+		// A review that ran on instructions goes on with its Agent, held now if its computer can.
+		req.Draft.PipelineReview = prev.ReadonlyMode == assistantwire.ReadonlyModeInstructions
 	}
 	// A verified task selection takes precedence over a new role default.
 	// Keep the previous ceiling and any enforced read-only phase.

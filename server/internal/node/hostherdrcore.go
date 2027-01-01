@@ -5,26 +5,17 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
-// This file is the node-side shim for the Herdr-core terminal-host cluster,
-// which now lives in server/internal/node/agentexec/termhost/herdr. The node keeps
-// the type alias so every existing reference and the host registry keep
-// working, and wires the platform capabilities the execution package cannot
-// own: the process scan, the agy presence probe and the Windows login shell.
-
-// herdrCoreHost is the moved herdr.CoreHost.
-type herdrCoreHost = herdr.CoreHost
-
 // newHerdrCoreHost builds the Herdr-core host with the node's platform adapters.
-func newHerdrCoreHost(c *herdrcore.Client) *herdrCoreHost {
-	return herdr.NewCoreHost(c,
-		herdr.WithProcLister(nodeHostProcLister),
-		herdr.WithPresenceSession(agyPresenceSession),
-		herdr.WithWindowsLoginShell(windowsLoginShell),
+func newHerdrCoreHost(c *herdrcore.Client) *termherdr.CoreHost {
+	return termherdr.NewCoreHost(c,
+		termherdr.WithProcLister(nodeHostProcLister),
+		termherdr.WithPresenceSession(agyPresenceSession),
+		termherdr.WithWindowsLoginShell(windowsLoginShell),
 	)
 }
 
@@ -62,7 +53,7 @@ const herdrSeenLabel = "herdr.seen"
 
 // fromTerminal is the node-side projection with the node's agy presence probe.
 func fromTerminal(t herdrcore.Terminal) host.Agent {
-	return herdr.FromTerminal(t, agyPresenceSession)
+	return termherdr.FromTerminal(t, agyPresenceSession)
 }
 
 func firstOf(s ...string) string {

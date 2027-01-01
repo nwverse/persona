@@ -24,12 +24,11 @@ import { Icon } from "../../ui/icons";
 import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
 import { SegmentView, type RenderTraceInput } from "./SegmentView";
 import { LatestReplyId } from "./latest-message-time";
-import { CompactDivider } from "./CompactDivider";
 import { t } from "../../i18n";
 import { ScrollFold } from "./fold-scroll";
 import { lazyPage } from "../../lib/lazy-page";
 
-import { turnErrorHelp } from "../after-paint";
+import { CompactDivider, turnErrorHelp } from "../after-paint";
 import { OverlayBoundary } from "../LazyOverlay";
 import { CollaborationHeader, ROLE_ACTIVITY_SURFACE, roleActivityBinding } from "./CollaborationHeader";
 import { summarizeBackgroundRound, supervisionRoundTaskTitle } from "./background-round-summary";
@@ -399,21 +398,26 @@ export function ErrorBanner({ line, assistant, launcher, limit, fix, turnErrorCo
   refused?: RefusedTurn;
   onDismiss: () => void;
   /** When automatic deliveries to this conversation are paused after a safety refusal, renders one compact status line. */
-  pausedUpdates?: { session: Session; canEdit: boolean; offline: boolean } | null;
+  pausedUpdates?: { session: Session; canEdit: boolean; offline: boolean; accountRestricted?: boolean } | null;
 }) {
-  const pausedLine = pausedUpdates ? (
-    <Suspense fallback={null}>
-      <RefusalUpdatesPausedLine session={pausedUpdates.session} canEdit={pausedUpdates.canEdit} offline={pausedUpdates.offline} />
-    </Suspense>
-  ) : null;
   // the text-derived fix points at Persona's model settings: only for Persona's own conversations
   const own = useErrorFix(line.info.code, turnErrorCode, assistant ? { launcher } : undefined, fix);
+  const accountRestricted = line.info.code === ACCOUNT_RESTRICTED_CODE || turnErrorCode === ACCOUNT_RESTRICTED_CODE;
+  const pausedLine = pausedUpdates ? (
+    <Suspense fallback={null}>
+      <RefusalUpdatesPausedLine
+        session={pausedUpdates.session}
+        canEdit={pausedUpdates.canEdit}
+        offline={pausedUpdates.offline}
+        accountRestricted={Boolean(pausedUpdates.accountRestricted || accountRestricted)}
+      />
+    </Suspense>
+  ) : null;
   const limitText = limit || quotaLimitLabel(line.info.raw, line.item.ts);
   if (limitText) return <>{<UsageLimitLine text={limitText} onDismiss={onDismiss} />}{pausedLine}</>;
   // Image-limit (#13045) and context-too-long (#24951) failures share the Compact-and-send-again recovery: no Fix-it
   // or ordinary Retry, and the card's own localized title/body keyed by the kind.
   const compactKind = compactResendKind(line.info.code, turnErrorCode);
-  const accountRestricted = line.info.code === ACCOUNT_RESTRICTED_CODE || turnErrorCode === ACCOUNT_RESTRICTED_CODE;
   const f = compactKind || accountRestricted ? null : own.fix;
   // A fix-type error (sign-in, model route) keeps its own fix card: an exhausted marker never overrides it (#7824).
   // A safeguards refusal is no such error: why the other models failed too stays on its card.
@@ -457,7 +461,15 @@ function APIErrorCard({ info, count, at, onRetry, onEditLastMessage, onCompactAn
   const accountRestricted = info.code === ACCOUNT_RESTRICTED_CODE || turnErrorCode === ACCOUNT_RESTRICTED_CODE;
   const freshContext = compactKind === MEDIA_BUDGET_CODE || compactKind === CONTEXT_STALLED_CODE;
   let reason = fix ? fix.title : info.reason || t("chat-lines.reply_failed");
-  let sub = fix ? fix.detail : info.transient === true ? t("chat-lines.api_transient") : info.transient === false ? t("chat-lines.api_permanent") : "";
+  let sub = fix
+    ? fix.detail
+    : info.unconfirmed
+      ? t("lib-api-errors.unconfirmed_failure_hint")
+      : info.transient === true
+        ? t("chat-lines.api_transient")
+        : info.transient === false
+          ? t("chat-lines.api_permanent")
+          : "";
   if (accountRestricted) {
     reason = t("lib-api-errors.account_restricted");
     sub = t("chat-lines.api_permanent");

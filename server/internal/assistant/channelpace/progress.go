@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
+	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -68,11 +70,18 @@ func (p Progress) Show(ctx context.Context, took time.Duration, steps []string, 
 		return ""
 	}
 	text := channel.Split(progressText(p.l, took, steps, live), p.view.Capabilities.MaxText)[0]
+	ref := turnRef(&p.run) + ":progress"
 	if p.run.Ext[runMessageKey] != "" {
-		p.edit(ctx, text)
-		return ""
+		_, err := p.edit(ctx, text)
+		if botport.ChannelHold(p.view.ID, 0) == nil || !botcard.NotCard(err) {
+			return ""
+		}
+		if p.run.Ext["card_rebuilt"] != "" {
+			return noMessage
+		}
+		ref += ":replacement"
 	}
-	id, err := channelroute.SendCard(ctx, p.call, p.view, turnRef(&p.run)+":progress", text, p.run.ReplyTo, nil)
+	id, err := channelroute.SendCard(ctx, p.call, p.view, ref, text, p.run.ReplyTo, nil)
 	if err != nil {
 		p.logf("channels: %s: progress: %v", p.view.ID, err)
 	}
@@ -89,7 +98,7 @@ func (p Progress) Into(ctx context.Context, ref string, took time.Duration) func
 		_, files := params["files"]
 		// Only a send can return the receipt for work that outlives this turn.
 		if params["ref"] == ref && !pictures && !files && params["work_pending"] != true {
-			if p.edit(ctx, text) {
+			if ok, _ := p.edit(ctx, text); ok {
 				ended = true
 				return true
 			}
@@ -111,16 +120,16 @@ func (p Progress) End(ctx context.Context, took time.Duration) {
 // Fold says on the message that a later one gets the answer.
 func (p Progress) Fold(ctx context.Context) { p.edit(ctx, i18n.T(p.l, "assistant-feishu.folded")) }
 
-func (p Progress) edit(ctx context.Context, text string) bool {
+func (p Progress) edit(ctx context.Context, text string) (bool, error) {
 	message := p.run.Ext[runMessageKey]
 	if message == "" || message == noMessage || !p.Draws() {
-		return false
+		return false, nil
 	}
 	err := channelroute.EditMessage(ctx, p.call, p.view.ID, message, text)
 	if err != nil {
 		p.logf("channels: %s: progress: %v", p.view.ID, err)
 	}
-	return err == nil
+	return err == nil, err
 }
 
 // progressText is the time so far, the latest steps and the end of what is being written.

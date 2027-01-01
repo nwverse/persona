@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaAppCore
 import PersonaKit
 import PersonaWire
 #if canImport(UIKit)
@@ -26,6 +27,15 @@ final class TasksStore {
 
     var todos: [String: TodoItem] { todoStore.byID }
     var views: [String: TodoSummary] { todoStore.views }
+    nonisolated struct ConversationScope: Hashable, Sendable {
+        var group: String
+        var conversation: String
+        var manager: String?
+    }
+    /// Core summaries omit some relationships (including parent/child links). Keep the IDs the
+    /// server matched, without treating the conversation page as a replacement for the hub list.
+    private var relatedTasks: [ConversationScope: (membership: AssistantEntries.Membership, revision: UInt64)] = [:]
+    @ObservationIgnored private var recentScopes: [ConversationScope] = []
     /// `TodoStore.supersededFailedStarts(now:)` for `todos`, worked out once per list (#40471); nil when the list holds an
     /// id twice, where a set worked out from `todos` could differ, and the caller works it out as before.
     func supersededFailedStarts(now: Date) -> Set<String>? {
@@ -190,6 +200,8 @@ final class TasksStore {
         for task in loading.values { task.cancel() }
         loading = [:]
         viewStore.forget()
+        relatedTasks = [:]
+        recentScopes = []
         plans = [:]
         feeds = [:]
         taskCards = [:]
@@ -283,6 +295,11 @@ final class TasksStore {
     /// session id, so callers decide whether the conversation remains live on another retained reference.
     private func clearConversationState(_ conversation: String, group: String) {
         conversationGenerations[conversation, default: 0] &+= 1
+        recentScopes.removeAll { scope in
+            guard scope.conversation == conversation, scope.group == group else { return false }
+            relatedTasks[scope] = nil
+            return true
+        }
         loading[conversation]?.cancel()
         loading[conversation] = nil
         feeds[conversation] = nil
@@ -1038,10 +1055,146 @@ final class TasksStore {
         }
     }
 
-    /// The tasks belonging to the conversation (by origin, current supervisor, or direction), newest first.
-    func tasks(of conversation: String, shown: AssistantLists.Shown? = nil) -> [TodoItem] {
-        todoStore.scopedTodos(shown: shown)
-            .filter { AssistantEntries.belongsToConversation($0, conversation: conversation, everyTodo: false) }
+    func refreshConversationTasks(_ scope: ConversationScope, api: APIClient) async {
+        let conversation = scope.conversation
+        guard scope.group == api.group, scope.manager == nil || scope.manager == api.managerID else { return }
+        let ticket = generation
+        let window = conversationTicket(conversation)
+        let storeGeneration = todoStore.generation
+        func current() -> Bool {
+            !Task.isCancelled && generation == ticket && conversationTicket(conversation) == window
+                && storeGeneration == todoStore.generation && !isForgotten(conversation, group: scope.group)
+        }
+        await todoStore.waitForDiskCacheLoad()
+        // A replacement list, local edit or newer detail may land while paging. Never replay an
+        // older response over it, even when the Manager reused updated_at for another decision.
+        for _ in 0..<2 {
+            // Join an already running ledger sync. The empty operation cannot initiate a hub read.
+            if todoStore.activeReadRevision != nil { await todoStore.reads.refresh {} }
+            let held = (todoStore.indexRevision, todoStore.mutationRevision)
+            guard current(), let page = try? await api.conversationTasks(conversation), current() else { return }
+            guard held == (todoStore.indexRevision, todoStore.mutationRevision) else { continue }
+            let index = todoStore.byID, views = todoStore.views, interactions = todoStore.runtimeInteractions
+            let rows = todoStore.todos, viewRevision = todoStore.viewsRevision
+            let prepared = await Task.detached(priority: .userInitiated) {
+                Self.prepareConversation(page, conversation: conversation, api: api, index: index,
+                                         views: views, interactions: interactions, ledger: rows)
+            }.value
+            guard current() else { return }
+            guard todoStore.activeReadRevision == nil,
+                  held == (todoStore.indexRevision, todoStore.mutationRevision),
+                  viewRevision == todoStore.viewsRevision else { continue }
+            if let update = prepared.update {
+                // Update existing ledger rows in place. History-only rows stay in the index, outside
+                // the hub list, counts, ETag and persistence.
+                todoStore.hasConversationExtras = update.derived.index.count > update.rows.count
+                if update.overlap {
+                    todoStore.applyingPreparedLanding = true
+                    todoStore.todos = update.rows
+                    todoStore.applyingPreparedLanding = false
+                }
+                todoStore.adoptDerived(index: update.derived.index, quiet: update.derived.quiet,
+                                       taskFollowers: update.derived.taskFollowers)
+                todoStore.views = update.views
+            }
+            recentScopes.removeAll { $0 == scope }
+            recentScopes.append(scope)
+            if recentScopes.count > 16 { relatedTasks[recentScopes.removeFirst()] = nil }
+            relatedTasks[scope] = (prepared.membership, todoStore.todosRevision)
+            return
+        }
+    }
+
+    private nonisolated struct ConversationUpdate: Sendable {
+        var rows: [TodoItem]
+        var derived: TodoStore.PreparedLanding.Derived
+        var views: [String: TodoSummary]
+        var overlap: Bool
+    }
+
+    private nonisolated static func prepareConversation(
+        _ page: (rows: [TodoItem], core: Bool, views: [String: TodoSummary]), conversation: String, api: APIClient,
+        index: [String: TodoItem], views: [String: TodoSummary], interactions: [Interaction], ledger: [TodoItem]
+    ) -> (membership: AssistantEntries.Membership, update: ConversationUpdate?) {
+        let legacyIDs = page.core ? nil : Self.legacyConversationIDs(page.rows, conversation, manager: api.managerID)
+        var membership = AssistantEntries.Membership(authoritative: page.core)
+        var incoming: [TodoItem] = []
+        var routes: [String: TaskRouteFeatures] = [:]
+        for var item in page.rows {
+            item.manager = item.manager ?? api.managerID
+            guard api.managerID == nil || item.manager == api.managerID else { continue }
+            if let owner = index[item.id]?.manager, let manager = item.manager, owner != manager { continue }
+            // A legacy Manager can silently ignore the filter. Only trust relations its rows prove.
+            let direct = AssistantEntries.belongsToConversation(item, conversation: conversation)
+            guard legacyIDs?.contains(item.id) != false, membership.ids.insert(item.id).inserted else { continue }
+            if !direct { membership.indirect[item.id] = item.updatedAt ?? .distantPast }
+            if let cached = index[item.id] {
+                let before = cached.updatedAt ?? .distantPast, after = item.updatedAt ?? .distantPast
+                guard after > before || (after == before && page.core
+                    && TodoItem.coreWaitingStateAdvanced(previous: cached, summary: item)) else { continue }
+            }
+            routes[item.id] = api.taskRouteFeatures
+            incoming.append(item)
+        }
+        guard !incoming.isEmpty else { return (membership, nil) }
+        let result = TodoStore.prepareCoreRows(incoming, previousByID: index, previousViews: views,
+            pageViews: page.views, routesByID: routes, interactions: interactions)
+        var next = index, nextViews = views
+        for item in result.rows {
+            next[item.id] = item
+            nextViews[item.id] = result.views[item.id]
+        }
+        var rows = ledger
+        var overlap = false
+        for i in ledger.indices where routes[ledger[i].id] != nil {
+            if let row = next[ledger[i].id] {
+                rows[i] = row
+                overlap = true
+            }
+        }
+        let derived = TodoStore.PreparedLanding.Derived(index: next, quiet: QuietTasks(rows),
+                                                       taskFollowers: TodoStore.taskFollowers(rows))
+        return (membership, ConversationUpdate(rows: rows, derived: derived, views: nextViews, overlap: overlap))
+    }
+
+    /// Legacy hubs may ignore the query. Match direct links and only the one-hop relationships
+    /// the returned rows prove, including children and unowned containers on a different page.
+    private nonisolated static func legacyConversationIDs(_ rows: [TodoItem], _ chat: String, manager: String?) -> Set<String> {
+        let local = rows.filter { manager == nil || $0.manager == nil || $0.manager == manager }
+        let index = TodoStore.index(local)
+        let direct = Set(local.filter {
+            $0.linkedConversationID == chat || AssistantEntries.belongsToConversation($0, conversation: chat)
+        }.map(\.id))
+        let isDirection = local.contains { $0.effectiveDirectionID == chat || $0.directionID == chat }
+        var result = direct
+        for child in local {
+            guard let parentID = child.partOf, let parent = index[parentID],
+                  (child.manager ?? manager) == (parent.manager ?? manager) else { continue }
+            let direction = child.effectiveDirectionID ?? child.directionID
+            let parentDirection = parent.effectiveDirectionID ?? parent.directionID
+            if direct.contains(parentID), direction == nil || direction == chat || (!isDirection && direction == parentDirection) {
+                result.insert(child.id)
+            }
+            if direct.contains(child.id), (parent.origin ?? "").isEmpty, (parent.linkedConversationID ?? "").isEmpty,
+               (parent.supervision?.supervisor ?? "").isEmpty, parentDirection == nil {
+                result.insert(parentID)
+            }
+        }
+        return result
+    }
+
+    func membership(for scope: ConversationScope) -> AssistantEntries.Membership {
+        guard let page = relatedTasks[scope] else { return .init() }
+        var membership = page.membership
+        if page.revision != todoStore.todosRevision { membership.authoritative = false }
+        return membership
+    }
+
+    /// The tasks belonging to the conversation, newest first.
+    func tasks(of conversation: String, shown: AssistantLists.Shown? = nil, group: String = "") -> [TodoItem] {
+        let membership = membership(for: .init(group: group, conversation: conversation, manager: shown?.manager))
+        return todoStore.scopedTodos(shown: shown)
+            .filter { membership.contains($0, conversation: conversation) }
             .sorted { ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast) }
     }
 

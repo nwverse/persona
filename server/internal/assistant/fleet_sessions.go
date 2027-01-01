@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
@@ -50,6 +51,8 @@ import (
 
 // conversationAttention gets the main conversation's unread cache on first use, including for a zero-value Service
 // built by a test.
+type approvalEndHandledKey struct{}
+
 func (s *Service) conversationAttention() *convattention.Component {
 	if c := s.convAttention.Load(); c != nil {
 		return c
@@ -284,10 +287,10 @@ func (s *Service) turnEndSeen(ctx context.Context, machine string, sess proto.Se
 	// A new assistant conversation is named after its first turn; a task from one may be done. After the items of the turn (a channel's answer is read from them). Advance approval clarification turn state synchronously inside inOrder so a delayed TurnEnded goroutine (for example blocked in A2AReady) cannot race out of order against a subsequent turn-start.
 	endCtx := context.WithValue(context.WithValue(ctx, supervisionEndKey{}, end), approvalEndHandledKey{}, true)
 	after(func() {
-		tells := s.fleet.cards.TurnEnded(ref.MachineID, ref.SessionID, s.approvalWindows())
+		tells := s.fleet.cards.TurnEnded(ref.MachineID, ref.SessionID, approvaldurable.Windows(resolvePortFor(s), approvalInitialWait, approvalStaleNoticeAfter))
 		go func() {
 			for _, ix := range tells {
-				s.show(ix)
+				s.ShowCard(ix)
 			}
 			s.TurnEnded(endCtx, ref)
 		}()
@@ -679,7 +682,6 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 				publishedUnknownTags = true
 			}
 			list[i].SetListedInAgents(v.ListedInAgents && list[i].Space == "" && list[i].Origin != conversationhistory.OriginAside)
-			fleetinventory.RestoreAsideParent(&list[i])
 			models.PrepareAssistantModel(&list[i], v.ModelPick)
 			fleetinventory.ApplyQueuedAndUndelivered(&list[i], v.Queued, v.Undelivered)
 			fleetstate.ClearStoppedAgentFromAssistant(&list[i])
@@ -747,6 +749,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	s.decorateSubagents(context.Background(), machine, list)
 	s.models().DecorateReportedModels(context.Background(), list)
 	fleetinventory.BackfillSpawnParents(machine, list, s.sameMachine, s.canonical)
+	fleetinventory.RestoreAsideParents(list, complete)
 	s.decorateTodos(machine, list)
 	if len(list) > 0 && s.supervisedQuietUnreadEnabled() {
 		fleetinventory.ApplySupervisedQuietUnread(machine, list, s.supervisedSessionDigested)

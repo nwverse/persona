@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -295,12 +297,6 @@ func listenTestRuntime(ctx context.Context, rh *RuntimeHost) error {
 	return nil
 }
 
-func lookupTestRuntime(reg *runtimeRegistry, id string) *runtimeConn {
-	reg.mu.Lock()
-	defer reg.mu.Unlock()
-	return reg.byRuntime(id)
-}
-
 // sharedHost is a resident node's runtime host on a short temp socket, listening until the test ends.
 func sharedHost(t *testing.T) *RuntimeHost {
 	t.Helper()
@@ -436,18 +432,11 @@ func (f *fakeRuntime) drivenSessions() []string {
 	return slices.Clone(f.driven)
 }
 
-// W10-1e2 closure batch 2 (Refs #33387).
-
-// W10-1e2 closure batch 2 (Refs #33387).
-
 func newNodeTestRuntime(n *Node, path string) *RuntimeHost {
 	rh := NewRuntimeHost(n.Version, n.dir, path)
 	rh.logger, rh.autoCompanions = n.logger, n.autoCompanions
 	if n.runtimes != nil {
 		rh.reg = n.runtimes
-	}
-	if rh.reg.logf == nil && n.logger != nil {
-		rh.reg.logf = n.logger.Printf
 	}
 	return rh
 }
@@ -541,8 +530,8 @@ func (r *runtimeRepo) manageAnswers(t *testing.T, archiveErr error) {
 				return nil, archiveErr
 			}
 			for _, w := range r.n.runtimeWorkspaces() {
-				if w.ID == str(p["workspace_id"]) && w.Owned {
-					if _, err := git(context.Background(), r.repo, "worktree", "remove", "--force", w.Cwd); err != nil {
+				if w.ID() == str(p["workspace_id"]) && w.Owned() {
+					if _, err := git(context.Background(), r.repo, "worktree", "remove", "--force", w.Cwd()); err != nil {
 						return nil, err
 					}
 				}
@@ -563,13 +552,12 @@ func (r *runtimeRepo) tellSessions(t *testing.T, sessions ...map[string]any) {
 	_ = r.rt.peer.Notify("runtime.sessions", map[string]any{"sessions": list})
 	h, _, _ := r.n.runtimeEngine(proto.EnginePaseo)
 	waitFor(t, "the sessions", func() bool {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if len(h.sessions) != len(sessions) {
+		rows := h.Rows()
+		if len(rows) != len(sessions) {
 			return false
 		}
 		for i, s := range sessions {
-			if h.sessions[i].SessionID != s["session_id"] || h.sessions[i].Status != s["status"] || h.sessions[i].Starting != (s["starting"] == true) {
+			if rows[i].SessionID != s["session_id"] || rows[i].Status != s["status"] || rows[i].Starting != (s["starting"] == true) {
 				return false
 			}
 		}
@@ -591,11 +579,11 @@ type runtimeRepo struct {
 // W10-1e2 universal callers of test-only methods on shared/production types (Refs #33387).
 
 // runtimeWorkspaces is every workspace of the machine's engine runtimes (tests).
-func (n *Node) runtimeWorkspaces() []runtimeWorkspace {
+func (n *Node) runtimeWorkspaces() []runtimeowner.Workspace {
 	runtimes, _ := n.catalogRuntimes()
-	var out []runtimeWorkspace
+	var out []runtimeowner.Workspace
 	for _, h := range runtimes {
-		out = append(out, h.workspacesCopy()...)
+		out = append(out, h.WorkspacesCopy()...)
 	}
 	return out
 }
@@ -610,9 +598,7 @@ func runModelWithNode(t *testing.T, n *Node, p proto.ModelRunParams) (any, error
 
 // runtimeGone: no connection of runtime rt is left.
 func runtimeGone(n *Node, rt string) bool {
-	n.runtimes.mu.Lock()
-	defer n.runtimes.mu.Unlock()
-	return n.runtimes.byRuntime(rt) == nil
+	return n.runtimes.Runtime(rt) == nil
 }
 
 func setModel(t *testing.T, n *Node, id, model string) error {
@@ -650,14 +636,14 @@ func runtimeCompactFixture(t *testing.T) (*Node, *fakeRuntime, func(string, int6
 }
 
 // listNode is a node with one connected runtime and nothing else to list: no engine, no running Claude, no Codex.
-func listNode(tb testing.TB) (*Node, *runtimeConn) {
+func listNode(tb testing.TB) (*Node, *runtimeowner.Conn) {
 	tb.Helper()
 	n, _ := testNode(tb)
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = newRuntimeDir()
 	testConfigDirs(n, nil)
 	n.transcriptMetaCache.ClearMetaAndScans()
 	resetSettingsBook(n)
-	return n, n.runtimes.add(nil)
+	return n, linkRuntime(tb, n.runtimes, nil, 0, runtimewire.Hello{})
 }
 
 // listID is the fixtures' session id number i.

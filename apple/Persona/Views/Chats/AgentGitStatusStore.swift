@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// The repository status behind an Agent menu. Keyed by the session and its directory, not by

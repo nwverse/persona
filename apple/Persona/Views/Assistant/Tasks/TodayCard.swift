@@ -1,4 +1,5 @@
 import EventKit
+import PersonaWire
 import SwiftUI
 
 // The top of the day in the main conversation (docs/assistant/unified-entry.md「Chat structure」): a line with the date, and the
@@ -309,6 +310,7 @@ extension ChatLines {
         case .userImages(_, let items), .recaps(_, let items): items.first?.ts
         case .apiError(let item, _, _): item.ts
         case .feed(let f): f.at
+        case .supervision, .backgroundGroup, .backgroundFold: inputTime(line)
         default: nil
         }
     }

@@ -32,7 +32,7 @@ approval classifier. To align an unattended Paseo profile, use its actual model 
 `--permission-mode bypassPermissions` only when that profile enables automatic acceptance.
 
 Run this alongside the node, with the same operating-system account and environment. A service manager can keep it
-running; reconnecting to the node is automatic. Stopping it stops its Grok process. A restart rediscovers native Grok
+running; reconnecting to the node is automatic. Stopping it stops its Grok processes. A restart rediscovers native Grok
 conversations in Persona's assistant and health directories, including manager-scoped directories, and resumes them
 under the same `grok-chat-<native-id>` IDs.
 
@@ -67,20 +67,50 @@ Private context is sent before the prompt and removed from displayed native hist
 phone's existing permission cards; plan mode denies writes, and shell commands belonging to Persona's command gates
 must use their corresponding Persona tools even in bypass mode. Native Grok transcripts remain the durable source.
 An atomic, owner-only `persona-runtime.json` beside each native transcript keeps the companion's permission mode,
-assistant ownership, whether a terminal held the conversation (`terminal`), and the last turn's error with a prompt
-fingerprint. Its presence is what makes a conversation outside the assistant's directories the companion's to list. It
-contains no prompt text or credentials and
-is removed with the native session. This is provider-owned runtime metadata; Persona server state remains in Postgres.
+assistant ownership, whether a terminal held the conversation (`terminal`), a digest of the expected system message
+for chats that have received a policy, and the last turn's error with a prompt fingerprint. Its presence is what makes a
+conversation outside the assistant's directories the companion's to list. It contains no prompt text or credentials
+and is removed with the native session. This is provider-owned runtime metadata; Persona server state remains in Postgres.
 Conversations from an older companion without metadata use default approval until their persisted Persona mode is
 applied, and do not claim the new-chat default as their observed permission mode.
 
-Validation:
+## Task follow-up instructions (#52198)
+
+Each Assistant conversation runs its own `grok agent --no-leader stdio` worker. The companion reports that worker's
+PID to the node, clears it on retirement and gives each conversation a separate MCP credential. Ordinary Agents and
+launcher checks use the shared client. Workers use the configured Grok home and its existing authentication and native
+history. No login files are copied, and the companion never writes shared workspace or global rules.
+
+On POSIX systems the companion offers `caps.supervision_policy` only for Grok Build `1.0.122 (6601fc1d2a9d)` after
+checking the CLI build, the ACP shell version and hooks, and the effective system message in a disposable session.
+The probe uses the configured account to create and cold-load a session without sending a prompt. It verifies both
+the rendered `system_prompt.txt` and the first system record of `chat_history.jsonl` on creation, replacement and
+clearing. `grok inspect --json` describes discovered configuration but cannot verify those ACP messages.
+A rule in the Grok home's `rules/` directory appears in that inventory but reached the test model as user text.
+Unsupported builds and failed probes leave ordinary chats available. Policy requests fail with `assistant_supervision_runtime`.
+
+The pinned CLI appends `session/new`'s `_meta.rules` at system level, including across compaction. Changing
+`rules` on load has no effect. An idle change therefore stops the worker and cold-loads the **same** native
+session with `_meta.systemPromptOverride`, keeping the exact native base and replacing only the companion's suffix.
+The model keeps its history, so no native rotation or context reset is advertised. Busy changes return `busy`.
+An explicit empty string or session close restores the base. The companion keeps its digest after demotion to
+detect stale rules on queued turns and restarts. A replacement worker gets its PID binding only after verified load.
+An idle send is acknowledged and displayed after the prompt write succeeds. A queued receipt confirms queueing only.
+Before dispatch the companion refuses a missing or mismatched system message. Policy never enters the user prompt or Persona metadata.
+Grok owns the native transcript and any historical compaction checkpoints. Clearing changes the active system
+message and does not erase historical records.
+
+## Validation
 
 ```sh
 npm --prefix integrations/grok test
+GROK_CONTRACT_BIN=/absolute/path/to/grok node --test integrations/grok/e2e/supervision.test.mjs
 GROK_LIVE=1 GROK_BIN=/absolute/path/to/grok GROK_MODEL=<model-id> GROK_EFFORT=<level> \
   node integrations/grok/e2e/live.mjs
 ```
+
+The optional supervision contract runs the pinned CLI with a temporary home, synthetic authentication and a loopback
+model. It inspects actual request roles across parallel conversations, compaction, restart, role change and clearing.
 
 The opt-in live check makes real model requests through an isolated fake node. It verifies model/effort, a scoped Persona
 MCP call, hidden context, native renaming, a follow-up, restart/resume with the renamed title, a denied write in plan

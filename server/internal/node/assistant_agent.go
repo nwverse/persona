@@ -117,7 +117,7 @@ func (n *Node) conversationAgent(id string) string {
 	if n.isCursorACPSession(id) {
 		return cursorAgent
 	}
-	path := n.transcriptPath(id)
+	path := n.TranscriptPath(id)
 	rollout := strings.HasPrefix(filepath.Base(path), "rollout-")
 	if path != "" && (codexdesktop.PathWithin(path, n.traexHome()) ||
 		rollout && strings.HasPrefix(strings.ToLower(readCodexOriginIn(path, nil).Originator()), "traex")) {
@@ -136,7 +136,7 @@ func (n *Node) conversationAgent(id string) string {
 	}
 	switch {
 	case path == "":
-		if _, known := n.codexSource(id); known || strings.HasPrefix(id, "c0de-") {
+		if _, known := n.codexPool.Source(id); known || strings.HasPrefix(id, "c0de-") {
 			return "codex"
 		}
 		return ""

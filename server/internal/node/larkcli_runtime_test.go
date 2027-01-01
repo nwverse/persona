@@ -21,7 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -66,7 +65,7 @@ func runtimeCLIRig(t *testing.T, mode string, space, remote bool) (*Node, *fakeH
 		t.Fatal(err)
 	}
 	writeExecutable(t, filepath.Join(cwd, "lark-cli"), "#!/bin/sh\nexec "+shellQuote(exe)+" -test.run '^TestLarkCLIShimProcess$' -- lark-cli-run -- \"$@\"\n")
-	gp := n.gates()
+	gp := n.commandLink().Proxy()
 	base, err := gp.OpenSession("lark-cli", testThread, space, remote)
 	if err != nil {
 		t.Fatal(err)
@@ -94,7 +93,7 @@ func TestLarkCLIRuntimeReadScript(t *testing.T) {
 	// a literal dollar sign in actual argv that is data rather than shell expansion.
 	script := "import subprocess,json\n" + strings.Repeat("# local data processing\n", 29) + "subprocess.run(['lark-cli','api','GET','/open-apis/docx/v1/documents/example?text=$value'],check=True)\n"
 	command := "python3 - <<'PY'\n" + script + "PY"
-	decision, _, err := n.larkCheck(context.Background(), testThread, cwd, command, proto.Interaction{SessionID: testThread, Cwd: cwd})
+	decision, _, err := n.commandGate().Check(context.Background(), testThread, cwd, command, proto.Interaction{SessionID: testThread, Cwd: cwd})
 	if err != nil || decision != "" || len(hub.interactions()) != 0 {
 		t.Fatalf("script was checked before argv: decision=%q err=%v cards=%d", decision, err, len(hub.interactions()))
 	}
@@ -109,7 +108,7 @@ func TestLarkCLIRuntimeSendScript(t *testing.T) {
 	n, hub, cwd, base, calls := runtimeCLIRig(t, proto.ModeDefault, false, false)
 	script := "import subprocess\nsubprocess.run(['lark-cli','im','+messages-send','--as','user','--text','hello $literal'],check=True)\n"
 	command := "python3 - <<'PY'\n" + script + "PY"
-	if d, _, err := n.larkCheck(context.Background(), testThread, cwd, command, proto.Interaction{SessionID: testThread, Cwd: cwd}); d != "" || err != nil || len(hub.interactions()) != 0 {
+	if d, _, err := n.commandGate().Check(context.Background(), testThread, cwd, command, proto.Interaction{SessionID: testThread, Cwd: cwd}); d != "" || err != nil || len(hub.interactions()) != 0 {
 		t.Fatalf("premature script card: %q %v", d, err)
 	}
 	err := runRuntimeScript(t, cwd, base, script)
@@ -131,7 +130,7 @@ func TestLarkCLIReadonlySocket(t *testing.T) {
 	})
 	// Even an upstream read rating must not authorize downloads or exports.
 	writeExecutable(t, n.policyConfig().CLI.Bin, "#!/bin/sh\ncase \"$*\" in\n*' --help') echo 'Risk: read';;\n*) echo \"$*\" >> "+shellQuote(calls)+";;\nesac\n")
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = newRuntimeDir()
 	if _, err := n.listenOnce(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -169,33 +168,30 @@ func TestLarkCLIReadonlySocket(t *testing.T) {
 	hookPeerPID = old
 	const id = "agy-socket-worker"
 	recordtest.Put(n.state, id, recordtest.Row{Launcher: agyAgent, RuntimeAssistant: true, Guest: []string{"meeting_say"}, GuestKind: sessionassistant.GuestMeeting})
-	h := n.runtimes.add(nil)
-	h.ready, h.pid, h.procID = true, os.Getppid(), osproc.Identify(os.Getppid())
-	h.hello.Runtime, h.hello.Agent, h.hello.Caps.Assistant, h.hello.Caps.GuestIsolation = agyRuntimeID, agyAgent, true, true
-	saidHello(h)
-	h.attestedPIDs = map[string]attestedWorker{id: {pid: os.Getpid(), procID: osproc.Identify(os.Getpid())}}
-	h.assistantPIDs = map[string]int{id: os.Getpid()}
+	h := linkAgy(t, n.runtimes, os.Getppid(), "", "guest")
+	attestWorker(t, n.runtimes, h, id, os.Getpid())
 	run("--version", false)
 	recordtest.Put(n.state, id, recordtest.Row{Launcher: agyAgent, RuntimeAssistant: true})
-	n.runtimes.demoteAttestedWorker(h, id)
+	n.runtimes.DemoteAttestedWorker(h, id)
 	run("--version", false)
 }
 
 func TestLarkCLIReadonlyStaleProof(t *testing.T) {
 	n, _, _, _, _ := runtimeCLIRig(t, proto.ModeDefault, false, false)
-	n.observeAssistantLarkTransport()
-	cfg, gen := n.policyConfig(), n.policy.Snapshot().Generation()
-	allowed := func() bool { return n.larkCLIReadonlyReply(t.Context(), cfg, gen, cfg.CLI.Bin).Allow }
+	n.commands.Observe(n.peer)
+	cfg, gen := n.policyConfig(), n.commands.Policy().Snapshot().Generation()
+	allowed := func() bool { return n.commandLink().ReadonlyCLIReply(t.Context(), cfg, gen, cfg.CLI.Bin).Allow }
 	if !allowed() {
 		t.Fatal("current proof rejected")
 	}
-	n.policy.Invalidate()
+	n.commands.Policy().Invalidate()
 	n.setPolicy(n.policyConfig(), time.Now())
 	if allowed() {
 		t.Fatal("old generation accepted after refresh")
 	}
-	gen = n.policy.Snapshot().Generation()
-	n.observeAssistantLarkTransportState(n.larkCfgTransport+1, false)
+	gen = n.commands.Policy().Snapshot().Generation()
+	epoch, _ := n.peer.TransportEpoch()
+	n.commands.ObserveTransport(epoch+1, false)
 	if allowed() {
 		t.Fatal("transport change accepted")
 	}
@@ -281,8 +277,8 @@ func TestLarkCLIRuntimeShimBypasses(t *testing.T) {
 
 func TestLarkCLIRuntimeLeaseRevocation(t *testing.T) {
 	n, hub, cwd, base, calls := runtimeCLIRig(t, proto.ModeBypass, false, false)
-	n.gates().ReleaseSession(testThread)
-	if n.gateOwner().Existing().AsksLarkCLI(testThread) {
+	n.commandLink().Proxy().ReleaseSession(testThread)
+	if n.commands.Proxies().Existing().AsksLarkCLI(testThread) {
 		t.Fatal("released session still defers static checks")
 	}
 	if err := runRuntimeScript(t, cwd, base, "import subprocess\nsubprocess.run(['lark-cli','api','GET','/documents/example'],check=True)\n"); err == nil {
@@ -301,11 +297,11 @@ func TestLarkCLIRuntimePreparedEnvironment(t *testing.T) {
 	bin := writeExecutable(t, filepath.Join(dir, "lark-cli"), "#!/bin/sh\necho \"$LARKSUITE_CLI_PROFILE $*\"\n")
 	n := &Node{dir: t.TempDir(), bin: "personad"}
 	n.setPolicy(proto.AssistantLark{CLI: &proto.LarkCLI{Bin: bin, Profile: "work"}}, time.Now())
-	t.Setenv("PATH", t.TempDir())
-	env, release, _ := n.assistantRuntimeEnv(cwd, testThread)
+	installTestToolPath(t, t.TempDir())
+	env, release, _ := n.commandLaunch().Runtime(cwd, testThread)
 	defer release()
-	defer n.gates().Close()
-	if _, ok := lookupEnv(env, "PERSONA_LARK_CLI_GATE"); ok || n.gateOwner().Existing().AsksLarkCLI(testThread) {
+	defer n.commandLink().Proxy().Close()
+	if _, ok := lookupEnv(env, "PERSONA_LARK_CLI_GATE"); ok || n.commands.Proxies().Existing().AsksLarkCLI(testThread) {
 		t.Fatal("unexpected runtime CLI lease")
 	}
 	cmd := exec.Command("/bin/sh", "-ec", "lark-cli docs get; LARKSUITE_CLI_PROFILE=other lark-cli docs get; lark-cli --profile custom docs get")
@@ -339,7 +335,7 @@ func TestLarkCLIRuntimeKeepsIdentifiedStaticDeny(t *testing.T) {
 	n.editPolicy(func(c *proto.AssistantLark) {
 		c.Rules = []proto.LarkRule{{Method: "GET", Path: "/documents/**", Action: "deny"}}
 	})
-	decision, _, err := n.larkCheck(context.Background(), testThread, cwd, "lark-cli api GET /documents/example", proto.Interaction{SessionID: testThread, Cwd: cwd})
+	decision, _, err := n.commandGate().Check(context.Background(), testThread, cwd, "lark-cli api GET /documents/example", proto.Interaction{SessionID: testThread, Cwd: cwd})
 	if err != nil || decision != "deny" || len(hub.interactions()) != 0 {
 		t.Fatalf("identified deny lost before deferral: %q %v", decision, err)
 	}

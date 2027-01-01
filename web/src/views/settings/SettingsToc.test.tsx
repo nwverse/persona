@@ -516,7 +516,6 @@ describe("SettingsToc integration with real Settings pages", () => {
         return Promise.resolve(json({
           manager: "assistant",
           default_permission_mode: "default",
-          readonly_mode: "sandbox",
           main_tasks_quiet: true,
           main_background_folded: true,
           fold_routine_relay_replies: false,
@@ -616,7 +615,7 @@ describe("SettingsToc integration with real Settings pages", () => {
     ]) {
       expect(host.querySelector(`[data-settings-group="${anchor}"]`), `missing group anchor ${anchor}`).not.toBeNull();
     }
-    for (const rowAnchor of ["routines", "quiet-tasks", "start-requested", "default-permissions", "readonly-mode"]) {
+    for (const rowAnchor of ["routines", "quiet-tasks", "start-requested", "default-permissions"]) {
       expect(host.querySelector(`[data-settings-row="${rowAnchor}"]`), `missing row anchor ${rowAnchor}`).not.toBeNull();
     }
   });

@@ -20,9 +20,9 @@ import (
 // are never blocked. The rules set to Hide are the manager's alone: the node is not told of them. The patterns and their
 // matcher live in the machineops ClaudeDirs owner; this file keeps the session-level exemptions and the on-disk fallback.
 
-// sessionBlocked: the session is kept out by a blocked Agent folder, with the exemptions the list makes (the assistant's
+// Blocked: the session is kept out by a blocked Agent folder, with the exemptions the list makes (the assistant's
 // conversations, the sessions the hub keeps). cwd is the session's working folder as the caller knows it.
-func (n *Node) sessionBlocked(sid, cwd string) bool {
+func (n *Node) Blocked(sid, cwd string) bool {
 	if n.herdrSessionIDBlocked(sid) {
 		return true
 	}
@@ -44,14 +44,14 @@ func (n *Node) restBlocked(id, cwd string, keep map[string]bool) bool {
 		(n.claudeDirsOwner().PathBlocked(cwd) || !keep[id] && !n.isAssistantSession(id))
 }
 
-// runtimeSessionBlocked is sessionBlocked for a session a runtime package runs: cwd as the runtime gave it, else its row's.
+// runtimeSessionBlocked is Blocked for a session a runtime package runs: cwd as the runtime gave it, else its row's.
 func (n *Node) runtimeSessionBlocked(sid, cwd string) bool {
 	if cwd == "" && n.runtimes != nil {
-		if row, _, ok := n.runtimes.rowOf(sid); ok {
+		if row, _, ok := n.runtimes.RowOf(sid); ok {
 			cwd = row.Cwd
 		}
 	}
-	return n.sessionBlocked(sid, cwd)
+	return n.Blocked(sid, cwd)
 }
 
 // sessionCwd is the working folder of session sid as the node knows it without reading a transcript: its live agent's,
@@ -64,7 +64,7 @@ func (n *Node) sessionCwd(sid string) string {
 		return a.Cwd
 	}
 	if n.runtimes != nil {
-		if row, _, ok := n.runtimes.rowOf(sid); ok && row.Cwd != "" {
+		if row, _, ok := n.runtimes.RowOf(sid); ok && row.Cwd != "" {
 			return row.Cwd
 		}
 	}
@@ -186,11 +186,7 @@ func (h claudeDirHost) SaveBlockedAgentDirs(patterns []string) {
 	h.n.saveBlockedAgentDirs(patterns)
 }
 
-func (h claudeDirHost) InvalidateOfflineCache() {
-	offlineCache.Lock()
-	offlineCache.at = time.Time{}
-	offlineCache.Unlock()
-}
+func (h claudeDirHost) InvalidateOfflineCache() { forgetOfflineScan() }
 
 var (
 	_ machineops.ClaudeDirEnvironment  = claudeDirHost{}

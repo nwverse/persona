@@ -9,6 +9,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	previewlocal "github.com/nwverse/persona/server/internal/node/preview/local"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 )
 
 func writeLaunch(t *testing.T, dir, body string) string {
@@ -78,13 +81,13 @@ func TestPreviewStartRunsTheEntryInATab(t *testing.T) {
 // n to tell the id from a terminal host's (no socket: nothing here calls it).
 func paseoWorkspaceOn(n *Node, id, dir string) {
 	if n.runtimes == nil {
-		n.runtimes = newRuntimeRegistry()
+		n.runtimes = newRuntimeDir()
 	}
-	h := n.runtimes.add(nil)
-	h.mu.Lock()
-	h.ready, h.hello.Runtime, h.hello.Caps.Workspaces = true, paseoRuntimeID, true
-	h.workspaces = []runtimeWorkspace{{ID: id, Cwd: dir, Kind: workspaceCheckout}}
-	h.mu.Unlock()
+	h := n.runtimes.Open(runtimeowner.OpenConn{})
+	hello := runtimewire.Hello{Runtime: paseoRuntimeID}
+	hello.Caps.Workspaces = true
+	_, _, _ = n.runtimes.RegisterHello(h, hello, nil, nil)
+	n.runtimes.SetWorkspaces(h, []runtimeowner.Workspace{runtimeowner.NewWorkspace(id, dir, runtimeowner.WorkspaceCheckout)})
 }
 
 // herdrSpaces is herdr with workspace w1 in other and w2 in proj, as the layout (session.snapshot) and as the list the
@@ -151,7 +154,7 @@ func TestPreviewStartWithNoTerminalEngine(t *testing.T) {
 	writeLaunch(t, cwd, `{"configurations": [{"name": "web", "runtimeExecutable": "npm", "runtimeArgs": ["run", "dev"], "port": 5173}]}`)
 	paseoWorkspaceOn(n, "wks_1", cwd)
 	_, err := request(t, n, "preview.start", map[string]any{"cwd": cwd, "name": "web", "workspace": "wks_1", "kind": "paseo"})
-	if rpcCode(err) != previewlocal.CodeNoTerminal {
-		t.Fatalf("no terminal engine: %v (code %q)", err, rpcCode(err))
+	if runtimeextras.RPCCode(err) != previewlocal.CodeNoTerminal {
+		t.Fatalf("no terminal engine: %v (code %q)", err, runtimeextras.RPCCode(err))
 	}
 }

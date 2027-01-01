@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
@@ -58,13 +59,15 @@ func (s *Service) checkRolePipelineMachine(ctx context.Context, t PlanTask, mach
 			return err
 		}
 	}
-	return s.checkRolePipelineStages(ctx, t, pipe.Stages, machine, checkPresence, allowOffline)
+	return s.checkRolePipelineStages(ctx, t, pipe, machine, checkPresence, allowOffline)
 }
-func (s *Service) checkRolePipelineStages(ctx context.Context, t PlanTask, stages []assistantwire.RolePipelineStage, machine string, checkPresence, allowOffline bool) error {
+func (s *Service) checkRolePipelineStages(ctx context.Context, t PlanTask, p *assistantwire.RolePipeline, machine string, checkPresence, allowOffline bool) error {
 	if m, ok := s.machineByName(ctx, machine); ok {
 		machine = m.ID
 	}
-	return s.models().PipelineStageCompatibility(ctx, s.planTaskLaunchReq(ctx, &t), stages, machine, checkPresence, allowOffline)
+	req := s.planTaskLaunchReq(ctx, &t)
+	req.Draft.PipelineReview = rolepipeline.MayReviewOnInstructions(p) && s.trustsTaskReviews(ctx, &t)
+	return s.models().PipelineStageCompatibility(ctx, req, p.Stages, machine, checkPresence, allowOffline)
 }
 func (s *Service) dispatchRolePipelineForTodo(ctx context.Context, todoID string) {
 	if p, err := s.loadRolePipeline(ctx, todoID); s.rolePipelineOn(ctx) && err == nil && p != nil {
@@ -389,55 +392,63 @@ func (s *Service) bindRoleStageSession(ctx context.Context, todoID string, sessi
 func (s *Service) resolveRoleWorker(ctx context.Context, t Todo, d assistantwire.LaunchDraftInput, confirmed *PlanTask) (assistantwire.ResolvedLaunchWire, *models.TierPick, error) {
 	ctx = s.withVisitorOrigin(ctx, t.Origin)
 	ceiling, source := s.callerCapabilityCeiling(ctx, s.conversationMachine(ctx, t.Origin, ""), t.Origin, true)
+	d.PipelineReview = d.PipelineReview && s.trustsReviews(ctx, t.Origin, t.InboxItem, rolepipeline.Starting(ctx))
 	var fit models.StartAgent
 	resolved, pick, err := s.models().ResolveTaskPlacement(ctx, models.LaunchResolveReq{OutAgent: &fit, Draft: d, DraftFn: launchadapt.DraftFromTaskPlan, TaskDispatch: true, EntryPoint: "task_plan", FailClosedReadonly: true, Caller: assistantwire.LaunchCallerInput{Ceiling: ceiling, CeilingSource: source, Outbound: "allowed"}})
 	if err != nil {
 		return resolved, nil, err
 	}
-	if d.ReadonlyWork { // its message says so; a role that is only limited to plan is not told, so nothing loosens it
-		resolved = resolved.WithReadonlyMode(s.followupReadonlyMode(ctx, t))
+	if d.ReadonlyWork {
+		resolved = rolepipeline.TaskReadonlyMode(resolved, func() bool { return s.ownerApprovedTodo(ctx, t) }, func() string { return "" })
 	}
-	if !d.ReadonlyWork && d.LegacyPermissionMode != "" && (resolved.EffectiveLegacyMode() != d.LegacyPermissionMode || !fit.SupportsPermissionMode(d.LegacyPermissionMode) || resolved.Capability == "readonly") {
-		return resolved, nil, permconfirm.ErrExecutionPermissionChanged
-	}
-	if confirmed != nil {
-		m, ok := s.device(ctx, d.Machine)
-		if !ok {
-			return resolved, nil, permconfirm.ErrExecutionPermissionChanged
+	tp := agentdelivery.CopyOrZero(pick)
+	if err := rolepipeline.CheckResolvedWorker(d, &resolved, fit.SupportsPermissionMode, permconfirm.ErrExecutionPermissionChanged, func() error {
+		if confirmed == nil {
+			return nil
 		}
-		if err := s.checkReplacement(ctx, confirmed, m, resolved, fit, d.Workdir); err != nil {
-			return resolved, nil, err
+		if m, ok := s.device(ctx, d.Machine); ok {
+			return s.checkReplacement(ctx, confirmed, m, resolved, fit, d.Workdir)
 		}
-	}
-	if pick != nil && pick.QuotaBlocked {
-		return resolved, nil, errors.New(pick.QuotaNote)
-	}
-	if bc := s.todoBoundaryConstraints(t.ID, confirmed); bc.Active() {
-		resolved.BoundaryConstraints = bc
-		m, ok := s.machineByName(ctx, cmp.Or(string(resolved.Machine), d.Machine))
-		if !ok {
-			m = Device{ID: cmp.Or(string(resolved.Machine), d.Machine)}
-		}
-		if err := s.requireNodeBoundary(m, bc); err != nil {
-			return resolved, nil, err
-		}
+		return permconfirm.ErrExecutionPermissionChanged
+	}, tp.QuotaBlocked, tp.QuotaNote, s.todoBoundaryConstraints(t.ID, confirmed), func(bc *proto.BoundaryConstraints) error {
+		return s.requireNodeBoundary(s.machineOrID(ctx, cmp.Or(string(resolved.Machine), d.Machine)), bc)
+	}); err != nil {
+		return resolved, nil, err
 	}
 	return resolved, pick, nil
 }
-func (s *Service) startRoleWorker(ctx context.Context, t Todo, resolved assistantwire.ResolvedLaunchWire, pick *models.TierPick, confirmed *PlanTask, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error) {
-	params := rolepipeline.WorkerParams(resolved, pick != nil && pick.Tier.Readonly, func() dispatchcap.TaskLauncher { return s.models().StartAgentForResolved(ctx, resolved) }, key)
-	params["prompt"], params["tab_name"] = s.withRoleInstruction(ctx, resolved.Runtime, prompt, pick), localTabName(title)
+func (s *Service) machineOrID(ctx context.Context, id string) Device {
+	if m, ok := s.machineByName(ctx, id); ok {
+		return m
+	}
+	return Device{ID: id}
+}
+func (s *Service) startRoleWorker(ctx context.Context, t Todo, stage assistantwire.RolePipelineStage, resolved assistantwire.ResolvedLaunchWire, pick *models.TierPick, confirmed *PlanTask, prompt, title string, key proto.StartIdempotencyKey) (c proto.Session, err error) {
+	ctx, planTask, m, tp := s.withVisitorOrigin(ctx, t.Origin), s.planTaskForTodo(ctx, t, confirmed), s.machineOrID(ctx, string(resolved.Machine)), agentdelivery.CopyOrZero(pick)
+	var carried assembled
+	var noteMem func()
+	defer func() { rolepipeline.RunOnStarted(c.SessionID, err, true, noteMem) }()
+	prompt = rolepipeline.WorkerPrompt(prompt, stage, resolved, tp.Tier.Readonly,
+		func(agent, p string) string { return s.withRoleInstruction(ctx, agent, p, pick) },
+		func(p string) string {
+			if !s.todoAllowsOwnerContext(ctx, t, planTask) {
+				return ""
+			}
+			ht := agentdelivery.CopyOrZero(planTask)
+			ht.TodoID, ht.Title, ht.Prompt, ht.Machine, ht.Cwd, ht.Project, ht.Origin, ht.Supervisor, ht.InboxItem = cmp.Or(ht.TodoID, t.ID), cmp.Or(title, t.Title, ht.Title), cmp.Or(p, ht.Prompt), cmp.Or(m.ID, ht.Machine), cmp.Or(resolved.Workdir, ht.Cwd), cmp.Or(t.Project, ht.Project), cmp.Or(ht.Origin, t.Origin), cmp.Or(ht.Supervisor, supervisorOf(t)), cmp.Or(ht.InboxItem, t.InboxItem)
+			ht.Goal = s.tbriefs.EffectiveOfTodo(s, t.ID, ht.Brief).Goal
+			bg, _, cd, nm := s.taskHandoffBackground(ctx, m.ID, resolved.Workdir, &ht, true, true, true)
+			carried, noteMem = cd, nm
+			return bg
+		},
+		func(p string) string { return s.withTodoAgentNotes(ctx, m, resolved.Workdir, t.ID, planTask, nil, p) },
+	)
+	params := rolepipeline.WorkerParams(resolved, tp.Tier.Readonly, func() dispatchcap.TaskLauncher { return s.models().StartAgentForResolved(ctx, resolved) }, key)
+	rolepipeline.ApplyWorkerExtras(params, &resolved, prompt, localTabName(title), proto.MergeBoundaryConstraints(resolved.BoundaryConstraints, s.todoBoundaryConstraints(t.ID, confirmed)), tp.Tier.Orchestrator)
 	agentnaming.SetExplicitStartTitle(params, title)
-	if bc := proto.MergeBoundaryConstraints(resolved.BoundaryConstraints, s.todoBoundaryConstraints(t.ID, confirmed)); bc.Active() {
-		resolved.BoundaryConstraints, params[proto.ParamBoundaryConstraints] = bc, bc
-	}
-	if pick != nil && pick.Tier.Orchestrator != (proto.OrchestratorConfig{}) {
-		params["orchestrator"] = pick.Tier.Orchestrator
-	}
 	startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentStartTimeout)
 	defer cancel()
-	c, err := s.startResolved(startCtx, resolved, params, launchCustodyMeta{ParentKind: db.CustodyParentConversation, ParentSession: supervisorOf(t), Origin: "role-stage", TodoID: t.ID, confirmed: confirmed})
-	if err == nil && c.SessionID == "" && key == "" {
+	if c, err = s.startResolved(carried.dispatch.Bind(startCtx), resolved, params, launchCustodyMeta{ParentKind: db.CustodyParentConversation, ParentSession: supervisorOf(t), Origin: "role-stage", TodoID: t.ID, confirmed: confirmed}); err == nil && c.SessionID == "" && key == "" {
 		err = errors.New("no session was started")
 	}
 	return c, err
@@ -703,15 +714,13 @@ func (s *Service) rolePipelineManagerHost() rolepipeline.ManagerHost {
 		return confirmed, mode, planCap, nil
 	}
 	h.NonGitFn = func(ctx context.Context, id string, worker any) bool {
-		if confirmed, ok := worker.(*PlanTask); ok && confirmed != nil {
-			return confirmed.Repo == ""
-		}
+		confirmed, _ := worker.(*PlanTask)
 		t, ok := s.todoNow(id)
-		if !ok || t.PlanID == "" {
+		if confirmed == nil && (!ok || t.PlanID == "") {
 			return false
 		}
-		plan, i, err := s.findPlanAssignment(ctx, t, nil)
-		return err == nil && plan != nil && plan.Tasks[i].Repo == ""
+		pt := s.planTaskForTodo(ctx, t, confirmed)
+		return pt != nil && pt.Repo == ""
 	}
 	h.ResolveLaunchFn = func(ctx context.Context, id string, d assistantwire.LaunchDraftInput, worker any) (assistantwire.ResolvedLaunchWire, any, error) {
 		t, ok := s.todoNow(id)
@@ -741,11 +750,11 @@ func (s *Service) rolePipelineManagerHost() rolepipeline.ManagerHost {
 		wt, err := rolepipeline.NewAgentWorktree(ctx, s.call, machine, cwd, fmt.Sprintf("role-%s-%d", short(id), stageIndex+1), "", false, permit)
 		return wt.Path, err
 	}
-	h.StartWorkerFn = func(ctx context.Context, id string, resolved assistantwire.ResolvedLaunchWire, pick, worker any, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error) {
+	h.StartWorkerFn = func(ctx context.Context, id string, stage assistantwire.RolePipelineStage, resolved assistantwire.ResolvedLaunchWire, pick, worker any, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error) {
 		t := rolepipeline.TodoResult(s.todoNow, id, func(t Todo) Todo { return t }, Todo{ID: id, Title: title})
 		tierPick, _ := pick.(*models.TierPick)
 		confirmed, _ := worker.(*PlanTask)
-		return s.startRoleWorker(ctx, t, resolved, tierPick, confirmed, prompt, title, key)
+		return s.startRoleWorker(ctx, t, stage, resolved, tierPick, confirmed, prompt, title, key)
 	}
 	h.DeliveryFn = func(id string) rolepipeline.DeliveryHost { return s.roleLinks(id) }
 	h.DispatchFn = func(ctx context.Context, id string, p *assistantwire.RolePipeline) error {
