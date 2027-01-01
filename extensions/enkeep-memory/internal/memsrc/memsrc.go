@@ -1077,6 +1077,8 @@ type Params struct {
 	Views        *ViewSet          `json:"-"`
 	PrePoolDiag  [3]int64          `json:"-"` // [preMS, preEvReads, preMSReads]
 	SpaceDomains map[string]string `json:"-"` // Hub-resolved space -> domain overrides; nil/absent keys preserve older-Hub fallback
+	// StandingReady is set by buildServedInputs only when all enabled standing carriers are loaded.
+	StandingReady bool `json:"-"`
 }
 
 // Result is one page (wire.MemoryEntriesResult).
@@ -1090,6 +1092,8 @@ type Result struct {
 	// omitted and behavior is unchanged; the core15 profile declares Core15TotalBudgetBytes
 	// (8192), which the Hub caps at 8192 regardless of the owner's 4096/8192/16384 setting.
 	StandingBytes int `json:"standing_bytes,omitempty"`
+	// StandingFirst reports a complete, ready standing prefix strictly before all non-standing items.
+	StandingFirst bool `json:"standing_first,omitempty"`
 }
 
 // Entry is one entry (wire.MemoryEntry).
@@ -3119,7 +3123,7 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 		return pageWithSelfCardSurface(ctx, st, base, view, p, p.SelfCardSurface, hub, wireOpts, selfCardWireKey)
 	}
 	// Every entry's categories and space are decided (Tags), so the page keeps the protocol's promise: tagged.
-	res := Result{Entries: make([]Entry, 0, min(limit, 64)), Tagged: true}
+	res := Result{Entries: make([]Entry, 0, min(limit, 64)), Tagged: true, StandingFirst: p.StandingReady && !p.HasSceneParams()}
 	// core15 declares 8192 B; applicability declares the hub's maximum 32768 B tier
 	// so the hub carries up to the owner's selected standing tier; legacy leaves
 	// StandingBytes 0 so omitempty drops the field and the wire answer is unchanged.
@@ -3131,7 +3135,7 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 	case StandingProfileNucleus4K:
 		res.StandingBytes = Nucleus4KTotalBudgetBytes
 	}
-	size := 64
+	size := resultEnvelopeBytes(res)
 	emittedKeys := make([]key, 0, min(limit, 64))
 	emit := func(x Entry, k key) bool {
 		// In core15 mode every emitted rule/fact carries deterministically welded,
@@ -3360,6 +3364,14 @@ done:
 		}
 	}
 	return res, counts, nil
+}
+
+func resultEnvelopeBytes(res Result) int {
+	n := 64
+	if res.StandingFirst {
+		n += len(`,"standing_first":true`)
+	}
+	return n
 }
 
 // exactEntryJSONLen computes the exact byte length of encoding/json.Marshal(x)

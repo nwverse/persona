@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // newAgyReviewEnv has two reviewers configured on Antigravity, beside Claude Code and Codex.
@@ -168,6 +169,70 @@ func TestADirectReviewStartsWithoutHardEnforceReadonly(t *testing.T) {
 	}
 	hub.waitStarts(t, 1)
 	assertAgyReview(t, "the owner's own", hub.startAt(0))
+}
+
+// A review names no permission mode to an Agent that takes none at a start, also when its computer lists modes for it: the
+// computer refuses a start that names one. It is so in the first stage, in a later one, side by side and in a direct start.
+func TestReviewNamesNoModeToAnAgentThatTakesNone(t *testing.T) {
+	for _, agent := range []string{"omp", "traex"} {
+		for _, lists := range []proto.PermissionModeSet{0, proto.PermissionModeSetOf(proto.PermissionModes...)} {
+			t.Run(fmt.Sprintf("%s/lists=%t", agent, lists != 0), func(t *testing.T) {
+				roles := map[string]assistantwire.ModelTier{"dev": {Launcher: "claude"}, "look": {Launcher: agent, Readonly: true}, "check": {Launcher: agent, Readonly: true}}
+				newEnv := func() (*rolePermEnv, func(what string, want int)) {
+					env, accepted := newRolePermEnv(t, dispatchcap.TierFullAccess, roles, nil), make(chan struct{}, 16)
+					env.hub.mu.Lock()
+					defer env.hub.mu.Unlock()
+					env.hub.otherLaunchers = []proto.Launcher{{Name: agent, Agent: agent, PermissionModes: lists}}
+					env.hub.refuseStart = func(params map[string]any) error {
+						if params["launcher"] != agent {
+							return nil
+						}
+						if mode, named := params["permission_mode"]; named {
+							return &rpc.Error{Code: "bad_params", Message: fmt.Sprintf("%s takes no permission mode, got %v", agent, mode)}
+						}
+						accepted <- struct{}{}
+						return nil
+					}
+					return env, func(what string, want int) {
+						t.Helper()
+						timeout := time.After(10 * time.Second)
+						for i := range want {
+							select {
+							case <-accepted:
+							case <-timeout:
+								t.Errorf("%s: %d reviews started, want %d", what, i, want)
+								return
+							}
+						}
+					}
+				}
+				look := review("look")
+				env, started := newEnv()
+				env.startPipeline(t, look, implement)
+				started("first stage", 1)
+				for _, later := range []struct {
+					what  string
+					stage map[string]any
+					want  int
+				}{{"later stage", look, 1}, {"side by side", review("look", "@look", "@check"), 2}} {
+					env, started = newEnv()
+					env.startPipeline(t, implement, later.stage)
+					env.waitStage(t, 1)
+					env.reportStageDone(t, "rp-sess-1", implemented)
+					started(later.what, later.want)
+				}
+				env, started = newEnv()
+				args, err := json.Marshal(map[string]any{"machine": "box", "cwd": "/code/app", "prompt": "Review it.", "role_pipeline": pipelineTask(look, implement)["role_pipeline"]})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if res := env.svc.Tool(t.Context(), assistant.ToolCall{Name: "agent_start", MachineID: "server", SessionID: "conv1", Arguments: args}); res.IsError {
+					t.Fatalf("direct start: %s", toolResultText(res))
+				}
+				started("direct start", 1)
+			})
+		}
+	}
 }
 
 // A read-only task with a review pipeline also starts on its configured Agent using prompt constraints (#52320).

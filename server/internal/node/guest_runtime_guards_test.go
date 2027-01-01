@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -1739,8 +1740,8 @@ func TestGuestRuntimeGuardsRound11Regressions(t *testing.T) {
 				t.Fatalf("%s decode: %v", kind, err)
 			}
 			_ = c.Close()
-			if reply["error"] != asideScriptRefusal {
-				t.Fatalf("%s from guest worker reply = %v, want error=%q", kind, reply, asideScriptRefusal)
+			if reply["error"] != hooks.ScriptRefusal {
+				t.Fatalf("%s from guest worker reply = %v, want error=%q", kind, reply, hooks.ScriptRefusal)
 			}
 		}
 	})
@@ -1969,14 +1970,14 @@ func TestGuestRuntimeGuardsRound12Regressions(t *testing.T) {
 			"decision.withdraw",
 		} {
 			out := send(fmt.Sprintf(`{"kind":%q}`, kind))
-			if out["error"] != asideScriptRefusal {
-				t.Fatalf("%s from revoked worker = %v, want error=%q", kind, out, asideScriptRefusal)
+			if out["error"] != hooks.ScriptRefusal {
+				t.Fatalf("%s from revoked worker = %v, want error=%q", kind, out, hooks.ScriptRefusal)
 			}
 		}
 		netOut := send(`{"kind":"net.list"}`)
 		netErr, _ := netOut["error"].(map[string]any)
-		if netOut["ok"] != false || netErr["message"] != asideScriptRefusal {
-			t.Fatalf("net.list from revoked worker = %v, want ok=false error.message=%q", netOut, asideScriptRefusal)
+		if netOut["ok"] != false || netErr["message"] != hooks.ScriptRefusal {
+			t.Fatalf("net.list from revoked worker = %v, want ok=false error.message=%q", netOut, hooks.ScriptRefusal)
 		}
 		a2aTools := send(`{"kind":"mcp.tools","a2a_token":"tok-test"}`)
 		if tools, _ := a2aTools["tools"].([]any); len(tools) != 0 {

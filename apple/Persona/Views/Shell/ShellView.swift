@@ -26,10 +26,26 @@ struct ShellView: View {
     /// Settings › Appearance › Sidebar (#24480): the Tab Bar layout lays the places along the foot. Nothing picked is
     /// the Tab Bar at this width (`NavigationLayout.effective`).
     @StoredValue(NavigationLayout.key) private var navigation = ""
+    /// Bottom-tab Conversation-first navigation (`PhoneChatTabs` + history-only drawer): never enabled where the
+    /// system puts its bars down the side (`railEdge != nil`, iPhone Duo's folded cover screen and landscape shell,
+    /// #4231 / #52107 / #52170). Assistant reading layout (`ChatLayout.reading`) is decoupled via `model.usesPhoneChats`.
+    nonisolated static func usesBottomPhoneChatsNavigation(railEdge: HorizontalEdge?, usesPhoneChats: Bool) -> Bool {
+        railEdge == nil && usesPhoneChats
+    }
+
     /// The Tab Bar layout, and so the bar along the foot: never where the system draws its bars down the side (the
     /// iPhone Duo keeps the rail it was given, #4231).
-    private var phoneChats: Bool { railEdge == nil && model.usesPhoneChats }
-    private var tabBar: Bool { phoneChats || (railEdge == nil && NavigationLayout.effective(picked: navigation, regular: false) == .tabs) }
+    static func usesBottomTabBar(railEdge: HorizontalEdge?, usesPhoneChats: Bool, navigation: String) -> Bool {
+        usesBottomPhoneChatsNavigation(railEdge: railEdge, usesPhoneChats: usesPhoneChats)
+            || (railEdge == nil && NavigationLayout.effective(picked: navigation, regular: false) == .tabs)
+    }
+
+    private var phoneChats: Bool {
+        Self.usesBottomPhoneChatsNavigation(railEdge: railEdge, usesPhoneChats: model.usesPhoneChats)
+    }
+    private var tabBar: Bool {
+        Self.usesBottomTabBar(railEdge: railEdge, usesPhoneChats: model.usesPhoneChats, navigation: navigation)
+    }
 
     private var showsMessages: Bool {
         tabBar ? ShellTabBar.showsMessages(on: model) : MessagesPreference.shared.shows
@@ -77,9 +93,13 @@ struct ShellView: View {
                 shell.setPageCount(enabled ? 3 : 2)
             }
             .onChange(of: tabBar, initial: true) { _, on in shell.tabBar = on }
-            .onChange(of: phoneChats && shell.phoneEditorOpen ? model.assistantCurrent : nil) { old, new in
-                // Targeted opens can replace the chat in place without the old footer disappearing.
+            .onChange(of: shell.phoneEditorOpen ? model.assistantCurrent : nil) { old, new in
+                // Targeted opens can replace the chat in place without the old footer disappearing,
+                // including on folded iPhone Duo (`railEdge != nil`) where compact reading uses the inline editor.
                 if old != nil, old != new, shell.phoneEditorOpen { shell.phoneEditorOpen = false }
+            }
+            .onChange(of: model.usesPhoneChats) { _, on in
+                if !on { shell.phoneEditorOpen = false }
             }
             .onChange(of: phoneChats, initial: true) { _, on in
                 shell.phoneChats = on

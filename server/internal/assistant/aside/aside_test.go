@@ -314,8 +314,27 @@ func TestOpenWithoutACopy(t *testing.T) {
 	}
 	got := calls()
 	if len(got) != 2 || got[1].method != DeviceAssistantAsideLink || got[1].params["session_id"] != "new1" ||
-		got[1].params["side_of"] != "thread1" {
+		got[1].params["side_of"] != "thread1" || got[1].params["source_id"] != nil {
 		t.Fatalf("calls %v", got)
+	}
+}
+
+func TestOpenWithoutACopyForwardsSourceIDForSwitchedParent(t *testing.T) {
+	h := newFakeHost(t)
+	calls := answerNode(h, func(method string, _ map[string]any) (any, error) {
+		if method == DeviceAssistantAside {
+			return map[string]any{"record": "record", "launcher": "agy", "cwd": "/w", "parent": "main1", "source": "agy-seg-2"}, nil
+		}
+		return nil, nil
+	})
+	res, err := New(h).openAside(t.Context(), "box", "main1", asideRequest{Text: "hi"}, "en")
+	if err != nil || res.SessionID != "new1" {
+		t.Fatalf("open: %+v %v", res, err)
+	}
+	got := calls()
+	if len(got) != 2 || got[1].method != DeviceAssistantAsideLink || got[1].params["session_id"] != "new1" ||
+		got[1].params["side_of"] != "main1" || got[1].params["source_id"] != "agy-seg-2" {
+		t.Fatalf("calls %v, want side_of=main1 source_id=agy-seg-2", got)
 	}
 }
 

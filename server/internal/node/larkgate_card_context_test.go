@@ -36,17 +36,17 @@ func TestLarkCheckProducesCleanGatewayCardSummary(t *testing.T) {
 	fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: boolp(false)} }
 	fh.mu.Unlock()
 	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{gate}}, time.Now().Add(time.Hour))
-	t.Cleanup(func() { n.gates().Close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 
 	// 1) Resolved chat via gate HTTP
 	cmdResolved := `ol POST /conversations/7123456789/messages '{"text":"CI 已通过","mentions":[{"userId":"42","name":"王五"}],"clientId":"11111111-1111-4111-8111-111111111111","expectedSenderId":"100001"}'`
-	_, _, err := n.larkCheck(context.Background(), "s1", t.TempDir(), cmdResolved, proto.Interaction{SessionID: "s1", ExpiresAt: time.Now().Add(time.Minute)})
+	_, _, err := n.commandGate().Check(context.Background(), "s1", t.TempDir(), cmdResolved, proto.Interaction{SessionID: "s1", ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// 2) Unresolved chat (500 from gate) still produces clean summary
 	cmdUnresolved := `ol POST /conversations/9988776655/messages '{"text":"稍后同步","clientId":"22222222-2222-4222-8222-222222222222"}'`
-	_, _, err = n.larkCheck(context.Background(), "s1", t.TempDir(), cmdUnresolved, proto.Interaction{SessionID: "s1", ExpiresAt: time.Now().Add(time.Minute)})
+	_, _, err = n.commandGate().Check(context.Background(), "s1", t.TempDir(), cmdUnresolved, proto.Interaction{SessionID: "s1", ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil {
 		t.Fatal(err)
 	}

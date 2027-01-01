@@ -53,7 +53,7 @@ lark_false_positive_test.go 1
 larkcli_runtime_test.go 1
 larkcligate_test.go 3
 larkgate_custom_policy_test.go 1
-larkgate_test.go 4
+larkgate_test.go 3
 launcherquota_test.go 1
 livereply_test.go 1
 mcp_gate_tools_test.go 2

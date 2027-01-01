@@ -136,9 +136,9 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 				out = n.toolGate.Receipts().Observe(in, rows, out)
 				if events, noRef := larkgateport.PostToolLarkWriteEvents(in.ToolName, toolInput, []byte(in.ToolResponse), sid); n.peer != nil {
 					if len(events) > 0 {
-						gp := n.gates()
+						gp := n.commandLink().Proxy()
 						for _, sent := range events {
-							go gp.ReportSent(gateHost{n}, sent)
+							go gp.ReportSent(n.commandLink(), sent)
 						}
 					}
 					if noRef {
@@ -164,7 +164,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		return nil, nil
 	}
 	if validID(sid) {
-		n.ccPlugins.notePersonaHook(sid, req.AgentPID)
+		n.notePersonaHook(sid, req.AgentPID)
 	}
 	// An Orca pane is bound only on a machine that enables Orca: elsewhere nothing could drive it, and the hook
 	// reported no pane for it before Orca was a host (a herdr machine behaves as it did).
@@ -303,7 +303,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		}
 		// Answers are keyed by question text: refuse alike-worded questions instead of silently dropping one answer.
 		if proto.HasDuplicateQuestionText(ix.Questions) {
-			return preToolDecision("deny", duplicateQuestionReason), nil
+			return preToolDecision("deny", hooks.DuplicateQuestionReason), nil
 		}
 		// Let Claude draw its own dialog. PermissionRequest below carries the phone card and its answer (#2382).
 		n.toolGate.Questions().Before(in, time.Now())
@@ -316,7 +316,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		if isGuest, _, _, _, _ := n.guests(nil).Resolve(sid, in.Cwd); isGuest {
 			return permissionDecision(map[string]any{"behavior": "deny", "message": "Guest sessions cannot change permission mode."}), nil
 		}
-		n.prepareExitPlan(sid, in.ToolInput, &ix)
+		n.PrepareExitPlan(sid, in.ToolInput, &ix)
 		// The terminal's own dialog may decide the plan while the card still waits (the card is not always
 		// withdrawn then): the footer is watched from now, until the card is answered.
 		ctx, answered, stop := n.toolGate.Authorizer().Watch(ctx, in)
@@ -349,7 +349,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			return nil, nil
 		}
 		if proto.HasDuplicateQuestionText(ix.Questions) {
-			return permissionDecision(map[string]any{"behavior": "deny", "message": duplicateQuestionReason}), nil
+			return permissionDecision(map[string]any{"behavior": "deny", "message": hooks.DuplicateQuestionReason}), nil
 		}
 		if req.Resume && n.restoreQuestionFromTranscript(in, req.Attempt, time.Now()) {
 			// Several identical calls fit no exact PostToolUse. Hand this attempt back to the terminal and withdraw
@@ -426,22 +426,22 @@ func paneKindOK(n *Node, pane string) bool {
 
 func (n *Node) dispatchReadonlyClassifier(ctx context.Context, sid string, fallbackCwd func() string) func(string, []string, string) (bool, bool) {
 	load := sync.OnceValues(func() (proto.AssistantLark, execpolicy.Snapshot) {
-		snap := n.policySnapshot(ctx)
+		snap := n.commandLink().Snapshot(ctx)
 		return snap.Config(), snap
 	})
 	return func(cmd string, args []string, cwd string) (bool, bool) {
 		cfg, snap := load()
-		valid := snap.Verified() && snap.Generation() == n.policy.Snapshot().Generation()
+		valid := snap.Verified() && snap.Generation() == n.commands.Policy().Snapshot().Generation()
 		literal := func(int) bool { return true }
 		if i := larkgate.GateOf(cfg.Gates, cmd); i >= 0 {
 			if larkgate.GateUsageRequested(args) {
 				_, launch := n.assistantOriginCwd(sid)
-				return true, secgate.GateUsageAllowed(valid, larkgateport.LocalQuery(cfg.Gates[i].Command, args, nil, literal), launch, fallbackCwd, func(dir string) bool { return n.hasGateUsageWrapper(dir, cfg.Gates[i]) })
+				return true, secgate.GateUsageAllowed(valid, larkgateport.LocalQuery(cfg.Gates[i].Command, args, nil, literal), launch, fallbackCwd, func(dir string) bool { return n.commandGate().HasGateUsageWrapper(dir, cfg.Gates[i]) })
 			}
 			return true, valid && larkgate.ProveGateReadOnlyArgs(cfg, i, args, cwd, literal)
 		}
 		if cmd == "lark-cli" {
-			return true, valid && larkgate.ProveLarkCLIReadOnlyArgs(cfg, args, n.larkCLI().RiskIn(ctx, cfg, true), n.isRemoteRuntimeSession(sid), false) == ""
+			return true, valid && larkgate.ProveLarkCLIReadOnlyArgs(cfg, args, n.commands.Lookup(larkShellOutput).RiskIn(ctx, cfg, true), n.RemoteSession(sid), false) == ""
 		}
 		if !valid {
 			return false, false
@@ -504,10 +504,6 @@ func (n *Node) takesReport(in hookInput) bool {
 	_, ours := n.state.Get(sid)
 	return !ours && !n.isAssistantSession(sid)
 }
-
-// duplicateQuestionReason goes back to the model when two questions share one text, telling it how to ask again.
-const duplicateQuestionReason = "这次提问里有两道题的题干完全一样，我没法把两道题的答案分别交给你。" +
-	"请把每道题改成不同的问法，或者合并成一道多选题，然后重新调用 AskUserQuestion。"
 
 // agentWatch is how often a hook waiting on the phone looks whether the claude it runs under still lives.
 var agentWatch = 2 * time.Second
@@ -610,8 +606,8 @@ func (n *Node) PaneCaller(pane string) string {
 }
 
 func (n *Node) replay() *hooks.Replay {
-	return hooks.NewReplay(n.peer, &n.ahead, n.toolGate.Questions(), n.ownPane, n.observeReplay, n.notifyCall, n.logf).
-		WithStopLoss(&n.stopLoss, n.lookupStopLossSession, func(pane string) string { id, _ := n.scriptSession(pane, ""); return id }, n.reportTodo)
+	return hooks.NewReplay(n.peer, &n.ahead, n.toolGate.Questions(), n.ownPane, n.observeReplay, hooks.NewScripts(n.peer, &n.hookOut, n).NotifyCall, n.logf).
+		WithStopLoss(&n.stopLoss, n.lookupStopLossSession, func(pane string) string { id, _ := n.ScriptPane(pane); return id }, n.reportTodo)
 }
 
 func (n *Node) replaySpool(ctx context.Context, sp *hooks.Spool) bool {

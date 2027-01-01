@@ -138,7 +138,7 @@ func (n *Node) claudeTranscriptWorkingOverBlocked(ctx context.Context, id string
 	if !claude.AdvancedPastBlock(m.turnOpen, m.turnClosed, m.turnActivityAt, m.lastTextAt, blockedSince, now) {
 		return false
 	}
-	if n.activeAskTable().Active(id) || n.ccPlugins.hasActivePermission(id) || n.AllowDialog(id) != "" {
+	if n.activeAskTable().Active(id) || n.approvalLedger().HasActive(id) || n.AllowDialog(id) != "" {
 		return false
 	}
 	if a.PaneID != "" && n.hosts != nil {
@@ -261,7 +261,7 @@ func (n *Node) ternClaudeStatusIn(id, pane string, hasFile bool, pass *claudeRou
 // dialogs and the dialogs it recognises as blocked, any other as the turn being over (#17042); its plain screen text
 // is enough to read a dialog. botmux sessions have no screen of theirs to read.
 func restingClaude(a host.Agent, status string) bool {
-	if a.Agent != "claude" || a.PaneID == "" || !screenPolledPane(a.PaneID) {
+	if a.Agent != "claude" || a.PaneID == "" || !claude.ScreenPolledPane(a.PaneID) {
 		return false
 	}
 	return status == proto.StatusDone || status == proto.StatusIdle || status == proto.StatusUnknown

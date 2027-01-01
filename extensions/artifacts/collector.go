@@ -69,9 +69,31 @@ type hubSessionItem struct {
 // itemsPage is one page of an Agent session, oldest first. History names the session's lines: once it changes, their
 // numbers mean something else.
 type itemsPage struct {
-	Items     []hubSessionItem `json:"items"`
-	MoreAfter bool             `json:"more_after"`
-	History   string           `json:"history"`
+	Items         []hubSessionItem `json:"items"`
+	FromSeq       *int             `json:"from_seq,omitempty"`
+	ToSeq         int              `json:"to_seq"`
+	ClearFloorSeq int              `json:"clear_floor_seq,omitempty"`
+	MoreAfter     bool             `json:"more_after"`
+	Partial       bool             `json:"partial,omitempty"`
+	History       string           `json:"history"`
+}
+
+// last is the highest sequence number covered by the page, including filtered spans reported only via to_seq.
+func (p itemsPage) last() int {
+	last := p.ToSeq
+	for _, it := range p.Items {
+		last = max(last, it.Seq)
+	}
+	return last
+}
+
+// contiguous reports whether the page covers a verified contiguous span starting at or before after, treating history
+// discarded by clear_floor_seq as already covered.
+func (p itemsPage) contiguous(after int) bool {
+	if p.Partial {
+		return false
+	}
+	return p.FromSeq == nil || *p.FromSeq <= max(after, p.ClearFloorSeq)
 }
 
 type sessionInfo struct {
@@ -166,10 +188,7 @@ func (s *realHubSource) SessionItems(ctx context.Context, machineID, sessionID s
 func (s *realHubSource) SessionEnd(ctx context.Context, machineID, sessionID string) (last int, err error) {
 	var page itemsPage
 	err = s.getJSON(ctx, fmt.Sprintf("/api/v1/sessions/%s/%s/items?limit=1&lazy_images=1", url.PathEscape(machineID), url.PathEscape(sessionID)), &page)
-	for _, it := range page.Items {
-		last = max(last, it.Seq)
-	}
-	return last, err
+	return page.last(), err
 }
 
 func (s *realHubSource) MayRead(ctx context.Context, convID string, after int) error {
@@ -207,15 +226,18 @@ type conversation struct {
 	// runs are the commands of a Persona conversation that wrote files, or named some they may have written.
 	runs []commandRun
 
-	id       string
-	local    bool   // its files are on the hub's own computer
-	host     string // the computer the session is on
-	after    int    // the last line read
-	history  string // itemsPage.History
-	cwd      string
-	start    time.Time // when it was last read from its first line
-	archived bool
-	blind    bool // the hub gives this conversation's words but not the session behind it
+	id         string
+	local      bool   // its files are on the hub's own computer
+	host       string // the computer the session is on
+	after      int    // the last line read contiguously
+	clearFloor int    // itemsPage.ClearFloorSeq when known
+	history    string // itemsPage.History
+	cwd        string
+	start      time.Time // when it was last read from its first line
+	archived   bool
+	blind      bool         // the hub gives this conversation's words but not the session behind it
+	partial    bool         // the latest read saw partial or non-contiguous history coverage
+	applied    map[int]bool // item seqs already folded beyond after while partial, so refreshes stay idempotent
 
 	whole  bool // read to its end at least once
 	readAt time.Time
@@ -231,6 +253,7 @@ func (cv *conversation) fork() *conversation {
 	next.files, next.cited, next.wrote = maps.Clone(cv.files), slices.Clone(cv.cited), maps.Clone(cv.wrote)
 	next.created, next.names, next.said = maps.Clone(cv.created), maps.Clone(cv.names), maps.Clone(cv.said)
 	next.runs = slices.Clone(cv.runs)
+	next.applied = maps.Clone(cv.applied)
 	if cv.shell != nil {
 		next.shell = &ownShell{home: cv.shell.home}
 	}
@@ -551,7 +574,7 @@ func (c *Collector) read(focus Focus, cv *conversation, anew bool) {
 	switch {
 	case err == nil:
 		cv.take(next)
-		cv.whole = true
+		cv.whole = !next.partial
 	case errors.Is(err, errGone): // nothing of it is shown again before the hub gives it again
 		usedAt, busy := cv.usedAt, cv.busy
 		*cv = *emptyConversation()
@@ -559,10 +582,10 @@ func (c *Collector) read(focus Focus, cv *conversation, anew bool) {
 	}
 	cv.err, cv.readAt = err, c.now()
 	news := first || !slices.Equal(before, cv.artifacts())
-	old := err == nil && !anew && !cv.blind && c.now().Sub(cv.start) >= readAnewAfter
+	old := err == nil && !anew && !cv.blind && !cv.partial && c.now().Sub(cv.start) >= readAnewAfter
 	c.mu.Unlock()
 	// The next reading waits for this, so what is kept only moves on.
-	if err == nil && !next.blind && !next.archived && (first || anew || next.after != after) {
+	if err == nil && !next.blind && !next.archived && !next.partial && (first || anew || next.after != after) {
 		c.saved.save(next.keep(focus))
 	} else if err == nil && next.archived || errors.Is(err, errGone) && focus.MachineID != "" {
 		c.saved.drop(focus)
@@ -590,6 +613,7 @@ func (c *Collector) read(focus Focus, cv *conversation, anew bool) {
 // conversation, and nothing of it is shown before a page of lines that belongs to the same history.
 func (c *Collector) readOn(ctx context.Context, focus Focus, cv *conversation, saved *savedConversation, show func(found *conversation)) error {
 	persona, last := focus.MachineID == "", 0
+	cv.blind, cv.partial = false, false
 	first := cv.after == 0
 	if cv.host == "" && saved != nil {
 		cv.host = saved.Host
@@ -668,10 +692,11 @@ func (c *Collector) readOn(ctx context.Context, focus Focus, cv *conversation, s
 			read = ahead
 		}
 		got, err := read()
-		out := page[itemsPage]{body: got, more: got.MoreAfter, upto: after}
-		for _, it := range got.Items {
-			out.upto = max(out.upto, it.Seq)
+		upto := after
+		if got.contiguous(after) {
+			upto = max(after, got.last(), got.ClearFloorSeq)
 		}
+		out := page[itemsPage]{body: got, more: got.MoreAfter && upto > after, upto: upto}
 		return out, err
 	}, func(got itemsPage, left int) {
 		if !cv.whole && last > 0 && (cv.history == "" || got.History == cv.history) {
@@ -681,6 +706,9 @@ func (c *Collector) readOn(ctx context.Context, focus Focus, cv *conversation, s
 		}
 	}, func(got itemsPage) error {
 		if cv.history != "" && got.History != cv.history && (got.History != "" || first) {
+			return errAnew
+		}
+		if got.ClearFloorSeq > cv.clearFloor && cv.after > 0 {
 			return errAnew
 		}
 		c.addItems(ctx, focus.ID, cv, got, at)
@@ -695,16 +723,26 @@ func (c *Collector) readOn(ctx context.Context, focus Focus, cv *conversation, s
 // findSession finds the session behind a Persona conversation, and its last line. The hub does not say which computer
 // it is on, so the computers are asked, the hub's own first; blind when none has it for this extension.
 func (c *Collector) findSession(ctx context.Context, id string, cv *conversation) (last int, err error) {
+	cv.blind = false
 	machines, err := c.source.Machines(ctx)
 	if err != nil {
 		return 0, err
 	}
 	slices.SortStableFunc(machines, func(a, b hubMachine) int { return cmp.Compare(c.remote(a), c.remote(b)) })
+	var lookupErr error
 	for _, m := range machines {
-		if last, err := c.source.SessionEnd(ctx, m.ID, id); err == nil {
+		last, err := c.source.SessionEnd(ctx, m.ID, id)
+		if err == nil {
 			cv.host = m.ID
+			cv.blind = false
 			return last, nil
 		}
+		if !errors.Is(err, errGone) && lookupErr == nil {
+			lookupErr = err
+		}
+	}
+	if lookupErr != nil {
+		return 0, lookupErr
 	}
 	cv.blind = true
 	return 0, nil
@@ -715,12 +753,28 @@ func (c *Collector) addItems(ctx context.Context, id string, cv *conversation, p
 	if page.History != "" {
 		cv.history = page.History
 	}
+	if page.ClearFloorSeq > cv.clearFloor {
+		cv.clearFloor = page.ClearFloorSeq
+	}
 	start := cv.after
+	contiguous := !cv.partial && page.contiguous(start)
+	if !contiguous {
+		cv.partial = true
+	} else {
+		cv.after = max(cv.after, page.ToSeq, page.ClearFloorSeq)
+	}
+	// Collect seqs already folded on earlier partial reads so a single seq with multiple items is applied whole on its
+	// first sight and skipped on later refreshes while the cursor is stalled.
+	var newlyApplied []int
 	for _, it := range page.Items {
-		if it.Seq <= start { // a computer that does not page this way answers everything
+		if it.Seq <= start || cv.applied[it.Seq] { // a computer that does not page this way answers everything
 			continue
 		}
-		cv.after = max(cv.after, it.Seq)
+		if contiguous {
+			cv.after = max(cv.after, it.Seq)
+		} else {
+			newlyApplied = append(newlyApplied, it.Seq)
+		}
 		if it.Withdrawn {
 			continue
 		}
@@ -744,6 +798,21 @@ func (c *Collector) addItems(ctx context.Context, id string, cv *conversation, p
 			cv.hear(text, at.home, func(raw string, explicit bool) (Artifact, bool) {
 				return c.artifact(raw, explicit, at.machineID, at.name, it.TS)
 			})
+		}
+	}
+	if len(newlyApplied) > 0 {
+		if cv.applied == nil {
+			cv.applied = map[int]bool{}
+		}
+		for _, seq := range newlyApplied {
+			cv.applied[seq] = true
+		}
+	}
+	if contiguous && len(cv.applied) > 0 {
+		for seq := range cv.applied {
+			if seq <= cv.after {
+				delete(cv.applied, seq)
+			}
 		}
 	}
 }

@@ -324,7 +324,7 @@ func TestInboxRuntimeOmitsMemoryDirInstructionsAndRemoteMemoryTools(t *testing.T
 			Script:  "example/run.sh",
 			Tool:    &proto.GateTool{Name: "example_tool", Description: "run example"},
 		}},
-	}, n.policy.Snapshot().FetchedAt())
+	}, n.commands.Policy().Snapshot().FetchedAt())
 	n.setPolicy(n.policyConfig(), time.Now().Add(time.Hour))
 	n.mu.Unlock()
 	gateScript := filepath.Join(cwd, ".agents", "skills", "example", "run.sh")
