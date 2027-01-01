@@ -86,7 +86,7 @@ describe("hub notice", () => {
   it("says each in concise sidebar words and preserves full details in the title", () => {
     expect(hubNoticeText(hubNotice(hub({ state: "restarting" }))!)).toBe("正在更新：正在重启，连接将短暂中断");
     expect(hubNoticeText({ kind: "rolled_back", why: "新版本没起来", build: 2 })).toBe("新版本没起来");
-    expect(hubNoticeText({ kind: "auto_on" })).toBe("空闲时自动更新");
+    expect(hubNoticeText({ kind: "auto_on" })).toBe("已开启自动更新");
     expect(hubNoticeText({ kind: "available", version: "v2", build: 2 })).toBe("新版本 v2");
     expect(hubNoticeText({ kind: "available", version: devLatest.version, build: devLatest.build })).toBe("开发版有更新");
     expect(hubNoticeText({ kind: "new_image", version: "0.3.1" })).toBe("新镜像 0.3.1");
@@ -104,7 +104,7 @@ describe("hub notice", () => {
       "Persona 服务器正在更新：正在下载 · 打开设置 › Persona 服务器",
     );
     expect(hubNoticeTitle({ kind: "auto_on" })).toBe(
-      "Persona 服务器会在空闲时自动更新 · 打开设置 › Persona 服务器",
+      "Persona 服务器会自动更新 · 打开设置 › Persona 服务器",
     );
     expect(hubNoticeTitle({ kind: "new_image", version: "0.3.1" })).toBe(
       "Persona 服务器有新镜像 0.3.1 · 打开设置 › Persona 服务器",
