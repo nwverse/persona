@@ -3,6 +3,7 @@ package link
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // A planned manager stop closes the control link with 1001. While the manager is away, the hub answers new control
@@ -275,6 +278,9 @@ func TestStreamDialRetryableClassification(t *testing.T) {
 		{"http 429", nil, &httpError{status: http.StatusTooManyRequests, retry: retry10s}, true, retry10s},
 		{"http 401", nil, &httpError{status: http.StatusUnauthorized}, false, 0},
 		{"http 404 with retry hint", nil, &httpError{status: http.StatusNotFound, retry: time.Hour}, false, 0},
+		{"proxy 503", &proxyError{status: http.StatusServiceUnavailable, key: "entry_no_hub"}, nil, true, 0},
+		{"proxy 429", &proxyError{status: http.StatusTooManyRequests, key: "entry_busy", retry: retry10s}, nil, true, retry10s},
+		{"proxy auth", &proxyError{status: http.StatusProxyAuthRequired, key: "proxy_rejected"}, nil, false, 0},
 		{"pin", errPin, nil, false, 0},
 		{"certificate", &tls.CertificateVerificationError{}, nil, false, 0},
 		{"url-wrapped proxy rejection", &url.Error{Op: "Get", URL: "https://proxy.example", Err: &proxyError{status: http.StatusProxyAuthRequired, key: "proxy"}}, nil, false, 0},
@@ -291,6 +297,35 @@ func TestStreamDialRetryableClassification(t *testing.T) {
 	}
 }
 
+func TestPlannedOutageStillRelevantRelayErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"gateway timeout", &proxyError{status: http.StatusGatewayTimeout, key: "entry_no_hub"}, true},
+		{"service unavailable", &proxyError{status: http.StatusServiceUnavailable, key: "entry_no_hub"}, true},
+		{"too many requests", &proxyError{status: http.StatusTooManyRequests, key: "entry_busy"}, true},
+		{"proxy auth", &proxyError{status: http.StatusProxyAuthRequired, key: "proxy_rejected"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := plannedOutageStillRelevant(tc.err); got != tc.want {
+				t.Fatalf("plannedOutageStillRelevant(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestManagerOfflineJoinedRetryHint(t *testing.T) {
+	err := errors.Join(
+		&httpError{status: http.StatusNotFound},
+		&httpError{status: http.StatusServiceUnavailable, code: assistantwire.CodeAssistantOffline, retry: 7 * time.Second},
+	)
+	if got := managerRetryWait(err); got != 7*time.Second {
+		t.Fatalf("managerRetryWait = %s, want 7s hint", got)
+	}
+}
+
 func TestManagerOfflineErrorClassification(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -301,6 +336,10 @@ func TestManagerOfflineErrorClassification(t *testing.T) {
 		{"other 503", &httpError{status: http.StatusServiceUnavailable}, false},
 		{"rate limited", &httpError{status: http.StatusTooManyRequests}, false},
 		{"joined", fmt.Errorf("routes: %w", &httpError{status: http.StatusServiceUnavailable, code: "assistant_offline"}), true},
+		{"joined after 404", errors.Join(
+			&httpError{status: http.StatusNotFound},
+			&httpError{status: http.StatusServiceUnavailable, code: assistantwire.CodeAssistantOffline, retry: 5 * time.Second},
+		), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := managerOffline(tc.err); got != tc.want {

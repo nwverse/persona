@@ -925,6 +925,9 @@ func streamDialRetryable(err error, he *httpError) (bool, time.Duration) {
 	if errors.As(err, &certErr) {
 		return false, 0
 	}
+	if retryable, retryAfter := transientRelayError(err); retryable {
+		return true, retryAfter
+	}
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
 		err = urlErr.Err

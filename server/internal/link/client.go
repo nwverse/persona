@@ -185,17 +185,45 @@ var (
 	plannedOutageMax = 15 * time.Minute
 )
 
-func managerOffline(end error) bool {
+func managerOfflineError(end error) *httpError {
 	var he *httpError
-	return errors.As(end, &he) && he.status == http.StatusServiceUnavailable && he.code == assistantwire.CodeAssistantOffline
+	if errors.As(end, &he) && he.status == http.StatusServiceUnavailable && he.code == assistantwire.CodeAssistantOffline {
+		return he
+	}
+	switch joined := end.(type) {
+	case interface{ Unwrap() []error }:
+		for _, child := range joined.Unwrap() {
+			if found := managerOfflineError(child); found != nil {
+				return found
+			}
+		}
+	case interface{ Unwrap() error }:
+		return managerOfflineError(joined.Unwrap())
+	}
+	return nil
 }
 
+func managerOffline(end error) bool { return managerOfflineError(end) != nil }
+
 func managerRetryWait(end error) time.Duration {
-	var he *httpError
-	if errors.As(end, &he) && he.retry > 0 {
+	if he := managerOfflineError(end); he != nil && he.retry > 0 {
 		return he.retry
 	}
 	return managerOfflineRetry + rand.N(managerOfflineJitter+1)
+}
+
+// transientRelayError recognizes temporary proxy/entry CONNECT failures and their Retry-After hint.
+func transientRelayError(end error) (bool, time.Duration) {
+	var pe *proxyError
+	if !errors.As(end, &pe) {
+		return false, 0
+	}
+	switch pe.status {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusTooManyRequests:
+		return true, pe.retry
+	default:
+		return false, 0
+	}
 }
 
 // plannedOutageStillRelevant keeps the short cadence for manager-offline, fresh-connection and relay errors.
@@ -207,6 +235,9 @@ func plannedOutageStillRelevant(end error) bool {
 	var he *httpError
 	if errors.As(end, &he) {
 		return he.status >= http.StatusInternalServerError
+	}
+	if retryable, _ := transientRelayError(end); retryable {
+		return true
 	}
 	switch websocket.CloseStatus(end) {
 	case websocket.StatusGoingAway, websocket.StatusTryAgainLater:
