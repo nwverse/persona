@@ -278,14 +278,11 @@ export function decodeCapabilitiesCatalog(raw: unknown, manager: string): Decode
   const rec = asRecord(raw);
   if (!rec || !Array.isArray(rec.items)) throw new AssistantScopeUnverified();
   if (rec.categories !== undefined && !Array.isArray(rec.categories)) throw new AssistantScopeUnverified();
-  const rawItems = rec.items.map((item) => decodeCapabilityCatalogItem(item, manager));
+  const items = rec.items.map((item) => decodeCapabilityCatalogItem(item, manager));
   const categories = decodeCategoryMetas(rec.categories);
   const total = typeof rec.total === "number" && Number.isSafeInteger(rec.total) && rec.total >= 0
     ? rec.total
-    : rawItems.length;
-  // Rolling-upgrade compatibility: drop settled uninstalled retired placeholders returned by older Hubs
-  // while preserving restart-pending placeholders and keeping server-owned category counts/total untouched.
-  const items = rawItems.filter((item) => !isExtensionProviderMissing(item) || item.module_lifecycle?.restart_required === true);
+    : items.length;
   return { categories, items, total };
 }
 

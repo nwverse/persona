@@ -4,8 +4,8 @@ import fixture from "../../../spec/fixtures/capabilities-catalog/views.json";
 import { initI18n } from "../i18n";
 import { setPairedToken } from "./api";
 import {
-  decodeCapabilitiesCatalog, decodeCapabilityDetail, readCapabilitiesCatalog, readCapabilityDetail,
-  supportsCapabilitiesCatalog,
+  decodeCapabilitiesCatalog, decodeCapabilityDetail, isExtensionProviderMissing,
+  readCapabilitiesCatalog, readCapabilityDetail, supportsCapabilitiesCatalog,
 } from "./capabilities-catalog";
 import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "./manager-choice";
 import { setRoster, type ManagerList } from "./managers";
@@ -175,29 +175,10 @@ it("sends X-Persona-Manager and requested lang and isolates equal ids across man
   ]);
 });
 
-it("keeps current-Hub category counts authoritative and strips legacy provider-missing placeholders at decode time", () => {
-  // Current Hub omits uninstalled placeholders server-side; counts and total pass through verbatim.
-  const current = decodeCapabilitiesCatalog({
-    categories: [{ id: "apps", label: "Apps", order: 0, count: 5 }],
-    items: [{
-      ref: { manager: "assistant", kind: "extension", id: "live-ext" },
-      name: "Live",
-      origin: "installed_extension",
-      categories: ["apps"],
-      tier: "featured",
-      availability: { state: "available" },
-    }],
-    total: 5,
-  }, "assistant");
-  expect(current.items.map((item) => item.ref.id)).toEqual(["live-ext"]);
-  expect(current.categories[0]!.count).toBe(5);
-  expect(current.total).toBe(5);
-
-  // Older Hub includes uninstalled retired placeholders; decoder drops settled ones while preserving
-  // restart-pending placeholders and keeping server-owned category counts/total untouched.
-  const legacy = decodeCapabilitiesCatalog({
+it("keeps server-owned catalog items and category counts verbatim across current and older Hubs", () => {
+  const decoded = decodeCapabilitiesCatalog({
     categories: [
-      { id: "apps", label: "Apps", order: 0, count: 4 },
+      { id: "apps", label: "Apps", order: 0, count: 3 },
       { id: "data", label: "Data", order: 1, count: 2 },
     ],
     items: [
@@ -212,24 +193,20 @@ it("keeps current-Hub category counts authoritative and strips legacy provider-m
         effective: { usable: false, state: "unavailable", reason_code: "missing_dependency", next_action: "install" },
       },
       {
-        ref: { manager: "assistant", kind: "extension", id: "github" },
-        name: "GitHub",
-        origin: "builtin_extension",
-        categories: ["data"],
-        tier: "featured",
-        availability: { state: "needs_setup" },
-        module_lifecycle: { module_id: "github", enabled: true, loaded: true, compiled: true, restart_required: false, hot_reload: true },
-        effective: { usable: false, state: "unavailable", reason_code: "missing_dependency", next_action: "install", provider_missing: true },
-      },
-      {
         ref: { manager: "assistant", kind: "extension", id: "recording" },
         name: "Recording",
         origin: "builtin_extension",
         categories: ["apps"],
         tier: "featured",
-        availability: { state: "needs_setup" },
-        module_lifecycle: { module_id: "recording", enabled: false, loaded: true, compiled: true, restart_required: true, hot_reload: false },
-        effective: { usable: false, state: "unavailable", reason_code: "missing_dependency", next_action: "install", provider_missing: true },
+        availability: { state: "unavailable", reason: "runtime_error" },
+        module_lifecycle: {
+          module_id: "recording", enabled: true, loaded: false, compiled: true,
+          restart_required: false, hot_reload: false, reason: "Failed to load module.",
+        },
+        effective: {
+          usable: false, state: "unavailable", reason_code: "module_load_failed",
+          next_action: "inspect_error", provider_missing: true,
+        },
       },
       {
         ref: { manager: "assistant", kind: "extension", id: "live-builtin" },
@@ -239,40 +216,19 @@ it("keeps current-Hub category counts authoritative and strips legacy provider-m
         tier: "featured",
         availability: { state: "available" },
         module_lifecycle: { module_id: "live-builtin", enabled: true, loaded: true, compiled: true, restart_required: false, hot_reload: true },
-        effective: { usable: false, state: "unavailable", reason_code: "missing_dependency", next_action: "install" },
+        effective: { usable: true, state: "ready", next_action: "none", provider_missing: false },
       },
     ],
-    total: 4,
+    total: 3,
   }, "assistant");
-  expect(legacy.items.map((item) => item.ref.id)).toEqual(["recording", "live-builtin"]);
-  expect(legacy.categories.map((cat) => [cat.id, cat.count])).toEqual([["apps", 4], ["data", 2]]);
-  expect(legacy.total).toBe(4);
-
-  // Older Hub rejected built-in module stamped provider_missing: true next to reason_code: module_load_failed;
-  // decoder must keep the load failure visible in the catalog and preserve category counts.
-  const legacyRejected = decodeCapabilitiesCatalog({
-    categories: [{ id: "apps", label: "Apps", order: 0, count: 1 }],
-    items: [{
-      ref: { manager: "assistant", kind: "extension", id: "recording" },
-      name: "Recording",
-      origin: "builtin_extension",
-      categories: ["apps"],
-      tier: "featured",
-      availability: { state: "unavailable", reason: "runtime_error" },
-      module_lifecycle: {
-        module_id: "recording", enabled: true, loaded: false, compiled: true,
-        restart_required: false, hot_reload: false, reason: "Failed to load module.",
-      },
-      effective: {
-        usable: false, state: "unavailable", reason_code: "module_load_failed",
-        next_action: "inspect_error", provider_missing: true,
-      },
-    }],
-    total: 1,
-  }, "assistant");
-  expect(legacyRejected.items.map((item) => item.ref.id)).toEqual(["recording"]);
-  expect(legacyRejected.categories[0]!.count).toBe(1);
-  expect(legacyRejected.total).toBe(1);
+  // Server owns catalog membership and category aggregation across all clients; older-Hub placeholders
+  // remain aligned with server counts and are rendered neutrally via isExtensionProviderMissing().
+  expect(decoded.items.map((item) => item.ref.id)).toEqual(["health", "recording", "live-builtin"]);
+  expect(decoded.categories.map((cat) => [cat.id, cat.count])).toEqual([["apps", 3], ["data", 2]]);
+  expect(decoded.total).toBe(3);
+  expect(isExtensionProviderMissing(decoded.items[0]!)).toBe(true);
+  expect(isExtensionProviderMissing(decoded.items[1]!)).toBe(false);
+  expect(isExtensionProviderMissing(decoded.items[2]!)).toBe(false);
 });
 
 it("accepts canonical extension details resolved from builtin_module and retired connector aliases, and rejects unrelated items", () => {
