@@ -1,0 +1,400 @@
+{
+  "string": [
+    {
+      "name": "permission_policy_title",
+      "value": "权限"
+    },
+    {
+      "name": "permission_policy_scope_intro",
+      "value": "在这里统一设置 Persona 能替你做什么。可以选择预设或逐项调整；保存前不会生效，增加权限的更改会先请你确认。"
+    },
+    {
+      "name": "permission_policy_saved_state",
+      "value": "已保存到此助手"
+    },
+    {
+      "name": "permission_policy_unsaved",
+      "value": "有未保存的更改"
+    },
+    {
+      "name": "permission_policy_save",
+      "value": "保存更改"
+    },
+    {
+      "name": "permission_policy_discard",
+      "value": "放弃"
+    },
+    {
+      "name": "permission_policy_saved",
+      "value": "权限已保存"
+    },
+    {
+      "name": "permission_policy_save_failed",
+      "value": "更改尚未保存。请检查连接后重试。"
+    },
+    {
+      "name": "permission_policy_confirm_required",
+      "value": "这些更改会扩大权限。请确认后继续。"
+    },
+    {
+      "name": "permission_policy_confirm_title",
+      "value": "允许更多权限？"
+    },
+    {
+      "name": "permission_policy_confirm_intro",
+      "value": "这些更改会让 Persona 不必每次都询问。以下保护始终生效："
+    },
+    {
+      "name": "permission_policy_confirm_action",
+      "value": "确认并保存"
+    },
+    {
+      "name": "permission_policy_presets_title",
+      "value": "快捷预设"
+    },
+    {
+      "name": "permission_policy_current_preset",
+      "value": "当前预设：{preset}"
+    },
+    {
+      "name": "permission_policy_preset_strict_control",
+      "value": "严格管控"
+    },
+    {
+      "name": "permission_policy_preset_strict_control_desc",
+      "value": "几乎所有操作前都会询问。适合希望严密把关时使用。"
+    },
+    {
+      "name": "permission_policy_preset_developer_velocity",
+      "value": "开发者提速"
+    },
+    {
+      "name": "permission_policy_preset_developer_velocity_desc",
+      "value": "Persona 可在工作区中例行操作而不反复询问，但高风险更改和敏感个人领域仍会询问。推荐日常使用。"
+    },
+    {
+      "name": "permission_policy_preset_full_custody",
+      "value": "完全托管"
+    },
+    {
+      "name": "permission_policy_preset_full_custody_desc",
+      "value": "Persona 可代为处理工作区、个人和凭据任务，询问最少。以下保护仍然生效。"
+    },
+    {
+      "name": "permission_policy_preset_custom",
+      "value": "自定义"
+    },
+    {
+      "name": "permission_policy_preset_custom_desc",
+      "value": "由本页多项设置组合而成。"
+    },
+    {
+      "name": "permission_policy_value_custom",
+      "value": "已在其他设备上设置"
+    },
+    {
+      "name": "permission_policy_value_custom_desc",
+      "value": "此值由较新版本的 Persona 设置。请在此选择一项来替换。"
+    },
+    {
+      "name": "permission_policy_block_workspace",
+      "value": "工作区与设备"
+    },
+    {
+      "name": "permission_policy_block_workspace_desc",
+      "value": "Persona 可以对文件、命令和你的电脑做什么。"
+    },
+    {
+      "name": "permission_policy_block_personal",
+      "value": "外发与个人敏感域"
+    },
+    {
+      "name": "permission_policy_block_personal_desc",
+      "value": "分别设置资金、健康与隐私，以及代表你行事或发言的权限。"
+    },
+    {
+      "name": "permission_policy_block_credentials",
+      "value": "凭据与主权"
+    },
+    {
+      "name": "permission_policy_block_credentials_desc",
+      "value": "Persona 对密码、验证码、设备门锁和权限更改的权限范围。"
+    },
+    {
+      "name": "permission_policy_block_trigger",
+      "value": "触发与自动化"
+    },
+    {
+      "name": "permission_policy_block_trigger_desc",
+      "value": "谁可以唤醒 Persona，以及定时或外部触发的工作可以做什么。"
+    },
+    {
+      "name": "permission_policy_workspace_label_ask_every_time",
+      "value": "每次都询问"
+    },
+    {
+      "name": "permission_policy_workspace_label_auto_edit",
+      "value": "自动编辑工作区"
+    },
+    {
+      "name": "permission_policy_workspace_label_full_access",
+      "value": "完全访问"
+    },
+    {
+      "name": "permission_policy_workspace_desc_ask_every_time",
+      "value": "Persona 在编辑文件或运行命令前会询问。"
+    },
+    {
+      "name": "permission_policy_workspace_desc_auto_edit",
+      "value": "Persona 可编辑工作区文件，但运行命令和高风险更改前仍会询问。"
+    },
+    {
+      "name": "permission_policy_workspace_desc_full_access",
+      "value": "Persona 可编辑文件并运行命令，无需例行询问。"
+    },
+    {
+      "name": "permission_policy_confirm_high_risk_label",
+      "value": "确认高风险更改"
+    },
+    {
+      "name": "permission_policy_confirm_high_risk_hint",
+      "value": "强制推送、受保护分支合并、生产部署和不可逆删除前仍会询问。仅在完全访问下可用。"
+    },
+    {
+      "name": "permission_policy_personal_domain_money_spending",
+      "value": "资金与消费"
+    },
+    {
+      "name": "permission_policy_personal_domain_health_privacy",
+      "value": "健康与隐私"
+    },
+    {
+      "name": "permission_policy_personal_domain_speaking_as_owner",
+      "value": "代表你行事"
+    },
+    {
+      "name": "permission_policy_personal_label_disabled",
+      "value": "关闭"
+    },
+    {
+      "name": "permission_policy_personal_label_ask_every_time",
+      "value": "每次都询问"
+    },
+    {
+      "name": "permission_policy_personal_label_auto_within_scope",
+      "value": "限额内自动"
+    },
+    {
+      "name": "permission_policy_personal_label_full_delegation",
+      "value": "完全委托"
+    },
+    {
+      "name": "permission_policy_personal_desc_disabled",
+      "value": "Persona 不会在此领域采取行动。"
+    },
+    {
+      "name": "permission_policy_personal_desc_ask_every_time",
+      "value": "Persona 在此领域每次行动前都会询问。"
+    },
+    {
+      "name": "permission_policy_personal_desc_auto_within_scope",
+      "value": "Persona 可在 Hub 上设置的限额和白名单内自行行动。"
+    },
+    {
+      "name": "permission_policy_personal_desc_full_delegation",
+      "value": "Persona 可在此领域行动，无需例行询问。"
+    },
+    {
+      "name": "permission_policy_credential_domain_passwords_login",
+      "value": "密码与登录"
+    },
+    {
+      "name": "permission_policy_credential_domain_second_factor",
+      "value": "双重验证码"
+    },
+    {
+      "name": "permission_policy_credential_domain_device_physical_lock",
+      "value": "设备与物理门锁"
+    },
+    {
+      "name": "permission_policy_credential_domain_policy_settings_mutation",
+      "value": "权限更改"
+    },
+    {
+      "name": "permission_policy_credential_label_disabled",
+      "value": "关闭"
+    },
+    {
+      "name": "permission_policy_credential_label_owner_isolated_only",
+      "value": "仅你本人"
+    },
+    {
+      "name": "permission_policy_credential_label_managed_vault_auto_fill",
+      "value": "从保险库自动填充"
+    },
+    {
+      "name": "permission_policy_credential_label_full_delegation",
+      "value": "完全委托"
+    },
+    {
+      "name": "permission_policy_credential_desc_disabled",
+      "value": "Persona 不能使用或更改此项。"
+    },
+    {
+      "name": "permission_policy_credential_desc_owner_isolated_only",
+      "value": "仅保留在你的隔离空间内，Persona 不会代你操作。"
+    },
+    {
+      "name": "permission_policy_credential_desc_managed_vault_auto_fill",
+      "value": "Persona 可在白名单目标中从受管理的保险库自动填充已保存内容。"
+    },
+    {
+      "name": "permission_policy_credential_desc_full_delegation",
+      "value": "Persona 可代你处理此项，无需例行询问。"
+    },
+    {
+      "name": "permission_policy_external_title",
+      "value": "外部输入"
+    },
+    {
+      "name": "permission_policy_external_label_ignore",
+      "value": "忽略"
+    },
+    {
+      "name": "permission_policy_external_label_read_only_draft",
+      "value": "仅生成草稿"
+    },
+    {
+      "name": "permission_policy_external_label_allowlisted",
+      "value": "仅白名单内"
+    },
+    {
+      "name": "permission_policy_external_label_full_delegation",
+      "value": "完全委托"
+    },
+    {
+      "name": "permission_policy_external_desc_ignore",
+      "value": "外部输入不会启动任何工作。"
+    },
+    {
+      "name": "permission_policy_external_desc_read_only_draft",
+      "value": "Persona 可起草回复，但不会发送或更改任何内容。"
+    },
+    {
+      "name": "permission_policy_external_desc_allowlisted",
+      "value": "外部输入只能执行你白名单中的操作。"
+    },
+    {
+      "name": "permission_policy_external_desc_full_delegation",
+      "value": "外部输入可运行允许的工作，无需例行询问。"
+    },
+    {
+      "name": "permission_policy_automation_title",
+      "value": "自动化规则"
+    },
+    {
+      "name": "permission_policy_automation_label_draft",
+      "value": "仅生成草稿"
+    },
+    {
+      "name": "permission_policy_automation_label_rule_allowlist",
+      "value": "仅白名单规则"
+    },
+    {
+      "name": "permission_policy_automation_label_full_delegation",
+      "value": "完全委托"
+    },
+    {
+      "name": "permission_policy_automation_desc_draft",
+      "value": "自动化可以准备草稿，但行动前会等待你确认。"
+    },
+    {
+      "name": "permission_policy_automation_desc_rule_allowlist",
+      "value": "只会运行你明确列出的自动化规则。"
+    },
+    {
+      "name": "permission_policy_automation_desc_full_delegation",
+      "value": "自动化可运行允许的工作，无需例行询问。"
+    },
+    {
+      "name": "permission_policy_boundaries_title",
+      "value": "始终受保护"
+    },
+    {
+      "name": "permission_policy_boundary_read_only",
+      "value": "只读访问不会变成更改权限；扩权请求保持只读。"
+    },
+    {
+      "name": "permission_policy_boundary_irreversible",
+      "value": "不可逆计划必须得到你的确认。"
+    },
+    {
+      "name": "permission_policy_boundary_credentials",
+      "value": "密码、登录和双重验证码必须得到你的确认。"
+    },
+    {
+      "name": "permission_policy_boundary_physical_lock",
+      "value": "物理门锁和设备解锁必须得到你的确认。"
+    },
+    {
+      "name": "permission_policy_boundary_privacy_outbound",
+      "value": "从隐私空间外发的任何内容必须得到你的确认。"
+    },
+    {
+      "name": "permission_policy_scope_notes_title",
+      "value": "适用范围"
+    },
+    {
+      "name": "permission_policy_scope_global",
+      "value": "这是此助手上所有 Agent 和 Assistant 的全局权限策略。"
+    },
+    {
+      "name": "permission_policy_scope_session",
+      "value": "针对单个会话的临时权限切换保持独立。"
+    },
+    {
+      "name": "permission_policy_scope_launcher",
+      "value": "带独立默认值的启动器（例如 Cursor）保留单独的启动器设置，请在启动器页面查看。"
+    },
+    {
+      "name": "permission_policy_scope_legacy",
+      "value": "仍会保存旧权限字段的旧版应用会与此策略保持一致；旧值冲突时，在确认前沿用更安全的选择。"
+    },
+    {
+      "name": "permission_policy_migration_title",
+      "value": "权限设置需要快速确认"
+    },
+    {
+      "name": "permission_policy_migration_mixed_body",
+      "value": "旧版权限设置彼此不一致。为安全起见，在确认或切换到严格管控之前沿用更严格的设置。"
+    },
+    {
+      "name": "permission_policy_migration_legacy_body",
+      "value": "我们已将旧版权限设置转换为新模型。请确认它们，或切换到严格管控。"
+    },
+    {
+      "name": "permission_policy_migration_invalid_body",
+      "value": "无法读取已保存的权限设置，因此在确认或切换到严格管控之前沿用更安全的默认值。"
+    },
+    {
+      "name": "permission_policy_migration_reconfirm",
+      "value": "确认这些设置"
+    },
+    {
+      "name": "permission_policy_migration_downgrade",
+      "value": "切换到严格管控"
+    },
+    {
+      "name": "permission_policy_managed_title",
+      "value": "权限"
+    },
+    {
+      "name": "permission_policy_managed_hint",
+      "value": "在「设置 → 权限」中管理。点击查看或更改。"
+    },
+    {
+      "name": "settings_copy_permission_boundary_note",
+      "value": "复制设置只会复制这五项可移植开关，绝不会复制权限等级或权限策略。"
+    }
+  ]
+}

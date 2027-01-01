@@ -14,28 +14,19 @@ import {
   hasUnifiedPermissionTier,
   unifiedPermissionTierTitleKey
 } from '../core/UnifiedPermissionTier';
+import { permissionPolicyReadOnlySummaryKeys } from '../core/PermissionPolicy.ts';
 import {
   assistantProfilePathForManager,
-  buildOrchestrationPolicyPayload,
   buildPromptSlimPayload,
   buildReadSettingsUpdatePayload,
-  displayedOrchestrationPolicy,
   hasModelLedRetiredNotice,
-  isAutonomousConfirmationRequiredError,
-  isKnownOrchestrationPolicy,
   managerHeader,
-  ORCHESTRATION_POLICY_TIERS,
-  type OrchestrationPolicyTier,
-  orchestrationPolicyDescKey,
-  orchestrationPolicyTitleKey,
-  orchestrationTierChangeNeeded,
   parseReadSettingsResponse,
   type PromptSlimRow,
   promptSlimHintKey,
   promptSlimLabelKey,
   promptSlimRows,
-  type ReadSettingsState,
-  requiresAutonomousConfirmation
+  type ReadSettingsState
 } from '../core/LabsSettings';
 import { Tokens } from '../design/Tokens';
 import { Symbols } from '../design/Symbols';
@@ -211,9 +202,6 @@ export struct PhoneAgentSettingsPage {
   private govMounted:boolean = false;
   @Local draft:string = '';
   @Local folderAction:string = 'block';
-  @Local private policySaving:boolean = false;
-  @Local private policyError:string = '';
-  @Local private autonomousConfirmOpen:boolean = false;
   @Local private promptSlimSaving:string = '';
   @Local private promptSlimError:string = '';
   @Local private notice:OrchestrationNoticePreference = orchestrationNoticePreference;
@@ -345,7 +333,7 @@ export struct PhoneAgentSettingsPage {
     if (!sameOwner || (machine && machine!==this.form.machine)) this.textDraft.close();
     if (!sameOwner) this.resetWave63LocalDrafts();
     this.ownerContext=current; this.draft=''; this.folderAction='block';
-    this.policyError = ''; this.promptSlimError = ''; this.readSettingsError = '';
+    this.promptSlimError = ''; this.readSettingsError = '';
     this.deliveryGateError = ''; this.githubAuthFallback = null; this.lastGithubAuthKey = ''; this.githubAuthSeq++;
     this.switchAllModel.syncOwner(this.model);
     if (this.page !== 'phone_agent_followup') {
@@ -1392,12 +1380,19 @@ export struct PhoneAgentSettingsPage {
     .id('settings.agent.inbox_automation.card')
   }
 
-  private currentOrchestrationPolicy():string { return Wire.text(this.form.data, 'orchestration_policy'); }
   private currentPermissionTier():string { return Wire.text(this.form.data, 'permission_tier'); }
   private hasUnifiedPermissionTier():boolean { return hasUnifiedPermissionTier(this.form.data); }
   private openUnifiedPermissions():void {
     Haptics.tap();
     this.onOpenPage('phone_default_permissions');
+  }
+
+  private permissionPolicySummaryText():string {
+    const state = this.form.permissionPolicyState();
+    const fallbackKey = unifiedPermissionTierTitleKey(this.currentPermissionTier() || Wire.text(this.form.data, 'default_permission_mode'));
+    const summary = permissionPolicyReadOnlySummaryKeys(state, fallbackKey);
+    if (summary.detailKey) return tr(summary.presetKey) + ' · ' + tr(summary.detailKey);
+    return tr(summary.presetKey);
   }
 
   private currentDeliveryGate():string {
@@ -1584,45 +1579,8 @@ export struct PhoneAgentSettingsPage {
     }
   }
 
-  private async applyOrchestrationPolicy(target:OrchestrationPolicyTier, confirmAutonomous:boolean = false):Promise<void> {
-    if (this.policySaving || !this.model.connected || this.model.demo) return;
-    const manager = this.activeManager();
-    this.policySaving = true;
-    this.policyError = '';
-    try {
-      const res = await this.model.repo().call(
-        assistantProfilePathForManager(manager),
-        'PUT',
-        buildOrchestrationPolicyPayload(target, confirmAutonomous),
-        '',
-        undefined,
-        false,
-        undefined,
-        false,
-        undefined,
-        managerHeader(manager)
-      );
-      if (!this.govMounted) return;
-      this.form.data = res;
-      this.autonomousConfirmOpen = false;
-      settingsV2StateStore.ingestAssistantRecord(this.model, res);
-      this.model.refreshAssistantSettings().catch(() => undefined);
-      toastCenter.success(tr('saved'));
-    } catch (err) {
-      if (!this.govMounted) return;
-      if (err instanceof HttpFailure && isAutonomousConfirmationRequiredError(err.status, err.code)) {
-        this.policyError = tr('orchestration_autonomous_unconfirmed');
-        this.autonomousConfirmOpen = true;
-      } else {
-        this.policyError = trError(err instanceof Error ? err.message : String(err));
-      }
-    } finally {
-      if (this.govMounted) this.policySaving = false;
-    }
-  }
-
   private async savePromptSlim(field:string, on:boolean):Promise<void> {
-    if (this.promptSlimSaving || this.policySaving || !this.model.connected || this.model.demo) return;
+    if (this.promptSlimSaving || !this.model.connected || this.model.demo) return;
     const manager = this.activeManager();
     this.promptSlimSaving = field;
     this.promptSlimError = '';
@@ -1652,111 +1610,10 @@ export struct PhoneAgentSettingsPage {
     }
   }
 
-  private onSelectOrchestrationTier(tier:OrchestrationPolicyTier):void {
-    if (!orchestrationTierChangeNeeded(this.currentOrchestrationPolicy(), tier) || this.policySaving) return;
-    Haptics.tap();
-    if (requiresAutonomousConfirmation(tier)) {
-      this.policyError = '';
-      this.autonomousConfirmOpen = true;
-      return;
-    }
-    void this.applyOrchestrationPolicy(tier, false);
-  }
-
-  @Builder private autonomousConfirmSheetBuilder() {
-    Column({ space: Tokens.spaceM }) {
-      PersonaSheetHeader({
-        title: tr('orchestration_autonomous_confirm_title'),
-        closeIdentity: 'settings.agent.orchestration.autonomous.close',
-        onClose: () => { this.autonomousConfirmOpen = false; }
-      })
-
-      Column({ space: Tokens.spaceM }) {
-        if (this.policyError) {
-          Text(this.policyError)
-            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontColor(Colors.danger)
-            .padding(Tokens.spaceM)
-            .width('100%')
-            .backgroundColor(Colors.dangerWash)
-            .borderRadius(Tokens.radiusCard)
-        }
-
-        Text(tr('orchestration_autonomous_confirm_intro'))
-          .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyUi'))
-          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          .fontColor(Colors.ink)
-          .width('100%')
-
-        Column({ space: Tokens.spaceS }) {
-          Text('• ' + tr('orchestration_autonomous_boundary_physical'))
-            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontColor(Colors.secondary)
-            .width('100%')
-          Text('• ' + tr('orchestration_autonomous_boundary_owner_only'))
-            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontColor(Colors.secondary)
-            .width('100%')
-          Text('• ' + tr('orchestration_autonomous_boundary_downgrade'))
-            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontColor(Colors.secondary)
-            .width('100%')
-        }
-        .width('100%')
-        .padding(Tokens.spaceM)
-        .backgroundColor(Colors.card(true))
-        .borderRadius(Tokens.radiusCard)
-
-        Row({ space: Tokens.spaceS }) {
-          Button(tr('cancel'), { type: ButtonType.Capsule })
-            .attributeModifier(ButtonStyles.secondaryFor(this.environment.isCompactSlab))
-            .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
-            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-            .layoutWeight(1)
-            .constraintSize({ minHeight: Tokens.controlBar })
-            .onClick(() => {
-              Haptics.tap();
-              this.autonomousConfirmOpen = false;
-            })
-          Button(this.policySaving ? tr('saving') : tr('orchestration_autonomous_confirm_action'), { type: ButtonType.Capsule })
-            .attributeModifier(ButtonStyles.primaryFor(this.environment.isCompactSlab))
-            .fontSize(Tokens.typeSize('buttonPrimary', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('buttonPrimary'))
-            .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
-            .layoutWeight(1)
-            .constraintSize({ minHeight: Tokens.controlBar })
-            .enabled(!this.policySaving)
-            .accessibilityText(tr('orchestration_autonomous_confirm_action'))
-            .onClick(() => {
-              Haptics.tap();
-              void this.applyOrchestrationPolicy('autonomous', true);
-            })
-            .id('settings.agent.orchestration.autonomous.confirm')
-        }
-        .width('100%')
-      }
-      .width('100%')
-      .padding({ left: PhoneStyle.page, right: PhoneStyle.page, bottom: Tokens.spaceXl })
-    }
-    .width('100%')
-    .height('100%')
-    .backgroundColor(Colors.sheetBackground)
-  }
-
   @Computed get machines():ResourceRow[] { return this.form.machines(this.model); }
   @Computed get options():Record<string,Object>[] { return Wire.rows(this.form.data,'settings'); }
   @Computed get rules():Record<string,Object>[] { return Wire.rows(this.form.data,'rules'); }
-  @Computed get follow():string[] { return Object.keys(FOLLOW_FIELDS).filter((key:string) => typeof this.form.data[key] === 'boolean' && (!this.model.demo || !isGovernanceGuardField(key)) && (!this.model.demo || key !== 'main_background_to_notifications') && !(key === 'park_watch_auto_approve' && this.hasUnifiedPermissionTier())); }
+  @Computed get follow():string[] { return Object.keys(FOLLOW_FIELDS).filter((key:string) => typeof this.form.data[key] === 'boolean' && (!this.model.demo || !isGovernanceGuardField(key)) && (!this.model.demo || key !== 'main_background_to_notifications') && !(key === 'park_watch_auto_approve' && this.hasUnifiedPermissionTier()) && key !== 'park_watch_auto_approve'); }
   private canEdit():boolean { return this.model.connected && !this.form.saving && !this.form.loading && !this.form.error && (this.page!=='phone_agent_folders' || Wire.bool(this.form.data,'supports_expected_rules')); }
   private canEditFollowKey(key:string):boolean {
     return this.canEdit() && ((!isGovernanceGuardField(key) && key !== 'main_background_to_notifications') || (!this.model.demo && isAssistantProfileOwnerEditable(this.form.data, this.activeManager())));
@@ -2853,9 +2710,9 @@ export struct PhoneAgentSettingsPage {
                 .accessibilityText(tr(FOLLOW_FIELDS[key]))
                 .onChange((v:boolean) => this.save(key,v)).id('settings.agent.option.'+key)
             }.width('100%').constraintSize({minHeight:48}).padding({left:15,right:12,top:5,bottom:5})
-            if (index<this.follow.length-1 || (this.hasUnifiedPermissionTier() && !this.model.demo)) this.separator()
+            if (index<this.follow.length-1 || !this.model.demo) this.separator()
           },(key:string) => key + ':' + String(this.form.data[key]))
-          if (this.hasUnifiedPermissionTier() && !this.model.demo) {
+          if (!this.model.demo) {
             Button({ type: ButtonType.Normal }) {
               Row({ space: 8 }) {
                 Column({ space: 2 }) {
@@ -3026,82 +2883,34 @@ export struct PhoneAgentSettingsPage {
             }.width('100%').constraintSize({minHeight:48}).padding({left:15,right:12,top:8,bottom:8})
           }
         }.width('100%').backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
-        if (this.page==='phone_agent_followup' && (this.hasUnifiedPermissionTier() || isKnownOrchestrationPolicy(this.currentOrchestrationPolicy()))) Column({space:Tokens.spaceS}) {
-          if (this.hasUnifiedPermissionTier()) {
-            Button({ type: ButtonType.Normal }) {
-              Row({ space: 8 }) {
-                Column({ space: Tokens.spaceXxs }) {
-                  Text(tr('orchestration_policy_title'))
-                    .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
-                    .minFontScale(Tokens.typeMinScale('bodyUi'))
-                    .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(Colors.ink)
-                  Text(tr('unified_permission_managed_hint'))
-                    .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-                    .minFontScale(Tokens.typeMinScale('caption'))
-                    .maxFontScale(Tokens.typeMaxScale('caption'))
-                    .fontColor(Colors.secondary)
-                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                Text(tr(unifiedPermissionTierTitleKey(this.currentPermissionTier())))
+        if (this.page==='phone_agent_followup') Column({space:Tokens.spaceS}) {
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: 8 }) {
+              Column({ space: Tokens.spaceXxs }) {
+                Text(tr('permission_policy_managed_title'))
+                  .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('bodyUi'))
+                  .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Colors.ink)
+                Text(tr('permission_policy_managed_hint'))
                   .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('caption'))
                   .maxFontScale(Tokens.typeMaxScale('caption'))
                   .fontColor(Colors.secondary)
-                SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('14vp').fontColor([Colors.secondary])
-              }.width('100%').constraintSize({ minHeight: Tokens.controlBar })
-            }
-            .width('100%').padding(0).backgroundColor(Color.Transparent)
-            .accessibilityText(tr('orchestration_policy_title') + ' · ' + tr(unifiedPermissionTierTitleKey(this.currentPermissionTier())))
-            .onClick(() => this.openUnifiedPermissions())
-            .id('settings.agent.orchestration.managed')
-          } else {
-          Column({space:Tokens.spaceXs}) {
-            Text(tr('orchestration_policy_title'))
-              .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('bodyUi'))
-              .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-              .fontWeight(FontWeight.Medium)
-              .fontColor(Colors.ink)
-            Text(tr('orchestration_policy_hint'))
-              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              .fontColor(Colors.secondary)
-          }.width('100%').alignItems(HorizontalAlign.Start)
-
-          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
-            ForEach(ORCHESTRATION_POLICY_TIERS.slice(), (tier:OrchestrationPolicyTier) => {
-              Button(tr(orchestrationPolicyTitleKey(tier)), { type: ButtonType.Capsule })
-                .constraintSize({ minHeight: Tokens.controlBar })
-                .backgroundColor(displayedOrchestrationPolicy(this.currentOrchestrationPolicy()) === tier ? Colors.selectedFilterFill : Colors.control)
-                .fontColor(displayedOrchestrationPolicy(this.currentOrchestrationPolicy()) === tier ? Colors.selectedFilterInk : Colors.ink)
-                .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('caption'))
-                .maxFontScale(Tokens.typeMaxScale('caption'))
-                .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-                .enabled(!this.policySaving && this.model.connected && !this.model.demo)
-                .accessibilityText(tr(orchestrationPolicyTitleKey(tier)))
-                .onClick(() => this.onSelectOrchestrationTier(tier))
-                .id('settings.agent.orchestration.' + tier)
-            }, (tier:OrchestrationPolicyTier) => 'orch.tier:' + tier)
-          }.width('100%')
-
-          Text(tr(orchestrationPolicyDescKey(displayedOrchestrationPolicy(this.currentOrchestrationPolicy()))))
-            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontColor(Colors.secondary)
-            .width('100%')
-
-          if (this.policyError) {
-            Text(this.policyError)
-              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              .fontColor(Colors.danger)
-              .width('100%')
+                Text(this.permissionPolicySummaryText())
+                  .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('14vp').fontColor([Colors.secondary])
+            }.width('100%').constraintSize({ minHeight: Tokens.controlBar })
           }
+          .width('100%').padding(0).backgroundColor(Color.Transparent)
+          .accessibilityText(tr('permission_policy_managed_title') + ' · ' + this.permissionPolicySummaryText())
+          .onClick(() => this.openUnifiedPermissions())
+          .id('settings.agent.orchestration.managed')
 
           if (hasModelLedRetiredNotice(this.form.data) && !this.notice.modelLedRetiredSeen) {
             Column({space:Tokens.spaceS}) {
@@ -3130,7 +2939,6 @@ export struct PhoneAgentSettingsPage {
             .borderRadius(Tokens.radiusCard)
             .id('settings.agent.orchestration.notice')
           }
-          }
 
           if (promptSlimRows(this.form.data).length > 0) {
             Divider().strokeWidth(0.5).color(Colors.divider)
@@ -3153,7 +2961,7 @@ export struct PhoneAgentSettingsPage {
                 }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                 Toggle({ type: ToggleType.Switch, isOn: row.on })
                   .selectedColor(Colors.action)
-                  .enabled(!row.locked && !this.promptSlimSaving && !this.policySaving && this.model.connected && !this.model.demo)
+                  .enabled(!row.locked && !this.promptSlimSaving && this.model.connected && !this.model.demo)
                   .accessibilityText(tr(promptSlimLabelKey(row.field)))
                   .onChange((v:boolean) => {
                     if (!row.locked && v !== row.on) {
@@ -3390,12 +3198,6 @@ export struct PhoneAgentSettingsPage {
             .fontColor(Colors.secondary).width('100%')
       }.width('100%').alignItems(HorizontalAlign.Start).padding(PhoneStyle.page)
       }.width('100%').height('100%').align(Alignment.TopStart).backgroundColor(Colors.grouped).id('settings.agent.configuration')
-      Column().width(0).height(0).bindSheet($$this.autonomousConfirmOpen, this.autonomousConfirmSheetBuilder(), {
-        height: SheetSize.MEDIUM,
-        showClose: false,
-        dragBar: true,
-        backgroundColor: Colors.sheetBackground
-      })
       Column().width(0).height(0).bindSheet($$this.autonomyAuditOpen, this.autonomyAuditSheetBuilder(), {
         height: SheetSize.LARGE,
         showClose: false,
