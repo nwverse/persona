@@ -88,7 +88,16 @@ func (c *Component) savePending(ctx context.Context, e *kb.Engine, tool string, 
 	if err := p.store(e.Store.Dir); err != nil {
 		return "", errors.New("could not save the private pending knowledge write")
 	}
-	return "Saved privately (categories: unknown). Classification pending.", nil
+	receipt := "Saved privately (categories: unknown). Classification pending."
+	if tool == "kb_update" {
+		var update updateArgs
+		if json.Unmarshal(args, &update) == nil {
+			for _, ignored := range kb.UserUnsupported(update.Kind, update.UserUpdate) {
+				receipt += "\nNot saved: " + ignored.Field + " (" + ignored.Reason + ")."
+			}
+		}
+	}
+	return receipt, nil
 }
 
 // Inspect the exact stored payload and each decoded string, including structural
@@ -370,9 +379,6 @@ func (p pendingWrite) apply(ctx context.Context, e *kb.Engine, cats []string) (b
 		})
 		return applied, err
 	case "kb_relations":
-		if !p.unchanged(e) {
-			return false, nil
-		}
 		var a relationArgs
 		if err := json.Unmarshal(p.Args, &a); err != nil {
 			return false, err
@@ -381,10 +387,11 @@ func (p pendingWrite) apply(ctx context.Context, e *kb.Engine, cats []string) (b
 		if err := validateRelationPayload(e, &caller, a.Kind, a.ID, a.RelationsAdd, a.RelationsRemove); err != nil {
 			return false, err
 		}
-		if err := applyRelationArgs(kbrel.WithCaller(ctx, caller), e, a.Kind, a.ID, a.RelationsAdd, a.RelationsRemove); err != nil {
-			return false, err
-		}
-		return true, nil
+		// The fingerprint is rechecked under the relation ledger lock together
+		// with the update, so a concurrent edit cannot be overwritten.
+		applied, err := applyRelationArgsGuarded(kbrel.WithCaller(ctx, caller), e, a.Kind, a.ID,
+			a.RelationsAdd, a.RelationsRemove, func() bool { return p.unchanged(e) })
+		return applied, err
 	}
 	return false, errors.New("unknown pending write")
 }

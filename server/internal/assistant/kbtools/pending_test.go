@@ -306,6 +306,44 @@ func TestPendingFingerprintCapturedBeforeClassificationWait(t *testing.T) {
 	}
 }
 
+func TestPendingReceiptReportsUnsupportedFields(t *testing.T) {
+	h := newHost(t)
+	if err := h.e.Store.PutPerson(&kb.Person{ID: "alice", Name: "Alice"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := failedInspection(relationToolContext(), context.DeadlineExceeded)
+	out, err := callKBUpdate(h, ctx, `{"kind":"people","id":"alice","note":"Synthetic note","project_mode":"short"}`)
+	if err != nil || !strings.Contains(out, "Not saved: project_mode") {
+		t.Fatalf("unsupported field was not reported: %q, %v", out, err)
+	}
+	pendingFiles(t, h.e, 1)
+}
+
+func TestPendingRelationsDoNotOverwriteConcurrentEdit(t *testing.T) {
+	h := newHost(t)
+	seedRelationToolEntities(t, h)
+	ctx := failedInspection(relationToolContext(), errors.New("unavailable"))
+	if _, err := callKBRelations(h, ctx, `{"kind":"people","id":"alice","relations_add":[{"kind":"owns","to":"projects/atlas","basis":"Queued basis"}]}`); err != nil {
+		t.Fatal(err)
+	}
+	RetryPendingWrites(t.Context(), h.e, pendingTables, writableTrack,
+		func(context.Context, string, string, time.Duration) ([]string, error) {
+			// A newer relation edit commits while classification is in flight.
+			if _, err := callKBRelations(h, relationToolContext(), `{"kind":"people","id":"alice","relations_add":[{"kind":"owns","to":"projects/atlas","basis":"Newer basis"}]}`); err != nil {
+				t.Error(err)
+			}
+			return nil, nil
+		}, time.Second)
+	paths := pendingFiles(t, h.e, 1)
+	if !strings.HasSuffix(paths[0], ".held") {
+		t.Fatalf("concurrent relation edit did not hold the queued replay: %s", paths[0])
+	}
+	edges := h.e.Store.Relations()
+	if len(edges) != 1 || edges[0].Basis != "Newer basis" {
+		t.Fatalf("stale relation replay overwrote newer edge: %+v", edges)
+	}
+}
+
 // A queued create pinned while the project was absent must not resurrect it
 // after a foreground create followed by soft deletion.
 func TestPendingQueuedCreateDoesNotResurrectDeletedProject(t *testing.T) {

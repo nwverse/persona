@@ -102,10 +102,41 @@ func (s *Store) UpdateRelations(add, remove []kbwire.Relation) error {
 	return s.updateRelations(add, remove, false)
 }
 
+// UpdateRelationsIfFresh applies removals and additions while fresh runs under
+// the relation ledger lock. A false result skips the update and reports
+// applied=false, so a fingerprint check is atomic with the write.
+func (s *Store) UpdateRelationsIfFresh(add, remove []kbwire.Relation, fresh func() bool) (bool, error) {
+	if s.ReadOnly() {
+		return false, ErrReadOnly
+	}
+	normalizedAdd, normalizedRemove, err := normalizeRelations(add, remove)
+	if err != nil {
+		return false, err
+	}
+	c := &s.relations
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if fresh != nil && !fresh() {
+		return false, nil
+	}
+	return true, s.applyRelationsLocked(normalizedAdd, normalizedRemove, false)
+}
+
 func (s *Store) updateRelations(add, remove []kbwire.Relation, recoverInvalid bool) error {
 	if s.ReadOnly() {
 		return ErrReadOnly
 	}
+	normalizedAdd, normalizedRemove, err := normalizeRelations(add, remove)
+	if err != nil {
+		return err
+	}
+	c := &s.relations
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return s.applyRelationsLocked(normalizedAdd, normalizedRemove, recoverInvalid)
+}
+
+func normalizeRelations(add, remove []kbwire.Relation) ([]kbwire.Relation, []kbwire.Relation, error) {
 	normalizedAdd := make([]kbwire.Relation, len(add))
 	for i, r := range add {
 		if r.Origin == "" {
@@ -113,7 +144,7 @@ func (s *Store) updateRelations(add, remove []kbwire.Relation, recoverInvalid bo
 		}
 		n, err := kbrel.Normalize(r)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		normalizedAdd[i] = n
 	}
@@ -121,13 +152,14 @@ func (s *Store) updateRelations(add, remove []kbwire.Relation, recoverInvalid bo
 	for i, r := range remove {
 		n, err := normalizeForRemove(r)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		normalizedRemove[i] = n
 	}
-	c := &s.relations
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	return normalizedAdd, normalizedRemove, nil
+}
+
+func (s *Store) applyRelationsLocked(normalizedAdd, normalizedRemove []kbwire.Relation, recoverInvalid bool) error {
 	edges, err := s.loadRelationsLocked()
 	skipped := 0
 	if err != nil {
