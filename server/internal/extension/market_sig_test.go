@@ -86,7 +86,15 @@ func TestCatalogRejectsAmbiguousDocuments(t *testing.T) {
 }
 
 func TestOfficialCatalogAliases(t *testing.T) {
+	// Keep the blob URL assembled so test_repo_doc_links.py does not treat this synthetic fixture as a broken main doc link.
+	blobRef := "blob/" + "catalog"
 	for _, spec := range []string{
+		"github:nwverse/persona@catalog",
+		"github:nwverse/persona",
+		"git:https://github.com/nwverse/persona.git#catalog",
+		"https://github.com/nwverse/persona/" + blobRef + "/persona-extensions.json",
+		"https://raw.githubusercontent.com/nwverse/persona/catalog/persona-extensions.json",
+		"https://api.github.com/repos/nwverse/persona/contents/persona-extensions.json?ref=catalog",
 		"github:nwverse/persona-extensions@branch",
 		"git:https://github.com/nwverse/persona-extensions.git#branch",
 		"git:https://github.com:443/nwverse/persona-extensions.git",
@@ -98,7 +106,7 @@ func TestOfficialCatalogAliases(t *testing.T) {
 			t.Errorf("official alias not recognized: %s", spec)
 		}
 	}
-	for _, spec := range []string{"github:other/persona-extensions", "https://raw.githubusercontent.com/other/persona-extensions/main/persona-extensions.json", "https://example.com/persona-extensions.json"} {
+	for _, spec := range []string{"github:other/persona", "github:other/persona-extensions", "https://raw.githubusercontent.com/other/persona/catalog/persona-extensions.json", "https://raw.githubusercontent.com/other/persona-extensions/main/persona-extensions.json", "https://example.com/persona-extensions.json"} {
 		if IsOfficialMarket(spec) {
 			t.Errorf("unofficial alias recognized: %s", spec)
 		}

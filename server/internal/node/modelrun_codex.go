@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
@@ -32,7 +34,7 @@ func (n *Node) codexResolvePorts(ctx context.Context) modelpool.CodexResolvePort
 	return modelpool.NewCodexResolvePorts(
 		func() []string { return modelswitch.ModelSourceEnvironment(sourceproxy.SourceOrBackground(ctx), n.bin) },
 		codexstart.StartProgram,
-		guardCodexWritableSymlinks,
+		codexterminal.GuardWritable,
 		modelswitch.CodexModelSource,
 	)
 }
@@ -117,7 +119,7 @@ func (n *Node) modelRunCodexCommand(ctx context.Context, launcher string, args [
 	var launchArgs []string
 	var env map[string]string
 	if runtime.GOOS == "windows" {
-		if launch.Agent != "codex" || launch.EnvUnknown || codexOnRemote(launch.Args) || codexwrapper.CodexReadonlyConflict(launch.Args) ||
+		if launch.Agent != "codex" || launch.EnvUnknown || codexstart.OnRemote(launch.Args) || codexwrapper.CodexReadonlyConflict(launch.Args) ||
 			strings.EqualFold(filepath.Ext(launch.File), ".ps1") {
 			return nil, false, errors.New("model.run: cannot isolate Codex launcher")
 		}
@@ -165,14 +167,14 @@ func (n *Node) resolveAuditedCodexRun(launch mprobe.Probe, bin, dir string) (str
 			bin, launch.Agent = launch.File, "codex"
 		} else {
 			sp, err := launchers.ScriptProbeIn(launch.File, n.home, nil)
-			if err != nil || sp.Agent != "codex" || sp.EnvUnknown || codexOnRemote(sp.Args) || launchers.CodexScriptHasRemote(launch.File, n.home) || codexwrapper.CodexReadonlyConflict(sp.Args) {
+			if err != nil || sp.Agent != "codex" || sp.EnvUnknown || codexstart.OnRemote(sp.Args) || launchers.CodexScriptHasRemote(launch.File, n.home) || codexwrapper.CodexReadonlyConflict(sp.Args) {
 				return "", nil, nil, refuse
 			}
 			sp.Shell = launch.Shell
 			launch = sp
 		}
 	}
-	if launch.Agent != "codex" || launch.EnvUnknown || codexOnRemote(launch.Args) || codexwrapper.CodexReadonlyConflict(launch.Args) {
+	if launch.Agent != "codex" || launch.EnvUnknown || codexstart.OnRemote(launch.Args) || codexwrapper.CodexReadonlyConflict(launch.Args) {
 		return "", nil, nil, refuse
 	}
 	if ch := launch.Env["CODEX_HOME"]; ch != "" && !filepath.IsAbs(ch) {
@@ -192,7 +194,7 @@ func (n *Node) resolveAuditedCodexRun(launch mprobe.Probe, bin, dir string) (str
 			bin = cmdrules.ResolveBareExec("codex", env["PATH"], dir)
 		}
 	}
-	finalBin, finalArgs, finalEnv, missing, refused := codexwrapper.PeelCodexWrapperChain(bin, env["PATH"], dir, n.home, env, launch.Args, seen, codexdiscovery.IsCLIExecutable, codexWrapperProbeFn)
+	finalBin, finalArgs, finalEnv, missing, refused := codexwrapper.PeelCodexWrapperChain(bin, env["PATH"], dir, n.home, env, launch.Args, seen, codexdiscovery.IsCLIExecutable, n.codexCommands().WrapperProbe)
 	if missing {
 		return "", nil, nil, errors.New("model.run: Codex executable not found")
 	}

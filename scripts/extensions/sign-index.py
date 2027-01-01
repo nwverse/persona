@@ -108,6 +108,85 @@ def sign(payload_path, output, source_commit=None, base_catalog=None):
         _write_verified_atomic(output, catalog.encode(catalog.envelope(payload, [signature])))
 
 
+def check_mirror_advance(current_path, candidate_path, predecessor_path=None):
+    """Verify that replacing a legacy mirror's signed catalog with candidate is strictly monotonic.
+
+    Allows two safe cases:
+      1. Exact predecessor match (current == predecessor): normal lockstep mirror update.
+      2. Catch-up after a prior mirror failure: both current and candidate are validly signed with the
+         approved key, candidate is not identical to current, and candidate advances monotonically
+         without regressing source_commit ancestry or downloads_updated_at.
+    Returns "unchanged" when current and candidate are already byte-identical, or "advance" when
+    safe to replace; raises ValueError if replacing current would regress or overwrite a concurrent
+    unknown catalog.
+    """
+    current_raw = _read_bounded(current_path, catalog.MAX_CATALOG_BYTES)
+    candidate_raw = _read_bounded(candidate_path, catalog.MAX_CATALOG_BYTES)
+    if current_raw == candidate_raw:
+        return "unchanged"
+    current_payload, current_body = catalog.verified_data(current_raw)
+    candidate_payload, candidate_body = catalog.verified_data(candidate_raw)
+    if current_payload == candidate_payload:
+        return "unchanged"
+    candidate_gen = catalog.validate_generation(candidate_body.get("generation"))
+    if predecessor_path is not None:
+        predecessor_raw = _read_bounded(predecessor_path, catalog.MAX_CATALOG_BYTES)
+        predecessor_payload, _ = catalog.verified_data(predecessor_raw)
+        if current_payload == predecessor_payload:
+            if candidate_gen["base_catalog_hash"] != catalog.payload_hash(predecessor_payload):
+                raise ValueError("candidate base_catalog_hash does not match signed predecessor")
+            return "advance"
+    # Catch-up path: current must be a validly signed earlier generation.
+    # - When both generations belong to the monorepo (nwverse/persona), verify source_commit ancestry
+    #   in the trusted monorepo history and non-regressing downloads_updated_at.
+    # - When current came from the retired standalone distribution repository (nwverse/persona-extensions)
+    #   and candidate is a newer monorepo (nwverse/persona) generation, current's source_commit lives in
+    #   the legacy repository and cannot exist in monorepo git history; accept the cross-repository
+    #   cutover catch-up as long as candidate is signed from SOURCE_REPOSITORY and downloads_updated_at
+    #   does not regress.
+    current_gen = current_body.get("generation")
+    if current_gen is not None:
+        current_gen = catalog.validate_generation(current_gen)
+        cur_repo = current_gen["repository"]
+        cand_repo = candidate_gen["repository"]
+        cur_sha = current_gen["source_commit"]
+        cand_sha = candidate_gen["source_commit"]
+        # Always enforce non-regressing downloads_updated_at when both carry it.
+        cur_ts = current_body.get("downloads_updated_at")
+        cand_ts = candidate_body.get("downloads_updated_at")
+        if cur_ts and cand_ts and _parse_rfc3339(cand_ts) < _parse_rfc3339(cur_ts):
+            raise ValueError("candidate downloads_updated_at predates legacy mirror")
+        if cur_repo == catalog.DISTRIBUTION_REPOSITORY and cand_repo == catalog.SOURCE_REPOSITORY:
+            # Valid cross-repository catch-up from retired standalone distribution generation to monorepo.
+            return "advance"
+        if cur_repo != cand_repo:
+            raise ValueError(
+                "legacy mirror generation repository cannot transition to candidate; refusing to overwrite"
+            )
+        if cur_sha != cand_sha:
+            # Verify cur_sha is an ancestor of cand_sha in the trusted monorepo history; a concurrent
+            # commit on another branch or a newer commit in the legacy repo fails closed.
+            try:
+                index.git("merge-base", "--is-ancestor", cur_sha, cand_sha)
+            except ValueError:
+                raise ValueError(
+                    "legacy mirror source_commit is not an ancestor of candidate; refusing to overwrite"
+                ) from None
+        if cur_sha == cand_sha and cur_ts and cand_ts and _parse_rfc3339(cand_ts) == _parse_rfc3339(cur_ts):
+            # Same commit and same timestamp but different payload without matching predecessor hash:
+            # only allow if candidate directly chains from current.
+            if candidate_gen["base_catalog_hash"] != catalog.payload_hash(current_payload):
+                raise ValueError("legacy mirror diverges at the same source_commit; refusing to overwrite")
+    return "advance"
+
+
+def _parse_rfc3339(value):
+    import datetime
+    catalog.validate_downloads_timestamp(value)
+    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    return datetime.datetime.fromisoformat(text)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -123,11 +202,19 @@ def main():
     signing.add_argument("--output", required=True)
     signing.add_argument("--source-commit", required=True, help="Trusted Actions checkout SHA, not artifact metadata")
     signing.add_argument("--base-catalog", help="Verified signed predecessor catalog; required for monorepo trees without a tracked index")
+    mirror = commands.add_parser("check-mirror-advance")
+    mirror.add_argument("--current", required=True, help="Current signed catalog on the legacy mirror branch")
+    mirror.add_argument("--candidate", required=True, help="Newly signed catalog to mirror")
+    mirror.add_argument("--predecessor", help="Primary branch predecessor catalog that candidate was signed against")
     args = parser.parse_args()
     if args.command == "verify":
         catalog.verified(args.catalog)
     elif args.command == "convert-legacy":
         convert_legacy(args.catalog, args.signature, args.public_key, args.output)
+    elif args.command == "check-mirror-advance":
+        verdict = check_mirror_advance(args.current, args.candidate, args.predecessor)
+        print("mirror: " + verdict)
+        return
     else:
         sign(args.payload, args.output, args.source_commit, args.base_catalog)
     print("catalog: verified approved key " + catalog.APPROVED_KEY_ID)
