@@ -350,3 +350,67 @@ func TestNormalizeClearSitesIPv6Loopback(t *testing.T) {
 		t.Fatalf("DomainMatchesClearSite did not match ::1: %v", got)
 	}
 }
+
+// TestBrowserCookieHostOnlyLegacyAndForwarding verifies legacy snake_case absent host_only keeps the domain-cookie
+// default, Playwright omitted hostOnly infers from a dotless domain, and an explicit false survives the hub->node
+// marshal/unmarshal hop instead of being re-inferred as host-only.
+func TestBrowserCookieHostOnlyLegacyAndForwarding(t *testing.T) {
+	decode := func(raw string) proto.BrowserCookie {
+		t.Helper()
+		var c proto.BrowserCookie
+		if err := json.Unmarshal([]byte(raw), &c); err != nil {
+			t.Fatalf("unmarshal %s: %v", raw, err)
+		}
+		return c
+	}
+	// Legacy snake_case input without host_only keeps the historical false/domain-cookie meaning.
+	legacy := decode(`{"name":"a","domain":"app.example.com"}`)
+	if legacy.HostOnly {
+		t.Fatalf("legacy absent host_only must default to false, got %+v", legacy)
+	}
+	if cdp, skipped := ToCDP([]proto.BrowserCookie{legacy}, time.Now()); skipped != 0 || cdp[0].Domain != ".app.example.com" {
+		t.Fatalf("legacy domain cookie scope = %q skipped=%d", cdp[0].Domain, skipped)
+	}
+
+	// Explicit false on a dotless domain must survive a re-marshal (omitempty drops false) and second decode.
+	explicitFalse := decode(`{"name":"b","domain":"app.example.com","host_only":false}`)
+	wire, err := json.Marshal(explicitFalse)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forwarded := decode(string(wire))
+	if forwarded.HostOnly {
+		t.Fatalf("explicit host_only:false was re-inferred after forwarding: %+v", forwarded)
+	}
+	if cdp, _ := ToCDP([]proto.BrowserCookie{forwarded}, time.Now()); cdp[0].Domain != ".app.example.com" {
+		t.Fatalf("forwarded explicit-false scope = %q, want .app.example.com", cdp[0].Domain)
+	}
+
+	// Playwright-shaped omitted hostOnly infers host-only and remains so across the hop.
+	playwright := decode(`{"name":"c","domain":"app.example.com","httpOnly":true,"sameSite":"Lax","expires":-1}`)
+	if !playwright.HostOnly {
+		t.Fatalf("Playwright omitted hostOnly on dotless domain should infer true: %+v", playwright)
+	}
+	wire, err = json.Marshal(playwright)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forwarded = decode(string(wire))
+	if !forwarded.HostOnly {
+		t.Fatalf("inferred host_only:true lost across forwarding: %+v", forwarded)
+	}
+	if cdp, _ := ToCDP([]proto.BrowserCookie{forwarded}, time.Now()); cdp[0].Domain != "app.example.com" {
+		t.Fatalf("forwarded host-only scope = %q, want app.example.com", cdp[0].Domain)
+	}
+
+	// Playwright explicit hostOnly:false is honored even on a dotless domain and survives the hop.
+	pwFalse := decode(`{"name":"d","domain":"app.example.com","httpOnly":true,"sameSite":"Lax","hostOnly":false}`)
+	if pwFalse.HostOnly {
+		t.Fatalf("explicit Playwright hostOnly:false must be honored: %+v", pwFalse)
+	}
+	wire, _ = json.Marshal(pwFalse)
+	forwarded = decode(string(wire))
+	if forwarded.HostOnly {
+		t.Fatalf("Playwright explicit false re-inferred after forwarding: %+v", forwarded)
+	}
+}

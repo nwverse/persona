@@ -894,9 +894,11 @@ type BrowserCookie struct {
 }
 
 // UnmarshalJSON accepts both the Persona snake_case cookie keys and the Playwright camelCase keys (httpOnly,
-// sameSite, hostOnly). When neither hostOnly nor host_only is present, host-only scope is inferred from a domain
-// without a leading dot, matching browser/Playwright semantics so conversion does not widen a host-only cookie into
-// a domain cookie eligible for subdomains.
+// sameSite, hostOnly). An explicit hostOnly/host_only value is always honored. When it is absent, Playwright-shaped
+// input (the camelCase httpOnly/sameSite markers) infers host-only scope from a domain without a leading dot, matching
+// browser semantics. Legacy snake_case input keeps the historical default of a domain cookie (HostOnly false), so the
+// hub-to-node forwarding of an explicit false value (omitted by omitempty after marshalling) decodes back to false
+// instead of being re-inferred.
 func (c *BrowserCookie) UnmarshalJSON(data []byte) error {
 	type alias BrowserCookie
 	var aux struct {
@@ -922,8 +924,13 @@ func (c *BrowserCookie) UnmarshalJSON(data []byte) error {
 	case aux.HostOnlySnake != nil:
 		c.HostOnly = *aux.HostOnlySnake
 	default:
-		domain := strings.ToLower(strings.TrimSpace(c.Domain))
-		c.HostOnly = !strings.HasPrefix(domain, ".")
+		playwrightShape := aux.HTTPOnlyCamel != nil || aux.SameSiteCamel != nil
+		if playwrightShape {
+			domain := strings.ToLower(strings.TrimSpace(c.Domain))
+			c.HostOnly = !strings.HasPrefix(domain, ".")
+		} else {
+			c.HostOnly = false
+		}
 	}
 	return nil
 }
