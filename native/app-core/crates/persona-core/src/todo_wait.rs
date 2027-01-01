@@ -295,6 +295,7 @@ impl Runtime {
 // A ledger wait is lower than a leading step and only fills an otherwise idle row.
 enum Placement<'a> {
     Active,
+    CanWait,
     Waiting(Projection<'a>),
     Idle,
     Closed,
@@ -334,6 +335,7 @@ impl Row {
         let mut limited = None;
         let mut blocked = None;
         let mut finished = false;
+        let mut awaits_reply = false;
         let mut interrupted = false;
         let mut newer_activity = None;
         for link in self.agents.iter().filter(|a| a.active()) {
@@ -342,6 +344,7 @@ impl Row {
             };
             match session.read(now) {
                 Run::Active => return Active,
+                Run::AwaitsReply => awaits_reply = true,
                 Run::Ignored => continue,
                 Run::Interrupted(at) => {
                     // Links are newest first. A clean run supersedes an older error only
@@ -365,6 +368,9 @@ impl Row {
         // runtime wait still stands unless the worker is actually running or retrying.
         if interrupted && !sv.is_some_and(Supervision::supervised) {
             return Active;
+        }
+        if awaits_reply {
+            return CanWait;
         }
         if let Some(sv) = sv
             && review == ReviewState::Parked
@@ -424,10 +430,11 @@ pub fn project(input: &Input) -> Result<Option<Projection<'_>>, &'static str> {
         }
     }
     let own = parent.place(&sessions, request.now);
-    if matches!(own, Placement::Active | Placement::Closed) {
+    if matches!(own, Placement::Active | Placement::CanWait | Placement::Closed) {
         return Ok(None);
     }
     let mut lead = None;
+    let mut reply_step = false;
     for step in request
         .steps
         .iter()
@@ -435,6 +442,10 @@ pub fn project(input: &Input) -> Result<Option<Projection<'_>>, &'static str> {
     {
         let wait = match step.place(&sessions, request.now) {
             Placement::Active => return Ok(None),
+            Placement::CanWait => {
+                reply_step = true;
+                continue;
+            }
             Placement::Waiting(w) => Some(w),
             Placement::Idle => step.ledger(),
             Placement::Closed => None,
@@ -447,10 +458,13 @@ pub fn project(input: &Input) -> Result<Option<Projection<'_>>, &'static str> {
             }
         }
     }
-    // A parent already waiting wins a tie; among child waits take the oldest, then the lesser ID.
+    // A plain reply is Can wait, below both the parent's own wait and a waiting
+    // sibling. It still leads an idle row before the lower-priority ledger fallback.
     Ok(match own {
         Placement::Waiting(wait) => Some(wait),
-        _ => lead.map(|(_, wait)| wait).or_else(|| parent.ledger()),
+        _ if lead.is_some() => lead.map(|(_, wait)| wait),
+        _ if reply_step => None,
+        _ => parent.ledger(),
     })
 }
 

@@ -6,6 +6,7 @@
 mod apple_text;
 mod compat;
 mod fold_input;
+mod legacy_notice;
 mod markdown_syntax;
 mod projection_input;
 #[cfg(any(feature = "chat-search", feature = "session-search"))]

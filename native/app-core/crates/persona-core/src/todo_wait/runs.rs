@@ -176,6 +176,7 @@ struct Check {
 
 pub(super) enum Run<'a> {
     Active,
+    AwaitsReply,
     Ignored,
     Interrupted(Time),
     Limited(Option<Time>),
@@ -224,7 +225,7 @@ impl Session {
                 }
             }
             if self.awaits_reply {
-                return Run::Active;
+                return Run::AwaitsReply;
             }
         }
         let report = work.and_then(|w| w.closeout.as_ref()).map(|r| r.status);

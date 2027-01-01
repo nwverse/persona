@@ -187,6 +187,79 @@ fn input_text(mut body: &str) -> &str {
     })
 }
 
+// Only the leading attachments can change whether the preview starts with /loop. Skip
+// the same wrappers as transcript.inputIndexBody without altering actual input presence.
+fn starts_loop(mut text: &str) -> bool {
+    if !text.contains("/loop") {
+        return false;
+    }
+    loop {
+        text = text.trim_start();
+        if let Some(rest) = text.strip_prefix("[Image #") {
+            let digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+            let Some(tail) = digits.strip_prefix(']').filter(|_| digits.len() < rest.len()) else {
+                return false;
+            };
+            text = tail;
+        } else if let Some(rest) = text.strip_prefix("<attached_images>") {
+            let Some((_, tail)) = rest.split_once("</attached_images>") else {
+                return false;
+            };
+            text = tail;
+        } else if let Some(tail) = file_tail(text) {
+            text = tail;
+        } else if let Some(tail) = image_tail(text) {
+            text = tail;
+        } else {
+            return text.starts_with("/loop");
+        }
+    }
+}
+
+fn tag_end(attrs: &str) -> Option<&str> {
+    if attrs.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(attrs.split_once('>')?.1)
+}
+
+fn file_tail(text: &str) -> Option<&str> {
+    let after = text.strip_prefix('<')?;
+    let mut namespaces = crate::compat::message_namespaces().into_iter();
+    let attrs = namespaces.find_map(|ns| after.strip_prefix(ns)?.strip_prefix("-file"))?;
+    let tail = tag_end(attrs)?.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let closing = tail.strip_prefix("</").and_then(|s| {
+        crate::compat::message_namespaces()
+            .into_iter()
+            .find_map(|ns| s.strip_prefix(ns)?.strip_prefix("-file>"))
+    });
+    Some(closing.unwrap_or(tail))
+}
+
+fn image_tail(text: &str) -> Option<&str> {
+    if let Some(alt) = text.strip_prefix("![") {
+        let (_, rest) = alt.split_once(']').filter(|(label, _)| !label.contains(['\n', '\r']))?;
+        let (link, end) = rest
+            .strip_prefix('(')
+            .map(|s| (s, ')'))
+            .or_else(|| rest.strip_prefix('[').map(|s| (s, ']')))?;
+        return link
+            .split_once(end)
+            .filter(|(s, _)| !s.contains(['\n', '\r']))
+            .map(|(_, tail)| tail);
+    }
+    if text.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("<img")) {
+        return tag_end(&text[4..]);
+    }
+    const DATA: &str = "data:image/";
+    if text.get(..DATA.len())?.eq_ignore_ascii_case(DATA) {
+        let data = &text[DATA.len()..];
+        let end = data.find(|c: char| c.is_ascii_whitespace() || matches!(c, '<' | '>' | '\'' | '"' | ')'))?;
+        return (end != 0).then_some(&data[end..]);
+    }
+    None
+}
+
 impl Group {
     pub(super) fn observe(&mut self, item: &Block, index: usize) {
         let text = opening(&item.text);
@@ -210,15 +283,23 @@ impl Group {
         }
         if source.is_none() && local && item.client_msg_id.as_str().is_empty() && text.source.is_none() {
             source = match legacy_prompt(text.body) {
-                Some(Prompt::User | Prompt::Supervision) => Some(Provenance::Supervision),
+                Some(Prompt::User) => {
+                    self.legacy_user_level = true;
+                    Some(Provenance::Supervision)
+                }
+                Some(Prompt::Supervision) => Some(Provenance::Supervision),
                 Some(Prompt::Continuation) => {
                     continuation = true;
                     Some(Provenance::AutoContinue)
                 }
                 Some(Prompt::Followup) => Some(Provenance::Scheduled),
                 _ if text.relay => Some(Provenance::Relay),
-                _ if crate::cache_window::automatic_prompt(text.body) => Some(Provenance::System),
-                _ => None,
+                _ => match crate::legacy_notice::recognize(text.body, true) {
+                    Some(crate::legacy_notice::Notice::Extension) => Some(Provenance::Extension),
+                    Some(crate::legacy_notice::Notice::System) => Some(Provenance::System),
+                    None if crate::cache_window::automatic_prompt(text.body) => Some(Provenance::System),
+                    None => None,
+                },
             };
         }
         let bot = item
@@ -236,7 +317,7 @@ impl Group {
             _ if bot => Origin::Extension,
             Some(Provenance::Unknown | Provenance::AutoContinue) => Origin::System,
             None if item.wake || item.supervision_user => Origin::System,
-            None if item.kind == Kind::Text && body.starts_with("/loop") => Origin::Scheduled,
+            None if item.kind == Kind::Text && starts_loop(body) => Origin::Scheduled,
             None => {
                 self.present |= item.kind == Kind::Image
                     || !body.is_empty()
