@@ -70,6 +70,14 @@ export function hostPermissionTitle(input) {
   return project(12, 'permission_title_raw', JSON.stringify(input));
 }
 
+export function hostInjected(input) {
+  return project(12, 'injected_raw', JSON.stringify(input));
+}
+
+export function hostStarPrompt(input) {
+  return project(12, 'star_prompt_raw', JSON.stringify(input));
+}
+
 export function hostModelNames(input) {
   return project(12, 'model_names', input);
 }
@@ -92,6 +100,18 @@ export function hostToolNames(input) {
 
 export function hostReplyLanguage(input) {
   return project(12, 'reply_language', input);
+}
+
+export function hostForward(input) {
+  return project(12, 'forward', input);
+}
+
+export function hostTimeRule(input) {
+  return project(12, 'time_rule', input);
+}
+
+export function hostInputClip(input) {
+  return project(12, 'input_clip', input);
 }
 
 export function hostLookColors(rgba) {

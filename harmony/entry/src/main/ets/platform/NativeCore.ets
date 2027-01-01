@@ -225,6 +225,10 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
   hooks.coreProjectToolNames = optionalWorker(() => typeof native.coreProjectToolNames === 'function', projectToolNames);
   hooks.coreProjectSideFold = optionalWorker(() => typeof native.coreProjectSideFold === 'function', projectSideFold);
   hooks.coreProjectModelNames = optionalWorker(() => typeof native.coreProjectModelNames === 'function', projectModelNames);
+  hooks.coreProjectInjected = displayReplay(() => typeof native.coreProjectInjected === 'function',
+    (input: string): string => native.coreProjectInjected(input));
+  hooks.coreProjectStarPrompt = displayReplay(() => typeof native.coreProjectStarPrompt === 'function',
+    (input: string): string => native.coreProjectStarPrompt(input));
   hooks.coreProjectFileKinds = displayReplay(() => typeof native.coreProjectFileKinds === 'function',
     (input: string): string => native.coreProjectFileKinds(input));
   hooks.coreProjectCountsViews = displayReplay(() => typeof native.coreProjectCountsViews === 'function',
@@ -239,6 +243,12 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectUsageWindows(input));
   hooks.coreProjectAgentNames = displayReplay(() => typeof native.coreProjectAgentNames === 'function',
     (input: string): string => native.coreProjectAgentNames(input));
+  hooks.coreProjectForward = displayReplay(() => typeof native.coreProjectForward === 'function',
+    (input: string): string => native.coreProjectForward(input));
+  hooks.coreProjectTimeRule = displayReplay(() => typeof native.coreProjectTimeRule === 'function',
+    (input: string): string => native.coreProjectTimeRule(input));
+  hooks.coreProjectInputClip = displayReplay(() => typeof native.coreProjectInputClip === 'function',
+    (input: string): string => native.coreProjectInputClip(input));
   try {
     if (typeof native.coreProjectSort === 'function') {
       hooks.coreProjectSort = (input: string): string => native.coreProjectSort(input);
@@ -432,6 +442,8 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectCardActions) names.push('coreProjectCardActions');
   if (hooks.coreProjectLinkRouting) names.push('coreProjectLinkRouting');
   if (hooks.coreProjectPermissionTitle) names.push('coreProjectPermissionTitle');
+  if (hooks.coreProjectInjected) names.push('coreProjectInjected');
+  if (hooks.coreProjectStarPrompt) names.push('coreProjectStarPrompt');
   if (hooks.coreProjectModelNames) names.push('coreProjectModelNames');
   if (hooks.coreProjectFileKinds) names.push('coreProjectFileKinds');
   if (hooks.coreProjectCountsViews) names.push('coreProjectCountsViews');
@@ -442,6 +454,9 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectNavigation) names.push('coreProjectNavigation');
   if (hooks.coreProjectUsageWindows) names.push('coreProjectUsageWindows');
   if (hooks.coreProjectAgentNames) names.push('coreProjectAgentNames');
+  if (hooks.coreProjectForward) names.push('coreProjectForward');
+  if (hooks.coreProjectTimeRule) names.push('coreProjectTimeRule');
+  if (hooks.coreProjectInputClip) names.push('coreProjectInputClip');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

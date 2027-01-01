@@ -400,7 +400,7 @@ func (c *Component) saveFailureNoticesLocked(sc *Schedule) {
 		for range maxSettingCASAttempts {
 			newRev, saved, err := cas.CompareSettingRevision(ctx, FailureNoticesKey, sc.noticesRev, cur)
 			if err != nil {
-				c.host.ObserveStoreWriteErr(err)
+				c.observeStoreWriteErr(err)
 				c.host.Logf("save schedule failure notices: %v", err)
 				return
 			}
@@ -423,7 +423,7 @@ func (c *Component) saveFailureNoticesLocked(sc *Schedule) {
 		return
 	}
 	if err := st.PutSetting(ctx, FailureNoticesKey, sc.FailureNotices); err != nil {
-		c.host.ObserveStoreWriteErr(err)
+		c.observeStoreWriteErr(err)
 		// Keep the in-memory state and try again on the next change or sweep: a later duplicate is better than silence.
 		c.host.Logf("save schedule failure notices: %v", err)
 		return

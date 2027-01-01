@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -37,7 +36,7 @@ type pagedChat struct {
 func newPagedChat(t *testing.T) *pagedChat {
 	c := &pagedChat{T: t, fake: orcarttest.New(t), j: orcarttest.NewJournal("ep-1")}
 	c.fake.SetJournal(pagedID, c.j)
-	c.b = NewBridge(&Runtime{MetaPath: c.fake.MetaPath}, nil, nil, t.Logf)
+	c.b = NewBridge(&Runtime{MetaPath: c.fake.MetaPath}, nil, BridgeDeps{}, t.Logf)
 	t.Cleanup(func() {
 		if bad := c.fake.Invalid(); len(bad) > 0 {
 			t.Errorf("Orca's schema refused %v", bad)
@@ -867,28 +866,10 @@ func TestBotPageStartsWithWords(t *testing.T) {
 	}
 }
 
-type pictureTestLocal struct{ BridgeLocal }
-
-func (pictureTestLocal) Pictures(paths []string) []proto.Image {
-	var out []proto.Image
-	for _, p := range paths {
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		mime := http.DetectContentType(raw)
-		if strings.HasPrefix(mime, "image/") {
-			out = append(out, proto.Image{Mime: mime, Data: base64.StdEncoding.EncodeToString(raw)})
-		}
-	}
-	return out
-}
-
 // session.image serves user image-ref blocks from local paths, file:// URLs, and inline data URLs,
 // and rejects remote URLs, missing files, and non-image items with not_found.
 func TestSessionImage(t *testing.T) {
 	c := newPagedChat(t)
-	c.b.local = pictureTestLocal{}
 	c.b.orcaOf = map[string]string{"persona_img": pagedID}
 
 	// Minimal valid 1x1 PNG bytes.

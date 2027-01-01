@@ -31,6 +31,8 @@ export interface PersonaCoreNative {
   coreProjectCardActions(input: string): string;
   coreProjectLinkRouting(input: string): string;
   coreProjectPermissionTitle(input: string): string;
+  coreProjectInjected(input: string): string;
+  coreProjectStarPrompt(input: string): string;
   coreProjectModelNames(input: string): string;
   coreProjectFileKinds(input: string): string;
   coreProjectCountsViews(input: string): string;
@@ -41,6 +43,9 @@ export interface PersonaCoreNative {
   coreProjectNavigation(input: string): string;
   coreProjectUsageWindows(input: string): string;
   coreProjectAgentNames(input: string): string;
+  coreProjectForward(input: string): string;
+  coreProjectTimeRule(input: string): string;
+  coreProjectInputClip(input: string): string;
   coreProjectAnswer(input: string): string;
   coreDisplayAnswer(label: string): string;
   coreProjectStreamChunks(input: string): string;

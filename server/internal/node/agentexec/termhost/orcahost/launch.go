@@ -13,7 +13,9 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/localpath"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/orcart"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -68,11 +70,11 @@ func (h *Host) createTerminal(ctx context.Context, space, cwd, label string, how
 	// (a tab completes and closes the quoted word, a line break runs the line), and OpenShell has Orca type
 	// `cd <cwd>`: such a directory gets no terminal.
 	if strings.ContainsFunc(cwd, unicode.IsControl) {
-		return nil, host.Mark(h.local.Refusal(proto.CodeDirectoryUntypable, i18n.T(i18n.Default, "rpc-errors.directory_untypable"), nil), host.ErrNotDelivered)
+		return nil, host.Mark(hostRefusal(proto.CodeDirectoryUntypable, i18n.T(i18n.Default, "rpc-errors.directory_untypable")), host.ErrNotDelivered)
 	}
 	trees, _, _, err := h.c.Worktrees(ctx, "")
 	if err != nil && Unreachable(err) {
-		return nil, host.Mark(h.local.Missing(err), host.ErrNotDelivered) // Orca's words for a start (orcaengine.go)
+		return nil, host.Mark(h.launch.Missing(err), host.ErrNotDelivered) // Orca's words for a start (orcaengine.go)
 	}
 	if err != nil {
 		return nil, RuntimeError(err)
@@ -94,7 +96,7 @@ func (h *Host) createTerminal(ctx context.Context, space, cwd, label string, how
 	if line := h.cdLine(cwd, wt.Path); how.shell && line != "" {
 		opts = append(opts, orcart.WithCommand(line))
 	}
-	t, err := h.c.CreateTerminal(ctx, "id:"+wt.WorktreeID, label, h.local.NewID(), shell, opts...)
+	t, err := h.c.CreateTerminal(ctx, "id:"+wt.WorktreeID, label, h.launch.NewID(), shell, opts...)
 	if err != nil {
 		if writeOutcomeUnknown(err) {
 			h.invalidateLook()
@@ -144,7 +146,7 @@ func (h *Host) cdLine(cwd, root string) string {
 	if !filepath.IsAbs(cwd) || LaunchPath(cwd) == LaunchPath(root) {
 		return ""
 	}
-	return "cd " + h.local.Quote(cwd)
+	return "cd " + osproc.ShellQuote(cwd)
 }
 
 func (h *Host) onWindows() bool {
@@ -165,7 +167,7 @@ func (h *Host) launchShell(ctx context.Context) (shell, typed string) {
 	if err != nil || !slices.Contains(st.Capabilities, orcart.CapShellSelection) {
 		return "", ""
 	}
-	ps, err := h.local.WindowsShell()
+	ps, err := h.launch.WindowsShell()
 	if err != nil {
 		return "", ""
 	}
@@ -204,14 +206,14 @@ func (h *Host) resolveWorktree(ctx context.Context, trees []orcart.Worktree, spa
 			if w.WorktreeID == spaceHint {
 				wPath := LaunchPath(w.Path)
 				// A task uses the worktree as its tab container. Run enters the worker's own checkout.
-				taskSpace := h.local.TaskWorkspace(ctx)
+				taskSpace := h.launch.TaskWorkspace(ctx)
 				if IsInsideOrEqual(path, wPath) || taskSpace == spaceHint {
 					return w, nil
 				}
 			}
 		}
 		// English, as it always was for a hub that does not word the code (apierr does, #17057)
-		return nil, host.Mark(h.local.Refusal("orca_workspace_unavailable", i18n.T(i18n.En, "rpc-errors.orca_workspace_unavailable"), nil), host.ErrNotDelivered)
+		return nil, host.Mark(hostRefusal("orca_workspace_unavailable", i18n.T(i18n.En, "rpc-errors.orca_workspace_unavailable")), host.ErrNotDelivered)
 	}
 
 	// 2. Search all local worktrees for the deepest enclosing worktree.
@@ -234,7 +236,7 @@ func (h *Host) resolveWorktree(ctx context.Context, trees []orcart.Worktree, spa
 
 	// 3. Not in any registered worktree: try safe auto-registration if it is a Git repo
 	// and not a forbidden directory (~, /, /tmp).
-	if !h.local.BackendLaunch(ctx) && h.canAutoRegister(path) {
+	if localws.LaunchFrom(ctx) == nil && h.canAutoRegister(path) {
 		if gitRoot, err := FindGitRoot(path); err == nil && gitRoot != "" {
 			if addErr := h.c.RepoAdd(ctx, gitRoot, "git"); addErr == nil {
 				h.invalidateLook()
@@ -285,12 +287,12 @@ func (h *Host) resolveWorktree(ctx context.Context, trees []orcart.Worktree, spa
 	}
 
 	return nil, host.Mark(
-		h.local.Refusal("orca_not_registered", i18n.T(i18n.From(ctx), "rpc-errors.orca_not_registered"), nil),
+		hostRefusal("orca_not_registered", i18n.T(i18n.From(ctx), "rpc-errors.orca_not_registered")),
 		host.ErrNotDelivered,
 	)
 }
 
-func (h *Host) canAutoRegister(path string) bool { return CanAutoRegister(path, h.local.RealPath) }
+func (h *Host) canAutoRegister(path string) bool { return CanAutoRegister(path, resolveRealPath) }
 
 // CanAutoRegister: a start in path may add the Git repository holding it to Orca (repo.add): not the root, the
 // home folder or a temporary folder.
@@ -385,9 +387,9 @@ func (h *Host) Run(ctx context.Context, pane host.PaneRef, command string) error
 				return err
 			}
 		}
-		line := "cd -- " + h.local.Quote(launch.cwd) + " && " + command
+		line := "cd -- " + osproc.ShellQuote(launch.cwd) + " && " + command
 		if h.onWindows() {
-			line = h.local.DirectoryCommand(launch.cwd, command)
+			line = windowsDirectoryCommand(launch.cwd, command)
 		}
 		rawErr := h.c.Send(ctx, launch.terminal.Target(), line+"\r")
 		if rawErr == nil || writeOutcomeUnknown(rawErr) {
@@ -408,7 +410,7 @@ func (h *Host) AdoptPane(ctx context.Context, pane host.PaneRef, cwd string) err
 		return host.Mark(fmt.Errorf("orca: %s is not an Orca terminal", pane), host.ErrNotDelivered)
 	}
 	if strings.ContainsFunc(cwd, unicode.IsControl) {
-		return host.Mark(h.local.Refusal(proto.CodeDirectoryUntypable, i18n.T(i18n.Default, "rpc-errors.directory_untypable"), nil), host.ErrNotDelivered)
+		return host.Mark(hostRefusal(proto.CodeDirectoryUntypable, i18n.T(i18n.Default, "rpc-errors.directory_untypable")), host.ErrNotDelivered)
 	}
 	t, err := h.Terminal(ctx, pane.ID, true)
 	if err != nil {
@@ -428,6 +430,11 @@ func (h *Host) AdoptPane(ctx context.Context, pane host.PaneRef, cwd string) err
 		cancel()
 	}
 	return nil
+}
+
+// windowsDirectoryCommand changes directory to dir in PowerShell before running command.
+func windowsDirectoryCommand(dir, command string) string {
+	return "Set-Location -LiteralPath " + osproc.PowerShellQuote(dir) + "; " + command
 }
 
 // Launchable: Run would still take a command in pane, a terminal this host made whose one launch is unused.
