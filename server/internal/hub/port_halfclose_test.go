@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -481,6 +482,14 @@ func TestPortHalfCloseControlFrameFixtures(t *testing.T) {
 	}
 }
 
+func isPeerEarlyDisconnectErr(err error) bool {
+	return errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF)
+}
+
 func TestPortHalfCloseViolationTeardownIsImmediate(t *testing.T) {
 	doc := loadPortHalfCloseFixtures(t)
 	type seqCase struct {
@@ -489,13 +498,31 @@ func TestPortHalfCloseViolationTeardownIsImmediate(t *testing.T) {
 			kind    string
 			payload string
 		}
-		wantAbort bool
-		wantEOF   bool
-		wantData  string
+		wantAbort       bool
+		wantAbortSubstr string
+		wantEOF         bool
+		wantData        string
+	}
+	wantSubstrByFixture := map[string]string{
+		"single_eof_after_data":        "",
+		"duplicate_eof_aborts":         "after eof",
+		"binary_after_eof_aborts":      "after eof",
+		"invalid_first_frame_aborts":   "unexpected port control",
+		"oversized_first_frame_aborts": "port control message too large",
 	}
 	cases := make([]seqCase, 0, len(doc.SequenceCases)+1)
 	for _, sc := range doc.SequenceCases {
-		c := seqCase{name: sc.Name, wantAbort: sc.Expected.Abort, wantEOF: sc.Expected.EOFDelivered, wantData: sc.Expected.Data}
+		wantSubstr, ok := wantSubstrByFixture[sc.Name]
+		if !ok {
+			t.Fatalf("missing expected abort-reason mapping for fixture sequence %q", sc.Name)
+		}
+		c := seqCase{
+			name:            sc.Name,
+			wantAbort:       sc.Expected.Abort,
+			wantAbortSubstr: wantSubstr,
+			wantEOF:         sc.Expected.EOFDelivered,
+			wantData:        sc.Expected.Data,
+		}
 		for _, f := range sc.Frames {
 			c.frames = append(c.frames, struct {
 				kind    string
@@ -504,16 +531,18 @@ func TestPortHalfCloseViolationTeardownIsImmediate(t *testing.T) {
 		}
 		cases = append(cases, c)
 	}
-	// Large unread oversized text frame (128 KiB) must abort immediately without draining or waiting on Close handshake.
+	// Large unread oversized text frame (128 KiB) must abort immediately due to control-frame size limit
+	// without draining or waiting on Close handshake.
 	cases = append(cases, seqCase{
 		name: "large_unread_oversized_text_frame_aborts_immediately",
 		frames: []struct {
 			kind    string
 			payload string
 		}{{kind: "text", payload: `{"t":"eof"}` + strings.Repeat(" ", 128<<10)}},
-		wantAbort: true,
-		wantEOF:   false,
-		wantData:  "",
+		wantAbort:       true,
+		wantAbortSubstr: "port control message too large",
+		wantEOF:         false,
+		wantData:        "",
 	})
 
 	for _, tc := range cases {
@@ -521,8 +550,19 @@ func TestPortHalfCloseViolationTeardownIsImmediate(t *testing.T) {
 			done := make(chan struct{})
 			var doneOnce sync.Once
 			var aborted atomic.Bool
+			var violated atomic.Bool
 			var gotEOF atomic.Bool
 			var gotData strings.Builder
+			abortErrCh := make(chan error, 1)
+			recordAbortErr := func(err error) {
+				if err == nil {
+					return
+				}
+				select {
+				case abortErrCh <- err:
+				default:
+				}
+			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 					http.NotFound(w, r)
@@ -540,11 +580,17 @@ func TestPortHalfCloseViolationTeardownIsImmediate(t *testing.T) {
 				ctx, cancel := context.WithCancel(r.Context())
 				defer cancel()
 				var conn *wsHalfCloseConn
-				conn = newWSHalfCloseConn(ctx, c, cancel, func(error) {
+				conn = newWSHalfCloseConn(ctx, c, cancel, func(err error) {
 					aborted.Store(true)
+					recordAbortErr(err)
 					_ = conn.Close()
 				})
-				defer conn.wait()
+				defer func() {
+					conn.wait()
+					conn.mu.Lock()
+					violated.Store(conn.violated)
+					conn.mu.Unlock()
+				}()
 				defer conn.Close()
 
 				buf := make([]byte, 4096)
@@ -572,6 +618,7 @@ func TestPortHalfCloseViolationTeardownIsImmediate(t *testing.T) {
 						return
 					}
 					aborted.Store(true)
+					recordAbortErr(err)
 					_ = conn.Close()
 					return
 				}
@@ -595,10 +642,10 @@ func TestPortHalfCloseViolationTeardownIsImmediate(t *testing.T) {
 				}
 				err := ws.Write(ctx, typ, []byte(f.payload))
 				if err != nil {
-					// A 128 KiB unread oversized frame can observe an early peer reset once the server
-					// aborts after reading the first 257 bytes; timeouts/cancellations or errors on small
-					// frames are always failures.
-					if len(f.payload) <= 64<<10 || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+					// A 128 KiB unread oversized frame may observe an early peer disconnect once the server
+					// aborts after reading the first 257 bytes; restrict leniency strictly to explicit
+					// peer-close errors on oversized (> 64 KiB) frames, and reject any error on small frames.
+					if len(f.payload) <= 64<<10 || !isPeerEarlyDisconnectErr(err) {
 						t.Fatalf("write frame %d (%s, %d bytes): %v", i, f.kind, len(f.payload), err)
 					}
 				}
@@ -620,6 +667,25 @@ func TestPortHalfCloseViolationTeardownIsImmediate(t *testing.T) {
 			}
 			if aborted.Load() != tc.wantAbort {
 				t.Fatalf("aborted=%v, want %v", aborted.Load(), tc.wantAbort)
+			}
+			if violated.Load() != tc.wantAbort {
+				t.Fatalf("violated=%v, want %v", violated.Load(), tc.wantAbort)
+			}
+			if tc.wantAbort {
+				select {
+				case abortErr := <-abortErrCh:
+					if !strings.Contains(abortErr.Error(), tc.wantAbortSubstr) {
+						t.Fatalf("abort error %q does not match expected violation reason %q", abortErr, tc.wantAbortSubstr)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("expected abort error containing %q, got none", tc.wantAbortSubstr)
+				}
+			} else {
+				select {
+				case abortErr := <-abortErrCh:
+					t.Fatalf("unexpected abort error on graceful sequence: %v", abortErr)
+				default:
+				}
 			}
 			if gotEOF.Load() != tc.wantEOF {
 				t.Fatalf("eofDelivered=%v, want %v", gotEOF.Load(), tc.wantEOF)

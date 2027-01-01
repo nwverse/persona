@@ -100,10 +100,12 @@ func TestPortHalfCloseControlParserRapid(t *testing.T) {
 }
 
 // TestPortHalfCloseWebSocketFSMRapid drives wsHalfCloseConn over real loopback WebSockets across randomized
-// interleavings of bidirectional writes, explicit client-first vs server-first directional EOF barriers,
-// protocol violations (invalid/oversized control frames, duplicate EOF, post-EOF binary data), and abrupt
-// client disconnects, asserting byte fidelity, explicit onAbort callbacks on every post-EOF violation
-// (whether or not the server also called CloseWrite), and bounded teardown without goroutine leaks.
+// interleavings of bidirectional writes, client-observed directional EOF arrival barriers (every path where
+// the server sends EOF requires the client to actually read and verify the server's data and {"t":"eof"}
+// frame before sending subsequent client EOF or violation frames), protocol violations (invalid/oversized
+// control frames, duplicate EOF, post-EOF binary data), and abrupt client disconnects, asserting byte
+// fidelity, explicit onAbort callbacks on every post-EOF violation (whether or not the server also called
+// CloseWrite), and bounded teardown without goroutine leaks.
 func TestPortHalfCloseWebSocketFSMRapid(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		clientChunks := rapid.SliceOfN(rapid.SliceOfN(rapid.Byte(), 1, 64), 0, 4).Draw(t, "clientChunks")
@@ -137,10 +139,6 @@ func TestPortHalfCloseWebSocketFSMRapid(t *testing.T) {
 
 		clientEOFReceived := make(chan struct{})
 		var clientEOFOnce sync.Once
-		serverWroteChunks := make(chan struct{})
-		var serverWroteOnce sync.Once
-		serverEOFDelivered := make(chan struct{})
-		var serverEOFOnce sync.Once
 
 		serverWriteGate := make(chan struct{})
 		if serverFirst {
@@ -176,7 +174,7 @@ func TestPortHalfCloseWebSocketFSMRapid(t *testing.T) {
 			defer conn.wait()
 			defer conn.Close()
 
-			var readDone, writeDone atomic.Bool
+			var bothDone atomic.Int32
 			var wg sync.WaitGroup
 			wg.Add(2)
 
@@ -193,7 +191,6 @@ func TestPortHalfCloseWebSocketFSMRapid(t *testing.T) {
 					}
 					if errors.Is(err, io.EOF) {
 						gotClientEOF.Store(true)
-						readDone.Store(true)
 						clientEOFOnce.Do(func() { close(clientEOFReceived) })
 						if !serverFirst {
 							select {
@@ -202,7 +199,7 @@ func TestPortHalfCloseWebSocketFSMRapid(t *testing.T) {
 								close(serverWriteGate)
 							}
 						}
-						if writeDone.Load() {
+						if bothDone.Add(1) == 2 {
 							_ = conn.Close()
 						}
 						return
@@ -227,7 +224,6 @@ func TestPortHalfCloseWebSocketFSMRapid(t *testing.T) {
 						return
 					}
 				}
-				serverWroteOnce.Do(func() { close(serverWroteChunks) })
 				if mode != "graceful" && !serverClosesWrite {
 					<-ctx.Done()
 					return
@@ -237,9 +233,7 @@ func TestPortHalfCloseWebSocketFSMRapid(t *testing.T) {
 					_ = conn.Close()
 					return
 				}
-				writeDone.Store(true)
-				serverEOFOnce.Do(func() { close(serverEOFDelivered) })
-				if readDone.Load() {
+				if bothDone.Add(1) == 2 {
 					_ = conn.Close()
 				}
 			}()
@@ -260,53 +254,56 @@ func TestPortHalfCloseWebSocketFSMRapid(t *testing.T) {
 		}
 		defer ws.CloseNow()
 
-		readServerAll := func() (string, error) {
+		// readServerUntilEOF actually reads and verifies all server binary chunks plus the server's
+		// {"t":"eof"} control frame on the client socket before allowing the test to proceed.
+		readServerUntilEOF := func(stage string) {
 			var out bytes.Buffer
 			for {
 				typ, b, err := ws.Read(ctx)
 				if err != nil {
-					return out.String(), err
+					t.Fatalf("mode=%s (%s): read server EOF barrier: %v", mode, stage, err)
 				}
 				switch typ {
 				case websocket.MessageBinary:
 					out.Write(b)
 				case websocket.MessageText:
 					if string(b) != portHalfCloseEOFMessage {
-						t.Fatalf("unexpected server text frame %q", b)
+						t.Fatalf("mode=%s (%s): unexpected server text frame %q", mode, stage, b)
 					}
-					return out.String(), nil
+					if out.String() != wantServerData.String() {
+						t.Fatalf("mode=%s (%s): server data mismatch: got %x, want %x", mode, stage, out.Bytes(), wantServerData.Bytes())
+					}
+					return
 				default:
-					t.Fatalf("unexpected server message type %v", typ)
+					t.Fatalf("mode=%s (%s): unexpected server message type %v", mode, stage, typ)
 				}
 			}
 		}
 
-		var serverReceived string
-		var serverReadErr error
-		readDoneCh := make(chan struct{})
-		if mode == "graceful" {
-			go func() {
-				defer close(readDoneCh)
-				serverReceived, serverReadErr = readServerAll()
-			}()
-		} else {
-			close(readDoneCh)
+		// readServerDataOnly reads exact server binary bytes on paths where serverClosesWrite is false.
+		readServerDataOnly := func(stage string) {
+			var out bytes.Buffer
+			for out.Len() < wantServerData.Len() {
+				typ, b, err := ws.Read(ctx)
+				if err != nil {
+					t.Fatalf("mode=%s (%s): read server data barrier: %v", mode, stage, err)
+				}
+				if typ != websocket.MessageBinary {
+					t.Fatalf("mode=%s (%s): expected binary frame while server write remains open, got (%v, %q)", mode, stage, typ, b)
+				}
+				out.Write(b)
+			}
+			if out.String() != wantServerData.String() {
+				t.Fatalf("mode=%s (%s): server data mismatch: got %x, want %x", mode, stage, out.Bytes(), wantServerData.Bytes())
+			}
 		}
 
-		// Enforce explicit server-first directional EOF ordering before the client sends its EOF/violation.
+		// Enforce client-observed server-first ordering before sending any client frames.
 		if serverFirst {
 			if mode == "graceful" || serverClosesWrite {
-				select {
-				case <-serverEOFDelivered:
-				case <-ctx.Done():
-					t.Fatalf("mode=%s: timed out waiting for server-first EOF barrier", mode)
-				}
+				readServerUntilEOF("server-first EOF")
 			} else {
-				select {
-				case <-serverWroteChunks:
-				case <-ctx.Done():
-					t.Fatalf("mode=%s: timed out waiting for server chunks barrier", mode)
-				}
+				readServerDataOnly("server-first data")
 			}
 		}
 
@@ -317,21 +314,26 @@ func TestPortHalfCloseWebSocketFSMRapid(t *testing.T) {
 		}
 
 		waitForPostEOFReady := func() {
-			// Ensure client EOF was delivered (and, when serverClosesWrite && !serverFirst, that
-			// server CloseWrite completed in explicit client-first bidirectional-EOF order) before
-			// sending the post-EOF violation.
-			if !serverFirst && serverClosesWrite {
-				select {
-				case <-serverEOFDelivered:
-				case <-ctx.Done():
-					t.Fatalf("mode=%s: timed out waiting for client-first server EOF barrier", mode)
+			// Ensure client EOF was delivered; on !serverFirst paths where the server writes/closes
+			// after client EOF, actually receive and verify the server's data and {"t":"eof"} frame
+			// on the client socket before sending the post-EOF violation.
+			if !serverFirst {
+				if serverClosesWrite {
+					readServerUntilEOF("client-first server EOF")
+					return
 				}
-			} else {
 				select {
 				case <-clientEOFReceived:
 				case <-ctx.Done():
 					t.Fatalf("mode=%s: timed out waiting for client EOF receipt", mode)
 				}
+				readServerDataOnly("client-first server data")
+				return
+			}
+			select {
+			case <-clientEOFReceived:
+			case <-ctx.Done():
+				t.Fatalf("mode=%s: timed out waiting for client EOF receipt", mode)
 			}
 		}
 
@@ -340,12 +342,8 @@ func TestPortHalfCloseWebSocketFSMRapid(t *testing.T) {
 			if err := ws.Write(ctx, websocket.MessageText, []byte(portHalfCloseEOFMessage)); err != nil {
 				t.Fatalf("write client EOF: %v", err)
 			}
-			<-readDoneCh
-			if serverReadErr != nil {
-				t.Fatalf("read server stream: %v", serverReadErr)
-			}
-			if serverReceived != wantServerData.String() {
-				t.Fatalf("server data mismatch: got %x, want %x", serverReceived, wantServerData.Bytes())
+			if !serverFirst {
+				readServerUntilEOF("graceful client-first server EOF")
 			}
 			_ = ws.Close(websocket.StatusNormalClosure, "")
 		case "duplicate_eof":
