@@ -33,6 +33,6 @@ const node = shard.nodeTests
   : { code: 0 };
 const extraArgs = process.argv.slice(2);
 const workerArgs = vitestWorkerArgs(process.env.PERSONA_WEB_VITEST_MAX_WORKERS, extraArgs);
-const result = node.code === 0 ? await run(["--require", fileURLToPath(new URL("stall-probe.cjs", import.meta.url)), vitest, "run", ...workerArgs, ...extraArgs, ...shard.args]) : node;
+const result = node.code === 0 ? await run([vitest, "run", ...workerArgs, ...extraArgs, ...shard.args]) : node;
 if (result.error) console.error(result.error.message);
 process.exitCode = result.code;

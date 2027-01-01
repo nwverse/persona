@@ -22,8 +22,8 @@ import { flatten } from "./src/i18n/locales/flatten";
 import { clientPartMatcher, type ClientPart } from "./src/i18n/startup-keys";
 
 type Kind = "client" | ClientPart | "admin" | "modules" | `module-${string}`;
-const KINDS: readonly string[] = ["client", "client-startup", "client-early", "client-rest", "admin", "modules"] satisfies Kind[];
-const isKind = (kind: string): kind is Kind => KINDS.includes(kind) || /^module-[a-z][a-z0-9-]*$/.test(kind);
+const KINDS = ["client", "client-startup", "client-early", "client-rest", "admin", "modules"] as const satisfies readonly Kind[];
+const isKind = (kind: string): kind is Kind => (KINDS as readonly string[]).includes(kind) || /^module-[a-z][a-z0-9-]*$/.test(kind);
 type Catalog = Record<string, string>;
 
 /** The languages t() falls back to, in order: FALLBACK_LANG and SOURCE_LANG of src/i18n/index.ts (a test checks). */
@@ -339,6 +339,11 @@ export function catalogModule(metaPath: string, kind: Kind, inline: boolean | "f
     ...part,
     fallbacks,
   ].join("\n");
+}
+
+/** Every catalog there is: the parts of the client's, the admin UI's, and the feature modules', together and one by one. */
+export function catalogKinds(metaPath: string): Kind[] {
+  return [...KINDS, ...moduleIds(metaPath).map((id) => `module-${id}` as const)];
 }
 
 /** Where the file form's JSON is kept. */
