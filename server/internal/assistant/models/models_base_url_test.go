@@ -162,6 +162,52 @@ func TestProbeByNameKeepsTheKeyForTheSameGatewayWithV1(t *testing.T) {
 	}
 }
 
+// A Responses provider stored before its Base URL carried /v1 still matches the bare address the editor echoes,
+// so Test connection keeps its stored key and headers instead of treating it as another gateway.
+func TestLegacyBareResponsesProviderMatchesProbeOverride(t *testing.T) {
+	s, mux := launcherTestService(t)
+	var auth, team string
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth, team = r.Header.Get("Authorization"), r.Header.Get("X-Team")
+		if r.URL.Path != "/v1/responses" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte("data: {\"type\":\"response.completed\"}\n\n"))
+	}))
+	defer gw.Close()
+	putLaunchers(t, s, StoredLauncher{
+		KeySealed:       mustSeal(t, s, fakeKey),
+		HeadersSealed:   mustSeal(t, s, "X-Team: hdr-secret-value"),
+		ManagedLauncher: proto.ManagedLauncher{Name: "legacy-resp", Kind: "api", API: "responses", BaseURL: gw.URL, Model: "m"},
+	})
+	for _, typed := range []string{gw.URL, gw.URL + "/", gw.URL + "/v1", gw.URL + "/v1/"} {
+		auth, team = "", ""
+		out := probeResult(t, mux, "/api/v1/launchers/test", `{"name":"legacy-resp","base_url":"`+typed+`"}`)
+		if out["ok"] != true || auth != "Bearer "+fakeKey || team != "hdr-secret-value" {
+			t.Fatalf("%s: %v (auth %q team %q)", typed, out, auth, team)
+		}
+	}
+	// Endpoint-shaped or other addresses on the same host are other destinations: no stored key or headers.
+	for _, blocked := range []string{gw.URL + "/v1/responses", gw.URL + "/responses", gw.URL + "/v1/v1"} {
+		auth, team = "", ""
+		_ = probeResult(t, mux, "/api/v1/launchers/test", `{"name":"legacy-resp","base_url":"`+blocked+`"}`)
+		if auth != "" || team != "" {
+			t.Fatalf("%s: the stored secrets went to an endpoint-shaped override: auth %q team %q", blocked, auth, team)
+		}
+	}
+	var otherAuth, otherTeam string
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherAuth, otherTeam = r.Header.Get("Authorization"), r.Header.Get("X-Team")
+		_, _ = w.Write([]byte("data: {\"type\":\"response.completed\"}\n\n"))
+	}))
+	defer other.Close()
+	_ = probeResult(t, mux, "/api/v1/launchers/test", `{"name":"legacy-resp","base_url":"`+other.URL+`"}`)
+	if otherAuth != "" || otherTeam != "" {
+		t.Fatalf("the stored secrets went to another gateway: auth %q team %q", otherAuth, otherTeam)
+	}
+}
+
 // A provider stored with /v1 before saving dropped it reaches every node without it, a node from before this change too.
 func TestNodesGetAStoredV1MessagesBaseWithoutIt(t *testing.T) {
 	s, _ := launcherTestService(t)

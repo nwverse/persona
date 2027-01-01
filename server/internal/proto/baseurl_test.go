@@ -83,6 +83,39 @@ func TestCanonicalProtocolURL(t *testing.T) {
 	}
 }
 
+func TestCanonicalProtocolGatewayURL(t *testing.T) {
+	cases := []struct {
+		name     string
+		protocol string
+		in       string
+		want     string
+	}{
+		{"responses bare origin", "responses", "https://gateway.example", "https://gateway.example/v1"},
+		{"responses bare origin slash", "responses", "https://gateway.example/", "https://gateway.example/v1"},
+		{"responses existing v1", "responses", "https://gateway.example/v1/", "https://gateway.example/v1"},
+		{"responses custom prefix", "responses", "https://gateway.example/api/v1/", "https://gateway.example/api/v1"},
+		{"responses endpoint stays distinct", "responses", "https://gateway.example/v1/responses", "https://gateway.example/v1/responses"},
+		{"responses endpoint trailing slash", "responses", "https://gateway.example/v1/responses/", "https://gateway.example/v1/responses"},
+		{"responses double v1 stays distinct", "responses", "https://gateway.example/v1/v1", "https://gateway.example/v1/v1"},
+		{"responses query preserved", "responses", "https://gateway.example?v=1", "https://gateway.example/v1?v=1"},
+		{"responses invalid unchanged", "responses", "https://gateway.example/v1/\x00", "https://gateway.example/v1/\x00"},
+		{"messages trims only", "messages", "https://gateway.example/v1/", "https://gateway.example/v1"},
+		{"chat keeps endpoint distinct", "chat", "https://gateway.example/v1/chat/completions/", "https://gateway.example/v1/chat/completions"},
+		{"other trims", "custom", " https://gateway.example/custom/ ", "https://gateway.example/custom"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := CanonicalProtocolGatewayURL(tc.in, tc.protocol)
+			if got != tc.want {
+				t.Fatalf("CanonicalProtocolGatewayURL(%q, %q) = %q, want %q", tc.in, tc.protocol, got, tc.want)
+			}
+			if again := CanonicalProtocolGatewayURL(got, tc.protocol); again != got {
+				t.Fatalf("not idempotent for %q: %q -> %q -> %q", tc.protocol, tc.in, got, again)
+			}
+		})
+	}
+}
+
 func TestCanonicalProtocolURLRapidIdempotent(t *testing.T) {
 	// Arbitrary strings stay covered for responses, whose canonicalizer is total and idempotent for any input.
 	t.Run("responses arbitrary strings", func(t *testing.T) {

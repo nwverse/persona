@@ -38,10 +38,26 @@ func CanonicalProtocolURL(base, protocol string) string {
 	}
 }
 
+// CanonicalProtocolGatewayURL returns base in the canonical gateway form used for equality checks such as
+// probe override and paste provider matching. For "responses" it gives a bare origin the same /v1 as
+// CanonicalProtocolURL and trims trailing slashes, but it never strips an endpoint-shaped path: a value that
+// names /v1/responses stays distinct from the gateway base, so stored credentials are never sent to a pasted
+// endpoint. Other protocols trim surrounding whitespace and trailing slashes only.
+func CanonicalProtocolGatewayURL(base, protocol string) string {
+	if protocol == "responses" {
+		return canonicalResponsesBaseURLFor(base, false)
+	}
+	return strings.TrimRight(strings.TrimSpace(base), "/")
+}
+
 // canonicalResponsesBaseURL implements the "responses" branch of CanonicalProtocolURL. The path is edited by
 // slicing the original string, so the scheme, host, userinfo, percent-encoding, query and fragment keep
 // exactly the spelling the user gave.
 func canonicalResponsesBaseURL(base string) string {
+	return canonicalResponsesBaseURLFor(base, true)
+}
+
+func canonicalResponsesBaseURLFor(base string, stripEndpoint bool) string {
 	s := strings.TrimSpace(base)
 	if s == "" {
 		return ""
@@ -56,8 +72,10 @@ func canonicalResponsesBaseURL(base string) string {
 	if i := strings.IndexAny(s, "?#"); i >= 0 {
 		main, suffix = s[:i], s[i:]
 	}
-	// Strip only a pasted versioned endpoint; a bare /responses deployment prefix is preserved.
-	main = trimVersionedEndpointSuffix(main, "/responses")
+	if stripEndpoint {
+		// Strip only a pasted versioned endpoint; a bare /responses deployment prefix is preserved.
+		main = trimVersionedEndpointSuffix(main, "/responses")
+	}
 	main = strings.TrimRight(main, "/")
 	scheme := strings.Index(main, "://")
 	if scheme < 0 {
