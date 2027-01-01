@@ -53,17 +53,15 @@ func (s portSources) PaneObservations(pid int) toolgate.PaneObservations {
 			found.Foreground(a.PaneID)
 		}
 	}
-	for pane, cached := range n.codexPanePIDs {
-		if cached.pid == pid {
-			found.Codex(pane, cached.start)
-		}
-	}
 	for pane, c := range n.panePIDs {
 		if c.pid == pid {
 			found.Claude(pane)
 		}
 	}
 	n.mu.Unlock()
+	for pane, start := range n.paneProcessesSeen.ForPID(pid) {
+		found.Codex(pane, start)
+	}
 	if r := n.codexPool; r != nil {
 		for pane, start := range r.ProcessPanes(pid) {
 			found.Codex(pane, start)

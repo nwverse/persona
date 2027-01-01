@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"log"
 	"os"
 	"path/filepath"
@@ -18,6 +17,10 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
@@ -65,7 +68,7 @@ func TestCodexHomeUnavailableLogRateLimit(t *testing.T) {
 		home := canonicalCodexHome(n.codexHome(), n.home)
 		other := canonicalCodexHome(t.TempDir(), n.home)
 		writeCodexTestRollout(t, home, "aaaa0000-0000-4000-8000-000000000001", n.home, "codex-tui", "cli", time.Now().Add(-24*time.Hour))
-		if list := rollouts(home); len(list) != 1 {
+		if list := codexhistory.Rollouts(home); len(list) != 1 {
 			t.Fatalf("priming the completed rollout snapshot produced %d rows", len(list))
 		}
 		var logs bytes.Buffer
@@ -211,8 +214,8 @@ func TestCodexFirstMessageFindsHealthyHomePastABlockedOne(t *testing.T) {
 				slowHome := canonicalCodexHome(filepath.Join(slowRoot, ".codex"), n.home)
 				fastHome := canonicalCodexHome(filepath.Join(fastRoot, ".codex"), n.home)
 				n.codexPool.Configure(proto.CodexConfig{Homes: []string{slowHome, fastHome}})
-				cache := rolloutCacheFor(slowHome)
-				cache.lock("test-block-first-message")
+				cache := codexhistory.CacheFor(slowHome)
+				cache.Acquire("test-block-first-message")
 				ctx, cancel := context.WithCancel(t.Context())
 				result := make(chan string, 1)
 				done := make(chan struct{})
@@ -220,19 +223,19 @@ func TestCodexFirstMessageFindsHealthyHomePastABlockedOne(t *testing.T) {
 					defer close(done)
 					if waiting {
 						w := panes.NewWait("", "pane", n.home, began, false, "")
-						for _, thread := range n.newCodexThreads(w, codexHeld{}) {
-							if thread.first == prompt {
-								result <- thread.id
+						for _, thread := range n.waitDriver().Candidates(w, codexterminal.Held{}) {
+							if thread.First == prompt {
+								result <- thread.ID
 								return
 							}
 						}
 						result <- ""
 						return
 					}
-					id, _ := n.waitCodexThread(ctx, "pane", n.home, prompt, began)
+					id, _ := n.codexStarter().WaitThread(ctx, "pane", n.home, prompt, began)
 					result <- id
 				}()
-				defer func() { cancel(); cache.unlock(); <-done }()
+				defer func() { cancel(); cache.Release(); <-done }()
 				want := codexhome.SourceID(fastHome, newID, n.codexPool.Inventory().LegacyHome)
 				select {
 				case id := <-result:
@@ -276,13 +279,13 @@ func TestCodexListDoesNotBlockWhenMutexTakenAfterFreshIndex(t *testing.T) {
 		slowPublicID: {Agent: "codex", PaneID: "tmux:%1", Cwd: n.home, AgentStatus: proto.StatusIdle, Title: "slow pane"},
 	})
 	n.mu.Unlock()
-	cache := rolloutCacheFor(slowHome)
-	cache.lock("test-holder")
+	cache := codexhistory.CacheFor(slowHome)
+	cache.Acquire("test-holder")
 	var once sync.Once
-	release := func() { once.Do(cache.unlock) }
+	release := func() { once.Do(cache.Release) }
 	defer release()
 	waitFor(t, "rollout cache lock past grace", func() bool {
-		_, held := cache.lockHolder()
+		_, held := cache.Holder()
 		return held >= grace
 	})
 
@@ -353,9 +356,9 @@ func TestCodexListKeepsLiveHerdrControlsDuringRolloutCacheContention(t *testing.
 	}) {
 		t.Fatalf("initial live pane was not healthy: %+v", initial)
 	}
-	cache := rolloutCacheFor(n.codexHomeOf(id))
-	cache.lock("test-hold-live-history")
-	defer cache.unlock()
+	cache := codexhistory.CacheFor(n.codexHomeOf(id))
+	cache.Acquire("test-hold-live-history")
+	defer cache.Release()
 	rows := n.sessionList(context.Background(), false)
 	var row proto.Session
 	found := false
@@ -564,7 +567,7 @@ func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testin
 			slowHome := canonicalCodexHome(filepath.Join(slowRoot, ".codex"), n.home)
 			const slowID = "f5000000-0000-4000-8000-000000000001"
 			writeThread(t, slowRoot, slowID, n.home, "live first thread")
-			path := rolloutPath(slowHome, slowID)
+			path := codexhistory.RolloutPath(slowHome, slowID)
 			n.codexPool.Configure(proto.CodexConfig{Homes: []string{slowHome}})
 			slowPublicID := n.codexPool.Register(slowHome, slowID, path)
 
@@ -657,7 +660,7 @@ func TestCodexPaneTakesItsStatusAfterTheHomeWait(t *testing.T) {
 	n.codexPool.Register(home, id, "")
 	seedLiveAgent(n, id, host.Agent{Agent: "codex", PaneID: "w1:p1", Cwd: n.home, AgentStatus: proto.StatusIdle})
 	// Reading the thread from the fixture may have populated a fresh rollout cache.
-	expireRollouts(home, true)
+	codexhistory.Expire(home, true)
 	n.codexPool.Index().Invalidate(home)
 	entered, release := holdCodexGlobs(t, home, nil, &codexAppDBGlob)
 	done := make(chan []proto.Session, 1)
@@ -887,7 +890,7 @@ func TestCodexBlockedHomeDoesNotStallOldTranscriptAndHistory(t *testing.T) {
 		writeRollout(t, slowRoot, slowRaw, n.home, oldTime, oldTime)
 		writeRollout(t, fastRoot, fastRaw, n.home, oldTime, oldTime)
 		writeThread(t, fastRoot, recentRaw, n.home, "recent history")
-		if err := os.Chtimes(rolloutPath(fastHome, recentRaw), now, now); err != nil {
+		if err := os.Chtimes(codexhistory.RolloutPath(fastHome, recentRaw), now, now); err != nil {
 			t.Fatal(err)
 		}
 		n.codexPool.Configure(proto.CodexConfig{Homes: []string{slowHome, fastHome}})
@@ -895,8 +898,8 @@ func TestCodexBlockedHomeDoesNotStallOldTranscriptAndHistory(t *testing.T) {
 		legacy := n.codexPool.Inventory().LegacyHome
 		slowID := codexhome.SourceID(slowHome, slowRaw, legacy)
 		fastID := codexhome.SourceID(fastHome, fastRaw, legacy)
-		wantFast := rolloutPath(fastHome, fastRaw)
-		wantSlow := rolloutPath(slowHome, slowRaw)
+		wantFast := codexhistory.RolloutPath(fastHome, fastRaw)
+		wantSlow := codexhistory.RolloutPath(slowHome, slowRaw)
 
 		_, unblock := blockCodexGlobsFor(t, n, slowHome, &codexTranscriptGlob, &codexAppDBGlob)
 		if got := n.oldCodexTranscriptIn(fastID, nil); got != wantFast {
@@ -937,7 +940,7 @@ func TestCodexListKeepsJoinedPaneWithAbsentHome(t *testing.T) {
 	if row.Status != proto.StatusIdle || row.CodexRoute != codexdaemon.RouteAppServer || row.PaneID != "w1:p1" || !row.Capabilities.Terminal {
 		t.Fatalf("joined pane lost its live status or controls: %+v", row)
 	}
-	if pass.rolloutFacts().homeUnavailable(home) {
+	if pass.rolloutFacts().reads().HomeUnavailable(home) {
 		t.Fatal("the list marked a confirmed absent home unavailable")
 	}
 }

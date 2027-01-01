@@ -21,6 +21,12 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask/codexdialog"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
+
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -191,8 +197,8 @@ type Node struct {
 	claudeStart, claudeReady, readyPoll time.Duration
 	// claudeTiming is how long a send to a Claude Code pane waits, and how often it looks (sendsafe_submit.go).
 	claudeTiming claude.PaneTiming
-	// codexPaste is how a send pastes into a Codex pane (codex_windows_send.go). The zero value leaves it to the host.
-	codexPaste codexstart.PasteTiming
+	// composerInput controls how a message is pasted into a Codex pane. The zero value leaves it to the host.
+	composerInput codexdialog.Input
 	// idleCompactWait shortens only the unattended delivery wait in tests, not the running compaction.
 	idleCompactWait time.Duration
 	// shellSettle, shellQuiet, shellAsk: when set, how long a start waits at most for a new tab's shell to settle, how
@@ -220,8 +226,7 @@ type Node struct {
 	// usageSvc owns the lazy disk-usage service (machineops).
 	usageSvc machineops.UsageServiceHolder
 
-	home                string
-	allowTempCodexHomes bool // tests with short-lived fixture homes only; production leaves this false
+	home string
 
 	codexHomeAlias codexhome.AliasCache
 	sessionScope   *nodeSessionScope
@@ -313,15 +318,14 @@ type Node struct {
 	assistantState assistantState
 	// session id -> last manager-attested categories (categories_env.go)
 
-	searchBook   transcriptindex.SearchBook[*searchSlot] // one sessions.search scan per node at a time
-	listingDrops hooks.ListingDrops
-	sent         listpush.SentList  // the last sessions.changed as written, not written twice (resident/listpush)
-	inventory    listpush.Inventory // published key, probe inventory and revisions (resident/listpush)
-	orcaHeads    orcaWorkerHeads    // transcripts that open with Orca's dispatch preamble (orcaworkers.go)
-	panePIDs     map[string]panePID // pane -> its claude pid (machines without herdr's claude integration)
-
-	observations        scan.Processes
-	codexPanePIDs       map[string]codexPanePID // pane -> its running codex pid (codex_terminal_modes.go)
+	searchBook          transcriptindex.SearchBook[*searchSlot] // one sessions.search scan per node at a time
+	listingDrops        hooks.ListingDrops
+	sent                listpush.SentList       // the last sessions.changed as written, not written twice (resident/listpush)
+	inventory           listpush.Inventory      // published key, probe inventory and revisions (resident/listpush)
+	orcaHeads           orcaWorkerHeads         // transcripts that open with Orca's dispatch preamble (orcaworkers.go)
+	panePIDs            map[string]panePID      // pane -> its claude pid (machines without herdr's claude integration)
+	observations        scan.Processes          // terminal process observations owned by termhost/scan
+	paneProcessesSeen   codexterminal.Processes // pane -> its running codex pid
 	codexPanes          codexhome.PaneTracker   // codex pane appearances, restarts, and guessed rows
 	settings            modelpool.Settings      // the one mode/effort/model/confirmation ledger (modes.go)
 	ultracodeBook       ultracode.Book          // Claude Code's ultracode switch in each session (agentexec/claude/ultracode)
@@ -361,10 +365,10 @@ type Node struct {
 	codexPool        *codexdaemon.Registry
 	codexTable       codexdaemon.ProcessTable
 	codexApp         *codexdesktop.Driver
-	codexPaneReads   codexPaneReads
-	codexWithdrawals codexqueue.Withdrawals    // Codex queued messages removed before entering the transcript (#32509)
-	codexHooks       map[string]codexHookState // session -> last observation, under mu
-	codexHookPanes   map[string]string         // pane -> observed Codex session, under mu
+	codexPaneReads   codexterminal.PaneReads
+	codexWithdrawals codexqueue.Withdrawals // Codex queued messages removed before entering the transcript (#32509)
+
+	hookBook codexhooks.Book
 
 	foregroundStall panes.ForegroundStallWatch
 
@@ -372,16 +376,20 @@ type Node struct {
 
 	assistantManagerID atomic.Pointer[string] // nil: unknown; empty: explicitly unowned
 
-	opaqueLookup    *codexhistory.OpaqueLookup // private opaque-id ledger: directory stamps, TTL and size bound live in codexhistory
-	takeovers       codexTakeovers
-	claudeTakeovers claude.TakeoverBook[claude.TakeoverPlan]
-	usageWindows    orchestrator.WindowsHolder // subscription rate-limit windows owner (agentexec/usagequota, #2432)
-	machineID       string
-	channelStarts   channelStartBook        // receipts for plugin-channel first turns
-	echoes          transcriptindex.EchoLog // sends tied to their transcript lines (echo.go)
-	withdraws       withdrawState           // messages Claude Code took back before answering them (withdrawn.go)
-	cx              codexCards              // Codex questions and approvals listed to the hub (codexask.go)
-	forked          map[string]bool         // sessions "Branch to new chat" made (fork.go): listed however short they are
+	opaqueLookup       *codexhistory.OpaqueLookup // private opaque-id ledger: directory stamps, TTL and size bound live in codexhistory
+	handoffs           codextakeover.Book[codexhandoff.Plan]
+	writerSystem       codexhandoff.System
+	claudeTakeovers    claude.TakeoverBook[claude.TakeoverPlan]
+	usageWindows       orchestrator.WindowsHolder // subscription rate-limit windows owner (agentexec/usagequota, #2432)
+	machineID          string
+	channelStarts      channelStartBook        // receipts for plugin-channel first turns
+	echoes             transcriptindex.EchoLog // sends tied to their transcript lines (echo.go)
+	withdraws          withdrawState           // messages Claude Code took back before answering them (withdrawn.go)
+	commandInputs      agyInputs
+	outsideQuestions   map[string]outsideAskCacheEntry
+	outsideQuestionsMu sync.Mutex
+	questionBook       codexdialog.Cards // Codex questions and approvals listed to the hub
+	forked             map[string]bool   // sessions "Branch to new chat" made (fork.go): listed however short they are
 
 	// ccPlugins: Persona's Claude Code plugin in the sessions outside Persona's terminals that loaded it.
 	ccPlugins           peer.PluginRegistry
@@ -464,12 +472,9 @@ type Node struct {
 	stateReady  chan struct{}
 	stateMissed chan struct{}
 
-	// codexWaitLooking: the look for the waiting rows' threads runs (codex_waiting_shim.go); codexLooks: what it has come
-	// to for each row, until the row is gone.
-	codexWaitLooking bool
-	codexLooks       map[*panes.Wait]*codexLook
-	// codexAbandoned: failed starts whose pane could not be closed; a retry must close it before opening another.
-	codexAbandoned map[string][]codexAbandonedStart
+	waitScan codexterminal.Watch
+	// failedStarts keeps panes that must close before the next start.
+	failedStarts codexterminal.Failures
 	// keptStarts: the tabs of failed starts kept open for a while, by pane (shellsettle.go keepStartTab); n.mu.
 	keptStarts keptTabs
 	terminals  reclaim.Book // grace clocks and marks, under mu
@@ -639,17 +644,14 @@ func New(version string, args ...any) (*Node, error) {
 		bin:     bin,
 		logger:  log.New(errreport.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
 
-		panePIDs: map[string]panePID{},
-		events:   termherdr.NewEvents(),
-		// Only the opt-in out-of-process resident-upgrade E2E enables this: its
-		// isolated Codex fixture lives under the short /tmp root for socket length.
-		// Production keeps the temporary-home protection (#34815).
-		allowTempCodexHomes: os.Getenv("PERSONA_NODE_E2E_ALLOW_TEMP_CODEX_HOMES") == "1",
-		claudeTiming:        claude.DefaultPaneTiming(),
-		codexPaste:          codexstart.DefaultPasteTiming(),
-		flow:                hooks.NewState(hooks.NewTurns(canBypassHook)),
-		codexPool:           codexdaemon.NewRegistry(),
-		runtimes:            runtimeowner.NewWith(nil, nil, runtimeowner.NewTiming().WithPresenceNow(func() time.Time { return agyPresenceNow() })),
+		panePIDs:      map[string]panePID{},
+		events:        termherdr.NewEvents(),
+		questionBook:  questionCards(0),
+		claudeTiming:  claude.DefaultPaneTiming(),
+		composerInput: codexdialog.NewInput(codexstart.DefaultPasteTiming()),
+		flow:          hooks.NewState(hooks.NewTurns(canBypassHook)),
+		codexPool:     codexdaemon.NewRegistry(),
+		runtimes:      runtimeowner.NewWith(nil, nil, runtimeowner.NewTiming().WithPresenceNow(func() time.Time { return agyPresenceNow() })),
 	}
 	n.claudeDirs = machineops.NewClaudeDirs(claudeDirHost{n: n}, claudeDirHost{n: n}, claudeDirHost{n: n}, claudeDirHost{n: n}, machineops.HostProcessSource{})
 	n.ownerLines.Bind(ownerLineNode{n}, dir, n.logger.Printf)
@@ -728,6 +730,10 @@ func New(version string, args ...any) (*Node, error) {
 	n.Server = termherdr.NewServer(n.logger)
 	n.state = newRecords()
 	n.bindCodex()
+	// Only the opt-in out-of-process resident-upgrade E2E enables this: its
+	// isolated Codex fixture lives under the short /tmp root for socket length.
+	// Production keeps the temporary-home protection (#34815).
+	n.codexPool.AllowTemporaryHomes(os.Getenv("PERSONA_NODE_E2E_ALLOW_TEMP_CODEX_HOMES") == "1")
 	n.codexPool.Configure(proto.CodexConfig{})
 	n.hosts = host.NewRegistry(nodeHosts(proto.EngineHerdr, false, n.logger.Printf)...) // herdr until engine.use, botmux until the hub says
 	n.namedSessions.At(n.dir, n.logger).Sync(n.hosts)
@@ -1320,8 +1326,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case proto.MethodMachineCleanup:
 		return netdiag.Cleanup(ctx, params)
 	}
-	if method == codexTakeoverPrepare || method == codexTakeoverCommit {
-		return n.codexTakeoverCall(ctx, method, params)
+	if codexhandoff.IsCall(method) {
+		return n.handoff().Call(ctx, method, params)
 	}
 	if method == proto.ClaudeTakeoverPrepare || method == proto.ClaudeTakeoverCommit {
 		return n.claudeTakeoverCall(ctx, method, params)
@@ -1532,11 +1538,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 	}
 	clearPreviousID, companionEcho := wireids.SessionID(p.SessionID), ""
-	if isCodexWaitID(p.SessionID) && (strings.HasPrefix(method, "session.") || strings.HasPrefix(method, "terminal.")) {
+	if codexask.IsWaitID(p.SessionID) && (strings.HasPrefix(method, "session.") || strings.HasPrefix(method, "terminal.")) {
 		// A Codex opened with no first message (codex_waiting.go): the thread it became since the client looked, or
 		// what its row answers while it waits.
 		if t := n.panes.View().Attached(p.SessionID); t != "" {
-			p.SessionID, params = t, codexask.WithSessionID(params, t)
+			params = p.targetSession(t, params)
 		} else if w := n.panes.View().WaitByID(p.SessionID); w != nil {
 			if method == "session.send" {
 				if hasSelectedSkills {
@@ -1544,7 +1550,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				}
 				return n.sendFirstCodexCall(ctx, w, params, p.Text, p.Images)
 			}
-			if r, err, handled := n.codexWaitCalls(method, p.SessionID, p.UserInputs); handled {
+			if r, err, handled := codexterminal.WaitCall(method, p.SessionID, p.UserInputs); handled {
 				return r, err
 			}
 		}
@@ -2547,7 +2553,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
 		return n.sessionBranchSubtree(p.SessionID, a.RootUUID, !a.Unfolded)
-	case "codex.answer": // the phone's answer to a Codex question or approval card (codexask.go)
+	case "codex.answer": // the phone's answer to a Codex question or approval card
 		var a struct {
 			ID            string           `json:"id"`
 			CreatedAt     time.Time        `json:"created_at"`
@@ -2558,7 +2564,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := json.Unmarshal(params, &a); err != nil {
 			return nil, err
 		}
-		return ok(n.codexAnswerAtDelivery(ctx, p.SessionID, a.ID, a.CreatedAt, a.Resolution, a.WaitUntilIdle, a.AllowNative))
+		return ok(n.answerInteraction(ctx, p.SessionID, a.ID, a.CreatedAt, a.Resolution, a.WaitUntilIdle, a.AllowNative))
 	case "assistant.permissions.reset":
 		restart, exited, err := n.processes.ResetPermissions(ctx, p.SessionID, p.SessionID != "" && n.isAssistantSession(p.SessionID), &n.mu, n.commands.Routes(), n.runtimeAssistant)
 		if exited {
@@ -3897,10 +3903,10 @@ func (n *Node) bindCodex() {
 	if n.sessionScope != nil {
 		root = n.sessionScope.codex
 	}
-	r.Local(n.home, n.dir, n.bin, n.Version, root, n.allowTempCodexHomes, n.logger)
-	r.Discovery(n.codexTable, n, n, n, n, n, r.Index())
+	r.Local(n.home, n.dir, n.bin, n.Version, root, n.logger)
+	r.Discovery(n.codexTable, n, n, n, n.hookDriver(), n, r.Index())
 	r.Sessions(n, &n.panes, n.settings.CodexLedger(&n.mu), &codexNativeQueueCache)
-	r.Messages(n, n, n, &n.cx, n)
+	r.Messages(n, n, n, approvalFacts{Cards: &n.questionBook}, n)
 	r.Transcripts(n, n, n, n)
 	r.Execution(appServerWire{}, n.codexApp, (*codexRound)(nil), n)
 	r.Connect(n.peer, n.state, n.execution())

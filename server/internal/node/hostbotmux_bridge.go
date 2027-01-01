@@ -6,6 +6,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
@@ -149,27 +151,27 @@ func (n *Node) botmuxRollouts(kind string) iter.Seq[scan.Rollout] {
 			deadline = time.Now().Add(n.CodexHomeListBudget())
 		}
 		for _, home := range homes {
-			var list []codexRollout
+			var list []codexhistory.Rollout
 			if kind == "codex" && n.codexPool != nil {
 				ok, absent, failure := n.codexHomeStatusWithFailure(home, deadline)
 				if !ok || absent {
 					if absent {
 						failure = failure.WithReason(codexhome.ReasonAbsent)
 					}
-					pass.markHomeUnavailable(home, failure)
+					pass.reads().MarkHomeUnavailable(home, failure)
 					continue
 				}
-				list, ok = rolloutsIn(home, pass)
+				list, ok = codexhistory.RolloutsIn(home, pass.reads())
 				// The newest matching rollout determines pane identity. A refresh
 				// may still discover a newer match for the same botmux session.
-				if !ok || pass.refreshingRollouts(home) {
+				if !ok || pass.reads().RefreshingRollouts(home) {
 					continue
 				}
 			} else {
-				list = rollouts(home)
+				list = codexhistory.Rollouts(home)
 			}
 			for _, r := range list {
-				if !yield(scan.NewRollout(home, r.id, r.path, r.cwd, r.mtime, r.sub)) {
+				if !yield(scan.NewRollout(home, r.ID, r.Path, r.Cwd, r.Mtime, r.Sub)) {
 					return
 				}
 			}
