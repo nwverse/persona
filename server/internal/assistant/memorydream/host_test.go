@@ -452,3 +452,34 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 		t.Fatal("holdDeletes release did not run")
 	}
 }
+
+// TestInFlightTrackingConcurrentRace exercises concurrent trackInFlight* and isInFlight* starting from nil maps under
+// -race to verify the map field read is serialized under inFlightMu.
+func TestInFlightTrackingConcurrentRace(t *testing.T) {
+	c := New(fakeHost{FakeBase: platformtest.NewBase(t)})
+	const opID = assistantwire.MemoryDreamOperationID("op-concurrent")
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 8 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			relRun := c.trackInFlightRun(opID)
+			relUndo := c.trackInFlightUndo(opID)
+			relRun()
+			relUndo()
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = c.isInFlightRun(opID)
+			_ = c.isInFlightUndo(opID)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if c.isInFlightRun(opID) || c.isInFlightUndo(opID) {
+		t.Fatal("in-flight counters leaked after all releases")
+	}
+}

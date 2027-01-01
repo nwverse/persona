@@ -131,13 +131,13 @@ func (c *Component) trackInFlight(m *map[assistantwire.MemoryDreamOperationID]in
 	}
 }
 
-func (c *Component) isInFlight(m map[assistantwire.MemoryDreamOperationID]int, id assistantwire.MemoryDreamOperationID) bool {
+func (c *Component) isInFlight(m *map[assistantwire.MemoryDreamOperationID]int, id assistantwire.MemoryDreamOperationID) bool {
 	if id == "" {
 		return false
 	}
 	c.inFlightMu.Lock()
 	defer c.inFlightMu.Unlock()
-	return m[id] > 0
+	return (*m)[id] > 0
 }
 
 func (c *Component) trackInFlightRun(id assistantwire.MemoryDreamOperationID) func() {
@@ -145,7 +145,7 @@ func (c *Component) trackInFlightRun(id assistantwire.MemoryDreamOperationID) fu
 }
 
 func (c *Component) isInFlightRun(id assistantwire.MemoryDreamOperationID) bool {
-	return c.isInFlight(c.activeRuns, id)
+	return c.isInFlight(&c.activeRuns, id)
 }
 
 func (c *Component) trackInFlightUndo(id assistantwire.MemoryDreamOperationID) func() {
@@ -153,5 +153,5 @@ func (c *Component) trackInFlightUndo(id assistantwire.MemoryDreamOperationID) f
 }
 
 func (c *Component) isInFlightUndo(id assistantwire.MemoryDreamOperationID) bool {
-	return c.isInFlight(c.activeUndos, id)
+	return c.isInFlight(&c.activeUndos, id)
 }
