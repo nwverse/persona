@@ -1020,6 +1020,7 @@ class TaskWorkspaceModel(
                     loading = !hasPrevious,
                     refreshing = hasPrevious,
                     unavailable = false,
+                    loadError = false,
                     // A new snapshot generation invalidates on-demand task details and page
                     // tokens; in-flight responses are dropped by the generation/token checks.
                     okrSnapshotGen = okrEpoch.incrementAndGet(),
@@ -1055,6 +1056,7 @@ class TaskWorkspaceModel(
                             loading = false,
                             refreshing = false,
                             unavailable = false,
+                            loadError = false,
                             snapshot = snapshot,
                             // Seed the embedded first pages; a fresh snapshot resets accumulators.
                             notesByKr = snapshot.notes.mapValues { it.value.items },
@@ -1098,7 +1100,7 @@ class TaskWorkspaceModel(
                         loadingLinkedTaskIds = emptySet(),
                     )
                     if (prevOkr.directionId == cleanDir && prevOkr.snapshot != null) {
-                        prev.copy(okr = resetLoading.copy(loading = false, refreshing = false))
+                        prev.copy(okr = resetLoading.copy(loading = false, refreshing = false, loadError = true))
                     } else {
                         prev.copy(
                             okr = DirectionOkrUiState(
@@ -1106,6 +1108,7 @@ class TaskWorkspaceModel(
                                 directionId = cleanDir,
                                 loading = false,
                                 refreshing = false,
+                                loadError = true,
                             ),
                         )
                     }

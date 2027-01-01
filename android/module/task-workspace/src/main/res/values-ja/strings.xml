@@ -205,4 +205,5 @@
     <string name="task_workspace_okr_overview_heading">方向別の目標</string>
     <string name="task_workspace_okr_overview_legacy_hint">この方向の旧データに変更があります。</string>
     <string name="task_workspace_okr_overview_open">%1$s の目標を開く</string>
+    <string name="task_workspace_okr_load_failed">OKR を読み込めませんでした。接続を確認して再試行してください。</string>
 </resources>

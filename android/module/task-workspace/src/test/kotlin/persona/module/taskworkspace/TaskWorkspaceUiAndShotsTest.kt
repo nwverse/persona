@@ -1208,6 +1208,100 @@ class TaskWorkspaceUiAndShotsTest {
         rule.onNodeWithTag("task-workspace-okr-task-t_epic").assertDoesNotExist()
     }
 
+    @Config(sdk = [35], qualifiers = "en-w360dp-h1000dp-xhdpi")
+    @Test
+    fun okrInitialLoadErrorRendersCompactRetry() {
+        var retries = 0
+        rule.setContent {
+            OkrShotHost(dark = false) {
+                DirectionOkrBoardCard(
+                    okr = DirectionOkrUiState(directionId = "dir_mobile", loadError = true),
+                    resolveTask = { null },
+                    onOpenTask = {},
+                    onRefresh = { retries += 1 },
+                    onToggleKr = {},
+                    onLoadMoreNotes = {},
+                    onLoadMorePoints = {},
+                )
+            }
+        }
+
+        rule.onNodeWithTag("task-workspace-okr-panel").assertIsDisplayed()
+        rule.onNodeWithTag("task-workspace-okr-load-error").assertIsDisplayed()
+        rule.onNodeWithText("Could not load OKR right now. Check your connection and try again.").assertIsDisplayed()
+        rule.onNodeWithText("Retry").performClick()
+        rule.waitForIdle()
+        assertEquals(1, retries)
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h2400dp-xhdpi")
+    @Test
+    fun workspaceContentShowsOkrRetryCardForInitialLoadError() {
+        var refreshCalls = 0
+        val uiState = sampleState().copy(
+            selectedDirectionId = "dir_mobile",
+            okr = DirectionOkrUiState(directionId = "dir_mobile", loadError = true),
+        )
+        rule.setContent {
+            val layers = remember { InWindowLayers() }
+            PersonaTheme(darkTheme = false, reduceMotion = true) {
+                CompositionLocalProvider(LocalInWindowLayers provides layers) {
+                    Box(
+                        Modifier
+                            .testTag("shot")
+                            .width(360.dp)
+                            .height(2400.dp)
+                            .background(PersonaTheme.palette.background),
+                    ) {
+                        TaskWorkspaceContent(
+                            state = uiState,
+                            active = true,
+                            onBack = {},
+                            onRefresh = {},
+                            onSelectTab = {},
+                            onSelectGrouping = {},
+                            onUpdateSearch = {},
+                            onSelectDirection = {},
+                            onToggleRepository = {},
+                            onSetStaleOnly = {},
+                            onClearFilters = {},
+                            onToggleHistory = {},
+                            onSelectHistoryStatus = {},
+                            onLoadMoreHistory = {},
+                            onRetryHistory = {},
+                            onOpenTask = {},
+                            onLoadHierarchy = {},
+                            onReorganizeTask = { _, _, _, done -> done() },
+                            onSetParent = { _, _, done -> done() },
+                            onDetachParent = { _, done -> done() },
+                            onSplitTask = { _, _, done -> done() },
+                            onMergeTask = { _, _, done -> done() },
+                            onDismissMutationFeedback = {},
+                            onToggleDecisionItem = {},
+                            onToggleDecisionGroup = {},
+                            onSubmitDecisionBatch = { _, _ -> },
+                            onQuickDecisionOption = { _, _ -> },
+                            onDismissDecisionReceipt = {},
+                            onToggleKr = {},
+                            onLoadMoreNotes = {},
+                            onLoadMorePoints = {},
+                            onRefreshOkr = { refreshCalls += 1 },
+                            onEnsureLinkedTasks = {},
+                        )
+                        InWindowLayerHost(layers)
+                    }
+                }
+            }
+        }
+
+        rule.onNodeWithTag("task-workspace-okr-panel").assertIsDisplayed()
+        rule.onNode(
+            hasText("Retry") and hasAnyAncestor(hasTestTag("task-workspace-okr-panel")),
+        ).performClick()
+        rule.waitForIdle()
+        assertEquals(1, refreshCalls)
+    }
+
     @Config(sdk = [35], qualifiers = "zh-rCN-w360dp-h2200dp-xhdpi")
     @Test
     fun captureChineseOkrBoardShot() {

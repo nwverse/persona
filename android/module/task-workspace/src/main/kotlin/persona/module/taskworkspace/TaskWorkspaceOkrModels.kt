@@ -1,6 +1,11 @@
 package persona.module.taskworkspace
 
 import java.text.NumberFormat
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.floor
@@ -142,6 +147,8 @@ data class DirectionOkrUiState(
     val refreshing: Boolean = false,
     /** True for a legacy hub / disabled module (404/501/503): the panel must stay hidden. */
     val unavailable: Boolean = false,
+    /** Initial or refresh load failed for a transient reason (offline/5xx/validation); retry is offered. */
+    val loadError: Boolean = false,
     val snapshot: DirectionOkrSnapshot? = null,
     val expandedKrIds: Set<String> = emptySet(),
     val notesByKr: Map<String, List<OkrProgressNote>> = emptyMap(),
@@ -389,10 +396,31 @@ object OkrFormat {
         }
     }
 
-    /** Parses the leading `YYYY-MM-DD[THH:MM]` portion without timezone arithmetic. */
-    fun timestamp(raw: String?): String? {
+    private val dateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+
+    /**
+     * Formats an RFC3339 instant in the device time zone. UTC clock digits are never copied
+     * verbatim; the calendar date rolls over with the zone (DESIGN_SYSTEM 5.8). Values without
+     * an offset or that cannot be parsed fall back to their leading date/time digits.
+     */
+    fun timestamp(raw: String?, zone: ZoneId = ZoneId.systemDefault()): String? {
         val clean = raw?.trim().orEmpty()
         if (clean.length < 10) return null
+        val instant = parseInstant(clean) ?: return legacyTimestamp(clean)
+        return dateTimeFormatter.withZone(zone).format(instant)
+    }
+
+    private fun parseInstant(raw: String): Instant? = try {
+        OffsetDateTime.parse(raw).toInstant()
+    } catch (_: DateTimeParseException) {
+        try {
+            Instant.parse(raw)
+        } catch (_: DateTimeParseException) {
+            null
+        }
+    }
+
+    private fun legacyTimestamp(clean: String): String? {
         val date = clean.substring(0, 10)
         if (date.length != 10 || date[4] != '-' || date[7] != '-') return null
         return if (clean.length >= 16 && (clean[10] == 'T' || clean[10] == ' ')) {

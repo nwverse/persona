@@ -205,4 +205,5 @@
     <string name="task_workspace_okr_overview_heading">Objectives across directions</string>
     <string name="task_workspace_okr_overview_legacy_hint">Older legacy data changed for this direction.</string>
     <string name="task_workspace_okr_overview_open">Open objective for %1$s</string>
+    <string name="task_workspace_okr_load_failed">Could not load OKR right now. Check your connection and try again.</string>
 </resources>

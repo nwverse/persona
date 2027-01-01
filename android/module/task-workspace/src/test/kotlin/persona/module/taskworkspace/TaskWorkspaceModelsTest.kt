@@ -1002,6 +1002,72 @@ class TaskWorkspaceModelsTest {
     }
 
     @Test
+    fun initialOkrLoadFailureExposesErrorAndRetrySucceeds() = runTest {
+        var fail = true
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ ->
+                if (fail) throw HubFailure(HubError.Server, message = "boom", status = 500)
+                snapshotWire(dir)
+            },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+
+        model.selectDirection("dir_1")
+
+        val failed = model.state.value.okr
+        assertNull(failed.snapshot)
+        assertTrue("transient initial failure must offer retry", failed.loadError)
+        assertFalse(failed.unavailable)
+
+        fail = false
+        model.refreshDirectionOkr()
+
+        val recovered = model.state.value.okr
+        assertFalse(recovered.loadError)
+        assertTrue(recovered.snapshot != null)
+        assertTrue(recovered.visible)
+    }
+
+    @Test
+    fun unavailableOkrFailureStaysSilentWithoutLoadError() = runTest {
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { _, _ ->
+                throw HubFailure(HubError.Server, message = "not found", status = 404, code = "not_found")
+            },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+
+        model.selectDirection("dir_1")
+
+        val okr = model.state.value.okr
+        assertTrue(okr.unavailable)
+        assertFalse(okr.loadError)
+        assertNull(okr.snapshot)
+    }
+
+    @Test
+    fun refreshFailureKeepsSnapshotAndMarksLoadError() = runTest {
+        var failRefresh = false
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ ->
+                if (failRefresh) throw HubFailure(HubError.Server, message = "boom", status = 500)
+                snapshotWire(dir)
+            },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.selectDirection("dir_1")
+        assertNotNull(model.state.value.okr.snapshot)
+
+        failRefresh = true
+        model.refreshDirectionOkr()
+
+        val okr = model.state.value.okr
+        assertNotNull("last snapshot stays visible", okr.snapshot)
+        assertTrue(okr.loadError)
+        assertFalse(okr.refreshing)
+    }
+
+    @Test
     fun snapshotGenerationNeverRepeatsAcrossDirectionRevisits() = runTest {
         val fake = FakeTaskWorkspaceApi(
             directionOkr = { dir, _ -> snapshotWire(dir) },

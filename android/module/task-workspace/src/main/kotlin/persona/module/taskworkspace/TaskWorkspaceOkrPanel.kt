@@ -83,7 +83,18 @@ internal fun DirectionOkrBoardCard(
     modifier: Modifier = Modifier,
 ) {
     val snapshot = okr.snapshot
-    if (!okr.visible || snapshot == null) return
+    if (snapshot == null) {
+        if (okr.loadError) {
+            OkrLoadErrorCard(onRefresh)
+        }
+        return
+    }
+    if (!okr.visible) {
+        if (okr.loadError) {
+            OkrLoadErrorCard(onRefresh)
+        }
+        return
+    }
 
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
@@ -103,6 +114,18 @@ internal fun DirectionOkrBoardCard(
                     status = Status.Unknown,
                     icon = PersonaIcons.info,
                     modifier = Modifier.testTag("task-workspace-okr-legacy"),
+                )
+            }
+
+            if (okr.loadError) {
+                JNotice(
+                    text = stringResource(R.string.task_workspace_okr_load_failed),
+                    status = Status.Error,
+                    icon = PersonaIcons.error,
+                    actionLabel = stringResource(R.string.task_workspace_retry),
+                    onAction = onRefresh,
+                    inlineAction = true,
+                    modifier = Modifier.testTag("task-workspace-okr-load-error"),
                 )
             }
 
@@ -179,6 +202,26 @@ internal fun DirectionOkrBoardCard(
                 )
             }
         }
+    }
+}
+
+/** Compact retry card shown when the initial OKR load fails transiently (offline/5xx). */
+@Composable
+private fun OkrLoadErrorCard(onRefresh: () -> Unit) {
+    JCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("task-workspace-okr-panel"),
+    ) {
+        JNotice(
+            text = stringResource(R.string.task_workspace_okr_load_failed),
+            status = Status.Error,
+            icon = PersonaIcons.error,
+            actionLabel = stringResource(R.string.task_workspace_retry),
+            onAction = onRefresh,
+            inlineAction = true,
+            modifier = Modifier.testTag("task-workspace-okr-load-error"),
+        )
     }
 }
 

@@ -147,7 +147,11 @@ internal fun LazyListScope.taskWorkspaceBoardItems(
 
     val activeOkrDirection = state.selectedDirectionId?.trim()?.takeIf { it.isNotEmpty() }
     if (activeOkrDirection != null) {
-        if (state.okr.visible && state.okr.directionId == activeOkrDirection) {
+        // A transient initial failure renders a compact retry card even though no snapshot exists;
+        // unavailable (legacy hub / disabled module) stays fully hidden.
+        val showDirectionOkr = state.okr.directionId == activeOkrDirection &&
+            (state.okr.visible || state.okr.loadError)
+        if (showDirectionOkr) {
             item(key = "tw-direction-okr-${state.scopeKey}-$activeOkrDirection") {
                 Spacer(Modifier.height(Tokens.Space.s))
                 DirectionOkrBoardCard(
