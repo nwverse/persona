@@ -1,0 +1,307 @@
+{
+  "extName": {
+    "message": "Persona 浏览器会话同步"
+  },
+  "extDescription": {
+    "message": "将浏览器中单个站点的 Cookie 和 localStorage 推送到 Persona 远程浏览器配置文件，并按站点撤销。"
+  },
+  "popupTitle": {
+    "message": "浏览器会话同步"
+  },
+  "signOut": {
+    "message": "退出登录"
+  },
+  "pairingHeading": {
+    "message": "连接到 Persona"
+  },
+  "pairingHint": {
+    "message": "输入 Persona 服务器地址，然后在 Persona Web 或已登录的 Persona 应用中批准登录。"
+  },
+  "hubUrlLabel": {
+    "message": "Persona 服务器地址"
+  },
+  "hubUrlPlaceholder": {
+    "message": "https://persona.example.com"
+  },
+  "startSignIn": {
+    "message": "开始登录"
+  },
+  "pairingWaiting": {
+    "message": "正在等待批准..."
+  },
+  "openWebAuth": {
+    "message": "打开 Persona Web 批准"
+  },
+  "pairingConfirmHint": {
+    "message": "请输入批准设备上显示的两数字。"
+  },
+  "confirmLabel": {
+    "message": "两数字"
+  },
+  "confirmButton": {
+    "message": "确认"
+  },
+  "pairingDenied": {
+    "message": "登录请求已被拒绝。"
+  },
+  "pairingVoided": {
+    "message": "登录请求已作废。"
+  },
+  "pairingExpired": {
+    "message": "登录请求已过期，请重新开始。"
+  },
+  "pairingNumberInvalid": {
+    "message": "请输入批准设备上显示的两数字。"
+  },
+  "connectionLabel": {
+    "message": "服务器：$HOST$",
+    "placeholders": {
+      "host": {
+        "content": "$1"
+      }
+    }
+  },
+  "currentSiteHeading": {
+    "message": "当前站点"
+  },
+  "siteLabel": {
+    "message": "站点"
+  },
+  "originLabel": {
+    "message": "源"
+  },
+  "targetHeading": {
+    "message": "目标"
+  },
+  "machineLabel": {
+    "message": "计算机"
+  },
+  "machinePlaceholder": {
+    "message": "选择计算机"
+  },
+  "profileLabel": {
+    "message": "浏览器配置文件"
+  },
+  "profilePlaceholder": {
+    "message": "选择浏览器配置文件"
+  },
+  "profileRemoteStrict": {
+    "message": "远程浏览器（严格）"
+  },
+  "profileRemotePrivateAllowed": {
+    "message": "远程浏览器（允许私有网络）"
+  },
+  "machineOption": {
+    "message": "$NAME$（$STATE$）",
+    "placeholders": {
+      "name": {
+        "content": "$1"
+      },
+      "state": {
+        "content": "$2"
+      }
+    }
+  },
+  "onlineMachine": {
+    "message": "在线"
+  },
+  "offlineMachine": {
+    "message": "离线"
+  },
+  "machinesEmpty": {
+    "message": "此 Persona 服务器上没有可用的计算机。"
+  },
+  "reviewButton": {
+    "message": "授予站点访问权限并查看"
+  },
+  "reviewingButton": {
+    "message": "正在读取此站点..."
+  },
+  "confirmHeading": {
+    "message": "推送前确认"
+  },
+  "summarySite": {
+    "message": "站点：$SITE$",
+    "placeholders": {
+      "site": {
+        "content": "$1"
+      }
+    }
+  },
+  "summaryOrigin": {
+    "message": "源：$ORIGIN$",
+    "placeholders": {
+      "origin": {
+        "content": "$1"
+      }
+    }
+  },
+  "summaryTarget": {
+    "message": "目标：$MACHINE$ / $PROFILE$",
+    "placeholders": {
+      "machine": {
+        "content": "$1"
+      },
+      "profile": {
+        "content": "$2"
+      }
+    }
+  },
+  "summaryCookies": {
+    "message": "Cookie：$COUNT$ 个",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "summaryLocalStorage": {
+    "message": "localStorage 键：$COUNT$ 个",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "summarySkipped": {
+    "message": "已跳过 Cookie：$COUNT$ 个",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "summaryNoValues": {
+    "message": "仅显示站点、源、目标和数量。绝不显示 Cookie 值、localStorage 内容或令牌。"
+  },
+  "pushButton": {
+    "message": "推送到远程浏览器"
+  },
+  "pushingButton": {
+    "message": "正在推送..."
+  },
+  "discardButton": {
+    "message": "放弃"
+  },
+  "revokeButton": {
+    "message": "撤销此站点"
+  },
+  "revokingButton": {
+    "message": "正在撤销..."
+  },
+  "pushSuccess": {
+    "message": "已将 $COOKIES$ 个 Cookie 和 $KEYS$ 个 localStorage 键推送到 $MACHINE$ / $PROFILE$。",
+    "placeholders": {
+      "cookies": {
+        "content": "$1"
+      },
+      "keys": {
+        "content": "$2"
+      },
+      "machine": {
+        "content": "$3"
+      },
+      "profile": {
+        "content": "$4"
+      }
+    }
+  },
+  "revokeSuccess": {
+    "message": "已在 $MACHINE$ / $PROFILE$ 上撤销 $SITE$，清理了 $ORIGINS$ 个源。",
+    "placeholders": {
+      "site": {
+        "content": "$1"
+      },
+      "origins": {
+        "content": "$2"
+      },
+      "machine": {
+        "content": "$3"
+      },
+      "profile": {
+        "content": "$4"
+      }
+    }
+  },
+  "errorHubUrl": {
+    "message": "请输入以 https:// 或 http:// 开头的有效 Persona 服务器地址。"
+  },
+  "errorAuth": {
+    "message": "你的 Persona 登录已过期或被撤销。请退出登录后重新连接。"
+  },
+  "errorForbidden": {
+    "message": "只有你自己登录的 Persona 应用才能同步浏览器登录状态。"
+  },
+  "errorCapabilityMissing": {
+    "message": "该计算机上的 Persona 不支持浏览器存储同步（remote_browser_storage_state_v1）。请更新该计算机上的 Persona 后重试。"
+  },
+  "errorRemoteCookiesUnsupported": {
+    "message": "该计算机上的 Persona 版本过旧，无法管理远程浏览器 Cookie。请更新该计算机上的 Persona 后重试。"
+  },
+  "errorOffline": {
+    "message": "该计算机处于离线状态。请使其上线后重试。"
+  },
+  "errorQuota": {
+    "message": "此站点超出同步限制（请求体 8 MiB、最多 20 个源、每个源最多 500 个 localStorage 键且 1 MiB、最多 20,000 个 Cookie、每个 Cookie 最多 8,192 字节）。未发送任何内容。"
+  },
+  "errorInvalidSite": {
+    "message": "无法同步此站点。请打开 HTTPS 的可注册站点（或 localhost、127.0.0.1、::1 页面）后重试。"
+  },
+  "errorHttpsRequired": {
+    "message": "请通过 HTTPS 打开此站点以同步登录状态。HTTP 源仅支持 localhost、127.0.0.1 和 ::1。"
+  },
+  "errorUnsupportedScheme": {
+    "message": "此页面不是 HTTP 或 HTTPS 网站，没有可同步的内容。"
+  },
+  "errorIpNotAllowed": {
+    "message": "不支持 localhost、127.0.0.1 和 ::1 以外的 IP 地址站点。"
+  },
+  "errorPublicSuffix": {
+    "message": "此地址是公共后缀，不是可注册的站点。"
+  },
+  "errorInvalidHost": {
+    "message": "此站点地址无法用于同步。"
+  },
+  "errorInvalidProfile": {
+    "message": "请选择远程浏览器配置文件。"
+  },
+  "errorInvalidRequest": {
+    "message": "Persona 服务器未接受该请求。未更改任何内容。"
+  },
+  "errorNoData": {
+    "message": "此站点没有可推送的 Cookie 或 localStorage 条目。"
+  },
+  "errorNotFound": {
+    "message": "未找到所选计算机，或此 Persona 服务器不支持站点存储状态同步。请更新 Persona 服务器后重试。"
+  },
+  "errorHubPermissionDenied": {
+    "message": "请允许访问你的 Persona 服务器地址以进行连接，然后重试。"
+  },
+  "errorPermissionDenied": {
+    "message": "未授予站点访问权限。请再次点击并允许访问此站点以读取其 Cookie 和 localStorage。"
+  },
+  "errorCookiesUnavailable": {
+    "message": "浏览器不允许读取此站点的 Cookie。请允许站点访问后重试。"
+  },
+  "errorLocalStorageUnavailable": {
+    "message": "页面不允许读取其 localStorage。请重新加载页面后重试。"
+  },
+  "errorOriginMismatch": {
+    "message": "读取时页面源已更改。请重新加载页面后重试。"
+  },
+  "errorConflict": {
+    "message": "远程浏览器拒绝了请求。请确认计算机在线且为最新版本后重试。"
+  },
+  "errorHubTooOld": {
+    "message": "此 Persona 服务器版本过旧，无法完成此步骤。请更新 Persona 服务器后重试。"
+  },
+  "errorNetwork": {
+    "message": "无法连接 Persona 服务器。请检查网络连接后重试。"
+  },
+  "errorUnexpected": {
+    "message": "出现问题。未发送任何内容。"
+  },
+  "errorSelectionRequired": {
+    "message": "请先选择计算机和浏览器配置文件。"
+  }
+}
