@@ -8,8 +8,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant"
-	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 )
 

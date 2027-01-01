@@ -76,23 +76,23 @@ type todoRow struct{ project, supervisor, direction string }
 // RecallMemory and JournalMemory record each entry by its id (JournalMemory with its extension), marked "and more"
 // when the entry carries any other field.
 type fakeHost struct {
-	query     RecallQuery
-	project   string
-	store     platform.Store
-	owner     string
-	guest     bool
-	guestErr  error
-	outward   bool
-	active    map[[2]string]string // the to-do active in a machine's conversation
-	todos     map[string]todoRow
-	leaders   map[string]bool
-	bound     map[string]string // a leader's bound project's slug
-	sessions  map[[2]string]proto.Session
-	page      proto.AssistantEntriesResult // what ListEntries answers
-	listErr   error
-	recall    func([]proto.AssistantEntry) []proto.AssistantEntry // RecallMemory; nil gives the page as it is
-	extension []proto.AssistantEntry                              // what RecallExtensionMemory answers
-	calls     []string
+	query        RecallQuery
+	project      string
+	store        platform.Store
+	owner        string
+	guest        bool
+	guestErr     error
+	outward      bool
+	active       map[[2]string]string // the to-do active in a machine's conversation
+	todos        map[string]todoRow
+	leaders      map[string]bool
+	bound        map[string]string // a leader's bound project's slug
+	sessions     map[[2]string]proto.Session
+	page         proto.AssistantEntriesResult // what ListEntries answers
+	listErr      error
+	recall       func([]proto.AssistantEntry) []proto.AssistantEntry // RecallMemory; nil gives the page as it is
+	extension    []proto.AssistantEntry                              // what RecallExtensionMemory answers
+	calls        []string
 	directionKey func(string) (string, error)
 }
 
