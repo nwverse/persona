@@ -4704,3 +4704,226 @@ test('companion assistant session.start preserves context and memory_dir on turn
   assert.deepEqual(permResults[1], { outcome: { outcome: 'selected', optionId: 'once' } })
   assert.equal(n.asked.length, 0)
 })
+
+test('assistant worker sessionPid tracks worker.session across platforms, clears on retirement, and fences stale or failed workers', async (t) => {
+  // 1) Windows (ownTools === false): seed.id stays undefined because withTools() is skipped;
+  //    worker process restarts and retirement must still update and clear runtime.session_pids.
+  {
+    const actualPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
+    t.after(() => Object.defineProperty(process, 'platform', actualPlatform))
+    Object.defineProperty(process, 'platform', { ...actualPlatform, value: 'win32' })
+
+    const n = await startFakeNode(t, { features: ['assistant_pids', 'prefer_running', 'visitor_run'] })
+    const db = fakeV1Db()
+    const acp = new FakeAcpClient()
+    const workers = []
+    let nextPid = 51000
+    const companion = createOpencodeCompanion({
+      socketPath: n.path,
+      retryMs: 20,
+      pushDelayMs: 5,
+      home: '/home/u',
+      acpIdleMs: 0,
+      openDb: db.openDb,
+      acp,
+      discoverModels: async () => [{ providerID: 'opencode-go', id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' }],
+      assistantAcpFactory: () => {
+        const child = new FakeAcpClient()
+        child.ensureStarted = async () => {
+          if (!child.pid) {
+            child.pid = ++nextPid
+            child.generation++
+            child.emit('process', child.pid)
+          }
+          return { agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } } }
+        }
+        // Simulate a stop() that does not emit a trailing process(0) event.
+        child.stop = async () => {
+          child.pid = 0
+          child.loadedSessions.clear()
+        }
+        workers.push(child)
+        return child
+      },
+    })
+    t.after(() => companion.stop())
+    await companion.start()
+    await n.ready
+
+    const started = await n.peer.call('session.start', { cwd: '/home/u/.persona/assistant', assistant: true })
+    const sid = started.session.session_id
+    const workerAcp = workers[0]
+    await until('initial win32 sessionPid published', () => n.last('runtime.session_pids')?.pids?.[sid] === 51001)
+
+    // Crash and restart on the same worker: sessionPid must clear to absent and update to the new PID.
+    workerAcp.pid = 0
+    workerAcp.emit('process', 0)
+    await until('win32 sessionPid cleared on crash', () => !n.last('runtime.session_pids')?.pids?.[sid])
+
+    workerAcp.pid = 51999
+    workerAcp.emit('process', 51999)
+    await until('win32 sessionPid updated on restart', () => n.last('runtime.session_pids')?.pids?.[sid] === 51999)
+
+    // Close / retire worker: retiring() must clear sessionPid even without a stop() process(0) event.
+    await n.peer.call('session.close', { session_id: sid })
+    await until('win32 sessionPid cleared on close', () => !n.last('runtime.session_pids')?.pids?.[sid])
+  }
+
+  // 2) Duplicate-session start rollback (Linux/macOS): discarding a colliding worker must never
+  //    clobber the already-live session's runtime.session_pids entry.
+  // 3) Retirement + re-acquire + late process event from a retired worker:
+  //    retiring() clears sessionPid, re-acquire republishes the replacement PID, and late events
+  //    from the retired worker cannot overwrite or delete the replacement worker's PID.
+  {
+    const actualPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
+    t.after(() => Object.defineProperty(process, 'platform', actualPlatform))
+    Object.defineProperty(process, 'platform', { ...actualPlatform, value: 'linux' })
+
+    const n = await startFakeNode(t, { features: ['assistant_pids', 'prefer_running', 'visitor_run'] })
+    const db = fakeV1Db()
+    const acp = new FakeAcpClient()
+    const createdWorkers = []
+    let nextPid = 52000
+    const nextSessionIds = ['ses_live_owner', 'ses_live_owner', 'ses_fail_mode']
+    const companion = createOpencodeCompanion({
+      socketPath: n.path,
+      retryMs: 20,
+      pushDelayMs: 5,
+      home: '/home/u',
+      acpIdleMs: 0,
+      openDb: db.openDb,
+      acp,
+      discoverModels: async () => [{ providerID: 'opencode-go', id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' }],
+      assistantAcpFactory: () => {
+        const child = new FakeAcpClient()
+        const idx = createdWorkers.length
+        if (idx === 3) child.failModeSet = 'plan'
+        child.ensureStarted = async () => {
+          if (!child.pid) {
+            child.pid = ++nextPid
+            child.generation++
+            // Emit process(pid) on start for workers 0 and 1; omit for worker 2 to also test loadOnce sync.
+            if (idx < 2) child.emit('process', child.pid)
+          }
+          return { agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } } }
+        }
+        child.newSession = async ({ cwd, mcpServers }) => {
+          const sessionId = nextSessionIds.shift() || `ses_extra_${idx}`
+          child.loadedSessions.add(sessionId)
+          return {
+            sessionId,
+            configOptions: [
+              { id: 'mode', category: 'mode', currentValue: 'build', options: [{ value: 'build', name: 'Build' }, { value: 'plan', name: 'Plan' }] },
+              { id: 'model', category: 'model', currentValue: 'opencode-go/claude-sonnet-4-6', options: child.configModels },
+            ],
+          }
+        }
+        child.stop = async () => {
+          child.pid = 0
+          child.loadedSessions.clear()
+          // Worker 1 (colliding start) emits process(0) on stop; worker 0 does not.
+          if (idx === 1) child.emit('process', 0)
+        }
+        createdWorkers.push(child)
+        return child
+      },
+    })
+    t.after(() => companion.stop())
+    await companion.start()
+    await n.ready
+
+    // Start live session ses_live_owner (worker 0, pid 52001).
+    const liveStarted = await n.peer.call('session.start', { cwd: '/home/u/.persona/assistant', assistant: true })
+    assert.equal(liveStarted.session.session_id, 'ses_live_owner')
+    await until('live sessionPid published', () => n.last('runtime.session_pids')?.pids?.ses_live_owner === 52001)
+
+    // Colliding second start returns ses_live_owner -> rejected, worker 1 discarded + emits process(0).
+    await assert.rejects(
+      n.peer.call('session.start', { cwd: '/home/u/.persona/assistant', assistant: true }),
+      /already-owned/,
+    )
+    // Give any queued notifications a turn to flush, then confirm live PID was NOT clobbered.
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(
+      n.last('runtime.session_pids')?.pids?.ses_live_owner,
+      52001,
+      'discarding a colliding start worker must not clear the live session PID',
+    )
+
+    // Retire worker 0 without stop() emitting process(0): retiring() must still clear sessionPid.
+    const worker0 = createdWorkers[0]
+    await companion.assistantWorkers.discard(companion.live.get('ses_live_owner').worker)
+    await until('sessionPid cleared on retirement', () => !n.last('runtime.session_pids')?.pids?.ses_live_owner)
+
+    // Re-acquire ses_live_owner on send (worker 2, pid 52003, no process event during ensureStarted):
+    // loadOnce() must republish sessionPid alongside assistantPid.
+    await n.peer.call('session.send', { session_id: 'ses_live_owner', text: 'after retire', assistant: true })
+    await companion.live.get('ses_live_owner').tail
+    await until('replacement worker sessionPid published', () => n.last('runtime.session_pids')?.pids?.ses_live_owner === 52003)
+
+    // Late process events from retired worker 0 must be ignored and must never clobber worker 2.
+    worker0.emit('process', 0)
+    worker0.emit('process', 52001)
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(
+      n.last('runtime.session_pids')?.pids?.ses_live_owner,
+      52003,
+      'late process events from a retired worker must not overwrite or clear the active worker PID',
+    )
+
+    // Failed start after bind (setConfigOption rejects plan mode): rollback must clear sessionPid.
+    await assert.rejects(
+      n.peer.call('session.start', {
+        cwd: '/home/u/.persona/assistant',
+        assistant: true,
+        mode: 'plan',
+      }),
+    )
+    await until('failed start sessionPid cleared', () => !n.last('runtime.session_pids')?.pids?.ses_fail_mode)
+    assert.equal(n.last('runtime.session_pids')?.pids?.ses_live_owner, 52003)
+
+    // Failed visitor start during withTools() (missing personadBin -> visitor_unsupported):
+    // pre-bind startingSessionId is published before withTools() and rolled back on failure.
+    const visitorId = 'opencode-01a20000-0000-7000-8000-0000000000b4'
+    n.visitorRun = () => ['/usr/bin/env']
+    const seenSessionPids = []
+    const origSessionPid = companion.runtime.sessionPid
+    companion.runtime.sessionPid = (sid, pid) => {
+      if (sid === visitorId) seenSessionPids.push(pid)
+      return origSessionPid(sid, pid)
+    }
+    t.after(() => { companion.runtime.sessionPid = origSessionPid })
+    await assert.rejects(
+      n.peer.call('session.start', {
+        cwd: '/home/u/.persona/assistant',
+        assistant: true,
+        session_id: visitorId,
+      }),
+      (err) => err.code === 'visitor_unsupported',
+    )
+    assert.equal(seenSessionPids.length, 2, 'visitor start must publish pre-bind PID before withTools() and clear it on rollback')
+    assert.ok(seenSessionPids[0] > 0, 'pre-bind visitor sessionPid must be non-zero before withTools()')
+    assert.equal(seenSessionPids[1], 0, 'rolled-back visitor sessionPid must be cleared to 0')
+    await until('failed visitor start sessionPid cleared', () => !n.last('runtime.session_pids')?.pids?.[visitorId])
+    assert.equal(n.last('runtime.session_pids')?.pids?.ses_live_owner, 52003)
+
+    // Duplicate session_id for an already-live visitor/session must reject before spawning a worker or touching sessionPid.
+    const liveWorkerCount = createdWorkers.length
+    const dupGiven = 'opencode-01a20000-0000-7000-8000-0000000000c5'
+    companion.live.set(dupGiven, { id: dupGiven, assistant: true })
+    companion.runtime.sessionPid(dupGiven, 59999)
+    await until('dupGiven live PID set', () => n.last('runtime.session_pids')?.pids?.[dupGiven] === 59999)
+    await assert.rejects(
+      n.peer.call('session.start', {
+        cwd: '/home/u/.persona/assistant',
+        assistant: true,
+        session_id: dupGiven,
+      }),
+      /already-owned/,
+    )
+    assert.equal(createdWorkers.length, liveWorkerCount, 'duplicate given start must not spawn a new worker')
+    assert.equal(n.last('runtime.session_pids')?.pids?.[dupGiven], 59999, 'duplicate given start must not clobber live sessionPid')
+    companion.live.delete(dupGiven)
+    companion.runtime.sessionPid(dupGiven, 0)
+  }
+})
