@@ -43,6 +43,11 @@ func TestLauncherHealthQuotaRecoveryCadenceBeforeReset(t *testing.T) {
 			}
 			editHealth(s, "l4", "work", func(r *LauncherHealth) { r.CheckedAt = time.Now().Add(-HealthQuotaRecheck - time.Second) })
 			s.HealthRound(ctx, true)
+			if checkedCount(f, "l4/work") != 0 {
+				t.Fatal("quota recovery ran with launcher health off")
+			}
+			f.hello.Agents.LauncherHealth.Enabled = new(true)
+			s.HealthRound(ctx, true)
 			if checkedCount(f, "l4/work") != 1 || healthState(s, "l4", "work").Kind != ErrKindUsageLimit {
 				t.Fatal("due quota failure was not rechecked/retained")
 			}
@@ -51,7 +56,7 @@ func TestLauncherHealthQuotaRecoveryCadenceBeforeReset(t *testing.T) {
 				t.Fatal("failure was reprobed within the recovery interval")
 			}
 			delete(f.checks, "l4/work")
-			editHealth(s, "l4", "work", func(r *LauncherHealth) { r.CheckedAt = time.Now().Add(-HealthQuotaRecheck - time.Second) })
+			editHealth(s, "l4", "work", func(r *LauncherHealth) { r.CheckedAt = time.Now().Add(-2*HealthQuotaRecheck - time.Second) })
 			s.HealthRound(ctx, true)
 			if checkedCount(f, "l4/work") != 2 || healthState(s, "l4", "work").State != HealthOK {
 				t.Fatal("successful check did not correct quota before its reset")

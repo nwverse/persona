@@ -7,6 +7,7 @@ import (
 	"maps"
 	"path"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -31,18 +33,24 @@ func (c *Component) ProbeLauncherHealth(ctx context.Context, machine, launcher s
 	}
 	ctx, cancel := context.WithTimeout(ctx, HealthCheckTimeout)
 	defer cancel()
+	target := c.ResolveHealthTarget(ctx, machine, launcher)
 	observed, _ := c.LauncherHealth(ctx, machine, launcher)
 	params := map[string]any{"name": launcher}
+	probeModel := ""
+	if len(requested) > 0 {
+		probeModel = strings.TrimSpace(requested[0])
+	}
 	if ctx.Value(manualQuotaProbeKey{}) == true {
 		params["refresh_quota"] = true
 	}
-	if len(requested) > 0 && requested[0] != "" {
-		params["model"] = requested[0]
+	if probeModel != "" {
+		params["model"] = probeModel
 	} else if observed.AgyQuota() {
 		if model, due := observed.AgyQuotaProbe(time.Now()); model != "" {
 			switch {
 			case due || ctx.Value(allowAgyEarlyProbeKey{}) == true:
 				params["model"] = model
+				probeModel = model
 			default:
 				observed = c.refreshAgyAccountBeforeQuotaDeferral(ctx, machine, launcher, observed)
 				if !observed.AgyQuota() || observed.State == HealthOK {
@@ -52,6 +60,7 @@ func (c *Component) ProbeLauncherHealth(ctx context.Context, machine, launcher s
 				}
 				if safe := c.agyUnaffectedProbeModel(ctx, machine, launcher, observed); safe != "" {
 					params["model"] = safe
+					probeModel = safe
 				} else {
 					// A whole-channel retest must not spend the limited model's request before its reset and count
 					// the inevitable 429 as another channel failure. Explicit model probes and the quota route do
@@ -62,8 +71,24 @@ func (c *Component) ProbeLauncherHealth(ctx context.Context, machine, launcher s
 		}
 	} else if observed.Kind == ErrKindUsageLimit && observed.Unusable() {
 		if models := observed.LimitFamilies(); len(models) > 0 {
-			params["model"] = strings.TrimPrefix(models[0], "model:") // one known family or exact model per probe
+			probeModel = strings.TrimPrefix(models[0], "model:") // one known family or exact model per probe
+			params["model"] = probeModel
 		}
+	}
+	if probeModel == "" && c.isManagedGatewayProbe(ctx, machine, launcher, target) {
+		probeModel = c.resolveManagedProbeModel(ctx, machine, launcher, target, "", observed.Model)
+		if probeModel == "" {
+			// Never let a managed gateway CLI guess its own default model: an
+			// empty --model can route to an unconfigured model and trigger a
+			// deterministic 400. Skip active inference cleanly instead.
+			c.host.Logf("launcher health: %s on %s: skipping active probe, no deterministic model", launcher, machine)
+			return HealthResult{probeSkipped: true, Observed: &observed, Agent: observed.Agent}, true
+		}
+		if ok, available := c.validateManagedProbeModel(ctx, machine, launcher, probeModel); available && !ok {
+			c.host.Logf("launcher health: %s on %s: skipping active probe, model %s failed zero-inference validation", launcher, machine, probeModel)
+			return HealthResult{probeSkipped: true, Observed: &observed, Agent: observed.Agent, Model: probeModel}, true
+		}
+		params["model"] = probeModel
 	}
 	var res proto.LauncherCheck
 	if err := c.host.Call(ctx, machine, assistantwire.DeviceLaunchersCheck, params, &res); err != nil {
@@ -71,8 +96,12 @@ func (c *Component) ProbeLauncherHealth(ctx context.Context, machine, launcher s
 		return HealthResult{}, false
 	}
 	res.FailOnCLIError() // a node from before #18444 passes a check answered with the CLI's quota line
-	if !res.OK && res.Model == "" && ClassifyLauncherError(res.Error) == ErrKindUsageLimit {
-		res.Model, _ = params["model"].(string)
+	if !res.OK && res.Model == "" {
+		switch ClassifyLauncherError(res.Error) {
+		case ErrKindUsageLimit, ErrKindModelRoute:
+			model, _ := params["model"].(string)
+			res.Model = cmp.Or(probeModel, model)
+		}
 	}
 	if res.Agent == "" {
 		res.Agent = observed.Agent
@@ -85,6 +114,220 @@ func (c *Component) ProbeLauncherHealth(ctx context.Context, machine, launcher s
 		res.QuotaScope = c.probeFallbackQuotaScope(ctx, machine, launcher, observedScope)
 	}
 	return HealthResult{Ok: res.OK, NotLoggedIn: res.NotLoggedIn, quotaRefreshed: res.QuotaRefreshed, Agent: res.Agent, Model: res.Model, Scope: res.QuotaScope, Millis: res.Millis, Err: res.Error, Source: HealthSourceCheck, Observed: &observed}, true
+}
+
+// isManagedGatewayProbe reports whether launcher is a managed API gateway that
+// must resolve its probe model explicitly rather than pass an empty --model.
+func (c *Component) isManagedGatewayProbe(ctx context.Context, machine, launcher string, target healthTarget) bool {
+	if target.channelKind != proto.ChannelManaged || proto.IsAgyAccountLauncher(launcher) {
+		return false
+	}
+	for _, name := range []string{launcher, target.launcher} {
+		if name == "" {
+			continue
+		}
+		if l, ok := c.ManagedOn(ctx, machine, name); ok && l.Local {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveManagedProbeModel resolves a deterministic probe model for a managed
+// gateway: explicit requested -> managed default -> active role-bound model on
+// this launcher/channel -> catalog-confirmed chat model. "" means no safe model.
+func (c *Component) resolveManagedProbeModel(ctx context.Context, machine, launcher string, target healthTarget, requested, observedModel string) string {
+	if m := strings.TrimSpace(requested); m != "" {
+		return m
+	}
+	for _, name := range []string{launcher, target.launcher} {
+		if name == "" {
+			continue
+		}
+		if l, ok := c.ManagedOn(ctx, machine, name); ok {
+			if m := strings.TrimSpace(l.Model); m != "" {
+				return m
+			}
+		}
+	}
+	if m := c.cachedLauncherDefaultModel(ctx, machine, launcher); m != "" {
+		return m
+	}
+	if m := c.activeRoleBoundModelFor(ctx, machine, launcher, target); m != "" {
+		return m
+	}
+	if m := c.catalogConfirmedChatModel(ctx, machine, launcher, target); m != "" {
+		return m
+	}
+	if m := strings.TrimSpace(observedModel); m != "" {
+		return m
+	}
+	return ""
+}
+
+func (c *Component) activeRoleBoundModelFor(ctx context.Context, machine, launcher string, target healthTarget) string {
+	if c.host.Store() == nil {
+		return ""
+	}
+	var p *ModelProfile
+	if ps, found, err := c.ReadModelProfiles(ctx); err == nil && found {
+		if state, err := c.ReadModelProfileState(ctx); err == nil && state.Active != "" {
+			for i := range ps.Profiles {
+				if ps.Profiles[i].ID == state.Active {
+					p = &ps.Profiles[i]
+					break
+				}
+			}
+		}
+	}
+	if p == nil {
+		var roles modelRoleSettings
+		if _, err := c.host.Store().Setting(ctx, modelRolesKey, &roles); err == nil && len(roles.Tiers) > 0 {
+			p = &ModelProfile{Tiers: roles.Tiers}
+		}
+	}
+	if p == nil {
+		return ""
+	}
+	names := map[string]bool{launcher: true}
+	for _, n := range []string{target.launcher, target.channel} {
+		if n != "" {
+			names[n] = true
+		}
+	}
+	for alias := range c.managedChannelAliases(ctx, target) {
+		names[alias] = true
+	}
+	for _, n := range []string{launcher, target.launcher} {
+		if lm, ok := p.Launchers[n]; ok && lm.Model != nil {
+			if m := strings.TrimSpace(*lm.Model); m != "" {
+				return m
+			}
+		}
+	}
+	for _, pid := range slices.Sorted(maps.Keys(p.Purposes)) {
+		b := p.Purposes[pid]
+		name, ok := strings.CutPrefix(b.Provider, "launcher.")
+		if !ok || !names[name] {
+			continue
+		}
+		if m := strings.TrimSpace(b.Model); m != "" {
+			return m
+		}
+	}
+	for _, tier := range slices.Sorted(maps.Keys(p.Tiers)) {
+		for _, cand := range p.Tiers[tier].List() {
+			matched := names[cand.Launcher]
+			if !matched && cand.Channel != "" {
+				matched = names[cand.Channel] || cand.Channel == target.channel
+			}
+			if !matched && cand.Runtime != "" && target.runtime != "" {
+				matched = cand.Runtime == target.runtime && (cand.Channel == "" || cand.Channel == target.channel)
+			}
+			if matched {
+				if m := strings.TrimSpace(cand.Model); m != "" {
+					return m
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (c *Component) catalogConfirmedChatModel(ctx context.Context, machine, launcher string, target healthTarget) string {
+	rows := c.cachedLauncherModelRows(ctx, machine, launcher)
+	if len(rows) == 0 {
+		if canon := c.host.Canonical(machine); canon != "" && canon != machine {
+			rows = c.cachedLauncherModelRows(ctx, canon, launcher)
+		}
+	}
+	for _, row := range rows {
+		if !row.Default {
+			continue
+		}
+		if id := cmp.Or(strings.TrimSpace(row.Resolved), strings.TrimSpace(row.ID)); id != "" {
+			return id
+		}
+	}
+	for _, row := range rows {
+		if id := cmp.Or(strings.TrimSpace(row.Resolved), strings.TrimSpace(row.ID)); id != "" && proto.GatewayChatModelID(id) {
+			return id
+		}
+	}
+	for _, name := range []string{launcher, target.launcher} {
+		if name == "" {
+			continue
+		}
+		l, ok := c.ManagedOn(ctx, machine, name)
+		if !ok {
+			continue
+		}
+		if l.GatewayCatalog != nil {
+			for _, m := range l.GatewayCatalog.Models {
+				if id := strings.TrimSpace(m.ID); id != "" && proto.GatewayChatModelID(id) {
+					return id
+				}
+			}
+		}
+		for _, m := range l.Models {
+			if id := strings.TrimSpace(m.ID); id != "" && proto.GatewayChatModelID(id) {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+// validateManagedProbeModel performs the zero-inference model check on the node
+// when available. available=false means the node does not support the check.
+func (c *Component) validateManagedProbeModel(ctx context.Context, machine, launcher, model string) (ok, available bool) {
+	if strings.TrimSpace(model) == "" {
+		return false, true
+	}
+	vctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var out struct {
+		Agent string `json:"agent"`
+	}
+	params := map[string]any{"name": launcher, "model": model}
+	if err := c.host.Call(vctx, machine, assistantwire.DeviceLaunchersModelCheck, params, &out); err != nil {
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "invalid model") || strings.Contains(lower, "unresolved") {
+			return false, true
+		}
+		// Older nodes or hosts without the zero-inference model check do not
+		// block the active probe; the resolved model is still deterministic.
+		return true, false
+	}
+	return true, true
+}
+
+// probeLauncherAuthOnly runs a zero-inference local sign-in check for a native
+// channel. It is only sent to nodes that announced launcher_check_auth_only so
+// an older node never falls back to an active model request.
+func (c *Component) probeLauncherAuthOnly(ctx context.Context, machine, launcher string) (HealthResult, bool) {
+	if !c.authOnlyProbeSupported(machine) {
+		return HealthResult{}, false
+	}
+	observed, _ := c.LauncherHealth(ctx, machine, launcher)
+	ctx, cancel := context.WithTimeout(ctx, HealthCheckTimeout)
+	defer cancel()
+	var res proto.LauncherCheck
+	params := map[string]any{"name": launcher, "auth_only": true}
+	if err := c.host.Call(ctx, machine, assistantwire.DeviceLaunchersCheck, params, &res); err != nil {
+		c.host.Logf("launcher health: auth-only check %s on %s: %v", launcher, machine, err)
+		return HealthResult{}, false
+	}
+	if res.Agent == "" {
+		res.Agent = observed.Agent
+	}
+	if res.OK && !res.NotLoggedIn {
+		return HealthResult{Ok: true, Agent: res.Agent, Millis: res.Millis, Source: HealthSourceCheck, Observed: &observed}, true
+	}
+	if res.NotLoggedIn {
+		return HealthResult{NotLoggedIn: true, Agent: res.Agent, Err: cmp.Or(res.Error, "not logged in"), Millis: res.Millis, Source: HealthSourceCheck, Observed: &observed}, true
+	}
+	return HealthResult{authUnknown: true, Agent: res.Agent, Millis: res.Millis, Source: HealthSourceCheck, Observed: &observed}, true
 }
 
 // refreshAgyAccountBeforeQuotaDeferral pays for one zero-model launcher-list read before a whole-channel retest
@@ -122,22 +365,41 @@ func (c *Component) HealthLaunchers(ctx context.Context, machine string) (names 
 // HealthLaunchersOf is healthLaunchers from the machine's list as read; known says whether it is an authoritative
 // catalog rather than an older node's fallback. Runtimes are all its runtimes' launchers.
 func (c *Component) HealthLaunchersOf(ctx context.Context, machine string, list []proto.Launcher, known ...bool) (names []string, whileFailing map[string]bool, runtimes []string) {
+	refs, refsKnown := c.healthReferences(ctx)
+	optIn, optInKnown := c.discoveredOptInKnown(ctx)
+	admit := func(name string, l proto.Launcher) bool {
+		target := c.ResolveHealthTarget(ctx, machine, name)
+		return nativeAccountAdmittedWith(machine, name, target, l, refs, refsKnown, optIn, optInKnown)
+	}
 	for _, l := range c.launchersWithinScope(ctx, machine, slices.Clone(list)) {
 		if !c.IsDiscoveredAllowed(ctx, machine, l) {
 			continue
 		}
 		switch {
 		case StartableLauncher(l), l.Name == "claude" && l.Source == "builtin":
-			names = append(names, l.Name)
+			if admit(l.Name, l) {
+				names = append(names, l.Name)
+			}
 		case runtimeLauncher(l), l.Source == "builtin" && l.Agent == "agy" && !proto.IsExternalLauncher(l.Name):
 			// Built-in AGY aliases also need recovery, without probing healthy accounts each round.
-			runtimes = append(runtimes, l.Name)
+			if admit(l.Name, l) {
+				runtimes = append(runtimes, l.Name)
+			}
 		}
 	}
 	d := c.StartLauncher(ctx, "")
 	if !slices.Contains(names, d) && (d != "claude" || len(known) == 0 || !known[0]) {
 		if agent, _ := c.LauncherWithoutInventory(ctx, machine, d); agent.Agent != "" {
-			names = append(names, d)
+			l := proto.Launcher{Name: d, Agent: agent.Agent}
+			for _, item := range list {
+				if item.Name == d {
+					l = item
+					break
+				}
+			}
+			if admit(d, l) {
+				names = append(names, d)
+			}
 		}
 	}
 	for _, name := range []string{c.host.LauncherNow(ctx), d} {
@@ -248,23 +510,12 @@ func (r LauncherHealth) probeRecords(yield func(LauncherHealth) bool) {
 	}
 }
 
-func (r LauncherHealth) automaticRecoveryDue(now time.Time, interval time.Duration) bool {
-	for probe := range r.probeRecords {
-		if probe.Kind == ErrKindUsageLimit && probe.State != HealthOK {
-			return true // the machine check applies the quota cadence and model cooldowns
-		}
-		if retryDue(now, probe.TransientRetryAt(now, interval)) {
-			return true
-		}
-	}
-	return r.signInRecheckDue(now)
-}
-
-// signInRecheckDue: r is a native channel's not_logged_in record whose last check is healthNotLoggedInRecheck old. It
-// is checked again whether launcher health is on or not (#24277): the node's sign-in pre-check answers a signed-out
-// channel without a model request, and only a check brings the launcher back once its person signs in.
-func (r LauncherHealth) signInRecheckDue(now time.Time) bool {
-	return r.State == HealthNotLoggedIn && r.ChannelKind == proto.ChannelNative && now.Sub(r.CheckedAt) >= HealthNotLoggedInRecheck
+func (r LauncherHealth) automaticRecoveryDue(now time.Time, interval time.Duration, healthEnabled, native, admitted, authOnlySupported bool) bool {
+	mode, _ := decideAutomaticRecovery(automaticRecoveryInput{
+		Now: now, Interval: interval, HealthEnabled: healthEnabled, Record: r,
+		NativeAccount: native, Admitted: admitted, AuthOnlySupported: authOnlySupported,
+	})
+	return mode != healthProbeNone
 }
 
 func retryDue(now, at time.Time) bool {
@@ -328,7 +579,10 @@ func (c *Component) HealthRound(ctx context.Context, wait bool) time.Duration {
 	var wg sync.WaitGroup
 	round := time.Now()
 	var scheduled time.Duration // machines started so far, times healthStagger: see healthStagger
+	refs, refsKnown := c.healthReferences(ctx)
+	optIn, optInKnown := c.discoveredOptInKnown(ctx)
 	for _, d := range devices {
+		authOnly := c.authOnlyProbeSupported(d.ID)
 		b.Mu.Lock()
 		c.HealthLoadLocked(ctx)
 		cameOnline := d.Reachable && (!b.online[d.ID] || b.reconnectPending[d.ID])
@@ -338,7 +592,12 @@ func (c *Component) HealthRound(ctx context.Context, wait bool) time.Duration {
 		check := d.Reachable && !busy && cfg.on
 		if d.Reachable && !busy && !cfg.on {
 			for _, r := range b.Recs {
-				if r.Machine == d.ID && r.automaticRecoveryDue(round, cfg.Interval) {
+				if r == nil || r.Machine != d.ID {
+					continue
+				}
+				native := nativeSubscriptionRecord(*r)
+				admitted := nativeAccountRecordAdmitted(ctx, d.ID, *r, refs, refsKnown, optIn, optInKnown)
+				if r.automaticRecoveryDue(round, cfg.Interval, false, native, admitted, authOnly) {
 					check = true
 					break
 				}
@@ -436,9 +695,27 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 	}
 	installed := installedRuntimesOn(d, list)
 	names, whileFailing, runtimes := c.HealthLaunchersOf(read, d.ID, list, known)
+	refs, refsKnown := c.healthReferences(read)
+	optIn, optInKnown := c.discoveredOptInKnown(read)
+	authOnlySupported := c.authOnlyProbeSupported(d.ID)
+	admissionLauncher := func(name string) proto.Launcher {
+		for _, item := range inventory {
+			if item.Name == name {
+				return item
+			}
+		}
+		return proto.Launcher{Name: name}
+	}
+	admit := func(name string) bool {
+		if only != "" && name == only {
+			return true // an explicit manual "Test again" is a person's request
+		}
+		target := c.ResolveHealthTarget(read, d.ID, name)
+		return nativeAccountAdmittedWith(d.ID, name, target, admissionLauncher(name), refs, refsKnown, optIn, optInKnown)
+	}
 	// "Test again" of one runtime launcher the machine lists (#14534): a person asked for this check, so it runs
 	// whatever the launcher's record says, though rounds check a runtime's launcher only as whileFailing allows.
-	asked := only != "" && slices.Contains(runtimes, only)
+	asked := only != "" && (slices.Contains(runtimes, only) || c.healthListedLauncher(read, d.ID, list, only))
 	// When login-shell discovery returned a partial list, missing launchers keep their health records; an explicit
 	// "Test again" for one of those retained launchers still probes it without accepting unknown names.
 	if !asked && partial && !hostRuntime && only != "" && !slices.Contains(names, only) &&
@@ -544,25 +821,56 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 		if only != "" && name != only {
 			continue
 		}
+		if !admit(name) {
+			continue
+		}
 		// For multi-protocol managed channels, probe only protocols whose runtime is actually installed on this machine.
+		target := c.ResolveHealthTarget(ctx, d.ID, name)
 		if only == "" && len(installed) > 0 {
-			if target := c.ResolveHealthTarget(ctx, d.ID, name); target.multiProto && target.runtime != "" && !installed[target.runtime] {
+			if target.multiProto && target.runtime != "" && !installed[target.runtime] {
 				continue
 			}
 		}
 		r, ok := c.LauncherHealth(ctx, d.ID, name)
 		now := time.Now()
+		native := nativeSubscriptionTarget(name, target) || ok && nativeSubscriptionRecord(r)
 		recoverQuota := ok && r.Kind == ErrKindUsageLimit && r.State != HealthOK
 		retryAt := r.TransientRetryAt(now, cfg.Interval)
 		recoverTransient := retryDue(now, retryAt)
-		recoverSignIn := ok && r.signInRecheckDue(now)
+		recoverSignIn := ok && r.State == HealthNotLoggedIn && (native || r.ChannelKind == proto.ChannelNative) && now.Sub(r.CheckedAt) >= HealthNotLoggedInRecheck
+		authOnlyProbe := recoverSignIn && native && authOnlySupported
+		if only == "" && recoverSignIn && native && !authOnlySupported {
+			continue // sign-in recheck never falls back to an active model request
+		}
+		if only == "" && cfg.Interval > 0 && !cfg.on {
+			// With automatic checks off only the zero-inference local sign-in
+			// check may run, and only for an admitted native account.
+			if !authOnlyProbe {
+				continue
+			}
+		}
 		if (i >= len(eligible) || !cfg.on && cfg.Interval > 0) && !recoverQuota && !recoverTransient && !recoverSignIn {
 			continue // Recovery-only checks need a current quota fault, a due transient retry or a signed-out channel.
 		}
-		if whileFailing[name] && !(ok && (r.UnusableForDispatch() || r.State == HealthNotLoggedIn)) && !recoverQuota && !(asked && name == only) {
+		if whileFailing[name] && !(ok && (r.UnusableForDispatch() || r.ModelRouteScoped() || r.State == HealthNotLoggedIn)) && !recoverQuota && !(asked && name == only) {
 			continue // a runtime's launcher that works, or was never seen failing here: nothing to recheck (#10369)
 		}
 		since := now.Sub(r.CheckedAt)
+		if authOnlyProbe && only == "" {
+			if since < HealthNotLoggedInRecheck {
+				continue
+			}
+			if res, ok := c.probeLauncherAuthOnly(ctx, d.ID, name); ok {
+				if current, deferred, found := c.replayDeferredQuotaHealth(ctx, d.ID, name, res); deferred {
+					if found {
+						out = append(out, current)
+					}
+				} else {
+					out = append(out, c.RecordHealth(ctx, d.ID, name, res))
+				}
+			}
+			continue
+		}
 		if only == "" && cfg.Interval > 0 && recoverQuota && r.AgyQuota() {
 			if _, due := r.AgyQuotaProbe(now); !due && !(cameOnline && since >= HealthOnlineRecheck) {
 				continue
@@ -584,6 +892,10 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 					continue
 				}
 			case ok && since < interval && !retryDue(now, r.quotaResetRetryAt()) && !(cameOnline && since >= HealthOnlineRecheck):
+				continue
+			}
+			if ok && recoverQuota && !r.AgyQuota() && !retryDue(now, r.quotaResetRetryAt()) &&
+				since < quotaRecheckDelay(r.Fails, cfg.Interval) && !(cameOnline && since >= HealthOnlineRecheck) {
 				continue
 			}
 			if ok && (r.Kind == ErrKindNotInTerminal || r.Kind == ErrKindTerminalReview) && r.Failing() {
@@ -667,7 +979,7 @@ func (c *Component) checkMachineChannel(ctx context.Context, d assistantwire.Dev
 
 // replayDeferredQuotaHealth reports whether no probe ran and returns the unchanged record for the API response.
 func (c *Component) replayDeferredQuotaHealth(ctx context.Context, machine, launcher string, res HealthResult) (LauncherHealth, bool, bool) {
-	if !res.quotaDeferred {
+	if !res.quotaDeferred && !res.probeSkipped && !res.authUnknown {
 		return LauncherHealth{}, false, false
 	}
 	current, found := c.LauncherHealth(ctx, machine, launcher)
@@ -891,10 +1203,16 @@ func modelRecheckKey(machine, launcher, matchedKey string) string {
 func (b *healthBook) deleteRecheckAtLocked(machine, launcher string) {
 	base := HealthKey(machine, launcher)
 	delete(b.RecheckAt, base)
+	delete(b.RecheckFailures, base)
 	prefix := base + "/model:"
 	for k := range b.RecheckAt {
 		if strings.HasPrefix(k, prefix) {
 			delete(b.RecheckAt, k)
+		}
+	}
+	for k := range b.RecheckFailures {
+		if strings.HasPrefix(k, prefix) {
+			delete(b.RecheckFailures, k)
 		}
 	}
 }
@@ -957,12 +1275,35 @@ func (c *Component) claimHealthRecheckKey(ctx context.Context, machine, launcher
 		rc.Waiters++
 		return rc, false, nil
 	}
-	if at := b.RecheckAt[key]; !at.IsZero() && time.Since(at) < minGap {
-		return nil, false, nil
+	if at := b.RecheckAt[key]; !at.IsZero() {
+		gap := minGap
+		if failures := b.RecheckFailures[key]; failures > 0 && gap > 0 {
+			gap = backoffDelay(gap, HealthRecheckBackoffMax, failures)
+		}
+		if time.Since(at) < gap {
+			return nil, false, nil
+		}
 	}
 	rc = &HealthRecheck{done: make(chan struct{})}
 	b.Recheck[key], b.RecheckAt[key] = rc, time.Now()
 	return rc, true, observed
+}
+
+// onDemandProbeMode is the pure on-demand admission decision for launcher's
+// current record.
+func (c *Component) onDemandProbeMode(ctx context.Context, machine, launcher string, r LauncherHealth) (string, string) {
+	target := c.ResolveHealthTarget(ctx, machine, launcher)
+	native := nativeSubscriptionTarget(launcher, target) || nativeSubscriptionRecord(r)
+	admitted := c.nativeAccountProbeAdmitted(ctx, machine, launcher, target, proto.Launcher{Name: launcher})
+	cfg := c.HealthConfig(ctx)
+	return decideOnDemandRecheck(onDemandRecheckInput{
+		HealthEnabled:            cfg.on,
+		Record:                   r,
+		NativeAccount:            native,
+		Admitted:                 admitted,
+		AuthOnlySupported:        c.authOnlyProbeSupported(machine),
+		DeterministicNonQuota4xx: deterministicNonQuotaRecord(r),
+	})
 }
 
 // runHealthRecheck publishes the health result before releasing waiters.
@@ -973,10 +1314,42 @@ func (c *Component) runHealthRecheck(ctx context.Context, machine, launcher stri
 func (c *Component) runHealthRecheckKey(ctx context.Context, machine, launcher, key string, rc *HealthRecheck, recordFailure bool, observed *LauncherHealth, probeModel string) {
 	defer func() {
 		c.health.Mu.Lock()
+		if rc.got && !rc.res.probeSkipped && !rc.res.authUnknown {
+			if rc.res.Ok || rc.res.NotLoggedIn {
+				delete(c.health.RecheckFailures, key)
+			} else {
+				kind := rc.res.Kind
+				if kind == "" {
+					kind = ClassifyLauncherError(rc.res.Err)
+				}
+				if deterministicNonQuotaKind(kind) || IsIncompatibleRuntimeError(rc.res.Err) {
+					c.health.RecheckFailures[key]++
+				}
+			}
+		}
 		delete(c.health.Recheck, key)
 		close(rc.done)
 		c.health.Mu.Unlock()
 	}()
+	if observed == nil {
+		if cur, ok := c.LauncherHealth(ctx, machine, launcher); ok {
+			cp := cur
+			observed = &cp
+		}
+	}
+	cur := LauncherHealth{}
+	if observed != nil {
+		cur = *observed
+	}
+	if mode, _ := c.onDemandProbeMode(ctx, machine, launcher, cur); mode != healthProbeActive {
+		if mode == healthProbeAuthOnly {
+			rc.res, rc.got = c.probeLauncherAuthOnly(ctx, machine, launcher)
+			if rc.got && !rc.res.authUnknown {
+				c.RecordHealth(ctx, machine, launcher, rc.res)
+			}
+		}
+		return
+	}
 	started := time.Now()
 	if probeModel != "" {
 		rc.res, rc.got = c.ProbeLauncherHealth(ctx, machine, launcher, probeModel)
@@ -986,12 +1359,15 @@ func (c *Component) runHealthRecheckKey(ctx context.Context, machine, launcher, 
 	result := "bad"
 	if rc.got && rc.res.Ok {
 		result = "ok"
+	} else if rc.got && (rc.res.probeSkipped || rc.res.authUnknown) {
+		result = "skipped"
 	}
 	c.host.Logf("launcher recheck: %s on %s: %d ms, %s", launcher, machine, time.Since(started).Milliseconds(), result)
 	if rc.got && observed != nil {
 		rc.res.Observed = observed
 	}
-	if rc.got && (rc.res.Ok || rc.res.NotLoggedIn || recordFailure || c.persistRecheckFailure(ctx, machine, launcher, rc.res.Err)) {
+	if rc.got && !rc.res.probeSkipped && !rc.res.authUnknown &&
+		(rc.res.Ok || rc.res.NotLoggedIn || recordFailure || c.persistRecheckFailure(ctx, machine, launcher, rc.res.Err)) {
 		c.RecordHealth(ctx, machine, launcher, rc.res)
 	}
 }
@@ -1007,6 +1383,9 @@ func (c *Component) LauncherUnusableNow(ctx context.Context, machine, launcher s
 		return r, bad
 	}
 	if r.Kind == ErrKindUsageLimit && time.Since(r.CheckedAt) < HealthRecheckThrottle {
+		return r, bad
+	}
+	if mode, _ := c.onDemandProbeMode(ctx, machine, launcher, r); mode == healthProbeNone {
 		return r, bad
 	}
 	c.RecheckLauncherNow(ctx, machine, launcher)
@@ -1148,7 +1527,7 @@ func (c *Component) WithHealth(ctx context.Context, machine string, list []assis
 				left = append(left, UnhealthyLauncher{ConfiguredLauncher: l, Record: r})
 				continue
 			}
-			if r.State == HealthOK || r.Unusable() { // not a failure too old to count
+			if r.State == HealthOK || r.Unusable() || r.ModelRouteScoped() { // not a failure too old to count
 				v.Health = &launcherHealthView{State: r.State, Kind: r.Kind, Error: r.Error, CheckedAt: r.CheckedAt}
 				if r.State == HealthNotLoggedIn {
 					v.AuthStatus = assistantwire.LauncherAuthNotLoggedIn
@@ -1274,4 +1653,319 @@ var unhealthyReasonKeys = map[string]string{
 // UnhealthyReasonKey is the catalog key that words a failure class in a picker row; an unknown class is "other".
 func UnhealthyReasonKey(kind string) string {
 	return cmp.Or(unhealthyReasonKeys[kind], "assistant-model_pick.unhealthy_other")
+}
+
+// Health probe admission and transition decisions.
+//
+// These helpers are pure so the follow-up trace validation slice can model the
+// same decisions without refactoring production code. They never perform I/O.
+
+// Health probe mode values a transition may decide.
+const (
+	// healthProbeNone forbids any probe.
+	healthProbeNone = "none"
+	// healthProbeAuthOnly runs a zero-inference local sign-in check only.
+	healthProbeAuthOnly = "auth-only"
+	// healthProbeActive may run the active launcher check (real model request).
+	healthProbeActive = "active"
+)
+
+// automaticRecoveryInput is the pure input for a background recovery decision.
+type automaticRecoveryInput struct {
+	Now               time.Time
+	Interval          time.Duration
+	HealthEnabled     bool
+	Record            LauncherHealth
+	NativeAccount     bool
+	Admitted          bool
+	AuthOnlySupported bool
+}
+
+// decideAutomaticRecovery decides whether a background round may probe Record.
+func decideAutomaticRecovery(in automaticRecoveryInput) (string, string) {
+	if in.NativeAccount && !in.Admitted {
+		return healthProbeNone, "native-unreferenced"
+	}
+	signInDue := in.Record.State == HealthNotLoggedIn &&
+		(in.NativeAccount || in.Record.ChannelKind == proto.ChannelNative) &&
+		in.Now.Sub(in.Record.CheckedAt) >= HealthNotLoggedInRecheck
+	if signInDue {
+		// A sign-in recheck is strictly a zero-inference local auth-state check.
+		// A node without that capability is skipped rather than running a model request.
+		if in.NativeAccount && in.AuthOnlySupported {
+			return healthProbeAuthOnly, "sign-in-auth-only"
+		}
+		return healthProbeNone, "sign-in-auth-unsupported"
+	}
+	if !in.HealthEnabled {
+		return healthProbeNone, "health-disabled"
+	}
+	for probe := range in.Record.probeRecords {
+		if probe.Kind == ErrKindUsageLimit && probe.State != HealthOK {
+			return healthProbeActive, "quota-recovery"
+		}
+		if retryDue(in.Now, probe.TransientRetryAt(in.Now, in.Interval)) {
+			return healthProbeActive, "transient-recovery"
+		}
+	}
+	return healthProbeNone, "not-due"
+}
+
+// onDemandRecheckInput is the pure input for an on-demand recheck decision.
+type onDemandRecheckInput struct {
+	HealthEnabled            bool
+	Record                   LauncherHealth
+	NativeAccount            bool
+	Admitted                 bool
+	AuthOnlySupported        bool
+	DeterministicNonQuota4xx bool
+}
+
+// decideOnDemandRecheck decides whether an on-demand path may probe Record.
+func decideOnDemandRecheck(in onDemandRecheckInput) (string, string) {
+	if !in.HealthEnabled {
+		if in.Record.State == HealthNotLoggedIn && in.NativeAccount && in.Admitted && in.AuthOnlySupported {
+			return healthProbeAuthOnly, "sign-in-auth-only"
+		}
+		return healthProbeNone, "health-disabled"
+	}
+	if in.NativeAccount && !in.Admitted {
+		// NoUnauthorizedNativeProbe: an unreferenced native subscription account
+		// is passive-only for every trigger, background or on-demand. It never
+		// receives an active model probe, including on-demand rechecks.
+		return healthProbeNone, "native-unreferenced"
+	}
+	if in.Record.State == HealthNotLoggedIn && in.NativeAccount && in.AuthOnlySupported {
+		return healthProbeAuthOnly, "sign-in-auth-only"
+	}
+	if in.DeterministicNonQuota4xx {
+		return healthProbeActive, "deterministic-4xx-backoff"
+	}
+	return healthProbeActive, "on-demand"
+}
+
+// backoffDelay returns base * 2^attempts, bounded by max. It is monotonic in
+// attempts and never returns a value below base.
+func backoffDelay(base, max time.Duration, attempts int) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	if max < base {
+		max = base
+	}
+	d := base
+	for i := 0; i < attempts && d < max; i++ {
+		if d > max/2 {
+			return max
+		}
+		d *= 2
+	}
+	if d > max {
+		d = max
+	}
+	return d
+}
+
+// quotaRecheckDelay returns the bounded exponential delay before the next
+// automatic quota recovery probe for a record with fails consecutive failures.
+func quotaRecheckDelay(fails int, interval time.Duration) time.Duration {
+	base := HealthQuotaRecheck
+	if interval > 0 && interval < base {
+		base = interval
+	}
+	limit := HealthQuotaRecheckMax
+	if interval > limit {
+		limit = interval
+	}
+	attempts := fails - 1
+	if attempts < 0 {
+		attempts = 0
+	}
+	return backoffDelay(base, limit, attempts)
+}
+
+// deterministicNonQuotaKind reports whether kind is a deterministic non-quota
+// failure that must not trigger high-frequency active probes.
+func deterministicNonQuotaKind(kind string) bool {
+	switch kind {
+	case ErrKindAuth, ErrKindCLIOutdated, ErrKindOnboarding, ErrKindModelRoute, ErrKindNotLoggedIn:
+		return true
+	}
+	return false
+}
+
+// deterministicNonQuotaRecord reports whether r is a deterministic non-quota
+// failure that must not trigger high-frequency active probes.
+func deterministicNonQuotaRecord(r LauncherHealth) bool {
+	return deterministicNonQuotaKind(r.Kind) || IsIncompatibleRuntimeError(r.Error)
+}
+
+// nativeSubscriptionTarget reports whether name/target is a native subscription
+// account (proto.ChannelNative or an agy@ account), as opposed to a managed API
+// gateway or an external shell launcher.
+func nativeSubscriptionTarget(name string, target healthTarget) bool {
+	if proto.IsAgyAccountLauncher(name) {
+		return true
+	}
+	if target.channelKind == proto.ChannelNative {
+		return true
+	}
+	if rt, ok := proto.NativeChannelRuntime(name); ok && rt != "" {
+		return true
+	}
+	if target.channelKind == "" {
+		if _, ok := proto.NativeChannelRuntime(target.channel); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// nativeSubscriptionRecord reports whether r describes a native subscription
+// account (proto.ChannelNative or an agy@ account).
+func nativeSubscriptionRecord(r LauncherHealth) bool {
+	if proto.IsAgyAccountLauncher(r.Launcher) {
+		return true
+	}
+	if r.ChannelKind == proto.ChannelNative {
+		return true
+	}
+	if r.ChannelKind == "" {
+		if _, ok := proto.NativeChannelRuntime(r.Channel); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func nativeAccountReferenced(refs map[string][]string, names ...string) bool {
+	for _, name := range names {
+		if name != "" && len(refs[name]) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func discoveredOptInAdmits(optIn discoveredOptInStore, machine string, l proto.Launcher) bool {
+	src, _ := discoveredSourceAndKind(l)
+	machine = strings.TrimSpace(machine)
+	for _, e := range optIn.Enabled {
+		if !e.Enabled || strings.TrimSpace(e.Machine) == "" {
+			continue
+		}
+		em := strings.TrimSpace(e.Machine)
+		if em != "*" && em != machine {
+			continue
+		}
+		es := compat.Source(strings.TrimSpace(e.Source))
+		el := strings.TrimSpace(e.Launcher)
+		if es == "" && el == "" {
+			continue
+		}
+		if es != "" && es != src {
+			continue
+		}
+		if el != "" && el != strings.TrimSpace(l.Name) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func nativeAccountAdmittedWith(machine, name string, target healthTarget, l proto.Launcher,
+	refs map[string][]string, refsKnown bool, optIn discoveredOptInStore, optInKnown bool) bool {
+	if !nativeSubscriptionTarget(name, target) {
+		return true
+	}
+	names := []string{name, target.launcher, target.channel}
+	if rt, ok := proto.NativeChannelRuntime(name); ok && rt != "" {
+		names = append(names, rt)
+	}
+	if rt, ok := proto.NativeChannelRuntime(target.channel); ok && rt != "" {
+		names = append(names, rt)
+	}
+	if nativeAccountReferenced(refs, names...) {
+		return true
+	}
+	if optInKnown {
+		if l.Name == "" {
+			l.Name = name
+		}
+		if discoveredOptInAdmits(optIn, machine, l) {
+			return true
+		}
+	}
+	return false
+}
+
+// healthReferences augments the active configuration references with the
+// assistant's default launcher, which the assistant itself runs with no pick.
+func (c *Component) healthReferences(ctx context.Context) (map[string][]string, bool) {
+	refs, known := c.discoveredReferencesKnown(ctx)
+	if d := strings.TrimSpace(c.StartLauncher(ctx, "")); d != "" {
+		if !slices.Contains(refs[d], "assistant.default") {
+			refs[d] = append(refs[d], "assistant.default")
+			sort.Strings(refs[d])
+		}
+	}
+	return refs, known
+}
+
+// healthListedLauncher reports whether name is a health-eligible launcher in
+// list that the discovered launcher rules allow, so an explicit manual check
+// can target it even when it is not otherwise admitted.
+func (c *Component) healthListedLauncher(ctx context.Context, machine string, list []proto.Launcher, name string) bool {
+	for _, l := range c.launchersWithinScope(ctx, machine, slices.Clone(list)) {
+		if l.Name != name || !c.IsDiscoveredAllowed(ctx, machine, l) {
+			continue
+		}
+		if StartableLauncher(l) || l.Name == "claude" && l.Source == "builtin" ||
+			runtimeLauncher(l) || l.Source == "builtin" && l.Agent == "agy" && !proto.IsExternalLauncher(l.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// nativeAccountProbeAdmitted reports whether an active probe of name/target is
+// admitted. Managed gateways and non-native launchers are always admitted;
+// native subscription accounts require an active configuration reference or
+// explicit opt-in, and fail closed when those settings cannot be read.
+func (c *Component) nativeAccountProbeAdmitted(ctx context.Context, machine, name string, target healthTarget, l proto.Launcher) bool {
+	if !nativeSubscriptionTarget(name, target) {
+		return true
+	}
+	refs, refsKnown := c.healthReferences(ctx)
+	optIn, optInKnown := c.discoveredOptInKnown(ctx)
+	return nativeAccountAdmittedWith(machine, name, target, l, refs, refsKnown, optIn, optInKnown)
+}
+
+// nativeAccountRecordAdmitted is nativeAccountProbeAdmitted for a stored record.
+func nativeAccountRecordAdmitted(ctx context.Context, machine string, r LauncherHealth, refs map[string][]string, refsKnown bool, optIn discoveredOptInStore, optInKnown bool) bool {
+	if !nativeSubscriptionRecord(r) {
+		return true
+	}
+	name := r.Launcher
+	if name == "" {
+		if rt, ok := proto.NativeChannelRuntime(r.Channel); ok {
+			name = rt
+		}
+	}
+	l := proto.Launcher{Name: name, Agent: r.Agent}
+	target := healthTarget{channel: r.Channel, channelKind: r.ChannelKind, launcher: name, runtime: r.Agent}
+	return nativeAccountAdmittedWith(machine, name, target, l, refs, refsKnown, optIn, optInKnown)
+}
+
+// nodeAnnounced reports whether machine's connected node announced capability.
+func (c *Component) nodeAnnounced(machine, capability string) bool {
+	nodes, ok := c.host.PhysicalDeviceLayer().(interface {
+		NodeAnnounced(id, capability string) bool
+	})
+	return ok && nodes.NodeAnnounced(machine, capability)
+}
+
+func (c *Component) authOnlyProbeSupported(machine string) bool {
+	return c.nodeAnnounced(machine, nodeproto.LauncherCheckAuthOnly)
 }

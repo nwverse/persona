@@ -206,6 +206,7 @@ func (n *Node) launchersShow(ctx context.Context, params json.RawMessage) (any, 
 
 type launchersCheckParams struct {
 	AssistantTurn bool   `json:"assistant_turn"`
+	AuthOnly      bool   `json:"auth_only"`
 	ConfigDir     string `json:"config_dir"`
 	Conversation  string `json:"conversation"`
 	Effort        string `json:"effort"`
@@ -224,7 +225,7 @@ func (n *Node) launchersCheck(ctx context.Context, params json.RawMessage) (any,
 		}
 	}
 	return n.launcherCheckWith(launchers.WithPurpose(withStartHost(ctx, p.Host), p.Purpose), p.Name, launcherCheckOpts{model: p.Model,
-		refreshQuota: p.RefreshQuota, assistantTurn: p.AssistantTurn, effort: p.Effort, conversation: p.Conversation, configDir: p.ConfigDir}), nil
+		refreshQuota: p.RefreshQuota, assistantTurn: p.AssistantTurn, authOnly: p.AuthOnly, effort: p.Effort, conversation: p.Conversation, configDir: p.ConfigDir}), nil
 }
 
 type launcherClaudeAuthStatusParams struct {

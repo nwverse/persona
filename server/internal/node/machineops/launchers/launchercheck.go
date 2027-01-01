@@ -106,12 +106,19 @@ var cursorStatusTimeout = 5 * time.Second
 // CursorNativeNotLoggedIn runs `cursor-agent status` to check local sign-in state without spending tokens.
 // Only explicit signed-out output returns true; missing binary, timeout, or ambiguous output fail open (false).
 func (n Config) CursorNativeNotLoggedIn(ctx context.Context) bool {
+	signedIn, known := n.CursorNativeAuthState(ctx)
+	return known && !signedIn
+}
+
+// CursorNativeAuthState runs `cursor-agent status` to check local sign-in state
+// without spending tokens. known=false for missing binary, timeout, or ambiguous output.
+func (n Config) CursorNativeAuthState(ctx context.Context) (signedIn, known bool) {
 	if strings.TrimSpace(os.Getenv("CURSOR_API_KEY")) != "" {
-		return false
+		return true, true
 	}
 	bin, err := exec.LookPath(agentexec.CursorProgram)
 	if err != nil {
-		return false
+		return false, false
 	}
 	statusCtx, cancel := context.WithTimeout(ctx, cursorStatusTimeout)
 	defer cancel()
@@ -119,16 +126,16 @@ func (n Config) CursorNativeNotLoggedIn(ctx context.Context) bool {
 	if n.home != "" {
 		cmd.Env = append(os.Environ(), "HOME="+n.home)
 	}
-	out, err := osproc.NewOneShot(cmd).CombinedOutput()
+	out, _ := osproc.NewOneShot(cmd).CombinedOutput()
 	if statusCtx.Err() != nil {
-		return false
+		return false, false
 	}
 	text := strings.ToLower(textfmt.StripTerminalEscapes(string(out)))
 	// Explicit signed-in signals take precedence.
 	if strings.Contains(text, "logged in as") ||
 		strings.Contains(text, "signed in as") ||
 		strings.Contains(text, "authenticated as") {
-		return false
+		return true, true
 	}
 	// Only short-circuit when output clearly indicates signed-out state.
 	if strings.Contains(text, "not logged in") ||
@@ -138,10 +145,9 @@ func (n Config) CursorNativeNotLoggedIn(ctx context.Context) bool {
 		strings.Contains(text, "cursor-agent login") ||
 		strings.Contains(text, "agent login") ||
 		strings.Contains(text, "please log in") {
-		return true
+		return false, true
 	}
-	_ = err
-	return false
+	return false, false
 }
 
 // cursorACPHealthCheck performs a zero-session `cursor-agent acp` initialize handshake and closes immediately.
@@ -221,6 +227,104 @@ func (n Config) RemoveCursorCheckArtifacts(dir string) {
 func (n Config) AgyNativeNotLoggedIn(platform string) bool {
 	cachedBin, _, snapshotOK, list, scripts, agyEnvs := mprobe.DefaultDiscovery.AgySnapshot()
 	return agy.NativeNotLoggedIn(n.home, cachedBin, snapshotOK && agy.NativeLauncherSnapshotVerified(list, scripts, agyEnvs), platform, agy.KeychainStampFn)
+}
+
+// AgyNativeAuthState reports the local Antigravity sign-in state without a model
+// request. known=false when the state is ambiguous (for example keyring-only storage).
+func (n Config) AgyNativeAuthState(platform string) (signedIn, known bool) {
+	if os.Getenv("GEMINI_API_KEY") != "" || os.Getenv("GOOGLE_API_KEY") != "" {
+		return true, true
+	}
+	agyDir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CLI_CONFIG_DIR"))
+	if agyDir == "" {
+		if n.home == "" {
+			return false, false
+		}
+		agyDir = filepath.Join(n.home, ".gemini", "antigravity-cli")
+	}
+	_, state, _ := agy.DefaultSignIn(agy.ActiveTokenPath(agyDir), os.Environ(), platform, agy.KeychainStampFn)
+	switch state {
+	case proto.BoolTrue:
+		return true, true
+	case proto.BoolFalse:
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+// NativeLoginPrecheck is the zero-model-request local sign-in precheck for
+// native channels, with the node's readers passed in so the family rules stay
+// in the launcher layer.
+func (n Config) NativeLoginPrecheck(ctx context.Context, name string, assistantTurn bool,
+	claudeStatus func(context.Context, string) (proto.ClaudeAuthStatus, error),
+	codexLogin func(context.Context) (proto.OwnServiceState, bool, bool),
+	agyAbsent func(context.Context) bool) (proto.LauncherCheck, bool) {
+	if !n.CheckNativeLogin(name, assistantTurn) {
+		return proto.LauncherCheck{}, false
+	}
+	return agentexec.NativeLoginPrecheck(ctx, name, agentexec.NativeLoginOps{
+		ClaudeStatus: func(ctx context.Context) (proto.ClaudeAuthStatus, error) {
+			return claudeStatus(ctx, "claude")
+		},
+		CodexLogin:   codexLogin,
+		AgyAbsent:    func() bool { return agyAbsent(ctx) },
+		CursorAbsent: n.CursorNativeNotLoggedIn,
+	})
+}
+
+// RunAuthOnly answers a launchers.check auth_only request from local sign-in
+// state only. It never runs claude -p, codex exec, or any other model request.
+// Unknown state returns neither OK nor NotLoggedIn so the caller keeps its record.
+func (n Config) RunAuthOnly(ctx context.Context, name, agent string,
+	claudeStatus func(context.Context, string) (proto.ClaudeAuthStatus, error),
+	codexLogin func(context.Context) (proto.OwnServiceState, bool, bool)) proto.LauncherCheck {
+	start := time.Now()
+	res := proto.LauncherCheck{Agent: agent}
+	if res.Agent == "" {
+		res.Agent = string(agentexec.Family(name))
+	}
+	signedIn, known := false, false
+	switch agentexec.Family(name) {
+	case agentexec.FamilyClaude:
+		if claudeStatus != nil {
+			if st, err := claudeStatus(ctx, name); err == nil {
+				switch st.State {
+				case proto.ClaudeLoggedIn:
+					signedIn, known = true, true
+				case proto.ClaudeNotLoggedIn:
+					signedIn, known = false, true
+				}
+			}
+		}
+	case agentexec.FamilyCodex:
+		if codexLogin != nil {
+			st, missing, authoritative := codexLogin(ctx)
+			if authoritative && st.Known && !missing {
+				signedIn, known = st.Own, true
+			}
+		}
+	case agentexec.FamilyAgy:
+		if n.managed != nil {
+			if _, managed := n.managed.Catalog("agy"); managed {
+				break
+			}
+		}
+		signedIn, known = n.AgyNativeAuthState(runtime.GOOS)
+	case agentexec.FamilyCursor:
+		signedIn, known = n.CursorNativeAuthState(ctx)
+	}
+	res.Millis = int(time.Since(start).Milliseconds())
+	switch {
+	case !known:
+		res.Error = ""
+	case signedIn:
+		res.OK = true
+	default:
+		res.NotLoggedIn = true
+		res.Error = "not logged in"
+	}
+	return res
 }
 
 // RemoteCheck reports the availability of a wrapper whose catalog is the

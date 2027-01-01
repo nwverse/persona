@@ -324,6 +324,7 @@ func TestSuccessorResolvedStart(t *testing.T) {
 					// An unassigned task still needs a default role. Its launcher
 					// differs from the requested runtime and must not be probed.
 					putRoleLaunchProfile(t, h, map[string]ModelTier{"dev": {Launcher: "claude"}})
+					referenceLaunchers(t, c, "codex")
 				}
 				var probes []string
 				var mu sync.Mutex
@@ -378,8 +379,8 @@ func newEndpointRecheckRig(t *testing.T) *successorRecheckRig {
 	t.Helper()
 	r := newSuccessorRecheckRig(t, "")
 	putLaunchers(t, r.c,
-		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "relay-claude", Agent: "claude", Channel: "relay", BaseURL: "https://gw.example"}, Share: "all"},
-		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "relay-codex", Agent: "codex", Channel: "relay", BaseURL: "https://gw.example"}, Share: "all"},
+		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "relay-claude", Agent: "claude", Channel: "relay", BaseURL: "https://gw.example", Model: "claude-sonnet-4-5"}, Share: "all"},
+		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "relay-codex", Agent: "codex", Channel: "relay", BaseURL: "https://gw.example", Model: "gpt-5"}, Share: "all"},
 	)
 	return r
 }
