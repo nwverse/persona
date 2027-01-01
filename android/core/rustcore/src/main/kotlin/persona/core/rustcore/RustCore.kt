@@ -186,6 +186,16 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectInputClip(input: String): String
 
+    /** Host/debug replays only. These do not replace hub counts, settings or file previews. */
+    @JvmStatic external fun projectTodoCounts(input: String): String
+
+    @JvmStatic external fun projectPrefScope(input: String): String
+
+    @JvmStatic external fun projectFileTypesExt(input: String): String
+
+    /** Raw bytes to a JSON MIME string. A successful unknown type is two quotes, never an empty result. */
+    @JvmStatic external fun projectFileTypes(head: ByteArray): String
+
     /** Projects a session_state or hub_state fixture through the pure host adapter. No runtime handle needed. */
     @JvmStatic external fun projectState(input: String): String
 

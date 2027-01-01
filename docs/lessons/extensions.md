@@ -364,6 +364,10 @@
   Put an unrelated cell inside an XML extension between a real error and the next implicit address.
   Verify that both error locations survive and that a text lookalike adds no warning.
 
+- Identical usage totals can cover one recorded date or a whole week (#52825).
+  Track matching dates in both periods after filtering. Test a day with requests
+  and zero tokens alongside a day with no matching records.
+
 - The largest daily total can belong to a different model than the leader
   over several dates (#51338). Aggregate all matching records before ranking.
   Test both endpoints with larger counts just outside the requested dates.

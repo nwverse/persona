@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
@@ -327,7 +329,7 @@ func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *listRound) []
 		if !ok {
 			continue
 		}
-		path := rolloutPathIn(src.Home(), src.Thread(), pass.rolloutFacts())
+		path := codexhistory.RolloutPathIn(src.Home(), src.Thread(), pass.rolloutFacts().reads())
 		if path == "" {
 			continue
 		}

@@ -154,6 +154,8 @@ tasks.withType<Test>().configureEach {
             .withPropertyName("injectedStarPromptManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/sidebar_usage_manifest.json"))
             .withPropertyName("sidebarUsageManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/todo_counts_pref_scope_file_types_manifest.json"))
+            .withPropertyName("todoCountsPrefScopeFileTypesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/agent_summaries_manifest.json"))
             .withPropertyName("agentSummariesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         filter {
