@@ -125,7 +125,7 @@ func legacyFoldMayHideOwnerAlert(f *proto.Fold) bool {
 			return true
 		}
 		switch PersonaToolName(raw) {
-		case "notify_user", "ask_user", "urgent_call", "ask_escalate", "task_review", "supervision_finish", "task_plan", "persona_call", "persona_tool_call":
+		case "notify_user", "phone_notify", "ask_user", "urgent_call", "ask_escalate", "task_review", "supervision_finish", "interaction_answer", "task_plan", "persona_call", "persona_tool_call":
 			return true
 		}
 	}
@@ -306,6 +306,9 @@ func hasOwnerAlertAttemptInRange(items []proto.Item, start, end int, paired map[
 		}
 		if it.Kind != proto.KindToolUse {
 			continue
+		}
+		if toolInputCarriesOwnerQuote(it) {
+			return true
 		}
 		incomplete := isIncompleteToolItem(it)
 		// Unresolved, clipped, or incomplete Persona dispatch envelopes cannot prove the inner tool was non-owner.

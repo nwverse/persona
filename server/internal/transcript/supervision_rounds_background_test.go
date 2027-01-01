@@ -110,6 +110,10 @@ func TestSupervisionRoundVisibilitiesFoldedBackgroundRounds(t *testing.T) {
 				fold: proto.Fold{Items: 4, Tools: 2, ToolNames: []string{"Read", "mcp__persona__supervision_finish"}, OwnerAlert: proto.FoldOwnerAlertNone, UnrecoveredError: proto.FoldErrorNone},
 			},
 			{
+				name: "legacy fold with phone_notify",
+				fold: proto.Fold{Items: 4, Tools: 2, ToolNames: []string{"Read", "mcp__persona__phone_notify"}, OwnerAlert: proto.FoldOwnerAlertNone, UnrecoveredError: proto.FoldErrorNone},
+			},
+			{
 				name: "legacy fold with persona_call dispatcher",
 				fold: proto.Fold{Items: 4, Tools: 2, ToolNames: []string{"Read", "mcp__persona__persona_call"}, OwnerAlert: proto.FoldOwnerAlertNone, UnrecoveredError: proto.FoldErrorNone},
 			},
@@ -133,6 +137,22 @@ func TestSupervisionRoundVisibilitiesFoldedBackgroundRounds(t *testing.T) {
 					t.Fatalf("%s: vis = %+v, want Silent=false", tc.name, vis)
 				}
 			})
+		}
+
+		// A phone_notify call carrying owner_quote must fail open identically for raw and FoldWork pages.
+		quotedPhoneNotify := []proto.Item{
+			{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "Patrol", Source: &proto.MessageSource{Kind: proto.SourcePatrol, Title: "patrol"}},
+			toolUse(2, "r1", "Read", `{"file_path":"/tmp/a"}`),
+			toolRes(3, "r1", "ok", false),
+			toolUse(4, "pn1", "mcp__persona__phone_notify", `{"title":"Alert","body":"Ready","owner_quote":"Tell me when ready"}`),
+			toolRes(5, "pn1", `{"sent":true}`, false),
+			closeItem(6),
+		}
+		if vis := SupervisionRoundVisibilities(quotedPhoneNotify); len(vis) != 1 || vis[0].Silent {
+			t.Fatalf("raw phone_notify with owner_quote = %+v, want Silent=false", vis)
+		}
+		if vis := SupervisionRoundVisibilities(FoldWork(quotedPhoneNotify)); len(vis) != 1 || vis[0].Silent {
+			t.Fatalf("folded phone_notify with owner_quote = %+v, want Silent=false", vis)
 		}
 
 		// An errored interaction_answer that is retried successfully inside a FoldWork run must still fail open
@@ -362,6 +382,7 @@ func TestSupervisionRoundVisibilitiesBackgroundGateRapid(t *testing.T) {
 			"formal_reply",
 			"visibility_user",
 			"notify_user_p0",
+			"phone_notify_owner_quote",
 			"ask_user",
 			"ask_escalate_owner",
 			"review_non_background",
@@ -386,6 +407,10 @@ func TestSupervisionRoundVisibilitiesBackgroundGateRapid(t *testing.T) {
 			mustFailOpen = true
 		case "notify_user_p0":
 			add(proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "h1", ToolName: "mcp__persona__notify_user", ToolInput: json.RawMessage(`{"push_level":"P0","text":"Urgent"}`)})
+			add(proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "h1", Text: `{"sent":true}`})
+			mustFailOpen = true
+		case "phone_notify_owner_quote":
+			add(proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "h1", ToolName: "mcp__persona__phone_notify", ToolInput: json.RawMessage(`{"title":"Alert","body":"Ready","owner_quote":"Tell me when ready"}`)})
 			add(proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "h1", Text: `{"sent":true}`})
 			mustFailOpen = true
 		case "ask_user":

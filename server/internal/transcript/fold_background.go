@@ -542,9 +542,8 @@ func safeWorkFoldForSilentBackground(f *proto.Fold) bool {
 }
 
 // foldMayHideFinishTool fails closed when a work fold's tool inventory is missing/truncated, contains a meta-dispatcher
-// (persona_call / persona_tool_call), names supervision_finish / interaction_answer, or names phone_notify, whose
-// owner_quote boundary FoldWork does not preserve. Pre-upgrade nodes could fold an unverified finish receipt with
-// owner_alert:"none", so silent background classification requires raw evidence whenever any of these may be inside.
+// (persona_call / persona_tool_call), or names tools whose stricter checks (supervision_finish, interaction_answer,
+// phone_notify owner_quote) could be missed by a pre-upgrade node emitting owner_alert:"none".
 func foldMayHideFinishTool(f *proto.Fold) bool {
 	if f.Tools > 0 && len(f.ToolNames) == 0 || len(f.ToolNames) >= proto.FoldToolNamesMax {
 		return true
@@ -554,7 +553,7 @@ func foldMayHideFinishTool(f *proto.Fold) bool {
 			return true
 		}
 		switch PersonaToolName(raw) {
-		case "supervision_finish", "interaction_answer", "persona_call", "persona_tool_call", "phone_notify":
+		case "supervision_finish", "interaction_answer", "phone_notify", "persona_call", "persona_tool_call":
 			return true
 		}
 	}
