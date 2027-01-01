@@ -606,3 +606,33 @@ func TestReadMessagesLimitObservesRestOfPageForAmbiguity(t *testing.T) {
 		t.Fatalf("NextSeq = %v, want 1 (last emitted seq)", res.NextSeq)
 	}
 }
+
+// TestReadMessagesBackfilledItemIDAcrossSegmentProjection is the 24h-expiry end-to-end path: the echo replay is gone
+// and the receipt carries the physical line stem, while a logical segment read projects the item as
+// "segment:<seg>:<line>#<part>". The batch must verify it precisely without a window claim.
+func TestReadMessagesBackfilledItemIDAcrossSegmentProjection(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	r := fallbackReceipt(t, "feishu-om-owner", fallbackText, created)
+	r.ItemID = "line-seg"
+	store := &fakeOwnerReceiptStore{rows: map[[2]string][]db.AssistantShareReceipt{
+		{"mac", "sess-1"}: {r},
+	}}
+	it := fallbackItem(1, created.Add(2*time.Hour), fallbackText)
+	it.ID = "segment:seg-2:line-seg#0"
+	call := func(_ context.Context, _, _ string, _ map[string]any, out any) error {
+		res := out.(*struct {
+			Items     []proto.Item `json:"items"`
+			MoreAfter bool         `json:"more_after"`
+		})
+		res.Items = []proto.Item{it}
+		return nil
+	}
+	opts := conversationhistory.NewOptions(true, []string{"mac"}, func(m string) string { return m }, call, time.Now)
+	res, err := opts.ReadMessages(context.Background(), store, proto.Session{MachineID: "mac", SessionID: "sess-1"}, 0, time.Time{}, time.Time{}, 20, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Messages) != 1 || res.Messages[0].Origin != assistantwire.AssistantMessageOriginHumanDirect {
+		t.Fatalf("segment item messages = %+v, want human_direct", res.Messages)
+	}
+}
