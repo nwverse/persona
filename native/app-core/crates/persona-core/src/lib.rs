@@ -36,6 +36,7 @@ pub mod fold_sources;
 #[rustfmt::skip]
 pub mod ids_wire;
 pub mod inbox;
+pub mod injected;
 pub mod item;
 #[cfg(feature = "link-routing")]
 pub mod link_routing;
@@ -54,6 +55,7 @@ pub mod session_search;
 pub mod side_fold;
 pub mod sidebar_chats;
 pub mod sort;
+pub mod star_prompt;
 pub mod state;
 pub mod stream_chunks;
 pub mod stream_repair;

@@ -5,9 +5,9 @@
 //! transport command also decodes raw payloads directly with `persona_core::transport`. The state command projects
 //! existing session/hub fixtures through `persona_core::state`. The projection command covers entries, triage, sidebar chats,
 //! fold changes and sources, background folds, session and chat search, deep links, Inbox, side fold, pending cards,
-//! link classification, permission titles, reply language, model names, file kinds, tool names, navigation,
-//! usage windows, agent names, Needs You, answer/display, stream chunks, task indexes, turns,
-//! filed to-do counts, preference scope and file extensions. Only a device build
+//! link classification, permission titles, reply language, model names, file kinds, tool names, injected messages,
+//! star prompts, navigation, usage windows, agent names, Needs You, answer/display, stream chunks, task indexes,
+//! turns, filed to-do counts, preference scope and file extensions. Only a device build
 //! links the NAPI library and exercises its argument conversion and thread-safe functions.
 //!
 //! # Framing
@@ -441,6 +441,19 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
         "pref_scope" => return persona_core::pref_scope::project_json(frame.input.get()).map_err(str::to_owned),
         "file_types_ext" => {
             return persona_core::file_types::project_ext_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "injected" => return persona_core::injected::project_json(frame.input.get()).map_err(str::to_owned),
+        "star_prompt" => return persona_core::star_prompt::project_json(frame.input.get()).map_err(str::to_owned),
+        "injected_raw" | "star_prompt_raw" => {
+            // Registered hooks pass the original NAPI string, even for invalid JSON.
+            let raw: String =
+                serde_json::from_str(frame.input.get()).map_err(|_| "projection: expected a JSON string")?;
+            let project = if kind == "injected_raw" {
+                persona_core::injected::project_json
+            } else {
+                persona_core::star_prompt::project_json
+            };
+            return project(&raw).map_err(str::to_owned);
         }
         "reply_language" => {
             return persona_core::reply_language::project_json(frame.input.get()).map_err(str::to_owned);
