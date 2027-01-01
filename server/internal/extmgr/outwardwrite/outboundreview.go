@@ -50,6 +50,22 @@ func ApprovalDecisionClass(name string, input json.RawMessage) proto.DecisionCla
 	return proto.DecisionOutward
 }
 
+// DurableReplayInteraction rebuilds the interaction of a persisted connector approval for replay,
+// resolving its outbound review state and enforcing the message preview review floor.
+func DurableReplayInteraction(toolName string, toolInput json.RawMessage, class proto.DecisionClass, private bool, preview *proto.ApprovalMessagePreview, state proto.OutboundReviewState, summary string) proto.Interaction {
+	ix := proto.Interaction{
+		Kind: proto.IxPermission, ToolName: toolName, ToolInput: toolInput,
+		DecisionClass: class, OutwardWrite: class == proto.DecisionOutward,
+		Private: private, MessagePreview: preview, OutboundReviewState: state, Summary: summary,
+	}
+	ix.NormalizeOutboundReviewState()
+	if ix.OutboundReviewState == "" {
+		ix.OutboundReviewState = proto.OutboundReviewStateUnknown
+	}
+	ix.EnforceMessagePreviewReviewFloor()
+	return ix
+}
+
 // ArgsPrivacyText extracts the free-text fields of connector arguments for outbound privacy screening.
 func ArgsPrivacyText(args json.RawMessage) string {
 	var fields map[string]json.RawMessage

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -130,6 +131,45 @@ func TestAutoAllowContractAllowsDescribedActions(t *testing.T) {
 			owner := func(string) connector.Connector { return tc.conn }
 			if got := AutoAllowContractAllows(context.Background(), owner, "contractext_write", json.RawMessage(`{}`)); got != tc.want {
 				t.Fatalf("AutoAllowContractAllows = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDurableReplayInteractionReviewFloor(t *testing.T) {
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	yes := true
+	res := proto.Resolution{Allow: &yes, AnsweredBy: proto.AnsweredByAssistant, Reason: "autonomous"}
+	args := json.RawMessage(`{"task_id":"task-1"}`)
+	complete := &proto.ApprovalMessagePreview{Channel: "message_send", Operation: "send", Body: "full outgoing body"}
+	cases := []struct {
+		name       string
+		tool       string
+		class      proto.DecisionClass
+		preview    *proto.ApprovalMessagePreview
+		state      proto.OutboundReviewState
+		summary    string
+		wantState  proto.OutboundReviewState
+		wantReview bool
+		wantAuto   bool
+		wantKeep   bool
+	}{
+		{"legacy missing state without preview", "personaphone_cancel_task", proto.DecisionIrreversible, nil, "", "Cancel task task-1", proto.OutboundReviewStateUnknown, true, false, true},
+		{"non-outward message declaration without preview", "personaphone_cancel_task", proto.DecisionIrreversible, nil, proto.OutboundReviewStateMessage, "Cancel task task-1", proto.OutboundReviewStateMessage, true, false, true},
+		{"legacy missing state with complete preview", "sample_post", proto.DecisionOutward, complete, "", "Post sample update", proto.OutboundReviewStateMessage, false, true, true},
+		{"complete external operation without preview", "personaphone_cancel_task", proto.DecisionOutward, nil, proto.OutboundReviewStateExternalOperationComplete, "Cancel task task-1", proto.OutboundReviewStateExternalOperationComplete, true, false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ix := DurableReplayInteraction(tc.tool, args, tc.class, false, tc.preview, tc.state, tc.summary)
+			if ix.Kind != proto.IxPermission || ix.ToolName != tc.tool || ix.DecisionClass != tc.class || ix.OutwardWrite != (tc.class == proto.DecisionOutward) {
+				t.Fatalf("interaction = %+v", ix)
+			}
+			if ix.OutboundReviewState != tc.wantState || ix.RequiresReview != tc.wantReview || proto.AutonomousAllowed(ix, res, now) != tc.wantAuto {
+				t.Fatalf("state=%q review=%v auto=%v, want %q/%v/%v", ix.OutboundReviewState, ix.RequiresReview, proto.AutonomousAllowed(ix, res, now), tc.wantState, tc.wantReview, tc.wantAuto)
+			}
+			if tc.wantKeep && ix.Summary != tc.summary {
+				t.Fatalf("summary = %q, want %q", ix.Summary, tc.summary)
 			}
 		})
 	}

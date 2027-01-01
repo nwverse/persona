@@ -290,124 +290,21 @@ func (m *memSettingsStore) PutSetting(_ context.Context, key string, v any) erro
 	return nil
 }
 
-// durableReplayPhoneConnector stands in for the persona-phone connector's irreversible cancel action during
-// durable approval replay tests.
-type durableReplayPhoneConnector struct {
-	applied atomic.Int32
-}
-
-func (*durableReplayPhoneConnector) ID() string   { return "personaphone" }
-func (*durableReplayPhoneConnector) Name() string { return "Persona Phone" }
-func (*durableReplayPhoneConnector) Manifest() connector.Manifest {
-	return connector.Manifest{Capabilities: []connector.Capability{connector.CapStatus, connector.CapActions}}
-}
-func (*durableReplayPhoneConnector) Status(context.Context) connector.Status {
-	return connector.Status{State: connector.StateOK}
-}
-func (*durableReplayPhoneConnector) Actions() []proto.Tool {
-	return []proto.Tool{{Name: "personaphone_cancel_task"}}
-}
-func (*durableReplayPhoneConnector) Describe(context.Context, string, json.RawMessage) (connector.Action, string, error) {
-	return connector.Action{Name: "personaphone_cancel_task", OutboundReviewState: proto.OutboundReviewStateExternalOperationComplete},
-		"Cancel task task-1", nil
-}
-func (c *durableReplayPhoneConnector) Do(context.Context, string, json.RawMessage) (string, error) {
-	c.applied.Add(1)
-	return "Task cancelled.", nil
-}
-
-func durablePhoneCancelApproval(t *testing.T, id string, class proto.DecisionClass, state proto.OutboundReviewState, preview *proto.ApprovalMessagePreview) approval.Durable {
-	t.Helper()
-	args := json.RawMessage(`{"task_id":"task-1"}`)
-	d, err := approval.NewDurable(approval.FamilyExtConnector, "personaphone_cancel_task", args)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err = d.WithMeta(extConnectorDurableMeta{
-		ConnectorID:         "personaphone",
-		CardSummary:         "Cancel task task-1",
-		ThroughSummary:      "Cancel task task-1",
-		PayloadHashVersion:  1,
-		ApprovedPayloadHash: connector.PayloadHash("personaphone", "personaphone_cancel_task", args),
-		Preview:             preview,
-		OutboundReviewState: state,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().UTC()
-	return d.WithOrigin("box", "conv1").
-		WithPolicy(class, false, false).
-		WithOccurrence(id, now, now.Add(15*time.Minute))
-}
-
-func durableReplayManager(t *testing.T, c *durableReplayPhoneConnector) *Manager {
-	t.Helper()
-	h := newTestManager(t)
-	h.store = newSentLedgerStore()
-	h.connectors = h.newConnectors(nil)
-	if err := h.addConnector(c); err != nil {
-		t.Fatal(err)
-	}
-	return h
-}
-
 func TestDurableConnectorReplayPreservesReviewFloorAcrossRestart(t *testing.T) {
-	ctx := context.Background()
-	allow := true
-	autonomous := proto.Resolution{Allow: &allow, AnsweredBy: proto.AnsweredByAssistant, Reason: "autonomous"}
-	owner := proto.Resolution{Allow: &allow}
-	completePreview := &proto.ApprovalMessagePreview{
-		Channel: "message_send", Operation: "send", Body: "full outgoing body", OriginalRunes: 17,
+	ctx, c := context.Background(), &toggleStatusConnector{status: connector.Status{State: connector.StateOK}}
+	h := newTestManager(t)
+	h.store, h.connectors = newSentLedgerStore(), h.newConnectors(nil)
+	mustAddConnector(t, h, c)
+	args := json.RawMessage(`{"channel":"general","text":"hello team"}`)
+	d, _ := approval.NewDurable(approval.FamilyExtConnector, "sample_post", args)
+	meta := extConnectorDurableMeta{ConnectorID: "sample", CardSummary: "Post sample update", ThroughSummary: "Post sample update", PayloadHashVersion: 1, ApprovedPayloadHash: connector.PayloadHash("sample", "sample_post", args)}
+	d, _ = d.WithMeta(meta)
+	now := time.Now().UTC()
+	d = d.WithOrigin("box", "conv1").WithPolicy(proto.DecisionIrreversible, false, false).WithOccurrence("ix_durable_floor", now, now.Add(15*time.Minute))
+	if _, err := h.ExecuteDurableApproval(ctx, d, testAutoRes); !errors.Is(err, approval.ErrNotApplied) || c.applied.Load() != 0 {
+		t.Fatalf("autonomous replay err=%v applied=%d, want ErrNotApplied/0", err, c.applied.Load())
 	}
-
-	t.Run("legacy missing state without preview rejects autonomous replay and allows owner", func(t *testing.T) {
-		c := &durableReplayPhoneConnector{}
-		h := durableReplayManager(t, c)
-		d := durablePhoneCancelApproval(t, "ix_phone_legacy_autonomous", proto.DecisionIrreversible, "", nil)
-		if _, err := h.ExecuteDurableApproval(ctx, d, autonomous); !errors.Is(err, approval.ErrNotApplied) {
-			t.Fatalf("autonomous replay err = %v, want ErrNotApplied", err)
-		}
-		if c.applied.Load() != 0 {
-			t.Fatalf("autonomous replay executed Do %d times, want 0", c.applied.Load())
-		}
-		out, err := h.ExecuteDurableApproval(ctx, d, owner)
-		if err != nil || out != "Task cancelled." || c.applied.Load() != 1 {
-			t.Fatalf("owner replay = (%q, %v), applied=%d, want success once", out, err, c.applied.Load())
-		}
-	})
-
-	t.Run("non-outward message declaration without preview rejects autonomous replay", func(t *testing.T) {
-		c := &durableReplayPhoneConnector{}
-		h := durableReplayManager(t, c)
-		d := durablePhoneCancelApproval(t, "ix_phone_message_no_preview", proto.DecisionIrreversible, proto.OutboundReviewStateMessage, nil)
-		if _, err := h.ExecuteDurableApproval(ctx, d, autonomous); !errors.Is(err, approval.ErrNotApplied) {
-			t.Fatalf("autonomous replay err = %v, want ErrNotApplied", err)
-		}
-		if c.applied.Load() != 0 {
-			t.Fatalf("autonomous replay executed Do %d times, want 0", c.applied.Load())
-		}
-	})
-
-	t.Run("legacy missing state with complete preview keeps autonomous replay", func(t *testing.T) {
-		c := &durableReplayPhoneConnector{}
-		h := durableReplayManager(t, c)
-		d := durablePhoneCancelApproval(t, "ix_phone_legacy_preview", proto.DecisionOutward, "", completePreview)
-		out, err := h.ExecuteDurableApproval(ctx, d, autonomous)
-		if err != nil || out != "Task cancelled." || c.applied.Load() != 1 {
-			t.Fatalf("autonomous replay = (%q, %v), applied=%d, want success once", out, err, c.applied.Load())
-		}
-	})
-
-	t.Run("complete external operation without preview rejects autonomous replay", func(t *testing.T) {
-		c := &durableReplayPhoneConnector{}
-		h := durableReplayManager(t, c)
-		d := durablePhoneCancelApproval(t, "ix_phone_external_complete", proto.DecisionOutward, proto.OutboundReviewStateExternalOperationComplete, nil)
-		if _, err := h.ExecuteDurableApproval(ctx, d, autonomous); !errors.Is(err, approval.ErrNotApplied) {
-			t.Fatalf("autonomous replay err = %v, want ErrNotApplied", err)
-		}
-		if c.applied.Load() != 0 {
-			t.Fatalf("autonomous replay executed Do %d times, want 0", c.applied.Load())
-		}
-	})
+	if out, err := h.ExecuteDurableApproval(ctx, d, proto.Resolution{Allow: &testAllowTrue}); err != nil || out != "Posted." || c.applied.Load() != 1 {
+		t.Fatalf("owner replay = (%q, %v) applied=%d, want Posted./1", out, err, c.applied.Load())
+	}
 }

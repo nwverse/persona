@@ -1,6 +1,7 @@
 package extmgr
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -129,23 +130,14 @@ func (*chatGitHub) Actions() []proto.Tool {
 	return []proto.Tool{{Name: "github_comment"}, {Name: "github_review"}}
 }
 func (c *chatGitHub) Describe(_ context.Context, name string, args json.RawMessage) (connector.Action, string, error) {
-	act := connector.Action{Name: name, Visible: "everyone who can see the repository", Format: c.format}
-	var fields struct {
-		Body string `json:"body"`
-		Text string `json:"text"`
-	}
-	_ = json.Unmarshal(args, &fields)
-	body := fields.Body
-	if body == "" {
-		body = fields.Text
-	}
+	act := connector.Action{Name: name, Visible: "everyone who can see the repository", Format: c.format, OutboundReviewState: proto.OutboundReviewStateMessage}
+	var body struct{ Body, Text string }
+	_ = json.Unmarshal(args, &body)
+	b := cmp.Or(body.Body, body.Text)
 	if name == "github_review" {
 		act.OutboundReviewState = proto.OutboundReviewStateExternalOperationComplete
-	} else {
-		act.OutboundReviewState = proto.OutboundReviewStateMessage
-		if body != "" {
-			act.Preview = &proto.ApprovalMessagePreview{Channel: name, Operation: "comment", Body: body}
-		}
+	} else if b != "" {
+		act.Preview = &proto.ApprovalMessagePreview{Channel: name, Operation: "comment", Body: b}
 	}
 	return act, name + " " + string(args), nil
 }

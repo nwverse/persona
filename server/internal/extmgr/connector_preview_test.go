@@ -22,9 +22,7 @@ func (*previewConnector) Manifest() connector.Manifest {
 func (*previewConnector) Status(context.Context) connector.Status {
 	return connector.Status{State: connector.StateOK}
 }
-func (*previewConnector) Actions() []proto.Tool {
-	return []proto.Tool{{Name: "prevext_send"}}
-}
+func (*previewConnector) Actions() []proto.Tool { return []proto.Tool{{Name: "prevext_send"}} }
 func (c *previewConnector) Describe(_ context.Context, name string, _ json.RawMessage) (connector.Action, string, error) {
 	return connector.Action{Name: name, Preview: c.preview, OutboundReviewState: c.state}, "Send preview", nil
 }
@@ -40,17 +38,13 @@ func TestConnectorCardCarriesMessagePreviewAndReviewFloor(t *testing.T) {
 		Channel: "larkx_send", Operation: "send", TargetName: "Release chat", TargetID: "oc_release",
 		Body: "hello", OriginalRunes: 5,
 	}}
-	if err := h.addConnector(c); err != nil {
-		t.Fatal(err)
-	}
+	mustAddConnector(t, h, c)
 	var got proto.Interaction
-	yes := true
 	hubOf(h).answer = func(ix proto.Interaction) proto.Resolution {
 		got = ix
-		return proto.Resolution{Allow: &yes}
+		return proto.Resolution{Allow: &testAllowTrue}
 	}
-	ownerCtx := connector.WithOwnerCaller(ctx)
-	if res := h.callConnector(ownerCtx, asker{machine: "box", session: "conv-preview"}, "prevext_send", json.RawMessage(`{"text":"hello"}`)); res.IsError {
+	if res := h.callConnector(connector.WithOwnerCaller(ctx), asker{machine: "box", session: "conv-preview"}, "prevext_send", json.RawMessage(`{"text":"hello"}`)); res.IsError {
 		t.Fatalf("callConnector failed: %+v", res)
 	}
 	if got.MessagePreview == nil || got.MessagePreview.Body != "hello" || got.MessagePreview.TargetName != "Release chat" {
@@ -60,26 +54,18 @@ func TestConnectorCardCarriesMessagePreviewAndReviewFloor(t *testing.T) {
 		t.Fatalf("full preview card state=%q review=%v auto_allow=%d", got.OutboundReviewState, got.RequiresReview, len(got.AutoAllowOptions))
 	}
 	for _, tc := range []struct {
-		name    string
-		preview *proto.ApprovalMessagePreview
-		state   proto.OutboundReviewState
-		want    proto.OutboundReviewState
+		preview     *proto.ApprovalMessagePreview
+		state, want proto.OutboundReviewState
 	}{
-		{"external operation complete requires review", nil, proto.OutboundReviewStateExternalOperationComplete, proto.OutboundReviewStateExternalOperationComplete},
-		{"external operation incomplete requires review", nil, proto.OutboundReviewStateExternalOperationIncomplete, proto.OutboundReviewStateExternalOperationIncomplete},
-		{"opaque proxy requires review", nil, proto.OutboundReviewStateOpaqueAgentProxy, proto.OutboundReviewStateOpaqueAgentProxy},
-		{"legacy absent declaration fails closed", nil, "", proto.OutboundReviewStateUnknown},
-		{"truncated message preview requires review", &proto.ApprovalMessagePreview{Channel: "larkx_send", Body: "cut", Truncated: true}, "", proto.OutboundReviewStateMessage},
+		{nil, proto.OutboundReviewStateExternalOperationComplete, proto.OutboundReviewStateExternalOperationComplete}, {nil, proto.OutboundReviewStateExternalOperationIncomplete, proto.OutboundReviewStateExternalOperationIncomplete}, {nil, proto.OutboundReviewStateOpaqueAgentProxy, proto.OutboundReviewStateOpaqueAgentProxy},
+		{nil, "", proto.OutboundReviewStateUnknown}, {&proto.ApprovalMessagePreview{Channel: "larkx_send", Body: "cut", Truncated: true}, "", proto.OutboundReviewStateMessage},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c.preview, c.state = tc.preview, tc.state
-			if res := h.callConnector(ownerCtx, asker{machine: "box", session: "conv-preview"}, "prevext_send", json.RawMessage(`{"text":"hello"}`)); res.IsError {
-				t.Fatalf("callConnector failed: %+v", res)
-			}
-			if got.OutboundReviewState != tc.want || !got.RequiresReview || len(got.AutoAllowOptions) != 0 {
-				t.Fatalf("card state=%q requires_review=%v auto_allow=%d, want %q review=true auto_allow=0",
-					got.OutboundReviewState, got.RequiresReview, len(got.AutoAllowOptions), tc.want)
-			}
-		})
+		c.preview, c.state = tc.preview, tc.state
+		if res := h.callConnector(connector.WithOwnerCaller(ctx), asker{machine: "box", session: "conv-preview"}, "prevext_send", json.RawMessage(`{"text":"hello"}`)); res.IsError {
+			t.Fatalf("callConnector failed: %+v", res)
+		}
+		if got.OutboundReviewState != tc.want || !got.RequiresReview || len(got.AutoAllowOptions) != 0 {
+			t.Fatalf("card state=%q requires_review=%v auto_allow=%d, want %q review=true auto_allow=0", got.OutboundReviewState, got.RequiresReview, len(got.AutoAllowOptions), tc.want)
+		}
 	}
 }
