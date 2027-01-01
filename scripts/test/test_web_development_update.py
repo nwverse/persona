@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import random
 import shutil
 import signal
 from pathlib import Path
@@ -1792,6 +1793,93 @@ pathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP fixture')
             "moved": b"old content", "replaced": b"new content", "rewritten": b"new content", "same": b"old content"}.items()})
         # Each copy is gone once it is packed, so staging and archive share one allowance.
         self.assertFalse(any(copy.exists() for _, copy in staged.copies.values()))
+
+    def test_random_changes_freeze_the_tree_at_the_pause(self):
+        # Compare the archive with a plain read of the tree, over seeded edits in
+        # every window: before, between and after the copies, and after the pause.
+        def edit(rng, root):
+            files = [p for p in root.rglob("*") if p.is_file() and not p.is_symlink()]
+            path = rng.choice(files) if files else root / "first"
+            kind = rng.choice(("append", "same-size", "replace", "delete", "rename", "add", "link"))
+            if kind == "append" or not files:
+                with path.open("ab") as stream:
+                    stream.write(rng.randbytes(rng.randint(1, 50)))
+            elif kind == "same-size":
+                before = path.stat()
+                path.write_bytes(rng.randbytes(before.st_size))
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            elif kind == "delete":
+                path.unlink()
+            else:
+                other = root / rng.choice(("a", "b")) / f"n{rng.randint(0, 9)}"
+                other.parent.mkdir(exist_ok=True)
+                if kind == "replace":
+                    (root / "next").write_bytes(rng.randbytes(path.stat().st_size))
+                    os.replace(root / "next", path)
+                elif kind == "rename":
+                    path.rename(other)
+                elif kind == "add":
+                    other.write_bytes(rng.randbytes(rng.randint(0, 50)))
+                elif not other.exists():
+                    os.link(path, other)
+
+        for seed in range(60):
+            with self.subTest(seed=seed), tempfile.TemporaryDirectory(dir=self.root) as folder:
+                rng, root = random.Random(seed), Path(folder) / "tree"
+                root.mkdir()
+                for i in range(6):
+                    (root / f"f{i}").write_bytes(rng.randbytes(20))
+                edits = lambda most: [edit(rng, root) for _ in range(rng.randint(0, most))]
+                staged, scope = webdev.StagedHistory(Path(folder) / "staged"), webdev.HistoryScope((root,))
+                # A short settling time keeps the run fast and both outcomes common.
+                with patch.object(webdev, "SETTLED_NS", 20_000_000):
+                    for _ in range(2):
+                        time.sleep(rng.choice((0, .03)))
+                        staged.refresh(list(webdev.history_entries(scope, set(), live=True)), True)
+                        edits(4)
+                expected = {"root-0/" + p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+                history = staged.freeze(scope, set())
+                self.assertEqual(len(staged.copies), len({p.stat().st_ino for p in root.rglob("*") if p.is_file()}))
+                edits(8)
+                if not expected:
+                    continue
+                output = io.BytesIO()
+                progress = webdev.Progress("backing_up")
+                progress.step("archive_files")
+                webdev.archive_history(history, staged, output, progress, threading.Event())
+                output.seek(0)
+                with tarfile.open(fileobj=output) as archive:
+                    self.assertEqual({m.name: archive.extractfile(m).read() for m in archive if not m.isdir()}, expected)
+
+    def test_replaced_files_never_need_room_for_both_copies(self):
+        root = self.root / "history"
+        root.mkdir()
+        (root / "large").write_bytes(bytes(3000))
+        scope, staged = webdev.HistoryScope((root,)), webdev.StagedHistory(self.root / "staged")
+        progress = webdev.Progress("backing_up")
+        progress.step("archive_files")
+        peak, copy = [], webdev.StagedHistory.copy
+        def measured(*args):
+            result = copy(*args)
+            peak.append(sum(p.stat().st_size for p in staged.folder.rglob("*") if p.is_file()))
+            return result
+        with patch.object(webdev, "SETTLED_NS", 0), patch.object(webdev.StagedHistory, "copy", measured):
+            time.sleep(.05)
+            staged.copy_ahead(scope, set(), 0, progress)
+            (root / "next").write_bytes(bytes(3000))
+            os.replace(root / "next", root / "large")
+            staged.freeze(scope, set())
+        self.assertEqual(peak, [3000, 3000])
+        # Growth during the first pass is refused by the second check, still before the pause.
+        refresh, free = webdev.StagedHistory.refresh, shutil.disk_usage(self.root)._replace(free=4000)
+        def growing(*args, **kwargs):
+            result = refresh(*args, **kwargs)
+            (root / "added").write_bytes(bytes(5000))
+            return result
+        again = webdev.StagedHistory(self.root / "again")
+        with patch.object(webdev.shutil, "disk_usage", return_value=free), \
+                patch.object(webdev.StagedHistory, "refresh", growing), self.assertRaises(webdev.BackupSpaceError):
+            again.copy_ahead(scope, set(), 0, progress)
 
     def test_walk_and_copy_tolerate_files_that_vanish_while_writers_run(self):
         root = self.root / "history"

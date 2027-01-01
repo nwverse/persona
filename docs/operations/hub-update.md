@@ -310,8 +310,8 @@ In Settings › Hub the development pipeline runs **Build → Waiting for idle �
 Build includes staging and verifying the programs. For a saved version, **Prepare backup** takes
 the place of Build. Before these stages, the hub checks the backup settings. Choose **Cancel update** and confirm to stop before binary adoption. Cancelling during this first check stops the attempt before the build.
 The hub interrupts resolution or a running build, or stops at a safe staging or idle boundary.
-During a snapshot it records the request in memory. A request made while files are still being copied
-stops the update before writers pause. After the pause, the export, compression, program
+During a snapshot it records the request in memory. A request made before writers pause, including while files are still being copied,
+interrupts the helper at once and discards its staging copies. After the pause, the export, compression, program
 packaging, verification and saving the backup receipt finish before cancellation takes effect. After cleanup the hub is idle, history shows **Cancelled**, and another
 update can start immediately.
 
@@ -508,8 +508,9 @@ The helper works in three parts so that writers stop only while one consistent p
    complete snapshot is verified and published.
 
 The staging copies and the archive that replaces them need at most the original size of the selected
-files. If the backup volume has less than that plus the size of the previous dumps, the backup stops before the
-pause and reports how much space it needs and how much is free. There is no fallback to a longer pause.
+files. Before each of the two early passes the helper compares what is left to copy, plus the size of the previous dumps, with the
+free space. If it does not fit, the backup stops before the pause and reports how much space it needs and how much is free.
+Files that appear or grow after that check can still fill the volume. The backup then fails, and writers resume. There is no fallback to a longer pause.
 
 The copies before the pause and all work after it run at the same lower priority as the build. On Linux the disk priority follows
 that value where the I/O scheduler supports it. Other systems copy at normal priority, since they cannot lower one

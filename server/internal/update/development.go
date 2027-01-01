@@ -421,6 +421,21 @@ func gigabytes(n int64) string { return strconv.FormatFloat(float64(n)/1e9, 'f',
 // copied. With external hooks the writers are already stopped by then.
 type DevelopmentPause func(context.Context) (resume func(), err error)
 
+// CancelUntilPause lets attempt end a backup at once until its writers pause.
+// The returned context ends with attempt before the pause. From the pause on,
+// the backup finishes, so a late cancellation cannot interrupt its recovery.
+// Exactly one of the two wins, whatever their order. Call stop when done.
+func CancelUntilPause(ctx, attempt context.Context, pause DevelopmentPause) (context.Context, DevelopmentPause, context.CancelFunc) {
+	ctx, stop := context.WithCancel(ctx)
+	detach := context.AfterFunc(attempt, stop)
+	return ctx, func(ctx context.Context) (func(), error) {
+		if !detach() {
+			return nil, context.Canceled
+		}
+		return pause(ctx)
+	}, func() { detach(); stop() }
+}
+
 // coordinateWriters answers the helper's two requests: pause, then resume. A
 // helper that exits in between releases the writers as well.
 func coordinateWriters(ctx context.Context, pause DevelopmentPause, requests io.Reader, acks io.Writer) error {

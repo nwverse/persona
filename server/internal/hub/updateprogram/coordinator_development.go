@@ -307,6 +307,10 @@ func (u *coordinator) backupDevelopment(ctx context.Context, r *update.Published
 		u.Mu.Unlock()
 		return nil, context.Canceled
 	}
+	attempt := ctx
+	if u.attempt != nil {
+		attempt = u.attempt.ctx
+	}
 	u.startDevelopmentPhaseLocked(update.DevelopmentStep("backup", "preflight"), "")
 	u.Mu.Unlock()
 	u.BroadcastStatus()
@@ -323,19 +327,14 @@ func (u *coordinator) backupDevelopment(ctx context.Context, r *update.Published
 			return nil, err
 		}
 	}
-	pause := func(ctx context.Context) (func(), error) {
-		u.Mu.Lock()
-		cancelling := u.attempt != nil && u.attempt.cancelling
-		u.Mu.Unlock()
-		if cancelling {
-			return nil, context.Canceled // Asked for while the files were copied.
-		}
+	ctx, pause, stop := update.CancelUntilPause(ctx, attempt, func(ctx context.Context) (func(), error) {
 		resume, err := u.QuiesceDevelopmentWriters(ctx, cfg)
 		if err == nil {
 			PrepareRuntimeReusedToolsForBackup(u.hub.Config().Dir)
 		}
 		return resume, err
-	}
+	})
+	defer stop()
 	input := map[string]any{
 		"runtime": u.hub.Config().Dir, "candidate": r.Development, "hub_database": u.hub.Config().DatabaseURL,
 		"from_version": u.hub.Version(), "from_commit": u.hub.Build().Commit, "from_build": u.hub.Build().Number,

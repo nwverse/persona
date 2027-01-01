@@ -2485,8 +2485,14 @@ class StagedHistory:
             self.clone = exc.errno in (errno.EXDEV, errno.EINVAL)
             return False
 
-    def refresh(self, entries, live, progress=None):
+    def refresh(self, entries, live, progress=None, reserve=None):
         # Returns what each copied inode turned out to be, by its listed inode.
+        # Free the copies of deleted and replaced files before copying new ones,
+        # so that the two never have to fit together.
+        # A new folder can reuse the inode of a deleted file.
+        listed = {(info.st_dev, info.st_ino) for _, _, info in entries if stat.S_ISREG(info.st_mode)}
+        for key in self.copies.keys() - listed:
+            self.copies.pop(key)[1].unlink()
         changed = {}
         for path, _, info in entries:
             key = info.st_dev, info.st_ino
@@ -2497,6 +2503,12 @@ class StagedHistory:
                         del self.copies[key]
                         copied[1].unlink()
                     changed[key] = path, info.st_size
+        if reserve is not None:
+            # Packing removes each copy, so the copies and the archive that
+            # replaces them need no more than the original size together.
+            need, free = sum(size for _, size in changed.values()) + reserve, shutil.disk_usage(self.folder).free
+            if need > free:
+                raise BackupSpaceError(need, free)
         if progress is not None:
             progress.update(force=True, bytes_done=0, bytes_total=sum(size for _, size in changed.values()),
                             item_done=0, item_total=len(changed))
@@ -2525,16 +2537,10 @@ class StagedHistory:
         return results
 
     def copy_ahead(self, scope, excluded, reserve, progress):
-        entries = list(history_entries(scope, excluded, live=True))
-        sizes = {(info.st_dev, info.st_ino): info.st_size for _, _, info in entries if stat.S_ISREG(info.st_mode)}
-        # Packing removes each copy, so the copies and the archive that replaces
-        # them never need more than the original size together.
-        need, free = sum(sizes.values()) + reserve, shutil.disk_usage(self.folder).free
-        if need > free:
-            raise BackupSpaceError(need, free)
-        self.refresh(entries, True, progress)
+        self.refresh(list(history_entries(scope, excluded, live=True)), True, progress, reserve)
         # Most files written during the long first pass have settled by now.
-        self.refresh(list(history_entries(scope, excluded, live=True)), True)
+        # Check the space again, since others were added or grew meanwhile.
+        self.refresh(list(history_entries(scope, excluded, live=True)), True, reserve=reserve)
         progress.emit(force=True)
 
     def freeze(self, scope, excluded):
@@ -2551,9 +2557,6 @@ class StagedHistory:
                 frozen.append((name, info))
             elif stat.S_ISLNK(info.st_mode):
                 links[name] = history_link(scope, path, name)
-        kept = {(info.st_dev, info.st_ino) for _, info in frozen}
-        for key in self.copies.keys() - kept:
-            self.copies.pop(key)[1].unlink()  # Deleted or replaced since the early copy.
         return FrozenHistory(frozen, links)  # Sockets, pipes and devices are not history.
 
 

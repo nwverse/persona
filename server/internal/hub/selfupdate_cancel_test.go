@@ -115,15 +115,15 @@ func TestDevelopmentCancelUntilAdoption(t *testing.T) {
 				if first && op == "backup" && slices.Contains([]string{"copy", "backup", "backup_failure"}, phase) {
 					first = false
 					hubPause := pause
-					pause = func(ctx context.Context) (resume func(), err error) {
-						if phase != "copy" {
-							resume, err = hubPause(ctx)
-						}
-						enter()
-						<-release
+					pause = func(ctx context.Context) (func(), error) {
 						if phase == "copy" {
+							enter()
+							<-ctx.Done() // cancelling interrupts the helper without waiting for the copy
 							return hubPause(ctx)
 						}
+						resume, err := hubPause(ctx)
+						enter()
+						<-release
 						return resume, err
 					}
 				}
