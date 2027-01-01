@@ -47,6 +47,9 @@ export interface PersonaCoreNative {
   coreProjectTimeRule(input: string): string;
   coreProjectInputClip(input: string): string;
   coreProjectRewindEdit(input: string): string;
+  coreProjectGraphLayout(input: string): string;
+  coreProjectMinutesWait(input: string): string;
+  coreProjectPromptCache(input: string): string;
   coreProjectTodoCounts(input: string): string;
   coreProjectPrefScope(input: string): string;
   coreProjectFileTypesExt(input: string): string;
@@ -61,6 +64,8 @@ export interface PersonaCoreNative {
   coreProjectTaskIndex(input: string): string;
   coreProjectTurns(input: string): string;
   coreProjectMarkdown(input: string): string;
+  coreProjectAgentBots(input: string): string;
+  coreProjectAttention(input: string): string;
 }
 
 declare const native: PersonaCoreNative;

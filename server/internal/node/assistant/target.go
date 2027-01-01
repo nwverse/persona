@@ -18,14 +18,27 @@ type Driver interface {
 }
 
 // Input is what one request brings to a conversation besides what the operation's own parameters say. The zero Input
-// brings nothing. Construct it with NewInput; the fields are private so another package cannot hand the owner arbitrary
+// brings nothing. Use NewSendInput for resends and NewInput for stop or close; the fields are private so another package cannot hand the owner arbitrary
 // services or lock handles.
 type Input struct {
+	again      *Again
+	tries      StartTries
 	hubInputAt time.Time
 	driver     Driver
 	effects    StopEffects
 	execution  *sessionexec.Directory
 	carrier    carrier // what a send goes through, nil until the request was given it
+}
+
+// NewSendInput binds retries to one delivery. Ordinary sends use the zero
+// input. An automatic resend is valid only until its turn is superseded.
+func NewSendInput(again *Again, tries StartTries) Input {
+	return Input{again: again, tries: tries}
+}
+
+// Superseded is checked after admission on the conversation's send lane.
+func (in Input) Superseded(o *Owner, userStopped bool) bool {
+	return in.again != nil && (userStopped || !o.Recoveries().Due(in.again))
 }
 
 // NewInput builds one request's input: when the hub took the input, the runtime driver (nil when the conversation is

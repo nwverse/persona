@@ -172,7 +172,7 @@ func (n *Node) recycleQuietCodexTurnWith(p *nodeassistant.Process, turn agentexe
 		return
 	}
 	p.Stop()
-	n.rememberAssistantExitError(p.ID(), timeoutText, proto.TurnErrorTransient, nil)
+	n.rememberAssistantExitError(p.ID(), timeoutText, proto.TurnErrorTransient, p, true)
 	n.clearTasks(p.ID())
 	n.logf("assistant codex %s: thread/read timed out after %s of inactivity; recycled process with empty background inventory",
 		short(p.ID()), p.Quiet().Round(time.Second))

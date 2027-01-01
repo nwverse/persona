@@ -517,8 +517,8 @@ func TestPowerShell7BuiltinAgyModelRunUsesAbsoluteExecutable(t *testing.T) {
 	t.Setenv("PERSONA_PWSH_TEST_RECORD", record)
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", t.TempDir())
 	n, _ := testNode(t)
-	n.runtimeHost = &RuntimeHost{}
-	n.runtimeHost.agy().bin = program
+	n.runtimeHost = testRuntimeHost(t, "test", "runtime.sock")
+	stageAgy(t, n.runtimeHost, "builtin", 0, program)
 	params := proto.ModelRunParams{Launcher: "builtin-agy-test", Model: "model ' $[]", Effort: "high", Prompt: "exact 中文\r\n' $[]", System: "isolated system"}
 	answer, err := n.adapters.agy.Invoke(t.Context(), agentexec.ModelInvokeRequest{Params: params, VerifiedRuntime: true, Timeout: context.DeadlineExceeded})
 	if err != nil || answer.Text != "agy-ok" {

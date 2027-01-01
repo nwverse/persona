@@ -111,29 +111,21 @@ func TestAHandoverWaitsForAStopBehindARecoverySend(t *testing.T) {
 		delivered()
 		attempt.Sent()
 	}()
-	assistantRecoveryGapGate = func() {
-		a.cancelAssistantRecovery(id)
-		go func() {
-			defer close(stopped)
-			defer a.execution().Writes().Take(id)()
-			a.stopAssistantProcess(id)
-		}()
-		waitForTaskGoroutine(t, "select", "node.TestAHandoverWaitsForAStopBehindARecoverySend.func")
-	}
-	t.Cleanup(func() { assistantRecoveryGapGate = nil })
-	go func() { defer close(handed); a.handOverAssistants() }()
-	waitFor(t, "the hand-over to wait, or to be over", func() bool {
-		select {
-		case <-handed:
-			return true
-		default:
-			return goroutineAt("select", "keyqueue.(*Queue).Take(") && goroutineAt("select", "node.(*Node).handOverAssistants(")
-		}
-	})
+	go func() { defer close(handed); a.seat().HandOverConnection(a.execution()) }()
+	// The snapshot is complete once the old connection is waiting for this
+	// specific send. Cancel the chain while its write lane is still held.
+	waitForTaskGoroutine(t, "chan receive", "assistant.Seat.HandOverConnection(")
+	a.seat().CancelRecovery(id)
+	go func() {
+		defer close(stopped)
+		defer a.execution().Writes().Take(id)()
+		a.stopAssistantProcess(id)
+	}()
+	waitForTaskGoroutine(t, "select", "node.TestAHandoverWaitsForAStopBehindARecoverySend.func")
 	close(sent)
 	<-stopped
 	<-handed
-	if taken := b.takeOverAssistants(); len(taken) != 0 || !p.Stopped() {
+	if taken := b.seat().TakeOver(); len(taken) != 0 || !p.Stopped() {
 		t.Fatalf("the next connection goes on with a stopped conversation: %d taken over, stopped %v", len(taken), p.Stopped())
 	}
 }
@@ -157,14 +149,14 @@ func TestAssistantCarriedFailureWithoutFallbackEndsTurn(t *testing.T) {
 				}
 				return proto.LauncherModels{}, nil
 			}
-			a.handOverAssistants()
-			if !a.recoverAssistantResult(p, true, "There is an issue with the selected model (primary-model). It may not exist or you may not have access to it.") {
+			a.seat().HandOverConnection(a.execution())
+			if !a.recoverAssistantResult(p, nil, true, "There is an issue with the selected model (primary-model). It may not exist or you may not have access to it.") {
 				t.Fatal("the first failure in the handover gap was not carried")
 			}
-			if adopted := b.takeOverAssistants(); len(adopted) != 1 || adopted[0] != p {
+			if adopted := b.seat().TakeOver(); len(adopted) != 1 || adopted[0] != p {
 				t.Fatalf("the live conversation was not adopted: %+v", adopted)
 			}
-			b.resumeAdoptedFailures(true)
+			b.seat().ResumeAdopted(b.state, nil, true, adoptionOutput{b})
 			attempts.wait(t)
 			b.mu.Lock()
 			recovery, current := b.processes.Recoveries().Of(id), b.processes.Session(id)
@@ -195,7 +187,7 @@ func TestAssistantRecoveryCrossGenerationRace(t *testing.T) {
 	failure := recoveryChoiceFailure(p)
 	attempts := handoverRecoveries(t, a)
 	release := b.execution().Writes().Take(id) // a resend waits here
-	a.handOverAssistants()
+	a.seat().HandOverConnection(a.execution())
 	var wg sync.WaitGroup
 	burst := func(n int, fn func()) {
 		for range n {
@@ -203,8 +195,8 @@ func TestAssistantRecoveryCrossGenerationRace(t *testing.T) {
 			go func() { defer wg.Done(); fn() }()
 		}
 	}
-	burst(12, func() { _ = a.recoverAssistantResult(p, true, failure) })
-	burst(1, func() { _ = b.takeOverAssistants() })
+	burst(12, func() { _ = a.recoverAssistantResult(p, nil, true, failure) })
+	burst(1, func() { _ = b.seat().TakeOver() })
 	burst(8, func() {
 		for range 200 {
 			_ = b.processes.Recoveries().Of(id)
@@ -236,10 +228,10 @@ func TestAssistantRecoveryForwardsGapFailureAfterAdoptionOwnerChange(t *testing.
 	})
 	handoverRecoveries(t, a)
 	old, now := sendsStop(t, a, id), sendsStop(t, b, id) // which exhausts the chain: finish clears busy and the row
-	a.handOverAssistants()
-	assistantRecoveryGapGate = func() { _ = b.takeOverAssistants() }
+	a.seat().HandOverConnection(a.execution())
+	assistantRecoveryGapGate = func() { _ = b.seat().TakeOver() }
 	t.Cleanup(func() { assistantRecoveryGapGate = nil })
-	_ = a.recoverAssistantResult(p, true, recoveryChoiceFailure(p))
+	_ = a.recoverAssistantResult(p, nil, true, recoveryChoiceFailure(p))
 	waitWithin(t, 5*time.Second, "the new owner to send the gap failure again", func() bool { return strings.Contains(now.String(), "stopped on") })
 	if strings.Contains(old.String(), "stopped on") {
 		t.Fatal("the gap failure ran on the old node")
@@ -261,7 +253,7 @@ func TestAssistantKeepDiscardsRecoveryWithTheProcess(t *testing.T) {
 	p.HoldTurn()
 	a.processes.Register("conv", "", p)
 	a.retried(p)
-	a.handOverAssistants()
+	a.seat().HandOverConnection(a.execution())
 	p.WaitedFor() // the exit the moment Wait returns
 	a.detachReaped(p)
 	if b.processes.Recoveries().Of("conv") != nil || k.holder("conv") != nil {
@@ -281,17 +273,61 @@ func TestAStopFollowsTheProcessToTheNextConnection(t *testing.T) {
 		release, stopped := a.execution().Writes().Take(id), make(chan error, 1)
 		go func() { stopped <- a.interruptAssistantTarget(id) }()
 		waitFor(t, "the Stop to drop the chain", func() bool { return a.processes.Recoveries().Of(id) == nil })
-		a.handOverAssistants()
-		if taken && len(b.takeOverAssistants()) != 1 {
+		a.seat().HandOverConnection(a.execution())
+		if taken && len(b.seat().TakeOver()) != 1 {
 			t.Fatal("the next connection did not take the process over")
 		}
 		release()
 		if err := <-stopped; err != nil {
 			t.Fatal(err)
 		}
-		if left := b.takeOverAssistants(); !p.Stopped() || b.processes.Session(id) != nil && !taken || !taken && len(left) != 0 {
+		if left := b.seat().TakeOver(); !p.Stopped() || b.processes.Session(id) != nil && !taken || !taken && len(left) != 0 {
 			t.Fatalf("taken over %v: the stopped conversation goes on: stopped %v, %d left", taken, p.Stopped(), len(left))
 		}
+	}
+}
+
+func TestCloseRetriesWhenTakeOverWinsAfterLookup(t *testing.T) {
+	const id = "11111111-2222-3333-4444-555555555555"
+	a, b := assistantNode(t), assistantNode(t)
+	kept := residentOf(a, b)
+	p := keptProc(t, a, id, "claude", func(v *procNow) {
+		v.Tasks, v.TasksObserved = []string{"watch CI"}, true
+	})
+	target, err := a.processes.Bind(id, a.assistantInput(time.Time{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.seat().HandOverConnection(a.execution())
+	// Split the first lookup from the locked take so adoption always wins
+	// this window. Retry the original close through its bound target.
+	first := (assistantStopEffects{a}).at(id)
+	func() {
+		release, _ := p.HoldIdle()
+		defer release()
+		go b.seat().TakeOver()
+		waitFor(t, "takeover to rebind the process before installation", p.Adopted)
+	}()
+	if got, here := first.seat().TakeForClose(id); got != nil || here || b.processes.Session(id) != p {
+		t.Fatal("the stale connection did not request a retry on the new owner")
+	}
+	tasks, before, err := p.ObservedTasks()
+	if err != nil || !slices.Equal(tasks, []string{"watch CI"}) {
+		t.Fatalf("the stale close changed the inventory: %v, %v", tasks, err)
+	}
+	if _, err := target.Close(t.Context(), target.Binding(), agentexec.CloseRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if !p.Stopped() || b.processes.Session(id) != nil || kept.holder(id) != nil {
+		t.Fatal("close left the adopted process running or registered")
+	}
+	if _, after, err := p.ObservedTasks(); err == nil || len(nowOf(p).Tasks) != 0 || after != before+1 {
+		t.Fatalf("close left tasks %v, revision %d -> %d, error %v", nowOf(p).Tasks, before, after, err)
+	}
+	select {
+	case <-p.Exited():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the adopted process did not exit")
 	}
 }
 
@@ -320,7 +356,7 @@ func TestAStopInterruptsACodexBetweenConnections(t *testing.T) {
 			release, stopped := a.execution().Writes().Take(testThread), make(chan error, 1)
 			a.leaves()
 			takes := func(when string) {
-				if taken == when && len(b.takeOverAssistants()) != 1 {
+				if taken == when && len(b.seat().TakeOver()) != 1 {
 					t.Fatalf("taken over %s: nothing is left for the next connection", taken)
 				}
 			}
@@ -365,7 +401,7 @@ func TestAnAttemptThatHungThroughATakeOverEndsItsTurn(t *testing.T) {
 		logs, attempt := sendsStop(t, a, id), a.failTurn(p)
 		if name == "between" {
 			a.leaves()
-		} else if len(b.takeOverAssistants()) != 1 {
+		} else if len(b.seat().TakeOver()) != 1 {
 			t.Fatal("the next connection did not take the process over")
 		}
 		follows, over := func() { t.Cleanup(b.failTurn(p).Ended) }, make(chan struct{})

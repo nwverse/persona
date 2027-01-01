@@ -71,7 +71,7 @@ func TestListedItemsSayWhatTheyOffer(t *testing.T) {
 		}, reply: true, wantSuggestions: []assistantwire.InboxSuggestionAction{"confirm", "edit", "reject", "instruct", "later"}},
 		{name: "a conclusion waits", it: func() *record.InboxItem {
 			it := lark()
-			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestConclusion, Text: "Nothing to do"}
+			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestConclusion, Text: "Nothing to do"}
 			return it
 		}, reply: true, draft: true, wantSuggestions: []assistantwire.InboxSuggestionAction{"confirm", "reject", "instruct", "later"}},
 		{name: "quarantined", it: func() *record.InboxItem {

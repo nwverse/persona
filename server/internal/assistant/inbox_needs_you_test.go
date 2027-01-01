@@ -86,15 +86,15 @@ func TestInboxNeedsYouToldToTheHub(t *testing.T) {
 		item("action", func(it *record.InboxItem) { it.Tier, it.Read = record.TierAction, true }),                             // counts
 		item("connector", func(it *record.InboxItem) { it.Source, it.Mail, it.Connector = "github", nil, &InboxConnector{} }), // counts
 		item("failed", func(it *record.InboxItem) {
-			it.Tier, it.Handling = record.TierFYI, &InboxHandling{State: HandlingFailed}
+			it.Tier, it.Handling = record.TierFYI, &assistantwire.InboxHandling{State: record.HandlingFailed}
 		}), // counts
 		item("fyi", func(it *record.InboxItem) {
 			it.Tier = record.TierFYI
-			it.Handoffs = []InboxHandoff{{SessionID: "test"}}
+			it.Handoffs = []assistantwire.InboxHandoff{{SessionID: "test"}}
 		}),
 		item("noise", func(it *record.InboxItem) { it.Tier = TierNoise }),
 		item("working", func(it *record.InboxItem) {
-			it.Tier, it.Handling = record.TierAction, &InboxHandling{State: record.HandlingWaiting}
+			it.Tier, it.Handling = record.TierAction, &assistantwire.InboxHandling{State: record.HandlingWaiting}
 		}),
 		item("done", func(it *record.InboxItem) { it.Tier, it.DoneAt = record.TierAction, &done }),
 	}
@@ -102,7 +102,7 @@ func TestInboxNeedsYouToldToTheHub(t *testing.T) {
 	want := 0
 	for _, it := range items {
 		s.inbox.look().Items()[it.ID] = it
-		if listed := it.Listed(); listed.Status == StatusAction {
+		if listed := it.Listed(); listed.Status == record.StatusAction {
 			want++ // what the apps count: open items the list puts under "Needs you"
 		}
 	}

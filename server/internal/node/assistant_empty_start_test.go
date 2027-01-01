@@ -154,7 +154,7 @@ func TestAssistantEmptyStartSurvivesNodeRestart(t *testing.T) {
 	if err := json.Unmarshal(wire, &restored); err != nil {
 		t.Fatal(err)
 	}
-	if left := stopAndWait([]*nodeassistant.Process{f.n.takeAssistant(id)}); left != 0 {
+	if left := nodeassistant.StopAndWait([]*nodeassistant.Process{f.n.seat().Take(id)}, keeperStopGrace, keeperKillWait); left != 0 {
 		t.Fatal("the first node's empty process did not stop")
 	}
 	next := codexTestNode(t)
@@ -163,8 +163,8 @@ func TestAssistantEmptyStartSurvivesNodeRestart(t *testing.T) {
 	withFakeHub(t, next)
 	recordtest.Load(next.state, map[string]recordtest.Row{id: restored})
 	t.Cleanup(func() {
-		if p := next.takeAssistant(id); p != nil {
-			stopAndWait([]*nodeassistant.Process{p})
+		if p := next.seat().Take(id); p != nil {
+			nodeassistant.StopAndWait([]*nodeassistant.Process{p}, keeperStopGrace, keeperKillWait)
 		}
 	})
 	if !next.isAssistantSession(id) || next.TranscriptPath(id) != "" {

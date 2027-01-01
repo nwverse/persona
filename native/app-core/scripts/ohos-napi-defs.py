@@ -80,6 +80,9 @@ SIGNATURES = {
     "coreProjectTimeRule": [("input", "string")],
     "coreProjectInputClip": [("input", "string")],
     "coreProjectRewindEdit": [("input", "string")],
+    "coreProjectGraphLayout": [("input", "string")],
+    "coreProjectMinutesWait": [("input", "string")],
+    "coreProjectPromptCache": [("input", "string")],
     "coreProjectTodoCounts": [("input", "string")],
     "coreProjectPrefScope": [("input", "string")],
     "coreProjectFileTypesExt": [("input", "string")],
@@ -94,6 +97,8 @@ SIGNATURES = {
     "coreProjectTaskIndex": [("input", "string")],
     "coreProjectTurns": [("input", "string")],
     "coreProjectMarkdown": [("input", "string")],
+    "coreProjectAgentBots": [("input", "string")],
+    "coreProjectAttention": [("input", "string")],
 }
 
 

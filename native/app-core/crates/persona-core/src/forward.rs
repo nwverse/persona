@@ -85,11 +85,14 @@ fn url(machine: &MachineID, session: &SessionID, item: &MessageKey) -> Result<St
 
 // Escape only a context token's opening angle, including spaced and historical spellings.
 // Do not run the attribute entity decoder on body text (e.g. a code sample containing &amp;).
-fn body(text: &str, from: &str, to: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut parts = text.split(from);
-    out.push_str(parts.next().unwrap_or_default());
-    for part in parts {
+fn append_body(out: &mut String, text: &str, from: &str, to: &str) {
+    // Copy whole runs, including unrelated markup, straight to the destination.
+    let mut start = 0;
+    // Both delimiters start with a single ASCII byte that never occurs in the rest of the delimiter.
+    for (index, _) in text.match_indices(char::from(from.as_bytes()[0])) {
+        let Some(part) = text[index..].strip_prefix(from) else {
+            continue;
+        };
         let token = part.trim_start_matches(web_whitespace);
         let token = token
             .strip_prefix('/')
@@ -102,9 +105,19 @@ fn body(text: &str, from: &str, to: &str) -> String {
                     .get(name.len())
                     .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
         });
-        out.push_str(if tag { to } else { from });
-        out.push_str(part);
+        if tag {
+            out.push_str(&text[start..index]);
+            out.push_str(to);
+            start = index + from.len();
+        }
     }
+    out.push_str(&text[start..]);
+}
+
+fn read_body(text: &str) -> String {
+    let text = text.trim_matches(web_whitespace);
+    let mut out = String::with_capacity(text.len());
+    append_body(&mut out, text, "&lt;", "<");
     out
 }
 
@@ -162,15 +175,22 @@ impl ForwardBlock {
             }
         }
         out.push_str(">\n");
-        if let Some((end, _)) = self.text.char_indices().nth(limit) {
+        // At most `limit` bytes always fit. Otherwise skip that many scalars
+        // and use the remainder to locate the cut in the original UTF-8.
+        let end = if self.text.len() <= limit {
+            self.text.len()
+        } else {
+            let mut chars = self.text.chars();
+            chars.nth(limit - 1);
+            self.text.len() - chars.as_str().len()
+        };
+        append_body(out, &self.text[..end], "<", "&lt;");
+        if end < self.text.len() {
             if cut_note.trim().is_empty() {
                 return Err("forward: missing localized cut note");
             }
-            out.push_str(&body(&self.text[..end], "<", "&lt;"));
             out.push_str("\n\n");
-            out.push_str(&body(cut_note, "<", "&lt;"));
-        } else {
-            out.push_str(&body(&self.text, "<", "&lt;"));
+            append_body(out, cut_note, "<", "&lt;");
         }
         out.push_str("\n</persona-context>");
         Ok(())
@@ -184,21 +204,36 @@ fn write(
     cut_note: &str,
 ) -> Result<String, &'static str> {
     let limit = limit(blocks.len()).ok_or(INVALID)?;
-    let mut sorted: Vec<_> = blocks.iter().collect();
-    let mut positions = BTreeMap::new();
-    for (i, id) in order.iter().enumerate() {
-        positions.entry(id).or_insert(i);
-    }
-    // Stable ties also keep unavailable messages in pick order after the transcript.
-    sorted.sort_by_key(|b| positions.get(&b.msg).copied().unwrap_or(usize::MAX));
-    let mut out = String::new();
-    for block in sorted {
+    // Estimate only the retained text and fixed tags. Unselected tails must not
+    // drive allocation. Extra markup, attributes and cut notes may still grow it.
+    let note = note.trim_matches(web_whitespace);
+    let size: usize = blocks.iter().map(|b| b.text.len().min(4 * limit) + 80).sum();
+    let mut out = String::with_capacity(size + size / 8 + note.len());
+    let mut append = |block: &ForwardBlock| {
         if !out.is_empty() {
             out.push('\n');
         }
-        block.write(&mut out, limit, cut_note)?;
+        block.write(&mut out, limit, cut_note)
+    };
+    if order.is_empty() || blocks.len() == 1 {
+        for block in blocks {
+            append(block)?;
+        }
+    } else {
+        let mut positions = BTreeMap::new();
+        for (i, id) in order.iter().enumerate() {
+            positions.entry(id).or_insert(i);
+        }
+        // Stable ties also keep unavailable messages in pick order after the transcript.
+        let mut sorted: Vec<_> = blocks
+            .iter()
+            .map(|b| (positions.get(&b.msg).copied().unwrap_or(usize::MAX), b))
+            .collect();
+        sorted.sort_by_key(|(position, _)| *position);
+        for (_, block) in sorted {
+            append(block)?;
+        }
     }
-    let note = note.trim_matches(web_whitespace);
     if !note.is_empty() {
         out.push_str("\n\n");
         out.push_str(note);
@@ -208,7 +243,8 @@ fn write(
 
 fn decode(value: &str) -> String {
     let mut parts = value.split('&');
-    let mut out = parts.next().unwrap_or_default().to_owned();
+    let mut out = String::with_capacity(value.len());
+    out.push_str(parts.next().unwrap_or_default());
     for part in parts {
         if let Some((entity, rest)) = part.split_once(';') {
             let decoded = match entity {
@@ -290,7 +326,7 @@ fn read(mut text: &str) -> ForwardRead {
             url: attributes.remove("url").unwrap_or_default(),
             msg: MessageKey(attributes.remove("msg").unwrap_or_default()),
             attributes,
-            text: body(words.trim_matches(web_whitespace), "&lt;", "<"),
+            text: read_body(words),
         };
         let mut origin = None;
         if kind == "forward" {
@@ -310,7 +346,7 @@ fn read(mut text: &str) -> ForwardRead {
         result.blocks.push(ReadBlock { kind, block, origin });
         text = tail;
     }
-    result.rest = body(text.trim_matches(web_whitespace), "&lt;", "<");
+    result.rest = read_body(text);
     result
 }
 
@@ -339,6 +375,14 @@ enum Request {
     },
 }
 
+fn json_result(value: &impl Serialize, estimate: usize) -> Result<String, &'static str> {
+    // Allow for escaped quotes and newlines. A large input can disappear when
+    // trimmed or decoded, so cap the initial allocation, not the output.
+    let mut bytes = Vec::with_capacity((estimate + estimate / 16).min(TOTAL * 4));
+    serde_json::to_writer(&mut bytes, value).map_err(|_| "forward: invalid result")?;
+    String::from_utf8(bytes).map_err(|_| "forward: invalid result")
+}
+
 pub fn project_json(json: &str) -> Result<String, &'static str> {
     let input: Record<Request> = serde_json::from_str(json).map_err(|_| INVALID)?;
     match &*input {
@@ -349,8 +393,14 @@ pub fn project_json(json: &str) -> Result<String, &'static str> {
             chat_order,
             note,
             cut_note,
-        } => serde_json::to_string(&write(blocks, chat_order, note, cut_note)?),
-        Request::Read { message } => serde_json::to_string(&read(message)),
+        } => {
+            let message = write(blocks, chat_order, note, cut_note)?;
+            return json_result(&message, message.len() + 2 + 32 * blocks.len());
+        }
+        Request::Read { message } => {
+            let result = read(message);
+            return json_result(&result, message.len() + 64 + 160 * result.blocks.len());
+        }
     }
     .map_err(|_| "forward: invalid result")
 }

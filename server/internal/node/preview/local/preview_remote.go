@@ -206,7 +206,8 @@ func (t *previewTab) authRequiredResponse(requestID, source string) (map[string]
 // sendBlocked tells the authenticated owning WebSocket why the remote browser refused a URL. The host and the full
 // URL (when within MaxURLLength) are sent to that owning client so the panel can ask for one-shot private-network
 // confirmation and navigate there again; hub audit rows still record host detail only (scheme, host, optional port),
-// never path, query, fragment or userinfo.
+// never path, query, fragment or userinfo. For scheme blocks, additive handoff fields offer a one-click handoff of
+// the tab's current valid http(s) originating page URL through open-url; handoff_url never carries a custom scheme.
 func (t *previewTab) sendBlocked(raw string, err error) {
 	code := netaddr.MethodError(err)
 	if code == "" {
@@ -218,6 +219,16 @@ func (t *previewTab) sendBlocked(raw string, err error) {
 	}
 	if raw != "" && len(raw) <= netaddr.MaxURLLength {
 		msg["url"] = raw
+	}
+	handoff := classifyBlockedHandoff(raw, t.url, t.allowPrivate)
+	if handoff.IncludeEligible {
+		msg["handoff_eligible"] = handoff.Eligible
+	}
+	if handoff.Reason != "" {
+		msg["handoff_reason"] = handoff.Reason
+	}
+	if handoff.Eligible && handoff.URL != "" {
+		msg["handoff_url"] = handoff.URL
 	}
 	t.send(msg)
 }

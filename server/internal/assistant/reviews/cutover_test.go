@@ -93,8 +93,6 @@ type cutoverPhone struct {
 	rings atomic.Int32
 }
 
-func (phone *cutoverPhone) Ringer() urgentcall.CallRinger              { return phone }
-func (*cutoverPhone) NorthStarNoted()                                  {}
 func (*cutoverPhone) Event(context.Context, map[string]any)            {}
 func (*cutoverPhone) WorkEvent(string, string, string, map[string]any) {}
 func (phone *cutoverPhone) CallRing(context.Context, assistantwire.CallRing) (assistantwire.CallRingResult, error) {
@@ -112,7 +110,9 @@ type cutoverHost struct {
 	firstTo         time.Time
 }
 
-func (host *cutoverHost) Calls() *urgentcall.Component { return urgentcall.New(host.phone) }
+func (host *cutoverHost) Calls() *urgentcall.Component {
+	return urgentcall.New(host.phone, urgentcall.WithRinger(func() urgentcall.CallRinger { return host.phone }))
+}
 func (*cutoverHost) StartConversation(context.Context, assistantwire.WeeklyReviewID, string, string, time.Time) (string, string) {
 	return "assistant", "meeting"
 }

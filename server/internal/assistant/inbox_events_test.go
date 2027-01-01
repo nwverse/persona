@@ -69,7 +69,7 @@ func TestInboxChainFromArrivalToReply(t *testing.T) {
 	if tr := got.Chain[1]; tr.Text != "分拣：需要你（急）" || tr.Detail != "需要你 · 私聊直接提问" || tr.Link != nil {
 		t.Fatalf("triaged: %+v", tr)
 	}
-	if !got.Urgent || got.Status != StatusAction {
+	if !got.Urgent || got.Status != record.StatusAction {
 		t.Fatalf("urgent %v, status %q", got.Urgent, got.Status)
 	}
 
@@ -94,7 +94,7 @@ func TestInboxChainFromArrivalToReply(t *testing.T) {
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
 	last := it.Chain[len(it.Chain)-1]
-	if last.Kind != ChainSent || last.Text != "发了飞书消息" || last.Link == nil || last.Link.Position != "104" || it.DoneBy != "replied" {
+	if last.Kind != record.ChainSent || last.Text != "发了飞书消息" || last.Link == nil || last.Link.Position != "104" || it.DoneBy != "replied" {
 		t.Fatalf("sent: %+v, done by %q", last, it.DoneBy)
 	}
 }
@@ -144,13 +144,13 @@ func TestInboxChainSynthesizedForOldItems(t *testing.T) {
 		StartedAt: at, UpdatedAt: at.Add(time.Hour), Tier: record.TierAction, Reason: "要你确认", Mail: &record.InboxMail{AccountID: "a", UIDs: []uint32{7, 8}}}
 	c := old.Listed()
 	if len(c.Chain) != 2 || c.Chain[0].Text != "收到 2 封邮件 · 法务" || c.Chain[0].Link.UID != 7 || c.Chain[1].Detail != "需要你 · 要你确认" ||
-		c.Status != StatusAction {
+		c.Status != record.StatusAction {
 		t.Fatalf("synthesized: %+v status %q", c.Chain, c.Status)
 	}
 	b := newInbox()
 	b.look().Items()[old.ID] = old
 	b.NoteSentLocked(old, at.Add(2*time.Hour))
-	if k := chainKinds(old); len(k) != 3 || k[0] != record.ChainReceived || k[1] != record.ChainTriaged || k[2] != ChainSent || old.Chain[2].ID != "c3" {
+	if k := chainKinds(old); len(k) != 3 || k[0] != record.ChainReceived || k[1] != record.ChainTriaged || k[2] != record.ChainSent || old.Chain[2].ID != "c3" {
 		t.Fatalf("kept: %v %+v", k, old.Chain)
 	}
 	if old.Chain[2].Link.UID != 8 {
@@ -191,7 +191,7 @@ func TestInboxMergeFollowsHandledEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 	ev := &record.InboxItem{ID: "lark:ev1", Source: "lark", Title: "报价", Summary: "客户要报价", Tier: record.TierAction, Last: "m1", Count: 1,
-		Handling: &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingWaiting}, Group: &InboxGroup{Connector: "lark", Thread: "chat:g"}}
+		Handling: &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingWaiting}, Group: &InboxGroup{Connector: "lark", Thread: "chat:g"}}
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[ev.ID] = ev
 	h.Service.inbox.Release()
@@ -225,15 +225,15 @@ func TestInboxRelatedAcrossAtoms(t *testing.T) {
 	}
 }
 
-// The chain keeps the newest chainMax entries, their ids going on.
+// The chain keeps the newest record.ChainMax entries, their ids going on.
 func TestInboxChainKeepsTheNewest(t *testing.T) {
 	b := newInbox()
 	it := &record.InboxItem{ID: "x", Lark: &InboxLark{FeedID: "f"}, Last: "1"}
 	b.bare().NoteReceived(it, source.Seen{}, nil)
-	for range chainMax + 5 {
+	for range record.ChainMax + 5 {
 		b.NoteSentLocked(it, time.Now())
 	}
-	if len(it.Chain) != chainMax || it.Chain[len(it.Chain)-1].ID != "c56" {
+	if len(it.Chain) != record.ChainMax || it.Chain[len(it.Chain)-1].ID != "c56" {
 		t.Fatalf("%d entries, last %s", len(it.Chain), it.Chain[len(it.Chain)-1].ID)
 	}
 	if i18n.T(i18n.En, "assistant-inbox_chain.received_from", i18n.Args{"count": 1, "sender": "A"}) != "1 new message · A" {
@@ -246,10 +246,10 @@ func chainMergeItem(at time.Time) *record.InboxItem {
 		StartedAt: at, UpdatedAt: at, Connector: &InboxConnector{Thread: "thread", URL: "https://example.com/first"}}
 }
 
-func chainMergeMessages(from, to int) []InboxChainMessage {
-	out := make([]InboxChainMessage, 0, to-from+1)
+func chainMergeMessages(from, to int) []assistantwire.InboxChainMessage {
+	out := make([]assistantwire.InboxChainMessage, 0, to-from+1)
 	for i := from; i <= to; i++ {
-		out = append(out, InboxChainMessage{Sender: "Alice", Text: fmt.Sprintf("message-%d", i)})
+		out = append(out, assistantwire.InboxChainMessage{Sender: "Alice", Text: fmt.Sprintf("message-%d", i)})
 	}
 	return out
 }

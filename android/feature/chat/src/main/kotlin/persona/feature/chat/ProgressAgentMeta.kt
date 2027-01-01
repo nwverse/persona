@@ -69,8 +69,7 @@ internal fun executionAgentName(
     }
     val product = if (reported.equals(PaseoAgent, ignoreCase = true)) provider else reported
     val candidate = product ?: named ?: provider.takeIf { allowLauncherOnly }
-    if (isTraeCliId(candidate)) return TraeCliDisplayName
-    return when (val mark = knownAgentMark(candidate)) {
+    val name = if (isTraeCliId(candidate)) TraeCliDisplayName else when (val mark = knownAgentMark(candidate)) {
         AgentMarkKind.Claude -> ExecutionRules.runtimeLabel("claude")
         AgentMarkKind.Trae -> "TRAE"
         AgentMarkKind.Gemini -> "Gemini CLI"
@@ -79,6 +78,8 @@ internal fun executionAgentName(
         null -> named ?: if (candidate == "omp") ExecutionRules.runtimeLabel(candidate) else product
         else -> mark.name
     }
+    if (persona.core.data.ProjectionAdapters.enabled) observeExecutionName(candidate, named, name)
+    return name
 }
 
 /** Builds an [AgentMarkSpec] from a live [Session] or planned/recorded Agent metadata. */

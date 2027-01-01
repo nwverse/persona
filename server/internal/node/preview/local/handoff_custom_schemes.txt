@@ -1,0 +1,11 @@
+lark
+feishu
+slack
+vscode
+vscode-insiders
+zoommtg
+teams
+msteams
+notion
+linear
+figma

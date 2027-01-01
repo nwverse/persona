@@ -21,8 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/infotagwait"
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
-	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
-	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/notifygate"
@@ -49,7 +47,6 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
-	"github.com/nwverse/persona/server/internal/wireids"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
 	"net/http"
 	"strings"
@@ -216,38 +213,42 @@ func TestModelsHostExplicitPorts(t *testing.T) {
 	})
 }
 
-type stubViewsPageRoutines struct {
-	views.PageRoutines
-	accessChanged func(context.Context)
-}
-
-func (s stubViewsPageRoutines) AccessChanged(ctx context.Context) { s.accessChanged(ctx) }
-
 type stubPageRoutinePages struct{ pageroutine.Pages }
 
-// StartingPageScope and PageRoutines().AccessChanged are explicit compile-time requirements on views.Host (no
-// optional type assertions). Drive the real assembly adapter through views.Host directly and verify NewViews and
-// NewPageRoutine fail fast when required ports are omitted.
+// PageCallerBlock, PageOwnerSpaceHidden, RedactPageAlert and views.WithPageRoutines are explicit compile-time
+// requirements on views.Host / views.New (no optional type assertions). Drive the real assembly adapter directly and
+// verify NewViews and NewPageRoutine fail fast when required ports are omitted.
 func TestViewsAndPageRoutineExplicitPorts(t *testing.T) {
 	ctx := t.Context()
 	var scopeMachine, scopeSession string
-	var accessChanged bool
-	routines := stubViewsPageRoutines{accessChanged: func(context.Context) { accessChanged = true }}
+	var hiddenSpace, hiddenOwner string
+	var redactOwner string
 	var h views.Host = viewsHost{viewsPorts: viewsPorts{
-		StartingPageScope: func(_ context.Context, machine, session string) (outward, routine, starting bool) {
+		PageCallerBlock: func(_ context.Context, machine, session string, listing, full bool) views.PageCallerGuard {
 			scopeMachine, scopeSession = machine, session
-			return true, true, true
+			if listing && full {
+				return views.PageCallerStartingRoutine
+			}
+			return views.PageCallerOutward
 		},
-		PageRoutines: func() views.PageRoutines { return routines },
+		PageOwnerSpaceHidden: func(_ context.Context, callerSpace, ownerRef string) bool {
+			hiddenSpace, hiddenOwner = callerSpace, ownerRef
+			return true
+		},
+		RedactPageAlert: func(_ context.Context, _ i18n.Lang, ownerRef, title, body string) (string, string) {
+			redactOwner = ownerRef
+			return "redacted:" + title, "redacted:" + body
+		},
 	}}
 
-	outward, routine, starting := h.StartingPageScope(ctx, "machine-1", "session-1")
-	if !outward || !routine || !starting || scopeMachine != "machine-1" || scopeSession != "session-1" {
-		t.Fatalf("StartingPageScope did not delegate: %v/%v/%v, %q/%q", outward, routine, starting, scopeMachine, scopeSession)
+	if got := h.PageCallerBlock(ctx, "machine-1", "session-1", true, true); got != views.PageCallerStartingRoutine || scopeMachine != "machine-1" || scopeSession != "session-1" {
+		t.Fatalf("PageCallerBlock did not delegate: %v, %q/%q", got, scopeMachine, scopeSession)
 	}
-	h.PageRoutines().AccessChanged(ctx)
-	if !accessChanged {
-		t.Fatal("PageRoutines().AccessChanged did not delegate")
+	if !h.PageOwnerSpaceHidden(ctx, "", "conv-1") || hiddenSpace != "" || hiddenOwner != "conv-1" {
+		t.Fatalf("PageOwnerSpaceHidden did not delegate: %q/%q", hiddenSpace, hiddenOwner)
+	}
+	if title, body := h.RedactPageAlert(ctx, i18n.En, "conv-1", "T", "B"); title != "redacted:T" || body != "redacted:B" || redactOwner != "conv-1" {
+		t.Fatalf("RedactPageAlert did not delegate: %q/%q (%q)", title, body, redactOwner)
 	}
 
 	pages := stubPageRoutinePages{}
@@ -782,22 +783,15 @@ func TestMemoryDreamExplicitPorts(t *testing.T) {
 		return MemoryDreamPorts{
 			Binding:               func(context.Context) memorydream.Binding { return memorydream.Binding{} },
 			ConversationAvailable: func(context.Context, string, string) (error, bool) { return nil, false },
-			ConversationRowSpace:  func(context.Context, proto.Session) (string, bool) { return "", true },
-			HasBotInboxItem:       func(context.Context, ownerstyle.Target, []*kb.Chat, map[string]bool) bool { return false },
 			HistorySession: func(context.Context, string, string) (proto.Session, bool, bool) {
 				return proto.Session{}, false, false
 			},
-			HoldDeletes: func() func() { return func() {} },
 			InboxConfig: func(context.Context, bool) (assistantwire.InboxConfig, error) {
 				return assistantwire.InboxConfig{}, nil
 			},
-			JustMeNow: func(string, string) bool { return false },
 			KBWriteFacts: func(context.Context, string, string) (bool, bool, bool, bool, string) {
 				return false, false, false, false, ""
 			},
-			Knowledge:    func() *knowledge.Component { return nil },
-			LogicalIndex: func() (map[[2]string]*db.LogicalConversation, error) { return nil, nil },
-			Models:       func() *models.Component { return nil },
 			OriginMachineRow: func(context.Context, string, string) (proto.Session, bool, bool, string, bool, error) {
 				return proto.Session{}, false, false, "", false, nil
 			},
@@ -807,10 +801,6 @@ func TestMemoryDreamExplicitPorts(t *testing.T) {
 			OriginSpace: func(context.Context, string, func(string) string) (string, string, string) { return "", "", "" },
 			OriginPolicy: func(context.Context, string) (bool, string, bool, error) {
 				return false, "", false, nil
-			},
-			OwnerStyle: func() *ownerstyle.Component { return nil },
-			PhysicalLogicalIndex: func(map[[2]string]*db.LogicalConversation, string, string) (*db.LogicalConversation, error) {
-				return nil, nil
 			},
 			ReadNotedSpaces: func(context.Context, []string) (map[string]string, error) { return nil, nil },
 		}
@@ -828,22 +818,13 @@ func TestMemoryDreamExplicitPorts(t *testing.T) {
 	}{
 		{"Binding", func(p *MemoryDreamPorts) { p.Binding = nil }},
 		{"ConversationAvailable", func(p *MemoryDreamPorts) { p.ConversationAvailable = nil }},
-		{"ConversationRowSpace", func(p *MemoryDreamPorts) { p.ConversationRowSpace = nil }},
-		{"HasBotInboxItem", func(p *MemoryDreamPorts) { p.HasBotInboxItem = nil }},
 		{"HistorySession", func(p *MemoryDreamPorts) { p.HistorySession = nil }},
-		{"HoldDeletes", func(p *MemoryDreamPorts) { p.HoldDeletes = nil }},
 		{"InboxConfig", func(p *MemoryDreamPorts) { p.InboxConfig = nil }},
-		{"JustMeNow", func(p *MemoryDreamPorts) { p.JustMeNow = nil }},
 		{"KBWriteFacts", func(p *MemoryDreamPorts) { p.KBWriteFacts = nil }},
-		{"Knowledge", func(p *MemoryDreamPorts) { p.Knowledge = nil }},
-		{"LogicalIndex", func(p *MemoryDreamPorts) { p.LogicalIndex = nil }},
-		{"Models", func(p *MemoryDreamPorts) { p.Models = nil }},
 		{"OriginMachineRow", func(p *MemoryDreamPorts) { p.OriginMachineRow = nil }},
 		{"OriginRecord", func(p *MemoryDreamPorts) { p.OriginRecord = nil }},
 		{"OriginSpace", func(p *MemoryDreamPorts) { p.OriginSpace = nil }},
 		{"OriginPolicy", func(p *MemoryDreamPorts) { p.OriginPolicy = nil }},
-		{"OwnerStyle", func(p *MemoryDreamPorts) { p.OwnerStyle = nil }},
-		{"PhysicalLogicalIndex", func(p *MemoryDreamPorts) { p.PhysicalLogicalIndex = nil }},
 		{"ReadNotedSpaces", func(p *MemoryDreamPorts) { p.ReadNotedSpaces = nil }},
 	} {
 		t.Run("missing_"+tc.name, func(t *testing.T) {
@@ -906,40 +887,16 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 
 	t.Run("NewAutoFresh", func(t *testing.T) {
 		full := AutoFreshPorts{
-			ConversationSwitchBusy:    func(string, string, proto.Session) bool { return false },
-			Convswitch:                func() *convswitch.Component { return nil },
-			HasPendingMainInteraction: func(string, string) bool { return false },
-			HistoryTimeout:            func() time.Duration { return time.Second },
-			IsGuest:                   func(context.Context, string, string) bool { return false },
-			IsStopping:                func() bool { return false },
-			LogicalHistory:            func() *logicalhistory.Component { return nil },
-			MainAutoCompact:           &maincompact.Book{},
-			MeetingTurnNow:            func(string, string) bool { return false },
-			Models:                    func() *models.Component { return nil },
-			Policy:                    func() segmentrotate.Policy { return segmentrotate.Policy{} },
-			QueuedFor:                 func(string) int { return 0 },
-			Roles:                     func(context.Context) autofresh.Roles { return autofresh.Roles{} },
-			Rotates:                   func(context.Context, string, string) bool { return false },
-			SegmentsEnabled:           func(context.Context) bool { return true },
-			TargetMachine:             func(context.Context, string) string { return "m1" },
+			Policy:        func() segmentrotate.Policy { return segmentrotate.Policy{} },
+			Roles:         func(context.Context) autofresh.Roles { return autofresh.Roles{} },
+			Rotates:       func(context.Context, string, string) bool { return false },
+			TargetMachine: func(context.Context, string) string { return "m1" },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewAutoFresh(nil, full) })
 		assertRequiredPorts(t, full, []portDrop[AutoFreshPorts]{
-			{"ConversationSwitchBusy", func(p *AutoFreshPorts) { p.ConversationSwitchBusy = nil }},
-			{"Convswitch", func(p *AutoFreshPorts) { p.Convswitch = nil }},
-			{"HasPendingMainInteraction", func(p *AutoFreshPorts) { p.HasPendingMainInteraction = nil }},
-			{"HistoryTimeout", func(p *AutoFreshPorts) { p.HistoryTimeout = nil }},
-			{"IsGuest", func(p *AutoFreshPorts) { p.IsGuest = nil }},
-			{"IsStopping", func(p *AutoFreshPorts) { p.IsStopping = nil }},
-			{"LogicalHistory", func(p *AutoFreshPorts) { p.LogicalHistory = nil }},
-			{"MainAutoCompact", func(p *AutoFreshPorts) { p.MainAutoCompact = nil }},
-			{"MeetingTurnNow", func(p *AutoFreshPorts) { p.MeetingTurnNow = nil }},
-			{"Models", func(p *AutoFreshPorts) { p.Models = nil }},
 			{"Policy", func(p *AutoFreshPorts) { p.Policy = nil }},
-			{"QueuedFor", func(p *AutoFreshPorts) { p.QueuedFor = nil }},
 			{"Roles", func(p *AutoFreshPorts) { p.Roles = nil }},
 			{"Rotates", func(p *AutoFreshPorts) { p.Rotates = nil }},
-			{"SegmentsEnabled", func(p *AutoFreshPorts) { p.SegmentsEnabled = nil }},
 			{"TargetMachine", func(p *AutoFreshPorts) { p.TargetMachine = nil }},
 		}, func(p AutoFreshPorts) { NewAutoFresh(nonNilBase, p) })
 		if NewAutoFresh(nonNilBase, full) == nil {
@@ -1684,28 +1641,13 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 
 	t.Run("NewTopics", func(t *testing.T) {
 		full := TopicsPorts{
-			ConversationLink:         func(string, string) string { return "" },
-			AutoOn:                   func(context.Context) bool { return false },
-			ContextOn:                func(context.Context) bool { return false },
-			ConversationEvent:        func(context.Context, string, any) {},
-			HistoryEligible:          func(context.Context, string, string) bool { return false },
-			HistorySession:           func(context.Context, string, string) (proto.Session, bool) { return proto.Session{}, false },
-			IsBackgroundSession:      func(context.Context, string) bool { return false },
-			IsGuest:                  func(context.Context, string, string) bool { return false },
-			KnowledgeModel:           func() topics.JSONModel { return nil },
-			LogicalChanged:           func() {},
-			LogicalConversationSpace: func(context.Context, *db.LogicalConversation) (string, bool) { return "", false },
-			LogicalFullItem: func(context.Context, *db.LogicalConversation, string, durablehistory.Params) (json.RawMessage, error) {
-				return nil, nil
-			},
-			LogicalHistoryPage: func(context.Context, topics.LogicalStore, *db.LogicalConversation, durablehistory.Params) (durablehistory.Page, error) {
-				return durablehistory.Page{}, nil
-			},
+			Settings:                   func(context.Context) topics.TopicSettings { return topics.TopicSettings{} },
+			ConversationEvent:          func(context.Context, string, any) {},
+			HistoryEligible:            func(context.Context, string, string) bool { return false },
+			HistorySession:             func(context.Context, string, string) (proto.Session, bool) { return proto.Session{}, false },
+			IsBackgroundSession:        func(context.Context, string) bool { return false },
 			NoteSpace:                  func(context.Context, string, string, proto.Session, bool) bool { return false },
 			Persistent:                 func(context.Context, string, string) bool { return false },
-			PhysicalAliases:            func(m string) []string { return []string{m} },
-			PhysicalHistoryCall:        func(context.Context, string, string, any, any) error { return nil },
-			PhysicalSameMachine:        func(a, b string) bool { return a == b },
 			RecoverySpace:              func(context.Context, assistantwire.ContextParams) (string, bool) { return "", false },
 			RequestMachine:             func(context.Context, string) string { return "m1" },
 			SourceExecutionIdentity:    func(context.Context, string, proto.Session, bool) (string, string) { return "", "" },
@@ -1717,29 +1659,17 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			TodoViews: func(context.Context, []db.AssistantConversationTopicRow) map[string]assistantwire.ConversationTopicTodoProjection {
 				return nil
 			},
-			WithRequestDeviceMemo: func(ctx context.Context) context.Context { return ctx },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewTopics(nil, nonNilRoutes, full) })
 		assertMissingPortPanic(t, "Routes", func() { NewTopics(nonNilBase, nil, full) })
 		assertRequiredPorts(t, full, []portDrop[TopicsPorts]{
-			{"ConversationLink", func(p *TopicsPorts) { p.ConversationLink = nil }},
-			{"AutoOn", func(p *TopicsPorts) { p.AutoOn = nil }},
-			{"ContextOn", func(p *TopicsPorts) { p.ContextOn = nil }},
+			{"Settings", func(p *TopicsPorts) { p.Settings = nil }},
 			{"ConversationEvent", func(p *TopicsPorts) { p.ConversationEvent = nil }},
 			{"HistoryEligible", func(p *TopicsPorts) { p.HistoryEligible = nil }},
 			{"HistorySession", func(p *TopicsPorts) { p.HistorySession = nil }},
 			{"IsBackgroundSession", func(p *TopicsPorts) { p.IsBackgroundSession = nil }},
-			{"IsGuest", func(p *TopicsPorts) { p.IsGuest = nil }},
-			{"KnowledgeModel", func(p *TopicsPorts) { p.KnowledgeModel = nil }},
-			{"LogicalChanged", func(p *TopicsPorts) { p.LogicalChanged = nil }},
-			{"LogicalConversationSpace", func(p *TopicsPorts) { p.LogicalConversationSpace = nil }},
-			{"LogicalFullItem", func(p *TopicsPorts) { p.LogicalFullItem = nil }},
-			{"LogicalHistoryPage", func(p *TopicsPorts) { p.LogicalHistoryPage = nil }},
 			{"NoteSpace", func(p *TopicsPorts) { p.NoteSpace = nil }},
 			{"Persistent", func(p *TopicsPorts) { p.Persistent = nil }},
-			{"PhysicalAliases", func(p *TopicsPorts) { p.PhysicalAliases = nil }},
-			{"PhysicalHistoryCall", func(p *TopicsPorts) { p.PhysicalHistoryCall = nil }},
-			{"PhysicalSameMachine", func(p *TopicsPorts) { p.PhysicalSameMachine = nil }},
 			{"RecoverySpace", func(p *TopicsPorts) { p.RecoverySpace = nil }},
 			{"RequestMachine", func(p *TopicsPorts) { p.RequestMachine = nil }},
 			{"SourceExecutionIdentity", func(p *TopicsPorts) { p.SourceExecutionIdentity = nil }},
@@ -1747,7 +1677,6 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			{"TodoJourney", func(p *TopicsPorts) { p.TodoJourney = nil }},
 			{"TodoOpen", func(p *TopicsPorts) { p.TodoOpen = nil }},
 			{"TodoViews", func(p *TopicsPorts) { p.TodoViews = nil }},
-			{"WithRequestDeviceMemo", func(p *TopicsPorts) { p.WithRequestDeviceMemo = nil }},
 		}, func(p TopicsPorts) { NewTopics(nonNilBase, nonNilRoutes, p) })
 		if NewTopics(nonNilBase, nonNilRoutes, full) == nil {
 			t.Fatal("NewTopics returned nil")
@@ -1756,12 +1685,7 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 
 	t.Run("NewUrgentCall", func(t *testing.T) {
 		full := UrgentCallPorts{
-			ChannelsCopied:   func(string, string, string, string) {},
-			ChannelsPushed:   func(string, string, string, string) {},
-			ExitRedacts:      func(context.Context, string, string, string) bool { return false },
-			JustMeNow:        func(string, string) bool { return false },
 			MainConversation: func(context.Context) (string, string) { return "", "" },
-			NorthStarNoted:   func() {},
 			PendingIx:        func(string) (proto.Interaction, bool) { return proto.Interaction{}, false },
 			Presence: func(context.Context, time.Time, string) assistantwire.UrgentCallPresence {
 				return assistantwire.UrgentCallPresence{}
@@ -1769,34 +1693,21 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			PushResult: func(context.Context, assistantwire.Notification) (assistantwire.NotifyResult, error) {
 				return assistantwire.NotifyResult{}, nil
 			},
-			RecordNotify:   func(context.Context, string, string, string) {},
-			RedactedNotice: func(context.Context, i18n.Lang, string) (string, string) { return "", "" },
-			ReviewCallLive: func(context.Context, db.UrgentCall, string, wireids.DeviceID, time.Time) {},
-			Ringer:         func() urgentcall.CallRinger { return nil },
-			SelfSpace:      func(context.Context, string) (string, bool) { return "", false },
-			ToolsChanged:   func() {},
-			TrackRedacts:   func(context.Context, string) bool { return false },
-			WorkEvent:      func(string, string, string, map[string]any) {},
+			RedactNotice: func(_ context.Context, _, title, body string) (string, string, urgentcall.NoticeRedaction) {
+				return title, body, urgentcall.NoticeUnredacted
+			},
+			SyncChannels: func(urgentcall.ChannelSyncKind, string, string, string, string) {},
+			WorkEvent:    func(string, string, string, map[string]any) {},
 		}
 		assertMissingPortPanic(t, "Base", func() { NewUrgentCall(nil, nonNilRoutes, full) })
 		assertMissingPortPanic(t, "Routes", func() { NewUrgentCall(nonNilBase, nil, full) })
 		assertRequiredPorts(t, full, []portDrop[UrgentCallPorts]{
-			{"ChannelsCopied", func(p *UrgentCallPorts) { p.ChannelsCopied = nil }},
-			{"ChannelsPushed", func(p *UrgentCallPorts) { p.ChannelsPushed = nil }},
-			{"ExitRedacts", func(p *UrgentCallPorts) { p.ExitRedacts = nil }},
-			{"JustMeNow", func(p *UrgentCallPorts) { p.JustMeNow = nil }},
 			{"MainConversation", func(p *UrgentCallPorts) { p.MainConversation = nil }},
-			{"NorthStarNoted", func(p *UrgentCallPorts) { p.NorthStarNoted = nil }},
 			{"PendingIx", func(p *UrgentCallPorts) { p.PendingIx = nil }},
 			{"Presence", func(p *UrgentCallPorts) { p.Presence = nil }},
 			{"PushResult", func(p *UrgentCallPorts) { p.PushResult = nil }},
-			{"RecordNotify", func(p *UrgentCallPorts) { p.RecordNotify = nil }},
-			{"RedactedNotice", func(p *UrgentCallPorts) { p.RedactedNotice = nil }},
-			{"ReviewCallLive", func(p *UrgentCallPorts) { p.ReviewCallLive = nil }},
-			{"Ringer", func(p *UrgentCallPorts) { p.Ringer = nil }},
-			{"SelfSpace", func(p *UrgentCallPorts) { p.SelfSpace = nil }},
-			{"ToolsChanged", func(p *UrgentCallPorts) { p.ToolsChanged = nil }},
-			{"TrackRedacts", func(p *UrgentCallPorts) { p.TrackRedacts = nil }},
+			{"RedactNotice", func(p *UrgentCallPorts) { p.RedactNotice = nil }},
+			{"SyncChannels", func(p *UrgentCallPorts) { p.SyncChannels = nil }},
 			{"WorkEvent", func(p *UrgentCallPorts) { p.WorkEvent = nil }},
 		}, func(p UrgentCallPorts) { NewUrgentCall(nonNilBase, nonNilRoutes, p) })
 		if NewUrgentCall(nonNilBase, nonNilRoutes, full) == nil {

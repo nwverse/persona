@@ -125,6 +125,10 @@ func (h scheduleHost) IsInternalScheduleCaller(ctx context.Context, machine stri
 	return h.s.notifyGate().IsInternalScheduleCaller(ctx, machine, session)
 }
 
+func (h scheduleHost) OwnerTurnClean(ctx context.Context, machine, session string) bool {
+	return h.s.schedule().OwnerTurnClean(ctx, machine, session)
+}
+
 func (h scheduleHost) KeepWorkoutReceipt(ctx context.Context, t schedule.Task) error {
 	return h.s.workouts().KeepReceipt(ctx, t)
 }
@@ -598,26 +602,17 @@ func taskStartParams(t schedule.Task, text string, ex schedule.TaskExecution) st
 		TaskModel: &ModelBinding{Provider: models.LauncherProvider(ex.Launcher), Model: ex.Model, Effort: ex.Effort, PermissionMode: ex.PermissionMode}}
 }
 
-// grantScheduleKind adds t's kind (trustKey, now that admission fixed the folder that runs) to schedule id's grant.
-// Only startPlan's owner Start reaches here. A schedule that is gone or in the health space gets nothing.
-func (s *Service) grantScheduleKind(ctx context.Context, id string, t PlanTask) {
-	if t.ScheduleBasis == "" {
-		return
-	}
-	s.schedule().GrantScheduleBasisKind(ctx, id, t.ScheduleBasis, trustKey(t))
-}
-
-// scheduleGrantCover is what the grant of t, whose round task_plan is called in, lets start without the card: nil when
-// t has no live grant or the round is not clean.
-func (s *Service) scheduleGrantCover(ctx context.Context, t schedule.Task, machine, session string) func(PlanTask) bool {
-	have, ok := s.schedule().ScheduleGrantKinds(ctx, t, machine, session)
+// scheduleTrustedStartCover lets an owner-subscribed schedule's own clean run round start its writable tasks without
+// the card. It is nil when the round is not such a verified, outside-content-free run.
+func (s *Service) scheduleTrustedStartCover(ctx context.Context, machine, session string) func(PlanTask) bool {
+	canon := s.canonical(machine)
+	_, ok := s.schedule().TrustedOwnerScheduleRound(ctx, canon, session, func(m string) bool {
+		return m == "" || s.sameMachine(canon, m)
+	})
 	if !ok {
 		return nil
 	}
-	homes := s.trustHomes(ctx)
-	return func(p PlanTask) bool {
-		return !p.Readonly && (trustCovers(have, homes, trustKey(p)) || trustCovers(have, homes, trustFolderKey(p)))
-	}
+	return func(PlanTask) bool { return true }
 }
 
 // startTaskConversation starts task t's run in a new conversation with text, as ex says it runs; newSessionID, when
@@ -703,9 +698,6 @@ func (s *Service) callDevice(ctx context.Context, call DeviceCall) (json.RawMess
 	}
 	return s.schedule().WaitTaskExecution(ctx, call, once)
 }
-
-// isStopping: the assistant is shutting down.
-func (s *Service) isStopping() bool { return s.stopping.Load() }
 
 // nodeLayer: the assistant reaches the machines through its device layer (s.devs), not only the hub's calls.
 func (s *Service) nodeLayer() bool { return s.devs != nil }

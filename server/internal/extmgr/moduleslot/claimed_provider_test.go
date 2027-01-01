@@ -1,10 +1,12 @@
 package moduleslot_test
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr/moduleslot"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
@@ -214,6 +216,48 @@ func TestDeclaredProvider(t *testing.T) {
 	for _, id := range []string{"health", "unknown"} {
 		if got := moduleslot.DeclaredProvider(id); got != (assistantwire.IntegrationModuleProvider{}) {
 			t.Fatalf("DeclaredProvider(%q) = %+v, want zero", id, got)
+		}
+	}
+}
+
+func TestInstalledProviderModule(t *testing.T) {
+	if m, ok := moduleslot.InstalledProviderModule("imessage"); !ok || m.ID != "imessage" || len(m.Contributions) != 1 || m.Contributions[0] != "connectors/imessage" {
+		t.Fatalf("InstalledProviderModule(imessage) = (%+v, %v)", m, ok)
+	}
+
+	// Register a retired built-in provider contract like modules/all does, and restore afterward.
+	saved := make(map[string]extension.RetiredBuiltin)
+	for _, id := range extension.RetiredBuiltinIDs() {
+		manifest, _ := extension.RetiredBuiltinManifest(id)
+		evidence, _ := extension.RetiredBuiltinEvidence(id)
+		entry := extension.NewRetiredBuiltin(manifest, evidence...)
+		if contribs, ok := extension.RetiredModuleContributions(id); ok {
+			entry = entry.WithModuleContributions(contribs...)
+		}
+		saved[id] = entry
+	}
+	t.Cleanup(func() { extension.SetRetiredBuiltins(saved, nil) })
+
+	extension.SetRetiredBuiltins(map[string]extension.RetiredBuiltin{
+		"github": extension.NewRetiredBuiltin(json.RawMessage(`{"id":"github"}`)).WithModuleContributions("connectors/github"),
+		"plain":  extension.NewRetiredBuiltin(json.RawMessage(`{"id":"plain"}`)),
+	}, nil)
+
+	m, ok := moduleslot.InstalledProviderModule("github")
+	if !ok || m.ID != "github" || m.RequiresHTTP || len(m.Contributions) != 1 || m.Contributions[0] != "connectors/github" {
+		t.Fatalf("InstalledProviderModule(github) = (%+v, %v)", m, ok)
+	}
+	withConnector := &extension.Manifest{
+		ID:          "github",
+		Contributes: map[string]json.RawMessage{"connectors": json.RawMessage(`[{"id":"github","name":"GitHub","capabilities":["status"]}]`)},
+	}
+	withoutConnector := &extension.Manifest{ID: "github", Contributes: map[string]json.RawMessage{}}
+	if !moduleslot.ProvidesModule(m, withConnector) || moduleslot.ProvidesModule(m, withoutConnector) {
+		t.Fatalf("ProvidesModule(github) did not gate on connectors/github")
+	}
+	for _, id := range []string{"", "unknown", "health", "plain"} {
+		if got, ok := moduleslot.InstalledProviderModule(id); ok || got.ID != "" {
+			t.Fatalf("InstalledProviderModule(%q) = (%+v, %v), want zero/false", id, got, ok)
 		}
 	}
 }

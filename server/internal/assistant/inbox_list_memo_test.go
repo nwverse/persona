@@ -35,7 +35,7 @@ func memoItems(now time.Time) []*record.InboxItem {
 			Translations: map[string]*InboxTranslation{"en": {Subject: "S", Preview: "P", Text: "body", Of: "uid9"}, "ja": {Subject: "old", Of: "uid1"}}},
 		{ID: "gh-1", Source: "github", Kind: "pr", Title: "Fix", Last: "n1", Tier: record.TierFYI,
 			Connector: &InboxConnector{Thread: "t", Tags: []connector.Tag{{Key: connector.TagRepo, Value: "r", Name: "repo"}}},
-			Chain:     []record.InboxChainEntry{{Kind: record.ChainConcluded, Text: "done"}}, Handoffs: []InboxHandoff{{SessionID: "s", Op: "op"}}},
+			Chain:     []record.InboxChainEntry{{Kind: record.ChainConcluded, Text: "done"}}, Handoffs: []assistantwire.InboxHandoff{{SessionID: "s", Op: "op"}}},
 		{ID: "done-1", Source: "mail", Kind: record.KindMail, Title: "filed", Last: "u1", DoneAt: &done, DoneBy: "user"},
 		{ID: "gone-1", Source: "mail", Kind: record.KindMail, Title: "filed long ago", Last: "u2", DoneAt: &old, DoneBy: "user"},
 	}
@@ -201,11 +201,11 @@ func TestInboxChangesAreListedBeforeTheirSave(t *testing.T) {
 				listed()
 			}
 			out, err := h.Service.replyInboxAs(context.Background(), it.ID, "looked", "")
-			if err != nil || out.DoneAt != nil || !chained(ChainSent, "")(out) {
+			if err != nil || out.DoneAt != nil || !chained(record.ChainSent, "")(out) {
 				t.Fatalf("the reply: %v, %+v", err, out)
 			}
 			return listed()
-		}, chained(ChainSent, "")},
+		}, chained(record.ChainSent, "")},
 		{"event moved by a group append", func(t *testing.T, h *inboxHub, c *replyRacingConnector, it *record.InboxItem, listed func() record.InboxItem) record.InboxItem {
 			listed()
 			moved := thing("b", time.Now())
@@ -217,7 +217,7 @@ func TestInboxChangesAreListedBeforeTheirSave(t *testing.T) {
 			listed()
 			h.Service.handoffAgentStarted(&handoffStart{item: it.ID}, "m1", "sess-handed", "look into it")
 			return listed()
-		}, chained(ChainAgent, "sess-handed")},
+		}, chained(record.ChainAgent, "sess-handed")},
 		{"event's conversation being started", func(t *testing.T, h *inboxHub, c *replyRacingConnector, it *record.InboxItem, listed func() record.InboxItem) record.InboxItem {
 			// Like a handling pass, own starts while observing them; collection can now queue a pass with the twin off.
 			h.Service.inbox.handing.Lock()

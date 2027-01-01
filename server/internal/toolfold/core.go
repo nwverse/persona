@@ -154,7 +154,6 @@ type Input struct {
 	peerComm     bool            // this SceneAgent session has active peer/communication context (keeps agent_communication direct)
 	leader       bool            // this session is a direction leader (legacy leader supplement)
 	guide        bool            // the Work Guide lab is active for this reply
-	cleanRound   bool            // this is a clean scheduled grant round
 	deferring    bool            // legacy rule: the caller's deferring flag after load_all clearing
 }
 
@@ -192,9 +191,6 @@ func WithLeader(on bool) Option { return func(in *Input) { in.leader = on } }
 
 // WithGuide sets the active Work Guide marking.
 func WithGuide(on bool) Option { return func(in *Input) { in.guide = on } }
-
-// WithCleanRound marks a clean scheduled grant round.
-func WithCleanRound(on bool) Option { return func(in *Input) { in.cleanRound = on } }
 
 // WithDeferring sets the legacy caller deferring flag (after load_all clearing, as the old loop used).
 func WithDeferring(on bool) Option { return func(in *Input) { in.deferring = on } }
@@ -363,8 +359,7 @@ func applySpecialCases(name string, eager bool, in Input, active bool) bool {
 // workGuideMark is the migrated WorkGuideTool expression.
 func workGuideMark(name string, in Input) bool {
 	return in.guide &&
-		(slices.Contains(WorkGuideTools, name) || (in.taskKernel && slices.Contains(TaskKernelToolNames, name))) &&
-		!(in.cleanRound && (name == "task_plan" || GrantSafeTools[name]))
+		(slices.Contains(WorkGuideTools, name) || (in.taskKernel && slices.Contains(TaskKernelToolNames, name)))
 }
 
 // coveredSizes sums per-tool definition bytes and reports whether every name has a positive measured size. The

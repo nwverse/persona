@@ -46,3 +46,20 @@ func TestLateEarlierProcessDoesNotClearTheLaterExitError(t *testing.T) {
 		t.Fatalf("the current process's own turn did not clear the error: %q", row.TurnError)
 	}
 }
+
+func TestLateFailureAfterBothProcessesExit(t *testing.T) {
+	s := seatAt(nil, "reader")
+	old, next := appServer("conv", "one"), appServer("conv", "two")
+	s.Publish(old)
+	s.Publish(next)
+	old.WaitedFor()
+	next.WaitedFor()
+	s.DetachReaped(next)
+	s.DetachReaped(old)
+	if s.owner.Session("conv") != nil || !s.owner.RememberExitError("conv", next, NewExitError("next", "", 0, "")) {
+		t.Fatal("current exit was not retained")
+	}
+	if s.owner.RememberExitError("conv", old, NewExitError("late", "", 0, "")) || !s.owner.ExitErrorCurrent("conv", "next") {
+		t.Fatal("the late exit overwrote its successor after both processes exited")
+	}
+}

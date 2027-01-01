@@ -123,6 +123,8 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 			if err := c.TrustBoundaryHook(ctx, n.codexBoundaryCommand(link.Key), cwd, config); err != nil {
 				return err
 			}
+		} else if !c.Process().StartedWith().Visitor && !c.Process().StartedWith().Guest && !execution.IsRouter() && c.Process().Origin() != originInbox && n.commandLink().HasCommandGates(ctx) {
+			c.TrustGateHook(ctx, n.codexBoundaryCommand(link.Key), cwd, config)
 		}
 		if mainCodex {
 			nodekit.DefaultMainToolOutput(ctx, cwd, config, c.Call)
@@ -265,6 +267,9 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 		n.loadCodexModels(ctx, c)
 	}
 	c.TellGates(sessionID) // larkCheck records what it confirmed under this id: the addresses stand for it from now on
+	if native && c.Process().NativeCodexGateEligible() && !execution.IsRouter() && n.assistantOrigin(sessionID) != originInbox && !n.sessionFlags().Visitor(sessionID) && !n.sessionFlags().Router(sessionID) {
+		n.commandLink().Proxy().MarkGateTools(sessionID)
+	}
 	return nil
 }
 
@@ -316,9 +321,7 @@ type assistantCodexSend struct{ n *Node }
 var _ nodeassistant.CodexEffects = assistantCodexSend{}
 
 func (e assistantCodexSend) TurnBegins(p *nodeassistant.Process) {
-	e.n.mu.Lock()
 	e.n.processes.ClearExitErrorByProcess(p)
-	e.n.mu.Unlock()
 }
 
 func (e assistantCodexSend) StageImages(p *nodeassistant.Process, text string, images []proto.Image) (string, []string, error) {
@@ -385,7 +388,7 @@ func (e assistantCodexSend) Started(p *nodeassistant.Process, at time.Time, turn
 
 // codexCompacted: Codex compacted the thread; the user's compaction, if one was running, is done.
 func (n *Node) codexCompacted(c *nodeassistant.CodexConn) {
-	n.contextCompacted(c.Process().ID()) // the snapshots it had seen were summarized away (assistant_context.go)
+	n.processes.ContextCompacted(n.recoveryRecords(), newUUID, c.Process().ID()) // the snapshots it had seen were summarized away (assistant_context.go)
 	manual := c.Process().CodexCompactionEnded()
 	c.CompactedInTurn(manual) // whether it made room, the next request says (assistant_codex_compaction_loop.go)
 	if manual {

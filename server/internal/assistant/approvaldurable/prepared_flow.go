@@ -4,7 +4,6 @@ package approvaldurable
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -145,14 +144,9 @@ func (v Prepared) Publish(ctx context.Context, ix proto.Interaction, op approval
 			ix.Resumable = true
 		}
 	}
-	if burst := v.burst.ObserveBurst(ctx, ix); burst.Tripped() {
-		if res, ok := burst.FailClosedResolution(ix); ok {
-			v.p.Durable().Finish(ctx, ix, durable, db.PreparedApprovalCancelled)
-			v.burst.NoteCardBurstTripped(ix, burst)
-			return errors.New(res.Message) //nolint:err113 // fixed product message
-		}
-	} else if note := burst.CoalesceNote(); note != "" {
-		ix.Reason = strings.TrimSpace(ix.Reason + " " + note)
+	// Repeated cards are coalesced and noticed; they are never auto-denied on the owner's behalf (#51797).
+	if burst := v.burst.ObserveBurst(ctx, ix); burst.CoalesceNote() != "" {
+		ix.Reason = strings.TrimSpace(ix.Reason + " " + burst.CoalesceNote())
 	}
 	var waitingUntil time.Time
 	if ix.Resumable && durable != nil {

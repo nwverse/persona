@@ -29,14 +29,13 @@ import (
 )
 
 type taskTestConn struct {
-	mu             sync.Mutex
-	owner          Owner
-	policy         execpolicy.PolicyStore
-	resident       *Resident
-	state          *record.Store
-	hub            map[string]recordtest.Row
-	recoveryClosed bool
-	notifyCount    int
+	mu          sync.Mutex
+	owner       Owner
+	policy      execpolicy.PolicyStore
+	resident    *Resident
+	state       *record.Store
+	hub         map[string]recordtest.Row
+	notifyCount int
 }
 
 func newTaskTestConn(t *testing.T, res *Resident) *taskTestConn {
@@ -71,12 +70,7 @@ func (c *taskTestConn) ownerOf(p *Process) *taskTestConn {
 func (c *taskTestConn) commitTasks(p *Process, change TaskChange) {
 	for here := false; !here; {
 		o := c.ownerOf(p)
-		here = o.state.CommitProcessTasks(p.ID(), func(recorded bool) (recordwire.AssistantLaunch, []string, bool, bool) {
-			o.mu.Lock()
-			tasks, save, applied := o.seat().ChangeTasks(p, change, recorded, o.recoveryClosed)
-			o.mu.Unlock()
-			return LaunchOf(p, p.ID()), tasks, save, applied
-		})
+		here = o.seat().CommitTasks(o.state, p, change)
 	}
 }
 
@@ -101,7 +95,7 @@ func (c *taskTestConn) clearTasks(id string) {
 
 func (c *taskTestConn) handOver() {
 	c.mu.Lock()
-	c.recoveryClosed = true
+	c.owner.CloseRecovery()
 	c.seat().HandOver()
 	c.mu.Unlock()
 }
@@ -116,7 +110,7 @@ func (c *taskTestConn) takeOver() []*Process {
 func (c *taskTestConn) takeStoppedTasks() (stopped []recordwire.AssistantLaunch) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.recoveryClosed {
+	if c.owner.RecoveryClosed() {
 		return nil
 	}
 	for id, p := range c.seat().TakeStopped() {
@@ -602,8 +596,7 @@ func TestTaskWritesFollowTheProcessOwner(t *testing.T) {
 			},
 			LetGo: func() {
 				cur().mu.Lock()
-				p := cur().owner.Take(threadID)
-				cur().seat().Forget(p, false)
+				cur().seat().Take(threadID)
 				cur().mu.Unlock()
 			},
 			Clear: func() { cur().clearTasks(threadID) },

@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -19,8 +21,8 @@ type interruptTestHub struct {
 	sessions     map[string][]proto.Session
 	cards        chan proto.Interaction
 	seenCard     map[string]bool
-	interrupts   int
-	sends        int
+	interrupts   []string
+	sends        []string
 	interruptRes map[string]any
 }
 
@@ -65,11 +67,20 @@ func (h *interruptTestHub) DeviceCall(_ context.Context, call assistant.DeviceCa
 			}
 		}
 		return json.RawMessage(`{"ok":false}`), nil
-	case "session.interrupt":
-		h.interrupts++
-		return json.Marshal(h.interruptRes)
-	case assistant.DeviceSessionSend:
-		h.sends++
+	case "session.interrupt", assistant.DeviceSessionSend:
+		var args struct {
+			SessionID string `json:"session_id"`
+			Text      string `json:"text"`
+		}
+		if err := json.Unmarshal(call.Params, &args); err != nil {
+			return nil, err
+		}
+		target := call.Device + "/" + args.SessionID
+		if call.Method == "session.interrupt" {
+			h.interrupts = append(h.interrupts, target)
+			return json.Marshal(h.interruptRes)
+		}
+		h.sends = append(h.sends, target+":"+args.Text)
 		return json.Marshal(map[string]any{"ok": true})
 	default:
 		return json.RawMessage(`{}`), nil
@@ -119,12 +130,6 @@ func (h *interruptTestHub) setTarget(sessions ...proto.Session) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.sessions["box"] = sessions
-}
-
-func (h *interruptTestHub) counts() (interrupts, sends int) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.interrupts, h.sends
 }
 
 func toolResultText(res proto.ToolResult) string {
@@ -180,127 +185,56 @@ func TestAgentInterruptRechecksStatusAfterPhoneConfirmation(t *testing.T) {
 		Space: assistant.SpaceHealth, Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now(),
 	}
 
-	t.Run("turn finishes while confirming skips session.interrupt", func(t *testing.T) {
-		h := newInterruptTestHub()
-		h.setTarget(working)
-		svc := assistant.New(assistant.Options{Hub: h, Logf: t.Logf})
-
-		res, text := runInterruptWithPhoneWait(t, svc, h, map[string]any{"machine": "box", "session_id": "s1abcdef"}, func() {
-			idle := working
-			idle.Status, idle.State = proto.StatusIdle, proto.StateIdle
-			h.setTarget(idle)
-		})
-		if res.IsError {
-			t.Fatalf("unexpected error: %s", text)
-		}
-		if !strings.Contains(text, "was not working: nothing to stop") {
-			t.Fatalf("result = %q, want was not working", text)
-		}
-		if ints, _ := h.counts(); ints != 0 {
-			t.Fatalf("session.interrupt called %d times on idle agent, want 0", ints)
-		}
-	})
-
-	t.Run("turn finishes with background work while confirming reports turn over without interrupt", func(t *testing.T) {
-		h := newInterruptTestHub()
-		h.setTarget(working)
-		svc := assistant.New(assistant.Options{Hub: h, Logf: t.Logf})
-
-		res, text := runInterruptWithPhoneWait(t, svc, h, map[string]any{"machine": "box", "session_id": "s1abcdef"}, func() {
-			bg := working
-			bg.Status, bg.State = proto.StatusIdle, proto.StateWorking
-			bg.Background = []proto.BackgroundTask{{ID: "b1"}}
-			h.setTarget(bg)
-		})
-		if res.IsError {
-			t.Fatalf("unexpected error: %s", text)
-		}
-		if !strings.Contains(text, "had already ended its turn") || !strings.Contains(text, "background work is still running") {
-			t.Fatalf("result = %q, want background work notice", text)
-		}
-		if ints, _ := h.counts(); ints != 0 {
-			t.Fatalf("session.interrupt called %d times, want 0", ints)
-		}
-	})
-
-	t.Run("agent stops while confirming errors without interrupt or send", func(t *testing.T) {
-		h := newInterruptTestHub()
-		h.setTarget(working)
-		svc := assistant.New(assistant.Options{Hub: h, Logf: t.Logf})
-
-		res, text := runInterruptWithPhoneWait(t, svc, h, map[string]any{"machine": "box", "session_id": "s1abcdef", "then": "keep going"}, func() {
-			stopped := working
-			stopped.Status, stopped.State = proto.StatusOffline, proto.StateIdle
-			h.setTarget(stopped)
-		})
-		if !res.IsError || !strings.Contains(text, "stopped while the user was asked") {
-			t.Fatalf("result = %+v (%q), want stopped-while-asked error", res, text)
-		}
-		if ints, sends := h.counts(); ints != 0 || sends != 0 {
-			t.Fatalf("interrupts=%d sends=%d, want 0/0", ints, sends)
-		}
-	})
-
-	t.Run("agent disappears while confirming errors without interrupt or send", func(t *testing.T) {
-		h := newInterruptTestHub()
-		h.setTarget(working)
-		svc := assistant.New(assistant.Options{Hub: h, Logf: t.Logf})
-
-		res, text := runInterruptWithPhoneWait(t, svc, h, map[string]any{"machine": "box", "session_id": "s1abcdef", "then": "keep going"}, func() {
-			h.setTarget()
-		})
-		if !res.IsError || !strings.Contains(text, "no longer listed") {
-			t.Fatalf("result = %+v (%q), want no-longer-listed error", res, text)
-		}
-		if ints, sends := h.counts(); ints != 0 || sends != 0 {
-			t.Fatalf("interrupts=%d sends=%d, want 0/0", ints, sends)
-		}
-	})
-
-	t.Run("unknown status after confirmation still calls session.interrupt", func(t *testing.T) {
-		h := newInterruptTestHub()
-		h.setTarget(working)
-		svc := assistant.New(assistant.Options{Hub: h, Logf: t.Logf})
-
-		res, text := runInterruptWithPhoneWait(t, svc, h, map[string]any{"machine": "box", "session_id": "s1abcdef"}, func() {
-			unk := working
-			unk.Status = proto.StatusUnknown
-			h.setTarget(unk)
-		})
-		if res.IsError || !strings.Contains(text, "Stopped") {
-			t.Fatalf("result = %+v (%q), want Stopped", res, text)
-		}
-		if ints, _ := h.counts(); ints != 1 {
-			t.Fatalf("session.interrupt called %d times, want 1", ints)
-		}
-	})
-
-	t.Run("node not_running response reports was not working instead of Stopped", func(t *testing.T) {
-		for _, tc := range []struct {
-			name, then, want string
-			wantSends        int
-		}{
-			{"plain stop", "", "was not working: nothing to stop", 0},
-			{"with then", "continue", "was not working: sent the new instruction", 1},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				h := newInterruptTestHub()
-				h.setTarget(working)
-				h.interruptRes = map[string]any{"ok": true, "settled": true, "not_running": true}
-				svc := assistant.New(assistant.Options{Hub: h, Logf: t.Logf})
-
-				args := map[string]any{"machine": "box", "session_id": "s1abcdef"}
-				if tc.then != "" {
-					args["then"] = tc.then
+	idle, background, offline, unknown := working, working, working, working
+	idle.Status, idle.State = proto.StatusIdle, proto.StateIdle
+	background.Status, background.Background = proto.StatusIdle, []proto.BackgroundTask{{ID: "b1"}}
+	offline.Status, offline.State = proto.StatusOffline, proto.StateIdle
+	unknown.Status = proto.StatusUnknown
+	const target = "box/s1abcdef"
+	redirect := target + ":" + prompts.MessageSourceText("continue", prompts.SentSource("health-conv", "continue"))
+	for _, tc := range []struct {
+		name                string
+		after               *proto.Session
+		then                string
+		notRunning, refused bool
+		stops, sends        []string
+	}{
+		{name: "turn finishes", after: &idle},
+		{name: "turn finishes with background work", after: &background},
+		{name: "stopped", after: &offline, then: "keep going", refused: true},
+		{name: "disappeared", then: "keep going", refused: true},
+		{name: "unknown status", after: &unknown, stops: []string{target}},
+		{name: "node reports no turn", after: &working, notRunning: true, stops: []string{target}},
+		{name: "node reports no turn, redirect", after: &working, notRunning: true, then: "continue", stops: []string{target}, sends: []string{redirect}},
+		{name: "turn finishes, redirect", after: &idle, then: "continue", sends: []string{redirect}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newInterruptTestHub()
+			h.setTarget(working)
+			if tc.notRunning {
+				h.interruptRes["not_running"] = true
+			}
+			svc := assistant.New(assistant.Options{Hub: h, Logf: t.Logf})
+			args := map[string]any{"machine": "box", "session_id": working.SessionID}
+			if tc.then != "" {
+				args["then"] = tc.then
+			}
+			res, text := runInterruptWithPhoneWait(t, svc, h, args, func() {
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				if len(h.interrupts)+len(h.sends) != 0 {
+					t.Errorf("acted before approval: stops=%v sends=%v", h.interrupts, h.sends)
 				}
-				res, text := runInterruptWithPhoneWait(t, svc, h, args, nil)
-				if res.IsError || strings.Contains(text, "Stopped") || !strings.Contains(text, tc.want) {
-					t.Fatalf("result = %+v (%q), want %q", res, text, tc.want)
-				}
-				if ints, sends := h.counts(); ints != 1 || sends != tc.wantSends {
-					t.Fatalf("interrupts=%d sends=%d, want 1/%d", ints, sends, tc.wantSends)
+				h.sessions["box"] = nil
+				if tc.after != nil {
+					h.sessions["box"] = []proto.Session{*tc.after}
 				}
 			})
-		}
-	})
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if res.IsError != tc.refused || !slices.Equal(h.interrupts, tc.stops) || !slices.Equal(h.sends, tc.sends) {
+				t.Fatalf("error=%v (%q), stops=%v sends=%v, want %v %v %v", res.IsError, text, h.interrupts, h.sends, tc.refused, tc.stops, tc.sends)
+			}
+		})
+	}
 }

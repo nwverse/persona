@@ -14,59 +14,75 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps/moduleholdtest"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// The flags of modules approved installed extensions supply (#16254, Report.Modules): the hub takes them from the
-// default manager's report only, while that manager is connected and its hello carries the modules marker.
-
-// helloManager makes a connection of manager id current, its hello announcing features.
 func helloManager(t *testing.T, h *Hub, id string, features ...string) *busConn {
 	t.Helper()
-	raw, err := json.Marshal(map[string]any{"id": id, "features": features})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var p busPresence
-	if err := json.Unmarshal(raw, &p); err != nil {
-		t.Fatal(err)
-	}
-	c := &busConn{ident: db.BusIdentity{ID: id, Role: bus.RoleManager}, presence: p, peer: rpc.New("h", io.Discard)}
+	c := &busConn{ident: db.BusIdentity{ID: id, Role: bus.RoleManager}, presence: busPresence{ID: id, Features: slices.Clone(features)}, peer: rpc.New("h", io.Discard), helloed: make(chan struct{})}
 	h.bus.mu.Lock()
-	if h.bus.current == nil {
-		h.bus.current = map[string]*busConn{}
-	}
-	h.bus.current[id] = c
+	putEntry(&h.bus.current, id, c)
 	h.bus.mu.Unlock()
 	return c
 }
 
-// managerGone drops manager id's current connection.
 func managerGone(h *Hub, id string) {
 	h.bus.mu.Lock()
 	delete(h.bus.current, id)
 	h.bus.mu.Unlock()
 }
 
-// reportFrom hands the hub c's extensions.report, as the bus does.
 func reportFrom(t *testing.T, h *Hub, c *busConn, r extwire.Report) {
 	t.Helper()
-	raw, err := json.Marshal(r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	busEvents[extwire.EventReport](h, c, raw)
+	moduleholdtest.AcceptReport(t, r, func(raw json.RawMessage) { busEvents[extwire.EventReport](h, c, raw) })
 }
 
 func volcReport(on bool) extwire.Report {
 	return extwire.Report{Features: []string{"example_feed"}, Modules: []extwire.ModuleProvider{{ID: "volc", On: on}}}
 }
 
-// wantFeatures fails unless the hub's features carry each of has and none of hasNot.
 func wantFeatures(t *testing.T, step string, got []string, has, hasNot []string) {
 	t.Helper()
 	moduleholdtest.WantFeatures(t, step, got, has, hasNot)
+}
+
+func TestRealtimeHelloAwaitsManager(t *testing.T) {
+	h := newTestHub(t)
+	h.bus.idents = newMemManagerStore()
+	h.bus.initialHello.Configure(true, h.defaultOwnerOrErr, h.managerStore(), h.liveManagerHello)
+	srv := httptest.NewServer(h.routes())
+	t.Cleanup(func() { srv.Close(); waitHubWorkers(t, h) })
+	moduleholdtest.CheckStartupHello(t, moduleholdtest.HubHarness{BaseURL: srv.URL, Client: srv.Client(), Token: h.cfg.Token,
+		BusTokens: map[string]string{assistantwire.AssistantID: busToken(t, h, assistantwire.AssistantID, "Primary")}})
+}
+
+func TestRealtimeHelloReadinessTransitions(t *testing.T) {
+	moduleholdtest.CheckReadinessTransitions(t, func(t *testing.T, promotion bool, persist func(context.Context, string, *db.BusIdentity) error) moduleholdtest.ReadinessTransition[principal] {
+		h := newTestHub(t)
+		h.bus.idents = &busSeenCtxStore{managerStore: newMemManagerStore(), onSee: persist}
+		busToken(t, h, "m-ready", "Ready")
+		c := helloManager(t, h, "m-ready", "modules", "module.recording")
+		h.bus.initialHello.Configure(true, h.defaultOwnerOrErr, h.managerStore(), h.liveManagerHello)
+		if promotion {
+			managerGone(h, c.ident.ID)
+			requireNoError(t, h.busAccept(t.Context(), c, busPresence{probation: true, writerEpoch: 2, Features: c.presence.Features}))
+			requireNoError(t, h.managerStore().PutSetting(t.Context(), federation.ManagerDefaultKey, c.ident.ID))
+			h.ownersChanged()
+		}
+		return moduleholdtest.ReadinessTransition[principal]{Admission: h.clientAdmission(), Principal: principal{Role: roleFull}, Cleanup: func() { managerGone(h, c.ident.ID) }, Change: func() error {
+			if err := h.managerStore().PutSetting(t.Context(), federation.ManagerDefaultKey, c.ident.ID); err != nil {
+				return err
+			}
+			if promotion {
+				_, err := h.handleManagerHandover(t.Context(), c, assistantwire.ManagerHandover{Phase: assistantwire.HandoverPhaseConfirmed, Epoch: 2})
+				return err
+			}
+			h.ownersChanged()
+			return nil
+		}}
+	})
 }
 
 func TestManagerOfflineModuleHelloHold(t *testing.T) {
@@ -89,9 +105,7 @@ func TestManagerOfflineModuleHelloHold(t *testing.T) {
 	})
 }
 
-// Without the modules marker in the default manager's hello (an older manager) the report's modules are ignored, as
-// are another manager's and an id the host does not list; with it, an approved provider adds its flag, and one that
-// is off removes the built-in module's flag of that id (the installed provider decides) but no other module's.
+// Only approved default-manager providers with a modules marker can override their own listed module.
 func TestReportedModulesNeedMarker(t *testing.T) {
 	h := newTestHub(t)
 	t.Cleanup(func() { waitHubWorkers(t, h) })
@@ -138,8 +152,7 @@ func TestReportedModulesGoneWhileManagerOffline(t *testing.T) {
 	}
 }
 
-// A manager that reconnects has its providers' flags from the report the hub kept until it reports again (BusUp
-// sends a new one): the first features after the hello are not missing them, and the new report then decides.
+// Reconnect uses the retained provider report until the manager sends a replacement.
 func TestReportedModulesSurviveManagerReconnect(t *testing.T) {
 	h := newTestHub(t)
 	t.Cleanup(func() { waitHubWorkers(t, h) })
@@ -155,8 +168,7 @@ func TestReportedModulesSurviveManagerReconnect(t *testing.T) {
 	wantFeatures(t, "back, provider on", h.features(), []string{"modules", "module.volc"}, nil)
 }
 
-// A restarted hub reads the assistant's last report back (loadExtReport): the providers' flags are there from the
-// manager's first hello, before its next report.
+// Restart restores provider flags before the next report (loadExtReport).
 func TestReportedModulesSurviveHubRestart(t *testing.T) {
 	ctx := context.Background()
 	store := newMeshStore()
@@ -181,37 +193,24 @@ func TestReportedModulesSurviveHubRestart(t *testing.T) {
 	wantFeatures(t, "restarted, manager's hello", restarted.features(), []string{"modules", "module.volc"}, nil)
 }
 
-// A node's configuration carries the same flags as the apps' hello (hub_features), the providers' included, read when
-// the node connects.
+// Node configuration and client hello carry identical provider-aware features.
 func TestNodeHubFeaturesCarryReportedModules(t *testing.T) {
 	h := newTestHub(t)
 	t.Cleanup(func() { waitHubWorkers(t, h) })
 	m := newMachine(h, MachineConfig{ID: "computer"})
-	nodeFeatures := func() []string {
-		t.Helper()
-		reply := h.machineConnected(context.Background(), m, time.Now())
-		var features []string
-		if err := json.Unmarshal(reply.Configure["hub_features"], &features); err != nil {
-			t.Fatal(err)
-		}
-		if !slices.Equal(features, h.features()) {
-			t.Fatalf("node features %v differ from the hello's %v", features, h.features())
-		}
-		return features
-	}
-	a := helloManager(t, h, assistantwire.AssistantID, "modules", "module.volc")
-	reportFrom(t, h, a, volcReport(true))
-	wantFeatures(t, "provider on", nodeFeatures(), []string{"modules", "module.volc"}, nil)
-	reportFrom(t, h, a, volcReport(false))
-	wantFeatures(t, "provider off", nodeFeatures(), []string{"modules"}, []string{"module.volc"})
+	moduleholdtest.CheckNodeModuleFeatures(t,
+		func(features ...string) *busConn { return helloManager(t, h, assistantwire.AssistantID, features...) },
+		func(c *busConn, on bool) { reportFrom(t, h, c, volcReport(on)) },
+		func() json.RawMessage {
+			return h.machineConnected(context.Background(), m, time.Now()).Configure["hub_features"]
+		}, h.features)
 }
 
 func TestReportedModulesCarryVoice(t *testing.T)    { checkReportedModule(t, "voice") }
 func TestReportedModulesCarryIMessage(t *testing.T) { checkReportedModule(t, "imessage") }
 func TestOfficeReportedModule(t *testing.T)         { checkReportedModule(t, "office") }
 
-// The installed provider decides the same wire flag with or without a built-in. Uninstalling
-// restores the manager's original flags. wantFeatures also rejects duplicate flags.
+// Providers override built-ins; uninstall restores the original flags without duplicates.
 func checkReportedModule(t *testing.T, id extwire.ModuleID) {
 	t.Helper()
 	h := newTestHub(t)

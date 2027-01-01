@@ -77,6 +77,12 @@ SHADOW_SYMBOLS = {
     "persona_core_project_input_clip": "tool input C replay",
     "Java_persona_core_rustcore_NativeBridge_projectRewindEdit": "rewind and edit replay",
     "persona_core_project_rewind_edit": "rewind and edit C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectGraphLayout": "graph layout replay",
+    "persona_core_project_graph_layout": "graph layout C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectMinutesWait": "minutes wait replay",
+    "persona_core_project_minutes_wait": "minutes wait C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectPromptCache": "prompt cache replay",
+    "persona_core_project_prompt_cache": "prompt cache C replay",
     "Java_persona_core_rustcore_NativeBridge_projectTodoCounts": "filed to-do counts replay",
     "persona_core_project_todo_counts": "filed to-do counts C replay",
     "Java_persona_core_rustcore_NativeBridge_projectPrefScope": "preference scope replay",
@@ -89,6 +95,10 @@ SHADOW_SYMBOLS = {
     "Java_persona_core_rustcore_NativeBridge_displayAnswer": "answer shadow",
     "Java_persona_core_rustcore_NativeBridge_sync": "sync shadow",
     "persona_core_sync": "sync C entry point",
+    "Java_persona_core_rustcore_NativeBridge_projectAgentBots": "agent bots replay",
+    "persona_core_project_agent_bots": "agent bots C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectAttention": "attention replay",
+    "persona_core_project_attention": "attention C replay",
 }
 
 
