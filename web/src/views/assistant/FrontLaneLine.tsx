@@ -38,7 +38,7 @@ export function FrontLaneLine({ conversation, ...message }: FrontLaneAnswer & { 
   return (
     <div data-testid={lead ? "front-lane-lead" : "front-lane-answer"} className="flex flex-col gap-3">
       <div className="flex justify-end pl-10">
-        <div className="whitespace-pre-wrap rounded-[18px] bg-user-bubble px-4 py-2.5 [overflow-wrap:anywhere]">{said}</div>
+        <div className="whitespace-pre-wrap rounded-card bg-user-bubble px-4 py-2.5 [overflow-wrap:anywhere]">{said}</div>
       </div>
       {lead ? (
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-label text-ink-2" aria-live="polite">
