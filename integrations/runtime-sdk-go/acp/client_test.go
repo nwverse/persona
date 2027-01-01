@@ -1261,3 +1261,481 @@ func TestPeerEOFThenCloseDrainsQueuedNotifications(t *testing.T) {
 		t.Fatalf("delivered notifications = %v, want [1 2]", got)
 	}
 }
+
+func TestNotificationsOrderedBeforeIncomingRequest(t *testing.T) {
+	pp := newPipePair(t)
+
+	const preCount = 5
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	reqStarted := make(chan []int, 1)
+	releaseReq := make(chan struct{})
+	postReceived := make(chan int, 1)
+
+	var (
+		mu   sync.Mutex
+		seqs []int
+	)
+	client, err := acp.NewClient(pp.transport, acp.Options{
+		OnNotification: func(method string, params json.RawMessage) {
+			var p struct {
+				Seq int `json:"seq"`
+			}
+			if err := json.Unmarshal(params, &p); err != nil {
+				return
+			}
+			if p.Seq == 0 {
+				close(firstStarted)
+				<-releaseFirst
+			}
+			mu.Lock()
+			seqs = append(seqs, p.Seq)
+			mu.Unlock()
+			if p.Seq == preCount {
+				postReceived <- p.Seq
+			}
+		},
+		OnRequest: func(ctx context.Context, method string, params json.RawMessage) (any, *acp.RPCError) {
+			mu.Lock()
+			snap := append([]int(nil), seqs...)
+			mu.Unlock()
+			reqStarted <- snap
+			<-releaseReq
+			return acp.RequestPermissionResult{
+				Outcome: acp.PermissionOutcome{Outcome: "selected", OptionID: "allow"},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	// Read peer response to the incoming request so client write never blocks.
+	peerRespCh := make(chan peerEnvelope, 1)
+	go func() {
+		sc := bufio.NewScanner(pp.peerIn)
+		if sc.Scan() {
+			var env peerEnvelope
+			if err := json.Unmarshal(sc.Bytes(), &env); err == nil {
+				peerRespCh <- env
+			}
+		}
+	}()
+
+	// 1. Send notification 0 and pause inside its callback.
+	writePeerLine(t, pp.peerOut, nil, peerEnvelope{
+		JSONRPC: "2.0",
+		Method:  acp.MethodSessionUpdate,
+		Params:  json.RawMessage(`{"seq":0}`),
+	})
+	select {
+	case <-firstStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first notification")
+	}
+
+	// 2. Send remaining pre-request notifications followed immediately by an
+	//    incoming permission request. Because io.Pipe is synchronous, returning
+	//    from writePeerLine guarantees readLoop has read the request line.
+	for i := 1; i < preCount; i++ {
+		note, _ := json.Marshal(map[string]int{"seq": i})
+		writePeerLine(t, pp.peerOut, nil, peerEnvelope{
+			JSONRPC: "2.0",
+			Method:  acp.MethodSessionUpdate,
+			Params:  note,
+		})
+	}
+	writePeerLine(t, pp.peerOut, nil, peerEnvelope{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`101`),
+		Method:  acp.MethodRequestPermission,
+		Params:  json.RawMessage(`{"sessionId":"sess-1"}`),
+	})
+
+	// 3. OnRequest must not start while earlier notifications are still draining.
+	select {
+	case snap := <-reqStarted:
+		t.Fatalf("OnRequest ran before prior notifications drained; saw seqs=%v", snap)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// 4. Unblock notification 0; OnRequest must observe all prior notifications.
+	close(releaseFirst)
+	select {
+	case snap := <-reqStarted:
+		if len(snap) != preCount {
+			t.Fatalf("OnRequest observed %d notifications (%v), want %d", len(snap), snap, preCount)
+		}
+		for i := range preCount {
+			if snap[i] != i {
+				t.Fatalf("OnRequest observed notification[%d] = %d, want %d", i, snap[i], i)
+			}
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnRequest")
+	}
+
+	// 5. While OnRequest is blocked awaiting approval, subsequent notifications
+	//    must still be delivered concurrently.
+	postNote, _ := json.Marshal(map[string]int{"seq": preCount})
+	writePeerLine(t, pp.peerOut, nil, peerEnvelope{
+		JSONRPC: "2.0",
+		Method:  acp.MethodSessionUpdate,
+		Params:  postNote,
+	})
+	select {
+	case seq := <-postReceived:
+		if seq != preCount {
+			t.Fatalf("post-request notification seq = %d, want %d", seq, preCount)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for notification while OnRequest was blocked")
+	}
+
+	close(releaseReq)
+	select {
+	case resp := <-peerRespCh:
+		if string(resp.ID) != "101" || resp.Error != nil {
+			t.Fatalf("unexpected permission response: %+v", resp)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for peer permission response")
+	}
+}
+
+func TestCloseInsideOnNotificationWithQueuedIncomingRequestDoesNotDeadlock(t *testing.T) {
+	pp := newPipePair(t)
+
+	var (
+		client      *acp.Client
+		notifyCount atomic.Int32
+		reqCount    atomic.Int32
+	)
+	firstStarted := make(chan struct{})
+	allowClose := make(chan struct{})
+	closeReturned := make(chan error, 1)
+	onCloseCh := make(chan error, 1)
+
+	var err error
+	client, err = acp.NewClient(pp.transport, acp.Options{
+		OnNotification: func(method string, params json.RawMessage) {
+			if notifyCount.Add(1) == 1 {
+				close(firstStarted)
+				<-allowClose
+				closeReturned <- client.Close()
+			}
+		},
+		OnRequest: func(ctx context.Context, method string, params json.RawMessage) (any, *acp.RPCError) {
+			reqCount.Add(1)
+			return map[string]any{"ok": true}, nil
+		},
+		OnClose: func(err error) {
+			onCloseCh <- err
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	writePeerLine(t, pp.peerOut, nil, peerEnvelope{
+		JSONRPC: "2.0",
+		Method:  acp.MethodSessionUpdate,
+		Params:  json.RawMessage(`{"seq":0}`),
+	})
+	select {
+	case <-firstStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first notification")
+	}
+
+	// Send a second notification and an incoming request so readLoop blocks in
+	// waitNotificationsDrained() before startRequest().
+	writePeerLine(t, pp.peerOut, nil, peerEnvelope{
+		JSONRPC: "2.0",
+		Method:  acp.MethodSessionUpdate,
+		Params:  json.RawMessage(`{"seq":1}`),
+	})
+	writePeerLine(t, pp.peerOut, nil, peerEnvelope{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`202`),
+		Method:  acp.MethodRequestPermission,
+		Params:  json.RawMessage(`{"sessionId":"sess-1"}`),
+	})
+
+	// Trigger Close() inside OnNotification while readLoop is waiting on the
+	// incoming-request barrier.
+	close(allowClose)
+
+	select {
+	case err := <-closeReturned:
+		if err != nil {
+			t.Fatalf("Close inside OnNotification returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("deadlock: Close inside OnNotification with queued incoming request did not return")
+	}
+
+	select {
+	case err := <-onCloseCh:
+		if !errors.Is(err, acp.ErrClosed) {
+			t.Fatalf("OnClose err = %v, want ErrClosed", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnClose")
+	}
+
+	if notifyCount.Load() != 1 {
+		t.Fatalf("OnNotification called %d times, want 1", notifyCount.Load())
+	}
+	if reqCount.Load() != 0 {
+		t.Fatalf("OnRequest called %d times after Close, want 0", reqCount.Load())
+	}
+}
+
+func TestNotificationQueueBackpressureCountAndOrderedDrain(t *testing.T) {
+	pp := newPipePair(t)
+
+	const total = 600
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	onCloseCh := make(chan error, 1)
+
+	var (
+		mu   sync.Mutex
+		seqs []int
+	)
+	client, err := acp.NewClient(pp.transport, acp.Options{
+		OnNotification: func(method string, params json.RawMessage) {
+			var p struct {
+				Seq int `json:"seq"`
+			}
+			if err := json.Unmarshal(params, &p); err != nil {
+				return
+			}
+			if p.Seq == 0 {
+				close(firstStarted)
+				<-releaseFirst
+			}
+			mu.Lock()
+			seqs = append(seqs, p.Seq)
+			mu.Unlock()
+		},
+		OnClose: func(err error) {
+			onCloseCh <- err
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	pad := strings.Repeat("a", 1024)
+	sentCh := make(chan int, total)
+	writerDone := make(chan error, 1)
+	go func() {
+		for i := range total {
+			params, _ := json.Marshal(struct {
+				Seq int    `json:"seq"`
+				Pad string `json:"pad"`
+			}{Seq: i, Pad: pad})
+			line, _ := json.Marshal(peerEnvelope{
+				JSONRPC: "2.0",
+				Method:  acp.MethodSessionUpdate,
+				Params:  params,
+			})
+			if _, err := pp.peerOut.Write(append(line, '\n')); err != nil {
+				writerDone <- err
+				return
+			}
+			sentCh <- i + 1
+		}
+		_ = pp.peerOut.Close()
+		writerDone <- nil
+	}()
+
+	select {
+	case <-firstStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first notification")
+	}
+
+	// Wait until the peer writer stalls on read-loop backpressure.
+	var stalledAt int
+	stallTimer := time.NewTimer(150 * time.Millisecond)
+	defer stallTimer.Stop()
+	for {
+		select {
+		case n := <-sentCh:
+			stalledAt = n
+			if !stallTimer.Stop() {
+				select {
+				case <-stallTimer.C:
+				default:
+				}
+			}
+			stallTimer.Reset(150 * time.Millisecond)
+		case <-stallTimer.C:
+			goto stalled
+		}
+	}
+stalled:
+	if stalledAt < 256 || stalledAt >= total {
+		t.Fatalf("expected peer writes to stall on notification queue backpressure; stalledAt=%d total=%d", stalledAt, total)
+	}
+
+	// Release OnNotification; all buffered and backpressured notifications must
+	// drain in strict arrival order with zero loss.
+	close(releaseFirst)
+
+	select {
+	case err := <-writerDone:
+		if err != nil {
+			t.Fatalf("peer writer failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for peer writer to finish after releasing backpressure")
+	}
+
+	select {
+	case err := <-onCloseCh:
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("OnClose err = %v, want io.EOF", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for OnClose")
+	}
+
+	mu.Lock()
+	got := append([]int(nil), seqs...)
+	mu.Unlock()
+	if len(got) != total {
+		t.Fatalf("delivered %d notifications, want %d", len(got), total)
+	}
+	for i := range total {
+		if got[i] != i {
+			t.Fatalf("notification[%d] = %d, want %d", i, got[i], i)
+		}
+	}
+}
+
+func TestNotificationQueueByteLimitBackpressureAndCloseNoDeadlock(t *testing.T) {
+	pp := newPipePair(t)
+
+	// Each payload is 512 KiB; 48 messages (~24 MiB) is well below the 256-item
+	// count cap but well above the 16 MiB byte cap, while keeping each frame
+	// fast to unmarshal under -race so the stall timer reliably detects queue
+	// backpressure rather than per-frame JSON scanning latency.
+	const total = 48
+	var (
+		client      *acp.Client
+		notifyCount atomic.Int32
+	)
+	firstStarted := make(chan struct{})
+	triggerClose := make(chan struct{})
+	closeReturned := make(chan error, 1)
+	onCloseCh := make(chan error, 1)
+
+	var err error
+	client, err = acp.NewClient(pp.transport, acp.Options{
+		OnNotification: func(method string, params json.RawMessage) {
+			if notifyCount.Add(1) == 1 {
+				close(firstStarted)
+				<-triggerClose
+				closeReturned <- client.Close()
+			}
+		},
+		OnClose: func(err error) {
+			onCloseCh <- err
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	bigLine, err := json.Marshal(peerEnvelope{
+		JSONRPC: "2.0",
+		Method:  acp.MethodSessionUpdate,
+		Params:  json.RawMessage(`{"pad":"` + strings.Repeat("x", 512<<10) + `"}`),
+	})
+	if err != nil {
+		t.Fatalf("marshal big notification: %v", err)
+	}
+	bigLine = append(bigLine, '\n')
+
+	sentCh := make(chan int, total)
+	writerExited := make(chan struct{})
+	go func() {
+		defer close(writerExited)
+		for i := range total {
+			if _, err := pp.peerOut.Write(bigLine); err != nil {
+				return
+			}
+			sentCh <- i + 1
+		}
+	}()
+
+	select {
+	case <-firstStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first large notification")
+	}
+
+	var stalledAt int
+	stallTimer := time.NewTimer(400 * time.Millisecond)
+	defer stallTimer.Stop()
+	for {
+		select {
+		case n := <-sentCh:
+			stalledAt = n
+			if !stallTimer.Stop() {
+				select {
+				case <-stallTimer.C:
+				default:
+				}
+			}
+			stallTimer.Reset(400 * time.Millisecond)
+		case <-stallTimer.C:
+			goto stalled
+		}
+	}
+stalled:
+	// Byte cap is 16 MiB (31 queued 512 KiB items + 1 active + 1 blocked in enqueueNotification).
+	if stalledAt < 31 || stalledAt >= total {
+		t.Fatalf("expected large notification writes to stall on byte limit; stalledAt=%d total=%d", stalledAt, total)
+	}
+
+	// Calling Close() from inside OnNotification while readLoop is blocked in
+	// enqueueNotification() must unblock readLoop and return promptly.
+	close(triggerClose)
+
+	select {
+	case err := <-closeReturned:
+		if err != nil {
+			t.Fatalf("Close inside OnNotification while queue full returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("deadlock: Close inside OnNotification while notifyQueue was full did not return")
+	}
+
+	select {
+	case err := <-onCloseCh:
+		if !errors.Is(err, acp.ErrClosed) {
+			t.Fatalf("OnClose err = %v, want ErrClosed", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnClose")
+	}
+
+	select {
+	case <-writerExited:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for peer writer goroutine to exit after Close")
+	}
+
+	if notifyCount.Load() != 1 {
+		t.Fatalf("OnNotification called %d times after Close, want 1", notifyCount.Load())
+	}
+}

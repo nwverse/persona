@@ -27,6 +27,12 @@ const (
 	// received from an ACP peer (16 MiB).
 	DefaultMaxLineBytes = 16 << 20
 
+	// defaultMaxNotifyQueueLen and defaultMaxNotifyQueueBytes bound the
+	// pending notification queue so a slow OnNotification callback applies
+	// backpressure to the read loop instead of buffering unboundedly.
+	defaultMaxNotifyQueueLen   = 256
+	defaultMaxNotifyQueueBytes = DefaultMaxLineBytes
+
 	// JSON-RPC 2.0 standard error codes.
 	CodeParseError     = -32700
 	CodeInvalidRequest = -32600
@@ -166,12 +172,14 @@ type Options struct {
 	// values default to DefaultMaxLineBytes (16 MiB).
 	MaxLineBytes int
 	// OnNotification handles peer → client JSON-RPC notifications in arrival
-	// order on a dedicated goroutine, so callbacks may safely call Client.Close
+	// order on a dedicated goroutine with bounded queuing (applying read-loop
+	// backpressure when full), so callbacks may safely call Client.Close
 	// without deadlocking the read loop.
 	OnNotification NotificationHandler
 	// OnRequest handles peer → client bidirectional JSON-RPC requests. Each
-	// incoming request runs in its own goroutine so waiting on user approval
-	// never blocks reading subsequent notifications or responses.
+	// incoming request starts after any earlier notifications have completed
+	// and runs in its own goroutine so waiting on user approval never blocks
+	// reading subsequent notifications or responses.
 	OnRequest RequestHandler
 	// OnClose is invoked once after the read loop exits and any queued
 	// notifications have completed, with the terminal error (io.EOF on clean
@@ -215,6 +223,7 @@ type Client struct {
 	notifyMu     sync.Mutex
 	notifyCond   *sync.Cond
 	notifyQueue  []notifyItem
+	notifyBytes  int
 	notifyBusy   bool
 	notifyClosed bool
 	notifyDrop   bool
@@ -374,6 +383,7 @@ func (c *Client) dispatch(msg rpcMessage) {
 	hasID := len(msg.ID) > 0 && string(bytes.TrimSpace(msg.ID)) != "null"
 	switch {
 	case msg.Method != "" && hasID:
+		c.waitNotificationsDrained()
 		c.startRequest(msg)
 	case msg.Method != "":
 		if c.onNotify != nil {
@@ -401,11 +411,27 @@ func (c *Client) dispatch(msg rpcMessage) {
 	}
 }
 
+func notifyItemBytes(method string, params json.RawMessage) int {
+	return len(method) + len(params)
+}
+
+func (c *Client) notifyQueueFull(itemBytes int) bool {
+	if len(c.notifyQueue) == 0 {
+		return false
+	}
+	return len(c.notifyQueue) >= defaultMaxNotifyQueueLen || c.notifyBytes+itemBytes > defaultMaxNotifyQueueBytes
+}
+
 func (c *Client) enqueueNotification(method string, params json.RawMessage) {
+	itemBytes := notifyItemBytes(method, params)
 	c.notifyMu.Lock()
+	for !c.notifyClosed && !c.notifyDrop && c.notifyQueueFull(itemBytes) {
+		c.notifyCond.Wait()
+	}
 	if !c.notifyClosed && !c.notifyDrop {
 		c.notifyQueue = append(c.notifyQueue, notifyItem{method: method, params: params})
-		c.notifyCond.Signal()
+		c.notifyBytes += itemBytes
+		c.notifyCond.Broadcast()
 	}
 	c.notifyMu.Unlock()
 }
@@ -416,6 +442,14 @@ func (c *Client) dropPendingNotifications() {
 	}
 	c.notifyMu.Lock()
 	c.notifyDrop = true
+	for _, item := range c.notifyQueue {
+		if item.barrier != nil {
+			close(item.barrier)
+		}
+	}
+	c.notifyQueue = nil
+	c.notifyBytes = 0
+	c.notifyCond.Broadcast()
 	c.notifyMu.Unlock()
 }
 
@@ -430,7 +464,7 @@ func (c *Client) waitNotificationsDrained() {
 	}
 	barrier := make(chan struct{})
 	c.notifyQueue = append(c.notifyQueue, notifyItem{barrier: barrier})
-	c.notifyCond.Signal()
+	c.notifyCond.Broadcast()
 	c.notifyMu.Unlock()
 
 	select {
@@ -466,6 +500,10 @@ func (c *Client) callbackLoop() {
 		if len(c.notifyQueue) == 0 {
 			c.notifyQueue = nil
 		}
+		if item.barrier == nil {
+			c.notifyBytes -= notifyItemBytes(item.method, item.params)
+		}
+		c.notifyCond.Broadcast()
 		drop := c.notifyDrop
 		if item.barrier == nil && !drop && c.onNotify != nil {
 			c.notifyBusy = true
