@@ -62,6 +62,8 @@ SIGNATURES = {
     "coreProjectDeepLinks": [("input", "string")],
     "coreProjectSideFold": [("input", "string")],
     "coreProjectCardActions": [("input", "string")],
+    "coreProjectLinkRouting": [("input", "string")],
+    "coreProjectPermissionTitle": [("input", "string")],
     "coreProjectModelNames": [("input", "string")],
     "coreProjectFileKinds": [("input", "string")],
     "coreProjectCountsViews": [("input", "string")],

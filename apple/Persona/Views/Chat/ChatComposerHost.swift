@@ -55,7 +55,7 @@ struct Composer: View, Equatable {
     let key: SessionKey
     var status: SessionStatus
     var assistantPlaceholder: String {
-        if shell?.phoneChats == true, shellChat {
+        if (shell?.phoneChats == true || model.usesPhoneChats), shellChat {
             return key == model.assistantMain
                 ? String(localized: "Message \(model.assistantTitleName) [Phone Chats]")
                 : String(localized: "Send a message [Phone Chats]")

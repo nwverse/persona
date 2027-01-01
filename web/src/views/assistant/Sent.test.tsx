@@ -9,6 +9,7 @@ import { type FeedItem } from "../../lib/feed";
 import { closePanel } from "../../lib/panel";
 import { refresh } from "../../lib/store";
 import { loadMarkdown } from "../../ui/MarkdownOnDemand";
+import { preloadAfterPaint } from "../after-paint";
 import { SentLine, sentPreview } from "./Sent";
 import en from "../../i18n/locales/en/assistant-tasks.json";
 import ja from "../../i18n/locales/ja/assistant-tasks.json";
@@ -34,7 +35,9 @@ const click = (el: Element | null) => act(async () => {
   await vi.dynamicImportSettled();
 });
 
-beforeAll(() => loadMarkdown());
+beforeAll(async () => {
+  await Promise.all([loadMarkdown(), preloadAfterPaint()]);
+});
 
 beforeEach(async () => {
   vi.stubGlobal(

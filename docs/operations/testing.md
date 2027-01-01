@@ -152,15 +152,17 @@ The image and Release publisher additionally retains `push` for **`v*` release t
 No branch push or PR starts it. The issue-link Action also requires explicit dispatch from the default branch with a PR number.
 
 The `changes`, `guards` and scripts jobs avoid `fetch-depth: 0` (which would download every remote branch and tag, including
-every screenshot branch). `changes` (**Manual path selection**) uses a shallow `fetch-depth: 2` treeless (`filter: tree:0`)
-non-cone sparse checkout of `/scripts/ci/` and `/scripts/mock/mock_domains.py` and fetches only the comparison base on demand
-via `scripts/ci/paths.py --fetch-base` (expanding sparse-checkout to `/web/` and `/schema/` only when auto-selection needs
-`web_inputs()`). `guards` (**Manual repository guards**) uses a shallow `fetch-depth: 20` checkout plus
-`paths.py --fetch-base --fetch-full-range`, while the scripts shards use `fetch-depth: 20` plus a
-targeted `paths.py --print-base --fetch-base --base origin/main` step so standalone branch dispatches still resolve
-`git merge-base HEAD origin/main` (#11489, #12753, #50730, #51342). Orchestration-only jobs (`CI required` and
-`android / Android exact-source result`) use single-file treeless shallow sparse checkouts (`fetch-depth: 1`, `filter: tree:0`)
-for `/scripts/ci/required.py` and `/scripts/ci/android_result.py`, and the Android result job downloads run-bound lane receipts
+every screenshot branch). `changes` (**Manual path selection**) performs a filter-free shallow `depth=2` non-cone sparse
+checkout of `/scripts/ci/` and `/scripts/mock/mock_domains.py` directly via `git` (bypassing `actions/checkout@v4`'s
+implicit `--filter=blob:none` on sparse checkouts, which otherwise triggers Git 2.56 promisor local-link repacking against
+the runner's local alternates mirror, #52459) and fetches only the comparison base on demand via `scripts/ci/paths.py --fetch-base`
+(expanding sparse-checkout to `/web/` and `/schema/` from local alternates only when auto-selection needs `web_inputs()`).
+`guards` (**Manual repository guards**) uses a shallow `fetch-depth: 20` checkout plus `paths.py --fetch-base --fetch-full-range`,
+while the scripts shards use `fetch-depth: 20` plus a targeted `paths.py --print-base --fetch-base --base origin/main` step
+so standalone branch dispatches still resolve `git merge-base HEAD origin/main` (#11489, #12753, #50730, #51342).
+Orchestration-only jobs (`CI required` and `android / Android exact-source result`) use single-file treeless shallow sparse
+checkouts (`fetch-depth: 1`, `filter: tree:0`) for `/scripts/ci/required.py` and `/scripts/ci/android_result.py` (at depth 1
+there are no parent links into the alternates mirror), and the Android result job downloads run-bound lane receipts
 concurrently with `actions/download-artifact@v4`. Git fetches a blob a check reads at the base when it asks for it, without a token (checkout has dropped it by then; the
 repository is public). One such fetch is quick; a new check there that reads many old files one at a time (`git blame`, `git log -p`
 over a long range) would wait on each, so it belongs in a job with a full checkout. A fetch can also fail, and then `git show` and
