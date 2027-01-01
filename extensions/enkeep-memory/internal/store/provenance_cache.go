@@ -10,7 +10,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 )
 
-const CurrentProvenanceCacheVersion = 1
+const CurrentProvenanceCacheVersion = 2
 
 // ProvenanceChange records before/after JSON snapshots of one modified entry or rule.
 type ProvenanceChange struct {

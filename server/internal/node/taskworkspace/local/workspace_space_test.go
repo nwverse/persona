@@ -31,7 +31,7 @@ func TestSpaceWorkspaceSiblingIsolationReuseAndClaudeAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	host := newA2Host(home, state)
-	svc := New(&State{}, home, state, nil, false, host)
+	svc := newTestService(&State{}, home, state, nil, false, host)
 	req := nodeproto.SpaceWorkspaceRequest{
 		TodoID: "todo_space123", Slug: "example-space", SpaceDir: space, TargetSubpath: "trips",
 		Categories: []string{"health"}, CategoriesKnown: true,
@@ -118,7 +118,7 @@ func TestSpaceWorkspaceRejectsForeignSpaceAndControlSubpaths(t *testing.T) {
 		}
 	}
 	host := newA2Host(home, state)
-	svc := New(&State{}, home, state, nil, false, host)
+	svc := newTestService(&State{}, home, state, nil, false, host)
 	base := nodeproto.SpaceWorkspaceRequest{TodoID: "todo_space123", Slug: "example-space", SpaceDir: own, DryRun: true}
 	for _, sub := range []string{".space/history", ".claude/settings.json", "CLAUDE.md", "AGENTS.md", "../private"} {
 		req := base
@@ -167,7 +167,7 @@ func TestSpaceLaunchContextIgnoresForgedReceiptOutsideManagedTree(t *testing.T) 
 		t.Fatal(err)
 	}
 	host := newA2Host(home, state)
-	svc := New(&State{}, home, state, nil, false, host)
+	svc := newTestService(&State{}, home, state, nil, false, host)
 	settings, dirs, err := svc.ApplySpaceClaudeLaunch(context.Background(), host, host.spaceSettings(), "claude", project, "", nil)
 	if err != nil || settings != "" || len(dirs) != 0 {
 		t.Fatalf("ordinary project accepted a forged Space receipt: settings=%q dirs=%v err=%v", settings, dirs, err)
@@ -193,7 +193,7 @@ func TestSpaceWorkspaceSymlinkedHomeAndExternalSymlinkRejection(t *testing.T) {
 	linkSpace := filepath.Join(linkState, "tracks", "example-space")
 
 	host := newA2Host(linkHome, linkState)
-	svc := New(&State{}, linkHome, linkState, nil, false, host)
+	svc := newTestService(&State{}, linkHome, linkState, nil, false, host)
 	req := nodeproto.SpaceWorkspaceRequest{
 		TodoID: "todo_symhome1", Slug: "example-space", SpaceDir: linkSpace, TargetSubpath: "notes",
 		Categories: []string{"finance"}, CategoriesKnown: true,
@@ -267,7 +267,7 @@ func TestSpaceClaudeLaunchPreservesExternalAliasLauncherSettings(t *testing.T) {
 
 	host := newA2Host(home, state)
 	host.launcherOwn = map[string]string{"gateway-alias": ownPath}
-	svc := New(&State{}, home, state, nil, false, host)
+	svc := newTestService(&State{}, home, state, nil, false, host)
 	created, err := svc.PrepareSpace(context.Background(), host, nodeproto.SpaceWorkspaceRequest{
 		TodoID: "todo_alias1", Slug: "example-space", SpaceDir: space,
 		Categories: []string{"health"}, CategoriesKnown: true,
