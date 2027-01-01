@@ -8,7 +8,6 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/revision"
-	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -68,41 +67,22 @@ func (s *Service) ViewRecheckBatch(machines map[string]bool, gen, writes uint64)
 	}
 }
 
-func (s *Service) classifyTodoViews(p todoProjection, whole bool) (map[string]revision.ListedClass, map[string]time.Time, map[string]bool) {
-	return taskview.ClassifyViews(p.facts, p.views, whole, func(i int) (assistantwire.TaskSummary, bool, time.Time, *[32]byte) {
+// todoViewsSeen holds the views of p against what the apps were told and says whether one reads differently.
+func (s *Service) todoViewsSeen(gen, writes uint64, p todoProjection, ids map[string]bool, moves ...uint64) bool {
+	return commitTodoViews(s, gen, writes, p, false, ids, moves...)
+}
+
+func commitTodoViews(s *Service, gen, writes uint64, p todoProjection, seedOnly bool, ids map[string]bool, moves ...uint64) bool {
+	// Compute expensive task fingerprints before taking the publication locks.
+	listed, next, skipped := taskview.ClassifyViews(p.facts, p.views, !seedOnly && ids == nil, func(i int) (assistantwire.TaskSummary, bool, time.Time, *[32]byte) {
 		if i >= len(p.tasks) {
 			return assistantwire.TaskSummary{}, false, time.Time{}, nil
 		}
 		t := &p.tasks[i]
 		// A source check can lapse without changing the to-do's phase or section.
 		return t.summary, t.listed || t.own, t.nextChangeAt, &t.fingerprint
-	}, p.historical, func(c projection.Class, fp [32]byte, at time.Time) revision.ListedClass {
-		return revision.NewListedClass(c, fp, at)
-	})
-}
-
-// todoViewsSeen holds the views of p, worked out from to-dos read while gen pushes had gone out, against what the
-// apps were told, and says whether one reads differently: the caller tells them again. ids are the to-dos p was
-// worked out for, whose next_change_at replace those kept (one p no longer has is dropped); nil: p is every to-do, and
-// its replace them all. A write can precede its settled push, so the commit checks both versions under the owner's
-// view and publication locks.
-func (s *Service) todoViewsSeen(gen, writes uint64, p todoProjection, ids map[string]bool, moves ...uint64) bool {
-	// Compute expensive task fingerprints before taking the publication locks.
-	listed, next, skippedHistorical := s.classifyTodoViews(p, ids == nil)
-	if ids != nil {
-		return s.viewBook.CommitPartial(s, &s.revision, gen, writes, listed, next, ids, skippedHistorical, p.err != nil, p.taskListErr != nil)
-	}
-	if len(moves) > 0 {
-		return s.viewBook.CommitSeenAt(s, &s.revision, gen, writes, moves[0], listed, next, nil, p.err != nil, p.taskListErr != nil, s.todos.window.Enabled())
-	}
-	return s.viewBook.CommitSeen(s, &s.revision, gen, writes, listed, next, nil, p.err != nil, p.taskListErr != nil, s.todos.window.Enabled())
-}
-
-// todoViewsSeedStartup seeds v.told and v.next from a lightweight background recount when no full-list
-// snapshot exists yet for writes, without altering v.listed or triggering Differ.
-func (s *Service) todoViewsSeedStartup(gen, writes uint64, p todoProjection) {
-	listed, next, _ := s.classifyTodoViews(p, false)
-	s.viewBook.SeedStartupViews(s, &s.revision, gen, writes, listed, next, p.err != nil, p.taskListErr != nil)
+	}, p.historical, revision.NewListedClass)
+	return s.viewBook.Commit(s, &s.revision, gen, writes, listed, next, ids, skipped, p.err != nil, p.taskListErr != nil, s.todos.window.Enabled(), seedOnly, moves...)
 }
 
 // ---- the runs ----

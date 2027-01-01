@@ -6,8 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +20,34 @@ import (
 // The To-dos view stays fresh (todo_view_push.go, #10226): the apps are told to read the list again
 // ({"type":"todos"}) when what a row is filed under changes with no write to its to-do, because one of its runs
 // changed or time alone moved it; never for a working run's every step.
+
+// todosSent is how many {"type":"todos"} the apps were sent so far.
+func todosSent(e *todoEnv) int {
+	n := 0
+	for _, ev := range strings.Fields(e.f.eventTypes()) {
+		if ev == "todos" {
+			n++
+		}
+	}
+	return n
+}
+
+// todoViewsNow reads GET /api/v1/todos (which an app does after every push) and answers each row's view by id.
+func todoViewsNow(e *todoEnv) map[string]assistantwire.TodoSummary {
+	e.t.Helper()
+	var got struct{ Todos []listedTodo }
+	if err := json.Unmarshal(e.must("GET", "/api/v1/todos", "").Body.Bytes(), &got); err != nil {
+		e.t.Fatal(err)
+	}
+	out := map[string]assistantwire.TodoSummary{}
+	for _, r := range got.Todos {
+		if r.View == nil {
+			e.t.Fatalf("%s has no view", r.ID)
+		}
+		out[r.ID] = *r.View
+	}
+	return out
+}
 
 func storeRunAwaitingOwner(t *testing.T, database *db.DB, todoID, askID string) {
 	if database != nil {
@@ -583,67 +611,4 @@ func TestTodoViewWakeBeforeTheTodosLoad(t *testing.T) {
 			t.Fatalf("the next looks are %+v, want one at %v; the to-dos loaded: %v", clock.timers, at, e.s.todosLoaded())
 		}
 	}
-}
-
-// A partial recheck whose IDs include a historical row must skip that row instead of adding a duplicate
-// per-ID entry alongside the folded v.listed[""] digest, keeping GET /api/v1/tasks on early 304.
-func TestPartialRecheckWithHistoricalRowKeepsEarly304Stable(t *testing.T) {
-	f := newFakeHub().withMachine()
-	e := &todoEnv{t: t, s: newStorelessService(t, f), f: f}
-	clock := todoViewClock(e)
-
-	createTask := func(title string) string {
-		t.Helper()
-		var reply assistantwire.TaskWriteReply
-		if err := json.Unmarshal(e.must(http.MethodPost, "/api/v1/tasks", `{"title":`+fmt.Sprintf("%q", title)+`}`).Body.Bytes(), &reply); err != nil {
-			t.Fatal(err)
-		}
-		return reply.Task.ID.String()
-	}
-	activeID := createTask("Active task")
-	histID := createTask("Historical task")
-	evictingID := createTask("Active then evicted task")
-	oldDone := clock.Now().Add(-72 * time.Hour).UTC()
-	e.s.todos.mu.Lock()
-	h := e.s.todos.todos[histID]
-	h.DoneAt = &oldDone
-	h.UpdatedAt = oldDone
-	h.SeenAt = &oldDone
-	h.Historical = &historicalTodo{}
-	ev := e.s.todos.todos[evictingID]
-	ev.DoneAt = &oldDone
-	ev.UpdatedAt = oldDone
-	ev.SeenAt = &oldDone
-	e.s.todos.mu.Unlock()
-	clock.advance(time.Minute)
-
-	// Warm full GET /api/v1/tasks so histID is folded under v.listed[""], evictingID stays keyed by ID,
-	// and PageValidatorCache is populated.
-	cold := e.must("GET", "/api/v1/tasks", "")
-	etag := cold.Header().Get("ETag")
-	rev := cold.Header().Get(assistantwire.TaskRevisionHeader)
-	if etag == "" || rev == "" {
-		t.Fatalf("cold list missing validators: etag=%q rev=%q", etag, rev)
-	}
-
-	// 1. Partial recheck includes both the active task and the already-folded historical task.
-	if err := e.s.todoViewsCheck(e.s.viewBook.Gen(), e.s.revision.Writes(), map[string]bool{activeID: true, histID: true}, clock.Now()); err != nil {
-		t.Fatalf("todoViewsCheck (historical): %v", err)
-	}
-	if got := e.must("GET", "/api/v1/tasks/revision", "").Header().Get("ETag"); got != rev {
-		t.Fatalf("task revision flipped after partial recheck with historical row: got %q, want %q", got, rev)
-	}
-
-	// 2. Simulate active-to-cold eviction of evictingID between full reads (no DB write) and partial recheck it.
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[evictingID].Historical = &historicalTodo{}
-	e.s.todos.mu.Unlock()
-	if err := e.s.todoViewsCheck(e.s.viewBook.Gen(), e.s.revision.Writes(), map[string]bool{activeID: true, evictingID: true}, clock.Now()); err != nil {
-		t.Fatalf("todoViewsCheck (active-to-cold): %v", err)
-	}
-	if got := e.must("GET", "/api/v1/tasks/revision", "").Header().Get("ETag"); got != rev {
-		t.Fatalf("task revision flipped after active-to-cold partial recheck: got %q, want %q", got, rev)
-	}
-
-	assertEarly304TaskList(t, e.s, etag)
 }

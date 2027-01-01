@@ -253,7 +253,7 @@ func (s *Service) countTodosLight(ctx context.Context) error {
 		return p.err
 	}
 	applyTodoProjection(list, p)
-	s.todoViewsSeedStartup(gen, writes, p)
+	commitTodoViews(s, gen, writes, p, true, nil)
 	if p.taskListErr == nil && writes == s.revision.Writes() && gen == s.viewBook.Gen() {
 		counts := p.counts()
 		// Every excluded cold row is closed-for-good beyond LiveWindow with no live parent/dep/agent link, so it belongs strictly to Sections.Done.

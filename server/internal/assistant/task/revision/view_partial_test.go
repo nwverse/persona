@@ -328,3 +328,48 @@ func TestViewSeedStartupViewsPreservesFirstStartTellAtGenZero(t *testing.T) {
 		t.Fatal("second full CommitSeen at gen==0 must not repeat the startup tell")
 	}
 }
+
+func TestViewCommitDispatchesModes(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0).UTC()
+	v, h := newTestView(now)
+	h.loaded = true
+	book := &Book{}
+
+	classWorking := projection.ClassOf(assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseWorking})
+	classDone := projection.ClassOf(assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseDone})
+	classHist := projection.HistoryClass("cold")
+
+	// 1. seedOnly=true initializes v.told and v.next without populating v.listed or returning changed.
+	wakeAt := now.Add(5 * time.Minute)
+	if changed := v.Commit(h, book, v.Gen(), book.Writes(),
+		map[string]ListedClass{"a": NewListedClass(classWorking, [32]byte{1}, time.Time{})},
+		map[string]time.Time{"a": wakeAt}, nil, nil, false, false, false, true); changed {
+		t.Fatal("Commit(seedOnly=true) unexpectedly reported changed=true")
+	}
+	if v.listed != nil || !v.next["a"].Equal(wakeAt) {
+		t.Fatalf("Commit(seedOnly=true) state: listed=%+v next=%+v", v.listed, v.next)
+	}
+
+	// 2. Full commit with moves populates v.listed and records listedMoves.
+	v.MarkMachine(h, "mac")
+	moves := v.Moves()
+	v.Commit(h, book, v.Gen(), book.Writes(),
+		map[string]ListedClass{
+			"a": NewListedClass(classWorking, [32]byte{1}, time.Time{}),
+			"":  NewListedClass(classHist, [32]byte{2}, time.Time{}),
+		},
+		nil, nil, nil, false, false, true, false, moves)
+	if _, _, stale := v.TaskFingerprints(book, 0); stale {
+		t.Fatal("Commit(full, moves) did not record fresh listedMoves")
+	}
+
+	// 3. Partial commit skips historical rows and updates active rows.
+	if changed := v.Commit(h, book, v.Gen(), book.Writes(),
+		map[string]ListedClass{"a": NewListedClass(classDone, [32]byte{3}, time.Time{})},
+		nil, map[string]bool{"a": true, "cold": true}, map[string]bool{"cold": true}, false, false, true, false); !changed {
+		t.Fatal("Commit(partial) missed active transition")
+	}
+	if _, dup := v.listed["cold"]; dup {
+		t.Fatal("Commit(partial) inserted skipped historical row into v.listed")
+	}
+}

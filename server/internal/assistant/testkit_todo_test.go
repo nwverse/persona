@@ -2612,34 +2612,6 @@ func todoViewClock(e *todoEnv) *fakeClock {
 	return c
 }
 
-// todosSent is how many {"type":"todos"} the apps were sent so far.
-func todosSent(e *todoEnv) int {
-	n := 0
-	for _, ev := range strings.Fields(e.f.eventTypes()) {
-		if ev == "todos" {
-			n++
-		}
-	}
-	return n
-}
-
-// todoViewsNow reads GET /api/v1/todos (which an app does after every push) and answers each row's view by id.
-func todoViewsNow(e *todoEnv) map[string]assistantwire.TodoSummary {
-	e.t.Helper()
-	var got struct{ Todos []listedTodo }
-	if err := json.Unmarshal(e.must("GET", "/api/v1/todos", "").Body.Bytes(), &got); err != nil {
-		e.t.Fatal(err)
-	}
-	out := map[string]assistantwire.TodoSummary{}
-	for _, r := range got.Todos {
-		if r.View == nil {
-			e.t.Fatalf("%s has no view", r.ID)
-		}
-		out[r.ID] = *r.View
-	}
-	return out
-}
-
 // manyTodos is a manager holding n finished supervised tasks from the main conversation, each on a brief of its own,
 // except that every fourth one took over the one before it (two to-dos on one brief, a lineage of two steps). All its
 // times are fixed: the same n gives the same list, byte for byte.

@@ -203,6 +203,23 @@ func (v *View) Pushed(h Host) {
 	v.armWakeLocked(h)
 }
 
+// Commit dispatches a classified projection into SeedStartupViews (when seedOnly is true),
+// CommitPartial (when ids != nil), CommitSeenAt (when moves is provided), or CommitSeen.
+func (v *View) Commit(h Host, book *Book, gen, writes uint64, listed map[string]ListedClass, next map[string]time.Time,
+	ids, skippedHistorical map[string]bool, failed, taskFailed, windowEnabled, seedOnly bool, moves ...uint64) bool {
+	if seedOnly {
+		v.SeedStartupViews(h, book, gen, writes, listed, next, failed, taskFailed)
+		return false
+	}
+	if ids != nil {
+		return v.CommitPartial(h, book, gen, writes, listed, next, ids, skippedHistorical, failed, taskFailed)
+	}
+	if len(moves) > 0 {
+		return v.CommitSeenAt(h, book, gen, writes, moves[0], listed, next, nil, failed, taskFailed, windowEnabled)
+	}
+	return v.CommitSeen(h, book, gen, writes, listed, next, nil, failed, taskFailed, windowEnabled)
+}
+
 // CommitSeen holds the views worked out from to-dos read while gen pushes had gone out against what the apps were
 // told, and says whether one reads differently: the caller tells them again. listed and next are the classifier's
 // fresh maps; ids are the to-dos the projection was worked out for (nil means every to-do and replaces them all).
