@@ -23,7 +23,8 @@ class ProjectionReleaseCallSitesTest {
                 for (ref in listOf("persona/core/data/ProjectionAdapters", "persona/core/rustcore/RustCoreProjections",
                     "persona/core/data/ShadowEntriesAdapter", "persona/core/data/ShadowTriageAdapter",
                     "persona/core/data/ShadowDeepLinksAdapter", "persona/core/data/ShadowProjectionWorker",
-                    "persona/core/navigation/ShadowLinkDecisionKt", "shadowLinkDecision")) {
+                    "persona/core/navigation/ShadowLinkDecisionKt", "shadowLinkDecision",
+                    "persona/android/ui/ShellLinkProjectionKt", "observeShellLink")) {
                     assertFalse("$file -> $ref", code.contains(ref))
                 }
             }
