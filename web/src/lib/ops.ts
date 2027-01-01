@@ -49,10 +49,20 @@ const realClock: RetryClock = {
  * once it is back instead of landing in the box again), and `limit` again from when it is back. `run` must send the same op every time: the caller makes its
  * ids once, outside.
  */
-export async function untilDelivered<T>(run: () => Promise<T>, clock: RetryClock = realClock, limit = OP_RETRY_MS, offlineLimit = OP_OFFLINE_MS): Promise<T> {
+export async function untilDelivered<T>(
+  run: () => Promise<T>,
+  clock: RetryClock = realClock,
+  limit = OP_RETRY_MS,
+  offlineLimit = OP_OFFLINE_MS,
+  beforeRetry?: (lastError: unknown) => unknown | Promise<unknown>,
+): Promise<T> {
   const start = clock.now();
   let deadline = start + limit;
   let wasAway = false;
+  const check = async (e: unknown) => {
+    const stop = await beforeRetry?.(e);
+    if (stop !== undefined) throw stop;
+  };
   for (let n = 1; ; n++) {
     try {
       return await run();
@@ -62,6 +72,7 @@ export async function untilDelivered<T>(run: () => Promise<T>, clock: RetryClock
         if (n > 1 && e instanceof ApiError && e.code === "bot_blocked") e.body.delivered = "unknown";
         throw e;
       }
+      await check(e);
       const now = clock.now();
       const away = clock.online ? !clock.online() : false;
       if (away) deadline = Math.max(deadline, start + offlineLimit);
@@ -71,19 +82,26 @@ export async function untilDelivered<T>(run: () => Promise<T>, clock: RetryClock
       const left = deadline - now;
       if (left <= 0) throw e;
       await clock.wait(Math.min(opDelay(n), left));
+      await check(e);
     }
   }
 }
 
 /** A hub write with an op id (made here unless given), retried through a gap with that same id. */
-export function apiOp<T>(path: string, init: Parameters<typeof api>[1] & { opId?: string } = {}, clock?: RetryClock): Promise<T> {
-  const { opId = uuid(), ...rest } = init;
+export function apiOp<T>(
+  path: string,
+  init: Parameters<typeof api>[1] & { opId?: string; beforeRetry?: (lastError: unknown) => unknown | Promise<unknown> } = {},
+  clock?: RetryClock,
+): Promise<T> {
+  const { opId = uuid(), beforeRetry, ...rest } = init;
+  const retired = () => rest.isAuthContextCurrent && !rest.isAuthContextCurrent() ? new DOMException("Retired operation", "AbortError") : undefined;
   return untilDelivered(() => {
-    if (rest.isAuthContextCurrent && !rest.isAuthContextCurrent()) throw new DOMException("Retired operation", "AbortError");
+    const stop = retired();
+    if (stop) throw stop;
     const headers = new Headers(rest.headers);
     // an id made before #1651 (a message still in the outbox) is no UUID: the hub would refuse it; client_msg_id
     // still keeps a message from going twice
     if (isUUID(opId)) headers.set(OP_HEADER, opId);
     return api<T>(path, { ...rest, headers });
-  }, clock);
+  }, clock, OP_RETRY_MS, OP_OFFLINE_MS, (lastError) => retired() ?? beforeRetry?.(lastError));
 }

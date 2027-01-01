@@ -21,7 +21,6 @@ import { lazyPage, preloadPages } from "./lib/lazy-page";
 import type { ToastLiftProps } from "./ui/toast-lift";
 import { drawerA11y, focusBack, useDrawerDrag } from "./lib/drawer";
 import { focusPageFallback, pageOpener } from "./lib/page-focus";
-import { acceptHubs, rememberHub, takeHubs } from "./lib/hubs";
 import { hubToRemember } from "./lib/desktop-hub-rosters";
 import { holdImportLink, takeImportLink } from "./lib/import-link";
 import { stripBase } from "./lib/base";
@@ -39,8 +38,6 @@ import { href, inWorkView, navigate, onLinkClick, type Route, routePath, stripEx
 import { useActiveSplitDrag } from "./lib/split-drag";
 import { agentChatKey, noteChatShown, personaChatKey } from "./lib/recent-chats";
 import { ago, sessionTitle, shortPath } from "./lib/format";
-import { conversationTitle } from "./lib/conversations";
-import { setCurrentNavTitle } from "./lib/nav-stack";
 import type { Session } from "./lib/types";
 import { useTabLookup } from "./lib/tab-lookup";
 import { ConnectionPill } from "./views/ConnectionPill";
@@ -220,11 +217,15 @@ const linked = typeof window === "undefined" ? null : takeToken(window.location.
 if (linked) window.history.replaceState(window.history.state, "", linked.rest);
 
 // Switching from another hub's page hands its list of hubs over in the fragment (`#hubs=`, lib/hubs.ts): take it into
-// this browser's list and out of the address bar the same way.
-const carried = typeof window === "undefined" ? null : takeHubs(window.location.href);
-if (carried) {
-  acceptHubs(carried.hubs, carried.removed);
-  window.history.replaceState(window.history.state, "", carried.rest);
+// this browser's list and out of the address bar the same way, loading lib/hubs.ts only when `#hubs=` is actually present.
+if (typeof window !== "undefined" && /(?:^|[#&])hubs=/.test(window.location.hash)) {
+  const hrefAtBoot = window.location.href;
+  void import("./lib/hubs").then(({ acceptHubs, takeHubs }) => {
+    const carried = takeHubs(hrefAtBoot);
+    if (!carried) return;
+    acceptHubs(carried.hubs, carried.removed);
+    if (window.location.href === hrefAtBoot) window.history.replaceState(window.history.state, "", carried.rest);
+  }).catch(() => {});
 }
 
 // An opening at the root address shows the start page the user chose (lib/start-page.ts), before the first paint.
@@ -575,7 +576,10 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   const readOnlyExpiresAt = useStore((s) => s.readOnlyExpiresAt);
   // this hub goes on the list of hubs to switch between, under the name it gives itself
   const hubName = useStore((s) => s.hubName);
-  useEffect(() => void rememberHub(hubToRemember(), hubName), [hubName]);
+  useEffect(() => {
+    const target = hubToRemember();
+    void import("./lib/hubs").then(({ rememberHub }) => { rememberHub(target, hubName); }).catch(() => {});
+  }, [hubName]);
   // the conversation on the page: a session's (`/s/…`), or the pane a tab (`/t/…`) opens on
   const target = useStore((s) => pageTarget(s, route));
   const loaded = useStore((s) => s.loaded);
@@ -956,14 +960,6 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
     inWorkView(route) || route.name === "terminal" ? t("work-entry.title") : route.name === "shell" ? t("sidebar.nav_shell") : pane ? agentTitle || "Agent" : route.name === "persona" || route.name === "annual-review" ? "Persona" : route.name === "persona-new" ? t("app.title_new_chat") : route.name === "history" ? t("app.title_history") : route.name === "module" ? moduleTitle(route) ?? t("app.title_home") : route.name === "track" ? trackTitle || t("app.title_space") : route.name === "track-new" ? t("app.title_new_space") : route.name === "profile" ? t("app.title_profile") : route.name === "inbox" ? t("app.title_inbox") : route.name === "messages" ? t("app.title_messages") : route.name === "starred" ? t("starred.title") : route.name === "published" ? t("sidebar.nav_published")
       : route.name === "request" ? t("app.title_request") : route.name === "routines" ? t("app.title_routines") : route.name === "kb" ? t("app.title_kb") : route.name === "workspace-board" ? t("app.title_workspace_board") : route.name === "todos" ? t("app.title_todos") : route.name === "tasks" ? t("sidebar.nav_tasks") : route.name === "machines" ? t("app.title_machines") : route.name === "machine" ? titleMachine || t("app.title_machines") : route.name === "space" ? onMachineTitle(homeSpace ? t("lib-terminals.my_terminals") : route.space, titleMachine) : route.name === "settings" || route.name === "lark-oauth" ? t("app.title_settings") : route.name === "authorize-browser" ? t("app.title_authorize_browser")
       : route.name === "agents" ? t("app.title_agents") : route.name === "agent-list" ? "Agents" : route.name === "agent-new" ? t("sidebar.new_agent") : route.name === "agent-archives" ? t("app.title_agent_archives") : route.name === "compare" ? t("app.title_compare_runs") : route.name === "split" ? t("app.title_split") : route.name === "extension" ? extensionTitle || t("app.title_extension") : route.name === "ext-terminal" ? route.target : route.name === "subscriptions" ? t("app.title_subscriptions") : route.name === "review-center" ? t("app.title_reviews") : route.name === "not-found" ? t("app.title_not_found") : t("app.title_home");
-  // The in-app Back / Forward tooltips name the page each entry goes to: the sidebar's name for the main chat and a
-  // conversation's own title, otherwise the page title the tab shows.
-  const personaSid = route.name === "persona" ? route.sid : undefined;
-  const personaConversation = useStore((s) => (personaSid ? s.assistant?.conversations.find((c) => c.session_id === personaSid) : undefined));
-  const navTitle = route.name === "persona"
-    ? (!personaSid || personaSid === personaMain ? t("sidebar.main_chat") : personaConversation ? conversationTitle(personaConversation) : title)
-    : title;
-  useEffect(() => { setCurrentNavTitle(navTitle); }, [navTitle]);
 
   // never reached the hub: say so with a way to try again, instead of pages loading forever (kept through a retry); the
   // Agents list reads the same flag, so the two always agree

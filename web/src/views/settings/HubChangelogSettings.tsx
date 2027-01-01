@@ -24,25 +24,45 @@ export function WhatsNewButton() {
     onClick={() => { void show(); }}>{t("whats-new.open")}</Button>;
 }
 
-export function HubChangelogPreference() {
+export type ChangelogLoadState = "loading" | "unavailable" | "failed" | "ready";
+
+export function HubChangelogPreference({
+  onStateChange,
+  onSaveError,
+}: {
+  onStateChange?: (state: ChangelogLoadState) => void;
+  onSaveError?: (error: string) => void;
+} = {}) {
   const preference = useAutoPopupPreference();
-  const [loadState, setLoadState] = useState<"loading" | "unavailable" | "failed" | "ready">("loading");
+  const [loadState, setLoadState] = useState<ChangelogLoadState>("loading");
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
+    const updateState = (next: ChangelogLoadState) => {
+      setLoadState(next);
+      onStateChange?.(next);
+    };
     void loadAutoPopupPreference(controller.signal).then(
-      () => { if (!controller.signal.aborted) setLoadState("ready"); },
+      () => {
+        if (!controller.signal.aborted) {
+          onSaveError?.("");
+          updateState("ready");
+        }
+      },
       (e: unknown) => {
-        if (!controller.signal.aborted) setLoadState(e instanceof ApiError && e.status === 404 ? "unavailable" : "failed");
+        if (!controller.signal.aborted) updateState(e instanceof ApiError && e.status === 404 ? "unavailable" : "failed");
       },
     );
     return () => controller.abort();
-  }, [attempt]);
+  }, [attempt, onSaveError, onStateChange]);
   const save = async (enabled: boolean) => {
     try {
+      onSaveError?.("");
       await saveAutoPopupPreference(enabled);
     } catch {
-      toast(t("whats-new.save_failed"), "error");
+      const message = t("whats-new.save_failed");
+      onSaveError?.(message);
+      toast(message, "error");
     }
   };
   if (loadState === "unavailable") return null;
@@ -53,7 +73,7 @@ export function HubChangelogPreference() {
         ? <Switch label={label} on={preference.enabled} disabled={preference.saving} onChange={(on) => { void save(on); }} />
         : loadState === "loading"
           ? <Spinner />
-          : <Button onClick={() => { setLoadState("loading"); setAttempt((n) => n + 1); }}>{t("whats-new.retry")}</Button>}
+          : <Button onClick={() => { setLoadState("loading"); onStateChange?.("loading"); setAttempt((n) => n + 1); }}>{t("whats-new.retry")}</Button>}
     </Row>
   );
 }

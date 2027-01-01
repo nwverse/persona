@@ -52,6 +52,9 @@ func (c *HoldCallbacks) ScheduleLocked(mu *sync.Mutex, m HoldTimers, id string, 
 		return
 	}
 	m.StopLocked(id)
+	if wait >= PausedWait {
+		return
+	}
 	t := &HoldTimer{owner: c}
 	c.active.Add(1)
 	t.timer = time.AfterFunc(wait, func() {

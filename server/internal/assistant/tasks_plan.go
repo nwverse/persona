@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
+	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
@@ -752,7 +753,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		reuseSpace = &callerSpace
 	}
 	dups := s.planDuplicates(ctx, a.Tasks, reuseSpace) // before the plan's own todos exist
-	reuse := reuseHintText("task_plan", s.planReuseHints(ctx, sessionID, a.Tasks))
+	reuse := duphints.ReuseText(duphints.ReusePlan(), s.planReuseHints(ctx, sessionID, a.Tasks))
 	conflictHints := s.planWriteScopeConflicts(ctx, a.Tasks)
 	if len(policyWarnings) > 0 {
 		conflictHints += "\n" + strings.Join(policyWarnings, "\n")
@@ -1799,7 +1800,7 @@ func (t *PlanTask) checkReplacementParams(params map[string]any) error {
 // before publishing the worker. Custody already records late responses.
 func (s *Service) checkStartedPermission(ctx context.Context, t *PlanTask, machine string, sess proto.Session, live bool) error {
 	if t == nil || !t.spawnedSubagent && (t.PermissionConfirmation == nil && t.ExecutionDecisionID == "" || dispatchcap.ReadonlyIntent(t.Readonly, t.Permission, t.Capability)) ||
-		t.spawnedSubagent && t.Resolved != nil && !s.models().NamesMode(ctx, *t.Resolved) || permconfirm.MatchesWorkerMode(t.Permission, t.Capability, sess.PermissionMode, live) {
+		t.spawnedSubagent && t.Resolved != nil && !s.models().TaskNamesMode(ctx, *t.Resolved, t.Permission, t.Capability, t.Readonly) || permconfirm.MatchesWorkerMode(t.Permission, t.Capability, sess.PermissionMode, live) {
 		return nil
 	}
 	if sess.SessionID != "" {

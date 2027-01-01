@@ -61,8 +61,17 @@ const NON_PERSON_SHAPE_RE = /^(?:\d+|[0-9a-f]{7,40}|v\d+(?:\.\d+)+)$/i;
 /** Multi-segment dotted paths/domains (2+ dots like a.b.c or example.com.cn). */
 const MULTI_DOT_RE = /\..*\./;
 
-/** Explicit persona://person/<source>/<id> or persona://person/<id> URL. */
-const PERSONA_PERSON_RE = /^persona:\/\/person\/(?:([a-z0-9][a-z0-9_-]{0,31})\/)?([^/?#\s]{1,128})$/i;
+/** Hub `people_lookup` query upper bound in Unicode code points (matches `maxQueryRunes = 128`
+ *  in `server/internal/extmgr/peoplelookup/service.go` and `people_lookup.schema.json`). */
+export function isValidPeopleLookupQuery(q: string): boolean {
+  return Boolean(q) && ![...q].slice(128).length && !/[\r\n\0]/.test(q);
+}
+
+/** Explicit persona://person/<source>/<id> or persona://person/<id> URL.
+ *  Allows up to 128 * 12 = 1536 raw ASCII chars for worst-case percent-encoded 4-byte UTF-8 code points
+ *  before enforcing the decoded 128-code-point bound (full query for source-scoped URIs, bare ID for
+ *  source-less URIs so older-hub bare-ID fallback in `resolveBatch` stays reachable). */
+const PERSONA_PERSON_RE = /^persona:\/\/person\/(?:([a-z0-9][a-z0-9_-]{0,31})\/)?([^/?#\s]{1,1536})$/i;
 
 /** Generic `<prefix>:<id>` shorthand syntax in inline code. The prefix itself is validated
  *  strictly against the active provider-declared prefixes from `GET /api/v1/people-lookup/state`
@@ -113,7 +122,10 @@ export function sourcelessPersonaPersonID(query: string): string | null {
 }
 
 /** Parse an explicit persona://person/... URI. Preserves the full URI (including source-less
- *  `persona://person/<id>`) so providers retain explicit person intent. Returns null for any other URI. */
+ *  `persona://person/<id>`) so providers retain explicit person intent. Source-scoped URIs enforce
+ *  the 128-code-point full-query bound immediately; source-less URIs enforce the 128-code-point bare
+ *  ID bound here so older hubs (which fall back to bare `<id>` in `resolveBatch`) still resolve
+ *  112–128-code-point IDs, while `resolveBatch` enforces the 128-code-point wire bound after fallback. */
 export function parsePersonaPersonHref(href: string): { query: string; source?: string } | null {
   const m = PERSONA_PERSON_RE.exec(href.trim());
   if (!m) return null;
@@ -124,8 +136,9 @@ export function parsePersonaPersonHref(href: string): { query: string; source?: 
   } catch {
     id = m[2].trim();
   }
-  if (!id || id.length > 128 || /[\r\n\0]/.test(id)) return null;
-  return { query: source ? `persona://person/${source}/${id}` : `persona://person/${id}`, source };
+  if (!id) return null;
+  const query = source ? `persona://person/${source}/${id}` : `persona://person/${id}`;
+  return isValidPeopleLookupQuery(source ? query : id) ? { query, source } : null;
 }
 
 /** Whether a bare inline `<code>` token is a plausible person handle candidate (strict filter to avoid code noise).
@@ -211,7 +224,7 @@ export function extractMarkdownPersonCandidates(source: string, allowedPrefixes?
   const withoutFences = source.replace(/^[ \t]*(?:`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^[ \t]*(?:`{3,}|~{3,})[ \t]*$|\Z)/gm, "\n");
 
   // 1. Explicit persona://person/... links anywhere outside fences.
-  const personaLinkRe = /persona:\/\/person\/(?:[a-z0-9][a-z0-9_-]{0,31}\/)?[^/?#\s)"'`<>]{1,128}/gi;
+  const personaLinkRe = /persona:\/\/person\/(?:[a-z0-9][a-z0-9_-]{0,31}\/)?[^/?#\s)"'`<>]+/gi;
   for (const m of withoutFences.matchAll(personaLinkRe)) {
     const parsed = parsePersonaPersonHref(m[0]);
     if (parsed) queries.add(parsed.query);

@@ -1565,7 +1565,7 @@ func (n *Node) failTurn(p *nodeassistant.Process) *nodeassistant.Attempt {
 	}
 	failure := "API Error: 503 no eligible upstream account is currently available"
 	verdict := assistantrecovery.ClassifyFailure(true, true, false, false, true, false, "", failure, "", time.Time{}, time.Now(), 0, nil)
-	attempt, _ := n.recoveries().Next(owner, p, nil, nodeassistant.NewFailure(failure, nil), verdict)
+	attempt, _ := n.processes.Recoveries().Next(owner, p, nil, nodeassistant.NewFailure(failure, nil), verdict)
 	return attempt
 }
 

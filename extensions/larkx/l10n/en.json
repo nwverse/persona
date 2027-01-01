@@ -1,5 +1,13 @@
 {
   "configuration": {
+    "inbox_triage_feed_groups": {
+      "title": "Triage ordinary group messages by personal feed groups",
+      "description": "Optional, off by default. Enter Feishu personal custom feed group names (for example listen) or exact group IDs (up to 20). Refreshes group membership on connect, reconnect, and low-frequency background polling via existing read-only LarkAgentX SDK RPCs, unions with inbox_triage_chats (inbox_exclude_chats always wins), admits muted groups in those feed groups, and emits structured feed_group tags on ordinary group events. Errors or incomplete pages never widen scope."
+    },
+    "inbox_triage_feed_groups_refresh_seconds": {
+      "title": "Personal feed group refresh interval (seconds)",
+      "description": "Active only when inbox_triage_feed_groups is configured. Low-frequency background polling interval (60-3600 seconds, default 300) for personal feed group membership. Never blocks incoming messages; push updates are unverified and not claimed as real-time."
+    },
     "bot_mention_wake": {
       "title": "Wake the paired bot when mentioned",
       "description": "When enabled, mention your paired Feishu bot in a group to ask it a question. If needed, Persona invites the bot using your account and follows the group's approval rules. Off by default."

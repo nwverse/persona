@@ -136,6 +136,10 @@ CLASSIFICATION: dict[str, object] = {
     "release_artifacts": Skip("releases/", REBUILT),
     "docker_other": Skip("docker/*", REBUILT),
     "runtime_cache": Skip("cache/", REBUILT),
+    "assistant_tmp": Skip("assistant/tmp/", REBUILT),
+    "manager_assistant_tmp": Skip(
+        "assistant-m-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/tmp/", REBUILT
+    ),
     "extension_cache": Skip("extensions/cache/", REBUILT),
     "extension_machine_tools": Skip("extensions/machine-tools/", REBUILT),
     "legacy_extension_cache": Skip("plugins/cache/", REBUILT),

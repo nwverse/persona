@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 func TestReadyPollKeepsFixtureAndProductionCadence(t *testing.T) {
@@ -102,7 +103,7 @@ func TestClaudeStartupFailureBeforeReady(t *testing.T) {
 func TestClaudeRestoreRetainsExplicitModelAndEffort(t *testing.T) {
 	n, _ := testNode(t)
 	for _, effort := range []string{"xhigh", "max", effortAuto} {
-		argv, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude", Model: "gateway-model", Effort: effort}, startID)
+		argv, ok := n.claudeResumeArgv(termherdr.Launch{Launcher: "claude", Model: "gateway-model", Effort: effort}, startID)
 		if !ok || !strings.Contains(argv[1], "--model gateway-model") || !strings.Contains(argv[1], "--resume "+startID) {
 			t.Fatalf("resume command lost its model or session: %q", argv)
 		}

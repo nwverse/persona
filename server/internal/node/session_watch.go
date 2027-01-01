@@ -224,7 +224,7 @@ func (n *Node) pushItems(id string, items []proto.Item, span transcript.Span) er
 	f := n.localTranscripts.Files().Get(id)
 	w := n.watchBook.ActiveValue(id)
 	n.mu.Unlock()
-	items = n.applyBotmuxTurnsCached(id, f, items)
+	items = n.botmux().Cached(id, f, items)
 	agentusage.AgentUsage(f, items) // finished subagents' results carry what they used (agent_usage.go)
 	items = n.echoed(id, f, items)
 	n.toolViews.attach(id, items, true, f)

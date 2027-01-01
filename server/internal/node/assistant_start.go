@@ -160,7 +160,7 @@ func (n *Node) claudeAssistantMCPFlags(id, cwd string, toolSet string, inbox boo
 		}
 		extensions = n.commandLink().Config(context.Background()).MCPServers // assistant_mcp.go
 	} else {
-		builtins = nodeassistant.W123RoundBuiltinTools
+		builtins = nodeassistant.RoundBuiltinTools
 	}
 	return nodeassistant.BuildClaudeMCPFlags(n.bin, n.dir, id, cwd, toolSet, inbox, mounts,
 		builtins, n.assistantTools(), extensions, inboxRead, inboxDeny, n.healthDenyRules(cwd)) // healthdeny.go
@@ -671,7 +671,6 @@ func (n *Node) AssistantExited(p *nodeassistant.Process, waitErr error) {
 	id, _ := nodeassistant.ExitSnapshot(p) // "": its start says itself that it failed
 	owner, wasSpare, recovery := n.detachReaped(p)
 	p.CleanUp()
-	n.seat().Forget(p, false) // kept by a handover while its group was being swept
 	if wasSpare || id == "" {
 		return
 	}

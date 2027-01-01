@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
@@ -397,8 +398,8 @@ func TestQueuedModelAppliesImmediatelyAtRest(t *testing.T) {
 func TestQueuedModelDoesNotApplyWhileDriving(t *testing.T) {
 	n, f, _ := modelQueueFixture(t, proto.StatusWorking, true)
 	queueTestModel(t, n, "opus", "")
-	events := newWatcherSignals()
-	n.hostSig = map[string]*watcherSignals{host.Herdr: events}
+	n.eng.watchers = termherdr.NewWatchers(host.Herdr)
+	events, _ := n.watcherSignal(host.Herdr)
 	stopDriving := n.driveModes(sidA)
 	defer stopDriving()
 	f.setStatus(proto.StatusIdle)

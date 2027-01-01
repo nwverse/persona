@@ -38,5 +38,12 @@ client's resources and are not in these cases.
 
 - Android: `cd android && ./gradlew :core:domain:test --tests '*ToolNamingFixtureTest*'` (`ToolNaming.kt`, the row subject
   `toolSubject` in `Rows.kt`).
+- The [shared Rust projection](../../../native/app-core/README.md#tool-call-presentation-52404), independent C11 client,
+  host JNI and ArkTS host compare all 81 results in [native manifest order](../../../native/app-core/tests/tool_names_manifest.json).
+  Run `scripts/ci/core.sh` and `(cd android && ./gradlew :core:rustcore:test)` from the repository root. When the
+  corpus changes, update the native name list and the exact counts in all four readers, never the expected outputs
+  from a projection. Pass `check`, `input` and only the applicable `tool` or `skipping` fields.
+- HarmonyOS's existing `ToolNaming.ts` covers `humanize`, `server_name` and `mcp_label` in
+  `harmony/tests/mcp-tool-words.test.mjs`. The optional native hook does not replace a production reader.
 - iOS reads these cases in a later change (`docs/plans/android-ios-alignment/phase-4-staying-aligned.md`, R2); until then
   `ToolNamingTests` holds the same cases. Where they disagree, iOS is the reference and these cases follow.

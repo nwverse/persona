@@ -3,7 +3,7 @@
 
 use std::{fmt, marker::PhantomData, ops::Deref};
 
-use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+use serde::de::{DeserializeOwned, IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -200,6 +200,11 @@ impl TryFrom<String> for Time {
             .map(Self)
             .ok_or("invalid RFC 3339 timestamp")
     }
+}
+
+/// Unit variants also accept externally tagged objects. A projection tag must be a string.
+pub(super) fn word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<T, D::Error> {
+    T::deserialize(String::deserialize(d)?.into_deserializer())
 }
 
 #[derive(Debug)]

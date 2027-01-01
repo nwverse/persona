@@ -1,6 +1,7 @@
 package botcodec
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"net/http"
@@ -71,7 +72,7 @@ func CardKitTransientCode(code int) bool {
 		return true
 	}
 	switch code {
-	case http.StatusTooManyRequests, CodeChatRateLimited, 230429, CodeRateLimited, 99991500:
+	case http.StatusTooManyRequests, CodeChatRateLimited, CodeOpRateLimited, CodeRateLimited, CodePlatformInternalError:
 		return true
 	}
 	return false
@@ -81,6 +82,17 @@ func CardKitTransientCode(code int) bool {
 // (200810, 300317) that can be recovered by advancing the sequence and retrying once.
 func CardKitSequenceCode(code int) bool {
 	return code == 200810 || code == 300317
+}
+
+// CardKitCallWithSeqRetry executes one sequence-bearing CardKit operation using nextSeq() and, on a
+// sequence conflict (200810 or 300317) while ctx is still active, advances the sequence once via
+// nextSeq() and retries without sleeping (strictly bounded at max 2 calls).
+func CardKitCallWithSeqRetry(ctx context.Context, nextSeq func() int64, call func(seq int64) error, errCode func(error) int) error {
+	err := call(nextSeq())
+	if err == nil || ctx.Err() != nil || errCode == nil || !CardKitSequenceCode(errCode(err)) {
+		return err
+	}
+	return call(nextSeq())
 }
 
 // CardUpdateUneditableCode reports whether code indicates a message card can no longer be edited

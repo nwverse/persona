@@ -5,50 +5,39 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
-	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
-	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/screen"
 )
 
 func (n *Node) terminalModesRow(s *proto.Session, m quickMeta) {
 	confirmed, at := n.books().Picks().ProjectEffort(s)
 	s.PermissionMode, s.Effort = n.currentModesWithEffort(s.SessionID, m, confirmed, at)
 }
-func (p terminalEditPort) ModelArg(launcher, model string) string {
+func (p terminalModelOps) ModelArg(launcher, model string) string {
 	return p.n.launcherConfig().ClaudeModelArg(launcher, model)
 }
-func (p terminalEditPort) ManagedLauncher(launcher string) (proto.ManagedLauncher, bool) {
+func (p terminalModelOps) ManagedLauncher(launcher string) (proto.ManagedLauncher, bool) {
 	return p.n.managed.Launcher(launcher)
 }
-func (p terminalEditPort) CachedModels(launcher string) (proto.LauncherModels, bool) {
+func (p terminalModelOps) CachedModels(launcher string) (proto.LauncherModels, bool) {
 	return p.n.cachedLauncherModels(launcher, "claude")
 }
-func (p terminalEditPort) ProcessEffort(pid int) string {
+func (p terminalModelOps) ProcessEffort(pid int) string {
 	return launchers.ProcessEnv(pid)[assistantEffortEnv]
 }
-func (p terminalEditPort) CheckEffortPane(ctx context.Context, pane string) error {
+func (p terminalModelOps) CheckEffortPane(ctx context.Context, pane string) error {
 	return p.n.terminalInput().Check(ctx, pane, p.n.cli("claude"), inputwire.SendOptions{ReadBox: true, BoxByCaller: true})
 }
-func (p terminalEditPort) StrayPicker(ctx context.Context, pane string) (bool, error) {
+func (p terminalModelOps) StrayPicker(ctx context.Context, pane string) (bool, error) {
 	return modelpool.CloseStrayPicker(ctx, effortKeys{p.n}, pane)
 }
-func (p terminalEditPort) ConfirmModelEffort(id, effort string) {
-	n := p.n
-	if n.state != nil {
-		n.state.ConfirmModelEffort(id, effort)
-	}
-	if serving := n.books().Switches().Serving(); serving != nil && serving != (switchConnection{n}) {
-		serving.NotifySessionsSoon()
-	}
-}
-
-func (p terminalEditPort) NotifyEffortChange() {
+func (p terminalSessionGate) NotifyEffortChange(onlyOtherServing bool) {
 	n := p.n
 	if serving := n.books().Switches().Serving(); serving != nil {
-		serving.NotifySessionsSoon()
-	} else {
+		if !onlyOtherServing || serving != (switchConnection{n}) {
+			serving.NotifySessionsSoon()
+		}
+	} else if !onlyOtherServing {
 		n.notifySessionsSoon()
 	}
 }
@@ -65,18 +54,8 @@ func (n *Node) driveModes(id string) func() {
 	}
 }
 
-func (p terminalEditPort) DriveEffort(ctx context.Context, id, pane, effort string) error {
+func (p terminalModelOps) DriveEffort(ctx context.Context, id, pane, effort string) error {
 	n := p.n
 	defer n.driveModes(id)()
 	return n.tuiSetEffort(ctx, pane, effort)
-}
-
-// paneDialogRefusal is the dialog_open refusal for a change pane's agent is blocked from: the dialog's first line when
-// the screen shows one, the bare refusal when it cannot be read. Nothing was pressed.
-func (p terminalEditPort) PaneDialogRefusal(ctx context.Context, pane string) error {
-	n := p.n
-	if s, err := n.readPane(ctx, pane, "visible", 60); err == nil && screen.DialogHead(screen.Plain(s)) != "" {
-		return termflow.DialogRefusal(screen.Plain(s))
-	}
-	return sessionexec.Refusal(screen.DialogOpen, termflow.DialogMessage, map[string]any{"delivered": "none"})
 }

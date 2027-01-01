@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"weak"
 
@@ -37,6 +38,59 @@ type Owner struct {
 	last      map[string]weak.Pointer[Process] // the process that had each conversation last, also after it left
 
 	roundForks map[string]string // native supervision branch to logical conversation
+
+	carried        []Carried // failed turns delivered while the previous connection handed its processes over
+	exitErrors     map[string]ExitError
+	recoveryClosed bool
+
+	// usageRetries bounds usage-repair resends from this connection.
+	usageRetries UsageRetries
+	// external contains only this connection's pending external-adapter initializations.
+	external ExternalStarts
+
+	resident        atomic.Pointer[Resident]
+	recoveriesOnce  sync.Once
+	localRecoveries *Recoveries
+}
+
+// JoinResident binds the process-long handover owner before this connection starts serving.
+func (o *Owner) JoinResident(resident *Resident) { o.resident.Store(resident) }
+
+// Resident is the process-long handover owner, or nil for a standalone connection.
+func (o *Owner) Resident() *Resident { return o.resident.Load() }
+
+// Recoveries returns the resident node's shared chains, or this generation's private table.
+// It does not take o.mu: detachment calls it while that lock is held.
+func (o *Owner) Recoveries() *Recoveries {
+	if resident := o.Resident(); resident != nil {
+		return resident.recoveries
+	}
+	o.recoveriesOnce.Do(func() { o.localRecoveries = NewRecoveries() })
+	return o.localRecoveries
+}
+
+// CloseRecovery stops this connection generation from beginning another recovery. The shared table remains available
+// to the next connection, which owns the decision after adoption.
+func (o *Owner) CloseRecovery() {
+	o.mu.Lock()
+	o.recoveryClosed = true
+	o.mu.Unlock()
+}
+
+// RecoveryClosed says whether this connection generation has ended its recovery work.
+func (o *Owner) RecoveryClosed() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.recoveryClosed
+}
+
+// TakeCarried removes the failures taken over by this connection, once its records have loaded.
+func (o *Owner) TakeCarried() []Carried {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	carried := o.carried
+	o.carried = nil
+	return carried
 }
 
 // Register has p found by conversation id and by its provisional key; "" leaves that name out.

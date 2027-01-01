@@ -1,5 +1,7 @@
 // Display only. Keep the id the provider supplied for copying, selection and requests.
 // The same examples are exercised by server/internal/modelname and web/src/lib/model-display.ts.
+import { projectedCompact, projectedDisplay, projectedSame } from './ModelNamesProjection.ts';
+
 const tiers: string[] = ['opus', 'sonnet', 'haiku', 'fable'];
 
 export function cleanModelRef(raw: string): string {
@@ -12,6 +14,10 @@ export function cleanModelRef(raw: string): string {
 const windowSuffix = /(?:\[(\d+(?:\.\d+)?[km])\]|\(\s*(\d+(?:\.\d+)?[km])\s+context\s*\))$/i;
 
 export function modelContextSize(raw: string): string {
+  return projectedDisplay(raw, displayTS, contextTS)?.context ?? contextTS(raw);
+}
+
+function contextTS(raw: string): string {
   const match = windowSuffix.exec(cleanModelRef(raw));
   return match && match.index > 0 ? (match[1] || match[2]).toUpperCase() : '';
 }
@@ -64,6 +70,10 @@ function friendly(name: string): string {
 }
 
 export function modelDisplayName(id: string): string {
+  return projectedDisplay(id, displayTS, contextTS)?.name ?? displayTS(id);
+}
+
+function displayTS(id: string): string {
   return friendly(core(cleanModelRef(id)));
 }
 
@@ -114,13 +124,17 @@ function compactCore(words: string[]): string {
 
 /** Deterministic, display-only shortened model name for narrow mobile pills when the full name overflows. */
 export function modelCompactDisplayName(id: string): string {
+  return projectedCompact(id, compactTS);
+}
+
+function compactTS(id: string): string {
   const cleaned = cleanModelRef(id);
   if (!cleaned || (cleaned.startsWith('<') && cleaned.endsWith('>'))) return '';
-  let size = modelContextSize(cleaned);
+  let size = contextTS(cleaned);
   const base = cleaned.replace(windowSuffix, '').trim();
   let name = /\s/.test(base)
     ? base.split(/\s+/).map((w: string) => /^[a-z0-9.]+$/.test(w) ? word(w) : w).join(' ')
-    : modelDisplayName(base);
+    : displayTS(base);
   if (!name) return '';
   const q = compactQualifier.exec(name);
   if (q && q[1].trim()) {
@@ -146,6 +160,10 @@ function modelKey(value: string): string {
 }
 
 export function sameModelId(a: string, b: string): boolean {
+  return projectedSame(a, b, sameTS);
+}
+
+function sameTS(a: string, b: string): boolean {
   const left = core(cleanModelRef(a)), right = core(cleanModelRef(b));
   const x = modelKey(left), y = modelKey(right);
   if (!x || !y) return false;

@@ -107,7 +107,7 @@ func TestNotLoggedInIsTheUsersTurnError(t *testing.T) {
 func TestTaskTurnEndingNotLoggedInFails(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
-	h.runRetry = time.Hour // the retry is another test's
+	h.schedule().SchedState().RunRetry = time.Hour // the retry is another test's
 	h.schedule().SetTurnPoll(20 * time.Millisecond)
 	n.items = []proto.Item{{Role: "assistant", Kind: "text", Text: "Not logged in · Please run /login"}}
 	setTasks(h, schedule.Task{ID: "p", Title: "早报", Prompt: "go", Repeat: schedule.RepeatInterval, EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"})

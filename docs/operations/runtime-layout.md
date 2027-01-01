@@ -76,6 +76,8 @@ example, a note named `meeting.log` stays in the archive. Socket and FIFO entrie
 | `plugins/cache/` | [Extension Manager](../../server/internal/extmgr/extension_market.go) | No | No | Download cache at the former extension location. |
 | `plugins/run/` | [Extension Manager](../../server/internal/extmgr/extension_sandbox.go) | No | No | Transient process directories at the former extension location. |
 | `plugins/machine-tools/` | [Extension Manager](../../server/internal/extension/toolinstall.go) | No | No | Links to host-installed tools at the former extension location. |
+| `assistant/tmp/` | [Manager and Node](../../server/internal/identity/paths.go) | No | No | Temporary Agent working files and repository clones inside the built-in Assistant workspace; they can be recreated or fetched again. |
+| `assistant-m-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/tmp/` | [Manager and Node](../../server/internal/identity/paths.go) | No | No | Temporary Agent working files and repository clones inside another Manager's Assistant workspace; they can be recreated or fetched again. |
 | `health-assets/catalog/` | [Assistant manager](../../server/internal/assistant/main.go) | No | No | Legacy downloaded public exercise demonstrations survive in place. |
 | `managers/*/health-assets/catalog/` | [Assistant manager](../../server/internal/assistant/main.go) | No | No | Legacy downloaded public exercise demonstrations for a local Manager survive in place. |
 | `managers/*/cache/` | [Manager image and media services](../../server/internal/assistant/main.go) | No | No | Derived images and other rebuildable Manager caches. |
@@ -259,7 +261,7 @@ The `run/` directory lock serializes selection across processes; `.runner-root.t
 | `extra_roots` | Operator | Per root | When configured | Explicit file scope. A root inside the runtime contributes only that selected tree. The runtime policy still applies if a configured root contains the runtime home. |
 | `database-*.dump` | Hub and local Managers | Yes | Yes | Custom-format dumps of effective Postgres databases, plus configured `extra_databases`. Data in the Postgres volume is captured through the database dump. |
 | `program-*.gz` and `node-*.gz` | Hub updater | Yes | Yes | Installed Hub and Manager programs and matching platform Node packages. The updater saves these separately from the file archive. |
-| `files.tar.gz` | Hub updater | Yes | Yes | Selected runtime and operator-configured files, with a mapping from archive roots to original paths in `manifest.json`. |
+| `files.tar.zst` or `files.tar.gz` | Hub updater | Yes | Yes | Selected runtime and operator-configured files, with a mapping from archive roots to original paths in `manifest.json`. |
 
 A `web/` link into `web.prev/` brings in only the active target subtree. An explicitly configured source within
 `web.prev/` can also be collected. The stored link must point to a file or directory in the same archive root.

@@ -303,7 +303,7 @@ Web uses automatic optical sizing, normal kerning, global `text-autospace: norma
 
 In `.prose-j`, tracking and line height step together from h1 through h4 (−0.025em / 1.2, −0.02em / 1.25, −0.015em / 1.3, −0.01em / 1.35). Body copy uses −0.01em / 1.7. Card titles share the body tracking. Uppercase labels at 10.5–11 px (`text-submeta`, `text-[11px]`, `text-[10.5px]`) default to +0.06em.
 
-Web replies and public shares balance headings and use pretty wrapping for body text. Conversation replies fill the chosen transcript column so their text edges align with source rows and cards; public shares and other non-chat prose keep the 65ch reading measure. Wide blocks keep the available column width, even inside lists and quotes. Headings leave more space above than below. Inline code uses 0.88em in replies and 0.875em in shares. Fenced code inherits the block size.
+Web replies and public shares balance headings, use pretty wrapping for body text and limit prose to 65ch. The Wide chat width lifts that limit in conversations, so replies fill the column the reader chose. Wide blocks keep the available column width, even inside lists and quotes. Headings leave more space above than below. Inline code uses 0.88em in replies and 0.875em in shares. Fenced code inherits the block size.
 
 Web Appearance offers interface and code font choices (#10243, #14456, #49979), independent of text size. Latin text uses metric-adjusted local fonts until the Hub-hosted Inter (normal and italic) and JetBrains Mono faces load after first paint. Other scripts keep their native fallbacks. The reading serif preset applies to rendered prose with calibrated x-height scaling (~1.07x) and +0.08 leading, loading self-hosted Source Serif 4 Variable strictly on demand (never on default sans cold loads) alongside metric-adjusted local fallbacks, while the Georgia preset still applies to the interface. Reuse settings rows, native selectors, the switch, and the chat prose and code styles. The live preview shows how the choices work together and flags possible fallback. Custom reveals an installed-family field and, on browsers that support it, a button to browse local fonts. Share choices across the owner's browsers by default, with an explicit browser override for machine-specific choices. Details in `docs/web/web.md`, “Theme color and text size”.
 
@@ -365,7 +365,7 @@ pinched at the corners. The sidebar's row group (11 px around 7 px rows with 4 p
 - The conversation kept in view over the pending cards: `voiceThreadRoom` 44 in a voice call, `cardThreadRoom` 72 over a lone question card (section 4.8, #6277).
 - The call screen (#9290, `apple/Shared/Design/VoiceTokens.swift`): `callControl` 72, a round control's disc (Mute, Speaker or Audio, Resume, End); `callAvatar` 160, the assistant's box where the Phone app shows the caller's picture (its face `callAvatarFace` of it, the voice's ring at rest `callAvatarRing`, the hold or muted mark `callAvatarBadge`), `callAvatarShare` the most of the page it takes; `callBarAvatar` 28, its small face in the return bar and the urgent call's header; `callIconTemplate` 40 at `callIconTemplateScale` 3, the system call UI's template icon (`CallIcon`). Its words (#9887 polish, `Theme.Call`): `nameLines` 2, the lines the name under the assistant takes at the regular text sizes, `nameLinesLarge` 3 from `nameLargeFrom` (xLarge) up, each shrinking to `nameShrink` 0.8 before its end is cut; `captionLines` 4, the latest caption's least room in lines, kept while it is empty or short (it takes more where the page has it). Motion: `Theme.Motion.callScreen` the screen sliding up over everything and down, `callScreenOut` how long its window stays for the slide, `callBarRoomCheck` how often the bar looks again at what is over the app.
 - The Mac's pointer over its picture in the app's VNC: at least `pointer` 22 tall, about macOS's own size (`VNCPointerArt`, #3075).
-- Widths: `readable` 560 (web chat column 1040 by default, pages 760), sidebar 340/400/480, drawer `min(0.82 x width, 380)` (Android the same).
+- Widths: `readable` 560 (web chat column 880, pages 760), sidebar 340/400/480, drawer `min(0.82 x width, 380)` (Android the same).
 - Android regular-window pages keep `Tokens.Size.splitPageMin` (400dp, matching iOS) beside a column. Where the ordinary column and page do not fit, the Assistant sidebar and Agents list overlay a full-width page with the existing scrim; a scrim tap or row pick dismisses it and the existing sidebar control reopens it. Separating hinges retain their existing safe split; compact drawers and wide-window geometry stay unchanged (`docs/android/android-design.md`, section 3.1; #9170).
 - Android's bottom bar of a page's actions stops at `Tokens.Size.readable` (560dp, the same logical width as iOS's `Theme.Size.readable`) on a wide window and is centered, in every style: the to-do page's Complete / Reopen and Hand to agent, as iOS's row of pills (#9009, #9008). The page frame alone keeps a bottom bar within `ReadingWidth` + 40dp (800dp), which left each of two buttons about 370dp wide on a tablet or an unfolded screen. The cap grows with the text size, `Tokens.Size.readable` times the font scale (at least 1) up to the page frame's limit, as the tool arguments' label column does with `box120`: a fixed 560dp cut the Japanese 「エージェントに任せる」 from 1.3 times the text size in Glass (1.5 in Brief and Board), where the uncapped bar showed it whole, and this bar has no stacked form as iOS's `StackingButtonRow` gives its row. A window narrower than the cap, a phone upright, keeps the bar's width (`docs/android/android-design.md`, section 3.1).
 - Android rich-message table columns and inline rich-text geometry: `RichTextTokens.tableColumnMinimum` 160 dp and `tableColumnMaximum` 220 dp include the cell padding and scale with the message's font size (they do not alter a table that fits the upstream renderer unchanged); `RichTextTokens` also reads generated `Tokens.Android.Size.*` dimensions (`spec/tokens/dimension-android.json`) for inline file chips (6 dp radius, 1 dp border), borderless inline-code pills (4.5 dp radius), external-link micro-arrows, soft link underlines, and Brief code/quote frames (`docs/android/android-design.md`, section 2.1).
@@ -2613,6 +2613,28 @@ capacity meter and the source references grouped underneath it. Execution detail
 or rerunning with another role uses outlined secondary buttons with a pressed state and keeps the preview before the
 confirmation. With Collaboration roles on in Labs, delegated roles appear at the same level as supervision.
 Both use the same disclosure row with the role name badge and background status. Other work stays in the work summary.
+
+**Automated hub notices and inter-agent envelopes** (web, #52475) serve both Assistant parent conversations
+(`SentLine` / `SentText` in `web/src/views/assistant/Sent.tsx`, `SentText.tsx`) and Agent child sessions
+(`SourceMessage` in `web/src/views/chat/SourceMessage.tsx`) through one shared lazy component, `AutomatedNoticeCard`
+(`web/src/views/chat/AutomatedNoticeCard.tsx`) backed by the strict pure parser `web/src/views/chat/automated-notice.ts`.
+It follows the **original-behind-plain-facts** rule in 3.10.1 and the quiet borderless surface grammar:
+
+- **Collapsed state**: replaces raw protocol headers (`[Persona PR Event …]`, `[Persona wait_until …]`,
+  `[Node recovery]`, `[Persona system notice for resource_lane …]`, `[sentinel-recovery]`, supervision rework
+  prefixes, forwarded Inbox envelopes, and inter-agent wrappers) with one localized human summary (status badge,
+  key check/review counts, short PR label, or first substantive requirement). `SourceMessage` localizes English
+  hub source titles (`PR event`, `Wait until`, `Node recovery`, `Inbox`) via `chat-automated-notice.json` (`en`,
+  `zh-Hans`, `ja`).
+- **Expanded state**: uses existing status-tint pills (`bg-danger-wash text-ink`, `bg-orange-tint text-orange`,
+  `bg-green-tint text-green`, `bg-accent-tint text-accent-ink`), 7-char commit SHAs, compact Markdown-routed link
+  chips, failing-check / acceptance-check lists, preserved Inbox subject lines, and unwrapped review/comment prose
+  with no nested bordered boxes.
+- **Raw prompt disclosure**: model-facing boilerplate, XML taint tags (`<untrusted_external_content>`), internal
+  `todo_` IDs, and safety guardrails stay untouched on the wire and remain one click away behind a closed-by-default
+  `"View original prompt sent to Agent"` toggle (`aria-expanded`, monospace `bg-inset` well) paired with `"Copy original"`.
+- **Bundle budget**: the parser, card renderer, and `chat-automated-notice` catalog stay strictly off the first-screen
+  bundle in lazy chunks (`SentText` / `SourceMessage`).
 
 ### Web skill mentions (#5357)
 

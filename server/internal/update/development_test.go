@@ -2,6 +2,7 @@ package update
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -60,6 +61,8 @@ func TestDevelopmentRequestStreamsBackupWhileHelperRuns(t *testing.T) {
 	const private = "fixture-private-diagnostic"
 	for name, source := range map[string]string{
 		"pg_dump": `import os, pathlib, sys, time
+if "--schema-only" in sys.argv:
+    sys.exit(0)
 print("fixture-private-diagnostic", file=sys.stderr)
 print('{"phase":"backing_up","step":"archive_programs","step_index":4,"step_total":5,"bytes_done":999999}')
 pathlib.Path(sys.argv[-1]).write_bytes(b"PGDMP" + bytes(1024))
@@ -123,7 +126,7 @@ while not pathlib.Path(os.environ["FIXTURE_DUMP_CONTINUE"]).exists():
 	if err != nil || gateErr != nil || saved.ID == "" || saved.Retained != 1 {
 		t.Fatalf("backup result %+v, helper %v, gate %v", saved, err, gateErr)
 	}
-	assertDevelopmentArchiveMembers(t, filepath.Join(store, saved.ID, "files.tar.gz"),
+	assertDevelopmentArchiveMembers(t, filepath.Join(store, saved.ID),
 		[]string{"root-0", "root-0/hub.json", "root-0/uploads", "root-0/uploads/attachment"})
 	var steps []string
 	for _, p := range events {
@@ -185,19 +188,30 @@ while not pathlib.Path(os.environ["FIXTURE_DUMP_CONTINUE"]).exists():
 	})
 }
 
-func assertDevelopmentArchiveMembers(t *testing.T, archive string, want []string) {
+func assertDevelopmentArchiveMembers(t *testing.T, snapshot string, want []string) {
 	t.Helper()
-	file, err := os.Open(archive)
-	if err != nil {
-		t.Fatal(err)
+	var stream io.Reader
+	archive := filepath.Join(snapshot, "files.tar.zst")
+	if _, err := os.Stat(archive); err == nil {
+		data, err := exec.CommandContext(t.Context(), "zstd", "-dc", archive).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream = bytes.NewReader(data)
+	} else {
+		file, err := os.Open(filepath.Join(snapshot, "files.tar.gz"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		compressed, err := gzip.NewReader(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer compressed.Close()
+		stream = compressed
 	}
-	defer file.Close()
-	compressed, err := gzip.NewReader(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer compressed.Close()
-	reader := tar.NewReader(compressed)
+	reader := tar.NewReader(stream)
 	var got []string
 	for {
 		header, err := reader.Next()
@@ -695,7 +709,7 @@ func TestDevelopmentRequestExternalQuiescedHookRunsInsideQuiesceWindow(t *testin
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("resume hook did not clear marker: %v", err)
 	}
-	assertDevelopmentArchiveMembers(t, filepath.Join(store, saved.ID, "files.tar.gz"),
+	assertDevelopmentArchiveMembers(t, filepath.Join(store, saved.ID),
 		[]string{"root-0", "root-0/extensions", "root-0/extensions/tools", "root-0/extensions/tools/demo", "root-0/hub.json"})
 }
 

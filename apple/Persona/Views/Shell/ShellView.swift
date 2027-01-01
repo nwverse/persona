@@ -56,7 +56,7 @@ struct ShellView: View {
         let _ = PerfTrace.body("ShellView")
         #endif
         @Bindable var model = model
-        AssistantDrawerLayout(drawer: shell.drawer, enabled: shell.atRoot && !shell.phoneEditorOpen,
+        AssistantDrawerLayout(drawer: shell.drawer, enabled: shell.atRoot && !shell.phoneEditorOpen && !shell.messageLiftRaised,
                               backdrop: Theme.Shell.drawer, pager: tabBar ? nil : shell.pager, edgeOpens: tabBar,
                               history: phoneChats, codexRailEdge: railEdge, sidebar: { sidebar }, page: content, codexRail: {
                                   #if os(iOS)

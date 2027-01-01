@@ -58,9 +58,10 @@ func Rows(list []proto.Session) map[string]proto.Session {
 // hand-back. A history scan can temporarily replace the blocked pane with a
 // non-terminal row. The cards' lock serializes observations and expiry.
 type Presence struct {
-	pane         string
-	rev          int64
-	missingSince time.Time
+	pane           string
+	rev            int64
+	missingSince   time.Time
+	nativeQuestion bool
 }
 
 // Watch leaves other agents' immediate withdrawal policy unchanged.
@@ -203,6 +204,9 @@ func (p *Presence) Gone(row proto.Session, now time.Time) bool {
 	}
 	if p == nil {
 		return !CanProbe(row)
+	}
+	if p.nativeQuestion {
+		return false
 	}
 	if p.Expired(now) || row.SessionID != "" && (row.Agent != "codex" || row.PaneID != p.pane) {
 		return true

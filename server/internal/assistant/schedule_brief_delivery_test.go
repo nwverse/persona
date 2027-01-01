@@ -63,7 +63,7 @@ func TestTaskBriefingUnknownDeliveryDoesNotRetryOrFallback(t *testing.T) {
 			s := newTestService(t, f)
 			initBriefFallbackState(s)
 			setSettings(t, s, func(v *Settings) { v.Main = "main" })
-			s.runRetry = time.Second
+			s.schedule().SchedState().RunRetry = time.Second
 			f.failAssistant = rpc.ErrClosed
 			synctest.Test(t, func(t *testing.T) {
 				task := schedule.Task{ID: "brief-job", Title: "Briefing", Prompt: "Give me the briefing", Repeat: schedule.RepeatOnce,
@@ -72,7 +72,7 @@ func TestTaskBriefingUnknownDeliveryDoesNotRetryOrFallback(t *testing.T) {
 				if _, err := s.schedule().RunTask(task, task.At, time.Now(), false, false); err == nil {
 					t.Fatal("lost turn receipt reported success")
 				}
-				<-time.After(10 * s.runRetry)
+				<-time.After(10 * s.schedule().SchedState().RunRetry)
 				synctest.Wait()
 				_, runs := scheduleState(s)
 				if len(runs) != 1 || !runs[0].DeliveryUnknown || runs[0].Status != schedule.RunFailed {
