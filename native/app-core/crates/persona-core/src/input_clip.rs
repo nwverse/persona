@@ -4,6 +4,9 @@
 #![forbid(unsafe_code)]
 
 mod document;
+#[cfg(test)]
+mod tests;
+mod text;
 
 use crate::projection_input::{Record, word};
 use document::{Document, Part};
@@ -48,12 +51,13 @@ pub fn clip(json: &str, encoding: Encoding) -> Result<String, &'static str> {
     }
     let mut doc = Document::read(raw, encoding).ok_or(INVALID)?;
     // The hub budgets the supplied wire bytes; the SDK starts from the parsed object.
+    let encoded = doc.original_size();
     let original = match encoding {
         Encoding::Go => json.len(),
-        Encoding::Sdk => doc.original_size(),
+        Encoding::Sdk => encoded,
     };
     if original > MAX_INPUT {
-        let size = doc.shorten_strings();
+        let size = doc.shorten_strings(encoded);
         if size > MAX_INPUT {
             doc.prune(size, original, MAX_INPUT);
         }
@@ -101,50 +105,54 @@ enum Container {
 }
 
 impl Document {
-    fn shorten_strings(&mut self) -> usize {
+    fn shorten_strings(&mut self, mut first: usize) -> usize {
         let mut kept = 0;
         let mut long = Vec::new();
         for (id, node) in self.nodes.iter_mut().enumerate() {
-            if let Part::Text(text) = &mut node.part {
-                let original = std::mem::take(text);
-                let quoted = if original.len() > HALF {
-                    self.encoding.quote(&cut(&original, HALF))
-                } else {
-                    self.encoding.quote(&original)
-                };
-                if original.len() > MIN_SHARE {
-                    kept += original.len().min(HALF);
-                    long.push((id, original, quoted.len()));
-                }
-                node.part = Part::Atom(quoted);
+            let Part::Text(text) = &node.part else { continue };
+            if text.decoded.len() <= MIN_SHARE {
+                continue;
+            }
+            kept += text.decoded.len().min(HALF);
+            let mut size = text.quoted.len();
+            if text.decoded.len() > HALF {
+                let clipped = self.encoding.quote(&cut(&text.decoded, HALF));
+                first = first - size + clipped.len();
+                size = clipped.len();
+                // Retain the original for the second pass; never cut a note made by the first.
+                long.push((id, size, Some(clipped)));
+            } else {
+                long.push((id, size, None));
             }
         }
-        let first: usize = self.nodes.iter().map(|n| n.local_size()).sum();
         if first <= MAX_INPUT || long.is_empty() {
+            for (id, _, clipped) in long {
+                if let Some(quoted) = clipped {
+                    self.nodes[id].part = Part::Atom(quoted);
+                }
+            }
             return first;
         }
         // Empty each long string in the first pass (leaving both quotes) to price all other data.
         // A negative allowance clamps to the same floor without unsigned subtraction or overflow.
-        let strings: usize = long.iter().map(|(_, _, len)| len - 2).sum();
+        let strings: usize = long.iter().map(|(_, len, _)| len - 2).sum();
         let rest = first - strings;
         let share =
             (MAX_INPUT.saturating_sub(rest) as u128 * kept as u128 / strings as u128 / long.len() as u128) as usize;
         let share = share.saturating_sub(NOTE_ROOM).clamp(MIN_SHARE, HALF);
-        let mut size = first;
-        for (id, original, old_size) in long {
-            if original.len() <= share {
-                continue;
-            }
-            // Start again from the original string, not the first pass's prefix and note.
-            let mut clipped = self.encoding.quote(&cut(&original, share));
-            if original.len() <= share + NOTE_ROOM {
-                let whole = self.encoding.quote(&original);
-                if whole.len() <= clipped.len() {
-                    clipped = whole;
+        let mut size = rest;
+        for (id, _, _) in long {
+            let part = &mut self.nodes[id].part;
+            let Part::Text(original) = part else { unreachable!() };
+            let mut cost = original.quoted.len();
+            if original.decoded.len() > share {
+                let clipped = self.encoding.quote(&cut(&original.decoded, share));
+                if original.decoded.len() > share + NOTE_ROOM || clipped.len() < cost {
+                    cost = clipped.len();
+                    *part = Part::Atom(clipped);
                 }
             }
-            size = size - old_size + clipped.len();
-            self.nodes[id].part = Part::Atom(clipped);
+            size += cost - 2;
         }
         size
     }

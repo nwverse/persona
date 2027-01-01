@@ -346,6 +346,23 @@ fn malformed_input_never_supplies_the_result() {
 fn differential_against_web_go_and_runtime() {
     let mut cases = fixtures();
     for mode in ["go", "sdk"] {
+        for raw in [
+            format!(
+                r#"{{"\ud800":"hi\ud800","a":"\udcff","v":[{}]}}"#,
+                "10,".repeat(11000) + "0"
+            ),
+            format!(r#"{{"n":-0,"k":1e1000,"v":[{}]}}"#, "null,".repeat(5500) + "0"),
+            format!(
+                r#"{{"a":"\ud800{}","v":[{}]}}"#,
+                "x".repeat(14000),
+                "true,".repeat(5300) + "0"
+            ),
+        ] {
+            cases[mode]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"encoder edges", "input":{"encoding":mode, "json":raw}}));
+        }
         for text in ["a", "🌻a", "\"\\\n", "<>&\u{2028}\u{2029}"] {
             for count in [1, 2, 5, 11, 91] {
                 let s = text.repeat(30000 / count);

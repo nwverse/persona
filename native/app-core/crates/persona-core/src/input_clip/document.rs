@@ -1,7 +1,7 @@
 //! Flat index over a serde-validated document. Indices survive tail removal, and even a
 //! deeply nested input never recursively builds, encodes or drops a tree of JSON values.
 
-use super::Encoding;
+use super::{Encoding, text::JsonText};
 use serde_json::value::RawValue;
 
 pub(super) struct Document {
@@ -10,19 +10,14 @@ pub(super) struct Document {
 }
 
 pub(super) struct Node {
-    key: Option<Key>,
+    key: Option<JsonText>,
     pub part: Part,
-}
-
-struct Key {
-    name: String,
-    quoted: String,
 }
 
 pub(super) enum Part {
     Array(Vec<usize>),
     Object(Vec<usize>),
-    Text(String),
+    Text(JsonText),
     Atom(String),
     Detached,
 }
@@ -38,7 +33,7 @@ impl Part {
 
 impl Node {
     fn name(&self) -> &str {
-        &self.key.as_ref().expect("object member").name
+        &self.key.as_ref().expect("object member").decoded
     }
 
     // Price the member prefix here and all its sibling commas in the parent.
@@ -49,26 +44,8 @@ impl Node {
                 Part::Array(ids) | Part::Object(ids) => 2 + ids.len().saturating_sub(1),
                 Part::Atom(atom) => atom.len(),
                 Part::Detached => 0,
-                Part::Text(s) => Encoding::Sdk.quote(s).len(),
+                Part::Text(s) => s.quoted.len(),
             }
-    }
-}
-
-impl Encoding {
-    pub fn quote(self, s: &str) -> String {
-        let quoted = serde_json::to_string(s).expect("JSON string");
-        if self == Self::Go && quoted.contains(['\u{2028}', '\u{2029}']) {
-            quoted.replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029")
-        } else {
-            quoted
-        }
-    }
-
-    fn key(self, name: String) -> Key {
-        Key {
-            quoted: self.quote(&name),
-            name,
-        }
     }
 }
 
@@ -149,9 +126,9 @@ impl Document {
                     let token = tokens.next()?.ok()?.get();
                     text = &text[tokens.byte_offset()..];
                     if first == b'"' {
-                        let s: String = serde_json::from_str(token).ok()?;
+                        let s = encoding.read_text(token)?;
                         if text.trim_start().starts_with(':') {
-                            key = Some(encoding.key(s));
+                            key = Some(s);
                             continue;
                         }
                         Part::Text(s)
@@ -188,7 +165,10 @@ impl Document {
         let mut stack = Vec::new();
         children.reverse();
         children.dedup_by(|&mut a, &mut b| {
-            if self.nodes[a].name() != self.nodes[b].name() {
+            let same = self.nodes[a].name() == self.nodes[b].name()
+                && (self.encoding == Encoding::Go
+                    || self.nodes[a].key.as_ref().unwrap().quoted == self.nodes[b].key.as_ref().unwrap().quoted);
+            if !same {
                 return false;
             }
             stack.push(a);
@@ -227,7 +207,7 @@ impl Document {
     pub fn add_marker(&mut self, name: String, value: String) {
         let id = self.nodes.len();
         self.nodes.push(Node {
-            key: Some(self.encoding.key(name)),
+            key: Some(self.encoding.text(name)),
             part: Part::Atom(value),
         });
         self.nodes[0].part.children_mut().expect("root object").push(id);
@@ -278,7 +258,7 @@ impl Document {
                     continue;
                 }
                 Part::Text(text) => {
-                    out.push_str(&self.encoding.quote(text));
+                    out.push_str(&text.quoted);
                     continue;
                 }
                 Part::Detached => unreachable!("only attached values are rendered"),
