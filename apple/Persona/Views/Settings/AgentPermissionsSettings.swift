@@ -334,7 +334,6 @@ import SwiftUI
             draftPolicy = policyProjection?.policy
             draftPreset = policyProjection?.preset
         }
-        let draftWasDirty = hasUnsavedPolicyChanges
         defer { hasLoaded = true }
         guard let api else {
             error = String(localized: "Not connected to the hub yet")
@@ -350,6 +349,8 @@ import SwiftUI
             let loadedAssistant = try await assistantTask
             let loadedConfig = try? await configTask
             guard read == reads else { return }
+            // Recheck dirtiness after the await so an edit made while the refresh was in flight is kept.
+            let draftWasDirty = hasUnsavedPolicyChanges
             assistant = loadedAssistant
             if let loadedConfig { config = loadedConfig }
             if draftPolicy == nil || !draftWasDirty {
@@ -1705,7 +1706,7 @@ struct Permissions3Plus1Section: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     if tier == .autoWithinScope {
-                        Text(PermissionPolicyCopy.personalScopeSummary(current.scope))
+                        Text(PermissionPolicyCopy.personalScopeSummary(current.scope, domain: domain))
                             .font(Theme.Font.label)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)

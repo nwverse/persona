@@ -7,8 +7,9 @@ import Foundation
 //   - three capability tracks (workspace & device, outward & personal domains, credentials & sovereignty),
 //   - the three preset profiles and the server-derived `custom` projection,
 //   - the migration view projected beside the policy on /assistant and /model-config.
-// Raw string wrappers keep values a newer server may add intact, so decoding never fails closed on
-// the whole assistant state and a full policy document round-trips unchanged.
+// Raw string wrappers and retained unknown JSON members keep values a newer server may add intact, so
+// decoding never fails closed on the whole assistant state and a full policy document round-trips
+// unchanged without erasing newer fields during rolling upgrades.
 
 /// One closed-set wire token: a known member or a value from a newer server kept verbatim.
 public nonisolated protocol PermissionWireToken: RawRepresentable, Codable, Hashable, Sendable where RawValue == String {
@@ -23,6 +24,25 @@ public extension PermissionWireToken {
     func encode(to encoder: Encoder) throws {
         var container = encoder.singleValueContainer()
         try container.encode(rawValue)
+    }
+}
+
+/// A coding key for the known and retained unknown members of one wire object.
+private nonisolated struct PermissionAnyKey: CodingKey {
+    let stringValue: String
+    var intValue: Int? { nil }
+
+    init(_ string: String) { stringValue = string }
+    init?(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { nil }
+}
+
+private nonisolated func permissionEncodeUnknown(_ unknown: [String: JSONValue], known: Set<String>,
+                                                into container: inout KeyedEncodingContainer<PermissionAnyKey>) throws {
+    for key in unknown.keys.sorted() where !known.contains(key) {
+        if let value = unknown[key] {
+            try container.encode(value, forKey: PermissionAnyKey(key))
+        }
     }
 }
 
@@ -122,18 +142,40 @@ public nonisolated struct PermissionAutomationRule: Codable, Hashable, Sendable 
     public var source: String
     public var allowedActions: [String]?
     public var targetAllowlist: [String]?
+    /// Members added by a newer server, kept verbatim and re-encoded on full-document writes.
+    public var unknownFields: [String: JSONValue]
 
-    public init(id: String, source: String, allowedActions: [String]? = nil, targetAllowlist: [String]? = nil) {
+    public init(id: String, source: String, allowedActions: [String]? = nil, targetAllowlist: [String]? = nil,
+                unknownFields: [String: JSONValue] = [:]) {
         self.id = id
         self.source = source
         self.allowedActions = allowedActions
         self.targetAllowlist = targetAllowlist
+        self.unknownFields = unknownFields
     }
 
-    enum CodingKeys: String, CodingKey {
-        case id, source
-        case allowedActions = "allowed_actions"
-        case targetAllowlist = "target_allowlist"
+    private static let knownKeys: Set<String> = ["id", "source", "allowed_actions", "target_allowlist"]
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: PermissionAnyKey.self)
+        id = try c.decode(String.self, forKey: PermissionAnyKey("id"))
+        source = try c.decode(String.self, forKey: PermissionAnyKey("source"))
+        allowedActions = try c.decodeIfPresent([String].self, forKey: PermissionAnyKey("allowed_actions"))
+        targetAllowlist = try c.decodeIfPresent([String].self, forKey: PermissionAnyKey("target_allowlist"))
+        var unknown: [String: JSONValue] = [:]
+        for key in c.allKeys where !Self.knownKeys.contains(key.stringValue) {
+            unknown[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+        }
+        unknownFields = unknown
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: PermissionAnyKey.self)
+        try c.encode(id, forKey: PermissionAnyKey("id"))
+        try c.encode(source, forKey: PermissionAnyKey("source"))
+        try c.encodeIfPresent(allowedActions, forKey: PermissionAnyKey("allowed_actions"))
+        try c.encodeIfPresent(targetAllowlist, forKey: PermissionAnyKey("target_allowlist"))
+        try permissionEncodeUnknown(unknownFields, known: Self.knownKeys, into: &c)
     }
 }
 
@@ -143,20 +185,41 @@ public nonisolated struct PermissionTriggerPolicy: Codable, Hashable, Sendable {
     public var externalTier: PermissionExternalTier
     public var automationRules: [PermissionAutomationRule]?
     public var externalAllowedActions: [String]?
+    /// Members added by a newer server, kept verbatim and re-encoded on full-document writes.
+    public var unknownFields: [String: JSONValue]
 
     public init(automationTier: PermissionAutomationTier, externalTier: PermissionExternalTier,
-                automationRules: [PermissionAutomationRule]? = nil, externalAllowedActions: [String]? = nil) {
+                automationRules: [PermissionAutomationRule]? = nil, externalAllowedActions: [String]? = nil,
+                unknownFields: [String: JSONValue] = [:]) {
         self.automationTier = automationTier
         self.externalTier = externalTier
         self.automationRules = automationRules
         self.externalAllowedActions = externalAllowedActions
+        self.unknownFields = unknownFields
     }
 
-    enum CodingKeys: String, CodingKey {
-        case automationTier = "automation_tier"
-        case externalTier = "external_tier"
-        case automationRules = "automation_rules"
-        case externalAllowedActions = "external_allowed_actions"
+    private static let knownKeys: Set<String> = ["automation_tier", "external_tier", "automation_rules", "external_allowed_actions"]
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: PermissionAnyKey.self)
+        automationTier = try c.decode(PermissionAutomationTier.self, forKey: PermissionAnyKey("automation_tier"))
+        externalTier = try c.decode(PermissionExternalTier.self, forKey: PermissionAnyKey("external_tier"))
+        automationRules = try c.decodeIfPresent([PermissionAutomationRule].self, forKey: PermissionAnyKey("automation_rules"))
+        externalAllowedActions = try c.decodeIfPresent([String].self, forKey: PermissionAnyKey("external_allowed_actions"))
+        var unknown: [String: JSONValue] = [:]
+        for key in c.allKeys where !Self.knownKeys.contains(key.stringValue) {
+            unknown[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+        }
+        unknownFields = unknown
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: PermissionAnyKey.self)
+        try c.encode(automationTier, forKey: PermissionAnyKey("automation_tier"))
+        try c.encode(externalTier, forKey: PermissionAnyKey("external_tier"))
+        try c.encodeIfPresent(automationRules, forKey: PermissionAnyKey("automation_rules"))
+        try c.encodeIfPresent(externalAllowedActions, forKey: PermissionAnyKey("external_allowed_actions"))
+        try permissionEncodeUnknown(unknownFields, known: Self.knownKeys, into: &c)
     }
 }
 
@@ -165,15 +228,34 @@ public nonisolated struct PermissionTriggerPolicy: Codable, Hashable, Sendable {
 public nonisolated struct PermissionWorkspacePolicy: Codable, Hashable, Sendable {
     public var tier: PermissionWorkspaceTier
     public var confirmHighRiskChanges: Bool
+    /// Members added by a newer server, kept verbatim and re-encoded on full-document writes.
+    public var unknownFields: [String: JSONValue]
 
-    public init(tier: PermissionWorkspaceTier, confirmHighRiskChanges: Bool) {
+    public init(tier: PermissionWorkspaceTier, confirmHighRiskChanges: Bool,
+                unknownFields: [String: JSONValue] = [:]) {
         self.tier = tier
         self.confirmHighRiskChanges = confirmHighRiskChanges
+        self.unknownFields = unknownFields
     }
 
-    enum CodingKeys: String, CodingKey {
-        case tier
-        case confirmHighRiskChanges = "confirm_high_risk_changes"
+    private static let knownKeys: Set<String> = ["tier", "confirm_high_risk_changes"]
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: PermissionAnyKey.self)
+        tier = try c.decode(PermissionWorkspaceTier.self, forKey: PermissionAnyKey("tier"))
+        confirmHighRiskChanges = try c.decode(Bool.self, forKey: PermissionAnyKey("confirm_high_risk_changes"))
+        var unknown: [String: JSONValue] = [:]
+        for key in c.allKeys where !Self.knownKeys.contains(key.stringValue) {
+            unknown[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+        }
+        unknownFields = unknown
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: PermissionAnyKey.self)
+        try c.encode(tier, forKey: PermissionAnyKey("tier"))
+        try c.encode(confirmHighRiskChanges, forKey: PermissionAnyKey("confirm_high_risk_changes"))
+        try permissionEncodeUnknown(unknownFields, known: Self.knownKeys, into: &c)
     }
 }
 
@@ -184,23 +266,46 @@ public nonisolated struct PermissionScopeLimits: Codable, Hashable, Sendable {
     public var allowedMerchants: [String]?
     public var allowedChannels: [String]?
     public var allowedRecipients: [String]?
+    /// Members added by a newer server, kept verbatim and re-encoded on full-document writes.
+    public var unknownFields: [String: JSONValue]
 
     public init(perTransactionCapCents: Int64? = nil, dailyCapCents: Int64? = nil,
                 allowedMerchants: [String]? = nil, allowedChannels: [String]? = nil,
-                allowedRecipients: [String]? = nil) {
+                allowedRecipients: [String]? = nil, unknownFields: [String: JSONValue] = [:]) {
         self.perTransactionCapCents = perTransactionCapCents
         self.dailyCapCents = dailyCapCents
         self.allowedMerchants = allowedMerchants
         self.allowedChannels = allowedChannels
         self.allowedRecipients = allowedRecipients
+        self.unknownFields = unknownFields
     }
 
-    enum CodingKeys: String, CodingKey {
-        case perTransactionCapCents = "per_transaction_cap_cents"
-        case dailyCapCents = "daily_cap_cents"
-        case allowedMerchants = "allowed_merchants"
-        case allowedChannels = "allowed_channels"
-        case allowedRecipients = "allowed_recipients"
+    private static let knownKeys: Set<String> = [
+        "per_transaction_cap_cents", "daily_cap_cents", "allowed_merchants", "allowed_channels", "allowed_recipients",
+    ]
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: PermissionAnyKey.self)
+        perTransactionCapCents = try c.decodeIfPresent(Int64.self, forKey: PermissionAnyKey("per_transaction_cap_cents"))
+        dailyCapCents = try c.decodeIfPresent(Int64.self, forKey: PermissionAnyKey("daily_cap_cents"))
+        allowedMerchants = try c.decodeIfPresent([String].self, forKey: PermissionAnyKey("allowed_merchants"))
+        allowedChannels = try c.decodeIfPresent([String].self, forKey: PermissionAnyKey("allowed_channels"))
+        allowedRecipients = try c.decodeIfPresent([String].self, forKey: PermissionAnyKey("allowed_recipients"))
+        var unknown: [String: JSONValue] = [:]
+        for key in c.allKeys where !Self.knownKeys.contains(key.stringValue) {
+            unknown[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+        }
+        unknownFields = unknown
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: PermissionAnyKey.self)
+        try c.encodeIfPresent(perTransactionCapCents, forKey: PermissionAnyKey("per_transaction_cap_cents"))
+        try c.encodeIfPresent(dailyCapCents, forKey: PermissionAnyKey("daily_cap_cents"))
+        try c.encodeIfPresent(allowedMerchants, forKey: PermissionAnyKey("allowed_merchants"))
+        try c.encodeIfPresent(allowedChannels, forKey: PermissionAnyKey("allowed_channels"))
+        try c.encodeIfPresent(allowedRecipients, forKey: PermissionAnyKey("allowed_recipients"))
+        try permissionEncodeUnknown(unknownFields, known: Self.knownKeys, into: &c)
     }
 
     public var isEmpty: Bool {
@@ -213,10 +318,34 @@ public nonisolated struct PermissionScopeLimits: Codable, Hashable, Sendable {
 public nonisolated struct PermissionPersonalDomainPolicy: Codable, Hashable, Sendable {
     public var tier: PermissionPersonalTier
     public var scope: PermissionScopeLimits
+    /// Members added by a newer server, kept verbatim and re-encoded on full-document writes.
+    public var unknownFields: [String: JSONValue]
 
-    public init(tier: PermissionPersonalTier, scope: PermissionScopeLimits = PermissionScopeLimits()) {
+    public init(tier: PermissionPersonalTier, scope: PermissionScopeLimits = PermissionScopeLimits(),
+                unknownFields: [String: JSONValue] = [:]) {
         self.tier = tier
         self.scope = scope
+        self.unknownFields = unknownFields
+    }
+
+    private static let knownKeys: Set<String> = ["tier", "scope"]
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: PermissionAnyKey.self)
+        tier = try c.decode(PermissionPersonalTier.self, forKey: PermissionAnyKey("tier"))
+        scope = try c.decodeIfPresent(PermissionScopeLimits.self, forKey: PermissionAnyKey("scope")) ?? PermissionScopeLimits()
+        var unknown: [String: JSONValue] = [:]
+        for key in c.allKeys where !Self.knownKeys.contains(key.stringValue) {
+            unknown[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+        }
+        unknownFields = unknown
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: PermissionAnyKey.self)
+        try c.encode(tier, forKey: PermissionAnyKey("tier"))
+        try c.encode(scope, forKey: PermissionAnyKey("scope"))
+        try permissionEncodeUnknown(unknownFields, known: Self.knownKeys, into: &c)
     }
 }
 
@@ -225,18 +354,37 @@ public nonisolated struct PermissionPersonalPolicies: Codable, Hashable, Sendabl
     public var moneySpending: PermissionPersonalDomainPolicy
     public var healthPrivacy: PermissionPersonalDomainPolicy
     public var speakingAsOwner: PermissionPersonalDomainPolicy
+    /// Members added by a newer server, kept verbatim and re-encoded on full-document writes.
+    public var unknownFields: [String: JSONValue]
 
     public init(moneySpending: PermissionPersonalDomainPolicy, healthPrivacy: PermissionPersonalDomainPolicy,
-                speakingAsOwner: PermissionPersonalDomainPolicy) {
+                speakingAsOwner: PermissionPersonalDomainPolicy, unknownFields: [String: JSONValue] = [:]) {
         self.moneySpending = moneySpending
         self.healthPrivacy = healthPrivacy
         self.speakingAsOwner = speakingAsOwner
+        self.unknownFields = unknownFields
     }
 
-    enum CodingKeys: String, CodingKey {
-        case moneySpending = "money_spending"
-        case healthPrivacy = "health_privacy"
-        case speakingAsOwner = "speaking_as_owner"
+    private static let knownKeys: Set<String> = ["money_spending", "health_privacy", "speaking_as_owner"]
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: PermissionAnyKey.self)
+        moneySpending = try c.decode(PermissionPersonalDomainPolicy.self, forKey: PermissionAnyKey("money_spending"))
+        healthPrivacy = try c.decode(PermissionPersonalDomainPolicy.self, forKey: PermissionAnyKey("health_privacy"))
+        speakingAsOwner = try c.decode(PermissionPersonalDomainPolicy.self, forKey: PermissionAnyKey("speaking_as_owner"))
+        var unknown: [String: JSONValue] = [:]
+        for key in c.allKeys where !Self.knownKeys.contains(key.stringValue) {
+            unknown[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+        }
+        unknownFields = unknown
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: PermissionAnyKey.self)
+        try c.encode(moneySpending, forKey: PermissionAnyKey("money_spending"))
+        try c.encode(healthPrivacy, forKey: PermissionAnyKey("health_privacy"))
+        try c.encode(speakingAsOwner, forKey: PermissionAnyKey("speaking_as_owner"))
+        try permissionEncodeUnknown(unknownFields, known: Self.knownKeys, into: &c)
     }
 }
 
@@ -244,15 +392,34 @@ public nonisolated struct PermissionPersonalPolicies: Codable, Hashable, Sendabl
 public nonisolated struct PermissionCredentialDomainPolicy: Codable, Hashable, Sendable {
     public var tier: PermissionCredentialTier
     public var allowedVaultTargets: [String]?
+    /// Members added by a newer server, kept verbatim and re-encoded on full-document writes.
+    public var unknownFields: [String: JSONValue]
 
-    public init(tier: PermissionCredentialTier, allowedVaultTargets: [String]? = nil) {
+    public init(tier: PermissionCredentialTier, allowedVaultTargets: [String]? = nil,
+                unknownFields: [String: JSONValue] = [:]) {
         self.tier = tier
         self.allowedVaultTargets = allowedVaultTargets
+        self.unknownFields = unknownFields
     }
 
-    enum CodingKeys: String, CodingKey {
-        case tier
-        case allowedVaultTargets = "allowed_vault_targets"
+    private static let knownKeys: Set<String> = ["tier", "allowed_vault_targets"]
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: PermissionAnyKey.self)
+        tier = try c.decode(PermissionCredentialTier.self, forKey: PermissionAnyKey("tier"))
+        allowedVaultTargets = try c.decodeIfPresent([String].self, forKey: PermissionAnyKey("allowed_vault_targets"))
+        var unknown: [String: JSONValue] = [:]
+        for key in c.allKeys where !Self.knownKeys.contains(key.stringValue) {
+            unknown[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+        }
+        unknownFields = unknown
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: PermissionAnyKey.self)
+        try c.encode(tier, forKey: PermissionAnyKey("tier"))
+        try c.encodeIfPresent(allowedVaultTargets, forKey: PermissionAnyKey("allowed_vault_targets"))
+        try permissionEncodeUnknown(unknownFields, known: Self.knownKeys, into: &c)
     }
 }
 
@@ -262,20 +429,43 @@ public nonisolated struct PermissionCredentialPolicies: Codable, Hashable, Senda
     public var secondFactor: PermissionCredentialDomainPolicy
     public var devicePhysicalLock: PermissionCredentialDomainPolicy
     public var policySettingsMutation: PermissionCredentialDomainPolicy
+    /// Members added by a newer server, kept verbatim and re-encoded on full-document writes.
+    public var unknownFields: [String: JSONValue]
 
     public init(passwordsLogin: PermissionCredentialDomainPolicy, secondFactor: PermissionCredentialDomainPolicy,
-                devicePhysicalLock: PermissionCredentialDomainPolicy, policySettingsMutation: PermissionCredentialDomainPolicy) {
+                devicePhysicalLock: PermissionCredentialDomainPolicy, policySettingsMutation: PermissionCredentialDomainPolicy,
+                unknownFields: [String: JSONValue] = [:]) {
         self.passwordsLogin = passwordsLogin
         self.secondFactor = secondFactor
         self.devicePhysicalLock = devicePhysicalLock
         self.policySettingsMutation = policySettingsMutation
+        self.unknownFields = unknownFields
     }
 
-    enum CodingKeys: String, CodingKey {
-        case passwordsLogin = "passwords_login"
-        case secondFactor = "second_factor"
-        case devicePhysicalLock = "device_physical_lock"
-        case policySettingsMutation = "policy_settings_mutation"
+    private static let knownKeys: Set<String> = [
+        "passwords_login", "second_factor", "device_physical_lock", "policy_settings_mutation",
+    ]
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: PermissionAnyKey.self)
+        passwordsLogin = try c.decode(PermissionCredentialDomainPolicy.self, forKey: PermissionAnyKey("passwords_login"))
+        secondFactor = try c.decode(PermissionCredentialDomainPolicy.self, forKey: PermissionAnyKey("second_factor"))
+        devicePhysicalLock = try c.decode(PermissionCredentialDomainPolicy.self, forKey: PermissionAnyKey("device_physical_lock"))
+        policySettingsMutation = try c.decode(PermissionCredentialDomainPolicy.self, forKey: PermissionAnyKey("policy_settings_mutation"))
+        var unknown: [String: JSONValue] = [:]
+        for key in c.allKeys where !Self.knownKeys.contains(key.stringValue) {
+            unknown[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+        }
+        unknownFields = unknown
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: PermissionAnyKey.self)
+        try c.encode(passwordsLogin, forKey: PermissionAnyKey("passwords_login"))
+        try c.encode(secondFactor, forKey: PermissionAnyKey("second_factor"))
+        try c.encode(devicePhysicalLock, forKey: PermissionAnyKey("device_physical_lock"))
+        try c.encode(policySettingsMutation, forKey: PermissionAnyKey("policy_settings_mutation"))
+        try permissionEncodeUnknown(unknownFields, known: Self.knownKeys, into: &c)
     }
 }
 
@@ -285,17 +475,41 @@ public nonisolated struct PermissionPolicy: Codable, Hashable, Sendable {
     public var workspace: PermissionWorkspacePolicy
     public var personal: PermissionPersonalPolicies
     public var credentials: PermissionCredentialPolicies
+    /// Members added by a newer server (for example a new block), kept verbatim and re-encoded on writes.
+    public var unknownFields: [String: JSONValue]
 
     public init(trigger: PermissionTriggerPolicy, workspace: PermissionWorkspacePolicy,
-                personal: PermissionPersonalPolicies, credentials: PermissionCredentialPolicies) {
+                personal: PermissionPersonalPolicies, credentials: PermissionCredentialPolicies,
+                unknownFields: [String: JSONValue] = [:]) {
         self.trigger = trigger
         self.workspace = workspace
         self.personal = personal
         self.credentials = credentials
+        self.unknownFields = unknownFields
     }
 
-    enum CodingKeys: String, CodingKey {
-        case trigger, workspace, personal, credentials
+    private static let knownKeys: Set<String> = ["trigger", "workspace", "personal", "credentials"]
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: PermissionAnyKey.self)
+        trigger = try c.decode(PermissionTriggerPolicy.self, forKey: PermissionAnyKey("trigger"))
+        workspace = try c.decode(PermissionWorkspacePolicy.self, forKey: PermissionAnyKey("workspace"))
+        personal = try c.decode(PermissionPersonalPolicies.self, forKey: PermissionAnyKey("personal"))
+        credentials = try c.decode(PermissionCredentialPolicies.self, forKey: PermissionAnyKey("credentials"))
+        var unknown: [String: JSONValue] = [:]
+        for key in c.allKeys where !Self.knownKeys.contains(key.stringValue) {
+            unknown[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+        }
+        unknownFields = unknown
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: PermissionAnyKey.self)
+        try c.encode(trigger, forKey: PermissionAnyKey("trigger"))
+        try c.encode(workspace, forKey: PermissionAnyKey("workspace"))
+        try c.encode(personal, forKey: PermissionAnyKey("personal"))
+        try c.encode(credentials, forKey: PermissionAnyKey("credentials"))
+        try permissionEncodeUnknown(unknownFields, known: Self.knownKeys, into: &c)
     }
 }
 
@@ -353,27 +567,31 @@ public nonisolated struct PermissionPolicyProjection: Codable, Hashable, Sendabl
         self.policy = policy
     }
 
-    enum CodingKeys: String, CodingKey {
-        case preset, trigger, workspace, personal, credentials
-    }
+    private static let knownKeys: Set<String> = ["preset", "trigger", "workspace", "personal", "credentials"]
 
     public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        preset = try c.decode(PermissionPreset.self, forKey: .preset)
-        policy = PermissionPolicy(
-            trigger: try c.decode(PermissionTriggerPolicy.self, forKey: .trigger),
-            workspace: try c.decode(PermissionWorkspacePolicy.self, forKey: .workspace),
-            personal: try c.decode(PermissionPersonalPolicies.self, forKey: .personal),
-            credentials: try c.decode(PermissionCredentialPolicies.self, forKey: .credentials))
+        let c = try decoder.container(keyedBy: PermissionAnyKey.self)
+        preset = try c.decode(PermissionPreset.self, forKey: PermissionAnyKey("preset"))
+        let trigger = try c.decode(PermissionTriggerPolicy.self, forKey: PermissionAnyKey("trigger"))
+        let workspace = try c.decode(PermissionWorkspacePolicy.self, forKey: PermissionAnyKey("workspace"))
+        let personal = try c.decode(PermissionPersonalPolicies.self, forKey: PermissionAnyKey("personal"))
+        let credentials = try c.decode(PermissionCredentialPolicies.self, forKey: PermissionAnyKey("credentials"))
+        var unknown: [String: JSONValue] = [:]
+        for key in c.allKeys where !Self.knownKeys.contains(key.stringValue) {
+            unknown[key.stringValue] = try c.decode(JSONValue.self, forKey: key)
+        }
+        policy = PermissionPolicy(trigger: trigger, workspace: workspace, personal: personal,
+                                  credentials: credentials, unknownFields: unknown)
     }
 
     public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(preset, forKey: .preset)
-        try c.encode(policy.trigger, forKey: .trigger)
-        try c.encode(policy.workspace, forKey: .workspace)
-        try c.encode(policy.personal, forKey: .personal)
-        try c.encode(policy.credentials, forKey: .credentials)
+        var c = encoder.container(keyedBy: PermissionAnyKey.self)
+        try c.encode(preset, forKey: PermissionAnyKey("preset"))
+        try c.encode(policy.trigger, forKey: PermissionAnyKey("trigger"))
+        try c.encode(policy.workspace, forKey: PermissionAnyKey("workspace"))
+        try c.encode(policy.personal, forKey: PermissionAnyKey("personal"))
+        try c.encode(policy.credentials, forKey: PermissionAnyKey("credentials"))
+        try permissionEncodeUnknown(policy.unknownFields, known: Self.knownKeys, into: &c)
     }
 }
 
@@ -404,7 +622,8 @@ public nonisolated struct PermissionMigrationView: Codable, Hashable, Sendable {
 }
 
 /// One write to the canonical 3+1 policy: a preset, or a complete policy document (every block and
-/// domain, so the server replaces the stored policy instead of merging stale members).
+/// domain, so the server replaces the stored policy instead of merging stale members). Unknown
+/// members retained from a newer server are re-emitted with the document.
 public nonisolated enum PermissionPolicyWrite: Hashable, Sendable, Encodable {
     case preset(PermissionPreset)
     case policy(PermissionPolicy)

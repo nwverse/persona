@@ -525,6 +525,89 @@ final class PermissionPolicy3Plus1Tests: XCTestCase {
         XCTAssertTrue(SettingsV2Registry.modifiedCategories(state: legacyAutonomous).contains(.automation))
     }
 
+    func testEditsMadeDuringInFlightRefreshArePreserved() async throws {
+        let developer = PermissionPolicy.preset(.developerVelocity)!
+        let data = try assistantJSON(policy: developer, preset: .developerVelocity)
+        let held = try JSON.decoder.decode(APIClient.AssistantState.self, from: data)
+        let hub = FakeHub()
+        let started = expectation(description: "refresh started")
+        var release: CheckedContinuation<Void, Never>?
+        hub.onAsync("GET", "/api/v1/assistant") { _ in
+            started.fulfill()
+            await withCheckedContinuation { continuation in
+                release = continuation
+            }
+            return data
+        }
+        hub.on("GET", "/api/v1/model-config", json: #"{"purposes":[],"providers":[]}"#)
+        let model = AgentPermissionsModel(deps: .init(
+            api: { hub.client },
+            hubFeatures: { [self.permissionsFeature] },
+            heldAssistant: { held },
+            savedAssistant: { _ in },
+            toast: { _ in }))
+        let refresh = Task { await model.load(fresh: true) }
+        await fulfillment(of: [started], timeout: 2)
+
+        // Edit while the refresh is awaiting the server; the retry must not overwrite this draft.
+        model.setWorkspaceTier(.askEveryTime)
+        XCTAssertEqual(model.draftPolicy?.workspace.tier, .askEveryTime)
+        release?.resume()
+        release = nil
+        await refresh.value
+
+        XCTAssertEqual(model.savedPolicy, developer)
+        XCTAssertEqual(model.draftPolicy?.workspace.tier, .askEveryTime,
+                       "an edit made while the refresh was in flight survives the server projection")
+        XCTAssertTrue(model.hasUnsavedPolicyChanges)
+        XCTAssertEqual(model.draftPreset, nil)
+    }
+
+    func testPersonalScopeSummaryShowsOnlyEnforcedDimensions() {
+        let mixed = PermissionScopeLimits(
+            perTransactionCapCents: 2500, dailyCapCents: 10000,
+            allowedMerchants: ["shop.example"], allowedChannels: ["web", "chat"],
+            allowedRecipients: ["me@example.com"])
+        let perTransaction = String(localized: "Per-transaction cap [Agent Permissions]")
+        let daily = String(localized: "Daily cap [Agent Permissions]")
+        let channels = String(localized: "Allowed channels [Agent Permissions]")
+        let merchants = String(localized: "Allowed merchants [Agent Permissions]")
+
+        let money = PermissionPolicyCopy.personalScopeSummary(mixed, domain: .moneySpending)
+        XCTAssertTrue(money.contains("shop.example"))
+        XCTAssertTrue(money.contains("me@example.com"))
+        XCTAssertTrue(money.contains(perTransaction))
+        XCTAssertTrue(money.contains(daily))
+        XCTAssertTrue(money.contains(merchants))
+        XCTAssertFalse(money.contains(channels))
+        XCTAssertFalse(money.contains("web, chat"))
+
+        let health = PermissionPolicyCopy.personalScopeSummary(mixed, domain: .healthPrivacy)
+        XCTAssertTrue(health.contains("web, chat"))
+        XCTAssertTrue(health.contains("me@example.com"))
+        XCTAssertTrue(health.contains(channels))
+        XCTAssertFalse(health.contains("shop.example"))
+        XCTAssertFalse(health.contains(perTransaction))
+        XCTAssertFalse(health.contains(daily))
+        XCTAssertFalse(health.contains(merchants))
+
+        let speaking = PermissionPolicyCopy.personalScopeSummary(mixed, domain: .speakingAsOwner)
+        XCTAssertTrue(speaking.contains("web, chat"))
+        XCTAssertTrue(speaking.contains("me@example.com"))
+        XCTAssertTrue(speaking.contains(channels))
+        XCTAssertFalse(speaking.contains("shop.example"))
+        XCTAssertFalse(speaking.contains(perTransaction))
+        XCTAssertFalse(speaking.contains(daily))
+
+        // A scope holding only dimensions the evaluator ignores reads as no applicable limits.
+        let empty = PermissionPolicyCopy.personalScopeSummary(PermissionScopeLimits(), domain: .moneySpending)
+        let moneyIgnoredOnly = PermissionScopeLimits(allowedChannels: ["web"])
+        XCTAssertEqual(PermissionPolicyCopy.personalScopeSummary(moneyIgnoredOnly, domain: .moneySpending), empty)
+        let channelIgnoredOnly = PermissionScopeLimits(perTransactionCapCents: 2500, allowedMerchants: ["shop.example"])
+        XCTAssertEqual(PermissionPolicyCopy.personalScopeSummary(channelIgnoredOnly, domain: .healthPrivacy), empty)
+        XCTAssertEqual(PermissionPolicyCopy.personalScopeSummary(channelIgnoredOnly, domain: .speakingAsOwner), empty)
+    }
+
     // MARK: 5. Light and dark rendering evidence (PERSONA_SHOTS=<dir>)
 
     func testRenderPermissions3Plus1ScreenshotsWhenRequested() async throws {

@@ -149,6 +149,85 @@ final class PermissionPolicyWireTests: XCTestCase {
         XCTAssertNil(PermissionPolicy.preset(.custom))
     }
 
+    func testUnknownPolicyAndNestedFieldsSurviveMutateAndFullDocumentRoundTrip() throws {
+        let json = #"""
+        {
+          "preset": "developer_velocity",
+          "future_block": {"enabled": true, "limit": 3},
+          "trigger": {
+            "automation_tier": "rule_allowlist",
+            "external_tier": "read_only_draft",
+            "automation_rules": [
+              {"id": "alerts", "source": "schedule", "allowed_actions": ["notify"], "future_rule": {"priority": 2}}
+            ],
+            "future_trigger": ["a", "b"]
+          },
+          "workspace": {"tier": "full_access", "confirm_high_risk_changes": true, "future_workspace": "keep"},
+          "personal": {
+            "future_personal": {"x": 1},
+            "money_spending": {
+              "tier": "auto_within_scope",
+              "future_domain": true,
+              "scope": {"per_transaction_cap_cents": 2500, "future_scope": {"cap": 5}}
+            },
+            "health_privacy": {"tier": "ask_every_time", "scope": {}},
+            "speaking_as_owner": {"tier": "disabled", "scope": {}}
+          },
+          "credentials": {
+            "future_credentials": false,
+            "passwords_login": {"tier": "managed_vault_auto_fill", "allowed_vault_targets": ["vault://login/example"], "future_credential_domain": "keep"},
+            "second_factor": {"tier": "owner_isolated_only"},
+            "device_physical_lock": {"tier": "disabled"},
+            "policy_settings_mutation": {"tier": "owner_isolated_only"}
+          }
+        }
+        """#
+        let projection = try JSONDecoder().decode(PermissionPolicyProjection.self, from: Data(json.utf8))
+        XCTAssertNotNil(projection.policy.unknownFields["future_block"])
+        XCTAssertNotNil(projection.policy.trigger.unknownFields["future_trigger"])
+        XCTAssertNotNil(projection.policy.workspace.unknownFields["future_workspace"])
+        XCTAssertNotNil(projection.policy.personal.unknownFields["future_personal"])
+        XCTAssertNotNil(projection.policy.personal.moneySpending.unknownFields["future_domain"])
+        XCTAssertNotNil(projection.policy.personal.moneySpending.scope.unknownFields["future_scope"])
+        XCTAssertNotNil(projection.policy.credentials.unknownFields["future_credentials"])
+        XCTAssertNotNil(projection.policy.credentials.passwordsLogin.unknownFields["future_credential_domain"])
+        XCTAssertNotNil(projection.policy.trigger.automationRules?.first?.unknownFields["future_rule"])
+
+        // Edit an unrelated tier and encode the full document; every unknown member survives unchanged.
+        var policy = projection.policy
+        policy.workspace.tier = .autoEdit
+        let encoded = try JSONEncoder().encode(PermissionPolicyWrite.policy(policy))
+        let written = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        let original = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        XCTAssertEqual(written["future_block"] as? NSDictionary, original["future_block"] as? NSDictionary)
+        let writtenTrigger = try XCTUnwrap(written["trigger"] as? [String: Any])
+        let originalTrigger = try XCTUnwrap(original["trigger"] as? [String: Any])
+        XCTAssertEqual(writtenTrigger["future_trigger"] as? NSArray, originalTrigger["future_trigger"] as? NSArray)
+        let writtenRules = try XCTUnwrap(writtenTrigger["automation_rules"] as? [[String: Any]])
+        let originalRules = try XCTUnwrap(originalTrigger["automation_rules"] as? [[String: Any]])
+        XCTAssertEqual(writtenRules.first?["future_rule"] as? NSDictionary, originalRules.first?["future_rule"] as? NSDictionary)
+        let writtenWorkspace = try XCTUnwrap(written["workspace"] as? [String: Any])
+        XCTAssertEqual(writtenWorkspace["tier"] as? String, "auto_edit")
+        XCTAssertEqual(writtenWorkspace["future_workspace"] as? String, "keep")
+        let writtenPersonal = try XCTUnwrap(written["personal"] as? [String: Any])
+        XCTAssertNotNil(writtenPersonal["future_personal"])
+        let writtenMoney = try XCTUnwrap(writtenPersonal["money_spending"] as? [String: Any])
+        XCTAssertEqual(writtenMoney["future_domain"] as? Bool, true)
+        let writtenScope = try XCTUnwrap(writtenMoney["scope"] as? [String: Any])
+        XCTAssertEqual((writtenScope["future_scope"] as? [String: Any])?["cap"] as? Int, 5)
+        let writtenCredentials = try XCTUnwrap(written["credentials"] as? [String: Any])
+        XCTAssertEqual(writtenCredentials["future_credentials"] as? Bool, false)
+        let writtenPasswords = try XCTUnwrap(writtenCredentials["passwords_login"] as? [String: Any])
+        XCTAssertEqual(writtenPasswords["future_credential_domain"] as? String, "keep")
+
+        let decodedAgain = try JSONDecoder().decode(PermissionPolicy.self, from: encoded)
+        XCTAssertEqual(decodedAgain, policy)
+
+        // The projection itself also round-trips unknown members.
+        let projectionAgain = try JSONDecoder().decode(PermissionPolicyProjection.self, from: try JSONEncoder().encode(projection))
+        XCTAssertEqual(projectionAgain, projection)
+    }
+
     func testUnknownTokensAndUnknownPresetSurviveDecoding() throws {
         let json = #"""
         {

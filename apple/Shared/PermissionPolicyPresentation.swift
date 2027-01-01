@@ -246,25 +246,32 @@ nonisolated enum PermissionPolicyCopy {
 
     // MARK: Limits and allowlists
 
-    static func personalScopeSummary(_ scope: PermissionScopeLimits) -> String {
-        guard !scope.isEmpty else {
-            return String(localized: "No limits set — every action asks first. [Agent Permissions]")
-        }
+    /// Scope limits that actually constrain this domain, matching the server evaluator:
+    /// money spending uses amount caps, merchants and recipients; health/privacy and speaking as the
+    /// owner use channels and recipients. Other dimensions are ignored by the evaluator and never shown.
+    static func personalScopeSummary(_ scope: PermissionScopeLimits, domain: PermissionPersonalDomain) -> String {
         var parts: [String] = []
-        if let cents = scope.perTransactionCapCents, cents > 0 {
-            parts.append(labeled(String(localized: "Per-transaction cap [Agent Permissions]"), amount(cents)))
-        }
-        if let cents = scope.dailyCapCents, cents > 0 {
-            parts.append(labeled(String(localized: "Daily cap [Agent Permissions]"), amount(cents)))
-        }
-        if let list = scope.allowedMerchants, !list.isEmpty {
-            parts.append(labeled(String(localized: "Allowed merchants [Agent Permissions]"), list.joined(separator: ", ")))
-        }
-        if let list = scope.allowedChannels, !list.isEmpty {
-            parts.append(labeled(String(localized: "Allowed channels [Agent Permissions]"), list.joined(separator: ", ")))
-        }
-        if let list = scope.allowedRecipients, !list.isEmpty {
-            parts.append(labeled(String(localized: "Allowed recipients [Agent Permissions]"), list.joined(separator: ", ")))
+        switch domain {
+        case .moneySpending:
+            if let cents = scope.perTransactionCapCents, cents > 0 {
+                parts.append(labeled(String(localized: "Per-transaction cap [Agent Permissions]"), amount(cents)))
+            }
+            if let cents = scope.dailyCapCents, cents > 0 {
+                parts.append(labeled(String(localized: "Daily cap [Agent Permissions]"), amount(cents)))
+            }
+            if let list = scope.allowedMerchants, !list.isEmpty {
+                parts.append(labeled(String(localized: "Allowed merchants [Agent Permissions]"), list.joined(separator: ", ")))
+            }
+            if let list = scope.allowedRecipients, !list.isEmpty {
+                parts.append(labeled(String(localized: "Allowed recipients [Agent Permissions]"), list.joined(separator: ", ")))
+            }
+        case .healthPrivacy, .speakingAsOwner:
+            if let list = scope.allowedChannels, !list.isEmpty {
+                parts.append(labeled(String(localized: "Allowed channels [Agent Permissions]"), list.joined(separator: ", ")))
+            }
+            if let list = scope.allowedRecipients, !list.isEmpty {
+                parts.append(labeled(String(localized: "Allowed recipients [Agent Permissions]"), list.joined(separator: ", ")))
+            }
         }
         return parts.isEmpty
             ? String(localized: "No limits set — every action asks first. [Agent Permissions]")
