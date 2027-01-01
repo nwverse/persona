@@ -629,7 +629,7 @@ export function PermissionsPolicyHome({
                     policy.personal[domain].tier = event.target.value as PersonalTier;
                     return policy;
                   })}
-                  className="h-8 min-w-48 max-w-full rounded-control bg-field px-2.5 text-meta text-ink shadow-inset-field outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60 pointer-coarse:min-h-11"
+                  className="h-8 min-w-48 max-w-full rounded-control bg-field px-2.5 text-meta text-ink shadow-inset-field outline-none focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent disabled:opacity-60 pointer-coarse:min-h-11"
                 >
                   {PERSONAL_TIERS.map((tier) => (
                     <option key={tier} value={tier}>{t(PERSONAL_TIER_KEYS[tier].label)}</option>
@@ -673,7 +673,7 @@ export function PermissionsPolicyHome({
                     policy.credentials[domain].tier = event.target.value as CredentialTier;
                     return policy;
                   })}
-                  className="h-8 min-w-48 max-w-full rounded-control bg-field px-2.5 text-meta text-ink shadow-inset-field outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60 pointer-coarse:min-h-11"
+                  className="h-8 min-w-48 max-w-full rounded-control bg-field px-2.5 text-meta text-ink shadow-inset-field outline-none focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent disabled:opacity-60 pointer-coarse:min-h-11"
                 >
                   {CREDENTIAL_TIERS.map((tier) => (
                     <option key={tier} value={tier}>{t(CREDENTIAL_TIER_KEYS[tier].label)}</option>
@@ -721,7 +721,7 @@ export function PermissionsPolicyHome({
                 policy.trigger.automation_tier = event.target.value as AutomationTier;
                 return policy;
               })}
-              className="h-8 min-w-48 max-w-full rounded-control bg-field px-2.5 text-meta text-ink shadow-inset-field outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60 pointer-coarse:min-h-11"
+              className="h-8 min-w-48 max-w-full rounded-control bg-field px-2.5 text-meta text-ink shadow-inset-field outline-none focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent disabled:opacity-60 pointer-coarse:min-h-11"
             >
               {AUTOMATION_TIERS.map((tier) => (
                 <option key={tier} value={tier}>{t(AUTOMATION_TIER_KEYS[tier].label)}</option>
@@ -752,7 +752,7 @@ export function PermissionsPolicyHome({
                 policy.trigger.external_tier = event.target.value as ExternalTriggerTier;
                 return policy;
               })}
-              className="h-8 min-w-48 max-w-full rounded-control bg-field px-2.5 text-meta text-ink shadow-inset-field outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60 pointer-coarse:min-h-11"
+              className="h-8 min-w-48 max-w-full rounded-control bg-field px-2.5 text-meta text-ink shadow-inset-field outline-none focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent disabled:opacity-60 pointer-coarse:min-h-11"
             >
               {EXTERNAL_TRIGGER_TIERS.map((tier) => (
                 <option key={tier} value={tier}>{t(EXTERNAL_TIER_KEYS[tier].label)}</option>
