@@ -17,6 +17,7 @@ pub mod agent_names;
 #[rustfmt::skip]
 pub mod agent_view_wire;
 pub mod answer;
+pub mod attention_decay;
 pub mod background_fold;
 pub mod cache_format;
 pub mod cache_window;
@@ -28,6 +29,7 @@ pub mod chat_search;
 pub mod continuity;
 pub mod counts_views;
 pub mod deep_links;
+pub mod due_groups;
 pub mod entries;
 pub mod file_kinds;
 pub mod file_types;
@@ -52,6 +54,7 @@ pub mod permission_title;
 pub mod pref_scope;
 pub mod recents;
 pub mod reply_language;
+pub mod screen_input;
 #[cfg(feature = "session-search")]
 pub mod session_search;
 pub mod side_fold;

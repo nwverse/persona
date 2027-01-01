@@ -46,6 +46,9 @@ export interface PersonaCoreNative {
   coreProjectForward(input: string): string;
   coreProjectTimeRule(input: string): string;
   coreProjectInputClip(input: string): string;
+  coreProjectDueGroups(input: string): string;
+  coreProjectAttentionDecay(input: string): string;
+  coreProjectScreenInput(input: string): string;
   coreProjectTodoCounts(input: string): string;
   coreProjectPrefScope(input: string): string;
   coreProjectFileTypesExt(input: string): string;

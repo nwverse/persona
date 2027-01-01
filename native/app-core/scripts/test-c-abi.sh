@@ -12,6 +12,7 @@
 # star prompts (13), answer and display_answer (15 + 9 cases), stream_chunks (21),
 # stream_repair (80 complete objects, #9241),
 # forwarding (12), time forms (12) and tool input clipping (21 per encoder),
+# due groups (9 per reader, join and fallback + 9 waits), attention stats and policy (4 + 11), scrolls (9 x 2 + 6),
 # filed to-do counts (11), preference scope (9), file types (2 byte probes and extension checks),
 # plain_open_fence (5 explicit + 31 source-derived expectations, #9563), turns (57 static
 # cases with the checked-in current-iOS overlay applied by the client), task_index (5 complete expected objects plus
@@ -38,7 +39,8 @@ mkdir -p "$OUT"
   -I"$WORK/crates/persona-core-ffi/include" "$WORK/tests/c_abi_smoke.c" \
   -L"$WORK/target/release" -Wl,-rpath,"$WORK/target/release" -lpersona_core -lz -o "$OUT/c_abi_smoke"
 python3 -I "$WORK/tests/message_projection_cases.py" > "$OUT/message_cases.json"
-"$OUT/c_abi_smoke" "$ROOT/spec/fixtures" "$WORK/tests/entries_manifest.json" \
+python3 -I "$WORK/tests/due_decay_scroll_cases.py" > "$OUT/due_decay_scroll.json"
+args=("$ROOT/spec/fixtures" "$WORK/tests/entries_manifest.json" \
   "$WORK/tests/session_search_manifest.json" "$WORK/tests/inbox_manifest.json" \
   "$WORK/tests/triage_manifest.json" "$WORK/tests/sidebar_chats_manifest.json" \
   "$WORK/tests/chat_search_manifest.json" "$WORK/tests/fold_summary_manifest.json" \
@@ -48,7 +50,12 @@ python3 -I "$WORK/tests/message_projection_cases.py" > "$OUT/message_cases.json"
   "$WORK/tests/reply_language_look_colors_manifest.json" \
   "$WORK/tests/injected_star_prompt_manifest.json" "$WORK/tests/sidebar_usage_manifest.json" \
   "$OUT/message_cases.json" "$WORK/tests/message_projection_manifest.json" \
-  "$WORK/tests/todo_counts_pref_scope_file_types_manifest.json"
+  "$WORK/tests/todo_counts_pref_scope_file_types_manifest.json")
+# Keep the first 21 arguments stable. A missing final manifest fails before fixture I/O.
+status=0
+"$OUT/c_abi_smoke" "${args[@]}" >/dev/null 2>&1 || status=$?
+[[ $status == 2 ]] || { printf 'test-c-abi: FAIL missing final manifest returned %s\n' "$status" >&2; exit 1; }
+"$OUT/c_abi_smoke" "${args[@]}" "$OUT/due_decay_scroll.json"
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
 python3 -I -c 'import pathlib,re,sys
 header=pathlib.Path(sys.argv[1]).read_text()

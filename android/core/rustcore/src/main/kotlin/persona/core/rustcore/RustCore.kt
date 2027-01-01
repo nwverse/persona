@@ -186,6 +186,13 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectInputClip(input: String): String
 
+    /** Off-thread host/debug only. JSON null (no wait) and record refusals are successes, not empty strings. */
+    @JvmStatic external fun projectDueGroups(input: String): String
+
+    @JvmStatic external fun projectAttentionDecay(input: String): String
+
+    @JvmStatic external fun projectScreenInput(input: String): String
+
     /** Host/debug replays only. These do not replace hub counts, settings or file previews. */
     @JvmStatic external fun projectTodoCounts(input: String): String
 

@@ -249,6 +249,12 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectTimeRule(input));
   hooks.coreProjectInputClip = displayReplay(() => typeof native.coreProjectInputClip === 'function',
     (input: string): string => native.coreProjectInputClip(input));
+  hooks.coreProjectDueGroups = displayReplay(() => typeof native.coreProjectDueGroups === 'function',
+    (input: string): string => native.coreProjectDueGroups(input));
+  hooks.coreProjectAttentionDecay = displayReplay(() => typeof native.coreProjectAttentionDecay === 'function',
+    (input: string): string => native.coreProjectAttentionDecay(input));
+  hooks.coreProjectScreenInput = displayReplay(() => typeof native.coreProjectScreenInput === 'function',
+    (input: string): string => native.coreProjectScreenInput(input));
   hooks.coreProjectTodoCounts = displayReplay(() => typeof native.coreProjectTodoCounts === 'function',
     (input: string): string => native.coreProjectTodoCounts(input));
   hooks.coreProjectPrefScope = displayReplay(() => typeof native.coreProjectPrefScope === 'function',
@@ -465,6 +471,9 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectForward) names.push('coreProjectForward');
   if (hooks.coreProjectTimeRule) names.push('coreProjectTimeRule');
   if (hooks.coreProjectInputClip) names.push('coreProjectInputClip');
+  if (hooks.coreProjectDueGroups) names.push('coreProjectDueGroups');
+  if (hooks.coreProjectAttentionDecay) names.push('coreProjectAttentionDecay');
+  if (hooks.coreProjectScreenInput) names.push('coreProjectScreenInput');
   if (hooks.coreProjectTodoCounts) names.push('coreProjectTodoCounts');
   if (hooks.coreProjectPrefScope) names.push('coreProjectPrefScope');
   if (hooks.coreProjectFileTypesExt) names.push('coreProjectFileTypesExt');

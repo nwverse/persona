@@ -114,6 +114,18 @@ export function hostInputClip(input) {
   return project(12, 'input_clip', input);
 }
 
+export function hostDueGroups(input) {
+  return project(12, 'due_groups', input);
+}
+
+export function hostAttentionDecay(input) {
+  return project(12, 'attention_decay', input);
+}
+
+export function hostScreenInput(input) {
+  return project(12, 'screen_input', input);
+}
+
 export function hostLookColors(rgba) {
   if (!(rgba instanceof Uint8Array)) throw new TypeError('expected straight RGBA8');
   return send(15, rgba);

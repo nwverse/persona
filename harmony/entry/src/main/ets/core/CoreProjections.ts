@@ -62,6 +62,10 @@ export interface CoreProjectionHooks {
   coreProjectForward?: (input: string) => string;
   coreProjectTimeRule?: (input: string) => string;
   coreProjectInputClip?: (input: string) => string;
+  /** Optional off-thread replays. These do not schedule, deliver notifications or send input. */
+  coreProjectDueGroups?: (input: string) => string;
+  coreProjectAttentionDecay?: (input: string) => string;
+  coreProjectScreenInput?: (input: string) => string;
   /** Optional replays only. Keep the hub's counts, effective settings and MIME authoritative. */
   coreProjectTodoCounts?: (input: string) => string;
   coreProjectPrefScope?: (input: string) => string;
@@ -121,6 +125,9 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectForward) next.coreProjectForward = source.coreProjectForward;
   if (source.coreProjectTimeRule) next.coreProjectTimeRule = source.coreProjectTimeRule;
   if (source.coreProjectInputClip) next.coreProjectInputClip = source.coreProjectInputClip;
+  if (source.coreProjectDueGroups) next.coreProjectDueGroups = source.coreProjectDueGroups;
+  if (source.coreProjectAttentionDecay) next.coreProjectAttentionDecay = source.coreProjectAttentionDecay;
+  if (source.coreProjectScreenInput) next.coreProjectScreenInput = source.coreProjectScreenInput;
   if (source.coreProjectTodoCounts) next.coreProjectTodoCounts = source.coreProjectTodoCounts;
   if (source.coreProjectPrefScope) next.coreProjectPrefScope = source.coreProjectPrefScope;
   if (source.coreProjectFileTypesExt) next.coreProjectFileTypesExt = source.coreProjectFileTypesExt;
@@ -191,6 +198,9 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectForward) merged.coreProjectForward = hooks.coreProjectForward;
   if (hooks.coreProjectTimeRule) merged.coreProjectTimeRule = hooks.coreProjectTimeRule;
   if (hooks.coreProjectInputClip) merged.coreProjectInputClip = hooks.coreProjectInputClip;
+  if (hooks.coreProjectDueGroups) merged.coreProjectDueGroups = hooks.coreProjectDueGroups;
+  if (hooks.coreProjectAttentionDecay) merged.coreProjectAttentionDecay = hooks.coreProjectAttentionDecay;
+  if (hooks.coreProjectScreenInput) merged.coreProjectScreenInput = hooks.coreProjectScreenInput;
   if (hooks.coreProjectTodoCounts) merged.coreProjectTodoCounts = hooks.coreProjectTodoCounts;
   if (hooks.coreProjectPrefScope) merged.coreProjectPrefScope = hooks.coreProjectPrefScope;
   if (hooks.coreProjectFileTypesExt) merged.coreProjectFileTypesExt = hooks.coreProjectFileTypesExt;
@@ -276,6 +286,18 @@ export function projectTimeRuleOrFallback<T>(input: string, decode: (json: strin
 
 export function projectInputClipOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectInputClip, input, decode, pureTS);
+}
+
+export function projectDueGroupsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectDueGroups, input, decode, pureTS);
+}
+
+export function projectAttentionDecayOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectAttentionDecay, input, decode, pureTS);
+}
+
+export function projectScreenInputOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectScreenInput, input, decode, pureTS);
 }
 
 export function projectLookColorsOrFallback(rgba: Uint8Array, pureTS: () => string): string {
