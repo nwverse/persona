@@ -222,6 +222,16 @@ func (h *roleBoundaryHub) DeviceCall(ctx context.Context, p assistant.DeviceCall
 			launchers = append(launchers, proto.Launcher{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: h.landlock})
 		}
 		return json.Marshal(map[string]any{"launchers": append(launchers, h.otherLaunchers...)})
+	case "fs.stat":
+		var in struct {
+			Paths []string `json:"paths"`
+		}
+		_ = json.Unmarshal(p.Params, &in)
+		stats := make([]map[string]any, 0, len(in.Paths))
+		for _, path := range in.Paths {
+			stats = append(stats, map[string]any{"path": path, "kind": "dir"})
+		}
+		return json.Marshal(map[string]any{"stats": stats})
 	case "workspace.resolve":
 		return json.Marshal(proto.Workspace{ID: "/code/app", Cwd: "/code/app", Available: true})
 	case "worktree.status":
