@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
@@ -33,52 +32,11 @@ const directionSessionsKey = "assistant.direction_sessions"
 
 const directionSessionsPerDirection = 50
 
-type directionFiling struct {
-	Direction string    `json:"direction"`
-	By        string    `json:"by"`
-	At        time.Time `json:"at"`
-	Title     string    `json:"title"`
-	// Parent is the session a Codex sub-agent session ran under when it was filed (proto.Session.ParentSessionID), so
-	// placement rule 1 can follow it while its computer does not list it.
-	Parent string `json:"parent,omitempty"`
-	// Was is the entry the write of this one replaced (nil: there was none), so that a write putting it back, the
-	// Undo, restores it exactly (restoreOf). Kept one deep: a Was has no Was.
-	Was *directionFiling `json:"was,omitempty"`
-	// RemovedAt: this entry was taken out then. Kept only so the Undo of that can put it back; it places nothing,
-	// holds no place, and the session's next write replaces it (directionRemovedKeep drops it after a week).
-	RemovedAt *time.Time `json:"removed_at,omitempty"`
-}
+type directionFiling = convpins.DirectionFiling
+type directionFilingResult = convpins.DirectionFilingResult
+type directionFilingWrite = convpins.DirectionFilingWrite
 
-// directionRemovedKeep is how long an entry taken out is kept for its Undo when its session is written no more.
-const directionRemovedKeep = 7 * 24 * time.Hour
-
-// live: the entry places the session (it was not taken out).
-func (f directionFiling) live() bool { return f.RemovedAt == nil }
-
-// bare is the entry without what it keeps for an Undo.
-func (f directionFiling) bare() directionFiling {
-	f.Was, f.RemovedAt = nil, nil
-	return f
-}
-
-// restoreOf is the entry a write may put back exactly at now, as the Undo of the session's last write: the one that
-// write replaced, or the one it took out, while that is not past directionRemovedKeep; nil when there is none (a first
-// filing's Undo writes null instead).
-func restoreOf(e directionFiling, ok bool, now time.Time) *directionFiling {
-	switch {
-	case !ok:
-		return nil
-	case !e.live() && now.Sub(*e.RemovedAt) > directionRemovedKeep:
-		return nil
-	case !e.live():
-		r := e.bare()
-		return &r
-	case e.Was != nil:
-		r := e.Was.bare()
-		return &r
-	}
-	return nil
-}
+const directionRemovedKeep = convpins.DirectionRemovedKeep
 
 type directionSessionsBook struct {
 	mu     sync.Mutex
@@ -86,14 +44,6 @@ type directionSessionsBook struct {
 	// m is by archiveread.RuntimeListID(machine, session). An entry made before its computer's id was absorbed by another keeps the
 	// old id until the session's next write (directionEntries).
 	m map[string]*directionFiling
-}
-
-// directionFilingResult is the write's answer: what the book holds for the session now and held before (null: no
-// entry), and whether that changed.
-type directionFilingResult struct {
-	Direction *string `json:"direction"`
-	Previous  *string `json:"previous"`
-	Changed   bool    `json:"changed"`
 }
 
 var (
@@ -292,24 +242,21 @@ func (s *Service) fileDirectionSessionInput(ctx context.Context, in fileDirectio
 	}
 	out, refusal, err := s.fileDirectionSession(ctx, ask)
 	if err == nil && refusal == nil {
-		leadFor := func(fixed string) string {
-			if fixed == "" {
-				return ""
+		if !haveIdentities && (out.Direction != nil || out.Previous != nil) {
+			known := []string{}
+			for _, fixed := range []*string{out.Direction, out.Previous} {
+				if fixed != nil && *fixed != "" {
+					known = append(known, *fixed)
+				}
 			}
-			if haveIdentities {
-				lead, _ := identities.Lead(directionidadapt.Restore(directionidadapt.Record{ID: fixed}))
-				return lead
+			ids, idErr := s.directionIdentities(ctx, known)
+			if idErr != nil {
+				s.logf("direction lead identities unavailable for filing reply: %v", idErr)
+			} else {
+				identities = ids
 			}
-			return s.directionLeadOf(ctx, fixed)
 		}
-		if out.Direction != nil {
-			lead := leadFor(*out.Direction)
-			out.Direction = &lead
-		}
-		if out.Previous != nil {
-			lead := leadFor(*out.Previous)
-			out.Previous = &lead
-		}
+		out = convpins.MapLeadResult(out, identities)
 	}
 	if err == nil && refusal == nil && out.Changed {
 		// The snapshot's keep follows the book at once (#11515), and publishing builds the tree again. Never under the
@@ -451,7 +398,7 @@ func (s *Service) decideDirectionFiling(ctx context.Context, ask directionAsk, r
 	look *directionLook, now time.Time) (directionFilingWrite, *directionRefusal, error) {
 	key, sid := ask.key, ask.key[1]
 	if ask.target == nil {
-		return s.planDirectionFiling(records, key, nil, now), nil, nil
+		return convpins.PlanFiling(records, key, nil, now, s.canonical), nil, nil
 	}
 	target := *ask.target
 	refuse := func(status int, code string, err error) (directionFilingWrite, *directionRefusal, error) {
@@ -459,7 +406,7 @@ func (s *Service) decideDirectionFiling(ctx context.Context, ask directionAsk, r
 	}
 	entry, has := s.directionEntries(records)[key]
 	filed := has && entry.live()
-	restore := restoreOf(entry.directionFiling, has, now)
+	restore := convpins.RestoreFiling(entry.Filing(), has, now)
 	undo := restore != nil && restore.Direction == target
 	row := ask.row
 	needsRow := !undo && (!filed || target != "")
@@ -518,8 +465,8 @@ func (s *Service) decideDirectionFiling(ctx context.Context, ask directionAsk, r
 	if !undo {
 		next = &directionFiling{Direction: target, By: titleByUser, At: now, Title: row.Title, Parent: row.ParentSessionID}
 	}
-	p := s.planDirectionFiling(records, key, next, now)
-	if p.out.Changed && target != "" && !undo {
+	p := convpins.PlanFiling(records, key, next, now, s.canonical)
+	if p.Out.Changed && target != "" && !undo {
 		n, err := s.directionHeld(ctx, ask.rules, records, target, key, look)
 		if err != nil {
 			return directionFilingWrite{}, nil, err
@@ -638,32 +585,15 @@ func (s *Service) directionSessionRawRecords(ctx context.Context) (map[string]di
 	if !s.directionSessionsLocked(ctx) {
 		return nil, errors.New("direction sessions could not be read")
 	}
-	return directionRecordsOf(b.m), nil
+	return convpins.DirectionRecordsCopy(b.m), nil
 }
 
-// directionRecordsForLeads presents stored fixed ids as the lead conversations placement keys on. A mapping read
-// failure is returned: the caller must not treat a fixed id as a conversation. An entry whose direction has no current
-// lead becomes "", so placement skips it.
-func (s *Service) directionLeadOf(ctx context.Context, fixed string) string {
-	ids, err := s.directionIdentities(ctx, []string{fixed})
-	if err != nil {
-		s.logf("direction lead identities unavailable for %q: %v", fixed, err)
-		return ""
-	}
-	lead, _ := ids.Lead(directionidadapt.Restore(directionidadapt.Record{ID: fixed}))
-	return lead
-}
-
+// directionRecordsForLeads reads the seat mapping and presents stored fixed ids as the lead conversations placement
+// keys on. A mapping read failure is returned: the caller must not treat a fixed id as a conversation. An entry
+// whose direction has no current lead becomes "", so placement skips it.
 func (s *Service) directionRecordsForLeads(ctx context.Context, records map[string]directionFiling) (map[string]directionFiling, error) {
-	out := make(map[string]directionFiling, len(records))
-	for key, record := range records {
-		out[key] = record
-	}
-	if len(out) == 0 {
-		return out, nil
-	}
 	known := []string{}
-	for _, e := range out {
+	for _, e := range records {
 		if e.Direction != "" {
 			known = append(known, e.Direction)
 		}
@@ -672,17 +602,7 @@ func (s *Service) directionRecordsForLeads(ctx context.Context, records map[stri
 	if err != nil {
 		return nil, err
 	}
-	for key, e := range out {
-		if e.Direction != "" {
-			if lead, ok := ids.Lead(directionidadapt.Restore(directionidadapt.Record{ID: e.Direction})); ok {
-				e.Direction = lead
-			} else {
-				e.Direction = ""
-			}
-			out[key] = e
-		}
-	}
-	return out, nil
+	return convpins.RecordsForLeads(records, ids), nil
 }
 
 func (s *Service) directionOrigins(ctx context.Context) (map[string]origins.Origin, error) {
@@ -693,95 +613,25 @@ func (s *Service) directionOrigins(ctx context.Context) (map[string]origins.Orig
 	return all, nil
 }
 
-// directionEntry is one of the book's entries and the key it is kept under.
+// directionEntry keeps the unexported live predicate used by the root tree and read call sites; the entry itself and
+// its canonical-key selection live in convpins.
 type directionEntry struct {
-	key string
-	directionFiling
+	convpins.DirectionEntry
 }
 
-// directionEntries are the book's entries by canonical computer and session, one each. A session filed under a computer
-// id another computer has absorbed since has its entry under the old id, and a move from before this rule could leave
-// a second one under the new id: the newest is the session's (the canonical key's on a tie), and its next write keeps
-// only that one, under the canonical id (fileDirectionSession).
+func (e directionEntry) live() bool { return e.DirectionEntry.Filing().Live() }
+
 func (s *Service) directionEntries(records map[string]directionFiling) map[[2]string]directionEntry {
-	out := make(map[[2]string]directionEntry, len(records))
-	for key, record := range records {
-		var tuple [2]string
-		if json.Unmarshal([]byte(key), &tuple) != nil {
-			continue
-		}
-		k := [2]string{s.canonical(tuple[0]), tuple[1]}
-		e := directionEntry{key: key, directionFiling: record}
-		if had, ok := out[k]; ok && !directionNewer(e, had, archiveread.RuntimeListID(k[0], k[1])) {
-			continue
-		}
-		out[k] = e
+	entries := convpins.Entries(records, s.canonical)
+	out := make(map[[2]string]directionEntry, len(entries))
+	for k, entry := range entries {
+		out[k] = directionEntry{DirectionEntry: entry}
 	}
 	return out
 }
 
-func directionNewer(a, b directionEntry, canonical string) bool {
-	return convpins.DirectionNewerEntry(a.key, a.At, b.key, b.At, canonical)
-}
-
-func directionRecordsOf(m map[string]*directionFiling) map[string]directionFiling {
-	return convpins.DirectionRecordsCopy(m)
-}
-
-func (s *Service) directionKeysOf(records map[string]directionFiling, k [2]string) []string {
-	return convpins.DirectionFilingKeys(records, k, s.canonical)
-}
-
 // directionFilingTries is how many times a write lets the book's lock go to ask a computer the book named meanwhile.
 const directionFilingTries = 4
-
-// directionFilingWrite is what writing an entry for a session does to the book as records has it: the answer, and
-// whether and how the book changes (its keys drop go, keep is put under key).
-type directionFilingWrite struct {
-	out   directionFilingResult
-	write bool
-	drop  []string
-	key   string
-	keep  *directionFiling
-}
-
-// planDirectionFiling plans writing next for session k (nil takes its entry out). The entry written keeps the one it
-// replaces as its Was; an entry taken out stays, marked removed, for its Undo. An unchanged placement still writes when
-// the session's entry is not only under its canonical key: the entry stays, under that key alone.
-func (s *Service) planDirectionFiling(records map[string]directionFiling, k [2]string, next *directionFiling, now time.Time) directionFilingWrite {
-	p := directionFilingWrite{drop: s.directionKeysOf(records, k), key: archiveread.RuntimeListID(k[0], k[1])}
-	var current *directionFiling // the session's entry, nil: none (or one taken out)
-	e, ok := s.directionEntries(records)[k]
-	if ok && e.live() {
-		current = &e.directionFiling
-		p.out.Previous = &e.Direction
-	}
-	if next != nil {
-		p.out.Direction = &next.Direction
-	}
-	p.out.Changed = (current == nil) != (next == nil) || current != nil && next != nil && current.Direction != next.Direction
-	switch {
-	case p.out.Changed && next != nil:
-		keep := *next
-		keep.RemovedAt, keep.Was = nil, nil
-		if current != nil {
-			was := current.bare()
-			keep.Was = &was
-		}
-		p.keep = &keep
-	case p.out.Changed: // taken out: kept, marked, for its Undo
-		removed := current.bare()
-		removed.RemovedAt = &now
-		p.keep = &removed
-	case len(p.drop) == 0 || len(p.drop) == 1 && p.drop[0] == p.key:
-		return p
-	default:
-		keep := e.directionFiling
-		p.keep = &keep
-	}
-	p.write = true
-	return p
-}
 
 // fileDirectionSession decides ask and saves it, both under the book's lock and from the book as it is then, so two
 // writes never decide from a book the other changed. The computers are never asked under the lock: the limit counts
@@ -804,7 +654,7 @@ func (s *Service) fileDirectionSession(ctx context.Context, ask directionAsk) (d
 			return directionFilingResult{}, nil, errors.New("direction sessions could not be read")
 		}
 		look.Freeze()
-		p, refusal, err := s.decideDirectionFiling(ctx, ask, directionRecordsOf(b.m), look, now)
+		p, refusal, err := s.decideDirectionFiling(ctx, ask, convpins.DirectionRecordsCopy(b.m), look, now)
 		if missing := look.MissingMachines(); len(missing) > 0 && try < directionFilingTries {
 			b.mu.Unlock()
 			look.Thaw()
@@ -813,21 +663,21 @@ func (s *Service) fileDirectionSession(ctx context.Context, ask directionAsk) (d
 			}
 			continue
 		}
-		if err != nil || refusal != nil || !p.write {
+		if err != nil || refusal != nil || !p.Write {
 			b.mu.Unlock()
-			return p.out, refusal, err
+			return p.Out, refusal, err
 		}
 		m := maps.Clone(b.m)
-		for _, key := range p.drop {
+		for _, key := range p.Drop {
 			delete(m, key)
 		}
 		for key, record := range m { // entries taken out long ago: their Undo is past
-			if record != nil && record.RemovedAt != nil && now.Sub(*record.RemovedAt) > directionRemovedKeep {
+			if record != nil && record.RemovedAt != nil && now.Sub(*record.RemovedAt) > convpins.DirectionRemovedKeep {
 				delete(m, key)
 			}
 		}
-		if p.keep != nil {
-			m[p.key] = p.keep
+		if p.Keep != nil {
+			m[p.Key] = p.Keep
 		}
 		if err := st.PutSetting(ctx, directionSessionsKey, m); err != nil {
 			b.loaded = false
@@ -836,7 +686,7 @@ func (s *Service) fileDirectionSession(ctx context.Context, ask directionAsk) (d
 		}
 		b.m = m
 		b.mu.Unlock()
-		return p.out, nil, nil
+		return p.Out, nil, nil
 	}
 }
 
@@ -853,7 +703,7 @@ func (s *Service) dropDirectionSession(ctx context.Context, machine, sid string)
 		b.mu.Unlock()
 		return errors.New("direction sessions could not be read")
 	}
-	keys := s.directionKeysOf(directionRecordsOf(b.m), [2]string{s.canonical(machine), sid})
+	keys := convpins.DirectionFilingKeys(convpins.DirectionRecordsCopy(b.m), [2]string{s.canonical(machine), sid}, s.canonical)
 	if len(keys) == 0 {
 		b.mu.Unlock()
 		return nil
