@@ -33,6 +33,9 @@ android {
 dependencies {
     implementation(project(":core:contracts"))
     implementation(project(":core:domain"))
+    // As in Inbox, only Debug needs the observer at runtime. Release inlines the false constant.
+    debugImplementation(project(":core:data"))
+    releaseCompileOnly(project(":core:data"))
     implementation(project(":core:designsystem"))
     implementation(project(":core:chatlist"))
     implementation(project(":core:navigation"))
