@@ -2,6 +2,9 @@ package persona.feature.assistant.overview
 
 import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -225,6 +228,36 @@ class OverviewExtensionCardTest {
         rule.waitForIdle()
         rule.onNodeWithText("2 waiting").assertExists()
         rule.onAllNodesWithText("Retry").assertCountEquals(0)
+    }
+
+    @Test fun aCardThatLeftThePageComesBackWithItsLastView() {
+        var fail = false
+        val api = FakeExtensionUi(
+            onRender = {
+                if (fail) throw IllegalStateException("hub unreachable")
+                ExtensionView(sections = listOf(ExtensionViewSection(items = listOf(ExtensionViewItem(type = "text", text = "2 waiting")))))
+            },
+        )
+        val place = ExtensionUiPlace(extension = "ats", id = "queue-card", title = "ATS", placement = "overview_card")
+        val views = OverviewCardViews()
+        var shown by mutableStateOf(true)
+
+        rule.setContent {
+            PersonaTheme(reduceMotion = true) {
+                if (shown) OverviewExtensionCard(api = api, place = place, onOpenRoute = {}, views = views)
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithText("2 waiting").assertExists()
+
+        fail = true
+        shown = false
+        rule.waitForIdle()
+        rule.onAllNodesWithText("2 waiting").assertCountEquals(0)
+        shown = true
+        rule.waitForIdle()
+        rule.onNodeWithText("2 waiting").assertExists()
+        rule.onNodeWithText("Couldn’t update. This is from just now.").assertExists()
     }
 
     @Test fun multiCardSameExtensionRefreshesOnlyMatchingCardOnTargetedEventAndAllOnBroadcast() {

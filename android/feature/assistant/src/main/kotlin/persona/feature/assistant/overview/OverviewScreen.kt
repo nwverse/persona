@@ -132,6 +132,8 @@ fun OverviewScreen(
     morning: OverviewMorning? = null,
     /** The user's arrangement, when they chose to have phones follow it: the tiles then follow it too. */
     sharedLayout: OverviewLayout? = null,
+    /** Where the cards keep their last views while this page is not shown. */
+    cardViews: OverviewCardViews? = null,
 ) {
     val context = LocalContext.current
     val resolvedFoldStore = foldStore ?: remember(context, scopeKey) { SharedPrefsOverviewFoldStore(context, scopeKey) }
@@ -325,6 +327,7 @@ fun OverviewScreen(
                                 },
                                 extensionUi = extensionUi,
                                 invalidations = extensionInvalidations,
+                                cardViews = cardViews,
                                 onOpenRoute = actions.onOpenExtensionRoute,
                             )
                         }
@@ -611,6 +614,7 @@ private fun LazyListScope.overviewExtensionCardsRun(
     onToggle: () -> Unit,
     extensionUi: ExtensionUi,
     invalidations: Flow<ExtensionUiEvent>,
+    cardViews: OverviewCardViews?,
     onOpenRoute: (ExtensionUiRoute) -> Unit,
 ) {
     item(key = "$runKey-header") {
@@ -633,6 +637,7 @@ private fun LazyListScope.overviewExtensionCardsRun(
                     place = cardItem.card,
                     onOpenRoute = onOpenRoute,
                     invalidations = invalidations,
+                    views = cardViews,
                 )
             }
         }
@@ -649,6 +654,7 @@ private fun LazyListScope.overviewExtensionCardsRun(
                     place = row.single().card,
                     onOpenRoute = onOpenRoute,
                     invalidations = invalidations,
+                    views = cardViews,
                 )
             } else {
                 Row(
@@ -663,6 +669,7 @@ private fun LazyListScope.overviewExtensionCardsRun(
                                 place = cardItem.card,
                                 onOpenRoute = onOpenRoute,
                                 invalidations = invalidations,
+                                views = cardViews,
                             )
                         }
                     }

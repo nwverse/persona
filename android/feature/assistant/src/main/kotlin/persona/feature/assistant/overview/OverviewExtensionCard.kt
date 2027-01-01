@@ -29,6 +29,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -49,6 +50,7 @@ import persona.core.contracts.api.ExtensionView
 import persona.core.contracts.api.ExtensionViewAction
 import persona.core.contracts.api.ExtensionViewItem
 import persona.core.contracts.api.ExtensionViewSection
+import persona.core.contracts.api.OverviewEntry
 import persona.core.designsystem.FeedbackStyle
 import persona.core.designsystem.InlineTone
 import persona.core.designsystem.JButton
@@ -98,17 +100,40 @@ data class OverviewCardActionOutcome(
     val error: String? = null,
 )
 
+/**
+ * The cards' last views, for as long as their hub's pairing is open. A card leaves the composition when it scrolls away or
+ * the user opens another page; without this, one that cannot be drawn again would come back with nothing but the error.
+ */
+class OverviewCardViews {
+    private val last = ConcurrentHashMap<String, OverviewCardUiState>()
+
+    internal operator fun get(place: ExtensionUiPlace): OverviewCardUiState? = last[key(place)]
+
+    internal fun keep(place: ExtensionUiPlace, state: OverviewCardUiState) {
+        if (state.view == null) last.remove(key(place))
+        else last[key(place)] = OverviewCardUiState(view = state.view, updatedAt = state.updatedAt)
+    }
+
+    private fun key(place: ExtensionUiPlace) = OverviewEntry.cardKey(place.extension, place.id)
+}
+
 /** Stateful controller for a single extension `overview_card` (loads, refreshes, executes interactive actions). */
 class OverviewExtensionCardController(
     private val api: ExtensionUi,
     val place: ExtensionUiPlace,
+    private val views: OverviewCardViews? = null,
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     private val context = ExtensionUiContext(size = "compact", platform = "android")
-    private val mutable = MutableStateFlow(OverviewCardUiState())
+    private val mutable = MutableStateFlow(views?.get(place) ?: OverviewCardUiState())
     val state: StateFlow<OverviewCardUiState> = mutable.asStateFlow()
 
     suspend fun load() {
+        draw()
+        views?.keep(place, mutable.value)
+    }
+
+    private suspend fun draw() {
         mutable.update { it.copy(loading = true, error = null) }
         try {
             val view = api.renderUi(place.extension, place.id, context = context, state = mutable.value.view?.state)
@@ -151,7 +176,7 @@ class OverviewExtensionCardController(
                 state = currentState,
                 values = values,
             )
-            applyResult(result)
+            applyResult(result).also { views?.keep(place, mutable.value) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -271,8 +296,9 @@ fun OverviewExtensionCard(
     onOpenRoute: (ExtensionUiRoute) -> Unit,
     modifier: Modifier = Modifier,
     invalidations: Flow<ExtensionUiEvent> = emptyFlow(),
+    views: OverviewCardViews? = null,
 ) {
-    val controller = remember(api, place.extension, place.id) { OverviewExtensionCardController(api, place) }
+    val controller = remember(api, views, place.extension, place.id) { OverviewExtensionCardController(api, place, views) }
     val state by controller.state.collectAsState()
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle

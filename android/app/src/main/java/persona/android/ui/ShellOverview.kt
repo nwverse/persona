@@ -442,6 +442,7 @@ private fun ShellOverviewPage(
         actions = actions,
         extensionInvalidations = invalidations,
         scopeKey = session.identity,
+        cardViews = session.overviewCards,
         morning = morning,
         now = now,
         onBack = onBack,

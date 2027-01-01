@@ -96,6 +96,9 @@ class ShellSession(
     /** Selected hub group Web Publishing API (`/api/v1/artifacts*`); null in demo mode. */
     val artifactsApi: ArtifactsApi? = null,
 ) {
+    /** Overview's cards as last drawn, for the next time the page shows them. */
+    val overviewCards = persona.feature.assistant.overview.OverviewCardViews()
+
     val agents = object : AgentsDependencies {
         override fun sessions() = this@ShellSession.sessions
         override fun interactions() = this@ShellSession.interactions
