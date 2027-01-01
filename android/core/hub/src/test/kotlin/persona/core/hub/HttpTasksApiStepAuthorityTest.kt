@@ -80,8 +80,8 @@ class HttpTasksApiStepAuthorityTest {
 
     private fun isClosed(request: RecordedRequest) = request.requestUrl?.queryParameter("filter") == "closed"
 
-    private fun ownerAskJson(id: String, kind: String, round: String) =
-        """{"id":"$id","kind":"$kind","home":"todo","round":"$round","risk":"open"}"""
+    private fun ownerAskJson(id: String, kind: String, round: String, home: String = "todo") =
+        """{"id":"$id","kind":"$kind","home":"$home","round":"$round","risk":"open"}"""
 
     private fun parentViewDetail(
         asks: List<String>,
@@ -124,6 +124,7 @@ class HttpTasksApiStepAuthorityTest {
         partOf: String? = parent,
         phase: String = "needs_you",
         needs: String? = """{"kind":"decision","since":"$r1"}""",
+        askPending: Boolean? = false,
         idle: String? = null,
         doneAt: String? = null,
         failedStartSuperseded: Boolean? = null,
@@ -136,9 +137,9 @@ class HttpTasksApiStepAuthorityTest {
             "\"title\":\"Step\"",
             "\"phase\":\"$phase\"",
             "\"updated_at\":\"$updatedAt\"",
-            "\"ask_pending\":false",
         )
         if (partOf != null) fields += "\"part_of\":\"$partOf\""
+        if (askPending != null) fields += "\"ask_pending\":$askPending"
         if (needs != null) fields += "\"needs\":$needs"
         if (idle != null) fields += "\"idle\":$idle"
         if (doneAt != null) fields += "\"done_at\":\"$doneAt\""
@@ -1915,6 +1916,452 @@ class HttpTasksApiStepAuthorityTest {
                 listOf("step:$step/todo:decision@$r1"),
                 api.todo(parent)?.view?.asks?.map { ask -> ask.id },
             )
+        }
+    }
+
+    @Test fun pre38669AskDetailRevokesAskFieldObservationAndKeepsStepAsksUntilModernReturn() = runBlocking {
+        val stepAsk = ownerAskJson("step:$step/todo:decision@$r1", "decision", r1)
+        val runStep = "todo_step_run"
+        val retryStep = "todo_step_retry"
+        val runAsk = ownerAskJson("step:$runStep/run:m1/$runStep@$r1", "question", r1, home = "run")
+        val retryAsk = ownerAskJson("step:$retryStep/todo:retry@$r1", "retry", r1)
+        val askIds = listOf(
+            "step:$step/todo:decision@$r1",
+            "step:$runStep/run:m1/$runStep@$r1",
+            "step:$retryStep/todo:retry@$r1",
+        )
+        val modernSeen = "2026-12-31T04:05:00Z"
+        val rollbackAt = "2026-12-31T05:30:00Z"
+        val runNeeds = """{"kind":"question","since":"$r1"}"""
+        val retryNeeds = """{"kind":"retry","since":"$r1"}"""
+        var phase = "seed"
+        fun oldParentRow() =
+            """{"id":"$parent","title":"Parent","phase":"needs_you","updated_at":"$updatedAt","origin":"conv_main","manager":"m1"}"""
+        fun oldStepDetail(id: String) =
+            """{"task":{"id":"$id","manager":"m1","title":"Step","phase":"needs_you","updated_at":"$rollbackAt","ask":{"outcome":"decide","verdict":"Choose","asked_at":"$r1","question":"Continue?"}}}"""
+        val (server, _) = testServer { request ->
+            when {
+                route(request) == "/api/v1/tasks/$parent" -> {
+                    if (phase == "seed") {
+                        json(parentViewDetail(listOf(stepAsk, runAsk, retryAsk), manager = "m1"))
+                    } else {
+                        json(parentCoreDetail(manager = "m1"))
+                    }
+                }
+                route(request) == "/api/v1/tasks/$step" -> json(
+                    when (phase) {
+                        "rollback" -> oldStepDetail(step)
+                        "recovered" -> """{"task":{"id":"$step","manager":"m1","title":"Step","phase":"done","updated_at":"2027-01-01T00:00:00Z","part_of":"$parent","done_at":"$r2","needs":null,"ask_pending":false}}"""
+                        else -> """{"task":${stepRow(id = step, partOf = parent, updatedAt = "2026-12-31T04:20:00Z", manager = "m1")}}"""
+                    },
+                )
+                route(request) == "/api/v1/tasks/$runStep" -> json(
+                    when (phase) {
+                        "rollback" -> oldStepDetail(runStep)
+                        "recovered" -> """{"task":{"id":"$runStep","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2027-01-01T00:00:00Z","part_of":"$parent","ask_pending":false,"needs":{"kind":"decision","since":"$r1"}}}"""
+                        else -> """{"task":${stepRow(id = runStep, partOf = parent, needs = runNeeds, askPending = null, updatedAt = "2026-12-31T04:20:00Z", manager = "m1")}}"""
+                    },
+                )
+                route(request) == "/api/v1/tasks/$retryStep" -> json(
+                    when (phase) {
+                        "rollback" -> oldStepDetail(retryStep)
+                        "recovered" -> """{"task":{"id":"$retryStep","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2027-01-01T00:00:00Z","part_of":"$parent","ask_pending":true,"needs":{"kind":"verify","since":"$r1"}}}"""
+                        else -> """{"task":${stepRow(id = retryStep, partOf = parent, needs = retryNeeds, askPending = null, updatedAt = "2026-12-31T04:20:00Z", manager = "m1")}}"""
+                    },
+                )
+                route(request) == "/api/v1/tasks" && isClosed(request) -> json("""{"tasks":[]}""", ownerRows = true)
+                route(request) == "/api/v1/tasks" -> {
+                    val rows = when (phase) {
+                        "modern" -> listOf(
+                            parentRow(seenAt = modernSeen, manager = "m1"),
+                            stepRow(id = step, partOf = parent, updatedAt = "2026-12-31T04:10:00Z", seenAt = modernSeen, manager = "m1"),
+                            stepRow(
+                                id = runStep,
+                                partOf = parent,
+                                needs = runNeeds,
+                                askPending = null,
+                                updatedAt = "2026-12-31T04:10:00Z",
+                                seenAt = modernSeen,
+                                manager = "m1",
+                            ),
+                            stepRow(
+                                id = retryStep,
+                                partOf = parent,
+                                needs = retryNeeds,
+                                askPending = null,
+                                updatedAt = "2026-12-31T04:10:00Z",
+                                seenAt = modernSeen,
+                                manager = "m1",
+                            ),
+                        )
+                        "rollback" -> listOf(
+                            oldParentRow(),
+                            stepRow(id = step, partOf = null, needs = null, askPending = null, updatedAt = rollbackAt, manager = "m1"),
+                            stepRow(id = runStep, partOf = null, needs = null, askPending = null, updatedAt = rollbackAt, manager = "m1"),
+                            stepRow(id = retryStep, partOf = null, needs = null, askPending = null, updatedAt = rollbackAt, manager = "m1"),
+                        )
+                        "resolved" -> listOf(
+                            parentRow(seenAt = modernSeen, manager = "m1"),
+                            stepRow(
+                                id = step,
+                                partOf = parent,
+                                phase = "done",
+                                needs = null,
+                                askPending = null,
+                                doneAt = r2,
+                                updatedAt = "2027-01-01T00:00:00Z",
+                                seenAt = modernSeen,
+                                manager = "m1",
+                            ),
+                            stepRow(
+                                id = runStep,
+                                partOf = parent,
+                                needs = """{"kind":"decision","since":"$r1"}""",
+                                askPending = false,
+                                updatedAt = "2027-01-01T00:00:00Z",
+                                seenAt = modernSeen,
+                                manager = "m1",
+                            ),
+                            stepRow(
+                                id = retryStep,
+                                partOf = parent,
+                                needs = """{"kind":"decision","since":"$r1"}""",
+                                askPending = false,
+                                updatedAt = "2027-01-01T00:00:00Z",
+                                seenAt = modernSeen,
+                                manager = "m1",
+                            ),
+                        )
+                        else -> emptyList()
+                    }
+                    json("""{"tasks":[${rows.joinToString(",")}]}""", ownerRows = true)
+                }
+                route(request) == "/api/v1/modules/personal-todos/items" -> json("""{"items":[]}""")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it)
+            assertEquals(3, api.todo(parent)?.view?.asks?.size)
+            phase = "modern"
+            val modern = api.todoList()
+            assertEquals(askIds, modern.todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id })
+            phase = "rollback"
+            assertEquals(step, api.todo(step)?.id)
+            assertEquals(runStep, api.todo(runStep)?.id)
+            assertEquals(retryStep, api.todo(retryStep)?.id)
+            val rolledBack = api.todoList()
+            assertEquals(askIds, rolledBack.todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id })
+            assertEquals(askIds, api.todo(parent)?.view?.asks?.map { ask -> ask.id })
+            phase = "recovered"
+            assertEquals(step, api.todo(step)?.id)
+            assertEquals(runStep, api.todo(runStep)?.id)
+            assertEquals(retryStep, api.todo(retryStep)?.id)
+            assertNull(api.todo(parent)?.view?.asks)
+        }
+    }
+
+    @Test fun managerRollbackSignalsRevokeAskFieldObservationForLaterOldStepDetail() = runBlocking {
+        val stepAsk = ownerAskJson("step:$step/todo:decision@$r1", "decision", r1)
+        val modernSeen = "2026-12-31T04:05:00Z"
+        AssistantManagerChoice.noteRoster(
+            ManagerRoster(
+                managers = listOf(HubManager(id = "m1", moduleFeatures = setOf("personal_todos"))),
+                defaultId = "m1",
+            ),
+        )
+        val features = MutableStateFlow(setOf("tasks_contracts_v1"))
+        var phase = "seed"
+        var listStamp = "2026-12-31T04:10:00Z"
+        var detailStamp = "2026-12-31T05:00:00Z"
+        var legacy = false
+        val (server, _) = testServer { request ->
+            when {
+                route(request) == "/api/v1/tasks/$parent" -> {
+                    if (phase == "seed") {
+                        json(parentViewDetail(listOf(stepAsk), manager = "m1"))
+                    } else {
+                        json(parentCoreDetail(manager = "m1"))
+                    }
+                }
+                route(request) == "/api/v1/tasks/$step" -> json(
+                    if (phase == "old") {
+                        """{"task":{"id":"$step","manager":"m1","title":"Step","phase":"needs_you","updated_at":"$detailStamp"}}"""
+                    } else {
+                        """{"task":${stepRow(id = step, partOf = parent, updatedAt = listStamp, manager = "m1")}}"""
+                    },
+                )
+                route(request) == "/api/v1/tasks" && isClosed(request) -> if (legacy) {
+                    json("""{"tasks":[]}""")
+                } else {
+                    json("""{"tasks":[]}""", ownerRows = true)
+                }
+                route(request) == "/api/v1/tasks" -> if (legacy) {
+                    json("""{"tasks":[]}""")
+                } else {
+                    val rows = listOf(
+                        parentRow(seenAt = modernSeen, manager = "m1"),
+                        stepRow(
+                            id = step,
+                            partOf = parent,
+                            updatedAt = listStamp,
+                            seenAt = modernSeen,
+                            manager = "m1",
+                        ),
+                    )
+                    json("""{"tasks":[${rows.joinToString(",")}]}""", ownerRows = true)
+                }
+                route(request) == "/api/v1/todos" -> json("""{"todos":[]}""")
+                route(request) == "/api/v1/modules/personal-todos/items" -> json("""{"items":[]}""")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it, features)
+            assertEquals(1, api.todo(parent)?.view?.asks?.size)
+            phase = "modern"
+            assertEquals(
+                listOf("step:$step/todo:decision@$r1"),
+                api.todoList().todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id },
+            )
+            // Feature shrink clears m1's ask-field observation; an older askless step detail then stays non-modern.
+            features.value = emptySet()
+            phase = "old"
+            detailStamp = "2026-12-31T05:00:00Z"
+            assertEquals(step, api.todo(step)?.id)
+            assertEquals(
+                listOf("step:$step/todo:decision@$r1"),
+                api.todo(parent)?.view?.asks?.map { ask -> ask.id },
+            )
+            features.value = setOf("tasks_contracts_v1")
+            phase = "modern"
+            listStamp = "2026-12-31T05:10:00Z"
+            api.todoList()
+            // Roster module_features change forgets m1's ask-field observation too.
+            AssistantManagerChoice.noteRoster(
+                ManagerRoster(
+                    managers = listOf(HubManager(id = "m1", moduleFeatures = setOf("other_modules"))),
+                    defaultId = "m1",
+                ),
+            )
+            phase = "old"
+            detailStamp = "2026-12-31T06:00:00Z"
+            assertEquals(step, api.todo(step)?.id)
+            assertEquals(
+                listOf("step:$step/todo:decision@$r1"),
+                api.todo(parent)?.view?.asks?.map { ask -> ask.id },
+            )
+            phase = "modern"
+            listStamp = "2026-12-31T06:10:00Z"
+            api.todoList()
+            // Legacy fallback clears the manager ask-field observation as well.
+            legacy = true
+            phase = "legacy"
+            api.todoList()
+            phase = "old"
+            detailStamp = "2026-12-31T07:00:00Z"
+            assertEquals(step, api.todo(step)?.id)
+            assertEquals(
+                listOf("step:$step/todo:decision@$r1"),
+                api.todo(parent)?.view?.asks?.map { ask -> ask.id },
+            )
+        }
+    }
+
+    @Test fun unknownLeadingKindOmittedNeedsKeepsStepRunAndRetryAsksUntilExplicitWithdrawal() = runBlocking {
+        val runStep = step
+        val retryStep = step2
+        val runAsk = ownerAskJson("step:$runStep/run:m1/$runStep@$r1", "question", r1, home = "run")
+        val retryAsk = ownerAskJson("step:$retryStep/todo:retry@$r1", "retry", r1)
+        val askIds = listOf(
+            "step:$runStep/run:m1/$runStep@$r1",
+            "step:$retryStep/todo:retry@$r1",
+        )
+        val modernSeen = "2026-12-31T04:05:00Z"
+        var phase = "seed"
+        val (server, _) = testServer { request ->
+            when {
+                route(request) == "/api/v1/tasks/$parent" -> {
+                    if (phase == "seed") {
+                        json(parentViewDetail(listOf(runAsk, retryAsk), manager = "m1"))
+                    } else {
+                        json(parentCoreDetail(manager = "m1"))
+                    }
+                }
+                route(request) == "/api/v1/tasks/$runStep" || route(request) == "/api/v1/tasks/$retryStep" -> {
+                    val id = if (route(request) == "/api/v1/tasks/$runStep") runStep else retryStep
+                    val detail = when (phase) {
+                        "detailUnknown" -> if (id == runStep) {
+                            """{"id":"$id","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2026-12-31T04:40:00Z","part_of":"$parent","ask_pending":true}"""
+                        } else {
+                            """{"id":"$id","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2026-12-31T04:40:00Z","part_of":"$parent","ask_pending":true}"""
+                        }
+                        "detailWithdraw" -> if (id == runStep) {
+                            """{"id":"$id","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2026-12-31T04:50:00Z","part_of":"$parent","ask_pending":false}"""
+                        } else {
+                            """{"id":"$id","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2026-12-31T04:40:00Z","part_of":"$parent","ask_pending":true}"""
+                        }
+                        "omitted" -> """{"id":"$id","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2026-12-31T04:30:00Z","part_of":"$parent","ask_pending":true}"""
+                        "withdraw" -> """{"id":"$id","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2026-12-31T05:00:00Z","part_of":"$parent","ask_pending":false}"""
+                        "knownNonRun" -> """{"id":"$id","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2026-12-31T05:20:00Z","part_of":"$parent","ask_pending":true,"needs":{"kind":"${if (id == runStep) "decision" else "verify"}","since":"$r1"}}"""
+                        "left" -> """{"id":"$id","manager":"m1","title":"Step","phase":"working","updated_at":"2026-12-31T05:40:00Z","part_of":"$parent"}"""
+                        else -> stepRow(
+                            id = id,
+                            partOf = parent,
+                            needs = """{"kind":"${if (id == runStep) "question" else "retry"}","since":"$r1"}""",
+                            askPending = null,
+                            updatedAt = "2026-12-31T04:20:00Z",
+                            manager = "m1",
+                        )
+                    }
+                    json("""{"task":$detail}""")
+                }
+                route(request) == "/api/v1/tasks" && isClosed(request) -> json("""{"tasks":[]}""", ownerRows = true)
+                route(request) == "/api/v1/tasks" -> {
+                    val rows = when (phase) {
+                        "modern" -> listOf(
+                            parentRow(seenAt = modernSeen, manager = "m1"),
+                            stepRow(
+                                id = runStep,
+                                partOf = parent,
+                                needs = """{"kind":"question","since":"$r1"}""",
+                                askPending = null,
+                                updatedAt = "2026-12-31T04:10:00Z",
+                                seenAt = modernSeen,
+                                manager = "m1",
+                            ),
+                            stepRow(
+                                id = retryStep,
+                                partOf = parent,
+                                needs = """{"kind":"retry","since":"$r1"}""",
+                                askPending = null,
+                                updatedAt = "2026-12-31T04:10:00Z",
+                                seenAt = modernSeen,
+                                manager = "m1",
+                            ),
+                        )
+                        "omitted" -> listOf(
+                            parentRow(seenAt = modernSeen, manager = "m1"),
+                            stepRow(
+                                id = runStep,
+                                partOf = parent,
+                                needs = null,
+                                askPending = true,
+                                updatedAt = "2026-12-31T04:20:00Z",
+                                seenAt = modernSeen,
+                                manager = "m1",
+                            ),
+                            stepRow(
+                                id = retryStep,
+                                partOf = parent,
+                                needs = null,
+                                askPending = true,
+                                updatedAt = "2026-12-31T04:20:00Z",
+                                seenAt = modernSeen,
+                                manager = "m1",
+                            ),
+                        )
+                        "withdraw" -> listOf(
+                            parentRow(seenAt = modernSeen, manager = "m1"),
+                            stepRow(
+                                id = runStep,
+                                partOf = parent,
+                                needs = null,
+                                askPending = false,
+                                updatedAt = "2026-12-31T05:00:00Z",
+                                seenAt = modernSeen,
+                                manager = "m1",
+                            ),
+                            stepRow(
+                                id = retryStep,
+                                partOf = parent,
+                                needs = null,
+                                askPending = false,
+                                updatedAt = "2026-12-31T05:00:00Z",
+                                seenAt = modernSeen,
+                                manager = "m1",
+                            ),
+                        )
+                        "knownNonRun" -> listOf(
+                            parentRow(seenAt = modernSeen, manager = "m1"),
+                            stepRow(
+                                id = runStep,
+                                partOf = parent,
+                                needs = """{"kind":"decision","since":"$r1"}""",
+                                askPending = true,
+                                updatedAt = "2026-12-31T05:20:00Z",
+                                seenAt = modernSeen,
+                                manager = "m1",
+                            ),
+                            stepRow(
+                                id = retryStep,
+                                partOf = parent,
+                                needs = """{"kind":"verify","since":"$r1"}""",
+                                askPending = true,
+                                updatedAt = "2026-12-31T05:20:00Z",
+                                seenAt = modernSeen,
+                                manager = "m1",
+                            ),
+                        )
+                        "left" -> listOf(
+                            parentRow(seenAt = modernSeen, manager = "m1"),
+                            stepRow(
+                                id = runStep,
+                                partOf = parent,
+                                phase = "working",
+                                needs = null,
+                                askPending = null,
+                                updatedAt = "2026-12-31T05:40:00Z",
+                                seenAt = modernSeen,
+                                manager = "m1",
+                            ),
+                            stepRow(
+                                id = retryStep,
+                                partOf = parent,
+                                phase = "working",
+                                needs = null,
+                                askPending = null,
+                                updatedAt = "2026-12-31T05:40:00Z",
+                                seenAt = modernSeen,
+                                manager = "m1",
+                            ),
+                        )
+                        else -> emptyList()
+                    }
+                    json("""{"tasks":[${rows.joinToString(",")}]}""", ownerRows = true)
+                }
+                route(request) == "/api/v1/modules/personal-todos/items" -> json("""{"items":[]}""")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it)
+            assertEquals(2, api.todo(parent)?.view?.asks?.size)
+            phase = "modern"
+            assertEquals(askIds, api.todoList().todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id })
+            phase = "omitted"
+            assertEquals(askIds, api.todoList().todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id })
+            phase = "detailUnknown"
+            assertEquals(runStep, api.todo(runStep)?.id)
+            assertEquals(askIds, api.todo(parent)?.view?.asks?.map { ask -> ask.id })
+            phase = "detailWithdraw"
+            assertEquals(runStep, api.todo(runStep)?.id)
+            assertEquals(
+                listOf("step:$retryStep/todo:retry@$r1"),
+                api.todo(parent)?.view?.asks?.map { ask -> ask.id },
+            )
+            phase = "modern"
+            api.todoList()
+            phase = "withdraw"
+            assertNull(api.todoList().todos.first { row -> row.id == parent }.view?.asks)
+            phase = "modern"
+            api.todoList()
+            phase = "knownNonRun"
+            assertNull(api.todoList().todos.first { row -> row.id == parent }.view?.asks)
+            phase = "modern"
+            api.todoList()
+            phase = "left"
+            assertNull(api.todoList().todos.first { row -> row.id == parent }.view?.asks)
         }
     }
 }
