@@ -171,13 +171,15 @@ export function createGrokRuntime(options = {}) {
   }
 
   function createState(raw, cwd, restored = false) {
-      // A rediscovered conversation belongs to the assistant only in its directories (or by its metadata, readMetadata).
-    const s = { ...blankItems(), raw, id: PREFIX + raw, cwd, assistant: !restored || isConversationDir(cwd, home, options.env || process.env), title: 'Grok', mode: restored ? 'default' : defaultMode, modeKnown: !restored,
+    // A rediscovered conversation belongs to the assistant only in its directories (or by its metadata, readMetadata).
+    return { ...blankItems(), raw, id: PREFIX + raw, cwd, assistant: !restored || isConversationDir(cwd, home, options.env || process.env), title: 'Grok', mode: restored ? 'default' : defaultMode, modeKnown: !restored,
       model: '', effort: '', updated: new Date().toISOString(), history: `grok:${raw}`,
       restored, loaded: 0, running: false, tail: Promise.resolve(), queued: 0, epoch: 0, seen: new Set(), pendingClientIds: new Set(), asks: new Set(), approved: new Set() }
+  }
+
+  function publish(s) {
     sessions.set(s.id, s)
     rt.sessionsChanged()
-    return s
   }
 
   function requireSession(id) {
@@ -324,7 +326,9 @@ export function createGrokRuntime(options = {}) {
             // Older terminal conversations are left unread until they are updated again.
             if (!conversations && !sessions.has(PREFIX + entry.name) && !held &&
               !(Date.now() - Date.parse(summary.updated_at) < TERMINAL_RECENT_MS)) continue
-            const s = sessions.get(PREFIX + entry.name) || createState(entry.name, cwd, true)
+            const existing = sessions.get(PREFIX + entry.name)
+            if (existing?.admitting) continue
+            const s = existing || createState(entry.name, cwd, true)
             s.file = join(base, entry.name, 'updates.jsonl')
             if (!s.running) {
               s.title = summary.generated_title || summary.title || summary.session_summary || s.title
@@ -343,6 +347,9 @@ export function createGrokRuntime(options = {}) {
                 })
               }
             }
+            // Until ownership, closed state and the system digest are known, callers
+            // must join scan() rather than admitting requests on partial state.
+            if (!existing && !stopped && !sessions.has(s.id)) publish(s)
           } catch (error) { if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) log(`Grok transcript read: ${error.code || error.name}`) }
         }
       }
@@ -681,6 +688,7 @@ export function createGrokRuntime(options = {}) {
     s.assistant = assistant
     s.worker = seed.worker
     s.admitting = true
+    publish(s)
     configuration(s, value)
     const hasImages = Array.isArray(params.images) && params.images.some((i) => i?.data)
     try {

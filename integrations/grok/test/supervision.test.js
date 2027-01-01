@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -211,6 +213,45 @@ test('a failed promotion and failed rollback cannot authorize the candidate on r
   await assert.rejects(f.send(id, 'no implicit promotion'), refused)
   assert.equal(JSON.parse(await readFile(join(f.dir(id), 'persona-runtime.json'))).system_hash, fingerprint(base))
   assert.deepEqual((await f.calls()).map((c) => c.prompt[0].text), ['clear'])
+})
+
+test('restored assistants admit sends and mode changes only after reading their metadata', { ...posix, timeout: 15_000 }, async (t) => {
+  const f = await fixture(t)
+  const id = await f.start('POLICY_A')
+  const metadata = join(f.dir(id), 'persona-runtime.json')
+  for (const action of ['send', 'modes']) {
+    const entered = Promise.withResolvers(), release = Promise.withResolvers()
+    const read = fs.readFile
+    const gate = t.mock.method(fs, 'readFile', async (file, ...args) => {
+      const data = await read(file, ...args)
+      if (file === metadata) { entered.resolve(); await release.promise }
+      return data
+    })
+    syncBuiltinESMExports()
+    let scan, request
+    try {
+      await f.restart()
+      scan = f.runtime.driver.listSessions()
+      await entered.promise
+      request = action === 'send'
+        ? f.runtime.driver.send({ session_id: id, supervision_instructions: 'POLICY_B', text: 'after restore' })
+        : f.runtime.driver.modes({ session_id: id, permission_mode: 'plan' })
+      assert.equal(f.runtime.sessions.has(id), false, 'do not publish a partially restored assistant')
+    } finally {
+      release.resolve()
+      gate.mock.restore()
+      syncBuiltinESMExports()
+      await Promise.all([scan, request])
+    }
+    const s = f.runtime.sessions.get(id)
+    await s.tail
+    const head = await readHead(f.dir(id))
+    assert.equal(splitHead(head).text, 'POLICY_B')
+    assert.equal(s.headHash, fingerprint(head))
+    assert.equal(JSON.parse(await readFile(metadata)).system_hash, s.headHash)
+    if (action === 'modes') assert.equal(s.mode, 'plan')
+  }
+  assert.deepEqual((await f.calls()).map((c) => c.prompt[0].text), ['after restore'])
 })
 
 test('hub reconnect never publishes an initializing successor before it finishes loading', posix, async (t) => {
