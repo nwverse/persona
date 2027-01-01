@@ -45,14 +45,6 @@ func (s *Service) AgentTools() []proto.Tool {
 	names := slices.DeleteFunc(slices.Clone(agentToolNames), func(name string) bool { return name == assistantwire.WaitUntilTool })
 	return toolsNamed(names)
 }
-func isAgentTool(name string) bool {
-	for _, n := range agentToolNames {
-		if n == name {
-			return true
-		}
-	}
-	return false
-}
 func (s *Service) externalSessionRefusal(ctx context.Context, self string, am Device, c proto.Session) error {
 	if c.SourceKind != proto.SourceRuntime || c.StartedByPersona {
 		return nil
