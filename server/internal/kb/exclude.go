@@ -134,7 +134,7 @@ func (e *Engine) removalTargets(le linkEdit, kind, reverseField, member string, 
 				continue
 			}
 			var fields map[string]json.RawMessage
-			found, err := readRegularJSONStrict(e.Store.entityPath(kind, id), &fields)
+			found, err := e.Store.readCodecJSONStrict(e.Store.entityPath(kind, id), &fields)
 			if err != nil {
 				return linkRemoval{}, err
 			}

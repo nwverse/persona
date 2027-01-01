@@ -214,14 +214,30 @@ func (s *Store) trashedProjects() map[string][]*Project {
 	out := map[string][]*Project{}
 	dirs, _ := os.ReadDir(filepath.Join(s.Dir, trashDirName))
 	for _, d := range dirs {
-		paths := []string{s.trashPath(d.Name(), "project", "meta.json")}
+		var entry TrashEntry
+		hasEntry := false
+		if ok, err := readJSON(s.trashPath(d.Name(), "trash.json"), &entry); ok && err == nil {
+			hasEntry = true
+		}
+		type trashedTarget struct {
+			slug string
+			path string
+		}
+		targets := []trashedTarget{{slug: entry.Slug, path: s.trashPath(d.Name(), "project", "meta.json")}}
 		merged, _ := os.ReadDir(s.trashPath(d.Name(), "merged"))
 		for _, m := range merged {
-			paths = append(paths, s.trashPath(d.Name(), "merged", m.Name(), "meta.json"))
+			targets = append(targets, trashedTarget{slug: m.Name(), path: s.trashPath(d.Name(), "merged", m.Name(), "meta.json")})
 		}
-		for _, path := range paths {
+		for _, target := range targets {
 			var p Project
-			if ok, err := readJSON(path, &p); ok && err == nil {
+			var ok bool
+			var err error
+			if target.slug != "" && (hasEntry || target.path != s.trashPath(d.Name(), "project", "meta.json")) {
+				ok, err = s.readCodecJSONFor(KindProject, target.slug, "meta.json", target.path, &p)
+			} else {
+				ok, err = readJSON(target.path, &p)
+			}
+			if ok && err == nil {
 				out[d.Name()] = append(out[d.Name()], &p)
 			}
 		}

@@ -307,19 +307,15 @@ func (s *Store) pruneChatReactionRefsLocked(id string, fallbackZone *time.Locati
 		c.ReactionRefs = kept
 	}
 	current := map[string]json.RawMessage{}
-	if _, err := readJSON(s.entityPath(KindChat, id), &current); err != nil {
+	if _, err := s.readCodecJSON(s.entityPath(KindChat, id), &current); err != nil {
 		return false
 	}
 	incoming := protectedEntity(c, &c.Tagging, current, false)
 	if len(kept) == 0 {
 		delete(incoming, "reaction_refs")
 	}
-	metaRaw, err := json.MarshalIndent(incoming, "", "  ")
-	if err != nil {
-		return false
-	}
 	metaPath := s.entityPath(KindChat, id)
-	if err := writeFile(metaPath, metaRaw); err != nil {
+	if err := s.writeEntityJSON(KindChat, id, metaPath, incoming); err != nil {
 		return false
 	}
 	s.meta.drop(metaPath)
@@ -422,7 +418,7 @@ func (e *Engine) updateMessageReactions(src Source, sc SourceChat, cut time.Time
 			return err
 		}
 		var chat Chat
-		exists, err := readJSON(s.entityPath(KindChat, id), &chat)
+		exists, err := s.readCodecJSON(s.entityPath(KindChat, id), &chat)
 		if err != nil || !exists {
 			return err
 		}
@@ -632,7 +628,7 @@ func (e *Engine) updateMessageReactions(src Source, sc SourceChat, cut time.Time
 			}
 		}
 		current := map[string]json.RawMessage{}
-		if _, err := readJSON(s.entityPath(KindChat, id), &current); err != nil {
+		if _, err := s.readCodecJSON(s.entityPath(KindChat, id), &current); err != nil {
 			return err
 		}
 		incoming := protectedEntity(c, &c.Tagging, current, false)

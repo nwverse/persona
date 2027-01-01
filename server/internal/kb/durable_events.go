@@ -81,7 +81,7 @@ func (s *Store) prepareSourceEvent(in *ingestIntent) error {
 		// Legacy files without an exact source identity cannot prove a revision.
 		return nil
 	}
-	exists, err := readJSON(s.entityPath(KindChat, next.ID), &before)
+	exists, err := s.readCodecJSON(s.entityPath(KindChat, next.ID), &before)
 	if err != nil {
 		return err
 	}

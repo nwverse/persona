@@ -477,6 +477,7 @@ func (s *Store) editTagging(kind, id string, edit func(*Tagging) bool, replay ..
 		s.mu.Lock()
 	}
 	changed := false
+	var committedMeta []byte
 	defer func() {
 		if kind == KindChat {
 			s.mu.Unlock()
@@ -487,6 +488,7 @@ func (s *Store) editTagging(kind, id string, edit func(*Tagging) bool, replay ..
 		}
 		if err == nil && changed {
 			s.notify(kind, id, "metadata")
+			s.notifyContextPut(kind, id, committedMeta, "", false)
 		}
 	}()
 	if kind == KindChat {
@@ -496,13 +498,13 @@ func (s *Store) editTagging(kind, id string, edit func(*Tagging) bool, replay ..
 	}
 	path := s.entityPath(kind, id)
 	current := map[string]json.RawMessage{}
-	read := readJSON
+	read := s.readCodecJSON
 	var replayEdit replayMetadataEdit
 	if len(replay) != 0 {
 		replayEdit = replay[0]
 	}
 	if replayEdit.opID != "" {
-		read = readRegularJSONStrict
+		read = s.readCodecJSONStrict
 	}
 	exists, err := read(path, &current)
 	if err != nil || !exists {
@@ -541,7 +543,10 @@ func (s *Store) editTagging(kind, id string, edit func(*Tagging) bool, replay ..
 	after, _ := json.Marshal(next)
 	changed = !bytes.Equal(before, after)
 	if changed {
-		err = writeJSON(path, next)
+		err = s.writeEntityJSON(kind, id, path, next)
+		if err == nil {
+			committedMeta = after
+		}
 	}
 	return err
 }

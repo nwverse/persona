@@ -40,7 +40,7 @@ func (s *Store) checkProjectDetailWrite(slug, field string) error {
 		Status string `json:"status"`
 		Mode   string `json:"project_mode"`
 	}
-	if _, err := readJSON(s.entityPath(KindProject, slug), &p); err != nil {
+	if _, err := s.readCodecJSON(s.entityPath(KindProject, slug), &p); err != nil {
 		return err
 	}
 	if p.Status == "merged" {

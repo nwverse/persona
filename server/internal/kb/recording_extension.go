@@ -74,6 +74,12 @@ func (e *Engine) PutExtensionRecording(w RecordingWrite, extension string, now t
 	}
 	by := ExtensionWriter(extension)
 	st := e.Store
+	notifyContext := false
+	defer func() {
+		if notifyContext {
+			st.notifyContextPut(KindRecording, id, nil, "", false)
+		}
+	}()
 	st.recMu.Lock()
 	defer st.recMu.Unlock()
 	if _, gone := st.tombstones()[id]; gone {
@@ -171,6 +177,7 @@ func (e *Engine) PutExtensionRecording(w RecordingWrite, extension string, now t
 	if err := st.saveRecording(r, segs); err != nil {
 		return RecordingWriteResult{ID: recordingwire.ID(id)}, err
 	}
+	notifyContext = true
 	if m != nil {
 		if err := st.putExtensionMinutes(id, m); err != nil {
 			return RecordingWriteResult{ID: recordingwire.ID(id)}, err

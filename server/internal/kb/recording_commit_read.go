@@ -57,12 +57,15 @@ func (s *Store) recordingReadLocked(id, name string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	isSealedRecordingFile := func(n string) bool {
+		return n == "meta.json" || n == "summary.md"
+	}
 	if groupUndo != nil {
 		if raw, ok := groupUndo.Files[name]; ok {
-			if raw == nil || name != "meta.json" {
+			if raw == nil || !isSealedRecordingFile(name) {
 				return raw, nil
 			}
-			return s.openBlob(KindRecording, id, "meta.json", raw)
+			return s.openBlob(KindRecording, id, name, raw)
 		}
 	}
 	undo, err := s.readRecordingUndo(id)
@@ -71,20 +74,20 @@ func (s *Store) recordingReadLocked(id, name string) ([]byte, error) {
 	}
 	if undo != nil {
 		if raw, ok := undo.Files[name]; ok {
-			if raw == nil || name != "meta.json" {
+			if raw == nil || !isSealedRecordingFile(name) {
 				return raw, nil
 			}
-			return s.openBlob(KindRecording, id, "meta.json", raw)
+			return s.openBlob(KindRecording, id, name, raw)
 		}
 	}
 	raw, err := os.ReadFile(s.path(KindRecording, id, name))
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
-	if err != nil || name != "meta.json" {
+	if err != nil || !isSealedRecordingFile(name) {
 		return raw, err
 	}
-	return s.openBlob(KindRecording, id, "meta.json", raw)
+	return s.openBlob(KindRecording, id, name, raw)
 }
 
 // recordingTripleLocked reads the core recording triple (meta.json,

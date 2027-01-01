@@ -141,7 +141,7 @@ func (e *Engine) hasProjectCreateMarker(slug, opID string) (bool, error) {
 		return false, nil
 	}
 	var fields map[string]json.RawMessage
-	found, err := readRegularJSONStrict(e.Store.entityPath(KindProject, slug), &fields)
+	found, err := e.Store.readCodecJSONStrict(e.Store.entityPath(KindProject, slug), &fields)
 	if err != nil || !found || fields[replayMetadataKey] == nil {
 		return false, err
 	}
@@ -160,7 +160,7 @@ func (e *Engine) hasProjectCreateMarker(slug, opID string) (bool, error) {
 
 func (e *Engine) checkProjectCreateTarget(id, opID, payload string) (bool, error) {
 	var fields map[string]json.RawMessage
-	found, err := readRegularJSONStrict(e.Store.entityPath(KindProject, id), &fields)
+	found, err := e.Store.readCodecJSONStrict(e.Store.entityPath(KindProject, id), &fields)
 	if err != nil {
 		return false, err
 	}
@@ -485,7 +485,7 @@ func (e *Engine) replayUserUpdate(kind, id string, update UserUpdate) (string, e
 		}
 		if projectCreate {
 			var fields map[string]json.RawMessage
-			found, ferr := readRegularJSONStrict(e.Store.entityPath(KindProject, id), &fields)
+			found, ferr := e.Store.readCodecJSONStrict(e.Store.entityPath(KindProject, id), &fields)
 			if ferr != nil {
 				updateErr = ferr
 			} else if found {

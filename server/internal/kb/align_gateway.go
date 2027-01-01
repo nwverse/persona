@@ -1032,7 +1032,7 @@ func (e *Engine) dropChatLines(id string, drop func(chatName, day string, dl day
 				return nil
 			}
 			var fresh Chat
-			exists, err := readJSON(s.entityPath(KindChat, id), &fresh)
+			exists, err := s.readCodecJSON(s.entityPath(KindChat, id), &fresh)
 			if err != nil || !exists {
 				return err
 			}
@@ -1124,7 +1124,7 @@ func (e *Engine) dropChatLines(id string, drop func(chatName, day string, dl day
 				}
 			}
 			current := map[string]json.RawMessage{}
-			if _, err := readJSON(s.entityPath(KindChat, id), &current); err != nil {
+			if _, err := s.readCodecJSON(s.entityPath(KindChat, id), &current); err != nil {
 				return err
 			}
 			incoming := protectedEntity(&fresh, &fresh.Tagging, current, false)
@@ -1430,7 +1430,7 @@ func (e *Engine) repairLarkSyncSenders(src Source, sc SourceChat, cut time.Time,
 		c.Messages = max(0, c.Messages-droppedCount)
 		c.dropPending(droppedCount)
 		current := map[string]json.RawMessage{}
-		if _, err := readJSON(s.entityPath(KindChat, id), &current); err != nil {
+		if _, err := s.readCodecJSON(s.entityPath(KindChat, id), &current); err != nil {
 			return err
 		}
 		incoming := protectedEntity(c, &c.Tagging, current, false)

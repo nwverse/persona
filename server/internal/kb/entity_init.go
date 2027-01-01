@@ -208,11 +208,18 @@ func (s *Store) initializeUserPerson(person *Person, hashes []string) error {
 	if err := writeJSON(filepath.Join(stage, "handles.json"), hashes); err != nil {
 		return err
 	}
-	if err := writeJSON(filepath.Join(stage, "meta.json"), person); err != nil {
+	if err := s.writeEntityJSON(KindPerson, person.ID, filepath.Join(stage, "meta.json"), person); err != nil {
 		return err
 	}
+	committed := false
+	var committedMeta []byte
 	s.metaMu.Lock()
-	defer s.metaMu.Unlock()
+	defer func() {
+		s.metaMu.Unlock()
+		if committed {
+			s.notifyContextPut(KindPerson, person.ID, committedMeta, "", false)
+		}
+	}()
 	defer s.reads.invalidate(KindPerson)
 	target := s.path(KindPerson, person.ID)
 	if _, err := os.Lstat(target); !os.IsNotExist(err) {
@@ -223,5 +230,7 @@ func (s *Store) initializeUserPerson(person *Person, hashes []string) error {
 	}
 	s.bumpMutationVersion()
 	s.bumpCountsVersion()
+	committedMeta, _ = json.Marshal(person)
+	committed = true
 	return nil
 }

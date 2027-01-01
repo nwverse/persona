@@ -33,7 +33,7 @@ func (s *Store) publishPrivateEdit(kind, id string, u UserUpdate) error {
 		Name string
 		Note string
 	}
-	ok, err := readRegularJSONStrict(s.entityPath(kind, id), &current)
+	ok, err := s.readCodecJSONStrict(s.entityPath(kind, id), &current)
 	if err != nil || !ok || (u.Note != "" && current.Note != oneLine(u.Note)) || (kind == KindTopic && u.Name != "" && current.Name != oneLine(u.Name)) {
 		return err
 	}
@@ -110,7 +110,7 @@ func (s *Store) privateSummaryLocked(kind, id string, ref kbwire.DurableSourceRe
 		stamp = info.ModTime()
 	case KindTopic:
 		var t Topic
-		ok, err := readRegularJSONStrict(s.entityPath(kind, id), &t)
+		ok, err := s.readCodecJSONStrict(s.entityPath(kind, id), &t)
 		if err != nil || !ok || t.Slug != id || len(t.SensitiveCategories) > 0 {
 			return empty, err
 		}
@@ -148,7 +148,7 @@ func (s *Store) privateSummaryLocked(kind, id string, ref kbwire.DurableSourceRe
 			}
 		}
 		var r Recording
-		ok, err := readRegularJSONStrict(s.entityPath(kind, id), &r)
+		ok, err := s.readCodecJSONStrict(s.entityPath(kind, id), &r)
 		if err != nil || !ok || string(r.ID) != id || !r.Complete || r.Trimmed() || len(r.SensitiveCategories) > 0 {
 			return empty, err
 		}
@@ -182,7 +182,14 @@ func (s *Store) privateSummaryFiles(kind, id string, files []string) (string, ti
 	var stamp time.Time
 	for _, name := range files {
 		path := s.path(kind, id, name)
-		raw, ok, err := readRegularFileStrict(path)
+		var raw []byte
+		var ok bool
+		var err error
+		if name == "summary.md" {
+			raw, ok, err = s.readSummaryBytesStrict(kind, id)
+		} else {
+			raw, ok, err = readRegularFileStrict(path)
+		}
 		if err != nil {
 			return "", stamp, err
 		}

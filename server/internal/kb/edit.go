@@ -279,6 +279,7 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 		s.mu.Lock()
 	}
 	changed := false
+	metaCommitted := false
 	summaryChanged := false
 	entityHasStyle := false
 	skipped := false
@@ -296,13 +297,12 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 		}
 		if err == nil && changed {
 			s.notify(kind, id, what)
-			s.notifyContextPut(kind, id, committedMeta, "", false)
 		}
 		if err == nil && summaryChanged {
 			s.notify(kind, id, "summary")
-			if !changed {
-				s.notifyContextPut(kind, id, committedMeta, "", false)
-			}
+		}
+		if metaCommitted || summaryChanged {
+			s.notifyContextPut(kind, id, committedMeta, "", false)
 		}
 	}()
 	if kind == KindChat {
@@ -438,6 +438,7 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 	if changed {
 		err = s.writeEntityJSON(kind, id, path, incoming)
 		if err == nil {
+			metaCommitted = true
 			committedMeta = after
 			s.reads.invalidate(kind)
 			// Count the write while metaMu is held: a reader taking the lock next must not see the new file under the
@@ -712,9 +713,11 @@ func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer .
 	if (kind == KindProject || kind == KindChat) && (changed || manual) {
 		err = s.beginUnkeyedSummaryWrite(kind, id)
 	}
+	summaryCommitted := false
 	if err == nil && changed {
 		err = s.writeSummaryBytes(kind, id, next)
 		if err == nil {
+			summaryCommitted = true
 			// Count the write while metaMu is held so readers observing the new summary also see a newer MutationVersion.
 			s.bumpMutationVersion()
 		}
@@ -752,6 +755,8 @@ func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer .
 	unlock()
 	if err == nil && changed {
 		s.notify(kind, id, "summary")
+	}
+	if summaryCommitted {
 		s.notifyContextPut(kind, id, nil, string(next), true)
 	}
 	if metaChanged {

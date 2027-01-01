@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/kbdoc"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -859,5 +860,167 @@ func TestStoreSPIConsistencyAcrossIngestTreeRecordingSearchNormalizedIDAndRestor
 	}
 	if !restoredSet["keep-proj"] || !restoredSet["merged-proj"] {
 		t.Fatalf("RestoreProject did not emit PutEntity for all restored projects: %+v", restoredSet)
+	}
+}
+
+func TestStoreSPIRound2PersonInitTrashReplayKBDocAndPruneRecordings(t *testing.T) {
+	codec := newTestAEADCodec(t, ScopePersonal)
+	backend := &recordedContextBackend{}
+
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{Store: st, RecordingDaysFunc: func() int { return 7 }}
+	st.SetBlobCodec(codec, nil)
+	st.SetContextBackend(backend)
+
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// 1. Atomic person initialization seals meta.json and is readable by PersonStrict.
+	initPerson := &Person{ID: "person-init-1", Source: "user", SourceID: "u-init", Name: "Sealed Init Person"}
+	if err := st.initializeUserPerson(initPerson, []string{"hash-1"}); err != nil {
+		t.Fatalf("initializeUserPerson: %v", err)
+	}
+	initMetaRaw, err := os.ReadFile(st.path(KindPerson, initPerson.ID, "meta.json"))
+	if err != nil || !bytes.HasPrefix(initMetaRaw, []byte("ENV1")) {
+		t.Fatalf("initialized person meta.json not sealed: err=%v", err)
+	}
+	if p, ok, err := st.PersonStrict(initPerson.ID); err != nil || !ok || p.Name != "Sealed Init Person" {
+		t.Fatalf("PersonStrict(initialized) = (%+v, %v, %v)", p, ok, err)
+	}
+
+	// 2. Op-ID replay prechecks (primaryReplayApplied / hasProjectCreateMarker / checkProjectCreateTarget) work on sealed meta.json.
+	if _, err := st.createProjectEntity(&Project{
+		Slug: "replay-proj", Name: "Replay Project", Kind: "short", Status: "active", Created: now,
+	}, "op-create-1", "payload-sum-1"); err != nil {
+		t.Fatalf("createProjectEntity: %v", err)
+	}
+	if has, err := eng.hasProjectCreateMarker("replay-proj", "op-create-1"); err != nil || !has {
+		t.Fatalf("hasProjectCreateMarker on sealed project = (%v, %v), want (true, nil)", has, err)
+	}
+	if matched, err := eng.checkProjectCreateTarget("replay-proj", "op-create-1", "payload-sum-1"); err != nil || !matched {
+		t.Fatalf("checkProjectCreateTarget on sealed project = (%v, %v), want (true, nil)", matched, err)
+	}
+	if _, err := st.primaryReplayApplied(KindProject, "replay-proj", UserUpdate{
+		OpID: "op-other", projectTarget: &replayProjectTarget{Slug: "replay-proj"},
+	}); err != nil {
+		t.Fatalf("primaryReplayApplied on sealed project: %v", err)
+	}
+
+	// 3. Trashed projects (primary + merged) decrypt cleanly via trashedProjects().
+	if err := st.PutProject(&Project{Slug: "trash-main", Name: "Trash Main", Kind: "short", Status: "active", Created: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutProject(&Project{Slug: "trash-sub", Name: "Trash Sub", Kind: "short", Status: "merged", MergedInto: "trash-main", Created: now}); err != nil {
+		t.Fatal(err)
+	}
+	trashEntry, err := eng.DeleteProject("trash-main", now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("DeleteProject(trash-main): %v", err)
+	}
+	trashed := st.trashedProjects()
+	if len(trashed[trashEntry.ID]) != 2 {
+		t.Fatalf("trashedProjects()[%s] returned %d projects, want 2 (primary + merged)", trashEntry.ID, len(trashed[trashEntry.ID]))
+	}
+
+	// 4. KBDoc CommitDomain seals summary.md, decrypts on ReadPart, and runs ContextBackend callback strictly AFTER recMu release.
+	kbRecID := "22222222-2222-4222-8222-222222222222"
+	k := eng.KBDoc()
+	var kbdocCallbackUnlocked atomic.Bool
+	backend.mu.Lock()
+	backend.onPut = func(env EntityEnvelope) error {
+		if env.Kind == KindRecording && string(env.ID) == kbRecID {
+			// Verify recMu is NOT held and ReadSnapshot sees committed summary.
+			st.recMu.Lock()
+			st.recMu.Unlock()
+			snap, err := k.ReadSnapshot(context.Background(), kbdoc.DomainID(kbRecID), kbdoc.DocSummary)
+			if err != nil {
+				return fmt.Errorf("reentrant ReadSnapshot: %w", err)
+			}
+			var gotSummary string
+			for _, p := range snap.Parts {
+				if p.Kind == kbdoc.DocSummary {
+					gotSummary = string(p.Content)
+				}
+			}
+			if !strings.Contains(gotSummary, "SEALED_KBDOC_SUMMARY") {
+				return fmt.Errorf("ReadSnapshot saw unexpected summary %q", gotSummary)
+			}
+			kbdocCallbackUnlocked.Store(true)
+		}
+		return nil
+	}
+	backend.mu.Unlock()
+
+	if _, err := k.CommitDomain(context.Background(), kbdoc.Commit{
+		DomainID:       kbdoc.DomainID(kbRecID),
+		BaseRevision:   0,
+		IdempotencyKey: "kbdoc-sealed-1",
+		Docs: []kbdoc.DocPart{
+			{Kind: kbdoc.DocSegments, Content: kbdocSegmentsJSON("hello recording")},
+			{Kind: kbdoc.DocSummary, Content: []byte("SEALED_KBDOC_SUMMARY\n")},
+		},
+	}); err != nil {
+		t.Fatalf("CommitDomain: %v", err)
+	}
+	if !kbdocCallbackUnlocked.Load() {
+		t.Fatalf("expected CommitDomain to invoke ContextBackend.PutEntity after recMu release")
+	}
+	recSumRaw, err := os.ReadFile(st.path(KindRecording, kbRecID, "summary.md"))
+	if err != nil || !bytes.HasPrefix(recSumRaw, []byte("ENV1")) {
+		t.Fatalf("recording summary.md written by KBDoc is not sealed: err=%v", err)
+	}
+	if got := st.Summary(KindRecording, kbRecID); !strings.Contains(got, "SEALED_KBDOC_SUMMARY") {
+		t.Fatalf("Store.Summary(recording) = %q", got)
+	}
+	part, err := k.ReadPart(context.Background(), kbdoc.DomainID(kbRecID), kbdoc.DocSummary)
+	if err != nil || !strings.Contains(string(part.Content), "SEALED_KBDOC_SUMMARY") {
+		t.Fatalf("KBDoc.ReadPart(DocSummary) = (%q, %v)", string(part.Content), err)
+	}
+
+	// 5. Topic summary seals and decrypts consistently via saveTopicSummary.
+	topic := &Topic{Slug: "sealed-topic", Name: "Sealed Topic", Created: now, Updated: now}
+	if err := st.saveTopicSummary(topic, []TopicPoint{{ID: "tp1", Kind: "fact", Text: "SEALED_TOPIC_FACT"}}); err != nil {
+		t.Fatalf("saveTopicSummary: %v", err)
+	}
+	topicSumRaw, err := os.ReadFile(st.path(KindTopic, topic.Slug, "summary.md"))
+	if err != nil || !bytes.HasPrefix(topicSumRaw, []byte("ENV1")) {
+		t.Fatalf("topic summary.md is not sealed: err=%v", err)
+	}
+	if got := st.Summary(KindTopic, topic.Slug); !strings.Contains(got, "SEALED_TOPIC_FACT") {
+		t.Fatalf("Store.Summary(topic) = %q", got)
+	}
+
+	// 6. Recording retention (PruneRecordings) emits DeleteEntity after releasing recMu.
+	oldRecID := "33333333-3333-4333-8333-333333333333"
+	oldRec := &Recording{
+		ID:        recordingwire.ID(oldRecID),
+		Kind:      RecordingNote,
+		Name:      "Expired Recording",
+		StartedAt: now.AddDate(0, 0, -30),
+		Revision:  1,
+		Complete:  true,
+	}
+	if err := st.saveRecording(oldRec, []RecordingSegment{{Start: 0, End: 1, Text: "old"}}); err != nil {
+		t.Fatalf("saveRecording(old): %v", err)
+	}
+	var prunedDeletedUnlocked atomic.Bool
+	backend.mu.Lock()
+	backend.onPut = nil
+	backend.onDelete = func(ref EntityRef) error {
+		if ref.Kind == KindRecording && string(ref.ID) == oldRecID {
+			st.recMu.Lock()
+			st.recMu.Unlock()
+			prunedDeletedUnlocked.Store(true)
+		}
+		return nil
+	}
+	backend.mu.Unlock()
+	if n := eng.PruneRecordings(now); n != 1 {
+		t.Fatalf("PruneRecordings = %d, want 1", n)
+	}
+	if !prunedDeletedUnlocked.Load() {
+		t.Fatalf("expected PruneRecordings to emit DeleteEntity after releasing recMu")
 	}
 }

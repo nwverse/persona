@@ -211,7 +211,7 @@ func (e *Engine) Day(chatID, day string) (msgs []DayMessage, prev, next string, 
 		return msgs, prev, next, err
 	}
 	var c Chat
-	ok, err := readJSON(s.entityPath(KindChat, chatID), &c)
+	ok, err := s.readCodecJSON(s.entityPath(KindChat, chatID), &c)
 	if err != nil || !ok {
 		return msgs, prev, next, nil
 	}

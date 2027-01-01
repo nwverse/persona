@@ -191,18 +191,18 @@ func (s *Store) writeTopicSummary(t *Topic, points []TopicPoint) error {
 }
 
 func (s *Store) saveTopicSummary(t *Topic, points []TopicPoint) error {
-	path := s.path(KindTopic, t.Slug, "summary.md")
 	next := clampSummaryBytes([]byte(topicSummary(t, points)))
-	if old, _ := os.ReadFile(path); string(old) == string(next) {
+	if old, ok, err := s.readSummaryBytes(KindTopic, t.Slug); err == nil && ok && string(old) == string(next) {
 		return nil
 	}
 	s.metaMu.Lock()
-	err := writeFile(path, next)
+	err := s.writeSummaryBytes(KindTopic, t.Slug, next)
 	s.metaMu.Unlock()
 	if err != nil {
 		return err
 	}
 	s.notify(KindTopic, t.Slug, "summary")
+	s.notifyContextPut(KindTopic, t.Slug, nil, string(next), true)
 	return nil
 }
 

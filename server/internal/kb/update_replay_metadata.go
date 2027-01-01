@@ -120,7 +120,7 @@ func (s *Store) primaryReplayApplied(kind, id string, update UserUpdate) (bool, 
 		return false, nil
 	}
 	var fields map[string]json.RawMessage
-	if _, err := readRegularJSONStrict(s.entityPath(kind, id), &fields); err != nil {
+	if _, err := s.readCodecJSONStrict(s.entityPath(kind, id), &fields); err != nil {
 		return false, err
 	}
 	return (replayMetadataEdit{opID: update.OpID, step: replayPrimary}).applied(fields)

@@ -186,6 +186,25 @@ func (s *Store) openBlob(kind, id, file string, raw []byte) ([]byte, error) {
 	return plain, nil
 }
 
+func (s *Store) readCodecJSONFor(kind, id, file, p string, out any) (bool, error) {
+	codec, _ := s.blobCodecConfig()
+	if codec == nil {
+		return readJSON(p, out)
+	}
+	raw, err := os.ReadFile(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	raw, err = s.openBlob(kind, id, file, raw)
+	if err != nil {
+		return false, err
+	}
+	return true, json.Unmarshal(raw, out)
+}
+
 func (s *Store) readCodecJSON(p string, out any) (bool, error) {
 	codec, _ := s.blobCodecConfig()
 	if codec == nil {

@@ -122,6 +122,7 @@ func (e *Engine) pruneRecordings(now time.Time) int {
 			told[id] = append(told[id], parts...)
 		}
 	}
+	var gone []string
 	defer func() {
 		if len(order) > 0 {
 			st.SearchIndexPurge() // a trimmed recording's files, too
@@ -129,10 +130,12 @@ func (e *Engine) pruneRecordings(now time.Time) int {
 		for _, id := range order {
 			e.meetingChanged(id, told[id])
 		}
+		for _, id := range gone {
+			st.notifyContextDelete(KindRecording, id)
+		}
 	}()
 	st.recMu.Lock()
 	defer st.recMu.Unlock()
-	var gone []string
 	for _, r := range st.Recordings() {
 		if r.Kind == recordingwire.RecordingDay && !r.Trimmed() {
 			if err := st.expireDayAudio(r.ID, now); err != nil {

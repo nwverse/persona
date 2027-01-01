@@ -182,6 +182,13 @@ func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc
 
 	// recMu is the top read-compare-write lock for a recording commit; the
 	// commit and the book/meeting helpers take the lower locks in order.
+	// Any post-commit ContextBackend callback must run strictly after recMu is released.
+	notifyContext := false
+	defer func() {
+		if notifyContext {
+			st.notifyContextPut(KindRecording, rid, nil, "", false)
+		}
+	}()
 	st.recMu.Lock()
 	defer st.recMu.Unlock()
 
@@ -516,6 +523,9 @@ func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc
 		return kbdoc.CommitReceipt{}, kbdocStoreError(err)
 	}
 	committed = true
+	if changed {
+		notifyContext = true
+	}
 
 	// The commit is durable; release meetMu before the side-effect callbacks so
 	// a MeetingChanged/Notify listener can take the store locks without
@@ -586,6 +596,13 @@ func (k *KBDoc) writeDomainPart(rid, name string, content []byte) error {
 		// Recording summaries are produced by the background summary/recap writers; clamp rather than fail the
 		// whole commit group and retry indefinitely. Explicit kb_update writes go through saveSummary.
 		content = clampSummaryBytes(content)
+		if codec, _ := st.blobCodecConfig(); codec != nil {
+			sealed, sealErr := st.sealBlob(KindRecording, rid, "summary.md", content)
+			if sealErr != nil {
+				return kbdocStoreError(sealErr)
+			}
+			content = sealed
+		}
 	}
 	var err error
 	if st.recordingWrite != nil {

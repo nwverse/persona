@@ -223,7 +223,7 @@ func (s *Store) resolveLiveProjectSlug(slug string) (target string, exists bool,
 			Status     string `json:"status"`
 			MergedInto string `json:"merged_into"`
 		}
-		ok, err := readJSON(s.entityPath(KindProject, cur), &p)
+		ok, err := s.readCodecJSON(s.entityPath(KindProject, cur), &p)
 		if err != nil {
 			return "", step > 0, err
 		}
