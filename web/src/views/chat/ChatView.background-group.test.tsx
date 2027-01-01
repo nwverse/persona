@@ -667,4 +667,140 @@ describe("per-class timeline outside placement (#45548)", () => {
     expect(groups()).toHaveLength(1);
     expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("1");
   });
+
+  it.each([
+    ["unadopted default", undefined],
+    ["adopted default adjacent", "adjacent"],
+    ["adopted default same_class", "same_class"],
+  ] as const)("coalesces supervision review round + automated routed receipts + routine supervision rounds into one BackgroundFoldGroup (%s)", async (_label, grouping) => {
+    const defaultInside = new Set([
+      "supervision", "conversation_relay", "patrol_followup", "scheduled_task",
+      "settled_approval", "extension_info", "task_done_notice",
+    ]);
+    placements.value = grouping
+      ? {
+        ...everyClassInside,
+        effective_timeline: [{
+          scope: "global",
+          grouping,
+          entries: TIMELINE_ENTRY_CLASSES.map((class_id) => ({
+            class_id,
+            position: defaultInside.has(class_id) ? "inside" : "outside",
+          })),
+        }],
+      }
+      : undefined;
+
+    const supOpening = (id: string, seq: number, ts: string): Item => ({
+      id, seq, ts, role: "user", kind: "text", text: "Supervise task",
+      source: { kind: "supervision", title: "Supervision" },
+      injected: { kind: "system", state: "supervise", level: "triage", title: "Supervision", line: "Supervision" },
+    });
+    const reviewRound: Item[] = [
+      supOpening("sr1#0", 20, "2026-12-21T08:20:00Z"),
+      { id: "sr2#0", seq: 21, ts: "2026-12-21T08:20:02Z", role: "assistant", kind: "tool_use", tool_use_id: "rv-rework", tool_name: "mcp__persona__task_review", tool_input: { verdict: "rework", task_title: "Fix pipeline" } },
+      { id: "sr3#0", seq: 22, ts: "2026-12-21T08:20:03Z", role: "user", kind: "tool_result", tool_use_id: "rv-rework", text: '{"background":true,"task_title":"Fix pipeline"}' },
+    ];
+    const routine1: Item[] = [
+      supOpening("rt1-1#0", 23, "2026-12-21T08:25:00Z"),
+      { id: "rt1-2#0", seq: 24, ts: "2026-12-21T08:25:02Z", role: "assistant", kind: "tool_use", tool_use_id: "sf-1", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "Patrol check 1 ok" } },
+      { id: "rt1-3#0", seq: 25, ts: "2026-12-21T08:25:03Z", role: "user", kind: "tool_result", tool_use_id: "sf-1", text: '{"visibility":"silent"}' },
+    ];
+    const routine2: Item[] = [
+      supOpening("rt2-1#0", 26, "2026-12-21T08:30:00Z"),
+      { id: "rt2-2#0", seq: 27, ts: "2026-12-21T08:30:02Z", role: "assistant", kind: "tool_use", tool_use_id: "sf-2", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "Patrol check 2 ok" } },
+      { id: "rt2-3#0", seq: 28, ts: "2026-12-21T08:30:03Z", role: "user", kind: "tool_result", tool_use_id: "sf-2", text: '{"visibility":"silent"}' },
+    ];
+    const prRouted = cardAt("routed-pr", "2026-12-21T08:21:00Z", "routed", {
+      from: "assistant",
+      text: "[Persona PR Event — automated hub notification, not a user instruction]",
+    });
+    const reworkRouted = cardAt("routed-rework", "2026-12-21T08:22:00Z", "routed", {
+      from: "assistant",
+      text: "(Supervision: acceptance failed, rework round 1/10)",
+    });
+
+    answer.items = [...owner(10, 10, "First"), ...reviewRound, ...routine1, ...routine2, ...owner(40, 40, "Second")];
+    answer.feed = [prRouted, reworkRouted];
+    answer.feedMeta = [
+      meta(prRouted, "supervision"),
+      meta(reworkRouted, "supervision"),
+    ];
+    await open();
+
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("3");
+    expect(host.textContent).not.toContain("[Persona PR Event");
+    expect(host.textContent).not.toContain("rework round 1/10");
+
+    await act(async () => { groups()[0]!.querySelector("button")!.click(); });
+    await settle();
+    const expandedBody = host.querySelector("[data-background-fold-body]");
+    expect(expandedBody).not.toBeNull();
+    expect(expandedBody!.querySelectorAll("[data-background-fold-item]")).toHaveLength(3);
+    expect(expandedBody!.querySelectorAll('[data-activity-feed="routed"]')).toHaveLength(2);
+    expect(host.textContent).toContain("[Persona PR Event");
+    expect(host.textContent).toContain("rework round 1/10");
+    expect(host.textContent!.indexOf("[Persona PR Event")).toBeLessThan(host.textContent!.indexOf("rework round 1/10"));
+    expect(host.textContent!.indexOf("rework round 1/10")).toBeLessThan(host.textContent!.indexOf("Patrol check 1 ok"));
+  });
+
+  it("keeps user-authored routed, answer relay, interrupted, still_running, and failed/fallback inbox forwards outside while folding automated supervision routed receipts", async () => {
+    const defaultInside = new Set([
+      "supervision", "conversation_relay", "patrol_followup", "scheduled_task",
+      "settled_approval", "extension_info", "task_done_notice",
+    ]);
+    placements.value = {
+      ...everyClassInside,
+      effective_timeline: [{
+        scope: "global",
+        grouping: "same_class",
+        entries: TIMELINE_ENTRY_CLASSES.map((class_id) => ({
+          class_id,
+          position: defaultInside.has(class_id) ? "inside" : "outside",
+        })),
+      }],
+    };
+    const supOpening = (id: string, seq: number, ts: string): Item => ({
+      id, seq, ts, role: "user", kind: "text", text: "Supervise task",
+      source: { kind: "supervision", title: "Supervision" },
+      injected: { kind: "system", state: "supervise", level: "triage", title: "Supervision", line: "Supervision" },
+    });
+    const round1: Item[] = [
+      supOpening("g1-1#0", 20, "2026-12-21T08:20:00Z"),
+      { id: "g1-2#0", seq: 21, ts: "2026-12-21T08:20:02Z", role: "assistant", kind: "tool_use", tool_use_id: "g-sf-1", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "Check ok" } },
+      { id: "g1-3#0", seq: 22, ts: "2026-12-21T08:20:03Z", role: "user", kind: "tool_result", tool_use_id: "g-sf-1", text: '{"visibility":"silent"}' },
+    ];
+    const autoRouted = cardAt("r-auto", "2026-12-21T08:21:00Z", "routed", { from: "assistant", text: "[Persona PR Event — automated hub notification]" });
+    const userRouted = cardAt("r-user", "2026-12-21T08:22:00Z", "routed", { text: "Owner manual follow-up" });
+    const answerRelay = cardAt("r-answer", "2026-12-21T08:23:00Z", "routed", { relay: "answer", answer: "Approve rollout", text: "User chose: Approve rollout" });
+    const interrupted = cardAt("r-int", "2026-12-21T08:24:00Z", "routed", { from: "assistant", interrupted: true, text: "Interrupted worker" });
+    const stillRunning = cardAt("r-run", "2026-12-21T08:25:00Z", "routed", { from: "assistant", still_running: true, text: "Worker still running" });
+    const failedInbox = cardAt("r-fail-inbox", "2026-12-21T08:26:00Z", "routed", { from: "assistant", inbox_item: "in-1", todo_forward_status: "failed", text: "Inbox auto-forward (failed): PR #1" });
+
+    answer.items = [...owner(10, 10, "First"), ...round1, ...owner(40, 40, "Second")];
+    answer.feed = [autoRouted, userRouted, answerRelay, interrupted, stillRunning, failedInbox];
+    answer.feedMeta = [
+      meta(autoRouted, "supervision"),
+      meta(userRouted, "protected", "owner_content"),
+      meta(answerRelay, "protected", "owner_content"),
+      meta(interrupted, "supervision", "failure_or_alert"),
+      meta(stillRunning, "supervision", "pending"),
+      meta(failedInbox, "inbox_auto_forward", "failure_or_alert"),
+    ];
+    await open();
+
+    expect(groups()).toHaveLength(1);
+    expect(host.textContent).not.toContain("[Persona PR Event");
+    expect(host.textContent).toContain("Owner manual follow-up");
+    expect(host.textContent).toContain("Approve rollout");
+    expect(host.textContent).toContain("Interrupted worker");
+    expect(host.textContent).toContain("Worker still running");
+    expect(host.textContent).toContain("Failed");
+    expect(groups()[0]!.textContent).not.toContain("Owner manual follow-up");
+    expect(groups()[0]!.textContent).not.toContain("Approve rollout");
+    expect(groups()[0]!.textContent).not.toContain("Interrupted worker");
+    expect(groups()[0]!.textContent).not.toContain("Worker still running");
+    expect(groups()[0]!.textContent).not.toContain("Failed");
+  });
 });

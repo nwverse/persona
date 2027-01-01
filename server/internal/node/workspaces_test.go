@@ -167,8 +167,41 @@ type workspaceHost struct {
 	err    error
 }
 
+func desktopCatalogJSON(t *testing.T, path string, value any) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (h *workspaceHost) Snapshot(context.Context) (*host.Layout, error) {
 	return &host.Layout{Spaces: h.spaces}, h.err
+}
+
+func TestDesktopWorkspacesKeepPartialSourcesAndEmptyCatalog(t *testing.T) {
+	home := t.TempDir()
+	state := filepath.Join(home, ".codex", ".codex-global-state.json")
+	desktopCatalogJSON(t, state, map[string]any{"local-projects": map[string]any{}})
+	failed := &workspaceHost{bareHost: bareHost{kind: host.Orca}, err: errors.New("snapshot failed")}
+	n := &Node{home: home, hosts: host.NewRegistry(failed)}
+	got, err := n.listWorkspaces(context.Background())
+	if err != nil || got.Workspaces == nil || len(got.Workspaces) != 0 || len(got.Errors) != 1 || got.Errors[0].Source != host.Orca {
+		t.Fatalf("valid empty desktop source with failed host = %+v, %v", got, err)
+	}
+	if err := os.Remove(state); err != nil {
+		t.Fatal(err)
+	}
+	// With neither a saved desktop source nor a successful engine, a failure remains a failure.
+	if _, err := n.listWorkspaces(context.Background()); err == nil || !strings.Contains(err.Error(), "snapshot failed") {
+		t.Fatalf("failed source without desktop = %v", err)
+	}
 }
 
 func TestWorkspacesListKeepsSameNamedSourcesAndReportsFailure(t *testing.T) {
@@ -252,7 +285,7 @@ func TestWorkspaceResolveCanonicalDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	n := &Node{home: home, state: newRecords()}
-	w, err := n.localWorkspace().ResolveWorkspace(localWorkspaceHost{n}, "~/alias", false)
+	w, err := n.localWorkspace().ResolveWorkspace("~/alias", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +306,7 @@ func TestWorkspaceResolveCanonicalDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, path := range []string{"", "project", "~other/project", filename, filepath.Join(home, "missing"), cloud, cloudAlias} {
-		if _, err := n.localWorkspace().ResolveWorkspace(localWorkspaceHost{n}, path, false); err == nil {
+		if _, err := n.localWorkspace().ResolveWorkspace(path, false); err == nil {
 			t.Errorf("accepted invalid directory %q", path)
 		}
 	}
@@ -321,7 +354,7 @@ func TestWorkspaceSessionCanonicalDirectory(t *testing.T) {
 	if len(w) != 1 || w[0].Cwd != sessions[sidA].WorkspaceCwd {
 		t.Fatalf("workspace and session physical paths differ: %+v / %+v", w, sessions[sidA])
 	}
-	resolved, err := n.localWorkspace().ResolveWorkspace(localWorkspaceHost{n}, alias, false)
+	resolved, err := n.localWorkspace().ResolveWorkspace(alias, false)
 	if err != nil || resolved.Cwd != sessions[sidA].WorkspaceCwd {
 		t.Fatalf("directory binding and session physical paths differ: %+v / %v", resolved, err)
 	}

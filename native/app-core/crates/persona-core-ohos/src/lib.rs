@@ -124,6 +124,20 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_fold_changes(input: String) -> Result<String> {
+        let run =
+            serde_json::from_str(&input).map_err(|_| napi_ohos::Error::from_reason("fold_changes: invalid run"))?;
+        to_json(&persona_core::fold_changes::project(&run))
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_fold_sources(input: String) -> Result<String> {
+        let run =
+            serde_json::from_str(&input).map_err(|_| napi_ohos::Error::from_reason("fold_sources: invalid run"))?;
+        to_json(&persona_core::fold_sources::project(&run))
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_session_search(input: String) -> Result<String> {
         let snapshot = serde_json::from_str(&input)
             .map_err(|_| napi_ohos::Error::from_reason("session_search: invalid snapshot"))?;
@@ -132,8 +146,26 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_chat_search(input: String) -> Result<String> {
+        let item =
+            serde_json::from_str(&input).map_err(|_| napi_ohos::Error::from_reason("chat_search: invalid item"))?;
+        let projection = persona_core::chat_search::project(&item).map_err(napi_ohos::Error::from_reason)?;
+        to_json(&projection)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_inbox(input: String) -> Result<String> {
         persona_core::inbox::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_deep_links(input: String) -> Result<String> {
+        persona_core::deep_links::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_card_actions(input: String) -> Result<String> {
+        persona_core::card_actions::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }
 
     #[napi(catch_unwind)]

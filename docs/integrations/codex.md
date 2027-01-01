@@ -442,7 +442,7 @@ The node joins as another bus client (`server/internal/node/codex_desktop.go`):
 
 ### Saved projects
 
-The workspace catalog lists saved Codex projects independently of running engines or chats, including empty projects. During the migration from `.codex-global-state.json` to native storage, the node merges `local-projects` / `project-order` with `projects` and `project_roots` in `state_<n>.sqlite`. The saved legacy-to-native mapping keeps thread assignments attached to the same project; native order leads, followed by projects not yet migrated. Multiple roots retain one project identity. A failed refresh reports a source error and keeps the last successful catalog (`node/codex_projectsdb_shim.go`, `node/desktop_workspaces.go`).
+The workspace catalog lists saved Codex projects independently of running engines or chats, including empty projects. During the migration from `.codex-global-state.json` to native storage, the node merges `local-projects` / `project-order` with `projects` and `project_roots` in `state_<n>.sqlite`. The saved legacy-to-native mapping keeps thread assignments attached to the same project; native order leads, followed by projects not yet migrated. Multiple roots retain one project identity. A failed refresh reports a source error and keeps the last successful catalog (`node/codex_projectsdb_shim.go`, `node/taskworkspace/desktop/discover.go`).
 
 Workflow board can bind an existing Codex project. Native sidebar project creation is deferred and remains disabled. `workspace.create` with `desktop_app: "codex_app"` returns `desktop_project_sync_unavailable` before creating a directory or calling a native project API. Create the project in Codex, then bind the discovered project in Persona. Ordinary Persona project creation remains available; its title does not rename a Codex project. SQLite and global-state files are read only by Persona; Codex owns their writes.
 
@@ -742,7 +742,7 @@ and answers with a **waiting row** for the pane (`node/codex_waiting_shim.go`).
 
 A Codex thread nothing runs is a stopped Agent, read-only like any other ([engines.md](engines.md) "Agents run in a terminal", #4754): a plain message to it is refused as `agent_stopped` with nothing opened, on every engine.
 It comes back in a new tab of the engine with `codex resume <id>` (through `personad codex-start`, like a new one) on `session.start` with `resume_session_id`: the user's Resume, or the assistant's explicit resume (no message unless the start brings one, which goes in as the resume's prompt, nothing typed).
-Code: `node/codex_resume.go`, `node/retire.go` (`resumeOtherWith`, `resumeCodex`); #1700, #5220.
+Code: `node/codex_resume.go`, `node/terminal_resume.go` (`resumeOtherWith`, `resumeCodex`); #1700, #5220.
 
 - **Started by Persona**: the launcher, directory, model and effort it ran with (node state; #10434). The effort recorded is the one the start asked for, even when the start left out `-c model_reasoning_effort` because Codex's config already runs that effort; the resume leaves it out again in that case, so it stays on the shared app-server. A terminal read-only start also retains `app_mode: plan`, so a later resume uses the same read-only CLI flags. A fresh `plan` resume applies and saves that constraint too; conflicting launcher flags are refused before opening a tab.
 - **Natively archived threads**: after the resume's stop-cause, writer and permission checks pass, restore through the existing native archive route (`thread/unarchive` or `codex unarchive`) before opening the terminal. Otherwise Codex's archive confirmation can block the first prompt. A failed, unsupported or unconfirmed restore refuses the start without opening a tab; Persona never moves the rollout or edits Codex's database itself. Supervisor resumes still refuse user and exit stops, unrecognized causes and rows without capabilities; an unknown cause is resumable (#11528).
@@ -998,7 +998,7 @@ The node integration (`server/internal/node/traex_shim.go`) shares rollout parsi
   (full context after compaction); decode only `display_completions`. `task_started` / `task_complete` are recorded in `Meta.TurnOpen`.
   `TerminalInteraction` (polling / sending input to a running command) is not displayed.
 - **Messaging**: herdr's `agent prompt` recognizes only known Agents and returns not found for fork panes, so use `pane send-text` + Enter (`Node.prompt`).
-- A phone message to an exited TRAE CLI session is refused: a stopped Agent is read-only (#4754). Resume on its terminal page resumes one Persona started (`<launcher> resume <id>`, `node/retire.go` `resumeOtherWith`); one started outside Persona returns an error (its launcher is not known).
+- A phone message to an exited TRAE CLI session is refused: a stopped Agent is read-only (#4754). Resume on its terminal page resumes one Persona started (`<launcher> resume <id>`, `node/terminal_resume.go` `resumeOtherWith`); one started outside Persona returns an error (its launcher is not known).
 
 ## Research: app-server and approval hooks for Codex in Agents (2026-11-02, conclusions only, not implemented)
 

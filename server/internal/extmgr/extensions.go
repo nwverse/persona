@@ -1883,7 +1883,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			if ps.h != nil {
 				managerID = ps.h.opts.ManagerID
 			}
-			params.Hub.OwnerRef, params.Hub.InstallationRef = recordInitializationRefs(managerID, p.Record.StorageKey())
+			params.Hub.OwnerRef, params.Hub.InstallationRef = storage.RecordInitializationRefs(managerID, p.Record.StorageKey())
 		}
 		if ps.h != nil && !ps.h.builtin() {
 			params.Hub.Manager = ps.h.opts.ManagerID
@@ -1919,7 +1919,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			if !serves {
 				var err error
 				if serves, err = hp.botOwner.Start(ctx, ps.h.store, ps.h.successorRule(), c.ID, id, ps.reg); err != nil {
-					return extension.InitializeParams{}, storeError(ctx, err)
+					return extension.InitializeParams{}, storage.CallError(ctx, err)
 				}
 			}
 			if serves {
@@ -1938,12 +1938,12 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			hp.contributionsMu.Unlock()
 		}
 		if err := ps.storageStart(ctx, p); err != nil {
-			return extension.InitializeParams{}, storeError(ctx, err)
+			return extension.InitializeParams{}, storage.CallError(ctx, err)
 		}
 		if gen := hp.botOwner.Generation(host.InvocationRun(ctx)); gen != 0 {
 			channelID, _ := ps.h.successorRule().IDFor("channel")
 			if err := botguard.Publish(ctx, ps.h.store, botSettingsKey, botport.ChannelHold(channelID, gen), p.Record, host.InvocationRun(ctx)); err != nil {
-				return extension.InitializeParams{}, storeError(ctx, err)
+				return extension.InitializeParams{}, storage.CallError(ctx, err)
 			}
 		}
 		return params, nil

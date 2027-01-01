@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -74,7 +76,7 @@ func TestHerdrStartWhoseLauncherTheTabLacksFailsAtOnce(t *testing.T) {
 	_ = json.Unmarshal(re.Data, &data)
 	lshell, rc := launchers.ShellInfo(loginShellProgram(), shellFlag("bash"))
 	if data["launcher"] != "cc_gone" || data["missing"] != "cc_gone" || data["where"] != startMissWhere || data["pane_shell"] != "bash" ||
-		data["launcher_shell"] != lshell || data["rc_file"] != rc || data["line"] != "bash: cc_gone: command not found" || data["delivered"] != deliveredNone {
+		data["launcher_shell"] != lshell || data["rc_file"] != rc || data["line"] != "bash: cc_gone: command not found" || data["delivered"] != sessionexec.DeliveredNone {
 		t.Errorf("data %v", data)
 	}
 	if strings.Contains(re.Message, "--mcp-config") || !strings.Contains(re.Message, "bash: cc_gone: command not found") {
@@ -141,7 +143,7 @@ func TestHerdrStartTimeoutNamesTheShellsLine(t *testing.T) {
 	newShellTab(f, "bash")
 	typedThenSays(f, "w1:p2", "bash: __git_ps1: command not found")
 	_, err := request(t, n, "session.start", map[string]any{"cwd": home, "workspace_id": "w1", "launcher": "cc_work", "prompt": "hi"})
-	if err == nil || rpcCode(err) != "" || !strings.Contains(err.Error(), `the tab's shell printed "bash: __git_ps1: command not found"`) ||
+	if err == nil || runtimeextras.RPCCode(err) != "" || !strings.Contains(err.Error(), `the tab's shell printed "bash: __git_ps1: command not found"`) ||
 		strings.Contains(err.Error(), "is the machine busy") {
 		t.Fatalf("start: %v", err)
 	}
@@ -178,8 +180,8 @@ func TestAsyncStartKeepsTheRefusalsCode(t *testing.T) {
 		s.StartErrorArgs["pane_shell"] != "bash" || s.StartErrorArgs["delivered"] != "" || !s.UpdatedAt.After(began) {
 		t.Errorf("listed %+v", s)
 	}
-	err := n.starts.wait(t.Context(), startID)
-	if rpcCode(err) != proto.CodeLauncherMissing {
+	err := n.starts.Wait(t.Context(), startID)
+	if runtimeextras.RPCCode(err) != proto.CodeLauncherMissing {
 		t.Errorf("a message waiting for it: %v", err)
 	}
 }

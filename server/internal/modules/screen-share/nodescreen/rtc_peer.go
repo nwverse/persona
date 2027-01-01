@@ -16,7 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// The node-side WebRTC peer behind preview.rtc.signal (RFC #51948 Track B, slice B2.2). One pion/webrtc/v4
+// The node-side WebRTC peer behind preview.rtc.signal (RFC #51948 Track B). One pion/webrtc/v4
 // PeerConnection is managed per (session, tab) inside the screen-share module's per-node Service. The manager keeps
 // per-session strictly monotonic (epoch, generation) ordering, bounds peers and candidates, enforces the 4 s
 // connect timeout into a one-way degraded_cdp fallback, and tears every peer down on an explicit degrade, on tab
@@ -61,10 +61,10 @@ func validateRTCSignal(sig nodeproto.PreviewRTCSignal) error {
 	if sig.Version != nodeproto.PreviewRTCSignalVersion {
 		return fmt.Errorf("unsupported signaling version %d", sig.Version)
 	}
-	if err := nodeproto.ValidatePreviewRTCBinding("session", sig.Session); err != nil {
+	if err := sig.Session.Validate(); err != nil {
 		return err
 	}
-	if err := nodeproto.ValidatePreviewRTCBinding("tab", sig.Tab); err != nil {
+	if err := sig.Tab.Validate(); err != nil {
 		return err
 	}
 	if sig.Epoch == 0 || sig.Generation == 0 {
@@ -95,7 +95,7 @@ func validateRTCSignal(sig nodeproto.PreviewRTCSignal) error {
 		if sig.SDP != "" || sig.Candidate != nil || sig.Degrade == nil {
 			return errors.New("degrade requires degrade and no sdp or candidate")
 		}
-		if !validPreviewRTCFallbackReason(sig.Degrade.Reason) {
+		if !sig.Degrade.Reason.Valid() {
 			return fmt.Errorf("unknown fallback reason %q", sig.Degrade.Reason)
 		}
 		if len(sig.Degrade.Detail) > rtcSignalMaxDetail {
@@ -184,7 +184,7 @@ func newRTCFSM(capable bool, timeout time.Duration) *rtcFSM {
 	f := &rtcFSM{state: nodeproto.PreviewRTCStateIdle, timeout: timeout}
 	if !capable {
 		f.state = nodeproto.PreviewRTCStateDegradedCDP
-		f.reason = nodeproto.PreviewRTCFallbackCapabilityAbsent
+		f.reason = string(nodeproto.PreviewRTCFallbackCapabilityAbsent)
 	}
 	return f
 }
@@ -243,8 +243,8 @@ func (f *rtcFSM) fail(at time.Time, reason string) rtcFSMStep {
 	from := f.state
 	f.advance(at)
 	if f.state != nodeproto.PreviewRTCStateClosed && f.state != nodeproto.PreviewRTCStateDegradedCDP {
-		if !validPreviewRTCFallbackReason(reason) {
-			reason = nodeproto.PreviewRTCFallbackError
+		if !nodeproto.PreviewRTCDegradeReason(reason).Valid() {
+			reason = string(nodeproto.PreviewRTCFallbackError)
 		}
 		f.state = nodeproto.PreviewRTCStateDegradedCDP
 		f.reason = reason
@@ -288,8 +288,8 @@ func (f *rtcFSM) signal(at time.Time, epoch, generation uint64, kind nodeproto.P
 		case nodeproto.PreviewRTCSignalDegrade:
 			if f.state != nodeproto.PreviewRTCStateDegradedCDP {
 				r := reason
-				if !validPreviewRTCFallbackReason(r) {
-					r = nodeproto.PreviewRTCFallbackError
+				if !nodeproto.PreviewRTCDegradeReason(r).Valid() {
+					r = string(nodeproto.PreviewRTCFallbackError)
 				}
 				f.state = nodeproto.PreviewRTCStateDegradedCDP
 				f.reason = r
@@ -309,14 +309,14 @@ func (f *rtcFSM) advance(at time.Time) {
 	}
 	if f.state == nodeproto.PreviewRTCStateConnecting && !f.now.Before(f.deadline) {
 		f.state = nodeproto.PreviewRTCStateDegradedCDP
-		f.reason = nodeproto.PreviewRTCFallbackICETimeout
+		f.reason = string(nodeproto.PreviewRTCFallbackICETimeout)
 		f.deadline = time.Time{}
 	}
 }
 
 type rtcPeerKey struct {
-	session string
-	tab     string
+	session nodeproto.PreviewSessionID
+	tab     nodeproto.PreviewTabID
 }
 
 type rtcSessionCounters struct {
@@ -352,6 +352,7 @@ const (
 	rtcEventClosed
 	rtcEventDataChannelDegrade
 	rtcEventDataChannelFail
+	rtcEventVideoFailed
 )
 
 type rtcPeerEvent struct {
@@ -366,9 +367,16 @@ type rtcManager struct {
 
 	mu         sync.Mutex
 	peers      map[rtcPeerKey]*rtcPeer
-	sessions   map[string]rtcSessionCounters
+	sessions   map[nodeproto.PreviewSessionID]rtcSessionCounters
 	sessionSeq uint64
 	teardown   uint64
+
+	// admitMu fences signaling admission against module disable/EndAll. Signal holds RLock only through peer
+	// registration (never across Pion IO); SetPreviewRTCActive(false) waits for in-flight admissions to finish and
+	// rejects new ones, and EndAll marks the teardown window so no peer is admitted after the final sweep.
+	admitMu  sync.RWMutex
+	disabled bool
+	ending   int
 
 	apiMu   sync.Mutex
 	api     *webrtc.API
@@ -380,11 +388,13 @@ func newRTCManager(svc *Service) *rtcManager {
 	return &rtcManager{
 		svc:      svc,
 		peers:    map[rtcPeerKey]*rtcPeer{},
-		sessions: map[string]rtcSessionCounters{},
+		sessions: map[nodeproto.PreviewSessionID]rtcSessionCounters{},
 	}
 }
 
 func (m *rtcManager) bridge() screenport.PreviewInputBridge { return m.svc.bridge }
+
+func (m *rtcManager) videoBridge() screenport.PreviewVideoFrameBridge { return m.svc.videoBridge }
 
 func (m *rtcManager) timeout() time.Duration {
 	if m.svc.rtcTimeout > 0 {
@@ -429,7 +439,7 @@ func (m *rtcManager) sessionCount() int {
 	return len(m.sessions)
 }
 
-func (m *rtcManager) sessionHasPeerLocked(session string) bool {
+func (m *rtcManager) sessionHasPeerLocked(session nodeproto.PreviewSessionID) bool {
 	for key := range m.peers {
 		if key.session == session {
 			return true
@@ -443,7 +453,8 @@ func (m *rtcManager) sessionHasPeerLocked(session string) bool {
 // caller holds m.mu.
 func (m *rtcManager) storeSessionLocked(sig nodeproto.PreviewRTCSignal) bool {
 	if _, ok := m.sessions[sig.Session]; !ok && len(m.sessions) >= rtcMaxSessions {
-		victim, oldest := "", uint64(0)
+		var victim nodeproto.PreviewSessionID
+		oldest := uint64(0)
 		for session, counters := range m.sessions {
 			if m.sessionHasPeerLocked(session) {
 				continue
@@ -463,7 +474,8 @@ func (m *rtcManager) storeSessionLocked(sig nodeproto.PreviewRTCSignal) bool {
 }
 
 // Signal validates, order-checks and dispatches one signaling envelope. An inactive tab is rejected before any
-// session ordering state is allocated; only active preview sessions create or advance counters.
+// session ordering state is allocated; only active preview sessions create or advance counters. Admission holds
+// admitMu.RLock only through peer registration and releases it before any blocking Pion work.
 func (m *rtcManager) Signal(ctx context.Context, sig nodeproto.PreviewRTCSignal) (nodeproto.PreviewRTCSignalResult, error) {
 	if err := validateRTCSignal(sig); err != nil {
 		return nodeproto.PreviewRTCSignalResult{}, &rpc.Error{Code: "invalid_argument", Message: err.Error()}
@@ -473,6 +485,19 @@ func (m *rtcManager) Signal(ctx context.Context, sig nodeproto.PreviewRTCSignal)
 		return nodeproto.PreviewRTCSignalResult{}, &rpc.Error{Code: "unavailable", Message: "preview input bridge is unavailable"}
 	}
 	key := rtcPeerKey{session: sig.Session, tab: sig.Tab}
+	m.admitMu.RLock()
+	if m.disabled || m.ending > 0 {
+		m.admitMu.RUnlock()
+		return nodeproto.PreviewRTCSignalResult{}, &rpc.Error{Code: "unavailable", Message: "preview WebRTC signaling is disabled"}
+	}
+	admitted := true
+	releaseAdmission := func() {
+		if admitted {
+			admitted = false
+			m.admitMu.RUnlock()
+		}
+	}
+	defer releaseAdmission()
 	m.mu.Lock()
 	last := m.sessions[sig.Session]
 	fresh := rtcSignalPairFresher(sig.Epoch, sig.Generation, last.epoch, last.generation)
@@ -491,6 +516,7 @@ func (m *rtcManager) Signal(ctx context.Context, sig nodeproto.PreviewRTCSignal)
 		last.epoch, last.generation, last.seq = sig.Epoch, sig.Generation, m.sessionSeq
 		m.sessions[sig.Session] = last
 		m.mu.Unlock()
+		releaseAdmission()
 		return existing.signal(ctx, sig)
 	}
 	if len(m.peers) >= rtcMaxPeers {
@@ -532,6 +558,7 @@ func (m *rtcManager) Signal(ctx context.Context, sig nodeproto.PreviewRTCSignal)
 		}
 		m.mu.Unlock()
 		p.Close()
+		releaseAdmission()
 		return cur.signal(ctx, sig)
 	}
 	if len(m.peers) >= rtcMaxPeers {
@@ -552,11 +579,20 @@ func (m *rtcManager) Signal(ctx context.Context, sig nodeproto.PreviewRTCSignal)
 	m.peers[key] = p
 	m.mu.Unlock()
 	p.start()
+	releaseAdmission()
 	return p.signal(ctx, sig)
 }
 
+// SetPreviewRTCActive updates whether new signaling may be admitted. Disabling waits for in-progress admissions to
+// finish registration; enabling reopens admission for a fresh module turn.
+func (m *rtcManager) SetPreviewRTCActive(active bool) {
+	m.admitMu.Lock()
+	m.disabled = !active
+	m.admitMu.Unlock()
+}
+
 // ClosePreviewRTC closes one peer bound to session and tab. Idempotent.
-func (m *rtcManager) ClosePreviewRTC(session, tab string) {
+func (m *rtcManager) ClosePreviewRTC(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID) {
 	m.mu.Lock()
 	p := m.peers[rtcPeerKey{session: session, tab: tab}]
 	m.mu.Unlock()
@@ -565,8 +601,18 @@ func (m *rtcManager) ClosePreviewRTC(session, tab string) {
 	}
 }
 
-// EndAll tears down every peer and clears session ordering state. Idempotent.
+// EndAll tears down every peer and clears session ordering state. Idempotent. Admission is closed for the teardown
+// window so no peer can be registered after the sweep; a module disable keeps admission closed until re-enabled.
 func (m *rtcManager) EndAll() {
+	m.admitMu.Lock()
+	m.ending++
+	m.admitMu.Unlock()
+	defer func() {
+		m.admitMu.Lock()
+		m.ending--
+		m.admitMu.Unlock()
+	}()
+
 	m.mu.Lock()
 	m.teardown++
 	peers := make([]*rtcPeer, 0, len(m.peers))
@@ -574,7 +620,7 @@ func (m *rtcManager) EndAll() {
 		delete(m.peers, key)
 		peers = append(peers, p)
 	}
-	m.sessions = map[string]rtcSessionCounters{}
+	m.sessions = map[nodeproto.PreviewSessionID]rtcSessionCounters{}
 	m.sessionSeq = 0
 	m.mu.Unlock()
 	for _, p := range peers {
@@ -587,12 +633,12 @@ func (m *rtcManager) EndAll() {
 
 func rtcSignalResult(accepted bool, snap rtcPeerSnapshot, epoch, generation uint64, answer string, candidates []nodeproto.PreviewRTCICECandidate) nodeproto.PreviewRTCSignalResult {
 	transport := nodeproto.PreviewRTCTransportCDP
-	fallback := ""
+	var fallback nodeproto.PreviewRTCFallbackReason
 	switch snap.State {
 	case nodeproto.PreviewRTCStateConnecting, nodeproto.PreviewRTCStateWebRTC:
 		transport = nodeproto.PreviewRTCTransportWebRTC
 	case nodeproto.PreviewRTCStateDegradedCDP:
-		fallback = snap.Reason
+		fallback = nodeproto.PreviewRTCFallbackReason(snap.Reason)
 		if fallback == "" {
 			fallback = nodeproto.PreviewRTCFallbackError
 		}
@@ -628,6 +674,8 @@ type rtcPeer struct {
 	started       bool
 	pc            *webrtc.PeerConnection
 	dcs           map[string]*webrtc.DataChannel
+	video         *rtcVideoTrack
+	videoRelease  func()
 	release       func()
 	localCands    []nodeproto.PreviewRTCICECandidate
 	pendingCands  []nodeproto.PreviewRTCICECandidate
@@ -641,6 +689,7 @@ type rtcPeer struct {
 	timer    *time.Timer
 	timerC   <-chan time.Time
 	pcClosed bool
+	videoPC  *webrtc.PeerConnection
 }
 
 func newRTCPeer(mgr *rtcManager, key rtcPeerKey) *rtcPeer {
@@ -699,6 +748,10 @@ func (p *rtcPeer) Close() {
 		p.pc = nil
 		dcs := p.dcs
 		p.dcs = map[string]*webrtc.DataChannel{}
+		video := p.video
+		p.video = nil
+		videoRelease := p.videoRelease
+		p.videoRelease = nil
 		release := p.release
 		p.release = nil
 		p.mu.Unlock()
@@ -711,8 +764,14 @@ func (p *rtcPeer) Close() {
 		if pc != nil {
 			_ = pc.Close()
 		}
+		if video != nil {
+			_ = video.Close()
+		}
 		if release != nil {
 			release()
+		}
+		if videoRelease != nil {
+			videoRelease()
 		}
 		p.mgr.removePeer(p)
 		if !wasStarted {
@@ -829,7 +888,7 @@ func (p *rtcPeer) handleEvent(ev rtcPeerEvent) {
 		}
 		p.publish(p.fsm.snapshot())
 	case rtcEventFailed, rtcEventClosed:
-		step := p.fsm.fail(now, nodeproto.PreviewRTCFallbackError)
+		step := p.fsm.fail(now, string(nodeproto.PreviewRTCFallbackError))
 		if step.To == nodeproto.PreviewRTCStateDegradedCDP {
 			p.disarmTimer()
 			p.closePC()
@@ -843,7 +902,14 @@ func (p *rtcPeer) handleEvent(ev rtcPeerEvent) {
 		}
 		p.publish(p.fsm.snapshot())
 	case rtcEventDataChannelFail:
-		step := p.fsm.fail(now, nodeproto.PreviewRTCFallbackError)
+		step := p.fsm.fail(now, string(nodeproto.PreviewRTCFallbackError))
+		if step.To == nodeproto.PreviewRTCStateDegradedCDP {
+			p.disarmTimer()
+			p.closePC()
+		}
+		p.publish(p.fsm.snapshot())
+	case rtcEventVideoFailed:
+		step := p.fsm.fail(now, string(nodeproto.PreviewRTCFallbackError))
 		if step.To == nodeproto.PreviewRTCStateDegradedCDP {
 			p.disarmTimer()
 			p.closePC()
@@ -862,6 +928,23 @@ func (p *rtcPeer) handleSignal(cmd rtcCommand) rtcReply {
 	if before.State == nodeproto.PreviewRTCStateClosed || p.isClosed() {
 		return rtcReply{err: &rpc.Error{Code: "unavailable", Message: "preview WebRTC peer is closed"}}
 	}
+	if sig.Kind == nodeproto.PreviewRTCSignalOffer &&
+		before.State != nodeproto.PreviewRTCStateDegradedCDP &&
+		rtcSignalPairFresher(sig.Epoch, sig.Generation, before.Epoch, before.Generation) &&
+		rtcOfferAcceptsVideo(sig.SDP) {
+		if err := p.startVideo(cmd.ctx); err != nil {
+			reason := nodeproto.PreviewRTCFallbackError
+			if errors.Is(err, errRTCVideoUnsupported) {
+				reason = nodeproto.PreviewRTCFallbackUnsupported
+			}
+			step := p.fsm.offer(now, sig.Epoch, sig.Generation)
+			p.fsm.fail(time.Now(), string(reason))
+			p.publish(p.fsm.snapshot())
+			snap := p.snapshot()
+			return rtcReply{result: rtcSignalResult(step.Accepted, snap, snap.Epoch, snap.Generation, "", nil)}
+		}
+		now = time.Now()
+	}
 	var step rtcFSMStep
 	switch sig.Kind {
 	case nodeproto.PreviewRTCSignalOffer:
@@ -873,9 +956,9 @@ func (p *rtcPeer) handleSignal(cmd rtcCommand) rtcReply {
 	case nodeproto.PreviewRTCSignalDegrade:
 		reason := nodeproto.PreviewRTCFallbackError
 		if sig.Degrade != nil {
-			reason = sig.Degrade.Reason
+			reason = sig.Degrade.Reason.FallbackReason()
 		}
-		step = p.fsm.degrade(now, sig.Epoch, sig.Generation, reason)
+		step = p.fsm.degrade(now, sig.Epoch, sig.Generation, string(reason))
 	default:
 		return rtcReply{err: &rpc.Error{Code: "invalid_argument", Message: "unknown signaling kind"}}
 	}
@@ -921,18 +1004,85 @@ func (p *rtcPeer) handleSignal(cmd rtcCommand) rtcReply {
 }
 
 func (p *rtcPeer) degradeFromError(at time.Time, epoch, generation uint64) {
-	p.fsm.fail(at, nodeproto.PreviewRTCFallbackError)
+	p.fsm.fail(at, string(nodeproto.PreviewRTCFallbackError))
 	p.disarmTimer()
 	p.closePC()
 	p.publish(p.fsm.snapshot())
 }
 
+func (p *rtcPeer) currentVideo() *rtcVideoTrack {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.video
+}
+
+// startVideo probes and starts the peer's preview video track and binds it to the active preview tab's frame
+// source. It is called from the peer actor before an offer is answered. Missing encoders or frame support return
+// errRTCVideoUnsupported so the peer degrades one-way to CDP; any other failure degrades with the error reason.
+func (p *rtcPeer) startVideo(ctx context.Context) error {
+	if p.isClosed() {
+		return &rpc.Error{Code: "unavailable", Message: "preview WebRTC peer is closed"}
+	}
+	if p.currentVideo() != nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	bridge := p.mgr.videoBridge()
+	if bridge == nil {
+		return errRTCVideoUnsupported
+	}
+	cfg := defaultRTCVideoConfig()
+	selection := p.mgr.svc.selectVideoEncoder(ctx, cfg)
+	if selection.Kind == rtcVideoEncoderCDP || selection.Start == nil {
+		return errRTCVideoUnsupported
+	}
+	encoder, err := selection.Start(ctx)
+	if err != nil {
+		return err
+	}
+	track, err := newRTCVideoTrack(cfg, encoder, nil, func(error) {
+		p.postEvent(rtcPeerEvent{kind: rtcEventVideoFailed, reason: string(nodeproto.PreviewRTCFallbackError)})
+	})
+	if err != nil {
+		_ = encoder.Close()
+		return err
+	}
+	release, err := bridge.BindPreviewVideoFrameSink(p.key.session, p.key.tab, func(frame screenport.PreviewVideoFrame) {
+		track.DeliverPreviewVideoFrame(frame)
+	})
+	if err != nil {
+		_ = track.Close()
+		return err
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = track.Close()
+		release()
+		return &rpc.Error{Code: "unavailable", Message: "preview WebRTC peer is closed"}
+	}
+	p.video = track
+	p.videoRelease = release
+	p.mu.Unlock()
+	return nil
+}
+
 func (p *rtcPeer) closePC() {
+	p.videoPC = nil
 	p.mu.Lock()
 	pc := p.pc
 	p.pc = nil
 	dcs := p.dcs
 	p.dcs = map[string]*webrtc.DataChannel{}
+	video := p.video
+	p.video = nil
+	videoRelease := p.videoRelease
+	p.videoRelease = nil
 	p.mu.Unlock()
 	for _, dc := range dcs {
 		if dc != nil {
@@ -941,6 +1091,12 @@ func (p *rtcPeer) closePC() {
 	}
 	if pc != nil {
 		_ = pc.Close()
+	}
+	if video != nil {
+		_ = video.Close()
+	}
+	if videoRelease != nil {
+		videoRelease()
 	}
 }
 
@@ -994,6 +1150,12 @@ func (p *rtcPeer) applyOffer(ctx context.Context, sig nodeproto.PreviewRTCSignal
 	}
 	if err := p.flushPendingCandidates(pc); err != nil {
 		return "", nil, err
+	}
+	if video := p.currentVideo(); video != nil && p.videoPC != pc {
+		if _, err := pc.AddTrack(video.localTrack()); err != nil {
+			return "", nil, &rpc.Error{Code: "browser_failed", Message: "could not add preview WebRTC video track"}
+		}
+		p.videoPC = pc
 	}
 	answer, err := pc.CreateAnswer(nil)
 	if err != nil {
@@ -1168,7 +1330,7 @@ func (p *rtcPeer) onDataMessage(label string, dc *webrtc.DataChannel, msg webrtc
 	}
 	switch ev.Kind {
 	case nodeproto.PreviewInputEventDegrade:
-		p.postEvent(rtcPeerEvent{kind: rtcEventDataChannelDegrade, reason: ev.Reason})
+		p.postEvent(rtcPeerEvent{kind: rtcEventDataChannelDegrade, reason: string(ev.Reason)})
 	case "heartbeat":
 		if dc != nil {
 			if b, err := json.Marshal(nodeproto.PreviewInputEvent{Kind: "heartbeat", Seq: ev.Seq}); err == nil {

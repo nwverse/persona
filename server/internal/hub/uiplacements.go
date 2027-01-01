@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 )
 
 func (h *Hub) uiPlacementsOwner() string {
@@ -58,7 +59,7 @@ func (h *Hub) forwardUIPlacements(w http.ResponseWriter, r *http.Request) {
 	id := h.uiPlacementsOwner()
 	if target := r.PathValue("id"); target != "" {
 		if !h.knownManager(r.Context(), target) {
-			writeErrCode(w, http.StatusNotFound, "no_manager", errUnknownManager)
+			writeErrCode(w, http.StatusNotFound, "no_manager", registry.ErrUnknownManager)
 			return
 		}
 		id = target

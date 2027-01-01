@@ -39,11 +39,14 @@ type Service struct {
 
 	// bridge is the node core's preview tab input bridge, captured when the host provides one.
 	bridge screenport.PreviewInputBridge
+	// videoBridge is the node core's preview tab video frame bridge, captured when the host provides one.
+	videoBridge screenport.PreviewVideoFrameBridge
 	// rtc is the per-node WebRTC peer manager, built lazily on first signaling.
-	rtcOnce    sync.Once
-	rtc        *rtcManager
-	rtcTimeout time.Duration // zero uses screenport.PreviewRTCConnectTimeout; tests may shorten it
-	rtcNewAPI  rtcAPIFactory // nil uses defaultRTCAPI; tests may replace it
+	rtcOnce        sync.Once
+	rtc            *rtcManager
+	rtcTimeout     time.Duration    // zero uses screenport.PreviewRTCConnectTimeout; tests may shorten it
+	rtcNewAPI      rtcAPIFactory    // nil uses defaultRTCAPI; tests may replace it
+	rtcSelectVideo rtcVideoSelector // nil uses selectRTCVideoEncoder; tests may replace it
 }
 
 // streamHost returns the injected mux, or the production host's lazily resolved one.
@@ -77,6 +80,14 @@ func New(host screenport.Host) *Service {
 		s.awakeWatch = host.AwakeWatch
 		if bh, ok := host.(screenport.PreviewInputBridgeHost); ok {
 			s.bridge = bh.PreviewInputBridge()
+			if vb, ok := s.bridge.(screenport.PreviewVideoFrameBridge); ok {
+				s.videoBridge = vb
+			}
+		}
+		if vh, ok := host.(screenport.PreviewVideoFrameBridgeHost); ok {
+			if vb := vh.PreviewVideoFrameBridge(); vb != nil {
+				s.videoBridge = vb
+			}
 		}
 	}
 	if runtime.GOOS == "darwin" {
@@ -115,13 +126,27 @@ func (s *Service) rtcManager() *rtcManager {
 	return s.rtc
 }
 
+// selectVideoEncoder picks the preview video encoder, using the platform probe unless a test overrides it.
+func (s *Service) selectVideoEncoder(ctx context.Context, cfg rtcVideoConfig) rtcVideoEncoderSelection {
+	if s.rtcSelectVideo != nil {
+		return s.rtcSelectVideo(ctx, cfg)
+	}
+	return selectRTCVideoEncoder(ctx, cfg)
+}
+
 // Signal answers preview.rtc.signal through the per-node WebRTC peer manager (screenport.PreviewRTCSignaler).
 func (s *Service) Signal(ctx context.Context, sig nodeproto.PreviewRTCSignal) (nodeproto.PreviewRTCSignalResult, error) {
 	return s.rtcManager().Signal(ctx, sig)
 }
 
 // ClosePreviewRTC closes one peer bound to session and tab (screenport.PreviewRTCSignaler).
-func (s *Service) ClosePreviewRTC(session, tab string) { s.rtcManager().ClosePreviewRTC(session, tab) }
+func (s *Service) ClosePreviewRTC(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID) {
+	s.rtcManager().ClosePreviewRTC(session, tab)
+}
+
+// SetPreviewRTCActive fences preview signaling admission across a module disable or teardown
+// (screenport.PreviewRTCAdmission).
+func (s *Service) SetPreviewRTCActive(active bool) { s.rtcManager().SetPreviewRTCActive(active) }
 
 // EndPreviewRTC closes every peer and releases its resources (screenport.PreviewRTCSignaler).
 func (s *Service) EndPreviewRTC() { s.rtcManager().EndAll() }

@@ -43,7 +43,7 @@ func TestUpdateCheckLoopPreservesInstall(t *testing.T) {
 					u.Release = &update.Published{Manifest: &update.Manifest{Version: "previous", Build: 202611021400}}
 					if state == "confirming" {
 						m := newMachine(h, MachineConfig{ID: "box", Name: "Box"})
-						h.machines, h.byID[m.cfg.ID] = []*Machine{m}, m
+						h.reg().SetRosterMachine(m.cfg.ID, m)
 						// Keep confirmation pending across both checks while the machine is offline.
 						u.ConfirmIn = 2 * time.Hour
 						go u.Confirm(ctx, update.Pending{Online: []string{"box"}, ToBuild: h.build.Number})

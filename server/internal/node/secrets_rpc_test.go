@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -100,7 +101,7 @@ func TestSecretStartThroughScriptsAndShellLaunchers(t *testing.T) {
 	}
 	ticket := stagedTicket(t, n)
 	for _, name := range []string{"cx", "cx-alias", "rt", "lost-script", "not-listed", "ca;rm"} {
-		if _, err := secrets.Process().Reserve(ticket, "claude", "", n.secretLauncher(name)); rpcCode(err) != "secret_env_agent" {
+		if _, err := secrets.Process().Reserve(ticket, "claude", "", n.secretLauncher(name)); runtimeextras.RPCCode(err) != "secret_env_agent" {
 			t.Errorf("%s took a hand-off: %v", name, err)
 		}
 	}

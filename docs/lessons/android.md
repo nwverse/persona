@@ -1305,6 +1305,12 @@ warnings separate from the lines actually acknowledged with OK, and queue a noti
 after the current OK and while no newer operation is running. Test early success on first start and retry, historical
 success/failure/cancellation followed by old running packets, and two successful operations whose late warnings overlap.
 
+## Compare before resolving old-hub views (#52150)
+
+By the time the shell sees a session, `withAgentViews` has already filled missing views. Rejecting every viewed
+row there skips even old hubs. Stripping every view instead compares a different contract. Capture the original
+and resolved lists together at `agentViewedSessions`, and count skips separately from matches and mismatches.
+
 ## Shadow comparisons require equivalent contracts (#7448)
 
 A shared field name does not imply shared semantics: Kotlin continuity's per-input `verified` can be true for restored

@@ -813,7 +813,7 @@ func TestCodexBlockedHomeDoesNotStallDesktopWorkspaces(t *testing.T) {
 		}
 		n.codexPool.Configure(proto.CodexConfig{Homes: []string{slowHome}})
 		blockCodexGlobsFor(t, n, slowHome, &codexAppDBGlob)
-		rows, sources, _ := n.desktopWorkspaces()
+		rows, sources, _ := n.desktopWorkspace().Workspaces()
 		if sources != 1 || !slices.ContainsFunc(rows, func(w proto.Workspace) bool { return w.Title == "Healthy Project" }) {
 			t.Fatalf("desktopWorkspaces missed healthy project: sources=%d rows=%+v", sources, rows)
 		}

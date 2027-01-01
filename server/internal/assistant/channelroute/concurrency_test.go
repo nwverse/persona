@@ -15,14 +15,14 @@ import (
 )
 
 func TestConcurrentAnchorsReadWriteAndSendReply(t *testing.T) {
-	seed := Anchors(nil).With("m1", "s1", assistantwire.ChannelAnchor{
+	seed := channel.Anchors(nil).With("m1", "s1", assistantwire.ChannelAnchor{
 		Contribution: "c0",
 		ChatID:       "g0",
 		TopicID:      "t0",
 		ReplyTo:      "msg-0",
 		Sequence:     1,
 	})
-	var current atomic.Pointer[Anchors]
+	var current atomic.Pointer[channel.Anchors]
 	current.Store(&seed)
 
 	const (
@@ -35,7 +35,7 @@ func TestConcurrentAnchorsReadWriteAndSendReply(t *testing.T) {
 	var errCount atomic.Int64
 	var sends atomic.Int64
 
-	// Writers derive new immutable Anchors snapshots concurrently via With and Without.
+	// Writers derive new immutable channel.Anchors snapshots concurrently via With and Without.
 	for w := range writers {
 		wg.Add(1)
 		go func(worker int) {
@@ -64,7 +64,7 @@ func TestConcurrentAnchorsReadWriteAndSendReply(t *testing.T) {
 	}
 
 	// Readers concurrently Lookup, Resolve, and SendReply against published snapshots.
-	seedID := AnchorID("c0", "msg-0")
+	seedID := channel.AnchorID("c0", "msg-0")
 	args := fmt.Appendf(nil, `{"anchor":%q,"text":"ack","ref":"r1"}`, seedID)
 	for range readers {
 		wg.Add(1)
@@ -80,7 +80,7 @@ func TestConcurrentAnchorsReadWriteAndSendReply(t *testing.T) {
 					if got.Contribution != "c0" || got.ReplyTo != "msg-0" {
 						errCount.Add(1)
 					}
-					if _, err := snap.SendReply("m1", "s1", args, func(a assistantwire.ChannelAnchor, id string, p channel.SendParams) error {
+					if _, err := SendReply(snap, "m1", "s1", args, func(a assistantwire.ChannelAnchor, id string, p channel.SendParams) error {
 						if a.ReplyTo != "msg-0" || id != seedID || p.Text != "ack" {
 							errCount.Add(1)
 						}
@@ -167,7 +167,7 @@ func TestConcurrentTopicsSnapshotReadsAndCopyOnWriteTransitions(t *testing.T) {
 		}(w)
 	}
 
-	// Readers exercise ResolveRouteKeys, GuestOccupants, GuestOwnershipChanged, and LegacyBindings concurrently.
+	// Readers exercise ResolveRouteKeys, GuestOccupants, GuestOwnershipChanged, and channel.LegacyBindings concurrently.
 	for range readers {
 		wg.Add(1)
 		go func() {
@@ -184,7 +184,7 @@ func TestConcurrentTopicsSnapshotReadsAndCopyOnWriteTransitions(t *testing.T) {
 				if len(o1) != 2 || GuestOwnershipChanged(o1, o2) {
 					errCount.Add(1)
 				}
-				legacyRows := LegacyBindings(snap)
+				legacyRows := channel.LegacyBindings(snap)
 				if legacyRows[DirectKey("dm-race")] == nil || legacyRows[DirectKey("dm-race")].SessionID != wireids.SessionID("sess-1") {
 					errCount.Add(1)
 				}
@@ -240,7 +240,7 @@ func TestConcurrentRoutingPolicyAndRevisionEvaluation(t *testing.T) {
 				kDM := routing.Keys(channel.Message{ChatKind: channel.ChatKindDirect, ChatID: "dm1", Thread: "dm1:1"})
 				kGrp := routing.Keys(channel.Message{ChatKind: channel.ChatKindTopic, ChatID: "g-c", TopicID: "t1", Thread: "leg"})
 				kOv := routing.Keys(channel.Message{ChatKind: channel.ChatKindTopic, ChatID: "g-a", TopicID: "t1", Thread: "leg"})
-				if kDM.Primary() != DirectKey("dm1") || kGrp.Primary() != GroupKey("g-c") || kGrp.Alias() != TopicKey("g-c", "t1") || kOv.Primary() != GroupKey("g-a") || kOv.Topic() != "" {
+				if kDM.Primary() != DirectKey("dm1") || kGrp.Primary() != GroupKey("g-c") || kGrp.Alias() != channel.TopicKey("g-c", "t1") || kOv.Primary() != GroupKey("g-a") || kOv.Topic() != "" {
 					errCount.Add(1)
 				}
 				if rev := RevisionWithPolicy(view, 5, view.Target, channel.ThreadModePerTopic, 12, features,

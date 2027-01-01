@@ -44,8 +44,8 @@ func RegisterMachineStorageRoutes(mux *http.ServeMux, d MachineOpsDeps) {
 	}))
 }
 
-func requireStorageFullRole(d MachineOpsDeps, w http.ResponseWriter, r *http.Request) bool {
-	if !d.FullDevice(r) {
+func RequireStorageFullRole(w http.ResponseWriter, role string) bool {
+	if role != RoleFull {
 		writeErrCode(w, http.StatusForbidden, proto.CodeReadOnly, errors.New("machine storage inspection and cleanup require full device credentials"))
 		return false
 	}
@@ -54,7 +54,7 @@ func requireStorageFullRole(d MachineOpsDeps, w http.ResponseWriter, r *http.Req
 
 // MachineStorage answers GET .../storage for one resolved machine.
 func MachineStorage(w http.ResponseWriter, r *http.Request, d MachineOpsDeps, machineID string, call MachineNodeCall) {
-	if !requireStorageFullRole(d, w, r) {
+	if !RequireStorageFullRole(w, d.Role(r)) {
 		return
 	}
 	raw, ok := call(w, r, proto.MethodMachineStorage, machineStorageParams{}, machineStorageTimeout, "devices-diagnosis.node_outdated", nil)
@@ -72,7 +72,7 @@ func MachineStorage(w http.ResponseWriter, r *http.Request, d MachineOpsDeps, ma
 
 // MachineStorageHotspots answers GET .../storage/hotspots for one resolved machine.
 func MachineStorageHotspots(w http.ResponseWriter, r *http.Request, d MachineOpsDeps, machineID string, call MachineNodeCall) {
-	if !requireStorageFullRole(d, w, r) {
+	if !RequireStorageFullRole(w, d.Role(r)) {
 		return
 	}
 	var params proto.StorageHotspotsParams
@@ -101,7 +101,7 @@ func MachineStorageHotspots(w http.ResponseWriter, r *http.Request, d MachineOps
 
 // MachineStorageCleanup answers POST .../storage/cleanup for one resolved machine.
 func MachineStorageCleanup(w http.ResponseWriter, r *http.Request, d MachineOpsDeps, machineID string, call MachineNodeCall) {
-	if !requireStorageFullRole(d, w, r) {
+	if !RequireStorageFullRole(w, d.Role(r)) {
 		return
 	}
 	var in proto.StorageCleanupParams
@@ -139,4 +139,24 @@ func MachineStorageCleanup(w http.ResponseWriter, r *http.Request, d MachineOpsD
 		d.Logf("[%s] storage cleanup: %d of %d targets cleaned, %d bytes freed", machineID, cleaned, len(in.Targets), res.FreedBytes)
 	}
 	writeJSON(w, res)
+}
+
+// StorageRelay validates a reclaim before selecting the confirmation-only send path.
+func StorageRelay(w http.ResponseWriter, r *http.Request, requestRole string, withBody func(*http.Request, []byte) *http.Request) (*http.Request, bool) {
+	if !RequireStorageFullRole(w, requestRole) {
+		return nil, false
+	}
+	if r.Method == http.MethodPost {
+		in, ok := proto.DecodeStorageReclaim(http.MaxBytesReader(w, r.Body, proto.StorageReclaimBodyLimit))
+		if !ok {
+			writeErrCode(w, http.StatusBadRequest, "invalid_storage_selection", errors.New(http.StatusText(http.StatusBadRequest)))
+			return nil, false
+		}
+		body, _ := json.Marshal(in)
+		r = withBody(r, body)
+		if in.Confirm {
+			return r, true
+		}
+	}
+	return r, false
 }

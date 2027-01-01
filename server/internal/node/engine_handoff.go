@@ -83,7 +83,7 @@ func (n *Node) handoffStretch(sp modelswitch.HandoffSpan) (items []proto.Item, s
 		page, more, _ := f.Page(before, limit)
 		return page, more
 	})
-	return items, sp.SessionID, n.transcriptPath(sp.SessionID), nil
+	return items, sp.SessionID, n.TranscriptPath(sp.SessionID), nil
 }
 
 func (c agyCLI) stretch(sp modelswitch.HandoffSpan) (items []proto.Item, session, path string, err error) {

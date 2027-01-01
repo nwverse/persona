@@ -69,8 +69,8 @@ func TestAnAllowClaudeDoesNotTakeListsItsDialog(t *testing.T) {
 	waitSession(t, n, id, proto.StatusBlocked, "Bash command")
 
 	// Keys went into the pane (the screen card's Yes): what was read is dropped at once, the pane still followed.
-	n.forgetDialog("w1:p1")
-	if got := n.allowDialog(id); got != "" {
+	n.ForgetDialog("w1:p1")
+	if got := n.AllowDialog(id); got != "" {
 		t.Fatalf("kept %q after keys went in", got)
 	}
 	f.mu.Lock()
@@ -138,7 +138,7 @@ func TestAllowWatchEnds(t *testing.T) {
 	n.watchAllow(id, "w1:p1")
 	n.watchAllow(id, "w1:p1")
 	waitSession(t, n, id, proto.StatusBlocked, "Bash command")
-	waitFor(t, "the watch to end", func() bool { return n.allowDialog(id) == "" })
+	waitFor(t, "the watch to end", func() bool { return n.AllowDialog(id) == "" })
 	if s := sessionRow(t, n, id); s.Status != proto.StatusWorking {
 		t.Fatalf("still %s after the watch", s.Status)
 	}

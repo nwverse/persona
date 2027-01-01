@@ -86,7 +86,7 @@ func TestSessionModesErrorsCarryMachineUserMessage(t *testing.T) {
 					return map[string]any{}, nil
 				})
 				if tc.offline {
-					m := h.byID["box"]
+					m := h.reg().MachineByID("box")
 					m.mu.Lock()
 					m.peer = nil
 					m.mu.Unlock()

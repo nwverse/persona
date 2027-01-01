@@ -77,6 +77,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		Readonly                   json.RawMessage         `json:"readonly_mode"`
 		ExtensionInstructionsMode  *string                 `json:"extension_instructions_mode"`
 		OrchestrationPolicyRaw     json.RawMessage         `json:"orchestration_policy"`
+		PermissionPolicyRaw        json.RawMessage         `json:"permission_policy"`
 		AutoApproveReversible      *bool                   `json:"auto_approve_reversible_settings"`
 		ConfirmAutonomous          *bool                   `json:"confirm_autonomous"`
 		OwnerWordsTriagePatch      json.RawMessage         `json:"owner_words_triage_enabled"`
@@ -159,7 +160,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if (in.Permission != nil || in.Prompt.Saved(promptprofile.WorkGuideKey) || in.Prompt.Saved(promptprofile.RuntimeSlimKey) || in.Topics.Saved(topics.ContextKey) || in.Topics.Saved(topics.AutoKey) ||
 		in.AutoApproveReversible != nil || fields.Has(daemonalert.ProfileField) ||
 		in.UsageOutcomes.Saved() || in.AgentNotesDispatch != nil || in.AgentNotesDispatchBytes != nil || in.Knowledge.Saved() || in.AgentMemorySearch != nil || in.AgentMemoryCrossProject != nil || in.ToolBudgets.Sent() ||
-		in.RestartAutoResume != nil || in.TasksKernel != nil || jsonHasKey(raw, "tasks_kernel") ||
+		in.RestartAutoResume != nil || in.TasksKernel != nil || settings.HasPatchKey(raw, "tasks_kernel") ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
 		in.TodosV2QuietHoursPatch != nil || in.TodosV2DigestWindowMinutes != nil ||
@@ -229,6 +230,16 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if code, err := permissions.ValidateOrchestrationPolicyHTTP(in.OrchestrationPolicyRaw, in.ConfirmAutonomous, &policy); err != nil {
+			apierr.WriteCode(w, http.StatusBadRequest, code, err)
+			return
+		}
+	}
+	if in.PermissionPolicyRaw != nil {
+		if !s.explicitSettingsTarget(w, r) {
+			return
+		}
+		legacyPresent := in.PermissionTierRaw != nil || in.OrchestrationPolicyRaw != nil || in.Permission != nil || in.AutoApproveReversible != nil
+		if code, err := permissions.ValidatePermissionPolicyHTTPWrite(in.PermissionPolicyRaw, legacyPresent, in.ConfirmAutonomous, s.settings(ctx).Permissions.CurrentPolicy()); err != nil {
 			apierr.WriteCode(w, http.StatusBadRequest, code, err)
 			return
 		}
@@ -698,7 +709,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.ExtensionInstructionsMode != nil {
 			v.Instructions.SetMode(extInstrMode)
 		}
-		if err := v.Permissions.Patch(sentMember(in.PermissionTierRaw, tier), sentMember(in.OrchestrationPolicyRaw, policy), &mode, settings.BoolOn(in.ConfirmAutonomous), &v.ParkWatchAutoApprove); err != nil {
+		if err := v.Permissions.PatchProfile(permissions.SentMember(in.PermissionTierRaw, tier), permissions.SentMember(in.OrchestrationPolicyRaw, policy), &mode, in.PermissionPolicyRaw, settings.BoolOn(in.ConfirmAutonomous), &v.ParkWatchAutoApprove); err != nil {
 			return err
 		}
 		if in.MaxReworkRounds != nil {
@@ -1085,6 +1096,8 @@ func writeSettingsSaveError(w http.ResponseWriter, err error) {
 		apierr.Write(w, http.StatusConflict, err)
 	case errors.Is(err, permissions.ErrConfirmRequired):
 		apierr.WriteCode(w, http.StatusBadRequest, permissions.CodeFullAccessConfirmRequired, err)
+	case errors.Is(err, permissions.ErrPermissionPolicyConfirmRequired):
+		apierr.WriteCode(w, http.StatusBadRequest, permissions.CodePermissionPolicyConfirmRequired, err)
 	case errors.Is(err, featurechoice.ErrLabsSeenLimit), errors.Is(err, segmentrotate.ErrAutoFreshSegmentPatch), errors.Is(err, settings.ErrInvalidEmptyTurnNudgeMax):
 		apierr.Write(w, http.StatusBadRequest, err)
 	case errors.Is(err, errAssistantSettingsUnread), errors.Is(err, convtags.ErrResidentUnavailable):
@@ -1092,12 +1105,4 @@ func writeSettingsSaveError(w http.ResponseWriter, err error) {
 	default:
 		apierr.Write(w, http.StatusInternalServerError, err)
 	}
-}
-
-// sentMember is text as an optional member of a request: nil when raw says it was not sent.
-func sentMember(raw json.RawMessage, text string) *string {
-	if raw == nil {
-		return nil
-	}
-	return &text
 }

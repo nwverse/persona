@@ -983,7 +983,7 @@ func normalizeCardLineEndings(s string) string {
 // Unchanged text yields "" so Resolution.EditedText is only populated when the user actually edited the draft.
 // When the rendered card carried an edited_text input ("edit_input":"1"), missing/null/blank values are rejected
 // as edited_text_empty instead of silently falling back to the original draft; cards that omitted the input
-// (e.g. > maxEditInputRunes or legacy non-edit cards) pass through untouched.
+// (e.g. > botcard.MaxEditInputRunes or legacy non-edit cards) pass through untouched.
 func resolvePermissionEditedText(l i18n.Lang, ix proto.Interaction, a *botcard.CardAction, always bool) (string, *botcard.CardResponse) {
 	raw, hasEdit := a.Action.FormValue["edited_text"]
 	expectEditInput := a.Str("edit_input") == "1"

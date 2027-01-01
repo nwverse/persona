@@ -60,7 +60,7 @@ func TestOwnershipClaimWriteProtectionAndMemberHubRefusal(t *testing.T) {
 	h, store, issuer, _, credID, rawTok := setupDelegationHub(t)
 	const machine = "m-claim-hub"
 	h.cfg.Machines = []MachineConfig{{ID: machine, Kind: "local"}}
-	h.byID[machine] = &Machine{cfg: MachineConfig{ID: machine}}
+	h.reg().PutMachine(machine, &Machine{cfg: MachineConfig{ID: machine}})
 	route, err := store.ShareRouting(ctx, issuer, machine, devicesOwner)
 	if err != nil {
 		t.Fatal(err)
@@ -166,14 +166,14 @@ func TestShareDelegationPathBOldVsNewNodeAndReservedFieldStripping(t *testing.T)
 	const machineNew = "m-pb-new"
 	const machineOld = "m-pb-old"
 	h.cfg.Machines = []MachineConfig{{ID: machineNew, Kind: "local"}, {ID: machineOld, Kind: "local"}}
-	h.byID[machineNew] = &Machine{
+	h.reg().PutMachine(machineNew, &Machine{
 		cfg:  MachineConfig{ID: machineNew},
 		info: proto.NodeInfo{Protocol: 1, Capabilities: []string{devicewire.CreationCapability, nodeproto.TodoCreationID}},
-	}
-	h.byID[machineOld] = &Machine{
+	})
+	h.reg().PutMachine(machineOld, &Machine{
 		cfg:  MachineConfig{ID: machineOld},
 		info: proto.NodeInfo{Protocol: 1, Capabilities: []string{devicewire.CreationCapability}},
-	}
+	})
 	if _, err := store.ShareRouting(ctx, issuer, machineNew, devicesOwner); err != nil {
 		t.Fatal(err)
 	}
@@ -209,9 +209,9 @@ func TestShareDelegationPathBOldVsNewNodeAndReservedFieldStripping(t *testing.T)
 		_ = mgrOut.Close()
 	})
 	h.bus.current = map[string]*busConn{devicesOwner: {peer: hp, presence: busPresence{Capabilities: []string{devicewire.SharingCapability}}}}
-	h.devices.upOpen = map[string]bool{devicesOwner: true}
-	h.byID[machineNew].peer = &busNode{h: h, id: machineNew, done: make(chan struct{})}
-	h.byID[machineOld].peer = &busNode{h: h, id: machineOld, done: make(chan struct{})}
+	h.reg().ReplaceUpOpen(map[string]bool{devicesOwner: true})
+	h.reg().MachineByID(machineNew).peer = &busNode{h: h, id: machineNew, done: make(chan struct{})}
+	h.reg().MachineByID(machineOld).peer = &busNode{h: h, id: machineOld, done: make(chan struct{})}
 
 	// Mint a valid turn token in hub DB.
 	rawTurnTok := rand.Text() + rand.Text()
@@ -296,7 +296,7 @@ func TestShareBindTurnProofOneTimeAndVerifyDelegationBusHandler(t *testing.T) {
 	h, store, issuer, subjA, credID, rawTok := setupDelegationHub(t)
 	const machine = "m-verify-rpc"
 	h.cfg.Machines = []MachineConfig{{ID: machine, Kind: "local"}}
-	h.byID[machine] = &Machine{cfg: MachineConfig{ID: machine}}
+	h.reg().PutMachine(machine, &Machine{cfg: MachineConfig{ID: machine}})
 	if _, err := store.ShareRouting(ctx, issuer, machine, devicesOwner); err != nil {
 		t.Fatal(err)
 	}
@@ -415,9 +415,9 @@ func TestSendMessageOnceMintsAndRevokesShareDelegationTurn(t *testing.T) {
 		},
 	}
 	h.cfg.Machines = []MachineConfig{{ID: machine, Kind: "local"}}
-	h.byID[machine] = m
-	h.machines = []*Machine{m}
-	h.devices.upOpen = map[string]bool{devicesOwner: true}
+	h.reg().PutMachine(machine, m)
+	h.reg().ReplaceRosterOrder([]*Machine{m})
+	h.reg().ReplaceUpOpen(map[string]bool{devicesOwner: true})
 
 	hubIn, mgrOut := io.Pipe()
 	mgrIn, hubOut := io.Pipe()
@@ -871,11 +871,11 @@ type recordingShareDevices struct {
 }
 
 func (r *recordingShareDevices) Has(id string) bool {
-	return r.h.localMachine(id) != nil
+	return r.h.reg().MachineByID(id) != nil
 }
 
 func (r *recordingShareDevices) NodeAnnounced(id, capability string) bool {
-	m := r.h.localMachine(id)
+	m := r.h.reg().MachineByID(id)
 	if m == nil {
 		return false
 	}
@@ -932,7 +932,7 @@ func TestSharePlanStartGrantHubAndPathBAndThreats(t *testing.T) {
 	mOld.online = true
 	mOld.info = proto.NodeInfo{Protocol: 1, Capabilities: []string{nodeproto.Sessions, devicewire.CreationCapability}}
 	registerMachine(h, mOld)
-	h.devices.upOpen = map[string]bool{devicesOwner: true}
+	h.reg().ReplaceUpOpen(map[string]bool{devicesOwner: true})
 	routeNew, err := store.ShareRouting(ctx, issuer, boxNew, devicesOwner)
 	if err != nil {
 		t.Fatal(err)
@@ -1080,8 +1080,8 @@ func TestSharePlanStartGrantHubAndPathBAndThreats(t *testing.T) {
 		_ = mgrOut.Close()
 	})
 	h.bus.current = map[string]*busConn{devicesOwner: {peer: hp, presence: busPresence{Capabilities: []string{devicewire.SharingCapability}}}}
-	h.byID[boxNew].peer = &busNode{h: h, id: boxNew, done: make(chan struct{})}
-	h.byID[boxOld].peer = &busNode{h: h, id: boxOld, done: make(chan struct{})}
+	h.reg().MachineByID(boxNew).peer = &busNode{h: h, id: boxNew, done: make(chan struct{})}
+	h.reg().MachineByID(boxOld).peer = &busNode{h: h, id: boxOld, done: make(chan struct{})}
 
 	g1 := issued.Grants[1]
 	// First check member hub refuses grant verification without consuming!

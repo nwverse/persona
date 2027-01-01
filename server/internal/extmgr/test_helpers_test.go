@@ -9,7 +9,7 @@ import (
 )
 
 // Shortcuts the tests use into the manager's own code paths, with the defaults a test wants. Production calls the
-// functions underneath (removeChatRuleKey, feishuReplyUUIDIn, botNoteIn, the inbox's kicks) with its own arguments, and
+// functions underneath (removeChatRuleKey, botNoteIn, the inbox's kicks) with its own arguments, and
 // reads the caller's address from principalOf.
 
 // removeChatRule is removeChatRuleKey by the rule's id (connector.UserRule.ID) rather than its key; false when there
@@ -20,11 +20,6 @@ func (h *Manager) removeChatRule(ctx context.Context, id string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, chatRuleStoreTime)
 	defer cancel()
 	return h.removeLocked(ctx, id)
-}
-
-// feishuReplyUUID is feishuReplyUUIDIn for a reply that does not go into a thread.
-func feishuReplyUUID(messageID, kind, content string) string {
-	return feishuReplyUUIDIn(messageID, kind, content, false)
 }
 
 // botNote is botNoteIn not in a thread.

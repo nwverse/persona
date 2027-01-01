@@ -30,6 +30,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -703,7 +704,7 @@ func (n *Node) runtimeSupportsInbox(h *runtimeConn) bool {
 			return false
 		}
 		if spawned := n.runtimeHost.builtinAgyPID(); spawned > 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
-			if peer <= 0 || (peer != spawned && !strictDescendant(peer, spawned, parentPID)) {
+			if peer <= 0 || (peer != spawned && !toolgate.StrictDescendant(peer, spawned, parentPID)) {
 				return false
 			}
 		}
@@ -743,7 +744,7 @@ func (n *Node) runtimeSupportsGuest(h *runtimeConn) bool {
 			return false
 		}
 		if spawned := n.runtimeHost.builtinAgyPID(); spawned > 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
-			if peer <= 0 || (peer != spawned && !strictDescendant(peer, spawned, parentPID)) {
+			if peer <= 0 || (peer != spawned && !toolgate.StrictDescendant(peer, spawned, parentPID)) {
 				return false
 			}
 		}

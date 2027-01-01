@@ -182,6 +182,8 @@
   "admission_queue_supervision": "The selected computer has repeatedly refused to start this task. It is still queued and will retry automatically. {reason}",
   "admission_queue_waiting_supervision": "The task is still queued and will start automatically once capacity is available. {reason}",
   "irreversible_plan_owner_start": "Approve this irreversible task using its Start card.",
+  "money_plan_owner_start": "Approve this money-spending task using its Start card.",
+  "unknown_owner_step_owner_start": "Approve this task using its Start card.",
   "irreversible_plan_scope_changed": "These changes need a new Start card. Ask the Assistant to show the updated plan.",
   "request_owner_start": "This request has prerequisites. Approve the start on its task plan card.",
   "request_edit_piece": "Edit the existing to-do's request links before planning its start. The plan cannot change them.",

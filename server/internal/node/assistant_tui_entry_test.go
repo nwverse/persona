@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/assistant/tui"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit/tuisubmittest"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
@@ -274,8 +275,8 @@ func TestInteractiveClaudeCodeDescendsFromTheBridge(t *testing.T) {
 				raw, err := os.ReadFile(child)
 				return err == nil && json.Unmarshal(bytes.TrimSpace(raw), &pid) == nil
 			})
-			line := lineage(pid, parentPID)
-			id, _, ok := n.mcpAssistantOf(pid, nil, parentPID, "main-chat")
+			line := toolgate.Lineage(pid, parentPID)
+			id, _, ok := n.assistantCallers().MCPAssistantOf(pid, nil, parentPID, "main-chat")
 			if !slices.Contains(line, cmd.Process.Pid) {
 				t.Fatalf("%s: child (pid %d) does not descend from bridge (pid %d): %v (stderr: %s)", tc.name, pid, cmd.Process.Pid, line, stderr.String())
 			}
@@ -332,12 +333,8 @@ func TestTUIRecoveryHostGatesAndAttestation(t *testing.T) {
 		specFile := fakeTUIBridge(t, n)
 		cwd := t.TempDir()
 		recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd, RuntimeAssistant: true})
-		n.mu.Lock()
-		if n.assistantPrepared == nil {
-			n.assistantPrepared = map[string]assistantPrepareState{}
-		}
-		n.assistantPrepared[assistantPrepareDir(cwd)] = assistantPrepareState{categories: "cat-default", categoriesKnown: true}
-		n.mu.Unlock()
+		cats := []string{"cat-default"}
+		n.preparations.Store(cwd, toolgate.Preparation{}.WithTrack("", &cats))
 		if err := tuisubmit.AcceptInput(tui.InputPath(n.dir, sidA), tuisubmittest.Line("pending input")); err != nil {
 			t.Fatal(err)
 		}

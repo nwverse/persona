@@ -49,7 +49,7 @@ func (h *Hub) addSSHMachine(ctx context.Context, mc *MachineConfig, actor string
 	if h.isMachineRevoked(wireids.MachineID(mc.ID), "") {
 		return refuseAdd(http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
 	}
-	if !adminMachineID.MatchString(mc.ID) {
+	if !httpauth.AdminMachineID.MatchString(mc.ID) {
 		return refuseAdd(http.StatusBadRequest, "invalid_id", i18n.Err("hub-admin_machines.invalid_id"))
 	}
 	mc.Name = strings.TrimSpace(mc.Name)

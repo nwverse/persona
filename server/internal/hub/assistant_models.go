@@ -29,7 +29,7 @@ func (h *Hub) forwardModelSwitchAll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) forwardManagerModelWrite(w http.ResponseWriter, r *http.Request, capability string) {
-	if !userDeviceWrite(principalOf(r.Context())) && (!legacyAppOwner(r.Context()) || forwardedLocal(r)) {
+	if !principalOf(r.Context()).facts().UserDeviceWrite() && (!legacyAppOwner(r.Context()) || forwardedLocal(r)) {
 		writeErr(w, http.StatusForbidden, i18n.Err("http-status.forbidden"))
 		return
 	}
@@ -64,7 +64,7 @@ func (h *Hub) forwardManagerModelWrite(w http.ResponseWriter, r *http.Request, c
 // (ai, inbox's, kb's) are the manager's manager.json's.
 func (h *Hub) hubModels() assistantwire.HubModels {
 	var out assistantwire.HubModels
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		if len(m.cfg.Launchers) > 0 {
 			if out.Launchers == nil {
 				out.Launchers = map[string][]assistantwire.ConfiguredLauncher{}
@@ -96,7 +96,7 @@ type settingsCopyAdmission struct {
 }
 
 func (h *Hub) forwardSettingsCopy(w http.ResponseWriter, r *http.Request) {
-	if !userDeviceWrite(principalOf(r.Context())) && (!legacyAppOwner(r.Context()) || forwardedLocal(r)) {
+	if !principalOf(r.Context()).facts().UserDeviceWrite() && (!legacyAppOwner(r.Context()) || forwardedLocal(r)) {
 		writeErr(w, http.StatusForbidden, i18n.Err("http-status.forbidden"))
 		return
 	}

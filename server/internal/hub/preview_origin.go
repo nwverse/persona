@@ -69,7 +69,7 @@ func (h *Hub) previewOriginDeps() previeworigin.OriginDeps {
 		CheckMasterHash:   h.previewCheckMasterHash,
 		SourceOf:          h.previewSource,
 		MachineByID: func(id string) (previeworigin.OriginMachine, bool) {
-			m := h.localMachine(id)
+			m := h.reg().MachineByID(id)
 			if m == nil {
 				return previeworigin.OriginMachine{}, false
 			}

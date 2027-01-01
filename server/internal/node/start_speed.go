@@ -11,13 +11,15 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodels"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Agent start speed is a one-start choice, never a launcher default or a resume
 // setting. Validation and coded refusals live here so every start path agrees.
 func speedRefusal(code, reason string) error {
-	return refusal(code, reason, map[string]any{"reason": reason})
+	return sessionexec.Refusal(code, reason, map[string]any{"reason": reason})
 }
 
 func checkStartSpeedValue(speed, resume string) error {
@@ -48,7 +50,7 @@ func (n *Node) prepareSessionStartSpeed(ctx context.Context, speed, launcher, ag
 	if !n.terminalStartSpeedSupported(withStartHost(ctx, host), launcher) {
 		return "", unsupportedStartSpeed(launcher, speed)
 	}
-	if workAgentKind(launcher, n.startAgentType(launcher, agentType)) == cursorAgent && !proto.SpeedSupported(cursorAgent, speed) {
+	if runtimeextras.WorkAgentKind(launcher, n.startAgentType(launcher, agentType)) == cursorAgent && !proto.SpeedSupported(cursorAgent, speed) {
 		return "", unsupportedStartSpeed(launcher, speed)
 	}
 	return speed, nil
@@ -58,7 +60,7 @@ func (n *Node) terminalStartSpeedSupported(ctx context.Context, launcher string)
 	if proto.IsExternalLauncher(launcher) || isDesktopLauncher(launcher) || isCodexAppLauncher(launcher) {
 		return false
 	}
-	if _, runtime := engineRuntimes[n.startKind(ctx)]; runtime {
+	if _, runtime := engineRuntimes[n.StartKind(ctx)]; runtime {
 		return false
 	}
 	h, _ := n.startRuntimeIn(ctx, launcher)
@@ -75,7 +77,7 @@ func (n *Node) checkStartServiceTier(ctx context.Context, tier, speed, launcher,
 	if resume != "" {
 		return speedRefusal("agent_speed_start_only", i18n.T(i18n.From(ctx), "rpc-errors.agent_speed_tier_new"))
 	}
-	if !n.terminalStartSpeedSupported(ctx, launcher) || workAgentKind(launcher, n.startAgentType(launcher, agentType)) == cursorAgent {
+	if !n.terminalStartSpeedSupported(ctx, launcher) || runtimeextras.WorkAgentKind(launcher, n.startAgentType(launcher, agentType)) == cursorAgent {
 		return unsupportedStartSpeed(launcher, tier)
 	}
 	return nil

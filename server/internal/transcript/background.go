@@ -427,7 +427,11 @@ func (m *Meta) taskFinished(notification string, ts time.Time) {
 		}
 		return
 	}
-	if id := firstTag(notification, "task-id"); id != "" {
+	for part := range strings.SplitAfterSeq(notification, "</task-id>") {
+		id := firstTag(part, "task-id")
+		if id == "" || strings.HasPrefix(id, "__orphan_summary__:") {
+			continue
+		}
 		m.finishBackground(proto.BackgroundTaskID(id), proto.BackgroundTaskStatus(n.Status), n.ExitCode, n.OutputFile, ts)
 		m.workflowEnded(proto.BackgroundTaskID(id), proto.WorkflowStatus(n.Status), ts)
 	}

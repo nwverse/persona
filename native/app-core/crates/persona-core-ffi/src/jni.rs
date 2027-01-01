@@ -374,6 +374,63 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectSessionSea
     .unwrap_or_default()
 }
 
+/// One hub item, never a transcript or a fixture case. Host/debug only; failures return an empty string.
+#[cfg(all(feature = "chat-search", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectChatSearch<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let input: String = env.get_string(&input).ok()?.into();
+        let projection = persona_core_domain::chat_search::project(&serde_json::from_str(&input).ok()?).ok()?;
+        env.new_string(serde_json::to_string(&projection).ok()?).ok()
+    }))
+    .ok()
+    .flatten()
+    .or_else(|| env.new_string("").ok())
+    .unwrap_or_default()
+}
+
+#[cfg(not(feature = "release-android"))]
+fn fold_summary<'a, T: serde::Serialize>(
+    mut env: JNIEnv<'a>,
+    input: JString<'a>,
+    project: fn(&persona_core_domain::fold_changes::Input) -> T,
+) -> JString<'a> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let input: String = env.get_string(&input).ok()?.into();
+        let run = serde_json::from_str(&input).ok()?;
+        env.new_string(serde_json::to_string(&project(&run)).ok()?).ok()
+    }))
+    .ok()
+    .flatten()
+    .or_else(|| env.new_string("").ok())
+    .unwrap_or_default()
+}
+
+/// Off-thread host/debug replay only. An empty string means the run was rejected.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectFoldChanges<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    fold_summary(env, input, persona_core_domain::fold_changes::project)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectFoldSources<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    fold_summary(env, input, persona_core_domain::fold_sources::project)
+}
+
 /// Inbox replay only. A rejected operation is not a successful empty snapshot.
 #[cfg(not(feature = "release-android"))]
 #[unsafe(no_mangle)]
@@ -385,6 +442,44 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectInbox<'a>(
     catch_unwind(AssertUnwindSafe(|| {
         let input: String = env.get_string(&input).ok()?.into();
         let output = persona_core_domain::inbox::project_json(&input).unwrap_or_default();
+        env.new_string(output).ok()
+    }))
+    .ok()
+    .flatten()
+    .or_else(|| env.new_string("").ok())
+    .unwrap_or_default()
+}
+
+/// Host/debug replay only. Refusals are JSON, malformed requests return an empty string.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectDeepLinks<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let input: String = env.get_string(&input).ok()?.into();
+        let output = persona_core_domain::deep_links::project_json(&input).unwrap_or_default();
+        env.new_string(output).ok()
+    }))
+    .ok()
+    .flatten()
+    .or_else(|| env.new_string("").ok())
+    .unwrap_or_default()
+}
+
+/// Host/debug only. A valid request with no card returns `{}`, not the failure sentinel.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectCardActions<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let input: String = env.get_string(&input).ok()?.into();
+        let output = persona_core_domain::card_actions::project_json(&input).unwrap_or_default();
         env.new_string(output).ok()
     }))
     .ok()

@@ -22,7 +22,9 @@ func hierarchyHub(t *testing.T) (*Hub, *Machine) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
 	other := newMachine(h, MachineConfig{ID: "other"})
-	h.machines, h.byID["demo"], h.byID["other"] = []*Machine{m, other}, m, other
+	h.reg().ReplaceRosterOrder([]*Machine{m, other})
+	h.reg().PutMachine("demo", m)
+	h.reg().PutMachine("other", other)
 	at := func(n int) time.Time { return time.Unix(int64(1000+n), 0) }
 	row := func(id, state string, n int, under string, kids *proto.SessionChildren) proto.Session {
 		s := proto.Session{MachineID: "demo", SessionID: id, Title: id, State: state, Cwd: "/demo/app", UpdatedAt: at(n)}
@@ -113,7 +115,7 @@ func TestRuntimeListHierarchy(t *testing.T) {
 func TestRuntimeListActiveAgentsByMachine(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	parent := proto.Session{MachineID: "demo", SessionID: "parent", State: proto.StateOffline}
 	parent.SetFold("", "", "", &proto.SessionChildren{Total: 1, Working: 1})
 	child := proto.Session{MachineID: "demo", SessionID: "child", State: proto.StateWorking}
@@ -145,7 +147,7 @@ func TestRuntimeListActiveAgentsByMachine(t *testing.T) {
 func TestRuntimeListTabTeam(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	row := func(id, state string, n int, under, as string, kids *proto.SessionChildren) proto.Session {
 		s := proto.Session{MachineID: "demo", SessionID: id, Title: id, State: state, Cwd: "/demo/app", UpdatedAt: time.Unix(int64(1000+n), 0),
 			SpaceKind: "herdr", SpaceID: "w1", SlotID: "t1"}
@@ -224,7 +226,7 @@ func TestRuntimeListHierarchyOlderQueries(t *testing.T) {
 	// A list with no hierarchy says nothing of one.
 	plain := newTestHub(t)
 	m := newMachine(plain, MachineConfig{ID: "demo"})
-	plain.machines, plain.byID["demo"] = []*Machine{m}, m
+	plain.reg().SetRosterMachine("demo", m)
 	m.sessions = []proto.Session{{MachineID: "demo", SessionID: "a", State: proto.StateIdle, UpdatedAt: time.Unix(1, 0)}}
 	for _, q := range []string{"summary=1&limit=50", "summary=0&limit=50"} {
 		w := httptest.NewRecorder()
@@ -284,7 +286,7 @@ func TestRuntimeListHierarchyValidationAndBinding(t *testing.T) {
 func TestPagedCountsHeldNeeds(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	now := time.Unix(2000, 0)
 	lead := proto.Session{MachineID: "demo", SessionID: "lead", Title: "lead", State: proto.StateIdle, UpdatedAt: now}
 	lead.SetFold("", "", "", &proto.SessionChildren{Total: 1, NeedsYou: 1})
@@ -327,7 +329,7 @@ func TestPagedCountsHeldNeeds(t *testing.T) {
 func TestPagedCountsSupervisorHeld(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	now := time.Unix(2000, 0)
 	needs := func(id string) proto.Session {
 		return proto.Session{MachineID: "demo", SessionID: id, Title: id, State: proto.StateNeedsYou, UpdatedAt: now}
@@ -369,7 +371,9 @@ func TestRuntimeListCrossMachineHierarchyAndOrphanSubagents(t *testing.T) {
 	h := newTestHub(t)
 	mac := newMachine(h, MachineConfig{ID: "mac"})
 	box := newMachine(h, MachineConfig{ID: "box"})
-	h.machines, h.byID["mac"], h.byID["box"] = []*Machine{mac, box}, mac, box
+	h.reg().ReplaceRosterOrder([]*Machine{mac, box})
+	h.reg().PutMachine("mac", mac)
+	h.reg().PutMachine("box", box)
 	at := func(n int) time.Time { return time.Unix(int64(3000+n), 0) }
 
 	lead := proto.Session{MachineID: "mac", SessionID: "lead", Title: "Mac lead", State: proto.StateIdle, Cwd: "/code/app", UpdatedAt: at(1)}

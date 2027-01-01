@@ -37,13 +37,13 @@ import (
 	"time"
 	"unsafe"
 
-	"golang.org/x/sys/windows"
-
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
+	"golang.org/x/sys/windows"
 )
 
 func TestOrcaCodexResumeLiveWindows(t *testing.T) {
@@ -69,7 +69,7 @@ func TestOrcaCodexResumeLiveWindows(t *testing.T) {
 	paneEnvOfPID = realPaneEnv
 	firstPromptWait, firstPromptRecover, firstPromptPoll = firstWait, firstRecover, firstPoll
 	n.codexPaste = codexstart.DefaultPasteTiming()
-	home = longPath(home)
+	home = localpath.LongPath(home)
 	n.home, n.dir, n.bin = home, filepath.Join(home, ".persona"), bin
 	n.shellSettled = false // a real shell: wait for it as a start does (shellsettle.go)
 	if err := os.MkdirAll(n.dir, 0o700); err != nil {
@@ -304,9 +304,9 @@ func quitLiveCodex(ctx context.Context, t *testing.T, n *Node, pane, codexHome s
 		return false
 	}
 	for i := 0; i < 3 && running(); i++ {
-		_ = n.sendKeys(ctx, pane, "ctrl+c")
+		_ = n.paneIO().SendKeys(ctx, pane, "ctrl+c")
 		sleepCtx(ctx, 500*time.Millisecond)
-		_ = n.sendKeys(ctx, pane, "ctrl+c")
+		_ = n.paneIO().SendKeys(ctx, pane, "ctrl+c")
 		_ = waitLive(ctx, 10*time.Second, func() bool { return !running() })
 	}
 	if running() {

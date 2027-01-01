@@ -60,7 +60,7 @@ const NON_CONTENT_SELECTOR = [
   "form",
   "textarea",
   "select",
-  "button",
+  "button:not([data-person-pill])",
   "input:not([type='checkbox'])",
   "[data-comment-pin]",
   "[data-comment-pin-id]",
@@ -87,7 +87,7 @@ const NON_CONTENT_SELECTOR = [
   "[data-html-floating-bar]",
 ].join(", ");
 const COPY_EXCLUDED_SELECTOR = `${NON_CONTENT_SELECTOR}, [data-code-bar], [hidden]`;
-const EDGE_CONTENT_SELECTOR = "img, svg, video, audio, input[type='checkbox'], .katex, .katex-display, hr";
+const EDGE_CONTENT_SELECTOR = "img, svg, video, audio, input[type='checkbox'], .katex, .katex-display, [data-person-pill], hr";
 
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 const ELLIPSIS_SKIP_TAGS = new Set(["PRE", "TABLE", "HR", "IMG", "SVG"]);
@@ -177,10 +177,15 @@ function isInlineCode(el: Element): boolean {
 }
 
 function isAtomicInline(el: Element): boolean {
-  return el.classList.contains("katex-display") || el.classList.contains("katex") || isInlineCode(el);
+  return (
+    el.classList.contains("katex-display") ||
+    el.classList.contains("katex") ||
+    el.hasAttribute("data-person-pill") ||
+    isInlineCode(el)
+  );
 }
 
-/** Find outermost atomic inline unit (.katex-display > .katex > inline <code>) enclosing `node` within `boundary`. */
+/** Find outermost atomic inline unit (.katex-display > .katex > [data-person-pill] > inline <code>) enclosing `node` within `boundary`. */
 function enclosingAtom(node: Node, boundary: Element | null): Element | null {
   let found: Element | null = null;
   let cur = asElement(node);
@@ -546,21 +551,21 @@ function stripTrailingLineBreaks(text: string): string {
 }
 
 function isExcludedCopyAriaHidden(el: Element): boolean {
-  return el.matches("[aria-hidden='true']") && !el.closest(".katex");
+  return el.matches("[aria-hidden='true'], [aria-hidden='']") && !el.closest(".katex");
 }
 
 /** True when `range` selects non-whitespace text inside chrome elements that `clipboardHtml` drops. */
 function hasExcludedSelectionText(range: Range): boolean {
-  const selector = `${COPY_EXCLUDED_SELECTOR}, [aria-hidden='true']`;
+  const selector = `${COPY_EXCLUDED_SELECTOR}, [aria-hidden='true'], [aria-hidden='']`;
   const frag = range.cloneContents();
   for (const el of frag.querySelectorAll(selector)) {
-    if (el.matches("[aria-hidden='true']") && !isExcludedCopyAriaHidden(el)) continue;
+    if (el.matches("[aria-hidden='true'], [aria-hidden='']") && !isExcludedCopyAriaHidden(el)) continue;
     if (el.textContent?.trim()) return true;
   }
   const checkBoundary = (container: Node, side: "start" | "end") => {
     const excluded = asElement(container)?.closest(selector);
     if (!excluded) return false;
-    if (excluded.matches("[aria-hidden='true']") && !isExcludedCopyAriaHidden(excluded)) return false;
+    if (excluded.matches("[aria-hidden='true'], [aria-hidden='']") && !isExcludedCopyAriaHidden(excluded)) return false;
     const probe = range.cloneRange();
     const bounds = excluded.ownerDocument.createRange();
     bounds.selectNodeContents(excluded);
@@ -673,9 +678,23 @@ export function copySelection(text: string, range?: Range): Promise<boolean> {
   const startOffset = working.startOffset;
   trimRangeEndpoints(working, { excludedSelector: COPY_EXCLUDED_SELECTOR, preservePreLeadingSpaces: true });
   if (inPre) working.setStart(startContainer, startOffset);
-  const effective = working.collapsed ? range : working;
+  const effective = working.collapsed ? range.cloneRange() : working;
+  const initialCommon = asElement(effective.commonAncestorContainer);
+  const scope = initialCommon?.closest(".prose-j, [data-bubble-text], [data-answer], [data-user-bubble]") ?? null;
+  let snappedPill = false;
+  if (!inPre) {
+    const startPill = enclosingAtom(effective.startContainer, scope);
+    if (startPill?.hasAttribute("data-person-pill") && isWithin(startPill, scope)) {
+      effective.setStartBefore(startPill);
+      snappedPill = true;
+    }
+    const endPill = enclosingAtom(effective.endContainer, scope);
+    if (endPill?.hasAttribute("data-person-pill") && isWithin(endPill, scope)) {
+      effective.setEndAfter(endPill);
+      snappedPill = true;
+    }
+  }
   const common = asElement(effective.commonAncestorContainer);
-  const scope = common?.closest(".prose-j, [data-bubble-text], [data-answer], [data-user-bubble]") ?? null;
   const contents = document.createElement("div");
   contents.append(effective.cloneContents());
   restoreLeadingListStarts(contents, ancestorChain(effective.startContainer, common), effective);
@@ -690,7 +709,7 @@ export function copySelection(text: string, range?: Range): Promise<boolean> {
     wrapped = shell;
   }
   const html = clipboardHtml(wrapped);
-  const plain = stripExcludedFromPlain ? stripTrailingLineBreaks(serializeCopyPlainText(wrapped)) : fallbackPlain;
+  const plain = stripExcludedFromPlain || snappedPill ? stripTrailingLineBreaks(serializeCopyPlainText(wrapped)) : fallbackPlain;
   return copyRichClipboard({ text: plain, html });
 }
 
@@ -904,6 +923,7 @@ function sanitizeStyle(raw: string, allowKatexOrSvg: boolean, allowTextAlign: bo
 
 /** Sanitize cloned DOM in place: remove non-content chrome, unwrap <mark>, strip unsafe attributes/URLs, prune empties. */
 function sanitizeTree(root: HTMLElement): void {
+  const doc = root.ownerDocument ?? document;
   // 1. Remove interactive / unsafe / comment chrome nodes, preserving safe SVG-namespace <style> blocks (e.g. Mermaid).
   root.querySelectorAll(NON_CONTENT_SELECTOR).forEach((el) => {
     if (
@@ -915,6 +935,30 @@ function sanitizeTree(root: HTMLElement): void {
       return;
     }
     el.remove();
+  });
+
+  // 1b. Convert interactive <button data-person-pill> capsules into static non-interactive <span> capsules.
+  root.querySelectorAll("button[data-person-pill]").forEach((btn) => {
+    const span = doc.createElement("span");
+    for (const attr of Array.from(btn.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (
+        name === "type" ||
+        name === "disabled" ||
+        name === "role" ||
+        name === "aria-haspopup" ||
+        name === "aria-expanded" ||
+        name === "aria-controls" ||
+        name === "tabindex"
+      ) {
+        continue;
+      }
+      span.setAttribute(attr.name, attr.value);
+    }
+    if (!span.hasAttribute("data-person-pill")) span.setAttribute("data-person-pill", "");
+    span.classList.add("person-pill");
+    while (btn.firstChild) span.appendChild(btn.firstChild);
+    btn.replaceWith(span);
   });
 
   // 2. Unwrap <mark> comment/search highlights while preserving their inner content.
@@ -1038,10 +1082,10 @@ function insertEllipsis(root: HTMLElement, side: "start" | "end"): void {
   else target.append(span);
 }
 
-/** Extract clean plain text from a sanitized root (ignoring synthetic ellipses and SVG styles). */
+/** Extract clean plain text from a sanitized root (ignoring synthetic ellipses, decorative aria-hidden badges, and SVG styles). */
 function extractPlainText(root: HTMLElement): string {
   const clone = root.cloneNode(true) as HTMLElement;
-  clone.querySelectorAll(".share-ellipsis, .katex-html, style").forEach((el) => el.remove());
+  clone.querySelectorAll(".share-ellipsis, .katex-html, style, [data-person-pill] [aria-hidden='true'], [data-person-pill] [aria-hidden='']").forEach((el) => el.remove());
   return (clone.textContent ?? "").replace(/\u00a0/g, " ").replace(/[ \t]+\n/g, "\n").trim();
 }
 

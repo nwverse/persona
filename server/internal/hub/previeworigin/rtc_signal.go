@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -16,13 +17,13 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
-// WebRTC signaling for the remote browser preview (RFC #51948 Track B, slice B2.1).
+// WebRTC signaling for the remote browser preview (RFC #51948 Track B).
 //
 // The signaling envelope is versioned and strictly additive: an old peer ignores unknown fields and never sees the
 // preview.rtc.signal node method, a node without nodeproto.PreviewWebRTCV1 is never called and answers a clean CDP
 // fallback, and an old hub has no signaling route at all so a new node stays on the Phase 1 CDP stream. No media
 // passes through the hub; the hub only validates signaling and routes it to a capable node bound to the preview
-// session and tab. Slice B2.1 delivers this stateless relay plus the property-tested reference fallback model in
+// session and tab. This package provides the stateless relay plus the property-tested reference fallback model in
 // rtc_fsm.go; the Hub runtime does not instantiate the state machine yet, so the 4 s timeout and stale-signal
 // rejection are not enforced at runtime until a later slice wires it into the negotiation owner.
 const (
@@ -32,35 +33,28 @@ const (
 	// RTCMethodSignal is the node RPC that accepts one validated signaling envelope on a capable node.
 	RTCMethodSignal = "preview.rtc.signal"
 
-	// previewScreenShareModule is the built-in module providing the node preview.rtc.signal media service.
-	previewScreenShareModule = "screen-share"
-	// PreviewScreenShareModuleFeature is the hub feature flag the root registers with its live node module sync so a
-	// runtime screen-share switch pushes node.configure to connected nodes.
-	PreviewScreenShareModuleFeature = "module." + previewScreenShareModule
-
 	// Signaling payload kinds.
-	RTCSignalOffer     = "offer"
-	RTCSignalAnswer    = "answer"
-	RTCSignalCandidate = "candidate"
-	RTCSignalDegrade   = "degrade"
+	RTCSignalOffer     = nodeproto.PreviewRTCSignalOffer
+	RTCSignalAnswer    = nodeproto.PreviewRTCSignalAnswer
+	RTCSignalCandidate = nodeproto.PreviewRTCSignalCandidate
+	RTCSignalDegrade   = nodeproto.PreviewRTCSignalDegrade
 
 	// Preview transports chosen by NegotiateRTCTransport.
-	RTCTransportWebRTC = "webrtc"
-	RTCTransportCDP    = "cdp"
+	RTCTransportWebRTC = nodeproto.PreviewRTCTransportWebRTC
+	RTCTransportCDP    = nodeproto.PreviewRTCTransportCDP
 
 	// Fallback reasons: capability_absent and unsupported fall back immediately, ice_timeout comes from the bounded
 	// connecting timeout, error is an explicit transport/degrade failure, and hub_legacy describes an old hub that
 	// has no signaling route and keeps CDP without ever signaling the node.
-	RTCFallbackCapabilityAbsent = "capability_absent"
-	RTCFallbackICETimeout       = "ice_timeout"
-	RTCFallbackError            = "error"
-	RTCFallbackUnsupported      = "unsupported"
-	RTCFallbackHubLegacy        = "hub_legacy"
+	RTCFallbackCapabilityAbsent = nodeproto.PreviewRTCFallbackCapabilityAbsent
+	RTCFallbackICETimeout       = nodeproto.PreviewRTCFallbackICETimeout
+	RTCFallbackError            = nodeproto.PreviewRTCFallbackError
+	RTCFallbackUnsupported      = nodeproto.PreviewRTCFallbackUnsupported
+	RTCFallbackHubLegacy        = nodeproto.PreviewRTCFallbackHubLegacy
 )
 
 const (
 	rtcSignalMaxBody      = 64 << 10
-	rtcSignalMaxID        = 128
 	rtcSignalMaxSDP       = 32 << 10
 	rtcSignalMaxCandidate = 2048
 	rtcSignalMaxDetail    = 512
@@ -81,8 +75,8 @@ type RTCICECandidate = rtcICECandidate
 
 // rtcDegrade is the explicit fallback instruction to the Phase 1 CDP stream.
 type rtcDegrade struct {
-	Reason string `json:"reason"`
-	Detail string `json:"detail,omitempty"`
+	Reason nodeproto.PreviewRTCDegradeReason `json:"reason"`
+	Detail string                            `json:"detail,omitempty"`
 }
 
 // RTCDegrade is the explicit fallback instruction carried by a degrade payload.
@@ -92,28 +86,33 @@ type RTCDegrade = rtcDegrade
 // positive and strictly monotonic per session (lexicographically), so stale offer/answer/candidate/degrade frames
 // are rejected by the state machine without changing the transport.
 type rtcSignal struct {
-	Version    int              `json:"version"`
-	Kind       string           `json:"kind"`
-	Session    string           `json:"session"`
-	Tab        string           `json:"tab"`
-	Epoch      uint64           `json:"epoch"`
-	Generation uint64           `json:"generation"`
-	SDP        string           `json:"sdp,omitempty"`
-	Candidate  *rtcICECandidate `json:"candidate,omitempty"`
-	Degrade    *rtcDegrade      `json:"degrade,omitempty"`
+	Version    int                            `json:"version"`
+	Kind       nodeproto.PreviewRTCSignalKind `json:"kind"`
+	Session    nodeproto.PreviewSessionID     `json:"session"`
+	Tab        nodeproto.PreviewTabID         `json:"tab"`
+	Epoch      uint64                         `json:"epoch"`
+	Generation uint64                         `json:"generation"`
+	SDP        string                         `json:"sdp,omitempty"`
+	Candidate  *rtcICECandidate               `json:"candidate,omitempty"`
+	Degrade    *rtcDegrade                    `json:"degrade,omitempty"`
 }
 
 // RTCSignal is one versioned WebRTC signaling envelope bound to a preview session and tab.
 type RTCSignal = rtcSignal
 
-// rtcSignalResponse is the hub's routing decision for one signaling envelope.
+// rtcSignalResponse is the hub's response for one signaling envelope. It carries the hub-owned routing decision
+// (transport, fallback, routed) and, when a node handled the signal, the node result fields relayed alongside it.
 type rtcSignalResponse struct {
-	OK         bool   `json:"ok"`
-	Transport  string `json:"transport"`
-	Fallback   string `json:"fallback,omitempty"`
-	Routed     bool   `json:"routed"`
-	Epoch      uint64 `json:"epoch"`
-	Generation uint64 `json:"generation"`
+	OK         bool                               `json:"ok"`
+	Accepted   bool                               `json:"accepted,omitempty"`
+	State      nodeproto.PreviewRTCState          `json:"state,omitempty"`
+	Transport  nodeproto.PreviewRTCTransport      `json:"transport"`
+	Fallback   nodeproto.PreviewRTCFallbackReason `json:"fallback,omitempty"`
+	Routed     bool                               `json:"routed"`
+	Epoch      uint64                             `json:"epoch"`
+	Generation uint64                             `json:"generation"`
+	AnswerSDP  string                             `json:"answer_sdp,omitempty"`
+	Candidates []nodeproto.PreviewRTCICECandidate `json:"candidates,omitempty"`
 }
 
 // RTCSignalResponse is the hub's routing decision for one signaling envelope.
@@ -121,8 +120,8 @@ type RTCSignalResponse = rtcSignalResponse
 
 // rtcTransportDecision is the transport negotiated for one hub/node pair.
 type rtcTransportDecision struct {
-	Transport string
-	Fallback  string
+	Transport nodeproto.PreviewRTCTransport
+	Fallback  nodeproto.PreviewRTCFallbackReason
 	Routed    bool
 }
 
@@ -151,10 +150,10 @@ func ValidateRTCSignal(sig RTCSignal) error {
 	if sig.Version != RTCSignalVersion {
 		return fmt.Errorf("unsupported signaling version %d", sig.Version)
 	}
-	if err := validateRTCBinding("session", sig.Session); err != nil {
+	if err := sig.Session.Validate(); err != nil {
 		return err
 	}
-	if err := validateRTCBinding("tab", sig.Tab); err != nil {
+	if err := sig.Tab.Validate(); err != nil {
 		return err
 	}
 	if sig.Epoch == 0 || sig.Generation == 0 {
@@ -185,7 +184,7 @@ func ValidateRTCSignal(sig RTCSignal) error {
 		if sig.SDP != "" || sig.Candidate != nil || sig.Degrade == nil {
 			return errors.New("degrade requires degrade and no sdp or candidate")
 		}
-		if !validRTCFallbackReason(sig.Degrade.Reason) {
+		if !sig.Degrade.Reason.Valid() {
 			return fmt.Errorf("unknown fallback reason %q", sig.Degrade.Reason)
 		}
 		if len(sig.Degrade.Detail) > rtcSignalMaxDetail {
@@ -193,23 +192,6 @@ func ValidateRTCSignal(sig RTCSignal) error {
 		}
 	default:
 		return fmt.Errorf("unknown signaling kind %q", sig.Kind)
-	}
-	return nil
-}
-
-func validateRTCBinding(name, v string) error {
-	if v == "" {
-		return fmt.Errorf("%s is required", name)
-	}
-	if len(v) > rtcSignalMaxID {
-		return fmt.Errorf("%s is too long", name)
-	}
-	for i := 0; i < len(v); i++ {
-		c := v[i]
-		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' || c == ':' {
-			continue
-		}
-		return fmt.Errorf("%s contains an invalid character", name)
 	}
 	return nil
 }
@@ -242,30 +224,89 @@ func printableRTCString(s string) bool {
 	return true
 }
 
-func validRTCFallbackReason(reason string) bool {
-	switch reason {
-	case RTCFallbackCapabilityAbsent, RTCFallbackICETimeout, RTCFallbackError, RTCFallbackUnsupported:
-		return true
-	}
-	return false
+// previewCapabilityModule is one optional module the composition root registered as gating preview capabilities.
+type previewCapabilityModule struct {
+	moduleID     string
+	capabilities []string
 }
 
-// LiveNodeInfo applies the live screen-share module switch to a node's cached handshake. preview_webrtc_v1 is
-// routable only while the module is on: a manager that publishes the modules marker and omits the module flag makes
-// routing treat the capability as withdrawn, while an older manager without the marker leaves the node's
-// announced capabilities untouched. The input capability slice is not mutated, so turning the module back on
-// restores routing without a reconnect.
+var (
+	previewCapabilityModulesMu sync.RWMutex
+	previewCapabilityModules   []previewCapabilityModule
+)
+
+// RegisterCapabilityModule declares that an optional module gates the given preview capabilities on connected
+// nodes. The composition root supplies the module id and capabilities so the hub core never names a module: while
+// the default manager publishes the modules marker and omits module.<moduleID>, LiveNodeInfo withdraws those
+// capabilities from routing and the hub forwards the switch to connected nodes. Registering the same module id
+// again replaces its capabilities.
+func RegisterCapabilityModule(moduleID string, capabilities ...string) {
+	moduleID = strings.TrimSpace(moduleID)
+	if moduleID == "" || len(capabilities) == 0 {
+		return
+	}
+	caps := slices.Clone(capabilities)
+	previewCapabilityModulesMu.Lock()
+	defer previewCapabilityModulesMu.Unlock()
+	for i := range previewCapabilityModules {
+		if previewCapabilityModules[i].moduleID == moduleID {
+			previewCapabilityModules[i].capabilities = caps
+			return
+		}
+	}
+	previewCapabilityModules = append(previewCapabilityModules, previewCapabilityModule{moduleID: moduleID, capabilities: caps})
+}
+
+func registeredCapabilityModules() []previewCapabilityModule {
+	previewCapabilityModulesMu.RLock()
+	defer previewCapabilityModulesMu.RUnlock()
+	return slices.Clone(previewCapabilityModules)
+}
+
+// LiveNodeInfo applies the registered optional-module capability policies to a node's cached handshake. A
+// capability registered to a module is routable only while that module is on: a manager that publishes the
+// modules marker and omits the module flag makes routing treat the capability as withdrawn, while an older manager
+// without the marker leaves the node's announced capabilities untouched. The input capability slice is not
+// mutated, so turning the module back on restores routing without a reconnect.
 func LiveNodeInfo(info NodeInfo, state taskcaps.ModuleState) NodeInfo {
-	if !slices.Contains(info.Capabilities, nodeproto.PreviewWebRTCV1) {
+	if !state.SwitchKnown() || len(info.Capabilities) == 0 {
 		return info
 	}
-	if !state.SwitchKnown() || state.SwitchAllowed(previewScreenShareModule, "") {
+	modules := registeredCapabilityModules()
+	if len(modules) == 0 {
 		return info
 	}
-	info.Capabilities = slices.DeleteFunc(slices.Clone(info.Capabilities), func(capability string) bool {
-		return capability == nodeproto.PreviewWebRTCV1
-	})
+	withdrawn := func(capability string) bool {
+		for _, m := range modules {
+			if slices.Contains(m.capabilities, capability) && !state.SwitchAllowed(m.moduleID, "") {
+				return true
+			}
+		}
+		return false
+	}
+	var caps []string
+	changed := false
+	for _, capability := range info.Capabilities {
+		if withdrawn(capability) {
+			changed = true
+			continue
+		}
+		caps = append(caps, capability)
+	}
+	if !changed {
+		return info
+	}
+	info.Capabilities = caps
 	return info
+}
+
+// LivePreviewWebRTC reports whether a node's preview WebRTC capability is live for the manager: the handshake
+// protocol is known, the node advertises preview_webrtc_v1, and the capability is not withdrawn by a live module
+// switch-off. Machine snapshots use it to project preview_webrtc without keeping a cached capability when the
+// optional screen-share module is off.
+func LivePreviewWebRTC(info NodeInfo, state taskcaps.ModuleState) bool {
+	live := LiveNodeInfo(info, state)
+	return live.Protocol > 0 && slices.Contains(live.Capabilities, nodeproto.PreviewWebRTCV1)
 }
 
 // NegotiateRTCTransport chooses the preview transport for one hub/node pair. An old hub has no signaling route and
@@ -319,8 +360,8 @@ func previewRTCSignal(deps Deps) func(http.ResponseWriter, *http.Request, Machin
 			deps.CallErr(w, r, err)
 			return
 		}
-		if len(out) > 0 && string(out) != "null" {
-			writeRawJSON(w, out)
+		if trimmed := strings.TrimSpace(string(out)); trimmed != "" {
+			relayRTCSignalNodeResult(w, []byte(trimmed))
 			return
 		}
 		writeRTCSignalResponse(w, RTCSignalResponse{
@@ -328,6 +369,23 @@ func previewRTCSignal(deps Deps) func(http.ResponseWriter, *http.Request, Machin
 			Epoch: sig.Epoch, Generation: sig.Generation,
 		})
 	}
+}
+
+// relayRTCSignalNodeResult preserves every field of a node's signaling result and adds the hub-owned routed=true
+// decision. The hub routed the RPC, so the node result cannot override routed.
+func relayRTCSignalNodeResult(w http.ResponseWriter, raw []byte) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		apierr.Write(w, http.StatusBadGateway, errors.New("node returned an invalid signaling response"))
+		return
+	}
+	fields["routed"] = json.RawMessage("true")
+	body, err := json.Marshal(fields)
+	if err != nil {
+		apierr.Write(w, http.StatusInternalServerError, errors.New("could not encode signaling response"))
+		return
+	}
+	writeRawJSON(w, body)
 }
 
 func writeRTCSignalResponse(w http.ResponseWriter, resp RTCSignalResponse) {

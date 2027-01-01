@@ -134,7 +134,7 @@ func (h *Hub) queueTerminalLocked(c *client, key [2]string, asked string, b []by
 	case socketflow.FrameOverflow:
 		leave := h.leaveTerminalLocked(c, key, asked)
 		return func() {
-			h.finishTerminalLeave(c, h.localMachine(key[0]), key, asked, leave)
+			h.finishTerminalLeave(c, h.reg().MachineByID(key[0]), key, asked, leave)
 			c.sendTerm(proto.TerminalErrorEvent{Type: proto.TerminalEventType, MachineID: wireids.MachineID(asked), SessionID: wireids.SessionID(key[1]), Message: "the browser is too slow"})
 		}
 	default:
@@ -166,7 +166,7 @@ func (h *Hub) terminalSubscribe(ctx context.Context, c *client, machineID, sessi
 // stream by reading its screen at its grid (fit): the node then fits the terminal to the app's size, and the app
 // hears fitted instead of active.
 func (h *Hub) terminalSubscribeFit(ctx context.Context, c *client, machineID, sessionID, epoch string, after int, ctl *termCtl, takeover, fit bool, hint ...devicewire.TerminalPace) {
-	m := h.localMachine(machineID)
+	m := h.reg().MachineByID(machineID)
 	if m == nil {
 		c.sendJSON(proto.TerminalErrorEvent{Type: proto.TerminalEventType, MachineID: wireids.MachineID(machineID), SessionID: wireids.SessionID(sessionID), Message: "unknown machine"})
 		return
@@ -465,7 +465,7 @@ func (h *Hub) terminalNotify(m *Machine, event string, params map[string]any) {
 // > 0 back in history) over a cell of its screen, at ([column, row]; older apps do not say, the node takes the middle).
 // From an app that does not drive it, nothing.
 func (h *Hub) terminalInput(c *client, machineID, sessionID, text string, ctl *termCtl, scroll int, at []int) {
-	m := h.localMachine(machineID)
+	m := h.reg().MachineByID(machineID)
 	if m == nil {
 		return
 	}
@@ -508,7 +508,7 @@ func (h *Hub) terminalInput(c *client, machineID, sessionID, text string, ctl *t
 
 // terminalClick is a tap on a terminal the app drives, to its node in order with the keys (the driver's only).
 func (h *Hub) terminalClick(c *client, machineID, sessionID string, column, row int) {
-	m := h.localMachine(machineID)
+	m := h.reg().MachineByID(machineID)
 	if m == nil || column < 0 || row < 0 {
 		return
 	}
@@ -554,7 +554,7 @@ func (e termMouse) valid() bool {
 // terminalMouse relays a mouse event to the node in order with the keys (the driver's only: from any other connection it
 // is dropped, as are keys). The hub does not know what the program wants of the mouse; herdr decides.
 func (h *Hub) terminalMouse(c *client, machineID, sessionID string, e termMouse) {
-	m := h.localMachine(machineID)
+	m := h.reg().MachineByID(machineID)
 	if m == nil || !e.valid() {
 		return
 	}
@@ -590,7 +590,7 @@ func (h *Hub) terminalKeepalive(ctx context.Context) {
 		}
 		t.mu.Unlock()
 		for mid, ids := range byMachine {
-			if m := h.localMachine(mid); m != nil {
+			if m := h.reg().MachineByID(mid); m != nil {
 				_ = m.notify("terminal.keepalive", map[string]any{"session_ids": ids})
 			}
 		}
@@ -610,7 +610,7 @@ func (h *Hub) terminalUnsubscribe(c *client, asked, sessionID string) {
 	}
 	c.mu.Unlock()
 	for _, machineID := range machines {
-		h.terminalLeave(c, h.localMachine(machineID), [2]string{machineID, sessionID}, asked)
+		h.terminalLeave(c, h.reg().MachineByID(machineID), [2]string{machineID, sessionID}, asked)
 	}
 }
 
@@ -702,7 +702,7 @@ func (h *Hub) terminalDrop(c *client) {
 	c.mu.Unlock()
 	// By the relay's own key: an id the app asked by may no longer reach the computer.
 	for _, s := range subs {
-		h.terminalLeave(c, h.localMachine(s.key[0]), s.key, s.asked)
+		h.terminalLeave(c, h.reg().MachineByID(s.key[0]), s.key, s.asked)
 	}
 }
 
@@ -806,7 +806,7 @@ func (h *Hub) terminalControlEndedBy(machineID, sessionID, why string, taken, ba
 	r.fitted, r.fitFor, r.fitForID = false, nil, ""
 	t.mu.Unlock()
 	h.logf("[%s] terminal %s: control ended: %s", machineID, sessionID, why)
-	if m := h.localMachine(machineID); m != nil {
+	if m := h.reg().MachineByID(machineID); m != nil {
 		go h.terminalSync(context.Background(), m, key, r, true)
 	}
 }
@@ -828,7 +828,7 @@ func (h *Hub) terminalEnded(machineID, sessionID, why string, only *termRelay) {
 	if r.end != nil {
 		r.end()
 	}
-	if m := h.localMachine(machineID); m != nil && r.synced != nil {
+	if m := h.reg().MachineByID(machineID); m != nil && r.synced != nil {
 		go h.terminalUnwatch(m, key) // the node may still drive it (a watch that timed out here but started there)
 	}
 	// an old node ("unknown method") or herdr: read the screen instead of trying again

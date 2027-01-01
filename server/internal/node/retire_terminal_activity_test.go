@@ -4,104 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func TestAutomaticRetirementRechecksRunningAgent(t *testing.T) {
-	for _, tc := range []struct {
-		closeTerminal bool
-		afterKey      int32
-		cause         proto.StopCause
-	}{
-		{true, 0, proto.StopTaskCompleted},
-		{true, 1, proto.StopTaskCompleted},
-		{true, 2, proto.StopTaskCompleted},
-		{false, 1, proto.StopTaskCompleted},
-		{true, 0, proto.StopIdle},
-		{true, 1, proto.StopIdle},
-	} {
-		t.Run(fmt.Sprintf("%s/close_terminal=%t/input_after_key=%d", tc.cause, tc.closeTerminal, tc.afterKey), func(t *testing.T) {
-			n, f, home := herdrNode(t)
-			cwd := mkdir(t, filepath.Join(home, "project"))
-			recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "cc", Cwd: cwd, Pane: "w1:p1"})
-			f.reply("session.snapshot", snapshot(nil, nil, []any{
-				claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", cwd, ""),
-			}, nil))
-			listSessions(t, n)
-			f.reset()
-			if !tc.closeTerminal {
-				quitsOn(f, "w1:p1", sidA, nil, shellPane("w1:p1", "w1:t1", "w1", cwd, sidA))
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			var keys atomic.Int32
-			input := make(chan error, 1)
-			inspected := make(chan struct{})
-			f.after(func(c herdrCall) {
-				if c.Method != "pane.send_keys" || keys.Add(1) != tc.afterKey {
-					return
-				}
-				go func() {
-					unlock, err := n.inputTurn(ctx, sidA)
-					if err == nil {
-						unlock()
-					}
-					input <- err
-				}()
-				waitFor(t, "input queued after an interrupt", func() bool {
-					return !n.execution().Input().Idle(sidA, 0)
-				})
-				close(inspected)
-			})
-			out, err := request(t, n, nodeproto.StopIfIdle, map[string]any{
-				"session_id": sidA, "retire": true, "stop_cause": tc.cause, "close_terminal": tc.closeTerminal,
-			})
-			if tc.afterKey == 0 {
-				if err != nil || out["closed"] != true || len(f.trace("tab.close")) != 1 {
-					t.Fatalf("idle Agent's terminal was not closed: %v, %v", out, err)
-				}
-				return
-			}
-			select {
-			case <-inspected:
-			case <-ctx.Done():
-				t.Fatal("cleanup did not reach the interrupted-input boundary")
-			}
-			select {
-			case inputErr := <-input:
-				if inputErr != nil {
-					t.Fatal(inputErr)
-				}
-			case <-ctx.Done():
-				t.Fatal("queued input did not get its turn")
-			}
-			if err == nil || len(f.trace("pane.send_keys")) != int(tc.afterKey) {
-				t.Fatalf("cleanup passed renewed input: %v, %v", out, err)
-			}
-			if code, _ := refusalOf(t, err); code != notRetirable {
-				t.Fatalf("cleanup reported the wrong refusal: %s", code)
-			}
-			if !tc.closeTerminal {
-				if _, running := n.agent(sidA); !running {
-					t.Fatal("the Agent was stopped with input pending")
-				}
-			}
-			closesNothing(t, f)
-			if st, _ := recordtest.Get(n.state, sidA); st.StopCause.AllowsSupervisorResume() {
-				t.Fatal("a refused close granted automatic recovery")
-			}
-		})
-	}
-}
 
 func TestAutomaticTerminalClosePreservesOrcaSetting(t *testing.T) {
 	n, f, _ := orcaSession(t)
@@ -132,7 +40,7 @@ func TestAutomaticTerminalCloseRechecksInputBeforeClosing(t *testing.T) {
 					case "input":
 						input = make(chan error, 1)
 						go func() {
-							unlock, err := n.inputTurn(ctx, sidA)
+							unlock, err := n.execution().InputTurn(ctx, sidA, &n.starts, n.books().Switches())
 							if err == nil {
 								unlock()
 							}

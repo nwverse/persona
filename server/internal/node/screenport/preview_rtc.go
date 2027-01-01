@@ -1,7 +1,7 @@
 package screenport
 
 // Strong-typed seams for the remote browser preview's WebRTC signaling and DataChannel input bridge (RFC #51948
-// Track B, slice B2.2). The node core owns the active preview tabs and their single-threaded input queue; the
+// Track B). The node core owns the active preview tabs and their single-threaded input queue; the
 // optional screen-share module owns the node's WebRTC peer and validates DataChannel frames. The module reaches
 // the tabs only through PreviewInputBridge and the core reaches the peer only through PreviewRTCSignaler, so the
 // core never imports the module and a build without screen-share compiles without pion/webrtc. Nothing here
@@ -33,9 +33,44 @@ type PreviewRTCSignaler interface {
 	// Signal applies one validated signaling envelope and returns the transport state after it.
 	Signal(ctx context.Context, sig nodeproto.PreviewRTCSignal) (nodeproto.PreviewRTCSignalResult, error)
 	// ClosePreviewRTC closes the peer bound to session and tab so a closed tab leaves no peer or candidate behind.
-	ClosePreviewRTC(session, tab string)
+	ClosePreviewRTC(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID)
 	// EndPreviewRTC closes every peer and releases its resources; idempotent.
 	EndPreviewRTC()
+}
+
+// PreviewRTCAdmission is an optional capability of a Media service that fences signaling admission across a module
+// disable or EndAll teardown. SetPreviewRTCActive(false) waits for in-flight admissions to finish and rejects new
+// ones; SetPreviewRTCActive(true) reopens admission when the module turns back on. A Media without it keeps the
+// stateless admission behavior.
+type PreviewRTCAdmission interface {
+	SetPreviewRTCActive(active bool)
+}
+
+// SetPreviewRTCActive updates m's preview signaling admission gate when m implements PreviewRTCAdmission.
+func SetPreviewRTCActive(m Media, active bool) {
+	if nilMedia(m) {
+		return
+	}
+	if gate, ok := m.(PreviewRTCAdmission); ok {
+		gate.SetPreviewRTCActive(active)
+	}
+}
+
+// ApplyModuleSwitch applies one screen-share module switch snapshot atomically in the required order: on switch-off
+// it fences preview signaling admission closed first, then tears down live screen links and the media service; on
+// switch-on it reopens preview signaling admission. endLinks may be nil; a nil media is a no-op.
+func ApplyModuleSwitch(on bool, endLinks func(), m Media) {
+	if !on {
+		SetPreviewRTCActive(m, false)
+		if endLinks != nil {
+			endLinks()
+		}
+		if !nilMedia(m) {
+			m.EndAll()
+		}
+		return
+	}
+	SetPreviewRTCActive(m, true)
 }
 
 // PreviewInputBridge is the node core's active preview tab registry behind the screen-share module: it maps
@@ -43,12 +78,12 @@ type PreviewRTCSignaler interface {
 // close hook to tab lifetime, and reports whether a tab is active. Methods never block across Pion or network I/O.
 type PreviewInputBridge interface {
 	// DeliverPreviewInput dispatches one validated event to the active (session, tab) preview tab.
-	DeliverPreviewInput(session, tab string, ev nodeproto.PreviewInputEvent) error
+	DeliverPreviewInput(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID, ev nodeproto.PreviewInputEvent) error
 	// BindPreviewRTCPeer registers close to run when the (session, tab) tab closes; the returned release unregisters
 	// it when the peer closes first. Binding an unknown or closed tab fails closed.
-	BindPreviewRTCPeer(session, tab string, close func()) (release func(), err error)
+	BindPreviewRTCPeer(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID, close func()) (release func(), err error)
 	// HasPreviewTab reports whether the (session, tab) preview tab is active.
-	HasPreviewTab(session, tab string) bool
+	HasPreviewTab(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID) bool
 }
 
 // PreviewInputBridgeHost is an optional capability of a Host: the node core's active preview tab bridge. Kept

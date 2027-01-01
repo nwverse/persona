@@ -29,7 +29,6 @@ type workDirTestHost struct {
 }
 
 func (h workDirTestHost) RealPath(p string) (string, error) { return filepath.EvalSymlinks(p) }
-func (h workDirTestHost) VisiblePath(p string) string       { return p }
 func (h workDirTestHost) OffLimits(p string) error          { return h.OffLimitsResolved(p) }
 func (h workDirTestHost) OffLimitsResolved(p string) error {
 	if h.offLimits != nil {
@@ -44,9 +43,8 @@ func (h workDirTestHost) SessionScopeAllows(p string) bool {
 	return true
 }
 func (h workDirTestHost) GuardAgentDirectory(context.Context, string) error { return nil }
-func (h workDirTestHost) HomeSpelling(p string) string                      { return p }
 func (h workDirTestHost) AgentRunningIn(string) (string, string, bool)      { return "", "", false }
-func (h workDirTestHost) WorkspaceTerminalIn(string) bool                   { return false }
+func (h workDirTestHost) WorkspacePaneCwds() []string                       { return nil }
 func (h workDirTestHost) ProcessBusy(context.Context, string) (bool, error) { return false, nil }
 
 func testRPCCode(err error) string {

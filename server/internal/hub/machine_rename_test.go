@@ -24,13 +24,13 @@ func renameHub(t *testing.T) *Hub {
 	h := newTestHub(t)
 	for _, mc := range []MachineConfig{{ID: "ren-a", Name: "A", Kind: kindLink, Icon: "desktop"}, {ID: "ren-b", Kind: kindLink}} {
 		m := newMachine(h, mc)
-		h.machines, h.byID[mc.ID] = append(h.machines, m), m
+		h.reg().AddRosterMachine(mc.ID, m)
 		h.cfg.Machines = append(h.cfg.Machines, mc)
 	}
 	b, _ := json.Marshal(map[string]any{"token": "t", "machines": []map[string]any{
 		{"id": "ren-a", "name": "A", "kind": "link", "icon": "desktop"}, {"id": "ren-b", "kind": "link"}}})
 	requireNoError(t, os.WriteFile(filepath.Join(h.cfg.dir, "hub.json"), b, 0o600))
-	h.devices.entries, h.devices.started = slices.Clone(h.cfg.Machines), true
+	h.reg().ReplaceConfigEntries(h.cfg.Machines, true)
 	return h
 }
 
@@ -56,7 +56,7 @@ func diskEntry(t *testing.T, h *Hub, id string) map[string]any {
 }
 
 func listedName(h *Hub, id string) string {
-	for _, m := range h.machineList() {
+	for _, m := range h.reg().MachineList() {
 		if m.ID == id {
 			return m.Name
 		}

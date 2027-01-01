@@ -873,7 +873,7 @@ struct ExtensionUninstallSheet: View {
                             selected: keepData,
                             destructive: false,
                             title: String(localized: "Keep Data"),
-                            subtitle: String(localized: "A compatible reinstall can reuse files and non-sensitive preferences. Saved records and their managed unlock keys are kept separately; the owner chooses whether to reconnect them in the web admin console (/admin)."),
+                            subtitle: String(localized: "Business data and ordinary preferences can be kept. Sign-in credentials and API keys are cleared and must be entered again after reinstalling. Saved records and their managed unlock keys are kept separately; the owner chooses whether to reconnect them in the web admin console (/admin)."),
                             id: "uninstall-keep-data"
                         ) { keepData = true }
                         dataChoiceRow(

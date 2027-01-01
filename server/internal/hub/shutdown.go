@@ -112,7 +112,7 @@ func (h *Hub) stopWebSockets(ctx context.Context) error {
 		closeReason = "hub restarting" // after hub_restarting (restart.go)
 	}
 	h.stopAllTerminalOutputs(ctx)
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		m.watchRetry.CancelAll()
 	}
 	links := h.stopLinks()            // their streams end now; persona-link comes back to the next hub on the 1001

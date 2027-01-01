@@ -75,7 +75,7 @@ func TestLiveFirstPrompt(t *testing.T) {
 			if err != nil && strings.Contains(err.Error(), "Bypass Permissions confirmation") {
 				// Some launchers request bypass. Accept its first-run confirmation only in this disposable profile,
 				// never in the user's configuration; the synthetic task explicitly forbids tools and file changes.
-				if err = n.sendKeys(ctx, pane, "down", "enter"); err == nil {
+				if err = n.paneIO().SendKeys(ctx, pane, "down", "enter"); err == nil {
 					a, err = n.waitReady(ctx, pane, nil)
 				}
 			}
@@ -91,12 +91,12 @@ func TestLiveFirstPrompt(t *testing.T) {
 			prompt := "This is a disposable first-prompt delivery test. Do not run tools or change files.\n" +
 				strings.Repeat("Synthetic multiline context for image paste verification.\n", 26) +
 				"Reply with FIRST_PROMPT_IMAGE_OK and say whether an image is attached.\n\n<attached_images>\n" + img + "\n</attached_images>"
-			if err := n.firstPrompt(ctx, pane, id, prompt, a, ""); err != nil {
+			if err := n.opening().Send(ctx, pane, id, prompt, a, ""); err != nil {
 				t.Fatal(err)
 			}
 			n.firstWait.Wait()
-			if lost, ok := n.lostFirst.get(id); ok {
-				t.Fatalf("first prompt not delivered: %s", lost.why)
+			if lost, ok := n.lostFirst.Get(id); ok {
+				t.Fatalf("first prompt not delivered: %s", lost.Reason())
 			}
 			var counts firstPromptLiveCounts
 			waitWithin(t, time.Minute, "test Agent reply", func() bool {
