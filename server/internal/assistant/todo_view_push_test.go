@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -21,34 +20,6 @@ import (
 // The To-dos view stays fresh (todo_view_push.go, #10226): the apps are told to read the list again
 // ({"type":"todos"}) when what a row is filed under changes with no write to its to-do, because one of its runs
 // changed or time alone moved it; never for a working run's every step.
-
-// todosSent is how many {"type":"todos"} the apps were sent so far.
-func todosSent(e *todoEnv) int {
-	n := 0
-	for _, ev := range strings.Fields(e.f.eventTypes()) {
-		if ev == "todos" {
-			n++
-		}
-	}
-	return n
-}
-
-// todoViewsNow reads GET /api/v1/todos (which an app does after every push) and answers each row's view by id.
-func todoViewsNow(e *todoEnv) map[string]assistantwire.TodoSummary {
-	e.t.Helper()
-	var got struct{ Todos []listedTodo }
-	if err := json.Unmarshal(e.must("GET", "/api/v1/todos", "").Body.Bytes(), &got); err != nil {
-		e.t.Fatal(err)
-	}
-	out := map[string]assistantwire.TodoSummary{}
-	for _, r := range got.Todos {
-		if r.View == nil {
-			e.t.Fatalf("%s has no view", r.ID)
-		}
-		out[r.ID] = *r.View
-	}
-	return out
-}
 
 func storeRunAwaitingOwner(t *testing.T, database *db.DB, todoID, askID string) {
 	if database != nil {
