@@ -71,7 +71,6 @@ export function roundedNumber(value: string, maximumDigits = 6): string {
   return rationalText(reduce(parts.coefficient, 10n ** BigInt(parts.scale)), maximumDigits);
 }
 type DecimalNumberFormat = Intl.NumberFormat & { format(value: number | bigint | string): string };
-const MAX_INTL_WHOLE_DIGITS = 300;
 const exactDecimalFormat = (() => {
   try {
     return (new Intl.NumberFormat("en", { maximumFractionDigits: 2 }) as DecimalNumberFormat).format("999999999999999.99") === "999,999,999,999,999.99";
@@ -83,10 +82,10 @@ export function formatForDisplay(value: string, locale = "en"): string {
   const rounded = roundedNumber(value, 6);
   const [whole, fraction = ""] = rounded.split(".");
   const wholeDigits = whole.replace("-", "");
+  if (wholeDigits.length > 15) return rounded;
   const options = { maximumFractionDigits: Math.min(6, fraction.length) };
   const locales = locale === "en" ? ["en"] : [locale, "en"];
   if (exactDecimalFormat) {
-    if (wholeDigits.length > MAX_INTL_WHOLE_DIGITS) return rounded;
     for (const tag of locales) {
       try { return (new Intl.NumberFormat(tag, options) as DecimalNumberFormat).format(rounded); } catch {}
     }

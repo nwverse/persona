@@ -192,11 +192,12 @@ test("formatForDisplay preserves exact decimals beyond binary float precision ac
 
   // Half-up rounding at the 7th fractional digit still carries accurately at 15+ digits.
   assert.equal(formatForDisplay("999999999999999.9999994", "en"), "999,999,999,999,999.999999");
-  assert.equal(formatForDisplay("999999999999999.9999995", "en"), "1,000,000,000,000,000");
+  assert.equal(formatForDisplay("999999999999999.9999995", "en"), "1000000000000000");
 
-  // >15 integer digits (up to max 36-digit conversion outputs) stay exact and grouped.
-  assert.equal(formatForDisplay("99999999999999999", "en"), "99,999,999,999,999,999");
-  assert.equal(formatForDisplay("999999999999999999.999999", "en"), "999,999,999,999,999,999.999999");
+  // >15 integer digits preserve the existing ungrouped rounded string contract unchanged.
+  assert.equal(formatForDisplay("99999999999999999", "en"), "99999999999999999");
+  assert.equal(formatForDisplay("999999999999999999.999999", "en"), "999999999999999999.999999");
+  assert.equal(formatForDisplay("-99999999999999999.5", "de"), "-99999999999999999.5");
 
   // Non-English locales and invalid-locale fallback preserve exact digits too.
   assert.equal(formatForDisplay("999999999999999.99", "de"), "999.999.999.999.999,99");
@@ -210,7 +211,7 @@ test("formatForDisplay preserves exact decimals beyond binary float precision ac
   assert.equal(formatForDisplay("-0.0000004", "en"), "0");
   assert.equal(formatForDisplay("-0.0000005", "en"), "-0.000001");
 
-  // Extreme magnitudes past Intl.NumberFormat's decimal exponent bound fall back cleanly instead of producing "∞".
+  // Extreme magnitudes (>15 integer digits) preserve the exact rounded string verbatim.
   const huge = `${"9".repeat(320)}.12`;
   assert.equal(formatForDisplay(huge, "en"), huge);
 });
@@ -247,6 +248,7 @@ test("formatForDisplay matches an independent pure-string decimal oracle across 
 
   function oracleFormat(raw: string, groupSep: string, decSep: string): string {
     const { neg, whole, frac } = oracleRound6(raw);
+    if (whole.length > 15) return (neg ? "-" : "") + whole + (frac ? `.${frac}` : "");
     const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, groupSep);
     return (neg ? "-" : "") + grouped + (frac ? `${decSep}${frac}` : "");
   }

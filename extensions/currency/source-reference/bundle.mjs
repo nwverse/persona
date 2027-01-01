@@ -881,7 +881,6 @@ function roundedNumber(value, maximumDigits = 6) {
   const parts = decimalParts(value);
   return rationalText(reduce(parts.coefficient, 10n ** BigInt(parts.scale)), maximumDigits);
 }
-var MAX_INTL_WHOLE_DIGITS = 300;
 var exactDecimalFormat = (() => {
   try {
     return new Intl.NumberFormat("en", { maximumFractionDigits: 2 }).format("999999999999999.99") === "999,999,999,999,999.99";
@@ -893,10 +892,10 @@ function formatForDisplay(value, locale = "en") {
   const rounded = roundedNumber(value, 6);
   const [whole, fraction2 = ""] = rounded.split(".");
   const wholeDigits = whole.replace("-", "");
+  if (wholeDigits.length > 15) return rounded;
   const options = { maximumFractionDigits: Math.min(6, fraction2.length) };
   const locales = locale === "en" ? ["en"] : [locale, "en"];
   if (exactDecimalFormat) {
-    if (wholeDigits.length > MAX_INTL_WHOLE_DIGITS) return rounded;
     for (const tag of locales) {
       try {
         return new Intl.NumberFormat(tag, options).format(rounded);

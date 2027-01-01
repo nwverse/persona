@@ -20,7 +20,7 @@
     "source": {
       "entry": "src/index.ts",
       "bundle": "build/currency.mjs",
-      "sha256": "332e5a720bf133df1d7f02b84a0ccac7a227ce962f791caea38e06d40a3492c1"
+      "sha256": "d5ce74e2231efcdb422c7e6a8f6416e3918bce70d878a34045169e830ad368a1"
     }
   },
   "contributes": {
