@@ -93,15 +93,16 @@ type contractViewsHost struct {
 	routines        PageRoutines
 }
 
-func (h *contractViewsHost) AssistantID() string                    { return assistantwire.AssistantID }
-func (h *contractViewsHost) DashboardsSetting(context.Context) bool { return h.dashboards }
+func (h *contractViewsHost) AssistantID() string { return assistantwire.AssistantID }
+func (h *contractViewsHost) ViewSettings(context.Context) SettingsView {
+	return NewSettingsView(h.dashboards, false, "")
+}
 func (h *contractViewsHost) GuestOf(context.Context, string, string) ([]string, bool, error) {
 	return nil, false, nil
 }
 func (h *contractViewsHost) OutwardReader(context.Context, string, string) bool { return h.outward }
-func (h *contractViewsHost) IsBackground(context.Context, string) bool          { return false }
-func (h *contractViewsHost) SupervisionHoldKey(_ context.Context, self string) string {
-	return self
+func (h *contractViewsHost) IsBackgroundSupervisor(context.Context, string) bool {
+	return false
 }
 func (h *contractViewsHost) MainChat(context.Context) (string, string) { return "server", "main-1" }
 func (h *contractViewsHost) SameMachine(a, b string) bool              { return a == b }

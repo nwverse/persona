@@ -53,7 +53,7 @@ func (n *Node) setCursorHistory(on bool) (waitHooks func()) {
 }
 
 func (n *Node) cursorSnapshot(id string) (*cursor.Snapshot, error) {
-	botmux, _ := n.botmuxSessionID(id)
+	botmux, _ := n.botmux().SessionID(id)
 	return n.cursor.Snapshot(n.home, id, botmux)
 }
 

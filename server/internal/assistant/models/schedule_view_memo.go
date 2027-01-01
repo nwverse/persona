@@ -93,7 +93,7 @@ func (c *Component) readMachineLauncherListing(ctx context.Context, machine stri
 	if memo == nil || opts.Refresh() || opts.BypassRead() {
 		return c.CachedLauncherList(ctx, machine, opts, out)
 	}
-	key := launcherlist.KeyOf(cmp.Or(c.host.Canonical(machine), machine), opts.Host())
+	key := launcherlist.KeyOf(cmp.Or(c.canonicalMachine(machine), machine), opts.Host())
 	listing := memo.catalogs.read(key, func() *MachineLauncherListing {
 		var res MachineLauncherListing
 		if err := c.CachedLauncherList(ctx, machine, opts, &res); err != nil {

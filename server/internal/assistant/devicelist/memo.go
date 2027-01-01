@@ -3,7 +3,32 @@ package devicelist
 import (
 	"context"
 	"sync"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
+
+// InventoryReply is the hub's devices.list response carried through the request-scoped device memo.
+type InventoryReply = assistantwire.DevicesListReply
+
+// WithInventoryMemo attaches a fresh request-scoped device inventory memo to ctx.
+func WithInventoryMemo(ctx context.Context) context.Context {
+	return WithMemo[assistantwire.DevicesListReply](ctx)
+}
+
+// WithSeededDevices attaches a request-scoped device inventory memo seeded with devs to ctx.
+func WithSeededDevices(ctx context.Context, devs ...assistantwire.Device) context.Context {
+	return WithSeededMemo(ctx, assistantwire.DevicesListReply{Devices: devs})
+}
+
+// WithoutInventoryMemo clears any request-scoped device inventory memo from ctx.
+func WithoutInventoryMemo(ctx context.Context) context.Context {
+	return WithoutMemo[assistantwire.DevicesListReply](ctx)
+}
+
+// HasInventoryMemo reports whether ctx carries a request-scoped device inventory memo.
+func HasInventoryMemo(ctx context.Context) bool {
+	return MemoFrom[assistantwire.DevicesListReply](ctx) != nil
+}
 
 type snapshot[T any] struct {
 	reply  T

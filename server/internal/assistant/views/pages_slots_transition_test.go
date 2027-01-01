@@ -215,6 +215,8 @@ func (host failedSlotHost) PageRoutines() PageRoutines {
 	return failedSlotRoutines{slotPageRoutines{id: host.id}}
 }
 
+func (host failedSlotHost) Schedule() ScheduleRefresh { return host }
+
 func (host failedSlotHost) RunTaskNow(context.Context, string, time.Time) (proto.Session, error) {
 	return proto.Session{}, errors.New("offline")
 }

@@ -43,7 +43,7 @@ isolating the four issues in "Why not combine by default":
 
 - **Refreshes do not wait for each other**: `refreshHosts` changes from sequential to per-host parallel, with each call bounded by its client timeout (herdr-core list: 2 seconds).
   One stuck host does not block the other; partial refresh replaces only that host's Agent cache, retaining the other's last result.
-- **Events do not trigger each other**: each watcher host has its own `watcherSignals` (live marker + kick channel, `herdrevents.go`). The polling loop selects all kicks,
+- **Events do not trigger each other**: each watcher host has its own `WatcherSignals` (live marker + kick channel, `node/agentexec/termhost/herdr/signals.go`). The polling loop selects all kicks,
   adding only the emitting host to that round's due list; hosts without events retain their own slow-snapshot cadence (10 seconds). herdr-core events no longer trigger herdr snapshots.
 - **Online state is per-host**: Agent cache is `map[hostKind][]Agent`; a host returning `not_running` clears only its own group.
 - **TRAE CLI does not slow the other host**: `hostHasTraex(kind)` counts its sessions only in the given host's panes and decides whether that host needs a snapshot every second.

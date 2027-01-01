@@ -10,7 +10,6 @@ agentexec/termhost/orcahost.Local                 24
 taskworkspace/local.Host                          21
 agentexec/termhost/orcahost.BridgeLocal           22
 machineops/local.BrowserHost                      19
-assistant.GateDeps                                18
 assistant.ProxyEnvDeps                            2 
 agentexec/claude.ReadyPort                        16
 agentexec/claude/desktop.DesktopModelsPort        14
@@ -18,7 +17,6 @@ agentexec/cursor.AssistantBridgeHost              13
 agentexec/modelswitch.ModelCommandPort            13
 agentexec/termhost.ClaudeSpeedDeps                13
 compactbeforeinput.Gate                           11
-assistant.MemoryDeps                              12
 agentexec/claude.TakeoverWriterPort               11
 computerport.BrowserBridge                        11
 larkgateport.Gate                                 11
@@ -93,7 +91,7 @@ agentexec/codex/codexspare.Port                   2
 agentexec/modelpool.OutputSanitizer               2
 agentexec/termhost/herdr.BinaryDeps               2
 agentexec/termhost/orcahost.PinnedBox             2
-assistant.gateScriptDeps                          2
+assistant.gateScriptDeps                          1
 assistant/tuisubmit.Pane                          2
 hooks.link                                        2
 screenport.HelperSigner                           2

@@ -106,6 +106,7 @@ type updateState struct {
 
 	developmentProgress *update.DevelopmentProgress
 	developmentStarted  time.Time
+	waitingAfterBackup  bool
 	UpgradeStatus       *proto.HubUpgradeStatus // immutable snapshot
 	upgradeFor          *update.Published       // the selection the checks belong to
 	preflightFor        *update.Published       // the selection that completed a full preflight (including 0-finding pass)
@@ -800,6 +801,7 @@ func (u *coordinator) BroadcastStatus() {
 
 func (u *updateState) setLocked(state, progress, errText string) {
 	u.State, u.Progress = state, progress
+	u.waitingAfterBackup = false
 	u.developmentProgress, u.developmentStarted = nil, time.Time{}
 	if errText != "" || state != "rolled_back" {
 		u.ErrText = errText
@@ -822,7 +824,8 @@ func (u *coordinator) viewLocked(l i18n.Lang, managers []updatelayers.ManagerInp
 	in := ViewInput{
 		Lang: l, Version: u.hub.Version(), Build: u.hub.Build(), SelfUpdates: u.hub.SelfUpdates(), Source: u.hub.Source(),
 		Settings: settings, Confirmed: u.Confirmed.Load(), State: u.State, Progress: u.Progress, Error: u.ErrText, Busy: u.Busy,
-		Attempt: u.attempt != nil, Cancelling: u.attempt != nil && u.attempt.cancelling,
+		WaitingAfterBackup: u.waitingAfterBackup,
+		Attempt:            u.attempt != nil, Cancelling: u.attempt != nil && u.attempt.cancelling,
 		LastCheck: u.LastCheck, NewestImage: u.newestImage, NodesEnabled: u.nodesEnabledLocked(), Process: u.hub.Process(time.Now()),
 		DevelopmentProgress: u.developmentProgress, DevelopmentStarted: u.developmentStarted,
 		BackupConfig: u.DevelopmentBackupConfigLocked, ConfigPresent: u.hub.Config().Present, ConfigDir: u.hub.Config().Dir,

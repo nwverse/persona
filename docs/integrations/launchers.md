@@ -306,7 +306,7 @@ Supported since herdr 0.7.1 (Linux) / 0.7.5 (macOS); ignored by older herdr and 
   `resume_argv` used after herdr restarts (`eval "… --resume <id> …"`, `node/herdrresume.go`) has the same prefix. Launchers declared by hub as Codex use `HERDR_AGENT=codex <launcher> …`;
   see `docs/integrations/codex.md`, “Starting from the phone” The internal Codex fork and pi get no prefix (herdr has no names for them). Other engines (Orca…) and headless runs (assistant, availability tests, model listing) get none either.
 - Prefix only shells supporting `VAR=val cmd`: bash, zsh, fish (since 3.1), sh, dash, ksh, mksh. For a new tab, the shell interpreting this line is the one herdr uses to open the pane
-  (herdr uses its own `$SHELL`: node-started herdr gets the user's login shell, `userShell` in `node/herdrstart_unix.go`; it does not read `[terminal] default_shell` from herdr configuration).
+  (herdr uses its own `$SHELL`: node-started herdr gets the user's login shell, `UserShell` in `node/agentexec/termhost/herdr/launcher_unix.go`; it does not read `[terminal] default_shell` from herdr configuration).
   `resume_argv` follows that shell too (herdr opens a new pane and types `eval …` on resume); “Run Agent here” uses the pane's foreground shell. tcsh / csh, pwsh, nu, elvish, xonsh,
   or unknown shells still get unprefixed commands, preserving previous recognition behavior. On Windows, node does not type the prefix (herdr does not read it, and `codex-start` does not set it).
 - Apply it only before the Agent command: the shell passes it only to that command's process, without retaining it afterward. **Do not** `export` it into the pane shell or set it in herdr tab / workspace environments:

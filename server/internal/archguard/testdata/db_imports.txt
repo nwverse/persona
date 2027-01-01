@@ -31,4 +31,3 @@ internal/textfmt
 internal/transcript
 internal/usagemeter
 internal/wireids
-internal/workspaceboard

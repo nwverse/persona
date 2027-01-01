@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -64,7 +65,7 @@ func TestTabRenameTrimsAndBoundsTheName(t *testing.T) {
 	assertTrace(t, f.trace("tab.rename"), []string{call("tab.rename", map[string]any{"tab_id": "w1:t2", "label": "build logs"})})
 
 	f.reset()
-	for _, label := range []string{"", "   ", strings.Repeat("长", maxLabel+1)} {
+	for _, label := range []string{"", "   ", strings.Repeat("长", scan.MaxLabel+1)} {
 		if _, err := request(t, n, "tabs.rename", map[string]any{"tab_id": "w1:t2", "label": label}); err == nil {
 			t.Errorf("renamed a tab to %q", label)
 		}
@@ -247,7 +248,7 @@ func TestGitOpsNeverForce(t *testing.T) {
 
 	// fetch: sees the remote's new commit without moving the branch
 	f.upstreamCommit(t)
-	res, err := f.node.gitOp(ctx, f.local, "fetch")
+	res, err := scan.GitOp(ctx, paneRepository{gitopsService(f.node)}, f.local, "fetch")
 	if err != nil || res.Op != "fetch" || res.Outcome != proto.GitOutcomeFetched {
 		t.Fatalf("fetch = %+v, %v", res, err)
 	}
@@ -256,20 +257,20 @@ func TestGitOpsNeverForce(t *testing.T) {
 	}
 
 	// pull: fast-forward only
-	res, err = f.node.gitOp(ctx, f.local, "pull")
+	res, err = scan.GitOp(ctx, paneRepository{gitopsService(f.node)}, f.local, "pull")
 	if err != nil || res.Outcome != proto.GitOutcomePulled || res.Message != "Pulled the latest commits" {
 		t.Fatalf("pull = %+v, %v", res, err)
 	}
-	if res, err = f.node.gitOp(ctx, f.local, "pull"); err != nil || res.Outcome != proto.GitOutcomeUpToDate {
+	if res, err = scan.GitOp(ctx, paneRepository{gitopsService(f.node)}, f.local, "pull"); err != nil || res.Outcome != proto.GitOutcomeUpToDate {
 		t.Errorf("second pull = %+v, %v", res, err)
 	}
 
 	// push: nothing to send, then one commit to its upstream
-	if res, err = f.node.gitOp(ctx, f.local, "push"); err != nil || res.Outcome != proto.GitOutcomeNothingToPush {
+	if res, err = scan.GitOp(ctx, paneRepository{gitopsService(f.node)}, f.local, "push"); err != nil || res.Outcome != proto.GitOutcomeNothingToPush {
 		t.Errorf("push of nothing = %+v, %v", res, err)
 	}
 	f.commit(t, f.local, "local.txt", "mine\n")
-	if res, err = f.node.gitOp(ctx, f.local, "push"); err != nil || res.Outcome != proto.GitOutcomePushed {
+	if res, err = scan.GitOp(ctx, paneRepository{gitopsService(f.node)}, f.local, "push"); err != nil || res.Outcome != proto.GitOutcomePushed {
 		t.Fatalf("push = %+v, %v", res, err)
 	}
 	if runPullGit(t, f.local, "rev-parse", "HEAD") != runPullGit(t, f.seed, "ls-remote", "origin", "refs/heads/main")[:40] {
@@ -284,9 +285,9 @@ func TestGitOpsNeverForce(t *testing.T) {
 	f.commit(t, f.local, "other.txt", "diverged\n")
 	runPullGit(t, f.local, "config", "remote.origin.push", "+refs/heads/*:refs/heads/*")
 	remoteBefore := runPullGit(t, f.seed, "ls-remote", "origin", "refs/heads/main")
-	if _, err = f.node.gitOp(ctx, f.local, "push"); err == nil {
+	if _, err = scan.GitOp(ctx, paneRepository{gitopsService(f.node)}, f.local, "push"); err == nil {
 		t.Fatal("a diverged push went through")
-	} else if refusalCode(err) != gitOpPushRejected || !strings.Contains(err.Error(), "rejected") {
+	} else if refusalCode(err) != scan.GitOpPushRejected || !strings.Contains(err.Error(), "rejected") {
 		t.Errorf("a diverged push = %v", err)
 	}
 	if got := runPullGit(t, f.seed, "ls-remote", "origin", "refs/heads/main"); got != remoteBefore {
@@ -313,7 +314,7 @@ func TestGitUpstreamGone(t *testing.T) {
 	if st.Upstream != "origin/feature" || !st.Gone || st.Ahead != 0 || st.Behind != 0 {
 		t.Fatalf("status = upstream %q gone %v ahead %d behind %d", st.Upstream, st.Gone, st.Ahead, st.Behind)
 	}
-	res, err := f.node.gitOp(ctx, f.local, "push")
+	res, err := scan.GitOp(ctx, paneRepository{gitopsService(f.node)}, f.local, "push")
 	if err != nil || res.Outcome != proto.GitOutcomePushed {
 		t.Fatalf("push = %+v, %v", res, err)
 	}
@@ -360,14 +361,14 @@ func TestGitOpsRefuse(t *testing.T) {
 	ctx := context.Background()
 	plain := t.TempDir()
 	for _, op := range []string{"fetch", "pull", "push"} {
-		if _, err := f.node.gitOp(ctx, plain, op); refusalCode(err) != gitOpNotRepo {
+		if _, err := scan.GitOp(ctx, paneRepository{gitopsService(f.node)}, plain, op); refusalCode(err) != scan.GitOpNotRepo {
 			t.Errorf("%s outside a repository: %v", op, err)
 		}
 	}
-	if _, err := f.node.gitOp(ctx, "", "fetch"); err == nil {
+	if _, err := scan.GitOp(ctx, paneRepository{gitopsService(f.node)}, "", "fetch"); err == nil {
 		t.Error("no directory accepted")
 	}
-	if _, err := f.node.gitOp(ctx, f.local, "reset"); err == nil {
+	if _, err := scan.GitOp(ctx, paneRepository{gitopsService(f.node)}, f.local, "reset"); err == nil {
 		t.Error("an unknown op accepted")
 	}
 	// a dirty tree is not pulled over
@@ -375,28 +376,28 @@ func TestGitOpsRefuse(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.local, "app.txt"), []byte("dirty\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.node.gitOp(ctx, f.local, "pull"); refusalCode(err) != gitOpUncommitted {
+	if _, err := scan.GitOp(ctx, paneRepository{gitopsService(f.node)}, f.local, "pull"); refusalCode(err) != scan.GitOpUncommitted {
 		t.Errorf("pulled over uncommitted changes: %v", err)
 	}
 	// a detached HEAD cannot be pushed
 	runPullGit(t, f.local, "checkout", "--", "app.txt")
 	runPullGit(t, f.local, "checkout", "--detach")
-	if _, err := f.node.gitOp(ctx, f.local, "push"); refusalCode(err) != gitOpDetached {
+	if _, err := scan.GitOp(ctx, paneRepository{gitopsService(f.node)}, f.local, "push"); refusalCode(err) != scan.GitOpDetached {
 		t.Errorf("pushed a detached HEAD: %v", err)
 	}
 	// a branch with no upstream is neither pushed nor pulled
 	runPullGit(t, f.local, "switch", "-q", "-c", "alone")
 	for _, op := range []string{"push", "pull"} {
-		if _, err := f.node.gitOp(ctx, f.local, op); refusalCode(err) != gitOpNoUpstream {
+		if _, err := scan.GitOp(ctx, paneRepository{gitopsService(f.node)}, f.local, op); refusalCode(err) != scan.GitOpNoUpstream {
 			t.Errorf("%s with no upstream: %v", op, err)
 		}
 	}
 	// a remote that cannot be reached: git's own words, under its code
 	runPullGit(t, f.local, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "gone.git"))
-	if _, err := f.node.gitOp(ctx, f.local, "fetch"); refusalCode(err) != gitOpFetchFailed || !strings.Contains(err.Error(), "git fetch:") {
+	if _, err := scan.GitOp(ctx, paneRepository{gitopsService(f.node)}, f.local, "fetch"); refusalCode(err) != scan.GitOpFetchFailed || !strings.Contains(err.Error(), "git fetch:") {
 		t.Errorf("fetch from a missing remote: %v", err)
 	}
-	if _, err := f.node.gitOp(ctx, "", "fetch"); refusalCode(err) != gitOpNoDirectory {
+	if _, err := scan.GitOp(ctx, paneRepository{gitopsService(f.node)}, "", "fetch"); refusalCode(err) != scan.GitOpNoDirectory {
 		t.Errorf("no directory: %v", err)
 	}
 }
@@ -408,7 +409,7 @@ func TestPanesGitUsesTheListedDirectory(t *testing.T) {
 	for _, p := range []map[string]any{
 		{"pane": "w1:p2", "op": "fetch", "cwd": "/etc"}, {"workspace_id": "w1", "op": "fetch", "cwd": "/etc"},
 	} {
-		if _, err := request(t, n, "panes.git", p); refusalCode(err) != gitOpNotRepo {
+		if _, err := request(t, n, "panes.git", p); refusalCode(err) != scan.GitOpNotRepo {
 			t.Errorf("%v in %s: %v", p, cwd, err)
 		}
 	}

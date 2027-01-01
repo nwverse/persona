@@ -3,6 +3,7 @@ package models
 import (
 	"context"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -22,12 +23,12 @@ func (c *Component) MainDefaultExecution(ctx context.Context, machine, session s
 	}
 	source, known := c.host.Session(ctx, machine, session)
 	if !known {
-		return c.host.LogicalRefusal(ctx, "unavailable")
+		return conversationhistory.LogicalRefusal(ctx, "unavailable")
 	}
 	current := AssistantKind(source.Agent)
 	target := AssistantKind(c.LauncherAgent(ctx, machine, launcher))
 	if current != "" && target != "" && current != target {
-		return c.host.LogicalRefusal(ctx, "explicit_switch_required")
+		return conversationhistory.LogicalRefusal(ctx, "explicit_switch_required")
 	}
 	return c.host.LogicalAdapterPick(ctx, machine, source, launcher)
 }

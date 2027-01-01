@@ -12,7 +12,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -25,52 +24,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The process-wide no-real-herdr default for launchHerdr and herdr.ReportSeq lives in the untagged
-// testkit_node_shard_test.go init so every shard binary gets it; tests of starting replace launchHerdr (withLaunchHerdr).
-
-// Down, installed and allowed: the server is started once, from the login shell's herdr, and the call returns once
-// its socket answers — eight requests at once (a burst from the phone) still start one server.
-func TestEnsureHerdrStartsOneServer(t *testing.T) {
-	n, sock := downHerdrNode(t)
-	fl := &fakeLaunch{gate: make(chan struct{})}
-	withLaunchHerdr(t, fl)
-	t.Cleanup(func() {
-		select {
-		case <-fl.gate:
-		default:
-			close(fl.gate)
-		}
-	})
-	var wg sync.WaitGroup
-	errs := make([]error, 8)
-	for i := range errs {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			errs[i] = n.ensureHerdr(context.Background(), "test")
-		}()
-	}
-	waitWithin(t, 5*time.Second, "the one server start shared by concurrent callers", func() bool {
-		return fl.starts.Load() == 1
-	})
-	close(fl.gate)
-	wg.Wait()
-	for i, err := range errs {
-		if err != nil {
-			t.Errorf("call %d: %v", i, err)
-		}
-	}
-	if got := fl.starts.Load(); got != 1 {
-		t.Fatalf("%d servers started, want 1", got)
-	}
-	if fl.bins[0] != "/opt/test/bin/herdr" || !herdrAlive(context.Background(), sock) {
-		t.Fatalf("started %v; alive %v", fl.bins, herdrAlive(context.Background(), sock))
-	}
-	// Running now: the next request does not start another.
-	if err := n.ensureHerdr(context.Background(), "test"); err != nil || fl.starts.Load() != 1 {
-		t.Fatalf("again: %v, %d starts", err, fl.starts.Load())
-	}
-}
+// The process-wide no-real-herdr default for termherdr.LaunchProcess and herdr.ReportSeq lives in the untagged
+// testkit_node_shard_test.go init so every shard binary gets it; tests of starting replace termherdr.LaunchProcess (withLaunchHerdr).
 
 // A herdr that answers is left alone; so is a machine whose engine is not classic herdr (Herdr App's herdr-core has its
 // own lifecycle), and one where the user turned starting off — then a `herdr server stop` stays stopped.
@@ -157,8 +112,8 @@ func TestEnsureHerdrNotInstalled(t *testing.T) {
 	n, _ := downHerdrNode(t)
 	fl := &fakeLaunch{}
 	withLaunchHerdr(t, fl)
-	findHerdr = func(context.Context, string) string { return "" }
-	if err := n.ensureHerdr(context.Background(), "test"); !errors.Is(err, errHerdrNotInstalled) || fl.starts.Load() != 0 {
+	termherdr.Find = func(context.Context, string) string { return "" }
+	if err := n.ensureHerdr(context.Background(), "test"); !errors.Is(err, termherdr.ErrNotInstalled) || fl.starts.Load() != 0 {
 		t.Fatalf("%v, %d starts", err, fl.starts.Load())
 	}
 	_, err := request(t, n, "session.start", map[string]any{"cwd": n.home})
@@ -202,7 +157,7 @@ func TestStartStartsHerdrFirst(t *testing.T) {
 		h.Client().Socket = down // herdr is not running…
 		fl := &fakeLaunch{}
 		withLaunchHerdr(t, fl)
-		launchHerdr = func(_ context.Context, _, sock string) (<-chan error, error) { // …until it is started: the fake
+		termherdr.LaunchProcess = func(_ context.Context, _, sock string) (<-chan error, error) { // …until it is started: the fake
 			fl.starts.Add(1)
 			return make(chan error), os.Symlink(real, sock)
 		}
@@ -262,8 +217,8 @@ func TestHerdrServerOfACustomDataDirIsItsOwn(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	if !herdrAlive(context.Background(), def.Socket) || herdrAlive(context.Background(), a.Socket) {
-		t.Fatalf("default alive %v, custom alive %v", herdrAlive(context.Background(), def.Socket), herdrAlive(context.Background(), a.Socket))
+	if !termherdr.Alive(context.Background(), def.Socket) || termherdr.Alive(context.Background(), a.Socket) {
+		t.Fatalf("default alive %v, custom alive %v", termherdr.Alive(context.Background(), def.Socket), termherdr.Alive(context.Background(), a.Socket))
 	}
 	// What the server of the custom directory starts with.
 	env := termherdr.WithSession(termherdr.ServerEnv(append(os.Environ(), "ANTHROPIC_API_KEY=sk-test"), "/bin/sh", nil), a.Session)
@@ -280,46 +235,13 @@ func TestHerdrServerOfACustomDataDirIsItsOwn(t *testing.T) {
 	}
 }
 
-// The node starting with herdr down starts it — after the hub said it may (node.configure), not before.
-func TestHerdrAtNodeStartWaitsForTheHub(t *testing.T) {
-	n, _ := downHerdrNode(t)
-	fl := &fakeLaunch{}
-	withLaunchHerdr(t, fl)
-	prev := termherdr.StartWait
-	termherdr.StartWait = time.Hour
-	t.Cleanup(func() { termherdr.StartWait = prev })
-	done := make(chan struct{})
-	go func() { n.herdrAtStart(context.Background()); close(done) }()
-	// A hub that never answers leaves the start blocked until its timeout; no fixed sleep is needed to check this.
-	select {
-	case <-done:
-		t.Fatal("herdrAtStart returned before the hub answered")
-	case <-time.After(time.Second):
-	}
-	if fl.starts.Load() != 0 {
-		t.Fatal("started before the hub said")
-	}
-	n.hstart.SetAutostart(false)
-	<-done
-	if fl.starts.Load() != 0 {
-		t.Fatal("started although turned off")
-	}
-
-	n2, _ := downHerdrNode(t)
-	termherdr.StartWait = 10 * time.Millisecond // an older hub never says: on
-	n2.herdrAtStart(context.Background())
-	if fl.starts.Load() != 1 {
-		t.Fatalf("%d starts", fl.starts.Load())
-	}
-}
-
 // The resume command herdr runs for a Persona-started Claude: herdr told it is Claude (HERDR_AGENT, as at the start),
 // the launcher and Persona's flags, quoted without apostrophes (herdr refuses them), never a bare `claude --resume`.
 func TestClaudeResumeArgv(t *testing.T) {
 	n, home := testNode(t)
 	n.dir, n.bin = filepath.Join(home, ".persona"), "/Users/me/.persona/bin/personad"
 	n.setManaged([]proto.ManagedLauncher{{Name: "work_gw", BaseURL: "https://gateway.example.com", Model: "m"}})
-	argv, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "work_gw", Settings: "/Users/me/.persona/launcher-settings/work_gw.json",
+	argv, ok := n.claudeResumeArgv(termherdr.Launch{Launcher: "work_gw", Settings: "/Users/me/.persona/launcher-settings/work_gw.json",
 		Model: "opus[1m]", Hooks: "/Users/me/my hooks"}, startID)
 	want := inAgentEnv(n.dir, "HERDR_AGENT=claude /Users/me/.persona/bin/personad launch work_gw --resume "+startID+
 		" --settings /Users/me/.persona/launcher-settings/work_gw.json --mcp-config "+filepath.Join(n.dir, "mcp.json")+
@@ -337,18 +259,18 @@ func TestClaudeResumeArgv(t *testing.T) {
 		}
 	}
 	// A path with an apostrophe cannot be said: no resume command (and the start is not failed for it).
-	if _, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude", Settings: "/Users/me/it's/s.json"}, startID); ok {
+	if _, ok := n.claudeResumeArgv(termherdr.Launch{Launcher: "claude", Settings: "/Users/me/it's/s.json"}, startID); ok {
 		t.Fatal("apostrophe accepted")
 	}
 	// Neither can a control character (herdr: invalid_resume_argv) nor a command over herdr's 8 KiB.
-	if _, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude", Settings: "/Users/me/a\nb/s.json"}, startID); ok {
+	if _, ok := n.claudeResumeArgv(termherdr.Launch{Launcher: "claude", Settings: "/Users/me/a\nb/s.json"}, startID); ok {
 		t.Fatal("control character accepted")
 	}
-	if _, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude", Model: strings.Repeat("m", termherdr.MaxResumeArgv)}, startID); ok {
+	if _, ok := n.claudeResumeArgv(termherdr.Launch{Launcher: "claude", Model: strings.Repeat("m", termherdr.MaxResumeArgv)}, startID); ok {
 		t.Fatal("over 8 KiB accepted")
 	}
 	// A shell-function launcher that passes its own --settings (a gateway's): the launcher, its flags and Persona's.
-	if argv, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "super_relay", Settings: "/Users/me/.config/gw/super-relay.settings.json",
+	if argv, ok := n.claudeResumeArgv(termherdr.Launch{Launcher: "super_relay", Settings: "/Users/me/.config/gw/super-relay.settings.json",
 		Model: "opus"}, startID); !ok || argv[1] != inAgentEnv(n.dir, "HERDR_AGENT=claude super_relay --resume "+startID+
 		" --settings /Users/me/.config/gw/super-relay.settings.json --mcp-config "+filepath.Join(n.dir, "mcp.json")+
 		" --allowedTools "+ownToolsRule+" --model opus", dquote) {
@@ -357,7 +279,7 @@ func TestClaudeResumeArgv(t *testing.T) {
 	// claude_start_dir (#1459) stays in the command: "$HOME" expands in the restored pane's shell.
 	d := "~/.claude-work"
 	n.claudeStartDir.Store(&d)
-	if argv, _ := n.claudeResumeArgv(claudeLaunch{Launcher: "claude"}, startID); !strings.HasPrefix(argv[1],
+	if argv, _ := n.claudeResumeArgv(termherdr.Launch{Launcher: "claude"}, startID); !strings.HasPrefix(argv[1],
 		inAgentEnv(n.dir, `HERDR_AGENT=claude CLAUDE_CONFIG_DIR="$HOME"/.claude-work claude --resume `+startID, dquote)) {
 		t.Fatalf("argv %q", argv)
 	}
@@ -390,7 +312,7 @@ func TestClaudeResumeArgv(t *testing.T) {
 func TestPersonaClaudeIsNotResumedBare(t *testing.T) {
 	n, f, home := herdrNode(t)
 	launch := n.hosts.Get(host.Herdr).(*herdrHost)
-	spec := claudeLaunch{Launcher: "work_claude", Settings: filepath.Join(personaDir(home), "claude-settings.json")}
+	spec := termherdr.Launch{Launcher: "work_claude", Settings: filepath.Join(personaDir(home), "claude-settings.json")}
 	n.holdResume(context.Background(), launch, "w1:p2", startID, spec)
 	cmd := func(id string) string { return resumeCmd("work_claude", "--resume "+id, personaDir(home)) }
 	held := resumeHeld("w1:p2", startID, cmd(startID))
@@ -448,7 +370,7 @@ func TestRunningPersonaClaudeGetsItsResumeCommand(t *testing.T) {
 func TestPersonaClaudeResumeFollowsANewHerdrServer(t *testing.T) {
 	n, f, home := herdrNode(t)
 	launch := n.hosts.Get(host.Herdr).(*herdrHost)
-	spec := claudeLaunch{Launcher: "work_claude", Settings: filepath.Join(personaDir(home), "claude-settings.json")}
+	spec := termherdr.Launch{Launcher: "work_claude", Settings: filepath.Join(personaDir(home), "claude-settings.json")}
 	n.holdResume(context.Background(), launch, "w1:p2", startID, spec)
 	f.reply("session.snapshot", snapshot(nil, nil, []any{claudeAgent(startID, proto.StatusIdle, "w1:p2", "w1:t2", "w1", home, "")}, nil))
 	f.reset()
@@ -486,7 +408,7 @@ func TestResumeCommandOnAHerdrThatDropsIt(t *testing.T) {
 	n.logger = log.New(&logs, "", 0)
 	f.reply("ping", map[string]any{"version": "0.9.1"})
 	launch := n.hosts.Get(host.Herdr).(*herdrHost)
-	spec := claudeLaunch{Launcher: "work_claude", Settings: filepath.Join(personaDir(home), "claude-settings.json")}
+	spec := termherdr.Launch{Launcher: "work_claude", Settings: filepath.Join(personaDir(home), "claude-settings.json")}
 	n.holdResume(context.Background(), launch, "w1:p2", startID, spec)
 	n.holdResume(context.Background(), launch, "w1:p3", sidB, spec)
 	if got := f.trace("pane.report_agent_session", "pane.clear_agent_authority", "pane.report_agent"); len(got) != 0 {
@@ -560,13 +482,13 @@ func TestHerdrServerStatusChecksStartWithoutLaunching(t *testing.T) {
 		}
 	}
 	check(false) // stopped but installed and allowed to start
-	findHerdr = func(context.Context, string) string { return "" }
+	termherdr.Find = func(context.Context, string) string { return "" }
 	check(true)
 	if _, err := request(t, n, "node.configure", map[string]any{"herdr_autoinstall": true}); err != nil {
 		t.Fatal(err)
 	}
 	check(false)
-	n.hstart.SetAutostart(false)
+	n.Server.Configure(proto.Bool(false), nil)
 	check(true)
 	_ = os.MkdirAll(filepath.Dir(sock), 0o700)
 	serveSocket(t, sock)

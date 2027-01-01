@@ -157,7 +157,7 @@ func (n *Node) worktreeDelete(ctx context.Context, kind, id string, raw json.Raw
 
 func (n *Node) reconcileComposerDeletion(ctx context.Context, w orcahost.Worktree) proto.WorktreeDeleteResult {
 	res := proto.WorktreeDeleteResult{WorkspaceID: proto.PaneWorkspaceID(w.WorktreeID), State: proto.WorktreeDeleteResultStateUnknown}
-	h, err := n.hostOfKind("orca")
+	h, err := n.browser().HostOfKind("orca", n.defaultKind)
 	if err != nil {
 		return res
 	}

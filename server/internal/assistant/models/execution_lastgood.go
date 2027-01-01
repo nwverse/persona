@@ -120,7 +120,7 @@ func (c *Component) KeepLastGood(ctx context.Context, sid string, g proto.LastGo
 // without an error on a launcher.
 func (c *Component) LastGoodTurnSettled(ctx context.Context, machine, sid string) {
 	sess, ok := c.host.NodeSession(machine, sid)
-	if !c.host.FleetOn() {
+	if !c.fleetOn() {
 		sess, ok = c.host.Session(ctx, machine, sid)
 	}
 	if !ok || sess.Launcher == "" || sess.TurnError != "" || proto.IsExternalLauncher(sess.Launcher) {

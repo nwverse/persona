@@ -56,6 +56,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/spacedoc/spacedocadapt"
 	"github.com/nwverse/persona/server/internal/workspaceboard"
+	"github.com/nwverse/persona/server/internal/workspaceboard/boardstore"
 )
 
 const (
@@ -3382,7 +3383,7 @@ func (s *memoryBoardStore) SaveWorkspaceBoard(_ context.Context, expected int64,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.state.Revision != expected {
-		return workspaceboard.State{}, db.ErrWorkspaceBoardConflict
+		return workspaceboard.State{}, boardstore.ErrWorkspaceBoardConflict
 	}
 	next.Revision = expected + 1
 	s.state = next
@@ -3392,14 +3393,13 @@ func (s *memoryBoardStore) SaveWorkspaceBoard(_ context.Context, expected int64,
 func (s *memoryBoardStore) ListWorkspaceSnapshots(context.Context) ([]db.WorkspaceSnapshotRow, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := []db.WorkspaceSnapshotRow{}
+	out := make([]db.WorkspaceSnapshotRow, 0, len(s.snapshots))
 	for _, v := range s.snapshots {
 		v.Data = append([]byte(nil), v.Data...)
 		out = append(out, v)
 	}
 	return out, nil
 }
-
 func (s *memoryBoardStore) SaveWorkspaceSnapshot(_ context.Context, mid string, data json.RawMessage) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

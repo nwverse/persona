@@ -95,8 +95,10 @@ type machinePortDeps struct {
 	ScreenKeepAwake func() bool
 	// OffersScreenLink reports whether the request offered the screen-link subprotocol.
 	OffersScreenLink func(r *http.Request) bool
+	// OffersPortHalfClose reports whether the request offered directional write-EOF over WebSocket.
+	OffersPortHalfClose func(r *http.Request) bool
 	// Bridge upgrades the request and pumps it against the opened stream on mux.
-	Bridge func(w http.ResponseWriter, r *http.Request, mux *streams.Mux, id string, link bool)
+	Bridge func(w http.ResponseWriter, r *http.Request, mux *streams.Mux, id string, link, halfClose bool)
 }
 
 // RegisterMachinePortRoutes mounts the four port and live-screen routes on the protected app api
@@ -215,6 +217,9 @@ func MachinePortConnect(w http.ResponseWriter, r *http.Request, d MachinePortDep
 			dial.Attach = dial.Link && r.URL.Query().Get("attach") == "1"
 		}
 	}
+	if !dial.Link && d.OffersPortHalfClose != nil && d.OffersPortHalfClose(r) {
+		dial.StreamVersion = devicewire.PortStreamHalfCloseV1
+	}
 	res, err := m.DialPort(dctx, mux, dial)
 	cancel()
 	if err != nil {
@@ -230,7 +235,9 @@ func MachinePortConnect(w http.ResponseWriter, r *http.Request, d MachinePortDep
 		d.CallErr(w, clientReq, err)
 		return
 	}
-	d.Bridge(w, r, mux, id, dial.Link && res.Link == 1)
+	link := dial.Link && res.Link == 1
+	halfClose := !link && dial.StreamVersion == devicewire.PortStreamHalfCloseV1 && res.StreamVersion == devicewire.PortStreamHalfCloseV1
+	d.Bridge(w, r, mux, id, link, halfClose)
 }
 
 // MachineScreenVideoConnect is GET …/screen/video/connect?pair=…: a binary WebSocket carrying the
@@ -305,7 +312,7 @@ func MachineScreenVideoConnect(w http.ResponseWriter, r *http.Request, d Machine
 		d.CallErr(w, clientReq, err)
 		return
 	}
-	d.Bridge(w, r, mux, id, link && linkReply == 1)
+	d.Bridge(w, r, mux, id, link && linkReply == 1, false)
 }
 
 // screenRefusalStatus is the HTTP status for a node's screen.dial refusal, 0 for any other error.
