@@ -13,13 +13,15 @@ import (
 // A project's code directories (Project.Dirs) are "<machine>:<path>" entries, the path in its machine's own syntax. An
 // entry without a machine holds on every one.
 
-// splitProjectDir is an entry's machine and path, cleaned; an empty path names no directory. A drive's colon ends no
-// machine: C:\code, c:\code and C:/code are Windows paths without one. Only c:/code is not: it is /code on a machine c.
+// splitProjectDir is an entry's machine and path, cleaned; an empty path names no directory. A colon ends a machine only
+// before the path: /code/a:b has none, and neither have the Windows paths C:\code, c:\code and C:/code. Only c:/code is
+// not one of them: it is /code on a machine c.
 func splitProjectDir(entry string) (machine, dir string) {
-	machine, dir, ok := strings.Cut(strings.TrimSpace(entry), ":")
+	entry = strings.TrimSpace(entry)
+	machine, dir, ok := strings.Cut(entry, ":")
 	machine, dir = strings.TrimSpace(machine), strings.TrimSpace(dir)
-	if !ok {
-		machine, dir = "", machine
+	if !ok || strings.ContainsAny(machine, `/\`) {
+		machine, dir = "", entry
 	} else if whole := machine + ":" + dir; proto.WindowsPath(whole) && (strings.HasPrefix(dir, `\`) || machine[0] < 'a') {
 		machine, dir = "", whole
 	}

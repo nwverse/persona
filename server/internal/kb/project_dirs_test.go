@@ -25,6 +25,9 @@ func TestSplitProjectDir(t *testing.T) {
 		"c:/code":           {"c", "/code"},
 		"box: /code/./app/": {"box", "/code/app"},
 		"/code":             {"", "/code"},
+		"/code/a:b":         {"", "/code/a:b"}, // this and the next: found by TestRapidProjectDir…
+		"/0 :0":             {"", "/0 :0"},
+		"box:/code/a:b":     {"box", "/code/a:b"},
 		`\\server\share\a`:  {"", `\\server\share\a`},
 		"C:":                {"C", ""},
 		":":                 {"", ""},
@@ -116,6 +119,8 @@ func TestProjectsForDir(t *testing.T) {
 		{"C:/Code", `c:\code\sub`, true},
 		{"C:/Code", "/Code/sub", false},
 		{"m:/repo", "/repo/subpkg", false},
+		{"/code/a:b", "/code/a:b/src", true},
+		{"/code/a:b", "b/src", false},
 		{"box:/", `C:\code`, false},
 
 		// Names that only look like Persona's stay the repository's own.
