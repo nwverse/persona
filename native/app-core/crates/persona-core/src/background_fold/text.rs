@@ -74,7 +74,11 @@ fn cut_off(text: &str) -> bool {
         "Login reached its time limit ·",
         "Request rejected (429) · upstream account quota usage limit has been reached; an account becomes available again at ",
     ];
-    if PREFIXES.iter().any(|prefix| text.starts_with(prefix)) || usage_limit(text) || context_overflow(text) {
+    if PREFIXES.iter().any(|prefix| text.starts_with(prefix))
+        || usage_limit(text)
+        || context_overflow(text)
+        || media_budget(text)
+    {
         return true;
     }
     if let Some(rest) = text.strip_prefix("The '")
@@ -147,4 +151,44 @@ fn context_overflow(text: &str) -> bool {
             .or_else(|| tail.strip_prefix(" - "))
             .or_else(|| tail.trim_start().strip_prefix('('))
             .is_some_and(|s| !s.is_empty() && !s.starts_with(char::is_whitespace) && !s.contains(['\r', '\n']))
+}
+
+// assistantwire.InlineMediaBudgetCanonicalLine: a runtime prefix and a budget error in
+// the remaining text. A bare explanation or a quote later in the answer is not enough.
+fn media_budget(text: &str) -> bool {
+    let text = text.strip_prefix(API_NOTICE).unwrap_or(text).trim();
+    const REQUEST: &str = "request inline media budget exceeded";
+    if !["pre-invocation hook:", "resolving message[", "mediaresolve:", REQUEST]
+        .iter()
+        .any(|prefix| starts_ascii(text, prefix))
+        || text.contains('\n')
+    {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    let budget = |s: &str| s.contains("inline media budget exceeded") || s.contains("request media exceeds limit");
+    if let Some(rest) = lower.strip_prefix(REQUEST) {
+        return !rest
+            .as_bytes()
+            .first()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            && budget(rest);
+    }
+    let Some((prefix, rest)) = lower.split_once("mediaresolve:") else {
+        return false;
+    };
+    let prefix = prefix.trim_end();
+    if let Some(hook) = prefix.strip_prefix("pre-invocation hook:") {
+        return hook.ends_with(':') && budget(rest);
+    }
+    let resolved = prefix
+        .strip_prefix("resolving message[")
+        .and_then(|s| s.split_once(']'))
+        .is_some_and(|(index, suffix)| {
+            !index.is_empty()
+                && index.bytes().all(|c| c.is_ascii_digit())
+                && suffix.starts_with(char::is_whitespace)
+                && suffix.trim_start() == "media:"
+        });
+    (prefix.is_empty() || resolved) && budget(rest)
 }

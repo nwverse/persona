@@ -7,6 +7,8 @@ use serde::Deserialize;
 
 pub(super) struct Call<'a> {
     name: &'a str,
+    urgent: bool,
+    action: bool,
     input: &'a Value,
     incomplete: bool,
 }
@@ -21,6 +23,23 @@ fn bare(name: &str) -> &str {
     name
 }
 
+// Unlike a failed shell command, these outcomes need an intact action receipt. The hub
+// checks generic approval names as written (or the inner dispatch name), before the error flag.
+fn approval(name: &str) -> bool {
+    matches!(name, "approve" | "ui_confirm" | "request_plan" | "plan_start")
+        || name.contains("approval")
+        || name.contains("decision")
+}
+
+fn clipped(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields.contains_key("zz_persona_clipped") || fields.values().any(clipped),
+        Value::Array(values) => values.iter().any(clipped),
+        Value::String(s) => s == "zz_persona_clipped",
+        _ => false,
+    }
+}
+
 impl<'a> Call<'a> {
     pub(super) fn read(item: &'a Item) -> Result<Self, &'static str> {
         let name = item
@@ -28,9 +47,12 @@ impl<'a> Call<'a> {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .ok_or("missing tool name")?;
+        // isUrgentCallTool receives the outer name only, unlike the review/finish readers.
+        let urgent = name == "urgent_call";
+        let mut action = approval(name);
         let mut name = bare(name);
         let mut input = item.tool_input.as_ref().unwrap_or(&Value::Null);
-        let mut incomplete = item.incomplete() || input.get("zz_persona_clipped").is_some();
+        let incomplete = item.incomplete() || clipped(input);
         if matches!(name, "persona_tool_call" | "persona_call") {
             let envelope = input.as_object().ok_or("invalid tool envelope")?;
             if envelope.keys().any(|s| {
@@ -39,29 +61,23 @@ impl<'a> Call<'a> {
             }) {
                 return Err("unexpected tool envelope field");
             }
-            name = bare(
-                input["name"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or("invalid inner tool")?,
-            );
+            let inner = input["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("invalid inner tool")?;
+            action |= approval(inner);
+            name = bare(inner);
             input = &input["arguments"];
             if !(input.is_null() || input.is_object()) || matches!(name, "persona_tool_call" | "persona_call") {
                 return Err("invalid inner call");
             }
-            incomplete |= input.get("zz_persona_clipped").is_some();
         }
-        if item.tool_input.as_ref().is_some_and(|v| !v.is_object())
-            && matches!(
-                name,
-                "task_review" | "supervision_finish" | "interaction_answer" | "notify_user" | "schedule_run_quiet"
-            )
-        {
-            return Err("invalid tool arguments");
-        }
+        action |= matches!(name, "task_review" | "ask_user" | "ask_escalate" | "task_plan");
         Ok(Self {
             name,
+            urgent,
+            action,
             input,
             incomplete,
         })
@@ -72,7 +88,7 @@ impl<'a> Call<'a> {
     }
 
     pub(super) fn observe(&self, facts: &mut Evidence) {
-        if self.name == "urgent_call" {
+        if self.urgent {
             facts.block(Lock::FailureOrAlert);
         } else if self.input["owner_quote"].as_str().is_some_and(|s| !s.trim().is_empty())
             || self.name == "supervision_finish" && self.input["visibility"] == "user"
@@ -87,9 +103,7 @@ impl<'a> Call<'a> {
         let failed = result.is_error == Some(true);
         let incomplete = self.incomplete || result.incomplete();
         facts.promoted_or_failed |= failed;
-        if matches!(self.name, "task_review" | "ask_user" | "ask_escalate" | "task_plan")
-            && (incomplete || result.text().contains("\"zz_persona_clipped\""))
-        {
+        if self.action && (incomplete || result.text().contains("\"zz_persona_clipped\"")) {
             facts.block(Lock::Unknown);
             facts.promoted_or_failed = true;
             return;
@@ -118,7 +132,7 @@ impl<'a> Call<'a> {
             _ if failed => (), // A failed tool is not a failed turn.
             "task_review" => self.review(body, facts),
             "notify_user" if self.input["push_level"] != "P1" => facts.block(Lock::Pending),
-            "ask_escalate" if !serde_json::from_str::<Record<Escalation>>(body).is_ok_and(|r| r.background) => {
+            "ask_escalate" if !internal_escalation(body) => {
                 facts.block(Lock::Pending);
                 facts.promoted_or_failed = true;
             }
@@ -127,7 +141,7 @@ impl<'a> Call<'a> {
     }
 
     fn review(&self, body: &str, facts: &mut Evidence) {
-        let receipt = serde_json::from_str::<Value>(body).unwrap_or_default();
+        let receipt = strict_receipt(body).unwrap_or_default();
         let escalated = receipt["needs_user"] == true
             || receipt["owner_action"] == true
             || receipt["verdict"] == "needs_user"
@@ -144,8 +158,7 @@ impl<'a> Call<'a> {
                 if !matches!(self.input["user_check"], Value::Bool(_) | Value::Null) {
                     facts.block(Lock::Unknown);
                 }
-                facts.promoted_or_failed |=
-                    receipt["background"] != true || receipt.get("error").is_some_and(|v| v != "");
+                facts.promoted_or_failed |= receipt["background"] != true || !no_error(&receipt);
             }
             Some("parked" | "rework") if !escalated => (),
             Some("needs_user" | "parked" | "rework") => facts.block(Lock::Pending),
@@ -162,14 +175,6 @@ struct Finish {
     noop: bool,
     #[serde(default)]
     downgraded: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Escalation {
-    background: bool,
-    #[serde(rename = "message")]
-    _message: Option<String>,
 }
 
 // Runtime timestamps wrap the receipt. Do not treat an embedded JSON example as a receipt.
@@ -189,30 +194,85 @@ fn receipt_body(mut text: &str) -> &str {
             .or_else(|| text.strip_prefix("Output:\r\n"))
             .unwrap_or(text);
     }
-    text.trim()
+    text
+}
+
+// Successful close receipts must be whole objects. In particular, deserializing to Value first
+// would lose duplicate keys, including unknown ones that a future peer might act on.
+fn strict_receipt(body: &str) -> Option<Value> {
+    struct Fields;
+    impl<'de> serde::de::Visitor<'de> for Fields {
+        type Value = Value;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a receipt object with unique keys")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            let mut fields = serde_json::Map::new();
+            while let Some((k, v)) = map.next_entry::<String, Value>()? {
+                if fields.insert(k, v).is_some() {
+                    return Err(serde::de::Error::custom("duplicate receipt key"));
+                }
+            }
+            Ok(Value::Object(fields))
+        }
+    }
+    use serde::Deserializer;
+    let mut decoder = serde_json::Deserializer::from_str(body);
+    let value = decoder.deserialize_map(Fields).ok()?;
+    decoder.end().ok()?;
+    Some(value)
+}
+
+fn no_error(receipt: &Value) -> bool {
+    receipt
+        .get("error")
+        .is_none_or(|v| v.as_str().is_some_and(|s| s.trim().is_empty()))
 }
 
 fn quiet_receipt(body: &str) -> bool {
-    #[derive(Deserialize)]
-    struct Quiet {
-        quiet: bool,
-        #[serde(default)]
-        error: String,
-        #[serde(default = "yes")]
-        ok: bool,
-        #[serde(default = "status_ok")]
-        status: String,
-    }
-    fn yes() -> bool {
-        true
-    }
-    fn status_ok() -> String {
-        "ok".into()
-    }
-    serde_json::from_str::<Record<Quiet>>(body).is_ok_and(|r| {
-        r.quiet
-            && r.ok
-            && r.error.trim().is_empty()
-            && matches!(r.status.trim().to_ascii_lowercase().as_str(), "ok" | "quiet")
+    strict_receipt(body).is_some_and(|r| {
+        r["quiet"] == true
+            && no_error(&r)
+            && r.get("ok").is_none_or(|ok| ok == true)
+            && r.get("status").is_none_or(|v| {
+                v.as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("ok") || s.trim().eq_ignore_ascii_case("quiet"))
+            })
     })
+}
+
+// Historical receipts predate the structured background flag. Match the entire sentence, not
+// just the phrase: an appended owner request must never count as an internal escalation.
+fn internal_escalation(body: &str) -> bool {
+    if body.trim_start().starts_with('{') {
+        return strict_receipt(body).is_some_and(|r| {
+            r["background"] == true
+                && r.as_object().is_some_and(|fields| {
+                    fields
+                        .iter()
+                        .all(|(k, v)| k == "background" || (k == "message" && v.is_string()))
+                })
+        });
+    }
+    let valid = |s: &str, delimiter| !s.is_empty() && !s.contains(delimiter) && !s.contains(char::is_whitespace);
+    if let Some(id) = body
+        .strip_prefix("The card went one level up its custody chain, to ")
+        .and_then(|s| s.strip_suffix('.'))
+    {
+        return valid(id, '.');
+    }
+    let Some((count, rest)) = body.split_once(" card(s) of task ") else {
+        return false;
+    };
+    let Some((task, rest)) = rest.split_once(" went one level up, to ") else {
+        return false;
+    };
+    let Some(chat) = rest.strip_suffix(", with your reason; the owner is not asked. Tell the main conversation how it ends with conversation_send when that matters.") else { return false };
+    !count.is_empty()
+        && !count.starts_with('0')
+        && count.bytes().all(|c| c.is_ascii_digit())
+        && valid(task, ',')
+        && valid(chat, ',')
 }

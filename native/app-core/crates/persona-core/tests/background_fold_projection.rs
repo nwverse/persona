@@ -287,6 +287,7 @@ fn receipts_can_close_prose_but_unrelated_tools_cannot_silence_a_failure() {
         (r#"{"quiet":true,"ok":false}"#, false),
         (r#"{"quiet":true,"error":"unavailable"}"#, false),
         (r#"{"quiet":true,"quiet":true}"#, false),
+        (r#"{"quiet":true,"extra":1,"extra":2}"#, false),
         (r#"Output: {"quiet":true}"#, false),
     ] {
         let input = round(
@@ -363,6 +364,21 @@ fn cutoffs_are_anchored_and_prose_is_not_an_error() {
             OWNER,
         ),
         ("Individual quota reached", FAILURE),
+        ("Request inline media budget exceeded: 26000000 > 25165824", OWNER),
+        (
+            "Request inline media budget exceeded: request media exceeds limit 25165824",
+            FAILURE,
+        ),
+        ("mediaresolve: inline media budget exceeded", FAILURE),
+        (
+            "resolving message[1] media: mediaresolve: request media exceeds limit 25165824",
+            FAILURE,
+        ),
+        (
+            "pre-invocation hook: context summarization: mediaresolve: request inline media budget exceeded",
+            FAILURE,
+        ),
+        ("I saw mediaresolve: request inline media budget exceeded", OWNER),
         ("API Error: 500", FAILURE),
         ("Please run /login · API Error: 403", FAILURE),
         ("The 'sample' model is not supported when using this account", FAILURE),
@@ -417,5 +433,124 @@ fn malformed_or_ambiguous_rounds_never_authorize_folding() {
         last["seq"] = json!(4);
         bad["items"].as_array_mut().unwrap().push(last);
         assert!(project_json(&bad.to_string()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn incomplete_actions_block_even_if_the_result_is_an_error() {
+    let mut checked = 0;
+    for tool in [
+        "task_review",
+        "ask_user",
+        "task_plan",
+        "ask_escalate",
+        "approval",
+        "approve",
+        "decision",
+        "ask_decision",
+        "ui_confirm",
+        "request_plan",
+        "plan_start",
+        "custom_decision",
+        "tool_approval",
+    ] {
+        for wrapped in [false, true] {
+            for clip in ["input", "stored", "output", "size"] {
+                let mut args = json!({"verdict":"accepted"});
+                if clip == "input" {
+                    args["extra"] = json!([{"zz_persona_clipped":true}]);
+                }
+                let mut action = if wrapped {
+                    call(
+                        "a",
+                        "mcp__persona__persona_tool_call",
+                        json!({"name":tool,"arguments":args}),
+                    )
+                } else {
+                    call("a", tool, args)
+                };
+                let mut receipt = result("a", "{}", true);
+                match clip {
+                    "stored" => action["stored"] = json!({"complete":false}),
+                    "output" => receipt["text"] = json!(r#"{"zz_persona_clipped":true}"#),
+                    "size" => receipt["full_size"] = json!(4096),
+                    _ => (),
+                }
+                check(&round("patrol", vec![action, receipt]), verdict(Some(UNKNOWN), None));
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 13 * 2 * 4);
+    for args in [
+        Value::Null,
+        json!([]),
+        json!(false),
+        json!("no verdict"),
+        json!({"verdict":"accepted", "details":{"zz_persona_clipped":true}}),
+    ] {
+        check(
+            &round(
+                "patrol",
+                vec![call("a", "mcp__persona__task_review", args), result("a", "{}", false)],
+            ),
+            verdict(Some(UNKNOWN), None),
+        );
+    }
+}
+
+#[test]
+fn a_silent_finish_needs_an_unambiguous_internal_review_receipt_to_retire_noise() {
+    for (text, clean) in [
+        (r#"{"background":false,"background":true}"#, false),
+        (r#"{"background":true,"x":1,"x":2}"#, false),
+        (r#"{"background":true,"error":"   "}"#, true),
+        (r#"{"background":true,"error":null}"#, false),
+        (r#"{"background":true}"#, true),
+    ] {
+        let input = round(
+            "supervision",
+            vec![
+                call("a", "mcp__persona__task_review", json!({"verdict":"accepted"})),
+                result("a", text, false),
+                call("b", "mcp__persona__supervision_finish", json!({"visibility":"silent"})),
+                result("b", r#"{"visibility":"silent"}"#, false),
+                answer(NOISE, true),
+            ],
+        );
+        check(
+            &input,
+            if clean {
+                verdict(None, None)
+            } else {
+                verdict(Some(FAILURE), Some(6))
+            },
+        );
+    }
+}
+
+#[test]
+fn only_exact_legacy_escalations_or_strict_internal_receipts_fold() {
+    // The settled Go reader and Web's strictInternalEscalate accept both historical sentences.
+    // Web's ordinary raw chat reader uses only the looser JSON background flag instead.
+    for (text, internal) in [
+        ("The card went one level up its custody chain, to conv-1.", true),
+        ("The card went one level up its custody chain, to conv-1. More.", false),
+        (
+            "1 card(s) of task t1 went one level up, to conv-1, with your reason; the owner is not asked. Tell the main conversation how it ends with conversation_send when that matters.",
+            true,
+        ),
+        (r#"{"background":true,"message":null}"#, false),
+        (r#"{"background":true,"message":"accepted"}"#, true),
+    ] {
+        let input = round(
+            "patrol",
+            vec![
+                call("a", "mcp__persona__ask_escalate", json!({})),
+                result("a", text, false),
+            ],
+        );
+        let actual: Value = serde_json::from_str(&project_json(&input.to_string()).unwrap()).unwrap();
+        assert_eq!(actual, verdict((!internal).then_some(PENDING), None), "{text}");
     }
 }
