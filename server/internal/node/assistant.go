@@ -1583,7 +1583,9 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 		if id == "" {
 			id = p.ID()
 		}
-		defer codexspare.LockFor(codexSparePort{n}, lockedID, id)()
+		if target, ok := codexspare.FinalLockTarget(lockedID, id); ok {
+			defer n.assistantExec().Life().Take(target)()
+		}
 	}
 	if !resume && !hasInput && execution.Strict && origin == "task" && p.NativeCodex() != nil {
 		raw, model := p.Codex().Thread()

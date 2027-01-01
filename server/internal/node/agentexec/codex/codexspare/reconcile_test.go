@@ -7,11 +7,9 @@ import (
 
 type fakePort struct {
 	abandoned []string
-	locked    []string
 }
 
 func (f *fakePort) AbandonFreshStart(id string) { f.abandoned = append(f.abandoned, id) }
-func (f *fakePort) Lock(id string) func()       { f.locked = append(f.locked, id); return func() {} }
 
 func TestBeforeColdStartDropsRecycledAdoptedSpare(t *testing.T) {
 	f := &fakePort{}
@@ -43,25 +41,20 @@ func TestBeforeColdStartKeepsResumeAndOtherAgents(t *testing.T) {
 	}
 }
 
-func TestLockForTakesTheFinalConversationLock(t *testing.T) {
-	f := &fakePort{}
-	unlock := LockFor(f, "spare-id", "new-id")
-	unlock()
-	if !reflect.DeepEqual(f.locked, []string{"new-id"}) {
-		t.Fatalf("locked = %v, want [new-id]", f.locked)
+func TestFinalLockTargetIdentifiesMovedConversation(t *testing.T) {
+	if target, ok := FinalLockTarget("spare-id", "new-id"); !ok || target != "new-id" {
+		t.Fatalf("FinalLockTarget(spare-id, new-id) = (%q, %v), want (\"new-id\", true)", target, ok)
 	}
 
-	f = &fakePort{}
-	unlock = LockFor(f, "same-id", "same-id")
-	unlock()
-	if len(f.locked) != 0 {
-		t.Fatalf("LockFor locked %v when the id did not change", f.locked)
+	if target, ok := FinalLockTarget("same-id", "same-id"); ok || target != "" {
+		t.Fatalf("FinalLockTarget(same-id, same-id) = (%q, %v), want (\"\", false)", target, ok)
 	}
 }
 
 // TestFreshSendAfterRecycledAdoptedSpare models the full path: the send holds
 // the adopted spare's id and its lifecycle lock, the spare is recycled, the
-// fresh start drops the never-run id, and the final lock names the new id.
+// fresh start drops the never-run id, and FinalLockTarget names the new id for
+// the lock owner to acquire.
 func TestFreshSendAfterRecycledAdoptedSpare(t *testing.T) {
 	f := &fakePort{}
 	const spareID = "spare-id"
@@ -73,13 +66,12 @@ func TestFreshSendAfterRecycledAdoptedSpare(t *testing.T) {
 		t.Fatalf("recycled spare id survived the fresh-start guard: %q", id)
 	}
 	id = newID
-	unlock := LockFor(f, lockedID, id)
-	unlock()
+	target, ok := FinalLockTarget(lockedID, id)
 
 	if !reflect.DeepEqual(f.abandoned, []string{spareID}) {
 		t.Fatalf("abandoned = %v, want [%s]", f.abandoned, spareID)
 	}
-	if !reflect.DeepEqual(f.locked, []string{newID}) {
-		t.Fatalf("locked = %v, want [%s]", f.locked, newID)
+	if !ok || target != newID {
+		t.Fatalf("FinalLockTarget(%q, %q) = (%q, %v), want (%q, true)", lockedID, id, target, ok, newID)
 	}
 }

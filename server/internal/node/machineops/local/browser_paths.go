@@ -39,7 +39,7 @@ func (e *BrowserEngine) expandPath(raw, boundaryRoot string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	home := e.host.Home()
+	home := e.guard.Home()
 	switch {
 	case p == "~":
 		if home == "" {
@@ -67,16 +67,16 @@ func (e *BrowserEngine) resolveCanonicalBoundary(boundaryRoot string) (string, e
 	if err != nil {
 		return "", err
 	}
-	realRoot, err := e.host.RealPath(browserAbsPath(expanded))
+	realRoot, err := e.guard.RealPath(browserAbsPath(expanded))
 	if err != nil {
-		if e.host.IsPathGuardError(err) {
+		if e.guard.IsPathGuardError(err) {
 			return "", browserBoundaryError(err.Error())
 		}
-		return "", e.host.ExplainDenied(expanded, err)
+		return "", e.guard.ExplainDenied(expanded, err)
 	}
 	st, err := os.Stat(realRoot)
 	if err != nil {
-		return "", e.host.ExplainDenied(expanded, err)
+		return "", e.guard.ExplainDenied(expanded, err)
 	}
 	if !st.IsDir() {
 		return "", browserBoundaryError("root boundary must be a directory")
@@ -106,21 +106,21 @@ func (e *BrowserEngine) resolvePath(asked, boundaryRoot string, opts browserPath
 	}
 
 	absDisplay := browserAbsPath(display)
-	canonical, err := e.host.RealPath(absDisplay)
+	canonical, err := e.guard.RealPath(absDisplay)
 	if err != nil {
 		switch {
-		case e.host.IsPathGuardError(err):
+		case e.guard.IsPathGuardError(err):
 			return nil, browserBoundaryError(err.Error())
 		case opts.AllowMissingLeaf && errors.Is(err, fs.ErrNotExist):
 			canonical, err = e.resolveMissingLeaf(absDisplay)
 			if err != nil {
-				if e.host.IsPathGuardError(err) {
+				if e.guard.IsPathGuardError(err) {
 					return nil, browserBoundaryError(err.Error())
 				}
-				return nil, e.host.ExplainDenied(display, err)
+				return nil, e.guard.ExplainDenied(display, err)
 			}
 		default:
-			return nil, e.host.ExplainDenied(display, err)
+			return nil, e.guard.ExplainDenied(display, err)
 		}
 	}
 	canonical = filepath.Clean(canonical)
@@ -140,7 +140,7 @@ func (e *BrowserEngine) resolvePath(asked, boundaryRoot string, opts browserPath
 	// off-limits paths.
 	parent := filepath.Dir(absDisplay)
 	if parent != absDisplay {
-		if realParent, perr := e.host.RealPath(parent); perr == nil {
+		if realParent, perr := e.guard.RealPath(parent); perr == nil {
 			leaf := filepath.Join(realParent, filepath.Base(absDisplay))
 			if lst, lerr := os.Lstat(leaf); lerr == nil && lst.Mode()&fs.ModeSymlink != 0 {
 				res.Symlink = true
@@ -165,14 +165,14 @@ func (e *BrowserEngine) resolveMissingLeaf(absDisplay string) (string, error) {
 	cur := filepath.Clean(absDisplay)
 	var tail []string
 	for {
-		realCur, err := e.host.RealPath(cur)
+		realCur, err := e.guard.RealPath(cur)
 		if err == nil {
 			slices.Reverse(tail)
 			joined := filepath.Clean(filepath.Join(append([]string{realCur}, tail...)...))
 			if !machinefile.WithinCanonicalRoot(joined, realCur) {
 				return "", browserBoundaryError("path traversal outside resolved ancestor")
 			}
-			if err := e.host.OffLimitsResolved(joined); err != nil {
+			if err := e.guard.OffLimitsResolved(joined); err != nil {
 				return "", err
 			}
 			return joined, nil
@@ -194,7 +194,7 @@ func (e *BrowserEngine) resolveMissingLeaf(absDisplay string) (string, error) {
 func (e *BrowserEngine) openSafeRegularFile(res *browserPathResolution) (*os.File, os.FileInfo, error) {
 	before, err := os.Stat(res.CanonicalPath)
 	if err != nil {
-		return nil, nil, e.host.ExplainDenied(res.DisplayPath, err)
+		return nil, nil, e.guard.ExplainDenied(res.DisplayPath, err)
 	}
 	if before.IsDir() {
 		return nil, nil, fmt.Errorf("path is a directory, not a regular file")
@@ -204,7 +204,7 @@ func (e *BrowserEngine) openSafeRegularFile(res *browserPathResolution) (*os.Fil
 	}
 	f, err := os.Open(res.CanonicalPath)
 	if err != nil {
-		return nil, nil, e.host.ExplainDenied(res.DisplayPath, err)
+		return nil, nil, e.guard.ExplainDenied(res.DisplayPath, err)
 	}
 	st, err := f.Stat()
 	if err != nil {
@@ -221,13 +221,13 @@ func (e *BrowserEngine) openSafeRegularFile(res *browserPathResolution) (*os.Fil
 	}
 	// Re-verify the original display path still resolves to the exact same
 	// canonical file.
-	rechecked, err := e.host.RealPath(browserAbsPath(res.DisplayPath))
+	rechecked, err := e.guard.RealPath(browserAbsPath(res.DisplayPath))
 	if err != nil {
 		f.Close()
-		if e.host.IsPathGuardError(err) {
+		if e.guard.IsPathGuardError(err) {
 			return nil, nil, browserBoundaryError(err.Error())
 		}
-		return nil, nil, e.host.ExplainDenied(res.DisplayPath, err)
+		return nil, nil, e.guard.ExplainDenied(res.DisplayPath, err)
 	}
 	if res.RootPath != "" && !machinefile.WithinCanonicalRoot(rechecked, res.RootPath) {
 		f.Close()
@@ -250,19 +250,19 @@ func (e *BrowserEngine) machineProtectedEntry(canonical string) bool {
 		if strings.HasPrefix(machinefile.Fold(filepath.Base(p)), "manager.json") {
 			return true
 		}
-		if e.host.OffLimitsResolved(p) != nil {
+		if e.guard.OffLimitsResolved(p) != nil {
 			return true
 		}
-		if e.host.HasProtectedDescendant(p) {
+		if e.guard.HasProtectedDescendant(p) {
 			return true
 		}
-		if slices.ContainsFunc(e.host.InDataDirs(machinefile.Fold(p)), machinefile.DataSecretAncestor) {
+		if slices.ContainsFunc(e.guard.InDataDirs(machinefile.Fold(p)), machinefile.DataSecretAncestor) {
 			return true
 		}
-		if e.host.IsManagerDir(p) && !e.host.IsHome(machinefile.Fold(p)) {
+		if e.guard.IsManagerDir(p) && !browserIsHome(machinefile.Fold(p), e.guard.Home()) {
 			return true
 		}
-		if e.host.SecretBehind(p) {
+		if e.guard.SecretBehind(p) {
 			return true
 		}
 		return false

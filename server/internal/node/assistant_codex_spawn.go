@@ -248,8 +248,6 @@ func (p codexSparePort) AbandonFreshStart(id string) {
 	p.n.ultracodeBook.Forget(id)
 }
 
-func (p codexSparePort) Lock(id string) func() { return p.n.assistantExec().Life().Take(id) }
-
 // codexCommandDeps adapts the node's launcher registry and shell lookup to
 // the Codex command builder.
 type codexCommandDeps struct{ n *Node }

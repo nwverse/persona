@@ -135,7 +135,7 @@ func TestRapidWriteRollbackOnSwap(t *testing.T) {
 		// remove the swapped file or leak its temp. Rename (not in-place
 		// WriteFile) makes the inode swap deterministic even on coarse clocks.
 		swap := rapid.StringMatching(`[A-Z]{4,20}`).Draw(rt, "swap")
-		h := eng.host.(*browserTestHost)
+		h := eng.guard.(*browserTestHost)
 		h.writeBeforeVerify = func() {
 			other := filepath.Join(root, "swap-source")
 			if err := os.WriteFile(other, []byte(swap+"\n"), 0o644); err != nil {
