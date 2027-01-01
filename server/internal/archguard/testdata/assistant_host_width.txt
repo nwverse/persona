@@ -30,7 +30,7 @@ approvaldurable       18   # embeds platform.Base
 autofresh             4    # embeds platform.Base
 externalsources       10   # embeds platform.Base, platform.Request
 urgentcall            7    # embeds platform.Base, platform.Routes
-sessionreview         16   # embeds platform.Base, platform.Routes
+sessionreview         6    # embeds platform.Base, platform.ModelSource, platform.Routes
 machinehandoff        7    # embeds platform.Base, platform.Routes, platform.SessionLookup
 availability          15   # embeds platform.Base, platform.Routes, platform.SessionLookup
 captures              7    # embeds platform.Routes
