@@ -51,7 +51,7 @@ pub fn clip(json: &str, encoding: Encoding) -> Result<String, &'static str> {
     }
     let mut doc = Document::read(raw, encoding).ok_or(INVALID)?;
     // The hub budgets the supplied wire bytes; the SDK starts from the parsed object.
-    let encoded = doc.original_size();
+    let encoded = doc.encoded_size();
     let original = match encoding {
         Encoding::Go => json.len(),
         Encoding::Sdk => encoded,
@@ -59,6 +59,7 @@ pub fn clip(json: &str, encoding: Encoding) -> Result<String, &'static str> {
     if original > MAX_INPUT {
         let size = doc.shorten_strings(encoded);
         if size > MAX_INPUT {
+            let size = doc.structural_size(size);
             doc.prune(size, original, MAX_INPUT);
         }
     }

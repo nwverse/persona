@@ -244,14 +244,17 @@ fn decode(value: &str) -> String {
 fn attributes(mut text: &str) -> BTreeMap<String, String> {
     let mut fields = BTreeMap::new();
     while let Some((name, tail)) = text.trim_start().split_once('=') {
+        // A bare flag or unquoted value must not hide subsequent named fields.
+        // Skip the whole quoted value, so a lookalike inside it stays data.
+        let name = name.split_whitespace().next_back().unwrap_or_default();
         let tail = tail.trim_start();
         let Some(quote @ ('"' | '\'')) = tail.chars().next() else {
-            break;
+            text = tail;
+            continue;
         };
         let Some((value, rest)) = tail[1..].split_once(quote) else {
             break;
         };
-        let name = name.trim_end();
         if valid_name(name) {
             fields.insert(name.to_owned(), decode(value));
         }

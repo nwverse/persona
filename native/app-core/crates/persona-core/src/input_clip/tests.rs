@@ -75,7 +75,7 @@ fn bounded_tail_removals_match_naive_reencoding() {
                     // Check both ends of the interval for which this exact removal is minimal.
                     for budget in [*limit, pair[0].0 - 1] {
                         let mut doc = Document::read(serde_json::from_str(&raw).unwrap(), mode).unwrap();
-                        let size = doc.shorten_strings(doc.original_size());
+                        let size = doc.shorten_strings(doc.encoded_size());
                         doc.prune(size, 99999, budget);
                         let actual = doc.render();
                         assert_eq!(actual.len(), *limit);

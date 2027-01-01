@@ -3,14 +3,18 @@
 
 use super::{Encoding, text::JsonText};
 use serde_json::value::RawValue;
+use std::collections::BTreeMap;
 
 pub(super) struct Document {
     pub nodes: Vec<Node>,
     pub encoding: Encoding,
+    retry_numbers: Vec<(usize, f64)>,
 }
 
 pub(super) struct Node {
     key: Option<JsonText>,
+    // JSON.parse overwrites a repeated property without moving its first position.
+    position: usize,
     pub part: Part,
 }
 
@@ -90,6 +94,7 @@ impl Document {
         let mut doc = Self {
             nodes: Vec::new(),
             encoding,
+            retry_numbers: Vec::new(),
         };
         let mut parents: Vec<usize> = Vec::new();
         let mut key = None;
@@ -146,48 +151,71 @@ impl Document {
             if matches!(part, Part::Array(_) | Part::Object(_)) {
                 parents.push(id);
             }
-            doc.nodes.push(Node { key: key.take(), part });
+            doc.nodes.push(Node {
+                key: key.take(),
+                position: id,
+                part,
+            });
         }
-        if encoding == Encoding::Sdk || numbers.iter().all(|(_, n)| n.is_finite()) {
-            for (id, n) in numbers {
-                if !matches!(doc.nodes[id].part, Part::Detached) {
-                    doc.nodes[id].part = Part::Atom(number(n, encoding));
-                }
-            }
+        let use_number = encoding == Encoding::Go && numbers.iter().any(|(_, n)| !n.is_finite());
+        numbers.retain(|&(id, _)| !matches!(doc.nodes[id].part, Part::Detached));
+        if !use_number {
+            doc.normalize_numbers(numbers);
+        } else if numbers.iter().all(|(_, n)| n.is_finite()) {
+            // Go's first decode saw an overflow later overwritten by a duplicate key.
+            // Only a third (structural) pass decodes the surviving candidate again.
+            doc.retry_numbers = numbers;
         }
         Some(doc)
     }
 
+    fn normalize_numbers(&mut self, numbers: Vec<(usize, f64)>) {
+        for (id, n) in numbers {
+            self.nodes[id].part = Part::Atom(number(n, self.encoding));
+        }
+    }
+
+    pub fn structural_size(&mut self, size: usize) -> usize {
+        if self.retry_numbers.is_empty() {
+            return size;
+        }
+        let numbers = std::mem::take(&mut self.retry_numbers);
+        self.normalize_numbers(numbers);
+        self.encoded_size()
+    }
+
     fn order_keys(&mut self, id: usize) {
         let mut children = std::mem::take(self.nodes[id].part.children_mut().expect("object"));
+        // Keep the last value in the first property slot. Compare canonical quoted keys
+        // here: two distinct JS strings can encode to the same replacement UTF-8 bytes.
+        let mut seen = BTreeMap::new();
+        let mut slots = Vec::with_capacity(children.len());
+        let mut discarded = Vec::new();
+        for child in children.drain(..) {
+            let key = &self.nodes[child].key.as_ref().expect("object member").quoted;
+            let index = *seen.entry(key).or_insert(slots.len());
+            if index == slots.len() {
+                slots.push((child, child));
+            } else {
+                discarded.push(std::mem::replace(&mut slots[index].1, child));
+            }
+        }
+        for (first, last) in slots {
+            self.nodes[last].position = first;
+            children.push(last);
+        }
+        while let Some(i) = discarded.pop() {
+            if let Some(kids) = self.nodes[i].part.children_mut() {
+                discarded.append(kids);
+            }
+            self.nodes[i].key = None;
+            self.nodes[i].part = Part::Detached;
+        }
         children.sort_by(|&a, &b| self.nodes[a].name().cmp(self.nodes[b].name()));
-        // Last value wins, as in a decoded tool object. Never index a discarded subtree.
-        let mut stack = Vec::new();
-        children.reverse();
-        children.dedup_by(|&mut a, &mut b| {
-            let same = self.nodes[a].name() == self.nodes[b].name()
-                && (self.encoding == Encoding::Go
-                    || self.nodes[a].key.as_ref().unwrap().quoted == self.nodes[b].key.as_ref().unwrap().quoted);
-            if !same {
-                return false;
-            }
-            stack.push(a);
-            while let Some(i) = stack.pop() {
-                if let Some(kids) = self.nodes[i].part.children_mut() {
-                    stack.append(kids);
-                }
-                self.nodes[i] = Node {
-                    key: None,
-                    part: Part::Detached,
-                };
-            }
-            true
-        });
-        children.reverse();
         self.nodes[id].part = Part::Object(children);
     }
 
-    pub fn original_size(&self) -> usize {
+    pub fn encoded_size(&self) -> usize {
         self.nodes.iter().map(Node::local_size).sum()
     }
 
@@ -208,6 +236,7 @@ impl Document {
         let id = self.nodes.len();
         self.nodes.push(Node {
             key: Some(self.encoding.text(name)),
+            position: id,
             part: Part::Atom(value),
         });
         self.nodes[0].part.children_mut().expect("root object").push(id);
@@ -246,7 +275,7 @@ impl Document {
                                 .parse::<u32>()
                                 .ok()
                                 .filter(|n| *n != u32::MAX && n.to_string() == name);
-                            (index.unwrap_or(u32::MAX), i)
+                            (index.unwrap_or(u32::MAX), self.nodes[i].position)
                         }),
                         Encoding::Go if id == 0 => ids.sort_by_key(|&i| self.nodes[i].name()),
                         Encoding::Go => (),

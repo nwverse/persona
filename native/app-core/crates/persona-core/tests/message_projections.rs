@@ -297,6 +297,42 @@ fn string_passes_numeric_edges_and_deep_input() {
 }
 
 #[test]
+fn duplicate_property_positions_and_encoder_numbers() {
+    for (raw, expected) in [
+        (r#"{"b":1,"a":2,"b":3}"#, r#"{"b":3,"a":2}"#),
+        (r#"{"\ud800":1,"\ud801":2,"\ud800":3}"#, r#"{"\ud800":3,"\ud801":2}"#),
+        (r#"{"b":[1],"a":0,"\u0062":{"x":1},"b":[2,3]}"#, r#"{"b":[2,3],"a":0}"#),
+        (
+            r#"{"2":1,"00":3,"10":5,"z":2,"00":0}"#,
+            r#"{"2":1,"10":5,"00":0,"z":2}"#,
+        ),
+    ] {
+        assert_eq!(clip(raw, Encoding::Sdk).unwrap(), expected);
+        assert_eq!(clip(raw, Encoding::Go).unwrap(), raw);
+    }
+    let numbers = r#"{"a":[1e-07,1e-09,1e-10,1e20,1e21]}"#;
+    let padded = format!("{numbers}{}", " ".repeat(MAX_INPUT));
+    for mode in [Encoding::Go, Encoding::Sdk] {
+        assert_eq!(
+            clip(&padded, mode).unwrap(),
+            r#"{"a":[1e-7,1e-9,1e-10,100000000000000000000,1e+21]}"#
+        );
+    }
+}
+
+#[test]
+fn malformed_attributes_do_not_swallow_the_next_valid_field() {
+    for prefix in ["flag", "other=bare", "flag other=bare", "attr = raw"] {
+        let message = format!(
+            r#"<persona-context {prefix} kind="forward" url="persona://session/m/s" msg="id">hi</persona-context>"#
+        );
+        let read = forward(json!({"operation":"read", "message":message}));
+        assert_eq!(read["groups"], json!([[0]]));
+        assert_eq!(read["blocks"][0]["origin"]["item"], "id");
+    }
+}
+
+#[test]
 fn malformed_input_never_supplies_the_result() {
     for text in ["null", "[1]", "", "{}", "{", r#"{"expected":{}}"#, "[]", "{}{}"] {
         assert!(forward::project_json(text).is_err());
@@ -347,6 +383,17 @@ fn differential_against_web_go_and_runtime() {
     let mut cases = fixtures();
     for mode in ["go", "sdk"] {
         for raw in [
+            r#"{"b":1,"a":2,"b":3}"#.to_owned(),
+            r#"{"\ud800":1,"\ud801":2,"\ud800":3}"#.to_owned(),
+            format!(
+                r#"{{"b":1e1000,"a":2,"b":3.0,"values":[{}]}}"#,
+                "1,".repeat(14000) + "1"
+            ),
+            format!(r#"{{"b":1e1000,"a":2,"b":3.0,"long":"{}"}}"#, "x".repeat(26000)),
+            format!(
+                r#"{{"a":[1e-07,1e-09,1e-10,1e20,1e21],"values":[{}]}}"#,
+                "0,".repeat(14000) + "0"
+            ),
             format!(
                 r#"{{"\ud800":"hi\ud800","a":"\udcff","v":[{}]}}"#,
                 "10,".repeat(11000) + "0"
