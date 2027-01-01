@@ -53,6 +53,8 @@ SHADOW_SYMBOLS = {
     "persona_core_project_counts_views": "kept counts C replay",
     "Java_persona_core_rustcore_NativeBridge_projectTokenCount": "token count replay",
     "persona_core_project_token_count": "token count C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectToolNames": "tool names replay",
+    "persona_core_project_tool_names": "tool names C replay",
     "Java_persona_core_rustcore_NativeBridge_projectAnswer": "answer shadow",
     "Java_persona_core_rustcore_NativeBridge_displayAnswer": "answer shadow",
     "Java_persona_core_rustcore_NativeBridge_sync": "sync shadow",

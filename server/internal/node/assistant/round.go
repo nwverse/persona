@@ -18,7 +18,7 @@ import (
 // RoundResult is what became of a round asked for by one assistant.send, for its answer.
 type RoundResult struct {
 	mu      sync.Mutex
-	context string // W123RoundFresh or W123RoundKept
+	context string // RoundFresh or RoundKept
 	why     string
 	bytes   int64 // the transcript's size when the round was decided (the manager replaces an outgrown one)
 	decided bool  // false while nothing was decided (the send did not run)
@@ -78,7 +78,7 @@ func (r *RoundResult) Answer(out map[string]any) map[string]any {
 }
 
 // Keep records the reason a requested round used the existing context.
-func (r *RoundResult) Keep(why string) { r.set(W123RoundKept, why) }
+func (r *RoundResult) Keep(why string) { r.set(RoundKept, why) }
 
 // RoundHistory supplies the transcript and launcher version. A round reads history only after checking the running process. The installed
 // version is needed only if both the process and the file lack one.
@@ -91,36 +91,36 @@ type RoundHistory interface {
 func (r *RoundResult) plan(ctx context.Context, history RoundHistory, id string, p *Process, agent string, guest, subagentBusy bool) (anchor, tools string) {
 	kept := func(why string) (string, string) { r.Keep(why); return "", "" }
 	if id == "" || agent != "claude" || guest {
-		return kept(W123RoundWhyUnsupported)
+		return kept(RoundWhyUnsupported)
 	}
 	version := ""
 	if p != nil && p.Alive() {
 		working, other, running := p.RoundFit()
 		if other {
-			return kept(W123RoundWhyUnsupported)
+			return kept(RoundWhyUnsupported)
 		}
 		if working || subagentBusy {
-			return kept(W123RoundWhyBusy)
+			return kept(RoundWhyBusy)
 		}
 		version = running
 	}
 
 	tr, err := history.RoundTranscript(id)
 	if err != nil {
-		return kept(W123RoundWhyNoAnchor)
+		return kept(RoundWhyNoAnchor)
 	}
 	r.sized(tr.Size())
 	if version = cmp.Or(version, tr.Version()); version == "" {
 		version = history.InstalledClaude(ctx)
 	}
-	if !termhost.VersionAtLeast(version, W123RoundMinClaude) {
-		return kept(W123RoundWhyUnsupported)
+	if !termhost.VersionAtLeast(version, RoundMinClaude) {
+		return kept(RoundWhyUnsupported)
 	}
 	if tr.Anchor() == "" {
-		return kept(W123RoundWhyNoAnchor)
+		return kept(RoundWhyNoAnchor)
 	}
-	r.set(W123RoundFresh, "")
-	return tr.Anchor(), W123RoundToolSet
+	r.set(RoundFresh, "")
+	return tr.Anchor(), RoundToolSet
 }
 
 // letGo holds the resident and recovery fences through the identity check and
@@ -183,8 +183,8 @@ func (s Seat) AwaitRoundTurn(ctx context.Context, rs *Recoveries, p *Process) {
 				time.Since(start).Round(time.Millisecond), outcome)
 		}
 	}()
-	exitBy := sync.OnceValue(func() time.Time { return time.Now().Add(W123RoundStopExitWait) })
-	tick := time.NewTicker(W123RoundPoll)
+	exitBy := sync.OnceValue(func() time.Time { return time.Now().Add(RoundStopExitWait) })
+	tick := time.NewTicker(RoundPoll)
 	defer tick.Stop()
 	for {
 		current, recovering := rs.Session(s.owner, p.ID())
@@ -275,14 +275,14 @@ func (s Seat) StartRound(ctx context.Context, r *RoundResult, history RoundHisto
 		if s.StopSettled(ctx, rs, p, quiet, active) {
 			rows.SetAssistantTasks(recordwire.AssistantLaunch{ID: wireids.SessionID(id)}, nil)
 		} else {
-			r.Keep(W123RoundWhyBusy)
+			r.Keep(RoundWhyBusy)
 			anchor, tools = "", ""
 		}
 	}
 	if anchor == "" {
 		r.mu.Lock()
 		reason := r.why
-		joins = reason == W123RoundWhyBusy
+		joins = reason == RoundWhyBusy
 		r.mu.Unlock()
 		s.on.AssistantLog("assistant %s: supervision round goes in as before (%s)", id, reason)
 	}

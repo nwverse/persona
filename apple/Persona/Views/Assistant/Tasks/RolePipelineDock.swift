@@ -147,11 +147,11 @@ nonisolated enum RolePipelineDockLogic {
     /// Whether this pipeline belongs in the owner's "needs you" count: visible in the dock, the server (or an older
     /// manager's state) says owner action is required, and it is not parked outside the owner's action.
     static func needsOwner(_ todo: TodoItem, stopped: RolePipelineStop? = nil, deferredDecision: Bool = false,
-                           canWait: Bool = false) -> Bool {
+                           canWait: Bool = false, view: TodoSummary? = nil) -> Bool {
         guard let summary = todo.rolePipeline else { return false }
         guard visibleInDock(todo) else { return false }
         guard attention(summary, stopped: stopped) == .ownerActionRequired else { return false }
-        if parked(todo, canWait: canWait) { return false }
+        if parked(todo, canWait: canWait || view?.section == .canWait || view?.canWait == true) { return false }
         // Older managers did not fold a supervisor's own needs_user round into the task's phase; a dismissed or
         // deferred supervisor round is not the owner's action. Newer managers project the authoritative attention_state.
         if summary.attentionState == nil && summary.ownerActionRequired == nil &&
@@ -374,6 +374,109 @@ nonisolated enum RolePipelineDockLogic {
         visiblePipelines(todos: todos, conversation: conversation, isMain: isMain, manager: manager,
                          deferredDecisions: deferredDecisions, canWaitIDs: canWaitIDs, handedOut: handedOut, shown: shown, statusOf: statusOf)
             .filter { needsOwner($0) }.count
+    }
+
+    // MARK: U8 owner-attention conservation (spec/fixtures/needs-you/u8)
+
+    /// The task's owner scope home (U8-SCOPE-DISJOINT): effective direction, explicit direction, then origin (or the
+    /// supervising conversation for a direct owner decision), else the supervisor; blank is Main.
+    static func scopeHome(_ todo: TodoItem) -> String {
+        if let effective = nonEmpty(todo.effectiveDirectionID) { return effective }
+        if let direction = nonEmpty(todo.directionID) { return direction }
+        let origin = nonEmpty(todo.origin) ?? ""
+        let supervisor = nonEmpty(todo.supervision?.supervisor) ?? ""
+        if !origin.isEmpty {
+            if !supervisor.isEmpty, supervisor != origin, ownerDirectDecision(todo) { return supervisor }
+            return origin
+        }
+        if !supervisor.isEmpty { return supervisor }
+        return ""
+    }
+
+    /// Whether the pipeline already has a conversation scope home (origin, direction, supervisor or conversation link).
+    static func hasScopeHome(_ todo: TodoItem) -> Bool {
+        nonEmpty(todo.origin) != nil || nonEmpty(todo.effectiveDirectionID) != nil || nonEmpty(todo.directionID) != nil
+            || nonEmpty(todo.supervision?.supervisor) != nil || nonEmpty(todo.linkedConversationID) != nil
+    }
+
+    /// Whether the task's own decision is directly the owner's (a review or a decision-shaped ask), the web's
+    /// `todoDirectDecision` and Android's `todoDirectDecision`.
+    static func ownerDirectDecision(_ todo: TodoItem) -> Bool {
+        guard !todo.isDone else { return false }
+        let review = todo.reviewState
+        if review == .userCheck || review == .needsUser { return true }
+        if let ask = AssistantEntries.openAsk(todo) {
+            let outcome = ask.outcome ?? ""
+            if nonEmpty(ask.question) != nil || !(ask.options ?? []).isEmpty || outcome.isEmpty
+                || outcome == "decide" || nonEmpty(ask.whyOwner) != nil { return true }
+        }
+        return todo.corePhase == "needs_you" || todo.askPending == true
+    }
+
+    /// The server's Needs-you section decision for a task, or nil when the projection is absent or unreadable.
+    static func hubNeedsYouSection(_ todo: TodoItem, view: TodoSummary?) -> Bool? {
+        if let view {
+            guard TodoListSection.all.contains(view.section) else { return nil }
+            return view.section == .needsYou
+        }
+        switch todo.corePhase {
+        case "needs_you": return true
+        case nil, "": return nil
+        default: return false
+        }
+    }
+
+    /// Whether the pipeline task itself already owns a tray request: an owner delivery approval or an active,
+    /// un-suppressed Needs-you projection. Hidden decisions are not counted on the tray and stay out of this rule.
+    static func hasTrayTaskRequest(_ todo: TodoItem, view: TodoSummary? = nil) -> Bool {
+        if todo.delivery?.waitsForOwner == true { return true }
+        if todo.quiet || AssistantEntries.heldForBriefing(todo, view: view) || todo.isDone || todo.isCancelled
+            || todo.failedStartSuperseded == true || todo.isSuperseded(view: view) { return false }
+        if todo.decisionDismissed || todo.activeDecisionLater != nil { return false }
+        if let section = hubNeedsYouSection(todo, view: view) { return section }
+        return AssistantEntries.openAsk(todo)?.outcome == "decide"
+    }
+
+    /// Whether a cardless pipeline is suppressed from every owner-attention count: a briefing hold, Can wait,
+    /// dismissed or deferred decision, superseded or closed task, a quiet task without an owner delivery hold, or a
+    /// live direct ask that already owns a tray row.
+    static func suppressedForCount(_ todo: TodoItem, view: TodoSummary? = nil, hasLiveAsk: Bool = false) -> Bool {
+        if AssistantEntries.heldForBriefing(todo, view: view) || view?.section == .canWait || view?.canWait == true { return true }
+        if todo.decisionDismissed || todo.activeDecisionLater != nil { return true }
+        if todo.isSuperseded(view: view) || todo.failedStartSuperseded == true { return true }
+        if todo.isDone || todo.isCancelled || view?.section == .done { return true }
+        if todo.quiet && todo.delivery?.waitsForOwner != true { return true }
+        return hasLiveAsk && hasTrayTaskRequest(todo, view: view)
+    }
+
+    /// Whether the pipeline dock owns the owner-attention count (U8-PIPELINE-ONCE): only a cardless
+    /// owner-action pipeline with no scope surface home (the dock slot), no live direct ask, no task-level tray
+    /// request and no suppression in force. A pipeline with a scope home counts on that scope's surface; the dock is
+    /// a non-additive view of the same slot.
+    static func dockOwnsCount(_ todo: TodoItem, liveAsk: Bool = false, view: TodoSummary? = nil,
+                              decisionHidden: Bool = false) -> Bool {
+        guard needsOwner(todo, deferredDecision: decisionHidden,
+                         canWait: view?.section == .canWait || view?.canWait == true, view: view) else { return false }
+        if liveAsk || hasTrayTaskRequest(todo, view: view) { return false }
+        if hasScopeHome(todo) { return false }
+        return !suppressedForCount(todo, view: view, hasLiveAsk: liveAsk)
+    }
+
+    /// Whether a pipeline row is active on its owning scope surface once every suppression predicate holds. The dock
+    /// stays a non-additive view when the row is scope-homed (U8-PIPELINE-ONCE).
+    static func trayActive(_ todo: TodoItem, view: TodoSummary? = nil, decisionHidden: Bool = false) -> Bool {
+        guard needsOwner(todo, deferredDecision: decisionHidden,
+                         canWait: view?.section == .canWait || view?.canWait == true, view: view) else { return false }
+        if AssistantEntries.heldForBriefing(todo, view: view) || view?.section == .canWait || view?.canWait == true { return false }
+        if todo.decisionDismissed || todo.activeDecisionLater != nil { return false }
+        if todo.isSuperseded(view: view) || todo.failedStartSuperseded == true { return false }
+        if todo.isDone || todo.isCancelled || view?.section == .done { return false }
+        return true
+    }
+
+    private static func nonEmpty(_ value: String?) -> String? {
+        let trimmed = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     static func stoppedLabel(_ stopped: RolePipelineStop) -> String {

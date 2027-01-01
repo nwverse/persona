@@ -1,5 +1,11 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A personal Agent reply written back as a to-do run summary must already fit the external-run contract:
+  one line, at most 300 runes and 1000 bytes, valid UTF-8, no control characters. Clipping only to 300
+  runes leaves a long emoji reply over 1000 bytes, and terminal escapes stay as control characters, so
+  the write is refused, the to-do stays running, and the watching conversation is never woken. Sanitize
+  in `clubagentread.RunSummary` and cut leftover bytes on a rune boundary.
+
 - A refreshed workspace can coexist with a frozen opening (#52427). Verify the prepared instructions and
   the next live snapshot separately. Keep shared rules in one replaceable section so revocation reaches an
   open conversation without replaying the main assistant's private instructions or changing its prefix.

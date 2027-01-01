@@ -59,7 +59,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 	timing.Mark("codex_initialized", true)
 	home := canonicalCodexHome(initialHome, n.home)
 	if link.ResumeHome != "" && home != link.ResumeHome {
-		return errors.New("Codex did not attest the expected home")
+		return nodeassistant.CodexHomeMismatch(ctx)
 	}
 	if native && !resume && n.codexPool != nil &&
 		(home == "" || n.sessionScope != nil && !nodeassistant.SameScopePath(home, n.sessionScope.codex)) {
@@ -227,7 +227,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 			return nodekit.ErrVisitorMismatch
 		}
 		if st, ok := n.state.Get(id); ok && st.SegmentOperation() != "" && st.AwaitingFirstMessage() {
-			return nodeassistant.W122SegmentMissingGeneration(ctx)
+			return nodeassistant.SegmentMissingGeneration(ctx)
 		}
 		if link.ResumeHome != "" {
 			return errors.New("Codex returned a different thread on resume")

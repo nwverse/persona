@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 	"pgregory.net/rapid"
 )
 
@@ -831,7 +832,7 @@ func TestRapidInboxRouteRoutingAndCoverage(t *testing.T) {
 	})
 	checkManagerQuestion := func(hits map[string]int, kind, tool string) {
 		t.Helper()
-		got := cardpolicy.ManagerOwnedQuestion(kind, tool)
+		got := cardpolicy.ManagerOwnedQuestion(kind, toolcaps.ForQuestion(tool))
 		want := kind == "question" && (tool == "persona_triage" || tool == "persona_session_review" || tool == "persona_tool_loop")
 		if got != want {
 			t.Fatalf("ManagerOwnedQuestion(%q,%q) = %v, oracle %v", kind, tool, got, want)

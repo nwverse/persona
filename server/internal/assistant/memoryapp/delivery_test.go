@@ -122,8 +122,14 @@ func TestRecordDeliveriesChunksLargeRounds(t *testing.T) {
 	if len(st.inserts) != 2 || len(st.inserts[0].ids) != deliveryInsertChunk || len(st.inserts[1].ids) != 1 {
 		t.Fatalf("chunks = %d (%d, %d)", len(st.inserts), len(st.inserts[0].ids), len(st.inserts[1].ids))
 	}
-	if first := deliveryInsertChunk * (deliveryInsertChunk + 1) / 2; st.inserts[0].row.TotalBytes != first || st.inserts[1].row.TotalBytes != deliveryInsertChunk+1 {
-		t.Fatalf("chunk bytes = %d, %d; want %d, %d", st.inserts[0].row.TotalBytes, st.inserts[1].row.TotalBytes, first, deliveryInsertChunk+1)
+	for _, in := range st.inserts {
+		want := 0
+		for _, id := range in.ids {
+			want += counts[ExtensionEntryIDPrefix+"qa-"+id]
+		}
+		if in.row.TotalBytes != want {
+			t.Fatalf("chunk bytes for %v = %d, want %d", in.ids, in.row.TotalBytes, want)
+		}
 	}
 }
 

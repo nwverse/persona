@@ -126,6 +126,9 @@ PersonaCoreBytes persona_core_project_file_kinds(const uint8_t *input, size_t le
 PersonaCoreBytes persona_core_project_counts_views(const uint8_t *input, size_t length);
 // {tokens: int64, rounding?: "decimal" | "binary64"} -> {text}. No Android Release export.
 PersonaCoreBytes persona_core_project_token_count(const uint8_t *input, size_t length);
+// Off-thread tool display replay: {check, input, tool?, skipping?}. JSON null, "" and [] are successes;
+// only a malformed request or failure returns an empty buffer. Not exported by Android Release.
+PersonaCoreBytes persona_core_project_tool_names(const uint8_t *input, size_t length);
 // Applies one question-answer operation (answer::Input) and returns the complete Transition JSON. An operation that
 // cannot produce a transition (invalid page, out-of-range option) returns an empty buffer.
 PersonaCoreBytes persona_core_project_answer(const uint8_t *input, size_t length);

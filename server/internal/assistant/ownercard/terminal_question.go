@@ -6,6 +6,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // The wording of an Agent's terminal question and of its own questions, from what the card says. Moved here from the
@@ -33,7 +34,7 @@ func AgentQuestionForOwner(ix proto.Interaction) bool {
 	}
 	switch ix.Kind {
 	case proto.IxQuestion:
-		return ix.ToolName != "ask_user" && len(ix.Questions) > 0
+		return !toolcaps.ForQuestion(ix.ToolName).Ask() && len(ix.Questions) > 0
 	case proto.IxScreen:
 		return ownerQuestionScreen(ix)
 	default:

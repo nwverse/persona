@@ -208,21 +208,36 @@ func clipOneLine(s string, maxRunes int) string {
 	return string([]rune(s)[:maxRunes])
 }
 
-// IsBackgroundProgressTool limits round tracking to tools that can make supervision progress.
-func IsBackgroundProgressTool(name string) bool {
-	switch name {
-	case "task_review", "supervision_finish", "agent_send", "task_scope", "task_decided",
-		"task_plan", "interaction_answer", "ask_escalate", "notify_user":
-		return true
-	}
-	return false
-}
+// BackgroundProgress classifies a successful tool result's contribution to background supervision.
+type BackgroundProgress struct{ progress uint8 }
 
-// BackgroundToolProgress classifies an error-free tool result. FinishReceipt
-// omits ok, and a successful tool call can still report a no-op.
-func BackgroundToolProgress(name, result string) bool {
-	if name != "supervision_finish" {
-		return IsBackgroundProgressTool(name)
+var (
+	backgroundNone          = BackgroundProgress{}
+	backgroundAnyResult     = BackgroundProgress{1}
+	backgroundFinishReceipt = BackgroundProgress{2}
+)
+
+// BackgroundNone disables background progress tracking.
+func BackgroundNone() BackgroundProgress { return backgroundNone }
+
+// BackgroundAnyResult treats every error-free result as progress.
+func BackgroundAnyResult() BackgroundProgress { return backgroundAnyResult }
+
+// BackgroundFinishReceipt additionally requires a valid supervision_finish receipt.
+func BackgroundFinishReceipt() BackgroundProgress { return backgroundFinishReceipt }
+
+// BackgroundToolProgress classifies an error-free tool result according to the call's declared progress mode.
+// FinishReceipt omits ok, and a successful tool call can still report a no-op.
+func BackgroundToolProgress(progress BackgroundProgress, result string) bool {
+	switch progress {
+	case backgroundNone:
+		return false
+	case backgroundAnyResult:
+		return true
+	case backgroundFinishReceipt:
+		// The receipt checks below.
+	default:
+		return false
 	}
 	var receipt map[string]any
 	if json.Unmarshal([]byte(result), &receipt) != nil {

@@ -2,11 +2,14 @@ package screencard
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // Book is the one owner of a screen card's occurrence memory: the probes that
@@ -88,6 +91,29 @@ func (b *Book) HandBack(id, machine, session string, presence *Presence, now tim
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.handBackLocked(id, machine, session, presence, now)
+}
+
+func (b *Book) ClaimQuestion(native, captured proto.Interaction, now time.Time) bool {
+	dialog := captured.Dialog
+	if dialog == nil || !native.IsNativeCodexQuestion() {
+		return false
+	}
+	visible := func(text string) string {
+		return strings.Join(strings.Fields(textfmt.InlineCodeParagraph(text)), "")
+	}
+	options := dialog.Options
+	if panel := screen.ReadCodex(captured.Screen); panel.View == screen.CodexAsyncPane && panel.Question != nil {
+		options = options[:len(options)-1]
+	}
+	for _, question := range native.Questions {
+		if visible(question.Question) == visible(dialog.Question) && slices.EqualFunc(question.Options, options, func(choice proto.QuestionOption, option screen.Option) bool {
+			return visible(choice.Label) == visible(option.Label+option.Detail)
+		}) {
+			b.HandBack(captured.ID, captured.MachineID, captured.SessionID, &Presence{nativeQuestion: true}, now)
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Book) handBackLocked(id, machine, session string, presence *Presence, now time.Time) {
