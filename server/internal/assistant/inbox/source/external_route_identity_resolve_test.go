@@ -41,3 +41,20 @@ func TestRelayFromByTargetKind(t *testing.T) {
 		t.Fatalf("direction relay from = %q, want lead session", got)
 	}
 }
+
+func TestActivityConversationKeepsTriedSession(t *testing.T) {
+	target := w.ExternalInboxTarget{Kind: w.ExternalTargetDirection, ID: "dir-x"}
+	if got := ActivityConversation(target, "", false, true, "lead-y", "main", "lead-z"); got != "lead-y" {
+		t.Fatalf("tried activity conversation = %q, want original session lead-y", got)
+	}
+	if got := ActivityConversation(target, "", false, false, "", "main", "lead-z"); got != "lead-z" {
+		t.Fatalf("current-lead activity conversation = %q, want lead-z", got)
+	}
+	if got := ActivityConversation(target, "", false, false, "", "main", ""); got != "main" {
+		t.Fatalf("fallback activity conversation = %q, want main", got)
+	}
+	todo := w.ExternalInboxTarget{Kind: w.ExternalTargetTodo, ID: "todo_1"}
+	if got := ActivityConversation(todo, "origin", false, false, "", "main", ""); got != "origin" {
+		t.Fatalf("todo origin conversation = %q", got)
+	}
+}

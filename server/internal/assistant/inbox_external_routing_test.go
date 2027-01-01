@@ -611,24 +611,3 @@ func TestExternalMappingReadFailureStopsDelivery(t *testing.T) {
 		t.Fatalf("Tried=%v saved=%v session=%q: a failed read must not reserve or redirect delivery", dest.Tried, saved, dest.Session)
 	}
 }
-
-// A delivery already marked tried reconciles only its original session; its activity stays in that conversation even
-// after the direction changes hands, so the recipient is not rewritten.
-func TestExternalTriedDeliveryKeepsOriginalConversation(t *testing.T) {
-	f := newExternalRoutingFixture(t)
-	work := w.ExternalInboxWork{ExternalInboxEvent: w.ExternalInboxEvent{Key: "tried-keep"}}
-	dest := externalDelivery{
-		Target: externalTarget{Kind: w.ExternalTargetDirection, ID: "dir_source"},
-		Tried:  true, Method: "relay", Machine: "server", Session: "lead-y",
-	}
-	if err := f.Service.recordExternalDelivery(t.Context(), work, dest, true, false); err != nil {
-		t.Fatal(err)
-	}
-	rows, err := f.store.FeedByRef(t.Context(), "dir_source", []string{feedRouted}, 20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 || rows[0].Conversation != "lead-y" {
-		t.Fatalf("activity conversations = %+v, want lead-y only", rows)
-	}
-}
