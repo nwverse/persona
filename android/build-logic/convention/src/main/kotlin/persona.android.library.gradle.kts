@@ -1,7 +1,6 @@
 import persona.buildlogic.addRobolectricShadows
 import persona.buildlogic.configureDeterministicLintPartialResults
 import persona.buildlogic.configureFilteredTestRuns
-import persona.buildlogic.configureKotlinBackendThreads
 import persona.buildlogic.configureRepositoryTests
 import persona.buildlogic.configureReturnValueChecks
 
@@ -15,8 +14,6 @@ configureRepositoryTests()
 configureFilteredTestRuns()
 // A dropped must-use result is a compile error (persona/buildlogic/ReturnValues.kt).
 configureReturnValueChecks()
-// Uniform bounded parallel JVM IR backend codegen for deterministic remote Build Cache keys (#52374).
-configureKotlinBackendThreads()
 // Stabilize ThreadConstraint partial-result binaries so downstream lintAnalyzeDebug hits remote Build Cache (#50900).
 configureDeterministicLintPartialResults()
 

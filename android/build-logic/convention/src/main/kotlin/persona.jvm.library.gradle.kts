@@ -1,6 +1,5 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import persona.buildlogic.configureFilteredTestRuns
-import persona.buildlogic.configureKotlinBackendThreads
 import persona.buildlogic.configureRepositoryTests
 import persona.buildlogic.configureReturnValueChecks
 
@@ -29,8 +28,6 @@ configureRepositoryTests()
 configureFilteredTestRuns()
 // A dropped must-use result is a compile error (persona/buildlogic/ReturnValues.kt).
 configureReturnValueChecks()
-// Uniform bounded parallel JVM IR backend codegen for deterministic remote Build Cache keys (#52374).
-configureKotlinBackendThreads()
 tasks.withType<Test>().configureEach {
     useJUnit()
     testLogging {

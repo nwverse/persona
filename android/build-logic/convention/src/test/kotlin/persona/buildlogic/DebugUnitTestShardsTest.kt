@@ -5,28 +5,21 @@ import org.gradle.api.Project
 import org.gradle.api.tasks.testing.Test
 import org.gradle.api.tasks.util.PatternSet
 import org.gradle.testfixtures.ProjectBuilder
-import org.jetbrains.kotlin.gradle.dsl.HasConfigurableKotlinCompilerOptions
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test as JUnitTest
 
-class DebugUnitTestShardsAndCompilerTuningTest {
-    private fun projectWithProperties(properties: Map<String, String> = emptyMap()): Project {
-        val dir = Files.createTempDirectory("persona-shards-tuning-").toFile()
+class DebugUnitTestShardsTest {
+    private fun emptyProject(): Project {
+        val dir = Files.createTempDirectory("persona-shards-test-").toFile()
         dir.deleteOnExit()
-        if (properties.isNotEmpty()) {
-            dir.resolve("gradle.properties").writeText(
-                properties.entries.joinToString("\n") { (k, v) -> "$k=$v" } + "\n",
-            )
-        }
         return ProjectBuilder.builder().withProjectDir(dir).build()
     }
 
     @JUnitTest fun shotsSubShardsAndCoreAreStrictlyDisjointAndExhaustive() {
-        val project = projectWithProperties()
+        val project = emptyProject()
         // Register tasks without triggering afterEvaluate (which looks up AndroidUnitTest from AGP).
-        project.registerDebugUnitTestShotsShards(shotsShardAPrefixes = ('D'..'M').toList())
+        project.registerDebugUnitTestShotsShards(shotsShardAPrefixes = ('D'..'L').toList())
 
         val shotsA = project.tasks.named("testDebugUnitTestShotsA", Test::class.java).get()
         val shotsB = project.tasks.named("testDebugUnitTestShotsB", Test::class.java).get()
@@ -44,6 +37,7 @@ class DebugUnitTestShardsAndCompilerTuningTest {
             "persona/feature/settings/DashboardsWatchShotsTest\$Nested.class",
             "persona/feature/settings/ExtensionShowcaseShotsTest.class",
             "persona/feature/settings/HubTunnelShotsTest.class",
+            "persona/feature/settings/LarkBotModuleOffShotsTest.class",
             "persona/feature/settings/ManagersShotsTest.class",
             "persona/feature/settings/NotificationGroupShotsTest.class",
             "persona/feature/settings/SettingsCoreShotsTest.class",
@@ -86,9 +80,10 @@ class DebugUnitTestShardsAndCompilerTuningTest {
         // Spot-check boundary assignments including nested, subpackage, lowercase, and underscore edge cases.
         assertTrue("persona/feature/settings/DashboardsWatchShotsTest.class" in setA)
         assertTrue("persona/feature/settings/DashboardsWatchShotsTest\$Nested.class" in setA)
-        assertTrue("persona/feature/settings/ManagersShotsTest.class" in setA)
+        assertTrue("persona/feature/settings/LarkBotModuleOffShotsTest.class" in setA)
         assertTrue("persona/feature/settings/sub/DeepShotsTest.class" in setA)
         assertTrue("persona/feature/settings/ConnectShotsTest.class" in setB)
+        assertTrue("persona/feature/settings/ManagersShotsTest.class" in setB)
         assertTrue("persona/feature/settings/NotificationGroupShotsTest.class" in setB)
         assertTrue("persona/feature/settings/SettingsCoreShotsTest.class" in setB)
         assertTrue("persona/feature/settings/sub/lowerShotsTest.class" in setB)
@@ -98,40 +93,7 @@ class DebugUnitTestShardsAndCompilerTuningTest {
 
     @JUnitTest(expected = IllegalArgumentException::class)
     fun rejectsNonAlphanumericShotsPrefix() {
-        val project = projectWithProperties()
+        val project = emptyProject()
         project.registerDebugUnitTestShotsShards(shotsShardAPrefixes = listOf('*'))
-    }
-
-    @JUnitTest fun kotlinBackendThreadsDefaultsToFourAndRespectsOverride() {
-        val defaultProject = projectWithProperties()
-        defaultProject.plugins.apply("org.jetbrains.kotlin.jvm")
-        defaultProject.configureKotlinBackendThreads()
-        val defaultArgs = defaultProject.extensions
-            .getByType(HasConfigurableKotlinCompilerOptions::class.java)
-            .compilerOptions.freeCompilerArgs.get()
-        assertTrue(defaultArgs.contains("-Xbackend-threads=4"))
-
-        val singleProject = projectWithProperties(mapOf("persona.kotlinBackendThreads" to "1"))
-        singleProject.plugins.apply("org.jetbrains.kotlin.jvm")
-        singleProject.configureKotlinBackendThreads()
-        val singleArgs = singleProject.extensions
-            .getByType(HasConfigurableKotlinCompilerOptions::class.java)
-            .compilerOptions.freeCompilerArgs.get()
-        assertFalse(singleArgs.any { it.startsWith("-Xbackend-threads=") })
-
-        val customProject = projectWithProperties(mapOf("persona.kotlinBackendThreads" to "6"))
-        customProject.plugins.apply("org.jetbrains.kotlin.jvm")
-        customProject.configureKotlinBackendThreads()
-        val customArgs = customProject.extensions
-            .getByType(HasConfigurableKotlinCompilerOptions::class.java)
-            .compilerOptions.freeCompilerArgs.get()
-        assertTrue(customArgs.contains("-Xbackend-threads=6"))
-    }
-
-    @JUnitTest(expected = IllegalArgumentException::class)
-    fun rejectsNegativeKotlinBackendThreads() {
-        val project = projectWithProperties(mapOf("persona.kotlinBackendThreads" to "-1"))
-        project.plugins.apply("org.jetbrains.kotlin.jvm")
-        project.configureKotlinBackendThreads()
     }
 }

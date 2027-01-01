@@ -83,7 +83,7 @@ dependencies {
 }
 
 // Complementary, build-cacheable debug unit-test shards for CI (#52100, #52374):
-//   - testDebugUnitTestShotsA: include("**/[D..M]*Shots*.class") (~59 classes / ~218 tests, 4 heavy >20s classes)
-//   - testDebugUnitTestShotsB: include("**/*Shots*.class") minus ShotsA (~33 classes / ~124 tests, 4 heavy >20s classes)
+//   - testDebugUnitTestShotsA: include("**/[D..L]*Shots*.class") (~54 classes / ~186 tests, 4 heavy >20s classes)
+//   - testDebugUnitTestShotsB: include("**/*Shots*.class") minus ShotsA (~38 classes / ~156 tests, 4 heavy >20s classes)
 //   - testDebugUnitTestCore:   exclude("**/*Shots*.class") (~242 classes / ~1,741 tests)
-registerDebugUnitTestShotsShards(shotsShardAPrefixes = ('D'..'M').toList())
+registerDebugUnitTestShotsShards(shotsShardAPrefixes = ('D'..'L').toList())
