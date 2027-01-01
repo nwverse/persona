@@ -59,7 +59,13 @@ func (a *app) weeklyDaysReady(week string, waiting map[string]bool) (bool, []str
 			continue
 		}
 		if waiting[day] {
-			return false, nil
+			_, failures, backedOff := a.dailyBackoffUntil(day)
+			if backedOff && failures < 3 {
+				return false, nil
+			}
+			if !backedOff && !a.reran(day) && !a.attempted(day) {
+				return false, nil
+			}
 		}
 		missing = append(missing, day)
 	}

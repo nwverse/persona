@@ -1882,6 +1882,7 @@ func (a *app) tick(ctx context.Context) {
 	if yesterdayDue && !pressureBlocked {
 		return
 	}
+	a.applyReruns()
 	// Weekly work goes before the low-priority reruns. An unfinished weekly
 	// checkpoint resumes first; finish that week's overview, month and report
 	// before opening the next one.
@@ -1896,16 +1897,18 @@ func (a *app) tick(ctx context.Context) {
 	if done != "" {
 		next, after = nextWeek(done)
 	}
+	pending := done != "" && a.hasPendingWeeklyCheckpoint(done)
+	weeklyBackoff := done != "" && a.dailyInBackoff(triedKey("weekly", done), nowFn())
 	if weeklyEnabled {
-		if done != "" && a.hasPendingWeeklyCheckpoint(done) && !pressureBlocked {
+		if pending && !weeklyBackoff && !pressureBlocked {
 			a.startPass(ctx, "weekly", done)
 			return
 		}
-		if done != "" && a.overviewDue(done) && !pressureBlocked {
+		if !pending && done != "" && a.overviewDue(done) && !pressureBlocked {
 			a.startPass(withBackgroundCuration(ctx), kindOverview, done)
 			return
 		}
-		if done != "" {
+		if !pending && done != "" {
 			if month := a.monthDue(after, done); month != "" {
 				if !pressureBlocked {
 					a.startPass(withBackgroundCuration(ctx), kindOverviewMonth, month)
@@ -1917,11 +1920,15 @@ func (a *app) tick(ctx context.Context) {
 	if a.isDraining() || a.closing.Load() || tickCtx.Err() != nil {
 		return
 	}
-	if err := a.weeklyTick(tickCtx, time.Now(), done); err != nil {
-		log.Printf("enkeep-memory: weekly report: %v", err)
+	if !pending {
+		if err := a.weeklyTick(tickCtx, time.Now(), done); err != nil {
+			log.Printf("enkeep-memory: weekly report: %v", err)
+		}
 	}
 	if weeklyEnabled {
-		nextDue := next != "" && next <= lastWeek && (done == "" || a.overviewSettled(done)) &&
+		nextDue := next != "" && next <= lastWeek && !pending && !weeklyBackoff &&
+			!a.dailyInBackoff(triedKey("weekly", next), nowFn()) &&
+			(done == "" || a.overviewSettled(done)) &&
 			(next != lastWeek || now.Weekday() != time.Monday || !now.Before(weeklyAt))
 		if nextDue && !pressureBlocked && !a.isDraining() && !a.closing.Load() && tickCtx.Err() == nil {
 			if yesterdayPending {
@@ -1930,13 +1937,11 @@ func (a *app) tick(ctx context.Context) {
 			var rerunDays []string
 			locked := c.St.TryLock()
 			if locked {
-				rerunDays = c.RerunPlan()
+				rerunDays = append(c.RerunPlan(), c.St.S.ForceReruns...)
 				c.St.Unlock()
 			}
 			for _, day := range rerunDays {
-				if !a.reran(day) && !a.attempted(day) {
-					dailySet[day] = true
-				}
+				dailySet[day] = true
 			}
 			if ready, missing := a.weeklyDaysReady(next, dailySet); locked && ready {
 				if len(missing) > 0 {
@@ -1947,12 +1952,6 @@ func (a *app) tick(ctx context.Context) {
 			}
 		}
 	}
-	if a.isDraining() || a.closing.Load() || tickCtx.Err() != nil {
-		return
-	}
-	// Merge any enkeep_rerun requests persisted while a previous pass held the lock before choosing the next day
-	// (so force-queued days jump ahead before the next normal day starts).
-	a.applyReruns()
 	if a.isDraining() || a.closing.Load() || tickCtx.Err() != nil {
 		return
 	}
@@ -2534,7 +2533,8 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 			_, err = a.c.RunWeekly(runCtx, period, false)
 		}
 		rawErr := err
-		checkpointPending := kind == "daily" && a.hasPendingDailyCheckpoint(period)
+		checkpointPending := (kind == "daily" && a.hasPendingDailyCheckpoint(period)) ||
+			(kind == "weekly" && a.hasPendingWeeklyCheckpoint(period))
 		finishNow := nowFn().In(loc)
 		a.finishRun(func() {
 			a.lastErr = ""
@@ -2566,7 +2566,11 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 				log.Printf("enkeep-memory %s %s: waits for the hub's hold: %v", kind, period, err)
 				err = nil
 			}
-			if kind == "daily" {
+			if kind == "daily" || kind == "weekly" {
+				backoffKey := period
+				if kind == "weekly" {
+					backoffKey = triedKey(kind, period)
+				}
 				interrupted := errors.Is(rawErr, context.Canceled) ||
 					errors.Is(rawErr, curate.ErrBackgroundPaused) ||
 					errors.Is(rawErr, model.ErrPaused) ||
@@ -2578,19 +2582,19 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 				case interrupted:
 					// Interruption, pause, model unavailability and host pressure
 					// keep their existing retry handling and never add a failure.
-				case rawErr != nil && (scheduledDaily || checkpointPending):
-					attempts, wait, nextTry := a.recordDailyFailureLocked(period, finishNow, errors.Is(rawErr, curate.ErrDailyReadRefusedRetry))
+				case rawErr != nil && ((kind == "daily" && (scheduledDaily || checkpointPending)) || kind == "weekly"):
+					attempts, wait, nextTry := a.recordDailyFailureLocked(backoffKey, finishNow, errors.Is(rawErr, curate.ErrDailyReadRefusedRetry))
 					a.lastErr = fmt.Sprintf("%s %s：%v（第 %d 次失败，%s 后重试）", kind, period, err, attempts, wait)
 					log.Printf("enkeep-memory %s %s: %v (backoff %s, failure #%d, next try %s)", kind, period, err, wait, attempts, nextTry.In(loc).Format("15:04:05"))
 					return
 				case rawErr == nil && checkpointPending:
 					// A graceful stop (for example the Stage 6 yield) left work
 					// pending. Wait the first tier without counting a failure.
-					nextTry := a.holdDailyBackoffLocked(period, finishNow)
+					nextTry := a.holdDailyBackoffLocked(backoffKey, finishNow)
 					log.Printf("enkeep-memory %s %s: checkpoint unfinished after a clean stop; retry at %s without increasing failures",
 						kind, period, nextTry.In(loc).Format("15:04:05"))
 				case rawErr == nil:
-					a.clearDailyBackoffLocked(period)
+					a.clearDailyBackoffLocked(backoffKey)
 				}
 			}
 			if err != nil {
