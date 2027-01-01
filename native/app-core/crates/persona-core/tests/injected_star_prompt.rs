@@ -148,6 +148,19 @@ fn state(launches: i32, threshold: i32, until: Option<i64>, flags: u8) -> Value 
 }
 
 #[test]
+fn borrowed_and_escaped_messages_keep_the_owned_null_and_header_bytes() {
+    for input in [r#"{"text":"ordinary"}"#, r#"{"text":"\u006frdinary"}"#] {
+        assert_eq!(injected::project_json(input).unwrap().as_bytes(), b"null");
+    }
+    // The clock can be escaped, and whitespace at both ends still trims away.
+    let plain = r#"{"text":" ⏰ example（定时任务） "}"#;
+    let escaped = r#"{"text":"\t\u23f0 example（定时任务）\n"}"#;
+    let output = injected::project_json(plain).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&output).unwrap()["state"], "daily");
+    assert_eq!(injected::project_json(escaped).unwrap(), output);
+}
+
+#[test]
 fn no_missing_or_forged_events_invalid_fields_or_wrapping_arithmetic() {
     let valid = json!({"state":state(0, 20, None, 0), "now":0, "event":null});
     let reject = |v: &Value| assert!(star_prompt::project_json(&v.to_string()).is_err(), "{v}");

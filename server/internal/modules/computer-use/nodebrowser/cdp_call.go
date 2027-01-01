@@ -142,11 +142,17 @@ func cdpBrowserCall(ctx context.Context, params json.RawMessage) (*proto.Compute
 
 	result := map[string]any{}
 	if p.Look {
-		snap, snapErr := cdpEvalString(cctx, client, p1SessionID, cdpSnapshotExpr(p.Full))
+		snap, tree, track, snapErr := cdpSnapshotAndSemantic(cctx, client, p1SessionID, p.Session, "p1", p.Full, true)
+		if track != nil {
+			defer track.release()
+		}
 		if snapErr != nil {
 			result["error"] = snapErr.Error()
 		} else {
 			result["snapshot"] = snap
+			if tree != nil {
+				result["semantic_tree"] = tree
+			}
 		}
 		u, title := cdpReadPageMeta(cctx, client, p1SessionID)
 		if denied := guard.denied(); denied != "" {
@@ -171,7 +177,13 @@ func cdpBrowserCall(ctx context.Context, params json.RawMessage) (*proto.Compute
 			}
 		}
 		raw, _ := json.Marshal(result)
-		res := &proto.ComputerResult{Output: json.RawMessage(clipJSON(raw))}
+		clipped := clipJSON(raw)
+		// Commit only the semantic entries present in the final clipped payload so refs dropped by the byte cap keep
+		// their prior baseline state and are re-reported on a later Look. The per-tab lock is still held via track.
+		if track != nil {
+			track.commit(cdpSemanticDeliveryFromOutput(clipped))
+		}
+		res := &proto.ComputerResult{Output: json.RawMessage(clipped)}
 		res.Image = capture.ScreenshotImage(shotPath)
 		return res, nil
 	}
@@ -845,7 +857,18 @@ func dispatchCDPHostOp(ctx context.Context, client *cdpClient, tabs *cdpCallTabs
 			_ = json.Unmarshal(req.Args[0], &opts)
 		}
 		full := opts.Full || opts.Scope == "full_page"
-		return cdpEvalString(ctx, client, tabSID, cdpSnapshotExpr(full))
+		alias := req.Page
+		if alias == "" {
+			alias = "p1"
+		}
+		snap, _, track, err := cdpSnapshotAndSemantic(ctx, client, tabSID, tabs.session, alias, full, false)
+		if track != nil {
+			track.release()
+		}
+		if err != nil {
+			return nil, err
+		}
+		return snap, nil
 
 	case "click":
 		var target string
