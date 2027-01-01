@@ -87,19 +87,6 @@ func (s *Service) admitFanout(ctx context.Context, sender, target string, now ti
 	return ok, prev, hadPrev
 }
 
-// fanoutExempt reports whether the per-sender immediate-wake cap does not apply to sender: the owner's main
-// conversation and a direction leader fan out by role. Ordinary conversations keep the cap.
-func (s *Service) fanoutExempt(ctx context.Context, sender string) bool {
-	if sender == "" {
-		return false
-	}
-	cfg := s.settings(ctx)
-	if cfg.Main != "" && cfg.Main == sender {
-		return true
-	}
-	return s.isLeader(ctx, sender)
-}
-
 // scheduleDeferredWake persists and arms a deferred wake; notBefore zero is the cap slot, non-zero a wake_by deadline.
 func (s *Service) scheduleDeferredWake(ctx context.Context, sender, target, machine string, notBefore, now time.Time) time.Time {
 	now = now.UTC()
@@ -320,7 +307,7 @@ func (s *Service) runFanoutWake(ctx context.Context, w schedule.DelayedWait, per
 
 // promoteFanoutWake moves what sender's due deferred wakes keep for target into target's queue (relay.Receiver.Wake).
 func (s *Service) promoteFanoutWake(ctx context.Context, sender, target string, now time.Time) relay.Woken {
-	woken := s.relays.PromoteDue(ctx, sender, target, now, s.relayRouteFor(ctx, sender), s.fanoutExempt(ctx, sender))
+	woken := s.relays.PromoteDue(ctx, sender, target, now, s.relayRouteFor(ctx, sender), relay.SenderExempt(s.settings(ctx).Main, sender, s.isLeader(ctx, sender)))
 	if why := woken.Refused(); why != nil {
 		s.logf("deferred fanout wake %s -> %s refused by relay limits: %v", short(sender), short(target), why)
 	}

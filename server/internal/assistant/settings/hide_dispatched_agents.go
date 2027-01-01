@@ -62,3 +62,28 @@ func HideDispatchedAgentsSet[P HideDispatchedAgentsStore, C any](
 		}, nil)
 	}
 }
+
+// HideDispatchedAgentsReversal names the before/after values and the persona_settings restore call a change to
+// agents.hide_dispatched_agents records for decision history. It reports ok=false when the payload is not a boolean,
+// the display cannot be read, or the value is unchanged; the caller attaches the setter's apply closure itself.
+func HideDispatchedAgentsReversal[P HideDispatchedAgentsStore](
+	ctx context.Context, prefs func() P, raw json.RawMessage,
+) (before bool, after bool, restoreArgs json.RawMessage, ok bool) {
+	var next bool
+	if err := json.Unmarshal(raw, &next); err != nil {
+		return false, false, nil, false
+	}
+	cur, err := prefs().ReadDisplay(ctx)
+	if err != nil {
+		return false, false, nil, false
+	}
+	if cur.HideDispatchedAgents == next {
+		return cur.HideDispatchedAgents, next, nil, false
+	}
+	restoreArgs, _ = json.Marshal(map[string]any{
+		"action": "set",
+		"key":    HideDispatchedAgentsKey,
+		"value":  cur.HideDispatchedAgents,
+	})
+	return cur.HideDispatchedAgents, next, restoreArgs, true
+}

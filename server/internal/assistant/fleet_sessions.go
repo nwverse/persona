@@ -1007,16 +1007,9 @@ func (w cardWaits) WaitFacts(machine, session string) (cards []string, state str
 	return w.s.fleet.cards.WaitingOf(machine, session, &w.s.fleet.list)
 }
 
-// PermissionWaiting reports whether the session has a pending permission card of its own. Display mirrors
-// in other conversations are not the blocking card.
+// PermissionWaiting delegates to the card book; only a session's own pending permission card counts.
 func (w cardWaits) PermissionWaiting(_, session string) bool {
-	for _, view := range w.s.fleet.cards.ViewsOf(session) {
-		ix := view.Ix()
-		if ix.MirrorOf == "" && ix.Kind == proto.IxPermission {
-			return true
-		}
-	}
-	return false
+	return w.s.fleet.cards.PermissionWaiting(session)
 }
 
 func (w cardWaits) ManagerCardsOf(machine, id string) (int, bool) {

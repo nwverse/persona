@@ -78,7 +78,7 @@ func orcaOwnerItemCard(ix proto.Interaction) bool {
 // (fleet_delegate.go).
 func (s *Service) Announce(ix proto.Interaction) {
 	s.reactions().Promote(context.Background(), ix.MachineID, ix.SessionID)
-	s.noteCardBurstNotice(ix, s.cardBurstTracker().Observe(s.cardBurstScope(context.Background(), ix), ix))
+	s.NoteCardBurstTripped(ix, s.cardBurstTracker().Observe(s.cardBurstScope(context.Background(), ix), ix))
 	s.routeCard(ix) // card_route.go
 }
 
@@ -101,7 +101,9 @@ func (s *Service) cardBurstScope(ctx context.Context, ix proto.Interaction) stri
 func (s *Service) noteCardBurstCoalesced(ix proto.Interaction, v cardburst.Verdict, surface string) {
 	s.workEvent(ix.MachineID, ix.SessionID, "card_burst_coalesced", map[string]any{"id": ix.ID, "kind": ix.Kind, "surface": surface, "count": v.Count(), "suppressed": v.Suppressed(), "pattern": v.Label(), "sample": v.Sample()})
 }
-func (s *Service) noteCardBurstNotice(ix proto.Interaction, v cardburst.Verdict) {
+
+// NoteCardBurstTripped records the supervisor notice for a burst verdict (the durable prepared-flow seam).
+func (s *Service) NoteCardBurstTripped(ix proto.Interaction, v cardburst.Verdict) {
 	if !v.JustNoticed() {
 		return
 	}
@@ -564,7 +566,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 	}
 	if !again && restoredHandoff == nil {
 		burst := s.cardBurstTracker().Observe(s.cardBurstScope(ctx, ix), ix)
-		s.noteCardBurstNotice(ix, burst)
+		s.NoteCardBurstTripped(ix, burst)
 		if note := burst.CoalesceNote(); note != "" {
 			ix.Reason = strings.TrimSpace(ix.Reason + " " + note)
 		}

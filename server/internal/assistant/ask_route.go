@@ -452,9 +452,7 @@ func (s *Service) routeAsk(ix proto.Interaction) bool {
 	if v, suppressed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID); suppressed && !v.JustNoticed() {
 		s.noteCardBurstCoalesced(ix, v, "supervisor_route")
 	} else {
-		if suppressed {
-			s.noteCardBurstNotice(ix, v)
-		}
+		s.NoteCardBurstTripped(ix, v) // no-op unless the threshold verdict just tripped
 		s.signalAsk(todo, ladder[0], ix, 0)
 	}
 	return true

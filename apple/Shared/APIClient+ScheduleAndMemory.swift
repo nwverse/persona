@@ -174,6 +174,82 @@ nonisolated extension APIClient {
             }
         }
     }
+    struct TasksBody: Decodable { var tasks: [ScheduledTask] }
+    struct TaskBody: Codable { var task: ScheduledTask }
+    func scheduledTasks() async throws -> [ScheduledTask] { try await get("/api/v1/assistant/tasks", as: TasksBody.self).tasks }
+    /// Creates `t` (no id yet) or saves the user's changes to it; returns it as the hub has it.
+    func saveTask(_ t: ScheduledTask, includesModelSettings: Bool = true) async throws -> ScheduledTask {
+        var t = t
+        t.includesModelSettings = includesModelSettings
+        let reply: TaskBody = t.id.isEmpty
+            ? try await post("/api/v1/assistant/tasks", body: t)
+            : try await put("/api/v1/assistant/tasks/\(t.id)", body: t)
+        return reply.task
+    }
+    func deleteTask(_ id: String) async throws { try await delete("/api/v1/assistant/tasks/\(id)") }
+
+    /// Skips the next scheduled run of a routine (`POST /api/v1/assistant/tasks/{id}/skip-next`, matching Web `Routines.tsx`).
+    func skipNextTask(_ id: String, at: String) async throws -> ScheduledTask {
+        struct Body: Encodable { var at: String }
+        return try await post("/api/v1/assistant/tasks/\(Self.kbID(id))/skip-next", body: Body(at: at), as: TaskBody.self).task
+    }
+
+    /// Cancels a pending skip-next on a routine (`DELETE /api/v1/assistant/tasks/{id}/skip-next?at=...&token=...`).
+    func cancelSkipNextTask(_ id: String, at: String, token: String) async throws -> ScheduledTask {
+        try await delete("/api/v1/assistant/tasks/\(Self.kbID(id))/skip-next", query: ["at": at, "token": token], as: TaskBody.self).task
+    }
+
+    func hotSwapRolePipeline(todoID: String, manager: String?, role: String, reason: String? = nil,
+                             expectedRevision: Int? = nil, idempotencyKey: String? = nil) async throws {
+        struct Body: Encodable {
+            let role: String
+            let reason: String?
+            let expected_revision: Int?
+            let idempotency_key: String?
+        }
+        let payload = Body(role: role, reason: reason, expected_revision: expectedRevision, idempotency_key: idempotencyKey)
+        try await pipelineWrite(todoID: todoID, manager: manager, tail: "hot-swap", payload: payload)
+    }
+
+    /// Applies one server-recommended recovery action (`POST /api/v1/tasks/{id}/pipeline/recover`, with the legacy
+    /// `/todos/{id}/pipeline/recover` twin), carrying the optimistic revision and idempotency key when known.
+    func recoverRolePipeline(todoID: String, manager: String?, action: RolePipelineRecoveryKind,
+                             expectedRevision: Int? = nil, idempotencyKey: String? = nil, note: String? = nil) async throws {
+        struct Body: Encodable {
+            let action: String
+            let expected_revision: Int?
+            let idempotency_key: String?
+            let note: String?
+        }
+        let payload = Body(action: action.rawValue, expected_revision: expectedRevision, idempotency_key: idempotencyKey, note: note)
+        try await pipelineWrite(todoID: todoID, manager: manager, tail: "recover", payload: payload)
+    }
+
+    /// Cancels a pipeline (`POST /api/v1/tasks/{id}/pipeline/cancel`, with the legacy twin).
+    func cancelRolePipeline(todoID: String, manager: String?, expectedRevision: Int? = nil, idempotencyKey: String? = nil) async throws {
+        struct Body: Encodable {
+            let expected_revision: Int?
+            let idempotency_key: String?
+        }
+        let payload = Body(expected_revision: expectedRevision, idempotency_key: idempotencyKey)
+        try await pipelineWrite(todoID: todoID, manager: manager, tail: "cancel", payload: payload)
+    }
+
+    /// Continues a blocked pipeline whose rework budget ran out (`POST /api/v1/tasks/{id}/pipeline/resume`, with the legacy twin).
+    func resumeRolePipeline(todoID: String, manager: String?) async throws {
+        struct Body: Encodable {}
+        try await pipelineWrite(todoID: todoID, manager: manager, tail: "resume", payload: Body())
+    }
+
+    private func pipelineWrite<Body: Encodable>(todoID: String, manager: String?, tail: String, payload: Body) async throws {
+        let encoded = HubPath.segment(todoID)
+        let extra = manager.flatMap { $0.isEmpty ? nil : [Self.managerHeader: $0] } ?? [:]
+        _ = try await TaskRouteFallback.twinWrite(canonical: taskWriteCanonical) {
+            try await self.request("POST", "/api/v1/tasks/\(encoded)/pipeline/\(tail)", body: payload, extraHeaders: extra)
+        } legacy: {
+            try await self.request("POST", "/api/v1/todos/\(encoded)/pipeline/\(tail)", body: payload, extraHeaders: extra)
+        }
+    }
     /// A saved place (Settings › Assistant › Saved Places, #1598): what a reminder by place goes off at when the user says
     /// "home" or "the office". The hub keeps them; the assistant reads them (`list_places`).
     struct SavedPlace: Codable, Identifiable, Hashable, Sendable {

@@ -1061,7 +1061,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		return "", err
 	}
 	fanoutAccepted, fanoutAt := false, time.Now()
-	if quote == nil && !openHandover && (!cfg.UrgentRelay || !effectiveUrgent) && !s.fanoutExempt(ctx, self) {
+	if quote == nil && !openHandover && (!cfg.UrgentRelay || !effectiveUrgent) && !relay.SenderExempt(cfg.Main, self, s.isLeader(ctx, self)) {
 		admitted, prev, hadPrev := s.admitFanout(ctx, self, c.SessionID, fanoutAt)
 		if !admitted {
 			n, ok := s.keepRelayLater(c.SessionID, relay.Message{From: self, FromTitle: from, Tool: "conversation_send", Text: a.Text, At: fanoutAt.UTC(), DeferredWake: true, ContentTaint: ct})

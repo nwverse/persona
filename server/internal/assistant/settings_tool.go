@@ -260,6 +260,19 @@ func (c *ownChange) card(l i18n.Lang) string {
 	return c.summary
 }
 
+func (s *Service) setHideDispatchedAgents(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	ch, err := settings.HideDispatchedAgentsSet(s.agentPrefs, adaptSettingsChange)(ctx, raw)
+	if err != nil || ch == nil || ch.apply == nil {
+		return ch, err
+	}
+	before, after, restoreArgs, ok := settings.HideDispatchedAgentsReversal(ctx, s.agentPrefs, raw)
+	if !ok {
+		return ch, nil
+	}
+	ch.reversible = &reversibleSetting{before: reversibleSettingJSON(before), after: reversibleSettingJSON(after), customSave: ch.apply, restoreTool: settings.ToolName, restoreArgs: restoreArgs}
+	return ch, nil
+}
+
 func (s *Service) ownSettings(ctx context.Context) []ownSetting {
 	values := moduleValues(s, ctx)
 	return slices.DeleteFunc(s.allOwnSettings(ctx), func(o ownSetting) bool {

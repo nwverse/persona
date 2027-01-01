@@ -618,12 +618,6 @@ func (f preparedFacts) CleanTitle(ix proto.Interaction) proto.Interaction {
 	return screencard.CleanTitle(ix)
 }
 
-// NoteCardBurstTripped satisfies the durable burst seam; the coalesce-only tracker records the supervisor notice
-// inside noteCardBurstNotice (no fail-closed denial).
-func (s *Service) NoteCardBurstTripped(ix proto.Interaction, v cardburst.Verdict) {
-	s.noteCardBurstNotice(ix, v)
-}
-
 func (f preparedFacts) ObserveBurst(ctx context.Context, ix proto.Interaction) cardburst.Verdict {
 	return f.s.cardBurstTracker().Observe(f.s.cardBurstScope(ctx, ix), ix)
 }

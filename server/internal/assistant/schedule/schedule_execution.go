@@ -564,7 +564,8 @@ func taskEditConfig(t Task) Task {
 	t.LastPhase, t.LastPhaseAt = "", time.Time{}
 	t.LastSessionID, t.LastStatus, t.LastError = "", "", ""
 	t.TodoProgress, t.StateNote = nil, nil
-	t.RadarFailureAck, t.RadarMissedAck = nil, nil // acknowledgement is runtime state, not edit configuration
+	t.OwnerConfigTrust, t.PermissionRerun = nil, nil // internal attestation/runtime state, not owner run settings
+	t.RadarFailureAck, t.RadarMissedAck = nil, nil   // acknowledgement is runtime state, not edit configuration
 	// A run recorded while the edit is validated may extend the empty-answer streak; MergeTaskEditRuntime keeps it.
 	t.EmptyAnswerFails, t.EmptyAnswerUntil, t.EmptyAnswerInput = 0, time.Time{}, ""
 	t.clearSkip() // a skip can be armed or consumed while a configuration edit is being validated

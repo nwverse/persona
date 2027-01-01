@@ -5194,16 +5194,17 @@ func (c *Component) ScheduleRoutes() {
 			} else {
 				Rearm(Task{}, &t, now)
 			}
-			// The legacy app list is owner-authenticated and always carries the definition: attest it.
-			if c.attestOwnerConfigForClientEdit(prev, &t, true) {
-				rotatedTrust[t.ID] = true
-			}
 			// Only the task endpoint can change the run settings of a task
 			// whose saved prompt has selections, including replacing that prompt.
 			if prev.PromptSelections && taskInputEditNeedsValidation(prev, t) {
 				sc.Mu.Unlock()
 				apierr.Write(w, http.StatusBadRequest, ErrTaskSelectionsOwner)
 				return
+			}
+			// The legacy app list is owner-authenticated and always carries the definition: attest it only for
+			// edits the owner is allowed to save.
+			if c.attestOwnerConfigForClientEdit(prev, &t, true) {
+				rotatedTrust[t.ID] = true
 			}
 			out = append(out, t)
 		}

@@ -147,14 +147,10 @@ func (h scheduleHost) IsInternalScheduleCaller(ctx context.Context, machine stri
 	return h.s.notifyGate().IsInternalScheduleCaller(ctx, machine, session)
 }
 
-// ExternalDataTool reports whether the named offered extension tool declares external_data, so the schedule trust
-// scan classifies its results as outside content (#51797).
 func (h scheduleHost) ExternalDataTool(name string) bool {
 	return exttools.TaintsTurn(h.s.ext, name)
 }
 
-// OwnerTurnClean verifies the calling turn is a hub-vouched owner turn free of external content, for schedule
-// fingerprint writes (#51797).
 func (h scheduleHost) OwnerTurnClean(ctx context.Context, machine, session string) bool {
 	return h.s.schedule().OwnerTurnClean(ctx, machine, session)
 }

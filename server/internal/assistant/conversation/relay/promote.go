@@ -60,6 +60,13 @@ func (r receiver) SaveReleased(ctx context.Context, quiet []Message) error {
 	return nil
 }
 
+// SenderExempt reports whether sender bypasses the per-sender wake cap: the owner's main conversation and a
+// direction leader fan out by role. Ordinary conversations keep the cap. The hub supplies the main conversation and
+// the leader predicate because the ledger itself knows only the relay state.
+func SenderExempt(main, sender string, leader bool) bool {
+	return sender != "" && (main == sender || leader)
+}
+
 // PromoteDue moves what sender's due deferred wakes keep for target into target's queue, past sender's wake cap and the
 // limits of route.
 func (b *Ledger) PromoteDue(ctx context.Context, sender, target string, now time.Time, route Route, exempt bool) Woken {
