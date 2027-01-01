@@ -3322,7 +3322,8 @@ New bounded-context persistence does not add methods to `*db.DB` or import domai
 
 - `db.Querier` (`Exec`, `Query`, `QueryRow`), implemented by both `db.SQLHandle` and `pgx.Tx` so SQL helpers work identically outside or inside a transaction;
 - `db.TxRunner` (`Transaction`, `TransactionContext`, `ReadSnapshot`);
-- `db.Executor` (`Querier` + `TxRunner` + `SendBatch`), satisfied by `db.NewExecutor(database)`.
+- `db.Executor` (`Querier` + `TxRunner` + `SendBatch`), satisfied by `db.NewExecutor(database)`;
+- `db.RequireWriterLeaseTx(ctx, tx)` for domain writes that must fail closed when the manager's writer lease is missing, stale, or in probation.
 
-`db.NewExecutor(database)` routes every call through `DB`'s `guardedPool`, preserving role bulkheads (`db.Background`, `db.Control`, `db.WithRole`), `#18578` bounded acquires and re-entry detection (`TransactionContext`), and manager writer-lease fencing without expanding `*db.DB`'s exported method set. Domain stores follow the same `#18578` rules (never hold `pgx.Tx` or open `pgx.Rows` across I/O or callbacks) and declare only the narrowest interface they need (or accept `db.Executor` / `db.TxRunner` directly).
+`db.NewExecutor(database)` routes every call through `DB`'s `guardedPool`, preserving role bulkheads (`db.Background`, `db.Control`, `db.WithRole`), `#18578` bounded acquires and re-entry detection (`TransactionContext`), and manager writer-lease fencing without expanding `*db.DB`'s exported method set. Domain stores follow the same `#18578` rules (never hold `pgx.Tx` or open `pgx.Rows` across I/O or callbacks) and declare only the narrowest interface they need (or accept `db.Executor` / `db.TxRunner` directly); see `server/internal/assistant/bgjob/jobstore/store.go` for the reference domain store.
 
