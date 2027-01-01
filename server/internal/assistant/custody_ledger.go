@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome" // the package's tests declare an outcome
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -268,6 +269,29 @@ func (s *Service) supervisors(ctx context.Context) supervisionstore.Directory {
 		s.directionRolesChanged(ctx, slices.DeleteFunc(before, spaceOnly), slices.DeleteFunc(after, spaceOnly))
 		s.mcpChanges.Notify()
 	})
+}
+
+// directionIdentities reads the stable direction mapping from the supervisor registry. The known conversations seed
+// only a store-less directory; with a store the seat rows are authoritative.
+func (s *Service) directionIdentities(ctx context.Context) (supervisionstore.Identities, error) {
+	var known []string
+	if records, loaded := s.directions().All(ctx); loaded {
+		for id := range records {
+			known = append(known, id)
+		}
+	}
+	return s.supervisors(ctx).Identities(ctx, known)
+}
+
+// directionStringIDs adapts the typed registry to the string-keyed seams the assistant components use.
+type directionStringIDs struct{ ids supervisionstore.Identities }
+
+func (a directionStringIDs) Of(id string) string {
+	return directionidadapt.Store(a.ids.Of(id)).ID
+}
+
+func (a directionStringIDs) Lead(id string) (string, bool) {
+	return a.ids.Lead(directionidadapt.Restore(directionidadapt.Record{ID: id}))
 }
 
 func (s *Service) migrateSupervisors(ctx context.Context) {

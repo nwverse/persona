@@ -45,6 +45,12 @@ func decodeStopLossBody(w http.ResponseWriter, body io.ReadCloser, dst any) erro
 	return nil
 }
 
+// DirectionIdentities maps direction ids to the stable storage id and back to the current lead conversation.
+type DirectionIdentities interface {
+	Of(id string) string
+	Lead(id string) (string, bool)
+}
+
 // RegisterStopLoss binds the three full-owner Manager stop-loss HTTP endpoints:
 //   - GET /api/v1/assistant/stoploss
 //   - POST /api/v1/assistant/stoploss
@@ -55,6 +61,7 @@ func RegisterStopLoss(
 	ctrlFn func() *stoploss.Controller,
 	observeErr func(error),
 	onChange func(context.Context, proto.StopLossDirective, proto.StopLossSnapshot) (interrupted, cancelled int),
+	directionIDs func(context.Context) (DirectionIdentities, error),
 ) {
 	if handle == nil {
 		return
@@ -107,6 +114,22 @@ func RegisterStopLoss(
 		if items == nil {
 			items = []proto.StopLossDirective{}
 		}
+		if directionIDs != nil {
+			ids, idErr := directionIDs(r.Context())
+			if idErr != nil {
+				apierr.Write(w, http.StatusServiceUnavailable, idErr)
+				return
+			}
+			for i := range items {
+				if items[i].Scope == proto.StopLossScopeDirection {
+					if lead, ok := ids.Lead(items[i].Target); ok {
+						items[i].Target = lead
+					} else {
+						items[i].Target = ""
+					}
+				}
+			}
+		}
 		apierr.WriteJSON(w, wire.StopLossListResponse{Revision: rev, Items: items})
 	})
 
@@ -136,6 +159,19 @@ func RegisterStopLoss(
 			return
 		}
 		ttl := time.Duration(req.TTLSeconds) * time.Second
+		if req.Scope == proto.StopLossScopeDirection && directionIDs != nil {
+			ids, idErr := directionIDs(r.Context())
+			if idErr != nil {
+				apierr.Write(w, http.StatusServiceUnavailable, idErr)
+				return
+			}
+			if fixed := ids.Of(req.Target); fixed != "" {
+				req.Target = fixed
+			} else {
+				apierr.Write(w, http.StatusBadRequest, errors.New("stoploss: unknown direction target"))
+				return
+			}
+		}
 		created, snap, err := ctrl.Activate(r.Context(), proto.StopLossDirective{
 			ID:        req.ID,
 			Scope:     req.Scope,
@@ -159,6 +195,11 @@ func RegisterStopLoss(
 		interrupted, cancelled := 0, 0
 		if onChange != nil {
 			interrupted, cancelled = onChange(r.Context(), created, snap)
+		}
+		if directionIDs != nil {
+			if ids, idErr := directionIDs(r.Context()); idErr == nil {
+				leadDirectiveTarget(&created, ids)
+			}
 		}
 		apierr.WriteJSON(w, wire.StopLossMutateResponse{
 			Revision:    snap.Revision,
@@ -202,6 +243,11 @@ func RegisterStopLoss(
 		if onChange != nil && cleared.State == proto.StopLossStateCleared && cleared.Revision > prevRev {
 			interrupted, cancelled = onChange(r.Context(), cleared, snap)
 		}
+		if directionIDs != nil {
+			if ids, idErr := directionIDs(r.Context()); idErr == nil {
+				leadDirectiveTarget(&cleared, ids)
+			}
+		}
 		apierr.WriteJSON(w, wire.StopLossMutateResponse{
 			Revision:    snap.Revision,
 			Directive:   cleared,
@@ -209,6 +255,18 @@ func RegisterStopLoss(
 			Cancelled:   cancelled,
 		})
 	})
+}
+
+// leadDirectiveTarget rewrites a stored direction scope target to the conversation clients know.
+func leadDirectiveTarget(d *proto.StopLossDirective, ids DirectionIdentities) {
+	if d == nil || d.Scope != proto.StopLossScopeDirection {
+		return
+	}
+	if lead, ok := ids.Lead(d.Target); ok {
+		d.Target = lead
+	} else {
+		d.Target = ""
+	}
 }
 
 // EnsureStopLossController lazily initializes and hydrates the per-Service stop-loss controller
@@ -336,7 +394,7 @@ func ApplyStopLossEffects(
 	pendingInteractions func() []proto.Interaction,
 	canonicalMachine func(string) string,
 	activeSessions func(context.Context) []proto.Session,
-	sessionTarget func(context.Context, proto.Session) stoploss.Target,
+	sessionTarget func(context.Context, proto.Session) (stoploss.Target, error),
 	interruptSession func(context.Context, string, string) error,
 ) (interrupted, cancelled int) {
 	canon := func(m string) string {
@@ -400,7 +458,10 @@ func ApplyStopLossEffects(
 			if ownerCards[key] {
 				continue
 			}
-			target := sessionTarget(ctx, sess)
+			target, err := sessionTarget(ctx, sess)
+			if err != nil {
+				continue
+			}
 			if _, ok := ctrl.ShouldCancelActive(target); !ok {
 				continue
 			}

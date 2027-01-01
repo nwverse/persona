@@ -362,8 +362,9 @@ func (s *Service) sweepAdmissionQueueDue(ctx context.Context) time.Time {
 			if q.Claimed {
 				return
 			}
-			if q.NextAt.After(now) && !s.admissionLineClear(cctx, now, pt, q) ||
-				stopLossCtrl(s).Evaluate(stopLossTarget(s, cctx, pt.TodoID, "", pt.Machine, pt.Launcher, pt.Model, "")).DrainsNewOnly() {
+			stopLossTargetValue, stopLossErr := stopLossTarget(s, cctx, pt.TodoID, "", pt.Machine, pt.Launcher, pt.Model, "")
+			stopLossDrain := stopLossErr != nil || stopLossCtrl(s).Evaluate(stopLossTargetValue).DrainsNewOnly()
+			if q.NextAt.After(now) && !s.admissionLineClear(cctx, now, pt, q) || stopLossDrain {
 				if at := q.NextAt; at.After(now) && (nextWake.IsZero() || at.Before(nextWake)) {
 					nextWake = at
 				}

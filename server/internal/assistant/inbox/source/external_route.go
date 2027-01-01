@@ -96,30 +96,31 @@ func ExternalDirectAgentAllowed(ref w.ExternalRef, route w.ExternalDeliveryRoute
 
 // ExternalRouteFacts collects the current records the supervisor choice reads. TaskSupervisorLive says the to-do's
 // supervising conversation exists, is an Assistant and is hosted where the settings say. Direction and DirectionFound
-// describe the direction the to-do resolves to (or the direction target itself).
+// describe the direction the to-do resolves to (or the direction target itself), looked up by its current lead
+// conversation; DirectionLead is that conversation ("" when the direction is ended or otherwise unleadable).
 type ExternalRouteFacts struct {
 	main               string
 	todo               todobook.Todo
 	todoFound          bool
-	todoDirection      string
 	taskSupervisorLive bool
 	direction          directionowner.Direction
 	directionFound     bool
+	directionLead      string
 }
 
 // NewExternalRouteFacts is the root's snapshot for one supervisor choice.
-func NewExternalRouteFacts(main string, todo todobook.Todo, todoFound bool, todoDirection string,
-	taskSupervisorLive bool, direction directionowner.Direction, directionFound bool) ExternalRouteFacts {
-	return ExternalRouteFacts{main: main, todo: todo, todoFound: todoFound, todoDirection: todoDirection,
-		taskSupervisorLive: taskSupervisorLive, direction: direction, directionFound: directionFound}
+func NewExternalRouteFacts(main string, todo todobook.Todo, todoFound bool,
+	taskSupervisorLive bool, direction directionowner.Direction, directionFound bool, directionLead string) ExternalRouteFacts {
+	return ExternalRouteFacts{main: main, todo: todo, todoFound: todoFound,
+		taskSupervisorLive: taskSupervisorLive, direction: direction, directionFound: directionFound,
+		directionLead: directionLead}
 }
 
 // ExternalSupervisorID chooses the conversation that receives an update when no direct Agent did: the to-do's live
-// supervisor, else its current direction, else the main conversation. proceed is false when a to-do target is gone or
-// closed: the update stays a feed item. An outside direction does not host it. An empty id means the feed.
+// supervisor, else its current direction lead, else the main conversation. proceed is false when a to-do target is gone
+// or closed: the update stays a feed item. An outside direction does not host it. An empty id means the feed.
 func ExternalSupervisorID(target w.ExternalInboxTarget, facts ExternalRouteFacts) (id string, proceed bool) {
 	supervisor := facts.main
-	resolved := string(target.ID)
 	if target.Kind == w.ExternalTargetTodo {
 		if !facts.todoFound || !ExternalTodoOpen(facts.todo) {
 			return "", false
@@ -127,13 +128,9 @@ func ExternalSupervisorID(target w.ExternalInboxTarget, facts ExternalRouteFacts
 		if facts.todo.Supervision != nil && facts.todo.Supervision.Supervisor != "" && facts.taskSupervisorLive {
 			supervisor = facts.todo.Supervision.Supervisor
 		}
-		resolved = facts.todo.DirectionID
-		if facts.todoDirection != "" {
-			resolved = facts.todoDirection
-		}
 	}
-	if resolved != "" && facts.directionFound && facts.direction.EndedAt == nil && facts.direction.Outside == nil {
-		supervisor = resolved
+	if facts.directionFound && facts.direction.EndedAt == nil && facts.direction.Outside == nil && facts.directionLead != "" {
+		supervisor = facts.directionLead
 	}
 	return supervisor, true
 }
@@ -157,20 +154,24 @@ func ExternalTodoCreate(directionOK, hasTitle bool) (bool, error) {
 	return hasTitle, nil
 }
 
-// ExternalTodoOrigin is the conversation a created to-do belongs to: its authorizing direction, unless that is an
-// outside direction (which has no local conversation).
-func ExternalTodoOrigin(d directionowner.Direction, scope w.ExternalInboxTarget) string {
-	if d.Outside != nil {
+// ExternalTodoOrigin is the conversation a created to-do belongs to: its authorizing direction's current lead,
+// unless that is an outside direction (which has no local conversation).
+func ExternalTodoOrigin(lead string, outside bool) string {
+	if outside {
 		return ""
 	}
-	return string(scope.ID)
+	return lead
 }
 
-// ExternalFeedConversation chooses the conversation a routed item's activity entry belongs to: the to-do's origin,
-// unless that is absent or a leader reference, in which case the main conversation.
-func ExternalFeedConversation(target w.ExternalInboxTarget, todoOrigin string, leaderRef bool, main string) string {
+// ExternalFeedConversation chooses the conversation a routed item's activity entry belongs to: the direction's
+// current lead, or the to-do's origin, unless that is absent or a leader reference, in which case the main
+// conversation. An ended or unleadable direction falls back to main.
+func ExternalFeedConversation(target w.ExternalInboxTarget, todoOrigin string, leaderRef bool, main, directionLead string) string {
 	if target.Kind != w.ExternalTargetTodo {
-		return string(target.ID)
+		if directionLead != "" {
+			return directionLead
+		}
+		return main
 	}
 	if todoOrigin == "" || leaderRef {
 		return main

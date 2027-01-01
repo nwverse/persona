@@ -21,13 +21,13 @@ type externalSourcesPorts struct {
 	AuditFleetAutonomy            func(ctx context.Context, machine, session, toolName, op, setting, summary string, before, after json.RawMessage, restoreTool string, restoreArgs json.RawMessage, class proto.DecisionClass, save func(context.Context) error) error
 	CardWait                      func() time.Duration
 	Direction                     func(ctx context.Context, id string) (name string, exists, loaded bool)
+	Identities                    func(ctx context.Context) (externalsources.DirectionIdentities, error)
 	DispatchScheduleGuard         func(ctx context.Context, machine, self string) error
 	EnsureTodosLoaded             func(ctx context.Context) error
 	InternalFleetAutonomyCallerOK func(ctx context.Context, machine, session string) bool
 	IsGuest                       func(ctx context.Context, machine, session string) bool
 	IsPageRoutineConversation     func(ctx context.Context, machine, session string) bool
 	KnownSpace                    func(ctx context.Context, self string) (string, error)
-	SavedLeaders                  func(ctx context.Context) ([]string, bool)
 	MainOn                        func(ctx context.Context, machine, session string) bool
 	OwnerTurnTexts                func(ctx context.Context, machine, session string) ([]string, bool)
 	TodoTitle                     func(id string) (string, bool)
@@ -53,7 +53,6 @@ func NewExternalSources(base platform.Base, request platform.Request, p External
 		portCheck{"IsGuest", p.IsGuest != nil},
 		portCheck{"IsPageRoutineConversation", p.IsPageRoutineConversation != nil},
 		portCheck{"KnownSpace", p.KnownSpace != nil},
-		portCheck{"SavedLeaders", p.SavedLeaders != nil},
 		portCheck{"MainOn", p.MainOn != nil},
 		portCheck{"OwnerTurnTexts", p.OwnerTurnTexts != nil},
 		portCheck{"TodoTitle", p.TodoTitle != nil},
@@ -110,8 +109,8 @@ func (h externalSourcesHost) KnownSpace(ctx context.Context, self string) (strin
 	return h.externalSourcesPorts.KnownSpace(ctx, self)
 }
 
-func (h externalSourcesHost) Leaders(ctx context.Context) ([]string, bool) {
-	return h.externalSourcesPorts.SavedLeaders(ctx)
+func (h externalSourcesHost) Identities(ctx context.Context) (externalsources.DirectionIdentities, error) {
+	return h.externalSourcesPorts.Identities(ctx)
 }
 
 func (h externalSourcesHost) MainOn(ctx context.Context, machine, session string) bool {

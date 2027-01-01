@@ -15,6 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/directionid"
+	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -250,5 +252,109 @@ func TestUsageDirectionsPostgres(t *testing.T) {
 	}
 	if rows, err := store.UsageDirectionSpans(ctx, now.Add(-7*24*time.Hour), end); err != nil || len(rows) > 0 {
 		t.Fatalf("after pruning: %+v %v", rows, err)
+	}
+}
+
+type fakeUsageIdentity struct {
+	of   map[string]string
+	lead map[string][2]string // id -> conversation, and whether Lead is true
+}
+
+func (f fakeUsageIdentity) Of(id string) directionid.ID { return directionid.ParseID(f.of[id]) }
+func (f fakeUsageIdentity) Lead(id directionid.ID) (string, bool) {
+	v, ok := f.lead[directionidadapt.Store(id).ID]
+	if !ok {
+		return "", false
+	}
+	return v[0], v[1] == "1"
+}
+
+// The same direction is stored under its fixed id and, by an older writer, under the lead conversation id. Both
+// spellings merge before output, which names the current lead conversation.
+func TestUsageDirectionIdentityCanonicalization(t *testing.T) {
+	ids := fakeUsageIdentity{
+		of:   map[string]string{"x": "x", "y": "x", "dir-z": "dir-z"},
+		lead: map[string][2]string{"x": {"y", "1"}, "dir-z": {"x", "1"}, "ended-x": {"", "0"}},
+	}
+	// The fixed id is recognized first: Of is conversation-first and would move x to x's new direction.
+	if got := canonicalDirection("x", ids); got != "x" {
+		t.Errorf("fixed key x canonicalized to %q", got)
+	}
+	if got := canonicalDirection("y", ids); got != "x" {
+		t.Errorf("conversation spelling y canonicalized to %q", got)
+	}
+	// x handed dir-x to y and leads dir-z: the two histories stay separate.
+	if got := canonicalDirection("dir-z", ids); got != "dir-z" {
+		t.Errorf("new direction key canonicalized to %q", got)
+	}
+	if got := outputDirection("x", ids); got != "y" {
+		t.Errorf("output lead = %q, want y", got)
+	}
+	if got := outputDirection("dir-z", ids); got != "x" {
+		t.Errorf("output lead for dir-z = %q, want x", got)
+	}
+	// An unleadable id outputs an empty string, never the fixed id text.
+	if got := outputDirection("ended-x", ids); got != "" {
+		t.Errorf("ended direction output = %q, want empty", got)
+	}
+	for _, sentinel := range []wireids.ConversationID{"", devicewire.UsageMain, devicewire.UsageUnassigned} {
+		if got := canonicalDirection(sentinel, ids); got != sentinel || outputDirection(sentinel, ids) != sentinel {
+			t.Errorf("sentinel %q changed: %q/%q", sentinel, got, outputDirection(sentinel, ids))
+		}
+	}
+}
+
+// Real PostgreSQL: one direction is written once under its fixed id and once under the lead conversation id by an
+// older writer; the report merges both rows and names the current lead.
+func TestUsageDirectionsStableIDMergesSpellingsPostgres(t *testing.T) {
+	ctx := t.Context()
+	dsn := os.Getenv(dbtest.Env)
+	if dsn == "" {
+		t.Skip("test database is required")
+	}
+	store, err := db.Open(ctx, dsn, db.AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.TruncateForTest(ctx); err != nil {
+		t.Fatal(err)
+	}
+	identity := fakeUsageIdentity{
+		of:   map[string]string{"x": "x", "y": "x"},
+		lead: map[string][2]string{"x": {"y", "1"}},
+	}
+	d := New(Options{Store: store, UsageOwners: func(context.Context, map[string][]string) (UsageOwnerLookup, error) {
+		return func(_, session string, _ int64) devicewire.UsageOwner {
+			if session == "fixed" {
+				return devicewire.UsageOwner{DirectionID: "x", Role: devicewire.UsageWorker}
+			}
+			return devicewire.UsageOwner{DirectionID: "y", Role: devicewire.UsageWorker}
+		}, nil
+	}, UsageDirectionIdentity: func(context.Context) (UsageDirectionIdentity, error) {
+		return identity, nil
+	}})
+	now := time.Now().UTC().Truncate(time.Minute)
+	writes := []usageWrite{}
+	for _, session := range []string{"fixed", "old"} {
+		bucket := directionBucket(now, proto.UsageDirAssistant, map[string]int64{session: 1})
+		writes = append(writes, usageWrite{machine: "box", add: true, buckets: []proto.UsageBucket{bucket.UsageBucket},
+			sessions: []map[string]proto.UsageCounts{bucket.Sessions}})
+	}
+	d.saveUsage(ctx, store, writes)
+	from, to, _ := directionWindow(now, "24h")
+	got, err := d.usageDirections(ctx, "24h", from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Directions) != 1 {
+		t.Fatalf("want one merged direction, got %+v", got.Directions)
+	}
+	row := got.Directions[0]
+	if row.DirectionID != "y" {
+		t.Fatalf("output direction = %q, want current lead y", row.DirectionID)
+	}
+	if row.Total.Input != directionCounts(2).Input || row.Total.Output != directionCounts(2).Output {
+		t.Fatalf("merged totals wrong: %+v", row.Total)
 	}
 }

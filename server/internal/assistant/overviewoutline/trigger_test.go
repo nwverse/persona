@@ -118,6 +118,14 @@ func (m *memStore) byKey(key string) (db.OutlineNodeRow, bool) {
 }
 
 // fakeBase is the platform the trigger reads: its store, its log and the time zone.
+// triggerIdentities keeps the no-handover mapping in trigger tests.
+type triggerIdentities struct{}
+
+func (triggerIdentities) Of(id string) string { return id }
+func (triggerIdentities) Lead(id string) (string, bool) {
+	return id, id != ""
+}
+
 type fakeBase struct {
 	platform.Base
 	st   *memStore
@@ -191,6 +199,7 @@ func newRig(t *testing.T) *rig {
 		func(context.Context) map[string]string { return map[string]string{"dir-a": "Example direction A"} },
 		func(_ context.Context, id string) bool { return id == "main-sid" },
 		func(_ context.Context, id string) bool { return id == "dir-a" },
+		func(context.Context) (DirectionIdentities, error) { return triggerIdentities{}, nil },
 		func() JSONModel { return r.model }).WithIDs(agentrefadapt.Wire)
 	r.trig.readTurn = func(_ context.Context, _, sid string) (string, string, []proto.Item, error) {
 		r.mu.Lock()

@@ -46,6 +46,9 @@ func EffectiveLinkTime(ctx context.Context, now time.Time) time.Time {
 // UsageMembership joins a batch of local session counts to the manager's
 // directions. Neither a launcher, a directory nor a session ID alone proves
 // ownership. Only registered directions, including ended ones, can own usage.
+// directions maps each leader conversation id to the stable id of the direction
+// it leads; the leader table keeps conversation keys, while every direction
+// value it hands out, and the filed and link keys, are stable direction ids.
 type UsageMembership struct {
 	known           map[string]bool
 	leaders         map[[2]string]wireids.ConversationID
@@ -59,14 +62,21 @@ type usageLink struct {
 	from, until                         time.Time
 }
 
-func NewUsageMembership(main string, special map[[2]string]bool, known map[string]bool) *UsageMembership {
-	m := &UsageMembership{known: known, leaders: map[[2]string]wireids.ConversationID{}, filed: map[[2]string]string{}}
+// NewUsageMembership builds the leader table from special conversations and
+// directions (conversation id to stable direction id).
+func NewUsageMembership(main string, special map[[2]string]bool, directions map[string]string) *UsageMembership {
+	m := &UsageMembership{known: map[string]bool{}, leaders: map[[2]string]wireids.ConversationID{}, filed: map[[2]string]string{}}
+	for _, direction := range directions {
+		m.known[direction] = true
+	}
 	for key := range special {
 		switch {
 		case key[1] == main && main != "":
 			m.leaders[key] = devicewire.UsageMain
-		case known[key[1]]:
-			m.leaders[key] = wireids.ConversationID(key[1])
+		default:
+			if direction, ok := directions[key[1]]; ok {
+				m.leaders[key] = wireids.ConversationID(direction)
+			}
 		}
 	}
 	return m
@@ -76,8 +86,8 @@ func NewUsageMembership(main string, special map[[2]string]bool, known map[strin
 // exposes PersonaStartedSessions, loads the recent Persona-started sessions so
 // unassigned usage distinguishes platform-started sessions (unknown) from
 // standalone terminal sessions (manual).
-func NewUsageMembershipWithStore(ctx context.Context, store any, main string, special map[[2]string]bool, known map[string]bool, scope map[string][]string, aliases func(string) []string) (*UsageMembership, error) {
-	m := NewUsageMembership(main, special, known)
+func NewUsageMembershipWithStore(ctx context.Context, store any, main string, special map[[2]string]bool, directions map[string]string, scope map[string][]string, aliases func(string) []string) (*UsageMembership, error) {
+	m := NewUsageMembership(main, special, directions)
 	if reader, ok := store.(interface {
 		PersonaStartedSessions(context.Context, time.Time, []string, []string) (map[[2]string]time.Time, error)
 	}); ok {

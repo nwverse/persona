@@ -747,8 +747,14 @@ func (s *Service) externalSources() *externalsources.Component {
 		IsPageRoutineConversation:     s.isPageRoutineConversation,
 		KnownSpace:                    s.knownSpace,
 		SourceRequiresChosenSender:    s.inboxAccess().RequiresChosenSender,
-		SavedLeaders:                  s.externalSourceLeaders,
-		MainOn:                        s.externalSourceMainOn,
+		Identities: func(ctx context.Context) (externalsources.DirectionIdentities, error) {
+			ids, err := s.directionIdentities(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return directionStringIDs{ids: ids}, nil
+		},
+		MainOn: s.externalSourceMainOn,
 		OwnerTurnTexts: func(ctx context.Context, machine, session string) ([]string, bool) {
 			return s.schedule().VerifiedOwnerTurnTexts(ctx, machine, session)
 		},
@@ -806,17 +812,6 @@ func (s *Service) externalDirectionExists(ctx context.Context, id assistantwire.
 // broadcastWatchesChanged tells the apps that the watch rules changed.
 func (s *Service) broadcastWatchesChanged(ctx context.Context) {
 	s.broadcastEvent(ctx, assistantwire.ExternalWatchesChangedEvent{Type: assistantwire.EventExternalWatchesChanged})
-}
-
-// externalSourceLeaders are the saved settings' Leaders, read through the task-workspace projection that already
-// counts them.
-func (s *Service) externalSourceLeaders(ctx context.Context) ([]string, bool) {
-	saved, ok := s.savedSettings(ctx)
-	if !ok {
-		return nil, false
-	}
-	_, leaders := saved.hasTaskWorkspaceSettings()
-	return leaders, true
 }
 
 // externalSourceMainOn compares with the saved settings' Main and the machine their route runs it on.

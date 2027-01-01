@@ -174,6 +174,15 @@ func (d Decision) Reason() string {
 	return fmt.Sprintf("stop-loss %s active on %s:%s", d.action.String(), d.directive.Scope, d.directive.Target)
 }
 
+// DrainDecision is the fail-closed decision when a target's direction identity cannot be resolved: new work is
+// drained rather than matched against a conversation spelling.
+func DrainDecision(reason string) Decision {
+	return Decision{action: ActionDrain, directive: proto.StopLossDirective{
+		ID: "sl_identity", Scope: proto.StopLossScopeMachine, Target: "*",
+		Action: proto.StopLossActionDrain, State: proto.StopLossStateActive, Reason: reason,
+	}}
+}
+
 // BlockedError is returned when an operation is refused by an active stop-loss directive.
 type BlockedError struct {
 	decision Decision

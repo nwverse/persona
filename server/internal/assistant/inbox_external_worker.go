@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 )
 
 type externalTarget = w.ExternalInboxTarget
@@ -77,12 +78,26 @@ func (h externalDispatch) Select(ctx context.Context, work w.ExternalInboxWork) 
 }
 
 func (s *Service) externalTargetBriefs(ctx context.Context, config w.ExternalRoutingConfiguration) (map[externalTarget]externalCandidateBrief, error) {
+	ids, err := s.directionIdentities(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var records map[string]directionowner.Direction
 	loaded := true
 	if slices.ContainsFunc(config.Lookup.Matches, func(m w.ExternalBindingMatch) bool {
 		return m.TargetKind == w.ExternalTargetDirection
 	}) {
-		records, loaded = s.directions().All(ctx)
+		all, ok := s.directions().All(ctx)
+		loaded = ok
+		if ok {
+			// Brief keys are the binding's stable direction id; the book is keyed by the current lead conversation.
+			records = make(map[string]directionowner.Direction, len(all))
+			for conversation, d := range all {
+				if fixed := directionidadapt.Store(ids.Of(conversation)).ID; fixed != "" {
+					records[fixed] = d
+				}
+			}
+		}
 	}
 	return source.ExternalTargetBriefs(config, s.todoNow, records, loaded)
 }

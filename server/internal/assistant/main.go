@@ -41,6 +41,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 	"github.com/nwverse/persona/server/internal/errreport"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extmgr/larkxdm"
@@ -357,6 +358,16 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	peers, devs := managerhost.New(devices.Options{Edition: build.Edition, PackageHub: func() *bus.Client { return bh.Client() }, Store: database, ConfigFile: o.ConfigFile, SecretKey: o.SecretKey, TailcatKey: o.TailcatKey, ManagerID: o.ID,
 		MachineAliases: machineAliases,
 		UsageOwners:    managerhost.DeferredUsageOwners(&svc, (*Service).usageOwners),
+		UsageDirectionIdentity: func(ctx context.Context) (devices.UsageDirectionIdentity, error) {
+			if svc == nil {
+				return nil, errors.New("usage direction identities not initialized")
+			}
+			ids, err := svc.directionIdentities(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return ids, nil
+		},
 		OnSessionUsage: func(ctx context.Context, machine wireids.MachineID, session wireids.SessionID, _ string, byModel map[string]proto.UsageCounts, incremental bool) {
 			budgetRuntime(svc).RecordSessionUsage(ctx, machine, session, byModel, incremental)
 		},
@@ -686,9 +697,23 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 	if err != nil {
 		return nil, err
 	}
-	special, known, err := s.directionSpecialSessions(ctx, cfg)
+	special, knownConversations, err := s.directionSpecialSessions(ctx, cfg)
 	if err != nil {
 		return nil, err
+	}
+	identities, err := s.directionIdentities(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// The membership table keeps conversation keys for leaders and the stable direction ids everywhere else.
+	directions := make(map[string]string, len(knownConversations))
+	for conversation := range knownConversations {
+		direction := identities.Of(conversation)
+		stored := directionidadapt.Store(direction).ID
+		if stored == "" {
+			return nil, fmt.Errorf("no direction mapping for supervisor conversation %q", conversation)
+		}
+		directions[conversation] = stored
 	}
 	records, err := s.directionSessionRecords(ctx)
 	if err != nil {
@@ -702,7 +727,7 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 			delete(special, key) // registered for workers, no leader conversation
 		}
 	}
-	owners, err := managerhost.NewUsageMembershipWithStore(ctx, s.store(), cfg.Main, special, known, sessions, s.PhysicalAliases)
+	owners, err := managerhost.NewUsageMembershipWithStore(ctx, s.store(), cfg.Main, special, directions, sessions, s.PhysicalAliases)
 	if err != nil {
 		return nil, err
 	}
@@ -711,10 +736,30 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 	}
 	links, _ := s.todos.agentLinks()
 	for _, l := range links {
-		owners.Link(l.MachineID, l.SessionID, l.todo, l.direction, l.directionStored, l.LinkedAt, l.ReleasedAt, l.DismissedAt)
+		direction := l.direction
+		if direction != "" {
+			direction = directionidadapt.Store(identities.Of(direction)).ID
+			if direction == "" {
+				return nil, fmt.Errorf("no direction mapping for task direction %q", l.direction)
+			}
+		}
+		owners.Link(l.MachineID, l.SessionID, l.todo, direction, l.directionStored, l.LinkedAt, l.ReleasedAt, l.DismissedAt)
 	}
-	return owners.Lookup(s.canonical, conversationhistory.IndexLookup(index, s.PhysicalAliases), func(directions map[string]string) map[string]string {
+	return owners.Lookup(s.canonical, conversationhistory.IndexLookup(index, s.PhysicalAliases), func(map[string]string) map[string]string {
+		// Legacy tasks infer a direction from the supervisor or origin conversation, which the workspace resolver
+		// still receives; give it the conversations that lead each known direction and convert every answer back.
+		conversations := map[string]string{}
+		for _, stable := range directions {
+			if lead, ok := identities.Lead(directionidadapt.Restore(directionidadapt.Record{ID: stable})); ok {
+				conversations[lead] = lead
+			}
+		}
 		items := s.treeTodos()
-		return s.directionOwners(items, true).resolveEffectiveDirections(items, directions)
+		resolved := s.directionOwners(items, true).resolveEffectiveDirections(items, conversations)
+		out := make(map[string]string, len(resolved))
+		for todoID, raw := range resolved {
+			out[todoID] = directionidadapt.Store(identities.Of(raw)).ID
+		}
+		return out
 	}), nil
 }

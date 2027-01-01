@@ -37,6 +37,8 @@ type Host interface {
 	// Direction is the direction id in the direction book: its name, whether the book has it, and whether the book
 	// could be read (2 uses).
 	Direction(ctx context.Context, id string) (name string, exists, loaded bool)
+	// Identities maps caller-visible direction ids and stable storage ids through the supervisor registry.
+	Identities(ctx context.Context) (DirectionIdentities, error)
 	// DispatchScheduleGuard is Service.dispatchScheduleGuard (1 uses).
 	DispatchScheduleGuard(ctx context.Context, machine string, self string) error
 	// EnsureTodosLoaded is Service.ensureTodosLoaded (1 uses).
@@ -49,8 +51,6 @@ type Host interface {
 	IsPageRoutineConversation(ctx context.Context, machine string, session string) bool
 	// KnownSpace is Service.knownSpace: the space a conversation works in (1 uses).
 	KnownSpace(ctx context.Context, self string) (string, error)
-	// Leaders are the directions the saved settings name; false when the settings could not be read (1 uses).
-	Leaders(ctx context.Context) ([]string, bool)
 	// MainOn says whether session on machine is the main conversation, on the machine the saved settings route it to
 	// (1 uses).
 	MainOn(ctx context.Context, machine string, session string) bool
@@ -69,6 +69,13 @@ type Host interface {
 	WaitPreparedCard(ctx context.Context, ix proto.Interaction, op approval.Operation) (approval.Outcome, error)
 	// WatchesChanged tells the apps that the watch rules changed (7 uses).
 	WatchesChanged(ctx context.Context)
+}
+
+// DirectionIdentities is the supervisor registry's direction mapping: Of canonicalizes a caller or legacy id to the
+// stable direction id, Lead gives the conversation that currently leads it.
+type DirectionIdentities interface {
+	Of(id string) string
+	Lead(id string) (string, bool)
 }
 
 // Component is the external sources on a Host. It holds no state of its own: the bindings, the policies and the watch

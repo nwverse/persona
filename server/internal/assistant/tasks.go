@@ -45,6 +45,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -1637,7 +1638,7 @@ func stopLossCtrl(s *Service) *stoploss.Controller {
 	return taskapp.EnsureStopLossController(&s.tasks.stopLoss, s.store())
 }
 
-func stopLossTarget(s *Service, ctx context.Context, todoID, directionID, machine, launcher, model, session string) stoploss.Target {
+func stopLossTarget(s *Service, ctx context.Context, todoID, directionID, machine, launcher, model, session string) (stoploss.Target, error) {
 	rootID, dir := taskapp.ResolveStopLossRootTodo(todoID, func(id string) (string, string, bool) {
 		t, ok := s.todoNow(id)
 		if !ok {
@@ -1654,10 +1655,27 @@ func stopLossTarget(s *Service, ctx context.Context, todoID, directionID, machin
 	if dir == "" {
 		dir = directionID
 	}
+	if dir != "" {
+		ids, err := s.directionIdentities(ctx)
+		if err != nil {
+			return stoploss.Target{}, err
+		}
+		fixed := directionidadapt.Store(ids.Of(dir)).ID
+		if fixed == "" {
+			return stoploss.Target{}, errExternalDirectionUnknown
+		}
+		dir = fixed
+	}
 	if machine != "" {
 		machine = s.canonical(machine)
 	}
-	return taskapp.StopLossTarget(todoID, rootID, dir, machine, launcher, model, session)
+	return taskapp.StopLossTarget(todoID, rootID, dir, machine, launcher, model, session), nil
+}
+
+// stopLossIdentityDecision fails closed when the direction mapping cannot be read: a safety control must not match
+// against a conversation spelling.
+func stopLossIdentityDecision(err error) stoploss.Decision {
+	return stoploss.DrainDecision(err.Error())
 }
 
 func evalStopLossTarget(s *Service, ctx context.Context, target stoploss.Target) stoploss.Decision {
@@ -1670,15 +1688,27 @@ func evalStopLossTarget(s *Service, ctx context.Context, target stoploss.Target)
 			tid = t.ID
 		}
 	}
-	return stopLossCtrl(s).Evaluate(stopLossTarget(s, ctx, tid, target.Direction(), target.Machine(), target.Launcher(), target.Model(), target.Session()))
+	resolved, err := stopLossTarget(s, ctx, tid, target.Direction(), target.Machine(), target.Launcher(), target.Model(), target.Session())
+	if err != nil {
+		return stopLossIdentityDecision(err)
+	}
+	return stopLossCtrl(s).Evaluate(resolved)
 }
 
 func checkStopLossStart(s *Service, ctx context.Context, todoID, machine, launcher, model string) error {
-	return stopLossCtrl(s).CheckNewStart(stopLossTarget(s, ctx, todoID, "", machine, launcher, model, ""))
+	target, err := stopLossTarget(s, ctx, todoID, "", machine, launcher, model, "")
+	if err != nil {
+		return err
+	}
+	return stopLossCtrl(s).CheckNewStart(target)
 }
 
 func checkStopLossPostStart(s *Service, ctx context.Context, todoID, machine, launcher, model, sid string) error {
-	dec, ok := stopLossCtrl(s).ShouldCancelActive(stopLossTarget(s, ctx, todoID, "", machine, launcher, model, sid))
+	target, err := stopLossTarget(s, ctx, todoID, "", machine, launcher, model, sid)
+	if err != nil {
+		return err
+	}
+	dec, ok := stopLossCtrl(s).ShouldCancelActive(target)
 	if !ok {
 		return nil
 	}
@@ -1706,7 +1736,12 @@ func applyStopLossChange(s *Service, ctx context.Context, d proto.StopLossDirect
 					if p.State != planStarted || pt.Queue == nil {
 						continue
 					}
-					if dec, ok := ctrl.ShouldCancelActive(stopLossTarget(s, qctx, pt.TodoID, "", pt.Machine, pt.Launcher, pt.Model, "")); ok {
+					target, err := stopLossTarget(s, qctx, pt.TodoID, "", pt.Machine, pt.Launcher, pt.Model, "")
+					if err != nil {
+						s.logf("stop-loss target for %s: %v", pt.TodoID, err)
+						continue
+					}
+					if dec, ok := ctrl.ShouldCancelActive(target); ok {
 						cleared := false
 						if s.patchPlanTask(qctx, p.ID, i, func(t *PlanTask) {
 							if t.Queue != nil {
@@ -1733,7 +1768,7 @@ func applyStopLossChange(s *Service, ctx context.Context, d proto.StopLossDirect
 			}
 			return taskapp.AllActiveSessions(sctx, ids, s.sessions)
 		},
-		func(sctx context.Context, sess proto.Session) stoploss.Target {
+		func(sctx context.Context, sess proto.Session) (stoploss.Target, error) {
 			tid := ""
 			if t, ok := s.taskOf(sctx, sess.MachineID, sess.SessionID); ok {
 				tid = t.ID
