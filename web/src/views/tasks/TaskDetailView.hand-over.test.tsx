@@ -89,6 +89,54 @@ describe("Hand to Agent on the task page", () => {
     expect(actions().querySelector('[data-testid="task-toggle-done"]')?.textContent).toBe(t("tasks-core.cancel_follow_up"));
   });
 
+  it("mints a cardless owner_cancel_intent decision and cancels a received investigation follow-up from the task detail button", async () => {
+    const writes: { method: string; path: string; body: unknown }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(input, location.origin);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.pathname === "/api/v1/tasks/todo_d4" && method === "GET") {
+        const detail: TaskDetailsResponse = {
+          task: {
+            id: taskID("todo_d4"), manager: taskManagerID("assistant"), title: "Ship the report", notes: "", phase: "idle",
+            created_at: "2026-12-05T00:00:00Z", updated_at: "2026-12-05T00:00:00Z", done_at: null, quiet: false, agents: [],
+            state_revision: 7, close_guard: { code: "investigation_handoff_open" },
+          },
+          criteria: [], rounds: [], decisions: [], links: [], gates: [], handoffs: [],
+        };
+        return Response.json(detail);
+      }
+      if (url.pathname === "/api/v1/tasks/todo_d4/timeline") return Response.json({ id: "todo_d4", manager: "assistant", events: [] });
+      if (url.pathname === "/api/v1/tasks/todo_d4/decisions" && method === "GET") return Response.json({ decisions: [] });
+      if (url.pathname === "/api/v1/tasks/todo_d4/decisions" && method === "POST") {
+        writes.push({ method, path: url.pathname, body: JSON.parse(String(init?.body ?? "{}")) });
+        return Response.json({ decision: { id: "dec_minted" }, inserted: true });
+      }
+      if (url.pathname === "/api/v1/tasks/todo_d4/cancel" && method === "POST") {
+        writes.push({ method, path: url.pathname, body: JSON.parse(String(init?.body ?? "{}")) });
+        return Response.json({ ok: true });
+      }
+      return Response.json({});
+    }));
+    act(() => root.render(<TaskDetailView taskId="todo_d4" manager="assistant" canWrite />));
+    await flush();
+
+    act(() => actions().querySelector<HTMLButtonElement>('[data-testid="task-toggle-done"]')!.click());
+    await flush();
+
+    const message = document.querySelector("[data-confirm-message]");
+    expect(message?.textContent).toBe(t("tasks-core.cancel_follow_up_direct_effect"));
+    const confirmBtn = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+      .find((b) => b.textContent === t("tasks-core.cancel_follow_up"));
+    expect(confirmBtn).toBeDefined();
+    act(() => confirmBtn!.click());
+    await flush();
+
+    expect(writes).toEqual([
+      { method: "POST", path: "/api/v1/tasks/todo_d4/decisions", body: { owner_cancel_intent: true, expected_version: 7 } },
+      { method: "POST", path: "/api/v1/tasks/todo_d4/cancel", body: { owner_cancel_decision_id: "dec_minted", expected_version: 7 } },
+    ]);
+  });
+
   it("keeps Open Agent while an Agent works on it", async () => {
     await render({ phase: "working", agents: [{ machine_id: "m1", session_id: "s1", linked_at: "2026-12-05T00:00:00Z" }] });
     expect(handOver()).toBeNull();
