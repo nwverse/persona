@@ -1762,3 +1762,89 @@ func TestStoreSPIRound7TimelineAckAndRezoneCoverageContextPuts(t *testing.T) {
 		t.Fatalf("expected Store.Rezone coverage update to emit ContextBackend.PutEntity after archive locks release")
 	}
 }
+
+func TestStoreSPIRound8DistillSummaryHashTransientOpenErrorAndRecordingCoreMeta(t *testing.T) {
+	codec := newTestAEADCodec(t, ScopePersonal)
+
+	dir := t.TempDir()
+	st, err := NewStoreWithOptions(dir, nil, WithBlobCodec(codec, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{Store: st}
+
+	// 1. Transient BlobCodec.Open failure must NOT hash or cache ciphertext in distillHashes.
+	const chatID = "oc_distill_flaky"
+	chat := &Chat{ID: chatID, Name: "Distill Chat", People: []string{"alice"}}
+	if err := st.putEntity(KindChat, chatID, chat, &chat.Tagging, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.putSummary(KindChat, chatID, "Stable plaintext summary for distillation.", false); err != nil {
+		t.Fatal(err)
+	}
+	wantHash := summaryHash("Stable plaintext summary for distillation.")
+
+	codec.failOpen.Store(true)
+	if got := st.distillSummaryHash(chatID); got != "" {
+		t.Fatalf("distillSummaryHash during codec Open failure = %q, want empty", got)
+	}
+	st.distillHashes.mu.Lock()
+	_, cached := st.distillHashes.entries[distillSourceKey{KindChat, chatID}]
+	st.distillHashes.mu.Unlock()
+	if cached {
+		t.Fatalf("distillSummaryHash must not cache an entry after a BlobCodec.Open failure")
+	}
+
+	// Once the codec recovers, the next lookup must re-read and return the true plaintext hash.
+	codec.failOpen.Store(false)
+	if got := st.distillSummaryHash(chatID); got != wantHash {
+		t.Fatalf("distillSummaryHash after codec recovery = %q, want %q", got, wantHash)
+	}
+	readsAfterRecovery := st.distillHashes.reads
+	if got := st.distillSummaryHash(chatID); got != wantHash || st.distillHashes.reads != readsAfterRecovery {
+		t.Fatalf("expected cached plaintext hash after recovery: got=%q reads=%d (was %d)", got, st.distillHashes.reads, readsAfterRecovery)
+	}
+
+	// 2. recordingCore.ReadRecordingMetaLocked decodes sealed trimmed recording meta.json under Files lock.
+	const recID = "123e4567-e89b-42d3-a456-426614174088"
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	rec := &Recording{ID: recordingwire.ID(recID), Title: "Trimmed Meeting", Kind: RecordingMeeting, StartedAt: now.Add(-time.Hour), Complete: true}
+	if err := st.commitRecording(rec, []RecordingSegment{{Start: 0, End: 5, Text: "hello"}}); err != nil {
+		t.Fatal(err)
+	}
+	st.recFilesMu.Lock()
+	if err := st.putTrimmedMeta(rec, now); err != nil {
+		st.recFilesMu.Unlock()
+		t.Fatal(err)
+	}
+	// On-disk meta.json must be sealed ciphertext (not raw JSON).
+	diskRaw, err := os.ReadFile(st.path(KindRecording, recID, "meta.json"))
+	if err != nil {
+		st.recFilesMu.Unlock()
+		t.Fatal(err)
+	}
+	if bytes.Contains(diskRaw, []byte("trimmed_at")) {
+		st.recFilesMu.Unlock()
+		t.Fatalf("expected trimmed meta.json to be sealed on disk, got plaintext: %s", diskRaw)
+	}
+	core := RecordingCore(eng)
+	metaReader, ok := core.(interface {
+		ReadRecordingMetaLocked(recordingwire.ID) ([]byte, error)
+	})
+	if !ok {
+		st.recFilesMu.Unlock()
+		t.Fatalf("RecordingCore must implement ReadRecordingMetaLocked")
+	}
+	openedMeta, err := metaReader.ReadRecordingMetaLocked(recordingwire.ID(recID))
+	st.recFilesMu.Unlock()
+	if err != nil {
+		t.Fatalf("ReadRecordingMetaLocked: %v", err)
+	}
+	var decoded struct {
+		TrimmedAt *time.Time `json:"trimmed_at"`
+	}
+	if err := json.Unmarshal(openedMeta, &decoded); err != nil || decoded.TrimmedAt == nil {
+		t.Fatalf("decoded trimmed meta = (%+v, %v), raw=%s", decoded, err, openedMeta)
+	}
+}
+

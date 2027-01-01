@@ -336,6 +336,12 @@ func (s *Store) readSummaryBytesStrict(kind, id string) ([]byte, bool, error) {
 	return plain, true, nil
 }
 
+// OpenFileIfSealed decodes raw bytes through the configured BlobCodec when p is a codec-managed
+// entity metadata or summary path. When no codec is configured or p is unmanaged, raw is returned unchanged.
+func (s *Store) OpenFileIfSealed(p string, raw []byte) ([]byte, error) {
+	return s.openFileIfSealed(p, raw)
+}
+
 // openFileIfSealed decodes raw bytes through the configured BlobCodec if p is a codec-managed
 // entity metadata or summary path. When no codec is configured or p is unmanaged, raw is returned unchanged.
 func (s *Store) openFileIfSealed(p string, raw []byte) ([]byte, error) {

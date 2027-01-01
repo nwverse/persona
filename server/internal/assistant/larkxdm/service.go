@@ -60,6 +60,11 @@ type FullSessionThreadBinder interface {
 	BindFullSessionThread(ctx context.Context, chatID, rootID, machine, session string) bool
 }
 
+// SummaryDecoder decodes raw bytes of a selected KB summary file through the active storage codec when one is configured.
+type SummaryDecoder interface {
+	DecodeKnowledgeSummary(ctx context.Context, path string, raw []byte) ([]byte, error)
+}
+
 // BindOption configures explicit collaborator ports alongside Bind.
 type BindOption func(*Service)
 

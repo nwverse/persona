@@ -47,7 +47,21 @@ type larkxDMHost struct{ s *Service }
 
 func (h larkxDMHost) Store() larkxdm.Store                 { return h.s.store() }
 func (h larkxDMHost) MachineID(ctx context.Context) string { return h.s.settings(ctx).MachineID }
-func (h larkxDMHost) KnowledgeDir() string                 { return h.s.knowledge.Dir() }
+func (h larkxDMHost) KnowledgeDir() string { return h.s.knowledge.Dir() }
+func (h larkxDMHost) DecodeKnowledgeSummary(ctx context.Context, path string, raw []byte) ([]byte, error) {
+	eng := h.s.knowledge.Current()
+	if eng == nil {
+		var err error
+		eng, err = h.s.knowledge.Get(ctx)
+		if err != nil {
+			eng = nil
+		}
+	}
+	if eng != nil && eng.Store != nil {
+		return eng.Store.OpenFileIfSealed(path, raw)
+	}
+	return raw, nil
+}
 func (h larkxDMHost) Owner(ctx context.Context) string     { return h.s.owner(ctx) }
 func (h larkxDMHost) Locale(ctx context.Context) string    { return h.s.hello(ctx).Locale }
 func (h larkxDMHost) Lang(ctx context.Context) i18n.Lang   { return h.s.lang(ctx) }
@@ -154,6 +168,7 @@ func (h larkxDMHost) StopGuestSession(ctx context.Context, machine, session stri
 }
 
 var (
-	_ larkxdm.Host          = larkxDMHost{}
-	_ larkxdm.WorkspaceHost = larkxDMHost{}
+	_ larkxdm.Host           = larkxDMHost{}
+	_ larkxdm.WorkspaceHost  = larkxDMHost{}
+	_ larkxdm.SummaryDecoder = larkxDMHost{}
 )
