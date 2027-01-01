@@ -14,13 +14,14 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/extmgr/computerpersona"
-	"github.com/nwverse/persona/server/internal/extmgr/skydive"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lcuconfirm"
 	"github.com/nwverse/persona/server/internal/mcpwait"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/protectedapps"
 	"github.com/nwverse/persona/server/internal/proto"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
+	"github.com/nwverse/persona/server/internal/skydive/controlplane"
 )
 
 const cuaExtensionID = "cua"
@@ -126,13 +127,14 @@ func (h *Manager) keepComputer(m *Machine, c proto.Computer, asked time.Time) bo
 		when = asked
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if when.Before(m.computerAt) {
+		m.mu.Unlock()
 		return false
 	}
 	old := m.computer
 	m.computer, m.computerAt = &c, when
-	h.observeSkydiveStatus(m.cfg.ID, old, &c)
+	m.mu.Unlock()
+	h.skydive().ObserveComputerStatus(m.cfg.ID, old, &c)
 	return old == nil || !sameComputer(*old, c)
 }
 
@@ -761,17 +763,23 @@ func stepActions(steps json.RawMessage) []string { return computerpersona.StepAc
 func jsString(s string) string { return computerpersona.JSString(s) }
 
 // skydive is the manager's Skydive control plane, created once on first use.
-func (h *Manager) skydive() *skydive.Service {
-	h.skydiveOnce.Do(func() {
-		h.skydiveSvc = skydive.NewManagerService(skydiveManagerHost{h}.SkydiveCapable, skydiveManagerHost{h}.Facts, skydiveManagerHost{h}.Backend, skydiveManagerHost{h}.Batch)
-	})
+func (h *Manager) skydive() *controlplane.Service {
+	h.skydiveOnce.Do(func() { h.skydiveSvc = controlplane.NewService(skydiveManagerHost{h}) })
 	return h.skydiveSvc
 }
 
 type skydiveManagerHost struct{ h *Manager }
 
+func (s skydiveManagerHost) ResolveMachine(machine string) (string, bool) {
+	m := s.machine(machine)
+	if m == nil {
+		return "", false
+	}
+	return m.cfg.ID, true
+}
+
 func (s skydiveManagerHost) SkydiveCapable(machine string) bool {
-	m := s.h.localMachine(machine)
+	m := s.machine(machine)
 	return m != nil && s.h.skydiveCapableMachine(m)
 }
 
@@ -811,6 +819,9 @@ func (s skydiveManagerHost) Backend(machine string) (string, bool, string) {
 
 func (s skydiveManagerHost) Batch(ctx context.Context, machine, session, conversation, app string, batch proto.ControlBatch) ([]byte, error) {
 	m := s.machine(machine)
+	if m == nil {
+		return nil, &skydivecore.Error{Code: skydivecore.CodeMachineNotFound, Message: "machine not found"}
+	}
 	args := map[string]any{"batch": batch}
 	if app != "" {
 		args["app"] = app
@@ -827,19 +838,4 @@ func (h *Manager) skydiveCapableMachine(m *Machine) bool {
 		m.computerCapable(nodeproto.PersonaControlV1) &&
 		m.computerCapable(nodeproto.PersonaHIDArbiterV1) &&
 		m.computerCapable(nodeproto.PersonaBatchV1)
-}
-
-// observeSkydiveStatus propagates a native HID arbiter human-epoch advance from a fresh computer.status to the
-// Skydive state machine, so Autopilot downgrades even when no batch is in flight.
-func (h *Manager) observeSkydiveStatus(machine string, old, cur *proto.Computer) {
-	if cur == nil || cur.PersonaControl == nil {
-		return
-	}
-	var oldEpoch int64
-	if old != nil && old.PersonaControl != nil {
-		oldEpoch = old.PersonaControl.HumanEpoch
-	}
-	if cur.PersonaControl.HumanEpoch > oldEpoch {
-		h.skydive().HumanPreempted(machine, cur.PersonaControl.HumanEpoch)
-	}
 }

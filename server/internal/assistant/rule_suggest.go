@@ -768,7 +768,7 @@ func (s *Service) ruleCardsChanged(ctx context.Context) {
 			continue // answered meanwhile
 		}
 		ix = shown
-		s.show(ix)
+		s.ShowCard(ix)
 	}
 }
 

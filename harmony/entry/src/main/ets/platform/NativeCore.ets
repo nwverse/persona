@@ -10,6 +10,8 @@ import {
 } from '../core/CoreContinuityDriver';
 import type { ContinuityCoreClient } from '../core/CoreContinuityDriver';
 import { PersonaCore } from '../core/PersonaCore';
+import { registerStorageCoreFactory, storageDiagnostic } from '../core/CoreStorageDriver';
+import { NativeStorage, eraseCoreDirectory } from './NativeStorage';
 import {
   attachCoreProjectionTarget,
   clearCoreProjectionCaches,
@@ -114,13 +116,22 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     if (typeof native.coreProjectMarkdown === 'function') {
       hooks.coreProjectMarkdown = (input: string): string => native.coreProjectMarkdown(input);
     }
-    // Probe last so an older module cannot prevent other hooks from binding. An unavailable result is
-    // distinct from a successful empty tray; never replace the existing reader with a zero count.
+    // Probe optional replays last. A failed call must not replace a valid result with a zero tray.
     if (typeof native.coreProjectEntries === 'function') {
       hooks.coreProjectEntries = (input: string): string => {
         try {
           return native.coreProjectEntries(input);
         } catch (_) {
+          return '';
+        }
+      };
+    }
+    if (typeof native.coreProjectSessionSearch === 'function') {
+      hooks.coreProjectSessionSearch = (input: string): string => {
+        try {
+          return native.coreProjectSessionSearch(input);
+        } catch (_) {
+          // A missing module or rejected snapshot is not a successful search with no hits.
           return '';
         }
       };
@@ -163,6 +174,7 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectAgentViews) names.push('coreProjectAgentViews');
   if (hooks.coreProjectNeedsYou) names.push('coreProjectNeedsYou');
   if (hooks.coreProjectEntries) names.push('coreProjectEntries');
+  if (hooks.coreProjectSessionSearch) names.push('coreProjectSessionSearch');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');
@@ -202,6 +214,24 @@ export function resetNativeCoreContinuity(): void {
 
 export function nativeCoreContinuityAvailable(): boolean {
   return hasContinuityCoreFactory();
+}
+
+/** Older bindings keep continuity and the relational cache. Erasure must still work without a runtime. */
+export function registerNativeCoreStorage(): boolean {
+  try {
+    if (typeof native.coreConfig === 'function' && typeof native.coreCreate === 'function' &&
+      typeof native.coreDispatch === 'function' && typeof native.coreDrain === 'function' &&
+      typeof native.coreDrainLaunch === 'function' && typeof native.coreFlush === 'function' &&
+      typeof native.coreClose === 'function') {
+      registerStorageCoreFactory((): NativeStorage => new NativeStorage(), eraseCoreDirectory);
+      return true;
+    }
+  } catch (_) {
+    storageDiagnostic('probe');
+  }
+  registerStorageCoreFactory(null, eraseCoreDirectory);
+  storageDiagnostic('unavailable');
+  return false;
 }
 
 // Only the handle and owned command bytes cross isolates. The runtime registry is process-wide.

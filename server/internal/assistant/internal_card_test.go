@@ -343,7 +343,7 @@ func checkRestoredInternalQuestion(t *testing.T, e *routeEnv, restarted *restore
 	// fleetMem keeps to-dos in memory. Seed the existing task and its worker links before
 	// recovery, when a real manager can already read them from the database.
 	putTodo(next.s, todoNow(e.s, e.todo.ID))
-	next.s.restoreInteractions(ctx)
+	next.s.RestoreInteractions(ctx)
 	next.s.loadAskLater(ctx)
 	next.s.publish(ctx)
 	waitFor(t, "durable internal question restored", func() bool {
@@ -610,7 +610,7 @@ func TestPreparedMaintenanceRequiresFreshDecision(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			go func() {
-				_, err := e.s.waitPreparedCard(ctx, ix, preparedapproval.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
+				_, err := preparedFor(e.s).Wait(ctx, ix, preparedapproval.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
 					applied <- struct{}{}
 					return "applied", nil
 				}, Unanswered: "nothing executed"})

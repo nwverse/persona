@@ -27,12 +27,11 @@ export function isOutwardCard(ix: Interaction): boolean {
  * preview with no text but a subject and/or attachments shows them and can be allowed. A complete preview with no
  * body, subject, attachments or editable draft is a missing body and blocks Allow. An outward card with neither a
  * preview nor a non-blank editable draft is missing its body too and blocks Allow by default: only an exact owner
- * proposal (which shows its complete arguments unclipped), an un-gated built-in non-message outward write (a
- * tainted shell command, device control or browser run with no message metadata) and an un-gated, un-metadated
- * non-message connector write that shows a non-blank operation summary not cut by the server card limit (a board,
- * issue or similar change with no outward channel, message-send action or opaque proxy wrapper) stay approvable,
- * since their card shows the operation instead. A card without a preview and without an editable draft that is not
- * an outward card keeps its existing behavior.
+ * proposal (which shows its complete arguments unclipped) and an un-gated built-in non-message outward write (a
+ * tainted shell command, device control or browser run with no message metadata) stay approvable. Every other
+ * outward card, including connector tools with only a summary, fails closed until the server sends a trusted
+ * classification. A card without a preview and without an editable draft that is not an outward card keeps its
+ * existing behavior.
  */
 export interface OutboundBodyReview {
   /** Canonical preview body; null when the preview has no non-blank text. */
@@ -97,90 +96,11 @@ function isNonMessageOutwardWrite(ix: Interaction): boolean {
     && NON_MESSAGE_OUTWARD_TOOLS.has(tool);
 }
 
-/** Splits a tool name the way the server's connectorwire.ActionWords does: at punctuation, spaces and case changes,
- *  keeping every Unicode letter and digit. */
-function toolNameWords(name: string): string[] {
-  return name
-    .replace(/(\p{Ll}|\p{N})(\p{Lu})/gu, "$1 $2")
-    .replace(/(\p{Lu}+)(\p{Lu}\p{Ll})/gu, "$1 $2")
-    .split(/[^\p{L}\p{N}]+/u)
-    .filter((word) => word.length > 0)
-    .map((word) => word.toLowerCase());
-}
-
-/** Outward communication verbs (server proto.ConnectorVerbDecisionClass DecisionOutward plus messaging, review and
- *  extension speech, prompt, push and alert words). */
-const MESSAGE_SEND_VERBS: ReadonlySet<string> = new Set(
-  "send reply forward comment publish share invite react broadcast notify announce dm review say speak tell ask talk tts followup prompt push alert whisper".split(" "),
-);
-/** Communication and public-text objects whose write verb makes the action an outward message write. */
-const MESSAGE_OBJECTS: ReadonlySet<string> = new Set(
-  "message messages mail email dm comment comments chat review post".split(" "),
-);
-/** Verbs that, with a communication object, send, post or change a message ("post_message", "create_comment"). */
-const MESSAGE_OBJECT_VERBS: ReadonlySet<string> = new Set(
-  "send reply forward post edit create add update share publish write pin unpin submit react invite comment review".split(" "),
-);
-
-/** True for generic message, comment, review or outward-notification actions, judged by the tool name's verb words
- *  rather than by a vendor or extension name. A trailing or leading "review" is an outward review action; an inner
- *  "review" is a modifier of another object ("study_change_review_status") and stays a non-message write. */
-function atOutwardVerb(words: string[], verbs: ReadonlySet<string>): boolean {
-  return words.some((word, index) => verbs.has(word)
-    && (word !== "review" || index === 0 || index === words.length - 1));
-}
-
-/** Adjacent "follow" + "up" words say the action sends a follow-up message or instruction. */
-function hasFollowUpWords(words: string[]): boolean {
-  return words.some((word, index) => word === "follow" && words[index + 1] === "up");
-}
-
-function isMessageSendAction(name: string): boolean {
-  const words = toolNameWords(name);
-  if (hasFollowUpWords(words)) return true;
-  if (atOutwardVerb(words, MESSAGE_SEND_VERBS)) return true;
-  return words.some((word) => MESSAGE_OBJECTS.has(word)) && atOutwardVerb(words, MESSAGE_OBJECT_VERBS);
-}
-
-/** Generic proxy/dispatch verbs and nouns that only wrap another action behind an opaque connector tool name. */
-const OPAQUE_PROXY_VERBS: ReadonlySet<string> = new Set("write call invoke dispatch proxy exec execute run launch".split(" "));
-const OPAQUE_PROXY_NOUNS: ReadonlySet<string> = new Set("tool tools action actions app apps agent agents command commands request webhook".split(" "));
-
-/** True when the tool name says nothing about the action it performs: a single word, or a connector prefix followed
- *  only by generic proxy, dispatch or wrapper nouns and verbs ("chatgpt_write", "cursorcloud_launch", "app_call_tool",
- *  "mcp_invoke"). Such a wrapper may run any underlying write, including sending a message, so it fails closed. */
-function isOpaqueProxyConnectorAction(words: string[]): boolean {
-  if (words.length <= 1) return true;
-  return words.slice(1).every((word) => OPAQUE_PROXY_VERBS.has(word) || OPAQUE_PROXY_NOUNS.has(word));
-}
-
-/** Server connector action names are plain ASCII identifiers; a localized or unknown title fails closed. */
-const CONNECTOR_ACTION_NAME = /^[A-Za-z0-9_.:-]+$/;
-/** Server connector/gate.go `card(summary)` cut suffix, escaped so the source carries no CJK copy. The card can
- *  append the audience and notice lines after the cut, so the suffix is matched wherever it appears. */
-const TRUNCATED_SUMMARY_SUFFIX = /\n\n\uFF08\u540E\u9762\u8FD8\u6709 \d+ \u5B57\uFF0C\u5361\u7247\u53EA\u663E\u793A\u524D \d+ \u5B57\uFF09/;
-
-/** A connector's non-message outward write (a board item, issue, document or similar change) stays approvable only
- *  when the server sent no preview because none is a message, with no gated command, no outbound message metadata,
- *  no outward channel name, no message-send action and no opaque proxy wrapper, and the card shows a visible
- *  non-blank operation summary that does not carry the server's 16,000-rune truncation suffix. This checks only the
- *  server card cut; an extension that clips its own summary is not detected here. */
-function isNonMessageConnectorWrite(ix: Interaction): boolean {
-  const tool = trimmed(ix.tool_name);
-  if (tool === null || !CONNECTOR_ACTION_NAME.test(tool)) return false;
-  if (NON_MESSAGE_OUTWARD_TOOLS.has(tool.toLowerCase())) return false;
-  if (hasGatedCommand(ix) || hasOutboundMessageMetadata(ix)) return false;
-  if (outwardMessageChannel(tool) || isMessageSendAction(tool)) return false;
-  if (isOpaqueProxyConnectorAction(toolNameWords(tool))) return false;
-  const summary = trimmed(ix.summary);
-  return summary !== null && !TRUNCATED_SUMMARY_SUFFIX.test(summary);
-}
-
 export function outboundBodyReview(ix: Interaction): OutboundBodyReview | null {
   const preview = ix.message_preview;
   const hasEditableDraft = trimmed(ix.editable_text) !== null;
   if (!preview && !hasEditableDraft) {
-    if (!isOutwardCard(ix) || isExactOwnerProposal(ix) || isNonMessageOutwardWrite(ix) || isNonMessageConnectorWrite(ix)) return null;
+    if (!isOutwardCard(ix) || isExactOwnerProposal(ix) || isNonMessageOutwardWrite(ix)) return null;
     return {
       body: null,
       subject: null,

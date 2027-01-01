@@ -121,6 +121,13 @@ nonisolated struct OutboundSenderSelectionState: Equatable, Sendable {
     var isSelectedDisabled: Bool { selected?.isDisabled == true }
     var needsExplicitPick: Bool { hasOptions && !allDisabled && (selected == nil || isSelectedDisabled) }
 
+    /// Non-blank `default_sender` shown as a read-only identity row when the card offers no `sender_options`.
+    var readOnlyDefaultSender: String? {
+        guard !hasOptions else { return nil }
+        let sender = defaultSender?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return sender.isEmpty ? nil : sender
+    }
+
     /// Whether submitting is allowed right now. False while loading, or when options exist without an available selection.
     var canSend: Bool {
         if loading { return false }
@@ -162,15 +169,19 @@ nonisolated struct OutboundSenderSelectionState: Equatable, Sendable {
 }
 
 /// One body-completeness judgment for an outward message card. Shared by every approval entry point on the card.
-/// The server's `summary` is never treated as the message body. Cards without a canonical preview or editable draft
-/// (commands, secrets, proposals, batches, non-text sends the gate could not parse) yield `nil` and keep their
-/// existing behavior.
+/// The server's `summary` is never treated as the message body. Cards without a canonical preview or non-blank
+/// editable draft stay ungoverned (`nil`) only when they are not outward cards, are exact owner proposals, or are
+/// un-gated built-in non-message outward writes; every other outward card missing its body content stays blocked.
 nonisolated struct OutboundMessageReview: Equatable, Sendable {
     /// Non-empty canonical body to show in the card's original subject position.
     var body: String?
     var subject: String?
     var attachments: [String]
     var truncated: Bool
+    /// Server-reported truncation reason (`preview_cap`, `transport_cap`, `summary_cap`, `card_cap`); nil when complete.
+    var truncationReason: String?
+    /// Original rune count when the hub reported a positive one; absent when extraction was incomplete.
+    var originalRunes: Int?
     var hasEditableDraft: Bool
     /// A complete preview with no text body (subject and/or attachments only): show the non-text content and allow.
     var textless: Bool
@@ -178,16 +189,93 @@ nonisolated struct OutboundMessageReview: Equatable, Sendable {
     var blockReason: String?
 
     var isBlocked: Bool { blockReason != nil }
+
+    /// Localized name of a known truncation reason; an unknown value stays nil so the notice never shows a raw token.
+    static func truncationReasonLabel(_ raw: String?) -> String? {
+        switch raw?.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "transport_cap": String(localized: "cut for transport")
+        case "preview_cap": String(localized: "message too long for the preview")
+        case "summary_cap": String(localized: "message too long for the summary")
+        case "card_cap": String(localized: "message too long for the card")
+        default: nil
+        }
+    }
+
+    /// Explicit notice under the preview saying the body is partial and, when known, why and how long the full text is.
+    var truncationNotice: String? {
+        let reason = Self.truncationReasonLabel(truncationReason)
+        let count = originalRunes.flatMap { $0 > 0 ? $0 : nil }
+        if let reason, let count {
+            return String(localized: "Part of this message is hidden (\(reason)). The full text is \(count) characters.")
+        }
+        if let count {
+            return String(localized: "Part of this message is hidden. The full text is \(count) characters.")
+        }
+        // The reason is known even when the original rune count is absent; the unknown-reason fallback keeps the raw
+        // server token out of the UI because `truncationReasonLabel` returns nil for unrecognized values.
+        if let reason {
+            return String(localized: "Part of this message is hidden (\(reason)).")
+        }
+        return truncated || truncationReason != nil ? String(localized: "Part of this message is hidden.") : nil
+    }
 }
 
 nonisolated extension Interaction {
-    /// The single body-completeness rule for the complete approval card. `nil` means this card is not a message preview
-    /// or editable-draft card and is governed by its own existing rules.
+    /// Built-in non-message outward writes: tainted shell commands, device control and browser runs. Every other
+    /// outward card (gated Lark titles, MCP connectors, outward channels or unknown tools) requires a message body.
+    static let nonMessageOutwardTools: Set<String> = [
+        "bash", "exec_command", "shell", "computer_state", "computer_run",
+        "browser_run", "browser_fetch_download", "iphone_do",
+    ]
+
+    /// True when the card carries outbound message metadata: an editable draft field (even blank), sender choices, a
+    /// default or frozen sender, a frozen draft digest or a voice-lint report.
+    var hasOutboundMessageMetadata: Bool {
+        editableText != nil || hasSenderOptions || hasDefaultSender || hasDraftSHA256 || lintReport != nil
+    }
+
+    /// A server-owned exact proposal carries its own approval batch identity (or is the external-actions proposal
+    /// tool) and keeps its existing review path. A present, even blank, editable draft string is message metadata and
+    /// fails closed instead.
+    var isExactOwnerProposal: Bool {
+        ownerProposal == true
+            && editableText == nil
+            && (approvalBatchID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                || toolName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "propose_external_actions")
+    }
+
+    /// A built-in non-message outward write shows its full command or operation, and must carry neither a gated command
+    /// (which can be a degraded gated Lark send) nor any outbound message metadata.
+    var isNonMessageOutwardWrite: Bool {
+        guard gatedCommand == nil, !hasOutboundMessageMetadata else { return false }
+        let tool = toolName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return Self.nonMessageOutwardTools.contains(tool)
+    }
+
+    /// The single body-completeness rule for the complete approval card. `nil` means this card is not governed as an
+    /// outward message card and keeps its own existing rules.
     var outboundMessageReview: OutboundMessageReview? {
         let preview = messagePreview
         let editable = editableText?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasEditable = (editable?.isEmpty == false)
-        guard preview != nil || hasEditable else { return nil }
+        guard preview != nil || hasEditable else {
+            // Default fail-closed: every outward card without a canonical preview or non-blank editable draft blocks
+            // Allow. Only a non-outward card (existing behavior), an exact owner proposal (its full arguments are shown
+            // unclipped), and an un-gated built-in non-message outward write (full command/operation shown) return nil.
+            // `requires_review` is only a quick-entry floor and never substitutes for the canonical message body, and
+            // non-message connector writes stay blocked until the server contract classifies them.
+            guard !isOutwardCard
+                || isExactOwnerProposal
+                || isNonMessageOutwardWrite else {
+                return OutboundMessageReview(
+                    body: nil, subject: nil, attachments: [], truncated: false,
+                    truncationReason: nil, originalRunes: nil,
+                    hasEditableDraft: false, textless: false,
+                    blockReason: String(localized: "No message body was received, so this can't be allowed.")
+                )
+            }
+            return nil
+        }
 
         let rawBody = preview?.body ?? ""
         let trimmedBody = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -197,13 +285,16 @@ nonisolated extension Interaction {
         let attachments = (preview?.attachments ?? [])
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        let truncated = preview?.truncated == true
-            || !(preview?.truncationReason?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let trimmedReason = preview?.truncationReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let truncationReason = trimmedReason?.isEmpty == false ? trimmedReason : nil
+        let originalRunes = preview?.originalRunes.flatMap { $0 > 0 ? $0 : nil }
+        let truncated = preview?.truncated == true || truncationReason != nil
 
         // An upstream-truncated preview without a complete editable draft cannot be approved, attachments included.
         if truncated && !hasEditable {
             return OutboundMessageReview(
                 body: body, subject: subject, attachments: attachments, truncated: true,
+                truncationReason: truncationReason, originalRunes: originalRunes,
                 hasEditableDraft: false, textless: false,
                 blockReason: String(localized: "The message body is incomplete and can't be allowed. Prepare the full content again.")
             )
@@ -213,6 +304,7 @@ nonisolated extension Interaction {
         if !truncated && body == nil && subject == nil && attachments.isEmpty && !hasEditable {
             return OutboundMessageReview(
                 body: nil, subject: nil, attachments: [], truncated: false,
+                truncationReason: nil, originalRunes: nil,
                 hasEditableDraft: false, textless: false,
                 blockReason: String(localized: "No message body was received, so this can't be allowed.")
             )
@@ -226,6 +318,8 @@ nonisolated extension Interaction {
             subject: subject,
             attachments: attachments,
             truncated: truncated,
+            truncationReason: truncationReason,
+            originalRunes: originalRunes,
             hasEditableDraft: hasEditable,
             textless: textless,
             blockReason: nil
@@ -279,10 +373,13 @@ nonisolated struct PermissionApprovalDraft: Equatable, Sendable {
     var editReason: VoiceLintEditReason?
 
     init(interaction: Interaction) {
+        let editable = interaction.editableText.flatMap {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
+        }
         self.interactionID = interaction.id
         self.createdAtWire = interaction.createdAtWire
-        self.originalEditableText = interaction.editableText
-        self.editedText = interaction.editableText ?? ""
+        self.originalEditableText = editable
+        self.editedText = editable ?? ""
         self.editingText = false
         self.denyReason = ""
         self.showingDenyReason = false
@@ -299,7 +396,9 @@ nonisolated struct PermissionApprovalDraft: Equatable, Sendable {
         self.editReason = nil
     }
 
-    var hasEditableText: Bool { originalEditableText != nil }
+    var hasEditableText: Bool {
+        originalEditableText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
 
     var hasVoiceLintHardBlocks: Bool { !(lintReport?.hardBlocks ?? []).isEmpty }
 
@@ -377,10 +476,13 @@ nonisolated struct PermissionApprovalDraft: Equatable, Sendable {
             ackHardBlocks = false
         }
         let wasTextChanged = textChanged
-        if originalEditableText != updated.editableText {
-            originalEditableText = updated.editableText
+        let nextEditable = updated.editableText.flatMap {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
+        }
+        if originalEditableText != nextEditable {
+            originalEditableText = nextEditable
             if !wasTextChanged {
-                editedText = updated.editableText ?? ""
+                editedText = nextEditable ?? ""
             } else {
                 ackHardBlocks = false
             }
@@ -402,9 +504,12 @@ nonisolated struct PermissionApprovalDraft: Equatable, Sendable {
         let fallbackSHA = (effectiveDraftSHA?.isEmpty == false ? effectiveDraftSHA : nil)
             ?? (interactionDraftSHA?.isEmpty == false ? interactionDraftSHA : nil)
         let hasVoiceGateMetadata = fallbackSHA != nil || lintReport != nil || interaction.lintReport != nil
+        // The hub rejects an edited outward card's allow without `approved_text_sha256` (409
+        // approved_text_mismatch), even when the card carries no draft_sha256 or lint_report.
+        let needsApprovedSHA = hasVoiceGateMetadata || (textChanged && interaction.isOutwardCard)
         let approvedSHA: String?
-        if hasVoiceGateMetadata {
-            let effectiveText = textChanged ? editedText : (originalEditableText ?? interaction.editableText ?? "")
+        if needsApprovedSHA {
+            let effectiveText = textChanged ? editedText : (originalEditableText ?? "")
             approvedSHA = !effectiveText.isEmpty ? OutboundDraftHash.sha256Hex(effectiveText) : fallbackSHA
         } else {
             approvedSHA = nil

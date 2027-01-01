@@ -499,7 +499,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		},
 		Lang:         func() i18n.Lang { return svc.lang(context.Background()) },
 		Timezone:     svc.userTZ,
-		OnSendFact:   svc.approvalDurable().NotifySentRow,
+		OnSendFact:   svc.Durable().NotifySentRow,
 		DRQuarantine: bh.drQuarantined,
 		Pages:        pages, LegacyUIPlaces: legacyUIPlacementFeed, PublicURL: func() string { return svc.hello(context.Background()).PublicURL }}, bh, svc)
 	svc.backgroundComponents.prepareOutbound = extmgr.OutboundPreparer(ext)
@@ -701,7 +701,7 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 			delete(special, key) // registered for workers, no leader conversation
 		}
 	}
-	owners, err := managerhost.NewUsageMembershipWithStore(ctx, s.store(), cfg.Main, special, known, sessions, s.physicalAliases)
+	owners, err := managerhost.NewUsageMembershipWithStore(ctx, s.store(), cfg.Main, special, known, sessions, s.PhysicalAliases)
 	if err != nil {
 		return nil, err
 	}
@@ -712,7 +712,7 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 	for _, l := range links {
 		owners.Link(l.MachineID, l.SessionID, l.todo, l.direction, l.directionStored, l.LinkedAt, l.ReleasedAt, l.DismissedAt)
 	}
-	return owners.Lookup(s.canonical, conversationhistory.IndexLookup(index, s.physicalAliases), func(directions map[string]string) map[string]string {
+	return owners.Lookup(s.canonical, conversationhistory.IndexLookup(index, s.PhysicalAliases), func(directions map[string]string) map[string]string {
 		items := s.treeTodos()
 		return s.directionOwners(items, true).resolveEffectiveDirections(items, directions)
 	}), nil

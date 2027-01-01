@@ -7,11 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modapi"
-	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr"
 	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr/okrwire"
 )
 
@@ -20,9 +19,6 @@ const (
 	okrObservationCollection = "okr_observations"
 	okrEvidenceCollection    = "okr_evidence"
 	okrRollupCollection      = "okr_rollups"
-	okrInitialTenure         = "current"
-	okrRecentEntries         = 8
-	okrRollupBreakpointLimit = 64
 	okrFixedNanoTimeLayout   = "2006-01-02T15:04:05.000000000Z"
 )
 
@@ -43,6 +39,17 @@ type okrStore struct {
 	directions okrDirectionReader
 	lead       modapi.WorkspaceLeadAuthority
 	now        func() time.Time
+
+	// importMu guards the per-direction first-import single flight.
+	importMu      sync.Mutex
+	importFlights map[string]*importFlight
+}
+
+// importFlight is the shared result of one in-process first import for a direction.
+type importFlight struct {
+	done    chan struct{}
+	receipt *legacyImport
+	err     error
 }
 
 // okrDirectionReader is the narrow existence/tenure boundary supplied by the selected manager. A missing port means
@@ -222,10 +229,8 @@ func (s *okrStore) managerTenure(ctx context.Context, direction string) (string,
 
 // Scope tiers rank existing OKR ownership records for a direction.
 const (
-	okrScopeMetadata     = 1 // explicit controls (p/)
-	okrScopeCycleHistory = 2 // stored cycle snapshot (c/)
-	okrScopeOpenCycle    = 3 // non-active open pointer (a/ -> draft or paused)
-	okrScopeActiveCycle  = 4 // active cycle pointer (a/ -> active)
+	okrScopeOpenCycle   = 3 // non-active open pointer (a/ -> draft or paused)
+	okrScopeActiveCycle = 4 // active cycle pointer (a/ -> active)
 )
 
 type okrScopeCandidate struct {
@@ -233,30 +238,6 @@ type okrScopeCandidate struct {
 	tier      int
 	updatedAt time.Time
 	revision  uint64
-}
-
-// pickDirectionScope chooses the deterministic default OKR storage scope for a direction from its persisted records.
-// Precedence is a strict total order: highest tier, latest UpdatedAt, highest Revision, live manager tenure, then the
-// lexicographically smallest tenure ID.
-func pickDirectionScope(candidates []okrScopeCandidate, manager string) string {
-	var best *okrScopeCandidate
-	for i := range candidates {
-		c := candidates[i]
-		if c.tenure == "" {
-			continue
-		}
-		if best == nil || scopeCandidateBeats(c, *best, manager) {
-			copy := c
-			best = &copy
-		}
-	}
-	if best != nil {
-		return best.tenure
-	}
-	if manager != "" {
-		return manager
-	}
-	return okrInitialTenure
 }
 
 func scopeCandidateBeats(a, b okrScopeCandidate, manager string) bool {
@@ -275,148 +256,29 @@ func scopeCandidateBeats(a, b okrScopeCandidate, manager string) bool {
 	return a.tenure < b.tenure
 }
 
-// resolveTenure is the read authority every board request goes through. An omitted request (or one naming the live
-// manager tenure) resolves to the direction's deterministic default scope; an explicit non-live tenure stays directly
-// addressable for reads. A manager lookup failure fails closed.
-func (s *okrStore) resolveTenure(ctx context.Context, direction, requested string) (string, error) {
-	requested = strings.TrimSpace(requested)
-	manager, err := s.managerTenure(ctx, direction)
-	if err != nil {
-		return "", err
-	}
-	if requested != "" && requested != manager {
-		return requested, nil
-	}
-	return s.resolveDirectionScope(ctx, direction, manager)
-}
-
-// resolveDirectionScope scans the direction's persisted pointers, cycles and controls and applies pickDirectionScope.
-func (s *okrStore) resolveDirectionScope(ctx context.Context, direction, manager string) (string, error) {
-	var candidates []okrScopeCandidate
-
-	pointers, err := s.scanAll(ctx, okrStateCollection, modapi.RecordScanSortAsc, okrActivePrefix(direction), okrPrefixEnd(okrActivePrefix(direction)))
-	if err != nil {
-		return "", err
-	}
-	for i := range pointers {
-		pointer, err := okrDecode[okrActivePointer](&pointers[i])
-		if err != nil {
-			return "", err
-		}
-		if pointer.TenureID == "" {
-			continue
-		}
-		tier := okrScopeOpenCycle
-		if pointer.CycleID != "" {
-			snapshot, err := s.cycle(ctx, direction, string(pointer.TenureID), string(pointer.CycleID))
-			if err != nil {
-				return "", err
-			}
-			if snapshot.Cycle.Status == okr.CycleStatusActive {
-				tier = okrScopeActiveCycle
-			}
-		}
-		candidates = append(candidates, okrScopeCandidate{
-			tenure:    string(pointer.TenureID),
-			tier:      tier,
-			updatedAt: pointer.UpdatedAt,
-		})
-	}
-	if len(candidates) > 0 {
-		return pickDirectionScope(candidates, manager), nil
-	}
-
-	cycles, err := s.scanAll(ctx, okrStateCollection, modapi.RecordScanSortAsc, okrDirectionCyclePrefix(direction), okrPrefixEnd(okrDirectionCyclePrefix(direction)))
-	if err != nil {
-		return "", err
-	}
-	for i := range cycles {
-		snapshot, err := okrDecode[okrwire.CycleSnapshot](&cycles[i])
-		if err != nil {
-			return "", err
-		}
-		if snapshot.Cycle.TenureID == "" {
-			continue
-		}
-		updatedAt := snapshot.UpdatedAt
-		if updatedAt.IsZero() {
-			updatedAt = snapshot.Cycle.PeriodEnd
-		}
-		if updatedAt.IsZero() {
-			updatedAt = snapshot.Cycle.PeriodStart
-		}
-		candidates = append(candidates, okrScopeCandidate{
-			tenure:    string(snapshot.Cycle.TenureID),
-			tier:      okrScopeCycleHistory,
-			updatedAt: updatedAt,
-			revision:  snapshot.Revision,
-		})
-	}
-	if len(candidates) > 0 {
-		return pickDirectionScope(candidates, manager), nil
-	}
-
-	controlRecords, err := s.scanAll(ctx, okrStateCollection, modapi.RecordScanSortAsc, okrControlsPrefix(direction), okrPrefixEnd(okrControlsPrefix(direction)))
-	if err != nil {
-		return "", err
-	}
-	for i := range controlRecords {
-		controls, err := okrDecode[okrwire.ControlsState](&controlRecords[i])
-		if err != nil {
-			return "", err
-		}
-		if controls.TenureID == "" {
-			continue
-		}
-		candidates = append(candidates, okrScopeCandidate{
-			tenure:   string(controls.TenureID),
-			tier:     okrScopeMetadata,
-			revision: controls.Revision,
-		})
-	}
-
-	return pickDirectionScope(candidates, manager), nil
-}
-
-func (s *okrStore) controls(ctx context.Context, direction, tenure string) (okrwire.ControlsState, error) {
-	state := okrwire.ControlsState{
-		DirectionID: okrwire.DirectionID(direction),
-		TenureID:    okrwire.TenureID(tenure),
-	}
-	record, err := s.get(ctx, okrStateCollection, okrControlsKey(direction, tenure))
-	if err != nil {
-		return state, err
-	}
-	if record == nil {
-		return state, nil
-	}
-	stored, err := okrDecode[okrwire.ControlsState](record)
-	if err != nil {
-		return state, err
-	}
-	stored.DirectionID = state.DirectionID
-	stored.TenureID = state.TenureID
-	return stored, nil
-}
-
-func (s *okrStore) cycle(ctx context.Context, direction, tenure, cycleID string) (okrwire.CycleSnapshot, error) {
-	record, err := s.get(ctx, okrStateCollection, okrCycleKey(direction, tenure, cycleID))
-	if err != nil {
-		return okrwire.CycleSnapshot{}, err
-	}
-	if record == nil {
-		return okrwire.CycleSnapshot{}, nil
-	}
-	snapshot, err := okrDecode[okrwire.CycleSnapshot](record)
-	if err != nil {
-		return okrwire.CycleSnapshot{}, err
-	}
-	return snapshot, nil
-}
-
 type okrActivePointer struct {
 	DirectionID okrwire.DirectionID `json:"direction_id"`
 	TenureID    okrwire.TenureID    `json:"tenure_id"`
 	CycleID     okrwire.CycleID     `json:"cycle_id"`
 	UpdatedAt   time.Time           `json:"updated_at"`
+}
+
+// okrPut builds one JSON Put operation. Expected is the storage revision (0 requires absence); application-level
+// revisions live in the record value and are checked separately by the callers.
+func okrPut(collection, key string, expected modapi.RecordRevision, sortKey []byte, value any) (modapi.RecordOperation, error) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return modapi.RecordOperation{}, okrInvalid("encode record %q: %v", key, err)
+	}
+	if sortKey == nil {
+		sortKey = []byte{}
+	}
+	return modapi.RecordOperation{
+		Op:         modapi.RecordOpPut,
+		Collection: modapi.RecordCollection(collection),
+		Key:        okrKey(key),
+		Expected:   expected,
+		SortKey:    sortKey,
+		Data:       data,
+	}, nil
 }

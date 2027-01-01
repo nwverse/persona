@@ -6,10 +6,14 @@ mod meter;
 use std::fs;
 use std::hint::black_box;
 use std::path::Path;
+use std::sync::Arc;
 
 use meter::{SAMPLES, bench};
 use persona_core::{persona_core_bytes_free, persona_core_project_sort};
-use persona_core_domain::{answer, sort, stream_chunks, stream_repair, task_index, transport, turns, viewed_images};
+use persona_core_domain::{
+    Item, answer, cache_window, needs_you, sort, stream_chunks, stream_repair, task_index, transport, turns,
+    viewed_images,
+};
 use serde_json::{Value, json};
 
 fn fixtures(folder: &str) -> Vec<Value> {
@@ -82,6 +86,43 @@ fn agents() {
     });
 }
 
+fn needs_you_list() {
+    // 32 cards on folded children, 32 other terminal waits. Stay below the adapter's 200-record limit.
+    let sessions: Vec<_> = (0..128)
+        .map(|i| {
+            json!({
+                "machine_id":"node", "session_id":format!("s{i}"),
+                "state":if i % 4 == 2 { "needs_you" } else { "working" },
+                "folded_under":(i % 4 == 1).then(|| format!("s{}", i - 1)),
+                "space_name":(i % 16 == 0).then_some("muted"), "bot":{"home":i == 0},
+                "updated_at":"2026-01-01T12:00:00Z"
+            })
+        })
+        .collect();
+    let cards: Vec<_> = (0..32)
+        .map(|i| {
+            json!({
+                "id":format!("ask-{i}"), "machine_id":"node", "session_id":format!("s{}", i * 4 + 1),
+                "kind":"question", "created_at":format!("2026-01-01T11:00:{:02}Z", (i * 7) % 32)
+            })
+        })
+        .collect();
+    let input = serde_json::from_value(json!({
+        "sessions":sessions, "interactions":cards, "quiet":["node/s6"],
+        "mutes":{"sessions":["node/s2"], "spaces":["node/muted"], "allowed":["node/s0"]}
+    }))
+    .unwrap();
+    let projection = needs_you::project(&input).unwrap();
+    assert_eq!(
+        (projection.rows.len(), projection.badge, projection.bot_homes),
+        (64, 55, 1)
+    );
+    assert_eq!(projection.badge_rows[0].id, "agent:node/s0");
+    bench("needs_you.128+32", SAMPLES, |_, meter| {
+        meter.run(|| needs_you::project(black_box(&input)).unwrap());
+    });
+}
+
 fn transcript() {
     let mut items = Vec::new();
     for turn in 0..160 {
@@ -134,13 +175,25 @@ fn transcript() {
     bench("viewed_images", SAMPLES, |_, meter| {
         meter.run(|| viewed_images::project(black_box(&images)).unwrap());
     });
+
+    let rows: Vec<_> = Item::list_from_json(&serde_json::to_string(&items).unwrap())
+        .unwrap()
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+    let expected = serde_json::to_string(&items[790..]).unwrap();
+    bench("cache.window800", SAMPLES, |_, meter| {
+        let window = meter.run(|| {
+            let (committed, _) = cache_window::committed(black_box(&rows), 800);
+            let tail = cache_window::tail(committed);
+            cache_window::may_persist(tail).then(|| cache_window::items_json(tail, 0))
+        });
+        assert_eq!(window.unwrap(), expected);
+    });
 }
 
 fn stream() {
-    let reply = "## Progress 🦀\n\nA **bold** step with `code`, $x+y$ and [details](path).\n\n\
-                 ```rust\nlet x = 1;\n\nprintln!(\"{x}\");\n```\n\n\
-                 | Name | Value |\n| --- | ---: |\n| Café | 42 |\n\n"
-        .repeat(32);
+    let reply = meter::mixed_reply();
     let chars: Vec<_> = reply.chars().collect();
     let mut input = stream_chunks::Input {
         text: String::with_capacity(reply.len()),
@@ -182,6 +235,7 @@ fn hotpaths() {
     assert!(!black_box(cfg!(debug_assertions)), "use --release");
     println!("\ncase,n,mean_us,p50_us,p99_us,alloc_calls,requested_bytes");
     agents();
+    needs_you_list();
     transcript();
     stream();
     let questions: Value =
@@ -209,7 +263,17 @@ fn hotpaths() {
     let frame = serde_json::to_vec(&json!({"type":"items","machine_id":"node","session_id":"chat",
         "items":items,"from_seq":0,"to_seq":384}))
     .unwrap();
-    assert!((50_000..=200_000).contains(&frame.len()));
+    assert_eq!(frame.len(), 123_524);
+    let transport::Frame::Items(decoded) = transport::decode_frame(&frame).unwrap() else {
+        panic!("expected items");
+    };
+    assert!(
+        decoded
+            .items
+            .iter()
+            .map(Item::json)
+            .eq(items.iter().map(Value::to_string))
+    );
     bench(&format!("transport.{}B", frame.len()), SAMPLES, |_, meter| {
         let decoded = meter.run(|| transport::decode_frame(black_box(&frame)).unwrap());
         assert!(matches!(decoded, transport::Frame::Items(f) if f.items.len() == 384));

@@ -5,11 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -56,6 +61,19 @@ func (s *grantMemStore) PutSetting(_ context.Context, key string, v any) error {
 	return nil
 }
 
+type minimalPlatformStore struct {
+	platform.Store
+	*grantMemStore
+}
+
+func (s *minimalPlatformStore) Setting(ctx context.Context, key string, out any) (bool, error) {
+	return s.grantMemStore.Setting(ctx, key, out)
+}
+
+func (s *minimalPlatformStore) PutSetting(ctx context.Context, key string, v any) error {
+	return s.grantMemStore.PutSetting(ctx, key, v)
+}
+
 func detachedGrantCard(id string) proto.Interaction {
 	return proto.Interaction{
 		ID: id, MachineID: "mac", SessionID: "s1", Cwd: "/home/u/.persona/assistant",
@@ -78,7 +96,7 @@ func TestDetachedGrantBookPutConsumesExactlyOnce(t *testing.T) {
 	if err := b.Put(ctx, st, ix, proto.Resolution{}); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	if !b.Contains("ix_one") {
+	if !b.contains("ix_one") {
 		t.Fatal("grant not held after Put")
 	}
 
@@ -91,7 +109,7 @@ func TestDetachedGrantBookPutConsumesExactlyOnce(t *testing.T) {
 	if res.Allow == nil || !*res.Allow || res.ApprovalID != "ix_one" {
 		t.Fatalf("consume resolution = %+v", res)
 	}
-	if b.Contains("ix_one") {
+	if b.contains("ix_one") {
 		t.Fatal("grant still present after consume")
 	}
 
@@ -134,10 +152,10 @@ func TestDetachedGrantBookExpiresAndCaps(t *testing.T) {
 	if err := b.Put(ctx, st, detachedGrantCard("ix_new"), proto.Resolution{}); err != nil {
 		t.Fatal(err)
 	}
-	if b.Contains("ix_old_expired") {
+	if b.contains("ix_old_expired") {
 		t.Fatal("expired grant must be evicted on Put")
 	}
-	if !b.Contains("ix_new") {
+	if !b.contains("ix_new") {
 		t.Fatal("new grant missing after Put")
 	}
 
@@ -149,9 +167,9 @@ func TestDetachedGrantBookExpiresAndCaps(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	capBook.Lock()
+	capBook.mu.Lock()
 	n := len(capBook.grants)
-	capBook.Unlock()
+	capBook.mu.Unlock()
 	if n != detachedGrantKeep {
 		t.Fatalf("grant count = %d, want cap %d", n, detachedGrantKeep)
 	}
@@ -172,7 +190,7 @@ func TestDetachedGrantBookConsumeSaveFailureStaysFailClosed(t *testing.T) {
 	if _, ok, err := b.Consume(ctx, st, retry, noJournal, func(context.Context, string, string, func(string, time.Time) bool) {}); !errors.Is(err, saveErr) || ok {
 		t.Fatalf("failed consume = ok=%v err=%v, want wrapped save error", ok, err)
 	}
-	if !b.Contains("ix_failclosed") {
+	if !b.contains("ix_failclosed") {
 		t.Fatal("a failed consume must retain the in-memory grant")
 	}
 	st.putErr = nil
@@ -265,22 +283,22 @@ func TestDetachedGrantContinuationPending(t *testing.T) {
 	fp, _ := commandgate.Fingerprint(ix)
 	digest, _ := commandgate.StoredFingerprintDigest(fp)
 
-	b.Lock()
-	pending, err := b.ContinuationPendingLocked(ctx, st, "ix_pending", digest, time.Time{})
-	b.Unlock()
+	b.mu.Lock()
+	pending, err := b.continuationPendingLocked(ctx, st, "ix_pending", digest, time.Time{})
+	b.mu.Unlock()
 	if err != nil || !pending {
 		t.Fatalf("digest continuation pending=%v err=%v", pending, err)
 	}
 
-	b.Lock()
-	pending, err = b.ContinuationPendingLocked(ctx, st, "ix_pending", "", time.Now().Add(time.Hour))
-	b.Unlock()
+	b.mu.Lock()
+	pending, err = b.continuationPendingLocked(ctx, st, "ix_pending", "", time.Now().Add(time.Hour))
+	b.mu.Unlock()
 	if err != nil || !pending {
 		t.Fatalf("cutoff after creation should be pending: %v err=%v", pending, err)
 	}
-	b.Lock()
-	pending, err = b.ContinuationPendingLocked(ctx, st, "ix_pending", "", time.Now().Add(-time.Hour))
-	b.Unlock()
+	b.mu.Lock()
+	pending, err = b.continuationPendingLocked(ctx, st, "ix_pending", "", time.Now().Add(-time.Hour))
+	b.mu.Unlock()
 	if err != nil || pending {
 		t.Fatalf("cutoff before creation must not be pending: pending=%v err=%v", pending, err)
 	}
@@ -298,7 +316,7 @@ func TestDetachedGrantBookRevoke(t *testing.T) {
 	if err := b.Revoke(ctx, st, "ix_revoke", alwaysMatch); err != nil {
 		t.Fatal(err)
 	}
-	if b.Contains("ix_revoke") {
+	if b.contains("ix_revoke") {
 		t.Fatal("matching revoke must remove the grant")
 	}
 
@@ -309,7 +327,147 @@ func TestDetachedGrantBookRevoke(t *testing.T) {
 	if err := b.Revoke(ctx, st, "ix_revoke", func(string, time.Time) bool { return false }); err != nil {
 		t.Fatal(err)
 	}
-	if !b.Contains("ix_revoke") {
+	if !b.contains("ix_revoke") {
 		t.Fatal("non-matching revoke must keep the grant")
+	}
+}
+
+func (b *DetachedGrantBook) contains(id string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, ok := b.grants[id]
+	return ok
+}
+
+func TestDetachedApprovalEditedTextDualFingerprint(t *testing.T) {
+	ctx := context.Background()
+	st := &grantMemStore{}
+	b := &DetachedGrantBook{}
+	ix := detachedGrantCard("ix_dual_fingerprint")
+	ix.ToolName = "message_send"
+	ix.ToolInput = json.RawMessage(`{"channel":"larkcli","target":"oc_123","text":"orig msg","idempotency_key":"k1"}`)
+	ix.EditableText = "orig msg"
+	allow := true
+	if err := b.Put(ctx, st, ix, proto.Resolution{Allow: &allow, EditedText: "edited msg"}); err != nil {
+		t.Fatalf("Put edited grant: %v", err)
+	}
+
+	b.mu.Lock()
+	grant := b.grants[ix.ID]
+	b.mu.Unlock()
+	if grant.Fingerprint == "" || grant.EditedFingerprint == "" {
+		t.Fatalf("grant fingerprints = %+v, want original and edited fingerprints", grant)
+	}
+	originalFP, err := commandgate.Fingerprint(ix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !commandgate.FingerprintMatches(grant.Fingerprint, originalFP) {
+		t.Fatalf("original fingerprint %q does not match %q", grant.Fingerprint, originalFP)
+	}
+	editedIX := ix
+	editedIX.ToolInput = json.RawMessage(`{"channel":"larkcli","target":"oc_123","text":"edited msg","idempotency_key":"k1"}`)
+	editedIX.EditableText = "edited msg"
+	editedFP, err := commandgate.Fingerprint(editedIX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !commandgate.FingerprintMatches(grant.EditedFingerprint, editedFP) {
+		t.Fatalf("edited fingerprint %q does not match %q", grant.EditedFingerprint, editedFP)
+	}
+
+	retry := editedIX
+	retry.ID = "ix_dual_fingerprint_retry"
+	res, ok, err := b.Consume(ctx, st, retry, noJournal, func(context.Context, string, string, func(string, time.Time) bool) {})
+	if err != nil || !ok || res.Allow == nil || !*res.Allow || res.ApprovalID != ix.ID {
+		t.Fatalf("edited retry consume = %+v ok=%v err=%v", res, ok, err)
+	}
+}
+
+type queuedContinuationAttempt struct {
+	received []relay.Message
+}
+
+func (a *queuedContinuationAttempt) TryQueuedRelayText(_ context.Context, _, _ string, _ *relay.Message, msg relay.Message) (relay.Message, time.Duration, error) {
+	a.received = append(a.received, msg)
+	return msg, time.Minute, nil
+}
+
+func TestConsumedContinuationReplacedWhileQueued(t *testing.T) {
+	ctx := context.Background()
+	st := &grantMemStore{}
+	ix := detachedGrantCard("ix_queued_replaced")
+	flow := &JournalFlow{detached: DetachedGrantBook{}}
+	allow := true
+	if err := flow.detached.Put(ctx, st, ix, proto.Resolution{Allow: &allow}); err != nil {
+		t.Fatal(err)
+	}
+	fp, err := commandgate.Fingerprint(ix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, ok := commandgate.StoredFingerprintDigest(fp)
+	if !ok || digest == "" {
+		t.Fatal("stored digest missing")
+	}
+	if _, ok, err := flow.detached.Consume(ctx, st, ix, noJournal, func(context.Context, string, string, func(string, time.Time) bool) {}); err != nil || !ok {
+		t.Fatalf("Consume = ok=%v err=%v", ok, err)
+	}
+
+	// A newer approval for the same id with a different call input replaces the
+	// consumed grant while the old result is still queued. The delivery book is
+	// the same instance Delivery reads.
+	replacement := detachedGrantCard(ix.ID)
+	replacement.ToolInput = json.RawMessage(`{"command":"printf replacement"}`)
+	if err := flow.detached.Put(ctx, st, replacement, proto.Resolution{Allow: &allow}); err != nil {
+		t.Fatalf("Put replacement grant: %v", err)
+	}
+	if !flow.detached.contains(ix.ID) {
+		t.Fatal("the delivery book does not hold the replacement grant")
+	}
+
+	attempt := &queuedContinuationAttempt{}
+	base := platformtest.NewBase(t)
+	base.SetStore(&minimalPlatformStore{grantMemStore: st})
+	port := &flowPort{Base: base}
+	delivery := &Delivery{p: port, f: flow, attempt: attempt}
+
+	heads := []relay.Message{
+		{From: relay.ApprovalResultFrom + ix.ID, Tool: relay.AskAnswerTool, Text: "old result", Continuation: true, ContinuationDigest: digest, At: time.Now()},
+		{From: relay.ApprovalResultFrom + ix.ID, Tool: relay.AskAnswerTool, Text: "old result", Continuation: true, ContinuationDigest: "", At: time.Now().Add(-time.Hour)},
+	}
+	for i := range heads {
+		head := heads[i]
+		wantHead := heads[i]
+		got, wait, err := delivery.TryQueued(ctx, "mac", "s1", &head)
+		if err != nil || wait != time.Minute {
+			t.Fatalf("TryQueued %d = %+v wait=%s err=%v", i, got, wait, err)
+		}
+		if !reflect.DeepEqual(head, wantHead) {
+			t.Fatalf("original queued head %d mutated: %+v want %+v", i, head, wantHead)
+		}
+		if got.Text != ConsumedContinuationText(ix.ID) {
+			t.Fatalf("queued message %d text = %q, want consumed marker %q", i, got.Text, ConsumedContinuationText(ix.ID))
+		}
+	}
+	if len(attempt.received) != 2 {
+		t.Fatalf("attempts = %d, want 2", len(attempt.received))
+	}
+	for _, msg := range attempt.received {
+		if msg.Text != ConsumedContinuationText(ix.ID) || strings.Contains(msg.Text, "run the same command") {
+			t.Fatalf("attempt text = %q, want consumed text without retry instruction", msg.Text)
+		}
+	}
+
+	// The stale delivery did not consume the replacement: its exact retry is allowed once.
+	retry := replacement
+	retry.ID = "ix_queued_replaced_retry"
+	noopRetire := func(context.Context, string, string, func(string, time.Time) bool) {}
+	res, ok, err := flow.detached.Consume(ctx, st, retry, noJournal, noopRetire)
+	if err != nil || !ok || res.ApprovalID != ix.ID || res.Allow == nil || !*res.Allow {
+		t.Fatalf("replacement Consume = %+v ok=%v err=%v", res, ok, err)
+	}
+	if _, ok, err := flow.detached.Consume(ctx, st, retry, noJournal, noopRetire); err != nil || ok {
+		t.Fatalf("second replacement Consume ok=%v err=%v, want the grant consumed once", ok, err)
 	}
 }

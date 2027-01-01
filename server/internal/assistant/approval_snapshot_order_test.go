@@ -60,7 +60,7 @@ func startPreparedInteractionAtSnapshotGate(t *testing.T, ft *fleetTest, ix prot
 	keepRows(ft.s, ix.MachineID, []proto.Session{{SessionID: ix.SessionID, Status: proto.StatusIdle}})
 	done := make(chan preparedTestResult, 1)
 	go func() {
-		out, err := ft.s.waitPreparedCard(t.Context(), ix, op) // a failed setup withdraws it
+		out, err := preparedFor(ft.s).Wait(t.Context(), ix, op) // a failed setup withdraws it
 		done <- preparedTestResult{out: out, err: err}
 	}()
 	for spins := 0; ; spins++ {

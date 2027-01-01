@@ -193,6 +193,10 @@ func TestMCPWorkspaceProgressGoldens(t *testing.T) {
 
 var workspaceOKRTools = []string{
 	"workspace_okr_get",
+	"workspace_okr_save",
+	"workspace_okr_note",
+	"workspace_metrics_save",
+	"workspace_metrics_record",
 }
 
 func TestMCPWorkspaceOKRGoldens(t *testing.T) {

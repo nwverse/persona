@@ -440,7 +440,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 	pendingPlacementBatchIdx := 0
 	var createdTodos []Todo
 	held := make([]taskapp.StartClaim, len(p.Tasks))
-	initialRolePipelines := map[int]*assistantwire.RolePipeline{}
+	initialRolePipelines, reusedRolePipelines := map[int]*assistantwire.RolePipeline{}, map[int]*assistantwire.RolePipeline{}
 	for i := range p.Tasks {
 		t := &p.Tasks[i]
 		if opts.excluded[i] || t.Skipped {
@@ -555,19 +555,17 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		}
 		createdPipeline := false
 		if spec, enabled := rolepipeline.StartRequest(t.RolePipeline, s.collaborationRoles(ctx), readonly); enabled && s.rolePipelineOn(ctx) {
-			saved, _, pipeErr := rolepipeline.StartPlannedDocument(ctx, s.rolePipelineManagerHost(), todo.ID, todo.Title, spec, t.ReuseTodo, readonly, time.Now())
+			cp, pipeErr := rolepipeline.PreparePlannedPipeline(ctx, s.rolePipelineManagerHost(), todo.ID, todo.Title, spec, t.ReuseTodo, string(s.lang(ctx)), t.Title, t.Prompt, readonly, time.Now(),
+				func(st0 assistantwire.RolePipelineStage, msg0 string) { s.prepareRolePlanStart(ctx, t, st0, msg0) },
+				func(saved *assistantwire.RolePipeline) { initialRolePipelines[i] = saved },
+				func(saved *assistantwire.RolePipeline) { reusedRolePipelines[i] = saved })
 			if pipeErr != nil {
 				t.Error = pipeErr.Error()
 				s.logf("task %s: create its collaboration pipeline: %v", todo.ID, pipeErr)
 				s.tasks.starts.Finish(held[i], proto.Session{}, false)
 				continue
 			}
-			st0, msg0, initPipe, cp := rolepipeline.ApplyPlanStartStage0(saved, t.ReuseTodo, string(s.lang(ctx)), t.Title, t.Prompt, readonly)
-			if createdPipeline = cp; st0 != nil {
-				s.prepareRolePlanStart(ctx, t, *st0, msg0)
-			} else if initPipe {
-				initialRolePipelines[i] = saved
-			}
+			createdPipeline = cp
 		}
 		if t.RequestGate != "" {
 			// Persist the approved edges, including edges inherited from a reused to-do.
@@ -668,6 +666,14 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		}
 	} else {
 		s.signalPlannedWriteConflicts(ctx, p)
+		rolepipeline.DispatchPlannedReused(ctx, s.rolePipelineManagerHost(), reusedRolePipelines,
+			func(i int) string { return map[bool]string{true: p.Tasks[i].TodoID}[p.Tasks[i].Error == ""] },
+			func(i int, err error) {
+				p.Tasks[i].Error = err.Error()
+				s.logf("task %s: dispatch reused collaboration pipeline: %v", p.Tasks[i].TodoID, err)
+				_ = s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) { pt.Error = err.Error() })
+				s.tasks.starts.Finish(held[i], proto.Session{}, false)
+			})
 	}
 	s.snapshotStale()
 	s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, p)})
@@ -712,9 +718,9 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 				req := *opts.shareDelegation
 				task.shareDelegation = &req
 			}
-			if saved := initialRolePipelines[i]; saved != nil && len(saved.Stages) > 0 {
-				s.prepareRolePlanStart(ctx, &task, saved.Stages[0], rolepipeline.StageMessage(saved, 0, string(s.lang(ctx)), task.Title, task.Prompt))
-			}
+			rolepipeline.ApplyPostSaveStage0(initialRolePipelines[i], reusedRolePipelines[i], string(s.lang(ctx)), task.Title, task.Prompt, task.roleStage != nil,
+				func(st assistantwire.RolePipelineStage, msg string) { s.prepareRolePlanStart(ctx, &task, st, msg) },
+				func(st *assistantwire.RolePipelineStage) { task.roleStage = st })
 			task.startClaim = held[i]
 			s.startPlanTaskAsync(p.ID, p.Conversation, i, task, false, nil)
 		}
@@ -1438,15 +1444,13 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			}
 			return
 		}
-		if retry && p.Current == 0 && (t.Launcher != "" || t.Tier == "") {
-			t.rolePrompt, t.roleInitial = rolepipeline.StageMessage(p, 0, string(s.lang(ctx)), t.Title, t.Prompt), true
-		} else if !t.roleInitial || p.Current != 0 {
-			msg := s.roleStageMessage(ctx, todo, p, p.Current)
-			if restoreStage && !startsWithPersonalAgent(t) {
-				msg = rolepipeline.StageMessage(p, p.Current, string(s.lang(ctx)), t.Title, t.Prompt)
-			}
-			s.prepareRolePlanStart(ctx, &t, p.Stages[p.Current], msg)
+		if st, msg, prep := rolepipeline.ResolveRestoredStage(p, retry, t.roleInitial, restoreStage, startsWithPersonalAgent(t), t.Launcher != "" || t.Tier == "", string(s.lang(ctx)), t.Title, t.Prompt, todo.Title, todo.Notes); prep {
+			s.prepareRolePlanStart(ctx, &t, *st, msg)
+		} else if st != nil {
+			t.rolePrompt, t.roleInitial, t.roleStage = msg, true, st
 		}
+	} else if t.roleStage == nil && t.ReuseTodo != "" && t.RolePipeline != nil && t.RolePipeline.Enabled {
+		t.roleStage = rolepipeline.ReusedStageFor(ctx, s.rolePipelineManagerHost(), t.TodoID)
 	}
 	if t.Due == "" && t.DueSource == "" && t.TodoID != "" {
 		if todo, ok := s.todoNow(t.TodoID); ok && todoDueString(todo) == "" && supervisorOf(todo) != "" {
@@ -2674,7 +2678,7 @@ func failedStart(err error) bool {
 
 // A plan may reach its first terminal after one or more personal Agent turns.
 func (s *Service) prepareRolePlanStart(ctx context.Context, t *PlanTask, stage assistantwire.RolePipelineStage, prompt string) {
-	t.rolePrompt, t.roleInitial = prompt, true
+	t.rolePrompt, t.roleInitial, t.roleStage = prompt, true, &stage
 	// Keep the role as the request. Placement resolves its live candidates on the target.
 	t.Tier, t.Launcher, t.Channel, t.Model, t.Effort, t.Speed = strings.TrimPrefix(string(stage.Role), "@"), "", "", "", "", ""
 	t.callerPick, t.Resolved = nil, nil

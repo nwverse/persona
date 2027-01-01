@@ -299,7 +299,7 @@ func (s *Service) runFanoutWake(ctx context.Context, w schedule.DelayedWait, per
 		s.a2aHop.SignalInTurn(ctx, machine, target)
 	}
 	s.publish(context.WithoutCancel(ctx))
-	go s.releaseHeldAsks(target)
+	go s.ReleaseHeldAsks(target)
 	if machine != "" && !s.drainConversations(machine, []string{target}) {
 		s.relays.ArmDrain(machine, target, relayRetryGap)
 	}

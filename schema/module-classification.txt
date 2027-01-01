@@ -831,6 +831,7 @@ go server/internal/extmgr/channelcall core
 go server/internal/extmgr/computerpersona core
 go server/internal/extmgr/contribevents core
 go server/internal/extmgr/contribsync core
+go server/internal/extmgr/cookiesync core
 go server/internal/extmgr/eventbus core
 go server/internal/extmgr/extpath core
 go server/internal/extmgr/guestdm core
@@ -854,10 +855,10 @@ go server/internal/extmgr/owneraction core
 go server/internal/extmgr/peoplelookup core
 go server/internal/extmgr/procdrain core
 go server/internal/extmgr/programerr core
+go server/internal/extmgr/resultjson core
 go server/internal/extmgr/reviewowner core
 go server/internal/extmgr/sandboxmedia core
 go server/internal/extmgr/settingspatch core
-go server/internal/extmgr/skydive core
 go server/internal/extmgr/sourcechat core
 go server/internal/extmgr/sourceguard core
 go server/internal/extmgr/sourcesubs core
@@ -1281,6 +1282,7 @@ go server/internal/shellcmd core
 go server/internal/shellread core
 go server/internal/skydive/contract core
 go server/internal/skydive/controller core
+go server/internal/skydive/controlplane core
 go server/internal/slowlinksoak core
 go server/internal/softfail core
 go server/internal/spacedoc core
