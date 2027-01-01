@@ -175,14 +175,14 @@ func TestChannelSendSplitsAndKnowsCannotSend(t *testing.T) {
 	for len([]rune(long)) < 500 {
 		long += "会议安排在上午十点。"
 	}
-	if err := s.channelSend(ctx, "examplechat", "ref", long, channel.OutAnswer, "m1"); err != nil {
+	if err := (channelPorts{s}).Send(ctx, "examplechat", "ref", long, channel.OutAnswer, "m1"); err != nil {
 		t.Fatal(err)
 	}
 	if len(sent) < 3 || sent[0]["ref"] != "ref#0" || sent[0]["reply_to"] != "m1" || len([]rune(sent[0]["text"].(string))) > 200 {
 		t.Fatalf("sent %v", sent)
 	}
 	refused = true
-	if err := s.channelSend(ctx, "examplechat", "ref2", "短", channel.OutAsk, ""); !errors.Is(err, pushrefuse.ErrCannotSend) {
+	if err := (channelPorts{s}).Send(ctx, "examplechat", "ref2", "短", channel.OutAsk, ""); !errors.Is(err, pushrefuse.ErrCannotSend) {
 		t.Fatalf("cannot_send: %v", err)
 	}
 }

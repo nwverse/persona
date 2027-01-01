@@ -37,7 +37,7 @@ func (m *Machine) scriptNotify(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return m.hub.notices().DeliverRequest(in, m.name(), "", m.hub.machineOwner(m.cfg.ID), loc)
+	return m.hub.notices().DeliverRequest(in, m.name(), "", m.hub.reg().MachineOwner(m.cfg.ID), loc)
 }
 
 type notifyOccurrenceStore interface {
@@ -60,12 +60,12 @@ func (h *Hub) notifyDeps() push.NotifyDeps {
 		},
 		AlertCategory:   h.alertCategory,
 		CategoryMessage: categoryCodeMessage,
-		OwnsRef:         h.ownsRef,
+		OwnsRef:         h.reg().OwnsRef,
 		RejectOtherManager: func(w http.ResponseWriter) {
 			writeErrCode(w, http.StatusForbidden, codeOtherManager, errOtherManager)
 		},
-		MachineExists: func(id string) bool { return h.machineByID(id) != nil },
-		MachineOwner:  h.machineOwner,
+		MachineExists: func(id string) bool { return h.reg().MachineByID(id) != nil },
+		MachineOwner:  h.reg().MachineOwner,
 		MachineName:   h.machineNameFor,
 		OccurrenceStoreAvailable: func() bool {
 			_, ok := h.store.(notifyOccurrenceStore)

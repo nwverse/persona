@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 extension AppModel {
     /// Answers the session's shell startup question, then resends only what that start definitely refused.

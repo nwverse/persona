@@ -95,21 +95,67 @@ export function areaBands(series: readonly ChartSeries[], stacked: boolean): Are
   );
 }
 
+const COMPACT_UNITS = [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"], [1, ""]] as const;
+
+const compactUnit = (a: number): [number, string, number] => {
+  for (const [n, u] of COMPACT_UNITS) {
+    if (n === 1 || a >= n * 0.9995) {
+      const x = a / n;
+      return [n, u, x >= 100 ? 0 : x >= 10 ? 1 : 2];
+    }
+  }
+  return [1, "", 2];
+};
+
+const fmtScaled = (v: number, n: number, u: string, d: number) => (!Number.isFinite(v) ? "—" : (v = +(v / n).toFixed(d)) ? v + u : "0");
+
 /** A number written short: 950, 1.2K, 3.4M, 2B; small ones with at most two decimals. */
 export function compactNumber(v: number): string {
-  if (!Number.isFinite(v)) return "—";
-  const a = Math.abs(v);
-  const sign = v < 0 ? "-" : "";
-  const short = (x: number) => {
-    const d = x >= 100 ? 0 : x >= 10 ? 1 : 2;
-    return String(Number(x.toFixed(d)));
+  const [n, u, d] = compactUnit(Math.abs(v));
+  return fmtScaled(v, n, u, d);
+}
+
+/** Formats an axis's ticks together so narrow ranges never collapse into duplicate compact labels. */
+export function formatAxisTicks(ticks: readonly number[]): string[] {
+  const base = ticks.map(compactNumber);
+  const uniq = [...new Set(ticks.filter(Number.isFinite))].sort((a, b) => a - b);
+  if (uniq.length < 2) return base;
+  const step = Math.min(...uniq.slice(1).map((v, i) => v - uniq[i]));
+  if (!Number.isFinite(step)) return base;
+
+  const fits = (f: (v: number) => string) => new Set(uniq.map(f)).size === uniq.length;
+  const err = (v: number, n: number, d: number) => Math.abs(+(v / n).toFixed(d) - v / n);
+  if (fits(compactNumber) && uniq.every((v) => {
+    const [n, , d] = compactUnit(Math.abs(v));
+    return n * 10 ** -d <= step * (1 + 1e-9) && err(v, n, d) <= (step / n) * 0.05;
+  })) return base;
+
+  const maxAbs = Math.max(-uniq[0], uniq[uniq.length - 1]);
+  const pick = (n: number, u: string, cap: number): [string[], number] | undefined => {
+    const s = step / n;
+    if (maxAbs / n >= 1e15) return;
+    for (let d = Math.max(0, s >= 1 ? 0 : Math.ceil(-Math.log10(s) - 1e-9)); d <= cap; d++) {
+      const f = (v: number) => fmtScaled(v, n, u, d);
+      if (fits(f) && uniq.every((v) => err(v, n, d) <= s * 0.05 + 1e-12)) {
+        const out = ticks.map(f);
+        return [out, Math.max(...out.map((t) => t.length)) * 2 + (d > 1 ? 1 : 0)];
+      }
+    }
   };
-  // a value that rounds up into the next unit is written in it (999,950 → 1M, not 1000K)
-  for (const [n, u] of [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]] as const) {
-    if (a >= n * 0.9995) return sign + short(a / n) + u;
+
+  if (step >= 1e-6 || maxAbs >= 1e-3) {
+    const plain = pick(1, "", 8);
+    const [un, uu] = compactUnit(maxAbs);
+    const scaled = un > 1 ? pick(un, uu, 6) : undefined;
+    if (scaled && (!plain || scaled[1] <= plain[1])) return scaled[0];
+    if (plain) return plain[0];
   }
-  const formatted = short(a);
-  return formatted === "0" ? "0" : sign + formatted;
+
+  for (let sig = 3; sig <= 15; sig++) {
+    const f = (v: number) => !Number.isFinite(v) ? "—" : !v ? "0" : (+v.toPrecision(sig)).toExponential().replace("e+", "e");
+    if (fits(f)) return ticks.map(f);
+  }
+  return base;
 }
 
 /** A point's value as the chart writes it: a gap is a dash, else the extension's display or a short number with the unit. */

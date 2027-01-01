@@ -388,3 +388,15 @@ func TestSupportsPersonaNativeTool(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoteBrowserCookiesV1AnnouncedAndOptional(t *testing.T) {
+	if RemoteBrowserCookiesV1 != "remote_browser_cookies_v1" {
+		t.Fatalf("RemoteBrowserCookiesV1 = %q", RemoteBrowserCookiesV1)
+	}
+	if !slices.Contains(Announced, RemoteBrowserCookiesV1) {
+		t.Fatalf("Announced lacks %q", RemoteBrowserCookiesV1)
+	}
+	if slices.Contains(Required, RemoteBrowserCookiesV1) {
+		t.Fatalf("%q must be optional, not in Required", RemoteBrowserCookiesV1)
+	}
+}

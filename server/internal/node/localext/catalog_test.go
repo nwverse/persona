@@ -86,13 +86,13 @@ func TestClaudeSkillCatalogDoesNotBypassCustomizationOrSkillPermissions(t *testi
 		`{"permissions":{"ask":["Skill"]}}`,
 	} {
 		writeSkillFile(t, filepath.Join(profile, "settings.json"), settings)
-		if _, err := VisibleClaudeSkills(entries, profile, cwd, readSettingsFile, readManagedSettings(p)); err == nil {
+		if _, err := VisibleClaudeSkills(entries, profile, cwd, ReadClaudeSettingsFile, readManagedSettings(p)); err == nil {
 			t.Fatalf("exact-file adapter must not bypass policy: %s", settings)
 		}
 	}
 	writeSkillFile(t, filepath.Join(profile, "settings.json"), `{}`)
 	writeSkillFile(t, filepath.Join(profile, "remote-settings.json"), `{"strictPluginOnlyCustomization":["skills"]}`)
-	if _, err := VisibleClaudeSkills(entries, profile, cwd, readSettingsFile, readManagedSettings(p)); err == nil {
+	if _, err := VisibleClaudeSkills(entries, profile, cwd, ReadClaudeSettingsFile, readManagedSettings(p)); err == nil {
 		t.Fatal("managed policy cache must not be bypassed by exact-file instructions")
 	}
 }
@@ -123,7 +123,7 @@ func TestClaudeSkillCatalogFollowsManagedSettings(t *testing.T) {
 	profile, cwd := skillTempDir(t), skillTempDir(t)
 	visible := func() ([]string, error) {
 		entries := []assistantskills.Entry{{Name: "review", Path: "/fixture/review/SKILL.md"}, {Name: "deploy", Path: "/fixture/deploy/SKILL.md"}}
-		out, err := VisibleClaudeSkills(entries, profile, cwd, readSettingsFile, readManagedSettings(p), map[string]any{"skillOverrides": map[string]any{"review": "on"}})
+		out, err := VisibleClaudeSkills(entries, profile, cwd, ReadClaudeSettingsFile, readManagedSettings(p), map[string]any{"skillOverrides": map[string]any{"review": "on"}})
 		names := []string{}
 		for _, e := range out {
 			names = append(names, e.Name)
@@ -144,7 +144,7 @@ func TestClaudeSkillCatalogFollowsManagedSettings(t *testing.T) {
 		}
 	}
 
-	if m, err := readSettingsFile(file); err != nil || m == nil || len(m) != 0 {
+	if m, err := ReadClaudeSettingsFile(file); err != nil || m == nil || len(m) != 0 {
 		t.Fatalf("a missing managed-settings.json: %v %v, want an empty map", m, err)
 	}
 	listed("no managed settings", "review", "deploy")

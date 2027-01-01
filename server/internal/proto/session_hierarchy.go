@@ -646,11 +646,21 @@ func (s *Session) SetCompletedTodo(todo *TodoRef) {
 	s.setHierarchy(h)
 }
 
-// hierarchy is a copy of s's hierarchy to change, its children copied too: the one s holds is shared.
+// hierarchy is a copy of s's hierarchy to set members of. What its members point to is shared with the one s holds, and
+// so with the row's other copies: a setter replaces a member, never writes into one (deepHierarchy).
 func (s *Session) hierarchy() SessionHierarchy {
 	if s.Hierarchy == nil {
 		return SessionHierarchy{}
 	}
+	h := *s.Hierarchy
+	h.QueuedUnconfirmed = slices.Clip(h.QueuedUnconfirmed) // ApplyLegacyQueuedInternal appends to it
+	h.ArchiveSource = h.ArchiveSource.Clone()              // nil for an empty one
+	return h
+}
+
+// deepHierarchy is a copy of the hierarchy s holds (not nil) to decode into. A decoder writes into the slices and values it
+// finds, so the members below are copied too; PromptCache, View, CompletedTodo and ReportedModels are still shared.
+func (s *Session) deepHierarchy() SessionHierarchy {
 	h := *s.Hierarchy
 	if h.Children != nil {
 		c := *h.Children
@@ -1327,6 +1337,12 @@ func (s *Session) IsBot() bool { return s.Bot() != nil }
 // FromOrca reports whether the row is of a session that ran in Orca.
 func (s *Session) FromOrca() bool {
 	return s.SourceKind == SourceRuntime && s.SourceInstanceID == EngineOrca
+}
+
+// NamesItsApp reports whether a source_kind is of a session that an app lists as its own. Any other is of one that is listed from what its
+// agent keeps, and says at most how it runs now.
+func NamesItsApp(sourceKind string) bool {
+	return sourceKind == SourceRuntime || sourceKind == SourceClaudeDesktop
 }
 
 // IsBotHome reports whether s is a bot's open Home Chat (Session.Bot() != nil && Session.Bot().Home).

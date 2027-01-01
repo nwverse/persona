@@ -205,7 +205,7 @@ func (n *Node) authorizeAgyAgentMCP(ctx context.Context, c net.Conn, peerLine []
 		return false
 	}
 	inRuntime := n.runtimes != nil && func() bool { h, i := n.runtimes.localIn(peerLine); return h != nil && i > 0 }()
-	isAsst := c != nil && func() bool { _, ok := n.assistantCaller(c); return ok }()
+	isAsst := c != nil && func() bool { _, ok := n.assistantCallers().AssistantCaller(c); return ok }()
 	return runtimeextras.AuthorizeAgyAgentMCP(
 		runtimeextras.NewAgyAgentAuth(req.Pane, isDesktop, req.Assistant, req.Guest, inRuntime, isAsst).
 			WithLineage(peerLine, paneEnvOfPID, n.enginePaneRefs).

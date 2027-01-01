@@ -22,7 +22,7 @@ func BenchmarkBroadcastSessionsDeltaOnly(b *testing.B) { benchmarkBroadcastSessi
 func benchmarkBroadcastSessions(b *testing.B, older int) {
 	h := newTestHub(&testing.T{})
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = append(h.machines, m), m
+	h.reg().AddRosterMachine("box", m)
 	for i := range 150 {
 		m.sessions = append(m.sessions, proto.Session{SessionID: fmt.Sprintf("s%03d", i), Status: proto.StatusIdle, Title: "title",
 			LastText: strings.Repeat("x", 600), Cwd: "/Users/me/projects/app", UpdatedAt: time.Unix(int64(i), 0)})
@@ -81,7 +81,7 @@ func BenchmarkTakeFleetSessionsOneChanged(b *testing.B) {
 // tombstones, which their manager keeps listing.
 func oneChangedHop(tb testing.TB, h *Hub, tombstones ...proto.Session) (send func(n int)) {
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = append(h.machines, m), m
+	h.reg().AddRosterMachine("box", m)
 	for i := range 7 {
 		c := &client{out: make(chan []byte, 4), subs: map[[2]string]bool{}, role: roleFull}
 		if i >= 2 {

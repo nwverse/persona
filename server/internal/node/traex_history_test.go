@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"os"
 	"path/filepath"
@@ -81,7 +82,7 @@ func TestTraexPaginatedHistoryListsAndReadsWithoutRollouts(t *testing.T) {
 		rows[0].Title != "Inspect the export" || rows[0].Status != proto.StatusOffline {
 		t.Fatalf("paginated conversation = %+v", rows)
 	}
-	if fileExists(n.codexAppHistoryFile(codexSource{home: n.traexHome(), thread: threadMain})) {
+	if fileExists(n.codexAppHistoryFile(codexdaemon.NewSource(n.traexHome(), threadMain, ""))) {
 		t.Fatal("listing a cold conversation synchronously projected its history")
 	}
 	if got := n.traexSessionsIn(map[string]bool{threadMain: true}, nil); len(got) != 0 {

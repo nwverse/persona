@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
@@ -358,29 +359,47 @@ func WithoutBlockedBots(machine string, list []proto.Session, devices any) []pro
 
 // ArchivedBots are the rows BlockedBots has to look at among those that machine's archive alone has, which are made only when they are told
 // (archiveread.Part.Keys): a bot's chats, and those from Orca that nobody knows the owner of. None while no folder is blocked there. A record from before records said
-// whose chat it is does not: devices ask machine about those that they do not know (devices.LearnBotChats).
+// whose chat it is does not: devices ask machine about those that they do not know (devices.LearnBotChats). One that an earlier version wrote
+// again may not say either that it is from Orca. It is taken for that only when the computer has said it of this session (devices.ListedByOrca).
 func ArchivedBots(devices any, machine string, part archiveread.Part) (rows []proto.Session) {
 	if d, ok := devices.(interface {
-		LearnBotChats(machine string, of any, kept func() []string)
+		LearnBotChats(machine string, of any, kept func() (sessions []string, unnamed map[string]string, rest map[string]time.Time))
 	}); ok {
-		d.LearnBotChats(machine, part.Of, func() (sessions []string) {
+		d.LearnBotChats(machine, part.Of, func() (sessions []string, unnamed map[string]string, rest map[string]time.Time) {
 			defer part.Read()()
+			unnamed, rest = map[string]string{}, map[string]time.Time{}
 			for _, rec := range part.Records {
-				if kept := &rec.Session; kept.MachineID == machine && rec.OfOrca() {
+				switch kept := &rec.Session; {
+				case kept.MachineID != machine:
+				case rec.OfOrca():
 					sessions = append(sessions, kept.SessionID)
+				case rec.NamesNoApp():
+					unnamed[kept.SessionID] = kept.Cwd // "" too: nobody knows then that no rule blocks it (devices.UnknownOwners)
+					if kept.Cwd != "" && !rec.OfBot() {
+						rest[kept.SessionID] = rec.ChangedAt
+					}
 				}
 			}
-			return sessions
+			return sessions, unnamed, rest
 		})
 	}
 	d, ok := devices.(interface{ BlocksAgentFolder(id, folder string) bool })
 	if !ok || !d.BlocksAgentFolder(machine, "") {
 		return nil
 	}
-	unknown := unknownOwners(devices, machine)
+	unknown, fromOrca := unknownOwners(devices, machine), func(string) bool { return false }
+	if d, ok := devices.(interface {
+		ListedByOrca(machine string) func(session string) bool
+	}); ok {
+		if listed := d.ListedByOrca(machine); listed != nil {
+			fromOrca = listed
+		}
+	}
 	defer part.Read()()
 	for _, key := range part.Keys {
-		if rec := part.Records[key]; rec.OfBot() || rec.OfOrca() && unknown(rec.Session.SessionID, rec.Session.Cwd) {
+		rec := part.Records[key]
+		session := rec.Session.SessionID
+		if rec.OfBot() || (rec.OfOrca() || rec.NamesNoApp() && fromOrca(session)) && unknown(session, rec.Session.Cwd) {
 			rows = append(rows, archiveread.Row(rec))
 		}
 	}

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -78,7 +79,7 @@ func (h *Hub) sessionListIndex() *sessionlist.Index {
 		h.sessionsMu.Lock()
 		defer h.sessionsMu.Unlock()
 		h.listCache.Reset()
-		for _, m := range h.machinesNow() {
+		for _, m := range h.reg().MachinesNow() {
 			h.indexKeptLocked(m)
 		}
 	})
@@ -94,7 +95,7 @@ func (h *Hub) sessionListIndexFor(r *http.Request) *sessionlist.Index {
 	h.sessionsMu.Lock()
 	defer h.sessionsMu.Unlock()
 	if h.listCache.EnableTold() {
-		for _, m := range h.machinesNow() {
+		for _, m := range h.reg().MachinesNow() {
 			h.reindexLocked(m)
 		}
 	}
@@ -115,7 +116,7 @@ func (h *Hub) indexSessionsLocked(mid string, list []proto.Session, encoded []se
 // snapshotSessions takes them.
 func (h *Hub) indexKeptLocked(m *Machine) {
 	kept := m.keptSessions()
-	owner := h.machineOwner(m.cfg.ID)
+	owner := h.reg().MachineOwner(m.cfg.ID)
 	shown := h.deletions().Shown(m.cfg.ID, kept)
 	h.indexStampedLocked(m.cfg.ID, shown, true, owner, m.encodeKept(shown, owner, m.rawsFor(kept)))
 }
@@ -162,7 +163,7 @@ func (p *shownSessions) lists(h *Hub, mid, sid string) bool {
 	}
 	ids, read := (*p)[mid]
 	if !read {
-		if m := h.localMachine(mid); m != nil {
+		if m := h.reg().MachineByID(mid); m != nil {
 			shown := h.deletions().Shown(mid, m.keptSessions())
 			ids = make(map[string]struct{}, len(shown))
 			for i := range shown {
@@ -188,7 +189,7 @@ func (h *Hub) updateCrossFoldedLocked(childMid string, parentMachines map[string
 // Caller holds h.sessionsMu.
 func (h *Hub) reindexCrossDependentsLocked(parentMid string) {
 	h.listCache.ReindexCrossDependents(parentMid, func(childMid string) {
-		if m := h.localMachine(childMid); m != nil {
+		if m := h.reg().MachineByID(childMid); m != nil {
 			h.indexKeptLocked(m)
 		}
 	})
@@ -215,7 +216,7 @@ func (h *Hub) sessionsManager(w http.ResponseWriter, r *http.Request) (string, b
 		return "", false
 	}
 	if !h.knownManager(r.Context(), named) {
-		writeErrCode(w, http.StatusNotFound, "no_manager", fmt.Errorf("%w: %q", errUnknownManager, clip(named, 64)))
+		writeErrCode(w, http.StatusNotFound, "no_manager", fmt.Errorf("%w: %q", registry.ErrUnknownManager, clip(named, 64)))
 		return "", false
 	}
 	return named, true
@@ -246,7 +247,7 @@ func (h *Hub) pagedSessions(w http.ResponseWriter, r *http.Request, manager stri
 		opts.ID = sessionlist.ListID(opts.Machine, values[0])
 		// Match the legacy machine-specific ownership check before initializing
 		// the index; missing/foreign machines must not weaken token boundaries.
-		if em := extensionManager(r); em != "" && h.machineOwner(opts.Machine) != em {
+		if em := extensionManager(r); em != "" && h.reg().MachineOwner(opts.Machine) != em {
 			writeErrCode(w, http.StatusForbidden, codeOtherManager, errOtherManager)
 			return
 		}
@@ -363,8 +364,8 @@ func (h *Hub) extensionMachines(r *http.Request) (own []string, limited bool) {
 	if em == "" {
 		return nil, false
 	}
-	for _, m := range h.machinesNow() {
-		if h.machineOwner(m.cfg.ID) == em {
+	for _, m := range h.reg().MachinesNow() {
+		if h.reg().MachineOwner(m.cfg.ID) == em {
 			own = append(own, m.cfg.ID)
 		} else {
 			limited = true
@@ -395,7 +396,7 @@ func (h *Hub) pruneSessionListMachines() bool {
 		return false
 	}
 	present := map[string]bool{}
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		present[m.cfg.ID] = true
 	}
 	changed := false
@@ -562,8 +563,8 @@ func (h *Hub) spaceOrder(opts sessionlist.Options, own []string, limited bool) [
 	all := sessioncache.CollectSpaces(h.reported.spaces)
 	h.reported.mu.Unlock()
 	return sessioncache.OrderSpaces(all, func(mid string) bool {
-		return h.localMachine(mid) != nil && (opts.Machine == "" || mid == opts.Machine) &&
-			(opts.Manager == "" || h.machineOwner(mid) == opts.Manager) && (!limited || slices.Contains(own, mid))
+		return h.reg().MachineByID(mid) != nil && (opts.Machine == "" || mid == opts.Machine) &&
+			(opts.Manager == "" || h.reg().MachineOwner(mid) == opts.Manager) && (!limited || slices.Contains(own, mid))
 	})
 }
 
@@ -576,7 +577,7 @@ func (h *Hub) runtimeSearchContext(r *http.Request, opts sessionlist.Options) (*
 	if opts.IncludeArchived {
 		ctx.ArchivedItems = h.archivedSearchItems(r, opts.Manager, opts.AllowedMachines)
 	}
-	machines := h.machineList()
+	machines := h.reg().MachineList()
 	ctx.MachineNames = sessioncache.SearchMachineNames(machines)
 	var pins Pins
 	if sessionlist.SearchNeedsPins(opts.Search) && h.store != nil {

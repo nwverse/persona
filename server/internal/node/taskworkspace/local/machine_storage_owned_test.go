@@ -25,7 +25,6 @@ type ownedWorktreeTestHost struct {
 }
 
 func (h *ownedWorktreeTestHost) RealPath(p string) (string, error)  { return realPath(p), nil }
-func (h *ownedWorktreeTestHost) VisiblePath(p string) string        { return p }
 func (h *ownedWorktreeTestHost) OffLimits(string) error             { return nil }
 func (h *ownedWorktreeTestHost) OffLimitsResolved(string) error     { return nil }
 func (h *ownedWorktreeTestHost) GuardRepoPath(string, string) error { return nil }
@@ -41,21 +40,20 @@ func (h *ownedWorktreeTestHost) AgentRunningIn(dir string) (string, string, bool
 	}
 	return "", "", false
 }
-func (h *ownedWorktreeTestHost) WorkspaceTerminalIn(dir string) bool {
-	return h.termIn != "" && realPath(dir) == realPath(h.termIn)
+func (h *ownedWorktreeTestHost) WorkspacePaneCwds() []string {
+	if h.termIn != "" {
+		return []string{h.termIn}
+	}
+	return nil
 }
-func (h *ownedWorktreeTestHost) CheckoutOwner(string) string              { return "" }
-func (h *ownedWorktreeTestHost) Refresh(context.Context) error            { return nil }
-func (h *ownedWorktreeTestHost) RuntimeSessions() []proto.Session         { return nil }
-func (h *ownedWorktreeTestHost) Sessions(context.Context) []proto.Session { return nil }
+func (h *ownedWorktreeTestHost) WorkspaceAgent(string) (string, string)         { return "", "" }
+func (h *ownedWorktreeTestHost) Refresh(context.Context) error                  { return nil }
+func (h *ownedWorktreeTestHost) RuntimeSessions() []proto.Session               { return nil }
+func (h *ownedWorktreeTestHost) Sessions(context.Context, bool) []proto.Session { return nil }
 func (h *ownedWorktreeTestHost) AgentCwd(context.Context, string, string) (string, bool) {
 	return "", false
 }
 func (h *ownedWorktreeTestHost) DesktopLauncher(string) bool { return false }
-func (h *ownedWorktreeTestHost) StartFailed(error) bool      { return false }
-func (h *ownedWorktreeTestHost) LaunchStopped(context.Context, string, string, bool, bool) bool {
-	return true
-}
 func (h *ownedWorktreeTestHost) StartSession(context.Context, json.RawMessage) (*proto.Session, any, error) {
 	return nil, nil, nil
 }

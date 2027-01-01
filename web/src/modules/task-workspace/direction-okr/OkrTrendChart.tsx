@@ -1,14 +1,13 @@
-// Minimal SVG trend line for measured OKR values. It uses only Persona semantic tokens and never invents points
-// for missing observations.
+// Minimal SVG trend line for independent metric readings. It uses only Persona semantic tokens and never
+// invents points for missing observations; points arrive already ordered chronologically from buildChartPoints.
 import { useMemo, useState } from "react";
 import { t } from "../../../i18n";
-import type { OkrMetricSpec } from "../api";
-import { formatOkrValue, type OkrTrendPoint } from "./okr-model";
+import { formatOkrValue, type OkrChartPoint } from "./okr-model";
 
 export interface OkrTrendChartProps {
-  metric: OkrMetricSpec;
-  points: readonly OkrTrendPoint[];
-  stale?: boolean;
+  title: string;
+  unit?: string;
+  points: readonly OkrChartPoint[];
 }
 
 const VIEW_W = 760;
@@ -20,7 +19,7 @@ const PAD_B = 28;
 const PLOT_W = VIEW_W - PAD_L - PAD_R;
 const PLOT_H = VIEW_H - PAD_T - PAD_B;
 
-export function OkrTrendChart({ metric, points, stale = false }: OkrTrendChartProps) {
+export function OkrTrendChart({ title, unit, points }: OkrTrendChartProps) {
   const [activeId, setActiveId] = useState<string | null>(null);
 
   const geometry = useMemo(() => {
@@ -45,10 +44,10 @@ export function OkrTrendChart({ metric, points, stale = false }: OkrTrendChartPr
     const area = `${line} L${coords[coords.length - 1]!.x.toFixed(2)},${(PAD_T + PLOT_H).toFixed(2)} L${coords[0]!.x.toFixed(2)},${(PAD_T + PLOT_H).toFixed(2)} Z`;
     const yTicks = [0, 0.25, 0.5, 0.75, 1].map((ratio) => {
       const value = maxVal - (maxVal - minVal) * ratio;
-      return { y: toY(value), label: formatOkrValue(value, metric.unit) };
+      return { y: toY(value), label: formatOkrValue(value, unit) };
     });
     return { coords, line, area, yTicks };
-  }, [points, metric.unit]);
+  }, [points, unit]);
 
   if (!geometry) {
     return (
@@ -61,12 +60,12 @@ export function OkrTrendChart({ metric, points, stale = false }: OkrTrendChartPr
   const active = geometry.coords.find((coordinate) => coordinate.point.id === activeId) ?? null;
 
   return (
-    <div className="tw-okr-chart-wrap" data-stale={stale ? "true" : "false"} data-testid="tw-okr-trend-chart">
+    <div className="tw-okr-chart-wrap" data-testid="tw-okr-trend-chart">
       <svg
         className="tw-okr-chart-svg"
         viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
         role="img"
-        aria-label={t("task-workspace.okr_chart_label", { title: metric.title })}
+        aria-label={t("task-workspace.okr_chart_label", { title })}
       >
         {geometry.yTicks.map((tick, index) => (
           <g key={index}>
@@ -90,12 +89,14 @@ export function OkrTrendChart({ metric, points, stale = false }: OkrTrendChartPr
             onMouseLeave={() => setActiveId(null)}
             onFocus={() => setActiveId(coordinate.point.id)}
             onBlur={() => setActiveId(null)}
-            aria-label={`${coordinate.point.label}: ${formatOkrValue(coordinate.point.value, metric.unit)}`}
+            aria-label={`${coordinate.point.label}: ${formatOkrValue(coordinate.point.value, unit)}${
+              coordinate.point.note ? ` · ${coordinate.point.note}` : ""
+            }`}
           />
         ))}
         {active && (
           <text className="tw-okr-chart-axis" x={active.x} y={Math.max(PAD_T, active.y - 10)} textAnchor="middle">
-            {formatOkrValue(active.point.value, metric.unit)}
+            {formatOkrValue(active.point.value, unit)}
           </text>
         )}
       </svg>

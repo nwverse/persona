@@ -157,6 +157,7 @@ func (c *Connector) ResolvePeople(ctx context.Context, params wire.PeopleLookupR
 			wg  sync.WaitGroup
 			sem = make(chan struct{}, peopleMaxConcurrent)
 		)
+	loop:
 		for _, login := range uncached {
 			if batchCtx.Err() != nil {
 				break
@@ -164,7 +165,7 @@ func (c *Connector) ResolvePeople(ctx context.Context, params wire.PeopleLookupR
 			select {
 			case sem <- struct{}{}:
 			case <-batchCtx.Done():
-				break
+				break loop
 			}
 			if batchCtx.Err() != nil {
 				<-sem

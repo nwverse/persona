@@ -64,7 +64,7 @@ func (h *Hub) forwardManagerModelWrite(w http.ResponseWriter, r *http.Request, c
 // (ai, inbox's, kb's) are the manager's manager.json's.
 func (h *Hub) hubModels() assistantwire.HubModels {
 	var out assistantwire.HubModels
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		if len(m.cfg.Launchers) > 0 {
 			if out.Launchers == nil {
 				out.Launchers = map[string][]assistantwire.ConfiguredLauncher{}

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 
 	"context"
@@ -215,47 +216,38 @@ type heldThread struct{ home, id, path string }
 // codexHeldThreads scans the Codex processes and the rollouts they hold open.
 func (n *Node) codexHeldThreads() codexHeld {
 	held := codexHeld{byPane: map[string][]heldThread{}, owner: map[string]string{}}
-	var procs []codexProcess
+	var procs []codexdiscovery.Process
 	listed := true
-	if n.codices != nil {
-		n.codices.mu.Lock()
-		scan, checked := n.codices.scan, n.codices.checked
-		n.codices.mu.Unlock()
-		switch {
-		case checked != nil:
-			procs, listed = checked()
-		case scan != nil:
-			procs = scan()
-		default:
-			procs, listed = scanCodexProcessesChecked()
-		}
+	if n.codexPool != nil {
+		procs, listed = n.codexPool.Scan()
+
 	}
-	var tuis []codexProcess
+	var tuis []codexdiscovery.Process
 	for _, p := range procs {
-		if p.endpoint == "" { // an app-server holds the threads of every client it serves
+		if p.Endpoint == "" { // an app-server holds the threads of every client it serves
 			tuis = append(tuis, p)
 		}
 	}
 	open, read := scanOpenRollouts(tuis)
 	held.ok = listed && read
 	for _, p := range tuis {
-		home := canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home)
+		home := canonicalCodexHome(firstNonEmpty(p.Home, n.codexHome()), n.home)
 		var pane string
 		switch {
-		case p.pane != "":
+		case p.Pane != "":
 			if n.hosts != nil {
-				pane = n.herdrPaneIn(p.pane, p.herdrSession)
+				pane = n.herdrPaneIn(p.Pane, p.HerdrSession)
 			} else {
-				pane = p.pane
+				pane = p.Pane
 			}
-		case p.herdrCore != "":
-			pane = host.PaneRef{Kind: host.HerdrCore, ID: p.herdrCore}.String()
-		case p.ternPane != "":
-			pane = host.PaneRef{Kind: host.Tern, ID: p.ternPane}.String()
-		case p.orcaPane != "":
-			pane = host.PaneRef{Kind: host.Orca, ID: p.orcaPane}.String()
+		case p.HerdrCore != "":
+			pane = host.PaneRef{Kind: host.HerdrCore, ID: p.HerdrCore}.String()
+		case p.TernPane != "":
+			pane = host.PaneRef{Kind: host.Tern, ID: p.TernPane}.String()
+		case p.OrcaPane != "":
+			pane = host.PaneRef{Kind: host.Orca, ID: p.OrcaPane}.String()
 		}
-		for _, path := range open[p.pid] {
+		for _, path := range open[p.PID] {
 			if !codexdesktop.PathWithin(path, home) {
 				continue
 			}
@@ -263,9 +255,9 @@ func (n *Node) codexHeldThreads() codexHeld {
 			if thread == "" || metaOf(home, path).sub {
 				continue
 			}
-			id := n.codexPublicID(home, thread)
-			if n.herdrSessionBlocked(p.herdrSession) && !n.isAssistantSession(id) && !n.listPolicy.KeepHas(id) {
-				n.noteHerdrSessionID(id, p.herdrSession)
+			id := n.codexPool.PublicID(home, thread)
+			if n.herdrSessionBlocked(p.HerdrSession) && !n.isAssistantSession(id) && !n.listPolicy.KeepHas(id) {
+				n.noteHerdrSessionID(id, p.HerdrSession)
 				continue
 			}
 			held.owner[id] = pane
@@ -310,12 +302,12 @@ func (n *Node) newCodexThreads(w *panes.Wait, held codexHeld) []newThread {
 // registered, only when a rule asks.
 func (n *Node) recentCodexThreads(pane string) iter.Seq[codexask.LazyThread] {
 	return func(yield func(codexask.LazyThread) bool) {
-		scanBy := time.Now().Add(n.codexHomeListBudget())
+		scanBy := time.Now().Add(n.CodexHomeListBudget())
 		for _, home := range n.codexRolloutHomes(pane) {
 			for _, r := range n.firstMessageRollouts(home, scanBy) {
 				if !yield(codexask.NewLazyThread(r.cwd, r.mtime, r.sub,
 					func() (time.Time, string) { return codexThreadStart(r.path) },
-					func() string { return n.codexPublicID(home, r.id) })) {
+					func() string { return n.codexPool.PublicID(home, r.id) })) {
 					return
 				}
 			}
@@ -359,7 +351,7 @@ func (n *Node) codexTitleThread(home string, a host.Agent) string {
 	if len(found) != 1 {
 		return ""
 	}
-	return n.codexPublicID(home, found[0])
+	return n.codexPool.PublicID(home, found[0])
 }
 
 // lookForCodexThreads looks for the waiting rows' threads every `every` (codexWaitTick, read by the caller) until none

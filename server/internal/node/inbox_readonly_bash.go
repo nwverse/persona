@@ -22,7 +22,7 @@ func (n *Node) inboxBashHost() secgate.InboxBashHost {
 		secgate.WithInboxDir(n.dir),
 		secgate.WithInboxStateDirs(n.workRoots.StateAndWorkDirs(n.home, n.dir), n.workRoots.Err(n.home, n.dir)),
 		secgate.WithInboxRealPath(func(p string) (string, error) {
-			real, err := n.realPath(p)
+			real, err := n.pathGuard().RealPath(p)
 			if err != nil && (errors.Is(err, localpath.ErrOffLimits) || errors.Is(err, localpath.ErrTooManyLinks)) {
 				return real, secgate.ErrPathResolutionDenied
 			}

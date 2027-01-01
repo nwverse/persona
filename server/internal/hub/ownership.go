@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/assignment"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 	"github.com/nwverse/persona/server/internal/hub/routeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -49,9 +49,6 @@ const (
 	ManagerQuery = assistantwire.ManagerQuery
 )
 
-// errUnknownManager: the request names a manager the roster does not have.
-var errUnknownManager = errors.New("no such manager")
-
 var errInvalidManager = errors.New("expected a single valid manager ID")
 
 // errOtherManager: an extension's token is for a machine, session or card of another manager's than its own
@@ -66,7 +63,7 @@ func namedManager(r *http.Request) string {
 }
 
 func (h *Hub) managerSelector() routeowner.Selector {
-	return routeowner.NewSelector(extensionManager, h.defaultOwner, h.knownManager, h.listReads.TodoOwner, errUnknownManager, errOtherManager)
+	return routeowner.NewSelector(extensionManager, h.defaultOwner, h.knownManager, h.listReads.TodoOwner, registry.ErrUnknownManager, errOtherManager)
 }
 
 // byAdminExtension keeps the normal header precedence and distinguishes a missing selector from an invalid one.
@@ -312,56 +309,10 @@ func (h *Hub) ownersChanged() {
 	h.listReads.RosterChanged()
 }
 
-// machineOwner is the manager machine mid belongs to, the only one that may act on it or its sessions.
-//
-// It comes from the roster and the moves alone: a machine of hub.json's is its entry's (moved, else the carrier's);
-// any other (a mesh member's: only the carrier is handed the mesh) the carrier's. Nothing a manager reports about
-// itself (a derived report, its snapshot's sessions, its main conversation) makes a machine its own.
-func (h *Hub) machineOwner(mid string) string {
-	return h.entryOwner(mid)
-}
-
-// entryOwner is the manager that carries machine mid: for one its manager keeps out of hub.json, that one
-// (machines_kept.go); for hub.json's, the one it was moved to (moveMachine), else the carrier. Any other machine is the
-// carrier's, and so is one whose entry was removed while its move is still kept (forgetMachineOwner drops it).
-func (h *Hub) entryOwner(mid string) string {
-	owner, _ := h.entryOwnerKnown(mid)
-	return owner
-}
-
-// entryOwnerKnown is entryOwner, and whether the hub has a record that says so: false for a machine it has no entry,
-// keeper or connection of (the carrier's by default) and for an assignment it could not read.
-func (h *Hub) entryOwnerKnown(mid string) (string, bool) {
-	d := &h.devices
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	entries := d.entries // as cfgEntries reads them
-	if !d.started && h.cfg != nil {
-		entries = h.cfg.Machines
-	}
-	if !slices.ContainsFunc(entries, func(mc MachineConfig) bool { return mc.ID == mid }) {
-		if k := d.kept[mid]; k != "" { // its manager keeps it out of hub.json (machines_kept.go)
-			return k, true
-		}
-		if owner := d.transportOwners[mid]; owner != "" {
-			return owner, true
-		}
-		return h.devicesOwner(), false
-	}
-	required := false
-	for _, mc := range entries {
-		if mc.ID == mid {
-			required = mc.OwnerRequired
-			break
-		}
-	}
-	return h.devices.owners.ForEntry(mid, h.devicesOwner(), required)
-}
-
 // sessionOwner is the manager session sid on machine mid belongs to: its machine's (a manager's own conversation runs
 // on a machine of its own).
 func (h *Hub) sessionOwner(mid, _ string) string {
-	return h.machineOwner(mid)
+	return h.reg().MachineOwner(mid)
 }
 
 // conversationOwner is the manager whose snapshot lists conversation sid; "" for none.
@@ -387,7 +338,7 @@ func (h *Hub) reviewOwnedBy(ctx context.Context, from, sourceMachine string) boo
 	if sourceMachine == "" {
 		return from == h.defaultOwner(ctx)
 	}
-	return h.machineOwner(sourceMachine) == from
+	return h.reg().MachineOwner(sourceMachine) == from
 }
 
 // reviewMachineScope returns the pre-LIMIT SQL machine filter for manager `from`:
@@ -399,27 +350,11 @@ func (h *Hub) reviewMachineScope(ctx context.Context, from string) (allowed, exc
 	}
 	isDefault := from == h.defaultOwner(ctx)
 	seen := make(map[string]struct{})
-	d := &h.devices
-	d.mu.Lock()
-	entries := d.entries
-	if !d.started && h.cfg != nil {
-		entries = h.cfg.Machines
+	for _, id := range h.reg().ReviewMachineIDs() {
+		seen[id] = struct{}{}
 	}
-	for _, mc := range entries {
-		seen[mc.ID] = struct{}{}
-	}
-	for _, mid := range h.devices.owners.MachineIDs() {
-		seen[mid] = struct{}{}
-	}
-	for mid := range d.kept {
-		seen[mid] = struct{}{}
-	}
-	for mid := range d.transportOwners {
-		seen[mid] = struct{}{}
-	}
-	d.mu.Unlock()
 	for mid := range seen {
-		if h.machineOwner(mid) == from {
+		if h.reg().MachineOwner(mid) == from {
 			allowed = append(allowed, mid)
 		} else {
 			excluded = append(excluded, mid)
@@ -443,7 +378,7 @@ func (h *Hub) byMachine(r *http.Request) (string, error) {
 	if mid == "" {
 		mid = r.PathValue("id")
 	}
-	return h.extensionsOwn(r, h.machineOwner(mid))
+	return h.extensionsOwn(r, h.reg().MachineOwner(mid))
 }
 
 // byExecutionMachine: the manager of the computer an execution check names in its query or body
@@ -454,7 +389,7 @@ func (h *Hub) byExecutionMachine(r *http.Request) (string, error) {
 		return h.managerSelector().Request(r)
 	}
 	if mid := routeowner.ExecutionMachine(r); mid != "" {
-		if owner, known := h.entryOwnerKnown(mid); known && owner != assignment.Unavailable {
+		if owner, known := h.reg().EntryOwnerKnown(mid); known && owner != assignment.Unavailable {
 			return owner, nil
 		}
 	}
@@ -499,7 +434,7 @@ func (h *Hub) extensionReach(r *http.Request, p principal) error {
 	if mid == "" && strings.HasPrefix(route, "/api/v1/machines/{id}") {
 		mid = values["id"]
 	}
-	if mid != "" && h.machineOwner(mid) != p.Manager {
+	if mid != "" && h.reg().MachineOwner(mid) != p.Manager {
 		return errOtherManager
 	}
 	if strings.HasPrefix(route, "/api/v1/interactions/{id}") {
@@ -590,52 +525,22 @@ func (c *busConn) managerID() string {
 	return c.ident.ID
 }
 
-// ownsMachine: manager c carries machine mid (what only its manager may do or ask for: report it, answer for its
-// node, its credential); else a coded refusal.
-func (h *Hub) ownsMachine(c *busConn, mid string) error {
-	if h.machineOwner(mid) != c.managerID() {
-		return h.otherManagersMachine(mid, fmt.Sprintf("machine %q is another manager's", clip(mid, 64)))
-	}
-	return nil
-}
-
 // otherManagersMachine is the no_device refusal of a call about machine mid, which another manager owns. When the hub
 // has a record of that owner (entryOwnerKnown) its data says so (devicewire.RefusalOtherManager), so the caller can
 // wait for the machine to change hands instead of asking again; a machine it only assumes is the carrier's says nothing.
 func (h *Hub) otherManagersMachine(mid, msg string) *rpc.Error {
 	err := &rpc.Error{Code: devicewire.CodeNoDevice, Message: msg}
-	if _, known := h.entryOwnerKnown(mid); known {
+	if _, known := h.reg().EntryOwnerKnown(mid); known {
 		err.Data = json.RawMessage(`{"reason":"` + devicewire.RefusalOtherManager + `"}`)
 	}
 	return err
-}
-
-// ownsRef: what manager owner says may name machine mid and session sid (either may be ""): only a machine of its
-// own. A session named without its machine goes by where it is (the machines that list it, the manager whose
-// conversation it is): none of another manager's. What names neither is its own.
-func (h *Hub) ownsRef(owner, mid, sid string) bool {
-	if mid != "" {
-		return h.machineOwner(mid) == owner
-	}
-	if sid == "" {
-		return true
-	}
-	if id, _ := h.conversation(sid); id != "" && id != owner {
-		return false
-	}
-	for _, m := range h.machinesNow() {
-		if _, ok := m.session(sid); ok && h.machineOwner(m.cfg.ID) != owner {
-			return false
-		}
-	}
-	return true
 }
 
 // cardAllowed: manager owner may report pending card ix: one naming a machine, or a session, only on a machine of its
 // own (ownsRef), so no card looks like it comes from another manager's session and gets its answer; a card naming
 // neither is its own.
 func (h *Hub) cardAllowed(owner string, ix proto.Interaction) bool {
-	return h.ownsRef(owner, ix.MachineID, ix.SessionID)
+	return h.reg().OwnsRef(owner, ix.MachineID, ix.SessionID)
 }
 
 // callerKey carries the manager whose device.call a node call is (withCaller).
@@ -656,7 +561,7 @@ func callerOf(ctx context.Context) (string, bool) {
 // devices.list, answer with its own machines). Another manager's machine, its sessions and its node are refused
 // no_device and never reached; the assistant the hub starts is a manager like the others.
 func (h *Hub) deviceCallAllowed(id string, p assistantwire.DeviceCall) error {
-	if p.Device == assistantwire.DeviceAll || h.machineOwner(p.Device) == id {
+	if p.Device == assistantwire.DeviceAll || h.reg().MachineOwner(p.Device) == id {
 		return nil
 	}
 	return h.otherManagersMachine(p.Device, fmt.Sprintf("%s on machine %q: another manager's", clip(p.Method, 64), clip(p.Device, 64)))

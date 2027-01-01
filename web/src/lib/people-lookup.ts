@@ -5,6 +5,7 @@
 //   - Debounces bursts across rendered messages into bounded batches (<= 30 queries) and remembers positive + short negative hits.
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { api, onCredentialChange } from "./api";
+import { isResumed } from "./reconnect";
 import { getState, hubHas, onHubEvent } from "./store";
 
 export type PeopleLookupField = { label: string; value: string };
@@ -251,7 +252,10 @@ export function usePeopleLookup(enabled: boolean, queries: string[]) {
 
   useEffect(() => {
     if (!enabled || !unique.length) return;
-    askPeople(unique);
+    const ask = () => askPeople(unique);
+    ask();
+    // Re-query when cached entries are invalidated (provider change, non-resumed reconnect, credential switch).
+    return subscribe(ask);
   }, [enabled, unique]);
 
   const resolvedQueries = useMemo(() => {
@@ -279,7 +283,12 @@ export function resetPeopleLookup() {
 }
 
 onHubEvent("people_lookup_changed", resetPeopleLookup);
-onHubEvent("hello", () => {
+onHubEvent("hello", (msg) => {
+  if (!isResumed(msg)) {
+    // Non-resumed reconnect may have missed people_lookup_changed broadcasts while offline.
+    resetPeopleLookup();
+    return;
+  }
   stateCache = null;
   statePromise = null;
 });

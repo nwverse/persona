@@ -108,7 +108,7 @@ func (s *Service) inboxSendersRoutes() {
 		}
 		choice, ok := s.inbox.ReplyChoice(id, asked, inboxCfg.Visibility)
 		if !ok {
-			_, storedOK, err := s.storedInboxItem(ctx, id)
+			_, storedOK, err := s.inboxOrganizer().StoredItem(ctx, id)
 			if err != nil {
 				s.logf("inbox: senders: read a done item: %v", err)
 				apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeInboxUnavailable, errInboxUnavailable)

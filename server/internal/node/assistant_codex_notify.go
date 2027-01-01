@@ -46,17 +46,17 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 		}
 	case "turn/plan/updated":
 		if c.PlanUpdated(ev.ThreadID(), ev.TurnID(), params) {
-			n.notifyCodex()
+			n.codexPool.Notify()
 		}
 	case "thread/reverted":
 		c.PlanGone()
-		n.notifyCodex()
+		n.codexPool.Notify()
 	case "thread/closed", "thread/archived":
 		c.ThreadGone(ev.ThreadID())
-		n.notifyCodex()
+		n.codexPool.Notify()
 	case "thread/settings/updated":
 		c.SettingsChanged(ev)
-		n.notifyCodex()
+		n.codexPool.Notify()
 	case "turn/started":
 		if !c.TurnStarted(ev.ThreadID(), ev.TurnObjectID()) {
 			return // a duplicate notification after turn/completed cannot make the same turn active again

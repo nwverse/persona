@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// What the page beside the Sidebar layout's column shows at its root (#8359, docs/design/sidebar-navigation.md option 3):

@@ -163,32 +163,15 @@ func (s *Service) findPlanParents(ctx context.Context, machine, self string, tas
 	), result)
 }
 
-// checkPlanRepositoryDuplicates uses saved associations only, never the legacy
-// import-on-read path, title similarity, agent activity or bare issue numbers.
-func (s *Service) checkPlanRepositoryDuplicates(ctx context.Context, tasks []PlanTask) error {
-	_, err := s.checkPlanRepositoryDuplicatesForPolicy(ctx, tasks, false)
-	return err
+// checkPlanRepositoryDuplicateWarnings records repository links already bound to open to-dos as non-blocking
+// receipt hints. It never refuses a plan for sharing a link; malformed or credential-bearing URLs are input
+// validation errors and still returned.
+func (s *Service) checkPlanRepositoryDuplicateWarnings(ctx context.Context, tasks []PlanTask, skip map[int]bool) ([]string, error) {
+	return s.scanPlanRepositoryDuplicates(ctx, tasks, skip)
 }
 
-func (s *Service) checkPlanRepositoryDuplicatesForPolicy(ctx context.Context, tasks []PlanTask, modelLed bool) ([]string, error) {
-	warnings, conflicts, err := s.scanPlanRepositoryDuplicates(ctx, tasks, nil, modelLed, false)
-	if err != nil {
-		return nil, err
-	}
-	if len(conflicts) > 0 {
-		return nil, conflicts[0].err
-	}
-	return warnings, nil
-}
-
-func (s *Service) checkPlanRepositoryDuplicatesAll(ctx context.Context, tasks []PlanTask, skip map[int]bool, modelLed bool) ([]planOverlapConflict, []string, error) {
-	warnings, conflicts, err := s.scanPlanRepositoryDuplicates(ctx, tasks, skip, modelLed, true)
-	return conflicts, warnings, err
-}
-
-func (s *Service) scanPlanRepositoryDuplicates(ctx context.Context, tasks []PlanTask, skip map[int]bool, modelLed, collectAll bool) ([]string, []planOverlapConflict, error) {
+func (s *Service) scanPlanRepositoryDuplicates(ctx context.Context, tasks []PlanTask, skip map[int]bool) ([]string, error) {
 	var warnings []string
-	var foundConflicts []planOverlapConflict
 	var openTodos []Todo
 	var linked []dispatchmatch.LinkedRepoTodo
 	loaded := false
@@ -199,21 +182,10 @@ func (s *Service) scanPlanRepositoryDuplicates(ctx context.Context, tasks []Plan
 		}
 		refs, err := planRepositoryReferences(*t)
 		if err != nil {
-			return nil, nil, fmt.Errorf("task %d: %w", i+1, err)
+			// URL validation stays a hard input boundary even though link overlap is advisory.
+			return nil, fmt.Errorf("task %d: %w", i+1, err)
 		}
-		if strings.TrimSpace(t.Continues) != "" || t.ReuseTodo != "" {
-			if len(t.DistinctFrom) != 0 {
-				return nil, nil, fmt.Errorf("task %d: distinct_from is only for new tasks without continues or todo_id", i+1)
-			}
-			continue
-		}
-		distinct, err := dispatchmatch.NormalizeDistinctReasons(i+1, len(t.DistinctFrom),
-			func(j int) (string, string) { return t.DistinctFrom[j].TodoID, t.DistinctFrom[j].Reason },
-			func(j int, id, reason string) { t.DistinctFrom[j].TodoID, t.DistinctFrom[j].Reason = id, reason })
-		if err != nil {
-			return nil, nil, err
-		}
-		if len(refs) == 0 {
+		if strings.TrimSpace(t.Continues) != "" || t.ReuseTodo != "" || len(refs) == 0 {
 			continue
 		}
 		if !loaded {
@@ -221,41 +193,24 @@ func (s *Service) scanPlanRepositoryDuplicates(ctx context.Context, tasks []Plan
 			for _, todo := range openTodos {
 				links, err := s.savedPlanRepositoryLinks(ctx, todo.ID)
 				if err != nil {
-					return nil, nil, fmt.Errorf("task %d: %w; nothing was dispatched", i+1, err)
+					s.logf("dispatch reuse: repository links unavailable for %s: %v", todo.ID, err)
+					continue
 				}
 				linked = append(linked, dispatchmatch.NewLinkedRepoTodo(todo.ID, todo.Title, links))
 			}
 			loaded = true
 		}
-		conflicts, firstIdx, extraConflictIDs := dispatchmatch.MatchRepositoryDuplicates(linked, refs, distinct)
+		conflicts, _, _ := dispatchmatch.MatchRepositoryDuplicates(linked, refs)
 		if len(conflicts) == 0 {
 			continue
 		}
-		if modelLed {
-			for _, c := range conflicts {
-				if !slices.Contains(t.RepositoryDuplicateWarnings, c) {
-					t.RepositoryDuplicateWarnings = append(t.RepositoryDuplicateWarnings, c)
-				}
-			}
-			warnings = append(warnings, dispatchmatch.FormatRepositoryDuplicateWarning(i+1, t.Title, conflicts))
-			continue
+		warning := dispatchmatch.FormatRepositoryDuplicateWarning(i+1, t.Title, conflicts)
+		if !slices.Contains(t.RepositoryDuplicateWarnings, warning) {
+			t.RepositoryDuplicateWarnings = append(t.RepositoryDuplicateWarnings, warning)
 		}
-		firstConflict := openTodos[firstIdx]
-		ovErr := dispatchOverlap{
-			error: dispatchmatch.FormatRepositoryDuplicateRefusal(i+1, t.Title, conflicts), todoID: firstConflict.ID,
-			todoTitle: firstConflict.Title, taskIndex: i, certainty: assistantwire.PlanOverlapCertaintySuspected, todoState: s.todoOverlapState(ctx, firstConflict),
-		}
-		conflict := planOverlapConflict{
-			taskIndex: i, certainty: assistantwire.PlanOverlapCertaintySuspected, todo: wireids.TodoID(firstConflict.ID),
-			extraTodos: extraConflictIDs, todoTitle: firstConflict.Title, todoURL: s.planOverlapTodoURL(ctx, firstConflict.ID),
-			todoState: ovErr.todoState, err: ovErr,
-		}
-		if !collectAll {
-			return nil, []planOverlapConflict{conflict}, nil
-		}
-		foundConflicts = append(foundConflicts, conflict)
+		warnings = append(warnings, warning)
 	}
-	return warnings, foundConflicts, nil
+	return warnings, nil
 }
 
 func (s *Service) savedPlanRepositoryLinks(ctx context.Context, id string) ([]string, error) {

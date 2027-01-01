@@ -7,6 +7,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/light"
+
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 )
 
@@ -60,7 +62,7 @@ func TestFnmNodePathsHandlesGlobMetaInHome(t *testing.T) {
 	v22Old := writeExecutable(t, filepath.Join(fnmDir, "node-versions", "v22.9.0", relBin), "#!/bin/sh\n")
 	v22New := writeExecutable(t, filepath.Join(fnmDir, "node-versions", "v22.15.0", relBin), "#!/bin/sh\n")
 
-	got := launchhook.FnmNodePaths(home)
+	got := light.FnmNodePaths(home)
 	want := []string{v22New, v22Old, v9}
 	if !slices.Equal(got, want) {
 		t.Fatalf("FnmNodePaths(glob meta) = %v, want %v", got, want)
@@ -74,7 +76,7 @@ func TestNvmBinPathsSemverAndGlobMeta(t *testing.T) {
 	v22New := writeExecutable(t, filepath.Join(versionsDir, "v22.15.0", "bin", "codex"), "#!/bin/sh\n")
 	_ = writeExecutable(t, filepath.Join(versionsDir, ".hidden", "bin", "codex"), "#!/bin/sh\n")
 
-	got := launchhook.NvmBinPaths(versionsDir, "codex")
+	got := light.NvmBinPaths(versionsDir, "codex")
 	want := []string{v22New, v22Old, v9}
 	if !slices.Equal(got, want) {
 		t.Fatalf("NvmBinPaths = %v, want %v", got, want)

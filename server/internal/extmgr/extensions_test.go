@@ -18,8 +18,6 @@ import (
 
 	"github.com/coder/websocket"
 
-	"github.com/nwverse/persona/sdk/go/ext"
-	standardMessages "github.com/nwverse/persona/server/extensions/imessage"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/connector/conformance/githubtest"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
@@ -236,10 +234,6 @@ func TestMain(m *testing.M) {
 	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "mcptools" { // assistant_tools_test.go: the mcp_tools read-tool fixture
 		serveMCPToolsExtensionForTest()
-		return
-	}
-	if os.Getenv("PERSONA_TEST_PLUGIN") == "imessage" {
-		ext.Main(standardMessages.ManagerProgram())
 		return
 	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "imessageai" { // imessage_provider_ai_test.go: records connector calls while held

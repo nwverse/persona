@@ -4,6 +4,7 @@ package node
 
 import (
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,8 +47,8 @@ func TestOldCodexOpaqueTranscriptReadableWithoutInventory(t *testing.T) {
 			if err := os.Symlink(home, alias); err != nil {
 				t.Fatal(err)
 			}
-			n.configureCodex(proto.CodexConfig{Homes: []string{filepath.Join(other, ".codex"), alias}})
-			id := codexSourceID(home, remoteRaw, n.codexInventory().LegacyHome)
+			n.codexPool.Configure(proto.CodexConfig{Homes: []string{filepath.Join(other, ".codex"), alias}})
+			id := codexhome.SourceID(home, remoteRaw, n.codexPool.Inventory().LegacyHome)
 			if rows := n.codexSessions(map[string]bool{}); len(rows) != 0 {
 				t.Fatalf("old inventory: %+v", rows)
 			}
@@ -65,7 +66,7 @@ func TestOldCodexOpaqueTranscriptReadableWithoutInventory(t *testing.T) {
 			if !strings.Contains(string(body), "retained old transcript") || strings.Contains(string(body), "wrong home transcript") {
 				t.Fatalf("wrong items: %s", body)
 			}
-			if _, ok := n.codexSource(id); ok {
+			if _, ok := n.codexPool.Source(id); ok {
 				t.Fatal("read registered an inventory source")
 			}
 			if rows := n.codexSessions(map[string]bool{}); len(rows) != 0 {
@@ -81,12 +82,12 @@ func TestOldCodexOpaqueTranscriptRejectsOtherHomesAndEscapingSymlinks(t *testing
 	old := time.Now().Add(-2 * usagemeterlocal.CodexWindow)
 	writeRollout(t, base, remoteRaw, "/private", old, old)
 	home := canonicalCodexHome(filepath.Join(base, ".codex"), n.home)
-	id := codexSourceID(home, remoteRaw, n.codexInventory().LegacyHome)
+	id := codexhome.SourceID(home, remoteRaw, n.codexPool.Inventory().LegacyHome)
 	if got := n.transcriptPath(id); got != "" {
 		t.Fatalf("unconfigured home: %s", got)
 	}
 	allowed := canonicalCodexHome(t.TempDir(), n.home)
-	n.configureCodex(proto.CodexConfig{Homes: []string{allowed}})
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{allowed}})
 	dir := filepath.Join(allowed, "sessions", "2000", "01", "01")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -94,7 +95,7 @@ func TestOldCodexOpaqueTranscriptRejectsOtherHomesAndEscapingSymlinks(t *testing
 	if err := os.Symlink(rolloutPath(home, remoteRaw), filepath.Join(dir, "rollout-old-"+remoteRaw+".jsonl")); err != nil {
 		t.Fatal(err)
 	}
-	allowedID := codexSourceID(allowed, remoteRaw, n.codexInventory().LegacyHome)
+	allowedID := codexhome.SourceID(allowed, remoteRaw, n.codexPool.Inventory().LegacyHome)
 	if got := n.transcriptPath(allowedID); got != "" {
 		t.Fatalf("escaped home via symlink: %s", got)
 	}

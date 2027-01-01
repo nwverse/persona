@@ -842,6 +842,10 @@ checks the retired reply against the archive fence.
 
 ## Delivery after an ambiguous reply
 
+An older Hub may ignore `session_id` and return a page of sessions (#52092). For WhatsApp stops, check that
+exactly one row matches both IDs before interrupting. Page totals and a retained `updated_at` say nothing
+about whether the turn ended. Keep the retry pending until the Hub confirms the outcome.
+
 An alert replacement ID is not a receipt. Record installation-scoped acceptance before dispatch, and commit an
 appointment call with its receipt after locking the current personal to-do and rechecking the runtime (#30447).
 Replay the stored outcome, not the side effect. A lost reply cannot distinguish a disconnected phone from one that

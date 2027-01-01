@@ -3,7 +3,6 @@ package assistant
 import (
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 )
 
@@ -26,8 +25,8 @@ func TestAssistantExistingProfileKeepsSettings(t *testing.T) {
 	if err := os.WriteFile(path, original, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var mu sync.Mutex
-	if err := PrepareProfile(&mu, profile, source, source, []string{source}, nil, nil, nil); err != nil {
+	var owner Owner
+	if err := owner.PrepareProfile(setupProfiles(home), profile, []string{source}, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(path)
@@ -43,8 +42,8 @@ func TestAssistantNewProfileWithoutSourceCreatesNoSettings(t *testing.T) {
 	home := t.TempDir()
 	source := filepath.Join(home, ".claude")
 	profile := filepath.Join(t.TempDir(), "profiles", "claude")
-	var mu sync.Mutex
-	if err := PrepareProfile(&mu, profile, source, source, []string{source}, nil, nil, nil); err != nil {
+	var owner Owner
+	if err := owner.PrepareProfile(setupProfiles(home), profile, []string{source}, nil); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(profile, "settings.json")
@@ -62,6 +61,34 @@ func TestTaggedAssistantBypassGroupsIgnoresMalformedSettings(t *testing.T) {
 	} {
 		if got := taggedBypassGroups(settings); len(got) != 0 {
 			t.Errorf("malformed settings produced hooks: %+v", got)
+		}
+	}
+}
+
+func TestAssistantExistingProfilePreservesDefaultMode(t *testing.T) {
+	home := t.TempDir()
+	profile := filepath.Join(home, ".persona", "profiles", "custom-claude")
+	if err := os.MkdirAll(profile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	settingsPath := filepath.Join(profile, "settings.json")
+	before := []byte("{\n  \"permissions\": {\"defaultMode\": \"bypassPermissions\", \"allow\": [\"Read(/tmp/**)\"]},\n  \"theme\": \"dark\"\n}\n")
+	if err := os.WriteFile(settingsPath, before, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// A node upgrade reconstructs the owner around the same on-disk profile.
+	for _, name := range []string{"current", "upgraded"} {
+		var owner Owner
+		if err := owner.PrepareProfile(setupProfiles(home), profile, []string{filepath.Join(home, ".claude")}, nil); err != nil {
+			t.Fatalf("%s node: %v", name, err)
+		}
+		after, err := os.ReadFile(settingsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(after) != string(before) {
+			t.Fatalf("%s node rewrote profile settings:\nbefore: %s\nafter:  %s", name, before, after)
 		}
 	}
 }

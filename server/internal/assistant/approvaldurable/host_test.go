@@ -7,6 +7,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -37,9 +38,13 @@ func (h *fakeHost) ApplyHubSetting(_ context.Context, interactionID string, _ pr
 	return "applied", nil
 }
 
-func (h *fakeHost) ApplyOwnSetting(_ context.Context, call assistantwire.ToolCall, action, key string, value json.RawMessage, lang, proposal, expectedDigest string) (string, error) {
-	h.asked = append(h.asked, "own "+call.MachineID+"/"+call.SessionID+" "+action+" "+key+"="+string(value)+" "+lang+" "+proposal+" "+expectedDigest)
-	return "ok", nil
+func (h *fakeHost) PrepareOwnSetting(_ context.Context, call assistantwire.ToolCall, action, key string, value json.RawMessage, lang string) (string, string, func(context.Context) (string, error), error) {
+	proposal, digest := "p", "dg"
+	apply := func(context.Context) (string, error) {
+		h.asked = append(h.asked, "own "+call.MachineID+"/"+call.SessionID+" "+action+" "+key+"="+string(value)+" "+lang+" "+proposal+" "+digest)
+		return "ok", nil
+	}
+	return proposal, digest, apply, nil
 }
 
 func (h *fakeHost) ApprovalWaitingWindow() time.Duration { return h.window }
@@ -52,13 +57,17 @@ func (h *fakeHost) DiscardHubSetting(_ context.Context, interactionID, status st
 	h.asked = append(h.asked, "hub discard "+interactionID+" "+status)
 }
 
-func (h *fakeHost) DiscardMessageSend(_ context.Context, d approvalops.Durable, status string) {
-	h.asked = append(h.asked, "discard send "+d.InteractionID()+" "+status)
+func (h *fakeHost) Messages() MessageExecutor { return h }
+
+func (h *fakeHost) Sources() SourceExecutor { return h }
+
+func (h *fakeHost) SaveBinding(_ context.Context, meta json.RawMessage) (string, bool, error) {
+	h.asked = append(h.asked, "repository "+string(meta))
+	return "binding-view", false, nil
 }
 
-func (h *fakeHost) ExecuteExternalSources(context.Context, approvalops.Durable, proto.Resolution) (string, error) {
-	h.asked = append(h.asked, "external sources")
-	return "", nil
+func (h *fakeHost) Journal() (JournalSteps, JournalPort) {
+	return &fakeJournalSteps{h: h}, nil
 }
 
 func (h *fakeHost) ExecuteMessageSend(_ context.Context, d approvalops.Durable, _ proto.Resolution) (string, error) {
@@ -66,17 +75,13 @@ func (h *fakeHost) ExecuteMessageSend(_ context.Context, d approvalops.Durable, 
 	return `{"sent":true}`, nil
 }
 
-func (h *fakeHost) ExecuteRepositoryAdd(context.Context, approvalops.Durable, proto.Resolution) (string, error) {
-	h.asked = append(h.asked, "repository")
+func (h *fakeHost) DiscardMessageSend(_ context.Context, d approvalops.Durable, status string) {
+	h.asked = append(h.asked, "discard send "+d.InteractionID()+" "+status)
+}
+
+func (h *fakeHost) ExecuteDurable(_ context.Context, d approvalops.Durable, _ proto.Resolution) (string, error) {
+	h.asked = append(h.asked, "external sources "+d.InteractionID())
 	return "", nil
-}
-
-func (h *fakeHost) FinishJournal(_ context.Context, ix proto.Interaction, status, _ string, finalized bool) {
-	h.asked = append(h.asked, "journal "+ix.ID+" "+status+" "+map[bool]string{true: "finalized", false: "open"}[finalized])
-}
-
-func (h *fakeHost) HasApprovalJournal(context.Context, proto.Interaction) (bool, error) {
-	return h.journal, nil
 }
 
 func (h *fakeHost) HistoryTimeout() time.Duration { return time.Second }
@@ -88,20 +93,40 @@ func (h *fakeHost) LivePreparedCreatedAt(id string) (time.Time, bool) {
 	return at, ok
 }
 
-func (h *fakeHost) RecordEnd(ix proto.Interaction, status string, _ *proto.Resolution) error {
-	h.asked = append(h.asked, "end "+ix.ID+" "+status)
-	return nil
-}
-
-func (h *fakeHost) RecordEndBy(ix proto.Interaction, status, by string, _ *proto.Resolution) error {
+func (h *fakeHost) RecordEndOccurrenceStrictBy(ix proto.Interaction, status, by string, _ *proto.Resolution) error {
 	h.asked = append(h.asked, "end "+ix.ID+" "+status+" by "+by)
 	return h.recordEndErr
 }
 
-func (h *fakeHost) RestoresItself(ix proto.Interaction) bool { return ix.ToolName == "restores_itself" }
-
 func (h *fakeHost) TellResolved(done assistantwire.FleetResolved) {
 	h.asked = append(h.asked, "resolved "+string(done.ID))
+}
+
+// fakeJournalSteps records the journal transitions the component drives; the
+// port is nil because these tests do not run delivery.
+type fakeJournalSteps struct {
+	JournalSteps
+	h *fakeHost
+}
+
+func (s *fakeJournalSteps) Finished(_ JournalPort, _ context.Context, ix proto.Interaction, status, _ string, finalized bool) JournalEntry {
+	s.h.asked = append(s.h.asked, "journal "+ix.ID+" "+status+" "+map[bool]string{true: "finalized", false: "open"}[finalized])
+	return JournalEntry{}
+}
+
+func (s *fakeJournalSteps) Record(_ platform.Base, _ context.Context, ix proto.Interaction) (JournalEntry, bool, error) {
+	return JournalEntry{}, s.h.journal, nil
+}
+
+func (s *fakeJournalSteps) Aborted(_ JournalPort, ctx context.Context, ix proto.Interaction) {
+	store, ok := s.h.Store().(settingStore)
+	if !ok {
+		return
+	}
+	var book JournalBook
+	if err := book.Load(ctx, store); err == nil {
+		_ = book.Aborted(ctx, store, ix)
+	}
 }
 
 // extensions are the extensions' tools when they execute a durable approval themselves (extmgr.Manager).

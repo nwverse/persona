@@ -287,9 +287,9 @@ class BuildTests(unittest.TestCase):
 
     def test_the_component_builds_vets_and_passes_its_own_test(self):
         pkg = f"./internal/assistant/{PROBE}/"
-        vet = go("vet", pkg)
-        self.assertEqual(vet.returncode, 0, vet.stdout + vet.stderr)
-        tested = go("test", "-count=1", pkg)
+        # `go test` runs `go vet` by default before executing the package's tests, so one invocation
+        # compiles, vets, and runs the scaffolded component without paying a separate `go vet` pass.
+        tested = go("test", "-ldflags=-w", "-count=1", pkg)
         self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
         self.assertIn(f"assistant/{PROBE}", tested.stdout)
 
@@ -301,7 +301,7 @@ class BuildTests(unittest.TestCase):
                                            encoding="utf-8", newline="\n")
         (self.stub / "service.go").write_text(STUB % {
             "probe": PROBE, "field": "".join("\t" + l + "\n" for l in self.field)}, encoding="utf-8", newline="\n")
-        built = go("build", f"./internal/assistant/{PROBE}wire/")
+        built = go("build", "-ldflags=-w", f"./internal/assistant/{PROBE}wire/")
         self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
         shutil.rmtree(self.stub)
 

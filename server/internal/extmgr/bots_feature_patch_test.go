@@ -254,8 +254,9 @@ func TestBotFeaturePatchCompatibility(t *testing.T) {
 		t.Fatalf("omitted or older-client fields changed: %+v", s.Features)
 	}
 	x.checkView(t, s)
-	replacement := BotFeatures{Agents: true}
-	if err := x.h.updateBot(t.Context(), nil, nil, nil, nil, &botFeatureUpdate{replace: &replacement}); err != nil {
+	replacement := assistantwire.FeishuFeatures{Agents: true}
+	raw, _ := json.Marshal(replacement)
+	if err := x.h.updateBot(t.Context(), nil, nil, nil, nil, raw); err != nil {
 		t.Fatal(err)
 	}
 	s = x.saved(t)
@@ -366,13 +367,13 @@ func TestBotFeaturePatchConfigureSemantics(t *testing.T) {
 	needsLarkModule(t)
 	for _, tc := range []struct {
 		name, params  string
-		initial, want BotFeatures
+		initial, want assistantwire.FeishuFeatures
 		bad, fail     bool
 	}{
-		{name: "all cards enables cards", params: `{"features":{"all_cards":true}}`, initial: BotFeatures{ReadGroup: true}, want: BotFeatures{AllCards: true, Cards: true, ReadGroup: true}},
-		{name: "all cards wins over cards false", params: `{"features":{"cards":false,"all_cards":true}}`, initial: BotFeatures{ReadGroup: true}, want: BotFeatures{AllCards: true, Cards: true, ReadGroup: true}},
-		{name: "all cards off keeps cards", params: `{"features":{"all_cards":false}}`, initial: BotFeatures{AllCards: true, Cards: true, ReadGroup: true}, want: BotFeatures{Cards: true, ReadGroup: true}},
-		{name: "explicit false", params: `{"features":{"cards":false}}`, initial: defaultBotFeatures, want: BotFeatures{Main: true, Reports: true, TopicCot: true}},
+		{name: "all cards enables cards", params: `{"features":{"all_cards":true}}`, initial: assistantwire.FeishuFeatures{ReadGroup: true}, want: assistantwire.FeishuFeatures{AllCards: true, Cards: true, ReadGroup: true}},
+		{name: "all cards wins over cards false", params: `{"features":{"cards":false,"all_cards":true}}`, initial: assistantwire.FeishuFeatures{ReadGroup: true}, want: assistantwire.FeishuFeatures{AllCards: true, Cards: true, ReadGroup: true}},
+		{name: "all cards off keeps cards", params: `{"features":{"all_cards":false}}`, initial: assistantwire.FeishuFeatures{AllCards: true, Cards: true, ReadGroup: true}, want: assistantwire.FeishuFeatures{Cards: true, ReadGroup: true}},
+		{name: "explicit false", params: `{"features":{"cards":false}}`, initial: defaultBotFeatures, want: assistantwire.FeishuFeatures{Main: true, Reports: true, TopicCot: true}},
 		{name: "empty", params: `{"features":{}}`, initial: defaultBotFeatures, want: defaultBotFeatures},
 		{name: "omitted", params: `{}`, initial: defaultBotFeatures, want: defaultBotFeatures},
 		{name: "unknown rejects whole request", params: `{"enabled":true,"features":{"agents":true,"unknown":true}}`, initial: defaultBotFeatures, want: defaultBotFeatures, bad: true},

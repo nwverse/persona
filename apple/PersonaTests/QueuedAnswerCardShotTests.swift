@@ -3,6 +3,7 @@ import SwiftUI
 import Testing
 import UIKit
 @testable import Persona
+import PersonaWire
 
 /// The chat's pending card keeps the question and shows the hub's queue status in either appearance (#21586).
 @MainActor @Suite(.serialized)

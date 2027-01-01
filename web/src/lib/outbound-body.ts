@@ -28,9 +28,10 @@ export function isOutwardCard(ix: Interaction): boolean {
  * body, subject, attachments or editable draft is a missing body and blocks Allow. An outward card with neither a
  * preview nor a non-blank editable draft is missing its body too and blocks Allow by default: only an exact owner
  * proposal (which shows its complete arguments unclipped) and an un-gated built-in non-message outward write (a
- * tainted shell command, device control or browser run with no message metadata) stay approvable, since they show
- * their full command or operation instead. A card without a preview and without an editable draft that is not an
- * outward card keeps its existing behavior.
+ * tainted shell command, device control or browser run with no message metadata) stay approvable. Every other
+ * outward card, including connector tools with only a summary, fails closed until the server sends a trusted
+ * classification. A card without a preview and without an editable draft that is not an outward card keeps its
+ * existing behavior.
  */
 export interface OutboundBodyReview {
   /** Canonical preview body; null when the preview has no non-blank text. */
@@ -80,11 +81,16 @@ function isExactOwnerProposal(ix: Interaction): boolean {
     && (trimmed(ix.approval_batch_id) !== null || trimmed(ix.tool_name)?.toLowerCase() === "propose_external_actions");
 }
 
-/** A built-in non-message outward write shows its full command, and must carry neither a gated command (which can
- *  be a degraded gated Lark send) nor any outbound message metadata. */
+/** True when the card carries any gated command, including a degraded gated Lark send. */
+function hasGatedCommand(ix: Interaction): boolean {
+  return ix.gated_command !== undefined && ix.gated_command !== null;
+}
+
+/** A built-in non-message outward write shows its full command, and must carry neither a gated command nor any
+ *  outbound message metadata. */
 function isNonMessageOutwardWrite(ix: Interaction): boolean {
   const tool = trimmed(ix.tool_name)?.toLowerCase();
-  return (ix.gated_command === undefined || ix.gated_command === null)
+  return !hasGatedCommand(ix)
     && !hasOutboundMessageMetadata(ix)
     && tool !== undefined
     && NON_MESSAGE_OUTWARD_TOOLS.has(tool);

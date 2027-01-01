@@ -44,7 +44,11 @@ it("cuts a long followed chat at the next push when the rule for it is still to 
   expect(loads).toBe(0); // a short one needs no rule
   push(Array.from({ length: 140 }, (_, at) => row(`long-${at}#${at}`, 3)), 2, 3);
   expect(shown.items).toHaveLength(142);
-  await act(async () => { await vi.waitFor(() => expect(loads).toBe(1)); await import("../../lib/transcript-reconcile"); });
+  await act(async () => {
+    await vi.dynamicImportSettled();
+    await Promise.resolve();
+  });
+  expect(loads).toBe(1);
   push([row("next", 4)], 3, 4);
   expect(shown.items).toHaveLength(128);
   expect(shown.items.at(-1)?.id).toBe("next");

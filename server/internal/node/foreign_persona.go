@@ -38,7 +38,7 @@ func (n *Node) ownPersonaOf() ownPersona {
 
 // ownPersonaFor is ownPersonaOf for home and data directories (tests build it without a Node).
 func ownPersonaFor(home string, dataDirs ...string) ownPersona {
-	return ownPersonaWithHome(home, realHome(home), nil, sessionassistant.GuestPathFold(), dataDirs...)
+	return ownPersonaWithHome(home, localpath.RealHome(home), nil, sessionassistant.GuestPathFold(), dataDirs...)
 }
 
 func ownPersonaWithHome(home, homeReal string, pass *listFS, fold bool, dataDirs ...string) ownPersona {

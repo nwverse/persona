@@ -293,7 +293,7 @@ func (h *Hub) agentTurnEnded(machine, sid string) {
 	if sid == "" || h.sessionHiddenFromExtensions(machine, sid) {
 		return
 	}
-	h.agentChanged(h.machineOwner(machine), machine, sid, true)
+	h.agentChanged(h.reg().MachineOwner(machine), machine, sid, true)
 }
 
 // agentCardChanged tells the extensions that a card of a session was raised or is over. Never of a card they are not
@@ -304,7 +304,7 @@ func (h *Hub) agentCardChanged(ix proto.Interaction) {
 		h.sessionHiddenFromExtensions(ix.MachineID, ix.SessionID) {
 		return
 	}
-	h.agentChanged(h.machineOwner(ix.MachineID), ix.MachineID, ix.SessionID, false)
+	h.agentChanged(h.reg().MachineOwner(ix.MachineID), ix.MachineID, ix.SessionID, false)
 }
 
 // sendAgentChanged sends one event to the extensions of the manager it was noted for, and only that manager's
@@ -322,5 +322,5 @@ func (h *Hub) sendAgentChanged(k agentKey, ended bool) {
 // and its computer is still the manager's the event was noted for. Called by the sender with no lock held; each read
 // takes its own lock (the backlog's, the devices'), never a computer's or the session list's.
 func (h *Hub) agentStillTold(k agentKey) bool {
-	return h.agentChanges.shown(k.machine, k.session) && h.machineOwner(k.machine) == k.owner
+	return h.agentChanges.shown(k.machine, k.session) && h.reg().MachineOwner(k.machine) == k.owner
 }

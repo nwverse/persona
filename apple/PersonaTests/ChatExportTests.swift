@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import PersonaKit
 @testable import Persona
+import PersonaWire
 
 /// Select Messages, Include Questions, Copy and Export Image (#9468): which questions a pick brings, the copied text,
 /// the parts a reply is drawn in, a picture's size in the words, and where a long picture's pages break.

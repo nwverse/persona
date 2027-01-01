@@ -10,10 +10,24 @@ import (
 // gave it, sets it (#10365): the shell's value, the assistant's process's
 // included, would otherwise come first in the agent's environment.
 func WithProviderToolSearch(clear, env []string) []string {
-	if !slices.Contains(envNames(env), toolSearchEnv) || slices.Contains(clear, toolSearchEnv) {
+	return withProviderEnvClear(clear, env, toolSearchEnv)
+}
+
+// WithProviderRefusalRetry is clear with CLAUDE_CODE_DISABLE_REFUSAL_RETRY
+// added when env, the provider's environment as the node gave it, sets it
+// (#51986): the shell's value, the assistant's process's included, would
+// otherwise come first in the agent's environment and win over Persona's
+// default, and Claude Code does not overwrite an existing process variable
+// from its settings env.
+func WithProviderRefusalRetry(clear, env []string) []string {
+	return withProviderEnvClear(clear, env, refusalRetryEnv)
+}
+
+func withProviderEnvClear(clear, env []string, key string) []string {
+	if !slices.Contains(envNames(env), key) || slices.Contains(clear, key) {
 		return clear
 	}
-	return append(slices.Clone(clear), toolSearchEnv)
+	return append(slices.Clone(clear), key)
 }
 
 // GatewayModelArgsFor rewrites a Claude argv before the first "--" for a

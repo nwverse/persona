@@ -576,8 +576,8 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Value: "true or false (default false)",
 		},
 		InboxReconcileOverrideKey: {
-			Title: "Let the assistant close resolved Inbox items with pending replies or suggestions",
-			About: "Off by default. With evidence of resolution, the owner's assistant can close an item even if a reply appears due, a suggestion awaits confirmation or an owner response awaits review. This discards pending suggestions, responses and reminders without sending anything. Undo reopens the item only. Every setting change requires owner confirmation.",
+			Title: "Let the assistant close Inbox items with a pending suggestion or response review",
+			About: "Off by default. When on, the owner's assistant can close an item that still holds a pending suggestion awaiting confirmation or an owner response awaiting review. Closing discards the pending suggestion and response (and clears scheduled follow-up checks) without sending anything; evidence of resolution is optional. Undo reopens the item only. Every setting change requires owner confirmation.",
 			Value: "true or false (default false)",
 		},
 		"inbox.todo_forward.enabled": {

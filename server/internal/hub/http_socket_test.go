@@ -42,9 +42,9 @@ func TestWSSessionsUseFleetAfterRegistration(t *testing.T) {
 			receiveWithin(t, store.entered, time.Second, "registration")
 			m := newMachine(h, MachineConfig{ID: "joined"})
 			m.sessions = []proto.Session{{SessionID: "current", Status: proto.StatusIdle}}
-			h.fleet.mu.Lock()
-			h.machines, h.byID[m.cfg.ID] = []*Machine{m}, m
-			h.fleet.mu.Unlock()
+
+			h.reg().SetRosterMachine(m.cfg.ID, m)
+
 			close(store.release)
 			var seen bool
 			for {

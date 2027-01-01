@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
@@ -73,9 +75,9 @@ func noteCompact(ctx context.Context, held, done bool) {
 // compactableRuntime says whether Persona can compact session id with the runtime's own command: Codex on its
 // app-server, and Claude Code or Codex in one of Persona's terminals. Otherwise why not, for the log and refusals.
 func (n *Node) compactableRuntime(id string) (bool, string) {
-	if n.externalCodex(id) || n.codexJoined(id) {
-		if _, _, err := n.codexOwner(id); errors.Is(err, errCodexNoOwner) {
-			if src, ok := n.codexSource(id); ok && codexDesktopChat(src) {
+	if n.externalCodex(id) || n.codexPool.Joined(id) {
+		if _, _, err := n.codexPool.Owner(id); errors.Is(err, codexdaemon.ErrNoOwner) {
+			if src, ok := n.codexPool.Source(id); ok && (*codexRound)(nil).Chat(src) {
 				// The Codex App's chat: its messages go in as the App's turns (codex_desktop_queue.go), which run no
 				// slash command, and the App offers no compaction call: the App compacts on its own.
 				return false, "the Codex App runs it, which takes no /compact from Persona"
@@ -102,9 +104,9 @@ func (n *Node) compactableRuntime(id string) (bool, string) {
 // compactBusy reports whether session id is in a turn (working, or held by a dialog inside it) and whether it still
 // runs at all.
 func (n *Node) compactBusy(id string) (busy, live bool) {
-	if n.externalCodex(id) || n.codexJoined(id) {
-		if _, t, err := n.codexOwner(id); err == nil {
-			return t.status == proto.StatusWorking || t.status == proto.StatusBlocked, true
+	if n.externalCodex(id) || n.codexPool.Joined(id) {
+		if _, t, err := n.codexPool.Owner(id); err == nil {
+			return t.Status() == proto.StatusWorking || t.Status() == proto.StatusBlocked, true
 		}
 	}
 	a, ok := n.agent(id)
@@ -371,7 +373,7 @@ type paneCompactor interface {
 // its transcript. One nothing tells is read as a rollout.
 func (n *Node) compactorOf(id string) paneCompactor {
 	var rollout paneCompactor = codexCLI{plainCLI{n}}
-	if n.externalCodex(id) || n.codexJoined(id) {
+	if n.externalCodex(id) || n.codexPool.Joined(id) {
 		return rollout
 	}
 	if a, ok := n.agent(id); ok && a.Agent != "" {
@@ -490,7 +492,7 @@ func isTerminalPaneError(err error) bool {
 // is never taken for the box, and refuses with its first line, as does a draft.
 func (c codexCLI) composerReady(ctx context.Context, id string) error {
 	n := c.n
-	if n.externalCodex(id) || n.codexJoined(id) {
+	if n.externalCodex(id) || n.codexPool.Joined(id) {
 		return nil
 	}
 	a, ok := n.agent(id)

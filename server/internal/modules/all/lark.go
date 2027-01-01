@@ -80,6 +80,19 @@ func init() {
 			ContributionID: inboxjob.ConnectorID,
 			Feeds:          cliwire.ConnectorID,
 		},
+		PrepareTransfer: func(ctx context.Context, meetings botport.MeetingService, probe func(context.Context) (string, error)) (string, botport.ChatLock, botport.ConvertChat, error) {
+			if svc, ok := meetings.(*meetingbot.Service); ok && meetingbot.InMeeting(svc) {
+				return "", nil, nil, botport.ErrUnavailable
+			}
+			id, err := probe(ctx)
+			return id, func(ctx context.Context, change func() error) error {
+				layer, ok := larkhost.LayerFrom(ctx).(*lark.Layer)
+				if !ok {
+					return botport.ErrUnavailable
+				}
+				return lark.WithChatTransfer(layer, change)
+			}, lark.ConvertBotChat, err
+		},
 		BotSuccessor: capabilitywire.SuccessorDecl{
 			Capability:     larksyncwire.CapabilityBot,
 			Point:          "channel",

@@ -98,7 +98,7 @@ type (
 
 func (a hubActivity) OnlineNodes() []string {
 	var out []string
-	for _, m := range a.h.machinesNow() {
+	for _, m := range a.h.reg().MachinesNow() {
 		m.mu.Lock()
 		if m.online {
 			out = append(out, m.cfg.ID)

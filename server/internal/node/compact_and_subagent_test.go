@@ -76,26 +76,26 @@ func TestAgyDesktopA2ACallerVerification(t *testing.T) {
 	}
 
 	// 1. Verified via hello host_pids (CLI tool inside language_server -> shell -> personad).
-	if got := n.a2aAgentCallerOf(5201, parent, sockRequest{Kind: "cli.call", Name: "a2a_sessions"}, ""); got != sessA {
+	if got := n.agentCallers().A2AAgentCallerOf(5201, parent, sockRequest{Kind: "cli.call", Name: "a2a_sessions"}, ""); got != sessA {
 		t.Fatalf("desktop-agy CLI caller via host_pids = %q, want %q", got, sessA)
 	}
 	// 2. Direct MCP server child (runtimeIdx == 1) carrying MCPConversationID in _meta.
-	if got := n.a2aAgentCallerOf(5100, parent, sockRequest{Kind: "mcp.call", Name: "a2a_sessions", MCPConversationID: rawA}, ""); got != sessA {
+	if got := n.agentCallers().A2AAgentCallerOf(5100, parent, sockRequest{Kind: "mcp.call", Name: "a2a_sessions", MCPConversationID: rawA}, ""); got != sessA {
 		t.Fatalf("desktop-agy direct MCP caller via _meta = %q, want %q", got, sessA)
 	}
 	// 3. Grandchild shell (runtimeIdx == 2) attempting to spoof MCPConversationID is rejected (both env-less and mismatching).
-	if got := n.a2aAgentCallerOf(5401, parent, sockRequest{Kind: "mcp.call", Name: "a2a_send", MCPConversationID: rawB}, ""); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(5401, parent, sockRequest{Kind: "mcp.call", Name: "a2a_send", MCPConversationID: rawB}, ""); got != "" {
 		t.Fatalf("env-less grandchild shell spoofed MCPConversationID as %q", got)
 	}
-	if got := n.a2aAgentCallerOf(5301, parent, sockRequest{Kind: "mcp.call", Name: "a2a_send", MCPConversationID: rawB}, ""); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(5301, parent, sockRequest{Kind: "mcp.call", Name: "a2a_send", MCPConversationID: rawB}, ""); got != "" {
 		t.Fatalf("mismatching grandchild shell spoofed MCPConversationID as %q", got)
 	}
 	// 4. Child inside rawA shell forging rawB env is rejected when claiming sessB.
-	if got := n.a2aAgentCallerOf(5301, parent, sockRequest{Kind: "mcp.call", Name: "a2a_send", SessionID: sessB}, sessB); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(5301, parent, sockRequest{Kind: "mcp.call", Name: "a2a_send", SessionID: sessB}, sessB); got != "" {
 		t.Fatalf("cross-session spoof succeeded as %q", got)
 	}
 	// 5. Unrelated local process forging env is rejected.
-	if got := n.a2aAgentCallerOf(9001, parent, sockRequest{Kind: "cli.call", Name: "a2a_sessions"}, ""); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(9001, parent, sockRequest{Kind: "cli.call", Name: "a2a_sessions"}, ""); got != "" {
 		t.Fatalf("unrelated process forged desktop-agy caller as %q", got)
 	}
 
@@ -104,9 +104,9 @@ func TestAgyDesktopA2ACallerVerification(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "runtime.host_pids applied", func() bool {
-		return n.a2aAgentCallerOf(6101, parent, sockRequest{Kind: "cli.call", Name: "a2a_sessions"}, "") == sessB
+		return n.agentCallers().A2AAgentCallerOf(6101, parent, sockRequest{Kind: "cli.call", Name: "a2a_sessions"}, "") == sessB
 	})
-	if got := n.a2aAgentCallerOf(5201, parent, sockRequest{Kind: "cli.call", Name: "a2a_sessions"}, ""); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(5201, parent, sockRequest{Kind: "cli.call", Name: "a2a_sessions"}, ""); got != "" {
 		t.Fatalf("old host_pid still verified after runtime.host_pids replacement: %q", got)
 	}
 
@@ -115,10 +115,10 @@ func TestAgyDesktopA2ACallerVerification(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "host_pids cleared", func() bool {
-		return n.a2aAgentCallerOf(6101, parent, sockRequest{Kind: "cli.call", Name: "a2a_sessions"}, "") == ""
+		return n.agentCallers().A2AAgentCallerOf(6101, parent, sockRequest{Kind: "cli.call", Name: "a2a_sessions"}, "") == ""
 	})
 	agyDesktopHubPIDsOf = func(string) []int { return []int{5000} }
-	if got := n.a2aAgentCallerOf(5201, parent, sockRequest{Kind: "cli.call", Name: "a2a_sessions"}, ""); got != sessA {
+	if got := n.agentCallers().A2AAgentCallerOf(5201, parent, sockRequest{Kind: "cli.call", Name: "a2a_sessions"}, ""); got != sessA {
 		t.Fatalf("hub discovery fallback failed: got %q, want %q", got, sessA)
 	}
 
@@ -128,7 +128,7 @@ func TestAgyDesktopA2ACallerVerification(t *testing.T) {
 	hDesk.daemon = "remote-daemon"
 	saidHello(hDesk)
 	hDesk.mu.Unlock()
-	if got := n.a2aAgentCallerOf(5201, parent, sockRequest{Kind: "cli.call", Name: "a2a_sessions"}, ""); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(5201, parent, sockRequest{Kind: "cli.call", Name: "a2a_sessions"}, ""); got != "" {
 		t.Fatalf("remote daemon desktop-agy vouched for local process as %q", got)
 	}
 }

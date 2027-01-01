@@ -472,15 +472,23 @@ func readHeadZst(f *os.File, openZst func(*os.File) (io.Reader, func(), error)) 
 }
 
 var (
-	permissionModeKey = []byte(`"permissionMode"`)
-	userTypeCompact   = []byte(`"type":"user"`)
-	userTypeSpaced    = []byte(`"type": "user"`)
-	toolResultKey     = []byte(`"tool_result"`)
-	sidechainTrueKey  = []byte(`"isSidechain":true`)
-	messageKey        = []byte("message")
-	contentKey        = []byte("content")
-	typeKey           = []byte("type")
-	toolResultValue   = []byte("tool_result")
+	permissionModeKey    = []byte(`"permissionMode"`)
+	userTypeCompact      = []byte(`"type":"user"`)
+	userTypeSpaced       = []byte(`"type": "user"`)
+	systemTypeCompact    = []byte(`"type":"system"`)
+	systemTypeSpaced     = []byte(`"type": "system"`)
+	toolResultKey        = []byte(`"tool_result"`)
+	sidechainTrueKey     = []byte(`"isSidechain":true`)
+	turnDurationKey      = []byte(`"turn_duration"`)
+	stopHookSummaryKey   = []byte(`"stop_hook_summary"`)
+	scheduledTaskFireKey = []byte(`"scheduled_task_fire"`)
+	localCommandKey      = []byte(`"local_command"`)
+	taskNotificationKey  = []byte(`<task-notification>`)
+	originKey            = []byte(`"origin"`)
+	messageKey           = []byte("message")
+	contentKey           = []byte("content")
+	typeKey              = []byte("type")
+	toolResultValue      = []byte("tool_result")
 )
 
 // lookBack reads how the transcript stood before end, where a tail read's whole
@@ -489,19 +497,21 @@ var (
 // of lines ending at end into one Meta, a longer one each time (twice the last,
 // re-reading the newer lines, as LastWordsBefore does) up to Reach, until that
 // has what is asked for: the agent's last words, the last exchange, how the
-// turn stands, the mode. When only mode is missing, it falls back to a
-// non-overlapping reverse block scan instead of doubling and parsing every line.
+// turn stands, the mode. For Claude transcripts that only need turn and/or mode,
+// it uses a non-overlapping reverse block scan instead of doubling and parsing
+// every line.
 func lookBack(f io.ReaderAt, end int64, from transcript.Meta, words, exchange, turn, mode bool, needPrompt ...bool) QuickMeta {
 	if f == nil || end <= 0 {
 		return QuickMeta{}
 	}
 	wantPrompt := len(needPrompt) == 0 || needPrompt[0]
-	if !words && !exchange && !turn && mode {
-		foundMode, modeAt, lastPromptAt := lookBackMode(f, end, max(end-Reach, 0), from, wantPrompt)
-		return QuickMeta{Mode: foundMode, ModeAt: modeAt, LastPromptAt: lastPromptAt}
+	floor := max(end-Reach, 0)
+	if !from.Codex && !words && !exchange && (turn || mode) {
+		if res, ok := lookBackClaudeTurnMode(f, end, floor, from, turn, mode, wantPrompt); ok {
+			return res
+		}
 	}
 	var b QuickMeta
-	floor := max(end-Reach, 0)
 	for chunk := int64(Window); end > 0; chunk = min(chunk*2, Reach) {
 		start := max(end-chunk, 0)
 		buf := make([]byte, end-start)
@@ -529,64 +539,186 @@ func lookBack(f io.ReaderAt, end int64, from transcript.Meta, words, exchange, t
 		if haveCore && (!mode || b.Mode != "") || start == 0 || chunk == Reach {
 			break
 		}
-		if haveCore && mode && b.Mode == "" {
-			if firstWhole > floor {
-				var promptAt time.Time
-				b.Mode, b.ModeAt, promptAt = lookBackMode(f, firstWhole, floor, from, wantPrompt && b.LastPromptAt.IsZero())
-				if b.LastPromptAt.IsZero() && !promptAt.IsZero() {
-					b.LastPromptAt = promptAt
+		if !from.Codex && (!words || b.LastText != "") && (!exchange || !b.Activity.IsZero()) {
+			needTurn := turn && !b.ClaudeTurn && !b.TurnClosed
+			needMode := mode && b.Mode == ""
+			if (needTurn || needMode) && firstWhole > floor {
+				if !needTurn || !chunkHasPrefixDependentTurnLine(lines) {
+					if prefix, ok := lookBackClaudeTurnMode(f, firstWhole, floor, from, needTurn, needMode, wantPrompt && b.LastPromptAt.IsZero()); ok {
+						if needTurn {
+							b.ClaudeTurn, b.TurnClosed = prefix.ClaudeTurn, prefix.TurnClosed
+						}
+						if needMode {
+							b.Mode, b.ModeAt = prefix.Mode, prefix.ModeAt
+						}
+						if b.LastPromptAt.IsZero() && !prefix.LastPromptAt.IsZero() {
+							b.LastPromptAt = prefix.LastPromptAt
+						}
+						break
+					}
 				}
 			}
-			break
 		}
 	}
 	return b
 }
 
-// lookBackMode scans backwards from end down to floor in non-overlapping Window
-// blocks to find the latest non-sidechain top-level Claude permissionMode and
-// its ModeAt timestamp, matching full forward parsing of complete lines in
-// [floor, end). When wantPrompt is true, it also records the latest real user
-// prompt timestamp seen along the way so ReadQuickMetaSince keeps exact
-// LastPromptAt parity without doubling or decoding unrelated lines. Only a
-// leading partial line truncated at floor > 0 is dropped; when floor == 0, a
-// leading UTF-8 BOM on line 1 is stripped.
-func lookBackMode(f io.ReaderAt, end, floor int64, from transcript.Meta, wantPrompt bool) (string, time.Time, time.Time) {
-	if f == nil || end <= floor {
-		return "", time.Time{}, time.Time{}
-	}
-	var foundMode string
-	var foundAt time.Time
-	var lastPromptAt time.Time
-	modeDone := false
-	done := func() bool {
-		return modeDone && (!wantPrompt || !lastPromptAt.IsZero())
-	}
-	visit := func(line []byte) bool {
-		if wantPrompt && lastPromptAt.IsZero() {
-			if pt := linePromptTime(line, from); !pt.IsZero() {
-				lastPromptAt = pt
-			}
+// chunkHasPrefixDependentTurnLine reports whether any line in a parsed suffix chunk
+// could change its TurnOpen/TurnClosed outcome if an earlier prefix were parsed first
+// (a local-command/bash output rolling back an earlier local command, or an sdk-cli
+// stop_hook_summary whose matching reply lived in the prefix).
+func chunkHasPrefixDependentTurnLine(lines [][]byte) bool {
+	for _, line := range lines {
+		if len(line) == 0 {
+			continue
 		}
-		if foundMode == "" {
-			if bytes.Contains(line, permissionModeKey) {
-				if mode, ts, ok := transcript.TopLevelPermissionMode(line); ok {
-					foundMode = mode
-					if !ts.IsZero() {
-						foundAt = ts
+		if bytes.Contains(line, stopHookSummaryKey) && bytes.Contains(line, []byte(`"sdk-cli"`)) {
+			return true
+		}
+		if hasLocalOutputMarker(line) {
+			return true
+		}
+	}
+	return false
+}
+
+// lookBackClaudeTurnMode scans backwards from end down to floor in non-overlapping
+// Window blocks to resolve Claude TurnOpen/TurnClosed, PermissionMode/ModeAt, and
+// (when wantPrompt is true) LastPromptAt without doubling or decoding unrelated lines
+// (large tool_result lines, api-request-blob lines, assistant replies, etc.).
+//
+// If the scan encounters a context-dependent turn transition whose exact result
+// depends on earlier lines (a valid sdk-cli stop_hook_summary, a local-command
+// output line that rolls back a local command's turn, or an explicit Codex line),
+// it returns ok=false so lookBack falls back to the exact forward scan.
+func lookBackClaudeTurnMode(f io.ReaderAt, end, floor int64, from transcript.Meta, wantTurn, wantMode, wantPrompt bool) (QuickMeta, bool) {
+	if f == nil || end <= floor {
+		return QuickMeta{}, true
+	}
+	var out QuickMeta
+	turnDone := !wantTurn
+	modeDone := !wantMode
+	// sawAssistantAfterLocal tracks whether a non-sidechain assistant line appeared
+	// after an earlier local-command line (in forward order, i.e. seen before it
+	// during reverse scan). Only matters if a local-command line itself is encountered
+	// without a following local-command output; if a local-command output is seen while
+	// turnDone is false, we bail out cleanly to exact forward parsing.
+	fallback := false
+	done := func() bool {
+		return turnDone && modeDone && (!wantPrompt || !out.LastPromptAt.IsZero())
+	}
+
+	visit := func(line []byte) bool {
+		// Single-pass top-level scan extracts type, permissionMode, isSidechain, and
+		// timestamp in one sweep over top-level keys (skipping nested strings/composites
+		// via bytes.IndexByte), avoiding repeated full-line bytes.Contains scans on 64 KiB+
+		// tool_result and api-request-blob lines.
+		hdr, hasHdr := scanLineHeader(line)
+		if hasHdr {
+			switch string(hdr.typ) {
+			case "api-request-blob", "api-request-shape", "api-request", "api-request-route",
+				"atis-latch", "cost-state", "tools-used",
+				"assistant", "progress", "queue-operation", "file-history-snapshot",
+				"custom-title", "ai-title", "last-prompt", "mode", "pr-link":
+				// Never sets LastPromptAt, permissionMode, or TurnOpen/TurnClosed directly.
+				if wantMode && out.Mode != "" && !modeDone && len(hdr.tsRaw) > 0 {
+					if ts, err := time.Parse(time.RFC3339Nano, string(hdr.tsRaw)); err == nil {
+						out.ModeAt = ts
 						modeDone = true
-					} else if isSkippedLargeUserLine(line) {
-						if lt := LineTime(line); !lt.IsZero() {
-							foundAt = lt
+					}
+				}
+				return !done()
+			case "permission-mode":
+				if wantMode && out.Mode == "" && !hdr.sidechain && len(hdr.modeRaw) > 0 {
+					if mode, ts, ok := transcript.TopLevelPermissionMode(line); ok {
+						out.Mode = mode
+						if !ts.IsZero() {
+							out.ModeAt = ts
 							modeDone = true
 						}
 					}
+				} else if wantMode && out.Mode != "" && !modeDone && len(hdr.tsRaw) > 0 {
+					if ts, err := time.Parse(time.RFC3339Nano, string(hdr.tsRaw)); err == nil {
+						out.ModeAt = ts
+						modeDone = true
+					}
+				}
+				return !done()
+			case "user":
+				// Fast path for >8 KiB user lines that match Line's skipped-large-user check.
+				if len(line) > 8<<10 && bytes.Contains(line, userTypeCompact) && !notAPrompt(line) && !turnClosingUserLine(line) && !transcript.OrcaPrompt(line) {
+					// Skipped large user lines never update tm.Updated, so !modeDone skips them.
+					if wantMode && out.Mode == "" && !hdr.sidechain && len(hdr.modeRaw) > 0 {
+						if mode, ts, ok := transcript.TopLevelPermissionMode(line); ok {
+							out.Mode = mode
+							if !ts.IsZero() {
+								out.ModeAt = ts
+								modeDone = true
+							} else if lt := LineTime(line); !lt.IsZero() {
+								out.ModeAt = lt
+								modeDone = true
+							}
+						}
+					}
+					if bytes.Contains(line, toolResultKey) {
+						// Skipped >8 KiB tool_result: no prompt time, no turn change.
+						return !done()
+					}
+					if wantPrompt && out.LastPromptAt.IsZero() {
+						if lt := LineTime(line); !lt.IsZero() {
+							out.LastPromptAt = lt
+						}
+					}
+					if !turnDone {
+						out.ClaudeTurn, out.TurnClosed = true, false
+						turnDone = true
+					}
+					return !done()
 				}
 			}
-		} else if !modeDone {
-			if ts := lineUpdatedTime(line); !ts.IsZero() {
-				foundAt = ts
-				modeDone = true
+		}
+
+		if wantPrompt && out.LastPromptAt.IsZero() {
+			if pt := linePromptTime(line, from); !pt.IsZero() {
+				out.LastPromptAt = pt
+			}
+		}
+		if wantMode {
+			if out.Mode == "" {
+				if bytes.Contains(line, permissionModeKey) {
+					if mode, ts, ok := transcript.TopLevelPermissionMode(line); ok {
+						out.Mode = mode
+						if !ts.IsZero() {
+							out.ModeAt = ts
+							modeDone = true
+						} else if isSkippedLargeUserLine(line) {
+							if lt := LineTime(line); !lt.IsZero() {
+								out.ModeAt = lt
+								modeDone = true
+							}
+						}
+					}
+				}
+			} else if !modeDone {
+				if ts := lineUpdatedTime(line); !ts.IsZero() {
+					out.ModeAt = ts
+					modeDone = true
+				}
+			}
+		}
+		if !turnDone {
+			state, ok := classifyClaudeTurnLine(line, from)
+			if !ok {
+				fallback = true
+				return false
+			}
+			switch state {
+			case claudeTurnLineOpen:
+				out.ClaudeTurn, out.TurnClosed = true, false
+				turnDone = true
+			case claudeTurnLineClosed:
+				out.ClaudeTurn, out.TurnClosed = false, true
+				turnDone = true
 			}
 		}
 		return !done()
@@ -599,7 +731,7 @@ func lookBackMode(f io.ReaderAt, end, floor int64, from transcript.Meta, wantPro
 		start := max(pos-int64(len(buf)), floor)
 		block := buf[:pos-start]
 		if n, err := f.ReadAt(block, start); err != nil && n < len(block) {
-			return "", time.Time{}, time.Time{}
+			return QuickMeta{}, true
 		}
 		for {
 			i := bytes.LastIndexByte(block, '\n')
@@ -614,7 +746,10 @@ func lookBackMode(f io.ReaderAt, end, floor int64, from transcript.Meta, wantPro
 				rest = rest[:0]
 			}
 			if len(line) > 0 && !visit(line) {
-				return foundMode, foundAt, lastPromptAt
+				if fallback {
+					return QuickMeta{}, false
+				}
+				return out, true
 			}
 			block = block[:i]
 		}
@@ -631,9 +766,286 @@ func lookBackMode(f io.ReaderAt, end, floor int64, from transcript.Meta, wantPro
 		rest = bytes.TrimPrefix(rest, utf8BOM)
 		if len(rest) > 0 {
 			visit(rest)
+			if fallback {
+				return QuickMeta{}, false
+			}
 		}
 	}
-	return foundMode, foundAt, lastPromptAt
+	return out, true
+}
+
+const (
+	claudeTurnLineNone uint8 = iota
+	claudeTurnLineOpen
+	claudeTurnLineClosed
+)
+
+// classifyClaudeTurnLine determines whether a single Claude transcript line opens,
+// closes, or leaves unchanged TurnOpen/TurnClosed when parsed by Line(line, &tm, nil).
+// It returns ok=false whenever the line's turn transition depends on prior lines in the
+// stream (such as a stop_hook_summary, a local-command output line, a peer/agent
+// subagent notification that may depend on agentCalls/notified, or a Codex rollout line)
+// so the caller can fall back to exact forward parsing.
+func classifyClaudeTurnLine(line []byte, from transcript.Meta) (uint8, bool) {
+	// Fast skip for the overwhelming majority of non-turn-changing lines:
+	// assistant lines, pure request metadata lines, progress/hook/snapshot lines, etc.
+	hasUser := bytes.Contains(line, userTypeCompact) || bytes.Contains(line, userTypeSpaced)
+	hasSystem := bytes.Contains(line, systemTypeCompact) || bytes.Contains(line, systemTypeSpaced)
+	hasAttachment := bytes.Contains(line, []byte(`"type":"attachment"`)) || bytes.Contains(line, []byte(`"type": "attachment"`))
+	if !hasUser && !hasSystem && !hasAttachment {
+		// Still check whether a line would switch the parser into Codex mode
+		// (only lines containing "payload" can trigger isCodexLine).
+		if bytes.Contains(line, []byte(`"payload"`)) &&
+			(bytes.Contains(line, []byte(`"type":"session_meta"`)) || bytes.Contains(line, []byte(`"type":"event_msg"`)) ||
+				bytes.Contains(line, []byte(`"type":"response_item"`)) || bytes.Contains(line, []byte(`"type":"turn_context"`)) ||
+				bytes.Contains(line, []byte(`"type":"history_mutation"`))) {
+			return claudeTurnLineNone, false
+		}
+		return claudeTurnLineNone, true
+	}
+
+	// Fast skip for pure request/trailing metadata lines (api-request-blob, api-request,
+	// api-request-shape, api-request-route, atis-latch, cost-state, tools-used): they can
+	// embed serialized user/system records inside their request payload, yet never change
+	// Claude TurnOpen/TurnClosed.
+	if transcript.IsPureRequestMetaLine(line) {
+		return claudeTurnLineNone, true
+	}
+
+	// Fast path for the most frequent user line in long turns: a skipped >8 KiB user line.
+	// Checking this before topLevelStringField avoids scanning 64 KiB+ tool_result payloads.
+	if hasUser && !hasSystem && !hasAttachment && isSkippedLargeUserLine(line) {
+		if bytes.Contains(line, toolResultKey) {
+			return claudeTurnLineNone, true
+		}
+		return claudeTurnLineOpen, true
+	}
+
+	// If a line's real top-level "type" is "assistant" (e.g. an assistant message quoting
+	// `"type":"user"` or `"type":"system"` in its prose or tool input), it never directly
+	// opens or closes a Claude turn.
+	if topTyp, ok := topLevelStringField(line, typeKey); ok {
+		switch string(topTyp) {
+		case "assistant", "progress", "queue-operation", "file-history-snapshot",
+			"custom-title", "ai-title", "last-prompt", "mode", "permission-mode", "pr-link":
+			return claudeTurnLineNone, true
+		}
+	}
+
+	if hasAttachment && bytes.Contains(line, []byte(`"queued_command"`)) {
+		// A queued_command attachment with <task-notification> or peer origin can emit a
+		// non-queued Wake item depending on meta.agentCalls/notified; check conservatively.
+		if bytes.Contains(line, taskNotificationKey) || bytes.Contains(line, originKey) {
+			return claudeTurnLineNone, false
+		}
+	}
+
+	if hasSystem {
+		// Only four system subtypes can ever affect Claude TurnOpen/TurnClosed:
+		// turn_duration, stop_hook_summary, scheduled_task_fire, and local_command.
+		if !bytes.Contains(line, turnDurationKey) &&
+			!bytes.Contains(line, stopHookSummaryKey) &&
+			!bytes.Contains(line, scheduledTaskFireKey) &&
+			!bytes.Contains(line, localCommandKey) {
+			if !hasUser {
+				return claudeTurnLineNone, true
+			}
+		} else {
+			if bytes.Contains(line, stopHookSummaryKey) {
+				// stop_hook_summary only closes sdk-cli turns; sdk-ts/cli stop_hook_summary lines
+				// never close a turn in transcript.parseLine (line 1041 checks Entrypoint == "sdk-cli").
+				// Skipping non-sdk-cli stop_hook_summary avoids unnecessary forward fallback on sdk-ts files.
+				if bytes.Contains(line, []byte(`"sdk-cli"`)) &&
+					(bytes.Contains(line, []byte(`"preventedContinuation":false`)) ||
+						bytes.Contains(line, []byte(`"preventedContinuation": false`))) {
+					return claudeTurnLineNone, false
+				}
+			}
+			if bytes.Contains(line, localCommandKey) && hasLocalCommandOutputMarker(line) {
+				// Local command output rolls back a prior local command's turn state.
+				return claudeTurnLineNone, false
+			}
+			tm := from
+			Line(line, &tm, nil)
+			if tm.Codex {
+				return claudeTurnLineNone, false
+			}
+			if tm.TurnClosed {
+				return claudeTurnLineClosed, true
+			}
+			if tm.TurnOpen {
+				return claudeTurnLineOpen, true
+			}
+			if !hasUser {
+				return claudeTurnLineNone, true
+			}
+		}
+	}
+
+	if !hasUser {
+		return claudeTurnLineNone, true
+	}
+
+	// User line path.
+	if isSkippedLargeUserLine(line) {
+		if bytes.Contains(line, toolResultKey) {
+			return claudeTurnLineNone, true
+		}
+		return claudeTurnLineOpen, true
+	}
+	if bytes.Contains(line, sidechainTrueKey) {
+		return claudeTurnLineNone, true
+	}
+	if bytes.Contains(line, toolResultKey) && isPureToolResultUserLine(line) {
+		return claudeTurnLineNone, true
+	}
+	// Context-dependent user lines:
+	// - local-command / bash output lines call endLocalTurn() to roll back beforeLocal
+	// - task-notification deduplication uses meta.notified across lines
+	// - origin peer messages from a subagent use meta.agentCalls/taskCalls across lines
+	if hasLocalOutputMarker(line) {
+		return claudeTurnLineNone, false
+	}
+	if bytes.Contains(line, taskNotificationKey) || bytes.Contains(line, originKey) {
+		// Only fallback when the line is actually a user/attachment record that could
+		// depend on prior meta.notified or meta.agentCalls state.
+		return claudeTurnLineNone, false
+	}
+
+	// Non-pure-tool-result user line (small prompt, interrupt, local command, isMeta, compact summary, etc.).
+	// Parse in isolation with Line: for all remaining user lines, TurnOpen/TurnClosed is purely local.
+	tm := from
+	Line(line, &tm, nil)
+	if tm.Codex {
+		return claudeTurnLineNone, false
+	}
+	if tm.TurnClosed {
+		return claudeTurnLineClosed, true
+	}
+	if tm.TurnOpen {
+		return claudeTurnLineOpen, true
+	}
+	return claudeTurnLineNone, true
+}
+
+type scannedLineHeader struct {
+	typ       []byte
+	modeRaw   []byte
+	tsRaw     []byte
+	sidechain bool
+}
+
+var (
+	headerKeyPermMode  = []byte("permissionMode")
+	headerKeyTimestamp = []byte("timestamp")
+	headerKeySidechain = []byte("isSidechain")
+	headerValTrue      = []byte("true")
+)
+
+// scanLineHeader parses a top-level JSON object's unescaped "type", "permissionMode",
+// "timestamp", and "isSidechain" fields in a single zero-allocation pass, returning
+// ok=false on malformed JSON, escaped keys, or trailing non-whitespace bytes so callers
+// fall back to exact parsing.
+func scanLineHeader(line []byte) (scannedLineHeader, bool) {
+	var h scannedLineHeader
+	i := skipSpaceIndex(line, 0, len(line))
+	if i >= len(line) || line[i] != '{' {
+		return h, false
+	}
+	i++
+	for {
+		i = skipSpaceIndex(line, i, len(line))
+		if i >= len(line) {
+			return h, false
+		}
+		if line[i] == '}' {
+			i = skipSpaceIndex(line, i+1, len(line))
+			return h, i == len(line) && len(h.typ) > 0
+		}
+		if line[i] == ',' {
+			i++
+			continue
+		}
+		if line[i] != '"' {
+			return h, false
+		}
+		keyEnd := jsonStringEnd(line, i)
+		if keyEnd < 0 {
+			return h, false
+		}
+		key := line[i+1 : keyEnd]
+		if bytes.IndexByte(key, '\\') >= 0 {
+			return h, false
+		}
+		i = skipSpaceIndex(line, keyEnd+1, len(line))
+		if i >= len(line) || line[i] != ':' {
+			return h, false
+		}
+		i = skipSpaceIndex(line, i+1, len(line))
+		if i >= len(line) {
+			return h, false
+		}
+		switch line[i] {
+		case '"':
+			end := jsonStringEnd(line, i)
+			if end < 0 {
+				return h, false
+			}
+			val := line[i+1 : end]
+			switch {
+			case bytes.Equal(key, typeKey):
+				if bytes.IndexByte(val, '\\') >= 0 {
+					return h, false
+				}
+				h.typ = val
+			case bytes.Equal(key, headerKeyPermMode):
+				h.modeRaw = val
+			case bytes.Equal(key, headerKeyTimestamp):
+				h.tsRaw = val
+			}
+			i = end + 1
+		case '{', '[':
+			if bytes.Equal(key, typeKey) {
+				return h, false
+			}
+			end := jsonSkipComposite(line, i)
+			if end < 0 {
+				return h, false
+			}
+			i = end
+		default:
+			start := i
+			for i < len(line) && line[i] != ',' && line[i] != '}' && line[i] != ' ' && line[i] != '\t' && line[i] != '\n' && line[i] != '\r' {
+				i++
+			}
+			if bytes.Equal(key, headerKeySidechain) {
+				h.sidechain = bytes.Equal(line[start:i], headerValTrue)
+			} else if bytes.Equal(key, typeKey) {
+				return h, false
+			}
+		}
+	}
+}
+
+// topLevelStringField returns the unescaped raw byte slice of a top-level JSON string field
+// on line, or ok=false if missing, escaped, non-string, or malformed.
+func topLevelStringField(line, target []byte) ([]byte, bool) {
+	valStart, valEnd, ok := findJSONObjectField(line, 0, len(line), target)
+	if !ok || valStart >= valEnd || line[valStart] != '"' || valEnd-valStart < 2 {
+		return nil, false
+	}
+	inner := line[valStart+1 : valEnd-1]
+	if bytes.IndexByte(inner, '\\') >= 0 {
+		return nil, false
+	}
+	return inner, true
+}
+
+// lookBackMode delegates to lookBackClaudeTurnMode with wantTurn=false so mode-only
+// and turn+mode scans share one single-pass reverse scanner.
+func lookBackMode(f io.ReaderAt, end, floor int64, from transcript.Meta, wantPrompt bool) (string, time.Time, time.Time) {
+	res, _ := lookBackClaudeTurnMode(f, end, floor, from, false, true, wantPrompt)
+	return res.Mode, res.ModeAt, res.LastPromptAt
 }
 
 // linePromptTime returns the LastPromptAt timestamp that Line(line, &tm, nil)
@@ -641,6 +1053,9 @@ func lookBackMode(f io.ReaderAt, end, floor int64, from transcript.Meta, wantPro
 // lines, sidechains, and non-user records without JSON decoding.
 func linePromptTime(line []byte, from transcript.Meta) time.Time {
 	if !bytes.Contains(line, userTypeCompact) && !bytes.Contains(line, userTypeSpaced) {
+		return time.Time{}
+	}
+	if transcript.IsPureRequestMetaLine(line) {
 		return time.Time{}
 	}
 	if isSkippedLargeUserLine(line) {
@@ -788,7 +1203,8 @@ func findJSONObjectField(line []byte, objStart, objEnd int, target []byte) (int,
 // isSkippedLargeUserLine reports whether Line skips full transcript.ParseLine
 // for this line.
 func isSkippedLargeUserLine(line []byte) bool {
-	return bytes.Contains(line, userTypeCompact) && len(line) > 8<<10 && !notAPrompt(line) && !transcript.OrcaPrompt(line)
+	return bytes.Contains(line, userTypeCompact) && len(line) > 8<<10 &&
+		!notAPrompt(line) && !turnClosingUserLine(line) && !transcript.OrcaPrompt(line) && !transcript.IsPureRequestMetaLine(line)
 }
 
 // lineUpdatedTime returns the timestamp that Line(line, &tm, nil) would record

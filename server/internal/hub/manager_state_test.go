@@ -159,12 +159,12 @@ func TestManagerStateIsKeptByManager(t *testing.T) {
 	h.cfg.Machines = []MachineConfig{{ID: "ma", Name: "ma", Kind: "local"}, {ID: "mb", Name: "mb", Kind: "local"}}
 	a := connectStateManager(t, h, srv, assistantwire.AssistantID)
 	b := connectStateManager(t, h, srv, "m-0b0b0b")
-	if _, err := h.moveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	a.notify(t, devicewire.EventState, devicewire.States{Machines: []devicewire.State{{Machine: proto.Machine{ID: "ma", Name: "ma"}, Connected: true}}})
 	b.notify(t, devicewire.EventState, devicewire.States{Machines: []devicewire.State{{Machine: proto.Machine{ID: "mb", Name: "mb"}, Connected: true}}})
-	eventually(t, 5*time.Second, "ma and mb reported", func() bool { return h.localMachine("ma") != nil && h.localMachine("mb") != nil })
+	eventually(t, 5*time.Second, "ma and mb reported", func() bool { return h.reg().MachineByID("ma") != nil && h.reg().MachineByID("mb") != nil })
 
 	var res assistantwire.SnapshotResult
 	if err := a.call(t, assistantwire.MethodSnapshot, assistantwire.Snapshot{Epoch: "a", Seq: 1,
@@ -194,7 +194,7 @@ func TestManagerStateIsKeptByManager(t *testing.T) {
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "mb", Sessions: []proto.Session{{MachineID: "mb", SessionID: "conv-b", Title: "B's"}}})
 	got := map[string]proto.Session{}
 	for _, m := range []string{"ma", "mb"} {
-		for _, s := range h.decorated(h.localMachine(m)) {
+		for _, s := range h.decorated(h.reg().MachineByID(m)) {
 			got[s.SessionID] = s
 		}
 	}
@@ -262,7 +262,7 @@ func TestMoveMachineAndSource(t *testing.T) {
 		f.notify(t, devicewire.EventState, st)
 	}
 	report(a, "ma", "mc")
-	eventually(t, 5*time.Second, "reported", func() bool { return h.localMachine("ma") != nil && h.localMachine("mc") != nil })
+	eventually(t, 5*time.Second, "reported", func() bool { return h.reg().MachineByID("ma") != nil && h.reg().MachineByID("mc") != nil })
 
 	code, out := ownershipGet(t, h, srv, http.MethodPost, "/api/v1/managers/m-0c0c0c/machines", nil)
 	if code != http.StatusBadRequest {
@@ -290,8 +290,8 @@ func TestMoveMachineAndSource(t *testing.T) {
 	if code, out := post("/api/v1/managers/m-0c0c0c/machines", `{"machine_id":"ma"}`); code != http.StatusOK || out["from"] != assistantwire.AssistantID || out["manager"] != "m-0c0c0c" {
 		t.Fatalf("move: %d %v", code, out)
 	}
-	if h.machineOwner("ma") != "m-0c0c0c" || h.machineOwner("mc") != assistantwire.AssistantID {
-		t.Fatalf("owners: %s %s", h.machineOwner("ma"), h.machineOwner("mc"))
+	if h.reg().MachineOwner("ma") != "m-0c0c0c" || h.reg().MachineOwner("mc") != assistantwire.AssistantID {
+		t.Fatalf("owners: %s %s", h.reg().MachineOwner("ma"), h.reg().MachineOwner("mc"))
 	}
 	var kept map[string]string
 	if ok, err := store.Setting(context.Background(), "managers.machines", &kept); err != nil || !ok || kept["ma"] != "m-0c0c0c" {
@@ -305,12 +305,12 @@ func TestMoveMachineAndSource(t *testing.T) {
 	// The old one's report still has it (it is letting go): not taken; the new one's is.
 	report(a, "ma", "mc")
 	time.Sleep(100 * time.Millisecond)
-	if h.machineOwner("ma") != "m-0c0c0c" {
+	if h.reg().MachineOwner("ma") != "m-0c0c0c" {
 		t.Fatal("the old manager's report took it back")
 	}
 	report(b, "ma")
 	eventually(t, 5*time.Second, "ma online at its new manager", func() bool {
-		for _, m := range h.machineList() {
+		for _, m := range h.reg().MachineList() {
 			if m.ID == "ma" {
 				return m.Online && m.Manager == "m-0c0c0c"
 			}
@@ -318,7 +318,7 @@ func TestMoveMachineAndSource(t *testing.T) {
 		return false
 	})
 	var who map[string]any
-	if err := h.localMachine("ma").call(context.Background(), "panes.list", map[string]any{}, &who); err != nil || who["who"] != "m-0c0c0c" {
+	if err := h.reg().MachineByID("ma").call(context.Background(), "panes.list", map[string]any{}, &who); err != nil || who["who"] != "m-0c0c0c" {
 		t.Fatalf("node call: %v %v", who, err)
 	}
 	if code, out := ownershipGet(t, h, srv, http.MethodGet, "/api/v1/machines/ma/herdr", nil); code != http.StatusOK || out["who"] != "m-0c0c0c" {
@@ -354,8 +354,8 @@ func TestMoveMachineAndSource(t *testing.T) {
 	if code, _ := ownershipGet(t, h, srv, http.MethodDelete, "/api/v1/managers/m-0c0c0c", nil); code != http.StatusOK {
 		t.Fatalf("delete: %d", code)
 	}
-	if h.machineOwner("ma") != assistantwire.AssistantID {
-		t.Fatalf("after removal: %s", h.machineOwner("ma"))
+	if h.reg().MachineOwner("ma") != assistantwire.AssistantID {
+		t.Fatalf("after removal: %s", h.reg().MachineOwner("ma"))
 	}
 	eventually(t, 5*time.Second, "the carrier has both again", func() bool {
 		ai, _ := a.lastConfig()

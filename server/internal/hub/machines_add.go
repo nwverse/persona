@@ -1,7 +1,6 @@
 package hub
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hub/machinecards"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -69,18 +69,16 @@ func (h *Hub) addMachine(mc *MachineConfig, by string) error {
 	if h.isMachineRevoked(wireids.MachineID(mc.ID), "") {
 		return refuseAdd(http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
 	}
-	h.devices.moving.Lock()
-	defer h.devices.moving.Unlock()
-	if h.cfgEntry(mc.ID) == nil {
-		if owner := h.devices.owners.Reservation(mc.ID); owner != "" {
-			return refuseAdd(http.StatusConflict, "ownership_reserved", errors.New("machine ID has a pending manager ownership reservation; retry dedicated local creation or choose another ID"))
-		}
+	err := h.reg().AddMachine(mc, by)
+	if errors.Is(err, registry.ErrOwnershipReserved) {
+		return refuseAdd(http.StatusConflict, "ownership_reserved", err)
 	}
-	return h.addMachineMoving(mc, by)
+	return err
 }
 
-// addMachineMoving publishes an entry with the ownership mutation lock held.
-func (h *Hub) addMachineMoving(mc *MachineConfig, by string) error {
+// PrepareMachineAdd normalizes the entry and revokes a previous credential
+// before the registry publishes a new machine with the same ID.
+func (h *Hub) PrepareMachineAdd(mc *MachineConfig) error {
 	if mc.Name == "" {
 		mc.Name = mc.ID
 	}
@@ -92,7 +90,6 @@ func (h *Hub) addMachineMoving(mc *MachineConfig, by string) error {
 	default:
 		mc.Icon = "laptop"
 	}
-	exists := h.knownEntry(mc.ID) != nil
 	taken := h.machineIDTaken(mc.ID)
 	if mc.Kind == kindSSH && taken {
 		return refuseAdd(http.StatusConflict, "exists", i18n.Err("hub-admin_machines.exists"))
@@ -106,26 +103,11 @@ func (h *Hub) addMachineMoving(mc *MachineConfig, by string) error {
 			return err
 		}
 	}
-	target := cmp.Or(h.devices.owners.Reservation(mc.ID), h.devicesOwner()) // a dedicated machine's reserved owner (machines_owned_local.go)
-	if !exists && h.keepsList(target) {
-		entry, err := marshalNoEscape(*mc)
-		if err != nil {
-			return err
-		}
-		err = h.putKept(context.Background(), target, mc.ID, entry) // d.moving is held
-		if err == nil {
-			h.logf("%s: machine %q (%s) added to %s's own list", by, mc.ID, mc.Kind, target)
-			h.setLeaving(mc.ID, false) // added again after a reject (machine_trust.go)
-			// It is target's only from the record putKept wrote: a hand-over sent before (the one markMachinePending
-			// asked for, when the put took longer) gave its pending mark to the carrier, and target must have it.
-			h.devicesConfigChanged()
-			return nil
-		}
-		if !errors.Is(err, errKeeperAway) {
-			return err
-		}
-		// Gone meanwhile: hub.json until it is back.
-	}
+	return nil
+}
+
+// StageMachine writes the hub.json fallback when no online keeper accepts the entry.
+func (h *Hub) StageMachine(mc *MachineConfig, by string, exists bool) error {
 	err := editHubJSON(h.cfg.dir, func(o *jsonObject) error {
 		list, err := machineEntries(o)
 		if err != nil {
@@ -152,7 +134,6 @@ func (h *Hub) addMachineMoving(mc *MachineConfig, by string) error {
 		return refuseAdd(http.StatusConflict, "exists", i18n.Err("hub-admin_machines.exists"))
 	}
 	h.logf("%s: machine %q (%s) added to hub.json", by, mc.ID, mc.Kind)
-	h.addMachineLive(*mc) // the manager connects it now, no restart (devices_handover.go)
 	return nil
 }
 
@@ -207,11 +188,11 @@ func toManagerErr(err error) error {
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, errUnknownManager): // removed since addTarget
+	case errors.Is(err, registry.ErrUnknownManager): // removed since addTarget
 		return refuseAdd(http.StatusNotFound, "no_manager", i18n.Err("hub-pairing.no_assistant"))
 	case errors.As(err, &refused):
 		return err
-	case errors.Is(err, errOwnersUnknown):
+	case errors.Is(err, registry.ErrOwnersUnknown):
 		return refuseAdd(http.StatusServiceUnavailable, "owners_unknown", err)
 	case errors.Is(err, errKeeperAway): // the manager whose own list has it now
 		return refuseAdd(http.StatusServiceUnavailable, "assistant_offline", i18n.Err("hub-pairing.assistant_away"))
@@ -222,10 +203,10 @@ func toManagerErr(err error) error {
 // machineIDTaken: something answers to id already (an entry the hub has or hub.json has, a computer the manager
 // reports, the local one).
 func (h *Hub) machineIDTaken(id string) bool {
-	if h.knownEntry(id) != nil || h.machineByID(id) != nil {
+	if h.knownEntry(id) != nil || h.reg().MachineByID(id) != nil {
 		return true
 	}
-	for _, m := range h.machineList() {
+	for _, m := range h.reg().MachineList() {
 		if m.ID == id {
 			return true
 		}
@@ -242,7 +223,7 @@ func (h *Hub) machineIDTaken(id string) bool {
 
 // neverConnected: the manager reports no connection the computer ever had.
 func (h *Hub) neverConnected(id string) bool {
-	for _, m := range h.machineList() {
+	for _, m := range h.reg().MachineList() {
 		if m.ID == id {
 			return !m.Online && m.LastSeen.IsZero() && m.Link == nil
 		}
@@ -274,7 +255,7 @@ func (h *Hub) computerForScoped(ctx context.Context, machine string, add *machin
 			return "", false, refuseAdd(http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
 		}
 		mc := h.knownEntry(machine)
-		if mc != nil && ownerScope != "" && h.entryOwner(machine) != ownerScope {
+		if mc != nil && ownerScope != "" && h.reg().EntryOwner(machine) != ownerScope {
 			return "", false, refuseAdd(http.StatusForbidden, codeOtherManager, errOtherManager)
 		}
 		if mc == nil || mc.Kind != kindLink {
@@ -317,11 +298,11 @@ func (h *Hub) computerForScoped(ctx context.Context, machine string, add *machin
 		if h.isMachineRevoked(wireids.MachineID(id), "") {
 			return "", false, refuseAdd(http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
 		}
-		if ownerScope != "" && h.entryOwner(id) != ownerScope {
+		if ownerScope != "" && h.reg().EntryOwner(id) != ownerScope {
 			return "", false, refuseAdd(http.StatusForbidden, codeOtherManager, errOtherManager)
 		}
-		if target != "" && h.entryOwner(id) != target {
-			if _, err := h.moveMachine(ctx, id, target); err != nil {
+		if target != "" && h.reg().EntryOwner(id) != target {
+			if _, err := h.reg().MoveMachine(ctx, id, target); err != nil {
 				return "", false, toManagerErr(err)
 			}
 		}
@@ -340,7 +321,7 @@ func (h *Hub) computerForScoped(ctx context.Context, machine string, add *machin
 			return "", false, refuseAdd(http.StatusBadRequest, "invalid_id", i18n.Err("hub-admin_machines.invalid_id"))
 		}
 		if mc := h.knownEntry(id); mc != nil {
-			if ownerScope != "" && h.entryOwner(id) != ownerScope {
+			if ownerScope != "" && h.reg().EntryOwner(id) != ownerScope {
 				return "", false, refuseAdd(http.StatusForbidden, codeOtherManager, errOtherManager)
 			}
 			if reusable(mc) {
@@ -362,7 +343,7 @@ func (h *Hub) computerForScoped(ctx context.Context, machine string, add *machin
 			}
 			// The one this name made before and that never connected: its code again, not a second computer.
 			if mc := h.knownEntry(id); mc != nil && mc.Name == name && reusable(mc) {
-				if ownerScope == "" || h.entryOwner(id) == ownerScope {
+				if ownerScope == "" || h.reg().EntryOwner(id) == ownerScope {
 					return reuse(id)
 				}
 			}
@@ -406,7 +387,7 @@ func (h *Hub) addComputer(ctx context.Context, mc *MachineConfig, owner, by stri
 	if owner == "" || owner == h.devicesOwner() {
 		return h.addMachine(mc, by)
 	}
-	return toManagerErr(h.addMachineTo(ctx, mc, owner, by))
+	return toManagerErr(ownedAddError(h.reg().AddMachineTo(ctx, mc, owner, by)))
 }
 
 // revokeComputer revokes every Persona Link credential of computer id and its pairing codes not used yet, closing what

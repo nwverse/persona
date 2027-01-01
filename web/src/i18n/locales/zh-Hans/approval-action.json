@@ -56,5 +56,9 @@
   "message_preview_truncated_meta": "预览已截断（{reason}）；全文共 {original} 字。",
   "message_preview_truncated_meta_unknown_length": "预览已截断（{reason}）；完整长度未知。",
   "message_preview_truncated_editable": "将发送你修改后的正文。",
+  "message_preview_truncated_reason_transport_cap": "超出消息长度限制",
+  "message_preview_truncated_reason_preview_cap": "超出预览长度限制",
+  "message_preview_truncated_reason_summary_cap": "超出摘要长度限制",
+  "message_preview_truncated_reason_card_cap": "超出卡片长度限制",
   "message_preview_truncated_reason_unknown": "长度限制"
 }

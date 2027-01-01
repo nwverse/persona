@@ -64,7 +64,7 @@ This was checked against `main` at `e2d04c1791`.
   only by the hub's own update wait.
 - **The incident that started this work was the hub's wait, not the manager's.** `GET /api/v1/hub/update` returned
   `state: "waiting_idle"` with a `busy[]` list. Both come from the hub's `updateBusy()`
-  (`server/internal/hub/selfupdate_install.go`).
+  (`server/internal/hub/selfupdate_check.go`, delegating to `server/internal/hub/updateprogram/activity.go`).
   - `updateBusy()` skips runner-hosted sessions only when all four of these hold: the hub runs under an edge slot, the
     node advertises `node_update`, it advertises `node_runner_v1` or `session_host_v1`, and the machine is not `local`.
   - An automatic update waits with no limit. A manual one gives up after `updateManualIdle` (2 h).

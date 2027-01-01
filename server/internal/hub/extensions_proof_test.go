@@ -80,12 +80,12 @@ func newProofTestHub(t *testing.T) *proofTestHub {
 		}
 		return bAnswers(method, params)
 	})
-	if _, err := h.moveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	f.a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}})
 	f.b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"}})
-	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.localMachine("ma") != nil && h.localMachine("mb") != nil })
+	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.reg().MachineByID("ma") != nil && h.reg().MachineByID("mb") != nil })
 	f.routes = h.routes()
 	f.front = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.RemoteAddr, r.TLS = "198.51.100.7:40000", &tls.ConnectionState{} // from the internet, over TLS

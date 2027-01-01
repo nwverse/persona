@@ -6,6 +6,7 @@ import (
 	"errors"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist/machinetools"
 	"github.com/nwverse/persona/server/internal/assistant/infotag"
@@ -180,11 +181,11 @@ func (h settingsHost) AskSetting(ctx context.Context, card proto.Interaction) (p
 	if r, ok := h.s.tryAutonomousHubCard(ctx, card); ok {
 		return r, nil
 	}
-	return h.s.ask(ctx, card)
+	return h.s.Ask(ctx, card)
 }
 
 func (h settingsHost) WaitSetting(ctx context.Context, card proto.Interaction, op approvalops.Operation) (approvalops.Outcome, error) {
-	return h.s.waitPreparedCard(ctx, card, op)
+	return preparedFor(h.s).Wait(ctx, card, op)
 }
 
 func (h settingsHost) EnsureSettingsReadable(ctx context.Context) error {
@@ -358,7 +359,7 @@ func registerModuleTools(s *Service) {
 		catalogtools.Ports{
 			Saved: s.savedRepositoryEntries, Propose: s.proposeRepository, CheckNew: s.checkNewRepository, Explain: s.repositoryToolError,
 			Lang: s.lang, NewCardID: func() string { return "ix_" + randomHex(6) },
-			CardWait: func() time.Duration { return settingCardWait }, Confirm: s.waitPreparedCard,
+			CardWait: func() time.Duration { return settingCardWait }, Confirm: preparedFor(s).Wait,
 		})
 }
 
@@ -379,7 +380,7 @@ func (s *Service) viewsComp() *views.Component {
 		DashboardsSetting:     s.dashboardsSetting,
 		DenyMainRead:          s.denyMainRead,
 		DetachPendingApprovalsOnOwnerMessage: func(machine, session string) {
-			clarifyFlow.OwnerSpoke(resolvePortFor(s), machine, session)
+			(approvaldurable.ClarifyFlow{}).OwnerSpoke(resolvePortFor(s), machine, session)
 		},
 		ExitRedacts:      s.exitRedacts,
 		GuestOf:          s.guestOf,
@@ -549,7 +550,7 @@ func (s *Service) agentNaming() *agentnaming.Component {
 	}
 	s.agentNames.CompareAndSwap(nil, assembly.NewAgentNaming(s, s, s, assembly.AgentNamingPorts{
 		ArchivedRow: s.archivedRow,
-		Ask:         s.ask,
+		Ask:         s.Ask,
 		FindAgent:   s.findAgent,
 		FleetMachine: func(id string) (string, func(proto.Session) bool, bool) {
 			m, ok := s.fleetMachineByID(id, false)

@@ -26,7 +26,7 @@ import (
 )
 
 // TestAgyInboxWorkerHelper stays alive as a genuine child process of the test runner until stdin closes,
-// allowing strictDescendant(worker_pid, h.pid, parentPID) to pass without spawning external sleep binaries.
+// allowing toolgate.StrictDescendant(worker_pid, h.pid, parentPID) to pass without spawning external sleep binaries.
 func TestAgyInboxWorkerHelper(t *testing.T) {
 	if os.Getenv("PERSONA_TEST_INBOX_WORKER_HELPER") != "1" {
 		return
