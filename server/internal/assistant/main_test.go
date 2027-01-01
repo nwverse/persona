@@ -25,15 +25,15 @@ import (
 // answered the first try, so the real pause (three seconds for the done judge, half a second per phone tool list) only
 // added about a minute and a half to the package's run (#7644). The tests of the retries themselves set their own.
 //
-// Waits that give a real agent, node or transcript time to show something are shorter here too: a screen card's head
-// start for the card its agent asks for itself, a missing launcher's rediscovery (its budget and polls), and the
-// re-reads of a supervision message's transcript (all three, a microsecond apart). A fake shows at once what it will
-// ever show, so the forty tests that only pass through one of these waited out about seventy seconds for nothing. The
+// Waits that give a real agent, node or transcript time are shorter here too: a screen card's head start for the card
+// its agent asks for itself, a missing launcher's rediscovery (its budget and polls), and the re-reads of a supervision
+// message's transcript. A fake shows at once what it will ever show, so forty tests waited about seventy seconds. The
 // model usage a turn leaves is written after a millisecond, not a second, as many tests wait for their last write. A
 // test about one of them gives itself the product's value (productionWait) or sets its own.
 func TestMain(m *testing.M) {
 	integration.RunChild()
-	testkit.LimitEachTest(5 * time.Minute) // a hung test fails by name, not the run at -timeout (#24464)
+	testkit.LoopbackOnly("PERSONA_LIVE_AI", "NOTIFY_EVAL_BASE_URL", "KB_LARK_REAL") // live runs keep the network
+	testkit.LimitEachTest(5 * time.Minute)                                          // a hung test fails by name, not the run at -timeout (#24464)
 	inboxMemoVerify = true
 	taskDoneRetryAfter, phoneToolRetry = time.Millisecond, time.Millisecond
 	screenCardCodexWait, screenCardHookWait = 100*time.Millisecond, 100*time.Millisecond

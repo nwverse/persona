@@ -59,17 +59,26 @@ func actionLabel(s string) string {
 		return "recurring check"
 	}
 }
+func promiseClock(promise string) (hour, minute int, ok bool) {
+	match := clock.FindStringSubmatch(promise)
+	if match == nil {
+		return 0, 0, false
+	}
+	hour, _ = strconv.Atoi(match[1])
+	minute, _ = strconv.Atoi(match[2])
+	return hour, minute, true
+}
+
 func hasPromiseClock(promise string) bool {
-	return clock.FindStringSubmatch(promise) != nil
+	_, _, ok := promiseClock(promise)
+	return ok
 }
 
 func clockMatches(promise string, at time.Time) bool {
-	match := clock.FindStringSubmatch(promise)
-	if match == nil {
+	hour, minute, ok := promiseClock(promise)
+	if !ok {
 		return true
 	}
-	hour, _ := strconv.Atoi(match[1])
-	minute, _ := strconv.Atoi(match[2])
 	return hour == at.Hour() && minute == at.Minute()
 }
 
@@ -111,14 +120,14 @@ func matchesCadence(name string, input json.RawMessage, want, promise string) bo
 	if json.Unmarshal(input, &a) != nil || a.Enabled != nil && !*a.Enabled {
 		return false
 	}
-	interval := 24 * time.Hour
+	var interval time.Duration
 	switch want {
+	case "daily check":
+		interval = 24 * time.Hour
 	case "weekly check":
-		interval *= 7
+		interval = 7 * 24 * time.Hour
 	case "hourly":
 		interval = time.Hour
-	case "monthly":
-		interval = 0
 	}
 	switch {
 	case a.Cron != "":
@@ -129,25 +138,23 @@ func matchesCadence(name string, input json.RawMessage, want, promise string) bo
 		if err != nil {
 			return false
 		}
-		if want == "recurring check" {
-			runs := rule.NextRuns(time.Date(2024, 1, 25, 0, 0, 0, 0, time.UTC), time.UTC, 1)
-			return len(runs) == 1 && clockMatches(promise, runs[0])
-		}
-		// Compare successive wall-clock runs across a full week and a month boundary.
-		runs := rule.NextRuns(time.Date(2024, 1, 25, 0, 0, 0, 0, time.UTC), time.UTC, 10)
-		if len(runs) != 10 || !clockMatches(promise, runs[0]) {
+		if hour, minute, ok := promiseClock(promise); ok && !rule.MatchesClock(hour, minute) {
 			return false
 		}
-		for i := 1; i < len(runs); i++ {
-			if want == "monthly" {
-				if !nextMonthlyRun(runs[i-1], runs[i]) {
-					return false
-				}
-			} else if runs[i].Sub(runs[i-1]) != interval {
-				return false
-			}
+		switch want {
+		case "recurring check":
+			return !rule.IsZero()
+		case "hourly":
+			return rule.IsHourly()
+		case "daily check":
+			return rule.IsDaily()
+		case "weekly check":
+			return rule.IsWeekly()
+		case "monthly":
+			return rule.IsMonthly()
+		default:
+			return false
 		}
-		return true
 	case name == "schedule_routine":
 		v := strings.TrimSpace(a.Time)
 		if len(v) == 4 && v[1] == ':' {
@@ -192,16 +199,4 @@ func scheduled(items []proto.Item, promise string) bool {
 		}
 	}
 	return false
-}
-
-// A fixed day such as the 31st skips months in which that day does not exist.
-func nextMonthlyRun(prev, next time.Time) bool {
-	if prev.Day() != next.Day() || prev.Hour() != next.Hour() || prev.Minute() != next.Minute() {
-		return false
-	}
-	months := (next.Year()-prev.Year())*12 + int(next.Month()-prev.Month())
-	if months == 1 {
-		return true
-	}
-	return months == 2 && time.Date(prev.Year(), prev.Month()+2, 0, 0, 0, 0, 0, time.UTC).Day() < prev.Day()
 }

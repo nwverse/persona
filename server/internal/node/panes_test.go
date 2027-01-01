@@ -10,10 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -388,7 +391,7 @@ func seedAgyReport(n *Node, pane string, r panes.AgyReport) {
 
 // seedAgyCleared leaves conversation behind in pane, as a clear does; what the hook said before goes with it.
 func seedAgyCleared(n *Node, pane, conversation string) {
-	n.panes.ClearAgyPane(n.paneGrants(), pane, "", conversation)
+	n.panes.ClearAgyPane(readonlyreport.NewPaneGrants(&n.reportGrants), pane, "", conversation)
 }
 
 // seedHostAnswer has the host kind say agents to its snapshot seq.
@@ -398,25 +401,25 @@ func seedHostAnswer(n *Node, kind string, seq uint64, agents []host.Agent, agyRa
 
 // seedManualWait has a scan find a Codex of the user's in pane.
 func seedManualWait(n *Node, pane string) *panes.Wait {
-	w := panes.NewWait(codexWaitID(), pane, "/", time.Now(), true, "")
+	w := panes.NewWait(codexask.WaitID(), pane, "/", time.Now(), true, "")
 	rows := n.panes.View().AgentsSnapshot()
 	rows[w.ID()] = host.Agent{Agent: "codex", PaneID: pane}
-	n.panes.CommitScan(seedGrants{n.paneGrants()}, seedPlan(n, rows, n.panes.View().OnAgentsListSnapshot()).WithManualWait(w))
+	n.panes.CommitScan(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, seedPlan(n, rows, n.panes.View().OnAgentsListSnapshot()).WithManualWait(w))
 	return w
 }
 
 func seedLiveAgents(n *Node, agents map[string]host.Agent) {
-	n.panes.CommitScan(seedGrants{n.paneGrants()}, seedPlan(n, agents, n.panes.View().OnAgentsListSnapshot()))
+	n.panes.CommitScan(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, seedPlan(n, agents, n.panes.View().OnAgentsListSnapshot()))
 }
 func seedLiveAgent(n *Node, id string, a host.Agent) {
 	rows := n.panes.View().AgentsSnapshot()
 	rows[id] = a
-	n.panes.CommitScan(seedGrants{n.paneGrants()}, seedPlan(n, rows, n.panes.View().OnAgentsListSnapshot()))
+	n.panes.CommitScan(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, seedPlan(n, rows, n.panes.View().OnAgentsListSnapshot()))
 }
 func deleteLiveAgent(n *Node, id string) {
 	rows := n.panes.View().AgentsSnapshot()
 	delete(rows, id)
-	n.panes.CommitScan(seedGrants{n.paneGrants()}, seedPlan(n, rows, n.panes.View().OnAgentsListSnapshot()))
+	n.panes.CommitScan(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, seedPlan(n, rows, n.panes.View().OnAgentsListSnapshot()))
 }
 func setAgentsListMarker(n *Node, id string, on bool) {
 	m := n.panes.View().OnAgentsListSnapshot()
@@ -428,19 +431,19 @@ func setAgentsListMarker(n *Node, id string, on bool) {
 	} else {
 		delete(m, id)
 	}
-	n.panes.CommitScan(seedGrants{n.paneGrants()}, seedPlan(n, n.panes.View().AgentsSnapshot(), m))
+	n.panes.CommitScan(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, seedPlan(n, n.panes.View().AgentsSnapshot(), m))
 }
 
 // relabelPane simulates a scan binding rename through the commit.
 func relabelPane(n *Node, pane, id string) string {
 	prev := n.panes.View().Session(pane)
 	plan := seedPlan(n, n.panes.View().AgentsSnapshot(), n.panes.View().OnAgentsListSnapshot()).WithRelabel(pane, id)
-	n.panes.CommitScan(seedGrants{n.paneGrants()}, plan)
+	n.panes.CommitScan(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, plan)
 	return prev
 }
 
 func seedOnAgentsList(n *Node, markers map[string]bool) {
-	n.panes.CommitScan(seedGrants{n.paneGrants()}, seedPlan(n, n.panes.View().AgentsSnapshot(), maps.Clone(markers)))
+	n.panes.CommitScan(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, seedPlan(n, n.panes.View().AgentsSnapshot(), maps.Clone(markers)))
 }
 
 func seedAlias(n *Node, old, id, pane string) {

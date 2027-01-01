@@ -12,6 +12,7 @@ import (
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -155,7 +156,7 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 	}
 	cmd := classic.WithHerdrAgent(classic.TypedHerdrAgent(launch, kind, shells...), otherAgentCommand(command, resume, prompt, argShells...))
 	// Not in the agent sandbox (agentsandbox.go).
-	n.notePaneStart(launcher)
+	secgate.NotePaneStart(n.dir, launcher, &n.managed)
 	typed, err := n.starter(ctx, launch).Type(ctx, created, ws, "", withToolEnvCommand(n.agentStartCommand(cmd, localShellQuote, shells...), startToolEnvFrom(ctx), localShellQuote, shells...), true, shells...) // typedstart.go
 	if err != nil {
 		return nil, err
@@ -208,7 +209,7 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 		if effort != "" {
 			n.noteModes(id, "", effort)
 		}
-		n.bindPaneSeen(pane, id, time.Now)
+		n.BindPaneSeen(pane, id, time.Now)
 		n.reclaimer().NameTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
 		var session *proto.Session
 		panes.WriteCurrent(id, n.resolveAlias, func(id string) { // this look at the pane may be the scan that names it

@@ -61,7 +61,7 @@ func TestCodex175RateLimitRestingRefusalAndStaleAnswer(t *testing.T) {
 			if n.waitsOnUser(t.Context(), cxID) {
 				t.Fatal("cleared picker still blocks close")
 			}
-			if err := n.codexReady(t.Context(), cxPane, true); err != nil {
+			if err := n.composer().Ready(t.Context(), cxPane, true); err != nil {
 				t.Fatal(err)
 			}
 			f.mu.Lock()

@@ -83,7 +83,7 @@ for (const { kind, key, binding, project, pure, rows, bad, duplicate } of suites
     await host.end();
   });
 
-  test(`${kind}: absent or throwing exports are isolated; fallback runs once per failed read`, t => {
+  test(`${kind}: absent or throwing exports are isolated; fallback runs once per failed read`, async t => {
     const other = suites.find(s => s.key !== key);
     t.after(() => {
       delete native[key];
@@ -108,9 +108,12 @@ for (const { kind, key, binding, project, pure, rows, bad, duplicate } of suites
     registerNativeCoreProjections();
     assert.equal(getCoreProjections()[key](raw), '');
     assert.deepEqual(read(), expected);
+    // Drain each failed read before the next fake replaces its binding.
+    await new Promise(resolve => setImmediate(resolve));
     for (const invalid of ['', 'bad JSON', '{}']) {
       native[key] = () => invalid;
       assert.deepEqual(read(), expected);
+      await new Promise(resolve => setImmediate(resolve));
     }
     resetNativeCoreProjections();
     assert.equal(hasCoreProjection(key), false);

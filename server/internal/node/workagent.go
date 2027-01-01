@@ -71,7 +71,7 @@ func (n *Node) workAgentPlanStartAllowed(ctx context.Context, kind, launcher str
 		return false
 	}
 	if kind == agyAgent {
-		return n.agyPlanStartAllowed(ctx, launcher, argv)
+		return n.reportLaunch().AgyPlanStartAllowed(ctx, launcher, argv, n)
 	}
 	return true
 }
@@ -387,7 +387,7 @@ func (n *Node) noteWorkAgent(ctx context.Context, launch host.Launcher, pane, id
 		title = startTitle[0]
 	}
 	id = n.state.StartWorkAgent(id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, model, effort, mode, title, sourceproxy.SafeIfSet(sourceproxy.SourceFrom(ctx)))
-	n.bindPaneSeen(pane, id, time.Now)
+	n.BindPaneSeen(pane, id, time.Now)
 	n.reclaimer().NameTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
 	return panes.WriteCurrent(id, n.resolveAlias, func(id string) {
 		n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, Model: model, Effort: effort, Mode: mode, ID: id})

@@ -19,6 +19,6 @@ describe("the Finished tray's rows stay off the first screen", () => {
     expect(rows).toContain('lazyPage(() => import("./ParkedTaskRow").then((m) => m.FinishedTaskRows))');
     const inStartup = startupMatcher(startup);
     expect(inStartup("assistant-finishedtaskrows.empty")).toBe(false);
-    expect(inStartup("assistant-tasks.tray_finished")).toBe(true);
+    expect(inStartup("assistant-tasks.tray_finished")).toBe(false);
   });
 });

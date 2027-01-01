@@ -1222,6 +1222,7 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/machines/{mid}/browser/cookies/sync
 -                    POST /api/v1/machines/{mid}/browser/profiles/cookies/sync
 -                    POST /api/v1/machines/{mid}/browser/profiles/{profile}/cookies
+-                    POST /api/v1/machines/{mid}/browser/profiles/{profile}/storage-state
 -                    POST /api/v1/machines/{mid}/browser/{action}
 -                    POST /api/v1/machines/{mid}/claude/{sid}/takeover
 -                    POST /api/v1/machines/{mid}/cleanup

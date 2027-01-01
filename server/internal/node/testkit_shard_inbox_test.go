@@ -76,7 +76,7 @@ func (f *fakeInbox) conn(c net.Conn) {
 		switch {
 		case mode == "discard":
 			continue // refused, dropped or expired: nothing written
-		case mode == "take" || (mode == peerModeBypass || mode == peerModePrompting) && claudeTakes(mode, content):
+		case mode == "take" || (mode == peerModeBypass || mode == peerModePrompting) && peer.Takes(mode, content):
 			line, _ = json.Marshal(map[string]any{"type": "queue-operation", "operation": "enqueue",
 				"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "content": "Another Claude session sent a message:\n" + content})
 		default: // held for approval: Claude Code's notice in the transcript (peerHeldSeen)
@@ -141,7 +141,7 @@ type fakeInbox struct {
 	transcript string // where a taken message is written
 
 	mu    sync.Mutex
-	mode  string           // "take" (default), "hold" (its notice written), "discard" (nothing written), "drop-auth" (close at once, like a bad auth line), or a session's class, "bypass" / "prompting" (claudeTakes, else hold); setMode
+	mode  string           // "take" (default), "hold" (its notice written), "discard" (nothing written), "drop-auth" (close at once, like a bad auth line), or a session's class, "bypass" / "prompting" (peer.Takes, else hold); setMode
 	lines []map[string]any // every line read, auth lines included
 }
 

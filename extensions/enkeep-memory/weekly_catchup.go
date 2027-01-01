@@ -75,6 +75,71 @@ func (a *app) rerunTickDays(today string) (run, all []string, ok bool) {
 	return run, all, true
 }
 
+type dailyGapPlan struct {
+	waiting  []string
+	inactive []string
+}
+
+// dailyGapPlan finds never-started days after the first known daily run; existing owners keep theirs.
+func (a *app) dailyGapPlan(now time.Time, withOld bool) dailyGapPlan {
+	var out dailyGapPlan
+	if _, enabled := curate.ParseScheduleTime(a.c.Config().DailyAt, now, a.c.Loc); !enabled {
+		return out
+	}
+	today := now.Format("2006-01-02")
+	todayDay, _ := time.Parse("2006-01-02", today)
+	configured := a.c.Config().RerunDays()
+	owned := slices.Concat(a.pendingUnfinishedDailyDays(now), a.owedDays())
+	claimed := map[string]bool{}
+	done := map[string]bool{}
+	first := today
+	readState := func(s *store.State) {
+		for _, day := range slices.Concat(configured, s.RerunQueue, s.ForceReruns, owned) {
+			claimed[day] = true
+		}
+		for _, r := range s.Runs {
+			if r == nil || r.Kind != "daily" || r.Period >= today {
+				continue
+			}
+			if _, ok := a.validDailyFinishLocked(r, r.Period); !ok {
+				continue
+			}
+			done[r.Period] = true
+			first = min(first, r.Period)
+		}
+	}
+	if !a.withStateNonBlocking(readState) {
+		return out
+	}
+	if first == today {
+		return out
+	}
+	firstDay, _ := time.Parse("2006-01-02", first)
+	cutoff := todayDay.AddDate(0, 0, -curate.DefaultUnfinishedDailyMaxAgeDays)
+	yesterday := todayDay.AddDate(0, 0, -1)
+	missing := func(day string) bool {
+		return !done[day] && !claimed[day]
+	}
+	if withOld && firstDay.Before(cutoff) {
+		for d := firstDay; d.Before(cutoff); d = d.AddDate(0, 0, 1) {
+			if day := d.Format("2006-01-02"); missing(day) {
+				out.inactive = append(out.inactive, day)
+			}
+		}
+	}
+	if firstDay.Before(cutoff) {
+		firstDay = cutoff
+	}
+	for d := firstDay; d.Before(yesterday); d = d.AddDate(0, 0, 1) {
+		day := d.Format("2006-01-02")
+		if !missing(day) {
+			continue
+		}
+		out.waiting = append(out.waiting, day)
+	}
+	return out
+}
+
 func (a *app) weeklyDaysReady(week string, waiting map[string]bool) (bool, []string) {
 	days, err := curate.WeekDays(week)
 	if err != nil {

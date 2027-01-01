@@ -19,6 +19,13 @@ const (
 	maxSearchDirty         = 2048
 	maxSearchSnapshotBytes = 48 << 20
 	maxSourceHints         = 32768
+
+	// searchWatchMaxBytes caps the in-memory watch descriptor table (map[int32]string + cloned paths).
+	// A Go map[int32]string bucket holds 8 entries (~24 bytes/entry overhead including load factor),
+	// so 64 bytes per directory plus len(rel) conservatively bounds heap while supporting ~200k directories
+	// within 16 MiB.
+	searchWatchEntryOverhead = 64
+	searchWatchMaxBytes      = 16 << 20
 )
 
 type searchWatch struct {
@@ -36,9 +43,11 @@ func (w *searchWatch) close() {
 }
 
 // The writer publishes physical facts only. The view is usable only with
-// the very same immutable segment/log snapshot and a live change stream.
+// the very same immutable segment/log snapshot, the same resolved root
+// directory identity, and a live change stream.
 type searchDirectory struct {
 	snap            *searchSnap
+	rootInfo        os.FileInfo
 	mutation, epoch uint64
 	order           searchOrder
 	hints           map[string]sourceHint
@@ -106,10 +115,14 @@ func (o *searchOrder) sortRanked() {
 }
 
 func (u *indexUpdate) publishDirectory(ents []*dirEnt, stats []fileTime) {
-	if u.watch == nil || u.watch.file == nil || !u.man.Complete {
+	if u.watch == nil || u.watch.file == nil || !u.man.Complete || u.rootInfo == nil {
 		return
 	}
-	v := &searchDirectory{snap: u.snap, epoch: u.epoch, mutation: u.e.Store.MutationVersion(), watch: u.watch, dirty: make(map[string]bool), hints: u.hints}
+	curRoot, err := os.Stat(u.e.Store.Dir)
+	if err != nil || !curRoot.IsDir() || !os.SameFile(u.rootInfo, curRoot) {
+		return
+	}
+	v := &searchDirectory{snap: u.snap, rootInfo: u.rootInfo, epoch: u.epoch, mutation: u.e.Store.MutationVersion(), watch: u.watch, dirty: make(map[string]bool), hints: u.hints}
 	used := 0
 	for i, d := range ents {
 		used += 128 + len(d.rel)
@@ -146,7 +159,7 @@ func (s *Store) verifiedDirectory(snap *searchSnap) (*searchDirectory, map[strin
 	ix := &s.search
 	v := ix.directory.Load()
 	state := ix.state.Load()
-	if v == nil || v.snap != snap || state == nil || state.snap != snap || !state.man.Complete || !s.SearchIndexReadyCached() ||
+	if v == nil || v.snap != snap || v.rootInfo == nil || state == nil || state.snap != snap || !state.man.Complete || !s.SearchIndexReadyCached() ||
 		s.readOnly || v.epoch != ix.purgeEpoch.Load() || v.mutation != s.MutationVersion() || state.man.Format != indexFormat || state.man.Tables != indexTables ||
 		statFile(filepath.Join(s.searchDir(), indexManifest)) != state.manStat {
 		return nil, nil, 0
@@ -154,6 +167,11 @@ func (s *Store) verifiedDirectory(snap *searchSnap) (*searchDirectory, map[strin
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if !v.watch.drain(v.dirty) || v.mutation != s.MutationVersion() || ix.state.Load() != state {
+		v.watch.close()
+		return nil, nil, 0
+	}
+	curRoot, err := os.Stat(s.Dir)
+	if err != nil || !curRoot.IsDir() || !os.SameFile(v.rootInfo, curRoot) {
 		v.watch.close()
 		return nil, nil, 0
 	}

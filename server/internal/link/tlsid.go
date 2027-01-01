@@ -521,7 +521,7 @@ func tcpDial() func(context.Context, string, string) (net.Conn, error) {
 	if hook := testDial.Load(); hook != nil {
 		return *hook
 	}
-	return (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext
+	return (&net.Dialer{Timeout: tcpDialTimeout, KeepAlive: 30 * time.Second}).DialContext
 }
 
 // directDial dials the hub straight; onConn sees each new connection.

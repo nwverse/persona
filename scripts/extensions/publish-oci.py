@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Two-phase OCI publication: push packages, then anonymously verify a saved plan for signing.
 
-The read-only audit reads the distribution repository. Publication commands require the monorepo
-source identity; OCI and Release distribution remain on nwverse/persona-extensions.
+The read-only audit reads the legacy distribution repository. Publication commands require the
+monorepo source identity (nwverse/persona), publish new OCI packages under
+ghcr.io/nwverse/persona/extensions/<id>, and keep verifying historical
+ghcr.io/nwverse/persona-extensions/<id> descriptors retained in compatibility baselines.
 """
 import argparse
 import copy
@@ -699,7 +701,7 @@ def safe_failure_detail(error):
 
 
 def package_settings_url(extension_id):
-    return ("https://github.com/orgs/nwverse/packages/container/persona-extensions%2F" +
+    return ("https://github.com/orgs/nwverse/packages/container/persona%2Fextensions%2F" +
             extension_id + "/settings")
 
 
@@ -708,6 +710,67 @@ def first_release_ids(entries, body):
     listed = {entry["manifest"]["id"] for entry in body["extensions"]}
     return {entry["manifest"]["id"] for entry in entries
             if entry["manifest"]["id"] not in listed and entry.get("replaces") not in listed}
+
+
+def visibility_skippable_ids(entries, body):
+    """Ids that may legitimately create a brand-new GHCR package requiring public visibility.
+
+    This covers brand-new first releases plus listed extensions whose existing catalog package still lives in
+    the retired nwverse/persona-extensions/<id> namespace and is publishing its first package to
+    nwverse/persona/extensions/<id>.
+    """
+    skippable = set(first_release_ids(entries, body))
+    prior = {entry["manifest"]["id"]: entry for entry in body["extensions"]}
+    for entry in entries:
+        ext_id = entry["manifest"]["id"]
+        prev = prior.get(ext_id)
+        if prev is None:
+            continue
+        rel = catalog.current_release(prev)
+        if not (rel["packages"] and rel["packages"][0]["url"].startswith("oci:")):
+            continue
+        prev_repo, _ = oci.parse_url_with_repo(rel["packages"][0]["url"], ext_id)
+        if prev_repo == oci.repository(ext_id):
+            continue
+        # Only a newly built package in the new namespace (empty planned packages in resolve_plan, or a
+        # pushed package URL already targeting the new repository) needs a new GHCR visibility toggle.
+        if not entry.get("packages"):
+            skippable.add(ext_id)
+        elif entry["packages"][0]["url"].startswith("oci:"):
+            next_repo, _ = oci.parse_url_with_repo(entry["packages"][0]["url"], ext_id)
+            if next_repo != prev_repo:
+                skippable.add(ext_id)
+    return skippable
+
+
+def active_repositories(current, plan):
+    """Map each catalog extension id to all OCI repository paths referenced across its current and planned releases.
+
+    During the nwverse/persona-extensions/<id> -> nwverse/persona/extensions/<id> transition, an extension
+    whose older baseline/previous release lived in the legacy namespace and whose new release targets the
+    monorepo namespace keeps both repositories in order (new first so an un-published new package still
+    triggers NotPublic visibility gating, followed by legacy so cumulative downloads are summed rather than
+    resetting to zero).
+    """
+    repos = {}
+
+    def add(ext_id, packages):
+        for pkg in packages:
+            url = pkg.get("url", "")
+            if isinstance(url, str) and url.startswith("oci:"):
+                repo, _ = oci.parse_url_with_repo(url, ext_id)
+                bucket = repos.setdefault(ext_id, [])
+                if repo not in bucket:
+                    bucket.append(repo)
+
+    # Planned entries first so a newly created monorepo package is checked first for visibility.
+    for entry in plan["entries"]:
+        add(entry["manifest"]["id"], entry.get("packages", ()))
+    for entry in current["extensions"]:
+        ext_id = entry["manifest"]["id"]
+        for release in (entry, *entry.get("releases", ())):
+            add(ext_id, release.get("packages", ()))
+    return repos
 
 
 def catalog_changed(registry, body):
@@ -727,7 +790,7 @@ def defer_not_public(plan, not_public, metadata_changed):
         error = ("new package is not public yet, so it was left out of the catalog. Make it public at " +
                  package_settings_url(extension_id) + " (Danger Zone > Change visibility > Public), then run "
                  "Extensions Publish on main with phase=packages, mode=versions, confirm_cutover=true and "
-                 "mirror_to_distribution_repo=true; the next extension push to main also retries it.")
+                 "publish_catalog=true; the next extension push to main also retries it.")
         plan["failed_extensions"].append({"id": extension_id, "stage": "visibility", "error": error})
         print(f"{extension_id}: publication skipped (visibility): {error}", file=sys.stderr)
     # The same signal push() wrote and validate_plan recomputes, without the skipped packages.
@@ -880,7 +943,7 @@ def validate_plan(plan, original, body, head_sha):
     entry_ids = {entry["manifest"].get("id") for entry in entries}
     if failed_ids & entry_ids or failed_ids & set(removed):
         raise ValueError("an extension cannot both publish and be recorded as failed")
-    if not {item["id"] for item in failed if item["stage"] == "visibility"} <= first_release_ids(expected, body):
+    if not {item["id"] for item in failed if item["stage"] == "visibility"} <= visibility_skippable_ids(expected, body):
         raise ValueError("only a first release can be skipped for package visibility")
     expected_healthy = [entry for entry in expected if entry["manifest"]["id"] not in failed_ids]
     metadata_changed = catalog_changed(catalog_l10n.load_registry(), body)
@@ -923,7 +986,7 @@ def published_entry(current, previous):
 
 def verify_entry_packages(entry, registry_factory, strict=False, *, compare_source_icon=True):
     extension_id = entry["manifest"]["id"]
-    registry = registry_factory(oci.repository(extension_id))
+    registries = {}
     current = catalog.current_release(entry)
     for release in (entry, *entry.get("releases", ())):
         # A historical archive cannot be checked against an icon from today's source tree.
@@ -933,6 +996,11 @@ def verify_entry_packages(entry, registry_factory, strict=False, *, compare_sour
         for package in release["packages"]:
             if not package["url"].startswith("oci:"):
                 raise ValueError("bootstrap must finish before verifying an OCI catalog")
+            repo, _ = oci.parse_url_with_repo(package["url"], extension_id)
+            registry = registries.get(repo)
+            if registry is None:
+                registry = registry_factory(repo)
+                registries[repo] = registry
             platform = catalog.package_platform(package)
             oci.verify_package(registry, extension_id, release["manifest"]["version"], package,
                                archive_validator=lambda data: check_entry_archive(
@@ -1085,8 +1153,11 @@ def catalog_phase(args, registry_factory=oci.Registry):
         ids = ({e["manifest"]["id"] for e in current["extensions"] if not catalog.withdrawn(e)} & ids) | {
             e["manifest"]["id"] for e in plan["entries"]}
     # Fetch only public package counters, with no token. Signing fails closed if even one package is
-    # missing or its exact counter cannot be parsed; only a first release that is still private is skipped.
-    metadata = downloads.snapshot(ids, first_release_ids=first_release_ids(plan["entries"], current))
+    # missing or its exact counter cannot be parsed; only a first release (or first package in the new
+    # OCI namespace) that is still private is skipped.
+    repos = active_repositories(current, plan)
+    metadata = downloads.snapshot(ids, first_release_ids=visibility_skippable_ids(plan["entries"], current),
+                                  repositories=repos)
     if metadata["not_public"]:
         defer_not_public(plan, metadata["not_public"], catalog_changed(l10n_registry, current))
         # The signing check and the job summary read the plan file after this step.

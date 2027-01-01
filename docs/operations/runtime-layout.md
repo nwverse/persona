@@ -190,10 +190,10 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `agent-rules.md` | [Node Agent dispatch](../../server/internal/node/agent_dispatch_guard.go) | No | No | Optional instructions for Agent dispatch are configured on the Node. |
 | `agent-mcp-policy.json` | [Node Agent MCP exposure](../../server/internal/node/mcpcatalog/agent_policy.go) | No | No | Optional node-local launcher and workspace rules for third-party MCP exposure on new Agent sessions. It is read on the Node and stays there during Hub upgrades and rollbacks. |
 | `mcp-allow-*.json` | [Node Agent MCP exposure](../../server/internal/node/mcpcatalog/claude_exposure.go) | No | No | Generated `0600` configs with only the explicitly allowed third-party MCP definitions. They are content-addressed, may contain copied server environment values, and are rebuilt from the CLI registrations; they are never included in a backup payload. |
-| `agent-sandbox.on` | [Node Agent sandbox](../../server/internal/node/agentsandbox.go) | No | No | Local Agent sandbox opt-in belongs to the computer. |
-| `agent-sandbox-status.json` | [Node Agent sandbox](../../server/internal/node/agentsandbox.go) | No | No | Node-local Agent sandbox status for running sessions. |
+| `agent-sandbox.on` | [Node Agent sandbox](../../server/internal/node/secgate/agentsandbox.go) | No | No | Local Agent sandbox opt-in belongs to the computer. |
+| `agent-sandbox-status.json` | [Node Agent sandbox](../../server/internal/node/secgate/agentsandbox.go) | No | No | Node-local Agent sandbox status for running sessions. |
 | `agent-dirs-blocked.json` | [Node Agent visibility](../../server/internal/node/agentdirs.go) | No | No | Local policy for which Agent directories the Node exposes. |
-| `fold-grants.json` | [Node folded tool grants](../../server/internal/node/nodekit/fold_grants.go) | No | No | Node-local per-session grant cache (`0600`) for non-sensitive folded MCP tool calls; expires after 7 days, never copied across devices, and safe to delete. |
+| `fold-grants.json` | [Node folded tool grants](../../server/internal/node/hooks/fold_grants.go) | No | No | Node-local per-session grant cache (`0600`) for non-sensitive folded MCP tool calls; expires after 7 days, never copied across devices, and safe to delete. |
 | `herdr-sessions-blocked.json` | [Node terminal integration](../../server/internal/node/herdrsessions.go) | No | No | Local policy for which terminal sessions the Node exposes. |
 | `net-expose.json` | [Node tunnels between computers](../../server/internal/node/netdiag/net_expose.go) | No | No | Local policy for which loopback ports the user's other computers may reach through a tunnel. |
 | `claude-code-plugin/` | [Persona Link Claude integration](../../server/internal/node/claudeplugin.go) | No | No | Persona Link's local Claude Code marketplace and installation. |
@@ -203,7 +203,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `claude-live-replies/` | [Node Claude integration](../../server/internal/node/hooksplugin.go) | No | No | Generated integration for displaying live replies in Agent terminals. |
 | `op-guard/` | [Node 1Password CLI guard](../../server/internal/node/secgate/op_guard.go) | No | No | Node-generated 1Password CLI guard for Agent sessions and the owner's per-machine choice the hub sends again. |
 | `codex-app-history/` | [Node Codex integration](../../server/internal/node/codex_apphistory_shim.go) | No | No | Node-local projection of Codex App transcripts. |
-| `codex-start-*/` | [Node Codex launcher](../../server/internal/node/codex_start.go) | No | No | Node-local launch handoff for a pending Codex start. |
+| `codex-start-*/` | [Node Codex launcher](../../server/internal/node/agentexec/codex/codexstart/codexterminal/runner.go) | No | No | Node-local launch handoff for a pending Codex start. |
 | `ccd-session-presets.json` | [Node Claude Desktop integration](../../server/internal/node/agentexec/claude/desktop/claude_desktop_envs.go) | No | No | Optional Node-local Claude Desktop launch presets. |
 | `desktop-seen.json` | [Node Claude Desktop integration](../../server/internal/node/agentexec/claude/desktop/seen.go) | No | No | Node-local read state for desktop Agent sessions. |
 | `sessions.json` | [Node session ledger](../../server/internal/node/node.go) | No | No | Old Node session ledger migrated by the Node. |

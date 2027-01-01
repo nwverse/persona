@@ -5,7 +5,14 @@
 import { act } from "react";
 import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { preloadAssistantSwitcher } from "./AssistantSwitcherLazy";
+import { preloadSidebarPageList } from "./SidebarPageListLazy";
+import { preloadSidebarTree } from "./SidebarTreeLazy";
+
+beforeAll(async () => {
+  await Promise.all([preloadAssistantSwitcher(), preloadSidebarPageList(), preloadSidebarTree()]);
+});
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;

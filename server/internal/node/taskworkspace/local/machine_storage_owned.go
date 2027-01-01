@@ -149,7 +149,7 @@ func (n *Service) inspectOwnedWorktree(ctx context.Context, path, repoHint strin
 		item.SkipReason = "unknown_ownership"
 		return item
 	}
-	st, err := n.host.LocalStatus(ctx, path)
+	st, err := n.worktrees.LocalStatus(ctx, path)
 	if err != nil {
 		item.SkipReason = "inspection_failed"
 		return item
@@ -210,7 +210,7 @@ func (n *Service) ownedWorktreeOccupant(ctx context.Context, path string) string
 	if n.WorkspaceTerminalIn(path) {
 		return "worktree_terminal_open"
 	}
-	if busy, err := n.host.ProcessBusy(ctx, path); err != nil {
+	if busy, err := n.isProcessBusy(ctx, path); err != nil {
 		return "worktree_process_unobservable"
 	} else if busy {
 		return "worktree_busy_process"
@@ -288,7 +288,7 @@ func (n *Service) ReclaimOwnedWorktree(ctx context.Context, req repository.Recla
 	}
 	parentDir := filepath.Dir(inspected.Path)
 	before, measured := workspaceFreeBytes(parentDir)
-	removed, err := n.host.RemoveWorktree(ctx, inspected.Path)
+	removed, err := n.worktrees.RemoveWorktree(ctx, inspected.Path)
 	if err != nil || !removed.Removed {
 		res.SkipReason = "cleanup_failed"
 		return res, nil

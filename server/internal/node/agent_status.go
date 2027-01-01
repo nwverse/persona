@@ -5,6 +5,8 @@ import (
 	"os"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
@@ -76,7 +78,7 @@ func (c codexCLI) status(id string, a host.Agent, _ time.Time, _ *listRound) str
 const codexBlockedStaleGrace = 10 * time.Second
 
 // codexFreshWorking: how recently a Codex rollout must have had turn activity to override a stale host blocked status.
-const codexFreshWorking = 45 * time.Second
+const codexFreshWorking = codexhooks.FreshWorking
 
 // noteBlockedAt records when session id entered StatusBlocked (or clears it once it leaves), returning the entry time.
 func (n *Node) noteBlockedAt(id string, blocked bool, now time.Time) time.Time {
@@ -112,7 +114,7 @@ func (n *Node) codexRolloutWorkingOverBlocked(ctx context.Context, id, pane, pat
 	if _, t, err := n.codexPool.Owner(id); err == nil && t.Status() == proto.StatusBlocked {
 		return false
 	}
-	if n.cx.hasApproval(id) || n.cx.hasBlockingAsk(id, path) {
+	if n.questionBook.HasApproval(id) || n.questionBook.HasBlockingAsk(id, path) {
 		return false
 	}
 	if pane == "" || n.hosts == nil {
@@ -120,13 +122,13 @@ func (n *Node) codexRolloutWorkingOverBlocked(ctx context.Context, id, pane, pat
 	}
 	rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	text, err := n.dialogScreen(rctx, pane)
+	text, err := n.DialogScreen(rctx, pane)
 	if err != nil {
 		return false
 	}
 	if d := screen.ReadCodex(text); d.Approval != nil || d.Question != nil || d.View == screen.CodexTranscript {
 		if d.Approval != nil {
-			n.cx.setApproval(id, true)
+			n.questionBook.SetApproval(id, true)
 		}
 		return false
 	}
@@ -138,13 +140,13 @@ func (n *Node) claudeTranscriptWorkingOverBlocked(ctx context.Context, id string
 	if !claude.AdvancedPastBlock(m.turnOpen, m.turnClosed, m.turnActivityAt, m.lastTextAt, blockedSince, now) {
 		return false
 	}
-	if n.activeAskTable().Active(id) || n.approvalLedger().HasActive(id) || n.AllowDialog(id) != "" {
+	if n.flow.Asks().Active(id) || n.approvalLedger().HasActive(id) || n.AllowDialog(id) != "" {
 		return false
 	}
 	if a.PaneID != "" && n.hosts != nil {
 		rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		text, err := n.dialogScreen(rctx, a.PaneID)
+		text, err := n.DialogScreen(rctx, a.PaneID)
 		if err != nil || screen.ParseDialog(text) != nil || screen.Choosing(text) || n.claudeDialogOn(id, a, true) != "" {
 			return false
 		}
@@ -205,9 +207,9 @@ func (c claudeCLI) status(id string, a host.Agent, now time.Time, pass *listRoun
 	if hasFile && m.claudeTurn && !m.turnClosed && n.atRestOpen(id, a, m) {
 		return a.AgentStatus
 	}
-	if t, ok := n.hooks.Get(id); ok {
+	if t, ok := n.flow.Turns().Get(id); ok {
 		if t.Gone(processAlive) {
-			n.hooks.Forget(id) // a dead process' turn is over, and a reused pid is not it
+			n.flow.Turns().Forget(id) // a dead process' turn is over, and a reused pid is not it
 		} else {
 			switch t.Judge(spinner, claude.WaitingTitle(a.RawTitle), hasFile, mod, m.claudeTurn, m.turnClosed, now) {
 			case hooks.Working:
