@@ -254,10 +254,15 @@ func (s *Service) taskDirectionAndProject(ctx context.Context, t *PlanTask) (dir
 		},
 		func() string { return s.taskDirectionOf(ctx, t) },
 	)
-	// The policy match keys on the direction's stable id, not the conversation that currently leads it.
+	// Match rules on the direction's stable id; an ordinary/main conversation stays its own id (KeyOrRaw), while an
+	// identity read failure disables direction matching for this start rather than guessing.
 	if dirID != "" {
-		if fixed, err := s.supervisors(ctx).DirectionKey(ctx, dirID); err == nil {
-			dirID = fixed
+		key, err := s.supervisors(ctx).KeyOrRaw(ctx, dirID)
+		if err != nil {
+			s.logf("start defaults direction identities unavailable: %v", err)
+			dirID = ""
+		} else {
+			dirID = key
 		}
 	}
 	return

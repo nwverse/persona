@@ -90,6 +90,8 @@ func requireModelsPorts(base platform.Base, routes platform.Routes, sessions pla
 		portCheck{"FollowAcrossAgents", p.FollowAcrossAgents != nil},
 		portCheck{"IsDirectionLead", p.IsDirectionLead != nil},
 		portCheck{"DirectionLeads", p.DirectionLeads != nil},
+		portCheck{"DirectionKey", p.DirectionKey != nil},
+		portCheck{"DirectionLead", p.DirectionLead != nil},
 		portCheck{"DirectionPinPick", p.DirectionPinPick != nil},
 		portCheck{"WorkflowBudgetController", p.WorkflowBudgetController != nil},
 		portCheck{"OnWorkflowBudgetResumed", p.OnWorkflowBudgetResumed != nil},
@@ -238,16 +240,10 @@ func (h modelsHost) DirectionPinPick(ctx context.Context, machine, sid string) (
 }
 
 func (h modelsHost) DirectionKey(ctx context.Context, id string) (string, error) {
-	if h.modelsPorts.DirectionKey == nil {
-		return id, nil
-	}
 	return h.modelsPorts.DirectionKey(ctx, id)
 }
 
 func (h modelsHost) DirectionLead(ctx context.Context, key string) (string, bool) {
-	if h.modelsPorts.DirectionLead == nil {
-		return key, true
-	}
 	return h.modelsPorts.DirectionLead(ctx, key)
 }
 

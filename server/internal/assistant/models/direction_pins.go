@@ -41,21 +41,18 @@ func (c *Component) isDirectionLead(ctx context.Context, sid string) bool {
 
 // pinKey maps the conversation or fixed id a call names to the stable key the pin is stored under.
 func (c *Component) pinKey(ctx context.Context, dir string) (string, error) {
-	if identity, ok := c.directions.(DirectionIdentity); ok {
-		return identity.DirectionKey(ctx, dir)
+	if c.directions == nil {
+		return dir, nil
 	}
-	return dir, nil
+	return c.directions.DirectionKey(ctx, dir)
 }
 
-// pinLead answers the conversation to show for a stored key; without an identity port (unit fakes) the key is shown.
-func (c *Component) pinLead(ctx context.Context, key string) string {
-	if identity, ok := c.directions.(DirectionIdentity); ok {
-		if lead, ok := identity.DirectionLead(ctx, key); ok {
-			return lead
-		}
-		return ""
+// pinLead answers the current conversation to show for a stored key; false when it has no lead.
+func (c *Component) pinLead(ctx context.Context, key string) (string, bool) {
+	if c.directions == nil {
+		return key, true
 	}
-	return key
+	return c.directions.DirectionLead(ctx, key)
 }
 
 func (c *Component) readDirectionPins(ctx context.Context) (map[string]assistantwire.ModelDirectionPin, int64, error) {
@@ -244,9 +241,11 @@ func (c *Component) directionPinList(ctx context.Context) (assistantwire.ModelDi
 	out := assistantwire.ModelDirectionPins{Pins: []assistantwire.ModelDirectionPin{}}
 	for _, key := range slices.Sorted(maps.Keys(pins)) {
 		if pin := pins[key]; pin.Provider != "" {
-			lead := c.pinLead(ctx, key)
-			if lead == "" {
-				return assistantwire.ModelDirectionPins{}, errors.New("direction pin's lead is unknown")
+			lead, ok := c.pinLead(ctx, key)
+			if !ok || lead == "" {
+				// A stale pin whose direction no longer has a lead must not fail the whole page; skip and keep the row.
+				c.host.Logf("direction pin %s has no current lead; skipped in list", key)
+				continue
 			}
 			pin.DirectionID = wireids.SessionID(lead)
 			out.Pins = append(out.Pins, pin)
@@ -258,7 +257,8 @@ func (c *Component) directionPinList(ctx context.Context) (assistantwire.ModelDi
 			title, _, _ := c.switchAllConversation(ctx, "", id)
 			key, err := c.pinKey(ctx, id)
 			if err != nil {
-				return assistantwire.ModelDirectionPins{}, err
+				c.host.Logf("direction pin lead key %s: %v", id, err)
+				continue
 			}
 			out.Leads = append(out.Leads, assistantwire.ModelDirectionLead{DirectionID: wireids.SessionID(id), Title: cmp.Or(title, id),
 				Pinned: pins[key].Provider != ""})
@@ -355,9 +355,10 @@ func (s *switchAllPlan) planPins(ctx context.Context) (map[string]bool, error) {
 		return nil, err
 	}
 	pinned := map[string]bool{}
-	for key, pin := range pins {
-		lead := c.pinLead(ctx, key)
-		if lead == "" || pin.Provider == "" || !c.isDirectionLead(ctx, lead) {
+	for _, key := range slices.Sorted(maps.Keys(pins)) {
+		pin := pins[key]
+		lead, ok := c.pinLead(ctx, key)
+		if !ok || lead == "" || pin.Provider == "" || !c.isDirectionLead(ctx, lead) {
 			continue
 		}
 		pinned[lead] = true

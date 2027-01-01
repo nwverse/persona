@@ -196,11 +196,16 @@ func (s *Service) admissionMachineFacts(ctx context.Context, machineID string) (
 // direction's displayed name for a hand-written setting. A task's knowledge-base project stays as the fallback the
 // original gate shipped with, then the global DirectionCap. Nil and zero mean unlimited; only a positive value imposes
 // a limit. The in-flight count keeps matching the supervising conversation (directionCountLocked).
+// directionCapUnavailable is a fail-closed cap sentinel when the direction identities cannot be read: the start is
+// denied and stays queued rather than being admitted against an unknown key.
+const directionCapUnavailable = -1
+
 func (s *Service) directionCap(ctx context.Context, direction, project string, cfg AdmissionSettings) int {
 	name, _ := s.directionDisplayName(ctx, direction)
-	key := direction
-	if fixed, err := s.supervisors(ctx).DirectionKey(ctx, direction); err == nil {
-		key = fixed
+	key, err := s.supervisors(ctx).KeyOrRaw(ctx, direction)
+	if err != nil {
+		s.logf("direction cap identities unavailable for %q: %v", direction, err)
+		return directionCapUnavailable
 	}
 	return admissionline.DirectionCap(cfg, key, name, project)
 }
@@ -732,13 +737,23 @@ func (s *Service) placementViolationLocked(p *placement, machine, direction stri
 	if why := s.resourceLockViolationLocked(p, machine, lim.ResourceLock()); first == nil {
 		first = why
 	}
-	if direction != "" && lim.DirectionCap() > 0 {
-		running := s.directionCountLocked(direction) + s.admission.directionClaims[direction]
-		if running >= lim.DirectionCap() {
-			why := admissionline.Message("assistant-tasks.admission_direction_full", i18n.Args{"running": running, "limit": lim.DirectionCap()})
+	if direction != "" {
+		cap := lim.DirectionCap()
+		switch {
+		case cap == directionCapUnavailable:
+			why := admissionline.Message("assistant-tasks.admission_direction_full", i18n.Args{"running": 0, "limit": 0})
 			p.violation(machine, why)
 			if first == nil {
 				first = why
+			}
+		case cap > 0:
+			running := s.directionCountLocked(direction) + s.admission.directionClaims[direction]
+			if running >= cap {
+				why := admissionline.Message("assistant-tasks.admission_direction_full", i18n.Args{"running": running, "limit": cap})
+				p.violation(machine, why)
+				if first == nil {
+					first = why
+				}
 			}
 		}
 	}

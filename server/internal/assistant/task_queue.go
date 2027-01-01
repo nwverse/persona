@@ -447,6 +447,9 @@ func (s *Service) admissionLineClear(ctx context.Context, now time.Time, pt Plan
 			return true
 		}
 		lim := s.limitsForAt(ctx, now, pt.Machine, direction, pt.Project, cfg)
+		if lim.DirectionCap() == directionCapUnavailable {
+			return false
+		}
 		return admissionline.DirectionLineClear(s.directionInFlight(ctx, direction), lim.DirectionCap())
 	default:
 		if !placementrank.IsMachineResourceGateKey(q.Key) {

@@ -173,10 +173,12 @@ func (s *Service) visibleLedgerUserDecisions(ctx context.Context, machine, sessi
 		return assembled{}
 	}
 	now := time.Now().UTC()
-	// Decision tags carry the direction's stable id; match the direction this session currently leads.
-	sessionDirection := session
-	if key, err := s.supervisors(ctx).DirectionKey(ctx, session); err == nil && key != "" {
-		sessionDirection = key
+	// Decision tags carry the direction's stable id; match the direction this session currently leads. A failed
+	// identity read disables only the direction match (other session/todo matchers still apply), never the raw id.
+	sessionDirection, dirErr := s.supervisors(ctx).KeyOrRaw(ctx, session)
+	if dirErr != nil {
+		s.logf("leader memory direction identities unavailable: %v", dirErr)
+		sessionDirection = ""
 	}
 	todosLoaded := false
 	lookupTodo := func(id string) (Todo, bool) {

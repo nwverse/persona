@@ -317,7 +317,10 @@ func (s *Service) directionDeleted(ctx context.Context) (map[[2]string]bool, err
 // (the write's limit, with the book as records has it and the computers as look has them).
 func (s *Service) directionHeld(ctx context.Context, rules directionRules, records map[string]directionFiling, direction string,
 	except [2]string, look *directionLook) (int, error) {
-	records = s.directionRecordsForLeads(ctx, records)
+	records, err := s.directionRecordsForLeads(ctx, records)
+	if err != nil {
+		return 0, err
+	}
 	lead, _ := s.supervisors(ctx).DirectionLead(ctx, direction)
 	placed, err := s.directionPlacements(ctx, rules, records, func(d string) bool { return d == lead }, look)
 	if err != nil {

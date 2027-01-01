@@ -399,7 +399,10 @@ func TestACardDecisionTakesItsToDoProjectDirectionAndExpiry(t *testing.T) {
 			if !tc.noTodoInTheBookFor {
 				r.host.todos = map[string]todoRow{"todo-1": tc.todo}
 			}
-			projects, tags, expiresAt := r.c.cardDecisionScopeAndMeta(ctx, tc.ix)
+			projects, tags, expiresAt, scopeErr := r.c.cardDecisionScopeAndMeta(ctx, tc.ix)
+			if scopeErr != nil {
+				t.Fatal(scopeErr)
+			}
 			if !slices.Equal(projects, tc.projects) || !slices.Equal(tags, tc.tags) || !expiresAt.Equal(tc.expiresAt) {
 				t.Fatalf("got (%q, %q, %v), want (%q, %q, %v)", projects, tags, expiresAt, tc.projects, tc.tags, tc.expiresAt)
 			}

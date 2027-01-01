@@ -31,6 +31,7 @@ type rulebooksPorts struct {
 	IsLeader          func(ctx context.Context, id string) bool
 	DirectionProject  func(ctx context.Context, id string) (project string, open bool)
 	DirectionKey      func(ctx context.Context, id string) (string, error)
+	DirectionLead     func(ctx context.Context, key string) (string, bool)
 	EntriesReadAccess func(id string) (bool, bool)
 	EntriesChanged    func(ev assistantwire.AssistantEntriesChanged) error
 }
@@ -52,6 +53,8 @@ func NewRulebooks(base platform.Base, p RulebooksPorts) *rulebooks.Component {
 		portCheck{"OwnerReader", p.OwnerReader != nil},
 		portCheck{"IsLeader", p.IsLeader != nil},
 		portCheck{"DirectionProject", p.DirectionProject != nil},
+		portCheck{"DirectionKey", p.DirectionKey != nil},
+		portCheck{"DirectionLead", p.DirectionLead != nil},
 		portCheck{"EntriesReadAccess", p.EntriesReadAccess != nil},
 		portCheck{"EntriesChanged", p.EntriesChanged != nil},
 	)
@@ -112,10 +115,11 @@ func (h rulebooksHost) DirectionProject(ctx context.Context, id string) (project
 }
 
 func (h rulebooksHost) DirectionKey(ctx context.Context, id string) (string, error) {
-	if h.rulebooksPorts.DirectionKey == nil {
-		return id, nil
-	}
 	return h.rulebooksPorts.DirectionKey(ctx, id)
+}
+
+func (h rulebooksHost) DirectionLead(ctx context.Context, key string) (string, bool) {
+	return h.rulebooksPorts.DirectionLead(ctx, key)
 }
 
 func (h rulebooksHost) EntriesReadAccess(id string) (bool, bool) {

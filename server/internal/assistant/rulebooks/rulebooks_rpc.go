@@ -159,7 +159,8 @@ func (c *Component) rulebookWriterRole(ctx context.Context, cfg assistantwire.Ru
 			}
 		case strings.HasPrefix(role, "leader:") && leader:
 			want := strings.TrimPrefix(role, "leader:")
-			if want == session {
+			// Stored leader roles key on the direction's stable id; resolve this conversation once.
+			if key, err := c.host.DirectionKey(ctx, session); err == nil && key != "" && want == key {
 				return true
 			}
 			if p, _ := c.host.DirectionProject(ctx, session); p != "" && p == want {

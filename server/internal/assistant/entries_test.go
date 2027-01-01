@@ -251,7 +251,10 @@ func TestCardDecisionScopeAndMetaUnit(t *testing.T) {
 		{proto.Interaction{ID: "ix-3", MachineID: "server", SessionID: "conv_lead"}, []string{"天气-app"}, []string{"direction:conv_lead"}},
 	} {
 		c.ix.CreatedAt = createdAt
-		projects, tags, exp := s.entrySources().ScopeAndMetaForTest(ctx, c.ix)
+		projects, tags, exp, scopeErr := s.entrySources().ScopeAndMetaForTest(ctx, c.ix)
+		if scopeErr != nil {
+			t.Fatal(scopeErr)
+		}
 		if !slices.Equal(projects, c.projects) || !exp.Equal(createdAt.Add(s.entrySources().DecisionTTLForTest())) ||
 			slices.ContainsFunc(c.tags, func(tag string) bool { return !slices.Contains(tags, tag) }) {
 			t.Errorf("%s: meta = (%v, %v, %v), want projects %v, tags including %v, expiry %v", c.ix.ID, projects, tags, exp, c.projects, c.tags, createdAt.Add(s.entrySources().DecisionTTLForTest()))

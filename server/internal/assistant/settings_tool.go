@@ -2864,6 +2864,9 @@ func (s *Service) rulebooks() *rulebooks.Component {
 		DirectionKey: func(ctx context.Context, id string) (string, error) {
 			return s.supervisors(ctx).DirectionKey(ctx, id)
 		},
+		DirectionLead: func(ctx context.Context, key string) (string, bool) {
+			return s.supervisors(ctx).DirectionLead(ctx, key)
+		},
 		EntriesReadAccess: func(id string) (bool, bool) { return s.entries().ReadAccess(id) },
 		EntriesChanged:    s.rulebookEntriesChanged,
 	}).WithAdvisor(s.models(), s.directionLeadIDs, s.directionMachineNow, s.outwardReader)

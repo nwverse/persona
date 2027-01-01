@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -213,6 +214,8 @@ func (s *Service) fileDirectionSessionInput(ctx context.Context, in fileDirectio
 		}, nil
 	}
 	ask := directionAsk{key: [2]string{machine, sid}, target: in.Target, parents: map[string]string{}, spaceOK: true}
+	var identities supervisionstore.Identities
+	haveIdentities := false
 	if in.Target != nil {
 		list, listErr := s.sessions(ctx, machine)
 		ask.listErr = listErr
@@ -256,6 +259,7 @@ func (s *Service) fileDirectionSessionInput(ctx context.Context, in fileDirectio
 					status: http.StatusServiceUnavailable, code: "direction_unavailable", err: errDirectionUnavailable,
 				}, nil
 			}
+			identities, haveIdentities = ids, true
 			d := ids.Of(*in.Target)
 			fixed := directionidadapt.Store(d).ID
 			ask.target = &fixed
@@ -288,12 +292,23 @@ func (s *Service) fileDirectionSessionInput(ctx context.Context, in fileDirectio
 	}
 	out, refusal, err := s.fileDirectionSession(ctx, ask)
 	if err == nil && refusal == nil {
+		leadFor := func(fixed string) string {
+			if fixed == "" {
+				return ""
+			}
+			if haveIdentities {
+				lead, _ := identities.Lead(directionidadapt.Restore(directionidadapt.Record{ID: fixed}))
+				return lead
+			}
+			lead, _ := s.supervisors(ctx).DirectionLead(ctx, fixed)
+			return lead
+		}
 		if out.Direction != nil {
-			lead, _ := s.supervisors(ctx).DirectionLead(ctx, *out.Direction)
+			lead := leadFor(*out.Direction)
 			out.Direction = &lead
 		}
 		if out.Previous != nil {
-			lead, _ := s.supervisors(ctx).DirectionLead(ctx, *out.Previous)
+			lead := leadFor(*out.Previous)
 			out.Previous = &lead
 		}
 	}
@@ -333,16 +348,22 @@ func (s *Service) directionFilingExtensionGuard(ctx context.Context, machine, si
 			return &directionRefusal{status: http.StatusNotFound, code: "session_not_found", err: errDirectionSessionNotFound}
 		}
 	}
-	records, err := s.directionSessionRecords(ctx)
+	records, err := s.directionSessionRawRecords(ctx)
 	if err != nil {
 		return &directionRefusal{status: http.StatusServiceUnavailable, code: "direction_unavailable", err: errDirectionUnavailable}
 	}
 	if entry, ok := s.directionEntries(records)[[2]string{machine, sid}]; ok && entry.live() && entry.Direction != "" {
-		rec, known, ok := s.directions().Snapshot(ctx, entry.Direction)
-		if !ok {
+		// The book stores the fixed id; resolve the current lead for the space check. No lead means the direction can no
+		// longer be placed, but the archived session must stay hidden from extensions rather than be revealed.
+		lead, leadOK := s.supervisors(ctx).DirectionLead(ctx, entry.Direction)
+		if !leadOK {
+			return &directionRefusal{status: http.StatusNotFound, code: "session_not_found", err: errDirectionSessionNotFound}
+		}
+		rec, known, loaded := s.directions().Snapshot(ctx, lead)
+		if !loaded {
 			return &directionRefusal{status: http.StatusServiceUnavailable, code: "direction_unavailable", err: errDirectionUnavailable}
 		}
-		if s.directionHiddenFromExtension(ctx, entry.Direction, rec, known) {
+		if s.directionHiddenFromExtension(ctx, lead, rec, known) {
 			return &directionRefusal{status: http.StatusNotFound, code: "session_not_found", err: errDirectionSessionNotFound}
 		}
 	}
@@ -598,21 +619,31 @@ func (s *Service) directionSessionsLocked(ctx context.Context) bool {
 
 // directionSessionRecords returns a value copy: readers never hold or mutate the book's live map.
 func (s *Service) directionSessionRecords(ctx context.Context) (map[string]directionFiling, error) {
-	b := &s.directionFilings
-	b.mu.Lock()
-	if !s.directionSessionsLocked(ctx) {
-		b.mu.Unlock()
-		return nil, errors.New("direction sessions could not be read")
+	records, err := s.directionSessionRawRecords(ctx)
+	if err != nil {
+		return nil, err
 	}
-	records := directionRecordsOf(b.m)
-	b.mu.Unlock()
-	return s.directionRecordsForLeads(ctx, records), nil
+	return s.directionRecordsForLeads(ctx, records)
 }
 
-// directionRecordsForLeads presents stored fixed ids as the lead conversations placement and hidden checks key on.
-func (s *Service) directionRecordsForLeads(ctx context.Context, records map[string]directionFiling) map[string]directionFiling {
+// directionSessionRawRecords copies the book without mapping fixed ids to leads, for the extension guard that must
+// itself fail closed when a filed direction has no lead.
+func (s *Service) directionSessionRawRecords(ctx context.Context) (map[string]directionFiling, error) {
+	b := &s.directionFilings
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !s.directionSessionsLocked(ctx) {
+		return nil, errors.New("direction sessions could not be read")
+	}
+	return directionRecordsOf(b.m), nil
+}
+
+// directionRecordsForLeads presents stored fixed ids as the lead conversations placement keys on. A mapping read
+// failure is returned: the caller must not treat a fixed id as a conversation. An entry whose direction has no current
+// lead becomes "", so placement skips it.
+func (s *Service) directionRecordsForLeads(ctx context.Context, records map[string]directionFiling) (map[string]directionFiling, error) {
 	if len(records) == 0 {
-		return records
+		return records, nil
 	}
 	known := []string{}
 	for _, e := range records {
@@ -622,7 +653,7 @@ func (s *Service) directionRecordsForLeads(ctx context.Context, records map[stri
 	}
 	ids, err := s.supervisors(ctx).Identities(ctx, known)
 	if err != nil {
-		return records
+		return nil, err
 	}
 	leads := ids.LeadMap(known)
 	for k, e := range records {
@@ -631,7 +662,7 @@ func (s *Service) directionRecordsForLeads(ctx context.Context, records map[stri
 			records[k] = e
 		}
 	}
-	return records
+	return records, nil
 }
 
 func (s *Service) directionOrigins(ctx context.Context) (map[string]origins.Origin, error) {

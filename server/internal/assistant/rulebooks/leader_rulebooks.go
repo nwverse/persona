@@ -75,20 +75,15 @@ func (c *Component) LeaderSection(ctx context.Context, machine, session string, 
 	return prompts.RenderLeaderRulebooks(d)
 }
 
-// directionKey is the stable id the leader:<id> audience is stored against. Hosts without the mapping (unit fakes)
-// answer the conversation id, which is the fixed id before a handoff.
+// directionKey is the stable id the leader:<id> audience is stored against; "" when the mapping is unavailable so a
+// failed read matches no specific direction role (the generic leader role still applies).
 func (c *Component) directionKey(ctx context.Context, id string) string {
-	if id == "" {
+	key, err := c.host.DirectionKey(ctx, id)
+	if err != nil {
+		c.host.Logf("rulebooks direction identities unavailable: %v", err)
 		return ""
 	}
-	if h, ok := c.host.(interface {
-		DirectionKey(context.Context, string) (string, error)
-	}); ok {
-		if key, err := h.DirectionKey(ctx, id); err == nil && key != "" {
-			return key
-		}
-	}
-	return id
+	return key
 }
 
 // rulebookForLeader says whether audience a includes the direction key of the leader conversation in project. The

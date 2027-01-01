@@ -76,26 +76,24 @@ func interactionTodoID(ix proto.Interaction) string {
 	return ""
 }
 
-// directionTagOf names the direction id a scope value refers to, stored under the direction's stable id. Hosts without
-// the identity mapping (unit fakes) use the value as given, which is the fixed id before a handoff.
-func (c *Component) directionTagOf(ctx context.Context, id string) string {
+// directionTagOf names the direction stable id the tag stores; a mapping read failure is returned so the decision is
+// not written with a raw conversation id.
+func (c *Component) directionTagOf(ctx context.Context, id string) (string, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return ""
+		return "", nil
 	}
-	if h, ok := c.host.(interface {
-		DirectionKey(context.Context, string) (string, error)
-	}); ok {
-		key, err := h.DirectionKey(ctx, id)
-		if err != nil || strings.TrimSpace(key) == "" {
-			return ""
-		}
-		id = key
+	key, err := c.host.DirectionKey(ctx, id)
+	if err != nil {
+		return "", err
 	}
-	return DirectionTagPrefix + id
+	if strings.TrimSpace(key) == "" {
+		return "", nil
+	}
+	return DirectionTagPrefix + key, nil
 }
 
-func (c *Component) cardDecisionScopeAndMeta(ctx context.Context, ix proto.Interaction) (projects []string, tags []string, expiresAt time.Time) {
+func (c *Component) cardDecisionScopeAndMeta(ctx context.Context, ix proto.Interaction) (projects []string, tags []string, expiresAt time.Time, err error) {
 	addProject := func(slug string) {
 		slug = strings.TrimSpace(slug)
 		if slug != "" && !slices.Contains(projects, slug) {
@@ -109,22 +107,37 @@ func (c *Component) cardDecisionScopeAndMeta(ctx context.Context, ix proto.Inter
 		}
 	}
 
+	addDirectionTag := func(id string) error {
+		tag, err := c.directionTagOf(ctx, id)
+		if err != nil {
+			return err
+		}
+		addTag(tag)
+		return nil
+	}
+
 	todoID, project, supervisor, direction := c.host.CardTodoScope(ctx, interactionTodoID(ix), ix.MachineID, ix.SessionID)
 	if todoID != "" {
 		addTag(TodoTagPrefix + todoID)
 		addProject(project)
 		if sup := strings.TrimSpace(supervisor); sup != "" && c.host.IsLeader(ctx, sup) {
-			addTag(c.directionTagOf(ctx, sup))
+			if err := addDirectionTag(sup); err != nil {
+				return nil, nil, time.Time{}, err
+			}
 			if len(projects) == 0 {
 				slug, _ := c.host.LeaderBoundProject(ctx, sup)
 				addProject(slug)
 			}
 		} else if d := strings.TrimSpace(direction); d != "" {
-			addTag(c.directionTagOf(ctx, d))
+			if err := addDirectionTag(d); err != nil {
+				return nil, nil, time.Time{}, err
+			}
 		}
 	}
 	if c.host.IsLeader(ctx, ix.SessionID) {
-		addTag(c.directionTagOf(ctx, ix.SessionID))
+		if err := addDirectionTag(ix.SessionID); err != nil {
+			return nil, nil, time.Time{}, err
+		}
 		if len(projects) == 0 {
 			slug, _ := c.host.LeaderBoundProject(ctx, ix.SessionID)
 			addProject(slug)
@@ -138,7 +151,7 @@ func (c *Component) cardDecisionScopeAndMeta(ctx context.Context, ix proto.Inter
 	if !baseAt.IsZero() {
 		expiresAt = baseAt.UTC().Truncate(time.Microsecond).Add(cardDecisionDefaultTTL)
 	}
-	return projects, tags, expiresAt
+	return projects, tags, expiresAt, nil
 }
 
 // CardDecisions writes the owner's answers to question card ix, resolved as r with status, into the ledger as
@@ -187,7 +200,11 @@ func (c *Component) CardDecisions(ctx context.Context, ix proto.Interaction, r p
 				}
 			}
 		}
-		projects, tags, expiresAt := c.cardDecisionScopeAndMeta(ctx, ix)
+		projects, tags, expiresAt, err := c.cardDecisionScopeAndMeta(ctx, ix)
+		if err != nil {
+			// Leave the card unanswered so the existing resolution flow can retry; write nothing partial.
+			return err
+		}
 		e := proto.AssistantEntry{ID: proto.AssistantEntryID(entrySourceID("card", ix.MachineID, ix.ID, q.Question)), Type: "decision", Text: q.Question + ": " + answer, Quote: answer,
 			OriginSpace: c.entriesSourceSpace(ctx, ix.MachineID, ix.SessionID), Source: proto.AssistantEntrySource{Machine: ix.MachineID, Session: ix.SessionID, Card: proto.AssistantEntryCardID(ix.ID)}, Scope: proto.AssistantEntryScope{Executor: "system", Machine: []string{ix.MachineID}, Project: projects, Personal: true},
 			ExpiresAt: expiresAt, Tag: tags,

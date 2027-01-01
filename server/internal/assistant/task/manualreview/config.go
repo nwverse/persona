@@ -88,6 +88,7 @@ var (
 // caller leads: with no per-direction entry the identities are not read, so a mapping failure cannot block a dispatch
 // whose global mode alone decides.
 func Resolve(ctx context.Context, store Store, caller string, resolve DirectionResolver) (config, error) {
+	caller = strings.TrimSpace(caller)
 	doc, err := Document(ctx, store)
 	if err != nil {
 		return config{}, err

@@ -22,7 +22,10 @@ func (c *Component) CallerRoles(ctx context.Context, session string) []string {
 	if !open {
 		return nil
 	}
-	roles := []string{"leader", "leader:" + session}
+	roles := []string{"leader"}
+	if key, err := c.host.DirectionKey(ctx, session); err == nil && key != "" {
+		roles = append(roles, "leader:"+key)
+	}
 	if project != "" && project != session {
 		roles = append(roles, "leader:"+project)
 	}

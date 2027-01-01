@@ -15,7 +15,7 @@ import (
 
 // ScopeAndMetaForTest is the projects, the tags and the expiry a decision from card ix takes. The root's
 // TestCardDecisionScopeAndMetaUnit (entries_test.go) reads them.
-func (c *Component) ScopeAndMetaForTest(ctx context.Context, ix proto.Interaction) (projects, tags []string, expiresAt time.Time) {
+func (c *Component) ScopeAndMetaForTest(ctx context.Context, ix proto.Interaction) (projects, tags []string, expiresAt time.Time, err error) {
 	return c.cardDecisionScopeAndMeta(ctx, ix)
 }
 
