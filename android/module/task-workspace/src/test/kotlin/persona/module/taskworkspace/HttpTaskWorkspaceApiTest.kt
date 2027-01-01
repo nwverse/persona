@@ -584,6 +584,38 @@ class HttpTaskWorkspaceApiTest {
     }
 
     @Test
+    fun getTaskDetailUsesCoreTasksPathAndDecodesSummary() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                {
+                  "task": {
+                    "id": "t_closed",
+                    "manager": "assistant",
+                    "title": "Closed after release",
+                    "phase": "done",
+                    "updated_at": "2026-12-28T09:00:00Z",
+                    "notes": "",
+                    "created_at": "2026-12-01T00:00:00Z",
+                    "quiet": false
+                  },
+                  "criteria": [],
+                  "rounds": [],
+                  "decisions": []
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val detail = api.getTaskDetail("t_closed", manager = "work")
+        val request = server.takeRequest()
+        assertEquals("GET", request.method)
+        assertEquals("/api/v1/tasks/t_closed", requireNotNull(request.requestUrl).encodedPath)
+        assertEquals("work", request.getHeader("X-Persona-Manager"))
+        assertEquals("Closed after release", detail.task.summary.title.raw)
+    }
+
+    @Test
     fun getOkrOverviewUsesOverviewPathAndDecodesItems() = runTest {
         server.enqueue(
             MockResponse().setBody(

@@ -1005,6 +1005,11 @@ class TaskWorkspaceModel(
                     loading = !hasPrevious,
                     refreshing = hasPrevious,
                     unavailable = false,
+                    // A new snapshot generation invalidates on-demand task details too; in-flight
+                    // detail responses are dropped by the generation check after await.
+                    linkedTaskGeneration = prev.okr.linkedTaskGeneration + 1,
+                    linkedTaskDetails = emptyMap(),
+                    loadingLinkedTaskIds = emptySet(),
                 ),
             )
         }
@@ -1089,6 +1094,88 @@ class TaskWorkspaceModel(
 
     suspend fun refreshDirectionOkr() {
         loadDirectionOkr(directionId = _state.value.selectedDirectionId)
+    }
+
+    /**
+     * Lazily hydrates KR-linked tasks that are absent from the current workspace projection via
+     * the live Core task endpoint. Results are bound to (scope, direction, snapshot generation);
+     * any 403/404/error or stale response leaves the id unresolved so the UI keeps the
+     * non-interactive short-ID placeholder. Titles are never persisted beyond the in-memory state.
+     */
+    suspend fun loadLinkedTaskDetails(taskIds: List<String>) {
+        val cleanDir = _state.value.selectedDirectionId?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        if (_state.value.scopeKey != scopeId) return
+        val requestedIds = taskIds
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        if (requestedIds.isEmpty()) return
+
+        for (taskId in requestedIds) {
+            val start = _state.value.okr
+            if (start.directionId != cleanDir || _state.value.scopeKey != scopeId) return
+            val generation = start.linkedTaskGeneration
+            if (taskId in start.linkedTaskDetails || taskId in start.loadingLinkedTaskIds) continue
+            if (_state.value.taskSummaries[taskId] != null) continue
+
+            _state.update { prev ->
+                prev.copy(
+                    okr = prev.okr.copy(
+                        loadingLinkedTaskIds = prev.okr.loadingLinkedTaskIds + taskId,
+                    ),
+                )
+            }
+
+            val outcome = runWorkspaceCall { api.getTaskDetail(taskId, manager) }
+
+            val after = _state.value.okr
+            val current = _state.value
+            if (current.scopeKey != scopeId ||
+                current.selectedDirectionId != cleanDir ||
+                after.directionId != cleanDir ||
+                after.linkedTaskGeneration != generation
+            ) {
+                // Stale generation (refresh/direction/account switch): the new state already
+                // cleared loading and details, so do not write into it.
+                return
+            }
+
+            when (outcome) {
+                is TaskWorkspaceOutcome.Loaded -> {
+                    val summary = outcome.value.task.summary
+                    val title = summary.title.raw.trim()
+                    if (title.isEmpty()) {
+                        removeLinkedTaskLoading(taskId)
+                        continue
+                    }
+                    val linked = OkrLinkedTask(
+                        id = taskId,
+                        title = title,
+                        status = phaseStatus(summary.phase),
+                    )
+                    _state.update { prev ->
+                        val okr = prev.okr
+                        prev.copy(
+                            okr = okr.copy(
+                                linkedTaskDetails = okr.linkedTaskDetails + (taskId to linked),
+                                loadingLinkedTaskIds = okr.loadingLinkedTaskIds - taskId,
+                            ),
+                        )
+                    }
+                }
+                else -> removeLinkedTaskLoading(taskId)
+            }
+        }
+    }
+
+    private fun removeLinkedTaskLoading(taskId: String) {
+        _state.update { prev ->
+            prev.copy(
+                okr = prev.okr.copy(
+                    loadingLinkedTaskIds = prev.okr.loadingLinkedTaskIds - taskId,
+                ),
+            )
+        }
     }
 
     /** Loads the next older page of notes for one KR and merges by id. */

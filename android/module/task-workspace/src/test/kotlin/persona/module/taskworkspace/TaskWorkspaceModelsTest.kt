@@ -12,6 +12,9 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import persona.core.contracts.api.CoreTaskContent
+import persona.core.contracts.api.CoreTaskDetail
+import persona.core.contracts.api.CoreTaskDetailRow
 import persona.core.contracts.generated.ConversationID
 import persona.core.contracts.generated.CoreTaskPhase
 import persona.core.contracts.generated.TaskID
@@ -38,6 +41,7 @@ import persona.core.contracts.generated.TodoID
 import persona.core.contracts.generated.TodoRepositoryID
 import persona.core.hub.HubError
 import persona.core.hub.HubFailure
+import persona.core.designsystem.Status
 
 class TaskWorkspaceModelsTest {
     private fun summary(id: String, title: String, phase: CoreTaskPhase = CoreTaskPhase.Working) = TaskSummary(
@@ -318,6 +322,7 @@ class TaskWorkspaceModelsTest {
         okrEnabled: Boolean = true,
         metricsEnabled: Boolean = false,
         legacyChanged: Boolean = false,
+        linkedTaskIds: List<String> = listOf("task_a"),
         keyResults: List<OkrKeyResultWire> = listOf(
             OkrKeyResultWire(
                 id = "kr_1",
@@ -325,7 +330,7 @@ class TaskWorkspaceModelsTest {
                 scale = "0-100%",
                 status = "met",
                 criteria = listOf("Benchmark passes"),
-                linkedTaskIds = listOf("task_a"),
+                linkedTaskIds = linkedTaskIds,
             ),
         ),
         notes: Map<String, OkrNotePageWire> = mapOf(
@@ -741,7 +746,89 @@ class TaskWorkspaceModelsTest {
         assertEquals(listOf("n_1", "n_2"), ids)
         assertTrue("stale page must not merge", "late_1" !in ids)
     }
+
+    @Test
+    fun linkedTaskDetailHydratesTaskAbsentFromActiveMap() = runTest {
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ -> snapshotWire(dir, linkedTaskIds = listOf("t_closed")) },
+            taskDetail = { id, _ -> sampleTaskDetail(id, "Closed after release") },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.selectDirection("dir_1")
+
+        model.loadLinkedTaskDetails(listOf("t_closed"))
+
+        val linked = model.state.value.okr.linkedTaskDetails["t_closed"]
+        assertEquals("Closed after release", linked?.title)
+        assertEquals(Status.Muted, linked?.status)
+        assertTrue("loading cleared", "t_closed" !in model.state.value.okr.loadingLinkedTaskIds)
+    }
+
+    @Test
+    fun linkedTaskDetailFailureKeepsPlaceholderAndClearsLoading() = runTest {
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ -> snapshotWire(dir, linkedTaskIds = listOf("t_missing")) },
+            taskDetailFailure = HubFailure(
+                HubError.Server,
+                message = "not found",
+                status = 404,
+                code = "not_found",
+            ),
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.selectDirection("dir_1")
+
+        model.loadLinkedTaskDetails(listOf("t_missing"))
+
+        assertNull(model.state.value.okr.linkedTaskDetails["t_missing"])
+        assertTrue("loading cleared", "t_missing" !in model.state.value.okr.loadingLinkedTaskIds)
+    }
+
+    @Test
+    fun staleLinkedTaskDetailIsDiscardedAfterSnapshotRefresh() = runTest {
+        val gate = CompletableDeferred<CoreTaskDetail>()
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ -> snapshotWire(dir, linkedTaskIds = listOf("t_late")) },
+            taskDetail = { id, _ -> gate.await() },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.selectDirection("dir_1")
+
+        val job = async { model.loadLinkedTaskDetails(listOf("t_late")) }
+        testScheduler.runCurrent()
+        val generationBeforeRefresh = model.state.value.okr.linkedTaskGeneration
+        model.loadDirectionOkr("dir_1")
+        gate.complete(sampleTaskDetail("t_late", "Late title"))
+        job.join()
+
+        assertNull(model.state.value.okr.linkedTaskDetails["t_late"])
+        assertEquals(generationBeforeRefresh + 1, model.state.value.okr.linkedTaskGeneration)
+    }
 }
+
+private fun sampleTaskDetail(
+    id: String,
+    title: String,
+    phase: CoreTaskPhase = CoreTaskPhase.Done,
+): CoreTaskDetail = CoreTaskDetail(
+    task = CoreTaskDetailRow(
+        summary = TaskSummary(
+            id = TaskID(id),
+            manager = TaskManagerID("assistant"),
+            title = TaskTitle(title),
+            phase = phase,
+            updatedAt = "2026-12-15T08:00:00Z",
+        ),
+        content = CoreTaskContent(
+            notes = "",
+            createdAt = "2026-12-15T08:00:00Z",
+            quiet = false,
+        ),
+    ),
+    criteria = emptyList(),
+    rounds = emptyList(),
+    decisions = emptyList(),
+)
 
 internal class FakeTaskWorkspaceApi(
     var board: TodoBoardProjection = TodoBoardProjection(),
@@ -753,6 +840,8 @@ internal class FakeTaskWorkspaceApi(
     var overview: (suspend (String?) -> OkrOverviewResponseWire)? = null,
     var okrFailure: Throwable? = null,
     var overviewFailure: Throwable? = null,
+    var taskDetail: (suspend (String, String?) -> CoreTaskDetail)? = null,
+    var taskDetailFailure: Throwable? = null,
     var openTasks: TaskList = TaskList(
         tasks = emptyList(),
         counts = TaskListCounts(open = 0, closed = 0, needsYou = 0),
@@ -837,5 +926,10 @@ internal class FakeTaskWorkspaceApi(
     override suspend fun getOkrOverview(manager: String?): OkrOverviewResponseWire {
         overviewFailure?.let { throw it }
         return overview?.invoke(manager) ?: OkrOverviewResponseWire()
+    }
+
+    override suspend fun getTaskDetail(taskId: String, manager: String?): CoreTaskDetail {
+        taskDetailFailure?.let { throw it }
+        return taskDetail?.invoke(taskId, manager) ?: sampleTaskDetail(taskId, taskId)
     }
 }

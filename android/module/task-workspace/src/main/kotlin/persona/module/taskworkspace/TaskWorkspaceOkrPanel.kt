@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -50,7 +51,7 @@ import persona.core.designsystem.icons.PersonaIcons
  * current workspace task map at composition time and are never cached in OKR state, so a renamed
  * or deleted task always reflects the latest workspace projection.
  */
-internal data class OkrLinkedTask(
+data class OkrLinkedTask(
     val id: String,
     val title: String,
     val status: Status,
@@ -76,6 +77,7 @@ internal fun DirectionOkrBoardCard(
     onToggleKr: (String) -> Unit,
     onLoadMoreNotes: (String) -> Unit,
     onLoadMorePoints: (String) -> Unit,
+    onEnsureLinkedTasks: (List<String>) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val snapshot = okr.snapshot
@@ -156,6 +158,7 @@ internal fun DirectionOkrBoardCard(
                     onOpenTask = onOpenTask,
                     onToggleKr = onToggleKr,
                     onLoadMoreNotes = onLoadMoreNotes,
+                    onEnsureLinkedTasks = onEnsureLinkedTasks,
                 )
             }
 
@@ -235,6 +238,7 @@ private fun OkrKeyResultSection(
     onOpenTask: (String) -> Unit,
     onToggleKr: (String) -> Unit,
     onLoadMoreNotes: (String) -> Unit,
+    onEnsureLinkedTasks: (List<String>) -> Unit,
 ) {
     val palette = PersonaTheme.palette
     Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
@@ -262,6 +266,8 @@ private fun OkrKeyResultSection(
                     onOpenTask = onOpenTask,
                     onToggle = { onToggleKr(kr.id) },
                     onLoadMoreNotes = { onLoadMoreNotes(kr.id) },
+                    onEnsureLinkedTasks = onEnsureLinkedTasks,
+                    linkedTaskGeneration = okr.linkedTaskGeneration,
                 )
             }
         }
@@ -279,6 +285,8 @@ private fun OkrKeyResultRow(
     onOpenTask: (String) -> Unit,
     onToggle: () -> Unit,
     onLoadMoreNotes: () -> Unit,
+    onEnsureLinkedTasks: (List<String>) -> Unit,
+    linkedTaskGeneration: Long = 0L,
 ) {
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
@@ -334,6 +342,9 @@ private fun OkrKeyResultRow(
         }
 
         if (expanded) {
+            LaunchedEffect(kr.id, kr.linkedTaskIds, linkedTaskGeneration) {
+                onEnsureLinkedTasks(kr.linkedTaskIds)
+            }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()

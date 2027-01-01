@@ -842,6 +842,41 @@ class TaskWorkspaceUiAndShotsTest {
         rule.onNodeWithText("Recycler prefetch enabled.").assertIsDisplayed()
     }
 
+    @Config(sdk = [35], qualifiers = "en-w360dp-h1000dp-xhdpi")
+    @Test
+    fun linkedTasksRequestLazyDetailsAndRenderWhenHydrated() {
+        val ensureCalls = mutableListOf<List<String>>()
+        val missingId = "task_missing_12345678"
+        val hydrated = sampleOkrUiState().copy(
+            linkedTaskDetails = mapOf(
+                missingId to OkrLinkedTask(missingId, "Closed task title", Status.Muted),
+            ),
+        )
+        rule.setContent {
+            OkrShotHost(dark = false) {
+                DirectionOkrBoardCard(
+                    okr = hydrated,
+                    resolveTask = { id -> hydrated.linkedTaskDetails[id] },
+                    onOpenTask = {},
+                    onRefresh = {},
+                    onToggleKr = {},
+                    onLoadMoreNotes = {},
+                    onLoadMorePoints = {},
+                    onEnsureLinkedTasks = { ids -> ensureCalls += ids },
+                )
+            }
+        }
+
+        rule.onNodeWithTag("task-workspace-okr-kr-kr_startup").performClick()
+        rule.waitForIdle()
+        assertTrue(ensureCalls.any { missingId in it })
+
+        // The detail-backed row becomes a real clickable link; the placeholder disappears.
+        rule.onNodeWithText("Closed task title").assertIsDisplayed()
+        rule.onNodeWithTag("task-workspace-okr-task-$missingId").assertIsDisplayed()
+        rule.onNodeWithTag("task-workspace-okr-task-placeholder-$missingId").assertDoesNotExist()
+    }
+
     @Config(sdk = [35], qualifiers = "en-w360dp-h2400dp-xhdpi")
     @Test
     fun captureDirectionOkrLightDarkFullBoardShots() {

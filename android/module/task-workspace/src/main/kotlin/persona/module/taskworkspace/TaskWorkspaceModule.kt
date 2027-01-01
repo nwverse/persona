@@ -108,6 +108,9 @@ object TaskWorkspaceModule : PersonaModule {
             ) = live().getOkrPointsPage(directionId, metricId, cursor, limit, manager)
 
             override suspend fun getOkrOverview(manager: String?) = live().getOkrOverview(manager)
+
+            override suspend fun getTaskDetail(taskId: String, manager: String?) =
+                live().getTaskDetail(taskId, manager)
         },
     )
 

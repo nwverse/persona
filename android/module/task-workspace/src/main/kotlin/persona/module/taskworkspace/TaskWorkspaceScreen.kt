@@ -138,6 +138,7 @@ fun TaskWorkspaceScreen(
         onToggleKr = model::toggleKrExpanded,
         onLoadMoreNotes = { krId -> scope.launch { model.loadMoreKrNotes(krId) } },
         onLoadMorePoints = { metricId -> scope.launch { model.loadMoreMetricPoints(metricId) } },
+        onEnsureLinkedTasks = { taskIds -> scope.launch { model.loadLinkedTaskDetails(taskIds) } },
         modifier = modifier,
     )
 }
@@ -177,6 +178,7 @@ internal fun TaskWorkspaceContent(
     onToggleKr: (String) -> Unit = {},
     onLoadMoreNotes: (String) -> Unit = {},
     onLoadMorePoints: (String) -> Unit = {},
+    onEnsureLinkedTasks: (List<String>) -> Unit = {},
     initialFilterSheetOpen: Boolean = false,
     initialOrganizingTask: WorkspaceTaskCard? = null,
     initialOrganizeTool: OrganizeTool = OrganizeTool.Direction,
@@ -190,11 +192,26 @@ internal fun TaskWorkspaceContent(
             TaskWorkspaceProjection.buildOpenTaskCards(board, state.taskSummaries, state.directions)
         } ?: LinkedHashMap()
     }
-    // Resolve linked-task titles and status from the current workspace projection only; OKR state
-    // never stores titles. Unhydrated board entries (raw ID fallback) fail closed to a placeholder
-    // instead of rendering a clickable id, and deleted/unauthorized tasks are absent.
-    val okrTaskResolver: (String) -> OkrLinkedTask? = remember(openCardsById, state.taskSummaries) {
-        { taskId -> resolveOkrLinkedTask(taskId, openCardsById, state.taskSummaries) }
+    // Resolve linked-task titles and status from the current workspace projection, then from
+    // lazily fetched live details. OKR state never persists titles; unresolved ids fail closed.
+    val okrTaskResolver: (String) -> OkrLinkedTask? = remember(
+        openCardsById,
+        state.taskSummaries,
+        state.okr.linkedTaskDetails,
+    ) {
+        { taskId ->
+            resolveOkrLinkedTask(
+                taskId,
+                openCardsById,
+                state.taskSummaries,
+                state.okr.linkedTaskDetails,
+            )
+        }
+    }
+    // Only fetch ids missing from every known source; the model deduplicates in-flight ids.
+    val ensureOkrLinkedTasks: (List<String>) -> Unit = { taskIds ->
+        val missing = taskIds.distinct().filter { id -> okrTaskResolver(id) == null }
+        if (missing.isNotEmpty()) onEnsureLinkedTasks(missing)
     }
     val directionOptions = remember(state.effectiveBoard, state.directions) {
         TaskWorkspaceProjection.buildDirectionOptions(state.effectiveBoard, state.directions)
@@ -374,6 +391,7 @@ internal fun TaskWorkspaceContent(
                         onToggleKr = onToggleKr,
                         onLoadMoreNotes = onLoadMoreNotes,
                         onLoadMorePoints = onLoadMorePoints,
+                        onEnsureLinkedTasks = ensureOkrLinkedTasks,
                         okrTaskResolver = okrTaskResolver,
                     )
                 }
@@ -537,6 +555,7 @@ internal fun resolveOkrLinkedTask(
     taskId: String,
     cards: Map<String, WorkspaceTaskCard>,
     summaries: Map<String, TaskSummary>,
+    details: Map<String, OkrLinkedTask> = emptyMap(),
 ): OkrLinkedTask? {
     val card = cards[taskId]
     val summary = summaries[taskId]
@@ -544,11 +563,15 @@ internal fun resolveOkrLinkedTask(
         card.title.takeIf { it.isNotBlank() }
     } else {
         summary?.title?.raw?.trim()?.takeIf { it.isNotEmpty() }
-    } ?: return null
-    val status = card?.let { bucketStatus(it.bucket) }
-        ?: summary?.let { phaseStatus(it.phase) }
-        ?: Status.Unknown
-    return OkrLinkedTask(id = taskId, title = title, status = status)
+    }
+    if (title != null) {
+        val status = card?.let { bucketStatus(it.bucket) }
+            ?: summary?.let { phaseStatus(it.phase) }
+            ?: Status.Unknown
+        return OkrLinkedTask(id = taskId, title = title, status = status)
+    }
+    // Lazy live detail only resolves after a successful fetch; pending/failed ids stay null.
+    return details[taskId]
 }
 
 private fun readGroupingPref(context: Context): WorkspaceGrouping {

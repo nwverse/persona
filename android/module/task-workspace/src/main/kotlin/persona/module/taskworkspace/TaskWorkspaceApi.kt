@@ -11,6 +11,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import persona.core.contracts.api.CoreTaskDetail
 import persona.core.contracts.generated.TaskList
 import persona.core.contracts.generated.TodoBoardProjection
 import persona.core.hub.HubError
@@ -130,6 +131,9 @@ interface TaskWorkspaceApi {
 
     /** Cross-direction OKR overview for the all-directions board state. */
     suspend fun getOkrOverview(manager: String? = null): OkrOverviewResponseWire
+
+    /** Live Core task detail used to hydrate a KR-linked task missing from the workspace map. */
+    suspend fun getTaskDetail(taskId: String, manager: String? = null): CoreTaskDetail
 }
 
 class HttpTaskWorkspaceApi(
@@ -271,6 +275,16 @@ class HttpTaskWorkspaceApi(
             .build()
         val body = execute(requestBuilder(url, manager).get().build())
         return decode { TaskWorkspaceJson.decodeFromString(TaskList.serializer(), body) }
+    }
+
+    override suspend fun getTaskDetail(taskId: String, manager: String?): CoreTaskDetail {
+        val cleanTaskId = cleanSegment(taskId, "task id")
+        val url = base.newBuilder()
+            .addPathSegments(CORE_TASKS_PATH)
+            .addPathSegment(cleanTaskId)
+            .build()
+        val body = execute(requestBuilder(url, manager).get().build())
+        return decode { TaskWorkspaceJson.decodeFromString(CoreTaskDetail.serializer(), body) }
     }
 
     override suspend fun reorganize(request: WorkspaceReorganizeRequest, manager: String?): WorkspaceReorganizeResult {

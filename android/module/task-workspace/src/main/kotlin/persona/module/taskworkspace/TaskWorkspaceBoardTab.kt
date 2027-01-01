@@ -80,6 +80,7 @@ internal fun LazyListScope.taskWorkspaceBoardItems(
     onToggleKr: (String) -> Unit = {},
     onLoadMoreNotes: (String) -> Unit = {},
     onLoadMorePoints: (String) -> Unit = {},
+    onEnsureLinkedTasks: (List<String>) -> Unit = {},
     okrTaskResolver: (String) -> OkrLinkedTask? = { null },
 ) {
     val board = state.effectiveBoard ?: return
@@ -157,6 +158,7 @@ internal fun LazyListScope.taskWorkspaceBoardItems(
                     onToggleKr = onToggleKr,
                     onLoadMoreNotes = onLoadMoreNotes,
                     onLoadMorePoints = onLoadMorePoints,
+                    onEnsureLinkedTasks = onEnsureLinkedTasks,
                 )
             }
         }
