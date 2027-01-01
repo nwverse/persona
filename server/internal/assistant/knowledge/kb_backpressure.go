@@ -51,16 +51,14 @@ type kbResourceSample struct {
 	cores      int
 }
 
-// high reports a sample that should restrict new background work. Any current foreground pool waiter is enough: the
-// foreground pool is the one interactive calls use. IO PSI full means all tasks on the machine are stalled on IO;
-// some is broader and gets a higher threshold. Load average covers platforms without PSI.
-func (s kbResourceSample) high() bool {
-	if s.fgWaiting > 0 {
-		return true
-	}
-	if s.fgMax > 0 && s.fgAcquired >= s.fgMax {
-		return true
-	}
+// foregroundHigh reports foreground DB pool contention. Unlike ambient host load or IO PSI,
+// foreground pool saturation directly stalls interactive requests and never bypasses yield.
+func (s kbResourceSample) foregroundHigh() bool {
+	return s.fgWaiting > 0 || (s.fgMax > 0 && s.fgAcquired >= s.fgMax)
+}
+
+// hostHigh reports ambient host IO PSI or CPU load pressure.
+func (s kbResourceSample) hostHigh() bool {
 	if s.ioFull10 >= kbIOFull10High || s.ioSome10 >= kbIOSome10High {
 		return true
 	}
@@ -70,15 +68,23 @@ func (s kbResourceSample) high() bool {
 	return false
 }
 
+// high reports a sample that should restrict new background work. Any current foreground pool waiter is enough: the
+// foreground pool is the one interactive calls use. IO PSI full means all tasks on the machine are stalled on IO;
+// some is broader and gets a higher threshold. Load average covers platforms without PSI.
+func (s kbResourceSample) high() bool {
+	return s.foregroundHigh() || s.hostHigh()
+}
+
 // kbPressurePolicy is the gate's decision for one round.
 type kbPressurePolicy struct {
-	interactive bool          // a KB read or search happened recently
-	pressured   bool          // a high resource sample is still held
-	restricted  bool          // busy, or still inside the stable-quiet recovery window
-	heavyLimit  int           // maximum heavy lanes running at once
-	indexEvery  time.Duration // periodic full-scan interval
-	yieldIndex  bool          // an index run must not start or continue now
-	reason      string        // sanitized reason for a state-change log
+	interactive         bool          // a KB read or search happened recently
+	foregroundPressured bool          // foreground DB pool waiting/saturation is still held
+	pressured           bool          // a high resource sample is still held
+	restricted          bool          // busy, or still inside the stable-quiet recovery window
+	heavyLimit          int           // maximum heavy lanes running at once
+	indexEvery          time.Duration // periodic full-scan interval
+	yieldIndex          bool          // an index run must not start or continue now
+	reason              string        // sanitized reason for a state-change log
 }
 
 // kbPressureGate owns the hysteresis state. Its zero value is usable; tests call observe with synthetic samples and
@@ -87,6 +93,7 @@ type kbPressureGate struct {
 	mu sync.Mutex
 
 	sample func() kbResourceSample
+	now    func() time.Time // time.Now; tests set their own
 
 	sampledAt  time.Time
 	last       kbResourceSample
@@ -94,10 +101,18 @@ type kbPressureGate struct {
 	appliedSeq uint64
 
 	highUntil       time.Time
+	fgHighUntil     time.Time
 	restricted      bool
 	quietSince      time.Time
 	lastForeground  time.Time
 	lastLoggedState bool // the last restricted state written to the log
+}
+
+func (g *kbPressureGate) clock() time.Time {
+	if g.now != nil {
+		return g.now()
+	}
+	return time.Now()
 }
 
 // noteInteraction records a foreground KB read. It is deliberately separate from the resource sample so a search
@@ -132,6 +147,9 @@ func (g *kbPressureGate) observe(now time.Time, s kbResourceSample) kbPressurePo
 func (g *kbPressureGate) evaluateLocked(now time.Time, lastSearch time.Time) kbPressurePolicy {
 	if g.sampleSeq != g.appliedSeq {
 		g.appliedSeq = g.sampleSeq
+		if g.last.foregroundHigh() {
+			g.fgHighUntil = now.Add(kbPressureHold)
+		}
 		if g.last.high() {
 			g.highUntil = now.Add(kbPressureHold)
 			g.restricted = true
@@ -139,6 +157,7 @@ func (g *kbPressureGate) evaluateLocked(now time.Time, lastSearch time.Time) kbP
 		}
 	}
 	pressured := now.Before(g.highUntil)
+	fgPressured := pressured && now.Before(g.fgHighUntil)
 	recentSearch := !lastSearch.IsZero() && now.Sub(lastSearch) < kbForegroundQuiet
 	interactive := recentSearch || !g.lastForeground.IsZero() && now.Sub(g.lastForeground) < kbForegroundQuiet
 	if interactive {
@@ -156,12 +175,13 @@ func (g *kbPressureGate) evaluateLocked(now time.Time, lastSearch time.Time) kbP
 		}
 	}
 	p := kbPressurePolicy{
-		interactive: interactive,
-		pressured:   pressured,
-		restricted:  g.restricted,
-		heavyLimit:  kbHeavyLaneNormal,
-		indexEvery:  kbIndexEvery,
-		yieldIndex:  busy,
+		interactive:         interactive,
+		foregroundPressured: fgPressured,
+		pressured:           pressured,
+		restricted:          g.restricted,
+		heavyLimit:          kbHeavyLaneNormal,
+		indexEvery:          kbIndexEvery,
+		yieldIndex:          busy,
 	}
 	if g.restricted {
 		p.heavyLimit = kbHeavyLaneBusy
@@ -258,13 +278,96 @@ func (c *Component) kbPolicy(e *kb.Engine) kbPressurePolicy {
 	if e != nil {
 		last = e.LastSearchAt()
 	}
-	p := c.kbPressure.policy(time.Now(), last)
+	p := c.kbPressure.policy(c.kbPressure.clock(), last)
 	var logf func(string, ...any)
 	if c.host != nil {
 		logf = c.host.Logf
 	}
 	c.kbPressure.logTransition(logf, p)
 	return p
+}
+
+// kbIndexHostPressureState tracks per-run ambient host-pressure wait budget across all yield points
+// of a single background index update. When override is true (either admitted at kbHeavyDiskPressureMax
+// before start, or promoted mid-run after waiting kbHeavyDiskPressureMax under ambient host pressure),
+// waitForKBBackground stops blocking on ambient host load/IO PSI while continuing to yield immediately
+// to active foreground searches, recent foreground reads, foreground DB pool saturation, and memorypurge.
+type kbIndexHostPressureState struct {
+	mu       sync.Mutex
+	override bool
+	waited   time.Duration
+}
+
+type kbIndexHostPressureKey struct{}
+
+func withKBIndexHostPressureState(ctx context.Context, override bool) context.Context {
+	return context.WithValue(ctx, kbIndexHostPressureKey{}, &kbIndexHostPressureState{override: override})
+}
+
+func kbIndexHostPressureStateFrom(ctx context.Context) *kbIndexHostPressureState {
+	st, _ := ctx.Value(kbIndexHostPressureKey{}).(*kbIndexHostPressureState)
+	return st
+}
+
+func (s *kbIndexHostPressureState) isOverride() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.override
+}
+
+// recordWait adds an ambient host-pressure wait interval and reports whether the per-run cap has been reached.
+func (s *kbIndexHostPressureState) recordWait(d time.Duration) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if d > 0 {
+		s.waited += d
+	}
+	if s.waited >= kbHeavyDiskPressureMax {
+		s.override = true
+	}
+	return s.override
+}
+
+// shouldYieldKBBackground reports whether an in-flight background job must pause at a yield point.
+// Active foreground searches, recent foreground KB reads, and foreground DB pool saturation always
+// yield. Ambient host load/IO PSI yields unless the run's anti-starvation override is active or the
+// accumulated ambient wait (per-run when carrying kbIndexHostPressureState, else for this wait call)
+// has reached kbHeavyDiskPressureMax.
+func (c *Component) shouldYieldKBBackground(ctx context.Context, e *kb.Engine, p kbPressurePolicy, hostWaitSince *time.Time) bool {
+	if e.SearchActive() || p.interactive || p.foregroundPressured {
+		*hostWaitSince = time.Time{}
+		return true
+	}
+	if !p.yieldIndex {
+		*hostWaitSince = time.Time{}
+		return false
+	}
+	st := kbIndexHostPressureStateFrom(ctx)
+	if st.isOverride() {
+		return false
+	}
+	now := c.kbPressure.clock()
+	if hostWaitSince.IsZero() {
+		*hostWaitSince = now
+		return true
+	}
+	elapsed := now.Sub(*hostWaitSince)
+	if st != nil {
+		if elapsed > 0 {
+			*hostWaitSince = now
+			if st.recordWait(elapsed) {
+				return false
+			}
+		}
+		return true
+	}
+	return elapsed < kbHeavyDiskPressureMax
 }
 
 // waitForKBBackground blocks an index run while a search is active or the base is under pressure. It is called only at
@@ -283,6 +386,7 @@ func (c *Component) waitForKBBackground(ctx context.Context, e *kb.Engine) error
 		}
 		return err
 	}
+	var hostWaitSince time.Time
 	for {
 		if err := ctx.Err(); err != nil {
 			return finish(err)
@@ -295,7 +399,7 @@ func (c *Component) waitForKBBackground(ctx context.Context, e *kb.Engine) error
 			revision = next
 		}
 		p := c.kbPolicy(e)
-		if !p.yieldIndex && !e.SearchActive() {
+		if !c.shouldYieldKBBackground(ctx, e, p, &hostWaitSince) {
 			return finish(nil)
 		}
 		if resume == nil {
