@@ -8,11 +8,9 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromJsonElement
-import kotlinx.serialization.json.jsonPrimitive
-import persona.core.contracts.JsonCodec
-import persona.core.domain.FixtureReader
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -21,10 +19,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import persona.core.contracts.GroupKeys
 import persona.core.contracts.Interaction
+import persona.core.contracts.JsonCodec
 import persona.core.contracts.Session
 import persona.core.contracts.SessionBot
 import persona.core.contracts.api.HubPreferenceSet
 import persona.core.contracts.withAgentViews
+import persona.core.domain.FixtureReader
 import persona.core.domain.inbox.InboxBar
 import persona.core.domain.inbox.InboxGroup
 import persona.core.domain.inbox.InboxInteraction
@@ -195,6 +195,32 @@ class ShadowProjectionAdaptersTest {
             assertEquals(1, events.last().compared)
             assertEquals(0, events.last().failures)
             assertEquals(0, events.last().mismatches)
+        }
+    }
+
+    @Test fun everyAcceptedPrefixIsFifoAndReportsEachDropExactlyOnce() {
+        for (capacity in 1..4) for (submitted in 1..6) {
+            val release = CountDownLatch(1)
+            val events = mutableListOf<ProjectionDiagnostic>()
+            val worker = ShadowProjectionWorker(capacity) { events.add(it) }
+            worker.use {
+                try {
+                    repeat(submitted) { index ->
+                        worker.submit(ProjectionKind.InboxList, index) {
+                            check(release.await(10, TimeUnit.SECONDS))
+                            ProjectionRule.Match
+                        }
+                    }
+                } finally { release.countDown() }
+                worker.awaitIdle()
+                worker.awaitIdle()
+                val accepted = minOf(capacity, submitted)
+                assertEquals((0 until accepted).toList(), events.map { it.records })
+                assertEquals(submitted - accepted, events.last().dropped)
+                assertEquals(accepted, events.last().compared)
+            }
+            worker.submit(ProjectionKind.InboxBar, 0) { error("closed worker must not run") }
+            assertEquals(minOf(capacity, submitted), events.size)
         }
     }
 

@@ -39,7 +39,7 @@ internal class ShadowProjectionWorker(
     private var mismatches = 0
     private var skipped = 0
     private var failures = 0
-    var last: ProjectionDiagnostic? = null
+    @Volatile var last: ProjectionDiagnostic? = null
         private set
 
     @Synchronized fun submit(domain: ProjectionKind, records: Int, compare: () -> ProjectionRule) {
