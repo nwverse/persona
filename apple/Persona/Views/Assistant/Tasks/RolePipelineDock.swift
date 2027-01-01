@@ -396,7 +396,7 @@ nonisolated enum RolePipelineDockLogic {
     /// Whether the pipeline already has a conversation scope home (origin, direction, supervisor or conversation link).
     static func hasScopeHome(_ todo: TodoItem) -> Bool {
         nonEmpty(todo.origin) != nil || nonEmpty(todo.effectiveDirectionID) != nil || nonEmpty(todo.directionID) != nil
-            || nonEmpty(todo.supervision?.supervisor) != nil
+            || nonEmpty(todo.supervision?.supervisor) != nil || nonEmpty(todo.linkedConversationID) != nil
     }
 
     /// Whether the task's own decision is directly the owner's (a review or a decision-shaped ask), the web's

@@ -961,6 +961,30 @@ struct NeedsYouU8ContractTests {
         #expect(ActionTrayContent(liveEntries).count(.needsYou) == 1)
     }
 
+    @Test func conversationLinkIsAScopeHomeOnlyWhenNonBlank() throws {
+        var linkedWire: [String: Any] = [
+            "id": "linked",
+            "title": "Linked pipeline",
+            "created_at": Self.at,
+            "updated_at": Self.at,
+            "conversation_id": Self.d1,
+            "role_pipeline": rolePipelineJSON(),
+        ]
+        let linked = try decodeTodo(linkedWire)
+        #expect(linked.origin == nil && linked.directionID == nil && linked.effectiveDirectionID == nil)
+        #expect(linked.supervision == nil)
+        #expect(RolePipelineDockLogic.hasScopeHome(linked))
+        #expect(!RolePipelineDockLogic.dockOwnsCount(linked, liveAsk: false))
+
+        linkedWire["id"] = "blank-linked"
+        linkedWire["conversation_id"] = "   "
+        let blank = try decodeTodo(linkedWire)
+        #expect(blank.origin == nil && blank.directionID == nil && blank.effectiveDirectionID == nil)
+        #expect(blank.supervision == nil)
+        #expect(!RolePipelineDockLogic.hasScopeHome(blank))
+        #expect(RolePipelineDockLogic.dockOwnsCount(blank, liveAsk: false))
+    }
+
     @Test func visibleWaitingParentCarriesChildAndParkedParentDoesNot() throws {
         var parent = plainTodo("parent")
         parent.ask = TodoAsk(outcome: "decide", verdict: "Choose", askedAt: Self.at, question: "Choose one")
