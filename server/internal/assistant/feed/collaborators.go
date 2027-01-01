@@ -6,10 +6,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -19,7 +17,7 @@ type collaborators struct {
 	scheduleOf       func() *schedule.Component
 	memory           *Memory
 	plans            *records.Plans
-	managerIDOf      func() string
+	isAssistantRow   func(proto.Session) bool
 	cardDoneAt       CardDoneAt
 }
 
@@ -39,10 +37,11 @@ type Option func(*Component)
 // construction time without routing them through Host:
 //   - visibility: read-only extension visibility guard (nil fails closed for space, conversation, and to-do checks).
 //   - logicalHistoryOf: *logicalhistory.Component for offline logical-row detection, space resolution,
-//     and historical-branch feed filtering (nil fails closed on visibility/space checks).
+//     and historical-branch feed filtering (nil fails closed on visibility, space, and archived-feed checks).
 //   - scheduleOf: *schedule.Component for routine-to-conversation lookup (nil fails closed).
 //   - memory and plans: the storeless feed.Memory and *records.Plans backing in-memory feed window reads.
-//   - managerIDOf: dynamic reader of the assistant manager's id (empty string when unset).
+//   - isAssistantRow: root predicate deciding whether a session row is one of this manager's assistant
+//     conversations or a meeting room (nil fails closed as false).
 //   - cardDoneAt: read-only inbox completion lookup for projecting send/filing timestamps onto message cards.
 func WithCollaborators(
 	visibility ExtensionVisibility,
@@ -50,7 +49,7 @@ func WithCollaborators(
 	scheduleOf func() *schedule.Component,
 	memory *Memory,
 	plans *records.Plans,
-	managerIDOf func() string,
+	isAssistantRow func(proto.Session) bool,
 	cardDoneAt CardDoneAt,
 ) Option {
 	return func(c *Component) {
@@ -60,7 +59,7 @@ func WithCollaborators(
 			scheduleOf:       scheduleOf,
 			memory:           memory,
 			plans:            plans,
-			managerIDOf:      managerIDOf,
+			isAssistantRow:   isAssistantRow,
 			cardDoneAt:       cardDoneAt,
 		}
 	}
@@ -80,22 +79,19 @@ func (s *Component) schedule() *schedule.Component {
 	return s.deps.scheduleOf()
 }
 
-func (s *Component) managerID() string {
-	if s.deps.managerIDOf == nil {
-		return ""
-	}
-	return s.deps.managerIDOf()
-}
-
 // isAssistantRow reports whether c is one of this manager's assistant conversations (or a meeting room).
+// Fails closed (false) when unwired.
 func (s *Component) isAssistantRow(c proto.Session) bool {
-	return !c.IsAgentIntroduced() && (c.Assistant || c.PaneID == "" && c.Cwd != "" && (identity.IsAssistantDirOf(c.Cwd, s.managerID()) || sessionauth.IsMeetingRoomCwd(c.Cwd) || c.Origin == sessionauth.OriginMeeting))
+	if s.deps.isAssistantRow == nil {
+		return false
+	}
+	return s.deps.isAssistantRow(c)
 }
 
 // assistantRow reports whether c is one of this manager's assistant conversations and whether it is an
-// offline logical placeholder with no physical directory or space. When logicalHistory is unwired, it
-// fails closed by treating rows as non-assistant / offline so an extension cannot pass the early allow
-// shortcut in HiddenFromExtension.
+// offline logical placeholder with no physical directory or space. When isAssistantRow or logicalHistory
+// is unwired, it fails closed (assistant=false) so an extension cannot pass the early allow shortcut in
+// HiddenFromExtension.
 func (s *Component) assistantRow(c proto.Session) (assistant, offline bool) {
 	if s.hooks.assistantRow != nil {
 		return s.hooks.assistantRow(c)
@@ -129,13 +125,14 @@ func (s *Component) logicalRowSpace(ctx context.Context, row proto.Session) (spa
 }
 
 // archivedFeed drops cards attributed to committed historical branches of conversation.
+// Fails closed (returns nil) when logicalHistory is unwired so historical-branch cards cannot leak.
 func (s *Component) archivedFeed(ctx context.Context, conversation string, items []assistantwire.FeedItem) []assistantwire.FeedItem {
 	if s.hooks.archivedFeed != nil {
 		return s.hooks.archivedFeed(ctx, conversation, items)
 	}
 	lh := s.logicalHistory()
 	if lh == nil {
-		return items
+		return nil
 	}
 	return lh.FilterArchivedFeed(ctx, conversation, items)
 }

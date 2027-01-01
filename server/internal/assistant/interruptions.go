@@ -428,7 +428,7 @@ func feedOf(s *Service) *feed.Component {
 		s.schedule,
 		&s.tasks.memory,
 		&s.tasks.planBook,
-		func() string { return s.id },
+		s.isAssistantRow,
 		s.inboxCardDoneAt,
 	))
 }

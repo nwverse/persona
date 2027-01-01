@@ -254,12 +254,22 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 			if got, err := c.TextTold(h.said)(ctx, assistantwire.ExtensionText{Text: "Plan a trip"}); err != nil || got.Told {
 				t.Fatalf("TextTold with nil visibility = %+v (%v), want Told=false", got, err)
 			}
+			if c.isAssistantRow(proto.Session{SessionID: "listed", Assistant: true}) {
+				t.Fatal("isAssistantRow must fail closed (false) when unwired")
+			}
 			assistant, offline := c.assistantRow(proto.Session{SessionID: "listed", Assistant: true})
-			if assistant || !offline {
-				t.Fatalf("assistantRow without logicalHistory = (%v, %v), want (false, true)", assistant, offline)
+			if assistant || offline {
+				t.Fatalf("assistantRow without isAssistantRow = (%v, %v), want (false, false)", assistant, offline)
 			}
 			if sp, known, off := c.logicalRowSpace(ctx, proto.Session{SessionID: "listed", Assistant: true}); sp != "" || known || !off {
 				t.Fatalf("logicalRowSpace without logicalHistory = (%q, %v, %v), want (\"\", false, true)", sp, known, off)
+			}
+			sampleItems := []assistantwire.FeedItem{card("archived-1", feedNotice, "", at, map[string]string{"text": "historical branch"})}
+			if got := c.archivedFeed(ctx, "conv-shown", sampleItems); len(got) != 0 {
+				t.Fatalf("archivedFeed without logicalHistory = %v, want empty (fail closed)", ids(got))
+			}
+			if got := c.shown(ctx, "conv-shown", sampleItems); len(got) != 0 {
+				t.Fatalf("shown without logicalHistory = %v, want empty (fail closed)", ids(got))
 			}
 			if sessions, ok := c.routineSessions(ctx); ok || len(sessions) != 0 {
 				t.Fatalf("routineSessions without schedule = (%v, %v), want (empty, false)", sessions, ok)
@@ -276,15 +286,23 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 		})
 	}
 
-	// Visibility wired, but logicalHistory and schedule nil: logical placeholder space and routine-scoped briefs
-	// must still fail closed rather than allowing access.
+	// Visibility and isAssistantRow wired, but logicalHistory and schedule nil: logical placeholder space,
+	// archived-branch filtering, early assistant-row shortcut, and routine-scoped briefs must all fail closed.
 	t.Run("nil logicalHistory and schedule with visibility wired", func(t *testing.T) {
-		c := New(h, WithCollaborators(h, nil, nil, nil, nil, nil, nil))
+		allowAssistant := func(proto.Session) bool { return true }
+		c := New(h, WithCollaborators(h, nil, nil, nil, nil, allowAssistant, nil))
+		assistant, offline := c.assistantRow(proto.Session{SessionID: "listed", Assistant: true})
+		if assistant || !offline {
+			t.Fatalf("assistantRow with isAssistantRow wired and nil logicalHistory = (%v, %v), want (false, true)", assistant, offline)
+		}
+		if got := c.archivedFeed(ctx, "conv-shown", []assistantwire.FeedItem{card("h1", feedNotice, "", at, nil)}); len(got) != 0 {
+			t.Fatalf("archivedFeed with nil logicalHistory leaked %v", ids(got))
+		}
 		// Listed assistant row cannot use the early allow shortcut when logicalHistory is nil, and unknown space stays hidden.
 		hNoSpace := memoryHost(t)
 		hNoSpace.machines = map[string]string{"listed": "mac"}
 		hNoSpace.SetSessions("mac", proto.Session{MachineID: "mac", SessionID: "listed", Assistant: true, Cwd: "/work/a"})
-		cNoSpace := New(hNoSpace, WithCollaborators(hNoSpace, nil, nil, nil, nil, nil, nil))
+		cNoSpace := New(hNoSpace, WithCollaborators(hNoSpace, nil, nil, nil, nil, allowAssistant, nil))
 		if !cNoSpace.HiddenFromExtension(ctx, "listed") {
 			t.Fatal("HiddenFromExtension must not take early assistant-row allow shortcut when logicalHistory is nil")
 		}
