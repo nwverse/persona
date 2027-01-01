@@ -76,37 +76,69 @@ internal class ShadowDeepLinksAdapter(
     // Kotlin decodes once and keeps the first query value. Rust also checks nested escapes, conflicting
     // hub hints and unsafe schemes. Do not treat differences in those policies as route comparisons.
     private fun comparable(url: String, local: HubLinks.Result): Boolean {
-        val uri = try { URI(url.trim()) } catch (_: java.net.URISyntaxException) { return false }
+        if (url != url.trim() || url.contains("%25")) return false
+        val uri = try { URI(url) } catch (_: java.net.URISyntaxException) { return false }
         val scheme = uri.scheme?.lowercase()
-        if (scheme in setOf("javascript", "file", "data", "vbscript") || url.contains("%25")) return false
-        if (scheme in ProtocolCompatibility.appSchemes && uri.host.isNullOrEmpty()) return false
+        if (scheme in setOf("javascript", "file", "data", "vbscript")) return false
+        val app = scheme in ProtocolCompatibility.appSchemes
+        if (app && uri.host.isNullOrEmpty()) return false
         if ((scheme == "http" || scheme == "https") && (uri.host.isNullOrEmpty() || uri.port == 0 || uri.port > 65535)) return false
-        val path = uri.path.orEmpty()
-        if (path.any { it == '\\' || it.isISOControl() || it == '�' } || path.split('/').any { it == "." || it == ".." }) return false
-        val query = try {
-            uri.rawQuery.orEmpty().split('&', limit = MAX_PROJECTION_RECORDS + 1).map {
-                URLDecoder.decode(it.substringBefore('='), "UTF-8")
+        val query = parameters(uri) ?: return false
+        // The older app spelling wraps a single path and its own query. Keep the two scopes separate.
+        if (app && uri.host.equals("open", true) && uri.path.isNullOrEmpty()) {
+            query["route"]?.let { route ->
+                val inner = try { URI(route) } catch (_: java.net.URISyntaxException) { return false }
+                if (inner.isAbsolute || inner.rawAuthority != null || !route.startsWith('/')) return false
+                return sharedRoute(inner, parameters(inner) ?: return false, local)
+            }
+            if ("machine" in query || "session" in query) {
+                return listOf("machine", "session").all { name ->
+                    val id = query[name].orEmpty()
+                    id.isNotBlank() && id != "." && id != ".." && '/' !in id && '\\' !in id
+                }
+            }
+        }
+        return sharedRoute(uri, query, local)
+    }
+
+    private fun parameters(uri: URI): Map<String, String>? {
+        val parts = uri.rawQuery.orEmpty().split('&', limit = MAX_PROJECTION_RECORDS + 1)
+        if (parts.size > MAX_PROJECTION_RECORDS || uri.query.orEmpty().any { it.isISOControl() || it == '�' }) return null
+        val query = mutableMapOf<String, String>()
+        try {
+            for (part in parts) {
+                val key = URLDecoder.decode(part.substringBefore('='), "UTF-8")
+                if (key in query) return null
+                query[key] = URLDecoder.decode(part.substringAfter('=', ""), "UTF-8")
             }
         } catch (_: IllegalArgumentException) {
-            return false
+            return null
         }
-        if (query.size > MAX_PROJECTION_RECORDS || query.count { it == "hub" } > 1 ||
-            query.count { it == "route" } > 1 || query.count { it == "manager" } > 1 ||
-            uri.query.orEmpty().any { it.isISOControl() || it == '�' }) return false
-        // The shared Settings parser can retain a path owner and a conflicting query owner. Android
-        // has no second owner field, and can reject these paths before resolving a destination.
-        val settings = uri.host.equals("settings", true) || "/settings/" in path || "/settings/" in uri.query.orEmpty()
-        if (settings && ('@' in path || '@' in uri.query.orEmpty())) return false
-        // The Android router aliases /tasks to /todos, translates integration tokens into specific
-        // screens, and drops calendar hints on its ordinary To-do list. Those are not shared page tuples.
+        return query
+    }
+
+    private fun sharedRoute(uri: URI, query: Map<String, String>, local: HubLinks.Result): Boolean {
+        val path = uri.path.orEmpty()
+        val parts = path.split('/', limit = MAX_PROJECTION_RECORDS + 1)
+        if (parts.size > MAX_PROJECTION_RECORDS || path.any { it == '\\' || it.isISOControl() || it == '�' } ||
+            parts.any { it == "." || it == ".." }) return false
         val key = ((local as? HubLinks.Result.Page)?.page as? HubPage.Screen)?.key
-        if (key is TodoDetailRoute && "tasks" in path.split('/')) return false
+        // Android retains an old place link, aliases /tasks to /todos and drops calendar hints on the list.
+        if ((key == AgentsRoute && "t" in parts) || (key is TodoDetailRoute && "tasks" in parts)) return false
         if (key == TodosRoute && ("mode" in query || "date" in query)) return false
-        if (key == SettingsRoute && ("manager" in query || uri.query.orEmpty().split('&').any { it == "tab=plugins" || it == "tab=avatar" })) return false
-        if (key is SettingsPageRoute && ("manager" in query || "integration" in query)) return false
-        if ((key is ChannelRoute && "manager" in query) || (key is ExtensionUiRoute && (key.manager != null || "settings" in path.split('/')))) return false
-        if (uri.host.equals("open", true) && path.isEmpty() && ("machine" in query || "session" in query) &&
-            ("machine" !in query || "session" !in query || '/' in uri.query.orEmpty())) return false
+        if (key is ExtensionUiRoute && (key.manager != null || "subscriptions" in parts || "settings" in parts)) return false
+        // Only these Settings paths map to the same tuple. Android can reject an owner-qualified path
+        // outright or translate an integration token to a specific screen, and has no second owner field.
+        val legacy = uri.scheme?.lowercase() in ProtocolCompatibility.appSchemes && uri.host.equals("settings", true)
+        if (legacy || "settings" in parts) {
+            if ('@' in path || "integration" in query || "plugin" in query || query["tab"] in
+                setOf("plugins", "avatar", "messaging", "shortcuts", "sources")) return false
+            if ("manager" in query && (key == SettingsRoute || key is SettingsPageRoute || key is ChannelRoute)) return false
+            val tail = if (legacy) path.trim('/') else path.substringAfterLast("/settings/", "").trimEnd('/')
+            return tail.isEmpty() || tail == "sent" || tail == "integrations" ||
+                (legacy && tail.startsWith("extensions/") && key is ExtensionRoute) ||
+                (tail.startsWith("integrations/-market/") && key is ExtensionCatalogRoute)
+        }
         return true
     }
 

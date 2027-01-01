@@ -534,7 +534,13 @@ class ShadowProjectionAdaptersTest {
         val urls = listOf("persona://open/overview", "persona://open/inbox?view=history", "persona://open/%252e%252e/todos",
             "persona://open/agents?hub=hub-private&hub=other", "persona://open?session=x", "file:///private",
             "persona://open/todos?mode=day", "persona://open/settings?tab=plugins",
-            "persona://open/agents?%ZZ=1", "persona://open/agents?a%=1", "persona://open/agents?%C3=1")
+            "persona://open/agents?%ZZ=1", "persona://open/agents?a%=1", "persona://open/agents?%C3=1",
+            "persona://open/t/m/space/slot", "persona://open/subscriptions", "persona://open/tasks/id",
+            "persona://open/settings?tab=messaging", "persona://open/settings?tab=shortcuts",
+            "persona://open/settings?tab=extensions&plugin=item", "persona://open/settings?tab=integrations&integration=ext:item",
+            "persona://open/settings/integrations/-sent", "persona://open/settings/connectors/demo",
+            "persona://open?route=%2Fsettings%2Fconnectors%40work", "persona://open?route=%2Fsubscriptions",
+            "persona://open?machine=m&session=", "persona://open?machine=m&session=..", " persona://open/agents ")
         val owners = File(System.getProperty("persona.repo.root"), "spec/fixtures/deep-links/owner-paths.json")
         val ownerCases = Json.parseToJsonElement(owners.readText()).jsonObject.getValue("parse").jsonArray
         assertEquals(12, ownerCases.size)
