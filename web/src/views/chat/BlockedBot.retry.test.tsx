@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { personalAgentDraftKey, type AgentSession } from "../../lib/agents";
 import { handleUnauthorized, setToken } from "../../lib/api";
 import { checkRow, resetBotBlockedForTests } from "../../lib/bot-blocked";
-import { again, botNews, shut, shutChanged } from "../../lib/bot-shut";
+import { again, botNews, bots, shut, shutChanged } from "../../lib/bot-shut";
 import { storedPageDraft, storePageDraft } from "../../lib/drafts";
 import { exactSession } from "../../lib/runtime-session";
 import { getSession, reset } from "../../lib/store";
@@ -227,7 +227,8 @@ describe("a chat whose bot is open again", () => {
 
 describe("a chat that only a refusal closed, so that nobody knows whose it is", () => {
   const page = <DeletedConversation mid="m1" sid="side" />;
-  const untouched = () => expect([notice(), shut.get(CHAT), getSession("m1", "side")]).toEqual([1, "!", undefined]);
+  /** Whose it is, the answer says all the same, which counts while that bot is blocked. */
+  const untouched = () => expect([notice(), shut.get(CHAT), getSession("m1", "side")]).toEqual([1, bots.has("m1/b1") ? "!m1/b1" : "!", undefined]);
   beforeEach(async () => {
     botNews({ refused: "/sessions/m1/side/items" });
     await draw(page);
@@ -265,6 +266,76 @@ describe("a chat that only a refusal closed, so that nobody knows whose it is", 
     await of(LOOKUP)[0].answer(found(chat()));
     untouched();
     expect(count(LOOKUP)).toBe(times);
+  });
+});
+
+// the block can have come after the read was sent, or before it: either way its end is newer than an answer that still says it
+const ENDED = [["came and went", [row(true), row()]], ["was there and went", [row()]]] as const;
+describe.each(ENDED)("an answer that says a block is on, of a bot that nobody knew it to be of, when that block %s meanwhile", (how, news) => {
+  const before = async () => { if (how === "was there and went") await tell({ rows: [row(true, TWIN)] }); };
+  const meanwhile = async () => { for (const { bot } of news) await tell({ rows: [row(bot!.blocked, TWIN)] }); };
+
+  it("leaves a chat that waits waiting, and has it asked for anew by itself", async () => {
+    await before();
+    shut.set(CHAT, "!"); // as after a reload: that it waits is kept, whose it is is not
+    again.add(CHAT);
+    await draw(<DeletedConversation mid="m1" sid="side" />);
+    expect(count(LOOKUP)).toBe(1);
+    await meanwhile();
+    await of(LOOKUP)[0].answer(found(chat(true)));
+    expect([notice(), again.has(CHAT), shut.get(CHAT), getSession("m1", "side"), count(LOOKUP)]).toEqual([1, true, "!", undefined, 2]);
+    await of(LOOKUP)[1].answer(found(chat()));
+    expect([notice(), shut.has(CHAT), count(LOOKUP)]).toEqual([0, false, 2]);
+  });
+
+  it("does not block the bot again, nor close a chat of it that is open, and the row's next try opens it", async () => {
+    await before();
+    await tell({ refused: `/agents/sessions/${encodeURIComponent(ID)}/messages` });
+    await draw(<AgentConversation id={ID} />);
+    await tryAgain();
+    await meanwhile();
+    await tell({ chats: [chat()] });
+    await of(ROW)[0].answer({ session: row(true) });
+    expect([notice(), bots.has("m1/b1"), shut.has(CHAT), shut.get(ID), button().disabled]).toEqual([1, false, false, "!", false]);
+    await tryAgain();
+    expect(count(ROW)).toBe(2);
+    await of(ROW)[1].answer({ session: row() });
+    expect([notice(), count(`${ROW}/messages`)]).toEqual([0, 1]);
+  });
+
+  it("counts for nothing in a try that asks for the row first: the chat that waits is asked for all the same", async () => {
+    await before();
+    await tell({ refused: `/agents/sessions/${encodeURIComponent(ID)}/messages` });
+    shut.set(CHAT, "!");
+    again.add(CHAT);
+    await draw(<BlockedBot mid="m1" sid="side" row={ID} />);
+    await meanwhile();
+    await of(ROW)[0].answer({ session: row(true) });
+    expect([bots.has("m1/b1"), again.has(CHAT), count(LOOKUP)]).toEqual([false, true, 1]);
+  });
+});
+
+describe("an answer that names a bot whose block is still on", () => {
+  it.each([["says so", true], ["is from before it", false]])("closes the chat that waited with its bot, whose end has it asked for, when that %s", async (_, blocked) => {
+    shut.set(CHAT, "!");
+    again.add(CHAT);
+    await draw(<DeletedConversation mid="m1" sid="side" />);
+    await tell({ rows: [row(true)] });
+    await of(LOOKUP)[0].answer(found(chat(blocked)));
+    expect([notice(), again.has(CHAT), shut.get(CHAT), count(LOOKUP)]).toEqual([1, false, "!m1/b1", 1]);
+    await tell({ rows: [row()] });
+    expect(count(LOOKUP)).toBe(2);
+    await of(LOOKUP)[1].answer(found(chat()));
+    expect(notice()).toBe(0);
+  });
+
+  it("is the first word of that block: the bot is blocked with its chats", async () => {
+    await tell({ refused: `/agents/sessions/${encodeURIComponent(ID)}/messages` }, { chats: [chat()] });
+    await draw(<AgentConversation id={ID} />);
+    await tryAgain();
+    await tell({ rows: [row(true, "bot_b:endpoint", "b2")] }, { rows: [row(false, "bot_b:endpoint", "b2")] }); // another bot's block came and went
+    await of(ROW)[0].answer({ session: row(true) });
+    expect([notice(), bots.has("m1/b1"), shut.has(CHAT)]).toEqual([1, true, true]);
   });
 });
 

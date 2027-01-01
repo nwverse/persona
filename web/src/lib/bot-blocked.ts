@@ -34,10 +34,10 @@ const keyOf = (a: string, b: string) => `${a}/${b}`;
 /** Whether what is shut is a bot's row, not a chat: no id of such a row has a slash in it. */
 export const isRow = (what: string) => !what.includes("/");
 
-/** A read that can open what is shut. `said`: the bots that were said to be blocked since it was sent, as it can be its answer that says
- *  which bot a row is of. `refused`: what made it void is that the hub refuses this very read, and no newer word (noteRefused). */
+/** A read that can open what is shut. `said`: the bots of which a block (true), or no more than the end of one, was told since it was sent,
+ *  as it can be its answer that says which bot a row is of. `refused`: what made it void is that the hub refuses this very read, and no newer word (noteRefused). */
 class Ask extends AbortController {
-  said = new Set<string>();
+  said = new Map<string, boolean>();
   refused?: boolean;
   done?: Promise<boolean>;
 }
@@ -51,12 +51,14 @@ function drop(what: string, from = [asks, checks]) {
 }
 /** The bot that what is read there is of, "" while nobody knows. */
 const botAt = (what: string) => rowOf.get(what) ?? botIn(shut.get(what));
+/** Whether an answer that names the bot is older than what was said of it: an open one than a block, a blocked one than the end of a block. */
+const isLate = (said: Ask["said"], key: string, blocked?: boolean) => (blocked ? said.has(key) && !bots.has(key) : said.get(key));
 /** Reads a row or a chat, once for all who ask while that is out, and has `tell` hear the answer. What comes meanwhile and is newer, as
  *  word of a block, makes it void (drop): it tells nothing, this says false, and who asks after that asks anew. So does who asks after a
- *  block that nobody knows to be of another bot. A failure says nothing, nor does a refusal of the read itself: neither makes it void. */
-function check<T>(what: string, read: (signal: AbortSignal) => Promise<T>, tell: (answer: T, said: Set<string>) => boolean, reads = checks): Promise<boolean> {
-  const out = reads.get(what);
-  if (out && (!out.said.size || botAt(what))) return out.done!;
+ *  block, or its end, that nobody knows to be of another bot. A failure says nothing, nor does a refusal of the read itself: neither makes it void. */
+function check<T>(what: string, read: (signal: AbortSignal) => Promise<T>, tell: (answer: T, said: Ask["said"]) => boolean, reads = checks): Promise<boolean> {
+  const out = reads.get(what), bot = botAt(what);
+  if (out && !(bot ? out.said.has(bot) : out.said.size)) return out.done!;
   drop(what, [reads]);
   const ask = new Ask(), over = () => reads.get(what) === ask && reads.delete(what);
   reads.set(what, ask);
@@ -68,14 +70,18 @@ function check<T>(what: string, read: (signal: AbortSignal) => Promise<T>, tell:
 /** A bot's row, by its id. */
 export const checkRow = (id: string, reads?: typeof asks) => check(id, (signal) => api<{ session: AgentSession }>(`/agents/sessions/${enc(id)}`, { signal, dedupe: false }), ({ session }, said) => {
   const { bot } = session;
-  if (!bot?.blocked && bot?.botId && said.has(keyOf(bot.machineId, bot.botId))) return false;
+  if (bot?.botId && isLate(said, keyOf(bot.machineId, bot.botId), bot.blocked)) return false;
   if (session.id === id) botNews({ rows: [session] });
   return true;
 }, reads);
-/** A chat's own row. Of one that waits (`again`) and whose bot was blocked and opened meanwhile, this says false as well. */
+/** A chat's own row. One that waits (`again`) is to be asked for anew where this says false: its bot is open, the answer is from before. */
 export const checkChat = (mid: string, sid: string) => check(keyOf(mid, sid), (signal) => exactSession(mid, sid, signal, undefined, "fresh"), (row, said) => {
   const bot = row?.bot, key = bot ? keyOf(mid, bot.id) : "";
-  if (!bot?.blocked && said.has(key)) return bots.has(key);
+  if (isLate(said, key, bot?.blocked)) {
+    // all that it says is whose the chat is. Where that bot is blocked, so is the chat, and the end of it has the chat asked for
+    if (bots.has(key)) botNews({ chats: [{ ...row!, bot: { ...bot!, blocked: true } }] });
+    return bots.has(key);
+  }
   if (row) { botNews({ chats: [row] }); applyCompleteSessions([row]); }
   return true;
 });
@@ -329,6 +335,7 @@ function listChanged(): boolean {
 /** The bot is open again: its rows, and the chats that a list had before that. Its other chats wait for a list that has them. */
 function reopen(bot: string): boolean {
   if (!bots.delete(bot)) return false;
+  for (const reads of [asks, checks]) for (const { said } of reads.values()) if (!said.has(bot)) said.set(bot, false);
   for (const [what, of] of [...shut]) {
     if (botIn(of) !== bot) continue;
     if (!isRow(what) && !back.has(what)) wait(what);
@@ -358,7 +365,7 @@ function noteRows(rows: Extract<BotNews, { rows: unknown }>["rows"]) {
       changed = close(id, key, !key) || changed;
       if (!key) continue;
       for (const reads of [asks, checks]) for (const [what, ask] of reads) {
-        ask.said.add(key);
+        ask.said.set(key, true);
         if (botAt(what) === key) drop(what);
       }
       for (const [what, of] of shut) {
