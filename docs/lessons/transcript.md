@@ -503,6 +503,9 @@ A view that fetches once per id cannot recover when the store puts the same id b
 
 ## Structural tool-input clipping must count its own marker (#2907)
 
+- Count bytes in the reader's own encoding (#52736). For example `1e20` costs four bytes on the incoming wire but
+  21 after `JSON.stringify`. A line separator costs three bytes in the SDK and six in Go. Check entire outputs from
+  both readers; a matching kept count alone can hide a wrong original size in the note.
 - A size-indexed clip pass must include the appended marker, its root comma and every change in the omission counts before
   deciding to stop. Excluding the marker makes an exactly full result cross the budget only when the final JSON is encoded.
   Keep the marker as a fixed root suffix: ordinary tail removal would otherwise delete it when the root is the widest object.

@@ -226,7 +226,7 @@ func (c *Component) escalateFailure(ctx context.Context, h LauncherFallbackHost,
 	body := i18n.T(lang, "assistant-schedule.fallback_escalated_text", i18n.Args{"title": title, "task": t.ID, "run": run.ID,
 		"why": why, "error": textfmt.Clip(strings.TrimSpace(text), fallbackErrorMax)})
 	if main, known := c.host.KnownMain(ctx); known && main != "" {
-		if _, kept := c.host.KeepNoticeLater(main, cardScheduleFailed, title, body); !kept {
+		if _, kept := c.keepNoticeLater(main, cardScheduleFailed, title, body); !kept {
 			c.host.Logf("task %s run %s: escalation not kept for the main conversation", t.ID, run.ID)
 		}
 	}
