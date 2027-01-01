@@ -174,6 +174,8 @@ func (e *Engine) organizeNewGroup(slug string, o TopicOrganize, writer string, l
 	}
 	call := organizeCall{writer: writer, lock: lock && writer != PipelineWriter, dryRun: o.DryRun, pending: o.Pending, now: now.UTC()}
 	s := e.Store
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	s.topicMu.Lock()

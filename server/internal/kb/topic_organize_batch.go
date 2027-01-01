@@ -33,6 +33,8 @@ func (e *Engine) ConfirmTopicBatch(slug string, id TopicBatchID, now time.Time) 
 	}
 	now = now.UTC()
 	s := e.Store
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	s.topicMu.Lock()
@@ -243,6 +245,8 @@ func (e *Engine) RejectTopicBatch(slug string, id TopicBatchID, now time.Time) (
 	}
 	now = now.UTC()
 	s := e.Store
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	s.topicMu.Lock()
@@ -283,6 +287,8 @@ func (e *Engine) UndoTopicBatch(slug string, id TopicBatchID, by string, now tim
 	}
 	now = now.UTC()
 	s := e.Store
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	s.topicMu.Lock()

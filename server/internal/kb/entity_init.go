@@ -123,6 +123,8 @@ func (e *Engine) ensureUserPerson(id string, update UserUpdate) error {
 		return err
 	}
 	store := e.Store
+	store.enterContextDefer()
+	defer store.leaveContextDefer()
 	store.personMu.Lock()
 	defer store.personMu.Unlock()
 	person, exists, err := store.PersonStrict(id)

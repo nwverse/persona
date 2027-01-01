@@ -2291,18 +2291,20 @@ codecs or external context indexing without embedding vendor SDKs in Persona Cor
   with opaque `KeyScope` tags (`ScopePersonal = "personal"` and `SharedKeyScope(groupID)` producing `"shared:<group_id>"`).
   The default `IdentityBlobCodec` (and an unset `nil` codec) keeps the unchanged plaintext fast path with zero extra
   allocation or format change. Use `NewStoreWithOptions` or `OpenReadOnlyWithOptions` with `WithBlobCodec` so startup
-  ingest/recording recovery and read-only metadata validation use the codec from the start. When configured, core entity
-  metadata (`meta.json`, `<id>.json`) and summaries (`summary.md`) are sealed before atomic temp-file replacement and
-  opened on read with deterministic AAD (`kb/v1/<kind>/<id>/<file>`). Any `Seal` or `Open` error fails closed without
-  corrupting or overwriting existing files.
+  ingest/recording recovery and read-only metadata validation use the codec from the start, and
+  `Store.SearchAgentBackground` or `SearchAgentBackgroundWithOptions` when searching background excerpts in a sealed
+  archive. When configured, core entity metadata (`meta.json`, `<id>.json`) and summaries (`summary.md`) are sealed
+  before atomic temp-file replacement and opened on read with deterministic AAD (`kb/v1/<kind>/<id>/<file>`). Any
+  `Seal` or `Open` error fails closed without corrupting or overwriting existing files.
 - **`ContextBackend` (`WithContextBackend`, `Store.SetContextBackend`, `Store.SearchExternalContext`)**: defines
   post-commit mutation callbacks (`PutEntity(ctx, EntityEnvelope)` and `DeleteEntity(ctx, EntityRef)`) and federated
   external retrieval (`SearchContext(ctx, ContextQuery)` returning `[]ContextHit`), with closed `ContextEntityKind`
   values, per-kind `ContextEntityID` validation (`ParseEntityRef`, `ContextQuery.Validate`), and `NoopContextBackend`
   (and unset `nil`) as the zero-overhead default. All `PutEntity` and `DeleteEntity` callbacks run strictly *after*
-  local atomic file commits and *after* every `Store` lock (including outer `applyMu`, `ingestMu`, `chatMu`, `recMu`)
-  has been released, so external backends cannot deadlock re-entrant reads/writes or affect local crash recovery;
-  callback errors never roll back committed local files and can be observed via `Store.SetContextBackendErrorHandler`.
+  local atomic file commits and *after* every `Store` lock (including outer `applyMu`, `ingestMu`, `chatMu`, `personMu`,
+  `topicMu`, `docMu`, and `recMu`) has been released, so external backends cannot deadlock re-entrant reads/writes or
+  affect local crash recovery; callback errors never roll back committed local files and can be observed via
+  `Store.SetContextBackendErrorHandler`.
 
 ## Pages (checked with real data 2026-10-31)
 

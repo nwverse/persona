@@ -219,7 +219,7 @@ func (s *Store) chatFacts(id string) (chatFacts, bool) {
 		// whole byte-bounded LRU each time, so every call decoded every meta.json again.
 		s.chatFactsIdx.misses.Add(1)
 		var c Chat
-		ok, err := readJSON(p, &c)
+		ok, err := s.readCodecJSON(p, &c)
 		if !ok || err != nil {
 			return chatFacts{}, false
 		}
@@ -228,7 +228,7 @@ func (s *Store) chatFacts(id string) (chatFacts, bool) {
 		return facts, true
 	}
 	var c Chat
-	ok, err := readJSON(p, &c)
+	ok, err := s.readCodecJSON(p, &c)
 	if !ok || err != nil {
 		return chatFacts{}, false
 	}

@@ -126,7 +126,7 @@ func (e *Engine) ReconcileLegacyItemMetadata(ctx context.Context) (legacyItemRec
 				return report, err
 			}
 			path := filepath.Join(dir, name)
-			needsRepair, exists, probeErr := probeLegacyItemFile(ctx, kind, path)
+			needsRepair, exists, probeErr := s.probeLegacyItemFile(ctx, kind, path)
 			if probeErr != nil {
 				if ctx.Err() != nil {
 					return report, ctx.Err()
@@ -205,6 +205,7 @@ func (s *Store) reconcileLegacyItemFile(kind, fileName, id string) (bodySet, aut
 	// Notify only after releasing the metadata lock: the change callback may
 	// read the store itself, and putEntity follows the same lock ordering.
 	s.notify(kind, id, "metadata")
+	s.notifyContextPut(kind, id, nil, "", false)
 	return bodySet, authoredSet, nil
 }
 
@@ -220,6 +221,10 @@ func (s *Store) writeLegacyItemReconcile(kind, fileName, id string) (bodySet, au
 	if !exists {
 		// Removed concurrently after enumeration: nothing to reconcile.
 		return false, false, false, nil
+	}
+	rawBytes, err = s.openFileIfSealed(path, rawBytes)
+	if err != nil {
+		return false, false, false, err
 	}
 	s.legacyItemFullReads.Add(1)
 
@@ -257,7 +262,7 @@ func (s *Store) writeLegacyItemReconcile(kind, fileName, id string) (bodySet, au
 	if clearTaggedAt {
 		delete(current, "tagged_at")
 	}
-	if err := writeJSON(path, current); err != nil {
+	if err := s.writeEntityJSON(kind, id, path, current); err != nil {
 		return false, false, false, err
 	}
 	s.bumpMutationVersion()
@@ -364,9 +369,10 @@ type legacyItemProbe struct {
 }
 
 // probeLegacyItemFile streams an item JSON file with O(1) memory relative to
-// the body size, validating JSON syntax and inspecting only the metadata needed
-// to decide whether a conditional repair write is required.
-func probeLegacyItemFile(ctx context.Context, kind, path string) (needsRepair, exists bool, err error) {
+// the body size when plaintext, or opens through BlobCodec when configured,
+// validating JSON syntax and inspecting only the metadata needed to decide
+// whether a conditional repair write is required.
+func (s *Store) probeLegacyItemFile(ctx context.Context, kind, path string) (needsRepair, exists bool, err error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -393,7 +399,19 @@ func probeLegacyItemFile(ctx context.Context, kind, path string) (needsRepair, e
 		return false, false, &fs.PathError{Op: "read legacy item", Path: path, Err: errors.New("not a regular file")}
 	}
 
-	probe, err := scanLegacyItemJSON(ctx, bufio.NewReaderSize(ctxReader{ctx: ctx, r: f}, 4096))
+	var reader io.Reader = ctxReader{ctx: ctx, r: f}
+	if codec, _ := s.blobCodecConfig(); codec != nil {
+		raw, readErr := io.ReadAll(reader)
+		if readErr != nil {
+			return false, true, readErr
+		}
+		plain, openErr := s.openFileIfSealed(path, raw)
+		if openErr != nil {
+			return false, true, openErr
+		}
+		reader = bytes.NewReader(plain)
+	}
+	probe, err := scanLegacyItemJSON(ctx, bufio.NewReaderSize(reader, 4096))
 	if errors.Is(err, errLegacyFieldTooLarge) {
 		// Fall back to the full write-path reader so valid oversized metadata
 		// never fails the scan while malformed files still surface as errors.

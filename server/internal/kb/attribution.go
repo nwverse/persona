@@ -298,6 +298,8 @@ func (e *Engine) ApplyExtension(kind, id string, u Update, w ExtensionWrite) (Ex
 	}
 	profile := u.Profile // the extension's own profile: nobody else's to conflict with (profile.go)
 	u.Profile = nil
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	if kind == KindProject {

@@ -430,9 +430,11 @@ func (e *Engine) archiveChat(ctx context.Context, src Source, sc SourceChat) (in
 // (name, kind, cursor, LastAt, the owner's part, the people it noted, the counters), so what a history import or a
 // compression wrote meanwhile stays. c gets the chat as written.
 func (e *Engine) saveArchived(c *Chat, cursor string, n int, listed time.Time) error {
+	e.Store.enterContextDefer()
 	e.Store.chatMu.Lock()
 	if err := e.Store.recoverIngest(c.ID); err != nil {
 		e.Store.chatMu.Unlock()
+		e.Store.leaveContextDefer()
 		return err
 	}
 	cur, ok := e.Store.Chat(c.ID)
@@ -459,12 +461,14 @@ func (e *Engine) saveArchived(c *Chat, cursor string, n int, listed time.Time) e
 	}
 	if err := e.Store.putArchivedChat(cur); err != nil {
 		e.Store.chatMu.Unlock()
+		e.Store.leaveContextDefer()
 		return err
 	}
 	*c = *cur
 	people := slices.Clone(c.People)
 	refreshGroupMembers := c.Kind == "group" && c.Name != "" && (!ok || c.Name != prevName)
 	e.Store.chatMu.Unlock()
+	e.Store.leaveContextDefer()
 	e.index(KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
 	if refreshGroupMembers {
 		e.refreshGroupMemberSummaries(people)

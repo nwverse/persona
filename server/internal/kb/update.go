@@ -1369,6 +1369,8 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		if u.Summary != "" {
 			return "", errors.New("a topic's summary is written from its points: correct it with pinned facts")
 		}
+		e.Store.enterContextDefer()
+		defer e.Store.leaveContextDefer()
 		e.Store.topicMu.Lock()
 		defer e.Store.topicMu.Unlock()
 		t, ok := e.Store.Topic(id)
@@ -1422,6 +1424,8 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 	case KindRecording:
 		id, _ = RecordingID(id)
 		// The phone owns the content (PutRecording); by hand only the tags, the pinned facts and the projects.
+		e.Store.enterContextDefer()
+		defer e.Store.leaveContextDefer()
 		e.Store.recMu.Lock()
 		defer e.Store.recMu.Unlock()
 		r, ok := e.Store.Recording(id)

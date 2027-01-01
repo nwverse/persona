@@ -77,6 +77,8 @@ func (e *Engine) ProposeTopicMerge(slug, into string, o TopicOrganize, writer st
 	}
 	now = now.UTC()
 	s := e.Store
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	s.topicMu.Lock()

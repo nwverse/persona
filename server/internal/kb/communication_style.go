@@ -504,6 +504,8 @@ func (e *Engine) ApplyCommunicationStyle(kind, id, expectedCurrent, style string
 		return false, nil
 	}
 	wantCur := SanitizeCommunicationStyle(expectedCurrent)
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 

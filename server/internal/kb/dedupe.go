@@ -535,6 +535,7 @@ func (e *Engine) relinkRefs(p *Project, manual bool, f func(ref string, projects
 			continue
 		case KindRecording:
 			// Under recMu, like every other read-compare-write of a recording: an upload or a trim meanwhile stays.
+			e.Store.enterContextDefer()
 			e.Store.recMu.Lock()
 			var err error
 			if r, ok := e.Store.Recording(id); ok {
@@ -544,6 +545,7 @@ func (e *Engine) relinkRefs(p *Project, manual bool, f func(ref string, projects
 				}
 			}
 			e.Store.recMu.Unlock()
+			e.Store.leaveContextDefer()
 			if err != nil {
 				return err
 			}

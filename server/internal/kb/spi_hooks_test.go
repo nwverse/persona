@@ -1168,3 +1168,186 @@ func TestStoreSPIRound3StartupOptionsOuterLocksAndContractValidation(t *testing.
 		t.Fatalf("SearchExternalContext accepted invalid ContextHit from backend")
 	}
 }
+
+func TestStoreSPIRound4TopicMuProjectCommitChatFactsReconcileEvidenceAndAgentBackground(t *testing.T) {
+	codec := newTestAEADCodec(t, ScopePersonal)
+	backend := &recordedContextBackend{}
+
+	dir := t.TempDir()
+	st, err := NewStoreWithOptions(dir, nil, WithBlobCodec(codec, nil), WithContextBackend(backend))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{Store: st}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// 1. TopicOrganize (holding topicMu + applyMu) must defer ContextBackend callbacks until topicMu is released.
+	seedTopic := &Topic{Slug: "org-topic", Name: "Org Topic", Created: now, Updated: now}
+	seedFile := topicFile{Next: 2, Points: []TopicPoint{{ID: "p1", Kind: "fact", Text: "initial point"}}}
+	st.enterContextDefer()
+	st.topicMu.Lock()
+	if err := st.writeTopic(seedTopic, seedFile, now); err != nil {
+		st.topicMu.Unlock()
+		st.leaveContextDefer()
+		t.Fatalf("seed writeTopic: %v", err)
+	}
+	st.topicMu.Unlock()
+	st.leaveContextDefer()
+
+	var topicCallbackUnlocked atomic.Bool
+	backend.mu.Lock()
+	backend.onPut = func(env EntityEnvelope) error {
+		if env.Kind == ContextEntityKindTopic && string(env.ID) == "org-topic" {
+			// Re-entering TopicPoints acquires topicMu; this would self-deadlock if topicMu were held.
+			if pts := st.TopicPoints("org-topic"); len(pts) == 0 {
+				return errors.New("reentrant TopicPoints returned empty")
+			}
+			st.applyMu.Lock()
+			st.topicMu.Lock()
+			st.topicMu.Unlock()
+			st.applyMu.Unlock()
+			topicCallbackUnlocked.Store(true)
+		}
+		return nil
+	}
+	backend.mu.Unlock()
+
+	fp := fingerprintNow(t, eng, "org-topic")
+	if _, err := eng.OrganizeTopic("org-topic", TopicOrganize{
+		ExpectedFingerprint: fp,
+		TopicEdits:          TopicEdits{MovePoints: []TopicMove{{IDs: []TopicPointID{"p1"}, To: []string{"sub"}}}},
+	}, ExtensionWriter("organizer"), false, now.Add(time.Minute)); err != nil {
+		t.Fatalf("OrganizeTopic: %v", err)
+	}
+	if !topicCallbackUnlocked.Load() {
+		t.Fatalf("expected OrganizeTopic to invoke ContextBackend.PutEntity after releasing topicMu/applyMu")
+	}
+
+	// 2. commitProject seals summary.md (no plaintext overwrite) and emits ContextBackend.PutEntity after metaMu unlock.
+	backend.mu.Lock()
+	backend.onPut = nil
+	backend.mu.Unlock()
+	if err := st.PutProject(&Project{
+		Slug: "commit-proj", Name: "Commit Project", Kind: "short", Status: "active", Dirty: true, Created: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSummary(KindProject, "commit-proj", "# Commit Project\n\nOld sealed summary"); err != nil {
+		t.Fatal(err)
+	}
+	snap, ok := st.Project("commit-proj")
+	if !ok {
+		t.Fatal("Project(commit-proj) missing")
+	}
+	input := eng.projectInput(snap)
+	var commitPutSeen atomic.Bool
+	backend.mu.Lock()
+	backend.onPut = func(env EntityEnvelope) error {
+		if env.Kind == ContextEntityKindProject && string(env.ID) == "commit-proj" && strings.Contains(env.Summary, "Fresh sealed refresh summary") {
+			st.metaMu.Lock()
+			st.metaMu.Unlock()
+			commitPutSeen.Store(true)
+		}
+		return nil
+	}
+	backend.mu.Unlock()
+	if err := eng.commitProject(snap, input, projectDigest{
+		Summary: "Fresh sealed refresh summary",
+		OneLine: "Fresh one line",
+		Goal:    "Ship SPI",
+		Status:  "active",
+	}); err != nil {
+		t.Fatalf("commitProject: %v", err)
+	}
+	if !commitPutSeen.Load() {
+		t.Fatalf("expected commitProject to emit ContextBackend.PutEntity after metaMu release")
+	}
+	sumDisk, err := os.ReadFile(st.path(KindProject, "commit-proj", "summary.md"))
+	if err != nil || !bytes.HasPrefix(sumDisk, []byte("ENV1")) || bytes.Contains(sumDisk, []byte("Fresh sealed refresh summary")) {
+		t.Fatalf("commitProject left unsealed summary.md on disk: err=%v", err)
+	}
+	if got := st.Summary(KindProject, "commit-proj"); !strings.Contains(got, "Fresh sealed refresh summary") {
+		t.Fatalf("Store.Summary after commitProject = %q", got)
+	}
+
+	// 3. Cold chatFacts reads sealed chat meta.json through readCodecJSON.
+	backend.mu.Lock()
+	backend.onPut = nil
+	backend.mu.Unlock()
+	if err := st.PutChat(&Chat{
+		ID: "chat-facts-1", Source: "mail", SourceID: "cf1", Kind: "dm", Name: "Facts Chat",
+		SourceURL: "https://example.com/threads/1", Created: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stCold, err := NewStoreWithOptions(dir, nil, WithBlobCodec(codec, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	facts, ok := stCold.chatFacts("chat-facts-1")
+	if !ok || facts.sourceURL != "https://example.com/threads/1" {
+		t.Fatalf("cold chatFacts on sealed chat = (%+v, %v), want sourceURL", facts, ok)
+	}
+
+	// 4. ReconcileLegacyItemMetadata probes and repairs sealed legacy item JSON and writes completion marker.
+	legacyDoc := &Item{
+		Kind:    KindDoc,
+		ID:      "legacy-sealed-1",
+		Source:  UserWriter,
+		Title:   "Legacy Sealed Doc",
+		Content: "non-empty legacy body",
+		Seen:    now,
+	}
+	// Persist without body_state and without authored signal to force a repair write.
+	if err := st.writeEntityJSON(KindDoc, legacyDoc.ID, st.entityPath(KindDoc, legacyDoc.ID), map[string]any{
+		"kind":    KindDoc,
+		"id":      legacyDoc.ID,
+		"source":  UserWriter,
+		"title":   legacyDoc.Title,
+		"content": legacyDoc.Content,
+		"seen":    now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := eng.ReconcileLegacyItemMetadata(context.Background())
+	if err != nil {
+		t.Fatalf("ReconcileLegacyItemMetadata on sealed archive: %v", err)
+	}
+	if rep.Writes == 0 || rep.BodyStatesSet == 0 || rep.AuthoredAdded == 0 {
+		t.Fatalf("unexpected reconcile report: %+v", rep)
+	}
+	repairedDisk, err := os.ReadFile(st.entityPath(KindDoc, legacyDoc.ID))
+	if err != nil || !bytes.HasPrefix(repairedDisk, []byte("ENV1")) {
+		t.Fatalf("reconciled legacy item was not sealed on disk: err=%v", err)
+	}
+	repaired, ok, err := st.ItemStrict(KindDoc, legacyDoc.ID)
+	if err != nil || !ok || repaired.BodyState != "complete" {
+		t.Fatalf("ItemStrict after reconcile = (%+v, %v, %v)", repaired, ok, err)
+	}
+
+	// 5. Restricted search evidence & searchEntryVisible decode sealed meta.json / summary.md.
+	ev := searchEvidence{
+		e:     eng,
+		skips: []func(string) bool{func(line string) bool { return strings.Contains(line, "FORBIDDEN_SECRET") }},
+	}
+	entry, ok := ev.entry(KindProject, "commit-proj")
+	if !ok || entry.Name != "Commit Project" {
+		t.Fatalf("searchEvidence.entry(commit-proj) on sealed archive = (%+v, %v)", entry, ok)
+	}
+	if !ev.text(KindProject + "/commit-proj/summary.md") {
+		t.Fatalf("searchEvidence.text missed sealed summary.md")
+	}
+	if !eng.searchEntryVisible(KindProject, "commit-proj", nil, ev.skips) {
+		t.Fatalf("searchEntryVisible rejected valid sealed project")
+	}
+
+	// 6. Store.SearchAgentBackground and SearchAgentBackgroundWithOptions decode sealed meta.json & summary.md.
+	bg, _, err := st.SearchAgentBackground(context.Background(), KindProject, "fresh sealed refresh")
+	if err != nil || len(bg) != 1 || bg[0].Path != "projects/commit-proj/summary.md" {
+		t.Fatalf("Store.SearchAgentBackground = (%+v, %v)", bg, err)
+	}
+	bgOpt, _, err := SearchAgentBackgroundWithOptions(context.Background(), dir, KindProject, "fresh sealed refresh", WithBlobCodec(codec, nil))
+	if err != nil || len(bgOpt) != 1 || bgOpt[0].Path != "projects/commit-proj/summary.md" {
+		t.Fatalf("SearchAgentBackgroundWithOptions = (%+v, %v)", bgOpt, err)
+	}
+}

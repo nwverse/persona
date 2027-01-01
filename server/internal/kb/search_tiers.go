@@ -1051,6 +1051,10 @@ func (e *Engine) searchEntryVisible(kind, id string, skipPath func(string) bool,
 		if !ok || err != nil {
 			return false
 		}
+		raw, err = e.Store.openFileIfSealed(p, raw)
+		if err != nil {
+			return false
+		}
 	}
 	return visibleSearchMetadata(rel, string(searchableReplayText(p, raw)), skips) != ""
 }
