@@ -196,7 +196,7 @@ func TestCenterMemberForwardsEverything(t *testing.T) {
 		t.Fatalf("box's route %+v hub %s", r, ms["box"].HubID)
 	}
 	eventually(t, 5*time.Second, "the member drives none of its computers itself", func() bool {
-		return !member.h.machineByID("lap").isOnline()
+		return !member.h.reg().MachineByID("lap").isOnline()
 	})
 
 	// Through the member: the same list, with the credential the member issued (handed to the center).
@@ -584,7 +584,7 @@ func TestCenterTwoEntriesOneComputer(t *testing.T) {
 		}
 		// The merged list can publish before the byID/absorbed alias lookup converges after the ssh path exits;
 		// wait for the alias to resolve to the same machine (#27847).
-		m := center.h.machineByID("mac-ssh")
+		m := center.h.reg().MachineByID("mac-ssh")
 		return m != nil && m.cfg.ID == "mac"
 	})
 }

@@ -242,13 +242,11 @@ func removeTestClient(h *Hub, c *client) {
 	delete(h.clients, c)
 }
 
-// addCfgMachines adds hub.json entries to a test hub whose managers are already connected. Until startDevices, which
-// most test hubs never call, entryOwner and cfgEntries read h.cfg.Machines under h.devices.mu from the hub's goroutines
-// (a manager's bus event, an HTTP handler), so the write takes the same lock (#8639).
+// Publish a new entry list through the registry while connected managers
+// can read it. The startup configuration stays read-only.
 func addCfgMachines(h *Hub, machines ...MachineConfig) {
-	h.devices.mu.Lock()
-	defer h.devices.mu.Unlock()
-	h.cfg.Machines = append(h.cfg.Machines, machines...)
+	entries := append(h.reg().ConfigEntries(), machines...)
+	h.reg().ReplaceConfigEntries(entries, true)
 }
 
 // newTestHub builds a Hub with no machines, no clients and push disabled, so interaction logic can be exercised offline.
@@ -267,7 +265,7 @@ func newTestHubWithDeployCtx(t *testing.T, deployCtx context.Context) *Hub {
 	cfg.dir = shortTempDir(t)
 	h := withLive(&Hub{
 		deployCtx: deployCtx, cfg: cfg, version: "test", logger: log.New(io.Discard, "", 0),
-		byID: map[string]*Machine{}, clients: map[*client]struct{}{},
+		clients: map[*client]struct{}{},
 		// fake nodes start sessions they never list: do not wait the full listedWaitMax on each start
 		listedWait: 50 * time.Millisecond,
 	})

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -257,7 +258,7 @@ func TestCustomCwdRuntimeAssistantMCPIdentity(t *testing.T) {
 	}
 
 	// Process tree path (runtime -> worker -> MCP server).
-	gotID, gotRT, ok := n.mcpAssistantOf(300, nil, parent, asstSID)
+	gotID, gotRT, ok := n.assistantCallers().MCPAssistantOf(300, nil, parent, asstSID)
 	if !ok || gotRT != h || gotID != asstSID {
 		t.Fatalf("mcpAssistantOf(runtime tree) = (%q, %v, %v), want (%q, h, true)", gotID, gotRT, ok, asstSID)
 	}
@@ -266,15 +267,15 @@ func TestCustomCwdRuntimeAssistantMCPIdentity(t *testing.T) {
 	h.mu.Lock()
 	h.assistantPIDs = map[string]int{asstSID: 200}
 	h.mu.Unlock()
-	gotID, gotRT, ok = n.mcpAssistantOf(300, nil, parent, "agy-other-session")
+	gotID, gotRT, ok = n.assistantCallers().MCPAssistantOf(300, nil, parent, "agy-other-session")
 	if !ok || gotRT != h || gotID != asstSID {
 		t.Fatalf("mcpAssistantOf(worker lineage) = (%q, %v, %v), want (%q, h, true)", gotID, gotRT, ok, asstSID)
 	}
 
-	// Fallback path where OS peer PID is unavailable (errNoPeer).
-	gotID, gotRT, ok = n.mcpAssistantOf(0, errNoPeer, parent, asstSID)
+	// Fallback path where OS peer PID is unavailable (localrpc.ErrNoPeer).
+	gotID, gotRT, ok = n.assistantCallers().MCPAssistantOf(0, localrpc.ErrNoPeer, parent, asstSID)
 	if !ok || gotRT != h || gotID != asstSID {
-		t.Fatalf("mcpAssistantOf(errNoPeer) = (%q, %v, %v), want (%q, h, true)", gotID, gotRT, ok, asstSID)
+		t.Fatalf("mcpAssistantOf(localrpc.ErrNoPeer) = (%q, %v, %v), want (%q, h, true)", gotID, gotRT, ok, asstSID)
 	}
 
 	// Runtime socket mcp.call also preserves assistant=true for custom-cwd runtime assistants.
@@ -424,11 +425,11 @@ func TestRuntimeAssistantIdentitySecurityBoundaries(t *testing.T) {
 			if n.runtimeAssistant(tc.sid) {
 				t.Fatalf("runtimeAssistant(%q) = true, want false", tc.sid)
 			}
-			if gotID, gotRT, ok := n.mcpAssistantOf(300, nil, parent, tc.sid); ok || gotID != "" || gotRT != nil {
+			if gotID, gotRT, ok := n.assistantCallers().MCPAssistantOf(300, nil, parent, tc.sid); ok || gotID != "" || gotRT != nil {
 				t.Fatalf("mcpAssistantOf(%q) = (%q, %v, %v), want denied", tc.sid, gotID, gotRT, ok)
 			}
-			if gotID, gotRT, ok := n.mcpAssistantOf(0, errNoPeer, parent, tc.sid); ok || gotID != "" || gotRT != nil {
-				t.Fatalf("mcpAssistantOf(errNoPeer, %q) = (%q, %v, %v), want denied", tc.sid, gotID, gotRT, ok)
+			if gotID, gotRT, ok := n.assistantCallers().MCPAssistantOf(0, localrpc.ErrNoPeer, parent, tc.sid); ok || gotID != "" || gotRT != nil {
+				t.Fatalf("mcpAssistantOf(localrpc.ErrNoPeer, %q) = (%q, %v, %v), want denied", tc.sid, gotID, gotRT, ok)
 			}
 		})
 	}

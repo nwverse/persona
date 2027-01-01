@@ -261,3 +261,17 @@ func TestPlanWaitReceiptFooter(t *testing.T) {
 		t.Fatalf("non-ordinary footer missing withdrawal hint:\n%s", privileged)
 	}
 }
+
+// The retry count in the receipt is the start identity. The automatic remedy cap belongs to the supervision
+// entry (RetriesLeft), so explicit supervisor/user retries render no "of N" ceiling; an automatic caller may
+// still pass most > 0 to show it.
+func TestRetryReceiptShowsCapOnlyWhenGiven(t *testing.T) {
+	manual := RetryReceipt("", "claude", 4, 0)
+	if !strings.Contains(manual, "retry 4") || strings.Contains(manual, "of 3") {
+		t.Fatalf("manual receipt must not show a cap: %q", manual)
+	}
+	automatic := RetryReceipt("", "", 2, 3)
+	if !strings.Contains(automatic, "retry 2 of 3") {
+		t.Fatalf("automatic receipt must show the cap: %q", automatic)
+	}
+}

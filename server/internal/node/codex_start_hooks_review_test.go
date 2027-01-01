@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
@@ -31,7 +33,7 @@ func reviewFixture(t *testing.T, setup codexapptest.ReviewSetup) codexapptest.Re
 	t.Helper()
 	var n *Node
 	var f *fakeHerdr
-	var rf *remoteFixture
+	var rf *codexdriver.Server
 	var cwd, thread string
 	if setup.Prepared {
 		n, f, cwd, rf, _ = codexStartSettingsFixture(t)
@@ -133,9 +135,9 @@ func reviewFixture(t *testing.T, setup codexapptest.ReviewSetup) codexapptest.Re
 		}
 	}
 	if rf != nil {
-		r.Sent = rf.sent
+		r.Sent = rf.Sent
 		r.Used = func() {
-			rf.responds(func(method string, p map[string]any) (any, bool) {
+			rf.Responds(func(method string, p map[string]any) (any, bool) {
 				return map[string]any{"data": []any{map[string]any{"id": "existing"}}}, method == "thread/turns/list"
 			})
 		}
@@ -150,7 +152,7 @@ func reviewFixture(t *testing.T, setup codexapptest.ReviewSetup) codexapptest.Re
 		if setup.Prepared {
 			argv := []string{"codex"}
 			if readOnly {
-				rf.responds(codexapptest.ReadOnlyReviewServer(remoteRaw))
+				rf.Responds(codexapptest.ReadOnlyReviewServer(remoteRaw))
 
 				var e error
 				argv, e = n.codexReadonlyArgs("codex", argv, mode)

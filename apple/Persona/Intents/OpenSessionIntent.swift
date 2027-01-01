@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import PersonaWire
 
 /// A session as Siri sees it, so `AskClaudeIntent` can hand the phone straight to that chat.
 struct SessionEntity: AppEntity, Hashable, Sendable {

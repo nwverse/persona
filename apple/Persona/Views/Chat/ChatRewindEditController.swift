@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 import SwiftUI
 
 /// Per-chat coordinator for in-place message editing and read-only historical branch viewing (#18238).

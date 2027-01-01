@@ -1,4 +1,5 @@
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 // Components of the ChatGPT-style shell (docs/apple/ios.md「New shell」). Neutral in every style (Theme.Shell): the shell is laid

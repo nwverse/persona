@@ -4,7 +4,6 @@ import (
 	"context"
 	"maps"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 
@@ -110,11 +109,6 @@ func (s *Service) setDocStatus(ctx context.Context, id string, ch DocChange) (re
 	return s.migratedDocStatus(ctx, &it, ch)
 }
 
-func inboxSourceFilter(q url.Values) (db.InboxSourceFilter, error) {
-	filter := db.InboxSourceFilter{Source: strings.TrimSpace(q.Get("source")), SourceLabel: strings.TrimSpace(q.Get("source_label"))}
-	return filter, assistantwire.CheckInboxSourceLabel(filter.SourceLabel)
-}
-
 func (s *Service) inboxSourceRoutes() {
 	s.handle("GET /api/v1/inbox/sources", func(w http.ResponseWriter, r *http.Request) {
 		if !s.inboxUp(w, r) {
@@ -189,29 +183,4 @@ func (s *Service) inboxSourceOptions(ctx context.Context, lang i18n.Lang) ([]ass
 	}
 	sc.Mu.Unlock()
 	return slices.SortedFunc(maps.Values(seen), assistantwire.CompareInboxSourceOptions), nil
-}
-
-func (s *Service) inboxPresence(r *http.Request) *assistantwire.InboxStoredSources {
-	stored, known := s.inboxStoredSources(r.Context())
-	if !known {
-		return nil
-	}
-	return &stored
-}
-
-// inboxStoredSources reports every built-in source the manager retains, not only the sources in the bounded list.
-// Memory covers changes not saved yet; the store also covers completed history memory no longer holds. A failed store
-// read makes the answer unknown, never an empty archive, so clients keep their previous source entries visible.
-func (s *Service) inboxStoredSources(ctx context.Context) (assistantwire.InboxStoredSources, bool) {
-	out := s.inbox.SourcePresence()
-	if st := s.inboxDB(); st != nil {
-		stored, err := ledger.StoredSourcesFromStore(ctx, st)
-		if err != nil {
-			s.logf("inbox: stored sources: %v", err)
-			return assistantwire.InboxStoredSources{}, false
-		}
-		out.Lark = out.Lark || stored.Lark
-		out.Mail = out.Mail || stored.Mail
-	}
-	return out, true
 }

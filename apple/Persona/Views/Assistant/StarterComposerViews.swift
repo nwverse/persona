@@ -1,8 +1,8 @@
 import BeautifulUI
 #if os(iOS)
 import PersonaModuleAPI
-import PersonaWire
 #endif
+import PersonaWire
 import PhotosUI
 import SwiftUI
 

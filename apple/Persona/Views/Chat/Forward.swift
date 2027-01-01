@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 import SwiftUI
 
 // Forwarding a message (#3807; docs/protocol/protocol.md "Forwarded messages", docs/apple/ios.md "Forwarding a message"):

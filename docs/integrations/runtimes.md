@@ -639,7 +639,7 @@ A runtime that declares `caps.assistant` must:
    assistant-only tools go only to assistant chats, called as `mcp.call {…, assistant: true}`. node treats a call as the assistant's only when "this runtime declared the assistant, the session is its, and it's an assistant chat";
    otherwise as a regular tool (with no assistant-only tools).
    A runtime that gives an assistant chat Persona's MCP server instead (`personad mcp` with `PERSONA_ASSISTANT=1` and the chat's `PERSONA_SESSION_ID`, as the Antigravity runtime does)
-   must start that server in its own process tree: node takes the server's word only from a descendant of the process connected to its runtime socket with `caps.assistant` (`node/clicall.go` `mcpAssistantOf`),
+   must start that server in its own process tree: node takes the server's word only from a descendant of the process connected to its runtime socket with `caps.assistant` (`node/secgate/tools/process.go` `MCPAssistantOf`),
    and only for a session id of the runtime's own shape (not empty, not a Claude or Codex uuid) that, once the runtime lists it, is this runtime's assistant chat.
 3. Lark always goes through tools declared by extension command gates (`proto.CommandGate.Tool`): node first passes the Lark gate (reads allowed, writes others will see confirmed on the phone, configured rules deny), then runs
    the skill's script on node; Auth-held credentials live only in node's proxy, never in the runtime. The generic opt-in snapshot above excludes those credentials and their proxy address. The tools carry `shell` (the command name and the skill script's path); when the runtime sees them in the assistant chat's shell
@@ -722,7 +722,8 @@ never grants supervision. Inventory is descriptive; the execution path checks ag
 | Antigravity CLI | Isolated worker policy directory in each Assistant conversation's own process; checked against agy 1.5.14 (#12883) |
 | OpenCode ACP companion | Isolated worker; pinned-version startup verification of process instructions, preferring ACP append when advertised |
 | OpenCode plugin | No isolated instruction channel; supervision refused |
-| DSH / Grok | No verified separate channel; supervision refused |
+| Grok Build ACP (`grok-chat`) | Dedicated Assistant workers on the verified build, with a no-prompt native system-message check at startup. Creation appends ACP `_meta.rules`; changes cold-load the same native session with the original base and the new instructions (#52198, `integrations/grok/README.md`). |
+| DSH | No verified separate channel; supervision refused |
 | Cursor ACP / TRAE ACP | No verified channel or per-session MCP identity contract; supervision refused |
 | Cursor SDK | Optional separate runtime under evaluation; no capability is advertised until account and permission contracts pass |
 | pi / omp / other runtimes | Only an explicitly advertised, verified runtime channel permits supervision; unknown capability is refused |
@@ -2097,7 +2098,7 @@ the policy-capable pi-web companion use the contracts merged in #12569
 `assistant policy/context and tool authority are isolated to the actual pi session`
 in `integrations/pi/test/assistant.test.js`. Tests use fake runtimes/models.
 
-Unproven supervision channels (plugin paths, DSH, Grok, Cursor ACP and TRAE)
+Unproven supervision channels (plugin paths, DSH, unverified Grok builds, Cursor ACP and TRAE)
 remain refused by the isolation rules. Their refusal does
 not imply that Codex or a verified pi companion is ineligible.
 

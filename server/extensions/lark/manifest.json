@@ -5,6 +5,8 @@
   "description": "Candidate to take over from the built-in Lark module. It is not enabled. Its Inbox uses the Feishu or Lark account already signed in to lark-cli on this computer to read allowed chats and comments on watched documents, and keeps how far it has read. Persona still sends messages, after you confirm. Unless you turn on its sandbox, it runs with your user's access to this computer.",
   "version": "0.1.0",
   "engines": {"extension_protocol": 1},
+  "activation_events": ["on_startup"],
+  "upgrade": {"writer_drain": true},
   "runtime": {
     "command": {
       "linux-amd64": "bin/lark-linux-amd64",
@@ -34,6 +36,7 @@
     {"name": "app_secret", "title": "App Secret", "description": "The secret of the same app. It stays with this extension, which asks Feishu or Lark for the app's tokens when Persona needs them.", "required": true}
   ],
   "contributes": {
+    "channel": [{"id": "feishu", "name": "Lark", "kind": "im", "capabilities": {"asks": "buttons", "push": true, "threads": true, "images_out": true, "progress": true}}],
     "connectors": [
       {"id": "larksync", "name": "Lark sync", "capabilities": ["status", "archive", "items"]},
       {"id": "larkinbox", "name": "Lark Inbox", "capabilities": ["status", "inbox"], "kinds": ["dm", "bot", "mention", "group", "doc", "bot_handoff", "owner_promise"]}

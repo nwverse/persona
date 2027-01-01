@@ -77,7 +77,7 @@ func TestViewedSessionsExcludeRestrictedApps(t *testing.T) {
 
 func TestTaskViewersAreScopedToTheirManager(t *testing.T) {
 	h := &Hub{}
-	h.devices.kept = map[string]string{"box": "manager-a", "other": "manager-b"}
+	h.restoreKeepers(map[string]string{"box": "manager-a", "other": "manager-b"})
 	c := assistantwire.Clients{Elicitation: true, Viewing: []assistantwire.SessionRef{
 		{MachineID: "box", SessionID: "agent"}, {MachineID: "other", SessionID: "private-agent"},
 	}}

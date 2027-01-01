@@ -51,6 +51,8 @@ class RuntimesParallelTests(unittest.TestCase):
         (agy_test_dir / "big.test.js").write_text("// line\n" * 100, encoding="utf-8")
         (agy_test_dir / "med1.test.js").write_text("// line\n" * 60, encoding="utf-8")
         (agy_test_dir / "med2.test.js").write_text("// line\n" * 45, encoding="utf-8")
+        (agy_test_dir / "med3.test.js").write_text("// line\n" * 30, encoding="utf-8")
+        (agy_test_dir / "med4.test.js").write_text("// line\n" * 20, encoding="utf-8")
         (agy_test_dir / "small.test.js").write_text("// line\n" * 10, encoding="utf-8")
 
         fail_list = " ".join(fail_pkgs)
@@ -192,8 +194,9 @@ exec {real_node!r} "$@"
 """,
             )
             env["CI_RUNTIMES_TEST_CONCURRENCY"] = "3"
+            agy_shards = tuple(f"antigravity-{i}" for i in range(1, 7))
             seen_agy_files = []
-            for shard in ("antigravity-1", "antigravity-2", "antigravity-3", "opencode-1", "opencode-2", "sdk-and-integrations"):
+            for shard in (*agy_shards, "opencode-1", "opencode-2", "sdk-and-integrations"):
                 (tmp / "calls.log").write_text("", encoding="utf-8")
                 proc = subprocess.run(
                     [host_bash.bash(), str(tmp / "scripts/ci/runtimes.sh"), shard],
@@ -205,7 +208,7 @@ exec {real_node!r} "$@"
                 )
                 self.assertEqual(proc.returncode, 0, f"shard={shard}\n{proc.stdout}\n{proc.stderr}")
                 calls = (tmp / "calls.log").read_text().splitlines()
-                if shard in ("antigravity-1", "antigravity-2", "antigravity-3"):
+                if shard in agy_shards:
                     self.assertIn("antigravity:run check:build", calls)
                     self.assertNotIn("ts:ci --no-audit --no-fund", calls)
                     test_calls = [c for c in calls if c.startswith("node-test:antigravity:")]
@@ -229,6 +232,8 @@ exec {real_node!r} "$@"
                 "test/big.test.js",
                 "test/med1.test.js",
                 "test/med2.test.js",
+                "test/med3.test.js",
+                "test/med4.test.js",
                 "test/small.test.js",
             ]
             self.assertEqual(sorted(seen_agy_files), expected_agy)
@@ -239,11 +244,19 @@ exec {real_node!r} "$@"
             tmp = Path(tmp_str)
             hook = ROOT / "scripts/ci/node-test-shard-hook.mjs"
             target = tmp / "queue-handoff.test.js"
+            second = tmp / "stream.test.js"
             other = tmp / "other.test.js"
             target.write_text(
                 "import { test } from 'node:test'\n"
                 "for (const i of [1, 2, 3, 4, 5, 6, 7]) {\n"
                 "  test(`qh-${i}`, () => { console.log(`RAN_QH_${i}`) })\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            second.write_text(
+                "import { test } from 'node:test'\n"
+                "for (const i of [1, 2, 3, 4, 5]) {\n"
+                "  test(`st-${i}`, () => { console.log(`RAN_ST_${i}`) })\n"
                 "}\n",
                 encoding="utf-8",
             )
@@ -253,14 +266,15 @@ exec {real_node!r} "$@"
                 encoding="utf-8",
             )
             seen = []
+            seen_second = []
             for idx in (1, 2, 3):
                 env = dict(
                     os.environ,
-                    PERSONA_NODE_TEST_SPLIT_FILE="queue-handoff.test.js",
+                    PERSONA_NODE_TEST_SPLIT_FILE="queue-handoff.test.js,stream.test.js",
                     PERSONA_NODE_TEST_SPLIT_SHARD=f"{idx}/3",
                 )
                 proc = subprocess.run(
-                    ["node", "--import", str(hook), "--test", str(target), str(other)],
+                    ["node", "--import", str(hook), "--test", str(target), str(second), str(other)],
                     cwd=tmp,
                     env=env,
                     capture_output=True,
@@ -275,10 +289,19 @@ exec {real_node!r} "$@"
                     for line in proc.stdout.splitlines()
                     if line.lstrip("# ").strip().startswith("RAN_QH_")
                 ]
+                second_ran = [
+                    line.lstrip("# ").strip()
+                    for line in proc.stdout.splitlines()
+                    if line.lstrip("# ").strip().startswith("RAN_ST_")
+                ]
                 self.assertTrue(shard_ran, proc.stdout)
+                self.assertTrue(second_ran, proc.stdout)
                 seen.extend(shard_ran)
+                seen_second.extend(second_ran)
             self.assertEqual(sorted(seen), [f"RAN_QH_{i}" for i in range(1, 8)])
             self.assertEqual(len(seen), len(set(seen)))
+            self.assertEqual(sorted(seen_second), [f"RAN_ST_{i}" for i in range(1, 6)])
+            self.assertEqual(len(seen_second), len(set(seen_second)))
 
     def test_opencode_contract_rejects_unknown_version_and_invalid_shard(self):
         script = ROOT / "scripts/ci/opencode-contract.mjs"
@@ -526,6 +549,7 @@ class ServerBuildSubLanesTests(unittest.TestCase):
             non_module_sub_lanes = (
                 "build-compile",
                 "build-tags",
+                "build-tags-darwin",
                 "build-smoke",
                 "build-core-sample",
                 "build-schedule-sample",
@@ -569,7 +593,7 @@ class ServerBuildSubLanesTests(unittest.TestCase):
             self.assertEqual(len(arch_rows), 1)
             self.assertIn("--archguard-only", arch_rows[0][2])
 
-    def test_build_tags_runs_both_concurrent_go_builds_inside_server_dir(self):
+    def test_build_tags_splits_host_and_darwin_builds_inside_server_dir(self):
         with tempfile.TemporaryDirectory(prefix="persona-build-tags-") as tmp_str:
             root = Path(tmp_str)
             for rel in ("scripts/ci/server.sh", "scripts/ci/common.sh", "scripts/ci/run.py", "scripts/test/go_trimpath.sh"):
@@ -589,10 +613,13 @@ class ServerBuildSubLanesTests(unittest.TestCase):
                 MOCK_GO_LOG=str(log),
                 PATH=str(root / "bin") + os.pathsep + os.environ.get("PATH", ""),
                 GOFLAGS="-mod=readonly",
+                CI_BUILD_TAGS_PROCS="12",
             )
             env.pop("GOOS", None)
             env.pop("GOARCH", None)
-            proc = subprocess.run(
+            server_dir = str((root / "server").resolve())
+
+            proc_host = subprocess.run(
                 [host_bash.bash(), str(root / "scripts/ci/server.sh"), "build-tags"],
                 cwd=root,
                 env=env,
@@ -600,23 +627,42 @@ class ServerBuildSubLanesTests(unittest.TestCase):
                 text=True,
                 timeout=30,
             )
-            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            calls = [
+            self.assertEqual(proc_host.returncode, 0, proc_host.stdout + proc_host.stderr)
+            host_calls = [
                 line.split("|", 3)
                 for line in log.read_text(encoding="utf-8").splitlines()
                 if not line.endswith("|env GOFLAGS")
             ]
-            server_dir = str((root / "server").resolve())
-            self.assertEqual(len(calls), 3, calls)
-            for pwd, _goos, _goarch, _args in calls:
-                self.assertEqual(pwd, server_dir, calls)
-            builds = {(goos, goarch, args) for _pwd, goos, goarch, args in calls if args.startswith("build ")}
+            self.assertEqual(len(host_calls), 2, host_calls)
+            for pwd, goos, goarch, _args in host_calls:
+                self.assertEqual((pwd, goos, goarch), (server_dir, "host", "host"), host_calls)
             self.assertEqual(
-                builds,
-                {
-                    ("host", "host", "build -tags ts_omit_aws,ts_omit_kube ./cmd/..."),
-                    ("darwin", "arm64", "build -tags ts_omit_aws,ts_omit_kube ./cmd/..."),
-                },
+                host_calls[0][3],
+                "build -p 12 -ldflags=-w -tags ts_omit_aws,ts_omit_kube ./cmd/...",
+            )
+            self.assertEqual(
+                host_calls[1][3],
+                "test -ldflags=-w -tags ts_omit_aws,ts_omit_kube -count=1 -timeout=4m ./internal/buildtags/... ./internal/tunnel/...",
+            )
+
+            log.write_text("", encoding="utf-8")
+            proc_darwin = subprocess.run(
+                [host_bash.bash(), str(root / "scripts/ci/server.sh"), "build-tags-darwin"],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc_darwin.returncode, 0, proc_darwin.stdout + proc_darwin.stderr)
+            darwin_calls = [
+                line.split("|", 3)
+                for line in log.read_text(encoding="utf-8").splitlines()
+                if not line.endswith("|env GOFLAGS")
+            ]
+            self.assertEqual(
+                darwin_calls,
+                [[server_dir, "darwin", "arm64", "build -p 12 -ldflags=-w -tags ts_omit_aws,ts_omit_kube ./cmd/..."]],
             )
 
     def test_core_install_uses_parallel_full_build_and_gzip(self):
@@ -625,16 +671,29 @@ class ServerBuildSubLanesTests(unittest.TestCase):
         self.assertIn('*(f"./cmd/{program}" for program in PROGRAMS)', text)
         self.assertIn("warm shared Go package exports", text)
         self.assertIn("_default_gzip_level", text)
+        self.assertIn("_default_build_procs", text)
         self.assertIn("_gzip_file", text)
         self.assertIn("prepare_containers", text)
         self.assertIn("core_edition.sh", text)
         self.assertIn("_make_work_dir", text)
+        self.assertIn("on_full_ready", text)
         self.assertIn("run_core_install_and_checks", text)
         self.assertIn("run_full_install_and_checks", text)
         self.assertIn("client_ip=core.ip", text)
-        self.assertIn("client_ip=full.ip", text)
+        self.assertIn("client_ip=full_machine.ip", text)
         self.assertIn("_verify_core_binaries_and_version", text)
         self.assertIn("_pair_core_node", text)
+        spec = importlib.util.spec_from_file_location("core_install_procs_test", ROOT / "scripts/ci/core-install.py")
+        ci_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ci_mod)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PERSONA_CORE_BUILD_PROCS", None)
+            with mock.patch.object(ci_mod.os, "cpu_count", return_value=32):
+                self.assertEqual(ci_mod._default_build_procs(), "6")
+            with mock.patch.object(ci_mod.os, "cpu_count", return_value=4):
+                self.assertEqual(ci_mod._default_build_procs(), "2")
+        with mock.patch.dict(os.environ, {"PERSONA_CORE_BUILD_PROCS": "10"}):
+            self.assertEqual(ci_mod._default_build_procs(), "10")
 
     def test_ui_governance_ts_job_parallelizes_suites_and_caches_typescript_only(self):
         import yaml
@@ -645,7 +704,7 @@ class ServerBuildSubLanesTests(unittest.TestCase):
             self.assertEqual(restore["with"]["path"], "web/node_modules/typescript")
             self.assertIn("web-typescript-only-v1-", restore["with"]["key"])
         ui_job = wf["jobs"]["ui-governance-ts"]
-        self.assertEqual(ui_job["runs-on"], "persona-linux-heavy")
+        self.assertEqual(ui_job["runs-on"], "persona-linux-fast")
         run_step = next(s for s in ui_job["steps"] if s.get("name") == "Run TS-gated UI governance suites with zero skips")
         script = run_step["run"]
         self.assertIn("concurrent.futures.ThreadPoolExecutor", script)

@@ -114,7 +114,7 @@ import type { BackgroundTask, BranchRef, Interaction, Item, Session, Subagent, U
 import { REVIEW_FEATURE, SESSION_REVIEW_FEATURE } from "../../../lib/types";
 import { orcaChatRenamesSpace } from "../../../lib/host-abilities";
 import { homeSession, spaceLabel } from "../../../lib/space-name";
-import { REPIN_AT_BOTTOM, anchoredScroll, followsAgain, isScrollbarPress, jumpLabel, leavesOnKey, leavesOnScrollbarDrag, leavesOnTouch, leavesOnWheel, followsAfterUnfold, TOUCH_INTENT, UNFOLD_PAUSE, type ScrollAnchor } from "../../../lib/disclosure";
+import { REPIN_AT_BOTTOM, REPIN_NEAR, anchoredScroll, followsAgain, isScrollbarPress, jumpLabel, leavesOnKey, leavesOnScrollbarDrag, leavesOnTouch, leavesOnWheel, followsAfterUnfold, TOUCH_INTENT, UNFOLD_PAUSE, type ScrollAnchor } from "../../../lib/disclosure";
 import {
   EARLIER_REACH,
   canAutoLoadEarlier,
@@ -157,7 +157,7 @@ import { AGENT_COMMANDS, Composer, StopButton, type Outgoing } from "./Composer"
 import { CollapsibleComposer } from "./CollapsibleComposer";
 import { agentCommands, canClearTerminalSession, canRequestTerminalClear, canUseGoalCommand } from "../../../lib/composer-commands";
 import { goalCommand } from "../../../lib/goal-command";
-import { ACCOUNT_RESTRICTED_CODE, compactResendKind } from "../../../lib/api-errors";
+import { ACCOUNT_RESTRICTED_CODE, accountRestrictedError, compactResendKind } from "../../../lib/api-errors";
 import { canStartFreshSession, ASSISTANT_SEGMENTS_FEATURE, COMPACT_FEATURE } from "../../../lib/compaction";
 import { canResendFailedTurn, compactResendSupport, failedTurnHasCompletedWork, failedTurnToResend, resolveFailedTurnPayload, type OutgoingPayload } from "../../../lib/compact-resend";
 import { CLEAR_MAIN_FEATURE, clearMainContext, isClearCommand, mainCommands } from "../../../lib/main-clear";
@@ -2030,9 +2030,11 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const railRead = useRef<AbortController | null>(null);
   const anchor = useRef<(ScrollAnchor & { el: Element; quiet: number }) | null>(null);
   const unfoldResume = useRef(0);
+  const resizeWasAtEnd = useRef(false);
   const clearDisclosureAnchor = useCallback(() => {
     clearTimeout(unfoldResume.current);
     unfoldResume.current = 0;
+    resizeWasAtEnd.current = false;
     if (anchor.current) {
       clearTimeout(anchor.current.quiet);
       anchor.current = null;
@@ -2613,7 +2615,12 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
       moved = true;
       const isPointerDown = e.type === "pointerdown";
       const scrollbarHit = isPointerDown && isScrollbarPointerEvent(sc, e as PointerEvent);
+      const wasAnchoredFromEnd = resizeWasAtEnd.current;
       clearDisclosureAnchor();
+      const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+      if (wasAnchoredFromEnd && !atEnd.current) {
+        follow(gap <= REPIN_NEAR && isPointerDown && !scrollbarHit);
+      }
       if (!isPointerDown || scrollbarHit) {
         clearKeptPlace();
         // Any reader gesture releases the automatic-paging suppress lock here; the direct paging for a view that fits
@@ -2665,11 +2672,36 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
       }, UNFOLD_PAUSE);
     };
     const onHtmlCardResize = (e: Event) => {
+      // Never disturb an active or pending message navigation (rail/search fetch, target landing,
+      // jump-to-bottom glide, or remembered reading-place restore) when an embedded card resizes.
+      if (
+        gliding.current ||
+        landing.current ||
+        railRead.current ||
+        pendingTarget.current ||
+        jumping.current ||
+        kept.current.place ||
+        scrollMode.current === "jumping_to_end" ||
+        scrollMode.current === "landing_target"
+      ) {
+        return;
+      }
       const target = e.target instanceof Element ? e.target : null;
-      const card = target?.closest("[data-assistant-card='html']") ?? target;
+      const card = target?.closest("[data-assistant-card='html'], [data-agent-embed='ready']") ?? target;
       if (!card || !sc.contains(card)) return;
-      cancelNavigation();
+      const cardRect = card.getBoundingClientRect();
+      const scRect = sc.getBoundingClientRect();
+      if (scRect.width > 0 || scRect.height > 0) {
+        if ((cardRect.width === 0 && cardRect.height === 0) || cardRect.bottom <= scRect.top || cardRect.top >= scRect.bottom) {
+          return;
+        }
+      }
+      const was = atEnd.current || resizeWasAtEnd.current;
+      // Clear only prior disclosure anchors rather than calling cancelNavigation(), so an in-flight
+      // async jump (whose navigation epoch was minted by beginNavigation()) is never aborted.
+      clearDisclosureAnchor();
       atEnd.current = false;
+      resizeWasAtEnd.current = was;
       scrollMode.current = "disclosure_anchored";
       captureReadingAnchor(sc);
       moved = false;
@@ -2677,14 +2709,34 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
       const a = {
         el: card,
         edge: "top" as const,
-        at: card.getBoundingClientRect().top,
+        at: cardRect.top,
         follow: false,
         quiet: 0,
       };
+      const settleAnchor = (checkMoved: boolean) => {
+        const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+        if (!followsAfterUnfold({ wasAtEnd: true, readerMoved: checkMoved && moved, gap })) {
+          resizeWasAtEnd.current = false;
+          follow(false);
+          return;
+        }
+        clearDisclosureAnchor();
+        follow(true);
+        setScrollTop(sc, sc.scrollHeight);
+      };
       a.quiet = window.setTimeout(() => {
-        if (anchor.current === a) clearDisclosureAnchor();
+        if (anchor.current === a) {
+          const hadAtEnd = resizeWasAtEnd.current;
+          clearDisclosureAnchor();
+          if (hadAtEnd) settleAnchor(true);
+        }
       }, 1000);
       anchor.current = a;
+      unfoldResume.current = window.setTimeout(() => {
+        unfoldResume.current = 0;
+        if (!was) return;
+        settleAnchor(true);
+      }, UNFOLD_PAUSE);
     };
     sc.addEventListener("click", onClick, true);
     sc.addEventListener("persona:html-card-resize", onHtmlCardResize);
@@ -2740,7 +2792,17 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
         if (anchor.current === a) {
           clearTimeout(a.quiet);
           anchor.current = null;
-          if (scrollMode.current === "disclosure_anchored") {
+          const hadAtEnd = resizeWasAtEnd.current;
+          resizeWasAtEnd.current = false;
+          if (hadAtEnd && !atEnd.current) {
+            const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+            if (gap <= REPIN_NEAR) {
+              follow(true);
+              setScrollTop(sc, sc.scrollHeight);
+            } else {
+              follow(false);
+            }
+          } else if (scrollMode.current === "disclosure_anchored") {
             scrollMode.current = atEnd.current ? "following" : "reading";
           }
         }
@@ -2758,7 +2820,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
       const shift = shiftAbove(changes, viewTop);
       if (shift) moveView(sc, sc.scrollTop + shift);
     }
-  }, [holdLanding, landCarried, moveView, restoreReadingAnchor, setScrollTop, sessionKey]);
+  }, [follow, holdLanding, landCarried, moveView, restoreReadingAnchor, setScrollTop, sessionKey]);
   const [topOverlayEl, setTopOverlayEl] = useState<HTMLDivElement | null>(null);
   const autoEarlierCountRef = useRef(0);
   // When the reader last scrolled by hand (a wheel, a finger, a key): only that re-arms the automatic earlier pages
@@ -5428,12 +5490,15 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const failureNote = Boolean(session && !assistant && showsFailureNote(session, { retried }));
   const botmuxNotes = Boolean(session && !assistant && (failureNote || attentionReason(session) || session.also_open_in?.length));
   const tailErrorLine = trailingTurnError(lines);
+  const accountRestricted = Boolean(
+    session && (session.turn_error_code === ACCOUNT_RESTRICTED_CODE || accountRestrictedError(session.turn_error)),
+  ) || Boolean(!detached && !viewingHistory && tailErrorLine?.info.code === ACCOUNT_RESTRICTED_CODE);
   // a turn that failed on the refusal fallback's missing model (#2528): "Continue" would send it to the same model; the
   // main conversation's setup gate would only open its missing step, as it does for every send while it holds (`deliver`)
   const canRetry =
     Boolean(tailErrorLine) && state !== "working" && !outgoing && sessionCan(session, "send") &&
     session?.turn_error_code !== FALLBACK_UNAVAILABLE && session?.turn_error_code !== "compaction_sealed" &&
-    session?.turn_error_code !== ACCOUNT_RESTRICTED_CODE &&
+    !accountRestricted &&
     compactResendKind(undefined, session?.turn_error_code) === null &&
     session?.turn_error_kind !== "unrecoverable" && !gate.blocked;
   // An exhausted recovery chain (#7824): the last error card names the cause and reset time, and Retry stays offered
@@ -5816,9 +5881,10 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
         onStopWait={canStopForeground && !offlineLine ? interrupt : undefined}
         stoppingWait={stopping}
         onOpenBackgroundTask={embedded ? undefined : openBackgroundTask}
+        accountRestricted={accountRestricted}
       />
     ) : null),
-    [chromePlacements.showQueueStrip, session, hasQueue, showAmbientWait, draftKey, canCompose, readOnlySession, unverifiedRestored.length, short, assistant, persona.name, echoedMessageIds, queueCandidates, optimisticQueue, queuedAccepted, queuedRemoving, queuedRemoved, cancelQueued, queueView, offlineLine, queuedWaitTasks, canStopForeground, interrupt, stopping, embedded, openBackgroundTask],
+    [chromePlacements.showQueueStrip, session, hasQueue, showAmbientWait, draftKey, canCompose, readOnlySession, unverifiedRestored.length, short, assistant, persona.name, echoedMessageIds, queueCandidates, optimisticQueue, queuedAccepted, queuedRemoving, queuedRemoved, cancelQueued, queueView, offlineLine, queuedWaitTasks, canStopForeground, interrupt, stopping, embedded, openBackgroundTask, accountRestricted],
   );
   // with the plan's pill showing and no status bar, "Jump to bottom" goes beside it (over the chat, they hid each other);
   // beside the bar it floats, so the bar keeps its place and width (#24239). The plan's pill keeps one wrapper either
@@ -6966,7 +7032,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
             refused={{ itemId: bannerError.item.id, items: live.items, open: openRewindAt }}
             onDismiss={dismissBanner}
             pausedUpdates={session?.assistant && session.updates_paused && !detached && !viewingHistory
-              ? { session, canEdit: !readOnlySession && !archivedHere && !session.guest, offline: Boolean(offline) }
+              ? { session, canEdit: !readOnlySession && !archivedHere && !session.guest, offline: Boolean(offline), accountRestricted }
               : null}
           />
         ) : session?.assistant && session.updates_paused && !detached && !viewingHistory ? (
@@ -6975,6 +7041,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
               session={session}
               canEdit={!readOnlySession && !archivedHere && !session.guest}
               offline={Boolean(offline)}
+              accountRestricted={accountRestricted}
             />
           </Suspense>
         ) : null}

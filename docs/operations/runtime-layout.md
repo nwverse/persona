@@ -54,7 +54,7 @@ older version can still use.
 | `assistant-hooks/` | [Node Assistant integration](../../server/internal/node/generated.go) | Yes | Yes | Assistant hook plugin used with the saved Assistant configuration. |
 | `mcp.json` | [Node Assistant integration](../../server/internal/node/generated.go) | Yes | Yes | MCP launch configuration for Assistant tools and the local runtime. |
 | `personas/` | [Hub](../../server/internal/hub/persona.go) | Yes | Yes | Custom Persona appearance packages and assets used by the Hub. |
-| `profiles/` | [Node Assistant launchers](../../server/internal/node/assistant_user_setup.go) | Yes | Yes | Assistant launcher profiles, stored settings, and session data used by Manager-selected launches. |
+| `profiles/` | [Node Assistant launchers](../../server/internal/node/assistant/user_setup.go) | Yes | Yes | Assistant launcher profiles, stored settings, and session data used by Manager-selected launches. |
 | `extensions/` | [Extension Manager](../../server/internal/extension/registry.go) | Yes | Yes | Installed extensions, their data, and market configuration used by the Manager. |
 | `plugins/` | [Extension Manager](../../server/internal/extmgr/extension_compat.go) | Yes | Yes | Former extension location. The Manager may migrate it or keep a compatibility link here. |
 | `skills/` | [Assistant skills](../../server/internal/assistantskills/embed.go) | Yes | Yes | User skills loaded into Assistant workspaces and referenced by their links. |
@@ -180,8 +180,8 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `health/` | [Manager and Node](../../server/internal/identity/paths.go) | No | No | Private health workspace on the Node is outside Hub upgrade recovery. |
 | `health-m-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/` | [Manager and Node](../../server/internal/identity/paths.go) | No | No | Another Manager's private health workspace on the Node. |
 | `usage/` | [Node usage](../../server/internal/node/agentexec/usagequota/orchestrator/windows.go) and local collectors | No | No | The Node keeps its usage cache in `usage/windows.json`. Collectors can publish [local usage snapshots](../server/usage-windows.md#local-usage-snapshots) in `usage/sources/`. These files belong to the computer and stay in place during Hub upgrades and rollbacks. |
-| `assistant-bin/` | [Node Assistant launcher](../../server/internal/node/clicall.go) | No | No | Generated Node launcher shims for the Assistant. |
-| `assistant-bins/` | [Node Assistant launcher](../../server/internal/node/clicall.go) | No | No | Generated per-launcher variants of Assistant shims. |
+| `assistant-bin/` | [Node Assistant launcher](../../server/internal/node/secgate/tools/prepare.go) | No | No | Generated Node launcher shims for the Assistant. |
+| `assistant-bins/` | [Node Assistant launcher](../../server/internal/node/secgate/tools/prepare.go) | No | No | Generated per-launcher variants of Assistant shims. |
 | `launcher-settings/` | [Node launchers](../../server/internal/node/machineops/launchers/launcher_settings.go) | No | No | Merged launcher settings are regenerated on launch by the Node. |
 | `model-settings.key` | [Node launchers](../../server/internal/node/machineops/launchers/launcher_settings.go) | No | No | Node-local signing key for generated launcher settings. |
 | `agent-plugin/` | [Node Agent integration](../../server/internal/node/agentplugin.go) | No | No | Generated Agent skill and hook package belongs to the Node: versioned plugin directories built from the built-in skills and the extension skills for Agents kept in `agent-plugin/extension-skills` (a round's files wait in `agent-plugin/extension-skills.incoming` until it finishes), which the manager sends again when the computer connects. |

@@ -1,5 +1,7 @@
 package persona.buildlogic
 
+import com.android.build.gradle.internal.lint.AndroidLintTask
+import com.android.build.gradle.internal.lint.LintMode
 import java.io.File
 import java.nio.file.Files
 import org.gradle.testfixtures.ProjectBuilder
@@ -55,5 +57,56 @@ class LintPartialResultsTest {
             filesStillLocked = true
         }
         assertTrue("ConfigurableFileCollection should remain locked with disallowChanges()", filesStillLocked)
+    }
+
+    @Test fun reportDecouplerClearsDependencyPartialResultsOnlyWhenReportingWithoutCheckDependenciesOrDynamicFeatures() {
+        val project = ProjectBuilder.builder().build()
+        val depDir = project.file("upstream/partial-results").apply { mkdirs() }
+        val ownDir = project.file("own/partial-results").apply { mkdirs() }
+        val nestedDir = project.file("own/unit-test-partial-results").apply { mkdirs() }
+        val depModelDir = project.file("upstream/lint-model").apply { mkdirs() }
+        val dynFeatureDir = project.file("dynamic/lint-model").apply { mkdirs() }
+
+        fun registerTask(
+            name: String,
+            mode: LintMode,
+            checkDeps: Boolean,
+            withDynamicFeature: Boolean = false,
+        ): AndroidLintTask = project.tasks.register(name, AndroidLintTask::class.java) {
+            lintMode.set(mode)
+            projectInputs.lintOptions.checkDependencies.set(checkDeps)
+            partialResults.from(ownDir)
+            nestedComponentPartialResults.from(nestedDir)
+            mainDependencyLintModels.from(depModelDir)
+            dependencyPartialResults.from(depDir)
+            if (withDynamicFeature) {
+                dynamicFeatureLintModels.from(dynFeatureDir)
+            }
+            dependencyPartialResults.disallowChanges()
+        }.get()
+
+        val reportingDefault = registerTask("lintReportDefault", LintMode.REPORTING, checkDeps = false)
+        UpstreamLintPartialResultsDecoupler.decoupleReport(reportingDefault)
+        assertTrue(reportingDefault.dependencyPartialResults.files.isEmpty())
+        assertEquals(setOf(ownDir), reportingDefault.partialResults.files)
+        assertEquals(setOf(nestedDir), reportingDefault.nestedComponentPartialResults.files)
+        assertEquals(setOf(depModelDir), reportingDefault.mainDependencyLintModels.files)
+
+        val reportingWithCheckDeps = registerTask("lintReportCheckDeps", LintMode.REPORTING, checkDeps = true)
+        UpstreamLintPartialResultsDecoupler.decoupleReport(reportingWithCheckDeps)
+        assertEquals(setOf(depDir), reportingWithCheckDeps.dependencyPartialResults.files)
+
+        val reportingWithDynamicFeature = registerTask(
+            "lintReportDynamicFeature",
+            LintMode.REPORTING,
+            checkDeps = false,
+            withDynamicFeature = true,
+        )
+        UpstreamLintPartialResultsDecoupler.decoupleReport(reportingWithDynamicFeature)
+        assertEquals(setOf(depDir), reportingWithDynamicFeature.dependencyPartialResults.files)
+
+        val baselineUpdate = registerTask("lintUpdateBaseline", LintMode.UPDATE_BASELINE, checkDeps = false)
+        UpstreamLintPartialResultsDecoupler.decoupleReport(baselineUpdate)
+        assertEquals(setOf(depDir), baselineUpdate.dependencyPartialResults.files)
     }
 }

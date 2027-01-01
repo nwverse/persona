@@ -2652,21 +2652,6 @@ button.tw-metric-card:focus-visible {
   color: var(--red);
 }
 
-.tw-okr-ref-chip {
-  display: inline-flex;
-  align-items: center;
-  min-height: 24px;
-  padding: 2px 6px;
-  border-radius: 6px;
-  background: var(--inset);
-  color: var(--ink-2);
-  font-size: var(--text-label);
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .tw-okr-metric-body {
   display: flex;
   flex-direction: column;
@@ -2674,63 +2659,7 @@ button.tw-metric-card:focus-visible {
   min-width: 0;
 }
 
-.tw-okr-status-strip {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 10px;
-  border-radius: var(--radius-control);
-  background: var(--inset);
-  min-width: 0;
-}
-
-.tw-okr-axis-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  min-height: 24px;
-  padding: 2px 8px;
-  border-radius: 9999px;
-  font-size: var(--text-label);
-  font-weight: 500;
-  line-height: 1.4;
-  white-space: nowrap;
-  background: var(--surface);
-  color: var(--ink-2);
-}
-
-.tw-okr-axis-pill[data-tone="green"] {
-  background: var(--green-tint);
-  color: var(--green);
-}
-
-.tw-okr-axis-pill[data-tone="attention"] {
-  background: var(--orange-tint);
-  color: var(--attention);
-}
-
-.tw-okr-axis-pill[data-tone="danger"] {
-  background: var(--danger-wash);
-  color: var(--red);
-}
-
-.tw-okr-stale-note {
-  font-size: var(--text-label);
-  color: var(--ink-2);
-}
-
-.tw-okr-headline {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 12px;
-  min-width: 0;
-}
-
-.tw-okr-stat-chip,
-.tw-okr-scope-chip {
+.tw-okr-stat-chip {
   display: inline-flex;
   align-items: center;
   min-height: 24px;
@@ -2753,15 +2682,6 @@ button.tw-metric-card:focus-visible {
   color: var(--ink);
 }
 
-.tw-okr-current-val[data-stale="true"] {
-  color: var(--ink-2);
-}
-
-.tw-okr-current-val[data-empty="true"] {
-  color: var(--ink-3);
-  font-weight: 500;
-}
-
 .tw-okr-facts-strip {
   display: flex;
   flex-wrap: wrap;
@@ -2769,14 +2689,6 @@ button.tw-metric-card:focus-visible {
   gap: 6px 18px;
   font-size: var(--text-label);
   color: var(--ink-2);
-}
-
-.tw-okr-window-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
 }
 
 /* Pure SVG trend chart */
@@ -2818,21 +2730,12 @@ button.tw-metric-card:focus-visible {
   fill: color-mix(in srgb, var(--accent) 10%, transparent);
 }
 
-.tw-okr-chart-wrap[data-stale="true"] .tw-okr-chart-area {
-  fill: color-mix(in srgb, var(--ink-3) 8%, transparent);
-}
-
 .tw-okr-chart-line {
   fill: none;
   stroke: var(--accent);
   stroke-width: 2;
   stroke-linecap: round;
   stroke-linejoin: round;
-}
-
-.tw-okr-chart-wrap[data-stale="true"] .tw-okr-chart-line {
-  stroke: var(--ink-3);
-  stroke-dasharray: 5 3;
 }
 
 .tw-okr-chart-dot {
@@ -2894,5 +2797,127 @@ button.tw-metric-card:focus-visible {
   .tw-drawer-overlay,
   .tw-drawer-panel {
     animation: none;
+  }
+}
+
+/* ── All-directions OKR overview (default global summary) ──
+ * Calm, high-scan list using only Persona semantic tokens. No direction status lights, scores or bars. */
+
+.tw-okr-overview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 0 4px;
+  border-top: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+  min-width: 0;
+  container-type: inline-size;
+}
+
+.tw-okr-overview-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
+}
+
+.tw-okr-overview-item {
+  min-width: 0;
+}
+
+.tw-okr-overview-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.tw-okr-overview-row:hover {
+  background: var(--hover);
+}
+
+.tw-okr-overview-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.tw-okr-overview-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tw-okr-overview-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--text-meta);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.tw-okr-overview-legacy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  color: var(--ink-3);
+  font-size: var(--text-label);
+}
+
+.tw-okr-overview-legacy-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tw-okr-overview-objective {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: var(--ink-2);
+  font-size: var(--text-meta);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.tw-okr-overview-krs {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tw-okr-overview-kr {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.tw-okr-overview-kr-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tw-okr-overview-row {
+    transition: none;
   }
 }

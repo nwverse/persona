@@ -5530,6 +5530,1073 @@
             }
           }
         }
+      },
+    {
+      "name": "unread_turn_and_live_delivery_still_await_acceptance",
+      "description": "An unseen turn and a live delivery await acceptance. Both are open, with the delivery ranked first.",
+      "source": [
+        "server/internal/assistant/tray/triage.go countsAsOpen and bucket",
+        "web/src/lib/assistant-entries.ts assistantEntries",
+        "apple/Shared/TodoTriage.swift countsAsOpen"
+      ],
+      "derived": true,
+      "input": {
+        "conversation": "main",
+        "main": "main",
+        "now": "2026-11-10T09:00:00Z",
+        "todos": [
+          {
+            "id": "unread",
+            "title": "Review the draft",
+            "origin": "main",
+            "created_at": "2026-11-10T06:00:00Z",
+            "updated_at": "2026-11-10T07:00:00Z",
+            "agents": [
+              {
+                "machine_id": "m",
+                "session_id": "s"
+              }
+            ]
+          },
+          {
+            "id": "live",
+            "title": "Verify the release",
+            "origin": "main",
+            "created_at": "2026-11-10T06:00:00Z",
+            "updated_at": "2026-11-10T07:00:00Z",
+            "delivery": {
+              "state": "live",
+              "at": "2026-11-10T08:00:00Z"
+            }
+          }
+        ],
+        "sessions": [
+          {
+            "machine_id": "m",
+            "session_id": "s",
+            "state": "unread",
+            "status": "idle",
+            "updated_at": "2026-11-10T07:00:00Z"
+          }
+        ],
+        "interactions": [],
+        "plans": {},
+        "feed": []
+      },
+      "expected": {
+        "needs_you": [],
+        "running": [
+          "task:live",
+          "task:unread"
+        ],
+        "shelved": [],
+        "tray": {
+          "running": {
+            "n": 2,
+            "rows": [
+              {
+                "key": "task:live"
+              },
+              {
+                "key": "task:unread"
+              }
+            ]
+          },
+          "verify": {
+            "n": 0
+          },
+          "parked": {
+            "n": 0
+          },
+          "review": {
+            "n": 0
+          },
+          "finished": {
+            "n": 0
+          }
+        }
       }
+    },
+    {
+      "name": "unaccepted_work_outlives_the_finished_window",
+      "description": "Neither a day passing nor a Seen receipt closes an unaccepted delivery. An unread turn remains open too.",
+      "source": [
+        "docs/assistant/todo-status-sop.md rules 7 and 8",
+        "web/src/lib/todo-triage.test.ts and apple/PersonaTests/TodoTriageTests.swift"
+      ],
+      "derived": true,
+      "input": {
+        "conversation": "main",
+        "main": "main",
+        "now": "2026-11-13T09:00:00Z",
+        "todos": [
+          {
+            "id": "unread",
+            "title": "Review the draft",
+            "origin": "main",
+            "created_at": "2026-11-10T06:00:00Z",
+            "updated_at": "2026-11-10T07:00:00Z",
+            "agents": [
+              {
+                "machine_id": "m",
+                "session_id": "s"
+              }
+            ]
+          },
+          {
+            "id": "live",
+            "title": "Verify the release",
+            "origin": "main",
+            "created_at": "2026-11-10T06:00:00Z",
+            "updated_at": "2026-11-10T07:00:00Z",
+            "delivery": {
+              "state": "live",
+              "at": "2026-11-10T08:00:00Z"
+            },
+            "seen_at": "2026-11-10T08:30:00Z"
+          }
+        ],
+        "sessions": [
+          {
+            "machine_id": "m",
+            "session_id": "s",
+            "state": "unread",
+            "status": "idle",
+            "updated_at": "2026-11-10T07:00:00Z"
+          }
+        ],
+        "interactions": [],
+        "plans": {},
+        "feed": []
+      },
+      "expected": {
+        "needs_you": [],
+        "running": [
+          "task:live",
+          "task:unread"
+        ],
+        "shelved": [],
+        "tray": {
+          "running": {
+            "n": 2,
+            "rows": [
+              {
+                "key": "task:live"
+              },
+              {
+                "key": "task:unread"
+              }
+            ]
+          },
+          "verify": {
+            "n": 0
+          },
+          "parked": {
+            "n": 0
+          },
+          "review": {
+            "n": 0
+          },
+          "finished": {
+            "n": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "acceptance_beats_residual_background_counts",
+      "description": "An accepting review wins over a stopped session's background count. One second before the day boundary the review is fresh, even though the earlier delivery is not.",
+      "source": [
+        "server/internal/assistant/tray/triage.go triageDetail",
+        "web/src/lib/todo-triage.ts triage and finishedAt",
+        "apple/Shared/TodoTriage.swift triage and finishedAt"
+      ],
+      "derived": true,
+      "input": {
+        "conversation": "main",
+        "main": "main",
+        "now": "2026-11-11T08:44:59Z",
+        "todos": [
+          {
+            "id": "delivered",
+            "title": "Publish the notes",
+            "origin": "main",
+            "created_at": "2026-11-10T06:00:00Z",
+            "updated_at": "2026-11-10T07:00:00Z",
+            "agents": [
+              {
+                "machine_id": "m",
+                "session_id": "s"
+              }
+            ],
+            "delivery": {
+              "state": "live",
+              "at": "2026-11-10T07:30:00Z"
+            },
+            "seen_at": "2026-11-10T08:30:00Z",
+            "supervision": {
+              "supervisor": "main",
+              "state": "accepted",
+              "reviews": [
+                {
+                  "verdict": "accepted",
+                  "at": "2026-11-10T08:45:00Z"
+                }
+              ]
+            }
+          }
+        ],
+        "sessions": [
+          {
+            "machine_id": "m",
+            "session_id": "s",
+            "state": "unread",
+            "status": "idle",
+            "updated_at": "2026-11-10T07:00:00Z",
+            "background_tasks_count": 1
+          }
+        ],
+        "interactions": [],
+        "plans": {},
+        "feed": []
+      },
+      "expected": {
+        "needs_you": [],
+        "running": [],
+        "shelved": [],
+        "finished": [
+          "task:delivered"
+        ],
+        "finished_new": [
+          "task:delivered"
+        ],
+        "tray": {
+          "running": {
+            "n": 0
+          },
+          "verify": {
+            "n": 0
+          },
+          "parked": {
+            "n": 0
+          },
+          "review": {
+            "n": 0
+          },
+          "finished": {
+            "n": 1,
+            "rows": [
+              {
+                "key": "task:delivered",
+                "fresh": true
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "accepted_unread_expires_at_the_review_day_boundary",
+      "description": "Exactly a day after acceptance the task leaves Finished; a later edit and a residual count do not keep it open.",
+      "source": [
+        "server/internal/assistant/tray/entries.go splitAnalysis",
+        "web/src/lib/assistant-entries.ts assistantEntries",
+        "apple/Persona/Views/Assistant/Tasks/ActionTrayModels.swift entries"
+      ],
+      "derived": true,
+      "input": {
+        "conversation": "main",
+        "main": "main",
+        "now": "2026-11-11T08:45:00Z",
+        "todos": [
+          {
+            "id": "delivered",
+            "title": "Publish the notes",
+            "origin": "main",
+            "created_at": "2026-11-10T06:00:00Z",
+            "updated_at": "2026-11-10T08:59:00Z",
+            "agents": [
+              {
+                "machine_id": "m",
+                "session_id": "s"
+              }
+            ],
+            "delivery": {
+              "state": "live",
+              "at": "2026-11-10T07:30:00Z"
+            },
+            "supervision": {
+              "supervisor": "main",
+              "state": "accepted",
+              "reviews": [
+                {
+                  "verdict": "accepted",
+                  "at": "2026-11-10T08:45:00Z"
+                }
+              ]
+            }
+          }
+        ],
+        "sessions": [
+          {
+            "machine_id": "m",
+            "session_id": "s",
+            "state": "unread",
+            "status": "idle",
+            "updated_at": "2026-11-10T07:00:00Z",
+            "background_tasks_count": 1
+          }
+        ],
+        "interactions": [],
+        "plans": {},
+        "feed": []
+      },
+      "expected": {
+        "needs_you": [],
+        "running": [],
+        "shelved": [],
+        "tray": {
+          "running": {
+            "n": 0
+          },
+          "verify": {
+            "n": 0
+          },
+          "parked": {
+            "n": 0
+          },
+          "review": {
+            "n": 0
+          },
+          "finished": {
+            "n": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "resumed_agent_outranks_an_earlier_acceptance",
+      "description": "A resumed Agent puts the task back in progress despite an earlier accepting review.",
+      "source": [
+        "server/internal/assistant/tray/triage.go triageDetail",
+        "web/src/lib/todo-triage.ts triage",
+        "apple/Shared/TodoTriage.swift triage"
+      ],
+      "derived": true,
+      "input": {
+        "conversation": "main",
+        "main": "main",
+        "now": "2026-11-10T09:00:00Z",
+        "todos": [
+          {
+            "id": "resumed",
+            "title": "Publish the notes",
+            "origin": "main",
+            "created_at": "2026-11-10T06:00:00Z",
+            "updated_at": "2026-11-10T08:59:00Z",
+            "agents": [
+              {
+                "machine_id": "m",
+                "session_id": "s"
+              }
+            ],
+            "delivery": {
+              "state": "live",
+              "at": "2026-11-10T07:30:00Z"
+            },
+            "supervision": {
+              "supervisor": "main",
+              "state": "accepted",
+              "reviews": [
+                {
+                  "verdict": "accepted",
+                  "at": "2026-11-10T08:45:00Z"
+                }
+              ]
+            }
+          }
+        ],
+        "sessions": [
+          {
+            "machine_id": "m",
+            "session_id": "s",
+            "state": "working",
+            "status": "working",
+            "updated_at": "2026-11-10T08:59:00Z"
+          }
+        ],
+        "interactions": [],
+        "plans": {},
+        "feed": []
+      },
+      "expected": {
+        "needs_you": [],
+        "running": [
+          "task:resumed"
+        ],
+        "shelved": [],
+        "tray": {
+          "running": {
+            "n": 1,
+            "rows": [
+              {
+                "key": "task:resumed"
+              }
+            ]
+          },
+          "verify": {
+            "n": 0
+          },
+          "parked": {
+            "n": 0
+          },
+          "review": {
+            "n": 0
+          },
+          "finished": {
+            "n": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "main_includes_non_health_space_plans",
+      "description": "Main lists another conversation's ordinary space plan, but not its health plan. Android only lists local plans.",
+      "source": [
+        "server/internal/assistant/tray/entries.go plansWaiting",
+        "web/src/lib/assistant-entries.ts plansWaiting",
+        "apple/Persona/Views/Assistant/Tasks/ActionTrayModels.swift waitingPlans",
+        "android/core/domain/src/main/kotlin/persona/core/domain/tasks/AssistantEntries.kt plansWaiting"
+      ],
+      "derived": true,
+      "input": {
+        "conversation": "main",
+        "main": "main",
+        "now": "2026-11-10T09:00:00Z",
+        "todos": [],
+        "sessions": [],
+        "interactions": [],
+        "feed": [],
+        "excluded_cross_chat_spaces": ["health"],
+        "plans": {
+          "local": {
+            "id": "local",
+            "conversation": "main",
+            "state": "open",
+            "created_at": "2026-11-10T08:10:00Z",
+            "tasks": []
+          },
+          "travel": {
+            "id": "travel",
+            "conversation": "side",
+            "space": "trips",
+            "state": "open",
+            "created_at": "2026-11-10T08:00:00Z",
+            "tasks": []
+          },
+          "private": {
+            "id": "private",
+            "conversation": "other",
+            "space": "health",
+            "state": "open",
+            "created_at": "2026-11-10T07:00:00Z",
+            "tasks": []
+          }
+        }
+      },
+      "expected": {
+        "needs_you": [
+          "plan:travel",
+          "plan:local"
+        ],
+        "running": [],
+        "shelved": [],
+        "android": {
+          "needs_you": [
+            "plan:local"
+          ],
+          "running": []
+        },
+        "tray": {
+          "running": {
+            "n": 0
+          },
+          "verify": {
+            "n": 0
+          },
+          "parked": {
+            "n": 0
+          },
+          "review": {
+            "n": 0
+          },
+          "finished": {
+            "n": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "a_space_keeps_its_own_pending_plan",
+      "description": "The health conversation still lists its own pending plan and does not collect plans from other conversations.",
+      "source": [
+        "server/internal/assistant/tray/entries.go plansWaiting",
+        "web/src/lib/assistant-entries.test.ts pending plans across Persona conversations",
+        "apple/Persona/Views/Assistant/Tasks/ActionTrayModels.swift waitingPlans"
+      ],
+      "derived": true,
+      "input": {
+        "conversation": "other",
+        "main": "main",
+        "now": "2026-11-10T09:00:00Z",
+        "todos": [],
+        "sessions": [],
+        "interactions": [],
+        "feed": [],
+        "excluded_cross_chat_spaces": ["health"],
+        "plans": {
+          "travel": {
+            "id": "travel",
+            "conversation": "side",
+            "space": "trips",
+            "state": "open",
+            "created_at": "2026-11-10T08:00:00Z",
+            "tasks": []
+          },
+          "private": {
+            "id": "private",
+            "conversation": "other",
+            "space": "health",
+            "state": "open",
+            "created_at": "2026-11-10T07:00:00Z",
+            "tasks": []
+          }
+        }
+      },
+      "expected": {
+        "needs_you": [
+          "plan:private"
+        ],
+        "running": [],
+        "shelved": [],
+        "tray": {
+          "running": {
+            "n": 0
+          },
+          "verify": {
+            "n": 0
+          },
+          "parked": {
+            "n": 0
+          },
+          "review": {
+            "n": 0
+          },
+          "finished": {
+            "n": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "bodyless_and_empty_messages_wait_until_handled",
+      "description": "A missing, null or empty body has no handled timestamp. Sent, filed and dismissed messages stay out.",
+      "source": [
+        "server/internal/assistant/tray/cards.go messageWaits",
+        "web/src/lib/assistant-entries.ts messageWaits",
+        "apple/Persona/Views/Assistant/Tasks/ActionTrayModels.swift messageWaits",
+        "android/core/contracts/src/main/kotlin/persona/core/contracts/Tasks.kt canSend",
+        "apple/Persona/App/TasksStore.swift messageState"
+      ],
+      "derived": true,
+      "input": {
+        "conversation": "main",
+        "main": "main",
+        "now": "2026-11-10T09:00:00Z",
+        "todos": [],
+        "sessions": [],
+        "interactions": [],
+        "plans": {},
+        "feed": [
+          {
+            "id": "absent",
+            "kind": "message",
+            "conversation": "main",
+            "ref": "a",
+            "at": "2026-11-10T07:00:00Z"
+          },
+          {
+            "id": "empty",
+            "kind": "message",
+            "conversation": "main",
+            "ref": "b",
+            "body": {},
+            "at": "2026-11-10T07:00:00Z"
+          },
+          {
+            "id": "null",
+            "kind": "message",
+            "conversation": "main",
+            "ref": "c",
+            "body": null,
+            "at": "2026-11-10T07:00:00Z"
+          },
+          {
+            "id": "sent",
+            "kind": "message",
+            "conversation": "main",
+            "ref": "d",
+            "body": {
+              "sent_at": "2026-11-10T08:00:00Z"
+            },
+            "at": "2026-11-10T07:00:00Z"
+          },
+          {
+            "id": "filed",
+            "kind": "message",
+            "conversation": "main",
+            "ref": "e",
+            "body": {
+              "filed_at": "2026-11-10T08:00:00Z"
+            },
+            "at": "2026-11-10T07:00:00Z"
+          },
+          {
+            "id": "dismissed",
+            "kind": "message",
+            "conversation": "main",
+            "ref": "f",
+            "body": {
+              "dismissed_at": "2026-11-10T08:00:00Z"
+            },
+            "at": "2026-11-10T07:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "needs_you": [
+          "message:absent",
+          "message:empty",
+          "message:null"
+        ],
+        "running": [],
+        "shelved": [],
+        "tray": {
+          "running": {
+            "n": 0
+          },
+          "verify": {
+            "n": 0
+          },
+          "parked": {
+            "n": 0
+          },
+          "review": {
+            "n": 0
+          },
+          "finished": {
+            "n": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "supervisor_progress_resets_the_shelving_clock",
+      "description": "The latest supervisor progress or task update wins. Exactly 48 hours of inactivity shelves a task, one second less does not.",
+      "source": [
+        "server/internal/assistant/tray/triage.go lastActivity",
+        "web/src/lib/todo-triage.ts lastActivity",
+        "apple/Shared/TodoTriage.swift lastActivity",
+        "android/core/domain/src/main/kotlin/persona/core/domain/tasks/TodoTriage.kt lastActivity"
+      ],
+      "derived": true,
+      "input": {
+        "conversation": "main",
+        "main": "main",
+        "now": "2026-11-12T09:00:00Z",
+        "todos": [
+          {
+            "id": "recent",
+            "title": "Check the results",
+            "origin": "main",
+            "created_at": "2026-11-01T08:00:00Z",
+            "updated_at": "2026-11-01T08:00:00Z",
+            "supervision": {
+              "supervisor": "main",
+              "progress": {
+                "at": "2026-11-10T09:00:01Z"
+              }
+            }
+          },
+          {
+            "id": "boundary",
+            "title": "Check the summary",
+            "origin": "main",
+            "created_at": "2026-11-01T08:00:00Z",
+            "updated_at": "2026-11-01T08:00:00Z",
+            "supervision": {
+              "supervisor": "main",
+              "progress": {
+                "at": "2026-11-10T09:00:00Z"
+              }
+            }
+          },
+          {
+            "id": "newer",
+            "title": "Check the calendar",
+            "origin": "main",
+            "created_at": "2026-11-02T08:00:00Z",
+            "updated_at": "2026-11-12T08:00:00Z",
+            "supervision": {
+              "supervisor": "main",
+              "progress": {
+                "at": "2026-11-01T08:00:00Z"
+              }
+            }
+          }
+        ],
+        "sessions": [],
+        "interactions": [],
+        "plans": {},
+        "feed": []
+      },
+      "expected": {
+        "needs_you": [],
+        "running": [
+          "task:newer",
+          "task:recent"
+        ],
+        "shelved": [
+          "task:boundary"
+        ],
+        "tray": {
+          "running": {
+            "n": 2,
+            "rows": [
+              {
+                "key": "task:newer"
+              },
+              {
+                "key": "task:recent"
+              }
+            ],
+            "shelved": [
+              {
+                "key": "task:boundary"
+              }
+            ]
+          },
+          "verify": {
+            "n": 0
+          },
+          "parked": {
+            "n": 0
+          },
+          "review": {
+            "n": 0
+          },
+          "finished": {
+            "n": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "supervisor_progress_keeps_a_delivery_review_counted",
+      "description": "Recent progress keeps the supervisor's delivery hold counted even though the task and delivery timestamps are old.",
+      "source": [
+        "server/internal/assistant/tray/triage.go lastActivity and tray.go review count",
+        "web/src/lib/assistant-entries.ts countsOpen",
+        "apple/Persona/Views/Assistant/Tasks/ActionTrayModels.swift supervisorReviewing"
+      ],
+      "derived": true,
+      "input": {
+        "conversation": "main",
+        "main": "main",
+        "now": "2026-11-12T09:00:00Z",
+        "todos": [
+          {
+            "id": "hold",
+            "title": "Review the release",
+            "origin": "main",
+            "created_at": "2026-11-01T08:00:00Z",
+            "updated_at": "2026-11-01T08:00:00Z",
+            "delivery": {
+              "state": "pr",
+              "unblock": "supervisor",
+              "at": "2026-11-01T08:00:00Z"
+            },
+            "supervision": {
+              "supervisor": "main",
+              "progress": {
+                "at": "2026-11-12T08:00:00Z"
+              }
+            }
+          }
+        ],
+        "sessions": [],
+        "interactions": [],
+        "plans": {},
+        "feed": []
+      },
+      "expected": {
+        "needs_you": [],
+        "running": [
+          "task:hold"
+        ],
+        "shelved": [],
+        "supervisor_review": [
+          "task:hold"
+        ],
+        "web_review": [
+          "task:hold"
+        ],
+        "tray": {
+          "running": {
+            "n": 0
+          },
+          "verify": {
+            "n": 0
+          },
+          "parked": {
+            "n": 0
+          },
+          "review": {
+            "n": 1,
+            "rows": [
+              {
+                "key": "task:hold"
+              }
+            ]
+          },
+          "finished": {
+            "n": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "residual_counts_do_not_override_shelving_or_parking",
+      "description": "An idle session's command count alone cannot prevent shelving at 48 hours or override a supervisor's park.",
+      "source": [
+        "server/internal/assistant/tray/triage.go hasActiveAgentWork and triageDetail",
+        "web/src/lib/todo-triage.ts hasActiveAgentWork and triage",
+        "android/core/domain/src/main/kotlin/persona/core/domain/tasks/AssistantEntries.kt isParkedAssistantTodo",
+        "apple/Shared/TodoTriage.swift triage"
+      ],
+      "derived": true,
+      "input": {
+        "conversation": "main",
+        "main": "main",
+        "now": "2026-11-12T09:00:00Z",
+        "todos": [
+          {
+            "id": "stale",
+            "title": "Revise the draft",
+            "origin": "main",
+            "created_at": "2026-11-10T08:00:00Z",
+            "updated_at": "2026-11-10T09:00:00Z",
+            "agents": [
+              {
+                "machine_id": "m",
+                "session_id": "a"
+              }
+            ],
+            "supervision": {
+              "supervisor": "main",
+              "state": "rework"
+            }
+          },
+          {
+            "id": "park",
+            "title": "Wait for a reply",
+            "origin": "main",
+            "created_at": "2026-11-12T07:00:00Z",
+            "updated_at": "2026-11-12T08:00:00Z",
+            "agents": [
+              {
+                "machine_id": "m",
+                "session_id": "b"
+              }
+            ],
+            "supervision": {
+              "supervisor": "main",
+              "state": "parked",
+              "parked": {
+                "reason": "Waiting for a reply",
+                "waiting_on": "someone_else",
+                "count": 1,
+                "until": "2026-11-13T08:00:00Z"
+              }
+            }
+          }
+        ],
+        "sessions": [
+          {
+            "machine_id": "m",
+            "session_id": "a",
+            "state": "idle",
+            "status": "idle",
+            "updated_at": "2026-11-10T09:00:00Z",
+            "background_tasks_count": 1
+          },
+          {
+            "machine_id": "m",
+            "session_id": "b",
+            "state": "idle",
+            "status": "idle",
+            "updated_at": "2026-11-12T08:00:00Z",
+            "background_working": false,
+            "background_tasks_count": 1
+          }
+        ],
+        "interactions": [],
+        "plans": {},
+        "feed": []
+      },
+      "expected": {
+        "needs_you": [],
+        "running": [
+          "task:park"
+        ],
+        "shelved": [
+          "task:stale"
+        ],
+        "web_parked": [
+          "task:park"
+        ],
+        "tray": {
+          "running": {
+            "n": 0,
+            "shelved": [
+              {
+                "key": "task:stale"
+              }
+            ]
+          },
+          "verify": {
+            "n": 0
+          },
+          "parked": {
+            "n": 1,
+            "rows": [
+              {
+                "key": "task:park"
+              }
+            ]
+          },
+          "review": {
+            "n": 0
+          },
+          "finished": {
+            "n": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "folded_child_keeps_a_parked_task_in_progress_once",
+      "description": "A working child makes its idle parent active despite a supervisor park. The same child in the summary and on another machine adds neither a second command nor a dock row.",
+      "source": [
+        "server/internal/assistant/tray/sessions.go foldedStateWith and foldRows",
+        "web/src/lib/side-fold.ts foldedStateWith",
+        "android/core/domain/src/main/kotlin/persona/core/domain/sort/ChildSessions.kt foldedSessions",
+        "apple/Shared/ChildSessions.swift fold"
+      ],
+      "derived": true,
+      "input": {
+        "conversation": "main",
+        "main": "main",
+        "now": "2026-11-10T10:00:00Z",
+        "todos": [
+          {
+            "id": "draft",
+            "title": "Review the draft",
+            "origin": "main",
+            "created_at": "2026-11-10T08:00:00Z",
+            "updated_at": "2026-11-10T09:00:00Z",
+            "agents": [
+              {
+                "machine_id": "m",
+                "session_id": "lead"
+              }
+            ],
+            "supervision": {
+              "supervisor": "main",
+              "state": "parked",
+              "parked": {
+                "reason": "Waiting for a reply",
+                "waiting_on": "someone_else",
+                "until": "2026-11-11T08:00:00Z",
+                "count": 1
+              }
+            }
+          }
+        ],
+        "sessions": [
+          {
+            "machine_id": "m",
+            "session_id": "lead",
+            "state": "idle",
+            "status": "idle",
+            "updated_at": "2026-11-10T09:00:00Z",
+            "waiting": false,
+            "running_subagents": 1,
+            "children": {
+              "total": 1,
+              "working": 1
+            }
+          },
+          {
+            "machine_id": "other",
+            "session_id": "helper",
+            "state": "working",
+            "status": "working",
+            "updated_at": "2026-11-10T09:00:00Z",
+            "folded_under": "lead",
+            "folded_under_machine_id": "m"
+          }
+        ],
+        "interactions": [],
+        "plans": {},
+        "feed": []
+      },
+      "expected": {
+        "needs_you": [],
+        "running": [
+          "task:draft"
+        ],
+        "shelved": [],
+        "activity": {
+          "task:draft": {
+            "tasks": 0,
+            "subagents": 1,
+            "workflows": 0
+          }
+        },
+        "tray": {
+          "running": {
+            "n": 1,
+            "rows": [
+              {
+                "key": "task:draft"
+              }
+            ]
+          },
+          "verify": {
+            "n": 0
+          },
+          "parked": {
+            "n": 0
+          },
+          "review": {
+            "n": 0
+          },
+          "finished": {
+            "n": 0
+          }
+        }
+      }
+    }
   ]
 }

@@ -152,10 +152,10 @@ func TestAgyUnifiedTokenFileSupport(t *testing.T) {
 	// Secret and path guards protect unified token files just like the legacy file.
 	for _, name := range []string{agy.UnifiedTokenFile, agy.UnifiedSessionFile} {
 		p := filepath.Join(dataDir, name)
-		if !n.agentSecret(p) {
+		if !n.pathGuard().AgentSecret(p) {
 			t.Errorf("agentSecret(%s) = false, want true", name)
 		}
-		if err := n.offLimits(p); err == nil {
+		if err := n.pathGuard().OffLimits(p); err == nil {
 			t.Errorf("offLimits(%s) = nil, want error", name)
 		}
 	}

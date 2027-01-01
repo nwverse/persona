@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexcache"
+
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/wireids"
 	"pgregory.net/rapid"
@@ -144,7 +146,7 @@ func TestWithdrawalsSafetyGuards(t *testing.T) {
 }
 
 func TestWireCacheBackwardClockAndRefreshSafety(t *testing.T) {
-	var q codexqueue.WireCache[string]
+	var q codexcache.WireCache[string]
 	base := time.Unix(1_700_000_000, 0).UTC()
 	ttl := 5 * time.Minute
 
@@ -246,7 +248,7 @@ func TestRapidCodexQueueClockWindowsOracle(t *testing.T) {
 		now := base.Add(time.Duration(deltaSec) * time.Second)
 		wantFresh := ttlSec >= 0 && deltaSec >= 0 && deltaSec <= ttlSec
 
-		var q codexqueue.WireCache[string]
+		var q codexcache.WireCache[string]
 		q.Remember("t1", []string{"a"}, base)
 		texts, ok := q.Cached("t1", now, ttl)
 		if ok != wantFresh {

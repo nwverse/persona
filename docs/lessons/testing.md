@@ -1102,8 +1102,8 @@ Retain strict checks for the complete target set, existing modules, artifact pat
 ## Go tests requiring macOS built-in commands (2026-11-02)
 
 - The Messages reader needs SQLite with JSON output. For a portable run, install `sqlite3` on PATH and use the
-  synthetic home under `server/extensions/imessage/reader/testdata/home`. From `server/`, run
-  `go test -count=1 ./internal/connector/conformance/imessagetest`. The opt-in parity writer requires SQLite.
+  synthetic home under `extensions/imessage/testdata/home`. From `extensions/imessage/`, run
+  `go test -count=1 ./...` (and from `server/`, `go test -count=1 ./internal/connector/conformance/imessagetest`).
 - `sqlite3 -json` prints nothing for no rows, not `[]`; check empty before parsing.
 
 ## Go tests dependent on time of day (2026-11-03, #656, #664)

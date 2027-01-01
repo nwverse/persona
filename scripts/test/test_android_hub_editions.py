@@ -81,10 +81,9 @@ class AndroidHubEditionOracleTests(unittest.TestCase):
         default_off = set(android_hub.default_off_module_ids())
         self.assertTrue(set(smoke.opt_in_ids()) <= default_off)
         self.assertIn("weekly-review", default_off)
-        self.assertIn("imessage", default_off)
         self.assertIn("cache-monitor", default_off)
-        # Default-on modules and standard extensions must not be marked default-off.
-        for active_by_default in ("voice", "knowledge-ui", "knowledge-history"):
+        # Default-on modules and retired bundled standard extensions must not be marked default-off.
+        for active_by_default in ("voice", "knowledge-ui", "knowledge-history", "imessage"):
             self.assertNotIn(active_by_default, default_off)
 
     def test_validate_proof_handles_default_off_carried_modules(self):

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -292,6 +293,13 @@ func (d ruledFolders) Withholds(machine string) func(*proto.Session) bool {
 	}
 }
 
+func (d ruledFolders) ListedByOrca(machine string) func(session string) bool {
+	if !d.BlocksAgentFolder(machine, "") {
+		return nil
+	}
+	return func(session string) bool { return slices.Contains(d.orcas, session) }
+}
+
 func (d ruledFolders) UnknownOwners(machine string) func(session, folder string) bool {
 	if !d.BlocksAgentFolder(machine, "") {
 		return nil
@@ -365,7 +373,8 @@ func TestWithoutBlockedBots(t *testing.T) {
 }
 
 // The rows that the archive alone has are made when they are told. The bots' among them, and those from Orca that nobody knows the owner of,
-// are looked at before, and only while a folder is blocked on their computer.
+// are looked at before, and only while a folder is blocked on their computer. That one is from Orca is its record's word, or the computer's
+// when the record names no app.
 func TestArchivedBots(t *testing.T) {
 	part := archiveread.Part{Records: map[string]archiveread.Record{}}
 	other := archivedRow("other tool's", "/bots/helper")
@@ -375,14 +384,22 @@ func TestArchivedBots(t *testing.T) {
 		key := archiveread.RuntimeListID("studio", row.SessionID)
 		part.Keys, part.Records[key] = append(part.Keys, key), archiveread.Record{Session: archiveread.KeepSession(archiveread.Snapshot(row)), Archived: true}
 	}
+	for session, kind := range map[string]string{"lost": "", "lost codex": "codex_history", "desktop's": proto.SourceClaudeDesktop} { // written again by an earlier version
+		row, key := botRow(session, "/bots/helper", ""), archiveread.RuntimeListID("studio", session)
+		row.SourceKind = kind
+		part.Records[key] = archiveread.Record{Session: archiveread.KeepSession(row), Archived: true}
+	}
+	for _, session := range []string{"lost", "lost codex", "desktop's"} {
+		part.Keys = append(part.Keys, archiveread.RuntimeListID("studio", session))
+	}
 	again := archiveread.RuntimeListID("studio", "written again") // while it was listed from its transcript
 	part.Keys, part.Records[again] = append(part.Keys, again), archiveread.Record{Session: archiveread.KeepSession(botRow("written again", "/bots/helper", "")), Archived: true, Orca: true}
-	blocked := ruledFolders{folder: "/bots/helper", nobodys: []string{"proven"}, orcas: []string{"written again"}}
+	blocked := ruledFolders{folder: "/bots/helper", nobodys: []string{"proven"}, orcas: []string{"written again", "lost", "lost codex", "desktop's", "other tool's", "proven"}}
 	rows := fleetinventory.ArchivedBots(blocked, "studio", part)
-	if listed(rows) != "old chat unknown written again " || !rows[0].Archived || rows[0].Bot().ID != "bot-1" {
+	if listed(rows) != "old chat unknown lost lost codex written again " || !rows[0].Archived || rows[0].Bot().ID != "bot-1" {
 		t.Errorf("blocked there: %+v", rows)
 	}
-	if keys := fleetinventory.BlockedBots(blocked, "studio", rows); len(keys) != 3 || !keys[[2]string{"studio", "unknown"}] || !keys[[2]string{"studio", "written again"}] {
+	if keys := fleetinventory.BlockedBots(blocked, "studio", rows); len(keys) != 5 || !keys[[2]string{"studio", "unknown"}] || !keys[[2]string{"studio", "lost"}] || !keys[[2]string{"studio", "written again"}] {
 		t.Errorf("given to nobody: %v", keys)
 	}
 	for what, got := range map[string][]proto.Session{"no rule": fleetinventory.ArchivedBots(ruledFolders{}, "studio", part), "elsewhere": fleetinventory.ArchivedBots(blocked, "laptop", part),
@@ -390,6 +407,38 @@ func TestArchivedBots(t *testing.T) {
 		if len(got) != 0 {
 			t.Errorf("%s: %+v", what, got)
 		}
+	}
+}
+
+// askedDevices are given what a computer is to be asked about.
+type askedDevices struct {
+	sessions []string
+	unnamed  map[string]string
+	rest     map[string]time.Time
+}
+
+func (d *askedDevices) LearnBotChats(_ string, _ any, kept func() ([]string, map[string]string, map[string]time.Time)) {
+	d.sessions, d.unnamed, d.rest = kept()
+}
+
+// The computer is asked about the records that say Orca, and apart about those that name no app. Of these the ones that name no bot either may
+// still be a blocked bot's. One that names its app is another's. One without a folder may be in a blocked one, and is no part of the rest.
+func TestWhatAComputerIsAskedAbout(t *testing.T) {
+	at, part := time.Unix(1_700_000_000, 0), archiveread.Part{Records: map[string]archiveread.Record{}}
+	tool, codex := archivedRow("tool", "/work/site"), botRow("codex", "/work/site", "")
+	tool.SourceInstanceID, codex.SourceKind = "another", "codex_history"
+	elsewhere := botRow("elsewhere", "/work/site", "")
+	elsewhere.MachineID = "laptop"
+	for _, row := range []proto.Session{archivedRow("orcas", "/work/site"), botRow("plain", "/work/site", ""), codex, botRow("a bot's", "/work/site", "bot-1"), botRow("no folder", "", ""), tool, elsewhere} {
+		part.Records[archiveread.RuntimeListID(row.MachineID, row.SessionID)] = archiveread.Record{Session: archiveread.KeepSession(archiveread.Snapshot(row)), Archived: true, ChangedAt: at}
+	}
+	var asked askedDevices
+	fleetinventory.ArchivedBots(&asked, "studio", part)
+	if want := map[string]string{"plain": "/work/site", "codex": "/work/site", "a bot's": "/work/site", "no folder": ""}; !slices.Equal(asked.sessions, []string{"orcas"}) || !maps.Equal(asked.unnamed, want) {
+		t.Errorf("asked about %q and %q", asked.sessions, asked.unnamed)
+	}
+	if want := map[string]time.Time{"plain": at, "codex": at}; !maps.Equal(asked.rest, want) {
+		t.Errorf("the rest is %v", asked.rest)
 	}
 }
 

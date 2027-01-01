@@ -5,6 +5,8 @@ package node
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"strings"
 	"testing"
 	"time"
@@ -88,17 +90,17 @@ func TestOrcaUpdateInventoryCoversRemoteCodex(t *testing.T) {
 		t.Run(form, func(t *testing.T) {
 			n, target, o, procs, _ := orcaUpdateFixture(t, &inventoryHost{bareHost: bareHost{kind: host.Herdr}})
 			f, c := connectRemoteFixture(t, n, t.TempDir(), "terminal-source", remoteRaw)
-			n.codices.mu.Lock()
-			n.codices.config.Servers = append(n.codices.config.Servers, c.spec)
-			n.codices.mu.Unlock()
+
+			n.codexPool.Configure(proto.CodexConfig{Servers: append(n.codexPool.Inventory().Servers, c.Spec())})
+
 			o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", "codex"))
 			o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 				orcarttest.Agent("tab1:leaf1", "codex", "done")))
 			procs.set("tab1:leaf1", orca.NewProc(120, "codex", "", time.Time{}, ""), orca.NewProc(123, "codex", "", time.Time{}, "")) // npm's wrapper, then codex
 			argv := map[string][]string{
-				"subcommand":           {"/usr/bin/codex", "resume", "--remote", c.spec.Endpoint, remoteRaw},
-				"global":               {"codex", "--remote", c.spec.Endpoint, "resume", remoteRaw},
-				"global-no-alt-screen": {"codex", "--remote", c.spec.Endpoint, "--no-alt-screen", "resume", remoteRaw},
+				"subcommand":           {"/usr/bin/codex", "resume", "--remote", c.Spec().Endpoint, remoteRaw},
+				"global":               {"codex", "--remote", c.Spec().Endpoint, "resume", remoteRaw},
+				"global-no-alt-screen": {"codex", "--remote", c.Spec().Endpoint, "--no-alt-screen", "resume", remoteRaw},
 			}[form]
 			orcaArgv(t, map[int][]string{120: {"node", "/usr/lib/node_modules/codex/bin/codex.js"}, 123: argv})
 			endpoint, thread := doctor.UpdateRemoteResume(argv)
@@ -107,7 +109,7 @@ func TestOrcaUpdateInventoryCoversRemoteCodex(t *testing.T) {
 			if err != nil || !out.Complete {
 				t.Fatalf("remote Codex in Orca: %+v %v", out, err)
 			}
-			found, id := false, codexSourceID(c.spec.Home, remoteRaw, n.codices.config.LegacyHome)
+			found, id := false, codexhome.SourceID(c.Spec().Home, remoteRaw, n.codexPool.Inventory().LegacyHome)
 			for _, row := range out.Rows {
 				found = found || row.Source == "app-server:terminal-source" && row.Session == id && row.Live
 			}
@@ -115,7 +117,7 @@ func TestOrcaUpdateInventoryCoversRemoteCodex(t *testing.T) {
 				t.Fatalf("Orca's Codex not reported through its app-server: %+v", out)
 			}
 			for _, method := range []string{"thread/resume", "turn/start"} {
-				if f.count(method) != 0 {
+				if f.Count(method) != 0 {
 					t.Fatalf("inventory mutated runtime through %s", method)
 				}
 			}
@@ -135,15 +137,15 @@ func TestOrcaUpdateInventoryRefusesWhatItCannotCover(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			n, target, o, procs, _ := orcaUpdateFixture(t)
 			_, c := connectRemoteFixture(t, n, t.TempDir(), "terminal-source", remoteRaw)
-			n.codices.mu.Lock()
-			n.codices.config.Servers = append(n.codices.config.Servers, c.spec)
-			n.codices.mu.Unlock()
+
+			n.codexPool.Configure(proto.CodexConfig{Servers: append(n.codexPool.Inventory().Servers, c.Spec())})
+
 			o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", "codex"))
 			trees := []map[string]any{orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x")}
 			procs.set("tab1:leaf1", orca.NewProc(123, "codex", "", time.Time{}, ""))
-			bound := []string{"codex", "--remote", c.spec.Endpoint, "resume", remoteRaw}
+			bound := []string{"codex", "--remote", c.Spec().Endpoint, "resume", remoteRaw}
 			argv := map[int][]string{123: bound}
-			p := doctor.UpdateProcess{PID: 123, Signature: strings.Repeat("b", 64), RemoteEndpoint: c.spec.Endpoint, RemoteThread: remoteRaw}
+			p := doctor.UpdateProcess{PID: 123, Signature: strings.Repeat("b", 64), RemoteEndpoint: c.Spec().Endpoint, RemoteThread: remoteRaw}
 			switch name {
 			case "claude":
 				procs.set("tab1:leaf1", orca.NewProc(123, "claude", "", time.Time{}, ""))
@@ -155,7 +157,7 @@ func TestOrcaUpdateInventoryRefusesWhatItCannotCover(t *testing.T) {
 				delete(argv, 123)
 			case "two-threads":
 				procs.set("tab1:leaf1", orca.NewProc(123, "codex", "", time.Time{}, ""), orca.NewProc(124, "codex", "", time.Time{}, ""))
-				argv[124] = []string{"codex", "--remote", c.spec.Endpoint, "resume", remoteOther}
+				argv[124] = []string{"codex", "--remote", c.Spec().Endpoint, "resume", remoteOther}
 			case "chat":
 				trees[0] = orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 					orcarttest.Agent(orcart.SessionPanePrefix+"chat-1", "claude", "done"))
@@ -229,10 +231,10 @@ func TestOrcaUpdateInventoryWithTheRunningBridge(t *testing.T) {
 	n.machineID, n.uid = "fixture-machine", "fixture-uid"
 	n.stateReady = make(chan struct{})
 	close(n.stateReady)
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	n.configureCodex(proto.CodexConfig{})
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+	n.codexPool.Configure(proto.CodexConfig{})
 	n.configured()
 	off := false
 	n.eng.botmux = &off

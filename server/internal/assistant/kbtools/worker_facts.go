@@ -181,7 +181,6 @@ func (c *Component) prepareHandoff(ctx context.Context, query, project, lang str
 		}
 		return nil, nil
 	}
-	query = stripQuotedReply(query)
 	e, err := c.host.Knowledge(ctx)
 	if err != nil || e == nil || e.Store == nil {
 		trace.outcome = "knowledge_unavailable"

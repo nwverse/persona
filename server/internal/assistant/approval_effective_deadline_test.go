@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -51,7 +52,7 @@ func TestClarifiedApprovalPublishesPausedAndResumedEffectiveDeadlines(t *testing
 		elapse(50 * time.Millisecond)
 
 		questionAt := time.Now()
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_effective_pause_resume", "Why is this needed?", "owner-effective-1", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_effective_pause_resume", "Why is this needed?", "owner-effective-1", nil, nil); err != nil {
 			t.Fatalf("clarify: %v", err)
 		}
 		if got := awaitPreparedTest(t, done); got.err != nil || !got.out.Clarifying {
@@ -66,7 +67,7 @@ func TestClarifiedApprovalPublishesPausedAndResumedEffectiveDeadlines(t *testing
 		resumedAt := time.Now()
 		ref := SessionRef{MachineID: "mac", SessionID: "s1"}
 		ft.s.fleet.cards.TurnStarted(ref.MachineID, ref.SessionID)
-		clarifyFlow.TurnEnded(resolvePortFor(ft.s), ref.MachineID, ref.SessionID)
+		(approvaldurable.ClarifyFlow{}).TurnEnded(resolvePortFor(ft.s), ref.MachineID, ref.SessionID)
 		remainingAtQuestion := original.Sub(questionAt)
 		resumedDeadline := resumedAt.Add(remainingAtQuestion)
 		checkEffectiveDeadline(t, ft, "ix_effective_pause_resume", resumedDeadline, 3)
@@ -104,7 +105,7 @@ func TestClarifiedApprovalPublishesCumulativePauseDeadlineAndExpiresStaleCard(t 
 				applies.Add(1)
 				return "unexpected apply", nil
 			})
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_effective_repeated_questions", "First question", "owner-effective-repeat-1", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_effective_repeated_questions", "First question", "owner-effective-repeat-1", nil, nil); err != nil {
 			t.Fatalf("first clarify: %v", err)
 		}
 		awaitPreparedTest(t, done)
@@ -115,15 +116,15 @@ func TestClarifiedApprovalPublishesCumulativePauseDeadlineAndExpiresStaleCard(t 
 		// already spent remains part of this card's cumulative pause budget.
 		ref := SessionRef{MachineID: "mac", SessionID: "s1"}
 		ft.s.fleet.cards.TurnStarted(ref.MachineID, ref.SessionID)
-		clarifyFlow.TurnEnded(resolvePortFor(ft.s), ref.MachineID, ref.SessionID)
+		(approvaldurable.ClarifyFlow{}).TurnEnded(resolvePortFor(ft.s), ref.MachineID, ref.SessionID)
 		elapse(50 * time.Millisecond)
 		secondQuestionAt := time.Now()
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_effective_repeated_questions", "Second question", "owner-effective-repeat-2", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_effective_repeated_questions", "Second question", "owner-effective-repeat-2", nil, nil); err != nil {
 			t.Fatalf("second clarify: %v", err)
 		}
 		budgetDeadline := secondQuestionAt.Add(clarificationPauseBudget - firstPause)
 		elapse(200 * time.Millisecond)
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_effective_repeated_questions", "Follow-up while paused", "owner-effective-repeat-3", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_effective_repeated_questions", "Follow-up while paused", "owner-effective-repeat-3", nil, nil); err != nil {
 			t.Fatalf("repeated clarify: %v", err)
 		}
 		// A repeated question in the same pause changes neither the pause start

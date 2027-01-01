@@ -862,12 +862,19 @@ func (c *Curator) applyDecisions(f entry.Facet, batch []*entry.Entry, ds []consD
 					break
 				}
 			}
-			if err := c.Invalidate(t.ID, a.ID, a.First, run.ID); err != nil {
-				run.Counts["consolidate_protected"]++
-				c.standalone(a, "protected", run)
+			if err := c.supersede(t.ID, a.ID, a.First, run.ID); err != nil {
+				why := "protected"
+				if errors.Is(err, errMissingQuoteDate) {
+					why = "missing_date"
+				}
+				run.Counts["consolidate_"+why]++
+				c.standalone(a, why, run)
 				break
 			}
 			run.Counts["consolidate_replaced"]++
+			if cur := s.Entries[a.ID]; cur == nil || !cur.Live() {
+				break
+			}
 			if f == entry.World || t.Grain == entry.Action {
 				c.standalone(a, "replaces", run)
 				break
@@ -919,6 +926,8 @@ func (c *Curator) fileInto(a, t *entry.Entry, why string, run *store.Run) {
 // flagOnceWrong marks an entry started beside one the user (or the assistant) marked wrong: "曾被标不对", with the
 // wrong entry's id after the colon.
 const flagOnceWrong = "once_wrong:"
+
+var errMissingQuoteDate = errors.New("missing quote date")
 
 // markedWrong: the entry's last verdict is wrong (entry.Live is false for it, but it is still a filing target).
 func markedWrong(e *entry.Entry) bool {

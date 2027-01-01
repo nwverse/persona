@@ -124,9 +124,7 @@ func keptHub(t *testing.T, hubJSON string, machines ...MachineConfig) (*Hub, *ht
 // keep records manager o as the keeper of machine mid.
 func keep(t *testing.T, h *Hub, mid, o string) {
 	t.Helper()
-	h.devices.moving.Lock()
-	defer h.devices.moving.Unlock()
-	requireNoError(t, h.setKept(context.Background(), mid, o))
+	requireNoError(t, h.reg().ChangeKept(context.Background(), mid, o))
 }
 
 // A manager that keeps its own list: once it reports it holds hub.json's machines as its own, they move out of
@@ -167,13 +165,12 @@ func TestAManagerKeepsItsOwnList(t *testing.T) {
 	if st, err := os.Stat(copies[0]); err != nil || st.Mode().Perm() != 0o600 {
 		t.Fatalf("the copy's mode: %v %v", st, err)
 	}
-	if cfg := h.devicesConfigFor(devicesOwner); cfg.Machines != nil || !cfg.MachinesOwn {
+	if cfg := h.reg().ConfigForManager(devicesOwner); cfg.Machines != nil || !cfg.MachinesOwn {
 		t.Fatalf("the hand-over to a manager that holds its own list: machines %v, machines_own %v", cfg.Machines, cfg.MachinesOwn)
 	}
 	eventually(t, 10*time.Second, "a devices.config with no machines sent to it", func() bool {
-		h.devices.mu.Lock()
-		defer h.devices.mu.Unlock()
-		return strings.Contains(string(h.devices.sent[devicesOwner]), `"machines":null`)
+
+		return strings.Contains(string(h.reg().SentBytes(devicesOwner)), `"machines":null`)
 	})
 	if r := h.pendingRestart(""); len(r.Reasons) != 0 {
 		t.Fatalf("a machine moved out of hub.json asks for a restart: %v", r.Reasons)
@@ -182,7 +179,7 @@ func TestAManagerKeepsItsOwnList(t *testing.T) {
 		t.Fatalf("what the hub knows of box: %+v", mc)
 	}
 	eventually(t, 10*time.Second, "box online through its manager", func() bool {
-		m := h.machineByID("box")
+		m := h.reg().MachineByID("box")
 		return m != nil && m.snapshot().Online
 	})
 	// Out of hub.json but kept: the admin page shows it running, not removed at the next restart.
@@ -208,9 +205,10 @@ func TestAManagerKeepsItsOwnList(t *testing.T) {
 		t.Fatalf("the edit is not in the own list: %s", list)
 	}
 	// A rename of one it keeps goes to its list too, and the machine keeps its connection (machine_rename.go).
-	h.machineByID("box").mu.Lock()
-	connectedAt := h.machineByID("box").connectedAt
-	h.machineByID("box").mu.Unlock()
+	m := h.reg().MachineByID("box")
+	m.mu.Lock()
+	connectedAt := m.connectedAt
+	m.mu.Unlock()
 	if got, err := h.renameMachine(ctx, "box", "Studio box", "admin", "admin"); err != nil || got != "Studio box" {
 		t.Fatalf("rename a kept machine: %q %v", got, err)
 	}
@@ -219,7 +217,7 @@ func TestAManagerKeepsItsOwnList(t *testing.T) {
 		t.Fatalf("the rename is not in the own list, or went to hub.json: %s", list)
 	}
 	eventually(t, 10*time.Second, "box shown renamed, still connected", func() bool {
-		m := h.machineByID("box")
+		m := h.reg().MachineByID("box")
 		s := m.snapshot()
 		m.mu.Lock()
 		same := m.connectedAt.Equal(connectedAt)
@@ -231,7 +229,7 @@ func TestAManagerKeepsItsOwnList(t *testing.T) {
 	if w := adminMachinesRequest(h, "DELETE", "/api/v1/admin/machines/lap", ""); w.Code != 200 {
 		t.Fatalf("remove: %d %s", w.Code, w.Body.String())
 	}
-	if ids := ownListIDs(t, file); len(ids) != 1 || h.keptBy("lap") != "" || h.machineByID("lap") != nil {
+	if ids := ownListIDs(t, file); len(ids) != 1 || h.keptBy("lap") != "" || h.reg().MachineByID("lap") != nil {
 		t.Fatalf("after the removal: own list %v", ids)
 	}
 	if _, ok := h.devtok.devices.Authenticate[principal](ctx, lapToken, h.credentialLookupDeps()); ok {
@@ -241,7 +239,7 @@ func TestAManagerKeepsItsOwnList(t *testing.T) {
 	// The manager away: an edit of what it keeps is answered as such, nothing changes.
 	mgr.stop()
 	eventually(t, 10*time.Second, "the manager gone", func() bool { return h.busConnOf(devicesOwner) == nil })
-	if _, err := h.removeKeptMachine(ctx, "box"); !errors.Is(err, errKeeperAway) {
+	if _, err := h.reg().RemoveKeptMachine(ctx, "box"); !errors.Is(err, errKeeperAway) {
 		t.Fatalf("a removal with its manager away: %v", err)
 	}
 	if h.keptBy("box") != devicesOwner {
@@ -260,12 +258,12 @@ func TestAManagerKeepsItsOwnList(t *testing.T) {
 	eventually(t, 10*time.Second, "the manager gone again", func() bool { return h.busConnOf(devicesOwner) == nil })
 
 	// A hub that restarts still has it, as its manager last reported it.
-	h.saveMachineEntries(ctx)
+	h.reg().SaveMachineEntries(ctx)
 	next := newTestHub(t)
 	next.store, next.bus.idents = st, idents
 	next.cfg.dir = h.cfg.dir
 	next.startDevices(ctx)
-	if m := next.machineByID("box"); m == nil || m.ownerOrCarrier() != devicesOwner || m.snapshot().Hostname == "" {
+	if m := next.reg().MachineByID("box"); m == nil || m.ownerOrCarrier() != devicesOwner || m.snapshot().Hostname == "" {
 		t.Fatalf("box after the restart: %+v", m)
 	}
 }
@@ -351,12 +349,9 @@ func connectKeeper(t *testing.T, h *Hub, srv *httptest.Server, id string, list .
 		"capabilities": []string{assistantwire.CapabilityConfigOwn, assistantwire.CapabilityMachinesOwn}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	h.devices.mu.Lock()
-	if h.devices.ownListHeld == nil {
-		h.devices.ownListHeld = map[string]bool{}
-	}
-	h.devices.ownListHeld[id] = true // as its report would say
-	h.devices.mu.Unlock()
+
+	h.reg().SetOwnListHeld(id, true) // as its report would say
+
 	return f
 }
 
@@ -376,7 +371,7 @@ func TestKeptMachinesMove(t *testing.T) {
 	a := connectKeeper(t, h, srv, "m-0a0a0a", far)
 	b := connectKeeper(t, h, srv, "m-0b0b0b")
 	keep(t, h, "far", a.id)
-	if from, err := h.moveMachine(ctx, "far", b.id); err != nil || from != a.id {
+	if from, err := h.reg().MoveMachine(ctx, "far", b.id); err != nil || from != a.id {
 		t.Fatalf("move to b: %s %v", from, err)
 	}
 	if e := b.has("far"); string(e) != string(far) || a.has("far") != nil || h.keptBy("far") != b.id {
@@ -386,7 +381,7 @@ func TestKeptMachinesMove(t *testing.T) {
 	// The one that keeps it away: it stays.
 	b.stop()
 	eventually(t, 15*time.Second, "b gone", func() bool { return h.busConnOf(b.id) == nil })
-	if _, err := h.moveMachine(ctx, "far", a.id); !errors.Is(err, errKeeperAway) || h.keptBy("far") != b.id {
+	if _, err := h.reg().MoveMachine(ctx, "far", a.id); !errors.Is(err, errKeeperAway) || h.keptBy("far") != b.id {
 		t.Fatalf("a move with its keeper away: %v, kept by %q", err, h.keptBy("far"))
 	}
 
@@ -395,19 +390,19 @@ func TestKeptMachinesMove(t *testing.T) {
 	a.mu.Lock()
 	a.list["far"] = far
 	a.mu.Unlock()
-	if _, err := h.moveMachine(ctx, "far", devicesOwner); err != nil {
+	if _, err := h.reg().MoveMachine(ctx, "far", devicesOwner); err != nil {
 		t.Fatal(err)
 	}
 	if ids := hubJSONMachines(t, h.cfg.dir); len(ids) != 1 || ids[0] != "far" || h.keptBy("far") != "" || a.has("far") != nil {
 		t.Fatalf("moved to the carrier: hub.json %v, kept by %q", ids, h.keptBy("far"))
 	}
-	if h.entryOwner("far") != devicesOwner || h.cfgEntry("far") == nil {
+	if h.reg().EntryOwner("far") != devicesOwner || h.cfgEntry("far") == nil {
 		t.Fatal("not the carrier's hub.json machine")
 	}
 
 	// A manager removed takes what it kept with it.
 	keep(t, h, "near", a.id)
-	h.releaseMachines(ctx, a.id)
+	h.reg().ReleaseMachines(ctx, a.id)
 	if h.keptBy("near") != "" || h.knownEntry("near") != nil {
 		t.Fatal("a removed manager's machine is still known")
 	}
@@ -425,14 +420,14 @@ func TestSettleOwnListAsTheKeeperHasIt(t *testing.T) {
 	a := connectKeeper(t, h, srv, "m-0a0a0a")
 	// The carrier reported box (the hub shows it); it moves to a: a is put it before it leaves hub.json.
 	h.takeMachineEntries(devicesOwner, devicewireStates("box", json.RawMessage(box)))
-	if _, err := h.moveMachine(ctx, "box", a.id); err != nil {
+	if _, err := h.reg().MoveMachine(ctx, "box", a.id); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, 5*time.Second, "box put to a", func() bool { return strings.Contains(string(a.has("box")), "tc-s3cret") })
 	if ids := hubJSONMachines(t, h.cfg.dir); len(ids) != 1 {
 		t.Fatalf("box left hub.json before a had it: %v", ids)
 	}
-	h.settleOwnList(a.id) // a's next report
+	h.reg().SettleOwnList(a.id) // a's next report
 	if ids := hubJSONMachines(t, h.cfg.dir); len(ids) != 0 || h.keptBy("box") != a.id {
 		t.Fatalf("box did not move out once a had it: hub.json %v, kept by %q", ids, h.keptBy("box"))
 	}
@@ -443,21 +438,21 @@ func TestSettleOwnListAsTheKeeperHasIt(t *testing.T) {
 	a.list["desk"] = json.RawMessage(`{"id":"desk","name":"Desk","kind":"ssh","ssh_host":"old.example"}`)
 	a.mu.Unlock()
 	requireNoError(t, os.WriteFile(filepath.Join(h.cfg.dir, "hub.json"), []byte(`{"machines":[`+desk+`]}`), 0o600))
-	h.addMachineLive(MachineConfig{ID: "desk", Name: "Desk", Kind: "ssh", SSHHost: "desk.example"})
-	_ = h.devices.owners.Transfer(ctx, nil, "desk", a.id, "")
-	h.settleOwnList(a.id)
+	h.reg().AddMachineLive(MachineConfig{ID: "desk", Name: "Desk", Kind: "ssh", SSHHost: "desk.example"})
+	h.restoreOwner("desk", a.id)
+	h.reg().SettleOwnList(a.id)
 	if !strings.Contains(string(a.has("desk")), "desk.example") || len(hubJSONMachines(t, h.cfg.dir)) != 1 {
 		t.Fatalf("the edited entry: a has %s, hub.json %v", a.has("desk"), hubJSONMachines(t, h.cfg.dir))
 	}
-	h.settleOwnList(a.id)
+	h.reg().SettleOwnList(a.id)
 	if len(hubJSONMachines(t, h.cfg.dir)) != 0 || h.keptBy("desk") != a.id {
 		t.Fatal("desk did not move out once a had it as hub.json had it")
 	}
 
 	// One that left hub.json (removed in the admin page, gone at the restart) is not put back.
-	h.addMachineLive(MachineConfig{ID: "left", Name: "Left", Kind: "ssh", SSHHost: "left.example"})
-	_ = h.devices.owners.Transfer(ctx, nil, "left", a.id, "")
-	h.settleOwnList(a.id)
+	h.reg().AddMachineLive(MachineConfig{ID: "left", Name: "Left", Kind: "ssh", SSHHost: "left.example"})
+	h.restoreOwner("left", a.id)
+	h.reg().SettleOwnList(a.id)
 	if a.has("left") != nil || h.keptBy("left") != "" {
 		t.Fatal("a machine removed from hub.json was put to its manager")
 	}
@@ -466,14 +461,11 @@ func TestSettleOwnListAsTheKeeperHasIt(t *testing.T) {
 	a.mu.Lock()
 	a.list["far"] = json.RawMessage(`{"id":"far"}`)
 	a.mu.Unlock()
-	h.devices.mu.Lock()
-	if h.devices.lastNamed == nil {
-		h.devices.lastNamed = map[string]map[string]bool{}
-	}
-	h.devices.lastNamed[a.id] = map[string]bool{"box": true, "desk": true, "far": true}
-	h.devices.mu.Unlock()
+
+	h.reg().SetLastNamed(a.id, map[string]bool{"box": true, "desk": true, "far": true})
+
 	keep(t, h, "far", devicesOwner)
-	h.settleOwnList(a.id)
+	h.reg().SettleOwnList(a.id)
 	if a.has("far") != nil || a.has("box") == nil {
 		t.Fatal("a still has a machine that is not its own (or lost its own)")
 	}
@@ -484,20 +476,20 @@ func TestSettleOwnListAsTheKeeperHasIt(t *testing.T) {
 	}
 
 	// It holds its list: its hand-over carries none, the computers waiting to be confirmed still.
-	if cfg := h.devicesConfigFor(a.id); cfg.Machines != nil || !cfg.MachinesOwn || cfg.PendingUnknown != h.trustUnknown() {
+	if cfg := h.reg().ConfigForManager(a.id); cfg.Machines != nil || !cfg.MachinesOwn || cfg.PendingUnknown != h.trustUnknown() {
 		t.Fatalf("the hand-over to a keeper: %+v", cfg)
 	}
-	h.devices.mu.Lock()
-	h.devices.ownListHeld[a.id] = false // before it said it holds it: the hand-over carries what is staged for it
-	h.devices.mu.Unlock()
-	if cfg := h.devicesConfigFor(a.id); cfg.Machines == nil {
+
+	h.reg().SetOwnListHeld(a.id, false) // before it said it holds it: the hand-over carries what is staged for it
+
+	if cfg := h.reg().ConfigForManager(a.id); cfg.Machines == nil {
 		t.Fatal("a manager that has not said it holds its list is handed nothing to take over")
 	}
 
 	// Its build no longer names machines.own: it is handed no list at all.
 	a.stop()
 	eventually(t, 15*time.Second, "a gone", func() bool { return h.busConnOf(a.id) == nil })
-	if cfg := h.devicesConfigFor(a.id); cfg.Machines != nil || cfg.MachinesOwn {
+	if cfg := h.reg().ConfigForManager(a.id); cfg.Machines != nil || cfg.MachinesOwn {
 		t.Fatalf("handed to a keeper without machines.own: %+v", cfg)
 	}
 }
@@ -526,28 +518,28 @@ func TestTheDefaultMachineStaysMoved(t *testing.T) {
 	srv := newHubServer(t, h)
 	b := connectKeeper(t, h, srv, "m-0b0b0b")
 	c := connectKeeper(t, h, srv, "m-0c0c0c")
-	if _, err := h.moveMachine(ctx, "hubhost", b.id); err != nil {
+	if _, err := h.reg().MoveMachine(ctx, "hubhost", b.id); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, 5*time.Second, "put to b", func() bool { return b.has("hubhost") != nil })
-	h.settleOwnList(b.id)
+	h.reg().SettleOwnList(b.id)
 	if h.keptBy("hubhost") != b.id {
 		t.Fatalf("not kept by b: %q", h.keptBy("hubhost"))
 	}
-	if _, err := h.moveMachine(ctx, "hubhost", c.id); err != nil {
+	if _, err := h.reg().MoveMachine(ctx, "hubhost", c.id); err != nil {
 		t.Fatal(err)
 	}
 	if c.has("hubhost") == nil || b.has("hubhost") != nil || h.keptBy("hubhost") != c.id {
 		t.Fatal("the second move did not go to c")
 	}
 	// Removing it would not last (it is in hub.json again at every start): refused, with what to do instead.
-	if kept, err := h.removeKeptMachine(ctx, "hubhost"); !kept || !errors.Is(err, errDefaultMachine) || c.has("hubhost") == nil {
+	if kept, err := h.reg().RemoveKeptMachine(ctx, "hubhost"); !kept || !errors.Is(err, errDefaultMachine) || c.has("hubhost") == nil {
 		t.Fatalf("removing the default machine: %v %v", kept, err)
 	}
 	next := newHub()
 	next.cfg.dir = h.cfg.dir
 	next.startDevices(ctx)
-	if o := next.entryOwner("hubhost"); o != c.id {
+	if o := next.reg().EntryOwner("hubhost"); o != c.id {
 		t.Fatalf("after a restart the default machine is %s's, not c's", o)
 	}
 }
@@ -563,19 +555,19 @@ func TestADedicatedKeptMachineNeverGoesToTheCarrier(t *testing.T) {
 	if b.has("ded") == nil || h.keptBy("ded") != b.id {
 		t.Fatalf("the dedicated machine is not in b's own list: kept by %q", h.keptBy("ded"))
 	}
-	if _, err := h.moveMachine(ctx, "ded", devicesOwner); err == nil || b.has("ded") == nil {
+	if _, err := h.reg().MoveMachine(ctx, "ded", devicesOwner); err == nil || b.has("ded") == nil {
 		t.Fatalf("a dedicated machine moved to the carrier: %v", err)
 	}
-	if _, err := h.moveMachine(ctx, "ded", c.id); err != nil {
+	if _, err := h.reg().MoveMachine(ctx, "ded", c.id); err != nil {
 		t.Fatal(err)
 	}
-	reserved := h.devices.owners.Reservation("ded")
+	reserved := h.reg().ReservedOwner("ded")
 	if c.has("ded") == nil || b.has("ded") != nil || reserved != c.id {
 		t.Fatalf("after the move to c: reservation %q", reserved)
 	}
-	h.releaseMachines(ctx, b.id)
-	if c.has("ded") == nil || h.entryOwner("ded") != c.id {
-		t.Fatalf("the release of b took c's dedicated machine: owner %s", h.entryOwner("ded"))
+	h.reg().ReleaseMachines(ctx, b.id)
+	if c.has("ded") == nil || h.reg().EntryOwner("ded") != c.id {
+		t.Fatalf("the release of b took c's dedicated machine: owner %s", h.reg().EntryOwner("ded"))
 	}
 }
 
@@ -583,17 +575,17 @@ func TestADedicatedKeptMachineNeverGoesToTheCarrier(t *testing.T) {
 // hub.json stages for it, whatever the last connection said.
 func TestANewConnectionHoldsItsListOnlyOnceItSaysSo(t *testing.T) {
 	h := newTestHub(t)
-	h.devices.mu.Lock()
-	h.devices.ownListHeld = map[string]bool{devicesOwner: true}
-	h.devices.lastNamed = map[string]map[string]bool{devicesOwner: {"box": true}}
-	h.devices.mu.Unlock()
+
+	h.reg().ReplaceOwnListHeld(map[string]bool{devicesOwner: true})
+	h.reg().ReplaceLastNamed(map[string]map[string]bool{devicesOwner: {"box": true}})
+
 	h.devicesConnected(devicesOwner)
-	if h.listHeld(devicesOwner) {
+	if h.reg().OwnListHeld(devicesOwner) {
 		t.Fatal("a new connection counted as holding its list")
 	}
-	h.devices.mu.Lock()
-	_, named := h.devices.lastNamed[devicesOwner]
-	h.devices.mu.Unlock()
+
+	_, named := h.reg().LastNamedState(devicesOwner)
+
 	if named {
 		t.Fatal("the last connection's report kept for the new one")
 	}
@@ -629,10 +621,11 @@ func TestAdminMachinesShowKeptMachinesActive(t *testing.T) {
 	h.startDevices(context.Background())
 	kept := newMachine(h, MachineConfig{ID: "lap", Name: "Lap", Kind: kindLink})
 	gone := newMachine(h, MachineConfig{ID: "old", Name: "Old", Kind: kindLink})
-	h.fleet.mu.Lock()
-	h.machines = []*Machine{kept, gone}
-	h.byID["lap"], h.byID["old"] = kept, gone
-	h.fleet.mu.Unlock()
+
+	h.reg().ReplaceRosterOrder([]*Machine{kept, gone})
+	h.reg().PutMachine("lap", kept)
+	h.reg().PutMachine("old", gone)
+
 	keep(t, h, "lap", "m-0a0a0a")
 	if s := adminStates(h); s["lap"] != "active" || s["old"] != "pending_remove" {
 		t.Fatalf("admin page states: %v (want lap active, old pending_remove)", s)
@@ -652,7 +645,7 @@ func TestAMachineOnlyInTheCarriersOwnListIsKept(t *testing.T) {
 	node.resident = true
 	startTestManagerWith(t, h, srv, map[string]func(context.Context) (net.Conn, error){"spare": node.dialer(h)}, file)
 	eventually(t, 10*time.Second, "spare listed, the carrier recorded as its keeper", func() bool {
-		return h.machineByID("spare") != nil && h.keptBy("spare") == devicesOwner
+		return h.reg().MachineByID("spare") != nil && h.keptBy("spare") == devicesOwner
 	})
 	if mc := h.knownEntry("spare"); mc == nil || mc.SSHHost != "spare.example" || adminStates(h)["spare"] != "active" {
 		t.Fatalf("what the hub knows of spare: %+v, on the admin page: %v", mc, adminStates(h))
@@ -666,7 +659,7 @@ func TestAMachineOnlyInTheCarriersOwnListIsKept(t *testing.T) {
 	if w := adminMachinesRequest(h, "DELETE", "/api/v1/admin/machines/spare", ""); w.Code != 200 {
 		t.Fatalf("remove: %d %s", w.Code, w.Body.String())
 	}
-	if ids := ownListIDs(t, file); len(ids) != 0 || h.keptBy("spare") != "" || h.machineByID("spare") != nil {
+	if ids := ownListIDs(t, file); len(ids) != 0 || h.keptBy("spare") != "" || h.reg().MachineByID("spare") != nil {
 		t.Fatalf("after the removal: own list %v, kept by %q", ids, h.keptBy("spare"))
 	}
 }
@@ -678,25 +671,24 @@ func TestAMachineOnlyInTheCarriersOwnListIsKept(t *testing.T) {
 func TestOnlyWhatTheCarrierHasNowIsKept(t *testing.T) {
 	h, srv := keptHub(t, `{"machines":[]}`, MachineConfig{ID: "removed", Kind: "ssh"}, MachineConfig{ID: "again", Kind: "ssh"})
 	for _, mid := range []string{"deleted", "removed", "again", "readded", "never"} { // the carrier never had "never"
-		h.clearKept(context.Background(), mid)
+		h.reg().ClearKept(context.Background(), mid)
 	}
 	requireNoError(t, os.WriteFile(filepath.Join(h.cfg.dir, "hub.json"), []byte(`{"machines":[{"id":"again","kind":"ssh"}]}`), 0o600))
 	keep(t, h, "readded", devicesOwner)
-	h.devices.mu.Lock()
-	h.devices.left, h.devices.keptRead = nil, false // a restart: only what was written stays
-	h.devices.mu.Unlock()
-	requireNoError(t, h.keptLoaded(context.Background()))
+
+	// A restart retains only what the previous process wrote.
+	requireNoError(t, h.reg().LoadKept(t.Context(), h))
 	a := connectKeeper(t, h, srv, "m-0a0a0a", json.RawMessage(`{"id":"odd","kind":"ssh","ssh_host":"odd.example"}`))
 	c := connectKeeper(t, h, srv, devicesOwner, json.RawMessage(`{"id":"here","kind":"ssh","ssh_host":"here.example"}`),
 		json.RawMessage(`{"id":"deleted","kind":"ssh"}`), json.RawMessage(`{"id":"removed","kind":"ssh"}`),
 		json.RawMessage(`{"id":"again","kind":"ssh"}`), json.RawMessage(`{"id":"readded","kind":"ssh"}`))
-	h.devices.mu.Lock()
-	h.devices.lastNamed = map[string]map[string]bool{a.id: {"odd": true}, c.id: {"here": true, "gone": true, "deleted": true, "removed": true, "again": true, "readded": true}}
-	h.devices.mu.Unlock()
-	h.settleOwnList(a.id)
-	h.settleOwnList(c.id)
-	if h.keptBy("odd") != "" || h.entryOwner("odd") != devicesOwner || a.has("odd") == nil {
-		t.Fatalf("another manager's unknown machine: kept by %q, owner %q, in its list: %v", h.keptBy("odd"), h.entryOwner("odd"), a.has("odd") != nil)
+
+	h.reg().ReplaceLastNamed(map[string]map[string]bool{a.id: {"odd": true}, c.id: {"here": true, "gone": true, "deleted": true, "removed": true, "again": true, "readded": true}})
+
+	h.reg().SettleOwnList(a.id)
+	h.reg().SettleOwnList(c.id)
+	if h.keptBy("odd") != "" || h.reg().EntryOwner("odd") != devicesOwner || a.has("odd") == nil {
+		t.Fatalf("another manager's unknown machine: kept by %q, owner %q, in its list: %v", h.keptBy("odd"), h.reg().EntryOwner("odd"), a.has("odd") != nil)
 	}
 	if h.keptBy("gone") != "" || h.knownEntry("gone") != nil {
 		t.Fatalf("a machine the carrier no longer has: kept by %q", h.keptBy("gone"))
@@ -705,11 +697,44 @@ func TestOnlyWhatTheCarrierHasNowIsKept(t *testing.T) {
 		t.Fatalf("the machine the carrier has: kept by %q, known as %+v", h.keptBy("here"), mc)
 	}
 	for mid, again := range map[string]bool{"deleted": false, "removed": false, "again": true, "readded": true} {
-		if (h.keptBy(mid) == devicesOwner) != again || (c.has(mid) != nil) != again || h.devices.left[mid]+h.devices.left["never"] != "" {
-			t.Fatalf("%s, added again %v: kept by %q, in the carrier's list: %v, noted for %q", mid, again, h.keptBy(mid), c.has(mid) != nil, h.devices.left[mid])
+		if (h.keptBy(mid) == devicesOwner) != again || (c.has(mid) != nil) != again || h.reg().LeftOwner(mid)+h.reg().LeftOwner("never") != "" {
+			t.Fatalf("%s, added again %v: kept by %q, in the carrier's list: %v, noted for %q", mid, again, h.keptBy(mid), c.has(mid) != nil, h.reg().LeftOwner(mid))
 		}
 	}
-	if h.clearKept(context.Background(), "here"); c.has("here") != nil || h.devices.left["here"] != "" {
-		t.Fatalf("taken away with the carrier there: in its list: %v, noted for %q", c.has("here") != nil, h.devices.left["here"])
+	if h.reg().ClearKept(context.Background(), "here"); c.has("here") != nil || h.reg().LeftOwner("here") != "" {
+		t.Fatalf("taken away with the carrier there: in its list: %v, noted for %q", c.has("here") != nil, h.reg().LeftOwner("here"))
 	}
+}
+
+// The keeper is online, so removal must finish all the way through the
+// durable cleanup before another move can take the same roster lock.
+func TestOnlineKeptRemovalAllowsNextMove(t *testing.T) {
+	h, srv := keptHub(t, `{"machines":[]}`)
+	a := connectKeeper(t, h, srv, "m-0a0a0a", json.RawMessage(`{"id":"other","kind":"ssh"}`))
+	b := connectKeeper(t, h, srv, "m-0b0b0b")
+	keep(t, h, "other", a.id)
+	requireNoError(t, h.addOwnedLocalMachine(t.Context(), &MachineConfig{ID: "ded", Kind: "local"}, a.id))
+	if _, ok := h.reg().ReportedEntryOf(a.id, "ded"); !ok || h.reg().ReservedOwner("ded") != a.id || a.has("ded") == nil {
+		t.Fatal("missing dedicated machine before removal")
+	}
+	removed := make(chan *httptest.ResponseRecorder, 1)
+	go func() { removed <- adminMachinesRequest(h, "DELETE", "/api/v1/admin/machines/ded", "") }()
+	w := receiveWithin(t, removed, 5*time.Second, "online keeper removal did not return")
+	if w.Code != 200 {
+		t.Fatalf("remove: %d %s", w.Code, w.Body)
+	}
+	if _, ok := h.reg().ReportedEntryOf(a.id, "ded"); ok || h.keptBy("ded") != "" || h.reg().ReservedOwner("ded") != "" || a.has("ded") != nil {
+		t.Fatal("removal left a report, keeper or reservation")
+	}
+	for _, key := range []string{machinesKeptKey, "managers.machines"} {
+		var stored map[string]string
+		found, err := h.managerStore().Setting(t.Context(), key, &stored)
+		if err != nil || !found || stored["ded"] != "" {
+			t.Fatalf("after removal %s = %v, found %v, err %v", key, stored, found, err)
+		}
+	}
+	moved := make(chan error, 1)
+	go func() { _, err := h.reg().MoveMachine(t.Context(), "other", b.id); moved <- err }()
+	requireNoError(t, receiveWithin(t, moved, 5*time.Second, "move after removal stalled"))
+	requireEqual(t, h.keptBy("other"), b.id, "next move")
 }

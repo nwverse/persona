@@ -69,7 +69,7 @@ func TestTasksGAUpgradeOverHTTP(t *testing.T) {
 		srv := httptest.NewServer(h.routes())
 		t.Cleanup(srv.Close)
 		node := connectTaskNode(t, h, "box")
-		h.byID["box"].setSessions(append([]proto.Session{
+		h.reg().MachineByID("box").setSessions(append([]proto.Session{
 			{SessionID: owner, Title: "Owner", Cwd: "/work/app"},
 			{SessionID: planner, Title: "Release planning", Cwd: "/work/app"},
 		}, workers...))

@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodels"
@@ -37,23 +36,10 @@ func validateCodexConfigModel(home string) error {
 	return refusal(proto.CodeCodexInvalidConfigModel, msg, data)
 }
 
-// readCodexHomeModelEfforts reads effort metadata (including hidden models) from <home>/models_cache.json.
-func readCodexHomeModelEfforts(home string) (map[string]agentexec.CodexModelEfforts, bool) {
-	leaf, ok := codexmodel.ReadHomeModelEfforts(home)
-	if !ok {
-		return nil, false
-	}
-	out := make(map[string]agentexec.CodexModelEfforts, len(leaf))
-	for k, v := range leaf {
-		out[k] = agentexec.CodexModelEfforts{Levels: v.Levels, Def: v.Def, Tiers: v.Tiers}
-	}
-	return out, len(out) > 0
-}
-
 func (n *Node) codexAppLauncherModels(ctx context.Context, refresh bool) (proto.LauncherModels, error) {
 	home := n.codexHome()
 	_, model, effort, stamp := modelswitch.CodexCatalogConfig(nil, []string{"CODEX_HOME=" + home}, n.home)
-	key := n.home + "\x00" + codexAppLauncher + "\x00codex\x00" + home + "\x00" + stamp
+	key := n.home + "\x00" + codexdesktop.Launcher + "\x00codex\x00" + home + "\x00" + stamp
 	res, err := launchers.ReadModels(key, refresh, nil, func() (proto.LauncherModels, error) {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), launchers.ModelsTimeout)
 		defer cancel()

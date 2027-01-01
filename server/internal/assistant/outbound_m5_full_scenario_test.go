@@ -1006,7 +1006,7 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 			<-done
 		}
 		// Grant MUST still be intact and unconsumed!
-		matcher := approvaldurable.NewCompositeMatcher(&h.Service.oneShot, compositeFacts{s: h.Service, active: h.Service, sameMachine: inboxHost{s: h.Service}})
+		matcher := approvaldurable.NewCompositeMatcher(&h.Service.oneShot, compositeFacts{s: h.Service, activeTodoSource: h.Service, sameMachineSource: inboxHost{s: h.Service}})
 		if !matcher.Probe("server", "s1", "larkcli", "bot", targetGroup, approved) {
 			t.Fatal("composite one-shot was prematurely consumed by non-plain-group request")
 		}

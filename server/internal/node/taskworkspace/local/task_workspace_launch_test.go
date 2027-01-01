@@ -21,26 +21,8 @@ type launchRefusalHost struct {
 }
 
 func (launchRefusalHost) DesktopLauncher(string) bool { return false }
-func (launchRefusalHost) Sessions(context.Context) []proto.Session {
+func (launchRefusalHost) Sessions(context.Context, bool) []proto.Session {
 	return nil
-}
-func (launchRefusalHost) LaunchStopped(context.Context, string, string, bool, bool) bool {
-	return false
-}
-func (launchRefusalHost) StartFailed(err error) bool {
-	var re *rpc.Error
-	if !errors.As(err, &re) || len(re.Data) == 0 {
-		return false
-	}
-	var d struct {
-		Delivered string `json:"delivered"`
-		Pane      string `json:"pane"`
-		KeptUntil string `json:"kept_until"`
-	}
-	if json.Unmarshal(re.Data, &d) != nil || d.Delivered != "none" {
-		return false
-	}
-	return d.Pane == "" && d.KeptUntil == ""
 }
 func (h launchRefusalHost) StartSession(ctx context.Context, params json.RawMessage) (*proto.Session, any, error) {
 	return h.startSession(ctx, params)
@@ -287,7 +269,7 @@ type listingHost struct {
 	row proto.Session
 }
 
-func (h listingHost) Sessions(context.Context) []proto.Session { return []proto.Session{h.row} }
+func (h listingHost) Sessions(context.Context, bool) []proto.Session { return []proto.Session{h.row} }
 
 func TestObservedForReadonlyStart(t *testing.T) {
 	const root, id = "/src/app", "0e000000-0000-4000-8000-000000000101"

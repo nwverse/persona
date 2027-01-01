@@ -429,25 +429,32 @@ func (c *conversation) skydiveToolOutput(e event) string {
 		if err != nil {
 			return skydiveRefusal(err, skydivecore.CodeInvalidMode)
 		}
+		if req.Machine != "" {
+			sk.SetMachine(req.Machine)
+		}
 		ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
 		defer cancel()
 		resp, err := c.pl.hub.skydiveMode(ctx, req)
 		if err != nil {
 			var he *hubError
 			if errors.As(err, &he) && he.Code != "" {
+				reconcileHubError(sk, he.Code, he.Message)
 				return refusalJSON(skydivecore.ErrorCode(he.Code), he.Message)
 			}
 			return refusalJSON(skydivecore.CodeSkydiveUnavail, "hub did not accept the mode change")
 		}
-		st := sk.Snapshot()
 		if resp.Report.State.Mode.Valid() {
-			st = resp.Report.State
+			sk.Reconcile(resp.Report.State)
 		}
+		st := sk.Snapshot()
 		return skydiveJSON(map[string]any{"ok": true, "mode": st.Mode, "phase": st.Phase, "lease_epoch": st.LeaseEpoch, "approval_revision": st.ApprovalRevision})
 	case "skydive_control":
 		machine, req, err := sk.PrepareBatch(e.args)
 		if err != nil {
 			return skydiveRefusal(err, skydivecore.CodeStaleLease)
+		}
+		if machine != "" {
+			sk.SetMachine(machine)
 		}
 		ctx, cancel := context.WithCancel(c.ctx)
 		done := sk.RegisterInFlight(cancel)
@@ -457,9 +464,7 @@ func (c *conversation) skydiveToolOutput(e event) string {
 		if err != nil {
 			var he *hubError
 			if errors.As(err, &he) {
-				if he.Code == string(skydivecore.CodeHumanPreempted) {
-					sk.HumanPreempted(0)
-				}
+				reconcileHubError(sk, he.Code, he.Message)
 				code := skydivecore.ErrorCode(he.Code)
 				if code == "" {
 					code = skydivecore.CodeSkydiveUnavail
@@ -471,10 +476,10 @@ func (c *conversation) skydiveToolOutput(e event) string {
 			}
 			return refusalJSON(skydivecore.CodeSkydiveUnavail, "hub did not accept the control batch")
 		}
-		state := sk.Snapshot()
 		if resp.State.Mode.Valid() {
-			state = resp.State
+			sk.Reconcile(resp.State)
 		}
+		state := sk.Snapshot()
 		return skydiveJSON(map[string]any{"ok": true, "receipt": json.RawMessage(resp.Receipt), "mode": state.Mode, "phase": state.Phase})
 	default:
 		return refusalJSON(skydivecore.CodeSkydiveUnavail, fmt.Sprintf("unknown skydive tool %q", e.name))

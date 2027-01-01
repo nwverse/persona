@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -98,6 +99,70 @@ func DropDelivery(ctx context.Context, box runtime.Outbox, e runtime.Envelope, h
 		}
 	}
 	return box.Discard(ctx, e)
+}
+
+// DropMergedPRPending discards pending/queued pre-merge PR-event and PR-status wake envelopes for (todoID, prURL).
+// For an envelope already queued on a node (NodeQueue=true), withdrawQueued attempts to withdraw the node-queued
+// input before dropping the Hub envelope: a retryable error keeps the envelope for retry, and a runtime that does
+// not support withdrawal leaves the NodeQueue envelope intact rather than pretending the node input was cancelled.
+func DropMergedPRPending(
+	ctx context.Context, box runtime.Outbox, todoID, prURL string, hash func(string) string,
+	isPreMergeKind func(string) bool, isPreMergeSignal func(json.RawMessage) bool,
+	withdrawQueued func(machine, session, clientMsgID string) (withdrawn bool, err error),
+	lock func(string) func(),
+) error {
+	rows, err := box.Pending(ctx)
+	if err != nil {
+		return err
+	}
+	var dropErr error
+	for _, e := range rows {
+		if e.Key().TodoID() != todoID {
+			continue
+		}
+		switch e.Key().Purpose() {
+		case runtime.PREvent():
+			var d struct {
+				NodeQueue bool
+				Event     struct{ PRURL, Kind string }
+			}
+			if err := e.Decode(&d); err != nil || !taskapp.SamePR(d.Event.PRURL, prURL) || !isPreMergeKind(d.Event.Kind) {
+				continue
+			}
+			unlock := lock(e.Key().Round())
+			latest, found, lerr := box.Lookup(ctx, e.Key())
+			if lerr != nil {
+				dropErr = errors.Join(dropErr, lerr)
+			} else if found && latest.State() != runtime.Acked() {
+				var cur struct{ NodeQueue bool }
+				_ = latest.Decode(&cur)
+				canDrop := true
+				if cur.NodeQueue && latest.Transport().Kind() == runtime.Worker() {
+					if withdrawQueued == nil {
+						canDrop = false
+					} else {
+						withdrawn, werr := withdrawQueued(latest.Transport().Machine(), latest.Transport().Session(), latest.Transport().ID())
+						if werr != nil {
+							dropErr = errors.Join(dropErr, werr)
+							canDrop = false
+						} else if !withdrawn {
+							canDrop = false
+						}
+					}
+				}
+				if canDrop {
+					dropErr = errors.Join(dropErr, DropDelivery(ctx, box, latest, hash))
+				}
+			}
+			unlock()
+		case runtime.PRStatusWake():
+			var raw json.RawMessage
+			if err := e.Decode(&raw); err == nil && isPreMergeSignal(raw) {
+				dropErr = errors.Join(dropErr, DropDelivery(ctx, box, e, hash))
+			}
+		}
+	}
+	return dropErr
 }
 
 // FactsOf are the last observed facts of the PR at url among a task's: pr with its status, and the earlier ones. Its

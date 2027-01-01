@@ -68,7 +68,7 @@ type codexCard struct {
 	pane     string
 	ask      *transcript.CodexAsk
 	approval *screen.CodexApprovalDialog
-	desktop  *codexSource
+	desktop  *codexdaemon.Source
 	main     *nodeassistant.CodexConn
 }
 
@@ -90,8 +90,8 @@ type codexCards struct {
 	outsideAsks              map[string]string               // session id → card id of the active clq_ card last listed to the hub
 	outsideAskCache          map[string]outsideAskCacheEntry // session id → stat-cached bounded read-only pending AskUserQuestion
 	pagerAt                  map[string]time.Time            // pane → when its transcript pager was last closed to show a dialog
-	joins                    codexdaemon.JoinBook            // session id → joining it on its app-server (codex_daemon.go)
-	input                    agyInputs                       // commands waiting for input in agy panes (agyinput.go)
+
+	input agyInputs // commands waiting for input in agy panes (agyinput.go)
 }
 
 // approvalOccurrenceCard keeps one open dialog's identity stable across screen
@@ -121,7 +121,7 @@ func (n *Node) watchCodexCards(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		n.joinCodexPanes(ctx)
+		n.codexPool.JoinPanes(ctx, n.codexPool.ObserveExits(&n.codexPanes))
 		n.syncCodexCards(ctx)
 	}
 }
@@ -134,7 +134,7 @@ func (n *Node) openCards(ctx context.Context) (cards []proto.Interaction, skippa
 	skippable = map[string]bool{}
 	for _, c := range n.codexCardsNow(ctx, "") {
 		cards = append(cards, c.ix)
-		if c.ix.IsNativeCodexQuestion() && c.ask.HasStableOccurrence(c.desktop != nil && c.desktop.path == "") {
+		if c.ix.IsNativeCodexQuestion() && c.ask.HasStableOccurrence(c.desktop != nil && c.desktop.Path() == "") {
 			skippable[c.ix.ID] = true
 		}
 	}
@@ -143,7 +143,7 @@ func (n *Node) openCards(ctx context.Context) (cards []proto.Interaction, skippa
 	cards = append(cards, n.cursorApprovalCards(ctx)...)
 	cards = append(cards, n.runtimes.inputCards()...)
 	// Matching blocked folders may resolve a symlink on the filesystem.
-	return slices.DeleteFunc(cards, func(ix proto.Interaction) bool { return n.sessionBlocked(ix.SessionID, ix.Cwd) }), skippable
+	return slices.DeleteFunc(cards, func(ix proto.Interaction) bool { return n.Blocked(ix.SessionID, ix.Cwd) }), skippable
 }
 
 // A cardList is what one look at the open cards tells the hub.
@@ -175,10 +175,8 @@ func (n *Node) syncCodexCards(ctx context.Context) {
 	defer n.cx.publication.Unlock()
 	cards, skippable := n.openCards(ctx)
 	snapshot := proto.CodexInteractions{NativeEvidence: true, Facts: n.nativeQuestionFacts(ctx)}
-	if r := n.codices; r != nil {
-		r.mu.Lock()
-		snapshot.ArchivedSessions, snapshot.ArchivedThrough = r.archivedQuestions, r.archivedThrough
-		r.mu.Unlock()
+	if r := n.codexPool; r != nil {
+		snapshot.ArchivedSessions, snapshot.ArchivedThrough = r.ArchivedQuestions()
 	}
 	now := time.Now()
 	l := n.cx.list(cards, skippable, snapshot, now)
@@ -190,8 +188,8 @@ func (n *Node) syncCodexCards(ctx context.Context) {
 	}
 	if l.changed && n.peer != nil && ctx.Err() == nil {
 		if err := n.peer.Notify("codex.interactions", l.CodexInteractions); err == nil {
-			if r := n.codices; r != nil {
-				r.archiveWatch.Published(l.Interactions)
+			if r := n.codexPool; r != nil {
+				r.Archives().Published(l.Interactions)
 			}
 			n.cx.mu.Lock()
 			n.cx.sentOccurrences = l.key
@@ -233,10 +231,10 @@ func (n *Node) codexCardsNow(ctx context.Context, only string) []codexCard {
 	for id, a := range agents {
 		// A joined thread's app-server hands Persona its approvals and overlay questions itself (codex_remote_asks.go):
 		// only its async questions, which are messages rather than requests, are read here.
-		a.joined = a.main != nil || n.codexJoined(id)
+		a.joined = a.main != nil || n.codexPool.Joined(id)
 		agents[id] = a
 	}
-	desktop := n.desktopCodexAskSources(only)
+	desktop := n.codexPool.QuestionSources(only)
 	var out []codexCard
 	own := n.lazyOwnPersona()
 	for id, a := range agents {
@@ -310,13 +308,13 @@ func (n *Node) codexCardsNow(ctx context.Context, only string) []codexCard {
 		if _, terminal := agents[id]; terminal {
 			continue
 		}
-		row, known := n.lastCodexRow(id)
+		row, known := n.codexPool.LastRow(id)
 		a := codexAgent{kind: "codex", cwd: row.Cwd}
 		agents[id] = a // Keep the incremental tail while this desktop chat is listed.
 		if !known || !n.nativeQuestionVisible(row, own) {
 			continue
 		}
-		path := src.path
+		path := src.Path()
 		if path == "" {
 			path = n.codexAppHistoryFile(src)
 		}
@@ -340,37 +338,12 @@ func (n *Node) codexCardsNow(ctx context.Context, only string) []codexCard {
 	return out
 }
 
-func (n *Node) desktopCodexAskSources(only string) map[string]codexSource {
-	sources := map[string]codexSource{}
-	if n.codices != nil {
-		n.codices.mu.Lock()
-		defer n.codices.mu.Unlock()
-		for id, src := range n.codices.desktopAsks {
-			if n.codices.exits != nil && n.codices.exits.IsExited(id) {
-				continue
-			}
-			if only == "" || id == only {
-				sources[id] = src
-			}
-		}
-	}
-	return sources
-}
-
 type codexAgent struct {
 	main            *nodeassistant.CodexConn
 	kind, pane, cwd string
 	pid             int
 	readDialog      bool
 	joined          bool // on its app-server (codex_daemon.go)
-}
-
-// codexJoined: Persona has joined the session's thread on the app-server that runs it (codex_remote.go,
-// codex_daemon.go), which sends its approvals and overlay questions as cards of their own; reading the TUI for those too
-// would ask twice.
-func (n *Node) codexJoined(id string) bool {
-	_, t, err := n.codexOwner(id)
-	return err == nil && t.joined
 }
 
 // forget drops the rollouts of sessions no longer live.
@@ -738,7 +711,7 @@ func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, cr
 		false, // the joined upgrade below is applied only to a plain async route
 		waitUntilIdle,
 	)
-	if target == codexask.RouteAsync && n.codexJoined(session) {
+	if target == codexask.RouteAsync && n.codexPool.Joined(session) {
 		target = codexask.RouteRemote
 	}
 	switch target {

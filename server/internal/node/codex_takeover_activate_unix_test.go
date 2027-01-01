@@ -7,6 +7,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"net"
 	"os"
 	"path/filepath"
@@ -61,11 +63,11 @@ func TestCodexHeldSharedAppServerReportsSocketGone(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	n.codices.scan = func() []codexProcess {
-		return []codexProcess{{pid: os.Getpid(), home: home, endpoint: "unix://"}}
-	}
-	n.discoverCodex()
-	id := n.registerCodex(home, remoteRaw, path)
+	setProcesses(n, func() []codexdiscovery.Process {
+		return []codexdiscovery.Process{{PID: os.Getpid(), Home: home, Endpoint: "unix://"}}
+	})
+	n.codexPool.Discover()
+	id := n.codexPool.Register(home, remoteRaw, path)
 	s := byID(n.codexSessions(map[string]bool{}))[id]
 	want := i18n.T(i18n.Default, "codex-history.shared_socket_gone")
 	if s.ReadOnlyReason != want {
@@ -80,15 +82,14 @@ func TestCodexHeldSharedAppServerReportsSocketGone(t *testing.T) {
 	closedAddr := ln.Addr().String()
 	_ = ln.Close()
 	customEP := "ws://" + closedAddr
-	n.codices.scan = func() []codexProcess {
-		return []codexProcess{{pid: os.Getpid(), home: home, endpoint: customEP}}
-	}
-	n.discoverCodex()
-	n.ensureCodexRemote(t.Context(), proto.CodexServer{ID: "srv-custom", Home: canonicalCodexHome(home, n.home), Endpoint: customEP})
+	setProcesses(n, func() []codexdiscovery.Process {
+		return []codexdiscovery.Process{{PID: os.Getpid(), Home: home, Endpoint: customEP}}
+	})
+	n.codexPool.Discover()
+	n.codexPool.AttachServers(t.Context(), []proto.CodexServer{{ID: "srv-custom", Home: canonicalCodexHome(home, n.home), Endpoint: customEP}})
 	waitFor(t, "custom listener unreachable diagnostic", func() bool {
-		n.codices.mu.Lock()
-		defer n.codices.mu.Unlock()
-		return n.codices.remoteDiags[customEP] == codexDiagUnreachable
+
+		return n.codexPool.SharedReadOnlyReason(home, customEP) == i18n.T(i18n.Default, "codex-history.shared_unreachable")
 	})
 	s = byID(n.codexSessions(map[string]bool{}))[id]
 	wantUnreachable := i18n.T(i18n.Default, "codex-history.shared_unreachable")
@@ -114,7 +115,7 @@ func TestCodexTakeoverRespectsActiveThreadWriterLock(t *testing.T) {
 		t.Fatalf("flock setup: %v", err)
 	}
 
-	n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return nil, nil }
+	n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return nil, nil }
 	s := byID(listSessions(t, n))[startThread]
 	if s.Capabilities.Takeover == nil || !s.Capabilities.Takeover.Running || s.Capabilities.Takeover.CanResume || s.Capabilities.Takeover.Reason != "unavailable" {
 		t.Fatalf("locked thread takeover cap = %+v", s.Capabilities.Takeover)
@@ -140,7 +141,7 @@ func TestCodexTakeoverRespectsActiveThreadWriterLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	sharedCalled := false
-	n.takeovers.shared = func(context.Context, codexSource) ([]string, error) {
+	n.takeovers.shared = func(context.Context, codexdaemon.Source) ([]string, error) {
 		sharedCalled = true
 		return []string{"codex", "--remote", "unix:///shared/socket"}, nil
 	}
@@ -229,8 +230,8 @@ esac
 
 			oldRead := readCodexWriterProcess
 			oldFG := checkTmuxWriterForeground
-			readCodexWriterProcess = func(pid int) (codexProcess, bool) {
-				return codexProcess{pid: pid, tmuxPane: "%11", tmuxSocket: "/tmp/tmux-501/work"}, true
+			readCodexWriterProcess = func(pid int) (codexdiscovery.Process, bool) {
+				return codexdiscovery.Process{PID: pid, TmuxPane: "%11", TmuxSocket: "/tmp/tmux-501/work"}, true
 			}
 			checkTmuxWriterForeground = func(int, int, string) bool { return tc.fgOK }
 			t.Cleanup(func() {
@@ -285,8 +286,8 @@ esac
 		n.hosts = host.NewRegistry(newTmuxHostWithClient(tmux.Client{Bin: bin}))
 		oldRead := readCodexWriterProcess
 		oldFG := checkTmuxWriterForeground
-		readCodexWriterProcess = func(pid int) (codexProcess, bool) {
-			return codexProcess{pid: pid, tmuxPane: "%11"}, true
+		readCodexWriterProcess = func(pid int) (codexdiscovery.Process, bool) {
+			return codexdiscovery.Process{PID: pid, TmuxPane: "%11"}, true
 		}
 		// Prepare calls verifyOwner (#1 -> true), send calls pre-read verifyOwner (#2 -> true),
 		// then post-read verifyOwner (#3 -> false, simulating exit during capture-pane).
@@ -323,11 +324,11 @@ func TestCodexTakeoverSafeQuitHerdrHerdrCoreAndTernPanes(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		kind string
-		proc codexProcess
+		proc codexdiscovery.Process
 	}{
-		{"herdr", host.Herdr, codexProcess{pid: writer.PID, pane: "w1:p2"}},
-		{"herdr-core", host.HerdrCore, codexProcess{pid: writer.PID, herdrCore: "hc-7"}},
-		{"tern", host.Tern, codexProcess{pid: writer.PID, ternPane: "42"}},
+		{"herdr", host.Herdr, codexdiscovery.Process{PID: writer.PID, Pane: "w1:p2"}},
+		{"herdr-core", host.HerdrCore, codexdiscovery.Process{PID: writer.PID, HerdrCore: "hc-7"}},
+		{"tern", host.Tern, codexdiscovery.Process{PID: writer.PID, TernPane: "42"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fh := &fakeTakeoverLauncherHost{
@@ -338,7 +339,7 @@ func TestCodexTakeoverSafeQuitHerdrHerdrCoreAndTernPanes(t *testing.T) {
 			n := remoteTestNode(t)
 			n.hosts = host.NewRegistry(fh)
 			oldRead := readCodexWriterProcess
-			readCodexWriterProcess = func(int) (codexProcess, bool) { return tc.proc, true }
+			readCodexWriterProcess = func(int) (codexdiscovery.Process, bool) { return tc.proc, true }
 			t.Cleanup(func() { readCodexWriterProcess = oldRead })
 
 			send, err := n.prepareCodexWriterQuit(context.Background(), writer)
@@ -414,8 +415,8 @@ func TestCodexTakeoverSafeQuitHerdrHerdrCoreAndTernPanes(t *testing.T) {
 		n := remoteTestNode(t)
 		n.hosts = host.NewRegistry(fh)
 		oldRead := readCodexWriterProcess
-		readCodexWriterProcess = func(int) (codexProcess, bool) {
-			return codexProcess{pid: writer.PID, pane: "w1:p2"}, true
+		readCodexWriterProcess = func(int) (codexdiscovery.Process, bool) {
+			return codexdiscovery.Process{PID: writer.PID, Pane: "w1:p2"}, true
 		}
 		t.Cleanup(func() { readCodexWriterProcess = oldRead })
 
@@ -435,15 +436,15 @@ func TestCodexTakeoverExternalTerminalNeverSignalsAndOffersContinue(t *testing.T
 	defer f.Close()
 
 	// Process holds rollout open from an ordinary external terminal (no tmux/herdr/herdr-core/tern/orca env).
-	n.codices.scan = func() []codexProcess {
-		return []codexProcess{{pid: os.Getpid(), home: n.codexHome()}}
-	}
-	n.codices.checked = func() ([]codexProcess, bool) { return n.codices.scan(), true }
-	n.discoverCodex()
+	setProcesses(n, func() []codexdiscovery.Process {
+		return []codexdiscovery.Process{{PID: os.Getpid(), Home: n.codexHome()}}
+	})
+
+	n.codexPool.Discover()
 
 	oldRead := readCodexWriterProcess
-	readCodexWriterProcess = func(pid int) (codexProcess, bool) {
-		return codexProcess{pid: pid, home: n.codexHome()}, true
+	readCodexWriterProcess = func(pid int) (codexdiscovery.Process, bool) {
+		return codexdiscovery.Process{PID: pid, Home: n.codexHome()}, true
 	}
 	t.Cleanup(func() { readCodexWriterProcess = oldRead })
 

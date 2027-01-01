@@ -74,9 +74,9 @@ func TestDevelopmentCompatibility(t *testing.T) {
 					t.Fatalf("unexpected compatibility claim before build: %+v, %v", preview, err)
 				}
 				if scenario == "automatic" {
-					setSessions(server.machines[0], proto.Session{SessionID: "busy", Status: proto.StatusWorking})
+					setSessions(server.reg().MachinesNow()[0], proto.Session{SessionID: "busy", Status: proto.StatusWorking})
 					updater.Install(t.Context(), true)
-					setSessions(server.machines[0])
+					setSessions(server.reg().MachinesNow()[0])
 					if notices != 1 || updater.WantsAuto() {
 						t.Fatalf("automatic build was not held: %d notifications", notices)
 					}
