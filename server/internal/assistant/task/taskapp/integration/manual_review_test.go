@@ -185,6 +185,7 @@ func TestManualReviewImplicitReadonly(t *testing.T) {
 		t.Run(tc.field, func(t *testing.T) {
 			initial, hub, store, id := setupWaitUntilEnv(t)
 			initial.Close()
+			hub.devices[1].ClaudeVersion = "2.1.0"
 			st := &reviewSlotStore{store}
 			s := newService(assistant.Options{Hub: hub, Devices: newWaitUntilDevices(hub), Store: func() assistant.Store { return st }, Logf: t.Logf})
 			defer s.Close()
@@ -225,4 +226,15 @@ func (s *reviewSlotStore) FeedConversations(_ context.Context, refs, kinds []str
 		}
 	}
 	return out, nil
+}
+
+// Both supervisor conversations belong to the default, visible space.
+func (*reviewSlotStore) ConversationSpaces(_ context.Context, ids []string) (map[string]string, error) {
+	spaces := make(map[string]string)
+	for _, id := range ids {
+		if id == "lead0001" || id == "main0001" {
+			spaces[id] = ""
+		}
+	}
+	return spaces, nil
 }

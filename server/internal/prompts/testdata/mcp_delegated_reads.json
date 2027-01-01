@@ -1561,7 +1561,7 @@
   },
   "task_plan/en": {
     "Name": "task_plan",
-    "Description": "Auto: main/lead, readonly, user_requested or preapproved. Money/irreversible steps need Start. Queued != started. Explicit repo URL/path wins. Optional lookup only for repo work. For review use todo_id for a fresh read-only reviewer. Use review_scope only for untracked work.\n\nwait_seconds observes one immediate dispatch for up to 50s. It never answers, retries, cancels or replaces task_review.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "Description": "Explicit repo URL/path wins. Optional lookup only for repo work. task_type=review + todo_id starts a new read-only session. External only: review_scope.\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -1994,7 +1994,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Advice. See boundary_constraints"
+                "description": "Advisory"
               },
               "boundary_constraints": {
                 "type": "object",
@@ -2101,8 +2101,7 @@
                 "type": "string"
               },
               "tier": {
-                "type": "string",
-                "description": "preset;speed wins"
+                "type": "string"
               },
               "speed": {
                 "type": "string",
@@ -2123,7 +2122,7 @@
   },
   "task_plan/ja": {
     "Name": "task_plan",
-    "Description": "Auto: main/lead, readonly, user_requested or preapproved. Money/irreversible steps need Start. Queued != started. Explicit repo URL/path wins. Optional lookup only for repo work. For review use todo_id for a fresh read-only reviewer. Use review_scope only for untracked work.\n\nwait_seconds observes one immediate dispatch for up to 50s. It never answers, retries, cancels or replaces task_review.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "Description": "Explicit repo URL/path wins. Optional lookup only for repo work. task_type=review + todo_id starts a new read-only session. External only: review_scope.\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -2663,8 +2662,7 @@
                 "type": "string"
               },
               "tier": {
-                "type": "string",
-                "description": "preset;speed wins"
+                "type": "string"
               },
               "speed": {
                 "type": "string",
@@ -2685,7 +2683,7 @@
   },
   "task_plan/zh-Hans": {
     "Name": "task_plan",
-    "Description": "Auto: main/lead, readonly, user_requested or preapproved. Money/irreversible steps need Start. Queued != started. Explicit repo URL/path wins. Optional lookup only for repo work. For review use todo_id for a fresh read-only reviewer. Use review_scope only for untracked work.\n\nwait_seconds observes one immediate dispatch for up to 50s. It never answers, retries, cancels or replaces task_review.",
+    "Description": "Explicit repo URL/path wins. Optional lookup only for repo work. task_type=review + todo_id starts a new read-only session. External only: review_scope.\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -3118,7 +3116,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Advice. See boundary_constraints"
+                "description": "Advisory"
               },
               "boundary_constraints": {
                 "type": "object",
@@ -3225,8 +3223,7 @@
                 "type": "string"
               },
               "tier": {
-                "type": "string",
-                "description": "preset;speed wins"
+                "type": "string"
               },
               "speed": {
                 "type": "string",
