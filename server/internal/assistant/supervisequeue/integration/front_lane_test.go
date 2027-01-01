@@ -545,7 +545,7 @@ func TestFrontLaneHandsToLead(t *testing.T) {
 		}
 		w.start(proto.StatusIdle, proto.StatusWorking)
 		w.sessions(proto.StatusIdle, proto.StatusIdle)
-		time.Sleep(time.Hour)
+		<-time.After(time.Hour)
 		synctest.Wait()
 		if r := receipt(t, w); got(w, "lead-conv", words) != 1 || got(w, "main-conv", words) != 0 || r.State != assistantwire.FrontLaneHanded {
 			t.Errorf("the lead has it %d times and the main conversation %d, and the receipt says %+v", got(w, "lead-conv", words), got(w, "main-conv", words), r)
@@ -574,7 +574,7 @@ func TestFrontLaneHandsToLead(t *testing.T) {
 		}
 		send(t, w, "message-0001", long, "")
 		w.sessions(proto.StatusIdle, proto.StatusIdle)
-		time.Sleep(25 * time.Hour)
+		<-time.After(25 * time.Hour)
 		synctest.Wait()
 		if r := receipt(t, w); got(w, "main-conv", long) != 1 || r.State != assistantwire.FrontLaneRefused {
 			t.Errorf("the main conversation has it %d times, and the receipt says %+v", got(w, "main-conv", long), r)

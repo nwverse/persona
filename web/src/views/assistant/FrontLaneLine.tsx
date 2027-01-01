@@ -1,11 +1,14 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { t } from "../../i18n";
 import { conversationRoute } from "../../lib/conversation-page";
 import { takeBack, type FrontLaneAnswer, type FrontLaneLead } from "../../lib/front-lane";
 import { plainMarkdown } from "../../lib/plain-markdown";
 import { href, onLinkClick } from "../../lib/router";
 import { useStore } from "../../lib/store";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { NARROW_QUERY, useMedia } from "../../ui/overlay";
 import { Icon } from "../../ui/icons";
+import { FRONT_LANE_RECEIPT_BACK, FRONT_LANE_RECEIPT_LEAD, projectFrontLaneReceipt } from "./front-lane-receipt-placements";
 
 function leadStatus({ state, waits }: FrontLaneLead): string | undefined {
   switch (state) {
@@ -22,6 +25,13 @@ function leadStatus({ state, waits }: FrontLaneLead): string | undefined {
  *  (#52083). conversation is the chat it was written in. */
 export function FrontLaneLine({ conversation, ...message }: FrontLaneAnswer & { conversation: string }) {
   const { said, answer, lead } = message;
+  const [going, setGoing] = useState(false);
+  const assistant = useStore((s) => s.assistant), sessions = useStore((s) => s.sessions);
+  const placements = usePublicUIPlacements(), narrow = useMedia(NARROW_QUERY);
+  const shown = useMemo(() => projectFrontLaneReceipt(placements, narrow ? "compact" : "regular"), [placements, narrow]);
+  const machineOf = (sid: string) => Object.entries(sessions).find(([, rows]) => rows.some((r) => r.session_id === sid))?.[0] ?? assistant?.machine_id;
+  const mid = machineOf(conversation), leadMid = lead && machineOf(lead.id);
+  const status = lead && leadStatus(lead), route = lead && leadMid && conversationRoute(leadMid, lead.id, sessions, assistant);
   if (lead?.state === "returned") { // the message itself is further down, as the main chat got it
     return <p data-testid="front-lane-lead" className="text-label text-ink-3">{t("assistant-tasks.front_lane_returned", { lead: lead.title })}</p>;
   }
@@ -30,7 +40,26 @@ export function FrontLaneLine({ conversation, ...message }: FrontLaneAnswer & { 
       <div className="flex justify-end pl-10">
         <div className="whitespace-pre-wrap rounded-[18px] bg-user-bubble px-4 py-2.5 [overflow-wrap:anywhere]">{said}</div>
       </div>
-      {lead ? <LeadReceipt conversation={conversation} message={message} lead={lead} /> : (
+      {lead ? (
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-label text-ink-2" aria-live="polite">
+          <span className="inline-flex min-w-0 items-center gap-1">
+            <Icon name="forward" size={12} className="shrink-0 text-ink-3" />
+            <span className="min-w-0 [overflow-wrap:anywhere]">
+              {t("assistant-tasks.front_lane_handed_to")}{" "}
+              {shown.leadChat && route
+                ? <a href={href(route)} data-ui-placement={FRONT_LANE_RECEIPT_LEAD} onClick={(e) => onLinkClick(e, route)} className="font-medium text-accent hover:underline">{lead.title}</a>
+                : <b className="font-medium">{lead.title}</b>}
+              {status && <> · {status}</>}
+            </span>
+          </span>
+          {shown.takeBack && lead.state === "waiting" && mid && (
+            <button type="button" data-ui-placement={FRONT_LANE_RECEIPT_BACK} disabled={going} className="touch-hit font-medium text-accent hover:underline disabled:text-ink-3 disabled:no-underline"
+              onClick={() => { setGoing(true); void takeBack(mid, conversation, message).finally(() => setGoing(false)); }}>
+              {t("assistant-tasks.front_lane_take_back")}
+            </button>
+          )}
+        </div>
+      ) : (
         <div className="flex flex-col gap-1">
           <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{plainMarkdown(answer)}</p>
           <span className="inline-flex items-center gap-1 text-label text-ink-3">
@@ -38,32 +67,6 @@ export function FrontLaneLine({ conversation, ...message }: FrontLaneAnswer & { 
             {t("assistant-tasks.front_lane_answered")}
           </span>
         </div>
-      )}
-    </div>
-  );
-}
-
-function LeadReceipt({ conversation, message, lead }: { conversation: string; message: FrontLaneAnswer; lead: FrontLaneLead }) {
-  const [going, setGoing] = useState(false);
-  const assistant = useStore((s) => s.assistant), sessions = useStore((s) => s.sessions);
-  const machineOf = (sid: string) => Object.entries(sessions).find(([, rows]) => rows.some((r) => r.session_id === sid))?.[0] ?? assistant?.machine_id;
-  const mid = machineOf(conversation), leadMid = machineOf(lead.id);
-  const status = leadStatus(lead), route = leadMid && conversationRoute(leadMid, lead.id, sessions, assistant);
-  return (
-    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-label text-ink-2" aria-live="polite">
-      <span className="inline-flex min-w-0 items-center gap-1">
-        <Icon name="forward" size={12} className="shrink-0 text-ink-3" />
-        <span className="min-w-0 [overflow-wrap:anywhere]">
-          {t("assistant-tasks.front_lane_handed_to")}{" "}
-          {route ? <a href={href(route)} onClick={(e) => onLinkClick(e, route)} className="font-medium text-accent hover:underline">{lead.title}</a> : <b className="font-medium">{lead.title}</b>}
-          {status && <> · {status}</>}
-        </span>
-      </span>
-      {lead.state === "waiting" && mid && (
-        <button type="button" disabled={going} className="touch-hit font-medium text-accent hover:underline disabled:text-ink-3 disabled:no-underline"
-          onClick={() => { setGoing(true); void takeBack(mid, conversation, message).finally(() => setGoing(false)); }}>
-          {t("assistant-tasks.front_lane_take_back")}
-        </button>
       )}
     </div>
   );
