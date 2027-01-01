@@ -2243,7 +2243,7 @@ func (c *Curator) Invalidate(oldID, newerID, day, run string) error {
 	}
 	if rightDay := c.latestUserRightDay(old); rightDay != "" && newer != nil {
 		newerDay := newer.Last
-		for _, ev := range newer.Evidence {
+		for _, ev := range s.EntryEvidence(newer) {
 			if ev.Day > newerDay {
 				newerDay = ev.Day
 			}
