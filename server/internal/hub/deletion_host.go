@@ -39,7 +39,7 @@ func (m *Machine) conversationDeleted(id string) bool {
 }
 
 func (h *Hub) conversationDeleted(machine, id string) bool {
-	m := h.localMachine(machine)
+	m := h.reg().MachineByID(machine)
 	return m != nil && m.conversationDeleted(id)
 }
 
@@ -62,7 +62,7 @@ func (m *Machine) forgetChats(ids []string) {
 
 func (h *Hub) conversationDeletedPush(m *Machine, id string) {
 	m.forgetChats([]string{id})
-	key, owner := [2]string{m.cfg.ID, id}, h.machineOwner(m.cfg.ID)
+	key, owner := [2]string{m.cfg.ID, id}, h.reg().MachineOwner(m.cfg.ID)
 	h.mu.Lock()
 	h.replay.DeleteConversation(owner, m.cfg.ID, id)
 	watchers := 0
@@ -95,11 +95,11 @@ func (m *Machine) rememberConversationDeleted(row proto.Session) {
 func (h *Hub) acceptConversationDeletionReply(manager string, r *http.Request, requestBody []byte, res assistantwire.HTTPResponse) error {
 	var m *Machine
 	row, ok, err := sessioncache.DeletionReply(manager, r, requestBody, res, func(mid string) (string, string) {
-		m = h.localMachine(mid)
+		m = h.reg().MachineByID(mid)
 		if m == nil {
 			return "", ""
 		}
-		return m.cfg.ID, h.machineOwner(m.cfg.ID)
+		return m.cfg.ID, h.reg().MachineOwner(m.cfg.ID)
 	}, h.requestLang)
 	if !ok {
 		return err

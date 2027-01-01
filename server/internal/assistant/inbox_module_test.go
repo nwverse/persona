@@ -177,11 +177,11 @@ func TestInboxBusAnswersKeepTheirBytes(t *testing.T) {
 	helloed := make(chan struct{})
 	close(helloed)
 	b := &BusHub{svc: h.Service, helloed: helloed}
-	repos, err := h.Service.InboxRepoMutes(ctx, assistantwire.InboxRepoMutes{Source: "github"})
+	repos, err := h.Service.inbox.organizer.InboxRepoMutes(ctx, assistantwire.InboxRepoMutes{Source: "github"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	mutes, err := h.Service.InboxSourceMutes(ctx, "github")
+	mutes, err := h.Service.inbox.organizer.InboxSourceMutes(ctx, "github")
 	if err != nil {
 		t.Fatal(err)
 	}

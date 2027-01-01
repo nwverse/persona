@@ -32,6 +32,35 @@ import { bindRecentsCoreHooks } from '../models/AssistantRecentChats';
 import { bindAgentSetupCoreHooks } from '../models/AgentLaunchChoices';
 import { AgentViewCore } from '../models/AgentViews';
 import { bindAgentNeedsYouCore } from '../models/AgentAttention';
+import { bindSessionSearchCore, clearSessionSearchCore } from '../core/AssistantSearch';
+import { bindInboxCore, clearInboxCore } from '../core/InboxSectionProjection';
+import type { ProjectionWorker } from '../core/BackgroundProjection';
+
+// Keep the registered functions themselves transferable. Never send the registry, model or a closure to another isolate.
+@Concurrent
+function projectSessionSearch(input: string): string {
+  try {
+    return native.coreProjectSessionSearch(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectInbox(input: string): string {
+  try {
+    return native.coreProjectInbox(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+function projectionWorker(hook: ((input: string) => string) | undefined): ProjectionWorker | undefined {
+  if (!hook) return undefined;
+  return async (input: string): Promise<string> => {
+    return await taskpool.execute(new taskpool.Task(hook, input)) as string;
+  };
+}
 
 let targetsAttached: boolean = false;
 
@@ -65,12 +94,16 @@ function ensureProjectionTargetsAttached(): void {
       projectTaskIndex: hooks.coreProjectTaskIndex
     });
     bindAgentNeedsYouCore(hooks.coreProjectNeedsYou);
+    bindSessionSearchCore(projectionWorker(hooks.coreProjectSessionSearch));
+    bindInboxCore(projectionWorker(hooks.coreProjectInbox));
     if (hooks.coreProjectAgentViews) {
       AgentViewCore.fallback = hooks.coreProjectAgentViews;
     }
   });
   registerCoreProjectionCacheClearer((): void => {
     clearInteractionDecisionCaches();
+    clearSessionSearchCore();
+    clearInboxCore();
   });
 }
 
@@ -147,24 +180,10 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
       };
     }
     if (typeof native.coreProjectSessionSearch === 'function') {
-      hooks.coreProjectSessionSearch = (input: string): string => {
-        try {
-          return native.coreProjectSessionSearch(input);
-        } catch (_) {
-          // A missing module or rejected snapshot is not a successful search with no hits.
-          return '';
-        }
-      };
+      hooks.coreProjectSessionSearch = projectSessionSearch;
     }
     if (typeof native.coreProjectInbox === 'function') {
-      hooks.coreProjectInbox = (input: string): string => {
-        try {
-          return native.coreProjectInbox(input);
-        } catch (_) {
-          // Keep the current list on rejection. An empty Inbox is a valid JSON object.
-          return '';
-        }
-      };
+      hooks.coreProjectInbox = projectInbox;
     }
     if (typeof native.coreProjectSideFold === 'function') {
       hooks.coreProjectSideFold = (input: string): string => {
@@ -185,7 +204,7 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
 /**
  * Registers all already-exported `libpersona_core_ohos.so` projection symbols once into `CoreProjections`
  * and propagates them to `StreamMarkdown`, `InteractionDecision`, `AssistantRecentChats`,
- * `AgentLaunchChoices`, `MessageImageGallery`, `Domain`, `AgentAttention` and `AgentViewCore`.
+ * `AgentLaunchChoices`, `MessageImageGallery`, `Domain`, `AgentAttention`, `AssistantSearch`, Inbox and `AgentViewCore`.
  */
 export function registerNativeCoreProjections(): string[] {
   ensureProjectionTargetsAttached();

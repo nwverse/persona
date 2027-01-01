@@ -30,8 +30,8 @@ func TestExtensionSendMessagePermissionModeRefusedAndAudited(t *testing.T) {
 		nodeSends.Add(1)
 		return nil
 	})
-	m := h.byID["mb"]
-	m2 := h.byID["mb2"]
+	m := h.reg().MachineByID("mb")
+	m2 := h.reg().MachineByID("mb2")
 	editSessions(m, func([]proto.Session) []proto.Session {
 		return []proto.Session{
 			{SessionID: "b1", Agent: "agy", Status: proto.StatusIdle, Cwd: "/work/project"},

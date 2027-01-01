@@ -63,7 +63,7 @@ func (h *Hub) replaySubscribedLiveTools(c *client) {
 	keys := slices.Collect(maps.Keys(c.subs))
 	c.mu.Unlock()
 	for _, key := range keys {
-		if m := h.localMachine(key[0]); m != nil {
+		if m := h.reg().MachineByID(key[0]); m != nil {
 			m.replayLiveTools(c, key[1])
 		}
 	}

@@ -200,18 +200,14 @@ func TestManagersHideTheBuiltinWhileUnused(t *testing.T) {
 	}
 	machine := func(on bool) { // a hub.json computer no manager was given: the carrier's, the built-in one's
 		t.Helper()
-		d := &h.devices
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		list := &h.cfg.Machines
-		if d.started {
-			list = &d.entries
-		}
+		entry := MachineConfig{ID: "box9055", Kind: "local"}
+		entries := h.reg().ConfigEntries()
 		if on {
-			*list = append(*list, MachineConfig{ID: "box9055", Kind: "local"})
+			entries = append(entries, entry)
 		} else {
-			*list = slices.DeleteFunc(*list, func(mc MachineConfig) bool { return mc.ID == "box9055" })
+			entries = slices.DeleteFunc(entries, func(mc MachineConfig) bool { return mc.ID == entry.ID })
 		}
+		h.reg().ReplaceConfigEntries(entries, true)
 	}
 
 	if code := hide(assistantwire.AssistantID, true); code != 409 {
@@ -347,7 +343,7 @@ func TestManagersRevokeWithdrawsItsCards(t *testing.T) {
 	}
 	// Its card is on its own machine (a card on another manager's is not taken: ownership.go cardAllowed).
 	h.cfg.Machines = []MachineConfig{{ID: "mb", Name: "mb", Kind: "local"}}
-	if _, err := h.moveMachine(context.Background(), "mb", "m-abc123"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", "m-abc123"); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.peer.Notify(assistantwire.EventFleetInteraction, assistantwire.FleetInteraction{Interaction: proto.Interaction{

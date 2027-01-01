@@ -80,13 +80,13 @@ func archiveRelayHub(t *testing.T, failingStatus ...int) (*Hub, *httptest.Server
 	b := connectGuardManager(t, h, srv.URL, "m-0b0b0b", answer("mb", "codex", true))
 	archiveManagerCapability(t, a, true)
 	archiveManagerCapability(t, b, true)
-	if _, err := h.moveMachine(context.Background(), "mb", b.id); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", b.id); err != nil {
 		t.Fatal(err)
 	}
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}})
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"}})
 	eventually(t, 5*time.Second, "archive machine owners", func() bool {
-		return h.localMachine("ma") != nil && h.localMachine("mb") != nil
+		return h.reg().MachineByID("ma") != nil && h.reg().MachineByID("mb") != nil
 	})
 	return h, srv, a, b
 }
@@ -165,7 +165,7 @@ func TestAgentSessionArchivesRelayToOwnerAndMergeManagers(t *testing.T) {
 		t.Fatalf("merged archives: %d %+v", code, body)
 	}
 	for _, row := range rows {
-		if row.Manager != h.machineOwner(row.MachineID) || !row.Archived || row.ArchiveChangedAt == nil || row.ArchiveChangedAt.IsZero() {
+		if row.Manager != h.reg().MachineOwner(row.MachineID) || !row.Archived || row.ArchiveChangedAt == nil || row.ArchiveChangedAt.IsZero() {
 			t.Fatalf("manager identity or visibility lost: %+v", row)
 		}
 	}
@@ -299,7 +299,7 @@ func TestAgentSessionArchivesMergedReadRejectsPartialSuccess(t *testing.T) {
 func TestAgentSessionArchivesOrdinaryAndPagedInventory(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "computer"})
-	h.machines, h.byID[m.cfg.ID] = []*Machine{m}, m
+	h.reg().SetRosterMachine(m.cfg.ID, m)
 	for _, agent := range []string{"claude", "codex"} {
 		m.sessions = append(m.sessions, proto.Session{MachineID: m.cfg.ID, SessionID: agent, Agent: agent,
 			Status: proto.StatusOffline, State: proto.StateOffline, UpdatedAt: time.Now().Add(-time.Hour)})

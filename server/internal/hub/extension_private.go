@@ -116,7 +116,7 @@ func (h *Hub) sessionHiddenFromExtensions(machine, sid string) bool {
 
 // extensionSessionSpace reports whether machine lists conversation sid and whether it runs in a space.
 func (h *Hub) extensionSessionSpace(machine, sid string) (listed, inSpace bool) {
-	m := h.localMachine(machine)
+	m := h.reg().MachineByID(machine)
 	if m == nil {
 		return false, false
 	}
@@ -180,7 +180,7 @@ const codeSessionsNotListed = "sessions_not_listed"
 func (h *Hub) extensionReadable(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if h.spacesHidden(r) {
-			if m := h.localMachine(r.PathValue("mid")); m != nil {
+			if m := h.reg().MachineByID(r.PathValue("mid")); m != nil {
 				s, ok := m.session(r.PathValue("sid"))
 				if !ok && h.historyReads.Readable(m.cfg.ID, r.PathValue("sid"), time.Now()) {
 					next(w, r) // a history row it was given (sessions_history.go), never a space's one
@@ -201,7 +201,7 @@ func (h *Hub) extensionReadable(next http.HandlerFunc) http.HandlerFunc {
 func (h *Hub) extensionControllable(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if restrictedAgentData(r) {
-			if m := h.localMachine(r.PathValue("mid")); m != nil && !h.publicSessionForControl(m, r.PathValue("sid")) {
+			if m := h.reg().MachineByID(r.PathValue("mid")); m != nil && !h.publicSessionForControl(m, r.PathValue("sid")) {
 				writeErr(w, http.StatusNotFound, sessioncache.ErrDeleteUnknown)
 				return
 			}
@@ -230,8 +230,8 @@ func (h *Hub) toldTo(r *http.Request) *extsocket.ToldView {
 type toldHost struct{ h *Hub }
 
 func (t toldHost) Owner(machine string) (string, bool) {
-	m := t.h.localMachine(machine)
-	return t.h.machineOwner(machine), m != nil && m.cfg.ID == machine
+	m := t.h.reg().MachineByID(machine)
+	return t.h.reg().MachineOwner(machine), m != nil && m.cfg.ID == machine
 }
 
 func (t toldHost) Current(manager string, conn *byte) bool {
@@ -239,7 +239,7 @@ func (t toldHost) Current(manager string, conn *byte) bool {
 }
 
 func (t toldHost) Rows(machine string) []proto.Session {
-	if m := t.h.localMachine(machine); m != nil {
+	if m := t.h.reg().MachineByID(machine); m != nil {
 		return m.keptSessions()
 	}
 	return nil
@@ -271,7 +271,7 @@ func (t toldHost) SendSessions(machine string) {
 	h := t.h
 	h.sessionsMu.Lock()
 	defer h.sessionsMu.Unlock()
-	if m := h.localMachine(machine); m != nil && h.listCache.Enabled() {
+	if m := h.reg().MachineByID(machine); m != nil && h.listCache.Enabled() {
 		h.reindexLocked(m)
 	}
 	rows, sent := h.sessionsSent[machine]

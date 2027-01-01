@@ -47,43 +47,6 @@ func isBrowserApp(bundleID string) bool {
 	return slices.ContainsFunc(browserBundles, func(p string) bool { return strings.HasPrefix(id, p) })
 }
 
-// stepSecretRefs are the references steps give as {"secret": …} in a step's arguments, in the order they first
-// appear; an error when one is not a string.
-func stepSecretRefs(steps json.RawMessage) ([]string, error) {
-	if len(steps) == 0 {
-		return nil, nil
-	}
-	var list []map[string]json.RawMessage
-	if json.Unmarshal(steps, &list) != nil {
-		return nil, nil // not steps Persona can read: Cua Driver says what is wrong
-	}
-	var refs []string
-	for i, step := range list {
-		for k, raw := range step {
-			switch k {
-			case "tool", "wait_for", "expect", "timeout_ms":
-				continue
-			}
-			var args map[string]json.RawMessage
-			if json.Unmarshal(raw, &args) != nil {
-				continue
-			}
-			secret, ok := args["secret"]
-			if !ok {
-				continue
-			}
-			var ref string
-			if json.Unmarshal(secret, &ref) != nil || strings.TrimSpace(ref) == "" {
-				return nil, fmt.Errorf("step %d: secret is a reference such as \"op://vault/item/field\"", i+1)
-			}
-			if !slices.Contains(refs, ref) {
-				refs = append(refs, ref)
-			}
-		}
-	}
-	return refs, nil
-}
-
 // computerFillCapable: m's node fills run_steps' secrets (nodeproto.ComputerSecretFill).
 func (m *Machine) computerFillCapable() bool {
 	m.mu.Lock()

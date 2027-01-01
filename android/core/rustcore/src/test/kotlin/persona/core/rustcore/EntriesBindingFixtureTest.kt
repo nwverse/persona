@@ -19,7 +19,7 @@ class EntriesBindingFixtureTest {
 
     @Test fun allRowsAndCountsThroughJni() {
         val manifest = Json.parseToJsonElement(root.resolve("native/app-core/tests/entries_manifest.json").readText()).jsonObject
-        val suites = mapOf("cases.json" to 52, "tray/cases.json" to 10)
+        val suites = mapOf("cases.json" to 64, "tray/cases.json" to 13)
         assertEquals(suites.keys, manifest.keys)
         val seen = mutableSetOf<String>()
         for ((file, count) in suites) {
@@ -43,7 +43,7 @@ class EntriesBindingFixtureTest {
             }
             println("JNI entries/$file: ${cases.size}/$count complete results")
         }
-        assertEquals(62, seen.size)
+        assertEquals(77, seen.size)
     }
 
     @Test fun invalidSnapshotsReturnTheFailureString() {
@@ -53,6 +53,7 @@ class EntriesBindingFixtureTest {
             JsonObject(sample + ("now" to JsonPrimitive("not a date"))).toString(),
             JsonObject(sample + ("sessions" to JsonObject(emptyMap()))).toString(),
             JsonObject(sample + ("conversation" to JsonPrimitive(""))).toString(),
+            JsonObject(sample + ("excluded_cross_chat_spaces" to JsonPrimitive("local"))).toString(),
         )) {
             assertEquals("malformed snapshot", "", NativeBridge.projectEntries(bad))
         }

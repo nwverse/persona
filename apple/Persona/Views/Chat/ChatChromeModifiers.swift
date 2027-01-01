@@ -335,7 +335,11 @@ extension ChatView {
         let s = session
         let isWorking = status.isActive
         let canInterrupt = s?.canInterrupt == true
-        let showTerminal = style == .dev && s?.canTerminal == true
+        let showTerminal = CompactFloatingChromeState.showsCompactTerminalShortcut(
+            isAgentChat: style == .dev,
+            canTerminal: s?.canTerminal == true,
+            placements: headerShellPlacements
+        )
         let queuedCount = (s?.queued ?? []).count
         let showScroll: Bool = {
             #if DEBUG

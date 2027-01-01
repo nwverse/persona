@@ -1592,7 +1592,7 @@ func TestLeaderWorkersNeedABrief(t *testing.T) {
 	res := call(map[string]any{"title": "改登录页", "prompt": "改", "readonly": false, "permission": "bypassPermissions", "done_when": []string{"测试通过"}})
 	failSupervisionIf(t, res.IsError, "a writable worker with criteria and an automatic estimate: %+v", res)
 	res = call(map[string]any{"title": "查一下", "prompt": "查", "readonly": true, "expect_minutes": 10})
-	failSupervisionIf(t, !res.IsError || !strings.Contains(res.Content[0].Text, "goal"), "a read-only worker without a goal: %+v", res)
+	failSupervisionIf(t, res.IsError, "a read-only worker without a goal now defaults the goal to its title: %+v", res)
 	if res = call(map[string]any{"title": "查一下", "prompt": "查", "readonly": true, "goal": "知道登录页为什么崩", "expect_minutes": 10}); res.IsError {
 		t.Fatalf("a read-only worker with its brief: %+v", res)
 	}

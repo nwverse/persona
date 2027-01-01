@@ -13,7 +13,7 @@ import (
 func TestAskUserReturnsAnswers(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("box", m)
 	connectAssistant(t, h)
 	args := json.RawMessage(`{"why_owner":"visible_to_others","prior_decision":"none","new_context":"a new post","questions":[{"question":"发吗？","recommend":"发","options":[{"label":"发"},{"label":"不发"}]}]}`)
 	done := make(chan proto.ToolResult, 1)
@@ -35,7 +35,7 @@ func TestAskUserReturnsAnswers(t *testing.T) {
 func TestAgentsList(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("box", m)
 	now := time.Now().UTC()
 	m.sessions = []proto.Session{
 		{SessionID: "aaaaaaaa-1", Title: "修登录", Cwd: "/code/app", Status: proto.StatusWorking, UpdatedAt: now, LastText: "正在跑测试"},

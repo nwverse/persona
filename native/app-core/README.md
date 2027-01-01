@@ -116,12 +116,12 @@ emulator results never fill the physical-device column.
 | `continuity` | 38 cases / 94 steps, including #8227 duplicate-key snapshot restoration | Full runtime corpus | Generic runtime C ABI is linked and exported; fixture replay is through SwiftPM | Full corpus through the real C XCFramework on macOS (#7160, #8972); native Store replay also exists | Full generated-codec / registry replay | Not measured; OHOS feature compiles, no loaded NAPI module | Native / native + DEBUG shadow (#7448) / native; iOS production shadow is unmerged #8970 | Android x86_64 packaged emulator replay passed; contributor-reported arm64 / 4 KiB benchmark exists, not independently rerun; physical 16 KiB acceptance blocked |
 | `transport` / `wire_envelope` | 17 wire cases plus the 64 source-derived Envelope cases and nested-scalar regressions (#8955, #8995, #9082, #9187) | Full wire runtime plus diagnostic Envelope replay | Partial: `persona_core_transport_frame` covers the shared-scalar gate and Other routing, not the complete wire corpus | No raw-transport Swift binding/replay implemented; generic action codecs are not a full wire replay | Full wire decoder plus selected production Envelope refusals | Generic runtime NAPI unexecuted; separate wire/Envelope NAPI projection not implemented | Native everywhere; no production client sends `WirePayload` | No domain-specific physical run; acceptance blocked |
 | `sort` / `state` / `recents` | 60 sort, 13 state and 21 recents cases; 23 `agent-view` cases through the old-hub AgentView fallback (`state::legacy_views`) and the sort's five-phase mode (`settings.agent_view`, #15397 P5d) | Sort 60 + state 13 (#9110); recents not implemented | Sort smoke; recents 11 conversation + 10 setup (#9654); state not implemented | Sort 60 on macOS (#9110); state/recents not implemented | Sort 60 + state 13 + agent-view 23; recents 11 conversation + 10 setup (#9584) | Sort/recents/`coreProjectAgentViews` exports committed, actual NAPI not measured | Native / native + DEBUG sort shadow (#8954) / **core Agents-list sort in production** (#8957, #8966, #9066), five-phase mode and AgentView fallback (P5d); no recents migration | No domain-specific physical run; acceptance blocked |
-| `needs_you` | [18 canonical Agents cases](../../spec/fixtures/needs-you/README.md), ordering, ownership and rejection tests | Full 18, debug/test only | Full 18, independent C11 client | | Full 18 through the helper and registered badge adapter | Export and declaration checked, device NAPI not run | Native / native / old-hub badge fallback only (#51762) | No domain-specific physical run; acceptance blocked |
-| `entries` | [52 Assistant snapshots and 10 tray-only cases](../../spec/fixtures/entries/README.md), plus ownership and time boundaries | Full 52 + 10, debug/test only | Full 52 + 10, independent C11 client | | Full 52 + 10 through the helper and registered hook | Export and declaration checked; no device NAPI run | No production switch; optional HarmonyOS hook only (#51873) | No device run |
+| `needs_you` | [18 canonical Agents cases](../../spec/fixtures/needs-you/README.md), ordering, ownership and rejection tests | Full 18, debug/test only | Full 18, independent C11 client | | Full 18 through the helper and registered badge adapter | Export and declaration checked, device NAPI not run | Native / native with Debug comparison / old-hub badge fallback (#51762, #52150) | No domain-specific physical run; acceptance blocked |
+| `entries` | [64 Assistant snapshots and 13 tray-only cases](../../spec/fixtures/entries/README.md), bounded ownership, plan scope, folded-child and triage matrices | Full 77, debug/test only | Full 77, independent C11 client | | Full 77 through the helper and registered hook | Export and declaration checked; no device NAPI run | No production switch; optional HarmonyOS hook only (#51873, #51978) | No device run |
 | `triage` | [75 decisions, 14 lists and 3 key sets](../../spec/fixtures/triage/README.md), precedence and grouping properties | All 92, debug/test only | All 92, independent C11 client | | All 92 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52131) | No device run |
 | `sidebar_chats` | [39 shared sidebar snapshots](../../spec/fixtures/sidebar-chats/README.md), malformed inputs and 4,704 bounded states | Full 39, debug/test only | Full 39, independent C11 client | | Full 39 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52106) | No device run |
-| `session_search` | [32 shared queries and 2 Web regressions](../../spec/fixtures/session-search/README.md), malformed inputs, activity, title and ordering properties | All 34, debug/test only | All 34, independent C11 client | | All 34 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#51974) | No device run |
-| `inbox` | [65 list and section bar cases](../../spec/fixtures/inbox/README.md), malformed inputs and four bounded state matrices | Full 65, debug/test only | Full 65, independent C11 client | | Full 65 through both the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52084) | No device run |
+| `session_search` | [32 shared queries and 2 Web regressions](../../spec/fixtures/session-search/README.md), malformed inputs, activity, title and ordering properties | All 34, debug/test only | All 34, independent C11 client | | All 34 through the helper and registered hook | Export and declaration checked, module not loaded | Android Debug comparison; HarmonyOS local recency order (#52150) | No device run |
+| `inbox` | [65 list and section bar cases](../../spec/fixtures/inbox/README.md), malformed inputs and four bounded state matrices | Full 65, debug/test only | Full 65, independent C11 client | | Full 65 through both the helper and registered hook | Export and declaration checked, module not loaded | Android Debug comparison; HarmonyOS filtered section bar (#52150) | No device run |
 | `side_fold` | [15 inventories and pages](../../spec/fixtures/side-fold/README.md), bounded graph and state models | Full 15, debug/test only | Full 15, independent C11 client | | Full 15 through both the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52194) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `answer` | 15 question + 9 recommendation cases (#9233), including newline / NBSP / TAB trimming, and the draft each click leaves (#9238) | Full 15 + 9 | Full 15 + 9 | Full 15 + 9 on macOS (#8952 plus #9233) | Full 15 + 9 through host projection | Not measured | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -172,8 +172,9 @@ projection `needs_you` runs the same Rust logic, not the device NAPI runtime.
 
 ## Assistant entries (#51873)
 
-`persona_core::entries::project` takes one manager's `{conversation, main, now, todos, sessions, interactions,
-plans, feed, views?}` snapshot. Supply `now` as RFC 3339. The core reads no clock and keeps no state. It computes
+`persona_core::entries::project` takes one manager's `{conversation, conversation_machine?, main, now, todos, sessions, interactions,
+plans, feed, views?, excluded_cross_chat_spaces?}` snapshot. Supply `now` as RFC 3339. The core reads no clock
+and keeps no state. It computes
 [the shared lists](../../spec/fixtures/entries/README.md) before screen-specific filters. Each asking Agent has
 one task home. The shared lists use Apple's one-hour review deadline; `android` replaces lists when Android keeps
 a review in progress or limits pending plans to the current conversation. Web separates all supervisor reviews.
@@ -183,9 +184,30 @@ a review in progress or limits pending plans to the current conversation. Web se
 `tray` counts distinct running groups with a counted member, parked groups, open reviews, verifications and new
 finished rows. It includes folded and uncounted rows. Needs you has no tray count in this contract: the screen
 also handles its own session and deferred cards. This replay does not replace the manager's published tray or
-`counts_view`. The 52 full snapshots and 10 grouping cases use one native [ordered manifest](tests/entries_manifest.json).
-The manifest contains only names. Every reader uses the original fixture inputs and expectations; the 10 extra
-cases pin `tray` only. `tray/views.json` contains wire samples, not projection inputs.
+`counts_view`. All 64 full snapshots and 13 tray-only cases come from the shared `spec/fixtures/entries/` tree.
+The [native manifest](tests/entries_manifest.json) pins names and order only. Only `tray/cases.json` limits comparison to `tray`.
+`tray/views.json` contains wire samples, not projection inputs.
+
+The [To-dos rules](../../docs/assistant/todo-status-sop.md) distinguish an unseen turn from a closed task.
+`finished_unseen` is still open: the Go, web, Apple and Android tray readers check the open bucket before
+Finished. An unaccepted live delivery stays in progress even after Seen. A stopped Agent's old background
+count cannot undo acceptance or keep an idle task out of Parked or Shelved. The activity shown on an open
+row is separate from the working flag used by triage. The 24-hour window starts at the accepting review, not the delivery.
+A real resumed turn takes precedence. So does a working child folded into an idle Agent, unless the Agent is
+waiting for a reply. The tray preserves unread replies and trusts a manager-supplied Agent view over child counts.
+`supervision.progress.at` contributes to the 48-hour inactivity check, not the one-hour review deadline.
+The raw `parked` state suppresses a previous interruption even when the hold record is missing. The manager
+tray requires that record to treat the state as a current hold.
+
+The caller supplies the nonblank space IDs that Main must skip in other conversations' pending plans. An explicit
+`excluded_cross_chat_spaces: []` allows every space. Omitting the list preserves the older snapshot contract:
+only plans with no space or an empty space can cross conversations. Local plans are never excluded by space,
+and Android only lists local plans. Referenced message cards need no body to wait for Send (#51978).
+
+A folded request can keep its source run pending. Only the row that gets the card uses its time to sort.
+To identify a fold under the conversation itself, supply `conversation_machine` or include its session.
+When both are missing the manager keeps the folded home rather than guessing the machine. See the
+[fixture notes](../../spec/fixtures/entries/README.md#replay-the-shared-cases) for partial-page differences.
 
 The C ABI returns an owned buffer (empty on failure). JNI `NativeBridge.projectEntries` returns an empty string
 on failure. `release-android` excludes both exports. HarmonyOS registers `coreProjectEntries` only when available;
@@ -275,7 +297,7 @@ including numeric offsets. The result is an array of `{machine_id, session_id, s
 then newer `updated_at` (nanoseconds), then the UTF-8 order of the hub's escaped JSON identity tuple. A missing
 update can use `state_since` for the window only. Missing or duplicate identities and invalid times reject the
 snapshot. The caller owns authorization and the inventory. This is not the server's paging, archive merge or
-transcript search, and does not change `sort` or any production search consumer.
+transcript search, and does not change `sort` or the hub's ranking.
 
 Only explicit operators filter. Alternatives within a dimension are OR, different dimensions are AND. Unknown
 operators stay literal. The last recognized time window wins; `48h` and `2d` still mean an inclusive 24 hours.
@@ -309,8 +331,8 @@ Host and debug builds enable the feature by default. Use a background thread for
 `persona_core::inbox::project_json` takes one `{operation, input}` document. For `inbox_list` add
 `section_titles` alongside `input`, with a heading for each of `action`, `working`, `fyi`, `noise` and `done`.
 The caller scopes the snapshot to one inventory and supplies pending interactions with their search titles.
-The core reads neither a clock nor a localization catalog. It does not change the hub's decisions, the global
-unread badge, or any production Inbox reader.
+The core reads neither a clock nor a localization catalog. It does not change the hub's decisions or the global
+unread badge.
 
 The [native manifest](tests/inbox_manifest.json) pins the operation and ordered names per file, not globally:
 `old_hub_without_status` occurs in both `status.json` and `bar.json`. Its five test headings come from the
@@ -374,6 +396,55 @@ Call off the UI thread. On rejection `persona_core_project_side_fold` returns an
 `NativeBridge.projectSideFold` an empty string and `coreProjectSideFold` an error. Both native exports are absent
 from Android Release. The optional HarmonyOS hook signals unavailability with an empty string;
 `projectSideFoldOrFallback` keeps the caller's pure TypeScript reader on absence or failure. No page switches readers.
+
+## Android comparisons and HarmonyOS consumers (#52150)
+
+Android Debug builds opt in with `-Ppersona.projections=shadow`. The Kotlin results stay authoritative. The four
+comparisons share one bounded background FIFO. `PersonaCoreShadow` diagnostics include only closed domain and rule
+codes, input sizes and counters. Unsupported inputs, native rejections, worker failures and queue drops are not
+matches. Release compiles out the calls and excludes the separate binding jar. `check-android-sort-shadow.py`
+still requires exactly 12 production JNI exports on each ABI.
+
+- `agentViewedSessions` sees both the original old-hub rows and their resolved views. The shell cannot distinguish
+  a manager view from a local one. The observer runs the existing Kotlin row and badge readers on the resolved
+  inventory. It skips manager views, mixed managers and missing named askers or parents. The 18-case replay reports
+  both existing supervisor-held card differences instead of applying the Android exceptions to Rust. No result
+  replaces `counts_view`.
+- `mergeUnifiedAgentSearchRows` compares ordered local keys before merging server hits. It excludes covered
+  namespaces, archived chats and subagents. Kotlin tests words and conditions, then orders by recency. The palette
+  also weights relevance and activity. A different order is evidence, not a reason to reorder the UI.
+- `InboxScreen` compares the actual list and the bar built from the displayed groups. The old-hub draft override
+  can move rows to Working after list projection. The bar skips incompatible group counts. Folder filters,
+  extended mention rules and searches including `where` are not the shared list contract.
+
+### HarmonyOS: equivalent computations, unchanged UI
+
+Like `CoreSyncDriver` (#51991) and `CoreStorageDriver` (#52059), this wiring changes where client logic runs.
+`AssistantSearch.ts` and `InboxWorkspace.ets` reuse equivalent pure computations. They change no ArkUI rendering,
+layout, theme, copy, controls, navigation or interactions. No screen waits for a result or receives a second
+update from Rust. A background completion only fills a disposable cache; it cannot mutate a row or publish UI state.
+
+`NativeCore` registers the two optional functions and runs them on `taskpool`. The synchronous reader immediately
+uses the existing TypeScript implementation on a miss, rejection, missing hook, incompatible input or invalid reply.
+A later read can reuse a validated result only for the exact same input. Each projection retains at most one
+input and result pair, no original row objects. Reset, rebinding and memory pressure invalidate in-flight replies.
+Above 128 rows the reader keeps the entire TypeScript result, never a truncated list.
+
+- `AssistantSearchSheet` uses `localAgentSearchMatches`. It matches literal words, including machine and tab names.
+  Operator parsing, Markdown search and activity bonuses would change results. Only the already matched rows are
+  ranked by the shared recency tie-breaker, with equal scores, millisecond timestamps and stable ordinal keys.
+  Limits and archive merging stay with the caller.
+- `InboxWorkspace.listView` uses the section bar after filtering. It sends only section sizes, selection and
+  eligibility for Done history. The page keeps the loaded Done count and does not fabricate a row for day totals.
+  The legacy Open choice, folder hierarchy, source labels, noise window, localized search, group ordering and
+  lexicographic Done order cannot be delegated to the shared list without changing behavior.
+
+[Consumer equivalence tests](../../harmony/tests/core-host/client-projections.test.mjs) compare the immediate
+TypeScript result with a repeat read after real Rust replay. All 127 supported search sizes (2–128) must return
+the same row objects in order without a second TypeScript sort. All 384 Inbox combinations (32 section masks,
+six choices, with and without Done history) must produce a native plan and preserve choices, loaded counts,
+visible sections and row identity. Separate tests exercise registration, rejection and cache invalidation.
+These are host computation checks, not screenshots, on-device NAPI qualification or device speed measurements.
 
 ## Single-group sync driver
 
@@ -468,8 +539,8 @@ and `--print-records` prints the validated raw records. Keep the complete generi
 `tests/c_abi_smoke.c` as a separate C11 client against the checked-in header, dynamically links it to the exact release
 `libpersona_core.so`, and checks that the header's declared functions have dynamic exports. The client replays the
 unchanged fixtures through every pure C projection: sort's `empty_list` and the three iOS-derived held cases (#9033),
-`persona_core_project_needs_you` for all 18 Agents cases, `persona_core_project_entries` for the 52 Assistant
-snapshots and 10 grouped trays, `persona_core_project_triage` for 75 decisions, 14 lists and 3 related-key sets,
+`persona_core_project_needs_you` for all 18 Agents cases, `persona_core_project_entries` for the 64 Assistant
+snapshots and 13 grouped trays, `persona_core_project_triage` for 75 decisions, 14 lists and 3 related-key sets,
 `persona_core_project_session_search` for 32 shared and two Web-specific result arrays,
 `persona_core_project_inbox` for 65 item, list and bar results, `persona_core_project_sidebar_chats` for the 39 sidebar
 snapshots, `persona_core_project_side_fold` for all 15 inventories and pages, `persona_core_project_answer` and
@@ -798,7 +869,8 @@ mistake, so it is not a substitute. These host projections do not execute the NA
 a loaded NAPI module, NAPI argument conversion or callbacks, a HAP/HDC run or a physical device. In particular,
 turn helper evidence does not replace #8808's real Linux NAPI addon loader. The production HarmonyOS `coreProjectSort`
 consumer is a separate merged adapter (#9066), exercised on the host by `agent-sort-adapter.test.mjs`.
-The entries, triage, sidebar chats, session search, Inbox and side-fold hooks have no production consumers.
+The entries, triage, sidebar chats and side-fold hooks have no production consumers. For local search and the Inbox bar,
+see [Android comparisons and HarmonyOS consumers](#android-comparisons-and-harmonyos-consumers-52150).
 
 ## Release hot paths on a Linux host
 

@@ -220,7 +220,7 @@ func (h *Hub) withTerminalAgentTarget(next http.HandlerFunc) http.HandlerFunc {
 				i18n.T(h.requestLang(r), "agent-send.invalid_id"), map[string]any{"delivered": "none"})
 			return
 		}
-		m := h.localMachine(r.PathValue("mid"))
+		m := h.reg().MachineByID(r.PathValue("mid"))
 		if _, ok := h.terminalAgentTarget(m, r.PathValue("sid")); !ok {
 			h.refuseTerminalAgent(w, r)
 			return

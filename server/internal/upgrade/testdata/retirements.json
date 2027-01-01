@@ -305,7 +305,7 @@
         {"file": "server/internal/assistant/profile_write.go", "match": "literal", "value": "in.TasksKernel", "count": 2},
         {"file": "server/internal/assistant/profile_write.go", "match": "literal", "value": "in.ExpectedTasksKernel", "count": 1},
         {"file": "server/internal/assistant/settings/labs_seen.go", "match": "literal", "value": "tasks_kernel_graduated", "count": 1},
-        {"file": "server/internal/assistant/profile_write.go", "match": "literal", "value": "jsonHasKey(raw, \"tasks_kernel\")", "count": 1},
+        {"file": "server/internal/assistant/profile_write.go", "match": "literal", "value": "settings.HasPatchKey(raw, \"tasks_kernel\")", "count": 1, "moved_from": {"file": "server/internal/assistant/profile_write.go", "match": "literal", "value": "jsonHasKey(raw, \"tasks_kernel\")", "count": 1}},
         {"file": "server/internal/assistant/settings/labs_seen.go", "match": "symbol", "value": "expectedTasksKernel", "count": 3}
       ],
       "consumers": [
