@@ -247,7 +247,8 @@ if [ "$LANE" = all ] || [ "$LANE" = ios ] || [ "$LANE" = packages ]; then
   ci_run 'PersonaWire unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaWire" --scratch-path "$SPM/PersonaWire" -Xswiftc -warnings-as-errors
   ci_run 'PersonaClientInfo unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaClientInfo" --scratch-path "$SPM/PersonaClientInfo" -Xswiftc -warnings-as-errors
   ci_run 'PersonaAppCore unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaAppCore" --scratch-path "$SPM/PersonaAppCore" -Xswiftc -warnings-as-errors
-  ci_run 'PersonaSettings unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaSettings" --scratch-path "$SPM/PersonaSettings" -Xswiftc -warnings-as-errors
+  # One package run covers both the headless logic and the real PersonaSettingsUI view on macOS.
+  ci_run 'PersonaSettings unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaSettings" --scratch-path "$SPM/PersonaSettings" -Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete
   ci_run 'PersonaChat unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaChat" --scratch-path "$SPM/PersonaChat" -Xswiftc -warnings-as-errors
   ci_run 'PersonaAssistant unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaAssistant" --scratch-path "$SPM/PersonaAssistant" -Xswiftc -warnings-as-errors
   ci_run 'PersonaDesign unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaDesign" --scratch-path "$SPM/PersonaDesign" -Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete

@@ -101,8 +101,9 @@ DEPENDENCIES = {
         *WIRE_PRODUCTS,
         {"package": "PersonaClientInfo"},
         {"package": "PersonaAppCore"},
-        # The host renders charts; the geometry suite runs in SwiftPM, not in PersonaTests.
+        # Only the host needs the logic product directly. The hosted tests drive the editor.
         {"package": "PersonaSettings"},
+        {"package": "PersonaSettings", "product": "PersonaSettingsUI"},
         {"package": "PersonaChat"},
         {"package": "PersonaAssistant"},
         {"package": "PersonaDesign"},
@@ -124,6 +125,7 @@ DEPENDENCIES = {
         *WIRE_PRODUCTS,
         {"package": "PersonaClientInfo"},
         {"package": "PersonaAppCore"},
+        {"package": "PersonaSettings", "product": "PersonaSettingsUI"},
         {"package": "PersonaAssistant"},
         {"package": "PersonaModuleAPI"},
         {"package": "PersonaNavigationSchedules"},

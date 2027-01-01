@@ -347,6 +347,15 @@ class SourceKeysTest(unittest.TestCase):
         source = ROOT / 'apple/Packages/PersonaDesign/Sources/PersonaDesign/SidebarMetrics.swift'
         self.assertIn(str(source), apple_l10n.source_files())
 
+    def test_multichoice_keeps_the_catalog_lookup_in_the_host(self):
+        field = ROOT / 'apple/Packages/PersonaSettings/Sources/PersonaSettingsUI/ExtensionMultiChoiceField.swift'
+        self.assertIn(str(field), apple_l10n.source_files())
+        self.assertNotIn('String(localized:', field.read_text())
+        key = 'String(localized: "None [Extension Components 3005ea]")'
+        host = (ROOT / 'apple/Persona/Views/Settings/ExtensionComponents.swift').read_text()
+        self.assertEqual(host.count(key), 2)  # One single-choice and one multi-choice editor.
+        self.assertIn('emptySummary: ' + key, host)
+
     def test_chinese_catalog_membership_never_excuses_a_source_literal(self):
         problems = self.check_source('Text("打开")', ("打开",))
         self.assertEqual(len(problems), 1)

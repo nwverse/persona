@@ -104,7 +104,8 @@ def offenders_in(text: str, name: str) -> list[str]:
 
 def offenders() -> list[str]:
     found = []
-    for path in sorted(APP.rglob("*.swift")):
+    settings_ui = ROOT / "apple/Packages/PersonaSettings/Sources/PersonaSettingsUI"
+    for path in sorted([*APP.rglob("*.swift"), *settings_ui.rglob("*.swift")]):
         if path == SHARED:
             continue
         found += offenders_in(path.read_text(encoding="utf-8"), path.relative_to(ROOT).as_posix())

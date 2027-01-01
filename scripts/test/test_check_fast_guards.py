@@ -299,6 +299,19 @@ class CheckFastGuardSuitesTests(ScriptsRepoTestCase):
         for path, lines in self.plans(sources).items():
             self.assertIn("queued: scripts/test/test_apple_design_rules.py", lines, path)
 
+    def test_extracted_settings_ui_still_runs_design_and_boundary_checks(self):
+        suites = ['scripts/test/test_apple_design_rules.py', 'scripts/test/test_apple_module_refs.py',
+                  'scripts/test/test_apple_shared_loose.py', 'scripts/assets/test_gen_tokens.py']
+        for suite in suites:
+            self.commit_on_top(suite, PASSING, 'base')
+        ui = 'apple/Packages/PersonaSettings/Sources/PersonaSettingsUI/ExtensionMultiChoiceField.swift'
+        logic = 'apple/Packages/PersonaSettings/Sources/PersonaSettings/ExtensionFieldValues.swift'
+        plans = self.plans([ui, logic])
+        for suite in suites:
+            self.assertIn('queued: ' + suite, plans[ui])
+        for suite in (suites[0], suites[-1]):
+            self.assertNotIn('queued: ' + suite, plans[logic])
+
     def test_token_inputs_run_the_token_suite(self):
         self.commit_on_top("scripts/assets/test_gen_tokens.py", FAILING, "base")
         for path in ("spec/tokens/dimension.json", "apple/Shared/Design/Theme.swift",

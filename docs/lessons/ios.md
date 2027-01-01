@@ -3863,7 +3863,13 @@ stayed red until another lane noticed.
 - Run it before merging any Swift change. The whole `PersonaTests` bundle costs a heavy-lock ticket, so for
   a pre-merge check replicate the test instead: its regexes are `TokenRatchetTests.metrics` and its counts
   are `TokenBaseline.json` beside it — run each regex over the files the branch changed under
-  `apple/{Persona,Modules,PersonaWatch,Shared,Packages/PersonaDesign/Sources}` and compare with the baseline.
+  `apple/{Persona,Modules,PersonaWatch,Shared,Packages/PersonaDesign/Sources,Packages/PersonaSettings/Sources/PersonaSettingsUI}` and compare with the baseline.
+- When a view moves to a sibling target (#52958), do not mark its whole package headless. Keep the logic target
+  headless and include the UI target in the app's token, type, icon and motion scans. `ExtensionChoice.id` and
+  `.label` come from a host extension, not the wire type. Use the value for identity and test the same title fallback
+  without adding a second conformance. Keep the catalog lookup in the host; pass the resolved string to the editor.
+  The native placement guard tracks controls by source path. Leave the existing `Toggle` in `ExtensionFields.swift`
+  as a row builder and pass it the live read and write actions; the package owns the menu, not a new entry point.
 - A package can ship design values without importing SwiftUI (#50991). Moving them from `Shared/Design` keeps
   automatic isolation and style scans but needs explicit token scan roots and path triggers. Check which targets
   compile the adapter: the watch app and both shares do, but widgets list individual files.

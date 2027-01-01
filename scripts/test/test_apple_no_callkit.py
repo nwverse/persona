@@ -307,7 +307,8 @@ class AppleNoCallKitTests(unittest.TestCase):
         self.assertTrue({"project.yml", "meta-wearables.yml", "IslandPeer/project.yml", "PersonaLink/Package.swift",
                          "Packages/PersonaAppCore/Package.swift", "Packages/PersonaChat/Package.swift",
                          "Packages/PersonaDesign/Package.swift", "Packages/PersonaKit/Package.swift",
-                         "Packages/PersonaCore/Package.swift"} <= files, files)
+                         "Packages/PersonaCore/Package.swift", "Packages/PersonaSettings/Package.swift"} <= files, files)
+        self.assertIn(APPLE / "Packages/PersonaSettings/Sources/PersonaSettingsUI/ExtensionMultiChoiceField.swift", sources())
 
     def test_swift_imports_and_types(self):
         for src in ("import CallKit", "@preconcurrency import CallKit", "@_implementationOnly import CallKit",

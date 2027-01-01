@@ -71,7 +71,7 @@ packages:
   # Refresh scheduling for the iOS and Vision hosts and the hosted tests, not the watch or extensions (#49263).
   PersonaAppCore:
     path: Packages/PersonaAppCore
-  # Only the iOS and Vision hosts render extension fields and charts (#49264, #50042).
+  # The apps use both products. PersonaTests exercises the editor directly, not the headless logic (#52958).
   PersonaSettings:
     path: Packages/PersonaSettings
   # Only the iOS and Vision apps compile the chat composer host (#49348).
@@ -174,6 +174,8 @@ targets:
       - package: PersonaClientInfo
       - package: PersonaAppCore
       - package: PersonaSettings
+      - package: PersonaSettings
+        product: PersonaSettingsUI
       - package: PersonaChat
       - package: PersonaAssistant
       - package: PersonaDesign
@@ -385,6 +387,8 @@ targets:
       - package: PersonaClientInfo
       - package: PersonaAppCore
       - package: PersonaSettings
+      - package: PersonaSettings
+        product: PersonaSettingsUI
       - package: PersonaChat
       - package: PersonaAssistant
       - package: PersonaDesign
@@ -846,6 +850,8 @@ targets:
         product: PersonaExtensionWire
       - package: PersonaClientInfo
       - package: PersonaAppCore
+      - package: PersonaSettings
+        product: PersonaSettingsUI
       - package: PersonaAssistant
       - package: PersonaModuleAPI
       - package: PersonaNavigationSchedules

@@ -24,7 +24,7 @@ SWITCH = 'PERSONA_LEAN_DEV_BUILD'
 # What the iPhone app depends on in every build, in project.yml's order, and what only the whole build adds. A package
 # that gives the app more than one product is listed once per product, as package/product.
 ALWAYS = ['LiveCommunicationKit.framework', 'PersonaWire', 'PersonaWire/PersonaExtensionWire', 'PersonaClientInfo',
-          'PersonaAppCore', 'PersonaSettings', 'PersonaChat', 'PersonaAssistant', 'PersonaDesign',
+          'PersonaAppCore', 'PersonaSettings', 'PersonaSettings/PersonaSettingsUI', 'PersonaChat', 'PersonaAssistant', 'PersonaDesign',
           'PersonaWidgets', 'PersonaNotify', 'MarkdownUI',
           'BeautifulUI', 'PersonaSSH', 'PersonaKit', 'PersonaCore', 'PersonaTerminalVT', 'MarqueeGlow', 'SentrySDK/Sentry',
           'PersonaScreenKit', 'PersonaInputKit', 'PersonaModuleAPI', 'PersonaNavigationSchedules', 'PersonaIntegrations',
@@ -122,6 +122,9 @@ class LeanDevBuildTests(unittest.TestCase):
                     linked = {name for name, target in project['targets'].items()
                               if {'package': package} in target.get('dependencies', [])}
                     self.assertEqual(linked, expected, package)
+                for name in project['targets']:
+                    expected = int(name in ('Persona', 'PersonaVision', 'PersonaTests'))
+                    self.assertEqual(dependencies(project, name).count('PersonaSettings/PersonaSettingsUI'), expected, name)
                 # Identity never comes through a re-export of the extension product.
                 for name in consumers['PersonaWire']:
                     self.assertEqual(dependencies(project, name).count('PersonaWire'), 1, name)
@@ -430,6 +433,12 @@ class LeanBuildNoteTests(unittest.TestCase):
         self.assertEqual(self.note(), '')
         self.write('apple/Packages/PersonaSettings/Sources/PersonaSettings/ExtensionChartGeometry.swift', 'new\n')
         self.commit('settings geometry')
+        self.assertEqual(self.note(), '')
+
+    def test_settings_ui_is_also_covered_by_the_lean_build(self):
+        self.write('apple/Packages/PersonaSettings/Sources/PersonaSettingsUI/ExtensionMultiChoiceField.swift', 'new\n')
+        self.assertEqual(self.note(), '')
+        self.commit('field editor')
         self.assertEqual(self.note(), '')
 
     def test_chat_package_changes_are_covered_by_the_lean_build(self):

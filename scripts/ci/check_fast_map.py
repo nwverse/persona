@@ -250,12 +250,19 @@ TABLE = (
     # test_gen_tokens.py checks the token sources against the iOS values and the committed Android Tokens.kt (#4209).
     (
         (("spec/tokens/*", "apple/Shared/Design/*", "apple/Packages/PersonaDesign/*",
+          "apple/Packages/PersonaSettings/Sources/PersonaSettingsUI/*",
           "android/core/designsystem/src/main/kotlin/persona/core/designsystem/Tokens.kt"),
          ("scripts/assets/test_gen_tokens.py",)),
     ),
-    # A change confined to the design package still needs the app's style rules (#50991).
+    # Style and boundary checks must still run when only an extracted view changes.
     (
-        (("apple/Shared/Design/*", "apple/Packages/PersonaDesign/*"), ("scripts/test/test_apple_design_rules.py",)),
+        (("apple/Shared/Design/*", "apple/Packages/PersonaDesign/*", "apple/Packages/PersonaSettings/Sources/PersonaSettingsUI/*"),
+         ("scripts/test/test_apple_design_rules.py",)),
+    ),
+    (
+        (("apple/Packages/PersonaSettings/*", "apple/Persona/Views/Settings/ExtensionComponents.swift",
+          "apple/Persona/Views/Settings/ExtensionFields.swift"),
+         ("scripts/test/test_apple_module_refs.py", "scripts/test/test_apple_shared_loose.py")),
     ),
     # test_gen_icon_meanings.py checks spec/icons against Theme.Icon and the Phosphor glyphs, and PersonaIcons.kt.
     (

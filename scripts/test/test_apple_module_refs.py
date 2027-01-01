@@ -307,23 +307,34 @@ class AppleModuleRefsTests(unittest.TestCase):
                 elif uses.search(line):
                     self.assertTrue(visible[-1], f'{path}:{number} needs import PersonaWire')
 
-    def test_settings_depends_only_on_the_extension_wire_product(self):
+    def test_settings_logic_stays_headless_and_only_the_editor_depends_on_design(self):
         package = ROOT / 'apple/Packages/PersonaSettings'
         manifest = apple_comments.strip((package / 'Package.swift').read_text())
         dependencies = re.findall(r'\.\s*package\s*\(([^)]*)\)', manifest)
-        self.assertEqual(len(dependencies), 1)
-        self.assertRegex(dependencies[0], r'^\s*path\s*:\s*"\.\./PersonaWire"\s*$')
+        self.assertCountEqual([re.sub(r'\s+', '', dep) for dep in dependencies],
+                              ['path:"../PersonaWire"', 'path:"../PersonaDesign"'])
+        self.assertNotRegex(blank(manifest), r'\b(?:binaryTarget|systemLibrary|plugin|resources|defaultIsolation)\b')
+        products = re.findall(r'\.library\(name: "(\w+)", targets: \["(\w+)"\]\)', manifest)
+        self.assertCountEqual(products, [('PersonaSettings', 'PersonaSettings'), ('PersonaSettingsUI', 'PersonaSettingsUI')])
         targets = parse_manifest(str(package), 'Package.swift', manifest)
         self.assertEqual({t.name: t.deps for t in targets}, {
             'PersonaSettings': ['PersonaExtensionWire'],
+            'PersonaSettingsUI': ['PersonaSettings', 'PersonaDesign', 'PersonaExtensionWire'],
             'PersonaSettingsTests': ['PersonaSettings', 'PersonaExtensionWire'],
+            'PersonaSettingsUITests': ['PersonaSettingsUI', 'PersonaExtensionWire'],
         })
-        wire = package.parent / 'PersonaWire/Package.swift'
-        self.assertNotIn('PersonaSettings', apple_comments.strip(wire.read_text()))
+        for leaf in ('PersonaWire', 'PersonaDesign'):
+            self.assertNotIn('PersonaSettings', apple_comments.strip((package.parent / leaf / 'Package.swift').read_text()))
         scanned = set(swift_files())
         for source in (package / 'Sources').rglob('*.swift'):
             self.assertIn(source.relative_to(ROOT), scanned)
-            self.assertNotRegex(blank(source.read_text()), r'\b(?:AppModel|Theme)\b', source)
+            self.assertNotRegex(blank(source.read_text()), r'\b(?:AppModel|Theme|ExtensionViewControlling|ExtensionViewModel)\b|@_exported\b', source)
+        ui = package / 'Sources/PersonaSettingsUI'
+        for source in ui.rglob('*.swift'):
+            code = blank(source.read_text())
+            imports = set(re.findall(r'\bimport\s+`?(\w+)', code))
+            self.assertFalse(imports - {'Foundation', 'SwiftUI', 'PersonaSettings', 'PersonaDesign', 'PersonaExtensionWire'}, source)
+            self.assertNotRegex(code, r'\b(?:UIKit|AppKit|UIApplication|NSApplication|AppStyle|Bundle)\b|\.(?:shared|current|autoupdatingCurrent|now)\b|\bDate\(\)', source)
         geometry = package / 'Sources/PersonaSettings/ExtensionChartGeometry.swift'
         self.assertRegex(blank(geometry.read_text()), r'public nonisolated struct ExtensionChartGeometry\b')
 
@@ -339,6 +350,30 @@ class AppleModuleRefsTests(unittest.TestCase):
                 self.assertRegex(code, r'(?m)^import PersonaSettings\s*$', path)
             if 'Packages' in path.parts and 'PersonaSettings' not in path.parts:
                 self.assertNotRegex(code, uses, path)
+
+    def test_settings_ui_has_only_the_field_host_and_direct_tests_as_consumers(self):
+        uses = re.compile(r'\b(?:ExtensionMultiChoiceField|ExtensionMultiChoiceSelection|PersonaSettingsUI)\b')
+        consumers = set()
+        for filename in apple_comments.sources():
+            path = Path(filename).relative_to(ROOT)
+            if path.suffix != '.swift' or path.name == 'Package.swift':
+                continue
+            text = (ROOT / path).read_text()
+            if not uses.search(text):
+                continue
+            code = blank(text)
+            if not uses.search(code):
+                continue
+            self.assertNotRegex(code, r'@_exported\b', path)
+            if 'PersonaSettingsUI' in path.parts:
+                continue
+            self.assertIn('import PersonaSettingsUI', code.splitlines(), path)
+            consumers.add(path.as_posix())
+        self.assertEqual(consumers, {
+            'apple/Persona/Views/Settings/ExtensionComponents.swift',
+            'apple/PersonaTests/ExtensionMultiChoiceFieldTests.swift',
+            'apple/Packages/PersonaSettings/Tests/PersonaSettingsUITests/ExtensionMultiChoiceSelectionTests.swift',
+        })
 
     def test_chat_composer_is_a_leaf(self):
         package = ROOT / 'apple/Packages/PersonaChat'
@@ -380,7 +415,7 @@ class AppleModuleRefsTests(unittest.TestCase):
             self.assertNotRegex(code, r'\bimport\s+(?!Swift\b)|@_exported\b', source)
             self.assertNotRegex(code, r'\b(?:AppModel|Theme|AppStyle|StyleSpec)\b|\.(?:shared|current)\b', source)
 
-    def test_only_the_sidebar_adapter_imports_design(self):
+    def test_only_the_sidebar_adapter_and_settings_editor_import_design(self):
         uses = re.compile(r'\b(?:SidebarMetrics|PersonaDesign)\b')
         consumers = set()
         for path in swift_files():
@@ -394,7 +429,10 @@ class AppleModuleRefsTests(unittest.TestCase):
                 self.assertIn('import PersonaDesign', code.splitlines(), path)
                 self.assertNotRegex(code, r'@_exported\b', path)
                 consumers.add(path.as_posix())
-        self.assertEqual(consumers, {'apple/Shared/Design/SidebarMetrics.swift'})
+        self.assertEqual(consumers, {
+            'apple/Shared/Design/SidebarMetrics.swift',
+            'apple/Packages/PersonaSettings/Sources/PersonaSettingsUI/ExtensionMultiChoiceField.swift',
+        })
 
     def test_every_module_directory_exists_and_declares_types(self):
         syms = symbols(list(swift_files()))

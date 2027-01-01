@@ -97,6 +97,12 @@ class AppleOfflineProjectTests(unittest.TestCase):
             sources = [Path(path).name for path in compiled_sources(objects, name)]
             count = int(name in expected)
             self.assertEqual(products.count('PersonaDesign'), count, name)
+            renders_fields = name in ('Persona', 'PersonaVision')
+            self.assertEqual(sources.count('ExtensionComponents.swift'), int(renders_fields), name)
+            self.assertEqual(products.count('PersonaSettings'), int(renders_fields), name)
+            self.assertEqual(products.count('PersonaSettingsUI'), int(renders_fields or name == 'PersonaTests'), name)
+            self.assertEqual(sources.count('ExtensionMultiChoiceFieldTests.swift'), int(name == 'PersonaTests'), name)
+            self.assertNotIn('ExtensionMultiChoiceField.swift', sources, name)
             for source in ('Theme.swift', 'SidebarMetrics.swift'):
                 self.assertEqual(sources.count(source), count, (name, source))
 
@@ -150,9 +156,13 @@ class AppleOfflineProjectTests(unittest.TestCase):
     def test_only_hosts_rendering_fields_and_charts_link_settings(self):
         for project, hosts in ((self.base, {'Persona', 'PersonaVision'}), (self.result, {'Persona'})):
             self.assertEqual(project['packages']['PersonaSettings'], {'path': 'Packages/PersonaSettings'})
-            linked = {name for name, target in project['targets'].items()
-                      if any(d.get('package') == 'PersonaSettings' for d in target.get('dependencies', []))}
-            self.assertEqual(linked, hosts)
+            for name, target in project['targets'].items():
+                deps = target.get('dependencies', [])
+                self.assertEqual(deps.count({'package': 'PersonaSettings'}), int(name in hosts), name)
+                ui = {'package': 'PersonaSettings', 'product': 'PersonaSettingsUI'}
+                self.assertEqual(deps.count(ui), int(name in hosts or name == 'PersonaTests'), name)
+                self.assertFalse([d for d in deps if d.get('package') == 'PersonaSettings'
+                                  and d not in ({'package': 'PersonaSettings'}, ui)], name)
             for host in hosts:
                 self.assertIn({'package': 'PersonaWire', 'product': 'PersonaExtensionWire'},
                               project['targets'][host]['dependencies'], host)
@@ -226,6 +236,10 @@ class AppleOfflineProjectTests(unittest.TestCase):
                 {'package': 'PersonaCore'}),
             'settings package dependency': lambda project: project['targets']['Persona']['dependencies'].remove(
                 {'package': 'PersonaSettings'}),
+            'settings editor in the app': lambda project: project['targets']['Persona']['dependencies'].remove(
+                {'package': 'PersonaSettings', 'product': 'PersonaSettingsUI'}),
+            'settings editor in the tests': lambda project: project['targets']['PersonaTests']['dependencies'].remove(
+                {'package': 'PersonaSettings', 'product': 'PersonaSettingsUI'}),
             'test package dependency': lambda project: project['targets']['PersonaTests']['dependencies'].remove(
                 {'package': 'PersonaCore', 'product': 'PersonaCoreTestSupport'}),
             'package declaration': lambda project: project['packages']['MarkdownUI'].__setitem__('from', '1.0.0'),

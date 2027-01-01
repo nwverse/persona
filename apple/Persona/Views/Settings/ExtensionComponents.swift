@@ -1,6 +1,7 @@
 import MarkdownUI
 import PersonaKit
 import PersonaSettings
+import PersonaSettingsUI
 import SwiftUI
 import PersonaWire
 import PersonaExtensionWire
@@ -1081,7 +1082,9 @@ struct ExtensionFieldItem: View {
             case "date", "time", "datetime":
                 ExtensionDateField(field: field, label: label, value: text)
             case "multichoice":
-                ExtensionMultiChoiceField(field: field, label: label, value: text)
+                ExtensionMultiChoiceField(field: field, label: label, value: text,
+                                          emptySummary: String(localized: "None [Extension Components 3005ea]"),
+                                          row: extensionMultiChoiceRow)
             case "multiline":
                 labeled {
                     TextField(field.placeholder ?? "", text: text, axis: .vertical)

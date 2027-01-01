@@ -23,6 +23,8 @@ SAMPLES = {
         "apple/Packages/PersonaAppCore/Sources/PersonaAppCore/HintWindow.swift",
         "apple/Packages/PersonaChat/Sources/PersonaChat/ComposerBannerCoordinator.swift",
         "apple/Packages/PersonaDesign/Sources/PersonaDesign/SidebarMetrics.swift",
+        "apple/Packages/PersonaSettings/Package.swift",
+        "apple/Packages/PersonaSettings/Sources/PersonaSettings/ExtensionFieldValues.swift",
         "apple/Packages/PersonaWire/Sources/PersonaWire/Wire.swift", "apple/Packages/PersonaModuleAPI/Package.swift",
         "apple/Persona/App/Modules.swift", "apple/modules.yml", "schema/core-paths.txt", "schema/module-classification.txt",
         "scripts/hooks/merge-pr.sh", ".github/CODEOWNERS", "server/internal/proto/proto.go",
@@ -45,6 +47,7 @@ SAMPLES = {
         "android/platform/notify/src/main/kotlin/A.kt",
         "apple/Persona/Views/Chat/ChatView.swift", "apple/Shared/Design/Theme.swift", "apple/Vision/V.swift",
         "apple/Packages/PersonaSSH/Sources/A.swift",
+        "apple/Packages/PersonaSettings/Sources/PersonaSettingsUI/ExtensionMultiChoiceField.swift",
         "harmony/entry/src/main/ets/core/HubModules.ts", "harmony/entry/src/main/ets/widget/pages/PersonaWidgetCard.ets",
     ],
     "module": [

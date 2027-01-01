@@ -448,6 +448,12 @@ class RepositoryTests(unittest.TestCase):
         self.assertIsNotNone(tap)
         self.assertGreaterEqual(float(values["row"]), float(tap[1]))
 
+    def test_settings_ui_is_in_the_hosted_design_scans(self):
+        directory = 'Packages/PersonaSettings/Sources/PersonaSettingsUI'
+        for suite in ('TokenRatchetTests', 'TypeScaleTests', 'IconVocabularyTests', 'ContinuousMotionTests'):
+            source = (gen.ROOT / f'apple/PersonaTests/{suite}.swift').read_text()
+            self.assertIn(f'"{directory}"', source, suite)
+
     def test_ios_split_page_min_matches(self):
         match = re.search(r'static let splitPageMin: CGFloat = ([0-9.]+)$', self.swift_enum("Size"), re.M)
         self.assertIsNotNone(match, "Theme.Size.splitPageMin not found")

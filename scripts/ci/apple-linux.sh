@@ -118,6 +118,8 @@ target_dirs = [
     "Persona", "Shared", "Modules", "PersonaWatch", "PersonaWidgets",
     "PersonaWatchWidgets", "LiveActivity", "Vision", "PersonaShare",
     "PersonaNotify", "PersonaCallIntents", "PersonaTests", "PersonaUITests",
+    # Keep parsing the editor after it leaves Persona. Linux SwiftPM tests its non-SwiftUI selection code.
+    "Packages/PersonaSettings/Sources/PersonaSettingsUI",
 ]
 files = []
 for name in target_dirs:
@@ -165,7 +167,7 @@ run_packages() {
   start_mock_hub
   run_swift_package PersonaWire 600
   run_swift_package PersonaAppCore 300
-  run_swift_package PersonaSettings 300
+  run_swift_package PersonaSettings 300 -Xswiftc -strict-concurrency=complete
   run_swift_package PersonaChat 300
   run_swift_package PersonaAssistant 300
   run_swift_package PersonaDesign 300 -Xswiftc -strict-concurrency=complete

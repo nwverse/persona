@@ -87,9 +87,13 @@ class CodeownersTests(unittest.TestCase):
                   "server/internal/nodecmd/localrpc/route.go", "android/core/hub/src/main/kotlin/persona/core/hub/Hub.kt",
                   "apple/Packages/PersonaAppCore/Package.swift", "apple/Packages/PersonaChat/Package.swift",
                   "apple/Packages/PersonaDesign/Package.swift", "apple/Packages/PersonaWire/Package.swift",
+                  "apple/Packages/PersonaSettings/Package.swift",
+                  "apple/Packages/PersonaSettings/Sources/PersonaSettings/ExtensionFieldValues.swift",
+                  "apple/Packages/PersonaSettings/Tests/PersonaSettingsTests/ExtensionChartGeometryTests.swift",
                   "web/src/core/module-host.ts"):
             self.assertTrue(owned(f, patterns), f)
-        for f in ("web/src/views/shell/chat/ChatView.tsx", "android/feature/agents/src/main/kotlin/A.kt", "apple/Persona/Views/Chat/ChatView.swift",
+        for f in ("apple/Packages/PersonaSettings/Sources/PersonaSettingsUI/ExtensionMultiChoiceField.swift",
+                  "web/src/views/shell/chat/ChatView.tsx", "android/feature/agents/src/main/kotlin/A.kt", "apple/Persona/Views/Chat/ChatView.swift",
                   "android/app/src/main/kotlin/A.kt", "web/src/modules/lark/module.ts", "docs/architecture/core-and-modules.md"):
             self.assertFalse(owned(f, patterns), f)
 

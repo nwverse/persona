@@ -51,6 +51,12 @@ MOVED = {
         [],
         ["ExtensionFieldValues", "ExtensionChartGeometry"],
     ),
+    ("PersonaSettings", "PersonaSettingsUI"): (
+        "Persona/Views/Settings",
+        ["ExtensionMultiChoiceField.swift"],
+        [],
+        ["ExtensionMultiChoiceField", "ExtensionMultiChoiceSelection"],
+    ),
     ("PersonaWire", "PersonaWire"): (
         "Shared",
         ["JSONValue.swift", "AppClock.swift", "AssistantCardText.swift", "AssistantViewBlocks.swift", "BrowserCookies.swift", "ChatUserInputIndex.swift", "CloudflareAccess.swift", "ExtensionOperation.swift", "RetryIDs.swift", "SecretReference.swift", "TaskBrief.swift", "TextMemo.swift", "UsageWindows.swift", "TokenUsage.swift", "ModelID.swift", "Closeout.swift", "ExtensionAuthState.swift", "HubTransport.swift", "Keychain.swift", "MachineMetrics.swift", "StateCache.swift", "HubFanOut.swift", "SessionIdentity.swift"],
@@ -96,13 +102,41 @@ class MovedCodeStaysMoved(unittest.TestCase):
 
     def test_settings_sources_stay_headless(self):
         # The host supplies the clock and the page's zone. Only chart geometry needs the wire product.
-        for path in (APPLE / 'Packages/PersonaSettings/Sources').rglob('*.swift'):
+        for path in (APPLE / 'Packages/PersonaSettings/Sources/PersonaSettings').rglob('*.swift'):
             code = blank(path.read_text())
             imports = set(re.findall(r'\bimport\s+(\w+)', code))
             expected = 'PersonaExtensionWire' if path.name == 'ExtensionChartGeometry.swift' else 'Foundation'
             self.assertEqual(imports, {expected}, path)
             self.assertNotRegex(code, r'@_exported\b', path)
             self.assertNotRegex(code, r'\.(?:current|autoupdatingCurrent|now)\b|\bDate\(\)', path)
+
+    def test_settings_editor_keeps_the_binding_in_the_host_and_the_view_in_swiftpm(self):
+        package = APPLE / 'Packages/PersonaSettings'
+        source = blank((package / 'Sources/PersonaSettingsUI/ExtensionMultiChoiceField.swift').read_text())
+        self.assertIn('public nonisolated struct ExtensionMultiChoiceSelection: Sendable', source)
+        self.assertIn('#if canImport(SwiftUI)', source)
+        self.assertIn('public struct ExtensionMultiChoiceField: View', source)
+        self.assertIn('public init(field: ExtensionFieldComponent, label: String, value: Binding<String>, emptySummary: String,', source)
+        self.assertIn('row: @escaping ChoiceRow', source)
+        for marker in ('Text(summary).lineLimit(1).truncationMode(.tail)', 'Text(label).lineLimit(2)',
+                       '.menuActionDismissBehavior(.disabled)', '.accessibilityValue(summary)',
+                       '.formatted(.list(type: .and, width: .narrow))', r'id: \.value', 'row(choice, isPicked, setPicked)'):
+            self.assertIn(marker, source)
+        self.assertNotRegex(source, r'@(?:State|Environment)\b|\bextension\s+ExtensionChoice\b')
+        adapter = blank((APPLE / 'Persona/Views/Settings/ExtensionFields.swift').read_text())
+        self.assertIn('func extensionMultiChoiceRow(', adapter)
+        self.assertEqual(adapter.count('Toggle(isOn:'), 1)
+        self.assertIn('isPicked(choice.value)', adapter)
+        self.assertIn('setPicked(choice.value, on)', adapter)
+        self.assertIn('Text(choice.label)', adapter)
+        host = blank((APPLE / 'Persona/Views/Settings/ExtensionComponents.swift').read_text())
+        self.assertIn('row: extensionMultiChoiceRow', host)
+        self.assertIn('ExtensionMultiChoiceField(field: field, label: label, value: text,', host)
+        self.assertIn('Binding(get: { model.fieldValue(field) }, set: { model.edit(field, to: $0) })', host)
+        hosted = blank((APPLE / 'PersonaTests/ExtensionMultiChoiceFieldTests.swift').read_text())
+        self.assertIn('@testable import Persona', hosted.splitlines())
+        self.assertIn('page.cancelConfirmation()', hosted)
+        self.assertIn('page.approveConfirmation()', hosted)
 
     def test_only_chart_geometry_moves_with_its_tests(self):
         host = APPLE / 'Persona/Views/Settings'
