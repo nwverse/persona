@@ -217,7 +217,108 @@ fn a_paged_side_stays_visible_when_its_parent_is_not_on_the_page() {
 }
 
 #[test]
-fn assistant_is_not_a_side_parent_but_real_children_keep_their_parent() {
+fn side_pairs_fold_only_within_their_kind_in_either_order() {
+    for (parent_assistant, side_assistant, folds) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        for reverse in [false, true] {
+            for state in STATES {
+                let mut parent = row("chat", "idle");
+                parent["assistant"] = json!(parent_assistant);
+                let mut side = row("aside", state);
+                side["assistant"] = json!(side_assistant);
+                side["parent_agent_id"] = json!("chat");
+                let mut sessions = [parent, side];
+                if reverse {
+                    sessions.reverse();
+                }
+                let got = matrix(json!({"sessions":sessions,"interactions":[card("aside"),card("chat")]}));
+                let mut expected_rows = vec![json!({"id":"m/chat","state":"idle"})];
+                let mut fold = json!({});
+                if folds {
+                    let working = usize::from(state == "working");
+                    let needs = usize::from(state == "needs_you");
+                    let unread = usize::from(state == "unread");
+                    expected_rows[0]["state"] = json!(shown("idle", false, needs, working, unread));
+                    fold["m/aside"] = json!({"folded_under":"chat","folded_as":"side"});
+                    fold["m/chat"] = json!({"children":sparse(json!({"total":1,"sides":1,"working":working,
+                        "sides_working":working,"needs_you":needs,"sides_needs_you":needs,"sides_unread":unread}))});
+                } else {
+                    expected_rows.push(json!({"id":"m/aside","state":state}));
+                    if reverse {
+                        expected_rows.reverse();
+                    }
+                }
+                let home = if folds { "chat" } else { "aside" };
+                assert_eq!(
+                    got,
+                    json!({"fold":fold,"rows":expected_rows,
+                    "cards":[route("aside",home,"aside"),route("chat","chat","chat")]}),
+                    "{sessions:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn assistant_panes_neither_lead_nor_join_a_tab_even_when_the_side_link_fails() {
+    for pane in [0, 1] {
+        for real_lead in [false, true] {
+            for parent in [Some("chat"), Some("worker"), None] {
+                let mut aside = row("aside", "working");
+                let mut worker = row("worker", "needs_you");
+                let mut lead = row("lead", "idle");
+                for s in [&mut aside, &mut worker, &mut lead] {
+                    s["space_id"] = json!("room");
+                    s["slot_id"] = json!("tab");
+                }
+                aside["assistant"] = json!(true);
+                aside["agent_introduced"] = json!(true);
+                aside["pane_index"] = json!(pane);
+                if let Some(id) = parent {
+                    aside["parent_agent_id"] = json!(id);
+                }
+                worker["pane_index"] = json!(2);
+                worker["agent_introduced"] = json!(true);
+                lead["pane_index"] = json!(0);
+                let mut chat = row("chat", "idle");
+                chat["assistant"] = json!(true);
+                let mut sessions = vec![aside, worker, chat];
+                if real_lead {
+                    sessions.push(lead);
+                }
+                let got = matrix(json!({"sessions":sessions,"interactions":[card("aside"),card("worker")]}));
+                let mut expected = json!({});
+                let home = if parent == Some("chat") {
+                    expected["m/aside"] = json!({"folded_under":"chat","folded_as":"side"});
+                    expected["m/chat"] = json!({"children":{"total":1,"working":1,"sides":1,"sides_working":1}});
+                    "chat"
+                } else {
+                    "aside"
+                };
+                let team = if real_lead {
+                    expected["m/worker"] = json!({"folded_under":"lead","folded_as":"worker"});
+                    expected["m/lead"] = json!({"children":{"total":1,"workers":1,"needs_you":1}});
+                    "lead"
+                } else {
+                    "worker"
+                };
+                assert_eq!(got["fold"], expected, "{sessions:?}");
+                assert_eq!(
+                    got["cards"],
+                    json!([route("aside", home, "aside"), route("worker", team, team)])
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_agent_side_cannot_name_an_assistant_but_real_children_keep_their_parent() {
     for archived in [false, true] {
         for field in ["parent_session_id", "asking_parent_session_id", "root_session_id"] {
             let mut p = row("chat", "idle");

@@ -397,19 +397,21 @@ Localized follow-up text, showcase and handoff memory are separate contracts.
 
 ## Side-session folding (#52194)
 
-`persona_core::side_fold::project` replays the [Agent side-session examples](../../spec/fixtures/side-fold/README.md)
+`persona_core::side_fold::project` replays the [side-session examples](../../spec/fixtures/side-fold/README.md)
 from `{sessions, interactions, paged?}`. It returns the manager's sparse `fold` additions, ordered root `rows` and
 ordered `cards` with separate `home` and `chat` targets. It reads each row's existing `state`, never a clock or
 message content. Keys pair a machine with an opaque session ID. Blank or duplicate identities are rejected.
 
 On a complete inventory, child links take priority over side links, and a side cannot be a tab lead or worker.
-The Assistant boundary applies to side links, not explicit child links. The hub keeps archived Assistant rows
-but omits archived Agents. An orphan subagent has no root row of its own; its cards remain reachable.
+The manager's `sidePair` admits only same-kind links: an Agent under an Agent or an Assistant side chat under an
+Assistant conversation. `tabSeat` excludes every Assistant row, even if its side parent is missing. Explicit child
+links are independent. The hub keeps archived Assistant rows but omits archived Agents. An orphan subagent has no
+root row of its own; its cards remain reachable.
 Walk down from the roots, carrying the nearest side and counting each descendant's **own** state once. This leaves
 cycles and paths into them untouched without recursion. On a page, use the supplied placements and `children`
 without inferring edges or producing a new fold. Cards can carry their own placement when their session is off-page.
-A non-subagent row whose parent is missing stays visible. This replay covers same-machine Agent sides, not Assistant-to-Assistant
-side chats, cross-machine subagent placement or local seen overrides. The manager still owns live placements and counts.
+A non-subagent row whose parent is missing stays visible. The replay does not cover cross-machine subagent
+placement or local seen overrides. The manager still owns live placements and counts.
 
 Rust, C11, `SideFoldBindingFixtureTest` and `harmony/tests/core-host/side-fold.test.mjs` check the complete results
 against the same [15 names in order](tests/side_fold_manifest.json). To compare all of them and the bounded models

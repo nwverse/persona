@@ -23,9 +23,15 @@ function inputs() {
   });
   const matrix = [...trace.matchAll(/side-fold-input: (.+)$/gm)].map(m => JSON.parse(m[1]));
   assert.equal(doc.cases.length, 15);
-  // State and page matrices, all four-node graphs, boundaries, tabs, machine-local ID reuse,
-  // page placements, Assistant parents, orphan subagents, future reasons and introduced panes.
-  assert.equal(matrix.length, 2592 + 384 + 2401 + 14 + 240 + 2 + 2 + 6 + 24 + 2 + 4);
+  // State and page matrices, four-node graphs, boundaries, tabs, identity, placements and compatibility.
+  const original = 2592 + 384 + 2401 + 14 + 240 + 2 + 2 + 6 + 24 + 2 + 4;
+  // Two orders and six states per pairing. Assistant panes have two seats, two lead choices and three links.
+  const pairs = matrix.filter(({ sessions }) => sessions.length === 2 &&
+    sessions.some(s => s.session_id === 'aside' && s.parent_agent_id === 'chat'));
+  const panes = matrix.filter(({ sessions }) => sessions.some(s => s.session_id === 'aside' && s.pane_index !== undefined));
+  assert.equal(pairs.length, 4 * 2 * 6);
+  assert.equal(panes.length, 2 * 2 * 3);
+  assert.equal(matrix.length, original + pairs.length + panes.length);
   assert.equal(new Set(matrix.map(row => JSON.stringify(row))).size, matrix.length);
   return [...doc.cases.map(c => c.input), ...matrix];
 }

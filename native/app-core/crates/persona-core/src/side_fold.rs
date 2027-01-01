@@ -1,4 +1,4 @@
-//! Replay the Agent side-session contract in `spec/fixtures/side-fold`. A full inventory has
+//! Replay the side-session contract in `spec/fixtures/side-fold`. A full inventory has
 //! already computed each session's own state. A page also carries its placements and counts.
 
 #![forbid(unsafe_code)]
@@ -207,7 +207,7 @@ impl Session {
     fn tab(&self) -> Option<Tab<'_>> {
         let space = self.space_id.as_deref()?;
         let slot = self.slot_id.as_deref()?;
-        (self.state != AgentState::Offline && !space.is_empty() && !slot.is_empty()).then_some((
+        (!self.assistant && self.state != AgentState::Offline && !space.is_empty() && !slot.is_empty()).then_some((
             &self.key.machine_id,
             self.space_kind.as_deref().unwrap_or_default(),
             space,
@@ -245,11 +245,9 @@ fn parents(rows: &[Record<Session>], index: &Index<'_>) -> Vec<Option<(usize, Op
                 .filter_map(present)
                 .find_map(listed)
                 .map(|p| (p, None));
-        } else if s.assistant {
-            continue;
         } else if let Some(p) = present(&s.parent_agent_id)
             .and_then(listed)
-            .filter(|&p| !rows[p].assistant)
+            .filter(|&p| s.assistant == rows[p].assistant)
         {
             edges[i] = Some((p, Some(FoldedAs::Side)));
         } else if let Some(tab) = s.tab() {
