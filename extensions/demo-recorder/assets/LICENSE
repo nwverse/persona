@@ -22,10 +22,7 @@ SOFTWARE.
 
 Icon attribution
 ----------------
-Source: https://raw.githubusercontent.com/nwverse/persona/ba975136899181a7f79b771cfe0d508f088dbaf9/apple/Persona/Resources/Assets.xcassets/AppIcon.appiconset/icon.png
-Trademark owner: Persona / nwverse
-Usage: Official Persona app branding for this Persona-native tool or pack, not the logo of an external data provider.
-
-Trademarks remain the property of their respective owners. The software license
-is not a trademark sublicense. This icon identifies an integration only; no
-affiliation or endorsement is implied.
+icon.svg is original artwork made for the Demo Recorder extension, under the license above.
+Source: https://github.com/nwverse/persona/blob/main/extensions/demo-recorder/assets/icon.svg
+Trademark owner: None
+Usage: Original browser window symbol for the Demo Recorder extension.
