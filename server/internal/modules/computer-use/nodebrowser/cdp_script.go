@@ -165,15 +165,26 @@ func cdpSnapshotExpr(full bool) string {
     const typeAttr = String(el.getAttribute("type") || "").toLowerCase();
     return roleTokens.indexOf("password") >= 0 || (tag === "input" && (typeAttr === "password" || el.type === "password"));
   };
+  const hasSecureAncestorOrSelf = (node) => {
+    const seen = new Set();
+    let cur = node;
+    while (cur && cur.nodeType === 1) {
+      if (seen.has(cur)) return true;
+      seen.add(cur);
+      if (secureOf(cur)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  };
   const hasSecureSubtree = (node) => {
     if (!node || node.nodeType !== 1) return false;
-    if (secureOf(node)) return true;
+    if (hasSecureAncestorOrSelf(node)) return true;
     try {
       if (node.querySelectorAll) {
         const found = node.querySelectorAll('input[type="password"], [role]');
         if (found) {
           for (let j = 0; j < found.length; j++) {
-            if (secureOf(found[j])) return true;
+            if (hasSecureAncestorOrSelf(found[j])) return true;
           }
         }
       }
@@ -239,7 +250,7 @@ func cdpSnapshotExpr(full bool) string {
   for (let i = 0; i < nodes.length && lines.length < 400 && semantic.length < 400; i++) {
     const el = nodes[i];
     if (!el || el.nodeType !== 1) continue;
-    const preSecure = secureOf(el);
+    const preSecure = hasSecureAncestorOrSelf(el);
     if (preSecure) sawSecure = true;
     if (!visible(el)) continue;
     const role = roleOf(el);

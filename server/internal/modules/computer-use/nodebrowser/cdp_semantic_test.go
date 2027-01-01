@@ -1934,3 +1934,233 @@ func TestCDPSemanticScriptSnapshotDoesNotAdvanceLookBaseline(t *testing.T) {
 		t.Fatalf("tree2 removed = %v, want [%s]", tree2.Removed, docsRef)
 	}
 }
+
+func TestCDPSnapshotExprSecureAncestorRedactsDescendants(t *testing.T) {
+	cases := []struct {
+		name          string
+		script        string
+		wantElements  int
+		wantSecureAll bool
+	}{
+		{
+			name: "aria-labelledby target inside secure ancestor skips its text",
+			script: `
+var container = __mk("div", { role: "password", id: "vault" }, "SECRET_ANCESTOR_CONTAINER", { left: 1, top: 2, width: 40, height: 50 });
+var inner = __mk("span", { id: "inner" }, "SECRET_ANCESTOR_LABEL_TEXT", { left: 2, top: 3, width: 20, height: 10 });
+inner.parentElement = container;
+var button = __mk("button", { role: "button", "aria-labelledby": "inner" }, "", { left: 5, top: 6, width: 80, height: 24 });
+globalThis.document = {
+  title: "Secure Ancestor Label",
+  documentElement: { nodeType: 1, tagName: "HTML" },
+  body: { innerText: "SECRET_ANCESTOR_BODY", textContent: "SECRET_ANCESTOR_BODY" },
+  activeElement: null,
+  getElementById: function(id) { return id === "inner" ? inner : null; },
+  querySelector: function() { return null; },
+  querySelectorAll: function() { return [container, button]; }
+};
+`,
+			wantElements: 2,
+		},
+		{
+			name: "interactive descendant inside secure ancestor cannot read its own text",
+			script: `
+var container = __mk("div", { role: "password", id: "vault" }, "SECRET_CONTAINER_TEXT", { left: 1, top: 2, width: 40, height: 50 });
+var child = __mk("button", { role: "button" }, "SECRET_CHILD_BUTTON_TEXT", { left: 5, top: 6, width: 80, height: 24 });
+child.parentElement = container;
+globalThis.document = {
+  title: "Secure Ancestor Child",
+  documentElement: { nodeType: 1, tagName: "HTML" },
+  body: { innerText: "SECRET_CHILD_BODY", textContent: "SECRET_CHILD_BODY" },
+  activeElement: null,
+  getElementById: function() { return null; },
+  querySelector: function() { return null; },
+  querySelectorAll: function() { return [container, child]; }
+};
+`,
+			wantElements:  2,
+			wantSecureAll: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := goja.New()
+			if _, err := vm.RunString(cdpSecureBypassBaseJS + tc.script); err != nil {
+				t.Fatalf("stub failed: %v", err)
+			}
+			val, err := vm.RunString(cdpSnapshotExpr(false))
+			if err != nil {
+				t.Fatalf("snapshot expr failed: %v", err)
+			}
+			snapText := val.String()
+			if strings.Contains(snapText, "SECRET") {
+				t.Fatalf("snapshot leaked secure ancestor text: %q", snapText)
+			}
+			if strings.Contains(snapText, "text:") {
+				t.Fatalf("snapshot body fallback not suppressed: %q", snapText)
+			}
+			rawVal, err := vm.RunString(`JSON.stringify(globalThis.__personaSemanticRaw)`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawJSON := rawVal.String()
+			if strings.Contains(rawJSON, "SECRET") {
+				t.Fatalf("semantic raw leaked secure ancestor text: %s", rawJSON)
+			}
+			var raw cdpSemanticRaw
+			if err := json.Unmarshal([]byte(rawJSON), &raw); err != nil {
+				t.Fatal(err)
+			}
+			if len(raw.Elements) != tc.wantElements {
+				t.Fatalf("semantic elements = %d, want %d: %+v", len(raw.Elements), tc.wantElements, raw.Elements)
+			}
+			secureCount := 0
+			for _, el := range raw.Elements {
+				if el.Secure {
+					secureCount++
+				}
+				if strings.Contains(el.Title, "SECRET") {
+					t.Fatalf("semantic element title leaked: %+v", el)
+				}
+			}
+			if tc.wantSecureAll && secureCount != len(raw.Elements) {
+				t.Fatalf("secure element count = %d, want %d: %+v", secureCount, len(raw.Elements), raw.Elements)
+			}
+			if secureCount == 0 {
+				t.Fatalf("expected at least one secure element: %+v", raw.Elements)
+			}
+			elems, _ := cdpTestTreeElements(raw)
+			treeJSON, _ := json.Marshal(&proto.PersonaControlTree{Revision: 1, Elements: elems})
+			if strings.Contains(string(treeJSON), "SECRET") {
+				t.Fatalf("semantic tree leaked secure ancestor text: %s", treeJSON)
+			}
+			if tc.wantSecureAll {
+				for _, el := range elems {
+					if !el.Secure {
+						t.Fatalf("descendant of secure ancestor not marked secure: %+v", el)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestCDPSnapshotExprSecureAncestorDeepNesting(t *testing.T) {
+	cases := []struct {
+		name           string
+		script         string
+		wantElements   int
+		wantSecureRefs int
+	}{
+		{
+			name: "aria-labelledby target more than 64 levels below secure container skips text",
+			script: `
+var container = __mk("div", { role: "password", id: "vault" }, "SECRET_DEEP_CONTAINER", { left: 1, top: 2, width: 40, height: 50 });
+var deep = __mk("span", { id: "deep" }, "SECRET_DEEP_LABEL_TEXT", { left: 2, top: 3, width: 20, height: 10 });
+var cur = deep;
+for (var i = 0; i < 70; i++) {
+  var parent = __mk("div", {}, "", { left: 0, top: 0, width: 10, height: 10 });
+  cur.parentElement = parent;
+  cur = parent;
+}
+cur.parentElement = container;
+var button = __mk("button", { role: "button", "aria-labelledby": "deep" }, "", { left: 5, top: 6, width: 80, height: 24 });
+globalThis.document = {
+  title: "Deep Secure Ancestor Label",
+  documentElement: { nodeType: 1, tagName: "HTML" },
+  body: { innerText: "SECRET_DEEP_BODY", textContent: "SECRET_DEEP_BODY" },
+  activeElement: null,
+  getElementById: function(id) { return id === "deep" ? deep : null; },
+  querySelector: function() { return null; },
+  querySelectorAll: function() { return [container, button]; }
+};
+`,
+			wantElements:   2,
+			wantSecureRefs: 1,
+		},
+		{
+			name: "interactive button more than 64 levels below secure container is secure and hides text",
+			script: `
+var container = __mk("div", { role: "PASSWORD", id: "vault" }, "SECRET_DEEP_CONTAINER_TEXT", { left: 1, top: 2, width: 40, height: 50 });
+var child = __mk("button", { role: "button" }, "SECRET_DEEP_CHILD_TEXT", { left: 5, top: 6, width: 80, height: 24 });
+var cur = child;
+for (var i = 0; i < 70; i++) {
+  var parent = __mk("div", {}, "", { left: 0, top: 0, width: 10, height: 10 });
+  cur.parentElement = parent;
+  cur = parent;
+}
+cur.parentElement = container;
+globalThis.document = {
+  title: "Deep Secure Ancestor Child",
+  documentElement: { nodeType: 1, tagName: "HTML" },
+  body: { innerText: "SECRET_DEEP_CHILD_BODY", textContent: "SECRET_DEEP_CHILD_BODY" },
+  activeElement: null,
+  getElementById: function() { return null; },
+  querySelector: function() { return null; },
+  querySelectorAll: function() { return [container, child]; }
+};
+`,
+			wantElements:   2,
+			wantSecureRefs: 2,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := goja.New()
+			if _, err := vm.RunString(cdpSecureBypassBaseJS + tc.script); err != nil {
+				t.Fatalf("stub failed: %v", err)
+			}
+			val, err := vm.RunString(cdpSnapshotExpr(false))
+			if err != nil {
+				t.Fatalf("snapshot expr failed: %v", err)
+			}
+			snapText := val.String()
+			if strings.Contains(snapText, "SECRET") {
+				t.Fatalf("snapshot leaked deep secure ancestor text: %q", snapText)
+			}
+			if strings.Contains(snapText, "text:") {
+				t.Fatalf("snapshot body fallback not suppressed: %q", snapText)
+			}
+			rawVal, err := vm.RunString(`JSON.stringify(globalThis.__personaSemanticRaw)`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawJSON := rawVal.String()
+			if strings.Contains(rawJSON, "SECRET") {
+				t.Fatalf("semantic raw leaked deep secure ancestor text: %s", rawJSON)
+			}
+			var raw cdpSemanticRaw
+			if err := json.Unmarshal([]byte(rawJSON), &raw); err != nil {
+				t.Fatal(err)
+			}
+			if len(raw.Elements) != tc.wantElements {
+				t.Fatalf("semantic elements = %d, want %d: %+v", len(raw.Elements), tc.wantElements, raw.Elements)
+			}
+			secureCount := 0
+			for _, el := range raw.Elements {
+				if el.Secure {
+					secureCount++
+				}
+				if strings.Contains(el.Title, "SECRET") {
+					t.Fatalf("semantic element title leaked: %+v", el)
+				}
+			}
+			if secureCount != tc.wantSecureRefs {
+				t.Fatalf("secure element count = %d, want %d: %+v", secureCount, tc.wantSecureRefs, raw.Elements)
+			}
+			elems, _ := cdpTestTreeElements(raw)
+			treeJSON, _ := json.Marshal(&proto.PersonaControlTree{Revision: 1, Elements: elems})
+			if strings.Contains(string(treeJSON), "SECRET") {
+				t.Fatalf("semantic tree leaked deep secure ancestor text: %s", treeJSON)
+			}
+			treeSecure := 0
+			for _, el := range elems {
+				if el.Secure {
+					treeSecure++
+				}
+			}
+			if treeSecure != tc.wantSecureRefs {
+				t.Fatalf("tree secure count = %d, want %d: %+v", treeSecure, tc.wantSecureRefs, elems)
+			}
+		})
+	}
+}
