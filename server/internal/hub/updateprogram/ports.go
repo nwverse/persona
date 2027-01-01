@@ -95,9 +95,10 @@ type hubPorts struct {
 	SelfUpdates func() bool
 	Admission   func() installupgrade.HubPolicy // the rules clients are admitted by now
 
-	// The platforms a development build is made for: the managers' (it reads the database) and the computers'.
+	// The platforms packages are made or staged for: the managers' (it reads the database) and the computers'.
 	ManagerPlatforms  func(context.Context) ([]string, error)
 	ComputerPlatforms func(allOwners bool) []string
+	NodePackages      func() (url, proxy string) // where the managers fetch packages the hub has none of, "" nowhere
 
 	Slot        func() *hubedge.Slot      // nil without an Edge
 	ControlPath func() string             // the Edge's socket

@@ -23,7 +23,8 @@ Both `deploy.sh` and the old SSH deploy run the staged `.new` file's `version` c
 ## Node packages
 
 Hub self-update and `deploy.sh` publish platform packages of `personad`, `persona-node`, `persona-manager` and
-`persona-link` by atomic rename. The publisher refreshes the legacy daemon name with a relative symlink, including
+`persona-link` by atomic rename. A Hub's own update brings them for the platforms in use
+([hub-update.md](hub-update.md), "Updating"). The publisher refreshes the legacy daemon name with a relative symlink, including
 replacing prior publisher-owned copies. A node package directory supplied by a release publisher stays under that
 publisher's control.
 

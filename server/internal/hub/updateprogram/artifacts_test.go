@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"pgregory.net/rapid"
@@ -92,7 +93,8 @@ func newStaging(t *testing.T, source, answers string) *staging {
 	client := s.releases.Client()
 	fromDisk := http.NewFileTransport(http.Dir("/"))
 	client.Transport = bySchemeTransport{"file": fromDisk, "http": client.Transport, "https": client.Transport}
-	say := func(what string) { s.log = append(s.log, what) }
+	var mu sync.Mutex // a download can find that the source moved on while the next one is shown
+	say := func(what string) { mu.Lock(); s.log = append(s.log, what); mu.Unlock() }
 	target := func() (string, error) { return filepath.Join(dir, "personad"), nil }
 	s.deps.ConfigDir, s.deps.Client, s.deps.Logf, s.deps.Target, s.deps.Self = dir, client, t.Logf, target, target
 	s.deps.Unreplaced = func(*update.Published) error { return nil }

@@ -752,8 +752,10 @@ the Hub's own version, so left in place it would put the previous version back o
 every computer that Redeploy reaches (#1825). Set aside, Redeploy fetches the Hub's
 version from the release (`docs/operations/node-update.md`, "Node packages"). A build
 with a `.version` file says which one it is and stays; the directory is never
-created. With the policy on, this happens too, before the release's builds go in:
-a platform the release does not carry would otherwise keep the old build. Releases
+created. With the policy on, this happens too: a platform the update does not bring
+would otherwise keep the old build. There it includes the `personad` builds that the
+last update published for such a platform, which carry that version in `.version`:
+beside the new package index the manager would take them for a person's pin. Releases
 up to v0.9.1 carry no Windows `personad` in `files`, so a Windows build stayed
 behind and every Redeploy to a Windows computer failed its self-check (#12958).
 
@@ -1246,7 +1248,7 @@ Where a release hub reads `latest.json` and downloads from (#4522). v0.2.1's bin
 - **Web development fallback** (#17646). Outside private network mode, a `web-dev-*` release-channel build with no embedded or configured source uses `https://github.com/nwverse/persona/releases/latest/download`. Operators can switch to Release or Beta and check the chosen channel. New Web development builds embed the effective release URL in `main.updateURL`, using the same default when there is no configured or embedded URL to inherit.
 - **Private network mode.** With `security.private_network_only` enabled, release updates require an explicit, valid `update.url` in `hub.json`. Set it to an internal release URL and restart the hub.
 - **A release published between a check and the update** (#9263): the update installs the release it checked, and takes every file of it (the hub's binary, the programs beside it, the node builds) from where that release stays. From a GitHub repository's `releases/latest/download` that is the release's own tag, `releases/download/v<version>/` (the tags releases are published under, `docs/operations/release.md`); a repository whose tags are not `v<version>` has no such tag, and its files come from the base as before. Any other source (a publish site's `dl/`, a mirror, a `file://` copy) has the files only beside `latest.json`, where a newer release replaces them, so a download there that does not match its manifest is followed by one more read of `latest.json`. When that names another release, the update stops saying a newer release was published while the checked one was downloading, the hub offers the newer release from then on as a check would, and the next **Update** (or automatic update) installs it. When it names the same release the download is broken, and the update fails with the mismatch as before. Nothing is downloaded again either way. Before this, a hub on the GitHub source failed every **Update** with "the download does not match the release's manifest" from the moment a newer release was published until it checked again.
-- **What follows it**: everything the hub fetches as "the release": its checks, downloads and node binaries for every platform; the node builds the manager fetches when `node_packages.url` is empty; the manager install script's download address (its sha256s come from the same `latest.json`); and the `install.sh` line for a new computer (the source without its `/dl`).
+- **What follows it**: everything the hub fetches as "the release": its checks, downloads and node binaries; the node builds the manager fetches when `node_packages.url` is empty; the manager install script's download address (its sha256s come from the same `latest.json`); and the `install.sh` line for a new computer (the source without its `/dl`).
   GitHub's base has no `<version>/manifest.json` or `<version>/` builds, so a manager there takes the node builds `latest.json` lists, from beside it: the hub's own version's when the newest release is the hub's, else the newest release's when it drives them (`docs/operations/node-update.md` ("Node packages")).
 - **What it may be**: `https://`, `http://` only to this machine (nothing is signed, "Security"), or `file:///<directory>` (a private publisher's copy), with no user, password, query or fragment, and not `latest.json` itself. An invalid `update.url` blocks release checks. Settings › hub shows the reason (`why_not`), and the log records it at startup. Both omit the address.
 - **Proxy**: `update.proxy` (`http://[user:pass@]host:port`, `internal/netproxy`) carries these requests alone (manifest, downloads and a Docker hub's registry checks). It is also the node builds' proxy when they come from the update source and `node_packages.proxy` is empty. Everything else the hub talks to goes as before: a proxy in the service's environment (`HTTPS_PROXY`) would carry all of it.
@@ -1291,13 +1293,13 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
 ```
 
 1. **Download**:
-   - Download into `~/.persona/update/<build>/`: the archive for the hub's own platform, plus node binaries for **every platform** in the release (four platforms, for updating nodes along with the hub);
-     not just the platforms of machines currently connected or known to the hub at the moment of the update. Machines added after the update, or that had never connected when it happened,
-     need these for **Redeploy** too, and the manifest is only read during this self-update (#3186). The node binary for the hub's own platform is the hub binary itself,
-     so reuse the copy already downloaded and verified rather than downloading it twice;
-   - If a node binary for any platform fails to download or verify, the self-update fails (just like programs below). Previously it downloaded only the platforms of the machines known at the time;
-     now a missing platform is one that should have been in the release, and installing cannot recover it later. The release script uploads every `.gz` first, then switches the site serving `latest.json`
-     (`scripts/release/publish.sh`), so "listed in the manifest but not uploaded yet" cannot happen;
+   - Download into `~/.persona/update/<build>/`: the archive for the hub's own platform and, when node updates are on, the packages in the release for the **deployed platforms** (#52680):
+     `personad`, `persona-node` and `persona-link` for the platforms of the hub, of its known computers and of the standalone managers, and `persona-manager` for those of the hub and the managers.
+     A computer of another platform, added later or not connected yet, gets its build from the release through its manager (`docs/operations/node-update.md` ("Release packages")).
+     Every platform is still downloaded where a manager could not do that (`node_packages.url` is `"off"`, or the packages come from a `file://` source) and when the managers' platforms cannot be read.
+     The hub's own `personad` and `persona-manager` are the copies already downloaded and verified, not a second download;
+   - Up to four packages download at a time. When one fails to download or verify, the others are cancelled and the self-update fails (just like programs below). The release script uploads every `.gz` first,
+     then switches the site serving `latest.json` (`scripts/release/publish.sh`), so "listed in the manifest but not uploaded yet" cannot happen;
    - Restart interrupted downloads, at most 3 attempts; rename the temporary file only after the download finishes.
    - Every file comes from where the release checked stays, its tag on GitHub, so a release published since the check cannot serve its files in its place; another source is read once more when a download does not match, to tell a newer release from a broken download ("Update source", #9263).
    - The downloads live only as long as the update: `<build>/` is removed when the update fails (download, check, swap or restart), once it is confirmed and its node binaries are in place, and when it goes back. A hub start also removes every other `<build>/` (one that went back through the watchdog or the entry process, which run the old build, or one an older build left), keeping only the one it is confirming.

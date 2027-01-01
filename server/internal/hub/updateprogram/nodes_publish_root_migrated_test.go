@@ -114,6 +114,58 @@ func TestHubOnlyUpdateSetsAsideOldNodeBuilds(t *testing.T) {
 	}
 }
 
+// An update stages its computers' platforms only, so it can bring fewer than the one before (#52680). The manager takes a
+// version file that differs from the package index for a person's pin and keeps offering that build, so what the last
+// publication left for the other platforms goes aside, version file and all, and the release's build is fetched instead.
+func TestUpdateSetsAsideThePackagesOnlyTheLastOnePublished(t *testing.T) {
+	nodes := t.TempDir()
+	publish := func(from, version string, names ...string) {
+		t.Helper()
+		staged := t.TempDir()
+		for _, name := range names {
+			if err := os.WriteFile(filepath.Join(staged, name), []byte(name+" of "+version), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		build := update.Build{Number: 1, Commit: "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"}
+		if err := updateprogram.PublishConfirmedNodes(update.Pending{Nodes: staged, FromVersion: from}, nodes, version, build,
+			func() bool { return true }, t.Logf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pin := func(name, version string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(nodes, name+".version"), []byte(version+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expect := func(want map[string]string) {
+		t.Helper()
+		for name, body := range want {
+			got, err := os.ReadFile(filepath.Join(nodes, name))
+			if body == "" && !os.IsNotExist(err) || body != "" && string(got) != body {
+				t.Errorf("%s: %q %v, want %q", name, got, err, body)
+			}
+		}
+	}
+	publish("v0", "v1", "personad-linux-amd64", "personad-windows-amd64.exe", "personad-darwin-arm64", "personad-darwin-amd64")
+	pin("personad-darwin-arm64", "v0.9") // a person put another build there since
+
+	publish("v1", "v2", "personad-linux-amd64")
+	after := map[string]string{
+		"personad-linux-amd64": "personad-linux-amd64 of v2", "personad-linux-amd64.version": "v2\n",
+		"personad-windows-amd64.exe": "", "personad-windows-amd64.exe.version": "",
+		"personad-windows-amd64.exe.prev": "personad-windows-amd64.exe of v1",
+		"personad-darwin-amd64":           "", "personad-darwin-amd64.version": "",
+		"personad-darwin-arm64": "personad-darwin-arm64 of v1", "personad-darwin-arm64.version": "v0.9\n",
+	}
+	expect(after)
+	// Brought back by a later update, and still the hub's version when the same one is published again with less.
+	publish("v2", "v3", "personad-linux-amd64", "personad-windows-amd64.exe")
+	publish("v2", "v3", "personad-linux-amd64")
+	expect(map[string]string{"personad-windows-amd64.exe": "personad-windows-amd64.exe of v3", "personad-windows-amd64.exe.version": "v3\n"})
+}
+
 // Once confirmed, the release's node binaries go where "Redeploy" takes them (deploy.go), and only machines whose
 // node is another build, reached through the hub, are redeployed: never the hub's own machine.
 func TestUpdateNodesBinariesInPlace(t *testing.T) {

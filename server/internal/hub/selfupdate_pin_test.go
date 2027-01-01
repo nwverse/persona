@@ -71,7 +71,11 @@ func pinRelease(t *testing.T, version string, build int64, pad string) map[strin
 // releasesHub is updatingHub with base, a source of src, as hub.json's update.url, and node updates on.
 func releasesHub(t *testing.T, src *updatetest.Releases, base string) (*Hub, string, func() []string) {
 	t.Helper()
-	h, _, target, execs := updatingHub(t, newPublisher(t, "unused", 202611021500), "release")
+	h, m, target, execs := updatingHub(t, newPublisher(t, "unused", 202611021500), "release")
+	m.mu.Lock()
+	m.info.OS, m.info.Arch, _ = strings.Cut(pinNodePlatform, "-") // a computer that needs the releases' node build
+	m.mu.Unlock()
+	h.cfg.Machines = []MachineConfig{m.cfg}
 	h.cfg.Update.URL = base
 	h.cfg.AutoUpdateNodes = true
 	h.upd.Client = src.Client()

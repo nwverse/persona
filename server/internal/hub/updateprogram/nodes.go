@@ -66,6 +66,33 @@ func SetAsideOldNodes(dir string) ([]string, error) {
 	return moved, first
 }
 
+// unlabelOmittedNodes takes the version files off the personad builds that the last publication to dir brought and
+// staged does not. Once the next one replaces the package index that names their version, the manager would take such a
+// file for one that a person pinned (internal/devices/packages.go) and keep offering the old build. SetAsideOldNodes
+// then moves the builds. A version file that says anything else is a person's and stays.
+func unlabelOmittedNodes(dir, staged, version string) error {
+	var last update.Manifest
+	if ok, err := update.Load(filepath.Join(dir, update.PackageIndex), &last); !ok || err != nil || last.Version == version {
+		return nil // no index that the manager reads either, or its builds are still of the hub's version
+	}
+	for _, f := range last.Files {
+		if !NodeBuildName.MatchString(f.Name) {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(staged, f.Name)); err == nil {
+			continue
+		}
+		marker := filepath.Join(dir, f.Name+".version")
+		if b, err := os.ReadFile(marker); err != nil || strings.TrimSpace(string(b)) != last.Version {
+			continue
+		}
+		if err := os.Remove(marker); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // LabelUnstagedNodes preserves omitted backup platforms without advertising them
 // as the restored Hub's version. Existing explicit version identities stay intact.
 func LabelUnstagedNodes(dir, staged, from string) error {

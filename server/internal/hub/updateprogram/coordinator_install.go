@@ -291,7 +291,7 @@ func (u *coordinator) PrepareDeps() PrepareDeps {
 		RunHelper: func(ctx context.Context, operation string, input map[string]any, result any) error {
 			return u.RunDevelopment(ctx, operation, input, result, nil)
 		},
-		Platforms: u.hub.ComputerPlatforms, ManagerPlatforms: u.hub.ManagerPlatforms,
+		Platforms: u.hub.ComputerPlatforms, ManagerPlatforms: u.hub.ManagerPlatforms, NodePackages: u.hub.NodePackages,
 		ReleaseURL: u.developmentReleaseURL, Hold: u.developmentHold,
 	}
 }

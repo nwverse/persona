@@ -10,6 +10,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/update"
@@ -45,15 +48,18 @@ type prepareDeps struct {
 	SourceMoved  func(src Source, now *update.Published)
 	UpdatesNodes func() bool
 	Downloading  func(name string)
-
-	// The rest is for files made on this computer.
-	CheckBackup      func(context.Context) error
-	StartPhase       func(p update.DevelopmentProgress, legacyProgress string)
-	RunHelper        func(ctx context.Context, operation string, input map[string]any, result any) error
+	// The platforms of the computers and of the standalone managers, and where the managers fetch the packages that the
+	// hub has none of ("" nowhere).
 	Platforms        func(allOwners bool) []string
 	ManagerPlatforms func(context.Context) ([]string, error)
-	ReleaseURL       func() string
-	Hold             func(*update.Manifest) string // why an automatic update does not install it, or ""
+	NodePackages     func() (url, proxy string)
+
+	// The rest is for files made on this computer.
+	CheckBackup func(context.Context) error
+	StartPhase  func(p update.DevelopmentProgress, legacyProgress string)
+	RunHelper   func(ctx context.Context, operation string, input map[string]any, result any) error
+	ReleaseURL  func() string
+	Hold        func(*update.Manifest) string // why an automatic update does not install it, or ""
 }
 
 // PrepareDeps configures Prepare.
@@ -214,48 +220,102 @@ func (a *Artifacts) stage(ctx context.Context, p SourcePolicy, d prepareDeps) er
 	return nil
 }
 
-// stageNodes puts the packages for the computers of every platform in the release in nodes.
+// packageScope is the platforms whose packages stageNodes takes from the release. The zero packageScope takes them all.
+type packageScope struct{ nodes, managers map[string]bool }
+
+func (s packageScope) takes(program, platform string) bool {
+	in := s.nodes
+	if program == "persona-manager" {
+		in = s.managers
+	}
+	return in == nil || in[platform]
+}
+
+// scope is the platforms this hub, its computers and the standalone managers run on, and for persona-manager those of
+// the hub and the managers alone. What a computer added later needs, its manager fetches from the release
+// (internal/devices/packages.go). Every platform stays in where no manager could do that (files made on this computer,
+// a file:// source, node_packages "off") and when the managers' platforms cannot be read, so none is left out unseen.
+func (d prepareDeps) scope(ctx context.Context, r *update.Published) packageScope {
+	if r.Source != "" || d.NodePackages == nil {
+		return packageScope{}
+	}
+	if feed, _ := d.NodePackages(); !strings.HasPrefix(feed, "https://") && !strings.HasPrefix(feed, "http://") {
+		return packageScope{}
+	}
+	external, err := d.ManagerPlatforms(ctx)
+	if err != nil {
+		d.Logf("update: staging the packages of every platform, those of the managers are not known: %v", err)
+		return packageScope{}
+	}
+	own := runtime.GOOS + "-" + runtime.GOARCH
+	s := packageScope{nodes: map[string]bool{own: true}, managers: map[string]bool{own: true}}
+	for _, platform := range external {
+		s.nodes[platform], s.managers[platform] = true, true
+	}
+	for _, platform := range d.Platforms(true) {
+		s.nodes[platform] = true
+	}
+	return s
+}
+
+// stagingDownloads is how many packages stageNodes gets at a time.
+const stagingDownloads = 4
+
+// stageNodes puts the packages in scope in nodes. The first failure cancels the rest, and it returns only when they
+// have all ended: the caller then removes the directory they write to.
 func (a *Artifacts) stageNodes(ctx context.Context, d prepareDeps, nodes string) (string, error) {
 	if err := os.MkdirAll(nodes, 0o755); err != nil {
 		return "", err
 	}
-	m, own := a.selection.release.Manifest, runtime.GOOS+"-"+runtime.GOARCH
+	r, own := a.selection.release, runtime.GOOS+"-"+runtime.GOARCH
+	scope := d.scope(ctx, r)
+	// The client's time limit is for a download that has the line to itself.
+	client := *d.Client
+	client.Timeout *= stagingDownloads
+	d.Client = &client
+	// Several downloads can find at once that the source moved on: it is offered once.
+	var moved sync.Once
+	offer := d.SourceMoved
+	d.SourceMoved = func(src Source, now *update.Published) { moved.Do(func() { offer(src, now) }) }
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(stagingDownloads)
 	for _, pkg := range []struct {
 		program string
 		files   map[string]update.File
 		own     string
 	}{
-		{"personad", m.Files, a.hub},
-		{"persona-node", m.Nodes["persona-node"], ""},
-		{"persona-manager", m.Programs["persona-manager"], a.programs["persona-manager"]},
-		{"persona-link", m.Links, ""},
+		{"personad", r.Manifest.Files, a.hub},
+		{"persona-node", r.Manifest.Nodes["persona-node"], ""},
+		{"persona-manager", r.Manifest.Programs["persona-manager"], a.programs["persona-manager"]},
+		{"persona-link", r.Manifest.Links, ""},
 	} {
 		for _, plat := range SortedKeys(pkg.files) {
-			name := update.PackageName(pkg.program, plat)
-			if filepath.Base(name) != name || strings.ContainsAny(plat, `/\`) {
-				return "", fmt.Errorf("invalid platform %q", plat)
-			}
-			d.Downloading(name)
-			dest := filepath.Join(nodes, name)
-			if plat == own && pkg.own != "" {
-				// Reuse the Hub and Manager binaries already verified on this platform.
-				if err := update.InstallPrepared(dest, pkg.own); err != nil {
-					return "", err
-				}
+			if !scope.takes(pkg.program, plat) || groupCtx.Err() != nil {
 				continue
 			}
-			src, err := d.download(ctx, a.selection.release, pkg.files[plat], nodes)
-			if err != nil {
-				return "", err
-			}
-			if src != dest {
-				if err := os.Rename(src, dest); err != nil {
-					return "", err
+			name := update.PackageName(pkg.program, plat)
+			d.Downloading(name)
+			group.Go(func() error {
+				if filepath.Base(name) != name || strings.ContainsAny(plat, `/\`) {
+					return fmt.Errorf("invalid platform %q", plat)
 				}
-			}
+				dest := filepath.Join(nodes, name)
+				if plat == own && pkg.own != "" {
+					// Reuse the Hub and Manager binaries already verified on this platform.
+					return update.InstallPrepared(dest, pkg.own)
+				}
+				src, err := d.download(groupCtx, r, pkg.files[plat], nodes)
+				if err != nil || src == dest {
+					return err
+				}
+				return os.Rename(src, dest)
+			})
 		}
 	}
-	return nodes, nil
+	if err := group.Wait(); err != nil {
+		return "", err
+	}
+	return nodes, ctx.Err() // cancelled between two packages, it has not staged them all
 }
 
 // keepPackages moves the files made on this computer into the staging directory, from where the confirmed update

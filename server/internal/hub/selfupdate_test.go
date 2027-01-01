@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -548,51 +549,51 @@ func TestUpdateSettings(t *testing.T) {
 	}
 }
 
-// The release publishes a node binary for every platform it has. The hub downloads all of them, not only those of the
-// machines it happens to know: a machine added later, or one that had not connected in this hub's life when it
-// updated, is deployed to from these files (internal/devices nodeBinary), and nothing else fetches its platform.
-func TestUpdateDownloadsEveryNodePlatformInTheRelease(t *testing.T) {
+// The hub downloads the release's node binaries of its own platform and its computers' (#52680). A computer of another
+// platform, added later or not connected yet in this hub's life, gets its build from the release through its manager
+// (internal/devices/packages.go). Where the managers have nowhere to fetch it from, the hub downloads every platform.
+func TestUpdateDownloadsTheNodePlatformsItsComputersNeed(t *testing.T) {
+	for _, feed := range []string{"", "off"} {
+		t.Run(fmt.Sprintf("node_packages %q", feed), func(t *testing.T) { testUpdateNodePlatforms(t, feed) })
+	}
+}
+
+func testUpdateNodePlatforms(t *testing.T, feed string) {
 	nodes := t.TempDir()
 	t.Setenv("PERSONA_NODE_BINARIES", nodes)
 	script := []byte("#!/bin/sh\necho v2\n")
-	known, unknown := "plan9-386", "plan9-arm"
+	// A Windows build keeps its .exe (#10968): releases up to 0.9.1 left it out, and the hub kept the old one.
+	const known, offline, unknown = "plan9-386", "windows-amd64", "plan9-arm"
 	served := map[string][]byte{} // path -> the .gz
 	p := newPublisherWith(t, "v2-202611021700", 202611021700, func(m *update.Manifest) {
-		for _, plat := range []string{known, unknown} {
+		for _, plat := range []string{known, offline, unknown} {
 			body := gz(script)
 			sum, binSum := sha256.Sum256(body), sha256.Sum256(script)
-			name := "personad-" + plat + ".gz"
-			f := update.File{Name: name, Size: int64(len(body)),
+			f := update.File{Name: update.PackageName("personad", plat) + ".gz", Size: int64(len(body)),
 				SHA256: hex.EncodeToString(sum[:]), BinarySHA256: hex.EncodeToString(binSum[:])}
 			if update.ThisEdition.Marker() != "" {
-				f.Served = update.ThisEdition.Served(name)
+				f.Served = update.ThisEdition.Served(f.Name)
 			}
 			m.Files[plat] = f
 			served["/dl/"+f.Remote()] = body
 		}
-		// A Windows build keeps its .exe (#10968): releases up to 0.9.1 left it out, and the hub kept the old one.
-		body := gz(script)
-		sum, binSum := sha256.Sum256(body), sha256.Sum256(script)
-		f := update.File{Name: "personad-windows-amd64.exe.gz", Size: int64(len(body)),
-			SHA256: hex.EncodeToString(sum[:]), BinarySHA256: hex.EncodeToString(binSum[:])}
-		if update.ThisEdition.Marker() != "" {
-			f.Served = update.ThisEdition.Served(f.Name)
-		}
-		m.Files["windows-amd64"] = f
-		served["/dl/"+f.Remote()] = body
 	})
 	p.extra = served
 	var mu sync.Mutex
 	asked := map[string]int{} // path -> how many times it was fetched
 	p.asked = func(path string) { mu.Lock(); asked[path]++; mu.Unlock() }
 	h, m, _, execs := updatingHub(t, p, "release")
-	h.cfg.AutoUpdateNodes = true
+	h.cfg.AutoUpdateNodes, h.cfg.NodePackages.URL = true, feed
 	m.mu.Lock()
 	m.info.OS, m.info.Arch = "plan9", "386" // a machine that has connected: the hub knows its platform
 	m.mu.Unlock()
-	// One added since, never connected: it has not reported its os and arch yet.
+	// One that is away, and one added since, never connected: it has not reported its os and arch yet.
+	pc := newMachine(h, MachineConfig{ID: "pc", Name: "PC", Kind: "ssh"})
+	pc.snap = &proto.Machine{ID: "pc", OS: "windows", Arch: "amd64"}
 	fresh := newMachine(h, MachineConfig{ID: "fresh", Name: "Fresh", Kind: "ssh"})
+	h.reg().AddRosterMachine("pc", pc)
 	h.reg().AddRosterMachine("fresh", fresh)
+	h.cfg.Machines = []MachineConfig{m.cfg, pc.cfg, fresh.cfg}
 
 	if _, err := h.upd.Check(context.Background()); err != nil {
 		t.Fatal(err)
@@ -608,25 +609,21 @@ func TestUpdateDownloadsEveryNodePlatformInTheRelease(t *testing.T) {
 	// The hub's own platform is here too: its binary is that platform's node binary, and a machine on the hub's
 	// platform added later is deployed to from this file.
 	own := runtime.GOOS + "-" + runtime.GOARCH
-	want := []string{known, unknown, own}
+	want := map[string]bool{own: true, known: true, offline: true, unknown: feed == "off"}
 	staged := filepath.Join(h.upd.Dir, fmt.Sprint(int64(202611021700)), "nodes")
-	for _, plat := range want {
-		if _, err := os.Stat(filepath.Join(staged, "personad-"+plat)); err != nil {
-			t.Fatalf("the release's node binary for %s was not downloaded: %v", plat, err)
-		}
-	}
 	// Each one is fetched once and only once: the hub's own platform comes from the binary the update already
 	// downloaded (its .gz is asked for once, for the hub itself), not from a second download of the same file.
 	mu.Lock()
-	counts := map[string]int{}
-	for path, n := range asked {
-		counts[path] = n
-	}
+	counts := maps.Clone(asked)
 	mu.Unlock()
-	for _, plat := range want {
-		path := "/dl/" + update.ThisEdition.Served("personad-"+plat+".gz")
-		if counts[path] != 1 {
-			t.Fatalf("%s was fetched %d times, want 1 (all fetches: %v)", path, counts[path], counts)
+	for plat, needed := range want {
+		name := update.PackageName("personad", plat)
+		if _, err := os.Stat(filepath.Join(staged, name)); (err == nil) != needed {
+			t.Errorf("%s staged: %v, want %t", name, err, needed)
+		}
+		path := "/dl/" + update.ThisEdition.Served(name+".gz")
+		if got := counts[path]; got != map[bool]int{true: 1}[needed] {
+			t.Errorf("%s was fetched %d times, needed %t (all fetches: %v)", path, got, needed, counts)
 		}
 	}
 	// And what is in nodes/ is the binary, not the .gz it was downloaded as: a machine is sent the file as it is
@@ -636,17 +633,14 @@ func TestUpdateDownloadsEveryNodePlatformInTheRelease(t *testing.T) {
 	} else if !bytes.Equal(b, p.script) {
 		t.Fatalf("the node binary for %s is not the hub's binary: %d bytes, gzip %v", own, len(b), len(b) > 1 && b[0] == 0x1f && b[1] == 0x8b)
 	}
-	if _, err := os.Stat(filepath.Join(staged, "personad-windows-amd64.exe")); err != nil {
-		t.Fatalf("the release's Windows node build was not downloaded: %v", err)
-	}
 	// What the new hub does with them: "Redeploy" takes them from NodeBinaryDir (internal/devices nodeBinary).
 	if err := os.WriteFile(filepath.Join(nodes, "personad-windows-amd64.exe"), []byte("the old Windows build"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	h.upd.UpdateNodes(update.Pending{Nodes: staged})
-	for _, plat := range want {
-		if _, err := os.Stat(filepath.Join(nodes, "personad-"+plat)); err != nil {
-			t.Fatalf("no node binary for %s in NodeBinaryDir: %v", plat, err)
+	for plat, needed := range want {
+		if _, err := os.Stat(filepath.Join(nodes, update.PackageName("personad", plat))); (err == nil) != needed {
+			t.Errorf("node binary for %s in NodeBinaryDir: %v, want %t", plat, err, needed)
 		}
 	}
 	if b, err := os.ReadFile(filepath.Join(nodes, "personad-windows-amd64.exe")); err != nil || !bytes.Equal(b, script) {

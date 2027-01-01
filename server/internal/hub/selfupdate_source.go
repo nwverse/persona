@@ -56,7 +56,7 @@ func (u *updater) hubPorts(h *Hub) updateprogram.HubPorts {
 		Version: func() string { return h.version }, Build: func() update.Build { return h.build }, Logf: h.logf, Lang: h.userLang,
 		RequestLang: h.requestLang, Requester: upgradeRequestedBy, CheckObjectKeys: push.CheckUniqueObjectKeys, Lifetime: func() context.Context { return h.deployCtx }, Process: h.process, Layers: h.layerInputs,
 		Source: h.updateSource, SelfUpdates: h.selfUpdates, Admission: h.admissionPolicy,
-		ManagerPlatforms: h.developmentManagerPlatforms, ComputerPlatforms: h.developmentComputerPlatforms,
+		ManagerPlatforms: h.developmentManagerPlatforms, ComputerPlatforms: h.developmentComputerPlatforms, NodePackages: h.nodePackages,
 		Slot: func() *hubedge.Slot { return h.slot }, ControlPath: ControlPath,
 		Stopping: u.cutoverShutdown.Store, Stop: func() context.CancelFunc { return u.requestCutoverStop },
 		CutoverRegistry: hubCutoverRegistry, CutoverPolicy: hubCutoverPolicy, CutoverCompatibility: hubCutoverCompatibility,

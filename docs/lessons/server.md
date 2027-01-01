@@ -3016,6 +3016,12 @@ The release manifest is read only during self-update, with no later fallback: `n
 Now download every platform in the release manifest (four, matching `deploy.sh` and images); the hub platform's node binary is the same as hub itself, so reuse that download.
 For any download/build list derived from current runtime state, consider objects appearing only after update.
 
+Since #52680 the update downloads the deployed platforms again: the manager now fetches a missing build from the release, so a computer
+added later needs nothing from the update. Three things keep that true. Every platform still comes along where no manager could fetch one
+(`node_packages.url` is `"off"`, a `file://` source). A failed read of the managers' platforms widens the list and never shortens it. And an
+update that brings fewer platforms than the last one takes the old builds' `.version` away with them: next to the new package index the
+manager read the old version as a person's pin and would have kept offering that build.
+
 The same applies to independent assistants in Web development builds (#30851). A live connection list misses
 offline assistants, and no computer may share their platform. Use the last handshake in `bus_identities` and
 prefer a newer live report for the same identity. Removing the identity also removes its build target.
