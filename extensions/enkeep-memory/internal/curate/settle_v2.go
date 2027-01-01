@@ -1346,7 +1346,7 @@ func qualifyingFastCorrectionRowWithQuote(base, staged *store.State, rows []entr
 			continue
 		}
 		hint := mergedSessionQuoteHint(base, staged, ref)
-		if hint.SessionClass.IsUntrusted() || entry.HasWeakTaskTodoPath(hint.Cwd) ||
+		if entry.HasWeakTaskTodoPath(hint.Cwd) ||
 			strings.EqualFold(strings.TrimSpace(hint.FirstMsgRelay), "persona_weak") ||
 			strings.EqualFold(strings.TrimSpace(hint.FirstMsgRelay), "weak") {
 			continue

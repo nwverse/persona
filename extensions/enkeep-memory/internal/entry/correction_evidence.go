@@ -139,9 +139,6 @@ func IsVerifiedOwnerEvidenceResolved(ev Evidence, hint SessionQuoteHint, quote s
 		strings.HasPrefix(refLower, "seed") {
 		return false
 	}
-	if hint.SessionClass.IsUntrusted() {
-		return false
-	}
 	if ClassifyOwnerQuote(ev, hint, ProfileStrict) != OwnerQuoteDirect {
 		return false
 	}
