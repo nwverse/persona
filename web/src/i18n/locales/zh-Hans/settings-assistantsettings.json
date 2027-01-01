@@ -431,7 +431,7 @@
   "done_close": "已完成 Agent 的自动停止时间",
   "done_close_hint": "仅停止已完成且没有运行中工作的 Agent；会保留转录和会话，之后仍可恢复。等待你处理或仍在运行的工作不会被停止。设为 0 表示关闭这一档。",
   "done_close_unit": "分钟",
-  "advanced_automation": "高级自动化",
+  "advanced_automation": "督办与编排策略",
   "advanced_automation_customized": "已自定义",
   "cache_keepalive": "保持空闲对话就绪",
   "cache_keepalive_current": "{state} · 每 {minutes} 分钟 · 最多刷新 {max} 次",

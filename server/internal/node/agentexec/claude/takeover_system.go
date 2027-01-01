@@ -1,13 +1,11 @@
 package claude
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"runtime"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/node/hooks"
@@ -51,22 +49,8 @@ func (p SystemWriterPort) ProcessArgv(pid int) ([]string, error) {
 	}
 	return p.processArgv(pid)
 }
-func (SystemWriterPort) IsClaudeCmd(argv []string) bool { return IsClaudeCmd(argv) }
 func (SystemWriterPort) SameProcess(pid int, start string) bool {
 	return hooks.ProcessAlive(pid, start, procinfo.StartMark, osproc.AliveMine)
-}
-func (SystemWriterPort) Sleep(ctx context.Context, d time.Duration) bool {
-	if d <= 0 {
-		return ctx.Err() == nil
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-t.C:
-		return true
-	}
 }
 
 // ReadProcess decodes the fields of one sessions/<pid>.json the writer scan

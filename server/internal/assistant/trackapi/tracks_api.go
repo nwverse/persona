@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path"
 	"strings"
 	"unicode/utf8"
 
@@ -46,7 +47,7 @@ const (
 // Host's mux. The root binds the rest of the tracks' routes after them (track_space_md.go, track_conversations.go,
 // track_messages.go).
 func (c *Component) Routes() {
-	supervisionstore.Routes(c.host.Handle, c.host.Supervisors, c.host.SpacesWriter, func(ctx context.Context, slug string) bool {
+	supervisionstore.Routes(c.host.Handle, c.host.Supervisors, infoaccess.SpacesWriter, func(ctx context.Context, slug string) bool {
 		e, ok := c.host.Track(ctx, slug)
 		return ok && !e.Builtin()
 	})
@@ -89,23 +90,32 @@ func WireTrack(e Track) assistantwire.Track {
 }
 
 // wireKind is k as the apps see it.
-func (c *Component) wireKind(k Kind) assistantwire.TrackKind {
-	out := assistantwire.TrackKind{Slug: k.Slug(), Title: k.Title(), Config: k.Config(), Builtin: k.Builtin(), Revision: k.Revision(), Disabled: k.Disabled()}
-	if k.Disabled() == "" {
-		out.Warnings = c.host.KindWarnings(k.Config())
+func wireKind(k Kind) assistantwire.TrackKind {
+	return assistantwire.TrackKind{Slug: k.Slug(), Title: k.Title(), Config: k.Config(), Builtin: k.Builtin(), Revision: k.Revision(), Disabled: k.Disabled()}
+}
+
+func (c *Component) findKind(ctx context.Context, slug string) (Kind, bool) {
+	for _, k := range c.host.Kinds(ctx) {
+		if k.Slug() == slug {
+			return k, true
+		}
 	}
-	return out
+	return nil, false
+}
+
+func (c *Component) defaultTrackDir(slug string) string {
+	return path.Join(identity.TracksDirName(c.managerID), slug)
 }
 
 // checkTrackText checks a title (required) and a description and an icon.
-func (c *Component) checkTrackText(title, description, icon string) error {
+func checkTrackText(title, description, icon string) error {
 	if strings.TrimSpace(title) == "" || utf8.RuneCountInString(title) > TitleMax {
 		return fmt.Errorf("title: empty or longer than %d characters", TitleMax)
 	}
 	if utf8.RuneCountInString(description) > trackDescriptionMax {
 		return fmt.Errorf("description: longer than %d characters", trackDescriptionMax)
 	}
-	if !c.host.ValidTrackIcon(icon) {
+	if !ValidTrackIcon(icon) {
 		return errors.New("icon: not an icon token's name")
 	}
 	return nil
@@ -140,7 +150,7 @@ func (c *Component) trackList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Component) trackCreate(w http.ResponseWriter, r *http.Request) {
-	if !c.host.SpacesWriter(w, r) {
+	if !infoaccess.SpacesWriter(w, r) {
 		return
 	}
 	var in assistantwire.TrackCreate
@@ -151,12 +161,12 @@ func (c *Component) trackCreate(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, errors.New("slug: 2-32 lowercase letters, digits or dashes, starting with a letter, and not a reserved name"))
 		return
 	}
-	if err := c.checkTrackText(in.Title, in.Description, in.Icon); err != nil {
+	if err := checkTrackText(in.Title, in.Description, in.Icon); err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
 	ctx := r.Context()
-	kind, ok := c.host.Kind(ctx, in.Kind)
+	kind, ok := c.findKind(ctx, in.Kind)
 	if !ok || kind.Disabled() != "" {
 		apierr.Write(w, http.StatusBadRequest, fmt.Errorf("kind: %q is not an enabled kind", in.Kind))
 		return
@@ -178,19 +188,19 @@ func (c *Component) trackCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	override, err := trackdispatch.NormalOverride(in.ConfigOverride)
 	if err == nil {
-		_, err = c.host.EffectiveTrackConfig(kind.Config(), template, cats, override)
+		_, err = EffectiveTrackConfig(kind.Config(), template, cats, override)
 	}
 	if err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
-	cats, _ = c.host.NormalCategories(cats)
+	cats, _ = NormalCategories(cats)
 	st, ok := c.trackWriter(w)
 	if !ok {
 		return
 	}
 	row := db.Track{Slug: in.Slug, Kind: kind.Slug(), Title: strings.TrimSpace(in.Title), Icon: in.Icon, Description: in.Description,
-		DefaultCategories: cats, Template: template, ConfigOverride: override, DirName: c.host.DefaultTrackDir(in.Slug)}
+		DefaultCategories: cats, Template: template, ConfigOverride: override, DirName: c.defaultTrackDir(in.Slug)}
 	if bound, ok := kind.(spaceBindingKind); ok {
 		row.BoundExtension, row.BoundInstallation, _ = bound.SpaceBinding()
 	}
@@ -211,7 +221,7 @@ func (c *Component) trackCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Component) trackChange(w http.ResponseWriter, r *http.Request) {
-	if !c.host.SpacesWriter(w, r) {
+	if !infoaccess.SpacesWriter(w, r) {
 		return
 	}
 	requested := r.PathValue("slug")
@@ -248,7 +258,7 @@ func (c *Component) trackChange(w http.ResponseWriter, r *http.Request) {
 	row := db.Track{Slug: slug, Title: e.Title(), Icon: e.Icon(), Description: e.Description(), DefaultCategories: e.DefaultCategories(),
 		Template: e.Template(), ConfigOverride: e.Override(), ArchivedAt: e.ArchivedAt()}
 	row = trackdispatch.ApplyEdit(row, in)
-	if err := c.checkTrackText(row.Title, row.Description, row.Icon); err != nil {
+	if err := checkTrackText(row.Title, row.Description, row.Icon); err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
@@ -267,16 +277,16 @@ func (c *Component) trackChange(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	kind, ok := c.host.Kind(ctx, e.Kind())
+	kind, ok := c.findKind(ctx, e.Kind())
 	if !ok || kind.Disabled() != "" {
 		apierr.Write(w, http.StatusConflict, fmt.Errorf("kind: %q is not enabled", e.Kind()))
 		return
 	}
-	if _, err = c.host.EffectiveTrackConfig(kind.Config(), row.Template, row.DefaultCategories, row.ConfigOverride); err != nil {
+	if _, err = EffectiveTrackConfig(kind.Config(), row.Template, row.DefaultCategories, row.ConfigOverride); err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
-	row.DefaultCategories, _ = c.host.NormalCategories(row.DefaultCategories)
+	row.DefaultCategories, _ = NormalCategories(row.DefaultCategories)
 	st, ok := c.trackWriter(w)
 	if !ok {
 		return
@@ -314,32 +324,32 @@ func (c *Component) answerTrack(ctx context.Context, w http.ResponseWriter, slug
 func (c *Component) trackKindList(w http.ResponseWriter, r *http.Request) {
 	out := assistantwire.TrackKinds{Kinds: []assistantwire.TrackKind{}}
 	for _, k := range c.host.Kinds(r.Context()) {
-		out.Kinds = append(out.Kinds, c.wireKind(k))
+		out.Kinds = append(out.Kinds, wireKind(k))
 	}
 	apierr.WriteJSON(w, out)
 }
 
 func (c *Component) trackKindCreate(w http.ResponseWriter, r *http.Request) {
-	if !c.host.SpacesWriter(w, r) {
+	if !infoaccess.SpacesWriter(w, r) {
 		return
 	}
 	var in assistantwire.TrackKindCreate
 	if !decodeTrackBody(w, r, &in) {
 		return
 	}
-	if !c.host.ValidKindSlug(in.Slug) {
+	if !ValidKindSlug(in.Slug) {
 		apierr.Write(w, http.StatusBadRequest, errors.New("slug: 2-32 lowercase letters, digits or dashes, starting with a letter, and not a built-in kind or a reserved name"))
 		return
 	}
-	if _, ok := c.host.Kind(r.Context(), in.Slug); ok {
+	if _, ok := c.findKind(r.Context(), in.Slug); ok {
 		apierr.Write(w, http.StatusConflict, fmt.Errorf("kind %q is already provided", in.Slug))
 		return
 	}
-	if err := c.checkTrackText(in.Title, "", ""); err != nil {
+	if err := checkTrackText(in.Title, "", ""); err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
-	cfg, err := c.host.NormalKindConfig(in.Config)
+	cfg, err := NormalKindConfig(in.Config)
 	if err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
@@ -364,7 +374,7 @@ func (c *Component) trackKindCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Component) trackKindChange(w http.ResponseWriter, r *http.Request) {
-	if !c.host.SpacesWriter(w, r) {
+	if !infoaccess.SpacesWriter(w, r) {
 		return
 	}
 	slug := r.PathValue("slug")
@@ -373,7 +383,7 @@ func (c *Component) trackKindChange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	k, ok := c.host.Kind(ctx, slug)
+	k, ok := c.findKind(ctx, slug)
 	if !ok {
 		apierr.Write(w, http.StatusNotFound, db.ErrTrackNotFound)
 		return
@@ -390,7 +400,7 @@ func (c *Component) trackKindChange(w http.ResponseWriter, r *http.Request) {
 	if in.Title != nil {
 		title = strings.TrimSpace(*in.Title)
 	}
-	if err := c.checkTrackText(title, "", ""); err != nil {
+	if err := checkTrackText(title, "", ""); err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
@@ -400,7 +410,7 @@ func (c *Component) trackKindChange(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusConflict, errors.New("the kind is not enabled here: give it a config this assistant knows"))
 		return
 	}
-	cfg, err := c.host.NormalKindConfig(cfg)
+	cfg, err := NormalKindConfig(cfg)
 	if err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
@@ -435,7 +445,7 @@ func (c *Component) kindFitsTracks(ctx context.Context, slug string, cfg assista
 		if e.Kind() != slug {
 			continue
 		}
-		if _, err := c.host.EffectiveTrackConfig(cfg, e.Template(), e.DefaultCategories(), e.Override()); err != nil {
+		if _, err := EffectiveTrackConfig(cfg, e.Template(), e.DefaultCategories(), e.Override()); err != nil {
 			return fmt.Errorf("track %q would not be valid with this config: %w", e.Slug(), err)
 		}
 	}
@@ -444,12 +454,12 @@ func (c *Component) kindFitsTracks(ctx context.Context, slug string, cfg assista
 
 // answerKind answers with kind slug as the registry has it now.
 func (c *Component) answerKind(ctx context.Context, w http.ResponseWriter, slug string, status int) {
-	k, ok := c.host.Kind(ctx, slug)
+	k, ok := c.findKind(ctx, slug)
 	if !ok {
 		apierr.Write(w, http.StatusInternalServerError, errors.New("the kind was written but cannot be read back"))
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(c.wireKind(k))
+	_ = json.NewEncoder(w).Encode(wireKind(k))
 }

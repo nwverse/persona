@@ -20,7 +20,7 @@ describe("the hub line", () => {
   it("has 关闭 and 知道了 for auto-update, nothing to close", () => {
     const html = draw({ kind: "auto_on" });
     expect(ids(html)).toEqual(["hub-notice-auto-off", "hub-notice-seen"]);
-    expect(html).toContain("空闲时自动更新");
+    expect(html).toContain("已开启自动更新");
   });
   it("has 更新 and × for a newer release version", () => {
     const html = draw({ kind: "available", version: "v2", build: 2 });

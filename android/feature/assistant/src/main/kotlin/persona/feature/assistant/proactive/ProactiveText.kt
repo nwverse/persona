@@ -387,37 +387,6 @@ internal fun machineName(id: String?, machines: List<Machine>): String? =
         machines.firstOrNull { it.id == machine || GroupKeys.raw(it.id) == machine }?.displayName ?: machine
     }
 
-/** One parsed `start_grant.kinds` entry (`machine|cwd|readonly|edit`). [raw] is always sent back verbatim on revoke. */
-internal data class ParsedStartGrant(
-    val raw: String,
-    val machine: String,
-    val cwd: String,
-    val readonly: Boolean,
-)
-
-internal fun parseStartGrantKinds(kinds: List<String>): List<ParsedStartGrant> =
-    kinds.mapNotNull { entry ->
-        val trimmed = entry.trim()
-        if (trimmed.isEmpty()) return@mapNotNull null
-        val first = trimmed.indexOf('|')
-        val last = trimmed.lastIndexOf('|')
-        if (first > 0 && last > first) {
-            val machine = trimmed.substring(0, first)
-            val cwd = trimmed.substring(first + 1, last)
-            val mode = trimmed.substring(last + 1)
-            ParsedStartGrant(raw = entry, machine = machine, cwd = cwd, readonly = mode == "readonly")
-        } else {
-            ParsedStartGrant(raw = entry, machine = "", cwd = trimmed, readonly = false)
-        }
-    }
-
-/** Display title for a pre-authorized start-grant target: `"MacBook · /repo"` or the non-empty part. */
-internal fun grantPlace(grant: ParsedStartGrant, machines: List<Machine>): String {
-    val host = machineName(grant.machine, machines)
-    val cwd = grant.cwd.takeIf { it.isNotBlank() }
-    return listOfNotNull(host, cwd).joinToString(" · ").ifBlank { grant.raw }
-}
-
 /** "Continue the original chat on Server" / "Run in the same chat" / "Start a new chat". */
 internal fun ScheduledTask.whereLine(say: ProactiveText, machines: List<Machine>): String {
     val origin = origin

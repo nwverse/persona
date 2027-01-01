@@ -418,3 +418,29 @@ func TestExtensionBriefWaitsOnlyOnCardsItMaySee(t *testing.T) {
 		t.Fatalf("waiting %+v, want %+v", got.Waiting, want)
 	}
 }
+
+func TestHistoryExpiredQuestionAfterDisconnect(t *testing.T) {
+	h := memoryHost(t)
+	q := asked("q", "mac", "s", "/work", 0)
+	held := q
+	held.Resumable = true
+	st := &cardStore{recs: []db.InteractionRecord{
+		{Interaction: q, Status: "cancelled", EndedBy: db.EndedByWithdrawn},
+		{Interaction: q, Status: "cancelled", EndedBy: db.EndedByCleared},
+		{Interaction: q, Status: "cancelled", EndedBy: db.EndedByDevice},
+		{Interaction: held, Status: "pending"},
+		{Interaction: held, Status: "cancelled", EndedBy: db.EndedByWithdrawn},
+		{Interaction: q, Status: "cancelled", EndedBy: db.EndedByWithdrawn, Resolution: &proto.Resolution{Dismiss: true}},
+	}}
+	h.interactions = st
+	code, body := history(t, New(h), url.Values{}, nil)
+	var got struct{ Interactions []historyRecord }
+	if code != http.StatusOK || json.Unmarshal([]byte(body), &got) != nil || len(got.Interactions) != len(st.recs) {
+		t.Fatalf("history: %d %s", code, body)
+	}
+	for i, status := range []string{"expired", "expired", "cancelled", "pending", "cancelled", "cancelled"} {
+		if got.Interactions[i].Status != status || got.Interactions[i].EndedBy != st.recs[i].EndedBy {
+			t.Errorf("record %d = %+v, want %s", i, got.Interactions[i], status)
+		}
+	}
+}

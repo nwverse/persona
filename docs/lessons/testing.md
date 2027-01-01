@@ -832,6 +832,13 @@ An unrecognized transcript line returns the four JSON bytes `null`. Compare the 
 assert that the C buffer or JNI string is present. In the ArkTS decoder, only `undefined` asks for a fallback.
 Replaying a known user line with a fallback that fails the test catches accidental `null` coalescing.
 
+## Compare slot and time values as numbers, not JSON spellings (#52893)
+
+The reference can write a depth as `2` and the same coordinate as `2.0`. Compare numeric leaves within the
+fixture tolerance while still checking key sets, array order and types. Check rounding thresholds separately:
+`119.99999999999999` seconds can become `120` in a default JSON decoder. Parse the original number in the
+projection and feed the published JSON straight into the display reader to catch a one-minute jump.
+
 ## Stream a large projection batch into Node (#52648)
 
 A Rust test can fill the stdin pipe while sending thousands of JSON cases. On Node 24 the synchronous

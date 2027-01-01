@@ -153,12 +153,13 @@ func pluginsNeedTriageNames(t *testing.T, h *Manager) []string {
 // (no 409 needs_triage_model), must not block clearing inbox.triage (422 triage_model_in_use), and must
 // allow disabling and re-enabling without a triage model.
 func TestIMessageOfficialHandoffUpgradeWithoutTriageModel(t *testing.T) {
-	needsIMessageModule(t)
 	h, phone := imessageCutoverHub(t, "")
 	setUpBuiltinIMessageRow(t, h, []string{"mac"}, true)
+	waitConnectorOK(t, h, imessagewire.ID)
 	if code, out := imessagePutAI(t, h, false); code != 200 {
 		t.Fatalf("set Hand to Persona off: %d %+v", code, out)
 	}
+	waitIMessageReaderStopped(t, h)
 	mid := stageOfficialIMessageMarket(t, h, phone, imessagePackageDir(t, imessageTestVersion))
 	withTriageModel(t, h, false)
 

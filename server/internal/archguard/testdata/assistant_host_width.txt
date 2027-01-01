@@ -15,15 +15,15 @@
 # interface that is gone. Nothing raises them, and nothing but a reviewed change adds a line.
 schedule              36   # embeds platform.Base, platform.Routes, platform.SessionLookup, platform.Request
 models                25   # embeds platform.Base, platform.Routes, platform.SessionLookup, platform.Request
-views                 29   # embeds platform.Base, platform.Routes, platform.SessionLookup
-knowledge             30   # embeds platform.Base
-topics                26   # embeds platform.Base, platform.Routes
-webpublishadapt       27   # embeds nothing
+views                 18   # embeds platform.Base, platform.Routes, platform.SessionLookup
+knowledge             12   # embeds platform.Base
+topics                14   # embeds platform.Base, platform.Routes
+webpublishadapt       15   # embeds nothing
 memorydream           19   # embeds platform.Base, platform.Routes
 agentswitch           22   # embeds nothing
 logicalhistory        22   # embeds platform.Base, platform.Routes
 convswitch            15   # embeds platform.Base, platform.Routes
-trackapi              20   # embeds nothing
+trackapi              10   # embeds nothing
 task/supervisionpolicy 20   # embeds nothing
 feed                  19   # embeds platform.Base
 approvaldurable       18   # embeds platform.Base

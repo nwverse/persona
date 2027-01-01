@@ -510,7 +510,7 @@ func TestInboxOwnerConfirmedAgentRuns(t *testing.T) {
 		h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = true })
 		it := disabledTwinItem(h, "item", record.HandlingDone, record.AgentSkipped, "parent-session")
 		h.Service.originSet(t.Context(), "server", "parent-session", conversationhistory.OriginInbox, it.ID, "")
-		it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the request", At: time.Now(), MachineID: "server", Cwd: "/work"}
+		it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestAgent, Text: "Inspect the request", At: time.Now(), MachineID: "server", Cwd: "/work"}
 		if _, err := h.Service.actOnSuggestion(t.Context(), it.ID, suggestionReq{Version: 1, Action: suggestConfirm}, true); err != nil {
 			t.Fatal(err)
 		}
@@ -531,7 +531,7 @@ func TestInboxOwnerConfirmedTodoRuns(t *testing.T) {
 	it := h.Service.inbox.look().Items()["b"]
 	it.Agent = &record.InboxAgent{State: record.AgentDrafted, MachineID: "server", SessionID: "s1"}
 	h.Service.originSet(t.Context(), "server", "s1", conversationhistory.OriginInbox, it.ID, "")
-	it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestTodo, Text: "Send Ana the numbers", At: time.Now()}
+	it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestTodo, Text: "Send Ana the numbers", At: time.Now()}
 	out, err := h.Service.actOnSuggestion(t.Context(), it.ID, suggestionReq{Version: 1, Action: suggestConfirm}, true)
 	if err != nil || out.DoneBy != doneByTodo {
 		t.Fatalf("confirmTodo: %v %+v", err, out)

@@ -192,7 +192,6 @@ func TestVerifiedOwnerTurnRefusals(t *testing.T) {
 		prepare func(*Component)
 	}{
 		{"a round under way", nil, func(c *Component) { c.NoteRound("mac", "chat-1", "patrol", "", time.Now()) }},
-		{"a clean round", nil, func(c *Component) { c.NoteCleanRound("chat-1", "patrol") }},
 		{"a watch's wake", func(h *ownerTurnHost) { h.watchWake = true }, nil},
 		{"handed over", func(h *ownerTurnHost) { h.handedOver = true }, nil},
 		{"the inbox", func(h *ownerTurnHost) { h.inbox = true }, nil},

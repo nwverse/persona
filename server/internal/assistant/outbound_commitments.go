@@ -397,7 +397,7 @@ func (s *Service) outboundInboxReply(ctx context.Context, it record.InboxItem, t
 func (s *Service) deliverInboxReply(ctx context.Context, r inboxReplyReq, send func(context.Context) error) error {
 	replayed := false
 	ctx = context.WithValue(ctx, outboundReadbackKey{}, &replayed)
-	outward := s.outboundInboxReply(ctx, r.item, r.text, r.sendID)
+	outward := s.outboundInboxReply(ctx, r.Item(), r.Text(), r.SendID())
 	outward.replayed = &replayed
 	return s.deliverOutbound(ctx, outward, func() error { return send(ctx) })
 }

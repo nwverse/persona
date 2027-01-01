@@ -14,7 +14,7 @@ func TestPortableSettings(t *testing.T) {
 	profile := newProfile()
 	for key, raw := range map[string]string{
 		"assistant":                          `{"notes":"# About\n","main":"unwanted","launcher":"desk","machine_id":"old-host","timezone":"UTC","memory_dreaming":true,"leaders":["unwanted"]}`,
-		"assistant.tasks":                    `[{"title":"Briefing","repeat":"daily","time":"08:00","session_id":"unwanted","last_run":"unwanted","start_grant":"unwanted"}]`,
+		"assistant.tasks":                    `[{"title":"Briefing","repeat":"daily","time":"08:00","session_id":"unwanted","last_run":"unwanted","start_grant":{"config_fingerprint":"unwanted"}}]`,
 		"assistant.directions":               `{"unwanted":{"name":"Garden","notes":"Seeds","progress":{"doing":"planting","links":["unwanted"]}},"ended":{"name":"unwanted","ended_at":"yesterday"}}`,
 		"model_config.main":                  `{"binding":{"model":"small","provider":"desk","apiKey":"unwanted"}}`,
 		"model_profiles":                     `{"profiles":[{"name":"Focus","tiers":{"fast":{"launcher":"desk","private_key":"unwanted"}}}]}`,
