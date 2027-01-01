@@ -47,7 +47,7 @@ func TestDiskPhaseCancellationAndDeadlineRelease(t *testing.T) {
 		if expired {
 			want = context.DeadlineExceeded
 		}
-		if !errors.Is(err, want) || holders(l) != 0 {
+		if !errors.Is(err, want) || !errors.Is(err, ErrPhase) || holders(l) != 0 {
 			t.Fatalf("phase = %v, holders=%d; want %v and no holders", err, holders(l), want)
 		}
 	}
@@ -154,5 +154,38 @@ func TestCanceledResumePreservesExistingClaimAndCannotReacquire(t *testing.T) {
 	}
 	if err := s.Resume(parent); !errors.Is(err, context.Canceled) || s.Held() {
 		t.Fatalf("canceled reacquisition = %v, held=%v", err, s.Held())
+	}
+}
+
+type expiredClockContext struct{ context.Context }
+
+func (expiredClockContext) Deadline() (time.Time, bool) { return time.Now().Add(-time.Second), true }
+
+func TestDiskDeadlineClassificationWithAndWithoutLock(t *testing.T) {
+	locked, l := phaseFixture(t)
+	for _, parent := range []context.Context{t.Context(), locked} {
+		ctx := expiredClockContext{parent}
+		if _, _, err := BeginPhase(ctx); !errors.Is(err, ErrPhase) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expired clock with healthy Err was admitted: %v", err)
+		}
+	}
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+		err := Scan(locked, func(context.Context) error { return cause })
+		if !errors.Is(err, ErrPhase) || !errors.Is(err, cause) || holders(l) != 0 {
+			t.Fatalf("scan callback cancellation = %v, holders=%d", err, holders(l))
+		}
+	}
+}
+
+func TestEndPhaseCancelsTimerWithoutCancelingCaller(t *testing.T) {
+	ctx, l := phaseFixture(t)
+	phase, end, err := BeginPhase(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer end()
+	end()
+	if !errors.Is(phase.Err(), context.Canceled) || ctx.Err() != nil || holders(l) != 0 {
+		t.Fatalf("phase release: phase=%v parent=%v holders=%d", phase.Err(), ctx.Err(), holders(l))
 	}
 }

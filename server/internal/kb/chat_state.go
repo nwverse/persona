@@ -111,11 +111,23 @@ const projectFinishQuiet = 3 * 24 * time.Hour
 // projectFinishQuiet. New activity revives such a project as any other (evolveProject). It returns the slugs it
 // finished.
 func (e *Engine) FinishProjects(now time.Time, busy func(slug string) bool) []string {
-	if e.Store.ReadOnly() {
+	return e.FinishProjectsContext(context.Background(), now, busy)
+}
+
+// FinishProjectsContext skips scans and publication once the caller cancels.
+func (e *Engine) FinishProjectsContext(ctx context.Context, now time.Time, busy func(string) bool) []string {
+	if e.Store.ReadOnly() || ctx.Err() != nil {
+		return nil
+	}
+	projects, err := e.Store.ProjectsContext(ctx)
+	if err != nil {
 		return nil
 	}
 	var out []string
-	for _, p := range e.Store.Projects() {
+	for _, p := range projects {
+		if ctx.Err() != nil {
+			break
+		}
 		if !p.Live() || p.referenceOnly() || p.Status != "active" && p.Status != "paused" || p.Kind == "long" || taggingFieldLocked(&p.Tagging, "status") {
 			continue
 		}
@@ -137,7 +149,7 @@ func (e *Engine) FinishProjects(now time.Time, busy func(slug string) bool) []st
 			e.logf("project %s: %v", p.Slug, err)
 			continue
 		}
-		e.index(KindProject, p.Slug, p.Name, p.Tagging, p.OneLine, p.Updated)
+		e.indexContext(ctx, KindProject, p.Slug, p.Name, p.Tagging, p.OneLine, p.Updated)
 		out = append(out, p.Slug)
 	}
 	return out

@@ -724,15 +724,6 @@ func (c *Component) kbStartupPasses(ctx context.Context, e *kb.Engine) {
 	if c.kb.passed {
 		return
 	}
-	session, ok := c.beginHeavyDisk(ctx, e, kbHeavyStartup, false) // the passes stay due while a host tool holds the disk
-	if !ok {
-		return
-	}
-	defer session.End()
-	// These legacy passes mix local maintenance with index/provider callbacks.
-	// Admission respects host work; store mutation locks protect their writes.
-	// Never carry a disk claim into those callbacks.
-	session.End()
 	// Compression maintenance (RetagMail, ClearStaleCompressBackoff) belongs to the selected writer in the
 	// chat-compression lane; only archive-wide maintenance runs here.
 	for step := c.kb.startupStep; step < 7; step++ {
@@ -744,51 +735,10 @@ func (c *Component) kbStartupPasses(ctx context.Context, e *kb.Engine) {
 		if e.SearchActive() || c.kbPolicy(e).yieldIndex {
 			return
 		}
-		c.kb.startupStep = step + 1
-		switch step {
-		case 0:
-			// Projects from before keywords existed get them at their next rewrite: the active ones are rewritten now (a
-			// few a run), so their Moments (company feed) posts can be found. Once: a marker in the data directory says it
-			// ran, and later starts mark nothing (kb/moments_link.go).
-			if n := e.SeedKeywords(60 * 24 * time.Hour); n > 0 {
-				c.host.Logf("kb: %d project(s) to be rewritten for their keywords", n)
-			}
-		case 1:
-			if n := e.IgnoreNoiseProjects(); n > 0 {
-				c.host.Logf("kb: %d project(s) from notifications marked ignored", n)
-			}
-		case 2:
-			if n := e.PruneProjectAliases(); n > 0 {
-				c.host.Logf("kb: took %d alias(es) off projects: other projects' names, too generic, or past the bound", n)
-			}
-		case 3:
-			if changed, err := e.WriteIndex(); err != nil {
-				c.host.Logf("kb: refresh INDEX.md: %v", err)
-			} else if changed {
-				c.host.Logf("kb: refreshed INDEX.md")
-			}
-		case 4:
-			if orphans := e.Store.OrphanChatDirs(); len(orphans) > 0 {
-				c.host.Logf("kb: found %d orphan chat dir(s) without meta.json", len(orphans))
-			}
-		case 5:
-			if n := e.DedupeLarkSyncChats(); n > 0 {
-				c.host.Logf("kb: removed %d duplicate larksync message(s) already archived by the gateway", n)
-			}
-		case 6:
-			scan, done := c.archiveControl.scan(ctx)
-			defer done()
-			if rep, err := e.ReconcileLegacyItemMetadata(scan); err != nil {
-				if scan.Err() != nil {
-					c.kb.startupStep = step
-					return
-				}
-				c.host.Logf("kb: legacy item metadata reconciliation: %v", err)
-			} else if rep.Writes > 0 {
-				c.host.Logf("kb: reconciled legacy item metadata on %d item(s) (complete body %d, authored %d)",
-					rep.Writes, rep.BodyStatesSet, rep.AuthoredAdded)
-			}
+		if !c.kbStartupPass(ctx, e, step) {
+			return
 		}
+		c.kb.startupStep = step + 1
 	}
 	c.kb.passed = true
 }

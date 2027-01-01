@@ -31,17 +31,16 @@ func WithPhases(ctx context.Context, admission *Session) context.Context {
 // BeginPhase takes one nonwaiting, bounded disk claim. Call end before invoking
 // observers or remote callbacks. A busy host defers publication without writing.
 func BeginPhase(ctx context.Context) (context.Context, func(), error) {
-	l, _ := ctx.Value(phaseKey{}).(*Lock)
-	if l == nil {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, fmt.Errorf("%w: %w", ErrPhase, err)
-		}
-		return ctx, func() {}, nil
-	}
-	// A deadline can expire before its cancellation callback is scheduled.
-	// Do not admit disk work in that interval, even if Err still returns nil.
+	// Deadline callbacks can lag behind their clock, including unlocked fallback.
 	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
 		return nil, nil, fmt.Errorf("%w: %w", ErrPhase, context.DeadlineExceeded)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", ErrPhase, err)
+	}
+	l, _ := ctx.Value(phaseKey{}).(*Lock)
+	if l == nil {
+		return ctx, func() {}, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, PhaseTimeout)
 	if err := ctx.Err(); err != nil {
@@ -64,8 +63,12 @@ func Scan(ctx context.Context, read func(context.Context) error) error {
 		return err
 	}
 	defer end()
-	if err := read(ctx); err != nil {
-		return err
+	err = read(ctx)
+	if phaseErr := ctx.Err(); phaseErr != nil {
+		err = errors.Join(err, phaseErr)
 	}
-	return ctx.Err()
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w", ErrPhase, err)
+	}
+	return err
 }

@@ -385,7 +385,12 @@ hold no disk claim. Project calls retain their six-minute model budget; chat com
 minutes and Moments linking three minutes. Person-note index mirrors are collected during local compression writes and published only after the disk claim ends; derived person scores use the same cancelable index path. Disk admission errors, including a phase deadline with a healthy parent context, leave project refresh due without model-failure backoff. Mid-phase host contention emits the same deduplicated `reason=lock_held` yield log as admission.
 
 Caller cancellation propagates to each model call and the project busy query (at most
-five seconds). Project and chat index publication also carries the caller context with a five-second cap.
+five seconds). Project and chat index publication also carries the caller context with a five-second cap per index call.
+Chat publication ends the disk phase and cancels its timer before derived work; queued index snapshots run only after
+its apply/chat and purge-policy locks are released, so a slow mirror does not block live message ingestion.
+Scan cancellation and deadlines retain their disk-phase classification. A deferred chat commit stops further model calls
+in that round. Failed full scans emit deduplicated phase diagnostics and wait for the normal scan interval instead of
+immediately repeating the same full scan. A canceled project-busy query skips the project-finishing scan.
 
 A host job that wins the lock during inference defers publication: projects stay dirty, chat messages stay pending, and the scan
 stays due without a model-failure backoff. A project commit still compares the frozen metadata and evidence under the metadata lock;
@@ -393,9 +398,13 @@ compression rereads live chat metadata under the apply/chat locks, preserving ne
 admitted finish together before observers run. The disk budget is cooperative: it is checked between scan files and before admitting
 a commit, and never unlocks underneath a filesystem operation already in the kernel. It is not a hard deadline for a stalled syscall.
 
-Startup maintenance, recording retention and the daily prune also check host exclusion before admission, then release the claim:
-these mixed operations contain index or provider callbacks and use their existing store mutation locks for consistency. Admission
-is not a reservation for their entire run; host work can begin after admission. The pure disk index lane, summary receipt scan and
+Startup maintenance rechecks host exclusion between every pass. Pure local startup passes and compression retag/backoff
+maintenance take short cooperative disk phases; mixed startup passes release admission before index callbacks.
+Recording retention and the daily prune check host exclusion before admission, then release the claim: these mixed
+operations contain index or provider callbacks and use their existing store mutation locks for consistency. Admission
+is not a reservation for their entire run; host work can begin after admission. Derived person-file updates still use
+store mutation locks after the primary chat disk phase; splitting retention and derived writes into smaller publication
+units remains follow-up work and is not claimed as complete disk exclusion. The pure disk index lane, summary receipt scan and
 `kb/stats` entry-count scan and disk walk continue to hold their cooperative sessions and release at yield boundaries. A host tool
 takes the same lock on the same file. Persona never truncates, renames, recreates or removes the file,
 and never changes its mode, because both sides must lock the same inode; an existing read-only file owned by the same user is enough.

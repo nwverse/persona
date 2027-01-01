@@ -13,6 +13,10 @@ Return the persisted snapshot, collect mirrors, and publish them after disk rele
 the person and chat callback while blocked; a project-only index test does not exercise compression.
 Group fixtures must opt into the normal selection rule and assert the ingested count and pending compression state
 before waiting for callbacks. Otherwise default-off selection silently creates no work and a timeout tests nothing.
+Releasing a flock is not the same as ending its context: end the phase timer too, then use the caller context for
+remote work. Queue committed index snapshots until after mutation locks release, and test ingestion during a blocked
+mirror. Preserve the disk-phase error marker through scans, test unlocked deadline fallback, and pace failed full
+scans with deduplicated diagnostics rather than silently keeping a tight retry loop.
 
 
 ## Check the computers before taking the update snapshot (#52440)

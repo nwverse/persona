@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync/atomic"
+
+	"github.com/nwverse/persona/server/internal/kb/heavydisk"
 	"testing"
 	"time"
 
@@ -308,6 +311,21 @@ func TestCompressionIndexCallbacksReleaseDiskAndPropagateCancellation(t *testing
 			ended := make(chan struct{})
 			go func() { defer close(ended); c.kbCompressionLane(ctx, e, &kbCompressionScans{}) }()
 			indexCtx := waitDiskSignal(t, started)
+			if got, ok := indexCtx.Deadline(); ok {
+				t.Fatalf("index callback inherited a disk-phase deadline: %v", got)
+			}
+			// A slow mirror must not hold the chat mutation locks used by ingestion.
+			ingested := make(chan error, 1)
+			go func() {
+				_, err := e.Ingest(ctx, ConnectorSource{id: "example", connector: "example"},
+					kb.SourceChat{ID: "garden", Name: "Garden", Kind: "group"}, []kb.SourceMessage{{
+						ID: "second", SenderID: "example", SenderName: "Example", Type: "TEXT", Text: "New synthetic update", At: time.Now(),
+					}})
+				ingested <- err
+			}()
+			if err := waitDiskSignal(t, ingested); err != nil {
+				t.Fatal(err)
+			}
 			tool.lock() // Independent nonblocking flock while the callback is still blocked.
 			cancel()
 			waitDiskSignal(t, ended)
@@ -327,9 +345,9 @@ func TestCompressionHostContentionLogsYieldAndKeepsWorkDue(t *testing.T) {
 	c, e, log, tool := heavyDiskFixture(t)
 	ctx := t.Context()
 	archiveDiskGroup(t, ctx, e)
-	started, release := make(chan struct{}), make(chan struct{})
+	started, release := make(chan struct{}, 1), make(chan struct{})
 	if err := c.SetChatCompressor(ctx, chatCompressorFunc(func(ctx context.Context, _ prompts.KBCompressInput) (kbwire.ChatDigest, error) {
-		close(started)
+		started <- struct{}{}
 		select {
 		case <-release:
 			return kbwire.ChatDigest{Summary: "Synthetic summary"}, nil
@@ -349,7 +367,16 @@ func TestCompressionHostContentionLogsYieldAndKeepsWorkDue(t *testing.T) {
 	if !scans.due(time.Now()) || log.count("step=archive_scan action=yield reason=lock_held") != 1 {
 		t.Fatal("host contention did not remain due with a yield log")
 	}
+	chat, _ := e.Store.Chat(kb.ChatID("example", "garden"))
+	if chat.Pending != 1 || chat.CompressFailures != 0 || !chat.CompressRetryAt.IsZero() {
+		t.Fatalf("host deferral changed pending or backoff: %+v", chat)
+	}
 	tool.unlock()
+	c.kbCompressionLane(ctx, e, scans)
+	chat, _ = e.Store.Chat(chat.ID)
+	if chat.Pending != 0 || chat.CompressFailures != 0 || !chat.CompressRetryAt.IsZero() || e.Store.Summary(kb.KindChat, chat.ID) == "" {
+		t.Fatalf("unlocked compression did not recover: %+v", chat)
+	}
 }
 
 // A plain group is opt-in. Select it explicitly so these publication tests
@@ -370,5 +397,99 @@ func archiveDiskGroup(t *testing.T, ctx context.Context, e *kb.Engine) {
 	due := e.DueForCompression(time.Now())
 	if len(due) != 1 || due[0].ID != kb.ChatID("example", "garden") || due[0].Pending != 1 {
 		t.Fatalf("selected group is not pending compression: %+v", due)
+	}
+}
+
+// The clock can expire before a parent's cancellation callback is scheduled.
+type diskPhaseClockContext struct {
+	context.Context
+	expired atomic.Bool
+}
+
+func (c *diskPhaseClockContext) Deadline() (time.Time, bool) {
+	if c.expired.Load() {
+		return time.Now().Add(-time.Second), true
+	}
+	return c.Context.Deadline()
+}
+
+func TestCompressionDiskPhaseFailureStopsFurtherModels(t *testing.T) {
+	c, e, log, tool := heavyDiskFixture(t)
+	ctx := &diskPhaseClockContext{Context: t.Context()}
+	archiveDiskGroup(t, ctx, e)
+	if n, err := e.Ingest(ctx, ConnectorSource{id: "example", connector: "example"},
+		kb.SourceChat{ID: "second", Name: "Second", Kind: "group"}, []kb.SourceMessage{{
+			ID: "first", SenderID: "example", SenderName: "Example", Type: "TEXT", Text: "Another synthetic update", At: time.Now().Add(-time.Hour),
+		}}); n != 1 || err != nil {
+		t.Fatalf("second chat ingest: %d, %v", n, err)
+	}
+	calls := 0
+	if err := c.SetChatCompressor(ctx, chatCompressorFunc(func(context.Context, prompts.KBCompressInput) (kbwire.ChatDigest, error) {
+		calls++
+		ctx.expired.Store(true)
+		return kbwire.ChatDigest{Summary: "Synthetic summary"}, nil
+	})); err != nil {
+		t.Fatal(err)
+	}
+	scans := &kbCompressionScans{}
+	c.kbCompressionLane(ctx, e, scans)
+	if calls != 1 || !scans.due(time.Now()) || ctx.Err() != nil {
+		t.Fatalf("phase failure continued models or consumed cadence: calls=%d more=%v err=%v", calls, scans.more, ctx.Err())
+	}
+	if log.count("step=archive_scan_phase action=yield reason=phase_timeout") != 1 {
+		t.Fatal("phase deadline did not emit its diagnostic")
+	}
+	for _, id := range []string{"garden", "second"} {
+		chat, _ := e.Store.Chat(kb.ChatID("example", id))
+		if chat.Pending != 1 || chat.CompressFailures != 0 || !chat.CompressRetryAt.IsZero() {
+			t.Fatalf("phase failure changed pending work: %+v", chat)
+		}
+	}
+	tool.lock()
+	tool.unlock()
+}
+
+func TestScanPhaseFailuresAreLoggedDeduplicatedAndPaced(t *testing.T) {
+	c, _, log, _ := heavyDiskFixture(t)
+	for _, step := range []string{kbHeavyScan, kbHeavyProjects} {
+		for range 2 {
+			err := errors.Join(heavydisk.ErrPhase, context.DeadlineExceeded)
+			if c.diskRetryImmediately(t.Context(), step, err) {
+				t.Fatal("failed full scan requested immediate retry")
+			}
+		}
+		if log.count("step="+step+"_phase action=yield reason=phase_timeout") != 1 {
+			t.Fatal("repeated scan failure was silent or not deduplicated")
+		}
+	}
+}
+
+func TestStartupIndexCallbackReleasesDiskAndRechecksNextStep(t *testing.T) {
+	c, e, _, tool := heavyDiskFixture(t)
+	if err := e.Store.PutChat(&kb.Chat{ID: "notice", Kind: "bot"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.PutProject(&kb.Project{Slug: "notice", Name: "Notice", Status: "active", Chats: []string{"notice"}}); err != nil {
+		t.Fatal(err)
+	}
+	c.kb.passed, c.kb.startupStep = false, 1
+	started, release := make(chan struct{}), make(chan struct{})
+	e.Index = func(_, _, _ string, _ kb.Tagging, _ string, _ time.Time) {
+		close(started)
+		<-release
+	}
+	ended := make(chan struct{})
+	go func() { defer close(ended); c.kbStartupPasses(t.Context(), e) }()
+	waitDiskSignal(t, started)
+	tool.lock()
+	close(release)
+	waitDiskSignal(t, ended)
+	if c.kb.startupStep != 2 || c.kb.passed {
+		t.Fatalf("startup skipped per-step host admission: step=%d passed=%v", c.kb.startupStep, c.kb.passed)
+	}
+	tool.unlock()
+	c.kbStartupPasses(t.Context(), e)
+	if !c.kb.passed {
+		t.Fatal("startup did not resume after host release")
 	}
 }
