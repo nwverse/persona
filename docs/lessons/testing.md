@@ -810,6 +810,13 @@ Run `scripts/ci/wire_types_ratchet.py` alongside the generator and fixture check
 The model reset fixture passed with `true`, `false` and `null` while the merge gate rejected the generated `*bool`.
 Reference a named `x-tristate` boolean from the nullable field to keep the closed Go type and the same JSON values.
 
+## Compare the common contract and known policy differences separately (#52421)
+
+An offline link check needs the same fake resolver as the Go fixture. The node blocks more metadata addresses
+than Web, and the client title tables cover different routes. Compare every shared row, then pin each reader's
+result on the disagreement cases too. In particular, the node applies simple lowercase before IDNA. Using full
+lowercase for a dotted capital I can add a combining dot and change a metadata block to a public result.
+
 ## Check the JSON shape of a Rust enum, not just its vocabulary (#52322)
 
 Serde can decode `{"question":null}` as a unit variant even when the contract requires the string `"question"`.

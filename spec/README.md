@@ -31,7 +31,8 @@ spec/
     graph-layout/     an extension graph's layout, reading order and folds, checked by the web, iOS, Android and the hub
     input-clip/       the whole-input bound after the hub and runtime SDK's two string passes
     attention/        Persona Link's "Needs you" summary against the web badge
-    link-routing/     cross-machine link routing: wire config samples and URL host classification shared by Go and Web
+    link-routing/     cross-machine link routing: wire config samples and shared URL host classification
+    permission-title/ permission card localization keys and first-line fallback values
     counts/           every place a count is drawn, the count it draws, and how the clients' replays agree
     entries/          the Assistant's Needs you, In progress and Finished rows, platform differences and tray counts
     inbox/            Inbox item state, ordering, filtered sections, segment choices, landing and search
@@ -82,6 +83,7 @@ spec/
     html-preview-reads/ which files beside an HTML page its preview reads with scripts and network on, checked by iOS and the web
     preview-rtc/      remote browser preview WebRTC signaling, reference fallback FSM model and rolling-upgrade cases, checked by the hub (Go)
     session-info/     exact /info read-only detail decoding and HTTP error classification across hub, web, Apple and Android
+    people-lookup-bounds/ 128-code-point people_lookup URI parsing, legacy bare-ID fallback and hub wire-rewriting bounds across hub (Go), web and Android
     tokens/           设计 token 的校验夹具（如该领域提供）
   tokens/             设计 token 的来源文件，见 D7
 ```
@@ -102,7 +104,8 @@ spec/
 | review | [README](fixtures/review/README.md): the node's real `git.review` answers, empty `header` and base `hash` left out, written by the node's test and decoded by iOS (#8733) |
 | comments | [README](fixtures/comments/README.md): the `> Comment N` / `Code comment N` / `Element comment N` blocks a message leads with, written and read back by the web app and the iOS app (#151) |
 | attention | [README](fixtures/attention/README.md): Persona Link's "Needs you" summary counts what the web app's badge counts, checked by Go and the web app |
-| link-routing | Shared URL host classification (`url-classification.json`), replayed by the Go node policy and the Web link-routing engine, and the link-routing wire samples (`config.json`) checked by the hub and the web app |
+| link-routing | [50 URL classifications](fixtures/link-routing/url-classification.json) replayed by Go, Web and the [native core](../native/app-core/README.md#link-classification-and-permission-titles-52421) through Rust, C11, host JNI and the ArkTS host. The hub and Web still check the [wire samples](fixtures/link-routing/config.json). DNS and consent checks remain server-side. |
+| permission-title | [Title rules](fixtures/permission-title/README.md): all [16 cases](fixtures/permission-title/cases.json) replay through Rust, C11, host JNI and the ArkTS host, including empty keys and fallback values. The [native manifest](../native/app-core/tests/link_routing_permission_title_manifest.json) pins only names and order for both domains. No permission or UI change. |
 | counts | [README](fixtures/counts/README.md): the surface table, every place a count is drawn on each client, the count it draws and whether drawing the manager's view would show today's number, held to the code by `scripts/test/test_counts_surfaces.py`; and the agreement report, which compares what the iOS and Android needs-you replays count (`scripts/test/counts_agreement.py`, #11900) |
 | sidebar-chats | [Sidebar sections](fixtures/sidebar-chats/README.md): directions, pinned chats, ordered tag groups, Waiting and Recent. Web, Apple and [the Rust projection](../native/app-core/README.md#sidebar-chats-52106) share all 39 cases, replayed through C11, host JNI and the ArkTS host. Client-specific folding is separate. |
 | background-fold | [Settled background rounds](fixtures/background-fold/README.md): fold, lock and display mark for 20 shared cases. Go and Web are the reference readers. Rust, C11, host JNI and the ArkTS host replay the original inputs. |
@@ -159,6 +162,7 @@ spec/
 | agent-bots | [README](fixtures/agent-bots/README.md): the `bot` object of an Orca bot's row (#41188), a case for every status and for what is left out, checked by the server (Go) and iOS (Swift) |
 | bot-sessions | [README](fixtures/bot-sessions/README.md): an Orca bot's session row (`bot` on `Session`, `state`, `awaits_reply`, `unseen_result`, `asks`) for Home Chats and other bot chats vs the same row without `bot` (#42034), checked by the server (Go `fleetstate` and `proto`), Android (`WireFixturesTest`) and Web (`agent-bot.test.ts`) |
 | navigation | [README](fixtures/navigation/README.md): `/api/v1/navigation` `navigation_sidebar_visibility_v2` 跨端默认隐藏全部侧边栏页面（含内置页、`settings` 与扩展页）与 `sidebar_enabled` 显式开启/恢复默认契约（#44362、#44501），由服务端（Go `navprefs`）与 Web（`ui-placements-behavior-fixtures.test.ts`）重放验证 |
+| people-lookup-bounds | [README](fixtures/people-lookup-bounds/README.md): 128-code-point `people_lookup` URI parsing, astral and percent-encoded UTF-8 bounds, older-hub bare-ID fallback, and Hub `providerWireQuery` rewriting bounds (#51808), replayed by Go (`service_test.go`), Web (`person-refs.test.ts`, `people-lookup.test.tsx`), and Android (`PersonRefsTest.kt`, `PeopleLookupRepositoryTest.kt`) |
 | tokens | 见各自 [README](tokens/README.md)；校验夹具如放在 `fixtures/tokens/`，结构由该领域 README 说明 |
 
 ## 夹具约定

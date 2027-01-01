@@ -7,13 +7,17 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"pgregory.net/rapid"
 )
 
 func TestServiceStateResolveCacheCoalesceAndCard(t *testing.T) {
@@ -617,5 +621,488 @@ func TestServiceSourceScopedBareQueryPreservesExplicitContext(t *testing.T) {
 	}
 	if len(noPrefixSeen) != 1 || noPrefixSeen[0] != "alice" {
 		t.Fatalf("noPrefixSeen for source=custom-dir = %v, want bare [alice] (no fabricated prefix)", noPrefixSeen)
+	}
+}
+
+func TestServiceSkipsOverlongRewrittenWireQueryWithoutFailingSiblingBatch(t *testing.T) {
+	// A 110-rune ID inside a source-less URI is 127 runes (accepted by cleanQueries <= 128),
+	// but expanding it to "persona://person/github/<110 runes>" produces 134 runes (> 128).
+	// A 120-rune bare ID in a source-scoped request is 120 runes (<= 128),
+	// but expanding it to "persona://person/github/<120 runes>" produces 144 runes (> 128).
+	// Hub must skip only the overlong wire query for that provider and still resolve valid siblings
+	// and allow a prefix-less fallback provider (which receives bare <= 128) to resolve the 110-rune ID.
+	longSourcelessID := strings.Repeat("u", 110)
+	longSourcelessURI := "persona://person/" + longSourcelessID // 17 + 110 = 127 runes
+	longBareID120 := strings.Repeat("v", 120)                   // 120 runes
+
+	var ghSeen, fallbackSeen []string
+	svc := New(
+		func() []Provider {
+			return []Provider{
+				NewProvider(
+					"alpha-dir",
+					wire.PeopleLookupContributionID("dir"),
+					"Dir",
+					[]string{"github", "gh"},
+					"dir",
+					"alpha-dir",
+					func(ctx context.Context, method string, params, out any) error {
+						if method != methodResolve {
+							return nil
+						}
+						p := params.(wire.PeopleLookupResolveParams)
+						for _, q := range p.Queries {
+							if utf8.RuneCountInString(q) > maxQueryRunes {
+								return errors.New("schema violation: query exceeds 128 runes")
+							}
+						}
+						ghSeen = append(ghSeen, p.Queries...)
+						res := out.(*wire.PeopleLookupResolveResult)
+						for _, q := range p.Queries {
+							if q == "persona://person/github/octocat" || q == "persona://person/gh/octocat" {
+								res.Matches = append(res.Matches, wire.PeopleLookupMatch{
+									Query:       q,
+									ID:          wire.PeopleLookupPersonID("octocat"),
+									Name:        "The Octocat",
+									SourceLabel: "Dir",
+								})
+							}
+						}
+						return nil
+					},
+				),
+				// Prefix-less provider: receives bare 110-rune ID (<= 128), so it can still resolve it.
+				NewProvider(
+					"beta-fallback",
+					wire.PeopleLookupContributionID("fallback"),
+					"Fallback",
+					nil,
+					"",
+					"",
+					func(ctx context.Context, method string, params, out any) error {
+						if method != methodResolve {
+							return nil
+						}
+						p := params.(wire.PeopleLookupResolveParams)
+						for _, q := range p.Queries {
+							if utf8.RuneCountInString(q) > maxQueryRunes {
+								return errors.New("schema violation: query exceeds 128 runes")
+							}
+						}
+						fallbackSeen = append(fallbackSeen, p.Queries...)
+						res := out.(*wire.PeopleLookupResolveResult)
+						for _, q := range p.Queries {
+							if q == longSourcelessID {
+								res.Matches = append(res.Matches, wire.PeopleLookupMatch{
+									Query:       q,
+									ID:          wire.PeopleLookupPersonID(longSourcelessID),
+									Name:        "Long ID User",
+									SourceLabel: "Fallback",
+								})
+							}
+						}
+						return nil
+					},
+				),
+			}
+		},
+		func(r *http.Request) string { return "en" },
+		func(r *http.Request) bool { return true },
+		nil,
+	)
+
+	mux := http.NewServeMux()
+	svc.RegisterRoutes(mux)
+
+	do := func(body resolveRequest) *httptest.ResponseRecorder {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest("POST", "/api/v1/people-lookup/resolve", bytes.NewReader(raw))
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. Unscoped batch mixing an expandable-over-128 source-less URI and a normal sibling.
+	w := do(resolveRequest{Queries: []string{longSourcelessURI, "persona://person/octocat"}})
+	if w.Code != http.StatusOK {
+		t.Fatalf("resolve sourceless overlong batch = %d %s", w.Code, w.Body.String())
+	}
+	var res resolveResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(ghSeen) != 1 || ghSeen[0] != "persona://person/github/octocat" {
+		t.Fatalf("ghSeen = %v, want only [persona://person/github/octocat]", ghSeen)
+	}
+	if len(fallbackSeen) != 1 || fallbackSeen[0] != longSourcelessID {
+		t.Fatalf("fallbackSeen = %v, want [%s]", fallbackSeen, longSourcelessID)
+	}
+	if len(res.Matches) != 2 ||
+		res.Matches[0].Query != longSourcelessURI || res.Matches[0].Extension != "beta-fallback" ||
+		res.Matches[1].Query != "persona://person/octocat" || res.Matches[1].Extension != "alpha-dir" {
+		t.Fatalf("matches = %+v", res.Matches)
+	}
+
+	// 2. Source-scoped batch mixing a 120-rune bare query (expands to 140 runes with "gh") and a valid sibling.
+	ghSeen = nil
+	svc.Invalidate()
+	w = do(resolveRequest{Queries: []string{longBareID120, "octocat"}, Source: "gh"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("resolve source-scoped overlong batch = %d %s", w.Code, w.Body.String())
+	}
+	res = resolveResponse{}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(ghSeen) != 1 || ghSeen[0] != "persona://person/gh/octocat" {
+		t.Fatalf("source=gh ghSeen = %v, want only [persona://person/gh/octocat]", ghSeen)
+	}
+	if len(res.Matches) != 1 || res.Matches[0].Query != "octocat" || res.Matches[0].ID != "octocat" {
+		t.Fatalf("source=gh matches = %+v, want only octocat", res.Matches)
+	}
+
+	// 3. Direct unit check on exact 128-rune boundary vs 129-rune overflow for providerWireQuery.
+	pWithPrefix := NewProvider("ext", wire.PeopleLookupContributionID("c"), "Ext", []string{"gh"}, "", "", nil)
+	// "persona://person/gh/" is 20 runes -> 108-rune ID fits (128 runes), 109-rune ID overflows (129 runes).
+	fitID := strings.Repeat("x", 108)
+	if wq, ok := providerWireQuery(pWithPrefix, "persona://person/"+fitID, ""); !ok || wq != "persona://person/gh/"+fitID || utf8.RuneCountInString(wq) != maxQueryRunes {
+		t.Fatalf("exact 128-rune sourceless rewrite = (%q, %v), want ok with 128 runes", wq, ok)
+	}
+	overID := strings.Repeat("x", 109)
+	if wq, ok := providerWireQuery(pWithPrefix, "persona://person/"+overID, ""); ok || wq != "" {
+		t.Fatalf("129-rune sourceless rewrite = (%q, %v), want (\"\", false)", wq, ok)
+	}
+	if wq, ok := providerWireQuery(pWithPrefix, fitID, "gh"); !ok || wq != "persona://person/gh/"+fitID || utf8.RuneCountInString(wq) != maxQueryRunes {
+		t.Fatalf("exact 128-rune source-scoped rewrite = (%q, %v), want ok with 128 runes", wq, ok)
+	}
+	if wq, ok := providerWireQuery(pWithPrefix, overID, "gh"); ok || wq != "" {
+		t.Fatalf("129-rune source-scoped rewrite = (%q, %v), want (\"\", false)", wq, ok)
+	}
+}
+
+func TestParseSourcelessPersonaURIAndProviderWireQueryProperties(t *testing.T) {
+	prefixGen := rapid.StringMatching(`[a-z0-9][a-z0-9_-]{0,15}`)
+	idSegmentGen := rapid.StringMatching(`[A-Za-z0-9._-]{1,120}`)
+	schemeGen := rapid.SampledFrom([]string{"persona://person/", "PERSONA://PERSON/", "Persona://Person/"})
+
+	// Property 1: parseSourcelessPersonaURI accepts single-segment persona://person/<id>
+	// regardless of scheme case, trims surrounding whitespace on <id>, and rejects source-scoped
+	// URIs, empty segments, or unrelated strings.
+	rapid.Check(t, func(t *rapid.T) {
+		scheme := schemeGen.Draw(t, "scheme")
+		id := idSegmentGen.Draw(t, "id")
+		source := prefixGen.Draw(t, "source")
+
+		// Source-less URI parses back to id.
+		gotID, ok := parseSourcelessPersonaURI(scheme + id)
+		if !ok || gotID != id {
+			t.Fatalf("parseSourcelessPersonaURI(%q) = (%q, %v), want (%q, true)", scheme+id, gotID, ok, id)
+		}
+
+		// Source-scoped URI must never be treated as source-less.
+		scoped := scheme + source + "/" + id
+		if got, scopedOK := parseSourcelessPersonaURI(scoped); scopedOK || got != "" {
+			t.Fatalf("parseSourcelessPersonaURI(%q) = (%q, %v), want (\"\", false)", scoped, got, scopedOK)
+		}
+
+		// Trailing slash or empty ID must fail.
+		if _, emptyOK := parseSourcelessPersonaURI(scheme); emptyOK {
+			t.Fatalf("parseSourcelessPersonaURI(%q) should fail", scheme)
+		}
+		if _, slashOK := parseSourcelessPersonaURI(scheme + id + "/"); slashOK {
+			t.Fatalf("parseSourcelessPersonaURI(%q) should fail", scheme+id+"/")
+		}
+
+		// Arbitrary non-persona strings never match.
+		nonPersona := rapid.OneOf(
+			rapid.StringMatching(`[A-Za-z0-9._@-]{0,40}`),
+			rapid.Just("https://example.com/person/"+id),
+			rapid.Just(source+":"+id),
+		).Draw(t, "nonPersona")
+		if strings.HasPrefix(strings.ToLower(nonPersona), "persona://person/") {
+			return
+		}
+		if _, otherOK := parseSourcelessPersonaURI(nonPersona); otherOK {
+			t.Fatalf("parseSourcelessPersonaURI(%q) should fail", nonPersona)
+		}
+	})
+
+	// Property 2: providerWireQuery invariants across arbitrary prefixes, targetSource, and queries:
+	//   - when len(p.prefixes) == 0, never fabricates a prefix
+	//   - whenever ok == true, wireQuery is non-empty, <= maxQueryRunes, and free of \r\n\x00
+	//   - prefix selection prefers case-insensitive targetSource match, else first valid prefix
+	//   - already-scoped persona://person/<source>/<id>, @handle, and <prefix>:<id> are never double-wrapped
+	//   - providerWireQuery is idempotent on already-rewritten outputs (when p has prefixes)
+	rapid.Check(t, func(t *rapid.T) {
+		prefixes := rapid.SliceOfN(prefixGen, 0, 4).Draw(t, "prefixes")
+		var targetSource string
+		switch rapid.IntRange(0, 2).Draw(t, "targetSourceKind") {
+		case 0:
+			targetSource = ""
+		case 1:
+			targetSource = prefixGen.Draw(t, "targetSource")
+		default:
+			if len(prefixes) > 0 {
+				pf := prefixes[rapid.IntRange(0, len(prefixes)-1).Draw(t, "pfIdx")]
+				if rapid.Bool().Draw(t, "upper") {
+					targetSource = strings.ToUpper(pf)
+				} else {
+					targetSource = pf
+				}
+			}
+		}
+
+		queryKind := rapid.IntRange(0, 5).Draw(t, "queryKind")
+		var q string
+		switch queryKind {
+		case 0: // source-less persona URI (including near/over 128 runes)
+			q = schemeGen.Draw(t, "scheme") + idSegmentGen.Draw(t, "id")
+		case 1: // already source-scoped persona URI
+			q = schemeGen.Draw(t, "scheme") + prefixGen.Draw(t, "src") + "/" + idSegmentGen.Draw(t, "id")
+		case 2: // bare handle/id (including near/over 128 runes)
+			q = idSegmentGen.Draw(t, "bare")
+		case 3: // @mention
+			q = "@" + idSegmentGen.Draw(t, "mention")
+		case 4: // prefix:id shorthand
+			q = prefixGen.Draw(t, "shorthandPrefix") + ":" + idSegmentGen.Draw(t, "shorthandID")
+		default: // arbitrary string possibly with control chars or > 128 runes
+			q = rapid.StringN(0, 150, -1).Draw(t, "raw")
+		}
+
+		p := NewProvider("ext-a", wire.PeopleLookupContributionID("contrib-a"), "Ext A", prefixes, "", "", nil)
+		wq, ok := providerWireQuery(p, q, targetSource)
+
+		if ok {
+			if wq == "" {
+				t.Fatalf("providerWireQuery returned ok=true with empty wireQuery for q=%q", q)
+			}
+			if utf8.RuneCountInString(wq) > maxQueryRunes {
+				t.Fatalf("wireQuery exceeds maxQueryRunes (%d > %d): %q", utf8.RuneCountInString(wq), maxQueryRunes, wq)
+			}
+			if strings.ContainsAny(wq, "\r\n\x00") {
+				t.Fatalf("wireQuery contains disallowed control chars: %q", wq)
+			}
+		}
+
+		// Invariant: len(p.prefixes) == 0 never fabricates a prefix.
+		if len(prefixes) == 0 {
+			if id, isSourceless := parseSourcelessPersonaURI(q); isSourceless {
+				if ok && wq != id {
+					t.Fatalf("prefix-less provider must strip sourceless URI to %q, got %q", id, wq)
+				}
+			} else if ok && wq != q {
+				t.Fatalf("prefix-less provider must forward query untouched: q=%q wq=%q", q, wq)
+			}
+			if ok && strings.HasPrefix(strings.ToLower(wq), "persona://person/") && !strings.HasPrefix(strings.ToLower(q), "persona://person/") {
+				t.Fatalf("prefix-less provider fabricated persona URI %q from %q", wq, q)
+			}
+		}
+
+		// Invariant: already source-scoped persona://person/<src>/<id> is never double-wrapped.
+		if queryKind == 1 && ok {
+			if wq != q {
+				t.Fatalf("already-scoped URI was rewritten: q=%q wq=%q", q, wq)
+			}
+			if strings.Count(wq[len("persona://person/"):], "/") != 1 {
+				t.Fatalf("scoped URI segment count corrupted: %q", wq)
+			}
+		}
+
+		// Invariant: @mention and prefix:id shorthands are never wrapped into persona://person/...
+		if (queryKind == 3 || queryKind == 4) && ok && wq != q {
+			t.Fatalf("explicit shorthand %q was unexpectedly rewritten to %q", q, wq)
+		}
+
+		// Invariant: prefix selection and idempotency when p declares prefixes.
+		if len(prefixes) > 0 && ok {
+			wantPrefix := prefixes[0]
+			if targetSource != "" {
+				for _, pf := range prefixes {
+					if strings.EqualFold(pf, targetSource) {
+						wantPrefix = pf
+						break
+					}
+				}
+			}
+			if id, isSourceless := parseSourcelessPersonaURI(q); isSourceless {
+				want := "persona://person/" + wantPrefix + "/" + id
+				if wq != want {
+					t.Fatalf("sourceless rewrite mismatch: got %q, want %q", wq, want)
+				}
+			} else if queryKind == 2 && targetSource != "" {
+				want := "persona://person/" + wantPrefix + "/" + q
+				if wq != want {
+					t.Fatalf("source-scoped bare rewrite mismatch: got %q, want %q", wq, want)
+				}
+			}
+			// Re-running providerWireQuery on an already-accepted wireQuery must be idempotent.
+			wq2, ok2 := providerWireQuery(p, wq, targetSource)
+			if !ok2 || wq2 != wq {
+				t.Fatalf("providerWireQuery not idempotent: first=%q, second=(%q, %v)", wq, wq2, ok2)
+			}
+		}
+	})
+
+	// Property 3: end-to-end resolveWithProvider always maps response keys back to the caller's
+	// original queries and never sends any wire query exceeding maxQueryRunes to a provider.
+	rapid.Check(t, func(t *rapid.T) {
+		prefixes := rapid.SliceOfN(prefixGen, 0, 3).Draw(t, "prefixes")
+		useSource := rapid.Bool().Draw(t, "useSource")
+		targetSource := ""
+		if useSource {
+			if len(prefixes) > 0 {
+				targetSource = prefixes[rapid.IntRange(0, len(prefixes)-1).Draw(t, "srcIdx")]
+			} else {
+				targetSource = "ext-prop"
+			}
+		}
+
+		// Build 1..5 clean caller queries (<= 128 runes, deduplicated, no control chars).
+		rawCount := rapid.IntRange(1, 5).Draw(t, "count")
+		seen := make(map[string]bool, rawCount)
+		queries := make([]string, 0, rawCount)
+		for range rawCount {
+			var q string
+			switch rapid.IntRange(0, 3).Draw(t, "kind") {
+			case 0: // source-less URI (18..128 runes)
+				id := rapid.StringMatching(`[A-Za-z0-9_-]{1,111}`).Draw(t, "slID")
+				q = "persona://person/" + id
+			case 1: // source-scoped URI (<= 128 runes)
+				src := prefixGen.Draw(t, "scopedSrc")
+				maxID := maxQueryRunes - len("persona://person/") - len(src) - 1
+				if maxID < 1 {
+					continue
+				}
+				id := rapid.StringMatching(`[A-Za-z0-9_-]{1,40}`).Draw(t, "scopedID")
+				if len(id) > maxID {
+					id = id[:maxID]
+				}
+				q = "persona://person/" + src + "/" + id
+			case 2: // bare id (1..128 runes)
+				q = rapid.StringMatching(`[A-Za-z0-9_-]{1,128}`).Draw(t, "bareID")
+			default: // @mention
+				q = "@" + rapid.StringMatching(`[A-Za-z0-9_-]{1,40}`).Draw(t, "atID")
+			}
+			if !seen[q] && utf8.RuneCountInString(q) <= maxQueryRunes {
+				seen[q] = true
+				queries = append(queries, q)
+			}
+		}
+		if len(queries) == 0 {
+			return
+		}
+
+		p := NewProvider(
+			"ext-prop",
+			wire.PeopleLookupContributionID("contrib-prop"),
+			"Prop",
+			prefixes,
+			"",
+			"",
+			func(ctx context.Context, method string, params, out any) error {
+				if method != methodResolve {
+					return nil
+				}
+				rp := params.(wire.PeopleLookupResolveParams)
+				res := out.(*wire.PeopleLookupResolveResult)
+				for _, wq := range rp.Queries {
+					if utf8.RuneCountInString(wq) > maxQueryRunes || strings.ContainsAny(wq, "\r\n\x00") {
+						t.Fatalf("provider received invalid wire query (%d runes): %q", utf8.RuneCountInString(wq), wq)
+					}
+					res.Matches = append(res.Matches, wire.PeopleLookupMatch{
+						Query: wq,
+						ID:    wire.PeopleLookupPersonID("id_" + trimRunes(wq, 32)),
+						Name:  "User",
+					})
+				}
+				return nil
+			},
+		)
+
+		svc := New(func() []Provider { return []Provider{p} }, nil, nil, nil)
+		hits := svc.resolveWithProvider(context.Background(), p, queries, targetSource, "en")
+
+		for _, q := range queries {
+			_, shouldForward := providerWireQuery(p, q, targetSource)
+			hit, gotHit := hits[q]
+			if shouldForward {
+				if !gotHit {
+					t.Fatalf("expected hit for forwardable query %q (targetSource=%q prefixes=%v)", q, targetSource, prefixes)
+				}
+				if hit.Query != q {
+					t.Fatalf("response key mismatch: got %q, want original caller query %q", hit.Query, q)
+				}
+			} else if gotHit {
+				t.Fatalf("unexpected hit for non-forwardable overlong query %q: %+v", q, hit)
+			}
+		}
+		for k := range hits {
+			if !seen[k] {
+				t.Fatalf("hits contains unknown query key %q not in caller queries %v", k, queries)
+			}
+		}
+	})
+}
+
+type peopleLookupFixtureString struct {
+	raw string
+}
+
+func (s *peopleLookupFixtureString) UnmarshalJSON(data []byte) error {
+	var plain string
+	if err := json.Unmarshal(data, &plain); err == nil {
+		s.raw = plain
+		return nil
+	}
+	var spec struct {
+		Prefix string `json:"prefix"`
+		Repeat string `json:"repeat"`
+		Count  int    `json:"count"`
+	}
+	if err := json.Unmarshal(data, &spec); err != nil {
+		return err
+	}
+	s.raw = spec.Prefix + strings.Repeat(spec.Repeat, spec.Count)
+	return nil
+}
+
+func TestPeopleLookupQueryBoundsFixtures(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "spec", "fixtures", "people-lookup-bounds", "cases.json"))
+	if err != nil {
+		t.Fatalf("read shared people-lookup-bounds fixture: %v", err)
+	}
+	var doc struct {
+		Version           int `json:"version"`
+		ProviderWireCases []struct {
+			Name  string `json:"name"`
+			Input struct {
+				Prefixes     []string                  `json:"prefixes"`
+				TargetSource string                    `json:"target_source"`
+				Query        peopleLookupFixtureString `json:"query"`
+			} `json:"input"`
+			Expected struct {
+				OK        bool                      `json:"ok"`
+				WireQuery peopleLookupFixtureString `json:"wire_query"`
+			} `json:"expected"`
+		} `json:"provider_wire_cases"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("decode shared people-lookup-bounds fixture: %v", err)
+	}
+	if doc.Version != 1 || len(doc.ProviderWireCases) == 0 {
+		t.Fatalf("unexpected fixture doc: version=%d cases=%d", doc.Version, len(doc.ProviderWireCases))
+	}
+	for _, tc := range doc.ProviderWireCases {
+		t.Run(tc.Name, func(t *testing.T) {
+			p := NewProvider("ext", wire.PeopleLookupContributionID("c"), "Ext", tc.Input.Prefixes, "", "", nil)
+			got, ok := providerWireQuery(p, tc.Input.Query.raw, tc.Input.TargetSource)
+			if ok != tc.Expected.OK || got != tc.Expected.WireQuery.raw {
+				t.Fatalf("providerWireQuery(prefixes=%v, targetSource=%q, query=%q) = (%q, %v), want (%q, %v)",
+					tc.Input.Prefixes, tc.Input.TargetSource, tc.Input.Query.raw, got, ok, tc.Expected.WireQuery.raw, tc.Expected.OK)
+			}
+		})
 	}
 }

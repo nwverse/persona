@@ -141,6 +141,12 @@ internal object NativeBridge {
     /** Host/debug card replay only. An absent card returns {}, malformed input an empty string. */
     @JvmStatic external fun projectCardActions(input: String): String
 
+    /** Offline literal host classification. Host/debug only; not an authorization to open the link. */
+    @JvmStatic external fun projectLinkRouting(input: String): String
+
+    /** Localization key and optional first line only. No Android Release export or approval action. */
+    @JvmStatic external fun projectPermissionTitle(input: String): String
+
     /** Display-only replays. An empty result signals rejection. Neither JNI symbol ships in Android Release. */
     @JvmStatic external fun projectModelNames(input: String): String
 

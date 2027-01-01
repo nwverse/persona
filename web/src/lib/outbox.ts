@@ -6,22 +6,22 @@ import { conversationDeleted, conversationKeyDeleted, onConversationDeleted } fr
 // where it was sent (placeFailed). The conversation's own composer keeps its local sending bubbles (ChatView); one of
 // those that fails comes here (keepFailed), so its words stay in the chat and not in the box, as in the apps (#1122).
 import { t } from "../i18n";
-import { ApiError, credentialOwner, errorText, getToken, isEdgeAuthError, isWriteBlockedByCompat, onCredentialChange, sessionPath } from "./api";
+import { ApiError, credentialOwner, errorText, getToken, isEdgeAuthError, isWriteBlockedByCompat, onCredentialChange } from "./api";
 import { errorObjectHasTerminalStop, errorObjectIsNonRetryable } from "./api-errors";
 import { recoverUnsentDraft, splitQuotes } from "./drafts";
 import { BASE } from "./base";
-import { conversationKey, pickedLauncher, pickedModel } from "./assistant-chat";
+import { conversationKey } from "./assistant-chat";
 import { removeStoredValue, storedCredentials, storedValue, storeValue } from "./compatibility";
 import { credentialEpoch } from "./credential-epoch";
 import { activityOf, uuid } from "./format";
 import { getState, setOutbox, subscribe } from "./store";
-import { apiOp, isTransient, OP_OFFLINE_MS, OP_RETRY_MS } from "./ops";
+import { isTransient, OP_OFFLINE_MS, OP_RETRY_MS } from "./ops";
 import { echoed, isEcho, type Seen, type Sent } from "./echo";
 import { parseUserText, type ChatLine, type UserMessage } from "./turns";
 import { isMeaningfulTime, MEANINGFUL_SINCE_MS } from "./times";
-import type { Item, UndeliveredMessage } from "./types";
-import { beginMessageSend, messageDelivered, messageDeliveredWhileWorking, settleMessageEcho } from "./message-send";
-import { clearPayloadImages, deletePayloadImages, flushPayloadImages, readPayloadImages, savePayloadImages } from "./payload-images";
+import type { Item, Session, UndeliveredMessage } from "./types";
+import { beginMessageSend, loadDelayedWriteGuard, messageDelivered, messageDeliveredWhileWorking, settleMessageEcho } from "./message-send";
+import { clearPayloadImages, deletePayloadImages, flushPayloadImages, savePayloadImages } from "./payload-images";
 import { registerSignInPreserver } from "./sign-in-preservation";
 import { credentialChangeTracker } from "./credential-change";
 
@@ -471,7 +471,7 @@ export function claimedLines(mid: string, sid: string): Set<string> {
 }
 
 /** Messages of this page's that went in and have no entry any more: whoever kept the id of one is told so on a Retry. */
-const wentInIds = new Set<string>();
+export const wentInIds = new Set<string>();
 export const outboxWentIn = (id: string): boolean => wentInIds.has(id);
 
 /** The user messages of each chat as its last transcript update had them, while something here waits for one. */
@@ -506,10 +506,7 @@ export function settleOutbox(mid: string, sid: string, users: Seen[], composer: 
     for (const e of before) if (e.inChat && after.some((x) => x.id === e.id && x.inChat !== e.inChat)) claimedLines(mid, sid).add(e.inChat);
   }
   for (const e of after) if (e.delivered && e.takenAt) {
-    void import("./outbox-receipts").then(({ takenAfter }) => takenAfter(mid, sid, e, users)).then((before) => {
-      const now = list(key).find((x) => x.id === e.id);
-      if (now?.delivered && before && (now.before ?? []).join() !== before.join()) update(key, e.id, { before });
-    }, () => {}); // without it the clocks' slack places the bubble, and the next change asks again
+    void loadDelayedWriteGuard().then((m) => m.syncTakenAfter(mid, sid, e, users), () => {});
   }
 }
 
@@ -568,9 +565,12 @@ export function degradePendingToUnconfirmed(
   write(key, [...existing.filter((e) => e.id !== sent.id), degraded]);
 }
 
-export const clearFailure = { error: undefined, code: undefined, autoRetryBlocked: undefined, terminalStop: undefined, dialog: undefined, dialogMachine: undefined, dialogSession: undefined };
-export const clearAutoCheck = { autoCheckStopped: undefined, autoCheckCount: undefined, nextAutoCheckAt: undefined };
-type FailureDetails = Pick<OutboxEntry, keyof typeof clearFailure>;
+export const clearFailure = {
+  error: undefined, code: undefined, autoRetryBlocked: undefined, terminalStop: undefined,
+  dialog: undefined, dialogMachine: undefined, dialogSession: undefined,
+  autoCheckStopped: undefined, autoCheckCount: undefined, nextAutoCheckAt: undefined,
+};
+type FailureDetails = Pick<OutboxEntry, "error" | "code" | "autoRetryBlocked" | "terminalStop" | "dialog" | "dialogMachine" | "dialogSession">;
 
 export function failureDetails(err: unknown): FailureDetails {
   const apiError = err instanceof ApiError ? err : undefined;
@@ -686,6 +686,8 @@ export function queueEvidenceScope(key: string): string {
   return scopeFingerprint(JSON.stringify([hub, effectiveToken, tokenId, epoch, key]));
 }
 
+const clearQueued = { queued: undefined, queuedScope: undefined, restoredAt: undefined };
+
 /** Releases a restored confirmed-queued entry back to normal outbox handoff or degraded manual recovery. */
 export function releaseQueuedOutbox(mid: string, sid: string, id: string, opts?: { acceptedAt?: number; degrade?: boolean }) {
   const key = outboxKey(mid, sid);
@@ -696,13 +698,7 @@ export function releaseQueuedOutbox(mid: string, sid: string, id: string, opts?:
     write(key, current.map((e) => (e.id === id ? degradeUnconfirmed(e, false) : e)));
     return;
   }
-  const next: OutboxEntry = {
-    ...entry,
-    queued: undefined,
-    queuedScope: undefined,
-    restoredAt: undefined,
-    ...(opts?.acceptedAt !== undefined ? { acceptedAt: opts.acceptedAt } : {}),
-  };
+  const next: OutboxEntry = { ...entry, ...clearQueued, ...(opts?.acceptedAt !== undefined ? { acceptedAt: opts.acceptedAt } : {}) };
   write(key, current.map((e) => (e.id === id ? next : e)));
 }
 
@@ -772,8 +768,7 @@ export function keepOutgoing(key: string, e: Outgoing) {
 
 const rowTimes = new Map<string, string>();
 function noteRow(key: string, id: string) {
-  const { sessions, assistant } = getState(), split = key.indexOf("/"), mid = key.slice(0, split), sid = key.slice(split + 1);
-  const at = (sessions?.[mid]?.find((s) => s.session_id === sid) ?? assistant?.conversations.find((s) => s.machine_id === mid && s.session_id === sid))?.updated_at;
+  const split = key.indexOf("/"), at = outboxSession(key.slice(0, split), key.slice(split + 1))?.updated_at;
   if (!at) return;
   if (rowTimes.size >= 500) rowTimes.delete(rowTimes.keys().next().value!);
   rowTimes.set(id, at);
@@ -797,30 +792,27 @@ export function acceptOutgoing(key: string, id: string, acceptedAt = Date.now(),
   const scope = opts?.queued === true ? queueEvidenceScope(key) : undefined;
   const queuedPatch = opts?.queued === true
     ? { queued: true as const, queuedScope: scope }
-    : opts?.queued === false
-      ? { queued: undefined, queuedScope: undefined, restoredAt: undefined }
-      : {};
+    : opts?.queued === false ? clearQueued : {};
+  const accepted = <T extends { state?: string; acceptedAt?: number }>(e: T) => ({
+    ...e, ...clearFailure, ...queuedPatch, state: "sent" as const,
+    acceptedAt: e.state === "sent" && opts?.queued === true ? (e.acceptedAt ?? acceptedAt) : acceptedAt,
+    clearable: undefined, newId: undefined, inDoubt: undefined,
+  });
   if (entries.some((e) => e.id === id && (e.state !== "sent" || (opts?.queued !== undefined && (Boolean(e.queued) !== opts.queued || (opts.queued && e.queuedScope !== scope)))))) {
-    setOutbox(key, entries.map((e) => {
-      if (e.id !== id) return e;
-      const nextAcceptedAt = e.state === "sent" && opts?.queued === true ? (e.acceptedAt ?? acceptedAt) : acceptedAt;
-      return { ...e, ...clearFailure, ...clearAutoCheck, ...queuedPatch, state: "sent", acceptedAt: nextAcceptedAt, clearable: undefined, newId: undefined, inDoubt: undefined };
-    }));
+    setOutbox(key, entries.map((e) => (e.id === id ? accepted(e) : e)));
   }
   const storageKey = keptKey(key, id);
   const mem = keptImageOnly.get(storageKey);
   if (mem) {
     if (mem.state !== "sent") noteRow(key, id);
-    const nextAcceptedAt = mem.state === "sent" && opts?.queued === true ? (mem.acceptedAt ?? acceptedAt) : acceptedAt;
-    keptImageOnly.set(storageKey, { ...mem, ...clearFailure, ...clearAutoCheck, ...queuedPatch, state: "sent", acceptedAt: nextAcceptedAt, clearable: undefined, newId: undefined, inDoubt: undefined });
+    keptImageOnly.set(storageKey, accepted(mem));
   }
   try {
     const saved = storedValue(storageKey);
     if (saved === null) return;
     const kept = JSON.parse(saved) as OutboxEntry;
     if (kept.state !== "sent") noteRow(key, id); // the answer is in: the row may have moved while it was on its way
-    const nextAcceptedAt = kept.state === "sent" && opts?.queued === true ? (kept.acceptedAt ?? acceptedAt) : acceptedAt;
-    storeValue(storageKey, JSON.stringify({ ...kept, ...clearFailure, ...clearAutoCheck, ...queuedPatch, state: "sent", acceptedAt: nextAcceptedAt, rowAt: rowAt(kept), newId: undefined, inDoubt: undefined }));
+    storeValue(storageKey, JSON.stringify({ ...accepted(kept), rowAt: rowAt(kept) }));
   } catch {
     // storage unavailable: keep only the current page's bubble
   }
@@ -939,37 +931,10 @@ export function restoreOutbox(mid: string, sid: string, inFlight: string[] = [])
   }).sort((a, b) => a.at - b.at);
   if (back.length) {
     setOutbox(key, [...list(key), ...restoredEntries(back, now, scope)]);
-    void hydrateRestoredImages(key, back);
+    const missingImages = back.flatMap((k) => k.lostImages ? [[k.id, keptKey(key, k.id)] as const] : []);
+    if (missingImages.length) void loadDelayedWriteGuard().then((m) => m.hydrateRestoredImages(mid, sid, missingImages), () => {});
   }
   lastRestore.set(key, { revision: keptRevision, entries: getState().outbox[key], inFlight: flying });
-}
-
-const hydratingImages = new Set<string>();
-
-/** Picture payloads arrive from IndexedDB just after the synchronous text/metadata restore. Merge them into the
- *  existing bubble; never replace a newer in-memory entry or another tab's state. */
-async function hydrateRestoredImages(key: string, back: (Outgoing & { lostImages: boolean })[]) {
-  for (const k of back) {
-    if (!k.lostImages) continue;
-    const storageKey = keptKey(key, k.id);
-    if (hydratingImages.has(storageKey)) continue;
-    hydratingImages.add(storageKey);
-    try {
-      const images = await readPayloadImages("outbox", storageKey);
-      if (!images?.length) continue;
-      const current = list(key).find((e) => e.id === k.id);
-      if (!current || current.images.length || conversationKeyDeleted(key)) continue;
-      const missingReason = current.error === t("lib-outbox.not_confirmed_images");
-      update(key, k.id, {
-        images,
-        imageCount: undefined,
-        lostImages: undefined,
-        ...(missingReason ? { error: current.unconfirmedEcho ? t("lib-outbox.delivery_unknown") : t("lib-outbox.not_confirmed") } : {}),
-      });
-    } finally {
-      hydratingImages.delete(storageKey);
-    }
-  }
 }
 
 function restoredEntries(back: (Outgoing & { lostImages: boolean })[], now: number, scope: string): OutboxEntry[] {
@@ -984,12 +949,12 @@ function restoredEntries(back: (Outgoing & { lostImages: boolean })[], now: numb
         restored: true,
         ...clearFailure,
         state: "sent",
-        ...(confirmedQueued ? { queued: true as const, queuedScope: scope, restoredAt: now } : { queued: undefined, queuedScope: undefined, restoredAt: undefined }),
+        ...(confirmedQueued ? { queued: true as const, queuedScope: scope, restoredAt: now } : clearQueued),
       };
     }
     if (expiredSent) {
       return {
-        ...k, images, restored: true, queued: undefined, queuedScope: undefined, restoredAt: undefined, state: "failed", inDoubt: true, checkFailed: k.wordsOnly ? true : undefined, unconfirmedEcho: true, newId: false, lostImages,
+        ...k, images, restored: true, ...clearQueued, state: "failed", inDoubt: true, checkFailed: k.wordsOnly ? true : undefined, unconfirmedEcho: true, newId: false, lostImages,
         error: lostImages ? t("lib-outbox.not_confirmed_images") : t("lib-outbox.delivery_unknown"),
       };
     }
@@ -997,7 +962,7 @@ function restoredEntries(back: (Outgoing & { lostImages: boolean })[], now: numb
     // for one an earlier page was still asking about.
     const cutOff = k.unconfirmedEcho || (!k.error && !k.code && !k.newId && !k.inDoubt && !k.inboxItemId && !k.wordsOnly);
     return {
-      ...k, images, restored: true, queued: undefined, queuedScope: undefined, restoredAt: undefined, state: "failed", lostImages,
+      ...k, images, restored: true, ...clearQueued, state: "failed", lostImages,
       ...(cutOff ? { inDoubt: true, checkFailed: k.autoCheckStopped ? true : undefined, unconfirmedEcho: true, newId: false } : {}),
       error: lostImages ? t("lib-outbox.not_confirmed_images")
         : k.error ?? t(k.inDoubt || cutOff ? "lib-outbox.delivery_unknown" : "lib-outbox.not_confirmed"),
@@ -1013,7 +978,6 @@ export function resetRestoredForTests() {
   lastRestore.clear();
   keptImages.clear();
   keptImageOnly.clear();
-  hydratingImages.clear();
   rowTimes.clear();
 }
 
@@ -1068,37 +1032,15 @@ export function relayNotice(reply?: DeliveryReply): string | undefined {
   return undefined;
 }
 
-/** Both message routes use the ID and credentials captured before the write was queued. */
-export function postEntry<T>(mid: string, sid: string, id: string, request: ReturnType<typeof beginMessageSend>["request"], json: unknown, resume = false) {
-  return apiOp<T>(resume ? "/sessions" : `${sessionPath(mid, sid)}/messages`, { ...request, method: "POST", opId: id, json });
+export function outboxSession(mid: string, sid: string): Session | undefined {
+  const st = getState();
+  return st.sessions?.[mid]?.find((s) => s.session_id === sid)
+    ?? st.assistant?.conversations?.find((s) => s.machine_id === mid && s.session_id === sid);
 }
 
-// A new send supplies the sender. Only a retry on a fresh page needs to load it.
+// A loaded sender registers itself so retries on the same page skip another dynamic import.
 let sender: typeof import("./outbox-ask").sendEntry | undefined;
-
-export async function deliver(mid: string, sid: string, e: OutboxEntry, flight: ReturnType<typeof beginMessageSend>,
-  send = sender, previous?: OutboxEntry, clearDraft?: string): Promise<boolean> {
-  const key = outboxKey(mid, sid);
-  try {
-    const sent = await inSendOrder(key, async () => {
-      if (!send) {
-        try {
-          send = (await import("./outbox-ask")).sendEntry;
-        } catch (err) {
-          flight.finish("failed");
-          if (list(key).includes(e)) update(key, e.id, { ...failedWith(err), newId: false });
-          return false;
-        }
-      }
-      sender = send;
-      return send(mid, sid, e, flight, previous, clearDraft);
-    });
-    // Release the send queue before checking a message already visible in the transcript.
-    return sent === "check" ? await readDelivery(mid, sid, e.id, false) !== "not_applied" : sent;
-  } finally {
-    flight.finish();
-  }
-}
+export function bindSender(send: typeof import("./outbox-ask").sendEntry) { sender = send; }
 
 /** One entry of a conversation's outbox, as it stands. */
 export function outboxEntry(mid: string, sid: string, id: string): OutboxEntry | undefined {
@@ -1167,16 +1109,7 @@ export const neverAnswered = (e: OutboxEntry): boolean => !e.inDoubt && !e.newId
  *  back as sent. */
 const awaitsReceipt = (e: OutboxEntry): boolean =>
   e.state === "failed" ? Boolean(e.inDoubt) || neverAnswered(e) : e.state === "sent" && Boolean(e.restored) && !e.wordsOnly && (!e.delivered || !e.queued);
-/** The messages a reload brought back whose receipt this page asked for by itself. */
 const asked = new Set<string>();
-
-export function confirmDelivery(mid: string, sid: string, id: string) {
-  const key = outboxKey(mid, sid);
-  receiptRefreshes.add(key);
-  wentInIds.add(id);
-  settleMessageEcho(mid, sid, id);
-  write(key, list(key).filter((e) => e.id !== id));
-}
 
 export function unconfirmedReceipt(key: string, entry: OutboxEntry, at: number, result: OutboxCheck, ok: boolean): OutboxCheck {
   if (entry.state === "sent") return "unknown";
@@ -1185,8 +1118,7 @@ export function unconfirmedReceipt(key: string, entry: OutboxEntry, at: number, 
 }
 
 function readDelivery(mid: string, sid: string, id: string, refreshTranscript: boolean, since = 0, canStart?: ReceiptGate): Promise<OutboxCheck> {
-  const key = outboxKey(mid, sid);
-  const entry = list(key).find((x) => x.id === id);
+  const key = outboxKey(mid, sid), entry = outboxEntry(mid, sid, id);
   if (!entry || !awaitsReceipt(entry) || (since && entry.asked && entry.asked.at >= since)) return Promise.resolve("stale");
   if (since) canStart ??= receiptWatcher?.capture(entry);
   if (canStart?.() === false) return Promise.resolve("stale");
@@ -1199,21 +1131,18 @@ function readDelivery(mid: string, sid: string, id: string, refreshTranscript: b
     const owner = credentialOwner();
     return existing.run.then((result) => {
       if (credentialOwner() !== owner || canStart?.() === false) return "stale";
-      // An older read can predate the turn ending. A manual Check can also outlive a cancelled automatic read.
       if (fresh && (!manualFallback || result !== "stale")) return result;
       return readDelivery(mid, sid, id, refreshTranscript, since, canStart);
     });
   }
-  const at = Date.now();
-  const token = getToken(), tokenOwner = credentialOwner();
-  const current = () => credentialOwner() === tokenOwner && getToken() === token && list(key).find((x) => x.id === id) === entry;
+  const at = Date.now(), token = getToken(), tokenOwner = credentialOwner();
+  const current = () => credentialOwner() === tokenOwner && getToken() === token && outboxEntry(mid, sid, id) === entry;
   const run = (async (): Promise<OutboxCheck> => {
-    const receipts = await import("./outbox-receipts").catch(() => undefined);
+    const receipts = await loadDelayedWriteGuard().catch(() => undefined);
     if (!current()) return "stale";
     if (receipts) return receipts.reconcileDelivery(mid, sid, entry, { token, tokenOwner, isAuthContextCurrent: current }, canStart ?? auto, at, refreshTranscript);
     if (refreshTranscript) refreshOutboxTranscript(key);
-    if (!current()) return "stale";
-    return unconfirmedReceipt(key, entry, at, "unavailable", false);
+    return current() ? unconfirmedReceipt(key, entry, at, "unavailable", false) : "stale";
   })();
   checks.set(entry, { at, auto, run });
   const forget = () => {
@@ -1232,7 +1161,7 @@ export function startOutboxRechecks(): () => void {
   const start = () => {
     if (loading || (!receiptRefreshes.size && !Object.values(getState().outbox).some((entries) => entries.some(awaitsReceipt)))) return;
     loading = true;
-    void import("./outbox-receipts").then(({ watchReceipts }) => {
+    void loadDelayedWriteGuard().then(({ watchReceipts }) => {
       if (!active) return;
       unsubscribe();
       stopWatching = watchReceipts((mid, sid, id, canStart) => readDelivery(mid, sid, id, false, 0, canStart), refreshOutboxTranscript, awaitsReceipt, (entry) => checks.has(entry), asked);
@@ -1255,36 +1184,17 @@ export function waitsForCompaction(e: Pick<OutboxEntry, "state" | "code" | "inDo
 
 /** Sends again every message of this conversation that waits for its compaction (waitsForCompaction). */
 export function retryCompactionWaiters(mid: string, sid: string): void {
-  if (isWriteBlockedByCompat()) return;
-  for (const e of list(outboxKey(mid, sid))) if (waitsForCompaction(e)) void retryOutbox(mid, sid, e.id);
+  const retry = () => {
+    if (isWriteBlockedByCompat() || conversationDeleted(mid, sid)) return;
+    for (const e of list(outboxKey(mid, sid))) if (waitsForCompaction(e)) void retryOutbox(mid, sid, e.id);
+  };
+  if (!list(outboxKey(mid, sid)).some(waitsForCompaction)) return;
+  if (!outboxSession(mid, sid)) return retry();
+  void loadDelayedWriteGuard().then(({ sessionHasStop }) => { if (!sessionHasStop(outboxSession(mid, sid))) retry(); }, () => {});
 }
 
 export function retryOutbox(mid: string, sid: string, id: string, clearDraft?: string): Promise<boolean> {
   return retryOutboxEntry(mid, sid, id, clearDraft).sent;
-}
-
-/** Resolves the launcher/model a retried outbox entry should send: on a hub that keeps conversation picks
- *  (`assistant_model_pick`), assistant chats let the hub's current `model_pick` / defaults apply instead of replaying
- *  a stale launcher frozen when the send failed; on older hubs, a current page-local pick overrides the failed one,
- *  and a launcher-missing refusal drops the stale launcher when the page returned to defaults. */
-function retrySelection(mid: string, sid: string, e: Pick<OutboxEntry, "launcher" | "model" | "code">): { launcher?: string; model?: string } {
-  const st = getState();
-  const key = outboxKey(mid, sid);
-  const row = st.sessions?.[mid]?.find((s) => s.session_id === sid)
-    ?? st.assistant?.conversations?.find((s) => s.machine_id === mid && s.session_id === sid);
-  const isAssistant = Boolean(row?.assistant || (st.assistant?.main && st.assistant.main === sid && st.assistant.machine_id === mid));
-  if (st.features?.includes("assistant_model_pick") && isAssistant) {
-    return { launcher: undefined, model: undefined };
-  }
-  const currentLauncher = pickedLauncher(key);
-  const currentModel = pickedModel(key);
-  if (currentLauncher || currentModel) {
-    return { launcher: currentLauncher, model: currentModel };
-  }
-  if (e.code === "launcher_missing" || e.code === "launcher_out_of_scope" || e.code === "launcher_own_service") {
-    return { launcher: undefined, model: undefined };
-  }
-  return { launcher: e.launcher, model: e.model };
 }
 
 /** retryOutbox, also naming the entry the retry is (a new id only after a definite answer). */
@@ -1298,12 +1208,31 @@ export function retryOutboxEntry(mid: string, sid: string, id: string, clearDraf
   // A gap the hub never answered is retried with the same id (the hub does it at most once). A definite answer stays
   // on the old receipt, so this ordinary Retry is a new operation.
   const retryId = resend || e.newId ? uuid() : e.id;
-  const selection = retryId !== e.id ? retrySelection(mid, sid, e) : { launcher: e.launcher, model: e.model };
-  const next: OutboxEntry = { ...e, ...clearFailure, ...clearAutoCheck, ...selection, id: retryId, newId: false, inDoubt: undefined, delivered: undefined, freed: undefined, cancelled: undefined, takenAt: undefined, rowAt: undefined, before: undefined, unconfirmedEcho: undefined, queued: undefined, queuedScope: undefined, restoredAt: undefined, imageCount: undefined, inChat: retryId === e.id ? e.inChat : undefined, asked: undefined, checkFailed: undefined, state: "sending", acceptedAt: undefined, at: Date.now() };
-  const flight = beginMessageSend(mid, sid, next.id, next.text, { hasImages: next.images.length > 0 });
+  const next: OutboxEntry = {
+    id: retryId, text: e.text, images: e.images, at: Date.now(), state: "sending", newId: false,
+    wordsOnly: e.wordsOnly, inboxItemId: e.inboxItemId, launcher: e.launcher, model: e.model,
+    editGroupId: e.editGroupId, reuseImagesFromItemId: e.reuseImagesFromItemId, afterRewind: e.afterRewind,
+    restored: e.restored, relay: e.relay, inChat: retryId === e.id ? e.inChat : undefined,
+  };
+  const flight = beginMessageSend(mid, sid, next.id, next.text, { hasImages: next.images.length > 0, session: outboxSession(mid, sid) });
   noteWritten(next.id, next.at);
   write(key, list(key).map((x) => (x.id === id ? next : x)));
-  return { id: next.id, sent: deliver(mid, sid, next, flight, undefined, e, clearDraft) };
+  const sent = inSendOrder(key, async () => {
+    let send = sender;
+    if (!send) {
+      try {
+        send = (await import("./outbox-ask")).sendEntry;
+      } catch (err) {
+        flight.finish("failed");
+        if (list(key).includes(next)) update(key, next.id, { ...failedWith(err), newId: false });
+        return false;
+      }
+    }
+    return send(mid, sid, next, flight, e, clearDraft);
+  }).then(
+    (outcome) => outcome === "check" ? readDelivery(mid, sid, next.id, false).then((r) => r !== "not_applied") : outcome,
+  ).finally(() => flight.finish());
+  return { id: next.id, sent };
 }
 
 /** Drops one message from the conversation's outbox, and its copy kept for reloads; nothing is sent. A failed one is
@@ -1354,6 +1283,6 @@ onCredentialChange(() => {
     for (const e of entries) if (standsInChat(e)) forgetOutgoing(key, e.id);
     setOutbox(key, []);
   }
-  for (const memory of [restored, claimedBy, lastUsers, wentInIds, written, sendTurns, keptImages, keptImageOnly, rechecks, homes, hydratingImages]) memory.clear();
+  for (const memory of [restored, claimedBy, lastUsers, wentInIds, written, sendTurns, keptImages, keptImageOnly, rechecks, homes]) memory.clear();
   if (clearImages) void clearPayloadImages();
 });

@@ -213,6 +213,8 @@ class ShardTests(unittest.TestCase):
         self.assertIsNotNone(match)
         self.assertEqual([value.strip() for value in match[1].split(",")], list(CI_LANES))
         self.assertIn("fail-fast: false", workflow)
+        android_job = workflow.split("\n  result:\n", 1)[0]
+        self.assertIn("fetch-depth: 2", android_job)
         self.assertIn("--lane '${{ matrix.lane }}' --profile", workflow)
         self.assertIn("id: preinstalled", workflow)
         self.assertIn("id: gradle-deps", workflow)

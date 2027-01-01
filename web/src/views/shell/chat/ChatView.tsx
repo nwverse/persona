@@ -98,7 +98,7 @@ import { acceptOutgoing, canRecoverEdgeAuthToDraft, checkOutbox, claimedLines, d
 import { useSessionLiveRetry } from "../../../lib/live";
 import { effectiveRequestedModel } from "../../../lib/model-change";
 import { apiOp } from "../../../lib/ops";
-import { beginMessageSend, markMessageQueued, messageFeedback, messageOpen, messageWentIn, observeMessageItems, resumeMessageHandoff, settleMessageEcho, settleMessageWithdrawn, useMessageFeedback, useMessageFeedbackDelivered, useMessageFeedbackFlightId } from "../../../lib/message-send";
+import { beginMessageSend, loadDelayedWriteGuard, markMessageQueued, messageFeedback, messageOpen, messageWentIn, observeMessageItems, resumeMessageHandoff, settleMessageEcho, settleMessageWithdrawn, unknownWriteError, useMessageFeedback, useMessageFeedbackDelivered, useMessageFeedbackFlightId } from "../../../lib/message-send";
 import { claimRestore, noteOwnSend, ownSend, withdrawnOwnSend } from "../../../lib/own-sends";
 import { conversationKey, pickedLauncher, pickedModel, usePickedLauncher, usePickedModel } from "../../../lib/assistant-chat";
 import { splitSkillDraft } from "../../../lib/skill-mentions";
@@ -1103,6 +1103,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   trNow.current = { ...tr, hasMore: earlier.liveHasMore };
   const chatNow = useRef(`${mid}/${sid}`);
   chatNow.current = `${mid}/${sid}`;
+  useEffect(() => () => { chatNow.current = ""; }, []);
   // The mounted conversation owns late Check refreshes, including a Check started before leaving and returning.
   const recheckTranscript = useCallback(() => {
     if (chatNow.current === `${mid}/${sid}`) {
@@ -3260,7 +3261,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
         noteOwnSend(`${mid}/${sid}`, id, out);
         setPinSendEpoch((n) => n + 1);
       }
-      const flight = beginMessageSend(mid, sid, id, out.text, { hasImages: out.images.length > 0 });
+      const flight = beginMessageSend(mid, sid, id, out.text, { hasImages: out.images.length > 0, session: row });
       const controlOrEdit = Boolean(out.edit || meta?.afterRewind) ||
         (out.images.length === 0 && /^\/((compact|exit|quit)$|goal(\s|$))/.test(out.text.trim()));
       const initialPlan = followUpSendPlan(row, {
@@ -3316,37 +3317,33 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
         forgetOutgoing(key, id);
         setPending((ps) => ps.filter((x) => x.id !== id));
       });
+      const beforeRetry = (lastError: unknown) => flight.recheckRetry(lastError, getSession(mid, sid));
       try {
         const reply = await inSendOrder(key, () => {
           cancelBeforePost.current.delete(id);
           if (!flight.current()) return Promise.resolve(undefined);
+          if (flight.settled() || flight.queued() || flight.hasReceipt() || conversationDeleted(mid, sid)) {
+            throw new DOMException("", "AbortError");
+          }
           const latest = getSession(mid, sid);
           const target = latest ?? row;
-          if (!sessionCan(target, "send") && canResume(target)) {
-            return apiOp<({ session?: Session; waits_on_computer?: boolean } & DeliveryReply & KeptReply) | undefined>("/sessions", {
-              ...flight.request,
-              method: "POST",
-              opId: id,
-              json: resumeMessageBody(mid, sid, target, { text: out.text, images: out.images, id, model }),
+          const resume = !sessionCan(target, "send") && canResume(target);
+          let json: unknown;
+          if (resume) {
+            json = resumeMessageBody(mid, sid, target, { text: out.text, images: out.images, id, model });
+          } else {
+            const sendPlan = followUpSendPlan(target, {
+              ...followUpOptionsRef.current,
+              override: out.followUpOverride,
+              sendNow: out.sendNow,
+              controlOrEdit,
             });
-          }
-          const sendPlan = followUpSendPlan(target, {
-            ...followUpOptionsRef.current,
-            override: out.followUpOverride,
-            sendNow: out.sendNow,
-            controlOrEdit,
-          });
-          const queued = latest?.queued ?? [];
-          const before = latest?.queued_relayed ? queued.slice(0, -latest.queued_relayed) : queued;
-          setPending((ps) => ps.map((x) => x.id === id ? { ...x, before } : x));
-          // the id is the op id too, including while a hub restart is waited out
-          return apiOp<({ session?: Session; waits_on_computer?: boolean } & DeliveryReply & KeptReply) | undefined>(`${sessionPath(mid, sid)}/messages`, {
-            ...flight.request,
-            method: "POST",
-            opId: id,
+            const queued = latest?.queued ?? [];
+            const before = latest?.queued_relayed ? queued.slice(0, -latest.queued_relayed) : queued;
+            setPending((ps) => ps.map((x) => x.id === id ? { ...x, before } : x));
             // a switch to another launcher the user picked for this Agent goes with their own message from here, and only
             // with it (#5035): the agent restarts there first
-            json: {
+            json = {
               text: out.text,
               images: out.images.length ? out.images : undefined,
               client_msg_id: id,
@@ -3357,8 +3354,13 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
               steer: sendPlan.steer,
               edit_group_id: meta?.editGroupId || undefined,
               reuse_images_from_item_id: meta?.reuseImagesFromItemId || undefined,
-            },
-          });
+            };
+          }
+          // the id is the op id too, including while a hub restart is waited out
+          return apiOp<({ session?: Session; waits_on_computer?: boolean } & DeliveryReply & KeptReply) | undefined>(
+            resume ? "/sessions" : `${sessionPath(mid, sid)}/messages`,
+            { ...flight.request, method: "POST", opId: id, beforeRetry, json },
+          );
         });
         if (!flight.current()) {
           notHeard(reply?.queued || flight.queued());
@@ -3405,37 +3407,51 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
         }
         return true;
       } catch (e) {
+        const dropPending = () => setPending((ps) => ps.filter((x) => x.id !== id));
+        const markQueued = () => setPending((ps) => ps.map((x) => (x.id === id ? { ...x, posting: false, waits: undefined, queued: true, acceptedAt: x.acceptedAt ?? Date.now() } : x)));
         if (flight.current() && !flight.settled() && flight.queued()) {
           flight.finish("queued");
-          setPending((ps) => ps.map((x) => (x.id === id ? { ...x, posting: false } : x)));
+          acceptOutgoing(key, id, Date.now(), { queued: true });
+          markQueued();
           return true;
         }
-        if (!flight.current() || flight.settled()) {
+        if (flight.current() && flight.settled()) {
+          forgetOutgoing(key, id);
+          dropPending();
+          return true;
+        }
+        if (!flight.current()) {
           notHeard();
           return true;
         }
-        flight.finish("failed");
+        if (flight.hasReceipt()) flight.finish();
+        else flight.finish("failed");
+        const outcome = e instanceof DOMException && e.name === "AbortError" ? unknownWriteError() : e;
         // An ultracode change waits for the turn (docs/protocol/protocol.md "Claude Code ultracode"): the node holds messages back
         // so the next turn cannot overtake it. The bubble stays and says so, the box is free (and its stop button there),
         // and the message goes again once the change is through, with a new id (the hub keeps its answer to this one).
-        if (!assistant && isUltracodeQueued(e) && attempt < ULTRACODE_SEND_TRIES) {
+        if (!assistant && isUltracodeQueued(outcome) && attempt < ULTRACODE_SEND_TRIES) {
           takeFromChat(mid, sid, id);
           setPending((ps) => [...ps.filter((x) => x.id !== id), { ...(ps.find((x) => x.id === id) ?? p), waits: true }]);
-          void ultracodeQueueDone(mid, sid).then((through) => {
-            setPending((ps) => ps.filter((x) => x.id !== id));
-            if (through) {
-              forgetOutgoing(key, id);
-              void deliver(out, uuid(), clearDraft, attempt + 1, false, meta);
-            } else failed(e, out, p, meta);
+          void ultracodeQueueDone(mid, sid).then((through) => loadDelayedWriteGuard().then((m) => m.finishUltracodeWait(
+            through, mid, sid, id, key, outcome as ApiError, flight,
+            () => chatNow.current === `${mid}/${sid}`,
+            (s) => sessionCan(s, "send") || canResume(s),
+            markQueued, dropPending,
+            () => void deliver(out, uuid(), clearDraft, attempt + 1, false, meta),
+            (err) => failed(err, out, p, meta),
+          ))).catch(() => {
+            if (chatNow.current === `${mid}/${sid}`) dropPending();
+            if (flight.request.tokenOwner === credentialOwner()) failed(outcome, out, p, meta);
           });
           return true;
         }
-        setPending((ps) => ps.filter((x) => x.id !== id));
+        dropPending();
         // An upstream sign-in interception is not a hub outage: recover plain-text sends cleanly to the draft (letting
         // Composer.submit own interactive draft recovery without double-writing), while keeping messages that carry
         // memory-only or structured payload (contexts, uploaded files, images, edit/image metadata) as retryable
         // outbox entries so nothing is lost across sign-in reload.
-        if (isEdgeAuthError(e)) {
+        if (isEdgeAuthError(outcome)) {
           const canRecoverDraft = canRecoverEdgeAuthToDraft({
             text: out.text,
             images: out.images,
@@ -3445,8 +3461,8 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
             quote: Boolean(out.quoteReply || out.restoreCommentDraft),
           });
           if (!canRecoverDraft) {
-            failed(e, out, p, meta);
-            toast(errorText(e), "error");
+            failed(outcome, out, p, meta);
+            toast(errorText(outcome), "error");
             return true;
           }
           forgetOutgoing(key, id);
@@ -3455,19 +3471,19 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
           } else {
             recoverUnsentDraft(draftKey, parseUserText(out.text).text);
           }
-          toast(errorText(e), "error");
+          toast(errorText(outcome), "error");
           return false;
         }
         // an edit's send the node did not take (#4605): nothing went, so the words go back into the box with the node's
         // reason (a draft in Claude's box…), not into a failed bubble whose Retry would send them without the rewind's care.
         // So does a message that was to carry out a switch to another launcher first (#5035, `switch_*`: the launcher
         // went, the agent did not come up there…): the switch is dropped, and sending again sends it where the agent runs
-        if ((keepInBox || switchRefused(e)) && e instanceof ApiError && e.body.delivered === "none") {
+        if ((keepInBox || switchRefused(outcome)) && outcome instanceof ApiError && outcome.body.delivered === "none") {
           forgetOutgoing(key, id);
-          toast(errorText(e), "error");
+          toast(errorText(outcome), "error");
           return false;
         }
-        failed(e, out, p, meta);
+        failed(outcome, out, p, meta);
         return true;
       } finally {
         flight.finish(); // release the request even if an early echo made its late HTTP error irrelevant
