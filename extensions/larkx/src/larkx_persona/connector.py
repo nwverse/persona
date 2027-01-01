@@ -813,7 +813,6 @@ class Connector:
         # transitions take both locks in this order so no call spans two logins.
         self._history_lock = threading.RLock()
         self._next_doc_request = 0.0
-        self._doc_cursor = 0
         self._restore_cancel = threading.Event()
         self.messaging = False
         self._account_id = ""
@@ -7073,7 +7072,8 @@ class Connector:
             end = time.monotonic() + 5
             left = 4
             # Rotate even after errors so inaccessible hits cannot starve the rest.
-            start = self._doc_cursor % (len(candidates) or 1)
+            cursor = "doc_cursor:" + hashlib.sha256(account.encode()).hexdigest()
+            start = _parse_int(self.store.get_meta(cursor)) % (len(candidates) or 1)
             for index, (entry, updated) in enumerate(candidates[start:] + candidates[:start], start):
                 if not left or max(time.monotonic(), self._next_doc_request) >= end:
                     break
@@ -7086,7 +7086,7 @@ class Connector:
                     key = "doc_version:" + hashlib.sha256((account + ":" + entry["id"]).encode()).hexdigest()
                     if float(self.store.get_meta(key, "-1")) >= updated:
                         continue
-                    self._doc_cursor = index + 1
+                    self.store.set_meta(cursor, index + 1)
                     left -= 1
                     deadline = min(end, time.monotonic() + 2)
                     raw = self.read_document(link["url"])

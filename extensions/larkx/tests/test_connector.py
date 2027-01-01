@@ -4038,6 +4038,24 @@ class CalendarTest(unittest.TestCase):
         self.assertTrue(all("content" not in entry for entry in items))
         self.assertIsNone(docs.collection_guard.get())
 
+    def test_doc_body_rotation_survives_restarts(self):
+        hits = self.doc_hits(*(["docx"] * 9))
+
+        def read(url):
+            if url != hits[-1]["url"]:
+                raise TimeoutError
+            return self.raw_doc("reachable")
+
+        self.backend.read_document = read
+        for expected in (False, False, True):
+            self.c.close()
+            self.c = Connector(self.backend, Store(os.path.join(self.dir.name, "x.db")), self.hub)
+            self.addCleanup(self.c.close)
+            self.c._signed_in = True
+            self.c._account_id = ME
+            items = self.c.items_list({})["items"]
+            self.assertEqual(items[8].get("content"), "reachable" if expected else None)
+
     def test_doc_body_rotation_and_rate_limit(self):
         from larkx_persona.docs import DocError
         self.doc_hits(*(["docx"] * 6))
