@@ -1,5 +1,5 @@
 // Pure runtime projection for `core/files.preview-toolbar` (#28869 Phase 3-a3 + Phase 5-2).
-// Reconciles all nine server-recommended file preview toolbar entries against `usePublicUIPlacements`
+// Reconciles all ten server-recommended file preview toolbar entries against `usePublicUIPlacements`
 // under Option A per-client scopes (`web:regular` / `web:compact`) with zero-disturbance bundled fallback.
 import type { PublicPlacements } from "../../../lib/ui-placements-client";
 import type { UIPlacementFormFactor } from "../../../lib/ui-placements-projection";
@@ -22,6 +22,7 @@ export const FILE_PREVIEW_HISTORY = "core/files.preview-history" satisfies WebUI
 export const FILE_PREVIEW_PORT = "core/files.preview-port" satisfies WebUIPlacementEntryID;
 export const FILE_ARCHIVE_ENTRY_DOWNLOAD = "core/files.archive-entry-download" satisfies WebUIPlacementEntryID;
 export const FILE_ARCHIVE_FILTER = "core/files.archive-filter" satisfies WebUIPlacementEntryID;
+export const FILE_PREVIEW_SIGNINS = "core/files.preview-signins" satisfies WebUIPlacementEntryID;
 
 export const filePreviewToolbarPlacementBinding = {
   region: FILE_PREVIEW_TOOLBAR_REGION,
@@ -35,6 +36,7 @@ export const filePreviewToolbarPlacementBinding = {
     [FILE_PREVIEW_PORT]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [FILE_ARCHIVE_ENTRY_DOWNLOAD]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [FILE_ARCHIVE_FILTER]: { defaultVisibility: "pinned" as UIPlacementVisibility },
+    [FILE_PREVIEW_SIGNINS]: { defaultVisibility: "hidden" as UIPlacementVisibility },
   },
 } as const;
 
@@ -70,6 +72,7 @@ const BUNDLED_PINNED: readonly FileViewHeaderEntryID[] = [
 const BUNDLED_HIDDEN: ReadonlySet<FilePreviewToolbarEntryID> = new Set([
   FILE_PREVIEW_RELOAD,
   FILE_PREVIEW_HISTORY,
+  FILE_PREVIEW_SIGNINS,
 ]);
 
 const BUNDLED_VISIBILITY: Readonly<Record<FilePreviewToolbarEntryID, UIPlacementVisibility>> = {
@@ -82,6 +85,7 @@ const BUNDLED_VISIBILITY: Readonly<Record<FilePreviewToolbarEntryID, UIPlacement
   [FILE_PREVIEW_PORT]: "pinned",
   [FILE_ARCHIVE_ENTRY_DOWNLOAD]: "pinned",
   [FILE_ARCHIVE_FILTER]: "pinned",
+  [FILE_PREVIEW_SIGNINS]: "hidden",
 };
 
 export interface ProjectedFilePreviewToolbar {
@@ -99,6 +103,12 @@ export interface ProjectedFilePreviewToolbar {
   archiveEntryDownload: UIPlacementVisibility;
   /** Effective visibility for ArchiveView entry filter input (`core/files.archive-filter`). */
   archiveFilter: UIPlacementVisibility;
+  /** Effective visibility for the remote URL preview sign-ins shortcut (`core/files.preview-signins`). */
+  previewSignins: UIPlacementVisibility;
+  /** Positive gate for the pinned remote URL preview sign-ins shortcut; false unless a user pins it. */
+  showPreviewSignins: boolean;
+  /** Positive gate for the overflow-menu remote URL preview sign-ins shortcut; true only when moved to more. */
+  showPreviewSigninsMore: boolean;
   /** Effective exposure cap when provided by the layout bucket. */
   limit?: number;
 }
@@ -111,6 +121,9 @@ const BUNDLED_RESULT: ProjectedFilePreviewToolbar = {
   previewPort: "pinned",
   archiveEntryDownload: "pinned",
   archiveFilter: "pinned",
+  previewSignins: "hidden",
+  showPreviewSignins: false,
+  showPreviewSigninsMore: false,
 };
 
 export function releasedFilePreviewToolbarSpec(): ReleasedRegionSpec<FilePreviewToolbarEntryID> {
@@ -159,6 +172,7 @@ export function projectFilePreviewToolbar(
   const previewPort = liveTail.get(FILE_PREVIEW_PORT) ?? "pinned";
   const archiveEntryDownload = liveTail.get(FILE_ARCHIVE_ENTRY_DOWNLOAD) ?? "pinned";
   const archiveFilter = liveTail.get(FILE_ARCHIVE_FILTER) ?? "pinned";
+  const previewSignins = liveTail.get(FILE_PREVIEW_SIGNINS) ?? "hidden";
 
   const pinnedSet = new Set<FileViewHeaderEntryID>(pinned);
   const moreSet = new Set<FileViewHeaderEntryID>(more);
@@ -172,6 +186,7 @@ export function projectFilePreviewToolbar(
     [FILE_PREVIEW_PORT]: previewPort,
     [FILE_ARCHIVE_ENTRY_DOWNLOAD]: archiveEntryDownload,
     [FILE_ARCHIVE_FILTER]: archiveFilter,
+    [FILE_PREVIEW_SIGNINS]: previewSignins,
   };
 
   const hidden = new Set<FilePreviewToolbarEntryID>();
@@ -181,6 +196,7 @@ export function projectFilePreviewToolbar(
   if (previewPort === "hidden") hidden.add(FILE_PREVIEW_PORT);
   if (archiveEntryDownload === "hidden") hidden.add(FILE_ARCHIVE_ENTRY_DOWNLOAD);
   if (archiveFilter === "hidden") hidden.add(FILE_ARCHIVE_FILTER);
+  if (previewSignins === "hidden" && (resolved.fromServerResolved || resolved.adopted.has(FILE_PREVIEW_SIGNINS))) hidden.add(FILE_PREVIEW_SIGNINS);
   void liveHeader;
 
   return {
@@ -191,6 +207,9 @@ export function projectFilePreviewToolbar(
     previewPort,
     archiveEntryDownload,
     archiveFilter,
+    previewSignins,
+    showPreviewSignins: (liveTail.get(FILE_PREVIEW_SIGNINS) ?? "hidden") === "pinned",
+    showPreviewSigninsMore: (liveTail.get(FILE_PREVIEW_SIGNINS) ?? "hidden") === "more",
     limit: resolved.limit,
   };
 }

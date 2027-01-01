@@ -84,7 +84,9 @@ func (r slotPageRoutines) Grant(context.Context, string, string, string, string,
 	return &db.AssistantPageRow{ID: r.id, OwnerKind: db.AssistantPageOwnerMain}, "server", "slot-run", "run-1", nil
 }
 
-func (h slotHost) PageRoutines() PageRoutines { return slotPageRoutines{id: h.id} }
+func (h slotHost) newComponent() *Component {
+	return New(h, WithPageRoutines(func() PageRoutines { return slotPageRoutines{id: h.id} }))
+}
 
 type refreshSlotHost struct {
 	slotHost
@@ -92,7 +94,12 @@ type refreshSlotHost struct {
 	stopped chan struct{}
 }
 
-func (host refreshSlotHost) Schedule() ScheduleRefresh { return host }
+func (host refreshSlotHost) newComponent() *Component {
+	return New(host,
+		WithPageRoutines(func() PageRoutines { return slotPageRoutines{id: host.id} }),
+		WithSchedule(func() ScheduleRefresh { return host }),
+	)
+}
 
 func (host refreshSlotHost) RunTaskNow(context.Context, string, time.Time) (proto.Session, error) {
 	return proto.Session{MachineID: "server", SessionID: "slot-run"}, nil
@@ -117,7 +124,7 @@ func TestPageSlotManualRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner := refreshSlotHost{slotHost{host, id}, make(chan struct{}, 2), make(chan struct{}, 2)}
-	service := New(runner)
+	service := runner.newComponent()
 	defer service.cancelPageRefresh(id)
 	wait := func(signal chan struct{}) {
 		t.Helper()
@@ -151,7 +158,7 @@ func TestPageSlotManualRefresh(t *testing.T) {
 		if state, _, _, ok := service.PageRefreshOf(id); ok {
 			t.Fatalf("active refresh: %s", state)
 		}
-		if state := New(runner).pageRefreshStatusFor(current, nil, nil, time.Now()); state != "" {
+		if state := runner.newComponent().pageRefreshStatusFor(current, nil, nil, time.Now()); state != "" {
 			t.Fatalf("after restart: %s", state)
 		}
 	}
@@ -201,7 +208,7 @@ func TestPageSlotOwnerControls(t *testing.T) {
 	if _, _, err := database.BindAssistantPageRoutine(ctx, id, "routine", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	service := New(slotHost{host, id})
+	service := (slotHost{host, id}).newComponent()
 	call := func(fields map[string]any) (string, error) {
 		return service.ToolPage(ctx, "server", "slot-run", PageJSON(fields))
 	}

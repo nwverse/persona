@@ -366,6 +366,36 @@ class AppleModuleRefsTests(unittest.TestCase):
             if 'Packages' not in path.parts and uses.search(code):
                 self.assertRegex(code, r'(?m)^import PersonaChat\s*$', path)
 
+    def test_design_metrics_are_a_standard_library_leaf(self):
+        package = ROOT / 'apple/Packages/PersonaDesign'
+        manifest = (package / 'Package.swift').read_text()
+        self.assertNotRegex(blank(manifest), r'\.\s*(?:package|binaryTarget|systemLibrary|plugin)\s*\(')
+        self.assertNotRegex(blank(manifest), r'\.\s*target\s*\([^)]*\b(?:dependencies|resources)\s*:')
+        targets = parse_manifest(str(package), 'Package.swift', manifest)
+        self.assertEqual({t.name: t.deps for t in targets}, {'PersonaDesign': [], 'PersonaDesignTests': ['PersonaDesign']})
+        scanned = set(swift_files())
+        for source in (package / 'Sources').rglob('*.swift'):
+            self.assertIn(source.relative_to(ROOT), scanned)
+            code = blank(source.read_text())
+            self.assertNotRegex(code, r'\bimport\s+(?!Swift\b)|@_exported\b', source)
+            self.assertNotRegex(code, r'\b(?:AppModel|Theme|AppStyle|StyleSpec)\b|\.(?:shared|current)\b', source)
+
+    def test_only_the_sidebar_adapter_imports_design(self):
+        uses = re.compile(r'\b(?:SidebarMetrics|PersonaDesign)\b')
+        consumers = set()
+        for path in swift_files():
+            if 'PersonaDesign' in path.parts:
+                continue
+            text = (ROOT / path).read_text()
+            if not uses.search(text):
+                continue
+            code = blank(text)
+            if uses.search(code):
+                self.assertIn('import PersonaDesign', code.splitlines(), path)
+                self.assertNotRegex(code, r'@_exported\b', path)
+                consumers.add(path.as_posix())
+        self.assertEqual(consumers, {'apple/Shared/Design/SidebarMetrics.swift'})
+
     def test_every_module_directory_exists_and_declares_types(self):
         syms = symbols(list(swift_files()))
         for module, dirs in MODULES.items():

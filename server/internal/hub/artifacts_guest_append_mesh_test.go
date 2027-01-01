@@ -116,7 +116,7 @@ func newArtifactStateMeshFixture(t *testing.T) *artifactStateMeshFixture {
 			"asst-entry-1": {MachineID: "machine-entry", SessionID: "asst-entry-1", Title: "Main Chat", Assistant: true},
 		},
 	}
-	p := webpublishadapt.NewPort(host)
+	p := webpublishadapt.NewPort(host, host.portOptions()...)
 	portMu.Lock()
 	port = p
 	portMu.Unlock()

@@ -3,7 +3,7 @@
 // is absent by default and shows, with its count, once the switch is on. The saved messages are not touched by it.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
@@ -14,6 +14,7 @@ import { getState, reset } from "../lib/store";
 import { setStarredEnabled, setStarredSummary, starredEnabled } from "../lib/starred-summary";
 import { initI18n } from "../i18n";
 import { Sidebar } from "./shell/navigation/Sidebar";
+import { loadSidebarParts } from "../test/sidebar-parts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -23,6 +24,8 @@ const flush = async () => {
   for (let i = 0; i < 5; i++) await act(async () => { await Promise.resolve(); });
 };
 const starredLink = () => host.querySelector<HTMLAnchorElement>('a[href="/starred"]');
+
+beforeAll(loadSidebarParts, 60_000);
 
 beforeEach(async () => {
   localStorage.clear();

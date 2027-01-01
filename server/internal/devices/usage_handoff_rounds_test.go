@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -46,9 +47,9 @@ func TestTaskOutcomesHandoffRoundMatching(t *testing.T) {
 	]`
 	st := &fakeTaskStore{
 		enabled: true,
-		buckets: []db.UsageBucketRow{{MachineID: "m1", Ts: base, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/h",
+		buckets: []usagestore.UsageBucketRow{{MachineID: "m1", Ts: base, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/h",
 			Input: 100, Output: 10, Requests: 1}},
-		shards: []db.UsageSessionShardRow{{MachineID: "m1", Ts: base, Model: "m", Agent: "claude", Dir: "~/work/h", SessionID: "s1",
+		shards: []usagestore.UsageSessionShardRow{{MachineID: "m1", Ts: base, Model: "m", Agent: "claude", Dir: "~/work/h", SessionID: "s1",
 			Input: 100, Output: 10, Requests: 1}},
 		agents: []db.TodoAgentRow{{TodoID: "h1", MachineID: "m1", SessionID: "s1", LinkedAt: link}},
 		todos:  []db.TodoRow{{ID: "h1", CreatedAt: link, DoneAt: ptrTime(base.Add(3 * time.Hour)), DoneBy: db.DoneByReview}},
@@ -114,8 +115,8 @@ func TestTaskOutcomesHandoffAmbiguousPairingUnknown(t *testing.T) {
 	reviews := `[{"at":"2026-12-16T11:30:00Z","verdict":"accepted"}]`
 	st := &fakeTaskStore{
 		enabled: true,
-		buckets: []db.UsageBucketRow{{MachineID: "m1", Ts: base, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/a", Input: 1, Output: 1, Requests: 1}},
-		shards:  []db.UsageSessionShardRow{{MachineID: "m1", Ts: base, Model: "m", Agent: "claude", Dir: "~/work/a", SessionID: "s1", Input: 1, Output: 1, Requests: 1}},
+		buckets: []usagestore.UsageBucketRow{{MachineID: "m1", Ts: base, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/a", Input: 1, Output: 1, Requests: 1}},
+		shards:  []usagestore.UsageSessionShardRow{{MachineID: "m1", Ts: base, Model: "m", Agent: "claude", Dir: "~/work/a", SessionID: "s1", Input: 1, Output: 1, Requests: 1}},
 		agents:  []db.TodoAgentRow{{TodoID: "amb", MachineID: "m1", SessionID: "s1", LinkedAt: link}},
 		todos:   []db.TodoRow{{ID: "amb", CreatedAt: link, DoneAt: ptrTime(base.Add(time.Hour)), DoneBy: db.DoneByReview}},
 		sup:     []db.TodoSupervisionRow{{TodoID: "amb", State: "accepted", Reviews: json.RawMessage(reviews)}},
@@ -162,9 +163,9 @@ func TestTaskOutcomesHandoffRoundAnchorAndBounds(t *testing.T) {
 	mkStore := func(reviews string, events []db.WorkEvent) *fakeTaskStore {
 		return &fakeTaskStore{
 			enabled: true,
-			buckets: []db.UsageBucketRow{{MachineID: "m1", Ts: minute, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/r",
+			buckets: []usagestore.UsageBucketRow{{MachineID: "m1", Ts: minute, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/r",
 				Input: 10, Output: 5, Requests: 1}},
-			shards: []db.UsageSessionShardRow{{MachineID: "m1", Ts: minute, Model: "m", Agent: "claude", Dir: "~/work/r", SessionID: "s1",
+			shards: []usagestore.UsageSessionShardRow{{MachineID: "m1", Ts: minute, Model: "m", Agent: "claude", Dir: "~/work/r", SessionID: "s1",
 				Input: 10, Output: 5, Requests: 1}},
 			agents:          []db.TodoAgentRow{{TodoID: "r1", MachineID: "m1", SessionID: "s1", LinkedAt: link}},
 			todos:           []db.TodoRow{{ID: "r1", CreatedAt: link}},
@@ -249,9 +250,9 @@ func TestTaskOutcomesHandoffCrossWindowCycleReset(t *testing.T) {
 	mk := func(reviews string, todo db.TodoRow, events []db.WorkEvent) *fakeTaskStore {
 		return &fakeTaskStore{
 			enabled: true,
-			buckets: []db.UsageBucketRow{{MachineID: "m1", Ts: minute, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/c",
+			buckets: []usagestore.UsageBucketRow{{MachineID: "m1", Ts: minute, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/c",
 				Input: 10, Output: 5, Requests: 1}},
-			shards: []db.UsageSessionShardRow{{MachineID: "m1", Ts: minute, Model: "m", Agent: "claude", Dir: "~/work/c", SessionID: "s1",
+			shards: []usagestore.UsageSessionShardRow{{MachineID: "m1", Ts: minute, Model: "m", Agent: "claude", Dir: "~/work/c", SessionID: "s1",
 				Input: 10, Output: 5, Requests: 1}},
 			agents:          []db.TodoAgentRow{{TodoID: "c1", MachineID: "m1", SessionID: "s1", LinkedAt: link}},
 			todos:           []db.TodoRow{todo},
@@ -329,9 +330,9 @@ func TestTaskOutcomesHandoffTriggerSameTimestampConflictUnknown(t *testing.T) {
 	minute := time.Date(2026, 12, 16, 10, 5, 0, 0, time.UTC)
 	st := &fakeTaskStore{
 		enabled: true,
-		buckets: []db.UsageBucketRow{{MachineID: "m1", Ts: minute, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/t",
+		buckets: []usagestore.UsageBucketRow{{MachineID: "m1", Ts: minute, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/t",
 			Input: 1, Output: 1, Requests: 1}},
-		shards: []db.UsageSessionShardRow{{MachineID: "m1", Ts: minute, Model: "m", Agent: "claude", Dir: "~/work/t", SessionID: "s1",
+		shards: []usagestore.UsageSessionShardRow{{MachineID: "m1", Ts: minute, Model: "m", Agent: "claude", Dir: "~/work/t", SessionID: "s1",
 			Input: 1, Output: 1, Requests: 1}},
 		agents: []db.TodoAgentRow{{TodoID: "t1", MachineID: "m1", SessionID: "s1", LinkedAt: link}},
 		todos:  []db.TodoRow{{ID: "t1", CreatedAt: link}},
@@ -369,9 +370,9 @@ func TestTaskOutcomesEmptySupervisionRowKeepsCountsZeroButFirstPassNull(t *testi
 	link := base.Add(-30 * time.Minute)
 	st := &fakeTaskStore{
 		enabled: true,
-		buckets: []db.UsageBucketRow{{MachineID: "m1", Ts: base, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/e",
+		buckets: []usagestore.UsageBucketRow{{MachineID: "m1", Ts: base, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/e",
 			Input: 1, Output: 1, Requests: 1}},
-		shards: []db.UsageSessionShardRow{{MachineID: "m1", Ts: base, Model: "m", Agent: "claude", Dir: "~/work/e", SessionID: "s1",
+		shards: []usagestore.UsageSessionShardRow{{MachineID: "m1", Ts: base, Model: "m", Agent: "claude", Dir: "~/work/e", SessionID: "s1",
 			Input: 1, Output: 1, Requests: 1}},
 		agents: []db.TodoAgentRow{{TodoID: "e1", MachineID: "m1", SessionID: "s1", LinkedAt: link}},
 		todos:  []db.TodoRow{{ID: "e1", CreatedAt: link}},
@@ -420,9 +421,9 @@ func TestTaskOutcomesCrossWindowFirstDispatch(t *testing.T) {
 
 	st := &fakeTaskStore{
 		enabled: true,
-		buckets: []db.UsageBucketRow{{MachineID: "m1", Ts: minute, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/cw",
+		buckets: []usagestore.UsageBucketRow{{MachineID: "m1", Ts: minute, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/cw",
 			Input: 10, Output: 5, Requests: 1}},
-		shards: []db.UsageSessionShardRow{{MachineID: "m1", Ts: minute, Model: "m", Agent: "claude", Dir: "~/work/cw", SessionID: "s1",
+		shards: []usagestore.UsageSessionShardRow{{MachineID: "m1", Ts: minute, Model: "m", Agent: "claude", Dir: "~/work/cw", SessionID: "s1",
 			Input: 10, Output: 5, Requests: 1}},
 		agents: []db.TodoAgentRow{{TodoID: "cw", MachineID: "m1", SessionID: "s1", LinkedAt: firstDispatch}},
 		todos:  []db.TodoRow{{ID: "cw", CreatedAt: firstDispatch, DoneAt: &delivered, DoneBy: db.DoneByReview}},

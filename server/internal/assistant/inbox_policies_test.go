@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
@@ -41,7 +42,7 @@ func TestPolicyFromAnItem(t *testing.T) {
 	h.Service.inbox.look().Items()["a"] = a
 	handled := groupItem("h", "f1", "u3", record.TierAction)
 	handled.Agent = &record.InboxAgent{State: record.AgentRunning, SessionID: "s1"}
-	handled.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingWaiting}
+	handled.Handling = &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingWaiting}
 	h.Service.inbox.look().Items()["h"] = handled
 	other := groupItem("o", "f2", "u2", record.TierAction)
 	h.Service.inbox.look().Items()["o"] = other

@@ -316,6 +316,7 @@ go server/internal/assistant/inbox/ledger/ledgertest core
 go server/internal/assistant/inbox/organize core
 go server/internal/assistant/inbox/placement core
 go server/internal/assistant/inbox/record core
+go server/internal/assistant/inbox/replyflow core
 go server/internal/assistant/inboxage core
 go server/internal/assistant/inboxfollow core
 go server/internal/assistant/inboxfollow/inboxfollowadapt core
@@ -364,11 +365,18 @@ go server/internal/assistant/launcherlist core
 go server/internal/assistant/launch/launchadapt core
 go server/internal/assistant/launch/launchtest core
 go server/internal/assistant/freshness core
+go server/internal/assistant/inbox/assist/autostart core
+go server/internal/assistant/inbox/assist/draft core
+go server/internal/assistant/inbox/assist/confirm core
 go server/internal/assistant/inbox/assist/access core
 go server/internal/assistant/inbox/assist/post core
 go server/internal/assistant/inbox/assist/senders core
 go server/internal/assistant/inbox/assist core
+go server/internal/assistant/inbox/kbchat core
+go server/internal/assistant/inbox/workbench core
+go server/internal/assistant/inbox/assist/triage core
 go server/internal/assistant/inbox/source core
+go server/internal/assistant/inbox/suggestion core
 go server/internal/assistant/inboxautoagent core
 go server/internal/assistant/inboxautoagent/integration core
 go server/internal/assistant/inboxcontext core
@@ -801,8 +809,11 @@ go server/internal/devicecontrol core
 go server/internal/devices core
 go server/internal/devices/devicestest core
 go server/internal/devices/maintenance core
+go server/internal/devices/usagestore core
 go server/internal/devicewire core
 go server/internal/dialogwire core
+go server/internal/directionid core
+go server/internal/directionid/directionidadapt core
 go server/internal/domainkit/clock core
 go server/internal/domainkit/clock/clocktest core
 go server/internal/domainkit/defect core
@@ -855,6 +866,7 @@ go server/internal/extmgr/jobrelay core
 go server/internal/extmgr/jobrunner core
 go server/internal/extmgr/larkxdm core
 go server/internal/extmgr/mailhost core
+go server/internal/extmgr/marketseed core
 go server/internal/extmgr/memoryhost core
 go server/internal/extmgr/memoryrpc core
 go server/internal/extmgr/moduleslot core
@@ -1058,6 +1070,7 @@ go server/internal/node/agentexec/claude/ultracode core
 go server/internal/node/agentexec/codex core
 go server/internal/node/agentexec/codex/appdb core
 go server/internal/node/agentexec/codex/codexask core
+go server/internal/node/agentexec/codex/codexask/codexdialog core
 go server/internal/node/agentexec/codex/codexclaims core
 go server/internal/node/agentexec/codex/codexcache core
 go server/internal/node/agentexec/codex/codexdaemon core
@@ -1074,7 +1087,9 @@ go server/internal/node/agentexec/codex/codexresume core
 go server/internal/node/agentexec/codex/codexrewrite core
 go server/internal/node/agentexec/codex/codexspare core
 go server/internal/node/agentexec/codex/codexstart core
+go server/internal/node/agentexec/codex/codexstart/codexterminal core
 go server/internal/node/agentexec/codex/codextakeover core
+go server/internal/node/agentexec/codex/codextakeover/codexhandoff core
 go server/internal/node/agentexec/codex/codexwrapper core
 go server/internal/node/agentexec/codex/traex core
 go server/internal/node/agentexec/cursor core
@@ -1128,7 +1143,6 @@ go server/internal/node/codexapptest core
 go server/internal/node/codexapptest/integration core
 go server/internal/node/codexqueue core
 go server/internal/node/codexrewrite core
-go server/internal/node/codexspare core
 go server/internal/node/compactbeforeinput core
 go server/internal/node/compactliveness core
 go server/internal/node/computerport core
@@ -1236,6 +1250,7 @@ go server/internal/nodecmd core
 go server/internal/nodecmd/commandport core
 go server/internal/nodecmd/localrpc core
 go server/internal/nodegraph core
+go server/internal/nodegraph/pgstore core
 go server/internal/nodegraphwire core
 go server/internal/nodeproto core
 go server/internal/noderunner core
@@ -1382,6 +1397,7 @@ go server/internal/webpush core
 go server/internal/webpush/webpushtest core
 go server/internal/wireids core
 go server/internal/workflowbudget core
+go server/internal/workflowbudget/budgetstore core
 go server/internal/workspaceboard core
 go server/internal/workspaceboard/boardstore core
 go server/internal/workspaceboard/integration core
@@ -1453,6 +1469,7 @@ apple apple/Packages/PersonaAssistant core
 apple apple/Packages/PersonaChat core
 apple apple/Packages/PersonaClientInfo core
 apple apple/Packages/PersonaCore core
+apple apple/Packages/PersonaDesign core
 apple apple/Packages/PersonaInputKit core
 apple apple/Packages/PersonaIntegrations core
 apple apple/Packages/PersonaKit core

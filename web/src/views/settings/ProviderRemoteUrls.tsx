@@ -8,6 +8,8 @@ import {
   machineBaseUrlProblems,
   needsLoopbackRemoteHint,
   remoteBaseUrlProblem,
+  supportsHubRelay,
+  type HubRelayMode,
   type MachineBaseUrlRow,
   type ProviderForm,
 } from "../../lib/providers";
@@ -24,6 +26,7 @@ export function ProviderRemoteUrls({
   open,
   onToggle,
   tried,
+  hubRelayOn = false,
 }: {
   f: ProviderForm;
   setF: React.Dispatch<React.SetStateAction<ProviderForm>>;
@@ -32,6 +35,7 @@ export function ProviderRemoteUrls({
   open: boolean;
   onToggle: () => void;
   tried: boolean;
+  hubRelayOn?: boolean;
 }) {
   const showLoopbackHint = needsLoopbackRemoteHint(f);
   const configured = hasConfiguredRemoteBaseUrls(f);
@@ -79,6 +83,26 @@ export function ProviderRemoteUrls({
         onToggle={onToggle}
         badge={open ? undefined : configured ? t("settings-providerwizard.remote_urls_configured") : t("settings-providerwizard.remote_urls_optional")}
       >
+        {hubRelayOn && supportsHubRelay(f) && (
+          <div className="flex min-w-0 flex-col gap-1.5 rounded-card bg-surface p-3 shadow-btn" data-provider-field="hub_relay">
+            <label className="flex cursor-pointer items-start gap-2.5">
+              <input
+                type="checkbox"
+                className="mt-0.5 accent-[var(--accent)]"
+                data-testid="provider-hub-relay-toggle"
+                checked={f.hub_relay === "all" || f.hub_relay === "selected"}
+                onChange={(e) => {
+                  const next: HubRelayMode = e.target.checked ? "all" : "off";
+                  setF((x) => ({ ...x, hub_relay: next, hub_relay_machines: next === "off" ? [] : x.hub_relay_machines }));
+                }}
+              />
+              <span className="min-w-0 flex-1">
+                <span className="block text-label font-medium text-ink">{t("settings-providerwizard.hub_relay")}</span>
+                <span className="mt-0.5 block text-submeta leading-relaxed text-ink-3">{t("settings-providerwizard.hub_relay_hint")}</span>
+              </span>
+            </label>
+          </div>
+        )}
         <TextField
           field="remote_base_url"
           label={t("settings-providerwizard.remote_base_url")}

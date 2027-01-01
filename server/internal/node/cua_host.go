@@ -39,7 +39,7 @@ func (cuaHost) ScreenInput(ctx context.Context) *proto.ScreenInput { return pers
 func (cuaHost) PhoneScreen(ctx context.Context) *proto.PhoneScreen { return phoneScreenStatus(ctx) }
 func (cuaHost) ScreenSharing(ctx context.Context) bool             { return termhost.ScreenSharing(ctx) }
 func (cuaHost) AwakeOperated()                                     { awake.operated() }
-func (cuaHost) Clipboard(ctx context.Context, params json.RawMessage) (any, error) {
+func (cuaHost) Clipboard(ctx context.Context, params json.RawMessage) (proto.ComputerClipboardResult, error) {
 	return macClipboard(ctx, params)
 }
 func (cuaHost) LockScreen(ctx context.Context) error { return lockScreen(ctx) }

@@ -35,7 +35,9 @@ type OwnerReceiptStore interface {
 type OwnerReceipts struct {
 	byClientMsgID   map[string]string // client_msg_id -> content_digest
 	byItemID        map[string]string // item_id -> content_digest
+	textByClientMsg map[string]string // client_msg_id -> original owner-typed text
 	firstTurnDigest string
+	firstTurnText   string
 	hasFirstTurn    bool
 	// rows keeps every receipt in creation order with its timestamps, so a batch fallback matcher can run
 	// digest-and-time-window claims without mutating this lookup. The maps above keep their exact-match semantics.
@@ -72,6 +74,7 @@ func NewOwnerReceipts(rows []db.AssistantShareReceipt) OwnerReceipts {
 			if !out.hasFirstTurn {
 				out.hasFirstTurn = true
 				out.firstTurnDigest = r.ContentDigest
+				out.firstTurnText = r.OwnerTypedText
 			}
 			out.firstTurnRows = append(out.firstTurnRows, idx)
 		} else if r.ClientMsgID != "" {
@@ -85,6 +88,12 @@ func NewOwnerReceipts(rows []db.AssistantShareReceipt) OwnerReceipts {
 				out.clientRowIdx = map[string][]int{}
 			}
 			out.clientRowIdx[r.ClientMsgID] = append(out.clientRowIdx[r.ClientMsgID], idx)
+			if out.textByClientMsg == nil {
+				out.textByClientMsg = map[string]string{}
+			}
+			if _, exists := out.textByClientMsg[r.ClientMsgID]; !exists {
+				out.textByClientMsg[r.ClientMsgID] = r.OwnerTypedText
+			}
 		}
 		if key := canonicalItemID(r.ItemID); key != "" {
 			if out.byItemID == nil {
@@ -100,6 +109,20 @@ func NewOwnerReceipts(rows []db.AssistantShareReceipt) OwnerReceipts {
 		}
 	}
 	return out
+}
+
+// OwnerText returns the persisted original owner text for clientMsgID. The reserved first-turn key is accepted only
+// when allowFirstTurn is true, so a later turn cannot read the first turn's text.
+func (r OwnerReceipts) OwnerText(clientMsgID string, allowFirstTurn bool) string {
+	if clientMsgID != "" {
+		if text, ok := r.textByClientMsg[clientMsgID]; ok {
+			return text
+		}
+	}
+	if allowFirstTurn {
+		return r.firstTurnText
+	}
+	return ""
 }
 
 // LoadOwnerReceipts loads persisted write-once owner receipts for conversation (machine, session), including any

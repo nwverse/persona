@@ -231,6 +231,34 @@ it("opens the card for Allow on every outward card, complete or not, and keeps D
   });
 });
 
+it("opens the card for Allow on any card declaring an outbound review state, even a complete external operation, and keeps Deny quick", async () => {
+  withOutwardConfirmationOff(() => {
+    const plain: Interaction = {
+      ...perm, id: "p_external_plain", tool_name: "monday_create_item",
+      summary: "Create item in board 7\nTitle: Ship the release",
+    };
+    // Without the declaration and with confirmation off this card would still allow from the notification; the
+    // declared state alone is what holds Allow back.
+    expect(planClick(note("allow", plain.id), [plain], Date.now())).toEqual({ ix: plain, allow: true, body: allowBody() });
+    for (const outbound_review_state of [
+      "external_operation_complete", "external_operation_incomplete", "opaque_agent_proxy", "unknown", "vendor_future", null,
+    ]) {
+      const ix: Interaction = { ...plain, id: `p_external_${String(outbound_review_state)}`, outbound_review_state };
+      expect(planClick(note("allow", ix.id), [ix], Date.now())).toBeUndefined();
+      expect(planClick(note("deny", ix.id), [ix], Date.now())).toEqual({ ix, allow: false, body: denyBody() });
+    }
+  });
+  const declared: Interaction = {
+    ...perm, id: "p_external_complete", tool_name: "monday_create_item",
+    summary: "Create item in board 7\nTitle: Ship the release", outbound_review_state: "external_operation_complete",
+  };
+  interactions = [declared];
+  answerCard.mockClear();
+  const port = deliver(note("allow", declared.id));
+  expect(port.postMessage).toHaveBeenCalledWith(false);
+  expect(answerCard).not.toHaveBeenCalled();
+});
+
 it("keeps notification Allow fail-closed for connector and proxy writes without a canonical preview", async () => {
   for (const tool_name of [
     "personaphone_run_task", "personaphone_steer_task", "chatgpt_write", "cursorcloud_launch",

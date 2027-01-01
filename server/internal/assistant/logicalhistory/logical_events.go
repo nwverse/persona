@@ -76,7 +76,8 @@ func (s *Component) NodeEvent(machine, event string, raw json.RawMessage) bool {
 		// Capture the list on the device worker, but leave all database reads
 		// and projections to the same FIFO as revisions and channel progress.
 		s.logical.index.InvalidateCoalesced()
-		s.logical.projCache.Invalidate()
+		// Physical versions already cover this machine and dependent roots.
+		// Only structural changes invalidate every projected list.
 		e := s.captureSessionListEvent(machine, time.Now())
 		s.events.put(orderedTask{list: &e, run: func() { s.projectSessionLists(e) }})
 		return false
@@ -266,7 +267,7 @@ func (s *Component) eventSessions(event sessionListEvent, rows []db.LogicalConve
 			event.byID[event.list[i].SessionID] = i
 		}
 		return func(root string) ([]proto.Session, bool) {
-			list, known, _, _, _ := d.projectSessionsStateFromPhysical(nil, root, &event, rows, index, nil)
+			list, known, _, _, _ := d.projectSessionsStateFromPhysical(nil, root, &event, rows, index, nil, nil)
 			return list, known
 		}
 	}

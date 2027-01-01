@@ -60,13 +60,23 @@ func TestRetiredImportOfficialAdoption(t *testing.T) {
 			}
 			pv, err := r.PreviewMarket(ctx, market, record.ID, entry, "")
 			mustImport(t, err)
-			p, err := r.AutoAdoptPlan(ctx, pv.ID, pv.Digest, "automatic")
 			if version == "disabled" {
-				if !errors.Is(err, extension.ErrIdentity) || importSnapshot(t, d) != saved {
+				if _, err := r.AutoAdoptPlan(ctx, pv.ID, pv.Digest, "automatic"); !errors.Is(err, extension.ErrIdentity) || importSnapshot(t, d) != saved {
 					t.Fatalf("disabled row changed: %v", err)
 				}
 				return
 			}
+			// The published successor declares MCP tools the retired 1.0.0 built-in
+			// never offered, so the unattended path fails closed until the owner
+			// confirms the new consent dimensions. The owner-confirmed install
+			// still continues the predecessor generation and its imported data.
+			if _, err := r.AutoAdoptPlan(ctx, pv.ID, pv.Digest, "automatic"); !errors.Is(err, extension.ErrIdentity) {
+				t.Fatalf("automatic adoption accepted newly added tools: %v", err)
+			}
+			if importSnapshot(t, d) != saved {
+				t.Fatal("refused automatic adoption changed the imported row")
+			}
+			p, err := r.InstallPlan(ctx, pv.ID, pv.Digest, nil, "owner")
 			mustImport(t, err)
 			if !p.Record.VerifiedLegacyDataOwner() || !p.Record.InstalledAt.Equal(orphan.Record.InstalledAt) {
 				t.Fatal("official package lost the original generation")

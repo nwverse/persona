@@ -42,14 +42,7 @@ func (t PlanTask) startWithoutReplay() bool {
 }
 
 func (s *Service) gatewayPool(ctx context.Context, launcher string) (models.GatewayQuotaPool, bool) {
-	cfg := s.admissionSettings(ctx)
-	if cfg.Enabled != nil && !*cfg.Enabled {
-		return models.GatewayQuotaPool{}, false
-	}
-	if group, ok := models.LauncherGroupOf(cfg.LauncherGroups, launcher); ok && group.QuotaPool != nil && group.QuotaPool.Valid() {
-		return *group.QuotaPool, true // an admission group's own pool wins over its channel's
-	}
-	return s.models().ChannelQuotaOf(ctx, launcher)
+	return s.models().GatewayPool(ctx, launcher)
 }
 
 // deferGatewayStart runs for the first background launch only. When quota
