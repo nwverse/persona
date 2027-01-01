@@ -28,7 +28,7 @@ task/supervisionpolicy 20   # embeds nothing
 feed                  19   # embeds platform.Base
 approvaldurable       18   # embeds platform.Base
 autofresh             4    # embeds platform.Base
-externalsources       18   # embeds platform.Base, platform.Request
+externalsources       10   # embeds platform.Base, platform.Request
 urgentcall            7    # embeds platform.Base, platform.Routes
 sessionreview         16   # embeds platform.Base, platform.Routes
 machinehandoff        16   # embeds nothing
