@@ -351,10 +351,11 @@ func (a *app) proposalPage(t tr, s page) *wire.View {
 	if p == nil {
 		return &wire.View{Title: "不见了", Sections: []wire.Section{{Items: []wire.Component{{Type: wire.ComponentEmpty, Title: "这条提议不见了"}}}}}
 	}
-	v := &wire.View{Title: curate.ProposalKinds[p.Kind].Title}
+	kindTitle := proposalKindTitle(t, p.Kind)
+	v := &wire.View{Title: kindTitle}
 	title := short(p.Title, 1900)
 	if title == "" {
-		title = curate.ProposalKinds[p.Kind].Title
+		title = kindTitle
 	}
 	info := []wire.Component{text(title)}
 	if p.Detail != "" {
@@ -889,6 +890,25 @@ func (a *app) health(ctx context.Context, r *ext.UIRequest) (*wire.View, error) 
 		row(t.s("已删除的记忆", "Deleted memories"), t.s("搜索并恢复删掉的条目", "Find and restore deleted entries"), nil,
 			open("open:deleted", t.s("已删除的记忆", "Deleted memories"), page{Tab: tabFacets, Show: "deleted"})),
 	}})
+	v.Sections = append(v.Sections, wire.Section{Items: []wire.Component{
+		button(t.s("现在跑一次日级（昨天）", "Run yesterday's daily pass now"), "run-daily", ""),
+		button(t.s("现在跑一次周级（上周）", "Run last week's weekly pass now"), "run-weekly", ""),
+	}})
+	a.mu.Lock()
+	trial, failed := a.lastTrial, a.lastErr
+	a.mu.Unlock()
+	trialItems := []wire.Component{
+		{Type: wire.ComponentField, Name: "day", Label: t.s("哪天", "Day"), Kind: wire.FieldKindDate, Placeholder: t.s("空着就是昨天", "Defaults to yesterday")},
+		{Type: wire.ComponentButton, Title: t.s("试跑这一天", "Trial this day"), Action: &wire.Action{ID: "trial-daily", Submit: true}},
+	}
+	if trial != "" {
+		trialItems = append(trialItems, secondary(trial))
+	}
+	if strings.HasPrefix(failed, "试跑") {
+		trialItems = append(trialItems, secondary(failed))
+	}
+	v.Sections = append(v.Sections, wire.Section{Title: t.s("试跑", "Trial run"),
+		Footer: t.s("用你给这个扩展选的模型跑一天，不写知识库、不保存结果。", "Run one day with the selected model without writing to the knowledge base or saving results."), Items: trialItems})
 	if snap := c.Live.Snapshot(); snap != nil && snap.Daily != nil && len(snap.Daily.Refusals) > 0 {
 		v.Sections = append(v.Sections, refusalSections(snap.Daily)...)
 	}
@@ -913,12 +933,12 @@ func (a *app) healthAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionR
 	switch r.Action {
 	case "run-daily":
 		if a.backgroundPaused() {
-			return &wire.ActionResult{Toast: "后台定时调度已暂停（pause_background），请先在设置中关闭后再运行"}, nil
+			return &wire.ActionResult{Toast: "自动整理现在暂停着，请先在设置里恢复后再运行"}, nil
 		}
 		ok = a.start(context.WithoutCancel(ctx), "daily", now.AddDate(0, 0, -1).Format("2006-01-02"))
 	case "run-weekly":
 		if a.backgroundPaused() {
-			return &wire.ActionResult{Toast: "后台定时调度已暂停（pause_background），请先在设置中关闭后再运行"}, nil
+			return &wire.ActionResult{Toast: "自动整理现在暂停着，请先在设置里恢复后再运行"}, nil
 		}
 		ok = a.start(context.WithoutCancel(ctx), "weekly", curate.ISOWeek(now.AddDate(0, 0, -7).Format("2006-01-02")))
 	case "trial-daily": // a day's pass that changes nothing (dryrun_hub.go); values.day, default yesterday

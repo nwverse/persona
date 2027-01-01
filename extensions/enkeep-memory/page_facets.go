@@ -388,7 +388,10 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 	ev := entryEvidence(st, e)
 	superseded := curate.SupersededByID(e)
 	invalid := e.ValidTo != "" || superseded != ""
-	info := []wire.Component{text(e.Shown())}
+	info := []wire.Component{}
+	for _, part := range chunks(e.Shown(), 1900) {
+		info = append(info, text(part))
+	}
 	if state.Edit {
 		info = append(info, wire.Component{Type: wire.ComponentField, Name: "text", Label: t.s("修改正文", "Edit text"), Kind: wire.FieldKindMultiline, Value: e.Shown()})
 	}

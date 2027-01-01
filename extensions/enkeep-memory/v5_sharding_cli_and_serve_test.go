@@ -476,7 +476,7 @@ func TestV5Sharding_ServeReadEquivalenceAndAsyncUpgrade(t *testing.T) {
 		t.Fatalf("entryPage returned empty view")
 	}
 	rawView, _ := json.Marshal(v)
-	if !strings.Contains(string(rawView), "Split unrelated edits") || !strings.Contains(string(rawView), "Separate mechanical edits") || !strings.Contains(string(rawView), "3 active days") {
+	if !strings.Contains(string(rawView), "Split unrelated edits") || !strings.Contains(string(rawView), "Separate mechanical edits") || !strings.Contains(string(rawView), "2026-12-01 → 2026-12-10") {
 		t.Fatalf("entryPage missing hydrated serve cold fields: %s", string(rawView))
 	}
 	if snap.Entries["ent-work-01"].ActiveDays != nil || snap.Entries["ent-work-01"].Impact.Action != "" {

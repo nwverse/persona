@@ -339,9 +339,20 @@ func batchChoiceLabel(t tr, p *store.Proposal) string {
 	return clipRunes(label, 160)
 }
 
+func proposalKindTitle(t tr, kind string) string {
+	if title := curate.ProposalKinds[kind].Title; title != "" {
+		return title
+	}
+	return t.s("记忆建议", "Memory suggestion")
+}
+
 // batchConfirmSub is the full detail line on a confirmation row.
 func batchConfirmSub(t tr, p *store.Proposal) string {
-	parts := []string{curate.ProposalKinds[p.Kind].Title}
+	parts := []string{}
+	if title := short(p.Title, 160); title != "" {
+		parts = append(parts, title)
+	}
+	parts = append(parts, proposalKindTitle(t, p.Kind))
 	if target := strings.TrimSpace(proposalWriteTarget(p)); target != "" {
 		parts = append(parts, target)
 	}
@@ -712,9 +723,9 @@ func (a *app) reviewGroupSections(t tr, g reviewGroups, group string, s page, ve
 	for _, p := range pageItems {
 		title := short(p.Title, 60)
 		if title == "" {
-			title = curate.ProposalKinds[p.Kind].Title
+			title = proposalKindTitle(t, p.Kind)
 		}
-		label := curate.ProposalKinds[p.Kind].Title
+		label := proposalKindTitle(t, p.Kind)
 		status := statusLabel[p.Status]
 		if group == reviewPriority {
 			status = t.s("待确认", "Pending")

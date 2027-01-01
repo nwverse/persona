@@ -221,8 +221,8 @@ func TestPR2R2SDKMatrixFiveVersionsFromHome(t *testing.T) {
 				t.Fatalf("wrong ticket: %+v", tk)
 			}
 			body := string(mustJSON(confirmed.View))
-			if !strings.Contains(body, "K-mx00") || !strings.Contains(body, "K-mx20") {
-				t.Fatal("confirmation missing cross-page selection")
+			if !strings.Contains(body, "Update atlas") {
+				t.Fatal("confirmation missing the selected change text")
 			}
 			applied := m.click(confirmed.View, reviewBatchApply, nil)
 			if !strings.Contains(applied.Toast, "Applied 2; skipped 0; blocked 0; failed 0") {

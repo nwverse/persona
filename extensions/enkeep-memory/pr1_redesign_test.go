@@ -445,8 +445,8 @@ func TestPR1PriorityOnlyMarksDisplayedProposals(t *testing.T) {
 	if st.Proposal("K-risk-000").Shown != "" {
 		t.Fatal("home started expiry")
 	}
-	// Home opens the priority group through a pushed row (a legal one-level push).
-	priorityState := pr1Destination(t, home, "open:review")
+	// Open the priority group directly; the home reminder now opens the decidable All queue.
+	priorityState := page{Tab: tabReview, Show: reviewPriority}
 	first, raw := render(t, a, priorityState, "en")
 	if first.Title != "Review first" || strings.Contains(raw, "review:batch_high_leverage") || strings.Contains(raw, "K-normal") || strings.Contains(raw, "K-later") || strings.Contains(raw, "K-kind") {
 		t.Fatal("unexpected first page or global batch action")
@@ -639,7 +639,8 @@ func TestPR1LegacyTopicsRoundTrip(t *testing.T) {
 				c.want(t, page{Tab: tabStart})
 				c.tap(t, "tab", map[string]string{"tab": tabFacets})
 				c.want(t, page{Tab: tabFacets})
-				if findGrid(c.view, 3) == nil {
+				raw, _ := json.Marshal(c.view)
+				if !strings.Contains(string(raw), "按分类查看") {
 					t.Fatal("topic cards not restored")
 				}
 			}
@@ -698,7 +699,7 @@ func TestPR1LegacyHealthRoundTrip(t *testing.T) {
 		c.tap(t, "管理记忆", nil)
 		c.tap(t, "记忆体检", nil)
 		for _, title := range []string{"现在跑一次日级（昨天）", "现在跑一次周级（上周）"} {
-			if toast := c.tap(t, title, nil); !strings.Contains(toast, "pause_background") {
+			if toast := c.tap(t, title, nil); !strings.Contains(toast, "自动整理现在暂停着") {
 				t.Fatalf("v%d missing health action response for %s: %q", version, title, toast)
 			}
 		}

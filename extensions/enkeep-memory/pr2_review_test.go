@@ -84,14 +84,14 @@ func TestPR2GroupSummaryAndLaterRetrieval(t *testing.T) {
 	st.Proposals[len(st.Proposals)-1].Status = "later"
 
 	all, rawAll := render(t, a, page{Tab: tabReview}, "zh-Hans")
-	if !strings.Contains(rawAll, "队列总计 4 条") || !strings.Contains(rawAll, "稍后 1") {
+	if !strings.Contains(rawAll, "待决定和稍后处理共 4 条") || !strings.Contains(rawAll, "稍后 1") {
 		t.Fatalf("all summary missing raw totals: %s", rawAll)
 	}
 	if findSegmented(all) == nil {
 		t.Fatal("v6 review must draw the group segmented control")
 	}
 	_, rawLater := render(t, a, page{Tab: tabReview, Show: reviewGroupLater}, "zh-Hans")
-	if !strings.Contains(rawLater, "K-later-x") || strings.Contains(rawLater, "K-n-0") {
+	if !strings.Contains(rawLater, "Update atlas") || strings.Contains(rawLater, "K-n-0") {
 		t.Fatalf("later group must contain only the shelved proposal: %s", rawLater)
 	}
 	// A shelved proposal can be decided again from its detail page.

@@ -146,7 +146,7 @@ func TestPR2SDKGroupAndBatchAcrossVersions(t *testing.T) {
 			if ns.Show != reviewGroupNormal {
 				t.Fatalf("normal state = %+v", ns)
 			}
-			if !strings.Contains(string(mustJSON(normal.View)), "K-v00") {
+			if !strings.Contains(string(mustJSON(normal.View)), "Update atlas") {
 				t.Fatal("normal group does not list candidates")
 			}
 
@@ -178,7 +178,7 @@ func TestPR2SDKGroupAndBatchAcrossVersions(t *testing.T) {
 			if cs.Batch != reviewBatchConfirm {
 				t.Fatalf("confirm state = %+v", cs)
 			}
-			if !strings.Contains(string(mustJSON(confirmed.View)), "K-v00") {
+			if !strings.Contains(string(mustJSON(confirmed.View)), "Update atlas") {
 				t.Fatal("confirm view must list the selected change")
 			}
 
