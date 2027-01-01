@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -110,10 +111,10 @@ func managedExcerpt(dir, runtime string, s PluginSkill, hash string) string {
 
 // AppendWorkspaceSections adds the same validated excerpts to the selected
 // instructions and the complete fallbacks without enabling absent variants.
-func AppendWorkspaceSections(dir, lang string, skills []PluginSkill, approved map[string]string, pins assistantwire.PinnedSkillSelection, selection Selection, variants ...*string) string {
+func AppendWorkspaceSections(dir string, workspace nodeproto.WorkspaceInstructions, skills []PluginSkill, pins assistantwire.PinnedSkillSelection, selection Selection, variants ...*string) string {
 	pinned, _ := PinnedSection(pins, selection)
-	shared := WorkspaceSections(dir, lang, skills, approved)
-	sections := shared + pinned
+	shared := WorkspaceSections(dir, workspace.WorkspaceLanguage, skills, workspace.WorkspaceRules)
+	sections := workspace.WorkspaceBaseline + shared + pinned
 	for _, v := range variants {
 		if *v != "" {
 			*v += sections

@@ -7943,7 +7943,7 @@ configuration read the default manager's module flags.
   `plugins.assistant {machine_id}` → `{instructions, skills: [{name, plugin, digest, files?, programs?, granted?}]}`, the
   skills the assistant passes on as `assistant.prepare`'s `plugin_skills` (`docs/extensions/extensions.md` ("Assistant")).
   A packaged skill may include optional `operating_rule` metadata (source SHA-256, tool or command,
-  optional gate tool and connector). The assistant may send `workspace_baseline` for live refresh,
+  optional gate tool and connector). The assistant may send `workspace_baseline` for prepared instructions and live refresh,
   `workspace_rules` mapping approved skill names to source hashes and `workspace_language` for attribution.
   The node promotes no excerpt without an explicit approval and matching managed copies. Missing fields
   preserve the older protocol. See [shared operating rules](../extensions/extensions.md#shared-operating-rules-in-a-packaged-skill).

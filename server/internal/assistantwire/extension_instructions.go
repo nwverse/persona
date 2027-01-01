@@ -1,12 +1,11 @@
 package assistantwire
 
-import "encoding/json"
-
 // WorkspacePlugins is the plugins.assistant response. It keeps legacy inline instructions separate from opt-in skill excerpts.
 type WorkspacePlugins struct {
 	Instructions      string                      `json:"instructions"`
 	InstructionBlocks []ExtensionInstructionBlock `json:"instruction_blocks"`
-	Skills            json.RawMessage             `json:"skills"`
+	// Skills is forwarded intact to the node, including fields unknown to this assistant.
+	Skills RawPayload `json:"skills"`
 }
 
 // ExtensionInstructionBlock is one enabled extension's aggregated assistant instruction block.

@@ -212,9 +212,6 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 	if err := s.appCall(ctx, AppPlugins, PluginsAssistant, pluginParams, &plugins); err != nil {
 		return "", false, err
 	}
-	if len(plugins.Skills) == 0 {
-		plugins.Skills = json.RawMessage("null")
-	}
 	switch tmpl {
 	case trackTemplateHealth:
 		own, viewsGuide = prompts.RenderAssistantHealthClaudeMDVariants(s.healthPrompt(ctx, machine))
@@ -234,7 +231,7 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 		_, workGuideFeatures.PersonalTodos = modules.MCPTool("personal_todo_list")
 		_, workGuideFeatures.TaskWorkspace = modules.MCPTool("workspace_task_trace")
 	}
-	digests, files, guidesDigest := assembled.Inventory()
+	digests, files, guidesDigest, baseline := assembled.Inventory()
 	deny := s.trackDenyDirs(ctx)
 	denyKey, _ := json.Marshal(deny)
 	kind := s.trackKindOf(ctx, space)
@@ -256,7 +253,7 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 		inboxreconcile.ObserveMounts(ctx, began)
 		skillPins = s.fleet.telemetry.PinnedSkills(ctx, tmpl == trackTemplateSpace, s.lang(ctx).Name())
 	}
-	given := preparedState{md: md, supervisionRef: supervisionRef, promptProfile: promptProfile, skills: digests, nodeVersion: node.Version, workGuide: assembled.WorkGuideMD() != "", workGuideFeatures: workGuideFeatures,
+	given := preparedState{md: md, workspaceBaseline: baseline, supervisionRef: supervisionRef, promptProfile: promptProfile, skills: digests, nodeVersion: node.Version, workGuide: assembled.WorkGuideMD() != "", workGuideFeatures: workGuideFeatures,
 		viewsGuide: assembled.ViewsGuideMD() != "", deny: string(denyKey), extGuidesDigest: guidesDigest,
 		trackKind: kind, categories: strings.Join(prepCats, ","), categoriesKnown: floorKnown, mcpRevision: mounts.Revision, pinnedSkills: len(skillPins.Names) > 0,
 		settingsSkillDefault: ok && nodes.NodeAnnounced(machine, nodeproto.AssistantSettingsSkillDefault)}
@@ -342,6 +339,7 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 
 // preparedState is what prepareSpaceIf gave a node for a directory.
 type preparedState struct {
+	workspaceBaseline             string
 	md, skills, deny, nodeVersion string
 	supervisionRef, promptProfile string // Full main policy and prompt profile for .persona-supervision.md and guided slim.
 	settingsSkillDefault          bool

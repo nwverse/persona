@@ -267,9 +267,9 @@ The generated instructions precede the existing `SPACE.md`, including its manage
 On refresh the node replaces the directory's shared rules. An already frozen conversation receives the
 current set as a single live snapshot section on its next ordinary turn. Further snapshots send changes
 only. A replacement supersedes removed procedures without rewriting the conversation's frozen opening.
-Guest, visitor and custom-profile sessions do not receive this update. Older nodes still receive the shared
-built-in baseline on prepare and ignore the optional excerpt approvals. Upgrade both ends to refresh an
-already open conversation and to promote verified excerpts.
+Guest, visitor and custom-profile sessions do not receive this update. Older nodes keep their existing
+instruction variants and ignore the optional workspace fields. Upgrade both ends for the shared baseline,
+verified excerpts and live refresh.
 
 The node keeps the signed-in connector list and CLI mappings from `assistant.prepare` **per assistant directory** (#5831), resolving symlinks so prepare and the running session use the same key.
 Preparing another directory, or signing a connector out there, leaves this directory's connector permissions and command wrappers intact. Skill synchronization uses the destination directory's list;

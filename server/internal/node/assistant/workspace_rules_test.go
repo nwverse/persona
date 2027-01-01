@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -36,9 +37,11 @@ func TestWorkspaceNewExistingSwitchedAndUninstalled(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		base := prompts.RenderWorkspaceRules("en", []string{"kb_search", "kb_get"})
+		workspace := nodeproto.WorkspaceInstructions{WorkspaceLanguage: "en", WorkspaceRules: permission,
+			WorkspaceBaseline: prompts.RenderWorkspaceRules("en", []string{"kb_search", "kb_get"})}
+		base := "# Space"
 		fallback, other := base, ""
-		assistantskills.AppendWorkspaceSections(dir, "en", list, permission, assistantwire.PinnedSkillSelection{}, assistantskills.Selection{}, &base, &fallback, &other)
+		assistantskills.AppendWorkspaceSections(dir, workspace, list, assistantwire.PinnedSkillSelection{}, assistantskills.Selection{}, &base, &fallback, &other)
 		if base != fallback || other != "" {
 			t.Fatal("fallback mismatch")
 		}
@@ -52,7 +55,7 @@ func TestWorkspaceNewExistingSwitchedAndUninstalled(t *testing.T) {
 		}
 		for _, otherRuntime := range []bool{true, false} {
 			got, ok := ReadPreparedInstructions(dir, otherRuntime)
-			if !ok || !strings.HasSuffix(got, want) || !strings.Contains(got, "meeting transcript") || strings.Contains(got, "Private reference") ||
+			if !ok || !strings.HasSuffix(got, want) || strings.Count(got, "meeting transcript") != 1 || strings.Contains(got, "Private reference") ||
 				strings.Contains(got, excerpt) != enabled || strings.Count(got, excerpt) > 1 {
 				t.Fatalf("wrong instructions in %q: %s", slug, got)
 			}

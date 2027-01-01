@@ -3158,7 +3158,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				nonClaudeMD = cmp.Or(a.NonClaude.WorkGuide, nonClaudeMD)
 			}
 		}
-		shared := assistantskills.AppendWorkspaceSections(dir, a.WorkspaceLanguage, a.PluginSkills, a.WorkspaceRules,
+		shared := assistantskills.AppendWorkspaceSections(dir, a.WorkspaceInstructions, a.PluginSkills,
 			a.PinnedSkills, n.preparations.Selection(dir), &a.ClaudeMD, &fullClaudeMD, &nonClaudeMD, &fullNonClaudeMD)
 		n.preparations.SetWorkspace(dir, a.WorkspaceBaseline, shared)
 		if a.Space != nil {

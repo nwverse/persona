@@ -81,19 +81,19 @@ func (w Workspace) Assemble(mode string, plugins assistantwire.WorkspacePlugins,
 	if w.space == "" {
 		ext = PrepareExtensionInstructions(mode, plugins.Instructions, plugins.InstructionBlocks)
 	}
-	shared := prompts.RenderWorkspaceRules(w.language, w.tools)
-	ext.inlineText += shared
-	ext.claudeText += shared
-	ext.agentsText += shared
+	// Keep legacy instruction bytes and ordering intact. The node appends
+	// the shared baseline once, after choosing its runtime and guide variant.
 	out := AssembleVariants(NewVariantInputs(full, work, views, other, true, ext))
 	out.guidesDigest = ext.GuidesDigest()
-	out.language, out.baseline = w.language, shared
-	out.digests, out.files, out.approved = w.skillInventory(plugins.Skills)
+	out.language, out.baseline = w.language, prompts.RenderWorkspaceRules(w.language, w.tools)
+	out.digests, out.files, out.approved = w.skillInventory(plugins.Skills.Raw())
 	return out
 }
 
-func (o VariantOutputs) Inventory() (string, bool, string) {
-	return o.digests, o.files, o.guidesDigest
+// Inventory includes the baseline in the prepare cache key even when the
+// selected guide and every installed skill remain unchanged.
+func (o VariantOutputs) Inventory() (string, bool, string, string) {
+	return o.digests, o.files, o.guidesDigest, o.baseline
 }
 
 func (o VariantOutputs) NeedsSkillCheck() bool { return len(o.approved) != 0 }
