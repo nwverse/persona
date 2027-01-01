@@ -114,3 +114,27 @@ func TestTopicAnchorLegacyJSONAndOrderedFallback(t *testing.T) {
 		t.Fatalf("after draining ring primary = %q, want empty", got)
 	}
 }
+
+func TestTopicBindingForSessionMatchesOnlyExactPersonaConversation(t *testing.T) {
+	s := newTestService(t, newFakeHub())
+	ctx := t.Context()
+	c := s.chat()
+	want := botTarget{Kind: targetPersona, MachineID: "server", SessionID: "space-1"}
+	c.rememberTopicSession(ctx, "oc_space", "omt_space", want, "Space result")
+	c.rememberTopicSession(ctx, "oc_other", "omt_other", botTarget{Kind: targetPersona, MachineID: "server", SessionID: "space-2"}, "Other")
+	c.rememberTopicSession(ctx, "oc_agent", "omt_agent", botTarget{Kind: targetAgent, MachineID: "server", SessionID: "space-1"}, "Agent")
+	c.rememberTopicSession(ctx, "oc_machine", "omt_machine", botTarget{Kind: targetPersona, MachineID: "box", SessionID: "space-1"}, "Other machine")
+
+	chat, thread, ok := s.layer.TopicBindingForSession(ctx, "server", "space-1")
+	if !ok || chat != "oc_space" || thread != "omt_space" {
+		t.Fatalf("binding = %q/%q, %v; want oc_space/omt_space", chat, thread, ok)
+	}
+	if chat, thread, ok := s.layer.TopicBindingForSession(ctx, "box", "space-1"); !ok || chat != "oc_machine" || thread != "omt_machine" {
+		t.Fatalf("other machine binding = %q/%q, %v", chat, thread, ok)
+	}
+	for _, ref := range [][2]string{{"server", "missing"}, {"", "space-1"}, {"server", ""}} {
+		if chat, thread, ok := s.layer.TopicBindingForSession(ctx, ref[0], ref[1]); ok {
+			t.Fatalf("%v unexpectedly matched %q/%q", ref, chat, thread)
+		}
+	}
+}

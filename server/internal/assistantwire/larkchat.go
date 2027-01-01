@@ -1,6 +1,7 @@
 package assistantwire
 
 import (
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -36,6 +37,42 @@ const (
 
 // Agent says whether t is a coding agent.
 func (t ChatTarget) Agent() bool { return t.Kind == ChatAgent }
+
+// ChatThread is a message the bot posted for a target, or a group-topic conversation binding.
+// Its field names and tags preserve the persisted bot-state format.
+type ChatThread struct {
+	Target ChatTarget `json:"target"`
+	Title  string     `json:"title,omitempty"`
+	At     time.Time  `json:"at"`
+	// Chat-level channel routes keep their top-level reply positions while the built-in owns the bot.
+	ChatRoots []ChannelAnchor `json:"chat_roots,omitempty"`
+}
+
+// TopicBindingForSession returns the most recent group-topic key bound to exactly this persona conversation.
+// A deterministic key tie-break keeps root-message and topic-id aliases of one binding on a stable route.
+func TopicBindingForSession(sessions map[string]*ChatThread, machine, session string) (chatID, threadID string, ok bool) {
+	if machine == "" || session == "" {
+		return "", "", false
+	}
+	best, bestAt := "", time.Time{}
+	for key, t := range sessions {
+		if t == nil || t.Target.Kind != ChatPersona || t.Target.MachineID != machine || t.Target.SessionID != session {
+			continue
+		}
+		chat, thread, found := strings.Cut(key, "/")
+		if !found || chat == "" || thread == "" {
+			continue
+		}
+		if best == "" || t.At.After(bestAt) || t.At.Equal(bestAt) && key < best {
+			best, bestAt = key, t.At
+		}
+	}
+	if best == "" {
+		return "", "", false
+	}
+	chatID, threadID, _ = strings.Cut(best, "/")
+	return chatID, threadID, true
+}
 
 // ChatResolved is a target as it is now: the machine and conversation, and what to call it. IsNew: no conversation
 // yet, the message starts one.

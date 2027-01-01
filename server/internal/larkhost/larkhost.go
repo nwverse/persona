@@ -273,6 +273,9 @@ type Chat interface {
 	LegacyRuns(ctx context.Context) []*channel.Run
 	// TopicAnchor is the message to reply to in a topic, "" when none is known.
 	TopicAnchor(ctx context.Context, chatID, threadID string) string
+	// TopicBindingForSession reverse-looks-up an existing group-topic conversation binding.
+	// It returns only a persona target with the exact machine and session IDs.
+	TopicBindingForSession(ctx context.Context, machine, session string) (chatID, threadID string, ok bool)
 	// NudgeTick nudges under the cards nobody answered that are due (the core's sweep runs it once a minute).
 	NudgeTick(ctx context.Context)
 	// Book runs f on the chat's records under the chat's lock, the state read first.
@@ -588,10 +591,13 @@ func (None) RememberTopicSession(context.Context, string, string, assistantwire.
 func (None) Send(context.Context, *botcard.MessageEvent, botcard.Content, assistantwire.ChatTarget) error {
 	return ErrNoChannel
 }
-func (None) CardsWaiting() int                                      { return 0 }
-func (None) CardNudged(string) bool                                 { return false }
-func (None) LegacyRuns(context.Context) []*channel.Run              { return nil }
-func (None) TopicAnchor(context.Context, string, string) string     { return "" }
+func (None) CardsWaiting() int                                  { return 0 }
+func (None) CardNudged(string) bool                             { return false }
+func (None) LegacyRuns(context.Context) []*channel.Run          { return nil }
+func (None) TopicAnchor(context.Context, string, string) string { return "" }
+func (None) TopicBindingForSession(context.Context, string, string) (string, string, bool) {
+	return "", "", false
+}
 func (None) NudgeTick(context.Context)                              {}
 func (None) Book(_ context.Context, f func(assistantwire.ChatBook)) { f(noBook{}) }
 

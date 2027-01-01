@@ -38,15 +38,7 @@ const (
 	targetAgent   = assistantwire.ChatAgent
 )
 
-// botThread is a message the bot posted for a target (an agent picked with /agents): replies to it, and messages in its
-// thread, go to that target.
-type botThread struct {
-	Target botTarget `json:"target"`
-	Title  string    `json:"title,omitempty"`
-	At     time.Time `json:"at"`
-	// Chat-level channel routes keep their top-level reply positions while the built-in owns the bot.
-	ChatRoots []assistantwire.ChannelAnchor `json:"chat_roots,omitempty"`
-}
+type botThread = assistantwire.ChatThread
 
 // botState is the chat's state (botStateKey).
 type botState struct {
@@ -773,6 +765,14 @@ func (s core) topicSession(ctx context.Context, chatID, threadID string, anchors
 		}
 	}
 	return botTarget{}, false
+}
+
+func (l *Layer) TopicBindingForSession(ctx context.Context, machine, session string) (string, string, bool) {
+	c, b := l.chat(), l.chat().fbot()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	c.loadBotLocked(ctx)
+	return assistantwire.TopicBindingForSession(b.st.TopicSessions, machine, session)
 }
 
 // chatBook is the chat's records as the core reads and writes them (assistantwire.ChatBook), under b.mu.

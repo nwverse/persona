@@ -393,6 +393,12 @@ func (p channelPorts) PushedLately(ch, m, sid string) bool {
 func (p channelPorts) RepliedLately(ch, m, sid string) bool {
 	return p.s.channels().RepliedLately(ch, p.s.canonical(m), sid)
 }
+func (p channelPorts) TopicBindingForSession(ctx context.Context, machine, session string) (string, string, bool) {
+	return p.s.larkModule().TopicBindingForSession(ctx, machine, session)
+}
+func (p channelPorts) TopicAnchor(ctx context.Context, chatID, threadID string) string {
+	return p.s.larkModule().TopicAnchor(ctx, chatID, threadID)
+}
 func (p channelPorts) IsMainOn(c context.Context, m, s string) bool { return p.s.isMainOn(c, m, s) }
 func (p channelPorts) TaskOfConversation(ctx context.Context, machine, session string) (string, string) {
 	label, d := p.s.schedule().TaskDeliveryForConversation(ctx, machine, session)
