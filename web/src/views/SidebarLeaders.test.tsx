@@ -9,7 +9,7 @@ import { showFullSidebar } from "../test/placed-entries";
 import { act } from "react";
 import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
@@ -24,6 +24,7 @@ import { setRecentCount } from "../lib/sidebar-recent";
 import { connect, refresh, reset, upsertSession } from "../lib/store";
 import type { Session } from "../lib/types";
 import { Sidebar } from "./shell/navigation/Sidebar";
+import { loadSidebarParts } from "../test/sidebar-parts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -72,6 +73,8 @@ const directionRow = (id: string) => host.querySelector<HTMLElement>(`[data-dire
 const historyLink = () => host.querySelector<HTMLAnchorElement>('a[href="/history"]:not([inert] *)');
 const recentHeading = () => [...host.querySelectorAll<HTMLButtonElement>('[role="heading"] button')].find((b) => b.textContent === t("sidebar.recent_chats"))!;
 const recentHelp = () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("ui-atoms.about", { name: t("sidebar.recent_chats") })}"]`);
+
+beforeAll(loadSidebarParts, 60_000);
 
 beforeEach(() => {
   showFullSidebar();

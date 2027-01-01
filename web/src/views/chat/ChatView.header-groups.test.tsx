@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import type { AssistantInfo, Session } from "../../lib/types";
 import { CONVERSATION_GROUP, resolveConversationHeaderPlacements } from "./conversation-header-placements";
 
@@ -47,6 +47,13 @@ const waitForRow = async (name: string) => {
   await vi.waitFor(async () => { await act(async () => {}); expect(row(name)?.matches(":enabled"), name).toBe(true); });
   return row(name)!;
 };
+
+// The header's menu, its dialogs and the group editor are chunks of their own. The picker's real module is loaded past the
+// mock above, whose factory still runs only when the page asks for the picker.
+beforeAll(() => Promise.all([
+  import("../../lib/payload-images-idb"), import("../agent-menu-layout"), import("../ConversationGroupEditor"), import("./SessionMenuDialogs"),
+  vi.importActual("./header-conversation-group-menu"),
+]), 60_000);
 
 beforeEach(async () => {
   await initI18n("en");

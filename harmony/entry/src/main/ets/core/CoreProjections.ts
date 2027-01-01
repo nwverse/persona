@@ -6,6 +6,8 @@
  * 100% parity with pure-TS fallbacks.
  */
 
+import type { BackgroundProjection } from './BackgroundProjection.ts';
+
 export interface CoreProjectionHooks {
   coreProjectSort?: (input: string) => string;
   coreProjectAgentViews?: (input: string) => string;
@@ -54,9 +56,10 @@ export interface CoreProjectionHooks {
   /** Off-thread replay only. A null language or a gray seed is a success, not a failed call. */
   coreProjectReplyLanguage?: (input: string) => string;
   coreProjectLookColors?: (rgba: Uint8Array) => string;
-  /** Off-thread replays only; the existing TypeScript readers still serve every page. */
+  /** Background reuse of the effective visibility mask and of window indices, never UI state. */
   coreProjectNavigation?: (input: string) => string;
   coreProjectUsageWindows?: (input: string) => string;
+  /** Off-thread replay only. */
   coreProjectAgentNames?: (input: string) => string;
   /** Optional off-thread message replays. A missing hook leaves the pure-TS reader in control. */
   coreProjectForward?: (input: string) => string;
@@ -245,8 +248,16 @@ export function projectModelNamesOrFallback<T>(input: string, decode: (json: str
   return replayOrFallback(activeHooks.coreProjectModelNames, input, decode, pureTS);
 }
 
-export function projectFileKindsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectFileKinds, input, decode, pureTS);
+// Production readers may only decode a completed cache entry, even if the synchronous hook is bound.
+// The three-argument form remains available for direct off-thread replays.
+function reader(cache: BackgroundProjection | undefined, replay: ((input: string) => string) | undefined):
+  ((input: string) => string) | undefined {
+  return cache ? (key: string): string => cache.cached(key) : replay;
+}
+
+export function projectFileKindsOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectFileKinds), input, decode, pureTS);
 }
 
 export function projectCountsViewsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
@@ -285,12 +296,14 @@ export function projectLookColorsOrFallback(rgba: Uint8Array, pureTS: () => stri
   }, pureTS);
 }
 
-export function projectNavigationOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectNavigation, input, decode, pureTS);
+export function projectNavigationOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectNavigation), input, decode, pureTS);
 }
 
-export function projectUsageWindowsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectUsageWindows, input, decode, pureTS);
+export function projectUsageWindowsOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectUsageWindows), input, decode, pureTS);
 }
 
 export function projectAgentNamesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {

@@ -1,4 +1,4 @@
-package db
+package usagestore
 
 import (
 	"context"
@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/usagemeter"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Each machine's file writes share the 60-second primary key. Keep a
@@ -27,14 +28,14 @@ func usageKeyOf(b proto.UsageBucket) usageIdentity {
 type usageCredit struct {
 	total  devicewire.UsageTokens
 	parts  []devicewire.UsageAllocation
-	shards map[string]devicewire.UsageTokens
+	shards map[wireids.SessionID]devicewire.UsageTokens
 }
 
 type usageSnapshot map[usageIdentity]usageCredit
 
-func usageSnapshots(ctx context.Context, tx pgx.Tx, writes []UsageWrite) (map[string]usageSnapshot, error) {
+func usageSnapshots(ctx context.Context, tx pgx.Tx, writes []UsageWrite) (map[wireids.MachineID]usageSnapshot, error) {
 	type window struct{ from, to int64 }
-	windows := map[string]window{}
+	windows := map[wireids.MachineID]window{}
 	for _, w := range writes {
 		if w.Add || len(w.Buckets) == 0 && w.ReplaceFrom.IsZero() {
 			continue
@@ -58,11 +59,11 @@ func usageSnapshots(ctx context.Context, tx pgx.Tx, writes []UsageWrite) (map[st
 	// per machine before reading, including concurrent first reports. Take
 	// locks in the same order across batches. Runtime additions stay atomic
 	// in their own disjoint agent keys and need no snapshot.
-	prior := make(map[string]usageSnapshot, len(windows))
+	prior := make(map[wireids.MachineID]usageSnapshot, len(windows))
 	batch := &pgx.Batch{}
 	for _, machine := range slices.Sorted(maps.Keys(windows)) {
 		r := windows[machine]
-		batch.Queue(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "usage:"+machine)
+		batch.Queue(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "usage:"+string(machine))
 		batch.Queue(`SELECT extract(epoch FROM ts)::bigint, model, launcher, agent, dir,
 			input, cache_write, cache_read, output, requests, directions
 			FROM machine_usage WHERE machine_id = $1 AND step = 60 AND ts >= to_timestamp($2)
@@ -90,7 +91,7 @@ func usageSnapshots(ctx context.Context, tx pgx.Tx, writes []UsageWrite) (map[st
 			entries := prior[machine]
 			for rows.Next() {
 				var k usageIdentity
-				var sid string
+				var sid wireids.SessionID
 				var t devicewire.UsageTokens
 				if err := rows.Scan(&k.minute, &k.model, &k.launcher, &k.agent, &k.dir, &sid,
 					&t.Input, &t.CacheWrite, &t.CacheRead, &t.Output, &t.Requests); err != nil {
@@ -98,7 +99,7 @@ func usageSnapshots(ctx context.Context, tx pgx.Tx, writes []UsageWrite) (map[st
 				}
 				if c, ok := entries[k]; ok {
 					if c.shards == nil {
-						c.shards = map[string]devicewire.UsageTokens{}
+						c.shards = map[wireids.SessionID]devicewire.UsageTokens{}
 					}
 					c.shards[sid] = t
 					entries[k] = c
@@ -110,8 +111,8 @@ func usageSnapshots(ctx context.Context, tx pgx.Tx, writes []UsageWrite) (map[st
 	return prior, tx.SendBatch(ctx, batch).Close()
 }
 
-func usageShardTokens(shards map[string]proto.UsageCounts) map[string]devicewire.UsageTokens {
-	out := make(map[string]devicewire.UsageTokens, len(shards))
+func usageShardTokens(shards map[wireids.SessionID]proto.UsageCounts) map[wireids.SessionID]devicewire.UsageTokens {
+	out := make(map[wireids.SessionID]devicewire.UsageTokens, len(shards))
 	for sid, c := range shards {
 		out[sid] = devicewire.UsageTokens(c)
 	}
@@ -176,18 +177,18 @@ func mergeUsageAllocation(parts []devicewire.UsageAllocation, add devicewire.Usa
 // regression, missing prior shard, or non-conserving shard sum falls back to
 // fail-closed reconciliation.
 func (old usageCredit) reconcileWithShards(
-	machine string,
+	machine wireids.MachineID,
 	minute int64,
 	total devicewire.UsageTokens,
 	incoming []devicewire.UsageAllocation,
-	newShards map[string]proto.UsageCounts,
-	lookup func(machine, session string, minute int64) devicewire.UsageOwner,
+	newShards map[wireids.SessionID]proto.UsageCounts,
+	lookup func(machine wireids.MachineID, session wireids.SessionID, minute int64) devicewire.UsageOwner,
 	moved bool,
 ) []devicewire.UsageAllocation {
 	if moved || lookup == nil || len(newShards) == 0 {
 		return old.reconcile(total, incoming, moved)
 	}
-	resolveOwner := func(sid string) devicewire.UsageOwner {
+	resolveOwner := func(sid wireids.SessionID) devicewire.UsageOwner {
 		owner := lookup(machine, sid, minute)
 		if owner.DirectionID == "" || owner.Role == "" {
 			return devicewire.UsageOwner{DirectionID: devicewire.UsageUnassigned, Role: devicewire.UsageUnknown}
@@ -196,7 +197,7 @@ func (old usageCredit) reconcileWithShards(
 	}
 	remTotal := total
 	activeShards := 0
-	var singleSID string
+	var singleSID wireids.SessionID
 	var singleTokens devicewire.UsageTokens
 	for sid, c := range newShards {
 		t := devicewire.UsageTokens(c)

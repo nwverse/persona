@@ -1138,6 +1138,24 @@ Rust changes, count definitions, permission rules, network requests or navigatio
 exercise real host JNI, invalid shapes, differences, bounds and a blocked worker. The chat module tests its
 own mappings. No new dependency from data to navigation or features is needed.
 
+### Sidebar, usage windows and reply language (#52757)
+
+- `SidebarNavigationRepository` compares restored keys and the pre-write canonical key, including aliases.
+  The Settings Debug adapter supplies the effective enabled and omitted masks and the actual hidden rows.
+  Only keys cross the adapter boundary. Android expands its Health alias before replay; `visible_keys` is
+  catalog order before grouping, not the concatenation of the main list and More.
+- `QuotaSync` feeds `subscriptions`, which compares the `liveAccounts` result before building quota rows.
+  Only ordinal account IDs, flags and timestamps enter the replay. Check surviving windows by their original
+  positions, not by label, and compare staleness even on filtered rows. Duplicate account IDs are ambiguous.
+  Invalid resets, pre-2000 dates and subsecond sample ages can disagree with Android; Kotlin still decides.
+- `ReplyTranslationHost` observes the actual language decision on assistant text before the active-footer
+  override. Compare all three offers and the detected family with the node's hint. A missing hint can mean
+  an older node. Report that difference separately; never infer the production hint or fetch full text.
+
+[Observer tests](../../android/core/data/src/testDebug/kotlin/persona/core/data/SidebarUsageLanguageProjectionTest.kt)
+exercise the same bounded FIFO with real JNI, failure injection and a blocked worker. Diagnostics contain
+only closed codes and counts. No callback is constructed in shared source sets for these observations.
+
 ### HarmonyOS: equivalent computations, unchanged UI
 
 As with `CoreSyncDriver` (#51991), `CoreStorageDriver` (#52059) and `AssistantSearch` / `InboxWorkspace` (#52228),
@@ -1191,6 +1209,16 @@ Above 128 rows the reader keeps the entire TypeScript result, never a truncated 
   [Consumer tests](../../harmony/tests/core-host/title-token-tool-consumers.test.mjs) count skipped local work
   and preserve all 11 extra permission matches and 17 naming differences (nested relays, Unicode word breaks
   and a canonically repeated server). No HarmonyOS page or `ClientModel.ets` changes.
+- `arrangeHarmonyNavigationPages` projects just the canonical page order after local eligibility and Health
+  migration. Explicit hides and legacy spaces are resolved on each read. `selectTightestQuotaSummary` reuses
+  only stale flags and active window indices for the exact instant and timing fields. A hit still ranks the
+  current accounts and computes current labels, percentages and reset text. Neither cache retains row objects.
+- `detectRichFileKind` can reuse one of eight validated preview choices. The key includes the original filename,
+  MIME and text flag; only the filename goes to the worker. A complete, non-sensitive remote preview can prime
+  the same reader. The shared icon kind is not a MIME type or permission: a spreadsheet does not become a CSV
+  viewer and SVG does not become a bitmap. Text and binary fallback, edit eligibility and all permissions stay
+  local. [Host tests](../../harmony/tests/core-host/navigation-usage-file-consumers.test.mjs) verify hits,
+  disagreement, invalidation, malformed replies and late completion for all three readers.
 
 [Sidebar and change tests](../../harmony/tests/core-host/sidebar-fold-consumers.test.mjs) use the real Rust helper
 with both readers per domain. They check all 39 sidebar and 13 change inputs, 2,016 sidebar combinations and
@@ -1665,7 +1693,7 @@ see [Android comparisons and HarmonyOS consumers](#android-comparisons-and-harmo
 
 ## Release hot paths on a Linux host
 
-From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs six ignored tests serially with
+From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs nine ignored tests serially with
 `cargo test --locked --offline --release`. Populate the pinned toolchain and Cargo cache first (on a fresh connected
 host, run `cargo fetch --locked` in `native/app-core`). No new crate, runtime instrumentation or CI time limit is
 required. Set `PERSONA_BENCH_RAW=1` for the per-iteration nanoseconds as well as the summary. Compare builds on the
@@ -1735,6 +1763,40 @@ projection, such as a count view or search receipt, is part of its work.
 | `counts_views.8x8` | A newer revision in a reverse-ordered snapshot of eight hubs with eight managers each, six metrics per view. |
 | `token_count.labels52` | Both rounding policies on the 26 shared signed token counts. |
 
+### Seven native projections and host codecs (#52776)
+
+For maintainers comparing client-side computation with the codecs used by native hosts. Each row below is one
+whole batch. [The shared inputs](tests/hotpath_corpus.rs) use the checked-in requests and invented larger samples,
+not user data or a frequency estimate. Python 3 decodes the five original PNGs with the existing fixture decoder
+before measurement. Each projection result is dropped inside its batch. The typed rows exclude request decoding.
+
+| Typed case | One iteration |
+| --- | --- |
+| `reply_language.replies26` | All 22 requests plus four longer English, Chinese and Japanese replies with prose, code, links and the 8 KiB sample limit. |
+| `look_colors.png5`, `look_colors.crop128` | Five 16 × 16 straight RGBA images together, then a separate 128 × 128 masked gradient with texture, muted colors and competing peaks. |
+| `navigation.sidebars6` | The five visibility snapshots plus 128 distinct keys, a repeated alias, 64 order anchors, group overrides, one removal, 96 enabled keys and 16 omissions. |
+| `navigation.keys137` | The order lists from both alias records plus all 129 catalog keys, using the owned canonical key API. |
+| `usage_windows.accounts4+64` | Four original accounts and 64 accounts with four windows each, including open-ended, expired and hidden meters. |
+| `agent_names.3x138` | Each of the three readers handles ten product IDs and 128 further names including aliases, unknowns, blanks and case variants. |
+| `injected.messages146` | All 18 current requests (including the replacement restart row) plus 128 ordinary, protected, wrapped and unwrapped messages, including long lines. |
+| `star_prompt.steps141` | Thirteen original requests and 128 independent snapshots spanning queries, launches, cooldowns, onboarding, dismissals and completed prompts. |
+
+The `ffi_codec` and `ohos_codec` rows exercise the production `project_json` functions on the same batches. Each
+has one combined raw RGBA row and a separate `aliases` row for both complete normalization requests **instead of**
+`keys137`. Other requests start as pre-encoded JSON. The byte path validates UTF-8 and returns owned bytes; the
+string path starts with a borrowed string. Both use the existing host meter. They do **not** include foreign calls,
+exception handling, JNI conversion or a NAPI engine. The existing `ffi.sort400` still enters through C. The byte
+differential below calls the actual C exports. No timings measure UI rendering, feedback latency or device speed.
+
+The detector streams filtered text into a fixed-size stem counter. It must keep word breaks around dropped
+addresses and full-width letters. The seed still uses two passes with no heap storage for pixels or bins. It
+compares a rotated hue numerator to a three-bin span instead of dividing again. Sidebar runs use ordered slots;
+invisible extensions can still consume automatic slots before the cap. Usage skips unnecessary timestamps but
+always reports staleness. Borrowed text keeps an owned fallback for JSON escapes. Prompt sizing changes the
+writer, not the device state machine. See the PR linked to #52776 for all paired results including controls.
+
+### Reproducing the paired host measurements
+
 Use two clean trees with the same lockfile and features. The optional `--no-run` flag emits Cargo JSON so an
 experiment can pin the exact executables rather than globbing stale files. In each tree, from its root:
 
@@ -1754,7 +1816,7 @@ while IFS= read -r binary; do
 done < "$out/binaries"
 ```
 
-Collect all six tests and 46 rows per run. Alternate A/B and B/A three times; do not include initial profiling runs. Pool each case's
+Collect all nine tests and 71 rows per run. Alternate A/B and B/A three times; do not include initial profiling runs. Pool each case's
 nanoseconds across six runs per build and take rank `ceil(n * p / 100)` for p50 and p99, without trimming.
 Average the corresponding six allocation passes separately. Neither a CI timing gate nor a device latency estimate.
 
@@ -1768,7 +1830,10 @@ python3 -I native/app-core/tests/hotpath_differential.py "$before/libpersona_cor
 The check compares returned C buffers before decoding them, including empty error buffers, JSON refusal reasons
 and the original bytes of kept views. It also checks the original expectations and exercises session search,
 which shares the model reference parser. It requires different binaries and counts successful generated requests
-per projection so that two broken adapters cannot pass by rejecting every input.
+per projection so that two broken adapters cannot pass by rejecting every input. The seven additional domains use
+an independent seed (52776) and include 103 fixture requests. Raw RGBA, unlike JSON, accepts any four-byte pixel.
+The generated success check for these domains excludes JSON `null` and the gray fallback. The original seed
+and 13-domain stream remain unchanged.
 
 ### Paired results for the twelve new projections (#52526)
 

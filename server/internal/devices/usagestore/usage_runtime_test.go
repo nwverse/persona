@@ -1,4 +1,4 @@
-package db
+package usagestore
 
 import (
 	"context"
@@ -9,7 +9,8 @@ import (
 )
 
 func TestRuntimeUsageAddAndFull(t *testing.T) {
-	d, ctx := open(t), context.Background()
+	d, exec := openUsageStore(t)
+	ctx := context.Background()
 	now := time.Now().Truncate(time.Minute)
 	b := func(agent string, n int64) proto.UsageBucket {
 		return proto.UsageBucket{Minute: now.Unix(), Model: "m", Agent: agent, Input: n, Output: 2 * n, CacheRead: 3 * n, CacheWrite: 4 * n, Requests: 1}
@@ -24,7 +25,7 @@ func TestRuntimeUsageAddAndFull(t *testing.T) {
 			}
 		}
 	}
-	rows, err := d.pool.Query(ctx, `SELECT agent,input,output,cache_read,cache_write,requests FROM machine_usage WHERE machine_id='m1' ORDER BY agent`)
+	rows, err := exec.Query(ctx, `SELECT agent,input,output,cache_read,cache_write,requests FROM machine_usage WHERE machine_id='m1' ORDER BY agent`)
 	if err != nil {
 		t.Fatal(err)
 	}

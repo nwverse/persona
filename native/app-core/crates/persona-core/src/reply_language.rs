@@ -86,40 +86,96 @@ struct Counts {
     latin: usize,
     english: usize,
     others: usize,
+    word: Word,
+}
+
+// Only ASCII stems up to the longest entry can match. A longer or non-ASCII
+// stem is still one Latin word. Ignore a contraction's tail until the next break.
+const STEM_BYTES: usize = {
+    let mut longest = 0;
+    let mut i = 0;
+    while i < ENGLISH.len() {
+        assert!(ENGLISH[i].is_ascii());
+        if ENGLISH[i].len() > longest {
+            longest = ENGLISH[i].len();
+        }
+        i += 1;
+    }
+    longest
+};
+
+#[derive(Default, Debug)]
+struct Word {
+    stem: [u8; STEM_BYTES],
+    len: usize,
+    contracted: bool,
+}
+
+impl Word {
+    fn push(&mut self, c: char) {
+        if self.contracted {
+            return;
+        }
+        if let Some(byte) = self.stem.get_mut(self.len) {
+            // Go uses simple lowercase (one scalar even for U+0130).
+            let lower = if c.is_ascii() {
+                c.to_ascii_lowercase()
+            } else {
+                c.to_lowercase().next().unwrap()
+            };
+            if lower.is_ascii() {
+                *byte = lower as u8;
+                self.len += 1;
+                return;
+            }
+        }
+        self.len = self.stem.len() + 1;
+    }
 }
 
 impl Counts {
-    fn read(prose: &str) -> Self {
-        let mut counts = Self::default();
-        let mut start = None;
-        // Digits, underscores and apostrophes continue a Latin word but never start one.
-        for (i, c) in prose.char_indices().chain([(prose.len(), '\n')]) {
-            if script::han(c) {
-                counts.han += 1;
-            } else if script::kana(c) {
-                counts.kana += 1;
-            } else if script::latin(c) {
-                start.get_or_insert(i);
-                continue;
-            } else if matches!(c, '_' | '\'' | '’') || script::digit(c) {
-                continue;
-            } else if script::letter(c) {
-                counts.others += 1;
+    fn finish_word(&mut self) {
+        if self.word.len == 0 {
+            return;
+        }
+        self.latin += 1;
+        if let Some(bytes) = self.word.stem.get(..self.word.len)
+            && ENGLISH.contains(&std::str::from_utf8(bytes).expect("ASCII stem"))
+        {
+            self.english += 1;
+        }
+        self.word.len = 0;
+        self.word.contracted = false;
+    }
+
+    fn push(&mut self, c: char) {
+        match c {
+            'a'..='z' | 'A'..='Z' => self.word.push(c),
+            '\'' | '’' => self.word.contracted = self.word.len != 0,
+            '0'..='9' | '_' => self.continue_word(c),
+            _ if c.is_ascii() => self.finish_word(),
+            _ if script::han(c) => {
+                self.finish_word();
+                self.han += 1;
             }
-            if let Some(begin) = start.take() {
-                counts.latin += 1;
-                // Go uses simple lowercase (one scalar even for U+0130), then drops a contraction's tail.
-                let stem: String = prose[begin..i]
-                    .chars()
-                    .take_while(|&c| c != '\'' && c != '’')
-                    .map(|c| c.to_lowercase().next().unwrap())
-                    .collect();
-                if ENGLISH.contains(&stem.as_str()) {
-                    counts.english += 1;
-                }
+            _ if script::kana(c) => {
+                self.finish_word();
+                self.kana += 1;
+            }
+            _ if script::latin(c) => self.word.push(c),
+            _ if script::digit(c) => self.continue_word(c),
+            _ => {
+                self.finish_word();
+                self.others += usize::from(script::letter(c));
             }
         }
-        counts
+    }
+
+    // Digits and underscores continue a Latin word but never start one.
+    fn continue_word(&mut self, c: char) {
+        if self.word.len != 0 {
+            self.word.push(c);
+        }
     }
 
     fn language(&self) -> ReplyLang {
@@ -151,7 +207,7 @@ pub fn detect(mut text: &str, full_size: u64) -> ReplyLang {
         text = body;
     }
     let sample = &text[..text.floor_char_boundary(8 * 1024)];
-    Counts::read(&prose::extract(sample)).language()
+    prose::count(sample).language()
 }
 
 #[derive(Deserialize)]
@@ -171,8 +227,24 @@ pub fn project_json(input: &str) -> Result<String, &'static str> {
     if input.full_size > i64::MAX as u64 {
         return Err("reply_language: invalid full_size");
     }
+    // Keep the original sorted key order without building two JSON maps.
+    #[derive(Serialize)]
+    struct Offers {
+        en: bool,
+        ja: bool,
+        #[serde(rename = "zh-Hans")]
+        zh: bool,
+    }
+    #[derive(Serialize)]
+    struct ResultRow {
+        lang: ReplyLang,
+        offer: Offers,
+    }
     let lang = detect(&input.text, input.full_size);
-    let offer = ["zh-Hans", "en", "ja"].map(|tag| (tag, lang.offers_translation(UiLocale::from(tag))));
-    let offer = std::collections::BTreeMap::from(offer);
-    Ok(serde_json::json!({"lang": lang, "offer": offer}).to_string())
+    let offer = Offers {
+        en: lang.offers_translation(UiLocale::English),
+        ja: lang.offers_translation(UiLocale::Japanese),
+        zh: lang.offers_translation(UiLocale::Chinese),
+    };
+    serde_json::to_string(&ResultRow { lang, offer }).map_err(|_| "reply_language: invalid result")
 }
