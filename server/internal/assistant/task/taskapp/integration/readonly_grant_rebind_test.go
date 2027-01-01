@@ -197,6 +197,11 @@ type readonlyGrantEnv struct {
 
 func newReadonlyGrantEnv(t *testing.T) *readonlyGrantEnv {
 	t.Helper()
+	return newReadonlyGrantEnvWith(t, nil)
+}
+
+func newReadonlyGrantEnvWith(t *testing.T, configure func(*noReportChannelDevices, *readonlyFollowupHub)) *readonlyGrantEnv {
+	t.Helper()
 	base := &readonlyFollowupHub{
 		cleanupTestHub: &cleanupTestHub{workspaceStartHub: newWorkspaceStartHub("/example/home", "/code/app")},
 		items:          map[string][]proto.Item{"conv1": {{Role: "user", Kind: proto.KindText, Text: "Proceed"}}},
@@ -205,6 +210,11 @@ func newReadonlyGrantEnv(t *testing.T) *readonlyGrantEnv {
 	plain := &noReportChannelHub{readonlyFollowupHub: base, launchers: []proto.Launcher{
 		{Name: "claude", Agent: "claude"}, {Name: "codex", Agent: "codex"},
 	}}
+	devs := &noReportChannelDevices{legacyFindingsDevices: &legacyFindingsDevices{Devices: devices.New(devices.Options{}),
+		hub: base}, hub: plain}
+	if configure != nil {
+		configure(devs, base)
+	}
 	e := &readonlyGrantEnv{
 		hub: &rebindHub{noReportChannelHub: plain},
 		store: &readonlyGrantStore{readonlyModeStore: &readonlyModeStore{legacyFindingsStore: &legacyFindingsStore{dispositionTestStore: newDispositionTestStore()},
@@ -214,11 +224,10 @@ func newReadonlyGrantEnv(t *testing.T) *readonlyGrantEnv {
 		t.Fatal(err)
 	}
 	e.svc = newService(assistant.Options{
-		Hub: e.hub,
-		Devices: &noReportChannelDevices{legacyFindingsDevices: &legacyFindingsDevices{Devices: devices.New(devices.Options{}),
-			hub: base}, hub: plain},
-		Store: func() assistant.Store { return e.store },
-		Logf:  func(string, ...any) {},
+		Hub:     e.hub,
+		Devices: devs,
+		Store:   func() assistant.Store { return e.store },
+		Logf:    func(string, ...any) {},
 	})
 	requireCleanupHTTP(t, e.svc, http.MethodPut, "/api/v1/assistant?manager=assistant", map[string]string{"readonly_mode": "sandbox"})
 	return e

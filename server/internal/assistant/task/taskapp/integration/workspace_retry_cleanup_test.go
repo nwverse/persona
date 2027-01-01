@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -25,6 +26,21 @@ func planTaskWorkspace(t *testing.T, e *readonlyGrantEnv, planID string) (cwd st
 		t.Fatalf("plan tasks = %s (%v)", row.Tasks, err)
 	}
 	return tasks[0].Cwd, tasks[0].WorkspaceResolved
+}
+
+func planTaskMachine(t *testing.T, e *readonlyGrantEnv, planID string) string {
+	t.Helper()
+	row, err := e.store.TaskPlan(t.Context(), planID)
+	if err != nil || row == nil {
+		t.Fatalf("TaskPlan(%s) = %+v (%v)", planID, row, err)
+	}
+	var tasks []struct {
+		Machine string `json:"machine"`
+	}
+	if err := json.Unmarshal(row.Tasks, &tasks); err != nil || len(tasks) != 1 {
+		t.Fatalf("plan tasks = %s (%v)", row.Tasks, err)
+	}
+	return tasks[0].Machine
 }
 
 func clearHandoffFailure(e *readonlyGrantEnv) {
@@ -126,5 +142,50 @@ func TestPreLaunchFailureKeepsPreexistingCreatedCheckoutOnRetry(t *testing.T) {
 	}
 	if cwd, resolved := planTaskWorkspace(t, e, planID); cwd != "/wt/app/fix/cleanup" || resolved == nil || !resolved.Created {
 		t.Fatalf("preexisting checkout was lost on retry failure: cwd=%q resolved=%+v", cwd, resolved)
+	}
+}
+
+// A grant recorded on old machine box continues on its current ID box-renamed. Grant binding must persist the canonical ID
+// so retry validation, workspace admission and revocation scopes all use the same current machine.
+func TestGrantAliasCanonicalizesTaskMachineForRetry(t *testing.T) {
+	e, todoID, _, _ := newGrantScopeEnvWith(t, "Retry keeps canonical grant machine", func(d *noReportChannelDevices, h *readonlyFollowupHub) {
+		d.aliases = map[string]string{"box": "box-renamed"}
+		for i := range h.devices {
+			if h.devices[i].ID == "box" {
+				h.devices = append(h.devices, assistant.Device{ID: "box-renamed", Name: "Box Renamed", Home: h.devices[i].Home, ScratchWorkspace: true, Online: true, Reachable: true, ClaudeVersion: h.devices[i].ClaudeVersion, Engine: h.devices[i].Engine})
+				break
+			}
+		}
+	})
+	grant := makeLegacyGrant(e, t, todoID, "")
+	e.hub.mu.Lock()
+	e.hub.engineCapabilities = true
+	e.hub.mu.Unlock()
+	startsBefore := e.hub.cleanupStarts()
+	planID := startNewWorkspaceContinuationOn(t, e, todoID, grant.ID, "box-renamed", func() { e.store.failHandoff() })
+	waitWorkspaceCond(t, "alias grant failed start to settle", func() bool {
+		e.store.failuresMu.Lock()
+		failures := len(e.store.failures)
+		e.store.failuresMu.Unlock()
+		e.hub.mu.Lock()
+		defer e.hub.mu.Unlock()
+		return failures >= 1 && e.hub.creates == 1 && len(e.hub.removes) == 1
+	})
+	if got := planTaskMachine(t, e, planID); got != "box-renamed" {
+		t.Fatalf("persisted machine after alias grant = %q, want canonical box-renamed", got)
+	}
+	clearHandoffFailure(e)
+	retryFailedTodo(t, e, todoID)
+	waitWorkspaceCond(t, "alias grant retry to recreate the checkout and start", func() bool {
+		e.hub.mu.Lock()
+		defer e.hub.mu.Unlock()
+		return e.hub.creates == 2 && e.hub.cleanupStarts() == startsBefore+1
+	})
+	if got := planTaskMachine(t, e, planID); got != "box-renamed" {
+		t.Fatalf("retry persisted stale machine %q, want canonical box-renamed", got)
+	}
+	cwd, resolved := planTaskWorkspace(t, e, planID)
+	if cwd != "/wt/app/fix/cleanup" || resolved == nil || resolved.Machine != "box-renamed" || !resolved.Created || resolved.Path != "/wt/app/fix/cleanup" {
+		t.Fatalf("retry workspace machine/path = %q %+v, want canonical box-renamed checkout", cwd, resolved)
 	}
 }
