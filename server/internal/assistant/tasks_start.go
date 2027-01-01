@@ -373,6 +373,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			continue
 		}
 		p.Tasks[i].OwnerStarted = ownerStarts(ctx)
+		p.Tasks[i].PlanOnly = s.startsInPlan(ctx, p.Conversation, p.Tasks[i])
 		if planOwnerStep(p.Tasks) == ownerStepIrreversible {
 			continue
 		}
@@ -894,7 +895,7 @@ func (s *Service) startManualReview(ctx context.Context, t *PlanTask) (err error
 			return err
 		}
 		cwd := taskRunDir(*t)
-		if err = s.checkReplacement(ctx, t, m, r, fit, cwd); err != nil {
+		if err = cmp.Or(s.checkReplacement(ctx, t, m, r, fit, cwd), s.holdToPlan(ctx, Todo{}, t, r, fit, params)); err != nil {
 			return err
 		}
 		if err = manualreview.LaunchParams(params, r, s.taskEntry(ctx, mid, fit), answerLanguage(s.hello(ctx).Locale), localTabName(t.Title), t.Prompt, t.Context, cwd, cmp.Or(t.WaitInputID, slotID), t.DoneWhen, t.BoundaryConstraints); err != nil {

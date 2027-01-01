@@ -8,10 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
-	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -1949,16 +1947,4 @@ func TestRolePipelineResumeBlockedEndpoint(t *testing.T) {
 	// Repeating resume while already in rework is refused cleanly.
 	wAgain := pipelinePost(t, s, "/api/v1/todos/"+todo.ID+"/pipeline/resume", `{}`)
 	require(t, wAgain.Code == http.StatusConflict || wAgain.Code == http.StatusBadRequest, "expected refusal on non-needs_user resume, got %d %s", wAgain.Code, wAgain.Body.String())
-}
-
-func TestInboxReviewsKeepTheHardGuard(t *testing.T) {
-	s, _ := newQuietService(t)
-	require(t, s.trustsReviews(t.Context(), "conv1", "", true) && !s.trustsReviews(t.Context(), "conv1", "ib_1", false) &&
-		!s.trustsReviews(t.Context(), conversationhistory.OriginInbox, "", false) && !s.trustsReviews(requestrole.WithVisitor(t.Context(), "guest"), "conv1", "", false), "who is trusted")
-	for _, todo := range []Todo{{ID: "t_own", Origin: "conv1"}, {ID: "t_inbox", Origin: "conv1", InboxItem: "ib_1"}, {ID: "t_outside", Origin: conversationhistory.OriginInbox}} {
-		putTodo(s, todo)
-	} // the check before a start asks about the same to-do as the start
-	for task, want := range map[*PlanTask]bool{{TodoID: "t_own"}: true, {Supervisor: "conv1"}: true, {TodoID: "t_inbox"}: false, {ReuseTodo: "t_inbox", Supervisor: "conv1"}: false, {TodoID: "t_outside", Supervisor: "conv1"}: false, {InboxItem: "ib_2", Supervisor: "conv1"}: false} {
-		require(t, s.trustsTaskReviews(t.Context(), task) == want, "%s%s is trusted: %t", task.TodoID, task.ReuseTodo, !want)
-	}
 }

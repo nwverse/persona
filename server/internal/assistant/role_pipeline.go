@@ -446,6 +446,9 @@ func (s *Service) startRoleWorker(ctx context.Context, t Todo, stage assistantwi
 	params := rolepipeline.WorkerParams(resolved, tp.Tier.Readonly, func() dispatchcap.TaskLauncher { return s.models().StartAgentForResolved(ctx, resolved) }, key)
 	rolepipeline.ApplyWorkerExtras(params, &resolved, prompt, localTabName(title), proto.MergeBoundaryConstraints(resolved.BoundaryConstraints, s.todoBoundaryConstraints(t.ID, confirmed)), tp.Tier.Orchestrator)
 	agentnaming.SetExplicitStartTitle(params, title)
+	if err = s.holdToPlan(ctx, t, nil, resolved, s.models().StartAgentForResolved(ctx, resolved), params); err != nil {
+		return c, err
+	}
 	startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentStartTimeout)
 	defer cancel()
 	if c, err = s.startResolved(carried.dispatch.Bind(startCtx), resolved, params, launchCustodyMeta{ParentKind: db.CustodyParentConversation, ParentSession: supervisorOf(t), Origin: "role-stage", TodoID: t.ID, confirmed: confirmed}); err == nil && c.SessionID == "" && key == "" {

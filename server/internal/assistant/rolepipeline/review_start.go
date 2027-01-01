@@ -7,12 +7,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // TrustsReviews reports whether a pipeline may run a review on its Agent's instructions alone. A visitor's, the inbox's and
-// any other outward work keeps the hard guard, as does work under a read-only caller. The owner's own to-do has no caller.
+// any other outward work starts in plan (HoldToPlan), as does work under a read-only caller. The owner's own to-do has no caller.
 // starting also asks what the caller reads right now; a later stage goes on with the answer its pipeline started with.
 func TrustsReviews(inboxOrVisitor, hasCaller, starting bool, caller func() (outward, reading bool, ceiling string)) bool {
 	if inboxOrVisitor || !hasCaller {
@@ -70,6 +71,21 @@ func NameReviewMode(r assistantwire.ResolvedLaunchWire, fit StartLauncher, param
 	} else {
 		delete(params, "permission_mode")
 	}
+}
+
+// PlanRequired refuses a read-only start that may only plan, on a launcher whose Agent takes no plan: instructions alone
+// would leave that Agent free to write.
+func PlanRequired(launcher string) error {
+	return i18n.Err("assistant-tasks.plan_mode_required", i18n.Args{"launcher": launcher})
+}
+
+// HoldToPlan names plan for a read-only start that nobody the hub trusts approved, or refuses it (PlanRequired).
+func HoldToPlan(fit StartLauncher, launcher string, params map[string]any) error {
+	if fit.StartMode(proto.ModePlan) == "" {
+		return PlanRequired(launcher)
+	}
+	params["permission_mode"] = proto.ModePlan
+	return nil
 }
 
 // ReviewOnInstructions turns a review's start, which its computer refused before anything ran because it cannot hold the
