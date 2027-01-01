@@ -88,6 +88,22 @@ func dispositionBatchHash(ds []dispositionDecision) string {
 	return fmt.Sprintf("%x", sum[:])
 }
 
+func matchActiveDisposition(ls *ledger.State, st *store.State, ds []dispositionDecision) (prev ledger.RetirementOperation, missing []string, ok bool) {
+	prev, ok = ls.FindActiveDispositionByHash(dispositionBatchHash(ds))
+	if !ok {
+		return prev, nil, false
+	}
+	anyPending := false
+	for _, cid := range allCorrectionIDs(ds) {
+		if st == nil || st.Entries[cid] == nil || !slices.ContainsFunc(st.Entries[cid].Verdicts, func(v entry.Verdict) bool { return v.Disposition != nil && v.Disposition.OpID == prev.ID }) {
+			missing = append(missing, cid)
+		} else if entry.IsPendingDisposition(st.Entries[cid]) {
+			anyPending = true
+		}
+	}
+	return prev, missing, len(missing) > 0 || !anyPending
+}
+
 func correctionEntryID(id string) string { return stripMemoryIDPrefix(strings.TrimSpace(id)) }
 
 func (a *app) dispositionSnapshot() *store.State {
@@ -590,6 +606,37 @@ func correctionPendingDay(e *entry.Entry) string {
 	return ""
 }
 
+func (a *app) registerDispositions(opID, at string, ds []dispositionDecision, links map[string]string, targets []string) error {
+	if err := a.undrainedCorrectionEvent(a.c.St.S, targets); err != nil {
+		return err
+	}
+	for _, id := range targets {
+		if a.c.St.S.Entries[id] == nil {
+			return fmt.Errorf("ledger op %s committed but correction %s is unavailable", opID, id)
+		}
+	}
+	for _, d := range ds {
+		for _, cid := range d.CorrectionIDs {
+			if id := correctionEntryID(cid); slices.Contains(targets, id) {
+				e := a.c.St.MutateEntry(id)
+				rec := &entry.DispositionRecord{OpID: opID, Action: d.Action, Destination: d.Destination, Target: d.Target,
+					Reason: strings.TrimSpace(d.Reason), Landed: strings.TrimSpace(d.Landed), PendingDay: correctionPendingDay(e), Repeat: d.Repeat, At: at}
+				if target := links[e.ID]; target != "" {
+					e.LedgerRef = target
+				}
+				e.Flags = slices.DeleteFunc(e.Flags, func(f string) bool { return strings.HasPrefix(f, entry.FlagFastHot) })
+				e.Verdicts = append(e.Verdicts, entry.Verdict{Mark: entry.DispositionVerdictMark, By: ledger.ConfirmedBySupervisor, At: at, Note: rec.Reason, Disposition: rec})
+			}
+		}
+	}
+	if err := a.c.St.SaveReleasingLock(); err != nil {
+		return fmt.Errorf("ledger op %s committed; correction registration not saved: %w", opID, err)
+	}
+	a.c.Publish()
+	a.invalidateMemoryCaches("supervisor_disposition")
+	return nil
+}
+
 func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage, callerRoles []string) (string, error) {
 	in, err := parseDispositionCall(raw, callerRoles)
 	if err != nil {
@@ -612,41 +659,30 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage, cal
 	if in.UndoOpID != "" {
 		return a.undoDispositionLocked(h, in.UndoOpID)
 	}
-	batchHash := dispositionBatchHash(in.Decisions)
-	if prev, ok := h.Snapshot().FindActiveDispositionByHash(batchHash); ok {
-		return dispositionJSON(map[string]any{"ok": true, "op_id": prev.ID, "duplicate": true, "message": "batch already applied"})
+	st, batchHash := a.c.St.S, dispositionBatchHash(in.Decisions)
+	if prev, missing, ok := matchActiveDisposition(h.Snapshot(), st, in.Decisions); ok {
+		if len(missing) == 0 {
+			return dispositionJSON(map[string]any{"ok": true, "op_id": prev.ID, "duplicate": true, "message": "batch already applied"})
+		}
+		if err := a.registerDispositions(prev.ID, prev.At, in.Decisions, prev.Disposition.LedgerRefWrites, missing); err != nil {
+			return "", err
+		}
+		return dispositionJSON(map[string]any{"ok": true, "op_id": prev.ID, "completed": true, "registered": len(missing), "message": "completed missing correction registration for existing batch"})
 	}
-	st := a.c.St.S
 	if err := a.validateDispositions(h.Snapshot(), st, in.Decisions); err != nil {
 		return "", err
 	}
-	before := h.Snapshot().Clone()
+	before, cids := h.Snapshot().Clone(), allCorrectionIDs(in.Decisions)
 	originalRefs := map[string]string{}
-	for _, d := range in.Decisions {
-		for _, cid := range d.CorrectionIDs {
-			id := correctionEntryID(cid)
-			if e := st.Entries[id]; e != nil {
-				originalRefs[id] = e.LedgerRef
-			}
+	for _, id := range cids {
+		if e := st.Entries[id]; e != nil {
+			originalRefs[id] = e.LedgerRef
 		}
 	}
 	now, day := a.localNow().Format(time.RFC3339Nano), a.localDay()
 	op := ledger.RetirementOperation{ID: ledger.NewLocalRetirementOpID(before.RetirementOpSeq), At: now}
 	results := []map[string]any{}
 	links := map[string]string{}
-	prepared := map[string]entry.Verdict{}
-	for _, d := range in.Decisions {
-		rec := &entry.DispositionRecord{OpID: op.ID, Action: d.Action, Destination: d.Destination, Target: d.Target,
-			Reason: strings.TrimSpace(d.Reason), Landed: strings.TrimSpace(d.Landed), Repeat: d.Repeat, At: now}
-		for _, cid := range d.CorrectionIDs {
-			id := correctionEntryID(cid)
-			e := st.Entries[id]
-			one := *rec
-			one.PendingDay = correctionPendingDay(e)
-			verdict := entry.Verdict{Mark: entry.DispositionVerdictMark, By: ledger.ConfirmedBySupervisor, At: now, Note: one.Reason, Disposition: &one}
-			prepared[id] = verdict
-		}
-	}
 	if err = h.Update(func(ls *ledger.State) (bool, error) {
 		for _, d := range in.Decisions {
 			rid := d.RuleID
@@ -737,7 +773,7 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage, cal
 		}
 		op.TargetRuleID = resultsFirstRule(results)
 		op.Disposition = &ledger.DispositionState{BatchHash: batchHash, LedgerRefs: originalRefs, LedgerRefWrites: links}
-		return true, ls.FinishDisposition(&op, before, allCorrectionIDs(in.Decisions))
+		return true, ls.FinishDisposition(&op, before, cids)
 	}); err != nil {
 		return "", err
 	}
@@ -746,22 +782,9 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage, cal
 			return "", fmt.Errorf("ledger op %s committed but correction registration did not run: %w", op.ID, err)
 		}
 	}
-	for cid, verdict := range prepared {
-		e := a.c.St.MutateEntry(cid)
-		if e == nil {
-			return "", fmt.Errorf("ledger op %s committed but correction %s is unavailable", op.ID, cid)
-		}
-		if target := links[e.ID]; target != "" {
-			e.LedgerRef = target
-		}
-		e.Flags = slices.DeleteFunc(e.Flags, func(f string) bool { return strings.HasPrefix(f, entry.FlagFastHot) })
-		e.Verdicts = append(e.Verdicts, verdict)
+	if err := a.registerDispositions(op.ID, now, in.Decisions, links, cids); err != nil {
+		return "", err
 	}
-	if err := a.c.St.SaveReleasingLock(); err != nil {
-		return "", fmt.Errorf("ledger op %s committed; correction registration not saved: %w", op.ID, err)
-	}
-	a.c.Publish()
-	a.invalidateMemoryCaches("supervisor_disposition")
 	return dispositionJSON(map[string]any{"ok": true, "op_id": op.ID, "results": results})
 }
 

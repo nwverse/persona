@@ -533,7 +533,10 @@ func (a *app) describe(name string, raw json.RawMessage, callerRoles ...string) 
 		if in.UndoOpID != "" {
 			return "撤回这一批主管决定：放回这一批之前的样子，期间新来的证据保留。", nil
 		}
-		if prev, ok := a.ledgerSnapshot().FindActiveDispositionByHash(dispositionBatchHash(in.Decisions)); ok {
+		if prev, missing, ok := matchActiveDisposition(a.ledgerSnapshot(), a.dispositionSnapshot(), in.Decisions); ok {
+			if len(missing) > 0 {
+				return fmt.Sprintf("enkeep 记忆：这批决定账本已提交（%s），本次只补完缺漏的 %d 条纠正登记，不再修改账本。", prev.ID, len(missing)), nil
+			}
 			return fmt.Sprintf("enkeep 记忆：这批决定已生效（%s），重复提交不会再次修改账本。", prev.ID), nil
 		}
 		if err := a.validateDispositions(a.ledgerSnapshot(), a.dispositionSnapshot(), in.Decisions); err != nil {
