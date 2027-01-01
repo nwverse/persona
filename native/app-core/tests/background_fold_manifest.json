@@ -1,0 +1,28 @@
+{
+  "names": [
+    "patrol_failed_reply",
+    "scheduled_task_failed_turn",
+    "scheduled_task_api_error_text",
+    "patrol_usage_limit",
+    "relay_failed_reply",
+    "supervision_failed_reply",
+    "failed_tool_then_failed_reply",
+    "interrupted_run",
+    "retries_exhausted",
+    "patrol_refused",
+    "patrol_context_too_long",
+    "silent_finish_then_interrupted",
+    "cut_off_mid_command",
+    "open_question",
+    "review_needs_owner",
+    "silent_finish_then_runtime_noise",
+    "retry_in_progress",
+    "recovered_tool_error",
+    "narration_mentions_error",
+    "quiet_patrol"
+  ],
+  "additional_settled_locks": {
+    "open_question": "unknown",
+    "review_needs_owner": "pending"
+  }
+}

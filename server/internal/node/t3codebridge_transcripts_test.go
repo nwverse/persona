@@ -21,6 +21,8 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
@@ -352,13 +354,13 @@ func TestT3CodeThreadIdentityStaysTheNodes(t *testing.T) {
 		t.Errorf("a2a_get from a claude not the server's went as %v", got["session_id"])
 	}
 	server(os.Getppid())
-	n.runtimes.mu.Lock()
-	h := n.runtimes.owner[t3codeCallerThread]
-	n.runtimes.owner["t3code-copy"] = h
-	h.mu.Lock()
-	h.transcripts["t3code-copy"] = t3codeCallerClaude
-	h.mu.Unlock()
-	n.runtimes.mu.Unlock()
+	h := n.runtimes.OwnerOf(t3codeCallerThread)
+	n.runtimes.TakeSessionList(h, runtimeowner.NewListPush(
+		append(h.Rows(), proto.Session{SessionID: "t3code-copy", Status: proto.StatusWorking}),
+	).WithExtras(&runtimewire.RowExtras{Transcripts: map[string]string{
+		t3codeCallerThread: t3codeCallerClaude,
+		"t3code-copy":      t3codeCallerClaude,
+	}}), nil)
 	if line := refused(todo); !strings.Contains(line, `"is_error":true`) {
 		t.Errorf("todo_decisions with two rows naming the session: %s", line)
 	}
@@ -407,7 +409,7 @@ func TestT3CodeCodexThreadCallsAndSecurityInvariants(t *testing.T) {
 	fixtureSource(n.codexPool, otherThread, codexdaemon.NewSource("/codex", otherThread, ""))
 	hostEnd, bridgeEnd := net.Pipe()
 	go n.runtimeHost.serveConn(context.Background(), hostEnd, "")
-	bridge := runtimeOn(t, bridgeEnd, map[string]any{"runtime": t3code.RuntimeID, "name": "T3 Code", "agent": "codex", "version": "test", "caps": map[string]any{"send": true, "start": true}})
+	bridge := runtimeOn(t, bridgeEnd, map[string]any{"runtime": t3code.RuntimeID, "name": "T3 Code", "agent": "codex", "instance": "t3-bridge", "version": "test", "caps": map[string]any{"send": true, "start": true}})
 	_ = bridge.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": t3Thread, "codex_thread": codexThread, "agent": "codex", "cwd": "/w/app", "status": "working"}}})
 	waitFor(t, "T3 Codex thread claimed", func() bool { row, _ := n.t3codeCodexRowOf(codexThread); return row == t3Thread })
 	ask, refused := mcpRelayChecked(t, n, hub)
@@ -456,19 +458,17 @@ func TestT3CodeCodexThreadCallsAndSecurityInvariants(t *testing.T) {
 	}
 	assertBound("live", "", false)
 	recordtest.Put(n.state, t3Thread, recordtest.Row{TodoCreationID: "todo-1"})
-	h := n.runtimes.owner[t3Thread]
-	h.setCodexThreads(map[string]string{})
-	assertBound("exited with todo", "todo-1", false)
+	h := n.runtimes.OwnerOf(t3Thread)
+	baseRow, _ := h.Row(t3Thread)
 	setExtraRow := func(extra string, threads map[string]string) {
-		n.runtimes.mu.Lock()
-		delete(n.runtimes.owner, "t3code-other")
-		delete(n.runtimes.owner, "t3code-dup")
+		rows := []proto.Session{baseRow}
 		if extra != "" {
-			n.runtimes.owner[extra] = h
+			rows = append(rows, proto.Session{SessionID: extra, Agent: "codex", Cwd: "/w/app", Status: proto.StatusWorking})
 		}
-		n.runtimes.mu.Unlock()
-		h.setCodexThreads(threads)
+		n.runtimes.TakeSessionList(h, runtimeowner.NewListPush(rows).WithExtras(&runtimewire.RowExtras{Threads: threads}), nil)
 	}
+	setExtraRow("", map[string]string{})
+	assertBound("exited with todo", "todo-1", false)
 	setExtraRow("t3code-other", map[string]string{"t3code-other": codexThread})
 	assertBound("moved row", "", true)
 	setExtraRow("", map[string]string{t3Thread: codexThread})
@@ -606,18 +606,6 @@ func TestT3CodeCodexThreadCallsAndSecurityInvariants(t *testing.T) {
 	curEnv[cli] = map[string]string{"CODEX_THREAD_ID": otherThread}
 	assertCaller("child env override", otherThread, "", "")
 	curEnv[cli] = map[string]string{"CODEX_THREAD_ID": codexThread}
-	for _, cfg := range []struct {
-		name, daemon string
-		superseded   bool
-	}{{"remote daemon", "remote", false}, {"superseded", "", true}} {
-		h.mu.Lock()
-		h.daemon, h.superseded = cfg.daemon, cfg.superseded
-		h.mu.Unlock()
-		assertCaller(cfg.name+" T3 bridge", codexThread, "", "")
-	}
-	h.mu.Lock()
-	h.daemon, h.superseded = "", false
-	h.mu.Unlock()
 	for name, mutate := range map[string]func(){
 		"t3 claude child":   func() { curArgv[proc], curExe[proc] = []string{"/usr/local/bin/claude"}, "/usr/local/bin/claude" },
 		"t3 terminal child": func() { curArgv[proc], curExe[proc] = []string{"/bin/zsh", "-l"}, "/bin/zsh" },
@@ -631,4 +619,18 @@ func TestT3CodeCodexThreadCallsAndSecurityInvariants(t *testing.T) {
 		}
 		assertCaller(name+" claimed "+t3Thread, codexThread, t3Thread, "")
 	}
+	parents[proc], curArgv[proc], curExe[proc], curExe[launcher] = launcher, []string{"/usr/local/bin/codex", "app-server"}, "/usr/local/bin/codex", "/bin/t3"
+	// Reconnect the same instance without listing codexThread. A legacy hello without an instance can coexist.
+	replacement := n.runtimes.Open(runtimeowner.NewOpenConn(nil))
+	stale, err := n.runtimes.Hello(replacement, h.Facts().Hello(), nil, nil)
+	if err != nil || len(stale) != 1 || stale[0] != h {
+		t.Fatalf("T3 reconnect returned stale=%v, err=%v, want only the original bridge", stale, err)
+	}
+	assertCaller("superseded T3 bridge", codexThread, "", "")
+	n.runtimes.Remove(h)
+	n.runtimes.Remove(replacement)
+	// Remote daemon bridge: a daemon connection listing the same thread must not pass local OS-lineage checks.
+	daemonH := linkDaemon(t, n.runtimes, nil, t3code.RuntimeID, runtimewire.Hello{Runtime: t3code.RuntimeID, Name: "T3 Code", Agent: "codex"})
+	n.runtimes.TakeSessionList(daemonH, runtimeowner.NewListPush([]proto.Session{baseRow}).WithExtras(&runtimewire.RowExtras{Threads: map[string]string{t3Thread: codexThread}}), nil)
+	assertCaller("remote daemon T3 bridge", codexThread, "", "")
 }

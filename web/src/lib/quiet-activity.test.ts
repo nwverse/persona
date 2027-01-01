@@ -308,4 +308,51 @@ describe("Background activity projection", () => {
     expect(split.activity[0].feed).toEqual([]);
     expect(split.timelineFeed.map((item) => item.id)).toEqual(["f-user-routed", "f-interrupted", "f-settled-task"]);
   });
+
+  it("maps unverdicted automated assistant routed receipts to supervision while keeping interrupted/still_running/owner_referenced receipts outside", () => {
+    const lines = chatLines([input, finish, receipt, answer, next], {
+      main: true, background: true, pushGrading: true, foldClasses: new Set(["supervision"]),
+    });
+    const autoRouted: FeedItem = {
+      ...feed("f-auto-routed", "routed", 3),
+      body: { from: "assistant", text: "[Persona PR Event — automated hub notification, not a user instruction]" },
+    };
+    const interrupted: FeedItem = {
+      ...feed("f-interrupted", "routed", 3),
+      body: { from: "assistant", interrupted: true, text: "Stopped and sent" },
+    };
+    const stillRunning: FeedItem = {
+      ...feed("f-running", "routed", 3),
+      body: { from: "assistant", still_running: true, text: "Still running" },
+    };
+    const ownerRef: FeedItem = {
+      ...feed("f-owner", "routed", 3),
+      body: { from: "assistant", owner_referenced: true, text: "Owner ref" },
+    };
+    const blankText: FeedItem = {
+      ...feed("f-blank", "routed", 3),
+      body: { from: "assistant", text: "   " },
+    };
+    const missingText: FeedItem = {
+      ...feed("f-missing", "routed", 3),
+      body: { from: "assistant" },
+    };
+    const successorRouted: FeedItem = {
+      ...feed("f-successor", "routed", 3),
+      body: { from: "assistant", new_agent: "sess-2", text: "Continue on successor" },
+    };
+    const split = splitBackgroundActivity(lines, [autoRouted, interrupted, stillRunning, ownerRef, blankText, missingText, successorRouted], undefined, {
+      foldClasses: new Set(["supervision"]),
+      insideFeedIds: new Set(),
+      timelineVerdictIds: new Set(),
+    });
+    expect(split.activity).toHaveLength(1);
+    expect(split.activity[0].feed.map((item) => item.id)).toEqual(["f-auto-routed"]);
+    expect(split.timelineFeed.map((item) => item.id)).toEqual(["f-interrupted", "f-running", "f-owner", "f-blank", "f-missing", "f-successor"]);
+
+    // Legacy unadopted split (foldClasses undefined) also keeps blank assistant routed receipts outside.
+    const legacySplit = splitBackgroundActivity(chatLines([input, finish, receipt, answer, next], { main: true }), [autoRouted, blankText, missingText]);
+    expect(legacySplit.activity[0].feed.map((item) => item.id)).toEqual(["f-auto-routed"]);
+    expect(legacySplit.timelineFeed.map((item) => item.id)).toEqual(["f-blank", "f-missing"]);
+  });
 });

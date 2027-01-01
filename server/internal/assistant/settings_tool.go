@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	"github.com/nwverse/persona/server/internal/assistant/task/manualreview"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -463,9 +464,6 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		s.idleCompactNumber(idlecompact.AgyMinutesKey, getSet),
 		s.idleCompactNumber(idlecompact.AgyTokensKey, getSet),
 		s.idleCompactNumber(idlecompact.ReleaseKey, getSet),
-		{Setting: settings.ManagerEntry(readonlyModeKey, getSet),
-			get: func(ctx context.Context) (string, error) { return s.settings(ctx).Permissions.Readonly(), nil },
-			set: s.setReadonlyMode},
 		{Setting: settings.ManagerEntry(permissions.PermissionTierKey, getSet),
 			get: func(ctx context.Context) (string, error) { return s.settings(ctx).Permissions.Tier(), nil },
 			set: s.setPermissionTier},
@@ -489,6 +487,18 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		}, cardTitle: func(l i18n.Lang) string { return i18n.T(l, "assistant-capabilities.tool_surface_title") }},
 		s.supervisionPromptSetting(supervisionprompt.LeaderAcceptanceKey, getSet),
 		s.supervisionPromptSetting(supervisionprompt.AutoReviewFocusKey, getSet),
+		{Setting: settings.ManagerEntry(manualreview.Key, getSet),
+			get: func(ctx context.Context) (string, error) { return manualreview.Document(ctx, s.store()) },
+			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+				if _, err := manualreview.Parse(raw); err != nil {
+					return nil, err
+				}
+				before, err := manualreview.Document(ctx, s.store())
+				if err != nil {
+					return nil, err
+				}
+				return &ownChange{preview: &settingChangePreview{before: before, after: string(raw)}, apply: func(ctx context.Context) (string, error) { return manualreview.Save(ctx, s.store(), raw) }}, nil
+			}},
 		{Setting: settings.ManagerEntry(maxReworkRoundsKey, getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.maxReworkRounds(ctx)), nil },
 			set: s.setMaxReworkRounds},
@@ -1304,7 +1314,7 @@ func (s *Service) eligibleInternalCaller(ctx context.Context, machine, session s
 	return cardpolicy.FleetCallerEligible(cardpolicy.NewFleetCallerInput(
 		true, machine, session,
 		s.machineTrust(ctx, machine), s.schedule().IsUnattended(ctx, machine, session),
-		s.isGuest(ctx, machine, session), s.isInboxAgent(session) || s.isInboxModelCall(ctx, machine, session, ""),
+		s.isGuest(ctx, machine, session), s.isInboxAgent(session) || s.inboxAccess().IsModelCall(ctx, machine, session, ""),
 		s.isAsideModelCall(ctx, machine, session, ""), s.meetingHooks().TurnNow(machine, session), space,
 	))
 }

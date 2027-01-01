@@ -359,6 +359,9 @@ go server/internal/assistant/launcherlist core
 go server/internal/assistant/launch/launchadapt core
 go server/internal/assistant/launch/launchtest core
 go server/internal/assistant/freshness core
+go server/internal/assistant/inbox/assist/access core
+go server/internal/assistant/inbox/assist/post core
+go server/internal/assistant/inbox/assist/senders core
 go server/internal/assistant/inbox/assist core
 go server/internal/assistant/inbox/source core
 go server/internal/assistant/inboxautoagent core
@@ -616,6 +619,7 @@ go server/internal/assistant/task/lifecycleapi core
 go server/internal/assistant/task/lifecycleapi/integration core
 go server/internal/assistant/task/links core
 go server/internal/assistant/task/links/linksadapt core
+go server/internal/assistant/task/manualreview core
 go server/internal/assistant/task/orphans core
 go server/internal/assistant/task/orphans/internal/door core
 go server/internal/assistant/task/orphans/orphantest core
@@ -861,6 +865,7 @@ go server/internal/extmgr/resultjson core
 go server/internal/extmgr/reviewowner core
 go server/internal/extmgr/sandboxmedia core
 go server/internal/extmgr/settingspatch core
+go server/internal/extmgr/skillrules core
 go server/internal/extmgr/sourcechat core
 go server/internal/extmgr/sourceguard core
 go server/internal/extmgr/sourcesubs core
@@ -918,6 +923,7 @@ go server/internal/hub/machinecards/assignment core
 go server/internal/hub/machinecards/codexinventory core
 go server/internal/hub/machinecards/keptentry core
 go server/internal/hub/machinecards/registry core
+go server/internal/hub/machinecards/trust core
 go server/internal/hub/machineremove core
 go server/internal/hub/peercount core
 go server/internal/hub/personas core
@@ -1035,6 +1041,7 @@ go server/internal/node/agentexec/agy/usagedir core
 go server/internal/node/agentexec/catalogsupport core
 go server/internal/node/agentexec/cindy core
 go server/internal/node/agentexec/claude core
+go server/internal/node/agentexec/claude/ccplugin core
 go server/internal/node/agentexec/claude/claudemodels core
 go server/internal/node/agentexec/claude/desktop core
 go server/internal/node/agentexec/claude/inputbox core
@@ -1137,6 +1144,7 @@ go server/internal/node/integration/runtime core
 go server/internal/node/integration/sessionops core
 go server/internal/node/iphoneport core
 go server/internal/node/larkgate core
+go server/internal/node/larkgate/approval core
 go server/internal/node/larkgateport core
 go server/internal/node/launchhook core
 go server/internal/node/localclitest core
@@ -1171,6 +1179,8 @@ go server/internal/node/preview/previewhost core
 go server/internal/node/resident core
 go server/internal/node/resident/listpush core
 go server/internal/node/resident/ownerlines core
+go server/internal/node/resident/runtimeowner core
+go server/internal/node/resident/runtimewire core
 go server/internal/node/resident/sessionlist core
 go server/internal/node/resident/update core
 go server/internal/node/resumesignintest core

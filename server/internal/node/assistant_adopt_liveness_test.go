@@ -223,7 +223,7 @@ func TestRuntimeMCPCallFromAnotherWorkerIsRefused(t *testing.T) {
 	if err := host.peer.Notify("runtime.assistant_pids", map[string]any{"pids": map[string]int{sessionB: worker.Process.Pid}}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the worker report", func() bool { return len(n.runtimes.assistantWorkers()) == 1 })
+	waitFor(t, "the worker report", func() bool { return len(n.runtimes.AssistantWorkers()) == 1 })
 	answers := bufio.NewReader(stdout)
 	call := func(session string) map[string]any {
 		t.Helper()

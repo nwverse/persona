@@ -1,6 +1,8 @@
 package models
 
 import (
+	"context"
+
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -16,9 +18,6 @@ func StartTakesModesFor(agent string, listed proto.PermissionModeSet) bool {
 // replay must not carry an earlier writable mode across a narrower resolution.
 func (a StartAgent) resolvedMode(mode string, r assistantwire.ResolvedLaunchWire) string {
 	if a.Agent == "pi" {
-		if r.EnforcesReadonly() {
-			return a.StartMode(proto.ModePlan)
-		}
 		if r.Capability == "workspace" && mode == proto.ModeBypass {
 			return ""
 		}
@@ -26,13 +25,16 @@ func (a StartAgent) resolvedMode(mode string, r assistantwire.ResolvedLaunchWire
 	return a.StartMode(mode)
 }
 
+// NamesMode reports whether a start of r gives its launcher the admitted mode. A launcher that takes no mode, or not
+// this one, starts without.
+func (c *Component) NamesMode(ctx context.Context, r assistantwire.ResolvedLaunchWire) bool {
+	return c.StartAgentForResolved(ctx, r).StartMode(r.LegacyMode) != ""
+}
+
 // TaskStartMode settles the final node mode after placement and any launcher switch.
 func (a StartAgent) TaskStartMode(mode, capability string, r assistantwire.ResolvedLaunchWire, caller *string, readonly bool, fallback func() string) string {
 	if !a.TakesModes() {
 		return ""
-	}
-	if a.Agent == "pi" && (readonly || capability == "readonly" || r.Capability == "readonly") {
-		return a.StartMode(proto.ModePlan)
 	}
 	if dispatchcap.IsPlanCapability(capability) {
 		mode = proto.ModePlan

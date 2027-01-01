@@ -1,10 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="assistant_governance_tasks_header">Task governance</string>
-    <string name="assistant_governance_readonly_mode">Read-only Agent mode</string>
-    <string name="assistant_governance_readonly_sandbox">Sandbox</string>
-    <string name="assistant_governance_readonly_prompt">Prompt only</string>
-    <string name="assistant_governance_readonly_caption">Controls how read-only tasks are enforced: sandbox restricts write operations at the tool/OS layer, while prompt only instructs the Agent.</string>
     <string name="assistant_governance_start_requested">Auto-start requested tasks</string>
     <string name="assistant_governance_start_requested_caption">Start Agent tasks you explicitly ask for without an extra confirmation card.</string>
     <string name="assistant_governance_delivery_gate">Completion gate</string>

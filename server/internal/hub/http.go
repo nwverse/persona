@@ -177,7 +177,7 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 
 // auditRequest records a security-sensitive machine action as the actor behind the request's credential.
 func (h *Hub) auditRequest(r *http.Request, id, action string, raw []byte) {
-	h.machineAudit(r.Context(), id, action, trustActor(principalOf(r.Context())), raw)
+	h.machineTrust().Audit(r.Context(), id, action, principalOf(r.Context()).machineCaller().Actor, raw)
 }
 
 func (h *Hub) outerLayers(routes http.Handler) http.Handler {
@@ -874,7 +874,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p startpl
 		Wait: h.waitManagerOf, Offers: h.managerCan, Offline: func(w http.ResponseWriter) { callErrNoRequest(w, errManagerOffline) },
 	}, startplan.Target[Machine]{
 		Owner: h.sessionOwner, Own: h.managerSelector().Own, Machine: h.reg().MachineByID, ID: func(m *Machine) string { return m.cfg.ID },
-		Cwd: startCwd, Revoked: h.isRevokedID, Untrusted: h.machineUntrusted, Announces: (*Machine).announces,
+		Cwd: startCwd, Revoked: h.machineAccess().RevokedID, Untrusted: h.trust.Untrusted, Announces: (*Machine).announces,
 		Modes: h.modeAccess(), Sessions: h.privateSessions(),
 	}) {
 		return
@@ -2356,7 +2356,36 @@ func (h *Hub) clientAdmission() httpauth.ClientAdmission[principal] {
 	}
 }
 
+func (h *Hub) trustedProxyVerifier() *httpauth.ProxyAssertionVerifier {
+	h.public.mu.RLock()
+	v := h.public.trustedProxy
+	h.public.mu.RUnlock()
+	return v
+}
+
 func (h *Hub) requestAuth() httpauth.RequestAuth[principal] {
+	var proxyHeader string
+	if h.cfg != nil && h.cfg.Security.TrustedProxy != nil {
+		proxyHeader = h.cfg.Security.TrustedProxy.Header
+	}
+	var proxyAuth func(*http.Request, string) (principal, bool)
+	if h.cfg != nil && h.cfg.Security.TrustedProxy != nil {
+		proxyAuth = func(r *http.Request, raw string) (principal, bool) {
+			v := h.trustedProxyVerifier()
+			if v == nil {
+				return principal{}, false
+			}
+			// Always gate on the immediate transport peer (remoteIP), never X-Forwarded-For or Forwarded.
+			if _, forwarded := forwardedOf(r); forwarded {
+				return principal{}, false
+			}
+			id, err := v.Verify(remoteIP(r), raw)
+			if err != nil {
+				return principal{}, false
+			}
+			return principalFromIdentity(id), true
+		}
+	}
 	return httpauth.RequestAuth[principal]{
 		Client: h.clientAdmission(), Budget: h.failureBudget(), Proof: h.proofSource(), Modes: h.modeAccess(),
 		Component: h.busCaller, BindComponent: func(r *http.Request, p httpauth.Principal) *http.Request {
@@ -2365,7 +2394,11 @@ func (h *Hub) requestAuth() httpauth.RequestAuth[principal] {
 		Admin: func(w http.ResponseWriter, r *http.Request) (*http.Request, bool, bool) {
 			return h.adminCore().TryReadOnlyAuth(w, r)
 		},
-		Local: forwardedLocal, VerifyURL: h.verifySignedURL, Resolve: func(ctx context.Context, tok string) (principal, bool, error) {
+		Local:             forwardedLocal,
+		ProxyAssertion:    proxyAuth,
+		ProxyAssertionHdr: proxyHeader,
+		VerifyURL:         h.verifySignedURL,
+		Resolve: func(ctx context.Context, tok string) (principal, bool, error) {
 			return h.devtok.devices.Resolve[principal](ctx, tok, h.credentialLookupDeps())
 		},
 		Extension: h.authorizeExtension, FromIdentity: principalFromIdentity,

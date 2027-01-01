@@ -3,11 +3,13 @@
 import { t } from "../i18n";
 import { toast } from "../ui/atoms";
 import { api, ApiError, credentialOwner, getToken, isTransient } from "./api";
+import { errorObjectHasTerminalStop } from "./api-errors";
 import { START_OPS_FEATURE, type StartRetry } from "./assistant-start";
 import { uuid } from "./format";
 import { apiOp, untilDelivered } from "./ops";
 import { navigate } from "./router";
 import { getState } from "./store";
+import { isPreHandlerRouteAbsent } from "./task-twin";
 import type { Session } from "./types";
 
 type TurnReceipt = {
@@ -30,10 +32,12 @@ function receiptMessage(error: Record<string, unknown> | undefined, fallback: st
   return fallback;
 }
 
-function uncertain(receiptError?: Record<string, unknown>): ApiError {
+function uncertain(receiptError?: Record<string, unknown>, post?: ApiError): ApiError {
   const body: Record<string, unknown> = { ...receiptError, code: "assistant_in_doubt", delivered: "unknown" };
   if (receiptError?.code === "node_unreachable" && !body.action) body.action = "wake_computer";
   const message = receiptMessage(receiptError, t("lib-api.turn_outcome_uncertain"));
+  // Keep the admission response for diagnostics when the receipt cannot settle it.
+  if (post) return new ApiError(post.status, message, body, false, post.requestId, post.requestPath, post.retryAfter, true);
   return new ApiError(502, message, body);
 }
 
@@ -42,11 +46,18 @@ function scopedTurnRequest(headers?: HeadersInit) {
   const current = () => getToken() === token && credentialOwner() === tokenOwner;
   const check = () => { if (!current()) throw new DOMException("Retired conversation request", "AbortError"); };
   const init = { headers, token, tokenOwner, isAuthContextCurrent: current, skipManagerSelection: true };
-  const read = (id: string) => {
+  const read = async (id: string) => {
     check();
-    return api<TurnReceipt>(`/assistant/turns/${id}`, init);
+    const receipt = await api<TurnReceipt>(`/assistant/turns/${id}`, init);
+    check();
+    if (receipt?.operation_id !== id) throw uncertain();
+    return receipt;
   };
-  return { init, read, check };
+  const recover = (id: string, failure: ApiError) => untilDelivered(() => read(id)).catch(() => {
+    check();
+    throw failure;
+  });
+  return { init, read, recover, check };
 }
 
 async function waitForAssistantTurn(first: TurnReceipt, id: string, request: ReturnType<typeof scopedTurnRequest>): Promise<Started> {
@@ -73,7 +84,7 @@ async function waitForAssistantTurn(first: TurnReceipt, id: string, request: Ret
       receipt = await request.read(id);
     } catch (e) {
       request.check();
-      if (e instanceof ApiError && e.status === 404) throw uncertain();
+      if (e instanceof ApiError && e.code === "assistant_in_doubt") throw e;
       if (!isTransient(e) && !(e instanceof ApiError && [502, 503, 504].includes(e.status))) throw uncertain();
     }
   }
@@ -109,9 +120,11 @@ async function requestStart(json: unknown, headers?: HeadersInit, opId?: string)
   try {
     first = receipts ? await apiOp<TurnReceipt>(path, { ...init, opId, query }) : await api<TurnReceipt>(path, init);
   } catch (e) {
-    if (!query || !(e instanceof ApiError && e.code === "assistant_in_doubt")) throw e;
+    if (!(e instanceof ApiError)) throw e;
+    const failure = e.bodyReadFailed && e.body.delivered === "unknown" ? uncertain({ operation_id: opId ?? e.body.operation_id }, e) : e;
+    if (!query || failure.code !== "assistant_in_doubt") throw failure;
     // The hub can lose its POST reply after the manager committed admission.
-    first = await untilDelivered(() => request.read(opId!)).catch(() => { throw e; });
+    first = await request.recover(query.defer_start, failure);
   }
   return waitForAssistantTurn(first, opId ?? "", request);
 }
@@ -122,6 +135,12 @@ export function showLauncherNote(conversation: string, note?: string) {
   if (!note || notesShown.has(`${conversation}\n${note}`)) return;
   notesShown.add(`${conversation}\n${note}`);
   toast(note, "info", { label: t("lib-readiness.action_main_chat_model"), run: () => navigate("/settings?tab=models#settings-model-config") });
+}
+
+export function isInboxHandoffRouteAbsent(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 404 || error.status === 405)
+    && !error.bodyReadFailed && isPreHandlerRouteAbsent(error)
+    && error.body.delivered === undefined && !errorObjectHasTerminalStop(error.body);
 }
 
 /** Older managers have no queue endpoint. Its 404/405 is the only fallback
@@ -141,11 +160,12 @@ export async function enqueueInboxTurn(path: string, input: unknown, id: string,
       }
     });
   } catch (e) {
-    if (!mayBeAccepted) {
-      if (e instanceof ApiError && (e.status === 404 || e.status === 405)) return undefined;
+    const lost = e instanceof ApiError && e.bodyReadFailed && (e.body.delivered === "unknown" || e.status === 404 || e.status === 405 || e.status === 409);
+    if (!mayBeAccepted && !lost) {
+      if (isInboxHandoffRouteAbsent(e)) return undefined;
       throw e;
     }
-    first = await untilDelivered(() => request.read(id)).catch(() => { throw uncertain(); });
+    first = await request.recover(id, lost ? uncertain({ operation_id: id }, e) : uncertain());
   }
   request.check();
   if (first?.operation_id !== id) throw uncertain();

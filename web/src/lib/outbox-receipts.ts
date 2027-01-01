@@ -6,7 +6,7 @@ import { errorObjectHasAccountRestriction } from "./api-errors";
 import { isEcho, type Seen } from "./echo";
 import { activityOf, isUUID } from "./format";
 import { getSession, getState, onHubEvent, subscribe } from "./store";
-import { bindAutomaticReceiptChecks, checkOutbox, claimedLines, clearAutoCheck, clearFailure, CLOCK_SLACK_MS, FAILED_RETENTION_MS, failureDetails, heldOnComputer, inDoubtReason, isFastSettleCommand, neverAnswered, outboxEntry, outboxKey, outboxSent, receiptRefreshes, retryOutboxEntry, update, type ClientOperation, type OutboxCheck, type OutboxEntry, type ReceiptGate } from "./outbox";
+import { bindAutomaticReceiptChecks, checkOutbox, claimedLines, confirmDelivery, refreshOutboxTranscript, unconfirmedReceipt, clearAutoCheck, clearFailure, CLOCK_SLACK_MS, FAILED_RETENTION_MS, failureDetails, heldOnComputer, inDoubtReason, isFastSettleCommand, neverAnswered, outboxEntry, outboxKey, outboxSent, receiptRefreshes, retryOutboxEntry, update, type ClientOperation, type OutboxCheck, type OutboxEntry, type ReceiptGate } from "./outbox";
 import { usersShown } from "./outbox-ask";
 import { timeNs, timeOrNaN } from "./times";
 import { isKept, type KeptReply } from "./undelivered";
@@ -151,6 +151,25 @@ const pageReady = () => globalThis.document?.visibilityState !== "hidden"
   && globalThis.navigator?.onLine !== false
   && !isWriteBlockedByCompat();
 
+/** Apply the receipt only to the original draft and credential owner. */
+export async function reconcileDelivery(mid: string, sid: string, entry: OutboxEntry,
+  auth: { token: string; tokenOwner: string; isAuthContextCurrent: () => boolean }, gate: ReceiptGate | boolean, at: number, refreshTranscript: boolean): Promise<OutboxCheck> {
+  const verdict = await readReceipt(mid, sid, entry, auth, gate);
+  if (!auth.isAuthContextCurrent() || verdict.result === "stale") return "stale";
+  if (verdict.gone || (entry.inChat !== undefined && verdict.patch?.delivered && !verdict.patch.cancelled)) {
+    confirmDelivery(mid, sid, entry.id);
+    return "applied";
+  }
+  const key = outboxKey(mid, sid);
+  if ((typeof gate === "function" || !refreshTranscript) && !entry.delivered && verdict.patch?.delivered) receiptRefreshes.add(key);
+  else if (refreshTranscript) refreshOutboxTranscript(key);
+  if (!auth.isAuthContextCurrent()) return "stale";
+  const ok = verdict.result !== "unavailable" && !verdict.open;
+  if (!verdict.patch) return unconfirmedReceipt(key, entry, at, verdict.result, ok);
+  update(key, entry.id, { ...verdict.patch, asked: { at, ok } });
+  return verdict.result;
+}
+
 export async function readReceipt(mid: string, sid: string, entry: OutboxEntry, auth: Parameters<typeof api>[1], gate?: ReceiptGate | boolean): Promise<Verdict> {
   const canDispatch = typeof gate === "function" ? gate : undefined;
   const watcherless = gate === true;
@@ -232,8 +251,11 @@ export async function readReceipt(mid: string, sid: string, entry: OutboxEntry, 
 
 /** Whether the entry's own failure was a terminal refusal or account restriction: a conflicting compaction receipt
  *  must not turn it into an automatic compaction retry. */
-function stopsForReview(code: string | undefined): boolean {
-  return code === "safeguards_refusal" || code === "account_hold" || errorObjectHasAccountRestriction({ code });
+function stopsForReview(entry: Pick<OutboxEntry, "code" | "terminalStop">): boolean {
+  return Boolean(entry.terminalStop)
+    || entry.code === "safeguards_refusal"
+    || entry.code === "account_hold"
+    || errorObjectHasAccountRestriction({ code: entry.code });
 }
 
 /** What a receipt settles; undefined when it settles nothing. `missing`: the hub says it has no such operation. */
@@ -260,7 +282,7 @@ export function judge(op: ClientOperation | undefined, missing: boolean, entry: 
   }
   if (entry.state === "sent" && !entry.queued) return undefined;
   if (receipt?.state === "failed" || delivered === "none") {
-    if (outcome?.code === "compacting" && stopsForReview(entry.code)) return undefined;
+    if (outcome?.code === "compacting" && stopsForReview(entry)) return undefined;
     const failure = outcome ? failureDetails(outcome) : { ...clearFailure, error: t("lib-outbox.delivery_failed") };
     return { result: "not_applied", patch: { ...failure, ...clearAutoCheck, queued: undefined, queuedScope: undefined, restoredAt: undefined, state: "failed", inDoubt: false, newId: true, checkFailed: undefined, unconfirmedEcho: undefined, inChat: undefined } };
   }

@@ -310,6 +310,7 @@ extension ChatLines {
         case .userImages(_, let items), .recaps(_, let items): items.first?.ts
         case .apiError(let item, _, _): item.ts
         case .feed(let f): f.at
+        case .supervision, .backgroundGroup, .backgroundFold: inputTime(line)
         default: nil
         }
     }

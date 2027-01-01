@@ -6,6 +6,7 @@
 mod codec;
 mod parse;
 mod route;
+mod vocabulary;
 
 use std::collections::BTreeSet;
 
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::ids_wire::{ConversationID, ExtensionID, HubID, InboxItemID, MachineID, SessionID, TodoID};
 use crate::projection_input::Record;
 use codec::{Encoding, escape};
+use vocabulary::{KnowledgeKind, SettingsTab};
 
 #[derive(Debug, Deserialize)]
 #[serde(transparent)]
@@ -88,11 +90,11 @@ enum Page {
         id: TodoID,
     },
     Knowledge {
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        kind: String,
+        #[serde(default, skip_serializing_if = "KnowledgeKind::is_root")]
+        kind: KnowledgeKind,
     },
     KnowledgeEntry {
-        kind: String,
+        kind: KnowledgeKind,
         id: String,
     },
     Machines {},
@@ -104,12 +106,14 @@ enum Page {
         range: String,
     },
     Settings {
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        tab: String,
+        #[serde(default, skip_serializing_if = "SettingsTab::is_root")]
+        tab: SettingsTab,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         item: String,
-        #[serde(skip_deserializing, skip_serializing_if = "String::is_empty")]
-        manager: String,
+        #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+        manager: Option<SettingsOwner>,
+        #[serde(skip_deserializing, skip_serializing_if = "Option::is_none", rename = "otherManager")]
+        other_manager: Option<SettingsOwner>,
     },
     Extension {
         extension: ExtensionID,
@@ -118,6 +122,10 @@ enum Page {
         state: String,
     },
 }
+
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+struct SettingsOwner(String);
 
 fn empty_machine(id: &MachineID) -> bool {
     id.as_str().is_empty()
@@ -134,18 +142,6 @@ enum Subview {
 enum SessionView {
     Chat,
     Term,
-}
-
-// server/internal/deeplink.Settings writes just these four. Clients can also *read*
-// state for sources and integration for integrations (see route::settings).
-fn item_key(tab: &str) -> Option<&'static str> {
-    match tab {
-        "models" => Some("purpose"),
-        "channels" => Some("channel"),
-        "connectors" => Some("connector"),
-        "extensions" => Some("extension"),
-        _ => None,
-    }
 }
 
 fn path(root: &str, segments: &[&str], pairs: &[(&str, &str)]) -> Result<String, &'static str> {
@@ -192,9 +188,11 @@ fn build(page: &Page) -> Result<String, &'static str> {
         Page::InboxItem { id, manager } => path("/inbox", &[id.as_str()], &[("manager", manager)]),
         Page::Todos { .. } => Ok("/todos".into()),
         Page::Todo { id } => path("/todos", &[id.as_str()], &[]),
-        Page::Knowledge { kind } if kind.is_empty() => Ok("/kb".into()),
-        Page::Knowledge { kind } => path("/kb", &[kind], &[]),
-        Page::KnowledgeEntry { kind, id } => path("/kb", &[kind, id], &[]),
+        Page::Knowledge {
+            kind: KnowledgeKind::Root,
+        } => Ok("/kb".into()),
+        Page::Knowledge { kind } => path("/kb", &[kind.segment()?], &[]),
+        Page::KnowledgeEntry { kind, id } => path("/kb", &[kind.segment()?, id], &[]),
         Page::Machines {} => Ok("/machines".into()),
         Page::Machine {
             id,
@@ -202,9 +200,11 @@ fn build(page: &Page) -> Result<String, &'static str> {
             ..
         } => path("/machines", &[id.as_str(), "terminal"], &[]),
         Page::Machine { id, .. } => path("/machines", &[id.as_str()], &[]),
-        Page::Settings { tab, item, .. } => {
-            path("/settings", &[], &[("tab", tab), (item_key(tab).unwrap_or(""), item)])
-        }
+        Page::Settings { tab, item, .. } => path(
+            "/settings",
+            &[],
+            &[("tab", tab.as_str()), (tab.write_key().unwrap_or(""), item)],
+        ),
         Page::Extension { extension, ui, state } => path("/extension", &[extension.as_str(), ui], &[("state", state)]),
     }
 }
@@ -255,4 +255,41 @@ pub fn project(input: &Input) -> Result<impl Serialize, &'static str> {
 pub fn project_json(json: &str) -> Result<String, &'static str> {
     let input = serde_json::from_str(json).map_err(|_| "deep_links: invalid input")?;
     serde_json::to_string(&project(&input)?).map_err(|_| "deep_links: invalid result")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn knowledge_pages_retain_unknown_kinds_without_promoting_them() {
+        for (name, id) in [("knowledge", None), ("knowledge-entry", Some("entry"))] {
+            let mut wire = json!({"page":name,"kind":"Future/Kind"});
+            if let Some(id) = id {
+                wire["id"] = json!(id);
+            }
+            let page: Page = serde_json::from_value(wire.clone()).unwrap();
+            match &page {
+                Page::Knowledge { kind } | Page::KnowledgeEntry { kind, .. } => {
+                    assert_eq!(*kind, KnowledgeKind::Unknown("Future/Kind".into()));
+                }
+                _ => panic!("not a knowledge page"),
+            }
+            assert_eq!(serde_json::to_value(&page).unwrap(), wire);
+            assert!(build(&page).is_err());
+        }
+    }
+
+    #[test]
+    fn settings_unknown_is_not_an_alias_or_an_item_tab() {
+        let wire = json!({"page":"settings","tab":"Connectors@work","item":"ignored"});
+        let page: Page = serde_json::from_value(wire.clone()).unwrap();
+        let Page::Settings { tab, .. } = &page else {
+            panic!("not Settings")
+        };
+        assert_eq!(*tab, SettingsTab::Unknown("Connectors@work".into()));
+        assert_eq!(serde_json::to_value(&page).unwrap(), wire);
+        assert_eq!(build(&page).unwrap(), "/settings?tab=Connectors%40work");
+    }
 }

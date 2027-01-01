@@ -1236,6 +1236,8 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
     /// there is filed under Done (`TodoTriageLogic`). Nil when never seen, and from older hubs.
     var seenAt: Date?
     var origin: String?
+    /// Legacy list rows can name an originating conversation independent of their direction or supervisor.
+    var linkedConversationID: String?
     /// `concern` for something the owner raised in the main conversation; nil for an ordinary to-do or an older hub.
     /// Kept as a string so a kind this build does not know remains an ordinary to-do (#3582).
     var kind: String?
@@ -1360,6 +1362,7 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
         case id, title, notes, origin, kind, agents, spaces, quiet, stage, supervision, priority, ask, delivery, lineage, manager, orphaned, project, check, after, wait
         case prerequisites
         case audience, brief
+        case linkedConversationID = "conversation_id"
         case decisionReview = "decision_review", decisionLater = "decision_later", itemType = "item_type", goalReview = "goal_review"
         case rolePipeline = "role_pipeline", directionID = "direction_id", effectiveDirectionID = "effective_direction_id"
         case corePhase = "phase", askPending = "ask_pending", coreIdle = "idle", coreNeeds = "needs"
@@ -1450,6 +1453,7 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt)
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
         origin = try c.decodeIfPresent(String.self, forKey: .origin)
+        linkedConversationID = c.decodeLossyIfPresent(String.self, forKey: .linkedConversationID)
         itemType = try c.decodeIfPresent(TodoBoardItemType.self, forKey: .itemType)
         audience = try c.decodeIfPresent(String.self, forKey: .audience)
         brief = try c.decodeIfPresent(BriefMarker.self, forKey: .brief)
@@ -2212,15 +2216,37 @@ nonisolated extension APIClient {
         case read(CoreTaskPages)
     }
 
-    /// Fetches the Core Task list with `include=owner_rows`, verifying the Hub's honoring header on every page and
-    /// following `next_cursor` to the last page with a bounded number of pages.
-    private func coreTaskList(etag: String?) async throws -> CoreTaskListRead {
+    var supportsConversationTasks: Bool {
+        let routes = taskRouteFeatures
+        let features = routes.targetUnknown ? helloTaskRouteFeatures : routes
+        return features.tasksContracts && features.tasksConversationFilter
+    }
+
+    /// A conversation read never calls the hub-wide list or personal items, even on a route miss.
+    func conversationTasks(_ conversation: String) async throws -> (rows: [TodoItem], core: Bool, views: [String: TodoSummary])? {
+        guard !conversation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        if supportsConversationTasks {
+            do {
+                if case .read(let pages) = try await coreTaskList(etag: nil, relatedConversation: conversation) {
+                    return (pages.tasks.map { $0.todo() }, true, [:])
+                }
+            } catch let error as APIError where error.status == 409 && error.fields["code"] == "task_conversation_filter_unavailable" {
+                // A Manager may have changed since the roster was read.
+            } catch let error where TaskRouteFallback.isUnavailable(error) {
+                // Only try the legacy route when it also advertises the filter.
+            }
+        }
+        guard helloTaskRouteFeatures.todoRelatedConversation else { return nil }
+        let page = try await legacyTodos(etag: nil, relatedConversation: conversation)
+        guard let rows = page.list else { return nil }
+        return (rows, false, page.views)
+    }
+
+    /// Preserve the scope and owner-row projection on every page, checking the honoring header each time.
+    private func coreTaskList(etag: String?, relatedConversation: String? = nil) async throws -> CoreTaskListRead {
         let parsedETag = Self.splitCoreETag(etag)
-        let includeKey = "include"
-        let includeValue = Self.taskIncludeOwnerRows
-        let limitKey = "limit"
-        let limitValue = "200"
-        let firstQuery = [includeKey: includeValue, limitKey: limitValue]
+        var firstQuery = ["include": Self.taskIncludeOwnerRows, "limit": relatedConversation == nil ? "200" : "50"]
+        firstQuery["related_conversation_id"] = relatedConversation
         let first = try await conditionalGet("/api/v1/tasks", query: firstQuery, etag: parsedETag.etag,
                                              headers: [Self.tasksRevisionHeader, Self.taskOwnerRowsHeader, Self.taskOwnerRowsAliasHeader])
         guard Self.ownerRowsHonored(first.headers) else { return .legacyFallback }
@@ -2228,7 +2254,7 @@ nonisolated extension APIClient {
         guard let data = first.data else {
             if let expected = parsedETag.revision, revision != expected {
                 // A multi-page list's later page changed while page one stayed tagged: read every page again.
-                return try await coreTaskList(etag: nil)
+                return try await coreTaskList(etag: nil, relatedConversation: relatedConversation)
             }
             let kept = parsedETag.revision == nil ? first.etag : Self.composeCoreETag(page: parsedETag.etag, revision: revision, multiPage: true)
             return .notModified(etag: kept, revision: revision)
@@ -2251,7 +2277,9 @@ nonisolated extension APIClient {
                                message: String(localized: "The task list couldn't be read completely. [Tasks]"),
                                fields: ["code": "task_list_incomplete"])
             case .next(let current):
-                let nextQuery = [includeKey: includeValue, limitKey: limitValue, "cursor": current]
+                try Task.checkCancellation()
+                var nextQuery = firstQuery
+                nextQuery["cursor"] = current
                 let next = try await conditionalGet("/api/v1/tasks", query: nextQuery, etag: nil,
                                                     headers: [Self.taskOwnerRowsHeader, Self.taskOwnerRowsAliasHeader])
                 guard Self.ownerRowsHonored(next.headers), let nextData = next.data else {
@@ -2336,15 +2364,16 @@ nonisolated extension APIClient {
         return (items, TodoBoardDue.merging(dues))
     }
 
-    private func legacyTodos(etag: String?) async throws -> TodosPage {
+    private func legacyTodos(etag: String?, relatedConversation: String? = nil) async throws -> TodosPage {
         // The merged multi-manager envelope has only one cursor. Never truncate that read.
-        let scoped = managerID?.isEmpty == false || managerTaskRouteFeatures.count == 1
+        let scoped = relatedConversation != nil || managerID?.isEmpty == false || managerTaskRouteFeatures.count == 1
         // Before the roster arrives, read all open rows but do not walk an unscoped closed-history cursor.
-        let boundClosed = scoped || managerTaskRouteFeatures.isEmpty
+        let boundClosed = relatedConversation == nil && (scoped || managerTaskRouteFeatures.isEmpty)
+        let conversationQuery = relatedConversation.map { ["related_conversation_id": $0, "limit": "50", "fields": "list"] }
         let headers = [Self.todoRevisionHeader, Self.todoWriteSeqHeader]
         let answer: (data: Data?, etag: String?, headers: [String: String])
         do {
-            answer = try await conditionalGet("/api/v1/todos", query: boundClosed ? ["closed_limit": "50"] : [:],
+            answer = try await conditionalGet("/api/v1/todos", query: conversationQuery ?? (boundClosed ? ["closed_limit": "50"] : [:]),
                                               etag: etag, headers: headers)
         } catch let error as APIError where boundClosed && error.status == 400 && error.fields["code"] == "invalid_todo_closed_limit" {
             answer = try await conditionalGet("/api/v1/todos", query: [:], etag: etag, headers: headers)
@@ -2361,7 +2390,10 @@ nonisolated extension APIClient {
                                       fields: ["code": "task_list_incomplete"])
             guard let cursor = read.cursor, !cursor.isEmpty, seen.count < Self.coreTaskPageLimit - 1,
                   seen.insert(cursor).inserted else { throw incomplete }
-            let next = try await conditionalGet("/api/v1/todos", query: ["limit": "200", "cursor": cursor], etag: nil)
+            try Task.checkCancellation()
+            var query = conversationQuery ?? ["limit": "200"]
+            query["cursor"] = cursor
+            let next = try await conditionalGet("/api/v1/todos", query: query, etag: nil)
             guard let data = next.data else { throw incomplete }
             let page = try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(TodosResponse.self, from: data) }.value
             for row in page.todos where ids.insert(row.id).inserted {

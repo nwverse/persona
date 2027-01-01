@@ -17,43 +17,69 @@ pub(super) fn project(item: &Message, raw: &str, out: &mut Projection) {
     if origin == Origin::Prompt {
         return;
     }
-    let text = pattern!(r"(?s)<persona-view-errors\b[^>]*>.*?</persona-view-errors>\s*").replace_all(raw, "");
+    let text = if raw.contains("<persona-view-errors") {
+        pattern!(r"(?s)<persona-view-errors\b[^>]*>.*?</persona-view-errors>\s*").replace_all(raw, "")
+    } else {
+        Cow::Borrowed(raw)
+    };
     let mut parts = Parts::default();
     let text = parts.contexts(&text);
     let files = pattern!(&format!(
         r"<(?:{0})-file\b([^>]*?)/?>(?:\s*</(?:{0})-file>)?",
         message_namespaces().join("|")
     ));
-    let text = files.replace_all(&text, |m: &Captures<'_>| {
-        let attrs = Attributes::parse(&m[1]);
-        if !attrs.path.is_empty() {
-            parts.files.push(if attrs.name.is_empty() {
-                attrs
-                    .path
-                    .trim_end_matches('/')
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned()
-            } else {
-                attrs.name
-            });
-        }
-        ""
-    });
-    let text = pattern!(r"(?s)<pasted_content\b[^>]*>(.*?)</pasted_content>").replace_all(&text, "$1");
-    let text = pattern!(r"(?s)<attached_images>.*?</attached_images>").replace_all(&text, "");
-    let text = pattern!(r"\[Image #\d+\]\s?").replace_all(&text, "");
+    let text = if text.contains("-file") {
+        files.replace_all(&text, |m: &Captures<'_>| {
+            let attrs = Attributes::parse(&m[1]);
+            if !attrs.path.is_empty() {
+                parts.files.push(if attrs.name.is_empty() {
+                    attrs
+                        .path
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned()
+                } else {
+                    attrs.name
+                });
+            }
+            ""
+        })
+    } else {
+        Cow::Borrowed(text.as_ref())
+    };
+    // Each strip can expose a marker for a later pass. Check the current text, not the original.
+    let text = if text.contains("<pasted_content") {
+        pattern!(r"(?s)<pasted_content\b[^>]*>(.*?)</pasted_content>").replace_all(&text, "$1")
+    } else {
+        Cow::Borrowed(text.as_ref())
+    };
+    let text = if text.contains("<attached_images>") {
+        pattern!(r"(?s)<attached_images>.*?</attached_images>").replace_all(&text, "")
+    } else {
+        Cow::Borrowed(text.as_ref())
+    };
+    let text = if text.contains("[Image #") {
+        pattern!(r"\[Image #\d+\]\s?").replace_all(&text, "")
+    } else {
+        Cow::Borrowed(text.as_ref())
+    };
     let text = without_anchors(&text);
-    let text = pattern!(r"<persona-side-conversation\s*/>[^\S\n]*\n?").replace_all(&text, "");
+    let text = if text.contains("<persona-side-conversation") {
+        pattern!(r"<persona-side-conversation\s*/>[^\S\n]*\n?").replace_all(&text, "")
+    } else {
+        Cow::Borrowed(text.as_ref())
+    };
     let words = text.trim();
     let mut visible = words;
     let mut index = words;
     // The index strips the wire shape. The clients also check the payload before hiding a
     // last line: a user-typed example with a different JSON shape stays visible as prose.
-    if let Some(tag) =
-        pattern!(r#"\n<persona-action view="([^"<>]*)" action="([^"<>]*)">(\{[^<>]*\})</persona-action>$"#)
-            .captures(words)
+    if words.contains("\n<persona-action ")
+        && let Some(tag) =
+            pattern!(r#"\n<persona-action view="([^"<>]*)" action="([^"<>]*)">(\{[^<>]*\})</persona-action>$"#)
+                .captures(words)
     {
         index = words[..tag.get(0).unwrap().start()].trim();
         if !tag[1].is_empty() && !tag[2].is_empty() && is_answer(&tag[3]) {
@@ -62,10 +88,10 @@ pub(super) fn project(item: &Message, raw: &str, out: &mut Projection) {
     }
     out.add(Group::Text, &unescape_tags(visible));
     for quote in parts.quoted {
-        out.add(Group::Quoted, &quote);
+        out.add_owned(Group::Quoted, quote);
     }
     for name in parts.files {
-        out.add(Group::Text, &name);
+        out.add_owned(Group::Text, name);
     }
     if origin == Origin::Owner {
         out.keep(index.to_owned());
@@ -103,7 +129,7 @@ fn origin(item: &Message, raw: &str) -> Origin {
                 return if explicit { Origin::Delivery } else { Origin::Owner };
             };
             source = Some(metadata);
-        } else if is_relay(block.attrs, block.body) {
+        } else if crate::projection_input::is_relay(block.attrs, block.body) {
             relay = true;
         }
     }
@@ -118,47 +144,12 @@ fn origin(item: &Message, raw: &str) -> Origin {
     }
 }
 
-/// Only the first leading message-source record matters. Match Go's case-insensitive field names
-/// and reject wrong types on known metadata, rather than treating a malformed paste as a sender.
 fn source_metadata(body: &str) -> Option<injected::Source> {
-    let mut kind = None;
-    let mut owner = false;
-    let mut bound = false;
-    let mut subscribed = false;
-    injected::fields(body, |key, value| {
-        if value.is_null() {
-            return Some(());
-        }
-        match key {
-            "kind" => kind = Some(value.as_str()?.to_owned()),
-            "author" => owner = value.as_str()? == "user",
-            "relay_id" => bound = !value.as_str()?.is_empty(),
-            "owner_subscribed" => subscribed = value.as_bool()?,
-            "owner_quoted" => {
-                value.as_bool()?;
-            }
-            "turn_model"
-            | "conversation_id"
-            | "title"
-            | "push"
-            | "schedule_run_id"
-            | "reaction_id"
-            | "task_result_turn_id"
-            | "origin" => {
-                value.as_str()?;
-            }
-            _ => (),
-        }
-        Some(())
-    })?;
-    if owner {
-        return None;
-    }
-    match kind.as_deref()? {
-        "" => None,
+    let source = crate::projection_input::message_source(body)?;
+    match source.kind.as_str() {
         "extension" => Some(injected::Source::Extension),
-        "supervision" if bound => Some(injected::Source::BoundSupervision),
-        "notice" if subscribed => Some(injected::Source::SubscribedNotice),
+        "supervision" if !source.relay_id.is_empty() => Some(injected::Source::BoundSupervision),
+        "notice" if source.owner_subscribed => Some(injected::Source::SubscribedNotice),
         _ => Some(injected::Source::Other),
     }
 }
@@ -207,11 +198,17 @@ fn is_answer(raw: &str) -> bool {
 
 fn without_anchors(text: &str) -> Cow<'_, str> {
     // A clipped line is still transport metadata.
+    if !text.contains("<!-- persona-inline-v1 ") {
+        return Cow::Borrowed(text);
+    }
     pattern!(r"(?m)(?:^|\r?\n\r?\n)<!-- persona-inline-v1 \[[^\r\n]*").replace_all(text, "")
 }
 
 fn unescape_tags(text: &str) -> Cow<'_, str> {
     // Restore escaped literal tags only after extracting real wrappers.
+    if !text.contains('&') {
+        return Cow::Borrowed(text);
+    }
     pattern!(&format!(
         r"(?i)&lt;(\s*/?\s*(?:{}|attached_images)\b)",
         CONTEXT_TAGS.join("|")
@@ -311,24 +308,6 @@ impl Attributes {
         }
         attrs
     }
-}
-
-/// A matching title alone is not provenance. Check the complete persisted envelope and
-/// require the destination of the reply to match the sender (prompts.ParseRelaySource).
-fn is_relay(attrs: &str, body: &str) -> bool {
-    // i18n-ignore: protocol text from server/internal/prompts/assistant/relay.md.
-    if !attrs.contains(r#"kind="context""#) || !pattern!(r#"\btitle="来自对话「.*?」""#).is_match(attrs) {
-        return false;
-    }
-    // i18n-ignore: match both versions of the relay template, never ordinary quoted prose.
-    let relay = pattern!(&format!(
-        concat!(
-            r"^这条消息不是用户本人发的，是 (?:{}) 的另一段对话（([^\s（）]+)）用 [a-z][a-z0-9_]* 发来的，第 [0-9]+ 跳（最多 [0-9]+ 跳）。\n",
-            r"按里面说的做。要把结果告诉那段对话就用 conversation_send 发回 ([^\s；]+)；只是确认收到就不要回，免得两段对话来回发。$"
-        ),
-        crate::compat::relay_products().join("|")
-    ));
-    relay.captures(body).is_some_and(|m| m[1] == m[2])
 }
 
 impl Attributes {

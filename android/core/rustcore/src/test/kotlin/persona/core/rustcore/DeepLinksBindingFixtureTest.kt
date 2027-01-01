@@ -73,6 +73,25 @@ class DeepLinksBindingFixtureTest {
         assertEquals(14, routes)
     }
 
+    @Test fun settingsOwnersUsePathAndQueryOrder() {
+        val extra = read("spec/fixtures/deep-links/owner-paths.json")
+        assertEquals(JsonPrimitive(1), extra.getValue("version"))
+        val owners = extra.getValue("parse").jsonArray
+        assertEquals(12, owners.size)
+        for (row in owners) {
+            val case = row.jsonObject
+            val request = buildJsonObject {
+                put("operation", JsonPrimitive("parse"))
+                put("url", case.getValue("url"))
+                put("hubs", JsonArray(emptyList()))
+            }
+            val expected = JsonObject(case.filterKeys { it == "page" || it == "reason" })
+            assertEquals(case.getValue("name").jsonPrimitive.content, expected, project(request))
+        }
+        val unknown = """{"operation":"build","page":{"page":"knowledge-entry","kind":"future","id":"x"}}"""
+        assertEquals("", NativeBridge.projectDeepLinks(unknown))
+    }
+
     @Test fun malformedRequestsAreNotRefusedLinks() {
         for (bad in listOf(
             "not JSON", "null", "[]", "{}", """["build",{"page":"inbox"}]""",

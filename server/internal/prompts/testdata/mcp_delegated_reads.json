@@ -1,7 +1,7 @@
 {
   "a2a_send/en": {
     "Name": "a2a_send",
-    "Description": "Send a text request to another Persona session, start a new cross-machine or cross-harness subagent, or supply input on an existing A2A task. Use a new message_id for each message and reuse it on retries. Use machine_id and session_id only for the intended peer. Never pick an idle peer to bypass pending approval. Idle-released assistant chats wake after the user turn, subject to coalescing, rate and hop limits. Other offline sessions time out after 10 minutes. Optional priority (\"normal\", \"urgent\", or \"p0\"), owner_authorized (main conversation or owner device only), and interrupt (requires urgent/p0 or owner_authorized) request queue jump or turn preemption when enabled by hub configuration (off by default, preserving standard FIFO delivery). Set machine_id and cwd (with optional runtime, channel, launcher, model, effort, speed, capability or permission_mode, defaulting to readonly/plan and capped at your own level) to launch a new subagent on the same or another enrolled computer; launched sessions are folded under your session rather than listed separately. tier is a preset shortcut that fills default runtime/channel/launcher, model, effort and speed (not permission mode); explicit fields override it. A tier role may also carry a briefing style shown as `brief: outcome` or `brief: guided` in its role context; write the dispatched `text` to match that granularity: `outcome` gives only the goal, audience, settled decisions, red lines, acceptance and relevant Skills and leaves layout, file splits and step order to the model, while `guided` may spell out the steps and structure; an explicit owner instruction in the request always wins. a2a_sessions with presets true lists each computer's runnable runtimes, channels, models and preset shortcuts, excluding channels whose sign-in or health checks failed. When you do not name a channel, Persona picks the next healthy combination on that computer and the receipt's launch note states the combination actually used (a switch notice names the skipped unhealthy one). If you explicitly name a channel or runtime+channel combination that is signed out or failing, the call is refused before anything starts and the error lists that computer's current healthy alternatives; pick one from the list and resend. At most dispatch_limit (default 3) of your dispatched subagents may work at once; when the cap is reached the error tells you to read the tasks with a2a_get or list the agents with agents_list and wait for one to stop. For a reply set task_id. With wake enabled (the default), questions and results return to your session after your current turn ends. You can stop your turn while waiting. read_scopes: new sessions only.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "Description": "Send a text request to another Persona session, start a new cross-machine or cross-harness subagent, or supply input on an existing A2A task. Use a new message_id for each message and reuse it on retries. Use machine_id and session_id only for the intended peer. Never pick an idle peer to bypass pending approval. Idle-released assistant chats wake after the user turn, subject to coalescing, rate and hop limits. Other offline sessions time out after 10 minutes. Optional priority (\"normal\", \"urgent\", or \"p0\"), owner_authorized (main conversation or owner device only), and interrupt (requires urgent/p0 or owner_authorized) request queue jump or turn preemption when enabled by hub configuration (off by default, preserving standard FIFO delivery). Set machine_id and cwd (with optional runtime, channel, launcher, model, effort, speed, capability or permission_mode, inheriting your verified current permissions by default) to launch a new subagent on the same or another enrolled computer; launched sessions are folded under your session rather than listed separately. tier is a preset shortcut that fills default runtime/channel/launcher, model, effort and speed (not permission mode); explicit fields override it. A tier role may also carry a briefing style shown as `brief: outcome` or `brief: guided` in its role context; write the dispatched `text` to match that granularity: `outcome` gives only the goal, audience, settled decisions, red lines, acceptance and relevant Skills and leaves layout, file splits and step order to the model, while `guided` may spell out the steps and structure; an explicit owner instruction in the request always wins. a2a_sessions with presets true lists each computer's runnable runtimes, channels, models and preset shortcuts, excluding channels whose sign-in or health checks failed. When you do not name a channel, Persona picks the next healthy combination on that computer and the receipt's launch note states the combination actually used (a switch notice names the skipped unhealthy one). If you explicitly name a channel or runtime+channel combination that is signed out or failing, the call is refused before anything starts and the error lists that computer's current healthy alternatives; pick one from the list and resend. At most dispatch_limit (default 3) of your dispatched subagents may work at once; when the cap is reached the error tells you to read the tasks with a2a_get or list the agents with agents_list and wait for one to stop. For a reply set task_id. With wake enabled (the default), questions and results return to your session after your current turn ends. You can stop your turn while waiting. read_scopes: new sessions only.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -108,7 +108,7 @@
             "workspace",
             "full"
           ],
-          "description": "subagent capability ceiling (capped at your own level); omitting both capability and permission_mode defaults to readonly/plan; for writable subagents, pass full under full access or workspace to narrow to acceptEdits"
+          "description": "Optional limit on inherited permissions. Use workspace to narrow full access to acceptEdits or readonly to prevent writes. A request above your current permissions fails."
         },
         "tier": {
           "type": "string"
@@ -121,7 +121,7 @@
   },
   "a2a_send/ja": {
     "Name": "a2a_send",
-    "Description": "Send a text request to another Persona session, start a new cross-machine or cross-harness subagent, or supply input on an existing A2A task. Use a new message_id for each message and reuse it on retries. Use machine_id and session_id only for the intended peer. Never pick an idle peer to bypass pending approval. Idle-released assistant chats wake after the user turn, subject to coalescing, rate and hop limits. Other offline sessions time out after 10 minutes. Optional priority (\"normal\", \"urgent\", or \"p0\"), owner_authorized (main conversation or owner device only), and interrupt (requires urgent/p0 or owner_authorized) request queue jump or turn preemption when enabled by hub configuration (off by default, preserving standard FIFO delivery). Set machine_id and cwd (with optional runtime, channel, launcher, model, effort, speed, capability or permission_mode, defaulting to readonly/plan and capped at your own level) to launch a new subagent on the same or another enrolled computer; launched sessions are folded under your session rather than listed separately. tier is a preset shortcut that fills default runtime/channel/launcher, model, effort and speed (not permission mode); explicit fields override it. A tier role may also carry a briefing style shown as `brief: outcome` or `brief: guided` in its role context; write the dispatched `text` to match that granularity: `outcome` gives only the goal, audience, settled decisions, red lines, acceptance and relevant Skills and leaves layout, file splits and step order to the model, while `guided` may spell out the steps and structure; an explicit owner instruction in the request always wins. a2a_sessions with presets true lists each computer's runnable runtimes, channels, models and preset shortcuts, excluding channels whose sign-in or health checks failed. When you do not name a channel, Persona picks the next healthy combination on that computer and the receipt's launch note states the combination actually used (a switch notice names the skipped unhealthy one). If you explicitly name a channel or runtime+channel combination that is signed out or failing, the call is refused before anything starts and the error lists that computer's current healthy alternatives; pick one from the list and resend. At most dispatch_limit (default 3) of your dispatched subagents may work at once; when the cap is reached the error tells you to read the tasks with a2a_get or list the agents with agents_list and wait for one to stop. For a reply set task_id. With wake enabled (the default), questions and results return to your session after your current turn ends. You can stop your turn while waiting. read_scopes: new sessions only.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "Description": "Send a text request to another Persona session, start a new cross-machine or cross-harness subagent, or supply input on an existing A2A task. Use a new message_id for each message and reuse it on retries. Use machine_id and session_id only for the intended peer. Never pick an idle peer to bypass pending approval. Idle-released assistant chats wake after the user turn, subject to coalescing, rate and hop limits. Other offline sessions time out after 10 minutes. Optional priority (\"normal\", \"urgent\", or \"p0\"), owner_authorized (main conversation or owner device only), and interrupt (requires urgent/p0 or owner_authorized) request queue jump or turn preemption when enabled by hub configuration (off by default, preserving standard FIFO delivery). Set machine_id and cwd (with optional runtime, channel, launcher, model, effort, speed, capability or permission_mode, inheriting your verified current permissions by default) to launch a new subagent on the same or another enrolled computer; launched sessions are folded under your session rather than listed separately. tier is a preset shortcut that fills default runtime/channel/launcher, model, effort and speed (not permission mode); explicit fields override it. A tier role may also carry a briefing style shown as `brief: outcome` or `brief: guided` in its role context; write the dispatched `text` to match that granularity: `outcome` gives only the goal, audience, settled decisions, red lines, acceptance and relevant Skills and leaves layout, file splits and step order to the model, while `guided` may spell out the steps and structure; an explicit owner instruction in the request always wins. a2a_sessions with presets true lists each computer's runnable runtimes, channels, models and preset shortcuts, excluding channels whose sign-in or health checks failed. When you do not name a channel, Persona picks the next healthy combination on that computer and the receipt's launch note states the combination actually used (a switch notice names the skipped unhealthy one). If you explicitly name a channel or runtime+channel combination that is signed out or failing, the call is refused before anything starts and the error lists that computer's current healthy alternatives; pick one from the list and resend. At most dispatch_limit (default 3) of your dispatched subagents may work at once; when the cap is reached the error tells you to read the tasks with a2a_get or list the agents with agents_list and wait for one to stop. For a reply set task_id. With wake enabled (the default), questions and results return to your session after your current turn ends. You can stop your turn while waiting. read_scopes: new sessions only.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -228,7 +228,7 @@
             "workspace",
             "full"
           ],
-          "description": "subagent capability ceiling (capped at your own level); omitting both capability and permission_mode defaults to readonly/plan; for writable subagents, pass full under full access or workspace to narrow to acceptEdits"
+          "description": "Optional limit on inherited permissions. Use workspace to narrow full access to acceptEdits or readonly to prevent writes. A request above your current permissions fails."
         },
         "tier": {
           "type": "string"
@@ -241,7 +241,7 @@
   },
   "a2a_send/zh-Hans": {
     "Name": "a2a_send",
-    "Description": "Send a text request to another Persona session, start a new cross-machine or cross-harness subagent, or supply input on an existing A2A task. Use a new message_id for each message and reuse it on retries. Use machine_id and session_id only for the intended peer. Never pick an idle peer to bypass pending approval. Idle-released assistant chats wake after the user turn, subject to coalescing, rate and hop limits. Other offline sessions time out after 10 minutes. Optional priority (\"normal\", \"urgent\", or \"p0\"), owner_authorized (main conversation or owner device only), and interrupt (requires urgent/p0 or owner_authorized) request queue jump or turn preemption when enabled by hub configuration (off by default, preserving standard FIFO delivery). Set machine_id and cwd (with optional runtime, channel, launcher, model, effort, speed, capability or permission_mode, defaulting to readonly/plan and capped at your own level) to launch a new subagent on the same or another enrolled computer; launched sessions are folded under your session rather than listed separately. tier is a preset shortcut that fills default runtime/channel/launcher, model, effort and speed (not permission mode); explicit fields override it. A tier role may also carry a briefing style shown as `brief: outcome` or `brief: guided` in its role context; write the dispatched `text` to match that granularity: `outcome` gives only the goal, audience, settled decisions, red lines, acceptance and relevant Skills and leaves layout, file splits and step order to the model, while `guided` may spell out the steps and structure; an explicit owner instruction in the request always wins. a2a_sessions with presets true lists each computer's runnable runtimes, channels, models and preset shortcuts, excluding channels whose sign-in or health checks failed. When you do not name a channel, Persona picks the next healthy combination on that computer and the receipt's launch note states the combination actually used (a switch notice names the skipped unhealthy one). If you explicitly name a channel or runtime+channel combination that is signed out or failing, the call is refused before anything starts and the error lists that computer's current healthy alternatives; pick one from the list and resend. At most dispatch_limit (default 3) of your dispatched subagents may work at once; when the cap is reached the error tells you to read the tasks with a2a_get or list the agents with agents_list and wait for one to stop. For a reply set task_id. With wake enabled (the default), questions and results return to your session after your current turn ends. You can stop your turn while waiting. read_scopes: new sessions only.",
+    "Description": "Send a text request to another Persona session, start a new cross-machine or cross-harness subagent, or supply input on an existing A2A task. Use a new message_id for each message and reuse it on retries. Use machine_id and session_id only for the intended peer. Never pick an idle peer to bypass pending approval. Idle-released assistant chats wake after the user turn, subject to coalescing, rate and hop limits. Other offline sessions time out after 10 minutes. Optional priority (\"normal\", \"urgent\", or \"p0\"), owner_authorized (main conversation or owner device only), and interrupt (requires urgent/p0 or owner_authorized) request queue jump or turn preemption when enabled by hub configuration (off by default, preserving standard FIFO delivery). Set machine_id and cwd (with optional runtime, channel, launcher, model, effort, speed, capability or permission_mode, inheriting your verified current permissions by default) to launch a new subagent on the same or another enrolled computer; launched sessions are folded under your session rather than listed separately. tier is a preset shortcut that fills default runtime/channel/launcher, model, effort and speed (not permission mode); explicit fields override it. A tier role may also carry a briefing style shown as `brief: outcome` or `brief: guided` in its role context; write the dispatched `text` to match that granularity: `outcome` gives only the goal, audience, settled decisions, red lines, acceptance and relevant Skills and leaves layout, file splits and step order to the model, while `guided` may spell out the steps and structure; an explicit owner instruction in the request always wins. a2a_sessions with presets true lists each computer's runnable runtimes, channels, models and preset shortcuts, excluding channels whose sign-in or health checks failed. When you do not name a channel, Persona picks the next healthy combination on that computer and the receipt's launch note states the combination actually used (a switch notice names the skipped unhealthy one). If you explicitly name a channel or runtime+channel combination that is signed out or failing, the call is refused before anything starts and the error lists that computer's current healthy alternatives; pick one from the list and resend. At most dispatch_limit (default 3) of your dispatched subagents may work at once; when the cap is reached the error tells you to read the tasks with a2a_get or list the agents with agents_list and wait for one to stop. For a reply set task_id. With wake enabled (the default), questions and results return to your session after your current turn ends. You can stop your turn while waiting. read_scopes: new sessions only.",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -348,7 +348,7 @@
             "workspace",
             "full"
           ],
-          "description": "subagent capability ceiling (capped at your own level); omitting both capability and permission_mode defaults to readonly/plan; for writable subagents, pass full under full access or workspace to narrow to acceptEdits"
+          "description": "Optional limit on inherited permissions. Use workspace to narrow full access to acceptEdits or readonly to prevent writes. A request above your current permissions fails."
         },
         "tier": {
           "type": "string"
@@ -1561,7 +1561,7 @@
   },
   "task_plan/en": {
     "Name": "task_plan",
-    "Description": "Auto:main/lead,readonly,user_requested,preapproved;owner_step:开始(money/irreversible);auto outward=no-card+audit.Queued!=start.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work.task-plan;Speed:standard/fast/ultrafast\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "Description": "Explicit repo URL/path wins. Optional lookup only for repo work. task_type=review + todo_id starts a new read-only session. External only: review_scope.\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -1593,6 +1593,12 @@
               "why"
             ],
             "properties": {
+              "review_scope": {
+                "type": "string",
+                "enum": [
+                  "external_or_untracked"
+                ]
+              },
               "task_type": {
                 "type": "string",
                 "enum": [
@@ -1652,6 +1658,14 @@
                   "type": "string"
                 },
                 "description": "Full-text rule slugs"
+              },
+              "project_memory_mode": {
+                "type": "string",
+                "enum": [
+                  "index",
+                  "full",
+                  "none"
+                ]
               },
               "skip_project_memory": {
                 "type": "boolean",
@@ -1980,7 +1994,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Advice. See boundary_constraints"
+                "description": "Advisory"
               },
               "boundary_constraints": {
                 "type": "object",
@@ -2087,8 +2101,7 @@
                 "type": "string"
               },
               "tier": {
-                "type": "string",
-                "description": "preset;speed wins"
+                "type": "string"
               },
               "speed": {
                 "type": "string",
@@ -2109,7 +2122,7 @@
   },
   "task_plan/ja": {
     "Name": "task_plan",
-    "Description": "Auto:main/lead,readonly,user_requested,preapproved;owner_step:开始(money/irreversible);auto outward=no-card+audit.Queued!=start.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work.task-plan;Speed:standard/fast/ultrafast\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "Description": "Explicit repo URL/path wins. Optional lookup only for repo work. task_type=review + todo_id starts a new read-only session. External only: review_scope.\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -2141,6 +2154,12 @@
               "why"
             ],
             "properties": {
+              "review_scope": {
+                "type": "string",
+                "enum": [
+                  "external_or_untracked"
+                ]
+              },
               "task_type": {
                 "type": "string",
                 "enum": [
@@ -2200,6 +2219,14 @@
                   "type": "string"
                 },
                 "description": "全文を含めるルールのスラッグ"
+              },
+              "project_memory_mode": {
+                "type": "string",
+                "enum": [
+                  "index",
+                  "full",
+                  "none"
+                ]
               },
               "skip_project_memory": {
                 "type": "boolean",
@@ -2635,8 +2662,7 @@
                 "type": "string"
               },
               "tier": {
-                "type": "string",
-                "description": "preset;speed wins"
+                "type": "string"
               },
               "speed": {
                 "type": "string",
@@ -2657,7 +2683,7 @@
   },
   "task_plan/zh-Hans": {
     "Name": "task_plan",
-    "Description": "Auto:main/lead,readonly,user_requested,preapproved;owner_step:开始(money/irreversible);auto outward=no-card+audit.Queued!=start.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work.task-plan;Speed:standard/fast/ultrafast\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply",
+    "Description": "Explicit repo URL/path wins. Optional lookup only for repo work. task_type=review + todo_id starts a new read-only session. External only: review_scope.\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -2689,6 +2715,12 @@
               "why"
             ],
             "properties": {
+              "review_scope": {
+                "type": "string",
+                "enum": [
+                  "external_or_untracked"
+                ]
+              },
               "task_type": {
                 "type": "string",
                 "enum": [
@@ -2748,6 +2780,14 @@
                   "type": "string"
                 },
                 "description": "Full-text rule slugs"
+              },
+              "project_memory_mode": {
+                "type": "string",
+                "enum": [
+                  "index",
+                  "full",
+                  "none"
+                ]
               },
               "skip_project_memory": {
                 "type": "boolean",
@@ -3076,7 +3116,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Advice. See boundary_constraints"
+                "description": "Advisory"
               },
               "boundary_constraints": {
                 "type": "object",
@@ -3183,8 +3223,7 @@
                 "type": "string"
               },
               "tier": {
-                "type": "string",
-                "description": "preset;speed wins"
+                "type": "string"
               },
               "speed": {
                 "type": "string",
@@ -3205,7 +3244,7 @@
   },
   "task_spawn/en": {
     "Name": "task_spawn",
-    "Description": "Spawn an Agent for one bounded part of your assignment in your directory, with the same to-do and supervisor. Define the subtask's scope, what it must not do, and the evidence it must return; never copy the parent assignment verbatim or hand over the whole task. When a chosen role carries a briefing style (`brief: outcome` or `brief: guided` in its role context), write the `prompt` to match it: `outcome` names only the goal, audience, settled decisions, red lines, acceptance and relevant Skills, leaving layout, file splits and step order to the model; `guided` may spell out the steps and structure. The style sets the default and an explicit owner instruction in the request always wins. There is one supervised handoff layer: a session already linked as source spawned cannot call task_spawn and must do its own work here. It inherits launch defaults unless you choose a role or override model, effort, or speed. Permissions are capped by yours; unknown permissions stay read-only. The receipt identifies the child and its launch. Ask your supervisor before retrying an uncertain start.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "Description": "Spawn an Agent for one bounded part of your assignment in your directory, with the same to-do and supervisor. Define the subtask's scope, what it must not do, and the evidence it must return; never copy the parent assignment verbatim or hand over the whole task. When a chosen role carries a briefing style (`brief: outcome` or `brief: guided` in its role context), write the `prompt` to match it: `outcome` names only the goal, audience, settled decisions, red lines, acceptance and relevant Skills, leaving layout, file splits and step order to the model; `guided` may spell out the steps and structure. The style sets the default and an explicit owner instruction in the request always wins. There is one supervised handoff layer: a session already linked as source spawned cannot call task_spawn and must do its own work here. It inherits launch defaults unless you choose a role or override model, effort, or speed. The child inherits your verified current permissions and restrictions. If verification fails, nothing starts. Assign separate files and coordinate local commits. The receipt identifies the child and reports its launch permissions. Ask your supervisor before retrying an uncertain start.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "InputSchema": {
       "type": "object",
       "properties": {
@@ -3272,7 +3311,7 @@
   },
   "task_spawn/ja": {
     "Name": "task_spawn",
-    "Description": "Spawn an Agent for one bounded part of your assignment in your directory, with the same to-do and supervisor. Define the subtask's scope, what it must not do, and the evidence it must return; never copy the parent assignment verbatim or hand over the whole task. When a chosen role carries a briefing style (`brief: outcome` or `brief: guided` in its role context), write the `prompt` to match it: `outcome` names only the goal, audience, settled decisions, red lines, acceptance and relevant Skills, leaving layout, file splits and step order to the model; `guided` may spell out the steps and structure. The style sets the default and an explicit owner instruction in the request always wins. There is one supervised handoff layer: a session already linked as source spawned cannot call task_spawn and must do its own work here. It inherits launch defaults unless you choose a role or override model, effort, or speed. Permissions are capped by yours; unknown permissions stay read-only. The receipt identifies the child and its launch. Ask your supervisor before retrying an uncertain start.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "Description": "Spawn an Agent for one bounded part of your assignment in your directory, with the same to-do and supervisor. Define the subtask's scope, what it must not do, and the evidence it must return; never copy the parent assignment verbatim or hand over the whole task. When a chosen role carries a briefing style (`brief: outcome` or `brief: guided` in its role context), write the `prompt` to match it: `outcome` names only the goal, audience, settled decisions, red lines, acceptance and relevant Skills, leaving layout, file splits and step order to the model; `guided` may spell out the steps and structure. The style sets the default and an explicit owner instruction in the request always wins. There is one supervised handoff layer: a session already linked as source spawned cannot call task_spawn and must do its own work here. It inherits launch defaults unless you choose a role or override model, effort, or speed. The child inherits your verified current permissions and restrictions. If verification fails, nothing starts. Assign separate files and coordinate local commits. The receipt identifies the child and reports its launch permissions. Ask your supervisor before retrying an uncertain start.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "InputSchema": {
       "type": "object",
       "properties": {
@@ -3339,7 +3378,7 @@
   },
   "task_spawn/zh-Hans": {
     "Name": "task_spawn",
-    "Description": "Spawn an Agent for one bounded part of your assignment in your directory, with the same to-do and supervisor. Define the subtask's scope, what it must not do, and the evidence it must return; never copy the parent assignment verbatim or hand over the whole task. When a chosen role carries a briefing style (`brief: outcome` or `brief: guided` in its role context), write the `prompt` to match it: `outcome` names only the goal, audience, settled decisions, red lines, acceptance and relevant Skills, leaving layout, file splits and step order to the model; `guided` may spell out the steps and structure. The style sets the default and an explicit owner instruction in the request always wins. There is one supervised handoff layer: a session already linked as source spawned cannot call task_spawn and must do its own work here. It inherits launch defaults unless you choose a role or override model, effort, or speed. Permissions are capped by yours; unknown permissions stay read-only. The receipt identifies the child and its launch. Ask your supervisor before retrying an uncertain start.",
+    "Description": "Spawn an Agent for one bounded part of your assignment in your directory, with the same to-do and supervisor. Define the subtask's scope, what it must not do, and the evidence it must return; never copy the parent assignment verbatim or hand over the whole task. When a chosen role carries a briefing style (`brief: outcome` or `brief: guided` in its role context), write the `prompt` to match it: `outcome` names only the goal, audience, settled decisions, red lines, acceptance and relevant Skills, leaving layout, file splits and step order to the model; `guided` may spell out the steps and structure. The style sets the default and an explicit owner instruction in the request always wins. There is one supervised handoff layer: a session already linked as source spawned cannot call task_spawn and must do its own work here. It inherits launch defaults unless you choose a role or override model, effort, or speed. The child inherits your verified current permissions and restrictions. If verification fails, nothing starts. Assign separate files and coordinate local commits. The receipt identifies the child and reports its launch permissions. Ask your supervisor before retrying an uncertain start.",
     "InputSchema": {
       "type": "object",
       "properties": {

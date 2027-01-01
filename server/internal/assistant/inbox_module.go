@@ -53,7 +53,7 @@ func (h inboxHost) ItemsLoaded(ctx context.Context) { h.s.inbox.SyncRuleVisibili
 func (h inboxHost) Account() int                    { return h.s.inbox.larkDefault() }
 func (h inboxHost) Forgotten(id string)             { h.s.inbox.forgotten(id) }
 func (h inboxHost) RuleVisibility(ctx context.Context, hasExt bool) (inboxcontext.RuleVisSnapshot, bool) {
-	return resolveExtRuleVis(ctx, h.s, hasExt)
+	return h.s.inboxAccess().ResolveRuleVis(ctx, hasExt)
 }
 func (h inboxHost) LoadBeside(ctx context.Context) bool {
 	return h.s.inbox.LoadPathConfig(ctx) && h.s.inbox.sources.LoadMailBaselines(ctx)
@@ -150,7 +150,7 @@ func (s *Service) inboxPostCall(ctx context.Context, p assistantwire.InboxPostPa
 			return assistantwire.InboxPostResult{}, err
 		}
 	}
-	return assistantwire.InboxPostResult{On: s.inboxPostOn(ctx)}, nil
+	return assistantwire.InboxPostResult{On: s.inbox.posts.On(ctx)}, nil
 }
 
 // inboxTriagePreviewCall is inbox.triage_preview: the triage model's verdicts on a subscription's dry-run items

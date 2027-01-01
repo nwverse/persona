@@ -166,6 +166,9 @@ func (d restartDeliveryHost) Save(_ context.Context, p *assistantwire.RolePipeli
 }
 
 func (d restartDeliveryHost) Call(_ context.Context, _, method string, params, out any) error {
+	if err, ok := cleanCheckout(d.r.store.load, method, out); ok {
+		return err
+	}
 	d.r.mu.Lock()
 	defer d.r.mu.Unlock()
 	switch method {
@@ -322,7 +325,7 @@ func (r *restartHandoffRig) managerHost() ManagerHost {
 	h.ObservedModeFn = func(string, string) string { return "" }
 	h.CheckWorkerModeFn = func(string, string, string, string) error { return nil }
 	h.ApplyReceiptFn = func(_ context.Context, _ string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
-		return ApplyReceipt(r.store.load, r.store.save, in, expected, now)
+		return ApplyReceipt(r.store.load, r.store.save, cleanLook, in, expected, now)
 	}
 	h.NewWorktreeFn = func(_ context.Context, _ string, stageIndex int, _, cwd string, _ WorkspacePermit) (string, error) {
 		return fmt.Sprintf("%s-wt-%d", cwd, stageIndex), nil
@@ -377,6 +380,9 @@ type restartPersonalHost struct{ r *restartHandoffRig }
 func (p restartPersonalHost) ConnectorTool(string) bool { return false }
 func (p restartPersonalHost) CallTool(context.Context, string, string, string, json.RawMessage, bool) (proto.ToolResult, bool) {
 	return proto.ToolResult{}, false
+}
+func (p restartPersonalHost) Call(ctx context.Context, machine, method string, params, out any) error {
+	return restartDeliveryHost(p).Call(ctx, machine, method, params, out)
 }
 func (p restartPersonalHost) On(context.Context) bool { return true }
 func (p restartPersonalHost) Load(context.Context) (*assistantwire.RolePipeline, error) {
@@ -467,7 +473,7 @@ func TestOutstandingIncludesInterruptedStageAdvance(t *testing.T) {
 	t.Run("stage 0 accepted via Decide leaves stage 1 outstanding before delivery claim", func(t *testing.T) {
 		p := testPipeline(t, 2)
 		BindStageSession(p, assistantwire.RolePipelineStageSession{StageIndex: 0, MachineID: "box", SessionID: "s0", Agent: "claude", Cwd: "/repo", ReadOnly: true}, now)
-		dec, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "findings.md"}, now.Add(time.Second))
+		dec, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "findings.md"}, now.Add(time.Second))
 		if err != nil || !dec.Accepted || p.Current != 1 || p.State != assistantwire.RolePipelineRunning || p.Delivery != nil {
 			t.Fatalf("stage 0 advance = %+v, err=%v, doc=%+v", dec, err, p)
 		}
@@ -539,7 +545,7 @@ func TestInterruptedStageAdvanceRecoversOnceAfterRestart(t *testing.T) {
 		BindStageSession(p, assistantwire.RolePipelineStageSession{
 			StageIndex: 0, MachineID: "box", SessionID: "s0", Agent: "claude", Launcher: "claude", Cwd: "/repo", ReadOnly: true,
 		}, now)
-		if _, err := Decide(p, assistantwire.RolePipelineReceipt{
+		if _, err := decideClean(p, assistantwire.RolePipelineReceipt{
 			StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "notes.md",
 		}, now.Add(time.Second)); err != nil {
 			t.Fatal(err)
@@ -590,7 +596,7 @@ func TestInterruptedStageAdvanceRecoversOnceAfterRestart(t *testing.T) {
 		BindStageSession(p, assistantwire.RolePipelineStageSession{
 			StageIndex: 0, MachineID: "box", SessionID: "s0", Agent: "claude", Launcher: "claude", Cwd: "/repo", ReadOnly: true,
 		}, now)
-		if _, err := Decide(p, assistantwire.RolePipelineReceipt{
+		if _, err := decideClean(p, assistantwire.RolePipelineReceipt{
 			StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "notes.md",
 		}, now.Add(time.Second)); err != nil {
 			t.Fatal(err)
@@ -616,7 +622,7 @@ func TestInterruptedStageAdvanceRecoversOnceAfterRestart(t *testing.T) {
 		BindStageSession(p, assistantwire.RolePipelineStageSession{
 			StageIndex: 0, MachineID: "box", SessionID: "s0", Agent: "claude", Launcher: "claude", Cwd: "/repo", ReadOnly: true,
 		}, now)
-		if _, err := Decide(p, assistantwire.RolePipelineReceipt{
+		if _, err := decideClean(p, assistantwire.RolePipelineReceipt{
 			StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "notes.md",
 		}, now.Add(time.Second)); err != nil {
 			t.Fatal(err)
@@ -639,16 +645,16 @@ func TestInterruptedReworkHandoffRecoversWithoutNudgingPriorSession(t *testing.T
 	p := testPipeline(t, 2)
 	head := strings.Repeat("a", 40)
 	BindStageSession(p, assistantwire.RolePipelineStageSession{StageIndex: 0, MachineID: "box", SessionID: "s0", Agent: "claude", Launcher: "claude", Cwd: "/repo", ReadOnly: true}, now)
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "notes.md"}, now.Add(time.Second)); err != nil {
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "notes.md"}, now.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	BindStageSession(p, assistantwire.RolePipelineStageSession{StageIndex: 1, MachineID: "box", SessionID: "s1", Agent: "claude", Launcher: "claude-dev", Cwd: "/repo-wt-1", Worktree: true}, now.Add(2*time.Second))
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: head}, now.Add(3*time.Second)); err != nil {
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: head}, now.Add(3*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	BindStageSession(p, assistantwire.RolePipelineStageSession{StageIndex: 2, MachineID: "box", SessionID: "s2", Agent: "claude", Launcher: "claude", Cwd: "/repo-wt-1", ReadOnly: true}, now.Add(4*time.Second))
 	// Review requests changes, rewinding to stage 1 (which still has its old round-1 session s1).
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{
 		StageIndex: 2, Kind: assistantwire.RoleReceiptDone, Head: head, Verdict: assistantwire.RoleVerdictChanges, Findings: []string{"fix race"},
 	}, now.Add(5*time.Second)); err != nil {
 		t.Fatal(err)
@@ -694,7 +700,7 @@ func TestInterruptedHotSwapRecoversOnceAfterRestart(t *testing.T) {
 				StageIndex: 0, MachineID: "box", SessionID: "s0", Agent: "claude", Launcher: "claude", Cwd: "/repo", ReadOnly: true,
 			}, now)
 			if startBlocked {
-				if _, err := Decide(p, assistantwire.RolePipelineReceipt{
+				if _, err := decideClean(p, assistantwire.RolePipelineReceipt{
 					StageIndex: 0, Kind: assistantwire.RoleReceiptBlocked, Summary: "could not proceed",
 				}, now.Add(time.Second)); err != nil {
 					t.Fatal(err)
@@ -764,7 +770,7 @@ func TestInterruptedPersonalStageAdvanceRecoversOnceAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	BindStageSession(p, assistantwire.RolePipelineStageSession{StageIndex: 0, MachineID: "box", SessionID: "s0", Agent: "claude", Cwd: "/repo", ReadOnly: true}, now)
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "notes.md"}, now.Add(time.Second)); err != nil {
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "notes.md"}, now.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if p.Current != 1 || p.PersonalTurn != nil {
@@ -794,7 +800,7 @@ func TestInterruptedHandoffRespectsTaskGatesAndConcurrentDispatch(t *testing.T) 
 	t.Run("task gates hold recovery without mutating document until clear", func(t *testing.T) {
 		p := testPipeline(t, 2)
 		BindStageSession(p, assistantwire.RolePipelineStageSession{StageIndex: 0, MachineID: "box", SessionID: "s0", Agent: "claude", Launcher: "claude", Cwd: "/repo", ReadOnly: true}, now)
-		if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "notes.md"}, now.Add(time.Second)); err != nil {
+		if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "notes.md"}, now.Add(time.Second)); err != nil {
 			t.Fatal(err)
 		}
 		rig := newRestartHandoffRig(t, p)
@@ -827,7 +833,7 @@ func TestInterruptedHandoffRespectsTaskGatesAndConcurrentDispatch(t *testing.T) 
 	t.Run("concurrent live dispatch and periodic sweep start the stage exactly once", func(t *testing.T) {
 		p := testPipeline(t, 2)
 		BindStageSession(p, assistantwire.RolePipelineStageSession{StageIndex: 0, MachineID: "box", SessionID: "s0", Agent: "claude", Launcher: "claude", Cwd: "/repo", ReadOnly: true}, now)
-		if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "notes.md"}, now.Add(time.Second)); err != nil {
+		if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "notes.md"}, now.Add(time.Second)); err != nil {
 			t.Fatal(err)
 		}
 		rig := newRestartHandoffRig(t, p)
@@ -1002,7 +1008,7 @@ func TestRapidInterruptedHandoffRecoveryInvariants(t *testing.T) {
 				if st.Contract.Verdict {
 					in.Verdict = assistantwire.RoleVerdictPass
 				}
-				dec, err := Decide(doc, in, tick())
+				dec, err := decideClean(doc, in, tick())
 				if err != nil {
 					continue
 				}
@@ -1031,7 +1037,7 @@ func TestRapidInterruptedHandoffRecoveryInvariants(t *testing.T) {
 					Head: want, Verdict: assistantwire.RoleVerdictChanges,
 					Summary: "needs changes", Findings: []string{"fix issue"},
 				}
-				dec, err := Decide(doc, in, tick())
+				dec, err := decideClean(doc, in, tick())
 				if err != nil {
 					continue
 				}
@@ -1096,7 +1102,7 @@ func TestRapidInterruptedHandoffRecoveryInvariants(t *testing.T) {
 				if owed || !delivering(doc) || doc.Delivery != nil || factsBlockAuto(rig.facts) {
 					continue
 				}
-				if _, err := Decide(doc, assistantwire.RolePipelineReceipt{
+				if _, err := decideClean(doc, assistantwire.RolePipelineReceipt{
 					StageIndex: doc.Current, Kind: assistantwire.RoleReceiptBlocked, Summary: "blocked",
 				}, tick()); err != nil {
 					continue
@@ -1256,11 +1262,11 @@ func TestAutomaticReworkKeepsProducerCheckout(t *testing.T) {
 			p.Stages[0].Worktree = tc.worktree
 			head := strings.Repeat("a", 40)
 			BindStageSession(p, assistantwire.RolePipelineStageSession{MachineID: "box", SessionID: "writer", Agent: "codex", Cwd: repo, Worktree: tc.worktree}, now)
-			if _, err := Decide(p, assistantwire.RolePipelineReceipt{Kind: assistantwire.RoleReceiptDone, Head: head}, now); err != nil {
+			if _, err := decideClean(p, assistantwire.RolePipelineReceipt{Kind: assistantwire.RoleReceiptDone, Head: head}, now); err != nil {
 				t.Fatal(err)
 			}
 			BindStageSession(p, assistantwire.RolePipelineStageSession{StageIndex: 1, MachineID: "box", SessionID: "review", Agent: "codex", Cwd: tc.reviewDir, ReadOnly: true}, now)
-			decision, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: head,
+			decision, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: head,
 				Verdict: assistantwire.RoleVerdictChanges, Findings: []string{"fix race"}}, now)
 			if err != nil || !decision.Rework || p.Current != 0 || p.ReworkRounds != 1 {
 				t.Fatalf("expected first rework, got %+v, %v", decision, err)

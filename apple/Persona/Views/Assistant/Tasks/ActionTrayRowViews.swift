@@ -691,10 +691,16 @@ struct ActionTrayPanelView: View {
     private var store: TasksStore { .shared }
 
     var body: some View {
-        let rows = content.rows(tray)
+        // Finished draws its own rows. Avoid mapping the entire history on each layout pass.
+        let rows = tray == .finished ? [] : content.rows(tray)
         // Summary's tray is named by its card (#25535): "While you were away · 3".
         let title = tray == .summary ? content.summary?.view.title.flatMap { $0.isEmpty ? nil : $0 } ?? tray.title : tray.title
-        let empty = tray == .summary ? content.summary == nil : rows.isEmpty && (tray != .running || content.shelved.isEmpty)
+        let empty = switch tray {
+        case .summary: content.summary == nil
+        case .finished: content.finished.isEmpty
+        case .running: rows.isEmpty && content.shelved.isEmpty
+        default: rows.isEmpty
+        }
         let pinned = tray == .needsYou ? pinnedPlan(rows) : nil
         VStack(alignment: .leading, spacing: 0) {
             ActionTrayHeaderView(
@@ -712,7 +718,7 @@ struct ActionTrayPanelView: View {
             .padding(.leading, Theme.Space.m)
             .padding(.trailing, Theme.Space.s)
             if empty {
-                Text(tray.empty).font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(2)
+                Text(tray.empty(finishedScope: content.finishedScope)).font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(2)
                     .padding(.horizontal, Theme.Space.m)
                     .padding(.bottom, Theme.Space.m)
                     .accessibilityIdentifier("action-tray.empty")
@@ -808,8 +814,10 @@ private struct ActionTrayListView: View {
                             }
                         }
                     } else if tray == .finished {
-                        ForEach(content.finished) { item in
-                            ActionTrayFinishedRowView(item: item, conversation: conversation, open: $open, removing: $removing)
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(content.finished) { item in
+                                ActionTrayFinishedRowView(item: item, conversation: conversation, open: $open, removing: $removing)
+                            }
                         }
                     } else if tray == .summary, let card = content.summary {
                         ActionTraySummaryBodyView(card: card, conversation: conversation, key: key)

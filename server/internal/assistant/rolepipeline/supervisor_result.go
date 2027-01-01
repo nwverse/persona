@@ -60,7 +60,11 @@ func SupervisorResult(ctx context.Context, h ManagerHost, todoID, by string, in 
 		if err := taskAllowsResult(ctx, h, todoID, p, now); err != nil {
 			return "", err
 		}
-		decision, err := decideForSupervisor(p, supervisor, in, now)
+		var seen *assistantwire.RolePipelineCheckout
+		if in.Verdict == assistantwire.RoleVerdictPass && judgesCheckout(p) {
+			seen = readCheckout(ctx, h.Delivery(todoID), p, now)
+		}
+		decision, err := decideForSupervisor(p, supervisor, in, seen, now)
 		if err != nil {
 			return "", err
 		}
@@ -122,10 +126,11 @@ func taskAllowsResult(ctx context.Context, h ManagerHost, todoID string, p *assi
 	seated := slices.ContainsFunc(p.Stages[p.Current].VerifySeats, func(seat assistantwire.RolePipelineVerifySeat) bool { return seat.SessionID != "" })
 	if source, ok := host.(SessionSource); ok && (seated || currentBoundStage(p)) { // one of an earlier round or role too
 		sessions, known := source.StageSessions(ctx, p)
-		if !known {
+		// A computer that is away cannot hold up a review whose Agent gave its pass already.
+		if !known && len(withheldPasses(p)) == 0 {
 			return fmt.Errorf("%w: it cannot be read whether the stage's Agent still works; try again once its computer answers", ErrNotAllowed)
 		}
-		if HasActiveSession(p, sessions, now) {
+		if known && HasActiveSession(p, sessions, now) {
 			return fmt.Errorf("%w: the stage's Agent is still working; let it report, or stop it first", ErrNotAllowed)
 		}
 	}
@@ -133,8 +138,8 @@ func taskAllowsResult(ctx context.Context, h ManagerHost, todoID string, p *assi
 }
 
 // decideForSupervisor applies in to p, which supervisorMaySettle let through. The stage's contract decides as it does for an Agent's own receipt; a parallel
-// stage is answered as a whole, one receipt for each seat of a fresh round.
-func decideForSupervisor(p *assistantwire.RolePipeline, by assistantwire.RolePipelineSessionID, in *assistantwire.RolePipelineStageResult, now time.Time) (assistantwire.RolePipelineDecision, error) {
+// stage is answered as a whole, one receipt for each seat of a fresh round. seen is the checkout as just read.
+func decideForSupervisor(p *assistantwire.RolePipeline, by assistantwire.RolePipelineSessionID, in *assistantwire.RolePipelineStageResult, seen *assistantwire.RolePipelineCheckout, now time.Time) (assistantwire.RolePipelineDecision, error) {
 	reviewed := strings.TrimSpace(in.Reviewed)
 	if reviewed == "" {
 		return assistantwire.RolePipelineDecision{}, fmt.Errorf("%w: reviewed must say what you looked at (files, commit, checks run); it is kept with the result", ErrInvalid)
@@ -156,7 +161,7 @@ func decideForSupervisor(p *assistantwire.RolePipeline, by assistantwire.RolePip
 	p.PersonalTurn = nil // one that was not sent
 	receipt := assistantwire.RolePipelineReceipt{
 		StageIndex: p.Current, Kind: assistantwire.RoleReceiptDone, Head: in.Head, ArtifactRef: in.ArtifactRef, Verdict: verdict,
-		Summary: reviewed, Findings: in.Findings, Supervisor: by,
+		Summary: reviewed, Findings: in.Findings, Supervisor: by, Checkout: seen,
 	}
 	if !parallelStageOf(p) {
 		return Decide(p, receipt, now)
@@ -192,7 +197,7 @@ func supervisorMaySettle(p *assistantwire.RolePipeline, in *assistantwire.RolePi
 	if p.Delivery != nil {
 		return fmt.Errorf("%w: an Agent is being started on this stage right now. %s", ErrConflict, whereNow(p))
 	}
-	if handoffClaimed(p) || stageNotStarted(p) {
+	if handoffClaimed(p) || stageNotStarted(p) || passWithheld(p) {
 		return nil
 	}
 	return fmt.Errorf("%w: stage %d is %s's, and only that Agent reports it. Ask it, or have the owner hand the pipeline to you", ErrNotAllowed, p.Current+1, p.Stages[p.Current].Role)

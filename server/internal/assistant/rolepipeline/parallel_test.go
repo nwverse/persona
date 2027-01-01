@@ -38,7 +38,7 @@ func parallelPipeline(t *testing.T, maxRework int, roles ...string) *assistantwi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: strings.Repeat("a", 40)}, now); err != nil {
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: strings.Repeat("a", 40)}, now); err != nil {
 		t.Fatal(err)
 	}
 	return p
@@ -99,12 +99,12 @@ func TestParallelAllPassConverges(t *testing.T) {
 	p := parallelPipeline(t, 2, "@review", "@qa", "@sec")
 	head := strings.Repeat("a", 40)
 	for i, role := range []string{"@review", "@qa"} {
-		dec, err := Decide(p, seatReceipt(1, role, head, assistantwire.RoleVerdictPass), time.Now())
+		dec, err := decideClean(p, seatReceipt(1, role, head, assistantwire.RoleVerdictPass), time.Now())
 		if err != nil || !dec.Accepted || !dec.Waiting || dec.WaitReview || p.State != assistantwire.RolePipelineRunning {
 			t.Fatalf("seat %d: dec=%+v err=%v state=%s", i, dec, err, p.State)
 		}
 	}
-	dec, err := Decide(p, seatReceipt(1, "@sec", head, assistantwire.RoleVerdictPass), time.Now())
+	dec, err := decideClean(p, seatReceipt(1, "@sec", head, assistantwire.RoleVerdictPass), time.Now())
 	if err != nil || !dec.Accepted || dec.Waiting || !dec.WaitReview || p.State != assistantwire.RolePipelinePendingReview {
 		t.Fatalf("last pass: dec=%+v err=%v state=%s", dec, err, p.State)
 	}
@@ -119,17 +119,17 @@ func TestParallelWrongCommitIsRefusedAndSeatStaysOutstanding(t *testing.T) {
 	p := parallelPipeline(t, 2, "@review", "@qa")
 	head := strings.Repeat("a", 40)
 	wrong := strings.Repeat("b", 40)
-	dec, err := Decide(p, seatReceipt(1, "@review", wrong, assistantwire.RoleVerdictPass), time.Now())
+	dec, err := decideClean(p, seatReceipt(1, "@review", wrong, assistantwire.RoleVerdictPass), time.Now())
 	if !errors.Is(err, ErrInvalid) || dec.Accepted {
 		t.Fatalf("wrong commit: dec=%+v err=%v", dec, err)
 	}
 	if p.Stages[1].VerifySeats[0].State != assistantwire.RolePipelineSeatStatePending || len(p.Attempts) != 2 || p.Attempts[1].Accepted {
 		t.Fatalf("refusal changed seat or attempt: %+v %+v", p.Stages[1].VerifySeats, p.Attempts)
 	}
-	if _, err := Decide(p, seatReceipt(1, "@review", "abc123", assistantwire.RoleVerdictPass), time.Now()); err == nil {
+	if _, err := decideClean(p, seatReceipt(1, "@review", "abc123", assistantwire.RoleVerdictPass), time.Now()); err == nil {
 		t.Fatal("short SHA was accepted")
 	}
-	if _, err := Decide(p, seatReceipt(1, "@review", head, "maybe"), time.Now()); err == nil {
+	if _, err := decideClean(p, seatReceipt(1, "@review", head, "maybe"), time.Now()); err == nil {
 		t.Fatal("invalid verdict was accepted")
 	}
 }
@@ -137,10 +137,10 @@ func TestParallelWrongCommitIsRefusedAndSeatStaysOutstanding(t *testing.T) {
 func TestParallelMergedReworkIsOneRoundWithDedupedRolePrefixes(t *testing.T) {
 	p := parallelPipeline(t, 2, "@review", "@qa")
 	head := strings.Repeat("a", 40)
-	if dec, err := Decide(p, seatReceipt(1, "@review", head, assistantwire.RoleVerdictPass), time.Now()); err != nil || !dec.Waiting {
+	if dec, err := decideClean(p, seatReceipt(1, "@review", head, assistantwire.RoleVerdictPass), time.Now()); err != nil || !dec.Waiting {
 		t.Fatalf("pass seat: %+v %v", dec, err)
 	}
-	dec, err := Decide(p, seatReceipt(1, "@qa", head, assistantwire.RoleVerdictChanges, "timer leak", "missing test"), time.Now())
+	dec, err := decideClean(p, seatReceipt(1, "@qa", head, assistantwire.RoleVerdictChanges, "timer leak", "missing test"), time.Now())
 	if err != nil || !dec.Accepted || !dec.Rework || dec.ReworkRound != 1 || dec.NextStage != 0 || p.State != assistantwire.RolePipelineStateRework {
 		t.Fatalf("changes seat: dec=%+v err=%v state=%s", dec, err, p.State)
 	}
@@ -163,7 +163,7 @@ func TestParallelMergedReworkIsOneRoundWithDedupedRolePrefixes(t *testing.T) {
 	// A second round after the writer produces a new commit starts fresh seats locked to that commit and does not
 	// create an extra rework round when all seats pass.
 	second := strings.Repeat("c", 40)
-	if dec, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: second}, time.Now()); err != nil || !dec.Accepted || p.Current != 1 {
+	if dec, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: second}, time.Now()); err != nil || !dec.Accepted || p.Current != 1 {
 		t.Fatalf("writer fix: %+v %v current=%d", dec, err, p.Current)
 	}
 	for _, seat := range p.Stages[1].VerifySeats {
@@ -172,7 +172,7 @@ func TestParallelMergedReworkIsOneRoundWithDedupedRolePrefixes(t *testing.T) {
 		}
 	}
 	for _, role := range []string{"@review", "@qa"} {
-		if dec, err := Decide(p, seatReceipt(1, role, second, assistantwire.RoleVerdictPass), time.Now()); err != nil || !dec.Accepted {
+		if dec, err := decideClean(p, seatReceipt(1, role, second, assistantwire.RoleVerdictPass), time.Now()); err != nil || !dec.Accepted {
 			t.Fatalf("round 2 %s: %+v %v", role, dec, err)
 		}
 	}
@@ -196,7 +196,7 @@ func TestParallelBlockedReceiptKeepsLockedHead(t *testing.T) {
 			p := parallelPipeline(t, 2, "@review", "@qa")
 			store := newTestCASStore(p)
 			in := assistantwire.RolePipelineReceipt{StageIndex: 1, SeatRole: "@review", Kind: assistantwire.RoleReceiptBlocked, Head: tc.reported, Summary: "checkout unavailable"}
-			_, decision, err := ApplyReceipt(store.load, store.save, in, 0, time.Now())
+			_, decision, err := ApplyReceipt(store.load, store.save, cleanLook, in, 0, time.Now())
 			got, _ := store.load()
 			seat := got.Stages[1].VerifySeats[0]
 			if seat.Head != head {
@@ -219,7 +219,7 @@ func TestParallelDegradesOnFailureAndTimeout(t *testing.T) {
 	now := time.Now()
 	p := parallelPipeline(t, 2, "@review", "@qa")
 	head := strings.Repeat("a", 40)
-	if dec, err := Decide(p, seatReceipt(1, "@review", head, assistantwire.RoleVerdictPass), now); err != nil || !dec.Waiting {
+	if dec, err := decideClean(p, seatReceipt(1, "@review", head, assistantwire.RoleVerdictPass), now); err != nil || !dec.Waiting {
 		t.Fatalf("pass seat: %+v %v", dec, err)
 	}
 	if !SeatFailed(p, 1, "@qa", "session refused", now) {
@@ -245,7 +245,7 @@ func TestParallelDegradesOnFailureAndTimeout(t *testing.T) {
 	if p.Stages[1].VerifySeats[0].State != assistantwire.RolePipelineSeatStateFailed {
 		t.Fatalf("timed out seat = %+v", p.Stages[1].VerifySeats[0])
 	}
-	dec, err := Decide(p, seatReceipt(1, "@qa", head, assistantwire.RoleVerdictChanges, "breaks the build"), now)
+	dec, err := decideClean(p, seatReceipt(1, "@qa", head, assistantwire.RoleVerdictChanges, "breaks the build"), now)
 	if err != nil || !dec.Rework || p.ReworkRounds != 1 {
 		t.Fatalf("change after timeout: %+v %v", dec, err)
 	}
@@ -256,7 +256,7 @@ func TestParallelDegradesOnFailureAndTimeout(t *testing.T) {
 	// A seat that times out along with a passing seat degrades to needs_user, never passing or waiting forever.
 	p = parallelPipeline(t, 2, "@review", "@qa")
 	SeatStarted(p, 1, "@review", machine, session, now.Add(-SeatTimeout))
-	if dec, err := Decide(p, seatReceipt(1, "@qa", head, assistantwire.RoleVerdictPass), now.Add(-SeatTimeout/2)); err != nil || !dec.Waiting {
+	if dec, err := decideClean(p, seatReceipt(1, "@qa", head, assistantwire.RoleVerdictPass), now.Add(-SeatTimeout/2)); err != nil || !dec.Waiting {
 		t.Fatalf("qa pass: %+v %v", dec, err)
 	}
 	dec, changed = ExpireSeats(p, now, SeatTimeout)
@@ -274,7 +274,7 @@ func TestParallelSeatReceiptsConcurrentlyWithCASAreLossless(t *testing.T) {
 		errs := make([]error, len(roles))
 		for i, role := range roles {
 			wg.Go(func() {
-				_, _, err := ApplyReceipt(store.load, store.save, seatReceipt(1, role, head, assistantwire.RoleVerdictPass), 0, time.Now())
+				_, _, err := ApplyReceipt(store.load, store.save, cleanLook, seatReceipt(1, role, head, assistantwire.RoleVerdictPass), 0, time.Now())
 				errs[i] = err
 			})
 		}
@@ -315,10 +315,10 @@ func TestParallelSeatReceiptsConcurrentlyWithCASAreLossless(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make([]error, 2)
 	wg.Go(func() {
-		_, _, errs[0] = ApplyReceipt(store.load, store.save, seatReceipt(1, "@review", head, assistantwire.RoleVerdictPass), 0, time.Now())
+		_, _, errs[0] = ApplyReceipt(store.load, store.save, cleanLook, seatReceipt(1, "@review", head, assistantwire.RoleVerdictPass), 0, time.Now())
 	})
 	wg.Go(func() {
-		_, _, errs[1] = ApplyReceipt(store.load, store.save, seatReceipt(1, "@qa", head, assistantwire.RoleVerdictChanges, "race condition"), 0, time.Now())
+		_, _, errs[1] = ApplyReceipt(store.load, store.save, cleanLook, seatReceipt(1, "@qa", head, assistantwire.RoleVerdictChanges, "race condition"), 0, time.Now())
 	})
 	wg.Wait()
 	if errs[0] != nil || errs[1] != nil {
@@ -337,7 +337,7 @@ func TestParallelPersistedStateSurvivesRestart(t *testing.T) {
 	now := time.Now()
 	SeatStarted(p, 1, "@review", "mac", "s1", now)
 	SeatStarted(p, 1, "@qa", "mac", "s2", now)
-	if dec, err := Decide(p, seatReceipt(1, "@review", head, assistantwire.RoleVerdictPass), now); err != nil || !dec.Waiting {
+	if dec, err := decideClean(p, seatReceipt(1, "@review", head, assistantwire.RoleVerdictPass), now); err != nil || !dec.Waiting {
 		t.Fatalf("before restart: %+v %v", dec, err)
 	}
 	raw, err := json.Marshal(p)
@@ -356,7 +356,7 @@ func TestParallelPersistedStateSurvivesRestart(t *testing.T) {
 	if !ok || seat != "@qa" {
 		t.Fatalf("seat for restored session = %s %v", seat, ok)
 	}
-	dec, err := Decide(&restored, seatReceipt(1, "@qa", head, assistantwire.RoleVerdictChanges, "still leaking"), now)
+	dec, err := decideClean(&restored, seatReceipt(1, "@qa", head, assistantwire.RoleVerdictChanges, "still leaking"), now)
 	if err != nil || !dec.Rework || restored.State != assistantwire.RolePipelineStateRework || restored.ReworkRounds != 1 {
 		t.Fatalf("after restart: %+v %v state=%s", dec, err, restored.State)
 	}
@@ -367,7 +367,7 @@ func TestSummaryProjectsCompactVerifySeats(t *testing.T) {
 	now := time.Now()
 	head := strings.Repeat("a", 40)
 	SeatStarted(p, 1, "@review", "mac", "s1", now)
-	if _, err := Decide(p, seatReceipt(1, "@review", head, assistantwire.RoleVerdictPass), now); err != nil {
+	if _, err := decideClean(p, seatReceipt(1, "@review", head, assistantwire.RoleVerdictPass), now); err != nil {
 		t.Fatal(err)
 	}
 	s := SummaryOf(p)
@@ -380,7 +380,7 @@ func TestSummaryProjectsCompactVerifySeats(t *testing.T) {
 	if s.Stages[1].VerifySeats[0].State != assistantwire.RolePipelineSeatStatePassed || s.Stages[1].VerifySeats[1].State != assistantwire.RolePipelineSeatStatePending {
 		t.Fatalf("compact seats = %+v", s.Stages[1].VerifySeats)
 	}
-	if _, err := Decide(p, seatReceipt(1, "@qa", head, assistantwire.RoleVerdictPass), now); err != nil {
+	if _, err := decideClean(p, seatReceipt(1, "@qa", head, assistantwire.RoleVerdictPass), now); err != nil {
 		t.Fatal(err)
 	}
 	s = SummaryOf(p)
@@ -439,7 +439,7 @@ func TestParallelConcurrentReceiptsWithoutSeatRoleClaimDistinctSeats(t *testing.
 		wg.Go(func() {
 			in := assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: head,
 				Verdict: assistantwire.RoleVerdictPass, Summary: "ok"}
-			_, _, errs[i] = ApplyReceipt(store.load, store.save, in, 0, time.Now())
+			_, _, errs[i] = ApplyReceipt(store.load, store.save, cleanLook, in, 0, time.Now())
 		})
 	}
 	wg.Wait()
@@ -465,7 +465,7 @@ func TestParallelReceiptPreservesArtifactAndSummaryContract(t *testing.T) {
 	p.Stages[1].Contract.Artifact, p.Stages[1].Contract.Summary = true, true
 	head := strings.Repeat("a", 40)
 	in := seatReceipt(1, "@review", head, assistantwire.RoleVerdictPass)
-	if _, err := Decide(p, in, now); !errors.Is(err, ErrInvalid) {
+	if _, err := decideClean(p, in, now); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("missing artifact_ref: err=%v", err)
 	}
 	// A summary-only contract requires a summary or artifact_ref, matching a single-role stage.
@@ -473,12 +473,12 @@ func TestParallelReceiptPreservesArtifactAndSummaryContract(t *testing.T) {
 	sp.Stages[1].Contract.Summary = true
 	empty := seatReceipt(1, "@review", head, assistantwire.RoleVerdictPass)
 	empty.Summary = ""
-	if _, err := Decide(sp, empty, now); !errors.Is(err, ErrInvalid) {
+	if _, err := decideClean(sp, empty, now); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("missing summary: err=%v", err)
 	}
 	in.ArtifactRef = "reports/review.md"
 	in.Summary = "checked the timer and the retry path"
-	dec, err := Decide(p, in, now)
+	dec, err := decideClean(p, in, now)
 	if err != nil || !dec.Accepted || !dec.Waiting {
 		t.Fatalf("valid artifact+summary receipt: dec=%+v err=%v", dec, err)
 	}
@@ -495,7 +495,7 @@ func TestParallelReceiptPreservesArtifactAndSummaryContract(t *testing.T) {
 	}
 	second := seatReceipt(1, "@qa", head, assistantwire.RoleVerdictPass)
 	second.ArtifactRef, second.Summary = "reports/qa.md", "qa ok"
-	if dec, err := Decide(p, second, now); err != nil || !dec.WaitReview {
+	if dec, err := decideClean(p, second, now); err != nil || !dec.WaitReview {
 		t.Fatalf("second valid receipt: dec=%+v err=%v", dec, err)
 	}
 	if s := SummaryOf(p); s.LastArtifact != "reports/qa.md" {
@@ -577,11 +577,11 @@ func TestNormalizeAnyStageTopologyAndReadonlyCeiling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dec, err := Decide(research, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "a.md"}, now)
+	dec, err := decideClean(research, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "a.md"}, now)
 	if err != nil || !dec.Accepted || research.Current != 1 {
 		t.Fatalf("research stage 1: %+v %v", dec, err)
 	}
-	dec, err = Decide(research, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "design.md"}, now)
+	dec, err = decideClean(research, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "design.md"}, now)
 	if err != nil || !dec.WaitReview || research.State != assistantwire.RolePipelinePendingReview {
 		t.Fatalf("research final stage: %+v %v state=%s", dec, err, research.State)
 	}
@@ -600,11 +600,11 @@ func TestNormalizeAnyStageTopologyAndReadonlyCeiling(t *testing.T) {
 		{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: head},
 		{StageIndex: 2, Kind: assistantwire.RoleReceiptDone, Head: head, Verdict: assistantwire.RoleVerdictPass},
 	} {
-		if _, err := Decide(four, r, now); err != nil {
+		if _, err := decideClean(four, r, now); err != nil {
 			t.Fatalf("four-stage receipt %+v: %v", r, err)
 		}
 	}
-	dec, err = Decide(four, assistantwire.RolePipelineReceipt{StageIndex: 3, Kind: assistantwire.RoleReceiptDone,
+	dec, err = decideClean(four, assistantwire.RolePipelineReceipt{StageIndex: 3, Kind: assistantwire.RoleReceiptDone,
 		Head: head, Verdict: assistantwire.RoleVerdictChanges, Findings: []string{"qa missed the timer leak"}}, now)
 	if err != nil || !dec.Rework || four.Current != 1 || four.Reworks[0].ToStage != 1 {
 		t.Fatalf("four-stage rework: %+v %v current=%d reworks=%+v", dec, err, four.Current, four.Reworks)
@@ -656,7 +656,7 @@ func TestParallelReportRetriesOnlySameAssignment(t *testing.T) {
 				}
 				return store.save(p, rev, at)
 			}
-			_, _, err := ApplyReceipt(load, save, in, 0, now)
+			_, _, err := ApplyReceipt(load, save, cleanLook, in, 0, now)
 			got, _ := store.load()
 			if tc.accept {
 				if err != nil || got.Revision != 2 || got.Stages[1].VerifySeats[0].State != assistantwire.RolePipelineSeatStateFailed {

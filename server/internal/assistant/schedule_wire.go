@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/post"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -139,7 +140,7 @@ func (h scheduleHost) IsGuest(ctx context.Context, machine string, session strin
 func (h scheduleHost) IsInboxAgent(sessionID string) bool { return h.s.isInboxAgent(sessionID) }
 
 func (h scheduleHost) IsInboxModelCall(ctx context.Context, machine string, session string, originHint string) bool {
-	return h.s.isInboxModelCall(ctx, machine, session, originHint)
+	return h.s.inboxAccess().IsModelCall(ctx, machine, session, originHint)
 }
 
 func (h scheduleHost) IsInternalScheduleCaller(ctx context.Context, machine string, session string) bool {
@@ -195,7 +196,7 @@ func (h scheduleHost) MachineOfflineSince(machine string) (time.Time, bool) {
 }
 
 func (h scheduleHost) ManagerOriginDecision(ctx context.Context, machine string, session string, startOrigin string, newConversation bool) (string, bool) {
-	return h.s.managerOriginDecision(ctx, machine, session, startOrigin, newConversation)
+	return h.s.inboxAccess().ManagerOriginDecision(ctx, machine, session, startOrigin, newConversation)
 }
 
 func (h scheduleHost) MissingAssistantMachine(ctx context.Context) error {
@@ -287,8 +288,8 @@ func (h scheduleHost) FallbackLaunchers(ctx context.Context, tier, machine strin
 }
 
 func (h scheduleHost) EscalateScheduleFailure(ctx context.Context, machine, session, title, text string) {
-	a := inboxPostArgs{Title: title, Summary: text, Tier: record.TierAction, Reason: title}
-	if _, err := h.s.postToInbox(ctx, machine, session, a, time.Now()); err != nil {
+	a := post.NewArgs(title, text, record.TierAction, title, "")
+	if _, _, err := h.s.inboxPosts().Post(ctx, machine, session, a, time.Now()); err != nil {
 		h.s.logf("schedule escalation: Inbox row: %v", err)
 	}
 }

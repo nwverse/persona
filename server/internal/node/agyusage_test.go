@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -481,15 +482,14 @@ func TestAgyPanePrefersCompanionProjectedUsageOverUnfilteredDisk(t *testing.T) {
 		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-21T10:00:02Z","model":"stale-rewound","content":"Abandoned","input_tokens":400000,"output_tokens":5000}`+"\n")
 	seedAgents(t, n, herdr, agyTestAgent(agyTestPane, home, agyTestID))
 
-	n.runtimes = newRuntimeRegistry()
-	runtime := n.runtimes.add(nil)
-	readyAs(runtime, agyAgent, agyAgent)
+	n.runtimes = newRuntimeDir()
+	runtime := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent, Agent: agyAgent})
 	companion := proto.Session{
 		SessionID: agyAgent + "-" + agyTestID, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle,
 		Model: "claude-opus-5-5-high", ContextTokens: 12_000,
 	}
 	companion.SetOutputTokens(110)
-	n.runtimes.setSessions(runtime, []proto.Session{companion})
+	n.runtimes.SetSessions(runtime, []proto.Session{companion})
 
 	var row proto.Session
 	for _, r := range listSessions(t, n) {
@@ -513,7 +513,7 @@ func TestAgyPanePrefersCompanionProjectedUsageOverUnfilteredDisk(t *testing.T) {
 		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Hi"}`+"\n"+
 		`{"step_index":1,"type":"PLANNER_RESPONSE","model":"claude-opus-5-5-high","content":"Done","input_tokens":12000,"output_tokens":110}`+"\n")
 	companion.ContextWindow = 1_000_000
-	n.runtimes.setSessions(runtime, []proto.Session{companion})
+	n.runtimes.SetSessions(runtime, []proto.Session{companion})
 	row = listed(t, n)[agyTestRow]
 	estimate := &proto.ContextBreakdown{Source: proto.ContextBreakdownEstimated, Conversation: proto.Int(12_000), Free: proto.Int(988_000)}
 	if got := row.ContextBreakdown(); !got.Equal(estimate) {
@@ -522,7 +522,7 @@ func TestAgyPanePrefersCompanionProjectedUsageOverUnfilteredDisk(t *testing.T) {
 
 	exact := &proto.ContextBreakdown{Source: proto.ContextBreakdownExact, Conversation: proto.Int(12_000), Free: proto.Int(988_000)}
 	companion.SetContextBreakdown(exact)
-	n.runtimes.setSessions(runtime, []proto.Session{companion})
+	n.runtimes.SetSessions(runtime, []proto.Session{companion})
 	row = listed(t, n)[agyTestRow]
 	if got := row.ContextBreakdown(); !got.Equal(exact) {
 		t.Fatalf("pane row changed companion's exact breakdown: %+v", got)
@@ -533,7 +533,7 @@ func TestAgyPanePrefersCompanionProjectedUsageOverUnfilteredDisk(t *testing.T) {
 	}
 
 	// Full rewind on the companion row must also keep pane row and session.info cleared instead of reading stale disk.
-	n.runtimes.setSessions(runtime, []proto.Session{{
+	n.runtimes.SetSessions(runtime, []proto.Session{{
 		SessionID: agyAgent + "-" + agyTestID, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle,
 	}})
 	row = proto.Session{}
@@ -618,12 +618,11 @@ func TestAgyPaneUpdatedAtFromRuntimeAndTranscript(t *testing.T) {
 
 	// With a companion runtime row, the herdr agy pane inherits UpdatedAt and LastText from the runtime row
 	// and sorts ahead of older companion-only agy sessions.
-	n.runtimes = newRuntimeRegistry()
-	runtime := n.runtimes.add(nil)
-	readyAs(runtime, agyAgent, agyAgent)
+	n.runtimes = newRuntimeDir()
+	runtime := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent, Agent: agyAgent})
 	olderAt := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
 	newerAt := time.Date(2026, 11, 24, 18, 30, 0, 0, time.UTC)
-	n.runtimes.setSessions(runtime, []proto.Session{
+	n.runtimes.SetSessions(runtime, []proto.Session{
 		{SessionID: agyAgent + "-" + agyTestID, Agent: agyAgent, Cwd: home, Status: proto.StatusWorking, UpdatedAt: newerAt, LastText: "Latest reply"},
 		{SessionID: agyAgent + "-older-companion", Agent: agyAgent, Cwd: home, Status: proto.StatusDone, UpdatedAt: olderAt, LastText: "Old reply"},
 	})
@@ -646,14 +645,14 @@ func TestAgyPaneUpdatedAtFromRuntimeAndTranscript(t *testing.T) {
 
 	companion := proto.Session{SessionID: agyAgent + "-" + agyTestID, Agent: agyAgent, Cwd: home, Status: proto.StatusDone,
 		UpdatedAt: newerAt.Add(time.Minute), LastText: "BOTMUX_NOTHING_TO_SEND"}
-	n.runtimes.setSessions(runtime, normalizeRuntimeSessions(runtime, []proto.Session{companion}))
+	n.runtimes.SetSessions(runtime, normalizeRuntimeSessions(runtime, []proto.Session{companion}))
 	if got := findPane(); got.LastText != "Latest reply" || !got.UpdatedAt.Equal(companion.UpdatedAt) {
 		t.Fatalf("pane after a delivery marker: last text %q, updated %v", got.LastText, got.UpdatedAt)
 	}
 	// A transcript with no step timestamps uses its modification time.
 	companion.LastText = "Earlier companion reply"
 	companion.UpdatedAt = transcriptAt.Add(-time.Minute)
-	n.runtimes.setSessions(runtime, []proto.Session{companion})
+	n.runtimes.SetSessions(runtime, []proto.Session{companion})
 	if got := findPane(); got.LastText != "Hi there" {
 		t.Fatalf("older companion snapshot displaced transcript preview: %q", got.LastText)
 	}
@@ -667,7 +666,7 @@ func TestAgyPaneUpdatedAtFromRuntimeAndTranscript(t *testing.T) {
 	}
 	companion.LastText = "Companion update"
 	companion.UpdatedAt = transcriptAt.Add(2 * time.Hour)
-	n.runtimes.setSessions(runtime, []proto.Session{companion})
+	n.runtimes.SetSessions(runtime, []proto.Session{companion})
 	if got := findPane(); got.LastText != "Companion update" {
 		t.Fatalf("checkpoint displaced newer companion preview: %q", got.LastText)
 	}
@@ -675,7 +674,7 @@ func TestAgyPaneUpdatedAtFromRuntimeAndTranscript(t *testing.T) {
 	agyTestAppend(t, transcriptPath, `{"step_index":4,"type":"PLANNER_RESPONSE","created_at":"2026-11-24T14:00:00Z","content":"Transcript update"}`+"\n")
 	companion.UpdatedAt = transcriptAt.Add(5 * time.Hour)
 	companion.LastText = "BOTMUX_NOTHING_TO_SEND"
-	n.runtimes.setSessions(runtime, normalizeRuntimeSessions(runtime, []proto.Session{companion}))
+	n.runtimes.SetSessions(runtime, normalizeRuntimeSessions(runtime, []proto.Session{companion}))
 	if got := findPane(); got.LastText != "Transcript update" || !got.UpdatedAt.Equal(companion.UpdatedAt) {
 		t.Fatalf("marker displaced transcript preview: %q, updated %v", got.LastText, got.UpdatedAt)
 	}
@@ -724,12 +723,11 @@ func TestAgyPaneRevFollowsTheTranscript(t *testing.T) {
 	}
 
 	// A companion row supplies its own step-count rev; the pane keeps the transcript's size instead.
-	n.runtimes = newRuntimeRegistry()
-	runtime := n.runtimes.add(nil)
-	readyAs(runtime, agyAgent, agyAgent)
+	n.runtimes = newRuntimeDir()
+	runtime := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent, Agent: agyAgent})
 	companion := proto.Session{SessionID: agyAgent + "-" + agyTestID, Agent: agyAgent, Cwd: home, Status: proto.StatusWorking,
 		UpdatedAt: time.Now().UTC(), Rev: 7}
-	n.runtimes.setSessions(runtime, []proto.Session{companion})
+	n.runtimes.SetSessions(runtime, []proto.Session{companion})
 	if got, want := findPane().Rev, size(); got != want {
 		t.Fatalf("pane with a companion row rev = %d, want the transcript's %d, not the companion's %d", got, want, companion.Rev)
 	}

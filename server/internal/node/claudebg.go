@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ccplugin"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -219,8 +220,8 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 		}
 		listed[id] = true
 		s.Capabilities, s.ReadOnlyReason = claude.OutsideCapabilities(proc)
-		plugin := claude.NewBgPluginCaps(n.ccPluginInput(id, c.pid), n.ccPluginSettingsCapable(id, c.pid), n.ccPluginPermissionsCapable(id, c.pid),
-			n.ccPluginClassicPassedOver(id, c.pid), n.ccPlugins.interruptCapable(id, c.pid))
+		plugin := claude.NewBgPluginCaps(n.ccPlugins.Session(id, c.pid, time.Now()) != nil, n.ccPlugins.SettingsCapable(id, c.pid, time.Now()), n.ccPlugins.PermissionsCapable(id, c.pid, time.Now()),
+			n.ccPlugins.ClassicPassedOver(id, c.pid, time.Now()), n.ccPlugins.InterruptCapable(id, c.pid, time.Now()))
 		s = plugin.Apply(s, proc)
 		if pane := outsidePane(c); pane != "" {
 			livePanes[pane] = true // its dialog read is kept while the claude lives
@@ -239,7 +240,7 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 		if archived && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) {
 			runtimeextras.SettleDownstreamArchived(&s)
 		}
-		hasCard := n.activeAskTable().Active(id) || n.ccPlugins.hasActivePermission(id)
+		hasCard := n.activeAskTable().Active(id) || n.approvalLedger().HasActive(id)
 		asked := s.Capabilities.Send && s.PaneID == "" && n.cx.hasOutsideAsk(id)
 		// Reconcile the pane-less held records before deriving the card capability.
 		held := s.PaneID == "" && n.heldConfirmed(id, c)
@@ -283,7 +284,7 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 		var level string
 		var observedAt time.Time
 		if source == proto.SourceClaudeDesktop {
-			if observed, pid := n.ccPlugins.observedEffort(id); pid != 0 && pid == c.pid {
+			if observed, pid := n.ccPlugins.ObservedEffort(id, time.Now()); pid != 0 && pid == c.pid {
 				level, observedAt = observed.Level, time.UnixMilli(observed.AtMS)
 			}
 		}
@@ -403,14 +404,14 @@ func (n *Node) sendOutsideOf(ctx context.Context, id, text string, images []prot
 	}
 	// The owner's message goes in as their input through Persona's plugin when it has it; otherwise through the inbox.
 	if owner != nil && forced == "" && priority == peerNext {
-		took, why := n.ccPluginSend(ctx, c, id, text)
+		took, why := n.deliverOutsideInput(ctx, c, id, text)
 		if took {
 			log.Printf("send %s: claude %d (%s) took it as the user's input through Persona's plugin", id, c.pid, c.Entrypoint)
 			noteWait()
-			owner.as, owner.reason = deliveredUserInput, ""
+			owner.as, owner.reason = peer.DeliveredUserInput, ""
 			return true, nil
 		}
-		owner.as, owner.reason = deliveredRelayed, why
+		owner.as, owner.reason = peer.DeliveredRelayed, why
 	}
 	if slash {
 		// A missing, outdated or refusing plugin must not relay a command as text.
@@ -623,7 +624,7 @@ func (n *Node) InterruptOutside(ctx context.Context, id string) (handled bool, e
 		return false, nil
 	}
 	owner := ownerDeliveryOf(ctx) != nil
-	if owner && c.Status == "busy" && n.ccPluginInterrupt(ctx, c, id) {
+	if owner && c.Status == "busy" && n.pluginDelivery.Interrupt(ctx, &n.ccPlugins, id, c.pid, func(id string) bool { now, ok := n.outsideClaude(id); return ok && now.Status == "busy" }) {
 		return true, nil
 	}
 	p, has := peerOf(c)
@@ -825,4 +826,22 @@ func (r claudePaneRow) merge() {
 
 func (r claudePaneRow) decorated() {
 	r.n.adoptClaudeTerminalModel(&r.s, r.meta, r.pass) // a /model confirmed in it (#34074)
+}
+
+// A plugin that was installed when Claude started may still be reconnecting.
+func (n *Node) deliverOutsideInput(ctx context.Context, c claudeProc, id, text string) (bool, string) {
+	if n.ccPlugins.Session(id, c.pid, time.Now()) == nil {
+		if time.Since(n.boot.node) > peer.PluginRejoinWindow || c.dir == "" || !n.pluginInstalledFor(filepath.Dir(c.dir)) ||
+			!n.pluginDelivery.Rejoined(ctx, &n.ccPlugins, id, c.pid) {
+			return false, peer.RelayNoPlugin
+		}
+	}
+	return n.pluginDelivery.Send(ctx, &n.ccPlugins, id, c.pid, c.Status, text, n.TranscriptPath)
+}
+
+func (n *Node) pluginInstalledFor(dir string) bool {
+	if n.pluginInstalled != nil {
+		return n.pluginInstalled(dir)
+	}
+	return ccplugin.InstalledFor(n.claudePluginStatus(), dir)
 }

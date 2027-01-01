@@ -4,6 +4,7 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/post"
 	"testing"
 	"time"
 
@@ -23,7 +24,7 @@ func TestInboxPostDoesNotRepublishDeletedConversation(t *testing.T) {
 			id := "run-delete"
 			h.f.known[id] = true
 			h.f.setSessions("server", h.parent, proto.Session{MachineID: "server", SessionID: id, Assistant: true, Status: proto.StatusIdle, LastText: "private-late-report"})
-			posted, err := h.s.postToInbox(ctx, "server", id, inboxPostArgs{Title: "Saved result", Summary: "already saved record", Reason: "owner asked"}, time.Now())
+			postedID, _, err := h.s.inbox.posts.Post(ctx, "server", id, post.NewArgs("Saved result", "already saved record", "", "owner asked", ""), time.Now())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -35,21 +36,21 @@ func TestInboxPostDoesNotRepublishDeletedConversation(t *testing.T) {
 				t.Fatal(err)
 			}
 			if automatic {
-				h.s.inboxPostEvery(ctx, "server", id)
+				h.s.inbox.posts.Every(ctx, "server", id)
 			} else {
-				_, err := h.s.postToInbox(ctx, "server", id, inboxPostArgs{Title: "Private later title", Summary: "private-late-report", Reason: "late callback"}, time.Now())
+				_, _, err := h.s.inbox.posts.Post(ctx, "server", id, post.NewArgs("Private later title", "private-late-report", "", "late callback", ""), time.Now())
 				if convCode(err) != "conversation_deleted" {
 					t.Errorf("deleted source accepted another post: %v", err)
 				}
 			}
 			h.s.inbox.Hold()
-			saved := h.s.inbox.look().Items()[posted.id]
+			saved := h.s.inbox.look().Items()[postedID]
 			unchanged := saved != nil && saved.Title == "Saved result" && saved.Summary == "already saved record"
 			h.s.inbox.Release()
 			if !unchanged {
 				t.Fatal("deleted transcript replaced an already saved Inbox result")
 			}
-			if _, err := h.s.postToInbox(ctx, "server", h.parent.SessionID, inboxPostArgs{Title: "Live control", Summary: "control", Reason: "owner asked"}, time.Now()); err != nil {
+			if _, _, err := h.s.inbox.posts.Post(ctx, "server", h.parent.SessionID, post.NewArgs("Live control", "control", "", "owner asked", ""), time.Now()); err != nil {
 				t.Fatalf("ordinary conversation blocked: %v", err)
 			}
 		})

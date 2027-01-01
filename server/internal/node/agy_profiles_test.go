@@ -59,7 +59,7 @@ func TestAgyProfileLauncherAndUsage(t *testing.T) {
 	if err != nil || ch == nil || ch.ID != "agy@alpha" || ch.AuthMode != "oauth" || ch.Env["HOME"] != agyProfileHome(home, "alpha") {
 		t.Fatalf("profile channel = %+v, %v", ch, err)
 	}
-	if _, err := n.agyChannelForRuntime(t.Context(), &runtimeConn{}, "agy@alpha"); err == nil {
+	if _, err := n.agyChannelForRuntime(t.Context(), newRuntimeDir().Add(nil), "agy@alpha"); err == nil {
 		t.Fatal("profile channel accepted an unverified runtime")
 	}
 	if _, err := n.agyChannelForRuntime(t.Context(), nil, "agy@missing"); err == nil {

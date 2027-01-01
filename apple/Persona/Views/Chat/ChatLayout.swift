@@ -21,6 +21,46 @@ nonisolated struct ChatLayout: Equatable, Sendable {
     static let off = ChatLayout(on: false)
 
     var shownLines: Int? { lines }
+
+    /// Whether an assistant conversation enters the bubbleless reading layout (`layout.reading`).
+    /// Decoupled from `ShellView.phoneChats` (`railEdge == nil`) so iPhone Duo's folded cover screen
+    /// (`railEdge != nil`) and unfolded regular-width split (`shell == nil`) render bubbleless prose
+    /// when the phone Conversation-first Labs opt-in (`usesPhoneChats`) is enabled, while keeping
+    /// Agents (`.dev`), Background Activity sheets, embedded extension sheets (`shellChat == false`),
+    /// iPad, and opt-out postures unchanged.
+    static func usesReading(
+        on: Bool,
+        backgroundActivity: Bool,
+        shellChat: Bool,
+        usesPhoneChats: Bool,
+        shellPhoneChats: Bool = false
+    ) -> Bool {
+        on && !backgroundActivity && shellChat && (usesPhoneChats || shellPhoneChats)
+    }
+
+    /// Whether the composer adopts the compact phone reading editor (capsule resting pill, inline full-page
+    /// expansion, phone baseline grid). Scoped to compact width (`isCompactWidth`) so folded iPhone Duo and
+    /// standard iPhones match `ShellComposerBar.onPhone`, while unfolded iPhone Duo keeps its regular-width bar.
+    static func usesPhoneComposer(
+        reading: Bool,
+        shellChat: Bool,
+        viewingChild: Bool,
+        inSpace: Bool,
+        isCompactWidth: Bool
+    ) -> Bool {
+        reading && shellChat && !viewingChild && !inSpace && isCompactWidth
+    }
+
+    /// Whether the idle composer placeholder centers inside the input pill. Compact capsules center while
+    /// unfocused in reading mode; regular-width bars (unfolded iPhone Duo) keep leading alignment.
+    static func centersComposerPlaceholder(
+        reading: Bool,
+        phoneComposer: Bool,
+        focused: Bool,
+        isCompactWidth: Bool
+    ) -> Bool {
+        isCompactWidth && (reading || phoneComposer) && !focused
+    }
 }
 
 extension EnvironmentValues {
