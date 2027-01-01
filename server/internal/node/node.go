@@ -1093,7 +1093,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	panes := n.state.Panes()
 	n.panes.RestoreMissing(panes)
 	n.cursor.SetRootsAuthorityReady(true)
-	n.cursor.RestoreRoots(n.cursorBridgeHost())
+	n.cursor.RestoreRoots(nodeCursorBridgeHost{n: n})
 	if n.execution().NoteKeepsRewinds(res.KeepsRewinds) {
 		n.notifySessionsSoon()
 	}

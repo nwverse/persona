@@ -742,7 +742,7 @@ func (s *Component) HealthLoadLocked(ctx context.Context) {
 	var stored HealthStore
 	if st := s.host.Store(); st != nil {
 		// Bounded: b.mu is held, and every start waits for it (#5467).
-		rctx, cancel := context.WithTimeout(ctx, s.host.HistoryTimeout())
+		rctx, cancel := context.WithTimeout(ctx, s.historyTimeout())
 		_, err := st.Setting(rctx, LaunchersHealthKey, &stored)
 		cancel()
 		if err != nil {
@@ -945,7 +945,7 @@ func (c *Component) healthSaveLocked(ctx context.Context) {
 		return out.Counted[i].Machine+"/"+out.Counted[i].Session < out.Counted[j].Machine+"/"+out.Counted[j].Session
 	})
 	// Bounded: b.mu is held, and every start waits for it; the records stay in memory either way (#5467).
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.host.HistoryTimeout())
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.historyTimeout())
 	defer cancel()
 	if err := st.PutSetting(wctx, LaunchersHealthKey, out); err != nil {
 		c.host.Logf("launcher health: save: %v", err)
@@ -960,7 +960,7 @@ type healthDeviceInventory struct {
 }
 
 func (c *Component) readHealthDeviceInventory(ctx context.Context) healthDeviceInventory {
-	if c.host.Standalone() || devicelist.HasInventoryMemo(ctx) {
+	if c.standalone() || devicelist.HasInventoryMemo(ctx) {
 		return healthDeviceInventory{}
 	}
 	var res struct {

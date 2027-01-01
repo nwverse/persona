@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 use crate::projection_input::{Record, attribute_tails, message_source};
@@ -15,8 +17,9 @@ const INVALID: &str = "injected: invalid input";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
-    text: String,
+struct Input<'a> {
+    #[serde(borrow)]
+    text: Cow<'a, str>,
 }
 
 /// The state determines the kind. A task cannot have a wake state, for example.
@@ -100,7 +103,13 @@ fn recognize(mut text: &str) -> Option<Injected<'_>> {
         }
         text = rest;
     }
-    let text = text.trim();
+    // Every historical header starts with one of these three scalars. For ordinary
+    // messages, avoid scanning a long first line or trimming a long whitespace tail.
+    let text = text.trim_start();
+    if !text.starts_with(['🔔', '⏰', '⚠']) {
+        return None;
+    }
+    let text = text.trim_end();
     let (head, rest) = text.split_once('\n').unwrap_or((text, ""));
     let (state, title, machine) = if let Some(task) = head.strip_prefix("🔔 任务「") {
         if !rest.contains("这是 Persona 的任务通知") {
@@ -228,6 +237,9 @@ pub fn project_json(json: &str) -> Result<String, &'static str> {
     if json.len() > MAX_REQUEST_BYTES {
         return Err(INVALID);
     }
-    let input: Record<Input> = serde_json::from_str(json).map_err(|_| INVALID)?;
-    serde_json::to_string(&parse(&input.text)?).map_err(|_| "injected: invalid result")
+    let input: Record<Input<'_>> = serde_json::from_str(json).map_err(|_| INVALID)?;
+    match parse(&input.text)? {
+        Some(message) => serde_json::to_string(&message).map_err(|_| "injected: invalid result"),
+        None => Ok("null".to_owned()),
+    }
 }

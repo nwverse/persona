@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 )
 
@@ -20,8 +21,8 @@ func TestTaskOutcomesCacheHitAndSwitchOffBypassesCache(t *testing.T) {
 	ts := now.Truncate(time.Minute)
 	st := &fakeTaskStore{
 		enabled: true,
-		buckets: []db.UsageBucketRow{taskBucket(ts, "m1", "seed", 100)},
-		shards: []db.UsageSessionShardRow{{
+		buckets: []usagestore.UsageBucketRow{taskBucket(ts, "m1", "seed", 100)},
+		shards: []usagestore.UsageSessionShardRow{{
 			MachineID: "m1", Ts: ts, Model: "seed", Agent: "claude", SessionID: "s1",
 			Input: 100, CacheRead: 100, Output: 10, Requests: 1,
 		}},
@@ -76,7 +77,7 @@ type blockingBucketStore struct {
 	loads   atomic.Int32
 }
 
-func (b *blockingBucketStore) UsageBucketsRange(ctx context.Context, from, to time.Time, m, mo, a, d []string) ([]db.UsageBucketRow, error) {
+func (b *blockingBucketStore) UsageBucketsRange(ctx context.Context, from, to time.Time, m, mo, a, d []string) ([]usagestore.UsageBucketRow, error) {
 	if b.loads.Add(1) == 1 {
 		close(b.started)
 	}
@@ -89,7 +90,7 @@ func TestTaskOutcomesCacheSingleflight(t *testing.T) {
 	ts := now.Truncate(time.Minute)
 	base := &fakeTaskStore{
 		enabled: true,
-		buckets: []db.UsageBucketRow{taskBucket(ts, "m1", "seed", 42)},
+		buckets: []usagestore.UsageBucketRow{taskBucket(ts, "m1", "seed", 42)},
 	}
 	bs := &blockingBucketStore{
 		fakeTaskStore: base,
@@ -213,8 +214,8 @@ func TestTaskOutcomesNarrowsSupervisionToCandidatesAndDetailFallback(t *testing.
 	acceptedReview, _ := json.Marshal([]map[string]any{{"at": base.Add(10 * time.Minute), "verdict": "accepted", "round": 1}})
 	st := &fakeTaskStore{
 		enabled: true,
-		buckets: []db.UsageBucketRow{taskBucket(base, "m1", "seed", 100)},
-		shards: []db.UsageSessionShardRow{{
+		buckets: []usagestore.UsageBucketRow{taskBucket(base, "m1", "seed", 100)},
+		shards: []usagestore.UsageSessionShardRow{{
 			MachineID: "m1", Ts: base, Model: "seed", Agent: "claude", SessionID: "s1",
 			Input: 100, CacheRead: 100, Output: 10, Requests: 1,
 		}},
@@ -266,8 +267,8 @@ func TestBuildTaskDetailZeroUsageLoadsDispatchDurationAndChildren(t *testing.T) 
 
 	st := &fakeTaskStore{
 		enabled: true,
-		buckets: []db.UsageBucketRow{taskBucket(base, "m1", "seed", 100)},
-		shards: []db.UsageSessionShardRow{{
+		buckets: []usagestore.UsageBucketRow{taskBucket(base, "m1", "seed", 100)},
+		shards: []usagestore.UsageSessionShardRow{{
 			MachineID: "m1", Ts: base, Model: "seed", Agent: "claude", SessionID: "s-child",
 			Input: 100, CacheRead: 100, Output: 10, Requests: 1,
 		}},
