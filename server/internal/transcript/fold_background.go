@@ -443,11 +443,19 @@ func roundHasHardBoundary(group []proto.Item, pending, plans map[string]bool) bo
 // roundBoundaryFacts is the single source of round safety for both folding and timeline metadata. It preserves the
 // historical first-boundary order while recording why the round is locked.
 func roundBoundaryFacts(group []proto.Item, pending, plans map[string]bool) timelinewire.SafetyFacts {
+	return roundBoundaryFactsWithFold(group, pending, plans, false)
+}
+
+// roundBoundaryFactsWithFold evaluates roundBoundaryFacts; when allowWorkFold is true, an already-folded work run
+// (Scope "" or "work") is verified through its own Fold safety flags instead of being treated as an opaque barrier.
+func roundBoundaryFactsWithFold(group []proto.Item, pending, plans map[string]bool, allowWorkFold bool) timelinewire.SafetyFacts {
 	var facts timelinewire.SafetyFacts
 	for _, it := range group {
 		if it.Kind == proto.KindFold {
-			// An already-compressed placeholder is an opaque barrier: never nest it or refold it.
-			facts.Incomplete = true
+			if !allowWorkFold || !safeWorkFoldForSilentBackground(it.Fold) {
+				// An already-compressed placeholder is an opaque barrier: never nest it or refold it.
+				facts.Incomplete = true
+			}
 			continue
 		}
 		if it.Kind == proto.KindToolUse && it.ToolUseID != "" && pairedResult(group, it.ToolUseID) == nil {
@@ -512,6 +520,69 @@ func roundBoundaryFacts(group []proto.Item, pending, plans map[string]bool) time
 		facts.OwnerContent = true
 	}
 	return facts
+}
+
+// safeWorkFoldForSilentBackground reports whether a FoldWork placeholder inside a round carries verified clean metadata
+// (no owner alert, no supervision-user action, no unrecovered/unknown tool error, and not a nested background fold).
+func safeWorkFoldForSilentBackground(f *proto.Fold) bool {
+	if f == nil || f.Scope == proto.FoldScopeBackground || f.SupervisionUser {
+		return false
+	}
+	if f.OwnerAlert.IsAlert() || f.OwnerAlert == proto.FoldOwnerAlertUnknown && legacyFoldMayHideOwnerAlert(f) {
+		return false
+	}
+	if f.UnrecoveredError.IsUnrecovered() || f.UnrecoveredError == proto.FoldErrorUnknown && f.Errors > 0 {
+		return false
+	}
+	return true
+}
+
+// completedFoldedBackgroundRound reports whether round is a background round that FoldBackground's own provenance and
+// hard-boundary rules already safely fold into "Background activity" without needing user attention. It additionally
+// enforces strict fail-open unread rules: any owner alert attempt, supervision promotion, unrecovered tool error,
+// invalid/refused finish receipt, or non-background task_review receipt keeps the round visible/unread.
+func completedFoldedBackgroundRound(round []proto.Item) bool {
+	if len(round) == 0 {
+		return false
+	}
+	kind, foldable := classifyBackgroundRound(round)
+	if !foldable || kind == "" {
+		return false
+	}
+	if roundBoundaryFactsWithFold(round, nil, nil, true).Blocked() {
+		return false
+	}
+	uses := pairedToolUses(round)
+	if promotedSupervisionRound(round, uses) || HasUnrecoveredToolError(round) || silentSupervisionRoundHasInvalidReceipt(round, uses) {
+		return false
+	}
+	// An explicit supervision_finish call without a verified silent disposition (e.g. refused, errored, or malformed
+	// receipt) must fail open rather than being treated as a folded background round. interaction_answer may be called
+	// without finish_silent=true as a normal internal answer, so only an explicit non-silent finish receipt or error
+	// on interaction_answer fails open (errors are already blocked above via HasUnrecoveredToolError / roundBoundaryFacts).
+	for _, it := range round {
+		if it.Kind != proto.KindToolUse || it.ToolUseID == "" {
+			continue
+		}
+		name, _ := supervisionToolCall(it)
+		bare := supervisionToolName(name)
+		if !isSupervisionFinishTool(bare) {
+			continue
+		}
+		res := pairedResult(round, it.ToolUseID)
+		if res == nil || res.IsError {
+			return false
+		}
+		if bare == "supervision_finish" && !silentSupervisionFinish(name, *res) {
+			return false
+		}
+		if bare == "interaction_answer" {
+			if vis, noop, downgraded, ok := supervisionFinishReceipt(*res); ok && (vis != "silent" || noop || downgraded) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // lastRoundFailure returns the index of the round's last refusal, interruption or failed reply, or -1. The runtime's own
