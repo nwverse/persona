@@ -122,9 +122,13 @@ func (c config) For(direction directionid.ID) string {
 	return c.Mode
 }
 
-// RewriteKeys turns the direction keys of a saved document into the fixed ids the directions keep. Two wire keys that
-// name one direction are refused, as duplicate keys were. When every key already is its direction's fixed id the
-// document bytes are returned unchanged.
+// DirectionLead answers the conversation currently leading a fixed direction key.
+type DirectionLead func(context.Context, string) (string, bool)
+
+// RewriteKeys turns the direction keys of a saved document into the fixed ids the directions keep. A key that does
+// not resolve to a direction (a stale row or a name) is preserved verbatim so an unresolved entry is never dropped.
+// Two keys that end on the same key are refused, as duplicate keys were. When no key changes the document bytes are
+// returned unchanged.
 func RewriteKeys(ctx context.Context, raw json.RawMessage, resolve DirectionResolver) (json.RawMessage, error) {
 	c, err := Parse(raw)
 	if err != nil {
@@ -143,15 +147,15 @@ func RewriteKeys(ctx context.Context, raw json.RawMessage, resolve DirectionReso
 		if err != nil {
 			return nil, err
 		}
-		fixed := DirectionKey(d)
-		if fixed == "" {
-			return nil, errDirectionUnknown
+		final := DirectionKey(d)
+		if final == "" {
+			final = key // unresolved/stale/name key: preserve it
 		}
-		if _, dup := mapped[fixed]; dup {
+		if _, dup := mapped[final]; dup {
 			return nil, errDirectionCollision
 		}
-		mapped[fixed] = mode
-		if fixed != key {
+		mapped[final] = mode
+		if final != key {
 			changed = true
 		}
 	}
@@ -159,6 +163,36 @@ func RewriteKeys(ctx context.Context, raw json.RawMessage, resolve DirectionReso
 		return raw, nil
 	}
 	out, err := json.Marshal(config{Mode: c.Mode, Directions: mapped})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// DisplayDocument renders stored fixed keys as the lead conversations the owner sees and edits. A key with no current
+// lead is kept as stored so the row remains visible and survives the next save; keys that are not fixed ids (names) are
+// untouched. When nothing changes the original bytes are returned.
+func DisplayDocument(ctx context.Context, raw json.RawMessage, lead DirectionLead) (json.RawMessage, error) {
+	c, err := Parse(raw)
+	if err != nil || len(c.Directions) == 0 || lead == nil {
+		return raw, err
+	}
+	shown := make(map[string]string, len(c.Directions))
+	changed := false
+	for key, mode := range c.Directions {
+		visual := key
+		if conversation, ok := lead(ctx, key); ok && conversation != "" {
+			visual = conversation
+		}
+		shown[visual] = mode
+		if visual != key {
+			changed = true
+		}
+	}
+	if !changed {
+		return raw, nil
+	}
+	out, err := json.Marshal(config{Mode: c.Mode, Directions: shown})
 	if err != nil {
 		return nil, err
 	}
