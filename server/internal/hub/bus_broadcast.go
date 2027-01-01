@@ -631,7 +631,7 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 		}
 		hdr.Set(assistantwire.ClientHeader, v)
 	}
-	if personSent(ctx) { // and whether a person's own app asks: what may change a held message (#10661)
+	if personSent(ctx) && p.facts().AllowPersonRelay(r, p.signed != nil) {
 		hdr.Set(assistantwire.PersonHeader, "1")
 	}
 	if admin {

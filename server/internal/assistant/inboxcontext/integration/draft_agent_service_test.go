@@ -233,6 +233,8 @@ func newDraftAgentServiceHarness(t *testing.T, owner, locale string, cfg w.Inbox
 	// Configure default machine on assistant settings (items are already seeded so initial loadInbox sees them).
 	setReq := httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(`{"machine_id":"mac","timezone":"Asia/Shanghai"}`))
 	setReq.Header.Set(assistant.RoleHeader, "full")
+	setReq.Header.Set(w.PersonHeader, "1")
+	setReq.Header.Set(w.DeviceIDHeader, "device")
 	setRec := httptest.NewRecorder()
 	svc.ServeHTTP(setRec, setReq)
 	if setRec.Code != http.StatusOK {

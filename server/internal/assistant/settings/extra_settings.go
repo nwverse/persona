@@ -195,15 +195,11 @@ func (c LabCatalog[P, C]) timezoneEntry(field func(*P) *timezone.Settings) Lab[P
 				return zero, c.unread
 			}
 			before := strings.TrimSpace(field(&v).Name())
-			current := func(p P) json.RawMessage { return SettingJSON(field(&p).Name()) }
-			var after any = next
-			if bytes.Equal(current(v), SettingJSON(next)) {
-				current = func(p P) json.RawMessage { return field(&p).Choice() }
-				var picked timezone.Settings
-				picked.Pick(next)
-				after = picked.Choice()
-			}
-			return c.prepare(newLabChange(TimezoneKey, current, v, after, func(p *P) { field(p).Pick(next) }, before, next, false, title))
+			// A concurrent pin can change the choice without changing the name.
+			current := func(p P) json.RawMessage { return field(&p).Choice() }
+			var picked timezone.Settings
+			picked.Pick(next)
+			return c.prepare(newLabChange(TimezoneKey, current, v, picked.Choice(), func(p *P) { field(p).Pick(next) }, before, next, false, title))
 		},
 	}
 }

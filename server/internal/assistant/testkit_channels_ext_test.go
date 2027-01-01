@@ -147,13 +147,11 @@ func (f *fakeHub) hungAppCall(ctx context.Context, p AppCall) error {
 
 func channelAPIRequest(t *testing.T, s *Service, method, path, role, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	var req *http.Request
-	if body != "" {
-		req = httptest.NewRequest(method, path, strings.NewReader(body))
-	} else {
-		req = httptest.NewRequest(method, path, nil)
-	}
-	if role != "" {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if role == roleFull && path == "/api/v1/assistant" {
+		ownerAppHeaders(req)
+		req.Header.Set(assistantwire.DeviceIDHeader, "device")
+	} else if role != "" {
 		req.Header.Set(RoleHeader, role)
 	}
 	rec := httptest.NewRecorder()

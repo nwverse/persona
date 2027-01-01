@@ -4,6 +4,7 @@ import "./modules";
 import { Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, clearTemporaryViewToken, errorText, getToken, handleUnauthorized, isTemporaryViewSession, isViewLinkToken, latestHttp401Diagnostics, setToken } from "./lib/api";
 import { takeToken } from "./lib/auth-token";
+import { bindTimezoneSession } from "./lib/user-timezone";
 import { useCloseOnBack } from "./lib/back-close";
 import { SCRIM_FADE, useLingers } from "./lib/lingers";
 import { PersonalTodosGate, TodosSplitGate } from "./views/TodosSplitGate";
@@ -98,6 +99,9 @@ import { homeSession } from "./lib/space-name";
 import { healthModuleOff, healthReadOnly } from "./lib/health-archive";
 import { connectModuleHub, moduleExtensionAt, moduleTitle, useModuleStates } from "./core/module-host";
 import { ModuleExtensionPage, ModulePage } from "./core/ModulePage";
+
+// Usage reads can run before the post-render startup tasks.
+bindTimezoneSession(() => getState().readOnlySession);
 
 connectModuleHub(getState, subscribe, {
   read: (id = shownManager()) => {

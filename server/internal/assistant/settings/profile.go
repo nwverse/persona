@@ -9,7 +9,9 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/settings/cachekeepalive"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/settingshape"
 )
 
 // ProfileFields retains top-level keys, including nulls and fields unknown
@@ -26,19 +28,32 @@ func (fields ProfileFields) Has(key string) bool {
 	return false
 }
 
-// DecodeProfilePatch keeps the original body for legacy handlers and the
-// field names for routing. The typed patch supplies every value we apply.
-func DecodeProfilePatch[T any](r *http.Request, dst *T) (json.RawMessage, ProfileFields, error) {
+// ReadProfilePatch keeps the original body for legacy handlers. Check the
+// complete field set before decoding values or applying any part of the edit.
+func ReadProfilePatch[T any](w http.ResponseWriter, r *http.Request, dst *T, segments []settingshape.Segment) (json.RawMessage, ProfileFields, cachekeepalive.Patch, bool) {
 	var raw json.RawMessage
-	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
-		return nil, nil, err
-	}
-	if err := json.Unmarshal(raw, dst); err != nil {
-		return nil, nil, err
-	}
 	var fields ProfileFields
-	err := json.Unmarshal(raw, &fields)
-	return raw, fields, err
+	var keepalive cachekeepalive.Patch
+	err := json.NewDecoder(r.Body).Decode(&raw)
+	if err == nil {
+		err = json.Unmarshal(raw, &fields)
+	}
+	if err == nil && (fields.Has("timezone") || fields.Has("timezone_picked")) && !AllowTimezone(w, r) {
+		return nil, nil, keepalive, false
+	}
+	if err == nil {
+		err = json.Unmarshal(raw, dst)
+	}
+	if err == nil {
+		err = settingshape.UnmarshalSegments(raw, dst, segments)
+	}
+	if err == nil {
+		err = json.Unmarshal(raw, &keepalive)
+	}
+	if err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
+	}
+	return raw, fields, keepalive, err == nil
 }
 
 // WriteProfile writes the assistant profile with a validator on plain GETs.

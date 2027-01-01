@@ -107,8 +107,7 @@ func TestPutSettings(t *testing.T) {
 	f.hello.Assistant.Machines = []string{"server"}
 	s := newTestService(t, f)
 	put := func(body string) (int, map[string]any) {
-		rec := httptest.NewRecorder()
-		s.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/assistant?manager=assistant", strings.NewReader(body)))
+		rec, _ := permissionSettingsRequest(t, s, http.MethodPut, "/api/v1/assistant?manager=assistant", "", roleFull, body)
 		out := map[string]any{}
 		_ = json.Unmarshal(rec.Body.Bytes(), &out)
 		return rec.Code, out
@@ -157,7 +156,7 @@ func TestPutSettings(t *testing.T) {
 func profilePutter(t *testing.T, service *Service) func(string) map[string]any {
 	return func(body string) map[string]any {
 		t.Helper()
-		rec := putAssistantSettingsReq(service, body, false)
+		rec, _ := permissionSettingsRequest(t, service, http.MethodPut, "/api/v1/assistant", "", roleFull, body)
 		out := map[string]any{}
 		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK {
 			t.Fatalf("%s: %d %s", body, rec.Code, rec.Body.String())
@@ -238,7 +237,10 @@ func TestSettingsAndMemoryRequireFullRole(t *testing.T) {
 			t.Fatalf("%s %s as full: %d, want 200", tc.method, tc.path, code)
 		}
 	}
-	// No role header is a full-role request; the empty PUT is a valid no-op settings change.
+	if code := do(http.MethodPatch, "/api/v1/assistant", roleFull, `{"timezone_picked":false}`); code != http.StatusForbidden {
+		t.Fatalf("PATCH with only a role returned %d, want 403", code)
+	}
+	// The empty PUT is still a valid no-op without a role header.
 	if code := do(http.MethodPut, "/api/v1/assistant", "", `{}`); code != http.StatusOK {
 		t.Fatalf("PUT without a role header: %d, want 200", code)
 	}

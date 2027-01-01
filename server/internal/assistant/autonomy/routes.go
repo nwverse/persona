@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -100,9 +101,13 @@ func handleAuditRollback(engine *Engine, storeFn func() SettingStore, hooksFn fu
 			apierr.Write(w, http.StatusBadRequest, errors.New("audit id is required"))
 			return
 		}
-		resp, err := engine.Rollback(r.Context(), storeFn(), id, hooksFn())
+		hooks := hooksFn()
+		hooks.timezoneOwner = settings.TimezoneOwner(r)
+		resp, err := engine.Rollback(r.Context(), storeFn(), id, hooks)
 		if err != nil {
 			switch {
+			case errors.Is(err, settings.ErrTimezoneOwner):
+				apierr.WriteCode(w, http.StatusForbidden, settings.CodeTimezoneOwner, err)
 			case errors.Is(err, ErrAuditNotFound):
 				apierr.Write(w, http.StatusNotFound, err)
 			case errors.Is(err, ErrNotReversible), errors.Is(err, ErrRollbackEscalationForbidden):

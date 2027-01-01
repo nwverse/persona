@@ -397,6 +397,8 @@ func seedAndDraft(t *testing.T, svc *assistant.Service, st *draftServiceMemStore
 	if timezone != "" {
 		tzReq := httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(`{"timezone":"`+timezone+`"}`))
 		tzReq.Header.Set(assistant.RoleHeader, "full")
+		tzReq.Header.Set(w.PersonHeader, "1")
+		tzReq.Header.Set(w.DeviceIDHeader, "device")
 		tzRec := httptest.NewRecorder()
 		svc.ServeHTTP(tzRec, tzReq)
 		if tzRec.Code != http.StatusOK {

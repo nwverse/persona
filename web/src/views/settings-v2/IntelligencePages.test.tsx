@@ -188,6 +188,9 @@ function installHubFetch(beforeSave?: () => Promise<Response | undefined>, befor
     const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
     requests.push({ method, path, body });
 
+    if (url.pathname.endsWith("/auth/tokens")) {
+      return json({ current: "browser", tokens: [{ id: "browser", kind: "web", role: "full" }] });
+    }
     if (url.pathname.endsWith("/assistant") && url.searchParams.get("view") === "main-runtime") {
       return json({
         machine_id: "mac-studio",
@@ -336,7 +339,7 @@ describe("Assistant time zone", () => {
 
   it("keeps Shanghai on reopening in New York and follows the browser again on request", async () => {
     const { requests } = installHubFetch();
-    setToken("test-session");
+    setToken("jd_browser");
     Object.assign(getState(), { assistant: { manager: "assistant", conversations: [] } });
     await openSettings();
     await choose("Asia/Shanghai");

@@ -3,6 +3,7 @@ package httpauth
 import (
 	"context"
 	"net/http"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -33,6 +34,30 @@ func (p principal) ExtensionManager() string {
 // store holds, never the hub's token, a pairing code, an extension's token or a scoped, read-only or answer-only one.
 func (p principal) UserDeviceWrite() bool {
 	return p.RegisteredDevice && p.Role == RoleFull && p.ID != "" && p.PairHash == "" && p.Extension == ""
+}
+
+// Match the actual target as well as the mux pattern. Relayed requests
+// can arrive without a pattern or with an outer handler's pattern.
+func profileWriteRoute(route string) bool {
+	switch route {
+	case "PUT /api/v1/assistant", assistantwire.RoutePatchAssistantSettings,
+		assistantwire.RouteTemplateSettings, assistantwire.RouteAutonomousAuditRollback:
+		return true
+	}
+	return strings.HasPrefix(route, "POST /api/v1/assistant/autonomy/audit/") && strings.HasSuffix(route, "/rollback")
+}
+
+// AllowPersonRelay narrows the hub's person marker on routes that can
+// change account settings. A full role alone also covers pairing codes
+// and proxy assertions. Only a durable, unrestricted device qualifies.
+func (p principal) AllowPersonRelay(r *http.Request, signed bool) bool {
+	if profileWriteRoute(r.Pattern) || profileWriteRoute(r.Method+" "+r.URL.Path) {
+		// The primary's verified peer identity carries registration and role but omits kind.
+		device := p.Kind == "web" || p.Kind == "phone" || p.Kind == "other" || p.Kind == ""
+		return device && !signed && p.UserDeviceWrite() && p.ExpiresAt.IsZero() && p.PairExpires.IsZero() &&
+			!p.PairRedeemed && !p.ProjectTodo && len(p.Scopes) == 0 && p.Machine == ""
+	}
+	return true
 }
 
 // An authenticated URL supplies the entire declaration, even when a legacy signature carries none.
