@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The click steps of a run_steps call, both ways of writing a step, and which are in the foreground.
@@ -106,7 +108,14 @@ func TestTheAgentCursorRestartsTheDaemonOnlyToChangeIt(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return out.(map[string]any)["restarted"].(bool)
+		wantWire := `{"restarted":false}`
+		if out.Restarted {
+			wantWire = `{"restarted":true}`
+		}
+		if raw, err := json.Marshal(out); err != nil || string(raw) != wantWire {
+			t.Fatalf("cursor wire = %s (%v), want %s", raw, err, wantWire)
+		}
+		return out.Restarted
 	}
 	daemon := func() string { b, _ := os.ReadFile(running); return strings.TrimSpace(string(b)) }
 
@@ -140,5 +149,66 @@ func TestTheAgentCursorRestartsTheDaemonOnlyToChangeIt(t *testing.T) {
 	startCua(ctx, cua)
 	if !strings.Contains(daemon(), "--no-overlay") {
 		t.Fatalf("started later, the way it was asked: %q", daemon())
+	}
+}
+
+type stubNoLockHost struct {
+	defaultHost
+	held bool
+}
+
+func (s *stubNoLockHost) SetNoLock(on bool) bool {
+	s.held = on
+	return s.held
+}
+
+func (s *stubNoLockHost) Clipboard(_ context.Context, params json.RawMessage) (proto.ComputerClipboardResult, error) {
+	var p struct {
+		Set *string `json:"set"`
+	}
+	_ = json.Unmarshal(params, &p)
+	if p.Set != nil {
+		return proto.ComputerClipboardSet(), nil
+	}
+	return proto.ComputerClipboardText(""), nil
+}
+
+func TestNoLockAndClipboardWireJSON(t *testing.T) {
+	prev := host
+	host = &stubNoLockHost{}
+	t.Cleanup(func() { host = prev })
+
+	ctx := context.Background()
+	for _, tc := range []struct {
+		params string
+		want   string
+	}{
+		{params: `{"on":true}`, want: `{"held":true}`},
+		{params: `{"on":false}`, want: `{"held":false}`},
+	} {
+		out, err := NoLock(ctx, json.RawMessage(tc.params))
+		if err != nil {
+			t.Fatalf("NoLock(%s): %v", tc.params, err)
+		}
+		raw, err := json.Marshal(out)
+		if err != nil || string(raw) != tc.want {
+			t.Fatalf("NoLock(%s) wire = %s (%v), want %s", tc.params, raw, err, tc.want)
+		}
+	}
+
+	setOut, err := Clipboard(ctx, json.RawMessage(`{"set":"hello"}`))
+	if err != nil {
+		t.Fatalf("Clipboard(set): %v", err)
+	}
+	if raw, err := json.Marshal(setOut); err != nil || string(raw) != `{"ok":true}` {
+		t.Fatalf("Clipboard(set) wire = %s (%v), want {\"ok\":true}", raw, err)
+	}
+
+	readOut, err := Clipboard(ctx, json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("Clipboard(read): %v", err)
+	}
+	if raw, err := json.Marshal(readOut); err != nil || string(raw) != `{"text":""}` {
+		t.Fatalf("Clipboard(read empty) wire = %s (%v), want {\"text\":\"\"}", raw, err)
 	}
 }

@@ -172,7 +172,7 @@ func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), ext
 	// Process-long Resident kernel (issue-33387 Wave6-1): the node-free L1 aggregate owns the execution
 	// directory and the injectable generic slots. It is shared by every Node generation.
 	kernel := resident.New(filepath.Join(config.DataDir, "run", "perm-occurrences.json"))
-	defer kernel.HandoverHold().Close()
+	defer kernel.Close()
 	share := newResidentShare()
 	carry := &connectionCarry{
 		bg:         &transcriptindex.Carry[quickMeta, *bgScan]{},
