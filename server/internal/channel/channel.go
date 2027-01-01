@@ -383,7 +383,7 @@ func ExternalClientMsgID(id string) bool {
 		return false
 	}
 	switch head {
-	case App, "voice", "siri", "watch", "web":
+	case App, string(KindVoice), "siri", "watch", "web":
 		return false
 	default:
 		return true
