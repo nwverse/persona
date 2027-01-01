@@ -128,11 +128,21 @@ type AssistantLark struct {
 	// PrimaryMemoryWriter: the hub has an enabled primary memory engine that accepts explicit remembers. Runtime
 	// instructions route durable facts to memory_remember independently of the local startup index.
 	PrimaryMemoryWriter bool `json:"primary_memory_writer,omitempty"`
+	// OutboundPreviewReviewFloor: the manager preserves monotonic node RequiresReview and enforces attachment and
+	// inline-preview-off review floors before autonomous approval, registration, push actions, and bot callbacks.
+	// Omitted by older managers so newer nodes keep legacy nil-preview behavior for expanded preview classes.
+	OutboundPreviewReviewFloor bool `json:"outbound_preview_review_floor,omitempty"`
 }
 
 // WithPrimaryMemoryWriter is cfg with the hub's primary memory writer state.
 func (cfg AssistantLark) WithPrimaryMemoryWriter(on bool) AssistantLark {
 	cfg.PrimaryMemoryWriter = on
+	return cfg
+}
+
+// WithOutboundPreviewReviewFloor is cfg with the manager's outbound preview review-floor capability.
+func (cfg AssistantLark) WithOutboundPreviewReviewFloor(on bool) AssistantLark {
+	cfg.OutboundPreviewReviewFloor = on
 	return cfg
 }
 

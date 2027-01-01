@@ -56,12 +56,13 @@ func StripCardFields(ix proto.Interaction) proto.Interaction {
 	ix.OwnerProposal, ix.NoExpiry = false, false
 	ix.OwnerApprovalPhrases = nil
 	ix.NoHandBack = false
-	ix.RequiresReview = false
 	ix.OutwardWrite = ix.OutwardWrite && ix.Kind == proto.IxPermission
 	ix.OutboundReviewState = ""
 	if ix.Kind != proto.IxPermission {
 		ix.GatedCommand, ix.MessagePreview = nil, nil
 	}
+	// Preserve a node's tighten-only review floor across both interaction.create and codex listing sync.
+	ix.RequiresReview = ix.RequiresReview && CarriesReviewFloor(ix)
 	ix.DecisionClass, ix.ContextView, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed = "", nil, false, false
 	ix = ix.WithoutQuestionBodies()
 	ix.SenderOptions, ix.DefaultSender = nil, ""

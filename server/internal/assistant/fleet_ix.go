@@ -335,6 +335,7 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	loop, write, read, externalRead := dispatchcap.NativeClaims(ix)
 	planSelfEntered := ix.Kind == proto.IxPlan && ix.PlanSelfEntered
 	ix = codexq.StripCardFields(ix)
+	codexq.ApplyGatedOutwardReviewFloor(&ix, quietOn(s.settings(ctx).ApprovalInlinePreview))
 	outboundvoice.ScrubIngress(&ix)
 	if approvaldurable.ReservedCard(ix) {
 		return proto.Resolution{}, errReservedCard
@@ -372,6 +373,9 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	}
 	ix.Detachable = ix.Detachable && ix.Kind == proto.IxPermission && ix.SessionID != "" && inAssistant &&
 		len(ix.ToolInput) > 0 && ix.ExecutionCwd != ""
+	if err := codexq.PreserveRecordedReviewFloor(ctx, &ix, s.pendingIx, askround.SameOccurrence, s.recordedInteractionOccurrence); err != nil {
+		return proto.Resolution{}, err
+	}
 	if r, handled, err := journalPort(s).Resume(ctx, resolvePortFor(s), resolvePortFor(s), &ix, inAssistant); handled || err != nil {
 		return r, err
 	}
@@ -381,7 +385,7 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	if r, ok := s.tryAutonomousAgentCard(ctx, ix, confirms); ok {
 		return r, nil
 	}
-	if !confirms {
+	if !confirms && !(ix.RequiresReview && (ix.GatedCommand != nil || ix.MessagePreview != nil)) {
 		if r, ok := s.alwaysAllowed(ctx, ix); ok {
 			if ix.Resumable { // its hook's earlier attempt left the card pending: only that same occurrence is answered too
 				if err := s.checkRememberedInteractionOccurrence(ctx, ix); err != nil {
@@ -499,9 +503,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 		ix.NoExpiry = false
 	}
 	ix = s.BindInteractionTodo(ctx, ix)
-	if ix.Kind == proto.IxPermission {
-		ix.EnforceMessagePreviewReviewFloor()
-	}
+	codexq.ApplyOutwardReviewFloor(&ix, quietOn(s.settings(ctx).ApprovalInlinePreview))
 	freshLogical, err := s.logicalHistory().LogicalPublishInteraction(ctx, ix)
 	if err != nil {
 		return proto.Resolution{}, err
@@ -515,23 +517,19 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 		}
 		switch joined.Joining() {
 		case cardbook.JoinEnding:
-			// Its end is being written outside the lock: the hook hands over, as one back just after would.
-			status := "cancelled"
-			if joined.Expired() {
-				status = "expired"
-			}
-			return proto.Resolution{Dismiss: true, Reason: fleetstate.DismissedReason(status)}, nil
+			return codexq.DismissedResolution(joined.Expired(), fleetstate.DismissedReason), nil
 		case cardbook.JoinRecovered, cardbook.JoinWaits:
-			releaseAdmission()
 			if joined.Joining() == cardbook.JoinRecovered {
+				releaseAdmission()
 				if err := s.approvals.FinishRecoveredEntry(resolvePortFor(s), *recovered); err != nil {
 					return proto.Resolution{}, err
 				}
 			}
-			if shown, changed := joined.Changed(); changed {
-				s.ShowCard(shown)
+			restarts, done, res, err := s.fleet.cards.FinishJoinReview(ctx, joined, ix, prepared, s.reviewFloorUpdater(), historyTimeout, cardanswer.ErrNotPending, fleetstate.DismissedReason, releaseAdmission, s.ShowCard, func() (proto.Resolution, error) { return s.await(ctx, joined.Card()) })
+			if done {
+				return res, err
 			}
-			if joined.Restarts() {
+			if restarts {
 				(approvaldurable.ClarifyFlow{}).StartWait(resolvePortFor(s), joined.Card())
 			}
 			if ix.Kind == proto.IxElicitation && !s.elicitationReachable(ix) {
@@ -541,8 +539,6 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 				registered(joined.Card())
 			}
 			approvaldurable.NotifyOnRegistered(ctx)
-			// Resumable node cards reconnect through reporter-less interaction.create requests; MCP elicitation cards
-			// are not resumable, so this branch never has a wait reporter to restore.
 			return s.await(ctx, joined.Card())
 		}
 		if ix.Resumable {
@@ -587,6 +583,9 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 	draft := cardbook.NewDraft(ix, time.Now().UTC()).Prepared(prepared).SeenFor(seenTTL).Native(request)
 	if restoredHandoff != nil {
 		ix = draft.HandedOver(*restoredHandoff).Interaction()
+		if err := codexq.PersistHandoffReview(ctx, historyTimeout, s.reviewFloorUpdater(), *restoredHandoff, ix); err != nil {
+			return proto.Resolution{}, err
+		}
 	}
 	handed := draft.Owners()
 	native := screencard.NativePermission(ix)
@@ -803,6 +802,12 @@ func (s *Service) outcome(id string) (status string, r proto.Resolution, ended b
 // historyTimeout bounds each interaction history read or write. They run before the apps see a new card and before
 // a hook hears its answer, so a slow or locked database must not hold either back for longer than this.
 var historyTimeout = 5 * time.Second
+
+// reviewFloorUpdater is the store when it keeps review floors (repositorystore.Store), else nil.
+func (s *Service) reviewFloorUpdater() codexq.ReviewFloorUpdater {
+	st, _ := s.store().(codexq.ReviewFloorUpdater)
+	return st
+}
 
 // record / recordEnd keep the interaction history in the database (best effort, within historyTimeout).
 func (s *Service) Record(ix proto.Interaction) {
@@ -1242,7 +1247,8 @@ func (s *Service) tellPendingInteractions(ctx context.Context) {
 	defer s.fleet.cardTell.Unlock()
 	s.fleet.cardEnd.Lock()
 	defer s.fleet.cardEnd.Unlock()
-	s.hub.Tell(assistantwire.EventFleetInteractions, fleetinventory.TellCards(mirrorsFor(s).Pending(ctx, s.pendingInteractions())))
+	out, _, _ := s.pendingCardsSnapshot(fleetstate.Published(s.fleet.cards.Views()))
+	s.hub.Tell(assistantwire.EventFleetInteractions, fleetinventory.TellCards(mirrorsFor(s).Pending(ctx, out)))
 }
 
 func (s *Service) TellResolved(done assistantwire.FleetResolved) {
@@ -1251,30 +1257,29 @@ func (s *Service) TellResolved(done assistantwire.FleetResolved) {
 	s.hub.Tell(assistantwire.EventFleetResolved, done)
 }
 
-// pendingInteractions is the authoritative pending inventory for transport and lifecycle operations.
-// Visibility projections must never remove cards from reconnect snapshots.
+// pendingInteractions is the authoritative pending inventory for lifecycle operations: every card, also one no app was
+// told of yet (fleetstate.Published). Visibility projections must never remove a card the apps have from reconnect snapshots.
 func (s *Service) pendingInteractions() []proto.Interaction {
 	out, _ := s.pendingCards()
 	return out
 }
 
-// pendingCardsSnapshot captures one atomic read-only view of active cards for
+// pendingCardsSnapshot projects views, one atomic read-only view of active cards, for
 // authoritative inventory and ambient visibility projections.
-func (s *Service) pendingCardsSnapshot() ([]proto.Interaction, map[string]bool, map[string]time.Time) {
-	views := s.fleet.cards.Views()
+func (s *Service) pendingCardsSnapshot(views []fleetstate.ActiveCardView) ([]proto.Interaction, map[string]bool, map[string]time.Time) {
 	reviewCards, _ := s.sessionReviewInteractions(context.Background())
 	return fleetstate.BuildPendingCardsSnapshot(views, reviewCards, sessionReviewTool, s.withTask)
 }
 
 // pendingCards is pendingInteractions and, read with them, the ids of those that are the user's (pending.told).
 func (s *Service) pendingCards() ([]proto.Interaction, map[string]bool) {
-	out, told, _ := s.pendingCardsSnapshot()
+	out, told, _ := s.pendingCardsSnapshot(s.fleet.cards.Views())
 	return out, told
 }
 
 // visiblePendingCards is the ambient projection, never the authoritative transport inventory.
 func (s *Service) visiblePendingCards(opts ...inventoryOption) ([]proto.Interaction, map[string]bool) {
-	out, told, receivedAt := s.pendingCardsSnapshot()
+	out, told, receivedAt := s.pendingCardsSnapshot(fleetstate.Published(s.fleet.cards.Views()))
 	return fleetstate.VisiblePendingCards(out, told, s.supersededCutoffs(opts...), receivedAt, s.canonical, s.directoryHiddenSession)
 }
 
@@ -1288,7 +1293,7 @@ func (s *Service) visiblePendingInteractions() []proto.Interaction {
 // delegates it again. The cards are copies, told through tellCard without their lock: a write that stalls on the hub's connection
 // must not hold up pendingIx or resolve, and tellCard tells a card that ended meanwhile ended again, so none is resurrected.
 func (s *Service) refreshPendingCards(renamed ...string) {
-	for _, ix := range fleetstate.UnclaimedDisplayCards(s.fleet.cards.Views(), true) {
+	for _, ix := range fleetstate.UnclaimedDisplayCards(fleetstate.Published(s.fleet.cards.Views()), true) {
 		if len(renamed) == 0 || slices.Contains(renamed, ix.MachineID) && slices.Contains(s.fleet.cards.Renamed(ix.MachineID, s.followRow), ix.ID) {
 			s.tellCard(s.withTask(ix))
 		}
@@ -1340,6 +1345,7 @@ func (s *Service) expireLoop(ctx context.Context) {
 		for _, m := range s.fleet.cards.TerminalMachines() {
 			s.syncPlanInteractions(m) // also converge after a lost rev/status event
 		}
+		s.settleReviews("") // a store that failed when their node listed them
 		s.expireLocalInteractions(time.Now())
 		_, _ = s.archives().Listed(ctx, "", nil, 0) // reads the archive ledger when the start could not
 		s.endDepartedCodexQuestions("")             // also after a restart, and after an end that could not be saved

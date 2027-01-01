@@ -77,12 +77,14 @@ func (n Gate) ApproveCLI(ctx context.Context, session string, space, remote bool
 		}
 		ix.WriteOperation = larkgate.LarkKnownWrite(c)
 		ix.OutwardWrite = !known || larkgate.LarkCallOutwardWrite(cfg.Gates, c)
-		larkgate.EnforceOutboundPreviewReviewFloor(&ix)
 		larkgate.DescribeLarkDownloadApproval(&ix, cfg.Gates, v, command, false, lang)
+		larkgate.EnsureOutboundPreview(&ix, cfg, []larkgate.LarkCall{c}, contexts, known, known, lang)
+		larkgate.EnforceOutboundPreviewReviewFloor(&ix)
 		// Every outbound emit (including the documented --as bot shortcut) is excluded from a route-only session
 		// Always key: LarkPattern carries no --as actor, so a remembered bot route must not later cover --as user.
 		// Guests never persist either scope.
-		if known && !confirmWrites && !bypass && !guest && !c.IsCLIResourceDownload() && !larkgate.LarkCallOutboundMessage(c) {
+		hasSendPreview := ix.MessagePreview != nil && (ix.MessagePreview.Operation == "send" || len(ix.MessagePreview.Attachments) > 0)
+		if known && !confirmWrites && !bypass && !guest && !hasSendPreview && !c.IsCLIResourceDownload() && !larkgate.LarkCallOutboundMessage(c) {
 			ix.AlwaysKeys = []string{"lark:" + larkgate.LarkPattern(c)}
 		}
 		// Global command-family grants apply to owner-local assistant calls; the helper withholds the

@@ -31,6 +31,20 @@ func TestLarkOutboundPreviewReviewFloor(t *testing.T) {
 			ix:   proto.Interaction{Kind: proto.IxPermission, OutwardWrite: true, MessagePreview: &proto.ApprovalMessagePreview{Body: "hi"}},
 			want: false,
 		},
+		"attachments preview": {
+			ix: proto.Interaction{
+				Kind: proto.IxPermission, OutwardWrite: true,
+				MessagePreview: &proto.ApprovalMessagePreview{Body: "Send file: report.pdf", Attachments: []string{"report.pdf"}},
+			},
+			want: true,
+		},
+		"bot attachment card without outward_write": {
+			ix: proto.Interaction{
+				Kind: proto.IxPermission, OutwardWrite: false,
+				MessagePreview: &proto.ApprovalMessagePreview{Channel: "larkcli", Body: "Send file: report.pdf", Attachments: []string{"report.pdf"}},
+			},
+			want: true,
+		},
 		"not outward": {
 			ix:   proto.Interaction{Kind: proto.IxPermission},
 			want: false,

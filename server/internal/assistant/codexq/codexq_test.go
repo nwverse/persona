@@ -675,6 +675,37 @@ func TestStripNodeOwnedFieldsDropsReadOnlyProof(t *testing.T) {
 	}
 }
 
+func TestStripCardFieldsPreservesOutwardReviewFloorOnly(t *testing.T) {
+	gated := proto.Interaction{
+		Kind:           proto.IxPermission,
+		ToolName:       "Lark",
+		RequiresReview: true,
+		GatedCommand:   &proto.GatedCommandSummary{Risk: proto.GatedCommandWrite},
+	}
+	if got := StripNodeOwnedFields(gated); !got.RequiresReview {
+		t.Fatalf("gated permission card lost RequiresReview: %+v", got)
+	}
+
+	previewed := proto.Interaction{
+		Kind:           proto.IxPermission,
+		ToolName:       "Lark",
+		RequiresReview: true,
+		MessagePreview: &proto.ApprovalMessagePreview{Channel: "larkcli", Body: "hi"},
+	}
+	if got := StripCardFields(previewed); !got.RequiresReview {
+		t.Fatalf("previewed permission card lost RequiresReview: %+v", got)
+	}
+
+	nonPerm := proto.Interaction{
+		Kind:           proto.IxPlan,
+		RequiresReview: true,
+		OutwardWrite:   true,
+	}
+	if got := StripCardFields(nonPerm); got.RequiresReview || got.OutwardWrite {
+		t.Fatalf("non-permission card must strip RequiresReview and OutwardWrite: %+v", got)
+	}
+}
+
 type localHooksStub struct {
 	err       error
 	dismissed int

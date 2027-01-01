@@ -187,7 +187,7 @@ func ExecuteHubCard(ctx context.Context, engine *Engine, st SettingStore, caller
 // recording a structured (redacted where required) audit entry when allowed.
 func ExecuteAgentCard(ctx context.Context, engine *Engine, st SettingStore, caller TrustDecision, ix proto.Interaction, hasAuthLink bool, privacyConfirmOutbound func() bool, probe ...OutboundChannelTurnProber) (proto.Resolution, bool) {
 	if st != nil && isPreviewedUserMessageSend(ix) { // no other card depends on the setting
-		userSends := !settings.OutboundUserConfirm(ctx, st)
+		userSends := !settings.OutboundUserConfirm(ctx, st) && settings.ApprovalInlinePreviewEnabled(ctx, st)
 		if userSends {
 			caller = upgradeOutboundCaller(ctx, caller, ix.MachineID, ix.SessionID, ix.Kind == proto.IxPermission, probe)
 		}

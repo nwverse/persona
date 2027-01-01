@@ -20,7 +20,6 @@ var (
 	larkPreviewBody             = LarkPreviewBody
 	larkPreviewMentions         = LarkPreviewMentions
 	larkPreviewContentText      = LarkPreviewContentText
-	larkCLIMessageParts         = LarkCLIMessageParts
 )
 
 // W10-1d2 test-only lowercase aliases for relocated edit/usage/rule suites.

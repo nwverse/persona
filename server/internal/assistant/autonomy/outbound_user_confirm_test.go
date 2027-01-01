@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -135,6 +136,9 @@ func TestOutboundUserConfirmOff(t *testing.T) {
 		"review floor required": previewedSend(func(ix *proto.Interaction) {
 			ix.RequiresReview = true
 		}),
+		"attachment send": previewedSend(func(ix *proto.Interaction) {
+			ix.MessagePreview.Attachments = []string{"report.pdf"}
+		}),
 		"message_send as the owner": {
 			Kind: proto.IxPermission, ToolName: "message_send", OutwardWrite: true,
 			SenderOptions: []proto.SenderOption{{Key: "larkcli:user", Identity: proto.OutboundIdentityUser}}, DefaultSender: "larkcli:user",
@@ -144,6 +148,11 @@ func TestOutboundUserConfirmOff(t *testing.T) {
 		if runAgentCard(t, off, leader, ix, false, false) {
 			t.Errorf("%s: went out without a card", name)
 		}
+	}
+	previewOff := confirmStore(t, `false`)
+	previewOff.vals["assistant"] = []byte(`{"approval_inline_preview":false}`)
+	if runAgentCard(t, previewOff, leader, previewedSend(nil), false, false) {
+		t.Error("approval_inline_preview=false: went out without a card")
 	}
 }
 
@@ -388,6 +397,67 @@ func TestOutwardExtensionWriteFollowsOutboundUserConfirm(t *testing.T) {
 			ext := fakeOutwardWriter{tools: map[string]bool{ix.ToolName: true}}
 			if _, ok := ExecuteHubCard(t.Context(), NewEngine(), tc.st, tc.caller, ix, false, privacy(tc.private), ext); ok {
 				t.Fatalf("ExecuteHubCard(%s): unexpectedly allowed", name)
+			}
+		})
+	}
+}
+
+func TestEvaluateAndExecuteAgentCardRejectBotAttachmentAndReviewFloor(t *testing.T) {
+	trustedCaller := EvaluateCallerTrust(NewCallerContext(permissions.OrchestrationAutonomous, "mac", "main-sess").WithRoles(true, false, false, false)).WithUserSends(true)
+	if !trustedCaller.Allowed() {
+		t.Fatalf("expected trusted main caller, got %+v", trustedCaller)
+	}
+	st := confirmStore(t, `false`)
+
+	for name, ix := range map[string]proto.Interaction{
+		"bot_attachment_with_review_floor": {
+			ID:             "ix_bot_att_review",
+			MachineID:      "mac",
+			SessionID:      "main-sess",
+			Kind:           proto.IxPermission,
+			ToolName:       "Lark",
+			OutwardWrite:   false,
+			RequiresReview: true,
+			GatedCommand:   &proto.GatedCommandSummary{Risk: proto.GatedCommandWrite, References: []string{"lark-cli im +messages-send"}},
+			MessagePreview: &proto.ApprovalMessagePreview{
+				Channel: "larkcli", Operation: "send", TargetID: "oc_team",
+				Attachments: []string{"bot-report.pdf"},
+				Body:        "Send file: bot-report.pdf",
+				BodySHA256:  proto.DraftSHA256("Send file: bot-report.pdf"),
+			},
+		},
+		"bot_attachment_even_without_review_flag": {
+			ID:           "ix_bot_att_only",
+			MachineID:    "mac",
+			SessionID:    "main-sess",
+			Kind:         proto.IxPermission,
+			ToolName:     "Lark",
+			OutwardWrite: false,
+			GatedCommand: &proto.GatedCommandSummary{Risk: proto.GatedCommandWrite, References: []string{"lark-cli im +messages-send"}},
+			MessagePreview: &proto.ApprovalMessagePreview{
+				Channel: "larkcli", Operation: "send", TargetID: "oc_team",
+				Attachments: []string{"bot-report.pdf"},
+				Body:        "Send file: bot-report.pdf",
+				BodySHA256:  proto.DraftSHA256("Send file: bot-report.pdf"),
+			},
+		},
+		"review_required_gated_command": {
+			ID:             "ix_review_gated",
+			MachineID:      "mac",
+			SessionID:      "main-sess",
+			Kind:           proto.IxPermission,
+			ToolName:       "Lark",
+			OutwardWrite:   false,
+			RequiresReview: true,
+			GatedCommand:   &proto.GatedCommandSummary{Risk: proto.GatedCommandWrite, References: []string{"lark-cli im +messages-send"}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if dec := EvaluateAgentCard(trustedCaller, ix, false, func() bool { return false }); dec.Allowed() {
+				t.Fatalf("EvaluateAgentCard(%s) unexpectedly allowed: %+v", name, dec)
+			}
+			if _, ok := ExecuteAgentCard(t.Context(), NewEngine(), st, trustedCaller, ix, false, func() bool { return false }); ok {
+				t.Fatalf("ExecuteAgentCard(%s) unexpectedly allowed", name)
 			}
 		})
 	}

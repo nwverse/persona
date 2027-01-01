@@ -55,6 +55,7 @@ type ActiveCardView struct {
 	routeWaking      bool
 	routeTodo        string
 	routeWork        string
+	unpublished      bool
 }
 
 // NewActiveCardView builds an immutable read-only projection from one active card.
@@ -108,6 +109,12 @@ func (v ActiveCardView) WithRoute(todo, work string, waking bool) ActiveCardView
 	return v
 }
 
+// WithUnpublished marks a card no app was told of yet, because its review floor is not durable yet.
+func (v ActiveCardView) WithUnpublished(unpublished bool) ActiveCardView {
+	v.unpublished = unpublished
+	return v
+}
+
 func (v ActiveCardView) ID() string        { return v.ix.ID }
 func (v ActiveCardView) MachineID() string { return v.ix.MachineID }
 func (v ActiveCardView) SessionID() string { return v.ix.SessionID }
@@ -117,8 +124,16 @@ func (v ActiveCardView) Routed() bool      { return v.routed }
 func (v ActiveCardView) RouteTodo() string { return v.routeTodo }
 func (v ActiveCardView) RouteWork() string { return v.routeWork }
 func (v ActiveCardView) RouteWaking() bool { return v.routeWaking }
+func (v ActiveCardView) Unpublished() bool { return v.unpublished }
 func (v ActiveCardView) StillPending() bool {
 	return !v.claimed && (!v.hasPrepared || !v.preparedTerminal)
+}
+
+// Published leaves out the cards no app was told of yet. It is for what the apps see: the hub's reconnect list and the
+// visible cards. Lifecycle reads (closing, archiving or switching a session) need every pending card and do not use it.
+// A card the apps have stays in: the hub takes one missing from the reconnect list as resolved.
+func Published(views []ActiveCardView) []ActiveCardView {
+	return slices.DeleteFunc(slices.Clone(views), ActiveCardView.Unpublished)
 }
 
 // BuildPendingCardsSnapshot projects one atomic slice of active card views plus
