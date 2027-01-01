@@ -2,7 +2,10 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -142,9 +145,8 @@ func (call portDialCaller) Call(ctx context.Context, method string, params, out 
 }
 
 // dialPortStream dials an already registered stream and starts pumping a TCP endpoint if supplied.
-// A WebSocket caller supplies nil and starts its own pump after upgrading.
+// A WebSocket caller supplies nil, passes any negotiated StreamVersion on dial, and starts its own pump after upgrading.
 func (m *Machine) dialPortStream(ctx context.Context, mux *streams.Mux, dial devicewire.PortDial, tcp streams.HalfCloseConn) (devicewire.PortDialReply, error) {
-	dial.StreamVersion = 0
 	if tcp != nil {
 		dial.StreamVersion = devicewire.PortStreamHalfCloseV1
 	}
@@ -169,7 +171,23 @@ func (m *Machine) dialPortStream(ctx context.Context, mux *streams.Mux, dial dev
 // screenLinkSubprotocol is the WebSocket subprotocol a phone offers to carry the live screen as a screen session
 // (#6398; the node's internal/modules/screen-share/screenlink, whose Subprotocol it equals). The hub only passes it on: it never reads the
 // session's framing.
-const screenLinkSubprotocol = "persona-screen-link.1"
+const (
+	screenLinkSubprotocol    = "persona-screen-link.1"
+	portHalfCloseSubprotocol = "persona-port-halfclose.1"
+	portHalfCloseEOFMessage  = `{"t":"eof"}`
+	portControlMaxBytes      = 256
+)
+
+func offersSubprotocol(r *http.Request, target string) bool {
+	for _, v := range r.Header.Values("Sec-WebSocket-Protocol") {
+		for _, p := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(p), target) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // offersScreenLink reports whether the request offered the screen-link subprotocol, and the hub is not configured
 // (hub.json screen_link_off) to pass it on. Any other client (the web's noVNC, an app before it) asks for nothing and
@@ -178,25 +196,28 @@ func (h *Hub) offersScreenLink(r *http.Request) bool {
 	if h.cfg.ScreenLinkOff {
 		return false
 	}
-	for _, v := range r.Header.Values("Sec-WebSocket-Protocol") {
-		for _, p := range strings.Split(v, ",") {
-			if strings.EqualFold(strings.TrimSpace(p), screenLinkSubprotocol) {
-				return true
-			}
-		}
-	}
-	return false
+	return offersSubprotocol(r, screenLinkSubprotocol)
+}
+
+// offersPortHalfClose reports whether the request offered directional TCP write-EOF over WebSocket (#9418).
+func (h *Hub) offersPortHalfClose(r *http.Request) bool {
+	return offersSubprotocol(r, portHalfCloseSubprotocol)
 }
 
 // bridgeStream upgrades the request to a binary WebSocket and pumps it against stream `id` on `mux` until it ends.
 // The stream must already be Open on the mux and dialed on the node. Shared by the port relay and the live-screen
 // video relay (#3954). noVNC may ask for the "binary" subprotocol (its frames are binary either way). link: the node
 // answered with a screen session (#6398), so the phone's screenLinkSubprotocol is selected and it reads the session's
-// framing; otherwise only "binary" can be, and the phone reads the raw stream.
-func (h *Hub) bridgeStream(w http.ResponseWriter, r *http.Request, mux *streams.Mux, id string, link bool) {
+// framing; halfClose: the client offered portHalfCloseSubprotocol and the node negotiated stream version 1 (#9418), so
+// binary frames carry stream bytes and text `{"t":"eof"}` carries directional write-EOF; otherwise only "binary" can
+// be selected and the stream uses legacy full close.
+func (h *Hub) bridgeStream(w http.ResponseWriter, r *http.Request, mux *streams.Mux, id string, link, halfClose bool) {
 	protocols := []string{"binary"}
-	if link {
+	switch {
+	case link:
 		protocols = []string{screenLinkSubprotocol}
+	case halfClose:
+		protocols = []string{portHalfCloseSubprotocol}
 	}
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, Subprotocols: protocols})
 	if err != nil {
@@ -207,15 +228,197 @@ func (h *Hub) bridgeStream(w http.ResponseWriter, r *http.Request, mux *streams.
 	// The handler holds the request (its context is the connection's) until the stream ends.
 	ctx, done := context.WithCancel(r.Context())
 	defer done()
-	conn := &endConn{Conn: websocket.NetConn(ctx, c, websocket.MessageBinary), end: done}
-	defer conn.Close()
-	mux.Start(id, conn)
+	if halfClose && strings.EqualFold(c.Subprotocol(), portHalfCloseSubprotocol) {
+		conn := newWSHalfCloseConn(ctx, c, done, func(err error) { mux.Abort(id, err) })
+		defer conn.wait()
+		defer conn.Close()
+		mux.StartHalfClose(id, conn, false)
+	} else {
+		conn := &endConn{Conn: websocket.NetConn(ctx, c, websocket.MessageBinary), end: done}
+		defer conn.Close()
+		mux.Start(id, conn)
+	}
 	<-ctx.Done()
 	if err := r.Context().Err(); err != nil {
 		_ = c.CloseNow()
 		// A stream waiting for acknowledgements cannot notice the closed connection itself.
 		mux.Abort(id, err)
 	}
+}
+
+// wsHalfCloseConn adapts a WebSocket carrying binary stream bytes and text {"t":"eof"} control messages
+// to streams.HalfCloseConn so directional write-side TCP half-close passes end to end (#9418).
+type wsHalfCloseConn struct {
+	c       *websocket.Conn
+	ctx     context.Context
+	cancel  context.CancelFunc
+	end     func()
+	onAbort func(error)
+
+	reader  io.Reader
+	writeMu sync.Mutex
+
+	mu           sync.Mutex
+	readEOF      bool
+	writeClosed  bool
+	writeEOFSent bool
+	closed       bool
+	once         sync.Once
+	watchWG      sync.WaitGroup
+}
+
+func newWSHalfCloseConn(parent context.Context, c *websocket.Conn, end func(), onAbort func(error)) *wsHalfCloseConn {
+	ioCtx, cancel := context.WithCancel(parent)
+	return &wsHalfCloseConn{c: c, ctx: ioCtx, cancel: cancel, end: end, onAbort: onAbort}
+}
+
+func (w *wsHalfCloseConn) Read(p []byte) (int, error) {
+	for {
+		if w.reader != nil {
+			n, err := w.reader.Read(p)
+			if errors.Is(err, io.EOF) {
+				w.reader = nil
+				err = nil
+			}
+			if n > 0 || err != nil {
+				return n, err
+			}
+		}
+		typ, r, err := w.c.Reader(w.ctx)
+		if err != nil {
+			// Only an explicit {"t":"eof"} control frame maps to graceful io.EOF; any socket close or
+			// transport error before that must abort the stream rather than look like a clean half-close.
+			if errors.Is(err, io.EOF) {
+				return 0, io.ErrUnexpectedEOF
+			}
+			return 0, err
+		}
+		switch typ {
+		case websocket.MessageBinary:
+			w.reader = r
+		case websocket.MessageText:
+			if err := readPortControlEOF(r); err != nil {
+				_ = w.c.Close(websocket.StatusProtocolError, "unexpected control message")
+				return 0, err
+			}
+			w.mu.Lock()
+			w.readEOF = true
+			startWatch := !w.closed
+			if startWatch {
+				w.watchWG.Add(1)
+			}
+			w.mu.Unlock()
+			if startWatch {
+				closeCtx := w.c.CloseRead(w.ctx)
+				go w.watchAfterEOF(closeCtx)
+			}
+			return 0, io.EOF
+		default:
+			err := fmt.Errorf("unexpected websocket message type: %v", typ)
+			_ = w.c.Close(websocket.StatusUnsupportedData, err.Error())
+			return 0, err
+		}
+	}
+}
+
+func (w *wsHalfCloseConn) watchAfterEOF(closeCtx context.Context) {
+	var abortErr error
+	defer func() {
+		w.watchWG.Done()
+		if abortErr != nil && w.onAbort != nil {
+			go w.onAbort(abortErr)
+		}
+	}()
+	<-closeCtx.Done()
+	w.mu.Lock()
+	ignore := w.closed || w.writeClosed
+	w.mu.Unlock()
+	if ignore {
+		return
+	}
+	abortErr = context.Cause(closeCtx)
+	if abortErr == nil {
+		abortErr = errors.New("websocket closed before stream completed")
+	}
+}
+
+func (w *wsHalfCloseConn) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+	w.mu.Lock()
+	closed := w.writeClosed || w.closed
+	w.mu.Unlock()
+	if closed {
+		return 0, net.ErrClosed
+	}
+	if err := w.c.Write(w.ctx, websocket.MessageBinary, p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (w *wsHalfCloseConn) CloseWrite() error {
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+	w.mu.Lock()
+	if w.writeClosed {
+		w.mu.Unlock()
+		return nil
+	}
+	// Mark writeClosed before writing the EOF frame so a client that immediately replies with a
+	// normal WebSocket Close frame does not race watchAfterEOF into aborting a finished stream.
+	w.writeClosed = true
+	w.mu.Unlock()
+	if err := w.c.Write(w.ctx, websocket.MessageText, []byte(portHalfCloseEOFMessage)); err != nil {
+		return err
+	}
+	w.mu.Lock()
+	w.writeEOFSent = true
+	w.mu.Unlock()
+	return nil
+}
+
+func (w *wsHalfCloseConn) Close() error {
+	var err error
+	w.once.Do(func() {
+		w.mu.Lock()
+		graceful := w.readEOF && w.writeEOFSent
+		w.closed = true
+		w.mu.Unlock()
+		if graceful {
+			err = w.c.Close(websocket.StatusNormalClosure, "")
+			w.cancel()
+		} else {
+			w.cancel()
+			err = w.c.CloseNow()
+		}
+		w.end()
+	})
+	return err
+}
+
+func (w *wsHalfCloseConn) wait() {
+	w.watchWG.Wait()
+}
+
+func readPortControlEOF(r io.Reader) error {
+	b, err := io.ReadAll(io.LimitReader(r, portControlMaxBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(b) > portControlMaxBytes {
+		return errors.New("port control message too large")
+	}
+	var msg struct {
+		Type string `json:"t"`
+	}
+	if err := json.Unmarshal(b, &msg); err != nil || msg.Type != "eof" {
+		return errors.New("unexpected port control message")
+	}
+	return nil
 }
 
 // endConn calls end when it is closed (the stream finished with it).
@@ -253,14 +456,15 @@ func (h *Hub) machinePortDeps() httpauth.MachinePortDeps {
 		FullDevice: func(r *http.Request) bool {
 			return principalOf(r.Context()).Role == roleFull
 		},
-		CallErr:          callErr,
-		TrackRelayed:     h.trackRelayed,
-		StreamID:         hubStreamIDs.next,
-		MaxStreams:       maxPortStreams,
-		ScreenPort:       screenPort,
-		ScreenKeepAwake:  func() bool { return h.extReport().ScreenKeepAwake },
-		OffersScreenLink: h.offersScreenLink,
-		Bridge:           h.bridgeStream,
+		CallErr:             callErr,
+		TrackRelayed:        h.trackRelayed,
+		StreamID:            hubStreamIDs.next,
+		MaxStreams:          maxPortStreams,
+		ScreenPort:          screenPort,
+		ScreenKeepAwake:     func() bool { return h.extReport().ScreenKeepAwake },
+		OffersScreenLink:    h.offersScreenLink,
+		OffersPortHalfClose: h.offersPortHalfClose,
+		Bridge:              h.bridgeStream,
 	}
 }
 

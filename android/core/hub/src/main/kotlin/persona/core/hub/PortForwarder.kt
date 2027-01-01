@@ -70,7 +70,10 @@ class PortForwarder(
         // After the hub URL's own path, as every route (a hub behind a path prefix keeps it).
         val url = base.newBuilder().addPathSegments("api/v1/machines").addPathSegment(key.machineId)
             .addPathSegment("ports").addPathSegment(key.port.toString()).addPathSegment("connect").build()
-        return Request.Builder().url(url).header("Authorization", "Bearer $token").build()
+        return Request.Builder().url(url)
+            .header("Authorization", "Bearer $token")
+            .header("Sec-WebSocket-Protocol", "$HALF_CLOSE_SUBPROTOCOL, binary")
+            .build()
     }
 
     /** One forwarded port: its two listeners and the connections through them. */
@@ -129,8 +132,11 @@ class PortForwarder(
      */
     private inner class Pump(private val conn: Socket, private val request: Request) : WebSocketListener() {
         private val done = AtomicBoolean(false)
+        private val localEof = AtomicBoolean(false)
+        private val remoteEof = AtomicBoolean(false)
         private val output: OutputStream = conn.getOutputStream()
         @Volatile private var socket: WebSocket? = null
+        @Volatile private var halfClose = false
 
         fun start() {
             conn.tcpNoDelay = true
@@ -141,34 +147,93 @@ class PortForwarder(
         fun cancel() { val _ = runCatching { socket?.cancel() }; finish() }
 
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            halfClose = response.header("Sec-WebSocket-Protocol")
+                ?.trim()
+                ?.equals(HALF_CLOSE_SUBPROTOCOL, ignoreCase = true) == true
             Thread({ readLocal(webSocket, conn.getInputStream()) }, "port-pump").apply { isDaemon = true }.start()
         }
 
         private fun readLocal(ws: WebSocket, input: InputStream) {
             val buffer = ByteArray(CHUNK)
+            var sawEof = false
+            var failed = false
             try {
                 while (!done.get()) {
                     while (ws.queueSize() > MAX_QUEUED && !done.get()) Thread.sleep(5)
                     val n = input.read(buffer)
-                    if (n < 0) break
-                    if (n > 0 && !ws.send(buffer.toByteString(0, n))) break
+                    if (n < 0) {
+                        sawEof = true
+                        break
+                    }
+                    if (n > 0 && !ws.send(buffer.toByteString(0, n))) {
+                        failed = true
+                        break
+                    }
                 }
             } catch (_: IOException) {
+                failed = true
             } catch (_: InterruptedException) {
+                failed = true
             }
-            // The browser is done sending: the machine's side gets the end and finishes its answer, then closes.
-            ws.close(1000, null)
+            if (done.get()) return
+            if (!halfClose) {
+                // Legacy hub/node: signal end with a full WebSocket close.
+                val _ = ws.close(1000, null)
+                return
+            }
+            if (!sawEof || failed) {
+                ws.cancel()
+                finish()
+                return
+            }
+            // Negotiated half-close (#9418): notify upstream of local write-EOF and keep the WebSocket open
+            // until the reverse direction finishes delivering its response and sends its own EOF.
+            if (!ws.send(HALF_CLOSE_EOF_MESSAGE)) {
+                finish()
+                return
+            }
+            localEof.set(true)
+            if (remoteEof.get()) {
+                val _ = ws.close(1000, null)
+                finish()
+            }
         }
 
-        override fun onMessage(webSocket: WebSocket, bytes: ByteString) = write(webSocket) { bytes.write(output) }
-        override fun onMessage(webSocket: WebSocket, text: String) = write(webSocket) { output.write(text.toByteArray()) }
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+            if (halfClose && remoteEof.get()) {
+                webSocket.cancel()
+                finish()
+                return
+            }
+            write(webSocket) { bytes.write(output) }
+        }
+
+        override fun onMessage(webSocket: WebSocket, text: String) {
+            if (!halfClose) {
+                write(webSocket) { output.write(text.toByteArray()) }
+                return
+            }
+            if (!isHalfCloseEof(text)) {
+                webSocket.cancel()
+                finish()
+                return
+            }
+            if (!remoteEof.get()) {
+                val _ = runCatching { conn.shutdownOutput() }
+                remoteEof.set(true)
+                if (localEof.get()) {
+                    val _ = webSocket.close(1000, null)
+                    finish()
+                }
+            }
+        }
 
         private inline fun write(webSocket: WebSocket, block: () -> Unit) {
             try { block(); output.flush() } catch (_: IOException) { webSocket.cancel(); finish() }
         }
 
         // The machine's side ended: what it sent is already written, then the browser sees the end.
-        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(1000, null); finish() }
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { val _ = webSocket.close(1000, null); finish() }
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = finish()
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = finish()
 
@@ -185,5 +250,10 @@ class PortForwarder(
         const val MAX_QUEUED = 512L * 1024
         /** How long close waits for the accept threads to leave, so their ports are free again. */
         const val CLOSE_WAIT_NANOS = 1_000_000_000L
+        const val HALF_CLOSE_SUBPROTOCOL = "persona-port-halfclose.1"
+        const val HALF_CLOSE_EOF_MESSAGE = """{"t":"eof"}"""
+
+        private fun isHalfCloseEof(text: String): Boolean =
+            text.filterNot { it.isWhitespace() } == HALF_CLOSE_EOF_MESSAGE
     }
 }

@@ -5,8 +5,13 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"net/http"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -184,6 +189,190 @@ func TestPortStreamHalfCloseRollingUpgrade(t *testing.T) {
 			if got, err := io.ReadAll(server); err != nil || len(got) != 0 {
 				t.Fatalf("node socket after reconnect: %q, %v", got, err)
 			}
+		})
+	}
+}
+
+func TestPortWebSocketBridgeHalfCloseAndRollingUpgrade(t *testing.T) {
+	const (
+		halfCloseProto = "persona-port-halfclose.1"
+		eofControl     = `{"t":"eof"}`
+	)
+
+	readUntilEOF := func(t *testing.T, ctx context.Context, ws *websocket.Conn) string {
+		t.Helper()
+		var out strings.Builder
+		for {
+			typ, b, err := ws.Read(ctx)
+			if err != nil {
+				t.Fatalf("read websocket before eof control frame: %v (got %q)", err, out.String())
+			}
+			switch typ {
+			case websocket.MessageBinary:
+				out.Write(b)
+			case websocket.MessageText:
+				if string(b) != eofControl {
+					t.Fatalf("unexpected text control frame %q, want %q", b, eofControl)
+				}
+				return out.String()
+			default:
+				t.Fatalf("unexpected websocket message type %v", typ)
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name          string
+		offer         []string
+		newManager    bool
+		newNode       bool
+		wantProto     string
+		wantHalfClose bool
+	}{
+		{"all new", []string{halfCloseProto, "binary"}, true, true, halfCloseProto, true},
+		{"old manager", []string{halfCloseProto, "binary"}, false, true, "binary", false},
+		{"old node", []string{halfCloseProto, "binary"}, true, false, "binary", false},
+		{"legacy binary client", []string{"binary"}, true, true, "binary", false},
+		{"legacy raw client", nil, true, true, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHub(t)
+			h.cfg.Token = "test-token"
+			h.store = newMeshStore()
+			h.cfg.Machines = []MachineConfig{{ID: "box", Name: "Box", Kind: "ssh"}}
+			h.startDevices(t.Context())
+			srv := newHubServer(t, h)
+			box := newMeshNode("uid-box", "box")
+			box.portHalfClose = tc.newNode
+			wrap := func(d assistant.Devices) assistant.Devices {
+				if !tc.newManager {
+					return legacyPortManager{d}
+				}
+				return d
+			}
+			startTestManagerDialing(t, h, srv, func(string) func(context.Context) (net.Conn, error) {
+				return box.dialer(h)
+			}, "", wrap)
+			m := mirror(t, h, "box")
+			eventually(t, 5*time.Second, "box is ready to forward ports", func() bool { return m.portStreams() != nil })
+			box.mu.Lock()
+			nodeMux := box.conns[len(box.conns)-1].mux
+			box.mu.Unlock()
+			hubMux := m.portStreams()
+
+			dialWS := func(port int) *websocket.Conn {
+				t.Helper()
+				h.ports.note("box", port)
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				u := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/machines/box/ports/" + strconv.Itoa(port) + "/connect"
+				ws, _, err := websocket.Dial(ctx, u, &websocket.DialOptions{
+					Subprotocols: tc.offer,
+					HTTPHeader: http.Header{
+						"Authorization":              {"Bearer test-token"},
+						"X-Persona-Client-Protocol":  {"2"},
+						"X-Persona-Min-Hub-Protocol": {"1"},
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = ws.CloseNow() })
+				if ws.Subprotocol() != tc.wantProto {
+					t.Fatalf("selected subprotocol %q, want %q", ws.Subprotocol(), tc.wantProto)
+				}
+				return ws
+			}
+
+			// 1. Client write half-close: upstream waits for EOF before replying.
+			ln := portTestListener(t)
+			ws := dialWS(ln.Addr().(*net.TCPAddr).Port)
+			upstream := portTestAccept(t, ln)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := ws.Write(ctx, websocket.MessageBinary, []byte("request")); err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantHalfClose {
+				if err := ws.Write(ctx, websocket.MessageText, []byte(eofControl)); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := io.ReadAll(upstream); err != nil || string(got) != "request" {
+					t.Fatalf("upstream read through client EOF: %q, %v", got, err)
+				}
+				if _, err := io.WriteString(upstream, "response"); err != nil {
+					t.Fatal(err)
+				}
+				if err := upstream.CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+				if got := readUntilEOF(t, ctx, ws); got != "response" {
+					t.Fatalf("client read through upstream EOF: %q, want %q", got, "response")
+				}
+				_ = ws.Close(websocket.StatusNormalClosure, "")
+			} else {
+				_ = ws.Close(websocket.StatusNormalClosure, "")
+				if got, err := io.ReadAll(upstream); err != nil || string(got) != "request" {
+					t.Fatalf("legacy upstream read: %q, %v", got, err)
+				}
+			}
+			eventually(t, 5*time.Second, "both muxes retire completed websocket stream", func() bool {
+				return hubMux.Len() == 0 && nodeMux.Len() == 0
+			})
+
+			if !tc.wantHalfClose {
+				return
+			}
+
+			// 2. Upstream write half-close first: client reads response to EOF, then finishes writing.
+			ln2 := portTestListener(t)
+			ws2 := dialWS(ln2.Addr().(*net.TCPAddr).Port)
+			upstream2 := portTestAccept(t, ln2)
+
+			if _, err := io.WriteString(upstream2, "hello"); err != nil {
+				t.Fatal(err)
+			}
+			if err := upstream2.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			if got := readUntilEOF(t, ctx, ws2); got != "hello" {
+				t.Fatalf("client read upstream half-close: %q, want %q", got, "hello")
+			}
+			if err := ws2.Write(ctx, websocket.MessageBinary, []byte("ack")); err != nil {
+				t.Fatal(err)
+			}
+			if err := ws2.Write(ctx, websocket.MessageText, []byte(eofControl)); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := io.ReadAll(upstream2); err != nil || string(got) != "ack" {
+				t.Fatalf("upstream read client bytes after upstream half-close: %q, %v", got, err)
+			}
+			_ = ws2.Close(websocket.StatusNormalClosure, "")
+			eventually(t, 5*time.Second, "both muxes retire reverse half-close stream", func() bool {
+				return hubMux.Len() == 0 && nodeMux.Len() == 0
+			})
+
+			// 3. Client aborts while waiting for upstream response after sending EOF.
+			ln3 := portTestListener(t)
+			ws3 := dialWS(ln3.Addr().(*net.TCPAddr).Port)
+			upstream3 := portTestAccept(t, ln3)
+
+			if err := ws3.Write(ctx, websocket.MessageBinary, []byte("wait")); err != nil {
+				t.Fatal(err)
+			}
+			if err := ws3.Write(ctx, websocket.MessageText, []byte(eofControl)); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := io.ReadAll(upstream3); err != nil || string(got) != "wait" {
+				t.Fatalf("upstream read before client abort: %q, %v", got, err)
+			}
+			if err := ws3.CloseNow(); err != nil {
+				t.Fatal(err)
+			}
+			eventually(t, 5*time.Second, "client abort after EOF cleans up both muxes", func() bool {
+				return hubMux.Len() == 0 && nodeMux.Len() == 0
+			})
 		})
 	}
 }
