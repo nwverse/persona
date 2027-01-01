@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	agentbrowser "github.com/nwverse/persona/server/internal/assistant/autonomy/agentbrowser"
 	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"slices"
@@ -314,10 +315,21 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 		s.FinishInteraction(p.ID)
 	}
 }
+func (s *Service) agentBrowserNodeRequest(ctx context.Context, machine string, raw json.RawMessage) (any, bool, error) {
+	canon := s.canonical(machine)
+	res := agentbrowser.Handle(ctx, canon, raw, agentbrowser.NewHost(
+		func(ctx context.Context) agentbrowser.Policy { return s.settings(ctx).Permissions.CurrentPolicy() },
+		s.autonomousCaller, s.guestOf, s.nodeSession,
+		func() (agentbrowser.Bridge, bool) { b, ok := s.ext.(agentbrowser.Bridge); return b, ok },
+	))
+	return res, true, nil
+}
 
 // NodeRequest answers a node's requests that are the manager's (devices.Options.Answer); no tombstone check of their ids.
 func (s *Service) nodeRequest(ctx context.Context, machine, method string, params json.RawMessage) (any, bool, error) {
 	switch method {
+	case agentbrowser.NodeMethod:
+		return s.agentBrowserNodeRequest(ctx, machine, params)
 	case assistantwire.NodeVisitorBind:
 		out, err := larkxComponent(s).BindVisitor(ctx, machine, params)
 		return out, true, err

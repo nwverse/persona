@@ -157,6 +157,7 @@ go server/internal/assistant/authrelay core
 go server/internal/assistant/autocompact core
 go server/internal/assistant/autofresh core
 go server/internal/assistant/autonomy core
+go server/internal/assistant/autonomy/agentbrowser core
 go server/internal/assistant/autonomy/integration core
 go server/internal/assistant/autonomy/taint core
 go server/internal/assistant/autopull core
@@ -828,6 +829,7 @@ go server/internal/extension/serve core
 go server/internal/extension/sourcevalidate core
 go server/internal/extension/uistream core
 go server/internal/extmgr core
+go server/internal/extmgr/agentbrowser core
 go server/internal/extmgr/agentprefix core
 go server/internal/extmgr/aggregatecursor core
 go server/internal/extmgr/autohandoff core
@@ -1150,6 +1152,7 @@ go server/internal/node/larkgateport core
 go server/internal/node/launchhook core
 go server/internal/node/localclitest core
 go server/internal/node/localext core
+go server/internal/node/localext/agentbrowsermcp core
 go server/internal/node/localext/pluginlease core
 go server/internal/node/localext/program core
 go server/internal/node/machineops core

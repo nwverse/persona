@@ -65,6 +65,7 @@ func runtimeToolNames(t *testing.T) []string {
 	names = append(names, healthhost.PluginToolNames()...)
 	names = append(names, meetings.ToolNames()...)
 	names = append(names, sharedresources.ToolNames()...)
+	names = append(names, permissionmodel.AgentBrowserToolNames()...)
 	names = append(names, "second_opinion", "phone_notify")
 	names = append(names, "phone_contacts_search", "phone_calendar_events", "phone_reminders_list",
 		"phone_location_current", "phone_location_search", "phone_maps_search_nearby", "phone_maps_route",

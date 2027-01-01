@@ -104,6 +104,7 @@ type Request struct {
 	// the node accepts it only when the peer is a direct child of a verified local desktop runtime host PID.
 	MCPConversationID   string `json:"mcp_conversation_id,omitempty"`
 	A2AToken            string `json:"a2a_token,omitempty"`
+	AgentBrowserToken   string `json:"agent_browser_token,omitempty"`
 	ReadonlyReportToken string `json:"readonly_report_token,omitempty"`
 	Assistant           bool   `json:"assistant,omitempty"` // the caller is the assistant's MCP server
 	Guest               bool   `json:"guest,omitempty"`     // a guest conversation's MCP server (assistant_guest.go)

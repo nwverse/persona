@@ -240,12 +240,16 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				resp = map[string]any{"tools": []proto.Tool{}}
 				break
 			}
-			if req.A2AToken != "" {
+			if req.A2AToken != "" || req.AgentBrowserToken != "" {
 				if !n.localOwner(ctx, c) {
 					resp = map[string]any{"tools": []proto.Tool{}}
 					break
 				}
-				resp = n.scopedA2AMCP(ctx, req)
+				if req.AgentBrowserToken != "" {
+					resp = n.scopedAgentBrowserMCP(ctx, req)
+				} else {
+					resp = n.scopedA2AMCP(ctx, req)
+				}
 				break
 			}
 			if err := n.awaitStateLoaded(ctx); err != nil {
@@ -387,12 +391,16 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				break
 			}
 			req.Name = compat.MCPToolIdentity(req.Name)
-			if req.A2AToken != "" {
+			if req.A2AToken != "" || req.AgentBrowserToken != "" {
 				if req.CodeWriteHash != "" || !n.localOwner(ctx, c) {
 					resp = proto.TextResult("A2A requires the runtime to own this session", true)
 					break
 				}
-				resp = n.scopedA2AMCP(ctx, req)
+				if req.AgentBrowserToken != "" {
+					resp = n.scopedAgentBrowserMCP(ctx, req)
+				} else {
+					resp = n.scopedA2AMCP(ctx, req)
+				}
 				break
 			}
 			if err := n.awaitStateLoaded(ctx); err != nil {

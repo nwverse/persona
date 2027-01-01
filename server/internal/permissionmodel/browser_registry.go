@@ -14,6 +14,41 @@ const (
 	AgentBrowserActionPolicyChange = "agent.browser.policy_change"
 )
 
+// MCP tool names exposed on the scoped standalone coding Agent browser surface. They map one-to-one
+// onto the canonical read-only actions; mutating, download, credential and cookie actions have no
+// MCP tool name.
+const (
+	AgentBrowserToolMachines = "agent_browser_machines"
+	AgentBrowserToolLook     = "agent_browser_look"
+)
+
+// AgentBrowserToolNames returns the read-only MCP tool names exposed for standalone coding Agents.
+func AgentBrowserToolNames() []string {
+	return []string{AgentBrowserToolMachines, AgentBrowserToolLook}
+}
+
+// AgentBrowserActionForTool maps a scoped MCP tool name to its canonical permission action.
+func AgentBrowserActionForTool(tool string) (string, bool) {
+	switch tool {
+	case AgentBrowserToolMachines:
+		return AgentBrowserActionMachines, true
+	case AgentBrowserToolLook:
+		return AgentBrowserActionLook, true
+	}
+	return "", false
+}
+
+// AgentBrowserToolForAction maps a canonical read-only permission action to its scoped MCP tool name.
+func AgentBrowserToolForAction(action string) (string, bool) {
+	switch action {
+	case AgentBrowserActionMachines:
+		return AgentBrowserToolMachines, true
+	case AgentBrowserActionLook:
+		return AgentBrowserToolLook, true
+	}
+	return "", false
+}
+
 // AgentBrowserActionNames returns the eight canonical agent.browser.* action names in RFC order.
 // The returned slice is a fresh copy the caller may retain or mutate.
 func AgentBrowserActionNames() []string {

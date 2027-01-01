@@ -38,6 +38,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/agentbrowser"
 	"github.com/nwverse/persona/server/internal/extmgr/botlink"
 	"github.com/nwverse/persona/server/internal/extmgr/cookiesync"
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
@@ -244,7 +245,7 @@ type Manager struct {
 	// sdkEnvelopes: each device's Sentry SDK envelopes this minute (sdk_envelope.go).
 	sdkEnvelopes sdkEnvelopeBudget
 	// browserBackends: pluggable BrowserBackend registry for extension browser.machines / browser.run (#12866).
-	browserBackends browserRegistry
+	browserBackends agentbrowser.Registry[BrowserBackend]
 	// cookieSync: ephemeral in-memory AES-256-GCM relay for cross-machine browser cookie sync (browser_cookies_sync.go).
 	cookieSync cookiesync.Vault
 	// iphoneTurns: one iphone_do at a time per iPhone, across conversations (iphone.go, iphoneTurn).
