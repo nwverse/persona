@@ -169,6 +169,16 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
         }
       };
     }
+    if (typeof native.coreProjectSidebarChats === 'function') {
+      hooks.coreProjectSidebarChats = (input: string): string => {
+        try {
+          return native.coreProjectSidebarChats(input);
+        } catch (_) {
+          // A rejected snapshot must not look like five empty sections.
+          return '';
+        }
+      };
+    }
     if (typeof native.coreProjectSessionSearch === 'function') {
       hooks.coreProjectSessionSearch = projectSessionSearch;
     }
@@ -214,6 +224,7 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectNeedsYou) names.push('coreProjectNeedsYou');
   if (hooks.coreProjectEntries) names.push('coreProjectEntries');
   if (hooks.coreProjectTriage) names.push('coreProjectTriage');
+  if (hooks.coreProjectSidebarChats) names.push('coreProjectSidebarChats');
   if (hooks.coreProjectSessionSearch) names.push('coreProjectSessionSearch');
   if (hooks.coreProjectInbox) names.push('coreProjectInbox');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
