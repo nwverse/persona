@@ -75,13 +75,13 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		Permission                 json.RawMessage         `json:"default_permission_mode"`
 		PermissionTierRaw          json.RawMessage         `json:"permission_tier"`
 		// Deprecated: retired assistant.readonly_mode input is accepted and ignored for backward compatibility.
-		ReadonlyIgnored            json.RawMessage         `json:"readonly_mode"`
-		ExtensionInstructionsMode  *string                 `json:"extension_instructions_mode"`
-		OrchestrationPolicyRaw     json.RawMessage         `json:"orchestration_policy"`
-		PermissionPolicyRaw        json.RawMessage         `json:"permission_policy"`
-		AutoApproveReversible      *bool                   `json:"auto_approve_reversible_settings"`
-		ConfirmAutonomous          *bool                   `json:"confirm_autonomous"`
-		OwnerWordsTriagePatch      json.RawMessage         `json:"owner_words_triage_enabled"`
+		ReadonlyIgnored           json.RawMessage `json:"readonly_mode"`
+		ExtensionInstructionsMode *string         `json:"extension_instructions_mode"`
+		OrchestrationPolicyRaw    json.RawMessage `json:"orchestration_policy"`
+		PermissionPolicyRaw       json.RawMessage `json:"permission_policy"`
+		AutoApproveReversible     *bool           `json:"auto_approve_reversible_settings"`
+		ConfirmAutonomous         *bool           `json:"confirm_autonomous"`
+		OwnerWordsTriagePatch     json.RawMessage `json:"owner_words_triage_enabled"`
 		// Supervision prompts are saved only after the persona_settings approval. Keep ignoring these keys here.
 		LeaderAcceptancePromptIgnored json.RawMessage `json:"leader_acceptance_prompt"`
 		AutoReviewFocusPromptIgnored  json.RawMessage `json:"auto_review_focus_prompt"`

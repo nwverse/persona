@@ -426,14 +426,10 @@ func TestReadonlyModeRetiredBackwardCompat(t *testing.T) {
 	}
 }
 
-
-
 // Relaxing the read-only ceiling is owner-only: autonomous/outside turns and mixed batches keep the card; an
 // assistant allow never applies, and the owner's yes/no applies or declines the whole batch.
 
-
 // Restart keeps the class in the persisted interaction; the owner applies it, an assistant answer never does.
-
 
 // startsHub starts every conversation it is asked to and keeps what it was asked.
 type startsHub struct {
@@ -489,8 +485,6 @@ func TestDefaultPermissionSavedForBothLaunchers(t *testing.T) {
 		}
 	}
 }
-
-
 
 // Read-only tasks keep protection at launch and on resume; the card relaxes only future policy, not an existing ceiling.
 func TestReadonlyTaskLaunchAndResumeNoHardEnforcement(t *testing.T) {

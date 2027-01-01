@@ -1532,8 +1532,6 @@ func readonlyLaunchResolveReq(launcher string) LaunchResolveReq {
 	}
 }
 
-
-
 func TestEnforcedReadonlyRejectsRestrictedSourcesAndFamilies(t *testing.T) {
 	ctx := t.Context()
 	for _, src := range []string{
@@ -1594,8 +1592,6 @@ func TestEnforcedReadonlyRejectsRestrictedSourcesAndFamilies(t *testing.T) {
 		})
 	}
 }
-
-
 
 func TestCompatibleReadonlyTiersLiveSnapshot(t *testing.T) {
 	ctx := t.Context()
@@ -1711,15 +1707,12 @@ func TestEnforcedReadonlyExternalAdapterBlocked(t *testing.T) {
 // TestManagedAgyEnforceReadonlyProjectionGated verifies that a managed agy launcher only inherits the
 // EnforceReadonly projection from a companion entry that passes the same gates as the kept catalog entries.
 
-
 // TestAgyProfileEnforceReadonlyAccepted keeps the companion account profiles eligible for enforced read-only even
 // though they are not the base "agy" companion: the node lists them as "agy@<id>" with source "agy-profile", and the
 // protocol-side usage-source form is "agy-profile:<id>". An unrelated same-family alias stays rejected.
 
-
 // TestReadonlyLaunchersOnExcludesUnsupportedFamilies checks that explicitly unsupported entries never qualify,
 // including the built-in claude/codex/agy families that the replacement-compatibility branch would otherwise admit.
-
 
 // TestCompatibleReadonlyTiersHostSnapshots verifies each tier is judged against the inventory of the host it starts on,
 // fetched through the same listing pipeline, and that an unconfirmable host omits the tier fail-closed.
@@ -1922,11 +1915,7 @@ func TestCompatibleReadonlyTiersHostSnapshots(t *testing.T) {
 // TestPreflightInboxAgentPaseoTierUsesEngineListing covers the inbox refusal path end to end: the default terminal
 // listing refuses readonly, and the compatible-tier search fetches the explicit paseo host's own inventory.
 
-
 // TestPaseoHostStrictReadonlyPerRow checks that strict read-only resolution on a runtime-engine host uses the same
 // per-row source rule as compatibleReadonlyTiers: engine-owned entries run under the engine contract, and an appended
 // external runtime launcher must claim enforcement itself. The same-runtime external launcher without the claim is
 // refused, while the claiming external launcher and the engine-owned providers pass.
-
-
-
