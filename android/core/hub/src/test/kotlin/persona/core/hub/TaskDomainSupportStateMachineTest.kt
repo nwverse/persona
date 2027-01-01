@@ -290,13 +290,16 @@ class TaskDomainSupportStateMachineTest {
         previousKind: String?,
         activeAsk: TodoAsk?,
         authoritative: Boolean,
+        needsOmitted: Boolean = true,
+        askWithdrawn: Boolean = false,
     ): Boolean {
         if (detailPhase != CoreTaskPhase.NeedsYou) return refSameRound(ask, activeAsk)
         if (detailKind == null) {
+            if (!needsOmitted || askWithdrawn) return refSameRound(ask, activeAsk)
             if (!authoritative) {
                 return ask.refStep() || ask.refRetry() || ask.refParentRun() || refSameRound(ask, activeAsk)
             }
-            return refSameRound(ask, activeAsk)
+            return ask.refStep() || ask.refRetry() || refSameRound(ask, activeAsk)
         }
         val newAt = parseTime(detailSince)
         val timestamp = ask.refTimestamp()
@@ -497,8 +500,15 @@ class TaskDomainSupportStateMachineTest {
                 itemType = "task",
             )
         }
-        // Staying in Needs you: the leading need (if any) drives retention and failed-start clearing.
-        val clearedFailedStart = if (wire.needsKind != null) wire.needsKind != "retry" else prev.coreProjection
+        // Staying in Needs you: the leading need (if any) drives retention and failed-start clearing. An omitted
+        // `needs` may mean needsOf left out an unknown leading ask kind, so step and retry asks stay across it unless
+        // an explicit ask_pending=false, terminal state or phase exit withdraws them.
+        val omittedNeeds = wire.needsKind == null && wire.askPending != false
+        val clearedFailedStart = if (wire.needsKind != null) {
+            wire.needsKind != "retry"
+        } else {
+            prev.coreProjection && wire.failedStartSuperseded != false
+        }
         val detailActiveDecision = detailAuthoritative && wire.askPending == null &&
             refDecisionOrBlocked(prev.activeAsk) && refHasRound(oldAsks, prev.activeAsk)
         val needsDecisionSameRound = wire.askPending == null && specHeldDecisionRound(prev, wire)
@@ -522,7 +532,6 @@ class TaskDomainSupportStateMachineTest {
         }
         val clearedDecision = clearedAsk ||
             (detailAuthoritative && !refDecisionOrBlocked(prev.activeAsk) && summaryNeeds != "decision")
-        val needsKindChanged = oldKind != null && wire.needsKind != oldKind
         val taskAskWithdrawn = !(detailActiveDecision || needsDecisionSameRound) && (
             wire.askPending == false || (wire.askPending == null && askPendingKnown)
             )
@@ -532,8 +541,13 @@ class TaskDomainSupportStateMachineTest {
         }
         val preserveViewNeeds = effectiveSummaryNeeds != null
         val nextAsks = when {
-            taskAskWithdrawn && !preserveViewNeeds -> null
-            needsKindChanged && wire.needsKind == null && !detailActiveDecision -> null
+            taskAskWithdrawn && !preserveViewNeeds -> if (!omittedNeeds) {
+                null
+            } else {
+                var asks = oldAsks?.filter { it.refStep() || it.refRetry() }?.takeIf { it.isNotEmpty() }
+                if (clearedFailedStart) asks = asks.refWithoutParentRetry()
+                asks
+            }
             else -> {
                 var asks = oldAsks
                 if (clearedFailedStart) asks = asks.refWithoutParentRetry()
@@ -546,7 +560,7 @@ class TaskDomainSupportStateMachineTest {
                             keepSameRound, prev.activeAsk,
                         )
                     }?.takeIf { it.isNotEmpty() }
-                } else {
+                } else if (summaryNeeds != null) {
                     asks = asks?.filterNot { it.refStep() || it.refRetry() }?.takeIf { it.isNotEmpty() }
                 }
                 if (taskAskWithdrawn && preserveViewNeeds) {
@@ -556,7 +570,8 @@ class TaskDomainSupportStateMachineTest {
             }
         }
         val nextAsk = if (clearedAsk) null else prev.activeAsk
-        val withdrawnViewAsks = summaryNeeds == null && nextAsks == null && nextAsk == null && !oldAsks.isNullOrEmpty()
+        val withdrawnViewAsks = summaryNeeds == null && nextAsk == null && !oldAsks.isNullOrEmpty() &&
+            (nextAsks == null || nextAsks.size < oldAsks.size)
         val detailNeedsFallback = detailActiveDecision && summaryNeeds == null
         val hubNeedsKnown = wire.askPending != null || prev.askPending != null || askPendingObserved
         val nextNeedsKind = when {
@@ -614,9 +629,21 @@ class TaskDomainSupportStateMachineTest {
             observedAskPending || prev.needsKind != null
         val rawView = detail.view
         val cachedAsks = if (rawView != null) rawView.asks else prev.viewAsks
+        val detailNeedsOmitted = !detail.needsKeyPresent
+        val detailAskWithdrawn = detail.askPendingKeyPresent && detail.askPending == false
         val keptAsks = if (prev.coreProjection && rawView == null) {
             cachedAsks?.filter { ask ->
-                refKeptByDetail(ask, detail.phase, detailKind, detailSince, prev.needsKind, detail.ask, authoritative)
+                refKeptByDetail(
+                    ask,
+                    detail.phase,
+                    detailKind,
+                    detailSince,
+                    prev.needsKind,
+                    detail.ask,
+                    authoritative,
+                    needsOmitted = detailNeedsOmitted,
+                    askWithdrawn = detailAskWithdrawn,
+                )
             }?.takeIf { it.isNotEmpty() }
         } else {
             cachedAsks
@@ -664,7 +691,8 @@ class TaskDomainSupportStateMachineTest {
         }
         val clearViewSince = rawView == null && detailViewSince == null && detailKind == null &&
             merged.phase == CoreTaskPhase.NeedsYou && merged.activeAsk == null &&
-            merged.viewAsks.isNullOrEmpty() && !prev.viewAsks.isNullOrEmpty()
+            !prev.viewAsks.isNullOrEmpty() &&
+            (merged.viewAsks == null || merged.viewAsks.size < prev.viewAsks.size)
         return merged.copy(
             viewSince = when {
                 detailViewSince != null -> detailViewSince
@@ -784,6 +812,7 @@ class TaskDomainSupportStateMachineTest {
         var authoritativeNarrowWithdrawal = 0
         var authoritativeDetailWithdrawal = 0
         var authoritativeViewReplace = 0
+        var omittedNeedsStepKept = 0
         var phaseLeaveNarrow = 0
         var phaseLeaveDetail = 0
         var leaveWorking = 0
@@ -1256,8 +1285,27 @@ class TaskDomainSupportStateMachineTest {
         if (summaryNeeds == null && wire.askPending == null && !unknownOmission &&
             (before.askPending != null || before.needsKind != null)
         ) {
-            if (merged.view?.asks != null) fail(ctx, "authoritative needs omission kept asks ${merged.view?.asks}")
+            val surviving = merged.view?.asks.orEmpty()
+            val activeFailedAttested = before.coreProjection && wire.failedStartSuperseded == false
+            if (before.askPending != null) {
+                // The task's own ask was observed before, so the omitted ask_pending withdraws it; only cached step
+                // asks (and an attested active failed-start retry) survive the unknown-kind needs omission.
+                if (surviving.any { ask ->
+                        !ask.refStep() && !(ask.refRetry() && activeFailedAttested)
+                    }
+                ) {
+                    fail(ctx, "authoritative needs omission kept non-step/retry asks $surviving")
+                }
+            }
             counters.authoritativeNarrowWithdrawal++
+        }
+        if (summaryNeeds == null && wire.askPending != false) {
+            // needsOf omits `needs` for an unknown leading ask kind, so cached step and retry asks must survive an
+            // omitted-needs fold (an ask_pending=true row or a previously modern row included).
+            val surviving = merged.view?.asks.orEmpty()
+            if (beforeAsks.any { (it.refStep() || it.refRetry()) && it in surviving }) {
+                counters.omittedNeedsStepKept++
+            }
         }
         if (summaryNeeds != null) {
             val after = merged.view?.asks.orEmpty()
@@ -1385,7 +1433,17 @@ class TaskDomainSupportStateMachineTest {
             if (!detailAuthoritative) {
                 val expectedKept = if (before.coreProjection) {
                     beforeAsks.filter { ask ->
-                        refKeptByDetail(ask, detail.phase, null, null, previousKind, detail.ask, false)
+                        refKeptByDetail(
+                            ask,
+                            detail.phase,
+                            null,
+                            null,
+                            previousKind,
+                            detail.ask,
+                            false,
+                            needsOmitted = !detail.needsKeyPresent,
+                            askWithdrawn = detail.askPendingKeyPresent && detail.askPending == false,
+                        )
                     }.takeIf { it.isNotEmpty() }
                 } else {
                     before.viewAsks
@@ -1396,11 +1454,23 @@ class TaskDomainSupportStateMachineTest {
                 if (beforeAsks.isNotEmpty()) counters.legacyAmbiguousDetail++
             } else {
                 val surviving = merged.view?.asks.orEmpty()
-                if (surviving.any { it.refStep() || it.refRetry() || it.refParentRun() }) {
-                    fail(ctx, "authoritative detail omission kept view-level asks $surviving")
-                }
-                if (surviving.any { !refSameRound(it, detail.ask) }) {
-                    fail(ctx, "authoritative detail omission kept stale parent ask $surviving")
+                val explicitWithdrawal = detail.needsKeyPresent ||
+                    (detail.askPendingKeyPresent && detail.askPending == false)
+                if (explicitWithdrawal) {
+                    if (surviving.any { it.refStep() || it.refRetry() || it.refParentRun() }) {
+                        fail(ctx, "authoritative detail withdrawal kept view-level asks $surviving")
+                    }
+                    if (surviving.any { !refSameRound(it, detail.ask) }) {
+                        fail(ctx, "authoritative detail withdrawal kept stale parent ask $surviving")
+                    }
+                } else {
+                    // `needs` omitted on a modern detail may mean an unknown leading ask kind: cached step and retry
+                    // asks stay; parent asks still follow the detail's own round.
+                    if (surviving.any { !it.refStep() && !it.refRetry() && !refSameRound(it, detail.ask) }) {
+                        fail(ctx, "authoritative detail omission kept unresolved asks $surviving")
+                    }
+                    val candidates = beforeAsks.filter { it.refStep() || it.refRetry() }
+                    if (candidates.any { it in surviving }) counters.omittedNeedsStepKept++
                 }
                 if (detail.askPendingKeyPresent && detail.askPending == false && merged.view?.asks != null) {
                     fail(ctx, "explicit ask_pending=false detail kept asks ${merged.view?.asks}")
@@ -1553,6 +1623,7 @@ class TaskDomainSupportStateMachineTest {
         assertTrue("legacy ambiguous narrow omission", counters.legacyAmbiguousNarrow > 0)
         assertTrue("legacy ambiguous detail omission", counters.legacyAmbiguousDetail > 0)
         assertTrue("authoritative narrow withdrawal", counters.authoritativeNarrowWithdrawal > 0)
+        assertTrue("omitted needs keeps step/retry asks", counters.omittedNeedsStepKept > 0)
         assertTrue("authoritative detail withdrawal", counters.authoritativeDetailWithdrawal > 0)
         assertTrue("authoritative view replacement", counters.authoritativeViewReplace > 0)
         assertTrue("phase leave narrow", counters.phaseLeaveNarrow > 0)
@@ -1648,9 +1719,10 @@ class TaskDomainSupportStateMachineTest {
             needsSince = t0,
         ).toRaw()
 
-        // MODERN -> legacy narrow omission: asks, leading need and confirmed timestamp withdraw; modern return recovers.
+        // MODERN -> legacy narrow omission: the cached step retry ask survives the unknown-kind needs omission while
+        // the parent retry ask and confirmed timestamp withdraw so a modern return recovers through one bounded read.
         val downgradedNarrow = legacyNarrow.mergeInto(modernRow(), OWNER)
-        assertNull(downgradedNarrow.view?.asks)
+        assertEquals(listOf(asks[1]), downgradedNarrow.view?.asks)
         assertNull(downgradedNarrow.needs)
         assertNull(downgradedNarrow.view?.since)
         assertTrue(modernWire.needsBoundedDetail(downgradedNarrow, detailed = true))
@@ -1660,9 +1732,9 @@ class TaskDomainSupportStateMachineTest {
         assertFalse(modernWire.needsBoundedDetail(recoveredNarrow, detailed = true))
         assertFalse(modernWire.needsBoundedDetail(modernWire.mergeInto(recoveredNarrow, OWNER), detailed = true))
 
-        // MODERN -> legacy direct detail omission: same withdrawal, then one bounded recovery read and zero spin.
+        // MODERN -> legacy direct detail omission: the same step retry retention, then one bounded recovery read.
         val downgradedDetail = requireNotNull(mergeCoreTaskDetail(modernRow(), legacyDetail, OWNER))
-        assertNull(downgradedDetail.view?.asks)
+        assertEquals(listOf(asks[1]), downgradedDetail.view?.asks)
         assertNull(downgradedDetail.needs)
         assertNull(downgradedDetail.view?.since)
         assertTrue(modernWire.needsBoundedDetail(downgradedDetail, detailed = true))
@@ -1674,13 +1746,95 @@ class TaskDomainSupportStateMachineTest {
         // A Core-only detail without view confirms the round timestamp and still settles to zero spin.
         assertTrue(modernWire.needsBoundedDetail(downgradedDetail, detailed = true))
         val coreRecovered = requireNotNull(mergeCoreTaskDetail(downgradedDetail, coreDetail, OWNER))
-        assertNull(coreRecovered.view?.asks)
+        assertEquals(listOf(asks[1]), coreRecovered.view?.asks)
         assertEquals(t0, coreRecovered.view?.since)
         assertFalse(modernWire.needsBoundedDetail(coreRecovered, detailed = true))
         assertFalse(modernWire.needsBoundedDetail(modernWire.mergeInto(coreRecovered, OWNER), detailed = true))
     }
 
     private fun raw(json: String) = JsonCodec.parseToJsonElement(json).jsonObject
+
+    @Test fun witnessUnknownLeadingKindOmittedNeedsPreservesStepAndRetryAsksAcrossSummaryAndDetail() {
+        val r1 = "2026-12-30T05:00:00Z"
+        val parentRetryAsk = parentRetry(FAILED_AT)
+        val stepRetryAsk = stepRetry("s1", STEP_FAILED_AT)
+        val stepDecisionAsk = stepDecision("s2", r1)
+        val row = materialize(
+            SpecState(
+                modernObserved = true,
+                phase = CoreTaskPhase.NeedsYou,
+                needsKind = "decision",
+                needsSince = r1,
+                askPending = false,
+                viewAsks = listOf(parentRetryAsk, stepRetryAsk, stepDecisionAsk),
+                viewSince = r1,
+                failedStartActive = true,
+                failedStartSuperseded = false,
+                itemType = "task",
+            ),
+        )
+        // `needsOf` leaves `needs` out when the leading ask kind is unknown, even with `ask_pending` present; cached
+        // step asks stay. The attested active failed start also keeps its parent retry ask.
+        val activeOmitted = CoreTaskRowWire(
+            id = TASK_ID,
+            title = TASK_TITLE,
+            phase = CoreTaskPhase.NeedsYou,
+            updatedAt = UPDATED,
+            askPending = true,
+            failedStartSuperseded = false,
+        ).mergeInto(row, OWNER)
+        assertEquals(listOf(parentRetryAsk, stepRetryAsk, stepDecisionAsk), activeOmitted.view?.asks)
+        assertEquals(false, activeOmitted.failedStartSuperseded)
+        assertNull(activeOmitted.needs)
+
+        // Without an attested failed start the parent retry ask withdraws with the failed start, while the cached
+        // step asks stay through the omitted needs.
+        val omitted = CoreTaskRowWire(
+            id = TASK_ID,
+            title = TASK_TITLE,
+            phase = CoreTaskPhase.NeedsYou,
+            updatedAt = UPDATED,
+            askPending = true,
+        ).mergeInto(row, OWNER)
+        assertEquals(listOf(stepRetryAsk, stepDecisionAsk), omitted.view?.asks)
+        assertNull(omitted.failedStartSuperseded)
+
+        // An explicit ask_pending=false remains an authoritative withdrawal of every cached ask.
+        val explicitWithdrawal = CoreTaskRowWire(
+            id = TASK_ID,
+            title = TASK_TITLE,
+            phase = CoreTaskPhase.NeedsYou,
+            updatedAt = UPDATED,
+            askPending = false,
+        ).mergeInto(row, OWNER)
+        assertNull(explicitWithdrawal.view?.asks)
+
+        // Core detail fold: omitted `needs` with `ask_pending` present keeps the step asks, and step authority still
+        // evicts a resolved step while keeping an open one.
+        val detailRaw = raw(
+            """{"id":"$TASK_ID","title":"$TASK_TITLE","phase":"needs_you","updated_at":"$UPDATED","ask_pending":true,"origin":"$OWNER","agents":[]}""",
+        )
+        val detailed = requireNotNull(mergeCoreTaskDetail(row, detailRaw, OWNER))
+        assertEquals(listOf(stepRetryAsk, stepDecisionAsk), detailed.view?.asks)
+        val resolvedDecision = mapOf(
+            "s2" to CoreStepAskAuthority(
+                parentId = TASK_ID,
+                phase = CoreTaskPhase.Working,
+                modernObserved = true,
+            ),
+        )
+        val reconciled = requireNotNull(mergeCoreTaskDetail(row, detailRaw, OWNER, resolvedDecision))
+        assertEquals(listOf(stepRetryAsk), reconciled.view?.asks)
+
+        // Leaving Needs you still clears every cached step and retry ask.
+        val left = CoreTaskRowWire(
+            id = TASK_ID,
+            title = TASK_TITLE,
+            phase = CoreTaskPhase.Working,
+            updatedAt = UPDATED,
+        ).mergeInto(activeOmitted, OWNER)
+        assertNull(left.view?.asks)
+    }
 
     @Test fun witnessLegacyAmbiguousOmissionKeepsStepRetryRunAsksAndAuthoritativeWithdrawalClears() {
         val asks = listOf(

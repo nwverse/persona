@@ -1251,35 +1251,27 @@ class HttpTasksApiStepAuthorityTest {
         }
     }
 
-    @Test fun managerRollbackToPre39005KeepsStepParentAndLiveAskThroughListAndDetail() = runBlocking {
+    @Test fun modernSeenAtUndoKeepsPartOfAuthorityAndPromotedStepClearsStaleParentAndAsk() = runBlocking {
         val stepAsk = ownerAskJson("step:$step/todo:decision@$r1", "decision", r1)
         val modernSeenParent = "2026-12-31T04:05:00Z"
         val modernSeenStep = "2026-12-31T04:06:00Z"
-        var phase = "modern"
-        var parentDetailCalls = 0
-        fun parentDetail(): String = when (phase) {
-            "modern" -> parentCoreDetail(manager = "m1")
-            else ->
-                """{"task":{"id":"$parent","manager":"m1","title":"Parent","phase":"needs_you","updated_at":"$updatedAt","origin":"conv_main","ask_pending":false,"needs":{"kind":"decision","since":"$r1"},"seen_at":"$modernSeenParent"}}"""
-        }
-        fun stepDetail(updatedAtValue: String): String = when (phase) {
-            "modern" -> stepRow(id = step, partOf = parent, updatedAt = updatedAtValue, manager = "m1")
-            "rollback" ->
-                """{"id":"$step","manager":"m1","title":"Step","phase":"needs_you","updated_at":"$updatedAtValue","ask_pending":false,"needs":{"kind":"decision","since":"$r1"},"seen_at":"$modernSeenStep"}"""
-            else -> stepRow(id = step, partOf = null, updatedAt = updatedAtValue, seenAt = modernSeenStep, manager = "m1")
-        }
+        var phase = "seed"
         val (server, _) = testServer { request ->
             when {
                 route(request) == "/api/v1/tasks/$parent" && request.method == "GET" -> {
-                    parentDetailCalls++
-                    if (parentDetailCalls == 1) {
+                    if (phase == "seed") {
                         json(parentViewDetail(listOf(stepAsk), manager = "m1"))
                     } else {
-                        json(parentDetail())
+                        json(parentCoreDetail(manager = "m1"))
                     }
                 }
                 route(request) == "/api/v1/tasks/$step" -> json(
-                    """{"task":${stepDetail(if (phase == "rollback") "2026-12-31T04:20:00Z" else r2)}}""",
+                    """{"task":${stepRow(
+                        id = step,
+                        partOf = if (phase == "modern") parent else null,
+                        updatedAt = if (phase == "modern") "2026-12-31T04:10:00Z" else "2026-12-31T04:20:00Z",
+                        manager = "m1",
+                    )}}""",
                 )
                 route(request) == "/api/v1/tasks" && isClosed(request) -> json("""{"tasks":[]}""", ownerRows = true)
                 route(request) == "/api/v1/tasks" -> {
@@ -1294,19 +1286,11 @@ class HttpTasksApiStepAuthorityTest {
                                 manager = "m1",
                             ),
                         )
-                        "rollback" -> listOf(
+                        else -> listOf(
+                            // Got it / Undo legitimately clears `seen_at` on a current manager, and the promoted step
+                            // omits `part_of`; this page carries no #39005 evidence of its own.
                             parentRow(manager = "m1"),
                             stepRow(id = step, partOf = null, updatedAt = "2026-12-31T04:20:00Z", manager = "m1"),
-                        )
-                        else -> listOf(
-                            parentRow(seenAt = modernSeenParent, manager = "m1"),
-                            stepRow(
-                                id = step,
-                                partOf = null,
-                                updatedAt = "2026-12-31T04:30:00Z",
-                                seenAt = modernSeenStep,
-                                manager = "m1",
-                            ),
                         )
                     }
                     json("""{"tasks":[${rows.joinToString(",")}]}""", ownerRows = true)
@@ -1318,32 +1302,31 @@ class HttpTasksApiStepAuthorityTest {
         server.use {
             val api = apiFor(it)
             assertEquals(1, api.todo(parent)?.view?.asks?.size)
+            phase = "modern"
             val modern = api.todoList()
             assertEquals(
                 listOf("step:$step/todo:decision@$r1"),
                 modern.todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id },
             )
             assertEquals(parent, modern.todos.first { row -> row.id == step }.partOf)
-            phase = "rollback"
-            val rolledBack = api.todoList()
+            // Undo clears seen_at on every m1 row so the page has no other #39005 evidence. The list still keeps the
+            // known parent (an unevidenced omission proves nothing), and the manager keeps its detail part_of
+            // authority because an unread transition is not rollback proof.
+            phase = "undo"
+            val undoTodos = api.todoList()
             assertEquals(
                 listOf("step:$step/todo:decision@$r1"),
-                rolledBack.todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id },
+                undoTodos.todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id },
             )
-            assertEquals(parent, rolledBack.todos.first { row -> row.id == step }.partOf)
-            assertEquals(parent, api.todo(step)?.partOf)
-            val parentAfterRollback = api.todo(parent)
-            assertEquals(listOf("step:$step/todo:decision@$r1"), parentAfterRollback?.view?.asks?.map { ask -> ask.id })
-            assertEquals(parent, api.todo(step)?.partOf)
-            // Recovery: m1 sends #39005 fields again, so its omitted part_of becomes authoritative and evicts the ask.
-            phase = "recovered"
-            val recovered = api.todoList()
-            assertNull(recovered.todos.first { row -> row.id == step }.partOf)
-            assertNull(recovered.todos.first { row -> row.id == parent }.view?.asks)
+            // Undo cleared seen_at, so the bounded detail read confirming the mark keeps m1's part_of authority and
+            // clears the promoted step's stale parent instead of treating its omission as an old-hub row.
+            assertNull(undoTodos.todos.first { row -> row.id == step }.partOf)
+            assertNull(api.todo(step)?.partOf)
+            assertNull(api.todo(parent)?.view?.asks)
         }
     }
 
-    @Test fun pre38669DetailAndMixedModernListRevokeManagerPartOfAuthority() = runBlocking {
+    @Test fun mixedModernListSeenAtUndoKeepsPartOfAuthorityAndPromotionClearsParentAndAsk() = runBlocking {
         val stepAsk = ownerAskJson("step:$step/todo:decision@$r1", "decision", r1)
         val modernSeenParent = "2026-12-31T04:05:00Z"
         val modernSeenStep = "2026-12-31T04:06:00Z"
@@ -1362,10 +1345,13 @@ class HttpTasksApiStepAuthorityTest {
                     }
                 }
                 route(request) == "/api/v1/tasks/$step" -> json(
-                    """{"task":${stepRow(id = step, partOf = if (phase == "modern") parent else null, updatedAt = "2026-12-31T04:20:00Z", seenAt = modernSeenStep, manager = "m1")}}""",
-                )
-                route(request) == "/api/v1/tasks/todo_pre38669" -> json(
-                    """{"task":{"id":"todo_pre38669","title":"Old","phase":"needs_you","updated_at":"$updatedAt","manager":"m1","ask":{"outcome":"decide","verdict":"Choose","asked_at":"$r1","question":"Continue?"}}}""",
+                    """{"task":${stepRow(
+                        id = step,
+                        partOf = if (phase == "modern") parent else null,
+                        updatedAt = if (phase == "modern") "2026-12-31T04:10:00Z" else "2026-12-31T04:20:00Z",
+                        seenAt = modernSeenStep,
+                        manager = "m1",
+                    )}}""",
                 )
                 route(request) == "/api/v1/tasks" && isClosed(request) -> json("""{"tasks":[]}""", ownerRows = true)
                 route(request) == "/api/v1/tasks" -> {
@@ -1380,15 +1366,13 @@ class HttpTasksApiStepAuthorityTest {
                                 manager = "m1",
                             ),
                         )
-                        "mixed" -> listOf(
+                        else -> listOf(
+                            // m1's rows lost seen_at (Undo) while m2's row still carries evidence; m1's page-local
+                            // evidence is empty so the list keeps the known parent without revoking detail authority.
                             parentRow(manager = "m1"),
                             stepRow(id = step, partOf = null, updatedAt = "2026-12-31T04:20:00Z", manager = "m1"),
                             pre38669Sibling,
                             otherModern,
-                        )
-                        else -> listOf(
-                            parentRow(manager = "m1"),
-                            stepRow(id = step, partOf = null, updatedAt = "2026-12-31T04:20:00Z", manager = "m1"),
                         )
                     }
                     json("""{"tasks":[${rows.joinToString(",")}]}""", ownerRows = true)
@@ -1407,31 +1391,113 @@ class HttpTasksApiStepAuthorityTest {
                 modern.todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id },
             )
             assertEquals(parent, modern.todos.first { row -> row.id == step }.partOf)
-            // The mixed non-federated list drops m1's seen_at after the modern cache had it, revoking m1's detail
-            // authority; the askless Needs-you sibling is not itself rollback proof.
             phase = "mixed"
             val mixed = api.todoList()
             assertEquals(
                 listOf("step:$step/todo:decision@$r1"),
                 mixed.todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id },
             )
-            assertEquals(parent, mixed.todos.first { row -> row.id == step }.partOf)
-            assertEquals(parent, api.todo(step)?.partOf)
-            assertEquals(
-                listOf("step:$step/todo:decision@$r1"),
-                api.todo(parent)?.view?.asks?.map { ask -> ask.id },
-            )
-            // Re-prove #39005 on m1's modern list, then a direct pre-#38669 detail from m1 (an ask object without
-            // ask_pending or needs) revokes it again.
+            // m2's evidence never authorizes m1's omitted part_of, and m1's seen_at Undo never revokes m1's detail
+            // authority: the bounded detail confirming Undo treats the promoted step's omitted part_of as
+            // authoritative and clears the stale parent, then the former parent's ask is evicted.
+            assertNull(mixed.todos.first { row -> row.id == step }.partOf)
+            assertNull(api.todo(step)?.partOf)
+            assertNull(api.todo(parent)?.view?.asks)
+        }
+    }
+
+    @Test fun pre38669DetailRevokesManagerPartOfAuthorityAndRollbackKeepsKnownParentUntilReProved() = runBlocking {
+        val stepAsk = ownerAskJson("step:$step/todo:decision@$r1", "decision", r1)
+        val modernSeen = "2026-12-31T04:05:00Z"
+        var phase = "seed"
+        val (server, _) = testServer { request ->
+            when {
+                route(request) == "/api/v1/tasks/$parent" && request.method == "GET" -> {
+                    if (phase == "seed") {
+                        json(parentViewDetail(listOf(stepAsk), manager = "m1"))
+                    } else {
+                        json(parentCoreDetail(manager = "m1"))
+                    }
+                }
+                route(request) == "/api/v1/tasks/$step" -> json(
+                    """{"task":${stepRow(
+                        id = step,
+                        partOf = if (phase == "modern") parent else null,
+                        updatedAt = when (phase) {
+                            "modern" -> "2026-12-31T04:10:00Z"
+                            "rollback" -> "2026-12-31T04:20:00Z"
+                            else -> "2026-12-31T04:50:00Z"
+                        },
+                        seenAt = modernSeen,
+                        manager = "m1",
+                    )}}""",
+                )
+                route(request) == "/api/v1/tasks/todo_pre38669" -> json(
+                    """{"task":{"id":"todo_pre38669","title":"Old","phase":"needs_you","updated_at":"$updatedAt","manager":"m1","ask":{"outcome":"decide","verdict":"Choose","asked_at":"$r1","question":"Continue?"}}}""",
+                )
+                route(request) == "/api/v1/tasks" && isClosed(request) -> json("""{"tasks":[]}""", ownerRows = true)
+                route(request) == "/api/v1/tasks" -> {
+                    val rows = when (phase) {
+                        "modern" -> listOf(
+                            parentRow(seenAt = modernSeen, manager = "m1"),
+                            stepRow(
+                                id = step,
+                                partOf = parent,
+                                updatedAt = "2026-12-31T04:10:00Z",
+                                seenAt = modernSeen,
+                                manager = "m1",
+                            ),
+                        )
+                        "reproved" -> listOf(
+                            parentRow(id = parent, seenAt = modernSeen, manager = "m1"),
+                            stepRow(
+                                id = step,
+                                partOf = parent,
+                                updatedAt = "2026-12-31T04:30:00Z",
+                                seenAt = modernSeen,
+                                manager = "m1",
+                            ),
+                        )
+                        else -> listOf(
+                            parentRow(manager = "m1"),
+                            stepRow(id = step, partOf = null, updatedAt = "2026-12-31T04:20:00Z", manager = "m1"),
+                        )
+                    }
+                    json("""{"tasks":[${rows.joinToString(",")}]}""", ownerRows = true)
+                }
+                route(request) == "/api/v1/modules/personal-todos/items" -> json("""{"items":[]}""")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it)
+            assertEquals(1, api.todo(parent)?.view?.asks?.size)
             phase = "modern"
-            assertEquals(parent, api.todoList().todos.first { row -> row.id == step }.partOf)
-            api.todo("todo_pre38669")
-            phase = "mixed"
+            val modern = api.todoList()
+            assertEquals(parent, modern.todos.first { row -> row.id == step }.partOf)
+            // A positive pre-#38669 old-channel signal (an explicit ask object omitting ask_pending and needs)
+            // revokes m1's detail part_of authority.
+            assertEquals("todo_pre38669", api.todo("todo_pre38669")?.id)
+            phase = "rollback"
+            val rolledBack = api.todoList()
+            assertEquals(
+                listOf("step:$step/todo:decision@$r1"),
+                rolledBack.todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id },
+            )
+            assertEquals(parent, rolledBack.todos.first { row -> row.id == step }.partOf)
+            // While authority is revoked, an omitted part_of on the direct detail proves nothing: the known parent
+            // and the live former-parent ask stay.
             assertEquals(parent, api.todo(step)?.partOf)
             assertEquals(
                 listOf("step:$step/todo:decision@$r1"),
                 api.todo(parent)?.view?.asks?.map { ask -> ask.id },
             )
+            // A current #39005 list re-proves m1's authority; the bounded detail for the promoted step then treats
+            // its omitted part_of as authoritative, clearing the stale parent and its ask.
+            phase = "reproved"
+            assertNull(api.todoList().todos.first { row -> row.id == step }.partOf)
+            assertNull(api.todo(step)?.partOf)
+            assertNull(api.todo(parent)?.view?.asks)
         }
     }
 
@@ -1646,7 +1712,7 @@ class HttpTasksApiStepAuthorityTest {
         }
     }
 
-    @Test fun activeCursorPageRollbackEvidenceDoesNotLeakToLaterPage() = runBlocking {
+    @Test fun laterCursorPageSeenAtUndoDoesNotRevokePartOfAuthorityOrLeakEvidence() = runBlocking {
         val stepAsk = ownerAskJson("step:$step/todo:decision@$r1", "decision", r1)
         val modernSeenParent = "2026-12-31T04:05:00Z"
         val modernSeenStep = "2026-12-31T04:06:00Z"
@@ -1661,7 +1727,13 @@ class HttpTasksApiStepAuthorityTest {
                     }
                 }
                 route(request) == "/api/v1/tasks/$step" -> json(
-                    """{"task":{"id":"$step","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2026-12-31T04:30:00Z","ask_pending":false,"needs":{"kind":"decision","since":"$r1"}}}""",
+                    """{"task":${stepRow(
+                        id = step,
+                        partOf = null,
+                        updatedAt = "2026-12-31T04:30:00Z",
+                        seenAt = modernSeenStep,
+                        manager = "m1",
+                    )}}""",
                 )
                 route(request) == "/api/v1/tasks" && isClosed(request) -> json("""{"tasks":[]}""", ownerRows = true)
                 route(request) == "/api/v1/tasks" -> when (request.requestUrl?.queryParameter("cursor")) {
@@ -1682,6 +1754,7 @@ class HttpTasksApiStepAuthorityTest {
                         )
                     }
                     "page2" -> {
+                        // Got it / Undo on the later cursor page clears seen_at; this page has no #39005 evidence.
                         val rows = listOf(
                             parentRow(manager = "m1"),
                             stepRow(
@@ -1702,20 +1775,18 @@ class HttpTasksApiStepAuthorityTest {
         server.use {
             val api = apiFor(it)
             assertEquals(1, api.todo(parent)?.view?.asks?.size)
-            phase = "rollback"
-            val rolledBack = api.todoList()
-            assertEquals(parent, rolledBack.todos.first { row -> row.id == step }.partOf)
+            phase = "undo"
+            val listed = api.todoList()
+            // Page 1's evidence is response-local and must not authorize page 2's omitted part_of, so the list keeps
+            // the known parent and live step ask. Page 2's cleared seen_at is not rollback proof either, so m1 keeps
+            // its detail part_of authority and the later promoted step detail clears the parent and evicts the ask.
+            assertEquals(parent, listed.todos.first { row -> row.id == step }.partOf)
             assertEquals(
                 listOf("step:$step/todo:decision@$r1"),
-                rolledBack.todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id },
+                listed.todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id },
             )
-            // Page 2 dropping seen_at after page 1's evidence revokes m1's detail authority, so a later detail
-            // omitting part_of keeps the known parent and the live step ask.
-            assertEquals(parent, api.todo(step)?.partOf)
-            assertEquals(
-                listOf("step:$step/todo:decision@$r1"),
-                api.todo(parent)?.view?.asks?.map { ask -> ask.id },
-            )
+            assertNull(api.todo(step)?.partOf)
+            assertNull(api.todo(parent)?.view?.asks)
         }
     }
 

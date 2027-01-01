@@ -2085,7 +2085,9 @@ class TaskDomainSupportTest {
             updatedAt = decisionUpdatedAt,
         ).mergeInto(detailed, "assistant")
         assertNull(ended.needs)
-        assertNull(ended.view?.asks)
+        // An omitted `needs` may be needsOf leaving out an unknown leading ask kind, so the step ask stays until its
+        // own step authority or a phase exit withdraws it.
+        assertEquals(listOf(stepAsk), ended.view?.asks)
 
         val working = CoreTaskRowWire(
             id = "todo_ad1",
@@ -3533,9 +3535,11 @@ class TaskDomainSupportTest {
             origin = "main",
         )
 
-        // An older hub omits needs and ask_pending; a modern row withdraws the asks, needs and confirmed timestamp.
+        // An older hub omits needs and ask_pending; the modern row keeps its cached step retry ask (needsOf leaves
+        // `needs` out for an unknown leading ask kind) and withdraws the confirmed timestamp for one bounded detail
+        // recovery read, while the cleared failed start drops the parent retry ask.
         val withdrawn = omitWire.mergeInto(row, "assistant")
-        assertNull(withdrawn.view?.asks)
+        assertEquals(listOf(asks[1]), withdrawn.view?.asks)
         assertNull(withdrawn.needs)
         assertNull(withdrawn.view?.since)
         assertEquals(false, withdrawn.askPending)
@@ -3569,9 +3573,10 @@ class TaskDomainSupportTest {
             """.trimIndent(),
         )
 
-        // An older-hub detail omitting needs, ask_pending and view withdraws the asks and their timestamp.
+        // An older-hub detail omitting needs, ask_pending and view keeps the step retry ask, clears the parent retry
+        // ask with the failed start, and drops the confirmed timestamp for one bounded recovery read.
         val withdrawn = requireNotNull(mergeCoreTaskDetail(row, legacyDetailRaw, "assistant"))
-        assertNull(withdrawn.view?.asks)
+        assertEquals(listOf(asks[1]), withdrawn.view?.asks)
         assertNull(withdrawn.needs)
         assertNull(withdrawn.view?.since)
 
@@ -3589,7 +3594,7 @@ class TaskDomainSupportTest {
     @Test fun modernNeedsWithoutSinceRecoversOnceAndDedupes() {
         val updatedAt = "2026-12-30T04:00:00Z"
         val t0 = "2026-12-30T08:00:00Z"
-        val (row, _) = modernRetryRow(updatedAt, t0)
+        val (row, asks) = modernRetryRow(updatedAt, t0)
         val withdrawn = CoreTaskRowWire(
             id = "todo_modern_retry",
             title = "Deploy release",
@@ -3597,7 +3602,7 @@ class TaskDomainSupportTest {
             updatedAt = updatedAt,
             origin = "main",
         ).mergeInto(row, "assistant")
-        assertNull(withdrawn.view?.asks)
+        assertEquals(listOf(asks[1]), withdrawn.view?.asks)
         assertNull(withdrawn.view?.since)
 
         // A modern return whose leading need has no since still triggers exactly one bounded detail read.
@@ -3637,7 +3642,7 @@ class TaskDomainSupportTest {
     @Test fun modernCoreOnlyDetailConfirmsSinceAndDedupesWithoutView() {
         val updatedAt = "2026-12-30T04:00:00Z"
         val t0 = "2026-12-30T08:00:00Z"
-        val (row, _) = modernRetryRow(updatedAt, t0)
+        val (row, asks) = modernRetryRow(updatedAt, t0)
         val withdrawn = CoreTaskRowWire(
             id = "todo_modern_retry",
             title = "Deploy release",
@@ -3647,7 +3652,8 @@ class TaskDomainSupportTest {
         ).mergeInto(row, "assistant")
         assertNull(withdrawn.view?.since)
 
-        // A Core-only detail without view confirms the Retry round's timestamp through detailViewSince.
+        // A Core-only detail without view confirms the Retry round's timestamp through detailViewSince while the
+        // cached step retry ask stays across the omitted needs.
         val detailRaw = raw(
             """
             {
@@ -3660,7 +3666,7 @@ class TaskDomainSupportTest {
         val detailed = requireNotNull(mergeCoreTaskDetail(withdrawn, detailRaw, "assistant"))
         assertEquals(CoreTaskNeedsKind.Retry, detailed.needs?.kind)
         assertEquals(t0, detailed.view?.since)
-        assertNull(detailed.view?.asks)
+        assertEquals(listOf(asks[1]), detailed.view?.asks)
         val modern = modernRetryWire(updatedAt, t0)
         assertFalse(modern.needsBoundedDetail(detailed, detailed = true))
         val repeated = modern.mergeInto(detailed, "assistant")
@@ -3757,12 +3763,19 @@ class TaskDomainSupportTest {
         val narrowRepeated = narrowWire.mergeInto(narrow, "assistant", stepStates = stepStates)
         assertEquals(listOf(openStepAsk), narrowRepeated.view?.asks)
 
-        // When the parent previously cached its own leading need, its authoritative detail omission withdraws the
-        // asks; step authority only filters what the parent kept and never resurrects a withdrawn step ask.
+        // When the parent previously cached its own leading need, an omitted `needs` still preserves cached step
+        // asks; step authority then evicts the resolved round and keeps the open secondary step, and never resurrects
+        // an ask an explicit withdrawal removed.
         val withParentNeeds = previousRow(CoreTaskNeeds(CoreTaskNeedsKind.Decision, r1))
-        assertNull(requireNotNull(mergeCoreTaskDetail(withParentNeeds, detailRaw, "assistant", stepStates)).view?.asks)
-        // Without step authority the legacy rules are unchanged: the detail omission drops the step list.
-        assertNull(requireNotNull(mergeCoreTaskDetail(withParentNeeds, detailRaw, "assistant")).view?.asks)
+        assertEquals(
+            listOf(openStepAsk),
+            requireNotNull(mergeCoreTaskDetail(withParentNeeds, detailRaw, "assistant", stepStates)).view?.asks,
+        )
+        // Without step authority the omitted-needs fold keeps both cached step asks for later reconciliation.
+        assertEquals(
+            listOf(resolvedStepAsk, openStepAsk),
+            requireNotNull(mergeCoreTaskDetail(withParentNeeds, detailRaw, "assistant")).view?.asks,
+        )
     }
 
     @Test fun stepRoundAdvanceAndClosureFenceOutOldRoundsButKeepOpenSecondarySteps() {
@@ -4515,6 +4528,211 @@ class TaskDomainSupportTest {
             modernObserved = { true },
         )
         assertNull(referencedOnly.getValue(promoted).parentId)
+    }
+
+    @Test fun unknownLeadingKindOmittedNeedsPreservesStepAndRetryAsksAcrossSummaryAndDetail() {
+        val updatedAt = "2026-12-31T04:00:00Z"
+        val r1 = "2026-12-31T05:00:00Z"
+        val failedAt = "2026-12-31T08:00:00Z"
+        val parent = "todo_unknown_kind"
+        val stepDecision = OwnerAsk(
+            id = "step:todo_step1/todo:decision@$r1",
+            kind = "decision",
+            home = "todo",
+            round = r1,
+            risk = "open",
+        )
+        val stepRetry = OwnerAsk(
+            id = "step:todo_step2/todo:retry@$r1",
+            kind = "retry",
+            home = "todo",
+            round = r1,
+            risk = "open",
+        )
+        val parentRetry = OwnerAsk(id = "todo:retry@$failedAt", kind = "retry", home = "todo", risk = "safe")
+        fun row(
+            askPending: Boolean? = null,
+            needs: CoreTaskNeeds? = null,
+            asks: List<OwnerAsk> = listOf(stepDecision, stepRetry),
+            failedStartSuperseded: Boolean? = null,
+            startError: String? = null,
+            reason: TodoReason = TodoReason.OwnerDecides,
+            line: TodoLine? = null,
+        ) = Todo(
+            id = parent,
+            title = "Unknown leading ask kind",
+            origin = "conv_main",
+            directionId = "conv_main",
+            effectiveDirectionId = "conv_main",
+            updatedAt = updatedAt,
+            phase = CoreTaskPhase.NeedsYou,
+            askPending = askPending,
+            needs = needs,
+            itemType = "task",
+            startError = startError,
+            failedStartSuperseded = failedStartSuperseded,
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.NeedsYou,
+                reason = reason,
+                line = line,
+                since = r1,
+                asks = asks,
+            ),
+        )
+        // A modern manager omits `needs` when needsOf sees an unknown leading ask kind (summary.go:257), even while
+        // `ask_pending` is true; cached step and retry asks stay open through the omission.
+        val askPendingPresent = CoreTaskRowWire(
+            id = parent,
+            phase = CoreTaskPhase.NeedsYou,
+            updatedAt = updatedAt,
+            askPending = true,
+        ).mergeInto(row(), "assistant")
+        assertEquals(listOf(stepDecision, stepRetry), askPendingPresent.view?.asks)
+        assertNull(askPendingPresent.needs)
+        assertEquals(true, askPendingPresent.askPending)
+
+        // A previously modern row whose next poll omits both needs and ask_pending keeps its cached step asks.
+        val previouslyModern = row(
+            askPending = false,
+            needs = CoreTaskNeeds(CoreTaskNeedsKind.Decision, r1),
+        )
+        val modernOmission = CoreTaskRowWire(
+            id = parent,
+            phase = CoreTaskPhase.NeedsYou,
+            updatedAt = updatedAt,
+        ).mergeInto(previouslyModern, "assistant")
+        assertEquals(listOf(stepDecision, stepRetry), modernOmission.view?.asks)
+        assertNull(modernOmission.needs)
+        assertEquals(false, modernOmission.askPending)
+
+        // An active failed start attested by `failed_start_superseded: false` keeps the parent retry ask through the
+        // omitted-needs poll on both the summary and detail paths.
+        val activeFailed = row(
+            askPending = false,
+            needs = CoreTaskNeeds(CoreTaskNeedsKind.Retry, failedAt),
+            asks = listOf(parentRetry, stepRetry),
+            failedStartSuperseded = false,
+            startError = "Codex paused on Hooks need review",
+            reason = TodoReason.FailedStart,
+            line = TodoLine(key = TodoLineKey.FailedStart.raw),
+        )
+        val activeSummary = CoreTaskRowWire(
+            id = parent,
+            phase = CoreTaskPhase.NeedsYou,
+            updatedAt = updatedAt,
+            failedStartSuperseded = false,
+        ).mergeInto(activeFailed, "assistant")
+        assertEquals(listOf(parentRetry, stepRetry), activeSummary.view?.asks)
+        assertEquals(false, activeSummary.failedStartSuperseded)
+        assertEquals("Codex paused on Hooks need review", activeSummary.startError)
+        assertEquals(TodoReason.FailedStart, activeSummary.view?.reason)
+        assertNull(activeSummary.needs)
+
+        // The Core detail fold keeps cached step and retry asks when `needs` is omitted and `ask_pending` is present
+        // (unknown leading ask kind), or when the retry ask belongs to an attested active failed start.
+        val askPendingDetail = raw(
+            """
+            {
+              "id": "$parent", "title": "Unknown leading ask kind", "phase": "needs_you",
+              "updated_at": "$updatedAt", "ask_pending": true, "origin": "conv_main", "agents": []
+            }
+            """.trimIndent(),
+        )
+        val detailMerged = requireNotNull(
+            mergeCoreTaskDetail(
+                row(askPending = false, needs = CoreTaskNeeds(CoreTaskNeedsKind.Decision, r1)),
+                askPendingDetail,
+                "assistant",
+            ),
+        )
+        assertEquals(listOf(stepDecision, stepRetry), detailMerged.view?.asks)
+        assertNull(detailMerged.needs)
+        assertEquals(true, detailMerged.askPending)
+
+        val activeDetailRaw = raw(
+            """
+            {
+              "id": "$parent", "title": "Unknown leading ask kind", "phase": "needs_you",
+              "updated_at": "$updatedAt", "failed_start_superseded": false,
+              "start_error": "Codex paused on Hooks need review", "origin": "conv_main", "agents": []
+            }
+            """.trimIndent(),
+        )
+        val activeDetail = requireNotNull(mergeCoreTaskDetail(activeFailed, activeDetailRaw, "assistant"))
+        assertEquals(listOf(parentRetry, stepRetry), activeDetail.view?.asks)
+        assertEquals(false, activeDetail.failedStartSuperseded)
+        assertEquals("Codex paused on Hooks need review", activeDetail.startError)
+        assertNull(activeDetail.needs)
+
+        // An explicit `ask_pending: false` or `needs: null` detail stays an authoritative withdrawal of every ask.
+        val explicitFalseDetail = raw(
+            """
+            {
+              "id": "$parent", "title": "Unknown leading ask kind", "phase": "needs_you",
+              "updated_at": "$updatedAt", "ask_pending": false, "origin": "conv_main", "agents": []
+            }
+            """.trimIndent(),
+        )
+        assertNull(
+            requireNotNull(
+                mergeCoreTaskDetail(
+                    row(askPending = true, needs = CoreTaskNeeds(CoreTaskNeedsKind.Decision, r1)),
+                    explicitFalseDetail,
+                    "assistant",
+                ),
+            ).view?.asks,
+        )
+        val explicitNullNeedsDetail = raw(
+            """
+            {
+              "id": "$parent", "title": "Unknown leading ask kind", "phase": "needs_you",
+              "updated_at": "$updatedAt", "needs": null, "ask_pending": true, "origin": "conv_main", "agents": []
+            }
+            """.trimIndent(),
+        )
+        assertNull(
+            requireNotNull(
+                mergeCoreTaskDetail(
+                    row(askPending = true, needs = CoreTaskNeeds(CoreTaskNeedsKind.Decision, r1)),
+                    explicitNullNeedsDetail,
+                    "assistant",
+                ),
+            ).view?.asks,
+        )
+
+        // Step authority still evicts a resolved step ask, keeps the open step ask, and leaving Needs you clears all
+        // cached asks even when `needs` was omitted.
+        val stepStates = mapOf(
+            "todo_step1" to CoreStepAskAuthority(
+                parentId = parent,
+                phase = CoreTaskPhase.NeedsYou,
+                needsKind = "decision",
+                needsSince = r1,
+                askPending = true,
+                modernObserved = true,
+            ),
+            "todo_step2" to CoreStepAskAuthority(
+                parentId = parent,
+                phase = CoreTaskPhase.Done,
+                modernObserved = true,
+            ),
+        )
+        val withAuthority = CoreTaskRowWire(
+            id = parent,
+            phase = CoreTaskPhase.NeedsYou,
+            updatedAt = updatedAt,
+            askPending = true,
+        ).mergeInto(row(), "assistant", stepStates = stepStates)
+        assertEquals(listOf(stepDecision), withAuthority.view?.asks)
+
+        val left = CoreTaskRowWire(
+            id = parent,
+            phase = CoreTaskPhase.Working,
+            updatedAt = updatedAt,
+        ).mergeInto(askPendingPresent, "assistant")
+        assertNull(left.view?.asks)
+        assertNull(left.needs)
     }
 
     @Test fun leadingNonDecisionAskRefreshesSecondaryDecisionRoundWithFrozenUpdatedAt() {
