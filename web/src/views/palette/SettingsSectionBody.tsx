@@ -93,6 +93,7 @@ export interface PaletteSettingsContext {
   /** Optional location snapshot overriding `window.location` when inspecting active Settings scope. */
   location?: { pathname: string; search: string; hash: string } | null;
   controlledScope?: boolean;
+  readOnlySession?: boolean;
 }
 
 interface QuickSettingSpec {
@@ -388,7 +389,7 @@ export function searchPaletteSettings(
     resolveTaskWorkspace(ctx, activeManager),
     assistantFeatures,
     hasDirectionDecisionsWait,
-    { limit: Infinity, hubFeatures: ctx.features, manager: activeManager },
+    { limit: Infinity, hubFeatures: ctx.features, manager: activeManager, readOnlySession: ctx.readOnlySession },
   );
 
   const out: SettingRow[] = [];

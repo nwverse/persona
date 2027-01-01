@@ -661,6 +661,23 @@ describe("Cmd+K Palette settings search & VS Code-style quick toggles", () => {
     expect(firstSettingIdx).toBeGreaterThan(cmdIdx);
   });
 
+  it("filters changelog auto-popup from palette search when read-only or hub_changelog is absent", async () => {
+    await initI18n("en");
+    const query = t("whats-new.auto_popup");
+    expect(searchPaletteSettings(query, { features: ["hub_changelog"] }).rows.map((r) => (r.kind === "setting" ? r.anchor : undefined)))
+      .toContain("changelog-auto-popup");
+    expect(searchPaletteSettings(query, { features: ["hub_changelog"], readOnlySession: true }).rows.map((r) => (r.kind === "setting" ? r.anchor : undefined)))
+      .not.toContain("changelog-auto-popup");
+    expect(searchPaletteSettings(query, { features: [] }).rows.map((r) => (r.kind === "setting" ? r.anchor : undefined)))
+      .not.toContain("changelog-auto-popup");
+
+    await mount(makeProps({ query, features: ["hub_changelog"], readOnlySession: false }));
+    expect(document.querySelector('[data-setting-anchor="changelog-auto-popup"]')).not.toBeNull();
+
+    await mount(makeProps({ query, features: ["hub_changelog"], readOnlySession: true }));
+    expect(document.querySelector('[data-setting-anchor="changelog-auto-popup"]')).toBeNull();
+  });
+
   it("keeps palette search placeholders and AI search chat-only scope copy synced across en, zh-Hans, and ja", async () => {
     for (const [lang, expectedPlaceholderBits, expectedAiScopeBit] of [
       ["en", ["settings", "commands"], "chats only"],

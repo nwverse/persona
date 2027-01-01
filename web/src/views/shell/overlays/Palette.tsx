@@ -228,6 +228,8 @@ export interface PaletteProps {
   sessionsByMachine?: Record<string, Session[]>;
   /** Controlled hub feature flags; skips `useStore(s => s.features)`. */
   features?: readonly string[];
+  /** Controlled read-only session flag; skips `useStore(s => s.readOnlySession)`. */
+  readOnlySession?: boolean;
   /** Controlled to-dos support flag; skips `useStore(s => s.todosSupported)`. */
   todosSupported?: boolean;
   /** Controlled complete-list flag; skips `useScope()` and `localStorage`. */
@@ -323,6 +325,7 @@ interface PaletteSources {
   interactions: readonly Interaction[];
   bySession: Record<string, Session[]>;
   features: readonly string[];
+  readOnlySession: boolean;
   completeList: boolean;
   panesOn: boolean;
   searchOn: boolean;
@@ -390,6 +393,7 @@ export function Palette(props: PaletteProps) {
           interactions: props.interactions ?? NO_INTERACTIONS,
           bySession: props.sessionsByMachine ?? NO_SESSIONS_BY_MACHINE,
           features,
+          readOnlySession: props.readOnlySession ?? false,
           completeList: props.completeList ?? true,
           panesOn: features.includes("terminal_panes"),
           searchOn: Boolean(props.searchAssistant) || features.includes("assistant_search"),
@@ -427,6 +431,7 @@ function DefaultPaletteSources(props: PaletteProps) {
   const defaultInteractions = useStore((s) => s.interactions);
   const defaultBySession = useStore((s) => s.sessions);
   const defaultFeatures = useStore((s) => s.features);
+  const defaultReadOnlySession = useStore((s) => s.readOnlySession);
   const defaultTodosSupported = useStore((s) => s.todosSupported);
   const several = useScope().several;
   const { grouping: shownGrouping } = useShownGrouping();
@@ -461,6 +466,7 @@ function DefaultPaletteSources(props: PaletteProps) {
         interactions: props.interactions ?? defaultInteractions,
         bySession: props.sessionsByMachine ?? defaultBySession,
         features,
+        readOnlySession: props.readOnlySession ?? defaultReadOnlySession,
         completeList,
         panesOn: features.includes("terminal_panes"),
         searchOn: Boolean(props.searchAssistant) || features.includes("assistant_search"),
@@ -652,7 +658,7 @@ function PaletteView({
 }: PaletteViewProps) {
   const {
     route, listShown, q, hasControlledQuery, setQ, sessions, assistant, machines, pins, interactions,
-    completeList, panesOn, searchOn, inboxItems, pages: candidates, sidePanels, recentChats, bindings, preferTab, owner, manager, epoch, revision, controlledScope, isDeleted, features,
+    completeList, panesOn, searchOn, inboxItems, pages: candidates, sidePanels, recentChats, bindings, preferTab, owner, manager, epoch, revision, controlledScope, isDeleted, features, readOnlySession,
   } = sources;
   const homeOn = features.includes(HOME_FEATURE);
   const account = JSON.stringify([owner, epoch]);
@@ -921,6 +927,7 @@ function PaletteView({
     if (!settingsSearchOn || !settingsMod) return [];
     const found = settingsMod.searchPaletteSettings(text, {
       features,
+      readOnlySession,
       assistant: effectiveSettingsAssistant,
       manager,
       route,
@@ -934,7 +941,7 @@ function PaletteView({
     const tailScore = found.rows[found.rows.length - 1]!.score;
     return [...found.rows, { kind: "settings-more", key: "settings:more", totalCount: found.totalCount, score: tailScore }];
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `settingsLocationKey` tracks the active `/settings` URL
-  }, [settingsSearchOn, settingsMod, text, features, effectiveSettingsAssistant, manager, route.name, settingsLocationKey, controlledScope, hasWebShells, settingsExpandedFor, settingsRev]);
+  }, [settingsSearchOn, settingsMod, text, features, readOnlySession, effectiveSettingsAssistant, manager, route.name, settingsLocationKey, controlledScope, hasWebShells, settingsExpandedFor, settingsRev]);
 
   const hits = useMemo((): Row[] => {
     if (mode !== "jump") return EMPTY_ROWS;
