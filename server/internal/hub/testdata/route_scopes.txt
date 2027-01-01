@@ -671,6 +671,7 @@ todos.read           GET /api/v1/modules/personal-todos/items
 -                    GET /api/v1/modules/task-workspace/history
 -                    GET /api/v1/modules/task-workspace/mergetrain
 -                    GET /api/v1/modules/task-workspace/okr/directions/{id}
+-                    GET /api/v1/modules/task-workspace/okr/overview
 -                    GET /api/v1/modules/task-workspace/places
 -                    GET /api/v1/modules/task-workspace/tasks/{id}/repositories
 -                    GET /api/v1/modules/task-workspace/tasks/{id}/trace
