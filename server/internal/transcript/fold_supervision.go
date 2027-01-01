@@ -353,10 +353,13 @@ func hasOwnerAlertAttemptInRange(items []proto.Item, start, end int, paired map[
 				return true
 			}
 		case "interaction_answer":
-			if res != nil && !res.IsError && supervisionFinishVisibility(*res) == "user" {
+			if res == nil || res.IsError {
 				return true
 			}
-			if interactionAnswerRequestsSilentFinish(it, input) && (res == nil || !silentSupervisionFinish(name, *res)) {
+			if vis, noop, downgraded, ok := supervisionFinishReceipt(*res); ok && (vis != "silent" || noop || downgraded) {
+				return true
+			}
+			if interactionAnswerRequestsSilentFinish(it, input) && !silentSupervisionFinish(name, *res) {
 				return true
 			}
 		case "task_review":

@@ -83,6 +83,34 @@ func TestSupervisionRoundVisibilitiesFoldedBackgroundRounds(t *testing.T) {
 		if vis := SupervisionRoundVisibilities(dirtyErr); len(vis) != 1 || vis[0].Silent {
 			t.Fatalf("unrecovered-error FoldWork round = %+v, want Silent=false", vis)
 		}
+
+		unknownScope := []proto.Item{
+			{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "Relay status", Source: &proto.MessageSource{Kind: proto.SourceConversation}},
+			{Seq: 2, TS: t0.Add(2 * time.Second), Role: "assistant", Kind: proto.KindFold, Fold: &proto.Fold{
+				Scope: proto.FoldScope("future_scope"), Items: 4, Tools: 2, OwnerAlert: proto.FoldOwnerAlertNone, UnrecoveredError: proto.FoldErrorNone,
+			}},
+			closeItem(3),
+		}
+		if vis := SupervisionRoundVisibilities(unknownScope); len(vis) != 1 || vis[0].Silent {
+			t.Fatalf("unknown fold scope round = %+v, want Silent=false", vis)
+		}
+
+		// An errored interaction_answer that is retried successfully inside a FoldWork run must still fail open
+		// identically for raw and FoldWork pages.
+		retriedAnswer := []proto.Item{
+			{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "Supervise", Source: &proto.MessageSource{Kind: proto.SourceSupervision}},
+			toolUse(2, "ans1", "mcp__persona__interaction_answer", `{"id":"ix1","answer":"yes"}`),
+			toolRes(3, "ans1", `temporary failure`, true),
+			toolUse(4, "ans2", "mcp__persona__interaction_answer", `{"id":"ix1","answer":"yes"}`),
+			toolRes(5, "ans2", `{"answered":true}`, false),
+			closeItem(6),
+		}
+		if vis := SupervisionRoundVisibilities(retriedAnswer); len(vis) != 1 || vis[0].Silent {
+			t.Fatalf("raw retried errored interaction_answer = %+v, want Silent=false", vis)
+		}
+		if vis := SupervisionRoundVisibilities(FoldWork(retriedAnswer)); len(vis) != 1 || vis[0].Silent {
+			t.Fatalf("folded retried errored interaction_answer = %+v, want Silent=false", vis)
+		}
 	})
 
 	t.Run("fail-open negatives never classify as silent", func(t *testing.T) {
@@ -300,6 +328,8 @@ func TestSupervisionRoundVisibilitiesBackgroundGateRapid(t *testing.T) {
 			"tool_error",
 			"interrupted",
 			"unverified_interaction_answer_silent",
+			"retried_errored_interaction_answer",
+			"downgraded_interaction_answer",
 			"downgraded_supervision_finish",
 			"settled_internal_review",
 			"verified_silent_finish",
@@ -341,6 +371,16 @@ func TestSupervisionRoundVisibilitiesBackgroundGateRapid(t *testing.T) {
 			add(proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "h1", ToolName: "mcp__persona__interaction_answer", ToolInput: json.RawMessage(`{"id":"ix1","answer":"ok","finish_silent":true}`)})
 			badReceipt := rapid.SampledFrom([]string{"", "not-json", `{"answered":true}`}).Draw(rt, "badReceipt")
 			add(proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "h1", Text: badReceipt})
+			mustFailOpen = true
+		case "retried_errored_interaction_answer":
+			add(proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "h1", ToolName: "mcp__persona__interaction_answer", ToolInput: json.RawMessage(`{"id":"ix1","answer":"ok"}`)})
+			add(proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "h1", Text: "err", IsError: true})
+			add(proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "h2", ToolName: "mcp__persona__interaction_answer", ToolInput: json.RawMessage(`{"id":"ix1","answer":"ok"}`)})
+			add(proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "h2", Text: `{"answered":true}`})
+			mustFailOpen = true
+		case "downgraded_interaction_answer":
+			add(proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "h1", ToolName: "mcp__persona__interaction_answer", ToolInput: json.RawMessage(`{"id":"ix1","answer":"ok"}`)})
+			add(proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "h1", Text: `{"answered":true,"visibility":"silent","downgraded":true}`})
 			mustFailOpen = true
 		case "downgraded_supervision_finish":
 			add(proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "h1", ToolName: "mcp__persona__supervision_finish", ToolInput: json.RawMessage(`{"visibility":"silent","summary":"Done"}`)})

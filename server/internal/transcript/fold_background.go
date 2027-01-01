@@ -523,9 +523,9 @@ func roundBoundaryFactsWithFold(group []proto.Item, pending, plans map[string]bo
 }
 
 // safeWorkFoldForSilentBackground reports whether a FoldWork placeholder inside a round carries verified clean metadata
-// (no owner alert, no supervision-user action, no unrecovered/unknown tool error, and not a nested background fold).
+// (known work scope "" or "work", no owner alert, no supervision-user action, and no unrecovered/unknown tool error).
 func safeWorkFoldForSilentBackground(f *proto.Fold) bool {
-	if f == nil || f.Scope == proto.FoldScopeBackground || f.SupervisionUser {
+	if f == nil || (f.Scope != "" && f.Scope != proto.FoldScopeWork) || f.SupervisionUser {
 		return false
 	}
 	if f.OwnerAlert.IsAlert() || f.OwnerAlert == proto.FoldOwnerAlertUnknown && legacyFoldMayHideOwnerAlert(f) {
