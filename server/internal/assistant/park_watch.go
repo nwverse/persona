@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -119,7 +120,7 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 	s.questions.mu.Lock()
 	pending, own := "", false
 	for id, q := range s.questions.m {
-		if !q.later || q.ix.ToolName != "park_watch" || !time.Now().Before(q.ix.ExpiresAt) {
+		if !q.later || !toolcaps.ForQuestion(q.ix.ToolName).Park() || !time.Now().Before(q.ix.ExpiresAt) {
 			continue
 		}
 		var other parkWatchPermission
@@ -469,7 +470,7 @@ const (
 // reviewer's allow of a read-only query. The reviewer is never the requester: the route refuses that answer
 // (answerParkWatchCard, routedTo), and the binding says so too.
 func (s *Service) recordParkWatchPermission(ctx context.Context, ix proto.Interaction, r proto.Resolution) error {
-	if ix.ToolName != "park_watch" || ix.Kind != proto.IxPermission {
+	if !toolcaps.ForQuestion(ix.ToolName).Park() || ix.Kind != proto.IxPermission {
 		return nil
 	}
 	var input parkWatchPermission
