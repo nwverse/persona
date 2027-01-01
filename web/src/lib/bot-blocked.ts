@@ -11,8 +11,9 @@ import { api, ApiError, enc, onCredentialChange, sessionPath } from "./api";
 import { again, botNews, bots, chatOfCard, closedCards, hearBotNews, keptBot, restoreShut, saidOf, shut, shutChanged, shutKey, waits, type BotNews } from "./bot-shut";
 import { removeStoredValue, storeValue } from "./compatibility";
 import { SESSIONS_LOOKUP_FEATURE } from "./runtime-list";
+import { exactSession } from "./runtime-session";
 import { SESSIONS_LIST_FEATURE } from "./session-list";
-import { changeInteraction, getSession, getState, interactionByID, ixChanges, listenedChats, readCardRow, refreshCards } from "./store";
+import { applyCompleteSessions, changeInteraction, getSession, getState, interactionByID, ixChanges, listenedChats, readCardRow, refreshCards } from "./store";
 import type { Interaction, Session } from "./types";
 
 /** Shut chats a list had again, without the mark, while their bot's row still had it: they open with the bot. */
@@ -27,18 +28,57 @@ function whose(chat: string): string | undefined {
 /** The bot each row is of, by the row's id. One registered by hand says so only while its bot is blocked. */
 const rowOf = new Map<string, string>();
 // a row says something once, when it comes: the lists keep one that did not change and hand it out again
-let seen = new WeakSet<object>();
+export let seen = new WeakSet<object>(); // another one for each sign-in (start)
 const KEPT = 200;
 const keyOf = (a: string, b: string) => `${a}/${b}`;
 /** Whether what is shut is a bot's row, not a chat: no id of such a row has a slash in it. */
 export const isRow = (what: string) => !what.includes("/");
 
-/** The rows that are read by their id (readRows), each with what ends that. */
-const asks = new Map<string, AbortController>();
-function drop(id: string) {
-  asks.get(id)?.abort();
-  asks.delete(id);
+/** A read that can open what is shut. `said`: the bots that were said to be blocked since it was sent, as it can be its answer that says
+ *  which bot a row is of. `refused`: what made it void is that the hub refuses this very read, and no newer word (noteRefused). */
+class Ask extends AbortController {
+  said = new Set<string>();
+  refused?: boolean;
+  done?: Promise<boolean>;
 }
+/** The rows that are read by their id (readRows), and the rows and chats that "Try again" reads (views/chat/BlockedBot.tsx). */
+const asks = new Map<string, Ask>(), checks = new Map<string, Ask>();
+function drop(what: string, from = [asks, checks]) {
+  for (const reads of from) {
+    reads.get(what)?.abort();
+    reads.delete(what);
+  }
+}
+/** The bot that what is read there is of, "" while nobody knows. */
+const botAt = (what: string) => rowOf.get(what) ?? botIn(shut.get(what));
+/** Reads a row or a chat, once for all who ask while that is out, and has `tell` hear the answer. What comes meanwhile and is newer, as
+ *  word of a block, makes it void (drop): it tells nothing, this says false, and who asks after that asks anew. So does who asks after a
+ *  block that nobody knows to be of another bot. A failure says nothing, nor does a refusal of the read itself: neither makes it void. */
+function check<T>(what: string, read: (signal: AbortSignal) => Promise<T>, tell: (answer: T, said: Set<string>) => boolean, reads = checks): Promise<boolean> {
+  const out = reads.get(what);
+  if (out && (!out.said.size || botAt(what))) return out.done!;
+  drop(what, [reads]);
+  const ask = new Ask(), over = () => reads.get(what) === ask && reads.delete(what);
+  reads.set(what, ask);
+  return ask.done = read(ask.signal).then((answer) => over() && tell(answer, ask.said)).catch((error) => {
+    over();
+    return !ask.signal.aborted || Boolean(ask.refused && error instanceof ApiError && error.code === "bot_blocked");
+  });
+}
+/** A bot's row, by its id. */
+export const checkRow = (id: string, reads?: typeof asks) => check(id, (signal) => api<{ session: AgentSession }>(`/agents/sessions/${enc(id)}`, { signal, dedupe: false }), ({ session }, said) => {
+  const { bot } = session;
+  if (!bot?.blocked && bot?.botId && said.has(keyOf(bot.machineId, bot.botId))) return false;
+  if (session.id === id) botNews({ rows: [session] });
+  return true;
+}, reads);
+/** A chat's own row. Of one that waits (`again`) and whose bot was blocked and opened meanwhile, this says false as well. */
+export const checkChat = (mid: string, sid: string) => check(keyOf(mid, sid), (signal) => exactSession(mid, sid, signal, undefined, "fresh"), (row, said) => {
+  const bot = row?.bot, key = bot ? keyOf(mid, bot.id) : "";
+  if (!bot?.blocked && said.has(key)) return bots.has(key);
+  if (row) { botNews({ chats: [row] }); applyCompleteSessions([row]); }
+  return true;
+});
 
 /** Before the bot in `shut`: what is shut was told of itself alone, a chat by its card or a refusal, a row by a refusal or by the mark
  *  without the bot's id. Its bot can be open, and the end of its bot's block does not open it. */
@@ -47,15 +87,21 @@ const isOwn = (of?: string) => Boolean(of?.startsWith(OWN));
 /** The bot that is told of there, "" for none. */
 export const botIn = (of = "") => (isOwn(of) ? of.slice(1) : of);
 
-/** Each says whether that changed anything. */
+/** Each says whether that changed anything. A chat that waits is asked for from then on: what was read inside the block says nothing. */
+function wait(chat: string): boolean {
+  drop(chat);
+  again.add(chat);
+  return true;
+}
 function open(what: string): boolean {
+  drop(what); // newer than what was asked before it came
   back.delete(what);
   again.delete(what);
   voided.delete(what);
   return shut.delete(what);
 }
 function close(what: string, bot: string, own = false): boolean {
-  if (!isRow(what)) voidRead(what);
+  if (isRow(what)) drop(what); else voidRead(what);
   const was = shut.get(what), waited = again.delete(what);
   back.delete(what);
   // which bot it is can come later. What was told of a chat itself outlasts what is told of its bot; a row says the one or the other
@@ -154,6 +200,7 @@ function dropRead(chat: string) {
 }
 /** A chat is blocked, whatever says so (close, closeCards, noteRows): what was read of it is from before. */
 function voidRead(chat: string) {
+  drop(chat);
   dropRead(chat);
   if (!voided.has(chat)) doubted.add(chat);
   voided.add(chat);
@@ -284,7 +331,7 @@ function reopen(bot: string): boolean {
   if (!bots.delete(bot)) return false;
   for (const [what, of] of [...shut]) {
     if (botIn(of) !== bot) continue;
-    if (!isRow(what) && !back.has(what)) again.add(what);
+    if (!isRow(what) && !back.has(what)) wait(what);
     else if (!isOwn(of)) open(what);
   }
   return true;
@@ -310,6 +357,10 @@ function noteRows(rows: Extract<BotNews, { rows: unknown }>["rows"]) {
     if (bot.blocked) {
       changed = close(id, key, !key) || changed;
       if (!key) continue;
+      for (const reads of [asks, checks]) for (const [what, ask] of reads) {
+        ask.said.add(key);
+        if (botAt(what) === key) drop(what);
+      }
       for (const [what, of] of shut) {
         if (isRow(what) || botIn(of) !== key) continue;
         voidRead(what);
@@ -330,7 +381,7 @@ function noteRows(rows: Extract<BotNews, { rows: unknown }>["rows"]) {
     if (key) botOf.set(chat, key);
     // a chat that was told of itself opens with a list that has it: this only has the list asked for it
     if (!isOwn(shut.get(chat))) changed = open(chat) || changed;
-    else if (!again.has(chat)) changed = Boolean(again.add(chat));
+    else if (!again.has(chat)) changed = wait(chat);
   }
   return changed;
 }
@@ -379,7 +430,11 @@ function noteRefused(path: string) {
   const [, kind, first, second] = /^\/(sessions|agents\/sessions|interactions)\/([^/?]+)\/?([^/?]*)/.exec(path) ?? [];
   if (!kind) return false;
   const id = decodeURIComponent(first);
-  if (kind === "agents/sessions") return close(id, "", true);
+  if (kind === "agents/sessions") {
+    const ask = !second && checks.get(id); // the path of the row itself
+    if (ask) ask.refused = true;
+    return close(id, "", true);
+  }
   if (kind === "sessions") {
     const chat = keyOf(id, decodeURIComponent(second));
     closeCards((ix) => chatOfCard(ix) === chat);
@@ -416,16 +471,8 @@ async function readRows(page: readonly { id: string }[]) {
   for (const id of ids) {
     if (listed.has(id)) continue;
     if (mine !== seen) return; // somebody else signed in
-    drop(id);
-    const ask = new AbortController();
-    asks.set(id, ask);
-    try {
-      const { session } = await api<{ session: AgentSession }>(`/agents/sessions/${enc(id)}`, { signal: ask.signal, dedupe: false });
-      if (!ask.signal.aborted && session.id === id) botNews({ rows: [session] });
-    } catch {
-      // gone, refused or out of reach: that says nothing
-    }
-    if (asks.get(id) === ask) asks.delete(id);
+    drop(id, [asks]);
+    await checkRow(id, asks);
   }
 }
 personalSessions.setBaselineListener((rows) => void readRows(rows));
@@ -444,7 +491,7 @@ function save(cards: readonly Interaction[] = []) {
 }
 
 function start() {
-  for (const id of [...asks.keys()]) drop(id);
+  for (const what of [...asks.keys(), ...checks.keys()]) drop(what);
   named.clear();
   rowOf.clear();
   back.clear();

@@ -305,6 +305,52 @@ describe("a list that starts anew", () => {
     expect(["bot_a:endpoint", "m1/home"].map(shut)).toEqual([true, true]);
   });
 
+  it.each([["another row of its bot", "b1", true], ["a row of another bot", "b2", false]])("goes by the answer to say whose row it is, when %s is blocked meanwhile", async (_, botId, kept) => {
+    const path = `/agents/sessions/${encodeURIComponent("bot_a:endpoint")}/messages`;
+    mod.botNews({ refused: path }); // nobody has said whose row that is
+    let done = (_: Response) => {};
+    const l = await list(() => new Promise<Response>((r) => { done = r; }));
+    await l.load();
+    expect(l.asked).toEqual(["bot_a:endpoint"]);
+    mod.botNews({ rows: [row({ blocked: true, botId }, "bot_twin:endpoint")] });
+    done(json({ session: row() }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect([shut("bot_a:endpoint"), mod.bots.has(`m1/${botId}`)]).toEqual([kept, true]);
+  });
+
+  it("has a row tried again read anew after a block that can be of its bot, and once as long as it cannot", async () => {
+    const answers: ((r: Response) => void)[] = [], { checkRow } = await import("./bot-blocked");
+    const l = await list(() => new Promise<Response>((r) => { answers.push(r); }));
+    const again = (times: number) => { void checkRow("bot_a:endpoint"); void checkRow("bot_a:endpoint"); expect(l.asked).toHaveLength(times); };
+    again(1);
+    mod.botNews({ rows: [row({ blocked: true }, "bot_twin:endpoint")] });
+    again(2); // nobody has said whose row it is
+    answers[0](json({ session: row() }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mod.bots.has("m1/b1")).toBe(true);
+    answers[1](json({ session: row() }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mod.bots.has("m1/b1")).toBe(false);
+    again(3); // it has named its bot by now
+    mod.botNews({ rows: [row({ blocked: true, botId: "b2" }, "bot_twin:endpoint")] });
+    again(3);
+  });
+
+  it("takes no answer to a try from before the page began anew, though nothing was said since, and has the next try ask anew", async () => {
+    const answers: ((r: Response) => void)[] = [], { checkRow, resetBotBlockedForTests } = await import("./bot-blocked");
+    const l = await list(() => new Promise<Response>((r) => { answers.push(r); }));
+    mod.botNews({ rows: [row({ blocked: true })] });
+    void checkRow("bot_a:endpoint");
+    resetBotBlockedForTests(); // as another sign-in does
+    void checkRow("bot_a:endpoint");
+    expect(l.asked).toHaveLength(2);
+    for (const open of [false, true]) {
+      answers[Number(open)](json({ session: row() }));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(shut("bot_a:endpoint")).toBe(!open);
+    }
+  });
+
   it("has it read for an open chat that nobody knows the bot of yet, as after a reload, and closes that chat once its own row says it", async () => {
     const l = await list((id) => json({ session: row({ blocked: true }, id) }));
     await l.load();
