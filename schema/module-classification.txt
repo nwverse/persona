@@ -1342,6 +1342,7 @@ go server/internal/tmux core
 go server/internal/todocli core
 go server/internal/tokenuse core
 go server/internal/tokenuse/usageparse core
+go server/internal/toolcaps core
 go server/internal/toolcli core
 go server/internal/toolfold core
 go server/internal/toolschema core

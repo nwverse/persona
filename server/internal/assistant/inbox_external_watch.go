@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/notifylog"
 	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -38,44 +39,23 @@ func (s *Service) ownerSubscribedExternalWatch(ctx context.Context, machine, ses
 	return ok && s.inbox.sources.OwnerSubscribedWatch(ctx, store, machine, session, now)
 }
 
-func (s *Service) deliverExternalWatches(ctx context.Context, store externalInboxStore, now time.Time, work w.ExternalInboxWork, watches []w.ExternalWatch) error {
-	var failures []error
-	for _, watch := range watches {
-		if externalsources.WatchInCooldown(watch, now) {
-			continue
-		}
-		if ok, err := s.schedule().CheckExternalWatchWithReceipt(ctx, watch, work.Key, store.HasExternalWatchHit); err != nil || !ok {
-			failures = append(failures, err)
-			continue
-		}
-		claimedWatch, claimed, err := store.ClaimExternalWatchHit(ctx, watch.ID, work.Key, now)
-		if err != nil || !claimed {
-			failures = append(failures, err)
-			continue
-		}
-		s.broadcastWatchesChanged(ctx)
-		s.externalSources().AcknowledgeWatchMatch(ctx, claimedWatch, work, now)
-		var deliverErr error
-		switch claimedWatch.OnMatch {
-		case w.ExternalWatchActionNotify:
-			deliverErr = s.deliverExternalWatchNotify(ctx, claimedWatch, work, now)
-		case w.ExternalWatchActionWake:
-			deliverErr = s.deliverExternalWatchWake(ctx, claimedWatch, work, now)
-		}
-		if deliverErr != nil {
-			failures = append(failures, deliverErr)
-			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			releaseErr := store.ReleaseExternalWatchHit(releaseCtx, claimedWatch.ID, work.Key, now)
-			if releaseErr == nil {
-				s.broadcastWatchesChanged(releaseCtx)
-			}
-			cancel()
-			if releaseErr != nil {
-				failures = append(failures, releaseErr)
-			}
-		}
+func (s *Service) deliverExternalWatchAction(ctx context.Context, watch w.ExternalWatch, work w.ExternalInboxWork, now time.Time) error {
+	switch watch.OnMatch {
+	case w.ExternalWatchActionNotify:
+		return s.deliverExternalWatchNotify(ctx, watch, work, now)
+	case w.ExternalWatchActionWake:
+		return s.deliverExternalWatchWake(ctx, watch, work, now)
+	default:
+		return nil
 	}
-	return errors.Join(failures...)
+}
+
+func (s *Service) deliverExternalWatches(ctx context.Context, store externalInboxStore, now time.Time, work w.ExternalInboxWork, watches []w.ExternalWatch) error {
+	return s.externalSources().DeliverWatches(ctx, store, now, work, watches, s.schedule().CheckExternalWatchWithReceipt, s.deliverExternalWatchAction)
+}
+
+func (s *Service) deliverExternalWatchBatch(ctx context.Context, store externalInboxStore, now time.Time, watch w.ExternalWatch, batch []w.ExternalInboxWork) error {
+	return s.externalSources().DeliverWatchBatch(ctx, store, now, watch, batch, taskapp.CoalesceExternalWatchBatch, s.schedule().CheckExternalWatchWithReceipt, s.deliverExternalWatchAction)
 }
 
 func (s *Service) deliverExternalWatchNotify(ctx context.Context, watch w.ExternalWatch, work w.ExternalInboxWork, now time.Time) error {

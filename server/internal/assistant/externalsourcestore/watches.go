@@ -16,7 +16,7 @@ const watchSelectColumns = `
 	id, title, external_ref, pre_filter, on_match, one_shot, status,
 	instruction, machine_id, session_id, target_machine_id, target_session_id,
 	new_conversation, space, trigger_count, last_triggered_at, created_at, updated_at,
-	ack_text, creator_visitor, creator_dm_visitor, run_if, delay_seconds, cooldown_seconds`
+	ack_text, creator_visitor, creator_dm_visitor, run_if, delay_seconds, debounce_seconds, cooldown_seconds`
 
 func scanWatch(row pgx.Row) (assistantwire.ExternalWatch, error) {
 	var out assistantwire.ExternalWatch
@@ -25,7 +25,7 @@ func scanWatch(row pgx.Row) (assistantwire.ExternalWatch, error) {
 		&out.ID, &out.Title, &out.ExternalRef, &out.PreFilter, &out.OnMatch, &out.OneShot, &out.Status,
 		&out.Instruction, &out.MachineID, &out.SessionID, &out.TargetMachineID, &out.TargetSessionID,
 		&out.NewConversation, &out.Space, &out.TriggerCount, &lastAt, &out.CreatedAt, &out.UpdatedAt,
-		&out.AckText, &out.CreatorVisitor, &out.CreatorDMVisitor, &out.RunIf, &out.DelaySeconds, &out.CooldownSeconds,
+		&out.AckText, &out.CreatorVisitor, &out.CreatorDMVisitor, &out.RunIf, &out.DelaySeconds, &out.DebounceSeconds, &out.CooldownSeconds,
 	)
 	if lastAt != nil {
 		out.LastTriggeredAt = lastAt.UTC()
@@ -52,13 +52,13 @@ func (s *Store) CreateExternalWatch(ctx context.Context, id assistantwire.Extern
 				id, title, external_ref, pre_filter, on_match, one_shot, status,
 				instruction, machine_id, session_id, target_machine_id, target_session_id,
 				new_conversation, space, created_at, updated_at, ack_text,
-				creator_visitor, creator_dm_visitor, run_if, delay_seconds, cooldown_seconds
-			) VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $14, $15, $16, $17, $18, $19, $20)
+				creator_visitor, creator_dm_visitor, run_if, delay_seconds, debounce_seconds, cooldown_seconds
+			) VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $14, $15, $16, $17, $18, $19, $20, $21)
 			RETURNING `+watchSelectColumns,
 			id, in.Title, in.ExternalRef, in.PreFilter, in.OnMatch, in.OneShot,
 			in.Instruction, in.MachineID, in.SessionID, in.TargetMachineID, in.TargetSessionID,
 			in.NewConversation, in.Space, now, in.AckText,
-			in.CreatorVisitor, in.CreatorDMVisitor, in.RunIf, in.DelaySeconds, in.CooldownSeconds))
+			in.CreatorVisitor, in.CreatorDMVisitor, in.RunIf, in.DelaySeconds, in.DebounceSeconds, in.CooldownSeconds))
 		if err != nil {
 			return err
 		}
@@ -194,6 +194,32 @@ func (s *Store) HasExternalWatchHit(ctx context.Context, id assistantwire.Extern
 	return claimed, err
 }
 
+// ExistingExternalWatchHits returns the subset of eventKeys that already have persisted hit receipts for id.
+func (s *Store) ExistingExternalWatchHits(ctx context.Context, id assistantwire.ExternalWatchID, eventKeys []string) (map[string]bool, error) {
+	hits := map[string]bool{}
+	if len(eventKeys) == 0 {
+		return hits, nil
+	}
+	err := db.ReadSnapshot(ctx, s.database, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT event_key FROM assistant_external_watch_hits
+			WHERE watch_id = $1 AND event_key = ANY($2::text[])`, id, eventKeys)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var key string
+			if err := rows.Scan(&key); err != nil {
+				return err
+			}
+			hits[key] = true
+		}
+		return rows.Err()
+	})
+	return hits, err
+}
+
 // ClaimExternalWatchHit durably claims a single trigger of (watch_id, event_key) while the watch is active.
 // If the watch is one-shot, it atomically marks the watch completed and disables its paired binding in the same transaction.
 func (s *Store) ClaimExternalWatchHit(ctx context.Context, id assistantwire.ExternalWatchID, eventKey string, now time.Time) (assistantwire.ExternalWatch, bool, error) {
@@ -267,6 +293,126 @@ func (s *Store) ReleaseExternalWatchHit(ctx context.Context, id assistantwire.Ex
 		tag, err := tx.Exec(ctx, `
 			DELETE FROM assistant_external_watch_hits
 			WHERE watch_id = $1 AND event_key = $2`, id, eventKey)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		nextStatus := cur.Status
+		reopen := cur.OneShot && cur.Status == assistantwire.ExternalWatchCompleted
+		if reopen {
+			nextStatus = assistantwire.ExternalWatchActive
+		}
+		var prevLast *time.Time
+		if err := tx.QueryRow(ctx, `
+			SELECT MAX(triggered_at) FROM assistant_external_watch_hits
+			WHERE watch_id = $1`, id).Scan(&prevLast); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE assistant_external_watches
+			SET trigger_count = GREATEST(trigger_count - 1, 0), last_triggered_at = $4, updated_at = $2, status = $3
+			WHERE id = $1`, id, now, nextStatus, prevLast); err != nil {
+			return err
+		}
+		if reopen {
+			_, err = tx.Exec(ctx, `
+				UPDATE assistant_external_bindings
+				SET policy = jsonb_set(policy, '{mode}', '"realtime"'::jsonb)
+				WHERE target_kind = 'watch' AND target_id = $1`, id)
+			return err
+		}
+		return nil
+	})
+}
+
+// ClaimExternalWatchBatchHits atomically claims a coalesced batch of event keys for one watch trigger.
+// It writes hit receipts for every newly claimed key, increments trigger_count once, enforces cooldown,
+// and completes one-shot watches in the same transaction.
+func (s *Store) ClaimExternalWatchBatchHits(ctx context.Context, id assistantwire.ExternalWatchID, eventKeys []string, now time.Time) (assistantwire.ExternalWatch, []string, bool, error) {
+	var out assistantwire.ExternalWatch
+	var claimedKeys []string
+	var claimed bool
+	now = now.UTC()
+	if len(eventKeys) == 0 {
+		return out, nil, false, nil
+	}
+	err := s.database.Transaction(ctx, func(tx pgx.Tx) error {
+		cur, err := scanWatch(tx.QueryRow(ctx, `SELECT `+watchSelectColumns+` FROM assistant_external_watches WHERE id = $1 FOR UPDATE`, id))
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && cur.Status != assistantwire.ExternalWatchActive) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if cur.CooldownSeconds > 0 && !cur.LastTriggeredAt.IsZero() &&
+			now.Before(cur.LastTriggeredAt.Add(time.Duration(cur.CooldownSeconds)*time.Second)) {
+			out = cur
+			return nil
+		}
+		seen := make(map[string]bool, len(eventKeys))
+		for _, key := range eventKeys {
+			if key == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			tag, err := tx.Exec(ctx, `
+				INSERT INTO assistant_external_watch_hits (watch_id, event_key, triggered_at)
+				VALUES ($1, $2, $3)
+				ON CONFLICT DO NOTHING`, id, key, now)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() > 0 {
+				claimedKeys = append(claimedKeys, key)
+			}
+		}
+		if len(claimedKeys) == 0 {
+			out = cur
+			return nil
+		}
+		nextStatus := cur.Status
+		if cur.OneShot {
+			nextStatus = assistantwire.ExternalWatchCompleted
+		}
+		out, err = scanWatch(tx.QueryRow(ctx, `
+			UPDATE assistant_external_watches
+			SET trigger_count = trigger_count + 1, last_triggered_at = $2, updated_at = $2, status = $3
+			WHERE id = $1
+			RETURNING `+watchSelectColumns, id, now, nextStatus))
+		if err != nil {
+			return err
+		}
+		if cur.OneShot {
+			if _, err := tx.Exec(ctx, `
+				UPDATE assistant_external_bindings
+				SET policy = jsonb_set(policy, '{mode}', '"off"'::jsonb)
+				WHERE target_kind = 'watch' AND target_id = $1`, id); err != nil {
+				return err
+			}
+		}
+		claimed = true
+		return nil
+	})
+	return out, claimedKeys, claimed, err
+}
+
+// ReleaseExternalWatchBatchHits rolls back a previously claimed batch trigger when downstream delivery fails
+// with a definite error, deleting the batch receipts and decrementing trigger_count once.
+func (s *Store) ReleaseExternalWatchBatchHits(ctx context.Context, id assistantwire.ExternalWatchID, eventKeys []string, now time.Time) error {
+	if len(eventKeys) == 0 {
+		return nil
+	}
+	now = now.UTC()
+	return s.database.Transaction(ctx, func(tx pgx.Tx) error {
+		cur, err := scanWatch(tx.QueryRow(ctx, `SELECT `+watchSelectColumns+` FROM assistant_external_watches WHERE id = $1 FOR UPDATE`, id))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `
+			DELETE FROM assistant_external_watch_hits
+			WHERE watch_id = $1 AND event_key = ANY($2::text[])`, id, eventKeys)
 		if err != nil || tag.RowsAffected() == 0 {
 			return err
 		}

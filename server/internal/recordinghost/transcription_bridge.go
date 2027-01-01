@@ -41,8 +41,8 @@ import (
 // contract (docs/extensions/extensions.md).
 
 // Bridge environment variables, kept as literals matching
-// server/extensions/recording/transcribeport (production core must not import
-// the extension module).
+// extensions/recording/internal/recording/transcribeport (production core must
+// not import the extension module).
 const (
 	transcriptionBridgeSocketEnv = "PERSONA_TRANSCRIPTION_BRIDGE_SOCKET"
 	transcriptionBridgeTokenEnv  = "PERSONA_TRANSCRIPTION_BRIDGE_TOKEN"

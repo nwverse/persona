@@ -43,8 +43,12 @@ func isCursorPersonaEntry(raw json.RawMessage) bool {
 
 var cursorHookBuild = update.BuildOf
 
-func cursorHookBin(bin, dir, home string) string {
-	stable := stableAgyHookBinIn(bin, dir, home)
+func cursorHookBin(bin, dir, home string, resolveStable ...func(bin, dir, home string) string) string {
+	stableResolver := stableAgyHookBinIn
+	if len(resolveStable) > 0 && resolveStable[0] != nil {
+		stableResolver = resolveStable[0]
+	}
+	stable := stableResolver(bin, dir, home)
 	if stable == bin || bin == "" {
 		return stable
 	}
@@ -60,8 +64,8 @@ func cursorHookBin(bin, dir, home string) string {
 	return stable
 }
 
-func cursorHooksWanted(bin, dir, home string) map[string]json.RawMessage {
-	bin = cursorHookBin(bin, dir, home)
+func cursorHooksWanted(bin, dir, home string, resolveStable ...func(bin, dir, home string) string) map[string]json.RawMessage {
+	bin = cursorHookBin(bin, dir, home, resolveStable...)
 	out := make(map[string]json.RawMessage, len(nodeclient.CursorEvents))
 	for _, ev := range nodeclient.CursorEvents {
 		b, err := marshalPlain(struct {
@@ -220,7 +224,7 @@ func HooksOptedOut(dir string) bool {
 }
 
 // RunHooksCommand executes the `personad node cursor-hooks [status|install|uninstall]` subcommand.
-func RunHooksCommand(path, bin, dir, home string, args []string, out io.Writer) error {
+func RunHooksCommand(path, bin, dir, home string, args []string, out io.Writer, resolveStable ...func(bin, dir, home string) string) error {
 	say := func(format string, a ...any) { fmt.Fprintf(out, format+"\n", a...) }
 	const usage = "usage: personad node cursor-hooks [status|install|uninstall]"
 	sub := "status"
@@ -232,7 +236,7 @@ func RunHooksCommand(path, bin, dir, home string, args []string, out io.Writer) 
 	}
 	switch sub {
 	case "status":
-		st, err := cursorHooksState(path, cursorHooksWanted(bin, dir, home))
+		st, err := cursorHooksState(path, cursorHooksWanted(bin, dir, home, resolveStable...))
 		if err != nil {
 			return err
 		}
@@ -245,7 +249,7 @@ func RunHooksCommand(path, bin, dir, home string, args []string, out io.Writer) 
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			return err
 		}
-		if _, err := editCursorHooks(path, cursorHooksWanted(bin, dir, home)); err != nil {
+		if _, err := editCursorHooks(path, cursorHooksWanted(bin, dir, home, resolveStable...)); err != nil {
 			return err
 		}
 		say("cursor-hooks: installed in %s", path)

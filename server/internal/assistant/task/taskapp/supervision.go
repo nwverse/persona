@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/usagelimit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 const (
@@ -448,7 +449,7 @@ func TaskHealthByAgents(
 // preserves the existing wait, so it has no interaction ID for these questions.
 func PendingOwnerQuestion(todoID string, pending []proto.Interaction) bool {
 	return slices.ContainsFunc(pending, func(ix proto.Interaction) bool {
-		return string(ix.TodoID) == todoID && ix.ToolName == "ask_user" && cardpolicy.QuestionOwnerSource(ix) != ""
+		return string(ix.TodoID) == todoID && toolcaps.ForQuestion(ix.ToolName).Ask() && cardpolicy.QuestionOwnerSource(ix) != ""
 	})
 }
 

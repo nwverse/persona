@@ -12,10 +12,10 @@ import (
 
 func allowAllSources(string) bool { return true }
 
-// allowOpenwechat is the STRICT matcher used by the app's HistoryLaneConfig.SourceAllowed
-// with Sources=["openwechat"]: an empty source does NOT match a restrictive allow-list.
-func allowOpenwechat(source string) bool {
-	return strings.EqualFold(source, "openwechat")
+// allowWhatsApp is the STRICT matcher used by the app's HistoryLaneConfig.SourceAllowed
+// with Sources=["whatsapp"]: an empty source does NOT match a restrictive allow-list.
+func allowWhatsApp(source string) bool {
+	return strings.EqualFold(source, "whatsapp")
 }
 
 // bucketChatID returns a synthetic chat id whose stable hash lands in bucket mod for the
@@ -52,13 +52,13 @@ func TestRunDiscoverEndToEndShadowLoop(t *testing.T) {
 	bucket := NightBucket(now, RotationBuckets)
 	rotID := bucketChatID(t, bucket, RotationBuckets)
 	kb.chats = []KBChat{
-		{ID: "dirty-a", Source: "openwechat", Updated: time.Date(2025, 6, 15, 23, 0, 0, 0, time.UTC)},
+		{ID: "dirty-a", Source: "whatsapp", Updated: time.Date(2025, 6, 15, 23, 0, 0, 0, time.UTC)},
 		// skip-c carries its disallowed source on the LIST row: it must be filtered at
 		// planning with zero kb.get.
 		{ID: "skip-c", Source: "lark", Updated: time.Date(2025, 6, 10, 23, 0, 0, 0, time.UTC)},
-		{ID: rotID, Source: "openwechat", Updated: now.Add(-time.Hour)},
+		{ID: rotID, Source: "whatsapp", Updated: now.Add(-time.Hour)},
 	}
-	metaA := KBMeta{ID: "dirty-a", Source: "openwechat", Messages: 3, LastAt: time.Date(2025, 6, 15, 10, 0, 0, 0, time.UTC)}
+	metaA := KBMeta{ID: "dirty-a", Source: "whatsapp", Messages: 3, LastAt: time.Date(2025, 6, 15, 10, 0, 0, 0, time.UTC)}
 	kb.metas["dirty-a"] = metaA
 	kb.setChain("dirty-a", map[string][]string{
 		"2025-06-14": {"09:00 SynthPol: older imported day"},
@@ -69,10 +69,10 @@ func TestRunDiscoverEndToEndShadowLoop(t *testing.T) {
 		"2025-06-10": {"should never be located"},
 	})
 	rotLast := now.Add(-2 * time.Hour)
-	kb.metas[rotID] = KBMeta{ID: rotID, Source: "openwechat", Messages: 1, LastAt: rotLast}
+	kb.metas[rotID] = KBMeta{ID: rotID, Source: "whatsapp", Messages: 1, LastAt: rotLast}
 	// Pre-existing scanned watermark for the rotation chat: meta unchanged -> no chain walk.
 	if err := store.Watermarks().Save(map[string]ChatWatermark{
-		rotID: {Messages: 1, LastAt: rotLast.Format(time.RFC3339Nano), CheckedAt: now.Add(-24 * time.Hour).Format(time.RFC3339Nano), Source: "openwechat", Scanned: true},
+		rotID: {Messages: 1, LastAt: rotLast.Format(time.RFC3339Nano), CheckedAt: now.Add(-24 * time.Hour).Format(time.RFC3339Nano), Source: "whatsapp", Scanned: true},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestRunDiscoverEndToEndShadowLoop(t *testing.T) {
 		Horizon:       "2026-03-01",
 		BatchID:       "e2e-batch",
 		Shadow:        true,
-		SourceAllowed: allowOpenwechat,
+		SourceAllowed: allowWhatsApp,
 	}
 	rep, err := RunDiscover(context.Background(), DiscoverDeps{
 		KB: kb, Store: store, Config: cfg, Covered: covered,
@@ -148,7 +148,7 @@ func TestRunDiscoverEndToEndShadowLoop(t *testing.T) {
 		t.Fatalf("pending items = %d", len(pending))
 	}
 	item := pending[0]
-	if item.Chat != "dirty-a" || item.Day != "2025-06-15" || item.Era != EraHistory || item.Batch != "e2e-batch" || item.Source != "openwechat" {
+	if item.Chat != "dirty-a" || item.Day != "2025-06-15" || item.Era != EraHistory || item.Batch != "e2e-batch" || item.Source != "whatsapp" {
 		t.Fatalf("queued item mismatch: %+v", item)
 	}
 
@@ -209,20 +209,20 @@ func TestRunDiscoverSourcePreFilterStarvation(t *testing.T) {
 		id := "github-" + strconv.Itoa(i)
 		kb.chats = append(kb.chats, KBChat{ID: id, Source: "github", Updated: now})
 	}
-	const inScope = "owc-history-1"
+	const inScope = "wa-history-1"
 	if err := store.DirtySet().Append(DirtyRecord{Chat: inScope, SeenAt: now.Format(time.RFC3339Nano)}); err != nil {
 		t.Fatal(err)
 	}
-	inMeta := KBMeta{ID: inScope, Source: "openwechat", Messages: 1, LastAt: time.Date(2025, 6, 15, 10, 0, 0, 0, time.UTC)}
+	inMeta := KBMeta{ID: inScope, Source: "whatsapp", Messages: 1, LastAt: time.Date(2025, 6, 15, 10, 0, 0, 0, time.UTC)}
 	kb.metas[inScope] = inMeta
-	kb.chats = append(kb.chats, KBChat{ID: inScope, Source: "openwechat", Updated: inMeta.LastAt})
+	kb.chats = append(kb.chats, KBChat{ID: inScope, Source: "whatsapp", Updated: inMeta.LastAt})
 	kb.setChain(inScope, map[string][]string{
 		"2025-06-15": {"09:00 SynthPol: imported history"},
 	})
 
 	cfg := DiscoverConfig{
 		Now: now, DayLoc: time.UTC, MaxKBGets: 400, BatchID: "starve",
-		SourceAllowed: allowOpenwechat,
+		SourceAllowed: allowWhatsApp,
 	}
 	rep, err := RunDiscover(context.Background(), DiscoverDeps{KB: kb, Store: store, Config: cfg})
 	if err != nil {
@@ -289,7 +289,7 @@ func TestRunDiscoverSourceSkipMarkerWithoutListSource(t *testing.T) {
 	kb.metas[id] = meta
 	kb.setChain(id, map[string][]string{"2025-06-15": {"legacy day"}})
 
-	strict := DiscoverConfig{Now: now, DayLoc: time.UTC, BatchID: "marker", SourceAllowed: allowOpenwechat}
+	strict := DiscoverConfig{Now: now, DayLoc: time.UTC, BatchID: "marker", SourceAllowed: allowWhatsApp}
 	rep1, err := RunDiscover(context.Background(), DiscoverDeps{KB: kb, Store: store, Config: strict})
 	if err != nil {
 		t.Fatal(err)

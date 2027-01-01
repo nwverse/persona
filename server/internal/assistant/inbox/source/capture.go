@@ -69,6 +69,9 @@ func Update(it *record.InboxItem) assistantwire.ExternalInboxEvent {
 		if refURL := Tag(it.Connector.Tags, connector.TagExternalObject); refURL != "" {
 			event.URL = taskapp.SourceURL(refURL)
 		}
+		if tags := connectorEventTags(it.Connector.Tags); len(tags) > 0 {
+			event.Tags = tags
+		}
 	}
 	if it.Mail != nil {
 		event.Senders = append(event.Senders, CleanText(it.Mail.From.Email, 256))
@@ -108,6 +111,40 @@ func (d *Directory) BackfillExternalPath(snap *record.InboxItem) {
 
 func CleanText(text string, limit int) string {
 	return textfmt.Clip(textfmt.OneLine(strings.ReplaceAll(text, "\x00", "")), limit)
+}
+
+// connectorEventTags copies only trusted structured connector tags onto ExternalInboxEvent.
+// Message titles, previews, and bodies are never parsed for tags.
+func connectorEventTags(raw []connector.Tag) map[string][]string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var out map[string][]string
+	for _, tag := range raw {
+		key := strings.ToLower(strings.TrimSpace(tag.Key))
+		val := strings.TrimSpace(tag.Value)
+		if key == "" || val == "" || len(key) > 64 || len(val) > 256 {
+			continue
+		}
+		if strings.ContainsAny(key, "\r\n\t\x00") || strings.ContainsAny(val, "\r\n\t\x00") {
+			continue
+		}
+		if out == nil {
+			out = map[string][]string{}
+		}
+		existing := out[key]
+		dup := false
+		for _, prev := range existing {
+			if prev == val {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out[key] = append(existing, val)
+		}
+	}
+	return out
 }
 
 func (b *Pass) Explain(it *record.InboxItem) {

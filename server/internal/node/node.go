@@ -440,15 +440,11 @@ type Node struct {
 	ompTranscripts *light.TranscriptCache
 	ompFiles       map[string]string // omp session id -> the session file herdr's omp integration reported (ompresume.go)
 
-	// cursor reads Cursor CLI's conversations under ~/.cursor once the manager turns it on (node.configure
-	// cursor_history, cursor_history.go); off by default.
-	cursor cursorState
+	// cursor owns the Cursor terminal driver's history/watch, pane, approval, hook and assistant-root state. The
+	// manager turns disk history on with node.configure (cursor_history.go); it is off by default.
+	cursor cursor.Local
 	// cursorStarts: how the manager wants new Cursor sessions started (node.configure cursor_acp, cursor_default_permission_mode)
 	cursorStarts cursor.StartSettings
-	// cursorPanes: which conversation each Cursor pane runs and its turn (cursor_pane.go)
-	cursorPanes cursor.PaneStore
-	// cursorAsk: when each open Cursor approval card was first seen (cursorask.go)
-	cursorAsk cursor.AskTracker
 
 	// usageRetried: when a conversation's message was last sent again after its transcript's usage was repaired
 	// (assistant_usage.go): once in a while at most. Under mu; nil until the first.
@@ -1139,8 +1135,8 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	go n.recoverAssistantTasksAfterConfig(ctx, func(id, text string) error { return n.recoverAssistantSend(ctx, id, text) })
 	panes := n.state.Panes()
 	n.panes.RestoreMissing(panes)
-	n.cursor.roots.SetAuthorityReady(true)
-	n.cursor.roots.Restore(n.cursorBridgeHost())
+	n.cursor.SetRootsAuthorityReady(true)
+	n.cursor.RestoreRoots(n.cursorBridgeHost())
 	if n.execution().NoteKeepsRewinds(res.KeepsRewinds) {
 		n.notifySessionsSoon()
 	}
