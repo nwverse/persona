@@ -291,6 +291,10 @@ describe("ChatView inline runtime status", () => {
     const answerItem = {
       id: "answer", seq: 3, role: "assistant", kind: "text", text: "Done.", ts: "2026-12-31T00:00:02Z",
     } as Item;
+    const postAnswerThinkingItem = {
+      id: "post-answer-thinking", seq: 4, role: "assistant", kind: "thinking", text: "One more thought",
+      ts: "2026-12-31T00:00:03Z",
+    } as Item;
     const activities = [
       ["idle", false],
       ["thinking", true],
@@ -300,6 +304,7 @@ describe("ChatView inline runtime status", () => {
       ["sent", true],
       ["history-answer", false],
       ["history-thinking", false],
+      ["post-answer-thinking", true],
     ] as const;
 
     for (const waitKind of ["task", "command"] as const) {
@@ -312,6 +317,7 @@ describe("ChatView inline runtime status", () => {
         if (activity === "tool") transcriptState.items.push(toolItem);
         if (activity === "history-answer") transcriptState.items.push(answerItem);
         if (activity === "history-thinking") transcriptState.items.push(thinkingItem, answerItem);
+        if (activity === "post-answer-thinking") transcriptState.items.push(answerItem, postAnswerThinkingItem);
         if (activity === "sent") {
           setOutbox(key, [{ id: "outbox-1", text: "Follow up", images: [], at: Date.now(), state: "sending" }] as never);
         }
