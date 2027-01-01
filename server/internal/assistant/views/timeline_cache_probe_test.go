@@ -43,7 +43,7 @@ func TestTimelineProbePG(t *testing.T) {
 				check(t, d.AdoptConversation(ctx, "m", string(job.session), prefix+"seg-"+tc, "codex", h.history))
 			}
 			run := func() {
-				New(h).executeTimelineImportanceJob(ctx, job)
+				h.newComponent().executeTimelineImportanceJob(ctx, job)
 				rows, e := d.TimelineTurnJudgments(ctx, job.machine, job.session, h.history)
 				check(t, e)
 				r, ok := rows["u2#0"]
@@ -114,7 +114,7 @@ func TestTimelineInjectedJudgePG(t *testing.T) {
 	defer d.Close()
 	h := newTimelineCacheHost(3)
 	h.Host = newComponent(t, newFakeHub().withMachine(), d).host
-	c := New(h)
+	c := h.newComponent()
 	job := timelineImportanceJob{machine: "m", session: wireids.SessionID(randomHex(8))}
 	run := func() { c.executeTimelineImportanceJob(t.Context(), job) }
 	c.SetTimelineImportanceChat(h)

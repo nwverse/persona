@@ -56,7 +56,7 @@ func (s *Service) inboxRoutes() {
 		}
 		inboxcontext.WriteDraftQuickError(w, err, errors.Is(err, ledger.ErrNoItem), errors.Is(err, record.ErrReplyPolicyDenied),
 			errors.Is(err, record.ErrSuggestionStale) || errors.Is(err, record.ErrItemDone), modelUnconfigured(err),
-			errors.Is(err, errDraftWithheld) || errors.Is(err, errDraftUngrounded), errors.Is(err, record.ErrReplyPolicyBlocked), i18n.Err("assistant-inbox.draft_no_model"))
+			errors.Is(err, inboxsend.ErrDraftWithheld) || errors.Is(err, inboxsend.ErrDraftUngrounded), errors.Is(err, record.ErrReplyPolicyBlocked), i18n.Err("assistant-inbox.draft_no_model"))
 	})
 	s.handle("POST /api/v1/inbox/{id}/reply", func(w http.ResponseWriter, r *http.Request) {
 		if !s.inboxAccess().ItemUp(w, r) {
@@ -189,7 +189,7 @@ func (s *Service) replyInboxCheckedDoMode(ctx context.Context, id, text, clientI
 func (s *Service) replyInboxCheckedDoModeRole(ctx context.Context, id, text, clientID string, fromCard, file, followDirect, full bool, uid *uint32, version *string, changes ...DocChange) (record.InboxItem, error) {
 	// Reroute an AI mirror before taking the collection mutex: its durable-attempt send reacquires the same mutex for the
 	// frozen MailTarget. Genuine direct checked sends remain serialized with collection below.
-	if out, rerouted, err := s.routeLegacyReplyConfirmation(ctx, id, text, clientID, fromCard, followDirect, full, uid, version, 0, changes); rerouted {
+	if out, rerouted, err := s.inbox.replyFlow.RouteLegacy(ctx, id, text, clientID, fromCard, followDirect, full, uid, version, 0, changes); rerouted {
 		return out, err
 	}
 	if uid == nil && version == nil {

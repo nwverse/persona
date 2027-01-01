@@ -158,7 +158,7 @@ func TestHerdrCoreNativeColdCodexDiscovery(t *testing.T) {
 
 	useTestDiscovery(t)
 	tkSetDiscoveryLoaded(false)
-	argv, ok := n.codexLauncher(ctx, "codex")
+	argv, ok := n.codexCommands().Launcher(ctx, "codex")
 	if !ok || len(argv) == 0 {
 		t.Fatalf("native Codex not found: %v", argv)
 	}

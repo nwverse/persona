@@ -7,16 +7,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
-	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 // A kind handed in after the user filed the item is refused by the tool itself (the model must not be told it was
@@ -129,7 +130,7 @@ func TestInboxSuggestKindOnAnOpenItemStillKept(t *testing.T) {
 	}
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
-	if it.Suggestion == nil || it.Suggestion.Kind != SuggestConclusion || it.Tier != record.TierFYI {
+	if it.Suggestion == nil || it.Suggestion.Kind != record.SuggestConclusion || it.Tier != record.TierFYI {
 		t.Fatalf("open item: %+v", it.Suggestion)
 	}
 }
@@ -148,9 +149,9 @@ func TestInboxSuggestionRefusalOrder(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h, _, it := handledHub(t)
 			h.Service.inbox.Hold()
-			it.Agent.ProcessingTurn, it.Handoffs = "turn", []InboxHandoff{{MachineID: "server", SessionID: "s2", At: time.Now()}}
+			it.Agent.ProcessingTurn, it.Handoffs = "turn", []assistantwire.InboxHandoff{{MachineID: "server", SessionID: "s2", At: time.Now()}}
 			h.Service.inbox.Release()
-			x := &suggesting{s: h.Service, session: session, in: assist.SuggestIn{Item: it.ID, Kind: SuggestConclusion, Outcome: "done", Text: "Done", ProcessingTurn: "turn"}}
+			x := &suggesting{s: h.Service, session: session, in: assist.SuggestIn{Item: it.ID, Kind: record.SuggestConclusion, Outcome: "done", Text: "Done", ProcessingTurn: "turn"}}
 			if err := x.find(t.Context()); err != nil || (x.from != nil) != (session == "s2") {
 				t.Fatalf("the item is not found: %v, from %v", err, x.from)
 			}

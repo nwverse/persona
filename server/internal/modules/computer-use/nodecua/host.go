@@ -23,7 +23,7 @@ type Host interface {
 	PhoneScreen(ctx context.Context) *proto.PhoneScreen
 	ScreenSharing(ctx context.Context) bool
 	AwakeOperated()
-	Clipboard(ctx context.Context, params json.RawMessage) (any, error)
+	Clipboard(ctx context.Context, params json.RawMessage) (proto.ComputerClipboardResult, error)
 	LockScreen(ctx context.Context) error
 	SetNoLock(on bool) bool
 }
@@ -36,8 +36,8 @@ func (defaultHost) ScreenInput(context.Context) *proto.ScreenInput { return nil 
 func (defaultHost) PhoneScreen(context.Context) *proto.PhoneScreen { return nil }
 func (defaultHost) ScreenSharing(context.Context) bool             { return false }
 func (defaultHost) AwakeOperated()                                 {}
-func (defaultHost) Clipboard(context.Context, json.RawMessage) (any, error) {
-	return nil, errHostUnavailable
+func (defaultHost) Clipboard(context.Context, json.RawMessage) (proto.ComputerClipboardResult, error) {
+	return proto.ComputerClipboardResult{}, errHostUnavailable
 }
 func (defaultHost) LockScreen(context.Context) error { return errHostUnavailable }
 func (defaultHost) SetNoLock(bool) bool              { return false }

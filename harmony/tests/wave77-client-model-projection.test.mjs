@@ -1,7 +1,8 @@
+import { resolveArkTSImport } from './support/arkts-import.mjs';
 import { registerSnapshotTaskpool } from './support/session-snapshot-taskpool.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { stopClientTimers } from './support/test-resources.mjs';
 
@@ -48,8 +49,7 @@ registerHooks({
         '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue', '../core/TurnChanges', '../core/BotmuxSettings',
         '../core/ConversationOrder', '../core/ConversationPins', '../core/FollowUpDelivery', '../core/PendingWriteSummary', '../core/HubUrlSigner', '../core/HubFileLinks', '../core/RuntimeMemoryBudget', '../core/PhoneInterfaceStyle',
         '../core/ChatForwardWire', '../core/Markdown'].includes(specifier)) {
-        const base = new URL(specifier, context.parentURL);
-        return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
+        return resolveArkTSImport(specifier, context.parentURL);
       }
       return { url: 'w77cm-boundary:' + specifier, shortCircuit: true };
     }
@@ -64,8 +64,7 @@ registerHooks({
       return { url: 'w77cm-boundary:' + specifier, shortCircuit: true };
     }
     if (context.parentURL?.endsWith('/AssistantView.ets') && specifier.startsWith('.')) {
-      const base = new URL(specifier, context.parentURL);
-      return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
+      return resolveArkTSImport(specifier, context.parentURL);
     }
     if ((context.parentURL?.endsWith('/SessionArchive.ets') || context.parentURL?.endsWith('/SessionRelations.ets') ||
       context.parentURL?.endsWith('/NavigationContext.ets') || context.parentURL?.endsWith('/ChatDraftStore.ets') ||
@@ -80,8 +79,7 @@ registerHooks({
       return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
     }
     if (context.parentURL?.endsWith('/PhoneAgentSettings.ets') && specifier.startsWith('.')) {
-      const base = new URL(specifier, context.parentURL);
-      return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
+      return resolveArkTSImport(specifier, context.parentURL);
     }
     if ((context.parentURL?.endsWith('/AgentAttention.ets') || context.parentURL?.endsWith('/AgentViews.ets') || context.parentURL?.endsWith('/InteractionDecision.ets')) && specifier.startsWith('.')) {
       return { url: new URL(specifier + '.ets', context.parentURL).href, shortCircuit: true };

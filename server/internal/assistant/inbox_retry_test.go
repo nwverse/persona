@@ -113,7 +113,7 @@ func TestInboxRetryDeliversPendingNotes(t *testing.T) {
 	it.QueueWake(record.InboxNote{Name: prompts.NoteSelfRead}, false, failedAt)
 	h.Service.inbox.Release()
 	row := inboxAgentStoppedSnapshot(t, h, it)
-	if row.Handling.State != HandlingFailed || row.Agent.Of != row.Last || len(row.Agent.Pending) != 20 || len(h.f.sentToAgents()) != 0 {
+	if row.Handling.State != record.HandlingFailed || row.Agent.Of != row.Last || len(row.Agent.Pending) != 20 || len(h.f.sentToAgents()) != 0 {
 		t.Fatalf("failed delivery did not leave a full pending queue: %s, of=%q, last=%q, pending=%d", row.Handling.State, row.Agent.Of, row.Last, len(row.Agent.Pending))
 	}
 
@@ -279,7 +279,7 @@ func TestInboxRetryRefusesIneligibleItemsAndRollsBackFailedSave(t *testing.T) {
 		t.Fatalf("failed save: %d %v", code, out)
 	}
 	h.Service.deliverPending(context.Background())
-	if row := inboxAgentStoppedSnapshot(t, h, it); row.Handling.State != HandlingFailed || len(row.Agent.Pending) != 0 || len(h.f.sentToAgents()) != 0 {
+	if row := inboxAgentStoppedSnapshot(t, h, it); row.Handling.State != record.HandlingFailed || len(row.Agent.Pending) != 0 || len(h.f.sentToAgents()) != 0 {
 		t.Fatalf("failed write left retry work behind: %+v, %+v", row.Handling, row.Agent)
 	}
 	h.st.imu.Lock()

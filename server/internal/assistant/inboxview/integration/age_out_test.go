@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -138,10 +139,10 @@ func TestInboxNoiseAgeOutKeepsIneligibleItems(t *testing.T) {
 		{"untriaged", func(it *record.InboxItem) { it.Tier = "" }},
 		{"user-folder", func(it *record.InboxItem) { it.Folder, it.FolderBy = "Projects", assistant.FolderByUser }},
 		{"merged-member", func(it *record.InboxItem) { it.MergedInto = "action" }},
-		{"handoff", func(it *record.InboxItem) { it.Handoffs = []assistant.InboxHandoff{{SessionID: "session"}} }},
-		{"follow-up", func(it *record.InboxItem) { it.Follow = &assistant.InboxFollow{CheckAt: &now} }},
+		{"handoff", func(it *record.InboxItem) { it.Handoffs = []assistantwire.InboxHandoff{{SessionID: "session"}} }},
+		{"follow-up", func(it *record.InboxItem) { it.Follow = &assistantwire.InboxFollow{CheckAt: &now} }},
 		{"handling", func(it *record.InboxItem) {
-			it.Handling = &assistant.InboxHandling{State: record.HandlingWaiting}
+			it.Handling = &assistantwire.InboxHandling{State: record.HandlingWaiting}
 		}},
 		{"deferred", func(it *record.InboxItem) { it.Agent = &record.InboxAgent{DeferredAt: &now} }},
 		{"task-agent", func(it *record.InboxItem) { it.Agent = &record.InboxAgent{TodoID: "task"} }},

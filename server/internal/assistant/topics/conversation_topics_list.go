@@ -42,7 +42,7 @@ func (s *Component) AttachSummaries(ctx context.Context, defaultMachine, space s
 		if mid == "" {
 			continue
 		}
-		for _, alias := range s.host.PhysicalAliases(mid) {
+		for _, alias := range s.physicalAliases(mid) {
 			if alias != "" && !seenMachines[alias] {
 				seenMachines[alias] = true
 				machineIDs = append(machineIDs, alias)
@@ -73,7 +73,7 @@ func (s *Component) AttachSummaries(ctx context.Context, defaultMachine, space s
 		ambiguous := false
 		for j := range candidates {
 			cand := &candidates[j]
-			if cand.Space != convs[i].Space || !s.host.PhysicalSameMachine(cand.MachineID, effectiveMachine) {
+			if cand.Space != convs[i].Space || !s.physicalSameMachine(cand.MachineID, effectiveMachine) {
 				continue
 			}
 			if matched != nil {

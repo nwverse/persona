@@ -16,7 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
@@ -29,13 +29,13 @@ type launcherUsageRead struct {
 type launcherUsageMemStore struct {
 	*autonomyMemStore
 	mu    sync.Mutex
-	rows  []db.UsageDirSpan
+	rows  []usagestore.UsageDirSpan
 	err   error
 	block bool
 	reads []launcherUsageRead
 }
 
-func (m *launcherUsageMemStore) UsageDirSpans(ctx context.Context, bounds []time.Time, detail bool, dirs []string) ([]db.UsageDirSpan, error) {
+func (m *launcherUsageMemStore) UsageDirSpans(ctx context.Context, bounds []time.Time, detail bool, dirs []string) ([]usagestore.UsageDirSpan, error) {
 	m.mu.Lock()
 	m.reads = append(m.reads, launcherUsageRead{bounds: append([]time.Time(nil), bounds...), detail: detail, dirs: dirs})
 	block, rows, err := m.block, m.rows, m.err
@@ -47,7 +47,7 @@ func (m *launcherUsageMemStore) UsageDirSpans(ctx context.Context, bounds []time
 	return rows, err
 }
 
-func (m *launcherUsageMemStore) setOutcome(rows []db.UsageDirSpan, err error, block bool) {
+func (m *launcherUsageMemStore) setOutcome(rows []usagestore.UsageDirSpan, err error, block bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.rows, m.err, m.block = rows, err, block
@@ -59,14 +59,14 @@ func (m *launcherUsageMemStore) lastReads() []launcherUsageRead {
 	return append([]launcherUsageRead(nil), m.reads...)
 }
 
-func usageSpan(launcher, model string, input, cacheWrite, cacheRead, output int64) db.UsageDirSpan {
-	return db.UsageDirSpan{
+func usageSpan(launcher, model string, input, cacheWrite, cacheRead, output int64) usagestore.UsageDirSpan {
+	return usagestore.UsageDirSpan{
 		Machine: "box", Dir: "/code/app", Agent: "claude", Model: model, Launcher: launcher,
 		Input: input, CacheWrite: cacheWrite, CacheRead: cacheRead, Output: output, Requests: 1,
 	}
 }
 
-func newUsageService(t *testing.T, tier string, groups []models.LauncherGroup, rows ...db.UsageDirSpan) (*assistant.Service, *launcherUsageMemStore) {
+func newUsageService(t *testing.T, tier string, groups []models.LauncherGroup, rows ...usagestore.UsageDirSpan) (*assistant.Service, *launcherUsageMemStore) {
 	t.Helper()
 	ctx := context.Background()
 	base := &autonomyMemStore{MemStore: &platformtest.MemStore{}}

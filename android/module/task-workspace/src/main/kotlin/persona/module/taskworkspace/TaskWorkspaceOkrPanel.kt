@@ -1,7 +1,6 @@
 package persona.module.taskworkspace
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -19,16 +18,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -37,62 +34,70 @@ import persona.core.designsystem.JButton
 import persona.core.designsystem.JButtonKind
 import persona.core.designsystem.JButtonSize
 import persona.core.designsystem.JCard
-import persona.core.designsystem.JChip
 import persona.core.designsystem.JIcon
 import persona.core.designsystem.JIconButton
-import persona.core.designsystem.JLoading
 import persona.core.designsystem.JNotice
+import persona.core.designsystem.JSpark
+import persona.core.designsystem.JSparkline
+import persona.core.designsystem.JStatusDot
 import persona.core.designsystem.JTag
-import persona.core.designsystem.LocalViewBlocks
 import persona.core.designsystem.PersonaTheme
+import persona.core.designsystem.SparkSize
 import persona.core.designsystem.Status
-import persona.core.designsystem.Tokens
 import persona.core.designsystem.Tone
+import persona.core.designsystem.Tokens
 import persona.core.designsystem.icons.PersonaIcons
 
 /**
- * Read-only Direction OKR board embedded in the Task Workspace Direction perspective
- * (`okr-android-host`, Refs #41219).
+ * Live title/status reference for a task linked from a key result. Titles are resolved from the
+ * current workspace task map at composition time and are never cached in OKR state, so a renamed
+ * or deleted task always reflects the latest workspace projection.
+ */
+data class OkrLinkedTask(
+    val id: String,
+    val title: String,
+    val status: Status,
+)
+
+/**
+ * Lightweight, read-only Direction OKR board (Refs #51120):
+ * - Objective, guardrails and out-of-scope context.
+ * - Key results with three strictly separated expandable regions: criteria, newest-first notes
+ *   with cursor pagination, and live linked tasks.
+ * - An independent observations board (metrics, trend sparkline, optional table) decoupled from OKR.
  *
- * - Default request omits `presentation=view` and renders authoritative server scalars, cycle info,
- *   and freshness state first.
- * - Custom presentation details start collapsed by default (progressive disclosure) and only fetch
- *   `presentation=view&page=1` when explicitly expanded.
- * - Reuses `LocalViewBlocks.current` for read-only view rendering with whole-view atomic degradation
- *   to `fallback` plain-text summary / native scalar header whenever unsupported or unavailable.
+ * The card renders nothing when neither OKR nor metrics is enabled, while loading, or when the
+ * hub/module is unavailable (404/501/503). It never shows a direction-level health light,
+ * total score, percentage progress bar or any collection/approval controls.
  */
 @Composable
 internal fun DirectionOkrBoardCard(
     okr: DirectionOkrUiState,
+    resolveTask: (String) -> OkrLinkedTask?,
+    onOpenTask: (String) -> Unit,
     onRefresh: () -> Unit,
-    onSelectMetric: (String) -> Unit,
-    onTogglePresentation: () -> Unit,
-    onGoToPage: (Int) -> Unit,
-    onReloadLatestPresentation: () -> Unit,
+    onToggleKr: (String) -> Unit,
+    onLoadMoreNotes: (String) -> Unit,
+    onLoadMorePoints: (String) -> Unit,
+    onEnsureLinkedTasks: (List<String>) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    val outcome = okr.boardOutcome
-    val board = okr.effectiveBoard
-
-    // Gracefully hide when the hub/module does not serve OKR or the direction hid UI visibility.
-    if (outcome is TaskWorkspaceOutcome.Unavailable && board == null) return
-    if (board != null && !board.controls.uiVisible) return
-
-    if (okr.loading && board == null) {
-        JCard(modifier = modifier.testTag("task-workspace-okr-loading")) {
-            JLoading(text = stringResource(R.string.task_workspace_okr_loading))
+    val snapshot = okr.snapshot
+    if (snapshot == null) {
+        if (okr.loadError) {
+            OkrLoadErrorCard(onRefresh)
+        }
+        return
+    }
+    if (!okr.visible) {
+        if (okr.loadError) {
+            OkrLoadErrorCard(onRefresh)
         }
         return
     }
 
-    if (board == null) {
-        OkrBoardErrorNotice(
-            outcome = outcome,
-            onRetry = onRefresh,
-            modifier = modifier,
-        )
-        return
-    }
+    val palette = PersonaTheme.palette
+    val type = PersonaTheme.type
 
     JCard(
         modifier = modifier
@@ -103,325 +108,837 @@ internal fun DirectionOkrBoardCard(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
         ) {
-            OkrBoardHeader(
-                board = board,
-                series = okr.activeSeries,
-                refreshing = okr.refreshing,
-                onRefresh = onRefresh,
-            )
-
-            if (outcome != null && outcome !is TaskWorkspaceOutcome.Loaded) {
-                OkrBoardSoftErrorBanner(outcome = outcome, onRetry = onRefresh)
-            }
-
-            if (board.metrics.size > 1) {
-                OkrMetricSelectorStrip(
-                    metrics = board.metrics,
-                    selectedMetricId = okr.activeMetricBoard?.metric?.id,
-                    onSelectMetric = onSelectMetric,
+            if (snapshot.legacyChanged) {
+                JNotice(
+                    text = stringResource(R.string.task_workspace_okr_legacy_changed),
+                    status = Status.Unknown,
+                    icon = PersonaIcons.info,
+                    modifier = Modifier.testTag("task-workspace-okr-legacy"),
                 )
             }
 
-            val metricBoard = okr.activeMetricBoard
-            if (metricBoard != null) {
-                OkrScalarMetricSummary(
-                    metricBoard = metricBoard,
-                    series = okr.activeSeries,
+            if (okr.loadError) {
+                JNotice(
+                    text = stringResource(R.string.task_workspace_okr_load_failed),
+                    status = Status.Error,
+                    icon = PersonaIcons.error,
+                    actionLabel = stringResource(R.string.task_workspace_retry),
+                    onAction = onRefresh,
+                    inlineAction = true,
+                    modifier = Modifier.testTag("task-workspace-okr-load-error"),
                 )
-            } else {
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                JIcon(
+                    icon = PersonaIcons.goal,
+                    contentDescription = null,
+                    tint = palette.ink2,
+                    modifier = Modifier.padding(end = Tokens.Space.xs),
+                )
                 Text(
-                    text = stringResource(R.string.task_workspace_okr_no_metrics),
-                    style = PersonaTheme.type.callout,
-                    color = PersonaTheme.palette.ink3,
-                    modifier = Modifier.testTag("task-workspace-okr-empty-metrics"),
-                )
-            }
-
-            OkrPresentationDisclosureSection(
-                okr = okr,
-                onToggle = onTogglePresentation,
-                onGoToPage = onGoToPage,
-                onReloadLatest = onReloadLatestPresentation,
-            )
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun OkrBoardHeader(
-    board: OkrBoardWire,
-    series: OkrSeriesStateWire?,
-    refreshing: Boolean,
-    onRefresh: () -> Unit,
-) {
-    val palette = PersonaTheme.palette
-    val type = PersonaTheme.type
-    val cycle = board.cycle?.cycle
-    val periodRange = remember(cycle?.periodStart, cycle?.periodEnd) {
-        cycle?.let { TaskWorkspaceOkrProjection.formatPeriodRange(it.periodStart, it.periodEnd) }
-    }
-    val cycleSubtitle = remember(cycle?.title, periodRange) {
-        listOfNotNull(
-            cycle?.title?.trim()?.takeIf { it.isNotEmpty() },
-            periodRange,
-        ).joinToString(" · ").takeIf { it.isNotEmpty() }
-    }
-
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
-        ) {
-            JIcon(
-                icon = PersonaIcons.goal,
-                contentDescription = null,
-                size = Tokens.Size.iconXS,
-                tint = palette.accent,
-                decorative = true,
-            )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs),
-            ) {
-                Text(
-                    text = stringResource(R.string.task_workspace_okr_heading),
+                    text = stringResource(R.string.task_workspace_okr_section_heading),
                     style = type.headline,
                     color = palette.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.semantics { heading() },
+                    modifier = Modifier.weight(1f),
                 )
-                if (cycleSubtitle != null) {
-                    Text(
-                        text = cycleSubtitle,
-                        style = type.caption,
-                        color = palette.ink3,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.testTag("task-workspace-okr-cycle"),
+                JIconButton(
+                    icon = PersonaIcons.retry,
+                    contentDescription = stringResource(R.string.task_workspace_refresh),
+                    onClick = onRefresh,
+                    modifier = Modifier.testTag("task-workspace-okr-refresh"),
+                )
+            }
+
+            val okrContent = snapshot.okr?.takeIf { snapshot.okrVisible }
+            if (okrContent != null) {
+                if (okrContent.objective.isNotBlank()) {
+                    OkrLabeledParagraph(
+                        label = stringResource(R.string.task_workspace_okr_objective_label),
+                        body = okrContent.objective,
+                        tag = "task-workspace-okr-objective",
                     )
                 }
-            }
-            JIconButton(
-                icon = PersonaIcons.retry,
-                contentDescription = stringResource(R.string.task_workspace_okr_refresh),
-                onClick = onRefresh,
-                enabled = !refreshing,
-                modifier = Modifier.testTag("task-workspace-okr-refresh"),
-            )
-        }
-
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
-            verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
-            modifier = Modifier.testTag("task-workspace-okr-status-pills"),
-        ) {
-            if (cycle != null) {
-                JTag(
-                    text = stringResource(cycleStateLabelRes(cycle.phase, cycle.status)),
-                    tone = cycleStateTone(cycle.status),
-                )
-            }
-            val freshness = series?.freshnessState
-                ?.takeIf { it != OkrFreshnessState.Unknown }
-                ?: if (series != null && !TaskWorkspaceOkrProjection.hasCurrentMeasurement(series)) {
-                    OkrFreshnessState.Missing
-                } else {
-                    board.presentation?.freshnessState?.takeIf { it != OkrFreshnessState.Unknown }
+                if (okrContent.guardrails.isNotEmpty()) {
+                    OkrBulletList(
+                        label = stringResource(R.string.task_workspace_okr_guardrails_label),
+                        items = okrContent.guardrails,
+                        icon = PersonaIcons.protection,
+                        tag = "task-workspace-okr-guardrails",
+                    )
                 }
-            if (freshness != null) {
-                JTag(
-                    text = stringResource(freshnessLabelRes(freshness)),
-                    tone = freshnessTone(freshness),
-                    modifier = Modifier.testTag("task-workspace-okr-freshness"),
+                if (okrContent.outOfScope.isNotEmpty()) {
+                    OkrBulletList(
+                        label = stringResource(R.string.task_workspace_okr_out_of_scope_label),
+                        items = okrContent.outOfScope,
+                        icon = PersonaIcons.model,
+                        tag = "task-workspace-okr-out-of-scope",
+                    )
+                }
+
+                OkrKeyResultSection(
+                    okr = okr,
+                    keyResults = okrContent.keyResults,
+                    resolveTask = resolveTask,
+                    onOpenTask = onOpenTask,
+                    onToggleKr = onToggleKr,
+                    onLoadMoreNotes = onLoadMoreNotes,
+                    onEnsureLinkedTasks = onEnsureLinkedTasks,
                 )
             }
-            val collection = series?.collectionState
-            if (collection == OkrCollectionState.Unauthorized || collection == OkrCollectionState.Offline) {
-                JTag(
-                    text = stringResource(collectionLabelRes(collection)),
-                    tone = Tone.Caution,
+
+            val metrics = snapshot.metrics?.takeIf { snapshot.metricsVisible }
+            if (metrics != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(Tokens.Size.line)
+                        .background(palette.line),
+                )
+                OkrMetricsSection(
+                    okr = okr,
+                    metrics = metrics,
+                    onLoadMorePoints = onLoadMorePoints,
                 )
             }
         }
     }
 }
 
+/** Compact retry card shown when the initial OKR load fails transiently (offline/5xx). */
 @Composable
-private fun OkrMetricSelectorStrip(
-    metrics: List<OkrMetricBoardWire>,
-    selectedMetricId: String?,
-    onSelectMetric: (String) -> Unit,
-) {
-    Row(
+private fun OkrLoadErrorCard(onRefresh: () -> Unit) {
+    JCard(
         modifier = Modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
-            .testTag("task-workspace-okr-metric-selector"),
-        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+            .testTag("task-workspace-okr-panel"),
     ) {
-        for (metricBoard in metrics) {
-            val id = metricBoard.metric.id
-            val label = metricBoard.metric.title.trim().ifEmpty { id }
-            JChip(
-                text = label,
-                selected = id == selectedMetricId,
-                onClick = { onSelectMetric(id) },
-                modifier = Modifier.testTag("task-workspace-okr-metric-chip-$id"),
-            )
+        JNotice(
+            text = stringResource(R.string.task_workspace_okr_load_failed),
+            status = Status.Error,
+            icon = PersonaIcons.error,
+            actionLabel = stringResource(R.string.task_workspace_retry),
+            onAction = onRefresh,
+            inlineAction = true,
+            modifier = Modifier.testTag("task-workspace-okr-load-error"),
+        )
+    }
+}
+
+@Composable
+private fun OkrLabeledParagraph(
+    label: String,
+    body: String,
+    tag: String,
+) {
+    val palette = PersonaTheme.palette
+    Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs)) {
+        Text(label, style = PersonaTheme.type.labelSmall, color = palette.ink3)
+        Text(
+            text = body,
+            style = PersonaTheme.type.body,
+            color = palette.ink,
+            modifier = Modifier.testTag(tag),
+        )
+    }
+}
+
+@Composable
+private fun OkrBulletList(
+    label: String,
+    items: List<String>,
+    icon: persona.core.designsystem.icons.PhIcon,
+    tag: String,
+) {
+    val palette = PersonaTheme.palette
+    Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            JIcon(icon, contentDescription = null, size = Tokens.Size.iconXS, tint = palette.ink3)
+            Spacer(Modifier.width(Tokens.Space.xs))
+            Text(label, style = PersonaTheme.type.labelSmall, color = palette.ink3)
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag(tag)
+                .padding(start = Tokens.Space.l),
+            verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs),
+        ) {
+            for (item in items) {
+                Row {
+                    Text("•", style = PersonaTheme.type.callout, color = palette.ink2)
+                    Spacer(Modifier.width(Tokens.Space.xs))
+                    Text(item, style = PersonaTheme.type.callout, color = palette.ink)
+                }
+            }
         }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun OkrScalarMetricSummary(
-    metricBoard: OkrMetricBoardWire,
-    series: OkrSeriesStateWire?,
+private fun OkrKeyResultSection(
+    okr: DirectionOkrUiState,
+    keyResults: List<OkrKeyResult>,
+    resolveTask: (String) -> OkrLinkedTask?,
+    onOpenTask: (String) -> Unit,
+    onToggleKr: (String) -> Unit,
+    onLoadMoreNotes: (String) -> Unit,
+    onEnsureLinkedTasks: (List<String>) -> Unit,
+) {
+    val palette = PersonaTheme.palette
+    Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+        Text(
+            text = stringResource(R.string.task_workspace_okr_kr_list_label),
+            style = PersonaTheme.type.label,
+            color = palette.ink2,
+        )
+        if (keyResults.isEmpty()) {
+            Text(
+                text = stringResource(R.string.task_workspace_okr_kr_empty),
+                style = PersonaTheme.type.callout,
+                color = palette.ink3,
+                modifier = Modifier.testTag("task-workspace-okr-kr-empty"),
+            )
+        } else {
+            for (kr in keyResults) {
+                OkrKeyResultRow(
+                    kr = kr,
+                    expanded = kr.id in okr.expandedKrIds,
+                    notes = okr.notesFor(kr.id),
+                    noteCursor = okr.nextNoteCursor(kr.id),
+                    notesLoading = kr.id in okr.loadingNotesKrIds,
+                    pagingLocked = okr.refreshing,
+                    resolveTask = resolveTask,
+                    onOpenTask = onOpenTask,
+                    onToggle = { onToggleKr(kr.id) },
+                    onLoadMoreNotes = { onLoadMoreNotes(kr.id) },
+                    onEnsureLinkedTasks = onEnsureLinkedTasks,
+                    snapshotGeneration = okr.okrSnapshotGen,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun OkrKeyResultRow(
+    kr: OkrKeyResult,
+    expanded: Boolean,
+    notes: List<OkrProgressNote>,
+    noteCursor: String?,
+    notesLoading: Boolean,
+    resolveTask: (String) -> OkrLinkedTask?,
+    onOpenTask: (String) -> Unit,
+    onToggle: () -> Unit,
+    onLoadMoreNotes: () -> Unit,
+    onEnsureLinkedTasks: (List<String>) -> Unit,
+    snapshotGeneration: Long = 0L,
+    pagingLocked: Boolean = false,
 ) {
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
-    val shape = PersonaTheme.shapes.controlShape
-    val metric = metricBoard.metric
-    val unit = metric.unit
-
+    val expandDescription = if (expanded) {
+        stringResource(R.string.task_workspace_okr_kr_collapse, kr.title)
+    } else {
+        stringResource(R.string.task_workspace_okr_kr_expand, kr.title)
+    }
+    val stateExpandedLabel = stringResource(R.string.task_workspace_okr_state_expanded)
+    val stateCollapsedLabel = stringResource(R.string.task_workspace_okr_state_collapsed)
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(shape)
-            .background(palette.sunken)
-            .border(Tokens.Size.line, palette.line, shape)
-            .padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.s)
-            .semantics(mergeDescendants = true) {}
-            .testTag("task-workspace-okr-scalar-header"),
-        verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+            .clip(PersonaTheme.shapes.controlShape),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = Tokens.MinTouch.android)
+                .testTag("task-workspace-okr-kr-${kr.id}")
+                .clickable(
+                    role = Role.Button,
+                    onClickLabel = expandDescription,
+                    onClick = onToggle,
+                )
+                .semantics {
+                    stateDescription = if (expanded) {
+                        stateExpandedLabel
+                    } else {
+                        stateCollapsedLabel
+                    }
+                }
+                .padding(vertical = Tokens.Space.s),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
         ) {
+            if (kr.status != OkrKrStatus.Unknown) {
+                JTag(
+                    text = krStatusLabel(kr.status),
+                    tone = krStatusTone(kr.status),
+                    modifier = Modifier.padding(end = Tokens.Space.xs),
+                )
+            }
+            if (!kr.scale.isNullOrBlank()) {
+                JTag(
+                    text = kr.scale,
+                    tone = Tone.Neutral,
+                    modifier = Modifier.padding(end = Tokens.Space.xs),
+                )
+            }
             Text(
-                text = metric.title.trim().ifEmpty { metric.id },
+                text = kr.title,
                 style = type.bodyStrong,
                 color = palette.ink,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (series != null && series.targetStatus != OkrTargetStatus.NotConfigured &&
-                series.targetStatus != OkrTargetStatus.Unknown
+            JIcon(
+                icon = if (expanded) PersonaIcons.collapse else PersonaIcons.disclosure,
+                contentDescription = expandDescription,
+                tint = palette.ink3,
+            )
+        }
+
+        if (expanded) {
+            LaunchedEffect(kr.id, kr.linkedTaskIds, snapshotGeneration) {
+                onEnsureLinkedTasks(kr.linkedTaskIds)
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = Tokens.Space.s, end = Tokens.Space.s, bottom = Tokens.Space.s),
+                verticalArrangement = Arrangement.spacedBy(Tokens.Space.m),
             ) {
-                JTag(
-                    text = stringResource(targetStatusLabelRes(series.targetStatus)),
-                    tone = targetStatusTone(series.targetStatus),
-                    modifier = Modifier.testTag("task-workspace-okr-target-status"),
-                )
-            } else if (series != null && series.measurementTrust == OkrMeasurementTrust.DefinitionChanged) {
-                JTag(
-                    text = stringResource(R.string.task_workspace_okr_target_incomparable),
-                    tone = Tone.Caution,
-                    modifier = Modifier.testTag("task-workspace-okr-target-status"),
+                // Zone 1: acceptance criteria.
+                OkrDetailZone(label = stringResource(R.string.task_workspace_okr_kr_criteria_label)) {
+                    if (kr.criteria.isEmpty()) {
+                        OkrMutedText(stringResource(R.string.task_workspace_okr_kr_criteria_empty))
+                    } else {
+                        for (criterion in kr.criteria) {
+                            OkrBulletedText(criterion)
+                        }
+                    }
+                }
+
+                // Zone 2: newest-first progress notes with cursor pagination.
+                OkrDetailZone(label = stringResource(R.string.task_workspace_okr_kr_notes_label)) {
+                    if (notes.isEmpty()) {
+                        OkrMutedText(stringResource(R.string.task_workspace_okr_kr_notes_empty))
+                    } else {
+                        for (note in notes) {
+                            OkrNoteItem(note)
+                        }
+                    }
+                    if (noteCursor != null) {
+                        JButton(
+                            text = if (notesLoading) {
+                                stringResource(R.string.task_workspace_okr_loading_more)
+                            } else {
+                                stringResource(R.string.task_workspace_okr_load_more)
+                            },
+                            onClick = onLoadMoreNotes,
+                            kind = JButtonKind.Quiet,
+                            size = JButtonSize.Small,
+                            enabled = !notesLoading && !pagingLocked,
+                            loading = notesLoading,
+                            modifier = Modifier.testTag("task-workspace-okr-notes-load-more-${kr.id}"),
+                        )
+                    }
+                }
+
+                // Zone 3: live linked tasks resolved from the current workspace map.
+                OkrDetailZone(label = stringResource(R.string.task_workspace_okr_kr_tasks_label)) {
+                    if (kr.linkedTaskIds.isEmpty()) {
+                        OkrMutedText(stringResource(R.string.task_workspace_okr_kr_tasks_empty))
+                    } else {
+                        for (taskId in kr.linkedTaskIds) {
+                            val task = resolveTask(taskId)
+                            if (task != null) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = Tokens.MinTouch.android)
+                                        .clip(PersonaTheme.shapes.controlShape)
+                                        .clickable(role = Role.Button) { onOpenTask(taskId) }
+                                        .testTag("task-workspace-okr-task-$taskId")
+                                        .padding(vertical = Tokens.Space.xs),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    JStatusDot(status = task.status, size = Tokens.Size.dotS)
+                                    Spacer(Modifier.width(Tokens.Space.s))
+                                    Text(
+                                        text = task.status.localizedLabel,
+                                        style = PersonaTheme.type.micro,
+                                        color = PersonaTheme.palette.ink3,
+                                        maxLines = 1,
+                                    )
+                                    Spacer(Modifier.width(Tokens.Space.xs))
+                                    Text(
+                                        text = task.title,
+                                        style = PersonaTheme.type.callout,
+                                        color = PersonaTheme.palette.ink,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    JIcon(
+                                        icon = PersonaIcons.link,
+                                        contentDescription = null,
+                                        size = Tokens.Size.iconXS,
+                                        tint = PersonaTheme.palette.ink3,
+                                    )
+                                }
+                            } else {
+                                val shortId = shortTaskId(taskId)
+                                val unavailableDescription =
+                                    stringResource(R.string.task_workspace_okr_task_unavailable)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = Tokens.MinTouch.android)
+                                        .padding(vertical = Tokens.Space.xs)
+                                        .testTag("task-workspace-okr-task-placeholder-$taskId")
+                                        .semantics {
+                                            contentDescription = "$shortId. $unavailableDescription"
+                                        },
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    JIcon(
+                                        icon = PersonaIcons.link,
+                                        contentDescription = null,
+                                        size = Tokens.Size.iconXS,
+                                        tint = PersonaTheme.palette.ink3,
+                                    )
+                                    Spacer(Modifier.width(Tokens.Space.s))
+                                    Text(
+                                        text = stringResource(R.string.task_workspace_okr_task_placeholder, shortId),
+                                        style = PersonaTheme.type.callout,
+                                        color = PersonaTheme.palette.ink3,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OkrDetailZone(
+    label: String,
+    content: @Composable () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+        Text(
+            text = label,
+            style = PersonaTheme.type.labelSmall,
+            color = PersonaTheme.palette.ink3,
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs)) {
+            content()
+        }
+    }
+}
+
+@Composable
+private fun OkrMutedText(text: String) {
+    Text(text, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3)
+}
+
+@Composable
+private fun OkrBulletedText(text: String) {
+    Row {
+        Text("•", style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink2)
+        Spacer(Modifier.width(Tokens.Space.xs))
+        Text(
+            text = text,
+            style = PersonaTheme.type.callout,
+            color = PersonaTheme.palette.ink,
+        )
+    }
+}
+
+@Composable
+private fun OkrNoteItem(note: OkrProgressNote) {
+    val palette = PersonaTheme.palette
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(PersonaTheme.shapes.controlShape)
+            .background(palette.surfaceStrong)
+            .padding(Tokens.Space.s),
+        verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs),
+    ) {
+        Text(
+            text = note.text.ifBlank { "—" },
+            style = PersonaTheme.type.callout,
+            color = palette.ink,
+        )
+        val time = OkrFormat.timestamp(note.at)
+        if (time != null) {
+            Text(time, style = PersonaTheme.type.micro, color = palette.ink3)
+        }
+    }
+}
+
+@Composable
+private fun OkrMetricsSection(
+    okr: DirectionOkrUiState,
+    metrics: DirectionMetricsContent,
+    onLoadMorePoints: (String) -> Unit,
+) {
+    val palette = PersonaTheme.palette
+    Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
+        Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs)) {
+            Text(
+                text = stringResource(R.string.task_workspace_okr_metrics_heading),
+                style = PersonaTheme.type.label,
+                color = palette.ink2,
+            )
+            Text(
+                text = stringResource(R.string.task_workspace_okr_metrics_note),
+                style = PersonaTheme.type.caption,
+                color = palette.ink3,
+            )
+        }
+
+        for (metric in metrics.metrics) {
+            OkrMetricCard(
+                metric = metric,
+                points = okr.pointsFor(metric.id),
+                nextCursor = okr.nextPointCursor(metric.id),
+                loading = metric.id in okr.loadingPointsMetricIds,
+                pagingLocked = okr.refreshing,
+                onLoadMore = { onLoadMorePoints(metric.id) },
+            )
+        }
+
+        metrics.table?.let { table ->
+            OkrMetricTableView(table)
+        }
+    }
+}
+
+@Composable
+private fun OkrMetricCard(
+    metric: OkrMetric,
+    points: List<OkrMetricPoint>,
+    nextCursor: String?,
+    loading: Boolean,
+    pagingLocked: Boolean = false,
+    onLoadMore: () -> Unit,
+) {
+    val palette = PersonaTheme.palette
+    val latest = points.firstOrNull()
+    val chartValues = points.asReversed().map { it.value }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(PersonaTheme.shapes.cardShape)
+            .background(palette.surfaceStrong)
+            .padding(Tokens.Space.m),
+        verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = metric.title,
+                style = PersonaTheme.type.bodyStrong,
+                color = palette.ink,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (!metric.unit.isNullOrBlank()) {
+                JTag(text = metric.unit, tone = Tone.Neutral)
+            }
+        }
+
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text(
+                text = OkrFormat.value(latest?.value, metric.unit),
+                style = PersonaTheme.type.title,
+                color = palette.ink,
+                modifier = Modifier.testTag("task-workspace-okr-metric-latest-${metric.id}"),
+            )
+            Spacer(Modifier.width(Tokens.Space.s))
+            val time = OkrFormat.timestamp(latest?.at)
+            if (time != null) {
+                Text(
+                    text = time,
+                    style = PersonaTheme.type.caption,
+                    color = palette.ink3,
+                    modifier = Modifier.padding(bottom = Tokens.Space.xxs),
                 )
             }
         }
 
-        if (series != null) {
-            val hasCurrent = remember(series) {
-                TaskWorkspaceOkrProjection.hasCurrentMeasurement(series)
-            }
-            val currentText = remember(series, unit) {
-                TaskWorkspaceOkrProjection.formatCurrentValue(series, unit)
-            }
-            val targetText = remember(metric.target, unit) {
-                metric.target?.let { TaskWorkspaceOkrProjection.formatValue(it, unit) }
-            }
-            val baselineText = remember(metric, series, unit) {
-                TaskWorkspaceOkrProjection.formatBaselineValue(metric, series, unit)
-            }
-            val deltaText = remember(metric, series, unit) {
-                TaskWorkspaceOkrProjection.formatNetChange(metric, series, unit)
-            }
-            val progressText = remember(hasCurrent, series.progressRatio) {
-                if (hasCurrent) {
-                    TaskWorkspaceOkrProjection.formatServerProgressPercent(series.progressRatio)
-                } else {
-                    null
-                }
-            }
+        Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xl)) {
+            OkrMetricFact(
+                label = stringResource(R.string.task_workspace_okr_metric_baseline),
+                value = OkrFormat.value(metric.baseline, metric.unit),
+            )
+            OkrMetricFact(
+                label = stringResource(R.string.task_workspace_okr_metric_target),
+                value = OkrFormat.value(metric.target, metric.unit),
+            )
+        }
 
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.l),
-                verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                OkrScalarReadout(
-                    label = stringResource(R.string.task_workspace_okr_metric_current),
-                    value = currentText,
-                    emphasized = true,
-                    valueTag = "task-workspace-okr-current-value",
-                )
-                if (targetText != null) {
-                    OkrScalarReadout(
-                        label = stringResource(R.string.task_workspace_okr_metric_target),
-                        value = targetText,
-                    )
-                }
-                OkrScalarReadout(
-                    label = stringResource(R.string.task_workspace_okr_metric_baseline),
-                    value = baselineText,
-                    valueTag = "task-workspace-okr-baseline-value",
-                )
-                OkrScalarReadout(
-                    label = stringResource(R.string.task_workspace_okr_metric_delta),
-                    value = deltaText,
-                    valueTag = "task-workspace-okr-delta-value",
-                )
-                if (progressText != null) {
-                    OkrScalarReadout(
-                        label = stringResource(R.string.task_workspace_okr_metric_progress),
-                        value = progressText,
-                    )
-                }
-            }
-
-            val measuredAt = remember(series.lastMeasuredAt) {
-                TaskWorkspaceOkrProjection.shortIsoTimestamp(series.lastMeasuredAt)
-            }
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
-                verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                if (measuredAt != null) {
-                    Text(
-                        text = stringResource(R.string.task_workspace_okr_last_measured, measuredAt),
-                        style = type.micro,
-                        color = palette.ink3,
-                    )
-                }
-                if (series.budgetStatus == OkrBudgetStatus.Within || series.budgetStatus == OkrBudgetStatus.Exceeded) {
-                    JTag(
-                        text = stringResource(
-                            if (series.budgetStatus == OkrBudgetStatus.Exceeded) {
-                                R.string.task_workspace_okr_budget_exceeded
-                            } else {
-                                R.string.task_workspace_okr_budget_within
-                            },
-                        ),
-                        tone = if (series.budgetStatus == OkrBudgetStatus.Exceeded) Tone.Danger else Tone.Positive,
-                    )
-                }
-            }
+        if (chartValues.size >= 2) {
+            val chartDescription =
+                stringResource(R.string.task_workspace_okr_chart_label, metric.title)
+            JSparkline(
+                spark = JSpark(values = chartValues, fill = true),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(SparkSize.height)
+                    .testTag("task-workspace-okr-spark-${metric.id}")
+                    .semantics {
+                        contentDescription = chartDescription
+                    },
+            )
         } else {
             Text(
-                text = stringResource(R.string.task_workspace_okr_no_measurement),
-                style = type.callout,
+                text = stringResource(R.string.task_workspace_okr_chart_no_points),
+                style = PersonaTheme.type.caption,
+                color = palette.ink3,
+            )
+        }
+
+        latest?.note?.takeIf { it.isNotBlank() }?.let { note ->
+            Text(note, style = PersonaTheme.type.caption, color = palette.ink2)
+        }
+
+        if (nextCursor != null) {
+            JButton(
+                text = if (loading) {
+                    stringResource(R.string.task_workspace_okr_loading_more)
+                } else {
+                    stringResource(R.string.task_workspace_okr_metric_load_more)
+                },
+                onClick = onLoadMore,
+                kind = JButtonKind.Quiet,
+                size = JButtonSize.Small,
+                enabled = !loading && !pagingLocked,
+                loading = loading,
+                modifier = Modifier.testTag("task-workspace-okr-points-load-more-${metric.id}"),
+            )
+        }
+    }
+}
+
+@Composable
+private fun OkrMetricFact(label: String, value: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs)) {
+        Text(label, style = PersonaTheme.type.micro, color = PersonaTheme.palette.ink3)
+        Text(value, style = PersonaTheme.type.number, color = PersonaTheme.palette.ink)
+    }
+}
+
+@Composable
+private fun OkrMetricTableView(table: OkrMetricTable) {
+    val palette = PersonaTheme.palette
+    Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+        table.title?.takeIf { it.isNotBlank() }?.let { title ->
+            Text(
+                text = title,
+                style = PersonaTheme.type.label,
+                color = palette.ink2,
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .testTag("task-workspace-okr-table"),
+        ) {
+            Column {
+                Row {
+                    for (column in table.columns) {
+                        OkrTableCell(column, header = true)
+                    }
+                }
+                for (row in table.rows) {
+                    Row {
+                        for (index in table.columns.indices) {
+                            OkrTableCell(row.getOrNull(index).orEmpty(), header = false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OkrTableCell(text: String, header: Boolean) {
+    val palette = PersonaTheme.palette
+    Box(
+        modifier = Modifier
+            .width(Tokens.Size.box120)
+            .padding(horizontal = Tokens.Space.s, vertical = Tokens.Space.xs),
+    ) {
+        Text(
+            text = text,
+            style = if (header) PersonaTheme.type.labelSmall else PersonaTheme.type.caption,
+            color = if (header) palette.ink2 else palette.ink,
+            fontWeight = if (header) FontWeight.SemiBold else null,
+        )
+    }
+}
+
+/**
+ * Cross-direction overview shown when no direction is selected. Empty or unavailable state
+ * renders nothing (no empty placeholder card); each row selects that direction.
+ */
+@Composable
+internal fun DirectionOkrOverviewCard(
+    state: OkrOverviewState,
+    onSelectDirection: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (state.items.isEmpty()) return
+    val palette = PersonaTheme.palette
+    JCard(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("task-workspace-okr-overview"),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                JIcon(
+                    icon = PersonaIcons.goal,
+                    contentDescription = null,
+                    tint = palette.ink2,
+                    modifier = Modifier.padding(end = Tokens.Space.xs),
+                )
+                Text(
+                    text = stringResource(R.string.task_workspace_okr_overview_heading),
+                    style = PersonaTheme.type.headline,
+                    color = palette.ink,
+                )
+            }
+            for ((index, item) in state.items.withIndex()) {
+                if (index > 0) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(Tokens.Size.line)
+                            .background(palette.line),
+                    )
+                }
+                OkrOverviewRow(
+                    item = item,
+                    onClick = { onSelectDirection(item.directionId) },
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun OkrOverviewRow(
+    item: OkrOverviewItem,
+    onClick: () -> Unit,
+) {
+    val palette = PersonaTheme.palette
+    val openDescription = stringResource(R.string.task_workspace_okr_overview_open, item.directionName)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = Tokens.MinTouch.android)
+            .clip(PersonaTheme.shapes.controlShape)
+            .clickable(role = Role.Button, onClickLabel = openDescription, onClick = onClick)
+            .testTag("task-workspace-okr-overview-dir-${item.directionId}")
+            .padding(vertical = Tokens.Space.xs),
+        verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            JIcon(
+                icon = PersonaIcons.goal,
+                contentDescription = null,
+                size = Tokens.Size.iconXS,
+                tint = palette.ink3,
+            )
+            Spacer(Modifier.width(Tokens.Space.xs))
+            Text(
+                text = item.directionName,
+                style = PersonaTheme.type.bodyStrong,
+                color = palette.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (item.legacyChanged) {
+                JIcon(
+                    icon = PersonaIcons.info,
+                    contentDescription = stringResource(R.string.task_workspace_okr_overview_legacy_hint),
+                    size = Tokens.Size.iconXS,
+                    tint = palette.ink3,
+                    modifier = Modifier.padding(start = Tokens.Space.xs),
+                )
+            }
+            JIcon(
+                icon = PersonaIcons.forward,
+                contentDescription = openDescription,
+                size = Tokens.Size.iconXS,
+                tint = palette.ink3,
+                modifier = Modifier.padding(start = Tokens.Space.xs),
+            )
+        }
+        if (item.objective.isNotBlank()) {
+            Text(
+                text = item.objective,
+                style = PersonaTheme.type.caption,
+                color = palette.ink2,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (item.keyResults.isNotEmpty()) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+                verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs),
+            ) {
+                for (kr in item.keyResults) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(PersonaTheme.shapes.chipShape)
+                            .background(palette.surfaceStrong)
+                            .padding(horizontal = Tokens.Space.s, vertical = Tokens.Space.xxs),
+                    ) {
+                        if (kr.status != OkrKrStatus.Unknown) {
+                            JTag(text = krStatusLabel(kr.status), tone = krStatusTone(kr.status))
+                            Spacer(Modifier.width(Tokens.Space.xxs))
+                        }
+                        if (!kr.scale.isNullOrBlank()) {
+                            Text(
+                                text = kr.scale,
+                                style = PersonaTheme.type.micro,
+                                color = palette.ink3,
+                                modifier = Modifier.padding(end = Tokens.Space.xxs),
+                            )
+                        }
+                        Text(
+                            text = kr.title,
+                            style = PersonaTheme.type.micro,
+                            color = palette.ink2,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+        if (item.legacyChanged) {
+            Text(
+                text = stringResource(R.string.task_workspace_okr_overview_legacy_hint),
+                style = PersonaTheme.type.micro,
                 color = palette.ink3,
             )
         }
@@ -429,576 +946,26 @@ private fun OkrScalarMetricSummary(
 }
 
 @Composable
-private fun OkrScalarReadout(
-    label: String,
-    value: String,
-    emphasized: Boolean = false,
-    valueTag: String? = null,
-) {
-    val palette = PersonaTheme.palette
-    val type = PersonaTheme.type
-    Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs)) {
-        Text(
-            text = label,
-            style = type.micro,
-            color = palette.ink3,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            text = value,
-            style = if (emphasized) type.headline else type.bodyStrong,
-            color = palette.ink,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = if (valueTag != null) Modifier.testTag(valueTag) else Modifier,
-        )
-    }
+private fun krStatusLabel(status: OkrKrStatus): String = when (status) {
+    OkrKrStatus.Met -> stringResource(R.string.task_workspace_okr_kr_status_met)
+    OkrKrStatus.Partial -> stringResource(R.string.task_workspace_okr_kr_status_partial)
+    OkrKrStatus.NotMet -> stringResource(R.string.task_workspace_okr_kr_status_not_met)
+    OkrKrStatus.Paused -> stringResource(R.string.task_workspace_okr_kr_status_paused)
+    OkrKrStatus.Unknown -> ""
 }
 
-@Composable
-private fun OkrPresentationDisclosureSection(
-    okr: DirectionOkrUiState,
-    onToggle: () -> Unit,
-    onGoToPage: (Int) -> Unit,
-    onReloadLatest: () -> Unit,
-) {
-    val palette = PersonaTheme.palette
-    val type = PersonaTheme.type
-    val shape = PersonaTheme.shapes.controlShape
-    val open = okr.presentationExpanded
-    val stateDesc = stringResource(
-        if (open) R.string.task_workspace_okr_presentation_state_expanded
-        else R.string.task_workspace_okr_presentation_state_collapsed,
-    )
-
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = Tokens.MinTouch.android)
-                .clip(shape)
-                .background(palette.sunken)
-                .border(Tokens.Size.line, palette.line, shape)
-                .semantics { stateDescription = stateDesc }
-                .clickable(
-                    role = Role.Button,
-                    onClick = onToggle,
-                )
-                .padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.xs)
-                .testTag("task-workspace-okr-presentation-toggle"),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
-        ) {
-            JIcon(
-                icon = if (open) PersonaIcons.expand else PersonaIcons.disclosure,
-                contentDescription = null,
-                size = Tokens.Size.markS,
-                tint = palette.ink3,
-                decorative = true,
-            )
-            JIcon(
-                icon = PersonaIcons.pluginChart,
-                contentDescription = null,
-                size = Tokens.Size.markS,
-                tint = palette.ink3,
-                decorative = true,
-            )
-            Text(
-                text = stringResource(R.string.task_workspace_okr_presentation_disclosure),
-                style = type.callout.copy(fontWeight = FontWeight.Medium),
-                color = palette.ink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-        }
-
-        if (open) {
-            OkrPresentationPanelBody(
-                okr = okr,
-                onGoToPage = onGoToPage,
-                onReloadLatest = onReloadLatest,
-            )
-        }
-    }
+private fun krStatusTone(status: OkrKrStatus): Tone = when (status) {
+    OkrKrStatus.Met -> Tone.Positive
+    OkrKrStatus.Partial -> Tone.Caution
+    OkrKrStatus.NotMet -> Tone.Danger
+    OkrKrStatus.Paused -> Tone.Neutral
+    OkrKrStatus.Unknown -> Tone.Neutral
 }
 
-@Composable
-private fun OkrPresentationPanelBody(
-    okr: DirectionOkrUiState,
-    onGoToPage: (Int) -> Unit,
-    onReloadLatest: () -> Unit,
-) {
-    val presentation = okr.presentation
-    val errorOutcome = okr.presentationErrorOutcome
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("task-workspace-okr-presentation-panel"),
-        verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
-    ) {
-        if (okr.presentationLoading && presentation == null) {
-            JLoading(
-                text = stringResource(R.string.task_workspace_okr_presentation_loading),
-                modifier = Modifier.testTag("task-workspace-okr-presentation-loading"),
-            )
-            return
-        }
-
-        if (errorOutcome != null && !okr.presentationLoading) {
-            OkrPresentationErrorNotice(
-                outcome = errorOutcome,
-                onRetry = onReloadLatest,
-            )
-            return
-        }
-
-        if (okr.presentationLoaded && !okr.presentationLoading &&
-            (presentation == null || presentation.status == OkrPresentationStatus.Unconfigured)
-        ) {
-            JNotice(
-                text = stringResource(R.string.task_workspace_okr_presentation_unconfigured),
-                status = Status.Idle,
-                icon = PersonaIcons.info,
-                modifier = Modifier.testTag("task-workspace-okr-presentation-unconfigured"),
-            )
-            return
-        }
-
-        if (presentation == null) return
-
-        when (presentation.status) {
-            OkrPresentationStatus.NoFacts -> {
-                JNotice(
-                    text = stringResource(R.string.task_workspace_okr_presentation_no_facts),
-                    status = Status.Idle,
-                    icon = PersonaIcons.info,
-                    actionLabel = stringResource(R.string.task_workspace_refresh),
-                    onAction = onReloadLatest,
-                    inlineAction = true,
-                    modifier = Modifier.testTag("task-workspace-okr-presentation-no-facts"),
-                )
-            }
-            OkrPresentationStatus.ViewTooLarge -> {
-                JNotice(
-                    title = stringResource(R.string.task_workspace_okr_presentation_too_large_title),
-                    text = stringResource(R.string.task_workspace_okr_presentation_too_large_desc),
-                    status = Status.NeedsYou,
-                    icon = PersonaIcons.info,
-                    modifier = Modifier.testTag("task-workspace-okr-presentation-too-large"),
-                )
-            }
-            OkrPresentationStatus.ContractChanged -> {
-                JNotice(
-                    title = stringResource(R.string.task_workspace_okr_presentation_contract_changed_title),
-                    text = stringResource(R.string.task_workspace_okr_presentation_contract_changed_desc),
-                    status = Status.NeedsYou,
-                    icon = PersonaIcons.error,
-                    modifier = Modifier.testTag("task-workspace-okr-presentation-contract-changed"),
-                )
-            }
-            OkrPresentationStatus.CoherenceConflict -> {
-                JNotice(
-                    title = stringResource(R.string.task_workspace_okr_presentation_snapshot_changed_title),
-                    text = stringResource(R.string.task_workspace_okr_presentation_snapshot_changed_desc),
-                    status = Status.NeedsYou,
-                    icon = PersonaIcons.error,
-                    actionLabel = stringResource(R.string.task_workspace_okr_presentation_reload_latest),
-                    onAction = onReloadLatest,
-                    modifier = Modifier.testTag("task-workspace-okr-presentation-coherence-conflict"),
-                )
-            }
-            OkrPresentationStatus.Active -> {
-                OkrActivePresentationContent(
-                    presentation = presentation,
-                    loading = okr.presentationLoading,
-                    drift = okr.presentationDrift,
-                    onGoToPage = onGoToPage,
-                    onReloadLatest = onReloadLatest,
-                )
-            }
-            OkrPresentationStatus.Unconfigured, OkrPresentationStatus.Unknown -> Unit
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun OkrActivePresentationContent(
-    presentation: OkrPresentationViewWire,
-    loading: Boolean,
-    drift: OkrPresentationDriftKind?,
-    onGoToPage: (Int) -> Unit,
-    onReloadLatest: () -> Unit,
-) {
-    val pageRange = remember(presentation) {
-        TaskWorkspaceOkrProjection.computePageRange(presentation)
-    }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("task-workspace-okr-presentation-meta"),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
-    ) {
-        FlowRow(
-            modifier = Modifier.weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
-            verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
-        ) {
-            JTag(
-                text = stringResource(presentationKindLabelRes(presentation.kind)),
-                modifier = Modifier.testTag("task-workspace-okr-presentation-kind"),
-            )
-            if (pageRange.totalRows > 0) {
-                JTag(
-                    text = if (pageRange.isCompleteScope) {
-                        stringResource(R.string.task_workspace_okr_presentation_scope_complete, pageRange.totalRows)
-                    } else {
-                        stringResource(
-                            R.string.task_workspace_okr_presentation_scope_paged,
-                            pageRange.startRow,
-                            pageRange.endRow,
-                            pageRange.totalRows,
-                        )
-                    },
-                    tone = if (pageRange.isCompleteScope) Tone.Positive else Tone.Neutral,
-                    modifier = Modifier.testTag("task-workspace-okr-presentation-scope"),
-                )
-            }
-            presentation.freshnessState?.takeIf { it != OkrFreshnessState.Unknown }?.let { state ->
-                JTag(
-                    text = stringResource(freshnessLabelRes(state)),
-                    tone = freshnessTone(state),
-                )
-            }
-            presentation.layoutRevision?.takeIf { it > 0L }?.let { rev ->
-                JTag(
-                    text = stringResource(R.string.task_workspace_okr_presentation_layout_version, rev),
-                )
-            }
-        }
-        JIconButton(
-            icon = PersonaIcons.retry,
-            contentDescription = stringResource(R.string.task_workspace_okr_presentation_refresh),
-            onClick = onReloadLatest,
-            enabled = !loading,
-            modifier = Modifier.testTag("task-workspace-okr-presentation-refresh"),
-        )
-    }
-
-    if (drift != null) {
-        val isLayoutDrift = drift == OkrPresentationDriftKind.LayoutChanged
-        JNotice(
-            title = stringResource(
-                if (isLayoutDrift) R.string.task_workspace_okr_presentation_layout_changed_title
-                else R.string.task_workspace_okr_presentation_snapshot_changed_title,
-            ),
-            text = stringResource(
-                if (isLayoutDrift) R.string.task_workspace_okr_presentation_layout_changed_desc
-                else R.string.task_workspace_okr_presentation_snapshot_changed_desc,
-            ),
-            status = Status.NeedsYou,
-            icon = PersonaIcons.error,
-            actionLabel = stringResource(R.string.task_workspace_okr_presentation_reload_latest),
-            onAction = onReloadLatest,
-            modifier = Modifier.testTag("task-workspace-okr-presentation-drift"),
-        )
-    }
-
-    OkrPresentationVisualBlock(presentation = presentation)
-
-    if (pageRange.totalPages > 1 || pageRange.hasPrev || pageRange.hasNext) {
-        OkrPresentationPager(
-            pageRange = pageRange,
-            loading = loading,
-            onGoToPage = onGoToPage,
-        )
-    }
-}
-
-@Composable
-private fun OkrPresentationVisualBlock(
-    presentation: OkrPresentationViewWire,
-) {
-    val palette = PersonaTheme.palette
-    val type = PersonaTheme.type
-    val shape = PersonaTheme.shapes.controlShape
-    val viewBlocks = LocalViewBlocks.current
-    val validated = remember(presentation.view) {
-        TaskWorkspaceOkrProjection.validatePresentationView(presentation.view)
-    }
-    val contextRenderer = viewBlocks?.contextView
-    val parsedBlock = remember(viewBlocks, contextRenderer, validated.sanitizedJson) {
-        if (viewBlocks != null && contextRenderer == null && validated.sanitizedJson != null) {
-            runCatching { viewBlocks.parse("persona-view", validated.sanitizedJson) }.getOrNull()
-        } else {
-            null
-        }
-    }
-
-    val validatedView = validated.view
-    val canRenderVisual = validatedView != null &&
-        viewBlocks != null &&
-        (contextRenderer != null || parsedBlock != null)
-
-    if (canRenderVisual) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(shape)
-                .background(palette.sunken)
-                .border(Tokens.Size.line, palette.line, shape)
-                .padding(Tokens.Space.s)
-                .testTag("task-workspace-okr-presentation-view"),
-        ) {
-            if (contextRenderer != null) {
-                contextRenderer.invoke(
-                    validatedView,
-                    validated.fallback.orEmpty(),
-                    Modifier.fillMaxWidth(),
-                )
-            } else if (parsedBlock != null) {
-                viewBlocks.draw(parsedBlock)
-            }
-        }
-    } else {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
-        ) {
-            JNotice(
-                text = stringResource(
-                    if (validated.fallback != null) {
-                        R.string.task_workspace_okr_presentation_degraded_text
-                    } else {
-                        R.string.task_workspace_okr_presentation_degraded_native
-                    },
-                ),
-                status = Status.Idle,
-                icon = PersonaIcons.info,
-                modifier = Modifier.testTag("task-workspace-okr-presentation-degraded"),
-            )
-            if (validated.fallback != null) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(shape)
-                        .background(palette.sunken)
-                        .border(Tokens.Size.line, palette.line, shape)
-                        .padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.s)
-                        .testTag("task-workspace-okr-presentation-fallback"),
-                ) {
-                    Text(
-                        text = validated.fallback,
-                        style = type.callout,
-                        color = palette.ink2,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun OkrPresentationPager(
-    pageRange: OkrPresentationPageRange,
-    loading: Boolean,
-    onGoToPage: (Int) -> Unit,
-) {
-    val palette = PersonaTheme.palette
-    val type = PersonaTheme.type
-
-    FlowRow(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("task-workspace-okr-presentation-pager"),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
-    ) {
-        Text(
-            text = stringResource(
-                R.string.task_workspace_okr_presentation_page_status,
-                pageRange.page,
-                pageRange.totalPages,
-                pageRange.totalRows,
-            ),
-            style = type.caption,
-            color = palette.ink3,
-            modifier = Modifier
-                .align(Alignment.CenterVertically)
-                .semantics { liveRegion = LiveRegionMode.Polite }
-                .testTag("task-workspace-okr-presentation-page-info"),
-        )
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            JButton(
-                text = stringResource(R.string.task_workspace_okr_presentation_prev_page),
-                onClick = { onGoToPage(pageRange.page - 1) },
-                kind = JButtonKind.Secondary,
-                size = JButtonSize.Small,
-                enabled = pageRange.hasPrev && !loading,
-                modifier = Modifier.testTag("task-workspace-okr-presentation-prev"),
-            )
-            JButton(
-                text = stringResource(R.string.task_workspace_okr_presentation_next_page),
-                onClick = { onGoToPage(pageRange.page + 1) },
-                kind = JButtonKind.Secondary,
-                size = JButtonSize.Small,
-                enabled = pageRange.hasNext && !loading,
-                modifier = Modifier.testTag("task-workspace-okr-presentation-next"),
-            )
-        }
-    }
-}
-
-@Composable
-private fun OkrBoardErrorNotice(
-    outcome: TaskWorkspaceOutcome<OkrBoardWire>?,
-    onRetry: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    when (outcome) {
-        is TaskWorkspaceOutcome.Offline -> JNotice(
-            title = stringResource(R.string.task_workspace_offline_title),
-            text = stringResource(R.string.task_workspace_okr_offline_body),
-            status = Status.Offline,
-            icon = PersonaIcons.offline,
-            actionLabel = stringResource(R.string.task_workspace_retry),
-            onAction = onRetry,
-            modifier = modifier.testTag("task-workspace-okr-error"),
-        )
-        is TaskWorkspaceOutcome.Conflict -> JNotice(
-            title = stringResource(R.string.task_workspace_conflict_title),
-            text = stringResource(R.string.task_workspace_okr_conflict_body),
-            status = Status.NeedsYou,
-            icon = PersonaIcons.error,
-            actionLabel = stringResource(R.string.task_workspace_refresh),
-            onAction = onRetry,
-            modifier = modifier.testTag("task-workspace-okr-error"),
-        )
-        is TaskWorkspaceOutcome.Failed -> JNotice(
-            title = stringResource(R.string.task_workspace_okr_load_error_title),
-            text = outcome.message?.takeIf { it.isNotBlank() }
-                ?: stringResource(R.string.task_workspace_load_error_body),
-            status = Status.Error,
-            icon = PersonaIcons.error,
-            actionLabel = stringResource(R.string.task_workspace_retry),
-            onAction = onRetry,
-            modifier = modifier.testTag("task-workspace-okr-error"),
-        )
-        else -> Unit
-    }
-}
-
-@Composable
-private fun OkrBoardSoftErrorBanner(
-    outcome: TaskWorkspaceOutcome<OkrBoardWire>,
-    onRetry: () -> Unit,
-) {
-    val textRes = when (outcome) {
-        is TaskWorkspaceOutcome.Offline -> R.string.task_workspace_okr_offline_body
-        is TaskWorkspaceOutcome.Conflict -> R.string.task_workspace_okr_conflict_body
-        else -> R.string.task_workspace_okr_refresh_failed
-    }
-    JNotice(
-        text = stringResource(textRes),
-        status = Status.NeedsYou,
-        icon = PersonaIcons.error,
-        actionLabel = stringResource(R.string.task_workspace_retry),
-        onAction = onRetry,
-        inlineAction = true,
-        modifier = Modifier.testTag("task-workspace-okr-soft-error"),
-    )
-}
-
-@Composable
-private fun OkrPresentationErrorNotice(
-    outcome: TaskWorkspaceOutcome<Nothing>,
-    onRetry: () -> Unit,
-) {
-    val textRes = when (outcome) {
-        is TaskWorkspaceOutcome.Loaded -> return
-        is TaskWorkspaceOutcome.Unavailable -> R.string.task_workspace_okr_presentation_unconfigured
-        is TaskWorkspaceOutcome.Offline -> R.string.task_workspace_okr_offline_body
-        is TaskWorkspaceOutcome.Conflict -> R.string.task_workspace_okr_presentation_snapshot_changed_desc
-        is TaskWorkspaceOutcome.Failed -> R.string.task_workspace_okr_presentation_load_error
-    }
-    JNotice(
-        text = stringResource(textRes),
-        status = if (outcome is TaskWorkspaceOutcome.Unavailable) Status.Idle else Status.NeedsYou,
-        icon = if (outcome is TaskWorkspaceOutcome.Unavailable) PersonaIcons.info else PersonaIcons.error,
-        actionLabel = if (outcome is TaskWorkspaceOutcome.Unavailable) null else stringResource(R.string.task_workspace_retry),
-        onAction = if (outcome is TaskWorkspaceOutcome.Unavailable) null else onRetry,
-        inlineAction = true,
-        modifier = Modifier.testTag("task-workspace-okr-presentation-error"),
-    )
-}
-
-private fun cycleStateLabelRes(phase: OkrCyclePhase, status: OkrCycleStatus): Int = when (status) {
-    OkrCycleStatus.Paused -> R.string.task_workspace_okr_status_paused
-    OkrCycleStatus.Completed -> R.string.task_workspace_okr_status_completed
-    OkrCycleStatus.Archived -> R.string.task_workspace_okr_status_archived
-    OkrCycleStatus.Draft -> R.string.task_workspace_okr_status_draft
-    else -> when (phase) {
-        OkrCyclePhase.Planning -> R.string.task_workspace_okr_phase_planning
-        OkrCyclePhase.Review -> R.string.task_workspace_okr_phase_review
-        OkrCyclePhase.Closed -> R.string.task_workspace_okr_phase_closed
-        else -> R.string.task_workspace_okr_phase_tracking
-    }
-}
-
-private fun cycleStateTone(status: OkrCycleStatus): Tone = when (status) {
-    OkrCycleStatus.Active, OkrCycleStatus.Completed -> Tone.Positive
-    OkrCycleStatus.Paused -> Tone.Caution
-    else -> Tone.Neutral
-}
-
-private fun freshnessLabelRes(state: OkrFreshnessState): Int = when (state) {
-    OkrFreshnessState.Fresh -> R.string.task_workspace_okr_freshness_fresh
-    OkrFreshnessState.Stale -> R.string.task_workspace_okr_freshness_stale
-    OkrFreshnessState.Missing -> R.string.task_workspace_okr_freshness_missing
-    OkrFreshnessState.Unknown -> R.string.task_workspace_okr_freshness_missing
-}
-
-private fun freshnessTone(state: OkrFreshnessState): Tone = when (state) {
-    OkrFreshnessState.Fresh -> Tone.Positive
-    OkrFreshnessState.Stale -> Tone.Caution
-    OkrFreshnessState.Missing, OkrFreshnessState.Unknown -> Tone.Danger
-}
-
-private fun collectionLabelRes(state: OkrCollectionState): Int = when (state) {
-    OkrCollectionState.Unauthorized -> R.string.task_workspace_okr_collection_unauthorized
-    OkrCollectionState.Offline -> R.string.task_workspace_okr_collection_offline
-    else -> R.string.task_workspace_okr_collection_unconfigured
-}
-
-private fun targetStatusLabelRes(status: OkrTargetStatus): Int = when (status) {
-    OkrTargetStatus.Achieved -> R.string.task_workspace_okr_target_achieved
-    OkrTargetStatus.NotAchieved -> R.string.task_workspace_okr_target_in_progress
-    OkrTargetStatus.Incomparable -> R.string.task_workspace_okr_target_incomparable
-    OkrTargetStatus.NoBaseline -> R.string.task_workspace_okr_target_no_baseline
-    OkrTargetStatus.NoMeasurement -> R.string.task_workspace_okr_target_no_measurement
-    OkrTargetStatus.NotConfigured, OkrTargetStatus.Unknown -> R.string.task_workspace_okr_target_in_progress
-}
-
-private fun targetStatusTone(status: OkrTargetStatus): Tone = when (status) {
-    OkrTargetStatus.Achieved -> Tone.Positive
-    OkrTargetStatus.Incomparable, OkrTargetStatus.NoBaseline, OkrTargetStatus.NoMeasurement -> Tone.Caution
-    else -> Tone.Neutral
-}
-
-private fun presentationKindLabelRes(kind: OkrPresentationKind?): Int = when (kind) {
-    OkrPresentationKind.MatrixGrid -> R.string.task_workspace_okr_presentation_kind_matrix
-    OkrPresentationKind.Chart -> R.string.task_workspace_okr_presentation_kind_chart
-    else -> R.string.task_workspace_okr_presentation_kind_table
+/** Last path segment after `_`/`-`, then the last 8 characters, mirroring the Web placeholder. */
+internal fun shortTaskId(taskId: String): String {
+    val trimmed = taskId.trim()
+    val segment = trimmed.substringAfterLast('_').substringAfterLast('-')
+    val source = segment.ifBlank { trimmed }
+    return if (source.length > 8) source.takeLast(8) else source
 }

@@ -62,7 +62,7 @@ func TestInboxTaskOwnerBotHandoffClearsStoredLinkOnly(t *testing.T) {
 	h, todo, it := taskRecheckHub(t)
 	it.Source, it.Kind, it.Connector, it.SourceTrusted = "larkcli", "bot_handoff", taskNotification("ou_example"), boolPtr(true)
 	it.Agent.TodoID = todo.ID
-	it.Handoffs = []InboxHandoff{{MachineID: "box", SessionID: "main", At: time.Now().UTC()}}
+	it.Handoffs = []assistantwire.InboxHandoff{{MachineID: "box", SessionID: "main", At: time.Now().UTC()}}
 	before := *it.Agent
 	handoffs := string(rawJSON(it.Handoffs))
 	chain := string(rawJSON(it.Chain))

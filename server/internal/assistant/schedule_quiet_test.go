@@ -39,12 +39,8 @@ func newQuietFixture(t *testing.T, s *Service, f *fakeHub, change func(*schedule
 		change(&task)
 	}
 	setTasks(s, task)
-	basis, err := s.schedule().TaskGrantBasis(context.Background(), task)
-	if err != nil {
-		t.Fatal(err)
-	}
 	now := time.Now()
-	s.schedule().NoteRound("server", task.RunSessionID, task.ID, basis, now)
+	s.schedule().NoteRound("server", task.RunSessionID, task.ID, task.ConfigBasis(), now)
 	working := proto.Session{SessionID: task.RunSessionID, MachineID: "server", Assistant: true, Status: proto.StatusWorking, Rev: 6, UpdatedAt: now}
 	f.setSessions("server", working)
 	return &quietFixture{s: s, f: f, task: task,

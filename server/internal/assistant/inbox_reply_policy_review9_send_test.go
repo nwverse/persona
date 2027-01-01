@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxsend"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -43,7 +44,7 @@ func checkLostSuccessRetryUsesCompletedReceipt(t *testing.T, v replyPolicySchema
 		t.Fatalf("first mirror confirmation failed: code=%d out=%+v", code, out)
 	}
 	a := recoveryAttempt(t, h, it, g.Version)
-	if a.Status != suggestionSent {
+	if a.Status != record.SuggestionSent {
 		t.Fatalf("first mirror confirmation did not complete: %+v", a)
 	}
 	h.Service.inbox.Hold()
@@ -330,7 +331,7 @@ func checkWorkbenchTransientSendRechecksPolicyAfterMutexWait(t *testing.T, v rep
 				t.Fatal("test setup unexpectedly has a mirror")
 			}
 			entered := make(chan struct{})
-			once := newInboxReply(func() { close(entered) })
+			once := inboxsend.NewLease(func() { close(entered) })
 			once.Lock()
 			unlocked := false
 			defer func() {
@@ -338,7 +339,7 @@ func checkWorkbenchTransientSendRechecksPolicyAfterMutexWait(t *testing.T, v rep
 					once.Unlock()
 				}
 			}()
-			h.Service.inbox.replies.Store(it.ID, once)
+			h.Service.inbox.leases.Store(it.ID, once)
 			result := make(chan error, 1)
 			go func() {
 				_, err := h.Service.replyInboxFromVersion(t.Context(), it.ID, "Synthetic transient AI draft", "feishu-workbench-review9-policy-wait", true, 0)
@@ -419,7 +420,7 @@ func checkUnversionedWorkbenchCardCannotRetryFailedAttempt(t *testing.T, v reply
 			t.Fatal("versioned Workbench attempt did not finish")
 		}
 		a := recoveryAttempt(t, h, it, 2)
-		if a.Status != suggestionFailed || !a.Retryable || a.Code != assistantwire.CodeInboxSendRateLimited {
+		if a.Status != record.SuggestionFailed || !a.Retryable || a.Code != assistantwire.CodeInboxSendRateLimited {
 			t.Fatalf("test setup did not create a known-none retryable attempt: %+v", a)
 		}
 		if calls := c.calls(); len(calls) != 1 {
@@ -441,7 +442,7 @@ func checkUnversionedWorkbenchCardCannotRetryFailedAttempt(t *testing.T, v reply
 		if calls := c.calls(); len(calls) != 1 {
 			t.Fatalf("old unversioned card retried replacement version 2: %+v", calls)
 		}
-		if a := recoveryAttempt(t, h, it, 2); a.Status != suggestionFailed || !a.Retryable {
+		if a := recoveryAttempt(t, h, it, 2); a.Status != record.SuggestionFailed || !a.Retryable {
 			t.Errorf("unversioned receipt lookup changed the durable attempt: %+v", a)
 		}
 	})
@@ -459,7 +460,7 @@ func checkUnversionedWorkbenchCardCannotRetryFailedAttempt(t *testing.T, v reply
 		if len(calls) != 2 || calls[0].ClientID != first.ClientID || calls[1].ClientID != first.ClientID {
 			t.Fatalf("matching-version retry did not reuse its frozen physical identity: %+v", calls)
 		}
-		if a := recoveryAttempt(t, h, it, 2); a.Status != suggestionSent {
+		if a := recoveryAttempt(t, h, it, 2); a.Status != record.SuggestionSent {
 			t.Errorf("matching-version retry did not complete: %+v", a)
 		}
 	})

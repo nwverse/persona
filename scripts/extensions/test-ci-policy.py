@@ -131,14 +131,18 @@ class PublishPolicyTests(unittest.TestCase):
         self.assertIn("publish-oci.py catalog", anonymous)
 
     def test_shallow_checkout_and_base_catalog_support_monorepo_signing(self):
+        packages = job(self.text, "packages")
+        self.assertIn("https://raw.githubusercontent.com/nwverse/persona/${CATALOG_BRANCH}/persona-extensions.json", packages)
+        self.assertIn("https://raw.githubusercontent.com/nwverse/persona-extensions/main/persona-extensions.json", packages)
         anonymous = job(self.text, "anonymous")
         self.assertIn("fetch-depth: 1", anonymous)
         self.assertIn("source_commit equals GITHUB_SHA", anonymous)
-        self.assertIn("curl -fsSL https://raw.githubusercontent.com/nwverse/persona-extensions/main/", anonymous)
+        self.assertIn("*fetch-catalog", anonymous)
         sign = job(self.text, "sign")
+        self.assertIn("contents: write", sign)
         self.assertIn("fetch-depth: 1", sign)
+        self.assertIn("*fetch-catalog", sign)
         self.assertIn("*fetch-baselines", sign)
-        self.assertIn("curl -fsSL https://raw.githubusercontent.com/nwverse/persona-extensions/main/", sign)
         self.assertIn("--source-commit \"$GITHUB_SHA\"", sign)
         self.assertIn("--base-catalog persona-extensions.json", sign)
         self.assertIn("secrets.EXTENSION_MARKET_SIGNING_KEY", sign)
@@ -173,9 +177,21 @@ class PublishPolicyTests(unittest.TestCase):
         self.assertIn("*download-payload", sign)
         self.assertIn("Sign raw payload", sign)
 
-    def test_push_mirrors_automatically_and_ruleset_rejection_has_a_branch_fallback(self):
-        mirror = job(self.text, "sign").split("Mirror signed catalog", 1)[1]
-        self.assertIn("github.event_name == 'push'", mirror)
+    def test_push_publishes_to_monorepo_catalog_branch_and_mirrors_legacy_repo(self):
+        sign = job(self.text, "sign")
+        primary = sign.split("Publish signed catalog to monorepo catalog branch", 1)[1].split(
+            "Mirror signed catalog to legacy distribution repository", 1)[0]
+        self.assertIn("github.event_name == 'push'", primary)
+        self.assertIn("inputs.publish_catalog == true", primary)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", primary)
+        self.assertIn('repo_url="https://github.com/nwverse/persona.git"', primary)
+        self.assertIn('push "$repo_url" "HEAD:refs/heads/${CATALOG_BRANCH}"', primary)
+        self.assertIn('if [ ! -f "$work/persona-extensions.json" ]', primary)
+        self.assertIn('if ! cmp -s "$GITHUB_WORKSPACE/persona-extensions.json" "$work/persona-extensions.json"', primary)
+        self.assertIn("refusing to overwrite a concurrent update", primary)
+
+        mirror = sign.split("Mirror signed catalog to legacy distribution repository", 1)[1]
+        self.assertIn("vars.EXTENSION_MIRROR_LEGACY_REPO || env.MIRROR_LEGACY_REPO_DEFAULT", mirror)
         self.assertIn("inputs.mirror_to_distribution_repo == true", mirror)
         self.assertIn("secrets.EXTENSION_INDEX_DEPLOY_KEY", mirror)
         self.assertIn("""trap 'rm -f "$key_file"' EXIT""", mirror)
@@ -184,28 +200,28 @@ class PublishPolicyTests(unittest.TestCase):
         self.assertIn('branch="catalog/sync-${GITHUB_SHA:0:10}-${GITHUB_RUN_ID}"', mirror)
         self.assertIn("git push origin \"$branch\"", mirror)
         self.assertIn("compare/main...${branch}?expand=1", mirror)
-        # Non-ruleset failures must not be silently converted into a PR fallback.
-        self.assertIn("non-ruleset reason", mirror)
-        self.assertIn('exit "$push_status"', mirror)
+        # Transitional legacy mirror warns without failing the already-published monorepo catalog.
+        self.assertIn("::warning::Legacy distribution mirror push failed", mirror)
+        self.assertIn("exit 0", mirror)
 
     def test_mirror_verifies_distribution_catalog_matches_signed_predecessor(self):
-        mirror = job(self.text, "sign").split("Mirror signed catalog", 1)[1]
+        mirror = job(self.text, "sign").split("Mirror signed catalog to legacy distribution repository", 1)[1]
         self.assertIn('if [ ! -f "$RUNNER_TEMP/dist-repo/persona-extensions.json" ]', mirror)
-        self.assertIn(
-            'if ! cmp -s "$GITHUB_WORKSPACE/persona-extensions.json" '
-            '"$RUNNER_TEMP/dist-repo/persona-extensions.json"',
-            mirror,
-        )
+        self.assertIn("scripts/extensions/sign-index.py check-mirror-advance", mirror)
+        self.assertIn("--unshallow origin", mirror)
+        self.assertIn('--current "$RUNNER_TEMP/dist-repo/persona-extensions.json"', mirror)
+        self.assertIn('--candidate "$RUNNER_TEMP/signed/persona-extensions.json"', mirror)
+        self.assertIn('--predecessor "$GITHUB_WORKSPACE/persona-extensions.json"', mirror)
         clone = mirror.index('git clone --depth 1 "ssh://git@github.com/nwverse/persona-extensions.git"')
         existence = mirror.index('if [ ! -f "$RUNNER_TEMP/dist-repo/persona-extensions.json" ]')
-        comparison = mirror.index("cmp -s")
+        check = mirror.index("check-mirror-advance")
         copy = mirror.index('cp "$RUNNER_TEMP/signed/persona-extensions.json"')
         self.assertLess(clone, existence)
-        self.assertLess(existence, comparison)
-        self.assertLess(comparison, copy)
+        self.assertLess(existence, check)
+        self.assertLess(check, copy)
         guard = mirror[existence:copy]
-        self.assertEqual(guard.count("exit 1"), 2)
-        self.assertIn("refusing to overwrite a concurrent update", guard)
+        self.assertIn("mirror: unchanged", guard)
+        self.assertIn("Legacy distribution mirror check refused overwrite", guard)
 
 
     def test_packages_job_fetches_prior_commit_and_reports_skipped_extensions(self):

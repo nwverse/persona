@@ -202,16 +202,19 @@ type WorkspaceDirection struct {
 	WorkspaceDirectionNotes
 	// TenureID is manager-scoped and changes when the same conversation returns to office.
 	// Empty means there is no authoritative seat. It is never accepted from client JSON.
-	TenureID  WorkspaceTenureID    `json:"-"`
-	ID        WorkspaceDirectionID `json:"id"`
-	Name      string               `json:"name"`
-	Title     string               `json:"title"`
-	Project   string               `json:"project"`
-	At        time.Time            `json:"at"`
-	EndedAt   time.Time            `json:"ended_at,omitzero"`
-	External  bool                 `json:"external,omitempty"`
-	MachineID wireids.MachineID    `json:"machine_id,omitempty"`
-	SessionID WorkspaceSessionID   `json:"session_id,omitempty"`
+	TenureID WorkspaceTenureID `json:"-"`
+	// Lead is the conversation in the seat, the only one that may act for the direction; empty for an external one,
+	// whose seat SessionID holds. It is not ID, which names the direction.
+	Lead      wireids.ConversationID `json:"-"`
+	ID        WorkspaceDirectionID   `json:"id"`
+	Name      string                 `json:"name"`
+	Title     string                 `json:"title"`
+	Project   string                 `json:"project"`
+	At        time.Time              `json:"at"`
+	EndedAt   time.Time              `json:"ended_at,omitzero"`
+	External  bool                   `json:"external,omitempty"`
+	MachineID wireids.MachineID      `json:"machine_id,omitempty"`
+	SessionID WorkspaceSessionID     `json:"session_id,omitempty"`
 }
 
 // WorkspaceMergeProof is a persisted delivery observation. It never grants

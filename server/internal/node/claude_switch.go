@@ -223,7 +223,7 @@ func (c claudeCLI) CheckLauncher(ctx context.Context, launcher, model string) er
 	if err := c.n.launcherRuns(ctx, launcher, "claude"); err != nil {
 		return err
 	}
-	if err := c.n.codexFunctionLauncher(ctx, launcher, true); err != nil {
+	if err := c.n.codexCommands().FunctionLauncher(ctx, launcher, true); err != nil {
 		return sessionexec.Refusal(proto.CodeSwitchOtherAgent, err.Error(), nil)
 	}
 	return c.n.launcherTakes(ctx, launcher, model)

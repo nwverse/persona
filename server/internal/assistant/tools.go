@@ -1357,7 +1357,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		callerCeiling, callerCeilingSource := s.callerCapabilityCeiling(ctx, machine, self, true)
 		decision := newPlacement(am.ID, "enforce")
-		ctx = context.WithValue(ctx, placementKey{}, decision)
+		ctx = withPlacement(ctx, decision)
 		var fit models.StartAgent
 		req := models.LaunchResolveReq{
 			Draft: draftIn, DraftFn: launchadapt.DraftFromAgentStart, EntryPoint: "agent_start", DescribePreset: true, TaskDispatch: s.collaborationRolesEnabled(ctx), Space: callerSpace, DirectionID: s.callerDirection(ctx, self), Target: &am, OutAgent: &fit, RequireLauncher: a.Pool != "", FailClosedReadonly: true, InheritFullAccessOverBareWorkspace: confirmed == nil && !targetReadonly && targetTodo.InboxItem == "" && s.callerRestrictions(ctx, s.canonical(machine), self, true) == (callerRestrictions{}), Caller: assistantwire.LaunchCallerInput{Ceiling: callerCeiling, CeilingSource: callerCeilingSource, Outbound: "allowed"},

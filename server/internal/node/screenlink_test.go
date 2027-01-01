@@ -27,16 +27,16 @@ import (
 // fakeLinkMedia is the root-side Media seam stand-in; module RFB/dial behavior is tested in nodescreen. Here it pins
 // core wiring: portDial hands the paired 5900 conn to the seam and asks permission; off/absent seam leaves raw relay.
 type fakeLinkMedia struct {
+	screenport.Media
 	mu       sync.Mutex
 	observed []string
 	asked    []string
 	ended    int
 }
 
-var _ screenport.Media = (*fakeLinkMedia)(nil)
-
-func (m *fakeLinkMedia) Dial(context.Context, json.RawMessage) (any, error)  { return nil, nil }
-func (m *fakeLinkMedia) Phone(context.Context, json.RawMessage) (any, error) { return nil, nil }
+func (m *fakeLinkMedia) InstallHelper(context.Context, json.RawMessage) (*screenport.HelperInstallResult, error) {
+	return screenport.NewHelperInstallResult("1.0.0", "installed"), nil
+}
 func (m *fakeLinkMedia) Observe(pair string, c net.Conn) net.Conn {
 	m.mu.Lock()
 	m.observed = append(m.observed, pair)

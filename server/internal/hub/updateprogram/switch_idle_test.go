@@ -75,9 +75,9 @@ func TestPlannedSwitchRequiresSameFleetAndNativeProof(t *testing.T) {
 				return map[string]any{"held": p["confirm"] == "one-shot"}
 			}}
 			source := func(string) IdleSource {
-				return NewIdleSource(peer, connected, idleNodeInfo(), "owner", "box", rows, nil, mode != "offline", mode != "warm")
+				return NewIdleSource(peer, connected, "owner", MachineActivity{ID: "box", Info: idleNodeInfo(), Sessions: rows}, nil, mode != "offline", mode != "warm", true)
 			}
-			if err := CheckIdleRoster(func() ([]string, error) { return roster, nil }, source, func() error { return nil }, true); (err == nil) != (mode == "quiet") {
+			if err := CheckIdleRoster(time.Time{}, func() ([]string, error) { return roster, nil }, source, func() error { return nil }, true); (err == nil) != (mode == "quiet") {
 				t.Fatalf("%s refusal=%v", mode, err)
 			}
 		})
@@ -95,9 +95,9 @@ func TestPlannedSwitchPrecheckDoesNotHoldAdmission(t *testing.T) {
 	}}
 	t0 := time.Now()
 	source := func(string) IdleSource {
-		return NewIdleSource(peer, t0, idleNodeInfo(), "owner", "box", []proto.Session{}, nil, true, true)
+		return NewIdleSource(peer, t0, "owner", MachineActivity{ID: "box", Info: idleNodeInfo(), Sessions: []proto.Session{}}, nil, true, true, true)
 	}
-	if err := CheckIdleRoster(func() ([]string, error) { return []string{"box"}, nil }, source, func() error { return nil }, false); err != nil || checks != 1 {
+	if err := CheckIdleRoster(time.Time{}, func() ([]string, error) { return []string{"box"}, nil }, source, func() error { return nil }, false); err != nil || checks != 1 {
 		t.Fatalf("speculative precheck did %d reads with refusal %v", checks, err)
 	}
 }
@@ -122,7 +122,7 @@ func TestPlannedSwitchSeparatesUnknownAndEmptyFleet(t *testing.T) {
 				}
 				return nil
 			}
-			err := CheckIdleRoster(roster, func(string) IdleSource { return IdleSource{} }, busy, true)
+			err := CheckIdleRoster(time.Time{}, roster, func(string) IdleSource { return IdleSource{} }, busy, true)
 			if (err == nil) != (mode == "empty") {
 				t.Errorf("refusal=%v", err)
 			}
@@ -138,15 +138,15 @@ func TestPlannedSwitchRequiresAdvertisedIdleProbe(t *testing.T) {
 		return nil
 	}}
 	source := func(string) IdleSource {
-		return NewIdleSource(peer, time.Time{}, info, "owner", "box", []proto.Session{}, nil, true, true)
+		return NewIdleSource(peer, time.Time{}, "owner", MachineActivity{ID: "box", Info: info, Sessions: []proto.Session{}}, nil, true, true, true)
 	}
-	if err := CheckIdleRoster(func() ([]string, error) { return []string{"box"}, nil }, source, func() error { return nil }, true); err == nil ||
+	if err := CheckIdleRoster(time.Time{}, func() ([]string, error) { return []string{"box"}, nil }, source, func() error { return nil }, true); err == nil ||
 		err.Error() != "device \"box\": native_idle_unsupported" {
 		t.Errorf("legacy readiness refusal=%v", err)
 	}
 }
 
-// #47641: restart-interrupted rows attested with RestartGone settle both NewIdleSource and AppendSwitchBlockers,
+// #47641: restart-interrupted rows attested with RestartGone settle both NewIdleSource and appendBlockers,
 // including after manager decoration projects empty node state to StateUnknown; legacy rows without RestartGone
 // remain conservatively blocked.
 func TestPlannedSwitchRestartGone(t *testing.T) {
@@ -183,16 +183,16 @@ func TestPlannedSwitchRestartGone(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rows := []proto.Session{tc.row}
 			peer := &switchProbePeer{check: func(map[string]string) map[string]any { return nil }}
-			source := NewIdleSource(peer, time.Time{}, idleNodeInfo(), "owner", "box", rows, tc.cards, true, true)
+			source := NewIdleSource(peer, time.Time{}, "owner", MachineActivity{ID: "box", Info: idleNodeInfo(), Sessions: rows}, tc.cards, true, true, true)
 			if busy := source.refusal == "session_busy_or_unknown"; busy != tc.busy {
 				t.Errorf("NewIdleSource refusal=%q, want busy=%t", source.refusal, tc.busy)
 			}
 			if !tc.busy && source.refusal != "" {
 				t.Errorf("unexpected refusal=%q", source.refusal)
 			}
-			listed := AppendSwitchBlockers(nil, "box", "Box", rows, tc.cards, func(proto.Session) string { return "title" })
+			listed := (MachineActivity{ID: "box", Name: "Box", Sessions: rows}).appendBlockers(nil, tc.cards, "")
 			if (len(listed) != 0) != tc.busy {
-				t.Errorf("AppendSwitchBlockers=%+v, want busy=%t", listed, tc.busy)
+				t.Errorf("appendBlockers=%+v, want busy=%t", listed, tc.busy)
 			}
 		})
 	}
@@ -230,11 +230,11 @@ func TestPlannedSwitchIgnoresOnlyRelayedQueue(t *testing.T) {
 			rows := []proto.Session{tc.row}
 			queued := len(tc.row.Queued)
 			peer := &switchProbePeer{check: func(map[string]string) map[string]any { return nil }}
-			source := NewIdleSource(peer, time.Time{}, idleNodeInfo(), "owner", "box", rows, nil, true, true)
+			source := NewIdleSource(peer, time.Time{}, "owner", MachineActivity{ID: "box", Info: idleNodeInfo(), Sessions: rows}, nil, true, true, true)
 			if busy := source.refusal == "session_busy_or_unknown"; busy != tc.busy {
 				t.Errorf("idle check refusal %q, want busy=%t", source.refusal, tc.busy)
 			}
-			listed := AppendSwitchBlockers(nil, "box", "Box", rows, nil, func(proto.Session) string { return "title" })
+			listed := (MachineActivity{ID: "box", Name: "Box", Sessions: rows}).appendBlockers(nil, nil, "")
 			if (len(listed) != 0) != tc.busy {
 				t.Errorf("busy list %+v, want busy=%t", listed, tc.busy)
 			}
@@ -360,7 +360,7 @@ func TestRapidPlannedSwitchRelayedQueueInvariant(t *testing.T) {
 		rows := []proto.Session{row}
 		peer := &switchProbePeer{check: func(map[string]string) map[string]any { return nil }}
 
-		source := NewIdleSource(peer, time.Time{}, idleNodeInfo(), "owner", "box", rows, cards, true, true)
+		source := NewIdleSource(peer, time.Time{}, "owner", MachineActivity{ID: "box", Info: idleNodeInfo(), Sessions: rows}, cards, true, true, true)
 		if busy := source.refusal == "session_busy_or_unknown"; busy != wantBusy {
 			t.Fatalf("scenario=%s mode=%s own=%d relayed=%d queuedRelayed=%d: NewIdleSource refusal=%q, want busy=%t",
 				scenario, mode, ownCount, relayedCount, queuedRelayed, source.refusal, wantBusy)
@@ -369,9 +369,9 @@ func TestRapidPlannedSwitchRelayedQueueInvariant(t *testing.T) {
 			t.Fatalf("scenario=%s mode=%s: unexpected non-empty refusal %q", scenario, mode, source.refusal)
 		}
 
-		listed := AppendSwitchBlockers(nil, "box", "Box", rows, cards, func(proto.Session) string { return "title" })
+		listed := (MachineActivity{ID: "box", Name: "Box", Sessions: rows}).appendBlockers(nil, cards, "")
 		if (len(listed) != 0) != wantBusy {
-			t.Fatalf("scenario=%s mode=%s own=%d relayed=%d queuedRelayed=%d: AppendSwitchBlockers=%+v, want busy=%t",
+			t.Fatalf("scenario=%s mode=%s own=%d relayed=%d queuedRelayed=%d: appendBlockers=%+v, want busy=%t",
 				scenario, mode, ownCount, relayedCount, queuedRelayed, listed, wantBusy)
 		}
 
@@ -383,4 +383,96 @@ func TestRapidPlannedSwitchRelayedQueueInvariant(t *testing.T) {
 				beforeQueued, queuedRelayed, beforeState, beforePending)
 		}
 	})
+}
+
+func TestResidentWorkDoesNotNeedNativeIdleForHubRestart(t *testing.T) {
+	for _, capability := range []string{nodeproto.SessionHost, nodeproto.NodeResume} {
+		for _, local := range []bool{true, false} {
+			info := idleNodeInfo()
+			info.Protocol = nodeproto.Version
+			info.Capabilities = append(info.Capabilities, capability)
+			m := MachineActivity{ID: "box", Info: info, Local: local, Sessions: []proto.Session{
+				{SessionID: "turn", Status: proto.StatusWorking, Queued: []string{"ahead"}},
+				{SessionID: "question", Status: proto.StatusBlocked, State: proto.StateNeedsYou},
+			}}
+			if rows := ActivityBusy(BusyFleet{Machines: []MachineActivity{m}}); len(rows) != 0 {
+				t.Fatal(rows)
+			}
+			peer := &switchProbePeer{check: func(map[string]string) map[string]any { t.Error("asked a resident to drain"); return nil }}
+			source := func(string) IdleSource { return NewIdleSource(peer, time.Time{}, "owner", m, nil, true, true, true) }
+			for _, reserve := range []bool{false, true} {
+				if err := CheckIdleRoster(time.Now().Add(time.Second), func() ([]string, error) { return []string{"box"}, nil }, source, func() error { return nil }, reserve); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if strict := NewIdleSource(peer, time.Time{}, "owner", m, nil, true, true, false); strict.refusal != "session_busy_or_unknown" {
+				t.Fatal("controlled switch did not require idle sessions")
+			}
+		}
+	}
+}
+
+type silentNode struct{ limit time.Time }
+
+func (*silentNode) Done() <-chan struct{} { return nil }
+func (n *silentNode) Call(ctx context.Context, _ string, _ any, _ any) error {
+	n.limit, _ = ctx.Deadline()
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestNativeProofCannotOutliveRemainingGrace(t *testing.T) {
+	var u Coordinator
+	peer := &silentNode{}
+	until := time.Now().Add(100 * time.Millisecond)
+	err := u.idleCheck(until, func(deadline time.Time) error {
+		return CheckIdleRoster(deadline, func() ([]int, error) { return []int{1}, nil }, func(int) IdleSource { return IdleSource{device: "slow", peer: peer, uid: "slow"} }, func() error { return nil }, true)
+	})
+	if err != nil || !peer.limit.Equal(until) || u.ForceRequested() {
+		t.Fatalf("native deadline %v, want %v, refusal %v", peer.limit, until, err)
+	}
+}
+
+type deadlineActivity struct {
+	Activity
+	items []BusyItem
+}
+
+func (a deadlineActivity) Busy() []BusyItem { return a.items }
+
+// The ordinary update switch names the non-resident computer while its shared deadline is still ahead, and stops
+// waiting once that deadline is over.
+func TestHandoverDeadlineNamesBusyComputerThenReleases(t *testing.T) {
+	items := []BusyItem{{MachineID: "studio", Machine: "Studio", Code: BusyConversationTurn}}
+	u := &coordinator{FrontWait: NewFrontWait(nil, nil)}
+	u.hub = HubPorts{Activity: deadlineActivity{items: items}}
+	within := func(until time.Time) error {
+		var blocked error
+		_, _ = u.FrontWait.Handover(until, func() error {
+			blocked = u.CanHandoverIdle(false)
+			return nil
+		})
+		return blocked
+	}
+
+	err := within(time.Now().Add(time.Minute))
+	device, reason, ok := IdleRefusalParts(err)
+	if !ok || device != "studio" || reason != BusyConversationTurn {
+		t.Fatalf("before the deadline blocked=%v (%q,%q,%v), want studio/%s", err, device, reason, ok, BusyConversationTurn)
+	}
+	if err := within(time.Now().Add(-time.Second)); err != nil {
+		t.Fatalf("after the deadline the switch was released: %v", err)
+	}
+}
+
+func TestUncertainSessionsShareOneComputerReason(t *testing.T) {
+	m := MachineActivity{ID: "box", Sessions: []proto.Session{
+		{SessionID: "working", Status: proto.StatusWorking},
+		{SessionID: "unknown", State: proto.StateUnknown},
+		{SessionID: "question", Status: proto.StatusIdle, State: proto.StateNeedsYou},
+	}, Archived: []proto.Session{{SessionID: "unconfirmed"}}}
+	got := ActivityBusy(BusyFleet{Machines: []MachineActivity{m}})
+	if len(got) != 3 || got[0].SessionID != "working" || got[1].SessionID != "question" || got[2].MachineID != "box" || got[2].SessionID != "" || got[2].Code != BusyOther || got[2].Title == "" {
+		t.Fatalf("restart blockers: %+v", got)
+	}
 }

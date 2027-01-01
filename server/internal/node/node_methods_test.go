@@ -316,15 +316,12 @@ func TestBindDrainsAfterReplyWrite(t *testing.T) {
 	waitFor(t, "reply to release admission", func() bool { return n.reload.admitted() == 0 })
 }
 
-// InstallHelper lets fakeLinkMedia (screenlink_test.go) answer screen.helper_install, driven from this file.
-func (m *fakeLinkMedia) InstallHelper(context.Context, json.RawMessage) (any, error) {
-	return "installed", nil
-}
-
 func TestScreenHelperInstallReachesTheInstaller(t *testing.T) {
 	needsScreenLinkModule(t)
-	if out, err := (&Node{media: &fakeLinkMedia{}}).handle(t.Context(), "screen.helper_install", json.RawMessage(`{}`)); err != nil || out != "installed" {
-		t.Fatalf("answered %v, %v, want installed", out, err)
+	if out, err := (&Node{media: &fakeLinkMedia{}}).handle(t.Context(), "screen.helper_install", json.RawMessage(`{}`)); err != nil {
+		t.Fatalf("answered %v, %v", out, err)
+	} else if raw, merr := json.Marshal(out); merr != nil || string(raw) != `{"version":"1.0.0","sha256":"installed"}` {
+		t.Fatalf("marshaled %s (%v), want version/sha256", raw, merr)
 	}
 }
 

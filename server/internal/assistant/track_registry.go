@@ -326,11 +326,6 @@ func (s *Service) trackPolicy(ctx context.Context, space string) sceneuse.TrackP
 	return e.policy()
 }
 
-// denyMainRead: space's track keeps its conversations' pages from the main conversation (TrackPolicy.DeniesMainRead).
-func (s *Service) denyMainRead(ctx context.Context, space string) bool {
-	return s.trackPolicy(ctx, space).DeniesMainRead()
-}
-
 // selfPolicy is the policy of the space conversation self runs in (the assistant's own, all off, for one that cannot
 // be told: as before, the tools that reach other conversations then reach the assistant's only).
 func (s *Service) selfPolicy(ctx context.Context, self string) sceneuse.TrackPolicy {

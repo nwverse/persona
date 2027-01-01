@@ -2,7 +2,7 @@
 // The row menu's real Sidebar chunk is held pending while the user opens it.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const rowMenuChunk = vi.hoisted(() => {
   let resolve!: () => void;
@@ -32,6 +32,10 @@ import { t } from "../i18n";
 import { refresh, reset } from "../lib/store";
 import type { Session } from "../lib/types";
 import { Sidebar } from "./shell/navigation/Sidebar";
+import { loadSidebarParts } from "../test/sidebar-parts";
+
+// The menu's real module too, past the mock that holds it back: the case times the chunk, not its first load.
+beforeAll(() => Promise.all([loadSidebarParts(), vi.importActual("./ConversationRowMenu")]), 60_000);
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

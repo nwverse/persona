@@ -70,14 +70,17 @@ func (f *fakeWriterPort) StartMark(pid int) string { return f.marks[pid] }
 func (f *fakeWriterPort) ProcGone(pid int, _ string) bool {
 	return f.gone[pid]
 }
-func (f *fakeWriterPort) FileStart(procStart string) string     { return procStart }
-func (f *fakeWriterPort) ProcessArgv(pid int) ([]string, error) { return f.argv[pid], nil }
-func (f *fakeWriterPort) IsClaudeCmd(argv []string) bool {
-	_ = argv
-	return f.claudeCmd[0]
+func (f *fakeWriterPort) FileStart(procStart string) string { return procStart }
+func (f *fakeWriterPort) ProcessArgv(pid int) ([]string, error) {
+	if argv, ok := f.argv[pid]; ok {
+		return argv, nil
+	}
+	if f.claudeCmd[0] {
+		return []string{"claude"}, nil
+	}
+	return []string{"other"}, nil
 }
-func (f *fakeWriterPort) SameProcess(pid int, _ string) bool        { return f.same[pid] }
-func (f *fakeWriterPort) Sleep(context.Context, time.Duration) bool { return true }
+func (f *fakeWriterPort) SameProcess(pid int, _ string) bool { return f.same[pid] }
 
 // TestTakeoverWriterCanStopDecision is a rapid property over the identity
 // conjunction: CanStop is true exactly when every gate passes.

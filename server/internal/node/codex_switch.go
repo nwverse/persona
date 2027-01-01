@@ -8,6 +8,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
@@ -25,7 +30,7 @@ func (c codexCLI) Own(id string) (string, bool) { return c.recorded(id, "codex")
 func (c codexCLI) Left(m *switchflow.Move) { c.n.codexPool.ForgetJoin(m.ID()) }
 
 func (c codexCLI) VerifyOwn(ctx context.Context, own string) error {
-	if _, ok := c.n.codexLauncher(ctx, own); !ok {
+	if _, ok := c.n.codexCommands().Launcher(ctx, own); !ok {
 		return fmt.Errorf("its launcher %s no longer runs Codex, so it could not be brought back on it", own)
 	}
 	return nil
@@ -41,7 +46,7 @@ func (c codexCLI) Busy(ctx context.Context, id string) string {
 }
 
 func (c codexCLI) StillOpen(id string) error {
-	if c.n.codexHolds(c.n.codexPath(id)) {
+	if c.n.codexHolds(c.n.identityReader().Path(id)) {
 		return errors.New("a Codex still has the thread open")
 	}
 	return nil
@@ -66,8 +71,8 @@ func (c codexCLI) CheckLauncher(ctx context.Context, launcher, model string) err
 	if err := c.n.launcherRuns(ctx, launcher, "codex"); err != nil {
 		return err
 	}
-	if _, ok := c.n.codexLauncher(ctx, launcher); !ok {
-		if err := c.n.codexFunctionLauncher(ctx, launcher, true); err != nil {
+	if _, ok := c.n.codexCommands().Launcher(ctx, launcher); !ok {
+		if err := c.n.codexCommands().FunctionLauncher(ctx, launcher, true); err != nil {
 			return switchflow.EngineUnsupported(err.Error())
 		}
 		return sessionexec.Refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s does not run Codex", launcher), nil)
@@ -82,13 +87,13 @@ func (codexCLI) Fresh(_ context.Context, ps proto.PendingSwitch) (model, effort 
 // Parked: nothing may have a Codex thread open (codexResumableIn), and the launcher must run Codex in the home the
 // thread is in (codexResumeLauncher).
 func (c codexCLI) Parked(ctx context.Context, p *switchflow.Plan, id string) (cwd, model, why string) {
-	at, resumed := codexResumes.Load(id)
+	attempt := codexhandoff.UnconfirmedResume(id)
 	switch {
-	case !c.n.codexResumableIn(ctx, id, nil):
+	case !c.n.handoff().Resumable(ctx, id, c.n.inspectList(nil)):
 		return "", p.Model(), "something has it open, or it is not a terminal Codex thread"
-	case c.n.codexResumeLauncher(ctx, p.Launcher()) != p.Launcher():
+	case c.n.handoff().ResumeLauncher(ctx, p.Launcher()) != p.Launcher():
 		return "", p.Model(), "launcher " + p.Launcher() + " runs Codex in another home"
-	case resumed && time.Since(at.(time.Time)) < codexResumeHold:
+	case attempt.Pending():
 		return "", p.Model(), "a resume of it may still be coming up"
 	}
 	cwd, why = modelswitch.ParkedFolder(c.Folder(id, host.Agent{}))
@@ -110,7 +115,7 @@ func (c codexCLI) StartLeg(ctx context.Context, m *switchflow.Move, h *recordwir
 // model and effort of the switch. Its record then names that launcher and the history.
 func (c codexCLI) resumeLeg(ctx context.Context, m *switchflow.Move, prompt string) error {
 	n, ps, id, cwd, a := c.n, m.Pick(), m.Parked(), m.ParkedFolder(), m.Site().Agent()
-	if path := n.codexPath(id); path != "" && n.codexPool != nil && n.codexHeldNow(path) {
+	if path := n.identityReader().Path(id); path != "" && n.codexPool != nil && n.handoff().HeldNow(path) {
 		return errors.New("a Codex has the thread open")
 	}
 	e := modelExecution{Execution: modelswitch.Execution{Model: m.ResumeModel(), Effort: m.Effort()}}
@@ -126,11 +131,11 @@ func (c codexCLI) resumeLeg(ctx context.Context, m *switchflow.Move, prompt stri
 	err = n.resumeCodex(ctx, launch, id, codexResume{cwd: cwd, launcher: ps.Launcher, mode: m.Mode()}, argv, prompt, a.WorkspaceID, "")
 	if err != nil {
 		if sessionexec.MaybeDelivered(err) {
-			codexResumes.Store(id, time.Now()) // it may still come up in the pane: no second writer of the thread
+			codexhandoff.MarkUnconfirmed(id, time.Now()) // it may still come up in the pane: no second writer of the thread
 		}
 		return err
 	}
-	codexResumes.Delete(id)
+	codexhandoff.ClearUnconfirmed(id)
 	n.state.RecordSwitchStart(id, recordwire.SwitchStart{Pane: a.PaneID, Launcher: ps.Launcher, Cwd: cwd, Model: e.Model, Effort: e.Effort,
 		Mode: m.Mode(), Legs: m.Legs(), Readonly: m.Before().DispatchReadonly() || prev.DispatchReadonly(), StartedAt: prev.StartedAt(),
 		Instructions: prev.TaskInstructions(), InstructionChannel: prev.TaskInstructionChannel()})
@@ -148,7 +153,7 @@ func (c codexCLI) Unseen(m *switchflow.Move, prompt string) {
 	n, pane := c.n, m.Site().Agent().PaneID
 	opening := n.panes.ReleaseForStart(readonlyreport.NewPaneGrants(&n.reportGrants), pane, m.ID())
 	look := n.switching().Late(m, lateCodexWait, func(ctx context.Context) string {
-		id, err := n.waitCodexThread(ctx, pane, m.Folder(), prompt, m.Began())
+		id, err := n.codexStarter().WaitThread(ctx, pane, m.Folder(), prompt, m.Began())
 		if err != nil {
 			return ""
 		}
@@ -174,10 +179,10 @@ func (c codexCLI) Folder(id string, _ host.Agent) string {
 		return st.Cwd()
 	}
 	if src, ok := n.codexPool.Source(id); ok && src.Path() != "" {
-		return metaOf(src.Home(), src.Path()).cwd
+		return codexhistory.MetaOf(src.Home(), src.Path()).Cwd
 	}
-	if p := n.codexPath(id); p != "" {
-		return metaOf(n.codexHome(), p).cwd
+	if p := n.identityReader().Path(id); p != "" {
+		return codexhistory.MetaOf(n.codexHome(), p).Cwd
 	}
 	return ""
 }
@@ -190,18 +195,18 @@ func (n *Node) codexResumeArgv(ctx context.Context, launcher, mode, cwd string, 
 	if err != nil {
 		return nil, nil, err
 	}
-	argv, ok := n.codexLauncher(ctx, launcher)
+	argv, ok := n.codexCommands().Launcher(ctx, launcher)
 	if !ok {
 		return nil, nil, fmt.Errorf("launcher %s does not run Codex", launcher)
 	}
 	if argv, err = n.reportLaunch().CodexArgs(launcher, argv, mode); err != nil {
 		return nil, nil, err
 	}
-	e = n.codexOwnEffort(ctx, argv, codexPaneEnv(launch), cwd, e)
+	e.Execution = n.codexCommands().OwnEffort(ctx, argv, codexPaneEnv(launch), cwd, e.Execution)
 	if mode == proto.ModeBypass {
-		argv = n.codexBypassArgv(launcher, argv)
+		argv = n.codexCommands().BypassArgv(launcher, argv)
 	}
-	return launch, codexExecutionArgs(argv, e), nil
+	return launch, codexterminal.ExecutionArgs(argv, e.Execution), nil
 }
 
 // codexMessageMayHaveGone says, after a Codex start or resume in a switch's pane did not answer with its thread,
@@ -222,7 +227,7 @@ func (n *Node) codexMessageMayHaveGone(ctx context.Context, pane, file string) b
 		return false
 	}
 	// A line saying codex-start could not run the launcher: the shell it fails back to may not be in front yet.
-	if sc, err := n.readPane(cctx, pane, "visible", 30); err == nil && strings.Contains(sc, codexStartError) {
+	if sc, err := n.readPane(cctx, pane, "visible", 30); err == nil && strings.Contains(sc, codexstart.StartErrorPrefix) {
 		for deadline := time.Now().Add(codexFailWait); time.Now().Before(deadline); {
 			time.Sleep(200 * time.Millisecond)
 			if n.paneAtShell(cctx, pane) {
@@ -252,6 +257,6 @@ func (n *Node) codexHolds(path string) bool {
 	if path == "" || n.codexPool == nil {
 		return false
 	}
-	open, _ := n.codexOpenNow(path, true)
+	open, _ := n.handoff().OpenNow(path, true)
 	return open
 }

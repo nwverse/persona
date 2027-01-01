@@ -208,7 +208,7 @@ func TestExistingTaskInboxHandoffFailedSendDoesNotClaimAnAgent(t *testing.T) {
 		t.Fatal("failed send claimed task ownership", it.Agent)
 	}
 	for _, entry := range it.Chain {
-		if entry.Kind == ChainAgent {
+		if entry.Kind == record.ChainAgent {
 			t.Fatal("failed send claimed an Agent", entry)
 		}
 	}
@@ -238,7 +238,7 @@ func TestExistingTaskInboxHandoffSaveFailureReportsPartialSuccessAndRollsBack(t 
 				t.Fatal("failed save left a success backlink in memory")
 			}
 			for _, entry := range chain {
-				if entry.Kind == ChainAgent {
+				if entry.Kind == record.ChainAgent {
 					t.Fatal("failed save left an Agent entry in memory")
 				}
 			}
