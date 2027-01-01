@@ -25,7 +25,11 @@ func (s Scene) Request(auto bool) wire.MemoryEntriesParams {
 	if auto {
 		p.Layers = []string{"domain_principle", "stance"}
 	}
-	p.Query = TurnEntityQuery(p.Query)
+	if s.queryCleaned {
+		p.Query = strings.TrimSpace(p.Query)
+	} else {
+		p.Query = TurnEntityQuery(p.Query)
+	}
 	return p
 }
 
