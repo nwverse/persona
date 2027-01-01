@@ -13,7 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -361,11 +361,11 @@ func TestHerdrCoreOldCoreHasNoTerminalStream(t *testing.T) {
 // another machine's.
 func TestHerdrCoreEventsKickARefresh(t *testing.T) {
 	n, _, hc, _ := hcNode(t)
-	sig := newWatcherSignals()
-	n.hostSig = map[string]*watcherSignals{host.HerdrCore: sig}
+	n.eng.watchers = termherdr.NewWatchers(host.HerdrCore)
+	sig, _ := n.watcherSignal(host.HerdrCore)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go n.watchHost(ctx, n.hosts.Get(host.HerdrCore).(host.Watcher), sig)
+	go termherdr.RunHostWatch(ctx, n.hosts.Get(host.HerdrCore).(host.Watcher), sig)
 	select {
 	case <-hc.subbed:
 	case <-time.After(3 * time.Second):
@@ -483,7 +483,7 @@ func TestHerdrCoreSkipsANestedHerdr(t *testing.T) {
 func TestHerdrCoreHostBindsWrappedClaudeSession(t *testing.T) {
 	n, _, hc, home := hcNode(t)
 	const shellPID, wrapperPID, agentPID = 255517, 260927, 261033
-	wrapped := func(cmd string) *herdr.CoreHost {
+	wrapped := func(cmd string) *termherdr.CoreHost {
 		procs := map[int]proc{
 			shellPID: {cmd: "bash"}, wrapperPID: {ppid: shellPID, cmd: "bash"},
 			wrapperPID + 1: {ppid: wrapperPID, cmd: "bwrap"},
@@ -496,7 +496,7 @@ func TestHerdrCoreHostBindsWrappedClaudeSession(t *testing.T) {
 			}
 			return out, nil
 		}
-		return herdr.NewCoreHost(&herdrcore.Client{Socket: hc.sock}, herdr.WithProcLister(lister))
+		return termherdr.NewCoreHost(&herdrcore.Client{Socket: hc.sock}, termherdr.WithProcLister(lister))
 	}
 	hch := wrapped("claude")
 	n.hosts = host.NewRegistry(hch)

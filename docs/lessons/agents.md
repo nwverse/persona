@@ -1932,7 +1932,7 @@ Closing is not durable merely because the card vanished: persist the interaction
 - While herdr's server is stopping, its socket still accepts connections and `ping` still answers; only calls that need the
   server's state, such as `session.snapshot`, return `server_unavailable`. Measured shutdown time: about 0.15 s with no
   panes, about 1 s with ten, and 40–120 s when one child process hangs.
-- So neither dialing the socket nor `ping` is a liveness check. `herdrAlive` (`node/herdrstart.go`) only dials and would
+- So neither dialing the socket nor `ping` is a liveness check. `herdrAlive` (now `Alive` in `node/agentexec/termhost/herdr/herdrstart.go`) only dials and would
   call a stopping herdr alive, and `ensureHerdr` / `startHerdr` then skip starting a new one although the old one is about
   to be gone. Where the question is "may I use it", call something that needs state (`session.snapshot`); keep the dial only
   for "is this socket stale / mine".

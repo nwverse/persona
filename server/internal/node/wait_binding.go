@@ -93,6 +93,12 @@ func (n *Node) waitDriver() codexterminal.WaitDriver {
 	}
 }
 
+// paneOf is the pane bound to session id, "" for none. The pane book owns the
+// deterministic lookup (it prefers a scan's rename first, otherwise the lowest pane).
+func (n *Node) paneOf(id string) string {
+	return n.panes.View().PaneOf(id, "")
+}
+
 func (n *Node) RealPath(path string) string { return realPath(path) }
 func (n *Node) PromoteWaiting(w *panes.Wait, thread string) bool {
 	state := n.state

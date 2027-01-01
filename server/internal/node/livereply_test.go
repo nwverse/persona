@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex/livereply"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -544,7 +545,7 @@ func TestLiveRepliesSetting(t *testing.T) {
 	}
 	hooks, live := filepath.Join(n.dir, "claude-hooks"), filepath.Join(n.dir, liveRepliesDir)
 	line := func() string {
-		return n.claudeCommandLine(claudeLaunch{Launcher: "claude", Hooks: hooks, Display: n.liveRepliesPlugin(hooks)}, "--session-id "+startID, shellQuote)
+		return n.claudeCommandLine(termherdr.Launch{Launcher: "claude", Hooks: hooks, Display: n.liveRepliesPlugin(hooks)}, "--session-id "+startID, shellQuote)
 	}
 	on := func(want bool, why string) {
 		t.Helper()
@@ -591,7 +592,7 @@ func TestLiveRepliesSettingMovesTheResumeCommand(t *testing.T) {
 	}
 	launch := n.hosts.Get(host.Herdr).(*herdrHost)
 	hooks, live := filepath.Join(n.dir, "claude-hooks"), filepath.Join(n.dir, liveRepliesDir)
-	n.holdResume(context.Background(), launch, "w1:p2", startID, claudeLaunch{Launcher: "claude", Hooks: hooks, Display: n.liveRepliesPlugin(hooks)})
+	n.holdResume(context.Background(), launch, "w1:p2", startID, termherdr.Launch{Launcher: "claude", Hooks: hooks, Display: n.liveRepliesPlugin(hooks)})
 	n.holdResume(context.Background(), launch, "w1:p4", sidB, agentLaunch{Agent: "codex", Launcher: "cx"})
 	waitCalls(t, f, "pane.report_agent_session", 2)
 	cmd := func(display bool) string {
@@ -648,7 +649,7 @@ func TestLiveRepliesSettingQuickSwitchLeavesTheNewestResumeCommand(t *testing.T)
 	}
 	launch := n.hosts.Get(host.Herdr).(*herdrHost)
 	hooks, live := filepath.Join(n.dir, "claude-hooks"), filepath.Join(n.dir, liveRepliesDir)
-	n.holdResume(context.Background(), launch, "w1:p2", startID, claudeLaunch{Launcher: "claude", Hooks: hooks, Display: n.liveRepliesPlugin(hooks)})
+	n.holdResume(context.Background(), launch, "w1:p2", startID, termherdr.Launch{Launcher: "claude", Hooks: hooks, Display: n.liveRepliesPlugin(hooks)})
 	waitCalls(t, f, "pane.report_agent_session", 1)
 	f.reset()
 

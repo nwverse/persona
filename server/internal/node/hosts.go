@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -27,20 +27,6 @@ func (n *Node) paneHost(pane string) (host.Host, host.PaneRef, error) {
 		return nil, ref, fmt.Errorf("no %s host on this machine", ref.Kind)
 	}
 	return h, ref, nil
-}
-
-// paneCap is the pane's host as capability C (Launcher, Organizer…), with the pane's ref.
-func paneCap[C any](n *Node, pane string) (C, host.PaneRef, error) {
-	var none C
-	h, ref, err := n.paneHost(pane)
-	if err != nil {
-		return none, ref, err
-	}
-	c, ok := h.(C)
-	if !ok {
-		return none, ref, termhost.Unsupported(h)
-	}
-	return c, ref, nil
 }
 
 // readPane reads a pane's screen as plain text.
@@ -96,7 +82,7 @@ func spliceRead(ctx context.Context, h host.Host, ref host.PaneRef, source strin
 			}
 			// Both lined up from their last row with something on it: how many blank rows each ends in does not count.
 			crows := contentRows(screenRows(colored))
-			if len(crows) == 0 || len(crows) > len(rows) || !sameRows(rows[len(rows)-len(crows):], crows) {
+			if len(crows) == 0 || len(crows) > len(rows) || !scan.SameRows(rows[len(rows)-len(crows):], crows) {
 				break // the screen moved between the reads, or the colored rows show nothing to go by
 			}
 			return strings.Join(append(slices.Clone(rows[:len(rows)-len(crows)]), crows...), "\r\n") + "\r\n", nil
@@ -221,17 +207,6 @@ func contentRows(rows []string) []string {
 		n--
 	}
 	return rows[:n]
-}
-
-// sameRows: colored rows show the plain ones, trailing white space aside (herdr's plain read drops it all: the
-// no-break space after an empty box's ❯, an ideographic space).
-func sameRows(plain, colored []string) bool {
-	for i := range colored {
-		if strings.TrimRightFunc(screen.Plain(colored[i]), unicode.IsSpace) != strings.TrimRightFunc(plain[i], unicode.IsSpace) {
-			return false
-		}
-	}
-	return true
 }
 
 // plainScreen: the pane's host reads screens as plain text only (host.PlainScreen), so colored reads fail there.

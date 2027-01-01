@@ -249,7 +249,7 @@ func TestWriterSnapshotListFences(t *testing.T) {
 		n.stateReady = make(chan struct{})
 		close(n.stateReady)
 		n.runtimes = newRuntimeDir()
-		n.eng.botmuxSaid.Store(true)
+		n.eng.botmux.Choose(false, false)
 		n.resetSignals()
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()

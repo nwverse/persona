@@ -68,11 +68,11 @@ func TestOrcaFinishedTerminalsByHand(t *testing.T) {
 	o.SetProcess("term_1", orcarttest.Running("vi", orcaShellPID))
 	o.SetProcess("term_2", orcarttest.Running("htop", orcaShellPID))
 
-	res, err := n.listPanes(t.Context())
+	res, err := n.browser().ListPanes(t.Context(), n.defaultKind)
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.paneForegrounds(t.Context(), &res)
+	n.browser().PaneForegrounds(t.Context(), &res)
 	items := map[string]proto.PaneItem{}
 	for _, hp := range res.Hosts {
 		for _, p := range hp.Panes {

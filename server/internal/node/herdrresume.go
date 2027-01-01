@@ -4,12 +4,10 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"maps"
 	"os"
 	"runtime"
 	"time"
 
-	classicherdr "github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
@@ -17,7 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	herdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
@@ -42,14 +40,12 @@ import (
 // shape (Launch) with unexported fields. The alias keeps launch maps/call sites unchanged.
 type agentLaunch = herdr.Launch
 
-type claudeLaunch = agentLaunch
-
 // dquote quotes s for a POSIX shell without apostrophes (herdr refuses them); body in herdr/resume_core.go.
 var dquote = herdr.Dquote
 
 // claudeCommandLine is the command that starts Claude for spec with args (--session-id / --resume …, mode flags),
 // quoting with q.
-func (n *Node) claudeCommandLine(spec claudeLaunch, args string, q func(string) string) string {
+func (n *Node) claudeCommandLine(spec herdr.Launch, args string, q func(string) string) string {
 	launcher := ""
 	if runtime.GOOS == "windows" {
 		q = powerShellQuote
@@ -93,13 +89,13 @@ func (n *Node) claudeCommandLine(spec claudeLaunch, args string, q func(string) 
 
 // claudeResumeArgv builds Claude's resume_argv (--resume id). It resumes in spec.Mode so a restart does not drop
 // bypassPermissions back to the profile default (#18250).
-func (n *Node) claudeResumeArgv(spec claudeLaunch, id string) (argv []string, ok bool) {
+func (n *Node) claudeResumeArgv(spec herdr.Launch, id string) (argv []string, ok bool) {
 	if !validID(id) || validModes(spec.Mode, spec.Effort) != nil || validModes(spec.PlanThen, "") != nil {
 		return nil, false
 	}
 	args := "--resume " + id + modelpool.ModeFlags(spec.Mode, spec.Effort) + secgate.PlanThenFlags(spec.Mode, spec.PlanThen, proto.PermissionModes)
 	return n.resumeArgv(spec.ResumeCwd, func(q func(string) string) string {
-		return classic.WithHerdrAgent(resumeHerdrAgent("claude"),
+		return classic.WithHerdrAgent(scan.ResumeHerdrAgent("claude"),
 			herdr.WithVisitorEnv(herdr.WithDispatchReadonlyEnv(n.claudeCommandLine(spec, args, q), spec.DispatchReadonly), spec.Visitor))
 	})
 }
@@ -107,21 +103,15 @@ func (n *Node) claudeResumeArgv(spec claudeLaunch, id string) (argv []string, ok
 // resumeArgv is the resume_argv that runs command in dir ("" stays) in the shell herdr opens the restored pane with: a
 // script for PowerShell, eval "<command>" for any other. command quotes with q.
 func (n *Node) resumeArgv(dir string, command func(q func(string) string) string) (argv []string, ok bool) {
-	if shells := herdrRestoreShells(n.home); powerShellPane(shells...) {
+	if shells := herdr.RestoreShells(n.home); powerShellPane(shells...) {
 		cmd := n.agentStartCommand(command(powerShellQuote), powerShellQuote, shells...)
 		return herdr.PowerShellResumeArgvIn(n.dir, herdr.CdResume(dir, cmd, powerShellQuote, shells...))
 	}
 	if runtime.GOOS == "windows" {
 		return nil, false
 	}
-	shell := herdrPaneShell()
+	shell := herdr.PaneShell()
 	return herdr.EvalResumeArgv(herdr.CdResume(dir, n.agentCommand(command(dquote), dquote, shell), dquote, shell))
-}
-
-// windowsRestoreShells selects only PowerShell 7 for Windows restore scripts;
-// a config naming a legacy shell cannot register a POSIX eval fallback.
-func windowsRestoreShells(home string) []string {
-	return windowsPaneShellDecision(true, "", nil, classicherdr.TerminalDefaultShell(home))
 }
 
 // Keep alias credentials out of herdr's persisted command: a restore re-reads the launcher words via the same resolver
@@ -203,7 +193,7 @@ func (n *Node) agentResumeArgv(spec agentLaunch, id string) (argv []string, ok b
 		} else {
 			command = n.launcherConfig().LauncherCommandQ(spec.Launcher, q) + codexTaskFlags(spec.TaskInstructions, q) + " resume " + id
 		}
-		return classic.WithHerdrAgent(resumeHerdrAgent(spec.Agent), command)
+		return classic.WithHerdrAgent(scan.ResumeHerdrAgent(spec.Agent), command)
 	})
 }
 
@@ -224,14 +214,6 @@ func (n *Node) workAgentRestore(spec agentLaunch, restore herdr.Restore, program
 	return command
 }
 
-// resumeHerdrAgent returns HERDR_AGENT for a shell that takes VAR=val cmd; Windows and PowerShell panes emit none.
-func resumeHerdrAgent(kind string) string {
-	if !classic.TakesAssign(herdrPaneShell()) {
-		return ""
-	}
-	return classic.HerdrAgentName(kind)
-}
-
 // classicHerdr is the classic herdr host resume commands are reported to; ok is false without one.
 func (n *Node) classicHerdr() (h *herdrHost, ok bool) {
 	h, ok = n.hosts.Get(host.Herdr).(*herdrHost)
@@ -239,7 +221,7 @@ func (n *Node) classicHerdr() (h *herdrHost, ok bool) {
 }
 
 // holdResume records how the pane's agent was started and reports its resume command; non-herdr hosts are a no-op.
-func (n *Node) holdResume(ctx context.Context, launch host.Launcher, pane, id string, spec claudeLaunch) {
+func (n *Node) holdResume(ctx context.Context, launch host.Launcher, pane, id string, spec herdr.Launch) {
 	h, ok := launch.(*herdrHost)
 	if !ok || h.Client() == nil {
 		return
@@ -257,7 +239,7 @@ func (n *Node) holdResume(ctx context.Context, launch host.Launcher, pane, id st
 
 // reportResume tells herdr the resume command of the pane's agent. Reports of one pane take turns, and each says the
 // newest record when its turn comes.
-func (n *Node) reportResume(ctx context.Context, h *herdrHost, pane string, spec claudeLaunch) {
+func (n *Node) reportResume(ctx context.Context, h *herdrHost, pane string, spec herdr.Launch) {
 	defer n.launches.Turn(pane)()
 	if cur, ok := n.launches.Of(pane); ok {
 		spec = cur
@@ -267,7 +249,7 @@ func (n *Node) reportResume(ctx context.Context, h *herdrHost, pane string, spec
 		spec.AgyConversation = n.agyConversation(spec.ID, pane)
 		n.launches.NoteConversation(pane, spec.ID, spec.AgyConversation)
 		if spec.AgyConversation != "" {
-			n.noteAgyConversationMode(spec.ID, spec.AgyConversation, spec.Mode)
+			scan.NoteAgyConversationMode(n.state, spec.ID, spec.AgyConversation, spec.Mode)
 		}
 	}
 	guard := ""
@@ -354,60 +336,6 @@ func (n *Node) followClaudeResumeMode(id, mode string, pick bool) {
 	}
 }
 
-// noteAgyConversationMode records the companion row the pane's session still needs (herdr.AgyCompanion).
-func (n *Node) noteAgyConversationMode(paneSessionID, conversation, mode string) {
-	st, _ := n.resumeState(paneSessionID)
-	if id, ok := herdr.AgyCompanion(st, conversation, mode, func(id string) bool { _, known := n.resumeState(id); return known }); ok {
-		n.state.StartAgyCompanion(id, st.Launcher, st.Cwd, st.Model, st.ModelEffort, mode, st.StartedAt)
-	}
-}
-
-// resumeState is what session id's record says of its resume; known is false without one.
-func (n *Node) resumeState(id string) (view herdr.BackfillState, known bool) {
-	if n.state == nil {
-		return herdr.BackfillState{}, false
-	}
-	st, ok := n.state.Get(id)
-	if !ok {
-		return herdr.BackfillState{}, false
-	}
-	return herdr.BackfillState{
-		PersonaTab: st.PersonaTab(), Pane: st.Pane(), Launcher: st.Launcher(), Model: st.Model(),
-		ModelEffort: st.ModelEffort(), AppMode: st.AppMode(), AppModeExplicit: st.AppModeExplicit(), AppModeValid: validModes(st.AppMode(), "") == nil,
-		DispatchReadonly: st.DispatchReadonly(), Visitor: st.Visitor(), SkipLiveReplies: st.SkipLiveReplies(), PlanThen: st.PlanThen(), ConfigDir: st.ConfigDir(),
-		Cwd: st.Cwd(), TaskInstructionFile: st.TaskInstructionFile(), TaskInstructions: st.TaskInstructions(),
-		TaskInstructionChannel: st.TaskInstructionChannel(), MCPPolicy: st.MCPPolicy(), StartedAt: st.StartedAt(),
-	}, true
-}
-
-// claimResumes reads the running agents against their records and claims what a backfill has to do. n.mu keeps the pane
-// bindings as they are read until the claim is made.
-func (n *Node) claimResumes(agents []host.Agent) *herdr.BackfillPlan {
-	conversations := map[string]string{}
-	for _, a := range agents {
-		if id, ok := herdr.ResumeSession(a, ""); ok && herdr.RestoreOf(a.Agent).ByConversation() {
-			conversations[a.PaneID] = n.agyConversation(id, a.PaneID)
-		}
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	v := n.panes.View()
-	tabs := map[string]string{}
-	layout, _ := v.LayoutOf(host.Herdr)
-	for p := range layout.Panes() {
-		tabs[p.PaneID] = p.Tokens[reclaim.TabToken]
-	}
-	var rows []herdr.ResumeRow
-	for _, a := range agents {
-		if id, ok := herdr.ResumeSession(a, v.Session(a.PaneID)); ok {
-			st, known := n.resumeState(id)
-			_, pendingID := n.terminals.Pending(a.PaneID)
-			rows = append(rows, herdr.NewResumeRow(a, id, conversations[a.PaneID], st, known).WithTab(tabs[a.PaneID], pendingID))
-		}
-	}
-	return n.launches.Claim(rows)
-}
-
 // backfillResume reports resume commands for Persona agents found running in herdr that lack one, or whose server or
 // directory is another one now.
 func (n *Node) backfillResume(agents []host.Agent) {
@@ -415,7 +343,7 @@ func (n *Node) backfillResume(agents []host.Agent) {
 	if !ok {
 		return
 	}
-	plan := n.claimResumes(agents)
+	plan := n.browser().ClaimResumes(agents, &n.launches, n.agyConversation)
 	n.launches.Recheck(plan, h)
 	if plan.Empty() {
 		return
@@ -423,23 +351,8 @@ func (n *Node) backfillResume(agents []host.Agent) {
 	n.resumeWait.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		marked := maps.Collect(plan.Tabs())
-		for pane, id := range plan.Tabs() {
-			n.reclaimer().RestoreTab(ctx, h, pane, id)
-		}
-		for _, pane := range plan.Moved() {
-			if spec, ok := n.launches.Of(pane); ok {
-				n.logf("herdr resume: %s (%s) is on a new herdr server: its resume command again", pane, spec.ID)
-				if st, _ := n.resumeState(spec.ID); marked[pane] == "" && st.PersonaTab && st.Pane == pane {
-					n.reclaimer().RestoreTab(ctx, h, pane, spec.ID)
-				}
-				n.reportResume(ctx, h, pane, spec)
-			}
-		}
-		for _, pane := range plan.Changed() {
-			if spec, ok := n.launches.Of(pane); ok {
-				n.reportResume(ctx, h, pane, spec)
-			}
+		for pane, spec := range scan.Backfill(ctx, plan, &n.launches, n.state, n.reclaimer(), &h.Host, n.logf) {
+			n.reportResume(ctx, h, pane, spec)
 		}
 		for _, u := range plan.Drifted() {
 			configDir, resumeCwd := n.claudeDrift(u)
@@ -474,7 +387,7 @@ func (n *Node) claudeDrift(u herdr.Unreported) (configDir, resumeCwd string) {
 
 // resolveClaudeResume makes the settings a running Claude's resume command needs, as its start would now. On an error
 // there is none to report: the spec still says whose it is.
-func (n *Node) resolveClaudeResume(ctx context.Context, u herdr.Unreported, spec claudeLaunch) (claudeLaunch, error) {
+func (n *Node) resolveClaudeResume(ctx context.Context, u herdr.Unreported, spec herdr.Launch) (herdr.Launch, error) {
 	st := u.State()
 	configDir, resumeCwd := n.claudeDrift(u)
 	spec.ConfigDir, spec.ResumeCwd = cmp.Or(st.ConfigDir, configDir), resumeCwd

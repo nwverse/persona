@@ -93,7 +93,7 @@ func (n *Node) reissueReadonlyReportsFor(ctx context.Context, c net.Conn, req so
 		n.ReadonlyReportsReasonOn(runtime.GOOS, st.Launcher(), argv, st.AppMode(), st.DispatchReadonly()), n.bin)
 	return readonlyreport.HandleHerdrReissue(req.SessionID, n.ownPane(req.Pane), ok, target, n.IssueReadonlyReports,
 		func(token, pane, session string, grace time.Duration) bool {
-			return n.reissueReadonlyGrant(token, pane, session, grace, time.Now)
+			return n.bindings().Reissue(token, pane, session, grace, time.Now)
 		},
 		func(token string) { n.readonlyReports.Make().Revoke(token) })
 }

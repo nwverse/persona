@@ -5,13 +5,13 @@ package node
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
@@ -239,8 +239,7 @@ func TestOrcaUpdateInventoryWithTheRunningBridge(t *testing.T) {
 	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
 	n.codexPool.Configure(proto.CodexConfig{})
 	n.configured()
-	off := false
-	n.eng.botmux = &off
+	n.eng.botmux.Choose(false, false)
 	h := newOrcaHost(&orcart.Client{MetaPath: o.MetaPath})
 	h.scan = (&fakeProcs{}).scan
 	n.hosts = host.NewRegistry(h)

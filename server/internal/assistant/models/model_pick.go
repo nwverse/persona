@@ -1807,8 +1807,8 @@ func (c *Component) pickMachineMatches(ctx context.Context, sid, machine, stored
 	if stored == "" {
 		return true
 	}
-	id := c.host.Canonical(machine)
-	return id != "" && id == c.host.Canonical(stored)
+	id := c.canonicalMachine(machine)
+	return id != "" && id == c.canonicalMachine(stored)
 }
 
 // UnscopedReset distinguishes a reset that relied on routing from edits that

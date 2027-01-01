@@ -404,10 +404,10 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 				_ = svc.historySync(ctx, database, machine, live)
 			}
 		},
-		// A new connection gets its settings and Persona's launchers (models_launchers_push.go), and is asked for its Agents'
+		// A new connection gets its settings and Persona's launchers (nodeConnectCalls), and is asked for its Agents'
 		// lines (#25219); one waiting to be confirmed gets them when it is (trustChanged, machine_trust.go).
 		NodeCalls: func(ctx context.Context, machine string) []devicewire.NodeCall {
-			calls := svc.models().NodeConnectCalls(ctx, machine)
+			calls := svc.nodeConnectCalls(ctx, machine)
 			if c, ok := svc.ownerWords().NodeConfigureCall(machine, svc.logicalHistory().PhysicalDevices()); ok && !svc.machinePending(ctx, machine) {
 				calls = append(calls, c)
 			}

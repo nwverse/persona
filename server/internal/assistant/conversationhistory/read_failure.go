@@ -1,14 +1,47 @@
 package conversationhistory
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+type logicalRefusalError struct {
+	code string
+	rpc  *rpc.Error
+}
+
+func (e *logicalRefusalError) Error() string       { return e.rpc.Error() }
+func (e *logicalRefusalError) Unwrap() error       { return e.rpc }
+func (e *logicalRefusalError) RefusalCode() string { return e.code }
+
+// LogicalRefusal constructs the refusal error a logical conversation returns for code.
+func LogicalRefusal(ctx context.Context, code string) error {
+	wire := assistantwire.CodeBadRequest
+	if code == "busy" {
+		wire = assistantwire.CodeConversationBusy
+	}
+	data := json.RawMessage(`{"delivered":"none"}`)
+	if code == "explicit_switch_required" {
+		data = json.RawMessage(`{"delivered":"none","reason":"explicit_switch_required"}`)
+	}
+	return &logicalRefusalError{
+		code: code,
+		rpc:  &rpc.Error{Code: wire, Message: i18n.T(i18n.From(ctx), "assistant-conversation_segments."+code), Data: data},
+	}
+}
+
+// IsLogicalRefusal reports whether err is a logical refusal with code.
+func IsLogicalRefusal(err error, code string) bool {
+	var re *logicalRefusalError
+	return errors.As(err, &re) && re.code == code
+}
 
 // Read failure classes decide whether a background transcript read can ever succeed without the conversation
 // changing. Transport failures stay on the ordinary retry path; a visibility refusal gets a bounded backoff so a

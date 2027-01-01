@@ -19,7 +19,7 @@ func (c *Component) NormalizePreviewFacts(ctx context.Context, in StartFacts, su
 	if strings.TrimSpace(in.Machine) == "" {
 		return in, http.StatusBadRequest, i18n.ErrEnglish("assistant-start_defaults_preview.field_required", i18n.Args{"field": i18n.Verbatim("task.machine")})
 	}
-	m, ok := c.host.MachineByName(ctx, in.Machine)
+	m, ok := c.machineByName(ctx, in.Machine)
 	if !ok {
 		return in, http.StatusNotFound, ErrUnknownMachine
 	}

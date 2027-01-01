@@ -482,7 +482,7 @@ func TestARecordKeepsThePaneItsSessionLeft(t *testing.T) {
 	if st, _ := recordtest.Get(n.state, sidB); !st.PersonaTab {
 		t.Error("the tab's mark did not go on to the session that has it now")
 	}
-	n.herdrBlocked.SetNames([]string{"work"})
+	n.setBlockedHerdrSessions([]string{"work"})
 	if !n.herdrSessionIDBlocked(sidA) || n.isAssistantSession(sidA) {
 		t.Errorf("blocked %v, an assistant's %v", n.herdrSessionIDBlocked(sidA), n.isAssistantSession(sidA))
 	}
@@ -532,8 +532,8 @@ func TestRestartRestoresTheBindings(t *testing.T) {
 					}
 					left := relabelPane(n, pane, id)
 					late = append(late, write{pane, id, func() {
-						if start == "" || !n.state.TransferPaneStart(id, pane, start, matchedAtScan, clock, n.observePlacement, left) {
-							n.state.RecordPaneMove(id, pane, clock, n.observePlacement, left)
+						if start == "" || !n.state.TransferPaneStart(id, pane, start, matchedAtScan, clock, n.bindings().Observe, left) {
+							n.state.RecordPaneMove(id, pane, clock, n.bindings().Observe, left)
 						}
 					}})
 				}
@@ -594,7 +594,7 @@ func TestStartWritesFollowTheScan(t *testing.T) {
 			left := n.panes.View().Session(pane)
 			plan := seedPlan(n, map[string]host.Agent{real: {PaneID: pane}}, map[string]bool{}).WithRelabel(pane, real).WithAlias(fallback, panes.NewAlias(real, pane))
 			n.panes.CommitScan(seedGrants{n.paneGrants()}, plan)
-			late = func() { n.state.TransferPaneStart(real, pane, fallback, false, time.Now, n.observePlacement, left) }
+			late = func() { n.state.TransferPaneStart(real, pane, fallback, false, time.Now, n.bindings().Observe, left) }
 		}
 		asked := &proto.Session{SessionID: fallback}
 		writes := []func(){
@@ -651,7 +651,7 @@ func TestRestartRestoresTheLastBinding(t *testing.T) {
 	recordtest.Set(n.state, sidC, recordtest.Row{})
 	n.bindPaneSeen("w1:p1", sidC, func() time.Time { return time.Time{} })
 	n.processes.Register(sidC, "", testProc(agentexec.ProcessStart{ID: sidC}))
-	n.state.RecordPaneMove(sidC, "w1:p1", time.Now, n.observePlacement)
+	n.state.RecordPaneMove(sidC, "w1:p1", time.Now, n.bindings().Observe)
 	if n.bindPaneSeen("w1:p2", sidC, time.Now); recordtest.Of(n.state, sidC).RanAt != 0 {
 		t.Fatalf("recorded as run at %d", recordtest.Of(n.state, sidC).RanAt)
 	}
@@ -690,7 +690,7 @@ func TestANewTabForgetsABindingUnderWay(t *testing.T) {
 	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude"})
 	var forgotten chan struct{}
 	n.bindPaneSeen(pane, sidA, func() time.Time { // bound, its record not written yet
-		forgotten = crossing(func() { n.forgetPane(pane) })
+		forgotten = crossing(func() { n.bindings().Forget(pane) })
 		return time.Now()
 	})
 	<-forgotten

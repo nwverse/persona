@@ -249,7 +249,7 @@ func TestStaleTurnRejectionLogs(t *testing.T) {
 	check("", usual) // healthy turn
 	n.retried(p)
 	check("recovering", quietIsStale())
-	n.recoveries().Drop(p.ID())
+	n.processes.Recoveries().Drop(p.ID())
 	check("state_changed", quietIsStale())
 	check("", quietIsStale()) // recheck cooldown
 }

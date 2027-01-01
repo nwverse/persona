@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	pathgate "github.com/nwverse/persona/server/internal/node/secgate/paths"
@@ -151,12 +152,12 @@ func (h localWorkspaceHost) RemoveWorktree(ctx context.Context, path string) (pr
 }
 
 func (h localWorkspaceHost) WorktreeOpened(ctx context.Context, engine host.Host, c *host.Created) {
-	h.n.markWorktreeShell(ctx, engine, c)
+	h.n.reclaimer().MarkWorktreeShell(ctx, engine, c)
 	_ = h.n.refreshHosts(ctx, engine)
 }
 
 func (localWorkspaceHost) Unsupported(h host.Host) error { return termhost.Unsupported(h) }
-func (localWorkspaceHost) PaneID(pane string) string     { return panePrefix + pane }
+func (localWorkspaceHost) PaneID(pane string) string     { return scan.PanePrefix + pane }
 
 type runtimeSessionPort struct {
 	n *Node
@@ -231,7 +232,7 @@ func (s runtimeLaunchSource) Route(id string) (localws.RuntimeSession, bool, boo
 type launchRecordSource struct{ n *Node }
 
 func (s launchRecordSource) RefreshForLaunch(ctx context.Context) error {
-	if err := s.n.RefreshHostInventory(ctx, true); err != nil && !errors.Is(err, errNoHost) {
+	if err := s.n.RefreshHostInventory(ctx, true); err != nil && !errors.Is(err, scan.ErrNoHost) {
 		return err
 	}
 	return nil

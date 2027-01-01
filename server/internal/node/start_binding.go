@@ -212,7 +212,7 @@ type reviewStart struct {
 	opening, next reviewSeat
 }
 
-func (p *reviewStart) Live() bool { return p.opening.n.handsOn != nil }
+func (p *reviewStart) Live() bool { return p.opening.n.processes.Resident() != nil }
 func (p *reviewStart) Moved() bool {
 	p.next = p.opening.n.reviewSeat()
 	return p.next.connected() && p.next != p.opening

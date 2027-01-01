@@ -49,7 +49,7 @@ func TestPanesListHasShellsAndAgents(t *testing.T) {
 	listSessions(t, n) // the node's own look at herdr, which fills the agents
 	f.reset()
 
-	res, err := n.listPanes(context.Background())
+	res, err := n.browser().ListPanes(context.Background(), n.defaultKind)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestPanesListRefreshesAStaleLayout(t *testing.T) {
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	f.reply("session.snapshot", paneSnapshot(cwd))
-	res, err := n.listPanes(context.Background())
+	res, err := n.browser().ListPanes(context.Background(), n.defaultKind)
 	if err != nil || len(res.Hosts) != 1 || len(res.Hosts[0].Panes) != 2 {
 		t.Fatalf("first list = %+v, %v", res, err)
 	}
@@ -104,7 +104,7 @@ func TestPanesListRefreshesAStaleLayout(t *testing.T) {
 	n.panes.AcceptLayout(n.panes.View().Epoch(), host.Herdr, 0, panes.NewLayout(nil, nil, agedPanes, nil, time.Now().Add(-time.Minute)))
 	f.handle("session.snapshot", func(map[string]any) any { return herdrFail{Code: "boom", Message: "herdr is gone"} })
 	f.handle("session.list", func(map[string]any) any { return herdrFail{Code: "boom", Message: "herdr is gone"} })
-	res, err = n.listPanes(context.Background())
+	res, err = n.browser().ListPanes(context.Background(), n.defaultKind)
 	if err != nil || len(res.Hosts) != 1 || len(res.Hosts[0].Panes) != 2 {
 		t.Errorf("list while herdr fails = %+v, %v", res, err)
 	}
@@ -117,7 +117,7 @@ func TestPaneAddressReachesOnlyTheTerminal(t *testing.T) {
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	f.reply("session.snapshot", paneSnapshot(cwd))
 	f.screen["w1:p2"] = "$ ls\nfile\n"
-	if _, err := n.listPanes(context.Background()); err != nil {
+	if _, err := n.browser().ListPanes(context.Background(), n.defaultKind); err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
@@ -187,7 +187,7 @@ func TestNewShellOpensATabInTheWorkspace(t *testing.T) {
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	f.reply("session.snapshot", paneSnapshot(cwd))
-	if _, err := n.listPanes(context.Background()); err != nil {
+	if _, err := n.browser().ListPanes(context.Background(), n.defaultKind); err != nil {
 		t.Fatal(err)
 	}
 	f.reset()
@@ -261,7 +261,7 @@ func TestNewShellOpensAWorkspaceWhenThereIsNone(t *testing.T) {
 	streamingHerdr()
 	n, f, home := herdrNode(t)
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
-	if _, err := n.listPanes(context.Background()); err != nil {
+	if _, err := n.browser().ListPanes(context.Background(), n.defaultKind); err != nil {
 		t.Fatal(err)
 	}
 	f.reset()
@@ -297,7 +297,7 @@ func TestNewShellForARuntimeWorkspaceOpensWhereTheFolderIs(t *testing.T) {
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	paseoWorkspaceOn(n, "wks_1", cwd)
 	herdrSpaces(f, other, cwd)
-	if _, err := n.listPanes(context.Background()); err != nil {
+	if _, err := n.browser().ListPanes(context.Background(), n.defaultKind); err != nil {
 		t.Fatal(err)
 	}
 	f.reset()
@@ -334,7 +334,7 @@ func TestPanesListSaysWhatEachHostCanDo(t *testing.T) {
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	f.reply("session.snapshot", paneSnapshot(cwd))
 	listSessions(t, n)
-	res, err := n.listPanes(context.Background())
+	res, err := n.browser().ListPanes(context.Background(), n.defaultKind)
 	if err != nil || len(res.Hosts) != 1 {
 		t.Fatalf("herdr: %+v, %v", res.Hosts, err)
 	}
@@ -344,7 +344,7 @@ func TestPanesListSaysWhatEachHostCanDo(t *testing.T) {
 	}
 
 	on, _, _, oh := orcaPlainNode(t)
-	res, err = on.listPanes(t.Context())
+	res, err = on.browser().ListPanes(t.Context(), on.defaultKind)
 	if err != nil || len(res.Hosts) != 1 || res.Hosts[0].Kind != host.Orca {
 		t.Fatalf("orca: %+v, %v", res.Hosts, err)
 	}
@@ -358,7 +358,7 @@ func TestPanesListSaysWhatEachHostCanDo(t *testing.T) {
 	on.eng.mu.Lock()
 	on.eng.set = &proto.EngineChoice{Hosts: []string{proto.EngineHerdr, proto.EngineOrca}, Default: proto.EngineHerdr}
 	on.eng.mu.Unlock()
-	if on.paneAbilities(oh).RunHere {
+	if on.browser().PaneAbilities(oh, on.defaultKind()).RunHere {
 		t.Error("Run agent here offered in a host that is not the default engine's")
 	}
 

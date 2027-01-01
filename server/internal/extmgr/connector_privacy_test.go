@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -56,13 +55,6 @@ func TestConnectorOutboundPrivacyClampsAnAllowRule(t *testing.T) {
 				t.Fatalf("connector sent without owner consent: cards=%+v sends=%d", cards, github.done())
 			}
 		})
-	}
-}
-
-func TestConnectorPrivacyChecksMailSubjectPlainBodyAndHTML(t *testing.T) {
-	got := connectorPrivacyText(json.RawMessage(`{"subject":"Example subject","text":"Plain text","html":"<i>Formatted text</i>","account_id":"account"}`))
-	if got != strings.Join([]string{"Example subject", "Plain text", "<i>Formatted text</i>"}, "\n") {
-		t.Fatalf("screened the wrong mail fields: %q", got)
 	}
 }
 

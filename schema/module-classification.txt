@@ -175,6 +175,7 @@ go server/internal/assistant/capability core
 go server/internal/assistant/capability/capabilityadapt core
 go server/internal/assistant/capabilitymatrix core
 go server/internal/assistant/captures core
+go server/internal/assistant/captures/capturestore core
 go server/internal/assistant/cardanswer core
 go server/internal/assistant/clientapps core
 go server/internal/assistant/clubagentread core
@@ -1095,6 +1096,7 @@ go server/internal/node/agentexec/termhost/orcahost core
 go server/internal/node/agentexec/termhost/orcahost/orcaisotest core
 go server/internal/node/agentexec/termhost/orcahost/orcawire core
 go server/internal/node/agentexec/termhost/reclaim core
+go server/internal/node/agentexec/termhost/scan core
 go server/internal/node/agentexec/termhost/startfile core
 go server/internal/node/agentexec/termhost/xtermkeys core
 go server/internal/node/agentexec/terminaldetectors core
@@ -1376,6 +1378,7 @@ go server/internal/webpush/webpushtest core
 go server/internal/wireids core
 go server/internal/workflowbudget core
 go server/internal/workspaceboard core
+go server/internal/workspaceboard/boardstore core
 go server/internal/workspaceboard/integration core
 go server/internal/workspacenaming core
 go server/internal/workspacenaming/workspacenamingtest core
