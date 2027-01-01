@@ -1,4 +1,4 @@
-package hub
+package httpauth
 
 import (
 	"errors"
@@ -113,41 +113,39 @@ func (q fileEditRequest) check(op string) error {
 	return nil
 }
 
-func (h *Hub) fileEdit(op string) http.HandlerFunc {
-	return h.withMachine(func(w http.ResponseWriter, r *http.Request, m *Machine) {
-		var q fileEditRequest
-		limit := int64(1 << 20)
-		if op == "write" {
-			limit = maxFileWriteBody
+func FileEdit(w http.ResponseWriter, r *http.Request, op, id, name string, call MachineNodeCall, logf func(string, ...any)) {
+	var q fileEditRequest
+	limit := int64(1 << 20)
+	if op == "write" {
+		limit = maxFileWriteBody
+	}
+	if err := decodeJSONBody(w, r, &q, limit); err != nil {
+		writeBodyErr(w, err, err)
+		return
+	}
+	if err := q.check(op); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	wait := 2 * time.Minute // a big folder to the trash on a slow disk
+	if op == "zip" || op == "copy" {
+		wait = 10 * time.Minute // up to 2 GB of files
+	}
+	key := "hub-fileedit.outdated"
+	if op != "rename" && op != "move" && op != "trash" && op != "restore" {
+		key = "hub-fileedit.outdated_feature" // mkdir, write, zip, copy, chmod (#5828-#5831)
+	}
+	out, ok := call(w, r, "file."+op, q, wait, key, i18n.Args{"name": name}, func(err error) bool {
+		var re *rpc.Error
+		if errors.As(err, &re) && re.Code == proto.CodeNotFound {
+			writeErrorBody(w, http.StatusNotFound, map[string]any{"code": proto.CodeNotFound, "error": re.Message})
+			return true
 		}
-		if err := decodeJSONBody(w, r, &q, limit); err != nil {
-			writeBodyErr(w, err, err)
-			return
-		}
-		if err := q.check(op); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		wait := 2 * time.Minute // a big folder to the trash on a slow disk
-		if op == "zip" || op == "copy" {
-			wait = 10 * time.Minute // up to 2 GB of files
-		}
-		key := "hub-fileedit.outdated"
-		if op != "rename" && op != "move" && op != "trash" && op != "restore" {
-			key = "hub-fileedit.outdated_feature" // mkdir, write, zip, copy, chmod (#5828-#5831)
-		}
-		out, ok := h.callNode(w, r, m, "file."+op, q, wait, key, i18n.Args{"name": m.cfg.Name}, func(err error) bool {
-			var re *rpc.Error
-			if errors.As(err, &re) && re.Code == proto.CodeNotFound {
-				writeCode(w, http.StatusNotFound, proto.CodeNotFound, re.Message, nil)
-				return true
-			}
-			return false
-		})
-		if !ok {
-			return
-		}
-		h.logf("[%s] files %s from the phone", m.cfg.ID, op)
-		writeRawJSON(w, out)
+		return false
 	})
+	if !ok {
+		return
+	}
+	logf("[%s] files %s from the phone", id, op)
+	writeRawJSON(w, out)
 }

@@ -55,7 +55,7 @@ func BenchmarkWebFirstScreen(b *testing.B) {
 		site fstest.MapFS
 	}{{"gzip6", plain}, {"stored", precompressedSite(b, plain)}} {
 		b.Run(c.name, func(b *testing.B) {
-			h := gzipResponses(func(string, ...any) {}, webFrom(b.TempDir(), c.site))
+			h := gzipResponses(func(string, ...any) {}, testWebApp(b.TempDir(), c.site))
 			sent := 0
 			b.ReportAllocs()
 			for b.Loop() {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/startplan"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -93,7 +94,7 @@ func TestStartWithFirstMessageTellsManagerTheOwnerSpoke(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, _, spoke := startSpokeHarness(t)
-			var p sessionStartRequest
+			var p startplan.Request
 			if err := json.Unmarshal([]byte(tc.body), &p); err != nil {
 				t.Fatal(err)
 			}

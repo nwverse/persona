@@ -1454,6 +1454,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		IsLeader         bool                          `json:"is_leader"`
 		IncludeReference bool                          `json:"include_reference"`
 		ReferenceOnly    bool                          `json:"reference_only"`
+		SummaryOnly      bool                          `json:"summary_only"`
 		SkipBackground   bool                          `json:"skip_background"`     // assistant.handoff: leave the background rounds out of the recent messages
 		MainCompact      int                           `json:"main_compact_window"` // assistant.send, session.send, assistant.warm: the main or a leader conversation's (model_config.go)
 		FollowsSetting   bool                          `json:"follows_setting"`
@@ -2333,7 +2334,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		var h sessionassistant.Handoff
 		var err error
 		if !p.ReferenceOnly {
-			h, err = n.assistantHandoff(ctx, p.SessionID, p.SkipBackground)
+			h, err = n.assistantHandoff(ctx, p.SessionID, p.SkipBackground, p.SummaryOnly)
 		}
 		if err == nil && (p.IncludeReference || p.ReferenceOnly) {
 			h.NativeSessionID, h.TranscriptPath = n.handoffReference(p.SessionID)

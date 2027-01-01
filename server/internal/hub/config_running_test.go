@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/hub/setupservice"
+	"github.com/nwverse/persona/server/internal/managerconf"
 )
 
 // emptyHome points the home and state directories at a new, empty directory.
@@ -94,7 +95,7 @@ func TestLoadConfigAddsTheTokenAsAnEdit(t *testing.T) {
 		}
 	}
 	b, _ := os.ReadFile(path)
-	o, err := parseJSONObject(b)
+	o, err := managerconf.ParseObject(b)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +145,7 @@ func TestLoadConfigAddsOnlyTheTokenToAnEmptyObject(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(path)
-	if o, err := parseJSONObject(b); err != nil || strings.Join(o.Keys(), ",") != "token" {
+	if o, err := managerconf.ParseObject(b); err != nil || strings.Join(o.Keys(), ",") != "token" {
 		t.Fatalf("hub.json %s (%v)", b, err)
 	}
 }
