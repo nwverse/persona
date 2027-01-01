@@ -321,7 +321,7 @@ export function BrowserLogins({ mid, online, remoteBrowserCookies = false, assis
               value={activeProfile}
               disabled={busy}
               onChange={(e) => setProfile(isRemoteBrowserCookieProfile(e.target.value) ? e.target.value : "")}
-              className="h-8 min-w-0 flex-1 rounded-control bg-field px-2.5 text-meta text-ink shadow-inset-field outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60"
+              className="h-8 min-w-0 flex-1 rounded-control bg-field px-2.5 text-meta text-ink shadow-inset-field outline-none focus:ring-2 focus:ring-accent disabled:opacity-60"
             >
               {profiles.map((p) => (
                 <option key={p || "assistant"} value={p}>{text(PROFILE_LABEL[p])}</option>
