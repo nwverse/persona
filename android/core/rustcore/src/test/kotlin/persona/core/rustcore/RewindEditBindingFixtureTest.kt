@@ -90,8 +90,25 @@ class RewindEditBindingFixtureTest {
                 assertEquals("$op/${counts[op] ?: 0}", expected, project(op, input))
                 counts[op] = (counts[op] ?: 0) + 1
             }
-            assertEquals(mapOf("eligibility" to 36 + 1536 + 1024, "branch_view" to 8 + 42 + 15), counts)
+            assertEquals(mapOf("eligibility" to 36 + 1536 + 1024, "branch_view" to 8 + 42 + 15 + 6), counts)
             println("Kotlin differential: $counts complete results")
+        }
+    }
+
+    // Outside the shared cases Kotlin offers Edit as new even for guest pictures. Web and
+    // Apple hide the text action. Keep this separate from the complete parity assertions.
+    @Test fun guestImageLabelsDoNotGrantRewind() {
+        val input = Json.parseToJsonElement("""{
+            "viewer_role":"full", "session":{"session_id":"s","assistant":true,"guest":true},
+            "item":{"id":"u","role":"user","kind":"image","image_only":true}
+        }""").jsonObject
+        val android = kotlinEdit(input)
+        val core = project("eligibility", input)
+        assertEquals("edit_as_new", android.text("action_label"))
+        assertEquals("none", core.text("action_label"))
+        for (result in listOf(android, core)) {
+            assertEquals("guest", result.text("block_reason"))
+            assertEquals(JsonPrimitive(false), result.getValue("can_rewind"))
         }
     }
 

@@ -39,11 +39,18 @@ struct Selection {
     branch_id: BranchId,
 }
 
+// Legacy timestamps are optional hints for unanchored cards. Bad text must not
+// discard a snapshot or override a card's authoritative after_item_id.
+fn time_hint<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Time>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.and_then(|s| Time::try_from(s).ok()))
+}
+
 #[derive(Deserialize)]
 struct Row {
     id: ItemId,
     branch_group: Option<Record<Group>>,
     fold: Option<Record<FoldEnd>>,
+    #[serde(default, deserialize_with = "time_hint")]
     ts: Option<Time>,
 }
 
@@ -56,6 +63,7 @@ struct FoldEnd {
 struct Card {
     id: FeedId,
     after_item_id: Option<ItemId>,
+    #[serde(default, deserialize_with = "time_hint")]
     at: Option<Time>,
 }
 
@@ -77,12 +85,13 @@ struct Version {
 #[derive(Deserialize)]
 struct Tail {
     branch_id: BranchId,
+    anchor_item_id: Option<ItemId>,
 }
 
 #[derive(Deserialize)]
 struct History {
     branch_id: BranchId,
-    anchor_item_id: ItemId,
+    anchor_item_id: Option<ItemId>,
     replaced_item_id: Option<ItemId>,
     superseded_by_item_id: Option<ItemId>,
     version_index: NonZeroU32,
@@ -205,18 +214,29 @@ impl History {
 impl Snapshot {
     fn prefix(&self, group: Option<(usize, &Group)>, history: &History) -> &[Record<Row>] {
         let rows = &self.active_items;
+        // A missing anchor can come from the merged group or the detached summary.
+        // An explicit empty anchor means the cut was before the first message.
         let anchor = group
             .and_then(|(_, g)| g.anchor_item_id.as_ref())
-            .unwrap_or(&history.anchor_item_id);
-        if anchor.0.is_empty() {
-            return &[];
-        }
-        if let Some(i) = rows
-            .iter()
-            .position(|r| &r.id == anchor || r.fold.as_ref().and_then(|f| f.through_id.as_ref()) == Some(anchor))
-            .or_else(|| rows.iter().rposition(|r| r.id.line() == anchor.line()))
-        {
-            return &rows[..=i];
+            .or(history.anchor_item_id.as_ref())
+            .or_else(|| {
+                self.tail_branches
+                    .iter()
+                    .find(|tail| tail.branch_id == history.branch_id)?
+                    .anchor_item_id
+                    .as_ref()
+            });
+        if let Some(anchor) = anchor {
+            if anchor.0.is_empty() {
+                return &[];
+            }
+            if let Some(i) = rows
+                .iter()
+                .position(|r| &r.id == anchor || r.fold.as_ref().and_then(|f| f.through_id.as_ref()) == Some(anchor))
+                .or_else(|| rows.iter().rposition(|r| r.id.line() == anchor.line()))
+            {
+                return &rows[..=i];
+            }
         }
         // A paged-out anchor must not expose the active replacement or anything after it.
         let end = group.map(|(i, _)| i).or_else(|| {

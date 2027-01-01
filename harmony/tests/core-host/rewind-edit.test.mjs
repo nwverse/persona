@@ -44,6 +44,17 @@ test('rewind_edit: all 36 edits, 26 points and 8 views match both fixtures and t
   await host.end();
 });
 
+test('guest replies outside the shared cases: HarmonyOS checks ownership before guest access', () => {
+  const { request } = corpus().next().value;
+  request.input.session.guest = true;
+  request.input.item.role = 'assistant';
+  const ts = harmonyRewindEdit(request);
+  const core = JSON.parse(hostRewindEdit(JSON.stringify(request)));
+  assert.deepEqual([ts.block_reason, ts.action_label], ['non_user_item', 'none']);
+  assert.deepEqual([core.block_reason, core.action_label], ['guest', 'edit_as_new']);
+  for (const result of [ts, core]) assert.equal(result.can_rewind, false);
+});
+
 test('the optional rewind hook survives partial registration; failures fall back to pure TS exactly once', t => {
   function reset() {
     delete native[symbol];

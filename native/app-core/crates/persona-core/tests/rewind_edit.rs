@@ -276,6 +276,39 @@ fn ownership_image_and_legacy_boundaries() {
     }
 }
 
+// Outside the shared corpus, Web and Apple check guest access before ownership,
+// but still hide the text action for pictures without words.
+#[test]
+fn guest_targets_cannot_rewind_even_when_edit_as_new_is_available() {
+    let mut input = owner();
+    input["session"]["guest"] = json!(true);
+    for (item, action) in [
+        (
+            json!({"id":"a","role":"assistant","kind":"text","text":"reply"}),
+            "edit_as_new",
+        ),
+        (json!({"id":"u","role":"user","kind":"image","image_only":true}), "none"),
+    ] {
+        input["item"] = item;
+        assert_eq!(
+            run("eligibility", &input),
+            json!({
+                "show_edit_action":action != "none", "action_label":action, "can_edit_in_place":false,
+                "can_rewind":false, "can_rewind_code":false, "block_reason":"guest", "confirm_notice":null
+            })
+        );
+        for any in [false, true] {
+            input["session"]["capabilities"]["rewind_any_point"] = json!(any);
+            assert_eq!(
+                run("rewind_points", &input),
+                json!({
+                    "can_rewind":false, "needs_stop":false, "block_reason":"guest", "alternative":null, "restores_text":false
+                })
+            );
+        }
+    }
+}
+
 fn branch_matrix(mut check: impl FnMut(&Value)) {
     for n in 0..=5 {
         let active: Vec<_> = (0..n).map(|i| json!({"id":format!("row-{i}")})).collect();
@@ -360,6 +393,50 @@ fn version_matrix(mut check: impl FnMut(&Value)) {
             );
         }
     }
+}
+
+fn legacy_history_matrix(mut check: impl FnMut(&Value)) {
+    for stamp in [json!(null), json!(""), json!("missing time")] {
+        for loaded in [false, true] {
+            let group = json!({"group_id":"g","anchor_item_id":"anchor","current_index":2,"total":2,
+                "versions":[{"branch_id":"b","version_index":1},{"version_index":2,"current":true,"item_id":"new"}]});
+            let selection = json!({"group_id":"g","branch_id":"b"});
+            check(&json!({
+                "active_items":[{"id":"anchor","ts":stamp},{"id":"new","branch_group":group}],
+                "active_feed":[{"id":"known","after_item_id":"anchor","at":stamp},{"id":"floating","at":stamp}],
+                "selected_branch":if loaded {selection} else {Value::Null},"tail_branches":[],
+                "branch_payloads":{"b":{"branch_id":"b","group_id":"g","version_index":1,"replaced_item_id":"old",
+                    "items":[{"id":"old","ts":stamp,"role":"user","kind":"text"}],"feed":[{"id":"past","at":stamp}]}}
+            }));
+        }
+    }
+}
+
+#[test]
+fn legacy_time_hints_do_not_overrule_an_explicit_card_or_group_anchor() {
+    legacy_history_matrix(|input| {
+        let view = run("branch_view", input);
+        if input["selected_branch"].is_null() {
+            assert_eq!(view["visible_feed_ids"], json!(["known", "floating"]));
+        } else {
+            assert_eq!(view["visible_item_ids"], json!(["anchor", "old"]));
+            assert_eq!(view["visible_feed_ids"], json!(["known", "past"]));
+            assert_eq!(view["composer_read_only"], true);
+            let mut first = input.clone();
+            first["active_items"][1]["branch_group"]["anchor_item_id"] = json!("");
+            first["branch_payloads"]["b"]["anchor_item_id"] = json!("anchor");
+            let view = run("branch_view", &first);
+            assert_eq!(view["visible_item_ids"], json!(["old"]));
+            assert_eq!(view["visible_feed_ids"], json!(["past"]));
+            let mut tail = input.clone();
+            tail["active_items"][1].as_object_mut().unwrap().remove("branch_group");
+            tail["tail_branches"] = json!([{"branch_id":"b","group_id":"g","anchor_item_id":"anchor"}]);
+            assert_eq!(run("branch_view", &tail)["visible_item_ids"], json!(["anchor", "old"]));
+            tail["tail_branches"] = json!([]);
+            tail["branch_payloads"]["b"]["superseded_by_item_id"] = json!("new");
+            assert_eq!(run("branch_view", &tail)["visible_item_ids"], json!(["anchor", "old"]));
+        }
+    });
 }
 
 #[test]
@@ -517,7 +594,8 @@ fn differential_against_web_and_harmony() {
     access_matrix(&mut decisions);
     branch_matrix(|input| requests.push(json!({"operation":"branch_view","input":input})));
     version_matrix(|input| requests.push(json!({"operation":"branch_view","input":input})));
-    assert_eq!(requests.len(), 70 + 2 * (1536 + 1024) + 42 + 15);
+    legacy_history_matrix(|input| requests.push(json!({"operation":"branch_view","input":input})));
+    assert_eq!(requests.len(), 70 + 2 * (1536 + 1024) + 42 + 15 + 6);
     // Hand only the inputs to the optional Kotlin differential, not any reader's results.
     if let Some(path) = std::env::var_os("PERSONA_REWIND_TRACE") {
         let mut trace = std::fs::File::create_new(path).unwrap();

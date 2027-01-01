@@ -998,12 +998,18 @@ fixture row. Results include explicit nulls. Neither a successful projection nor
   A missing `rewind` never grants Assistant access. For legacy Agent terminals only, use an explicit driver
   behavior or the original terminal heuristic. Unknown roles grant no access; unknown activity contributes no
   busy signal. Supply normalized source and withdrawal flags so relayed or withdrawn text is not recalled.
+  Two guest combinations outside the shared cases differ across existing readers. Like Web and Apple, Rust
+  checks guest access before ownership and hides editing for image-only input. HarmonyOS checks ownership
+  first; Kotlin and Go offer Edit as new even for guest pictures. All refuse to rewind. The boundary tests
+  pin these choices separately from the common differential.
 - `rewind_points` uses the edit decision until `rewind_any_point` is advertised. With it, an explicit `rewind`
   is still required. Running turns need a stop, waiting messages do not, and only owner text can be restored.
 - `branch_view` takes active items, feed, detached tails and a map of loaded payloads. An unloaded selection
   leaves the active projection intact. A loaded one always locks the composer. Only the prefix through the
-  anchor and the recorded suffix are visible. Merged versions take precedence over node-local numbering;
-  a standalone snapshot without counts stays read-only with no numbered banner. The output carries IDs only.
+  anchor and the recorded suffix are visible. An omitted payload anchor can come from the group. An explicit
+  empty anchor starts before the first message. An unparseable timestamp disables time-based placement, not
+  explicit card anchors. Merged versions take precedence over node-local numbering; a standalone snapshot
+  without counts stays read-only with no numbered banner. The output carries IDs, not message bodies.
 
 The [manifest](tests/rewind_edit_manifest.json) pins all 70 requests by name and order. Host JNI also calls
 Kotlin's `Rewind.evaluate` on all 62 message inputs and `BranchView.resolve` on the eight snapshots. Kotlin
