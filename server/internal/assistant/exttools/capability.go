@@ -16,6 +16,10 @@ type toolSensitivityReader interface {
 	MCPToolSensitivity() map[string]string
 }
 
+type toolAudienceReader interface {
+	MCPToolAudience() map[string]string
+}
+
 // ToolCapability resolves the capability registration of name. Extension and connector tools are classified from the
 // owner's live offer manifest (preserving read, write and mixed access) before built-in fallback, so an extension
 // cannot shadow a built-in name and inherit its descriptor. Built-in, alias and dispatch tools come from the static
@@ -79,7 +83,10 @@ func extensionToolCapability(owner any, name, access string) (permissionmodel.To
 		Access:       access,
 		ExternalData: TaintsTurn(owner, name),
 	}
-	if OwnerOnlyWrite(owner, name) {
+	if audience, ok := owner.(toolAudienceReader); ok {
+		meta.Audience = audience.MCPToolAudience()[name]
+	}
+	if meta.Audience == "" && OwnerOnlyWrite(owner, name) {
 		meta.Audience = "human_external"
 	}
 	if sensitivity, ok := owner.(toolSensitivityReader); ok {

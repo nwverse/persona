@@ -61,6 +61,18 @@ import (
 // connector into the connector registry, a voice plugin into the app's voice conversation (relayed under
 // /api/v1/plugins/<id>/…).
 
+// MCPToolAudience returns the declared contributes.mcp_tools[].audience class for every mcp_tools item the
+// manager currently offers, keyed by canonical tool name. An omitted audience maps to the empty string. The
+// capability classifier uses it for read and mixed tools as well as writes, so a read tool declaring
+// audience human_external classifies as outward on the live extension dispatch path.
+func (h *Manager) MCPToolAudience() map[string]string {
+	out := make(map[string]string)
+	for _, t := range h.offeredTools(context.Background()) {
+		out[string(t.item.ID)] = t.item.Audience
+	}
+	return out
+}
+
 // ExtensionConfig is hub.json's plugins[]: a process the hub runs next to itself (docs/extensions/extensions.md "Extensions in
 // hub.json"). The hub starts it, restarts it when it exits and relays /api/v1/plugins/{id}/… to the HTTP server it
 // serves on the unix socket in PERSONA_PLUGIN_SOCKET (WebSockets included). Without a command the plugin runs elsewhere

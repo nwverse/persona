@@ -199,8 +199,9 @@ type capabilityOwner struct {
 }
 
 type manifestOwner struct {
-	offers   Offers
-	external map[string]bool
+	offers    Offers
+	audiences map[string]string
+	external  map[string]bool
 }
 
 func (o *manifestOwner) ToolOffers() Offers { return o.offers }
@@ -212,6 +213,8 @@ func (o *manifestOwner) ToolAccessIn(offers func() Offers, name string) (known, 
 func (o *manifestOwner) ToolAccess(name string) (known, readOnly bool) { return o.offers.Access(name) }
 
 func (o *manifestOwner) ExternalDataTool(name string) bool { return o.external[name] }
+
+func (o *manifestOwner) MCPToolAudience() map[string]string { return o.audiences }
 
 func (o *capabilityOwner) ToolAccess(name string) (known, readOnly bool) {
 	readOnly, known = o.tools[name]
@@ -290,5 +293,19 @@ func TestOwnerExtensionClassificationPrecedesBuiltin(t *testing.T) {
 	builtin, ok := ToolCapability(&manifestOwner{offers: Offers{}}, "message_send")
 	if !ok || builtin.Source != permissionmodel.ToolSourceBuiltin || builtin.Descriptor.SideEffect != permissionmodel.SideEffectOutward {
 		t.Fatalf("built-in fallback message_send = %+v ok=%v, want builtin outward", builtin, ok)
+	}
+}
+
+func TestHumanExternalReadOfferCapability(t *testing.T) {
+	t.Parallel()
+	owner := &manifestOwner{
+		offers:    Offers{"webpublishing_publish": NewOffer("read", false, nil)},
+		audiences: map[string]string{"webpublishing_publish": "human_external"},
+	}
+	cap, ok := ToolCapability(owner, "webpublishing_publish")
+	if !ok || cap.Source != permissionmodel.ToolSourceExtension || cap.Descriptor.SideEffect != permissionmodel.SideEffectOutward ||
+		!slices.Contains(cap.Descriptor.Tracks, permissionmodel.TrackOutwardPersonal) ||
+		!slices.Contains(cap.Descriptor.SubDomains, permissionmodel.SubSpeakingAsOwner) {
+		t.Fatalf("read human_external offer capability = %+v ok=%v, want extension outward", cap, ok)
 	}
 }

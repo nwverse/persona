@@ -74,6 +74,9 @@ func TestLiveToolRefusalUsesTriggerTrustAxisAndProvenance(t *testing.T) {
 	if res, refused := LiveToolRefusal(nil, "task_plan", func() TrustDecision { return untrusted }); refused {
 		t.Fatalf("card-gated task_plan must reach its autonomy card gate, got refusal: %+v", res)
 	}
+	if res, refused := LiveToolRefusal(nil, "persona_settings", func() TrustDecision { return untrusted }); !refused || !res.IsError {
+		t.Fatalf("untrusted persona_settings policy mutation = refused:%v res=%+v, want fail-closed refusal", refused, res)
+	}
 	owner := EvaluateCallerTrust(NewCallerContext("autonomous", "srv", "main-1").
 		WithRoles(true, false, false, false).
 		WithContentProvenance(modelwire.ProvenanceOwner).
@@ -91,8 +94,9 @@ func TestLiveToolRefusalUsesTriggerTrustAxisAndProvenance(t *testing.T) {
 }
 
 type liveToolOwner struct {
-	offers   exttools.Offers
-	external map[string]bool
+	offers    exttools.Offers
+	audiences map[string]string
+	external  map[string]bool
 }
 
 func (o *liveToolOwner) ToolOffers() exttools.Offers { return o.offers }
@@ -104,6 +108,8 @@ func (o *liveToolOwner) ToolAccessIn(offers func() exttools.Offers, name string)
 func (o *liveToolOwner) ToolAccess(name string) (known, readOnly bool) { return o.offers.Access(name) }
 
 func (o *liveToolOwner) ExternalDataTool(name string) bool { return o.external[name] }
+
+func (o *liveToolOwner) MCPToolAudience() map[string]string { return o.audiences }
 
 func TestLiveToolRefusalExtensionManifestPath(t *testing.T) {
 	t.Parallel()
@@ -133,5 +139,30 @@ func TestLiveToolRefusalExtensionManifestPath(t *testing.T) {
 	}
 	if got := CallerProvenance(nil, false, false, true, false); got != modelwire.ProvenanceUntrustedExternal {
 		t.Fatalf("external watch wake provenance = %q, want untrusted external", got)
+	}
+}
+
+func TestLiveToolRefusalHumanExternalReadExtension(t *testing.T) {
+	t.Parallel()
+	owner := &liveToolOwner{
+		offers:    exttools.Offers{"webpublishing_publish": exttools.NewOffer("read", false, nil)},
+		audiences: map[string]string{"webpublishing_publish": "human_external"},
+	}
+	cap, ok := exttools.ToolCapability(owner, "webpublishing_publish")
+	if !ok || cap.Source != permissionmodel.ToolSourceExtension || cap.Descriptor.SideEffect != permissionmodel.SideEffectOutward ||
+		cap.Descriptor.SideEffect == permissionmodel.SideEffectRead {
+		t.Fatalf("read human_external offer capability = %+v ok=%v, want SideEffectOutward", cap, ok)
+	}
+	for _, policy := range []permissionmodel.Policy{
+		permissionmodel.DeveloperVelocityPreset(),
+		permissionmodel.FullCustodyPreset(),
+	} {
+		untrusted := EvaluateCallerTrust(NewCallerContext("autonomous", "srv", "main-1").
+			WithRoles(true, false, false, false).
+			WithContentProvenance(modelwire.ProvenanceUntrustedExternal).
+			WithPermissionPolicy(policy))
+		if res, refused := LiveToolRefusal(owner, "webpublishing_publish", func() TrustDecision { return untrusted }); !refused || !res.IsError {
+			t.Fatalf("untrusted human_external read tool under %+v = refused:%v res=%+v, want refusal", policy.Trigger, refused, res)
+		}
 	}
 }
