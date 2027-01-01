@@ -535,8 +535,8 @@ func TestWritePoliciesMatchInitializeManifest(t *testing.T) {
 	for _, p := range c.WritePolicies {
 		actions = append(actions, p.Action)
 		if p.Action == "enkeep_correction_decide" {
-			if !p.Reversible || p.ResourceArg != "" || p.Ledger != "" {
-				t.Errorf("correction policy %+v must be reversible without a managed rulebook ledger", p)
+			if !p.Reversible || p.ResourceArg != "ledger_id" || p.Ledger != "" {
+				t.Errorf("correction policy %+v must declare reversible + resource_arg=ledger_id", p)
 			}
 		} else if p != (policy{Action: p.Action, Reversible: true, ResourceArg: "rulebook", Ledger: "rulebook"}) {
 			t.Errorf("policy %+v is not {reversible, rulebook, rulebook}", p)
@@ -580,17 +580,19 @@ func TestWritePoliciesMatchInitializeManifest(t *testing.T) {
 		if err := json.Unmarshal(raw, &sch); err != nil {
 			t.Fatal(err)
 		}
-		if act != "enkeep_correction_decide" {
-			if sch.Properties["rulebook"]["type"] != "string" {
-				t.Errorf("%s has no top-level string rulebook argument", act)
-			}
-			required := false
-			for _, r := range sch.Required {
-				required = required || r == "rulebook"
-			}
-			if !required {
-				t.Errorf("%s does not require rulebook", act)
-			}
+		wantArg := "rulebook"
+		if act == "enkeep_correction_decide" {
+			wantArg = "ledger_id"
+		}
+		if sch.Properties[wantArg]["type"] != "string" {
+			t.Errorf("%s has no top-level string %s argument", act, wantArg)
+		}
+		required := false
+		for _, r := range sch.Required {
+			required = required || r == wantArg
+		}
+		if !required {
+			t.Errorf("%s does not require %s", act, wantArg)
 		}
 	}
 	hasScope := false

@@ -289,6 +289,17 @@ func listed(list []tool, name string) bool {
 	return slices.ContainsFunc(list, func(t tool) bool { return t.Name == name })
 }
 
+// callerRolesWireKey is a placeholder until the platform freezes the outer role wire key.
+const callerRolesWireKey = "caller_roles"
+
+func decodeCallerRoles(raw json.RawMessage) (roles []string) {
+	var env map[string]json.RawMessage
+	if json.Unmarshal(raw, &env) == nil {
+		_ = json.Unmarshal(env[callerRolesWireKey], &roles)
+	}
+	return roles
+}
+
 func (a *app) connector(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	var in struct {
 		Contribution   string          `json:"contribution"`
@@ -330,7 +341,7 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 		if !listed(writeTools, in.Name) {
 			return nil, &ext.Error{Code: "invalid", Message: "unknown action " + in.Name}
 		}
-		summary, err := a.describe(in.Name, in.Args)
+		summary, err := a.describe(in.Name, in.Args, decodeCallerRoles(raw)...)
 		if err != nil {
 			return nil, &ext.Error{Code: "invalid", Message: err.Error()}
 		}
@@ -346,7 +357,7 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 			callerSession = strings.TrimSpace(in.CallerSession)
 		}
 		text, err := a.doOnce(ctx, in.RequestID, func() (string, error) {
-			return a.callToolWithMeta(ctx, in.Name, in.Args, in.RequestID, callerSession)
+			return a.callToolWithMeta(ctx, in.Name, in.Args, in.RequestID, callerSession, decodeCallerRoles(raw)...)
 		})
 		if err != nil {
 			return nil, &ext.Error{Code: "invalid", Message: err.Error()}

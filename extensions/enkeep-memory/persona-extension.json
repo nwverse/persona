@@ -148,7 +148,8 @@
           },
           {
             "action": "enkeep_correction_decide",
-            "reversible": true
+            "reversible": true,
+            "resource_arg": "ledger_id"
           }
         ]
       }
