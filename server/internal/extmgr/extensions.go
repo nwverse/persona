@@ -51,7 +51,7 @@ import (
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/outboundhookwire"
-	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/permissionmodel"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/update"
 )
@@ -747,7 +747,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	reg.Reserve("looks", extension.BuiltinLooks...)
 	reg.Reserve("looks", extension.RetiredLookIDs...)
 	// Reserve the claimed host catalog even when an offer has no prompt file.
-	reg.Reserve(mcpToolsPoint, prompts.ToolNames()...)
+	reg.Reserve(mcpToolsPoint, permissionmodel.BuiltinToolNames()...)
 	if policy := h.opts.ClaimedModule; policy != nil && h.opts.HostTools != nil {
 		for _, tool := range h.opts.HostTools(string(policy.Contract().ID)) {
 			reg.Reserve(mcpToolsPoint, string(tool.ID))
