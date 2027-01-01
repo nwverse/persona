@@ -1194,6 +1194,253 @@
           }
         }
       }
+    },
+    {
+      "name": "a_working_child_outranks_an_earlier_acceptance",
+      "description": "The manager tray counts the task once while its idle Agent has a working child, even without a background command or a separate child session.",
+      "source": [
+        "server/internal/assistant/tray/sessions.go foldedStateWith",
+        "server/internal/assistant/tray/triage.go triageDetail",
+        "web/src/lib/todos.ts todoStatus",
+        "web/src/lib/todo-triage.ts triage"
+      ],
+      "derived": true,
+      "input": {
+        "conversation": "main",
+        "main": "main",
+        "now": "2026-11-10T10:00:00Z",
+        "todos": [
+          {
+            "id": "check",
+            "title": "Check the results",
+            "origin": "main",
+            "created_at": "2026-11-10T08:00:00Z",
+            "updated_at": "2026-11-10T09:00:00Z",
+            "agents": [
+              {
+                "machine_id": "m",
+                "session_id": "lead"
+              }
+            ],
+            "supervision": {
+              "supervisor": "main",
+              "state": "accepted",
+              "reviews": [
+                {
+                  "verdict": "accepted",
+                  "at": "2026-11-10T09:00:00Z"
+                }
+              ]
+            }
+          }
+        ],
+        "sessions": [
+          {
+            "machine_id": "m",
+            "session_id": "lead",
+            "state": "idle",
+            "status": "idle",
+            "updated_at": "2026-11-10T09:30:00Z",
+            "children": {
+              "total": 1,
+              "working": 1
+            }
+          }
+        ],
+        "interactions": [],
+        "plans": {},
+        "feed": []
+      },
+      "expected": {
+        "tray": {
+          "running": {
+            "n": 1,
+            "rows": [
+              {
+                "key": "task:check"
+              }
+            ]
+          },
+          "verify": {
+            "n": 0
+          },
+          "parked": {
+            "n": 0
+          },
+          "review": {
+            "n": 0
+          },
+          "finished": {
+            "n": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "a_park_state_without_a_hold_suppresses_old_interruptions",
+      "description": "The old state suppresses both interruptions without parking either task. Actual work comes first, then the two idle tasks, newest first.",
+      "source": [
+        "server/internal/assistant/tray/todos.go status and reviewState",
+        "web/src/lib/todos.ts todoStatus",
+        "web/src/lib/supervision.ts reviewState"
+      ],
+      "derived": true,
+      "input": {
+        "conversation": "main",
+        "main": "main",
+        "now": "2026-11-10T10:00:00Z",
+        "todos": [
+          {
+            "id": "own",
+            "title": "Revise the notes",
+            "origin": "main",
+            "created_at": "2026-11-10T08:00:00Z",
+            "updated_at": "2026-11-10T08:00:00Z",
+            "agents": [{"machine_id": "m", "session_id": "own"}],
+            "supervision": {"state": "parked"}
+          },
+          {
+            "id": "led",
+            "title": "Review the draft",
+            "origin": "main",
+            "created_at": "2026-11-10T09:00:00Z",
+            "updated_at": "2026-11-10T09:00:00Z",
+            "agents": [{"machine_id": "m", "session_id": "led"}],
+            "supervision": {"state": "parked", "supervisor": "main"}
+          },
+          {
+            "id": "active",
+            "title": "Check the build",
+            "origin": "main",
+            "created_at": "2026-11-10T07:00:00Z",
+            "updated_at": "2026-11-10T07:00:00Z",
+            "agents": [{"machine_id": "m", "session_id": "active"}]
+          }
+        ],
+        "sessions": [
+          {
+            "machine_id": "m",
+            "session_id": "own",
+            "state": "idle",
+            "status": "idle",
+            "updated_at": "2026-11-10T08:00:00Z",
+            "turn_error": "Turn interrupted",
+            "work": {"phase": "blocked", "on": "transient", "wait": "Retrying after an interruption"}
+          },
+          {
+            "machine_id": "m",
+            "session_id": "led",
+            "state": "idle",
+            "status": "idle",
+            "updated_at": "2026-11-10T09:00:00Z",
+            "turn_error": "Turn interrupted",
+            "work": {"phase": "blocked", "on": "transient", "wait": "Retrying after an interruption"}
+          },
+          {
+            "machine_id": "m",
+            "session_id": "active",
+            "state": "working",
+            "status": "working",
+            "updated_at": "2026-11-10T07:00:00Z"
+          }
+        ],
+        "interactions": [],
+        "plans": {},
+        "feed": []
+      },
+      "expected": {
+        "tray": {
+          "running": {
+            "n": 3,
+            "rows": [
+              {"key": "task:active"},
+              {"key": "task:led"},
+              {"key": "task:own"}
+            ]
+          },
+          "verify": {"n": 0},
+          "parked": {"n": 0},
+          "review": {"n": 0},
+          "finished": {"n": 0}
+        }
+      }
+    },
+    {
+      "name": "a_working_child_is_not_a_waiting_replacement",
+      "description": "A second idle Agent cannot cover a parent's interruption. With a working child the blocked parent is not a waiting replacement, so the supervisor's interrupted task ranks ahead of working tasks.",
+      "source": [
+        "server/internal/assistant/tray/todos.go status",
+        "web/src/lib/todos.ts todoStatus"
+      ],
+      "derived": true,
+      "input": {
+        "conversation": "main",
+        "main": "main",
+        "now": "2026-11-10T10:00:00Z",
+        "todos": [
+          {
+            "id": "draft",
+            "title": "Check the draft",
+            "origin": "main",
+            "created_at": "2026-11-10T08:00:00Z",
+            "updated_at": "2026-11-10T08:00:00Z",
+            "agents": [
+              {"machine_id": "m", "session_id": "lead"},
+              {"machine_id": "m", "session_id": "next"}
+            ],
+            "supervision": {"state": "rework", "supervisor": "main"}
+          },
+          {
+            "id": "active",
+            "title": "Check the build",
+            "origin": "main",
+            "created_at": "2026-11-10T07:00:00Z",
+            "updated_at": "2026-11-10T07:00:00Z",
+            "agents": [{"machine_id": "m", "session_id": "active"}]
+          }
+        ],
+        "sessions": [
+          {
+            "machine_id": "m",
+            "session_id": "lead",
+            "state": "idle",
+            "status": "idle",
+            "updated_at": "2026-11-10T08:00:00Z",
+            "children": {"total": 1, "working": 1},
+            "work": {"phase": "blocked", "on": "external"},
+            "turn_error": "503 Service Unavailable"
+          },
+          {
+            "machine_id": "m",
+            "session_id": "next",
+            "state": "idle",
+            "status": "idle",
+            "updated_at": "2026-11-10T08:00:00Z"
+          },
+          {
+            "machine_id": "m",
+            "session_id": "active",
+            "state": "working",
+            "status": "working",
+            "updated_at": "2026-11-10T07:00:00Z"
+          }
+        ],
+        "interactions": [],
+        "plans": {},
+        "feed": []
+      },
+      "expected": {
+        "tray": {
+          "running": {
+            "n": 2,
+            "rows": [{"key": "task:draft"}, {"key": "task:active"}]
+          },
+          "verify": {"n": 0},
+          "parked": {"n": 0},
+          "review": {"n": 0},
+          "finished": {"n": 0}
+        }
+      }
     }
   ]
 }

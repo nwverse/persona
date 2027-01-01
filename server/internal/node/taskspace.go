@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
@@ -209,10 +210,10 @@ func (n *Node) closeTaskSpace(ctx context.Context, task, id string) (map[string]
 	}
 	h, ok := n.hosts.Get(host.Herdr).(*herdrHost)
 	if session, _ := herdr.SplitID(id); !ok || session != "" {
-		return nil, refusal(notTaskSpace, "only a task workspace on this computer's own herdr is closed", nil)
+		return nil, sessionexec.Refusal(notTaskSpace, "only a task workspace on this computer's own herdr is closed", nil)
 	}
 	if !n.state.OwnsTaskSpace(task, id) {
-		return nil, refusal(notTaskSpace, "the workspace is not the one this node recorded for the task", nil)
+		return nil, sessionexec.Refusal(notTaskSpace, "the workspace is not the one this node recorded for the task", nil)
 	}
 	layout, err := h.Snapshot(ctx)
 	if err != nil {
@@ -233,7 +234,7 @@ func (n *Node) closeTaskSpace(ctx context.Context, task, id string) (map[string]
 		busy = busy || pane.Agent != "" && pane.WorkspaceID == id && pane.PaneID != ""
 	}
 	if busy {
-		return nil, refusal(taskSpaceBusyCode, fmt.Sprintf("task workspace %s still has a live Agent", id), nil)
+		return nil, sessionexec.Refusal(taskSpaceBusyCode, fmt.Sprintf("task workspace %s still has a live Agent", id), nil)
 	}
 	if err := h.Client().WorkspaceClose(ctx, id); err != nil {
 		if herdr.IsNotFound(err) {

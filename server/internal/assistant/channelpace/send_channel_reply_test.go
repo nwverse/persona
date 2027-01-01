@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
-	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 )
@@ -28,7 +27,7 @@ func TestSendChannelReplyMachinePrivacyBoundary(t *testing.T) {
 	}
 
 	t.Run("private anchor passes canonical machine", func(t *testing.T) {
-		anchors := channelroute.Anchors(nil).With("server", "m1", privateAnchor)
+		anchors := channel.Anchors(nil).With("server", "m1", privateAnchor)
 		var gotMachine string
 		var noted [2]string
 		_, err := channelpace.SendChannelReply(anchors, "server", "m1", false, json.RawMessage(`{"text":"hello"}`),
@@ -54,7 +53,7 @@ func TestSendChannelReplyMachinePrivacyBoundary(t *testing.T) {
 	})
 
 	t.Run("non-private anchor passes empty machine", func(t *testing.T) {
-		anchors := channelroute.Anchors(nil).With("server", "m1", groupAnchor)
+		anchors := channel.Anchors(nil).With("server", "m1", groupAnchor)
 		gotMachine := "unset"
 		_, err := channelpace.SendChannelReply(anchors, "server", "m1", false, json.RawMessage(`{"text":"hello"}`),
 			func(m, sid, id string, orig assistantwire.ChannelAnchor) bool { return orig == groupAnchor },
@@ -73,7 +72,7 @@ func TestSendChannelReplyMachinePrivacyBoundary(t *testing.T) {
 	})
 
 	t.Run("legacy persisted anchor without private flag passes empty machine", func(t *testing.T) {
-		var anchors channelroute.Anchors
+		var anchors channel.Anchors
 		if err := json.Unmarshal([]byte(`{"server/m1":{"contribution":"examplechat","reply_to":"legacy-msg","sequence":1}}`), &anchors); err != nil {
 			t.Fatal(err)
 		}
@@ -95,7 +94,7 @@ func TestSendChannelReplyMachinePrivacyBoundary(t *testing.T) {
 	})
 
 	t.Run("shared conversation isolates private and group anchors by anchor id", func(t *testing.T) {
-		anchors := channelroute.Anchors(nil).With("server", "m1", privateAnchor).With("server", "m1", groupAnchor)
+		anchors := channel.Anchors(nil).With("server", "m1", privateAnchor).With("server", "m1", groupAnchor)
 		for _, tc := range []struct {
 			name        string
 			anchor      assistantwire.ChannelAnchor
@@ -105,7 +104,7 @@ func TestSendChannelReplyMachinePrivacyBoundary(t *testing.T) {
 			{"group target", groupAnchor, ""},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				id := channelroute.AnchorID(tc.anchor.Contribution, tc.anchor.ReplyTo)
+				id := channel.AnchorID(tc.anchor.Contribution, tc.anchor.ReplyTo)
 				args := fmt.Appendf(nil, `{"text":"hello","anchor":%q}`, id)
 				gotMachine := "unset"
 				_, err := channelpace.SendChannelReply(anchors, "server", "m1", false, args,

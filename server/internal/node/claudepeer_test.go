@@ -3,8 +3,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-
 	"context"
 	"encoding/json"
 	"os"
@@ -15,6 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -204,7 +204,7 @@ func TestOutsideClaudeSendNotTaken(t *testing.T) {
 	writeOutsideClaude(t, home, sidA, "cli", "idle", inbox, nil)
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	_, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "still there?", "client_msg_id": "m-1"})
-	if !maybeDelivered(err) || !strings.Contains(err.Error(), "还没有收下") || refusalCode(err) != peerUnconfirmed {
+	if !sessionexec.MaybeDelivered(err) || !strings.Contains(err.Error(), "还没有收下") || refusalCode(err) != peerUnconfirmed {
 		t.Fatalf("held message: %v", err)
 	}
 	if len(inbox.users()) != 1 {
@@ -230,7 +230,7 @@ func TestOutsideClaudeSendHeldInBypassMode(t *testing.T) {
 	writeOutsideClaude(t, home, sidA, "claude-desktop-3p", "idle", inbox, nil)
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	_, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "still there?", "client_msg_id": "m-1"})
-	if !maybeDelivered(err) || refusalCode(err) != peerHeld {
+	if !sessionexec.MaybeDelivered(err) || refusalCode(err) != peerHeld {
 		t.Fatalf("held in bypass mode: %v (code %q)", err, refusalCode(err))
 	}
 	// The same session taking it (approved at once, or crossSessionInbound accept): an ordinary success.
@@ -310,7 +310,7 @@ func TestOutsideClaudeOwnerClassFromNewestCopy(t *testing.T) {
 	n, _, home := herdrNode(t)
 	noPaneEnv(t)
 	old := modeTranscript(t, home, filepath.Join(home, "old"), "default")
-	if got := n.transcriptPath(sidA); got != old {
+	if got := n.TranscriptPath(sidA); got != old {
 		t.Fatalf("old path %q, got %q", old, got)
 	}
 	current := modeTranscript(t, home, filepath.Join(home, "current"), "bypassPermissions")
@@ -339,7 +339,7 @@ func TestOutsideClaudeDiscardedIsNotHeld(t *testing.T) {
 	writeOutsideClaude(t, home, sidA, "cli", "idle", inbox, nil)
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	_, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "dropped there", "owner_input": true})
-	if !maybeDelivered(err) || refusalCode(err) != peerUnconfirmed {
+	if !sessionexec.MaybeDelivered(err) || refusalCode(err) != peerUnconfirmed {
 		t.Fatalf("a dropped message: %v (code %q)", err, refusalCode(err))
 	}
 }

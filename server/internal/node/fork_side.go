@@ -11,6 +11,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -50,26 +52,26 @@ type sideResult struct {
 func (n *Node) side(ctx context.Context, parentID, text, lang, clientMsgID string, images []proto.Image) (sideResult, error) {
 	text = strings.TrimSpace(text)
 	if text == "" && len(images) == 0 {
-		return sideResult{}, refusal("side_text_required", "Write the question or attach an image for the side chat", nil)
+		return sideResult{}, sessionexec.Refusal("side_text_required", "Write the question or attach an image for the side chat", nil)
 	}
 	if utf8.RuneCountInString(text) > sideTextCap {
-		return sideResult{}, refusal("side_text_too_long", "The question is too long for a side chat", nil)
+		return sideResult{}, sessionexec.Refusal("side_text_too_long", "The question is too long for a side chat", nil)
 	}
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return sideResult{}, err
 	}
 	parent, ok := n.sideParent(ctx, parentID)
 	if !ok {
-		return sideResult{}, refusal("side_unsupported", "This session is not on this computer's list", nil)
+		return sideResult{}, sessionexec.Refusal("side_unsupported", "This session is not on this computer's list", nil)
 	}
 	if isGuest, _, _, _, _ := n.guests(nil).Resolve(parent.SessionID, parent.Cwd); isGuest {
-		return sideResult{}, refusal("side_unsupported", "A guest conversation cannot have a side chat", nil)
+		return sideResult{}, sessionexec.Refusal("side_unsupported", "A guest conversation cannot have a side chat", nil)
 	}
 	if n.sessionFlags().Visitor(parent.SessionID) {
-		return sideResult{}, refusal("side_unsupported", "A visitor session cannot have a side chat", nil)
+		return sideResult{}, sessionexec.Refusal("side_unsupported", "A visitor session cannot have a side chat", nil)
 	}
 	if reason := nodekit.SideRefusal(parent, n.isAssistantSession(parent.SessionID), subagentSep); reason != "" {
-		return sideResult{}, refusal("side_unsupported", reason, nil)
+		return sideResult{}, sessionexec.Refusal("side_unsupported", reason, nil)
 	}
 	note := prompts.SideChat{Language: lang, Parent: strings.TrimSpace(parent.Title), Message: text}
 	if n.forkableIn(parent, nil) && !nodekit.SideRunning(parent) {
@@ -83,7 +85,7 @@ func (n *Node) side(ctx context.Context, parentID, text, lang, clientMsgID strin
 				res.SendError = err.Error()
 			}
 			return res, nil
-		case !slices.Contains([]string{"fork_unsupported", "fork_turn_running"}, rpcCode(err)):
+		case !slices.Contains([]string{"fork_unsupported", "fork_turn_running"}, runtimeextras.RPCCode(err)):
 			return sideResult{}, err
 		}
 		// mid-turn after all, or not forkableIn on a closer look: the record below

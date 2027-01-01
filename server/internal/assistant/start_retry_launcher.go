@@ -264,7 +264,9 @@ func (s *Service) retryOn(ctx context.Context, t *PlanTask, m Device, with retry
 		}
 		return retryRefused{err}
 	}
-	if r, bad := s.models().LauncherUnusableNowFor(ctx, m.ID, name, model); bad && r.Kind != models.ErrKindNotInTerminal && name != from {
+	// The caller explicitly named this launcher: a stale start record does not block the attempt. Current
+	// sign-in, quota/setup problems do, and the real start result updates the record.
+	if r, bad := s.models().LauncherUnusableNowFor(ctx, m.ID, name, model); bad && name != from && r.BlocksExplicitStart() {
 		return retryRefused{i18n.Err("assistant-tasks.retry_launcher_unusable", i18n.Args{
 			"launcher": name, "machine": machine, "reason": r.Error, "launchers": alternatives()})}
 	}

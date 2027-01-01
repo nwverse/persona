@@ -1,13 +1,10 @@
 package hub
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
-	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -20,116 +17,7 @@ import (
 // Each Manager normally uses the same package source as the Hub.
 var managerPackageSource = func(h *Hub, _ string) (string, string) { return h.nodePackages() }
 
-// devicesConfigFor is what the hub hands manager id: the machines it carries (ownership.go); the mesh's members
-// only to the carrier.
-func (h *Hub) devicesConfigFor(id string) devicewire.Config {
-	out := devicewire.Config{Machines: []json.RawMessage{}, HubID: h.hubID(), HubName: h.hubName(), HubVersion: h.version}
-	if h.cfg != nil && h.sharing().PublicShareBuildExists() {
-		out.SharePublicOrigin = h.sharing().SharingOrigin()
-	}
-	out.ShareAuthorities = map[string]devicewire.ShareAuthority{}
-	// Authority follows the trusted roster, including machines a recorded keeper
-	// holds out of hub.json. The actual machine-list handover below is unchanged.
-	for _, mc := range h.knownEntries() {
-		if h.entryOwner(mc.ID) != id || h.isMachineRevoked(wireids.MachineID(mc.ID), "") {
-			continue
-		}
-		if store := h.shareRoutingStore(); store != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			route, err := store.ShareRouting(ctx, h.hubID(), mc.ID, id)
-			cancel()
-			if err == nil {
-				out.ShareRoutingHandle = route.Handle
-				out.ShareAuthorities[mc.ID] = route.Authority
-			}
-		}
-	}
-	if len(out.ShareRoutingHandle) == 0 {
-		if store := h.managerShareHandleStore(); store != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			handle, err := store.EnsureManagerShareHandle(ctx, id)
-			cancel()
-			if err == nil && len(handle) == 16 {
-				out.ShareRoutingHandle = handle
-			}
-		}
-	}
-	out.AutoUpdateNodes = h.upd.nodesEnabled() && h.upd.IsConfirmed() && !h.admin.dr.Quarantined()
-	for _, mc := range h.cfgEntries() {
-		if h.entryOwner(mc.ID) != id {
-			continue
-		}
-		if b, err := json.Marshal(mc); err == nil {
-			out.Machines = append(out.Machines, b)
-		}
-	}
-	if h.cfg != nil {
-		out.TailcatDERPMapURL = h.cfg.Tailcat.DERPMapURL
-		out.PrivateNetwork = h.cfg.Security.PrivateNetworkOnly
-		out.WebURL = h.webURL()
-		out.LinkSwitch = h.linkPairable() // and it answers devices.link_switch.* (link_switch.go)
-	}
-	out.NodePackagesURL, out.NodePackagesProxy = managerPackageSource(h, id)
-	if h.upd != nil {
-		target, hold := h.upd.ConfirmedDevelopment()
-		if id != assistantwire.AssistantID {
-			var err error
-			out.ManagerFromGeneration, err = managerPredecessor()
-			if err != nil {
-				h.logf("holding Manager update: %v", err)
-				target, hold = nil, true
-			} else if publishedManagerPredecessor != nil {
-				out.ManagerFromGeneration = publishedManagerPredecessor()
-			}
-		}
-		if !hold && h.managerCan(id, devicewire.PublishedPackagesCapability) {
-			out.PublishedTarget = h.upd.PublishedBuild()
-		}
-		if target != nil && id != assistantwire.AssistantID {
-			if h.managerCan(id, devicewire.DevelopmentPackagesCapability) {
-				out.DevelopmentTarget = target
-			} else {
-				hold = true
-			}
-		}
-		if hold {
-			out.DevelopmentHold = true
-			out.AutoUpdateNodes, out.HubVersion, out.NodePackagesURL = false, "", ""
-		}
-	}
-	if every, timeout, set := h.linkPingTimes(); set {
-		out.LinkPingMS, out.LinkPingTimeoutMS = int(every.Milliseconds()), int(timeout.Milliseconds())
-	}
-	msg := h.linkEndpoints()
-	out.HubFP, out.HubFPNext = msg.FP, msg.FPNext
-	out.MeshHubs, out.LinkVia = msg.MeshHubs, msg.Via
-	for _, e := range msg.Endpoints {
-		out.Endpoints = append(out.Endpoints, devicewire.LinkEndpoint{URL: e.URL, Kind: e.Kind})
-	}
-	if id == h.devicesOwner() {
-		out.Mesh = h.devicesMesh()
-	}
-	out.MachinesOwn = h.ownsList(id) // its own list is the list; the hub edits it (machines_kept.go)
-	if out.MachinesOwn && h.listHeld(id) {
-		// It holds its list as its own: the hand-over carries none. What hub.json stages for it is put to it
-		// (settleOwnList); the first hand-over, before it said so, still carries them for it to take over.
-		out.Machines = nil
-	}
-	if !out.MachinesOwn && h.keepsAny(id) {
-		// A manager that keeps machines in its own list, on a build that no longer does: its manager.json is not
-		// written over with a list without them (a phase-2 build writes every hand-over that has one).
-		out.Machines = nil
-		h.warnKeeperOld(id)
-	}
-	out.PendingUnknown = h.trustUnknown()
-	for _, mid := range h.pendingMachineIDs() {
-		if h.entryOwner(mid) == id {
-			out.Pending = append(out.Pending, mid)
-		}
-	}
-	out.RevokedMachines, out.RevokedNodeUIDs = h.trust.revocations.Snapshot()
-	return out
-}
+// devicesConfigFor builds one manager's machine hand-over in the registry.
 
 // webURL is public_url as the web app's address for Persona Link (devicewire.Config.WebURL), as addressOf reads it: an
 // https one only, its sub-path kept, without a trailing slash; "" otherwise (a plain http one is how the apps reach
@@ -204,21 +92,6 @@ func (h *Hub) devicesConfigChanged() {
 	h.queueDevicesConfig(false)
 }
 
-func (h *Hub) devicesPushLock(id string) *sync.Mutex {
-	d := &h.devices
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.pushMu == nil {
-		d.pushMu = map[string]*sync.Mutex{}
-	}
-	mu := d.pushMu[id]
-	if mu == nil {
-		mu = &sync.Mutex{}
-		d.pushMu[id] = mu
-	}
-	return mu
-}
-
 // pushDevicesConfigNow hands every connected manager the latest config synchronously when it changed.
 func (h *Hub) pushDevicesConfigNow()   { h.pushDevicesConfigAll(false) }
 func (h *Hub) pushDevicesConfigForce() { h.pushDevicesConfigAll(true) }
@@ -226,73 +99,21 @@ func (h *Hub) pushDevicesConfigForce() { h.pushDevicesConfigAll(true) }
 func (h *Hub) pushDevicesConfigAll(force bool) {
 	for _, p := range h.busRoster() {
 		if p.Role == bus.RoleManager {
-			h.pushDevicesConfigFor(p.ID, force)
+			h.reg().PushDevicesConfigFor(p.ID, force)
 		}
 	}
 }
 
-func (h *Hub) pushDevicesConfigFor(id string, force bool) {
-	mu := h.devicesPushLock(id)
-	mu.Lock()
-	defer mu.Unlock()
-	c := h.busConnOf(id)
-	if c == nil || c.peer == nil || c.devicesHelloPending.Load() > 0 {
-		return
+func (h *Hub) forgetDevicesSentConn(c *busConn) {
+	if c != nil && c.ident.ID != "" {
+		h.reg().ForgetDevicesSentConn(c, c.managerID())
 	}
-	cfg := h.devicesConfigFor(id)
-	b, _ := json.Marshal(cfg)
-	if h.busConnOf(id) != c || c.devicesHelloPending.Load() > 0 {
-		return
-	}
-	d := &h.devices
-	d.mu.Lock()
-	if force {
-		delete(d.sent, id)
-	}
-	same := !force && d.sentConn[id] == c && bytes.Equal(b, d.sent[id])
-	d.mu.Unlock()
-	if same {
-		return
-	}
-	ctx := cmp.Or(c.ctx, context.Background())
-	if err := c.peer.NotifyContext(ctx, devicewire.EventConfig, json.RawMessage(b)); err != nil {
-		return
-	}
-	if h.busConnOf(id) != c {
-		return
-	}
-	d.mu.Lock()
-	if d.sent == nil {
-		d.sent = map[string][]byte{}
-	}
-	if d.sentConn == nil {
-		d.sentConn = map[string]*busConn{}
-	}
-	d.sent[id] = b
-	d.sentConn[id] = c
-	d.mu.Unlock()
 }
 
-// An explicit policy write can be repeated after the publisher activates its
-// immutable packages. It must reach managers even when the config is unchanged.
 func (h *Hub) queueDevicesConfig(checkNodes bool) {
-	d := &h.devices
-	d.mu.Lock()
-	d.nodeUpdateDue = d.nodeUpdateDue || checkNodes
-	if d.due {
-		d.mu.Unlock()
-		return
-	}
-	d.due = true
-	d.mu.Unlock()
-	time.AfterFunc(200*time.Millisecond, func() {
-		d.mu.Lock()
-		d.due = false
-		checkNodes := d.nodeUpdateDue
-		d.nodeUpdateDue = false
-		d.mu.Unlock()
+	h.reg().QueueConfig(checkNodes, func(check bool) {
 		h.pushDevicesConfigNow()
-		if checkNodes && h.upd.nodesEnabled() && h.upd.IsConfirmed() && !h.admin.dr.Quarantined() {
+		if check && h.upd.nodesEnabled() && h.upd.IsConfirmed() && !h.admin.dr.Quarantined() {
 			h.updateNodes(context.Background())
 		}
 	})
@@ -300,134 +121,18 @@ func (h *Hub) queueDevicesConfig(checkNodes bool) {
 
 // devicesHello is the hello's devices section for manager id: the machines it carries (none, for most).
 func (h *Hub) devicesHello(id string) *devicewire.Config {
-	return h.devicesHelloForConn(id, h.busConnOf(id), false)
+	return h.reg().DevicesHelloForConn(id, h.busConnOf(id), false)
 }
 
-func (h *Hub) devicesHelloForConn(id string, c *busConn, clearPending bool) *devicewire.Config {
-	mu := h.devicesPushLock(id)
-	mu.Lock()
-	defer mu.Unlock()
-	cfg := h.devicesConfigFor(id)
-	b, _ := json.Marshal(cfg)
-	if c != nil {
-		if clearPending {
-			c.devicesHelloPending.Add(-1)
-		}
-		if h.busConnOf(id) != c {
-			return &cfg
-		}
-	}
-	d := &h.devices
-	d.mu.Lock()
-	if d.sent == nil {
-		d.sent = map[string][]byte{}
-	}
-	if d.sentConn == nil {
-		d.sentConn = map[string]*busConn{}
-	}
-	d.sent[id] = b
-	d.sentConn[id] = c
-	d.mu.Unlock()
-	return &cfg
-}
-
-func (h *Hub) forgetDevicesSentConn(c *busConn) {
-	if c == nil || c.ident.ID == "" {
-		return
-	}
-	d := &h.devices
-	d.mu.Lock()
-	if d.sentConn[c.ident.ID] == c {
-		delete(d.sentConn, c.ident.ID)
-	}
-	d.mu.Unlock()
-}
-
-// cfgEntries is hub.json's machines and those added since it started.
-func (h *Hub) cfgEntries() []MachineConfig {
-	d := &h.devices
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if !d.started && h.cfg != nil {
-		return slices.Clone(h.cfg.Machines)
-	}
-	return slices.Clone(d.entries)
-}
-
-// cfgEntry is the hub.json entry with this id (nil: none).
-func (h *Hub) cfgEntry(id string) *MachineConfig {
-	for _, mc := range h.cfgEntries() {
-		if mc.ID == id {
-			return &mc
-		}
-	}
-	return nil
-}
-
-// addMachineLive hands the manager a hub.json entry the admin page just added: it connects it now. A hub that is not
-// running (tests) reads it at its next start.
-func (h *Hub) addMachineLive(mc MachineConfig) {
-	d := &h.devices
-	d.mu.Lock()
-	if !d.started {
-		d.mu.Unlock()
-		return
-	}
-	for _, e := range d.entries {
-		if e.ID == mc.ID {
-			d.mu.Unlock()
-			return
-		}
-	}
-	d.entries = append(d.entries, mc)
-	d.mu.Unlock()
-	h.setLeaving(mc.ID, false) // added again after a reject (machine_trust.go)
-	h.logf("[%s] added (%s): the manager connects it", mc.ID, kindOf(mc))
-	h.devicesConfigChanged()
-	h.peerComponent().MeshTouch()
-}
-
-// removeMachineLive takes a hub.json entry out of what the manager connects: it lets the computer go now. A hub that
-// is not running (tests) does not read it again.
-func (h *Hub) removeMachineLive(id string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_ = h.retireShareMachine(ctx, id)
-	cancel()
-	d := &h.devices
-	d.mu.Lock()
-	if !d.started {
-		d.mu.Unlock()
-		return
-	}
-	n := len(d.entries)
-	d.entries = slices.DeleteFunc(d.entries, func(e MachineConfig) bool { return e.ID == id })
-	gone := len(d.entries) != n
-	d.mu.Unlock()
-	if !gone {
-		return
-	}
-	h.logf("[%s] removed: the manager lets it go", id)
-	h.forgetMachineOwner(context.Background(), id) // added again, it starts at the carrier
-	h.forgetMachineEntry(id)
-	h.devicesConfigChanged()
-	h.peerComponent().MeshTouch()
-}
+func (h *Hub) cfgEntries() []MachineConfig       { return h.reg().ConfigEntries() }
+func (h *Hub) cfgEntry(id string) *MachineConfig { return h.reg().ConfigEntry(id) }
 
 // addedLive is the entries added while the hub runs (pendingRestart).
 func (h *Hub) addedLive() []MachineConfig {
-	d := &h.devices
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if !d.started || h.cfg == nil {
+	if h.cfg == nil {
 		return nil
 	}
-	var out []MachineConfig
-	for _, e := range d.entries {
-		if !slices.ContainsFunc(h.cfg.Machines, func(c MachineConfig) bool { return c.ID == e.ID }) {
-			out = append(out, e)
-		}
-	}
-	return out
+	return h.reg().AddedLiveEntries(h.cfg.Machines)
 }
 
 func kindOf(c MachineConfig) string { return kindName(c.Kind) }
@@ -438,18 +143,6 @@ func kindName(kind string) string {
 		return "ssh"
 	}
 	return kind
-}
-
-// withoutName is the entry but for its name, which the running hub takes as it is (machine_rename.go).
-func (c MachineConfig) withoutName() MachineConfig {
-	c.Name = ""
-	return c
-}
-
-// forMesh is a hub.json entry as a member tells the center about it: no ssh host, tailcat address or binary path.
-func (c MachineConfig) forMesh() MachineConfig {
-	c.SSHHost, c.TailcatAddr, c.RemoteBin, c.Address, c.Proxy = "", "", "", "", ""
-	return c
 }
 
 // linkPingTimes are the heartbeats of the Persona Links the hub relays: hub.json's link section (config_link.go), else
@@ -466,3 +159,115 @@ func (h *Hub) linkPingTimes() (every, timeout time.Duration, set bool) {
 	}
 	return link.PingEvery, link.PingTimeout, false
 }
+
+func (h *Hub) HubVersion() string { return h.version }
+func (h *Hub) SharePublicOrigin() string {
+	if h.cfg != nil && h.sharing().PublicShareBuildExists() {
+		return h.sharing().SharingOrigin()
+	}
+	return ""
+}
+
+func (h *Hub) IsRevokedMachineID(id string) bool {
+	return h.isMachineRevoked(wireids.MachineID(id), "")
+}
+
+func (h *Hub) ShareRoute(ctx context.Context, hubID, mid, manager string) ([]byte, devicewire.ShareAuthority, bool) {
+	store := h.shareRoutingStore()
+	if store == nil {
+		return nil, devicewire.ShareAuthority{}, false
+	}
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	route, err := store.ShareRouting(cctx, hubID, mid, manager)
+	if err != nil {
+		return nil, devicewire.ShareAuthority{}, false
+	}
+	return route.Handle, route.Authority, true
+}
+
+func (h *Hub) ManagerShareHandle(ctx context.Context, manager string) []byte {
+	store := h.managerShareHandleStore()
+	if store == nil {
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	handle, err := store.EnsureManagerShareHandle(cctx, manager)
+	if err == nil && len(handle) == 16 {
+		return handle
+	}
+	return nil
+}
+
+func (h *Hub) AutoUpdateNodes() bool {
+	return h.upd.nodesEnabled() && h.upd.IsConfirmed() && !h.admin.dr.Quarantined()
+}
+
+func (h *Hub) NodePackages(manager string) (string, string) { return managerPackageSource(h, manager) }
+func (h *Hub) ApplyManagerUpdateConfig(id string, out *devicewire.Config) {
+	if h.upd == nil {
+		return
+	}
+	target, hold := h.upd.ConfirmedDevelopment()
+	if id != assistantwire.AssistantID {
+		var err error
+		out.ManagerFromGeneration, err = managerPredecessor()
+		if err != nil {
+			h.logf("holding Manager update: %v", err)
+			target, hold = nil, true
+		} else if publishedManagerPredecessor != nil {
+			out.ManagerFromGeneration = publishedManagerPredecessor()
+		}
+	}
+	if !hold && h.managerCan(id, devicewire.PublishedPackagesCapability) {
+		out.PublishedTarget = h.upd.PublishedBuild()
+	}
+	if target != nil && id != assistantwire.AssistantID {
+		if h.managerCan(id, devicewire.DevelopmentPackagesCapability) {
+			out.DevelopmentTarget = target
+		} else {
+			hold = true
+		}
+	}
+	if hold {
+		out.DevelopmentHold = true
+		out.AutoUpdateNodes, out.HubVersion, out.NodePackagesURL = false, "", ""
+	}
+}
+
+func (h *Hub) ApplyLinkConfig(out *devicewire.Config) {
+	if h.cfg != nil {
+		out.TailcatDERPMapURL = h.cfg.Tailcat.DERPMapURL
+		out.PrivateNetwork = h.cfg.Security.PrivateNetworkOnly
+		out.WebURL = h.webURL()
+		out.LinkSwitch = h.linkPairable()
+	}
+	if every, timeout, set := h.linkPingTimes(); set {
+		out.LinkPingMS, out.LinkPingTimeoutMS = int(every.Milliseconds()), int(timeout.Milliseconds())
+	}
+	msg := h.linkEndpoints()
+	out.HubFP, out.HubFPNext = msg.FP, msg.FPNext
+	out.MeshHubs, out.LinkVia = msg.MeshHubs, msg.Via
+	for _, e := range msg.Endpoints {
+		out.Endpoints = append(out.Endpoints, devicewire.LinkEndpoint{URL: e.URL, Kind: e.Kind})
+	}
+}
+
+func (h *Hub) DevicesMesh() *devicewire.Mesh { return h.devicesMesh() }
+func (h *Hub) WarnKeeperOld(manager string)  { h.warnKeeperOld(manager) }
+func (h *Hub) TrustUnknown() bool            { return h.trustUnknown() }
+func (h *Hub) PendingMachineIDs() []string   { return h.pendingMachineIDs() }
+func (h *Hub) Revocations() ([]wireids.MachineID, []devicewire.NodeUID) {
+	return h.trust.revocations.Snapshot()
+}
+
+func (h *Hub) CurrentConnection(manager string) *busConn { return h.busConnOf(manager) }
+func (h *Hub) ConnectionPeerReady(c *busConn) bool       { return c != nil && c.peer != nil }
+func (h *Hub) HelloPending(c *busConn) bool              { return c == nil || c.devicesHelloPending.Load() > 0 }
+func (h *Hub) SendConfig(c *busConn, raw []byte) error {
+	ctx := cmp.Or(c.ctx, context.Background())
+	return c.peer.NotifyContext(ctx, devicewire.EventConfig, json.RawMessage(raw))
+}
+
+func (h *Hub) ClearHelloPending(c *busConn) { c.devicesHelloPending.Add(-1) }

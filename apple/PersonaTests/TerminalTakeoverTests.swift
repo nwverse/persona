@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// A terminal that asked for its screen and heard nothing (#6327). Open Terminal Here's `pane:` terminal has no session
 /// row, so it was never subscribed and sat on Taking over… for good; a takeover that went with a node connection that

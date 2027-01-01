@@ -74,23 +74,45 @@ class Socket:
         """Text frames up to and including the first that `match` takes (binary frames skipped)."""
         seen = []
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            op, data = self.frame()
-            if op != 1:
-                continue
-            obj = json.loads(data)
-            seen.append(obj)
-            if match(obj):
-                return seen
+        previous_timeout = self.sock.gettimeout()
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.sock.settimeout(remaining)
+                try:
+                    op, data = self.frame()
+                except TimeoutError:
+                    break
+                if op != 1:
+                    continue
+                obj = json.loads(data)
+                seen.append(obj)
+                if match(obj):
+                    return seen
+        finally:
+            self.sock.settimeout(previous_timeout)
         raise AssertionError("no matching frame in %s s; saw %s" % (timeout, [x.get("type") for x in seen]))
 
     def until_binary(self, timeout=15):
         """Wait for actual audio, not a caption emitted just before speak(True)."""
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            op, data = self.frame()
-            if op == 2:
-                return data
+        previous_timeout = self.sock.gettimeout()
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.sock.settimeout(remaining)
+                try:
+                    op, data = self.frame()
+                except TimeoutError:
+                    break
+                if op == 2:
+                    return data
+        finally:
+            self.sock.settimeout(previous_timeout)
         raise AssertionError("no audio frame in %s s" % timeout)
 
     def close(self):
@@ -283,11 +305,11 @@ class VoiceMockTests(unittest.TestCase):
             self.assertIn("hold", ws.until(lambda f: f["type"] == "ready")[-1]["features"])
             before = len(self.get("/mock/voice2")["holds"])
             ws.send({"type": "hold", "on": True})
-            ws.until(lambda f: f["type"] == "link" and f["state"] == "paused", timeout=5)
+            ws.until(lambda f: f["type"] == "link" and f["state"] == "paused", timeout=15)
             time.sleep(1.5)
             ws.send({"type": "hold", "on": True})
             ws.send({"type": "hold", "on": False})
-            frames = ws.until(lambda f: f["type"] == "link" and f["state"] == "live", timeout=5)
+            frames = ws.until(lambda f: f["type"] == "link" and f["state"] == "live", timeout=15)
             self.assertEqual([f["state"] for f in frames if f["type"] == "link"], ["waking", "live"])
             log = self.get("/mock/voice2")
             self.assertEqual(log["holds"][before:], [True, True, False])
@@ -384,12 +406,14 @@ class VoiceMockTests(unittest.TestCase):
             op, first = video.frame()
             self.assertEqual((op, first[0], first[1] & 1), (2, 0x11, 1))
             self.assertEqual((first[14:18], first[18] & 0x1F), (b"\x00\x00\x00\x01", 7), "SPS first")
-            # the voice speaks (pace 0.1: 0.36 s after ready): Opus frames on /ws, speech pictures with its gen
-            opus = ws.until_binary(timeout=5)
+            # Start an explicit reply via /mock/voice2?avatar_reply=on rather than racing the paced script's
+            # 0.36s..0.64s handed->quiet window against Media.LEAD (0.30s) on a busy CI runner (#52100).
+            self.get("/mock/voice2?avatar_reply=on")
+            opus = ws.until_binary(timeout=10)
             self.assertEqual(opus[0], 0x02)
             spoken, opus_pts = struct.unpack(">IQ", opus[1:13])
             self.assertGreater(spoken, 0)
-            deadline, frame = time.monotonic() + 5, first
+            deadline, frame = time.monotonic() + 10, first
             while struct.unpack(">I", frame[2:6])[0] != spoken:
                 self.assertLess(time.monotonic(), deadline, "no speech picture")
                 op, frame = video.frame()
@@ -397,7 +421,7 @@ class VoiceMockTests(unittest.TestCase):
             # one timeline: the reply's first voice comes after its leading silence (300 ms), its pictures from the start
             self.assertLess(abs(opus_pts - struct.unpack(">Q", frame[6:14])[0] - 300_000), 100_000, "one timeline")
             ws.send({"type": "interrupt"})
-            clear = ws.until(lambda f: f["type"] == "clear", timeout=5)[-1]
+            clear = ws.until(lambda f: f["type"] == "clear", timeout=10)[-1]
             self.assertEqual(clear["gen"], spoken)
             # what was already on its way, the cut reply's tail, then idle pictures again
             gens, deadline = [], time.monotonic() + 5

@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 import os
 
 // One voice call bound to one conversation (docs/assistant/voice.md 6.3): the socket to the hub's voice extension, the frames,

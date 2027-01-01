@@ -165,25 +165,25 @@ func TestResumeHostSelection(t *testing.T) {
 		{"unknown session", sidB, "", proto.EnginePaseo},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := n.withResumeHost(withStartHost(context.Background(), tc.explicit), tc.id)
-			if got := n.startKind(ctx); got != tc.want {
+			ctx := n.WithResumeHost(withStartHost(context.Background(), tc.explicit), tc.id)
+			if got := n.StartKind(ctx); got != tc.want {
 				t.Fatalf("host = %q, want %q", got, tc.want)
 			}
 		})
 	}
 	n.runtimes = newRuntimeRegistry()
 	n.runtimes.known[sidA] = knownSession{runtime: proto.EnginePaseo}
-	if got := n.startKind(n.withResumeHost(context.Background(), sidA)); got != proto.EnginePaseo {
+	if got := n.StartKind(n.WithResumeHost(context.Background(), sidA)); got != proto.EnginePaseo {
 		t.Fatalf("runtime ownership = %q", got)
 	}
 	delete(n.runtimes.known, sidA)
 	recordtest.Put(n.state, sidA, recordtest.Row{Pane: "orca:t1:l1"})
 	n.bindPaneSeen("orca:t1:l1", sidB, time.Now) // the tab it left runs another session: it is still where it was last
-	if got := n.startKind(n.withResumeHost(context.Background(), sidA)); got != proto.EngineOrca {
+	if got := n.StartKind(n.WithResumeHost(context.Background(), sidA)); got != proto.EngineOrca {
 		t.Fatalf("recorded Orca host = %q", got)
 	}
 	n.eng.set = &proto.EngineChoice{Hosts: []string{proto.EnginePaseo}, Default: proto.EnginePaseo}
-	if got := n.startKind(n.withResumeHost(context.Background(), sidA)); got != proto.EnginePaseo {
+	if got := n.StartKind(n.WithResumeHost(context.Background(), sidA)); got != proto.EnginePaseo {
 		t.Fatalf("disabled previous host = %q", got)
 	}
 }

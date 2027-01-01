@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
@@ -1435,8 +1436,8 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 		if owner {
 			s.endHeldChannelRuns(p.MachineID, p.SessionID)
 			s.ownerInterjects(p.SessionID, params)
-			if clarifyingCardOf(ctx) == "" && hasContent {
-				clarifyFlow.OwnerSpoke(resolvePortFor(s), p.MachineID, p.SessionID)
+			if v, _ := ctx.Value(clarifyingCardKey{}).(string); v == "" && hasContent {
+				(approvaldurable.ClarifyFlow{}).OwnerSpoke(resolvePortFor(s), p.MachineID, p.SessionID)
 			}
 		}
 	}

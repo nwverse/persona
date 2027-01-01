@@ -153,7 +153,7 @@ func TestCliCallAllowsVerifiedAgentOnePasswordMetadataAndRejectsUnverified(t *te
 	defer serverConn.Close()
 	// 1. Unverified caller (not an assistant and no matching local Agent session): rejected cleanly.
 	for _, tool := range onePasswordReadTools {
-		res := n.cliCall(context.Background(), serverConn, sockRequest{Name: tool, Args: json.RawMessage(`{}`)})
+		res := n.toolCLI().Call(context.Background(), serverConn, sockRequest{Name: tool, Args: json.RawMessage(`{}`)})
 		if !res.IsError {
 			t.Fatalf("%s unverified caller succeeded: %+v", tool, res)
 		}
@@ -167,7 +167,7 @@ func TestCliCallAllowsVerifiedAgentOnePasswordMetadataAndRejectsUnverified(t *te
 	const agentSession = "44444444-4444-4444-8444-444444444444"
 	writeFile(t, filepath.Join(claudeDir, "sessions", strconv.Itoa(os.Getpid())+".json"), `{"sessionId":"`+agentSession+`"}`)
 	for _, tool := range onePasswordReadTools {
-		res := n.cliCall(context.Background(), serverConn, sockRequest{Name: tool, Args: json.RawMessage(`{}`)})
+		res := n.toolCLI().Call(context.Background(), serverConn, sockRequest{Name: tool, Args: json.RawMessage(`{}`)})
 		if res.IsError {
 			t.Fatalf("%s verified agent call failed: %+v", tool, res)
 		}

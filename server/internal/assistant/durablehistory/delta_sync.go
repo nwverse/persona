@@ -7,12 +7,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 const (
@@ -279,15 +277,12 @@ func (c *Component) refreshDeltaSummary(ctx context.Context, st PageStore, machi
 	if fresh.SummaryKnown {
 		return nil
 	}
-	var handoff historyHandoffAnswer
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	err = c.Source(cctx, machine, assistantwire.DeviceAssistantHandoff, map[string]any{"session_id": sid}, &handoff)
-	cancel()
+	summary, err := c.sourceSummary(ctx, machine, sid)
 	if err != nil {
 		return err
 	}
 	// The summary is read separately; fence a rewrite between the page and summary reads.
-	cctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	generation, verifyErr := c.Generation(cctx, machine, sid, intValue(fresh.TailSeq))
 	cancel()
 	if verifyErr != nil {
@@ -296,7 +291,7 @@ func (c *Component) refreshDeltaSummary(ctx context.Context, st PageStore, machi
 	if generation != fresh.History {
 		return db.ErrConversationHistoryChanged
 	}
-	return putHistorySummary(ctx, st, machine, sid, fresh.History, fresh.Revision, fresh.TailSeq, textfmt.ClipHandoffSummaryBytes(handoff.Summary, textfmt.HandoffSummaryMaxBytes))
+	return putHistorySummary(ctx, st, machine, sid, fresh.History, fresh.Revision, fresh.TailSeq, summary)
 }
 
 // noteDeltaSynced clears the dirty changes observed by a successful delta without erasing changes that arrived while

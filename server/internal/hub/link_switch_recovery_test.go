@@ -115,15 +115,16 @@ func TestLinkSwitchHubStoppedMidBegin(t *testing.T) {
 	h, database, _ := switchHub(t)
 	ctx := context.Background()
 	op := newSwitchOp()
-	h.machineAdd.Lock()
-	requireNoError(t, h.linkSwitchRecord(ctx, nil, "lsw-bare", op, "device", switchBegin, nil))
-	err := h.swapMachineKind(ctx, "lsw-bare", kindLink, func(MachineConfig) error { return nil })
-	h.machineAdd.Unlock()
+	var err error
+	h.reg().WithAddOrReuse(func() {
+		requireNoError(t, h.linkSwitchRecord(ctx, nil, "lsw-bare", op, "device", switchBegin, nil))
+		err = h.swapMachineKind(ctx, "lsw-bare", kindLink, func(MachineConfig) error { return nil })
+	})
 	requireNoError(t, err)
 	h.linkSwitch = linkSwitches{} // the hub restarted
 	cred, _ := linkToken(t, h, "lsw-bare")
 
-	requireErrorIs(t, resultError(h.moveMachine(ctx, "lsw-bare", "m-0e0e0e")), errLinkSwitchInProgress)
+	requireErrorIs(t, resultError(h.reg().MoveMachine(ctx, "lsw-bare", "m-0e0e0e")), errLinkSwitchInProgress)
 	requireEqual(t, adminMachinesRequest(h, "DELETE", "/api/v1/admin/machines/lsw-bare", "").Code, http.StatusConflict, "machine removal status")
 	h.nameAfterSystem(ctx, "lsw-bare", "bare-host")
 	requireThat(t, listedName(h, "lsw-bare") == "lsw-bare", "renamed after its system")
@@ -138,7 +139,7 @@ func TestLinkSwitchHubStoppedMidBegin(t *testing.T) {
 	requireThat(t, !switchCredentialWorks(h, ctx, cred), "its Persona Link credential still works")
 	requireThat(t, diskKind(t, h, "lsw-bare") == "ssh" && h.cfgEntry("lsw-bare").Kind == "ssh", "not back to ssh")
 	wantSwitchSteps(t, database, "lsw-bare", op, "begin", "rolled_back")
-	if _, err := h.moveMachine(ctx, "lsw-bare", "m-0e0e0e"); errors.Is(err, errLinkSwitchInProgress) {
+	if _, err := h.reg().MoveMachine(ctx, "lsw-bare", "m-0e0e0e"); errors.Is(err, errLinkSwitchInProgress) {
 		t.Fatal("still held after its rollback")
 	}
 }
@@ -208,7 +209,7 @@ func TestLinkSwitchEndFromAnotherManager(t *testing.T) {
 	code, out := redeem(t, h, pairTokenOf(t, got.Link), `{}`)
 	requireThat(t, code == 200, "redeem %d", code)
 	cred := out["token"].(string)
-	_ = h.devices.owners.Transfer(context.Background(), nil, "lsw-box", "m-0e0e0e", "") // moved meanwhile (a race; a move waits for the switch)
+	h.restoreOwner("lsw-box", "m-0e0e0e") // moved meanwhile (a race; a move waits for the switch)
 	third := &busConn{ident: db.BusIdentity{ID: "m-0d0d0d"}}
 	for _, c := range []struct {
 		name string
@@ -242,7 +243,7 @@ func TestLinkSwitchAndMovesWaitForEachOther(t *testing.T) {
 	release()
 	requireNoError(t, resultError(beginFixtureSwitch(h, "lsw-box", op)))
 	h.linkSwitch = linkSwitches{} // the hub restarted
-	requireErrorIs(t, resultError(h.moveMachine(ctx, "lsw-box", "m-0e0e0e")), errLinkSwitchInProgress)
+	requireErrorIs(t, resultError(h.reg().MoveMachine(ctx, "lsw-box", "m-0e0e0e")), errLinkSwitchInProgress)
 	requireEqual(t, adminMachinesRequest(h, "DELETE", "/api/v1/admin/machines/lsw-box", "").Code, http.StatusConflict, "machine removal status")
 	requireErrorIs(t, resultError(h.holdManagerLinkSwitch(ctx, devicesOwner)), errLinkSwitchInProgress)
 }
@@ -257,19 +258,19 @@ func TestLinkSwitchTimeRunsOut(t *testing.T) {
 	op := newSwitchOp()
 	got, err := beginFixtureSwitch(h, "lsw-box", op)
 	requireNoError(t, err)
-	requireErrorIs(t, resultError(h.moveMachine(ctx, "lsw-box", "m-0e0e0e")), errLinkSwitchInProgress)
+	requireErrorIs(t, resultError(h.reg().MoveMachine(ctx, "lsw-box", "m-0e0e0e")), errLinkSwitchInProgress)
 	// Check both the in-memory hold and its durable counterpart across expiry.
 	rows, err := database.LinkSwitchHistory(ctx, "lsw-box", op)
 	requireThat(t, err == nil && len(rows) != 0 && rows[0].Step == switchBegin, "missing persisted begin: %v", err)
 	expires := max(clock.Load(), rows[0].At.UnixNano()) + int64(linkSwitchFor)
 	clock.Store(expires - 1)
-	requireErrorIs(t, resultError(h.moveMachine(ctx, "lsw-box", "m-0e0e0e")), errLinkSwitchInProgress)
+	requireErrorIs(t, resultError(h.reg().MoveMachine(ctx, "lsw-box", "m-0e0e0e")), errLinkSwitchInProgress)
 	clock.Store(expires)
 	if busy, err := h.linkSwitchAudited(ctx, "lsw-box"); err != nil || busy {
 		t.Fatalf("persisted hold after expiry: busy %v, error %v", busy, err)
 	}
 	requireThat(t, !h.linkSwitch.live("lsw-box", h.linkSwitch.clock()), "still under way after its time ran out")
-	if _, err := h.moveMachine(ctx, "lsw-box", "m-0e0e0e"); errors.Is(err, errLinkSwitchInProgress) {
+	if _, err := h.reg().MoveMachine(ctx, "lsw-box", "m-0e0e0e"); errors.Is(err, errLinkSwitchInProgress) {
 		t.Fatal("still held after its time ran out")
 	}
 	requireNoError(t, busEnd(h, nil, devicewire.LinkSwitchEnd{MachineID: "lsw-box", Operation: op, PairHash: got.PairHash,
@@ -301,7 +302,7 @@ func TestLinkSwitchRollbackOfAComputerThatLeft(t *testing.T) {
 			})
 			switch how {
 			case "moved":
-				requireNoError(t, resultError(h.moveMachine(ctx, "lsw-box", "m-0e0e0e")))
+				requireNoError(t, resultError(h.reg().MoveMachine(ctx, "lsw-box", "m-0e0e0e")))
 			case "removed":
 				requireEqual(t, adminMachinesRequest(h, "DELETE", "/api/v1/admin/machines/lsw-box", "").Code, http.StatusOK, "machine removal status")
 			}

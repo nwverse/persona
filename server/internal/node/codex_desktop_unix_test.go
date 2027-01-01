@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -31,35 +32,6 @@ func unavailableCodexBus(t *testing.T, stale bool) string {
 
 // codexDesktopSocket is where the App listens in home.
 func codexDesktopSocket(home string) string { return filepath.Join(home, "ipc", "ipc.sock") }
-
-func TestCodexDesktopAvailableRequiresAListener(t *testing.T) {
-	noFakeCodexBus(t)
-	home, l := listenFakeCodexBus(t)
-	t.Cleanup(func() { l.Close() })
-	l.(*net.UnixListener).SetUnlinkOnClose(false)
-	if !codexdesktop.CodexDesktopAvailable(home) {
-		t.Fatal("a listening legacy bus is unavailable")
-	}
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
-	}
-	path := codexDesktopSocket(home)
-	if st, err := os.Stat(path); err != nil || st.Mode()&os.ModeSocket == 0 {
-		t.Fatalf("missing stale socket fixture: %v, %v", st, err)
-	}
-	if codexdesktop.CodexDesktopAvailable(home) {
-		t.Fatal("a stale socket advertises App control")
-	}
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if codexdesktop.CodexDesktopAvailable(home) {
-		t.Fatal("a regular file advertises App control")
-	}
-}
 
 func TestCodexDesktopPATHQueueKeepsOfflineRecovery(t *testing.T) {
 	n, _, _, _ := codexAppRecoveryNode(t, true)
@@ -91,7 +63,7 @@ func TestCodexDesktopUnavailableKeepsChatsViewOnly(t *testing.T) {
 				n := remoteTestNode(t)
 				cwd := t.TempDir()
 				n.home = filepath.Dir(home) // use an ordinary node; scoped nodes refuse all desktop starts
-				n.configureCodex(proto.CodexConfig{})
+				n.codexPool.Configure(proto.CodexConfig{})
 				var path string
 				if history == "paginated" {
 					writeMigratedCodexApp(t, home, codexAppSchema+codexAppRow(appChat, "", cwd, "Saved chat", time.Now(), 0))
@@ -105,9 +77,9 @@ func TestCodexDesktopUnavailableKeepsChatsViewOnly(t *testing.T) {
 						appendLines(t, path, event("task_complete"))
 					}
 				}
-				id := n.registerCodex(home, appChat, path)
-				src, _ := n.codexSource(id)
-				withCodexAppModels(t, src.home, map[string]agentexec.CodexModelEfforts{})
+				id := n.codexPool.Register(home, appChat, path)
+				src, _ := n.codexPool.Source(id)
+				withCodexAppModels(t, n, src.Home(), map[string]agentexec.CodexModelEfforts{})
 				row := appChatRow(t, n)
 				if row.AgentName != "Codex App" || row.SpaceKind != "codex_app" || row.SourceKind != "codex_history" {
 					t.Fatalf("App identity or grouping lost: %+v", row)
@@ -132,12 +104,12 @@ func TestCodexDesktopUnavailableKeepsChatsViewOnly(t *testing.T) {
 				oldOpen := codexdesktop.OpenCodexThread
 				codexdesktop.OpenCodexThread = func(string) error { t.Fatal("opened a view-only chat"); return nil }
 				t.Cleanup(func() { codexdesktop.OpenCodexThread = oldOpen })
-				ctx, queued := withSendQueued(context.Background())
+				ctx, queued := sessionexec.WithQueuedFlag(context.Background())
 				for name, run := range map[string]func() error{
-					"send":       func() error { return n.sendCodex(ctx, id, "hello", nil) },
-					"send image": func() error { return n.sendCodex(ctx, id, "look", []proto.Image{{Data: "invalid base64"}}) },
-					"interrupt":  func() error { return n.interruptCodex(ctx, id) },
-					"start turn": func() error { return n.cdxDriver().StartCodexDesktopTurn(ctx, toCdxSource(src), nil) },
+					"send":       func() error { return n.codexPool.Send(ctx, id, "hello", nil) },
+					"send image": func() error { return n.codexPool.Send(ctx, id, "look", []proto.Image{{Data: "invalid base64"}}) },
+					"interrupt":  func() error { return n.codexPool.InterruptSession(ctx, id) },
+					"start turn": func() error { return n.codexApp.StartCodexDesktopTurn(ctx, src.Desktop(), nil) },
 					"settings":   func() error { return modesCall(t, n, id, map[string]any{"effort": "high"}) },
 					"new chat": func() error {
 						_, err := n.newCodexAppChat(ctx, runtimeStartParams{Prompt: "hello"}, "")
@@ -145,14 +117,14 @@ func TestCodexDesktopUnavailableKeepsChatsViewOnly(t *testing.T) {
 					},
 				} {
 					err := run()
-					if code, data := refusalOf(t, err); code != "codex_read_only" || data["delivered"] != deliveredNone || err.Error() != row.ReadOnlyReason {
+					if code, data := refusalOf(t, err); code != "codex_read_only" || data["delivered"] != sessionexec.DeliveredNone || err.Error() != row.ReadOnlyReason {
 						t.Fatalf("%s: %v, data %v", name, err, data)
 					}
 				}
 				if *queued {
 					t.Fatal("accepted a message for an unavailable App")
 				}
-				if _, added := n.withCodexAppLauncher(nil); added {
+				if _, added := codexdesktop.OfferLauncher(nil, n.sessionScope != nil, n.codexHome(), codexAppCLI); added {
 					t.Fatal("offered a launcher without an App bus")
 				}
 
@@ -185,27 +157,18 @@ func TestCodexDesktopUnavailableKeepsChatsViewOnly(t *testing.T) {
 	}
 }
 
-func TestCodexDesktopUnavailableRefusalLanguages(t *testing.T) {
-	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		err := codexdesktop.CodexDesktopUnavailable(i18n.With(context.Background(), lang))
-		if code, data := refusalOf(t, err); code != "codex_read_only" || data["delivered"] != deliveredNone || err.Error() != i18n.T(lang, codexDesktopUnavailableKey) || err.Error() == codexDesktopUnavailableKey {
-			t.Errorf("%s: %v, data %v", lang, err, data)
-		}
-	}
-}
-
 func TestCodexDesktopDriverIsOnePerNode(t *testing.T) {
-	n, start, got := &Node{}, make(chan struct{}), make(chan *codexdesktop.Driver, 32)
+	n, start, got := stdioTestNode(t, shortHome(t)), make(chan struct{}), make(chan *codexdesktop.Driver, 32)
 	for range cap(got) {
-		go func() { <-start; got <- n.cdxDriver() }()
+		go func() { <-start; got <- n.codexApp }()
 	}
 	close(start)
 	for range cap(got) {
-		if d := <-got; d == nil || d != n.cdxDriver() {
-			t.Fatalf("a caller got driver %p, want the node's %p", d, n.cdxDriver())
+		if d := <-got; d == nil || d != n.codexApp {
+			t.Fatalf("a caller got driver %p, want the node's %p", d, n.codexApp)
 		}
 	}
-	if (&Node{}).cdxDriver() == n.cdxDriver() {
+	if stdioTestNode(t, shortHome(t)).codexApp == n.codexApp {
 		t.Fatal("two nodes share one driver")
 	}
 }
@@ -215,7 +178,11 @@ func TestCodexDesktopDriverIsOnePerNode(t *testing.T) {
 func TestNodeThatUsedTheCodexDesktopDriverIsCollected(t *testing.T) {
 	old := func() weak.Pointer[Node] {
 		n := stdioTestNode(t, shortHome(t))
-		n.cdxDriver()
+		if n.codexApp == nil {
+			t.Fatal("missing desktop driver")
+		}
+		// The process scanner fixture holds a strong key until explicitly detached.
+		testDirHarnesses.Delete(n)
 		return weak.Make(n)
 	}()
 	for range 20 {

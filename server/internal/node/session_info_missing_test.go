@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -27,36 +28,36 @@ func TestSessionInfoReturnsStructuredNotFoundReasons(t *testing.T) {
 
 	// Unknown non-runtime session after records loaded: typed not_found with unknown_session.
 	_, err := n.handle(context.Background(), "session.info", json.RawMessage(`{"session_id":"`+unknownID+`"}`))
-	if rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundUnknownSession {
-		t.Fatalf("unknown session.info = code %q reason %q (%v), want not_found/unknown_session", rpcCode(err), notFoundReason(err), err)
+	if runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundUnknownSession {
+		t.Fatalf("unknown session.info = code %q reason %q (%v), want not_found/unknown_session", runtimeextras.RPCCode(err), notFoundReason(err), err)
 	}
 
 	// Known session without transcript: no_transcript (never unknown_session).
 	recordtest.Put(n.state, knownID, recordtest.Row{Launcher: "claude", Cwd: home, StartedAt: time.Now().Add(-time.Hour).UTC()})
 	_, err = n.handle(context.Background(), "session.info", json.RawMessage(`{"session_id":"`+knownID+`"}`))
-	if rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
-		t.Fatalf("known session.info = code %q reason %q (%v), want not_found/no_transcript", rpcCode(err), notFoundReason(err), err)
+	if runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
+		t.Fatalf("known session.info = code %q reason %q (%v), want not_found/no_transcript", runtimeextras.RPCCode(err), notFoundReason(err), err)
 	}
 
 	// Starting session without state row yet: no_transcript (never unknown_session).
 	n.startsBegun.begin(startingID, time.Minute)
 	_, err = n.handle(context.Background(), "session.info", json.RawMessage(`{"session_id":"`+startingID+`"}`))
-	if rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
-		t.Fatalf("starting session.info = code %q reason %q (%v), want not_found/no_transcript", rpcCode(err), notFoundReason(err), err)
+	if runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
+		t.Fatalf("starting session.info = code %q reason %q (%v), want not_found/no_transcript", runtimeextras.RPCCode(err), notFoundReason(err), err)
 	}
 
 	// While records are still loading from the hub, unknown IDs omit reason.
 	n.state.BeginLoad()
 	_, err = n.handle(context.Background(), "session.info", json.RawMessage(`{"session_id":"`+unknownID+`"}`))
 	n.state.EndLoad()
-	if rpcCode(err) != codeNotFound || notFoundReason(err) != "" {
-		t.Fatalf("loading session.info = code %q reason %q (%v), want not_found without reason", rpcCode(err), notFoundReason(err), err)
+	if runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != "" {
+		t.Fatalf("loading session.info = code %q reason %q (%v), want not_found without reason", runtimeextras.RPCCode(err), notFoundReason(err), err)
 	}
 
 	// Runtime-shaped session when no owning runtime is connected must not claim unknown_session or confirmed_missing.
 	_, err = n.handle(context.Background(), "session.info", json.RawMessage(`{"session_id":"`+unlistedRT+`"}`))
-	if rpcCode(err) != codeNotFound || notFoundReason(err) != "" || confirmedMissingFlag(err) {
-		t.Fatalf("disconnected runtime session.info = code %q reason %q confirmed=%v (%v), want plain not_found", rpcCode(err), notFoundReason(err), confirmedMissingFlag(err), err)
+	if runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != "" || confirmedMissingFlag(err) {
+		t.Fatalf("disconnected runtime session.info = code %q reason %q confirmed=%v (%v), want plain not_found", runtimeextras.RPCCode(err), notFoundReason(err), confirmedMissingFlag(err), err)
 	}
 }
 
@@ -103,22 +104,22 @@ func TestRuntimeForMarksConfirmedMissingAndVetoesLocalAgyHold(t *testing.T) {
 
 	// Truly nonexistent runtime session with no local pane or lock: confirmed_missing=true, original message preserved.
 	_, err := nodeCall(t, n, "session.info", map[string]any{"session_id": missingID})
-	if rpcCode(err) != codeNotFound || !confirmedMissingFlag(err) || !strings.Contains(err.Error(), "Antigravity session not found") {
-		t.Fatalf("missing runtime session.info = code %q confirmed=%v err=%v, want confirmed_missing=true", rpcCode(err), confirmedMissingFlag(err), err)
+	if runtimeextras.RPCCode(err) != codeNotFound || !confirmedMissingFlag(err) || !strings.Contains(err.Error(), "Antigravity session not found") {
+		t.Fatalf("missing runtime session.info = code %q confirmed=%v err=%v, want confirmed_missing=true", runtimeextras.RPCCode(err), confirmedMissingFlag(err), err)
 	}
 
 	// Cached goneOf must re-check live local presence locks: once a presence lock becomes held or unknown,
 	// confirmed_missing is vetoed immediately even within the unclaim cache window.
 	probeState = agyLockHeld
 	_, err = nodeCall(t, n, "session.info", map[string]any{"session_id": missingID})
-	if rpcCode(err) != codeNotFound || confirmedMissingFlag(err) {
-		t.Fatalf("cached gone with held presence lock = code %q confirmed=%v (%v), want vetoed", rpcCode(err), confirmedMissingFlag(err), err)
+	if runtimeextras.RPCCode(err) != codeNotFound || confirmedMissingFlag(err) {
+		t.Fatalf("cached gone with held presence lock = code %q confirmed=%v (%v), want vetoed", runtimeextras.RPCCode(err), confirmedMissingFlag(err), err)
 	}
 
 	probeState = agyLockUnknown
 	_, err = nodeCall(t, n, "session.info", map[string]any{"session_id": heldID})
-	if rpcCode(err) != codeNotFound || confirmedMissingFlag(err) {
-		t.Fatalf("unknown presence lock = code %q confirmed=%v (%v), want vetoed", rpcCode(err), confirmedMissingFlag(err), err)
+	if runtimeextras.RPCCode(err) != codeNotFound || confirmedMissingFlag(err) {
+		t.Fatalf("unknown presence lock = code %q confirmed=%v (%v), want vetoed", runtimeextras.RPCCode(err), confirmedMissingFlag(err), err)
 	}
 	probeState = agyLockMissing
 
@@ -133,7 +134,7 @@ func TestRuntimeForMarksConfirmedMissingAndVetoesLocalAgyHold(t *testing.T) {
 	})
 
 	_, err = nodeCall(t, n, "session.info", map[string]any{"session_id": paneID})
-	if rpcCode(err) != codeNotFound || confirmedMissingFlag(err) {
-		t.Fatalf("twin-pane attributed agy session = code %q confirmed=%v (%v), want vetoed", rpcCode(err), confirmedMissingFlag(err), err)
+	if runtimeextras.RPCCode(err) != codeNotFound || confirmedMissingFlag(err) {
+		t.Fatalf("twin-pane attributed agy session = code %q confirmed=%v (%v), want vetoed", runtimeextras.RPCCode(err), confirmedMissingFlag(err), err)
 	}
 }

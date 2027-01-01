@@ -85,7 +85,7 @@ func TestRoutingFailClosedZeroUnknownCaseAndWhitespace(t *testing.T) {
 		}{
 			{" direct ", channel.ChatKindDirect, channelroute.DirectKey("c1")},
 			{"\tgroup\n", channel.ChatKindGroup, channelroute.GroupKey("c1")},
-			{" topic ", channel.ChatKindTopic, channelroute.TopicKey("c1", "t1")},
+			{" topic ", channel.ChatKindTopic, channel.TopicKey("c1", "t1")},
 		} {
 			topicID := ""
 			if tc.clean == channel.ChatKindTopic {
@@ -120,7 +120,7 @@ func TestRoutingFailClosedZeroUnknownCaseAndWhitespace(t *testing.T) {
 		// Under per_chat private policy with active policyConfig, GuestWindowRoute must not collapse topics into the window.
 		rPerChat := channelroute.ForSaved(withThreads, channel.ThreadModeChannelDefault, channel.PrivatePolicyPerChat(), channel.GroupPolicyMessage(), nil)
 		gotPerChat := rPerChat.Keys(guest)
-		wantTopic := channelroute.TopicKey("dm_guest", "om_root")
+		wantTopic := channel.TopicKey("dm_guest", "om_root")
 		if gotPerChat.Primary() != wantTopic || gotPerChat.Alias() != "dm_guest:om_root" || gotPerChat.Topic() != wantTopic {
 			t.Fatalf("per_chat+message GuestWindowRoute = %+v, want structured topic %q", gotPerChat, wantTopic)
 		}
@@ -144,7 +144,7 @@ func TestRoutingFailClosedZeroUnknownCaseAndWhitespace(t *testing.T) {
 			t.Fatalf("hybrid override incomplete topic = %+v, want opaque fallback", incompleteTopic)
 		}
 		withTopic := r.Keys(channel.Message{ChatKind: channel.ChatKindGroup, ChatID: "g_hybrid", TopicID: "omt_1", Thread: "opaque"})
-		wantTopic := channelroute.TopicKey("g_hybrid", "omt_1")
+		wantTopic := channel.TopicKey("g_hybrid", "omt_1")
 		if withTopic.Primary() != wantTopic || withTopic.Alias() != "opaque" || withTopic.Topic() != wantTopic {
 			t.Fatalf("hybrid override topic message = %+v, want %q + opaque alias", withTopic, wantTopic)
 		}
@@ -484,7 +484,7 @@ func TestRapidKeySpaceInjectivityAndDisjointness(t *testing.T) {
 		c2 := keyPart.Draw(rt, "c2")
 		t2 := keyPart.Draw(rt, "t2")
 
-		tk1, tk2 := channelroute.TopicKey(c1, t1), channelroute.TopicKey(c2, t2)
+		tk1, tk2 := channel.TopicKey(c1, t1), channel.TopicKey(c2, t2)
 		if (c1 == c2 && t1 == t2) != (tk1 == tk2) {
 			rt.Fatalf("TopicKey injectivity broken: (%q,%q)->%q vs (%q,%q)->%q", c1, t1, tk1, c2, t2, tk2)
 		}
@@ -697,7 +697,7 @@ func TestRapidRoutingKeysInvariantsAndWhitespaceEquivalence(t *testing.T) {
 
 		chatID := rapid.SampledFrom([]string{"", "g1", "g2", "dm1", "a:b"}).Draw(rt, "chatID")
 		topicID := rapid.SampledFrom([]string{"", "t1", "t:2"}).Draw(rt, "topicID")
-		thread := rapid.SampledFrom([]string{"", "opaque", "g1:t1", channelroute.TopicKey("g1", "t1"), channelroute.GroupKey("g1")}).Draw(rt, "thread")
+		thread := rapid.SampledFrom([]string{"", "opaque", "g1:t1", channel.TopicKey("g1", "t1"), channelroute.GroupKey("g1")}).Draw(rt, "thread")
 		padL, padR := ws.Draw(rt, "padL"), ws.Draw(rt, "padR")
 
 		legacySaved := channelroute.ForSaved(view, mode, channel.PrivatePolicy{}, channel.GroupPolicy{}, nil)
@@ -779,7 +779,7 @@ func TestRapidRoutingKeysInvariantsAndWhitespaceEquivalence(t *testing.T) {
 					if chatID != "" && keys.Primary() != channelroute.GroupKey(chatID) {
 						rt.Fatalf("GroupPolicyMessage primary = %q, want GroupKey(%q)", keys.Primary(), chatID)
 					}
-					if chatID != "" && topicID != "" && keys.Alias() != channelroute.TopicKey(chatID, topicID) {
+					if chatID != "" && topicID != "" && keys.Alias() != channel.TopicKey(chatID, topicID) {
 						rt.Fatalf("GroupPolicyMessage alias = %q, want TopicKey", keys.Alias())
 					}
 				}
@@ -796,7 +796,7 @@ func TestRapidRoutingKeysInvariantsAndWhitespaceEquivalence(t *testing.T) {
 						rt.Fatalf("PrivatePolicyTarget routed DM %+v to primary %q", cleanMsg, keys.Primary())
 					}
 				} else if priv == channel.PrivatePolicyPerChat() {
-					if chatID != "" && topicID != "" && keys.Primary() != channelroute.TopicKey(chatID, topicID) {
+					if chatID != "" && topicID != "" && keys.Primary() != channel.TopicKey(chatID, topicID) {
 						rt.Fatalf("per_chat DM topic primary = %q, want TopicKey", keys.Primary())
 					}
 					if chatID != "" && topicID == "" && keys.Primary() != channelroute.DirectKey(chatID) {

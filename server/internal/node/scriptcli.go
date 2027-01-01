@@ -44,7 +44,7 @@ func (n *Node) scriptSession(pane, cwd string) (id, title string) {
 		id = n.panes.View().Session(pane)
 	}
 	if id != "" {
-		if p := n.transcriptPath(id); p != "" {
+		if p := n.TranscriptPath(id); p != "" {
 			if st, err := os.Stat(p); err == nil {
 				title = n.meta(p, st).title
 			}
@@ -81,7 +81,7 @@ func (n *Node) handleAsk(ctx context.Context, req sockRequest) nodeclient.AskRep
 		return nodeclient.AskReply{Status: nodeclient.AskUnavailable, Error: "this node is not connected to a hub"}
 	}
 	sid, title := n.scriptSession(req.Pane, a.Cwd)
-	if n.sessionBlocked(sid, a.Cwd) {
+	if n.Blocked(sid, a.Cwd) {
 		return nodeclient.AskReply{Status: nodeclient.AskUnavailable, Error: "this folder is blocked in Persona"}
 	}
 	now := time.Now()
@@ -152,7 +152,7 @@ func (n *Node) handleDecision(ctx context.Context, req sockRequest) assistantwir
 			return assistantwire.OutsideDecisionReply{Code: "invalid_decision", Error: "bad request"}
 		}
 		sid, title := n.scriptSession(req.Pane, in.Cwd)
-		if n.sessionBlocked(sid, in.Cwd) {
+		if n.Blocked(sid, in.Cwd) {
 			return assistantwire.OutsideDecisionReply{Code: "forbidden", Error: "this folder is blocked in Persona"}
 		}
 		reply, err = buswire.Call(ctx, n.peer, assistantwire.DecisionRaiseMethod, assistantwire.OutsideDecisionRaiseParams{
@@ -222,7 +222,7 @@ func (n *Node) notifyCall(ctx context.Context, req sockRequest, spoolID string) 
 		return nodeclient.NotifyReply{Error: err.Error()}, nil
 	}
 	if sid, _ := n.scriptSession(req.Pane, ""); sid != "" {
-		if n.sessionBlocked(sid, n.sessionCwd(sid)) {
+		if n.Blocked(sid, n.sessionCwd(sid)) {
 			return nodeclient.NotifyReply{Reason: "this folder is blocked in Persona"}, nil
 		}
 		params["session_id"] = sid // a tap opens that session; a muted session gets nothing

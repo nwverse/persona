@@ -26,12 +26,12 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
-	"golang.org/x/sys/windows"
-
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"golang.org/x/sys/windows"
 )
 
 // TestCodexStartWindowsLive starts real Codex Agents the way a node on Windows does, and checks what Codex recorded
@@ -69,7 +69,7 @@ func TestCodexStartWindowsLive(t *testing.T) {
 	t.Logf("codex: %s (%s)", strings.TrimSpace(string(version)), filepath.Base(launcher))
 	t.Setenv("PATH", filepath.Dir(launcher)+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	root := longPath(t.TempDir())
+	root := localpath.LongPath(t.TempDir())
 	home := filepath.Join(root, "home")
 	var model *codexStubModel
 	if os.Getenv("PERSONA_TEST_CODEX_HOME") == "user" {
@@ -115,13 +115,13 @@ func TestCodexStartWindowsLive(t *testing.T) {
 	if failed.id == neighbor.id {
 		t.Fatalf("both starts matched thread %s", failed.id)
 	}
-	n.codices = newCodexRegistry()
-	defer func() { n.codices = nil }()
+	resetCodexPool(n)
+	defer func() { n.codexPool = nil }()
 	n.logger = log.New(liveLog{t}, "node: ", 0)
 	identify, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	session := n.failedCodexSession(identify, failed.pane.String(), failed.began)
 	cancel()
-	if session != n.codexPublicID(codexHome, failed.id) {
+	if session != n.codexPool.PublicID(codexHome, failed.id) {
 		t.Fatalf("the failed start's pane identifies thread %q, want %s", session, failed.id)
 	}
 	if other := n.failedCodexSession(context.Background(), host.PaneRef{Kind: host.Orca, ID: "persona-test-none"}.String(), failed.began); other != "" {

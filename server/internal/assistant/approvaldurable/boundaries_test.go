@@ -12,6 +12,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -189,9 +190,12 @@ func TestJournalBookApplyingAndAdoptRollBackOnSaveError(t *testing.T) {
 }
 
 type summaryBackfillRecoverPort struct {
+	cards cardbook.Book
 	*handoverPort
 	onRetainDurable func(JournalEntry) (bool, error)
 }
+
+func (p *summaryBackfillRecoverPort) Cards() *cardbook.Book { return &p.cards }
 
 func (p *summaryBackfillRecoverPort) RetainDurableWaiting(_ context.Context, entry JournalEntry) (bool, error) {
 	if p.onRetainDurable != nil {
@@ -213,29 +217,29 @@ func TestJournalFlowRecoverKeepsWaitingEntryAfterConcurrentSummaryBackfill(t *te
 	base := newHandoverPort(t, nil, false)
 	port := &summaryBackfillRecoverPort{handoverPort: base}
 	port.onRetainDurable = func(entry JournalEntry) (bool, error) {
-		// Concurrent summary backfill while Recover does not hold flow.Mu.
+		// Concurrent summary backfill while Recover does not hold flow.mu.
 		flow.RecordRestartInvalidation(port, ctx, ix)
 		return true, nil
 	}
 
-	flow.Mu.Lock()
-	if !flow.LoadLocked(port, ctx) {
-		t.Fatal("LoadLocked failed")
+	flow.mu.Lock()
+	if !flow.loadLocked(port, ctx) {
+		t.Fatal("loadLocked failed")
 	}
-	flow.Journal.SetList([]JournalEntry{{
+	flow.journal.SetList([]JournalEntry{{
 		ID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID,
 		CreatedAt: now, WaitingUntil: now.Add(time.Hour), UpdatedAt: now,
 	}})
-	if err := flow.SaveLocked(port, ctx); err != nil {
+	if err := flow.saveLocked(port, ctx); err != nil {
 		t.Fatal(err)
 	}
-	flow.Mu.Unlock()
+	flow.mu.Unlock()
 
-	flow.Recover(port, ctx)
+	flow.recover(port, ctx)
 
-	flow.Mu.Lock()
-	defer flow.Mu.Unlock()
-	list := flow.Journal.List()
+	flow.mu.Lock()
+	defer flow.mu.Unlock()
+	list := flow.journal.List()
 	if len(list) != 1 {
 		t.Fatalf("journal list len = %d, want 1", len(list))
 	}
@@ -397,11 +401,11 @@ func TestDetachedGrantBookExpiredPutAndBlockedOlderGrant(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Ensure ix2 sorts after ix1.
-		b.Lock()
+		b.mu.Lock()
 		g1 := b.grants[ix1.ID]
 		g1.CreatedAt = now.Add(-10 * time.Minute)
 		b.grants[ix1.ID] = g1
-		b.Unlock()
+		b.mu.Unlock()
 		if err := b.Put(ctx, st, ix2, proto.Resolution{}); err != nil {
 			t.Fatal(err)
 		}
@@ -427,8 +431,8 @@ func commandgateFingerprintForTest(ix proto.Interaction) (string, error) {
 	if err := b.Put(context.Background(), st, ix, proto.Resolution{}); err != nil {
 		return "", err
 	}
-	b.Lock()
-	defer b.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	return b.grants[ix.ID].Fingerprint, nil
 }
 

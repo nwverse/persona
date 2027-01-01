@@ -19,6 +19,10 @@ func (h *Hub) fileRoutes(api *http.ServeMux) {
 		ArchiveEntry: h.withMachine(h.archiveEntry),
 		ReadFile:     h.withMachine(h.readFile),
 		UploadFile:   h.withMachine(h.uploadFile),
-		FileEdit:     h.fileEdit,
+		FileEdit: func(op string) http.HandlerFunc {
+			return h.withMachine(func(w http.ResponseWriter, r *http.Request, m *Machine) {
+				httpauth.FileEdit(w, r, op, m.cfg.ID, m.cfg.Name, h.machineNodeCall(m), h.logf)
+			})
+		},
 	})
 }

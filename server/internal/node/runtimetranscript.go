@@ -95,7 +95,7 @@ func (b *runtimeRegistry) earlierOf(id string) []string {
 // next list that names it then moves the session to it (transcriptMoved).
 func (n *Node) foundTranscripts(m map[string]string) map[string]string {
 	for id, t := range m {
-		if n.transcriptPath(t) == "" {
+		if n.TranscriptPath(t) == "" {
 			delete(m, id)
 		}
 	}
@@ -208,7 +208,7 @@ func (n *Node) runtimeTranscript(id string) string {
 		parent = p
 	}
 	t := n.runtimes.TranscriptOf(parent)
-	if t == "" || n.transcriptPath(t) == "" {
+	if t == "" || n.TranscriptPath(t) == "" {
 		return ""
 	}
 	return t
@@ -240,7 +240,7 @@ func (n *Node) runtimeTranscriptCall(ctx context.Context, h *runtimeConn, method
 				attempt.Failed()
 			}
 		}
-		return okResult(nil), nil, true
+		return runtimeextras.OKResult(nil), nil, true
 	case method == "session.unwatch":
 		n.unwatch(p.SessionID)
 		if !sub {
@@ -249,7 +249,7 @@ func (n *Node) runtimeTranscriptCall(ctx context.Context, h *runtimeConn, method
 			}
 			_, _ = call("session.unwatch", map[string]any{"session_id": p.SessionID})
 		}
-		return okResult(nil), nil, true
+		return runtimeextras.OKResult(nil), nil, true
 	case method == proto.MethodSessionSwarm:
 		return proto.EmptySwarmBoard(p.SessionID), nil, true
 	case method == "session.info":
@@ -316,7 +316,7 @@ func (n *Node) mergeRuntimeTranscript(s *proto.Session) string {
 	if t == "" {
 		return ""
 	}
-	p := n.transcriptPath(s.SessionID)
+	p := n.TranscriptPath(s.SessionID)
 	if p == "" {
 		return ""
 	}

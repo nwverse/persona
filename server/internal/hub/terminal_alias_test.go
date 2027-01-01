@@ -25,7 +25,7 @@ func TestTerminalSubscribedByAbsorbedIDGetsFramesAndEnds(t *testing.T) {
 		}
 		return map[string]any{"control": false}, nil
 	})
-	h.devices.absorbed = map[string]string{"alias": "canonical"}
+	h.reg().SetAbsorbed(map[string]string{"alias": "canonical"})
 	a := &client{out: make(chan []byte, 16), subs: map[[2]string]bool{}}
 	b := &client{out: make(chan []byte, 16), subs: map[[2]string]bool{}}
 	sub := func(c *client, asked string) {
@@ -85,7 +85,7 @@ func TestTerminalUnsubscribeByAbsorbedIDDropsTheRelay(t *testing.T) {
 	boardNode(t, h, "canonical", func(context.Context, string, json.RawMessage) (any, error) {
 		return map[string]any{"control": false}, nil
 	})
-	h.devices.absorbed = map[string]string{"alias": "canonical"}
+	h.reg().SetAbsorbed(map[string]string{"alias": "canonical"})
 	c := &client{out: make(chan []byte, 16), subs: map[[2]string]bool{}}
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"terminal_subscribe","machine_id":"alias","session_id":"s1"}`))
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"terminal_unsubscribe","machine_id":"alias","session_id":"s1"}`))
@@ -104,7 +104,7 @@ func TestTerminalOneAppByBothIDsKeepsEachPage(t *testing.T) {
 	boardNode(t, h, "canonical", func(_ context.Context, method string, _ json.RawMessage) (any, error) {
 		return map[string]any{"control": true}, nil
 	})
-	h.devices.absorbed = map[string]string{"alias": "canonical"}
+	h.reg().SetAbsorbed(map[string]string{"alias": "canonical"})
 	c := termClient(h, roleFull)
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"terminal_subscribe","machine_id":"canonical","session_id":"s1"}`))
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"terminal_subscribe","machine_id":"alias","session_id":"s1","control":{"cols":80,"rows":24}}`))
@@ -194,7 +194,7 @@ func awaitControls(t *testing.T, c *client, n int) []string {
 func TestTerminalOneAppDrivingByBothIDsHandsControlOver(t *testing.T) {
 	tn := newTermNode(t)
 	h, ctx := tn.hub, context.Background()
-	h.devices.absorbed = map[string]string{"alias": "m1"}
+	h.reg().SetAbsorbed(map[string]string{"alias": "m1"})
 	c := &client{out: make(chan []byte, 64)}
 	h.terminalSubscribe(ctx, c, "alias", "s1", "", 0, &termCtl{80, 24}, false)
 	if got := awaitControls(t, c, 1); got[0] != "active@alias" {
@@ -239,13 +239,13 @@ func TestTerminalTakeoverAtTheSameSizeIsActive(t *testing.T) {
 func TestTerminalDropAfterTheAliasWentLeavesNoRelay(t *testing.T) {
 	tn := newTermNode(t)
 	h, ctx := tn.hub, context.Background()
-	h.devices.absorbed = map[string]string{"alias": "m1"}
+	h.reg().SetAbsorbed(map[string]string{"alias": "m1"})
 	c := &client{out: make(chan []byte, 64)}
 	h.terminalSubscribe(ctx, c, "alias", "s1", "", 0, nil, false)
 	tn.await(t, 1)
-	h.devices.mu.Lock()
-	h.devices.absorbed = nil
-	h.devices.mu.Unlock()
+
+	h.reg().SetAbsorbed(nil)
+
 	h.terminalDrop(c)
 	h.terms.mu.Lock()
 	n := len(h.terms.relays)

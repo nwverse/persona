@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -26,12 +28,16 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexwrapper"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/node/startreceipt"
@@ -72,7 +78,7 @@ func (n *Node) codexArgv(launcher string) ([]string, bool) {
 // codexLauncher is codexArgv for a start: the node reads its launcher list first when it has not since it started
 // (the app keeps the list it got across a node restart, so a start can come before any launchers.list).
 func (n *Node) codexLauncher(ctx context.Context, launcher string) ([]string, bool) {
-	if nativeHerdrCoreHost(n.startKind(ctx)) {
+	if nativeHerdrCoreHost(n.StartKind(ctx)) {
 		words, ok := n.codexArgv(launcher)
 		if !ok && n.startAgentType(launcher, "") == "codex" {
 			return []string{launcher}, true
@@ -90,7 +96,7 @@ func (n *Node) codexLauncher(ctx context.Context, launcher string) ([]string, bo
 // shell; as a Claude it would only fail. nil for any other launcher. probe false: only what an earlier probe found
 // (a probe sources ~/.zshrc, and startAsync answers at once; the start after it probes).
 func (n *Node) codexFunctionLauncher(ctx context.Context, launcher string, probe bool) error {
-	if runtime.GOOS == "windows" && n.startKind(ctx) == host.HerdrCore {
+	if runtime.GOOS == "windows" && n.StartKind(ctx) == host.HerdrCore {
 		return nil // profile launchers run through PowerShell with literal arguments
 	}
 	if launcher == "claude" {
@@ -114,7 +120,7 @@ func (n *Node) codexFunctionLauncher(ctx context.Context, launcher string, probe
 		return fmt.Errorf("launcher %q probe did not answer; refusing to start a session: %s", launcher, d.Error)
 	}
 	if d.Agent == "codex" {
-		return refusal("codex_launcher", "启动器「"+launcher+"」是个跑 Codex 的 shell 函数：从手机新建 Codex 会话只支持 codex 本身和直接跑 codex 的 alias，换一个启动器再试。", nil)
+		return sessionexec.Refusal("codex_launcher", "启动器「"+launcher+"」是个跑 Codex 的 shell 函数：从手机新建 Codex 会话只支持 codex 本身和直接跑 codex 的 alias，换一个启动器再试。", nil)
 	}
 	return nil
 }
@@ -216,7 +222,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			}
 		}()
 	}
-	var prepared *codexPreparedThread
+	var prepared *codexdaemon.PreparedThread
 	// Read-only Windows tools authenticate against the local Codex process.
 	// A prepared shared thread would put its tool descendants under a daemon.
 	// When an external launch-exec hook is active, skip prepared shared threads for the same reason.
@@ -225,20 +231,24 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	// thread prepared on the shared daemon.
 	if execution.Visitor || execution.CodexEffortFallback == proto.CodexFallbackAnnounced {
 		runs.Effort = execution.Effort
-	} else if !hookActive && !(runtime.GOOS == "windows" && readOnly && !remote) && (clearingSession(ctx) != nil || execution.CompactHandoffID != "" || shouldPrepareCodexThread(argv, cwd, runs, dedicatedInstructions)) {
+	} else if !hookActive && !(runtime.GOOS == "windows" && readOnly && !remote) && (clearingSession(ctx) != nil || execution.CompactHandoffID != "" || codexdaemon.ShouldPrepareThread(argv, cwd, runs.Execution, dedicatedInstructions)) {
 		var err error
-		prepared, err = n.prepareCodexEffort(ctx, launch, argv, cwd, execution, reportToken)
+		var report codexdaemon.Report
+		if reportToken != "" {
+			report = readonlyreport.NewChannel(reportToken)
+		}
+		prepared, err = n.codexPool.PrepareEffort(ctx, launch, argv, cwd, execution.Execution, report, n, codexPaneEnv(launch))
 		if err != nil {
 			return nil, err
 		}
 		if err := ctx.Err(); err != nil {
 			if prepared != nil {
-				prepared.discard()
+				prepared.Discard()
 			}
 			return nil, err
 		}
 		if prepared == nil && runs.Effort != "" && execution.CodexEffortFallback == proto.CodexFallbackNotify && !remote {
-			return nil, refusal(proto.CodeCodexEffortTerminal, i18n.T(i18n.From(ctx), "assistant-tasks.codex_effort_terminal"), nil)
+			return nil, sessionexec.Refusal(proto.CodeCodexEffortTerminal, i18n.T(i18n.From(ctx), "assistant-tasks.codex_effort_terminal"), nil)
 		}
 	}
 	if runtime.GOOS == "windows" {
@@ -247,21 +257,21 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	filePrompt := prompt
 	anchor := ""
 	if prepared != nil {
-		anchor = prepared.public
+		anchor = prepared.Public()
 		defer func() {
 			if !keep && prepared != nil {
-				prepared.discard()
+				prepared.Discard()
 			}
 		}()
 		if execution.CompactHandoffID != "" {
 			var err error
-			prompt, err = deliverCompactHandoff(ctx, prompt, execution.CompactHandoffID, prepared.injectHandoff)
+			prompt, err = deliverCompactHandoff(ctx, prompt, execution.CompactHandoffID, prepared.InjectHandoff)
 			if err != nil {
 				n.logf("could not confirm compact handoff import: %v", err)
 				return nil, startreceipt.UnknownOutcome()
 			}
 		}
-		argv = prepared.attachArgs(argv)
+		argv = prepared.AttachArgs(argv)
 		filePrompt = ""
 	} else {
 		if localReports {
@@ -271,9 +281,9 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		if localReports {
 			argv = codexstart.InsertBeforeDashDash(argv, readonlyreport.Args(n.bin))
 		}
-		if n.codexOnSharedDaemon(argv) && !hookActive {
+		if codexdaemon.UsesSharedDaemon(argv, n.bin) && !hookActive {
 			home, _ := codexstart.ConfigHomeForArgv(argv, n.home, n.codexHome())
-			if err := n.healCodexDaemonSocket(ctx, firstNonEmpty(home, n.codexHome())); err != nil {
+			if err := n.codexPool.HealDaemonSocket(ctx, firstNonEmpty(home, n.codexHome())); err != nil {
 				return nil, err // a new tab would only show Codex failing to connect after the startup wait
 			}
 		}
@@ -299,7 +309,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	file := filepath.Join(dir, "start.json")
 	owner, _ := launch.(interface{ Kind() string })
 	isolateHooks := owner != nil && owner.Kind() == host.Orca
-	b, _ := json.Marshal(codexStartFile{Visitor: execution.Visitor, Source: execution.Source, SourceHosts: modelswitch.SourceHostsFor(execution.Source), Argv: argv, Prompt: filePrompt, Agent: herdrAgentFor(launch, "codex"), IsolateHooks: isolateHooks, Dir: cwd, ReadonlyReportToken: fileReportToken})
+	b, _ := json.Marshal(codexStartFile{Visitor: execution.Visitor, Source: execution.Source, SourceHosts: modelswitch.SourceHostsFor(execution.Source), Argv: argv, Prompt: filePrompt, Agent: classic.HerdrAgentFor(launch, "codex"), IsolateHooks: isolateHooks, Dir: cwd, ReadonlyReportToken: fileReportToken})
 	if err := os.WriteFile(file, b, 0o600); err != nil {
 		return nil, err
 	}
@@ -307,7 +317,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	if err != nil {
 		return nil, err
 	}
-	defer cleanupHerdrCoreStart(ctx)
+	defer termherdr.CleanupCoreStart(ctx)
 	created, err := n.newTab(ctx, launch, cwd, ws, tabName, "") // retire.go
 	if err != nil {
 		return nil, err
@@ -320,21 +330,21 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		return nil, n.startTabFailed(ctx, launch, created, ws, anchor, err)
 	}
 	shells := n.startPaneShells(ctx, launch, created)
-	cmd := n.agentStartCommand(localInvocation(n.bin, shellQuote)+" codex-start "+localShellQuote(file), shellQuote, shells...) // agentenv.go
-	typed, err := n.runAgentCommand(ctx, launch, created, ws, anchor, cmd, shells...)                                           // typedstart.go
+	cmd := n.agentStartCommand(localInvocation(n.bin, shellQuote)+" codex-start "+localShellQuote(file), shellQuote, shells...)                                      // agentenv.go
+	typed, err := n.starter(ctx, launch).Type(ctx, created, ws, anchor, withToolEnvCommand(cmd, startToolEnvFrom(ctx), localShellQuote, shells...), true, shells...) // typedstart.go
 	if err != nil {
 		if adoptedPane(ctx) != nil && filePrompt != "" && n.codexMessageMayHaveGone(ctx, pane, file) {
 			return nil, modelswitch.UnconfirmedStart(err) // a switch's message may be in it (sessionexec/switchflow/move.go)
 		}
 		return nil, err
 	}
-	defer typed.done()
+	defer typed.Done()
 	exited := paneStartExit{file: file}
 	var id string
 	if prepared != nil || waiting || deferPrompt {
 		err = n.waitCodexBox(ctx, pane, codexStartWait, &exited)
 		if prepared != nil {
-			id = prepared.raw
+			id = prepared.Raw()
 		} else if waiting && errors.Is(err, codexstart.ErrBoxLate) && clearingSession(ctx) == nil {
 			// Codex runs but its box has not come up yet: the row all the same, and its tab stays. Nothing is queued in it
 			// that could run later; the first message waits for the box itself (codexBoxFor).
@@ -357,11 +367,11 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		defer cancel()
 		p := codexstart.ReviewPorts{Host: h, Created: created, Session: anchor, RawThread: id, CardID: randHex(16), Wait: n.codexStartWait(pane, codexStartPoll, codexStartWait),
 			Ask: n.askCodexReview, Connected: func() bool { return n.reviewSeat().connected() },
-			Owners: func() map[string]string { return n.codexHeldThreads().owner }, MatchesThread: n.codexSessionMatchesThread}
+			Owners: func() map[string]string { return n.codexHeldThreads().owner }, MatchesThread: n.agentCallers().CodexSessionMatchesThread}
 		id, err = review.Wait(ctx, p, cwd, filePrompt, began)
 		if err != nil && review.Uncertain(filePrompt != "") {
 			keep = true
-			return nil, failure(proto.CodeStartOutcomeUnknown, i18n.T(i18n.From(ctx), "node-codex-start.review_unknown"), map[string]any{"delivered": deliveredUnknown})
+			return nil, failure(proto.CodeStartOutcomeUnknown, i18n.T(i18n.From(ctx), "node-codex-start.review_unknown"), map[string]any{"delivered": sessionexec.DeliveredUnknown})
 		}
 		if err == nil {
 			startedAt = time.Now()
@@ -386,10 +396,10 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	if err != nil {
 		shown := codexstart.FailureScreen(ctx, pane, isCodexHooksReviewRefusal(err), n.readPane)
 		// Preserve the self-deleting start script and the pane at the failure before cleanup can close it (#21297).
-		scriptName, scriptContent := typed.preserveScript()
+		scriptName, scriptContent := typed.PreserveScript()
 		n.saveStartEvidence(startEvidenceRecord{
 			Engine: "Codex", Pane: pane, Workspace: ws, Cwd: cwd, Launcher: launcher,
-			Code: rpcCode(err), Error: err.Error(),
+			Code: runtimeextras.RPCCode(err), Error: err.Error(),
 		}, scriptName, scriptContent, shown)
 		if adoptedPane(ctx) != nil && (filePrompt != "" && n.codexMessageMayHaveGone(ctx, pane, file) || promptSent) {
 			// A switch's message (sessionexec/switchflow/move.go) may be in the Codex the line started: no other start may get it too.
@@ -410,7 +420,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			}
 		}
 		if prepared != nil {
-			prepared.path = "" // the pane may still be using it
+			prepared.KeepRollout() // the pane may still be using it
 		}
 		return nil, codexstart.StartFailure(err, cleanupErr, lastLines(shown, 12))
 	}
@@ -423,7 +433,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		return s, nil
 	}
 	if prepared != nil {
-		id = prepared.public
+		id = prepared.Public()
 	} else {
 		defer n.panes.Unclaim(id)
 	}
@@ -436,7 +446,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	n.panes.BindGrant(n.paneGrants(), reportToken, pane, id, 0)
 	reportKeep = reportToken != "" && prepared == nil
 	_ = n.refreshHosts(ctx)
-	n.joinCodexPanes(ctx)
+	n.codexPool.JoinPanes(ctx, n.codexPool.ObserveExits(&n.codexPanes))
 	if prepared != nil {
 		keep = true
 		// This route can still withhold the first message if the terminal is in
@@ -452,16 +462,12 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		}
 		if prompt != "" {
 			if review != nil {
-				if n != prepared.server.n {
-					previous := prepared.server.spec
-					prepared.server = n.readyStartRemote(previous.Home, previous.Endpoint)
-				}
-				if prepared.server == nil || codexstart.HasTurn(prepared.raw, prepared.server.wire.Call) || !review.Ready(ctx) {
+				if !prepared.ReadyForReview(n.codexPool) || !review.Ready(ctx) {
 					return nil, startreceipt.UnknownOutcome()
 				}
 			}
-			if err := prepared.sendFirst(ctx, prompt, startedAt); err != nil {
-				return nil, n.firstMessageFailed(ctx, key, codexAbandonedStart{launch: launch, created: created, workspace: ws, session: prepared.public, thread: prepared}, prepared, err)
+			if err := prepared.SendFirst(ctx, prompt, startedAt); err != nil {
+				return nil, n.firstMessageFailed(ctx, key, codexAbandonedStart{launch: launch, created: created, workspace: ws, session: prepared.Public(), thread: prepared}, prepared, err)
 			}
 		}
 		// Commit the grant only after every prepared-start check and first send succeeds; failures revoke.
@@ -477,7 +483,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	s := n.sessionFor(id, a)
 	s.Agent = "codex"
 	if host.ParsePane(pane).Kind != host.Botmux {
-		s.CodexRoute, s.CodexRouteNote = n.codexRoute(id)
+		s.CodexRoute, s.CodexRouteNote = n.codexPool.Route(id, n.state, n.codexArgv)
 		n.codexPaneControls(s, n.metaOf(id))
 	}
 	return s, nil
@@ -489,7 +495,7 @@ func (n *Node) codexStartAgent(ctx context.Context, id, pane, cwd, status string
 		return a
 	}
 	if backendOrca {
-		if a, err := n.paneAgent(ctx, pane); err == nil && a != nil && a.Agent == "codex" {
+		if a, err := n.paneIO().PaneAgent(ctx, pane); err == nil && a != nil && a.Agent == "codex" {
 			return *a
 		}
 		cwd = "" // A requested directory cannot verify an unobserved backend launch.
@@ -543,7 +549,7 @@ func (t codexStartTerminal) Read(ctx context.Context) (string, error) {
 }
 
 func (t codexStartTerminal) SendKeys(ctx context.Context, keys ...string) error {
-	return t.n.sendKeys(ctx, t.pane, keys...)
+	return t.n.paneIO().SendKeys(ctx, t.pane, keys...)
 }
 
 func (t codexStartTerminal) Failure(ctx context.Context, text string) error {
@@ -551,7 +557,7 @@ func (t codexStartTerminal) Failure(ctx context.Context, text string) error {
 }
 
 func (t codexStartTerminal) RunsCodex(ctx context.Context) bool {
-	agent, err := t.n.paneAgent(ctx, t.pane)
+	agent, err := t.n.paneIO().PaneAgent(ctx, t.pane)
 	return err == nil && agent != nil && agent.Agent == "codex"
 }
 
@@ -634,7 +640,7 @@ func claimCodexStartFile(path string) ([]byte, error) {
 
 // runStartFile changes this process into what f starts: each step changes one launch, and the last replaces the process.
 func runStartFile(f codexStartFile, isCodex bool) error {
-	l, err := codexstart.Enter(f, isCodex, herdrAgentEnv)
+	l, err := codexstart.Enter(f, isCodex, classic.HerdrAgentEnv)
 	if err != nil {
 		return err
 	}

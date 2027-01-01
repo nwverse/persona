@@ -3,6 +3,7 @@ import SwiftUI
 import Testing
 import UIKit
 @testable import Persona
+import PersonaWire
 
 private actor OlderNotFoundGate {
     private var started = false

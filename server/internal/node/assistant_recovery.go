@@ -65,7 +65,7 @@ func (n *Node) noteAssistantRecoveryProcess(ctx context.Context, p *nodeassistan
 // Claude continues alone after the reset counts as a usage limit (typing would cancel it); a turn error brings
 // assistantrecovery.RecordKind. Read fresh, not the list cache that holds a growing transcript's meta for seconds.
 func (n *Node) claudeResultKinds(id string) []string {
-	path := n.transcriptPath(id)
+	path := n.TranscriptPath(id)
 	if path == "" {
 		return nil
 	}

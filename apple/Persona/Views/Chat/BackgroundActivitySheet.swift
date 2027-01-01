@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// The main conversation's completed silent rounds, opened from its menu or from Inbox. `ChatView`'s activity mode

@@ -633,7 +633,7 @@ items:
       issues: [21867, 40262]
       paths:
         - server/internal/proto/codex.go
-        - server/internal/node/codexqueue/renewal_test.go
+        - server/internal/node/agentexec/codex/codexcache/renewal_test.go
         - web/src/views/chat/ChatView.queue-restore.test.tsx
         - web/src/views/chat/QueuePanel.send-now-background.test.tsx
   - id: quiet-relay-deliver-now
@@ -1572,7 +1572,7 @@ items:
     clients:
       server:
         status: shipped
-        note: "`inbox_folders.go` implements folder definitions, item folder assignment, filtering, and manual-classification precedence."
+        note: "`inbox/organize/folders.go` implements folder definitions, item folder assignment, filtering, and manual-classification precedence."
       web:
         status: shipped
         note: "`inbox-folders.ts` and `inbox-folder-filter.ts` provide folder browsing, filtering, move actions, and folder settings management."
@@ -1589,7 +1589,7 @@ items:
     evidence:
       issues: [18027, 23577]
       paths:
-        - server/internal/assistant/inbox_folders.go
+        - server/internal/assistant/inbox/organize/folders.go
         - web/src/lib/inbox-folders.ts
         - web/src/lib/inbox-folder-filter.ts
         - apple/Packages/PersonaWire/Sources/PersonaWire/InboxFolders.swift
@@ -1731,7 +1731,7 @@ items:
     evidence:
       issues: [16714]
       paths:
-        - server/internal/extmgr/compose_link.go
+        - server/internal/extension/compose_link.go
         - web/src/lib/extension-ui-app-stream.ts
         - web/src/lib/extension-prompts.ts
         - apple/Packages/PersonaWire/Sources/PersonaWire/ExtensionComposeLink.swift

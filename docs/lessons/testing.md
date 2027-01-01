@@ -810,6 +810,13 @@ Run `scripts/ci/wire_types_ratchet.py` alongside the generator and fixture check
 The model reset fixture passed with `true`, `false` and `null` while the merge gate rejected the generated `*bool`.
 Reference a named `x-tristate` boolean from the nullable field to keep the closed Go type and the same JSON values.
 
+## Compare page identity separately from a Desktop route (#52246)
+
+A missing `route` in the deep-link fixture makes no assertion about Desktop. For example, a Live Activity row
+names a session without a route expectation, but Desktop still builds a route for it. Check the complete page
+first, then the pinned routes and refusals. Compare the other routes with Desktop itself, not a reconstructed
+hub path: the two query encoders disagree on `~` and `*`.
+
 ## Live-only Go tests need their own compile pass (2026-11-11, #4654)
 
 Ordinary `go test` and CI do not include `//go:build herdrlive`, so a node helper signature change can leave live-only callers uncompilable while every default test stays green. After changing such a signature, compile the whole node test package with `go test -c -tags herdrlive -o /tmp/node-live.test ./internal/node`; `-run` selects which test executes but does not reduce which source files must compile. Run the live tests themselves only on demand in an isolated herdr session, never against the working one.

@@ -412,6 +412,38 @@ pub unsafe extern "C" fn persona_core_project_entries(input: *const u8, length: 
     .unwrap_or_else(|_| PersonaCoreBytes::empty())
 }
 
+/// Projects one To-do decision, group list or set of related keys. Never shipped in Android Release.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_triage(input: *const u8, length: usize) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        let projection = json_input(input, length).and_then(|input| persona_core_domain::triage::project(&input).ok());
+        projection.as_ref().map_or_else(PersonaCoreBytes::empty, json_output)
+    }))
+    .unwrap_or_else(|_| PersonaCoreBytes::empty())
+}
+
+/// Projects one sidebar snapshot off the UI thread. Not exported by Android Release.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_sidebar_chats(input: *const u8, length: usize) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(input) = json_input(input, length) else {
+            return PersonaCoreBytes::empty();
+        };
+        persona_core_domain::sidebar_chats::project(&input)
+            .as_ref()
+            .map_or_else(|_| PersonaCoreBytes::empty(), json_output)
+    }))
+    .unwrap_or_else(|_| PersonaCoreBytes::empty())
+}
+
 /// Searches a caller-timed session snapshot. A successful query with no hits returns `[]`.
 ///
 /// # Safety
@@ -425,6 +457,89 @@ pub unsafe extern "C" fn persona_core_project_session_search(input: *const u8, l
         hits.as_ref().map_or_else(PersonaCoreBytes::empty, json_output)
     }))
     .unwrap_or_else(|_| PersonaCoreBytes::empty())
+}
+
+/// Ordered searchable fields and the nullable assistant index for one hub item. Host/debug only.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(all(feature = "chat-search", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_chat_search(input: *const u8, length: usize) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        let projection =
+            json_input(input, length).and_then(|input| persona_core_domain::chat_search::project(&input).ok());
+        projection.as_ref().map_or_else(PersonaCoreBytes::empty, json_output)
+    }))
+    .unwrap_or_else(|_| PersonaCoreBytes::empty())
+}
+
+/// Projects one unfolded work run into its ordered file changes. Host/debug only on Android.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_fold_changes(input: *const u8, length: usize) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        json_input(input, length)
+            .as_ref()
+            .map_or_else(PersonaCoreBytes::empty, |run| {
+                json_output(&persona_core_domain::fold_changes::project(run))
+            })
+    }))
+    .unwrap_or_else(|_| PersonaCoreBytes::empty())
+}
+
+/// Projects one unfolded work run into its ordered web sources. Host/debug only on Android.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_fold_sources(input: *const u8, length: usize) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        json_input(input, length)
+            .as_ref()
+            .map_or_else(PersonaCoreBytes::empty, |run| {
+                json_output(&persona_core_domain::fold_sources::project(run))
+            })
+    }))
+    .unwrap_or_else(|_| PersonaCoreBytes::empty())
+}
+
+/// Projects one Inbox operation. The caller frees the owned result, including an empty result on failure.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_inbox(input: *const u8, length: usize) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        let json = std::str::from_utf8(unsafe { slice(input, length) }).ok()?;
+        let result = persona_core_domain::inbox::project_json(json).ok()?;
+        Some(PersonaCoreBytes::from_vec(result.into_bytes()))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_else(PersonaCoreBytes::empty)
+}
+
+/// Projects one deep link off the UI thread. Even a refused URL returns a JSON result.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_deep_links(input: *const u8, length: usize) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        let json = std::str::from_utf8(unsafe { slice(input, length) }).ok()?;
+        let result = persona_core_domain::deep_links::project_json(json).ok()?;
+        Some(PersonaCoreBytes::from_vec(result.into_bytes()))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_else(PersonaCoreBytes::empty)
 }
 
 /// Applies one question-answer operation (`persona_core::answer::Input`). Returns the complete `Transition` JSON, or

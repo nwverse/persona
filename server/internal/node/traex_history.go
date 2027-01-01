@@ -3,12 +3,13 @@ package node
 import (
 	"cmp"
 	"context"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"os"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhistory"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
@@ -34,7 +35,7 @@ var traexThreadsForHome = codexPaginatedThreads
 // rows asking for a TRAE id then take one snapshot instead of re-acquiring its lock and map each time. A nil pass
 // resolves the snapshot directly, exactly as n.traexThread does.
 func (n *Node) traexThreadIn(id string, pass *rolloutRound) (appdb.Thread, bool) {
-	t, ok := pass.paginatedThreadOf(codexSource{home: n.traexHome(), thread: id})
+	t, ok := pass.paginatedThreadOf(codexdaemon.NewSource(n.traexHome(), id, ""))
 	if !ok {
 		return appdb.Thread{}, false
 	}
@@ -153,9 +154,9 @@ func (n *Node) traexArchivedSet(home string) map[string]bool {
 // traexCLI is TRAE CLI: Codex's screen and files under a home of its own, with no app-server.
 type traexCLI struct{ plainCLI }
 
-func (traexCLI) owner(m paneSend) paneOwner { return traexSend{codexSend{paneSend: m}} }
-func (traexCLI) live(r *listedPane) liveRow { return traexPaneRow{r} }
-func (traexCLI) resumable() bool            { return true }
+func (traexCLI) owner(m paneSend) termflow.Driver { return traexSend{codexSend{paneSend: m}} }
+func (traexCLI) live(r *listedPane) liveRow       { return traexPaneRow{r} }
+func (traexCLI) resumable() bool                  { return true }
 
 // findRollout is TRAE's own rollout path for the session.
 func (c traexCLI) findRollout(id string, pass *listRound) string {

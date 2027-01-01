@@ -242,7 +242,7 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 		}
 		// Once the hook has released its turn, transport cancellation and terminal dismissal cannot take the decision
 		// away from the owner.
-		resolveFlow.End(resolvePortFor(s), live, cardbook.NewEnding(status, "", preparedText).UnlessKept().By(by))
+		(approvaldurable.ResolveFlow{}).End(resolvePortFor(s), live, cardbook.NewEnding(status, "", preparedText).UnlessKept().By(by))
 		return
 	case cardbook.NodeEndCard:
 		if p.CreatedAt.IsZero() {
@@ -253,7 +253,7 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 		if err := s.recordEndOccurrenceStrict(ix, status, resolution); err != nil {
 			s.logf("record node interaction occurrence outcome: %v", err)
 		}
-		s.finishPending(live)
+		s.FinishPending(live)
 		return
 	}
 
@@ -261,14 +261,7 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 	// unjournaled cards; no occurrence read or delayed ID-only write is needed.
 	if p.CreatedAt.IsZero() {
 		readCtx, cancel := context.WithTimeout(runCtx, historyTimeout)
-		_, protected, err := s.approvals.Find(journalPort(s), readCtx, func(a approvaldurable.JournalEntry) bool {
-			// Legacy commands lack both occurrence fields and may lack a kind.
-			legacyCommand := a.CreatedAt.IsZero() && (a.Kind == "" || a.Kind == proto.IxPermission)
-			if a.ID != p.ID || a.Finalized || (a.Fingerprint == "" && !legacyCommand) {
-				return false
-			}
-			return a.Status == "applying" || a.Result != "" || !a.WaitingUntil.IsZero()
-		})
+		protected, err := s.approvals.ProtectsLegacyEnd(readCtx, s, p.ID)
 		cancel()
 		if err == nil && !protected {
 			s.recordEnd(p.ID, status, resolution)
@@ -297,7 +290,7 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 			return
 		}
 		if rec != nil && rec.Status == "pending" {
-			released, err := s.detachedNodeEndAfterRelease(ctx, rec.Interaction)
+			released, err := s.approvals.ReleasedEnd(ctx, s, rec.Interaction)
 			if err != nil {
 				// The terminal event is one-shot. Recheck this exact stored
 				// occurrence after the journal recovers, including legacy events.

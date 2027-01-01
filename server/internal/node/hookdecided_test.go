@@ -49,14 +49,14 @@ func TestAnotherHookAnswersFirst(t *testing.T) {
 	}
 
 	// Another hook answers while the card waits: nothing is shown, nothing is answered.
-	n.decided.Decide(decidedInput("echo earlier"), time.Now())
+	n.toolGate.Authorizer().Decide(decidedInput("echo earlier"), time.Now())
 	in := decidedInput("cd view && rm -f sub/*")
 	go func() {
 		time.Sleep(20 * time.Millisecond)
 		// The same input, written with other spacing: the key compacts it.
 		other := in
 		other.ToolInput = hookwire.Payload(`{ "command": "cd view && rm -f sub/*", "description": "remove the views" }`)
-		n.decided.Decide(other, time.Now())
+		n.toolGate.Authorizer().Decide(other, time.Now())
 	}()
 	out, took := runPermissionHook(t, n, in)
 	if out != nil || len(fh.interactions()) != 1 || took >= hooks.PermissionGrace {
@@ -67,7 +67,7 @@ func TestAnotherHookAnswersFirst(t *testing.T) {
 		t.Fatalf("asked again after the answer was used: out %v after %v, %d cards", out, took, len(fh.interactions()))
 	}
 	// An answer that came before the card asked: no card either.
-	n.decided.Decide(in, time.Now())
+	n.toolGate.Authorizer().Decide(in, time.Now())
 	if out, _ := runPermissionHook(t, n, in); out != nil || len(fh.interactions()) != 2 {
 		t.Fatalf("answered before: out %v, %d cards", out, len(fh.interactions()))
 	}
@@ -93,7 +93,7 @@ func TestAnotherHooksAnswerIsUsedOnce(t *testing.T) {
 	fh := withFakeHub(t, n)
 	in := decidedInput("npm test")
 
-	n.decided.Decide(in, time.Now())
+	n.toolGate.Authorizer().Decide(in, time.Now())
 	otherSession := in
 	otherSession.SessionID = "44444444-4444-4444-8444-444444444444"
 	otherInput := decidedInput("npm test -- --watch")
@@ -137,7 +137,7 @@ func TestAnotherHookAnswersOneOfTwo(t *testing.T) {
 	go func() { out, _ := runPermissionHook(t, n, in); second <- out }()
 	waitCards(2)
 
-	n.decided.Decide(in, time.Now())
+	n.toolGate.Authorizer().Decide(in, time.Now())
 	select {
 	case out := <-first:
 		if out != nil {
@@ -177,7 +177,7 @@ func TestAnotherHookAnswersAfterTheCard(t *testing.T) {
 	done := make(chan any, 1)
 	go func() { out, _ := runPermissionHook(t, n, in); done <- out }()
 	waitFor(t, "the card", func() bool { return len(fh.interactions()) > 0 })
-	n.decided.Decide(in, time.Now())
+	n.toolGate.Authorizer().Decide(in, time.Now())
 	select {
 	case out := <-done:
 		if out != nil {
@@ -196,7 +196,7 @@ func TestAnotherHookAnswersAsTheHubGoesAway(t *testing.T) {
 	fh.answer = func(proto.Interaction) proto.Resolution { n.peer.Close(io.EOF); return proto.Resolution{} }
 	in := decidedInput("make deploy")
 	var cut error
-	ctx := hooks.WithWaiting(t.Context(), nil, func(_ bool, err error) { cut = err; n.decided.Decide(in, time.Now()) })
+	ctx := hooks.WithWaiting(t.Context(), nil, func(_ bool, err error) { cut = err; n.toolGate.Authorizer().Decide(in, time.Now()) })
 	raw, _ := json.Marshal(in)
 	out, err := n.handleHook(ctx, sockRequest{Input: raw, Attempt: "a1"})
 	if out != nil || err != nil || !errors.Is(cut, errNodeGone) || len(fh.interactions()) != 1 {
@@ -226,7 +226,7 @@ func TestHookDecidedOnTheSocket(t *testing.T) {
 	bad := decidedInput("ls")
 	bad.HookEventName = "PreToolUse"
 	kept := func(in hookInput) bool {
-		_, answered, stop := n.decided.Watch(context.Background(), in)
+		_, answered, stop := n.toolGate.Authorizer().Watch(context.Background(), in)
 		defer stop()
 		return answered()
 	}

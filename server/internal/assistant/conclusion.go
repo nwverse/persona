@@ -255,7 +255,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptan
 		waits := s.directionDecisionWaits(ctx, a.WhyOwner)
 		if d := askDeadlineText(&a, l, loc, time.Now(), t.Agents, waits); d != "" && a.AgentReply == nil {
 			deadlineLine = d
-		} else if a.NeverTaken(waits, optionFollowUpMessage(&a, 0) != nil) {
+		} else if a.NeverTaken(waits, a.FollowUp(0) != nil) {
 			deadlineLine = i18n.T(l, "assistant-reports.decision_never_default")
 		}
 	}
@@ -304,7 +304,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptan
 	var followUpNotice string
 	detailsTitle := i18n.T(l, "assistant-reports.decision_details_title")
 	hasFollowUpSection := false
-	if hasOptionFollowUps(&a) {
+	if a.HasFollowUps() {
 		targetDisplayCache := map[string]string{}
 		targetDisplay := func(m *assistantwire.CompositeBotMessage) string {
 			if m == nil {
@@ -318,12 +318,12 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptan
 			targetDisplayCache[m.Target] = disp
 			return disp
 		}
-		if sec := formatCompositeFollowUpsSection(l, &a, targetDisplay, true); sec != "" {
+		if sec := a.FollowUpsSection(l, targetDisplay, true); sec != "" {
 			detailSections = append(detailSections, sec)
 			hasFollowUpSection = true
 		}
 		if a.AcceptedAt.IsZero() {
-			followUpNotice = formatCompositeFollowUpCardNotice(l, &a, targetDisplay)
+			followUpNotice = a.FollowUpNotice(l, targetDisplay)
 		}
 	}
 	switch {

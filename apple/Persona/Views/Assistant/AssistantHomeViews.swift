@@ -1,8 +1,8 @@
 import BeautifulUI
 #if os(iOS)
 import PersonaModuleAPI
-import PersonaWire
 #endif
+import PersonaWire
 import SwiftUI
 
 struct PendingStart: Equatable {

@@ -1,5 +1,11 @@
 # HarmonyOS client lessons
 
+## Reuse a permutation, not the rows (#52150)
+
+Two searches in different accounts can have the same timestamp sequence. A cached order must index the current
+matches, never retain the previous account's row objects. Test a cache hit with a new owner, equal millisecond
+times, different row identities and the same relative order. Prove the fallback sorter did not run on that hit.
+
 ## Check which badge projection answered (#51905)
 
 A correct badge count can hide a rejected Needs You snapshot: the AgentView fallback may return the same number.

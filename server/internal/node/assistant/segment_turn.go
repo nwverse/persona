@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/node/steerrest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -361,7 +361,7 @@ func W122WaitSegmentInterrupt(d SegmentTurns, ctx context.Context, id string, co
 
 // CompanionRest accepts a stale unknown status only if no external terminal holds the session.
 func CompanionRest(status string, held func() bool) (string, bool) {
-	if status != proto.StatusUnknown && !steerrest.AtRest(status) {
+	if status != proto.StatusUnknown && !sessionexec.AtRest(status) {
 		return "", false
 	}
 	if held() {

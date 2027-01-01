@@ -75,12 +75,12 @@ func TestDrivenClaudePaneOwnership(t *testing.T) {
 			stubUserProcessArgv(t, func(bool) (map[int][]string, bool, bool) {
 				return map[int][]string{pid: {"claude", "--resume", sidA}}, true, true
 			})
-			pane, ok := n.drivenClaudePane(sidA)
+			pane, ok := n.DrivenClaudePane(sidA)
 			if ok != tc.want || (ok && pane != "w1:p1") {
 				t.Fatalf("drivenClaudePane = (%q, %v), want allowed %v", pane, ok, tc.want)
 			}
 			if verified && tc.name == "clear or resume with lagging pane" {
-				if pane, ok := n.drivenClaudePane(sidB); ok {
+				if pane, ok := n.DrivenClaudePane(sidB); ok {
 					t.Fatalf("old session adopted transitioned pane %q", pane)
 				}
 			}

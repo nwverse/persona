@@ -33,11 +33,9 @@ const (
 // path guard; the owner never copies that policy.
 type ManagedPathHost interface {
 	RealPath(string) (string, error)
-	VisiblePath(string) string
 	OffLimitsResolved(string) error
 	SessionScopeAllows(string) bool
 	GuardAgentDirectory(context.Context, string) error
-	HomeSpelling(string) string
 }
 
 type scratchWorkspaceReceipt struct {
@@ -150,7 +148,7 @@ func (s *Service) PrepareScratch(ctx context.Context, paths ManagedPathHost, req
 		return nodeproto.ScratchWorkspaceResult{}, err
 	}
 
-	visible := visibleScratchPath(paths, displayRoot, scratchRoot, target)
+	visible := s.visibleScratchPath(displayRoot, scratchRoot, target)
 	st, statErr := os.Lstat(target)
 	switch {
 	case statErr == nil:
@@ -190,7 +188,7 @@ func (s *Service) PrepareScratch(ctx context.Context, paths ManagedPathHost, req
 		if err := writeScratchReceipt(receiptPath, todoID, target, fileID); err != nil {
 			return nodeproto.ScratchWorkspaceResult{}, fmt.Errorf("record scratch workspace ownership: %w", err)
 		}
-		return nodeproto.ScratchWorkspaceResult{Path: visibleScratchPath(paths, displayRoot, scratchRoot, target), Created: false, Reused: true}, nil
+		return nodeproto.ScratchWorkspaceResult{Path: s.visibleScratchPath(displayRoot, scratchRoot, target), Created: false, Reused: true}, nil
 
 	case errors.Is(statErr, os.ErrNotExist):
 		if req.DryRun {
@@ -218,7 +216,7 @@ func (s *Service) PrepareScratch(ctx context.Context, paths ManagedPathHost, req
 		if err := writeScratchReceipt(receiptPath, todoID, target, fileID); err != nil {
 			return nodeproto.ScratchWorkspaceResult{}, fmt.Errorf("record scratch workspace ownership: %w", err)
 		}
-		return nodeproto.ScratchWorkspaceResult{Path: visibleScratchPath(paths, displayRoot, scratchRoot, target), Created: true, Reused: false}, nil
+		return nodeproto.ScratchWorkspaceResult{Path: s.visibleScratchPath(displayRoot, scratchRoot, target), Created: true, Reused: false}, nil
 
 	default:
 		return nodeproto.ScratchWorkspaceResult{}, fmt.Errorf("inspect scratch workspace path: %w", statErr)
@@ -333,7 +331,7 @@ func (s *Service) PrepareSpace(ctx context.Context, paths ManagedPathHost, req n
 			}
 		}
 		if req.DryRun {
-			return nodeproto.SpaceWorkspaceResult{Path: paths.VisiblePath(target), SpaceDir: paths.VisiblePath(spaceDir), TargetDir: visibleOptionalSpacePath(paths, targetDir)}, nil
+			return nodeproto.SpaceWorkspaceResult{Path: localpath.VisiblePath(target, s.home), SpaceDir: localpath.VisiblePath(spaceDir, s.home), TargetDir: s.visibleOptionalSpacePath(targetDir)}, nil
 		}
 		if err := os.MkdirAll(metaDir, 0o700); err != nil {
 			return nodeproto.SpaceWorkspaceResult{}, fmt.Errorf("create Space metadata directory: %w", err)
@@ -341,11 +339,11 @@ func (s *Service) PrepareSpace(ctx context.Context, paths ManagedPathHost, req n
 		if err := writeSpaceReceipt(receiptPath, req, target, spaceDir, fileID); err != nil {
 			return nodeproto.SpaceWorkspaceResult{}, fmt.Errorf("record Space workspace ownership: %w", err)
 		}
-		return nodeproto.SpaceWorkspaceResult{Path: paths.VisiblePath(target), SpaceDir: paths.VisiblePath(spaceDir), TargetDir: visibleOptionalSpacePath(paths, targetDir), Reused: true}, nil
+		return nodeproto.SpaceWorkspaceResult{Path: localpath.VisiblePath(target, s.home), SpaceDir: localpath.VisiblePath(spaceDir, s.home), TargetDir: s.visibleOptionalSpacePath(targetDir), Reused: true}, nil
 
 	case errors.Is(statErr, os.ErrNotExist):
 		if req.DryRun {
-			return nodeproto.SpaceWorkspaceResult{Path: spaceVisiblePath(paths, state, root, target), SpaceDir: paths.VisiblePath(spaceDir), TargetDir: visibleOptionalSpacePath(paths, targetDir)}, nil
+			return nodeproto.SpaceWorkspaceResult{Path: s.spaceVisiblePath(state, root, target), SpaceDir: localpath.VisiblePath(spaceDir, s.home), TargetDir: s.visibleOptionalSpacePath(targetDir)}, nil
 		}
 		if err := os.MkdirAll(scope, 0o700); err != nil {
 			return nodeproto.SpaceWorkspaceResult{}, fmt.Errorf("create managed Space scope: %w", err)
@@ -372,7 +370,7 @@ func (s *Service) PrepareSpace(ctx context.Context, paths ManagedPathHost, req n
 		if err := writeSpaceReceipt(receiptPath, req, target, spaceDir, fileID); err != nil {
 			return nodeproto.SpaceWorkspaceResult{}, fmt.Errorf("record Space workspace ownership: %w", err)
 		}
-		return nodeproto.SpaceWorkspaceResult{Path: paths.VisiblePath(target), SpaceDir: paths.VisiblePath(spaceDir), TargetDir: visibleOptionalSpacePath(paths, targetDir), Created: true}, nil
+		return nodeproto.SpaceWorkspaceResult{Path: localpath.VisiblePath(target, s.home), SpaceDir: localpath.VisiblePath(spaceDir, s.home), TargetDir: s.visibleOptionalSpacePath(targetDir), Created: true}, nil
 
 	default:
 		return nodeproto.SpaceWorkspaceResult{}, fmt.Errorf("inspect Space workspace path: %w", statErr)
@@ -517,35 +515,35 @@ func writeSpaceReceipt(path string, req nodeproto.SpaceWorkspaceRequest, target,
 	})
 }
 
-func visibleScratchPath(paths ManagedPathHost, state, scratchRoot, target string) string {
+func (s *Service) visibleScratchPath(state, scratchRoot, target string) string {
 	if _, err := os.Stat(target); err == nil {
-		return paths.VisiblePath(target)
+		return localpath.VisiblePath(target, s.home)
 	}
 	if _, err := os.Stat(scratchRoot); err == nil {
-		return filepath.Join(paths.VisiblePath(scratchRoot), filepath.Base(target))
+		return filepath.Join(localpath.VisiblePath(scratchRoot, s.home), filepath.Base(target))
 	}
 	if _, err := os.Stat(state); err == nil {
-		return filepath.Join(paths.VisiblePath(state), ScratchDirName, filepath.Base(target))
+		return filepath.Join(localpath.VisiblePath(state, s.home), ScratchDirName, filepath.Base(target))
 	}
-	if h := paths.HomeSpelling(target); h != "" {
+	if h := localpath.HomeSpelling(target, s.home); h != "" {
 		return h
 	}
 	return target
 }
 
-func visibleOptionalSpacePath(paths ManagedPathHost, path string) string {
+func (s *Service) visibleOptionalSpacePath(path string) string {
 	if path == "" {
 		return ""
 	}
-	return paths.VisiblePath(path)
+	return localpath.VisiblePath(path, s.home)
 }
 
-func spaceVisiblePath(paths ManagedPathHost, state, root, target string) string {
+func (s *Service) spaceVisiblePath(state, root, target string) string {
 	if _, err := os.Stat(target); err == nil {
-		return paths.VisiblePath(target)
+		return localpath.VisiblePath(target, s.home)
 	}
 	if _, err := os.Stat(root); err == nil {
-		return filepath.Join(paths.VisiblePath(root), filepath.Base(filepath.Dir(target)), filepath.Base(target))
+		return filepath.Join(localpath.VisiblePath(root, s.home), filepath.Base(filepath.Dir(target)), filepath.Base(target))
 	}
 	return target
 }

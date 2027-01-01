@@ -66,7 +66,7 @@ func (n *Node) meterUsage(ctx context.Context, stateLoaded <-chan struct{}) {
 		dirs := usageledger.NewDirBook(n.home)
 		dirs.Temps, dirs.Sessions = temps, sessions
 		m.Sessions = sessions
-		if sessions && n.codices != nil {
+		if sessions && n.codexPool != nil {
 			m.LegacyCodex = n.legacyCodexHome()
 		}
 		go dirs.Run(ctx)

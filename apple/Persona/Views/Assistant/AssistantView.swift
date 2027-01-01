@@ -2,8 +2,8 @@ import BeautifulUI
 import PersonaAssistant
 #if os(iOS)
 import PersonaModuleAPI
-import PersonaWire
 #endif
+import PersonaWire
 import SwiftUI
 
 /// The Persona tab: one personal assistant (a Claude session in ~/.persona/assistant on the hub's machine) that can reach the

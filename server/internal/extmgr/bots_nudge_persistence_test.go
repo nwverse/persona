@@ -62,7 +62,7 @@ func newNudgePersistenceManager(t *testing.T, initial *int) (*Manager, *nudgePer
 	delay := 7
 	seed := FeishuBotSettings{
 		AppID: "cli_example", SecretEnc: secret, Domain: "lark",
-		Features:   BotFeatures{Main: true, Cards: true, Reports: true, Agents: true},
+		Features:   assistantwire.FeishuFeatures{Main: true, Cards: true, Reports: true, Agents: true},
 		Owner:      &BotOwner{OpenID: "ou_example", ChatID: "oc_owner", Name: "Example", At: time.Unix(100, 0).UTC()},
 		Pairing:    &botPairing{Code: "123456", Expires: time.Unix(200, 0).UTC(), Fails: 1},
 		TopicChats: []BotChat{{ChatID: "oc_topic", RequireOwnerMention: true}},

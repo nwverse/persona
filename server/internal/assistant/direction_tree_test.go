@@ -1075,7 +1075,7 @@ func TestCardStateChangedRefreshesTodoViewsAndDirectionTree(t *testing.T) {
 	// Direct show / tellApps / finished trigger both even without session byte changes.
 	ix := proto.Interaction{ID: "ix-direct", MachineID: "mac", SessionID: "s-parent", Kind: proto.IxPermission, ToolName: "Read", Delegating: true}
 	resetFlags()
-	e.s.show(ix)
+	e.s.ShowCard(ix)
 	checkArmed("show(delegating)", true)
 
 	resetFlags()

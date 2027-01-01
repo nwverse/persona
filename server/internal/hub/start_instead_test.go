@@ -32,9 +32,9 @@ func TestStartSessionSaysWhatTheEngineRanInstead(t *testing.T) {
 		}
 		return map[string]any{}, nil
 	})
-	h.fleet.mu.Lock()
-	m := h.byID["pbox"]
-	h.fleet.mu.Unlock()
+
+	m := h.reg().MachineByID("pbox")
+
 	m.mu.Lock()
 	m.info.EngineHosts = &proto.EngineChoice{Hosts: []string{proto.EnginePaseo}, Default: proto.EnginePaseo}
 	m.mu.Unlock()

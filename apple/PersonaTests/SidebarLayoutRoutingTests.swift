@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// The Sidebar layout's routes (#6332, docs/apple/ios.md「Sidebar layout」): every route in the app still sets
 /// `AppModel.selectedTab` (and `openChat` for an Agent's chat); the iPad's router lands each where the Separate layout's

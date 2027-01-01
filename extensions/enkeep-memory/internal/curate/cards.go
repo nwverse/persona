@@ -768,7 +768,7 @@ func (c *Curator) applyCard(key string, persons []string, out cardOutput, lineID
 			run.Counts["cards_conflicts"]++
 		}
 		if other := s.Entries[lineIDs[ol.Ends]]; other != nil && other.ID != line.ID && line.Part == entry.PartFact && other.Part == entry.PartFact {
-			if c.Invalidate(other.ID, line.ID, today, run.ID) == nil {
+			if c.supersede(other.ID, line.ID, today, run.ID) == nil && s.Entries[line.ID] != nil && s.Entries[line.ID].Live() {
 				run.Counts["cards_facts_ended"]++
 			}
 		}
@@ -1028,10 +1028,11 @@ func (c *Curator) cardPortraitSummary(key string, persons []string, text string,
 func (c *Curator) cardOverall(key string, persons []string, o cardOverall, lineIDs, keys map[string]string, run *store.Run) {
 	s := c.St.S
 	ref := func(x string) string {
-		if id := lineIDs[x]; id != "" {
-			return id
+		id := firstNonEmpty(lineIDs[x], keys[x])
+		if e := entryOrCold(s, id); e == nil || !e.Live() {
+			return ""
 		}
-		return keys[x]
+		return id
 	}
 	a := &entry.Entry{Facet: entry.People, Grain: entry.Abstract, Person: key, Part: entry.PartInferred, Type: "overall",
 		Text: strings.TrimSpace(o.Text), Default: strings.TrimSpace(o.Default), Inferred: true, Origin: entry.Behavior,
@@ -1053,7 +1054,9 @@ func (c *Curator) cardOverall(key string, persons []string, o cardOverall, lineI
 				sit[name] = append(sit[name], id)
 			}
 		}
-		a.Situations = append(a.Situations, name)
+		if len(sit[name]) > 0 {
+			a.Situations = append(a.Situations, name)
+		}
 	}
 	if a.Text == "" || cardTombstoned(s, persons, a.Text) {
 		return

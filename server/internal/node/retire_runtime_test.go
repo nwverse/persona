@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -111,14 +112,14 @@ func TestStopAndRetireClassifyNonHexRuntimeSessions(t *testing.T) {
 		id := tc.id
 		t.Run("stop/"+id, func(t *testing.T) {
 			_, err := nodeCall(t, n, "session.stop", map[string]any{"session_id": id})
-			if code, _ := refusalOf(t, err); code != noTerminal {
-				t.Fatalf("session.stop(%s) = code %q (err=%v), want %q", id, code, err, noTerminal)
+			if code, _ := refusalOf(t, err); code != termflow.NoTerminal {
+				t.Fatalf("session.stop(%s) = code %q (err=%v), want %q", id, code, err, termflow.NoTerminal)
 			}
 		})
 		t.Run("stop_retire/"+id, func(t *testing.T) {
 			_, err := nodeCall(t, n, "session.stop", map[string]any{"session_id": id, "retire": true})
-			if code, _ := refusalOf(t, err); code != notRetirable {
-				t.Fatalf("session.stop(retire=true, %s) = code %q (err=%v), want %q", id, code, err, notRetirable)
+			if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+				t.Fatalf("session.stop(retire=true, %s) = code %q (err=%v), want %q", id, code, err, termflow.NotRetirable)
 			}
 		})
 		t.Run("retire/"+id, func(t *testing.T) {
@@ -140,8 +141,8 @@ func TestStopAndRetireClassifyNonHexRuntimeSessions(t *testing.T) {
 				}
 				return
 			}
-			if code, _ := refusalOf(t, err); code != notRetirable {
-				t.Fatalf("session.retire(%s) = code %q (err=%v), want %q", id, code, err, notRetirable)
+			if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+				t.Fatalf("session.retire(%s) = code %q (err=%v), want %q", id, code, err, termflow.NotRetirable)
 			}
 		})
 	}
@@ -152,8 +153,8 @@ func TestStopAndRetireClassifyNonHexRuntimeSessions(t *testing.T) {
 
 	t.Run("runtime_assistant_refused_as_not_retirable", func(t *testing.T) {
 		_, err := nodeCall(t, n, "session.stop", map[string]any{"session_id": agyAsstID})
-		if code, _ := refusalOf(t, err); code != notRetirable || !strings.Contains(err.Error(), "assistant") {
-			t.Fatalf("session.stop(%s) = code %q (err=%v), want %q assistant refusal", agyAsstID, code, err, notRetirable)
+		if code, _ := refusalOf(t, err); code != termflow.NotRetirable || !strings.Contains(err.Error(), "assistant") {
+			t.Fatalf("session.stop(%s) = code %q (err=%v), want %q assistant refusal", agyAsstID, code, err, termflow.NotRetirable)
 		}
 	})
 
@@ -207,8 +208,8 @@ func TestRetireRuntimeSessionRefusesDeclaredTerminal(t *testing.T) {
 
 	if _, err := nodeCall(t, n, "session.retire", map[string]any{"session_id": id, "close_terminal": true}); err == nil {
 		t.Fatal("a runtime session declaring a terminal was retired")
-	} else if code, _ := refusalOf(t, err); code != notRetirable {
-		t.Fatalf("session.retire code = %q (err=%v), want %q", code, err, notRetirable)
+	} else if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+		t.Fatalf("session.retire code = %q (err=%v), want %q", code, err, termflow.NotRetirable)
 	}
 	if got := rt.got("session.close"); len(got) != 0 {
 		t.Fatalf("runtime session.close calls = %s, want none", got)
@@ -360,8 +361,8 @@ func TestRuntimeRetireRefusesHostPaneSnapshotLag(t *testing.T) {
 	seedLiveAgent(n, id, host.Agent{Agent: "paseo", PaneID: "w1:p1"})
 	if _, err := nodeCall(t, n, "session.retire", map[string]any{"session_id": id, "close_terminal": true}); err == nil {
 		t.Fatal("runtime session with a live host pane was retired")
-	} else if code, _ := refusalOf(t, err); code != notRetirable {
-		t.Fatalf("session.retire code = %q (err=%v), want %q", code, err, notRetirable)
+	} else if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+		t.Fatalf("session.retire code = %q (err=%v), want %q", code, err, termflow.NotRetirable)
 	}
 	if got := rt.got("session.close"); len(got) != 0 {
 		t.Fatalf("runtime session.close calls = %s, want none", got)
@@ -378,8 +379,8 @@ func TestRuntimeRetireRefusesHostPaneSnapshotLag(t *testing.T) {
 	conn.mu.Unlock()
 	if _, err := nodeCall(t, n, "session.retire", map[string]any{"session_id": id, "close_terminal": true}); err == nil {
 		t.Fatal("runtime session remembered in the host pane map was retired")
-	} else if code, _ := refusalOf(t, err); code != notRetirable {
-		t.Fatalf("remembered-pane retire code = %q (err=%v), want %q", code, err, notRetirable)
+	} else if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+		t.Fatalf("remembered-pane retire code = %q (err=%v), want %q", code, err, termflow.NotRetirable)
 	}
 	if got := rt.got("session.close"); len(got) != 0 {
 		t.Fatalf("remembered-pane session.close calls = %s, want none", got)
@@ -476,8 +477,8 @@ func TestStopResolvesUnlistedRuntimeSession(t *testing.T) {
 	}
 
 	_, err := nodeCall(t, n, "session.stop", map[string]any{"session_id": unlistedOwned})
-	if code, _ := refusalOf(t, err); code != noTerminal {
-		t.Fatalf("unlisted owned session.stop = code %q (err=%v), want %q", code, err, noTerminal)
+	if code, _ := refusalOf(t, err); code != termflow.NoTerminal {
+		t.Fatalf("unlisted owned session.stop = code %q (err=%v), want %q", code, err, termflow.NoTerminal)
 	}
 
 	// Now session.close on that claimed session reaches the runtime.

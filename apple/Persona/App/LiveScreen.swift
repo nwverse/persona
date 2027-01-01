@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// A Mac's live screen, as the core's pages ask for it (#14017): what the screen-share module provides through the

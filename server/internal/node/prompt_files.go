@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/promptcontent"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -31,7 +32,7 @@ func fileSelectionUnavailable(ctx context.Context) error {
 
 // These content refusals occur before delivery and require a new selection or a different execution context.
 func fileSelectionRefusal(ctx context.Context, messageKey string) error {
-	return refusal("file_unavailable", i18n.T(i18n.From(ctx), messageKey), map[string]any{"retryable": false})
+	return sessionexec.Refusal("file_unavailable", i18n.T(i18n.From(ctx), messageKey), map[string]any{"retryable": false})
 }
 
 // selectedFiles uses the same path guard as the file viewer, on the executing node, on every turn.
@@ -57,7 +58,7 @@ func (n *Node) selectedFiles(ctx context.Context, text, cwd, launcher, runtime s
 	n.mu.Lock()
 	machine := n.machineID
 	n.mu.Unlock()
-	base, _, err := n.statSafe(cwd)
+	base, _, err := n.pathGuard().StatSafe(cwd)
 	if err != nil {
 		return nil, fileSelectionUnavailable(ctx)
 	}
@@ -70,7 +71,7 @@ func (n *Node) selectedFiles(ctx context.Context, text, cwd, launcher, runtime s
 		if path == "" || strings.TrimSpace(ref.Path) != ref.Path {
 			return nil, fileSelectionUnavailable(ctx)
 		}
-		real, st, e := n.statSafe(path)
+		real, st, e := n.pathGuard().StatSafe(path)
 		if e != nil || !st.Mode().IsRegular() {
 			return nil, fileSelectionUnavailable(ctx)
 		}
@@ -172,8 +173,8 @@ func (n *Node) checkSessionFileCwd(ctx context.Context, id, cwd, text string, st
 	if filepath.Clean(cwd) == filepath.Clean(known) {
 		return nil
 	}
-	realCwd, _, err1 := n.statSafe(cwd)
-	realKnown, _, err2 := n.statSafe(known)
+	realCwd, _, err1 := n.pathGuard().StatSafe(cwd)
+	realKnown, _, err2 := n.pathGuard().StatSafe(known)
 	if err1 != nil || err2 != nil || realCwd != realKnown {
 		return fileSelectionUnavailable(ctx)
 	}

@@ -7,7 +7,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentdesc"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
-
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -31,7 +30,7 @@ func sameKind(h *runtimeConn) bool {
 // and declares caps.same_kind. nil otherwise: a terminal host, an engine runtime away, one the machine does not
 // enable, or one that takes a launcher it does not have as its default (shell_launcher: Cindy).
 func (n *Node) exclusiveRuntime(ctx context.Context) *runtimeConn {
-	if !n.hostEnabled(n.startKind(ctx)) {
+	if !n.hostEnabled(n.StartKind(ctx)) {
 		return nil
 	}
 	h := n.engineRuntime(ctx)
@@ -49,7 +48,7 @@ func (n *Node) runtimeOfIn(ctx context.Context, name string) *runtimeConn {
 	if launchers.AssistantPurpose(ctx) {
 		return n.assistantRuntime(name)
 	}
-	if name == n.startKind(ctx) && companionAgent(name) {
+	if name == n.StartKind(ctx) && companionAgent(name) {
 		runtimes := n.runtimes
 		if runtimes == nil {
 			return nil
@@ -113,7 +112,7 @@ func (n *Node) startRuntimeIn(ctx context.Context, name string) (*runtimeConn, s
 		}
 	}
 	h, model := n.startRuntime(name)
-	if kind := n.startKind(ctx); companionAgent(kind) && h != nil && h.id() != kind && h.traits().companionHost != kind {
+	if kind := n.StartKind(ctx); companionAgent(kind) && h != nil && h.id() != kind && h.traits().companionHost != kind {
 		return nil, ""
 	}
 	return h, model
@@ -128,7 +127,7 @@ func (n *Node) usesAgyPane(ctx context.Context, name, agentType string) bool {
 	if strings.HasPrefix(name, agyProfilePrefix) {
 		return false
 	}
-	kind, agent := n.startKind(ctx), n.launcherConfig().AgentKind(name, agentType)
+	kind, agent := n.StartKind(ctx), n.launcherConfig().AgentKind(name, agentType)
 	if launchers.AssistantPurpose(ctx) || (kind != proto.EngineHerdr && kind != proto.EngineHerdrCore) || !companionAgent(agent) {
 		return false
 	}

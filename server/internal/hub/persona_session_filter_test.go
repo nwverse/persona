@@ -81,7 +81,7 @@ func TestMachinePersonaSessionFilterRelaysByManagerAndChecksBroadcastOwnership(t
 	}
 	connectGuardManagerWith(t, srv.URL, assistantwire.AssistantID, tokenA, handlerFor(assistantwire.AssistantID))
 	connectGuardManagerWith(t, srv.URL, "m-0b0b0b", tokenB, handlerFor("m-0b0b0b"))
-	if _, err := h.moveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 
