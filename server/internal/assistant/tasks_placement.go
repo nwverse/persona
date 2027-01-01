@@ -540,6 +540,13 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			available, _, _ := s.models().AvailabilityOn(m.ID).Check(ctx, launcher)
 			bad = !available
 		}
+		// An explicitly named launcher is tried once despite a stale start/health record; only current
+		// sign-in, quota/setup problems stop before the real start. Automatic retries keep the old guard.
+		explicitLauncher := !t.autoRetrying &&
+			(resolved.Sources.Runtime == "explicit" || resolved.Sources.Channel == "explicit")
+		if bad && explicitLauncher && !r.BlocksExplicitStart() {
+			bad = false
+		}
 		if bad && !(retry && (r.Kind == models.ErrKindNotInTerminal || (!t.autoRetrying && r.Kind == models.ErrKindTerminalReview))) && !(t.autoRetrying && r.Kind == models.ErrKindTimeout) {
 			return "", "", i18n.Err("assistant-tasks.fixed_launcher_unhealthy", i18n.Args{
 				"machine": m.ID, "launcher": t.Launcher, "reason": r.Error,

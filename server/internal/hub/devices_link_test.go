@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -22,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/assignment"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -34,7 +34,7 @@ func TestConfiguredDevicesOwner(t *testing.T) {
 	requireEqual(t, h.devicesOwner(), assistantwire.AssistantID, "legacy machine carrier")
 	const owner = "devices-peer"
 	requireNoError(t, json.Unmarshal([]byte(`{"devices_owner":"devices-peer","machines":[{"id":"computer","kind":"local"}]}`), h.cfg))
-	requireEqual(t, h.machineOwner("computer"), owner, "unassigned machine ownership")
+	requireEqual(t, h.reg().MachineOwner("computer"), owner, "unassigned machine ownership")
 	requireEqual(t, newMachine(h, MachineConfig{ID: "computer"}).ownerOrCarrier(), owner, "unreported machine carrier")
 	requireEqual(t, h.relayOwner(nil), owner, "unassigned relay carrier")
 	requireEqual(t, h.defaultManager(context.Background()), assistantwire.AssistantID, "default assistant manager")
@@ -95,9 +95,9 @@ func TestDeviceRequestReplyKeepsLegacyWire(t *testing.T) {
 func TestDeviceRequestReleasesScope(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "box"})
-	h.fleet.mu.Lock()
-	h.byID[m.cfg.ID] = m
-	h.fleet.mu.Unlock()
+
+	h.reg().PutMachine(m.cfg.ID, m)
+
 	c := &busConn{}
 	request := devicewire.NodeCall{MachineID: m.cfg.ID, Method: assistantwire.MethodViewCheck, Request: "view-check"}
 	params, err := json.Marshal(request)
@@ -113,10 +113,9 @@ func TestDeviceRequestReleasesScope(t *testing.T) {
 	if raw, err := rpc.Marshal(out); err != nil || string(raw) != `{}` {
 		t.Fatalf("view check reply = %s, %v, want {}", raw, err)
 	}
-	h.devices.mu.Lock()
-	_, pending := h.devices.reqs[key]
-	_, ended := h.devices.reqEnded[key]
-	h.devices.mu.Unlock()
+
+	pending, ended := h.nodeRequestState(key)
+
 	if pending || ended {
 		t.Fatalf("view check left request state after replying: pending %v, ended before request %v", pending, ended)
 	}
@@ -134,7 +133,7 @@ func TestMachinesAreTheManagers(t *testing.T) {
 		m := mh.machines(t, tok)["box"]
 		return m.Online && m.Route != nil && m.Route.Via == "ssh" && m.HubID == hubA
 	})
-	if m := mh.h.machineByID("box"); m == nil || !m.managed {
+	if m := mh.h.reg().MachineByID("box"); m == nil || !m.managed {
 		t.Fatal("the hub's machine is not the manager's")
 	}
 
@@ -245,11 +244,11 @@ func TestTheHubShowsTheHandOverUntilTheManagerReports(t *testing.T) {
 	box := newMeshNode("uid-box", "box", "s1")
 	box.resident = true
 	box.sessions = append(box.sessions, proto.Session{MachineID: "box", SessionID: "old-archived", Archived: true})
-	_ = st.PutSetting(context.Background(), devicesWarmKey, map[string]any{"saved_at": time.Now(), "machines": map[string]any{
+	_ = st.PutSetting(context.Background(), registry.DevicesWarmKey, map[string]any{"saved_at": time.Now(), "machines": map[string]any{
 		"box": map[string]any{"info": proto.NodeInfo{Hostname: "box", Version: "test"}, "sessions": []proto.Session{{SessionID: "s1", Title: "旧的", Status: proto.StatusIdle}}}},
 		"engines": map[string]string{"box": proto.EngineHerdrCore}})
 	h.startDevices(context.Background())
-	m := h.machineByID("box")
+	m := h.reg().MachineByID("box")
 	if s := m.snapshot(); !s.Online || s.Hostname != "box" || len(m.sessionList()) != 1 || s.Engine != proto.EngineHerdrCore {
 		t.Fatalf("before the manager: %+v %v", s, m.sessionList())
 	}
@@ -278,7 +277,7 @@ func TestTheHubShowsTheHandOverUntilTheManagerReports(t *testing.T) {
 		t.Fatal("the call never went")
 	}
 	st.mu.Lock()
-	_, left := st.settings[devicesWarmKey]
+	_, left := st.settings[registry.DevicesWarmKey]
 	st.mu.Unlock()
 	if left {
 		t.Fatal("the hand-over was read, not taken")
@@ -290,33 +289,33 @@ func TestTheHubShowsTheHandOverUntilTheManagerReports(t *testing.T) {
 		archived, found := m.session("old-archived")
 		return m.snapshot().Online && ok && live.Title == "task s1" && found && archived.Archived && len(m.keptSessions()) == 1
 	})
-	h.saveDevicesWarm(context.Background())
+	h.reg().SaveDevicesWarm(context.Background())
 	next := newTestHub(t)
 	next.store = st
 	next.cfg.Machines = h.cfg.Machines
 	next.startDevices(context.Background())
 	// One row in its list; sessionList, the manager's whole list, has the archived row too.
-	if s := next.machineByID("box").snapshot(); !s.Online || s.Hostname != "box" || len(next.machineByID("box").keptSessions()) != 1 ||
-		len(next.machineByID("box").sessionList()) != 2 {
+	if s := next.reg().MachineByID("box").snapshot(); !s.Online || s.Hostname != "box" || len(next.reg().MachineByID("box").keptSessions()) != 1 ||
+		len(next.reg().MachineByID("box").sessionList()) != 2 {
 		t.Fatalf("the next hub process: %+v", s)
 	}
-	if s, ok := next.machineByID("box").session("old-archived"); !ok || !s.Archived {
+	if s, ok := next.reg().MachineByID("box").session("old-archived"); !ok || !s.Archived {
 		t.Fatalf("the next hub process lost the archived rows: %v %+v", ok, s)
 	}
 	// It stops again before its manager reported: what it still shows from the hand-over is handed on.
-	next.saveDevicesWarm(context.Background())
+	next.reg().SaveDevicesWarm(context.Background())
 	third := newTestHub(t)
 	third.store = st
 	third.cfg.Machines = h.cfg.Machines
 	third.startDevices(context.Background())
-	if s := third.machineByID("box").snapshot(); !s.Online || len(third.machineByID("box").keptSessions()) != 1 {
+	if s := third.reg().MachineByID("box").snapshot(); !s.Online || len(third.reg().MachineByID("box").keptSessions()) != 1 {
 		t.Fatalf("a second quick restart: %+v", s)
 	}
-	if _, ok := third.machineByID("box").session("old-archived"); !ok {
+	if _, ok := third.reg().MachineByID("box").session("old-archived"); !ok {
 		t.Fatal("a second quick restart lost the archived rows")
 	}
 	// ... with the first hand-over's deadline, not a new one: restarts in a row do not keep it shown for ever.
-	nm, tm := next.machineByID("box"), third.machineByID("box")
+	nm, tm := next.reg().MachineByID("box"), third.reg().MachineByID("box")
 	nm.mu.Lock()
 	first := nm.warmUntil
 	nm.mu.Unlock()
@@ -380,8 +379,8 @@ func TestSelfSettingsBlocksClaudeDirsThroughTheManager(t *testing.T) {
 	box.resident = true
 	mh := startTestHub(t, hubA, "Dev", []MachineConfig{{ID: "box", Name: "Box", Kind: "ssh"}}, []*meshNode{box})
 	h := mh.h
-	eventually(t, 10*time.Second, "box online", func() bool { m := h.machineByID("box"); return m != nil && m.isOnline() })
-	m := h.machineByID("box")
+	eventually(t, 10*time.Second, "box online", func() bool { m := h.reg().MachineByID("box"); return m != nil && m.isOnline() })
+	m := h.reg().MachineByID("box")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	run := func(args string) string {
@@ -436,7 +435,7 @@ func TestASendCutShortIsUnknown(t *testing.T) {
 	t.Cleanup(func() { close(typing) })
 	tok, _ := mh.deviceToken(t, roleFull)
 	eventually(t, 10*time.Second, "box online", func() bool { return mh.machines(t, tok)["box"].Online })
-	m := mh.h.machineByID("box")
+	m := mh.h.reg().MachineByID("box")
 
 	// The time runs out: the manager gives up a moment before the hub and says so (devicewire.CodeDeadline).
 	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
@@ -530,7 +529,7 @@ func TestAWarmMachineIsNotConnectedYet(t *testing.T) {
 	report(devicewire.State{Machine: proto.Machine{Online: true}, Connected: true, WarmUntil: time.Now().Add(time.Minute)})
 	connection := func() updateprogram.NodeConnection { n, _ := (hubActivity{h}).NodeConnection("box"); return n }
 	away, back := updateprogram.NewNodeConnection("box", kindSSH, false), updateprogram.NewNodeConnection("box", kindSSH, true)
-	m := h.machineByID("box")
+	m := h.reg().MachineByID("box")
 	if !m.snapshot().Online {
 		t.Fatal("the apps see a warm machine as before the restart")
 	}
@@ -575,7 +574,7 @@ func TestAManagersViewIsItsOwnReport(t *testing.T) {
 	h.cfg.Machines = []MachineConfig{{ID: "ma", Name: "ma", Kind: "local"}, {ID: "mb", Name: "mb", Kind: "local"}}
 	a := connectGuardManager(t, h, srv.URL, assistantwire.AssistantID, nodeAnswers)
 	b := connectGuardManager(t, h, srv.URL, "m-0b0b0b", nodeAnswers)
-	if _, err := h.moveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}})
@@ -618,7 +617,7 @@ func TestAManagersViewIsItsOwnReport(t *testing.T) {
 		t.Fatal("no carrier connection")
 	}
 	_ = c.ws.CloseNow()
-	eventually(t, 5*time.Second, "the carrier gone", func() bool { return !h.devicesUp() && !h.localMachine("ma").reachable() })
+	eventually(t, 5*time.Second, "the carrier gone", func() bool { return !h.devicesUp() && !h.reg().MachineByID("ma").reachable() })
 	if v := listOf(b); !v.Complete || !reaches(v, "mb") || !h.devicesUpFor("m-0b0b0b") {
 		t.Fatalf("B's list while the carrier is away: %+v", v)
 	}
@@ -630,7 +629,7 @@ func TestNoWaitForAMachineNobodyIsKnownToCarry(t *testing.T) {
 	h := newTestHub(t)
 	h.cfg.Machines = []MachineConfig{{ID: "own", Name: "Own", Kind: "local", OwnerRequired: true}}
 	h.startDevices(context.Background()) // the start's window is open, nobody has reported
-	m := h.machineByID("own")
+	m := h.reg().MachineByID("own")
 	if o := m.ownerOrCarrier(); o != assignment.Unavailable {
 		t.Fatalf("own's manager: %q", o)
 	}
@@ -652,22 +651,17 @@ func TestAGoneConnectionDoesNotForgetTheNewOnesUp(t *testing.T) {
 	const b = "m-0b0b0b"
 	h.devicesConnected(b)
 	h.applyDeviceStatesFrom(b, devicewire.States{})
-	d := &h.devices
-	d.mu.Lock()
-	conns := d.conns[b]
-	d.mu.Unlock()
+	conns := h.reg().Conns(b)
 	// The next connection's handshake and report land before the old one's end is handled.
 	h.devicesConnected(b)
 	h.applyDeviceStatesFrom(b, devicewire.States{})
-	h.upGone(b, conns)
+	h.reg().UpGone(b, conns, h.busConnOf(b) != nil)
 	if !h.devicesUpFor(b) {
 		t.Fatal("the new connection's up state went with the old connection")
 	}
 	// Nothing newer: the end forgets it, and a call waits for a new connection (the start's window) or fails.
-	d.mu.Lock()
-	conns = d.conns[b]
-	d.mu.Unlock()
-	h.upGone(b, conns)
+	conns = h.reg().Conns(b)
+	h.reg().UpGone(b, conns, h.busConnOf(b) != nil)
 	if h.devicesUpFor(b) {
 		t.Fatal("the up state outlived its connection")
 	}
@@ -679,7 +673,7 @@ func TestAReportAfterLeavingTheRosterIsNotUp(t *testing.T) {
 	h := newTestHub(t)
 	h.cfg.Machines = []MachineConfig{{ID: "box", Name: "Box", Kind: "ssh"}}
 	h.startDevices(context.Background())
-	h.forgetMachineEntries("m-0b0b0b") // removed from the roster
+	h.reg().ForgetMachineEntries("m-0b0b0b") // removed from the roster
 	h.applyDeviceStatesFrom("m-0b0b0b", devicewire.States{})
 	if h.devicesUpFor("m-0b0b0b") {
 		t.Fatal("a manager that left the roster is up")
@@ -701,12 +695,12 @@ func TestACallToAnotherManagersWarmMachineWaitsForIt(t *testing.T) {
 	if err := store.PutSetting(ctx, "managers.machines", map[string]string{"mb": "m-0b0b0b"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.PutSetting(ctx, devicesWarmKey, map[string]any{"saved_at": time.Now(), "machines": map[string]any{
+	if err := store.PutSetting(ctx, registry.DevicesWarmKey, map[string]any{"saved_at": time.Now(), "machines": map[string]any{
 		"mb": map[string]any{"info": proto.NodeInfo{Hostname: "mb", Version: "test"}, "sessions": []proto.Session{}}}}); err != nil {
 		t.Fatal(err)
 	}
 	h.startDevices(ctx)
-	m := h.localMachine("mb")
+	m := h.reg().MachineByID("mb")
 	if m == nil || m.ownerOrCarrier() != "m-0b0b0b" || !m.snapshot().Online {
 		t.Fatalf("mb before its manager: %+v", m)
 	}
@@ -891,21 +885,21 @@ func TestReplacedManagerDeviceReport(t *testing.T) {
 		t.Fatal(err)
 	}
 	busEvents[devicewire.EventState](h, current, report)
-	m := h.machineByID("box")
+	m := h.reg().MachineByID("box")
 	if m == nil || m.portStreams() == nil {
 		t.Fatal("new connection did not install the machine")
 	}
 	mux := m.portStreams()
 	close(release)
 	<-done
-	if h.machineByID("box") != m || m.portStreams() != mux || mux.Open("probe") != nil {
+	if h.reg().MachineByID("box") != m || m.portStreams() != mux || mux.Open("probe") != nil {
 		t.Fatal("a late empty report removed the reconnected machine or closed its streams")
 	}
 }
 
 func TestReconnectedMachineSurvivesDelayedDisconnect(t *testing.T) {
 	checkDelayedDeviceCleanup(t, func(h *Hub) {
-		h.devicesGone(devicesOwner, h.deviceGeneration(devicesOwner))
+		h.reg().DevicesGone(devicesOwner, h.reg().DeviceGeneration(devicesOwner), h)
 	})
 }
 
@@ -934,7 +928,7 @@ func TestDelayedCleanupWaitingOnLiveState(t *testing.T) {
 		}()
 		cleanup := <-id
 		waitFor(t, "old cleanup waiting on live state", func() bool { return goroutineWaitsOnLockIn(cleanup, "connectionEnded") })
-		h.beginDeviceConnection(devicesOwner, 2)
+		h.reg().BeginDeviceConnection(devicesOwner, 2)
 		h.deltas = map[[2]string]string{key: "new text"}
 	}()
 	receiveWithin(t, done, time.Second, "old cleanup")
@@ -953,7 +947,7 @@ func checkDelayedDeviceCleanup(t *testing.T, cleanup func(*Hub)) {
 	h.devicesConnected(devicesOwner)
 	h.applyDeviceStates(st)
 	// The old report or disconnect has detached its mux and is still closing it.
-	first := h.machineByID("first").portStreams()
+	first := h.reg().MachineByID("first").portStreams()
 	if err := first.Open("old"); err != nil {
 		t.Fatal(err)
 	}
@@ -976,7 +970,7 @@ func checkDelayedDeviceCleanup(t *testing.T, cleanup func(*Hub)) {
 	}
 	h.devicesConnected(devicesOwner)
 	h.applyDeviceStates(st)
-	m := h.machineByID("second")
+	m := h.reg().MachineByID("second")
 	mux := m.portStreams()
 	key := [2]string{"second", "chat"}
 	h.mu.Lock()

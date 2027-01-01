@@ -153,8 +153,8 @@ func (a sharingHost) GatewayRoutingStore() httpauth.ShareRoutingStore {
 
 func (a sharingHost) ShareMachineState(id string) (bool, bool, string) {
 	h := a.h
-	m := h.localMachine(id)
-	owner := h.machineOwner(id)
+	m := h.reg().MachineByID(id)
+	owner := h.reg().MachineOwner(id)
 	if m == nil {
 		return false, false, owner
 	}
@@ -180,7 +180,7 @@ func (a sharingHost) IsAssistantSession(machine, session string) bool {
 	if a.h.isMainOn(machine, session) {
 		return true
 	}
-	m := a.h.localMachine(machine)
+	m := a.h.reg().MachineByID(machine)
 	if m == nil {
 		return false
 	}
@@ -232,13 +232,13 @@ func (a sharingHost) BusIdentities(ctx context.Context) ([]db.BusIdentity, error
 }
 
 func (a sharingHost) LocalMachine(id string) publicshare.MachineView {
-	if m := a.h.localMachine(id); m != nil {
+	if m := a.h.reg().MachineByID(id); m != nil {
 		return machineView{m}
 	}
 	return nil
 }
 func (a sharingHost) MachinesNow() []publicshare.MachineView {
-	ms := a.h.machinesNow()
+	ms := a.h.reg().MachinesNow()
 	out := make([]publicshare.MachineView, 0, len(ms))
 	for _, m := range ms {
 		out = append(out, machineView{m})
@@ -253,7 +253,7 @@ func (a sharingHost) AdminMachines() []publicshare.AdminMachineView {
 	}
 	return out
 }
-func (a sharingHost) MachineOwner(mid string) string { return a.h.machineOwner(mid) }
+func (a sharingHost) MachineOwner(mid string) string { return a.h.reg().MachineOwner(mid) }
 func (a sharingHost) FetchManagerInventory(ctx context.Context, managerID, adminHash, machineID string, includeShares bool) (publicshare.InventoryResponse, bool) {
 	inv, ok := a.h.fetchManagerSharingInventory(ctx, managerID, adminHash, machineID, includeShares)
 	if !ok {

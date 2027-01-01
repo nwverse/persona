@@ -36,7 +36,7 @@ func TestBrowserAnnotationTargetsAndReceipts(t *testing.T) {
 		}
 		return map[string]bool{"ok": true, "queued": p.Session == "queued"}, nil
 	})
-	m := h.byID["box"]
+	m := h.reg().MachineByID("box")
 	var prepares, spokes atomic.Int32
 	h.bus.idents = &memIdents{}
 	busMux := http.NewServeMux()

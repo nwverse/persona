@@ -97,7 +97,7 @@ func newRelayOwnerTestEnv(t *testing.T, storeOverride busStore, payload string) 
 		wsConnections: map[*client]struct{}{},
 		clients:       map[*client]struct{}{},
 	}
-	h.devices.kept = map[string]string{"m1": "mgr-old"}
+	h.restoreKeepers(map[string]string{"m1": "mgr-old"})
 	h.mesh.view.Store(federation.NewTopologyView("hub-center", map[string]*federation.ViewHub{
 		"hub-member": {Rec: &federation.Record{Name: "Member"}, Reachable: true, Hops: 1, Next: "hub-member"},
 	}))
@@ -159,9 +159,8 @@ func TestRelayThroughHubRejectsStaleManagerAfterMove(t *testing.T) {
 		t.Fatal("timed out waiting for openThroughHub to start")
 	}
 
-	env.h.devices.mu.Lock()
-	env.h.devices.kept["m1"] = "mgr-new"
-	env.h.devices.mu.Unlock()
+	env.h.restoreKeepers(map[string]string{"m1": "mgr-new"})
+
 	env.h.cutRelays("", "m1")
 
 	close(env.releaseOpen)

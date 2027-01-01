@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 	"github.com/nwverse/persona/server/internal/hub/push"
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/webpush"
@@ -336,34 +337,29 @@ func TestDevelopmentPauseDefersTimedBackgroundWriters(t *testing.T) {
 	})
 
 	t.Run("machine entries", func(t *testing.T) {
-		prev := machineEntriesDelay
-		machineEntriesDelay = 10 * time.Millisecond
-		defer func() { machineEntriesDelay = prev }()
-
 		h := newTestHub(t)
 		store := &bgWriteStore{meshStore: newMeshStore()}
 		h.store = store
-		h.devices.mu.Lock()
-		h.devices.keptRead = true
-		h.devices.reportedRead = true
-		h.devices.reported = reportedMachines{"assistant": {"m1": {Cfg: json.RawMessage(`{"id":"m1"}`)}}}
-		h.devices.mu.Unlock()
+
+		h.restoreKeepers(nil)
+		h.reg().SetReportedRead(true)
+		h.reg().ReplaceReported(registry.ReportedMachines{"assistant": {"m1": {Cfg: json.RawMessage(`{"id":"m1"}`)}}}, h.reg().ReportedReadState())
+
 		ctx := context.Background()
 		if err := h.quiesce.pause(ctx); err != nil {
 			t.Fatal(err)
 		}
-		h.machineEntriesChanged()
+		h.reg().MachineEntriesChanged()
 		waitFor(t, "the machine entries write deferred while paused", func() bool {
-			h.devices.mu.Lock()
-			defer h.devices.mu.Unlock()
-			return h.devices.reportedDeferred
+
+			return h.reg().ReportedDeferredFlag()
 		})
-		if store.settingWrites(machineEntriesKey) != 0 {
+		if store.settingWrites(registry.MachineEntriesKey) != 0 {
 			t.Fatal("machine entries wrote to store while paused")
 		}
 		h.resumeDevelopmentWriters()
 		waitFor(t, "deferred machine entries written after resume", func() bool {
-			return store.settingWrites(machineEntriesKey) >= 1
+			return store.settingWrites(registry.MachineEntriesKey) >= 1
 		})
 	})
 

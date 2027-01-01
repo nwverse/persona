@@ -154,7 +154,7 @@ func downloadFixture(t *testing.T, f *downloadNode) (*Hub, *http.ServeMux) {
 	t.Helper()
 	h := newTestHub(t)
 	f.m = newMachine(h, MachineConfig{ID: "m1", Name: "box"})
-	h.byID["m1"] = f.m
+	h.reg().PutMachine("m1", f.m)
 	f.connect()
 	t.Cleanup(f.drop)
 	mux := http.NewServeMux()

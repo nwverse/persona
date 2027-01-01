@@ -65,7 +65,7 @@ func (h *Hub) pairConnector(ctx context.Context, pairLink, id, address, proxyURL
 	if h.isMachineRevoked(wireids.MachineID(id), "") {
 		return "", "", errors.New("machine is revoked")
 	}
-	owner := h.machineOwner(id)
+	owner := h.reg().MachineOwner(id)
 	_ = h.waitDevicesFor(ctx, owner) // the hub just started: its manager is on its way
 	out, err := buswire.Call(ctx, h.managerCaller(owner), devicewire.PairConnectorMethod, devicewire.PairConnector{
 		Link: pairLink, MachineID: id, Address: address, Proxy: proxyURL,

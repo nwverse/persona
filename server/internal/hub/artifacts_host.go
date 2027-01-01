@@ -115,7 +115,7 @@ func (a artifactHost) MachineDisplay(machineID, sessionID, machineName, sessionT
 	if a.h == nil || machineID == "" {
 		return machineName, sessionTitle
 	}
-	if m := a.h.localMachine(machineID); m != nil {
+	if m := a.h.reg().MachineByID(machineID); m != nil {
 		if name := strings.TrimSpace(m.name()); name != "" {
 			machineName = name
 		}

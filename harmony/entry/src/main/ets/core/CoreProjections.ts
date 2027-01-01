@@ -16,11 +16,11 @@ export interface CoreProjectionHooks {
   coreProjectTriage?: (input: string) => string;
   /** Optional host replay. Empty string signals failure, not an empty sidebar. */
   coreProjectSidebarChats?: (input: string) => string;
-  /** Optional replay only. Empty string means unavailable, while '[]' is a successful search. */
+  /** Optional local ranking. Empty string is failure, not a successful search with no hits. */
   coreProjectSessionSearch?: (input: string) => string;
   /** Optional per-item replay. An empty string signals failure, not an item with no fields. */
   coreProjectChatSearch?: (input: string) => string;
-  /** Replay only. An absent hook or empty string leaves the existing Inbox reader in control. */
+  /** The section bar can consume this projection after client-specific filtering. */
   coreProjectInbox?: (input: string) => string;
   coreProjectAnswer?: (input: string) => string;
   coreDisplayAnswer?: (label: string) => string;

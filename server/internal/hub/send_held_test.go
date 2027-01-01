@@ -114,9 +114,9 @@ func holdHub(t *testing.T, row proto.Session) (*Hub, *Machine, *holdManager) {
 			Error: "Will send when Studio Mac is back"}})
 		return nil, &rpc.Error{Code: devicewire.CodeHeld, Message: "Will send when Studio Mac is back", Data: data}
 	})
-	h.devices.mu.Lock()
-	h.devices.upOpen = map[string]bool{devicesOwner: true}
-	h.devices.mu.Unlock()
+
+	h.reg().ReplaceUpOpen(map[string]bool{devicesOwner: true})
+
 	return h, m, k
 }
 

@@ -281,7 +281,8 @@ func TestAdmissionQueueTimedOutRetryIsGivenUp(t *testing.T) {
 	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "reason": "再试一次"})
 	out, err := s.runTool(context.Background(), "server", "conv1", "task_retry", raw)
 	mustDo(t, err)
-	if !strings.Contains(out, "retry 2 of") {
+	// Manual task_retry receipts count the start identity but do not show the automatic remedy cap.
+	if !strings.Contains(out, "retry 2") || strings.Contains(out, "of 3") {
 		t.Fatalf("the second task_retry: %q", out)
 	}
 	waitFor(t, "the failed task reopened and queued again", func() bool {

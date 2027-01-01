@@ -81,8 +81,11 @@ fun agentViewedSessions(
     pending: Flow<List<Interaction>>,
     mutes: Flow<persona.core.contracts.api.HubPreferenceSet>,
 ): Flow<List<Session>> = combine(sessions, pending, mutes) { list, cards, muted ->
-    withAgentViews(list, cards) { s ->
+    val viewed = withAgentViews(list, cards) { s ->
         val path = s.key.path
         path in muted.sessions || (path !in muted.allowed && s.spaceName?.let { "${s.machineId}/$it" } in muted.spaces)
     }
+    // This is the last boundary that can distinguish an old hub from a manager-supplied view.
+    if (ProjectionAdapters.enabled) ProjectionAdapters.needsYou(list, cards, muted, viewed)
+    viewed
 }

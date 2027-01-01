@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/organize"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
@@ -28,7 +29,12 @@ import (
 // dealt with them, answers the /api/v1/inbox… routes the hub relays, and tells the apps {"type":"inbox"} (through the
 // hub, assistantwire.EventInboxChanged) when the list changes.
 
-const ()
+// Names used by the assistant's Inbox consumers.
+const (
+	TwinFirst    = "first"
+	TwinNever    = "never"
+	FolderByUser = "user"
+)
 
 // Item kinds; mail's is package record's.
 const (
@@ -51,6 +57,9 @@ const (
 	LarkThreadThread = "thread"
 )
 
+// InboxMergeRef is the wire shape kept in assistantwire.
+type InboxMergeRef = assistantwire.InboxMergeRef
+
 // MailAddress is a mail's sender or recipient.
 type MailAddress = assistantwire.MailAddress
 
@@ -59,24 +68,23 @@ type MailAddress = assistantwire.MailAddress
 // leaves with the flow that uses it (#43790).
 type inboxBook struct {
 	*ledger.Book
+	organizer             *organize.Organizer
 	timings               inboxreconcile.Sessions
-	larkAccount           atomic.Int64    // lark.account (InboxConfig.LarkAccount); zero is primary account 1
-	scopes                inboxScopeCache // the extensions' scopes and what each covers, as last read (inbox_scope.go)
-	triaging              sync.Mutex      // one triage pass at a time (inbox_triage.go)
-	titling               sync.WaitGroup  // merged rows' titles being written (inbox_merge_title.go; tests wait for it)
-	handing               sync.Mutex      // one judge / agent pass at a time (inbox_agent.go)
-	handAgain             atomic.Bool     // a pass is asked for: the goroutine holding handing runs it (handInbox)
-	passHook, trHook      func()          // tests: pass start; translation pause before commit
-	waitHook              func()          // tests: replaces the poll sleep while suggestFrom waits for startup
-	workbenchDraftHook    func()          // tests: runs after Workbench generation and before its card item is reloaded
-	onDemandDraftSaveHook func()          // tests: runs after an on-demand draft save attempt, before its failure tombstone
-	translating           sync.Mutex      // one translation pass at a time (inbox_collect.go)
-	replies               sync.Map        // item id -> *inboxReply: replies to one item, one at a time (inbox_triage.go)
-	handingOff            sync.Map        // item id -> *sync.Mutex: hand-offs of one item, one at a time (inbox_handoff.go)
-	botHandoff            sync.Mutex      // one pass forwarding explicit owner bot mentions to the main conversation
-	telling               sync.Map        // item id -> *sync.Mutex: deliveries to one item's conversation, one at a time (deliverNotes)
-	foldering             sync.Mutex      // one folder pass at a time
-	cardSends             cardLocks       // a message card's id → the lock its "Send" holds (sendFromCard)
+	larkAccount           atomic.Int64   // lark.account (InboxConfig.LarkAccount); zero is primary account 1
+	triaging              sync.Mutex     // one triage pass at a time (inbox_triage.go)
+	arranging             sync.WaitGroup // background folder passes and merged titles
+	handing               sync.Mutex     // one judge / agent pass at a time (inbox_agent.go)
+	handAgain             atomic.Bool    // a pass is asked for: the goroutine holding handing runs it (handInbox)
+	passHook, trHook      func()         // tests: pass start; translation pause before commit
+	waitHook              func()         // tests: replaces the poll sleep while suggestFrom waits for startup
+	workbenchDraftHook    func()         // tests: runs after Workbench generation and before its card item is reloaded
+	onDemandDraftSaveHook func()         // tests: runs after an on-demand draft save attempt, before its failure tombstone
+	translating           sync.Mutex     // one translation pass at a time (inbox_collect.go)
+	replies               sync.Map       // item id -> *inboxReply: replies to one item, one at a time (inbox_triage.go)
+	handingOff            sync.Map       // item id -> *sync.Mutex: hand-offs of one item, one at a time (inbox_handoff.go)
+	botHandoff            sync.Mutex     // one pass forwarding explicit owner bot mentions to the main conversation
+	telling               sync.Map       // item id -> *sync.Mutex: deliveries to one item's conversation, one at a time (deliverNotes)
+	cardSends             cardLocks      // a message card's id → the lock its "Send" holds (sendFromCard)
 	// translation is the translation component (internal/assistant/inboxtranslate), with the translations made and the
 	// replies being translated: inboxtranslate() reads it and makes it at its first use (inbox_hub.go).
 	translation atomic.Pointer[inboxtranslate.Component]
@@ -126,6 +134,7 @@ func (b *inboxBook) assemble(host inboxHost) {
 	}
 	b.Book = ledger.New(host, host, host, &b.hardBrakes, new(taskapp.MainHandoffTitleState), host, host)
 	b.Book.SetThreadTargets(host)
+	b.organizer = organize.New(b.Book, organizerHost{host.s}, inboxVisGate(host.s), errInboxUnavailable)
 	b.externalWake = make(chan struct{}, 1)
 	sh := sourceHost{Base: host.s, s: host.s, b: b}
 	b.sources = source.NewDesk(b.Book, sh, source.ExtensionRules(func() any { return host.s.ext })).

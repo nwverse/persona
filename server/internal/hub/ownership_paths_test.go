@@ -66,12 +66,12 @@ func pathsHub(t *testing.T, answerA, answerB func(string, json.RawMessage) (any,
 	h.cfg.Machines = []MachineConfig{{ID: "ma", Name: "ma", Kind: "local"}, {ID: "mb", Name: "mb", Kind: "local"}}
 	a := connectGuardManager(t, h, srv.URL, assistantwire.AssistantID, answerA)
 	b := connectGuardManager(t, h, srv.URL, "m-0b0b0b", answerB)
-	if _, err := h.moveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}})
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"}})
-	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.localMachine("ma") != nil && h.localMachine("mb") != nil })
+	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.reg().MachineByID("ma") != nil && h.reg().MachineByID("mb") != nil })
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "ma", Sessions: []proto.Session{{MachineID: "ma", SessionID: "s3", Title: "A's work"}}})
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "mb", Sessions: []proto.Session{{MachineID: "mb", SessionID: "b1"}}})
 	return h, a, b
@@ -226,12 +226,12 @@ func TestALinkRelayFollowsItsMachine(t *testing.T) {
 	}
 
 	// Moved away: cut, and the link comes back to the new manager.
-	if _, err := h.moveMachine(context.Background(), "laptop", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "laptop", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	lc := dialLink()
 	spliced(lc)
-	if _, err := h.moveMachine(context.Background(), "laptop", devicesOwner); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "laptop", devicesOwner); err != nil {
 		t.Fatal(err)
 	}
 	if code := cutWith(lc); code != websocket.StatusTryAgainLater {
@@ -241,7 +241,7 @@ func TestALinkRelayFollowsItsMachine(t *testing.T) {
 	eventually(t, 5*time.Second, "the link at the new manager", func() bool { return strings.Contains(a.log(), devicewire.MethodAccept) })
 
 	// Revoked: every relay it has is cut.
-	if _, err := h.moveMachine(context.Background(), "laptop", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "laptop", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	lc = dialLink()
@@ -345,12 +345,12 @@ func TestTheHubAsksTheMachinesManager(t *testing.T) {
 	if !strings.Contains(a.log(), devicewire.MethodUpdateNodes) || !strings.Contains(b.log(), devicewire.MethodUpdateNodes) {
 		t.Fatal("each manager redeploys its own machines")
 	}
-	if got := h.localMachine("mb").claudeDirsState(context.Background()).Blocked; !slices.Equal(got, []string{"b-blocked"}) ||
+	if got := h.reg().MachineByID("mb").claudeDirsState(context.Background()).Blocked; !slices.Equal(got, []string{"b-blocked"}) ||
 		strings.Contains(a.log(), "claude-dirs") {
 		t.Fatalf("mb's claude dirs: %v", got)
 	}
 	addCfgMachines(h, MachineConfig{ID: "svc", Name: "svc", Kind: kindService})
-	if _, err := h.moveMachine(context.Background(), "svc", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "svc", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	_, _, _ = h.pairConnector(context.Background(), "link", "svc", "addr", "")
@@ -371,11 +371,11 @@ func TestTheHubAsksTheMachinesManager(t *testing.T) {
 func TestOwnershipRacesAndLeftovers(t *testing.T) {
 	h, a, b := pathsHub(t, answerWho("a"), answerWho("b"))
 	var who map[string]any
-	err := h.localMachine("ma").call(withCaller(context.Background(), "m-0b0b0b"), "panes.list", map[string]any{}, &who)
+	err := h.reg().MachineByID("ma").call(withCaller(context.Background(), "m-0b0b0b"), "panes.list", map[string]any{}, &who)
 	if rpcCode(err) != devicewire.CodeNoDevice || strings.Contains(a.log(), "panes.list") {
 		t.Fatalf("a call B checked before ma was A's: %v %v", who, err)
 	}
-	if err := h.localMachine("mb").call(withCaller(context.Background(), "m-0b0b0b"), "panes.list", map[string]any{}, &who); err != nil || who["who"] != "b" {
+	if err := h.reg().MachineByID("mb").call(withCaller(context.Background(), "m-0b0b0b"), "panes.list", map[string]any{}, &who); err != nil || who["who"] != "b" {
 		t.Fatalf("B on its own machine: %v %v", who, err)
 	}
 
@@ -391,8 +391,8 @@ func TestOwnershipRacesAndLeftovers(t *testing.T) {
 		t.Fatal("A's request_end did not end its request")
 	}
 
-	_ = h.devices.owners.Transfer(context.Background(), nil, "gone", "m-0b0b0b", "")
-	if o := h.machineOwner("gone"); o != devicesOwner {
+	h.restoreOwner("gone", "m-0b0b0b")
+	if o := h.reg().MachineOwner("gone"); o != devicesOwner {
 		t.Fatalf("a machine hub.json no longer has is %s's", o)
 	}
 	_ = b
@@ -420,13 +420,13 @@ func TestEachManagersHelloHasItsOwnMutes(t *testing.T) {
 // the other moves in both hellos, and each manager is told (manager.updated).
 func TestEachManagersHelloPlacesItOnItsOwnMachines(t *testing.T) {
 	h, a, b := pathsHub(t, quiet, quiet)
-	d := &h.devices
-	d.mu.Lock()
-	for i := range d.entries {
-		d.entries[i].Launchers = []assistantwire.ConfiguredLauncher{{Launcher: proto.Launcher{Name: "work-" + d.entries[i].ID}}}
+	for _, mc := range h.reg().StagedEntries() {
+		id := mc.ID
+		h.reg().EditConfigEntry(id, func(entry *MachineConfig) {
+			entry.Launchers = []assistantwire.ConfiguredLauncher{{Launcher: proto.Launcher{Name: "work-" + id}}}
+		})
 	}
-	d.mu.Unlock()
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		m.mu.Lock()
 		m.cfg.Launchers = []assistantwire.ConfiguredLauncher{{Launcher: proto.Launcher{Name: "work-" + m.cfg.ID}}}
 		m.mu.Unlock()
@@ -455,7 +455,7 @@ func TestEachManagersHelloPlacesItOnItsOwnMachines(t *testing.T) {
 	check(assistantwire.AssistantID, []string{"ma"}, "ma") // the last answer each was sent, as it is now
 	check("m-0b0b0b", []string{"mb"}, "mb")
 	heardA, heardB := heard(a, assistantwire.EventUpdated), heard(b, assistantwire.EventUpdated)
-	if _, err := h.moveMachine(context.Background(), "mb", assistantwire.AssistantID); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", assistantwire.AssistantID); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, 5*time.Second, "both told", func() bool { return heardA() != "" && heardB() != "" })
@@ -472,10 +472,9 @@ func TestOwnsRefRejectsOtherManagersKeptMachineAndConversationWithoutAssign(t *t
 	h := newTestHub(t)
 	h.bus.idents = &memIdents{}
 	h.cfg.Machines = []MachineConfig{{ID: "ma", Name: "ma", Kind: "local"}}
-	h.devices.mu.Lock()
-	h.devices.kept = map[string]string{"mb": "m-0b0b0b"}
-	h.devices.keptRead = true
-	h.devices.mu.Unlock()
+
+	h.restoreKeepers(map[string]string{"mb": "m-0b0b0b"})
+
 	srv := httptest.NewServer(h.routes())
 	t.Cleanup(srv.Close)
 
@@ -483,7 +482,7 @@ func TestOwnsRefRejectsOtherManagersKeptMachineAndConversationWithoutAssign(t *t
 	b := connectGuardManager(t, h, srv.URL, "m-0b0b0b", quiet)
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}})
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"}})
-	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.localMachine("ma") != nil && h.localMachine("mb") != nil })
+	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.reg().MachineByID("ma") != nil && h.reg().MachineByID("mb") != nil })
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "ma", Sessions: []proto.Session{{MachineID: "ma", SessionID: "s3", Title: "A's work"}}})
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "mb", Sessions: []proto.Session{{MachineID: "mb", SessionID: "b1", Title: "B's work"}}})
 
@@ -494,24 +493,24 @@ func TestOwnsRefRejectsOtherManagersKeptMachineAndConversationWithoutAssign(t *t
 	bState.sessions = map[string]assistantwire.SessionView{"conv-b": {MachineID: "mb"}}
 	bState.mu.Unlock()
 
-	assignLen := len(h.devices.owners.MachineIDs())
+	assignLen := len(h.reg().AssignedIDs())
 	if assignLen != 0 {
 		t.Fatalf("expected empty owners book, got %d entries", assignLen)
 	}
 
-	if h.ownsRef(devicesOwner, "", "b1") {
+	if h.reg().OwnsRef(devicesOwner, "", "b1") {
 		t.Fatal("ownsRef allowed built-in manager to reference another manager's kept-machine session without owners")
 	}
-	if h.ownsRef(devicesOwner, "", "conv-b") {
+	if h.reg().OwnsRef(devicesOwner, "", "conv-b") {
 		t.Fatal("ownsRef allowed built-in manager to reference another manager's conversation without owners")
 	}
 	if h.cardAllowed(devicesOwner, proto.Interaction{ID: "ix_forged", SessionID: "b1", Kind: proto.IxPermission}) {
 		t.Fatal("cardAllowed accepted a built-in manager card naming another manager's kept-machine session")
 	}
-	if !h.ownsRef(devicesOwner, "", "s3") || !h.ownsRef(devicesOwner, "", "") {
+	if !h.reg().OwnsRef(devicesOwner, "", "s3") || !h.reg().OwnsRef(devicesOwner, "", "") {
 		t.Fatal("ownsRef rejected built-in manager's own session or empty reference")
 	}
-	if !h.ownsRef("m-0b0b0b", "", "b1") || !h.ownsRef("m-0b0b0b", "", "conv-b") {
+	if !h.reg().OwnsRef("m-0b0b0b", "", "b1") || !h.reg().OwnsRef("m-0b0b0b", "", "conv-b") {
 		t.Fatal("ownsRef rejected secondary manager's own kept-machine session or conversation")
 	}
 

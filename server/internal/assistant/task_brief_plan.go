@@ -20,8 +20,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func briefRequiredForPolicy(t *PlanTask, modelLed bool) (string, error) {
-	return taskapp.CheckPlanBrief(t.Title, &t.Goal, &t.ContinuesWhy, t.Continues != "", t.DoneWhen, t.Readonly, modelLed)
+func briefRequiredForPolicy(t *PlanTask) (string, error) {
+	return taskapp.CheckPlanBrief(t.Title, &t.Goal, &t.ContinuesWhy, t.Continues != "", t.DoneWhen, t.Readonly)
 }
 
 func (s *Service) readonlyWriteApproval(ctx context.Context, id string) (time.Time, bool) {

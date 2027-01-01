@@ -41,12 +41,12 @@ func reachHub(t *testing.T) (*Hub, string, *guardManager, *guardManager) {
 	}
 	a := connectGuardManager(t, h, srv.URL, assistantwire.AssistantID, answer("a", false))
 	b := connectGuardManager(t, h, srv.URL, "m-0b0b0b", answer("b", true))
-	if _, err := h.moveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}})
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"}})
-	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.localMachine("ma") != nil && h.localMachine("mb") != nil })
+	eventually(t, 5*time.Second, "ma, mb", func() bool { return h.reg().MachineByID("ma") != nil && h.reg().MachineByID("mb") != nil })
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "ma", Sessions: []proto.Session{{MachineID: "ma", SessionID: "s3", Title: "A-SESSION"}}})
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "mb", Sessions: []proto.Session{{MachineID: "mb", SessionID: "b1", Title: "B-SESSION"}}})
 	for _, c := range []struct {
@@ -604,7 +604,7 @@ func newExtensionSocketHub(t *testing.T) *Hub {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "mac", Name: "mac", Kind: "local"})
 	m.sessions = []proto.Session{{MachineID: "mac", SessionID: "conv"}}
-	h.machines, h.byID["mac"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("mac", m)
 	return h
 }
 

@@ -49,7 +49,7 @@ func searchRuntime(t *testing.T, h *Hub, query string) runtimeSearchPage {
 func TestRuntimeSearchBeyondLoadedRowsAndTruncatedPreview(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "computer", Name: "Studio"})
-	h.machines, h.byID[m.cfg.ID] = []*Machine{m}, m
+	h.reg().SetRosterMachine(m.cfg.ID, m)
 	for n := range 260 {
 		m.sessions = append(m.sessions, proto.Session{MachineID: m.cfg.ID, SessionID: fmt.Sprintf("s%03d", n), Title: "Ordinary workspace", Cwd: "/work/project", State: "idle", UpdatedAt: time.Unix(int64(260-n), 0)})
 	}
@@ -99,7 +99,7 @@ func (s *searchPinsStore) Setting(_ context.Context, key string, out any) (bool,
 func TestRuntimeSearchPinsOnlyWhenRequiredAndFrozen(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "computer", Name: "Studio"})
-	h.machines, h.byID[m.cfg.ID] = []*Machine{m}, m
+	h.reg().SetRosterMachine(m.cfg.ID, m)
 	m.sessions = []proto.Session{{MachineID: m.cfg.ID, SessionID: "a", Title: "Needle A", State: "idle"}, {MachineID: m.cfg.ID, SessionID: "b/part", Title: "Needle B", State: "idle"}}
 	store := &searchPinsStore{pins: Pins{Sessions: []string{"computer/a", "computer/b/part"}}, fail: true}
 	h.store = store
@@ -142,11 +142,11 @@ func TestRuntimeSearchHierarchyAndRequestValidation(t *testing.T) {
 func TestRuntimeSearchExtensionScopeBeforeRankAndCounts(t *testing.T) {
 	h, base, _, b := reachHub(t)
 	addCfgMachines(h, MachineConfig{ID: "mc", Name: "mc", Kind: "local"})
-	if _, err := h.moveMachine(context.Background(), "mc", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mc", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"}}, devicewire.State{Machine: proto.Machine{ID: "mc", Name: "mc"}})
-	eventually(t, 5*time.Second, "owned second computer", func() bool { return h.localMachine("mc") != nil })
+	eventually(t, 5*time.Second, "owned second computer", func() bool { return h.reg().MachineByID("mc") != nil })
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "ma", Sessions: []proto.Session{{MachineID: "ma", SessionID: "secret", Title: "Needle foreign"}}})
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "mb", Sessions: []proto.Session{{MachineID: "mb", SessionID: "same", Title: "Needle one"}, {MachineID: "mb", SessionID: "health", Title: "Needle private", Space: "health"}, {MachineID: "mb", SessionID: "main", Title: "Needle assistant", Assistant: true}}})
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "mc", Sessions: []proto.Session{{MachineID: "mc", SessionID: "same", Title: "Needle two"}}})
@@ -180,7 +180,7 @@ func TestRuntimeSearchExtensionScopeBeforeRankAndCounts(t *testing.T) {
 		}
 	}
 	// Moving a machine invalidates the extension's old authorization-bound snapshot.
-	if _, err := h.moveMachine(context.Background(), "mc", assistantwire.AssistantID); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mc", assistantwire.AssistantID); err != nil {
 		t.Fatal(err)
 	}
 	code, raw = extDo(t, base, "GET", query+"&cursor="+url.QueryEscape(first.Cursor), "", nil)

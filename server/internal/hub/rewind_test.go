@@ -64,7 +64,7 @@ func TestSessionItemsPreservesTailBranches(t *testing.T) {
 	go func() { _ = hubSide.Serve(ctx, n2hR) }()
 	go func() { _ = nodeSide.Serve(ctx, h2nR) }()
 	t.Cleanup(func() { cancel(); _ = h2nW.Close(); _ = n2hW.Close() })
-	rn.hub.byID["m1"].peer = hubSide
+	rn.hub.reg().MachineByID("m1").peer = hubSide
 
 	r := httptest.NewRequest("GET", "/api/v1/sessions/m1/s1/items", nil)
 	r.SetPathValue("mid", "m1")

@@ -128,7 +128,7 @@ func TestTaskDeliveryTrackingOverTheBus(t *testing.T) {
 		if status == proto.StatusWorking {
 			state = proto.StateWorking
 		}
-		h.byID["box"].setSessions([]proto.Session{{SessionID: current.SessionID, Cwd: "/code/app", Agent: "claude", Status: status, State: state,
+		h.reg().MachineByID("box").setSessions([]proto.Session{{SessionID: current.SessionID, Cwd: "/code/app", Agent: "claude", Status: status, State: state,
 			LastText: text, UpdatedAt: time.Now()}})
 	}
 	drainApp := func() {
@@ -292,7 +292,7 @@ pushChecked:
 	eventually(t, 10*time.Second, "the second cancellation before card replacement", func() bool {
 		return todoNow(h, first.ID).DoneAt != nil
 	})
-	h.byID["box"].setSessions([]proto.Session{{SessionID: sessionID, Cwd: "/code/app", Agent: "claude", Title: "按新方案接手验证",
+	h.reg().MachineByID("box").setSessions([]proto.Session{{SessionID: sessionID, Cwd: "/code/app", Agent: "claude", Title: "按新方案接手验证",
 		Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now()}})
 	mcp("main-1", "agent_supervise", map[string]any{"machine": "box", "session_id": sessionID,
 		"done_when": []string{"实现并验证"}, "expect_minutes": 10})

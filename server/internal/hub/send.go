@@ -386,7 +386,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		}
 		var err error
 		note, err = h.assistantSend(sendCtx, expectedOwner, m, sid, p)
-		if h.machineOwner(m.cfg.ID) != expectedOwner {
+		if h.reg().MachineOwner(m.cfg.ID) != expectedOwner {
 			callErr(w, r, h.sendOwnerChanged(r.Context()))
 			return
 		}
@@ -617,7 +617,7 @@ func (h *Hub) sendOwnerChanged(ctx context.Context) error {
 // deliverOnce asks the node to send and says what became of it: delivered, unknown (it may have been typed), or ""
 // (nothing typed: refused, offline, failed before typing).
 func (h *Hub) deliverOnce(ctx context.Context, m *Machine, p map[string]any) (int, []byte, string) {
-	if route, ok := ctx.Value(sendRouteKey{}).(sendRoute); ok && h.machineOwner(m.cfg.ID) != route.owner {
+	if route, ok := ctx.Value(sendRouteKey{}).(sendRoute); ok && h.reg().MachineOwner(m.cfg.ID) != route.owner {
 		status, body := callErrBytes(h.contextLang(ctx), h.sendOwnerChanged(ctx))
 		return status, body, ""
 	}
@@ -802,7 +802,7 @@ func (h *Hub) keepUndelivered(ctx context.Context, m *Machine, sid string, msg m
 }
 
 func (h *Hub) keepUndeliveredWithBody(ctx context.Context, owner string, m *Machine, sid string, msg map[string]any, code, why string, errBody []byte) (int, []byte, bool) {
-	if h.machineOwner(m.cfg.ID) != owner {
+	if h.reg().MachineOwner(m.cfg.ID) != owner {
 		return 0, nil, false
 	}
 	kctx, cancel := context.WithTimeout(ctx, 10*time.Second)

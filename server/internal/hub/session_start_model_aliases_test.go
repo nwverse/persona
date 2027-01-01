@@ -25,7 +25,7 @@ func TestSessionStartModelAliasesHTTPContract(t *testing.T) {
 	})
 	const body = `{"machine_id":"box","cwd":"/code","launcher":"claude","async":true,"prompt":"x","model_aliases":{"sonnet_model":"vendor/standard"}}`
 
-	m := h.localMachine("box")
+	m := h.reg().MachineByID("box")
 	m.mu.Lock()
 	m.info.Protocol = nodeproto.Version
 	m.mu.Unlock()

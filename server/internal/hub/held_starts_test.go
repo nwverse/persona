@@ -130,9 +130,9 @@ func heldStartHub(t *testing.T, connected bool) (*Hub, *Machine, *heldStartTestM
 		}
 		return map[string]any{}, nil
 	})
-	h.devices.mu.Lock()
-	h.devices.upOpen = map[string]bool{devicesOwner: true}
-	h.devices.mu.Unlock()
+
+	h.reg().ReplaceUpOpen(map[string]bool{devicesOwner: true})
+
 	return h, m, mgr, gm
 }
 

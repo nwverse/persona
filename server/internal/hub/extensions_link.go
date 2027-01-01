@@ -1000,7 +1000,7 @@ func (h *Hub) pushPayloadAllowed(from string, payload map[string]any) error {
 	machine, _ := payload["machine_id"].(string)
 	session, _ := payload["session_id"].(string)
 	ix, _ := payload["interaction_id"].(string)
-	if !h.ownsRef(from, machine, session) {
+	if !h.reg().OwnsRef(from, machine, session) {
 		return &rpc.Error{Code: devicewire.CodeNoDevice, Message: "a push about another manager's machine or session"}
 	}
 	if card, ok := h.reported.cards.Find(ix); ix != "" && (!ok || cmp.Or(card.Manager, assistantwire.AssistantID) != from) {

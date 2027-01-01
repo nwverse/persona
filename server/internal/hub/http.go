@@ -618,7 +618,7 @@ var agentTypeRe = lazyre.New(`^[a-z][a-z0-9_-]{0,31}$`)
 
 func (h *Hub) withMachine(fn func(http.ResponseWriter, *http.Request, *Machine)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		m := h.localMachine(r.PathValue("mid"))
+		m := h.reg().MachineByID(r.PathValue("mid"))
 		if m == nil {
 			writeErr(w, http.StatusNotFound, i18n.Err("devices-api.unknown_machine"))
 			return
@@ -1113,15 +1113,15 @@ func (h *Hub) listSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mid, em, p, told := r.URL.Query().Get("machine_id"), extensionManager(r), principalOf(r.Context()), h.toldTo(r)
-	if em != "" && mid != "" && h.machineOwner(mid) != em {
+	if em != "" && mid != "" && h.reg().MachineOwner(mid) != em {
 		writeErrCode(w, http.StatusForbidden, codeOtherManager, errOtherManager)
 		return
 	}
 	scope := sessioncache.NewLegacyListScope(named, mid, em, p.Extension, h.requestLang(r), p.Role, h.spacesHidden(r), told != nil)
 	var stack [8]sessioncache.LegacyMachineInput
 	inputs := stack[:0]
-	for _, m := range h.machinesNow() {
-		if owner := h.machineOwner(m.cfg.ID); (mid == "" || m.cfg.ID == mid) && (em == "" || owner == em) && (named == "" || owner == named) {
+	for _, m := range h.reg().MachinesNow() {
+		if owner := h.reg().MachineOwner(m.cfg.ID); (mid == "" || m.cfg.ID == mid) && (em == "" || owner == em) && (named == "" || owner == named) {
 			inputs = append(inputs, h.deletions().For(m.cfg.ID).LegacyInput(m.cfg.ID, owner, m.keptSessions(), told.Of(m.cfg.ID)))
 		}
 	}
@@ -1364,7 +1364,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		scopedPermissionDenied(w, extwire.ScopeAgentsPermissionMode)
 		return
 	}
-	m := h.localMachine(p.MachineID)
+	m := h.reg().MachineByID(p.MachineID)
 	if m == nil {
 		writeErr(w, http.StatusNotFound, i18n.Err("devices-api.unknown_machine"))
 		return
@@ -1564,7 +1564,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	if p.ResumeSessionID == "" && opID != "" {
 		params["op_id"] = opID // nodeproto.StartOpID: recorded by the node for reconnect reconciliation (#10674)
 	}
-	if h.machineOwner(m.cfg.ID) != owner {
+	if h.reg().MachineOwner(m.cfg.ID) != owner {
 		startErr(errManagerOffline)
 		return
 	}
@@ -1728,7 +1728,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	writeJSON(w, res)
 	if p.TabName == "" && p.ResumeSessionID == "" && !desktopStartLauncher(resolvedLauncher) {
 		requested, _ := params["tab_name"].(string)
-		_ = h.notifyBus(h.machineOwner(m.cfg.ID), assistantwire.EventAgentTabNameStarted, assistantwire.AgentTabNameStart{
+		_ = h.notifyBus(h.reg().MachineOwner(m.cfg.ID), assistantwire.EventAgentTabNameStarted, assistantwire.AgentTabNameStart{
 			MachineID: assistantwire.AgentMachineID(m.cfg.ID), SessionID: assistantwire.AgentSessionID(res.Session.SessionID),
 			TabID:           assistantwire.AgentTabID(cmp.Or(namingSession.SlotID, namingSession.TabID)),
 			ExpectedTabName: cmp.Or(namingSession.RenamableTabName(), requested), NameFrom: nameFrom,
@@ -2409,7 +2409,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		delta:    who.Role != roleScoped && who.Role != roleReadOnly && who.Role != roleExtension && wantsFeature(r, featureSessionsDelta),
 		listMode: who.Role != roleScoped && who.Role != roleExtension && wantsFeature(r, featureSessionsList), have: map[string]map[string][]byte{},
 		urlFeatures: urlFeatures(r), acceptLang: i18n.FromRequest(r), meta: requestClientOf(r.Context()).socketMeta(ctx.Done())}
-	c.extSocket = extsocket.New(who.Manager, c.scopes, who.Role == roleExtension && h.spacesHidden(r), h.machineOwner,
+	c.extSocket = extsocket.New(who.Manager, c.scopes, who.Role == roleExtension && h.spacesHidden(r), h.reg().MachineOwner,
 		h.extensionSessionSpace, c.socketSubscribed, h.toldTo(r).Socket())
 	appCtx := ctx
 	if c.role == roleReadOnly {
@@ -2467,7 +2467,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		c.subs = map[[2]string]bool{}
 		c.mu.Unlock()
 		for k := range subs {
-			if m := h.localMachine(k[0]); m != nil {
+			if m := h.reg().MachineByID(k[0]); m != nil {
 				// Each unwatch on its own: one node slow to answer holds up neither the others nor what follows here.
 				m.watcherLeft(k[1])
 				go m.syncUnwatch(k[1])
@@ -2514,7 +2514,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		}))
 	}()
 
-	c.sendJSON(proto.NewMachinesEvent(localizedMachines(c.lang(), h.machineList())))
+	c.sendJSON(proto.NewMachinesEvent(localizedMachines(c.lang(), h.reg().MachineList())))
 	if wantsCounts(c) {
 		h.mu.Lock()
 		for _, frame := range h.countsMessages() {
@@ -2525,7 +2525,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	if c.listMode {
 		h.sessionListNotice(c)
 	} else {
-		for _, m := range h.machinesNow() {
+		for _, m := range h.reg().MachinesNow() {
 			h.snapshotSessions(c, m)
 		}
 	}
@@ -2686,7 +2686,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 	case "herdr_focus": // a view shows another session or pane: herdr's focus moves with it (herdrclient.go)
 		h.herdrFocus(c, msg.ID, msg.SessionID)
 	case "subscribe":
-		m := h.localMachine(msg.MachineID)
+		m := h.reg().MachineByID(msg.MachineID)
 		if m == nil {
 			return
 		}
@@ -2720,7 +2720,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 			h.sendBacklog(sub, c, m, msg.SessionID, msg.SinceSeq)
 		})
 	case "unsubscribe":
-		m := h.localMachine(msg.MachineID)
+		m := h.reg().MachineByID(msg.MachineID)
 		if m == nil {
 			return
 		}
@@ -2785,7 +2785,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 	case "unregister_desktop":
 		h.unregisterDesktop(c)
 	case "seen":
-		if m := h.localMachine(msg.MachineID); m != nil && msg.SessionID != "" && h.allowSeen(ctx, msg.Manual) {
+		if m := h.reg().MachineByID(msg.MachineID); m != nil && msg.SessionID != "" && h.allowSeen(ctx, msg.Manual) {
 			h.markSeen(m.cfg.ID, msg.SessionID, msg.Manual, msg.ObservedAt)
 		}
 	case "interaction_seen":

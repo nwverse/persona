@@ -23,7 +23,7 @@ func (h *Hub) browserAnnotationMessages() http.HandlerFunc {
 	// Authenticate even on replay, but replay a completed receipt before checking current session state.
 	write := h.withoutTerminalControls(h.withClientOp("message", func(w http.ResponseWriter, r *http.Request) {
 		mid, sid := r.PathValue("mid"), r.PathValue("sid")
-		m := h.localMachine(mid)
+		m := h.reg().MachineByID(mid)
 		if m == nil || m.cfg.ID != mid || !h.annotationTarget(m, sid) {
 			refuseAnnotationTarget(w)
 			return
