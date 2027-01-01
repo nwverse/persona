@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/supervision"
 )
@@ -29,6 +30,7 @@ type supervisionDigestPolicy struct {
 	Batch        time.Duration
 	TodoInterval time.Duration
 	DedupWindow  time.Duration
+	Interval     time.Duration // how often to follow up (#52130): the least time between two rounds of one conversation
 }
 
 // The urgency verdicts the enabled digest records on a signal (supervisequeue.Signal.digestUrgency).
@@ -45,7 +47,21 @@ func supervisionDigestPolicyOf(v Settings) supervisionDigestPolicy {
 	p.Enabled, p.Batch, p.TodoInterval, p.DedupWindow = supervision.PolicyOf(supervisionBatchMinutesOf(v),
 		v.SupervisionDigestEnabled, v.SupervisionBatchMinutes, v.SupervisionTodoIntervalMinutes,
 		v.SupervisionDedupWindowMinutes)
+	if p.Interval = time.Duration(supervisionIntervalMinutesOf(v)) * time.Minute; p.Interval > 0 {
+		p.Batch, p.TodoInterval = 0, 0 // one interval spaces the rounds; the deduplication window is about content
+	}
 	return p
+}
+
+func supervisionIntervalMinutesOf(v Settings) int {
+	return settings.SupervisionIntervalMinutesOf(v.SupervisionIntervalMinutes)
+}
+
+// supervisionFrequencyOf is how often to follow up as the settings name it: custom also when digest settings that no
+// choice has are in effect.
+func supervisionFrequencyOf(v Settings) string {
+	p := supervisionDigestPolicyOf(v)
+	return settings.SupervisionFrequencyOf(supervisionIntervalMinutesOf(v), p.Enabled || p.Batch > 0)
 }
 
 func (s *Service) supervisionDigestPolicy(ctx context.Context) supervisionDigestPolicy {
@@ -70,8 +86,8 @@ func supervisionDedupWindowMinutesOf(v Settings) int {
 
 // refreshPendingDigestPriority rechecks structured priority before the scheduler filters on a previous batch deadline.
 // A to-do promoted to P0 while its notice was already held must become immediate without waiting for that deadline.
-// Todo reads happen outside b.mu to preserve the existing lock order (todo locks before supervise.mu).
-func (s *Service) refreshPendingDigestPriority() {
+// So must one that is due by soon (zero: no matter when). Todo reads happen outside b.mu to preserve the existing lock order (todo locks before supervise.mu).
+func (s *Service) refreshPendingDigestPriority(soon time.Time) {
 	b := &s.supervise
 	b.mu.Lock()
 	list := make([]supervisequeue.Signal, 0, len(b.pending))
@@ -79,7 +95,7 @@ func (s *Service) refreshPendingDigestPriority() {
 		list = append(list, g)
 	}
 	b.mu.Unlock()
-	taskSupervisionOf(s).MarkPriority(digestNotices(list))
+	taskSupervisionOf(s).MarkPriority(digestNotices(list), soon)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, g := range list {
@@ -167,6 +183,15 @@ func (h supervisionHost) TodoNow(id string) (title, priority string, ok bool) {
 		return "", "", false
 	}
 	return t.Title, t.Priority, true
+}
+
+func (h supervisionHost) TodoDueBy(id string, by time.Time) bool {
+	t, ok := h.s.todoNow(id)
+	if !ok {
+		return false
+	}
+	due, has := t.DueBy(h.s.location(context.Background()))
+	return has && !due.After(by)
 }
 
 func (h supervisionHost) UrgencyModel() supervision.Model {

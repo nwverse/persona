@@ -16,13 +16,19 @@ const maxSupervisionBatchMinutes = settings.MaxSupervisionBatchMinutes
 // ordinary recipient cooldown instead; a disabled hour-long batch must not survive as a routine cooldown. b.mu is held.
 func (b *superviseBook) syncBatchInterval(interval time.Duration) {
 	if b.batchInterval > 0 && interval <= 0 {
-		clear(b.batch)
-		for id, g := range b.pending {
-			g.BatchTo, g.BatchUntil = "", time.Time{}
-			b.pending[id] = g
-		}
+		b.releaseBatchesLocked()
 	}
 	b.batchInterval = interval
+}
+
+// releaseBatchesLocked: every signal that waits for its recipient's deadline is routed again, which gives it another when
+// it still has to wait. b.mu is held.
+func (b *superviseBook) releaseBatchesLocked() {
+	clear(b.batch)
+	for id, g := range b.pending {
+		g.BatchTo, g.BatchUntil = "", time.Time{}
+		b.pending[id] = g
+	}
 }
 
 // Coalesce routine notices for the same conversation (#11614). Decisions

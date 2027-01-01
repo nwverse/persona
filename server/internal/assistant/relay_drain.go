@@ -116,6 +116,7 @@ func (s *Service) relayRows(ctx context.Context, machine string, list []proto.Se
 		ev := s.logicalHistory().ConversationExecutionViewWith(ctx, machine, id, c, false, pendingIx, false)
 		row.Shut, row.YieldSwitch = ev.SuppressDirectSend(), !ev.SwitchBlocked()
 		row.Closed = s.refusalClosesRow(machine, c)
+		row.RoundWait = s.supervisionRoundWait(ctx, cfg, id, time.Now())
 		rows = append(rows, row)
 	}
 	return rows

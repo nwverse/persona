@@ -408,6 +408,7 @@ func (s *Service) relayDeliveredWithLater(ctx context.Context, to string, msg re
 		return
 	}
 	if msg.Tool == relay.SuperviseTool {
+		s.supervisionRoundStarted(to, time.Now())
 		s.backgroundRoundDelivered(ctx, to, msg, time.Now())
 		s.askRelayDelivered(to, msg)
 		if signals, ok := supervisequeue.DecodeSignals[supervisequeue.Signal](msg.Signals); ok {

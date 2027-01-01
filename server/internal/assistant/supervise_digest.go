@@ -88,9 +88,11 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 	digestPolicy := s.supervisionDigestPolicy(ctx)
 	batch := digestPolicy.Batch
 	cooldown := s.superviseTimings().routineCooldown()
-	gating := digestPolicy.Enabled || batch > 0 || cooldown > 0 // a recipient's routine signals may be held (gateDigestBatches)
-	if digestPolicy.Enabled {
-		s.refreshPendingDigestPriority()
+	gating := digestPolicy.Enabled || digestPolicy.Interval > 0 || batch > 0 || cooldown > 0 // a recipient's routine signals may be held (gateDigestBatches)
+	if digestPolicy.Interval > 0 {
+		s.refreshPendingDigestPriority(time.Now().Add(digestPolicy.Interval))
+	} else if digestPolicy.Enabled {
+		s.refreshPendingDigestPriority(time.Time{})
 	}
 	reviewFallback := codereview.BudgetLimits(s.reviewConfig(ctx)).MaxDuration
 	activeReviews := s.activeAutoReviewDeadlines(time.Now().UTC(), reviewFallback)
@@ -146,7 +148,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 		return
 	}
 	blocked := func(g supervisequeue.Signal) bool {
-		return !g.RetrySave.IsZero() || g.NotBeforePending(now) || gating && supervisionBatchDeferred(g, now, digestPolicy.Enabled)
+		return !g.RetrySave.IsZero() || g.NotBeforePending(now) || gating && digestPolicy.defers(g, now)
 	}
 	list = slices.DeleteFunc(list, blocked)
 	if len(list) == 0 {
@@ -348,7 +350,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 		}
 	}
 	if gating {
-		if digestPolicy.Enabled {
+		if digestPolicy.Enabled || digestPolicy.Interval > 0 {
 			order = s.gateDigestBatchesForPolicy(ctx, order, groups, now, digestPolicy, cooldown)
 		} else {
 			order = s.gateDigestBatches(order, groups, now, batch, cooldown)
@@ -669,7 +671,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 			b.setQueuedLocked(to, all)
 			b.mu.Unlock()
 			s.publish(ctx)
-			if msg.FailedStartWake() {
+			if msg.FailedStartWake() || digestPolicy.Interval > 0 { // it may have waited for the interval, which this ends
 				s.drainIfIdle(ctx, toMachine, to)
 			}
 			return true

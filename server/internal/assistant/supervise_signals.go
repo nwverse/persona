@@ -124,9 +124,10 @@ type superviseBook struct {
 	// legacyBackground: relay.LegacyKey(conversation, todo) → an old notice reached this background conversation,
 	// so it may finish that task. the relay ledger keeps the same grant across manager restarts.
 	legacyBackground map[string]bool
-	batchInterval    time.Duration        // last scheduled optional interval, to release it when disabled
-	told             map[string]time.Time // conversation → last accepted supervision message
-	todoTold         map[string]time.Time // conversation + to-do → last wake carrying that to-do's routine news (digest on)
+	batchInterval    time.Duration         // last scheduled optional interval, to release it when disabled
+	rounds           supervisequeue.Rounds // how often each conversation is followed up
+	told             map[string]time.Time  // conversation → last accepted supervision message
+	todoTold         map[string]time.Time  // conversation + to-do → last wake carrying that to-do's routine news (digest on)
 	timer            *time.Timer
 	timerAt          time.Time
 	lastOutageSince  time.Time              // monotonic outage-episode anchor for distinct recovery digest keys (#13158)
@@ -1068,7 +1069,22 @@ func (s *Service) releaseHolds(list []proto.Session) {
 	}
 }
 
+// defers reports whether g stays pending while another recipient or an urgent signal is delivered.
+func (p supervisionDigestPolicy) defers(g supervisequeue.Signal, now time.Time) bool {
+	if p.Interval > 0 {
+		return relay.WaitsForRound(g) && g.BatchUntil.After(now.Add(time.Second))
+	}
+	return supervisionBatchDeferred(g, now, p.Enabled)
+}
+
 func (p supervisionDigestPolicy) wait(now, last time.Time, list []supervisequeue.Signal, timing superviseTimings) (time.Duration, bool) {
+	if p.Interval > 0 {
+		var due supervisequeue.DigestDue
+		for _, g := range list {
+			due.Add(g.GatherAt(timing.gather), g.RetryHold.Due(g.NotBefore), time.Time{}, g.BatchUntil, !relay.WaitsForRound(g))
+		}
+		return due.Wait(now)
+	}
 	if p.Enabled {
 		return digestWaitForPolicy(now, list, timing)
 	}

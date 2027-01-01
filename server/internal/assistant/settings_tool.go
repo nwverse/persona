@@ -913,7 +913,7 @@ func (s *Service) labsOwnSettings() []ownSetting {
 		},
 		func(v *Settings) *[]string { return &v.OwnerAliases },
 		func(k string, v *Settings) **int {
-			return map[string]**int{"stale_todo_unstarted_after_minutes": &v.StaleTodoUnstartedAfterMinutes, "approval_inline_preview_max_chars": &v.ApprovalInlinePreviewMaxChars}[k]
+			return map[string]**int{"stale_todo_unstarted_after_minutes": &v.StaleTodoUnstartedAfterMinutes, "approval_inline_preview_max_chars": &v.ApprovalInlinePreviewMaxChars, "supervision_interval_minutes": &v.SupervisionIntervalMinutes}[k]
 		},
 		map[string]settings.OwnedField[Settings, int]{
 			"idle_close_hours":        settings.NewOwnedField(func(v Settings) json.RawMessage { return v.Closing.IdleHoursImage() }, func(v *Settings, n int) { v.Closing.SetIdleHours(n) }),

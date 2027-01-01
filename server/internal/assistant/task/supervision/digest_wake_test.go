@@ -38,6 +38,7 @@ func (m *cannedModel) JSON(_ context.Context, system, user string, out any) erro
 type fakeHost struct {
 	*platformtest.FakeBase
 	todos map[string][2]string
+	due   map[string]time.Time
 	model *cannedModel
 	reads []string
 }
@@ -46,6 +47,11 @@ func (h *fakeHost) TodoNow(id string) (title, priority string, ok bool) {
 	h.reads = append(h.reads, id)
 	t, ok := h.todos[id]
 	return t[0], t[1], ok
+}
+
+func (h *fakeHost) TodoDueBy(id string, by time.Time) bool {
+	due, ok := h.due[id]
+	return ok && !due.After(by)
 }
 
 func (h *fakeHost) UrgencyModel() Model { return h.model }
@@ -236,7 +242,7 @@ func TestMarkPriorityPromotesOnlyPendingP0Todos(t *testing.T) {
 	immediate := &notice{kind: "decide", todo: "todo-p0", immediate: true}
 	already := &notice{kind: "stalled", todo: "todo-p0", urgency: UrgencyImmediate}
 	missing := &notice{kind: "stalled", todo: "todo-gone"}
-	New(h).MarkPriority(notices(p0, normal, none, immediate, already, missing))
+	New(h).MarkPriority(notices(p0, normal, none, immediate, already, missing), time.Time{})
 	if p0.urgency != UrgencyImmediate {
 		t.Fatalf("a P0 to-do's routine notice stayed %q", p0.urgency)
 	}
@@ -247,6 +253,23 @@ func TestMarkPriorityPromotesOnlyPendingP0Todos(t *testing.T) {
 	}
 	if strings.Join(h.reads, ",") != "todo-p0,todo-normal,todo-gone" {
 		t.Fatalf("to-do reads = %v, want only the notices that could still be promoted", h.reads)
+	}
+}
+
+func TestMarkPriorityTakesADeadlineAsUrgent(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	h := newFakeHost(t, nil)
+	h.due = map[string]time.Time{"todo-normal": now.Add(20 * time.Minute)}
+	mark := func(soon time.Time) string {
+		g := &notice{kind: "review", todo: "todo-normal", immediate: true}
+		New(h).MarkPriority(notices(g), soon)
+		return g.urgency
+	}
+	if got := mark(now.Add(10 * time.Minute)); got != "" {
+		t.Fatalf("a later deadline made it %q", got)
+	}
+	if got := mark(now.Add(30 * time.Minute)); got != UrgencyImmediate {
+		t.Fatalf("a deadline before the next round left it %q", got)
 	}
 }
 

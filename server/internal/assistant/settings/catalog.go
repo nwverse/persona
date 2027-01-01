@@ -908,6 +908,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "Enable the unified routine supervision digest (default false).",
 			Value: "true or false",
 		},
+		SupervisionIntervalKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_supervision_interval_minutes"),
+			About: "How often to follow up tasks: at least this many minutes pass between two supervision rounds of one conversation, completed work included. 0 (the default) follows up as it happens. Questions and permissions an Agent is blocked on, results the owner asked for, failures that need a remedy, high-priority to-dos and to-dos due before the next round do not wait.",
+			Value: "a whole number from 0 to 1440 minutes; 0, 10, 30 and 60 are the choices in Settings",
+		},
 		SupervisionDirectionDenoiseKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_supervision_direction_denoise"),
 			About: "Fold duplicate routine notices across parallel tasks in one direction (default false).",

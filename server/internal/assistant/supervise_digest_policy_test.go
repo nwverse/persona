@@ -176,7 +176,7 @@ func TestSupervisionDigestPriorityPromotionOverridesRoutineVerdict(t *testing.T)
 	g := supervisequeue.Signal{Todo: "urgent", Kind: supervisequeue.SigNoProgress, Key: "a", At: now,
 		DigestUrgency: supervisionUrgencyRoutine, BatchTo: "lead", BatchUntil: now.Add(time.Hour)}
 	s.supervise.pending[g.ID()] = g
-	s.refreshPendingDigestPriority()
+	s.refreshPendingDigestPriority(time.Time{})
 	got := s.supervise.pending[g.ID()]
 	failSupervisionIf(t, !relay.DigestAtOnce(got) || got.DigestUrgency != supervisionUrgencyImmediate, "priority promotion did not override the routine verdict: %+v", got)
 	wait, ok := digestWaitForPolicy(now, []supervisequeue.Signal{got}, superviseTimings{gather: time.Second})

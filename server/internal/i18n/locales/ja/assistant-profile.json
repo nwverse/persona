@@ -29,6 +29,7 @@
   "bad_idle_release_minutes": "idle_release_minutesは5〜55の整数分で指定してください。",
   "bad_supervision_batch_minutes": "supervision_batch_minutesは0〜1440の整数分で指定してください。",
   "bad_supervision_digest_minutes": "同じTo-doの通知間隔と類似リマインダーの重複排除期間は、0〜1440の整数分で指定してください。",
+  "bad_supervision_frequency": "フォローアップの頻度は immediate、every_10、every_30、every_60 のいずれか、または supervision_interval_minutes で0〜1440の整数分を指定してください。指定できるのは一方だけです。",
   "bad_question_timeout_minutes": "question_timeout_minutes は 0〜1440 の整数で指定してください。",
   "bad_relay_queue_alert_minutes": "relay_queue_alert_minutes は 0〜1440 の整数で指定してください。",
   "bad_cache_keepalive": "キャッシュ更新間隔は 1〜55 分、連続更新の上限は 1〜144 の整数を指定してください。",

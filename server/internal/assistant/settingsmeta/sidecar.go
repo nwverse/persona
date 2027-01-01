@@ -155,6 +155,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	assistant(advanced, low, on, "main_supervises_own_tasks")
 	assistant(advanced, medium, "int:1440", "stale_todo_after_minutes")
 	add(account, advanced, medium, "int:360", settings.StaleTodoUnstartedAfterMinutesKey)
+	add(account, basic, medium, "int:0", settings.SupervisionIntervalKey)
 	assistant(advanced, medium, "int:4320", "stale_todo_brief_after_minutes")
 	assistant(advanced, medium, "int:10080", "stale_todo_owner_after_minutes")
 	assistant(advanced, high, "int:0", "question_timeout_minutes")

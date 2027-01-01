@@ -432,6 +432,9 @@ type Settings struct {
 	// SupervisionBatchMinutes independently batches routine supervision per final recipient, anchored at its first
 	// routine signal. Nil or 0 preserves the legacy shared gather and spacing. Immediate signals bypass the batch.
 	SupervisionBatchMinutes *int `json:"supervision_batch_minutes,omitempty"`
+	// SupervisionIntervalMinutes is how often the owner wants tasks followed up: at least this long passes between two
+	// supervision rounds of one conversation, except for what cannot wait (relay.WaitsForRound). Nil or 0: as it happens.
+	SupervisionIntervalMinutes *int `json:"supervision_interval_minutes,omitempty"`
 	// SupervisionDigestEnabled opts into the unified routine digest: configurable per-to-do spacing and semantic
 	// dedup, with fail-open model urgency screening. Nil preserves the older manager-configured batch behavior.
 	SupervisionDigestEnabled *bool `json:"supervision_digest_enabled,omitempty"`
@@ -1146,6 +1149,7 @@ func (s *Service) leadSessions(ctx context.Context, v Settings) []SessionRef {
 // settingsChanged: the hub learns them (the snapshot's profile) and the next message reads the time in the new zone.
 func (s *Service) settingsChanged(ctx context.Context) {
 	s.syncAutoSupervision(ctx)          // the automatic-supervision switch takes effect now (supervise_switch.go)
+	s.syncSupervisionInterval(ctx)      // and so does how often to follow up (supervise_batch.go)
 	s.releaseOwnerAgentCards(ctx)       // Agents' cards a supervisor holds go to the owner once that switch is on (ask_owner.go)
 	s.transcriptionSettingsChanged(ctx) // only another contribution chosen drops the readiness answer
 	s.memoryDreams().Background().Wake()
@@ -1380,6 +1384,10 @@ type assistantView struct {
 	// the tasks no leader supervises.
 	MainSupervisesOwnTasks  bool `json:"main_supervises_own_tasks"`
 	SupervisionBatchMinutes int  `json:"supervision_batch_minutes"`
+	// SupervisionFrequency is how often to follow up, as the choice SupervisionIntervalMinutes is: immediate, every_10,
+	// every_30, every_60, or custom.
+	SupervisionFrequency       string `json:"supervision_frequency"`
+	SupervisionIntervalMinutes int    `json:"supervision_interval_minutes"`
 	// SupervisionDigestEnabled is the new routine-digest switch; false also covers a hub that has not opted in.
 	SupervisionDigestEnabled       bool `json:"supervision_digest_enabled"`
 	SupervisionTodoIntervalMinutes int  `json:"supervision_todo_interval_minutes"`
@@ -1594,6 +1602,8 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		PREventsRouteToAgent:            autonomy.BoolSetting(v.Permissions.SavedPolicy(), "assistant.pr_events_route_to_agent", v.PREventsRouteToAgent),
 		MainSupervisesOwnTasks:          !s.independentSupervision(v),
 		SupervisionBatchMinutes:         supervisionBatchViewMinutes(v, policy),
+		SupervisionFrequency:            supervisionFrequencyOf(v),
+		SupervisionIntervalMinutes:      supervisionIntervalMinutesOf(v),
 		SupervisionDigestEnabled:        supervisionDigestSwitchOn(v),
 		SupervisionTodoIntervalMinutes:  supervisionTodoIntervalMinutesOf(v),
 		SupervisionDedupWindowMinutes:   supervisionDedupWindowMinutesOf(v),

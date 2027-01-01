@@ -215,6 +215,7 @@ type handoverWakeRec struct {
 }
 type handoverSuperviseMem struct {
 	Batch, Told, TodoTold map[string]time.Time
+	Rounds                map[string]time.Time `json:",omitempty"`
 	Sent, Asks            map[string]string
 	Interval              time.Duration
 	Last, Outage          time.Time
@@ -275,7 +276,8 @@ func registerHandoverParticipants(s *Service, reg *writerlease.HandoverRegistry)
 		b.mu.Lock()
 		d := handoverSuperviseMem{
 			Batch: writerlease.PruneTimeMap(b.batch, cut, lim), Told: writerlease.PruneTimeMap(b.told, cut, lim), TodoTold: writerlease.PruneTimeMap(b.todoTold, cut, lim),
-			Sent: writerlease.CapMap(b.sent, lim), Asks: writerlease.CapMap(b.asks, lim),
+			Rounds: writerlease.PruneTimeMap(b.rounds.Started(), cut, lim),
+			Sent:   writerlease.CapMap(b.sent, lim), Asks: writerlease.CapMap(b.asks, lim),
 			Interval: b.batchInterval, Last: b.last.UTC(), Outage: b.lastOutageSince.UTC(),
 			EndedHolds: map[string]handoverHold{}, PendingMeta: pendingMeta, FailSeen: map[string]handoverFailSeen{}, Wakes: map[string]handoverWakeRec{},
 		}
@@ -328,6 +330,7 @@ func registerHandoverParticipants(s *Service, reg *writerlease.HandoverRegistry)
 		writerlease.CopyMapInto(&b.batch, writerlease.PruneTimeMap(d.Batch, cut, lim))
 		writerlease.CopyMapInto(&b.told, writerlease.PruneTimeMap(d.Told, cut, lim))
 		writerlease.CopyMapInto(&b.todoTold, writerlease.PruneTimeMap(d.TodoTold, cut, lim))
+		b.rounds.Restore(writerlease.PruneTimeMap(d.Rounds, cut, lim))
 		writerlease.CopyMapInto(&b.sent, d.Sent)
 		s.tasks.replyWaits.ObserveRestored(nil, d.Sent)
 		writerlease.CopyMapInto(&b.asks, d.Asks)

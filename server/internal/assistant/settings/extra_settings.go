@@ -101,6 +101,7 @@ func BindAllLabsAndExtra[P, C, T any](
 		c.ownedBoolEntry(SchedulesPausedKey, "schedules_paused", ownedBools["schedules_paused"], false),
 		c.profileBoolEntry(RuleSuggestionsEnabledKey, "rule_suggestions_enabled", b("rule_suggestions_enabled"), true),
 		c.profileBoolEntry(SupervisionDigestEnabledKey, "supervision_digest_enabled", b("supervision_digest_enabled"), false),
+		c.profileIntEntry(SupervisionIntervalKey, "supervision_interval_minutes", i("supervision_interval_minutes"), 0, 0, MaxSupervisionIntervalMinutes),
 		c.profileBoolEntry(SupervisionDirectionDenoiseKey, "supervision_direction_denoise", b("supervision_direction_denoise"), false),
 		c.profileBoolEntry(DirectionDecisionsWaitKey, "direction_decisions_wait", b("direction_decisions_wait"), false),
 	)

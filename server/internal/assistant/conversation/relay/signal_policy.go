@@ -42,6 +42,34 @@ func DigestAtOnce(g supervisequeue.Signal) bool {
 	return SignalClass(g).AtOnce() || g.DigestUrgency == supervision.UrgencyImmediate
 }
 
+// WaitsForRound reports whether g can wait for its conversation's next round when the owner set how often to follow up
+// (#52130): a routine check, finished work to review and news of a task's own closeout. What somebody is blocked on,
+// what the owner asked for, a failure that needs a remedy and high-priority or nearly due work (DigestUrgency) cannot,
+// and neither can a kind this does not know.
+func WaitsForRound(g supervisequeue.Signal) bool {
+	if g.P0 || g.TaskResultID != "" || g.DigestUrgency == supervision.UrgencyImmediate {
+		return false
+	}
+	switch g.Kind {
+	case supervisequeue.SigIdle:
+		return !g.Handoff && !g.SupervisorFollowUp() // those bring an owner's answer or a decision nobody took
+	case supervisequeue.SigReview, supervisequeue.SigAcceptanceRecheck, supervisequeue.SigUnjudged, supervisequeue.SigAllStopped, supervisequeue.SigStarted,
+		supervisequeue.SigPRMerged, supervisequeue.SigParentCloseout, supervisequeue.SigCoveredByDone, supervisequeue.SigTodoReady,
+		supervisequeue.SigBlockersUnblocked:
+		return true
+	case supervisequeue.SigReport:
+		return g.Report != supervisequeue.UpReportQuestion && g.Report != supervisequeue.UpReportBlocked
+	case supervisequeue.SigLeaderStuck, supervisequeue.SigForegroundStalled, supervisequeue.SigOverdue, supervisequeue.SigWriteConflict:
+		return false // notices, but of something that goes wrong until somebody acts
+	}
+	return !SignalClass(g).AtOnce()
+}
+
+// AllWaitForRound: nothing in list keeps its round from waiting.
+func AllWaitForRound(list []supervisequeue.Signal) bool {
+	return !slices.ContainsFunc(list, func(g supervisequeue.Signal) bool { return !WaitsForRound(g) })
+}
+
 // WaitsOnDecision: somebody waits on what the conversation decides about the signal, so a present owner holds the
 // message only for a short time.
 func WaitsOnDecision(g supervisequeue.Signal) bool {

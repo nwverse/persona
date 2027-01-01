@@ -154,6 +154,8 @@ type listedSessionRecord struct {
 	YieldSwitch  bool // nothing but its queue holds up a switch of it
 	Background   bool // the list showed background work
 	ParkedQueue  bool // it is idle and still holds a parked non-relayed runtime queue
+
+	RoundWait time.Duration // how long its next supervision round waits for the owner's follow-up interval
 }
 
 // Live is what changes while a round is made. It is asked under the ledger's lock.
@@ -170,7 +172,7 @@ type Live interface {
 func (b *Ledger) Round(ctx context.Context, list []proto.Session, rows []ListedSession, live Live) []Turn {
 	asked := make([]Row[Message], len(rows))
 	for i, r := range rows {
-		asked[i] = row{line: line{b: b, to: r.Session.SessionID, lead: r.Lead, urgent: r.Urgent, closed: r.Closed}, ListedSession: r, live: live}
+		asked[i] = row{line: line{b: b, to: r.Session.SessionID, lead: r.Lead, urgent: r.Urgent, closed: r.Closed, roundWait: r.RoundWait}, ListedSession: r, live: live}
 	}
 	return b.delivery().Round(ctx, func(now time.Time) { b.observeOwners(list, now) }, asked)
 }
@@ -181,6 +183,7 @@ type line struct {
 	to           string
 	lead, urgent bool
 	closed       bool
+	roundWait    time.Duration
 }
 
 func (l line) To() string          { return l.to }
@@ -207,6 +210,9 @@ func (l line) candidate(m Message, now time.Time) Candidate {
 		Urgent(l.urgent && m.Tier() < 2)
 	if !m.Withdrawn {
 		c = c.Hold(m.LookAfter.Sub(now))
+	}
+	if m.Tool == SuperviseTool && !m.Withdrawn && m.TriedAt.IsZero() && m.DoubtedAt.IsZero() {
+		c = c.Hold(l.roundWait)
 	}
 	if l.closed && !m.FromPerson() {
 		c = c.Hold(safetyrefusal.Forever)

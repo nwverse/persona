@@ -13,6 +13,7 @@ package supervision
 
 import (
 	"context"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 )
@@ -27,6 +28,8 @@ type Host interface {
 	// TodoNow is to-do id's title and saved priority as the to-do book has them now (Service.todoNow); ok is false
 	// when there is no such to-do.
 	TodoNow(id string) (title, priority string, ok bool)
+	// TodoDueBy reports whether to-do id has a deadline at by or earlier.
+	TodoDueBy(id string, by time.Time) bool
 	// UrgencyModel is the small model that judges a notice's urgency (Service.digestUrgencyModel when a test set one,
 	// else the inbox triage purpose's model).
 	UrgencyModel() Model
