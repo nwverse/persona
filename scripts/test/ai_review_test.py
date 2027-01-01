@@ -1,0 +1,760 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/ci/ai_review.py and .github/workflows/ai-review.yml (#52660)."""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts" / "ci"))
+import ai_review  # noqa: E402
+
+
+SAMPLE_DIFF = """\
+diff --git a/server/app.py b/server/app.py
+index 1111111..2222222 100644
+--- a/server/app.py
++++ b/server/app.py
+@@ -10,4 +10,6 @@ def load(user):
+     if not user:
+         return None
+-    return fetch(user)
++    result = fetch(user)
++    if result is None:
++        return {}
++    return result
+diff --git a/removed.py b/removed.py
+deleted file mode 100644
+index 3333333..0000000
+--- a/removed.py
++++ /dev/null
+@@ -1,2 +0,0 @@
+-old_line_1
+-old_line_2
+"""
+
+
+class FakeGitHubClient:
+    """In-memory double for GitHubAppClient covering REST + GraphQL writes."""
+
+    def __init__(
+        self,
+        *,
+        pr: dict,
+        diff_text: str = SAMPLE_DIFF,
+        comments: list[dict] | None = None,
+        threads: list[dict] | None = None,
+        latest_pr: dict | None = None,
+    ):
+        self.repo = "example/repo"
+        self.owner = "example"
+        self.name = "repo"
+        self.token = "ghs_fake_installation_token_secret_value"
+        self._pr = pr
+        self._latest_pr = latest_pr
+        self._diff = diff_text
+        self.comments = list(comments or [])
+        self.threads = list(threads or [])
+        self.created_checks: list[dict] = []
+        self.updated_checks: list[tuple[int, dict]] = []
+        self.created_comments: list[tuple[int, str]] = []
+        self.updated_comments: list[tuple[int, str]] = []
+        self.created_reviews: list[tuple[int, dict]] = []
+        self.resolved_threads: list[tuple[str, str | None]] = []
+        self._get_pr_calls = 0
+
+    def get_pull_request(self, pr_number: int) -> dict:
+        self._get_pr_calls += 1
+        if self._get_pr_calls >= 2 and self._latest_pr is not None:
+            return self._latest_pr
+        return self._pr
+
+    def get_pull_request_diff(self, pr_number: int) -> str:
+        return self._diff
+
+    def create_check_run(self, payload: dict) -> dict:
+        check_id = 100 + len(self.created_checks) + 1
+        self.created_checks.append(payload)
+        return {"id": check_id, **payload}
+
+    def update_check_run(self, check_run_id: int, payload: dict) -> dict:
+        self.updated_checks.append((check_run_id, payload))
+        return {"id": check_run_id, **payload}
+
+    def list_issue_comments(self, pr_number: int) -> list[dict]:
+        return list(self.comments)
+
+    def create_issue_comment(self, pr_number: int, body: str) -> dict:
+        cid = 500 + len(self.created_comments) + 1
+        self.created_comments.append((pr_number, body))
+        self.comments.append({"id": cid, "user": {"login": "personaside-bot[bot]"}, "body": body})
+        return {"id": cid, "body": body}
+
+    def update_issue_comment(self, comment_id: int, body: str) -> dict:
+        self.updated_comments.append((comment_id, body))
+        return {"id": comment_id, "body": body}
+
+    def create_review(self, pr_number: int, payload: dict) -> dict:
+        self.created_reviews.append((pr_number, payload))
+        return {"id": 900 + len(self.created_reviews), **payload}
+
+    def list_review_threads(self, pr_number: int) -> list[dict]:
+        return list(self.threads)
+
+    def resolve_review_thread(self, thread_id: str, *, reply_body: str | None = None) -> None:
+        self.resolved_threads.append((thread_id, reply_body))
+
+
+class FakeArkClient:
+    """In-memory double for ArkClient asserting zero vault_ids and proper cleanup."""
+
+    def __init__(self, agent_response: str | Exception):
+        self._agent_response = agent_response
+        self.uploaded_files: list[tuple[str, bytes, str]] = []
+        self.deleted_files: list[str] = []
+        self.created_sessions: list[dict] = []
+        self.sent_messages: list[tuple[str, str, bool]] = []
+        self.archived_sessions: list[str] = []
+
+    def upload_file(self, filename: str, content: bytes, *, purpose: str = "agent") -> str:
+        self.uploaded_files.append((filename, content, purpose))
+        return f"file-{len(self.uploaded_files)}"
+
+    def wait_file_active(self, file_id: str, *, timeout_seconds: float = 60.0) -> None:
+        return None
+
+    def delete_file(self, file_id: str) -> None:
+        self.deleted_files.append(file_id)
+
+    def create_session(
+        self,
+        *,
+        agent_id: str,
+        environment_id: str,
+        title: str,
+        tags: list[dict[str, str]],
+        resources: list[dict] | None = None,
+    ) -> dict:
+        record = {
+            "id": f"sesn-fake-{len(self.created_sessions) + 1}",
+            "agent": {"type": "agent", "id": agent_id},
+            "environment_id": environment_id,
+            "vault_ids": [],
+            "title": title,
+            "tags": tags,
+            "resources": resources,
+        }
+        self.created_sessions.append(record)
+        return record
+
+    def wait_session_readable(self, session_id: str, *, attempts: int = 8) -> dict:
+        return {"id": session_id, "status": "idle"}
+
+    def send_user_message(self, session_id: str, text: str, *, use_byok: bool = False) -> dict:
+        self.sent_messages.append((session_id, text, use_byok))
+        return {"ok": True}
+
+    def poll_until_done(self, session_id: str, *, timeout_seconds: float = 720.0, interval_seconds: float = 5.0) -> dict:
+        if isinstance(self._agent_response, Exception):
+            raise self._agent_response
+        return {"id": session_id, "status": "idle"}
+
+    def list_events(self, session_id: str, *, order: str = "desc", limit: int = 50) -> list[dict]:
+        assert not isinstance(self._agent_response, Exception)
+        return [
+            {
+                "id": "evt-1",
+                "type": "agent.message",
+                "content": [{"type": "text", "text": self._agent_response}],
+            }
+        ]
+
+    def archive_session(self, session_id: str) -> None:
+        self.archived_sessions.append(session_id)
+
+
+def make_pr(
+    *,
+    number: int = 42,
+    state: str = "open",
+    draft: bool = False,
+    labels: list[str] | None = None,
+    private: bool = False,
+    base_sha: str = "a" * 40,
+    head_sha: str = "b" * 40,
+) -> dict:
+    return {
+        "number": number,
+        "state": state,
+        "draft": draft,
+        "title": "Fix nil handling in loader",
+        "body": "Handles missing records cleanly.",
+        "labels": [{"name": name} for name in (labels or [])],
+        "base": {"sha": base_sha, "repo": {"private": private}},
+        "head": {"sha": head_sha},
+    }
+
+
+def make_config(pr_number: int = 42, **overrides) -> ai_review.ReviewConfig:
+    defaults = dict(
+        repo="example/repo",
+        pr_number=pr_number,
+        app_id="123456",
+        private_key_pem="-----BEGIN RSA PRIVATE KEY-----\nFAKEKEYDATA\n-----END RSA PRIVATE KEY-----",
+        ark_api_key="ark_secret_api_key_value",
+        ark_base_url="https://ark.example.invalid/api/v3",
+        environment_id="env-test",
+        agent_byok="agent-byok",
+        agent_deepseek="agent-deepseek",
+        byok_model_key="byok_secret_model_key_value",
+        poll_timeout_seconds=30.0,
+        poll_interval_seconds=0.1,
+    )
+    defaults.update(overrides)
+    return ai_review.ReviewConfig(**defaults)
+
+
+class DiffParsingAndAnchoringTests(unittest.TestCase):
+    def test_parse_unified_diff_right_lines_tracks_added_and_context_only(self):
+        parsed = ai_review.parse_unified_diff_right_lines(SAMPLE_DIFF)
+        self.assertEqual(parsed, {"server/app.py": {10, 11, 12, 13, 14, 15}})
+        self.assertNotIn("removed.py", parsed)
+
+    def test_anchor_finding_single_and_multiline_and_out_of_diff(self):
+        right_lines = {"server/app.py": {10, 11, 12, 13, 14, 15}}
+        single = ai_review.NormalizedFinding(
+            fingerprint="f1",
+            fp_hash="11111111111111111111",
+            title="[P1] Single line",
+            body="Body",
+            severity="P1",
+            priority=1,
+            confidence_score=0.9,
+            path="server/app.py",
+            start_line=12,
+            end_line=12,
+        )
+        self.assertEqual(
+            ai_review.anchor_finding_to_diff(single, right_lines),
+            {"path": "server/app.py", "line": 12, "side": "RIGHT"},
+        )
+
+        multi = ai_review.NormalizedFinding(
+            fingerprint="f2",
+            fp_hash="22222222222222222222",
+            title="[P2] Multi line",
+            body="Body",
+            severity="P2",
+            priority=2,
+            confidence_score=0.8,
+            path="server/app.py",
+            start_line=12,
+            end_line=14,
+        )
+        self.assertEqual(
+            ai_review.anchor_finding_to_diff(multi, right_lines),
+            {
+                "path": "server/app.py",
+                "start_line": 12,
+                "start_side": "RIGHT",
+                "line": 14,
+                "side": "RIGHT",
+            },
+        )
+
+        # Partial overlap narrows to valid RIGHT lines.
+        partial = ai_review.NormalizedFinding(
+            fingerprint="f3",
+            fp_hash="33333333333333333333",
+            title="[P1] Partial",
+            body="Body",
+            severity="P1",
+            priority=1,
+            confidence_score=0.9,
+            path="server/app.py",
+            start_line=8,
+            end_line=11,
+        )
+        self.assertEqual(
+            ai_review.anchor_finding_to_diff(partial, right_lines),
+            {
+                "path": "server/app.py",
+                "start_line": 10,
+                "start_side": "RIGHT",
+                "line": 11,
+                "side": "RIGHT",
+            },
+        )
+
+        outside = ai_review.NormalizedFinding(
+            fingerprint="f4",
+            fp_hash="44444444444444444444",
+            title="[P2] Outside hunk",
+            body="Body",
+            severity="P2",
+            priority=2,
+            confidence_score=0.7,
+            path="server/app.py",
+            start_line=99,
+            end_line=101,
+        )
+        self.assertIsNone(ai_review.anchor_finding_to_diff(outside, right_lines))
+
+
+class JsonExtractionAndNormalizationTests(unittest.TestCase):
+    def test_extract_json_handles_strict_fenced_and_wrapped_prose(self):
+        raw = json.dumps({"findings": [], "overall_correctness": "patch is correct"})
+        self.assertEqual(ai_review.extract_json_object(raw)["overall_correctness"], "patch is correct")
+
+        fenced = f"Here is my review:\n```json\n{raw}\n```\nDone."
+        self.assertEqual(ai_review.extract_json_object(fenced)["overall_correctness"], "patch is correct")
+
+        wrapped = f"Note {{ignored}} before result: {raw} trailing text"
+        self.assertEqual(ai_review.extract_json_object(wrapped)["overall_correctness"], "patch is correct")
+
+    def test_normalize_review_payload_dedupes_sorts_and_normalizes_paths(self):
+        payload = {
+            "summary": "Updates loader fallback.",
+            "walkthrough": [{"path": "/workspace/repo/server/app.py", "change": "Return empty dict on None"}],
+            "findings": [
+                {
+                    "fingerprint": "server/app.py|p2|dup",
+                    "title": "Minor style note",
+                    "body": "Consider naming.",
+                    "severity": "P2",
+                    "code_location": {"path": "./server/app.py", "start_line": 15, "end_line": 15},
+                },
+                {
+                    "fingerprint": "server/app.py|p2|dup",
+                    "title": "Duplicate P2",
+                    "body": "Duplicate should be dropped.",
+                    "severity": "P2",
+                    "code_location": {"path": "server/app.py", "start_line": 15, "end_line": 15},
+                },
+                {
+                    "title": "[P0] Return type mismatch",
+                    "body": "Callers expect None, not {}.",
+                    "confidence_score": 0.95,
+                    "code_location": {
+                        "absolute_file_path": "/workspace/repo/server/app.py",
+                        "line_range": {"start": 13, "end": 14},
+                    },
+                },
+            ],
+            "overall_correctness": "patch is incorrect",
+            "overall_explanation": "Returning {} breaks callers checking `is None`.",
+            "overall_confidence_score": 0.92,
+        }
+        normalized = ai_review.normalize_review_payload(payload)
+        self.assertEqual(len(normalized.findings), 2)
+        self.assertEqual(normalized.findings[0].severity, "P0")
+        self.assertEqual(normalized.findings[0].path, "server/app.py")
+        self.assertEqual((normalized.findings[0].start_line, normalized.findings[0].end_line), (13, 14))
+        self.assertEqual(normalized.findings[1].severity, "P2")
+        self.assertTrue(normalized.findings[1].title.startswith("[P2] "))
+        self.assertEqual(normalized.walkthrough[0]["path"], "server/app.py")
+
+    def test_rejects_invalid_overall_correctness(self):
+        with self.assertRaises(ai_review.ReviewError):
+            ai_review.normalize_review_payload({"findings": [], "overall_correctness": "maybe"})
+
+
+class CheckRunAndAnnotationTests(unittest.TestCase):
+    def test_conclusion_and_annotation_levels_and_cap(self):
+        clean = ai_review.normalize_review_payload(
+            {
+                "summary": "Clean change.",
+                "findings": [
+                    {
+                        "title": "[P2] Nit",
+                        "body": "Non-blocking suggestion.",
+                        "severity": "P2",
+                        "code_location": {"path": "server/app.py", "start_line": 12, "end_line": 12},
+                    },
+                    {
+                        "title": "[P3] Info",
+                        "body": "Minor note.",
+                        "severity": "P3",
+                        "code_location": {"path": "server/app.py", "start_line": 13, "end_line": 13},
+                    },
+                ],
+                "overall_correctness": "patch is correct",
+            }
+        )
+        self.assertEqual(ai_review.decide_check_conclusion(clean), "success")
+        anns = ai_review.build_check_annotations(clean.findings)
+        self.assertEqual([a["annotation_level"] for a in anns], ["warning", "notice"])
+
+        # Even if overall_correctness says correct, a P1 finding forces action_required.
+        blocking = ai_review.normalize_review_payload(
+            {
+                "summary": "Has P1.",
+                "findings": [
+                    {
+                        "title": "[P1] Nil deref",
+                        "body": "Can crash.",
+                        "severity": "P1",
+                        "code_location": {"path": "server/app.py", "start_line": 12, "end_line": 14},
+                    }
+                ],
+                "overall_correctness": "patch is correct",
+            }
+        )
+        self.assertEqual(ai_review.decide_check_conclusion(blocking), "action_required")
+        self.assertEqual(ai_review.build_check_annotations(blocking.findings)[0]["annotation_level"], "failure")
+
+        many_findings = tuple(
+            ai_review.NormalizedFinding(
+                fingerprint=f"fp-{i}",
+                fp_hash=f"{i:020x}",
+                title=f"[P2] Issue {i}",
+                body="Body",
+                severity="P2",
+                priority=2,
+                confidence_score=0.8,
+                path="server/app.py",
+                start_line=10 + i,
+                end_line=10 + i,
+            )
+            for i in range(65)
+        )
+        self.assertEqual(len(ai_review.build_check_annotations(many_findings)), 50)
+
+
+class ThreadDedupAndResolveTests(unittest.TestCase):
+    def test_dedupes_existing_thread_resolves_fixed_thread_and_routes_out_of_diff(self):
+        fp_kept = ai_review.compute_fingerprint_hash("server/app.py|nil|load")
+        fp_fixed = ai_review.compute_fingerprint_hash("server/app.py|fixed|old")
+        fp_new = ai_review.compute_fingerprint_hash("server/app.py|new|check")
+
+        threads = [
+            {
+                "id": "PRRT_kept",
+                "isResolved": False,
+                "comments": {
+                    "nodes": [
+                        {
+                            "author": {"login": "personaside-bot"},
+                            "body": f"Old finding\n<!-- personaside-bot:fp:{fp_kept} -->",
+                        }
+                    ]
+                },
+            },
+            {
+                "id": "PRRT_fixed",
+                "isResolved": False,
+                "comments": {
+                    "nodes": [
+                        {
+                            "author": {"login": "personaside-bot[bot]"},
+                            "body": f"Fixed finding\n<!-- personaside-bot:fp:{fp_fixed} -->",
+                        }
+                    ]
+                },
+            },
+            {
+                "id": "PRRT_human",
+                "isResolved": False,
+                "comments": {
+                    "nodes": [
+                        {
+                            "author": {"login": "human-reviewer"},
+                            "body": f"Human comment\n<!-- personaside-bot:fp:{fp_fixed} -->",
+                        }
+                    ]
+                },
+            },
+            {
+                "id": "PRRT_already_resolved",
+                "isResolved": True,
+                "comments": {
+                    "nodes": [
+                        {
+                            "author": {"login": "personaside-bot"},
+                            "body": f"Already resolved\n<!-- personaside-bot:fp:{fp_new} -->",
+                        }
+                    ]
+                },
+            },
+        ]
+        unresolved = ai_review.extract_bot_unresolved_threads(threads)
+        self.assertEqual(unresolved, {fp_kept: ["PRRT_kept"], fp_fixed: ["PRRT_fixed"]})
+
+        review = ai_review.normalize_review_payload(
+            {
+                "summary": "Re-review after fix.",
+                "findings": [
+                    {
+                        "fingerprint": "server/app.py|nil|load",
+                        "title": "[P1] Still broken",
+                        "body": "Still occurs.",
+                        "severity": "P1",
+                        "code_location": {"path": "server/app.py", "start_line": 12, "end_line": 12},
+                    },
+                    {
+                        "fingerprint": "server/app.py|new|check",
+                        "title": "[P2] New inline issue",
+                        "body": "Add guard.",
+                        "severity": "P2",
+                        "code_location": {"path": "server/app.py", "start_line": 14, "end_line": 15},
+                    },
+                    {
+                        "fingerprint": "server/app.py|ood|line99",
+                        "title": "[P3] Out of diff",
+                        "body": "Lives outside diff hunk.",
+                        "severity": "P3",
+                        "code_location": {"path": "server/app.py", "start_line": 99, "end_line": 99},
+                    },
+                ],
+                "overall_correctness": "patch is incorrect",
+            }
+        )
+        right_lines = ai_review.parse_unified_diff_right_lines(SAMPLE_DIFF)
+        new_inline, out_of_diff, to_resolve, deduped = ai_review.plan_thread_reconciliation(
+            review.findings,
+            right_lines,
+            unresolved,
+        )
+        self.assertEqual(deduped, 1)
+        self.assertEqual(to_resolve, ["PRRT_fixed"])
+        self.assertEqual(len(new_inline), 1)
+        self.assertEqual(new_inline[0]["start_line"], 14)
+        self.assertEqual(new_inline[0]["line"], 15)
+        self.assertIn(f"<!-- personaside-bot:fp:{fp_new} -->", new_inline[0]["body"])
+        self.assertEqual(len(out_of_diff), 1)
+        self.assertEqual(out_of_diff[0].path, "server/app.py")
+
+
+class EndToEndDriverFlowTests(unittest.TestCase):
+    def test_summary_comment_idempotent_upsert(self):
+        gh = FakeGitHubClient(pr=make_pr())
+        body_v1 = f"{ai_review.SUMMARY_MARKER}\nFirst summary"
+        cid1 = ai_review.upsert_summary_comment(gh, 42, body_v1)
+        self.assertEqual(len(gh.created_comments), 1)
+        self.assertEqual(len(gh.updated_comments), 0)
+
+        body_v2 = f"{ai_review.SUMMARY_MARKER}\nUpdated summary"
+        cid2 = ai_review.upsert_summary_comment(gh, 42, body_v2)
+        self.assertEqual(cid1, cid2)
+        self.assertEqual(len(gh.created_comments), 1)
+        self.assertEqual(len(gh.updated_comments), 1)
+        self.assertEqual(gh.updated_comments[0], (cid1, body_v2))
+
+    def test_draft_and_ma_skip_and_stale_head_skips(self):
+        # Draft PR -> skipped check run, no Ark session created.
+        gh_draft = FakeGitHubClient(pr=make_pr(draft=True))
+        ark_draft = FakeArkClient("{}")
+        res = ai_review.run_review(
+            make_config(),
+            gh_factory=lambda *a, **kw: gh_draft,
+            ark_factory=lambda *a, **kw: ark_draft,
+        )
+        self.assertEqual(res["status"], "skipped")
+        self.assertEqual(len(ark_draft.created_sessions), 0)
+        self.assertEqual(gh_draft.created_checks[0]["conclusion"], "skipped")
+
+        # ma-skip label -> skipped check run, no Ark session created.
+        gh_skip = FakeGitHubClient(pr=make_pr(labels=["ma-skip"]))
+        ark_skip = FakeArkClient("{}")
+        res_skip = ai_review.run_review(
+            make_config(),
+            gh_factory=lambda *a, **kw: gh_skip,
+            ark_factory=lambda *a, **kw: ark_skip,
+        )
+        self.assertEqual(res_skip["status"], "skipped")
+        self.assertEqual(len(ark_skip.created_sessions), 0)
+        self.assertEqual(gh_skip.created_checks[0]["conclusion"], "skipped")
+
+        # Stale head discovered before publishing -> no review/comment posted, check cancelled, session archived.
+        agent_json = json.dumps(
+            {
+                "summary": "Review on old commit",
+                "findings": [],
+                "overall_correctness": "patch is correct",
+                "overall_explanation": "All good.",
+            }
+        )
+        gh_stale = FakeGitHubClient(
+            pr=make_pr(head_sha="b" * 40),
+            latest_pr=make_pr(head_sha="c" * 40),
+        )
+        ark_stale = FakeArkClient(agent_json)
+        res_stale = ai_review.run_review(
+            make_config(),
+            gh_factory=lambda *a, **kw: gh_stale,
+            ark_factory=lambda *a, **kw: ark_stale,
+        )
+        self.assertEqual(res_stale["status"], "skipped")
+        self.assertEqual(len(gh_stale.created_comments), 0)
+        self.assertEqual(len(gh_stale.created_reviews), 0)
+        self.assertEqual(gh_stale.updated_checks[-1][1]["conclusion"], "cancelled")
+        self.assertEqual(ark_stale.archived_sessions, ["sesn-fake-1"])
+
+    def test_private_repo_uploads_bundle_mounts_resource_and_cleans_up(self):
+        agent_json = json.dumps(
+            {
+                "summary": "Private repo change reviewed.",
+                "walkthrough": [{"path": "server/app.py", "change": "Adjusted fallback return."}],
+                "findings": [
+                    {
+                        "fingerprint": "server/app.py|p1|fallback",
+                        "title": "[P1] Unexpected dict return",
+                        "body": "Callers expect None.",
+                        "severity": "P1",
+                        "priority": 1,
+                        "confidence_score": 0.9,
+                        "code_location": {"path": "server/app.py", "start_line": 13, "end_line": 14},
+                    }
+                ],
+                "overall_correctness": "patch is incorrect",
+                "overall_explanation": "Breaks nil contract.",
+                "overall_confidence_score": 0.9,
+            }
+        )
+        gh = FakeGitHubClient(pr=make_pr(private=True))
+        ark = FakeArkClient(agent_json)
+        outcome = ai_review.run_review(
+            make_config(pr_number=42),
+            gh_factory=lambda *a, **kw: gh,
+            ark_factory=lambda *a, **kw: ark,
+            bundle_builder=lambda repo, base, head, token: b"BUNDLE_BYTES",
+        )
+        self.assertEqual(outcome["status"], "completed")
+        self.assertEqual(outcome["conclusion"], "action_required")
+        self.assertEqual(outcome["review_event"], "REQUEST_CHANGES")
+        self.assertEqual(len(ark.uploaded_files), 1)
+        self.assertEqual(ark.uploaded_files[0][2], "agent")
+        self.assertEqual(ark.deleted_files, ["file-1"])
+        self.assertEqual(ark.archived_sessions, ["sesn-fake-1"])
+        session = ark.created_sessions[0]
+        self.assertEqual(session["vault_ids"], [])
+        self.assertEqual(session["resources"][0]["type"], "file")
+        self.assertEqual(session["resources"][0]["file_id"], "file-1")
+        # Prompt must not contain GitHub installation token.
+        _, prompt_text, use_byok = ark.sent_messages[0]
+        self.assertTrue(use_byok)
+        self.assertNotIn(gh.token, prompt_text)
+        self.assertIn("/mnt/session/uploads/", prompt_text)
+
+    def test_select_agent_routing_and_fallback(self):
+        self.assertEqual(ai_review.select_agent(4, "byok", "ds"), ("ds", False))
+        self.assertEqual(ai_review.select_agent(5, "byok", "ds"), ("byok", True))
+        self.assertEqual(ai_review.select_agent(4, "byok", ""), ("byok", True))
+        self.assertEqual(ai_review.select_agent(5, "", "ds"), ("ds", False))
+
+    def test_missing_secrets_exits_zero_gracefully(self):
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/repo", "PR_NUMBER": "12"}, clear=True):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = ai_review.main([])
+            self.assertEqual(rc, 0)
+            self.assertIn("Skipping MA Review", buf.getvalue())
+
+    def test_error_and_logs_redact_secrets(self):
+        gh = FakeGitHubClient(pr=make_pr())
+        cfg = make_config()
+        leaked = f"boom token={gh.token} ark={cfg.ark_api_key} byok={cfg.byok_model_key}"
+        ark = FakeArkClient(RuntimeError(leaked))
+        with self.assertRaises(ai_review.ReviewError) as ctx:
+            ai_review.run_review(
+                cfg,
+                gh_factory=lambda *a, **kw: gh,
+                ark_factory=lambda *a, **kw: ark,
+            )
+        err_text = str(ctx.exception)
+        self.assertNotIn(gh.token, err_text)
+        self.assertNotIn(cfg.ark_api_key, err_text)
+        self.assertNotIn(cfg.byok_model_key, err_text)
+        self.assertIn("***REDACTED***", err_text)
+        # Session was still archived in finally, and check run updated to neutral with redacted message.
+        self.assertEqual(ark.archived_sessions, ["sesn-fake-1"])
+        check_summary = gh.updated_checks[-1][1]["output"]["summary"]
+        self.assertNotIn(cfg.ark_api_key, check_summary)
+        self.assertNotIn(gh.token, check_summary)
+
+
+class GitHubAppJwtAndSecurityTests(unittest.TestCase):
+    def test_create_github_app_jwt_signs_verifiable_rs256_token(self):
+        if not shutil.which("openssl"):
+            self.skipTest("openssl not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            priv = Path(tmp) / "priv.pem"
+            pub = Path(tmp) / "pub.pem"
+            subprocess.run(["openssl", "genrsa", "-out", str(priv), "2048"], check=True, capture_output=True)
+            subprocess.run(["openssl", "rsa", "-in", str(priv), "-pubout", "-out", str(pub)], check=True, capture_output=True)
+            token = ai_review.create_github_app_jwt("6495350", priv.read_text(encoding="utf-8"), now=1700000000)
+            parts = token.split(".")
+            self.assertEqual(len(parts), 3)
+            header = json.loads(base64.urlsafe_b64decode(parts[0] + "=="))
+            payload = json.loads(base64.urlsafe_b64decode(parts[1] + "=="))
+            self.assertEqual(header, {"alg": "RS256", "typ": "JWT"})
+            self.assertEqual(payload["iss"], "6495350")
+            self.assertEqual(payload["iat"], 1700000000 - 60)
+            self.assertEqual(payload["exp"], 1700000000 - 60 + 540)
+
+            sig = base64.urlsafe_b64decode(parts[2] + "=" * (-len(parts[2]) % 4))
+            sig_path = Path(tmp) / "sig.bin"
+            sig_path.write_bytes(sig)
+            verify = subprocess.run(
+                ["openssl", "dgst", "-sha256", "-verify", str(pub), "-signature", str(sig_path)],
+                input=f"{parts[0]}.{parts[1]}".encode("ascii"),
+                capture_output=True,
+            )
+            self.assertEqual(verify.returncode, 0, verify.stderr.decode("utf-8", errors="replace"))
+
+    def test_ark_create_session_always_sends_empty_vault_ids(self):
+        captured: list[tuple[str, str, dict]] = []
+
+        def fake_req(method, url, **kwargs):
+            captured.append((method, url, kwargs))
+            return 200, {"id": "sesn-123"}
+
+        client = ai_review.ArkClient("https://ark.example.invalid/api/v3", "ark-key", request_fn=fake_req)
+        client.create_session(
+            agent_id="agent-1",
+            environment_id="env-1",
+            title="example/repo#1",
+            tags=[{"key": "pr", "value": "1"}],
+        )
+        self.assertEqual(len(captured), 1)
+        body = captured[0][2]["body"]
+        self.assertEqual(body["vault_ids"], [])
+        self.assertEqual(body["agent"], {"type": "agent", "id": "agent-1"})
+
+    def test_workflow_enforces_security_boundaries(self):
+        wf_path = ROOT / ".github" / "workflows" / "ai-review.yml"
+        wf = yaml.load(wf_path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        triggers = wf["on"]
+        self.assertIn("pull_request_target", triggers)
+        self.assertIn("workflow_dispatch", triggers)
+        self.assertEqual(wf["permissions"], {})
+        job = wf["jobs"]["review"]
+        self.assertEqual(job["runs-on"], "persona-linux-fast")
+        self.assertIn("vars.AI_REVIEW_AUTO_ENABLED == 'true'", job["if"])
+        self.assertIn("contains(github.event.pull_request.labels.*.name, 'ai-review')", job["if"])
+        self.assertIn("github.event.pull_request.draft != true", job["if"])
+        self.assertIn("!contains(github.event.pull_request.labels.*.name, 'ma-skip')", job["if"])
+
+        checkout_steps = [s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
+        self.assertEqual(len(checkout_steps), 1)
+        checkout_with = checkout_steps[0]["with"]
+        self.assertEqual(checkout_with["ref"], "${{ github.event.repository.default_branch }}")
+        self.assertEqual(checkout_with["persist-credentials"], "false")
+        self.assertIn("scripts/ci/ai_review.py", checkout_with["sparse-checkout"])
+
+
+if __name__ == "__main__":
+    unittest.main()
