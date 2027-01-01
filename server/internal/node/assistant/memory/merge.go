@@ -136,13 +136,13 @@ func (o *Owner) ForUse(cwd string) string {
 	return o.mergedDirLocked(cwd)
 }
 
-// Lock and Unlock serialize the memory against the assistant tool core's multi-step file workflow, which calls
-// MergedDir while holding the lock (assistant.MemoryDeps).
-func (o *Owner) Lock()   { o.mu.Lock() }
-func (o *Owner) Unlock() { o.mu.Unlock() }
-
-// MergedDir is mergedDirLocked for callers that already hold Lock.
-func (o *Owner) MergedDir(cwd string) string { return o.mergedDirLocked(cwd) }
+// WithMergedDir runs fn with the merged memory directory while holding the owner's
+// serialization mutex, keeping lock acquisition and release private to Owner.
+func (o *Owner) WithMergedDir(cwd string, fn func(dir string)) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	fn(o.mergedDirLocked(cwd))
+}
 
 // mergedDirLocked is Dir with mu held.
 func (o *Owner) mergedDirLocked(cwd string) string {

@@ -565,7 +565,7 @@ struct SplitColumnControl: UIViewControllerRepresentable {
             guard let page = split.viewController(for: .secondary) else { return false }
             var queue: [UIViewController] = [page]
             while let next = queue.popLast() {
-                if let nav = next as? UINavigationController, nav.viewControllers.count > 1, nav.view.window != nil { return true }
+                if let nav = next as? UINavigationController, nav.canSwipeBack, nav.view.window != nil { return true }
                 queue.append(contentsOf: next.children)
             }
             return false

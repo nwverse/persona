@@ -642,7 +642,8 @@ func (c clubTestConn) Actions() []proto.Tool {
 }
 
 func (c clubTestConn) Describe(_ context.Context, name string, args json.RawMessage) (Action, string, error) {
-	return Action{Name: name, Visible: "Personal Agent"}, name + " " + string(args), nil
+	return Action{Name: name, Visible: "Personal Agent",
+		Preview: &proto.ApprovalMessagePreview{Channel: "club", Operation: "send", Body: "full body"}}, name + " " + string(args), nil
 }
 
 func (c clubTestConn) Do(_ context.Context, name string, args json.RawMessage) (string, error) {

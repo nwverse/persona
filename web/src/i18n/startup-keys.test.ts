@@ -416,7 +416,6 @@ describe("startupMatcher", () => {
     const configured = startupMatcher(startup);
     expect(configured("chat-chatview.escape_again")).toBe(true);
     for (const key of ["settings-shortcutsettings.escape", "settings-shortcutsettings.escape_hint",
-      "sidebar.nav_history_hint_back_to", "sidebar.nav_history_hint_forward_to",
       "lib-connection.detail_online", "lib-connection.detail_no_network", "lib-connection.detail_restarting"]) {
       expect(configured(key), key).toBe(false);
     }

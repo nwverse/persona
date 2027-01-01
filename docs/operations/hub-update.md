@@ -411,6 +411,10 @@ a late release response cannot overwrite a development selection or active insta
 
 Ordinary automatic/manual updates wait for the shared Hub idle check before backup and switching:
 working turns, conversations awaiting blocking user input, and active redeploys can hold the update.
+The hub asks each computer without reserving it before taking a development snapshot. It asks again after
+the snapshot and still confirms at handover. If work starts in between, the update waits again and reuses
+that snapshot. In this wait, the status response and event include `waiting_after_backup: true` so Settings
+keeps Backup checked even after a reload. The regular `backup` receipt can belong to an earlier update.
 A local runtime can report `capabilities.independent_turn` on a working session when it observes a turn
 that runs independently of Persona. The session still shows as working. An update can proceed only when the runtime
 confirms that observation again during the native idle check. A missing launch record alone cannot clear a blocker.

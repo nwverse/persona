@@ -24,10 +24,6 @@ import (
 
 type readonlyPreflightHost struct{ *applyBindingHost }
 
-func (h readonlyPreflightHost) MachineByName(ctx context.Context, name string) (assistantwire.Device, bool) {
-	return h.Device(ctx, name)
-}
-
 func TestReadonlyCodexUnplacedPreflight(t *testing.T) {
 	h := readonlyPreflightHost{newApplyBindingHost(t)}
 	h.SetDevices(assistantwire.Device{ID: "box", Online: true})

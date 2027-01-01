@@ -25,7 +25,7 @@ func (n *Node) assistantExecution(ctx context.Context, id string) proto.Assistan
 	}
 	n.mu.Lock()
 	status := n.processes.Status(id)
-	_, recovering := n.recoveries().Sending(id)
+	_, recovering := n.processes.Recoveries().Sending(id)
 	n.mu.Unlock()
 	if status.Alive {
 		out.Source, out.Harness = "native", status.Agent

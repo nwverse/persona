@@ -106,7 +106,7 @@ func TestOrcaSendTypesIntoTheDrivenPane(t *testing.T) {
 	n.mu.Lock()
 	seedLiveAgents(n, map[string]host.Agent{})
 	seedHostAnswer(n, host.Orca, 1, nil, nil)
-	n.processSessions = nil
+	n.observations.ResetLocked()
 	n.panes.Bind(n.paneGrants(), pane, sidB)
 	n.panePIDs[pane] = panePID{pid: 0, checked: time.Now()}
 	n.mu.Unlock()

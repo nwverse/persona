@@ -59,7 +59,7 @@ func waitForModel(until, now time.Time) error {
 // Use the turn timestamp for an unadvertised reset. A queue retry must never
 // extend its own cooldown. A later successful check can clear old evidence.
 func (c *Component) supervisionTurnWait(ctx context.Context, machine, model string, sess proto.Session, now time.Time) error {
-	lim := c.host.LimitOfTurn(sess)
+	lim := LimitOfTurn(sess)
 	// Older nodes could report a gateway quota as transient and omit its reset.
 	quota := lim.TurnErrorKind == proto.TurnErrorUsageLimit || assistantwire.GatewayQuotaText(lim.TurnError)
 	if lim.TurnError == "" || !quota && !modelretry.RateLimited(lim.TurnError) {

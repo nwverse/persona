@@ -87,7 +87,7 @@ func (n Gate) checkCore(ctx context.Context, session, cwd, command string, ix pr
 	// directory. Keep the actual execution directory separately for the
 	// manager's exact-call continuation fingerprint.
 	ix.ExecutionCwd = cwd
-	ix.OutwardWrite = false
+	ix.OutwardWrite, ix.OutboundReviewState = false, ""
 	ix.MessagePreview = nil // only the node's own parse of this command may fill it
 	snapshot := n.link.Snapshot(ctx)
 	cfg := snapshot.Config()

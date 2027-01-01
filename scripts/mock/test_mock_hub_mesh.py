@@ -20,10 +20,17 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_process
 
 MOCK = Path(__file__).with_name("mock_hub.py")
 LOOPBACK = "127.0.0.1"
+# Contended CI runners can starve the hub process for well over ten seconds (#52641).
+STARTUP_TIMEOUT_SECONDS = 30
+# SIGTERM handling can be slow on a loaded runner; the default five seconds turned a failed-start diagnostic into a
+# TimeoutExpired from stop().
+STOP_TIMEOUT_SECONDS = 15
 
 
 def free_ports(n):
@@ -62,9 +69,9 @@ class Mock:
         self.port, self.base = port, f"http://{LOOPBACK}:{port}"
         self.log = tempfile.TemporaryFile()
         clean = {k: v for k, v in os.environ.items() if not k.startswith("MOCK_")}
-        self.process = subprocess.Popen([sys.executable, "-I", str(MOCK)], env=dict(clean, PORT=str(port), **env),
+        self.process = subprocess.Popen([sys.executable, "-I", "-u", str(MOCK)], env=dict(clean, PORT=str(port), **env),
                                         stdout=self.log, stderr=self.log)
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
                 raise RuntimeError("mock hub exited: " + self.output())
@@ -74,16 +81,17 @@ class Mock:
             except (URLError, OSError):
                 time.sleep(0.1)
         self.stop()
-        raise RuntimeError("mock hub did not answer in 30 s")
+        raise RuntimeError("mock hub did not answer in %d s: %s"
+                           % (STARTUP_TIMEOUT_SECONDS, self.output()))
 
     def output(self):
         self.log.seek(0)
         return self.log.read().decode(errors="replace")[-2000:]
 
     def stop(self):
-        mock_process.stop(self.process)
+        mock_process.stop(self.process, timeout=STOP_TIMEOUT_SECONDS)
         self.log.close()
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + STOP_TIMEOUT_SECONDS
         while listening(self.port) and time.monotonic() < deadline:
             time.sleep(0.1)
         if listening(self.port):

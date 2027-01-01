@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zlib.h> /* The test host decodes the synthetic PNGs, never the library. */
 
 #include "persona_core.h"
 
@@ -2494,6 +2495,111 @@ static void check_tool_names(const char *fixtures, const char *manifest_path) {
     printf("c-abi: %s %zu/81 complete results, swapped manifest rejected\n", domain, matched);
 }
 
+/* ---------- reply language and automatic avatar seed ---------- */
+
+static uint32_t png_u32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+/* Only the synthetic PNG layout: RGBA8, one IDAT, filter 0 on every row. Fail on any other encoding. */
+static int fixture_rgba(const uint8_t *png, size_t length, uint8_t rgba[1024]) {
+    static const uint8_t header[] = {0,0,0,16, 0,0,0,16, 8,6,0,0,0};
+    static const char *const kinds[] = {"IHDR", "IDAT", "IEND"};
+    if (!png || length < 8 || memcmp(png, "\x89PNG\r\n\x1a\n", 8)) return 0;
+    size_t pos = 8;
+    uint8_t rows[16 * 65];
+    for (size_t i = 0; i < 3; ++i) {
+        if (length - pos < 12) return 0;
+        uint32_t n = png_u32(png + pos);
+        const uint8_t *kind = png + pos + 4, *data = kind + 4;
+        if (n > length - pos - 12 || n > 4096 || memcmp(kind, kinds[i], 4) ||
+            crc32(0, kind, 4 + n) != png_u32(data + n)) return 0;
+        if (i == 0 && (n != sizeof header || memcmp(data, header, sizeof header))) return 0;
+        if (i == 1) {
+            uLongf size = sizeof rows;
+            uLong packed = n;
+            if (uncompress2(rows, &size, data, &packed) != Z_OK || size != sizeof rows || packed != n) return 0;
+        }
+        if (i == 2 && n != 0) return 0;
+        pos += n + 12;
+    }
+    for (size_t y = 0; y < 16; ++y) {
+        if (rows[y * 65] != 0) return 0;
+        memcpy(rgba + y * 64, rows + y * 65 + 1, 64);
+    }
+    return pos == length;
+}
+
+static JValue *project_avatar(const char *fixtures, const char *file) {
+    if (!file || !*file || strpbrk(file, "/\\")) return NULL;
+    char path[4096];
+    int size = snprintf(path, sizeof(path), "%s/look-colors/%s", fixtures, file);
+    if (size < 0 || (size_t)size >= sizeof path) return NULL;
+    size_t length = 0;
+    uint8_t rgba[1024], *png = read_file(path, &length);
+    int ok = fixture_rgba(png, length, rgba);
+    free(png);
+    if (!ok) return NULL;
+    PersonaCoreBytes result = persona_core_project_look_colors(rgba, sizeof rgba);
+    JValue *value = result.data && result.length ? json_parse(result.data, result.length) : NULL;
+    persona_core_bytes_free(result);
+    return value;
+}
+
+static void check_reply_and_color(const char *fixtures, const char *manifest_path) {
+    JValue *manifest = load_json(manifest_path);
+    if (jcount(manifest) != 2) fail("reply-color", "manifest", "expected two suites");
+    for (int colors = 0; colors <= 1; ++colors) {
+        const char *domain = colors ? "look-colors" : "reply-language";
+        size_t count = colors ? 5 : 22;
+        char path[4096];
+        snprintf(path, sizeof path, "%s/%s/cases.json", fixtures, domain);
+        JValue *doc = load_json(path);
+        const JValue *cases = jget(doc, "cases"), *names = jget(manifest, domain);
+        long version = 0;
+        if (!jint(jget(doc, "version"), &version) || version != 1 || !ordered_manifest_matches(cases, names, count)) {
+            fail(domain, "manifest", "version, case names or order differ");
+            jfree(doc);
+            continue;
+        }
+        reject_swapped_names(domain, "manifest", cases, names);
+        size_t matched = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const JValue *row = jat(cases, i), *expected = jget(row, colors ? "expected_seed" : "expected");
+            const char *name = jstr(jat(names, i));
+            JValue *actual = colors ? project_avatar(fixtures, jstr(jget(row, "file")))
+                                    : project_case(persona_core_project_reply_language, jget(row, "input"));
+            if (!expected || !actual || !jequal(actual, expected)) {
+                fail(domain, name, "complete projection differs or PNG decode failed");
+            } else {
+                ++matched;
+                JValue *wrong = colors ? jstring("#000000") : jclone(expected);
+                if (!colors) jset(wrong, "lang", jstring("wrong"));
+                if (!wrong || jequal(actual, wrong)) fail(domain, name, "wrong result not detected");
+                jfree(wrong);
+            }
+            jfree(actual);
+        }
+        printf("c-abi: %s %zu/%zu complete ordered results, swapped names rejected\n", domain, matched, count);
+        jfree(doc);
+    }
+    jfree(manifest);
+    check_display_errors(persona_core_project_reply_language, "reply-language");
+    expect_empty(persona_core_project_reply_language, "reply-language", "size", "{\"text\":\"\",\"full_size\":-1}");
+    expect_empty(persona_core_project_reply_language, "reply-language", "duplicate", "{\"text\":\"\",\"text\":\"\"}");
+    expect_empty(persona_core_project_reply_language, "reply-language", "injected", "{\"text\":\"\",\"expected\":{}}");
+    const uint8_t pixel[] = {0, 0, 0, 0};
+    const size_t rejected[] = {0, 1, 2, 3, 4 * 1024 * 1024 + 4, SIZE_MAX};
+    for (size_t i = 0; i < sizeof rejected / sizeof(*rejected); ++i) {
+        PersonaCoreBytes result = persona_core_project_look_colors(pixel, rejected[i]);
+        if (result.data || result.length || result.capacity) fail("look-colors", "length", "invalid size accepted");
+        persona_core_bytes_free(result);
+    }
+    PersonaCoreBytes empty = persona_core_project_look_colors(NULL, 4);
+    if (empty.data || empty.length || empty.capacity) fail("look-colors", "null", "null accepted");
+    persona_core_bytes_free(empty);
+}
+
 static void check_deep_links(const char *fixtures, const char *manifest_path) {
     static const struct { const char *op; size_t count; } suites[] = {{"build", 28}, {"links", 4}, {"parse", 78}};
     const char *domain = "deep-links";
@@ -3360,11 +3466,12 @@ static void check_storage(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 16) {
+    if (argc != 17) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
-                        "<background fold manifest> <link and title manifest> <counts manifest> <tool names manifest>\n");
+                        "<background fold manifest> <link and title manifest> <counts manifest> <tool names manifest> "
+                        "<reply language and look colors manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -3385,7 +3492,7 @@ int main(int argc, char **argv) {
         "link-routing/url-classification.json", "permission-title/cases.json",
         "model-names/names.json", "file-kinds/kinds.json",
         "counts/views.json", "token-count/cases.json",
-        "tool-names/cases.json",
+        "tool-names/cases.json", "reply-language/cases.json", "look-colors/cases.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
     };
@@ -3424,6 +3531,7 @@ int main(int argc, char **argv) {
     check_file_kinds(argv[1]);
     check_counts(argv[1], argv[14]);
     check_tool_names(argv[1], argv[15]);
+    check_reply_and_color(argv[1], argv[16]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();
@@ -3442,6 +3550,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, sidebar-chats 39, fold changes 13, fold sources 11, deep-links 28+4+78+12, side-fold 15, card-actions 33+4, background-fold 20, link-routing 50, permission-title 16, model-names 164, file-kinds 426, counts-views 14, token-count 26, tool-names 81, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, sidebar-chats 39, fold changes 13, fold sources 11, deep-links 28+4+78+12, side-fold 15, card-actions 33+4, background-fold 20, link-routing 50, permission-title 16, model-names 164, file-kinds 426, counts-views 14, token-count 26, tool-names 81, reply-language 22, look-colors 5, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }
