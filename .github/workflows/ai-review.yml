@@ -10,7 +10,7 @@ name: AI Review
 
 on:
   pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review]
+    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -36,6 +36,11 @@ jobs:
         github.event_name == 'pull_request_target'
         && github.event.pull_request.draft != true
         && !contains(github.event.pull_request.labels.*.name, 'ma-skip')
+        && (
+          (github.event.action != 'labeled' && github.event.action != 'unlabeled')
+          || (github.event.action == 'labeled' && github.event.label.name == 'ai-review')
+          || (github.event.action == 'unlabeled' && github.event.label.name == 'ma-skip')
+        )
         && (
           vars.AI_REVIEW_AUTO_ENABLED == 'true'
           || contains(github.event.pull_request.labels.*.name, 'ai-review')
