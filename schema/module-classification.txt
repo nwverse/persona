@@ -616,6 +616,7 @@ go server/internal/assistant/task/lifecycleapi core
 go server/internal/assistant/task/lifecycleapi/integration core
 go server/internal/assistant/task/links core
 go server/internal/assistant/task/links/linksadapt core
+go server/internal/assistant/task/manualreview core
 go server/internal/assistant/task/orphans core
 go server/internal/assistant/task/orphans/internal/door core
 go server/internal/assistant/task/orphans/orphantest core

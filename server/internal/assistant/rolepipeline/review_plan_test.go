@@ -81,7 +81,7 @@ func completedReviewPipeline(t *testing.T, now time.Time) *assistantwire.RolePip
 	t.Helper()
 	p := testPipeline(t, 1)
 	head := progressToReview(t, p, now)
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
 		Head: head, Verdict: assistantwire.RoleVerdictPass}, now); err != nil {
 		t.Fatalf("review pass: %v", err)
 	}

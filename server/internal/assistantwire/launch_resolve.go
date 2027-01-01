@@ -73,6 +73,10 @@ type LaunchDraftInput struct {
 	// ReadonlyElsewhere lets read-only work whose role has no Agent that enforces it on this computer run on another one
 	// there that does (ReadonlyFallbackOutsideRole). It never makes the work writable. Never read from a request.
 	ReadonlyElsewhere bool `json:"-"`
+	// PipelineReview marks the review or verification of a trusted collaboration pipeline. It runs on the Agent it is
+	// configured with: held to read-only where that Agent can be, else by its instructions alone (ReadonlyModeInstructions).
+	// The caller decides it, never a request: a visitor's, an inbox's or an explicitly read-only task keeps the hard guard.
+	PipelineReview bool `json:"-"`
 }
 
 // LaunchDefaultsInput carries one defaults layer (SpaceDefault, ModelConfig, or parent Custody) into launchadapt.Facts.
@@ -210,8 +214,13 @@ type ResolvedLaunchWire struct {
 	ReadonlyFallback    *ReadonlyFallbackWire      `json:"readonly_fallback,omitempty"`
 	Sources             LaunchSourcesWire          `json:"sources"`
 	Notices             []LaunchNoticeWire         `json:"notices,omitempty"`
-	// ReadonlyMode records the assistant policy at launch resolution. Empty and unknown values retain sandbox enforcement.
+	// ReadonlyMode records the assistant policy at launch resolution, or for a pipeline review what really holds its Agent
+	// back. Empty and unknown values retain sandbox enforcement.
 	ReadonlyMode string `json:"readonly_mode,omitempty"`
+	// PipelineReview is the draft's: a computer that refuses to enforce read-only leaves the review to its instructions.
+	PipelineReview bool `json:"-"`
+	// ReviewModeLimit is the most a review on instructions alone may start in, the mode of the work it reviews.
+	ReviewModeLimit string `json:"-"`
 }
 
 // TaskCardBody carries a task wake or the launch binding recorded before its session exists.
@@ -462,6 +471,10 @@ func claudeModelMatchesTier(model, tier string) bool {
 	return matched
 }
 
+// ReadonlyModeInstructions is the ReadonlyMode of a pipeline review whose own Agent cannot be held to read-only on its
+// computer: only its instructions keep it from writing. A hub from before this value reads it as enforced.
+const ReadonlyModeInstructions = "instructions"
+
 // WithReadonlyMode records the assistant policy without changing the other resolved choices.
 func (r ResolvedLaunchWire) WithReadonlyMode(mode string) ResolvedLaunchWire {
 	r.ReadonlyMode = mode
@@ -473,6 +486,12 @@ func (r ResolvedLaunchWire) WithReadonlyMode(mode string) ResolvedLaunchWire {
 // mode, which is enforced. A session that resumes although its launch could not be resolved again names no capability,
 // and keeps the guard that prior needs.
 func (r ResolvedLaunchWire) FollowReadonlyMode(prior ResolvedLaunchWire, setting string) ResolvedLaunchWire {
+	if prior.ReadonlyMode == ReadonlyModeInstructions { // what its Agent can do decides, not the setting
+		if r.ReadonlyMode == "" {
+			r.ReadonlyMode = ReadonlyModeInstructions
+		}
+		return r
+	}
 	if prior.PromptOnlyReadonly() {
 		r, prior = r.WithReadonlyMode(setting), prior.WithReadonlyMode(setting)
 	}
@@ -482,10 +501,11 @@ func (r ResolvedLaunchWire) FollowReadonlyMode(prior ResolvedLaunchWire, setting
 	return r
 }
 
-// PromptOnlyReadonly reports whether a read-only Claude Code or Codex launch explicitly uses instructions alone.
-// Other read-only launches require hard protection.
+// PromptOnlyReadonly reports whether a read-only launch runs on instructions alone: Claude Code or Codex under the
+// owner's setting, or a pipeline review whose Agent cannot be held. Other read-only launches require hard protection.
 func (r ResolvedLaunchWire) PromptOnlyReadonly() bool {
-	return r.Capability == "readonly" && r.ReadonlyMode == "prompt" && (r.Runtime == "claude" || r.Runtime == "codex")
+	return r.Capability == "readonly" && (r.ReadonlyMode == ReadonlyModeInstructions ||
+		r.ReadonlyMode == "prompt" && (r.Runtime == "claude" || r.Runtime == "codex"))
 }
 
 // EnforcesReadonly reports whether the resolved readonly capability requires the node's hard dispatch guard.

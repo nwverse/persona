@@ -3129,10 +3129,27 @@ class HttpTasksApi internal constructor(
         return persona.core.contracts.api.FeedTail(first, oldest = first.items.firstOrNull()?.at.takeUnless { first.olderCursor.isNullOrEmpty() })
     }
 
+    /** Whether [owner] advertises negotiated feed timeline display metadata (`assistant_timeline_v1`). */
+    private fun supportsFeedTimelineMeta(owner: String): Boolean {
+        val choice = AssistantManagerChoice.current.value
+        val roster = AssistantManagerChoice.roster(choice.hubId)
+        return persona.core.contracts.api.targetHistorySupportsTimeline(
+            helloFeatures = features?.value.orEmpty(),
+            targetManagerId = owner,
+            defaultManagerId = choice.defaultId,
+            roster = roster,
+        )
+    }
+
     @OptIn(ExperimentalSerializationApi::class)
     private suspend fun readFeedTail(conversation: String, owner: String, selector: Pair<String, String>): FeedResponse {
+        val query = buildMap {
+            put(ManagerQuery, owner)
+            put(selector.first, selector.second)
+            if (supportsFeedTimelineMeta(owner)) put("timeline_meta", "1")
+        }
         val (response, _) = streamGet(
-            path("assistant", "conversations", conversation, "feed", query = mapOf(ManagerQuery to owner, selector)),
+            path("assistant", "conversations", conversation, "feed", query = query),
             FeedResponse.streamingSerializer(),
         ) { FeedResponse() }
         (response.items + response.pendingItems).forEach { feedOwners.putIfAbsent(it.id, owner) }
@@ -3158,6 +3175,7 @@ class HttpTasksApi internal constructor(
                 if (paginated) put("paginate", "1")
                 since?.let { put("since", it) }
             }
+            if (supportsFeedTimelineMeta(owner)) put("timeline_meta", "1")
         }
         // This app clips the feed to its loaded history itself (AssistantLines.lines, earliest), so a read without since
         // gets all of it; a client that does not declare it gets the last day plus open cards (#23048).

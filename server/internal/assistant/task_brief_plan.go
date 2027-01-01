@@ -241,7 +241,7 @@ func (s *Service) planBriefsFromOrigin(ctx context.Context, machine, conversatio
 			origin = &o
 		}
 		rec := *origin
-		if current, ok := s.tbriefs.CommittedOfTodo(s, t.ReuseTodo); ok {
+		if current, ok := s.tbriefs.CommittedOfTodo(s, t.ReuseTodo); ok && !t.manualReview {
 			if contract.ChangesFrom(current) != (briefs.TaskContract{}) {
 				reused, _ := s.todoNow(t.ReuseTodo)
 				return dispatchmatch.ContinuationContractError(i+1, t.ReuseTodo, false, reused.ClosedForGood())

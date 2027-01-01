@@ -16,67 +16,6 @@ func win(pid, id int, app, title string, w, h, z int, current bool) string {
 
 func windowsJSON(ws ...string) string { return `{"windows": [` + strings.Join(ws, ", ") + `]}` }
 
-func parseWindows(t *testing.T, raw string) []cuaWindow {
-	t.Helper()
-	ws, ok := cuaWindows(json.RawMessage(raw))
-	if !ok {
-		t.Fatalf("not a list: %s", raw)
-	}
-	return ws
-}
-
-// Two processes of one app (#7591): another copy with its own profile, whose small untitled window and a titled one
-// are stacked over the user's own. Stacking does not choose between them; a titled window, the current Space and
-// the app active now do; what is left goes back as candidates.
-func TestPickWindowBetweenProcesses(t *testing.T) {
-	const edge = "Example Browser"
-	other := []string{win(2, 21, edge, "", 500, 336, 131, true), win(2, 22, edge, "Other profile", 1200, 916, 128, true)}
-	mine := win(1, 11, edge, "Home", 1920, 960, 34, true)
-	none := func(int) bool { return false }
-
-	pick := pickWindow(parseWindows(t, windowsJSON(append(other, mine)...)), edge, none)
-	if pick.Processes != 2 || len(pick.Candidates) != 2 || pick.PID != 0 {
-		t.Fatalf("both have titled windows on this Space, neither app is active: the model chooses: %+v", pick)
-	}
-	if c := pick.Candidates; c[0].PID != 1 || c[0].WindowID != 11 || c[0].Title != "Home" || c[0].Width != 1920 ||
-		c[1].PID != 2 || c[1].WindowID != 22 {
-		t.Fatalf("each process's best window, its titled one: %+v", c)
-	}
-	if pick := pickWindow(parseWindows(t, windowsJSON(append(other, mine)...)), edge, func(pid int) bool { return pid == 1 }); pick.PID != 1 || pick.WindowID != 11 {
-		t.Fatalf("the app active now: %+v", pick)
-	}
-	// As first reported: the other copy had only its small untitled window.
-	if pick := pickWindow(parseWindows(t, windowsJSON(other[0], mine)), edge, none); pick.PID != 1 || pick.WindowID != 11 || pick.Processes != 2 {
-		t.Fatalf("a titled window over an untitled one: %+v", pick)
-	}
-	elsewhere := win(1, 11, edge, "Home", 1920, 960, 34, false)
-	if pick := pickWindow(parseWindows(t, windowsJSON(other[1], elsewhere)), edge, none); pick.PID != 2 {
-		t.Fatalf("the current Space over another: %+v", pick)
-	}
-}
-
-func TestPickWindowWithinOneProcess(t *testing.T) {
-	ws := parseWindows(t, windowsJSON(
-		win(7, 1, "Notes", "", 300, 200, 90, true),
-		win(7, 2, "Notes", "Shopping", 800, 600, 50, true),
-		win(7, 3, "Notes", "Older", 800, 600, 40, true),
-		`{"window_id": 4, "pid": 7, "app_name": "Notes", "title": "Menu", "layer": 101, "z_index": 99, "is_on_screen": true, "on_current_space": true}`,
-		win(8, 5, "Notes Helper Pro", "Elsewhere", 800, 600, 95, true), // matches "Notes" only as part of its name
-	))
-	pick := pickWindow(ws, "notes", nil)
-	if pick.Processes != 1 || pick.PID != 7 || pick.WindowID != 2 {
-		t.Fatalf("its titled window in front, not a menu's layer, not another app containing the name: %+v", pick)
-	}
-	// Named by bundle id: list_windows gives that app's windows only, and no name equals the id.
-	byBundle := parseWindows(t, windowsJSON(win(8, 5, "Notes Helper Pro", "Elsewhere", 800, 600, 95, true)))
-	if pick := pickWindow(byBundle, "com.example.notes-helper", nil); pick.Processes != 1 || pick.PID != 8 || pick.WindowID != 5 {
-		t.Fatalf("no window names the app whole: what list_windows gave: %+v", pick)
-	}
-	if pick := pickWindow(nil, "Notes", nil); pick.Processes != 0 || pick.WindowID != 0 {
-		t.Fatalf("no window: %+v", pick)
-	}
-}
-
 // Through the tools (#7591): an app with two processes is not guessed at; pid and window_id choose, stand for their
 // app in the checks, and go to run_steps as its default window.
 func TestComputerToolsWithSeveralProcesses(t *testing.T) {

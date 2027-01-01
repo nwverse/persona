@@ -22,7 +22,12 @@ enum AXTreeBuilder {
         var index: [String: AXUIElement] = [:]
         var path: [Int] = []
         let descriptor = descriptor(for: root, pid: pid, path: &path, index: &index)
-        let tree = ControlTreeBuilder.build(app: app, pid: pid, windowID: windowID, root: descriptor)
+        var tree = ControlTreeBuilder.build(app: app, pid: pid, windowID: windowID, root: descriptor)
+        if let window, let frame = bounds(window), let scale = displayScale(for: frame) {
+            tree.window = ControlWindow(x: Double(frame.x), y: Double(frame.y),
+                                        width: Double(frame.width), height: Double(frame.height),
+                                        scale: scale)
+        }
         return Result(tree: tree, index: index)
     }
 
@@ -97,6 +102,40 @@ enum AXTreeBuilder {
             width: width,
             height: height,
             children: descriptors)
+    }
+
+    /// Focuses the element for a stable ref without pressing it. Returns false when the ref is unknown or cannot focus.
+    static func focus(ref: String, index: [String: AXUIElement]) -> Bool {
+        guard let element = index[ref] else { return false }
+        return setFocused(element)
+    }
+
+    /// Replaces the element's AXValue with value (including an empty string). Fails closed when the ref is unknown or
+    /// the element's value is not settable.
+    static func setValue(ref: String, value: String, index: [String: AXUIElement]) -> Bool {
+        guard let element = index[ref] else { return false }
+        var settable = DarwinBoolean(false)
+        guard AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success,
+              settable.boolValue else { return false }
+        return AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString) == .success
+    }
+
+    /// Backing scale (pixels per point) of the active display containing frame's center, or nil when unknown.
+    private static func displayScale(for frame: (x: Int, y: Int, width: Int, height: Int)) -> Double? {
+        guard frame.width > 0, frame.height > 0 else { return nil }
+        let center = CGPoint(x: Double(frame.x) + Double(frame.width) / 2.0,
+                             y: Double(frame.y) + Double(frame.height) / 2.0)
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return nil }
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &displays, &count) == .success else { return nil }
+        for id in displays.prefix(Int(count)) {
+            let displayBounds = CGDisplayBounds(id)
+            guard displayBounds.width > 0, displayBounds.contains(center) else { continue }
+            let scale = Double(CGDisplayPixelsWide(id)) / Double(displayBounds.width)
+            return scale > 0 ? scale : nil
+        }
+        return nil
     }
 
     /// Focus or press the element for a stable ref. Returns true when an AX action was performed.

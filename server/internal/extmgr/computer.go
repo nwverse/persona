@@ -360,11 +360,23 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 			if err != nil {
 				return proto.TextResult(err.Error(), true)
 			}
+			if err := computerpersona.ValidateObserve(a.Observe); err != nil {
+				return proto.TextResult(err.Error(), true)
+			}
+			if a.ObserveDiff {
+				return proto.TextResult("observe_diff is Cua Driver only; persona_native observe returns the semantic tree", true)
+			}
 			plan, native = p, true
 		} else if configured == "auto" && decision.Backend == nodeproto.PersonaControlBackend && !decision.FailClosed {
 			p, err := computerpersona.PlanSteps(m.name(), a.App, a.PID, a.WindowID, a.Steps)
 			switch {
 			case err == nil:
+				if err := computerpersona.ValidateObserve(a.Observe); err != nil {
+					return proto.TextResult(err.Error(), true)
+				}
+				if a.ObserveDiff {
+					return proto.TextResult("observe_diff is Cua Driver only; persona_native observe returns the semantic tree", true)
+				}
 				plan, native = p, true
 			case computerpersona.CanFallback(err):
 			default:
@@ -460,9 +472,6 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 		return proto.TextResult(protectedapps.UnreadableScript, true)
 	}
 	var known []protectedapps.App
-	if native {
-		known = []protectedapps.App{}
-	}
 	var lastLook *protectedapps.Look
 	// guard checks this call, or one of its steps alone, on the Mac as it is now (protectedapps.Look.Check). LCU asks
 	// before touching any app, and those questions are refused for these (computer_lcu.go): it only checks names here.
@@ -474,8 +483,13 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 				return proto.TextResult(refusedText(m.name(), "it would operate "+x.Name), true)
 			}
 		}
-	} else if !native {
+	} else {
 		guard = func(tool string, in map[string]any) protectedapps.Verdict {
+			if native {
+				var v protectedapps.Verdict
+				v, known = h.nativeScreenCheck(ctx, m, session, tool, in)
+				return v
+			}
 			raw, _ := json.Marshal(in)
 			look := h.protectedLook(ctx, m, nil)
 			lastLook = look
