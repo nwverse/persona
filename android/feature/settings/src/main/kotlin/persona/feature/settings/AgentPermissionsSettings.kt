@@ -67,6 +67,8 @@ internal data class AgentPermissionsUiState(
     val rolesView: ModelRolesView? = null,
     val notice: ResText? = null,
     val noticeError: Boolean = false,
+    /** Set when the last refresh failed; cached values stay visible and the Reload action retries. */
+    val loadError: ResText? = null,
 ) {
     private val modelConfigHasTier: Boolean
         get() = catalogPermissionTier?.wire?.isNotBlank() == true
@@ -145,11 +147,13 @@ internal class AgentPermissionsModel(
 
     suspend fun load() {
         if (!available) return
-        mutable.update { it.copy(loading = true) }
-        var purpose: ModelPurpose? = mutable.value.agentDefaultPurpose
-        var catalogTier: PermissionTier? = mutable.value.catalogPermissionTier
-        var config: AssistantConfig? = mutable.value.config
-        var roles: ModelRolesView? = mutable.value.rolesView
+        mutable.update { it.copy(loading = true, loadError = null) }
+        val cached = mutable.value
+        var purpose: ModelPurpose? = cached.agentDefaultPurpose
+        var catalogTier: PermissionTier? = cached.catalogPermissionTier
+        var config: AssistantConfig? = cached.config
+        var roles: ModelRolesView? = cached.rolesView
+        var failed = false
         try {
             if (models != null) {
                 try {
@@ -159,8 +163,7 @@ internal class AgentPermissionsModel(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Throwable) {
-                    purpose = null
-                    catalogTier = null
+                    failed = true
                 }
             }
             if (assistant != null) {
@@ -169,15 +172,15 @@ internal class AgentPermissionsModel(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Throwable) {
-                    config = null
+                    failed = true
                 }
-                if (config?.supportsPermissionTier != true && catalogTier == null) {
+                if (config?.supportsPermissionTier != true && config?.supportsPermissionPolicy != true && catalogTier == null) {
                     try {
                         roles = assistant.modelRoles()
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Throwable) {
-                        roles = null
+                        failed = true
                     }
                 } else {
                     roles = null
@@ -189,6 +192,7 @@ internal class AgentPermissionsModel(
                     catalogPermissionTier = catalogTier,
                     config = config,
                     rolesView = roles,
+                    loadError = if (failed) ResText.of(persona.core.designsystem.R.string.settings_perm_refresh_failed) else null,
                 )
             }
         } finally {
@@ -369,9 +373,25 @@ internal fun LazyListScope.agentPermissionsSections(
     onResetRole: (String) -> Unit,
     onPickPersonaDefault: () -> Unit,
     onSelectUnifiedTier: (PermissionTier) -> Unit = {},
+    policyState: PermissionPolicyUiState? = null,
+    policyActions: PermissionPolicyActions = PermissionPolicyActions(),
+    onReloadAgentPermissions: () -> Unit = {},
 ) {
-    if (!state.hasAnySection) return
+    val policySupported = policyState?.supported == true
+    if (!state.hasAnySection && !policySupported && state.loadError == null) return
     val enabled = !state.saving
+
+    state.loadError?.let { error ->
+        item("agent-perm-load-error") {
+            JNotice(
+                text = error.text(),
+                status = Status.NeedsYou,
+                actionLabel = stringResource(persona.core.designsystem.R.string.settings_perm_reload),
+                onAction = onReloadAgentPermissions,
+                modifier = Modifier.testTag("agent-perm-load-error"),
+            )
+        }
+    }
 
     state.notice?.let { notice ->
         item("agent-perm-notice") {
@@ -381,6 +401,14 @@ internal fun LazyListScope.agentPermissionsSections(
                 modifier = Modifier.testTag("agent-perm-notice"),
             )
         }
+    }
+
+    if (policyState != null && policyState.supported) {
+        permissionPolicySections(policyState, policyActions)
+        state.supervisionScope?.let { scope ->
+            supervisionScopeSection(scope, enabled, onPickSupervision)
+        }
+        return
     }
 
     val currentTier = state.unifiedTier
