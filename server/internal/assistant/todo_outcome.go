@@ -794,13 +794,11 @@ func outcomeLogLine(o taskOutcome) string {
 	return prefix + text + " " + strings.Join(links, " ")
 }
 
-// projectDecisionsMost and projectPitfallsMost bound leader memory reads; projectContextMost bounds the projects in
-// one prompt; projectSummaryLongRunes is the full-mode rune ceiling for long projects.
+// projectDecisionsMost and projectPitfallsMost bound leader memory reads; projectContextMost bounds the projects in one prompt.
 const (
-	projectDecisionsMost    = 5
-	projectPitfallsMost     = 3
-	projectContextMost      = 2
-	projectSummaryLongRunes = 2500
+	projectDecisionsMost = 5
+	projectPitfallsMost  = 3
+	projectContextMost   = 2
 )
 
 // projectContext is the <persona-context> a new agent working in dir on machine gets before its first prompt: each of

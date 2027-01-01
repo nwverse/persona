@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"slices"
 	"strings"
@@ -121,11 +122,7 @@ func readAccess(s *Service) toolscope.Access {
 	})
 }
 
-// sessionMCPTools are machine's conversation session's tools: a guest conversation's only its own (guest.go; the
-// node saying it is one, the hub not knowing it or not able to tell: none), any other's mcpTools. The set the process
-// asked for (mcp.tools tool_set, on ctx: toolSetOf): "supervise", a background supervisor's round, narrows an
-// assistant conversation's list to the round's (roundTools, supervise_round.go); none, or one this manager does not
-// know, is the whole list.
+// sessionMCPTools are machine's conversation session's tools, narrowed by guest scope and the process's tool_set.
 func (s *Service) sessionMCPTools(ctx context.Context, machine, session string, assistant, guestHint bool) []proto.Tool {
 	tools, err := s.sessionMCPToolsChecked(ctx, machine, session, assistant, guestHint)
 	if err != nil { // only a page-routine identity failure comes with tools: the ones not depending on it (guardTools)
@@ -158,9 +155,8 @@ func (s *Service) extensionDiscoveryCaller(ctx context.Context, machine, session
 		s.userOpened(ctx, session) && s.startedAssistantOn(ctx, machine, session))
 }
 
-// homeTerminalListed excludes guests and side chats listing their source's tools (#24424).
-// The first discovery comes while startConversationOn waits on assistant.send, so an identified owner's start
-// includes it in the first message's list. The discovery cursor follows this decision.
+// homeTerminalListed excludes guests and side chats listing their source's tools (#24424). The first discovery
+// comes while startConversationOn waits on assistant.send, so an identified owner's start includes it.
 func (s *Service) homeTerminalListed(ctx context.Context, machine, session string) bool {
 	_, guest, err := s.guestOf(ctx, machine, session)
 	start, starting, _ := s.startingToolCatalog(ctx, machine, session)
@@ -172,7 +168,6 @@ func (s *Service) sessionMCPToolsChecked(ctx context.Context, machine, session s
 	ctx = s.moduleRuntime.Capture(ctx)
 	return s.sessionMCPToolsVisible(ctx, machine, session, assistant, guestHint, s.toolVisibilityDecision(ctx, machine, session, true), s.toolLanguage(ctx))
 }
-
 func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session string, assistant, guestHint bool, visibility assistantwire.ToolVisibilityDecision, language string) (result []proto.Tool, resultErr error) {
 	if extwire.IsWebBundleReviewSession(session) || visibility.Mode == assistantwire.ToolVisibilityFailClosed {
 		return []proto.Tool{}, nil
@@ -354,7 +349,7 @@ func (s *Service) mcpCall(ctx context.Context, machine, session, name string, ar
 	return s.mcpCallWithOrigin(ctx, machine, session, name, args, assistant, "")
 }
 
-// mcpCallWithOrigin also takes the node's attested conversation origin. It is needed before assistant.send returns: the manager's origin book is written from the returned session afterwards.
+// mcpCallWithOrigin also takes the node's attested conversation origin before assistant.send returns.
 func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool, origin string) proto.ToolResult {
 	if alias := webpublishadapt.Alias(name); alias != "" {
 		if _, err := s.toolVisibilityRefusal(ctx, machine, session, alias, assistant); err != nil || !s.webPublish.port.OffersNative(ctx, name) {
@@ -373,7 +368,6 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		s.noteAssistantDenied(ctx, machine, session, name)
 		return proto.TextResult(i18n.T(s.lang(ctx), "assistant-privacy.assistant_denied"), true)
 	}
-
 	if name == modapi.MessageReactTool {
 		var ok bool
 		if ctx, ok = s.reactionGate().BindTool(ctx, machine, session, origin, assistant, ctx.Value(asideCallerKey{}) != nil); !ok {
@@ -397,6 +391,9 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	if meetings.OwnerOnly(name) && (origin != "" && origin != conversationhistory.OriginUser || s.isBackgroundSession(ctx, session) || !s.ownerTurnCaller(ctx, machine, session) ||
 		(shareTurnHost{s}).Unattended(ctx, machine, session) || !s.verifiedOwnerRequestTurn(ctx, machine, session)) {
 		return proto.TextResult(string(meetings.OwnerOnlyRefusal(s.lang(ctx))), true) // it acts for the owner, unconfirmed: on their own turn only
+	}
+	if res, refused := autonomy.LiveToolRefusal(s.ext, name, func() autonomy.TrustDecision { return s.autonomousCaller(ctx, machine, session) }); refused {
+		return res
 	}
 	ctx, delegated := readAccess(s).ForCall(ctx, s.canonical(machine), session, name, assistant)
 	if delegated {

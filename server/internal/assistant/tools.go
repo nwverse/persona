@@ -188,6 +188,9 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 	if res, refused := s.inboxAccess().ModelRefusal(ctx, call.MachineID, call.SessionID, "", call.Name); refused {
 		return res
 	}
+	if res, refused := autonomy.LiveToolRefusal(s.ext, call.Name, func() autonomy.TrustDecision { return s.autonomousCaller(ctx, call.MachineID, call.SessionID) }); refused {
+		return res
+	}
 	args := call.Arguments
 	if len(args) == 0 {
 		args = json.RawMessage(`{}`)

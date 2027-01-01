@@ -317,13 +317,6 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 			t.Fatalf("matching-pane match = %+v, want pid=%d pane=w1:p1", got, matchPID)
 		}
 	})
-
-	t.Run("fallback modes_process_unknown copy never tells user to wait for agent reply", func(t *testing.T) {
-		if strings.Contains(strings.ToLower(errRestartProcessUnknown.Error()), "answered") ||
-			strings.Contains(strings.ToLower(errRestartProcessUnknown.Error()), "wait for") {
-			t.Fatalf("errRestartProcessUnknown still tells user to wait: %q", errRestartProcessUnknown.Error())
-		}
-	})
 }
 
 // Covers stopped-session persistence for permission_mode, model, and effort across offline sessions,

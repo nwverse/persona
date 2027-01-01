@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -199,12 +200,29 @@ func (e *Engine) refreshProject(ctx context.Context, p *Project) error {
 // serially in their own lane, so the longer background budget is cheap; set it back to 3*time.Minute to roll back.
 const projectRefreshTimeout = 6 * time.Minute
 
-// Allow 20% for Markdown on top of the prompt's 1500/2500 character targets.
-func projectSummaryLimit(kind string) int {
+// ProjectSummaryLimit returns the maximum rune count allowed for an auto-generated
+// project summary body (excluding the "# <Name>\n\n" heading added by commitProject).
+// It allows 20% for Markdown on top of the prompt's 1500/2500 character targets.
+func ProjectSummaryLimit(kind string) int {
 	if kind == "long" {
 		return 2500 * 12 / 10
 	}
 	return 1500 * 12 / 10
+}
+
+func projectSummaryHeading(name string) string {
+	return "# " + name + "\n\n"
+}
+
+// ProjectSummaryReadLimit returns the full-mode rune ceiling for reading a project's
+// summary.md. It matches ProjectSummaryLimit(p.Kind) plus the "# <Name>\n\n" heading
+// written by commitProject so any auto-generated summary fits without tail truncation,
+// while oversized manual summaries remain bounded.
+func ProjectSummaryReadLimit(p *Project) int {
+	if p == nil {
+		return ProjectSummaryLimit("")
+	}
+	return ProjectSummaryLimit(p.Kind) + utf8.RuneCountInString(projectSummaryHeading(p.Name))
 }
 
 // refreshProjectCall extracts project fields and optionally rewrites the summary. It reports whether it called the model.
