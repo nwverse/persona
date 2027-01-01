@@ -49,6 +49,9 @@ type ConversationSwitch struct {
 	// ReplaceIdleOperation is an admission precondition for an explicit second switch.
 	// It never comes from the wire or becomes part of the durable request.
 	ReplaceIdleOperation string `json:"-"`
+	// HoldsInput: the messages in the queue wait for this very switch, so they do not keep it from replacing
+	// ReplaceIdleOperation. One already on its way still does.
+	HoldsInput bool `json:"-"`
 	// ExpectedPickRevision is set only on admission of a conditional return.
 	ExpectedPickRevision *int64          `json:"-"`
 	OperationID          string          `json:"operation_id"`
@@ -621,7 +624,11 @@ func (d *DB) BeginConversationSwitch(ctx context.Context, machine, session strin
 			if !eligible {
 				return ErrConversationSwitchBusy
 			}
-			accepted, err := acceptIdleSwitchTx(ctx, tx, machine, session, op.ReplaceIdleOperation)
+			accept := acceptIdleSwitchTx
+			if op.HoldsInput {
+				accept = acceptUnusedSwitchTx
+			}
+			accepted, err := accept(ctx, tx, machine, session, op.ReplaceIdleOperation)
 			if err != nil {
 				return err
 			}
@@ -849,8 +856,13 @@ func acceptIdleSwitchTx(ctx context.Context, tx pgx.Tx, machine, session, operat
 	if err != nil || pending {
 		return false, err
 	}
-	// No input carried the handoff: it stays for the conversation's next one (ConversationPendingHandoff, #14488).
-	err = resolveConversationSwitch(ctx, tx, machine, session, operation, "accepted", "", switchSettlement{keepHandoff: true})
+	return acceptUnusedSwitchTx(ctx, tx, machine, session, operation)
+}
+
+// acceptUnusedSwitchTx settles an activated switch no input has reached. No input carried the handoff: it stays for the
+// conversation's next one (ConversationPendingHandoff, #14488).
+func acceptUnusedSwitchTx(ctx context.Context, tx pgx.Tx, machine, session, operation string) (bool, error) {
+	err := resolveConversationSwitch(ctx, tx, machine, session, operation, "accepted", "", switchSettlement{keepHandoff: true})
 	return err == nil, err
 }
 
@@ -1415,7 +1427,7 @@ func (d *DB) ResolveClaimedConversationDelivery(ctx context.Context, machine, se
 		if err := lockConversationDelivery(ctx, tx, machine, session, epoch, input); err != nil {
 			return err
 		}
-		if outcome == ConversationDeliveryStartupRefused {
+		if outcome == ConversationDeliveryStartupRefused || outcome == ConversationDeliverySwitchFailed {
 			if input.Epoch != epoch || input.DispatchEpoch != epoch {
 				return ErrConversationEpoch
 			}

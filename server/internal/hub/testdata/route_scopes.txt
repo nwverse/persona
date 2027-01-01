@@ -79,6 +79,7 @@ extensions.call:{id} /api/v1/extensions/{id}/
 -                    DELETE /api/v1/assistant/conversations/{id}/compact-window
 -                    DELETE /api/v1/assistant/conversations/{id}/model
 -                    DELETE /api/v1/assistant/conversations/{id}/pin
+-                    DELETE /api/v1/assistant/conversations/{id}/switch/{operation}
 -                    DELETE /api/v1/assistant/conversations/{id}/undelivered/{msg}
 -                    DELETE /api/v1/assistant/directions/offers/{id}
 -                    DELETE /api/v1/assistant/external-source-bindings/{id}

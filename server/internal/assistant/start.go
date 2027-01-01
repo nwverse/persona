@@ -1350,6 +1350,9 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 	if p.Params == nil {
 		p.Params = map[string]any{}
 	}
+	if err := s.convswitch().IntendParams(ctx, p.MachineID, p.SessionID, p.Params, owner); err != nil {
+		return nil, err
+	}
 	delete(p.Params, assistantwire.DefaultPermissionModeParam)
 	delete(p.Params, assistantwire.PermissionModeExplicitParam)
 	conversationhistory.StripUntrustedParams(p.Params) // app input cannot claim an automated or verified origin

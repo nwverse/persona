@@ -25,6 +25,21 @@ export interface ConversationSwitchRequest {
   permission_mode?: string;
   /** Rotate to a fresh clean physical segment with a text-only handoff while keeping the current execution. */
   fresh_segment?: boolean;
+  /** Wait for the conversation's current work when it has any (ConversationSwitchState.queue_switch). */
+  queue?: true;
+}
+/** A switch the hub keeps until the conversation's current work ends, or one of those that failed. */
+export interface QueuedSwitch {
+  operation_id: string;
+  phase: "queued" | "switching" | "failed";
+  machine_id: string;
+  launcher: string;
+  runtime?: string;
+  channel?: string;
+  model?: string;
+  effort?: string;
+  error?: string;
+  at: string;
 }
 export interface ConversationSwitchOperationStatus {
   operation_id: string;
@@ -41,6 +56,9 @@ export interface ConversationSwitchState {
   epoch: number;
   supervision_required?: boolean;
   direction_clear?: boolean;
+  /** This manager can queue a switch behind the current work. */
+  queue_switch?: boolean;
+  queued_switch?: QueuedSwitch;
   switch?: {
     operation_id?: string;
     phase: string;
@@ -121,13 +139,26 @@ export async function prepareConversationSwitch(session: Session, pick: ModelPic
   if (session.permission_mode) request.permission_mode = session.permission_mode;
   return request;
 }
-export async function submitConversationSwitch(session: Session, request: ConversationSwitchRequest, signal?: AbortSignal): Promise<void> {
+/** The phase the hub answers: "queued" when the switch waits for the current work. */
+export async function submitConversationSwitch(session: Session, request: ConversationSwitchRequest, signal?: AbortSignal): Promise<string | undefined> {
   try {
-    await api(`${conversationAPIPath(session)}/switch`, { method: "POST", json: request, signal });
+    return (await api<{ phase?: string } | undefined>(`${conversationAPIPath(session)}/switch`, { method: "POST", json: request, signal }))?.phase;
   } finally {
     forgetSharedConversationState(session);
   }
 }
+/** Where one switch operation stands. */
+export const conversationSwitchPhase = async (session: Pick<Session, "machine_id" | "session_id">, operationId: string): Promise<string> =>
+  (await api<ConversationSwitchOperationStatus>(`${conversationAPIPath(session)}/switch/${encodeURIComponent(operationId)}?machine_id=${encodeURIComponent(session.machine_id)}`, { dedupe: false })).phase;
+/** Cancels a queued switch, or puts away one that failed. */
+export async function cancelQueuedSwitch(session: Pick<Session, "machine_id" | "session_id">, operationId: string): Promise<void> {
+  await api(`${conversationAPIPath(session)}/switch/${encodeURIComponent(operationId)}?machine_id=${encodeURIComponent(session.machine_id)}`, { method: "DELETE" });
+  forgetSharedConversationState(session);
+}
+/** Dispatched with the chat (`machine/session`) whose queued switch this page just changed. */
+export const QUEUED_SWITCH_EVENT = "persona:queued-switch";
+export const queuedSwitchChanged = (session: Pick<Session, "machine_id" | "session_id">) =>
+  window.dispatchEvent(new CustomEvent(QUEUED_SWITCH_EVENT, { detail: `${session.machine_id}/${session.session_id}` }));
 
 const FRESH_SEGMENT_POLL_MS = 250;
 const FRESH_SEGMENT_TIMEOUT_MS = 60_000;
@@ -180,6 +211,9 @@ type SwitchNotify = (text: string, tone?: "info" | "ok" | "error") => void;
 
 /** The switch each chat is followed to: a later one of the same chat ends the follow before it. */
 const following = new Map<string, string>();
+/** Switches this page told, or will tell, the end of: the notice of a queued one keeps quiet about them. */
+const announced = new Set<string>();
+export const switchAnnounced = (operationId: string) => announced.has(operationId);
 
 /** Follows switch `operationId` to `name` and tells `notify` its end; true when it was undone. The new connection takes
  *  messages from "active" on, but the hub still undoes the switch when that connection refuses the first one, so the
@@ -191,6 +225,7 @@ export async function followConversationSwitch(session: Pick<Session, "machine_i
   const began = Date.now();
   let told = false;
   following.set(chat, operationId);
+  announced.add(operationId);
   try {
     for (;;) {
       await new Promise((resolve) => setTimeout(resolve, !told && Date.now() - began < SWITCH_QUICK_MS ? 1_000 : 5_000));

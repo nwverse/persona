@@ -45,5 +45,15 @@
   "pin_saved": "已将「{name}」固定到 {target}",
   "pin_cleared": "已取消固定「{name}」",
   "pin_failed": "没能修改固定：{error}",
-  "pin_this_chat": "这个对话"
+  "pin_this_chat": "这个对话",
+  "switch_queue": "排队切换",
+  "switch_queue_explanation": "对话正在忙。当前工作会用原连接做完，然后自动切换。期间发的消息会先等着，切换后发到新连接。",
+  "switch_queued": "当前工作结束后，会切换到 {name}。",
+  "switch_wait_queued": "当前工作结束后切换到 {name}。新消息会等新连接。",
+  "switch_wait_switching": "正在切换到 {name}…新消息会等新连接。",
+  "switch_wait_cancel": "取消切换",
+  "switch_wait_cancelled": "已取消切换，对话继续使用当前连接。",
+  "switch_wait_not_switched": "没能切换到 {name}。对话还在用原来的连接，你等切换时写的消息没有发出。",
+  "switch_wait_reason": "原因：{error}",
+  "switch_wait_dismiss": "知道了"
 }

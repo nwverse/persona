@@ -45,5 +45,15 @@
   "pin_saved": "「{name}」を {target} に固定しました",
   "pin_cleared": "「{name}」の固定を解除しました",
   "pin_failed": "固定を変更できませんでした：{error}",
-  "pin_this_chat": "この会話"
+  "pin_this_chat": "この会話",
+  "switch_queue": "切り替えを予約",
+  "switch_queue_explanation": "この会話は作業中です。現在の作業は今の接続で最後まで行い、その後自動で切り替わります。その間に送ったメッセージは待機し、新しい接続に届きます。",
+  "switch_queued": "現在の作業が終わると {name} に切り替わります。",
+  "switch_wait_queued": "現在の作業が終わると {name} に切り替わります。新しいメッセージは切り替わるまで待機します。",
+  "switch_wait_switching": "{name} に切り替え中…新しいメッセージは切り替わるまで待機します。",
+  "switch_wait_cancel": "切り替えを取り消す",
+  "switch_wait_cancelled": "切り替えを取り消しました。会話は現在の接続のままです。",
+  "switch_wait_not_switched": "{name} に切り替えられませんでした。会話は元の接続のままで、切り替えを待つ間に書いたメッセージは送信されていません。",
+  "switch_wait_reason": "理由：{error}",
+  "switch_wait_dismiss": "閉じる"
 }

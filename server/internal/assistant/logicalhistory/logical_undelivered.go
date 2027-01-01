@@ -230,7 +230,11 @@ func (c *Component) LogicalOwnerAction(w http.ResponseWriter, r *http.Request, s
 		action = "retry"
 	}
 	actor, _ := json.Marshal(models.RequestActor(r))
-	changed, err := store.ResolveExpiredConversationInput(r.Context(), machine, logicalSession, msg, string(actor), retry)
+	ctx := r.Context()
+	if retry {
+		ctx = c.platform.Convswitch().HoldRetry(ctx, logicalSession)
+	}
+	changed, err := store.ResolveExpiredConversationInput(ctx, machine, logicalSession, msg, string(actor), retry)
 	switch {
 	case errors.Is(err, db.ErrConversationEpoch):
 		apierr.Write(w, http.StatusConflict, errors.New(i18n.T(c.host.Lang(r.Context()), "assistant-undelivered.not_expired")))

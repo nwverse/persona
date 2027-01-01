@@ -5938,6 +5938,10 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const showAutoClassifierBanner = Boolean(session && autoClassifierFailure && dismissedClassifierId !== autoClassifierFailure.id);
   const listedOn = Boolean(session && !session.unlisted) && !plain && !isAssistantChat && (Boolean(listedModesOf(session)) || nativeCodexModes(session!)) && activityOf(session!) !== "offline";
   const leading = useMemo(() => (session && (modesOn || listedOn) ? <PermissionPicker session={session} assistant={isAssistantChat} /> : null), [session, modesOn, listedOn, isAssistantChat]);
+  // A permission, model or effort that waits for the next turn. Only an Assistant chat's status is also drawn without one.
+  const changeWaits = Boolean(session && (session.pending_permission_mode || session.bypass_pending || session.pending_effort || session.pending_model ||
+    (session.model_pick && composerLayout.visibility["core/composer.model"] !== "hidden") ||
+    (leading && nativeCodexModes(session) && !listedModesOf(session) && composerLayout.visibility["core/composer.permission-mode"] !== "hidden")));
   const planMode = usePlanMode(modesOn ? session : undefined, isAssistantChat);
   // the model pill: an Agent's (#5032), a Persona conversation's (#5033, its pick kept for the conversation)
   const trailing = useMemo(() => {
@@ -7073,10 +7077,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
         {!picker && reCtl?.readOnlyComposer}
         {/* kept while a call or history view is on (its draft, attachments and quotes stay), the bar in its place */}
         <div ref={composerBox} className="shrink-0" hidden={takeover || Boolean(picker) || composerLockedByHistory}>
-        {session && (session.pending_permission_mode || session.bypass_pending || session.pending_effort || session.pending_model ||
-          (session.model_pick && composerLayout.visibility["core/composer.model"] !== "hidden") ||
-          (leading && nativeCodexModes(session) && !listedModesOf(session) && composerLayout.visibility["core/composer.permission-mode"] !== "hidden")) &&
-          <Suspense fallback={null}><SessionChangeStatus session={session} /></Suspense>}
+        {session && (session.assistant || changeWaits) && <Suspense fallback={null}><SessionChangeStatus session={session} history={live.history} quiet={!changeWaits} /></Suspense>}
         {(commandQueueHeld || docked.some((request) => request.tool_name === "command_input")) && canDirectSend && (
           <Suspense fallback={null}>
             <CommandWaitingNotice interactions={docked} mid={mid} sid={sid} queueHeld={commandQueueHeld} dock={dockAbove}

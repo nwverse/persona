@@ -90,7 +90,20 @@ type ConversationSwitchItem struct {
 	// Cancel marks a restore of an item whose switch has not activated: it cancels the original operation
 	// OperationID instead of starting a switch back. It is saved with its batch before the cancel runs, so a restart
 	// finishes it (runConversationSwitchCancel).
-	Cancel       bool                  `json:"cancel,omitempty"`
+	Cancel bool `json:"cancel,omitempty"`
+	// PickRevision is the conversation's pick when a person queued this switch (queued.go): a later pick replaces it.
+	PickRevision *int64 `json:"pick_revision,omitempty"`
+	// PickedAt is that pick's own time while the conversation has not switched yet: its computer's row shows a pick only
+	// from the next turn on.
+	PickedAt time.Time `json:"picked_at,omitzero"`
+	// EndedEpoch is the conversation's epoch when a person's queued switch failed.
+	EndedEpoch int64 `json:"ended_epoch,omitempty"`
+	// Seq counts a conversation's queued switches from 1. FailedThrough is the last one of them that failed, carried from
+	// each to the next: a message kept for one up to it goes in only when its owner sends it again (queued.go, Hold).
+	Seq           uint64 `json:"seq,omitempty"`
+	FailedThrough uint64 `json:"failed_through,omitempty"`
+	// AwaySince is when a person's queued switch first found a computer it needs out of reach.
+	AwaySince    *time.Time            `json:"away_since,omitempty"`
 	BlockedInput *db.ConversationInput `json:"blocked_input,omitempty"`
 }
 
@@ -111,11 +124,15 @@ type ConversationSwitchBatch struct {
 	MachineFallback *ConversationSwitchMachineFallback `json:"machine_fallback,omitempty"`
 	// AutoFresh marks a batch automatic idle fresh_segment rotation opened (internal/assistant/autofresh).
 	AutoFresh *ConversationSwitchAutoFresh `json:"auto_fresh,omitempty"`
+	// UserQueued marks a person's switch of one conversation, waiting for its current work (queued.go).
+	UserQueued bool `json:"user_queued,omitempty"`
 }
 
 // ConversationSwitchState is the book's saved state (conversationSwitchesKey in persona_settings): its batches.
 type ConversationSwitchState struct {
 	Batches []ConversationSwitchBatch `json:"batches,omitempty"`
+	// Sends has, by conversation, the owner's messages first heard of while a queued switch waited (queued.go, Intend).
+	Sends map[string][]sentIntent `json:"sends,omitempty"`
 }
 
 // ConversationSwitchReport is what the tool and the routes answer for a batch or a preview.
@@ -371,6 +388,10 @@ type LogicalSwitchRequest struct {
 	// FollowsDefault: a handoff of a conversation that follows the defaults onto their other kind of agent
 	// (follow_handoff.go). Manager-owned: the target segment then gets no model of its own.
 	FollowsDefault bool `json:"follows_default,omitempty"`
+	// Owner: a person asked for it now. FromQueue: it is a person's queued switch, and its computer says it rests. Any
+	// other switch waits while a queued one does. Neither is part of the saved request.
+	Owner     bool `json:"-"`
+	FromQueue bool `json:"-"`
 }
 
 // NeedsFreshSegmentExecution reports whether a fresh_segment request relies on server-first resolution
@@ -559,6 +580,11 @@ func (s *Component) planItem(ctx context.Context, state ConversationSwitchState,
 	// Durable operations always use the resolved public identity, never the prefix.
 	machine, id = cmp.Or(row.MachineID, machine), cmp.Or(row.SessionID, id)
 	item.Machine, item.ConversationID = machine, id
+	if _, queued := s.waiting(state, machine, id); queued != nil {
+		// The person's own choice goes first. Busy, not a verdict on this target: the caller may ask again.
+		item.Code = assistantwire.CodeConversationBusy
+		return refuse(s.host.Refusal(ctx, "busy").Error())
+	}
 	if Pending(state, machine, id) {
 		return refuse("another batch switch is already queued or running")
 	}
@@ -836,6 +862,24 @@ func conversationSwitchBusyError(err error) bool {
 	return errors.As(err, &re) && re.Code == assistantwire.CodeConversationBusy
 }
 
+// acceptIdle accepts an activated operation that no message waits for. A person's switch is accepted only while it is
+// still their choice: a pass that read the book earlier would otherwise settle the conversation on one that a later
+// choice replaced, and that later choice could no longer take its place.
+func (s *Component) acceptIdle(ctx context.Context, switches ConversationSwitch, batch *ConversationSwitchBatch, before ConversationSwitchItem) (Receipt, error) {
+	if batch.UserQueued {
+		if before.Outcome == Switching { // otherwise the caller holds the guard
+			if !s.conversationSwitches.tryStart(before.OperationID) {
+				return Receipt{}, nil
+			}
+			defer s.conversationSwitches.finishStart(before.OperationID)
+		}
+		if !s.stillWaiting(ctx, batch.ID, before) {
+			return Receipt{}, nil
+		}
+	}
+	return switches.AcceptIdle(ctx, before.operation())
+}
+
 func (s *Component) runConversationSwitchItem(ctx context.Context, switches ConversationSwitch, state *ConversationSwitchState, batch *ConversationSwitchBatch, item *ConversationSwitchItem) bool {
 	if item.Cancel {
 		return s.runConversationSwitchCancel(ctx, switches, batch.ID, item)
@@ -843,11 +887,16 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, switches Conv
 	if !item.pending() {
 		return false
 	}
-	if item.Outcome != Switching {
+	before, held := *item, item.Outcome != Switching // held: this pass has the item's start guard
+	if held {
 		if !s.conversationSwitches.tryStart(item.OperationID) {
 			return false
 		}
-		defer s.conversationSwitches.finishStart(item.OperationID)
+		defer func() {
+			if held {
+				s.conversationSwitches.finishStart(item.OperationID)
+			}
+		}()
 	}
 	// An operation can be durable before the settings write. Always recover it
 	// before rechecking admission or starting another switch.
@@ -860,7 +909,7 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, switches Conv
 	if receipt.phase != "" {
 		changed := item.record(receipt)
 		if receipt.phase == "active" && receipt.blocked == nil && !batch.FirstTurn {
-			accepted, err := switches.AcceptIdle(ctx, key)
+			accepted, err := s.acceptIdle(ctx, switches, batch, before)
 			if err != nil {
 				s.host.Logf("conversations_switch %s: idle acceptance: %v", item.OperationID, err)
 			} else if accepted.phase != "" {
@@ -885,9 +934,15 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, switches Conv
 		}
 		return true
 	}
+	if batch.UserQueued {
+		ctx = i18n.With(ctx, s.host.Lang(ctx)) // refusals are kept for the person, not for a request
+	}
 	automaticRestore := batch.RestoreOf != "" && batch.FirstTurn
 	mf := batch.MachineFallback
 	row, known := s.host.Session(ctx, item.Machine, item.ConversationID)
+	if batch.UserQueued && !row.IsDeleted() && !reported(row, known) {
+		return s.waitForRow(ctx, switches, item, known)
+	}
 	if !known || !row.Assistant || row.PaneID != "" || row.IsDeleted() {
 		// Disconnected nodes can lose their cached row before their next snapshot. An explicit deletion is final.
 		if automaticRestore && !row.IsDeleted() && s.host.LimitRestoreNodeOffline(ctx, item.Machine) {
@@ -908,6 +963,26 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, switches Conv
 		}
 		s.host.Logf("conversations_switch %s: inspect: %v", item.OperationID, err)
 		return false
+	}
+	if batch.UserQueued && source.unreported {
+		return false
+	}
+	if batch.UserQueued && source.pending.id != "" {
+		if stop, changed := s.overtakeReplaced(ctx, switches, *state, item, source); stop {
+			return changed
+		}
+	}
+	attempt := *item
+	if batch.UserQueued {
+		// The person chose the target whatever the conversation ran on by then. Only a later pick of theirs replaces it;
+		// a changed permission mode is no such pick.
+		attempt.Before.PermissionMode = source.execution.PermissionMode
+		if item.PickRevision != nil && source.pick.Revision != *item.PickRevision &&
+			(!source.pickedAt.Equal(item.PickedAt) || !s.host.Models().SameExecutionNow(ctx, source.execution, attempt.Before)) {
+			item.withdraw(codeReplaced, replacedReason)
+			return true
+		}
+		attempt.Before = source.execution
 	}
 	fb := batch.Fallback
 	if fb != nil && fb.PickRevision != 0 && source.pick.Revision+1 != fb.PickRevision ||
@@ -953,7 +1028,23 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, switches Conv
 			return false
 		}
 	}
-	receipt, err = switches.Apply(ctx, item.conditional(batch, source, s.host.Models().ExecDecl(ctx)))
+	if batch.UserQueued {
+		// The row can be older than the turn, so an idle one has its computer asked. A slow answer holds up neither a cancel
+		// nor a later choice.
+		if err = db.ErrConversationSwitchBusy; row.Status != proto.StatusWorking {
+			s.conversationSwitches.finishStart(item.OperationID)
+			rests := switches.AtRest(ctx, item.Machine, item.ConversationID)
+			if held = s.conversationSwitches.tryStart(item.OperationID); !held || !s.stillWaiting(ctx, batch.ID, *item) {
+				return false
+			}
+			if rests {
+				err = nil
+			}
+		}
+	}
+	if err == nil {
+		receipt, err = switches.Apply(ctx, attempt.conditional(batch, source, s.host.Models().ExecDecl(ctx)))
+	}
 	// The row can still be cached when the original launcher's live check finds its link down.
 	// Keep this automatic return's durable operation and recheck its epoch and settings on the next pass.
 	if automaticRestore && err != nil && s.host.LinkDown(err) {
@@ -965,7 +1056,17 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, switches Conv
 			return true
 		}
 		item.Outcome, item.Phase = Queued, ""
+		if item.AwaySince != nil { // in reach again: a later outage is a new one
+			item.AwaySince, item.Code, item.Reason = nil, "", ""
+			return true
+		}
 		return false
+	}
+	if err != nil && batch.UserQueued && s.host.LinkDown(err) {
+		return s.waitForComputer(ctx, item, time.Now())
+	}
+	if batch.UserQueued {
+		item.AwaySince, item.Code, item.Reason = nil, "", ""
 	}
 	if err != nil {
 		item.Outcome, item.Phase, item.Reason = Refused, "rejected", err.Error()

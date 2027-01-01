@@ -63,17 +63,23 @@ type ExecutionView struct {
 	queuedTotal, runtimeQueued, managerQueued          int
 	needsYou, switchBlocked, busyForSwitch, acceptsDrn bool
 	suppressDirect                                     bool
+	busyApartFromManager                               bool
 }
 
-func (v ExecutionView) State() ExecutionState    { return v.exec }
-func (v ExecutionView) Reason() string           { return v.reason }
-func (v ExecutionView) QueuedTotal() int         { return v.queuedTotal }
-func (v ExecutionView) RuntimeQueued() int       { return v.runtimeQueued }
-func (v ExecutionView) ManagerQueued() int       { return v.managerQueued }
-func (v ExecutionView) NeedsYou() bool           { return v.needsYou }
-func (v ExecutionView) SwitchBlocked() bool      { return v.switchBlocked }
-func (v ExecutionView) BusyForSwitch() bool      { return v.busyForSwitch }
-func (v ExecutionView) AcceptsDrain() bool       { return v.acceptsDrn }
+func (v ExecutionView) State() ExecutionState { return v.exec }
+func (v ExecutionView) Reason() string        { return v.reason }
+func (v ExecutionView) QueuedTotal() int      { return v.queuedTotal }
+func (v ExecutionView) RuntimeQueued() int    { return v.runtimeQueued }
+func (v ExecutionView) ManagerQueued() int    { return v.managerQueued }
+func (v ExecutionView) NeedsYou() bool        { return v.needsYou }
+func (v ExecutionView) SwitchBlocked() bool   { return v.switchBlocked }
+func (v ExecutionView) BusyForSwitch() bool   { return v.busyForSwitch }
+func (v ExecutionView) AcceptsDrain() bool    { return v.acceptsDrn }
+
+// BusyApartFromManager is BusyForSwitch without what the manager queued. A person's queued switch keeps those messages
+// back until it is through, so it cannot wait for them.
+func (v ExecutionView) BusyApartFromManager() bool { return v.busyApartFromManager }
+
 func (v ExecutionView) SuppressDirectSend() bool { return v.suppressDirect }
 
 // SuppressDirectOrYield reports whether direct relay delivery must defer: either SuppressDirectSend
@@ -109,15 +115,15 @@ func DeriveConversationState(in ConversationSignals) ExecutionView {
 	patrolBlocker := strings.TrimSpace(in.patrolBlocker)
 	needsYou, sessionBlocked := row.State == proto.StateNeedsYou || row.PendingInteractions > 0 || in.hasPendingInteract, row.Status == proto.StatusBlocked
 	// Pure StatusWorking keeps switchBlocked=false, busyForSwitch=true so convswitch FreshSegment still queues it.
-	switchBlocked := needsYou || sessionBlocked || patrolBlocker != "" || row.Starting || bgRunning || compacting ||
-		proto.HasQueuedInput(row) || runtimeQueued > 0 || managerQueued > 0 && !in.managerHeld || in.userPaused
+	ownWork := needsYou || sessionBlocked || patrolBlocker != "" || row.Starting || bgRunning || compacting || runtimeQueued > 0 || in.userPaused
+	switchBlocked := ownWork || proto.HasQueuedInput(row) || managerQueued > 0 && !in.managerHeld
 	// SuppressDirectSend only guards paused/isolated runtime queues, explicit user pause, or in-flight patrol recovery;
 	// it never freezes manager queue delivery/reconciliation on pending_interaction or StatusBlocked.
 	suppressDirect := runtimeWaiting > 0 || in.userPaused || in.patrolRecovering || patrolBlocker != ""
 	out := ExecutionView{
 		queuedTotal: runtimeQueued + managerQueued, runtimeQueued: runtimeQueued, managerQueued: managerQueued,
 		needsYou: needsYou, switchBlocked: switchBlocked, busyForSwitch: switchBlocked || row.Status == proto.StatusWorking,
-		suppressDirect: suppressDirect,
+		suppressDirect: suppressDirect, busyApartFromManager: ownWork || row.Status == proto.StatusWorking,
 	}
 	switch {
 	case needsYou:

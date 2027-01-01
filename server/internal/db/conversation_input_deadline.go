@@ -29,6 +29,42 @@ const (
 // It keeps the input for the same owner retry and delete actions as an expired attempt.
 const ConversationDeliveryStartupRefused = "startup_refused"
 
+// ConversationDeliverySwitchFailed sets aside an input kept for a queued switch that failed: it was meant for the other
+// connection, so only its owner sends it. It is kept as a startup refusal is.
+const ConversationDeliverySwitchFailed = "switch_failed"
+
+// ConversationInputAfterSwitch is the payload field naming the queued switch an input was kept for.
+const ConversationInputAfterSwitch = "after_switch"
+
+type conversationInputHoldKey struct{}
+
+// WithConversationInputHold has ResolveExpiredConversationInput mark a retried input with the queued switch it waits for
+// now (ConversationInputAfterSwitch). Without it, or with nil, the input waits for none.
+func WithConversationInputHold(ctx context.Context, hold json.RawMessage) context.Context {
+	return context.WithValue(ctx, conversationInputHoldKey{}, hold)
+}
+
+// WithholdConversationInputs sets aside the owner's inputs still waiting in the conversation's queue after the switch
+// they waited for failed, and answers their IDs. None was ever dispatched, so a retry cannot send one twice. Inputs
+// without the mark are not for a connection, and stay queued.
+func (d *DB) WithholdConversationInputs(ctx context.Context, machine, session string) (kept []string, err error) {
+	err = conversationTransaction(ctx, d, func(ctx context.Context, tx pgx.Tx) error {
+		if err := checkFencedWriterTx(ctx, tx, "logical_conversations"); err != nil {
+			return err
+		}
+		if err := lockConversationRootForDelivery(ctx, tx, machine, session); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `UPDATE conversation_inputs SET state='expired',expired_at=now(),blocked_reason=$3,last_reconciled_at=now(),delivery_version=delivery_version+1 WHERE logical_machine=$1 AND logical_session=$2 AND state='queued' AND convert_from(payload,'UTF8')::jsonb ? $4 RETURNING client_msg_id`, machine, session, ConversationDeliverySwitchFailed, ConversationInputAfterSwitch)
+		if err != nil {
+			return err
+		}
+		kept, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		return err
+	})
+	return kept, err
+}
+
 // Actors recorded in conversation_input_resolutions for deadline transitions.
 const (
 	conversationInputDeadlineActor = "delivery_deadline"
@@ -193,6 +229,9 @@ func (d *DB) ResolveExpiredConversationInput(ctx context.Context, machine, sessi
 			// Tail, not the original position: later input already went in, and the
 			// owner sends it again now. The next claim records a new dispatch identity.
 			_, err = tx.Exec(ctx, `UPDATE conversation_inputs SET state='queued',position=DEFAULT,epoch=$4,created_at=now(),claimed_at=NULL,expired_at=NULL,blocked_reason='',last_reconciled_at=NULL,dispatch_segment='',dispatch_machine='',dispatch_session='',dispatch_epoch=0,delivery_version=delivery_version+1 WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3`, machine, session, id, epoch)
+			if err == nil {
+				err = remarkRetriedInputTx(ctx, tx, machine, session, id)
+			}
 		} else {
 			_, err = tx.Exec(ctx, `UPDATE conversation_inputs SET state='dismissed',payload='{}'::bytea,delivery_version=delivery_version+1 WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3`, machine, session, id)
 		}
@@ -203,4 +242,30 @@ func (d *DB) ResolveExpiredConversationInput(ctx context.Context, machine, sessi
 		return false, ErrConversationEpoch
 	}
 	return changed && err == nil, err
+}
+
+// remarkRetriedInputTx has a retried input wait for the queued switch of now, if there is one, and no longer for the one
+// it was kept for.
+func remarkRetriedInputTx(ctx context.Context, tx pgx.Tx, machine, session, id string) error {
+	var payload []byte
+	if err := tx.QueryRow(ctx, `SELECT payload FROM conversation_inputs WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3`, machine, session, id).Scan(&payload); err != nil {
+		return err
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &doc); err != nil {
+		return err
+	}
+	hold, _ := ctx.Value(conversationInputHoldKey{}).(json.RawMessage)
+	if _, marked := doc[ConversationInputAfterSwitch]; !marked && hold == nil {
+		return nil
+	}
+	if delete(doc, ConversationInputAfterSwitch); hold != nil {
+		doc[ConversationInputAfterSwitch] = hold
+	}
+	payload, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE conversation_inputs SET payload=$4 WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3`, machine, session, id, payload)
+	return err
 }

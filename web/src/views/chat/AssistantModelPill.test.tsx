@@ -982,6 +982,71 @@ describe("explicit logical conversation switch", () => {
     expect(status()).toBeNull();
     expect(panel.props!.state.current?.provider).toBe("agy");
   });
+  describe("while the chat works", () => {
+    const button = (key: string) => [...document.querySelectorAll<HTMLButtonElement>("[role=dialog] button")].find((b) => b.textContent === t(key));
+    const choose = async (session: Session, queue_switch = true) => {
+      getState().features.push("assistant_segments");
+      const original = fetch;
+      vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+        String(input).includes("/assistant/conversations/c1/segments?") ? Promise.resolve(json({ enabled: true, epoch: 4, queue_switch })) : original(input, init));
+      await show(session);
+      await open();
+      await act(() => panel.props!.onPick({ provider: "codex", model: "gpt-standard", effort: "high" }));
+      await flush();
+    };
+    const bodies = () => calls.filter((c) => c.url.endsWith("/switch")).map((c) => c.body as Record<string, unknown>);
+
+    it("offers to queue the switch, says what happens and sends one queued request", async () => {
+      await choose(chat({ status: "working", state: "working" }));
+      expect(button("chat-modelpanel.switch_confirm")).toBeUndefined();
+      expect(document.querySelector("[role=dialog]")?.textContent).toContain(t("chat-modelpanel.switch_queue_explanation"));
+      switchAnswer = () => json({ operation_id: "op", phase: "queued", epoch: 4 });
+      const changed = vi.fn();
+      window.addEventListener("persona:queued-switch", changed);
+      await act(async () => button("chat-modelpanel.switch_queue")!.click());
+      await flush();
+      window.removeEventListener("persona:queued-switch", changed);
+      expect(bodies()).toEqual([expect.objectContaining({ launcher: "codex", model: "gpt-standard", effort: "high", machine_id: mid(), expected_epoch: 4, queue: true })]);
+      expect(changed).toHaveBeenCalledOnce();
+      expect(toast.mock.calls.map((c) => String(c[0])).some((text) => text.includes(t("chat-modelpanel.switch_queued", { name: "" }).slice(0, 8)))).toBe(true);
+      expect(document.querySelector("[role=dialog]")).toBeNull();
+      expect(pill().dataset.modelPill).not.toBe("pending"); // the notice over the composer names the target
+    });
+
+    it("offers to queue when the hub alone knows the chat is busy", async () => {
+      await choose(chat());
+      switchAnswer = () => json({ error: "busy", code: "busy", delivered: "none" }, 409);
+      await act(async () => button("chat-modelpanel.switch_confirm")!.click());
+      await flush();
+      expect(bodies()[0]).not.toHaveProperty("queue");
+      switchAnswer = () => json({ phase: "queued" });
+      await act(async () => button("chat-modelpanel.switch_queue")!.click());
+      await flush();
+      expect(bodies()).toHaveLength(2);
+      expect(bodies()[1]).toMatchObject({ queue: true });
+      expect(bodies()[1]!.operation_id).not.toBe(bodies()[0]!.operation_id);
+    });
+
+    it("says why a queued request failed after the hub was busy", async () => {
+      await choose(chat());
+      switchAnswer = () => json({ error: "busy", code: "busy", delivered: "none" }, 409);
+      await act(async () => button("chat-modelpanel.switch_confirm")!.click());
+      await flush();
+      expect(document.querySelector("[role=dialog] [role=alert]")).toBeNull();
+      switchAnswer = () => json({ error: "That computer is offline", delivered: "none" }, 409);
+      await act(async () => button("chat-modelpanel.switch_queue")!.click());
+      await flush();
+      expect(document.querySelector("[role=dialog] [role=alert]")?.textContent).toContain("That computer is offline");
+    });
+
+    it("never sends the field to a manager that cannot queue", async () => {
+      await choose(chat({ status: "working", state: "working" }), false);
+      expect(button("chat-modelpanel.switch_queue")).toBeUndefined();
+      await act(async () => button("chat-modelpanel.switch_confirm")!.click());
+      await flush();
+      expect(bodies()[0]).not.toHaveProperty("queue");
+    });
+  });
   it("uses the explicit operation and preserves it after an unknown response", async () => {
     getState().features.push("assistant_segments");
     await show(chat());

@@ -2421,7 +2421,7 @@ func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string,
 		}
 		return unresolvedRefusal()
 	}
-	if !s.currentConnectionListed(m.ID) && (unresolved || checkDedicated || t.startAttempt != nil) {
+	if !s.logicalHistory().CurrentConnectionListed(m.ID) && (unresolved || checkDedicated || t.startAttempt != nil) {
 		return nil, false, retryRefused{agentStateUnknownErr(m.Name, cur.ID)}
 	}
 	linked, ok := s.knownTodoSessionIDs(ctx, m.ID)

@@ -48,10 +48,15 @@ type SwitchSnapshot struct {
 	pickedAt          time.Time
 	pick              db.PickVersion
 	visitor           bool
+	unreported        bool
 }
 
 // WithVisitor returns a copy of s marked with whether the inspected conversation is a confirmed visitor session.
 func (s SwitchSnapshot) WithVisitor(v bool) SwitchSnapshot { s.visitor = v; return s }
+
+// WithUnreported returns a copy of s marked with whether the conversation's computer has not reported it: the row only
+// stands in for it, and its turn may still run. The row itself cannot say so once it crossed a device call.
+func (s SwitchSnapshot) WithUnreported(v bool) SwitchSnapshot { s.unreported = v; return s }
 
 // Visitor reports whether the inspected conversation is a confirmed private-DM visitor session.
 func (s SwitchSnapshot) Visitor() bool { return s.visitor }
@@ -135,6 +140,7 @@ type ConditionalSwitch struct {
 type switchAuthorization struct {
 	target                                          models.ConversationExecution
 	listed, reset, fresh, autoFresh, followsDefault bool
+	explicit                                        bool // a person confirmed a new connection: always a handoff
 	offline                                         *ConversationSwitchMachineFallback
 }
 
@@ -148,7 +154,7 @@ func (item ConversationSwitchItem) conditional(batch *ConversationSwitchBatch, s
 		before: item.Before, automaticReturn: batch.FirstTurn && batch.RestoreOf != "",
 		candidate: decl.NormalExecution(target),
 		authorization: switchAuthorization{target: target, listed: item.ListedPick, reset: item.ResetPick,
-			fresh: item.FreshSegment, autoFresh: batch.AutoFresh != nil, followsDefault: batch.AutoFresh != nil && batch.AutoFresh.FollowsDefault, offline: batch.MachineFallback},
+			fresh: item.FreshSegment, explicit: batch.UserQueued, autoFresh: batch.AutoFresh != nil, followsDefault: batch.AutoFresh != nil && batch.AutoFresh.FollowsDefault, offline: batch.MachineFallback},
 	}
 }
 
@@ -185,7 +191,8 @@ func (q ConditionalSwitch) Check(ctx context.Context, m SwitchModels, now Switch
 	if mf := q.authorization.offline; mf != nil && (now.physical.MachineID != mf.SourceMachine || q.before.Machine != mf.SourceMachine || q.candidate.Machine != mf.TargetMachine) {
 		return errChanged
 	}
-	if now.pending.id != "" {
+	// A person's queued switch keeps back the first message an activated one waits for, so it takes over from that one.
+	if now.pending.id != "" && !(q.authorization.explicit && now.pending.phase == "active") {
 		return db.ErrConversationSwitchBusy
 	}
 	return nil
@@ -200,7 +207,7 @@ func (q ConditionalSwitch) Reset() bool { return q.authorization.reset }
 
 func (q ConditionalSwitch) Level(decl models.ExecDecl) proto.SwitchLevel {
 	a := q.authorization
-	if a.fresh {
+	if a.fresh || a.explicit {
 		return models.SwitchHandoff
 	}
 	level := decl.ClassifySwitch(q.source.execution, q.candidate)
@@ -234,7 +241,7 @@ func (q ConditionalSwitch) Handoff() LogicalSwitchRequest {
 	}
 	return LogicalSwitchRequest{ExpectedPickRevision: revision, OperationID: q.key.id, ExpectedEpoch: q.key.epoch, MachineID: t.Machine,
 		Runtime: t.Runtime, Channel: t.Channel, Launcher: t.Launcher, Model: t.Model, Effort: t.Effort, PermissionMode: t.PermissionMode,
-		AllowOfflineSource: a.offline != nil, MachineFallback: a.offline, AutoFreshSegment: a.autoFresh, FollowsDefault: a.followsDefault}
+		AllowOfflineSource: a.offline != nil, MachineFallback: a.offline, AutoFreshSegment: a.autoFresh, FollowsDefault: a.followsDefault, FromQueue: a.explicit}
 }
 
 // Receipt is a projection of one operation, never its stored request or private handoff.
@@ -282,6 +289,7 @@ func (p LogicalSwitchRequest) ReplayNewSegment(old *db.ConversationSwitch) (Rece
 		return Receipt{}, db.ErrConversationEpoch
 	}
 	intent := LogicalSwitchRequest{OperationID: saved.OperationID, ExpectedEpoch: saved.ExpectedEpoch, FreshSegment: true, Carry: saved.Carry}
+	p.Owner, p.FromQueue = false, false // who asks is not part of the request
 	if p != intent {
 		return Receipt{}, db.ErrConversationEpoch
 	}

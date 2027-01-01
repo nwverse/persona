@@ -707,7 +707,7 @@ func (s *Service) inboxAgentSession(ctx context.Context, machine, sid string) (s
 		if s.logicalHistory().PhysicalDevices() == nil {
 			return proto.Session{}, false, true
 		}
-		if !s.currentConnectionListed(machine) {
+		if !s.logicalHistory().CurrentConnectionListed(machine) {
 			return proto.Session{}, false, false
 		}
 		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)

@@ -45,5 +45,15 @@
   "pin_saved": "Pinned “{name}” to {target}",
   "pin_cleared": "“{name}” is no longer pinned",
   "pin_failed": "Couldn’t change the pin: {error}",
-  "pin_this_chat": "This conversation"
+  "pin_this_chat": "This conversation",
+  "switch_queue": "Queue switch",
+  "switch_queue_explanation": "This conversation is busy. The current work finishes on its current connection, then the switch happens by itself. Messages you send meanwhile wait and go to the new connection.",
+  "switch_queued": "Will switch to {name} when the current work finishes.",
+  "switch_wait_queued": "Switches to {name} when the current work finishes. New messages wait for the new connection.",
+  "switch_wait_switching": "Switching to {name}… New messages wait for the new connection.",
+  "switch_wait_cancel": "Cancel switch",
+  "switch_wait_cancelled": "Switch cancelled. This conversation stays on its current connection.",
+  "switch_wait_not_switched": "Couldn’t switch to {name}. This conversation is still on its earlier connection, and the messages you wrote for the new one were not sent.",
+  "switch_wait_reason": "Reason: {error}",
+  "switch_wait_dismiss": "Dismiss"
 }

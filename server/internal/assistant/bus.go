@@ -1032,6 +1032,9 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			return nil, err
 		}
 		if s.keptMessages().KeepsBehind(db.Send(ctx), p) { // older owner messages to it are kept: this one goes after them (assistant/undelivered)
+			if err := s.convswitch().IntendParams(db.Send(ctx), p.MachineID, p.SessionID, p.Params, true); err != nil {
+				return nil, err
+			}
 			return nil, &rpc.Error{Code: assistantwire.CodeUndeliveredAhead, Message: "older messages to this conversation wait to go in"}
 		}
 		ctx, note := models.WithLauncherNote(db.Send(ctx))

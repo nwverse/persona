@@ -4304,6 +4304,23 @@ input's acceptance or refusal settles them. A late preparation failure cannot re
 `in_doubt`; reconciliation continues from the activated state. The existing history loop and session-list changes wake
 queued items after a restart.
 
+A person's switch of one busy conversation (`convswitch/queued.go`; protocol.md "Queuing a switch behind the current
+work") is a batch of one item marked `user_queued`. Queuing adopts the conversation at once, so a message sent while
+the switch waits has the durable input queue to wait in. Only what a person typed is for the connection they chose:
+`Intend` notes it, by its message id, when the manager first hears of it (`SendParams`), and the queued payload names
+the switch (`after_switch`). Relays, approval results and card answers carry no mark. `DrainLogicalInput` sends
+nothing while such an item is pending and its operation has not activated, whatever turn just ended. When the item
+fails, the pass first sets the marked inputs aside (`WithholdConversationInputs`, shown as unsent with Retry) and only
+then saves the item as refused: a pass that cannot do the first keeps the item, and so the hold. Unmarked inputs then
+go to the connection the conversation has. A marked input that comes to the queue after the failure is recognized when
+it is claimed. An item begins only when `AtRest` says so: the source computer has listed its sessions on this
+connection (`CurrentConnectionListed`) and answers that the turn is over (`segmentWorks`), because the row can be
+older than the turn. The pass lets its start guard go while it asks, so a cancel or a later choice does not wait for
+the answer. The item compares the conversation's epoch, not its earlier execution: the person chose the target. A pick
+on the current connection made after it replaces it. In one manager process the start and the cancel of one operation
+exclude each other, and a pass reads the item again right before it starts. The last 8 ended choices of a conversation
+stay in the book, so that an old request coming again is no new choice.
+
 The handoff summary never holds a switch up: `logicalSwitchHandoff` prefers the source engine's own compaction summary
 (Antigravity `CHECKPOINT.content`, Claude Code and Codex transcript compaction summaries, and the durable history
 summary, each capped at 24 KiB of valid UTF-8 through the shared `textfmt.HandoffSummaryMaxBytes` ceiling) before

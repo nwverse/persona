@@ -11197,6 +11197,51 @@ turn ran. Reusing an operation ID requires the same request. Query
 and `in_doubt`. An unfinished operation serializes changes to that conversation. Ordinary model picks never initiate
 this operation; older clients retain the existing cross-engine refusal.
 
+#### Queuing a switch behind the current work
+
+`GET .../segments` answers `queue_switch: true` when the manager can queue a switch. A client may then add
+`queue: true` to the same `POST .../switch` body. A settled conversation switches at once, exactly as without the field.
+A busy one answers `phase: "queued"`: the target (computer, launcher, runtime, channel, model, effort, permission mode)
+is saved in Postgres before the answer, the current turn goes on untouched on its connection, and the switch starts when
+the turn, background work, queued runtime input and pending questions have settled. A turn that fails or is stopped has
+settled too. A manager without `queue_switch` refuses the unknown field with 400.
+
+- **One per conversation, the last choice wins.** Another queued switch, a direct switch or an in-place model pick
+  replaces the waiting one. Two clients see the same entry. The new choice is saved first; one that had started
+  preparing is then cancelled, and the unused connection of one that activated just then is taken over. The manager
+  keeps a conversation's last 8 ended choices: for those and the present one a repeated `operation_id` answers the
+  saved operation and changes nothing. An older one is a new request.
+- **Status.** `segments` carries `queued_switch: {operation_id, phase, machine_id, launcher, runtime?, channel?,
+  model?, effort?, error?, at}`, absent when there is none. `phase` is `queued`, `switching` or `failed`. A failed
+  entry stays until it is dismissed or another switch of the conversation is queued or completes. `GET
+  .../switch/{operation}` answers `queued`, then the ordinary phases; a switch that never started is `rejected` with
+  its `error`.
+- **Cancel or dismiss.** `DELETE /api/v1/assistant/conversations/{id}/switch/{operation}?machine_id=<public machine>`
+  (full access) cancels a waiting switch, or one still preparing, and dismisses a failed one. It answers
+  `{operation_id, phase: "cancelled"}`. While its record is kept, repeating it is harmless, and an activated switch,
+  or one a later choice replaced, answers 409. An operation without a record answers 404.
+- **Messages sent meanwhile** are kept by the manager in the conversation's durable input queue (`queued: true`) and
+  go to the new connection once each, in the order they were queued, after it activated. Messages the computer had
+  already taken before the switch was queued belong to the current work. After a cancel, the kept messages go to the
+  current connection. After a failure the ones a person typed go nowhere: each becomes a failed undelivered message,
+  and only the owner's Retry sends it, on the connection the conversation then uses. A Retry made while another queued
+  switch is under way waits for that one, and the message is unsent again when that one fails. Every other message
+  (another conversation's, an approval result, a card answer) goes to the connection the conversation then uses by
+  itself.
+- **Settled is asked, not assumed.** Before a queued switch begins, the conversation's computer must have told its
+  sessions on its present connection, and is asked once more whether the turn is over (`assistant.segment.turn`, for a
+  node with `assistant_segment_clear_v1`; an older node is taken by its row). Without an answer within 2 s the switch
+  goes on waiting. An `unknown` turn does not hold it back: a process that has gone answers so. Once it begins, a
+  computer that goes offline after its turn ended does not stop it.
+- **Out of reach.** A target that is out of reach when it is chosen is refused at once. One that drops out later is
+  tried for five minutes; `queued_switch.error` says so meanwhile. Automatic switches hear `busy` while a person's
+  switch waits, and messages the manager queued do not keep it waiting.
+- **Failure.** A target still out of reach, an unavailable model, a preparation past its limit or a refused first turn
+  ends the switch. The conversation stays on its earlier connection, and a notice in the conversation says why. That
+  includes a computer that starts another turn by itself while the new connection is prepared and works on past the
+  limit.
+- **Going back to an older manager.** Cancel waiting switches first: it does not know the entry and drops it.
+
 For an explicit multi-conversation operation, a full-access client sends
 `POST /api/v1/assistant/conversation-switches` with `{conversation_ids, machine_id?, launcher, model?, effort?,
 permission_mode?, fresh_segment?, preview?}`. `machine_id` and `target_machine_id` accept a computer id, display name
