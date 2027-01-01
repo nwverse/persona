@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
-use crate::projection_input::{Record, optional_word};
-use serde::{Deserialize, Serialize};
+use crate::projection_input::{Record, Text, optional_word};
+use serde::{Deserialize, Serialize, Serializer};
 
 const INVALID: &str = "graph_layout: invalid input";
 const MAX_NODES: usize = 300;
@@ -17,18 +17,28 @@ const ROOT_GAP: f64 = 0.5;
 
 #[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
-struct NodeId(String);
+struct NodeId<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
 
 #[derive(Deserialize)]
-struct Node {
-    id: NodeId,
-    group: Option<String>,
+struct Node<'a> {
+    #[serde(borrow)]
+    id: NodeId<'a>,
+    #[serde(borrow)]
+    group: Option<Text<'a>>,
+}
+
+impl Node<'_> {
+    fn title(&self) -> Option<&str> {
+        self.group.as_ref().map(|s| s.0.as_ref()).filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Deserialize)]
-struct Edge {
-    from: NodeId,
-    to: NodeId,
+struct Edge<'a> {
+    #[serde(borrow)]
+    from: NodeId<'a>,
+    #[serde(borrow)]
+    to: NodeId<'a>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq)]
@@ -63,10 +73,13 @@ struct Options {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
-    nodes: Vec<Record<Node>>,
-    edges: Option<Vec<Record<Edge>>>,
-    folded: Option<Vec<NodeId>>,
+struct Input<'a> {
+    #[serde(borrow)]
+    nodes: Vec<Record<Node<'a>>>,
+    #[serde(borrow)]
+    edges: Option<Vec<Record<Edge<'a>>>>,
+    #[serde(borrow)]
+    folded: Option<Vec<NodeId<'a>>>,
     #[serde(default, deserialize_with = "optional_word")]
     layout: Option<Layout>,
     #[serde(default, deserialize_with = "optional_word")]
@@ -77,25 +90,76 @@ struct Input {
 #[derive(Serialize)]
 struct Frame<'a> {
     group: &'a str,
-    members: Vec<&'a NodeId>,
+    members: Vec<&'a NodeId<'a>>,
+}
+
+// These fields share the validated ID index's wire order. Keep map encoding
+// without inserting the same keys into three more trees.
+#[derive(Default)]
+struct ById<'a, T>(Vec<(&'a NodeId<'a>, T)>);
+
+impl<T: Serialize> Serialize for ById<'_, T> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_map(self.0.iter().map(|(id, value)| (*id, value)))
+    }
 }
 
 #[derive(Default, Serialize)]
 struct Projection<'a> {
-    at: BTreeMap<&'a NodeId, [f64; 2]>,
+    at: ById<'a, [f64; 2]>,
     size: [f64; 2],
-    edges: Vec<[&'a NodeId; 2]>,
-    order: Vec<&'a NodeId>,
-    depth: BTreeMap<&'a NodeId, usize>,
-    folds: BTreeMap<&'a NodeId, usize>,
+    edges: Vec<[&'a NodeId<'a>; 2]>,
+    order: Vec<&'a NodeId<'a>>,
+    depth: ById<'a, usize>,
+    folds: ById<'a, usize>,
     frames: Vec<Frame<'a>>,
+}
+
+// One contiguous list per direction. Count row ends, then fill backwards so
+// each row starts at its final offset and retains the original edge order.
+struct Neighbors {
+    offsets: Vec<usize>,
+    links: Vec<usize>,
+}
+
+impl Neighbors {
+    fn new(count: usize, edges: &[(usize, usize)], reverse: bool) -> Self {
+        let pair = |&(from, to)| if reverse { (to, from) } else { (from, to) };
+        let mut offsets = vec![0; count + 1];
+        for (i, _) in edges.iter().map(pair) {
+            offsets[i] += 1;
+        }
+        for i in 1..=count {
+            offsets[i] += offsets[i - 1];
+        }
+        let mut links = vec![0; edges.len()];
+        for (i, j) in edges.iter().rev().map(pair) {
+            offsets[i] -= 1;
+            links[offsets[i]] = j;
+        }
+        Self { offsets, links }
+    }
+}
+
+impl std::ops::Index<usize> for Neighbors {
+    type Output = [usize];
+    fn index(&self, i: usize) -> &Self::Output {
+        &self.links[self.offsets[i]..self.offsets[i + 1]]
+    }
+}
+
+impl std::ops::IndexMut<usize> for Neighbors {
+    fn index_mut(&mut self, i: usize) -> &mut Self::Output {
+        &mut self.links[self.offsets[i]..self.offsets[i + 1]]
+    }
 }
 
 // Use node indices only internally. Keep original children for hidden counts even after
 // pruning edges from the visible graph. Neither ids nor group names determine sort order.
 struct Graph<'a> {
-    nodes: &'a [Record<Node>],
-    children: Vec<Vec<usize>>,
+    nodes: &'a [Record<Node<'a>>],
+    index: BTreeMap<&'a NodeId<'a>, usize>,
+    children: Neighbors,
     folded: Vec<bool>,
     roots: Vec<usize>,
     visible: Vec<bool>,
@@ -104,7 +168,7 @@ struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
-    fn build(input: &'a Input, layout: Layout) -> Result<Self, &'static str> {
+    fn build(input: &'a Input<'a>, layout: Layout) -> Result<Self, &'static str> {
         let count = input.nodes.len();
         let edges = input.edges.as_deref().unwrap_or_default();
         let folds = input.folded.as_deref().unwrap_or_default();
@@ -114,8 +178,11 @@ impl<'a> Graph<'a> {
         let mut index = BTreeMap::new();
         for (i, node) in input.nodes.iter().enumerate() {
             if node.id.0.trim().is_empty()
-                || node.id.0.chars().count() > 128
-                || node.group.as_ref().is_some_and(|s| s.chars().count() > 60)
+                || (node.id.0.len() > 128 && node.id.0.chars().count() > 128)
+                || node
+                    .group
+                    .as_ref()
+                    .is_some_and(|s| s.0.len() > 60 && s.0.chars().count() > 60)
                 || index.insert(&node.id, i).is_some()
             {
                 return Err(INVALID);
@@ -128,30 +195,37 @@ impl<'a> Graph<'a> {
                 folded[i] = true;
             }
         }
-        let mut children = vec![Vec::new(); count];
         let mut pending = vec![0; count];
         let mut drawn = Vec::with_capacity(edges.len());
         for edge in edges {
             let from = *index.get(&edge.from).ok_or(INVALID)?;
             let to = *index.get(&edge.to).ok_or(INVALID)?;
-            if from == to || children[from].contains(&to) || (layout == Layout::Tree && pending[to] != 0) {
+            if from == to || (layout == Layout::Tree && pending[to] != 0) {
                 return Err(INVALID);
             }
-            children[from].push(to);
             pending[to] += 1;
             drawn.push((from, to));
         }
 
         // Count *all* incoming edges, including in disconnected or folded cycles. Only open
         // paths propagate visibility and contribute to the longest visible path.
-        let roots: Vec<_> = (0..count).filter(|&i| pending[i] == 0).collect();
-        let mut queue = roots.clone();
+        let children = Neighbors::new(count, &drawn, false);
+        let mut queue = Vec::with_capacity(count);
+        queue.extend((0..count).filter(|&i| pending[i] == 0));
+        let roots = queue.len();
         let mut visible: Vec<_> = pending.iter().map(|&n| n == 0).collect();
         let mut levels = vec![0; count];
+        // A repeated parent stamp means the same edge appeared twice. Reuse
+        // the array across rows, including invisible ones. Cycles fail below.
+        let mut last_parent = [MAX_NODES; MAX_NODES];
         let mut cursor = 0;
         while let Some(&parent) = queue.get(cursor) {
             cursor += 1;
             for &child in &children[parent] {
+                if last_parent[child] == parent {
+                    return Err(INVALID);
+                }
+                last_parent[child] = parent;
                 if visible[parent] && !folded[parent] {
                     visible[child] = true;
                     levels[child] = levels[child].max(levels[parent] + 1);
@@ -166,28 +240,30 @@ impl<'a> Graph<'a> {
             return Err(INVALID);
         }
         drawn.retain(|&(from, to)| visible[from] && !folded[from] && visible[to]);
+        queue.truncate(roots);
         Ok(Self {
             nodes: &input.nodes,
+            index,
             children,
             folded,
-            roots,
+            roots: queue,
             visible,
             levels,
             drawn,
         })
     }
 
-    fn id(&self, i: usize) -> &'a NodeId {
+    fn id(&self, i: usize) -> &'a NodeId<'a> {
         &self.nodes[i].id
     }
 
     fn title(&self, i: usize) -> Option<&'a str> {
-        self.nodes[i].group.as_deref().filter(|s| !s.is_empty())
+        self.nodes[i].title()
     }
 
-    fn hidden_count(&self, i: usize) -> usize {
-        let mut seen = vec![false; self.nodes.len()];
-        let mut stack = self.children[i].clone();
+    fn hidden_count(&self, i: usize, stack: &mut Vec<usize>) -> usize {
+        let mut seen = [false; MAX_NODES];
+        stack.extend(&self.children[i]);
         let mut hidden = 0;
         while let Some(node) = stack.pop() {
             if !seen[node] {
@@ -217,56 +293,67 @@ impl<'a> Graph<'a> {
         options: &Options,
     ) -> Result<Projection<'a>, &'static str> {
         let mut out = Projection::default();
-        let roots = grouped(&self.roots, |i| self.title(i));
-        let kids: Vec<_> = (0..self.nodes.len())
-            .map(|i| {
-                if !self.visible[i] || self.folded[i] {
-                    Vec::new()
+        let mut pending = Vec::new();
+        for (&id, &i) in &self.index {
+            if self.visible[i] && !self.children[i].is_empty() {
+                let hidden = if self.folded[i] {
+                    self.hidden_count(i, &mut pending)
                 } else {
-                    grouped(&self.children[i], |c| self.title(c))
-                }
-            })
-            .collect();
+                    0
+                };
+                out.folds.0.push((id, hidden));
+            }
+        }
+        // Once hidden counts are final, only the drawn edges matter. Reuse
+        // the original adjacency unless pruning actually removed an edge.
+        let count = self.nodes.len();
+        if self.drawn.len() != self.children.links.len() {
+            self.children = Neighbors::new(count, &self.drawn, false);
+        }
+        let mut roots = std::mem::take(&mut self.roots);
+        let nodes = self.nodes;
+        let title = |i: usize| nodes[i].title();
+        group(&mut roots, title);
+        for i in 0..count {
+            group(&mut self.children[i], title);
+        }
         let mut stack: Vec<_> = roots.iter().rev().map(|&i| (i, 0)).collect();
+        let mut depths = vec![None; count];
+        out.order.reserve_exact(count);
         while let Some((i, depth)) = stack.pop() {
-            if let std::collections::btree_map::Entry::Vacant(entry) = out.depth.entry(self.id(i)) {
-                entry.insert(depth);
+            if depths[i].is_none() {
+                depths[i] = Some(depth);
                 out.order.push(self.id(i));
-                stack.extend(kids[i].iter().rev().map(|&c| (c, depth + 1)));
+                stack.extend(self.children[i].iter().rev().map(|&c| (c, depth + 1)));
             }
         }
         let slots = match layout {
-            Layout::Tree => self.tree(&roots, &kids, options.max_leaf_rows, &mut out.frames),
-            Layout::Layered => self.layered(&kids, options.group_by_title, &mut out.frames),
+            Layout::Tree => self.tree(&roots, options.max_leaf_rows, &mut out.frames),
+            Layout::Layered => self.layered(options.group_by_title, &mut out.frames),
             Layout::Unknown => return Err(INVALID),
         };
-        for (i, &slot) in slots.iter().enumerate().filter(|&(i, _)| self.visible[i]) {
+        out.at.0.reserve_exact(out.order.len());
+        out.depth.0.reserve_exact(out.order.len());
+        for (&id, &i) in &self.index {
+            let Some(depth) = depths[i] else { continue };
+            out.depth.0.push((id, depth));
+            let slot = slots[i];
             let level = self.levels[i] as f64;
             let point = match direction {
                 Direction::Right => [level, slot],
                 Direction::Down => [slot, level],
                 Direction::Unknown => return Err(INVALID),
             };
-            out.at.insert(self.id(i), point);
+            out.at.0.push((id, point));
             for (size, coordinate) in out.size.iter_mut().zip(point) {
                 *size = size.max(coordinate + 1.0);
-            }
-            if !self.children[i].is_empty() {
-                out.folds
-                    .insert(self.id(i), if self.folded[i] { self.hidden_count(i) } else { 0 });
             }
         }
         out.edges = self.drawn.iter().map(|&(a, b)| [self.id(a), self.id(b)]).collect();
         Ok(out)
     }
 
-    fn tree(
-        &mut self,
-        roots: &[usize],
-        kids: &[Vec<usize>],
-        max_rows: Option<NonZeroUsize>,
-        frames: &mut Vec<Frame<'a>>,
-    ) -> Vec<f64> {
+    fn tree(&mut self, roots: &[usize], max_rows: Option<NonZeroUsize>, frames: &mut Vec<Frame<'a>>) -> Vec<f64> {
         // Iterative postorder keeps a full-length chain off the native call stack.
         enum Step<'r> {
             Visit(usize),
@@ -274,6 +361,8 @@ impl<'a> Graph<'a> {
             Gap,
             Grid(&'r [usize], usize),
         }
+        let kids = &self.children;
+        let mut stack = Vec::new();
         let mut slots = vec![0.0; self.nodes.len()];
         let mut next = 0.0;
         self.frames(roots, |i| self.title(i), frames);
@@ -281,7 +370,7 @@ impl<'a> Graph<'a> {
             if k > 0 {
                 next += ROOT_GAP;
             }
-            let mut stack = vec![Step::Visit(root)];
+            stack.push(Step::Visit(root));
             while let Some(step) = stack.pop() {
                 match step {
                     Step::Gap => next += GROUP_GAP,
@@ -339,18 +428,17 @@ impl<'a> Graph<'a> {
         slots
     }
 
-    fn layered(&self, kids: &[Vec<usize>], by_title: bool, frames: &mut Vec<Frame<'a>>) -> Vec<f64> {
+    fn layered(&self, by_title: bool, frames: &mut Vec<Frame<'a>>) -> Vec<f64> {
         let count = self.nodes.len();
-        let mut parents = vec![Vec::new(); count];
-        for &(from, to) in &self.drawn {
-            parents[to].push(from);
-        }
-        for list in &mut parents {
-            list.sort_unstable();
+        let mut parents = Neighbors::new(count, &self.drawn, true);
+        if !by_title {
+            for i in 0..count {
+                parents[i].sort_unstable();
+            }
         }
         let key = |i: usize| {
             self.title(i)
-                .map(|title| (title, if by_title { &[][..] } else { &parents[i][..] }))
+                .map(|title| (title, if by_title { &[][..] } else { &parents[i] }))
         };
         // Each level through the maximum has a visible member on a longest path.
         let mut layers = vec![Vec::new(); self.levels.iter().max().unwrap() + 1];
@@ -361,11 +449,12 @@ impl<'a> Graph<'a> {
                 layers[level].push(i);
             }
         }
-        let mut sweep = |row: &mut Vec<usize>, neighbors: &[Vec<usize>]| {
-            sort_by_mean(row, neighbors, &positions);
+        let mut means = vec![(0, 1); count];
+        let mut sweep = |row: &mut [usize], neighbors: &Neighbors| {
+            sort_by_mean(row, neighbors, &positions, &mut means);
             // In title-only mode the next row sees the regrouped positions, not just the sort.
             if by_title {
-                *row = grouped(row, key);
+                group(row, key);
             }
             for (k, &node) in row.iter().enumerate() {
                 positions[node] = k;
@@ -375,12 +464,12 @@ impl<'a> Graph<'a> {
             sweep(row, &parents);
         }
         for row in layers.iter_mut().rev().skip(1) {
-            sweep(row, kids);
+            sweep(row, &self.children);
         }
         let mut slots = vec![0.0; count];
         let mut widest = 0.0_f64;
         for row in &mut layers {
-            *row = grouped(row, key);
+            group(row, key);
             self.frames(row, key, frames);
             for pair in row.windows(2) {
                 let [a, b] = [pair[0], pair[1]];
@@ -399,33 +488,38 @@ impl<'a> Graph<'a> {
 }
 
 // Pull each group together at its first occurrence. A node without a key keeps its own place.
-fn grouped<K: Ord>(items: &[usize], key: impl Fn(usize) -> Option<K>) -> Vec<usize> {
-    let mut first = BTreeMap::new();
-    let mut groups = Vec::<Vec<usize>>::new();
-    for &i in items {
-        let next = groups.len();
-        let bucket = key(i).map_or(next, |k| *first.entry(k).or_insert(next));
-        if bucket == next {
-            groups.push(Vec::new());
-        }
-        groups[bucket].push(i);
+fn group<K: Ord>(row: &mut [usize], key: impl Fn(usize) -> Option<K>) {
+    if row.len() < 3 || row.iter().all(|&i| key(i).is_none()) {
+        return;
     }
-    groups.into_iter().flatten().collect()
+    let mut first = BTreeMap::new();
+    let mut ranked = Vec::with_capacity(row.len());
+    for (pos, &i) in row.iter().enumerate() {
+        let rank = key(i).map_or(pos, |k| *first.entry(k).or_insert(pos));
+        ranked.push((rank, pos, i));
+    }
+    ranked.sort_unstable();
+    for (node, (_, _, i)) in row.iter_mut().zip(ranked) {
+        *node = i;
+    }
 }
 
-fn sort_by_mean(row: &mut [usize], neighbors: &[Vec<usize>], positions: &[usize]) {
-    let mean = |i: usize| {
+fn sort_by_mean(row: &mut [usize], neighbors: &Neighbors, positions: &[usize], means: &mut [(usize, usize)]) {
+    if row.len() < 2 {
+        return;
+    }
+    for &i in row.iter() {
         let adjacent = &neighbors[i];
-        if adjacent.is_empty() {
+        means[i] = if adjacent.is_empty() {
             (positions[i], 1)
         } else {
             (adjacent.iter().map(|&n| positions[n]).sum::<usize>(), adjacent.len())
-        }
-    };
+        };
+    }
     // Stable for equal fractions. Even on 32-bit targets each product is below 300^3.
     row.sort_by(|&a, &b| {
-        let (x, n) = mean(a);
-        let (y, m) = mean(b);
+        let (x, n) = means[a];
+        let (y, m) = means[b];
         (x * m).cmp(&(y * n))
     });
 }

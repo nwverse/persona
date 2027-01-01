@@ -8,7 +8,7 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{INVALID, ItemId};
-use crate::projection_input::{Record, Time};
+use crate::projection_input::{Record, Text, Time};
 
 #[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
@@ -20,16 +20,19 @@ struct GroupId(String);
 
 #[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
-struct FeedId(String);
+struct FeedId<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Snapshot {
-    active_items: Vec<Record<Row>>,
-    active_feed: Vec<Record<Card>>,
-    tail_branches: Vec<Record<Tail>>,
-    #[serde(deserialize_with = "payloads")]
-    branch_payloads: BTreeMap<BranchId, Record<History>>,
+pub(super) struct Snapshot<'a> {
+    #[serde(borrow)]
+    active_items: Vec<Record<Row<'a>>>,
+    #[serde(borrow)]
+    active_feed: Vec<Record<Card<'a>>>,
+    #[serde(borrow)]
+    tail_branches: Vec<Record<Tail<'a>>>,
+    #[serde(borrow, deserialize_with = "payloads")]
+    branch_payloads: BTreeMap<BranchId, Record<History<'a>>>,
     selected_branch: Option<Record<Selection>>,
 }
 
@@ -42,35 +45,42 @@ struct Selection {
 // Legacy timestamps are optional hints for unanchored cards. Bad text must not
 // discard a snapshot or override a card's authoritative after_item_id.
 fn time_hint<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Time>, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.and_then(|s| Time::try_from(s).ok()))
+    Ok(Option::<Text>::deserialize(d)?.and_then(|s| crate::state::utc_timestamp(&s.0).map(Time)))
 }
 
 #[derive(Deserialize)]
-struct Row {
-    id: ItemId,
-    branch_group: Option<Record<Group>>,
-    fold: Option<Record<FoldEnd>>,
+struct Row<'a> {
+    #[serde(borrow)]
+    id: ItemId<'a>,
+    #[serde(borrow)]
+    branch_group: Option<Record<Group<'a>>>,
+    #[serde(borrow)]
+    fold: Option<Record<FoldEnd<'a>>>,
     #[serde(default, deserialize_with = "time_hint")]
     ts: Option<Time>,
 }
 
 #[derive(Deserialize)]
-struct FoldEnd {
-    through_id: Option<ItemId>,
+struct FoldEnd<'a> {
+    #[serde(borrow)]
+    through_id: Option<ItemId<'a>>,
 }
 
 #[derive(Deserialize)]
-struct Card {
-    id: FeedId,
-    after_item_id: Option<ItemId>,
+struct Card<'a> {
+    #[serde(borrow)]
+    id: FeedId<'a>,
+    #[serde(borrow)]
+    after_item_id: Option<ItemId<'a>>,
     #[serde(default, deserialize_with = "time_hint")]
     at: Option<Time>,
 }
 
 #[derive(Deserialize)]
-struct Group {
+struct Group<'a> {
     group_id: GroupId,
-    anchor_item_id: Option<ItemId>,
+    #[serde(borrow)]
+    anchor_item_id: Option<ItemId<'a>>,
     current_index: NonZeroU32,
     total: NonZeroU32,
     versions: Vec<Record<Version>>,
@@ -83,30 +93,36 @@ struct Version {
 }
 
 #[derive(Deserialize)]
-struct Tail {
+struct Tail<'a> {
     branch_id: BranchId,
-    anchor_item_id: Option<ItemId>,
+    #[serde(borrow)]
+    anchor_item_id: Option<ItemId<'a>>,
 }
 
 #[derive(Deserialize)]
-struct History {
+struct History<'a> {
     branch_id: BranchId,
-    anchor_item_id: Option<ItemId>,
-    replaced_item_id: Option<ItemId>,
-    superseded_by_item_id: Option<ItemId>,
+    #[serde(borrow)]
+    anchor_item_id: Option<ItemId<'a>>,
+    #[serde(borrow)]
+    replaced_item_id: Option<ItemId<'a>>,
+    #[serde(borrow)]
+    superseded_by_item_id: Option<ItemId<'a>>,
     version_index: NonZeroU32,
     total: Option<NonZeroU32>,
     return_version_index: Option<NonZeroU32>,
-    items: Option<Vec<Record<Row>>>,
-    feed: Option<Vec<Record<Card>>>,
+    #[serde(borrow)]
+    items: Option<Vec<Record<Row<'a>>>>,
+    #[serde(borrow)]
+    feed: Option<Vec<Record<Card<'a>>>>,
 }
 
 // A duplicate key must not silently replace the history selected by the caller. The
 // payload's own group can differ from the merged group on an older node, but not its ID.
-fn payloads<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<BranchId, Record<History>>, D::Error> {
+fn payloads<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<BranchId, Record<History<'de>>>, D::Error> {
     struct Payloads;
     impl<'de> Visitor<'de> for Payloads {
-        type Value = BTreeMap<BranchId, Record<History>>;
+        type Value = BTreeMap<BranchId, Record<History<'de>>>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("a branch map")
@@ -130,9 +146,9 @@ pub(super) struct BranchView<'a> {
     viewing_history: bool,
     composer_read_only: bool,
     banner: Option<Banner>,
-    visible_item_ids: Vec<&'a ItemId>,
-    visible_feed_ids: Vec<&'a FeedId>,
-    switchers: BTreeMap<&'a ItemId, Switcher<'a>>,
+    visible_item_ids: Vec<&'a ItemId<'a>>,
+    visible_feed_ids: Vec<&'a FeedId<'a>>,
+    switchers: BTreeMap<&'a ItemId<'a>, Switcher<'a>>,
     tail_disclosure: Option<Disclosure<'a>>,
 }
 
@@ -158,7 +174,7 @@ struct Switcher<'a> {
     can_next: bool,
 }
 
-impl Group {
+impl Group<'_> {
     fn valid(&self) -> bool {
         let mut indices = BTreeSet::new();
         let mut ids = BTreeSet::new();
@@ -184,20 +200,20 @@ impl Group {
     }
 }
 
-impl ItemId {
+impl ItemId<'_> {
     fn line(&self) -> &str {
         self.0.split('#').next().unwrap_or_default()
     }
 }
 
-impl History {
-    fn rows(&self) -> &[Record<Row>] {
+impl History<'_> {
+    fn rows(&self) -> &[Record<Row<'_>>] {
         self.items.as_deref().unwrap_or_default()
     }
 
     // A node and the hub may have split the same line at different block suffixes.
     // Only put a switcher on a row that actually exists in the selected version.
-    fn target(&self) -> Option<&ItemId> {
+    fn target(&self) -> Option<&ItemId<'_>> {
         let rows = self.rows();
         let exact = self.replaced_item_id.as_ref().filter(|id| !id.0.is_empty());
         exact
@@ -211,8 +227,8 @@ impl History {
     }
 }
 
-impl Snapshot {
-    fn prefix(&self, group: Option<(usize, &Group)>, history: &History) -> &[Record<Row>] {
+impl Snapshot<'_> {
+    fn prefix(&self, group: Option<(usize, &Group<'_>)>, history: &History<'_>) -> &[Record<Row<'_>>] {
         let rows = &self.active_items;
         // A missing anchor can come from the merged group or the detached summary.
         // An explicit empty anchor means the cut was before the first message.
@@ -277,21 +293,27 @@ impl Snapshot {
             viewing_history: history.is_some(),
             composer_read_only: history.is_some(),
             banner: None,
-            visible_item_ids: prefix.iter().map(|r| &r.id).collect(),
+            visible_item_ids: Vec::with_capacity(prefix.len() + history.map_or(0, |h| h.rows().len())),
             visible_feed_ids: Vec::new(),
             switchers: BTreeMap::new(),
             tail_disclosure: None,
         };
+        // Check only visible identities. Reuse the prefix index for feed membership
+        // before inserting any history IDs: a suffix must never retain an active card.
+        let mut items = BTreeSet::new();
         for row in prefix {
+            if row.id.0.trim().is_empty() || !items.insert(&row.id) {
+                return Err(INVALID);
+            }
+            view.visible_item_ids.push(&row.id);
             if let Some(g) = row.branch_group.as_deref().filter(|g| g.total.get() > 1) {
                 view.switchers.insert(&row.id, g.switcher(g.current_index));
             }
         }
         if let Some(payload) = history {
-            let ids: BTreeSet<_> = view.visible_item_ids.iter().copied().collect();
             let end = prefix.last().and_then(|r| r.ts);
             let kept = self.active_feed.iter().filter(|card| match &card.after_item_id {
-                Some(id) => ids.contains(id),
+                Some(id) => items.contains(id),
                 None => card.at.zip(end).is_some_and(|(at, end)| at <= end),
             });
             // The same card can arrive in a catch-up and the branch snapshot. Preserve
@@ -302,7 +324,12 @@ impl Snapshot {
                     .map(|c| &c.id)
                     .filter(|id| seen.insert(*id)),
             );
-            view.visible_item_ids.extend(payload.rows().iter().map(|r| &r.id));
+            for row in payload.rows() {
+                if row.id.0.trim().is_empty() || !items.insert(&row.id) {
+                    return Err(INVALID);
+                }
+                view.visible_item_ids.push(&row.id);
+            }
             let version = group.and_then(|(_, g)| {
                 g.versions
                     .iter()
@@ -340,12 +367,7 @@ impl Snapshot {
                 });
             }
         }
-        let mut items = BTreeSet::new();
-        if view
-            .visible_item_ids
-            .iter()
-            .any(|id| id.0.trim().is_empty() || !items.insert(*id))
-            || view.visible_feed_ids.iter().any(|id| id.0.trim().is_empty())
+        if view.visible_feed_ids.iter().any(|id| id.0.trim().is_empty())
             || view
                 .banner
                 .as_ref()
