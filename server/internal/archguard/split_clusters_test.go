@@ -413,6 +413,17 @@ var movedClusters = []struct {
 		"ListGraphConnections", "PutGraphConnection", "RemoveGraphConnection", "RemoveGraphConnections", "GraphGrantEdges",
 		"CommitGraph", "ClaimDueSignals", "RetrySignalAfter", "DiscardSignal", "ListGraphSignals",
 	}},
+	// Workflow budget ledgers, session watermarks, and global spending-cap windows (#34788, #52879): extracted out
+	// of internal/db onto db.Executor / db.NewExecutor(d) and package-level db.WriterLeaseInfo /
+	// db.CheckWriterLeaseEpochTx helpers.
+	{"db", "workflowbudget/budgetstore", []string{"workflow_budgets"}, []string{
+		"ErrWorkflowBudgetCompleted",
+		"WorkflowBudgetScope", "WorkflowBudgetReserveParams", "WorkflowUsageParams", "WorkflowBudgetResult",
+		"ReserveWorkflowBudget", "RecordWorkflowUsage", "ReconcileWorkflowSessionUsage",
+		"ReleaseWorkflowReservation", "LoadWorkflowBudget", "ListWorkflowBudgets", "ResumeWorkflowBudget",
+		"LoadSpendCapWindow", "SpendCapWriter",
+		"UpsertSpendCapWindow", "UpsertSpendCapWindowAtEpoch", "UpsertSpendCapWindows",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

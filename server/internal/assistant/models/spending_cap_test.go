@@ -2,6 +2,7 @@ package models
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -12,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -22,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/spendcap"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
+	"github.com/nwverse/persona/server/internal/workflowbudget/budgetstore"
 )
 
 func TestModelsSpendingCapRoutesPushAndCircuitIsolation(t *testing.T) {
@@ -258,6 +262,127 @@ func TestModelsSpendingCapWiresWindowStoreAndHydrates(t *testing.T) {
 	}
 }
 
+type stubSpendCapRow struct {
+	vals []any
+	err  error
+}
+
+func (r stubSpendCapRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	for i, d := range dest {
+		switch ptr := d.(type) {
+		case *string:
+			*ptr = r.vals[i].(string)
+		case *time.Time:
+			*ptr = r.vals[i].(time.Time)
+		case *int64:
+			*ptr = r.vals[i].(int64)
+		case *bool:
+			*ptr = r.vals[i].(bool)
+		case *sql.NullTime:
+			*ptr = r.vals[i].(sql.NullTime)
+		}
+	}
+	return nil
+}
+
+type stubSpendCapExec struct {
+	db.Executor
+	dayStart time.Time
+	loads    atomic.Int32
+}
+
+func (e *stubSpendCapExec) QueryRow(_ context.Context, _ string, args ...any) pgx.Row {
+	e.loads.Add(1)
+	if len(args) >= 2 && args[0] == assistantwire.SpendingCapWindowDaily {
+		if ps, ok := args[1].(time.Time); ok && ps.Equal(e.dayStart) {
+			return stubSpendCapRow{vals: []any{
+				assistantwire.SpendingCapWindowDaily,
+				e.dayStart,
+				e.dayStart.AddDate(0, 0, 1),
+				int64(4), int64(4), int64(0),
+				int64(9000), int64(0), int64(0), int64(0), int64(9000),
+				int64(8_500_000),
+				false, "", false, sql.NullTime{},
+				e.dayStart.Add(time.Minute),
+			}}
+		}
+	}
+	return stubSpendCapRow{err: pgx.ErrNoRows}
+}
+
+type emptySpendCapRows struct{ pgx.Rows }
+
+func (emptySpendCapRows) Next() bool { return false }
+func (emptySpendCapRows) Err() error { return nil }
+func (emptySpendCapRows) Close()     {}
+
+func (e *stubSpendCapExec) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	return emptySpendCapRows{}, nil
+}
+
+func (e *stubSpendCapExec) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, nil
+}
+
+type adaptedBudgetProviderStore struct {
+	*memStoreL3
+	exec db.Executor
+}
+
+func (a *adaptedBudgetProviderStore) WorkflowBudgetStore() *budgetstore.Store {
+	// Return a fresh *budgetstore.Store on every call (mirroring StoreOf(*db.DB) / StoreOf(db.SQLHandle))
+	// so the test proves Component caches the adapted WindowStore pointer per raw store.
+	return budgetstore.New(a.exec)
+}
+
+func TestModelsSpendingCapCachesAdaptedWindowStoreAcrossReloads(t *testing.T) {
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	dayStart := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+
+	f := newFakeHub().withMachine()
+	f.ownModels = true
+
+	// Adapted raw store returning a fresh *budgetstore.Store on every StoreOf call must yield the
+	// exact same WindowStore pointer across repeated reloads so loadSpendingCapPolicy (called in
+	// both SpendingCapRoutesWith and UpkeepLoop) never re-hydrates or double-counts persisted totals.
+	exec1 := &stubSpendCapExec{dayStart: dayStart}
+	raw1 := &adaptedBudgetProviderStore{memStoreL3: newMemStoreL3(), exec: exec1}
+	lim := spendcap.New(spendcap.WithClock(func() time.Time { return now }))
+	spendcap.SwapDefaultForTest(t, lim)
+	s := newServiceOn(t, f, raw1)
+
+	if snap := lim.Snapshot(); snap.Daily.Calls != 4 || snap.Daily.EstimatedCostUSD != 8.5 {
+		t.Fatalf("initial hydrated snapshot = %+v, want calls=4 cost=8.5", snap.Daily)
+	}
+	ws1a := s.spendingCapWindowStore()
+	loadsAfterInit := exec1.loads.Load()
+
+	// Simulate UpkeepLoop calling loadSpendingCapPolicy again on the same underlying store.
+	s.loadSpendingCapPolicy(context.Background(), lim)
+	s.loadSpendingCapPolicy(context.Background(), lim)
+	ws1b := s.spendingCapWindowStore()
+	if ws1a == nil || ws1a != ws1b {
+		t.Fatalf("repeated spendingCapWindowStore() on same raw store returned different adapters: %p vs %p", ws1a, ws1b)
+	}
+	if exec1.loads.Load() != loadsAfterInit {
+		t.Fatalf("repeated loadSpendingCapPolicy re-hydrated adapted store: loads %d -> %d", loadsAfterInit, exec1.loads.Load())
+	}
+	if snap := lim.Snapshot(); snap.Daily.Calls != 4 || snap.Daily.EstimatedCostUSD != 8.5 {
+		t.Fatalf("repeated loadSpendingCapPolicy double-counted snapshot = %+v, want calls=4 cost=8.5", snap.Daily)
+	}
+
+	// Swapping the underlying host store must invalidate the cached adapter and produce a new one.
+	raw2 := &adaptedBudgetProviderStore{memStoreL3: newMemStoreL3(), exec: &stubSpendCapExec{dayStart: dayStart}}
+	s.host.(*serviceHost).SetStore(raw2)
+	ws2 := s.spendingCapWindowStore()
+	if ws2 == nil || ws2 == ws1a {
+		t.Fatalf("swapped raw store reused stale adapter: %p vs %p", ws2, ws1a)
+	}
+}
+
 type workflowBudgetMemStore struct {
 	*memStoreL3
 	mu          sync.Mutex
@@ -265,16 +390,16 @@ type workflowBudgetMemStore struct {
 	resumed     assistantwire.WorkflowID
 }
 
-func (w *workflowBudgetMemStore) ReserveWorkflowBudget(context.Context, db.WorkflowBudgetReserveParams) (db.WorkflowBudgetResult, error) {
-	return db.WorkflowBudgetResult{Allowed: true}, nil
+func (w *workflowBudgetMemStore) ReserveWorkflowBudget(context.Context, budgetstore.WorkflowBudgetReserveParams) (budgetstore.WorkflowBudgetResult, error) {
+	return budgetstore.WorkflowBudgetResult{Allowed: true}, nil
 }
-func (w *workflowBudgetMemStore) RecordWorkflowUsage(_ context.Context, p db.WorkflowUsageParams) (db.WorkflowBudgetResult, error) {
+func (w *workflowBudgetMemStore) RecordWorkflowUsage(_ context.Context, p budgetstore.WorkflowUsageParams) (budgetstore.WorkflowBudgetResult, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.modelTokens += p.InputTokens + p.OutputTokens + p.CacheReadTokens + p.CacheWriteTokens
-	return db.WorkflowBudgetResult{Allowed: true, Snapshot: assistantwire.WorkflowBudgetSnapshot{WorkflowID: p.Scope.WorkflowID, TotalTokens: w.modelTokens}}, nil
+	return budgetstore.WorkflowBudgetResult{Allowed: true, Snapshot: assistantwire.WorkflowBudgetSnapshot{WorkflowID: p.Scope.WorkflowID, TotalTokens: w.modelTokens}}, nil
 }
-func (w *workflowBudgetMemStore) ReconcileWorkflowSessionUsage(_ context.Context, p db.WorkflowUsageParams) (db.WorkflowBudgetResult, error) {
+func (w *workflowBudgetMemStore) ReconcileWorkflowSessionUsage(_ context.Context, p budgetstore.WorkflowUsageParams) (budgetstore.WorkflowBudgetResult, error) {
 	return w.RecordWorkflowUsage(context.Background(), p)
 }
 func (w *workflowBudgetMemStore) ReleaseWorkflowReservation(context.Context, assistantwire.WorkflowID, int64) (assistantwire.WorkflowBudgetSnapshot, bool, error) {
