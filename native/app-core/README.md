@@ -353,11 +353,18 @@ without inferring edges or producing a new fold. This replay covers same-machine
 side chats, cross-machine subagent placement or local seen overrides. The manager still owns live placements and counts.
 
 Rust, C11, `SideFoldBindingFixtureTest` and `harmony/tests/core-host/side-fold.test.mjs` check the complete results
-against the same [15 names in order](tests/side_fold_manifest.json). To reproduce the bounded inputs, run
-`PERSONA_SIDE_FOLD_TRACE=1 cargo test -p persona-core --test side_fold_projection -- --nocapture --test-threads=1`
-here. Each `side-fold-input: ` marker precedes one request without an answer. For differential checks, apply
-`foldInventory` per machine as in `server/internal/assistant/fleet_side_fold_test.go`. Compare the whole Go result,
-then use the **Go** fold for Web's `foldRows`, `activityOf`, `requestHome` and `cardChat`.
+against the same [15 names in order](tests/side_fold_manifest.json). To compare all of them and the bounded models
+with the real readers, run from `native/app-core` with Go, Python 3, Node.js 24 and the locked Web dependencies:
+
+```sh
+cargo build --locked -p persona-core-ohos --example host_replay
+PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" node --test tests/side_fold_differential.mjs
+```
+
+The [differential test](tests/side_fold_differential.mjs) takes requests without answers from `PERSONA_SIDE_FOLD_TRACE`.
+A temporary Go test overlay calls `foldInventory` per machine, `FoldedState` and `withTask`, as in
+`server/internal/assistant/fleet_side_fold_test.go`. Compare the whole Go result, then use the **Go** fold for Web's
+`foldRows`, `activityOf`, `requestHome` and `cardChat`. The Rust suite alone needs neither Go nor Web.
 
 Call off the UI thread. On rejection `persona_core_project_side_fold` returns an empty owned buffer,
 `NativeBridge.projectSideFold` an empty string and `coreProjectSideFold` an error. Both native exports are absent

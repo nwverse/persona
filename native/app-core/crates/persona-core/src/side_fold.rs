@@ -72,7 +72,7 @@ struct Interaction {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum As {
+enum FoldedAs {
     Side,
     Worker,
 }
@@ -82,7 +82,7 @@ struct Placement {
     #[serde(skip_serializing_if = "Option::is_none")]
     folded_under: Option<SessionID>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    folded_as: Option<As>,
+    folded_as: Option<FoldedAs>,
     #[serde(skip_serializing_if = "Option::is_none")]
     folded_side: Option<SessionID>,
 }
@@ -112,13 +112,13 @@ struct Children {
 }
 
 impl Children {
-    fn count(&mut self, kind: Option<As>, state: AgentState) {
+    fn count(&mut self, kind: Option<FoldedAs>, state: AgentState) {
         self.total += 1;
         self.working += usize::from(state == AgentState::Working);
         self.needs_you += usize::from(state == AgentState::NeedsYou);
         match kind {
-            Some(As::Worker) => self.workers += 1,
-            Some(As::Side) => {
+            Some(FoldedAs::Worker) => self.workers += 1,
+            Some(FoldedAs::Side) => {
                 self.sides += 1;
                 self.sides_working += usize::from(state == AgentState::Working);
                 self.sides_needs_you += usize::from(state == AgentState::NeedsYou);
@@ -199,7 +199,7 @@ impl Session {
 
 // Each row gets at most one edge. Even an orphan child is not a side or a tab member. Determine
 // sides before electing leads: a side in pane zero cannot take or invalidate the lead's seat.
-fn parents(rows: &[Record<Session>], index: &Index<'_>) -> Vec<Option<(usize, Option<As>)>> {
+fn parents(rows: &[Record<Session>], index: &Index<'_>) -> Vec<Option<(usize, Option<FoldedAs>)>> {
     let mut edges = vec![None; rows.len()];
     let mut leads = HashMap::new();
     let mut workers = Vec::new();
@@ -227,7 +227,7 @@ fn parents(rows: &[Record<Session>], index: &Index<'_>) -> Vec<Option<(usize, Op
                 .find_map(listed)
                 .map(|p| (p, None));
         } else if let Some(p) = present(&s.parent_agent_id).and_then(listed) {
-            edges[i] = Some((p, Some(As::Side)));
+            edges[i] = Some((p, Some(FoldedAs::Side)));
         } else if let Some(tab) = s.tab() {
             if s.pane_index == Some(0) {
                 leads.entry(tab).and_modify(|lead| *lead = None).or_insert(Some(i));
@@ -238,7 +238,7 @@ fn parents(rows: &[Record<Session>], index: &Index<'_>) -> Vec<Option<(usize, Op
     }
     for (i, tab) in workers {
         if let Some(&Some(p)) = leads.get(&tab) {
-            edges[i] = Some((p, Some(As::Worker)));
+            edges[i] = Some((p, Some(FoldedAs::Worker)));
         }
     }
     edges
@@ -260,7 +260,7 @@ fn fold(rows: &[Record<Session>], index: &Index<'_>) -> Vec<Fold> {
     while let Some((node, root, side)) = stack.pop() {
         for &(i, kind) in &below[node] {
             folds[root].children.get_or_insert_default().count(kind, rows[i].state);
-            let is_side = kind == Some(As::Side);
+            let is_side = kind == Some(FoldedAs::Side);
             folds[i].placement = Placement {
                 folded_under: Some(rows[root].key.session_id.clone()),
                 folded_as: kind,
@@ -307,7 +307,7 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
         };
         let home = placement.and_then(|p| present(&p.folded_under)).unwrap_or(session_id);
         let chat = placement.and_then(|p| present(&p.folded_side)).unwrap_or_else(|| {
-            if placement.is_some_and(|p| p.folded_as == Some(As::Side)) {
+            if placement.is_some_and(|p| p.folded_as == Some(FoldedAs::Side)) {
                 session_id
             } else {
                 home
@@ -322,7 +322,15 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
     for (s, f) in sessions.iter().zip(folds) {
         let id = format!("{}/{}", s.key.machine_id, s.key.session_id);
         let under = present(&f.placement.folded_under);
-        if !s.archived && under.is_none() {
+        // A page may carry an old placement after its parent left the list. Only hide a row
+        // behind a parent we still hold; the card's destination is a separate wire fact.
+        let folded = under.is_some_and(|parent| {
+            parent != &s.key.session_id
+                && index
+                    .get(&(&s.key.machine_id, parent))
+                    .is_some_and(|&p| !sessions[p].archived)
+        });
+        if !s.archived && !folded {
             let state = f.children.map_or(s.state, |c| c.state(s.state, s.awaits_reply));
             out.rows.push(Row { id: id.clone(), state });
         }

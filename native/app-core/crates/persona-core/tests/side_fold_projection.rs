@@ -205,6 +205,50 @@ fn paged_cards_can_carry_a_placement_even_without_the_asking_session() {
 }
 
 #[test]
+fn a_paged_side_stays_visible_when_its_parent_is_not_on_the_page() {
+    let mut side = row("s", "working");
+    side["folded_under"] = json!("p");
+    side["folded_as"] = json!("side");
+    let got = run(&json!({"paged":true,"sessions":[side],"interactions":[card("s")]}));
+    assert_eq!(
+        got,
+        json!({"fold":{}, "rows":[{"id":"m/s","state":"working"}], "cards":[route("s","p","s")]})
+    );
+}
+
+#[test]
+fn identical_ids_on_two_machines_never_share_a_rollup_or_card() {
+    for reverse in [false, true] {
+        let mut a = row("s", "needs_you");
+        a["parent_agent_id"] = json!("p");
+        let mut b = row("s", "working");
+        b["machine_id"] = json!("n");
+        b["parent_agent_id"] = json!("other");
+        let mut parent = row("other", "idle");
+        parent["machine_id"] = json!("n");
+        let mut sessions = [a, parent, row("p", "idle"), b];
+        let mut rows = [
+            json!({"id":"n/other","state":"working"}),
+            json!({"id":"m/p","state":"needs_you"}),
+        ];
+        if reverse {
+            sessions.reverse();
+            rows.reverse();
+        }
+        let got = matrix(json!({"sessions":sessions, "interactions":[card("s"),
+            {"id":"ask-other","machine_id":"n","session_id":"s","kind":"question"}]}));
+        assert_eq!(
+            got,
+            json!({"fold":{
+            "m/s":{"folded_under":"p","folded_as":"side"},"n/s":{"folded_under":"other","folded_as":"side"},
+            "m/p":{"children":{"total":1,"sides":1,"needs_you":1,"sides_needs_you":1}},
+            "n/other":{"children":{"total":1,"sides":1,"working":1,"sides_working":1}}},
+            "rows":rows, "cards":[route("s","p","s"),{"id":"ask-other","home":"n/other","chat":"n/s"}]})
+        );
+    }
+}
+
+#[test]
 fn all_four_row_graphs_reach_a_root_or_stay_out_of_the_fold_together() {
     // For each node: no edge, or one side/child edge to any other node. Includes mixed cycles
     // and branches entering cycles, disconnected components and chains in either input order.

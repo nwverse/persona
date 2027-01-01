@@ -74,8 +74,10 @@ test('Optional side fold retains the pure-TS reader on absence, refusal, bad JSO
   assert.deepEqual(rows(), page.expected.rows);
   native.coreProjectSideFold = () => 'bad JSON';
   assert.deepEqual(rows(), page.expected.rows);
+  native.coreProjectSideFold = () => '{}';
+  assert.deepEqual(rows(), page.expected.rows);
   resetNativeCoreProjections();
   assert.equal(hasCoreProjection('coreProjectSideFold'), false);
   assert.deepEqual(rows(), page.expected.rows);
-  assert.equal(calls, 4);
+  assert.equal(calls, 5);
 });

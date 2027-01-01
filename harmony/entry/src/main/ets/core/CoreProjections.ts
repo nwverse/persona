@@ -122,14 +122,15 @@ export function getCoreProjections(): Readonly<CoreProjectionHooks> {
   return activeHooks;
 }
 
-// Replay only. Let the caller keep its pure-TS reader and decide how to consume the native JSON.
-// Do not run the fallback inside the try block: even a failing fallback must run only once.
-export function projectSideFoldOrFallback<T>(input: string, decode: (json: string) => T, pureTS: () => T): T {
+// Replay only. A caller's decoder can reject an unsupported result by returning undefined.
+// Keep the pure-TS reader outside the try block so even a failing fallback runs only once.
+export function projectSideFoldOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   const project = activeHooks.coreProjectSideFold;
   if (project) {
     try {
       const result = project(input);
-      if (result) return decode(result);
+      const decoded = result ? decode(result) : undefined;
+      if (decoded !== undefined) return decoded;
     } catch (_) {
       return pureTS();
     }

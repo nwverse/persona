@@ -1,0 +1,83 @@
+// Optional integration run: actual manager placement -> Web readers, independently compared
+// with the Rust host. Only requests cross into each implementation. No service or listening port.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { startCore } from '../../../harmony/tests/core-host/host.mjs';
+
+const core = fileURLToPath(new URL('../', import.meta.url));
+const root = join(core, '../..');
+const web = join(root, 'web');
+const { createServer } = createRequire(join(web, 'package.json'))('vite');
+
+function inputs() {
+  const doc = JSON.parse(readFileSync(join(root, 'spec/fixtures/side-fold/cases.json'), 'utf8'));
+  const trace = execFileSync('cargo', ['test', '--locked', '-p', 'persona-core', '--test', 'side_fold_projection',
+    '--', '--nocapture', '--test-threads=1'], {
+    cwd: core, env: { ...process.env, PERSONA_SIDE_FOLD_TRACE: '1' }, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
+  });
+  const matrix = [...trace.matchAll(/side-fold-input: (.+)$/gm)].map(m => JSON.parse(m[1]));
+  assert.equal(doc.cases.length, 15);
+  // Two sides + a child, page rollups, all four-node graphs, boundaries, tab conflicts and ID reuse.
+  assert.equal(matrix.length, 2592 + 384 + 2401 + 14 + 240 + 2);
+  assert.equal(new Set(matrix.map(row => JSON.stringify(row))).size, matrix.length);
+  return [...doc.cases.map(c => c.input), ...matrix];
+}
+
+function manager(requests) {
+  const dir = mkdtempSync(join(tmpdir(), 'side-fold-'));
+  try {
+    const input = join(dir, 'requests.json');
+    const output = join(dir, 'manager.jsonl');
+    const overlay = join(dir, 'overlay.json');
+    const path = join(root, 'server/internal/assistant/side_fold_native_reference_test.go');
+    writeFileSync(input, JSON.stringify(requests.map(input => ({ input }))));
+    writeFileSync(overlay, JSON.stringify({ Replace: { [path]: join(core, 'tests/side_fold_manager_test.go') } }));
+    execFileSync('python3', ['scripts/heavy_slot.py', 'run', '--kind', 'go', '--', 'go', '-C', 'server', 'test',
+      '-tags=assistant_shard,assistant_fleet', `-overlay=${overlay}`, './internal/assistant', '-count=1',
+      '-run=^TestSideFoldNativeReference$'], {
+      cwd: root, stdio: 'inherit', env: { ...process.env, PERSONA_SIDE_FOLD_INPUT: input, PERSONA_SIDE_FOLD_OUTPUT: output },
+    });
+    return readFileSync(output, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('side-fold: Rust matches Go and Web on the unchanged corpus and every bounded input', async t => {
+  const requests = inputs();
+  const go = manager(requests);
+  assert.equal(go.length, requests.length);
+  const server = await createServer({ root: web, configFile: false, logLevel: 'error',
+    server: { middlewareMode: true, hmr: false, watch: null }, optimizeDeps: { noDiscovery: true } });
+  t.after(() => server.close());
+  const { requestHome } = await server.ssrLoadModule('/src/lib/child-sessions.ts');
+  const { foldRows } = await server.ssrLoadModule('/src/lib/folded-rows.ts');
+  const { activityOf } = await server.ssrLoadModule('/src/lib/format.ts');
+  const { cardChat, setSideFold } = await server.ssrLoadModule('/src/lib/side-fold.ts');
+  setSideFold(true);
+  t.after(() => setSideFold(false));
+  const host = startCore();
+  t.after(() => host.kill());
+  const key = s => `${s.machine_id}/${s.session_id}`;
+  for (const [i, input] of requests.entries()) {
+    const actual = await host.projection('side_fold', input);
+    assert.deepEqual(actual, go[i], `manager mismatch at ${i}: ${JSON.stringify(input)}`);
+    const sent = input.paged ? input.sessions : input.sessions.map(s => ({ ...s, ...go[i].fold[key(s)] }));
+    const rows = foldRows(sent).filter(s => !s.archived).map(s => ({ id: key(s), state: activityOf(s) }));
+    const bySession = new Map(sent.map(s => [key(s), s]));
+    const cards = input.interactions.map(ix => {
+      const s = bySession.get(key(ix));
+      const card = { ...ix, folded_under: s?.folded_under, folded_as: s?.folded_as, folded_side: s?.folded_side };
+      return { id: ix.id, home: `${ix.machine_id}/${requestHome(card)}`, chat: `${ix.machine_id}/${cardChat(card)}` };
+    });
+    assert.deepEqual({ rows, cards }, { rows: actual.rows, cards: actual.cards }, `Web mismatch at ${i}: ${JSON.stringify(input)}`);
+  }
+  await host.end();
+  t.diagnostic(`${requests.length} snapshots matched: 15 fixtures + ${requests.length - 15} bounded cases`);
+});
