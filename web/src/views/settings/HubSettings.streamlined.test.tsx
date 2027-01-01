@@ -226,6 +226,16 @@ describe("Settings › Hub streamlined layout", () => {
     expect(errorEl?.textContent).toContain("network down");
   });
 
+  it("reports a changelog load failure instead of a save failure when loading the auto-popup preference fails", async () => {
+    features = ["hub_changelog"];
+    changelogStatus = 500;
+    await mount(webDevStatus());
+    const errorEl = settingsGroup()?.querySelector("[data-update-settings-error]");
+    expect(errorEl).not.toBeNull();
+    expect(errorEl?.textContent).toContain("Couldn’t load the update notes.");
+    expect(errorEl?.textContent).not.toContain("Couldn’t save the setting");
+  });
+
   it("omits the Update settings group completely when no settings are available (older non-updatable hub)", async () => {
     features = [];
     await mount({

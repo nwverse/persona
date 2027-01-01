@@ -634,6 +634,25 @@ describe("the settings search's index", () => {
       .not.toContain("terminal-mode");
   });
 
+  it("routes commit search hints to hub-version/hub-update and gates changelog-auto-popup on hub_changelog and write sessions", () => {
+    const { t, searchSettings, searchV2Settings } = english;
+    expect(searchSettings(t("settings-hubsettings.current_commit")).groups).toContainEqual(
+      expect.objectContaining({ tab: "hub", anchor: "hub-version" }),
+    );
+    expect(searchSettings(t("settings-hubsettings.latest_commit")).groups).toContainEqual(
+      expect.objectContaining({ tab: "hub", anchor: "hub-update" }),
+    );
+    expect(searchSettings(t("settings-hubsettings.current_commit")).groups.some((g) => g.anchor === "hub-channel")).toBe(false);
+    expect(searchSettings(t("settings-hubsettings.latest_commit")).groups.some((g) => g.anchor === "hub-channel")).toBe(false);
+
+    const changelogQuery = t("whats-new.auto_popup");
+    const v2Anchors = (opts: { hubFeatures?: readonly string[]; readOnlySession?: boolean }) =>
+      searchV2Settings(changelogQuery, false, false, false, null, true, opts).items.map((item) => item.anchor);
+    expect(v2Anchors({ hubFeatures: [] })).not.toContain("changelog-auto-popup");
+    expect(v2Anchors({ hubFeatures: ["hub_changelog"], readOnlySession: true })).not.toContain("changelog-auto-popup");
+    expect(v2Anchors({ hubFeatures: ["hub_changelog"], readOnlySession: false })).toContain("changelog-auto-popup");
+  });
+
   it("supports uncapped searchV2Settings results for broad queries while keeping default limit at 40", () => {
     const capped = english.searchV2Settings("a");
     const uncapped = english.searchV2Settings("a", false, false, false, null, true, { limit: Infinity });

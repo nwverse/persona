@@ -60,7 +60,7 @@ export function HubUpdateSettingsGroup({
       || view.kind === "source_behind"
     ),
   );
-  const activeError = settingsError || changelogError || (hasChangelog && changelogState === "failed" ? t("whats-new.save_failed") : "");
+  const activeError = settingsError || changelogError || (hasChangelog && changelogState === "failed" ? t("whats-new.load_failed") : "");
   const needsAttention = Boolean(activeError || sourceIssue || autoPausedForClients);
   const summary = formatUpdateSettingsSummary(status, autoPausedForClients);
 
