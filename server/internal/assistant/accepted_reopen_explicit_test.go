@@ -772,12 +772,15 @@ func TestASendOfMoreThatCannotBeKeptIsNotSent(t *testing.T) {
 				database.arm(read, !read)
 				err := sendVia(t, s, via, "conv1", accepted.ID, "Please cover the landscape case too")
 				var msg *i18n.Message
+				var lost errSendNotKept
 				switch {
 				case err == nil:
 					t.Fatal("sent, with its note not kept")
 				case via == "card" && !(errors.As(err, &msg) && msg.Key == "assistant-tasks.route_not_kept"):
 					t.Fatalf("the card message: %v, want route_not_kept", err)
-				case via != "card" && !strings.Contains(err.Error(), "nothing was sent"):
+				case via == "agent_interrupt" && (!errors.As(err, &lost) || lost.task != accepted.ID):
+					t.Fatalf("interrupt: %v, want failed send note for %s", err, accepted.ID)
+				case via == "agent_send" && !strings.Contains(err.Error(), "nothing was sent"):
 					t.Fatalf("the %s: %v, want it to say nothing was sent", via, err)
 				}
 				if n := sessionSends(f); n != before {

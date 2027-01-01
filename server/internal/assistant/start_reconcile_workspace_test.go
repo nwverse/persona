@@ -5,7 +5,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -193,40 +192,18 @@ func TestSupervisorCanInterruptOrphanRuntimeSessionInOwnedTaskWorkspace(t *testi
 	}
 	wsCwd := p.Tasks[idx].Cwd
 
-	orphan := proto.Session{
-		SessionID:        "agy-orphan-ws",
-		MachineID:        "box",
-		Cwd:              wsCwd,
-		Launcher:         "agy",
-		Agent:            "agy",
-		SourceKind:       proto.SourceRuntime,
-		StartedByPersona: false,
-		Status:           proto.StatusWorking,
-		Capabilities:     &proto.SessionCapabilities{Read: true, Send: true, Interrupt: true},
-		UpdatedAt:        time.Now().UTC(),
-	}
-	unrelated := proto.Session{
-		SessionID:        "agy-external-other",
-		MachineID:        "box",
-		Cwd:              "/code/other-repo",
-		Launcher:         "agy",
-		Agent:            "agy",
-		SourceKind:       proto.SourceRuntime,
-		StartedByPersona: false,
-		Status:           proto.StatusWorking,
-		Capabilities:     &proto.SessionCapabilities{Read: true, Send: true, Interrupt: true},
-		UpdatedAt:        time.Now().UTC(),
-	}
+	orphan := proto.Session{SessionID: "agy-orphan-ws", MachineID: "box", Cwd: wsCwd, Launcher: "agy", Agent: "agy",
+		SourceKind: proto.SourceRuntime, Status: proto.StatusWorking, UpdatedAt: time.Now().UTC(),
+		Capabilities: &proto.SessionCapabilities{Read: true, Send: true, Interrupt: true}}
+	unrelated := orphan
+	unrelated.SessionID, unrelated.Cwd = "agy-external-other", "/code/other-repo"
 	f.setSessions("box", orphan, unrelated)
-
-	args, _ := json.Marshal(map[string]any{"machine": "box", "session_id": orphan.SessionID})
-	if _, err := s.toolAgentInterrupt(context.Background(), "server", "conv1", args); err != nil {
-		t.Fatalf("supervisor interrupting orphan in its own task workspace failed: %v", err)
-	}
-
-	otherArgs, _ := json.Marshal(map[string]any{"machine": "box", "session_id": unrelated.SessionID})
-	if _, err := s.toolAgentInterrupt(context.Background(), "server", "conv1", otherArgs); err == nil || !strings.Contains(err.Error(), "external runtime session") {
-		t.Fatalf("unrelated external runtime session err = %v, want external runtime session refusal", err)
+	for _, target := range []proto.Session{orphan, unrelated} {
+		args, _ := json.Marshal(map[string]any{"machine": "box", "session_id": target.SessionID})
+		_, err := s.toolAgentInterrupt(t.Context(), "server", "conv1", args)
+		if got := f.interrupted(); (err != nil) != (target.SessionID == unrelated.SessionID) || len(got) != 1 || got[0] != "box/"+orphan.SessionID || len(sentToAgent(f)) != 0 {
+			t.Fatalf("%s: err=%v interrupts=%v sends=%q", target.SessionID, err, got, sentToAgent(f))
+		}
 	}
 }
 

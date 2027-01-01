@@ -1,0 +1,107 @@
+## idle
+worker-1 on box was not working: nothing to stop.
+
+## idle, redirect
+worker-1 on box was not working: sent the new instruction.
+
+## stopped
+Stopped worker-1 on box: its turn was cut off, the session stays (agent_send to go on). What it did already is not undone.
+
+## stopped, sent
+Stopped worker-1 on box and sent the new instruction. What it did already is not undone.
+
+## stopped, queued
+Stopped worker-1 on box; the new instruction is queued behind what it is doing now and is read when that ends. What it did already is not undone.
+
+## background work
+worker-1 on box had already ended its turn: nothing was interrupted, and its background work is still running (it can be stopped in the terminal on that computer). Do not tell the user it stopped.
+
+## background work, queued
+worker-1 on box had already ended its turn: nothing was interrupted, and its background work is still running (it can be stopped in the terminal on that computer). Do not tell the user it stopped. The new instruction is queued behind what it is doing now and is read when that ends.
+
+## background work, sent
+worker-1 on box had already ended its turn: nothing was interrupted, and its background work is still running (it can be stopped in the terminal on that computer). Do not tell the user it stopped. The new instruction was sent.
+
+## node found no turn
+worker-1 on box was not working: nothing to stop.
+
+## node found no turn, redirect
+worker-1 on box was not working: sent the new instruction.
+
+## still working
+Asked worker-1 on box to stop, but its turn has not ended yet: it still reads as working after 15s. Do not tell the user it stopped; look again with agent_read before counting on it.
+
+## still working, queued
+Asked worker-1 on box to stop, but its turn has not ended yet (it still reads as working after 15s): the new instruction is queued and is read only when that turn ends. Do not tell the user it stopped; look again with agent_read.
+
+## stop failed [error]
+stop: stop failed
+
+## no answer from node [error]
+stop: the node on box did not answer within 20s (no report from it is known): it is not known whether it was done. The computer may be asleep or its node stuck; go on without it or try again later
+
+## stopped, send failed [error]
+stopped it, but sending the new instruction failed: send failed
+
+## idle, send failed [error]
+send failed
+
+## already stopped [error]
+worker-1 has already stopped: nothing to interrupt, and nothing was sent. To go on with it and its context, use agent_send with resume true and resume_why; otherwise start a replacement: for its task, task_plan with continues (the task's todo id) and continues_why; for work on no task, agent_start
+
+## assistant [error]
+that is an assistant conversation, not a coding agent: it is the user's to stop
+
+## read only [error]
+this agent can only be read: history only
+
+## external session [error]
+worker-1 on box is an external runtime session (source_kind=runtime) that was not started by Persona and is not assigned to an open task of this conversation. Use agent_read instead
+
+## assignment unavailable [error]
+cannot verify the open task assignment of worker-1 on box (external runtime session, source_kind=runtime): the todo book is unavailable. Use agent_read instead
+
+## could not save the follow-up [error]
+nothing was sent: could not save that this send reopens accepted task todo_<id> (write the sends: write failed); try again
+
+## external assignment ended while stopping [error]
+the stop was requested, but the new instruction was withheld: worker-1 on box is an external runtime session (source_kind=runtime) that was not started by Persona and is not assigned to an open task of this conversation. Use agent_read instead
+
+## exit on another conversation's task [error]
+worker-1 works for task "Task of worker-1" (todo_<id>) of another conversation: /exit asks to close the agent that task runs on, which is not this conversation's to do; nothing was sent or stopped. The user can close it in the app, or with agent_archive and close once it is idle and they confirm on the phone
+
+## boundary changed at recheck [error]
+the Agent's supervision or privacy space changed; nothing was sent
+
+## boundary changed at stopping [error]
+the stop was requested, but the new instruction was withheld: the Agent's supervision or privacy space changed; nothing was sent
+
+## phone, declined
+The user declined on the phone: the agent goes on as it was.
+
+## phone, expired
+Nobody answered the confirmation card on the phone (it expired unanswered): the agent goes on as it was. The user did NOT decline it, so do not say they did. Tell them it is waiting for their confirmation, or ask again when they are around.
+
+## phone, withdrawn
+Nobody answered the confirmation card on the phone (it was withdrawn before anyone answered it): the agent goes on as it was. The user did NOT decline it, so do not say they did. Tell them it is waiting for their confirmation, or ask again when they are around.
+
+## phone, cleared
+Nobody answered the confirmation card on the phone (it was cleared before anyone answered it): the agent goes on as it was. The user did NOT decline it, so do not say they did. Tell them it is waiting for their confirmation, or ask again when they are around.
+
+## phone, denied for them
+Nobody answered the confirmation card on the phone (someone else answered it, not the user): the agent goes on as it was. The user did NOT decline it, so do not say they did. Tell them it is waiting for their confirmation, or ask again when they are around.
+
+## phone, closed, no choice
+Nobody answered the confirmation card on the phone (it was closed without a choice): the agent goes on as it was. The user did NOT decline it, so do not say they did. Tell them it is waiting for their confirmation, or ask again when they are around.
+
+## phone, idle
+worker-1 on box was not working: nothing to stop.
+
+## phone, background
+worker-1 on box had already ended its turn: nothing was interrupted, and its background work is still running (it can be stopped in the terminal on that computer). Do not tell the user it stopped.
+
+## phone, stopped [error]
+worker-1 stopped while the user was asked: nothing to interrupt, and nothing was sent
+
+## phone, disappeared [error]
+worker-1 is no longer listed on box: nothing was stopped or sent

@@ -28,7 +28,7 @@ func TestStoppedAgentIsReadOnlyForTheAssistant(t *testing.T) {
 		t.Fatalf("/exit to a stopped agent: %q %v", res, err)
 	}
 	args, _ := json.Marshal(map[string]any{"machine": "box", "session_id": "stop0001", "then": "go on"})
-	if _, err := s.runTool(ctx, "server", "conv1", "agent_interrupt", args); err == nil || !strings.Contains(err.Error(), "already stopped") {
+	if _, err := s.runTool(ctx, "server", "conv1", "agent_interrupt", args); err == nil || len(f.interrupted()) != 0 || len(s.pendingQuestions()) != 0 {
 		t.Fatalf("agent_interrupt of a stopped agent: %v", err)
 	}
 	if sent := sentToAgent(f); len(sent) != 0 {

@@ -109,7 +109,7 @@ func TestOutboundToolsUnansweredAreNotDeclined(t *testing.T) {
 		endOutbound(t, s, "sleep-000-0000", "agent_interrupt", r)
 		out, err := s.runTool(context.Background(), "server", "sleep-000-0000", "agent_interrupt",
 			json.RawMessage(`{"session_id":"health-agent","then":"先停一下"}`))
-		if err != nil || !saysNobodyAnswered(out) || len(f.interrupted()) != 0 {
+		if err != nil || len(f.interrupted()) != 0 || len(sentToAgent(f)) != 0 || len(s.pendingQuestions()) != 0 {
 			t.Fatalf("agent_interrupt, %s: %s %v, interrupted %v", name, out, err, f.interrupted())
 		}
 	}

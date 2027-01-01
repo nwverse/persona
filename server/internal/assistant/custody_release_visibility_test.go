@@ -49,21 +49,9 @@ func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
 			resolved = r
 			return nil
 		}})
-		ft.d.mu.Lock()
-		ft.d.machines["mac"].call = func(method string, _ json.RawMessage) (any, error) {
-			if method == "session.interrupt" {
-				return map[string]any{"settled": true}, nil
-			}
-			return map[string]any{}, nil
-		}
-		ft.d.mu.Unlock()
-
-		res, err := runJSON(t, ft.s, "space-conv", "agent_interrupt", map[string]any{"machine": "mac", "session_id": row.SessionID})
-		if err != nil {
-			t.Fatalf("stop blocked subagent: %v", err)
-		}
-		if !strings.Contains(res, "Stopped") {
-			t.Fatalf("stop result = %q, want Stopped", res)
+		_, err := runJSON(t, ft.s, "space-conv", "agent_interrupt", map[string]any{"machine": "mac", "session_id": row.SessionID})
+		if stops := ft.f.interrupted(); err != nil || len(stops) != 1 || stops[0] != "mac/"+row.SessionID || len(sentToAgent(ft.f)) != 0 {
+			t.Fatalf("stop blocked subagent: %v, interrupts=%v sends=%q", err, stops, sentToAgent(ft.f))
 		}
 		if resolved.Allow == nil || *resolved.Allow {
 			t.Fatalf("pending permission card was not rejected: %+v", resolved)
