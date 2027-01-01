@@ -235,6 +235,14 @@ class AppleCompilerTrapTests(unittest.TestCase):
         ]
         self.assertEqual(found, [])
 
+    def test_split_sidebar_probe_is_ios_debug_only(self):
+        # PersonaVision also defines DEBUG, but not the iOS split column state (#52706).
+        source = (ROOT / "apple/Persona/Views/SplitNavigation.swift").read_text(encoding="utf-8")
+        code = without_comments_and_strings(source)
+        probe = re.search(r"#if\s+(.+)\n\s*\.onAppear\s*\{[^#]*\bFrameProbe\.sidebarToggle\s*=", code)
+        self.assertIsNotNone(probe, "Expected a guarded sidebar probe in SplitNavigation")
+        self.assertCountEqual([term.strip() for term in probe[1].split("&&")], ["DEBUG", "os(iOS)"])
+
     def test_no_unannotated_ios26_hk_symbols(self):
         found = [
             f"{Path(path).relative_to(ROOT).as_posix()}:{line}"
