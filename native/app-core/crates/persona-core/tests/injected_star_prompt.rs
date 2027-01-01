@@ -337,6 +337,25 @@ fn injected_matrix() -> Vec<(String, Value)> {
 }
 
 #[test]
+fn task_notice_uses_the_rightmost_complete_suffix() {
+    // The status inside the machine leaves a bare closing parenthesis. Reject only that candidate.
+    let head = "🔔 任务「x」做完了（pc」做完了）";
+    assert_eq!(
+        message(&format!("{head}\n{MARKER}")),
+        json!({"kind":"task_notice","state":"done","title":"x","machine":"pc」做完了","line":"任务「x」做完了"})
+    );
+    assert_eq!(message(head), Value::Null);
+    assert_eq!(message(&format!("{head}!\n{MARKER}")), Value::Null);
+
+    // With two complete candidates, the greedy title ends at the later one.
+    assert_eq!(
+        message(&format!("🔔 任务「x」做完了（pc」在等用户（lab）\n{MARKER}")),
+        json!({"kind":"task_notice","state":"needs","title":"x」做完了（pc","machine":"lab",
+               "line":"任务「x」做完了（pc」在等你"})
+    );
+}
+
+#[test]
 fn bounded_context_provenance_and_template_grammar() {
     let matrix = injected_matrix();
     assert_eq!(matrix.len(), 3280);
