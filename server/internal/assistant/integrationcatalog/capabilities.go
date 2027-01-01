@@ -287,14 +287,36 @@ func (c *Capabilities) recordResolutionAliases(key Key, m ModuleState) {
 }
 
 func (c *Capabilities) recordRetiredConnectorAliases(key Key, moduleID string) {
-	if contributions, ok := extension.RetiredModuleContributions(moduleID); ok {
-		for _, contribution := range contributions {
-			point, cid, found := strings.Cut(contribution, "/")
-			if found && (point == "connector" || point == "connectors") && cid != "" {
-				c.aliases[Resource(assistantwire.IntegrationKindConnector, assistantwire.IntegrationResourceID(cid))] = key
-			}
+	contributions, ok := extension.RetiredModuleContributions(moduleID)
+	if !ok {
+		return
+	}
+	item := c.items[key]
+	item.Contributions = mergeRetiredContributions(item.Contributions, contributions)
+	c.items[key] = item
+	if c.book.Failed(assistantwire.IntegrationKindConnector) {
+		return
+	}
+	for _, contribution := range contributions {
+		point, cid, found := strings.Cut(contribution, "/")
+		if found && (point == "connector" || point == "connectors") && cid != "" {
+			c.aliases[Resource(assistantwire.IntegrationKindConnector, assistantwire.IntegrationResourceID(cid))] = key
 		}
 	}
+}
+
+func mergeRetiredContributions(existing []assistantwire.CapabilityContribution, retired []string) []assistantwire.CapabilityContribution {
+	points := make(map[string][]string, len(existing)+len(retired))
+	for _, entry := range existing {
+		points[entry.Point.String()] = slices.Concat(points[entry.Point.String()], entry.Names)
+	}
+	for _, contribution := range retired {
+		point, name, found := strings.Cut(contribution, "/")
+		if found && point != "" && name != "" {
+			points[point] = append(points[point], name)
+		}
+	}
+	return contributionList(points)
 }
 
 // Root resolves a detail request to exactly the same resource that appears in the catalog,

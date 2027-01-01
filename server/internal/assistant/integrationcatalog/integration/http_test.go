@@ -871,3 +871,25 @@ func TestCapabilityCatalogInstalledGitHubRuntimeFailureStaysOverHTTP(t *testing.
 		t.Fatalf("effective = %+v, want runtime_error/inspect_error", detail.Item.Effective)
 	}
 }
+
+func TestCapabilityCatalogConnectorReadFailureNotMaskedByRetiredAliasOverHTTP(t *testing.T) {
+	readErr := errors.New("private connector backend error")
+	service := newRetiredCatalogService(t, providerReads{connectorsErr: readErr})
+
+	// Connector detail must return 503 unavailable (and never leak diagnostics) instead of 200 "not installed".
+	r := httptest.NewRequest(http.MethodGet, assistantwire.CapabilitiesCatalogPath+"/connector/github", nil)
+	w := httptest.NewRecorder()
+	service.ServeHTTP(w, r)
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), `"code":"unavailable"`) || strings.Contains(w.Body.String(), readErr.Error()) {
+		t.Fatalf("GET /connector/github with failed connector read = HTTP %d %s, want 503 unavailable", w.Code, w.Body.String())
+	}
+
+	// Extension reads still succeeded, so /extension/github remains readable.
+	detail := assistantwire.CapabilityDetail{}
+	if err := json.Unmarshal(catalogGET(t, service, "/extension/github"), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.Item.Ref.Kind != assistantwire.CapabilityKindExtension || detail.Item.Ref.ID != "github" {
+		t.Fatalf("extension/github detail = %+v", detail.Item)
+	}
+}

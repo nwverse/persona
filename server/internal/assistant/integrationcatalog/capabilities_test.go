@@ -944,10 +944,30 @@ func TestCapabilityCatalogHiddenPlaceholdersKeepModuleAndLegacyConnectorResoluti
 		assertProviderMissing(t, detail.Item, true)
 	}
 
-	// Uninstalled retired connector module keeps its historical connector/<id> route resolvable.
+	// Uninstalled retired connector module keeps its historical connector/<id> route resolvable and exposes the
+	// declared contribution name in detail so clients can validate canonical alias resolution.
 	root, ok := c.Root(Resource(assistantwire.IntegrationKindConnector, "github"))
 	if !ok || root != Resource(assistantwire.IntegrationKindExtension, "github") {
 		t.Fatalf("Root(connector:github) = (%+v, %v), want extension:github", root, ok)
+	}
+	ghDetail := c.Detail(root, nil, nil)
+	if !slices.ContainsFunc(ghDetail.Item.Contributions, func(entry assistantwire.CapabilityContribution) bool {
+		return entry.Point == "connectors" && slices.Contains(entry.Names, "github")
+	}) {
+		t.Fatalf("detail contributions = %+v, want connectors:[github] for canonical alias validation", ghDetail.Item.Contributions)
+	}
+
+	// Failed connector reads must not be masked as "not installed" by the retired connector alias.
+	failedConnectors := Input{connectors: Read[assistantwire.IntegrationConnectorRead](nil, errors.New("connector read failed"))}
+	cFailedConn := NewCapabilities("assistant", failedConnectors, []ModuleState{NewModuleState(manifestFor(t, "github"), true, true, false, false)}, nil, i18n.En)
+	if _, ok := cFailedConn.Root(Resource(assistantwire.IntegrationKindConnector, "github")); ok {
+		t.Fatal("Root(connector:github) resolved despite failed connector source read")
+	}
+	if !cFailedConn.MissingSourceFailed(Resource(assistantwire.IntegrationKindConnector, "github")) {
+		t.Fatal("MissingSourceFailed(connector:github) = false, want true when connector reads failed")
+	}
+	if root, ok := cFailedConn.Root(Resource(assistantwire.IntegrationKindExtension, "github")); !ok || root != Resource(assistantwire.IntegrationKindExtension, "github") {
+		t.Fatalf("Root(extension:github) = (%+v, %v), want extension:github while extension reads succeeded", root, ok)
 	}
 
 	// A live third-party owner of connector/github must not be hijacked by the retired alias.

@@ -230,8 +230,7 @@ export function isBuiltinExtensionLoadFailed(item: {
     !lifecycle?.loaded &&
     !lifecycle?.restart_required &&
     Boolean(lifecycle?.reason) &&
-    item.effective?.reason_code === "module_load_failed" &&
-    item.effective?.provider_missing !== true;
+    item.effective?.reason_code === "module_load_failed";
 }
 
 /** Translates a pure `/api/v1/assistant/capabilities` item into the unified Settings catalog row. */

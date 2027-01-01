@@ -236,4 +236,57 @@ it("keeps current-Hub category counts authoritative and strips legacy provider-m
   expect(legacy.items.map((item) => item.ref.id)).toEqual(["live-builtin"]);
   expect(legacy.categories.map((cat) => [cat.id, cat.count])).toEqual([["apps", 2], ["data", 1]]);
   expect(legacy.total).toBe(1);
+
+  // Older Hub rejected built-in module stamped provider_missing: true next to reason_code: module_load_failed;
+  // decoder must keep the load failure visible in the catalog and preserve category counts.
+  const legacyRejected = decodeCapabilitiesCatalog({
+    categories: [{ id: "apps", label: "Apps", order: 0, count: 1 }],
+    items: [{
+      ref: { manager: "assistant", kind: "extension", id: "recording" },
+      name: "Recording",
+      origin: "builtin_extension",
+      categories: ["apps"],
+      tier: "featured",
+      availability: { state: "unavailable", reason: "runtime_error" },
+      module_lifecycle: {
+        module_id: "recording", enabled: true, loaded: false, compiled: true,
+        restart_required: false, hot_reload: false, reason: "Failed to load module.",
+      },
+      effective: {
+        usable: false, state: "unavailable", reason_code: "module_load_failed",
+        next_action: "inspect_error", provider_missing: true,
+      },
+    }],
+    total: 1,
+  }, "assistant");
+  expect(legacyRejected.items.map((item) => item.ref.id)).toEqual(["recording"]);
+  expect(legacyRejected.categories[0]!.count).toBe(1);
+  expect(legacyRejected.total).toBe(1);
+});
+
+it("accepts canonical extension details resolved from builtin_module and retired connector aliases, and rejects unrelated items", () => {
+  const placeholder = {
+    item: {
+      ref: { manager: "assistant", kind: "extension", id: "github" },
+      name: "GitHub",
+      origin: "builtin_extension",
+      categories: ["data"],
+      tier: "featured",
+      availability: { state: "needs_setup" },
+      module_lifecycle: {
+        module_id: "github", enabled: true, loaded: true, compiled: true, restart_required: false, hot_reload: true,
+      },
+      effective: {
+        usable: false, state: "unavailable", reason_code: "missing_dependency",
+        next_action: "install", provider_missing: true,
+      },
+      contributions: [{ point: "connectors", count: 1, names: ["github"] }],
+    },
+    sections: [],
+  };
+
+  expect(decodeCapabilityDetail(placeholder, "assistant", "builtin_module", "github").item.ref.id).toBe("github");
+  expect(decodeCapabilityDetail(placeholder, "assistant", "connector", "github").item.ref.id).toBe("github");
+  expect(() => decodeCapabilityDetail(placeholder, "assistant", "builtin_module", "other")).toThrow(AssistantScopeUnverified);
+  expect(() => decodeCapabilityDetail(placeholder, "assistant", "connector", "other")).toThrow(AssistantScopeUnverified);
 });

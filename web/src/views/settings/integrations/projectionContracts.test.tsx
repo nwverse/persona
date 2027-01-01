@@ -477,7 +477,16 @@ describe("retired extension provider-missing placeholders in the catalog list", 
       ...rejected,
       module_lifecycle: { ...rejected.module_lifecycle, enabled: false },
     })).toBe(true);
-    // Installed extensions, live builtin_extension hosts, and provider_missing placeholders do not match.
+    // Older Hubs stamped provider_missing: true alongside module_load_failed; it must still route to recovery.
+    expect(isExtensionProviderMissing({
+      ...rejected,
+      effective: { ...rejected.effective, provider_missing: true },
+    })).toBe(false);
+    expect(isBuiltinExtensionLoadFailed({
+      ...rejected,
+      effective: { ...rejected.effective, provider_missing: true },
+    })).toBe(true);
+    // Installed extensions, live builtin_extension hosts, and non-load-failure payloads do not match.
     expect(isBuiltinExtensionLoadFailed({ ...rejected, origin: "installed_extension" })).toBe(false);
     expect(isBuiltinExtensionLoadFailed({
       ...rejected,
@@ -485,7 +494,7 @@ describe("retired extension provider-missing placeholders in the catalog list", 
     })).toBe(false);
     expect(isBuiltinExtensionLoadFailed({
       ...rejected,
-      effective: { ...rejected.effective, provider_missing: true },
+      effective: { ...rejected.effective, reason_code: "missing_dependency", provider_missing: true },
     })).toBe(false);
     expect(isBuiltinExtensionLoadFailed({
       ...rejected,
