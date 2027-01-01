@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
 func TestRestoreSupersededToolsEntryWinsWithoutPinning(t *testing.T) {
@@ -59,6 +60,38 @@ func TestInvalidateSameDayUserRightWinsAndNewerEvidenceReplaces(t *testing.T) {
 	}
 	if old.ValidTo != "2026-02-08" || SupersededByID(old) != newer.ID {
 		t.Fatalf("newer evidence did not replace the old entry: %+v", old)
+	}
+}
+
+func TestLiveDeltaRestoreSupersededEntryDuringCuration(t *testing.T) {
+	c := lockedCurator(t)
+	old := &entry.Entry{ID: "old-live-delta", Facet: entry.World, Status: entry.Retired,
+		Text: "old synthetic", ValidTo: "2026-02-06", Flags: []string{flagSupersededBy + "new-live-delta"}}
+	c.St.PutNewEntry(old)
+	err := c.applyLiveDeltaRestoreLocked(store.LiveDeltaEvent{
+		TargetIDs: []string{old.ID}, MarkedBy: "user", At: "2026-02-07T12:00:00Z",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !old.Live() || old.ValidTo != "" || old.Pinned || SupersededByID(old) != "" {
+		t.Fatalf("live-delta restore left the entry invalid: %+v", old)
+	}
+	if len(old.Verdicts) != 1 || old.Verdicts[0].Mark != ActRight || old.Verdicts[0].By != "user" {
+		t.Fatalf("live-delta restore verdict = %+v", old.Verdicts)
+	}
+
+	alreadyRight := &entry.Entry{ID: "old-already-right", Facet: entry.World, Status: entry.Stable,
+		Text: "old synthetic already right", ValidTo: "2026-02-06",
+		Verdicts: []entry.Verdict{{Mark: ActRight, By: "user", At: "2026-02-07T12:00:00Z"}}}
+	c.St.PutNewEntry(alreadyRight)
+	if err := c.applyLiveDeltaRestoreLocked(store.LiveDeltaEvent{
+		TargetIDs: []string{alreadyRight.ID}, MarkedBy: "user", At: "2026-02-07T12:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(alreadyRight.Verdicts) != 1 {
+		t.Fatalf("restore duplicated the existing right verdict: %+v", alreadyRight.Verdicts)
 	}
 }
 

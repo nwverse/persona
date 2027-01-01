@@ -835,9 +835,28 @@ func (c *Curator) applyLiveDeltaRestoreLocked(ev store.LiveDeltaEvent) error {
 			})
 			changed = true
 		}
+		if (e.ValidTo != "" || SupersededByID(e) != "") && (!markedWrong(e) || !c.wrongLineageBlocks(e, id, false)) {
+			e = c.mutateEntry(id)
+			e.ValidTo = ""
+			e.Flags = slices.DeleteFunc(e.Flags, func(f string) bool { return strings.HasPrefix(f, flagSupersededBy) })
+			if !markedWrong(e) {
+				if e.Status == entry.Retired {
+					e.Status = entry.Stable
+				}
+				n := len(e.Verdicts)
+				alreadyRight := n > 0 && e.Verdicts[n-1].Mark == ActRight && e.Verdicts[n-1].By == by && e.Verdicts[n-1].At == now
+				if !alreadyRight {
+					e.Verdicts = append(e.Verdicts, verdict)
+				}
+			}
+			changed = true
+		}
 		if markedWrong(e) && !c.wrongLineageBlocks(e, id, false) {
 			e = c.mutateEntry(id)
 			changed = e.RestoreWrong(verdict) || changed
+			if e.Status == entry.Retired {
+				e.Status = entry.Stable
+			}
 		}
 		if changed {
 			e.Updated = now
