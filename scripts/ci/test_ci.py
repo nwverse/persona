@@ -913,7 +913,7 @@ class ManualWorkflowTests(unittest.TestCase):
         # set here would create the missing directory itself and mask the runner failure.
         workflows = Path(__file__).resolve().parents[2] / '.github/workflows'
         for name, job in [('pr-fast-guards', 'static'), ('ui-governance', 'governance'),
-                          ('android-release-compile', 'changes')]:
+                          ('android-release-compile', 'changes'), ('ai-review', 'review')]:
             with self.subTest(workflow=name), tempfile.TemporaryDirectory() as tmp:
                 workflow = yaml.load((workflows / (name + '.yml')).read_text(), Loader=yaml.BaseLoader)
                 steps = workflow['jobs'][job]['steps']
