@@ -99,7 +99,13 @@ const hub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respon
 };
 let host: HTMLDivElement;
 let root: Root;
-const flush = async () => { for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); }); };
+const EDITOR_TIMEOUT_MS = 5_000;
+const flush = async () => {
+  for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); });
+  // The model picker trigger is a lazy chunk; under parallel CI load its cold transform can outlast a few ticks.
+  await act(async () => { await vi.dynamicImportSettled(); });
+  for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); });
+};
 const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]')!;
 const button = (label: string, scope: ParentNode = document) => [...scope.querySelectorAll("button")].find((b) => b.textContent === label)!;
 const row = () => [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(current.name))!;
@@ -127,7 +133,11 @@ async function choose(id: string) {
 }
 async function open() {
   await act(async () => row().click());
-  await flush();
+  await vi.waitFor(async () => {
+    await flush();
+    expect(dialog()).not.toBeNull();
+    expect(dialog().querySelector('[data-testid="effective-resolved-model"]')).not.toBeNull();
+  }, { timeout: EDITOR_TIMEOUT_MS });
 }
 /** The fine-grained uses are a fold (Advanced overrides) whose rows mount when it opens: render() opens it. */
 async function openOverrides() {
