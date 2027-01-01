@@ -54,6 +54,10 @@ var (
 	ErrMailNameRecoveryAmbiguous = errors.New("mail display-name match is ambiguous")
 )
 
+// mailNameRecoveryStatusOK mirrors the Mail decoder (extensions/mail/internal/mail/store.go): a row whose data omits
+// status or stores an empty string is the same authenticated, ready account as "ok".
+const mailNameRecoveryStatusOK = "ok"
+
 func normalizeMailRecoveryEmail(email string) string {
 	return strings.ToLower(strings.TrimSpace(email))
 }
@@ -163,6 +167,9 @@ func decodeMailNameCurrent(row pgx.CollectableRow) (mailNameCurrentAccount, erro
 		return account, errors.New("mail account email mismatch")
 	}
 	account.provider, account.status = public.Provider, public.Status
+	if account.status == "" {
+		account.status = mailNameRecoveryStatusOK
+	}
 	return account, nil
 }
 
@@ -214,7 +221,7 @@ func (d *DB) DisplayNameRecoveryAccounts(ctx context.Context, expected extension
 	matchedSnapshots := make(map[string]bool)
 	for _, account := range current {
 		email := normalizeMailRecoveryEmail(account.email)
-		if identityCounts[email+"\x00"+account.provider] != 1 || account.provider == "" || account.status != "ok" ||
+		if identityCounts[email+"\x00"+account.provider] != 1 || account.provider == "" || account.status != mailNameRecoveryStatusOK ||
 			account.passwordEnc == "" && account.oauthEnc == "" {
 			continue
 		}
@@ -275,7 +282,7 @@ func (d *DB) RestoreDisplayNameRecovery(ctx context.Context, expected extension.
 	}
 	account := accounts[0]
 	email := normalizeMailRecoveryEmail(account.email)
-	if account.provider == "" || account.status != "ok" || account.passwordEnc == "" && account.oauthEnc == "" {
+	if account.provider == "" || account.status != mailNameRecoveryStatusOK || account.passwordEnc == "" && account.oauthEnc == "" {
 		return ErrMailNameRecoveryChanged
 	}
 	var matches int

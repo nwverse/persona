@@ -1,9 +1,12 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { chatLines } from "../../lib/turns";
 import type { Item } from "../../lib/types";
+import { preloadAfterPaint } from "../after-paint";
 import { ModelChangeDivider } from "./ModelChangeDivider";
 import { SegmentView } from "./SegmentView";
+
+beforeAll(() => preloadAfterPaint());
 
 const user = (seq: number, text: string): Item => ({ id: `u${seq}#0`, seq, role: "user", kind: "text", text });
 const said = (seq: number, model: string, text: string): Item => ({ id: `a${seq}#0`, seq, role: "assistant", kind: "text", text, model });

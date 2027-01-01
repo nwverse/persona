@@ -325,9 +325,10 @@ program/platform targets, and manifest checksum verification.
 
 The backup checks its settings and storage before pausing writers. Database progress shows completed dumps and the
 cumulative bytes written by `pg_dump`; the final dump size is unknown while it runs.
-Before writing `files.tar.gz`, the helper scans the included trees for regular file counts
-and sizes using the archive exclusions. The archive reports completed files and uncompressed
-file bytes read. Writer resume, program and Node package archiving, and snapshot verification
+At the same time, the file worker counts regular files and bytes under the archive exclusions
+and starts packing. The display stays on database progress until all dumps pass their checks,
+then shows the file worker's current count and uncompressed bytes read. If the archive finished
+first, the file step can already be complete. Writer resume, program and Node package archiving, and snapshot verification
 each have a step, in that order, for both writer coordination modes. Applying a saved version shows the snapshot
 checksum scan and the copy of compressed program and Node packages into staging. The byte
 totals describe each step's inputs. A percentage describes that step's bytes or completed build
@@ -486,15 +487,22 @@ a recovery point in the configured backup folder (the recommended default is
   share one compressed file through a hard link. Stores without hard links receive a copy.
   Both artifact names work independently after copying.
 
-Writers remain paused across **all** database dumps and the file archive. A dump must have its
-PostgreSQL header and pass `pg_restore --list`. Once the helper saves the effective database
+The helper runs the database dumps in order alongside one file archive. Both must finish
+under the same writer pause. A dump must have its PostgreSQL header and pass `pg_restore --list`.
+If either job fails, the helper stops the other before releasing writers. The helper probes
+`pg_dump --compress=zstd:1` with an empty schema selection and the `zstd` command with
+empty input before capture. It uses level-one zstd for custom dumps and six compression
+threads for `files.tar.zst`. Each unsupported codec falls back independently to level-one
+gzip. The helper never retries a failed capture with another codec.
+
+Once the helper saves the effective database
 connections and opens the selected program files, it runs the resume hook or requests and
 waits for the Hub's built-in resume acknowledgement. The open files preserve the selected
 binaries across atomic replacements. Only after writers resume does the backup helper request
-the same nice increment as the build. It then compresses programs, hashes staged data, verifies
-the snapshot, publishes it and applies retention under the snapshot lock. Executables and the
-history archive use level-one gzip to trade some disk space for faster packing.
-Each private snapshot directory is synced, published and verified before cleanup. Credentials
+the same nice increment as the build. It then packs programs with level-one gzip. The helper
+hashes the file archive and compressed programs as it writes them and hashes the finalized
+custom dumps after writers resume. It syncs the private snapshot, fully verifies it once,
+publishes it and applies retention under the snapshot lock. Credentials
 remain inside private config/key backups (0700 directories, 0600 files), never in receipts or
 the API. `database-0.dump` is the Hub; subsequent dumps follow sorted manager config paths,
 then configured extra databases, with identical URLs deduplicated. The archived configuration
@@ -507,10 +515,12 @@ their own configured URLs. A stale URL cannot replace the named manager database
 Protect these snapshots like the original data. New snapshots record `backup_policy_version` and
 `backup_scope` in `manifest.json`. The current helper accepts earlier snapshots without those fields.
 
-Only verified directories with this helper's exact name and ownership manifest are rotated,
-oldest timestamp/name first, retaining the newest **three** by default (the **Snapshots to
-keep** setting, 1–50, replaces that count). Unknown directories, changed manifests, symlinks,
-additional user files, damaged archives and other backup systems are left alone. A
+Rotation keeps the newest **three** snapshots by default, ordered by timestamp and name
+(the **Snapshots to keep** setting accepts 1–50). It checks the directory name, manifest
+owner, ID, schema, exact inventory and nonempty regular files. It skips links, extra entries
+and files with change times later than publication. It does not read payloads. Silent corruption
+that leaves this metadata intact can only be detected by a full verification. Applying a backup
+and extracting history both require that full check. A
 failed/incomplete snapshot is not counted and removes no valid recovery point. Cleanup failure
 stops adoption; it can temporarily leave more valid snapshots than the configured count rather
 than discard recovery evidence. The API retains the last snapshot/rotation receipt; the Web selector
@@ -568,7 +578,11 @@ Serving continues on the confirmed build.
 
 1. Disable development automation. Stop every data writer and the Hub through their original
    service controls (including its socket/edge), and preserve the failed attempt's markers/logs.
-2. Verify the chosen snapshot offline:
+2. Verify the chosen snapshot offline. For `files.tar.zst` use a current helper with `zstd`
+   on the recovery computer's path. Older helpers require exactly `files.tar.gz` in the
+   manifest, so they skip zstd history snapshots during listing and rotation and refuse to
+   prepare them. The capture policy version describes file selection and stays unchanged.
+   The current helper also reads older gzip snapshots. Run
    `python3 server/internal/update/webdev.py verify /absolute/path/to/snapshot-<id>`.
    Do not continue on a failed checksum or archive check.
 3. Extract history offline with
@@ -585,8 +599,8 @@ Serving continues on the confirmed build.
    dangling links, link chains and links used as parent directories.
    `manifest.json` maps `root-0`, `root-1`, etc. to their original roots.
    Inspect the archived configs privately to identify each database. Restore the dumps with
-   `pg_restore` into fresh, empty databases, using a private `PGSERVICE`/`PGPASSFILE`; then select
-   those databases in the restored configuration. Preserve the failed databases until recovery
+   a compatible `pg_restore` (including zstd support for zstd dumps) into fresh, empty databases,
+   using a private `PGSERVICE`/`PGPASSFILE`. Then select those databases in the restored configuration. Preserve the failed databases until recovery
    is confirmed. Put the matching config, encryption keys, history and attachments back together.
 4. Decompress the snapshot's `program-*.gz` files to the recorded program paths, verifying
    their native hashes in `manifest.json`. Restore each saved Node artifact from the manifest's

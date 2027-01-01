@@ -3,7 +3,7 @@
 
 use std::{fmt, marker::PhantomData, ops::Deref};
 
-use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+use serde::de::{DeserializeOwned, IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -182,6 +182,11 @@ pub(crate) fn escape_json(json: String) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
+// ECMAScript trim and /\s+/ include the byte-order mark but not NEXT LINE.
+pub(super) fn web_whitespace(c: char) -> bool {
+    c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())
+}
+
 /// Parse the wire instant once, before either filtering or sorting a snapshot.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(try_from = "String")]
@@ -195,6 +200,11 @@ impl TryFrom<String> for Time {
             .map(Self)
             .ok_or("invalid RFC 3339 timestamp")
     }
+}
+
+/// Unit variants also accept externally tagged objects. A projection tag must be a string.
+pub(super) fn word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<T, D::Error> {
+    T::deserialize(String::deserialize(d)?.into_deserializer())
 }
 
 #[derive(Debug)]

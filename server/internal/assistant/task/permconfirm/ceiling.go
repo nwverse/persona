@@ -213,22 +213,21 @@ func CheckChildParams(parent proto.Session, limit assistantwire.ResolvedLaunchWi
 	if !named && !namesMode {
 		mode = r.LegacyMode
 	}
-	if r.EnforcesReadonly() {
-		if params["enforce_readonly"] != true || mode != r.LegacyMode {
-			return errors.New("missing the required read-only guard")
-		}
-	} else {
-		rank, known := dispatchcap.PermissionModeRank(mode)
-		maxRank, listed := dispatchcap.PermissionModeRank(parent.PermissionMode)
-		if !known || mode != r.LegacyMode || !dispatchcap.Covers(r.Capability, "workspace") {
-			return errors.New("the node request does not match the admitted permissions")
-		}
-		if ro || limit.Capability == "readonly" {
-			return errors.New("the caller is now read-only. Nothing was started")
-		}
-		if listed && rank > maxRank || limit.Capability == "workspace" && r.Capability == "full" {
-			return errors.New("the caller's permissions were reduced before launch. Nothing was started")
-		}
+	readonly, held := r.Capability == "readonly", ro || limit.Capability == "readonly"
+	rank, known := dispatchcap.PermissionModeRank(mode)
+	maxRank, listed := dispatchcap.PermissionModeRank(parent.PermissionMode)
+	if !known || mode != r.LegacyMode || !readonly && !dispatchcap.Covers(r.Capability, "workspace") {
+		return errors.New("the node request does not match the admitted permissions")
+	}
+	if held && !readonly {
+		return errors.New("the caller is now read-only. Nothing was started")
+	}
+	if listed && rank > maxRank || limit.Capability == "workspace" && r.Capability == "full" {
+		return errors.New("the caller's permissions were reduced before launch. Nothing was started")
+	}
+	// Instructions alone do not hold the child of a restricted caller.
+	if (held || parent.PermissionMode == proto.ModePlan) && (!named || mode != proto.ModePlan) {
+		return errors.New("the caller is read-only, and this child would not start in plan mode. Nothing was started")
 	}
 	return nil
 }

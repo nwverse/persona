@@ -41,9 +41,9 @@ func (n *Node) turnContext(id string, c contextAnswer) (block string, commit fun
 	n.mu.Lock()
 	seen, openIndex := n.ctxSent[id], n.assistantState.ctxOpenTodoIndex[id]
 	n.mu.Unlock()
-	block, next, _ := assistant.DeliveryBlock(seen, openIndex, c.Text)
-	snapshot := block != ""
 	st, _ := n.state.Get(id)
+	block, next, _ := assistant.DeliveryBlock(seen, openIndex, n.preparations.WorkspaceSnapshot(st, c.requested, c.Text))
+	snapshot := block != ""
 	block, c.RecoveryID, c.Recovery = nodeassistant.RecoveryBlock(st, block, c.RecoveryID, c.Recovery)
 	if c.ViewErrors != "" {
 		block = strings.TrimSpace(block + "\n" + c.ViewErrors)

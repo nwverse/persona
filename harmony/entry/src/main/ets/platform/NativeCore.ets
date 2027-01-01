@@ -181,11 +181,18 @@ function displayReplay(available: () => boolean, project: (input: string) => str
 
 function buildNativeCoreHooks(): CoreProjectionHooks {
   const hooks: CoreProjectionHooks = {};
+  // Probe each replay separately. Neither older symbols nor these new ones may hide a sibling.
+  bindLinkRouting(hooks);
+  bindPermissionTitle(hooks);
   // Register the transferable functions themselves, not the replay wrapper's capturing closure.
   hooks.coreProjectSideFold = optionalWorker(() => typeof native.coreProjectSideFold === 'function', projectSideFold);
   hooks.coreProjectModelNames = optionalWorker(() => typeof native.coreProjectModelNames === 'function', projectModelNames);
   hooks.coreProjectFileKinds = displayReplay(() => typeof native.coreProjectFileKinds === 'function',
     (input: string): string => native.coreProjectFileKinds(input));
+  hooks.coreProjectCountsViews = displayReplay(() => typeof native.coreProjectCountsViews === 'function',
+    (input: string): string => native.coreProjectCountsViews(input));
+  hooks.coreProjectTokenCount = displayReplay(() => typeof native.coreProjectTokenCount === 'function',
+    (input: string): string => native.coreProjectTokenCount(input));
   try {
     if (typeof native.coreProjectSort === 'function') {
       hooks.coreProjectSort = (input: string): string => native.coreProjectSort(input);
@@ -319,6 +326,36 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
   return hooks;
 }
 
+function bindLinkRouting(hooks: CoreProjectionHooks): void {
+  try {
+    if (typeof native.coreProjectLinkRouting !== 'function') return;
+    hooks.coreProjectLinkRouting = (input: string): string => {
+      try {
+        return native.coreProjectLinkRouting(input);
+      } catch (_) {
+        return '';
+      }
+    };
+  } catch (_) {
+    return;
+  }
+}
+
+function bindPermissionTitle(hooks: CoreProjectionHooks): void {
+  try {
+    if (typeof native.coreProjectPermissionTitle !== 'function') return;
+    hooks.coreProjectPermissionTitle = (input: string): string => {
+      try {
+        return native.coreProjectPermissionTitle(input);
+      } catch (_) {
+        return '';
+      }
+    };
+  } catch (_) {
+    return;
+  }
+}
+
 /**
  * Registers all already-exported `libpersona_core_ohos.so` projection symbols once into `CoreProjections`
  * and propagates them to `StreamMarkdown`, `InteractionDecision`, `AssistantRecentChats`,
@@ -362,8 +399,12 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectDeepLinks) names.push('coreProjectDeepLinks');
   if (hooks.coreProjectSideFold) names.push('coreProjectSideFold');
   if (hooks.coreProjectCardActions) names.push('coreProjectCardActions');
+  if (hooks.coreProjectLinkRouting) names.push('coreProjectLinkRouting');
+  if (hooks.coreProjectPermissionTitle) names.push('coreProjectPermissionTitle');
   if (hooks.coreProjectModelNames) names.push('coreProjectModelNames');
   if (hooks.coreProjectFileKinds) names.push('coreProjectFileKinds');
+  if (hooks.coreProjectCountsViews) names.push('coreProjectCountsViews');
+  if (hooks.coreProjectTokenCount) names.push('coreProjectTokenCount');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');
