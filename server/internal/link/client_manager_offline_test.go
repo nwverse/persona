@@ -1,7 +1,11 @@
 package link
 
 import (
+	"context"
+	"crypto/tls"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -251,6 +255,30 @@ func TestPlannedOutageCloseRefusedUsesOrdinaryBackoff(t *testing.T) {
 	}
 	if waits[len(waits)-1] < 4*time.Second || waits[len(waits)-1] >= refusedWait {
 		t.Fatalf("4003 backoff waits = %v, want ordinary growing backoff below %s", waits, refusedWait)
+	}
+}
+
+func TestStreamDialRetryableClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		he   *httpError
+		want bool
+	}{
+		{"timeout", context.DeadlineExceeded, nil, true},
+		{"network reset", &net.OpError{Err: io.EOF}, nil, true},
+		{"http 503", nil, &httpError{status: http.StatusServiceUnavailable}, true},
+		{"http 429", nil, &httpError{status: http.StatusTooManyRequests}, true},
+		{"http 401", nil, &httpError{status: http.StatusUnauthorized}, false},
+		{"http 404", nil, &httpError{status: http.StatusNotFound}, false},
+		{"pin", errPin, nil, false},
+		{"certificate", &tls.CertificateVerificationError{}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := streamDialRetryable(tc.err, tc.he); got != tc.want {
+				t.Fatalf("streamDialRetryable(%v, %+v) = %v, want %v", tc.err, tc.he, got, tc.want)
+			}
+		})
 	}
 }
 

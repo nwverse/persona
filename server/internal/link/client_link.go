@@ -3,6 +3,7 @@ package link
 import (
 	"cmp"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -899,6 +900,26 @@ type streamOpenError struct{ err error }
 func (e *streamOpenError) Error() string { return e.err.Error() }
 func (e *streamOpenError) Unwrap() error { return e.err }
 
+// streamDialRetryable distinguishes lossy new connections from deterministic HTTP, credential and TLS failures.
+func streamDialRetryable(err error, he *httpError) bool {
+	if he != nil {
+		return he.status >= http.StatusInternalServerError || he.status == http.StatusTooManyRequests
+	}
+	if errors.Is(err, errPin) || errors.Is(err, errCredentialRefused) {
+		return false
+	}
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	return errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
 // forward opens only the resident node socket and bridges it to the hub's stream.
 func (l *link) forward(ctx context.Context, id, target string) error {
 	node, err := dialNode(ctx, target)
@@ -914,7 +935,13 @@ func (l *link) forward(ctx context.Context, id, target string) error {
 	ws, resp, err := diagnosticDial(dctx, wsURL(cmp.Or(l.baseURL, l.ep.URL), StreamPath+"?id="+id), &websocket.DialOptions{
 		HTTPClient: l.streams, HTTPHeader: bearer(l.token), CompressionMode: StreamCompression}, "stream", l.ep.Kind, 1)
 	if err != nil {
-		return &streamOpenError{err: NewTextError("link-errors.stream_open_failed", handshakeError(resp, err))}
+		handshakeErr := handshakeError(resp, err)
+		he, _ := handshakeErr.(*httpError)
+		textErr := NewTextError("link-errors.stream_open_failed", handshakeErr)
+		if streamDialRetryable(err, he) {
+			return &streamOpenError{err: textErr}
+		}
+		return textErr
 	}
 	nc := websocket.NetConn(ctx, ws, websocket.MessageBinary)
 	defer nc.Close()

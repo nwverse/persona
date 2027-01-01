@@ -1298,6 +1298,61 @@ func TestSessionHostDeployWaitsForOfflineReplacementToReconnect(t *testing.T) {
 	}
 }
 
+func TestSessionHostDeployAllowsFastPeerSwapHandoverToSettle(t *testing.T) {
+	withShortDrainTimers(t, 120*time.Millisecond, 10*time.Millisecond, time.Second, time.Second)
+	withShortReconnectTimeout(t, time.Second)
+	h, m, n, bin := linkedDeployFixture(t, kindLink)
+	h.opts.Store = newMemStore()
+	makeSessionHostNode(m, "inst-old", 1)
+	n.sessionErr = errors.New("sessions.list must not be called")
+	n.stayOld = true
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	run, err := m.startRPCDeploymentRun(nodePackage{Version: h.hubVersion(), path: bin}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- m.waitDeploy(ctx, run) }()
+	waitMachineFast(t, m, 2*time.Second, func(s proto.Machine) bool {
+		return s.Deploying && s.DeployPhase == "switching"
+	})
+
+	// The replacement peer appears between polls while the machine remains marked online.
+	connectSessionHostReplacement(t, m, n, ctx, nil)
+	if err := waitElapsed(ctx, 250*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if s := m.snapshot(); !s.Deploying || s.DeployError != "" {
+		t.Fatalf("fast peer swap should keep handover verification open: %+v", s)
+	}
+
+	d2 := sampleHandoverDigest(2, "c1")
+	n.hotInfo = func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.info.Handover = &sessionhost.Report{
+			Update:       "update-one",
+			Generation:   2,
+			Before:       1,
+			Reattached:   1,
+			Finished:     0,
+			DigestBefore: d2,
+			DigestAfter:  d2,
+			Outcome:      sessionhost.OutcomeCommitted,
+		}
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("deployment failed after fast peer swap: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("handover did not settle after fast peer swap")
+	}
+}
+
 func TestSessionHostDeployRejectsReconnectedBadHandoverAfterOfflineWait(t *testing.T) {
 	withShortDrainTimers(t, 120*time.Millisecond, 10*time.Millisecond, time.Second, time.Second)
 	withShortReconnectTimeout(t, time.Second)

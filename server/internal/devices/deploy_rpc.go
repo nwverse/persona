@@ -1374,11 +1374,21 @@ func (m *Machine) confirmSessionHostDeployment(
 	confirmDeadline := time.Now().Add(timeout)
 	var offlineSince time.Time
 	var reconnectedAt time.Time
+	lastPeer := commitPeer
 	offlineWaitLogged := false
 	var lastConfirmErr error
 	for {
 		m.mu.Lock()
 		peer, online, info := m.peer, m.online, m.info
+		if peer != nil && peer != lastPeer {
+			// A fast replacement can swap the peer between polls without observing offline. Start the same
+			// bounded late-reconnect window for that peer/instance change.
+			if offlineSince.IsZero() {
+				offlineSince = time.Now()
+			}
+			reconnectedAt = time.Now()
+		}
+		lastPeer = peer
 		m.mu.Unlock()
 		peerDead := peer == nil
 		if peer != nil {
