@@ -169,6 +169,18 @@ describe("followingWindowStart viewport and turn boundaries", () => {
     expect(rows[start].id).toBe("group-start");
   });
 
+  it("keeps the hard item cap when a measured long turn has no measurable boundary", () => {
+    const rows = Array.from({ length: 2100 }, (_, index) => item(`long-${index}`, index + 1, {
+      kind: "tool_use", tool_name: "Read",
+    }));
+    const start = followingWindowStart(rows, emptyExpanded, () => undefined, {
+      contentHeight: 4000, viewportHeight: 800, viewUnit: 1400,
+    });
+    expect(start).toBeGreaterThan(0);
+    expect(rows.length - start).toBeGreaterThanOrEqual(840);
+    expect(4000 * (rows.length - start) / rows.length).toBeGreaterThanOrEqual(1600);
+  });
+
   it("fails closed when the measured tail has no measurable rendered row", () => {
     const rows: Item[] = [];
     for (let turn = 0; turn < 140; turn++) {

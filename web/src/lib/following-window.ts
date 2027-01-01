@@ -42,7 +42,7 @@ export function followingWindowStart(
   if (hasLayout && contentHeight < viewportHeight * FOLLOWING_TRIM_MIN_VIEWS) return 0;
   const measured = hasLayout && Boolean(viewsDown);
   const viewUnit = viewport?.viewUnit ?? viewportHeight;
-  const fillFloor = hasLayout && !measured
+  const fillFloor = hasLayout
     ? Math.max(FOLLOWING_WINDOW_ITEMS, Math.ceil(rows.length * (viewportHeight * FOLLOWING_KEEP_VIEWS) / Math.max(1, contentHeight)))
     : FOLLOWING_WINDOW_ITEMS;
   // Every non-queued user input starts a turn boundary, including injected supervision and background rounds, and a
@@ -100,7 +100,13 @@ export function followingWindowStart(
     }
   }
   if (measured) {
-    if (start <= 0) return 0;
+    if (start <= 0) {
+      if (rows.length <= FOLLOWING_LIMIT_ITEMS) return 0;
+      // No measurable turn boundary on a very long turn: keep the hard item cap and the viewport-fill checks.
+      start = rows.length - Math.max(FOLLOWING_WINDOW_ITEMS, fillFloor);
+      if (start <= 0 || cutsExpanded(start)) return 0;
+      if (contentHeight * (rows.length - start) / rows.length < viewportHeight * FOLLOWING_KEEP_VIEWS) return 0;
+    }
   } else {
     if (start <= 0 && viewsDown && rows.length <= FOLLOWING_LIMIT_ITEMS) return 0;
     if (start <= 0) { // no safe turn boundary (for example one very long turn): a hard newest window
