@@ -18,6 +18,8 @@ pub struct Input {
     pub(super) sessions: Vec<Session>,
     pub(super) interactions: Vec<Card>,
     pub(super) plans: BTreeMap<String, Plan>,
+    /// Caller policy for Main. Absent on older snapshots, where only unscoped plans cross chats.
+    pub(super) excluded_cross_chat_spaces: Option<HashSet<String>>,
     pub(super) feed: Vec<FeedItem>,
     #[serde(default)]
     pub(super) views: HashMap<TodoID, View>,

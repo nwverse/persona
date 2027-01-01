@@ -19,7 +19,11 @@ fn result(input: &Value) -> Result<Value, String> {
 }
 
 fn case(name: &str) -> Value {
-    read("cases.json")["cases"]
+    suite_case("cases.json", name)
+}
+
+fn suite_case(file: &str, name: &str) -> Value {
+    read(file)["cases"]
         .as_array()
         .unwrap()
         .iter()
@@ -69,7 +73,7 @@ fn exact_manifest_and_complete_entries() {
     let manifest: Value = serde_json::from_str(include_str!("../../../tests/entries_manifest.json")).unwrap();
     assert_eq!(manifest.as_object().unwrap().len(), 2);
     let mut names = HashSet::new();
-    for (file, count) in [("cases.json", 64), ("tray/cases.json", 11)] {
+    for (file, count) in [("cases.json", 64), ("tray/cases.json", 12)] {
         let doc = read(file);
         assert_eq!(doc["version"], 1);
         let cases = doc["cases"].as_array().unwrap();
@@ -91,7 +95,7 @@ fn exact_manifest_and_complete_entries() {
             assert_eq!(got, c["expected"], "{file}/{name}");
         }
     }
-    assert_eq!(names.len(), 75);
+    assert_eq!(names.len(), 76);
 }
 
 /// Exhaustive finite model, independent of the projection's status, time and bucket helpers. The tray
@@ -189,6 +193,83 @@ fn bounded_acceptance_precedence_and_age_windows() {
         }
     }
     assert_eq!(checked, 3_072);
+}
+
+/// The raw state settles the old interruption. Only a matching hold still parks the row. Keep an
+/// older working task alongside it: a supervised interruption changes rank even when both stay open.
+#[test]
+fn bounded_park_interruption_and_rank() {
+    let mut base = suite_case(
+        "tray/cases.json",
+        "a_park_state_without_a_hold_suppresses_old_interruptions",
+    )["input"]
+        .clone();
+    for key in ["todos", "sessions"] {
+        base[key].as_array_mut().unwrap().remove(1);
+    }
+    let mut checked = 0;
+    for supervisor in [None, Some(""), Some("main")] {
+        for flags in 0..32 {
+            let raw_park = flags & 1 != 0;
+            let hold = flags & 2 != 0;
+            let error = flags & 4 != 0;
+            let working = flags & 8 != 0;
+            let stale = flags & 16 != 0;
+            let mut input = base.clone();
+            let sup = &mut input["todos"][0]["supervision"];
+            sup["state"] = json!(if raw_park { "parked" } else { "rework" });
+            if let Some(id) = supervisor {
+                sup["supervisor"] = json!(id);
+            }
+            if hold {
+                sup["parked"] = json!({"reason":"Waiting for a reply"});
+            }
+            if !error {
+                input["sessions"][0].as_object_mut().unwrap().remove("turn_error");
+            }
+            if working {
+                input["sessions"][0]["state"] = json!("working");
+            }
+            if stale {
+                input["now"] = json!("2026-11-12T08:00:00Z");
+            }
+            let interrupted = error && !working && !raw_park;
+            let owner = interrupted && supervisor.unwrap_or_default().is_empty();
+            let parked = raw_park && hold && !working;
+            let shelved = stale && !working && !interrupted && !parked;
+            let got = result(&input).unwrap();
+            assert_eq!(
+                got["needs_you"],
+                if owner { json!(["task:own"]) } else { json!([]) },
+                "{input}"
+            );
+            assert_eq!(
+                got["shelved"],
+                if shelved { json!(["task:own"]) } else { json!([]) },
+                "{input}"
+            );
+            let running = if owner || parked || shelved {
+                vec!["task:active"]
+            } else if interrupted || working {
+                vec!["task:own", "task:active"]
+            } else {
+                vec!["task:active", "task:own"]
+            };
+            let tray = &got["tray"];
+            assert_eq!(tray["parked"]["n"], usize::from(parked), "{input}");
+            assert_eq!(tray["running"]["n"], running.len(), "{input}");
+            let keys: Vec<_> = tray["running"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| &r["key"])
+                .collect();
+            assert_eq!(keys, running, "{input}");
+            assert_unique(&got);
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 96);
 }
 
 #[test]
@@ -492,6 +573,11 @@ fn rejects_missing_time_wrong_types_and_ambiguous_snapshots() {
     let mut parked = input.clone();
     parked["todos"][0]["supervision"] = json!({"state":"parked", "parked":true});
     assert!(result(&parked).is_err());
+    for policy in [json!("local"), json!(["local", 7]), json!([null])] {
+        let mut invalid = input.clone();
+        invalid["excluded_cross_chat_spaces"] = policy;
+        assert!(result(&invalid).is_err());
+    }
     let mut injected = input.clone();
     injected["expected"] = json!({});
     assert!(result(&injected).is_err());
@@ -592,6 +678,44 @@ fn held_cards_and_duplicate_links_do_not_create_asks_or_fake_replacements() {
         result(&input).unwrap()["needs_you"],
         json!(["task:t-cut", "task:t-fail"])
     );
+}
+
+/// The caller can reverse which space is local-only, allow every space, or omit policy entirely.
+/// In each case Android and ordinary conversations only see their own plan.
+#[test]
+fn bounded_caller_plan_scope() {
+    let mut base = case("a_space_keeps_its_own_pending_plan")["input"].clone();
+    let private = base["plans"]["private"]["space"].clone();
+    let travel = base["plans"]["travel"]["space"].clone();
+    let policies = [
+        (None, json!([])),
+        (Some(json!([])), json!(["plan:private", "plan:travel"])),
+        (Some(json!([private])), json!(["plan:travel"])),
+        (Some(json!([travel])), json!(["plan:private"])),
+        (Some(json!([travel, private])), json!([])),
+    ];
+    base.as_object_mut().unwrap().remove("excluded_cross_chat_spaces");
+    for (policy, main) in policies {
+        let mut input = base.clone();
+        if let Some(excluded) = policy {
+            input["excluded_cross_chat_spaces"] = excluded;
+        }
+        for (chat, local) in [
+            ("main", json!([])),
+            ("side", json!(["plan:travel"])),
+            ("other", json!(["plan:private"])),
+        ] {
+            input["conversation"] = json!(chat);
+            let got = result(&input).unwrap();
+            assert_eq!(
+                &got["needs_you"],
+                if chat == "main" { &main } else { &local },
+                "{input}"
+            );
+            assert_eq!(got.get("android").unwrap_or(&got)["needs_you"], local, "{input}");
+            assert_unique(&got);
+        }
+    }
 }
 
 #[test]

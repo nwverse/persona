@@ -5977,6 +5977,7 @@
         "sessions": [],
         "interactions": [],
         "feed": [],
+        "excluded_cross_chat_spaces": ["health"],
         "plans": {
           "local": {
             "id": "local",
@@ -6052,6 +6053,7 @@
         "sessions": [],
         "interactions": [],
         "feed": [],
+        "excluded_cross_chat_spaces": ["health"],
         "plans": {
           "travel": {
             "id": "travel",

@@ -180,15 +180,25 @@ impl Input {
             .collect()
     }
 
+    fn allows_cross_chat_space(&self, space: Option<&str>) -> bool {
+        match space {
+            None | Some("") => true,
+            Some(id) => self
+                .excluded_cross_chat_spaces
+                .as_ref()
+                .is_some_and(|excluded| !excluded.contains(id)),
+        }
+    }
+
     fn waiting_plans(&self, policy: ReviewPolicy) -> Vec<String> {
-        // Main includes other conversations' plans except those in the reserved health space.
-        // Local plans always qualify; Android never widens the scope.
+        // Exclusions only affect other conversations in Main. Android always stays local.
         let cross_chat = matches!(policy, ReviewPolicy::Apple) && self.conversation == self.main;
         let mut plans: Vec<_> = self
             .plans
             .values()
             .filter(|plan| {
-                (plan.conversation == self.conversation || (cross_chat && plan.space.as_deref() != Some("health")))
+                (plan.conversation == self.conversation
+                    || (cross_chat && self.allows_cross_chat_space(plan.space.as_deref())))
                     && (plan.state == "open"
                         || (plan.state == "started"
                             && plan.tasks.iter().any(|task| task.permission_deferred == Some(true))))

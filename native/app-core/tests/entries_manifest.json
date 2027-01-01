@@ -76,6 +76,7 @@
     "another_conversation_groups_only_its_own_tasks",
     "a_group_with_nothing_started_does_not_count",
     "a_finished_check_supervised_elsewhere_is_to_verify_not_in_progress",
-    "a_working_child_outranks_an_earlier_acceptance"
+    "a_working_child_outranks_an_earlier_acceptance",
+    "a_park_state_without_a_hold_suppresses_old_interruptions"
   ]
 }

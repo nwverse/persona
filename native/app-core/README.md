@@ -117,7 +117,7 @@ emulator results never fill the physical-device column.
 | `transport` / `wire_envelope` | 17 wire cases plus the 64 source-derived Envelope cases and nested-scalar regressions (#8955, #8995, #9082, #9187) | Full wire runtime plus diagnostic Envelope replay | Partial: `persona_core_transport_frame` covers the shared-scalar gate and Other routing, not the complete wire corpus | No raw-transport Swift binding/replay implemented; generic action codecs are not a full wire replay | Full wire decoder plus selected production Envelope refusals | Generic runtime NAPI unexecuted; separate wire/Envelope NAPI projection not implemented | Native everywhere; no production client sends `WirePayload` | No domain-specific physical run; acceptance blocked |
 | `sort` / `state` / `recents` | 60 sort, 13 state and 21 recents cases; 23 `agent-view` cases through the old-hub AgentView fallback (`state::legacy_views`) and the sort's five-phase mode (`settings.agent_view`, #15397 P5d) | Sort 60 + state 13 (#9110); recents not implemented | Sort smoke; recents 11 conversation + 10 setup (#9654); state not implemented | Sort 60 on macOS (#9110); state/recents not implemented | Sort 60 + state 13 + agent-view 23; recents 11 conversation + 10 setup (#9584) | Sort/recents/`coreProjectAgentViews` exports committed, actual NAPI not measured | Native / native + DEBUG sort shadow (#8954) / **core Agents-list sort in production** (#8957, #8966, #9066), five-phase mode and AgentView fallback (P5d); no recents migration | No domain-specific physical run; acceptance blocked |
 | `needs_you` | [18 canonical Agents cases](../../spec/fixtures/needs-you/README.md), ordering, ownership and rejection tests | Full 18, debug/test only | Full 18, independent C11 client | | Full 18 through the helper and registered badge adapter | Export and declaration checked, device NAPI not run | Native / native / old-hub badge fallback only (#51762) | No domain-specific physical run; acceptance blocked |
-| `entries` | [64 Assistant snapshots and 11 tray-only cases](../../spec/fixtures/entries/README.md), bounded ownership, folded-child and triage matrices | Full 75, debug/test only | Full 75, independent C11 client | | Full 75 through the helper and registered hook | Export and declaration checked; no device NAPI run | No production switch; optional HarmonyOS hook only (#51873, #51978) | No device run |
+| `entries` | [64 Assistant snapshots and 12 tray-only cases](../../spec/fixtures/entries/README.md), bounded ownership, plan scope, folded-child and triage matrices | Full 76, debug/test only | Full 76, independent C11 client | | Full 76 through the helper and registered hook | Export and declaration checked; no device NAPI run | No production switch; optional HarmonyOS hook only (#51873, #51978) | No device run |
 | `session_search` | [32 shared queries and 2 Web regressions](../../spec/fixtures/session-search/README.md), malformed inputs, activity, title and ordering properties | All 34, debug/test only | All 34, independent C11 client | | All 34 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#51974) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `answer` | 15 question + 9 recommendation cases (#9233), including newline / NBSP / TAB trimming, and the draft each click leaves (#9238) | Full 15 + 9 | Full 15 + 9 | Full 15 + 9 on macOS (#8952 plus #9233) | Full 15 + 9 through host projection | Not measured | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -169,7 +169,8 @@ projection `needs_you` runs the same Rust logic, not the device NAPI runtime.
 ## Assistant entries (#51873)
 
 `persona_core::entries::project` takes one manager's `{conversation, main, now, todos, sessions, interactions,
-plans, feed, views?}` snapshot. Supply `now` as RFC 3339. The core reads no clock and keeps no state. It computes
+plans, feed, views?, excluded_cross_chat_spaces?}` snapshot. Supply `now` as RFC 3339. The core reads no clock
+and keeps no state. It computes
 [the shared lists](../../spec/fixtures/entries/README.md) before screen-specific filters. Each asking Agent has
 one task home. The shared lists use Apple's one-hour review deadline; `android` replaces lists when Android keeps
 a review in progress or limits pending plans to the current conversation. Web separates all supervisor reviews.
@@ -179,7 +180,7 @@ a review in progress or limits pending plans to the current conversation. Web se
 `tray` counts distinct running groups with a counted member, parked groups, open reviews, verifications and new
 finished rows. It includes folded and uncounted rows. Needs you has no tray count in this contract: the screen
 also handles its own session and deferred cards. This replay does not replace the manager's published tray or
-`counts_view`. All 64 full snapshots and 11 tray-only cases come from the shared `spec/fixtures/entries/` tree.
+`counts_view`. All 64 full snapshots and 12 tray-only cases come from the shared `spec/fixtures/entries/` tree.
 The [native manifest](tests/entries_manifest.json) pins names and order only. Only `tray/cases.json` limits comparison to `tray`.
 `tray/views.json` contains wire samples, not projection inputs.
 
@@ -190,9 +191,14 @@ count cannot undo acceptance or keep an idle task out of Parked or Shelved. The 
 row is separate from the working flag used by triage. The 24-hour window starts at the accepting review, not the delivery.
 A real resumed turn takes precedence. So does a working child folded into an idle Agent, unless the Agent is
 waiting for a reply. The tray preserves unread replies and trusts a manager-supplied Agent view over child counts.
-`supervision.progress.at` contributes to the 48-hour inactivity check,
-not the one-hour review deadline. Main includes other conversations' pending plans except those in the health
-space; Android keeps only local plans. Referenced message cards need no body to wait for Send (#51978).
+`supervision.progress.at` contributes to the 48-hour inactivity check, not the one-hour review deadline.
+The raw `parked` state suppresses a previous interruption even when the hold record is missing. The manager
+tray requires that record to treat the state as a current hold.
+
+The caller supplies the space IDs that Main must skip in other conversations' pending plans. An explicit
+`excluded_cross_chat_spaces: []` allows every space. Omitting the list preserves the older snapshot contract:
+only plans with no space or an empty space can cross conversations. Local plans are never excluded by space,
+and Android only lists local plans. Referenced message cards need no body to wait for Send (#51978).
 
 The C ABI returns an owned buffer (empty on failure). JNI `NativeBridge.projectEntries` returns an empty string
 on failure. `release-android` excludes both exports. HarmonyOS registers `coreProjectEntries` only when available;
@@ -330,7 +336,7 @@ and `--print-records` prints the validated raw records. Keep the complete generi
 `libpersona_core.so`, and checks that the header's declared functions have dynamic exports. The client replays the
 unchanged fixtures through every pure C projection: sort's `empty_list` and the three iOS-derived held cases (#9033),
 `persona_core_project_needs_you` for all 18 Agents cases, `persona_core_project_entries` for the 64 Assistant
-snapshots and 11 grouped trays, `persona_core_project_session_search` for 32 shared and two Web-specific result arrays,
+snapshots and 12 grouped trays, `persona_core_project_session_search` for 32 shared and two Web-specific result arrays,
 `persona_core_project_answer` and
 `persona_core_display_answer` for all 15 question + 9 recommendation cases (complete conditional expected objects,
 invalid page/option and the U+200B boundaries), `persona_core_project_stream_chunks` for all 21 complete

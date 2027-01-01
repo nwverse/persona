@@ -31,6 +31,11 @@ counts for each entry and the documented platform differences. Each client suppl
   (RFC 3339, for the 48-hour shelving line), and the hub's wire objects: `todos`, `sessions` (with `state` worked out),
   `interactions` (pending cards), `plans` (by id) and `feed` (the conversation's items). An optional `views` map carries
   hub view summaries by to-do id for the Apple fixture harness, which reads `views` apart from `TodoItem`.
+  For the two snapshots with named spaces, the caller sets `input.excluded_cross_chat_spaces` to `["health"]`.
+  This supplies the native projection with the existing Go, web and Apple policy. Those readers ignore the field
+  and apply their own filters. Only Main looks beyond its conversation, never on Android. An omitted list keeps
+  the old native behavior (only unscoped plans cross chats). An empty list lets every space cross. Neither
+  form hides a local plan.
 - `expected` lists row keys in order: `task:<todo id>`, `agent:<machine id>/<session id>`, `plan:<plan id>`,
   `message:<feed item id>`. `needs_you`: asking tasks and Agents first (oldest card first), then plans, then the tasks
   waiting for a decision (the To-dos page's rank, newest first), then message cards. `running`: tasks (the To-dos page's
@@ -67,7 +72,7 @@ counts for each entry and the documented platform differences. Each client suppl
 ## Replay the shared cases
 
 `cases.json` contains 64 full snapshots, including twelve source-derived boundaries from #51978. All readers
-use that file directly. `tray/cases.json` adds eleven manager tray tests. The native [ordered manifest](../../../native/app-core/tests/entries_manifest.json)
+use that file directly. `tray/cases.json` adds twelve manager tray tests. The native [ordered manifest](../../../native/app-core/tests/entries_manifest.json)
 contains names, not inputs or expected results. Apple uses the action bar's message state decision without
 local Inbox or Later overrides. Android applies `expected.android` before separating parked and verify rows.
 
@@ -89,7 +94,12 @@ activity count takes the larger of the reported and folded subagent counts, not 
 stays open for the supervisor unless a replacement is working or waiting, or the supervisor parked it.
 The earlier acceptance example is tray-only: Apple reads the raw bound session for task triage, not the manager's folded row.
 
-Rust also checks the acceptance, folded-child and inactivity rules over a bounded product of review states and verdicts,
+`tray/a_park_state_without_a_hold_suppresses_old_interruptions` checks both the owner decision and the
+supervised row's rank. The raw `parked` state suppresses a previous turn error even without a hold record.
+Go and web need the record to file the task under Parked, so both idle rows follow active work in the running
+tray. Android's local split can still park by state alone. Its `withTrayRunning` applies the manager's row order.
+
+Rust also checks plan scope, interruption order, acceptance, folded-child and inactivity rules over bounded combinations of review states and verdicts,
 Agent states, independent delivery, background-working and command-count flags, Seen receipts and times
 around the 24- and 48-hour thresholds.
 
@@ -121,8 +131,8 @@ Apple compares its own split without reading `tray`.
   - `fresh: true` marks a Finished row nobody has opened since it finished.
 - `shelved` (In progress only) lists the folded rows nobody worked on for 48 hours. They are never counted, but a
   counted step under a shelved parent counts as the parent's group.
-- `tray/cases.json` holds the manager tray cases, with `expected.tray` only: working children after an earlier
-  acceptance, steps under their parent, steps whose parent
+- `tray/cases.json` holds the manager tray cases, with `expected.tray` only: interruptions without a current hold,
+  working children after an earlier acceptance, steps under their parent, steps whose parent
   is missing, closed, parked or waiting for the owner, folding through a closed step, cycles, a stale parent, a parked
   task's idle steps, another conversation's own tasks, and a group with nothing started. It sits in a folder of its own
   so that Android's `FixtureReader`, which reads every JSON file in `entries/`, and Apple do not replay it until they

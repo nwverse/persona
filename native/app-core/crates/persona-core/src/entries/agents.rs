@@ -205,6 +205,16 @@ pub(super) struct Work {
     pub live: bool,
 }
 
+impl Todo {
+    // Even after the hold record is gone, the raw park state settles an old turn error. The tray
+    // separately uses review() to decide whether the task still belongs in Parked.
+    fn raw_parked(&self) -> bool {
+        self.supervision
+            .as_ref()
+            .is_some_and(|s| s.state == Some(ReviewState::Parked))
+    }
+}
+
 impl<'a> Agents<'a> {
     pub fn new(input: &'a Input, slots: &[Slot<'a>]) -> Self {
         let sessions: HashMap<_, _> = input.sessions.iter().map(|s| (s.key.pair(), s)).collect();
@@ -327,7 +337,7 @@ impl<'a> Agents<'a> {
         let live = activity.is_some() || active_turn;
         let status = if first_ask.is_some() || states.contains(&Status::NeedsYou) {
             Status::NeedsYou
-        } else if states.contains(&Status::Interrupted) && !active_turn && todo.review() != ReviewState::Parked {
+        } else if states.contains(&Status::Interrupted) && !active_turn && !todo.raw_parked() {
             Status::Interrupted
         } else if states.contains(&Status::UsageLimit) {
             Status::UsageLimit
@@ -350,5 +360,24 @@ impl<'a> Agents<'a> {
             active_agent: active_turn || background_working,
             live,
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stale_park_suppresses_the_interruption_without_holding_the_task() {
+    let suite: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../../../spec/fixtures/entries/tray/cases.json")).unwrap();
+    let case = suite["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "a_park_state_without_a_hold_suppresses_old_interruptions")
+        .unwrap();
+    let input: Input = serde_json::from_value(case["input"].clone()).unwrap();
+    let agents = Agents::new(&input, &input.slots());
+    for todo in &input.todos[..2] {
+        assert_eq!(todo.review(), ReviewState::Unknown);
+        assert_eq!(agents.work(todo).status, Status::FollowUp, "{}", todo.id);
     }
 }
