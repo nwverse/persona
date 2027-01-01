@@ -105,7 +105,7 @@ func (s *registrySession) credentialAllowed() bool {
 			return true
 		}
 		if Official.IsLegacy(m.Spec.String()) {
-			if canonical, err := ParseMarket(Official.Spec); err == nil && canonical.Kind == "github" &&
+			if canonical, err := ParseMarket(Official.Spec); err == nil && canonical.isGitHub() &&
 				strings.EqualFold(canonical.Owner, m.Spec.Owner) {
 				return strings.HasPrefix(s.ref.repository, strings.ToLower(canonical.Owner+"/"+canonical.Repo)+"/")
 			}

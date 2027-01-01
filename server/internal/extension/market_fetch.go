@@ -342,8 +342,8 @@ func (m *Market) VerifyKeys() []string {
 // example before the catalog branch is initialized). Any catalog bytes returned by Official.Spec are verified directly
 // without falling back, so a bad signature on the primary still quarantines the market.
 func (m *Market) fetchRaw(ctx context.Context) ([]byte, error) {
-	if m.Spec.Kind == "github" && Official.IsLegacy(m.Spec.String()) {
-		if canonical, err := ParseMarket(Official.Spec); err == nil && canonical.Kind == "github" &&
+	if m.Spec.isGitHub() && Official.IsLegacy(m.Spec.String()) {
+		if canonical, err := ParseMarket(Official.Spec); err == nil && canonical.isGitHub() &&
 			canonical.String() != m.Spec.String() {
 			primary := *m
 			primary.Spec = canonical

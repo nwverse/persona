@@ -76,7 +76,7 @@ func (o OfficialMarket) Is(spec string) bool {
 	}
 	for _, candidate := range o.allSpecs() {
 		want, err := ParseMarket(candidate)
-		if err != nil || want.Kind != "github" {
+		if err != nil || !want.isGitHub() {
 			continue
 		}
 		if matchesGitHubRepoSpec(got, want) {
@@ -87,7 +87,7 @@ func (o OfficialMarket) Is(spec string) bool {
 }
 
 func matchesGitHubRepoSpec(got, want MarketSpec) bool {
-	if got.Kind == "github" {
+	if got.isGitHub() {
 		return strings.EqualFold(got.Owner, want.Owner) && strings.EqualFold(got.Repo, want.Repo)
 	}
 	if got.Kind == "git" {
@@ -117,7 +117,7 @@ func (o OfficialMarket) matchesOfficialSpec(spec string) bool {
 	host := normalizeDNSName(u.Hostname())
 	for _, candidate := range o.allSpecs() {
 		want, err := ParseMarket(candidate)
-		if err != nil || want.Kind != "github" {
+		if err != nil || !want.isGitHub() {
 			continue
 		}
 		ownerRepo := func(i int) bool {
