@@ -135,7 +135,7 @@ Other points:
   systemd and self-bound ports keep their TCP backlogs. Existing clients reconnect after the planned shutdown.
   A failed check leaves the slot serving; a failed exec restarts it behind the old edge. Neither retries that file.
   A program that starts and then fails is the service manager's to restart, as at any other start.
-- Once the slot has exited for that replacement, the connections left get 250 ms (`handoffLinger`) together. Before,
+- Once the slot has exited for that replacement, the connections left get 100 ms (`handoffLinger`) together. Before,
   each had up to 5 seconds, so one client that lost its network without closing disconnected everybody for that long.
   The edge that is being replaced decides this, so the update that brings the change still has the old limit.
 - A manual `hub switch` alone does not reload the edge. A resident edge that predates the refresh request needs

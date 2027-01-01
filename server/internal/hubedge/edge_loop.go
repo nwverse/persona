@@ -30,7 +30,7 @@ const (
 	defaultConfirmWait  = 3 * time.Minute   // an update's new slot confirms it (updateConfirmIn: 2 minutes)
 	// handoffLinger is what the relays left get to finish once the slot has exited for the edge's replacement: what it
 	// wrote last reaches the client, and one that never closes its end does not hold up the others (halfCloseLinger).
-	handoffLinger   = 250 * time.Millisecond
+	handoffLinger   = 100 * time.Millisecond
 	maxWaiting      = 4096 // connections held at once (the socket unit's backlog)
 	maxFailedStarts = 5    // the active slot dying this many times in a row ends the edge (the service manager takes over)
 )
