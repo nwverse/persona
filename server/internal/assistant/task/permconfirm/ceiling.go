@@ -2,6 +2,7 @@ package permconfirm
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -202,8 +203,16 @@ func ChildDraft(machine string, parent proto.Session, launch assistantwire.Resol
 
 // CheckChildParams checks the final node request against current restrictions.
 // A cached session may veto the request but cannot supply a missing observation.
-func CheckChildParams(parent proto.Session, limit assistantwire.ResolvedLaunchWire, ro bool, r assistantwire.ResolvedLaunchWire, params map[string]any) error {
-	mode, _ := params["permission_mode"].(string)
+// namesMode is false for a launcher that cannot be given the admitted mode: its
+// request names none, and the admitted mode still decides what may start.
+func CheckChildParams(parent proto.Session, limit assistantwire.ResolvedLaunchWire, ro bool, roErr error, namesMode bool, r assistantwire.ResolvedLaunchWire, params map[string]any) error {
+	if roErr != nil {
+		return fmt.Errorf("cannot check whether the caller is read-only. Nothing was started: %w", roErr)
+	}
+	mode, named := params["permission_mode"].(string)
+	if !named && !namesMode {
+		mode = r.LegacyMode
+	}
 	if r.EnforcesReadonly() {
 		if params["enforce_readonly"] != true || mode != r.LegacyMode {
 			return errors.New("missing the required read-only guard")
