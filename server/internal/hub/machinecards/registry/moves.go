@@ -32,6 +32,11 @@ type MoveHost[M any] interface {
 	OwnerRoster() (assignment.Roster, bool)
 	MachineOwnerOrCarrier(m M) string
 	Logf(format string, args ...any)
+}
+
+// Admission checks and stages the entry while the registry holds the move
+// lock. Implementations must not start another entry or move transaction.
+type Admission interface {
 	MachineIDTaken(id string) bool
 	PrepareMachineAdd(mc *Entry) error
 	StageMachine(mc *Entry, by string, exists bool) error
@@ -128,19 +133,19 @@ func (s *service[M, C]) readOwnersMoving(ctx context.Context) error {
 
 // AddMachine checks ordinary additions against reservations in the same
 // transaction that publishes the entry.
-func (s *service[M, C]) AddMachine(mc *Entry, by string) error {
+func (s *service[M, C]) AddMachine(mc *Entry, by string, admission Admission) error {
 	s.devices.moving.Lock()
 	defer s.devices.moving.Unlock()
 	if s.ConfigEntry(mc.ID) == nil && s.ReservedOwner(mc.ID) != "" {
 		return ErrOwnershipReserved
 	}
-	return s.publishMachine(mc, by)
+	return s.publishMachine(mc, by, admission)
 }
 
-func (s *service[M, C]) publishMachine(mc *Entry, by string) error {
+func (s *service[M, C]) publishMachine(mc *Entry, by string, admission Admission) error {
 	h := s.moveHost()
 	exists := s.KnownEntry(mc.ID) != nil
-	if err := h.PrepareMachineAdd(mc); err != nil {
+	if err := admission.PrepareMachineAdd(mc); err != nil {
 		return err
 	}
 	target := cmp.Or(s.ReservedOwner(mc.ID), h.CarrierManager())
@@ -154,7 +159,7 @@ func (s *service[M, C]) publishMachine(mc *Entry, by string) error {
 		if err == nil {
 			h.Logf("%s: machine %q (%s) added to %s's own list", by, mc.ID, mc.Kind, target)
 			live := s.host.(LiveHost)
-			live.SetLeaving(mc.ID, false)
+			live.ClearLeaving(mc.ID)
 			// Re-send the pending mark now that the keeper record is visible.
 			live.DevicesConfigChanged()
 			return nil
@@ -163,7 +168,7 @@ func (s *service[M, C]) publishMachine(mc *Entry, by string) error {
 			return err
 		}
 	}
-	if err := h.StageMachine(mc, by, exists); err != nil {
+	if err := admission.StageMachine(mc, by, exists); err != nil {
 		return err
 	}
 	s.AddMachineLive(*mc)
@@ -172,7 +177,7 @@ func (s *service[M, C]) publishMachine(mc *Entry, by string) error {
 
 // AddMachineTo durably reserves a dedicated/manager-owned machine before its
 // entry can become visible to any manager.
-func (s *service[M, C]) AddMachineTo(ctx context.Context, mc *Entry, owner, by string) error {
+func (s *service[M, C]) AddMachineTo(ctx context.Context, mc *Entry, owner, by string, admission Admission) error {
 	h := s.moveHost()
 	if owner == "" || owner == h.CarrierManager() {
 		return ErrInvalidManager
@@ -195,10 +200,10 @@ func (s *service[M, C]) AddMachineTo(ctx context.Context, mc *Entry, owner, by s
 	if err := s.readOwnersMoving(ctx); err != nil {
 		return err
 	}
-	if h.MachineIDTaken(mc.ID) {
+	if admission.MachineIDTaken(mc.ID) {
 		return ErrMachineExists
 	}
-	return d.owners.ReserveAndPublish(ctx, store, mc.ID, owner, func() error { return s.publishMachine(mc, by) })
+	return d.owners.ReserveAndPublish(ctx, store, mc.ID, owner, func() error { return s.publishMachine(mc, by, admission) })
 }
 
 // releaseDedicatedMachineMoving persists removal before Hub revokes the manager

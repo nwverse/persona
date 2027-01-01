@@ -41,7 +41,7 @@ import (
 func (s *Service) judgeOwnerResponse(ctx context.Context, r ledger.Ref) (*ledger.Write, bool) {
 	ctx, cancel := context.WithTimeout(ctx, settleTimeout)
 	defer cancel()
-	allowed, visibilityErr := s.inboxRefModelAllowed(ctx, r)
+	allowed, visibilityErr := s.inboxAccess().RefAllowed(ctx, r)
 	if visibilityErr != nil {
 		s.logf("inbox: judging the owner's response on %s: %v; again on the next pass", r.ID(), visibilityErr)
 		s.inbox.sources.JudgeAgain(r.ID())

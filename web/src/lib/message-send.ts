@@ -1,8 +1,9 @@
 import { onConversationDeleted } from "./conversation-deleted";
 // Per-message transport feedback. It never changes session state, list ordering or counts.
 import { useSyncExternalStore } from "react";
-import { credentialOwner, getToken, onCredentialChange, sessionPath } from "./api";
+import { ApiError, credentialOwner, getToken, onCredentialChange, sessionPath } from "./api";
 import { BASE } from "./base";
+import type { WriteEvidenceSnapshot } from "./delayed-write-guard";
 import { activityOf } from "./format";
 import { MANAGER_HEADER, managerHeaderFor, onManagerChoice, shownManager } from "./manager-choice";
 import type { Item, Session } from "./types";
@@ -21,10 +22,11 @@ let deps: Pick<FeedbackDeps, "getSession" | "send" | "receiptsAllowed" | "watchC
 
 export type SendFeedback = "sending" | "processing" | "unknown" | "";
 type Phase = "sending" | "processing" | "delivered" | "failed" | "unknown";
+type HubReceiptState = "processing" | "delivered" | "failed" | "unknown";
 interface Flight {
-  mid: string; sid: string; id: string; scope: string; phase: Phase; feedback: SendFeedback;
-  at?: string; echoed?: boolean; tied?: boolean; queuedAccepted?: boolean; settled?: boolean; stopped?: boolean; handoff?: boolean; retry?: boolean; retired?: boolean; text?: string; hasImages?: boolean;
-  since?: string; state?: string; failure?: string; work?: string; baseSeq?: number; queued: string[]; timer?: ReturnType<typeof setTimeout>;
+  mid: string; sid: string; id: string; scope: string; token: string; phase: Phase; feedback: SendFeedback;
+  at?: string; receipt?: HubReceiptState; echoed?: boolean; tied?: boolean; withdrawn?: boolean; queuedAccepted?: boolean; settled?: boolean; stopped?: boolean; handoff?: boolean; retry?: boolean; retired?: boolean; text?: string; hasImages?: boolean;
+  since?: string; state?: string; failure?: string; work?: string; baseSeq?: number; queued: string[]; baseline?: Session; timer?: ReturnType<typeof setTimeout>;
 }
 const observed = new Map<string, { scope: string; mid: string; sid: string; seq: number; done: boolean; wentIn?: boolean }>();
 const pages = new Map<string, { scope: string; seq: number }>();
@@ -49,6 +51,16 @@ function listenOwners() {
 }
 const key = (mid: string, sid: string, id: string) => JSON.stringify([mid, sid, id]);
 const scope = () => JSON.stringify([globalThis.location?.origin, BASE, credentialOwner(), shownManager(), managerGeneration]);
+/** Current originating owner and manager-generation scope for delayed-write guards. */
+export function currentSendScope(): string {
+  listenOwners();
+  return scope();
+}
+/** Single lazy-load entry for delayed-write stop/receipt guards, reusing the on-demand receipt chunk. */
+export const loadDelayedWriteGuard = () => import("./outbox-receipts");
+/** Fail-closed uncertain-delivery outcome when a delayed write stops without a definitive refusal. */
+export const unknownWriteError = (err?: unknown) =>
+  new ApiError(err instanceof ApiError ? err.status : 502, "", { delivered: "unknown", retryable: false });
 function scopedObservation(k: string, owner = scope()) {
   const item = observed.get(k);
   return item?.scope === owner ? item : undefined;
@@ -72,15 +84,15 @@ function wait(e: Flight) {
     publish();
   }, 60_000);
 }
-function create(mid: string, sid: string, id: string, old = flights.get(key(mid, sid, id))) {
+function create(mid: string, sid: string, id: string, old = flights.get(key(mid, sid, id)), session?: Session) {
   if (old) clearTimeout(old.timer);
   if (flights.size >= 256) {
     const first = flights.values().next().value!;
     clearTimeout(first.timer);
     flights.delete(key(first.mid, first.sid, first.id));
   }
-  const row = deps.getSession(mid, sid);
-  const e: Flight = { mid, sid, id, scope: scope(), phase: "sending", feedback: "sending", since: row?.state_since, state: row && activityOf(row), queued: row?.queued ?? [], failure: row?.failure_reason, at: old?.at, retry: Boolean(old) };
+  const row = session ?? deps.getSession(mid, sid);
+  const e: Flight = { mid, sid, id, scope: scope(), token: getToken(), phase: "sending", feedback: "sending", since: row?.state_since, state: row && activityOf(row), queued: row?.queued ? [...row.queued] : [], failure: row?.failure_reason, at: old?.at, retry: Boolean(old), baseline: row };
   const page = pages.get(key(mid, sid, ""));
   e.baseSeq = page?.scope === e.scope ? page.seq : undefined;
   e.work = row?.work?.phase;
@@ -97,11 +109,11 @@ const started = new Set<(mid: string, sid: string, id: string) => void>();
  *  of one changes. */
 export function onMessageSend(start: (mid: string, sid: string, id: string) => void, change: () => void) { started.add(start); listeners.add(change); }
 /** Capture the request owner before queuing, so quiet retries cannot move to another login or manager. */
-export function beginMessageSend(mid: string, sid: string, id: string, text?: string, opts?: { hasImages?: boolean }) {
+export function beginMessageSend(mid: string, sid: string, id: string, text?: string, opts?: { hasImages?: boolean; session?: Session }) {
   listenOwners();
   const k = key(mid, sid, id), previous = requests.get(k) ?? flights.get(k);
   if (previous) previous.retired = true;
-  const e = create(mid, sid, id, flights.get(k) ?? previous);
+  const e = create(mid, sid, id, flights.get(k) ?? previous, opts?.session);
   requests.set(k, e);
   e.text = text;
   e.hasImages = Boolean(opts?.hasImages);
@@ -111,7 +123,14 @@ export function beginMessageSend(mid: string, sid: string, id: string, text?: st
   reconcile(e, true); // the target must be subscribed before POST, including sends from another page
   const manager = managerHeaderFor(sessionPath(mid, sid));
   let pending = true;
-  const isCurrent = () => pending && owned(e);
+  const alive = () => owned(e) && getToken() === e.token;
+  const isCurrent = () => pending && alive();
+  const snap = (requirePending: boolean): WriteEvidenceSnapshot => ({
+    flight: e,
+    alive: requirePending ? isCurrent() : alive(),
+    obsDone: Boolean(scopedObservation(k, e.scope)?.done),
+    end: () => end(e),
+  });
   return {
     current: isCurrent,
     echoed: () => Boolean(e.echoed),
@@ -120,10 +139,19 @@ export function beginMessageSend(mid: string, sid: string, id: string, text?: st
     settled: () => Boolean(e.tied),
     /** Another assistant or account was chosen while it was open: this page does not hear how it ends. Not one ended
      *  here (taken out of the queue). */
-    unheard: () => pending && !e.retired && e.scope !== scope(),
+    unheard: () => pending && !e.retired && !alive(),
     queued: () => Boolean(e.queuedAccepted),
     accepted: () => Boolean(e.echoed || e.queuedAccepted),
-    request: { token: getToken(), tokenOwner: credentialOwner(), isAuthContextCurrent: isCurrent, headers: manager ? { [MANAGER_HEADER]: manager, ...SEND_HEADERS } : SEND_HEADERS },
+    hasReceipt: () => Boolean(e.receipt),
+    /** Recheck owner, manager generation, session, receipt and stop state immediately before any backoff retry. */
+    recheckRetry: (lastError: unknown, session?: Session, entryOk = true): Promise<unknown> =>
+      loadDelayedWriteGuard().then(
+        (m) => m.retryGuardResult(snap(true), session ?? deps.getSession(mid, sid), lastError, entryOk),
+        () => unknownWriteError(lastError),
+      ),
+    /** Captures owner, manager generation, receipt, and stop evidence for async wait rechecks. */
+    snapshot: () => snap(false),
+    request: { token: e.token, tokenOwner: credentialOwner(), isAuthContextCurrent: isCurrent, headers: manager ? { [MANAGER_HEADER]: manager, ...SEND_HEADERS } : SEND_HEADERS },
     finish(phase?: "delivered" | "queued" | "failed" | "unknown") {
       pending = false;
       if (requests.get(k) === e) requests.delete(k);
@@ -156,14 +184,17 @@ export function receiveMessageSend(msg: Record<string, unknown>) {
   if (!at.endsWith("Z") || timeNs(at) === null || !["processing", "delivered", "failed", "unknown"].includes(String(state))) return;
   const time = `${at.slice(0, 19)}.${at.slice(20, -1).padEnd(9, "0")}Z`;
   listenOwners();
-  if (scopedObservation(key(mid, sid, id))?.done) return;
-  let e = flights.get(key(mid, sid, id));
+  const k = key(mid, sid, id);
+  if (scopedObservation(k)?.done) return;
+  let e = requests.get(k) ?? flights.get(k);
   // Another subscribed client has no local draft. Only processing can open its short-lived feedback line.
   if (!e && state === "processing") e = create(mid, sid, id);
-  if (!e || !current(e) || e.echoed || e.settled || (e.at && time <= e.at)) return;
-  if (e.phase === "delivered" || e.phase === "failed" || e.phase === "unknown") return;
+  if (!e || !owned(e) || (e.at && time <= e.at)) return;
   // A same-id retry must see its new processing receipt before an old terminal frame may apply.
   if (e.retry && e.phase === "sending" && state !== "processing") return;
+  e.receipt = state as HubReceiptState;
+  if (!current(e) || e.echoed || e.settled) return;
+  if (e.phase === "delivered" || e.phase === "failed" || e.phase === "unknown") return;
   e.at = time;
   e.phase = state as Phase;
   if (state === "failed") end(e);
@@ -242,6 +273,7 @@ export function settleMessageWithdrawn(mid: string, sid: string, ids: readonly s
   const settle = (e: Flight) => {
     if (e.mid !== mid || e.sid !== sid || !owned(e) || !wanted.has(e.id.toLowerCase())) return;
     e.tied = true;
+    e.withdrawn = true;
     if (e.settled && e.stopped && !e.feedback && !e.handoff) return;
     e.echoed = true;
     e.handoff = false;
@@ -352,7 +384,8 @@ export function observeMessageItems(mid: string, sid: string, items: Item[]) {
     const over = Boolean(item.queued || item.withdrawn);
     observed.set(id, { scope: owner, mid, sid, seq: known ? Math.min(known.seq, item.seq) : item.seq, done: known?.done || over || assistant > item.seq,
       wentIn: item.withdrawn ? false : known?.wentIn || !item.queued || assistant > item.seq || undefined }); // undefined: queued, no work after it yet
-    settleMessageEcho(mid, sid, item.client_msg_id, over);
+    if (item.withdrawn) settleMessageWithdrawn(mid, sid, [item.client_msg_id]);
+    else settleMessageEcho(mid, sid, item.client_msg_id, over);
   }
   for (const known of observed.values()) if (known.scope === owner && known.mid === mid && known.sid === sid && assistant > known.seq) { known.done = true; known.wentIn ??= known.seq > 0; }
   while (observed.size > 256) observed.delete(observed.keys().next().value!);

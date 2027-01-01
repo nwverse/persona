@@ -2,7 +2,6 @@ package hub
 
 import (
 	"context"
-	"crypto/subtle"
 	"crypto/tls"
 	"errors"
 	"maps"
@@ -249,8 +248,8 @@ func (h *Hub) memberForward(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if h.isWebBundleOwnerRoute(r) {
-			refuseWebBundleOwner(w)
+		if httpauth.IsWebBundleOwnerRoute(h.apiMux, r) {
+			httpauth.RefuseWebBundleOwner(w)
 			return
 		}
 		if isShareClaimRoute(r) {
@@ -577,8 +576,7 @@ func (h *Hub) peerAdminDeps() federation.AdminDeps {
 		WriteMeshSummary: func(w http.ResponseWriter) { writeJSON(w, h.meshSummary()) },
 		Routes:           func() federation.MeshRoutes { return h.peerComponent().MeshRoutes() },
 		CLIAuthorized: func(r *http.Request) bool {
-			tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			return remoteIP(r).IsLoopback() && tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(h.cfg.Token)) == 1
+			return httpauth.RelayLocalOwner(r, h.cfg.Token, remoteIP(r).IsLoopback())
 		},
 		RegisterCLI: func(mux *http.ServeMux) {
 			httpauth.RegisterDRRoutes(mux, h.drHandlerDeps)
@@ -623,7 +621,7 @@ func (h *Hub) peerCLIRoutes(open *http.ServeMux) {
 // indexPeerMachines records this hub's current machines for the federation peer-count projection.
 func (h *Hub) indexPeerMachines(idx *peercount.Index) {
 	for _, m := range h.reg().MachinesNow() {
-		if !h.machineLeaving(m.cfg.ID) {
+		if !h.trust.Leaving(m.cfg.ID) {
 			m.mu.Lock()
 			idx.Record(m.derived, m.paths)
 			m.mu.Unlock()

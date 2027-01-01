@@ -18,8 +18,12 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/echomatch"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -36,9 +40,9 @@ var pastePlaceholder = lazyre.New(`^\s*(?:\[Image #\d+\]\s*)*\[Pasted text #\d+`
 type claudeSend struct{ paneSend }
 
 // send puts the message into the running Claude of pane, after the switch it carries out.
-func (c claudeSend) send(ctx context.Context, pane string) error {
+func (c claudeSend) Send(ctx context.Context, pane string) error {
 	n, id, opts := c.n, c.id, c.opts
-	ps, handled, err := n.engineSwitchFirst(ctx, id, pane, c.kind, c.msg, opts)
+	ps, handled, err := termflow.SwitchFirst(n.switchingFor(opts), ctx, id, pane, c.kind, c.msg, opts)
 	if handled {
 		return err
 	}
@@ -46,9 +50,9 @@ func (c claudeSend) send(ctx context.Context, pane string) error {
 		n.leaveLimitQuestion(ctx, id, pane) // the switch moves it off its usage limit: Claude Code's question about it goes
 	}
 	if host.ParsePane(pane).Kind == host.Tmux && ownerDeliveryOf(ctx) != nil {
-		opts.readBox = true // never send an outside owner's go-ahead into an unseen dialog (#5965)
+		opts.ReadBox = true // never send an outside owner's go-ahead into an unseen dialog (#5965)
 	}
-	if err := n.enterPane(ctx, id, pane, c.kind, opts); err != nil {
+	if err := n.terminalInput().Enter(ctx, id, pane, n.cli(c.kind), n, opts); err != nil {
 		return err
 	}
 	switched := false
@@ -68,7 +72,7 @@ func (c claudeSend) send(ctx context.Context, pane string) error {
 	}
 	// A restarted Claude may have come up behind a dialog: the text would answer it.
 	if switched {
-		if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{}); err != nil {
+		if err := n.terminalInput().Check(ctx, pane, n.cli("claude"), inputwire.SendOptions{}); err != nil {
 			return err
 		}
 	}
@@ -84,7 +88,7 @@ func (c claudeSend) deliver(ctx context.Context, pane string) error {
 	if n.modelQueuePane(id, pane, "claude") && n.state.Loaded(ctx) == nil {
 		if modelErr := n.terminalEdits().ApplyQueuedModelLocked(ctx, id); modelErr != nil {
 			// A command whose delivery was uncertain may still be in the box.
-			if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{readBox: true}); err != nil {
+			if err := n.terminalInput().Check(ctx, pane, n.cli("claude"), inputwire.SendOptions{ReadBox: true}); err != nil {
 				return err
 			}
 		}
@@ -97,7 +101,7 @@ func (c claudeSend) deliver(ctx context.Context, pane string) error {
 	// ultracode_note says), the message is sent: only a command that may still sit in the input box is not typed
 	// over.
 	if typed, err := n.ultraSwitches().Apply(ctx, id, pane); typed && err != nil {
-		if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{readBox: true}); err != nil {
+		if err := n.terminalInput().Check(ctx, pane, n.cli("claude"), inputwire.SendOptions{ReadBox: true}); err != nil {
 			return err
 		}
 	}
@@ -111,7 +115,7 @@ func (c claudeSend) deliver(ctx context.Context, pane string) error {
 	hasHandoff := false
 	if held, claim, ok := n.state.PendingHandoff(id); ok {
 		handoff, handoffClaim, hasHandoff = held, claim, true
-		if a, _ := n.agent(id); a.AgentStatus == proto.StatusWorking || n.promptedSince(id, handoff.At) {
+		if a, _ := n.agent(id); a.AgentStatus == proto.StatusWorking || n.PromptedSince(id, handoff.At) {
 			n.logf("session %s: its pending handoff is dropped: the session got a message since", id)
 			n.state.ConsumeHandoff(id, &handoffClaim)
 			hasHandoff = false
@@ -119,7 +123,7 @@ func (c claudeSend) deliver(ctx context.Context, pane string) error {
 			text = modelswitch.HandoffMessage(handoff.Text, handoff.From, handoff.To, handoff.Model, handoff.Resumed, text)
 		}
 	}
-	text, err := n.withSkillsAndImages(ctx, id, text, c.msg, c.skills)
+	text, err := termflow.WithSkillsAndImages(n, ctx, id, text, c.msg, c.skills)
 	if err != nil {
 		return err
 	}
@@ -130,21 +134,21 @@ func (c claudeSend) deliver(ctx context.Context, pane string) error {
 	err = claude.Type(ctx, pane, text, n.claudePane(watch), n.claudeTiming)
 	var dialog *claude.DialogOnScreen
 	if errors.As(err, &dialog) {
-		err = dialogRefusal(dialog.Plain)
+		err = termflow.DialogRefusal(dialog.Plain)
 		log.Printf("send %s: the host refused it, nothing typed: %v", id, err)
 		return err
 	}
-	if err := n.promptFailed(id, pane, err); err != nil {
+	if err := n.terminalInput().PromptFailed(id, pane, err); err != nil {
 		return err
 	}
-	n.promptTyped(ctx, id, pane, text, true)
+	n.terminalInput().PromptTyped(ctx, id, pane, text, true)
 	confirmed, err := n.afterPrompt(ctx, id, pane, text, typedAt, watch)
 	if owner := ownerDeliveryOf(ctx); owner != nil && host.ParsePane(pane).Kind == host.Tmux {
 		if err == nil && !confirmed {
-			err = uncertain(errors.New("消息已经打进电脑上的 tmux，但会话记录里没有看到它：先在电脑上看一眼再决定要不要重发。"))
+			err = sessionexec.Uncertain(errors.New("消息已经打进电脑上的 tmux，但会话记录里没有看到它：先在电脑上看一眼再决定要不要重发。"))
 		}
 		if err == nil {
-			owner.as, owner.reason = deliveredUserInput, "" // typed and confirmed in the outside Claude's tmux pane (#5965)
+			owner.as, owner.reason = peer.DeliveredUserInput, "" // typed and confirmed in the outside Claude's tmux pane (#5965)
 		}
 	}
 	if hasHandoff && err == nil {
@@ -158,32 +162,32 @@ func (c claudeSend) deliver(ctx context.Context, pane string) error {
 func (n *Node) claudePane(watch *promptWatch) claude.PaneSendPorts {
 	return claude.PaneSendPorts{
 		Prompt: func(ctx context.Context, pane, text string) error {
-			if n.typesInto(pane) && n.waitsForInput(n.paneCaller(pane)) { // a question that came up while the screen was read
-				return refusal(screen.DialogOpen, dialogMessage, nil)
+			if n.paneIO().TypesInto(pane) && n.WaitsForInput(n.PaneCaller(pane)) { // a question that came up while the screen was read
+				return sessionexec.Refusal(screen.DialogOpen, termflow.DialogMessage, nil)
 			}
-			return n.prompt(ctx, pane, text)
+			return n.terminalInput().Prompt(ctx, pane, text)
 		},
 		ReadPlainScreen: func(ctx context.Context, pane string) (string, error) {
 			return n.readPane(ctx, pane, "visible", 60)
 		},
 		ReadScreen: func(ctx context.Context, pane string) (string, error) {
-			s, err := n.readPaneANSI(ctx, pane, "visible", 60)
+			s, err := n.ReadPaneANSI(ctx, pane, "visible", 60)
 			if errors.Is(err, herdr.ErrTruncated) {
 				// A pane herdr cannot send whole even without colors: its bottom rows, which hold the box (#6308).
 				if b, _, readErr := n.bottomRead(ctx, pane); b != "" {
 					return b, nil
-				} else if errors.Is(readErr, errTerminalFinished) {
+				} else if errors.Is(readErr, host.ErrTerminalFinished) {
 					return s, readErr
 				}
 			}
 			return s, err
 		},
-		SendKeys: n.sendKeys,
+		SendKeys: n.paneIO().SendKeys,
 		Stuck: func(box, prompted string) bool {
 			watch.noteBox(box, prompted)
 			return claude.PendingPrompt(box, prompted)
 		},
-		WatchTook: watch.took, WatchUsable: watch.usable,
+		WatchTook: watch.took, WatchUsable: watch.Usable,
 		Logf: n.logf,
 	}
 }
@@ -213,31 +217,31 @@ func (n *Node) afterPrompt(ctx context.Context, id, pane, text string, typedAt t
 		if !w.took() {
 			return false
 		}
-		if !w.lost && w.enqueued != "" && n.transcriptPath(id) == w.path {
+		if !w.lost && w.enqueued != "" && n.TranscriptPath(id) == w.path {
 			anchor := peer.TranscriptAnchor{Path: w.path, Offset: w.start, Identity: w.identity}
 			obs := peer.ObserveTranscriptFileContext(ctx, anchor, func(offset int64, content string) bool {
 				return offset == w.enqueueOff && content == w.enqueueRaw
 			}, nil)
 			if claude.VerifyTerminalEnqueueLive(obs, text, w.ownedBox.Box()) {
-				markSendQueued(ctx)
+				sessionexec.MarkQueued(ctx, false)
 			}
 		}
 		return true
 	}
 	finished := func(err error) (bool, error) {
-		n.refreshFinishedHerdrPane(pane)
+		n.RefreshPaneAfterExit(pane, true)
 		if confirmed(watch) {
 			return true, nil
 		}
-		return false, uncertain(err)
+		return false, sessionexec.Uncertain(err)
 	}
 	for try := 1; ; try++ {
 		s, err := claude.Confirm(ctx, pane, text, typedAt, n.claudePane(watch), n.claudeTiming)
-		if errors.Is(err, errTerminalFinished) {
+		if errors.Is(err, host.ErrTerminalFinished) {
 			return finished(err)
 		}
 		if errors.Is(err, claude.ErrStuckInBox) {
-			return false, uncertain(errors.New(stuckPromptMessage))
+			return false, sessionexec.Uncertain(errors.New(stuckPromptMessage))
 		}
 		if err != nil {
 			return false, err
@@ -252,26 +256,26 @@ func (n *Node) afterPrompt(ctx context.Context, id, pane, text string, typedAt t
 			n.logger.Printf("a guide opened in %s as a message was submitted, declining it: %s", pane, head)
 		}
 		if err := n.declineGuide(ctx, pane); err != nil {
-			if errors.Is(err, errTerminalFinished) {
+			if errors.Is(err, host.ErrTerminalFinished) {
 				return finished(err)
 			}
-			return false, uncertain(fmt.Errorf(guideStuckMessage, clipDialog(head, 120)))
+			return false, sessionexec.Uncertain(fmt.Errorf(guideStuckMessage, termflow.ClipDialog(head, 120)))
 		}
 		if confirmed(watch) {
 			return true, nil // it went in before the guide opened
 		}
-		if n.transcriptPath(id) == "" || try == guideTries {
-			return false, uncertain(fmt.Errorf(guideLostMessage, clipDialog(head, 120)))
+		if n.TranscriptPath(id) == "" || try == guideTries {
+			return false, sessionexec.Uncertain(fmt.Errorf(guideLostMessage, termflow.ClipDialog(head, 120)))
 		}
-		s, err = n.readPaneANSI(ctx, pane, "visible", 60)
-		if errors.Is(err, errTerminalFinished) {
+		s, err = n.ReadPaneANSI(ctx, pane, "visible", 60)
+		if errors.Is(err, host.ErrTerminalFinished) {
 			return finished(err)
 		}
 		if err != nil {
-			return false, uncertain(fmt.Errorf(guideLostMessage, clipDialog(head, 120)))
+			return false, sessionexec.Uncertain(fmt.Errorf(guideLostMessage, termflow.ClipDialog(head, 120)))
 		}
 		if code, _ := screen.CheckClaude(s); code != "" {
-			return false, uncertain(fmt.Errorf(guideLostMessage, clipDialog(head, 120))) // the box is not empty: not typed again
+			return false, sessionexec.Uncertain(fmt.Errorf(guideLostMessage, termflow.ClipDialog(head, 120))) // the box is not empty: not typed again
 		}
 		if n.logger != nil {
 			n.logger.Printf("the message did not reach the transcript of %s, typing it again", id)
@@ -280,18 +284,18 @@ func (n *Node) afterPrompt(ctx context.Context, id, pane, text string, typedAt t
 		watch = n.watchPrompt(id, text)
 		typedAt = time.Now()
 		if err := n.promptClaude(ctx, pane, text); err != nil {
-			n.reconcilePromptFailure(pane, err)
+			n.terminalInput().ReconcilePromptFailure(pane, err)
 			// Attempt 1 was already typed into the pane, so never return delivered=none on a retry failure. Only when
-			// the retry is proven to have typed nothing (deliveryRefusal) can a late transcript record on the original
+			// the retry is proven to have typed nothing (termflow.Botmux(botmuxRejection).Refusal) can a late transcript record on the original
 			// watch confirm delivery without hiding a possible duplicate paste from the retry.
-			if r := deliveryRefusal(err); r != nil {
+			if r := termflow.Botmux(botmuxRejection).Refusal(err); r != nil {
 				if confirmed(priorWatch) {
 					return true, nil
 				}
-				dialog := clipDialog(head, 120)
-				retryCode := rpcCode(r)
+				dialog := termflow.ClipDialog(head, 120)
+				retryCode := runtimeextras.RPCCode(r)
 				data, _ := json.Marshal(map[string]any{
-					"delivered":  deliveredUnknown,
+					"delivered":  sessionexec.DeliveredUnknown,
 					"reason":     "guide_retry_refused",
 					"dialog":     dialog,
 					"retry_code": retryCode,
@@ -302,7 +306,7 @@ func (n *Node) afterPrompt(ctx context.Context, id, pane, text string, typedAt t
 					Data:    data,
 				}
 			}
-			return false, uncertain(err)
+			return false, sessionexec.Uncertain(err)
 		}
 		n.execution().Input().Typed(pane, text)
 	}
@@ -335,14 +339,14 @@ type promptWatch struct {
 }
 
 // usable: the watch can still tell (not nil, its file not written anew).
-func (w *promptWatch) usable() bool { return w != nil && !w.lost }
+func (w *promptWatch) Usable() bool { return w != nil && !w.lost }
 
 // watchPrompt starts watching id's transcript for text, nil when there is none to watch or the text is local input.
 func (n *Node) watchPrompt(id, text string) *promptWatch {
 	if claude.IsLocalInput(text) {
 		return nil
 	}
-	p := n.transcriptPath(id)
+	p := n.TranscriptPath(id)
 	if p == "" {
 		return nil
 	}
@@ -465,10 +469,10 @@ func (w *promptWatch) isPrompt(line []byte, lineOff int64) bool {
 // declineGuide presses Esc once on the guide at the bottom of pane and waits up to noticeSettle for it to go; an
 // error when it is still there (Esc is not pressed again) or the screen cannot be read.
 func (n *Node) declineGuide(ctx context.Context, pane string) error {
-	if err := n.sendKeys(ctx, pane, screen.GuideKeys...); err != nil {
+	if err := n.paneIO().SendKeys(ctx, pane, screen.GuideKeys...); err != nil {
 		return err
 	}
-	n.forgetDialog(pane)
+	n.ForgetDialog(pane)
 	for end := time.Now().Add(noticeSettle); ; {
 		time.Sleep(noticeSettle / 10)
 		s, err := n.dialogScreen(ctx, pane)
@@ -488,3 +492,47 @@ var (
 	imageChip    = lazyre.New(`\[Image #\d+\]`)
 	attachedNote = lazyre.New(`(?s)<attached_images>.*?</attached_images>`)
 )
+
+// withOwnerRoute adds how the owner's message went (delivered_as, relay_reason) to a send's coded error, as a send that
+// went says them in its answer: a message the inbox read and the session did not take still says why it went through
+// the inbox (an outdated plugin, none), so the app can say what would have delivered it. Other errors are as they are.
+func withOwnerRoute(err error, owner *ownerDelivery) error {
+	var re *rpc.Error
+	if owner == nil || owner.as == "" || !errors.As(err, &re) || re.Code == "" {
+		return err
+	}
+	data := map[string]any{}
+	if len(re.Data) > 0 && json.Unmarshal(re.Data, &data) != nil {
+		return err
+	}
+	data["delivered_as"] = owner.as
+	if owner.reason != "" {
+		data["relay_reason"] = owner.reason
+	}
+	b, merr := json.Marshal(data)
+	if merr != nil {
+		return err
+	}
+	out := *re
+	out.Data = b
+	return &out
+}
+
+// ownerDelivery is where the send says how the owner's message went in (a tmux pane, the plugin or the inbox), for
+// session.send's answer.
+type ownerDelivery struct{ as, reason string }
+
+type ownerDeliveryKey struct{}
+
+// withOwnerDelivery marks a send as the owner's own message (owner_input): an outside Claude's tmux pane takes it as
+// terminal input; without a pane, sendOutside may hand it to the plugin.
+func withOwnerDelivery(ctx context.Context) (context.Context, *ownerDelivery) {
+	d := new(ownerDelivery)
+	return context.WithValue(ctx, ownerDeliveryKey{}, d), d
+}
+
+// ownerDeliveryOf is the send's ownerDelivery, nil for a message that is not the owner's own.
+func ownerDeliveryOf(ctx context.Context) *ownerDelivery {
+	d, _ := ctx.Value(ownerDeliveryKey{}).(*ownerDelivery)
+	return d
+}

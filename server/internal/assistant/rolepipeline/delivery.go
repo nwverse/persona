@@ -273,6 +273,7 @@ func FinishDelivery(ctx context.Context, h DeliveryHost, op *assistantwire.RoleS
 		return ErrConflict
 	}
 	target := p.Delivery.Target
+	target.ReadonlyMode = op.Target.ReadonlyMode // what the start settled on, not what was planned
 	p.Delivery = nil
 	if settled(p) {
 		if target.SessionID == "" && session != "" && session != op.Previous {

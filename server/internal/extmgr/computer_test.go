@@ -594,10 +594,10 @@ func TestSkydiveHostBatchUnknownMachineReturnsTypedError(t *testing.T) {
 	}
 }
 
-func nativeComputerMac(t *testing.T, h *Manager, id, failCode string) (*Machine, func() []computerCallSeen) {
+func nativeComputerMac(t *testing.T, h *Manager, id, failCode string, screens ...*proto.PersonaControlScreen) (*Machine, func() []computerCallSeen) {
 	var mu sync.Mutex
 	var calls []computerCallSeen
-	info := proto.NodeInfo{Protocol: nodeproto.Version, OS: "darwin", Capabilities: []string{nodeproto.PersonaControlV1, nodeproto.PersonaControlTreeV1, nodeproto.PersonaHIDArbiterV1, nodeproto.PersonaBatchV1}}
+	info := proto.NodeInfo{Protocol: nodeproto.Version, OS: "darwin", Capabilities: []string{nodeproto.PersonaControlV1, nodeproto.PersonaControlTreeV1, nodeproto.PersonaHIDArbiterV1, nodeproto.PersonaBatchV1, nodeproto.PersonaNativeWriteV2}}
 	m := attachFakeNode(t, h, id, info, func(_ context.Context, method string, params json.RawMessage) (any, error) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -609,10 +609,15 @@ func nativeComputerMac(t *testing.T, h *Manager, id, failCode string) (*Machine,
 			_ = json.Unmarshal(params, &c)
 			calls = append(calls, c)
 			switch c.Tool {
+			case "screen":
+				if len(screens) > 0 && screens[0] != nil {
+					return rawNative(proto.PersonaControlResult{OK: true, Op: c.Tool, Screen: screens[0]}), nil
+				}
+				return rawNative(proto.PersonaControlResult{OK: true, Op: c.Tool, Screen: &proto.PersonaControlScreen{Apps: []proto.PersonaControlScreenApp{{Name: "Example App", Bundle: "com.example.app", PID: 42, Running: true, Active: true}}, Windows: []proto.PersonaControlScreenWindow{}}}), nil
 			case "open_lease":
 				return rawNative(proto.PersonaControlResult{OK: true, Op: c.Tool, LeaseEpoch: 5, ApprovalRevision: 1}), nil
 			case "tree":
-				return rawNative(proto.PersonaControlResult{OK: true, Op: c.Tool, Tree: &proto.PersonaControlTree{App: "Example App", Revision: 9}}), nil
+				return rawNative(proto.PersonaControlResult{OK: true, Op: c.Tool, Tree: &proto.PersonaControlTree{App: "Example App", Revision: 9, Window: &proto.PersonaControlWindow{X: 100, Y: 50, Width: 800, Height: 600, Scale: 2}}}), nil
 			case "batch":
 				if failCode != "" {
 					return rawNative(proto.PersonaControlResult{OK: false, Op: c.Tool, Code: failCode, Reason: "refused by node"}), nil
@@ -637,10 +642,10 @@ func rawNative(v proto.PersonaControlResult) proto.ComputerResult {
 	return proto.ComputerResult{Output: b}
 }
 
-func nativeTestManager(t *testing.T, backend, failCode string) (*Manager, *Machine, func() []computerCallSeen) {
+func nativeTestManager(t *testing.T, backend, failCode string, screens ...*proto.PersonaControlScreen) (*Manager, *Machine, func() []computerCallSeen) {
 	h, _ := extensionTestHub(t)
 	ctx := context.Background()
-	m, seen := nativeComputerMac(t, h, "mac", failCode)
+	m, seen := nativeComputerMac(t, h, "mac", failCode, screens...)
 	if err := h.extensions.reg.SetEnabled(ctx, cuaExtensionID, true, "test"); err != nil {
 		t.Fatal(err)
 	}
@@ -655,21 +660,20 @@ func nativeTestManager(t *testing.T, backend, failCode string) (*Manager, *Machi
 
 func TestComputerRunPersonaNativeStepsTranslateToBatch(t *testing.T) {
 	h, _, seen := nativeTestManager(t, "persona_native", "")
-	res := h.callComputerTool(context.Background(), "conv-native", "computer_run", json.RawMessage(`{"machine": "mac", "app": "Example App", "observe": {}, "observe_diff": true, "steps": [{"click": {"role": "button", "name": "Save"}}, {"type_text": {"role": "textfield", "name": "Name", "text": "hi"}}]}`))
-	if res.IsError || !strings.Contains(res.Content[0].Text, `"ok":true`) {
+	res := h.callComputerTool(context.Background(), "conv-native", "computer_run", json.RawMessage(`{"machine": "mac", "app": "Example App", "observe": {}, "steps": [{"click": {"role": "button", "name": "Save"}}, {"type_text": {"role": "textfield", "name": "Name", "text": "hi"}}]}`))
+	if res.IsError || !strings.Contains(res.Content[0].Text, `"ok":true`) || !strings.Contains(res.Content[0].Text, `"observation"`) {
 		t.Fatalf("native computer_run = %+v", res)
 	}
 	calls := seen()
-	if len(calls) != 4 || calls[0].Tool+","+calls[1].Tool+","+calls[2].Tool+","+calls[3].Tool != "open_lease,tree,batch,release" {
+	if len(calls) != 6 || calls[0].Tool+","+calls[1].Tool+","+calls[2].Tool+","+calls[3].Tool+","+calls[4].Tool+","+calls[5].Tool != "screen,open_lease,tree,batch,tree,release" {
 		t.Fatalf("native call order = %+v", calls)
 	}
-	batchCall := calls[2]
-	if batchCall.Args["app"] != "Example App" || batchCall.Args["observe"] == nil || batchCall.Backend != "persona_native" {
+	batchCall := calls[3]
+	if batchCall.Args["app"] != "Example App" || batchCall.Args["observe"] != nil || batchCall.Backend != "persona_native" {
 		t.Fatalf("batch call args = %+v", batchCall)
 	}
 	batch, _ := json.Marshal(batchCall.Args["batch"])
-	if !strings.Contains(string(batch), `"approval_revision":1`) || !strings.Contains(string(batch), `"lease_epoch":5`) ||
-		!strings.Contains(string(batch), `"tree_revision":9`) || !strings.Contains(string(batch), `"ref":"$s1_find"`) {
+	if !strings.Contains(string(batch), `"approval_revision":1`) || !strings.Contains(string(batch), `"lease_epoch":5`) || !strings.Contains(string(batch), `"tree_revision":9`) || !strings.Contains(string(batch), `"ref":"$s1_find"`) || !strings.Contains(string(batch), `"fill_mode":"type_text"`) {
 		t.Fatalf("bound batch = %s", batch)
 	}
 }
@@ -682,8 +686,10 @@ func TestComputerRunPersonaNativeRefusesUnsafePaths(t *testing.T) {
 		if !res.IsError || !strings.Contains(res.Content[0].Text, want) {
 			t.Fatalf("%s: want refusal containing %q, got %+v", name, want, res)
 		}
-		if after := len(seen()); after != before {
-			t.Fatalf("%s reached the node: %v", name, seen()[before:])
+		for _, c := range seen()[before:] {
+			if c.Tool != "screen" {
+				t.Fatalf("%s reached the node: %+v", name, c)
+			}
 		}
 	}
 	refuse("run script", `{"machine":"mac","app":"Notes","script":"return 1"}`, "not run_script")
@@ -700,18 +706,65 @@ func TestComputerRunPersonaNativeRefusesUnsafePaths(t *testing.T) {
 	refuse("capability missing", `{"machine":"mac","app":"Notes","steps":[{"click":{"ref":"e:1"}}]}`, "persona_native")
 }
 
+func TestComputerRunNativeRefusesObserveDiffBeforeNodeCall(t *testing.T) {
+	for _, backend := range []string{nodeproto.PersonaControlBackend, "auto"} {
+		h, _, seen := nativeTestManager(t, backend, "")
+		res := h.callComputerTool(context.Background(), "conv-native-observe-diff", "computer_run", json.RawMessage(`{"machine":"mac","app":"Example App","observe":{},"observe_diff":true,"steps":[{"click":{"ref":"e:1"}}]}`))
+		if !res.IsError || !strings.Contains(res.Content[0].Text, "observe_diff is Cua Driver only") || len(seen()) != 0 {
+			t.Fatalf("%s: observe_diff refusal = %+v calls=%+v", backend, res, seen())
+		}
+	}
+}
+
 func TestComputerRunNativeRefusalPreservesStableCode(t *testing.T) {
 	for _, code := range []string{"human_preempted", "protected_app", "ambiguous_target"} {
-		t.Run(code, func(t *testing.T) {
-			h, _, seen := nativeTestManager(t, "persona_native", code)
-			res := h.callComputerTool(context.Background(), "conv-native-code", "computer_run", json.RawMessage(`{"machine":"mac","app":"Example App","steps":[{"click":{"ref":"e:1"}}]}`))
-			if !res.IsError || !strings.Contains(res.Content[0].Text, code) {
-				t.Fatalf("stable code %s not preserved: %+v", code, res)
-			}
-			calls := seen()
-			if len(calls) == 0 || calls[len(calls)-1].Tool != "release" {
-				t.Fatalf("lease not released after %s: %+v", code, calls)
-			}
-		})
+		h, _, seen := nativeTestManager(t, "persona_native", code)
+		res := h.callComputerTool(context.Background(), "conv-native-code", "computer_run", json.RawMessage(`{"machine":"mac","app":"Example App","steps":[{"click":{"ref":"e:1"}}]}`))
+		if !res.IsError || !strings.Contains(res.Content[0].Text, code) {
+			t.Fatalf("stable code %s not preserved: %+v", code, res)
+		}
+		calls := seen()
+		if len(calls) == 0 || calls[len(calls)-1].Tool != "release" {
+			t.Fatalf("lease not released after %s: %+v", code, calls)
+		}
+	}
+}
+
+func TestComputerRunNativeFrontmostProtectedScreenBlocks(t *testing.T) {
+	screen := &proto.PersonaControlScreen{Apps: []proto.PersonaControlScreenApp{{Name: "System Settings", Bundle: "com.apple.systempreferences", PID: 1, Running: true, Active: true}}, Windows: []proto.PersonaControlScreenWindow{}}
+	h, _, seen := nativeTestManager(t, "persona_native", "", screen)
+	res := h.callComputerTool(context.Background(), "conv-native-protected", "computer_run", json.RawMessage(`{"machine":"mac","app":"Example App","steps":[{"click":{"ref":"e:1"}}]}`))
+	if !res.IsError || !strings.Contains(res.Content[0].Text, "System Settings") {
+		t.Fatalf("frontmost protected screen did not block: %+v", res)
+	}
+	for _, c := range seen() {
+		if c.Tool == "open_lease" || c.Tool == "batch" {
+			t.Fatalf("native write reached the node: %+v", c)
+		}
+	}
+}
+
+func TestComputerRunNativeApprovalMatchesBundleID(t *testing.T) {
+	h, st := extensionTestHub(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	m, _ := nativeComputerMac(t, h, "mac", "")
+	if err := h.extensions.reg.SetEnabled(ctx, cuaExtensionID, true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.extensions.reg.SetConfig(ctx, cuaExtensionID, json.RawMessage(`{"machines":["mac"],"app_approval":true,"backend":"persona_native"}`), "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSetting(ctx, computerAppsKey, map[string][]approvedApp{"mac": {{BundleID: "com.example.app", Name: "Example App"}}}); err != nil {
+		t.Fatal(err)
+	}
+	h.refreshComputer(ctx, m)
+	res := h.callComputerTool(ctx, "conv-native-approval", "computer_run", json.RawMessage(`{"machine":"mac","app":"Example App","steps":[{"click":{"ref":"e:1"}}]}`))
+	if res.IsError {
+		t.Fatalf("always-allowed bundle id did not match native display name: %+v", res)
+	}
+	all, err := h.approvedApps(ctx)
+	if err != nil || len(all["mac"]) != 1 || all["mac"][0].BundleID != "com.example.app" {
+		t.Fatalf("approval rules = %+v err=%v, want only the bundle id rule", all, err)
 	}
 }

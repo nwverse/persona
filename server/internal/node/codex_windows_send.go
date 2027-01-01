@@ -10,6 +10,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/telemetry"
@@ -28,9 +30,9 @@ type codexSend struct {
 
 // send puts the message into the running Codex of pane, after the switch it carries out: to its app-server while that
 // has the turn, else into its box.
-func (c codexSend) send(ctx context.Context, pane string) error {
+func (c codexSend) Send(ctx context.Context, pane string) error {
 	n, id := c.n, c.id
-	if _, handled, err := n.engineSwitchFirst(ctx, id, pane, c.kind, c.msg, c.opts); handled {
+	if _, handled, err := termflow.SwitchFirst(n.switchingFor(c.opts), ctx, id, pane, c.kind, c.msg, c.opts); handled {
 		return err
 	}
 	// On the default terminal route a modern Codex still runs its thread on the shared
@@ -46,7 +48,7 @@ func (c codexSend) send(ctx context.Context, pane string) error {
 	if useQueue {
 		return telemetry.NodeSendOf(ctx).Via("codex_app").Handed(n.codexPool.SendInput(ctx, id, c.msg.Text, c.msg.Images, c.opts.Steer))
 	}
-	if route, ok := sessionRouteFrom(ctx); (!ok || route.Kind != proto.SessionRouteTerminal) && n.codexPool.Joined(id) {
+	if route, ok := sessionexec.RouteFrom(ctx); (!ok || route.Kind != proto.SessionRouteTerminal) && n.codexPool.Joined(id) {
 		// On its app-server (codex_daemon.go): a turn or a steer, nothing typed — a draft in its box stays as it is.
 		return telemetry.NodeSendOf(ctx).Via("codex_app").Handed(n.codexPool.SendInput(ctx, id, c.msg.Text, c.msg.Images, c.opts.Steer))
 	}
@@ -56,15 +58,15 @@ func (c codexSend) send(ctx context.Context, pane string) error {
 // traexSend sends to a TRAE CLI: Codex's terminal, without its app-server and its switch.
 type traexSend struct{ codexSend }
 
-func (t traexSend) send(ctx context.Context, pane string) error { return t.deliver(ctx, pane) }
+func (t traexSend) Send(ctx context.Context, pane string) error { return t.deliver(ctx, pane) }
 
 // deliver types the message into the box and sees it leave.
 func (c codexSend) deliver(ctx context.Context, pane string) error {
 	n, id := c.n, c.id
-	if err := n.enterPane(ctx, id, pane, c.kind, c.opts); err != nil {
+	if err := n.terminalInput().Enter(ctx, id, pane, n.cli(c.kind), n, c.opts); err != nil {
 		return err
 	}
-	text, err := n.withSkillsAndImages(ctx, id, c.msg.Text, c.msg, c.skills)
+	text, err := termflow.WithSkillsAndImages(n, ctx, id, c.msg.Text, c.msg, c.skills)
 	if err != nil {
 		return err
 	}
@@ -74,13 +76,13 @@ func (c codexSend) deliver(ctx context.Context, pane string) error {
 		// On Windows the paste reaches Codex as key presses and a timed Enter can land among them: Enter only once the
 		// box shows the whole message (#19710).
 		err = n.codexPasteSubmit(ctx, pane, text)
-	} else if err = n.prompt(ctx, pane, text); errors.Is(err, host.ErrAgentBlocked) {
+	} else if err = n.terminalInput().Prompt(ctx, pane, text); errors.Is(err, host.ErrAgentBlocked) {
 		// herdr refuses to prompt a Codex with an async question open; its box (checked above) takes the message.
 		err = n.codexType(ctx, pane, text, func(draft, pasted string) bool {
 			return claude.StillPrompted(draft, pasted) || codexask.Pasted(draft, pasted, codexstart.FirstPromptShown)
 		})
 	}
-	if err := n.promptFailed(id, pane, err); err != nil {
+	if err := n.terminalInput().PromptFailed(id, pane, err); err != nil {
 		return err
 	}
 	if !botmux {
@@ -88,7 +90,7 @@ func (c codexSend) deliver(ctx context.Context, pane string) error {
 			return err
 		}
 	}
-	n.promptTyped(ctx, id, pane, text, false)
+	n.terminalInput().PromptTyped(ctx, id, pane, text, false)
 	return nil
 }
 
@@ -104,13 +106,13 @@ func (n *Node) codexPasteSubmitKey(ctx context.Context, pane, text string, submi
 		showWait = codexstart.DefaultPasteTiming().ShowWait(text)
 	}
 	return codexstart.PasteSubmit(ctx, pane, text, codexstart.PasteSubmitPorts{
-		SendText:      n.sendText,
-		SendKeys:      n.sendKeys,
+		SendText:      n.paneIO().SendText,
+		SendKeys:      n.paneIO().SendKeys,
 		Paste:         func(s string) string { return pasteStart + s + pasteEnd },
 		InertControls: inertControls,
 		Screen:        n.codexScreen,
 		OnError:       n.codexComposerError,
-		Uncertain:     uncertain,
+		Uncertain:     sessionexec.Uncertain,
 		PasteUnseen: func(ctx context.Context, wait time.Duration) error {
 			return errors.New(i18n.T(i18n.From(ctx), "node-terminal-input.codex_paste_unseen",
 				i18n.Args{"seconds": max(1, int(wait.Round(time.Second).Seconds()))}))
@@ -124,23 +126,23 @@ func (n *Node) codexPasteSubmitKey(ctx context.Context, pane, text string, submi
 
 func (n *Node) codexFirstInputPorts(ctx context.Context, confirmTimeout time.Duration) codexstart.FirstInputPorts {
 	return codexstart.FirstInputPorts{
-		CanTypeText: n.canTypeText,
+		CanTypeText: n.paneIO().CanTypeText,
 		Ready:       func(ctx context.Context, pane string) error { return n.codexReady(ctx, pane, true) },
 		ReadVisible: func(ctx context.Context, pane string) (string, error) {
 			return n.readPane(ctx, pane, "visible", screen.DialogLines)
 		},
 		SkipUpdateKeys: codexask.SkipUpdateKeys,
-		SendKeys:       n.sendKeys,
-		SendText:       n.sendText,
-		Prompt:         n.hostPrompt,
+		SendKeys:       n.paneIO().SendKeys,
+		SendText:       n.paneIO().SendText,
+		Prompt:         n.paneIO().HostPrompt,
 		Paste:          func(prompt string) string { return pasteStart + prompt + pasteEnd },
 		InertControls:  inertControls,
 		Screen:         n.codexScreen,
 		OnError:        n.codexComposerError,
-		Uncertain:      uncertain,
+		Uncertain:      sessionexec.Uncertain,
 		NotDelivered:   func(err error) bool { return errors.Is(err, host.ErrNotDelivered) },
 		PromptUnconfirmed: func(view string) error {
-			return uncertain(errors.New(i18n.T(i18n.From(ctx), "node-codex-start.paste_unconfirmed", i18n.Args{"view": view})))
+			return sessionexec.Uncertain(errors.New(i18n.T(i18n.From(ctx), "node-codex-start.paste_unconfirmed", i18n.Args{"view": view})))
 		},
 		Wait:           sleepCtx,
 		ConfirmTimeout: confirmTimeout,

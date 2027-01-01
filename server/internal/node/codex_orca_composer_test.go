@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -368,7 +369,7 @@ func TestOrcaCodexAsyncQuestionActiveFooterAndPasteConfirmation(t *testing.T) {
 					t.Fatalf("expected draft refusal without writes, got %q, %v", w, err)
 				}
 			case tc.wrongAnswer:
-				if !maybeDelivered(err) || len(w) != 1 || w[0] != pasteStart+msg+pasteEnd {
+				if !sessionexec.MaybeDelivered(err) || len(w) != 1 || w[0] != pasteStart+msg+pasteEnd {
 					t.Fatalf("expected an unconfirmed paste without Enter, got %q, %v", w, err)
 				}
 			default:

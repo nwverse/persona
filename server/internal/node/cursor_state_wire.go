@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -44,8 +45,8 @@ type cursorWatchHandle struct {
 type cursorRuntime struct{ plainRuntime }
 
 // compose: a session whose row names no model goes on with the one the node last knew.
-func (cursorRuntime) compose(n *Node, h *runtimeConn, session, _ string, req *agentexec.SendRequest) {
-	if row, _ := h.row(session); n.state == nil || strings.TrimSpace(row.Model) != "" {
+func (cursorRuntime) compose(n *Node, h *runtimeowner.Conn, session, _ string, req *agentexec.SendRequest) {
+	if row, _ := h.Row(session); n.state == nil || strings.TrimSpace(row.Model) != "" {
 		return
 	}
 	if st, ok := n.state.Get(session); ok && strings.TrimSpace(st.Model()) != "" {
@@ -53,7 +54,7 @@ func (cursorRuntime) compose(n *Node, h *runtimeConn, session, _ string, req *ag
 	}
 }
 
-func (cursorRuntime) describe(n *Node, _ *runtimeConn, _ string, row *proto.Session, _, _ string, _ *proto.SwarmSummary, info map[string]any) {
+func (cursorRuntime) describe(n *Node, _ *runtimeowner.Conn, _ string, row *proto.Session, _, _ string, _ *proto.SwarmSummary, info map[string]any) {
 	if row == nil {
 		return
 	}

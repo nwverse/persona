@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net"
 
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
@@ -31,7 +32,7 @@ func (n *Node) newTunnels() *netdiag.Tunnels {
 // so tunnel bytes on net.dial are never read or discarded by serveSock.
 func (n *Node) serveNetSock(ctx context.Context, c net.Conn, r *bufio.Reader, line []byte) {
 	if !n.localOwner(ctx, c) {
-		netdiag.RefuseNetSock(c, asideScriptRefusal)
+		netdiag.RefuseNetSock(c, hooks.ScriptRefusal)
 		return
 	}
 	n.tunnels.ServeSock(ctx, c, r, line)

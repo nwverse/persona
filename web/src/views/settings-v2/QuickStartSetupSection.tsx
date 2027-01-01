@@ -77,14 +77,11 @@ const PRESET_ICON: Record<OnboardPresetId, IconName> = { daily: "sun", developme
 const CAP_ICON: Record<CapabilityMatrixId, IconName> = { model: "layers", launcher: "terminal", hub: "hub", push: "bell", channel: "plug" };
 const MATRIX_TONE: Record<CapabilityMatrixState, PillTone> = { ok: "green", degraded: "orange", blocked: "red" };
 const PRESET_KEY_LABEL: Record<OnboardPresetKey, string> = {
-  "assistant.readonly_mode": "settings-quickstart.key_readonly_mode",
   "assistant.task_workspace_preference": "settings-quickstart.key_workspace_preference",
   "assistant.auto_supervision_mode": "settings-quickstart.key_supervision_mode",
   "assistant.autopull_idle_directions": "settings-quickstart.key_autopull_idle",
 };
 const PRESET_TEXT_VALUES: Record<string, string> = {
-  "assistant.readonly_mode:sandbox": "settings-quickstart.val_sandbox",
-  "assistant.readonly_mode:prompt": "settings-quickstart.val_prompt",
   "assistant.task_workspace_preference:prefer-existing": "settings-quickstart.val_prefer_existing",
   "assistant.task_workspace_preference:prefer-new": "settings-quickstart.val_prefer_new",
   "assistant.auto_supervision_mode:all": "settings-quickstart.val_supervision_all",
@@ -1577,7 +1574,6 @@ function PresetsBlock({ cond, slice, isOffline, readOnlySession, onRetry, onSele
     : undefined;
   const breakdown = cond.preview ? previewBreakdown(selectedCatalogPreset, cond.preview) : null;
   const hasUnsupported = Boolean(breakdown && breakdown.unsupported.length > 0);
-  const needsManualSafety = Boolean(breakdown?.changes.some((c) => c.key === "assistant.readonly_mode"));
   const needsManualWorkspace = Boolean(breakdown?.changes.some((c) => c.key === "assistant.task_workspace_preference"));
   const needsManualAutomation = Boolean(breakdown?.changes.some((c) =>
     c.key === "assistant.task_workspace_preference"
@@ -1745,30 +1741,17 @@ function PresetsBlock({ cond, slice, isOffline, readOnlySession, onRetry, onSele
                       ) : effectiveApplyUnsupported ? (
                         <div className="flex flex-col gap-2" data-preset-apply-unsupported="true">
                           <p className="min-w-0 flex-1 break-words text-submeta leading-snug text-ink-3">{t("settings-quickstart.apply_unsupported")}</p>
-                          {(needsManualSafety || needsManualAutomation) && (
+                          {needsManualAutomation && (
                             <div className="flex flex-wrap items-center gap-1.5">
-                              {needsManualSafety && (
-                                <Button
-                                  size="sm"
-                                  tone="secondary"
-                                  testId="preset-manual-safety"
-                                  onClick={() => onOpenManualSettings("safety", { anchor: "assistant-write-boundary" })}
-                                >
-                                  <span>{t("settings-quickstart.preset_manual_safety")}</span>
-                                  <Icon name="chevronRight" size={12} />
-                                </Button>
-                              )}
-                              {needsManualAutomation && (
-                                <Button
-                                  size="sm"
-                                  tone="secondary"
-                                  testId="preset-manual-automation"
-                                  onClick={() => onOpenManualSettings("automation", { anchor: needsManualWorkspace ? "workspace-preference" : "dispatch-tasks" })}
-                                >
-                                  <span>{t("settings-quickstart.preset_manual_automation")}</span>
-                                  <Icon name="chevronRight" size={12} />
-                                </Button>
-                              )}
+                              <Button
+                                size="sm"
+                                tone="secondary"
+                                testId="preset-manual-automation"
+                                onClick={() => onOpenManualSettings("automation", { anchor: needsManualWorkspace ? "workspace-preference" : "dispatch-tasks" })}
+                              >
+                                <span>{t("settings-quickstart.preset_manual_automation")}</span>
+                                <Icon name="chevronRight" size={12} />
+                              </Button>
                             </div>
                           )}
                         </div>

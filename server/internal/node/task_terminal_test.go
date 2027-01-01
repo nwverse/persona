@@ -44,7 +44,7 @@ func taskTerminalFixture(t *testing.T) (*Node, *fakeHerdr, devicewire.TaskTermin
 	f.reply("session.snapshot", taskTerminalSnapshot(target, cwd, "eligible"))
 	taskTerminalForeground(f, target.PID)
 	f.setScreen(target.PaneID, "Fixture finished.\n\n❯ \n")
-	p := n.transcriptPath(sidA)
+	p := n.TranscriptPath(sidA)
 	if p == "" {
 		t.Fatal("fixture transcript unavailable")
 	}
@@ -180,7 +180,7 @@ func TestTaskTerminalCloseRefusesUnsafeState(t *testing.T) {
 			case "launcher switch under way":
 				defer n.books().Switches().Mark(sidA)()
 			case "hidden supervision":
-				n.transcriptMetaCache.Metas().Put(n.transcriptPath(sidA), quickMeta{queueInternal: 1, readAt: time.Now().Add(time.Hour)})
+				n.transcriptMetaCache.Metas().Put(n.TranscriptPath(sidA), quickMeta{queueInternal: 1, readAt: time.Now().Add(time.Hour)})
 			case "split during check", "focus during check", "disconnect during check":
 				f.after(func(c herdrCall) {
 					if c.Method != "pane.process_info" {

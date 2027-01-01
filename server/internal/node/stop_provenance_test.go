@@ -18,10 +18,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec/remotedriver"
 	"github.com/nwverse/persona/server/internal/node/resident/listpush"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"pgregory.net/rapid"
@@ -212,7 +214,7 @@ func TestUnconfirmedAutomaticStopDoesNotGrantRecovery(t *testing.T) {
 	if err == nil {
 		t.Fatal("scripted Agent unexpectedly stopped")
 	}
-	if code, _ := refusalOf(t, err); code != notStopped {
+	if code, _ := refusalOf(t, err); code != termflow.NotStopped {
 		t.Fatalf("unexpected stop failure: %v", err)
 	}
 	if n.stopCause(sidA) != proto.StopUnknown {
@@ -352,7 +354,7 @@ func TestGuardedResumeRejectsStaleRowsAndPermissionOverrides(t *testing.T) {
 		n.state.Stopped(sidA, proto.StopIdle)
 		cached := proto.Session{SessionID: sidA, Agent: "claude", Host: proto.EngineHerdr, Status: proto.StatusOffline,
 			Capabilities: &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: n.stopCause(sidA)}}
-		if err := n.close(t.Context(), sidA); err != nil {
+		if err := n.stops().Close(t.Context(), sidA, proto.StopUser, nil); err != nil {
 			t.Fatal(err)
 		}
 		f.reset()
@@ -393,7 +395,7 @@ func TestClosingStoppedTerminalsRecordsUserIntent(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "exit":
-				if err := n.exitAgent(t.Context(), sidA); err != nil {
+				if err := n.stops().Exit(t.Context(), sidA); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -591,7 +593,7 @@ const (
 // closeCauseNode is a node with one plugin session, and a hub that keeps a stop as PutNodeSession does.
 type closeCauseNode struct {
 	*Node
-	h      *runtimeConn
+	h      *runtimeowner.Conn
 	answer func() error // the plugin's, to the first close
 	load   func() error // the hub's, to the read back of a stop
 	hub    recordtest.Row
@@ -617,7 +619,7 @@ func newCloseCauseNode(t rapid.TB, conn, record proto.StopCause) (*closeCauseNod
 		}
 		return map[string]any{"ok": true}, nil
 	})
-	c.Node = &Node{state: newRecords(), runtimes: newRuntimeRegistry(), logger: log.New(io.Discard, "", 0), listPush: listpush.Coalescer{}}
+	c.Node = &Node{state: newRecords(), runtimes: newRuntimeDir(), logger: log.New(io.Discard, "", 0), listPush: listpush.Coalescer{}}
 	hub, dropHub := closeCausePeer(func(_ context.Context, method string, _ json.RawMessage) (any, error) {
 		if method != "state.load" {
 			return nil, nil
@@ -633,15 +635,15 @@ func newCloseCauseNode(t rapid.TB, conn, record proto.StopCause) (*closeCauseNod
 		}
 		c.hub = v
 	})
-	c.h = c.runtimes.add(plugin)
-	c.h.ready, c.h.sessionsListed, c.h.profileGen = true, true, 1
-	c.h.hello.Name, c.h.hello.Caps.Close = "rt", true
-	c.h.driverHello = remotedriver.NewNodeHello(plugin, "rt", "rt", "rt", false, false, false, true, false, nil, c.h.serial)
-	if _, err := c.runtimes.claimAtGen(c.h, closeCauseID, false, 1); err != nil {
+	hello := runtimewire.Hello{Runtime: "rt", Name: "rt"}
+	hello.Caps.Close = true
+	c.h = linkRuntime(t, c.runtimes, plugin, 0, hello)
+	c.runtimes.SetSessions(c.h, nil)
+	if _, err := c.runtimes.ClaimAtGen(c.h, closeCauseID, false, c.h.CurrentProfileGen()); err != nil {
 		t.Fatal(err)
 	}
 	if conn != noCause {
-		c.h.setStopCause(closeCauseID, conn)
+		c.h.SetStopCause(closeCauseID, conn)
 	}
 	if record != noCause {
 		recordtest.Put(c.state, closeCauseID, recordtest.Row{Launcher: "claude", StopCause: record, StopCauseAt: closeCauseAt})
@@ -652,7 +654,7 @@ func newCloseCauseNode(t rapid.TB, conn, record proto.StopCause) (*closeCauseNod
 // causes are the ones on the connection and in the record. A node that starts again from the hub must have the record's.
 func (c *closeCauseNode) causes(t rapid.TB) (conn, record proto.StopCause) {
 	t.Helper()
-	conn, ok := c.h.stopCause(closeCauseID)
+	conn, ok := c.h.StopCause(closeCauseID)
 	if !ok {
 		conn = noCause
 	}
@@ -672,7 +674,7 @@ func TestFailedUserCloseKeepsRecordedCause(t *testing.T) {
 	c, stop := newCloseCauseNode(t, noCause, proto.StopIdle)
 	defer stop()
 	c.answer = func() error { return &rpc.Error{Code: "busy", Message: "not now"} }
-	if closed, _, err := c.closeRuntimeWithCauseToken(t.Context(), c.h, closeCauseID, proto.StopUser); closed || rpcCode(err) != "busy" {
+	if closed, _, err := c.closeRuntimeWithCauseToken(t.Context(), c.h, closeCauseID, proto.StopUser); closed || runtimeextras.RPCCode(err) != "busy" {
 		t.Fatalf("close = %v, %v; want the plugin's refusal", closed, err)
 	}
 	if conn, got := c.causes(t); conn != noCause || got != proto.StopIdle {
@@ -697,14 +699,14 @@ func TestCloseCauseProperty(t *testing.T) {
 			reached = true
 			switch meanwhile {
 			case "it runs":
-				c.h.clearStopCause(closeCauseID)
+				c.h.ClearStopCause(closeCauseID)
 				c.recordRunning(closeCauseID)
 			case "the user closes it":
 				if _, err, _ := c.runtimeHandle(ctx, c.h, "session.close", json.RawMessage(`{"session_id":"`+closeCauseID+`"}`)); err != nil {
 					t.Errorf("the other close: %v", err)
 				}
 			case "the plugin reports":
-				c.h.setStopCause(closeCauseID, proto.StopExit)
+				c.h.SetStopCause(closeCauseID, proto.StopExit)
 			}
 		}
 		c.answer = func() error {

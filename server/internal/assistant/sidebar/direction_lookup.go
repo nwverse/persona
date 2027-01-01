@@ -227,7 +227,13 @@ func (l *DirectionLookup) Standing(ctx context.Context, machine, session string,
 	if found && row.IsDeleted() {
 		return "", row, found, true
 	}
-	computerState, listed := computer(machine)
+	statusMachine := machine
+	if found {
+		if execMachine := string(row.ExecutionMachineID()); execMachine != "" {
+			statusMachine = execMachine
+		}
+	}
+	computerState, listed := computer(statusMachine)
 	if computerState != "" {
 		return computerState, row, found, false
 	}

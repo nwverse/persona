@@ -1,15 +1,12 @@
 package extmgr
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -22,41 +19,12 @@ import (
 
 const (
 	ownerRecordPage       = 100
-	ownerRecordPageMost   = 200
 	ownerRecordReadWithin = 10 * time.Second
 )
 
 type ownerRecordStorage interface {
 	OwnerRecordSpaces(context.Context, extension.StorageScope) ([]db.OwnerRecordSpace, error)
 	OpenOwnerRecords(context.Context, extension.StorageScope, string) (*db.OwnerRecords, error)
-}
-
-// ownerRecord is one record as the owner reads it. Data is the stored value when it is JSON text; any other value is
-// in DataB64.
-type ownerRecord struct {
-	Collection string          `json:"collection"`
-	Key        string          `json:"key"`
-	Seq        string          `json:"seq"`
-	SortKeyB64 string          `json:"sort_key_b64,omitempty"`
-	Data       json.RawMessage `json:"data,omitempty"`
-	DataB64    *string         `json:"data_b64,omitempty"`
-}
-
-// encodeOwnerRecord is record as one JSON line.
-func encodeOwnerRecord(collection extension.RecordCollection, record extension.StorageRecord) ([]byte, error) {
-	out := ownerRecord{Collection: string(collection), Key: string(record.Key), Seq: strconv.FormatInt(int64(record.Seq), 10),
-		SortKeyB64: base64.StdEncoding.EncodeToString(record.SortKey)}
-	if json.Valid(record.Data) && utf8.Valid(record.Data) {
-		out.Data = record.Data
-	} else {
-		encoded := base64.StdEncoding.EncodeToString(record.Data)
-		out.DataB64 = &encoded
-	}
-	var line bytes.Buffer
-	encoder := json.NewEncoder(&line)
-	encoder.SetEscapeHTML(false)
-	err := encoder.Encode(out)
-	return line.Bytes(), err
 }
 
 func (h *Manager) ownerRecordRoutes(api *http.ServeMux, owner func(http.HandlerFunc) http.HandlerFunc) {
@@ -103,15 +71,8 @@ func (h *Manager) openOwnerRecords(ctx context.Context, w http.ResponseWriter, r
 
 func (h *Manager) ownerRecordPage(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	collection, limit := extension.RecordCollection(q.Get("collection")), ownerRecordPage
-	after, err := extension.RecordSequence(0), error(nil)
-	if q.Has("after") {
-		after, err = storage.ParseRecordWireSequence(q.Get("after"))
-	}
-	if err == nil && q.Has("limit") {
-		limit, err = strconv.Atoi(q.Get("limit"))
-	}
-	if err != nil || limit < 1 || limit > ownerRecordPageMost || !collection.Valid() || len(r.PathValue("space")) > 80 {
+	collection, limit, after, err := storage.OwnerRecordPage(q, r.PathValue("space"))
+	if err != nil {
 		writeStorageHTTPError(w, r, storage.ErrInvalid)
 		return
 	}
@@ -133,7 +94,7 @@ func (h *Manager) ownerRecordPage(w http.ResponseWriter, r *http.Request) {
 	}
 	records := make([]json.RawMessage, 0, len(rows))
 	for _, row := range rows {
-		line, err := encodeOwnerRecord(collection, row)
+		line, err := storage.EncodeOwnerRecord(collection, row)
 		if err != nil {
 			writeStorageHTTPError(w, r, err)
 			return
@@ -187,7 +148,7 @@ func writeOwnerRecords(ctx context.Context, w http.ResponseWriter, view *db.Owne
 			return err
 		}
 		for _, row := range rows {
-			line, err := encodeOwnerRecord(collection, row)
+			line, err := storage.EncodeOwnerRecord(collection, row)
 			if err != nil {
 				return err
 			}

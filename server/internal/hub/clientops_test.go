@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/hub/clientop/clientoptest"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -241,7 +242,7 @@ func TestConversationGroupWriteManagerScope(t *testing.T) {
 		PersonalCalls: &personalCalls, TeamCalls: &teamCalls,
 		ReceiptCount: func() int { return len(receiptStates(store)) },
 		SwitchDefault: func() {
-			requireNoError(t, h.managerStore().PutSetting(t.Context(), managerDefaultKey, team))
+			requireNoError(t, h.managerStore().PutSetting(t.Context(), federation.ManagerDefaultKey, team))
 			h.ownersChanged()
 		},
 	})

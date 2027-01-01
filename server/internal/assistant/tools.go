@@ -184,7 +184,7 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 	if err := s.guardRefusal(ctx, call.MachineID, call.SessionID, call.Name); err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
-	if res, refused := s.inboxModelRefusal(ctx, call.MachineID, call.SessionID, "", call.Name); refused {
+	if res, refused := s.inboxAccess().ModelRefusal(ctx, call.MachineID, call.SessionID, "", call.Name); refused {
 		return res
 	}
 	args := call.Arguments
@@ -442,7 +442,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if s.isPageRoutineConversation(ctx, machine, self) {
 			return "", errors.New("inbox_post is not available to a dashboard routine; update the dashboard with page patch instead")
 		}
-		return s.toolInboxPost(ctx, machine, self, args) // inbox_post.go
+		return s.inboxPosts().Tool(ctx, machine, self, args) // inbox_post.go
 	case "inbox_replay":
 		return s.toolInboxReplay(ctx, args)
 	case "message_send":
@@ -1250,7 +1250,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		var rolePipeline *assistantwire.RolePipelineStartRequest
 		var preview *assistantwire.RolePipeline
 		if a.RolePipeline != nil && a.RolePipeline.Enabled && s.rolePipelineOn(ctx) {
-			rolePipeline, preview, err = rolepipeline.PreviewDirect(&a.AgentStartInput, s.collaborationRoles(ctx), maxReworkRoundsOf(s.settings(ctx)), time.Now())
+			rolePipeline, preview, err = rolepipeline.PreviewDirect(&a.AgentStartInput, s.collaborationRoles(ctx), maxReworkRoundsOf(s.settings(ctx)), time.Now(), func() bool { return s.trustsReviews(ctx, self, "", true) })
 			if err != nil {
 				return "", err
 			}
@@ -1264,6 +1264,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err != nil {
 			return "", err
 		}
+		reviewsMayAsk := rolePipeline != nil && !rolePipeline.HoldReviews && s.trustsReviews(ctx, firstNonEmpty(targetTodo.Origin, self), targetTodo.InboxItem, false) // on instructions alone where nothing holds the Agent
 		intent.TodoID = targetTodo.ID
 		if _, err := s.checkPlanRepositoryDuplicateWarnings(ctx, []PlanTask{intent}, nil); err != nil {
 			return "", err
@@ -1300,7 +1301,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", fmt.Errorf("unknown machine %q (machines: %s)", a.Machine, assistantwire.MachineIDs(inventory.Devices))
 		}
 		if preview != nil {
-			req := models.LaunchResolveReq{Draft: assistantwire.LaunchDraftInput{Machine: am.ID, Workdir: a.Cwd, Host: a.Host}, EntryPoint: "agent_start", Lang: s.lang(ctx)}
+			req := models.LaunchResolveReq{Draft: assistantwire.LaunchDraftInput{Machine: am.ID, Workdir: a.Cwd, Host: a.Host, PipelineReview: reviewsMayAsk}, EntryPoint: "agent_start", Lang: s.lang(ctx)}
 			if err := s.models().PipelineStageCompatibility(ctx, req, preview.Stages, am.ID, false, false); err != nil {
 				return "", fmt.Errorf("%w; no agent was started", err)
 			}
@@ -1342,7 +1343,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			Machine: am.ID, Pool: a.Pool, Workdir: a.Cwd, Branch: strings.TrimSpace(a.Worktree.Branch), Host: a.Host,
 			Preset: strings.TrimSpace(a.Tier), Runtime: strings.TrimSpace(a.Runtime), Channel: strings.TrimSpace(a.Channel),
 			Launcher: strings.TrimSpace(a.Launcher), Model: strings.TrimSpace(a.Model), Effort: strings.TrimSpace(a.Effort),
-			Speed: strings.TrimSpace(a.Speed), Capability: strings.TrimSpace(a.Capability), LegacyPermissionMode: a.PermissionMode,
+			Speed: strings.TrimSpace(a.Speed), Capability: strings.TrimSpace(a.Capability), LegacyPermissionMode: a.PermissionMode, PipelineReview: reviewsMayAsk && rolepipeline.ReviewsOnInstructions(preview, preview.Stages[0]),
 		}
 		targetReadonly := false
 		var confirmed *PlanTask
@@ -1503,6 +1504,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if resolved.Sources.Capability == "launcher_default" && resolved.Capability != "readonly" && fit.AllowAll() && fit.StartMode(proto.ModeBypass) != "" {
 			params["permission_mode"] = "bypassPermissions"
 		}
+		rolepipeline.NameReviewMode(resolved, fit, params)
 		if !models.StartTakesEffort(fit.Agent) {
 			delete(params, "effort")
 		} else if _, set := params["effort"]; !set {
@@ -1711,7 +1713,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				func() { note += " Note: Codex runs in a terminal; its approvals and questions wait there." })
 		}
 		err = start()
-		if reason, refused := s.ultracodeRefusal(ctx, err, params); refused {
+		if reason, refused := startfailure.UltracodeRefusal(s.lang(ctx), err, params); refused {
 			delete(params, "ultracode")                                  // an extra the agent it landed on cannot have: it starts without it (#3596)
 			note += " Note: started without ultracode (" + reason + ")." // an answer lost on the way still says so
 			err = start()
@@ -1725,6 +1727,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				}
 				err = start()
 			}
+		}
+		if rolepipeline.ReviewOnInstructions(err, &resolved, fit, params) {
+			err = start()
 		}
 		if companionAway(err, companion) && params["permission_mode"] != "plan" && params["enforce_readonly"] != true {
 			// The companion went away before the start reached it: nothing ran, and it starts in the default host instead.
@@ -1806,7 +1811,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				s.bindRoleStageSession(ctx, task.ID, assistantwire.RolePipelineStageSession{StageIndex: 0,
 					MachineID: assistantwire.RolePipelineMachineID(am.ID), SessionID: assistantwire.RolePipelineSessionID(res.Session.SessionID),
 					Agent: cmp.Or(res.Session.Agent, fit.Snapshot), Launcher: launcher, Model: model, Effort: effort,
-					Cwd: a.Cwd, ReadOnly: st.ReadOnly, Worktree: st.Worktree}, time.Now())
+					Cwd: a.Cwd, ReadOnly: st.ReadOnly, ReadonlyMode: rolepipeline.ReviewReadonlyMode(&resolved), Worktree: st.Worktree}, time.Now())
 			}
 		}
 		return finish(fmt.Sprintf("Started on %s in %s: session %s, a task of this conversation (its card is in the conversation; "+
@@ -2756,14 +2761,16 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 			card, sample, _ = s.devs.MachineResources(m.ID)
 		}
 		list, muted, listErr := s.sessionsMuted(ctx, m.ID)
-		if stale, silent := s.silentNode(m, sample, now); stale {
-			unresponsive = append(unresponsive, fmt.Sprintf("%s (nothing reported for %s)", m.Name, silent.Round(time.Second)))
-		} else if placementrank.StatusTimedOut(m, card) {
-			unresponsive = append(unresponsive, m.Name+" (status timed out)")
-		} else if !m.Online && !m.Reachable {
-			offline = append(offline, m.Name)
-		} else if apierr.NodeCode(listErr) == "timeout" {
-			unresponsive = append(unresponsive, m.Name+" (session list timed out)")
+		if phys, physical := s.logicalHistory().PhysicalDeviceState(m); physical {
+			if stale, silent := s.silentNode(phys, sample, now); stale {
+				unresponsive = append(unresponsive, fmt.Sprintf("%s (nothing reported for %s)", m.Name, silent.Round(time.Second)))
+			} else if placementrank.StatusTimedOut(phys, card) {
+				unresponsive = append(unresponsive, m.Name+" (status timed out)")
+			} else if !phys.Online && !phys.Reachable {
+				offline = append(offline, m.Name)
+			} else if apierr.NodeCode(listErr) == "timeout" {
+				unresponsive = append(unresponsive, m.Name+" (session list timed out)")
+			}
 		}
 		for _, c := range list {
 			if ctx.Err() != nil {

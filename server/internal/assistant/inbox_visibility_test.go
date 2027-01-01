@@ -129,7 +129,7 @@ func TestInboxVisibilityQuarantineReleasesQueuedAndHandling(t *testing.T) {
 				it.Agent.State, it.Agent.SessionID = record.AgentRunning, "synthetic-session"
 				it.SetHandling(record.HandlingLooking, "", now)
 			}
-			h.Service.quarantineInboxVisibility(context.Background(), visibilityTestConfig())
+			h.Service.inboxAccess().Quarantine(context.Background(), visibilityTestConfig())
 			if !it.VisibilityExcluded {
 				t.Fatal("quarantine marker was not persisted on the item")
 			}
@@ -192,7 +192,7 @@ func TestInboxVisibilityQuarantineAndFreshConfigBlocksSuggestions(t *testing.T) 
 	t.Run("quarantine", func(t *testing.T) {
 		h, lark, it := handledPrivateLarkHub(t, "Synthetic reply before quarantine")
 		setPrivateVisibility(h)
-		h.Service.quarantineInboxVisibility(context.Background(), visibilityTestConfig())
+		h.Service.inboxAccess().Quarantine(context.Background(), visibilityTestConfig())
 		if record.CurrentSuggestion(it) == nil {
 			t.Fatal("quarantine deleted the suggestion instead of retaining its audit")
 		}
@@ -234,8 +234,8 @@ func TestInboxVisibilityQuarantineAndFreshConfigBlocksSuggestions(t *testing.T) 
 			t.Fatalf("test setup: sent=%d attempt=%+v", len(lark.got), a)
 		}
 		text, proposal := a.Text, a.Proposal
-		h.Service.quarantineInboxVisibility(context.Background(), visibilityTestConfig())
-		h.Service.quarantineInboxVisibility(context.Background(), visibilityTestConfig())
+		h.Service.inboxAccess().Quarantine(context.Background(), visibilityTestConfig())
+		h.Service.inboxAccess().Quarantine(context.Background(), visibilityTestConfig())
 		if !it.VisibilityExcluded || len(it.SuggestionAttempts) != 1 || a.Status != suggestionSent || a.Text != text || a.Proposal != proposal || len(lark.got) != 1 {
 			t.Fatalf("sent audit or resend changed during quarantine: attempts=%+v sent=%+v", it.SuggestionAttempts, lark.got)
 		}
@@ -388,7 +388,7 @@ func TestInboxVisibilityTriageAndReplyVetoBeforeModel(t *testing.T) {
 			})
 			it := putLarkVisibilityItem(h, "lark:synthetic-private:classifier", "synthetic-private", time.Now())
 			it.Context, it.VisibilityExcluded = "SECRET-PRIVATE-CLASSIFIER", persistent
-			h.Service.classifyInboxReplyPolicies(t.Context(), policy)
+			h.Service.inbox.replyPolicy.ClassifyPending(t.Context(), policy)
 			if !it.VisibilityExcluded || it.ReplyCategory != "" || len(calls()) != 0 {
 				t.Fatalf("excluded classifier: excluded=%v cat=%q calls=%d", it.VisibilityExcluded, it.ReplyCategory, len(calls()))
 			}

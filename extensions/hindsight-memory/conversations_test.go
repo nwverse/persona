@@ -197,7 +197,13 @@ func TestConversationDeadline(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := e.handleMemory(t.Context(), "entries", raw)
+		result, err := e.handleMemory(t.Context(), "entries", raw)
+		if err == nil {
+			page := result.(entriesAnswer)
+			if len(page.Entries) != 1 || page.Entries[0].Text != "standing" {
+				err = errors.New("blocked conversation lookup lost the legacy result")
+			}
+		}
 		done <- err
 	}()
 	select {

@@ -4903,6 +4903,102 @@ class TaskDomainSupportTest {
         assertEquals(true, runAsk.keptByStepAuthority(mapOf("s1" to unknownAuthority), parentId))
     }
 
+    @Test fun stepRunAndRetryAsksWithdrawOmittedNeedsAndKeepUnknownLeadingKindRunAsk() {
+        val parentId = "todo_parent"
+        val r1 = "2026-12-31T05:00:00Z"
+        val r2 = "2026-12-31T05:10:00Z"
+        val runAsk = OwnerAsk(
+            id = "step:s1/run:m1/s1@$r1",
+            kind = "question",
+            home = "run",
+            text = "Which guide?",
+        )
+        val retryAsk = OwnerAsk(
+            id = "step:s1/todo:retry@$r1",
+            kind = "retry",
+            home = "todo",
+            round = r1,
+            risk = "open",
+        )
+        fun authority(
+            phase: CoreTaskPhase = CoreTaskPhase.NeedsYou,
+            needsKind: String? = null,
+            needsSince: String? = null,
+            askPending: Boolean? = null,
+            modernObserved: Boolean = true,
+            doneAt: String? = null,
+            failedStartSuperseded: Boolean? = null,
+        ) = CoreStepAskAuthority(
+            parentId = parentId,
+            phase = phase,
+            needsKind = needsKind,
+            needsSince = needsSince,
+            askPending = askPending,
+            doneAt = doneAt,
+            failedStartSuperseded = failedStartSuperseded,
+            modernObserved = modernObserved,
+            partOfAuthoritative = true,
+        )
+        fun kept(ask: OwnerAsk, value: CoreStepAskAuthority): Boolean? =
+            ask.keptByStepAuthority(mapOf("s1" to value), parentId)
+
+        // A modern Needs-you row that omits `needs` (including the wire omitting `ask_pending:false` together with
+        // `needs`) withdraws stale run and retry asks whether `ask_pending` is omitted, true or explicitly false.
+        for (ask in listOf(runAsk, retryAsk)) {
+            for (askPending in listOf<Boolean?>(null, false, true)) {
+                assertEquals("${ask.id}/$askPending", false, kept(ask, authority(askPending = askPending)))
+            }
+        }
+        // An explicit non-empty unknown `needs.kind` decodes to CoreTaskNeedsKind.Unknown and keeps the live run ask
+        // conservatively under both an omitted and an explicit false `ask_pending`; a retry ask still requires the
+        // leading kind to be retry.
+        for (kind in listOf("future_ask", "permission")) {
+            for (askPending in listOf<Boolean?>(null, false)) {
+                assertEquals("$kind/$askPending", true, kept(runAsk, authority(needsKind = kind, needsSince = r1, askPending = askPending)))
+                assertEquals("$kind/$askPending/retry", false, kept(retryAsk, authority(needsKind = kind, needsSince = r1, askPending = askPending)))
+            }
+        }
+        // A legacy Needs-you row that never carried modern fields keeps the pre-needs omission compatibility.
+        for (ask in listOf(runAsk, retryAsk)) {
+            assertEquals(true, kept(ask, authority(modernObserved = false, askPending = null)))
+        }
+        // Known leading kinds keep the existing semantics: run kinds depend on the round, non-run kinds withdraw.
+        assertEquals(true, kept(runAsk, authority(needsKind = "question", needsSince = r1)))
+        assertEquals(false, kept(runAsk, authority(needsKind = "question", needsSince = r2)))
+        assertEquals(false, kept(retryAsk, authority(needsKind = "question", needsSince = r1, askPending = true)))
+        assertEquals(false, kept(runAsk, authority(needsKind = "decision", needsSince = r1, askPending = true)))
+        assertEquals(false, kept(retryAsk, authority(needsKind = "decision", needsSince = r1, askPending = true)))
+        assertEquals(true, kept(retryAsk, authority(needsKind = "retry", needsSince = r1, askPending = false)))
+        // Leaving Needs you still withdraws run and retry asks even when `needs` is omitted.
+        for (phase in listOf(
+            CoreTaskPhase.Working,
+            CoreTaskPhase.Waiting,
+            CoreTaskPhase.PendingReview,
+            CoreTaskPhase.Idle,
+            CoreTaskPhase.Done,
+            CoreTaskPhase.Cancelled,
+        )) {
+            for (ask in listOf(runAsk, retryAsk)) {
+                assertEquals("$phase/${ask.id}", false, kept(ask, authority(phase = phase, askPending = true)))
+            }
+        }
+        // Active failed-start retries keep the matching round and withdraw wrong, superseded or omitted-kind rounds.
+        val activeRetry = authority(
+            needsKind = "retry",
+            needsSince = r1,
+            askPending = false,
+            doneAt = r1,
+            failedStartSuperseded = false,
+        )
+        assertEquals(true, kept(retryAsk, activeRetry))
+        assertEquals(false, kept(retryAsk, activeRetry.copy(needsSince = r2)))
+        assertEquals(false, kept(retryAsk, activeRetry.copy(failedStartSuperseded = true)))
+        assertEquals(
+            false,
+            kept(retryAsk, authority(needsKind = null, askPending = null, doneAt = r1, failedStartSuperseded = false)),
+        )
+    }
+
     private fun view(
         section: TodoListSection,
         phase: TodoPhase = when (section) {

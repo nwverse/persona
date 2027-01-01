@@ -322,7 +322,6 @@ function buildSharedIndex(desktop: boolean): SearchGroup[] {
   { tab: "persona", group: t("settings-agent-approval-routing.title"), hint: t("settings-assistantsettings.agent_card_supervision"), anchor: "agent-approval-routing" },
   { tab: "persona", group: t("settings-assistantsettings.default_permissions"), hint: words(t("settings-directionnotes.title"), t("settings-directionnotes.permissions")), anchor: "default-permissions" },
   { tab: "persona", group: t("settings-v2.cli_write_boundary_title"), hint: t("settings-v2.cli_write_boundary_owner"), anchor: "assistant-write-boundary" },
-  { tab: "persona", group: t("settings-assistantsettings.readonly_mode"), anchor: "readonly-mode" },
   { tab: "persona", group: t("settings-assistantsettings.approval_mirror_main"), anchor: "approval-mirror-main" },
   { tab: "persona", group: t("settings-assistantsettings.approval_inline_preview"), hint: t("settings-assistantsettings.approval_inline_preview_hint"), anchor: "approval-inline-preview" },
   { tab: "persona", group: t("settings-assistantsettings.approval_inline_preview_max_chars"), hint: t("settings-assistantsettings.approval_inline_preview_max_chars_hint"), anchor: "approval-inline-preview" },

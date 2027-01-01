@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -22,12 +23,13 @@ var errDown = errors.New("database unavailable")
 type host struct {
 	reads func(machine, id string) (text string, subagent, ok bool)
 
-	mu         sync.Mutex
-	saved      json.RawMessage
-	saves      int
-	unreadable bool
-	unwritable bool
-	told       int // Backfilled
+	mu            sync.Mutex
+	saved         json.RawMessage
+	saves         int
+	unreadable    bool
+	unwritable    bool
+	told          int // Backfilled
+	readBackfills []bool
 }
 
 func (h *host) OriginStore() origins.Store { return h }
@@ -67,7 +69,10 @@ func (h *host) AssistantRow(c proto.Session) bool       { return c.Assistant }
 func (h *host) SideStarting(string) bool                { return false }
 func (h *host) MainConversation(context.Context) string { return "main" }
 func (h *host) TitledBy(string) string                  { return "" }
-func (h *host) FirstMessage(_ context.Context, machine, id string) (text string, subagent, ok bool) {
+func (h *host) FirstMessage(ctx context.Context, machine, id string) (text string, subagent, ok bool) {
+	h.mu.Lock()
+	h.readBackfills = append(h.readBackfills, devicewire.IsBackfillRead(ctx))
+	h.mu.Unlock()
 	if h.reads == nil {
 		return "", false, true
 	}
@@ -286,5 +291,22 @@ func TestFailedSaveKeepsWhatIsStored(t *testing.T) {
 				t.Fatalf("the change was not saved: %+v", o)
 			}
 		})
+	}
+}
+
+func TestBackfillMarksFirstMessageAsBackfillRead(t *testing.T) {
+	h := &host{
+		reads: func(machine, id string) (string, bool, bool) {
+			return "hello", false, true
+		},
+	}
+	b := origins.NewBook(h)
+	if _, _, err := b.Backfill(t.Context(), "m", []proto.Session{{MachineID: "m", SessionID: "untitled", Assistant: true}}, false); err != nil {
+		t.Fatalf("Backfill: %v", err)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.readBackfills) != 1 || !h.readBackfills[0] {
+		t.Fatalf("FirstMessage backfill flags = %v, want [true]", h.readBackfills)
 	}
 }

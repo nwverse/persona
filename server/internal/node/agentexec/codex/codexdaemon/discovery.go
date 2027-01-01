@@ -141,6 +141,7 @@ func (n *Registry) Discover() {
 	r.stdioHomes = writers.Stdio
 	r.desktopHomes = writers.Desktop
 	r.mu.Unlock()
+	var observedHomes []string
 	for _, p := range found {
 		if n.discovery.SessionBlocked(p.HerdrSession) {
 			continue
@@ -157,10 +158,12 @@ func (n *Registry) Discover() {
 				changed = true
 				r.autoHomes[home] = r.autoHomes[home] || !r.configuredHomes[home]
 			}
+			observedHomes = append(observedHomes, home)
 			changed = codexhome.DiscoverServer(&r.config, home, endpoint) || changed
 		}
 		r.mu.Unlock()
 	}
+	r.noteExternalHomes(observedHomes)
 	if n.pruneStaleCodexHomes(time.Now(), complete, nil) {
 		changed = true
 	}

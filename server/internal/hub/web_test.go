@@ -71,8 +71,8 @@ func TestWebAppServesPrecompressedAssetsAsThePlainFiles(t *testing.T) {
 		stored["third-party-licenses.txt.gz"] == nil {
 		t.Fatalf("not precompressed as the build does: %v", slices.Sorted(maps.Keys(stored)))
 	}
-	oracle := gzipResponses(t.Logf, webFrom(t.TempDir(), plain))
-	h := gzipResponses(t.Logf, webFrom(t.TempDir(), stored))
+	oracle := gzipResponses(t.Logf, testWebApp(t.TempDir(), plain))
+	h := gzipResponses(t.Logf, testWebApp(t.TempDir(), stored))
 	browser := "gzip, deflate, br, zstd"
 	requests := []struct {
 		name, method string
@@ -148,8 +148,8 @@ func TestWebAppServesStoredBrotliCopies(t *testing.T) {
 	if stored["assets/App-1.js.br"] == nil || stored["assets/App-1.js.gz"] == nil {
 		t.Fatalf("not as the build leaves it: %v", slices.Sorted(maps.Keys(stored)))
 	}
-	oracle := gzipResponses(t.Logf, webFrom(t.TempDir(), plain))
-	h := gzipResponses(t.Logf, webFrom(t.TempDir(), stored))
+	oracle := gzipResponses(t.Logf, testWebApp(t.TempDir(), plain))
+	h := gzipResponses(t.Logf, testWebApp(t.TempDir(), stored))
 	browser := "gzip, deflate, br, zstd"
 	for _, c := range []struct {
 		name, method, path, accept, rangeHeader string
@@ -220,7 +220,7 @@ func TestWebAppServesStoredBrotliCopies(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	disk := gzipResponses(t.Logf, webFrom(dir, nil))
+	disk := gzipResponses(t.Logf, testWebApp(dir, nil))
 	for _, c := range []struct {
 		path   string
 		status int
@@ -248,7 +248,7 @@ func TestWebAppRevalidatesRootFiles(t *testing.T) {
 		"sw.js":           {Data: []byte("self")},
 		"assets/App-1.js": {Data: []byte("export {};")},
 	}
-	h := gzipResponses(t.Logf, webFrom(t.TempDir(), site))
+	h := gzipResponses(t.Logf, testWebApp(t.TempDir(), site))
 	get := func(p string, header ...string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("GET", p, nil)
 		for i := 0; i+1 < len(header); i += 2 {
@@ -298,7 +298,7 @@ func TestWebAppRevalidatesRootFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	disk := webFrom(dir, nil)
+	disk := testWebApp(dir, nil)
 	w := httptest.NewRecorder()
 	disk.ServeHTTP(w, httptest.NewRequest("GET", "/app-icon-64.png", nil))
 	lm := w.Header().Get("Last-Modified")
@@ -312,4 +312,8 @@ func TestWebAppRevalidatesRootFiles(t *testing.T) {
 	if w.Code != http.StatusNotModified {
 		t.Errorf("data dir icon revalidated: %d", w.Code)
 	}
+}
+
+func testWebApp(dir string, embedded fs.FS) http.Handler {
+	return webFrom(dir, embedded, nil)
 }

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -111,7 +112,7 @@ func TestRetireCloseKeepsAnAutomaticCause(t *testing.T) {
 	f.reset()
 
 	_, err := request(t, n, "session.retire", map[string]any{"session_id": sidB, "close_terminal": true, "after_exit": true, "stop_cause": "task_completed"})
-	if code, _ := refusalOf(t, err); code != notRetirable {
+	if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
 		t.Fatalf("working Agent: code %q", code)
 	}
 	if calls := f.trace("pane.close", "tab.close"); len(calls) != 0 {

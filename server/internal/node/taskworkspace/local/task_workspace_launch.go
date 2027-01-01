@@ -64,7 +64,7 @@ func (b *Launch) NotDispatched(err error) error {
 // KeepRefused records session id as a fresh start's although the start is refused, as it may still run: the use stays taken
 // until the session has stopped, and the refusal goes to the caller as it is.
 func (b *Launch) KeepRefused(id string) error {
-	if !b.Fresh() {
+	if b == nil || !b.Fresh() { // nil: the start is no task workspace's
 		return nil
 	}
 	b.refused = true

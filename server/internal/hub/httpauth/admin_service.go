@@ -36,14 +36,11 @@ type deps struct {
 	// Public and Security are read live (tests mutate h.cfg.Security after construction).
 	Public   func() PublicView
 	Security func() SecurityView
-	// File returns hub.json's live "admin" section (read under the root state lock); Env is the deployment override
-	// (nil when unset).
-	File func() AdminConfig
+	// File is the running configuration. Re-read Env when the CLI reloads access.
+	File AdminConfig
 	Env  func() *AdminConfig
 	// FirstSetup reports admin.first_setup ("code" requires the code from every source).
 	FirstSetup func() string
-	// ApplyFileAccess updates the root's live admin.file after a UI narrowing write.
-	ApplyFileAccess func(access string, cidrs []string)
 	// Disk reads hub.json on disk with env overrides (what the page edits).
 	Disk func() (*DiskConfigView, error)
 	// TLSPin / TLSPins / Endpoints feed the network overview.
@@ -60,12 +57,11 @@ type deps struct {
 	PendingRestart func(i18n.Lang) RestartView
 
 	// Hub overview, hub name, doctor and restart routes.
-	ConfiguredName    func() string
+	InitialName       func() string
 	DefaultName       func() string
 	StartedAt         func() time.Time
 	Supervised        func() bool
 	Restart           func()
-	ApplyHubName      func(name string)
 	SendLinkEndpoints func()
 	AdminManagers     func(ctx context.Context) (defaultID string, managers []AdminManager, err error)
 	DoctorDir         func() string
@@ -79,17 +75,11 @@ type deps struct {
 	FromPublic func(*http.Request) bool
 	LogGateway func(netip.Addr)
 
-	// Effective scope (with security.trusted_cidrs parsed and env/file precedence + bad-scope fallback).
-	Scope func() AdminScope
-
 	// Persistence seams.
 	AdminStore    func() (AdminStore, bool)
 	DeviceStore   func() (DeviceTokenStore, bool)
 	OwnerBindings func() (OwnerBindingStore, bool)
 	OwnerAuto     func() (OwnerAutoStore, bool)
-
-	// hub.json reload after the CLI changed access.
-	Reload func() error
 
 	// Machine/page and member operations (see machine_deps.go).
 	Machines MachineDeps
@@ -135,7 +125,12 @@ type OwnerAutoStore interface {
 // Admin is the converged administrator auth/setup/scope/books component. It owns the setup code book and the two
 // failure limiters; scope address decisions live in the embedded ScopeDecider.
 type Admin struct {
-	d Deps
+	d          Deps
+	settingsMu sync.Mutex
+	file       AdminConfig
+	env        *AdminConfig
+	name       *string
+	bad        string
 
 	scope    *ScopeDecider
 	setup    *SetupBook
@@ -159,6 +154,10 @@ func New(d Deps) *Admin {
 		now = time.Now
 	}
 	a := &Admin{d: d, setup: NewSetupBook(now), fail: &LoginLimiter{}, public: &LoginLimiter{}, webauthn: newWebAuthnCeremonyBook(now)}
+	a.file = d.File
+	if d.Env != nil {
+		a.env = d.Env()
+	}
 	a.scope = NewScopeDecider(ScopeDeps{
 		Now:        now,
 		Prefixes:   d.Prefixes,
@@ -170,12 +169,6 @@ func New(d Deps) *Admin {
 	})
 	return a
 }
-
-// SetupBook exposes the first-run code book for root method wrappers/tests.
-func (a *Admin) SetupBook() *SetupBook { return a.setup }
-
-// ScopeDecider exposes the address decider for root wrappers.
-func (a *Admin) ScopeDecider() *ScopeDecider { return a.scope }
 
 func (a *Admin) now() time.Time {
 	if a.d.Now != nil {
@@ -197,19 +190,12 @@ func (a *Admin) adminDB() (AdminStore, bool) {
 	return a.d.AdminStore()
 }
 
-func (a *Admin) scopeNow() AdminScope {
-	if a.d.Scope != nil {
-		return a.d.Scope()
-	}
-	return AdminScope{}
-}
-
-func (a *Admin) sessionHours() int { return a.d.File().SessionLifetime() }
+func (a *Admin) sessionHours() int { return a.fileConfig().SessionLifetime() }
 
 // --- cookies / sessions ------------------------------------------------------------------------------------------
 
 const (
-	adminCookiePath            = "/api/v1/admin/"
+	AdminCookiePath            = "/api/v1/admin/"
 	adminSecureCookiePath      = "/"
 	adminSessionRenewThreshold = 6 * time.Hour
 	adminSessionRenewCooldown  = time.Minute
@@ -220,7 +206,7 @@ func adminCookiePathFor(secure bool, name string) string {
 	if secure && strings.HasPrefix(name, "__Host-") {
 		return adminSecureCookiePath
 	}
-	return adminCookiePath
+	return AdminCookiePath
 }
 
 func adminRenewWindow(hours int) time.Duration {
@@ -485,7 +471,7 @@ func (a *Admin) publicLimits() SecurityView { return PublicLimits(a.security()) 
 // trusted CIDRs. The original adminLANSource deliberately evaluates the "lan" decision even when the configured
 // access is loopback/cidrs/any, because the shared public rate-limit budget keys off whether the peer is LAN.
 func (a *Admin) LANSource(r *http.Request) bool {
-	cur := a.scopeNow()
+	cur := a.Scope()
 	lan := AdminScope{Access: AccessLAN, Trusted: cur.Trusted}
 	return a.scope.LANSource(lan, r)
 }
@@ -508,12 +494,8 @@ func retryAfter(w http.ResponseWriter, retry time.Duration) {
 	w.Header().Set("Retry-After", strconv.Itoa(seconds))
 }
 
-func (a *Admin) AddrInScope(scope AdminScope, ip netip.Addr) bool {
-	return a.scope.AddrInScope(scope, ip)
-}
-
-func (a *Admin) InScope(r *http.Request) bool  { return a.scope.InScope(a.scopeNow(), r) }
-func (a *Admin) CanSetup(r *http.Request) bool { return a.scope.CanSetup(a.scopeNow(), r) }
+func (a *Admin) InScope(r *http.Request) bool  { return a.scope.InScope(a.Scope(), r) }
+func (a *Admin) CanSetup(r *http.Request) bool { return a.scope.CanSetup(a.Scope(), r) }
 func (a *Admin) WouldAllow(r *http.Request, scope AdminScope) bool {
 	return a.scope.WouldAllow(scope, r)
 }
@@ -564,17 +546,3 @@ func (a *Admin) signedIn(w http.ResponseWriter, r *http.Request, store AdminStor
 	}
 	writeJSON(w, v)
 }
-
-// StartSession / SessionHours / SignedIn / RetryForTest / FailedForTest / RateLimited are root-adapter wrappers.
-func (a *Admin) StartSession(w http.ResponseWriter, r *http.Request, store AdminStore) (*db.AdminSession, error) {
-	return a.startSession(w, r, store)
-}
-
-func (a *Admin) SessionHours() int { return a.sessionHours() }
-
-func (a *Admin) SignedIn(w http.ResponseWriter, r *http.Request, store AdminStore) {
-	a.signedIn(w, r, store)
-}
-func (a *Admin) RetryForTest(r *http.Request) time.Duration              { return a.retry(r) }
-func (a *Admin) FailedForTest(r *http.Request)                           { a.failed(r) }
-func (a *Admin) RateLimited(w http.ResponseWriter, r *http.Request) bool { return a.rateLimited(w, r) }

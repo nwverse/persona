@@ -342,3 +342,23 @@ func TestCheckSecondaryDisplay(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeCheckBlocksProtectedScreen(t *testing.T) {
+	args := json.RawMessage(`{"app":"Example App","steps":[{"click":{"ref":"e:1"}}]}`)
+	benign := []App{{Name: "Example App", BundleID: "com.example.app", PID: 42, Running: true, Active: true}}
+	if v := NativeCheck("Example Mac", benign, []Window{}, "run_steps", args); v.Why != "" {
+		t.Fatalf("benign native screen refused: %+v", v)
+	}
+	front := []App{
+		{Name: "Example App", BundleID: "com.example.app", PID: 42, Running: true},
+		{Name: "System Settings", BundleID: "com.apple.systempreferences", PID: 7, Running: true, Active: true},
+	}
+	if v := NativeCheck("Example Mac", front, []Window{}, "run_steps", args); v.Why == "" || !strings.Contains(v.Why, "System Settings") {
+		t.Fatalf("frontmost protected app allowed: %+v", v)
+	}
+	z := 1
+	settingsWindow := Window{ID: 9, PID: 7, AppName: "System Settings", OnScreen: true, Bounds: &Rect{Width: 400, Height: 300}, Z: &z}
+	if v := NativeCheck("Example Mac", benign, []Window{settingsWindow}, "run_steps", args); v.Why == "" || !strings.Contains(v.Why, "System Settings") {
+		t.Fatalf("open System Settings window allowed: %+v", v)
+	}
+}

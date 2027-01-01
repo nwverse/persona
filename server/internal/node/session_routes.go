@@ -15,6 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -34,7 +36,7 @@ type codexHomeThread struct {
 }
 
 // sessionRouteIndex is an in-memory snapshot of all Persona-side route candidates on this node (#12604):
-// connected runtimes (runtimes_registry.go, runtimecodex.go), connected Codex app-server instances (codex_remote.go),
+// connected runtimes (resident/runtimeowner), connected Codex app-server instances (codex_remote.go),
 // and terminal hosts (ownership.go).
 type sessionRouteIndex struct {
 	bySession             map[string][]proto.SessionRoute
@@ -55,22 +57,10 @@ func utcOrZero(t time.Time) time.Time {
 	return t.UTC()
 }
 
-func runtimeRouteID(runtimeID, sessionID string) proto.SessionRouteID {
-	if runtimeID == "" {
-		return proto.SessionRouteID(sessionID)
-	}
-	return proto.SessionRouteID(runtimeID + "/" + sessionID)
-}
-
-func terminalRouteID(paneID string) proto.SessionRouteID {
-	ref := host.ParsePane(paneID)
-	return proto.SessionRouteID(ref.Kind + ":" + ref.ID)
-}
-
 func terminalAgentRoute(a host.Agent) proto.SessionRoute {
 	return proto.SessionRoute{
 		Kind:       proto.SessionRouteTerminal,
-		ID:         terminalRouteID(a.PaneID),
+		ID:         sessionexec.TerminalRouteID(a.PaneID),
 		Live:       a.AgentStatus != proto.StatusOffline,
 		LastActive: utcOrZero(a.LastTextAt),
 	}
@@ -132,49 +122,38 @@ func (n *Node) collectSessionRoutes(agents map[string]host.Agent) *sessionRouteI
 		}
 	}
 
-	// 2. Connected runtimes and any Codex threads their rows name (runtimes_registry.go, runtimecodex.go). Every
+	// 2. Connected runtimes and any Codex threads their rows name (resident/runtimeowner). Every
 	// session list collects these, so a row that only its runtime can reach is not indexed (#18617): with one
 	// connection, no Codex thread on it and no app-server thread, a row's session is reached by that connection and by
 	// the terminal routes below at most, and routesFor returns nil for a single route whether it is indexed or not.
 	contested := n.contestedPanesSnapshot()
 	if n.runtimes != nil {
-		n.runtimes.mu.Lock()
-		conns := make([]*runtimeConn, 0, len(n.runtimes.conns))
-		for _, h := range n.runtimes.conns {
-			conns = append(conns, h)
-		}
-		n.runtimes.mu.Unlock()
-
-		for _, h := range conns {
-			h.mu.Lock()
-			rtID := h.hello.Runtime
-			alone := len(conns) == 1 && len(h.codexThreads) == 0 && len(idx.appServerByThread) == 0
-			for i := range h.sessions {
-				s := &h.sessions[i]
-				if s.SessionID == "" || alone && !terminalRoutes(agents, contested, s.SessionID) {
-					continue
+		otherRoutes := len(agents) != 0 || len(contested) != 0 || len(idx.appServerByThread) != 0
+		connCount, rows := n.runtimes.ReachedSnapshot(otherRoutes)
+		for _, row := range rows {
+			alone := connCount == 1 && !row.HasThreads() && len(idx.appServerByThread) == 0
+			if alone && !terminalRoutes(agents, contested, row.SessionID()) {
+				continue
+			}
+			r := proto.SessionRoute{
+				Kind:       proto.SessionRouteRuntime,
+				ID:         runtimeowner.RouteID(row.Runtime(), row.SessionID()),
+				Live:       row.Live(),
+				LastActive: utcOrZero(row.UpdatedAt()),
+			}
+			idx.addSession(row.SessionID(), r)
+			if thread := row.Thread(); thread != "" {
+				if idx.runtimeThread == nil {
+					idx.runtimeThread = map[string]string{}
+					idx.runtimeByThread = map[string][]proto.SessionRoute{}
+					idx.runtimeLiveByThread = map[string]bool{}
 				}
-				r := proto.SessionRoute{
-					Kind:       proto.SessionRouteRuntime,
-					ID:         runtimeRouteID(rtID, s.SessionID),
-					Live:       s.Status != proto.StatusOffline,
-					LastActive: utcOrZero(s.UpdatedAt),
-				}
-				idx.addSession(s.SessionID, r)
-				if thread := h.codexThreads[s.SessionID]; thread != "" {
-					if idx.runtimeThread == nil {
-						idx.runtimeThread = map[string]string{}
-						idx.runtimeByThread = map[string][]proto.SessionRoute{}
-						idx.runtimeLiveByThread = map[string]bool{}
-					}
-					idx.runtimeThread[s.SessionID] = thread
-					idx.runtimeByThread[thread] = append(idx.runtimeByThread[thread], r)
-					if r.Live {
-						idx.runtimeLiveByThread[thread] = true
-					}
+				idx.runtimeThread[row.SessionID()] = thread
+				idx.runtimeByThread[thread] = append(idx.runtimeByThread[thread], r)
+				if r.Live {
+					idx.runtimeLiveByThread[thread] = true
 				}
 			}
-			h.mu.Unlock()
 		}
 	}
 

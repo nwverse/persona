@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Deserializer};
 
 use crate::ids_wire::{ConversationID, TodoID};
-use crate::projection_input::{Record, Time};
-use crate::todo::{ReviewState, SessionKey, normalized_pr, related_keys};
+use crate::projection_input::{Record, SessionKey, Time};
+use crate::todo::{ReviewState, normalized_pr, related_keys};
 
 pub(super) const MINUTE: i128 = 60_000_000_000;
 pub(super) const DAY: i128 = 24 * 60 * MINUTE;
@@ -250,8 +250,8 @@ impl Todo {
 
 impl List {
     pub fn visible(&self) -> Result<Vec<&Todo>, &'static str> {
-        let mut ids = HashSet::new();
-        let mut visible = Vec::new();
+        let mut ids = HashSet::with_capacity(self.todos.len());
+        let mut visible = Vec::with_capacity(self.todos.len());
         for t in &self.todos {
             t.validate()?;
             if !ids.insert(&t.id) {

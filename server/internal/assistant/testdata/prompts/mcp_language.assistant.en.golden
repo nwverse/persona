@@ -2477,7 +2477,7 @@
   },
   {
     "name": "kb_update",
-    "description": "dirs machine:path. Merge/unmerge alone. Tags win. remove_* unlinks. User-only: parent (\"\"=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary owner. retire_memory: kb_get IDs (main/bound lead).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "dirs machine:path. Merge/unmerge alone. Tags win. User-only: parent (\"\"=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary. retire_memory: kb_get IDs (main/bound lead).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2565,7 +2565,7 @@
             },
             "target": {
               "type": "string",
-              "description": "YYYY-MM-DD"
+              "format": "date"
             },
             "state": {
               "type": "string",
@@ -2609,7 +2609,7 @@
           "items": {
             "type": "string"
           },
-          "description": "replace; [] clears"
+          "description": "replace"
         },
         "status": {
           "type": "string",
@@ -2630,7 +2630,7 @@
         },
         "communication_style": {
           "type": "string",
-          "description": "chats/people; \"\" clears"
+          "description": "\"\" clears"
         },
         "importance": {
           "type": "string",
@@ -2693,6 +2693,12 @@
           }
         },
         "dirs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "remove_dirs": {
           "type": "array",
           "items": {
             "type": "string"
@@ -3733,7 +3739,7 @@
   },
   {
     "name": "task_plan",
-    "description": "Auto:main/lead,readonly,user_requested,preapproved;owner_step:开始(money/irreversible);auto outward=no-card+audit.Queued!=start.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work.task-plan;Speed:standard/fast/ultrafast\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Explicit repo URL/path wins. Optional lookup only for repo work. task_type=review + todo_id starts a new read-only session. External only: review_scope.\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3765,6 +3771,12 @@
               "why"
             ],
             "properties": {
+              "review_scope": {
+                "type": "string",
+                "enum": [
+                  "external_or_untracked"
+                ]
+              },
               "task_type": {
                 "type": "string",
                 "enum": [
@@ -3824,6 +3836,14 @@
                   "type": "string"
                 },
                 "description": "Full-text rule slugs"
+              },
+              "project_memory_mode": {
+                "type": "string",
+                "enum": [
+                  "index",
+                  "full",
+                  "none"
+                ]
               },
               "skip_project_memory": {
                 "type": "boolean",
@@ -4156,7 +4176,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Advice. See boundary_constraints"
+                "description": "Advisory"
               },
               "boundary_constraints": {
                 "type": "object",
@@ -4263,8 +4283,7 @@
                 "type": "string"
               },
               "tier": {
-                "type": "string",
-                "description": "preset;speed wins"
+                "type": "string"
               },
               "speed": {
                 "type": "string",

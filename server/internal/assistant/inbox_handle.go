@@ -155,7 +155,7 @@ func (s *Service) deliverNotes(ctx context.Context, r ledger.Ref) {
 		// Pending notes contain the item's full context. An unknown current boundary leaves them queued, never delivered.
 		return
 	}
-	s.quarantineInboxVisibility(ctx, fullCfg.Visibility)
+	s.inboxAccess().Quarantine(ctx, fullCfg.Visibility)
 	owner, language := inboxPromptOwner(hello), answerLanguage(hello.Locale)
 	turnDraftSeq, turnDraftSeqErr := s.Durable().CurrentGlobalSeq(ctx)
 	now := time.Now()
@@ -168,7 +168,7 @@ func (s *Service) deliverNotes(ctx context.Context, r ledger.Ref) {
 	}
 	defer d.Close(ctx)
 	// Reauthorize the current item and merged members after any quarantine rollback.
-	allowed, visibilityErr := s.inboxItemModelAllowed(ctx, id)
+	allowed, visibilityErr := s.inboxAccess().IDAllowed(ctx, id)
 	if visibilityErr != nil || !allowed || ctx.Err() != nil {
 		return
 	}
@@ -517,7 +517,7 @@ func (s *Service) judgeInboxAssociation(ctx context.Context, r ledger.Ref, froze
 	if tasks = s.scopeInboxTasks(repo, keys, tasks); len(tasks) == 0 {
 		return "", "", false, nil
 	}
-	allowed, visibilityErr := s.inboxItemModelAllowed(ctx, asked.ID)
+	allowed, visibilityErr := s.inboxAccess().IDAllowed(ctx, asked.ID)
 	if visibilityErr != nil {
 		return "", "", false, visibilityErr
 	}

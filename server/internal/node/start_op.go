@@ -10,8 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/sessionexec"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -23,10 +21,13 @@ import (
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/machineops"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/node/startreceipt"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
@@ -151,7 +152,7 @@ func (n *Node) liveSessionInWorkspace(cwd string) (proto.Session, bool) {
 	}
 	key := realPath(filepath.Clean(cwd))
 	if n.runtimes != nil {
-		for _, row := range n.runtimes.appendSessions(nil) {
+		for _, row := range n.runtimes.AppendSessions(nil) {
 			if row.Assistant || row.Archived || row.StartError != "" ||
 				row.Status == proto.StatusOffline || row.Status == proto.StatusInterrupted ||
 				row.ReadOnlyReason == stoppedReason || strings.TrimSpace(row.Cwd) == "" {
@@ -317,7 +318,7 @@ func (n *Node) settleSessionStart(ctx context.Context, method string, p *session
 		if err := n.resumeHostRefusal(ctx, p.Host); err != nil {
 			return nil, release, err
 		}
-		return nil, release, resumeUnknown()
+		return nil, release, termflow.ResumeUnknown()
 	}
 	if method == "session.start" && p.ResumeSessionID != "" {
 		if ctx, release, err = n.pinBackend(ctx, p.ResumeSessionID, &p.Cwd, true); err != nil {
@@ -365,7 +366,7 @@ func (n *Node) settleSessionStart(ctx context.Context, method string, p *session
 // Antigravity session whose owner is away or unclear, and for a Cursor conversation read from disk; runtimeForGen and
 // cursorStored let session.start through.
 func (n *Node) startOwnerRefusal(ctx context.Context, method, id string, route proto.SessionRouteRef, hasRoute bool) error {
-	var h *runtimeConn
+	var h *runtimeowner.Conn
 	var gen, memRev uint64
 	if hasRoute {
 		if route.Kind != proto.SessionRouteRuntime {
@@ -373,7 +374,7 @@ func (n *Node) startOwnerRefusal(ctx context.Context, method, id string, route p
 		}
 		var ok bool
 		if h, id, gen, ok = n.runtimeForRouteGen(route); !ok {
-			return routeUnavailable(route)
+			return sessionexec.RouteUnavailable(route)
 		}
 		var err error
 		if gen, memRev, err = n.validateDesktopOwner(ctx, method, id, h, gen, true); err != nil {
@@ -381,7 +382,7 @@ func (n *Node) startOwnerRefusal(ctx context.Context, method, id string, route p
 		}
 	}
 	if _, _, held := n.agyOpenCall(method, id); held {
-		return refusal(codeAgyInTerminal, i18n.T(i18n.Default, "rpc-errors.agy_in_terminal"), nil)
+		return sessionexec.Refusal(codeAgyInTerminal, i18n.T(i18n.Default, "rpc-errors.agy_in_terminal"), nil)
 	}
 	if !hasRoute {
 		if a, ok := n.agent(id); ok && a.Agent == cursorAgent {
@@ -398,11 +399,11 @@ func (n *Node) startOwnerRefusal(ctx context.Context, method, id string, route p
 			return err
 		}
 	}
-	desktop, dctx := isAgyDesktopSessionID(id), runtimeextras.WithRuntimeDispatchCtx(ctx, gen, hasRoute)
+	desktop, dctx := runtimeowner.IsAgyDesktopSessionID(id), runtimeextras.WithRuntimeDispatchCtx(ctx, gen, hasRoute)
 	if desktop {
 		dctx = runtimeextras.WithRuntimeDesktopDispatchCtx(ctx, gen, hasRoute, memRev)
 	}
-	_, err := n.runtimes.checkDispatchCtx(h, id, desktop, runtimeDispatchFrom(dctx))
+	_, err := n.runtimes.CheckDispatchCtx(h, id, desktop, runtimeextras.RuntimeDispatchFrom(dctx))
 	return err
 }
 
@@ -436,22 +437,22 @@ func (n *Node) resolveCallAliases(method string, p *sessionStartParams, params j
 // identityConflict refuses a call about a session whose id another source has too.
 func (n *Node) identityConflict(method string, p *sessionStartParams) error {
 	if n.codexBlocked(p.SessionID) && (strings.HasPrefix(method, "session.") || strings.HasPrefix(method, "terminal.") || method == "assistant.send" || method == assistantwire.DeviceAssistantAnswerAgain || method == "assistant.permissions.reset") {
-		return refusal("identity_conflict", "会话 ID 与另一来源重复，不能判断操作目标；未读取或发送", nil)
+		return sessionexec.Refusal("identity_conflict", "会话 ID 与另一来源重复，不能判断操作目标；未读取或发送", nil)
 	}
 	if n.codexBlocked(p.ResumeSessionID) && devicewire.IsSessionStart(method) {
-		return refusal("identity_conflict", "会话 ID 与另一来源重复，不能恢复", nil)
+		return sessionexec.Refusal("identity_conflict", "会话 ID 与另一来源重复，不能恢复", nil)
 	}
 	return nil
 }
 
 // callRoute is the route the manager leased for a call, in its params or else in ctx.
 func callRoute(ctx context.Context, params json.RawMessage) (proto.SessionRouteRef, bool, error) {
-	route, present, valid := parseRouteParamStrict(params)
+	route, present, valid := runtimeextras.ParseRouteParamStrict(params)
 	if present && !valid {
-		return route, false, routeUnavailable(route)
+		return route, false, sessionexec.RouteUnavailable(route)
 	}
 	if !present {
-		route, present = sessionRouteFrom(ctx)
+		route, present = sessionexec.RouteFrom(ctx)
 	}
 	return route, present, nil
 }
@@ -468,7 +469,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 	}
 	if startKey != "" {
 		if p.ResumeSessionID != "" || p.InPane != "" {
-			return nil, refusal("invalid_params", "idempotency_key requires a new Agent", nil)
+			return nil, sessionexec.Refusal("invalid_params", "idempotency_key requires a new Agent", nil)
 		}
 		replay, finish, err := n.books().Starts().Begin(ctx, n.dir, startKey)
 		if err != nil {
@@ -485,25 +486,25 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 		return nil, err
 	}
 	if err := p.Orchestrator.Validate(); err != nil {
-		return nil, refusal("invalid_orchestrator_model", err.Error(), nil)
+		return nil, sessionexec.Refusal("invalid_orchestrator_model", err.Error(), nil)
 	}
 	p.Orchestrator = p.Orchestrator.Normalized()
 	if dec, blocked := n.stopLoss.CheckStart(cmp.Or(p.TodoCreationID, p.TaskID, p.CreationID), cmp.Or(p.SessionID, p.ResumeSessionID), p.Launcher, p.Model, n.lookupStopLossSession); blocked {
-		return nil, refusal(proto.CodeStopLossBlocked, dec.Reason(), nil)
+		return nil, sessionexec.Refusal(proto.CodeStopLossBlocked, dec.Reason(), nil)
 	}
 	if p.Orchestrator != nil && p.ResumeSessionID != "" {
-		return nil, refusal("orchestrator_override_unsupported", "orchestrator settings require a new Antigravity session", nil)
+		return nil, sessionexec.Refusal("orchestrator_override_unsupported", "orchestrator settings require a new Antigravity session", nil)
 	}
 	if (p.IsSubagent || p.ParentSessionID != "" || p.ParentMachineID != "" || p.SubagentOrigin != "") && p.ResumeSessionID != "" {
-		return nil, refusal("subagent_resume_unsupported", "subagent provenance requires a new session", nil)
+		return nil, sessionexec.Refusal("subagent_resume_unsupported", "subagent provenance requires a new session", nil)
 	}
 	subagentStart := p.IsSubagent || p.ParentSessionID != "" || p.ParentMachineID != "" || p.SubagentOrigin != ""
 	if len(p.ModelAliases) != 0 {
-		_, onRuntime := engineRuntimes[cmp.Or(p.Host, n.defaultKind())]
+		onRuntime := runtimeowner.IsEngine(cmp.Or(p.Host, n.defaultKind()))
 		runtime, _ := n.startRuntimeIn(withStartHost(ctx, p.Host), p.Launcher)
 		if p.ResumeSessionID != "" || onRuntime || runtime != nil || isDesktopLauncher(p.Launcher) ||
 			isCodexAppLauncher(p.Launcher) || !n.claudeOwner(n.startAgentType(p.Launcher, p.AgentType)).modelAliases() {
-			return nil, refusal("model_aliases_unsupported", "model_aliases require a new Claude Code terminal session", nil)
+			return nil, sessionexec.Refusal("model_aliases_unsupported", "model_aliases require a new Claude Code terminal session", nil)
 		}
 		modelAliases = &p.ModelAliases
 	}
@@ -528,19 +529,19 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 	if p.ResumeSessionID == "" && (p.ExclusiveWorkspace || localws.LaunchFrom(ctx) != nil) && strings.TrimSpace(p.Cwd) != "" {
 		releaseWS, ok := n.beginWorkspaceStart(p.Cwd)
 		if !ok {
-			return nil, refusal(proto.CodeWorkspaceStartInFlight, "Another task session is already starting in this workspace.", map[string]any{"retryable": true})
+			return nil, sessionexec.Refusal(proto.CodeWorkspaceStartInFlight, "Another task session is already starting in this workspace.", map[string]any{"retryable": true})
 		}
 		defer releaseWS()
 		if p.ExclusiveWorkspace {
 			if existing, active := n.liveSessionInWorkspace(p.Cwd); active {
-				return nil, refusal(proto.CodeWorkspaceSessionActive, "A live session is already running in this workspace.", map[string]any{"session_id": existing.SessionID})
+				return nil, sessionexec.Refusal(proto.CodeWorkspaceSessionActive, "A live session is already running in this workspace.", map[string]any{"session_id": existing.SessionID})
 			}
 		}
 	}
 	if p.BoundaryConstraints != nil {
 		normBC, err := p.BoundaryConstraints.Normalize()
 		if err != nil {
-			return nil, refusal("invalid_params", err.Error(), nil)
+			return nil, sessionexec.Refusal("invalid_params", err.Error(), nil)
 		}
 		if normBC.Active() {
 			n.applySessionBoundaryConstraints(cmp.Or(p.SessionID, p.ResumeSessionID), normBC)
@@ -554,7 +555,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 	if len(p.ToolEnv) > 0 {
 		normToolEnv, err := proto.SanitizeToolEnv(p.ToolEnv)
 		if err != nil {
-			return nil, refusal("invalid_params", err.Error(), nil)
+			return nil, sessionexec.Refusal("invalid_params", err.Error(), nil)
 		}
 		ctx = withStartToolEnv(ctx, normToolEnv)
 	}
@@ -606,16 +607,16 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 		(p.ResumeSessionID == "" || p.AgentType != ompAgent && launcherAgentType(p.Launcher) != ompAgent) {
 		startCtx := withStartHost(ctx, p.Host)
 		runtime, _ := n.startRuntimeIn(startCtx, p.Launcher)
-		if (p.ResumeSessionID == "" && runtime != nil && (runtime.id() == agyAgent || runtime.id() == agyDesktopRuntimeID) && !n.usesAgyPane(startCtx, p.Launcher, p.AgentType)) ||
+		if (p.ResumeSessionID == "" && runtime != nil && (runtime.ID() == agyAgent || runtime.ID() == agyDesktopRuntimeID) && !n.usesAgyPane(startCtx, p.Launcher, p.AgentType)) ||
 			n.willRouteCursorACPStart(ctx, p.Host, p.InPane, p.ResumeSessionID, p.Launcher, p.AgentType) {
 			runtimeImages = p.Images
 		} else {
-			paths, err := n.saveImages(p.Images)
+			paths, err := n.SaveImages(p.Images)
 			if err != nil {
 				return nil, err
 			}
 			// Terminal starts use the same attachment block as session.send.
-			p.Prompt = strings.TrimSpace(n.attachSavedImages(p.Prompt, paths, p.Images))
+			p.Prompt = strings.TrimSpace(n.AttachSavedImages(p.Prompt, paths, p.Images))
 		}
 	}
 	ctx, taskSpace := withTaskSpace(ctx, p.TaskID, p.WorkspaceID, p.WorkspaceLabel)
@@ -672,20 +673,20 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 	}
 	requestedHost := p.Host
 	if p.ResumeSessionID != "" && p.Host == "" {
-		resumeCtx, err := n.forkTerminal(n.withResumeHost(ctx, p.ResumeSessionID), p.ResumeSessionID)
+		resumeCtx, err := n.ForkTerminal(n.WithResumeHost(ctx, p.ResumeSessionID), p.ResumeSessionID)
 		if err != nil {
 			return nil, err
 		}
-		p.Host = n.startKind(resumeCtx)
+		p.Host = n.StartKind(resumeCtx)
 	}
 	var work workStartOptions
 	if method == devicewire.MethodStartWorkSession {
 		if p.ResumeSessionID != "" {
-			return nil, workStartRefused("work_target_required", "A work session must be new.")
+			return nil, sessionexec.Refusal("work_target_required", "A work session must be new.", nil)
 		}
 		cwd, _, err := n.checkStart(p.Cwd, p.Launcher, "", p.PermissionMode, p.Effort, p.AgentType)
 		if err != nil {
-			return nil, workStartRefused("work_project_unavailable", "The project folder or start options are no longer valid.")
+			return nil, sessionexec.Refusal("work_project_unavailable", "The project folder or start options are no longer valid.", nil)
 		}
 		p.Cwd = cwd
 		opts, err := n.workSessionOptions(ctx, p.Launcher, p.ConfiguredAgent, p.Host, p.Configured, p.Model != "")
@@ -701,7 +702,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 		if _, exists := n.state.Get(p.SessionID); exists {
 			return nil, errors.New("creation identifier requires a new session")
 		}
-		if n.transcriptPath(p.SessionID) != "" {
+		if n.TranscriptPath(p.SessionID) != "" {
 			return nil, errors.New("creation identifier cannot adopt existing history")
 		}
 	}
@@ -716,7 +717,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 		if kind == ompAgent {
 			return nil, ompOptionsRefusal(ctx)
 		}
-		if _, runtime := engineRuntimes[cmp.Or(p.Host, n.defaultKind())]; runtime { // the start's host is a runtime (Paseo)
+		if runtime := runtimeowner.IsEngine(cmp.Or(p.Host, n.defaultKind())); runtime { // the start's host is a runtime (Paseo)
 			kind = "runtime"
 		}
 		if h, _ := n.startRuntimeIn(withStartHost(ctx, p.Host), p.Launcher); h != nil { // what runtimeStart below would start it in
@@ -734,7 +735,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 		if kind == "" {
 			kind = launcherAgentType(p.Launcher)
 		}
-		if _, runtime := engineRuntimes[cmp.Or(p.Host, n.defaultKind())]; runtime {
+		if runtime := runtimeowner.IsEngine(cmp.Or(p.Host, n.defaultKind())); runtime {
 			kind = "runtime"
 		}
 		if h, _ := n.startRuntime(p.Launcher); h != nil {
@@ -758,12 +759,12 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 			rp.Prompt, echoPrompt = "", ""
 		}
 	}
-	if p.ResumeSessionID == "" && runtimeIDRe.MatchString(p.SessionID) {
+	if p.ResumeSessionID == "" && runtimeowner.ValidID(p.SessionID) {
 		// Preserve the hub ID for recovery after a lost start response.
 		rp.SessionID = p.SessionID
 	}
 	if p.SecretTicket != "" { // only a new Claude Code start in a terminal takes one (secrets.Stage.Reserve)
-		_, onRuntime := engineRuntimes[cmp.Or(p.Host, n.defaultKind())]
+		onRuntime := runtimeowner.IsEngine(cmp.Or(p.Host, n.defaultKind()))
 		if h, _ := n.startRuntimeIn(withStartHost(ctx, p.Host), p.Launcher); h != nil || onRuntime || p.ResumeSessionID != "" || isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher) {
 			return nil, secrets.RefuseStart()
 		}
@@ -772,7 +773,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 		}
 	}
 	if !p.Orchestrator.Empty() && (isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher)) {
-		return nil, refusal("orchestrator_unsupported", "Orchestrator settings require an Antigravity launcher", nil)
+		return nil, sessionexec.Refusal("orchestrator_unsupported", "Orchestrator settings require an Antigravity launcher", nil)
 	}
 	visitor, err := n.sessionFlags().CheckAgentVisitor(ctx, n.guests(nil), p.ResumeSessionID, p.SessionID, p.Cwd, p.Visitor, n.awaitStateLoaded)
 	if err != nil {
@@ -806,8 +807,8 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 	}
 	if work.runtime != nil {
 		rp.Model = work.runtimeModel
-		if !p.Orchestrator.Empty() && !workAgentFamily(work.runtime.agent()).Orchestrator {
-			return nil, refusal("orchestrator_unsupported", "Orchestrator settings require an Antigravity launcher", nil)
+		if !p.Orchestrator.Empty() && !runtimeextras.WorkAgentFamily(work.runtime.Agent()).Orchestrator {
+			return nil, sessionexec.Refusal("orchestrator_unsupported", "Orchestrator settings require an Antigravity launcher", nil)
 		}
 		s, instead, err := n.runtimeStartOn(ctx, work.runtime, rp)
 		res, err := n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
@@ -858,7 +859,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 		}
 	}
 	ctx = withStartHost(ctx, p.Host)
-	if _, ok := engineRuntimes[n.startKind(ctx)]; ok { // the start's host is a runtime (Paseo): it is its (runtimecontrol.go)
+	if ok := runtimeowner.IsEngine(n.StartKind(ctx)); ok { // the start's host is a runtime (Paseo): it is its (runtimecontrol.go)
 		s, instead, err := n.startOnEngineRuntime(ctx, rp)
 		res, err := n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 		return withInstead(res, err, instead)
@@ -868,9 +869,9 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 	// The terminal worker owns the echo, including when the RPC returns before it starts.
 	terminalEcho := echo
 	echo = nil
-	if workAgentFamily(n.startAgentType(p.Launcher, p.AgentType)).ReadonlyStartUnsupported &&
+	if runtimeextras.WorkAgentFamily(n.startAgentType(p.Launcher, p.AgentType)).ReadonlyStartUnsupported &&
 		(p.EnforceReadonly || (p.ResumeSessionID != "" && n.isDispatchReadonly(p.ResumeSessionID))) {
-		return nil, readonlyStartUnsupported()
+		return nil, termflow.ReadonlyStartUnsupported()
 	}
 	if p.Async && p.ResumeSessionID == "" && n.claudeOwner(n.startAgentType(p.Launcher, p.AgentType)).asyncStart() {
 		s, err := n.startAsyncIn(p.Host, p.SessionID, p.Cwd, p.Launcher, p.Prompt, p.WorkspaceID, p.PermissionMode, p.Effort, tab, modelExecution{startEcho: terminalEcho, ModelAliases: modelAliases, ExplicitModel: p.ExplicitModel, CodexEffortFallback: p.CodexEffortFallback, Source: p.ModelSource, InPane: p.InPane, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, SkipLiveReplies: p.SkipLiveReplies, Visitor: visitor, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, Ultracode: p.Ultracode, SecretTicket: p.SecretTicket, Goal: goal, Speed: p.Speed, TaskInstructions: p.TaskInstructions, TaskAttachments: p.TaskAttachments, taskSpace: taskSpace})

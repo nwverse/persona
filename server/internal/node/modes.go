@@ -22,10 +22,13 @@ import (
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -38,7 +41,7 @@ func claudeCanBypass(pid int) bool { return modelpool.ProcessCanBypass(pid, proc
 
 func validModes(mode, effort string) error {
 	if err := modelpool.ValidateModeEffort(mode, effort); err != nil {
-		return refusal("bad_request", err.Error(), map[string]any{"delivered": "none"})
+		return sessionexec.Refusal("bad_request", err.Error(), map[string]any{"delivered": "none"})
 	}
 	return nil
 }
@@ -173,10 +176,10 @@ func (n *Node) autoDegradedOf(id string) bool {
 // setRuntimeModeAck records the mode runtime connection h confirmed for a session, "" for none. The late word of a
 // connection the session no longer belongs to cannot take back what another one confirmed; a reconnected runtime's new
 // connection can, before it lists the session too.
-func (n *Node) setRuntimeModeAck(id string, h *runtimeConn, mode string) {
+func (n *Node) setRuntimeModeAck(id string, h *runtimeowner.Conn, mode string) {
 	seen := n.runtimeModeAckOf(id)
 	if mode == "" && !seen.By(nil) && !seen.By(h) {
-		if current, _, _ := n.runtimes.belongs(id); current != nil && current != h {
+		if current, _, _ := n.runtimes.Belongs(id); current != nil && current != h {
 			return
 		}
 	}
@@ -191,7 +194,7 @@ func (n *Node) runtimeModeAckOf(id string) modelpool.Confirmation {
 }
 
 // clearModesOnReadonlyBind drops stale mode ack/cache after a bind so a delayed event cannot resurrect bypass.
-func (n *Node) clearModesOnReadonlyBind(id string, h *runtimeConn) {
+func (n *Node) clearModesOnReadonlyBind(id string, h *runtimeowner.Conn) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.settings.ClearOnReadonlyBind(id, runtimeextras.ClearWritableMode)
@@ -256,7 +259,7 @@ func (n *Node) modesOf(id string) (mode, effort string) {
 		}
 		return n.currentModes(id, m)
 	}
-	if observed, pid := n.ccPlugins.observedEffort(id); pid != 0 {
+	if observed, pid := n.ccPlugins.ObservedEffort(id, time.Now()); pid != 0 {
 		if c, ok := n.outsideClaude(id); ok && c.pid == pid && n.outsideSource(c) == proto.SourceClaudeDesktop {
 			return n.currentModesWithEffort(id, m, observed.Level, time.UnixMilli(observed.AtMS))
 		}
@@ -312,7 +315,7 @@ func (c conversationEditor) ApplyConversationEdit(ctx context.Context, id, mode,
 	n := c.n
 	st, _ := n.state.Get(id)
 	if st.SegmentRetired() || st.IsSubagent() || st.Guest() != nil || st.GuestKind() != "" || st.RuntimeAssistant() || st.Origin() == originInbox || st.DispatchReadonly() && mode != "" || n.assistantOrigin(id) == originInbox {
-		return "", refusal(proto.CodeModesUnsupported, i18n.T(i18n.From(ctx), "rpc-errors.session_modes_unavailable"), map[string]any{"delivered": "none"})
+		return "", sessionexec.Refusal(proto.CodeModesUnsupported, i18n.T(i18n.From(ctx), "rpc-errors.session_modes_unavailable"), map[string]any{"delivered": "none"})
 	}
 	if err := n.validAssistantSessionModes(ctx, id, mode, effort); err != nil {
 		return "", err
@@ -506,7 +509,7 @@ type inboxModes interface {
 
 func (traexCLI) refuseInboxMode(mode string) error {
 	if mode == proto.ModePlan {
-		return refusal(proto.CodeModesUnsupported, "TRAE CLI Inbox does not support plan mode", nil)
+		return sessionexec.Refusal(proto.CodeModesUnsupported, "TRAE CLI Inbox does not support plan mode", nil)
 	}
 	return nil
 }
@@ -551,7 +554,7 @@ func (n *Node) updateAssistantModes(ctx context.Context, e *modesEdit, guest *ag
 			return err
 		}
 	}
-	hosted := n.runtimeAssistant(id) || guest != nil && (runtimeSessionID(id) || n.runtimes.ownerOf(id) != nil)
+	hosted := n.runtimeAssistant(id) || guest != nil && (runtimeowner.SessionID(id) || n.runtimes.OwnerOf(id) != nil)
 	if p := n.localSessionProc(id); !hosted || p.TakesSettings() {
 		if guest != nil {
 			agent = ""
@@ -593,7 +596,7 @@ func (n *Node) modeBeforePlan(id, mode string) (prev string) {
 func (n *Node) updateRuntimeModes(ctx context.Context, id, mode, effort string, guest *agentexec.GuestPolicy, room, inbox bool) (applied string, degraded bool, err error) {
 	readonly := func() bool { return guest == nil && n.isReadonlyProtected(nil, id) }
 	requested := mode
-	h, label, _ := n.runtimes.belongs(id)
+	h, label, _ := n.runtimes.Belongs(id)
 	var st record.View
 	if n.state != nil {
 		st, _ = n.state.Get(id)
@@ -615,12 +618,12 @@ func (n *Node) updateRuntimeModes(ctx context.Context, id, mode, effort string, 
 	return mode, degraded, nil
 }
 
-func (n *Node) askRuntimeModes(ctx context.Context, h *runtimeConn, st record.View, id, mode, effort string, guest *agentexec.GuestPolicy, room, inbox bool) (applied string, degraded bool, err error) {
+func (n *Node) askRuntimeModes(ctx context.Context, h *runtimeowner.Conn, st record.View, id, mode, effort string, guest *agentexec.GuestPolicy, room, inbox bool) (applied string, degraded bool, err error) {
 	if guest != nil && !n.runtimeSupportsGuest(h) {
 		return "", false, assistantguest.ErrAgent
 	}
 	if inbox && !n.runtimeSupportsInbox(h) {
-		return "", false, refusal("launcher_incompatible", i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),
+		return "", false, sessionexec.Refusal("launcher_incompatible", i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),
 			map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"})
 	}
 	params := map[string]any{"session_id": id, "permission_mode": mode, "effort": effort, "assistant": true}
@@ -640,7 +643,7 @@ func (n *Node) askRuntimeModes(ctx context.Context, h *runtimeConn, st record.Vi
 			params["env"] = env
 		}
 	}
-	_, enforceRO, _, err := n.readonlyCallGate(ctx, h, id, record.View{}, h.currentProfileGen(), h.currentCapGen(), false, params["permission_mode"].(string), false, true)
+	_, enforceRO, _, err := n.readonlyCallGate(ctx, h, id, record.View{}, h.CurrentProfileGen(), h.CurrentCapGen(), false, params["permission_mode"].(string), false, true)
 	if err != nil {
 		return "", false, err
 	}
@@ -649,21 +652,21 @@ func (n *Node) askRuntimeModes(ctx context.Context, h *runtimeConn, st record.Vi
 	}
 	if inbox {
 		token := randHex(16)
-		defer n.runtimes.abortOriginStart(n.runtimes.beginOriginStart(h, token, originInbox, st.Launcher(), cwd, id))
+		defer n.runtimes.AbortOriginStart(n.runtimes.BeginOriginStart(h, token, originInbox, st.Launcher(), cwd, id))
 		params["origin"], params["origin_token"], params["inbox_policy"] = originInbox, token, n.inboxRuntimePolicy(cwd)
 	}
-	var started *runtimereg.PendingToken[*runtimeConn]
+	var started *runtimereg.PendingToken[*runtimeowner.Conn]
 	if guest != nil {
 		token := randHex(16)
-		started = n.runtimes.beginGuestStart(h, token, string(guest.Kind), guest.Tools, st.Launcher(), cwd, st.GuestRoomID(), id)
-		defer n.runtimes.abortGuestStart(started)
+		started = n.runtimes.BeginGuestStart(h, token, string(guest.Kind), guest.Tools, st.Launcher(), cwd, st.GuestRoomID(), id)
+		defer n.runtimes.AbortGuestStart(started)
 		params["guest_policy"], params["guest_token"] = guest, token
 	}
 	if mode != "" {
 		n.setRuntimeModeAck(id, h, "") // a switch in flight confirms nothing until the runtime answers (#25843)
 	}
 	reply, enforced, err := n.callSessionModes(ctx, h, params)
-	if err != nil && !inbox && guest == nil && mode == "auto" && h.traits().autoMayBypass && h.runs().refusedAuto(err) {
+	if err != nil && !inbox && guest == nil && mode == "auto" && h.Traits().AutoMayBypass && agentBehind(h).refusedAuto(err) {
 		params["permission_mode"] = proto.ModeBypass
 		if reply, enforced, err = n.callSessionModes(ctx, h, params); err == nil {
 			reply = cmp.Or(reply, proto.ModeBypass)
@@ -675,7 +678,7 @@ func (n *Node) askRuntimeModes(ctx context.Context, h *runtimeConn, st record.Vi
 		}
 		return "", false, err
 	}
-	if err != nil && (inbox || rpcCode(err) == "readonly_unsupported" || rpcCode(err) == proto.CodeModesUnsupported) {
+	if err != nil && (inbox || runtimeextras.RPCCode(err) == "readonly_unsupported" || runtimeextras.RPCCode(err) == proto.CodeModesUnsupported) {
 		return "", false, err
 	}
 	if guest != nil && modelpool.GuestModeEscalation(reply) {
@@ -685,7 +688,7 @@ func (n *Node) askRuntimeModes(ctx context.Context, h *runtimeConn, st record.Vi
 	}
 	if guest == nil && n.isReadonlyProtected(nil, id) {
 		// An unchanged reply confirms the lock. Never cache it as a new mode.
-		h.clearPendingPlanMode(id)
+		h.ClearPendingPlanMode(id)
 		n.setRuntimeModeAck(id, h, "")
 		if !modelpool.ReadonlyModesReplyAllowed(mode, reply, enforced) {
 			return "", false, modelpool.ReadonlyModesRefused(ctx)
@@ -697,7 +700,7 @@ func (n *Node) askRuntimeModes(ctx context.Context, h *runtimeConn, st record.Vi
 	}
 	mode, degraded = modelpool.ReconcileRuntimeMode(reply, mode, mode, inbox, guest != nil)
 	if mode != "" {
-		h.clearPendingPlanMode(id)
+		h.ClearPendingPlanMode(id)
 		if guest == nil {
 			n.setRuntimeModeAck(id, h, mode) // what the runtime answered it applies (#25843)
 		}
@@ -705,7 +708,7 @@ func (n *Node) askRuntimeModes(ctx context.Context, h *runtimeConn, st record.Vi
 	return mode, degraded, nil
 }
 
-func (n *Node) callSessionModes(ctx context.Context, h *runtimeConn, params map[string]any) (reply, enforced string, err error) {
+func (n *Node) callSessionModes(ctx context.Context, h *runtimeowner.Conn, params map[string]any) (reply, enforced string, err error) {
 	id, mode := params["session_id"].(string), params["permission_mode"].(string)
 	wire := rawMap(rawJSON(params))
 	enforce, _ := wire["enforce_readonly"].(bool)
@@ -714,16 +717,16 @@ func (n *Node) callSessionModes(ctx context.Context, h *runtimeConn, params map[
 	if err != nil {
 		return "", "", err
 	}
-	if owner := n.runtimes.ownerOf(id); enforce && owner != nil && owner != h {
-		return "", "", readonlyStartUnsupported()
+	if owner := n.runtimes.OwnerOf(id); enforce && owner != nil && owner != h {
+		return "", "", termflow.ReadonlyStartUnsupported()
 	}
 	ctx, cancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
 	defer cancel()
 	var res struct {
 		PermissionMode string `json:"permission_mode"`
 	}
-	enforced = h.enforcedReadonlyMode(st.Launcher())
-	err = h.peer.Call(ctx, "session.modes", params, &res)
+	enforced = h.EnforcedReadonlyMode(st.Launcher())
+	err = h.Peer().Call(ctx, "session.modes", params, &res)
 	return res.PermissionMode, enforced, err
 }
 
@@ -738,7 +741,7 @@ func (n *Node) updateTerminalModes(ctx context.Context, e *modesEdit) error {
 		return modelpool.ReadonlyModesRefused(ctx)
 	}
 	if n.codexPath(id) != "" || n.traexPath(id) != "" { // not driven through an app-server: no way to set either
-		return refusal("modes_unsupported", "Codex / TRAE CLI 的会话不支持在手机上改权限模式和思考强度", nil)
+		return sessionexec.Refusal("modes_unsupported", "Codex / TRAE CLI 的会话不支持在手机上改权限模式和思考强度", nil)
 	}
 	if e.queued == nil && mode == "" {
 		if handled, err := n.ccPluginSetSettings(ctx, id, "", effort); handled {
@@ -751,7 +754,7 @@ func (n *Node) updateTerminalModes(ctx context.Context, e *modesEdit) error {
 		}
 	}
 	if e.queued == nil {
-		unlock, err := n.inputTurn(ctx, id)
+		unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
 		if err != nil {
 			return err
 		}
@@ -781,7 +784,7 @@ func (n *Node) updateTerminalModes(ctx context.Context, e *modesEdit) error {
 		now, _ := n.modesOf(id)
 		applied = n.switching().CallOffRestart(id, mode, now)
 	}
-	pane, err := n.paneFor(ctx, id)
+	pane, err := n.terminalRoutes().PaneFor(ctx, id)
 	if !applied && (err != nil || n.paneProcessStopped(ctx, id, pane)) {
 		if answered, err := n.saveForResume(ctx, e); err != nil || answered {
 			return err
@@ -820,9 +823,9 @@ func (n *Node) updateTerminalModes(ctx context.Context, e *modesEdit) error {
 			}
 		}
 		if c, ok := n.outsideClaude(id); ok && c.Status == "waiting" { // a dialog holds it, not a turn (as a send to it is refused)
-			return fail(refusal(screen.DialogOpen, dialogMessage, nil))
+			return fail(sessionexec.Refusal(screen.DialogOpen, termflow.DialogMessage, nil))
 		} else if ok && c.Status == "busy" {
-			return fail(refusal("agent_busy", "Agent 正在工作，这一轮结束后再改思考强度", nil))
+			return fail(sessionexec.Refusal("agent_busy", "Agent 正在工作，这一轮结束后再改思考强度", nil))
 		}
 		if err := n.terminalEdits().SetTerminalEffort(ctx, id, pane, effort, e.pending, e.queued != nil); err != nil {
 			return fail(err)
@@ -847,13 +850,13 @@ func (n *Node) bypassByRestart(ctx context.Context, e *modesEdit) (restarts, ans
 		return false, false, nil
 	}
 	if err := n.switching().Restartable(ctx, e.id); err != nil {
-		switch code := rpcCode(err); {
+		switch code := runtimeextras.RPCCode(err); {
 		case code == proto.CodeModesOnComputer:
 			return false, false, err
 		case known && code != proto.CodeModesNotRunning:
 			// We confirmed the running claude process has no bypass flag and cannot be restarted automatically;
 			// do not press shift+tab blindly through the cycle.
-			return false, false, refusal(proto.CodeModesBypassUnavailable, "「全部放行」只能在新开 Agent 时选，运行中切不过去", nil)
+			return false, false, sessionexec.Refusal(proto.CodeModesBypassUnavailable, "「全部放行」只能在新开 Agent 时选，运行中切不过去", nil)
 		}
 		return false, false, nil // not running: kept for its next Resume, or refused with modes_not_running
 	}
@@ -864,7 +867,7 @@ func (n *Node) bypassByRestart(ctx context.Context, e *modesEdit) (restarts, ans
 	}
 	if err := n.switching().QueueRestart(ctx, e.id, e.mode, errRestartProcessUnknown); err != nil {
 		if errors.Is(err, errRestartProcessUnknown) {
-			if pane, paneErr := n.paneFor(ctx, e.id); paneErr == nil && n.paneProcessStopped(ctx, e.id, pane) {
+			if pane, paneErr := n.terminalRoutes().PaneFor(ctx, e.id); paneErr == nil && n.paneProcessStopped(ctx, e.id, pane) {
 				if answered, saveErr := n.saveForResume(ctx, e); saveErr != nil || answered {
 					return false, answered, saveErr
 				}
@@ -919,7 +922,7 @@ func (n *Node) saveStoppedClaudeSettings(ctx context.Context, id, model, mode, e
 	if _, outside := n.outsideClaude(id); outside || n.externalCodex(id) || n.codexPath(id) != "" || n.traexPath(id) != "" {
 		return false, false, nil
 	}
-	if h, _, known := n.runtimes.belongs(id); h != nil || known {
+	if h, _, known := n.runtimes.Belongs(id); h != nil || known {
 		return false, false, nil
 	}
 	if err := n.switching().Refusal(id); err != nil || n.state == nil {
@@ -929,7 +932,7 @@ func (n *Node) saveStoppedClaudeSettings(ctx context.Context, id, model, mode, e
 		return false, false, err
 	}
 	st, had := n.state.Get(id)
-	if had && !n.stoppedClaudeLauncherOK(st.Launcher()) || st.Launcher() == "" && n.transcriptPath(id) == "" {
+	if had && !n.stoppedClaudeLauncherOK(st.Launcher()) || st.Launcher() == "" && n.TranscriptPath(id) == "" {
 		return false, false, nil
 	}
 	if mode != "" || effort != "" {
@@ -992,13 +995,13 @@ func (n *Node) stoppedModel(ctx context.Context, launcher, model string) (string
 }
 
 func partialModesErr(err error) error {
-	return modelpool.PartialModesErr(err, deliveredUnknown, notDelivered)
+	return modelpool.PartialModesErr(err, sessionexec.DeliveredUnknown, termflow.NotDelivered)
 }
 func (n *Node) noPaneForModes(id string) error {
 	if _, outside := n.outsideClaude(id); outside {
-		return refusal(proto.CodeModesOnComputer, i18n.T(i18n.Default, "rpc-errors.modes_on_computer"), nil)
+		return sessionexec.Refusal(proto.CodeModesOnComputer, i18n.T(i18n.Default, "rpc-errors.modes_on_computer"), nil)
 	}
-	return refusal(proto.CodeModesNotRunning, i18n.T(i18n.Default, "rpc-errors.modes_not_running"), nil)
+	return sessionexec.Refusal(proto.CodeModesNotRunning, i18n.T(i18n.Default, "rpc-errors.modes_not_running"), nil)
 }
 func tuiMode(screen string) string { return modelpool.TuiMode(screen) }
 
@@ -1011,7 +1014,7 @@ type boxState struct {
 
 func (n *Node) claudeBox(ctx context.Context, pane string, probe bool) (boxState, error) {
 	if !n.plainScreen(pane) {
-		if s, err := n.readPaneANSI(ctx, pane, "visible", 60); err == nil {
+		if s, err := n.ReadPaneANSI(ctx, pane, "visible", 60); err == nil {
 			if in := screen.ClaudeInput(s); in.Box {
 				return boxState{text: in.Text, draft: in.Draft, seen: true}, nil
 			}
@@ -1049,5 +1052,5 @@ func (b boxState) box() modelpool.Box {
 }
 
 func (n *Node) terminalAwaitingInput(id string) bool {
-	return n.waitsForInput(id) || n.hasPendingInteraction(id)
+	return n.WaitsForInput(id) || n.hasPendingInteraction(id)
 }

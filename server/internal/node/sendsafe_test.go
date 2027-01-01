@@ -9,17 +9,17 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
-
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/testkit"
@@ -173,51 +173,21 @@ func refusalOf(t *testing.T, err error) (string, map[string]any) {
 	return re.Code, data
 }
 
-type vanishedPaneReadHost struct{ bareHost }
-
-func (*vanishedPaneReadHost) Read(context.Context, host.PaneRef, host.ReadOpts) (string, error) {
-	return "", herdrPaneError(&herdr.Error{Code: "pane_not_found"})
-}
-
-// A screen_unreadable says why the read failed: its class in read_error, its error in the node's log (#36072).
-func TestCheckPaneRefusesVanishedPane(t *testing.T) {
-	var logs bytes.Buffer
-	n := &Node{hosts: host.NewRegistry(&vanishedPaneReadHost{bareHost{kind: host.Herdr}}), logger: log.New(&logs, "", 0)}
-	for _, tc := range []struct {
-		readBox bool
-		reason  string
-		class   any
-	}{
-		{reason: "terminal_finished"},
-		{readBox: true, reason: "screen_unreadable", class: "terminal_finished"},
-	} {
-		t.Run(tc.reason, func(t *testing.T) {
-			err := n.checkPaneFor(t.Context(), "w1:p1", "claude", sendOpts{readBox: tc.readBox})
-			if code, data := refusalOf(t, err); code != notDelivered || data["reason"] != tc.reason || data["read_error"] != tc.class || data["delivered"] != deliveredNone {
-				t.Fatalf("pane check = %v, data = %v, want %s", err, data, tc.reason)
-			}
-		})
-	}
-	if got := logs.String(); !strings.Contains(got, "w1:p1 refused: screen unreadable (herdr host, terminal_finished): ") || !strings.Contains(got, "pane_not_found") {
-		t.Fatalf("node log %q lacks the read's error", got)
-	}
-}
-
 func TestCheckPaneRefusesDraftAndClearsWhenAsked(t *testing.T) {
 	typed := screenFixture(t, "claude-2.1.312-typed-162.ansi")
 	f := &fakePane{screens: []string{typed, screenFixture(t, "claude-2.1.312-cleared-162.ansi")}}
 	n := &Node{hosts: herdrHosts(f.serve(t))}
 	ctx := context.Background()
 
-	code, data := refusalOf(t, n.checkPaneFor(ctx, "w1:p1", "claude", sendOpts{}))
+	code, data := refusalOf(t, n.terminalInput().Check(ctx, "w1:p1", n.cli("claude"), inputwire.SendOptions{}))
 	if code != "input_draft" || data["delivered"] != "none" || data["clearable"] != "fix the flaky test" {
 		t.Fatalf("refusal %s %v", code, data)
 	}
 	// The user saw another draft: nothing is cleared.
-	if code, _ := refusalOf(t, n.checkPaneFor(ctx, "w1:p1", "claude", sendOpts{ClearDraft: "something else"})); code != "input_draft" || len(f.keys) != 0 {
+	if code, _ := refusalOf(t, n.terminalInput().Check(ctx, "w1:p1", n.cli("claude"), inputwire.SendOptions{ClearDraft: "something else"})); code != "input_draft" || len(f.keys) != 0 {
 		t.Fatalf("cleared a draft the user did not see: %s %v", code, f.keys)
 	}
-	if err := n.checkPaneFor(ctx, "w1:p1", "claude", sendOpts{ClearDraft: "fix the flaky test"}); err != nil {
+	if err := n.terminalInput().Check(ctx, "w1:p1", n.cli("claude"), inputwire.SendOptions{ClearDraft: "fix the flaky test"}); err != nil {
 		t.Fatalf("after clearing: %v", err)
 	}
 	if len(f.keys) != 1 || f.keys[0][0] != "ctrl+k" || f.keys[0][1] != "ctrl+u" {
@@ -242,8 +212,8 @@ func TestCheckPaneAsksTheBoxWhenColorsCannotTell(t *testing.T) {
 		{name: "unknown style cleared", paint: hue, sim: testkit.NewClaudeBox(next, ""), clear: next, typedKeys: "\x0b|\x15|z|\x7f"},
 		{name: "keys ignored", paint: hue, sim: &testkit.ClaudeBox{Typed: []rune("fix it"), Normal: true}, clear: "fix it", left: "fix it", typedKeys: "\x0b|\x15|z"},
 	} {
-		n, opts := &Node{hosts: herdrHosts((&fakePane{sim: c.sim, paint: c.paint}).serve(t))}, sendOpts{ClearDraft: c.clear, lockedSession: strings.TrimPrefix(c.name, "not a message")}
-		err := n.checkPaneFor(context.Background(), "w1:p1", "claude", opts)
+		n, opts := &Node{hosts: herdrHosts((&fakePane{sim: c.sim, paint: c.paint}).serve(t))}, inputwire.SendOptions{ClearDraft: c.clear, LockedSession: strings.TrimPrefix(c.name, "not a message")}
+		err := n.terminalInput().Check(context.Background(), "w1:p1", n.cli("claude"), opts)
 		if refused := c.clearable != "" || c.left != ""; (err != nil) != refused {
 			t.Errorf("%s: %v", c.name, err)
 		} else if refused {
@@ -266,14 +236,14 @@ func TestCheckPaneWaitsOutWhatWasJustTyped(t *testing.T) {
 	f := &fakePane{screens: []string{typed, screenFixture(t, "claude-2.1.312-empty-162.ansi")}, clearAfter: 3}
 	n := &Node{hosts: herdrHosts(f.serve(t))}
 	n.execution().Input().Typed("w1:p1", "fix the flaky test\nand the second line of the message")
-	if err := n.checkPaneFor(context.Background(), "w1:p1", "claude", sendOpts{}); err != nil {
+	if err := n.terminalInput().Check(context.Background(), "w1:p1", n.cli("claude"), inputwire.SendOptions{}); err != nil {
 		t.Fatalf("our own message taken for a draft: %v", err)
 	}
 	// Someone else's draft in another pane is still a draft.
 	g := &fakePane{screens: []string{typed}}
 	m := &Node{hosts: herdrHosts(g.serve(t))}
 	m.execution().Input().Typed("w1:p2", "fix the flaky test")
-	if code, _ := refusalOf(t, m.checkPaneFor(context.Background(), "w1:p1", "claude", sendOpts{})); code != "input_draft" {
+	if code, _ := refusalOf(t, m.terminalInput().Check(context.Background(), "w1:p1", m.cli("claude"), inputwire.SendOptions{})); code != "input_draft" {
 		t.Fatalf("a draft in another pane: %s", code)
 	}
 	if !n.ourInput("w1:p1", "[Pasted text #1 +500 lines] ") || n.ourInput("w1:p9", "fix") {
@@ -285,16 +255,18 @@ func TestCheckPaneRefusesDialog(t *testing.T) {
 	for _, name := range []string{"claude-2.1.312-trust-162.ansi", "claude-2.1.312-model-picker-162.ansi"} {
 		f := &fakePane{screens: []string{screenFixture(t, name)}}
 		n := &Node{hosts: herdrHosts(f.serve(t))}
-		if code, _ := refusalOf(t, n.checkPaneFor(context.Background(), "w1:p1", "claude", sendOpts{})); code != "dialog_open" {
+		if code, _ := refusalOf(t, n.terminalInput().Check(context.Background(), "w1:p1", n.cli("claude"), inputwire.SendOptions{})); code != "dialog_open" {
 			t.Fatalf("%s: %s", name, code)
 		}
 	}
 	f := &fakePane{screens: []string{screenFixture(t, "claude-2.1.312-empty-162.ansi")}}
-	if err := (&Node{hosts: herdrHosts(f.serve(t))}).checkPaneFor(context.Background(), "w1:p1", "claude", sendOpts{}); err != nil {
+	probe := &Node{hosts: herdrHosts(f.serve(t))}
+	if err := probe.terminalInput().Check(context.Background(), "w1:p1", probe.cli("claude"), inputwire.SendOptions{}); err != nil {
 		t.Fatalf("empty box: %v", err)
 	}
 	codex := &fakePane{screens: []string{"Allow command?\n\n› 1. Yes, proceed\n  2. No, and tell Codex what to do differently\n"}}
-	if code, _ := refusalOf(t, (&Node{hosts: herdrHosts(codex.serve(t))}).checkPaneFor(context.Background(), "w1:p1", "codex", sendOpts{})); code != "dialog_open" {
+	codexNode := &Node{hosts: herdrHosts(codex.serve(t))}
+	if code, _ := refusalOf(t, codexNode.terminalInput().Check(context.Background(), "w1:p1", codexNode.cli("codex"), inputwire.SendOptions{})); code != "dialog_open" {
 		t.Fatal(code)
 	}
 }
@@ -386,7 +358,7 @@ func TestDialogCardAndAnswerOnACutPane(t *testing.T) {
 		t.Fatalf("a card's read of a cut permission: %q", text)
 	}
 	_, keys, _, err := m.dialogKeys(ctx, "s1", dialogRev(danger, screen.DialogLines, "", ""), "1")
-	if code, _ := refusalOf(t, err); code != notDelivered || len(keys) > 0 || len(g.keys) > 0 || !strings.Contains(err.Error(), "在电脑上回答") {
+	if code, _ := refusalOf(t, err); code != termflow.NotDelivered || len(keys) > 0 || len(g.keys) > 0 || !strings.Contains(err.Error(), "在电脑上回答") {
 		t.Fatalf("answered a cut permission: %v %v, keys pressed %v", keys, err, g.keys)
 	}
 	// A review page too long to read after the last answer: not submitted unseen, and the answer says so.
@@ -613,7 +585,8 @@ func screenDialogRev(t *testing.T, s string) string {
 func TestDismissNoticeNeedsTheWholeScreen(t *testing.T) {
 	notice := screenFixture(t, "claude-2.1.309-auto-mode-notice-120.txt")
 	f := &fakePane{screens: []string{strings.Repeat("一行很长的中文输出\r\n", 40) + notice}, cutOver: 10, plainCutOver: 24}
-	err := (&Node{hosts: herdrHosts(f.serve(t))}).checkPaneFor(context.Background(), "w1:p1", "claude", sendOpts{DismissNotice: true})
+	probe := &Node{hosts: herdrHosts(f.serve(t))}
+	err := probe.terminalInput().Check(context.Background(), "w1:p1", probe.cli("claude"), inputwire.SendOptions{DismissNotice: true})
 	if code, data := refusalOf(t, err); code != "dialog_open" || data["notice"] == true || len(f.keys) != 0 {
 		t.Fatalf("%s %v, keys %v", code, data, f.keys)
 	}
@@ -695,7 +668,8 @@ func TestCheckPaneReadsTheBoxDespiteCutAnswers(t *testing.T) {
 	ctx := context.Background()
 	check := func(f *fakePane, clear string) error {
 		t.Helper()
-		return (&Node{hosts: herdrHosts(f.serve(t))}).checkPaneFor(ctx, "w1:p1", "claude", sendOpts{ClearDraft: clear})
+		probe := &Node{hosts: herdrHosts(f.serve(t))}
+		return probe.terminalInput().Check(ctx, "w1:p1", probe.cli("claude"), inputwire.SendOptions{ClearDraft: clear})
 	}
 	suggestion := screenFixture(t, "claude-2.1.312-suggestion-171.ansi")
 	f := &fakePane{screens: []string{suggestion}, cutOver: 20}
@@ -746,13 +720,13 @@ func TestCheckPaneReadsTheBoxDespiteCutAnswers(t *testing.T) {
 	}
 	// No box and no dialog in any bottom rows that fit (a box above a long menu): nothing is known, nothing typed.
 	longMenu := rule + "\r\n❯ /re\r\n" + rule + strings.Repeat("\r\n  /review   review a pull request", 40)
-	if code, _ := refusalOf(t, check(&fakePane{screens: []string{longMenu}, cutOver: 10, plainCutOver: 16}, "")); code != notDelivered {
+	if code, _ := refusalOf(t, check(&fakePane{screens: []string{longMenu}, cutOver: 10, plainCutOver: 16}, "")); code != termflow.NotDelivered {
 		t.Fatalf("plain cut, no box in the rows that fit: %s", code)
 	}
 	// The screen changes after the read that showed the box (a long menu pushes it out): the newer read the splice
 	// makes lines up and shows neither, so nothing is typed.
 	pushed := &fakePane{screens: []string{cjk + suggestion, longMenu}, clearAfter: 1, cutOver: 10, plainCutOver: 30}
-	if code, _ := refusalOf(t, check(pushed, "")); code != notDelivered {
+	if code, _ := refusalOf(t, check(pushed, "")); code != termflow.NotDelivered {
 		t.Fatalf("the box pushed out after the first read: %s (reads %v)", code, pushed.readLines)
 	}
 	// No colored rows fit at all: a fresh plain read of the bottom rows is judged, without colors (an empty box takes
@@ -796,58 +770,5 @@ func TestCheckPaneReadsTheBoxDespiteCutAnswers(t *testing.T) {
 	}
 	if len(g.readLines) != 3 {
 		t.Fatalf("the splice did not match the first time: reads %v", g.readLines)
-	}
-}
-
-// Sends that wait for a start get the input in the order they came, and one that gives up keeps the order behind it.
-func TestSendsWaitingForAStartKeepTheirOrder(t *testing.T) {
-	n, _ := testNode(t)
-	r := &startRec{done: make(chan struct{})}
-	n.starts.add(sidA, r)
-	var mu sync.Mutex
-	var order []int
-	var wg sync.WaitGroup
-	tail := func() <-chan struct{} {
-		return n.execution().Waiting(sidA)
-	}
-	gone, giveUp := context.WithCancel(context.Background())
-	defer giveUp()
-	for i := range 20 {
-		prev := tail()
-		ctx := context.Background()
-		if i == 7 {
-			ctx = gone
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			unlock, err := n.inputTurn(ctx, sidA)
-			if err != nil {
-				if i != 7 {
-					t.Errorf("send %d: %v", i, err)
-				}
-				return
-			}
-			mu.Lock()
-			order = append(order, i)
-			mu.Unlock()
-			time.Sleep(time.Millisecond)
-			unlock()
-		}()
-		waitFor(t, "in line", func() bool { return tail() != prev })
-		if i == 7 {
-			giveUp()
-		}
-	}
-	n.starts.finish(sidA, nil)
-	wg.Wait()
-	want := []int{}
-	for i := range 20 {
-		if i != 7 {
-			want = append(want, i)
-		}
-	}
-	if !slices.Equal(order, want) {
-		t.Fatalf("order %v", order)
 	}
 }

@@ -150,7 +150,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 		if c.Process().Origin() != originInbox && n.assistantOrigin(id) != originInbox {
 			var cfg proto.AssistantLark
 			if nodeassistant.OneMemory(cwd) {
-				cfg = n.assistantLark(ctx)
+				cfg = n.commandLink().Config(ctx)
 			}
 			memoryPrompt = sessionassistant.CodexMemoryPrompt(link.MemDir, cfg)
 		}
@@ -317,7 +317,7 @@ func (e assistantCodexSend) TurnBegins(p *nodeassistant.Process) { e.n.clearAssi
 
 func (e assistantCodexSend) StageImages(p *nodeassistant.Process, text string, images []proto.Image) (string, []string, error) {
 	n := ownerOf(p, e.n)
-	paths, err := n.saveImages(images)
+	paths, err := n.SaveImages(images)
 	if err != nil {
 		return "", nil, err
 	}

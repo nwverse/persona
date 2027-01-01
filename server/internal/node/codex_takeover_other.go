@@ -11,15 +11,15 @@ import (
 )
 
 func (*Node) stopCodexWriter(context.Context, codexWriter) error {
-	return takeoverRefusal("unavailable")
+	return codexdaemon.TakeoverRefusal("unavailable")
 }
 
 func (*Node) prepareCodexWriterQuit(context.Context, codexWriter) (func() error, error) {
-	return nil, takeoverRefusal("unavailable")
+	return nil, codexdaemon.TakeoverRefusal("unavailable")
 }
 
 // codexWriterLockHeldOS is the node shim over the leaf's fail-closed lock-file
 // existence probe for platforms without OS lock probing.
 func codexWriterLockHeldOS(src codexdaemon.Source) bool {
-	return codextakeover.WriterLockHeld(src.Home, src.Thread)
+	return codextakeover.WriterLockHeld(src.Home(), src.Thread())
 }

@@ -113,48 +113,48 @@
         "ja": { "stringUnit": { "state": "translated", "value": "残り%lld件を開始" } }
       }
     },
-    "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials. Sign in and grant access again after reinstalling. Appointments and scheduled tasks won’t be restored.": {
+    "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials and API keys. Sign in and enter API keys again after reinstalling. Appointments and scheduled tasks won’t be restored.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials. Sign in and grant access again after reinstalling. Appointments and scheduled tasks won’t be restored."
+            "value": "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials and API keys. Sign in and enter API keys again after reinstalling. Appointments and scheduled tasks won’t be restored."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "卸载会停止扩展，移除连接器，撤销授权并删除登录凭据。重装后需重新登录和授权。预约和定时任务不会恢复。"
+            "value": "卸载会停止扩展，移除连接器，撤销授权并删除登录凭据和 API Key。重装后需重新登录、授权并填写 API Key。预约和定时任务不会恢复。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "拡張機能を停止し、コネクタとログイン情報を削除して権限を取り消します。再インストール後はログインと許可が必要です。予約や定期タスクは復元されません。"
+            "value": "拡張機能を停止し、コネクタ、ログイン情報、API Key を削除して権限を取り消します。再インストール後はログインと許可が必要で、API Key の再入力も必要です。予約や定期タスクは復元されません。"
           }
         }
       }
     },
-    "A compatible reinstall can reuse files and non-sensitive preferences. Saved records and their managed unlock keys are kept separately; the owner chooses whether to reconnect them in the web admin console (/admin).": {
+    "Business data and ordinary preferences can be kept. Sign-in credentials and API keys are cleared and must be entered again after reinstalling. Saved records and their managed unlock keys are kept separately; the owner chooses whether to reconnect them in the web admin console (/admin).": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "A compatible reinstall can reuse files and non-sensitive preferences. Saved records and their managed unlock keys are kept separately; the owner chooses whether to reconnect them in the web admin console (/admin)."
+            "value": "Business data and ordinary preferences can be kept. Sign-in credentials and API keys are cleared and must be entered again after reinstalling. Saved records and their managed unlock keys are kept separately; the owner chooses whether to reconnect them in the web admin console (/admin)."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "重装兼容版本可沿用文件和非敏感偏好。记录和用于解锁的托管密钥会单独保留，需由主人在网页管理后台（/admin）选择是否接回。"
+            "value": "可保留业务数据和普通偏好。登录凭据和 API Key 会清除，重装后需重填。记录和用于解锁的托管密钥会单独保留，需由主人在网页管理后台（/admin）选择是否接回。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "互換性のあるバージョンでファイルと機密情報を含まない設定を引き継げます。記録とその復号用の管理鍵は別に保持され、再接続するかどうかは所有者がウェブ管理画面（/admin）で選びます。"
+            "value": "業務データと通常の設定は保持できます。ログイン認証情報と API Key は削除されるため、再インストール後に再入力が必要です。保存済みの記録と復号用の管理鍵は別に保持され、再接続するかどうかは所有者がウェブ管理画面（/admin）で選びます。"
           }
         }
       }
@@ -182,25 +182,25 @@
         }
       }
     },
-    "Files and non-sensitive preferences can be reused. Saved records and their managed unlock keys stay for the owner to reconnect in the web admin console (/admin).": {
+    "Business data and ordinary preferences can be kept. Sign-in credentials and API keys are cleared and must be entered again after reinstalling. Saved records and their managed unlock keys stay for the owner to reconnect in the web admin console (/admin).": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Files and non-sensitive preferences can be reused. Saved records and their managed unlock keys stay for the owner to reconnect in the web admin console (/admin)."
+            "value": "Business data and ordinary preferences can be kept. Sign-in credentials and API keys are cleared and must be entered again after reinstalling. Saved records and their managed unlock keys stay for the owner to reconnect in the web admin console (/admin)."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "文件和非敏感偏好可沿用。记录和用于解锁的托管密钥会保留，需由主人在网页管理后台（/admin）接回。"
+            "value": "可保留业务数据和普通偏好。登录凭据和 API Key 会清除，重装后需重填。记录和用于解锁的托管密钥会保留，需由主人在网页管理后台（/admin）接回。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ファイルと機密情報を含まない設定は引き継げます。記録とその復号用の管理鍵は残り、所有者がウェブ管理画面（/admin）で再接続します。"
+            "value": "業務データと通常の設定は保持できます。ログイン認証情報と API Key は削除されるため、再インストール後に再入力が必要です。保存済みの記録と復号用の管理鍵は残り、所有者がウェブ管理画面（/admin）で再接続します。"
           }
         }
       }
@@ -228,71 +228,71 @@
         }
       }
     },
-    "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials. Files and non-sensitive preferences stay reusable; saved records and their managed unlock keys stay for the owner to reconnect in the web admin console (/admin).": {
+    "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials and API keys. Sign in and enter API keys again after reinstalling. Business data and ordinary preferences can be kept. Sign-in credentials and API keys are cleared and must be entered again after reinstalling. Saved records and their managed unlock keys stay for the owner to reconnect in the web admin console (/admin).": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials. Files and non-sensitive preferences stay reusable; saved records and their managed unlock keys stay for the owner to reconnect in the web admin console (/admin)."
+            "value": "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials and API keys. Sign in and enter API keys again after reinstalling. Business data and ordinary preferences can be kept. Sign-in credentials and API keys are cleared and must be entered again after reinstalling. Saved records and their managed unlock keys stay for the owner to reconnect in the web admin console (/admin)."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "卸载会停止扩展，移除连接器，撤销授权并删除登录凭据。文件和非敏感偏好会保留可沿用；记录和用于解锁的托管密钥会保留，需由主人在网页管理后台（/admin）接回。"
+            "value": "卸载会停止扩展，移除连接器，撤销授权并删除登录凭据和 API Key。重装后需重新登录、授权并填写 API Key。可保留业务数据和普通偏好。登录凭据和 API Key 会清除，重装后需重填。记录和用于解锁的托管密钥会保留，需由主人在网页管理后台（/admin）接回。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "拡張機能を停止し、コネクタとログイン情報を削除して権限を取り消します。ファイルと機密情報を含まない設定は引き継げ、記録と復号用の管理鍵は所有者がウェブ管理画面（/admin）で再接続します。"
+            "value": "拡張機能を停止し、コネクタ、ログイン情報、API Key を削除して権限を取り消します。再インストール後はログインと許可が必要で、API Key の再入力も必要です。業務データと通常の設定は保持できます。ログイン認証情報と API Key は削除されるため、再インストール後に再入力が必要です。保存済みの記録と復号用の管理鍵は残り、所有者がウェブ管理画面（/admin）で再接続します。"
           }
         }
       }
     },
-    "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials. All extension data, saved records, managed unlock keys and backups will be permanently deleted and cannot be recovered.": {
+    "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials and API keys. Appointments and scheduled tasks won’t be restored. All extension data, saved records, managed unlock keys and backups will be permanently deleted and cannot be recovered.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials. All extension data, saved records, managed unlock keys and backups will be permanently deleted and cannot be recovered."
+            "value": "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials and API keys. Appointments and scheduled tasks won’t be restored. All extension data, saved records, managed unlock keys and backups will be permanently deleted and cannot be recovered."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "卸载会停止扩展，移除连接器，撤销授权并删除登录凭据。全部扩展数据、记录、用于解锁的托管密钥和备份都会被永久删除，无法恢复。"
+            "value": "卸载会停止扩展，移除连接器，撤销授权并删除登录凭据和 API Key。预约和定时任务不会恢复。全部扩展数据、记录、用于解锁的托管密钥和备份都会被永久删除，无法恢复。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "拡張機能を停止し、コネクタとログイン情報を削除して権限を取り消します。拡張機能のデータ、記録、管理鍵、バックアップはすべて完全に削除され、復元できません。"
+            "value": "拡張機能を停止し、コネクタ、ログイン情報、API Key を削除して権限を取り消します。予約や定期タスクは復元されません。拡張機能のデータ、記録、管理鍵、バックアップはすべて完全に削除され、復元できません。"
           }
         }
       }
     },
-    "Pack Only keeps its members. Everything also uninstalls them. Files and non-sensitive preferences stay reusable; saved records and managed unlock keys stay for the owner to reconnect in /admin.": {
+    "Pack Only keeps its members. Everything also uninstalls them. Business data and ordinary preferences can be kept. Sign-in credentials and API keys are cleared and must be entered again after reinstalling. Saved records and managed unlock keys stay for the owner to reconnect in /admin.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pack Only keeps its members. Everything also uninstalls them. Files and non-sensitive preferences stay reusable; saved records and managed unlock keys stay for the owner to reconnect in /admin."
+            "value": "Pack Only keeps its members. Everything also uninstalls them. Business data and ordinary preferences can be kept. Sign-in credentials and API keys are cleared and must be entered again after reinstalling. Saved records and managed unlock keys stay for the owner to reconnect in /admin."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "「只卸载合集」会保留成员。「也卸载成员」会一并卸载它们；文件和非敏感偏好可沿用，记录和管理密钥会保留，由主人在 /admin 接回。"
+            "value": "「只卸载合集」会保留成员。「也卸载成员」会一并卸载它们。可保留业务数据和普通偏好。登录凭据和 API Key 会清除，重装后需重填。记录和托管密钥会保留，由主人在 /admin 接回。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "「パックのみ」ではメンバーは残ります。「メンバーも」ではメンバーもアンインストールされ、ファイルと機密情報を含まない設定は引き継げ、記録と管理鍵は所有者が /admin で再接続します。"
+            "value": "「パックのみ」ではメンバーは残ります。「メンバーも」ではメンバーもアンインストールされます。業務データと通常の設定は保持できます。ログイン認証情報と API Key は削除されるため、再インストール後に再入力が必要です。保存済みの記録と管理鍵は残り、所有者が /admin で再接続します。"
           }
         }
       }
@@ -320,25 +320,25 @@
         }
       }
     },
-    "Members: %@. Pack Only keeps them. Everything also uninstalls them while files and non-sensitive preferences stay reusable; saved records and managed unlock keys await owner reconnection in /admin.": {
+    "Members: %@. Pack Only keeps them. Everything also uninstalls them. Business data and ordinary preferences can be kept. Sign-in credentials and API keys are cleared and must be entered again after reinstalling. Saved records and managed unlock keys stay for the owner to reconnect in /admin.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Members: %1$@. Pack Only keeps them. Everything also uninstalls them while files and non-sensitive preferences stay reusable; saved records and managed unlock keys await owner reconnection in /admin."
+            "value": "Members: %@. Pack Only keeps them. Everything also uninstalls them. Business data and ordinary preferences can be kept. Sign-in credentials and API keys are cleared and must be entered again after reinstalling. Saved records and managed unlock keys stay for the owner to reconnect in /admin."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "成员：%1$@。「只卸载合集」会保留它们；「也卸载成员」会一并卸载，文件和非敏感偏好可沿用，记录和管理密钥等待主人在 /admin 接回。"
+            "value": "成员：%1$@。「只卸载合集」会保留它们；「也卸载成员」会一并卸载。可保留业务数据和普通偏好。登录凭据和 API Key 会清除，重装后需重填。记录和托管密钥会保留，由主人在 /admin 接回。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "メンバー：%1$@。「パックのみ」ではこれらを残します。「メンバーも」ではメンバーもアンインストールされ、ファイルと機密情報を含まない設定は引き継ぎ、記録と管理鍵は所有者が /admin で再接続するのを待ちます。"
+            "value": "メンバー：%1$@。「パックのみ」ではこれらを残します。「メンバーも」ではメンバーもアンインストールされます。業務データと通常の設定は保持できます。ログイン認証情報と API Key は削除されるため、再インストール後に再入力が必要です。保存済みの記録と管理鍵は残り、所有者が /admin で再接続します。"
           }
         }
       }
@@ -157410,6 +157410,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "No finished tasks yet": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No finished tasks yet"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完了したタスクはまだありません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无已完成的任务"
+          }
+        }
+      }
     },
     "No finished terminals to close": {
       "extractionState": "manual",
@@ -355342,6 +355365,160 @@
           "stringUnit": {
             "state": "translated",
             "value": "返信を送信"
+          }
+        }
+      }
+    },
+    "Close [People Lookup]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "閉じる"
+          }
+        }
+      }
+    },
+    "Copied [People Lookup]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copied"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已复制"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コピーしました"
+          }
+        }
+      }
+    },
+    "Copy ID [People Lookup]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy ID"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制 ID"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "IDをコピー"
+          }
+        }
+      }
+    },
+    "Copy handle [People Lookup]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy handle"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制账号"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ハンドルをコピー"
+          }
+        }
+      }
+    },
+    "Couldn't open chat.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't open chat."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没能打开私聊。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チャットを開けませんでした。"
+          }
+        }
+      }
+    },
+    "Loading profile…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading profile…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在加载名片…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロフィールを読み込み中…"
+          }
+        }
+      }
+    },
+    "Open profile [People Lookup]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open profile"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开主页"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロフィールを開く"
           }
         }
       }

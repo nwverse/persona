@@ -5,17 +5,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/node/steerrest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type workspaceRuntimeKey struct{}
 
-func (n *Node) workspaceRuntime(h *runtimeConn, launcher string) bool {
-	return h != nil && agy.IsBuiltinRuntimeLauncher(h.id(), launcher) && h.agent() == launcher && h.assistant() && !h.isDaemon() && !h.remoteAgent() && (n.isBuiltinAgyRuntime(h) || h.localAgyRuntime())
+func (n *Node) workspaceRuntime(h *runtimeowner.Conn, launcher string) bool {
+	return h != nil && agy.IsBuiltinRuntimeLauncher(h.ID(), launcher) && h.Agent() == launcher && h.Assistant() && !h.IsDaemon() && !h.RemoteAgent() && (n.isBuiltinAgyRuntime(h) || h.LocalAgyRuntime())
 }
 
 func (n *Node) segmentOps() nodeassistant.Segments {
@@ -68,17 +69,16 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 	}
 	var backend nodeassistant.SegmentBackend
 	if h := runtime; h != nil {
-		h.mu.Lock()
-		runtimeName := h.hello.Runtime
-		agent = cmp.Or(h.hello.Agent, runtimeName)
-		for _, l := range h.hello.Launchers {
+		said := h.Facts().Hello()
+		runtimeName := said.Runtime
+		agent = cmp.Or(said.Agent, runtimeName)
+		for _, l := range said.Launchers {
 			if l.Name == launcher && l.Agent != "" {
 				agent = l.Agent
 				break
 			}
 		}
-		h.mu.Unlock()
-		backend = nodeassistant.RuntimeSegment(agent, launcher, runtimeName, h.supervisionPolicy(), n.workspaceRuntime(runtime, launcher) && agent == launcher)
+		backend = nodeassistant.RuntimeSegment(agent, launcher, runtimeName, h.SupervisionPolicy(), n.workspaceRuntime(runtime, launcher) && agent == launcher)
 	} else {
 		backend = nodeassistant.LocalSegment(agent, launcher, n.ownSegments(agent))
 	}
@@ -123,18 +123,18 @@ func (n *Node) segmentShellAgent(ctx context.Context, launcher string) string {
 // segmentRuntime is a CLI behind a runtime that knows more of a conversation than the row it lists.
 type segmentRuntime interface {
 	// resumesSegment asks the runtime to load session id without sending input.
-	resumesSegment(ctx context.Context, h *runtimeConn, launcher, id string) bool
+	resumesSegment(ctx context.Context, h *runtimeowner.Conn, launcher, id string) bool
 	// segmentWork is a turn or background work of conversation id that its row does not show.
-	segmentWork(h *runtimeConn, id string) (turn, background bool)
+	segmentWork(h *runtimeowner.Conn, id string) (turn, background bool)
 	// segmentSettled says a conversation listed with status is at rest, and the status to tell.
 	segmentSettled(id, status string) (string, bool)
 }
 
-func (c agyCLI) resumesSegment(ctx context.Context, h *runtimeConn, launcher, id string) bool {
+func (c agyCLI) resumesSegment(ctx context.Context, h *runtimeowner.Conn, launcher, id string) bool {
 	return c.n.canResumeAgy(ctx, h, launcher, id)
 }
-func (c agyCLI) segmentWork(h *runtimeConn, id string) (turn, background bool) {
-	return c.n.runtimes.agyTurnActive(h, id), c.n.agySwarmWorks(id)
+func (c agyCLI) segmentWork(h *runtimeowner.Conn, id string) (turn, background bool) {
+	return c.n.runtimes.AgyTurnActive(h, id), c.n.agySwarmWorks(id)
 }
 
 // The Antigravity companion always marks live companion turns as working, and leaves finished turns unknown when summary
@@ -149,7 +149,7 @@ func (n *Node) segmentHasInteraction(id string) bool {
 }
 
 func (n *Node) SegmentPending(id string) (interaction, compacting bool) {
-	return n.segmentHasInteraction(id), n.runtimes.activeCompaction(id) != nil
+	return n.segmentHasInteraction(id), n.runtimes.Compacting(id)
 }
 
 func (n *Node) RefreshSegmentTasks(ctx context.Context, p *nodeassistant.Process) {
@@ -161,13 +161,13 @@ func (n *Node) SegmentRetired(ctx context.Context, id string) {
 }
 
 func (n *Node) SegmentRuntime(id string) nodeassistant.W122SegmentRuntimeState {
-	h, _, _ := n.runtimes.belongs(id)
+	h, _, _ := n.runtimes.Belongs(id)
 	if h == nil {
 		return nodeassistant.W122SegmentRuntimeState{}
 	}
-	row, listed := h.row(id)
-	turn, background, settled := false, false, func(_, status string) (string, bool) { return status, steerrest.AtRest(status) }
-	if r, ok := n.cli(h.agent()).(segmentRuntime); ok {
+	row, listed := h.Row(id)
+	turn, background, settled := false, false, func(_, status string) (string, bool) { return status, sessionexec.AtRest(status) }
+	if r, ok := n.cli(h.Agent()).(segmentRuntime); ok {
 		turn, background = r.segmentWork(h, id)
 		settled = r.segmentSettled
 	}

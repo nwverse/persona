@@ -186,7 +186,7 @@ func TestNewShellHomeThroughTheMiddleware(t *testing.T) {
 
 	api := http.NewServeMux()
 	h.paneRoutes(api)
-	handler := h.auth(api)
+	handler := h.requestAuth().Wrap(api)
 	do := func(method, token, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		return securityRequest(handler, method, "/api/v1/machines/m1/panes", token, body, "127.0.0.1:1", false)

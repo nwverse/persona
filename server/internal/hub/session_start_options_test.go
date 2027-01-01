@@ -10,9 +10,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop/clientoptest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -21,7 +21,7 @@ import (
 
 func TestWorkSessionHTTPUsesExactTarget(t *testing.T) {
 	h := newTestHub(t)
-	if !h.loadMachineTrust(context.Background()) {
+	if !h.machineTrust().Load(context.Background()) {
 		t.Fatal("machine trust could not be initialized")
 	}
 	h.store = &newAgentStore{memStore: newMemStore(), b: assistantwire.ModelBinding{Provider: "launcher.work", Model: "configured"}}
@@ -88,7 +88,7 @@ func TestAgentStartResultVersionMatrix(t *testing.T) {
 
 func TestWorkSessionOptionsRespectsMachineAndLauncherScope(t *testing.T) {
 	h := newTestHub(t)
-	if !h.loadMachineTrust(context.Background()) {
+	if !h.machineTrust().Load(context.Background()) {
 		t.Fatal("machine trust could not be initialized")
 	}
 	cfg := MachineConfig{ID: "other", Launchers: []assistantwire.ConfiguredLauncher{{Launcher: proto.Launcher{Name: "private"}, AgentType: "codex"}}}
@@ -104,11 +104,11 @@ func TestWorkSessionOptionsRespectsMachineAndLauncherScope(t *testing.T) {
 	const target = "/api/v1/machines/box/launchers/private/start-options"
 	connectAssistant(t, h)
 	h.applyDeviceStates(devicewire.States{})
-	h.setLeaving("box", true)
+	h.trust.MarkLeaving("box")
 	if w := modelsRequest(h, "GET", target, ""); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "machine_pending") || probe != nil {
 		t.Fatalf("an unconfirmed device was probed: %d %s", w.Code, w.Body)
 	}
-	h.setLeaving("box", false)
+	h.trust.ClearLeaving("box")
 	if w := modelsRequest(h, "GET", target+"?configured=1&configured_agent=codex&machine_id=other", ""); w.Code != http.StatusConflict ||
 		!strings.Contains(w.Body.String(), "work_launcher_unavailable") || probe["name"] != "private" || probe["configured"] != nil || probe["configured_agent"] != nil {
 		t.Fatalf("client or other device vouched for launcher: %d %s (%v)", w.Code, w.Body, probe)
@@ -127,7 +127,7 @@ func TestWorkStartOptionsAndAgentStartAgreeOnTheComputer(t *testing.T) {
 		takes, confirm bool
 	}{
 		{"confirmed, the assistant's", func(*Hub) {}, true, false},
-		{"waiting to be confirmed", func(h *Hub) { h.setPendingLocal("box", time.Now(), true) }, false, true},
+		{"waiting to be confirmed", func(h *Hub) { pendingFixture(h, "box") }, false, true},
 		{"another manager's", func(h *Hub) {
 			h.restoreOwner("box", "m-0c0c0c")
 		}, false, false},
@@ -135,7 +135,7 @@ func TestWorkStartOptionsAndAgentStartAgreeOnTheComputer(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			h := newTestHub(t)
 			ctx := context.Background()
-			if !h.loadMachineTrust(ctx) {
+			if !h.machineTrust().Load(ctx) {
 				t.Fatal("machine trust could not be initialized")
 			}
 			cfg := MachineConfig{ID: "box"}
@@ -172,7 +172,7 @@ func TestWorkStartOptionsAndAgentStartAgreeOnTheComputer(t *testing.T) {
 			if !c.takes && (w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "machine_pending") || asked["session.start.options"]+asked["session.start"] != 0) {
 				t.Fatalf("refused unlike before: options %d %s, node asked %v", w.Code, w.Body, asked)
 			}
-			pending := slices.ContainsFunc(h.reg().MachineList(), func(m proto.Machine) bool { return m.ID == "box" && m.Trust == trustPending })
+			pending := slices.ContainsFunc(h.reg().MachineList(), func(m proto.Machine) bool { return m.ID == "box" && m.Trust == db.TrustPending })
 			if pending != c.confirm {
 				t.Fatalf("the apps' list says pending %v, want %v: %+v", pending, c.confirm, h.reg().MachineList())
 			}

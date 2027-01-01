@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchlimit"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
@@ -23,7 +24,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -222,6 +222,9 @@ func (t *a2aTask) View() a2aTaskView {
 	if r := t.Launch; r != nil && r.Resolved != nil {
 		out.Capability = dispatchcap.DisplayCapability(r.Resolved.Capability, r.Resolved.LegacyMode)
 		out.PermissionMode, out.Notices = r.Resolved.LegacyMode, r.Resolved.Notices
+		if r.Pending {
+			out.Notices = append(slices.Clip(out.Notices), assistantwire.LaunchNoticeWire{Kind: assistantwire.LaunchNoticeNote, Text: "Pending start. " + dispatchcap.LaunchReceipt(*r.Resolved, "")})
+		}
 	}
 	relaypriority.SetWaiting(&out, time.Now())
 	return out
@@ -262,7 +265,7 @@ func (s *Engine) A2AMachineAllowed(ctx context.Context, cfg assistantwire.A2ACon
 	return s.machineKnown(ctx, machine)
 }
 
-// dispatchRetry: messageID names a dispatch this Agent asked for already (admitDispatchA2A answers it and matches the
+// DispatchRetry reports whether messageID names a dispatch this Agent asked for already (AdmitDispatch answers it and matches the
 // tier it named then), so its tier is not resolved again.
 func (s *Engine) DispatchRetry(ctx context.Context, from a2aRef, messageID string) bool {
 	if messageID == "" {
@@ -463,7 +466,19 @@ func (s *Engine) A2AValidateSendOpts(ctx context.Context, c a2aCaller, opts a2aS
 	return opts, nil
 }
 
+func (s *Engine) hasPhysicalLaunchTarget(id string) bool {
+	if phys, hasPhys := s.d.PhysicalDevices().(physicalLaunchDevices); hasPhys && phys != nil {
+		_, found := phys.Summary(id)
+		return found
+	}
+	return true
+}
+
 func ValidateLaunchTarget(s *Engine, ctx context.Context, cfg assistantwire.A2AConfig, caller, to a2aRef, contextID string, launch *a2aLaunch) (Device, error) {
+	return validateLaunchTarget(s, ctx, cfg, caller, to, contextID, launch, true)
+}
+
+func validateLaunchTarget(s *Engine, ctx context.Context, cfg assistantwire.A2AConfig, caller, to a2aRef, contextID string, launch *a2aLaunch, requirePhysical bool) (Device, error) {
 	if caller.Session == "" || to.Session != "" || contextID != "" {
 		return Device{}, errA2AInvalid
 	}
@@ -477,7 +492,11 @@ func ValidateLaunchTarget(s *Engine, ctx context.Context, cfg assistantwire.A2AC
 			autoSpaceWorkdir = launch.CWD != ""
 		}
 	}
-	cwd, perm, err := relaypriority.ValidateA2ALaunchParams(caller.Session, to.Machine, to.Session, contextID, launch.CWD, launch.PermissionMode, dev.ID, dev.Home, ok && s.A2AMachineAllowed(ctx, cfg, to.Machine), errA2AInvalid, errA2AUnavailable)
+	allowed := ok && s.A2AMachineAllowed(ctx, cfg, to.Machine)
+	if allowed && requirePhysical && !s.hasPhysicalLaunchTarget(cmp.Or(dev.ID, to.Machine)) {
+		allowed = false
+	}
+	cwd, perm, err := relaypriority.ValidateA2ALaunchParams(caller.Session, to.Machine, to.Session, contextID, launch.CWD, launch.PermissionMode, dev.ID, dev.Home, allowed, errA2AInvalid, errA2AUnavailable)
 	if err != nil {
 		return Device{}, err
 	}
@@ -492,7 +511,7 @@ func ValidateLaunchTarget(s *Engine, ctx context.Context, cfg assistantwire.A2AC
 	if s.agentWorkdirBlocked(ctx, dev, launch.CWD) {
 		return Device{}, errA2ATrackDir
 	}
-	if autoSpaceWorkdir {
+	if autoSpaceWorkdir && (requirePhysical || s.hasPhysicalLaunchTarget(cmp.Or(dev.ID, to.Machine))) {
 		if err := s.EnsureSpaceWorkdir(ctx, dev, callerSpace, launch.CWD); err != nil {
 			return Device{}, err
 		}
@@ -560,28 +579,21 @@ func (s *Engine) A2AStart(ctx context.Context, st a2aStore, cfg assistantwire.A2
 	// Concurrent retries may share an approval. Compare only the context supplied by the caller.
 	requestContext := contextID
 	if launch != nil {
-		explicitCallerCeiling := launch.CallerCeiling != ""
-		dev, err := ValidateLaunchTarget(s, ctx, cfg, c.Ref, to, contextID, launch)
+		dev, err := validateLaunchTarget(s, ctx, cfg, c.Ref, to, contextID, launch, false)
 		if err != nil {
 			return nil, err
 		}
-		requestedPermissionMode := launch.PermissionMode
-		// Check for an idempotent retry BEFORE validating current launch toggle, caller permission,
-		// model resolution, or user confirmation, so a caller recovering from a lost launch reply
-		// is never blocked by later policy/mode changes or re-prompted.
+		// Check for an idempotent retry BEFORE validating physical host existence, current launch toggle,
+		// caller permission, model resolution, or user confirmation, so a caller recovering from a lost
+		// launch reply is never blocked by later policy/mode/host changes or re-prompted.
 		if old, err := DecodeA2A(st.A2ARequest(ctx, c.Owner, id)); old != nil || err != nil {
 			return CheckRetry(old, err, to, requestContext, text, wake, launch, opts)
 		}
+		if !s.hasPhysicalLaunchTarget(cmp.Or(dev.ID, to.Machine)) {
+			return nil, errA2AUnavailable
+		}
 		if !cfg.LaunchAllowed() {
 			return nil, errA2ALaunchDisabled
-		}
-		if !explicitCallerCeiling {
-			launch.CallerCeiling, launch.CallerCeilingSource = s.callerCapabilityCeiling(ctx, c.Ref.Machine, c.Ref.Session)
-		}
-		if requestedPermissionMode != "" {
-			if launch.PermissionMode, err = s.A2ALaunchPermissionMode(ctx, c.Ref, requestedPermissionMode); err != nil {
-				return nil, err
-			}
 		}
 		if opts.PrepareLaunch != nil {
 			if err := opts.PrepareLaunch(dev, launch); err != nil {
@@ -606,13 +618,10 @@ func (s *Engine) A2AStart(ctx context.Context, st a2aStore, cfg assistantwire.A2
 			if _, err := ValidateLaunchTarget(s, ctx, cfg, c.Ref, to, contextID, launch); err != nil {
 				return nil, err
 			}
-			if !explicitCallerCeiling {
-				launch.CallerCeiling, launch.CallerCeilingSource = s.callerCapabilityCeiling(ctx, c.Ref.Machine, c.Ref.Session)
-			}
-			if requestedPermissionMode != "" {
-				if launch.PermissionMode, err = s.A2ALaunchPermissionMode(ctx, c.Ref, requestedPermissionMode); err != nil {
-					return nil, err
-				}
+			// A later snapshot can only narrow the originating call's authority.
+			level, source := s.callerCapabilityCeiling(ctx, c.Ref.Machine, c.Ref.Session)
+			if launch.CallerCeiling == "" || !dispatchcap.Covers(level, launch.CallerCeiling) {
+				launch.CallerCeiling, launch.CallerCeilingSource = level, source
 			}
 			if err := s.checkResolvedLaunchCeiling(ctx, launch); err != nil {
 				return nil, err
@@ -758,9 +767,10 @@ func (s *Engine) AdmitDispatch(ctx context.Context, from a2aRef, target, request
 	if err := s.checkDispatchCapacity(ctx, from, now, surface); err != nil {
 		return nil, false, err
 	}
-	if dev, ok := s.machineByName(ctx, target); !ok || dev.StatusTimedOut && !dev.Reachable {
+	switch _, state := s.launchTargetState(ctx, target, now); state {
+	case launchTargetUnresponsive:
 		return nil, false, fmt.Errorf("cannot confirm the status of %s; nothing was started", target)
-	} else if !dev.Online && !dev.Reachable {
+	case launchTargetOffline:
 		return nil, false, fmt.Errorf("%s is offline; nothing was started", target)
 	}
 	if refused != nil {
@@ -808,25 +818,10 @@ func (s *Engine) AdmitDispatch(ctx context.Context, from a2aRef, target, request
 	return &dispatchStart{Store: st, Task: row}, !createdNew, nil
 }
 
-func PermissionRank(mode string) (int, bool) { return relaypriority.PermissionRank(mode) }
-
-func (s *Engine) A2ALaunchPermissionMode(ctx context.Context, caller a2aRef, requested string) (string, error) {
-	proof := devicewire.SourcePermissionFrom(ctx)
-	mode, err := relaypriority.ResolveLaunchPermissionMode(requested, proof.Valid(), proof.Session, caller.Session, proof.Class, errA2AInvalid)
-	if err != nil || mode == "plan" {
-		return mode, err
-	}
-	if ceiling, source := s.callerCapabilityCeiling(ctx, caller.Machine, caller.Session); !dispatchcap.Covers(ceiling, dispatchcap.ModeRequiredCeiling(mode)) {
-		why := launchadapt.CeilingSourceText(string(s.lang(ctx)), source).Text
-		return "", fmt.Errorf("%w: %s", errA2AInvalid, i18n.T(s.lang(ctx), "assistant-execution.refusal_mode_exceeds_ceiling", i18n.Args{"requested": requested, "ceiling": ceiling, "source": why}))
-	}
-	return mode, nil
-}
-
 // checkResolvedLaunchCeiling verifies that a launch plan resolved before user
 // confirmation still fits within the caller's refreshed live capability ceiling.
 func (s *Engine) checkResolvedLaunchCeiling(ctx context.Context, launch *a2aLaunch) error {
-	if launch == nil || launch.Resolved == nil || launch.CallerCeiling == "" {
+	if launch == nil || launch.Resolved == nil {
 		return nil
 	}
 	exceeded := ""
@@ -1167,4 +1162,55 @@ func (s *Engine) DispatchCollabTurn(ctx context.Context, req collabwire.TurnDisp
 		_, _ = s.A2AMutate(keep, st, s.A2AConfig(keep), a2aCaller{Owner: owner}, id, Cancel)
 	}
 	return s.a2aWakes.groups.Dispatch(ctx, req, live, s.assistantConversation, allow, start, read, discard)
+}
+
+func DispatchStatus(t *a2aTask) string {
+	return dispatchlimit.A2AStatus(t.State, t.Disconnected, relaypriority.A2ATerminal(t.State))
+}
+
+// DispatchResult returns the original launch facts on reads and idempotent retries.
+func (s *Engine) DispatchResult(ctx context.Context, task *a2aTask, head string) string {
+	if launch := task.Launch; launch != nil && launch.Resolved != nil {
+		if note := models.FormatLaunchNotices(*launch.Resolved, s.lang(ctx)); note != "" {
+			head += " " + note
+		}
+		if launch.Pending {
+			head += " Pending start. " + dispatchcap.LaunchReceipt(*launch.Resolved, "")
+		}
+	}
+	latest := ""
+	for i := len(task.Events) - 1; i >= 0; i-- {
+		if e := task.Events[i]; e.Kind == "status" && e.State == task.State && e.Text != "" {
+			latest = e.Text
+			break
+		}
+	}
+	return dispatchlimit.A2AResult(task.ID, task.State, task.Events[0].Delivery, latest, head)
+}
+
+func (s *Engine) ReadDispatch(ctx context.Context, from a2aRef, task *a2aTask, wait, poll time.Duration) (string, error) {
+	st, err := s.A2AStore()
+	if err != nil {
+		return "", err
+	}
+	c := a2aSessionCaller(from)
+	cfg := s.A2AConfig(ctx)
+	deadline := time.Now().Add(wait)
+	for DispatchStatus(task) == "working" && time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(min(poll, time.Until(deadline))):
+		}
+		task, err = s.A2AGet(ctx, st, cfg, c, task.ID)
+		if err != nil {
+			return "", err
+		}
+	}
+	name := task.TargetMachine
+	if m, ok := s.machineByName(ctx, name); ok {
+		name = m.Name
+	}
+	return s.DispatchResult(ctx, task, fmt.Sprintf("Task %s on %s (%s): %s.", task.TargetSession,
+		name, cmp.Or(task.Launch.Worktree, task.Launch.CWD), DispatchStatus(task))), nil
 }

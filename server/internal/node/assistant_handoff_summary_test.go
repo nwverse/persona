@@ -66,7 +66,7 @@ func TestAssistantHandoffPreservesMixedLanguageSummaryAboveRuneGate(t *testing.T
 	n.localTranscripts.Paths().ReplaceTimestamps(map[string]time.Time{id: time.Now()})
 	n.localTranscripts.Files().Put(id, transcript.NewFile(path))
 
-	handoff, err := n.assistantHandoff(context.Background(), id, false)
+	handoff, err := n.assistantHandoff(context.Background(), id, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}

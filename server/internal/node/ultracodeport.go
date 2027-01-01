@@ -5,6 +5,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 )
 
 // ultraSwitches acts on the ultracode switches of this connection's sessions.
@@ -43,11 +45,11 @@ func (p ultracodePort) IsGuest(ctx context.Context, id string) (bool, error) {
 }
 
 func (p ultracodePort) InputTurn(ctx context.Context, id string) (func(), error) {
-	return p.n.inputTurn(ctx, id)
+	return p.n.execution().InputTurn(ctx, id, &p.n.starts, p.n.books().Switches())
 }
 
 func (p ultracodePort) Pane(ctx context.Context, id string) (string, error) {
-	pane, err := p.n.paneFor(ctx, id)
+	pane, err := p.n.terminalRoutes().PaneFor(ctx, id)
 	if err != nil {
 		return "", p.n.noPaneForModes(id)
 	}
@@ -63,10 +65,10 @@ func (p ultracodePort) Notify(asked bool) {
 	p.n.publish(list, incomplete)
 }
 
-func (p ultracodePort) DrivesScreen(pane string) bool { return p.n.typesInto(pane) }
+func (p ultracodePort) DrivesScreen(pane string) bool { return p.n.paneIO().TypesInto(pane) }
 
 func (p ultracodePort) CheckBox(ctx context.Context, pane string) error {
-	return p.n.checkPaneFor(ctx, pane, "claude", sendOpts{})
+	return p.n.terminalInput().Check(ctx, pane, p.n.cli("claude"), inputwire.SendOptions{})
 }
 
 func (p ultracodePort) ReadPane(ctx context.Context, pane string) (string, error) {
@@ -74,15 +76,15 @@ func (p ultracodePort) ReadPane(ctx context.Context, pane string) (string, error
 }
 
 func (p ultracodePort) Type(ctx context.Context, pane, text string) (refused, err error) {
-	if err := p.n.prompt(ctx, pane, text); err != nil {
-		return deliveryRefusal(err), err
+	if err := p.n.terminalInput().Prompt(ctx, pane, text); err != nil {
+		return termflow.Botmux(botmuxRejection).Refusal(err), err
 	}
 	p.n.execution().Input().Typed(pane, text)
 	return nil, nil
 }
 
 func (p ultracodePort) StartsIn(ctx context.Context) (version string, onScreen bool) {
-	if h := p.n.defaultHost(); h != nil && !drivesScreen(h) {
+	if h := p.n.defaultHost(); h != nil && !termflow.DrivesScreen(h) {
 		return "", false
 	}
 	return p.n.claudeV.get(ctx), true

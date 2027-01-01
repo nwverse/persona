@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/senders"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/organize"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
@@ -43,7 +44,7 @@ func (s *Service) inboxRoutes() {
 	org.RegisterList(s.handle)
 	organize.RegisterDetail(org, s.handle, s.itemKBChat, s.inboxHandoffOffers, s.setInboxDone)
 	s.handle("POST /api/v1/inbox/{id}/draft", func(w http.ResponseWriter, r *http.Request) {
-		if !inboxItemUp(s, w, r) {
+		if !s.inboxAccess().ItemUp(w, r) {
 			return
 		}
 		dctx, instruction := inboxcontext.DraftRequestContext(r.Context(), r)
@@ -58,7 +59,7 @@ func (s *Service) inboxRoutes() {
 			errors.Is(err, errDraftWithheld) || errors.Is(err, errDraftUngrounded), errors.Is(err, record.ErrReplyPolicyBlocked), i18n.Err("assistant-inbox.draft_no_model"))
 	})
 	s.handle("POST /api/v1/inbox/{id}/reply", func(w http.ResponseWriter, r *http.Request) {
-		if !inboxItemUp(s, w, r) {
+		if !s.inboxAccess().ItemUp(w, r) {
 			return
 		}
 		var in struct {
@@ -89,11 +90,11 @@ func (s *Service) inboxRoutes() {
 			}
 		}
 		if in.SelectedSender != "" {
-			if !ownFullDevice(r) {
+			if !senders.OwnFullDevice(r) {
 				apierr.Write(w, http.StatusForbidden, i18n.ErrEnglish("inbox-errors.reply_text_only"))
 				return
 			}
-			if len(in.Changes) > 0 || !validSelectedSenderKey(in.SelectedSender) || !utf8.ValidString(in.Text) || len(strings.TrimSpace(in.Text)) > outboundtext.MaxMessageBytes {
+			if len(in.Changes) > 0 || !senders.ValidKey(in.SelectedSender) || !utf8.ValidString(in.Text) || len(strings.TrimSpace(in.Text)) > outboundtext.MaxMessageBytes {
 				inboxcontext.WriteReplyCodedError(w, true, false, false, false, false)
 				return
 			}
@@ -108,14 +109,14 @@ func (s *Service) inboxRoutes() {
 				apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-outbound.scope_changed"))
 				return
 			}
-			ctx = context.WithValue(ctx, inboxExpectedSenderKey{}, in.ExpectedSender)
+			ctx = senders.WithExpected(ctx, in.ExpectedSender)
 		}
 		if in.SelectedSender != "" {
-			surface := inboxSurfaceReply
+			surface := senders.SurfaceReply
 			if in.Card != "" {
-				surface = inboxSurfaceTaskDraft
+				surface = senders.SurfaceTaskDraft
 			}
-			ctx = withInboxSelectedSender(ctx, in.SelectedSender, surface)
+			ctx = senders.WithSelection(ctx, in.SelectedSender, surface)
 		}
 		ctx = context.WithValue(ctx, sentDraftKey{}, s.sentDraft(ctx, r.PathValue("id"), in.Card, strings.TrimSpace(in.Text))) // to the ledger (#28305)
 		send := func() (record.InboxItem, error) {
@@ -145,7 +146,7 @@ func (s *Service) inboxRoutes() {
 		}
 	})
 	s.handle("POST /api/v1/inbox/{id}/doc/status", func(w http.ResponseWriter, r *http.Request) {
-		if !inboxItemUp(s, w, r) {
+		if !s.inboxAccess().ItemUp(w, r) {
 			return
 		}
 		var in DocChange

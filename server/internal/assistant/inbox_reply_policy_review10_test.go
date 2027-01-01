@@ -195,7 +195,7 @@ func TestInboxReplyPolicyUnexpectedClassifierKeyFailsClosedLegacySchema(t *testi
 	it.Agent = &record.InboxAgent{State: record.AgentQueued}
 	h.Service.inbox.look().Items()[it.ID] = it
 	h.in.setModel(fakeModel(t, `{"category":"ordinary_coordination","review":{"category":"approval_permission"}}`))
-	h.Service.classifyInboxReplyPolicies(t.Context(), cfg)
+	h.Service.inbox.replyPolicy.ClassifyPending(t.Context(), cfg)
 	before := len(conversationStarts(h.f))
 	h.Service.startInboxAgents(t.Context(), InboxAgentConfig{Enabled: true})
 	starts := len(conversationStarts(h.f)) - before
@@ -237,7 +237,7 @@ func TestInboxReplyPolicyFollowMergedLaterRoundIncludesOlderMemberEvidenceLegacy
 	}
 	h.Service.inbox.FollowMerged(changed, time.Now())
 	h.Service.inbox.Release()
-	h.Service.classifyInboxReplyPolicies(t.Context(), cfg)
+	h.Service.inbox.replyPolicy.ClassifyPending(t.Context(), cfg)
 	if !strings.Contains(survivor.Context, memberMarker) || survivor.ReplyCategory != "approval_permission" || survivor.ReplyMode != record.ReplyRouteOwnerOnly {
 		t.Fatalf("later-round member advancement was skipped because its event was older than the survivor: context=%q category=%q mode=%q",
 			survivor.Context, survivor.ReplyCategory, survivor.ReplyMode)

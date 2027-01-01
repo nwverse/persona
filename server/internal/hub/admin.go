@@ -2,20 +2,17 @@ package hub
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
-	"errors"
 	"io/fs"
 	"net/http"
 	"net/netip"
-	"path"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -28,92 +25,22 @@ import (
 // processStart is when this personad started (the overview's uptime).
 var processStart = time.Now()
 
-// adminState is the admin UI's live state; hub.json's "admin" and "name" are read into it on first use and changed
-// through it (the rest of the hub reads h.cfg, which never changes while it runs).
+// adminState wires the admin handlers to the hub and keeps the public API gateway log timer.
 type adminState struct {
-	once sync.Once
-	mu   sync.Mutex
-	file AdminConfig  // hub.json's "admin"
-	env  *AdminConfig // PERSONA_ADMIN_ACCESS / PERSONA_ADMIN_CIDRS, nil when unset
-	name *string      // hub.json's "name" once the admin UI changed or reloaded it; nil: h.cfg.Name
-	bad  string       // why the configured scope was refused (it then acts as loopback)
-
-	// core is the converged httpauth component (auth/setup/scope/books/handlers), built once and bound to h.
+	mu       sync.Mutex
 	coreOnce sync.Once
 	core     *httpauth.Admin
 	dr       httpauth.DRRuntime
 
-	failures       authLimiter // failed sign-ins per source
-	publicFailures authLimiter // failed sign-ins from outside the LAN, all together
-
-	ifCache       []ifacePrefix
-	ifCached      time.Time
-	gatewayLogged time.Time
 	// apiGatewayLogged: when plaintext API traffic from the container's gateway was last said to be refused (gate.go).
 	apiGatewayLogged time.Time
 
 	// Seams for tests.
-	prefixes  func() []ifacePrefix
+	prefixes  func() []httpauth.InterfacePrefix
 	container func() bool
 	gateways  func() []netip.Addr
 	restart   func()
 	now       func() time.Time
-}
-
-// adminScope is the effective admin.access with its networks parsed.
-type adminScope struct {
-	access  string
-	cidrs   []netip.Prefix
-	trusted []netip.Prefix // security.trusted_cidrs (lan, any)
-	fromEnv bool
-}
-
-func (h *Hub) adminInit() {
-	h.admin.once.Do(func() {
-		h.admin.mu.Lock()
-		defer h.admin.mu.Unlock()
-		h.admin.file = h.cfg.Admin
-		h.admin.env = adminEnv()
-	})
-}
-
-func (h *Hub) adminScope() adminScope {
-	h.adminInit()
-	h.admin.mu.Lock()
-	cfg, fromEnv := h.admin.file, false
-	if h.admin.env != nil {
-		cfg, fromEnv = *h.admin.env, true
-	}
-	h.admin.mu.Unlock()
-	scope, err := scopeFrom(cfg)
-	scope.fromEnv = fromEnv
-	if err != nil {
-		// A scope that cannot be read must not open anything up: only this machine.
-		h.admin.mu.Lock()
-		if h.admin.bad != err.Error() {
-			h.admin.bad = err.Error()
-			h.logf("admin: %v; the admin UI is limited to this machine until it is fixed", err)
-		}
-		h.admin.mu.Unlock()
-		return adminScope{access: accessLoopback, fromEnv: fromEnv}
-	}
-	scope.trusted, _ = parseCIDRs(h.cfg.Security.TrustedCIDRs)
-	return scope
-}
-
-func scopeFrom(cfg AdminConfig) (adminScope, error) {
-	access := strings.TrimSpace(cfg.Access)
-	if !validAccess(access) {
-		return adminScope{}, errors.New("admin.access " + `"` + access + `"` + " is not loopback, lan, cidrs or any")
-	}
-	if access == "" {
-		access = accessLAN
-	}
-	cidrs, err := parseCIDRs(cfg.CIDRs)
-	if err != nil {
-		return adminScope{}, errors.New("admin.cidrs: " + err.Error())
-	}
-	return adminScope{access: access, cidrs: cidrs}, nil
 }
 
 func (h *Hub) adminNow() time.Time {
@@ -129,7 +56,7 @@ func (h *Hub) adminRoutes(mux *http.ServeMux, api, web http.Handler) http.Handle
 	open := http.NewServeMux()   // before signing in
 	closed := http.NewServeMux() // signed in
 	h.adminCore().RegisterAuthRoutes(open, closed)
-	h.adminHubRoutes(closed)
+	h.adminCore().RegisterHubRoutes(closed)
 	h.adminCore().RegisterMachineRoutes(closed, h.machineRevokeDeps)
 	h.adminLinkSwitchRoutes(closed)   // relayed to the computer's manager (link_switch.go)
 	h.adminUsageRoutesRelayed(closed) // the usage sources page, the manager's (devices_routes.go, #2595)
@@ -146,97 +73,14 @@ func (h *Hub) adminRoutes(mux *http.ServeMux, api, web http.Handler) http.Handle
 	httpauth.RegisterDRRoutes(closed, h.drHandlerDeps)
 	h.peerCLIRoutes(open) // personad hub pair --peer, personad hub peer … (peer_admin.go)
 	h.peerTokenRoutes(open)
-	signedIn := jsonRouteErrors(closed)
-	mux.Handle("/api/v1/admin/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if hasForwardingHeaders(r) {
-			http.NotFound(w, r)
-			return
-		}
-		if !h.adminInScope(r) {
-			api.ServeHTTP(w, r)
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		// A password must not cross the internet in the clear, whichever scope let the source in.
-		if r.TLS == nil && h.sourceOf(r) == sourcePublic {
-			writeErrCode(w, http.StatusForbidden, "tls_required", errors.New("the admin UI needs TLS from outside the LAN"))
-			return
-		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			if h.admin.dr.Quarantined() && !httpauth.AllowedAdminWriteDuringDR(r.URL.Path) {
-				writeErrCode(w, http.StatusServiceUnavailable, h.admin.dr.ErrorCode(), errors.New("hub is in DR quarantine safe mode"))
-				return
-			}
-			if code, err := adminWriteCheck(r); err != nil {
-				writeErrCode(w, http.StatusForbidden, code, err)
-				return
-			}
-			// The admin pages write settings and trusts: a snapshot must not see
-			// them, and the write is repeated after the update.
-			if !h.quiesce.begin() {
-				writeErr(w, http.StatusServiceUnavailable, i18n.Err("hub-selfupdate.err_quiesced"))
-				return
-			}
-			defer h.quiesce.end()
-		}
-		if _, pattern := open.Handler(r); pattern != "" {
-			open.ServeHTTP(w, r)
-			return
-		}
-		s, ok := h.adminSession(w, r)
-		if !ok {
-			return
-		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead &&
-			subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Persona-CSRF")), []byte(s.CSRF)) != 1 {
-			writeErrCode(w, http.StatusForbidden, "csrf", errors.New("missing or stale X-Persona-CSRF"))
-			return
-		}
-		signedIn.ServeHTTP(w, r)
-	}))
-	page := h.adminPage(filepath.Join(h.cfg.dir, "web"))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !adminPath(r.URL.Path) {
-			web.ServeHTTP(w, r)
-			return
-		}
-		if hasForwardingHeaders(r) {
-			http.NotFound(w, r)
-			return
-		}
-		if !h.adminInScope(r) {
-			// What a hub without an admin UI answers for a path it does not have: the web client's own page.
-			r2 := r.Clone(r.Context())
-			r2.URL.Path, r2.URL.RawPath = "/", ""
-			web.ServeHTTP(w, r2)
-			return
-		}
-		page.ServeHTTP(w, r)
-	})
-}
-
-// adminPath is /admin or anything under it, in any letter case (a case-insensitive file system would serve
-// /ADMIN/index.html from the web directory otherwise).
-func adminPath(p string) bool {
-	p = strings.ToLower(path.Clean("/" + p))
-	return p == "/admin" || strings.HasPrefix(p, "/admin/")
-}
-
-// adminWriteCheck refuses writes a browser would only send for another site: JSON only (a cross-site form cannot
-// send it without a preflight, which nothing here answers; a plugin upload is application/octet-stream, which needs
-// one too), same-origin fetch metadata, an Origin of this host.
-func adminWriteCheck(r *http.Request) (string, error) {
-	p := path.Clean(r.URL.Path)
-	upload := r.Method == http.MethodPost && (p == adminUploadPath || p == legacyAdminUploadPath)
-	return httpauth.WriteCheck(r, upload)
-}
-
-// adminPage serves web/admin/ (the admin UI's own page, built from web/admin/index.html): files under it as they are,
-// every other path below /admin its index.html (client-side routes).
-func (h *Hub) adminPage(dir string) http.Handler {
 	embedded, _ := fs.Sub(webDist, "webdist")
-	return httpauth.AdminPage(dir, embedded)
+	page := httpauth.AdminPage(filepath.Join(h.cfg.dir, "web"), embedded)
+	adminAPI, pages := h.adminCore().Gate(open, jsonRouteErrors(closed), api, web, page, httpauth.AdminIngress{
+		Public: func(r *http.Request) bool { return h.sourceOf(r) == sourcePublic },
+		DR:     &h.admin.dr, Begin: h.quiesce.begin, End: h.quiesce.end,
+	})
+	mux.Handle("/api/v1/admin/", adminAPI)
+	return pages
 }
 
 // supervised is whether something restarts the hub when it exits: systemd (INVOCATION_ID), a container's restart
@@ -255,8 +99,8 @@ func (h *Hub) restartHub() {
 	h.logf("admin: restart requested from the admin UI")
 	osproc.TerminateSelf()
 }
+
 func (h *Hub) adminCore() *httpauth.Admin {
-	h.adminInit()
 	h.admin.coreOnce.Do(func() {
 		h.admin.core = httpauth.New(h.adminDeps())
 	})
@@ -282,45 +126,23 @@ func (h *Hub) adminDeps() httpauth.Deps {
 				AdvertiseLAN:  h.cfg.Public.AdvertiseLAN,
 			}
 		},
-		Security: func() httpauth.SecurityView {
-			return httpauth.SecurityView{
-				TrustedCIDRs:          h.cfg.Security.TrustedCIDRs,
-				AllowPublicPlaintext:  h.cfg.Security.AllowPublicPlaintext,
-				PlaintextLoopbackOnly: h.cfg.Security.PlaintextLoopbackOnly,
-				PrivateNetworkOnly:    h.cfg.Security.PrivateNetworkOnly,
-				AuthFailures:          h.cfg.Security.AuthFailures,
-				AuthWindowSeconds:     h.cfg.Security.AuthWindowSeconds,
-				AuthBlockSeconds:      h.cfg.Security.AuthBlockSeconds,
-				AuthMaxSources:        h.cfg.Security.AuthMaxSources,
-			}
-		},
-		File:       func() httpauth.AdminConfig { h.admin.mu.Lock(); defer h.admin.mu.Unlock(); return h.admin.file },
-		Env:        func() *httpauth.AdminConfig { h.admin.mu.Lock(); defer h.admin.mu.Unlock(); return h.admin.env },
-		FirstSetup: func() string { return h.cfg.Admin.FirstSetup },
-		Now: func() time.Time {
-			if h.admin.now != nil {
-				return h.admin.now()
-			}
-			return time.Now()
-		},
-		Logf:           h.logf,
-		RequestLang:    h.requestLang,
-		PendingRestart: h.pendingRestart,
-		ConfiguredName: h.configuredHubName,
-		DefaultName:    h.defaultHubName,
-		StartedAt:      func() time.Time { return processStart.UTC() },
-		Supervised:     h.supervised,
-		Restart:        h.restartHub,
-		ApplyHubName: func(name string) {
-			h.adminInit()
-			h.admin.mu.Lock()
-			h.admin.name = &name
-			h.admin.mu.Unlock()
-		},
+		Security:          h.httpSecurity,
+		File:              h.cfg.Admin,
+		Env:               httpauth.AdminEnv,
+		FirstSetup:        func() string { return h.cfg.Admin.FirstSetup },
+		Now:               h.adminNow,
+		Logf:              h.logf,
+		RequestLang:       h.requestLang,
+		PendingRestart:    h.pendingRestart,
+		InitialName:       func() string { return h.cfg.Name },
+		DefaultName:       h.defaultHubName,
+		StartedAt:         func() time.Time { return processStart.UTC() },
+		Supervised:        h.supervised,
+		Restart:           h.restartHub,
 		SendLinkEndpoints: h.sendLinkEndpoints,
 		AdminManagers: func(ctx context.Context) (string, []httpauth.AdminManager, error) {
 			def := h.defaultOwner(ctx)
-			list, err := h.adminManagerList(ctx, def)
+			list, err := h.managerDirectory().AdminList(ctx, def)
 			if err != nil {
 				return def, nil, err
 			}
@@ -351,21 +173,11 @@ func (h *Hub) adminDeps() httpauth.Deps {
 		},
 		Prefixes: func() []httpauth.InterfacePrefix {
 			if h.admin.prefixes != nil {
-				ps := h.admin.prefixes()
-				out := make([]httpauth.InterfacePrefix, len(ps))
-				for i, p := range ps {
-					out[i] = httpauth.InterfacePrefix{Prefix: p.prefix, VPN: p.vpn}
-				}
-				return out
+				return h.admin.prefixes()
 			}
 			return httpauth.LocalInterfacePrefixes()
 		},
-		Container: func() bool {
-			if h.admin.container != nil {
-				return h.admin.container()
-			}
-			return httpauth.InContainer()
-		},
+		Container: h.adminContainer,
 		Gateways: func() []netip.Addr {
 			if h.admin.gateways != nil {
 				return h.admin.gateways()
@@ -381,7 +193,6 @@ func (h *Hub) adminDeps() httpauth.Deps {
 			h.logf("admin: %s is this container's gateway (port mapping hides the real source): not let into the admin UI as LAN; "+
 				"see docs/operations/admin.md for Docker Desktop / OrbStack", ip)
 		},
-		Scope: func() httpauth.AdminScope { return h.adminScopeHTTP() },
 		AdminStore: func() (httpauth.AdminStore, bool) {
 			s, ok := h.store.(httpauth.AdminStore)
 			return s, ok && h.store != nil
@@ -398,7 +209,6 @@ func (h *Hub) adminDeps() httpauth.Deps {
 			s, ok := h.store.(httpauth.OwnerAutoStore)
 			return s, ok && h.store != nil
 		},
-		Reload: h.adminReload,
 		Disk: func() (*httpauth.DiskConfigView, error) {
 			cfg, err := h.diskConfig()
 			if err != nil || cfg == nil {
@@ -423,14 +233,6 @@ func (h *Hub) adminDeps() httpauth.Deps {
 				out[i] = httpauth.EndpointView{URL: e.URL, Kind: e.Kind, Port: e.Port, Scheme: e.Scheme, SeenAt: e.SeenAt}
 			}
 			return out
-		},
-		ApplyFileAccess: func(access string, cidrs []string) {
-			h.admin.mu.Lock()
-			defer h.admin.mu.Unlock()
-			h.admin.file.Access = access
-			if access == "cidrs" {
-				h.admin.file.CIDRs = cidrs
-			}
 		},
 		Machines: h.machineDeps(),
 	}
@@ -476,7 +278,8 @@ func (h *Hub) machineDeps() httpauth.MachineDeps {
 		RequestLang:    h.requestLang,
 		DeviceCaller: func(r *http.Request) httpauth.DeviceCaller {
 			p := principalOf(r.Context())
-			return httpauth.DeviceCaller{Actor: trustActor(p), Full: mayTrust(p), Master: p.ID == ""}
+			caller := p.machineCaller()
+			return httpauth.DeviceCaller{Actor: caller.Actor, Full: caller.Allowed, Master: p.ID == ""}
 		},
 		SourceLoopback: func(r *http.Request) bool { return h.sourceOf(r) == sourceLoopback },
 
@@ -489,9 +292,9 @@ func (h *Hub) machineDeps() httpauth.MachineDeps {
 					return err
 				}
 				full.ID, full.Name, full.Kind, full.Icon = mc.ID, mc.Name, mc.Kind, mc.Icon
-				return h.addOwnedLocalMachine(ctx, full, manager)
+				return h.enrollment().AddOwnedLocal(ctx, full, manager)
 			}
-			return h.addOwnedLocalMachine(ctx, machineConfigFromHTTP(mc), manager)
+			return h.enrollment().AddOwnedLocal(ctx, machineConfigFromHTTP(mc), manager)
 		},
 		AddSSHMachine: func(ctx context.Context, mc *httpauth.MachineConfigView, actor string) (string, error) {
 			cfg := machineConfigFromHTTP(mc)
@@ -499,12 +302,12 @@ func (h *Hub) machineDeps() httpauth.MachineDeps {
 			return cfg.ID, err
 		},
 		AddMachine: func(ctx context.Context, mc *httpauth.MachineConfigView, by string) error {
-			return h.addMachine(machineConfigFromHTTP(mc), by)
+			return h.enrollment().Add(machineConfigFromHTTP(mc), by)
 		},
-		RenameMachine: h.renameMachine,
+		RenameMachine: h.naming().Rename,
 		ServeRemove:   h.serveMachineRemove,
 		TestSSH:       h.testMachineSSH,
-		PairConnector: h.pairConnector,
+		PairConnector: h.connectors().Pair,
 		NewPairCode: func(ctx context.Context, machine string) (httpauth.PairInfo, error) {
 			p, err := h.newPairCode(ctx, machine)
 			if err != nil {
@@ -512,11 +315,11 @@ func (h *Hub) machineDeps() httpauth.MachineDeps {
 			}
 			return httpauth.PairInfo{Token: p.Token, ExpiresAt: p.ExpiresAt, URL: p.URL, FP: p.FP, PairURL: p.PairURL}, nil
 		},
-		EditKept:     h.editKeptMachine,
+		EditKept:     h.machineTrust().EditKept,
 		KeeperErr:    keeperErr,
-		RefuseAdd:    func(status int, code string, err error) error { return refuseAdd(status, code, err) },
+		RefuseAdd:    func(status int, code string, err error) error { return trust.Refuse(status, code, err) },
 		WriteAddErr:  writeAddMachineErr,
-		MachineAudit: h.machineAudit,
+		MachineAudit: h.machineTrust().Audit,
 		Reconnect: func(id string) {
 			if m := h.reg().MachineByID(id); m != nil {
 				m.reconnect()
@@ -524,11 +327,10 @@ func (h *Hub) machineDeps() httpauth.MachineDeps {
 		},
 		IsMachineRevoked: h.isMachineRevoked,
 
-		MemberRefuses: h.memberRefuses,
-		IsMember:      h.peerComponent().IsMember,
-		CenterID:      h.peerComponent().CenterID,
-		HubNameOf:     h.hubNameOf,
-		ShortID:       shortID,
+		IsMember:  h.peerComponent().IsMember,
+		CenterID:  h.peerComponent().CenterID,
+		HubNameOf: h.hubNameOf,
+		ShortID:   shortID,
 
 		Revoked: func(id string) {
 			h.devtok.devices.RevokeCredential(id, h.revocationDeps())
@@ -565,12 +367,6 @@ func (h *Hub) drHandlerDeps() httpauth.DRHandlerDeps {
 	}
 }
 
-// adminScopeHTTP converts the root effective scope (lowercase fields) to the httpauth alias shape.
-func (h *Hub) adminScopeHTTP() httpauth.AdminScope {
-	s := h.adminScope()
-	return httpauth.AdminScope{Access: s.access, CIDRs: s.cidrs, Trusted: s.trusted, FromEnv: s.fromEnv}
-}
-
 func machineEntriesHTTP(in []MachineConfig) []httpauth.MachineEntry {
 	out := make([]httpauth.MachineEntry, 0, len(in))
 	for _, m := range in {
@@ -602,4 +398,11 @@ func machineConfigFromHTTP(mc *httpauth.MachineConfigView) *MachineConfig {
 		}
 	}
 	return cfg
+}
+
+func (h *Hub) adminContainer() bool {
+	if h.admin.container != nil {
+		return h.admin.container()
+	}
+	return httpauth.InContainer()
 }

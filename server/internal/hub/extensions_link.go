@@ -18,8 +18,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/coder/websocket"
-
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -29,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	devicerelay "github.com/nwverse/persona/server/internal/hub/device/relay"
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/federation/voice"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/personas"
@@ -79,8 +78,8 @@ type extLink struct {
 	// registry and its rules are owned by hub/federation/voice (voice_origin.go).
 	voiceCalls voice.Calls
 	// relays are the relay streams kept open to each manager between requests (extensions_relays.go).
-	relays               relayPools
-	webBundleOwnerProofs sync.Map // proof -> webBundleOwnerAdmission
+	relays               federation.RelayPools[busConn]
+	webBundleOwnerProofs httpauth.WebBundleProofs
 	looks                personas.LookCache[*personaPackage]
 	// Hub.mu serializes this event with phone registration and disconnect.
 	phoneReady taskcaps.PhoneReadiness[*client]
@@ -509,7 +508,7 @@ func (h *Hub) extensionRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range extwire.Routes {
 		relay := func(w http.ResponseWriter, r *http.Request) { h.relayToManager(w, r, false) }
 		if op := extwire.WebBundleRoute(pattern); op != "" {
-			relay = func(w http.ResponseWriter, r *http.Request) { h.relayWebBundleOwner(w, r, op) }
+			relay = func(w http.ResponseWriter, r *http.Request) { h.webBundles().RelayOwner(w, r, op) }
 		}
 		if strings.HasPrefix(pattern, "/api/v1/agents/") || strings.Contains(pattern, " /api/v1/agents/") {
 			// Messages to the personal Agents (terminal_controls.go), on both broad and concrete relay patterns.
@@ -538,12 +537,6 @@ func (h *Hub) adminExtensionRoutes(mux *http.ServeMux) {
 		mux.HandleFunc(pattern, relay)
 	}
 }
-
-// adminUploadPath is where the browser uploads a package (its body is not JSON); legacyAdminUploadPath before #1844.
-const (
-	adminUploadPath       = "/api/v1/admin/extensions/upload"
-	legacyAdminUploadPath = "/api/v1/admin/plugins/upload"
-)
 
 // extensionAPIs serves the requests for an extension's part of the API (the report's prefixes): before the hub's own
 // routes for a prefix being moved out of the hub (migratablePrefixes: the extension's wins), after them otherwise (an
@@ -712,7 +705,7 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	set(extwire.HeaderHub, h.hubID())
 	set(extwire.HeaderUIPlatform, platform)
 	set(extwire.HeaderUICapabilities, string(caps))
-	set(extwire.HeaderWebBundleOwnerProof, webBundleOwnerProofOf(r.Context()))
+	set(extwire.HeaderWebBundleOwnerProof, httpauth.WebBundleOwnerProofOf(r.Context()))
 	if rc := requestClientOf(r.Context()); rc.Platform != "" {
 		v := rc.Platform
 		if rc.Version != "" {
@@ -730,32 +723,8 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	if p.PairHash != "" {
 		set(extwire.HeaderPaired, "1")
 	}
-	if h.fromThisMachine(r) {
-		set(extwire.HeaderOwner, "1")
-	}
-	if r.Method == http.MethodPost && (strings.HasSuffix(r.URL.Path, "/login") || strings.HasSuffix(r.URL.Path, "/-/auth/step")) {
-		fwd, forwarded := forwardedOf(r)
-		secure := r.TLS != nil
-		if forwarded {
-			secure = fwd.tls
-		}
-		scheme := "https://"
-		if !secure {
-			scheme = "http://"
-		}
-		if secure || (!forwarded && h.sourceOf(r) == sourceLoopback) {
-			if origin, ok := extwire.OAuthOrigin(scheme + r.Host); ok {
-				set(extwire.HeaderOAuthOrigin, origin)
-			}
-		}
-	}
-	if isExtensionLoopbackAuthStartRequest(r) {
-		if _, fwd := forwardedOf(r); !fwd && h.sourceOf(r) == sourceLoopback && r.TLS == nil {
-			if origin, ok := extwire.LoopbackOriginFromHost(r.Host); ok {
-				set(extwire.HeaderLoopbackOrigin, origin)
-			}
-		}
-	}
+	forwarded, forwardedRequest := forwardedOf(r)
+	httpauth.SetRelayOrigins(r, set, h.fromThisMachine(r), forwardedRequest, forwarded.tls, func() bool { return h.sourceOf(r) == sourceLoopback })
 	if admin {
 		set(extwire.HeaderAdmin, "1")
 	}
@@ -779,8 +748,8 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	if changes {
 		h.listReads.InboxChanged(id)
 	}
-	pool := h.relayPool(id)
-	defer pool.settle()
+	pool := h.ext.relays.Pool(id, h.busConnOf(id), h.dialManager)
+	defer pool.Settle()
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL.Scheme, pr.Out.URL.Host = "http", "manager"
@@ -890,11 +859,9 @@ func relayedUIPlatform(r *http.Request) string {
 	}
 }
 
-// fromThisMachine says whether r carries the master token over loopback: installing runs code on this machine, so
-// only its owner there (`personad extension`) may.
+// fromThisMachine supplies the credential and observed connection address to the relay policy.
 func (h *Hub) fromThisMachine(r *http.Request) bool {
-	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	return remoteIP(r).IsLoopback() && tok != "" && h.cfg != nil && tok == h.cfg.Token
+	return h.cfg != nil && httpauth.RelayLocalOwner(r, h.cfg.Token, remoteIP(r).IsLoopback())
 }
 
 // writeKept answers with the last answer kept for key; false when there is none.
@@ -964,33 +931,7 @@ func (h *Hub) dialManager(ctx context.Context, id string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	cctx, cancel := context.WithCancel(context.Background())
-	nc := websocket.NetConn(cctx, taken.conn, websocket.MessageBinary)
-	rc := &relayConn{Conn: nc, ws: taken.conn, done: func() {
-		cancel()
-		close(taken.done)
-	}}
-	go h.pingRelay(cctx, taken.conn, rc)
-	return rc, nil
-}
-
-// relayConn ends its relay when it is closed.
-type relayConn struct {
-	net.Conn
-	ws   *websocket.Conn
-	once sync.Once
-	done func()
-	// uses counts the requests the transport gave it, idleAt is that count when it last went back to the pool idle
-	// (relayPool.RoundTrip): it waits there while they are equal.
-	uses, idleAt atomic.Uint64
-}
-
-// idle says whether c waits in its pool for a request.
-func (c *relayConn) idle() bool { return c.idleAt.Load() == c.uses.Load() }
-func (c *relayConn) Close() error {
-	err := c.Conn.Close()
-	c.once.Do(c.done)
-	return err
+	return h.ext.relays.Stream(taken.conn, func() { close(taken.done) }), nil
 }
 
 // pushPayloadAllowed: a push manager from's extensions ask for names only its own machine and session (machine_id,
@@ -1018,50 +959,7 @@ func localizedPayload(payloads map[string]map[string]any, lang i18n.Lang) map[st
 const extTokenPrefix = httpauth.ExtTokenPrefix
 
 // roleExtension is an extension's token.
-const roleExtension = "extension"
-
-// authorizeExtension asks the manager whose token tok is and whether it opens r's route on the hub's mux: the
-// principal (ok false: no such token), and when it does not open the route, the scope it lacks (opens false).
-//
-// sure (when ok is false): every manager asked answered that the token is not its own. A manager that timed out or
-// is not ready yet gave no verdict, and neither then does this; one not on the bus is not asked (listManagers).
-func (h *Hub) authorizeExtension(ctx context.Context, tok string, r *http.Request) (p principal, ok, opens bool, scope string, sure bool) {
-	pattern, method, path := "", "", ""
-	if h.apiMux != nil && r != nil {
-		_, pattern = h.apiMux.Handler(r)
-		// The escaped path: the one relayHTTP passes on and the manager serves. Decoded, an escaped dot segment would
-		// be cleaned away and the check made on another route than the one the request reaches (#5182).
-		method, path = r.Method, r.URL.EscapedPath()
-	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	// The token is one manager's extension's: each is asked, the default first, until one knows it.
-	sure = true
-	asked := time.Now()
-	query := extwire.Authorize{Hash: hashToken(tok), Pattern: pattern, Method: method, Path: path}
-	for _, id := range h.lists().Managers(ctx) {
-		c := h.busConnOf(id)
-		if c == nil { // the default manager, listed first, may be off the bus
-			continue
-		}
-		a, err := buswire.Call(ctx, c, extwire.AuthorizeMethod, query)
-		if err != nil {
-			sure = sure && errors.Is(err, errBusOffline)
-			continue
-		}
-		if a.Extension == "" {
-			continue
-		}
-		p = principal{ID: "extension:" + a.Extension, Name: a.Name, Role: roleExtension, Extension: a.Extension, Scopes: a.Scopes,
-			Manager: id, extHash: query.Hash, extAt: asked}
-		if a.OK {
-			p.extAuthConn, p.extOwner = c, a.Owner
-			p.notifyInstallation = a.NotifyInstallation
-		}
-		return p, true, a.OK, a.Scope, true
-	}
-	return principal{}, false, false, "", sure
-}
+const roleExtension = httpauth.RoleExtension
 
 // tokenHash says whether s is a hash as hashToken makes one.
 func tokenHash(s string) bool {
@@ -1077,7 +975,7 @@ func tokenHash(s string) bool {
 }
 
 // answerOnly says whether the request comes from an answer-only device (a watch).
-func answerOnly(r *http.Request) bool { return principalOf(r.Context()).Role == roleAnswer }
+func answerOnly(r *http.Request) bool { return principalOf(r.Context()).facts().AnswerOnly() }
 
 // ---- what the manager asks of the hub (app.call hub.*) ----
 
@@ -1171,9 +1069,9 @@ func (h *Hub) extAppCall(ctx context.Context, from string, p assistantwire.AppCa
 		h.dropRevokedToken(from, a.Hash)
 		out = map[string]any{}
 	case extwire.HubMachinesPairLink:
-		out, err = h.hubMachinesPairLink(ctx, from, a.Extension, a.Request)
+		out, err = h.enrollment().PairLink(ctx, extensionPairing{h}, from, a.Extension, a.Request)
 	case extwire.HubMachinesStatus:
-		out, err = h.hubMachinesStatus(from, a.Request)
+		out, err = h.enrollment().Status(from, a.Request)
 	case extwire.HubViewLinkMint:
 		out, err = h.hubViewLinkMint(ctx, p.Params)
 	case extwire.HubMachinesExec:
@@ -1187,14 +1085,6 @@ func (h *Hub) extAppCall(ctx context.Context, from string, p assistantwire.AppCa
 	raw, err := json.Marshal(out)
 	return raw, true, err
 }
-func isExtensionLoopbackAuthStartRequest(r *http.Request) bool {
-	if r == nil || r.Method != http.MethodPost {
-		return false
-	}
-	p := r.URL.Path
-	return (strings.HasPrefix(p, "/api/v1/extensions/") || strings.HasPrefix(p, "/api/v1/plugins/")) &&
-		strings.HasSuffix(p, "/-/auth/loopback")
-}
 
 const (
 	featureConversationTopics    = assistantwire.CapabilityConversationTopics
@@ -1203,3 +1093,26 @@ const (
 	featureQuietExternalMessages = assistantwire.CapabilityExternalQuietMessages
 	featureRecordingDay          = assistantwire.CapabilityRecordingDay
 )
+
+// Bind a verdict to the exact connection that returned it, including the legacy owner snapshot.
+func (h *Hub) authorizeExtension(ctx context.Context, tok string, r *http.Request) (p principal, ok, opens bool, scope string, sure bool) {
+	lookup := httpauth.ExtensionLookup[busConn]{Mux: h.apiMux, Managers: h.lists().Managers, Connection: h.busConnOf, Hash: hashToken, Offline: errBusOffline, Call: func(ctx context.Context, c *busConn, q extwire.Authorize) (extwire.Authorized, error) {
+		return buswire.Call(ctx, c, extwire.AuthorizeMethod, q)
+	}}
+	a, id, hash, asked, c, sure := lookup.Resolve(ctx, tok, r)
+	if c == nil {
+		return principal{}, false, false, "", sure
+	}
+	p = principal{ID: "extension:" + a.Extension, Name: a.Name, Role: roleExtension, Extension: a.Extension, Scopes: a.Scopes,
+		Manager: id, extHash: hash, extAt: asked}
+	if a.OK {
+		p.extAuthConn, p.extOwner = c, a.Owner
+		p.notifyInstallation = a.NotifyInstallation
+	}
+
+	return p, true, a.OK, a.Scope, true
+}
+
+func (h *Hub) modeAccess() httpauth.ModeAccess {
+	return httpauth.ModeAccess{Conversation: h.conversation, Main: h.mainOf, Card: h.reported.cards.Find, Call: h.extCallTo, Logf: h.logf}
+}

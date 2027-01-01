@@ -8,6 +8,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -138,7 +139,7 @@ func (n *Node) forwardBoundReport(ctx context.Context, raw any) ([]byte, error) 
 		return json.Marshal(reportRefused())
 	}
 	session := n.agentCallers().CLIAgentCaller(r)
-	if r.CodexThreadID != "" && runtimeSessionID(r.SessionID) {
+	if r.CodexThreadID != "" && runtimeowner.SessionID(r.SessionID) {
 		session, _ = n.t3codeCodexRowOf(r.CodexThreadID)
 	}
 	todo, err := nodeclient.BoundReportTodo(r.Args)

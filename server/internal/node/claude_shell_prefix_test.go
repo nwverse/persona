@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -74,8 +75,8 @@ func TestClaudeTerminalOwnerBangMessage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("confirmed owner delivery: %v", err)
 	}
-	if res["delivered_as"] != deliveredUserInput {
-		t.Fatalf("delivery = %v, want %s", res["delivered_as"], deliveredUserInput)
+	if res["delivered_as"] != peer.DeliveredUserInput {
+		t.Fatalf("delivery = %v, want %s", res["delivered_as"], peer.DeliveredUserInput)
 	}
 	got := env.pane.submitted()
 	if len(got) != 1 || got[0].text != " "+bang {
@@ -90,7 +91,7 @@ func TestClaudeTerminalPromptScope(t *testing.T) {
 	pane := &ownerTmuxPane{}
 	n := &Node{hosts: host.NewRegistry(pane)}
 	const raw = "!status"
-	if err := n.prompt(context.Background(), "tmux:orc:@11.%11", raw); err != nil {
+	if err := n.terminalInput().Prompt(context.Background(), "tmux:orc:@11.%11", raw); err != nil {
 		t.Fatal(err)
 	}
 	if err := n.promptClaude(context.Background(), "tmux:orc:@11.%11", raw); err != nil {

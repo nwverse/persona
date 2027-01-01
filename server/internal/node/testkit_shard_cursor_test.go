@@ -840,7 +840,7 @@ func setupCursorACPTestNodeWithEvents(t *testing.T, home string, onAsk func(prot
 
 	// Wait for cursor-acp bridge to complete runtime.hello.
 	pollCursorACPCondition(t, 5*time.Second, 15*time.Millisecond, func() bool {
-		return n.runtimes.connected(cursor.ECursorACPRuntimeID)
+		return n.runtimes.Connected(cursor.ECursorACPRuntimeID)
 	})
 
 	cleanup := func() {

@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
@@ -18,12 +19,12 @@ func (n *Node) skillMachineID() string {
 	return n.machineID
 }
 
-func skillRuntimeView(h *runtimeConn) localext.SkillRuntime {
+func skillRuntimeView(h *runtimeowner.Conn) localext.SkillRuntime {
 	if h == nil {
 		return localext.NewRuntimeView("", "", false, false)
 	}
-	view := localext.NewRuntimeView(h.id(), h.agent(), h.assistant(), true)
-	view.Serial = h.serial
+	view := localext.NewRuntimeView(h.ID(), h.Agent(), h.Assistant(), true)
+	view.Serial = h.Serial()
 	return view
 }
 
@@ -36,14 +37,14 @@ func (n *Node) skillBaseFacts(in localext.SkillRequest) localext.SkillFacts {
 	isGuest, _, _, _, _ := n.guests(nil).Resolve(id, in.Cwd)
 	f.Guest = isGuest
 	f.RuntimeAssistant = n.runtimeAssistant(id)
-	f.RuntimeSessionID = runtimeSessionID(id)
+	f.RuntimeSessionID = runtimeowner.SessionID(id)
 	if n.state != nil {
 		if st, ok := n.state.Get(id); ok {
 			f.Launcher, f.HasLauncher = st.Launcher(), true
 		}
 	}
 	if id != "" && n.runtimes != nil {
-		if h, _, _ := n.runtimes.belongs(id); h != nil {
+		if h, _, _ := n.runtimes.Belongs(id); h != nil {
 			f.OwnerRuntime = skillRuntimeView(h)
 		}
 	}
@@ -269,4 +270,12 @@ func init() {
 	nodeRequest("skills.list", (*Node).skillsList)
 	nodeRPC(assistantwire.DeviceSkillInspect, (*Node).inspectSkillRPC)
 	nodeRPC(nodeproto.MethodAgentSkillsApply, (*Node).applyAgentSkills)
+}
+
+func (n *Node) SelectedInstructions(ctx context.Context, id, text string) (string, error) {
+	selected, err := n.Skills(ctx, id, text)
+	if err != nil || len(selected) == 0 {
+		return "", err
+	}
+	return localext.Instructions(selected), nil
 }

@@ -24,6 +24,9 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexwrapper"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -59,8 +62,8 @@ func (n *Node) codexResumableIn(ctx context.Context, id string, pass *listRound)
 	if _, live := n.agent(id); live {
 		return false
 	}
-	kind := n.startKind(n.withResumeHost(ctx, id))
-	if _, runtime := engineRuntimes[kind]; runtime { // herdr, Herdr App, Orca (#17044), Tern open the terminal; a runtime does not
+	kind := n.StartKind(n.WithResumeHost(ctx, id))
+	if runtime := runtimeowner.IsEngine(kind); runtime { // herdr, Herdr App, Orca (#17044), Tern open the terminal; a runtime does not
 		return false
 	}
 	if _, err := hostCapFor[host.Launcher](n, kind); err != nil {
@@ -262,7 +265,7 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 		}
 	}
 	complete := mine && st.launcher != "" && st.cwd != ""
-	busy := refusal(codexResumeRefused, "这个 Codex 会话正在电脑上运行（或还在启动），这次没有发送：等它出现在列表里再发。", nil)
+	busy := sessionexec.Refusal(codexResumeRefused, "这个 Codex 会话正在电脑上运行（或还在启动），这次没有发送：等它出现在列表里再发。", nil)
 	if at, ok := codexResumes.Load(id); ok && time.Since(at.(time.Time)) < codexResumeHold {
 		return busy
 	}
@@ -285,7 +288,7 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 			path = firstNonEmpty(n.codexPath(id), src.Path())
 		}
 		if !ok || path == "" {
-			return refusal(codexResumeRefused, "Codex 会话请在电脑上恢复（codex resume）：找不到它的会话记录。", nil)
+			return sessionexec.Refusal(codexResumeRefused, "Codex 会话请在电脑上恢复（codex resume）：找不到它的会话记录。", nil)
 		}
 		st.launcher = n.codexResumeLauncher(ctx, launcher)
 		if st.launcher == "" {
@@ -299,12 +302,12 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 		codexResumes.Delete(id)
 		return codexdaemon.TakeoverRefusal("continue_only")
 	}
-	if maybeDelivered(err) && n.paneOf(id) != "" { // a tab runs it (one never made holds nothing off)
+	if sessionexec.MaybeDelivered(err) && n.paneOf(id) != "" { // a tab runs it (one never made holds nothing off)
 		codexResumes.Store(id, time.Now())
 	} else {
 		codexResumes.Delete(id)
 	}
-	if (!complete || st.mode != previousMode) && (err == nil || maybeDelivered(err)) {
+	if (!complete || st.mode != previousMode) && (err == nil || sessionexec.MaybeDelivered(err)) {
 		pane := n.paneOf(id)
 		if a, ok := n.agent(id); ok {
 			pane = a.PaneID
@@ -320,20 +323,20 @@ func (n *Node) resumeCodexSession(ctx context.Context, id, launcher, prompt, mod
 	defer n.execution().Writes().Take(id)() // not while a message to it is resuming it too
 	if a, ok := n.agent(id); ok {
 		if codexModeIsReadOnly(mode) {
-			return nil, readonlyStartUnsupported() // A concurrent start cannot receive new CLI permission flags.
+			return nil, termflow.ReadonlyStartUnsupported() // A concurrent start cannot receive new CLI permission flags.
 		}
 		return n.sessionFor(id, a), nil
 	}
 	st, mine := n.state.Get(id)
 	if !n.codexResumableIn(ctx, id, nil) && (n.externalCodex(id) || !mine || st.Launcher() == "" || st.Cwd() == "") {
-		return nil, refusal(codexResumeRefused, "这个 Codex 会话正被别的程序打开，或不是在终端里开的：请在电脑上恢复（codex resume）。", nil)
+		return nil, sessionexec.Refusal(codexResumeRefused, "这个 Codex 会话正被别的程序打开，或不是在终端里开的：请在电脑上恢复（codex resume）。", nil)
 	}
 	if err := n.resumeCodexThread(ctx, id, launcher, prompt, nil, mode); err != nil {
 		return nil, err
 	}
 	a, ok := n.agent(id)
 	if !ok {
-		return nil, refusal(codexResumeRefused, fmt.Sprintf("Codex 没有接上会话 %s", id), nil)
+		return nil, sessionexec.Refusal(codexResumeRefused, fmt.Sprintf("Codex 没有接上会话 %s", id), nil)
 	}
 	return n.sessionFor(id, a), nil
 }
@@ -343,10 +346,10 @@ func (n *Node) checkExternalResume(ctx context.Context, id, host string) error {
 	if n.externalCodex(id) && !n.codexResumableIn(withStartHost(ctx, host), id, nil) { // codex_resume.go
 		if src, ok := n.codexPool.Source(id); ok && codexAppOriginIn(src, nil) {
 			if running, _ := n.codexPool.AppRunningNow(src.Home()); running {
-				return refusal("codex_read_only", i18n.T(i18n.From(ctx), "codex-takeover.app_running"), nil)
+				return sessionexec.Refusal("codex_read_only", i18n.T(i18n.From(ctx), "codex-takeover.app_running"), nil)
 			}
 		}
-		return refusal("codex_read_only", "外部 Codex 会话只能接入原 app-server，不能用启动器恢复", nil)
+		return sessionexec.Refusal("codex_read_only", "外部 Codex 会话只能接入原 app-server，不能用启动器恢复", nil)
 	}
 	return nil
 }

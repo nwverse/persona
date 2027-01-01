@@ -1853,8 +1853,8 @@ func (a *app) tick(ctx context.Context) {
 	// days, and a newly due yesterday. Dedup and sort oldest first; each tick
 	// starts at most one pass and start()/runMu keep execution single-flight.
 	dailyAt, dailyEnabled := curate.ParseScheduleTime(dailyAtStr, now, c.Loc)
-	yesterdayDue := dailyEnabled && !now.Before(dailyAt) &&
-		(!a.ran("daily", yesterday) || a.hasPendingDailyCheckpoint(yesterday))
+	yesterdayPending := dailyEnabled && (!a.ran("daily", yesterday) || a.hasPendingDailyCheckpoint(yesterday))
+	yesterdayDue := yesterdayPending && !now.Before(dailyAt)
 	dailySet := map[string]bool{}
 	for _, day := range a.pendingUnfinishedDailyDays(now) {
 		dailySet[day] = true
@@ -1871,9 +1871,8 @@ func (a *app) tick(ctx context.Context) {
 	}
 	slices.Sort(dailyDays)
 	for _, day := range dailyDays {
-		// A day that is temporarily waiting never blocks another date. The
-		// queue is revisited on the next tick, and yesterday's due slot keeps
-		// its old priority for weekly work only while it remains runnable.
+		// A day temporarily waiting never blocks another date; the queue is revisited
+		// next tick. Yesterday also gates its own week's start until it finishes.
 		if pressureBlocked || a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
 			continue
 		}
@@ -1883,81 +1882,88 @@ func (a *app) tick(ctx context.Context) {
 	if yesterdayDue && !pressureBlocked {
 		return
 	}
-	// The weekly pass, once due, goes before the reruns (reruns are the low-priority queue; a long
-	// backfill must not hold the week's consolidation back). If weekly-checkpoint.json still exists for lastWeek
-	// (e.g. crash between S11 and S12c), weeklyDone stays false even though S11 wrote Runs, guaranteeing S12 resumes.
+	a.applyReruns()
+	// Weekly work goes before the low-priority reruns. An unfinished weekly
+	// checkpoint resumes first; finish that week's overview, month and report
+	// before opening the next one.
 	monday := now.AddDate(0, 0, -int((now.Weekday()+6)%7))
 	lastWeek := curate.ISOWeek(monday.AddDate(0, 0, -1).Format("2006-01-02"))
+	today := now.Format("2006-01-02")
 	weeklyAt, weeklyEnabled := curate.ParseScheduleTime(weeklyAtStr, now, c.Loc)
-	weeklyDue := weeklyEnabled && (now.Weekday() != time.Monday || !now.Before(weeklyAt))
-	weeklyDone := a.ran("weekly", lastWeek) && !a.hasPendingWeeklyCheckpoint(lastWeek)
-	if weeklyDue && !weeklyDone && !pressureBlocked {
-		a.startPass(ctx, "weekly", lastWeek)
-		return
+	done, stateOK := a.latestCompletedWeek(lastWeek)
+	next, after := lastWeek, time.Time{}
+	if !stateOK {
+		next = ""
 	}
-	// The periodic overview (overview_app.go): the week's cross-event synthesis once the week's pass has run, and on
-	// the first Monday of a month the month's consolidation; before the report, which carries them, and the reruns.
-	if weeklyDue && weeklyDone && a.overviewDue(lastWeek) && !pressureBlocked {
-		a.startPass(withBackgroundCuration(ctx), kindOverview, lastWeek)
-		return
+	if done != "" {
+		next, after = nextWeek(done)
 	}
-	if weeklyDue {
-		if month := a.monthDue(monday, lastWeek); month != "" {
-			if !pressureBlocked {
-				a.startPass(withBackgroundCuration(ctx), kindOverviewMonth, month)
-			}
+	pending := done != "" && a.hasPendingWeeklyCheckpoint(done)
+	weeklyBackoff := done != "" && a.dailyInBackoff(triedKey("weekly", done), nowFn())
+	if weeklyEnabled {
+		if pending && !weeklyBackoff && !pressureBlocked {
+			a.startPass(ctx, "weekly", done)
 			return
+		}
+		if !pending && done != "" && a.overviewDue(done) && !pressureBlocked {
+			a.startPass(withBackgroundCuration(ctx), kindOverview, done)
+			return
+		}
+		if !pending && done != "" {
+			if month := a.monthDue(after, done); month != "" {
+				if !pressureBlocked {
+					a.startPass(withBackgroundCuration(ctx), kindOverviewMonth, month)
+				}
+				return
+			}
 		}
 	}
 	if a.isDraining() || a.closing.Load() || tickCtx.Err() != nil {
 		return
 	}
-	// The weekly report to the user, once the week's pass has run (weekly_report.go): not held back by reruns either.
-	if err := a.weeklyTick(tickCtx, time.Now()); err != nil {
-		log.Printf("enkeep-memory: weekly report: %v", err)
+	if !pending {
+		if err := a.weeklyTick(tickCtx, time.Now(), done); err != nil {
+			log.Printf("enkeep-memory: weekly report: %v", err)
+		}
 	}
-	if a.isDraining() || a.closing.Load() || tickCtx.Err() != nil {
-		return
+	if weeklyEnabled {
+		nextDue := next != "" && next <= lastWeek && !pending && !weeklyBackoff &&
+			!a.dailyInBackoff(triedKey("weekly", next), nowFn()) &&
+			(done == "" || a.overviewSettled(done)) &&
+			(next != lastWeek || now.Weekday() != time.Monday || !now.Before(weeklyAt))
+		if nextDue && !pressureBlocked && !a.isDraining() && !a.closing.Load() && tickCtx.Err() == nil {
+			if yesterdayPending {
+				dailySet[yesterday] = true
+			}
+			rerun, _, locked := a.rerunTickDays(today)
+			for _, day := range rerun {
+				dailySet[day] = true
+			}
+			if ready, missing := a.weeklyDaysReady(next, dailySet); locked && ready {
+				if len(missing) > 0 {
+					log.Printf("enkeep-memory: weekly %s starts with missing daily days: %v", next, missing)
+				}
+				a.startPass(ctx, "weekly", next)
+				return
+			}
+		}
 	}
-	// Merge any enkeep_rerun requests persisted while a previous pass held the lock before choosing the next day
-	// (so force-queued days jump ahead before the next normal day starts).
-	a.applyReruns()
 	if a.isDraining() || a.closing.Load() || tickCtx.Err() != nil {
 		return
 	}
 	// rerun_range: only completed local days are rerun, one at a time with the current daily prompt. An early daily
 	// must not suppress the formal pass after the day ends. Each day runs only once per prompt.
 	// The days asked for by the enkeep_rerun tool (State.RerunQueue) run the same way.
-	if c.DailyInFlight() || !c.St.TryLock() {
-		return
-	}
 	if c.DailyInFlight() {
-		c.St.Unlock()
 		return
 	}
-	days := c.RerunPlan()
-	forced := slices.Clone(c.St.S.ForceReruns)
-	c.St.Unlock()
-	today := now.Format("2006-01-02")
-	for i, day := range days {
-		if day >= today {
-			days = days[:i]
-			break
-		}
-	}
-	// Days queued with force (enkeep_rerun force) run first, although they carry the current prompt's marker.
-	for _, day := range forced {
-		if pressureBlocked || day >= today || a.attempted(day) || a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
-			continue
-		}
-		a.startPass(ctx, "daily", day)
+	rerun, days, locked := a.rerunTickDays(today)
+	if !locked || c.DailyInFlight() {
 		return
 	}
-	for _, day := range days {
-		if pressureBlocked || a.reran(day) || a.attempted(day) || a.dailyInBackoff(day, nowFn()) {
-			continue
-		}
-		if a.pressureHeld(tickCtx, day, nowFn()) {
+	// Days queued with force (enkeep_rerun force) precede RerunPlan in the shared candidate list.
+	for _, day := range rerun {
+		if pressureBlocked || a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
 			continue
 		}
 		a.startPass(ctx, "daily", day)
@@ -2503,7 +2509,8 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 			_, err = a.c.RunWeekly(runCtx, period, false)
 		}
 		rawErr := err
-		checkpointPending := kind == "daily" && a.hasPendingDailyCheckpoint(period)
+		checkpointPending := (kind == "daily" && a.hasPendingDailyCheckpoint(period)) ||
+			(kind == "weekly" && a.hasPendingWeeklyCheckpoint(period))
 		finishNow := nowFn().In(loc)
 		a.finishRun(func() {
 			a.lastErr = ""
@@ -2535,7 +2542,11 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 				log.Printf("enkeep-memory %s %s: waits for the hub's hold: %v", kind, period, err)
 				err = nil
 			}
-			if kind == "daily" {
+			if kind == "daily" || kind == "weekly" {
+				backoffKey := period
+				if kind == "weekly" {
+					backoffKey = triedKey(kind, period)
+				}
 				interrupted := errors.Is(rawErr, context.Canceled) ||
 					errors.Is(rawErr, curate.ErrBackgroundPaused) ||
 					errors.Is(rawErr, model.ErrPaused) ||
@@ -2547,19 +2558,19 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 				case interrupted:
 					// Interruption, pause, model unavailability and host pressure
 					// keep their existing retry handling and never add a failure.
-				case rawErr != nil && (scheduledDaily || checkpointPending):
-					attempts, wait, nextTry := a.recordDailyFailureLocked(period, finishNow, errors.Is(rawErr, curate.ErrDailyReadRefusedRetry))
+				case rawErr != nil && ((kind == "daily" && (scheduledDaily || checkpointPending)) || kind == "weekly"):
+					attempts, wait, nextTry := a.recordDailyFailureLocked(backoffKey, finishNow, errors.Is(rawErr, curate.ErrDailyReadRefusedRetry))
 					a.lastErr = fmt.Sprintf("%s %s：%v（第 %d 次失败，%s 后重试）", kind, period, err, attempts, wait)
 					log.Printf("enkeep-memory %s %s: %v (backoff %s, failure #%d, next try %s)", kind, period, err, wait, attempts, nextTry.In(loc).Format("15:04:05"))
 					return
 				case rawErr == nil && checkpointPending:
 					// A graceful stop (for example the Stage 6 yield) left work
 					// pending. Wait the first tier without counting a failure.
-					nextTry := a.holdDailyBackoffLocked(period, finishNow)
+					nextTry := a.holdDailyBackoffLocked(backoffKey, finishNow)
 					log.Printf("enkeep-memory %s %s: checkpoint unfinished after a clean stop; retry at %s without increasing failures",
 						kind, period, nextTry.In(loc).Format("15:04:05"))
 				case rawErr == nil:
-					a.clearDailyBackoffLocked(period)
+					a.clearDailyBackoffLocked(backoffKey)
 				}
 			}
 			if err != nil {

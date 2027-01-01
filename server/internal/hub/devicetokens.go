@@ -72,10 +72,7 @@ type principal struct {
 	extAuthConn        *busConn
 	extOwner           extwire.OwnerVerdict
 	notifyInstallation string
-	// extOpens, extScope: an extension's token opens the request's route (the manager said), else the scope it lacks.
-	extOpens bool
-	extScope string
-	ptc      *httpauth.PTCVerdict // a ptc_ credential: its owning manager's verdict (assistant_link.go)
+	ptc                *httpauth.PTCVerdict // a ptc_ credential: its owning manager's verdict (assistant_link.go)
 
 	// A persisted device credential supplied this identity. Pairing codes and extensions have IDs too.
 	registeredDevice bool
@@ -174,16 +171,13 @@ func (h *Hub) tokenRoutes(api *http.ServeMux) {
 func (h *Hub) tokenDeps() httpauth.TokenDeps {
 	return httpauth.TokenDeps{
 		Principal: func(r *http.Request) httpauth.Principal {
-			p := principalOf(r.Context())
-			return httpauth.Principal{
-				ID: p.ID, Role: p.Role, PairHash: p.PairHash, PairRedeemed: p.pairRedeemed, Machine: p.Machine,
-			}
+			return principalOf(r.Context()).facts()
 		},
 		HashToken:      hashToken,
 		RandomHex:      randomHex,
 		Store:          func() httpauth.TokenStore { return h.store },
 		ValidScopes:    validDeviceScopes,
-		ScopedDenied:   scopedPermissionDenied,
+		ScopedDenied:   httpauth.ScopedPermissionDenied,
 		MachineRevoked: func(machine string) bool { return h.isMachineRevoked(wireids.MachineID(machine), "") },
 		LinkEntry: func(machine string) (string, bool) {
 			mc := h.knownEntry(machine)
@@ -206,7 +200,7 @@ func (h *Hub) tokenDeps() httpauth.TokenDeps {
 			}
 			return name
 		},
-		AuthFailure:   h.authFailure,
+		AuthFailure:   h.failureBudget().Failure,
 		SecurityError: h.securityError,
 		ReplaceToken: func(ctx context.Context, newID, kind, old string) string {
 			return h.devtok.devices.ReplaceDeviceToken(ctx, h.revocationDeps(), newID, kind, old)
@@ -214,9 +208,9 @@ func (h *Hub) tokenDeps() httpauth.TokenDeps {
 		RevokeOtherLink: func(ctx context.Context, machine, keepID string) {
 			h.devtok.devices.RevokeOtherLinkTokens(ctx, h.revocationDeps(), machine, keepID)
 		},
-		MachineAudit:     h.machineAudit,
-		NameAfterSystem:  h.nameAfterSystem,
-		MachinePending:   h.machinePending,
+		MachineAudit:     h.machineTrust().Audit,
+		NameAfterSystem:  h.naming().NameAfterSystem,
+		MachinePending:   h.trust.Pending,
 		NotifyJoining:    h.notifyComputerJoining,
 		NotifyPairing:    h.notifyPairing,
 		RecoverySelfList: func(r *http.Request) bool { return compat.RecoverySelfList(r.Context()) },
@@ -322,5 +316,17 @@ func (h *Hub) revocationDeps() httpauth.RevocationDeps {
 			}
 		},
 		RevokePush: h.revokePushCredential,
+	}
+}
+
+func requestRole(r *http.Request) string { return principalOf(r.Context()).Role }
+
+// facts projects the existing request principal without sharing connection handles.
+func (p principal) facts() httpauth.Principal {
+	return httpauth.Principal{
+		ID: p.ID, Name: p.Name, Kind: p.Kind, Role: p.Role, Machine: p.Machine,
+		PairHash: p.PairHash, PairRedeemed: p.pairRedeemed, PairExpires: p.PairExpires,
+		Scopes: p.Scopes, ExpiresAt: p.ExpiresAt, RegisteredDevice: p.registeredDevice,
+		Extension: p.Extension, Manager: p.Manager, ProjectTodo: p.ptc != nil,
 	}
 }

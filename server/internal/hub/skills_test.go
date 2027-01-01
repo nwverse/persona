@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 )
 
 // profileManagerStore keeps only the roster and settings needed to select a profile.
@@ -96,7 +97,7 @@ func TestSkillsUsesRequestManager(t *testing.T) {
 	check("/api/v1/skills", unreported, "builtin-box", http.StatusOK)
 	check("/api/v1/skills", "m-ffffff", "", http.StatusNotFound)
 
-	if err := store.PutSetting(context.Background(), managerDefaultKey, other); err != nil {
+	if err := store.PutSetting(context.Background(), federation.ManagerDefaultKey, other); err != nil {
 		t.Fatal(err)
 	}
 	h.ownersChanged()

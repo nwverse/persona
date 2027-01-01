@@ -780,7 +780,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   const rowDisplay = useConversationRowDisplay();
   const isConvRow = !showState;
   const subtaskNeedsBadge = subtask?.phase === "needs_you" && subtask.needsYou > 0;
-  const subtaskRunBadge = Boolean(subtask && (subtask.phase === "running" || subtask.phase === "starting") && subtask.activeCount > 0);
+  const subtaskRunBadge = Boolean(subtask && (subtask.phase === "running" || subtask.phase === "starting" || subtask.phase === "queued") && subtask.activeCount > 0);
   const subtaskDeferredBadge = (subtask?.deferred ?? 0) > 0;
   const subtaskVerifyBadge = (subtask?.userCheck ?? 0) > 0;
   const showSubtaskBadge = Boolean(
@@ -980,7 +980,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
           navigate({ name: "todos", view: "list", ...(main && row.session_id !== main ? { conversation: row.session_id } : {}) });
           return;
         }
-        if (badgeKind === "running" || badgeKind === "starting") requestRunningTray(row.session_id);
+        if (badgeKind === "running" || badgeKind === "starting" || badgeKind === "queued") requestRunningTray(row.session_id);
       }
       rememberSessionRow(row);
       if (!row.assistant) recordSmartSessionFocus(row.machine_id, row.session_id);

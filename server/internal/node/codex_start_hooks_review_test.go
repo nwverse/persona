@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -88,7 +89,7 @@ func reviewFixture(t *testing.T, setup codexapptest.ReviewSetup) codexapptest.Re
 	})
 	r := codexapptest.ReviewFixture{
 		Thread: cmp.Or(thread, startThread), Frame: frame, Composer: cxReady, Loading: cxLoading, MCP: cxMCP,
-		Trace: f.trace, Show: show, Code: rpcCode, IsWait: isCodexWaitID, IsReview: isCodexHooksReviewRefusal,
+		Trace: f.trace, Show: show, Code: runtimeextras.RPCCode, IsWait: isCodexWaitID, IsReview: isCodexHooksReviewRefusal,
 		Sent:      func(string) []map[string]any { return nil },
 		Files:     func() []codexStartFile { mu.Lock(); defer mu.Unlock(); return slices.Clone(files) },
 		Abandoned: func() int { return len(n.codexAbandoned) },

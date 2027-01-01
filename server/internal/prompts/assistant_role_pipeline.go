@@ -71,6 +71,8 @@ type RoleSupervisorHandoffPrompt struct {
 	// NotStarted: no Agent could be started on the stage, and the manager hands it over by itself. Why: what was refused.
 	NotStarted bool
 	Why        string
+	// Withheld: a reviewer passed the stage, and why that does not count, with the opinion it gave.
+	Withheld string
 }
 
 func RenderRoleSupervisorHandoff(p RoleSupervisorHandoffPrompt) string {

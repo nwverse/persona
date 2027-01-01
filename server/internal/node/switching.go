@@ -14,7 +14,10 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/resident"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -34,10 +37,10 @@ func (n *Node) books() *resident.Books {
 }
 
 // switching carries out this connection's switches.
-func (n *Node) switching() switchflow.Flow { return n.switchingFor(sendOpts{}) }
+func (n *Node) switching() switchflow.Flow { return n.switchingFor(inputwire.SendOptions{}) }
 
 // switchingFor is switching inside the send of a message with opts.
-func (n *Node) switchingFor(opts sendOpts) switchflow.Flow {
+func (n *Node) switchingFor(opts inputwire.SendOptions) switchflow.Flow {
 	b := n.books()
 	flow := switchflow.New(b.Switches(), b.Picks(), n.state, &n.panes, n.execution(), switchSessions{n}, switchTerminals{n, opts},
 		switchConnection{n}, stopWait, n.logf)
@@ -65,7 +68,7 @@ func (c switchConnection) NoteSwitchedModel(id string, ps proto.PendingSwitch) {
 // switchTerminals are this computer's terminals, for a switch inside the send of a message with opts.
 type switchTerminals struct {
 	n    *Node
-	opts sendOpts
+	opts inputwire.SendOptions
 }
 
 func (t switchTerminals) Refresh(ctx context.Context) { _ = t.n.refreshHosts(ctx) }
@@ -79,21 +82,21 @@ func (t switchTerminals) Dir(ctx context.Context, pane string) string {
 }
 
 func (t switchTerminals) Quit(ctx context.Context, id, pane string, before func() error) (bool, error) {
-	return t.n.quitAgentChecked(ctx, id, pane, before)
+	return t.n.stops().Quit(ctx, id, pane, nil, before)
 }
 
 func (t switchTerminals) Ready(ctx context.Context, pane, agent string, again bool) error {
 	opts := t.opts
 	if again {
-		opts = sendOpts{}
+		opts = inputwire.SendOptions{}
 	}
-	return t.n.checkPaneFor(ctx, pane, agent, opts)
+	return t.n.terminalInput().Check(ctx, pane, t.n.cli(agent), opts)
 }
 
 // Front is the pane session id's agent runs in, with Claude Code's question about its usage limit out of the way: the
 // switch moves it off that limit.
 func (t switchTerminals) Front(ctx context.Context, id string) (string, error) {
-	pane, err := t.n.paneFor(ctx, id)
+	pane, err := t.n.terminalRoutes().PaneFor(ctx, id)
 	if err == nil {
 		t.n.leaveLimitQuestion(ctx, id, pane)
 	}
@@ -190,7 +193,7 @@ func (s switchSessions) LauncherCLI(ctx context.Context, launcher string) (strin
 		return "", err
 	}
 	if t, ok := n.cli(rid).(runtimeTerminal); rid != "" && (!ok || !t.runsInTerminal(ctx, launcher)) {
-		return "", refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s belongs to a runtime", launcher), nil)
+		return "", sessionexec.Refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s belongs to a runtime", launcher), nil)
 	}
 	return n.launcherModelsAgent(ctx, launcher, ""), nil
 }
@@ -199,7 +202,7 @@ func (s switchSessions) LauncherCLI(ctx context.Context, launcher string) (strin
 func (n *Node) launcherRuns(ctx context.Context, launcher, to string) error {
 	agent, err := switchSessions{n}.LauncherCLI(ctx, launcher)
 	if err == nil && agent != to {
-		err = refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s runs %s, not %s", launcher, agent, modelswitch.EngineName(to)), nil)
+		err = sessionexec.Refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s runs %s, not %s", launcher, agent, modelswitch.EngineName(to)), nil)
 	}
 	return err
 }
@@ -214,10 +217,10 @@ func (n *Node) launcherRuntime(ctx context.Context, launcher string) (string, er
 		return "", err
 	}
 	if !n.knownLauncher(ctx, launcher) {
-		return "", refusal(proto.CodeSwitchLauncherMissing, fmt.Sprintf("launcher %s is not on this computer", launcher), nil)
+		return "", sessionexec.Refusal(proto.CodeSwitchLauncherMissing, fmt.Sprintf("launcher %s is not on this computer", launcher), nil)
 	}
 	if h, _ := n.startRuntime(launcher); h != nil {
-		return h.id(), nil
+		return h.ID(), nil
 	}
 	return "", nil
 }
@@ -254,17 +257,17 @@ func (n *Node) checkRuntimeModesLauncher(ctx context.Context, id, launcher, from
 		case proto.SessionRouteRuntime:
 			rh, targetID, ok := n.runtimeForRoute(route)
 			if !ok {
-				return true, routeUnavailable(route)
+				return true, sessionexec.RouteUnavailable(route)
 			}
 			in.RouteResolved, in.TargetID = true, targetID
-			row, _ := rh.row(targetID)
+			row, _ := rh.Row(targetID)
 			in.RouteLauncher = row.Launcher
 			id = targetID
 			if st, ok := n.state.Get(id); ok && st.Launcher() != "" {
 				in.RecordLauncher = st.Launcher()
 			}
 		default:
-			_, _, in.BelongsKnown = n.runtimes.belongs(id)
+			_, _, in.BelongsKnown = n.runtimes.Belongs(id)
 		}
 	}
 	if in.RecordLauncher == "" {
@@ -277,14 +280,14 @@ func (n *Node) checkRuntimeModesLauncher(ctx context.Context, id, launcher, from
 		return false, nil
 	}
 	if code == "route_unavailable" {
-		return true, routeUnavailable(route)
+		return true, sessionexec.RouteUnavailable(route)
 	}
 	if code == proto.CodeLauncherIncompatible {
-		return true, refusal(code, i18n.T(i18n.From(ctx), "rpc-errors.runtime_launcher_switch_unsupported"),
+		return true, sessionexec.Refusal(code, i18n.T(i18n.From(ctx), "rpc-errors.runtime_launcher_switch_unsupported"),
 			map[string]any{"delivered": "none", "reason": reason})
 	}
 	if code == proto.CodeSwitchStale {
-		return true, refusal(code, reason, map[string]any{"delivered": "none"})
+		return true, sessionexec.Refusal(code, reason, map[string]any{"delivered": "none"})
 	}
 	return true, nil
 }
@@ -319,7 +322,7 @@ func (n *Node) launcherModes(ctx context.Context, id, launcher, from, model, mod
 func (s switchSessions) Held(id string) switchflow.Held {
 	n, held := s.n, 0
 	guest, _, _, _, _ := n.guests(nil).Resolve(id, "")
-	h, _, known := n.runtimes.belongs(id)
+	h, _, known := n.runtimes.Belongs(id)
 	_, unread := n.terminalOnly(id)
 	for fact, is := range map[int]bool{
 		switchflow.HeldByAssistant: n.isAssistantSession(id) || n.runtimeAssistant(id),
@@ -341,7 +344,7 @@ func (s switchSessions) Held(id string) switchflow.Held {
 // Site is the pane session id's agent runs in, and its terminal host, which must be one that starts agents there itself.
 func (s switchSessions) Site(ctx context.Context, id string) (switchflow.Site, error) {
 	n, none := s.n, switchflow.Site{}
-	pane, err := n.paneFor(ctx, id)
+	pane, err := n.terminalRoutes().PaneFor(ctx, id)
 	if err != nil {
 		return none, n.noPaneForModes(id)
 	}
@@ -372,7 +375,7 @@ func (s switchSessions) Site(ctx context.Context, id string) (switchflow.Site, e
 		}
 	}
 	kind := host.ParsePane(a.PaneID).Kind
-	if _, runtime := engineRuntimes[kind]; runtime || kind == host.Botmux {
+	if runtime := runtimeowner.IsEngine(kind); runtime || kind == host.Botmux {
 		return none, errors.New(kind + " runs this agent itself")
 	}
 	h, ref, err := n.paneHost(a.PaneID)
@@ -396,7 +399,7 @@ func (n *Node) switchNowElsewhere(method, id string, params json.RawMessage) err
 	if msg == "" {
 		return nil
 	}
-	return n.switching().Dropped(id, refusal(proto.CodeSwitchUnsupported, msg, nil))
+	return n.switching().Dropped(id, sessionexec.Refusal(proto.CodeSwitchUnsupported, msg, nil))
 }
 
 // switchIdle is session.switch, inside the session's input turn (switchflow.Flow.Idle).
@@ -404,7 +407,7 @@ func (n *Node) switchIdle(ctx context.Context, id, launcher, from, model string)
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return err
 	}
-	unlock, err := n.inputTurn(ctx, id)
+	unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
 	if err != nil {
 		return err
 	}
@@ -417,5 +420,5 @@ func (n *Node) resumeTurn(ctx context.Context, id string) (done func()) {
 	if !validID(id) {
 		return func() {} // nothing waits for or switches it: the start refuses it
 	}
-	return n.switching().Resume(ctx, id, n.starts.wait)
+	return n.switching().Resume(ctx, id, n.starts.Wait)
 }

@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,14 +27,13 @@ const runtimePushBudget = 646_000
 // runtimePush is a runtime.sessions push of rows sessions as the runtime SDK sends them (the fleet soak's machines: a
 // title, a directory, a status, the last 200 characters said, a model), and a host with that runtime connected and no
 // hub: what the push costs on its own.
-func runtimePush(tb testing.TB, rows int) (*RuntimeHost, *runtimeConn, json.RawMessage) {
+func runtimePush(tb testing.TB, rows int) (*RuntimeHost, *runtimeowner.Conn, json.RawMessage) {
 	tb.Helper()
 	rh := testRuntimeHost(tb, "test", "")
 	rh.logger = log.New(io.Discard, "", 0)
-	h := rh.reg.add(nil)
-	h.acceptHello(runtimeHello{Runtime: "load", Name: "Load"})
-	h.hello.Caps.Send = true
-	h.ready = true
+	hello := runtimewire.Hello{Runtime: "load", Name: "Load"}
+	hello.Caps.Send = true
+	h := linkRuntime(tb, rh.reg, nil, 0, hello)
 	text := strings.Repeat("the quick brown fox jumps over the lazy dog. ", 5)[:200]
 	list := make([]map[string]any, rows)
 	for i := range list {
@@ -53,7 +54,7 @@ func BenchmarkRuntimeSessionsPush(b *testing.B) {
 		b.Run(fmt.Sprint(rows), func(b *testing.B) {
 			rh, h, params := runtimePush(b, rows)
 			rh.event(h, "runtime.sessions", params)
-			if got := len(rh.reg.appendSessions(nil)); got != rows {
+			if got := len(rh.reg.AppendSessions(nil)); got != rows {
 				b.Fatalf("kept %d sessions, want %d", got, rows)
 			}
 			b.ReportAllocs()
@@ -83,20 +84,21 @@ func TestRuntimeSessionsPushAllocatesOneList(t *testing.T) {
 func TestRuntimeSessionsPushKeepsTheLastList(t *testing.T) {
 	rh, h, params := runtimePush(t, 3)
 	rh.event(h, "runtime.sessions", params)
-	last := h.sessions
+	last := h.Rows()
 	want := slices.Clone(last)
 	rh.event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"other-1","title":"x"},{"session_id":"bad id"}]}`))
 	if !reflect.DeepEqual(last, want) {
 		t.Errorf("the list replaced was written over: %+v", last[0])
 	}
-	if len(h.sessions) != 1 || h.sessions[0].SessionID != "other-1" || cap(h.sessions) > 2*len(h.sessions)+8 {
-		t.Errorf("kept %d sessions (capacity %d), want other-1 alone", len(h.sessions), cap(h.sessions))
+	cur := h.Rows()
+	if len(cur) != 1 || cur[0].SessionID != "other-1" || cap(cur) > 2*len(cur)+8 {
+		t.Errorf("kept %d sessions (capacity %d), want other-1 alone", len(cur), cap(cur))
 	}
 	// Concurrent noteRuntimeWorking and markClosed must copy-on-write so callers reading list after takeSessionList never race.
 	n := &Node{runtimes: rh.reg}
-	for _, mutate := range []func(){func() { n.noteRuntimeWorking(h, "s-1", nil) }, func() { rh.reg.markClosed(h, "s-1") }} {
+	for _, mutate := range []func(){func() { n.noteRuntimeWorking(h, "s-1", nil) }, func() { rh.reg.MarkClosed(h, "s-1") }} {
 		list := []proto.Session{{SessionID: "s-1", Status: proto.StatusDone}, {SessionID: "s-2", Status: proto.StatusIdle}}
-		rh.reg.takeSessionList(h, list, agyRowExtras{}, nil, nil)
+		rh.reg.TakeSessionList(h, runtimeowner.NewListPush(list), nil)
 		var wg sync.WaitGroup
 		wg.Go(mutate)
 		wg.Go(func() {

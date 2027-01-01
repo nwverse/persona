@@ -17,8 +17,9 @@ func PreserveWritablePlanTask(stageReadOnly, taskReadonly bool) bool {
 
 // SkipReadonlyStageConfirmation reports whether a Stage 0 read-only plan preview should not overwrite
 // a writable role-pipeline task's persisted permission fields during owner Start confirmation.
-func SkipReadonlyStageConfirmation(pipelineEnabled, taskReadonly bool, previewEffective string) bool {
-	return pipelineEnabled && !taskReadonly && previewEffective == proto.ModePlan
+// The mode a reading stage starts in, plan or another, is never the later stages'.
+func SkipReadonlyStageConfirmation(pipelineEnabled, taskReadonly, readingStage bool, previewEffective string) bool {
+	return pipelineEnabled && !taskReadonly && (readingStage || previewEffective == proto.ModePlan)
 }
 
 // AgentEmitter emits (machine, session) pairs linked to a to-do.

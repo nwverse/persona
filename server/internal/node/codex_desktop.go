@@ -7,9 +7,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -69,11 +68,11 @@ func (n *Node) answerCodexDesktop(ctx context.Context, session string, card *cod
 	src := *card.desktop
 	row, known := n.codexPool.LastRow(session)
 	if !known || !n.nativeQuestionVisible(row, n.ownPersonaOf) || row.IsSubagent || row.ParentThreadID != "" || row.Capabilities == nil || !row.Capabilities.AnswerQuestions {
-		return refusal("codex_read_only", "This session cannot answer native questions.", nil)
+		return sessionexec.Refusal("codex_read_only", "This session cannot answer native questions.", nil)
 	}
 	c, owner, ownerErr := n.codexPool.Owner(session)
 	if c != nil && owner.Parent() != "" {
-		return refusal("codex_read_only", "This question has no unambiguous writable owner.", nil)
+		return sessionexec.Refusal("codex_read_only", "This question has no unambiguous writable owner.", nil)
 	}
 	wait := func(message, reason string, otherwise error) error {
 		if canWait {
@@ -83,11 +82,11 @@ func (n *Node) answerCodexDesktop(ctx context.Context, session string, card *cod
 	}
 	if n.desktopQuestionUnavailable(session) {
 		return wait("The question source is temporarily unavailable.", "transcript_unavailable",
-			refusal("codex_read_only", "This question has no unambiguous writable owner.", nil))
+			sessionexec.Refusal("codex_read_only", "This question has no unambiguous writable owner.", nil))
 	}
 	if n.codexBlocked(session) || ownerErr != nil && !errors.Is(ownerErr, codexdaemon.ErrNoOwner) {
 		return wait("The question has no unambiguous writable owner right now.", "protocol_unavailable",
-			refusal("codex_read_only", "This question has no unambiguous writable owner.", nil))
+			sessionexec.Refusal("codex_read_only", "This question has no unambiguous writable owner.", nil))
 	}
 	if c == nil && (!(*codexRound)(nil).Chat(src) || !codexdesktop.CodexDesktopAvailable(src.Home())) {
 		return wait("The Codex App is unavailable.", "protocol_unavailable", codexdesktop.CodexDesktopUnavailable(ctx))
@@ -117,7 +116,7 @@ func (n *Node) answerCodexDesktop(ctx context.Context, session string, card *cod
 		return codexask.AnswerWaiting("The conversation record is unavailable.", "transcript_unavailable")
 	}
 	if !open {
-		return refusal(screen.PromptChanged, "Codex is no longer waiting for this answer.", nil)
+		return sessionexec.Refusal(screen.PromptChanged, "Codex is no longer waiting for this answer.", nil)
 	}
 
 	// All transport retries of this occurrence carry the same client message ID.
@@ -128,14 +127,14 @@ func (n *Node) answerCodexDesktop(ctx context.Context, session string, card *cod
 			return c.ix.ID == card.ix.ID && c.ix.CreatedAt.Equal(card.ix.CreatedAt)
 		})
 		if i < 0 {
-			return refusal(screen.PromptChanged, "Codex is no longer waiting for this answer.", nil)
+			return sessionexec.Refusal(screen.PromptChanged, "Codex is no longer waiting for this answer.", nil)
 		}
 		if cards[i].ix.QuestionSourceUnavailable || n.codexPool.Blocked(session) {
 			return codexask.AnswerWaiting("The writer changed.", "protocol_unavailable")
 		}
 		return nil
 	})
-	if err != nil && !maybeDelivered(err) {
+	if err != nil && !sessionexec.MaybeDelivered(err) {
 		return err
 	}
 
@@ -158,11 +157,11 @@ func (n *Node) answerCodexDesktop(ctx context.Context, session string, card *cod
 			return nil
 		}
 		if read && !stillOpen {
-			return refusal(proto.CodexAnswerGone, "This question closed without the selected answer.", nil)
+			return sessionexec.Refusal(proto.CodexAnswerGone, "This question closed without the selected answer.", nil)
 		}
 		select {
 		case <-confirm.Done():
-			return uncertain(errors.New("Codex did not confirm the selected answer in this conversation."))
+			return sessionexec.Uncertain(errors.New("Codex did not confirm the selected answer in this conversation."))
 		case <-tick.C:
 		}
 	}
@@ -180,7 +179,7 @@ func (n *Node) Undelivered(src codexdesktop.Source, clientID string, err, answer
 		return
 	}
 	n.execution().Deliveries().Replace(clientID, answer)
-	if _, ok := n.echoes.Record(id, clientID); ok && !maybeDelivered(err) {
+	if _, ok := n.echoes.Record(id, clientID); ok && !sessionexec.MaybeDelivered(err) {
 		n.echoes.Forget(id, clientID)
 	}
 }

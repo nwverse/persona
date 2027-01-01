@@ -2,7 +2,7 @@ import type { UIPlacementFormFactor } from '../core/UIPlacementProjection';
 import { SupervisionRoleActivity } from './SupervisionRoleActivity';
 import { resolveChatEntityNavigation } from '../models/SideSessions';
 import type { AuditTime, BackgroundRound, UnifiedBackgroundGroup, UnifiedBackgroundSummaryView, UnifiedCategoryView } from '../core/BackgroundActivity';
-import { activityFeedRound, auditTime, BackgroundExpansionGeneration, compareAuditTime, compareIsoNano, isServerBackgroundFold, maxIsoNano, normalizeTimestampToIso, selectStandaloneServerFolds, splitBackgroundRounds, summarizeInternalReviewGroup, unifiedBackgroundGroups, unifiedBackgroundSummary } from '../core/BackgroundActivity';
+import { activityFeedRound, auditTime, BackgroundExpansionGeneration, compareAuditTime, compareIsoNano, isServerBackgroundFold, maxIsoNano, normalizeTimestampToIso, selectStandaloneServerFolds, splitBackgroundRounds, summarizeInternalReviewGroup, summarizeUnifiedBackgroundWithFeed, unifiedBackgroundGroups, unifiedBackgroundSummary } from '../core/BackgroundActivity';
 import { extractFeedPlansIndex, hydrateFeedItemsWithPlans, MAIN_FEED_TAIL_LIMIT, supportsFeedTail } from '../core/FeedTailProtocol';
 import {
   parsePrerequisiteTodoRaw,
@@ -143,6 +143,7 @@ export struct PhoneBackgroundActivity {
   @Local standaloneServerFolds: TranscriptItem[] = [];
   private backgroundExpansionGeneration: BackgroundExpansionGeneration = new BackgroundExpansionGeneration();
   @Local feed: Record<string, Object>[] = [];
+  private feedTimelineEntries: Record<string, Object>[] = [];
   @Local private eventRows: BoundRow<Record<string, Object>>[] = [];
   @Local opened: string[] = [];
   @Local more: boolean = false;
@@ -309,7 +310,10 @@ export struct PhoneBackgroundActivity {
       this.model, this.model, this.scope, this.scope);
     // Heterogeneous coalescing across the whole loaded tail: one summary with a category tally.
     const groups = unifiedBackgroundGroups(items, running);
-    this.unifiedSummary = unifiedBackgroundSummary(groups);
+    const feedPolicy = this.model.timelineReadPolicyFor?.(this.row)?.policy;
+    this.unifiedSummary = this.feed.length > 0
+      ? summarizeUnifiedBackgroundWithFeed(groups, this.feed, feedPolicy, this.feedTimelineEntries, activeSignals)
+      : unifiedBackgroundSummary(groups);
     // Server folds stranded outside managed rounds still need a reachable lazy-expand entry.
     const renderedFoldIds = new Set<string>();
     for (const round of projection.rounds) {
@@ -334,7 +338,7 @@ export struct PhoneBackgroundActivity {
     this.latestTranscriptItems = [];
     this.latestTranscriptMore = false;
     this.taskRows = this.model.todos;
-    this.busy = true; this.markingSeen = false; this.markSeenError = ''; this.error = ''; this.more = false; this.cursor = ''; this.feed = []; this.eventRows = []; this.rounds = []; this.opened = [];
+    this.busy = true; this.markingSeen = false; this.markSeenError = ''; this.error = ''; this.more = false; this.cursor = ''; this.feed = []; this.feedTimelineEntries = []; this.eventRows = []; this.rounds = []; this.opened = [];
     this.unifiedSummary = undefined; this.backgroundExpansions = new Map();
     this.standaloneServerFolds = []; this.backgroundExpansionGeneration.reset();
     try {
@@ -372,8 +376,11 @@ export struct PhoneBackgroundActivity {
   private async readFeed(ticket: number, cursor: string): Promise<void> {
     if (!this.model.connected || this.model.demo || !this.current(ticket)) return;
     const conversation = this.row.id, manager = this.manager, repo = this.model.repo();
+    const wantsMeta = this.model.sessionSupportsTimelineFoldClasses?.(this.row) === true;
     const path = this.feedTail ? conversationFeedPath(conversation, manager, '', '', cursor ?
-      { olderCursor: cursor, plansRef: true } : { tail: MAIN_FEED_TAIL_LIMIT, plansRef: true }) : conversationFeedPath(conversation, manager, cursor);
+      (wantsMeta ? { olderCursor: cursor, plansRef: true, timelineMeta: true } : { olderCursor: cursor, plansRef: true }) :
+      (wantsMeta ? { tail: MAIN_FEED_TAIL_LIMIT, plansRef: true, timelineMeta: true } : { tail: MAIN_FEED_TAIL_LIMIT, plansRef: true })) :
+      conversationFeedPath(conversation, manager, cursor, '', wantsMeta ? { timelineMeta: true } : undefined);
     let observedPlanSeq = this.model.currentPlanAuthoritySeq();
     let page = await repo.call(path);
     if (!this.current(ticket)) return;
@@ -410,8 +417,15 @@ export struct PhoneBackgroundActivity {
         const leftId = Wire.text(left, 'id'), rightId = Wire.text(right, 'id');
         return leftId === rightId ? 0 : leftId < rightId ? -1 : 1;
       });
+    const incomingMeta = Wire.rows(page, 'timeline_entries');
+    if (incomingMeta.length > 0) {
+      this.feedTimelineEntries = (this.feedTimelineEntries || []).concat(incomingMeta);
+    }
     this.eventRows = reconcileBoundRows(this.eventRows, this.feed, (item: Record<string, Object>) => Wire.text(item, 'id'),
       this.model, this.model, this.scope, this.scope);
+    if (this.latestTranscriptItems && this.latestTranscriptItems.length > 0 && typeof this.reprojectTranscript === 'function') {
+      this.reprojectTranscript(this.latestTranscriptItems, this.latestTranscriptMore);
+    }
     if (cursor) this.feedCursors.add(cursor);
     const next = Wire.text(page, this.feedTail ? 'older_cursor' : 'next_cursor');
     this.cursor = next && !this.feedCursors.has(next) ? next : '';
