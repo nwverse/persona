@@ -26,7 +26,7 @@ func (c *Component) WorkerSearch(authorize func(context.Context) (string, string
 			return nil, "", false
 		}
 		start := time.Now()
-		scope := workerScope{all: c.crossProjectSearch(ctx)}
+		scope := workerScope{all: c.crossProjectSearch(ctx), main: c.workerOwnerMain != nil && c.workerOwnerMain(ctx)}
 		timeout := semanticSearchTimeout
 		if scope.all {
 			timeout = memoryapp.SharedSearchTimeout
@@ -61,6 +61,7 @@ func (c *Component) WorkerSearch(authorize func(context.Context) (string, string
 		if !allowed || project != "" && !workerProject(e, project) {
 			return nil, "", false
 		}
+		scope.main = scope.main && c.workerOwnerMain(ctx)
 		facts := scope.visible(ctx, c.sessionPlaces, e, entries, &counts)
 		if len(facts) == 0 {
 			return nil, "empty", false
@@ -159,7 +160,7 @@ func (c *Component) readSharedFacts(ctx context.Context, query string, scope wor
 	if !ok || !reader.PrimaryMemoryConfigured() {
 		return nil, false
 	}
-	params := wire.MemoryEntriesParams{Query: query, Layers: []string{"fact"}, AllSharedProjects: scope.all}
+	params := wire.MemoryEntriesParams{Query: query, Layers: []string{"fact"}, AllSharedProjects: scope.all, IncludeOwnerMain: scope.main}
 	if !scope.all && scope.project != "" {
 		params.Projects = []string{scope.project}
 	}

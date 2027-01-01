@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -329,5 +330,73 @@ func TestConversationVoiceAttribution(t *testing.T) {
 	}
 	if d.More() {
 		t.Fatal("unexpected extra turn")
+	}
+}
+
+func TestWorkerOwnerMainTags(t *testing.T) {
+	script := os.Getenv("CONVERSATION_SCRIPT")
+	if script == "" {
+		script = "assets/conversations/run.mjs"
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(script), "node_modules", "@vectorize-io", "hindsight-client")); err != nil {
+		t.Skip("install optional conversation dependencies first")
+	}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			w.WriteHeader(404)
+			return
+		}
+		var q struct {
+			Tags  []string
+			Match string `json:"tags_match"`
+		}
+		if json.NewDecoder(r.Body).Decode(&q) != nil || len(q.Tags) != 1 || q.Match != "any_strict" {
+			t.Error("expected one strict tag")
+			return
+		}
+		if q.Tags[0] != "owner:main" && q.Tags[0] != "project:atlas" {
+			t.Error("unexpected tag")
+		}
+		hits := []any{}
+		for id, project := range map[string]string{"root": "", "work": "atlas", "hidden": "reef"} {
+			hits = append(hits, map[string]any{"id": id, "document_id": "conversation:" + id, "chunk_id": "chunk", "type": "world", "text": "blue", "metadata": map[string]string{"conversation": id, "project": project}})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"results": hits, "chunks": map[string]any{"chunk": map[string]any{"text": `{"role":"user","content":"blue","timestamp":"2020-01-02T10:00:00Z"}`}}})
+	}))
+	defer s.Close()
+	f, e := newFake(t)
+	seedReadDocs(t, f, e, []seedReadDoc{{source: "project:atlas", text: "standing"}})
+	e.cfg.conversations = &conversations{input: conversationInput{Endpoint: s.URL, Bank: "example", Projects: []string{"atlas"}}, run: nodeRunner(script)}
+	e.cfg.ConversationEnabled = true
+	for _, tc := range []struct {
+		name, project string
+		grant, all    bool
+		scene         wire.MemoryCallerScene
+		want          string
+	}{
+		{"old_core", "atlas", false, false, "work_space", "conversation:work"},
+		{"opening", "atlas", true, false, "dev_agent_handoff", "conversation:work"},
+		{"bound", "atlas", true, false, "work_space", "conversation:work conversation:root"},
+		{"unbound", "", true, false, "work_space", "conversation:root"},
+		{"cross", "", true, true, "work_space", "conversation:work conversation:root"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := entriesV2Params("", nil, "question")
+			if tc.project != "" {
+				p.Projects = []string{tc.project}
+			}
+			p.Project, p.Scope, p.Visibility, p.CallerScene, p.IncludeOwnerMain, p.AllSharedProjects = tc.project, "worker", "shared", tc.scene, tc.grant, tc.all
+			res, err := e.answerEntries(t.Context(), p)
+			var got []string
+			for _, row := range res.Entries {
+				if strings.HasPrefix(row.SourceRef, "conversation:") {
+					got = append(got, row.SourceRef)
+				}
+			}
+			if err != nil || strings.Join(got, " ") != tc.want {
+				t.Fatalf("got %v err=%v", got, err)
+			}
+		})
 	}
 }

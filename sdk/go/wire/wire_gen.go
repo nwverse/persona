@@ -14207,6 +14207,7 @@ type MemoryEntriesParams struct {
 	AllSharedProjects bool     `json:"all_shared_projects,omitempty"`
 	Projects          []string `json:"projects,omitempty"`
 	Layers            []string `json:"layers,omitempty"`
+	IncludeOwnerMain  bool     `json:"include_owner_main,omitempty"`
 	// The authoritative platform caller scene for scene-scoped reads; omitted for unfiltered full-pool sync.
 	CallerScene MemoryCallerScene `json:"caller_scene,omitempty"`
 	// Optional explicit privacy tiers granted when caller_scene is third_party_ext; ignored for other scenes.

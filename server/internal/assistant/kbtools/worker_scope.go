@@ -14,6 +14,11 @@ import (
 type workerScope struct {
 	project string
 	all     bool
+	main    bool
+}
+
+func WithWorkerOwnerMain(enabled func(context.Context) bool) Option {
+	return func(c *Component) { c.workerOwnerMain = enabled }
 }
 
 type workerFact struct {
@@ -40,7 +45,11 @@ func (scope workerScope) visible(ctx context.Context, lookup sessionPlaceLookup,
 		var projects []string
 		if !entry.AllSources(func(ref string) bool {
 			if strings.HasPrefix(ref, "conversation:") {
-				ref = "project:" + places[conversationSource{entry.Assistant("").MemoryExtension, ref}].Project
+				place := places[conversationSource{entry.Assistant("").MemoryExtension, ref}]
+				if place.Main {
+					return scope.main && place.Project == ""
+				}
+				ref = "project:" + place.Project
 			}
 			from, ok := scope.source(e, ref)
 			if !ok {

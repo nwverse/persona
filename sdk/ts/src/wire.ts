@@ -14533,6 +14533,7 @@ export interface MemoryEntriesParams {
   all_shared_projects?: boolean;
   projects?: string[];
   layers?: string[];
+  include_owner_main?: boolean;
   /** The authoritative platform caller scene for scene-scoped reads; omitted for unfiltered full-pool sync. */
   caller_scene?: MemoryCallerScene;
   /** Optional explicit privacy tiers granted when caller_scene is third_party_ext; ignored for other scenes. */

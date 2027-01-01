@@ -284,6 +284,7 @@ type Settings struct {
 	AgentNotesDispatch      *bool `json:"agent_notes_dispatch,omitempty"`
 	AgentNotesDispatchBytes *int  `json:"agent_notes_dispatch_bytes,omitempty"`
 	AgentMemoryCrossProject *bool `json:"agent_memory_cross_project,omitempty"`
+	AgentMemoryOwnerMain    *bool `json:"agent_memory_owner_main,omitempty"`
 	AgentMemorySearch       *bool `json:"agent_memory_search,omitempty"`
 	// TodosV2 retains the old Labs preference for binary rollback.
 	TodosV2 *bool `json:"todos_v2,omitempty"`
@@ -1266,6 +1267,7 @@ type assistantView struct {
 	assistantwire.ToolBudgetsView          // effective tool and pinned skill budgets
 	AgentBackgroundSearch         bool     `json:"agent_background_search"`
 	AgentMemoryCrossProject       bool     `json:"agent_memory_cross_project"`
+	AgentMemoryOwnerMain          bool     `json:"agent_memory_owner_main"`
 	AgentMemorySearch             bool     `json:"agent_memory_search"`
 	ConversationTopicsContext     bool     `json:"conversation_topics_context"`
 	ConversationTopicsAuto        bool     `json:"conversation_topics_auto"`
@@ -1520,6 +1522,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ToolBudgetsView:                 v.ToolBudgets.View(),
 		AgentBackgroundSearch:           v.Knowledge.BackgroundSearch(),
 		AgentMemoryCrossProject:         settings.BoolOn(v.AgentMemoryCrossProject),
+		AgentMemoryOwnerMain:            settings.BoolOn(v.AgentMemoryOwnerMain),
 		AgentMemorySearch:               settings.BoolOn(v.AgentMemorySearch),
 		ConversationTopicsContext:       v.Topics.Context(),
 		ConversationTopicsAuto:          v.Topics.Auto(),

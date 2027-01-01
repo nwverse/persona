@@ -160,7 +160,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	resets := settings.UILabResets(raw, uiLabs, in.ExpectedUILabs)
 	if (in.Permission != nil || in.Prompt.Saved(promptprofile.WorkGuideKey) || in.Prompt.Saved(promptprofile.RuntimeSlimKey) || in.Topics.Saved(topics.ContextKey) || in.Topics.Saved(topics.AutoKey) ||
 		in.AutoApproveReversible != nil || fields.Has(daemonalert.ProfileField) ||
-		in.UsageOutcomes.Saved() || in.AgentNotesDispatch != nil || in.AgentNotesDispatchBytes != nil || in.Knowledge.Saved() || in.AgentMemorySearch != nil || in.AgentMemoryCrossProject != nil || in.ToolBudgets.Sent() ||
+		in.UsageOutcomes.Saved() || in.AgentNotesDispatch != nil || in.AgentNotesDispatchBytes != nil || in.Knowledge.Saved() || in.AgentMemorySearch != nil || in.AgentMemoryCrossProject != nil || in.AgentMemoryOwnerMain != nil || in.ToolBudgets.Sent() ||
 		in.RestartAutoResume != nil || in.TasksKernel != nil || settings.HasPatchKey(raw, "tasks_kernel") ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
@@ -749,20 +749,15 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		settings.ApplyOptionalBools(
 			settings.CopyBool(&v.AgentNotesDispatch, in.AgentNotesDispatch),
 			settings.CopyBool(&v.AgentMemoryCrossProject, in.AgentMemoryCrossProject),
+			settings.CopyBool(&v.AgentMemoryOwnerMain, in.AgentMemoryOwnerMain),
 			settings.CopyBool(&v.AgentMemorySearch, in.AgentMemorySearch),
 		)
-		if in.AgentNotesDispatchBytes != nil {
-			v.AgentNotesDispatchBytes = in.AgentNotesDispatchBytes
-		}
+		v.AgentNotesDispatchBytes = cmp.Or(in.AgentNotesDispatchBytes, v.AgentNotesDispatchBytes)
 		if in.TodosV2AutoSeen != "" {
 			v.TodosV2AutoSeen = in.TodosV2AutoSeen
 		}
-		if in.TodosV2PendingReviewSLAHours != nil {
-			v.TodosV2PendingReviewSLAHours = in.TodosV2PendingReviewSLAHours
-		}
-		if in.TodosV2CanWaitSLAHours != nil {
-			v.TodosV2CanWaitSLAHours = in.TodosV2CanWaitSLAHours
-		}
+		v.TodosV2PendingReviewSLAHours = cmp.Or(in.TodosV2PendingReviewSLAHours, v.TodosV2PendingReviewSLAHours)
+		v.TodosV2CanWaitSLAHours = cmp.Or(in.TodosV2CanWaitSLAHours, v.TodosV2CanWaitSLAHours)
 		if in.TodosV2QuietHoursPatch != nil {
 			v.TodosV2QuietHours = todosV2QuietHours
 		}

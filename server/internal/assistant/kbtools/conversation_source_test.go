@@ -245,3 +245,71 @@ func TestConversationProviderIsolation(t *testing.T) {
 		t.Fatalf("calls=%v status=%s rows=%+v", calls, status, rows)
 	}
 }
+
+func TestWorkerOwnerMainSearch(t *testing.T) {
+	h := newHost(t)
+	for _, slug := range []string{"atlas", "garden"} {
+		if _, err := h.e.ApplyUser(kb.KindProject, slug, kb.UserUpdate{Update: kb.Update{Summary: "blue"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := h.e.ApplyUser(kb.KindProject, "garden", kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, source, project string
+		want                  int
+	}{
+		{"bound", "main", "atlas", 1},
+		{"unbound", "main", "", 1},
+		{"cross", "main", "", 1},
+		{"off", "main", "atlas", 0},
+		{"old_provider", "main", "atlas", 0},
+		{"revoked", "main", "atlas", 0},
+		{"guest", "guest", "", 0},
+		{"outward", "main", "", 0},
+		{"private", "room", "atlas", 0},
+		{"deleted", "deleted", "", 0},
+		{"other", "plain", "", 0},
+		{"sensitive_project", "other", "", 0},
+		{"sensitive_conversation", "work", "atlas", 0},
+		{"tagged_fact", "main", "atlas", 0},
+		{"mixed", "main", "atlas", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enabled := tc.name != "off"
+			h.outward = tc.name == "outward"
+			opening := false
+			c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+				if p.IncludeOwnerMain != (enabled && !opening) || private {
+					t.Fatal("wrong request grant")
+				}
+				if tc.name == "revoked" {
+					enabled = false
+				}
+				row := wire.MemoryEntry{ID: "item", Text: "blue", Status: "active", Layer: "fact", SourceRef: "conversation:" + tc.source}
+				if tc.name == "tagged_fact" || tc.name == "sensitive_conversation" {
+					row.Categories = []string{"health"}
+				}
+				if tc.name == "mixed" {
+					row.SourceRefs = []string{"conversation:main", "conversation:room"}
+				}
+				page := wire.MemoryEntriesResult{Tagged: true, AllSharedProjects: p.AllSharedProjects}
+				if tc.name != "old_provider" {
+					page.Entries = []wire.MemoryEntry{row}
+				}
+				return []wire.MemoryEntriesResult{page}
+			}), WithSessionPlaces(h.SessionPlaces), WithWorkerOwnerMain(func(context.Context) bool { return enabled }), WithWorkerCrossProjectSearch(func(context.Context) bool { return tc.name == "cross" || tc.name == "sensitive_project" }))
+			search := c.WorkerSearch(func(context.Context) (string, string) { return "task", tc.project }, t.Logf)
+			rows, _, _ := search(t.Context(), "Which color for delivery?")
+			if len(rows) != tc.want {
+				t.Fatalf("got %d want %d", len(rows), tc.want)
+			}
+			opening = true
+			got, _ := c.PrepareTaskHandoff(t.Context(), BeginWorkerHandoff(), nil, "Which color for delivery?", "", tc.project, "en", func(context.Context) bool { return true })
+			if len(got) != 0 {
+				t.Fatal("opening leaked")
+			}
+		})
+	}
+}
