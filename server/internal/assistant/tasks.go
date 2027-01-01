@@ -1660,11 +1660,11 @@ func stopLossTarget(s *Service, ctx context.Context, todoID, directionID, machin
 		if err != nil {
 			return stoploss.Target{}, err
 		}
-		fixed := directionidadapt.Store(ids.Of(dir)).ID
-		if fixed == "" {
-			return stoploss.Target{}, errExternalDirectionUnknown
+		// A successful read with no mapping means this is not a known direction; keep the original value, which is
+		// the pre-stable-id behavior (the store-less tests name directions this way).
+		if fixed := directionidadapt.Store(ids.Of(dir)).ID; fixed != "" {
+			dir = fixed
 		}
-		dir = fixed
 	}
 	if machine != "" {
 		machine = s.canonical(machine)

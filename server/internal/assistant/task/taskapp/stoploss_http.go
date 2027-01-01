@@ -114,19 +114,17 @@ func RegisterStopLoss(
 		if items == nil {
 			items = []proto.StopLossDirective{}
 		}
-		if directionIDs != nil {
-			ids, idErr := directionIDs(r.Context())
-			if idErr != nil {
-				apierr.Write(w, http.StatusServiceUnavailable, idErr)
-				return
-			}
-			for i := range items {
-				if items[i].Scope == proto.StopLossScopeDirection {
-					if lead, ok := ids.Lead(items[i].Target); ok {
-						items[i].Target = lead
-					} else {
-						items[i].Target = ""
-					}
+		ids, idErr := directionIDs(r.Context())
+		if idErr != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, idErr)
+			return
+		}
+		for i := range items {
+			if items[i].Scope == proto.StopLossScopeDirection {
+				if lead, ok := ids.Lead(items[i].Target); ok {
+					items[i].Target = lead
+				} else {
+					items[i].Target = ""
 				}
 			}
 		}
@@ -159,7 +157,7 @@ func RegisterStopLoss(
 			return
 		}
 		ttl := time.Duration(req.TTLSeconds) * time.Second
-		if req.Scope == proto.StopLossScopeDirection && directionIDs != nil {
+		if req.Scope == proto.StopLossScopeDirection {
 			ids, idErr := directionIDs(r.Context())
 			if idErr != nil {
 				apierr.Write(w, http.StatusServiceUnavailable, idErr)
@@ -196,11 +194,12 @@ func RegisterStopLoss(
 		if onChange != nil {
 			interrupted, cancelled = onChange(r.Context(), created, snap)
 		}
-		if directionIDs != nil {
-			if ids, idErr := directionIDs(r.Context()); idErr == nil {
-				leadDirectiveTarget(&created, ids)
-			}
+		ids, idErr := directionIDs(r.Context())
+		if idErr != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, idErr)
+			return
 		}
+		leadDirectiveTarget(&created, ids)
 		apierr.WriteJSON(w, wire.StopLossMutateResponse{
 			Revision:    snap.Revision,
 			Directive:   created,
@@ -243,11 +242,12 @@ func RegisterStopLoss(
 		if onChange != nil && cleared.State == proto.StopLossStateCleared && cleared.Revision > prevRev {
 			interrupted, cancelled = onChange(r.Context(), cleared, snap)
 		}
-		if directionIDs != nil {
-			if ids, idErr := directionIDs(r.Context()); idErr == nil {
-				leadDirectiveTarget(&cleared, ids)
-			}
+		ids, idErr := directionIDs(r.Context())
+		if idErr != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, idErr)
+			return
 		}
+		leadDirectiveTarget(&cleared, ids)
 		apierr.WriteJSON(w, wire.StopLossMutateResponse{
 			Revision:    snap.Revision,
 			Directive:   cleared,

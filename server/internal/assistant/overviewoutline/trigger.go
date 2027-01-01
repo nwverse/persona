@@ -135,9 +135,6 @@ func (t *Trigger) directionOf(ctx context.Context, sid string) (string, bool) {
 	case t.isMain != nil && t.isMain(ctx, sid):
 		return "", true
 	case t.isLeader != nil && t.isLeader(ctx, sid):
-		if t.identities == nil {
-			return sid, true
-		}
 		ids, err := t.identities(ctx)
 		if err != nil {
 			t.base.Logf("overview outline: identities for %s: %v", sid, err)

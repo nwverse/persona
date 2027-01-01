@@ -5,17 +5,20 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxrun"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -582,25 +585,41 @@ func TestExternalReviewMirrorDoesNotTimeOut(t *testing.T) {
 
 // An id the registry cannot map is an error: the update must not fall back to the main conversation, and SendOwner must
 // not mark the delivery tried or persist activity before the error.
-func TestExternalDirectionMappingFailureDoesNotFallBack(t *testing.T) {
+// A successful registry read that does not know the direction keeps the pre-stable-id fallback (main/feed); it is not
+// an error. Only a failed read stops delivery.
+func TestExternalUnknownDirectionKeepsMainFallback(t *testing.T) {
 	f := newExternalRoutingFixture(t)
 	dest := &externalDelivery{Target: externalTarget{Kind: w.ExternalTargetDirection, ID: "no-such-direction"}}
-	err := f.Service.resolveExternalSupervisor(t.Context(), dest)
-	if err == nil {
-		t.Fatal("expected an unmapped direction to error")
+	if err := f.Service.resolveExternalSupervisor(t.Context(), dest); err != nil {
+		t.Fatalf("unknown direction must not error: %v", err)
 	}
-	if dest.Session != "" || dest.Machine != "" || dest.Method != "feed" {
-		t.Fatalf("recipient fell back: %+v", dest)
+	if dest.Method != "feed" {
+		t.Fatalf("method = %q, want the existing feed fallback", dest.Method)
 	}
-	saved := false
+}
+
+type directionReadFailureStore struct{ *repositorystore.Store }
+
+func (directionReadFailureStore) Transaction(context.Context, func(pgx.Tx) error) error {
+	return errors.New("supervision read failed")
+}
+
+// A registry read failure is returned without writing Tried or recording activity, and the recipient is not moved to
+// the main conversation.
+func TestExternalMappingReadFailureStopsDelivery(t *testing.T) {
+	f := newExternalRoutingFixture(t)
+	f.Service.setStore(func() Store { return directionReadFailureStore{Store: f.store} })
+	dest := &externalDelivery{Target: externalTarget{Kind: w.ExternalTargetDirection, ID: "dir_source"}}
 	sender := externalDispatch{Service: f.Service, store: f.store}
+	saved := false
 	save := func() error { saved = true; return nil }
 	work := w.ExternalInboxWork{ExternalInboxEvent: w.ExternalInboxEvent{Key: "mapping-failure"}}
-	if err := sender.SendOwner(t.Context(), work, dest, w.ExternalDeliveryAuto, save); err == nil {
-		t.Fatal("SendOwner did not return the mapping error")
+	err := sender.SendOwner(t.Context(), work, dest, w.ExternalDeliveryAuto, save)
+	if err == nil || !strings.Contains(err.Error(), "supervision read failed") {
+		t.Fatalf("SendOwner error = %v, want the registry read failure", err)
 	}
-	if dest.Tried || saved {
-		t.Fatalf("Tried=%v save=%v: a failed resolution must not reserve the delivery", dest.Tried, saved)
+	if dest.Tried || saved || dest.Session != "" {
+		t.Fatalf("Tried=%v saved=%v session=%q: a failed read must not reserve or redirect delivery", dest.Tried, saved, dest.Session)
 	}
 }
 

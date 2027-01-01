@@ -271,16 +271,17 @@ func (s *Service) supervisors(ctx context.Context) supervisionstore.Directory {
 	})
 }
 
-// directionIdentities reads the stable direction mapping from the supervisor registry. The known conversations seed
-// only a store-less directory; with a store the seat rows are authoritative.
+// directionIdentities reads the stable direction mapping from the supervisor registry. The known active ids and
+// direction records seed only a store-less directory; with a store the seat rows are authoritative.
 func (s *Service) directionIdentities(ctx context.Context) (supervisionstore.Identities, error) {
-	var known []string
+	directory := s.supervisors(ctx)
+	known := directory.ActiveIDs(ctx)
 	if records, loaded := s.directions().All(ctx); loaded {
 		for id := range records {
 			known = append(known, id)
 		}
 	}
-	return s.supervisors(ctx).Identities(ctx, known)
+	return directory.Identities(ctx, known)
 }
 
 // directionStringIDs adapts the typed registry to the string-keyed seams the assistant components use.

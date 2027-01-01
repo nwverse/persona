@@ -34,10 +34,6 @@ func (h externalDispatch) Active(ctx context.Context, prior externalDelivery) bo
 	return source.ExternalDirectionActive(prior, d, ok)
 }
 
-// errExternalDirectionUnknown is a non-empty direction id the registry cannot map. Delivery must not fall back to the
-// main conversation: that would send the update to the wrong recipient.
-var errExternalDirectionUnknown = errors.New("the external target direction could not be resolved")
-
 // externalDirection resolves a target's stable direction id to its current lead conversation and its direction record.
 // A mapping that cannot be read, or an id no direction keeps, is an error; a known but ended or unleadable direction
 // returns found=false with an empty lead, and the caller applies the existing main-conversation fallback.
@@ -46,9 +42,10 @@ func (s *Service) externalDirection(ctx context.Context, target externalTarget) 
 	if err != nil {
 		return "", directionowner.Direction{}, false, err
 	}
-	fixed := ids.Of(string(target.ID))
+	fixed := ids.StoredID(string(target.ID))
 	if directionidadapt.Store(fixed).ID == "" {
-		return "", directionowner.Direction{}, false, errExternalDirectionUnknown
+		// Read succeeded: an unknown or ended direction keeps the existing main-conversation fallback.
+		return "", directionowner.Direction{}, false, nil
 	}
 	lead, ok := ids.Lead(fixed)
 	if !ok {
@@ -187,16 +184,10 @@ func (s *Service) resolveExternalSupervisor(ctx context.Context, dest *externalD
 			}
 			if directionID != "" {
 				fixed = ids.Of(directionID)
-				if directionidadapt.Store(fixed).ID == "" {
-					return errExternalDirectionUnknown
-				}
 			}
 		}
 	} else {
-		fixed = ids.Of(string(dest.Target.ID))
-		if directionidadapt.Store(fixed).ID == "" {
-			return errExternalDirectionUnknown
-		}
+		fixed = ids.StoredID(string(dest.Target.ID))
 	}
 	if dest.Target.Kind == w.ExternalTargetTodo && (!todoFound || !source.ExternalTodoOpen(t)) {
 		return nil

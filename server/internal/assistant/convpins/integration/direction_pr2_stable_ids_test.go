@@ -84,6 +84,22 @@ func TestStableDirectionKeysAcrossTakeover(t *testing.T) {
 		t.Fatalf("stoploss output after takeover = %+v: %v", items.Items, err)
 	}
 
+	// Round-trip: save the id read back (the lead conversation) again; the stored key must stay the fixed id.
+	new(g.Trace).Do(t, service, http.MethodPut, "/api/v1/assistant/overview-outline/prompt-config",
+		`{"scope":"lead-y","custom_instructions":"group by day","require_explicit_subject":true}`, http.StatusOK)
+	if err := observer.QueryRow(t.Context(), `SELECT scope FROM overview_outline_prompt_config`).Scan(&scope); err != nil || scope != "dir-x" {
+		t.Fatalf("outline scope after lead read-save = %q, want dir-x", scope)
+	}
+	new(g.Trace).Do(t, service, http.MethodPost, "/api/v1/assistant/stoploss",
+		`{"scope":"direction","target":"lead-y","action":"drain","ttl_seconds":60}`, http.StatusOK)
+	var directives int
+	if err := observer.QueryRow(t.Context(), `SELECT count(*) FROM stoploss_directives`).Scan(&directives); err != nil || directives != 2 {
+		t.Fatalf("stoploss directive count = %d, want 2", directives)
+	}
+	if err := observer.QueryRow(t.Context(), `SELECT scope_target FROM stoploss_directives ORDER BY revision DESC LIMIT 1`).Scan(&target); err != nil || target != "dir-x" {
+		t.Fatalf("stoploss target after lead read-save = %q, want dir-x", target)
+	}
+
 	// Storage never moved: the fixed id is still what rows carry.
 	if err := observer.QueryRow(t.Context(), `SELECT target_id FROM assistant_external_bindings WHERE target_kind='direction'`).Scan(&bindingID); err != nil || bindingID != "dir-x" {
 		t.Fatalf("binding storage moved to %q", bindingID)

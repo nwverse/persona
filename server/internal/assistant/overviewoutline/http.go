@@ -48,11 +48,8 @@ func (h host) OutlineDirectionLabels(ctx context.Context) map[string]string {
 	return h.labels(ctx)
 }
 
-// identities loads the mapping once for a request. A nil reader keeps the legacy id-for-id behavior (component tests).
+// identities loads the mapping once for a request.
 func (h host) identities(ctx context.Context) (DirectionIdentities, error) {
-	if h.readIdentities == nil {
-		return nil, nil
-	}
 	return h.readIdentities(ctx)
 }
 
@@ -64,9 +61,6 @@ func (h host) of(ctx context.Context, raw string) (string, error) {
 	ids, err := h.identities(ctx)
 	if err != nil {
 		return "", err
-	}
-	if ids == nil {
-		return raw, nil
 	}
 	return ids.Of(raw), nil
 }
@@ -106,9 +100,6 @@ func (h host) leadID(ctx context.Context, stored string) (string, error) {
 	ids, err := h.identities(ctx)
 	if err != nil {
 		return "", err
-	}
-	if ids == nil {
-		return stored, nil
 	}
 	lead, ok := ids.Lead(stored)
 	if !ok {
@@ -161,12 +152,6 @@ func (h host) leadMap(ctx context.Context, stored []string) (map[string]string, 
 		return nil, err
 	}
 	out := map[string]string{}
-	if ids == nil {
-		for _, id := range stored {
-			out[id] = id
-		}
-		return out, nil
-	}
 	for _, id := range stored {
 		lead, ok := ids.Lead(id)
 		if !ok {
