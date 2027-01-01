@@ -1479,7 +1479,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ApprovalMirrorMain:            quietOn(v.ApprovalMirrorMain),
 		ApprovalInlinePreview:         quietOn(v.ApprovalInlinePreview),
 		ApprovalInlinePreviewMaxChars: proto.ApprovalInlinePreviewMaxChars(v.ApprovalInlinePreviewMaxChars),
-		ApprovalMirrorTools:           approvalMirrorToolNames(v),
+		ApprovalMirrorTools:           settings.MirrorToolNames(s.settings(ctx).ApprovalMirrorTools),
 		StartRequestedTasks:           quietOn(v.StartRequestedTasks), RecordingDays: recordingAudioDaysOf(v), RecordingAudioDays: recordingAudioDaysOf(v),
 		HerdrTerminalReclaim:      v.Closing.Reclaims(),
 		HerdrTerminalGraceMinutes: v.Closing.GraceMinutes(),
@@ -1755,7 +1755,7 @@ func (s *Service) preserveOfflineConversations(ctx context.Context, v Settings, 
 		},
 		convtags.RowTags,
 	).WithOfflineMetadata(
-		s.titleOf, s.titleMachine, s.physicalAliases, models.FillRequestedModel, models.ReconcileFoldedEffort,
+		s.titleOf, s.titleMachine, s.PhysicalAliases, models.FillRequestedModel, models.ReconcileFoldedEffort,
 	).WithOfflineDedupe(func(rows []proto.Session) []proto.Session { return s.dedupeAssistantConversations(v, rows) })
 	return sidebar.PreserveOffline(ctx, machineFilter, v.MachineID, v.Main, v.BackgroundSupervisor, v.normalizedPins(), existing, host)
 }

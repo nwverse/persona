@@ -5,6 +5,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"io"
 	"os"
 	"path/filepath"
@@ -23,9 +24,9 @@ import (
 func TestManualCodexPaneOwnsItsFirstConversation(t *testing.T) {
 	n, f, home := herdrNode(t)
 	withCodexWaits(t)
-	n.codices = newCodexRegistry()
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	n.configureCodex(proto.CodexConfig{Homes: []string{filepath.Join(home, ".codex")}})
+	resetCodexPool(n)
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{filepath.Join(home, ".codex")}})
 	cwd := realPath(mkdir(t, filepath.Join(home, "Playground")))
 	const old = "01a19a00-0000-7000-8000-0000000000f1"
 	const next = "01a19a00-0000-7000-8000-0000000000f2"
@@ -197,10 +198,10 @@ func TestManualCodexPanesKeepTheirIdentityAcrossRefreshAndRestart(t *testing.T) 
 	restarted.home, restarted.hosts = home, n.hosts
 	recordtest.Load(restarted.state, recordtest.All(n.state))
 	restarted.panes = boundPanes(restarted.state.Panes())
-	restarted.codices = newCodexRegistry()
+	resetCodexPool(restarted)
 	codeHome := filepath.Join(home, ".codex")
-	restarted.configureCodex(proto.CodexConfig{Homes: []string{codeHome}})
-	restarted.codices.checked = func() ([]codexProcess, bool) { return nil, true }
+	restarted.codexPool.Configure(proto.CodexConfig{Homes: []string{codeHome}})
+	setCheckedProcesses(restarted, func() ([]codexdiscovery.Process, bool) { return nil, true })
 	publish := func(firstID, secondID string, showSecond bool) {
 		rows := []any{agentOf("codex", firstID, proto.StatusIdle, firstPane, first.TabID, "w1", cwd, "Playground")}
 		if showSecond {
@@ -220,15 +221,15 @@ func TestManualCodexPanesKeepTheirIdentityAcrossRefreshAndRestart(t *testing.T) 
 	const threadB = "01a19a00-0000-7000-8000-0000000000c2"
 	path := writeWaitRollout(t, home, cwd, threadA, time.Now(), "A's work")
 	pid := holdOpenPID(t, path)
-	restarted.codices.checked = func() ([]codexProcess, bool) {
-		return []codexProcess{{pid: pid, home: codeHome, pane: firstPane}}, true
-	}
+	setCheckedProcesses(restarted, func() ([]codexdiscovery.Process, bool) {
+		return []codexdiscovery.Process{{PID: pid, Home: codeHome, Pane: firstPane}}, true
+	})
 	restarted.lookForCodexThreadsOnce(context.Background(), []*panes.Wait{againB, againA}, true)
 	if restarted.panes.View().Attached(a.ID()) != threadA || restarted.panes.View().WaitByID(b.ID()) != againB {
 		t.Fatal("the directory shared by two live Codex panes determined their ownership")
 	}
 	// The other pane's stale report cannot claim the thread even when its TUI no longer keeps the file open.
-	restarted.codices.checked = func() ([]codexProcess, bool) { return nil, true }
+	setCheckedProcesses(restarted, func() ([]codexdiscovery.Process, bool) { return nil, true })
 	publish(threadA, threadA, true)
 	restarted.lookForCodexThreadsOnce(context.Background(), []*panes.Wait{againB}, true)
 	if restarted.panes.View().WaitByID(b.ID()) != againB {
@@ -238,7 +239,7 @@ func TestManualCodexPanesKeepTheirIdentityAcrossRefreshAndRestart(t *testing.T) 
 	publish(threadA, threadB, true)
 	restarted.lookForCodexThreadsOnce(context.Background(), []*panes.Wait{againB}, true)
 	if restarted.panes.View().Attached(a.ID()) != threadA || restarted.panes.View().Attached(b.ID()) != threadB {
-		t.Fatal("the original rows did not resolve to their own threads")
+		t.Fatalf("the original rows did not resolve to their own threads: %q %q", restarted.panes.View().Attached(a.ID()), restarted.panes.View().Attached(b.ID()))
 	}
 	publish(threadA, "", false)
 	publish(threadA, "", true)

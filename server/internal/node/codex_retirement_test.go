@@ -3,12 +3,14 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -27,9 +29,9 @@ func TestCodexRetirementRechecksOwnerInput(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			n, f, home := herdrNode(t)
 			withStop(t, 1, 600*time.Millisecond)
-			n.codices = newCodexRegistry()
-			n.codices.scan = func() []codexProcess { return nil }
-			n.configureCodex(proto.CodexConfig{})
+			resetCodexPool(n)
+			setProcesses(n, func() []codexdiscovery.Process { return nil })
+			n.codexPool.Configure(proto.CodexConfig{})
 
 			cwd := mkdir(t, filepath.Join(home, "repo"))
 			codexHome := canonicalCodexHome(filepath.Join(n.home, ".codex"), n.home)
@@ -38,8 +40,8 @@ func TestCodexRetirementRechecksOwnerInput(t *testing.T) {
 			recordInput := func() { n.execution().Input().Arrive(remoteRaw)() }
 
 			rf, _ := connectRemoteFixture(t, n, codexHome, "discovered-09b03a5e", remoteRaw)
-			rf.mu.Lock()
-			rf.response = func(method string, _ map[string]any) (any, bool) {
+			rf.Mu.Lock()
+			rf.Response = func(method string, _ map[string]any) (any, bool) {
 				switch method {
 				case "thread/read":
 					return map[string]any{"thread": map[string]any{
@@ -54,7 +56,7 @@ func TestCodexRetirementRechecksOwnerInput(t *testing.T) {
 				}
 				return nil, false
 			}
-			rf.mu.Unlock()
+			rf.Mu.Unlock()
 
 			n.bindPaneSeen("w1:p1", remoteRaw, time.Now)
 			f.reply("session.snapshot", snapshot(nil, nil, []any{
@@ -75,7 +77,7 @@ func TestCodexRetirementRechecksOwnerInput(t *testing.T) {
 			out, err := request(t, n, nodeproto.StopIfIdle, map[string]any{
 				"session_id": remoteRaw, "retire": true, "stop_cause": "task_completed",
 			})
-			if got := rf.count("turn/interrupt"); got != tc.interrupts {
+			if got := rf.Count("turn/interrupt"); got != tc.interrupts {
 				t.Errorf("protocol interrupts = %d, want %d", got, tc.interrupts)
 			}
 			if got := len(f.trace("pane.send_keys")); got != tc.keys {
@@ -84,8 +86,8 @@ func TestCodexRetirementRechecksOwnerInput(t *testing.T) {
 			if err == nil {
 				t.Fatalf("retirement did not refuse owner input: %v", out)
 			}
-			if code, _ := refusalOf(t, err); code != notRetirable {
-				t.Fatalf("retirement refusal = %v, want %s", err, notRetirable)
+			if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+				t.Fatalf("retirement refusal = %v, want %s", err, termflow.NotRetirable)
 			}
 			if st, _ := recordtest.Get(n.state, remoteRaw); st.StopCause.AllowsSupervisorResume() {
 				t.Fatal("refused retirement granted automatic recovery")

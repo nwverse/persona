@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // Settings › Connectors › Records sent as you (#5278, docs/extensions/connectors.md "Sent as the user"): what Persona wrote in the user's name through the

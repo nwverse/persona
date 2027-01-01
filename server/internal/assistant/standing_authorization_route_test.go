@@ -67,8 +67,8 @@ func TestStandingAuthorizationCards(t *testing.T) {
 				ix.ToolInput, _ = json.Marshal(map[string]any{"questions": ix.Questions})
 			}
 			p := pendCard(e.s, cardbooktest.Card{Ix: ix})
-			e.s.record(ix)
-			e.s.announce(ix)
+			e.s.Record(ix)
+			e.s.Announce(ix)
 			record, err := database.InteractionRecord(t.Context(), ix.ID)
 			if err != nil {
 				t.Fatal(err)
@@ -167,7 +167,7 @@ func TestStandingAuthorizationFailureAndRevocation(t *testing.T) {
 				card.Local = func(context.Context, proto.Resolution) error { t.Fatal("local side effect"); return nil }
 			}
 			p := pendCard(e.s, card)
-			e.s.record(ix)
+			e.s.Record(ix)
 			if e.s.approveStandingInteraction(ix) {
 				t.Fatal("unsafe or failed answer approved")
 			}
@@ -202,7 +202,7 @@ func TestStandingAuthorizationConcurrentTaskDecision(t *testing.T) {
 	ix := askQuestion("concurrent-stop", "worker-1")
 	ix.Questions[0] = proto.Question{Question: "Merge?"}
 	p := pendCard(e.s, cardbooktest.Card{Ix: ix})
-	e.s.record(ix)
+	e.s.Record(ix)
 	if e.s.approveStandingInteraction(ix) {
 		t.Fatal("condition read raced past the user's task decision")
 	}
@@ -234,7 +234,7 @@ func TestStandingAuthorizationAuditTransactionRollsBack(t *testing.T) {
 	ix := askQuestion("rollback-answer", "worker-1")
 	ix.Questions[0] = proto.Question{Question: "Merge?"}
 	p := pendCard(e.s, cardbooktest.Card{Ix: ix})
-	e.s.record(ix)
+	e.s.Record(ix)
 	if e.s.approveStandingInteraction(ix) || !e.s.fleet.cards.IsCurrent(p) || cardbooktest.Claimed(&e.s.fleet.cards, ix.ID) {
 		t.Fatal("failed audit was approved")
 	}

@@ -75,9 +75,11 @@ func (f *fakeTerminal) SendText(_ context.Context, _, text string) error {
 }
 
 func (f *fakeTerminal) HostPrompt(context.Context, string, string) error { return nil }
-func (f *fakeTerminal) ReadBox(context.Context, string) (Box, error)     { return f.box, nil }
-func (f *fakeTerminal) DialogRefusal(plain string) error                 { return errors.New(plain) }
-func (f *fakeTerminal) Logf(string, ...any)                              {}
+
+func (f *fakeTerminal) ReadBox(context.Context, string) (Box, error) { return f.box, nil }
+func (f *fakeTerminal) DialogRefusal(plain string) error             { return errors.New(plain) }
+
+func (f *fakeTerminal) Logf(string, ...any) {}
 
 func noWait(time.Duration) {}
 
@@ -260,7 +262,7 @@ func TestEffortPickerShown(t *testing.T) {
 		"missing cancel hint":       {"  Effort\n  ←/→ to adjust · Enter to confirm\n", false},
 		"plain idle prompt":         {"────────────\n❯ \n────────────\n? for shortcuts\n", false},
 	} {
-		if got := EffortPickerShown(tc.screen); got != tc.want {
+		if got := screen.EffortPickerShown(tc.screen); got != tc.want {
 			t.Errorf("%s: EffortPickerShown = %v, want %v", name, got, tc.want)
 		}
 	}

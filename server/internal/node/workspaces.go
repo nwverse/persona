@@ -6,12 +6,54 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	desktopws "github.com/nwverse/persona/server/internal/node/taskworkspace/desktop"
 	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func (n *Node) desktopWorkspace() *desktopws.Service {
+	return desktopws.New(n.home, n.sessionScope != nil, claudeDesktopOpens, desktopCodexSources{n}, desktopSessionPorts{n})
+}
+
+type desktopCodexSources struct{ n *Node }
+
+func (s desktopCodexSources) CodexHomeInventory() (string, []string, time.Duration) {
+	return s.n.codexHome(), s.n.codexPool.Inventory().Homes, s.n.CodexHomeListBudget()
+}
+
+func (s desktopCodexSources) ReadCodexProjects(home string, deadline time.Time) (bool, map[string]appdb.CodexAppProject, []string, error) {
+	if s.n.codexPool != nil && !s.n.CodexHomeReadable(home, deadline) {
+		return false, nil, nil, nil
+	}
+	projects, order, err := codexDesktopProjects(home)
+	return true, projects, order, err
+}
+
+type desktopSessionPorts struct{ n *Node }
+
+func (s desktopSessionPorts) CwdBlocked(root string) bool {
+	return s.n.claudeDirsOwner().CwdBlocked(root)
+}
+
+func (s desktopSessionPorts) ResolveCwd(cwd string) string {
+	return s.n.sessionWorkspaceCwd(cwd)
+}
+
+func (s desktopSessionPorts) SessionLauncher(id string) (string, string, bool) {
+	if s.n.state == nil {
+		return "", "", false
+	}
+	st, ok := s.n.state.Get(id)
+	if !ok {
+		return "", "", false
+	}
+	return st.Launcher(), st.ConfigDir(), true
+}
 
 // sessionWorkspaceCwd verifies physical directory identity without changing the
 // runtime's original cwd. Cache both successful and failed lookups: offline
@@ -70,7 +112,7 @@ func fillSpaceDirectories(spaces []host.Space, panes []host.Agent) {
 // those of each engine runtime that keeps workspaces of its own (Paseo's, runtimeworkspaces.go), with or without sessions.
 func (n *Node) listWorkspaces(ctx context.Context) (proto.WorkspacesResponse, error) {
 	out := proto.WorkspacesResponse{Workspaces: []proto.Workspace{}}
-	desktop, desktopSources, desktopErrors := n.desktopWorkspaces()
+	desktop, desktopSources, desktopErrors := n.desktopWorkspace().Workspaces()
 	out.Workspaces = append(out.Workspaces, desktop...)
 	out.Errors = append(out.Errors, desktopErrors...)
 	hs := n.hosts.All()

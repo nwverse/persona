@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/runtimebind"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -100,7 +101,7 @@ func (n *Node) readonlySendGate(ctx context.Context, h *runtimeConn, id string, 
 	}
 	if enforce && n.runtimes != nil {
 		if owner := n.runtimes.ownerOf(id); owner != nil && owner != h {
-			return false, readonlyStartUnsupported()
+			return false, termflow.ReadonlyStartUnsupported()
 		}
 	}
 	if !late && enforce && req != nil {

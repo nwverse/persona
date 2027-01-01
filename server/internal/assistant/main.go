@@ -472,7 +472,8 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	// (as moveConfig read and checked them) and its own secret.key.
 	ext := peers.NewExtensions(extmgr.Options{Modules: moduleswitch.Off(modulesOff...), Dir: home, ConfigFile: o.ConfigFile, Config: o.ExtConfig, SecretKey: o.SecretKey,
 		// The larkx component assembles its own channel policy behind the neutral guestdm port.
-		GuestDM:              larkxdm.NewService(),
+		GuestDM:         larkxdm.NewService(),
+		ChannelTransfer: svc.transferChannels, ChannelCatchUp: svc.channelsCatchUp,
 		ScopedReview:         svc.sessionReviews.scoped,
 		BuiltinBootstraps:    settings.BuiltinBootstraps(reviews.WeeklyBootstraps(svc.location(ctx))),
 		BuiltinModuleAliases: settings.BuiltinModuleAliases(),
@@ -499,7 +500,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		},
 		Lang:         func() i18n.Lang { return svc.lang(context.Background()) },
 		Timezone:     svc.userTZ,
-		OnSendFact:   svc.approvalDurable().NotifySentRow,
+		OnSendFact:   svc.Durable().NotifySentRow,
 		DRQuarantine: bh.drQuarantined,
 		Pages:        pages, LegacyUIPlaces: legacyUIPlacementFeed, PublicURL: func() string { return svc.hello(context.Background()).PublicURL }}, bh, svc)
 	svc.backgroundComponents.prepareOutbound = extmgr.OutboundPreparer(ext)
@@ -701,7 +702,7 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 			delete(special, key) // registered for workers, no leader conversation
 		}
 	}
-	owners, err := managerhost.NewUsageMembershipWithStore(ctx, s.store(), cfg.Main, special, known, sessions, s.physicalAliases)
+	owners, err := managerhost.NewUsageMembershipWithStore(ctx, s.store(), cfg.Main, special, known, sessions, s.PhysicalAliases)
 	if err != nil {
 		return nil, err
 	}
@@ -712,7 +713,7 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 	for _, l := range links {
 		owners.Link(l.MachineID, l.SessionID, l.todo, l.direction, l.directionStored, l.LinkedAt, l.ReleasedAt, l.DismissedAt)
 	}
-	return owners.Lookup(s.canonical, conversationhistory.IndexLookup(index, s.physicalAliases), func(directions map[string]string) map[string]string {
+	return owners.Lookup(s.canonical, conversationhistory.IndexLookup(index, s.PhysicalAliases), func(directions map[string]string) map[string]string {
 		items := s.treeTodos()
 		return s.directionOwners(items, true).resolveEffectiveDirections(items, directions)
 	}), nil

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 
+	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/remoteimage"
@@ -31,7 +32,7 @@ func Collect(ctx context.Context, id, text string, lang i18n.Lang, local Root, f
 	}
 	return Take(text, func(_, address string) (channel.Blob, bool) {
 		if IsLocal(address) {
-			return localImage(ctx, id, local, address, fetcher, logf)
+			return localImage(ctx, id, local, address, fetcher, logf, botport.ChannelHold(id, 0) != nil)
 		}
 		return fetch(ctx, id, address, get, logf)
 	}, func(alt, address string) string {
@@ -41,14 +42,18 @@ func Collect(ctx context.Context, id, text string, lang i18n.Lang, local Root, f
 
 // localImage is the picture at path on this computer as a channel sends it (Root.Read), decoded
 // whole or made smaller by remoteimage in its decode slots; false when local reads none or it is not one to send.
-func localImage(ctx context.Context, id string, local Root, path string, fetcher *remoteimage.Fetcher, logf func(string, ...any)) (channel.Blob, bool) {
+func localImage(ctx context.Context, id string, local Root, path string, fetcher *remoteimage.Fetcher, logf func(string, ...any), strict bool) (channel.Blob, bool) {
 	var check func([]byte) error
 	var fit func([]byte) (*remoteimage.Image, error)
 	if fetcher != nil {
 		check = func(data []byte) error { return fetcher.Check(ctx, data) }
 		fit = func(data []byte) (*remoteimage.Image, error) { return fetcher.Fit(ctx, data, channel.ImageMost) }
 	}
-	blob, err := local.Read(path, check, fit)
+	read := local.Read
+	if strict {
+		read = local.ReadStrict
+	}
+	blob, err := read(path, check, fit)
 	if err != nil {
 		logf("channels: %s: a picture of the answer on this computer was not sent: %v", id, err)
 		return channel.Blob{}, false

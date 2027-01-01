@@ -537,15 +537,13 @@ func TestCodexCardsOfJoinedThreads(t *testing.T) {
 	if cards := n.codexCardsNow(context.Background(), ""); len(cards) != 2 {
 		t.Fatalf("to begin with: %+v", cards) // the async and the overlay question (an overlay hides any approval)
 	}
-	n.codices = newCodexRegistry()
+	resetCodexPool(n)
 	home := canonicalCodexHome(filepath.Join(n.home, ".codex"), n.home)
-	n.codices.config.LegacyHome = home // the default home keeps the thread ids as they are
-	if id := n.registerCodex(home, cxID, ""); id != cxID {
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: home}) // the default home keeps the thread ids as they are
+	if id := n.codexPool.Register(home, cxID, ""); id != cxID {
 		t.Fatalf("registered as %q", id)
 	}
-	remote := &codexRemote{n: n, spec: proto.CodexServer{ID: "daemon", Home: home}, ready: true,
-		threads: map[string]remoteThread{cxID: {id: cxID, publicID: cxID, joined: true}}}
-	n.codices.remotes = map[string]*codexRemote{"daemon": remote}
+	remote := fixtureOwner(t, n, home, "daemon", cxID, true)
 	f.reset()
 	cards := n.codexCardsNow(context.Background(), "")
 	if len(cards) != 1 || cards[0].ask == nil || !cards[0].ask.Async {
@@ -554,14 +552,17 @@ func TestCodexCardsOfJoinedThreads(t *testing.T) {
 	if len(f.trace("pane.read")) != 0 {
 		t.Errorf("a joined thread's screen was read: %v", f.trace("pane.read"))
 	}
-	if route, _ := n.codexRoute(cxID); route != codexdaemon.RouteAppServer {
+	if route, _ := n.codexPool.Route(cxID, n.state, n.codexArgv); route != codexdaemon.RouteAppServer {
 		t.Errorf("route %q", route)
 	}
-	remote.threads[cxID] = remoteThread{id: cxID, publicID: cxID}
+	n.codexPool.ForgetJoin(cxID)
+	fixtureDisconnect(remote)
+	waitFor(t, "old daemon disconnected", func() bool { return fixtureRemote(n, "daemon") == nil })
+	fixtureOwner(t, n, home, "daemon", cxID, false)
 	if cards := n.codexCardsNow(context.Background(), ""); len(cards) != 2 {
 		t.Errorf("seen on an app-server but not joined: %+v", cards)
 	}
-	if route, note := n.codexRoute(cxID); route != codexdaemon.RouteTerminal || note == "" {
+	if route, note := n.codexPool.Route(cxID, n.state, n.codexArgv); route != codexdaemon.RouteTerminal || note == "" {
 		t.Errorf("route %q %q", route, note)
 	}
 }

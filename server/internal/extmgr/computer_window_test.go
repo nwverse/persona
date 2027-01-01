@@ -77,15 +77,6 @@ func TestPickWindowWithinOneProcess(t *testing.T) {
 	}
 }
 
-func TestStepTargets(t *testing.T) {
-	steps := json.RawMessage(`[{"click": {"app": "Example Browser", "role": "button", "name": "Go"}},
-		{"tool": "type_text", "args": {"app": "example browser", "text": "x"}}, {"launch_app": {"name": "Calculator"}},
-		{"press_key": {"key": "return"}, "expect": [{"app": "Mail", "text": "Sent"}]}, {"tool": "click", "args": {"app": "Notes"}}]`)
-	if got := strings.Join(stepTargets(steps), ","); got != "Example Browser,Notes" {
-		t.Fatalf("each step's own target, case aside, not what launch_app opens or a check: %s", got)
-	}
-}
-
 // Through the tools (#7591): an app with two processes is not guessed at; pid and window_id choose, stand for their
 // app in the checks, and go to run_steps as its default window.
 func TestComputerToolsWithSeveralProcesses(t *testing.T) {

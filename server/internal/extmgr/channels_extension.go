@@ -52,6 +52,10 @@ func (h *Manager) channelProgram(id string) channelcall.Program {
 			return err
 		}
 		if rule := h.successorRule(); rule.Matches("channel", id) {
+			if !h.bots.admission.TryRLock() {
+				return errBotSettingsUnread
+			}
+			defer h.bots.admission.RUnlock()
 			gen, err := hp.botOwner.Dispatch(ctx, h.store, rule, id, pc.extension.Record.ID, h.extensions.reg, hp.proc)
 			if err != nil {
 				return err
@@ -115,6 +119,10 @@ func (h *Manager) extensionChannelCall(ctx context.Context, extensionID, method 
 	rule, generation := h.successorRule(), int64(0)
 	reserved := rule.Matches("channel", id)
 	if reserved {
+		if !h.bots.admission.TryRLock() {
+			return nil, errBotSettingsUnread
+		}
+		defer h.bots.admission.RUnlock()
 		// Only the program running now speaks for the owner, as the owner it was started under.
 		if hp := h.extensions.runtimeAt(p.Record.ID); hp != nil && hp.proc != nil && hp.proc.OwnsInvocation(ctx) {
 			generation = hp.botOwner.Generation(host.InvocationRun(ctx))

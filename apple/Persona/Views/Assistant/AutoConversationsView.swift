@@ -1,5 +1,6 @@
 import PersonaAssistant
 import PersonaKit
+import PersonaWire
 import SwiftUI
 
 /// Which All Chats the sidebar opens: filtered to one source of Auto Chats (`AutoConversationSource.id`), or all (nil).

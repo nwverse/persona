@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/tmux"
 )
 
 // Pure Subscriptions / Watch urgency and NextChange white-box tests moved to
@@ -65,7 +67,7 @@ func TestHostDue(t *testing.T) {
 }
 
 func TestHostsWithoutWatchers(t *testing.T) {
-	n := &Node{hosts: host.NewRegistry(newTmuxHost())}
+	n := &Node{hosts: host.NewRegistry(termhost.NewTmuxHost(tmux.Client{}))}
 	now := time.Now()
 	if !n.hostDue(host.Orca, now, false) || n.hostDue(host.Tmux, now, false) {
 		t.Fatal("poll inventory hosts only")

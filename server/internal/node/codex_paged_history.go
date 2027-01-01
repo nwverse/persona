@@ -3,9 +3,11 @@ package node
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"os/exec"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 )
@@ -66,8 +68,8 @@ func codexPaginatedThreadsMode(home string, fresh bool) map[string]appdb.Thread 
 	return rows
 }
 
-func codexPaginatedThreadOf(src codexSource) (appdb.Thread, bool) {
-	t, ok := codexPaginatedThreads(src.home)[src.thread]
+func codexPaginatedThreadOf(src codexdaemon.Source) (appdb.Thread, bool) {
+	t, ok := codexPaginatedThreads(src.Home())[src.Thread()]
 	return t, ok
 }
 

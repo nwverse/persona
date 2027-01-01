@@ -1,9 +1,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-
 	"bytes"
 	"cmp"
 	"context"
@@ -20,11 +17,13 @@ import (
 	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/agyswarm"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -138,7 +137,7 @@ func (n *Node) paneFSMDeps() agy.PaneFSMDeps {
 		WatchAgy: func(ctx context.Context, id, pane, fixedConv string, since int, clientHistory string) {
 			n.watchAgy(rpc.ConnContext(ctx), id, pane, fixedConv, since, clientHistory)
 		},
-		OKResult: okResult,
+		OKResult: runtimeextras.OKResult,
 
 		MediaImage: func(media agyMedia, brain *os.Root) (*proto.Image, error) {
 			return agytranscript.MediaImage(media, brain, localpath.OpenNoBlock, localpath.OpenNoBlockInRoot)
@@ -330,14 +329,14 @@ func (n *Node) agySubagentCall(ctx context.Context, method, id string, raw json.
 			n.mu.Unlock()
 			if isAgyWatch {
 				n.unwatch(id)
-				return okResult(nil), nil, true
+				return runtimeextras.OKResult(nil), nil, true
 			}
 		}
 		return nil, nil, false
 	}
 	if method == "session.unwatch" {
 		n.unwatch(id)
-		return okResult(nil), nil, true
+		return runtimeextras.OKResult(nil), nil, true
 	}
 	switch method {
 	case "session.info", proto.MethodSessionSwarm, "session.items", "session.item", "session.image", "session.visualization", "session.watch", proto.MethodSessionInputPreviews, proto.MethodSessionItemsWindow:
@@ -366,7 +365,7 @@ func (n *Node) agyPaneCall(ctx context.Context, method, id, pane string, raw jso
 	switch method {
 	case "session.unwatch":
 		n.unwatch(id)
-		return okResult(nil), nil, true
+		return runtimeextras.OKResult(nil), nil, true
 	case "session.info":
 		return n.agyPaneSessionInfo(id, pane), nil, true
 	case proto.MethodSessionSwarm:

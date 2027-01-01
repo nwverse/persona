@@ -152,6 +152,8 @@ ci_run_step() {
                     for idx in range(1, 7):
                         self.assertEqual(where[f"Windows node vet ({idx}/6)"], f"build-windows-vet-{idx}")
                     self.assertEqual(where["Server programs with build-tags.txt"], "build-tags")
+                    self.assertEqual(where["Tunnel tests with build-tags.txt"], "build-tags")
+                    self.assertEqual(where["Server programs with build-tags.txt (darwin/arm64)"], "build-tags-darwin")
                     self.assertEqual(where["Core-only sample extension"], "build-core-sample")
                     self.assertEqual(where["Scheduled job sample"], "build-schedule-sample")
                     self.assertEqual(where["N-1 compatibility"], "build-n1")

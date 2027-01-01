@@ -25,9 +25,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
@@ -217,6 +220,11 @@ func nodeTestMain(m *testing.M) int {
 	// Nor the user's Codex catalog: a model recovery on a Codex list runs no `codex debug models` (a test that wants
 	// windows gives its own, assistant_fallback_window.go).
 	codexDebugModels = func(context.Context, *Node, string) ([]byte, error) { return nil, errors.New("no codex in tests") }
+	// A list refresh can outlive the fake bus. Never start an installed app-server
+	// against a fixture home in the background. Model tests supply their own catalog.
+	desktopCatalog = codexdesktop.NewCatalog(func(ctx context.Context, home string) (map[string]agentexec.CodexModelEfforts, error) {
+		return codexdesktop.ReadAppModels(ctx, home, func() (string, error) { return "", errors.New("no desktop CLI in tests") })
+	})
 	// Codex app-server usage probes are opt-in per Node (WithCodexUsageCLI); zero and New fixtures stay disconnected.
 	claudeUsageCommand = func(context.Context, string, []string, []string, bool) (*exec.Cmd, error) {
 		return nil, errors.New("no claude in tests")
@@ -928,7 +936,7 @@ func TestOrcaPromptSubmitFails(t *testing.T) {
 		})
 		_, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "hello"})
 		var re *rpc.Error
-		if !errors.As(err, &re) || !maybeDelivered(err) {
+		if !errors.As(err, &re) || !sessionexec.MaybeDelivered(err) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -962,7 +970,7 @@ func TestNotRunningOnAnEngineWithoutResume(t *testing.T) {
 	st.Launcher = "claude-gpt"
 	recordtest.Set(n.state, sidA, st)
 	_, err = request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "hello"})
-	if code, _ := refusalOf(t, err); code != agentStopped {
+	if code, _ := refusalOf(t, err); code != proto.CodeAgentStopped {
 		t.Fatalf("a message to a stopped agent: %v", err)
 	}
 	starts := orcaTypedStarts(o)
@@ -980,7 +988,7 @@ func TestNotRunningOnAnEngineWithoutResume(t *testing.T) {
 	recordtest.Set(n.state, cx, recordtest.Row{Launcher: "codex", Cwd: orcaCwd})
 	o.Reset()
 	_, err = request(t, n, "session.send", map[string]any{"session_id": cx, "text": "hello"})
-	if code, _ := refusalOf(t, err); code != agentStopped {
+	if code, _ := refusalOf(t, err); code != proto.CodeAgentStopped {
 		t.Fatalf("codex: %v", err)
 	}
 	if c := o.Trace("terminal.create", "terminal.send"); len(c) != 0 {

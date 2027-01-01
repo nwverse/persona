@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -265,7 +266,7 @@ func TestAssistantRuntimeInterjectPreemption(t *testing.T) {
 
 		send := func(text string) bool {
 			t.Helper()
-			ctx, queued := withSendQueued(sessionassistant.WithInterject(context.Background(), true))
+			ctx, queued := sessionexec.WithQueuedFlag(sessionassistant.WithInterject(context.Background(), true))
 			if _, err := n.sendRuntimeInput(ctx, bound(n, id), conn, id, cwd, agyAgent, text, nil, proto.ModeDefault, true, false, false, "", false, nil, 0); err != nil {
 				t.Fatalf("sendRuntimeInput: %v", err)
 			}

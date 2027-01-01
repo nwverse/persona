@@ -119,7 +119,7 @@ fn context_prefix(text: &str) -> Option<(&'static str, &str)> {
     None
 }
 
-fn find_balanced_context_end(text: &str) -> Option<(usize, usize)> {
+pub(crate) fn find_balanced_context_end(text: &str) -> Option<(usize, usize)> {
     let mut depth: isize = 1;
     let mut best_depth: isize = isize::MAX;
     let mut best_close: Option<(usize, usize)> = None;

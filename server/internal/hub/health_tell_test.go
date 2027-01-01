@@ -85,7 +85,7 @@ func TestHealthTellOnceSurvivesHubRestart(t *testing.T) {
 		h.store = store
 		pipeNode(t, h, "box", func(context.Context) error { typed.Add(1); return nil })
 		p := assistantwire.DeviceCall{Device: "box", Method: assistantwire.DeviceSessionSendOnce, Params: json.RawMessage(`{"session_id":"health-chat","text":"private sentence","client_msg_id":"health-tell:tell_replayed"}`)}
-		if res, handled, err := h.channelsDeviceCall(t.Context(), h.byID["box"], p); err != nil || !handled || string(res) != want {
+		if res, handled, err := h.channelsDeviceCall(t.Context(), h.reg().MachineByID("box"), p); err != nil || !handled || string(res) != want {
 			t.Fatalf("once call: %s %v %v, want %s", res, handled, err, want)
 		}
 	}

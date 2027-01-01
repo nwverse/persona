@@ -52,9 +52,9 @@ func historyNode(t *testing.T, h *Hub, id string, answer func(method string, par
 			}
 		}
 	})
-	h.fleet.mu.Lock()
-	h.machines, h.byID[id] = append(h.machines, m), m
-	h.fleet.mu.Unlock()
+
+	h.reg().AddRosterMachine(id, m)
+
 	return m, func() []string {
 		mu.Lock()
 		defer mu.Unlock()
@@ -169,7 +169,7 @@ func TestSessionsHistoryMergesMachinesPageByPage(t *testing.T) {
 		return nil, fmt.Errorf("unknown method %s", method)
 	})
 	off := newMachine(h, MachineConfig{ID: "md", Name: "md", Kind: "local"}) // no node connected
-	h.machines, h.byID["md"] = append(h.machines, off), off
+	h.reg().AddRosterMachine("md", off)
 	srv := httptest.NewServer(h.routes())
 	t.Cleanup(srv.Close)
 

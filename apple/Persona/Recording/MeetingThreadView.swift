@@ -1,5 +1,6 @@
 #if os(iOS)
 import PersonaKit
+import PersonaWire
 import SwiftUI
 
 /// The meeting page's one thread (#3862, docs/assistant/meeting-minutes.md「One thread」). While the meeting records: the

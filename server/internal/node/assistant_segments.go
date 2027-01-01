@@ -8,7 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/node/steerrest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -166,7 +166,7 @@ func (n *Node) SegmentRuntime(id string) nodeassistant.W122SegmentRuntimeState {
 		return nodeassistant.W122SegmentRuntimeState{}
 	}
 	row, listed := h.row(id)
-	turn, background, settled := false, false, func(_, status string) (string, bool) { return status, steerrest.AtRest(status) }
+	turn, background, settled := false, false, func(_, status string) (string, bool) { return status, sessionexec.AtRest(status) }
 	if r, ok := n.cli(h.agent()).(segmentRuntime); ok {
 		turn, background = r.segmentWork(h, id)
 		settled = r.segmentSettled

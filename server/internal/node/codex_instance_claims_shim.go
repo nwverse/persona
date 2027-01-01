@@ -1,7 +1,6 @@
 package node
 
 import (
-	"context"
 	"slices"
 	"strings"
 	"time"
@@ -198,95 +197,10 @@ func (n *Node) codexClaimant(s proto.CodexServer, claims []heldCodexClaim) strin
 	return ""
 }
 
-// attachCodexServers keeps a connection to each of servers that no runtime claims (ensureCodexRemote) and none to one a
-// runtime does. servers is the whole inventory: an instance that left it is no longer noted as claimed, and is logged
-// as claimed again if it comes back while a runtime still claims it.
-func (n *Node) attachCodexServers(ctx context.Context, servers []proto.CodexServer) {
-	r := n.codices
-	if r == nil {
-		return
-	}
-	r.attach.Lock()
-	defer r.attach.Unlock()
+func (n *Node) CodexClaims() func(proto.CodexServer) string {
 	claims := n.resolveCodexClaims(n.runtimes.heldCodexClaims())
-	for _, s := range servers {
-		if by := n.codexClaimant(s, claims); by != "" {
-			n.leaveClaimedCodex(s, by)
-			continue
-		}
-		n.codexClaimEnded(s)
-		n.ensureCodexRemote(ctx, s)
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for id := range r.claimed {
-		if !slices.ContainsFunc(servers, func(s proto.CodexServer) bool { return s.ID == id }) {
-			delete(r.claimed, id)
-		}
-	}
+	return func(s proto.CodexServer) string { return n.codexClaimant(s, claims) }
 }
 
-// releaseClaimedCodex closes the connections to the instances a runtime claims now, as runCodex's next round would, up
-// to 5 s later: a runtime just said hello with claims, and from its answer on the node calls nothing on them. The
-// instances it has no connection to are left to that round.
-func (n *Node) releaseClaimedCodex() {
-	r := n.codices
-	if r == nil {
-		return
-	}
-	r.attach.Lock()
-	defer r.attach.Unlock()
-	claims := n.resolveCodexClaims(n.runtimes.heldCodexClaims())
-	if len(claims) == 0 {
-		return
-	}
-	r.mu.Lock()
-	connected := make([]proto.CodexServer, 0, len(r.remotes))
-	for _, c := range r.remotes {
-		connected = append(connected, c.spec)
-	}
-	r.mu.Unlock()
-	for _, s := range connected {
-		if by := n.codexClaimant(s, claims); by != "" {
-			n.leaveClaimedCodex(s, by)
-		}
-	}
-}
-
-// leaveClaimedCodex: runtime by claims instance s. Its connection, if there is one, closes, and its threads leave the
-// list with it as when the app-server goes away; its backoff is forgotten, so it is dialled at once when the claim
-// ends. Callers hold codices.attach.
-func (n *Node) leaveClaimedCodex(s proto.CodexServer, by string) {
-	r := n.codices
-	r.mu.Lock()
-	c := r.remotes[s.ID]
-	if c != nil {
-		c.queues.Retire()
-	}
-	delete(r.remotes, s.ID) // c's run no longer counts its end as a failed attempt (codex_backoff.go)
-	r.retryBook.Forget(s.ID)
-	was := r.claimed[s.ID]
-	if r.claimed == nil {
-		r.claimed = map[string]string{}
-	}
-	r.claimed[s.ID] = by
-	r.mu.Unlock()
-	if c != nil {
-		c.close()
-	}
-	if was != by {
-		n.logf("codex %s: runtime %s serves it and claims it (codex_claims); not attaching while the claim holds", s.ID, by)
-	}
-}
-
-// codexClaimEnded: no runtime claims instance s now; the log says so if one did. Callers hold codices.attach.
-func (n *Node) codexClaimEnded(s proto.CodexServer) {
-	r := n.codices
-	r.mu.Lock()
-	by, was := r.claimed[s.ID]
-	delete(r.claimed, s.ID)
-	r.mu.Unlock()
-	if was {
-		n.logf("codex %s: runtime %s no longer claims it; attaching again", s.ID, by)
-	}
-}
+// releaseClaimedCodex is the runtime hello barrier. Claims are read inside the pool's attachment lock.
+func (n *Node) releaseClaimedCodex() { n.codexPool.ReleaseClaimed() }

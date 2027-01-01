@@ -217,6 +217,19 @@ func StripWinExtendedPath(p string) string {
 	return p
 }
 
+// FolderKey normalizes a project folder for comparison: Windows paths do not
+// tell case apart, and the verbatim prefix is stripped before the key is taken.
+func FolderKey(p string) string {
+	p = StripWinExtendedPath(p)
+	if p != "" {
+		p = filepath.Clean(p)
+	}
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(p)
+	}
+	return p
+}
+
 func SplitPath(p string) []string {
 	return strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == filepath.Separator })
 }

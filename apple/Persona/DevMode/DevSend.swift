@@ -1,4 +1,5 @@
 #if os(iOS)
+import PersonaWire
 import SwiftUI
 
 /// Send to Agent (Settings › About › Export Diagnostics, #9460, docs/operations/developing-persona.md "Send to Agent"):

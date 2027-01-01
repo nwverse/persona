@@ -58,13 +58,17 @@ type RuntimeDispatchCtx struct {
 	hasDesktopRev bool
 }
 
-func (d RuntimeDispatchCtx) Gen() uint64         { return d.gen }
-func (d RuntimeDispatchCtx) HasGen() bool        { return d.hasGen }
-func (d RuntimeDispatchCtx) Leased() bool        { return d.leased }
-func (d RuntimeDispatchCtx) LiveHandover() bool  { return d.liveHandover }
-func (d RuntimeDispatchCtx) Handover() bool      { return d.handover }
-func (d RuntimeDispatchCtx) HandoverFrom() any   { return d.handoverFrom }
-func (d RuntimeDispatchCtx) DesktopRev() uint64  { return d.desktopRev }
+func (d RuntimeDispatchCtx) Gen() uint64 { return d.gen }
+
+func (d RuntimeDispatchCtx) HasGen() bool { return d.hasGen }
+func (d RuntimeDispatchCtx) Leased() bool { return d.leased }
+
+func (d RuntimeDispatchCtx) LiveHandover() bool { return d.liveHandover }
+func (d RuntimeDispatchCtx) Handover() bool     { return d.handover }
+
+func (d RuntimeDispatchCtx) HandoverFrom() any  { return d.handoverFrom }
+func (d RuntimeDispatchCtx) DesktopRev() uint64 { return d.desktopRev }
+
 func (d RuntimeDispatchCtx) HasDesktopRev() bool { return d.hasDesktopRev }
 
 // WithRuntimeDispatchCtx binds generation and lease provenance to ctx.
@@ -505,7 +509,7 @@ func BuildRuntimeSessionInfo(sessionID, agent string, stopCause proto.StopCause,
 }
 
 // ValidateRuntimeModesCaps checks static capability, orchestrator, and mode-syntax rules for session.modes.
-func ValidateRuntimeModesCaps(capsModes, capsModel bool, label string, orchestrator bool, subagentSep, sessionID, model, permMode, effort string, orch *proto.OrchestratorConfig, validModes func(string, string) error, unsupportedOp func() error, unsupported func(string, string) error, modesUnsupported func() error, refusalFn func(string, string, map[string]any) error) error {
+func ValidateRuntimeModesCaps(capsModes, capsModel bool, label string, orchestrator bool, subagentSep, sessionID, model, permMode, effort string, orch *proto.OrchestratorConfig, validModes func(string, string) error, unsupportedOp func() error, unsupported func(string, string) error, modesUnsupported func() error) error {
 	if !capsModes {
 		return modesUnsupported()
 	}
@@ -515,19 +519,19 @@ func ValidateRuntimeModesCaps(capsModes, capsModel bool, label string, orchestra
 	if !orch.Empty() && !orchestrator {
 		return unsupported(label, "Orchestrator")
 	}
-	if err := ValidateRuntimeOrchestratorModel(model, orch, refusalFn); err != nil {
+	if err := ValidateRuntimeOrchestratorModel(model, orch); err != nil {
 		return err
 	}
 	return validModes(permMode, effort)
 }
 
 // ValidateRuntimeOrchestratorModel checks role IDs and any explicit base model.
-func ValidateRuntimeOrchestratorModel(model string, orch *proto.OrchestratorConfig, refusalFn func(string, string, map[string]any) error) error {
+func ValidateRuntimeOrchestratorModel(model string, orch *proto.OrchestratorConfig) error {
 	if err := orch.Validate(); err != nil {
-		return refusalFn("invalid_orchestrator_model", err.Error(), nil)
+		return sessionexec.Refusal("invalid_orchestrator_model", err.Error(), nil)
 	}
 	if !orch.Empty() && model != "" && !proto.IsOrchestratorModelID(model) {
-		return refusalFn("orchestrator_requires_orchestrator_model", "Orchestrator planner and executor settings require an Orchestrator model", nil)
+		return sessionexec.Refusal("orchestrator_requires_orchestrator_model", "Orchestrator planner and executor settings require an Orchestrator model", nil)
 	}
 	return nil
 }

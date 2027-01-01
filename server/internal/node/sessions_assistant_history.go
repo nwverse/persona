@@ -111,7 +111,7 @@ func (n *Node) claudeAssistantHistory(ctx context.Context, q historywire.Query, 
 // codexAssistantHistory lists Codex assistant rollouts resolved from node state (including archived_sessions).
 func (n *Node) codexAssistantHistory(ctx context.Context, q historywire.Query, ownedOnly bool) ([]sessionhistory.Item[historywire.Row], historywire.SourceState, error) {
 	state := historywire.SourceState{Source: historywire.SourceCodex, Honored: true, Complete: true}
-	if n.state == nil || n.codices == nil {
+	if n.state == nil || n.codexPool == nil {
 		return nil, state, ctx.Err()
 	}
 	cwds, keep, pass := n.state.CodexAssistantCwds(), n.listPolicy.KeepSnapshot(), newListRound()
@@ -131,14 +131,15 @@ func (n *Node) codexAssistantHistory(ctx context.Context, q historywire.Query, o
 			continue
 		}
 		src, ok := n.codexAssistantResumeSource(id, pass.rolloutFacts())
-		if !ok || src.path == "" {
+		if !ok || src.Path() == "" {
 			continue
 		}
-		st, err := pass.files().stat(src.path)
+		path := src.Path() // the resolved rollout, which may live under archived_sessions
+		st, err := pass.files().stat(path)
 		if err != nil || !st.Mode().IsRegular() || (!q.Since.IsZero() && st.ModTime().Before(q.Since.Truncate(time.Millisecond))) {
 			continue
 		}
-		cands = append(cands, cand{id, cwd, src.path, src.home, src.thread, st, filepath.Base(filepath.Dir(src.path)) == "archived_sessions"})
+		cands = append(cands, cand{id, cwd, path, src.Home(), src.Thread(), st, filepath.Base(filepath.Dir(path)) == "archived_sessions"})
 	}
 	out, err := historyread.CollectBounded(ctx, cands, 0, func(c cand) (item sessionhistory.Item[historywire.Row], ok bool) {
 		m := n.metaQuick(c.path, c.st)

@@ -1,5 +1,6 @@
 import Foundation
 @testable import Persona
+import PersonaWire
 import Testing
 
 /// New Chat's check (#2189): a miss is written only when no new-conversation page appeared within the grace, with labels

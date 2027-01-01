@@ -64,7 +64,7 @@ func (h *Hub) readPins(ctx context.Context) (Pins, bool) {
 // muted reports whether pushes about this session are off (the agent or its space is muted).
 func (h *Hub) muted(machineID, sessionID string) bool {
 	space := ""
-	if m := h.localMachine(machineID); m != nil {
+	if m := h.reg().MachineByID(machineID); m != nil {
 		if s, ok := m.session(sessionID); ok {
 			space = s.SpaceName
 		}

@@ -351,17 +351,10 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			return nil, err
 		}
 	}
-	// Waiting cards may have changed, or gained a conflicting association, since planning.
-	if repoConflicts, _, repoErr := s.checkPlanRepositoryDuplicatesAll(ctx, p.Tasks, opts.excluded, s.autonomousOrchestration(ctx)); repoErr != nil {
-		return nil, planInvalid{repoErr}
-	} else if len(repoConflicts) > 0 {
-		if s.tasks.overlaps.Publish(p.ID, s.tasks.overlaps.Basis(), s.planConflictsToOverlaps(ctx, repoConflicts)) {
-			s.tasks.planBook.Republish(ctx, s.store(), id, func(row db.TaskPlanRow) { s.publishTaskPlan(ctx, planFromRow(row)) })
-		}
-		return nil, planInvalid{&planOverlapConflictsError{
-			plan:      s.planWithSpace(ctx, p),
-			conflicts: repoConflicts,
-		}}
+	// Waiting cards may have gained a shared repository link since planning; that stays a receipt hint, while
+	// unsafe URL input still fails validation.
+	if _, err := s.checkPlanRepositoryDuplicateWarnings(ctx, p.Tasks, opts.excluded); err != nil {
+		return nil, planInvalid{err}
 	}
 	// Recheck every explicit target before the plan changes state or any to-do/session is created.
 	for i := range p.Tasks {
@@ -920,7 +913,7 @@ func (s *Service) heldByStart(ctx context.Context, t Todo, taking bool) error {
 	if p, i, err := s.currentPlanAssignment(ctx, t); err == nil {
 		pt, r := p.Tasks[i], cmp.Or(p.Tasks[i].Start, &StartRemedy{})
 		why = startfailure.PlanRefusal(inFlight, pt.RequestGate != "" || s.planRequestGate(pt) != "", idle && pt.startAttempt != nil, idle && pt.reconnectQueued(),
-			t.Supervision != nil && r.State == remedying && (!r.Until.IsZero() || t.FailedStart()), pt.Queue != nil, r.Attempt, startRemedyRetries)
+			t.Supervision != nil && r.State == remedying && (!r.Until.IsZero() || t.FailedStart()), pt.Queue != nil)
 	} else if idle && !errors.Is(err, errTaskNotInPlan) {
 		return err
 	}

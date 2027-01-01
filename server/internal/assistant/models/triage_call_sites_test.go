@@ -14,8 +14,8 @@ import (
 )
 
 // triageCallSites are where each of Sorting's operations calls its model: the file (relative to this package), the
-// function, and the purpose argument it must pass. The Inbox's call sites are in the assistant root package, whose
-// tests may not grow (archguard's TestAssistantRootOnlyShrinks), so this reads their source; what a purpose's calls
+// function, and the purpose argument it must pass. The Inbox's call sites are read from their current files instead
+// of importing the assistant root, whose tests may not grow (archguard's TestAssistantRootOnlyShrinks); what a purpose's calls
 // are counted under is TestTriageOperationsFollowSortingAndAreCountedOnTheirOwn's, and Agent naming's own call is run
 // in its package (TestAgentNamingCountedUnderItsOwnPurpose).
 var triageCallSites = []struct{ file, fn, purpose string }{
@@ -23,13 +23,13 @@ var triageCallSites = []struct{ file, fn, purpose string }{
 	{"../inbox_group.go", "askGroup", assistantwire.PurposeInboxTriageGroup},
 	{"../inbox_settle.go", "askSettledVerdict", assistantwire.PurposeInboxTriageRecheck},
 	{"../inbox_owner_response.go", "classifyOwnerPromise", assistantwire.PurposeInboxTriagePromise},
-	{"../inbox_merge.go", "rewriteMergedTitle", assistantwire.PurposeInboxTriageTitle},
+	{"../inbox/assist/filing.go", "RewriteMergedTitle", assistantwire.PurposeInboxTriageTitle},
 	{"../inbox_external_worker.go", "askExternalInboxTriage", assistantwire.PurposeInboxTriageRoute},
 	{"../agentnaming/agent_naming.go", "NameFromDialogue", assistantwire.PurposeAgentNaming},
 }
 
 // modelCallers take the purpose at the given argument.
-var modelCallers = map[string]int{"inboxModelJSON": 1, "inboxModelComplete": 1, "PurposeModel": 0, "PurposeModelFor": 0}
+var modelCallers = map[string]int{"inboxModelJSON": 1, "inboxModelComplete": 1, "Ask": 1, "PurposeModel": 0, "PurposeModelFor": 0}
 
 // wireConstants maps assistantwire's constant names to their values (assistantwire.PurposeInboxTriageItem → its id).
 func wireConstants(t *testing.T, fset *token.FileSet) map[string]string {

@@ -16,7 +16,9 @@ import (
 	"github.com/nwverse/persona/server/internal/node/clipshare"
 	"github.com/nwverse/persona/server/internal/node/machineops"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -217,19 +219,20 @@ func wireError(err error) string {
 
 func TestBindSessionAdmission(t *testing.T) {
 	n, _, _, _ := setNode(t)
-	seedAlias(n, "old", "current", "")
+	const current = "abcde000-1111-4222-8000-000000000010"
+	seedAlias(n, "old", current, "")
 	n.execution().Routes().NotePrefix("manager")
-	n.execution().Routes().Advance("current", proto.SessionRouteRef{Kind: proto.SessionRouteTerminal, ID: "pane"}, "manager:5")
+	n.execution().Routes().Advance(current, proto.SessionRouteRef{Kind: proto.SessionRouteTerminal, ID: "pane"}, "manager:5")
 	type input struct {
 		Value int64 `json:"value"`
 	}
 	calls := 0
 	BindSession(n.methods(), "session.planted", func(ctx context.Context, a Admission, p input) (int64, error) {
 		calls++
-		if a.SessionID() != "current" {
+		if a.SessionID() != current {
 			t.Errorf("admitted %q", a.SessionID())
 		}
-		if route, ok := sessionRouteFrom(ctx); !ok || route.ID != "pane" {
+		if route, ok := sessionexec.RouteFrom(ctx); !ok || route.ID != "pane" {
 			t.Errorf("missing route: %+v", route)
 		}
 		return p.Value, nil
@@ -242,12 +245,12 @@ func TestBindSessionAdmission(t *testing.T) {
 		_, err := n.handle(t.Context(), "session.planted", json.RawMessage(strings.Replace(string(raw), "manager:5", epoch, 1)))
 		assertStaleRouteNone(t, err)
 	}
-	n.codices = newCodexRegistry()
-	n.codices.config.BlockedIDs = []string{"current"}
-	if _, err := n.handle(t.Context(), "session.planted", raw); rpcCode(err) != "identity_conflict" {
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{BlockedIDs: []string{current}})
+	if _, err := n.handle(t.Context(), "session.planted", raw); runtimeextras.RPCCode(err) != "identity_conflict" {
 		t.Fatalf("blocked alias: %v", err)
 	}
-	n.codices.config.BlockedIDs = nil
+	resetCodexPool(n)
 	got, err := n.handle(t.Context(), "session.planted", raw)
 	if err != nil || got != int64(9007199254740993) || calls != 1 {
 		t.Fatalf("got %v, %v after %d calls", got, err, calls)

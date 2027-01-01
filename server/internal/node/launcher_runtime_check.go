@@ -61,7 +61,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 			return isolated.CheckRun(ctx, name, model, prompts.RenderLauncherCheck())
 		}
 	}
-	if argv, ok := n.codexArgv(name); ok && n.codexOnSharedDaemon(argv) {
+	if argv, ok := n.codexArgv(name); ok && codexdaemon.UsesSharedDaemon(argv, n.bin) {
 		// codex exec runs in its own process and passes while a start, which joins the shared daemon, cannot.
 		if err := codexdaemon.SocketGone(n.codexHome(), nil); err != nil {
 			return proto.LauncherCheck{Agent: "codex", Error: err.Error()}

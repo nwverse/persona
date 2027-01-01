@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 import SwiftUI
 
 /// A message to land on once its chat is open (a hub link's `?at=`, #2696): taken by that chat's view.

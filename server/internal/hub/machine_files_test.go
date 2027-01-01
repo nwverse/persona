@@ -282,7 +282,7 @@ func machineFilesFixture(t *testing.T, data []byte) (*http.ServeMux, *machineFil
 	h := newTestHub(t)
 	node := &machineFilesTestNode{data: data}
 	node.m = newMachine(h, MachineConfig{ID: "m1", Name: "devbox"})
-	h.byID["m1"] = node.m
+	h.reg().PutMachine("m1", node.m)
 	node.connect(t)
 	mux := http.NewServeMux()
 	h.machineFileRoutes(mux)

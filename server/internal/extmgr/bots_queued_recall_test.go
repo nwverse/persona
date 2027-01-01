@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/botport"
-
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -123,7 +123,7 @@ func TestBotCanceledSourceSurvivesQueueCleanup(t *testing.T) {
 				t.Error("a locally canceled topic acquired a handed-message recall")
 			}
 			api, set := w.h.botAPI()
-			ref := botMessageReference(api, set.Owner.OpenID, topicChat, "om_canceled")
+			ref := botguard.NewMessageRef(api, set.Owner.OpenID, topicChat, "om_canceled")
 			w.h.bots.mu.Lock()
 			state := w.h.bots.recentMessages[ref]
 			w.h.bots.mu.Unlock()
@@ -145,7 +145,7 @@ func TestBotCanceledSourceHistoryIsBounded(t *testing.T) {
 	unblock()
 	finishBotQueue(t, w)
 	api, set := w.h.botAPI()
-	ref := botMessageReference(api, set.Owner.OpenID, topicChat, "om_canceled")
+	ref := botguard.NewMessageRef(api, set.Owner.OpenID, topicChat, "om_canceled")
 	for i := 0; i < botMsgChatKeep; i++ {
 		w.send(t, groupEvent(fmt.Sprintf("om_completed_%d", i), "ou_me", "ordinary request", topicChat, "omt_example"))
 	}
@@ -711,7 +711,7 @@ func TestLateRecallDuringAPIAwaitBlocksTopicsOffCommand(t *testing.T) {
 
 	w.h.bots.mu.Lock()
 	stillOptedIn := w.h.bots.set.topicChat(topicChat)
-	ref := botMessageReference(w.h.bots.link.Client(), w.h.bots.set.Owner.OpenID, topicChat, "om_late_topics_off")
+	ref := botguard.NewMessageRef(w.h.bots.link.Client(), w.h.bots.set.Owner.OpenID, topicChat, "om_late_topics_off")
 	state := w.h.bots.recentMessages[ref]
 	w.h.bots.mu.Unlock()
 	if !stillOptedIn {

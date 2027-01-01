@@ -230,7 +230,7 @@ func TestBusHello(t *testing.T) {
 			// the finished push's timings: the manager's to apply (fleet_push.go there)
 			Notify: assistantwire.NotifyTimings{DoneDelayMS: 60000, LongTurnMS: 60000, BackgroundHoldMS: 7200000}, PersonaView: true, HTMLViews: true,
 			SecretHandoffGate: true, ArchivedApart: true, // hand-off approval; archived rows apart (#6836)
-			SessionsPatch: true, IncompleteSessions: true, ApprovalMirrors: true, ContextViewPush: true, // display-only copies; visual questions (#24465)
+			SessionsPageBytes: h.busMaxMessage(), SessionsPatch: true, IncompleteSessions: true, ApprovalMirrors: true, ContextViewPush: true, // display-only copies; visual questions (#24465)
 			QuestionBodyPush: true, TodoAnswerDelivery: true, // a recorded answer is pending until its delivery settles (#25416)
 			ModelOverrideWrites: true, ModelSwitchAll: true, UnverifiedP0Held: true, LookBundles: true, TodosTold: true,
 			NotifyOccurrences: true, SlimSnapshot: true, ArchivedPatch: true, CacheInvalidationEvents: true,
@@ -592,7 +592,9 @@ func TestBusEpochAcceptScenarios(t *testing.T) {
 		h.bus.idents = st
 		return st, upgradetest.BusEpochHarness{
 			NewConn: func(id, role, tag string) upgradetest.BusEpochConn {
-				c := &busConn{ctx: t.Context(), ident: db.BusIdentity{ID: id, Role: role, Name: id}, instanceTag: tag, helloed: make(chan struct{})}
+				// A successful hello publishes a live peer to asynchronous manager notifications.
+				peer, _ := testRPCPair(t, nil, nil, nil)
+				c := &busConn{peer: peer, ctx: t.Context(), ident: db.BusIdentity{ID: id, Role: role, Name: id}, instanceTag: tag, helloed: make(chan struct{})}
 				return upgradetest.BusEpochConn{Hello: func(ctx context.Context, raw []byte) error { _, err := h.busRequest(ctx, c, busHello, raw); return err },
 					Replaced: func() bool { h.bus.mu.Lock(); defer h.bus.mu.Unlock(); return c.replaced }, Revoked: c.tokenRevoked.Load, Current: func() bool { return h.busCurrent(c) }, Epoch: c.busEpoch.Load}
 			},

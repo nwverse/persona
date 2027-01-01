@@ -139,24 +139,20 @@ func (h *Hub) machineUIDOf(id wireids.MachineID) devicewire.NodeUID {
 	if h == nil || id == "" {
 		return ""
 	}
-	if m := h.machineByID(string(id)); m != nil {
+	if m := h.reg().MachineByID(string(id)); m != nil {
 		if uid := m.nodeUID(); uid != "" {
 			return uid
 		}
 	}
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		if m.cfg.ID == string(id) {
 			if uid := m.nodeUID(); uid != "" {
 				return uid
 			}
 		}
 	}
-	h.devices.mu.Lock()
-	defer h.devices.mu.Unlock()
-	for _, byMid := range h.devices.reported {
-		if e, ok := byMid[string(id)]; ok && e.Info.MachineUID != "" {
-			return devicewire.NodeUID(e.Info.MachineUID)
-		}
+	if uid := h.reg().ReportedMachineUID(string(id)); uid != "" {
+		return uid
 	}
 	return ""
 }
@@ -173,25 +169,12 @@ func (h *Hub) machinesWithUID(uid devicewire.NodeUID) []wireids.MachineID {
 			out = append(out, id)
 		}
 	}
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		if m.nodeUID() == uid {
 			add(wireids.MachineID(m.cfg.ID))
 		}
 	}
-	h.devices.mu.Lock()
-	for from, to := range h.devices.absorbed {
-		if seen[wireids.MachineID(to)] {
-			add(wireids.MachineID(from))
-		}
-	}
-	for _, byMid := range h.devices.reported {
-		for mid, e := range byMid {
-			if devicewire.NodeUID(e.Info.MachineUID) == uid {
-				add(wireids.MachineID(mid))
-			}
-		}
-	}
-	h.devices.mu.Unlock()
+	h.reg().AbsorbedAndReportedIDs(uid, func(id string) bool { return seen[wireids.MachineID(id)] }, func(id string) { add(wireids.MachineID(id)) })
 	slices.Sort(out)
 	return out
 }
@@ -394,7 +377,7 @@ func (h *Hub) rejectMachine(ctx context.Context, id, actor, action string) error
 	}
 	// Out until the manager has let it go: from ForgetMachineTrust on it has no row, which is a confirmed one.
 	h.setLeaving(id, true)
-	kept, err := h.removeKeptMachine(ctx, id)
+	kept, err := h.reg().RemoveKeptMachine(ctx, id)
 	if !kept && h.cfg != nil && h.cfg.dir != "" {
 		_, err = removeMachineEntry(h.cfg.dir, id)
 	}
@@ -403,8 +386,8 @@ func (h *Hub) rejectMachine(ctx context.Context, id, actor, action string) error
 		return err
 	}
 	if !kept {
-		h.clearKept(ctx, id) // an old record of a manager that kept it (machines_kept.go)
-		h.removeMachineLive(id)
+		h.reg().ClearKept(ctx, id) // an old record of a manager that kept it (machines_kept.go)
+		h.reg().RemoveMachineLive(id)
 	}
 	revoked, err := h.revokeComputer(ctx, id)
 	if err != nil {
@@ -536,7 +519,7 @@ func (h *Hub) machineTrustDeps() httpauth.MachineTrustDeps {
 		IsRevoked:     h.isRevokedID,
 		Confirm:       h.confirmMachine,
 		Reject:        h.rejectMachine,
-		LocalMachine:  func(id string) bool { return h.localMachine(id) != nil },
+		LocalMachine:  func(id string) bool { return h.reg().MachineByID(id) != nil },
 		KnownEntry:    func(id string) bool { return h.knownEntry(id) != nil },
 		ErrNotPending: errNotPending,
 		ErrKeeperAway: errKeeperAway,

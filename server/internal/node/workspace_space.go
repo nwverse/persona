@@ -57,15 +57,15 @@ func spaceLaunchSettings(n *Node) localws.SpaceLaunchSettings {
 
 func init() {
 	nodeRPC(nodeproto.MethodWorkspaceSpacePrepare, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
-		return n.localWorkspace().PrepareSpaceRPC(ctx, localWorkspaceHost{n: n}, raw)
+		return n.localWorkspace().PrepareSpaceRPC(ctx, n.workspaceHost(), raw)
 	})
 	nodeRPC(nodeproto.MethodWorkspaceScratchPrepare, func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
-		return n.localWorkspace().PrepareScratchRPC(ctx, localWorkspaceHost{n: n}, raw)
+		return n.localWorkspace().PrepareScratchRPC(ctx, n.workspaceHost(), raw)
 	})
 	nodeRequest("workspace.resolve", func(n *Node, _ context.Context, raw json.RawMessage) (any, error) {
-		return n.localWorkspace().ResolveWorkspaceRPC(localWorkspaceHost{n: n}, raw)
+		return n.localWorkspace().ResolveWorkspaceRPC(raw)
 	})
 	nodeRequest("workspace.create", func(n *Node, ctx context.Context, raw json.RawMessage) (any, error) {
-		return n.localWorkspace().CreateWorkspaceProjectRPC(ctx, localWorkspaceHost{n: n}, raw)
+		return n.localWorkspace().CreateWorkspaceProjectRPC(ctx, n.workspaceHost(), raw)
 	})
 }

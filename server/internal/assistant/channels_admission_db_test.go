@@ -145,7 +145,7 @@ func TestPluginChannelReplyRecoversLatestAnchorPostgres(t *testing.T) {
 	var calls sync.WaitGroup
 	for _, message := range []string{"request-group-a", "request-group-b"} {
 		calls.Go(func() {
-			args, _ := json.Marshal(map[string]string{"text": message, "anchor": channelroute.AnchorID("examplechat", message), "ref": "final"})
+			args, _ := json.Marshal(map[string]string{"text": message, "anchor": channel.AnchorID("examplechat", message), "ref": "final"})
 			if result := after.mcpCall(t.Context(), "server", "m1", channelroute.ReplyTool, args, true); result.IsError {
 				t.Errorf("reply for %s after restart: %+v", message, result)
 			}

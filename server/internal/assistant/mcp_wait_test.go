@@ -145,7 +145,7 @@ func TestMCPWaitDirectPermissionPublishesApprovalThenComputer(t *testing.T) {
 	ix := proto.Interaction{ID: "ix_direct_permission", MachineID: "mac", SessionID: "session", Kind: proto.IxPermission,
 		ToolName: "todo_delete", Summary: "permission text must not be relayed", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
 	done := make(chan error, 1)
-	go func() { _, err := ft.s.ask(ctx, ix); done <- err }()
+	go func() { _, err := ft.s.Ask(ctx, ix); done <- err }()
 	nextMCPWaitEvent(t, events, "10000000-0000-4000-8000-000000000002", proto.MCPWaitApproval)
 	allow := true
 	waitMCPQuestionAnswer(t, ft, "the direct permission", ix.ID) <- proto.Resolution{Allow: &allow}
@@ -163,7 +163,7 @@ func TestMCPWaitQuestionPublishesAnswerThenComputer(t *testing.T) {
 		ToolName: "ask_user", DecisionClass: proto.DecisionOwnerKnows, Questions: []proto.Question{{Question: "question text must not be relayed"}},
 		CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
 	done := make(chan error, 1)
-	go func() { _, err := ft.s.ask(ctx, ix); done <- err }()
+	go func() { _, err := ft.s.Ask(ctx, ix); done <- err }()
 	nextMCPWaitEvent(t, events, "10000000-0000-4000-8000-000000000003", proto.MCPWaitAnswer)
 	waitMCPQuestionAnswer(t, ft, "the ask_user question", ix.ID) <- proto.Resolution{Answers: map[string]string{ix.Questions[0].Question: "private answer"}}
 	nextMCPWaitEvent(t, events, "10000000-0000-4000-8000-000000000003", proto.MCPWaitComputer)
