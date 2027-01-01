@@ -104,6 +104,7 @@ type idleFleet[T comparable] struct {
 	Source       func(T) IdleSource
 	Activity     func(T) MachineActivity
 	Fleet        func() BusyFleet
+	BuiltinUp    func() bool // the manager that this hub starts is connected and has reported; also true when it starts none
 }
 
 // VerifyIdleOf checks the computers whose manager is asked. Only the final check reserves admission.
@@ -122,11 +123,13 @@ func VerifyIdleOf[T comparable](f IdleFleet[T], asked func(owner string) bool, r
 }
 
 // VerifyRefreshIdle is VerifyIdleOf for the replacement of the front process: it asks only the computers where that
-// cuts something.
+// cuts something. Of the managers, the replacement stops only the one the hub starts itself. Any other runs on with its
+// computers while the hub is away, so one that is not connected holds nothing up, for however long it stays away.
 func VerifyRefreshIdle[T comparable](f IdleFleet[T], reserve bool) error {
-	if !f.DevicesUp() {
-		return IdleRefusal("", "device_roster_unavailable") // what it last reported as offline may not be
+	if !f.BuiltinUp() {
+		return IdleRefusal("", "device_roster_unavailable") // a computer of its that shows offline may not be
 	}
+	f.DevicesUp = f.BuiltinUp
 	machines, fleet := f.Machines, f.Fleet
 	f.Machines = func() []T {
 		return slices.DeleteFunc(machines(), func(m T) bool { return !f.Activity(m).restartCuts() })

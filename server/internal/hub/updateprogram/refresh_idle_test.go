@@ -29,7 +29,8 @@ func TestVerifyRefreshIdleAsksOnlyWhatTheReplacementCuts(t *testing.T) {
 	for name, c := range map[string]struct {
 		computers  []MachineActivity
 		busyNode   bool // the node itself finds work that the session list does not show
-		managerOff bool
+		builtinOff bool
+		carrierOff bool   // the manager that devices_owner names, when that is another one
 		want       string // the refusal's reason, "" for none
 	}{
 		"resident node with a running turn":             {computers: []MachineActivity{computer("box", true, resident, working)}},
@@ -42,7 +43,8 @@ func TestVerifyRefreshIdleAsksOnlyWhatTheReplacementCuts(t *testing.T) {
 		"offline, its last sessions shown as working":   {computers: []MachineActivity{computer("box", false, nil, working)}},
 		"offline while a node is being installed there": {computers: []MachineActivity{installing}, want: BusyMachineRedeploying},
 		"expected back after a restart":                 {computers: []MachineActivity{awaited}, want: BusyConversationTurn},
-		"offline because its manager is away":           {computers: []MachineActivity{computer("box", false, nil, working)}, managerOff: true, want: "device_roster_unavailable"},
+		"the hub's own manager is not back":             {computers: []MachineActivity{computer("box", false, nil, working)}, builtinOff: true, want: "device_roster_unavailable"},
+		"another manager is away":                       {computers: []MachineActivity{computer("box", false, nil, working)}, carrierOff: true},
 		"one of several computers": {computers: []MachineActivity{computer("studio", true, resident, working), computer("gone", false, nil, working),
 			computer("box", true, nil, working)}, want: BusyConversationTurn},
 	} {
@@ -78,7 +80,8 @@ func TestVerifyRefreshIdleAsksOnlyWhatTheReplacementCuts(t *testing.T) {
 				},
 				MissingEntry: func() (string, bool) { return "", false },
 				DevicesOwner: func() string { return "assistant" },
-				DevicesUp:    func() bool { return !c.managerOff },
+				DevicesUp:    func() bool { return !c.carrierOff },
+				BuiltinUp:    func() bool { return !c.builtinOff },
 				Owner:        func(string) string { return "assistant" },
 				Source: func(id string) IdleSource {
 					m := find(id)
@@ -95,7 +98,7 @@ func TestVerifyRefreshIdleAsksOnlyWhatTheReplacementCuts(t *testing.T) {
 				if reason != c.want || err != nil && reason == "" {
 					t.Fatalf("reserve %v: %v, want %q", reserve, err, c.want)
 				}
-				if c.want != "" && !c.managerOff && device != "box" {
+				if c.want != "" && !c.builtinOff && device != "box" {
 					t.Errorf("reserve %v: the refusal names %q", reserve, device)
 				}
 			}

@@ -140,6 +140,6 @@ func (h *Hub) idleFleet() updateprogram.IdleFleet[*Machine] {
 			return updateprogram.NewIdleSource(m.peer, m.connectedAt, m.info, m.owner, m.cfg.ID, m.sessions, cards,
 				m.online, m.listedOnce && !time.Now().Before(m.warmUntil))
 		},
-		Activity: (*Machine).activity, Fleet: h.busyFleet,
+		Activity: (*Machine).activity, Fleet: h.busyFleet, BuiltinUp: func() bool { return !h.cfg.Assistant.StartsBuiltin() || h.devicesUpFor(busAssistant) },
 	}
 }

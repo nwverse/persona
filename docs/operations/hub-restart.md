@@ -152,7 +152,9 @@ The replacement restarts the slot, as a switch does. It ends the connections to 
 | Its node announces `node_resume_v1` | No | Only a resident node does. It keeps its sessions for the next connection, and an update of the node is taken up again |
 | Offline | No | Without a resident node, its node ended with the connection, so nothing there is left to cut |
 | Offline while a node is installed there over ssh | Yes | The restart would stop the installation |
-| Expected back after a restart, or its manager is not connected | Yes | It may be running sessions. This passes within about 30 seconds or when the manager is back |
+| Expected back after a restart | Yes | It may be running sessions. This passes within about 30 seconds |
+| Any, while the manager that the hub starts itself is not connected | Yes | Its computers show offline although sessions may run there. The hub starts it again |
+| Offline because another manager is away | No | That manager and its computers run on while the hub restarts ([below](#the-manager-while-the-hub-is-away-assistantoutboxgo-huboutbox_relaygo)) |
 | Any other, also one that does not say | Until it confirms that it is idle | Its node and the sessions in it end with the connection |
 
 The slot answers this, not the edge, so an edge from before the rule follows it as soon as the new slot serves.

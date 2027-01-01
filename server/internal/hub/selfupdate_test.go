@@ -41,7 +41,10 @@ func TestPlannedSwitchRequiresReportedEmptyFleet(t *testing.T) {
 // What the hub knows of a computer decides whether the front process's replacement waits for it (VerifyRefreshIdle).
 func TestRefreshWaitsOnlyForAComputerItCuts(t *testing.T) {
 	h, m, _, _ := updatingHub(t, newPublisher(t, "v2-202611021700", 202611021700), "release")
-	h.reg().ReplaceUpOpen(map[string]bool{h.devicesOwner(): true})
+	h.cfg.DevicesOwner = "m-other"
+	h.reg().ReplaceUpOpen(map[string]bool{"m-other": true})
+	requireThat(t, hubActivity{h}.CheckRefreshIdle(true) != nil, "the hub's own manager has not reported")
+	h.reg().ReplaceUpOpen(map[string]bool{busAssistant: true})
 	setSessions(m, proto.Session{SessionID: "s", Status: proto.StatusWorking})
 	check := func(what, want string) {
 		if _, reason, _ := updateprogram.IdleRefusalParts(hubActivity{h}.CheckRefreshIdle(true)); reason != want || h.verifyIdleRoster(true) == nil {
@@ -345,9 +348,7 @@ func TestUpdateConfirmOrRollBack(t *testing.T) {
 	var told []string
 	h.upd.Notify = func(title, body string) { told = append(told, title) }
 	bootUpdater(t, h.upd)
-	if h.upd.View().Confirmed {
-		t.Fatal("confirmed before checking")
-	}
+	requireThat(t, !h.upd.View().Confirmed, "confirmed before checking")
 	h.upd.Confirm(context.Background(), pending)
 	if !h.upd.View().Confirmed || h.upd.Settings.History[0].Result != "updated" {
 		t.Fatalf("a good update was not confirmed: %+v", h.upd.Settings.History)
