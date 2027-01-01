@@ -41,16 +41,26 @@ class PersonRefsTest {
         assertNull(PersonRefs.parsePersonaPersonHref("persona://person/lark/bad%0Aid"))
     }
 
-    @Test fun enforces128CodePointFullQueryBoundOnPersonaPersonUris() {
-        // Source-less: "persona://person/" is 17 code points -> max id is 111 (17 + 111 = 128).
-        val maxSourcelessId = "a".repeat(111)
+    @Test fun enforces128CodePointBoundsOnPersonaPersonUrisWithLegacySourcelessFallback() {
+        // Source-less: parsed up to 128-code-point bare ID so older hubs (bare-ID fallback in
+        // PeopleLookupRepository.resolveBatch) can still resolve 112..128-code-point IDs, while
+        // newer hubs skip > 128-code-point wire URIs per item in resolveBatch.
+        val maxSourcelessModernId = "a".repeat(111)
         assertEquals(
-            PersonCandidate(query = "persona://person/$maxSourcelessId", source = null),
-            PersonRefs.parsePersonaPersonHref("persona://person/$maxSourcelessId"),
+            PersonCandidate(query = "persona://person/$maxSourcelessModernId", source = null),
+            PersonRefs.parsePersonaPersonHref("persona://person/$maxSourcelessModernId"),
         )
-        assertNull(PersonRefs.parsePersonaPersonHref("persona://person/${"a".repeat(112)}"))
         val longId120 = "u".repeat(120)
-        assertNull(PersonRefs.parsePersonaPersonHref("persona://person/$longId120"))
+        assertEquals(
+            PersonCandidate(query = "persona://person/$longId120", source = null),
+            PersonRefs.parsePersonaPersonHref("persona://person/$longId120"),
+        )
+        val maxBareId128 = "u".repeat(128)
+        assertEquals(
+            PersonCandidate(query = "persona://person/$maxBareId128", source = null),
+            PersonRefs.parsePersonaPersonHref("persona://person/$maxBareId128"),
+        )
+        assertNull(PersonRefs.parsePersonaPersonHref("persona://person/${"u".repeat(129)}"))
 
         // Source-scoped: "persona://person/github/" is 24 code points -> max id is 104 (24 + 104 = 128).
         val maxGithubId = "b".repeat(104)
@@ -62,33 +72,32 @@ class PersonRefsTest {
         assertNull(PersonRefs.parsePersonaPersonHref("persona://person/lark/$longId120"))
 
         // Supplementary Unicode code points count as 1 code point each (matching Go utf8.RuneCountInString).
-        val maxAstralId = "\uD83D\uDE00".repeat(111)
+        val maxAstralId = "\uD83D\uDE00".repeat(128)
         assertEquals(
             PersonCandidate(query = "persona://person/$maxAstralId", source = null),
             PersonRefs.parsePersonaPersonHref("persona://person/$maxAstralId"),
         )
-        assertNull(PersonRefs.parsePersonaPersonHref("persona://person/${"\uD83D\uDE00".repeat(112)}"))
+        assertNull(PersonRefs.parsePersonaPersonHref("persona://person/${"\uD83D\uDE00".repeat(129)}"))
 
-        // Percent-encoded UTF-8 whose decoded full query fits within 128 code points is accepted.
-        // 50-rune '€' encodes to 450 ASCII chars (> 384) while decoded full URI is 17 + 50 = 67 code points (<= 128).
+        // Percent-encoded UTF-8 up to worst-case 128 * 12 = 1536 raw ASCII chars decodes before checking 128 code points.
         val encodedFits = "%E2%82%AC".repeat(50)
         assertEquals(
             PersonCandidate(query = "persona://person/${"\u20AC".repeat(50)}", source = null),
             PersonRefs.parsePersonaPersonHref("persona://person/$encodedFits"),
         )
-        // Worst-case 111 percent-encoded 4-byte UTF-8 code points (1332 ASCII chars -> 17 + 111 = 128 code points).
-        val encodedMaxAstral = "%F0%9F%98%80".repeat(111)
+        val encodedMaxAstral = "%F0%9F%98%80".repeat(128)
         assertEquals(
             PersonCandidate(query = "persona://person/$maxAstralId", source = null),
             PersonRefs.parsePersonaPersonHref("persona://person/$encodedMaxAstral"),
         )
-        assertNull(PersonRefs.parsePersonaPersonHref("persona://person/${"%F0%9F%98%80".repeat(112)}"))
+        assertNull(PersonRefs.parsePersonaPersonHref("persona://person/${"%F0%9F%98%80".repeat(129)}"))
 
-        // Markdown batch extraction skips only the overlong links while keeping valid siblings.
-        val md = "[TooLong](persona://person/$longId120) [TooLongScoped](persona://person/lark/$longId120) " +
-            "[Valid](persona://person/alice_chen) and `bob_li`."
+        // Markdown batch extraction skips overlong links (> 128 bare for source-less, > 128 full for scoped)
+        // while keeping 120-code-point source-less URIs reachable for resolveBatch and valid siblings intact.
+        val md = "[TooLong129](persona://person/${"u".repeat(129)}) [TooLongScoped](persona://person/lark/$longId120) " +
+            "[Legacy120](persona://person/$longId120) [Valid](persona://person/alice_chen) and `bob_li`."
         assertEquals(
-            listOf("persona://person/alice_chen", "bob_li"),
+            listOf("persona://person/$longId120", "persona://person/alice_chen", "bob_li"),
             PersonRefs.extractMarkdownCandidates(md),
         )
     }

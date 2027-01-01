@@ -94,17 +94,25 @@ describe("person-refs candidate extraction", () => {
     expect(parsePersonaPersonHref("https://github.com/octocat")).toBeNull();
   });
 
-  it("enforces the 128-rune full-query upper bound on persona://person/... links without affecting sibling candidates", () => {
-    // Source-less: "persona://person/" is 17 runes -> max id is 111 runes (17 + 111 = 128).
-    const maxSourcelessId = "a".repeat(111);
-    expect(parsePersonaPersonHref(`persona://person/${maxSourcelessId}`)).toEqual({
-      query: `persona://person/${maxSourcelessId}`,
+  it("enforces 128-rune bounds (full query for source-scoped URIs, bare ID for source-less URIs to keep older-hub fallback reachable)", () => {
+    // Source-less: parsed up to 128-rune bare ID so older hubs (bare-ID fallback in resolveBatch) still resolve
+    // 112..128-rune IDs, while resolveBatch skips > 128-rune wire URIs on newer hubs without failing sibling queries.
+    const maxSourcelessModernId = "a".repeat(111);
+    expect(parsePersonaPersonHref(`persona://person/${maxSourcelessModernId}`)).toEqual({
+      query: `persona://person/${maxSourcelessModernId}`,
       source: undefined,
     });
-    expect(parsePersonaPersonHref(`persona://person/${"a".repeat(112)}`)).toBeNull();
-    // 120-char ID would expand to 137 runes and previously caused hub 400 on the whole batch.
     const longId120 = "u".repeat(120);
-    expect(parsePersonaPersonHref(`persona://person/${longId120}`)).toBeNull();
+    expect(parsePersonaPersonHref(`persona://person/${longId120}`)).toEqual({
+      query: `persona://person/${longId120}`,
+      source: undefined,
+    });
+    const maxBareId128 = "u".repeat(128);
+    expect(parsePersonaPersonHref(`persona://person/${maxBareId128}`)).toEqual({
+      query: `persona://person/${maxBareId128}`,
+      source: undefined,
+    });
+    expect(parsePersonaPersonHref(`persona://person/${"u".repeat(129)}`)).toBeNull();
 
     // Source-scoped: "persona://person/github/" is 24 runes -> max id is 104 runes (24 + 104 = 128).
     const maxGithubId = "b".repeat(104);
@@ -116,37 +124,41 @@ describe("person-refs candidate extraction", () => {
     expect(parsePersonaPersonHref(`persona://person/lark/${longId120}`)).toBeNull();
 
     // Astral Unicode code points count as 1 rune each (matching Go utf8.RuneCountInString), not 2 UTF-16 code units.
-    // "persona://person/" (17) + 111 astral code points = 128 runes (239 UTF-16 code units) -> accepted.
-    const maxAstralId = "😀".repeat(111);
+    // 128 astral code points (256 UTF-16 code units) parse for source-less bare-ID fallback; 129 are rejected.
+    const maxAstralId = "😀".repeat(128);
     expect(parsePersonaPersonHref(`persona://person/${maxAstralId}`)).toEqual({
       query: `persona://person/${maxAstralId}`,
       source: undefined,
     });
-    expect(parsePersonaPersonHref(`persona://person/${"😀".repeat(112)}`)).toBeNull();
+    expect(parsePersonaPersonHref(`persona://person/${"😀".repeat(129)}`)).toBeNull();
 
-    // Percent-encoded UTF-8 whose decoded full URI fits within 128 runes is accepted; over 128 decoded runes is rejected.
-    // 50-rune '€' encodes to 450 ASCII chars (> 384) while decoded full URI is 17 + 50 = 67 runes (<= 128).
+    // Percent-encoded UTF-8 up to worst-case 128 * 12 = 1536 raw ASCII chars decodes before checking 128 runes.
     const encodedFits = encodeURIComponent("€".repeat(50));
     expect(parsePersonaPersonHref(`persona://person/${encodedFits}`)).toEqual({
       query: `persona://person/${"€".repeat(50)}`,
       source: undefined,
     });
-    // Worst-case 111 percent-encoded 4-byte UTF-8 code points (1332 ASCII chars -> 17 + 111 = 128 runes).
-    const encodedMaxAstral = encodeURIComponent("😀".repeat(111));
+    const encodedMaxAstral = encodeURIComponent("😀".repeat(128));
     expect(parsePersonaPersonHref(`persona://person/${encodedMaxAstral}`)).toEqual({
-      query: `persona://person/${"😀".repeat(111)}`,
+      query: `persona://person/${maxAstralId}`,
       source: undefined,
     });
-    expect(parsePersonaPersonHref(`persona://person/${encodeURIComponent("😀".repeat(112))}`)).toBeNull();
+    expect(parsePersonaPersonHref(`persona://person/${encodeURIComponent("😀".repeat(129))}`)).toBeNull();
 
-    // Markdown batch extraction drops only the overlong link and keeps valid sibling candidates intact.
+    // Markdown batch extraction drops overlong links (> 128 bare for source-less, > 128 full for scoped)
+    // while keeping 120-rune source-less URIs reachable for resolveBatch (older-hub fallback / newer-hub skip) and valid siblings intact.
     const md = [
-      `[TooLong](persona://person/${longId120})`,
+      `[TooLong129](persona://person/${"u".repeat(129)})`,
       `[TooLongScoped](persona://person/lark/${longId120})`,
+      `[Legacy120](persona://person/${longId120})`,
       `[Valid](persona://person/alice_chen)`,
       `and \`bob_li\`.`,
     ].join(" ");
-    expect(extractMarkdownPersonCandidates(md)).toEqual(["persona://person/alice_chen", "bob_li"]);
+    expect(extractMarkdownPersonCandidates(md)).toEqual([
+      `persona://person/${longId120}`,
+      "persona://person/alice_chen",
+      "bob_li",
+    ]);
   });
 
   it("finds plain-text @mentions without matching email addresses", () => {

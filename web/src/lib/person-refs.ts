@@ -68,9 +68,10 @@ export function isValidPeopleLookupQuery(q: string): boolean {
 }
 
 /** Explicit persona://person/<source>/<id> or persona://person/<id> URL.
- *  Allows up to 111 * 12 = 1332 raw ASCII chars for worst-case percent-encoded 4-byte UTF-8 code points
- *  before enforcing the exact decoded 128-code-point full-query bound. */
-const PERSONA_PERSON_RE = /^persona:\/\/person\/(?:([a-z0-9][a-z0-9_-]{0,31})\/)?([^/?#\s]{1,1332})$/i;
+ *  Allows up to 128 * 12 = 1536 raw ASCII chars for worst-case percent-encoded 4-byte UTF-8 code points
+ *  before enforcing the decoded 128-code-point bound (full query for source-scoped URIs, bare ID for
+ *  source-less URIs so older-hub bare-ID fallback in `resolveBatch` stays reachable). */
+const PERSONA_PERSON_RE = /^persona:\/\/person\/(?:([a-z0-9][a-z0-9_-]{0,31})\/)?([^/?#\s]{1,1536})$/i;
 
 /** Generic `<prefix>:<id>` shorthand syntax in inline code. The prefix itself is validated
  *  strictly against the active provider-declared prefixes from `GET /api/v1/people-lookup/state`
@@ -121,7 +122,10 @@ export function sourcelessPersonaPersonID(query: string): string | null {
 }
 
 /** Parse an explicit persona://person/... URI. Preserves the full URI (including source-less
- *  `persona://person/<id>`) so providers retain explicit person intent. Returns null for any other URI. */
+ *  `persona://person/<id>`) so providers retain explicit person intent. Source-scoped URIs enforce
+ *  the 128-code-point full-query bound immediately; source-less URIs enforce the 128-code-point bare
+ *  ID bound here so older hubs (which fall back to bare `<id>` in `resolveBatch`) still resolve
+ *  112–128-code-point IDs, while `resolveBatch` enforces the 128-code-point wire bound after fallback. */
 export function parsePersonaPersonHref(href: string): { query: string; source?: string } | null {
   const m = PERSONA_PERSON_RE.exec(href.trim());
   if (!m) return null;
@@ -134,7 +138,7 @@ export function parsePersonaPersonHref(href: string): { query: string; source?: 
   }
   if (!id) return null;
   const query = source ? `persona://person/${source}/${id}` : `persona://person/${id}`;
-  return isValidPeopleLookupQuery(query) ? { query, source } : null;
+  return isValidPeopleLookupQuery(source ? query : id) ? { query, source } : null;
 }
 
 /** Whether a bare inline `<code>` token is a plausible person handle candidate (strict filter to avoid code noise).
