@@ -223,7 +223,7 @@ fn hotpaths() {
     // publications exactly as on the threaded path. The reducer work and drain aren't charged to patch construction.
     let rt = Runtime::new(Arc::new(Quiet));
     let mut worker = Worker::new(Arc::new(Quiet), rt.shared.clone());
-    worker.action(&open);
+    worker.action(&open, |_| unreachable!());
     let first = rt.drain(CHAT);
     let patch: ChatPatch = wire::decode(&first).unwrap();
     assert_eq!(patch.ops.len(), ROWS as usize);
