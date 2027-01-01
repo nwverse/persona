@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -59,11 +60,8 @@ func TestAgyDesktopEnrichCwdAndTitle(t *testing.T) {
 		`{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T04:37:15Z sender=`+rootID+` priority=HIGH content=Waiting for approval\n</SYSTEM_MESSAGE>"}`+"\n",
 	)
 
-	n.runtimes = newRuntimeRegistry()
-	rt := n.runtimes.add(nil)
-	rt.ready = true
-	rt.hello.Runtime, rt.hello.Agent, rt.hello.Name = agyDesktopRuntimeID, agyDesktopRuntimeID, panebind.StandInTitle
-	saidHello(rt)
+	n.runtimes = newRuntimeDir()
+	rt := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyDesktopRuntimeID, Agent: agyDesktopRuntimeID, Name: panebind.StandInTitle})
 
 	now := time.Now().UTC()
 	// Place subID BEFORE rootID to verify parent cwd inheritance works regardless of list order.
@@ -78,7 +76,7 @@ func TestAgyDesktopEnrichCwdAndTitle(t *testing.T) {
 		{SessionID: agyDesktopPrefix + startedSubID, Agent: agyDesktopRuntimeID, AgentLabel: panebind.StandInTitle, Title: "Persona started summary", Cwd: repoDir, StartedByPersona: true, Status: proto.StatusDone, UpdatedAt: now},
 		{SessionID: agyDesktopPrefix + blockedSubID, Agent: agyDesktopRuntimeID, AgentLabel: panebind.StandInTitle, Title: "Approval needed", Cwd: repoDir, IsSubagent: true, ParentSessionID: agyDesktopPrefix + rootID, Status: proto.StatusBlocked, UpdatedAt: now},
 	}
-	n.runtimes.setSessions(rt, normalizeRuntimeSessions(rt, rawRows))
+	n.runtimes.SetSessions(rt, normalizeRuntimeSessions(rt, rawRows))
 
 	byID := map[string]proto.Session{}
 	for _, row := range listSessions(t, n) {
@@ -149,14 +147,10 @@ func TestAgyDesktopScopedNodeDoesNotFallbackToHome(t *testing.T) {
 	scopedDir := filepath.Join(n.home, "scoped-project")
 	n.sessionScope = &nodeSessionScope{dir: scopedDir}
 
-	n.runtimes = newRuntimeRegistry()
-	rt := n.runtimes.add(nil)
-	rt.ready = true
-	rt.hello.Runtime, rt.hello.Agent = agyDesktopRuntimeID, agyDesktopRuntimeID
-	saidHello(rt)
-	rt.hello.Name = panebind.StandInTitle
+	n.runtimes = newRuntimeDir()
+	rt := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyDesktopRuntimeID, Agent: agyDesktopRuntimeID, Name: panebind.StandInTitle})
 
-	n.runtimes.setSessions(rt, normalizeRuntimeSessions(rt, []proto.Session{{
+	n.runtimes.SetSessions(rt, normalizeRuntimeSessions(rt, []proto.Session{{
 		SessionID:  agyDesktopPrefix + "88888888-9999-4aaa-8bbb-cccccccccccc",
 		Agent:      agyDesktopRuntimeID,
 		AgentLabel: panebind.StandInTitle,
@@ -200,14 +194,10 @@ func TestAgyDesktopEnrichReadsAntigravityIDERoot(t *testing.T) {
 		`{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T04:37:15Z sender=`+diskParentID+` priority=HIGH content=Verify IDE subagent logs\n</SYSTEM_MESSAGE>"}`+"\n",
 	)
 
-	n.runtimes = newRuntimeRegistry()
-	rt := n.runtimes.add(nil)
-	rt.ready = true
-	rt.hello.Runtime, rt.hello.Agent = agyDesktopRuntimeID, agyDesktopRuntimeID
-	saidHello(rt)
-	rt.hello.Name = panebind.StandInTitle
+	n.runtimes = newRuntimeDir()
+	rt := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyDesktopRuntimeID, Agent: agyDesktopRuntimeID, Name: panebind.StandInTitle})
 
-	n.runtimes.setSessions(rt, normalizeRuntimeSessions(rt, []proto.Session{
+	n.runtimes.SetSessions(rt, normalizeRuntimeSessions(rt, []proto.Session{
 		{
 			SessionID:     agyDesktopPrefix + rootID,
 			Agent:         agyDesktopRuntimeID,

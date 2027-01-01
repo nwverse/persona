@@ -353,7 +353,7 @@ func TestAgyBackgroundRefusalAndStop(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "row "+status, func() bool {
-			row, _, ok := n.runtimes.rowOf(convRow)
+			row, _, ok := n.runtimes.RowOf(convRow)
 			return ok && row.Status == status && len(row.Background) == 1
 		})
 	}

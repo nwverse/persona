@@ -158,7 +158,7 @@ func TestSuperviseRoundOnCodexOrGuestKeepsContext(t *testing.T) {
 			if got, _ := r.plan(context.Background(), n, roundConversation, nil, c.agent, c.guest, false); got != "" {
 				t.Fatalf("a round: %+v", got)
 			}
-			if out := r.Answer(map[string]any{}); out["context"] != W123RoundKept || out["why"] != W123RoundWhyUnsupported {
+			if out := r.Answer(map[string]any{}); out["context"] != RoundKept || out["why"] != RoundWhyUnsupported {
 				t.Fatalf("answer %v", out)
 			}
 		})
@@ -169,12 +169,12 @@ func TestSuperviseRoundOnCodexOrGuestKeepsContext(t *testing.T) {
 	if got, _ := r.plan(context.Background(), n, roundConversation, p, "claude", false, false); got != "" {
 		t.Fatalf("a round on another agent's process: %+v", got)
 	}
-	if out := r.Answer(map[string]any{}); out["context"] != W123RoundKept || out["why"] != W123RoundWhyUnsupported {
+	if out := r.Answer(map[string]any{}); out["context"] != RoundKept || out["why"] != RoundWhyUnsupported {
 		t.Fatalf("answer %v", out)
 	}
 	// No round asked for: nothing on the answer, and nothing to set.
 	var none *RoundResult
-	none.set(W123RoundKept, W123RoundWhyBusy)
+	none.set(RoundKept, RoundWhyBusy)
 	if out := none.Answer(map[string]any{"session_id": "x"}); len(out) != 1 {
 		t.Fatalf("answer %v", out)
 	}
@@ -187,8 +187,8 @@ func TestSuperviseRoundOldClaudeKeepsContext(t *testing.T) {
 		name, version, running string
 		want                   string
 	}{
-		{"older", "2.1.300", "", W123RoundWhyUnsupported},
-		{"not known", "", "", W123RoundWhyUnsupported},
+		{"older", "2.1.300", "", RoundWhyUnsupported},
+		{"not known", "", "", RoundWhyUnsupported},
 		{"the running process is newer than its transcript's last line", "2.1.300", "2.1.322", ""},
 		{"newer", "2.2.0", "", ""},
 	} {
@@ -202,12 +202,12 @@ func TestSuperviseRoundOldClaudeKeepsContext(t *testing.T) {
 			got, tools := r.plan(context.Background(), n, roundConversation, p, "claude", false, false)
 			out := r.Answer(map[string]any{})
 			if c.want == "" {
-				if got != "a0" || tools != W123RoundToolSet || out["context"] != W123RoundFresh {
+				if got != "a0" || tools != RoundToolSet || out["context"] != RoundFresh {
 					t.Fatalf("%+v %v", got, out)
 				}
 				return
 			}
-			if got != "" || out["context"] != W123RoundKept || out["why"] != c.want {
+			if got != "" || out["context"] != RoundKept || out["why"] != c.want {
 				t.Fatalf("%+v %v", got, out)
 			}
 
@@ -238,12 +238,12 @@ func TestRoundResultAnswer(t *testing.T) {
 		t.Fatalf("undecided: %v", out)
 	}
 	r.sized(1234)
-	r.set(W123RoundFresh, "")
-	if out := r.Answer(map[string]any{}); out["context"] != W123RoundFresh || out["why"] != nil || out["transcript_bytes"] != int64(1234) {
+	r.set(RoundFresh, "")
+	if out := r.Answer(map[string]any{}); out["context"] != RoundFresh || out["why"] != nil || out["transcript_bytes"] != int64(1234) {
 		t.Fatalf("fresh: %v", out)
 	}
-	r.set(W123RoundKept, W123RoundWhyNoAnchor)
-	if out := r.Answer(map[string]any{}); out["context"] != W123RoundKept || out["why"] != W123RoundWhyNoAnchor {
+	r.set(RoundKept, RoundWhyNoAnchor)
+	if out := r.Answer(map[string]any{}); out["context"] != RoundKept || out["why"] != RoundWhyNoAnchor {
 		t.Fatalf("kept: %v", out)
 	}
 }

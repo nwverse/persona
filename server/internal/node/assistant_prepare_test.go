@@ -22,6 +22,7 @@ import (
 )
 
 func TestAssistantPreparePerDirectory(t *testing.T) {
+	installTestToolPath(t, filepath.Join(t.TempDir(), "tools"))
 	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
 	for _, custom := range []bool{false, true} {
@@ -63,7 +64,7 @@ func TestAssistantPreparePerDirectory(t *testing.T) {
 			// A later sync and process launch must still use the first directory's prepare.
 			n.preparations.Sync(first, n.dir, n.home, n.bin, n.logger)
 			for _, cwd := range []string{first, second} {
-				env, release := n.assistantLarkEnv(cwd, "")
+				env, release := n.commandLaunch().Process(cwd, "")
 				release()
 				wantPath := toolgate.AssistantBin(n.dir, n.home, cwd) + string(os.PathListSeparator) + os.Getenv("PATH")
 				if secgate.OpGuardActive(n.dir) {
@@ -137,7 +138,7 @@ func TestAssistantPrepareScopesSkillConsumers(t *testing.T) {
 		n.preparations.Sync(cwd, n.dir, n.home, n.bin, n.logger)
 		checkSkill(".agents")
 		checkSkill(".claude")
-		_, release := n.assistantLarkEnv(cwd, "")
+		_, release := n.commandLaunch().Process(cwd, "")
 		release()
 		checkSkill(".claude")
 	}
@@ -462,7 +463,7 @@ func TestWorkGuideSurvivesNodeRestart(t *testing.T) {
 		if index := slices.Index(args, "mcp_tool_list_changed"); index < 1 || args[index-1] != "--enable" {
 			t.Fatal("wrong Codex discovery mode", args)
 		}
-		_, release, _ := n.assistantLarkEnvNamed(cwd, "resumed")
+		_, release, _ := n.commandLaunch().Pending(cwd, "resumed")
 		release()
 		for _, runtime := range []string{".claude", ".agents"} {
 			dir := filepath.Join(cwd, runtime, "skills")

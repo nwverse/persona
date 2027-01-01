@@ -52,7 +52,7 @@ func TestPaseoHostRunsOnlyItsOwnLaunchers(t *testing.T) {
 		}
 		return res, nil
 	}
-	waitFor(t, "Paseo's launchers", func() bool { return n.runtimes.launcherRuntime("codex-cpa") != nil })
+	waitFor(t, "Paseo's launchers", func() bool { return n.runtimes.LauncherRuntime("codex-cpa") != nil })
 
 	ls := launchersFor(t, n, proto.EnginePaseo)
 	if !ls.HostRuntime || ls.Host != proto.EnginePaseo || !slices.Equal(ls.names(), []string{"claude-sub/paseo", "codex-cpa/paseo", "krcc/paseo"}) {
@@ -156,7 +156,7 @@ func TestManagedLauncherOnPaseoHostGoesByItsKind(t *testing.T) {
 		}
 		return map[string]any{"ok": true}, nil
 	}
-	waitFor(t, "Paseo's launchers", func() bool { return n.runtimes.launcherRuntime("krcc") != nil })
+	waitFor(t, "Paseo's launchers", func() bool { return n.runtimes.LauncherRuntime("krcc") != nil })
 	n.setManaged([]proto.ManagedLauncher{{Name: "deepseek-gw", BaseURL: "https://gw.example", Model: "gw-model"},
 		{Name: "codex-gw", Agent: "codex", BaseURL: "https://gw.example", Model: "gw-codex"}, {Name: "krcc", BaseURL: "https://gw.example", Model: "m"}})
 	for _, c := range []struct{ launcher, agentType string }{{"deepseek-gw", "claude"}, {"codex-gw", "codex"}, {"krcc", ""}} {
@@ -192,7 +192,7 @@ func TestTerminalHostBesidePaseoKeepsTheShellsLaunchers(t *testing.T) {
 	n, _ := runtimeNode(t)
 	enablePaseo(n)
 	dialRuntime(t, n, sameKindPaseoHello())
-	waitFor(t, "Paseo's launchers", func() bool { return n.runtimes.launcherRuntime("claude-sub") != nil })
+	waitFor(t, "Paseo's launchers", func() bool { return n.runtimes.LauncherRuntime("claude-sub") != nil })
 	herdr := launchersFor(t, n, proto.EngineHerdr)
 	if herdr.HostRuntime || herdr.Host != proto.EngineHerdr || !slices.Contains(herdr.names(), "krcc/zshrc") || slices.Contains(herdr.names(), "krcc/paseo") {
 		t.Fatalf("herdr's list: %v", herdr.names())
@@ -206,7 +206,7 @@ func TestTerminalHostBesidePaseoKeepsTheShellsLaunchers(t *testing.T) {
 	if h := n.runtimeOfIn(context.Background(), "krcc"); h != nil {
 		t.Fatal("the default host is herdr: the shell's krcc")
 	}
-	if h := n.runtimeOfIn(withStartHost(context.Background(), proto.EnginePaseo), "krcc"); h == nil || h.id() != proto.EnginePaseo {
+	if h := n.runtimeOfIn(withStartHost(context.Background(), proto.EnginePaseo), "krcc"); h == nil || h.ID() != proto.EnginePaseo {
 		t.Fatal("a start in Paseo runs Paseo's krcc")
 	}
 }
@@ -226,7 +226,7 @@ func TestEngineRuntimeWithoutSameKindKeepsShellLauncher(t *testing.T) {
 		}
 		return map[string]any{"ok": true}, nil
 	}
-	waitFor(t, "its launchers", func() bool { return n.runtimes.launcherRuntime("paseo-claude") != nil })
+	waitFor(t, "its launchers", func() bool { return n.runtimes.LauncherRuntime("paseo-claude") != nil })
 	if ls := launchersFor(t, n, proto.EnginePaseo); ls.HostRuntime || !slices.Contains(ls.names(), "krcc/zshrc") {
 		t.Fatalf("listed %v", ls.names())
 	}

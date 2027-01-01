@@ -65,6 +65,6 @@ func (n *Node) promoteSide(ctx context.Context, id string, assistant bool) (map[
 // runtimeSideBusy: a runtime is running a turn of side chat id even though its last listed row has not said so yet
 // (an Antigravity companion keeps the turn on its connection until the row's next snapshot).
 func (n *Node) runtimeSideBusy(id string) bool {
-	h, _, _ := n.runtimes.belongs(id)
-	return h != nil && h.assistant() && n.runtimes.agyTurnActive(h, id)
+	h, _, _ := n.runtimes.Belongs(id)
+	return h != nil && h.Assistant() && n.runtimes.AgyTurnActive(h, id)
 }

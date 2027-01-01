@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	desktopws "github.com/nwverse/persona/server/internal/node/taskworkspace/desktop"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -57,7 +58,7 @@ func codexAppCLIOnDisk() string {
 
 // isCodexAppLauncher: name is the Codex App's launcher, not a login shell's of that name.
 func isCodexAppLauncher(name string) bool {
-	return name == codexdesktop.Launcher && !shellLauncherNames()[name]
+	return name == codexdesktop.Launcher && !runtimeowner.ShellLauncherNames()[name]
 }
 
 // startInCodexApp starts a new chat in the Codex App for a start with its launcher; handled false for any other start

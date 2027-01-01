@@ -230,6 +230,14 @@ RATCHETS = (
             ["server/internal/archguard/testdata/node_interface_escapes.txt"],
             ["go", "test", "-count=1", "-run", "^TestNodeInterfaceEscapesOnlyShrink$", "./internal/archguard/"],
             cwd="server", env={"NODE_INTERFACE_ESCAPES_UPDATE": "1"}, needs=("go",), parse=list_entries),
+    Ratchet("db-root", "exported *DB methods in server/internal/db",
+            ["server/internal/archguard/testdata/db_root.txt"],
+            ["go", "test", "-count=1", "-run", "^TestDBExportedMethodsOnlyShrink$", "./internal/archguard/"],
+            cwd="server", env={"DB_ROOT_UPDATE": "1"}, needs=("go",), parse=key_counts, partial=True),
+    Ratchet("db-imports", "repository-internal non-test imports of server/internal/db",
+            ["server/internal/archguard/testdata/db_imports.txt"],
+            ["go", "test", "-count=1", "-run", "^TestDBInternalImportsOnlyShrink$", "./internal/archguard/"],
+            cwd="server", env={"DB_IMPORTS_UPDATE": "1"}, needs=("go",), parse=list_entries),
 )
 
 

@@ -85,7 +85,7 @@ func TestInboxVisibilityBlocksCompiledReplyPolicyClassification(t *testing.T) {
 		{
 			name: "gateReplyPolicyQueue",
 			run: func(t *testing.T, h *inboxHub, cfg *assistantwire.InboxReplyPolicyConfig, _ *record.InboxItem) {
-				h.Service.gateReplyPolicyQueue(t.Context(), record.CompileReplyPolicy(cfg), time.Now().Add(-time.Hour))
+				h.Service.inbox.replyPolicy.GateQueue(t.Context(), record.CompileReplyPolicy(cfg), time.Now().Add(-time.Hour))
 			},
 		},
 	}

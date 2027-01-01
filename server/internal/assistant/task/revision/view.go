@@ -234,10 +234,11 @@ func (v *View) CommitSeenAt(h Host, book *Book, gen, writes, moves uint64, liste
 	return v.commitSeen(h, book, gen, writes, moves, ids == nil, listed, next, ids, nil, failed, taskFailed, windowEnabled)
 }
 
-// SeedStartupViews records initial v.told classes and v.next wake deadlines from a background
-// lightweight count when no whole-list snapshot exists for writes yet (cold restart or after a write
-// with zero connected clients), fenced on (gen, writes) under v.mu + book.publish. It never populates
-// v.listed (leaving TaskFingerprints stale until a whole-list read runs) and never triggers Differ.
+// SeedStartupViews records v.next wake deadlines from a background lightweight count when no whole-list
+// snapshot exists for writes yet (cold restart or after a write with zero connected clients), fenced on
+// (gen, writes) under v.mu + book.publish. After a push it also records v.told classes; before the first
+// read at gen 0 it leaves them unset so the first full read still gives the startup notification. It never
+// populates v.listed (leaving TaskFingerprints stale until a whole-list read runs) and never triggers Differ.
 // Once a whole-list snapshot exists at the current writes, SeedStartupViews is a zero-allocation no-op.
 //
 // Because countTodosLight only reads resident rows (missing cold-evicted historical children whose
@@ -262,15 +263,17 @@ func (v *View) SeedStartupViews(h Host, book *Book, gen, writes uint64, n int, a
 		if id == "" {
 			continue
 		}
-		if v.told == nil {
-			v.told = make(map[string]projection.Class, n)
-		}
-		if _, exists := v.told[id]; !exists {
-			v.told[id] = projection.ClassOf(viewSum).ForPush(dlUntil, taskSum)
-			if v.seeded == nil {
-				v.seeded = make(map[string]bool, n)
+		if gen != 0 || v.told != nil {
+			if v.told == nil {
+				v.told = make(map[string]projection.Class, n)
 			}
-			v.seeded[id] = true
+			if _, exists := v.told[id]; !exists {
+				v.told[id] = projection.ClassOf(viewSum).ForPush(dlUntil, taskSum)
+				if v.seeded == nil {
+					v.seeded = make(map[string]bool, n)
+				}
+				v.seeded[id] = true
+			}
 		}
 		delete(v.next, id)
 		earliest := viewSum.NextChangeAt

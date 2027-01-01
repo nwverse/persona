@@ -43,7 +43,7 @@ func TestGatedPermissionUsesSubmittedCommand(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			decision, reason, err := n.larkCheck(i18n.With(context.Background(), i18n.En), testThread, t.TempDir(), tc.command,
+			decision, reason, err := n.commandGate().Check(i18n.With(context.Background(), i18n.En), testThread, t.TempDir(), tc.command,
 				proto.Interaction{SessionID: testThread, ToolName: "Bash", Summary: claimedRead, ToolInput: input, ExpiresAt: time.Now().Add(time.Minute)})
 			cards := fh.interactions()
 			if err != nil || decision != "deny" || len(cards) != 1 {

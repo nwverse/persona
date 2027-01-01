@@ -54,7 +54,7 @@ func TestRuntimeAssistantFirstMessageIsVerbatimWithoutAutomaticCommands(t *testi
 				t.Fatal(err)
 			}
 			waitFor(t, "nearly full runtime row", func() bool {
-				got, _, ok := n.runtimes.rowOf(id)
+				got, _, ok := n.runtimes.RowOf(id)
 				return ok && proto.ContextNearlyFull(int(got.ContextTokens), int(got.ContextWindow))
 			})
 			if engine == "agy" {
@@ -158,7 +158,7 @@ func TestRuntimeAssistantQueue(t *testing.T) {
 	}
 	_ = host.conn.Close()
 	waitFor(t, "runtime disconnected", func() bool {
-		conn, _, _ := n.runtimes.belongs(id)
+		conn, _, _ := n.runtimes.Belongs(id)
 		return conn == nil
 	})
 	for _, method := range []string{edit, sendNow} {
@@ -556,8 +556,8 @@ func TestAssistantRuntimePIDReportsOnTheSocket(t *testing.T) {
 		}
 	}
 	waitFor(t, "runtimes own their Assistant-directory rows", func() bool {
-		_, _, chatListed := n.runtimes.rowOf(chat)
-		_, _, otherListed := n.runtimes.rowOf(other)
+		_, _, chatListed := n.runtimes.RowOf(chat)
+		_, _, otherListed := n.runtimes.RowOf(other)
 		return chatListed && otherListed
 	})
 	report := func(t *testing.T, client *fakeRuntime, pids map[string]int) {
@@ -587,16 +587,16 @@ func TestAssistantRuntimePIDReportsOnTheSocket(t *testing.T) {
 	t.Run("hub reconnect", func(t *testing.T) {
 		report(t, host, map[string]int{chat: pid})
 		detachTestHub(rh, n)
-		if workers := rh.reg.assistantWorkers(); len(workers) != 0 {
+		if workers := rh.reg.AssistantWorkers(); len(workers) != 0 {
 			t.Fatalf("hub detach kept assistant workers: %v", workers)
 		}
 		report(t, host, map[string]int{chat: pid})
-		if workers := rh.reg.assistantWorkers(); len(workers) != 0 {
+		if workers := rh.reg.AssistantWorkers(); len(workers) != 0 {
 			t.Fatalf("accepted PIDs without a hub: %v", workers)
 		}
 		report(t, host, map[string]int{})
 		reconnected, _ := runtimeNodeOn(t, rh)
-		if _, _, ok := reconnected.runtimes.rowOf(chat); !ok {
+		if _, _, ok := reconnected.runtimes.RowOf(chat); !ok {
 			t.Fatal("assistant row did not survive hub reconnect")
 		}
 		if got := reconnected.assistantCallers().AssistantRoots()[pid]; got != "" {
@@ -944,7 +944,7 @@ func TestAssistantOnAgyBlocksWorkflowPromotionForInboxAndGuest(t *testing.T) {
 				st.Cwd = cwd
 			}
 			recordtest.Put(n.state, id, st)
-			n.runtimes.setSessions(conn, []proto.Session{{SessionID: id, Cwd: cwd, Launcher: agyAgent, Status: proto.StatusIdle}})
+			n.runtimes.SetSessions(conn, []proto.Session{{SessionID: id, Cwd: cwd, Launcher: agyAgent, Status: proto.StatusIdle}})
 			host.mu.Lock()
 			host.answer = func(method string, _ json.RawMessage) (any, error) {
 				return map[string]bool{"ok": true}, nil
@@ -1180,7 +1180,7 @@ func TestRemoteAgentGateWriteRequiresConfirmEvenInBypass(t *testing.T) {
 	assistantHub(hub)
 
 	n.mu.Lock()
-	n.setPolicy(olCfg(), n.policy.Snapshot().FetchedAt())
+	n.setPolicy(olCfg(), n.commands.Policy().Snapshot().FetchedAt())
 	n.setPolicy(n.policyConfig(), time.Now().Add(time.Hour))
 	n.editPolicy(func(c *proto.AssistantLark) { c.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"} })
 	n.mu.Unlock()
@@ -1225,7 +1225,7 @@ func TestRemoteAgentGateWriteRequiresConfirmEvenInBypass(t *testing.T) {
 	const cmd = `lark-cli docs +create --title notes --markdown hi`
 
 	// Non-remote assistant session in bypassPermissions executes ordinary write without a card.
-	decLocal, _, err := n.larkCheck(context.Background(), "dsh-bypass-1", cwd, cmd,
+	decLocal, _, err := n.commandGate().Check(context.Background(), "dsh-bypass-1", cwd, cmd,
 		proto.Interaction{SessionID: "dsh-bypass-1", Cwd: cwd, ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil {
 		t.Fatalf("local larkCheck: %v", err)
@@ -1241,7 +1241,7 @@ func TestRemoteAgentGateWriteRequiresConfirmEvenInBypass(t *testing.T) {
 	}
 
 	// Remote runtime session in bypassPermissions still raises a confirmation card with no AlwaysKeys.
-	decRemote, _, err := n.larkCheck(context.Background(), "pac-bypass-1", cwd, cmd,
+	decRemote, _, err := n.commandGate().Check(context.Background(), "pac-bypass-1", cwd, cmd,
 		proto.Interaction{SessionID: "pac-bypass-1", Cwd: cwd, ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil {
 		t.Fatalf("remote larkCheck: %v", err)
@@ -1273,12 +1273,12 @@ func TestRemoteAgentGateWriteRequiresConfirmEvenInBypass(t *testing.T) {
 	})
 	n.mu.Unlock()
 
-	decRead, _, err := n.larkCheck(context.Background(), "pac-bypass-1", cwd, `ex GET /me`,
+	decRead, _, err := n.commandGate().Check(context.Background(), "pac-bypass-1", cwd, `ex GET /me`,
 		proto.Interaction{SessionID: "pac-bypass-1", Cwd: cwd, ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil || decRead != "allow" {
 		t.Fatalf("remote allowed read: dec=%q err=%v, want allow", decRead, err)
 	}
-	decRuleWrite, _, err := n.larkCheck(context.Background(), "pac-bypass-1", cwd, `ex POST /events '{}'`,
+	decRuleWrite, _, err := n.commandGate().Check(context.Background(), "pac-bypass-1", cwd, `ex POST /events '{}'`,
 		proto.Interaction{SessionID: "pac-bypass-1", Cwd: cwd, ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil || decRuleWrite != "deny" {
 		t.Fatalf("remote rule-allowed write must still confirm (denied by fake hub): dec=%q err=%v", decRuleWrite, err)
@@ -1292,7 +1292,7 @@ func TestRemoteAgentGateWriteRequiresConfirmEvenInBypass(t *testing.T) {
 	}
 	hub.mu.Unlock()
 	for attempt := 0; attempt < 2; attempt++ {
-		dec, _, err := n.larkCheck(context.Background(), "pac-bypass-1", cwd, `ex POST /events '{}'`,
+		dec, _, err := n.commandGate().Check(context.Background(), "pac-bypass-1", cwd, `ex POST /events '{}'`,
 			proto.Interaction{SessionID: "pac-bypass-1", Cwd: cwd, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || dec != "allow" {
 			t.Fatalf("remote rule-matched write attempt %d: dec=%q err=%v", attempt+1, dec, err)
@@ -1325,13 +1325,13 @@ func TestRemoteAgentGateWriteRequiresConfirmEvenInBypass(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "non-assistant runtime sessions owned", func() bool {
-		_, _, remoteOK := n.runtimes.rowOf("pac-nonassist-1")
-		_, _, localOK := n.runtimes.rowOf("dsh-nonassist-1")
+		_, _, remoteOK := n.runtimes.RowOf("pac-nonassist-1")
+		_, _, localOK := n.runtimes.RowOf("dsh-nonassist-1")
 		return remoteOK && localOK
 	})
-	n.gateAlways.Remember("pac-nonassist-1", "CLI /docs/+create")
-	n.gateAlways.Remember("dsh-nonassist-1", "CLI /docs/+create")
-	decLocalAlways, _, err := n.larkCheck(context.Background(), "dsh-nonassist-1", nonAssistCwd, cmd,
+	n.commands.Routes().Remember("pac-nonassist-1", "CLI /docs/+create")
+	n.commands.Routes().Remember("dsh-nonassist-1", "CLI /docs/+create")
+	decLocalAlways, _, err := n.commandGate().Check(context.Background(), "dsh-nonassist-1", nonAssistCwd, cmd,
 		proto.Interaction{SessionID: "dsh-nonassist-1", Cwd: nonAssistCwd, ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil || decLocalAlways != "allow" {
 		t.Fatalf("local non-assistant write with larkAlways: dec=%q err=%v, want allow", decLocalAlways, err)
@@ -1342,7 +1342,7 @@ func TestRemoteAgentGateWriteRequiresConfirmEvenInBypass(t *testing.T) {
 	if afterLocalAlways != 4 {
 		t.Fatalf("expected local non-assistant larkAlways to suppress card, got %d cards", afterLocalAlways)
 	}
-	decAlways, _, err := n.larkCheck(context.Background(), "pac-nonassist-1", nonAssistCwd, cmd,
+	decAlways, _, err := n.commandGate().Check(context.Background(), "pac-nonassist-1", nonAssistCwd, cmd,
 		proto.Interaction{SessionID: "pac-nonassist-1", Cwd: nonAssistCwd, ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil || decAlways != "allow" {
 		t.Fatalf("remote non-assistant write must still confirm (allowed by hub): dec=%q err=%v", decAlways, err)
@@ -1473,7 +1473,7 @@ func TestRemoteAgentMemoryToolsSymlinkDirAndWorkspaceScoping(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "empty-cwd runtime session owned", func() bool {
-		_, _, ok := n.runtimes.rowOf("pac-empty-cwd")
+		_, _, ok := n.runtimes.RowOf("pac-empty-cwd")
 		return ok
 	})
 	var emptyTools struct {
@@ -1502,7 +1502,7 @@ func TestRemoteAgentConfirmWritesPersistsAcrossDisconnectOwnershipChangeAndResta
 		n.dir = filepath.Join(n.home, ".persona")
 		allowWrite := proto.LarkRule{Method: "POST", Path: "/events", Action: "allow"}
 		n.mu.Lock()
-		n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL, allowWrite)}}, n.policy.Snapshot().FetchedAt())
+		n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL, allowWrite)}}, n.commands.Policy().Snapshot().FetchedAt())
 		n.setPolicy(n.policyConfig(), time.Now().Add(time.Hour))
 		n.editPolicy(func(c *proto.AssistantLark) { c.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"} })
 		n.mu.Unlock()
@@ -1521,7 +1521,7 @@ func TestRemoteAgentConfirmWritesPersistsAcrossDisconnectOwnershipChangeAndResta
 		if err := os.WriteFile(filepath.Join(skillDir, "ex.sh"), []byte("#!/bin/bash\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { n.gates().Close() })
+		t.Cleanup(func() { n.commandLink().Proxy().Close() })
 		return n, hub, cwd
 	}
 
@@ -1554,12 +1554,12 @@ func TestRemoteAgentConfirmWritesPersistsAcrossDisconnectOwnershipChangeAndResta
 		t.Fatal(err)
 	}
 	waitFor(t, "remote non-assistant owned", func() bool {
-		_, _, ok := n.runtimes.rowOf("pac-nonassist-1")
+		_, _, ok := n.runtimes.RowOf("pac-nonassist-1")
 		return ok
 	})
-	n.gateAlways.Remember("pac-nonassist-1", "CLI /docs/+create")
+	n.commands.Routes().Remember("pac-nonassist-1", "CLI /docs/+create")
 
-	env, release := n.assistantLarkEnv(cwd, "pac-bypass-1")
+	env, release := n.commandLaunch().Process(cwd, "pac-bypass-1")
 	t.Cleanup(release)
 	proxyBase, ok := envOf(env, "EXAMPLE_BASE")
 	if !ok {
@@ -1571,17 +1571,17 @@ func TestRemoteAgentConfirmWritesPersistsAcrossDisconnectOwnershipChangeAndResta
 
 	assertPosture := func(phase string, targetNode *Node, targetHub *runtimeHub, baseURL string) {
 		t.Helper()
-		if !targetNode.isRemoteRuntimeSession("pac-bypass-1") {
+		if !targetNode.RemoteSession("pac-bypass-1") {
 			t.Fatalf("%s: expected pac-bypass-1 to retain remote posture", phase)
 		}
-		if decBypass, _, err := targetNode.larkCheck(context.Background(), "pac-bypass-1", cwd, bypassCmd,
+		if decBypass, _, err := targetNode.commandGate().Check(context.Background(), "pac-bypass-1", cwd, bypassCmd,
 			proto.Interaction{SessionID: "pac-bypass-1", Cwd: cwd, ExpiresAt: time.Now().Add(time.Minute)}); err != nil || decBypass != "deny" {
 			t.Fatalf("%s: expected bypass write to require confirmation (denied by hub): dec=%q err=%v", phase, decBypass, err)
 		}
 		targetHub.mu.Lock()
 		before := len(targetHub.asked)
 		targetHub.mu.Unlock()
-		decRule, _, err := targetNode.larkCheck(context.Background(), "pac-bypass-1", cwd, ruleWriteCmd,
+		decRule, _, err := targetNode.commandGate().Check(context.Background(), "pac-bypass-1", cwd, ruleWriteCmd,
 			proto.Interaction{SessionID: "pac-bypass-1", Cwd: cwd, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || decRule != "deny" {
 			t.Fatalf("%s: expected rule-matched write to require confirmation (denied by hub): dec=%q err=%v", phase, decRule, err)
@@ -1609,14 +1609,14 @@ func TestRemoteAgentConfirmWritesPersistsAcrossDisconnectOwnershipChangeAndResta
 	// 1. Disconnect the remote runtime: belongs() now returns (nil, label, true).
 	_ = remoteHost.conn.Close()
 	waitFor(t, "remote runtime disconnected", func() bool {
-		conn, _, known := n.runtimes.belongs("pac-bypass-1")
+		conn, _, known := n.runtimes.Belongs("pac-bypass-1")
 		return conn == nil && known
 	})
 	assertPosture("after disconnect", n, hub, proxyBase)
 	hub.mu.Lock()
 	cardsBeforeNonAssist := len(hub.asked)
 	hub.mu.Unlock()
-	if dec, _, err := n.larkCheck(context.Background(), "pac-nonassist-1", nonAssistCwd, bypassCmd,
+	if dec, _, err := n.commandGate().Check(context.Background(), "pac-nonassist-1", nonAssistCwd, bypassCmd,
 		proto.Interaction{SessionID: "pac-nonassist-1", Cwd: nonAssistCwd, ExpiresAt: time.Now().Add(time.Minute)}); err != nil || dec != "deny" {
 		t.Fatalf("after disconnect non-assistant write must still confirm: dec=%q err=%v", dec, err)
 	}
@@ -1637,15 +1637,15 @@ func TestRemoteAgentConfirmWritesPersistsAcrossDisconnectOwnershipChangeAndResta
 		t.Fatal(err)
 	}
 	waitFor(t, "local runtime owns sessions", func() bool {
-		c1, _, _ := n.runtimes.belongs("pac-bypass-1")
-		c2, _, _ := n.runtimes.belongs("pac-nonassist-1")
-		return c1 != nil && c1.id() == "dsh" && !c1.remoteAgent() && c2 != nil && c2.id() == "dsh" && !c2.remoteAgent()
+		c1, _, _ := n.runtimes.Belongs("pac-bypass-1")
+		c2, _, _ := n.runtimes.Belongs("pac-nonassist-1")
+		return c1 != nil && c1.ID() == "dsh" && !c1.RemoteAgent() && c2 != nil && c2.ID() == "dsh" && !c2.RemoteAgent()
 	})
 	assertPosture("after non-remote takeover", n, hub, proxyBase)
 	hub.mu.Lock()
 	cardsBeforeLocalNonAssist := len(hub.asked)
 	hub.mu.Unlock()
-	if dec, _, err := n.larkCheck(context.Background(), "pac-nonassist-1", nonAssistCwd, bypassCmd,
+	if dec, _, err := n.commandGate().Check(context.Background(), "pac-nonassist-1", nonAssistCwd, bypassCmd,
 		proto.Interaction{SessionID: "pac-nonassist-1", Cwd: nonAssistCwd, ExpiresAt: time.Now().Add(time.Minute)}); err != nil || dec != "deny" {
 		t.Fatalf("after non-remote takeover non-assistant write must still confirm: dec=%q err=%v", dec, err)
 	}
@@ -1668,7 +1668,7 @@ func TestRemoteAgentConfirmWritesPersistsAcrossDisconnectOwnershipChangeAndResta
 		"pac-bypass-1": {Launcher: "pac", Cwd: cwd2, RemoteAgent: true, AppMode: proto.ModeBypass},
 	})
 	n2.noteModes("pac-bypass-1", proto.ModeBypass, "")
-	env2, release2 := n2.assistantLarkEnv(cwd2, "pac-bypass-1")
+	env2, release2 := n2.commandLaunch().Process(cwd2, "pac-bypass-1")
 	t.Cleanup(release2)
 	proxyBase2, ok := envOf(env2, "EXAMPLE_BASE")
 	if !ok {

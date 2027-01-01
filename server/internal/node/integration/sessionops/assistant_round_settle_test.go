@@ -50,14 +50,14 @@ func TestARoundKeptAsBusyJoinsTheRoundProcess(t *testing.T) {
 		logs := &n.logs
 		round := roundThenIdle(t, n)
 		kept := func() bool {
-			return strings.Contains(logs.String(), "supervision round goes in as before ("+nodeassistant.W123RoundWhyBusy+")")
+			return strings.Contains(logs.String(), "supervision round goes in as before ("+nodeassistant.RoundWhyBusy+")")
 		}
 		stop := make(chan struct{})
 		quiet := keepPrinting(n, round, kept, stop) // until the node gave up waiting: quiet from then on
 		out := sendRound(t, n, "once-printing")
 		close(stop)
 		<-quiet
-		if out["context"] != nodeassistant.W123RoundKept || out["why"] != nodeassistant.W123RoundWhyBusy {
+		if out["context"] != nodeassistant.RoundKept || out["why"] != nodeassistant.RoundWhyBusy {
 			t.Fatalf("the round: %v", out)
 		}
 		awaitCondition(t, "the round in a process", func() bool { return len(roundInputs(t, input)) == 2 })
@@ -74,7 +74,7 @@ func TestARoundKeptAsBusyJoinsTheRoundProcess(t *testing.T) {
 		compacted.add(map[string]any{"type": "system", "subtype": "compact_boundary", "uuid": "cb", "parentUuid": nil}).
 			user("r2", "cb", "📋 round 2").reply("r2a", "r2", "end_turn")
 		compacted.write(t, assistantProjectPath(os.Getenv("HOME"), roundConversation))
-		if out := sendRound(t, n, "once-unanchored"); out["context"] != nodeassistant.W123RoundKept || out["why"] != nodeassistant.W123RoundWhyNoAnchor {
+		if out := sendRound(t, n, "once-unanchored"); out["context"] != nodeassistant.RoundKept || out["why"] != nodeassistant.RoundWhyNoAnchor {
 			t.Fatalf("the round: %v", out)
 		}
 		all := roundStarts(t, argv)

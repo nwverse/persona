@@ -171,7 +171,7 @@ func (h *Hub) browserDeps() httpauth.BrowserDeps {
 		},
 		Approver: func(r *http.Request) httpauth.BrowserApprover {
 			who := principalOf(r.Context())
-			return httpauth.BrowserApprover{ID: who.ID, Name: who.Name, Allowed: mayTrust(who)}
+			return httpauth.BrowserApprover{ID: who.ID, Name: who.Name, Allowed: who.machineCaller().Allowed}
 		},
 		Auth: func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { h.requestAuth().Wrap(next).ServeHTTP(w, r) })

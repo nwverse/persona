@@ -7,6 +7,9 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestAgyDesktopA2ACallerVerification(t *testing.T) {
@@ -26,12 +29,8 @@ func TestAgyDesktopA2ACallerVerification(t *testing.T) {
 		"host_pids": []int{5000},
 		"caps":      map[string]any{"assistant": false},
 	}
-	rt, err := helloAt(t, n.runtimeHost.path, withInstance(hello, "desktop-main"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	rt := dialRuntimeAs(t, n, "", 4000, true, withInstance(hello, "desktop-main")) // launchd companion PID (sibling of language_server 5000)
 	publishRuntimeSessions(t, n, rt, sessA, sessB)
-	setRuntimeConnPID(t, n, "desktop-agy", 4000) // launchd companion PID (sibling of language_server 5000)
 
 	origHubPIDs := agyDesktopHubPIDsOf
 	t.Cleanup(func() { agyDesktopHubPIDsOf = origHubPIDs })
@@ -123,11 +122,10 @@ func TestAgyDesktopA2ACallerVerification(t *testing.T) {
 	}
 
 	// 8. Remote daemon runtime never vouches for local processes.
-	hDesk := setRuntimeConnPID(t, n, "desktop-agy", 4000)
-	hDesk.mu.Lock()
-	hDesk.daemon = "remote-daemon"
-	saidHello(hDesk)
-	hDesk.mu.Unlock()
+	_ = rt.conn.Close()
+	waitFor(t, "local desktop-agy gone", func() bool { return runtimeGone(n, "desktop-agy") })
+	hDesk := linkDaemon(t, n.runtimes, nil, "desktop-agy", runtimewire.Hello{Runtime: "desktop-agy", Agent: "antigravity-desktop", Name: "Antigravity Desktop"})
+	n.runtimes.SetSessions(hDesk, []proto.Session{{SessionID: sessA, Status: proto.StatusIdle}})
 	if got := n.agentCallers().A2AAgentCallerOf(5201, parent, sockRequest{Kind: "cli.call", Name: "a2a_sessions"}, ""); got != "" {
 		t.Fatalf("remote daemon desktop-agy vouched for local process as %q", got)
 	}

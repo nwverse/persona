@@ -58,7 +58,8 @@ func newestHistoryRead(p Params) bool {
 func deltaFlightKey(ctx context.Context, machine, sid, history string, tail int) string {
 	return machine + "\x00" + sid + "\x00" + history + "\x00" + strconv.Itoa(tail) +
 		"\x00" + strconv.FormatBool(ctx.Value(histguard.LogicalSourceKey{}) != nil) +
-		"\x00" + strconv.FormatBool(ctx.Value(histguard.LogicalHistoryOnlyKey{}) != nil)
+		"\x00" + strconv.FormatBool(ctx.Value(histguard.LogicalHistoryOnlyKey{}) != nil) +
+		"\x00" + strconv.FormatBool(isHistoryBackgroundRead(ctx))
 }
 
 // catchUpHistoryDelta coalesces one incremental after_seq catch-up for the stored generation and tail of h. Concurrent

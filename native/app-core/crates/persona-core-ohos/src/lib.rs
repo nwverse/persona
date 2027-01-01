@@ -138,6 +138,11 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_background_fold(input: String) -> Result<String> {
+        persona_core::background_fold::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_session_search(input: String) -> Result<String> {
         let snapshot = serde_json::from_str(&input)
             .map_err(|_| napi_ohos::Error::from_reason("session_search: invalid snapshot"))?;
@@ -164,8 +169,48 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_side_fold(input: String) -> Result<String> {
+        persona_core::side_fold::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_card_actions(input: String) -> Result<String> {
         persona_core::card_actions::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_link_routing(input: String) -> Result<String> {
+        persona_core::link_routing::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_permission_title(input: String) -> Result<String> {
+        persona_core::permission_title::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_model_names(input: String) -> Result<String> {
+        persona_core::model_names::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_file_kinds(input: String) -> Result<String> {
+        persona_core::file_kinds::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_counts_views(input: String) -> Result<String> {
+        persona_core::counts_views::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_token_count(input: String) -> Result<String> {
+        persona_core::token_count::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_tool_names(input: String) -> Result<String> {
+        persona_core::tool_names::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }
 
     #[napi(catch_unwind)]

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const (
@@ -52,6 +53,11 @@ var (
 	// Defaults to spawning cursor-agent acp via cursorACPCommand; package unit
 	// tests substitute an in-process pipe transport without branching in start/wait/stop.
 	openCursorACPTransport = openExecCursorACPTransport
+
+	// openCursorACPProbeTransport opens a short-lived ACP transport for model catalog
+	// context-window probing. Defaults to `cursor-agent -f acp` so temp-dir session/new
+	// does not hit Workspace Trust prompts; unit tests override this with fakeACPServer.
+	openCursorACPProbeTransport = defaultOpenCursorACPProbeTransport
 )
 
 type cursorACPTransport struct {
@@ -63,11 +69,7 @@ type cursorACPTransport struct {
 	stop   func(force bool)
 }
 
-func openExecCursorACPTransport(ctx context.Context, cwd, model string, extraEnv map[string]string) (cursorACPTransport, error) {
-	cmd, err := cursorACPCommand(ctx, model)
-	if err != nil {
-		return cursorACPTransport{}, err
-	}
+func startCursorACPTransportFromCmd(cmd *exec.Cmd, cwd string, extraEnv map[string]string) (cursorACPTransport, error) {
 	if cwd != "" {
 		cmd.Dir = cwd
 	}
@@ -109,13 +111,37 @@ func openExecCursorACPTransport(ctx context.Context, cwd, model string, extraEnv
 	}, nil
 }
 
+func openExecCursorACPTransport(ctx context.Context, cwd, model string, extraEnv map[string]string) (cursorACPTransport, error) {
+	cmd, err := cursorACPCommand(ctx, model)
+	if err != nil {
+		return cursorACPTransport{}, err
+	}
+	return startCursorACPTransportFromCmd(cmd, cwd, extraEnv)
+}
+
+func defaultOpenCursorACPProbeTransport(ctx context.Context, cwd string) (cursorACPTransport, error) {
+	bin := findCursorAgentExecutable()
+	if bin == "" {
+		return cursorACPTransport{}, fmt.Errorf("%w: cursor-agent executable not found on PATH", errCursorACPUnavailable)
+	}
+	cmd := exec.CommandContext(ctx, bin, "-f", "acp")
+	return startCursorACPTransportFromCmd(cmd, cwd, nil)
+}
+
+// cursorACPCLIModel strips any trailing "[1m]" context marker before passing a model to
+// `cursor-agent --model <m> acp`, which rejects "[1m]" on the CLI flag and instead switches
+// context windows via ACP `session/set_config_option("context", "1m")`.
+func cursorACPCLIModel(model string) string {
+	return strings.TrimSpace(proto.TrimModelWindow(model))
+}
+
 func defaultCursorACPCommand(ctx context.Context, model string) (*exec.Cmd, error) {
 	bin := findCursorAgentExecutable()
 	if bin == "" {
 		return nil, fmt.Errorf("%w: cursor-agent executable not found on PATH", errCursorACPUnavailable)
 	}
 	args := make([]string, 0, 3)
-	if m := strings.TrimSpace(model); m != "" {
+	if m := cursorACPCLIModel(model); m != "" {
 		args = append(args, "--model", m)
 	}
 	args = append(args, "acp")
@@ -443,8 +469,29 @@ func startCursorACPProc(
 	onRequest func(ctx context.Context, method string, params json.RawMessage) (any, *acpRPCError),
 	onExit func(proc *cursorACPProc, err error),
 ) (*cursorACPProc, acpInitializeResult, error) {
+	cliModel := cursorACPCLIModel(model)
+	return startCursorACPProcWithTransport(
+		parent,
+		version,
+		func(procCtx context.Context) (cursorACPTransport, error) {
+			return openCursorACPTransport(procCtx, cwd, cliModel, extraEnv)
+		},
+		onNotify,
+		onRequest,
+		onExit,
+	)
+}
+
+func startCursorACPProcWithTransport(
+	parent context.Context,
+	version string,
+	open func(procCtx context.Context) (cursorACPTransport, error),
+	onNotify func(method string, params json.RawMessage),
+	onRequest func(ctx context.Context, method string, params json.RawMessage) (any, *acpRPCError),
+	onExit func(proc *cursorACPProc, err error),
+) (*cursorACPProc, acpInitializeResult, error) {
 	procCtx, cancel := context.WithCancel(context.Background())
-	tr, err := openCursorACPTransport(procCtx, cwd, model, extraEnv)
+	tr, err := open(procCtx)
 	if err != nil {
 		cancel()
 		return nil, acpInitializeResult{}, err

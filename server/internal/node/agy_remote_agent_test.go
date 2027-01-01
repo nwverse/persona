@@ -45,7 +45,7 @@ func helloFeatures(t *testing.T, f *fakeRuntime) []string {
 // is latched remote (memory tools, confirmed writes, no always-allow keys).
 func TestAgyRemoteRuntimeIsExternalAndLatchesRemote(t *testing.T) {
 	n, hub := runtimeNode(t)
-	t.Cleanup(func() { n.gates().Close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	assistantHub(hub)
 	host := dialRuntime(t, n, agyRemoteHello())
 
@@ -90,8 +90,8 @@ func TestAgyRemoteRuntimeIsExternalAndLatchesRemote(t *testing.T) {
 	if !ok || !st.RemoteAgent {
 		t.Fatalf("session state %+v (ok=%v): want the RemoteAgent latch", st, ok)
 	}
-	if !n.isRemoteRuntimeSession(sid) {
-		t.Fatal("isRemoteRuntimeSession = false for a session of the remote-agent instance")
+	if !n.RemoteSession(sid) {
+		t.Fatal("RemoteSession = false for a session of the remote-agent instance")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -100,9 +100,9 @@ func TestAgyRemoteRuntimeIsExternalAndLatchesRemote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !h.remoteAgent() || h.assistantEnvironment() || n.isBuiltinAgyRuntime(h) || n.runtimeSupportsInbox(h) {
+	if !h.RemoteAgent() || h.AssistantEnvironment() || n.isBuiltinAgyRuntime(h) || n.runtimeSupportsInbox(h) {
 		t.Fatalf("remoteAgent=%v assistantEnvironment=%v builtinAgy=%v inbox=%v; want true/false/false/false",
-			h.remoteAgent(), h.assistantEnvironment(), n.isBuiltinAgyRuntime(h), n.runtimeSupportsInbox(h))
+			h.RemoteAgent(), h.AssistantEnvironment(), n.isBuiltinAgyRuntime(h), n.runtimeSupportsInbox(h))
 	}
 
 	allow := true
@@ -128,7 +128,7 @@ func TestAgyRemoteRuntimeIsExternalAndLatchesRemote(t *testing.T) {
 // remote latch belongs to the connection that declared it, never to the agent kind.
 func TestAgyLocalInstanceNextToRemoteStaysLocal(t *testing.T) {
 	n, hub := runtimeNode(t)
-	t.Cleanup(func() { n.gates().Close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	assistantHub(hub)
 	dialRuntime(t, n, agyRemoteHello())
 	local := dialRuntime(t, n, map[string]any{
@@ -154,7 +154,7 @@ func TestAgyLocalInstanceNextToRemoteStaysLocal(t *testing.T) {
 	if st, ok := recordtest.Get(n.state, sid); !ok || st.RemoteAgent {
 		t.Fatalf("local session state %+v (ok=%v): must not carry the RemoteAgent latch", st, ok)
 	}
-	if n.isRemoteRuntimeSession(sid) {
+	if n.RemoteSession(sid) {
 		t.Fatal("a local instance's session was taken for a remote one")
 	}
 	if sends := local.got("session.send"); len(sends) != 1 || strings.Contains(string(sends[0]), "memory_write") {

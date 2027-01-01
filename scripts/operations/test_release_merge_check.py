@@ -152,6 +152,27 @@ class ReleaseMergeCheckTests(unittest.TestCase):
             with self.assertRaises(subject.CheckError):
                 subject.receipt(plan_path, 121, 901, "d" * 64)
 
+    def test_receipt_seals_supersedes_when_present_and_omits_when_empty(self):
+        import tempfile
+        pin = "0.30.0=" + "f" * 40
+        base_plan = {
+            "repository": "nwverse/persona", "pr": 7, "source_commit": "a" * 40, "merge_commit": "b" * 40,
+            "commit": "c" * 40, "version": "0.31.0", "channel": "release", "bridge": "none",
+            "build": 202612151000, "policy_sha256": "e" * 64, "artifacts": [{"name": "latest.json"}],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_path = Path(tmp) / "plan.json"
+            plan_path.write_text(json.dumps(base_plan), encoding="utf-8")
+            self.assertNotIn("supersedes", subject.receipt(plan_path, 121, 901, "d" * 64))
+
+            plan_path.write_text(json.dumps({**base_plan, "supersedes": [pin]}), encoding="utf-8")
+            sealed = subject.receipt(plan_path, 121, 901, "d" * 64)
+            self.assertEqual(sealed["supersedes"], [pin])
+
+            plan_path.write_text(json.dumps({**base_plan, "supersedes": pin}), encoding="utf-8")
+            with self.assertRaisesRegex(subject.CheckError, "supersedes"):
+                subject.receipt(plan_path, 121, 901, "d" * 64)
+
 
 if __name__ == "__main__":
     unittest.main()

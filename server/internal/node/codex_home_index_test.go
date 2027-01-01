@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
@@ -541,7 +542,7 @@ func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testin
 
 			// 2. Live runtime claim suppresses the history row on a healthy pass.
 			pass := newListRound()
-			pass.runtimes = map[string]codexClaim{slowID: {session: "rt-1", live: true}}
+			pass.runtimes = map[string]runtimewire.CodexThreadClaim{slowID: {Session: "rt-1", Live: true}}
 			if rows := n.codexSessionsIn(map[string]bool{}, pass); len(rows) != 0 {
 				t.Fatalf("live runtime claim did not suppress history row: %+v", rows)
 			}

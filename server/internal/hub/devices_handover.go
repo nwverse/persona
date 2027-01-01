@@ -256,8 +256,8 @@ func (h *Hub) ApplyLinkConfig(out *devicewire.Config) {
 
 func (h *Hub) DevicesMesh() *devicewire.Mesh { return h.devicesMesh() }
 func (h *Hub) WarnKeeperOld(manager string)  { h.warnKeeperOld(manager) }
-func (h *Hub) TrustUnknown() bool            { return h.trustUnknown() }
-func (h *Hub) PendingMachineIDs() []string   { return h.pendingMachineIDs() }
+func (h *Hub) TrustUnknown() bool            { return h.trust.Unknown() }
+func (h *Hub) PendingMachineIDs() []string   { return h.trust.PendingIDs() }
 func (h *Hub) Revocations() ([]wireids.MachineID, []devicewire.NodeUID) {
 	return h.trust.revocations.Snapshot()
 }

@@ -271,7 +271,7 @@ func TestAppPairCodeOnIPv6LAN(t *testing.T) {
 		{name: "IPv4 listener", addresses: []localAddress{lan}, configure: func(c *Config) { c.Listen = "0.0.0.0:18660" }, want: defaultURL},
 		{name: "different port", addresses: []localAddress{lan}, configure: func(c *Config) { c.Listen = ":19443" }, want: defaultURL},
 		{name: "TLS configured", addresses: []localAddress{lan}, configure: func(c *Config) { c.Public.TLSListen = ":19443" }, want: defaultURL},
-		{name: "proxy protocol", addresses: []localAddress{lan}, configure: func(c *Config) { c.Security.ProxyProtocol = &ProxyProtocolConfig{} }, want: defaultURL},
+		{name: "proxy protocol", addresses: []localAddress{lan}, configure: func(c *Config) { c.Security.ProxyProtocol = &httpauth.ProxyProtocolConfig{} }, want: defaultURL},
 		{name: "LAN opted out", addresses: []localAddress{lan}, configure: func(c *Config) { c.Public.AdvertiseLAN = new(bool) }, want: defaultURL},
 		{name: "LAN alternate configured", configure: func(c *Config) { c.Public.Advertise = []string{lanURL} }, want: defaultURL},
 		{name: "custom URL", addresses: []localAddress{lan}, configure: func(c *Config) { c.PublicURL = "https://hub.example.com/persona" }, want: "https://hub.example.com/persona"},

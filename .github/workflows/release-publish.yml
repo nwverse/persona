@@ -163,6 +163,9 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$GH_TOKEN" || { echo 'persona-release is missing RELEASE_PR_TOKEN; refusing an unauthorized tag actor' >&2; exit 1; }
+          if [[ "$CHANNEL" = release ]]; then
+            python3 scripts/operations/release_pr.py --repository "$REPOSITORY" --channel "$CHANNEL" check-supersedes --plan release/plan.json
+          fi
           python3 scripts/operations/release_pr.py --repository "$REPOSITORY" --channel "$CHANNEL" tag --plan release/plan.json
 
   darwin-sign-gate:
@@ -511,6 +514,7 @@ jobs:
           TAG: v${{ needs.authorize.outputs.version }}
         run: |
           set -euo pipefail
+          python3 scripts/operations/release_pr.py --repository "$REPOSITORY" --channel release check-supersedes --plan release/plan.json --manifest release/downloads/latest.json
           python3 scripts/operations/stable_release.py --repository "$REPOSITORY" --tag "$TAG" --manifest release/downloads/latest.json --plan release/plan.json
           image="ghcr.io/$(printf '%s' "$REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin

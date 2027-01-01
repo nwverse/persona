@@ -31,6 +31,30 @@ type rolePermEnv struct {
 	st  *roleBoundaryStore
 }
 
+// The manager reads a tool caller from its connected computer's inventory.
+type roleCallerDevices struct {
+	*devices.Devices
+	callers []proto.Session
+}
+
+func (d roleCallerDevices) Summary(machine string) (devices.Summary, bool) {
+	for _, row := range d.callers {
+		if row.MachineID == machine && !row.Assistant {
+			return devices.Summary{ID: machine, Name: machine}, true
+		}
+	}
+	return d.Devices.Summary(machine)
+}
+
+func (d roleCallerDevices) Session(machine, id string) (proto.Session, bool) {
+	for _, row := range d.callers {
+		if row.MachineID == machine && row.SessionID == id {
+			return row, true
+		}
+	}
+	return d.Devices.Session(machine, id)
+}
+
 func newRolePermEnv(t *testing.T, globalTier string, roles map[string]assistantwire.ModelTier, sessions []proto.Session) *rolePermEnv {
 	t.Helper()
 	ctx := context.Background()
@@ -60,7 +84,7 @@ func newRolePermEnv(t *testing.T, globalTier string, roles map[string]assistantw
 	}
 	st := newRoleBoundaryStore(mem)
 	svc := assistant.New(assistant.Options{
-		Hub: hub, Devices: devices.New(devices.Options{}), Store: func() assistant.Store { return st },
+		Hub: hub, Devices: roleCallerDevices{devices.New(devices.Options{}), sessions}, Store: func() assistant.Store { return st },
 		Logf: func(string, ...any) {}, Modules: kernel.Builtin(), ID: "assistant",
 	})
 	return &rolePermEnv{svc: svc, hub: hub, st: st}
@@ -163,12 +187,12 @@ func TestRolePipelineWritableStageInheritsGlobalFullAccess(t *testing.T) {
 		},
 	})
 
-	// Stage 0 (readonly) must stay enforce_readonly even under global Full access.
+	// Stage 0 (readonly) runs with prompt constraint without enforce_readonly.
 	env.hub.waitStarts(t, 1)
 	waitLinkedSession(t, env.svc, env.hub, "rp-sess-1")
 	s0 := env.hub.startAt(0)
-	if s0["enforce_readonly"] != true {
-		t.Fatalf("stage 0 readonly params = %+v, want enforce_readonly=true", s0)
+	if s0["enforce_readonly"] != nil {
+		t.Fatalf("stage 0 readonly params = %+v, want no enforce_readonly", s0)
 	}
 
 	// Handoff Stage 0 (readonly) -> Stage 1 (writable @dev) must inherit global Full access (bypassPermissions),
@@ -183,7 +207,7 @@ func TestRolePipelineWritableStageInheritsGlobalFullAccess(t *testing.T) {
 		t.Fatalf("stage 1 writable params = %+v, want permission_mode=bypassPermissions without readonly", s1)
 	}
 
-	// Handoff Stage 1 (writable) -> Stage 2 (readonly @review) must stay strictly enforce_readonly.
+	// Handoff Stage 1 (writable) -> Stage 2 (readonly @review) uses prompt constraint without enforce_readonly.
 	head := strings.Repeat("b", 40)
 	env.reportStageDone(t, "rp-sess-2", map[string]any{
 		"kind": "done", "text": "Fix implemented.", "head": head, "findings": []string{},
@@ -191,8 +215,8 @@ func TestRolePipelineWritableStageInheritsGlobalFullAccess(t *testing.T) {
 	env.hub.waitStarts(t, 3)
 	waitLinkedSession(t, env.svc, env.hub, "rp-sess-3")
 	s2 := env.hub.startAt(2)
-	if s2["enforce_readonly"] != true || s2["permission_mode"] != proto.ModePlan {
-		t.Fatalf("stage 2 readonly params = %+v, want enforce_readonly=true permission_mode=plan", s2)
+	if s2["enforce_readonly"] != nil || s2["readonly"] != true {
+		t.Fatalf("stage 2 readonly params = %+v, want readonly=true without enforce_readonly", s2)
 	}
 }
 
@@ -501,8 +525,8 @@ func TestRolePipelineInitialStageDoesNotPanicWhenCollaborationRolesDisabledBefor
 	}
 	hub.waitStarts(t, 1)
 	s0 := hub.startAt(0)
-	if s0["enforce_readonly"] != true {
-		t.Fatalf("stage 0 readonly params = %+v, want enforce_readonly=true", s0)
+	if s0["enforce_readonly"] != nil {
+		t.Fatalf("stage 0 readonly params = %+v, want no enforce_readonly", s0)
 	}
 	prompt, _ := s0["prompt"].(string)
 	if !strings.Contains(prompt, "Investigate Stage 0 carefully.") {

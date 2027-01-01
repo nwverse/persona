@@ -43,23 +43,17 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 		"machine_id": "box", "cwd": "/code/app", "launcher": "codex",
 		"message_id": "m-cross-1", "text": "Run Linux checks.",
 	})
-	resCross := s.mcpCall(ctx, parent.Ref.Machine, parent.Ref.Session, "a2a_send", rawCross, false)
-	if resCross.IsError {
-		t.Fatalf("default cross-machine launch failed: %s", resultText(resCross))
-	}
-	var crossView assistantwire.A2ATaskView
-	if err := json.Unmarshal([]byte(resultText(resCross)), &crossView); err != nil {
-		t.Fatal(err)
-	}
+	resCross := s.mcpCall(devicewire.WithSourcePermission(ctx, testSourcePermission(parent.Ref.Session, "a2a_send", rawCross, "prompting")), parent.Ref.Machine, parent.Ref.Session, "a2a_send", rawCross, false)
+	crossID := presetsTaskID(t, resCross)
 	cfg := s.a2aHop.A2AConfig(ctx)
-	processMemA2A(t, s, st, cfg, crossView.ID)
+	processMemA2A(t, s, st, cfg, crossID)
 	var tk *a2ahop.Task
 	waitFor(t, "cross launch finished", func() bool {
 		var err error
-		tk, err = a2ahop.DecodeA2A(st.A2AGet(ctx, crossView.ID))
+		tk, err = a2ahop.DecodeA2A(st.A2AGet(ctx, crossID))
 		return err == nil && tk != nil && tk.Launch != nil && !tk.Launch.Pending
 	})
-	if !tk.Launch.Subagent || len(h.starts) != 1 || h.starts[0]["permission_mode"] != "plan" {
+	if !tk.Launch.Subagent || len(h.starts) != 1 || h.starts[0]["permission_mode"] != "acceptEdits" || h.starts[0]["enforce_readonly"] == true {
 		t.Fatalf("cross launch = %+v, starts = %+v", tk.Launch, h.starts)
 	}
 
@@ -91,8 +85,10 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 		t.Fatalf("same-machine launch permission_mode not honored: %+v", h.starts)
 	}
 
-	// 3. Permission policy (each mode's rank: dispatchcap's TestPermissionModeRank): prompting attestation caps at
-	// "default", allowing it but rejecting "acceptEdits", "auto", and "bypassPermissions".
+	// 3. A cached bypass mode cannot upgrade a prompting observation or replace a missing one.
+	h.mu.Lock()
+	h.sessions[parent.Ref.Machine][0].PermissionMode = proto.ModeBypass
+	h.mu.Unlock()
 	for _, mode := range []string{"acceptEdits", "auto", "bypassPermissions", "dontAsk"} {
 		rawMode, _ := json.Marshal(map[string]any{
 			"machine_id": "box", "cwd": "/code/app", "permission_mode": mode,
@@ -102,8 +98,6 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 		if r := s.mcpCall(promptCtx, parent.Ref.Machine, parent.Ref.Session, "a2a_send", rawMode, false); !r.IsError {
 			t.Fatalf("prompting attestation allowed %q: %s", mode, resultText(r))
 		}
-		// Even with cached bypassPermissions on the session row, missing live attestation rejects "auto" and above.
-		h.sessions[parent.Ref.Machine][0].PermissionMode = "bypassPermissions"
 		if r := s.mcpCall(ctx, parent.Ref.Machine, parent.Ref.Session, "a2a_send", rawMode, false); !r.IsError {
 			t.Fatalf("cached bypass session without live attestation allowed %q: %s", mode, resultText(r))
 		}
@@ -132,11 +126,7 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 
 	// 5. Simulated restart: even a 90-day-old A2A subagent still listed recovers full provenance
 	// via A2ALaunchesForTargets (no 30-day or 2000-row truncation).
-	st.mu.Lock()
-	oldRow := st.rows[tk.ID]
-	oldRow.Created = time.Now().Add(-90 * 24 * time.Hour).UTC()
-	st.rows[tk.ID] = oldRow
-	st.mu.Unlock()
+	st.SetCreated(tk.ID, time.Now().Add(-90*24*time.Hour).UTC())
 	restarted := New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)})
 	subRef := tk.Target()
 	boxRows := []proto.Session{
@@ -192,7 +182,7 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 	}
 	// Depth-1 guard still prevents subagent from launching a grandchild.
 	gcArgs, _ := json.Marshal(map[string]any{"machine_id": "mac", "cwd": "/code/app", "message_id": "m-gc", "text": "Grandchild."})
-	if r := restarted.mcpCall(ctx, subRef.Machine, subRef.Session, "a2a_send", gcArgs, false); !r.IsError || !strings.Contains(resultText(r), "does not dispatch") {
+	if r := restarted.mcpCall(devicewire.WithSourcePermission(ctx, testSourcePermission(subRef.Session, "a2a_send", gcArgs, "prompting")), subRef.Machine, subRef.Session, "a2a_send", gcArgs, false); !r.IsError || !strings.Contains(resultText(r), "does not dispatch") {
 		t.Fatalf("subagent bypassed depth-1 guard: %s", resultText(r))
 	}
 	doneArgs, _ := json.Marshal(map[string]any{"task_id": tk.ID, "message_id": "r-done", "state": a2ahop.Complete, "text": "All green."})
@@ -221,7 +211,7 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 	h.offline = map[string]bool{"box": true}
 	h.mu.Unlock()
 	rawQueued, _ := json.Marshal(map[string]any{"machine_id": "box", "cwd": "/code/app", "message_id": "m-queued-offline", "text": "Run when box returns."})
-	resQueued := restarted.mcpCall(ctx, parent.Ref.Machine, parent.Ref.Session, "a2a_send", rawQueued, false)
+	resQueued := restarted.mcpCall(devicewire.WithSourcePermission(ctx, testSourcePermission(parent.Ref.Session, "a2a_send", rawQueued, "bypass")), parent.Ref.Machine, parent.Ref.Session, "a2a_send", rawQueued, false)
 	if resQueued.IsError {
 		t.Fatalf("offline queued launch failed to enqueue: %s", resultText(resQueued))
 	}
@@ -231,7 +221,7 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 	}
 	// Also enqueue a second launch and mark it already attempted (a2aSending) to verify launch=false does not clobber it.
 	rawInflight, _ := json.Marshal(map[string]any{"machine_id": "box", "cwd": "/code/app", "message_id": "m-inflight-offline", "text": "Already sent."})
-	resInflight := restarted.mcpCall(ctx, parent.Ref.Machine, parent.Ref.Session, "a2a_send", rawInflight, false)
+	resInflight := restarted.mcpCall(devicewire.WithSourcePermission(ctx, testSourcePermission(parent.Ref.Session, "a2a_send", rawInflight, "bypass")), parent.Ref.Machine, parent.Ref.Session, "a2a_send", rawInflight, false)
 	if resInflight.IsError {
 		t.Fatalf("inflight launch enqueue failed: %s", resultText(resInflight))
 	}
@@ -284,10 +274,11 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 }
 
 // End-to-end manager mcp.call envelope verification for a2a_send live SourcePermission attestation:
-// bypass permits acceptEdits, prompting permits default and rejects acceptEdits, missing/mismatched fails closed.
+// A default caller cannot request acceptEdits. Missing or mismatched observations fail closed.
 func TestA2ASendNodeRequestLiveSourcePermission(t *testing.T) {
 	ctx := context.Background()
 	s, h, _, parent, _ := memA2AFixture(t)
+	h.setSessions("mac", proto.Session{SessionID: parent.Ref.Session, Status: proto.StatusWorking, Agent: "claude", PermissionMode: proto.ModeDefault})
 	d := newFleetDevs()
 	d.add("mac", "Mac")
 	d.add("box", "Box")
@@ -323,11 +314,11 @@ func TestA2ASendNodeRequestLiveSourcePermission(t *testing.T) {
 		if strings.Contains(msg, "source-node") || strings.Contains(msg, "attestation") {
 			t.Fatalf("unattested refusal leaked internal jargon: %s", msg)
 		}
-		if !strings.Contains(msg, "plan") || !strings.Contains(msg, "bypassPermissions") {
+		if !strings.Contains(msg, "verify") || !strings.Contains(msg, "nothing was started") {
 			t.Fatalf("unattested refusal missing plain-language next steps: %s", msg)
 		}
 	}
-	// Prompting proof rejects acceptEdits with plain-language current-permission explanation...
+	// Explain the current session limit when the request exceeds default.
 	if res := call(argsEdit, testSourcePermission(parent.Ref.Session, "a2a_send", rawEdit, "prompting")); !res.IsError {
 		t.Fatalf("prompting attestation allowed acceptEdits: %s", resultText(res))
 	} else {
@@ -335,16 +326,20 @@ func TestA2ASendNodeRequestLiveSourcePermission(t *testing.T) {
 		if strings.Contains(msg, "source-node") || strings.Contains(msg, "attestation") || strings.Contains(msg, "permission class") {
 			t.Fatalf("prompting refusal leaked internal jargon: %s", msg)
 		}
-		if !strings.Contains(msg, "approval prompts") || !strings.Contains(msg, "bypassPermissions") {
+		if !strings.Contains(msg, "default") || !strings.Contains(msg, "acceptEdits") {
 			t.Fatalf("prompting refusal missing current-permission and next-step guidance: %s", msg)
 		}
 	}
-	// ...and accepts default.
+	// A request at that limit is allowed.
 	argsDef := map[string]any{"machine_id": "box", "cwd": "/code/app", "permission_mode": "default", "message_id": "m-nr-2", "text": "Check."}
 	rawDef, _ := json.Marshal(argsDef)
 	if res := call(argsDef, testSourcePermission(parent.Ref.Session, "a2a_send", rawDef, "prompting")); res.IsError {
 		t.Fatalf("prompting attestation rejected default: %s", resultText(res))
 	}
+	h.mu.Lock()
+	h.sessions[parent.Ref.Machine][0].PermissionMode = proto.ModeBypass
+	d.setSessions(parent.Ref.Machine, h.sessions[parent.Ref.Machine])
+	h.mu.Unlock()
 	// Bypass proof accepts acceptEdits and bypassPermissions (including launcher=agy).
 	if res := call(argsEdit, testSourcePermission(parent.Ref.Session, "a2a_send", rawEdit, "bypass")); res.IsError {
 		t.Fatalf("bypass attestation rejected acceptEdits: %s", resultText(res))
@@ -398,18 +393,14 @@ func TestSubagentCheckedWarmRefreshZeroQueriesAndPerMachinePrune(t *testing.T) {
 	if !rows1[2].IsSubagent || rows1[2].A2ATaskID() != "task-warm-1" {
 		t.Fatalf("sub-1 not decorated on cold pass: %+v %+v", rows1[2], rows1[2].Hierarchy)
 	}
-	st.mu.Lock()
-	afterCold := st.launchQueries
-	st.mu.Unlock()
+	afterCold := st.LaunchQueries()
 	if afterCold == 0 {
 		t.Fatal("expected cold pass to query A2ALaunchesForTargets")
 	}
 
 	// Pass 2: unchanged warm refresh (live + archived) MUST perform ZERO A2ALaunchesForTargets queries.
 	_ = buildComplete([]string{"live-1", "live-2", "sub-1"}, []string{"arch-1"})
-	st.mu.Lock()
-	afterWarm := st.launchQueries
-	st.mu.Unlock()
+	afterWarm := st.LaunchQueries()
 	if afterWarm != afterCold {
 		t.Fatalf("warm refresh queried A2ALaunchesForTargets %d extra times (cold=%d warm=%d); archived negative cache was pruned prematurely",
 			afterWarm-afterCold, afterCold, afterWarm)
@@ -691,9 +682,7 @@ func TestSubagentCheckedRetainsArchivedAcrossPublishAndRefresh(t *testing.T) {
 		t.Fatal("sub-1 missing expected A2A subagent provenance after live refresh")
 	}
 
-	st.mu.Lock()
-	afterCold := st.launchQueries
-	st.mu.Unlock()
+	afterCold := st.LaunchQueries()
 	if afterCold == 0 {
 		t.Fatal("expected cold pass to query A2ALaunchesForTargets")
 	}
@@ -702,9 +691,7 @@ func TestSubagentCheckedRetainsArchivedAcrossPublishAndRefresh(t *testing.T) {
 	for round := range 4 {
 		s.publishList("mac")
 		buf = s.decoratedInto("mac", buf)
-		st.mu.Lock()
-		got := st.launchQueries
-		st.mu.Unlock()
+		got := st.LaunchQueries()
 		if got != afterCold {
 			t.Fatalf("warm alternating round %d queried A2ALaunchesForTargets %d extra times (cold=%d now=%d)",
 				round, got-afterCold, afterCold, got)
@@ -714,9 +701,7 @@ func TestSubagentCheckedRetainsArchivedAcrossPublishAndRefresh(t *testing.T) {
 	// Consecutive publishList calls with node-listed archived rows MUST also make ZERO queries.
 	for round := range 3 {
 		s.publishList("mac")
-		st.mu.Lock()
-		got := st.launchQueries
-		st.mu.Unlock()
+		got := st.LaunchQueries()
 		if got != afterCold {
 			t.Fatalf("warm consecutive publish %d queried A2ALaunchesForTargets %d extra times", round, got-afterCold)
 		}
@@ -772,9 +757,7 @@ func BenchmarkSubagentCheckedAlternatingPublishAndRefresh(b *testing.B) {
 	s.publishList("mac")
 	buf = s.decoratedInto("mac", buf)
 
-	st.mu.Lock()
-	startQueries := st.launchQueries
-	st.mu.Unlock()
+	startQueries := st.LaunchQueries()
 
 	b.ReportAllocs()
 	n := 0
@@ -786,9 +769,7 @@ func BenchmarkSubagentCheckedAlternatingPublishAndRefresh(b *testing.B) {
 		buf = s.decoratedInto("mac", buf)
 	}
 
-	st.mu.Lock()
-	queries := st.launchQueries - startQueries
-	st.mu.Unlock()
+	queries := st.LaunchQueries() - startQueries
 	b.ReportMetric(float64(queries)/float64(n), "queries/op")
 }
 

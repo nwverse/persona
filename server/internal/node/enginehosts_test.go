@@ -19,6 +19,8 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/engineport"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -156,25 +158,25 @@ func TestEngineUsePreservesLegacyRuntime(t *testing.T) {
 	n, _ := testNode(t)
 	n.hosts = host.NewRegistry()
 	t.Cleanup(n.engLists.Wait)
-	registry := newRuntimeRegistry()
+	registry := newRuntimeDir()
 	n.runtimes = registry
-	registry.setHostOff(n.engineHostOff)
-	connect := func(id string) *runtimeConn {
-		hello := runtimeHello{Runtime: id, Launcher: "shared"}
+	registry.SetHostOff(n.engineHostOff)
+	connect := func(id string) *runtimeowner.Conn {
+		hello := runtimewire.Hello{Runtime: id, Launcher: "shared"}
 		hello.Caps.Start = true
-		conn := registry.add(nil)
-		if _, err := registry.hello(conn, hello, nil, nil); err != nil {
+		conn := registry.Add(nil)
+		if _, err := registry.Hello(conn, hello, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		return conn
 	}
 	first, second := connect(proto.EnginePaseo), connect("other")
 	const id = "paseo-legacy"
-	registry.setSessions(first, []proto.Session{{SessionID: id, Status: proto.StatusWorking}})
-	registry.watches.Load().Watch(first.serial, id, 17, "", t.Context())
+	registry.SetSessions(first, []proto.Session{{SessionID: id, Status: proto.StatusWorking}})
+	registry.Book().Watch(first.Serial(), id, 17, "", t.Context())
 	for _, step := range []struct {
 		request string
-		owner   *runtimeConn
+		owner   *runtimeowner.Conn
 	}{
 		{`{"engine":"paseo"}`, first},
 		{`{"hosts":[],"engine":"herdr"}`, second},
@@ -183,11 +185,11 @@ func TestEngineUsePreservesLegacyRuntime(t *testing.T) {
 		if _, err := n.handle(t.Context(), "engine.use", json.RawMessage(step.request)); err != nil {
 			t.Fatal(err)
 		}
-		if offers := registry.launchers(); len(offers) != 1 || offers[0].Source != step.owner.id() || registry.launcherRuntime("shared") != step.owner {
+		if offers := registry.Launchers(); len(offers) != 1 || offers[0].Source != step.owner.ID() || registry.LauncherRuntime("shared") != step.owner {
 			t.Fatalf("%s: launcher listing and dispatch disagree", step.request)
 		}
-		rows := registry.appendSessions(nil)
-		if len(rows) != 1 || rows[0].SessionID != id || registry.ownerOf(id) != first || !registry.watches.Load().On(first.serial, id) || registry.watches.Load().Cursor(id) != 17 {
+		rows := registry.AppendSessions(nil)
+		if len(rows) != 1 || rows[0].SessionID != id || registry.OwnerOf(id) != first || !registry.Book().On(first.Serial(), id) || registry.Book().Cursor(id) != 17 {
 			t.Fatalf("%s: lost the running session or watch cursor: %+v", step.request, rows)
 		}
 	}

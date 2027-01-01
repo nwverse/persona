@@ -9,6 +9,7 @@ package dispatchcap
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -242,15 +243,11 @@ func TaskDefault(fit TaskLauncher, readonly bool, current, configured string, al
 	return current
 }
 
-// PromptOnlyReadonlyMode is the mode a read-only Agent starts in when instructions alone hold it back, the same for its
-// first start, a pipeline stage and a replacement. A start that names no mode falls back to plan, and Claude Code
-// without the guard then really plans and waits for an approval. Codex keeps its plan sandbox for a read-only role.
-func PromptOnlyReadonlyMode(fit TaskLauncher, readonlyRole bool) string {
-	mode := proto.ModeDefault
-	if readonlyRole {
-		mode = proto.ModePlan
-	}
-	return TaskDefault(fit, true, mode, "", nil)
+// PromptOnlyReadonlyMode is the mode a read-only Agent starts in when prompt instructions hold it back, the same for
+// its first start, a pipeline stage and a replacement. Allow-all launchers run bypassPermissions; others default to
+// normal default permission mode instead of forcing plan mode.
+func PromptOnlyReadonlyMode(fit TaskLauncher, _ bool) string {
+	return TaskDefault(fit, true, proto.ModeDefault, "", nil)
 }
 
 // ReviewMode is the mode a pipeline review starts in when only its instructions hold it back: never plan, in which an
@@ -265,4 +262,18 @@ func ReviewMode(fit TaskLauncher, limit string) string {
 		return limit
 	}
 	return proto.ModeDefault
+}
+
+// LaunchReceipt distinguishes the admitted mode from the node's observation.
+func LaunchReceipt(r assistantwire.ResolvedLaunchWire, actual string) string {
+	line := fmt.Sprintf("capability=%s, permission_mode=%s, enforce_readonly=%t, observed=%s", r.Capability, r.LegacyMode, r.EnforcesReadonly(), cmp.Or(actual, "unverified"))
+	switch {
+	case r.EnforcesReadonly():
+		line += ". The read-only restriction prevents writes."
+	case r.LegacyMode == proto.ModePlan:
+		line += ". Execution requires plan approval within the workspace limit."
+	case r.Capability == "workspace" && r.LegacyMode == proto.ModeDefault:
+		line += ". The verified grant is limited to workspace access with approval prompts."
+	}
+	return line
 }

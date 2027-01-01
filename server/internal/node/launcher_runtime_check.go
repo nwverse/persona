@@ -94,7 +94,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 	h := n.runtimeOfIn(ctx, name)
 	if h == nil && !profile && !n.usesAgyPane(ctx, name, "") {
 		if m, ok := n.managed.Launcher(name); ok && m.AgentType() == agyAgent {
-			h = n.runtimes.launcherRuntime(agyAgent)
+			h = n.runtimes.LauncherRuntime(agyAgent)
 		}
 	}
 	if h != nil {
@@ -103,9 +103,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 				result.QuotaScope = agyprofile.Scope(id)
 				return result
 			}
-			h.mu.Lock()
-			runtime := h.hello.Runtime
-			h.mu.Unlock()
+			runtime := h.ID()
 			result.QuotaScope = n.runtimeQuotaScope(runtime, name)
 			return result
 		}

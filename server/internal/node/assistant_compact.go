@@ -12,6 +12,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -41,7 +42,7 @@ func (n *Node) takeWarmOverflowHeal(id string, p *nodeassistant.Process) (taken 
 	if !n.processes.TakeWarmOverflowHeal(id, p) {
 		return nil, false
 	}
-	p.KeepLaunch(&n.policy)
+	p.KeepLaunch(n.commands.Policy())
 	n.seat().Forget(p, false) // n->k (#33387)
 	return p, true
 }
@@ -308,7 +309,7 @@ func (c codexCLI) compactDir(id, _ string, st record.View, _, _ bool) (string, e
 func (codexCLI) goesOn(string) bool { return true } // its app-server finds the thread, or refuses
 
 func (n *Node) startsAsMain(id string, stored bool, current modelExecution, answered bool) bool {
-	main, forget := nodeassistant.CompactStartsAsMain(stored, current.IsMain, current.OriginKnown, answered, n.policy.HasLaunch(id))
+	main, forget := nodeassistant.CompactStartsAsMain(stored, current.IsMain, current.OriginKnown, answered, n.commands.Policy().HasLaunch(id))
 	if forget {
 		n.writes().Forget(id, n.policyRecords())
 	}
@@ -326,7 +327,7 @@ func (n *Node) handoffReference(id string) (string, string) {
 	var path string
 	if conv := n.agyHandoffConversation(id); conv != "" {
 		native = conv
-		if localAgyCompactionRuntime(n.runtimes.ownerOf(id)) {
+		if localAgyCompactionRuntime(n.runtimes.OwnerOf(id)) {
 			if file := n.agyTranscriptFilePath(conv); n.scopedTranscriptAllows(file) {
 				path = file
 			}
@@ -336,12 +337,12 @@ func (n *Node) handoffReference(id string) (string, string) {
 			native = source.Thread()
 		} else if alias := n.runtimes.TranscriptOf(id); alias != "" {
 			native = alias
-		} else if runtimeSessionID(id) {
+		} else if runtimeowner.SessionID(id) {
 			if thread := n.RuntimeThread(id); thread != "" {
 				native, id = thread, thread
 			}
 		}
-		if nodeclient.ValidSessionID(native) || runtimeSessionID(id) {
+		if nodeclient.ValidSessionID(native) || runtimeowner.SessionID(id) {
 			path = n.TranscriptPath(id)
 		}
 	}
@@ -364,7 +365,7 @@ func (n *Node) assistantHandoff(ctx context.Context, id string, skipBackground, 
 	if host == nil {
 		return assistant.Handoff{}, sessionexec.Refusal("gone", "The runtime conversation history is unavailable.", nil)
 	}
-	items, err := nodeassistant.ReadHandoffItems(ctx, host.peer, id, summaryOnly)
+	items, err := nodeassistant.ReadHandoffItems(ctx, host.Peer(), id, summaryOnly)
 	if err != nil {
 		return assistant.Handoff{}, err
 	}

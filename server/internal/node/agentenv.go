@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/larkgate/approval"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 )
@@ -35,7 +36,7 @@ func envValue(env []string, k string) string {
 var startupOnlyEnv = []string{"DISABLE_AUTO_UPDATE", "DISABLE_UPDATE_PROMPT", "ZSH_DISABLE_COMPFIX", "POWERLEVEL9K_DISABLE_CONFIGURATION_WIZARD"}
 
 func assistantOnlyEnvNames() []string {
-	return modelswitch.AssistantEnvNames(trackKindEnv, categoriesEnv)
+	return modelswitch.AssistantEnvNames(approval.TrackKindEnv, categoriesEnv)
 }
 
 // rootAssign is `PERSONA_HOME=<dir> `, quoted with q: in front of a command another process runs (a pane's shell,

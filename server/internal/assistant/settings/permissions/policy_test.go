@@ -3,6 +3,7 @@ package permissions
 import (
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -321,6 +322,467 @@ func TestRapidPolicyProjectionAndEscalation(t *testing.T) {
 		projection, migration := s.PolicyProjection(watch)
 		if !permissionmodel.EqualPolicy(projection.Policy, next) || migration.Source != modelwire.MigrationSourceExplicitPolicy || migration.ReconciliationRequired {
 			t.Fatalf("stored policy did not round-trip: %+v %+v", projection, migration)
+		}
+	})
+}
+
+func TestParsePermissionPolicyPatchAcceptsEmptyScopeWithTier(t *testing.T) {
+	for _, raw := range []string{
+		`{"personal":{"money_spending":{"tier":"ask_every_time","scope":{}}}}`,
+		`{"personal":{"health_privacy":{"tier":"disabled","scope":{}}}}`,
+		`{"personal":{"speaking_as_owner":{"tier":"full_delegation","scope":{}}}}`,
+	} {
+		if _, err := parsePermissionPolicyPatch(json.RawMessage(raw)); err != nil {
+			t.Errorf("raw %s: unexpected error %v", raw, err)
+		}
+	}
+	// An empty scope object without a tier is still a bare no-op patch and fails closed.
+	for _, raw := range []string{
+		`{"personal":{"money_spending":{"scope":{}}}}`,
+		`{"personal":{"health_privacy":{"tier":null,"scope":{}}}}`,
+	} {
+		if _, err := parsePermissionPolicyPatch(json.RawMessage(raw)); err == nil {
+			t.Errorf("raw %s: expected strict parse error", raw)
+		}
+	}
+}
+
+func customScopedPolicy() modelwire.Policy {
+	p := permissionmodel.DeveloperVelocityPreset()
+	p.Trigger.AutomationRules = []modelwire.AutomationRuleSpec{{
+		ID: "r1", Source: "webhook", AllowedActions: []string{"read"}, TargetAllowlist: []string{"repo/*"},
+	}}
+	p.Trigger.ExternalAllowedActions = []string{"send"}
+	p.Personal.MoneySpending = modelwire.PersonalDomainPolicy{Tier: modelwire.PersonalAutoWithinScope,
+		Scope: modelwire.ScopeLimits{
+			PerTransactionCapCents: 500, DailyCapCents: 1000,
+			AllowedMerchants: []string{"shop.example", "grocer.*"}, AllowedRecipients: []string{"me@example.com"},
+		}}
+	p.Personal.HealthPrivacy = modelwire.PersonalDomainPolicy{Tier: modelwire.PersonalAutoWithinScope,
+		Scope: modelwire.ScopeLimits{AllowedChannels: []string{"clinic.example"}, AllowedRecipients: []string{"me@example.com"}}}
+	p.Personal.SpeakingAsOwner = modelwire.PersonalDomainPolicy{Tier: modelwire.PersonalAutoWithinScope,
+		Scope: modelwire.ScopeLimits{AllowedChannels: []string{"chat.example"}}}
+	p.Credentials.PasswordsLogin = modelwire.CredentialDomainPolicy{Tier: modelwire.CredentialManagedVaultAutoFill,
+		AllowedVaultTargets: []string{"vault://login/*"}}
+	return p
+}
+
+func customEmptyScopePolicy() modelwire.Policy {
+	p := permissionmodel.DefaultPolicy()
+	p.Personal.MoneySpending = modelwire.PersonalDomainPolicy{Tier: modelwire.PersonalAutoWithinScope}
+	p.Personal.HealthPrivacy = modelwire.PersonalDomainPolicy{Tier: modelwire.PersonalDisabled}
+	p.Personal.SpeakingAsOwner = modelwire.PersonalDomainPolicy{Tier: modelwire.PersonalFullDelegation}
+	return p
+}
+
+// staleDestinationPolicy carries stale scope limits, rules, external actions and vault targets that a
+// complete policy document write must replace instead of leaking into the written policy.
+func staleDestinationPolicy() modelwire.Policy {
+	p := customScopedPolicy()
+	p.Trigger.AutomationRules = []modelwire.AutomationRuleSpec{{
+		ID: "stale", Source: "schedule", AllowedActions: []string{"write"}, TargetAllowlist: []string{"repo/stale"},
+	}}
+	p.Trigger.ExternalAllowedActions = []string{"write"}
+	p.Personal.MoneySpending.Scope.AllowedChannels = []string{"stale.example"}
+	p.Personal.SpeakingAsOwner.Scope.AllowedRecipients = []string{"stale@example.com"}
+	p.Credentials.PasswordsLogin.AllowedVaultTargets = []string{"vault://stale/*"}
+	return p
+}
+
+func roundTripPolicies(t *testing.T) []struct {
+	name   string
+	policy modelwire.Policy
+	preset modelwire.PresetName
+} {
+	strict, _ := permissionmodel.Preset(modelwire.PresetStrictControl)
+	dev, _ := permissionmodel.Preset(modelwire.PresetDeveloperVelocity)
+	custody, _ := permissionmodel.Preset(modelwire.PresetFullCustody)
+	scoped := customScopedPolicy()
+	empty := customEmptyScopePolicy()
+	return []struct {
+		name   string
+		policy modelwire.Policy
+		preset modelwire.PresetName
+	}{
+		{"strict_control", strict, modelwire.PresetStrictControl},
+		{"developer_velocity", dev, modelwire.PresetDeveloperVelocity},
+		{"full_custody", custody, modelwire.PresetFullCustody},
+		{"custom_scoped", scoped, modelwire.PresetCustom},
+		{"custom_empty_scope", empty, modelwire.PresetCustom},
+	}
+}
+
+func TestPermissionPolicyFullDocumentRoundTrip(t *testing.T) {
+	stale := staleDestinationPolicy()
+	if err := permissionmodel.ValidatePolicy(stale); err != nil {
+		t.Fatalf("stale destination policy invalid: %v", err)
+	}
+	for _, tc := range roundTripPolicies(t) {
+		raw, err := json.Marshal(tc.policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		patch, err := parsePermissionPolicyPatch(raw)
+		if err != nil {
+			t.Fatalf("%s: full document rejected: %v\n%s", tc.name, err, raw)
+		}
+		got, err := resolvePermissionPolicy(*patch, stale)
+		if err != nil {
+			t.Fatalf("%s: resolve over stale policy: %v", tc.name, err)
+		}
+		if !permissionmodel.EqualPolicy(got, tc.policy) {
+			t.Fatalf("%s: full document write leaked stale state:\ngot=%+v\nwant=%+v", tc.name, got, tc.policy)
+		}
+		httpNext, code, err := ValidatePermissionPolicyHTTP(raw, ptr(true), stale)
+		if err != nil || code != "" {
+			t.Fatalf("%s: HTTP full document write failed: code=%q err=%v", tc.name, code, err)
+		}
+		if !permissionmodel.EqualPolicy(httpNext, tc.policy) {
+			t.Fatalf("%s: HTTP full document write drifted: %+v", tc.name, httpNext)
+		}
+		if gotPreset := permissionmodel.MatchingPreset(got); gotPreset != tc.preset {
+			t.Fatalf("%s: projected preset %q, want %q", tc.name, gotPreset, tc.preset)
+		}
+	}
+	// Presets serialize an empty scope object, which is the exact full-document roundtrip shape.
+	strict, _ := permissionmodel.Preset(modelwire.PresetStrictControl)
+	strictRaw, _ := json.Marshal(strict)
+	if !strings.Contains(string(strictRaw), `"scope":{}`) {
+		t.Fatalf("strict control document lacks empty scope object: %s", strictRaw)
+	}
+	// Switching a tier with an explicit empty scope clears any stale scope limits.
+	current := customScopedPolicy()
+	switchPatch, err := parsePermissionPolicyPatch(json.RawMessage(`{"personal":{"money_spending":{"tier":"ask_every_time","scope":{}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	switched, err := resolvePermissionPolicy(*switchPatch, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if switched.Personal.MoneySpending.Tier != modelwire.PersonalAskEveryTime ||
+		len(switched.Personal.MoneySpending.Scope.AllowedMerchants) != 0 ||
+		switched.Personal.MoneySpending.Scope.PerTransactionCapCents != 0 ||
+		switched.Personal.MoneySpending.Scope.DailyCapCents != 0 ||
+		!reflect.DeepEqual(switched.Personal.HealthPrivacy, current.Personal.HealthPrivacy) {
+		t.Fatalf("tier switch with empty scope = %+v", switched.Personal)
+	}
+}
+
+func TestPermissionPolicyClearingAllowlistRequiresConfirmation(t *testing.T) {
+	base := permissionmodel.DefaultPolicy()
+	base.Personal.SpeakingAsOwner = modelwire.PersonalDomainPolicy{Tier: modelwire.PersonalAutoWithinScope,
+		Scope: modelwire.ScopeLimits{AllowedChannels: []string{"chat.example"}, AllowedRecipients: []string{"me@example.com"}}}
+	clearRecipients := json.RawMessage(`{"personal":{"speaking_as_owner":{"scope":{"allowed_recipients":[]}}}}`)
+	next, code, err := ValidatePermissionPolicyHTTP(clearRecipients, ptr(true), base)
+	if err != nil || code != "" {
+		t.Fatalf("confirmed clear recipients failed: code=%q err=%v", code, err)
+	}
+	if len(next.Personal.SpeakingAsOwner.Scope.AllowedChannels) != 1 || len(next.Personal.SpeakingAsOwner.Scope.AllowedRecipients) != 0 {
+		t.Fatalf("clear recipients result = %+v", next.Personal.SpeakingAsOwner)
+	}
+	if !PermissionPolicyEscalates(base, next) {
+		t.Fatal("clearing allowed_recipients while keeping allowed_channels not classified as escalation")
+	}
+	if _, code, err := ValidatePermissionPolicyHTTP(clearRecipients, nil, base); err == nil || code != CodePermissionPolicyConfirmRequired {
+		t.Fatalf("unconfirmed clear recipients: code=%q err=%v, want %s", code, err, CodePermissionPolicyConfirmRequired)
+	}
+	registry, err := permissionmodel.NewCapabilityRegistry(modelwire.ActionDescriptor{
+		Name: "send_as_owner", Tracks: []modelwire.CapabilityTrack{modelwire.TrackOutwardPersonal},
+		SubDomains: []modelwire.SubDomain{modelwire.SubSpeakingAsOwner},
+		SideEffect: modelwire.SideEffectOutward, TargetKind: modelwire.TargetKindMessage,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := modelwire.EvalRequest{
+		Trigger: modelwire.TriggerContext{Source: modelwire.TriggerOwnerDirect},
+		Action:  "send_as_owner", Channel: "chat.example",
+	}
+	before := permissionmodel.Evaluate(req, base, registry)
+	after := permissionmodel.Evaluate(req, next, registry)
+	if before.Outcome != modelwire.OutcomeConfirm || after.Outcome != modelwire.OutcomeAllowAudit {
+		t.Fatalf("evaluate widening = before %+v after %+v", before, after)
+	}
+
+	// Clearing allowed_channels while keeping allowed_recipients is the symmetric widening.
+	clearChannels := json.RawMessage(`{"personal":{"speaking_as_owner":{"scope":{"allowed_channels":[]}}}}`)
+	if _, code, err := ValidatePermissionPolicyHTTP(clearChannels, nil, base); err == nil || code != CodePermissionPolicyConfirmRequired {
+		t.Fatalf("unconfirmed clear channels: code=%q err=%v", code, err)
+	}
+
+	// Money spending clearing recipients while keeping merchants also widens.
+	money := permissionmodel.DefaultPolicy()
+	money.Personal.MoneySpending = modelwire.PersonalDomainPolicy{Tier: modelwire.PersonalAutoWithinScope,
+		Scope: modelwire.ScopeLimits{PerTransactionCapCents: 500, DailyCapCents: 1000,
+			AllowedMerchants: []string{"shop.example"}, AllowedRecipients: []string{"me@example.com"}}}
+	clearMoneyRecipients := json.RawMessage(`{"personal":{"money_spending":{"scope":{"allowed_recipients":[]}}}}`)
+	if _, code, err := ValidatePermissionPolicyHTTP(clearMoneyRecipients, nil, money); err == nil || code != CodePermissionPolicyConfirmRequired {
+		t.Fatalf("unconfirmed clear money recipients: code=%q err=%v", code, err)
+	}
+	// Clearing every allowlist stays fail-closed and does not widen authority.
+	clearedAll, err := resolvePermissionPolicy(permissionPolicyPatch{Personal: &personalPoliciesPatch{
+		SpeakingAsOwner: &personalDomainPolicyPatch{Scope: &scopeLimitsPatch{
+			AllowedChannels: ptr([]string{}), AllowedRecipients: ptr([]string{}),
+		}},
+	}}, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(clearedAll.Personal.SpeakingAsOwner.Scope.AllowedChannels) != 0 ||
+		len(clearedAll.Personal.SpeakingAsOwner.Scope.AllowedRecipients) != 0 ||
+		PermissionPolicyEscalates(base, clearedAll) {
+		t.Fatalf("clearing all allowlists = %+v escalates=%v", clearedAll.Personal.SpeakingAsOwner, PermissionPolicyEscalates(base, clearedAll))
+	}
+}
+
+func TestPermissionPolicyCapClearingWidening(t *testing.T) {
+	base := permissionmodel.DefaultPolicy()
+	// One positive and one zero cap rejects every target; clearing both to zero accepts zero-amount targets.
+	base.Personal.MoneySpending = modelwire.PersonalDomainPolicy{Tier: modelwire.PersonalAutoWithinScope,
+		Scope: modelwire.ScopeLimits{PerTransactionCapCents: 100, DailyCapCents: 0, AllowedMerchants: []string{"shop.example"}}}
+	clearCaps := json.RawMessage(`{"personal":{"money_spending":{"scope":{"per_transaction_cap_cents":0,"daily_cap_cents":0}}}}`)
+	next, code, err := ValidatePermissionPolicyHTTP(clearCaps, ptr(true), base)
+	if err != nil || code != "" {
+		t.Fatalf("confirmed cap clear failed: code=%q err=%v", code, err)
+	}
+	if !PermissionPolicyEscalates(base, next) {
+		t.Fatal("clearing mixed caps not classified as escalation")
+	}
+	if _, code, err := ValidatePermissionPolicyHTTP(clearCaps, nil, base); err == nil || code != CodePermissionPolicyConfirmRequired {
+		t.Fatalf("unconfirmed cap clear: code=%q err=%v, want %s", code, err, CodePermissionPolicyConfirmRequired)
+	}
+	registry, err := permissionmodel.NewCapabilityRegistry(modelwire.ActionDescriptor{
+		Name: "spend", Tracks: []modelwire.CapabilityTrack{modelwire.TrackOutwardPersonal},
+		SubDomains: []modelwire.SubDomain{modelwire.SubMoneySpending},
+		SideEffect: modelwire.SideEffectMoney, TargetKind: modelwire.TargetKindPayment,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := modelwire.EvalRequest{
+		Trigger: modelwire.TriggerContext{Source: modelwire.TriggerOwnerDirect},
+		Action:  "spend", Merchant: "shop.example",
+	}
+	before := permissionmodel.Evaluate(req, base, registry)
+	after := permissionmodel.Evaluate(req, next, registry)
+	if before.Outcome != modelwire.OutcomeConfirm || after.Outcome != modelwire.OutcomeAllowAudit {
+		t.Fatalf("cap clear evaluate widening = before %+v after %+v", before, after)
+	}
+
+	// Clearing two positive caps to zero only removes the cap guard for zero-amount targets, which
+	// the positive caps already accepted; positive amounts become stricter, so it is not escalation.
+	positive := base
+	positive.Personal.MoneySpending.Scope.PerTransactionCapCents = 500
+	positive.Personal.MoneySpending.Scope.DailyCapCents = 1000
+	cleared, err := resolvePermissionPolicy(permissionPolicyPatch{Personal: &personalPoliciesPatch{
+		MoneySpending: &personalDomainPolicyPatch{Scope: &scopeLimitsPatch{
+			PerTransactionCapCents: ptr(int64(0)), DailyCapCents: ptr(int64(0)),
+		}},
+	}}, positive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if PermissionPolicyEscalates(positive, cleared) {
+		t.Fatal("clearing two positive caps to zero misclassified as escalation")
+	}
+	for _, req := range []modelwire.EvalRequest{
+		{Trigger: modelwire.TriggerContext{Source: modelwire.TriggerOwnerDirect}, Action: "spend", Merchant: "shop.example"},
+		{Trigger: modelwire.TriggerContext{Source: modelwire.TriggerOwnerDirect}, Action: "spend", Merchant: "shop.example", AmountCents: 100, DailySpentCents: 0},
+		{Trigger: modelwire.TriggerContext{Source: modelwire.TriggerOwnerDirect}, Action: "spend", Merchant: "shop.example", AmountCents: 600, DailySpentCents: 0},
+	} {
+		before := permissionmodel.Evaluate(req, positive, registry)
+		after := permissionmodel.Evaluate(req, cleared, registry)
+		if testOutcomeRank(after.Outcome) < testOutcomeRank(before.Outcome) {
+			t.Fatalf("cap clear loosened %+v: before %+v after %+v", req, before, after)
+		}
+	}
+}
+
+func testOutcomeRank(o modelwire.Outcome) int {
+	switch o {
+	case modelwire.OutcomeAllow:
+		return 0
+	case modelwire.OutcomeAllowAudit:
+		return 1
+	case modelwire.OutcomeConfirm:
+		return 2
+	case modelwire.OutcomeIsolate:
+		return 3
+	case modelwire.OutcomeDeny:
+		return 4
+	default:
+		return 5
+	}
+}
+
+func genPolicyList(t *rapid.T, label string, options []string) []string {
+	return rapid.SliceOfNDistinct(rapid.SampledFrom(options), 0, len(options), func(s string) string { return s }).Draw(t, label)
+}
+
+func mutatePersonalPolicy(policy *modelwire.Policy, sub modelwire.OutwardSubDomain, mutate func(*modelwire.PersonalDomainPolicy)) {
+	switch sub {
+	case modelwire.OutwardMoneySpending:
+		mutate(&policy.Personal.MoneySpending)
+	case modelwire.OutwardHealthPrivacy:
+		mutate(&policy.Personal.HealthPrivacy)
+	case modelwire.OutwardSpeakingAsOwner:
+		mutate(&policy.Personal.SpeakingAsOwner)
+	}
+}
+
+func genNextPolicy(t *rapid.T, current modelwire.Policy) modelwire.Policy {
+	next := permissionmodel.ClonePolicy(current)
+	personalSub := func() modelwire.OutwardSubDomain {
+		return rapid.SampledFrom([]modelwire.OutwardSubDomain{
+			modelwire.OutwardMoneySpending, modelwire.OutwardHealthPrivacy, modelwire.OutwardSpeakingAsOwner,
+		}).Draw(t, "mutate_personal_sub")
+	}
+	switch rapid.IntRange(0, 7).Draw(t, "mutation") {
+	case 0:
+		sub := personalSub()
+		tier := rapid.SampledFrom([]modelwire.PersonalTier{
+			modelwire.PersonalDisabled, modelwire.PersonalAskEveryTime,
+			modelwire.PersonalAutoWithinScope, modelwire.PersonalFullDelegation,
+		}).Draw(t, "mutate_personal_tier")
+		mutatePersonalPolicy(&next, sub, func(d *modelwire.PersonalDomainPolicy) { d.Tier = tier })
+	case 1:
+		sub := personalSub()
+		per := rapid.SampledFrom([]int64{0, 0, 50, 100, 500}).Draw(t, "mutate_per_cap")
+		daily := rapid.SampledFrom([]int64{0, 0, 100, 500, 1000}).Draw(t, "mutate_daily_cap")
+		mutatePersonalPolicy(&next, sub, func(d *modelwire.PersonalDomainPolicy) {
+			d.Scope.PerTransactionCapCents = per
+			d.Scope.DailyCapCents = daily
+		})
+	case 2:
+		sub := personalSub()
+		options := []string{"shop.example", "grocer.*", "*", "clinic.example", "web.example", "me@example.com", "team@example.com"}
+		list := genPolicyList(t, "mutate_allowlist", options)
+		switch rapid.IntRange(0, 2).Draw(t, "mutate_allowlist_dim") {
+		case 0:
+			mutatePersonalPolicy(&next, sub, func(d *modelwire.PersonalDomainPolicy) { d.Scope.AllowedMerchants = list })
+		case 1:
+			mutatePersonalPolicy(&next, sub, func(d *modelwire.PersonalDomainPolicy) { d.Scope.AllowedChannels = list })
+		default:
+			mutatePersonalPolicy(&next, sub, func(d *modelwire.PersonalDomainPolicy) { d.Scope.AllowedRecipients = list })
+		}
+	case 3:
+		sub := rapid.SampledFrom([]modelwire.CredentialSubDomain{
+			modelwire.CredentialPasswordsLogin, modelwire.CredentialSecondFactor,
+			modelwire.CredentialDevicePhysicalLock, modelwire.CredentialPolicySettingsMutation,
+		}).Draw(t, "mutate_credential_sub")
+		tier := rapid.SampledFrom([]modelwire.CredentialTier{
+			modelwire.CredentialDisabled, modelwire.CredentialOwnerIsolatedOnly,
+			modelwire.CredentialManagedVaultAutoFill, modelwire.CredentialFullDelegation,
+		}).Draw(t, "mutate_credential_tier")
+		targets := genPolicyList(t, "mutate_vault_targets", []string{"vault://login/*", "vault://bank/*", "other", "*"})
+		mutate := func(d *modelwire.CredentialDomainPolicy) {
+			d.Tier = tier
+			d.AllowedVaultTargets = targets
+		}
+		switch sub {
+		case modelwire.CredentialPasswordsLogin:
+			mutate(&next.Credentials.PasswordsLogin)
+		case modelwire.CredentialSecondFactor:
+			mutate(&next.Credentials.SecondFactor)
+		case modelwire.CredentialDevicePhysicalLock:
+			mutate(&next.Credentials.DevicePhysicalLock)
+		default:
+			mutate(&next.Credentials.PolicySettingsMutation)
+		}
+	case 4:
+		next.Trigger.AutomationTier = rapid.SampledFrom([]modelwire.AutomationTier{
+			modelwire.AutomationDraft, modelwire.AutomationRuleAllowlist, modelwire.AutomationFullDelegation,
+		}).Draw(t, "mutate_automation_tier")
+		ruleCount := rapid.IntRange(0, 2).Draw(t, "mutate_rule_count")
+		rules := make([]modelwire.AutomationRuleSpec, 0, ruleCount)
+		for i := range ruleCount {
+			rules = append(rules, modelwire.AutomationRuleSpec{
+				ID:              modelwire.RuleID("r" + string(rune('1'+i))),
+				Source:          rapid.SampledFrom([]string{"webhook", "schedule", "*"}).Draw(t, "mutate_rule_source"),
+				AllowedActions:  genPolicyList(t, "mutate_rule_actions", []string{"read", "write"}),
+				TargetAllowlist: genPolicyList(t, "mutate_rule_targets", []string{"repo/*", "repo/example"}),
+			})
+		}
+		next.Trigger.AutomationRules = rules
+	case 5:
+		next.Trigger.ExternalTier = rapid.SampledFrom([]modelwire.ExternalTriggerTier{
+			modelwire.ExternalIgnore, modelwire.ExternalReadOnlyDraft,
+			modelwire.ExternalAllowlisted, modelwire.ExternalFullDelegation,
+		}).Draw(t, "mutate_external_tier")
+		next.Trigger.ExternalAllowedActions = genPolicyList(t, "mutate_external_actions", []string{"read", "send", "write", "*"})
+	case 6:
+		tier := rapid.SampledFrom([]modelwire.WorkspaceTier{
+			modelwire.WorkspaceAskEveryTime, modelwire.WorkspaceAutoEdit, modelwire.WorkspaceFullAccess,
+		}).Draw(t, "mutate_workspace_tier")
+		confirm := true
+		if tier == modelwire.WorkspaceFullAccess {
+			confirm = rapid.Bool().Draw(t, "mutate_workspace_confirm")
+		}
+		next.Workspace = modelwire.WorkspacePolicy{Tier: tier, ConfirmHighRiskChanges: confirm}
+	default:
+		next = genPolicy(t, "next")
+	}
+	return next
+}
+
+func TestRapidPermissionPolicyEscalationMonotone(t *testing.T) {
+	descriptors := []modelwire.ActionDescriptor{
+		{Name: "read", Tracks: []modelwire.CapabilityTrack{modelwire.TrackWorkspaceDevice}, SideEffect: modelwire.SideEffectRead, TargetKind: modelwire.TargetKindRepository},
+		{Name: "write", Tracks: []modelwire.CapabilityTrack{modelwire.TrackWorkspaceDevice}, SideEffect: modelwire.SideEffectWrite, TargetKind: modelwire.TargetKindWorkspacePath},
+		{Name: "high_risk", Tracks: []modelwire.CapabilityTrack{modelwire.TrackWorkspaceDevice}, SideEffect: modelwire.SideEffectHighRisk, HighRiskKind: modelwire.HighRiskForcePush, TargetKind: modelwire.TargetKindRepository},
+		{Name: "money", Tracks: []modelwire.CapabilityTrack{modelwire.TrackOutwardPersonal}, SubDomains: []modelwire.SubDomain{modelwire.SubMoneySpending}, SideEffect: modelwire.SideEffectMoney, TargetKind: modelwire.TargetKindPayment},
+		{Name: "health", Tracks: []modelwire.CapabilityTrack{modelwire.TrackOutwardPersonal}, SubDomains: []modelwire.SubDomain{modelwire.SubHealthPrivacy}, SideEffect: modelwire.SideEffectOutward, TargetKind: modelwire.TargetKindMessage},
+		{Name: "speaking", Tracks: []modelwire.CapabilityTrack{modelwire.TrackOutwardPersonal}, SubDomains: []modelwire.SubDomain{modelwire.SubSpeakingAsOwner}, SideEffect: modelwire.SideEffectOutward, TargetKind: modelwire.TargetKindMessage},
+		{Name: "passwords", Tracks: []modelwire.CapabilityTrack{modelwire.TrackCredentialsSovereignty}, SubDomains: []modelwire.SubDomain{modelwire.SubPasswordsLogin}, SideEffect: modelwire.SideEffectCredential, TargetKind: modelwire.TargetKindCredential},
+		{Name: "second_factor", Tracks: []modelwire.CapabilityTrack{modelwire.TrackCredentialsSovereignty}, SubDomains: []modelwire.SubDomain{modelwire.SubSecondFactor}, SideEffect: modelwire.SideEffectCredential, TargetKind: modelwire.TargetKindCredential},
+		{Name: "device_lock", Tracks: []modelwire.CapabilityTrack{modelwire.TrackCredentialsSovereignty}, SubDomains: []modelwire.SubDomain{modelwire.SubDevicePhysicalLock}, SideEffect: modelwire.SideEffectCredential, TargetKind: modelwire.TargetKindCredential},
+		{Name: "policy_mutation", Tracks: []modelwire.CapabilityTrack{modelwire.TrackCredentialsSovereignty}, SubDomains: []modelwire.SubDomain{modelwire.SubPolicySettingsMutation}, SideEffect: modelwire.SideEffectPolicyMutation, TargetKind: modelwire.TargetKindSettings},
+		{Name: "compound", Tracks: []modelwire.CapabilityTrack{modelwire.TrackWorkspaceDevice, modelwire.TrackOutwardPersonal, modelwire.TrackCredentialsSovereignty},
+			SubDomains: []modelwire.SubDomain{modelwire.SubMoneySpending, modelwire.SubSpeakingAsOwner, modelwire.SubPasswordsLogin},
+			SideEffect: modelwire.SideEffectHighRisk, TargetKind: modelwire.TargetKindGeneric},
+	}
+	registry, err := permissionmodel.NewCapabilityRegistry(descriptors...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actions := make([]string, 0, len(descriptors))
+	for _, d := range descriptors {
+		actions = append(actions, d.Name)
+	}
+	rapid.Check(t, func(t *rapid.T) {
+		current := genPolicy(t, "current")
+		next := genNextPolicy(t, current)
+		if err := permissionmodel.ValidatePolicy(next); err != nil {
+			t.Fatalf("generated invalid next policy: %v\n%+v", err, next)
+		}
+		escalates := PermissionPolicyEscalates(current, next)
+		target := rapid.SampledFrom([]string{"", "repo/example", "repo/other", "vault://login/example", "vault://bank/example", "other"}).Draw(t, "target")
+		merchant := rapid.SampledFrom([]string{"", "shop.example", "grocer.example", "evil.example"}).Draw(t, "merchant")
+		channel := rapid.SampledFrom([]string{"", "clinic.example", "web.example", "chat.example"}).Draw(t, "channel")
+		recipient := rapid.SampledFrom([]string{"", "me@example.com", "team@example.com", "other@example.com"}).Draw(t, "recipient")
+		amount := int64(rapid.IntRange(-10, 2000).Draw(t, "amount"))
+		dailySpent := int64(rapid.IntRange(-10, 5000).Draw(t, "daily_spent"))
+		for _, action := range actions {
+			req := modelwire.EvalRequest{
+				Trigger:         modelwire.TriggerContext{Source: modelwire.TriggerOwnerDirect},
+				Action:          action,
+				Target:          target,
+				Merchant:        merchant,
+				Channel:         channel,
+				Recipient:       recipient,
+				AmountCents:     amount,
+				DailySpentCents: dailySpent,
+			}
+			curRes := permissionmodel.Evaluate(req, current, registry)
+			nextRes := permissionmodel.Evaluate(req, next, registry)
+			if escalates {
+				continue
+			}
+			if testOutcomeRank(nextRes.Outcome) < testOutcomeRank(curRes.Outcome) {
+				t.Fatalf("non-escalating policy change produced a more permissive outcome:\ncurrent=%+v\nnext=%+v\nreq=%+v\ncurrentResult=%+v\nnextResult=%+v",
+					current, next, req, curRes, nextRes)
+			}
 		}
 	})
 }

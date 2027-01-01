@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"os"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
@@ -25,7 +26,9 @@ func (n *Node) claudeStartSignInRefusal(
 		opts.configDir = execution.ConfigDir
 	}
 	status, err := claudeStartAuthOf(n, ctx, launcher, opts)
-	message, names, refused := claude.StartSignInRefusal(status, err, launcher, execution.launcherGuessed, func() []string { return n.launcherConfig().ClaudeNames(n.cachedLaunchers(), shellLauncherNames()) })
+	message, names, refused := claude.StartSignInRefusal(status, err, launcher, execution.launcherGuessed, func() []string {
+		return n.launcherConfig().ClaudeNames(n.cachedLaunchers(), runtimeowner.ShellLauncherNames())
+	})
 	if !refused {
 		return nil
 	}

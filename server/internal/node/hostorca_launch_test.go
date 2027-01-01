@@ -169,11 +169,9 @@ func TestOrcaResumesAnOfflineSession(t *testing.T) {
 	}
 
 	if n.runtimes == nil {
-		n.runtimes = newRuntimeRegistry()
+		n.runtimes = newRuntimeDir()
 	}
-	n.runtimes.mu.Lock()
-	n.runtimes.known[id] = knownSession{runtime: "orca", label: "Orca", at: time.Now()}
-	n.runtimes.mu.Unlock()
+	rememberRuntimeSession(t, n.runtimes, "orca", "Orca", id)
 	_, err = request(t, n, "session.start", map[string]any{"session_id": id, "resume_session_id": id, "cwd": projDir})
 	if !isRefusal(err, "runtime_session") {
 		t.Errorf("resume of a native chat's session: %v", err)

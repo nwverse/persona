@@ -4,23 +4,33 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
 	// CodeRateLimited is the open platform's generic frequency-limit business code.
 	CodeRateLimited = 99991400
-	// codeOpRateLimited is Feishu's operation-level frequency-limit business code.
-	codeOpRateLimited = 230429
+	// CodeOpRateLimited is Feishu's operation-level frequency-limit business code.
+	CodeOpRateLimited = 230429
+	// CodePlatformInternalError is Feishu's transient platform-internal error business code.
+	CodePlatformInternalError = 99991500
 	// CodeChatRateLimited is the per-chat / per-message frequency-limit business code.
 	CodeChatRateLimited = 230020
 	// CodeMessageBeingSent is Feishu's transient send/reply code indicating the message is still being sent.
 	CodeMessageBeingSent = 230049
+	// CodeInvalidEmojiType is Feishu's IM reaction error for an invalid or missing emoji_type.
+	CodeInvalidEmojiType = 231001
+
+	// MaxEmojiTypeRunes caps the sanitized emoji_type included in 231001 reaction diagnostics.
+	MaxEmojiTypeRunes = 128
 
 	wsMinReconnectIntervalSec = 5
 	wsMaxReconnectIntervalSec = 600
@@ -47,7 +57,7 @@ const (
 // https://open.feishu.cn/document/server-docs/api-call-guide/frequency-control
 func RetryWait(h http.Header, status, code int, chatLimitWindow time.Duration) time.Duration {
 	after := RetryAfterDelay(h.Get("Retry-After"))
-	if status == http.StatusTooManyRequests || code == CodeRateLimited || code == codeOpRateLimited {
+	if status == http.StatusTooManyRequests || code == CodeRateLimited || code == CodeOpRateLimited {
 		if d, ok := parseDeltaSeconds(h.Get("X-Ogw-Ratelimit-Reset")); ok && d > 0 {
 			after = max(after, d)
 		}
@@ -56,6 +66,55 @@ func RetryWait(h http.Header, status, code int, chatLimitWindow time.Duration) t
 		after = max(after, chatLimitWindow)
 	}
 	return after
+}
+
+// SanitizeEmojiType strips ASCII/Unicode control characters and line separators (U+2028, U+2029),
+// trims outer whitespace, and caps length to MaxEmojiTypeRunes valid UTF-8 runes.
+func SanitizeEmojiType(raw string) string {
+	var b strings.Builder
+	n, started := 0, false
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			continue
+		}
+		if !started {
+			if unicode.IsSpace(r) {
+				continue
+			}
+			started = true
+		}
+		if n >= MaxEmojiTypeRunes {
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// InvalidEmojiTypeMessage returns the deterministic single-line diagnostic for Feishu 231001
+// invalid emoji_type responses, with emoji sanitized and case-sensitivity guidance (THUMBSUP).
+func InvalidEmojiTypeMessage(emoji string) string {
+	if safe := SanitizeEmojiType(emoji); safe != "" {
+		return fmt.Sprintf("invalid emoji_type %q (Feishu emoji_type values are case-sensitive, e.g. THUMBSUP)", safe)
+	}
+	return "invalid emoji_type: empty (Feishu emoji_type values are required and case-sensitive, e.g. THUMBSUP)"
+}
+
+// TruncateUTF8Bytes returns s truncated to at most maxBytes without splitting a multi-byte UTF-8 rune.
+// Non-positive maxBytes returns "".
+func TruncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // RetryAfterDelay parses a standard Retry-After header: delta seconds or an HTTP date.

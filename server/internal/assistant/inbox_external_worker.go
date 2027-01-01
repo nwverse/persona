@@ -86,8 +86,8 @@ func (s *Service) externalTargetBriefs(ctx context.Context, config w.ExternalRou
 
 func (h externalDispatch) Gate(ctx context.Context, work w.ExternalInboxWork, cfg *w.InboxVisibilityConfig) (string, error) {
 	s := h.Service
-	s.inbox.SyncRuleVisibility(inboxcontext.WithBulkVisibility(ctx, cfg, s.inboxVisibilityProviders(cfg))) // cfg is fresh: no second read
-	readable := func(source string) bool { return s.inboxVisibilityProviderAllowed(cfg, source) }
+	s.inbox.SyncRuleVisibility(inboxcontext.WithBulkVisibility(ctx, cfg, s.inboxAccess().Providers(cfg))) // cfg is fresh: no second read
+	readable := func(source string) bool { return s.inboxAccess().ProviderAllowed(cfg, source) }
 	tier, current, there := s.inbox.sources.Gate(work, cfg, readable)
 	if !there {
 		raw, err := h.store.LoadExternalInboxItem(ctx, work.InboxID)

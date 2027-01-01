@@ -111,7 +111,7 @@ const answerWith = (match: (url: string) => boolean, reply: () => { status: numb
   });
 };
 /** A hub or manager from before hand-offs: the route is not there. */
-const olderHub = () => answerWith((url) => url.endsWith("/handoff"), () => ({ status: 404, body: { error: "not found" } }));
+const olderHub = () => answerWith((url) => url.endsWith("/handoff"), () => ({ status: 404, body: { code: "not_found", retryable: false, error: "Not Found" } }));
 
 describe("Hand to AI: Persona's main conversation", () => {
   it("explains unavailable pins and archived message matches without changing the destination", async () => {
