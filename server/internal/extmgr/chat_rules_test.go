@@ -1,6 +1,7 @@
 package extmgr
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -129,7 +130,16 @@ func (*chatGitHub) Actions() []proto.Tool {
 	return []proto.Tool{{Name: "github_comment"}, {Name: "github_review"}}
 }
 func (c *chatGitHub) Describe(_ context.Context, name string, args json.RawMessage) (connector.Action, string, error) {
-	return connector.Action{Name: name, Visible: "everyone who can see the repository", Format: c.format}, name + " " + string(args), nil
+	act := connector.Action{Name: name, Visible: "everyone who can see the repository", Format: c.format, OutboundReviewState: proto.OutboundReviewStateMessage}
+	var body struct{ Body, Text string }
+	_ = json.Unmarshal(args, &body)
+	b := cmp.Or(body.Body, body.Text)
+	if name == "github_review" {
+		act.OutboundReviewState = proto.OutboundReviewStateExternalOperationComplete
+	} else if b != "" {
+		act.Preview = &proto.ApprovalMessagePreview{Channel: name, Operation: "comment", Body: b}
+	}
+	return act, name + " " + string(args), nil
 }
 func (c *chatGitHub) Do(_ context.Context, name string, args json.RawMessage) (string, error) {
 	c.mu.Lock()
@@ -805,7 +815,8 @@ func (*chatClub) Actions() []proto.Tool {
 	}
 }
 func (*chatClub) Describe(_ context.Context, name string, args json.RawMessage) (connector.Action, string, error) {
-	return connector.Action{Name: name, Visible: "Personal Agent"}, name + " " + string(args), nil
+	return connector.Action{Name: name, Visible: "Personal Agent",
+		Preview: &proto.ApprovalMessagePreview{Channel: "club", Operation: "send", Body: "full body"}}, name + " " + string(args), nil
 }
 func (c *chatClub) Do(_ context.Context, name string, args json.RawMessage) (string, error) {
 	c.mu.Lock()

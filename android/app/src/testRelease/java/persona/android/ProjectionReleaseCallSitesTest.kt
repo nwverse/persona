@@ -6,10 +6,21 @@ import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class ProjectionReleaseCallSitesTest {
+    @Test fun compileTimeStubsContainNoSyntheticCallbacks() {
+        for (name in listOf("persona.core.data.ProjectionAdapters", "persona.android.ui.ShellLinkProjectionKt",
+            "persona.feature.chat.ChatProjectionsKt")) {
+            val stub = Class.forName(name, false, javaClass.classLoader)
+            assertFalse(name, stub.declaredMethods.any { it.isSynthetic || it.name.contains("\$lambda") })
+            assertFalse(name, stub.declaredFields.any { it.isSynthetic || !it.type.isPrimitive && it.type != stub })
+        }
+    }
+
     @Test fun unshrunkReleaseContainsNoCallsToObservers() {
         for (name in listOf("persona/core/data/AnsweredSessionsKt", "persona/feature/assistant/AssistantFullSearchKt",
             "persona/feature/agents/AgentHistoryKt", "persona/feature/chat/ChatPageStateKt", "persona/feature/chat/ChildSessionCardsKt",
             "persona/feature/chat/InteractionPanelKt", "persona/feature/chat/ChatModelPillKt", "persona/feature/chat/ReplyModelLabelKt",
+            "persona/core/data/CountsViewRepository", "persona/feature/chat/ChatLinks", "persona/feature/chat/ContentPresentationKt",
+            "persona/feature/chat/PermissionApprovalPresentationKt",
             "persona/feature/inbox/InboxScreenKt", "persona/feature/chat/AssistantTraysKt", "persona/android/ui/ShellLinksKt")) {
             val root = checkNotNull(javaClass.getResource("/$name.class")) { name }
             // Suspend blocks, remembered calculations and Compose lambdas can move into generated siblings.
@@ -27,6 +38,10 @@ class ProjectionReleaseCallSitesTest {
                     "persona/core/data/ShadowDeepLinksAdapter", "persona/core/data/ShadowProjectionWorker",
                     "persona/core/data/ShadowSideFoldAdapter", "persona/core/data/ShadowCardActionsAdapter",
                     "persona/core/data/ShadowModelNamesAdapter", "projectSideFold", "projectCardActions", "projectModelNames",
+                    "persona/core/data/ShadowCountsViewAdapter", "persona/core/data/ShadowToolNamesAdapter",
+                    "persona/core/data/ShadowLinkPermissionAdapter", "persona/core/data/ObservedLink", "persona/core/data/ObservedTitle",
+                    "projectCountsViews", "projectToolNames", "projectLinkRouting", "projectPermissionTitle",
+                    "persona/feature/chat/ChatProjectionsKt", "observeToolPresentation", "observeChatWebLink", "observePermissionTitle",
                     "persona/core/navigation/ShadowLinkDecisionKt", "shadowLinkDecision",
                     "persona/android/ui/ShellLinkProjectionKt", "observeShellLink")) {
                     assertFalse("$file -> $ref", code.contains(ref))

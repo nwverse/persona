@@ -312,7 +312,7 @@ func (n *Node) agyUnlistedInfoDeps(h *runtimeowner.Conn) agy.UnlistedInfoDeps {
 		func(id, conv string) bool {
 			r := n.starts.get(id)
 			_, liveAgent := n.agent(id)
-			if n.switching().UnderWay(id) || n.externalStarts.has(id) || n.startsBegun.within(id, n.startWait()) ||
+			if n.switching().UnderWay(id) || n.processes.ExternalStartPending(id) || n.startsBegun.within(id, n.startWait()) ||
 				(r != nil && r.ended.IsZero()) || liveAgent ||
 				(h != nil && n.runtimes != nil && (n.runtimes.MayBeStarting(h, id) || n.runtimes.AgyTurnActive(h, id))) {
 				return true

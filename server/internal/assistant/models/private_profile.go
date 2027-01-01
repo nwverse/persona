@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -73,7 +74,7 @@ func (c *Component) SignedOutPinMoved(ctx context.Context, sid, signedOut, fallb
 // root's logicalUpdatePick makes on a switched conversation's segment.
 func (c *Component) privateProfilePickRefusal(ctx context.Context, machine, sid string, in proto.ModelPick) error {
 	if row, ok := c.unswitchedRow(ctx, machine, sid); ok && c.LeavesPrivateProfile(ctx, ModelPick{Launcher: row.Launcher}, ModelPick{Launcher: in.Launcher, Runtime: in.Runtime, Channel: in.Channel}) {
-		return c.host.LogicalRefusal(ctx, "explicit_switch_required")
+		return conversationhistory.LogicalRefusal(ctx, "explicit_switch_required")
 	}
 	return nil
 }

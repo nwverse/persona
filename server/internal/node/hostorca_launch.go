@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/inputbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/node/taskworkspace/local/managedworkspace"
@@ -50,7 +51,7 @@ func (n *Node) backendAgentCwd(ctx context.Context, a host.Agent, fresh bool) st
 			a.ForegroundCwd = h.ForegroundProcessCwd(ctx, pane.ID, a.Agent, fresh)
 		}
 	}
-	if cwd := paneDir(a); cwd != "" {
+	if cwd := scan.PaneDir(a); cwd != "" {
 		return filepath.Clean(cwd)
 	}
 	return ""
@@ -80,9 +81,7 @@ func (h *orcaHost) PinBox(ctx context.Context, pane host.PaneRef) (inputbox.Pinn
 }
 
 func (h orcaLocal) ForgetOwner(key string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	delete(h.agentTabs, key)
+	h.agentTabs.Forget(&h.mu, key)
 }
 
 func (h *orcaHost) guardedClose(ctx context.Context, pane host.PaneRef, before func() error) error {

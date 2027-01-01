@@ -3,6 +3,7 @@
 package node
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -183,11 +185,12 @@ func TestTaskInstructionsClaudeFileRestoreAndHook(t *testing.T) {
 		t.Fatal(err)
 	}
 	recordtest.Put(n.state, startID, recordtest.Row{TaskInstructions: rules, TaskInstructionFile: file, TaskInstructionChannel: "claude"})
-	argv, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude", TaskInstructionFile: file}, startID)
+	argv, ok := n.claudeResumeArgv(termherdr.Launch{Launcher: "claude", TaskInstructionFile: file}, startID)
 	if !ok || !strings.Contains(strings.Join(argv, " "), "--append-system-prompt-file") || strings.Contains(strings.Join(argv, " "), rules) {
 		t.Fatalf("restore=%q %v", argv, ok)
 	}
-	if out := n.closeoutStart(t.Context(), sockRequest{Kind: "hook", Pane: "w1:p1"}, startHook(startID)); out != nil || asked.Load() != 0 {
+	rawStart, _ := json.Marshal(startHook(startID))
+	if out, err := n.hookRequest(t.Context(), sockRequest{Kind: "hook", Pane: "w1:p1", Input: rawStart}, nil, nil); err != nil || out != nil || asked.Load() != 0 {
 		t.Fatalf("duplicate guidance=%v asks=%d", out, asked.Load())
 	}
 }

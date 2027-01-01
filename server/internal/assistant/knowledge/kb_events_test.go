@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kb/eventstore"
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
@@ -149,6 +150,7 @@ func TestKBEventsDoNotBlockWritesAndQueueIsBounded(t *testing.T) {
 
 type sourceEventTestStore struct {
 	*db.DB
+	*eventstore.Store
 	failAppend bool
 	failAck    bool
 }
@@ -157,14 +159,14 @@ func (s *sourceEventTestStore) AppendKBDurableEvents(ctx context.Context, stream
 	if s.failAppend {
 		return errors.New("database append unavailable")
 	}
-	return s.DB.AppendKBDurableEvents(ctx, stream, events)
+	return s.Store.AppendKBDurableEvents(ctx, stream, events)
 }
 
 func (s *sourceEventTestStore) AdvanceKBEventCheckpoint(ctx context.Context, stream kbwire.EventStreamID, consumer kbwire.EventConsumer, position kbwire.EventPosition) error {
 	if s.failAck {
 		return errors.New("checkpoint write unavailable")
 	}
-	return s.DB.AdvanceKBEventCheckpoint(ctx, stream, consumer, position)
+	return s.Store.AdvanceKBEventCheckpoint(ctx, stream, consumer, position)
 }
 
 func newSourceEventHarness(t *testing.T) (*Component, *kb.Engine, *sourceEventTestStore, *fakeHub) {
@@ -174,7 +176,7 @@ func newSourceEventHarness(t *testing.T) (*Component, *kb.Engine, *sourceEventTe
 		t.Fatal(err)
 	}
 	t.Cleanup(database.Close)
-	store := &sourceEventTestStore{DB: database}
+	store := &sourceEventTestStore{DB: database, Store: eventstore.NewFromDB(database)}
 	f := newFakeHub()
 	f.hello.KB = &assistantwire.KBSettings{}
 	f.setZone(t, "UTC")

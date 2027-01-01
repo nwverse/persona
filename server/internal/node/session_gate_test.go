@@ -5,9 +5,6 @@ package node
 import (
 	"bytes"
 	"context"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"log"
 	"net"
 	"path/filepath"
@@ -18,6 +15,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
@@ -248,7 +248,7 @@ func TestWriterSnapshotListFences(t *testing.T) {
 		n.stateReady = make(chan struct{})
 		close(n.stateReady)
 		n.runtimes = newRuntimeDir()
-		n.eng.botmuxSaid.Store(true)
+		n.eng.botmux.Choose(false, false)
 		n.resetSignals()
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()

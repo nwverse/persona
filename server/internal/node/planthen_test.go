@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -46,7 +47,7 @@ func TestPlanThenCardApprovalUsesRecordedMode(t *testing.T) {
 				approve := true
 				return proto.Resolution{Approve: &approve, Mode: tc.clientMode}
 			}
-			out, _ := runPermissionHook(t, n, hookInput{HookEventName: "PermissionRequest", SessionID: decidedSession,
+			out, _ := runPermissionHook(t, n, hookwire.Input{HookEventName: "PermissionRequest", SessionID: decidedSession,
 				PermissionMode: "plan", ToolName: "ExitPlanMode", ToolInput: hookwire.Payload(`{"plan":"Ship the fix."}`)})
 			raw, err := json.Marshal(out)
 			if err != nil {
@@ -117,7 +118,7 @@ func TestDispatchReadonlyPreToolExecutionGuard(t *testing.T) {
 		n.state.AbandonStart("ro-1") // a record stays read-only while it lasts
 		recordtest.Put(n.state, "ro-1", recordtest.Row{Launcher: "claude", Cwd: "/work/repo", DispatchReadonly: tc.ro})
 		raw, _ := json.Marshal(map[string]any{"command": tc.cmd})
-		if dec, blocked := n.dispatchReadonlyDecision(context.Background(), sockRequest{}, hookInput{HookEventName: "PreToolUse", SessionID: "ro-1", ToolName: tc.tool, Cwd: "/work/repo", ToolInput: raw}); blocked != tc.want || (blocked && dec == nil) {
+		if dec, blocked := n.hookGuard().Readonly(context.Background(), sockRequest{}, hookwire.Input{HookEventName: "PreToolUse", SessionID: "ro-1", ToolName: tc.tool, Cwd: "/work/repo", ToolInput: raw}); blocked != tc.want || (blocked && dec == (hooks.EventOutput{})) {
 			t.Fatalf("%+v blocked=%v dec=%v", tc, blocked, dec)
 		}
 	}
@@ -140,7 +141,7 @@ func TestPlanThenAfterTerminalMovesToTheRecordedMode(t *testing.T) {
 	recordtest.Put(n.state, sidA, recordtest.Row{Pane: "w1:p1", Launcher: "claude", Cwd: "/tmp/m", PlanThen: "acceptEdits"})
 	cycleModes(t, f, "w1:p1", "auto")
 	f.reset()
-	n.watchPlan(sidA, testPlanWatch, testPlanEvery, nil)
+	n.WatchPlan(sidA, testPlanWatch, testPlanEvery, nil)
 	waitWithin(t, 3*time.Second, "the recorded mode", func() bool { mode, _ := n.modesOf(sidA); return mode == "acceptEdits" })
 	if !slices.Contains(f.trace(), shiftTab("w1:p1")) {
 		t.Fatalf("no key pressed: %v", f.trace())
@@ -155,8 +156,8 @@ func TestPlanThenAfterTerminalLeavesAlone(t *testing.T) {
 	cycleModes(t, f, "w1:p1", "plan")
 	cycleModes(t, f, "w1:p2", "auto")
 	f.reset()
-	n.watchPlan(sidA, testPlanWatch, testPlanEvery, nil)
-	n.watchPlan(sidB, testPlanWatch, testPlanEvery, nil)
+	n.WatchPlan(sidA, testPlanWatch, testPlanEvery, nil)
+	n.WatchPlan(sidB, testPlanWatch, testPlanEvery, nil)
 	timer := time.NewTimer(testPlanWatch + 200*time.Millisecond)
 	defer timer.Stop()
 	<-timer.C
@@ -170,7 +171,7 @@ func TestPlanThenWatchStopsWhenTheCardAnswers(t *testing.T) {
 	seedAgents(t, n, f, claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/m", ""))
 	recordtest.Put(n.state, sidA, recordtest.Row{Pane: "w1:p1", Launcher: "claude", Cwd: "/tmp/m", PlanThen: "acceptEdits"})
 	cycleModes(t, f, "w1:p1", "plan")
-	n.watchPlan(sidA, testPlanWatch, testPlanEvery, nil)()
+	n.WatchPlan(sidA, testPlanWatch, testPlanEvery, nil)()
 	cycleModes(t, f, "w1:p1", "auto")
 	f.reset()
 	timer := time.NewTimer(testPlanWatch + 100*time.Millisecond)
@@ -189,7 +190,7 @@ func TestPlanAfterTerminalWithdrawsTheCard(t *testing.T) {
 		f.setScreen("w1:p1", screenFixture(t, "claude-2.1.312-trust-162.txt"))                          // a dialog: no footer
 		var told atomic.Int32
 		f.reset()
-		stop := n.watchPlan(sidA, testPlanWatch, testPlanEvery, func() { told.Add(1) })
+		stop := n.WatchPlan(sidA, testPlanWatch, testPlanEvery, func() { told.Add(1) })
 		waitWithin(t, 3*time.Second, "a few looks at the dialog", func() bool { return len(f.trace()) >= 4 })
 		if told.Load() != 0 {
 			t.Fatalf("%s: told while the dialog is up", name)
@@ -220,8 +221,8 @@ func newModeTerminal(t *testing.T) *modeTerminal {
 	n.logical = n.execution().Connect(t.Context())
 	seedAgents(t, n, f, claudeAgent(sidA, proto.StatusWorking, "w1:p1", "w1:t1", "w1", "/tmp/m", ""))
 	recordtest.Put(n.state, sidA, recordtest.Row{Pane: "w1:p1", Launcher: "claude", Cwd: "/tmp/m", StartedAt: time.Unix(1, 0)})
-	n.hooks = newHookTurns()
-	n.hooks.Agent(sidA, 4242, "a", time.Now())
+	n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
+	n.flow.Turns().Agent(sidA, 4242, "a", time.Now())
 	m := &modeTerminal{n: n, f: f, screens: footerScreens(t), pictured: make(chan struct{}), release: make(chan struct{})}
 	var pressed atomic.Bool
 	f.handle("pane.send_text", func(map[string]any) any { pressed.Store(m.fail.Load()); return map[string]any{} })
@@ -283,7 +284,7 @@ func TestFailedModeReadKeepsNewFailure(t *testing.T) {
 		{"read before the failure", live, stay, fail, "acceptEdits", "default"},
 		{"dialog read before the failure", dialog, stay, fail, "acceptEdits", "default"},
 		{"the same failure again", live, fail, fail, "acceptEdits", "default"},
-		{"another process", live, fail, func(_ *testing.T, m *modeTerminal) { m.n.hooks.Agent(sidA, 4343, "b", time.Now()) }, "acceptEdits", "default"},
+		{"another process", live, fail, func(_ *testing.T, m *modeTerminal) { m.n.flow.Turns().Agent(sidA, 4343, "b", time.Now()) }, "acceptEdits", "default"},
 		{"started again", live, fail, put(func(st *recordtest.Row) { st.StartedAt = time.Unix(2, 0) }), "acceptEdits", "default"},
 		{"another connection", live, fail, func(t *testing.T, m *modeTerminal) { m.n.execution().Connect(t.Context()) }, "acceptEdits", "default"},
 		{"another pane", live, fail, func(t *testing.T, m *modeTerminal) {
@@ -353,7 +354,7 @@ func TestPlanModeSerializesWithEdit(t *testing.T) {
 	edited := make(chan error, 1)
 	go func() { edited <- n.setModes(context.Background(), sidA, "default", "") }()
 	<-pressed
-	n.watchPlan(sidA, 5*time.Second, testPlanEvery, nil)
+	n.WatchPlan(sidA, 5*time.Second, testPlanEvery, nil)
 	if err := <-edited; err != nil {
 		t.Fatal(err)
 	}
@@ -377,7 +378,7 @@ func TestPlanFollowUpStopsWithItsRun(t *testing.T) {
 		"another pane run": func(_ *testing.T, m *modeTerminal, _ func()) {
 			m.n.state.ConfirmPaneRun(sidA, "w1:p1", time.Unix(1, 0))
 		},
-		"another process":    func(_ *testing.T, m *modeTerminal, _ func()) { m.n.hooks.Agent(sidA, 4343, "b", time.Now()) },
+		"another process":    func(_ *testing.T, m *modeTerminal, _ func()) { m.n.flow.Turns().Agent(sidA, 4343, "b", time.Now()) },
 		"another connection": func(t *testing.T, m *modeTerminal, _ func()) { m.n.execution().Connect(t.Context()) },
 		"read-only since":    put(func(st *recordtest.Row) { st.DispatchReadonly = true }),
 		"a visitor's since":  put(func(st *recordtest.Row) { st.Visitor = true }),

@@ -60,7 +60,7 @@ func (n *Node) modelRunCodexCommand(ctx context.Context, launcher string, args [
 		if err != nil {
 			return nil, false, err
 		}
-		if codexReadonlyConflict(provider.Args) {
+		if codexwrapper.CodexReadonlyConflict(provider.Args) {
 			return nil, false, errors.New("model.run: cannot isolate Codex launcher")
 		}
 		managed := launchers.ManagedEnv(provider)
@@ -117,7 +117,7 @@ func (n *Node) modelRunCodexCommand(ctx context.Context, launcher string, args [
 	var launchArgs []string
 	var env map[string]string
 	if runtime.GOOS == "windows" {
-		if launch.Agent != "codex" || launch.EnvUnknown || codexOnRemote(launch.Args) || codexReadonlyConflict(launch.Args) ||
+		if launch.Agent != "codex" || launch.EnvUnknown || codexOnRemote(launch.Args) || codexwrapper.CodexReadonlyConflict(launch.Args) ||
 			strings.EqualFold(filepath.Ext(launch.File), ".ps1") {
 			return nil, false, errors.New("model.run: cannot isolate Codex launcher")
 		}
@@ -165,14 +165,14 @@ func (n *Node) resolveAuditedCodexRun(launch mprobe.Probe, bin, dir string) (str
 			bin, launch.Agent = launch.File, "codex"
 		} else {
 			sp, err := launchers.ScriptProbeIn(launch.File, n.home, nil)
-			if err != nil || sp.Agent != "codex" || sp.EnvUnknown || codexOnRemote(sp.Args) || launchers.CodexScriptHasRemote(launch.File, n.home) || codexReadonlyConflict(sp.Args) {
+			if err != nil || sp.Agent != "codex" || sp.EnvUnknown || codexOnRemote(sp.Args) || launchers.CodexScriptHasRemote(launch.File, n.home) || codexwrapper.CodexReadonlyConflict(sp.Args) {
 				return "", nil, nil, refuse
 			}
 			sp.Shell = launch.Shell
 			launch = sp
 		}
 	}
-	if launch.Agent != "codex" || launch.EnvUnknown || codexOnRemote(launch.Args) || codexReadonlyConflict(launch.Args) {
+	if launch.Agent != "codex" || launch.EnvUnknown || codexOnRemote(launch.Args) || codexwrapper.CodexReadonlyConflict(launch.Args) {
 		return "", nil, nil, refuse
 	}
 	if ch := launch.Env["CODEX_HOME"]; ch != "" && !filepath.IsAbs(ch) {

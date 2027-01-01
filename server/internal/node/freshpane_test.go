@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 )
 
 // A claude just started in a new tab has no sessions/<pid>.json for its first seconds and no transcript of its own until
@@ -72,7 +73,8 @@ func TestAJustStartedClaudeIsNotTakenForAnOlderSession(t *testing.T) {
 		t.Fatalf("w:p2 guessed within its grace: %s in %s", older, p)
 	}
 	n.mu.Lock()
-	n.paneSeen["w:p2"] = time.Now().Add(-freshPaneGrace - time.Second)
+	n.observations.ObserveLocked(agents[:1], time.Now())
+	n.observations.ObserveLocked(agents, time.Now().Add(-scan.FreshPaneGrace-time.Second))
 	n.mu.Unlock()
 	n.setAgents(agents)
 	if p := paneOf(older); p != "w:p2" {
@@ -106,7 +108,7 @@ func TestPanesThereWhenNodeStartsAreGuessedAtOnce(t *testing.T) {
 	if a, ok := n.panes.View().AgentOK(older); !ok || a.PaneID != "w:p1" {
 		t.Fatalf("a pane there at start was not guessed: %v", n.panes.View().AgentsSnapshot())
 	}
-	if n.freshPane("w:p1") {
+	if n.observations.Fresh(&n.mu, "w:p1") {
 		t.Fatal("a pane there at start counts as fresh")
 	}
 }

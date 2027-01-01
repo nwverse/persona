@@ -62,7 +62,7 @@ func (n *Node) orcaWorkspace(ctx context.Context, kind, id string) (*orcahost.Ho
 	if kind != "orca" || id == "" {
 		return nil, orcahost.Worktree{}, nil, nil, composerError(ctx, "workspace_required")
 	}
-	h, err := n.hostOfKind(kind)
+	h, err := n.browser().HostOfKind(kind, n.defaultKind)
 	if err != nil {
 		return nil, orcahost.Worktree{}, nil, nil, err
 	}

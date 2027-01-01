@@ -12,6 +12,7 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -150,7 +151,7 @@ func TestClarifyDeletedConversationReturnsVisibleErrorWithoutFallback(t *testing
 	ft.f.setSessions("mac", other)
 	ft.d.setSessions("mac", []proto.Session{{MachineID: "mac", SessionID: "s1", Assistant: true, Agent: "claude", Status: proto.StatusIdle}, other})
 	row := deletedConversation{Machine: "mac", ID: "s1", At: time.Now().UTC()}
-	if err := ft.st.PutSetting(context.Background(), deletedConversationsKey, map[string]deletedConversation{runtimeListID("mac", "s1"): row}); err != nil {
+	if err := ft.st.PutSetting(context.Background(), deletedConversationsKey, map[string]deletedConversation{archiveread.RuntimeListID("mac", "s1"): row}); err != nil {
 		t.Fatal(err)
 	}
 	done := startPreparedTest(t, ft, "ix_deleted_origin", "", nil)

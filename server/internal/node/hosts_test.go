@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -57,8 +58,8 @@ func TestCloseOnHostThatCannotCloseSendsNothing(t *testing.T) {
 
 func TestMissingCapabilityIsUnsupported(t *testing.T) {
 	n := &Node{hosts: host.NewRegistry(&bareHost{kind: host.Herdr})}
-	if _, _, err := paneCap[host.Organizer](n, "w1:p1"); !errors.Is(err, host.ErrUnsupported) || !strings.HasPrefix(err.Error(), "unsupported") {
-		t.Fatalf("paneCap = %v", err)
+	if _, _, err := scan.PaneCap[host.Organizer](n.hosts, "w1:p1"); !errors.Is(err, host.ErrUnsupported) || !strings.HasPrefix(err.Error(), "unsupported") {
+		t.Fatalf("scan.PaneCap = %v", err)
 	}
 	if _, err := hostCap[host.Launcher](n); !errors.Is(err, host.ErrUnsupported) {
 		t.Fatalf("hostCap = %v", err)
@@ -77,8 +78,8 @@ func TestMissingCapabilityIsUnsupported(t *testing.T) {
 
 func TestRefreshWithoutHostsFails(t *testing.T) {
 	for _, n := range []*Node{{}, {hosts: host.NewRegistry()}} {
-		if err := n.refreshHosts(context.Background()); !errors.Is(err, errNoHost) {
-			t.Fatalf("refreshHosts = %v, want %v", err, errNoHost)
+		if err := n.refreshHosts(context.Background()); !errors.Is(err, scan.ErrNoHost) {
+			t.Fatalf("refreshHosts = %v, want %v", err, scan.ErrNoHost)
 		}
 	}
 }

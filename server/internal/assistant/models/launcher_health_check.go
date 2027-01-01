@@ -140,7 +140,7 @@ func (c *Component) HealthLaunchersOf(ctx context.Context, machine string, list 
 			names = append(names, d)
 		}
 	}
-	for _, name := range []string{c.host.LauncherNow(ctx), d} {
+	for _, name := range []string{c.LauncherNow(ctx), d} {
 		if slices.Contains(runtimes, name) && !slices.Contains(names, name) {
 			names = append(names, name)
 			if whileFailing == nil {
@@ -294,7 +294,7 @@ func (c *Component) recordTransientHealthMiss(ctx context.Context, machine, laun
 // HealthMachineConnected clears machine's cached online state and wakes HealthLoop when a non-OK health record
 // is due for an online recheck, so fast node restarts (< HealthTick) trigger cameOnline recovery promptly.
 func (c *Component) HealthMachineConnected(ctx context.Context, machine string) {
-	id := cmp.Or(c.host.Canonical(machine), strings.TrimSpace(machine))
+	id := cmp.Or(c.canonicalMachine(machine), strings.TrimSpace(machine))
 	if id == "" {
 		return
 	}

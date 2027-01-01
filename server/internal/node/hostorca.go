@@ -8,9 +8,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -22,7 +25,7 @@ type orcaHost struct {
 	inspectCloseShell func(context.Context, orca.TerminalOwner, int) (orca.Shell, bool)
 	termSize          func(context.Context, int) (int, int, error)
 	mu                sync.Mutex
-	agentTabs         map[string]orcaStartTerminal
+	agentTabs         reclaim.OrcaTerminals
 	procsCache        orcahost.ProcessCache
 	procsAt           time.Time
 }
@@ -40,7 +43,7 @@ func newOrcaHost(client *orcahost.Runtime) *orcaHost {
 }
 
 func probeOrcaEngine(_ *Node, ctx context.Context) proto.Engine {
-	return orcaEngine(ctx, orcaClient())
+	return currentOrca(ctx)
 }
 
 func orcaEngine(ctx context.Context, client *orcahost.Runtime) proto.Engine {
@@ -66,10 +69,10 @@ const (
 const orcaProcsMaxAge = orcahost.ProcessesMaxAge
 
 var (
-	_                 shellOpener  = (*orcaHost)(nil)
-	_                 boxProbeHost = (*orcaHost)(nil)
-	errNoOrcaTerminal              = orcahost.ErrNoTerminal
-	errBoxUnfenced                 = orcahost.ErrBoxUnfenced
+	_                 scan.ShellOpener = (*orcaHost)(nil)
+	_                 boxProbeHost     = (*orcaHost)(nil)
+	errNoOrcaTerminal                  = orcahost.ErrNoTerminal
+	errBoxUnfenced                     = orcahost.ErrBoxUnfenced
 )
 
 func (orcaLocal) Foreground(pid int) bool { return termhost.OrcaCloseForeground(pid) }
@@ -126,7 +129,7 @@ func (orcaLocal) ShellName(pid int) string {
 			return argv[0]
 		}
 	}
-	return herdrPaneShell()
+	return termherdr.PaneShell()
 }
 
 // Bracketed paste markers, and what an ESC inside the text becomes (Orca's own sanitizeAgentPromptText): an ESC in the
@@ -144,3 +147,14 @@ func orcaPasteGap(text string) time.Duration {
 
 // orcaSubmitGap is the base of orcaPasteGap.
 var orcaSubmitGap = 150 * time.Millisecond
+
+func currentOrca(ctx context.Context) proto.Engine { return orcaEngine(ctx, orcaClient()) }
+
+// orcaMissing is the refusal of a start Orca could not take, err being why (orcaUnreachable): engine_missing naming
+// Orca and what to do on the computer (open it, install it, update it), not herdr's words (#17037). The message is
+// the default language's; the hub words it in the reader's by its data (engine, reason: apierr's engine_missing).
+// Orca's own error is the detail. Nothing was started or typed.
+func orcaMissing(err error) error {
+	found, _ := orcaInstalled()
+	return orca.EngineMissingError(err, orca.EngineMissingReason(err, found))
+}

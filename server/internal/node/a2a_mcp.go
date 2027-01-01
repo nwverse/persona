@@ -104,7 +104,7 @@ func (n *Node) scopedAgentBrowserMCP(ctx context.Context, req sockRequest) any {
 }
 
 func (n *Node) allowRuntimeToken(h *runtimeowner.Conn, id string) error {
-	loading := n.state != nil && !n.recordsLoaded()
+	loading := n.state != nil && !n.RecordsLoaded()
 	return agentbrowsermcp.AllowRuntimeToken(loading,
 		func() bool { guest, _, _, _, _ := n.guests(nil).Resolve(id, ""); return guest },
 		func() bool { return n.runtimeMayAsk(context.Background(), h, id, false) })

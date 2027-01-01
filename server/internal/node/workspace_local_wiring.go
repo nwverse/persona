@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	pathgate "github.com/nwverse/persona/server/internal/node/secgate/paths"
@@ -149,12 +150,12 @@ func (h localWorkspaceHost) RemoveWorktree(ctx context.Context, path string) (pr
 }
 
 func (h localWorkspaceHost) WorktreeOpened(ctx context.Context, engine host.Host, c *host.Created) {
-	h.n.markWorktreeShell(ctx, engine, c)
+	h.n.reclaimer().MarkWorktreeShell(ctx, engine, c)
 	_ = h.n.refreshHosts(ctx, engine)
 }
 
 func (localWorkspaceHost) Unsupported(h host.Host) error { return termhost.Unsupported(h) }
-func (localWorkspaceHost) PaneID(pane string) string     { return panePrefix + pane }
+func (localWorkspaceHost) PaneID(pane string) string     { return scan.PanePrefix + pane }
 
 type runtimeSessionPort struct {
 	n *Node
@@ -229,7 +230,7 @@ func (s runtimeLaunchSource) Route(id string) (localws.RuntimeSession, bool, boo
 type launchRecordSource struct{ n *Node }
 
 func (s launchRecordSource) RefreshForLaunch(ctx context.Context) error {
-	if err := s.n.RefreshHostInventory(ctx, true); err != nil && !errors.Is(err, errNoHost) {
+	if err := s.n.RefreshHostInventory(ctx, true); err != nil && !errors.Is(err, scan.ErrNoHost) {
 		return err
 	}
 	return nil
@@ -250,9 +251,9 @@ func (s launchRecordSource) StartingHoldAfter(id string, at int64) bool {
 func (s launchRecordSource) WithinStartWindow(id string, at int64) bool {
 	return s.n.withinStartWindowAfter(id, at)
 }
-func (s launchRecordSource) UnlistedSession(id string) (recordsLoaded, starting bool, transcript string, desktop bool) {
-	recordsLoaded = s.n.recordsLoaded()
-	if !recordsLoaded {
+func (s launchRecordSource) UnlistedSession(id string) (RecordsLoaded, starting bool, transcript string, desktop bool) {
+	RecordsLoaded = s.n.RecordsLoaded()
+	if !RecordsLoaded {
 		return false, false, "", false
 	}
 	starting = s.n.StartingSession(id)
@@ -317,7 +318,7 @@ func (s codexStopSource) AppServerActive(id string) bool {
 
 func (s codexStopSource) StopProof(ctx context.Context, id string, idleDaemon bool, stopAt int64, inWindow bool) bool {
 	n := s.n
-	if n.state == nil || n.codexPool == nil || !n.recordsLoaded() {
+	if n.state == nil || n.codexPool == nil || !n.RecordsLoaded() {
 		return false
 	}
 	clear := func(ctx context.Context) bool {

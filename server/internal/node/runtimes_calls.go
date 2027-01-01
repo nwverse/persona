@@ -447,7 +447,7 @@ func (n *Node) runtimeSessionLocallyHeld(id string) bool {
 	if r := n.starts.get(id); r != nil && r.ended.IsZero() {
 		return true
 	}
-	if n.externalStarts.has(id) || n.startsBegun.within(id, n.startWait()) {
+	if n.processes.ExternalStartPending(id) || n.startsBegun.within(id, n.startWait()) {
 		return true
 	}
 	if st, ok := n.state.Get(id); ok && (st.AwaitingFirstMessage() || !st.StartedAt().IsZero() && time.Since(st.StartedAt()) < n.startWait()) {

@@ -60,7 +60,6 @@ func TestAssistantColdStartSlowShell(t *testing.T) {
 func shortControlWaits(t *testing.T, n *Node) {
 	t.Helper()
 	n.controlWait, n.startupWait = time.Second, 2*time.Second
-	n.startTries = nodeassistant.NewStartTries(3, time.Millisecond)
 }
 
 func TestAssistantColdStartControlTimeoutRetries(t *testing.T) {
@@ -73,6 +72,7 @@ func testAssistantColdStartControlTimeoutRetries(t *testing.T, text string) {
 	f := cliTestBash(t)
 	f.fh.setCatalog("retry", nil)
 	shortControlWaits(t, f.n)
+	tries := nodeassistant.NewStartTries(3, time.Millisecond)
 	prefix := `if [ "$PERSONA_ASSISTANT" = 1 ]; then
  echo start >> "$CLI_FAKE_DIR/starts"
 if [ ! -e "$CLI_FAKE_DIR/retried" ]; then
@@ -87,7 +87,7 @@ fi
 `
 	// The new profile's sign-in check runs claude auth status as an assistant (#14458): answer it before counting starts.
 	replaceFakeClaude(t, fakeCLIAuthStatus+prefix+fakeCLI)
-	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: text, mode: "acceptEdits", effort: "high"}, cliExec())
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: text, mode: "acceptEdits", effort: "high", startTries: tries}, cliExec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestAssistantColdStartTimeoutStages(t *testing.T) {
 		t.Run(stage, func(t *testing.T) {
 			f := cliTest(t)
 			shortControlWaits(t, f.n)
-			f.n.startTries = nodeassistant.NewStartTries(1, time.Millisecond)
+			tries := nodeassistant.NewStartTries(1, time.Millisecond)
 			script := "if [ \"$PERSONA_ASSISTANT\" = 1 ]; then echo start >> \"$CLI_FAKE_DIR/starts\"; fi\nread line\nsleep 30\n"
 			if stage == "shell_start_timeout" {
 				writeFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"), `if [[ "$ZSH_EXECUTION_STRING" = *'__PERSONA_ASSISTANT_SHELL_READY__'* ]]; then echo shell >> "$CLI_FAKE_DIR/shell-starts"; sleep 30; fi`+"\n")
@@ -125,7 +125,7 @@ func TestAssistantColdStartTimeoutStages(t *testing.T) {
 			}
 			// As in testAssistantColdStartControlTimeoutRetries: the sign-in check is no start.
 			replaceFakeClaude(t, fakeCLIAuthStatus+script)
-			_, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello", mode: "acceptEdits", effort: "high"}, cliExec())
+			_, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello", mode: "acceptEdits", effort: "high", startTries: tries}, cliExec())
 			var re *rpc.Error
 			if !errors.As(err, &re) || re.Code != "assistant_control_failed" {
 				t.Fatalf("error = %v", err)
@@ -167,7 +167,7 @@ func TestAssistantColdStartStopLeavesNoLateWriter(t *testing.T) {
 	t.Run("shell_init_stop_does_not_launch_claude", func(t *testing.T) {
 		f := cliTest(t)
 		f.n.controlWait, f.n.startupWait = 300*time.Millisecond, 300*time.Millisecond
-		f.n.startTries = nodeassistant.NewStartTries(1, time.Millisecond)
+		tries := nodeassistant.NewStartTries(1, time.Millisecond)
 
 		writeFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"),
 			`if [[ "$ZSH_EXECUTION_STRING" = *'__PERSONA_ASSISTANT_SHELL_READY__'* ]]; then echo shell >> "$CLI_FAKE_DIR/shell-starts"; sleep 30; fi`+"\n")
@@ -176,7 +176,7 @@ func TestAssistantColdStartStopLeavesNoLateWriter(t *testing.T) {
 		replaceFakeClaude(t, script)
 
 		cwd := t.TempDir()
-		_, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "claude", text: "hello", mode: "acceptEdits", effort: "high"}, cliExec())
+		_, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "claude", text: "hello", mode: "acceptEdits", effort: "high", startTries: tries}, cliExec())
 		var re *rpc.Error
 		if !errors.As(err, &re) || re.Code != "assistant_control_failed" {
 			t.Fatalf("error = %v", err)

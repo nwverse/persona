@@ -59,6 +59,11 @@ func TestNodeRPCDecodesParamsIntoTheMethodsType(t *testing.T) {
 	}
 }
 
+func joinTestResident(n *Node, share *residentShare) *Node {
+	n.processes.JoinResident(share.kept)
+	return n
+}
+
 // A method that takes json.RawMessage is handed the params themselves, the same bytes: secret.run and model.run clear
 // them after reading, and a copy would leave the original uncleared.
 func TestNodeRPCHandsRawParamsOverAsTheyCame(t *testing.T) {
@@ -169,7 +174,7 @@ func TestMethodsMovedToTheTableAnswerAsBefore(t *testing.T) {
 			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return secrets.Run(ctx, n.home, p) }, "secret.run: bad params"},
 		{proto.MethodSecretStage, `{"env":`, plain,
 			func(n *Node, _ context.Context, p json.RawMessage) (any, error) {
-				return secrets.Process().Answer(p, n.handsOn != nil)
+				return secrets.Process().Answer(p, n.processes.Resident() != nil)
 			}, "unexpected end of JSON input"},
 		{proto.MethodModelHTTP, `{"url":1}`, plain, func(_ *Node, ctx context.Context, p json.RawMessage) (any, error) { return modelhttp.Send(ctx, p) }, ""},
 		{proto.MethodModelRun, `{"launcher":`, plain, (*Node).modelRun, "model.run: bad params"},

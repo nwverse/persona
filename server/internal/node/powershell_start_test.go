@@ -30,9 +30,9 @@ const (
 
 func withWindowsAdoptedPanes(t *testing.T) {
 	t.Helper()
-	old := adoptedPaneShells
-	adoptedPaneShells = hostproc.WindowsAdoptedPaneShells
-	t.Cleanup(func() { adoptedPaneShells = old })
+	old := termherdr.AdoptedPaneShells
+	termherdr.AdoptedPaneShells = hostproc.WindowsAdoptedPaneShells
+	t.Cleanup(func() { termherdr.AdoptedPaneShells = old })
 }
 
 func TestAdoptedPowerShellOffWindowsUsesMainBytes(t *testing.T) {

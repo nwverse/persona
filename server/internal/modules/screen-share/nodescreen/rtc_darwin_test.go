@@ -1571,6 +1571,166 @@ func TestRTCDarwinProbeFailureCacheSpansAllFixedPaths(t *testing.T) {
 	}
 }
 
+// A caller whose context is already canceled must still fall through every fixed candidate on the probe's own
+// bounded deadline, select the real encoder, leave failedAt zero and cache it for later offers.
+func TestRTCDarwinProbeCanceledCallerStillFallsThroughAndCaches(t *testing.T) {
+	f := newRTCDarwinProbeFixture(t, nil)
+	second := filepath.Join(t.TempDir(), "ffmpeg-second")
+	if err := os.WriteFile(second, []byte("fake ffmpeg second"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rtcDarwinFFmpegPaths = []string{f.path, second}
+	probe := &rtcDarwinEncoderProbe{}
+	rtcDarwinProbe = probe
+	var mu sync.Mutex
+	var listCalls, selfCalls []string
+	rtcDarwinListEncoders = func(ctx context.Context, path string) (string, error) {
+		if err := ctx.Err(); err != nil {
+			t.Errorf("encoder list for %s observed caller cancellation: %v", path, err)
+		}
+		if _, ok := ctx.Deadline(); !ok {
+			t.Errorf("encoder list for %s has no bounded deadline", path)
+		}
+		mu.Lock()
+		listCalls = append(listCalls, path)
+		mu.Unlock()
+		if path == second {
+			return darwinEncoderList("libx264"), nil
+		}
+		return darwinEncoderList("libx265"), nil
+	}
+	rtcDarwinEncoderSelfTest = func(ctx context.Context, path string, kind string, cfg rtcVideoConfig) error {
+		if err := ctx.Err(); err != nil {
+			t.Errorf("self-test for %s/%s observed caller cancellation: %v", path, kind, err)
+		}
+		if _, ok := ctx.Deadline(); !ok {
+			t.Errorf("self-test for %s/%s has no bounded deadline", path, kind)
+		}
+		mu.Lock()
+		selfCalls = append(selfCalls, path+"/"+kind)
+		mu.Unlock()
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	first := selectRTCVideoEncoder(ctx, defaultRTCVideoConfig())
+	if first.Kind != rtcVideoEncoderLibX264 || first.Start == nil {
+		t.Fatalf("selection with already-canceled caller = %+v, want libx264 encoder", first)
+	}
+	if !probe.failedAt.IsZero() {
+		t.Fatalf("failedAt = %v, want zero after a successful fallthrough", probe.failedAt)
+	}
+	// A later offer with a fresh context reuses the cached encoder without probing again.
+	cached := selectRTCVideoEncoder(context.Background(), defaultRTCVideoConfig())
+	if cached.Kind != rtcVideoEncoderLibX264 || cached.Start == nil {
+		t.Fatalf("cached selection = %+v, want libx264 encoder", cached)
+	}
+	if !probe.failedAt.IsZero() {
+		t.Fatalf("failedAt after cached offer = %v, want zero", probe.failedAt)
+	}
+	var startedPath string
+	withRTCDarwinTestFFmpegCommand(t, func(path string, args []string) *exec.Cmd {
+		startedPath = path
+		cmd := exec.Command(os.Args[0], "-test.run=^TestRTCDarwinFFmpegEncoderHelperProcess$", "--")
+		cmd.Env = []string{"PERSONA_TEST_RTC_DARWIN_FFMPEG_HELPER=sink"}
+		return cmd
+	})
+	enc, err := cached.Start(context.Background())
+	if err != nil {
+		t.Fatalf("start cached encoder: %v", err)
+	}
+	_ = enc.Close()
+	if startedPath != second {
+		t.Fatalf("started encoder path = %q, want fallback path %q", startedPath, second)
+	}
+	mu.Lock()
+	gotList := append([]string(nil), listCalls...)
+	gotSelf := append([]string(nil), selfCalls...)
+	mu.Unlock()
+	if len(gotList) != 2 || gotList[0] != f.path || gotList[1] != second {
+		t.Fatalf("encoder list calls = %v, want both fixed candidates in order", gotList)
+	}
+	if len(gotSelf) != 1 || gotSelf[0] != second+"/"+rtcVideoEncoderLibX264 {
+		t.Fatalf("self-test calls = %v, want only the second candidate", gotSelf)
+	}
+}
+
+// Cancelling the caller's context while the first candidate is being probed must not stop the fallback candidate,
+// which still runs under its own bounded deadline and succeeds without recording a false CDP failure.
+func TestRTCDarwinProbeCallerCancelDuringCandidateStillProbesFallback(t *testing.T) {
+	f := newRTCDarwinProbeFixture(t, nil)
+	second := filepath.Join(t.TempDir(), "ffmpeg-second")
+	if err := os.WriteFile(second, []byte("fake ffmpeg second"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rtcDarwinFFmpegPaths = []string{f.path, second}
+	probe := &rtcDarwinEncoderProbe{}
+	rtcDarwinProbe = probe
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var mu sync.Mutex
+	var listCalls, selfCalls []string
+	rtcDarwinListEncoders = func(pctx context.Context, path string) (string, error) {
+		mu.Lock()
+		listCalls = append(listCalls, path)
+		mu.Unlock()
+		if path == f.path {
+			return darwinEncoderList("h264_videotoolbox"), nil
+		}
+		if err := pctx.Err(); err != nil {
+			t.Errorf("fallback encoder list observed caller cancellation: %v", err)
+		}
+		if _, ok := pctx.Deadline(); !ok {
+			t.Error("fallback encoder list has no bounded deadline")
+		}
+		return darwinEncoderList("libx264"), nil
+	}
+	rtcDarwinEncoderSelfTest = func(pctx context.Context, path string, kind string, cfg rtcVideoConfig) error {
+		mu.Lock()
+		selfCalls = append(selfCalls, path+"/"+kind)
+		mu.Unlock()
+		if path == f.path {
+			// Cancel the caller mid-probe while the first candidate is being self-tested.
+			cancel()
+			if err := pctx.Err(); err != nil {
+				t.Errorf("first candidate self-test was cancelled by the caller: %v", err)
+			}
+			return errRTCVideoEncoderRejected
+		}
+		if err := pctx.Err(); err != nil {
+			t.Errorf("fallback self-test observed caller cancellation: %v", err)
+		}
+		if _, ok := pctx.Deadline(); !ok {
+			t.Error("fallback self-test has no bounded deadline")
+		}
+		return nil
+	}
+	selection := selectRTCVideoEncoder(ctx, defaultRTCVideoConfig())
+	if selection.Kind != rtcVideoEncoderLibX264 || selection.Start == nil {
+		t.Fatalf("selection after mid-probe caller cancel = %+v, want libx264 encoder", selection)
+	}
+	if !probe.failedAt.IsZero() {
+		t.Fatalf("failedAt = %v, want zero after the fallback succeeded", probe.failedAt)
+	}
+	if got := selectRTCVideoEncoder(context.Background(), defaultRTCVideoConfig()); got.Kind != rtcVideoEncoderLibX264 || got.Start == nil {
+		t.Fatalf("cached selection after mid-probe caller cancel = %+v, want libx264 encoder", got)
+	}
+	if !probe.failedAt.IsZero() {
+		t.Fatalf("failedAt after cached offer = %v, want zero", probe.failedAt)
+	}
+	mu.Lock()
+	gotList := append([]string(nil), listCalls...)
+	gotSelf := append([]string(nil), selfCalls...)
+	mu.Unlock()
+	if len(gotList) != 2 || gotList[0] != f.path || gotList[1] != second {
+		t.Fatalf("encoder list calls = %v, want both fixed candidates in order", gotList)
+	}
+	wantSelf := []string{f.path + "/" + rtcVideoEncoderVideoToolbox, second + "/" + rtcVideoEncoderLibX264}
+	if len(gotSelf) != len(wantSelf) || gotSelf[0] != wantSelf[0] || gotSelf[1] != wantSelf[1] {
+		t.Fatalf("self-test calls = %v, want %v", gotSelf, wantSelf)
+	}
+}
+
 func TestRTCDarwinFFmpegEncoderReinitializesOnGeometryChange(t *testing.T) {
 	base := rtcDarwinTestFFmpegCommand(t, "echo")
 	var mu sync.Mutex

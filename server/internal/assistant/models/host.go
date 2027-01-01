@@ -18,7 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
-	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
@@ -35,16 +34,10 @@ type Host interface {
 
 	// AdmissionLauncherGroups is Service.admissionLauncherGroups.
 	AdmissionLauncherGroups(ctx context.Context) ([]LauncherGroup, bool)
-	// AgyNodeConfigureCall is Service.agyNodeConfigureCall.
-	AgyNodeConfigureCall(ctx context.Context, machine string) (devicewire.NodeCall, bool)
 	// AssistantDefaultLauncher is Service.assistantDefaultLauncher.
 	AssistantDefaultLauncher(ctx context.Context) string
 	// AssistantID is Service.id.
 	AssistantID() string
-	// BotmuxOwnerNodeCall is the botmuxowner component's NodeCall.
-	BotmuxOwnerNodeCall(ctx context.Context, machine string) (devicewire.NodeCall, bool)
-	// Canonical is Service.canonical.
-	Canonical(machine string) string
 	// ConversationMachine is Service.conversationMachine.
 	ConversationMachine(ctx context.Context, sid string, machine string) string
 	// RootMachine is Service.rootMachine.
@@ -57,12 +50,8 @@ type Host interface {
 	ExternalScope(ctx context.Context, machine string, sid string) bool
 	// ExternalStartScope is Service.externalStartScope.
 	ExternalStartScope(ctx context.Context, machine string, sid string, pick ModelPick) bool
-	// FleetOn is Service.fleetOn.
-	FleetOn() bool
 	// GatewayPool is Service.gatewayPool.
 	GatewayPool(ctx context.Context, launcher string) (GatewayQuotaPool, bool)
-	// LauncherNow is Service.launcherNow.
-	LauncherNow(ctx context.Context) string
 	// LogicalAdapterPick is Service.logicalAdapterPick.
 	LogicalAdapterPick(ctx context.Context, machine string, row proto.Session, launcher string) error
 	// LogicalExecutionMachine is Service.logicalExecutionMachine.
@@ -75,12 +64,8 @@ type Host interface {
 	LogicalPickConversation(ctx context.Context, machine string, session string) (*db.LogicalConversation, error)
 	// LogicalUpdatePick is Service.logicalUpdatePick.
 	LogicalUpdatePick(ctx context.Context, session string, change func(ModelPick, bool) (*ModelPick, bool)) (bool, error)
-	// MachineByName is Service.machineByName.
-	MachineByName(ctx context.Context, id string) (assistantwire.Device, bool)
 	// MachinePending is Service.machinePending.
 	MachinePending(ctx context.Context, machine string) bool
-	// MainMachine is Service.mainMachine.
-	MainMachine(ctx context.Context) string
 	// NameDesktopStart is the naming component's (agentnaming.Component.NameDesktopStart).
 	NameDesktopStart(machine string, started assistantwire.StartedSession)
 	// NewLinkedTodo is Service.newLinkedTodo.
@@ -100,18 +85,12 @@ type Host interface {
 	PlacementReason(ctx context.Context, key string)
 	// ProfileChanged is Service.ProfileChanged.
 	ProfileChanged(p0 context.Context)
-	// SameMachine is Service.sameMachine.
-	SameMachine(a string, b string) bool
-	// SavedEffectiveLauncher is Service.savedEffectiveLauncher.
-	SavedEffectiveLauncher(ctx context.Context) (string, bool)
 	// SavedLauncher is Service.savedLauncher.
 	SavedLauncher(ctx context.Context) (string, bool)
 	// SecretRefs is Service.refs.
 	SecretRefs() LauncherSecrets
 	// Settings is Service.modelSettings.
 	Settings(ctx context.Context) SettingsView
-	// SettleDelay is Service.settleDelay.
-	SettleDelay(ctx context.Context) time.Duration
 	// SpaceDispatchDefaults is Service.spaceDispatchDefaults.
 	SpaceDispatchDefaults(ctx context.Context, space string) assistantwire.LaunchDefaultsInput
 	// Standalone is Service.standalone.
@@ -129,31 +108,14 @@ type Host interface {
 	// TaskViews is Service.taskViews.
 	TaskViews(ctx context.Context) []assistantwire.TaskView
 
-	// The root's start, fleet and usage-limit rules the models apply as the rest of the assistant does.
+	// Timeouts shortened by tests on the root package.
 
-	// LimitOfTurn is the root's limitOfTurn: sess's latest turn error decorated with what it says of a usage limit.
-	LimitOfTurn(sess proto.Session) proto.Session
-	// LatestTurnError is the root's latestTurnError: sess's turn error and its kind, whatever its state now.
-	LatestTurnError(sess proto.Session) (text, kind string)
-	// LogicalRefusal is the root's logicalRefusal: the error a logical conversation refuses a call with for code.
-	LogicalRefusal(ctx context.Context, code string) error
 	// HistoryTimeout is the root's historyTimeout now (tests shorten it).
 	HistoryTimeout() time.Duration
 	// TaskStartTimeout is the root's taskStartTimeout now (tests shorten it).
 	TaskStartTimeout() time.Duration
 	// AgentStartListTimeout is the root's agentStartListTimeout now (tests shorten it).
 	AgentStartListTimeout() time.Duration
-
-	// The root's per-request device list memo (devices_list_cache.go).
-
-	// WithRequestDeviceMemo is ctx with a device list memo of its own.
-	WithRequestDeviceMemo(ctx context.Context) context.Context
-	// WithoutRequestDeviceMemo is ctx without the request's device list memo.
-	WithoutRequestDeviceMemo(ctx context.Context) context.Context
-	// WithRequestDevices is ctx with a device list memo that already holds devs.
-	WithRequestDevices(ctx context.Context, devs ...assistantwire.Device) context.Context
-	// InRequestDeviceMemo: ctx carries a request's device list memo.
-	InRequestDeviceMemo(ctx context.Context) bool
 }
 
 // DeviceLayer is what the models read of the assistant's device layer (the root's Devices): the computers'
@@ -200,9 +162,7 @@ type WorkflowBudgetPort interface {
 type Option func(*Component)
 
 // WithDirections wires the direction-lead and direction-pin collaborator port.
-func WithDirections(p DirectionPort) Option {
-	return func(c *Component) { c.directions = p }
-}
+func WithDirections(p DirectionPort) Option { return func(c *Component) { c.directions = p } }
 
 // WithConversationPolicy wires the assistant conversation/purpose policy and switch-all collaborator port.
 func WithConversationPolicy(p ConversationPolicyPort) Option {

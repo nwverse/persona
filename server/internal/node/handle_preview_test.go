@@ -36,7 +36,7 @@ func TestPreviewStartRunsTheEntryInATab(t *testing.T) {
   {"name": "docs", "url": "http://localhost:4000/"}
 ]}`)
 	f.reply("session.snapshot", paneSnapshot(cwd))
-	if _, err := n.listPanes(context.Background()); err != nil {
+	if _, err := n.browser().ListPanes(context.Background(), n.defaultKind); err != nil {
 		t.Fatal(err)
 	}
 	f.reset()
@@ -112,7 +112,7 @@ func TestPreviewStartForARuntimeSessionRunsWhereItsFolderIs(t *testing.T) {
 	writeLaunch(t, cwd, `{"configurations": [{"name": "web", "runtimeExecutable": "npm", "runtimeArgs": ["run", "dev"], "port": 5173}]}`)
 	paseoWorkspaceOn(n, "wks_1", cwd)
 	herdrSpaces(f, other, cwd)
-	if _, err := n.listPanes(context.Background()); err != nil {
+	if _, err := n.browser().ListPanes(context.Background(), n.defaultKind); err != nil {
 		t.Fatal(err)
 	}
 	f.reset()

@@ -378,18 +378,15 @@ func TestTUIDamagedJournalWarningDoesNotAttachToReplacementProcess(t *testing.T)
 	if damaged, err := filepath.Glob(path + ".damaged-*"); err != nil || len(damaged) == 0 {
 		t.Fatalf("damaged journal was not quarantined: matches=%v err=%v", damaged, err)
 	}
-	n.mu.Lock()
-	_, attached := n.exitErrors[sidA]
-	n.mu.Unlock()
+	shown := decoratedAssistantRow(n, sidA, proto.StatusIdle)
+	attached := shown.TurnError != ""
 	if attached {
 		t.Fatal("background damaged-journal warning attached to the registered replacement process")
 	}
 	tuiRecoveryHost{n: n}.RememberDeliveryUnknown(sidA, "unconfirmed delivery", nil, true)
-	n.mu.Lock()
-	exitErr, attached := n.exitErrors[sidA]
-	n.mu.Unlock()
-	if !attached || exitErr.kind != "delivery_unknown" {
-		t.Fatalf("unconfirmed receipt not preserved for current process: attached=%v err=%+v", attached, exitErr)
+	shown = decoratedAssistantRow(n, sidA, proto.StatusIdle)
+	if shown.TurnError == "" || shown.TurnErrorKind != "delivery_unknown" {
+		t.Fatalf("unconfirmed receipt not preserved for current process: %+v", shown)
 	}
 }
 
@@ -560,7 +557,7 @@ func checkStopBeforeWrite(t *testing.T, cooldown bool) {
 		return err
 	}, func() string {
 		row := proto.Session{SessionID: id, Status: proto.StatusIdle}
-		n.decorateAssistantExitError(&row)
+		n.processes.DecorateExitError(&row)
 		if st, _ := recordtest.Get(n.state, id); !st.StopCause.UserStopped() {
 			return "it no longer counts as stopped"
 		}

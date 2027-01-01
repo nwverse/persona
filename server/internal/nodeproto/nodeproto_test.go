@@ -403,3 +403,15 @@ func TestRemoteBrowserCookiesV1AnnouncedAndOptional(t *testing.T) {
 		t.Fatalf("%q must be optional, not in Required", RemoteBrowserCookiesV1)
 	}
 }
+
+func TestRemoteBrowserStorageStateV1AnnouncedAndOptional(t *testing.T) {
+	if RemoteBrowserStorageStateV1 != "remote_browser_storage_state_v1" {
+		t.Fatalf("RemoteBrowserStorageStateV1 = %q", RemoteBrowserStorageStateV1)
+	}
+	if !slices.Contains(Announced, RemoteBrowserStorageStateV1) {
+		t.Fatalf("Announced lacks %q", RemoteBrowserStorageStateV1)
+	}
+	if slices.Contains(Required, RemoteBrowserStorageStateV1) {
+		t.Fatalf("%q must be optional, not in Required", RemoteBrowserStorageStateV1)
+	}
+}

@@ -133,7 +133,7 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 				if p["report_only"] != true {
 					s.fleet.list.NoteHook(machine, sid)
 				}
-				s.resetIdleObservation(machine, sid)
+				s.idleArchives().ResetObservation(machine, sid)
 				event, _ := p["event"].(string)
 				stopSig, _ := p["stop_sig"].(string)
 				s.fleet.done.NoteHook(machine, sid, event, stopSig)
@@ -462,7 +462,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			return nil, true, err
 		}
 		p.Interaction.MachineID = machine
-		s.resetIdleObservation(machine, p.Interaction.SessionID)
+		s.idleArchives().ResetObservation(machine, p.Interaction.SessionID)
 		s.placeCard(&p.Interaction)
 		if sum, ok := s.assistantSummary(ctx, p.Interaction.ToolName, p.Interaction.Summary); ok {
 			p.Interaction.Summary = sum

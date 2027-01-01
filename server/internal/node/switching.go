@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
@@ -73,11 +74,11 @@ type switchTerminals struct {
 func (t switchTerminals) Refresh(ctx context.Context) { _ = t.n.refreshHosts(ctx) }
 
 func (t switchTerminals) Dir(ctx context.Context, pane string) string {
-	p, err := t.n.listedPane(ctx, pane)
+	p, err := t.n.browser().ListedPane(ctx, pane)
 	if err != nil {
 		return ""
 	}
-	return paneDir(p)
+	return scan.PaneDir(p)
 }
 
 func (t switchTerminals) Quit(ctx context.Context, id, pane string, before func() error) (bool, error) {
@@ -353,7 +354,7 @@ func (s switchSessions) Site(ctx context.Context, id string) (switchflow.Site, e
 		if hostErr != nil || h.Kind() == host.Tmux {
 			return none, n.noPaneForModes(id) // a claude in a terminal Persona does not drive
 		}
-		p, paneErr := n.listedPane(ctx, pane)
+		p, paneErr := n.browser().ListedPane(ctx, pane)
 		if paneErr != nil {
 			return none, n.noPaneForModes(id)
 		}
@@ -368,7 +369,7 @@ func (s switchSessions) Site(ctx context.Context, id string) (switchflow.Site, e
 			PaneID:      pane,
 			TabID:       p.TabID,
 			WorkspaceID: p.WorkspaceID,
-			Cwd:         paneDir(p),
+			Cwd:         scan.PaneDir(p),
 			Agent:       "claude",
 			AgentStatus: proto.StatusIdle,
 		}

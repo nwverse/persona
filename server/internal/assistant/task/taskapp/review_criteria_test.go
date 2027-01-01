@@ -37,6 +37,80 @@ func TestResolveReviewChecksRejectsInvalidSelectors(t *testing.T) {
 	}
 }
 
+func TestResolveReviewChecksReportsEveryIndependentSelectorError(t *testing.T) {
+	criteria := []string{"Check preview screen", "Check preview logs", "Record the deployed build"}
+	index := func(n int) assistantwire.ReviewCheck {
+		return assistantwire.ReviewCheck{Index: &n, Met: true, Evidence: "proof"}
+	}
+	prefix := func(text string) assistantwire.ReviewCheck {
+		return assistantwire.ReviewCheck{Criterion: text, Met: true, Evidence: "proof"}
+	}
+	t.Run("two bad indices in one refusal", func(t *testing.T) {
+		checks := []assistantwire.ReviewCheck{index(6), index(0)}
+		got, err := ResolveReviewChecks(criteria, checks)
+		if got || err == nil {
+			t.Fatalf("want refusal, got resolved=%v err=%v", got, err)
+		}
+		for _, want := range []string{
+			"review checks: 2 problems",
+			"(1) check 1 index 6 is out of range for 3 current done_when entries",
+			"(2) check 2 index 0 is out of range for 3 current done_when entries",
+			"use a done_when index from 1 to 3", "nothing was written",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("refusal %q lacks %q", err, want)
+			}
+		}
+		if checks[0].Index == nil || checks[0].Criterion != "" || checks[1].Index == nil || checks[1].Criterion != "" {
+			t.Fatalf("invalid batch mutated the checks slice: %+v", checks)
+		}
+	})
+	t.Run("mixed independent prefix and index errors", func(t *testing.T) {
+		checks := []assistantwire.ReviewCheck{
+			index(9),
+			prefix("Check preview…"),
+			prefix("Restart…"),
+			prefix("..."),
+		}
+		_, err := ResolveReviewChecks(criteria, checks)
+		if err == nil {
+			t.Fatal("want a refusal")
+		}
+		for _, want := range []string{
+			"4 problems",
+			"(1) check 1 index 9 is out of range",
+			"(2) check 2 criterion prefix \"Check preview\" is ambiguous; use its done_when index",
+			"(3) check 3 criterion prefix \"Restart\" matches no current done_when entry",
+			"(4) check 4 criterion prefix is empty",
+			"nothing was written",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("refusal %q lacks %q", err, want)
+			}
+		}
+	})
+	t.Run("single error keeps the historical message", func(t *testing.T) {
+		_, err := ResolveReviewChecks(criteria, []assistantwire.ReviewCheck{index(6)})
+		want := "check 1 index 6 is out of range for 3 current done_when entries; nothing was written"
+		if err == nil || err.Error() != want {
+			t.Fatalf("err = %v, want %q", err, want)
+		}
+	})
+	t.Run("corrected batch resolves", func(t *testing.T) {
+		checks := []assistantwire.ReviewCheck{index(1), prefix("Check preview lo…")}
+		resolved, err := ResolveReviewChecks(criteria, checks)
+		if err != nil || !resolved {
+			t.Fatalf("corrected batch: resolved=%v err=%v", resolved, err)
+		}
+		if checks[0].Index != nil || checks[0].Criterion != criteria[0] {
+			t.Fatalf("index selector not replaced: %+v", checks[0])
+		}
+		if checks[1].Criterion != criteria[1] || checks[1].Index != nil {
+			t.Fatalf("prefix selector not replaced: %+v", checks[1])
+		}
+	})
+}
+
 func TestCriteriaReturnedScopeUsesNormalizedMatching(t *testing.T) {
 	for _, text := range []string{"  Check preview  ", "Check\tpreview", "Check   preview", "Check\npreview"} {
 		t.Run(text, func(t *testing.T) {

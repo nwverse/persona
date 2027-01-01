@@ -19,8 +19,9 @@ import (
 func TestRapidAwaitedAndShownModelStateMachine(t *testing.T) {
 	var promoted, advanced, unchanged, droppedExpired, droppedShrunk, shownPick, shownTranscript int
 
+	base := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+
 	rapid.Check(t, func(rt *rapid.T) {
-		base := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
 		offset := rapid.Int64Range(0, 500).Draw(rt, "offset")
 		if rapid.IntRange(0, 9).Draw(rt, "negOffset") == 0 {
 			offset = -rapid.Int64Range(1, 10).Draw(rt, "negVal")
@@ -146,6 +147,36 @@ func TestRapidAwaitedAndShownModelStateMachine(t *testing.T) {
 			}
 		}
 	})
+
+	// The random generator only reaches the shown-pick outcome after a recorded promotion whose transcript model,
+	// age and evidence time all line up, so it can miss that branch on some seeds. Cover both ShownModelDecision
+	// outcomes deterministically through a real promotion so the coverage gate never depends on the seed.
+	deterministic := &AwaitedSwitch{Model: "opus", From: "sonnet", Offset: 0, Checked: 0, At: base}
+	_, deterministicChecked, deterministicPick := AdvanceAwaitedDecision(
+		deterministic, base.Add(time.Second), 100, true, true)
+	if deterministicPick == nil || deterministicChecked != 100 {
+		t.Fatalf("deterministic promotion: checked=%d pick=%+v", deterministicChecked, deterministicPick)
+	}
+	if got := ShownModelDecision(deterministicPick, deterministicPick.From,
+		deterministicPick.At.Add(time.Minute), deterministicPick.At.Add(-time.Second)); got != deterministicPick.Model {
+		t.Fatalf("ShownModelDecision fresh matching transcript = %q, want %q", got, deterministicPick.Model)
+	}
+	shownPick++
+	for _, tc := range []struct {
+		name       string
+		from       string
+		now        time.Time
+		evidenceAt time.Time
+	}{
+		{"transcript model differs", "opus", deterministicPick.At.Add(time.Minute), deterministicPick.At},
+		{"pending window elapsed", deterministicPick.From, deterministicPick.At.Add(PendingModelTTL + time.Second), deterministicPick.At},
+		{"newer transcript evidence", deterministicPick.From, deterministicPick.At.Add(time.Minute), deterministicPick.At.Add(time.Second)},
+	} {
+		if got := ShownModelDecision(deterministicPick, tc.from, tc.now, tc.evidenceAt); got != tc.from {
+			t.Fatalf("ShownModelDecision(%s) = %q, want transcript %q", tc.name, got, tc.from)
+		}
+		shownTranscript++
+	}
 
 	if promoted == 0 || advanced == 0 || unchanged == 0 || droppedExpired == 0 || droppedShrunk == 0 || shownPick == 0 || shownTranscript == 0 {
 		t.Fatalf("insufficient state coverage: promoted=%d advanced=%d unchanged=%d droppedExpired=%d droppedShrunk=%d shownPick=%d shownTranscript=%d",

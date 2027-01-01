@@ -262,6 +262,9 @@ func (r codexRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hos
 		SpeedModel: h.SpeedModel, ServiceTier: h.ServiceTier, RefuseAsks: h.RefuseAsks}
 	h.SendNowDoubt.restore(&link)
 	c := nodeassistant.NewCodexConn(p, link, nil)
+	// A runner handoff carries the thread but no queue snapshot; an ordinary process start begins with no thread here
+	// and records whether its own resume needs a first read only after thread/resume succeeds.
+	c.BeginQueue(p.ID(), true)
 	runner.Attach(client, meta, entry.OutSeq)
 	if h.ThreadPath != "" {
 		n.mu.Lock()
