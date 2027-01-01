@@ -373,7 +373,7 @@ type slowSetting struct {
 }
 
 func (s *slowSetting) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == managerDefaultKey {
+	if key == federation.ManagerDefaultKey {
 		if s.reading != nil {
 			close(s.reading)
 			s.reading = nil
@@ -395,7 +395,7 @@ var errStoreDown = errors.New("connection refused")
 func TestDefaultOwnerCache(t *testing.T) {
 	h, _, store := managersHub(t)
 	busToken(t, h, "m-abc123", "家")
-	if err := store.PutSetting(context.Background(), managerDefaultKey, "m-abc123"); err != nil {
+	if err := store.PutSetting(context.Background(), federation.ManagerDefaultKey, "m-abc123"); err != nil {
 		t.Fatal(err)
 	}
 	slow := &slowSetting{managerStore: store, gate: make(chan struct{}), reading: make(chan struct{})}
@@ -443,7 +443,7 @@ type rosterSettings struct {
 }
 
 func (r *rosterSettings) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == managerDefaultKey {
+	if key == federation.ManagerDefaultKey {
 		r.settings.Add(1)
 	}
 	return r.DB.Setting(ctx, key, out)

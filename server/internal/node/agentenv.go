@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 )
@@ -65,7 +66,7 @@ func (n *Node) agentCommand(cmd string, q func(string) string, shells ...string)
 }
 
 func (n *Node) agentCommandWithOpGuard(cmd string, q func(string) string, opGuard bool, shells ...string) string {
-	if n.dir == "" || !takesAssign(shells...) {
+	if n.dir == "" || !classic.TakesAssign(shells...) {
 		return cmd
 	}
 	fish := false

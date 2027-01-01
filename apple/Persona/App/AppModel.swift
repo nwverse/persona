@@ -122,6 +122,10 @@ final class AppModel {
     /// the hub-level hub says one answers.
     @ObservationIgnored lazy var textLookup = TextLookupModel(deps: .init(
         api: { [weak self] in self?.api }, features: { [weak self] in self?.hubFeatures ?? [] }))
+    /// Inline person resolution and profile cards through `people_lookup` extensions (#51808): inert until the hub
+    /// advertises `people_lookup` and `GET /api/v1/people-lookup/state` reports `available: true`.
+    @ObservationIgnored lazy var peopleLookup = PeopleLookupModel(deps: .init(
+        api: { [weak self] in self?.api }, features: { [weak self] in self?.hubFeatures ?? [] }))
     /// Which paths conversations mention are there on their machines (only those are linked).
     let filePresence = FilePresence()
     /// Which machine ports links point at are listening (docs/operations/ports.md).
@@ -2519,6 +2523,8 @@ final class AppModel {
             if isHub { PersonalAgentSync.shared.received([]) }
             // Whether words can be looked up may have changed while the socket was down, or with this hello's features.
             if isHub { textLookup.refresh() }
+            // Non-resumed reconnect may have missed people_lookup_changed while offline; clear positive/negative caches.
+            if isHub { peopleLookup.handleHello(resumed: link(group)?.live.resumed == true) }
             // The direction tree changes while the socket is down: read it again on every (re)connect (#4352).
             if isHub, let hubAPI = api { Task { await directionTreeChanged(hubAPI) } }
             if isHub, let link = link(group) {
@@ -2782,6 +2788,8 @@ final class AppModel {
             }
         case .textLookupChanged:
             if isHub { textLookup.refresh() }
+        case .peopleLookupChanged:
+            if isHub { peopleLookup.reset() }
         case .personas:
             // The new tier's package is downloaded whole before the face changes. The list changed
             // just now: a refresh already under way may have asked before, so it is read again after that one (#2405).
@@ -2795,6 +2803,7 @@ final class AppModel {
             // Settings › Managers reads the roster again (ManagersView watches this).
             if isHub { managersRevision += 1 }
             if isHub { textLookup.refresh() }
+            if isHub { peopleLookup.reset() }
             scheduleManagerRosterRefresh(group)
         case .directions:
             // The direction tree changed (#4352): read it again. Its answer is the default manager's alone, so another
@@ -2869,7 +2878,10 @@ final class AppModel {
             if isHub { ExtensionOperations.shared.received(op) }
             // An install, upgrade or uninstall that ended may add or take away the lookup extension, and changes what
             // the extensions declare and list (#41159).
-            if isHub, !op.isActive { textLookup.refresh() }
+            if isHub, !op.isActive {
+                textLookup.refresh()
+                peopleLookup.reset()
+            }
             if !op.isActive { ExtensionDeclarations.changed() }
         case .extensionAuth(let id, let auth, let manager):
             if isHub { ExtensionAuthStore.shared.received(id, auth, manager: pushedBy(manager)) }
@@ -3083,6 +3095,7 @@ final class AppModel {
         case .assistantSettings, .assistantSidebar: "assistant_settings"
         case .modelProfile: "model_profile"
         case .textLookupChanged: "text_lookup_changed"
+        case .peopleLookupChanged: "people_lookup_changed"
         case .personas: "personas"
         case .look: "look"
         case .managers: "managers"

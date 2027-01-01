@@ -10,6 +10,8 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -50,13 +52,17 @@ type startProbe struct {
 	declineExternalImports bool
 }
 
-// typed has the probe know the line a start typed (typedStart): the start file it sources and its first word.
-func (p *startProbe) typed(t *typedStart) {
+// typed has the probe know the line a start typed (termflow.Typed): the start file it sources and its first word.
+func (p *startProbe) typed(t *termflow.Typed) {
 	if p == nil || t == nil {
 		return
 	}
-	p.startFile = t.path
-	if f := strings.Fields(t.line); len(f) > 0 {
+	p.typedLine(t.Path(), t.Line())
+}
+
+func (p *startProbe) typedLine(path, line string) {
+	p.startFile = path
+	if f := strings.Fields(line); len(f) > 0 {
 		p.firstWord = f[0]
 	}
 }
@@ -156,12 +162,12 @@ func (p *startProbe) verdict(screen string, shellBack func() bool) (refused erro
 		marker := "__PERSONA_START_EXIT__:" + filepath.Base(p.startFile) + ":"
 		if _, rest, ok := strings.Cut(screen, marker); ok && shellBack() {
 			code, _, _ := strings.Cut(rest, "\n")
-			return refusal("launcher_failed", "The Windows Agent exited before becoming ready (exit "+strings.TrimSpace(code)+")", map[string]any{"launcher": p.launcher}), ""
+			return sessionexec.Refusal("launcher_failed", "The Windows Agent exited before becoming ready (exit "+strings.TrimSpace(code)+")", map[string]any{"launcher": p.launcher}), ""
 		}
 	}
 	// `personad launch` found no program for a local launcher: its own line, after the typed command.
 	if program, line, ok := nodekit.LocalProgramMiss(screen, p.anchor, p.launcher); ok {
-		return refusal(proto.CodeLauncherMissing, line, map[string]any{"launcher": p.launcher, "program": program}), ""
+		return sessionexec.Refusal(proto.CodeLauncherMissing, line, map[string]any{"launcher": p.launcher, "program": program}), ""
 	}
 	for _, m := range nodekit.ShellMisses(screen, p.anchor, p.knows, p.startFile) {
 		switch {
@@ -202,7 +208,7 @@ func (p *startProbe) refusal(code string, m shellMiss) error {
 		tab += " (" + pane + ")"
 	}
 	if code == proto.CodeLauncherMissing && m.Kind() == missNotFound && p.listed != nil && !p.listed() {
-		return refusal(code, fmt.Sprintf("%s has no command %s: it printed %q, and this computer does not list that launcher either "+
+		return sessionexec.Refusal(code, fmt.Sprintf("%s has no command %s: it printed %q, and this computer does not list that launcher either "+
 			"(removed, or renamed?)", tab, m.Word(), m.Line()), map[string]any{"launcher": p.launcher, "missing": m.Word(), "line": m.Line()})
 	}
 	lshell, rc := launchers.ShellInfo(loginShellProgram(), shellFlag("bash"))
@@ -227,7 +233,7 @@ func (p *startProbe) refusal(code string, m shellMiss) error {
 	if pane != "" { // the hub says "the default shell" without it
 		data["pane_shell"] = pane
 	}
-	return refusal(code, msg, data)
+	return sessionexec.Refusal(code, msg, data)
 }
 
 // shellBackOrUnknown: the pane's host names only shells in front of it, or cannot say what is in front.

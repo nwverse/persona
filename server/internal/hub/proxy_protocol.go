@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proxyproto"
 )
 
@@ -41,7 +42,7 @@ func (c *ProxyProtocolConfig) policy() (*proxyPolicy, error) {
 	if c == nil {
 		return nil, nil
 	}
-	from, err := parseCIDRs(c.From)
+	from, err := httpauth.ParseCIDRs(c.From)
 	if err != nil {
 		return nil, fmt.Errorf("security.proxy_protocol.from: %w", err)
 	}

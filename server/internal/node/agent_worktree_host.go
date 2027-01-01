@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,17 +25,17 @@ func (n *Node) worktreeAdd(ctx context.Context, kind, cwd, branch, nameHint stri
 	// (runtimeworkspaces.go): a bare git worktree would be a folder it files under a project of its own.
 	if rt, runtime, err := n.worktreeRuntime(ctx, kind); runtime {
 		if err != nil {
-			return res, refusal("worktree_failed", err.Error(), nil)
+			return res, sessionexec.Refusal("worktree_failed", err.Error(), nil)
 		}
 		return n.runtimeWorktreeAdd(ctx, rt, cwd, branch, nameHint)
 	}
 	dir := proto.ExpandHome(strings.TrimSpace(cwd), n.home)
 	if dir == "" || !filepath.IsAbs(dir) {
-		return res, refusal("not_a_repository", "the folder is not in a Git repository", nil)
+		return res, sessionexec.Refusal("not_a_repository", "the folder is not in a Git repository", nil)
 	}
 	repo, err := localws.RepoAt(ctx, dir)
 	if err != nil {
-		return res, refusal("not_a_repository", "the folder is not in a Git repository", nil)
+		return res, sessionexec.Refusal("not_a_repository", "the folder is not in a Git repository", nil)
 	}
 	h, _ := n.hostOfKind(kind) // the host's checkouts directory; without one, herdr's
 	branch = strings.TrimSpace(branch)
@@ -107,12 +108,12 @@ func (n *Node) worktreeRemove(ctx context.Context, kind, path string, deleteBran
 		if o, ok := h.(*orcaHost); ok {
 			w, lookupErr := o.AgentWorktreeAt(ctx, st.Path)
 			if lookupErr != nil {
-				return res, refusal("worktree_failed", lookupErr.Error(), nil)
+				return res, sessionexec.Refusal("worktree_failed", lookupErr.Error(), nil)
 			}
 			if w != nil {
 				if project := o.orcaProjectRootAt(ctx, w); project != "" {
 					if len(w.ChildWorktreeIDs) > 0 {
-						return res, refusal("worktree_failed", composerError(ctx, "children").Error(), nil)
+						return res, sessionexec.Refusal("worktree_failed", composerError(ctx, "children").Error(), nil)
 					}
 					forget = func() {
 						if err := o.c.RepoRemove(ctx, project); err != nil {

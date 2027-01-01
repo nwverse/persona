@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 )
 
 func TestAdminExtensionSandboxAndNetworkFollowSelectedAssistant(t *testing.T) {
@@ -77,7 +78,7 @@ func TestAdminExtensionSandboxAndNetworkFollowSelectedAssistant(t *testing.T) {
 	checkRelay(http.MethodPut, detail+"/sandbox", "?manager="+team, nil, `{"enabled":true}`, "", team)
 	checkRelay(http.MethodPost, detail+"/egress/allow", "", []string{team}, `{"host":"source.example.org"}`, "", team)
 	checkRelay(http.MethodDelete, detail+"/egress/allow", "?manager="+team+"&host=source.example.org", nil, "", "source.example.org", team)
-	if err := store.PutSetting(t.Context(), managerDefaultKey, team); err != nil {
+	if err := store.PutSetting(t.Context(), federation.ManagerDefaultKey, team); err != nil {
 		t.Fatal(err)
 	}
 	h.ownersChanged()

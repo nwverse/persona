@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 )
 
 // This bus uses only memory stores and synthetic credentials; it needs no Postgres instance.
@@ -253,7 +254,7 @@ func healthBroadcastRelayAndWidgetRevision(t *testing.T, typ string) {
 	// from the built-in assistant. Widget invalidation follows that same default.
 	store := &profileManagerStore{settings: settingsStore{vals: map[string][]byte{}}, ids: map[string]bool{"m-0d0d0d": true}}
 	h.bus.idents = store
-	if err := store.PutSetting(context.Background(), managerDefaultKey, "m-0d0d0d"); err != nil {
+	if err := store.PutSetting(context.Background(), federation.ManagerDefaultKey, "m-0d0d0d"); err != nil {
 		t.Fatal(err)
 	}
 	h.ownersChanged()

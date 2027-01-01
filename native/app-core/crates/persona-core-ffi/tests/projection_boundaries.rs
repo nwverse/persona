@@ -74,6 +74,25 @@ fn c_abi_sidebar_chats_returns_five_empty_arrays_only_on_success() {
 
 #[cfg(not(feature = "release-android"))]
 #[test]
+fn c_abi_fold_summaries_distinguish_empty_runs_from_refusals() {
+    use persona_core::{persona_core_project_fold_changes as changes, persona_core_project_fold_sources as sources};
+    let empty = serde_json::json!({"items": []});
+    assert_eq!(project(changes, &empty), serde_json::json!({"changes": []}));
+    assert_eq!(project(sources, &empty), serde_json::json!({"sources": []}));
+    for invalid in [
+        b"".as_slice(),
+        b"\xff",
+        b"{}",
+        br#"{"items":[{}]}"#,
+        br#"{"items":[],"expected":{}}"#,
+    ] {
+        assert!(call(changes, invalid).is_none());
+        assert!(call(sources, invalid).is_none());
+    }
+}
+
+#[cfg(not(feature = "release-android"))]
+#[test]
 fn c_abi_triage_distinguishes_an_empty_list_from_an_invalid_snapshot() {
     use persona_core::persona_core_project_triage as triage;
     let input = serde_json::json!({
@@ -146,6 +165,25 @@ fn c_abi_inbox_distinguishes_no_items_from_a_refusal() {
         assert!(call(inbox, bad).is_none());
     }
     let empty = unsafe { inbox(std::ptr::null(), 0) };
+    assert!(empty.data.is_null());
+    assert_eq!((empty.length, empty.capacity), (0, 0));
+    unsafe { persona_core_bytes_free(empty) };
+}
+
+#[cfg(not(feature = "release-android"))]
+#[test]
+fn c_abi_deep_links_keeps_an_unsafe_url_distinct_from_invalid_input() {
+    use persona_core::persona_core_project_deep_links as links;
+    let request =
+        serde_json::json!({"operation":"parse", "url":"persona://open/%252e%252e/todos", "hubs":[], "desktop":true});
+    assert_eq!(
+        project(links, &request),
+        serde_json::json!({"page":null,"reason":"unsafe"})
+    );
+    for bad in [b"".as_slice(), b"\xff", b"{}", br#"{"operation":"parse","hubs":[]}"#] {
+        assert!(call(links, bad).is_none());
+    }
+    let empty = unsafe { links(std::ptr::null(), 0) };
     assert!(empty.data.is_null());
     assert_eq!((empty.length, empty.capacity), (0, 0));
     unsafe { persona_core_bytes_free(empty) };

@@ -19,6 +19,8 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -602,7 +604,7 @@ func TestTerminalAgyCompactIfFull(t *testing.T) {
 			f.reply("agent.get", map[string]any{"agent": agent})
 			params := map[string]any{"session_id": agyTestRow, "text": "wake", "compact_if_full": true, "require_idle_compact": true}
 			if route == "leased" { // A terminal lease bypasses the direct work-agent handler.
-				params["route"] = proto.SessionRouteRef{Kind: proto.SessionRouteTerminal, ID: terminalRouteID(agyTestPane)}
+				params["route"] = proto.SessionRouteRef{Kind: proto.SessionRouteTerminal, ID: sessionexec.TerminalRouteID(agyTestPane)}
 			}
 			_, err := request(t, n, "session.send", params)
 			requireAgyNotSent(t, err)
@@ -631,7 +633,7 @@ func TestAgyExplicitCompactBoundary(t *testing.T) {
 func requireAgyNotSent(t *testing.T, err error) {
 	t.Helper()
 	var re *rpc.Error
-	if !errors.As(err, &re) || deliveredOf(re) != deliveredNone || re.Code != proto.CodeCompactFailed || !(strings.Contains(err.Error(), "not sent") || strings.Contains(err.Error(), "未发送")) {
+	if !errors.As(err, &re) || sessionexec.DeliveredOf(re) != sessionexec.DeliveredNone || re.Code != proto.CodeCompactFailed || !(strings.Contains(err.Error(), "not sent") || strings.Contains(err.Error(), "未发送")) {
 		t.Fatalf("expected undelivered compact failure, got %v", err)
 	}
 }
@@ -686,7 +688,7 @@ func TestAgyExplicitCompactRefusesAnotherCloseGeneration(t *testing.T) {
 	n, host, row := explicitAgyFixture(t, 90000, 100000)
 	h := n.runtimes.ownerOf(row.SessionID)
 	gen, closeGen := h.currentProfileGen(), h.closeGenOf(row.SessionID)
-	if _, err := n.compactIdleAgyTask(t.Context(), h, row.SessionID, gen, closeGen+1); rpcCode(err) != proto.CodeCompactFailed || len(host.got("session.send")) != 0 {
+	if _, err := n.compactIdleAgyTask(t.Context(), h, row.SessionID, gen, closeGen+1); runtimeextras.RPCCode(err) != proto.CodeCompactFailed || len(host.got("session.send")) != 0 {
 		t.Fatalf("another close generation: %v, sends %s", err, host.got("session.send"))
 	}
 	if got := n.agyIdle.InFlight(); got != 0 {

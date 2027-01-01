@@ -2,9 +2,9 @@
 //! values remain confined to this module as they are in Apple's `LegacyNames` / `HubNaming`.
 
 pub(crate) const CONTEXT_TAGS: [&str; 2] = ["persona-context", "jarvis-context"];
+pub(crate) const ASSISTANT_PATHS: [&str; 2] = ["persona", "j"];
 
-/// Context and file wrappers share the same protocol namespace in each generation.
-#[cfg(feature = "chat-search")]
+/// App schemes, context tags and file wrappers use the same protocol namespaces.
 pub(crate) fn message_namespaces() -> [&'static str; CONTEXT_TAGS.len()] {
     CONTEXT_TAGS.map(|tag| tag.strip_suffix("-context").expect("context tag namespace"))
 }

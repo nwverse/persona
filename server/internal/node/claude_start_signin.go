@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -36,7 +37,7 @@ func (n *Node) claudeStartSignInRefusal(
 	if execution.launcherGuessed {
 		data["launcher_guessed"], data["launchers"] = true, names
 	}
-	return refusal(proto.CodeClaudeNotLoggedIn, message, data)
+	return sessionexec.Refusal(proto.CodeClaudeNotLoggedIn, message, data)
 }
 
 // A headless `claude -p` probe answers with first-run setup unfinished, but an interactive start stops on those

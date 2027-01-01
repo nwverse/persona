@@ -79,8 +79,8 @@ func TestCodexAppIdleUnownedOffersContinueTakeoverAndResume(t *testing.T) {
 
 			// Plain send still refuses with agent_stopped without launching a terminal.
 			f.reset()
-			if _, err := request(t, n, "session.send", map[string]any{"session_id": startThread, "text": "un-draft the MR"}); refusalCode(err) != agentStopped {
-				t.Fatalf("plain send to idle App thread = %v, want %s", err, agentStopped)
+			if _, err := request(t, n, "session.send", map[string]any{"session_id": startThread, "text": "un-draft the MR"}); refusalCode(err) != proto.CodeAgentStopped {
+				t.Fatalf("plain send to idle App thread = %v, want %s", err, proto.CodeAgentStopped)
 			}
 			if calls := f.trace("tab.create", "pane.send_input"); len(calls) != 0 {
 				t.Fatalf("plain send touched terminal: %v", calls)

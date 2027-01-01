@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -504,7 +505,7 @@ func TestCCPluginUnconfirmedRelaySaysWhy(t *testing.T) {
 	}
 	data := map[string]any{}
 	_ = json.Unmarshal(re.Data, &data)
-	if data["delivered"] != deliveredUnknown || data["delivered_as"] != deliveredRelayed || data["relay_reason"] != peer.RelayOutdated {
+	if data["delivered"] != sessionexec.DeliveredUnknown || data["delivered_as"] != deliveredRelayed || data["relay_reason"] != peer.RelayOutdated {
 		t.Errorf("error data %s", re.Data)
 	}
 	// Anyone else's message says nothing of a way it went.

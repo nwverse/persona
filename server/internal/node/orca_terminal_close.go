@@ -10,7 +10,9 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 )
 
 type orcaStartTerminal struct {
@@ -72,7 +74,7 @@ func (h *orcaHost) ClaimTerminalOwner(pane, id string) *recordwire.OrcaTerminal 
 func (n *Node) closeRejectedBackendTab(ctx context.Context, launch host.Launcher, created *host.Created, ws string) bool {
 	h, ok := launch.(*orcaHost)
 	if !ok {
-		return n.closeNewTab(ctx, launch, created, ws)
+		return termflow.CloseNewTab(ctx, adoptedPane(ctx) != nil, launch, created, ws)
 	}
 	if adoptedPane(ctx) != nil {
 		return false
@@ -121,7 +123,7 @@ func (n *Node) closeOrcaTaskSpace(ctx context.Context, task, workspace string) (
 	}
 	members, targets := n.state.HostedTaskSpace(host.Orca, task, workspace)
 	if len(members) == 0 {
-		return orca.TaskSpaceCloseResult{}, refusal(notTaskSpace, "the node has no record of this task in the Orca workspace", nil)
+		return orca.TaskSpaceCloseResult{}, sessionexec.Refusal(notTaskSpace, "the node has no record of this task in the Orca workspace", nil)
 	}
 	// The manager's list and the last display scan can lag a resume.
 	if _, err := h.Processes(0); err != nil {
@@ -132,7 +134,7 @@ func (n *Node) closeOrcaTaskSpace(ctx context.Context, task, workspace string) (
 	}
 	for _, a := range n.panes.View().Agents() {
 		if a.PaneID != "" && members[a.PaneID] {
-			return orca.TaskSpaceCloseResult{}, refusal(taskSpaceBusyCode, "an Agent in this Orca task is still running", nil)
+			return orca.TaskSpaceCloseResult{}, sessionexec.Refusal(taskSpaceBusyCode, "an Agent in this Orca task is still running", nil)
 		}
 	}
 	var closed bool

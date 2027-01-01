@@ -81,7 +81,7 @@ type qrImage struct {
 }
 
 func newQRImage(text string) (*qrImage, error) {
-	rows, size, err := qrRows(text)
+	rows, size, err := httpauth.QRRows(text)
 	if err != nil {
 		return nil, err
 	}

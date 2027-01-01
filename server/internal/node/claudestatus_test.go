@@ -533,7 +533,7 @@ func TestAgentStatusIgnoresBackgroundWork(t *testing.T) {
 			if !ended {
 				running := false
 				m := n.metaOf(id)
-				for _, w := range subagentlife.Workflows(subagentlife.Directory(n.transcriptPath(id)), id, m.wf, m.wfScript) {
+				for _, w := range subagentlife.Workflows(subagentlife.Directory(n.TranscriptPath(id)), id, m.wf, m.wfScript) {
 					running = running || w.Running
 				}
 				if !running {

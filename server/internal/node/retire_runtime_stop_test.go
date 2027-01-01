@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -47,16 +48,16 @@ func TestSessionStopExternalRuntimeSessions(t *testing.T) {
 					return []proto.Session{{SessionID: tc.sid, Agent: tc.agent, Cwd: home, Status: proto.StatusWorking}}
 				})
 				_, err := request(t, n, "session.stop", map[string]any{"session_id": tc.sid})
-				if code, _ := refusalOf(t, err); code != noTerminal {
-					t.Fatalf("session.stop got code=%q err=%v, want %q", code, err, noTerminal)
+				if code, _ := refusalOf(t, err); code != termflow.NoTerminal {
+					t.Fatalf("session.stop got code=%q err=%v, want %q", code, err, termflow.NoTerminal)
 				}
 				_, err = request(t, n, "session.stop", map[string]any{"session_id": tc.sid, "retire": true})
-				if code, _ := refusalOf(t, err); code != notRetirable {
-					t.Fatalf("session.stop(retire=true) got code=%q err=%v, want %q", code, err, notRetirable)
+				if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+					t.Fatalf("session.stop(retire=true) got code=%q err=%v, want %q", code, err, termflow.NotRetirable)
 				}
 				_, err = request(t, n, "session.retire", map[string]any{"session_id": tc.sid})
-				if code, _ := refusalOf(t, err); code != notRetirable {
-					t.Fatalf("session.retire got code=%q err=%v, want %q", code, err, notRetirable)
+				if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+					t.Fatalf("session.retire got code=%q err=%v, want %q", code, err, termflow.NotRetirable)
 				}
 			})
 		}
@@ -68,8 +69,8 @@ func TestSessionStopExternalRuntimeSessions(t *testing.T) {
 			return []proto.Session{{SessionID: sid, Agent: opencodeAgent, Cwd: identity.AssistantDir(home), Status: proto.StatusWorking}}
 		})
 		_, err := request(t, n, "session.stop", map[string]any{"session_id": sid})
-		if code, _ := refusalOf(t, err); code != notRetirable {
-			t.Fatalf("assistant runtime session.stop got code=%q err=%v, want %q", code, err, notRetirable)
+		if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+			t.Fatalf("assistant runtime session.stop got code=%q err=%v, want %q", code, err, termflow.NotRetirable)
 		}
 	})
 
@@ -80,12 +81,12 @@ func TestSessionStopExternalRuntimeSessions(t *testing.T) {
 		})
 		n.runtimes.remove(conn)
 		_, err := request(t, n, "session.stop", map[string]any{"session_id": sid})
-		if code, _ := refusalOf(t, err); code != noTerminal {
-			t.Fatalf("disconnected runtime session.stop got code=%q err=%v, want %q", code, err, noTerminal)
+		if code, _ := refusalOf(t, err); code != termflow.NoTerminal {
+			t.Fatalf("disconnected runtime session.stop got code=%q err=%v, want %q", code, err, termflow.NoTerminal)
 		}
 		_, err = request(t, n, "session.stop", map[string]any{"session_id": sid, "retire": true})
-		if code, _ := refusalOf(t, err); code != notRetirable {
-			t.Fatalf("disconnected runtime retire got code=%q err=%v, want %q", code, err, notRetirable)
+		if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+			t.Fatalf("disconnected runtime retire got code=%q err=%v, want %q", code, err, termflow.NotRetirable)
 		}
 	})
 

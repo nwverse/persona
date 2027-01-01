@@ -257,7 +257,7 @@ func (h *Hub) rejectDisabledReadOnly(c *client) bool {
 	if c.readOnlyRejected.Load() {
 		return true
 	}
-	if h.readOnlyPrincipalAllowed(c.kind) {
+	if httpauth.ReadOnlyEnabled(c.kind, h.readOnlySessionsAllowed) {
 		return false
 	}
 	if !c.readOnlyRejected.CompareAndSwap(false, true) {

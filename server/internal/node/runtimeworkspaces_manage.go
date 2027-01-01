@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -332,7 +334,7 @@ func (n *Node) runtimeWorktreeDelete(ctx context.Context, kind, id string, in wo
 		if result := n.reconcileRuntimeDeletion(priorTarget); result.Removed {
 			return result, nil
 		}
-		if !isRPCError(err) || ctx.Err() != nil {
+		if !runtimeextras.IsRPCError(err) || ctx.Err() != nil {
 			// No answer: whether the runtime archived anything is not known; reconcile tells.
 			return proto.WorktreeDeleteResult{WorkspaceID: proto.PaneWorkspaceID(id), State: proto.WorktreeDeleteResultStateUnknown}, nil
 		}
@@ -356,21 +358,21 @@ func (n *Node) runtimeAgentWorktreeRemove(ctx context.Context, h *runtimeConn, s
 	var res proto.WorktreeRemoved
 	w, ok := h.ownedWorktreeAt(st.Path)
 	if !ok {
-		return res, refusal("not_our_worktree", "this folder is not a worktree Persona made", nil)
+		return res, sessionexec.Refusal("not_our_worktree", "this folder is not a worktree Persona made", nil)
 	}
 	if h.workspaceLive(w.ID) || n.agentRunsIn(st.Path) {
-		return res, refusal("worktree_in_use", "an agent still runs in this worktree", nil)
+		return res, sessionexec.Refusal("worktree_in_use", "an agent still runs in this worktree", nil)
 	}
 	if err := h.peer.Call(ctx, "workspace.archive", map[string]any{"workspace_id": w.ID}, nil); err != nil {
-		if isRPCError(err) && ctx.Err() == nil {
-			return res, refusal("worktree_failed", runtimeErr(h, err).Error(), nil) // the runtime's own words
+		if runtimeextras.IsRPCError(err) && ctx.Err() == nil {
+			return res, sessionexec.Refusal("worktree_failed", runtimeErr(h, err).Error(), nil) // the runtime's own words
 		}
 		// No answer: whether the runtime archived it is not known.
-		return res, refusal("worktree_failed", composerError(ctx, "runtime_remove_unanswered", i18n.Args{"engine": h.label()}).Error(), nil)
+		return res, sessionexec.Refusal("worktree_failed", composerError(ctx, "runtime_remove_unanswered", i18n.Args{"engine": h.label()}).Error(), nil)
 	}
 	h.dropWorkspace(w.ID)
 	if _, err := os.Lstat(st.Path); !os.IsNotExist(err) { // the runtime archived it but kept the folder
-		return res, refusal("worktree_failed", composerError(ctx, "runtime_folder_left",
+		return res, sessionexec.Refusal("worktree_failed", composerError(ctx, "runtime_folder_left",
 			i18n.Args{"engine": h.label(), "path": st.Path}).Error(), nil)
 	}
 	res.Removed = true
@@ -380,7 +382,7 @@ func (n *Node) runtimeAgentWorktreeRemove(ctx context.Context, h *runtimeConn, s
 			flag = "-D"
 		}
 		if _, err := git(ctx, st.Root, "branch", flag, st.Branch); err != nil {
-			return res, refusal("worktree_failed", localws.GitFailure(err), map[string]any{"removed": true})
+			return res, sessionexec.Refusal("worktree_failed", localws.GitFailure(err), map[string]any{"removed": true})
 		}
 		res.BranchDeleted = true
 	}
