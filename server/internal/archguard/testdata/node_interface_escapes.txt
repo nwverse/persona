@@ -11,9 +11,6 @@ assistant.GateDeps.LockSkills lock-method
 assistant.GateDeps.UnlockSkills lock-method
 assistant.MemoryDeps.LockMemory lock-method
 assistant.MemoryDeps.UnlockMemory lock-method
-assistant.ProfileDeps.NodeLock lock-method
-assistant.ProfileDeps.NodeUnlock lock-method
-assistant.W122GuestVisitorAccountDeps.RuntimeVisitorRow any-result
 computerport.CuaBridge.Clipboard any-result
 computerport.CuaBridge.Cursor any-result
 computerport.CuaBridge.Lock lock-method

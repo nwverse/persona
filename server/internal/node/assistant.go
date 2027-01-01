@@ -306,7 +306,7 @@ func (n *Node) checkAssistantResumable(ctx context.Context, id, launcher string)
 		case "claude":
 			return nil
 		case "codex":
-			return nodeassistant.W122SegmentMissingGeneration(ctx)
+			return nodeassistant.SegmentMissingGeneration(ctx)
 		}
 	}
 	if n.runtimes == nil {
@@ -836,7 +836,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 		if err != nil {
 			return "", err
 		}
-		nodeassistant.SuperviseRoundFrom(ctx).Keep(nodeassistant.W123RoundWhyUnsupported)
+		nodeassistant.SuperviseRoundFrom(ctx).Keep(nodeassistant.RoundWhyUnsupported)
 		return n.sendCursorInput(ctx, target, cursorH, id, cwd, rl, text, images, mode, effort, execution, isMain, callerModeExplicit, origin, originKnown, selected)
 	}
 	onRuntime, runs := n.assistantRuntimeRoute(id, rl, strictRuntime)
@@ -957,7 +957,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 		ctx = assistant.WithOrchestrator(ctx, execution.Orchestrator)
 		ctx = assistant.WithInterject(ctx, interject)
 		ctx = context.WithValue(ctx, nodeassistant.RuntimeMainConversationKey{}, isMain && guest == nil)
-		nodeassistant.SuperviseRoundFrom(ctx).Keep(nodeassistant.W123RoundWhyUnsupported) // a runtime keeps its own context (assistant_round.go)
+		nodeassistant.SuperviseRoundFrom(ctx).Keep(nodeassistant.RoundWhyUnsupported) // a runtime keeps its own context (assistant_round.go)
 		return n.sendRuntimeInput(telemetry.WithNodeSend(ctx, timing), target, onRuntime, id, cwd, rl, text, images, mode, execution.Public, execution.Strict, callerModeExplicit, origin, originKnown, selected, previousStopAt, execution.Model, eff, policy, style)
 	}
 	if !execution.Orchestrator.Empty() {
@@ -1567,13 +1567,13 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 				return "", perr
 			}
 			if errors.Is(err, errCodexAssistantThreadUnresolved) && st.SegmentOperation() != "" && st.AwaitingFirstMessage() {
-				return "", nodeassistant.W122SegmentMissingGeneration(ctx)
+				return "", nodeassistant.SegmentMissingGeneration(ctx)
 			}
 			if rewindBackupPath != "" {
 				n.restorePendingRewindReset(id, rewindOrigPath, rewindBackupPath)
 			}
 			if execution.PersistedModel && execution.Model != "" && assistantrecovery.ModelRouteUnavailable(err.Error()) {
-				nodeassistant.W122NoteRouteUnavailable(w122RecoveryDeps{n}, id, launcher, execution.Model)
+				nodeassistant.NoteRouteUnavailable(recoveryRulesDeps{n}, id, launcher, execution.Model)
 				n.state.ClearStaleModel(id, launcher, execution.Model)
 			}
 			return "", assistantStartupRefusal(err)
@@ -1741,7 +1741,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 		if _, err := target.Send(telemetry.WithNodeSend(ctx, timing), target.Binding(), agentexec.SendRequest{
 			Delivery: agentexec.Delivery{Text: text, Images: images}, Context: codexLive}); err != nil {
 			if execution.PersistedModel && execution.Model != "" && assistantrecovery.ModelRouteUnavailable(err.Error()) {
-				nodeassistant.W122NoteRouteUnavailable(w122RecoveryDeps{n}, id, launcher, execution.Model)
+				nodeassistant.NoteRouteUnavailable(recoveryRulesDeps{n}, id, launcher, execution.Model)
 				n.state.ClearStaleModel(id, launcher, execution.Model)
 			}
 			if sessionexec.MaybeDelivered(err) {
@@ -1898,7 +1898,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 			// went meanwhile): the message goes in as before, once, and the next round tries again.
 			n.logf("assistant %s: the supervision round did not start from its first turn (%v); resuming it as before", short(id), werr)
 			round = spawnRound{}
-			nodeassistant.SuperviseRoundFrom(ctx).Keep(nodeassistant.W123RoundWhyStartFailed)
+			nodeassistant.SuperviseRoundFrom(ctx).Keep(nodeassistant.RoundWhyStartFailed)
 			// An unconfirmed control rolled these back; the plain fallback
 			// must confirm the same request, just like an ordinary retry.
 			n.noteModes(id, retryMode, retryEffort)

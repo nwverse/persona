@@ -109,7 +109,7 @@ func (s Seat) Forget(p *Process, replaced bool) {
 }
 
 // leavesLocked: p is not conversation id's to go on with. launches keeps what it was started with, for its replacement.
-func (r *Resident) leavesLocked(id string, p *Process, launches W122BoundaryLaunchKeeper) {
+func (r *Resident) leavesLocked(id string, p *Process, launches BoundaryLaunchKeeper) {
 	if p.StoppingTasks() {
 		r.stopLocked(id, p)
 	}
@@ -195,9 +195,9 @@ func (p *Process) outlivesConnection() bool {
 }
 
 // KeepLaunch has launches keep what p was started with, for the process that takes its place (nil p: nothing).
-func (p *Process) KeepLaunch(launches W122BoundaryLaunchKeeper) {
+func (p *Process) KeepLaunch(launches BoundaryLaunchKeeper) {
 	if p != nil {
-		W122BoundaryKeepLaunch(launches, p.ID(), p.start.Agent, p.start.WritePolicy)
+		KeepLaunchBoundary(launches, p.ID(), p.start.Agent, p.start.WritePolicy)
 	}
 }
 
