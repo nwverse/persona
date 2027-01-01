@@ -30,7 +30,9 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -787,8 +789,8 @@ func (rh *RuntimeHost) serveConn(ctx context.Context, c io.ReadWriteCloser, daem
 	sameUser := false
 	var procID osproc.ProcIdentity
 	if nc, ok := c.(net.Conn); ok {
-		pid, _ = peerPID(nc) // 0 where the system does not tell
-		sameUser = peerSameUser(nc)
+		pid, _ = localrpc.PeerPID(nc) // 0 where the system does not tell
+		sameUser = localrpc.SameUser(nc)
 	}
 	// This node or an ancestor of it is a relay, not the runtime's own process: the manager's egress proxy leads an
 	// extension's sandbox here (extmgr/extension_sandbox.go), and the manager may run this node, so everything the node
@@ -801,7 +803,7 @@ func (rh *RuntimeHost) serveConn(ctx context.Context, c io.ReadWriteCloser, daem
 	}
 	h := rh.reg.add(peer)
 	h.mu.Lock()
-	h.drop, h.daemon, h.pid, h.procID, h.proc, h.sameUser = cancel, daemon, pid, procID, nodekit.NewRuntimeProcess(lineage(pid, parentPID)), sameUser
+	h.drop, h.daemon, h.pid, h.procID, h.proc, h.sameUser = cancel, daemon, pid, procID, nodekit.NewRuntimeProcess(toolgate.Lineage(pid, parentPID)), sameUser
 	h.mu.Unlock()
 	peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 		return rh.request(ctx, h, method, params)
@@ -914,7 +916,7 @@ func (h *runtimeConn) startedAs(spawned int) bool {
 	h.mu.Lock()
 	peer := h.pid
 	h.mu.Unlock()
-	return spawned <= 0 || peer <= 0 || peer == spawned || strictDescendant(peer, spawned, parentPID)
+	return spawned <= 0 || peer <= 0 || peer == spawned || toolgate.StrictDescendant(peer, spawned, parentPID)
 }
 
 func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hello runtimeHello) (bool, error) {
@@ -1225,7 +1227,9 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 			if n == nil {
 				p.PIDs = nil
 			}
-			rh.reg.setAssistantPIDs(h, p.PIDs, func(id string) bool { return n != nil && (!n.recordsLoaded() || n.runtimeWorkerBoundToSession(h, id)) })
+			rh.reg.setAssistantPIDs(h, p.PIDs, func(id string) bool {
+				return n != nil && (!n.recordsLoaded() || n.assistantCallers().RuntimeWorkerBoundToSession(h, id))
+			})
 			if p.WriteSandboxed != nil || p.WriteProfiles != nil {
 				node, _ := n.(*Node)
 				node.syncRuntimeWriteSandboxed(h, p.PIDs, p.WriteSandboxed, p.WriteProfiles)

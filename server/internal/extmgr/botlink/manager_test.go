@@ -33,10 +33,10 @@ import (
 // These tests run the real manager on a real database. Only the open platform is made up: clients that note what they
 // send, and connections that can be told not to end.
 
-const (
-	botCapability  = "example.bot"
-	botSettingsKey = "bots.feishu"
-)
+var botDeclaration = botport.ChannelHold("feishu", 1)
+var botCapability = botDeclaration.Capability
+
+const botSettingsKey = "bots.feishu"
 
 // platform is what the manager's clients and connections do. The provider is process-wide, so tests reset it.
 type platform struct {
@@ -70,7 +70,13 @@ func init() {
 			feishu.host = h
 			return attendanceMeeting{botport.NopMeetingService()}
 		},
-		BotSuccessor: capabilitywire.SuccessorDecl{Capability: botCapability, Point: "channel", ExtensionID: "example", ContributionID: "feishu"},
+		// This fixture models only the manager's connection lifecycle. The real
+		// installation and conversion run in the successor integration tests.
+		PrepareTransfer: func(context.Context, botport.MeetingService, func(context.Context) (string, error)) (string, botport.ChatLock, botport.ConvertChat, error) {
+			return "", nil, func(map[string]json.RawMessage, capabilitywire.Owner, func() (int64, error)) (map[string]any, error) {
+				return nil, nil
+			}, nil
+		},
 	})
 }
 
@@ -270,7 +276,7 @@ func (s *outageStore) handTo(t testing.TB, owner capabilitywire.Owner) {
 	}
 	id := capabilitywire.SuccessorID("")
 	if owner == capabilitywire.OwnerExtension {
-		id = "example"
+		id = botDeclaration.Tenure.Extension
 	}
 	if _, err := s.ChangeCapabilityOwner(ctx, botCapability, held, owner, id, func(pgx.Tx) error { return nil }); err != nil {
 		t.Fatal(err)

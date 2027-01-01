@@ -4,8 +4,9 @@
 //! records every callback. `harmony/tests/core-host/replay.test.mjs` and `transport.test.mjs` are its clients. The
 //! transport command also decodes raw payloads directly with `persona_core::transport`. The state command projects
 //! existing session/hub fixtures through `persona_core::state`. The projection command covers entries, triage, sidebar chats,
-//! session search, Inbox, Needs You, answer/display, stream chunks, task indexes and turns. None loads the NAPI library
-//! or proves its glue (argument conversion, thread-safe functions), which only a device build links.
+//! fold changes and sources, session and chat search, deep links, Inbox, Needs You, answer/display, stream chunks,
+//! task indexes and turns. None loads the NAPI library or proves its glue (argument conversion, thread-safe
+//! functions), which only a device build links.
 //!
 //! # Framing
 //!
@@ -426,12 +427,32 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
                 persona_core::sidebar_chats::project(&snapshot).map_err(|e| format!("sidebar_chats: {e}"))?;
             serde_json::to_string(&sections).map_err(|e| e.to_string())
         }
+        "fold_changes" => {
+            let run = serde_json::from_value(input.clone()).map_err(|_| "fold_changes: invalid run")?;
+            serde_json::to_string(&persona_core::fold_changes::project(&run)).map_err(|e| e.to_string())
+        }
+        "fold_sources" => {
+            let run = serde_json::from_value(input.clone()).map_err(|_| "fold_sources: invalid run")?;
+            serde_json::to_string(&persona_core::fold_sources::project(&run)).map_err(|e| e.to_string())
+        }
         "session_search" => {
             let input = serde_json::from_value(input.clone()).map_err(|_| "session_search: invalid snapshot")?;
             let hits = persona_core::session_search::project(&input).map_err(|e| format!("session_search: {e}"))?;
             serde_json::to_string(&hits).map_err(|e| e.to_string())
         }
+        "chat_search" => {
+            // Decode from the original frame: a Value round trip sorts tool input keys.
+            #[derive(serde::Deserialize)]
+            struct Request {
+                input: persona_core::chat_search::Input,
+            }
+            let request: Request = serde_json::from_slice(bytes).map_err(|_| "chat_search: invalid item")?;
+            let projection =
+                persona_core::chat_search::project(&request.input).map_err(|e| format!("chat_search: {e}"))?;
+            serde_json::to_string(&projection).map_err(|e| e.to_string())
+        }
         "inbox" => persona_core::inbox::project_json(&input.to_string()).map_err(str::to_owned),
+        "deep_links" => persona_core::deep_links::project_json(&input.to_string()).map_err(str::to_owned),
         "answer" => {
             let input: persona_core::answer::Input = serde_json::from_value(input.clone())
                 .map_err(|error| format!("answer: input does not decode: {error}"))?;

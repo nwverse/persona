@@ -18,9 +18,9 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
-	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
 
 func writeCodexAppFinishedRollout(t *testing.T, codexHome, threadID, cwd string, age time.Duration, extraLines ...string) string {
@@ -79,8 +79,8 @@ func TestCodexAppIdleUnownedOffersContinueTakeoverAndResume(t *testing.T) {
 
 			// Plain send still refuses with agent_stopped without launching a terminal.
 			f.reset()
-			if _, err := request(t, n, "session.send", map[string]any{"session_id": startThread, "text": "un-draft the MR"}); refusalCode(err) != agentStopped {
-				t.Fatalf("plain send to idle App thread = %v, want %s", err, agentStopped)
+			if _, err := request(t, n, "session.send", map[string]any{"session_id": startThread, "text": "un-draft the MR"}); refusalCode(err) != proto.CodeAgentStopped {
+				t.Fatalf("plain send to idle App thread = %v, want %s", err, proto.CodeAgentStopped)
 			}
 			if calls := f.trace("tab.create", "pane.send_input"); len(calls) != 0 {
 				t.Fatalf("plain send touched terminal: %v", calls)
@@ -417,7 +417,7 @@ func TestCodexAppAutomaticResumeSettlesAfterConsumingSavedStop(t *testing.T) {
 
 			resume := map[string]any{"resume_session_id": thread, "resume_automatic": true, "prompt": "Continue the task"}
 			_, err := request(t, n, "session.start", resume)
-			if err == nil || !strings.Contains(err.Error(), h.startErr.Error()) || sessionexec.StartFailedForSure(err) || h.workspaceAttempts != 1 {
+			if err == nil || !strings.Contains(err.Error(), h.startErr.Error()) || taskworkspace.StartFailedForSure(err) || h.workspaceAttempts != 1 {
 				t.Fatalf("first resume = %v, workspace attempts = %d, want one uncertain start", err, h.workspaceAttempts)
 			}
 			if cause := n.effectiveStopCause(thread); cause != proto.StopUnknown {

@@ -26,9 +26,9 @@ func (h *Hub) nodeUpdateDeps() updateprogram.NodeUpdateDeps {
 		FullCredentials: func(r *http.Request) bool {
 			return principalOf(r.Context()).Role == roleFull
 		},
-		MachineOwner: h.machineOwner,
+		MachineOwner: h.reg().MachineOwner,
 		MachineCall: func(mid, managerID string) (updateprogram.NodeUpdateCall, bool) {
-			m := h.localMachine(mid)
+			m := h.reg().MachineByID(mid)
 			if m == nil {
 				return nil, false
 			}

@@ -4,7 +4,6 @@ package node
 
 import (
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/proto"
 	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
@@ -52,7 +52,7 @@ func TestOldCodexOpaqueTranscriptReadableWithoutInventory(t *testing.T) {
 			if rows := n.codexSessions(map[string]bool{}); len(rows) != 0 {
 				t.Fatalf("old inventory: %+v", rows)
 			}
-			if got := n.transcriptPath(id); got != path {
+			if got := n.TranscriptPath(id); got != path {
 				t.Fatalf("path = %q, want %q", got, path)
 			}
 			out, err := request(t, n, "session.items", map[string]any{"session_id": id, "limit": 80})
@@ -83,7 +83,7 @@ func TestOldCodexOpaqueTranscriptRejectsOtherHomesAndEscapingSymlinks(t *testing
 	writeRollout(t, base, remoteRaw, "/private", old, old)
 	home := canonicalCodexHome(filepath.Join(base, ".codex"), n.home)
 	id := codexhome.SourceID(home, remoteRaw, n.codexPool.Inventory().LegacyHome)
-	if got := n.transcriptPath(id); got != "" {
+	if got := n.TranscriptPath(id); got != "" {
 		t.Fatalf("unconfigured home: %s", got)
 	}
 	allowed := canonicalCodexHome(t.TempDir(), n.home)
@@ -96,7 +96,7 @@ func TestOldCodexOpaqueTranscriptRejectsOtherHomesAndEscapingSymlinks(t *testing
 		t.Fatal(err)
 	}
 	allowedID := codexhome.SourceID(allowed, remoteRaw, n.codexPool.Inventory().LegacyHome)
-	if got := n.transcriptPath(allowedID); got != "" {
+	if got := n.TranscriptPath(allowedID); got != "" {
 		t.Fatalf("escaped home via symlink: %s", got)
 	}
 }

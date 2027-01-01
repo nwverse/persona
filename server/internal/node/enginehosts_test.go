@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/engineport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -106,7 +107,7 @@ func TestDefaultHostsReachNoServerOfTheUsers(t *testing.T) {
 			if h.Client().Socket != noHerdrSocket || h.Client().Session != "" || h.NamedSessions() != nil {
 				t.Errorf("herdr host: socket %q, session %q, named sessions %v", h.Client().Socket, h.Client().Session, h.NamedSessions() != nil)
 			}
-		case *herdrCoreHost:
+		case *termherdr.CoreHost:
 			seen++
 			// On Windows herdr-core is a named pipe: HC_SOCKET counts only as one (socket_windows.go).
 			if runtime.GOOS != "windows" && h.Socket() != noHerdrCoreSocket {
@@ -320,11 +321,11 @@ func TestSendGoesToTheOwnerOnly(t *testing.T) {
 	if err := n.refreshHosts(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	pane, err := n.paneFor(context.Background(), sidShared)
+	pane, err := n.terminalRoutes().PaneFor(context.Background(), sidShared)
 	if err != nil || pane != herdrPane {
 		t.Fatalf("paneFor = %q, %v", pane, err)
 	}
-	if err := n.sendText(context.Background(), pane, "hello"); err != nil {
+	if err := n.paneIO().SendText(context.Background(), pane, "hello"); err != nil {
 		t.Fatal(err)
 	}
 	if got := hh.sentText(); !slices.Equal(got, []string{herdrPane + ": hello"}) {
@@ -493,7 +494,7 @@ func TestOneHostDownLeavesTheOther(t *testing.T) {
 	if a, _ := n.agent(sidShared); a.PaneID != orcaPane {
 		t.Errorf("the shared session: owner %q, want orca (herdr gave nothing yet)", a.PaneID)
 	}
-	if err := n.sendText(context.Background(), "orca:t2:l1", "still here"); err != nil || len(oh.sentText()) != 1 {
+	if err := n.paneIO().SendText(context.Background(), "orca:t2:l1", "still here"); err != nil || len(oh.sentText()) != 1 {
 		t.Errorf("send to orca: %v %v", err, oh.sentText())
 	}
 	// herdr not running is an answer: nothing there, orca untouched.

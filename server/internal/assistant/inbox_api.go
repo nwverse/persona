@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,137 +12,36 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/organize"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
-	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxrun"
 	"github.com/nwverse/persona/server/internal/assistant/inboxsend"
-	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/cliwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// record.ErrItemDone is "Send" on a message card whose inbox item was filed since (sendFromCard): nothing is sent.
-
 func (s *Service) inboxRoutes() {
-	s.inboxMuteRoutes()
-	s.inboxPolicyRoutes()
-	s.inboxFolderRoutes()
-	s.inboxParentRoutes()
-	s.inboxBulkRoutes()
-	s.inboxMergeRoutes()
+	org := s.inboxOrganizer()
+	org.RegisterActions(s.handle, inboxBulkMax, errBulkTooMany)
 	s.inboxTodoRoutes()
 	s.inboxSuggestionRoutes()
 	s.inboxSendersRoutes()
 	s.inboxRetryRoutes()
 	s.inboxHandoffRoutes()
-	s.inboxHistoryRoutes()
+	org.RegisterHistory(s.handle)
 	s.inboxTaskLinkRoutes()
-	s.inboxScopeRoutes()
+	org.RegisterScopes(s.handle)
 	s.inboxSourceRoutes()
 	inboxrun.NewHTTP(s.Store(), inboxrun.NewCardStore(s.CreateAutomationCard, s.AutomationCardOutcome)).Register(s)
-	// Items of connectors (GitHub…) only go to apps that draw them (?sources=all): an older app would show a PR as
-	// a mail and send a reply as one. triage says how many new items wait for the model, and why (inbox_admit.go).
-	s.handle("GET /api/v1/inbox", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxUp(w, r) {
-			return
-		}
-		q := r.URL.Query()
-		filter, err := inboxSourceFilter(q)
-		if err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
-		filtered := filter != (db.InboxSourceFilter{})
-		all := filtered || q.Get("sources") == "all"
-		if id := q.Get("scope"); id != "" { // always a whole scope (inbox_scope.go)
-			s.writeInboxScoped(w, r, all, id, filter, inboxcontext.IsExtensionRequest(r) || q.Get("ai_visible") == "1")
-			return
-		}
-		omitFolded := q.Get("folded") == "omit"
-		aiVisible := inboxcontext.IsExtensionRequest(r) || q.Get("ai_visible") == "1"
-		if filtered || aiVisible {
-			writeInboxFiltered(s, w, r, all, omitFolded, filtered, aiVisible, q.Get("chain") == "last", filter)
-			return
-		}
-		if q.Has("since") { // only what changed since a list it had (inbox_delta.go)
-			s.writeInboxSince(w, r, all, q.Get("chain") == "last", omitFolded, q.Get("since"))
-			return
-		}
-		s.writeInboxList(w, r, all, omitFolded)
-	})
-	s.handle("GET /api/v1/inbox/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxUp(w, r) {
-			return
-		}
-		extVis := inboxcontext.IsExtensionRequest(r)
-		visCfg, providerAllowed, visOK := inboxVisGate(s).FilterConfig(w, r.Context(), extVis)
-		if !visOK {
-			return
-		}
-		c, exists, visible := s.inbox.DetailShown(r.PathValue("id"), visCfg, providerAllowed, extVis)
-		if exists && extVis && !visible {
-			apierr.Write(w, http.StatusNotFound, ledger.ErrNoItem)
-			return
-		}
-		ok := exists
-		if !ok { // a done item of the history memory no longer holds (inbox_history.go)
-			var err error
-			if c, ok, err = s.storedInboxItem(r.Context(), r.PathValue("id")); err != nil {
-				s.logf("inbox: read a done item: %v", err)
-				apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeInboxUnavailable, errInboxUnavailable)
-				return
-			}
-			if ok && extVis {
-				ok = s.inbox.VisibleCopy(&c, visCfg, providerAllowed)
-			}
-		}
-		if !ok {
-			apierr.Write(w, http.StatusNotFound, ledger.ErrNoItem)
-			return
-		}
-		// Its knowledge base chat (inbox_kb_chat.go) and how it can be handed off (inbox_offers.go), for the user's own
-		// apps: an extension reading the item learns nothing of the user's Agents.
-		var chat *inboxKBChat
-		var handoff *assistantwire.InboxHandoffOffers
-		var unavailable inboxreconcile.UnavailableChats
-		if !s.projectInboxItems(w, r, nil, &c) {
-			return
-		}
-		if fullRole(r) {
-			chat = s.itemKBChat(r.Context(), &c)
-			handoff, unavailable = s.inboxHandoffOffers(r.Context(), &c, inboxResponseLang(w, r), r.URL.Query())
-		}
-		apierr.WriteJSON(w, struct {
-			record.InboxItem
-			ReplyTarget *record.InboxMailTarget           `json:"reply_target,omitempty"`
-			KBChat      *inboxKBChat                      `json:"kb_chat,omitempty"`
-			Handoff     *assistantwire.InboxHandoffOffers `json:"handoff,omitempty"`
-			Unavailable inboxreconcile.UnavailableChats   `json:"handoff_unavailable,omitempty"`
-		}{c, mailTarget(c), chat, handoff, unavailable})
-	})
-	s.handle("POST /api/v1/inbox/{id}/done", func(w http.ResponseWriter, r *http.Request) {
-		if !inboxItemUp(s, w, r) {
-			return
-		}
-		done, dismiss, err := inboxcontext.DecodeDoneRequest(r.Body)
-		if err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
-		it, err := s.setInboxDone(r.Context(), r.PathValue("id"), done, dismiss)
-		if err != nil {
-			inboxcontext.WriteSetInboxDoneError(w, err, errors.Is(err, ledger.ErrNoItem))
-			return
-		}
-		apierr.WriteJSON(w, it)
-	})
+	org.RegisterList(s.handle)
+	organize.RegisterDetail(org, s.handle, s.itemKBChat, s.inboxHandoffOffers, s.setInboxDone)
 	s.handle("POST /api/v1/inbox/{id}/draft", func(w http.ResponseWriter, r *http.Request) {
 		if !inboxItemUp(s, w, r) {
 			return
@@ -262,98 +160,7 @@ func (s *Service) inboxRoutes() {
 		}
 		apierr.WriteJSON(w, it)
 	})
-	s.handle("POST /api/v1/inbox/refresh", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxUp(w, r) {
-			return
-		}
-		in, err := inboxcontext.DecodeRefreshRequest(http.MaxBytesReader(w, r.Body, 8192))
-		if err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
-		if err := s.appCall(r.Context(), AppInbox, assistantwire.InboxCollect, in, nil); err != nil {
-			s.logf("inbox: refresh: %v", err)
-			inboxcontext.WriteInboxRefreshError(w, err)
-			return
-		}
-		if all := r.URL.Query().Get("sources") == "all"; inboxcontext.IsExtensionRequest(r) {
-			writeInboxFiltered(s, w, r, all, false, false, true, false, db.InboxSourceFilter{})
-		} else {
-			s.writeInboxList(w, r, all, false)
-		}
-	})
-}
 
-func writeInboxFiltered(
-	s *Service, w http.ResponseWriter, r *http.Request,
-	all, omitFolded, filtered, aiVisible, lean bool, filter db.InboxSourceFilter,
-) {
-	visCfg, providerAllowed, ok := inboxVisGate(s).FilterConfig(w, r.Context(), aiVisible)
-	if !ok {
-		return
-	}
-	r, collected := inboxview.StartList(r)
-	q := ledger.NewListQuery(all)
-	if omitFolded {
-		q = q.WithOmitFolded()
-	}
-	if filtered {
-		q = q.WithSourceFilter(filter.Source, filter.SourceLabel)
-	}
-	if aiVisible {
-		q = q.WithVisibility(visCfg, providerAllowed)
-	}
-	res := s.inbox.List(q)
-	items, asOf := res.Items(), res.AsOf()
-	collected(len(items))
-	if lean {
-		inboxview.ReplaceItems(items, (*record.InboxItem).Lean)
-	}
-	if s.projectInboxItems(w, r, items) {
-		apierr.WriteJSON(w, inboxListResponse{AsOf: asOf, Items: items, Triage: s.inboxTriage(), AIVisible: aiVisible})
-	}
-}
-
-func inboxResponseLang(w http.ResponseWriter, r *http.Request) i18n.Lang {
-	return i18n.OfWriter(w).Or(i18n.FromRequest(r))
-}
-
-func (s *Service) readInboxProjection(w http.ResponseWriter, r *http.Request, ids []string, hints inboxview.Hints) (map[string]assistantwire.InboxItemProjection, bool) {
-	projected, err := inboxview.Project(r.Context(), inboxResponseLang(w, r), ids, hints, s.inboxTodoLinkReader(), inboxview.BindingsReader(s.store()), s.inboxTodoSummaries)
-	if err != nil {
-		s.logf("inbox: read item associations: %v", err)
-		apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeInboxUnavailable, errInboxUnavailable)
-	}
-	return projected, err == nil
-}
-
-func (s *Service) projectInboxItems(w http.ResponseWriter, r *http.Request, items []record.InboxItem, others ...*record.InboxItem) bool {
-	if !fullRole(r) || len(items)+len(others) == 0 {
-		return true
-	}
-	ids := make([]string, 0, len(items)+len(others))
-	var hints inboxview.Hints
-	capture := func(item *record.InboxItem) {
-		ids = append(ids, item.ID)
-		hints.Capture(item.ID, item.Viewed())
-	}
-	for i := range items {
-		capture(&items[i])
-	}
-	for _, item := range others {
-		capture(item)
-	}
-	projected, ok := s.readInboxProjection(w, r, ids, hints)
-	if !ok {
-		return false
-	}
-	for i := range items {
-		items[i].InboxItemProjection = projected[items[i].ID]
-	}
-	for _, item := range others {
-		item.InboxItemProjection = projected[item.ID]
-	}
-	return true
 }
 
 func mailTarget(it record.InboxItem) *record.InboxMailTarget { return record.MailTargetOf(it.Mail) }
@@ -413,7 +220,7 @@ func (s *Service) inboxListAt(all bool) ([]record.InboxItem, time.Time) {
 
 func (s *Service) setInboxDone(ctx context.Context, id string, done, dismiss bool) (record.InboxItem, error) {
 	if !done {
-		s.restoreInbox(ctx, []string{id}) // done past ledger.ForgetAfter: its row comes back to be reopened (inbox_history.go)
+		s.inboxOrganizer().Restore(ctx, []string{id}) // Restore an archived row before staging its reopen.
 	}
 	b := &s.inbox
 	w, err := b.StageDone(id, done, dismiss, time.Now())
@@ -467,32 +274,6 @@ func (s *Service) inboxReport(ctx context.Context) *assistantwire.InboxReport {
 		out.Agents = append(out.Agents, SessionRef{MachineID: r.MachineID(), SessionID: r.SessionID()})
 	}
 	return out
-}
-
-// GET /api/v1/inbox?since=<cursor> (#4740, docs/protocol/protocol.md "Inbox delta"): the items added or changed since
-// the list the cursor names, and the ids gone from it, instead of the whole list.
-
-// writeInboxSince answers GET /api/v1/inbox?since=: the delta from the list since names, or the whole list, either with
-// the cursor of the list now. Without the memo's bytes it answers the whole list as before, with no cursor (and every
-// chain whole).
-func (s *Service) writeInboxSince(w http.ResponseWriter, r *http.Request, all, lean, omitFolded bool, since string) {
-	owner := fullRole(r)
-	read := inboxview.StartRead(since == "0" && all && !lean && !omitFolded && r.URL.Query().Get("first") == "50")
-	var hints inboxview.Hints
-	r, collected := inboxview.StartList(r)
-	listing := inboxListing(all).Lean(lean).Owner(owner).WithoutFolded(omitFolded).In(inboxResponseLang(w, r).Or(i18n.Default)).Reading(read)
-	raws, ids, asOf, ok := s.inbox.ListBytes(listing, true, &hints)
-	collected(len(raws))
-	if !inboxListMemoOn || !ok {
-		s.writeInboxList(w, r, all, omitFolded)
-		return
-	}
-	read.Listed()
-	if owner && len(ids) != 0 && !read.Projected(s.readInboxProjection(w, r, ids, hints)) {
-		return
-	}
-	presence := s.inboxPresence(r)
-	read.Answer(w, s.inbox.Answered(), listing.Shape(), since, ids, raws, asOf, s.inboxTriageJSON(), presence)
 }
 
 // inboxSendFailures is the shared typed table (see inboxsend.Failures).

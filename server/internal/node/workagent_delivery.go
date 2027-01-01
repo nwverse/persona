@@ -1,8 +1,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-
 	"bytes"
 	"context"
 	"encoding/json"
@@ -18,6 +16,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/echomatch"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 )
 
 // herdr's agent.prompt acknowledges terminal input, not an agy turn. A follow-up is delivered only when agy appends
@@ -162,7 +162,7 @@ func (n *Node) confirmAgySend(ctx context.Context, id, pane, text string, typedA
 			return false, nil
 		}
 		if watch != nil && watch.lost {
-			return false, uncertain(errors.New(agySendUnconfirmed))
+			return false, sessionexec.Uncertain(errors.New(agySendUnconfirmed))
 		}
 		// While agy is busy, it buffers follow-ups in TUI memory and shows `<preview>... (alt+m to send immediately)`
 		// instead of appending USER_INPUT to transcript.jsonl immediately (#14871).
@@ -174,9 +174,9 @@ func (n *Node) confirmAgySend(ctx context.Context, id, pane, text string, typedA
 		}
 		select {
 		case <-ctx.Done():
-			return false, uncertain(fmt.Errorf("%s: %w", agySendUnconfirmed, ctx.Err()))
+			return false, sessionexec.Uncertain(fmt.Errorf("%s: %w", agySendUnconfirmed, ctx.Err()))
 		case <-timer.C:
-			return false, uncertain(errors.New(agySendUnconfirmed))
+			return false, sessionexec.Uncertain(errors.New(agySendUnconfirmed))
 		case <-ticker.C:
 		}
 	}

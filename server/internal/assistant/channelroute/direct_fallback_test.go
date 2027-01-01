@@ -149,7 +149,7 @@ func TestMainWindowFallbackOnlyAppliesToLegacyMode(t *testing.T) {
 func TestGuestWindowHintDoesNotCollapsePerChatAndTopic(t *testing.T) {
 	routing := channelroute.For(channel.View{Capabilities: channel.Capabilities{Threads: true}}, channel.ThreadModePerChatAndTopic)
 	k := routing.Keys(channelroute.GuestThreadMessage("oc_pct", "om_root"))
-	if k.Primary() != channelroute.TopicKey("oc_pct", "om_root") {
+	if k.Primary() != channel.TopicKey("oc_pct", "om_root") {
 		t.Fatalf("per_chat anchor primary = %q, want structured topic key", k.Primary())
 	}
 }

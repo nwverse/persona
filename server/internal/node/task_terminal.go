@@ -37,7 +37,7 @@ func markTaskTerminal(ctx context.Context, launch host.Launcher, pane host.PaneR
 
 // TaskActivity projects the transcript and local jobs into the observations a task can leave behind.
 func (n *Node) TaskActivity(id, pane string) (bool, error) {
-	p := n.transcriptPath(id)
+	p := n.TranscriptPath(id)
 	fi, err := os.Stat(p)
 	if err != nil {
 		return false, err
@@ -45,7 +45,7 @@ func (n *Node) TaskActivity(id, pane string) (bool, error) {
 	m := n.meta(p, fi)
 	return m.bgWait || len(m.queue) > 0 || m.queueInternal > 0 || len(m.bg) > 0 || m.loop != nil ||
 		slices.ContainsFunc(n.subagentsInPass(id, nil), func(a proto.Subagent) bool { return a.Running }) ||
-		slices.ContainsFunc(subagentlife.Workflows(subagentlife.Directory(n.transcriptPath(id)), id, m.wf, m.wfScript), func(w proto.Workflow) bool { return w.Running }) ||
+		slices.ContainsFunc(subagentlife.Workflows(subagentlife.Directory(n.TranscriptPath(id)), id, m.wf, m.wfScript), func(w proto.Workflow) bool { return w.Running }) ||
 		len(n.ports.PanePorts(pane)) > 0, nil
 }
 
@@ -60,7 +60,7 @@ func (n *Node) TaskEditor(ctx context.Context, id, pane, agent string) (reclaim.
 	if err != nil {
 		return reclaim.Editor{}, err
 	}
-	if screen.DialogHead(text) != "" || nodekit.OffersSendNow(text) || n.allowDialog(id) != "" {
+	if screen.DialogHead(text) != "" || nodekit.OffersSendNow(text) || n.AllowDialog(id) != "" {
 		return reclaim.PromptEditor(true, false), nil
 	}
 	// A plain screen cannot distinguish a grey suggestion from a user's draft.

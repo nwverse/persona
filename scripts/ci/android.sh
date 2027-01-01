@@ -39,6 +39,8 @@ usage() {
     'ANDROID_CI_TEST_JVM_CPUS: optional -XX:ActiveProcessorCount bound per forked Test JVM (default JVM).' \
     'ANDROID_CI_LINT_IN_PROCESS: optional android.experimental.runLintInProcess override true|false (default AGP).' \
     'ANDROID_CI_LINT_HEAP_SIZE: optional android.experimental.lint.heapSize override such as 4g (default AGP).' \
+    'ANDROID_CI_LINT_SHARDS: optional parallel UAST shard count for large main lintAnalyze tasks (default 1).' \
+    'ANDROID_CI_LINT_TEST_SHARDS: optional parallel UAST shard count for large unitTest lintAnalyze tasks (default min(shards, 2)).' \
     'ANDROID_CI_GRADLE_JVMARGS: optional override for -Dorg.gradle.jvmargs (default from android/gradle.properties).' \
     'ANDROID_CI_KOTLIN_JVMARGS: optional override for -Pkotlin.daemon.jvmargs (default from android/gradle.properties).' \
     'PERSONA_TERMINAL_VT_JOBS: jobs per Terminal VT native build (1..16, default 2).' \
@@ -123,6 +125,14 @@ fi
 if [[ -n ${ANDROID_CI_LINT_HEAP_SIZE:-} ]]; then
   [[ ${ANDROID_CI_LINT_HEAP_SIZE} =~ ^[1-9][0-9]*[mMgG]$ ]] || fail 'ANDROID_CI_LINT_HEAP_SIZE must look like 4096m or 4g'
   GRADLE_JVM_OVERRIDES+=("-Pandroid.experimental.lint.heapSize=${ANDROID_CI_LINT_HEAP_SIZE}")
+fi
+if [[ -n ${ANDROID_CI_LINT_SHARDS:-} ]]; then
+  [[ ${ANDROID_CI_LINT_SHARDS} =~ ^[1-9][0-9]*$ ]] || fail 'ANDROID_CI_LINT_SHARDS must be a positive integer'
+  GRADLE_JVM_OVERRIDES+=("-Ppersona.lintShards=${ANDROID_CI_LINT_SHARDS}")
+fi
+if [[ -n ${ANDROID_CI_LINT_TEST_SHARDS:-} ]]; then
+  [[ ${ANDROID_CI_LINT_TEST_SHARDS} =~ ^[1-9][0-9]*$ ]] || fail 'ANDROID_CI_LINT_TEST_SHARDS must be a positive integer'
+  GRADLE_JVM_OVERRIDES+=("-Ppersona.lintTestShards=${ANDROID_CI_LINT_TEST_SHARDS}")
 fi
 
 # Avoid a Python TOML dependency so the entry point works with Python 3.9 too.

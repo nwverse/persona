@@ -57,7 +57,7 @@ func (s *Service) larkModule() larkhost.Layer {
 
 // larkStart is what the module gets once, when its layer is made (larkhost.Start).
 func (s *Service) larkStart() larkhost.Start {
-	imgs := channelimages.NewAnswerImagePort(s.channelLocalRoot, s.remoteImages, s.channelPicture, s.logf)
+	imgs := channelimages.NewAnswerImagePort((channelPorts{s}).LocalRoot, s.remoteImages, s.channelPicture, s.logf)
 	return larkhost.Start{
 		Logf: s.logf,
 		Timings: func() (map[string]time.Duration, map[string][]time.Duration) {

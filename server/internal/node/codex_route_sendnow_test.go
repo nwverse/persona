@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,7 +26,7 @@ func TestCodexSendNowReachableUnderLeasedAppServerRoute(t *testing.T) {
 	// seeding so the seed stays on the app-server test wire.
 	seedLiveAgents(n, map[string]host.Agent{id: {Agent: "codex", PaneID: "wR:p1", AgentStatus: proto.StatusWorking}})
 
-	ctx := withSessionRoute(context.Background(), proto.SessionRouteRef{
+	ctx := sessionexec.WithSessionRoute(context.Background(), proto.SessionRouteRef{
 		Kind: proto.SessionRouteAppServer, ID: "one",
 	})
 	if _, err := n.handleMethod(ctx, "session.queue.send_now",

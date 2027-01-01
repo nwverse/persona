@@ -35,7 +35,7 @@ func TestReadsOfAFileThatIsNotThereAre404(t *testing.T) {
 		go nodePeer.Serve(ctx, toNode)
 		m := newMachine(h, MachineConfig{ID: "m1", Name: "box"})
 		m.peer = hubPeer
-		h.byID["m1"] = m
+		h.reg().PutMachine("m1", m)
 		api := http.NewServeMux()
 		h.fileRoutes(api)
 

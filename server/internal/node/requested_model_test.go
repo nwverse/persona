@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -188,7 +189,7 @@ func TestRequestedModelFollowsAConfirmedTerminalSwitch(t *testing.T) {
 			}
 			n.forgetMeta(path) // the list rereads a transcript written since after a few seconds
 		}
-		row, r := paneRow(t, n, sidA), n.resumeWith(sidA, sendOpts{})
+		row, r := paneRow(t, n, sidA), n.resumeWith(sidA, inputwire.SendOptions{})
 		if row.RequestedModel == nil || *row.RequestedModel != want || r.execution.Model != want {
 			t.Fatalf("want %q: requested_model %v, resume on %q", want, row.RequestedModel, r.execution.Model)
 		}

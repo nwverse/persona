@@ -266,6 +266,11 @@ struct CompactFloatingChromeTests {
         let titleStart = try #require(chatSource.range(of: "var compactTitleControl:"))
         let agentBody = String(chatSource[agentStart.lowerBound..<titleStart.lowerBound])
         #expect(agentBody.contains("CompactFloatingOfflineStatus("))
+        #expect(agentBody.contains("showsOverview: showOverview"))
+        #expect(agentBody.contains("overviewID: \"chat-top-info\""))
+        #expect(agentBody.contains("overviewUI.openOverview()"))
+        #expect(!agentBody.contains("CompactFloatingTintedCircleButton"))
+        #expect(!agentBody.contains("chat-top-files"))
         #expect(agentBody.contains(".connectionDetails($showLink)"))
         #expect(!agentBody.contains("CompactFloatingSessionContextRing"))
         #expect(!agentBody.contains("chat-top-context"))
@@ -275,6 +280,9 @@ struct CompactFloatingChromeTests {
             encoding: .utf8
         )
         #expect(compactChromeSource.contains("HistoryMark()"))
+        #expect(compactChromeSource.contains("Theme.Icon.info"))
+        #expect(compactChromeSource.contains("String(localized: \"Session Info\")"))
+        #expect(!compactChromeSource.contains("CompactFloatingTintedCircleButton"))
         #expect(!compactChromeSource.contains("CompactContextRingButton"))
         #expect(!compactChromeSource.contains("CompactFloatingSessionContextRing"))
         #expect(!compactChromeSource.contains("CompactContextRingTone"))
@@ -613,41 +621,64 @@ struct CompactFloatingChromeTests {
         #expect(controller.state.isCollapsed(for: emptyInputs))
     }
 
-    @Test func compactFilesAndTerminalShortcutsHonorHeaderVisibility() throws {
+    @MainActor @Test func compactOverviewAndTerminalShortcutsHonorHeaderVisibilityAndKeepFilesInMoreMenu() throws {
         let defaults = AppleShellPlacements(scope: .iPhone)
-        let pinned = headerPlacements(entries: [(.files, .pinned), (.terminal, .pinned)])
-        let more = headerPlacements(entries: [(.files, .more), (.terminal, .more)])
-        let hidden = headerPlacements(entries: [(.files, .hidden), (.terminal, .hidden)])
+        let pinned = headerPlacements(entries: [(.overview, .pinned), (.files, .pinned), (.terminal, .pinned)])
+        let more = headerPlacements(entries: [(.overview, .more), (.files, .more), (.terminal, .more)])
+        let hidden = headerPlacements(entries: [(.overview, .hidden), (.files, .hidden), (.terminal, .hidden)])
 
-        // Default iPhone placements keep Files and Terminal in More rather than promoting them to direct buttons.
-        #expect(!CompactFloatingChromeState.showsCompactFilesShortcut(hasFilesPane: true, placements: defaults))
+        // Default iPhone placements pin Session Overview (shown when online) and keep Terminal in More.
+        #expect(CompactFloatingChromeState.showsCompactOverviewShortcut(connection: .online, placements: defaults))
+        #expect(!CompactFloatingChromeState.showsCompactOverviewShortcut(connection: .connecting, placements: defaults))
+        #expect(!CompactFloatingChromeState.showsCompactOverviewShortcut(connection: .waitingForNetwork, placements: defaults))
         #expect(!CompactFloatingChromeState.showsCompactTerminalShortcut(isAgentChat: true, canTerminal: true, placements: defaults))
 
-        // Explicit `.pinned` exposes the direct compact buttons only when the session has the capability.
-        #expect(CompactFloatingChromeState.showsCompactFilesShortcut(hasFilesPane: true, placements: pinned))
-        #expect(!CompactFloatingChromeState.showsCompactFilesShortcut(hasFilesPane: false, placements: pinned))
+        // Explicit `.pinned` exposes Session Info when online and Terminal when the session has capability.
+        #expect(CompactFloatingChromeState.showsCompactOverviewShortcut(connection: .online, placements: pinned))
+        #expect(!CompactFloatingChromeState.showsCompactOverviewShortcut(connection: .connecting, placements: pinned))
         #expect(CompactFloatingChromeState.showsCompactTerminalShortcut(isAgentChat: true, canTerminal: true, placements: pinned))
         #expect(!CompactFloatingChromeState.showsCompactTerminalShortcut(isAgentChat: false, canTerminal: true, placements: pinned))
         #expect(!CompactFloatingChromeState.showsCompactTerminalShortcut(isAgentChat: true, canTerminal: false, placements: pinned))
 
-        // Explicit `.more` keeps both out of the direct compact capsules while preserving them in More (`AgentActionFacts`).
-        #expect(!CompactFloatingChromeState.showsCompactFilesShortcut(hasFilesPane: true, placements: more))
+        // Explicit `.more` moves Session Info and Terminal out of direct compact shortcuts into More.
+        #expect(!CompactFloatingChromeState.showsCompactOverviewShortcut(connection: .online, placements: more))
         #expect(!CompactFloatingChromeState.showsCompactTerminalShortcut(isAgentChat: true, canTerminal: true, placements: more))
 
-        // Explicit `.hidden` suppresses both direct compact buttons and More menu items.
-        #expect(!CompactFloatingChromeState.showsCompactFilesShortcut(hasFilesPane: true, placements: hidden))
+        // Explicit `.hidden` suppresses both direct compact shortcuts and More menu entries.
+        #expect(!CompactFloatingChromeState.showsCompactOverviewShortcut(connection: .online, placements: hidden))
         #expect(!CompactFloatingChromeState.showsCompactTerminalShortcut(isAgentChat: true, canTerminal: true, placements: hidden))
 
+        // Tapping Session Info opens SessionOverviewSheet via SessionOverviewUI.openOverview().
+        let overviewUI = SessionOverviewUI()
+        #expect(!overviewUI.showOverview)
+        overviewUI.openOverview()
+        #expect(overviewUI.showOverview)
+
+        // Because Files is no longer pinned to the compact Agent top bar / folded rail, workspace Files must remain
+        // reachable in `moreMenuItems` (`AgentActionFacts`) whenever `panes.contains(.files)` and not `.hidden`,
+        // including when `.files` is configured as `.pinned`, `.more`, or unconfigured default.
         let session = try JSON.decoder.decode(Session.self, from: Data(
             #"{"machine_id":"box","session_id":"agent-1","status":"working","state":"working","cwd":"/repo","can_terminal":true}"#.utf8
         ))
+        for placements in [defaults, pinned, more] {
+            let facts = AgentActionFacts(
+                session: session,
+                panes: [.chat, .files, .terminal],
+                terminalPlacement: placements.effectiveHeaderVisibility(.terminal),
+                headerProjection: placements.header
+            )
+            #expect(facts.items.contains { $0.id == .files })
+            let visibleInMenu = facts.layout.top.contains { $0.id == .files }
+                || facts.layout.more.contains { $0.id == .files }
+            #expect(visibleInMenu)
+        }
+
         let moreFacts = AgentActionFacts(
             session: session,
             panes: [.chat, .files, .terminal],
             terminalPlacement: more.effectiveHeaderVisibility(.terminal),
             headerProjection: more.header
         )
-        #expect(moreFacts.items.contains { $0.id == .files })
         #expect(moreFacts.items.contains { $0.id == .terminal })
 
         let hiddenFacts = AgentActionFacts(
@@ -658,5 +689,129 @@ struct CompactFloatingChromeTests {
         )
         #expect(!hiddenFacts.items.contains { $0.id == .files })
         #expect(!hiddenFacts.items.contains { $0.id == .terminal })
+    }
+
+    @Test func liquidGlassVerticalRailsDoNotStackManualSoftShadow() throws {
+        let appleRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        let railFiles = [
+            "Persona/Views/Chat/CompactFloatingChrome.swift",
+            "Persona/Views/Shell/DuoFoldedCodexDrawer.swift",
+            "Persona/Views/Assistant/AssistantSidebar.swift",
+            "Persona/Views/Assistant/AssistantSidebarFooter.swift",
+            "Persona/DesignSystem/ShellComponents.swift",
+        ]
+        for path in railFiles {
+            let source = try String(contentsOf: appleRoot.appending(path: path), encoding: .utf8)
+            #expect(!source.contains("StyleSpec.current.softShadow"), "\(path) must rely on native surface elevation without stacking softShadow")
+        }
+
+        // Hairline borders remain intact on glass rail capsules/circles so light mode and non-glass fallbacks stay crisp.
+        let compactChromeSource = try String(
+            contentsOf: appleRoot.appending(path: "Persona/Views/Chat/CompactFloatingChrome.swift"),
+            encoding: .utf8
+        )
+        #expect(compactChromeSource.contains(".overlay(Capsule().strokeBorder(Theme.cardStroke, lineWidth: Theme.Size.hairline))"))
+
+        let codexDrawerSource = try String(
+            contentsOf: appleRoot.appending(path: "Persona/Views/Shell/DuoFoldedCodexDrawer.swift"),
+            encoding: .utf8
+        )
+        #expect(codexDrawerSource.contains(".overlay(Circle().strokeBorder(Theme.cardStroke, lineWidth: Theme.Size.hairline))"))
+
+        // Non-glass Clay / Island SoftButtonStyle retains its softShadow for raised non-glass pills.
+        let stylingSource = try String(
+            contentsOf: appleRoot.appending(path: "Persona/DesignSystem/Styling.swift"),
+            encoding: .utf8
+        )
+        #expect(stylingSource.contains("private struct SoftButtonStyle"))
+        #expect(stylingSource.contains("StyleSpec.current.softShadow"))
+    }
+
+    @Test func foldedDuoCompactRailRemovesHardTopBandAndKeepsRailAlignedAt174Pt() throws {
+        // Folded iPhone Duo in compact floating vertical-rail mode removes the 24 pt outer top pad on `page`.
+        let foldedCompactActive = CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: true,
+            isPhone: true,
+            isCompactWidth: true,
+            railEdge: .trailing,
+            windowWidth: 466
+        )
+        #expect(foldedCompactActive)
+        let compactPageTop = CompactFloatingFoldedRailLayout.pageTopPad(
+            sideBars: true,
+            ownSafeTop: 0,
+            minimum: SplitTopPadState.minimum,
+            foldedCompactRail: foldedCompactActive
+        )
+        #expect(compactPageTop == 0)
+
+        // Because `duoFoldedCodexTopPad` receives `compactPageTop` (0), the closed rail aligns pixel-for-pixel
+        // with `DuoFoldedCodexRailOverlay` at `Theme.Shell.systemBarTopOuter` (174 pt).
+        let openRailTop = DuoFoldedCodexDrawerLayout.railTopClearance(windowWidth: 466)
+        let closedRailLocalOffset = CompactFloatingFoldedRailLayout.topOffset(
+            windowWidth: 466,
+            containerTopPad: compactPageTop
+        )
+        #expect(openRailTop == Theme.Shell.systemBarTopOuter)
+        #expect(compactPageTop + closedRailLocalOffset == openRailTop)
+        #expect(closedRailLocalOffset == 174)
+
+        // Classic non-compact mode on folded Duo keeps the standard 24 pt top pad so its traditional top bar is untouched.
+        let foldedClassicActive = CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: false,
+            isPhone: true,
+            isCompactWidth: true,
+            railEdge: .trailing,
+            windowWidth: 466
+        )
+        #expect(!foldedClassicActive)
+        let classicPageTop = CompactFloatingFoldedRailLayout.pageTopPad(
+            sideBars: true,
+            ownSafeTop: 0,
+            minimum: SplitTopPadState.minimum,
+            foldedCompactRail: foldedClassicActive
+        )
+        #expect(classicPageTop == SplitTopPadState.minimum)
+        #expect(classicPageTop + CompactFloatingFoldedRailLayout.topOffset(windowWidth: 466, containerTopPad: classicPageTop) == openRailTop)
+
+        // Ordinary compact iPhone (no side bars) keeps 0 top pad regardless of compact floating preference.
+        let ordinaryPhoneTop = CompactFloatingFoldedRailLayout.pageTopPad(
+            sideBars: false,
+            ownSafeTop: 59,
+            minimum: SplitTopPadState.minimum,
+            foldedCompactRail: false
+        )
+        #expect(ordinaryPhoneTop == 0)
+
+        // Unfolded iPhone Duo landscape (regular width) never activates foldedCompactRail and preserves SplitTopPadState.
+        let unfoldedActive = CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: true,
+            isPhone: true,
+            isCompactWidth: false,
+            railEdge: .trailing,
+            windowWidth: 951
+        )
+        #expect(!unfoldedActive)
+        #expect(CompactFloatingFoldedRailLayout.pageTopPad(
+            sideBars: true,
+            ownSafeTop: 0,
+            minimum: SplitTopPadState.minimum,
+            foldedCompactRail: unfoldedActive
+        ) == SplitTopPadState.minimum)
+
+        // Verify AssistantDrawerLayout wires pageTop to both `page.padding(.top, pageTop)` and `duoFoldedCodexTopPad`.
+        let appleRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let drawerSource = try String(
+            contentsOf: appleRoot.appending(path: "Persona/Views/Assistant/AssistantDrawerLayout.swift"),
+            encoding: .utf8
+        )
+        #expect(drawerSource.contains("CompactFloatingFoldedRailLayout.pageTopPad("))
+        #expect(drawerSource.contains(".environment(\\.duoFoldedCodexTopPad, codexOverlay ? pageTop : 0)"))
+        #expect(drawerSource.contains("sidebar.padding(.top, sidebarTop)"))
     }
 }

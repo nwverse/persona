@@ -308,6 +308,7 @@ go server/internal/assistant/inbox/bulkretry core
 go server/internal/assistant/inbox/ledger core
 go server/internal/assistant/inbox/ledger/internal/door core
 go server/internal/assistant/inbox/ledger/ledgertest core
+go server/internal/assistant/inbox/organize core
 go server/internal/assistant/inbox/placement core
 go server/internal/assistant/inbox/record core
 go server/internal/assistant/inboxage core
@@ -855,6 +856,7 @@ go server/internal/extmgr/owneraction core
 go server/internal/extmgr/peoplelookup core
 go server/internal/extmgr/procdrain core
 go server/internal/extmgr/programerr core
+go server/internal/extmgr/recovery core
 go server/internal/extmgr/resultjson core
 go server/internal/extmgr/reviewowner core
 go server/internal/extmgr/sandboxmedia core
@@ -915,6 +917,7 @@ go server/internal/hub/machinecards core
 go server/internal/hub/machinecards/assignment core
 go server/internal/hub/machinecards/codexinventory core
 go server/internal/hub/machinecards/keptentry core
+go server/internal/hub/machinecards/registry core
 go server/internal/hub/machineremove core
 go server/internal/hub/peercount core
 go server/internal/hub/personas core
@@ -1081,6 +1084,7 @@ go server/internal/node/agentexec/termhost/orcahost core
 go server/internal/node/agentexec/termhost/orcahost/orcaisotest core
 go server/internal/node/agentexec/termhost/orcahost/orcawire core
 go server/internal/node/agentexec/termhost/reclaim core
+go server/internal/node/agentexec/termhost/startfile core
 go server/internal/node/agentexec/termhost/xtermkeys core
 go server/internal/node/agentexec/terminaldetectors core
 go server/internal/node/agentexec/usageledger core
@@ -1176,16 +1180,20 @@ go server/internal/node/screenport core
 go server/internal/node/secgate core
 go server/internal/node/secgate/cmdrules core
 go server/internal/node/secgate/inboxpolicy core
+go server/internal/node/secgate/paths core
 go server/internal/node/secgate/readonlyreport core
 go server/internal/node/secgate/runtimebind core
 go server/internal/node/secgate/secrets core
 go server/internal/node/secgate/taskboundary core
+go server/internal/node/secgate/tools core
 go server/internal/node/sessionexec core
 go server/internal/node/sessionexec/assistant core
 go server/internal/node/sessionexec/goalpause core
+go server/internal/node/sessionexec/inputwire core
 go server/internal/node/sessionexec/panes core
 go server/internal/node/sessionexec/record/recordtest core
 go server/internal/node/sessionexec/switchflow core
+go server/internal/node/sessionexec/terminal core
 go server/internal/node/sessionexec/transcripttail core
 go server/internal/node/sessionsearch core
 go server/internal/node/startreceipt core
@@ -1193,6 +1201,7 @@ go server/internal/node/steerrest core
 go server/internal/node/subagentlife core
 go server/internal/node/subagentlife/agentusage core
 go server/internal/node/subagentlife/integration core
+go server/internal/node/taskworkspace/desktop core
 go server/internal/node/taskworkspace/local core
 go server/internal/node/taskworkspace/local/managedworkspace core
 go server/internal/node/transcriptindex core

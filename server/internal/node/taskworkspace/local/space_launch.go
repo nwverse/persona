@@ -159,7 +159,7 @@ func (s *Service) PrepareScratchRPC(ctx context.Context, paths ManagedPathHost, 
 }
 
 // ResolveWorkspaceRPC decodes workspace.resolve and resolves the directory.
-func (s *Service) ResolveWorkspaceRPC(paths WorkspacePathHost, raw json.RawMessage) (any, error) {
+func (s *Service) ResolveWorkspaceRPC(raw json.RawMessage) (any, error) {
 	var in struct {
 		Path string `json:"path"`
 	}
@@ -172,11 +172,11 @@ func (s *Service) ResolveWorkspaceRPC(paths WorkspacePathHost, raw json.RawMessa
 		Terminal bool `json:"terminal"` // cwd as a terminal here opens it (workspaces.go)
 	}
 	_ = json.Unmarshal(raw, &terminal)
-	return s.ResolveWorkspace(paths, in.Path, terminal.Terminal)
+	return s.ResolveWorkspace(in.Path, terminal.Terminal)
 }
 
 // CreateWorkspaceProjectRPC decodes workspace.create and creates the project.
-func (s *Service) CreateWorkspaceProjectRPC(ctx context.Context, paths WorkspacePathHost, raw json.RawMessage) (any, error) {
+func (s *Service) CreateWorkspaceProjectRPC(ctx context.Context, paths ManagedPathHost, raw json.RawMessage) (any, error) {
 	var p struct {
 		Path             string   `json:"path"`
 		Name             string   `json:"name"`

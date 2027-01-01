@@ -36,6 +36,9 @@ type fakeNotifications struct {
 	notModifiedDetails int
 	requests           []string
 	posted             []string
+	// afterPage1, when set, runs after page 1 of a notifications answer is built, so a test can shift the list
+	// (GitHub pages by offset) before page 2 is requested.
+	afterPage1 func()
 }
 
 func (f *fakeNotifications) server(t *testing.T) *Connector {
@@ -106,6 +109,9 @@ func (f *fakeNotifications) server(t *testing.T) *Connector {
 			}
 			w.Header().Set("Last-Modified", "Mon, 02 Nov 2026 10:00:00 GMT")
 			b, _ := json.Marshal(all[from:to])
+			if page == 1 && f.afterPage1 != nil {
+				f.afterPage1()
+			}
 			_, _ = w.Write(b)
 		case r.Method == http.MethodPost:
 			b, _ := io.ReadAll(r.Body)
@@ -240,7 +246,7 @@ func TestNotificationsBecomeThings(t *testing.T) {
 	}
 
 	// Answered: my comment is the newest; the review request withdrawn without a review: read; the issue is gone
-	// from the unread list: read elsewhere.
+	// from the unread list: it counts once, and the next unconditional full scan settles it (two rounds).
 	f.notModified = false
 	c.inbox.fullAt = time.Time{}
 	f.comments["/repos/example-org/example-repo/issues/12/comments"] = `[{"user":{"login":"bob"},"body":"请看一下示例","created_at":"2026-11-02T08:59:00Z"},
@@ -251,8 +257,16 @@ func TestNotificationsBecomeThings(t *testing.T) {
 	if got["example-org/example-repo#12"].Done != connector.DoneReplied {
 		t.Errorf("answered: %+v", got["example-org/example-repo#12"])
 	}
+	if got["example-org/example-repo#7"].Read {
+		t.Errorf("one missing full scan must not mark the issue read: %+v", got)
+	}
+	if !c.inbox.unsure() {
+		t.Error("a missing thing should make the next poll read the whole list without a validator")
+	}
+	c.poll(context.Background())
+	got = things(t, c)
 	if !got["example-org/example-repo#7"].Read {
-		t.Errorf("no longer unread: %+v", got)
+		t.Errorf("missing from two list reads: %+v", got)
 	}
 }
 
@@ -338,7 +352,7 @@ func TestFewRequestsLeftReadsNoThreads(t *testing.T) {
 	f.mu.Unlock()
 	var ns []notification
 	_ = json.Unmarshal([]byte(f.notifications), &ns)
-	c.applyNotifications(context.Background(), ns, true, time.Now(), c.authGeneration(), c.inbox.optionsGen)
+	c.applyNotifications(context.Background(), ns, true, true, time.Now(), c.authGeneration(), c.inbox.optionsGen)
 	if len(f.requests) != before {
 		t.Fatalf("threads were read with few requests left: %v", f.requests[before:])
 	}
@@ -409,7 +423,8 @@ func TestUnreadThingPushedToSecondPageStaysUnread(t *testing.T) {
 }
 
 // When the pages stop early (the page cap, a page that fails, requests running low) the unread list is not
-// whole, so nothing is marked read elsewhere; a whole read afterwards does.
+// complete: a notification older than the oldest read is not counted as missing. Two complete scans in a row
+// confirm it read elsewhere.
 func TestNotificationPagesStopEarlyMarkNothingRead(t *testing.T) {
 	f := pagedPR()
 	f.notifications = "[" + note("1", "review_requested", "PullRequest", "https://api.github.com"+api12, t1) + "]"
@@ -432,12 +447,22 @@ func TestNotificationPagesStopEarlyMarkNothingRead(t *testing.T) {
 		if th := things(t, c)["example-org/example-repo#12"]; th.Read {
 			t.Fatalf("%s: marked read from a partial list: %+v", tc.name, th)
 		}
+		if c.inbox.marks["example-org/example-repo#12"].missing != 0 {
+			t.Fatalf("%s: an older notification was counted from an incomplete list", tc.name)
+		}
 	}
 	notificationPages, f.failPage, f.rateLeft = 10, 0, ""
 	c.inbox.fullAt = time.Time{}
 	c.poll(context.Background())
+	if th := things(t, c)["example-org/example-repo#12"]; th.Read {
+		t.Fatalf("first complete scan must count only once: %+v", th)
+	}
+	if !c.inbox.unsure() {
+		t.Fatal("a missing thing should force the next full scan")
+	}
+	c.poll(context.Background())
 	if th := things(t, c)["example-org/example-repo#12"]; !th.Read {
-		t.Fatalf("all three pages read: %+v", th)
+		t.Fatalf("missing from two complete scans: %+v", th)
 	}
 }
 

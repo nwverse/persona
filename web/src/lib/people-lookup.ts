@@ -5,6 +5,7 @@
 //   - Debounces bursts across rendered messages into bounded batches (<= 30 queries) and remembers positive + short negative hits.
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { api, onCredentialChange } from "./api";
+import { normalizePeopleLookupPrefixes, sourcelessPersonaPersonID } from "./person-refs";
 import { isResumed } from "./reconnect";
 import { getState, hubHas, onHubEvent } from "./store";
 
@@ -52,6 +53,7 @@ export type PeopleLookupCard = {
 
 type PeopleLookupState = {
   available: boolean;
+  supports_sourceless_uri?: boolean;
   providers: { extension: string; contribution: string; name: string; prefixes?: string[] }[];
 };
 
@@ -73,6 +75,47 @@ let generation = 0;
 
 let stateCache: { value: PeopleLookupState; at: number } | null = null;
 let statePromise: Promise<PeopleLookupState> | null = null;
+let cachedPrefixesKey = "";
+let cachedPrefixes: readonly string[] = [];
+
+function prefixesFromState(st: PeopleLookupState): string[] {
+  if (!st.available || !st.providers.length) return [];
+  return normalizePeopleLookupPrefixes(st.providers.flatMap((p) => p.prefixes ?? []));
+}
+
+function updateCachedPrefixes(st: PeopleLookupState) {
+  const next = prefixesFromState(st);
+  const nextKey = next.join(",");
+  if (nextKey !== cachedPrefixesKey) {
+    cachedPrefixesKey = nextKey;
+    cachedPrefixes = next;
+    notify();
+  }
+}
+
+/** Return the sorted provider-declared shorthand prefixes currently known from `/people-lookup/state`. */
+export function peopleLookupPrefixes(): readonly string[] {
+  return cachedPrefixes;
+}
+
+/** Subscribe to active provider-declared shorthand prefixes from `GET /api/v1/people-lookup/state`.
+ *  Probes `/people-lookup/state` on demand when `enabled` is true and the hub advertises `people_lookup`. */
+export function usePeopleLookupPrefixes(enabled: boolean): readonly string[] {
+  const key = useSyncExternalStore(
+    subscribe,
+    () => (enabled ? cachedPrefixesKey : ""),
+    () => "",
+  );
+  useEffect(() => {
+    if (!enabled || !hasPeopleLookupFeature()) return;
+    const probe = () => {
+      void ensureAvailable();
+    };
+    probe();
+    return subscribe(probe);
+  }, [enabled]);
+  return useMemo(() => (enabled && key ? cachedPrefixes : EMPTY_QUERIES), [enabled, key]);
+}
 
 function notify() {
   listeners.forEach((fn) => fn());
@@ -117,14 +160,21 @@ async function ensureAvailable(): Promise<boolean> {
       .then((res) => {
         const normalized: PeopleLookupState = {
           available: Boolean(res?.available),
+          supports_sourceless_uri: Boolean(res?.supports_sourceless_uri),
           providers: Array.isArray(res?.providers) ? res.providers : [],
         };
-        if (gen === generation) stateCache = { value: normalized, at: Date.now() };
+        if (gen === generation) {
+          stateCache = { value: normalized, at: Date.now() };
+          updateCachedPrefixes(normalized);
+        }
         return normalized;
       })
       .catch(() => {
         const fallback: PeopleLookupState = { available: false, providers: [] };
-        if (gen === generation) stateCache = { value: fallback, at: Date.now() };
+        if (gen === generation) {
+          stateCache = { value: fallback, at: Date.now() };
+          updateCachedPrefixes(fallback);
+        }
         return fallback;
       })
       .finally(() => {
@@ -176,11 +226,27 @@ async function runBatches(batchAll: string[]) {
 async function resolveBatch(queries: string[]) {
   const gen = generation;
   queries.forEach((q) => asking.add(q));
+  const supportsSourceless = Boolean(stateCache?.value.supports_sourceless_uri);
+  // Rolling-upgrade compatibility (new client -> older hub): older hubs do not rewrite
+  // source-less `persona://person/<id>` URIs before calling pre-upgrade providers, so fall
+  // back to sending the bare `<id>` on the wire and map responses back to the original query key.
+  const wireByOrig = new Map<string, string>();
+  const wireQueries: string[] = [];
+  const wireSeen = new Set<string>();
+  for (const q of queries) {
+    const bare = !supportsSourceless ? sourcelessPersonaPersonID(q) : null;
+    const wq = bare ?? q;
+    wireByOrig.set(q, wq);
+    if (!wireSeen.has(wq)) {
+      wireSeen.add(wq);
+      wireQueries.push(wq);
+    }
+  }
   let matched: Map<string, ResolvedPerson> | undefined;
   try {
     const res = await api<{ matches?: ResolvedPerson[] }>("/people-lookup/resolve", {
       method: "POST",
-      json: { queries },
+      json: { queries: wireQueries },
     });
     matched = new Map((res?.matches ?? []).map((m) => [m.query, m]));
   } catch {
@@ -192,8 +258,10 @@ async function resolveBatch(queries: string[]) {
   for (const q of queries) {
     asking.delete(q);
     if (!matched) continue;
+    const wq = wireByOrig.get(q) ?? q;
+    const rawHit = matched.get(wq);
+    const next = rawHit ? (rawHit.query === q ? rawHit : { ...rawHit, query: q }) : null;
     const prev = known.get(q)?.person;
-    const next = matched.get(q) ?? null;
     known.delete(q);
     known.set(q, { person: next, at });
     if (prev?.id !== next?.id || prev?.name !== next?.name || prev?.avatar_url !== next?.avatar_url || prev?.extension !== next?.extension) {
@@ -207,6 +275,11 @@ async function resolveBatch(queries: string[]) {
 /** Return the currently cached ResolvedPerson for `query`, or undefined when unknown / unmatched. */
 export function resolvedPerson(query: string): ResolvedPerson | undefined {
   return known.get(query)?.person ?? undefined;
+}
+
+/** Whether any people_lookup resolution requests are queued or in flight. */
+export function hasPendingPeopleLookup(): boolean {
+  return Boolean(timer) || waiting.size > 0 || asking.size > 0 || Boolean(statePromise);
 }
 
 /** Fetch on-demand full profile card for a resolved person. */
@@ -279,6 +352,8 @@ export function resetPeopleLookup() {
   asking.clear();
   stateCache = null;
   statePromise = null;
+  cachedPrefixesKey = "";
+  cachedPrefixes = [];
   notify();
 }
 

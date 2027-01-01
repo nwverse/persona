@@ -1,0 +1,29 @@
+package persona.android
+
+import java.io.File
+import java.net.JarURLConnection
+import org.junit.Assert.assertFalse
+import org.junit.Test
+
+class ProjectionReleaseCallSitesTest {
+    @Test fun unshrunkReleaseContainsNoCallsToObservers() {
+        for (name in listOf("persona/core/data/AnsweredSessionsKt", "persona/feature/assistant/AssistantFullSearchKt",
+            "persona/feature/inbox/InboxScreenKt")) {
+            val root = checkNotNull(javaClass.getResource("/$name.class")) { name }
+            // Suspend blocks, remembered calculations and Compose lambdas can move into generated siblings.
+            val siblings = when (root.protocol) {
+                "jar" -> (root.openConnection() as JarURLConnection).jarFile.entries().asSequence().map { it.name }
+                "file" -> File(root.toURI()).parentFile.listFiles()!!.asSequence().map { "${name.substringBeforeLast('/')}/${it.name}" }
+                else -> error("Unexpected classpath protocol")
+            }
+            val classes = siblings.filter { it == "$name.class" || (it.startsWith("$name\$") && it.endsWith(".class")) }.toList()
+            check("$name.class" in classes)
+            for (file in classes) {
+                val code = checkNotNull(javaClass.getResourceAsStream("/$file")).use { it.readBytes().toString(Charsets.ISO_8859_1) }
+                for (ref in listOf("persona/core/data/ProjectionAdapters", "persona/core/rustcore/RustCoreProjections")) {
+                    assertFalse("$file -> $ref", code.contains(ref))
+                }
+            }
+        }
+    }
+}

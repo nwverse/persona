@@ -26,12 +26,12 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
-	"golang.org/x/sys/windows"
-
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"golang.org/x/sys/windows"
 )
 
 // TestCodexStartWindowsLive starts real Codex Agents the way a node on Windows does, and checks what Codex recorded
@@ -69,7 +69,7 @@ func TestCodexStartWindowsLive(t *testing.T) {
 	t.Logf("codex: %s (%s)", strings.TrimSpace(string(version)), filepath.Base(launcher))
 	t.Setenv("PATH", filepath.Dir(launcher)+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	root := longPath(t.TempDir())
+	root := localpath.LongPath(t.TempDir())
 	home := filepath.Join(root, "home")
 	var model *codexStubModel
 	if os.Getenv("PERSONA_TEST_CODEX_HOME") == "user" {

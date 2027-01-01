@@ -185,7 +185,7 @@ func TestLogicalSessionImagePreviewOwnership(t *testing.T) {
 		{Machine: proto.Machine{ID: "root", Online: true}, Info: proto.NodeInfo{Home: "/home/example"}, Connected: true},
 		{Machine: proto.Machine{ID: "target", Online: true}, Info: proto.NodeInfo{Home: "/home/example", Protocol: nodeproto.Version, Capabilities: []string{nodeproto.SessionImagePreview}}, Connected: true},
 	}})
-	if h.machineByID("root").snapshot().SessionImagePreview || !h.machineByID("target").snapshot().SessionImagePreview {
+	if h.reg().MachineByID("root").snapshot().SessionImagePreview || !h.reg().MachineByID("target").snapshot().SessionImagePreview {
 		t.Fatal("the machine snapshots lost the source node capability")
 	}
 	get := func(path string) (int, string) {
@@ -315,17 +315,17 @@ func TestLogicalTransportAliasesReleaseOwnershipWithTheSnapshot(t *testing.T) {
 		{Machine: proto.Machine{ID: "ma"}, TransportFor: "mb", Derived: true, Connected: true},
 	}
 	h.applyDeviceStatesFrom(perManagerOther, devicewire.States{Machines: states})
-	if h.machineOwner("retained-root") != perManagerOther || h.localMachine("retained-root") == nil {
+	if h.reg().MachineOwner("retained-root") != perManagerOther || h.reg().MachineByID("retained-root") == nil {
 		t.Fatal("logical root lost its owning transport")
 	}
-	if h.machineOwner("ma") != devicesOwner {
+	if h.reg().MachineOwner("ma") != devicesOwner {
 		t.Fatal("alias took another manager's configured machine")
 	}
 	h.applyDeviceStatesFrom(perManagerOther, devicewire.States{Machines: states[:1]})
-	h.devices.mu.Lock()
-	retained := h.devices.transportOwners["retained-root"]
-	h.devices.mu.Unlock()
-	if retained != "" || h.localMachine("retained-root") != nil {
+
+	retained := h.reg().TransportOwner("retained-root")
+
+	if retained != "" || h.reg().MachineByID("retained-root") != nil {
 		t.Fatal("deleted logical root retained transport ownership")
 	}
 }

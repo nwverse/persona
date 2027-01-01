@@ -41,7 +41,7 @@ func codexInteractionID(session, method, item, approval, server string) string {
 }
 
 func (n *Node) assistantTitle(id, cwd string) string {
-	if p := n.transcriptPath(id); p != "" {
+	if p := n.TranscriptPath(id); p != "" {
 		if st, err := os.Stat(p); err == nil {
 			if t := n.meta(p, st).title; t != "" {
 				return t

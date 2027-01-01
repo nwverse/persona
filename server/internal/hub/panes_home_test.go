@@ -164,8 +164,7 @@ func TestNewShellHomeThroughTheMiddleware(t *testing.T) {
 	m := newMachine(h, MachineConfig{ID: "m1", Name: "m1"})
 	m.peer = tn.where.peer
 	m.info = tn.where.info
-	h.byID["m1"] = m
-	h.machines = append(h.machines, m)
+	h.reg().AddRosterMachine("m1", m)
 	ctx := t.Context()
 	later := time.Now().Add(time.Hour)
 	for tok, dt := range map[string]db.DeviceToken{
@@ -187,7 +186,7 @@ func TestNewShellHomeThroughTheMiddleware(t *testing.T) {
 
 	api := http.NewServeMux()
 	h.paneRoutes(api)
-	handler := h.auth(api)
+	handler := h.requestAuth().Wrap(api)
 	do := func(method, token, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		return securityRequest(handler, method, "/api/v1/machines/m1/panes", token, body, "127.0.0.1:1", false)

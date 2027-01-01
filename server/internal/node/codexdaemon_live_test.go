@@ -21,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -371,7 +372,7 @@ func (dc *daemonCases) caseSend(n int) error {
 	lc := dc.lc
 	off := lc.size()
 	word := fmt.Sprintf("pong%d", n)
-	if err := lc.n.send(bg, lc.id, "Reply with the single word: "+word, nil, sendOpts{}); err != nil {
+	if err := lc.n.sender().Send(bg, lc.id, "Reply with the single word: "+word, nil, inputwire.SendOptions{}); err != nil {
 		return fmt.Errorf("send: %w", err)
 	}
 	if err := lc.rolloutAfter(off, 20*time.Second, "UserMessage", word); err != nil {
@@ -394,7 +395,7 @@ func (dc *daemonCases) caseDraft(n int) error {
 	time.Sleep(500 * time.Millisecond)
 	off := lc.size()
 	word := fmt.Sprintf("draftpong%d", n)
-	if err := lc.n.send(bg, lc.id, "Reply with the single word: "+word, nil, sendOpts{}); err != nil {
+	if err := lc.n.sender().Send(bg, lc.id, "Reply with the single word: "+word, nil, inputwire.SendOptions{}); err != nil {
 		return fmt.Errorf("send: %w", err)
 	}
 	if err := lc.rolloutAfter(off, 20*time.Second, "UserMessage", word); err != nil {

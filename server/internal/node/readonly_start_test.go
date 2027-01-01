@@ -22,7 +22,9 @@ import (
 	"github.com/nwverse/persona/server/internal/mcpserver"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -457,7 +459,7 @@ func TestReadOnlyCodexArgumentsRejectConflicts(t *testing.T) {
 			original := slices.Clone(argv)
 			if _, err := n.codexReadonlyArgs("codex", argv, "plan"); err == nil {
 				t.Fatalf("read-only start accepted conflicting arguments: %q", argv)
-			} else if code, data := refusalOf(t, err); code != "readonly_unsupported" || data["delivered"] != deliveredNone {
+			} else if code, data := refusalOf(t, err); code != "readonly_unsupported" || data["delivered"] != sessionexec.DeliveredNone {
 				t.Fatalf("conflict: %v (%v)", err, data)
 			}
 			if !slices.Equal(argv, original) {
@@ -482,7 +484,7 @@ func TestReadOnlyTerminalStartRefusesUnsupportedLaunchers(t *testing.T) {
 	} {
 		t.Run(tc.launcher, func(t *testing.T) {
 			_, err := n.start(context.Background(), t.TempDir(), tc.launcher, "Inspect the project", "", "", "plan", "", "", "", tc.agent)
-			if code, data := refusalOf(t, err); code != "readonly_unsupported" || data["delivered"] != deliveredNone {
+			if code, data := refusalOf(t, err); code != "readonly_unsupported" || data["delivered"] != sessionexec.DeliveredNone {
 				t.Fatalf("start: %v (%v)", err, data)
 			}
 		})
@@ -527,7 +529,7 @@ func TestReadOnlyCodexResume(t *testing.T) {
 			got := resumeFile(host, cwd)
 			if tc.send { // a stopped Codex takes no messages (#4754): only the user's Resume below brings it back
 				_, err := request(t, n, "session.send", map[string]any{"session_id": startThread, "text": "Inspect the project"})
-				if code, _ := refusalOf(t, err); code != agentStopped {
+				if code, _ := refusalOf(t, err); code != proto.CodeAgentStopped {
 					t.Fatalf("a message to a stopped Codex: %v", err)
 				}
 				if got := host.trace("tab.create"); len(got) != 0 {
@@ -572,7 +574,7 @@ func TestReadOnlyCodexResumeRefusesConflictingLauncherBeforeOpeningATab(t *testi
 	listSessions(t, n)
 	host.reset()
 	_, err := n.start(context.Background(), cwd, "code-alias", "Inspect the project", startThread, "", "plan", "", "", "", "")
-	if code, data := refusalOf(t, err); code != "readonly_unsupported" || data["delivered"] != deliveredNone {
+	if code, data := refusalOf(t, err); code != "readonly_unsupported" || data["delivered"] != sessionexec.DeliveredNone {
 		t.Fatalf("resume: %v (%v)", err, data)
 	}
 	if got := host.trace("workspace.list", "tab.create", "pane.send_input"); len(got) != 0 {
@@ -600,7 +602,7 @@ func TestReadOnlyCodexLiveResumeCannotChangePermissions(t *testing.T) {
 			return err
 		},
 	} {
-		if code, data := refusalOf(t, resume()); code != "readonly_unsupported" || data["delivered"] != deliveredNone {
+		if code, data := refusalOf(t, resume()); code != "readonly_unsupported" || data["delivered"] != sessionexec.DeliveredNone {
 			t.Fatalf("live resume: code %q, data %v", code, data)
 		}
 	}
@@ -618,7 +620,7 @@ func TestReadOnlyCodexLiveResumeWithoutLocalRollout(t *testing.T) {
 		t.Fatalf("fixture unexpectedly has a local rollout: %q", path)
 	}
 	_, err := n.start(context.Background(), cwd, "codex", "Inspect the project", startThread, "", "plan", "", "", "", "")
-	if code, data := refusalOf(t, err); code != "readonly_unsupported" || data["delivered"] != deliveredNone {
+	if code, data := refusalOf(t, err); code != "readonly_unsupported" || data["delivered"] != sessionexec.DeliveredNone {
 		t.Fatalf("live resume: %v (%v)", err, data)
 	}
 	if hh.asked()+oh.asked() != 0 {
@@ -663,7 +665,7 @@ func TestReadOnlyRuntimeStartRefusesEveryProvider(t *testing.T) {
 			_, err := nodeCall(t, n, "session.start", map[string]any{
 				"cwd": "/w/app", "launcher": launcher, "permission_mode": "plan", "prompt": "Inspect the project",
 			})
-			if rpcCode(err) != "readonly_unsupported" {
+			if runtimeextras.RPCCode(err) != "readonly_unsupported" {
 				t.Fatalf("start: %v", err)
 			}
 		})
@@ -671,7 +673,7 @@ func TestReadOnlyRuntimeStartRefusesEveryProvider(t *testing.T) {
 	// Paseo's takeover path does not apply modes, even for a named Claude provider.
 	if _, err := nodeCall(t, n, "session.start", map[string]any{
 		"cwd": "/w/app", "launcher": "paseo-claude", "permission_mode": "plan", "resume_session_id": sdkSession,
-	}); rpcCode(err) != "readonly_unsupported" {
+	}); runtimeextras.RPCCode(err) != "readonly_unsupported" {
 		t.Fatalf("takeover: %v", err)
 	}
 	if got := host.got("session.start"); len(got) != 0 {
@@ -706,7 +708,7 @@ func TestReadOnlyRuntimeStartRefusesUnverifiedRuntimes(t *testing.T) {
 			_, err := nodeCall(t, n, "session.start", map[string]any{
 				"cwd": "/w/app", "launcher": "sample", "permission_mode": "plan", "prompt": "Inspect the project",
 			})
-			if rpcCode(err) != "readonly_unsupported" || len(host.got("session.start")) != 0 {
+			if runtimeextras.RPCCode(err) != "readonly_unsupported" || len(host.got("session.start")) != 0 {
 				t.Fatalf("start: %v, requests %v", err, host.got("session.start"))
 			}
 		})

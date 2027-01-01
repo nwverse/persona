@@ -74,7 +74,7 @@ func TestHubBackfillSerializedAndYieldsToForeground(t *testing.T) {
 		}
 		return map[string]any{"items": []any{}, "history": "h1", "from_seq": 0, "to_seq": 500, "more_after": true}
 	})
-	h := &Hub{byID: map[string]*Machine{"m1": m}, machines: []*Machine{m}}
+	h := withHubRoster(&Hub{}, map[string]*Machine{"m1": m}, []*Machine{m})
 	m.hub = h
 	m.cfg.ID = "m1"
 
@@ -168,7 +168,7 @@ func TestHubGlobalBackfillCapAcrossMachines(t *testing.T) {
 	entered := make(chan string, 3)
 	release := make(chan struct{})
 
-	h := &Hub{byID: map[string]*Machine{}}
+	h := withHubRoster(&Hub{}, map[string]*Machine{}, nil)
 	for _, id := range []string{"m1", "m2", "m3"} {
 		mid := id
 		m := wireNode(t, func(json.RawMessage) any {
@@ -186,8 +186,7 @@ func TestHubGlobalBackfillCapAcrossMachines(t *testing.T) {
 		})
 		m.hub = h
 		m.cfg.ID = mid
-		h.byID[mid] = m
-		h.machines = append(h.machines, m)
+		h.reg().AddRosterMachine(mid, m)
 	}
 
 	done := make(chan error, 3)

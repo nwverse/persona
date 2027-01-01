@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -17,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -33,7 +33,7 @@ func TestNotifyOccurrencePostgres(t *testing.T) {
 	defer removeTestClient(h, phone)
 	api := http.NewServeMux()
 	h.notifyRoutes(api)
-	owner := principal{Role: roleExtension, Manager: assistantwire.AssistantID, Extension: "cat-ext", notifyInstallation: randomToken()}
+	owner := principal{Role: roleExtension, Manager: assistantwire.AssistantID, Extension: "cat-ext", notifyInstallation: httpauth.RandomToken()}
 	post := func(body string, want int) wire.NotifyResult {
 		t.Helper()
 		recorder := httptest.NewRecorder()
@@ -76,7 +76,7 @@ func TestNotifyOccurrencePostgres(t *testing.T) {
 	if !post(body, 200).Duplicate {
 		t.Fatal("lost acceptance after reconnect")
 	}
-	owner.notifyInstallation = randomToken()
+	owner.notifyInstallation = httpauth.RandomToken()
 	if !post(body, 200).Sent || !post(strings.Replace(body, "ready:", "time:", 1), 200).Sent || len(phone.out) != 2 {
 		t.Fatal("a different installation or occurrence was deduplicated by collapse ID")
 	}

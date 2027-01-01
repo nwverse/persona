@@ -1335,6 +1335,14 @@
       "path_tokens": [],
       "external_refs": []
     },
+    "server/internal/extension/compose_link_test.go": {
+      "reason": "Exact legacy quick-prompt URL fixture preserves the previous protocol generation.",
+      "tokens": [
+        "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
     "server/internal/extmgr/compose_link_test.go": {
       "reason": "Exact legacy quick-prompt URL fixture preserves the previous protocol generation.",
       "tokens": [
@@ -1385,14 +1393,6 @@
       "path_tokens": [],
       "external_refs": []
     },
-    "server/internal/node/pathguard_unix_test.go": {
-      "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
-      "tokens": [
-        "JARVIS_HOME"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
     "server/internal/node/powershell_start_test.go": {
       "reason": "Goldens captured from main's start command, which still names the retained legacy MCP tools.",
       "tokens": [
@@ -1403,6 +1403,14 @@
         "mcp__jarvis__todo_decision_add",
         "mcp__jarvis__todo_decisions",
         "mcp__jarvis__todo_visual"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/node/secgate/paths/pathguard_unix_test.go": {
+      "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
+      "tokens": [
+        "JARVIS_HOME"
       ],
       "path_tokens": [],
       "external_refs": []

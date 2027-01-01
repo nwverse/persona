@@ -131,7 +131,7 @@ func TestCodexStalledCodeSurvivesStartLog(t *testing.T) {
 	if rec.session.StartErrorCode != proto.CodeAgentStartStalled {
 		t.Fatalf("session lost code: %+v", rec.session)
 	}
-	if code, _ := refusalOf(t, starts.wait(context.Background(), "pending")); code != proto.CodeAgentStartStalled {
+	if code, _ := refusalOf(t, starts.Wait(context.Background(), "pending")); code != proto.CodeAgentStartStalled {
 		t.Fatalf("wait lost code: %s", code)
 	}
 }

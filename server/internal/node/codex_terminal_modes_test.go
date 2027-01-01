@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -398,7 +399,7 @@ func TestCodexTerminalModesRefused(t *testing.T) {
 		n, f, _ := cxTerminalNode(t, proto.StatusIdle, "0.169.1", "gpt-a", "medium")
 		err := cxModes(t, n, map[string]any{"model": "gpt-b", "effort": "low"})
 		var re *rpc.Error
-		if refusalCode(err) != proto.CodeModesCodexUnconfirmed || !errors.As(err, &re) || deliveredOf(re) != deliveredUnknown {
+		if refusalCode(err) != proto.CodeModesCodexUnconfirmed || !errors.As(err, &re) || sessionexec.DeliveredOf(re) != sessionexec.DeliveredUnknown {
 			t.Fatalf("err %v", err)
 		}
 		if got := n.pickedModel(cxID); got != "" {

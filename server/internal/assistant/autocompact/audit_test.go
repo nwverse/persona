@@ -33,6 +33,9 @@ func (h *probeHost) AuditRead(ctx context.Context, device, method string, params
 
 func (h *probeHost) Call(ctx context.Context, device, method string, params, out any) error {
 	if method == assistantwire.DeviceAssistantHandoff {
+		if err := h.fakeHost.Call(ctx, device, method, params, nil); err != nil {
+			return err
+		}
 		b, _ := json.Marshal(map[string]string{"summary": h.summary})
 		return json.Unmarshal(b, out)
 	}
@@ -178,6 +181,12 @@ func TestAuditPhysicalInteractionAndAlias(t *testing.T) {
 	c.audit(t.Context(), maincompact.NewRef("box", "main"), h, now)
 	if len(h.result) != 1 {
 		t.Fatal("validated alias was rejected")
+	}
+	call := host.devices[len(host.devices)-1]
+	params, ok := call.params.(map[string]any)
+	if call.method != assistantwire.DeviceAssistantHandoff || call.device != "physical" || !ok ||
+		params["session_id"] != "active" || params["summary_only"] != true || params["skip_background"] != true {
+		t.Fatalf("expected a summary-only handoff for the active segment, got %+v", call)
 	}
 }
 

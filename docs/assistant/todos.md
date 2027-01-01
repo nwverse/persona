@@ -1192,7 +1192,7 @@ unaffected. Direct chat messages and `agent_send` still work; a user-completed t
 while a hub-completed task reopens on new work as described below.
 
 After a task dispatched from assistant chat (nonempty `origin`) completes—manually or automatically—its Agent stops running (with Agent tasks on, `docs/assistant/unified-entry.md` "Agent tasks", that includes the Agents started from an app or another chat, whose to-dos have an `origin` too):
-assistant checks every minute (`assistant/tasks_close.go`, reading hub's App-facing session list through `sessions.list`); once task completion, Agent inactivity and owner inactivity all reach 10 minutes (`taskCloseIdle`, measured from the latest of completion time, Agent activity, owner activity and when the pass first saw the Agent running), it asks node to stop it (`session.stop_if_idle` with `retire`, `node/retire.go`):
+assistant checks every minute (`assistant/tasks_close.go`, reading hub's App-facing session list through `sessions.list`); once task completion, Agent inactivity and owner inactivity all reach 10 minutes (`taskCloseIdle`, measured from the latest of completion time, Agent activity, owner activity and when the pass first saw the Agent running), it asks node to stop it (`session.stop_if_idle` with `retire`, `node/sessionexec/terminal/retire.go`):
 the Agent process quits (Ctrl+C twice, up to three rounds, until the engine no longer shows the Agent in its pane) and **its terminal stays** unless the owner enabled `close_ended_terminals` (#10355): the guarded request then closes the idle Agent and its terminal, rechecking input and cancellation before the first interrupt and the final close. An already exited Agent may only lose its marked, idle Herdr shell, with the same final activity check. With the setting off, the tab keeps the shell the Agent ran in, ending with Claude's "Resume this session with: …". Stopping never closes it (#4754); the node closes the terminal itself only once it has sat unchanged for the grace period (#10111, `docs/integrations/engines.md` "Agents run in a terminal"); an Agent that does not quit is reported (`not_stopped`) and left running, never closed to make it go.
 
 An idle runtime-backed task session (such as Antigravity's) is released through the same opt-in path when it is
@@ -3563,7 +3563,7 @@ queue time. The Git command gets its own budget after admission, capped by the
 remaining outer budget. A deadline while waiting for or running a workspace
 source lookup or fetch is recorded as `source_fetch_timeout` in its receipt.
 
-- **Node RPCs (`server/internal/node/taskworkspace/local/repo_mirror.go`, registered in `server/internal/node/workspace_local.go`)**:
+- **Node RPCs (`server/internal/node/taskworkspace/local/repo_mirror.go`, registered in `server/internal/node/workspace_local_wiring.go`)**:
   - `repo.mirror.ensure`: initializes `~/.persona/repos/<repo_id>.git` as a bare
     mirror if missing, or refreshes it with `git fetch --prune --tags` when
     older than the requested TTL (default 5 minutes, overridable with
@@ -3573,7 +3573,7 @@ source lookup or fetch is recorded as `source_fetch_timeout` in its receipt.
     return the result. Per-repository single-flight
     locking coalesces concurrent calls. Git runs with empty hooks
     (`core.hooksPath`) and symlink/path guards (`~/.persona/repos` is also
-    protected from remote file-browsing APIs in `server/internal/node/pathguard.go`).
+    protected from remote file-browsing APIs in `server/internal/node/secgate/paths/pathguard.go`).
   - `repo.mirror.status`: reports one mirror or lists all mirrors with
     `default_ref`, `head_commit`, `last_synced_at` and recursive `disk_bytes`.
   - `repo.mirror.remove`: waits for any in-flight sync on that repository,

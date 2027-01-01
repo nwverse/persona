@@ -22,7 +22,7 @@ func init() {
 }
 
 func (n *Node) invalidateAssistantLark(ctx context.Context, _ buswire.None) (buswire.None, error) {
-	_, _ = n.invalidateToolVisibility(ctx, struct{}{})
+	n.toolGate.Invalidate()
 	n.policy.Invalidate()
 	n.actionBatches.Reset()
 	if n.runtimeWriteProfilesConnected() {

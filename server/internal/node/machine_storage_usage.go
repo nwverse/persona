@@ -5,6 +5,7 @@ import (
 
 	machineops "github.com/nwverse/persona/server/internal/node/machineops"
 	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
+	pathgate "github.com/nwverse/persona/server/internal/node/secgate/paths"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -22,7 +23,7 @@ func init() {
 		return n.workRoots.GetWorkDir(n.home, n.dir), nil
 	})
 	nodeRPC(proto.MethodMachineWorkDirSet, func(n *Node, _ context.Context, p proto.MachineWorkDirSetParams) (proto.MachineWorkDirState, error) {
-		return n.workRoots.SetWorkDir(n.home, n.dir, p.Path, n.offLimitsResolved)
+		return n.workRoots.SetWorkDir(n.home, n.dir, p.Path, n.pathGuard().OffLimitsResolved)
 	})
 }
 
@@ -31,14 +32,13 @@ func usageRPC[P, R any](call func(*machineops.UsageService, context.Context, P) 
 }
 
 // usageMapHost adapts the Node to machineops.UsageHost.
-type usageMapHost struct{ n *Node }
+type usageMapHost struct {
+	pathgate.Guard
+	n *Node
+}
 
-func (h usageMapHost) Home() string                       { return h.n.home }
 func (h usageMapHost) DataDir() string                    { return h.n.dir }
 func (h usageMapHost) Loggerf(format string, args ...any) { h.n.logf(format, args...) }
-func (h usageMapHost) OffLimitsResolved(real string) error {
-	return h.n.offLimitsResolved(real)
-}
 func (h usageMapHost) ToTrash(real, shown string) (string, error) {
 	return h.n.machineEditor.ToTrash(real, shown)
 }
@@ -52,7 +52,7 @@ func (h usageMapHost) VerifyTrashDirs() error { return h.n.machineEditor.VerifyT
 
 func (n *Node) usageService() *machineops.UsageService {
 	wd, _ := n.workRoots.Dir(n.home, n.dir)
-	return n.usageSvc.GetWithWorkDir(usageMapHost{n: n}, wd)
+	return n.usageSvc.GetWithWorkDir(usageMapHost{Guard: n.pathGuard(), n: n}, wd)
 }
 
 // rememberTrash/purgeOne keep the file-edit white-box tests on the node entry

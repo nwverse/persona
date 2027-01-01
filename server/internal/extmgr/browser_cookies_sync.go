@@ -1,22 +1,23 @@
 package extmgr
 
 // Cross-machine encrypted browser cookie sync:
-//   - Route: POST /api/v1/machines/{mid}/browser/cookies/sync
+//   - Legacy route: POST /api/v1/machines/{mid}/browser/cookies/sync (assistant browser only; any non-empty profile is
+//     refused with 400 so an older Hub cannot silently run a profile request against the assistant jar).
+//   - Profile route: POST /api/v1/machines/{mid}/browser/profiles/cookies/sync for cross-profile sync; an older Hub
+//     has no such route and answers 404 instead of falling back to the assistant browser.
 //   - Strictly gated by byOwnDevice(r.Context()): never exposed to the assistant, MCP tools, CLI pairing tokens,
 //     extensions, watches, or agents.
 //   - Uses the ephemeral in-memory AES-256-GCM relay in internal/extmgr/cookiesync (random per-Hub 256-bit key, fresh
 //     12-byte nonce per transfer, AAD binding token, source/target machine and profile, and sites, 10 minute max TTL).
 //   - Entries are deleted and zeroized immediately upon completion or error; cookies are never persisted to disk or DB,
 //     and neither cookie values nor cookie names are ever logged.
-//   - Optional source_profile and target_profile select the sidebar remote browser profiles (remote_strict,
-//     remote_private_allowed); the empty profile is the existing assistant browser. Non-empty profiles are sent only to
-//     nodes advertising nodeproto.RemoteBrowserCookiesV1.
+//   - source_profile and target_profile select the closed browser cookie profile set; the empty profile is the existing
+//     assistant browser. A non-empty profile is sent only to a node advertising nodeproto.RemoteBrowserCookiesV1.
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -30,21 +31,37 @@ import (
 // maxCookieSyncBody bounds a sync request: only machine ids, profiles and site names.
 const maxCookieSyncBody = 64 << 10
 
-// syncBrowserCookies: POST /api/v1/machines/{mid}/browser/cookies/sync
-// Body: {"source_machine_id": "<src>", "source_profile": "", "target_profile": "", "sites": ["example.com"]}
+// syncBrowserCookies serves the legacy assistant-browser sync route.
 func (h *Manager) syncBrowserCookies(w http.ResponseWriter, r *http.Request, dst *Machine) {
 	if !byOwnDevice(r.Context()) {
 		writeErr(w, http.StatusForbidden, i18n.Err("hub-browser_cookies.err_forbidden"))
 		return
 	}
+	h.serveSyncBrowserCookies(w, r, dst, false)
+}
+
+// syncProfileBrowserCookies serves the explicit rolling-upgrade-safe profile sync route.
+func (h *Manager) syncProfileBrowserCookies(w http.ResponseWriter, r *http.Request, dst *Machine) {
+	if !byOwnDevice(r.Context()) {
+		writeErr(w, http.StatusForbidden, i18n.Err("hub-browser_cookies.err_forbidden"))
+		return
+	}
+	h.serveSyncBrowserCookies(w, r, dst, true)
+}
+
+func (h *Manager) serveSyncBrowserCookies(w http.ResponseWriter, r *http.Request, dst *Machine, profileRoute bool) {
 	var in struct {
-		SourceMachineID string   `json:"source_machine_id"`
-		SourceProfile   string   `json:"source_profile"`
-		TargetProfile   string   `json:"target_profile"`
-		Sites           []string `json:"sites"`
+		SourceMachineID string                     `json:"source_machine_id"`
+		SourceProfile   proto.BrowserCookieProfile `json:"source_profile"`
+		TargetProfile   proto.BrowserCookieProfile `json:"target_profile"`
+		Sites           []string                   `json:"sites"`
 	}
 	if err := decodeJSONBody(w, r, &in, maxCookieSyncBody); err != nil {
 		writeBodyErr(w, err, i18n.Err("hub-browser_cookies.err_bad_cookies"))
+		return
+	}
+	if !profileRoute && (in.SourceProfile != proto.BrowserCookieProfileAssistant || in.TargetProfile != proto.BrowserCookieProfileAssistant) {
+		writeErr(w, http.StatusBadRequest, errors.New("source_profile and target_profile require the profiles sync route"))
 		return
 	}
 	srcID := strings.TrimSpace(in.SourceMachineID)
@@ -52,14 +69,18 @@ func (h *Manager) syncBrowserCookies(w http.ResponseWriter, r *http.Request, dst
 		writeErr(w, http.StatusBadRequest, errors.New("source_machine_id is required"))
 		return
 	}
-	srcProfile, err := cookiesync.ValidateProfile(in.SourceProfile)
+	srcProfile, err := cookiesync.ValidateProfile(string(in.SourceProfile))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	dstProfile, err := cookiesync.ValidateProfile(in.TargetProfile)
+	dstProfile, err := cookiesync.ValidateProfile(string(in.TargetProfile))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if profileRoute && !srcProfile.IsRemote() && !dstProfile.IsRemote() {
+		writeErr(w, http.StatusBadRequest, errors.New("profiles sync route requires a remote browser profile"))
 		return
 	}
 	if cookiesync.SameEndpoint(srcID, dst.cfg.ID, srcProfile, dstProfile) {
@@ -98,10 +119,10 @@ func (h *Manager) syncBrowserCookies(w http.ResponseWriter, r *http.Request, dst
 	defer cancel()
 
 	exportParams := map[string]any{"sites": sites}
-	addCookieProfile(exportParams, srcProfile)
+	cookiesync.AddProfileParam(exportParams, srcProfile)
 	var exported proto.BrowserCookieExport
 	if err := src.callBuiltin(ctx, "browser.cookies.export", exportParams, &exported); err != nil {
-		writeErr(w, http.StatusConflict, cookieSyncCallErr(err))
+		writeErr(w, http.StatusConflict, cookiesync.CallError(err))
 		return
 	}
 	if err := cookiesync.VerifyExportedCookies(exported.Cookies, sites); err != nil {
@@ -115,9 +136,9 @@ func (h *Manager) syncBrowserCookies(w http.ResponseWriter, r *http.Request, dst
 	var out proto.BrowserCookies
 	if exportedCount == 0 {
 		listParams := map[string]any{}
-		addCookieProfile(listParams, dstProfile)
+		cookiesync.AddProfileParam(listParams, dstProfile)
 		if err := dst.callBuiltin(ctx, "browser.cookies.list", listParams, &out); err != nil {
-			writeErr(w, http.StatusConflict, cookieSyncCallErr(err))
+			writeErr(w, http.StatusConflict, cookiesync.CallError(err))
 			return
 		}
 	} else {
@@ -149,19 +170,19 @@ func (h *Manager) syncBrowserCookies(w http.ResponseWriter, r *http.Request, dst
 			return
 		}
 		importParams := map[string]any{"cookies": toImport}
-		addCookieProfile(importParams, dstProfile)
+		cookiesync.AddProfileParam(importParams, dstProfile)
 		importErr := dst.callBuiltin(ctx, "browser.cookies.import", importParams, &out)
 		cookiesync.WipeCookies(toImport)
 		toImport = nil
 		if importErr != nil {
-			writeErr(w, http.StatusConflict, cookieSyncCallErr(importErr))
+			writeErr(w, http.StatusConflict, cookiesync.CallError(importErr))
 			return
 		}
 	}
 
 	h.logf("[%s -> %s] browser cookies sync by %s%s: sites=%s exported=%d imported=%d skipped=%d",
 		src.cfg.ID, dst.cfg.ID, principalOf(r.Context()).Name,
-		cookieSyncProfileNote(srcProfile, dstProfile), strings.Join(sites, ","), exportedCount, out.Imported, out.Skipped)
+		cookiesync.SyncProfileNote(srcProfile, dstProfile), strings.Join(sites, ","), exportedCount, out.Imported, out.Skipped)
 	if out.Sites == nil {
 		out.Sites = []proto.BrowserCookieSite{}
 	}
@@ -170,36 +191,19 @@ func (h *Manager) syncBrowserCookies(w http.ResponseWriter, r *http.Request, dst
 
 // cookieSyncEndpointAllowed gates one sync endpoint: the assistant browser keeps the existing extension-enabled
 // check, while a remote profile is allowed without the ego extension and requires the node capability.
-func (h *Manager) cookieSyncEndpointAllowed(m *Machine, profile string) (int, error) {
-	if profile == "" {
+func (h *Manager) cookieSyncEndpointAllowed(m *Machine, profile proto.BrowserCookieProfile) (int, error) {
+	switch profile {
+	case proto.BrowserCookieProfileAssistant:
 		if b := h.browserOf(m); b == nil || !b.Enabled {
 			return http.StatusNotFound, i18n.Err("hub-browser_cookies.err_off")
 		}
 		return 0, nil
+	case proto.BrowserCookieProfileRemoteStrict, proto.BrowserCookieProfileRemotePrivateAllowed:
+		if err := cookiesync.CheckCapability(profile, m.hasCapability(nodeproto.RemoteBrowserCookiesV1)); err != nil {
+			return http.StatusConflict, i18n.Err("hub-browser_cookies.err_remote_unsupported")
+		}
+		return 0, nil
+	default:
+		return http.StatusBadRequest, errors.New("browser.cookies: unknown profile")
 	}
-	if err := cookiesync.CheckCapability(profile, m.hasCapability(nodeproto.RemoteBrowserCookiesV1)); err != nil {
-		return http.StatusConflict, i18n.Err("hub-browser_cookies.err_remote_unsupported")
-	}
-	return 0, nil
-}
-
-func cookieSyncCallErr(err error) error {
-	if strings.Contains(err.Error(), "unknown method") {
-		return i18n.Err("hub-browser_cookies.err_outdated")
-	}
-	return err
-}
-
-func cookieSyncProfileNote(src, dst string) string {
-	if src == "" && dst == "" {
-		return ""
-	}
-	return fmt.Sprintf(" profiles=%s->%s", cookieProfileLabel(src), cookieProfileLabel(dst))
-}
-
-func cookieProfileLabel(profile string) string {
-	if profile == "" {
-		return "assistant"
-	}
-	return profile
 }

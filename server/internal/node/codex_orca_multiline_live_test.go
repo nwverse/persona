@@ -48,6 +48,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -160,7 +161,7 @@ func TestOrcaCodexLiveMultilineSend(t *testing.T) {
 			"session_id": id, "text": msg, "client_msg_id": marker,
 		})
 		t.Logf("session.send returned after %s: err=%v (delivered unknown: %v)", time.Since(began).Round(time.Millisecond),
-			sendErr, maybeDelivered(sendErr))
+			sendErr, sessionexec.MaybeDelivered(sendErr))
 	}
 
 	taken := false
@@ -180,7 +181,7 @@ func TestOrcaCodexLiveMultilineSend(t *testing.T) {
 			t.Errorf("session.send failed although the message went in: %v", sendErr)
 		}
 	case "uncertain":
-		if !maybeDelivered(sendErr) {
+		if !sessionexec.MaybeDelivered(sendErr) {
 			t.Errorf("session.send = %v, want a delivered-unknown error", sendErr)
 		}
 	}
@@ -209,7 +210,7 @@ func liveSteps(ctx context.Context, t *testing.T, n *Node, h *orcaHost, pane hos
 	if err != nil {
 		return err
 	}
-	paste := pasteStart + strings.ReplaceAll(msg, "\x1b", inertEscape) + pasteEnd
+	paste := pasteStart + strings.ReplaceAll(msg, "\x1b", host.InertEscape) + pasteEnd
 	if err := h.c.Send(ctx, term.Target(), paste); err != nil {
 		return err
 	}
@@ -241,13 +242,13 @@ func liveCodexComposer(ctx context.Context, t *testing.T, n *Node, pane string) 
 		if text, err := n.readPane(ctx, pane, "visible", screen.DialogLines); err == nil {
 			if keys := codexstart.TrustKeys(text); keys != nil {
 				t.Logf("trusting the scratch directory: %v", keys)
-				_ = n.sendKeys(ctx, pane, keys...)
+				_ = n.paneIO().SendKeys(ctx, pane, keys...)
 				sleepCtx(ctx, time.Second) // the dialog goes before the next look, as in codex_start.go
 				return false
 			}
 			if keys := codexask.SkipUpdateKeys(text); keys != nil {
 				t.Logf("skipping Codex's update offer")
-				_ = n.sendKeys(ctx, pane, keys...)
+				_ = n.paneIO().SendKeys(ctx, pane, keys...)
 				sleepCtx(ctx, time.Second)
 				return false
 			}

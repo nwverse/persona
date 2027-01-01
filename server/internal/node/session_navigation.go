@@ -1,12 +1,12 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-
 	"context"
 	"encoding/json"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -20,7 +20,7 @@ func serveSessionNavigation(ctx context.Context, source sessionNavigation, metho
 	if method == proto.MethodSessionInputPreviews {
 		var p proto.InputPreviewRequest
 		if json.Unmarshal(raw, &p) != nil || p.SessionID == "" || !p.Valid() {
-			return nil, refusal("bad_request", i18n.T(i18n.From(ctx), "chat-navigation.invalid"), nil)
+			return nil, sessionexec.Refusal("bad_request", i18n.T(i18n.From(ctx), "chat-navigation.invalid"), nil)
 		}
 		out, err := source.InputPreviews(ctx, p)
 		if err != nil {
@@ -30,7 +30,7 @@ func serveSessionNavigation(ctx context.Context, source sessionNavigation, metho
 	}
 	var p proto.ItemsWindowRequest
 	if json.Unmarshal(raw, &p) != nil || p.SessionID == "" || !p.Valid() {
-		return nil, refusal("bad_request", i18n.T(i18n.From(ctx), "chat-navigation.invalid"), nil)
+		return nil, sessionexec.Refusal("bad_request", i18n.T(i18n.From(ctx), "chat-navigation.invalid"), nil)
 	}
 	out, err := source.ItemsWindow(ctx, p)
 	if err != nil {
@@ -41,7 +41,7 @@ func serveSessionNavigation(ctx context.Context, source sessionNavigation, metho
 
 func navigationHistory(ctx context.Context, expected, actual string) error {
 	if expected != "" && expected != actual {
-		return refusal(proto.CodeNavigationChanged, i18n.T(i18n.From(ctx), "chat-navigation.history_changed"), nil)
+		return sessionexec.Refusal(proto.CodeNavigationChanged, i18n.T(i18n.From(ctx), "chat-navigation.history_changed"), nil)
 	}
 	return nil
 }

@@ -10,7 +10,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -36,7 +38,7 @@ func paneCap[C any](n *Node, pane string) (C, host.PaneRef, error) {
 	}
 	c, ok := h.(C)
 	if !ok {
-		return none, ref, unsupported(h)
+		return none, ref, termhost.Unsupported(h)
 	}
 	return c, ref, nil
 }
@@ -52,7 +54,7 @@ func (n *Node) readPane(ctx context.Context, pane, source string, lines int) (st
 
 // readPaneANSI reads a pane's screen with its colors. One herdr loses (an answer over 8 KB, herdr.ErrTruncated) is
 // read in two smaller ones: the rows without colors, and the bottom rows with them (spliceRead).
-func (n *Node) readPaneANSI(ctx context.Context, pane, source string, lines int) (string, error) {
+func (n *Node) ReadPaneANSI(ctx context.Context, pane, source string, lines int) (string, error) {
 	h, ref, err := n.paneHost(pane)
 	if err != nil {
 		return "", err
@@ -130,7 +132,7 @@ func (n *Node) bottomRead(ctx context.Context, pane string) (s string, colored b
 		// neither says they left these rows. When no colors line up, a fresh plain read stands for it, judged the same.
 		c, err := spliceRead(ctx, h, ref, "visible", lines)
 		spliced := err == nil
-		if err != nil && !errors.Is(err, errTerminalFinished) {
+		if err != nil && !errors.Is(err, host.ErrTerminalFinished) {
 			c, err = h.Read(ctx, ref, host.ReadOpts{Source: "visible", Lines: lines})
 		}
 		if err != nil || !shows(c) {
@@ -239,53 +241,8 @@ func (n *Node) plainScreen(pane string) bool {
 	return ok && p.PlainScreen()
 }
 
-// drivesScreen: the host reads its panes' screens and presses keys in them (host.ScreenDriver).
-func drivesScreen(h host.Host) bool {
-	d, ok := h.(host.ScreenDriver)
-	return !ok || d.CanDriveScreen()
-}
-
-// typesInto: a message to pane is typed on its screen, where a dialog would take it. botmux queues it as a turn of its own.
-func (n *Node) typesInto(pane string) bool {
-	h, _ := n.hosts.Pane(pane)
-	return h == nil || drivesScreen(h)
-}
-
-// canTypeText: the pane's host can type text without submitting it (host.TextTyper).
-func (n *Node) canTypeText(pane string) bool {
-	h, _ := n.hosts.Pane(pane)
-	t, ok := h.(host.TextTyper)
-	return !ok || t.CanTypeText()
-}
-
-func (n *Node) sendText(ctx context.Context, pane, text string) error {
-	h, ref, err := n.paneHost(pane)
-	if err != nil {
-		return err
-	}
-	return h.SendText(ctx, ref, text)
-}
-
-func (n *Node) sendKeys(ctx context.Context, pane string, keys ...string) error {
-	h, ref, err := n.paneHost(pane)
-	if err != nil {
-		return err
-	}
-	return h.SendKeys(ctx, ref, keys...)
-}
-
-// hostPrompt is the host's own prompt (no fallback; prompt types when the host knows no agent there). Hosts paste the
-// text, where a control character could end the paste and press keys: every caller's text goes in inert.
-func (n *Node) hostPrompt(ctx context.Context, pane, text string) error {
-	h, ref, err := n.paneHost(pane)
-	if err != nil {
-		return err
-	}
-	return h.Prompt(ctx, ref, inertControls(text))
-}
-
-// inertControls is text as it may go into a terminal in a paste, an ESC as inertEscape (nodekit.InertControls).
-func inertControls(text string) string { return nodekit.InertControls(text, inertEscape) }
+// inertControls is text as it may go into a terminal in a paste, an ESC as host.InertEscape (sessionexec.InertControls).
+func inertControls(text string) string { return sessionexec.InertControls(text, host.InertEscape) }
 
 // defaultHost is where new sessions start and where spaces without a host kind live: the set's default host (#2576;
 // host kinds are engine names), classic herdr for herdr + Herdr App, its full-capability host. nil for the empty set,
@@ -312,7 +269,7 @@ func hostCap[C any](n *Node) (C, error) {
 	var none C
 	kind := n.defaultKind()
 	if kind == "" {
-		return none, noEngineRefusal()
+		return none, termflow.NoEngineRefusal()
 	}
 	h := n.hosts.Get(kind)
 	if h == nil {
@@ -320,7 +277,7 @@ func hostCap[C any](n *Node) (C, error) {
 	}
 	c, ok := h.(C)
 	if !ok {
-		return none, unsupported(h)
+		return none, termhost.Unsupported(h)
 	}
 	return c, nil
 }
@@ -333,15 +290,6 @@ func (n *Node) paneProcesses(ctx context.Context, pane string) ([]int, error) {
 	return h.PaneProcesses(ctx, ref)
 }
 
-// paneAgent is the host's view of the agent in a pane.
-func (n *Node) paneAgent(ctx context.Context, pane string) (*host.Agent, error) {
-	h, ref, err := n.paneHost(pane)
-	if err != nil {
-		return nil, err
-	}
-	return h.Agent(ctx, ref)
-}
-
 // renameSlot renames a slot through the launcher's host (a slot it just made).
 func renameSlot(ctx context.Context, launch host.Launcher, slot, name string) error {
 	org, ok := launch.(host.Organizer)
@@ -349,12 +297,4 @@ func renameSlot(ctx context.Context, launch host.Launcher, slot, name string) er
 		return fmt.Errorf("%w: cannot rename %s", host.ErrUnsupported, slot)
 	}
 	return org.RenameSlot(ctx, slot, name)
-}
-
-// unsupported: the host lacks the capability asked for ("unsupported: …", errors.Is host.ErrUnsupported). The words
-// stay what they were, for the clients and the hub that tell it by its "unsupported" prefix; the code and the data
-// (reason engine_unsupported, the engine) are for the hub to word it in the reader's language (#17057).
-func unsupported(h host.Host) error {
-	return host.Mark(failure("unsupported", fmt.Sprintf("%v: %s cannot do this", host.ErrUnsupported, h.Kind()),
-		map[string]any{"reason": "engine_unsupported", "engine": h.Kind()}), host.ErrUnsupported)
 }

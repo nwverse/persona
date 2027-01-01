@@ -41,7 +41,7 @@ func TestGitWriteRoutes(t *testing.T) {
 	go func() { _ = nodePeer.Serve(ctx, nodeSide) }()
 	m := newMachine(h, MachineConfig{ID: "mac", Name: "Sample computer"})
 	m.peer = hubPeer
-	h.byID["mac"] = m
+	h.reg().PutMachine("mac", m)
 	handler := h.routes()
 	_, watch := call(t, handler, "POST", "/api/v1/auth/tokens", h.cfg.Token, `{"name":"Watch","kind":"watch"}`)
 	base := "/api/v1/machines/mac/git/"

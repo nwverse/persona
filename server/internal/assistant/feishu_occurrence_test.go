@@ -345,7 +345,7 @@ func TestFeishuStaleCallbackCannotActOnReplacement(t *testing.T) {
 				ft := newFleetTestNoStore(t)
 				preparedTestConversation(ft)
 				first := proto.Interaction{ID: "ix_feishu_stale_callback", MachineID: "mac", SessionID: "s1",
-					Kind: proto.IxPermission, OutwardWrite: true, CanClarify: true, CreatedAt: time.Now().UTC()}
+					Kind: proto.IxPermission, OutwardWrite: true, EditableText: "Send the report", CanClarify: true, CreatedAt: time.Now().UTC()}
 				firstDone := startPreparedInteraction(t, ft, first, approvalops.Operation{})
 				p, _ := ft.s.fleet.cards.PinNamed(first.ID)
 

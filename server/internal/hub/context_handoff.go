@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
+	"github.com/nwverse/persona/server/internal/hub/startplan"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhandoff"
@@ -74,7 +75,7 @@ func (h *Hub) continueInNewChat(w http.ResponseWriter, r *http.Request, m *Machi
 		return
 	}
 	if !source.Assistant {
-		h.startSessionWith(w, r, sessionStartRequest{
+		h.startSessionWith(w, r, startplan.Request{
 			MachineID: mid, Cwd: source.Cwd, Launcher: source.Launcher,
 			AgentType: source.Agent, Host: source.SpaceKind, Prompt: prompt, TabName: source.Title,
 		}, true, true)

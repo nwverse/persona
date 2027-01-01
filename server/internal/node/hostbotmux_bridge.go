@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/engineport"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/node/subagentlife/agentusage"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/tmux"
@@ -50,23 +51,6 @@ func newBotmux(bin string, logf func(format string, args ...any)) host.Host {
 		return nil
 	}
 	return b.OpenHost(bin, logf)
-}
-
-// botmuxOwnerRefusalKind and botmuxDaemonDown classify the module's typed delivery errors through the port.
-func botmuxOwnerRefusalKind(err error) (string, bool) {
-	b, ok := botmuxServiceFor()
-	if !ok {
-		return "", false
-	}
-	return b.OwnerRefusalKind(err)
-}
-
-func botmuxDaemonDown(err error) (app, why string, ok bool) {
-	b, ok := botmuxServiceFor()
-	if !ok {
-		return "", "", false
-	}
-	return b.DaemonDown(err)
 }
 
 // botmuxHost returns the registered BotMux host as the strong port, or nil when it is absent or a test fake that does
@@ -442,3 +426,37 @@ func botmuxChangedItems(before, after []proto.Item) []proto.Item {
 // botmuxTurnsReadTimeout bounds the synchronous structured-turn read on the transcript path; it lives with the node
 // wiring because the timeout wraps a Node-side transcript read.
 const botmuxTurnsReadTimeout = 200 * time.Millisecond
+
+// botmuxRejection decodes the optional host's daemon and owner failures.
+func botmuxRejection(err error) (app, why, reason string, down bool) {
+	service, installed := botmuxServiceFor()
+	if !installed {
+		return "", "", "", false
+	}
+	if app, why, ok := service.DaemonDown(err); ok {
+		return app, why, "", true
+	}
+	code, ok := service.OwnerRefusalKind(err)
+	if !ok {
+		return "", "", "", false
+	}
+	switch code {
+	case engineport.BotmuxCodeOwnerUnresolved:
+		reason = termflow.BotmuxOwnerUnresolvedReason
+	case engineport.BotmuxCodeOwnerMismatch:
+		reason = termflow.BotmuxOwnerMismatchReason
+	default:
+		reason = termflow.BotmuxOwnerRefusedReason
+	}
+	return "", "", reason, false
+}
+
+// ParkedPane recognizes an engine-owned session even when its row has expired.
+func (n *Node) ParkedPane(ctx context.Context, id string) (string, bool) {
+	if h, ok := n.hosts.Get(host.Botmux).(engineport.BotmuxHost); ok {
+		if a, err := h.Agent(ctx, host.PaneRef{Kind: host.Botmux, ID: id}); err == nil && a != nil {
+			return a.PaneID, true
+		}
+	}
+	return "", false
+}
