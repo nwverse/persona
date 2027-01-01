@@ -285,5 +285,33 @@ class PeopleLookupRepositoryTest {
         runCurrent()
         assertEquals(listOf(listOf("persona://person/alice")), api.resolveBatches)
         assertEquals("Alice Modern", repo.resolved("persona://person/alice")?.name)
+
+        // Direct ask callers with a 120-code-point source-less URI:
+        // - Older hub: bare 120-code-point fallback fits within 128 and resolves.
+        // - Newer hub: 137-code-point wire URI is skipped individually without failing siblings.
+        val longId120 = "u".repeat(120)
+        val longUri = "persona://person/$longId120"
+        api.directory[longId120] = person(longId120, "Long Legacy")
+
+        api.resolveBatches.clear()
+        api.supportsSourcelessUri = false
+        repo.reset()
+        repo.ask(listOf(longUri, "persona://person/alice"))
+        advanceTimeBy(PeopleLookupRepository.DEBOUNCE_MS + 10)
+        runCurrent()
+        assertEquals(listOf(listOf(longId120, "alice")), api.resolveBatches)
+        assertEquals("Long Legacy", repo.resolved(longUri)?.name)
+        assertEquals(longUri, repo.resolved(longUri)?.query)
+        assertEquals("Alice Legacy", repo.resolved("persona://person/alice")?.name)
+
+        api.resolveBatches.clear()
+        api.supportsSourcelessUri = true
+        repo.reset()
+        repo.ask(listOf(longUri, "persona://person/alice"))
+        advanceTimeBy(PeopleLookupRepository.DEBOUNCE_MS + 10)
+        runCurrent()
+        assertEquals(listOf(listOf("persona://person/alice")), api.resolveBatches)
+        assertNull(repo.resolved(longUri))
+        assertEquals("Alice Modern", repo.resolved("persona://person/alice")?.name)
     }
 }

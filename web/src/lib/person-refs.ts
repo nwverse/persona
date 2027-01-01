@@ -63,10 +63,10 @@ const MULTI_DOT_RE = /\..*\./;
 
 /** Hub `people_lookup` query upper bound in Unicode code points (matches `maxQueryRunes = 128`
  *  in `server/internal/extmgr/peoplelookup/service.go` and `people_lookup.schema.json`). */
-const MAX_QUERY_CODE_POINTS = 128;
+export const MAX_PEOPLE_LOOKUP_QUERY_CODE_POINTS = 128;
 
 /** Count Unicode code points (matching Go `utf8.RuneCountInString` and JSON Schema `maxLength`). */
-function codePointLength(s: string): number {
+export function codePointLength(s: string): number {
   let count = 0;
   for (let i = 0; i < s.length; i++) {
     const cp = s.codePointAt(i);
@@ -141,7 +141,7 @@ export function parsePersonaPersonHref(href: string): { query: string; source?: 
   }
   if (!id || /[\r\n\0]/.test(id)) return null;
   const query = source ? `persona://person/${source}/${id}` : `persona://person/${id}`;
-  if (codePointLength(query) > MAX_QUERY_CODE_POINTS) return null;
+  if (codePointLength(query) > MAX_PEOPLE_LOOKUP_QUERY_CODE_POINTS) return null;
   return { query, source };
 }
 

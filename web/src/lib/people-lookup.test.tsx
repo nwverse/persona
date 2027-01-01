@@ -255,5 +255,29 @@ describe("people-lookup reconnect cache invalidation", () => {
     await flush();
     expect(sentBatches).toEqual([["persona://person/alice"]]);
     expect(resolvedPerson("persona://person/alice")?.name).toBe("Alice");
+
+    // Direct askPeople callers with a 120-rune source-less URI:
+    // - On an older hub, the bare 120-rune fallback fits within 128 runes and resolves.
+    // - On a newer hub, the 137-rune wire URI is skipped individually without failing sibling queries.
+    const longId120 = "u".repeat(120);
+    const longUri = `persona://person/${longId120}`;
+
+    sentBatches.length = 0;
+    supportsSourceless = false;
+    resetPeopleLookup();
+    askPeople([longUri, "persona://person/alice"]);
+    await flush();
+    expect(sentBatches).toEqual([[longId120, "alice"]]);
+    expect(resolvedPerson(longUri)?.query).toBe(longUri);
+    expect(resolvedPerson("persona://person/alice")?.name).toBe("Alice");
+
+    sentBatches.length = 0;
+    supportsSourceless = true;
+    resetPeopleLookup();
+    askPeople([longUri, "persona://person/alice"]);
+    await flush();
+    expect(sentBatches).toEqual([["persona://person/alice"]]);
+    expect(resolvedPerson(longUri)).toBeUndefined();
+    expect(resolvedPerson("persona://person/alice")?.name).toBe("Alice");
   });
 });

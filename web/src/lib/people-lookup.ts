@@ -5,7 +5,12 @@
 //   - Debounces bursts across rendered messages into bounded batches (<= 30 queries) and remembers positive + short negative hits.
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { api, onCredentialChange } from "./api";
-import { normalizePeopleLookupPrefixes, sourcelessPersonaPersonID } from "./person-refs";
+import {
+  codePointLength,
+  MAX_PEOPLE_LOOKUP_QUERY_CODE_POINTS,
+  normalizePeopleLookupPrefixes,
+  sourcelessPersonaPersonID,
+} from "./person-refs";
 import { isResumed } from "./reconnect";
 import { getState, hubHas, onHubEvent } from "./store";
 
@@ -230,12 +235,17 @@ async function resolveBatch(queries: string[]) {
   // Rolling-upgrade compatibility (new client -> older hub): older hubs do not rewrite
   // source-less `persona://person/<id>` URIs before calling pre-upgrade providers, so fall
   // back to sending the bare `<id>` on the wire and map responses back to the original query key.
+  // Also guard the final wire query against the hub's 128-rune limit so one overlong query
+  // (for example passed directly to `askPeople`) is skipped instead of failing the entire batch.
   const wireByOrig = new Map<string, string>();
   const wireQueries: string[] = [];
   const wireSeen = new Set<string>();
   for (const q of queries) {
     const bare = !supportsSourceless ? sourcelessPersonaPersonID(q) : null;
-    const wq = bare ?? q;
+    const wq = (bare ?? q).trim();
+    if (!wq || codePointLength(wq) > MAX_PEOPLE_LOOKUP_QUERY_CODE_POINTS || /[\r\n\0]/.test(wq)) {
+      continue;
+    }
     wireByOrig.set(q, wq);
     if (!wireSeen.has(wq)) {
       wireSeen.add(wq);
@@ -243,14 +253,18 @@ async function resolveBatch(queries: string[]) {
     }
   }
   let matched: Map<string, ResolvedPerson> | undefined;
-  try {
-    const res = await api<{ matches?: ResolvedPerson[] }>("/people-lookup/resolve", {
-      method: "POST",
-      json: { queries: wireQueries },
-    });
-    matched = new Map((res?.matches ?? []).map((m) => [m.query, m]));
-  } catch {
-    // Transient failure: do not permanently mark as absent; keep plain text until next attempt.
+  if (wireQueries.length === 0) {
+    matched = new Map();
+  } else {
+    try {
+      const res = await api<{ matches?: ResolvedPerson[] }>("/people-lookup/resolve", {
+        method: "POST",
+        json: { queries: wireQueries },
+      });
+      matched = new Map((res?.matches ?? []).map((m) => [m.query, m]));
+    } catch {
+      // Transient failure: do not permanently mark as absent; keep plain text until next attempt.
+    }
   }
   if (gen !== generation) return;
   const at = Date.now();
@@ -258,8 +272,8 @@ async function resolveBatch(queries: string[]) {
   for (const q of queries) {
     asking.delete(q);
     if (!matched) continue;
-    const wq = wireByOrig.get(q) ?? q;
-    const rawHit = matched.get(wq);
+    const wq = wireByOrig.get(q);
+    const rawHit = wq ? matched.get(wq) : undefined;
     const next = rawHit ? (rawHit.query === q ? rawHit : { ...rawHit, query: q }) : null;
     const prev = known.get(q)?.person;
     known.delete(q);

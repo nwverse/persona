@@ -90,7 +90,7 @@ object PersonRefs {
 
     /** Hub `people_lookup` query upper bound in Unicode code points (matches `maxQueryRunes = 128`
      *  in `server/internal/extmgr/peoplelookup/service.go` and `people_lookup.schema.json`). */
-    private const val MAX_QUERY_CODE_POINTS = 128
+    const val MAX_QUERY_CODE_POINTS = 128
 
     private val PERSONA_PERSON_RE = Regex(
         """^persona://person/(?:([a-z0-9][a-z0-9_-]{0,31})/)?([^/?#\s]{1,384})$""",
