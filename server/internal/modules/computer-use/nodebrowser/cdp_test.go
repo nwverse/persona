@@ -86,18 +86,21 @@ type fakeCDPServer struct {
 	onNavigate func(ctx context.Context, conn *fakeCDPConn, tabSID, targetURL string) (map[string]any, error)
 	// Optional hook invoked on Page.captureScreenshot for a tab.
 	onScreenshot func(ctx context.Context, conn *fakeCDPConn, tabSID string)
+	// Optional hook invoked at the start of a tab Runtime.evaluate, before dispatch.
+	onTabEval func(sid, expr string)
 }
 
 type fakeCDPTarget struct {
-	id         string
-	url        string
-	title      string
-	snapshot   string
-	needsLogin bool
-	reason     string
-	mainFrame  string
-	fetchOn    bool
-	pageOn     bool
+	id          string
+	url         string
+	title       string
+	snapshot    string
+	needsLogin  bool
+	reason      string
+	mainFrame   string
+	fetchOn     bool
+	pageOn      bool
+	semanticRaw string
 }
 
 type fakeCDPCall struct {
@@ -584,15 +587,29 @@ func (f *fakeCDPServer) dispatch(ctx context.Context, fc *fakeCDPConn, sid, meth
 		expr, _ := p["expression"].(string)
 		f.mu.Lock()
 		tgt := f.targetForSessionLocked(sid)
+		evalHook := f.onTabEval
 		f.mu.Unlock()
 		if tgt == nil {
 			return nil, &cdpRPCError{Code: -32000, Message: "unknown session"}
 		}
+		if evalHook != nil {
+			evalHook(sid, expr)
+		}
 		switch {
-		case strings.Contains(expr, "location.href") && strings.Contains(expr, "document.title"):
-			return map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"url": tgt.url, "title": tgt.title}}}, nil
 		case strings.Contains(expr, "globalThis.__personaRefs = refs"):
 			return map[string]any{"result": map[string]any{"type": "string", "value": tgt.snapshot}}, nil
+		case strings.Contains(expr, "location.href") && strings.Contains(expr, "document.title"):
+			return map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"url": tgt.url, "title": tgt.title}}}, nil
+		case strings.Contains(expr, "globalThis.__personaSemanticRaw"):
+			raw := tgt.semanticRaw
+			if raw == "" {
+				raw = `{"elements":[],"window":{"x":0,"y":0,"width":1280,"height":800,"scale":1}}`
+			}
+			var obj any
+			if json.Unmarshal([]byte(raw), &obj) != nil {
+				return map[string]any{"result": map[string]any{"type": "string", "value": raw}}, nil
+			}
+			return map[string]any{"result": map[string]any{"type": "object", "value": obj}}, nil
 		case strings.Contains(expr, "needs_login"):
 			return map[string]any{"result": map[string]any{"type": "object", "value": map[string]any{"needs_login": tgt.needsLogin, "reason": tgt.reason}}}, nil
 		case strings.Contains(expr, "el.scrollIntoView") && strings.Contains(expr, "getBoundingClientRect"):

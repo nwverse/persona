@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 
 	"github.com/nwverse/persona/server/internal/host"
@@ -56,7 +58,7 @@ func TestFailedCodexStartArchivesOnlyItsFreshPaneThread(t *testing.T) {
 			closed.Store(true)
 		}
 	})
-	_, err := n.startCodex(context.Background(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, modelExecution{}, "方向 · 合成测试 · 说明\n\nThe rest of the task", "w1", "", "")
+	_, err := n.codexStarter().Launch(context.Background(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, modelExecution{}, "方向 · 合成测试 · 说明\n\nThe rest of the task", "w1", "", "")
 	if err == nil {
 		t.Fatal("incomplete first message counted as a successful start")
 	}
@@ -84,8 +86,8 @@ func TestFailedCodexStartDoesNotArchiveAfterCloseFailure(t *testing.T) {
 	bus, _ := connectRemoteFixture(t, n, home, "app", startThread)
 	launch := &abandonedCodexLauncher{close: func(context.Context, host.PaneRef) error { return errors.New("close refused") }}
 	start := abandonedCodexPane(launch, "w1:p2")
-	start.session = id
-	if err := n.closeFailedCodexStart(context.Background(), start); err == nil {
+	start.Session = id
+	if err := n.startCleanup().Close(context.Background(), start); err == nil {
 		t.Fatal("failed close reported success")
 	}
 	if bus.Count("thread/archive") != 0 || archiveIn(t, home, startThread) {
@@ -108,9 +110,23 @@ func TestFailedCodexIdentityRejectsAnOldOrOtherPanesThread(t *testing.T) {
 			if !old {
 				n.BindPaneSeen("w1:p9", startThread, time.Now)
 			}
-			if got := n.failedCodexSession(context.Background(), "w1:p2", began); got != "" {
+			if got := n.startCleanup().FailedSession(context.Background(), "w1:p2", began); got != "" {
 				t.Fatalf("unsafe orphan identity: %s", got)
 			}
 		})
 	}
+}
+
+// Cleanup-only launcher: unexpected host operations fail rather than hiding a new start inside a cleanup test.
+type abandonedCodexLauncher struct {
+	host.Launcher
+	host.Organizer
+	close func(context.Context, host.PaneRef) error
+}
+
+func (l *abandonedCodexLauncher) Close(ctx context.Context, pane host.PaneRef, _, _ string) error {
+	return l.close(ctx, pane)
+}
+func abandonedCodexPane(l host.Launcher, pane string) codexterminal.FailedStart {
+	return codexterminal.FailedStart{Launch: l, Created: &host.Created{Pane: host.PaneRef{Kind: host.Herdr, ID: pane}}}
 }

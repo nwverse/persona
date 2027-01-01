@@ -6,8 +6,6 @@ import { t } from "../../../i18n";
 import type { UIItem } from "../../../lib/extension-ui";
 import { dayTotal, type UsageDay } from "../../../lib/usage-history";
 
-const DAY_MS = 86_400_000;
-
 /** The four token kinds in stack order, bottom to top (lib/tokens USAGE_KINDS' order). */
 const TOKEN_KINDS = [
   { key: "in", labelKey: "machines-usage.kind_in" },
@@ -29,7 +27,7 @@ export interface TokenWeekParts {
 export interface TokenWeekBucket {
   /** The bucket's day as a local `YYYY-MM-DD` (the browser zone, `toLocaleDateString("sv")`). */
   date: string;
-  /** The bucket's moment (noon-free midnight local), for weekday formatting. */
+  /** The bucket's local midnight (first valid moment on a midnight-skip day, or next day's midnight if the calendar day was skipped), for weekday formatting. */
   at: Date;
   /** The chart's axis/tooltip label: compact `MM/DD`, timezone-neutral from the day key. */
   label: string;
@@ -45,6 +43,25 @@ export function localDayKey(d: Date): string {
 
 const emptyParts = (): TokenWeekParts => ({ in: 0, out: 0, cache_write: 0, cache_read: 0 });
 
+function formatDayKey(year: number, month: number, day: number): string {
+  return `${String(year).padStart(4, "0")}-${String(month + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+/** Local midnight for `(year, month, day)`, falling back to local noon if a zone transition shifts midnight off-day. */
+function localCalendarDay(year: number, month: number, day: number): Date {
+  const midnight = new Date(year, month, day);
+  if (year >= 0 && year < 100) midnight.setFullYear(year, month, day);
+  if (midnight.getFullYear() === year && midnight.getMonth() === month && midnight.getDate() === day) {
+    return midnight;
+  }
+  const noon = new Date(year, month, day, 12, 0, 0, 0);
+  if (year >= 0 && year < 100) noon.setFullYear(year, month, day);
+  if (noon.getFullYear() === year && noon.getMonth() === month && noon.getDate() === day) {
+    return noon;
+  }
+  return midnight;
+}
+
 /**
  * The seven days ending yesterday (oldest first), zero-filled where the hub has no day row yet. `days` is the
  * fetchUsageDays(8) answer (its last row is today); the window deliberately stops at yesterday, matching the
@@ -52,9 +69,25 @@ const emptyParts = (): TokenWeekParts => ({ in: 0, out: 0, cache_write: 0, cache
  */
 export function tokenWeekBuckets(days: readonly UsageDay[] | null, now: Date = new Date()): TokenWeekBucket[] {
   const byDate = new Map((days ?? []).map((d) => [d.date, d]));
+  const validNow = !Number.isNaN(now.getTime());
+  const baseYear = now.getFullYear();
+  const baseMonth = now.getMonth();
+  const baseDay = now.getDate();
   return Array.from({ length: 7 }, (_, i) => {
-    const at = new Date(now.getTime() - (7 - i) * DAY_MS);
-    const date = localDayKey(at);
+    let at: Date;
+    let date: string;
+    if (validNow) {
+      const civil = new Date(0);
+      civil.setUTCFullYear(baseYear, baseMonth, baseDay - (7 - i));
+      const y = civil.getUTCFullYear();
+      const m = civil.getUTCMonth();
+      const d = civil.getUTCDate();
+      at = localCalendarDay(y, m, d);
+      date = y >= 0 && y <= 9999 ? formatDayKey(y, m, d) : localDayKey(at);
+    } else {
+      at = new Date(NaN);
+      date = localDayKey(at);
+    }
     const row = byDate.get(date);
     const parts: TokenWeekParts = row
       ? { in: row.in ?? 0, out: row.out ?? 0, cache_write: row.cache_write ?? 0, cache_read: row.cache_read ?? 0 }

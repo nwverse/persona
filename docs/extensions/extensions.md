@@ -34,7 +34,7 @@ Contributors and Core reviewers use these questions to decide where a feature be
 The implementation surface follows this ladder; take the first rung that fits and do not skip to Core. The rungs are
 bullets on purpose so the numbered questions that follow stay their own list and restart at 1:
 
-- **Rung 1 — Standalone extension under top-level `extensions/<id>/` (published to `github:nwverse/persona-extensions`), default first choice.** Every new vertical business feature ships here as an isolated extension package using the existing extension points and granted scopes (zero root dependencies; no imports of `server/internal/**` or sibling extensions). Persona Core (`server/`, client core) is not the default home for new plugins.
+- **Rung 1 — Standalone extension under top-level `extensions/<id>/` (published to `github:nwverse/persona@catalog`), default first choice.** Every new vertical business feature ships here as an isolated extension package using the existing extension points and granted scopes (zero root dependencies; no imports of `server/internal/**` or sibling extensions). Persona Core (`server/`, client core) is not the default home for new plugins.
 - **Rung 2 — Thin Core seam + standalone extension.** When no extension point covers the need, Core adds the smallest domain-neutral hook (a single-domain hook is allowed only under the controlled *experimental thin seam* rules in the "Is a public capability missing?" question below), and the business rules, data and vendor specifics stay in `extensions/<id>/`.
 - **Rung 3 — Bundled extension (`server/extensions/<id>`), exception only.** Permitted solely for a hard requirement an external package cannot meet, such as offline first use, startup before installation is possible, or migration of an existing installation. Bundling needs Core approval and an entry on the `builtin_standard` allowlist. It is not the default place for a new plugin.
 - **Built-in module (`server/internal/modules/<id>`), after rung 3 and before rung 4.** Permitted only when all three conditions in [How to add a module](../architecture/core-and-modules.md#how-to-add-a-module) hold, for a new feature and for one moved out of Core alike. It is not the default place for a new business feature. It has no number so that existing references to rungs 1–4 stay valid.
@@ -43,7 +43,7 @@ bullets on purpose so the numbered questions that follow stay their own list and
 The questions below are the detailed version of the same decision; answer them in order.
 
 1. **Can a standalone extension deliver the feature?** Develop new vertical features under top-level `extensions/<id>/`
-   (distributed via the [official marketplace](#official-marketplace) `github:nwverse/persona-extensions`) by default.
+   (distributed via the [official marketplace](#official-marketplace) `github:nwverse/persona@catalog`) by default.
    Use existing extension points and granted scopes. Keep business rules in the extension.
 2. **Must it ship with Persona?** Document why an external package cannot meet a hard requirement such as
    offline first use, startup before installation is possible, or migration of an existing installation.
@@ -3420,11 +3420,18 @@ Older hubs have none of this: they preview synchronously as before and wait for 
 
 ### Official marketplace
 
-(#2351) The public repo `github:nwverse/persona-extensions` is the official marketplace. Every hub has it without registering it by hand (`extension.Official`, `server/internal/extension/official.go`):
+(#2351) The public repo `github:nwverse/persona@catalog` (an orphan `catalog` branch of the monorepo; legacy `github:nwverse/persona-extensions` remains recognized in `Official.LegacySpecs` during transition) is the official marketplace. Every hub has it without registering it by hand (`extension.Official`, `server/internal/extension/official.go`):
 
 - **When it is added**: the first time the hub loads marketplaces (same for a fresh install and for an upgrade from a version without this feature), it registers it and reads the index once in the background;
   the setting `extension_official_market` records that it has been added (it records the spec), so it is **added only once**: if the user deletes it, it does not come back by itself; to have it again, add it by hand.
-  If the official spec changes later, it is added once more under the new spec.
+  During the rolling-upgrade transition window (`Official.LegacySpecs` non-empty), both upgraded hubs and newly seeded
+  hubs keep the downgrade-compatible persisted spec (`Official.SeedSpec()`, `github:nwverse/persona-extensions`) and
+  marker in Postgres so rolling back to an N-1 binary remains lossless (preserving official identity, compiled-in pin,
+  provenance and removal choices without seeding duplicates). At runtime, `Market.FetchSigned` reads `Official.Spec`
+  (`github:nwverse/persona@catalog`) first for every legacy official alias (`github:`, `git:`, and direct HTTPS) and
+  falls back to the stored legacy spec only on unavailability. Once `Official.LegacySpecs` is retired after the N-1
+  window, fresh hubs seed `Official.Spec` directly. If the owner previously removed that legacy official marketplace,
+  their choice is preserved and the market is not re-added.
   Until that first read ends the market only has a "not verified yet" placeholder, which the apps show as unreachable, so the catalog
   and markets endpoints wait for a first read in flight of a market this hub has never read, at most 10 seconds or until the request
   ends (#5626, `awaitFirstReads`): a newcomer's first look at the marketplace is the catalog. A market read before, even one whose
@@ -3460,7 +3467,7 @@ Nonofficial catalogs normally publish a plain index with **no `signatures` field
 
 Postgres retains the complete envelope and payload string, not a regenerated index. Every manager restart re-verifies cached envelopes. Legacy official caches that cannot be verified remain isolated and refresh in the background. Unknown saved owner pins remain unchanged and isolated until an approved migration; failed database operations remain retryable. The once-added marker prevents deleted official marketplaces from being silently re-added.
 
-Release integration fixes the official key id at `3cce0f471911a1cf` and the final source address at `https://github.com/nwverse/persona-extensions`. Embedding signatures does not rotate that key. Publishing private keys stay outside repository files, logs and tests and are available only to the signing step. Repository cutover, package publication and visibility changes are separate release gates; a passing fixture is not final-key or production verification.
+Release integration fixes the official key id at `3cce0f471911a1cf` and the canonical source address at `https://github.com/nwverse/persona` (with legacy `https://github.com/nwverse/persona-extensions` packages verified during transition). Embedding signatures does not rotate that key. Publishing private keys stay outside repository files, logs and tests and are available only to the signing step. Repository cutover, package publication and visibility changes are separate release gates; a passing fixture is not final-key or production verification.
 
 ### Private market keys
 
@@ -7480,7 +7487,7 @@ The cases run in order, and each starts from the state the one before leaves. Wh
       1. Install the extension from the official marketplace, and set `proxy` again (#6107).
       2. Remove the marketplace. An extension installed from it stops counting as a trusted marketplace's, and starts in the sandbox from its next start, unless a sandbox choice is recorded for it.
       3. `show github` reports the sandbox at once, but the running program changes only at its next start. Restart, then record whether it still syncs.
-      4. A removed official marketplace is not added back by itself: add `github:nwverse/persona-extensions` again by hand.
+      4. A removed official marketplace is not added back by itself: add `github:nwverse/persona@catalog` again by hand.
     - **A package.**
       1. Install it from a package: `file:`, made with `personad extension pack`, or a release asset checked against its sha256.
       2. Switch the sandbox off and set `proxy` again.

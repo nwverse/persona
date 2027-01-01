@@ -167,6 +167,26 @@ func placementOf(ctx context.Context) *placement {
 	return p
 }
 
+func withPlacement(ctx context.Context, p *placement) context.Context {
+	var rec models.PlacementRecorder
+	if p != nil {
+		rec = p
+	}
+	return models.WithPlacementRecorder(context.WithValue(ctx, placementKey{}, p), rec)
+}
+
+func (p *placement) PlacementCandidate(machine string, rank *int) {
+	if c := p.candidate(machine); c != nil && rank != nil {
+		c.HealthRank = rank
+	}
+}
+func (p *placement) PlacementHit(machine, key string, args i18n.Args) { p.hit(machine, key, args) }
+func (p *placement) PlacementReason(key string) {
+	if p != nil {
+		p.ReasonKey = key
+	}
+}
+
 // A stored plan can share its candidate slices with a card reader or a retry.
 func (p *placement) cloneCandidates() []placementCandidate {
 	out := slices.Clone(p.Candidates)
@@ -216,24 +236,6 @@ func (p *placement) hit(id, key string, args i18n.Args) {
 // checks' part).
 func (s *Service) placementHit(ctx context.Context, machine, key string, args i18n.Args) {
 	placementOf(ctx).hit(machine, key, args)
-}
-
-// placementCandidate notes machine as a candidate of ctx's placement, when it carries one, with its health rank when
-// rank is not nil.
-func (s *Service) placementCandidate(ctx context.Context, machine string, rank *int) {
-	if p := placementOf(ctx); p != nil {
-		c := p.candidate(machine)
-		if rank != nil {
-			c.HealthRank = rank
-		}
-	}
-}
-
-// placementReason says why ctx's placement, when it carries one, chose its computer.
-func (s *Service) placementReason(ctx context.Context, key string) {
-	if p := placementOf(ctx); p != nil {
-		p.ReasonKey = key
-	}
 }
 
 func (p *placement) violation(machine string, why *i18n.Message) {
@@ -354,7 +356,7 @@ func (s *Service) reportPlacement(ctx context.Context, p *placement, machine, la
 	if todo, ok := s.todoNow(p.TaskID); ok {
 		task.Project = todo.Project
 	}
-	s.placeStart(context.WithValue(ctx, placementKey{}, p), &task, placementReport)
+	s.placeStart(withPlacement(ctx, p), &task, placementReport)
 }
 
 func (s *Service) finishPlanPlacement(ctx context.Context, p *placement, t *PlanTask, mid, sid string, err error) {
@@ -641,7 +643,7 @@ func (s *Service) previewHealthPlacement(ctx context.Context, t *PlanTask) bool 
 		return false
 	}
 	p := newPlacement(t.Machine, "enforce")
-	if !s.healthyPlace(context.WithValue(ctx, placementKey{}, p), t) {
+	if !s.healthyPlace(withPlacement(ctx, p), t) {
 		return false
 	}
 	p.markPending(t.Machine)

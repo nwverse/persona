@@ -38,7 +38,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     // compat-routes, but it is no longer a current searchable anchor.
     "recent-task-chats", "next-suggestions", "dashboards", "start-requested", "workspace-preference", "workspace-cleanup-retention", "workspace-naming", "task-trust", "task-attention",
     "reply-wake-default",
-    "agents", "wait-until", "inbox-todo-forward", "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
+    "agents", "wait-until", "inbox-todo-forward", "supervision-orchestration", "main-supervises", "auto-supervision-mode", "supervision-triage",
     "supervision-digest", "delivery-gate", "orchestration-policy", "usage-task-outcomes", "prompt-runtime-slim", "prompt-context-dedup", "prompt-worker-slim", "schedule-conclusion-relay", "schedule-launcher-fallback",
     "claude-interactive", "main-auto-rotate", "auto-fresh-segment", "triage", "triage-decide",
     "triage-auto-continue", "triage-wake", "triage-tool-loop", "triage-closeout", "triage-closeout-ask", "triage-transient-retry", "triage-reply-reminder",
@@ -163,8 +163,9 @@ describe("Settings v2 search destinations", () => {
       "keep-panel-composer-open": "appearance",
       "hide-reply-model-mismatch": "appearance",
       "interface-layout": "interface-layout",
-      // MemoryPage, RepositoriesPage, SkillsPage, AutomationPage (Admission subpage)
+      // MemoryPage, RepositoriesPage, SkillsPage, AutomationPage (Admission subpage), PermissionsPage (3 + 1 home)
       knows: "memory", repositories: "repositories", "main-tool-surface": "skills", "tools-mcp": "skills", "cli-skills": "skills", "saved-prompts": "skills", admission: "automation", "admission-global": "automation", "admission-per-machine": "automation",
+      "permission-presets": "safety", "workspace-device": "safety", "outward-personal": "safety", "credentials-sovereignty": "safety", "trigger-trust": "safety", "permission-boundaries": "safety",
     };
     expect(new Set(V2_EXTRA_SEARCH.map(({ anchor }) => anchor))).toEqual(new Set(Object.keys(extraOwners)));
     for (const { anchor, labelKey } of V2_EXTRA_SEARCH) {

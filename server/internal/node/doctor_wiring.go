@@ -156,7 +156,7 @@ func (n *Node) doctorOptions() doctor.Options {
 		Orca:          func(ctx context.Context) proto.Engine { return orcaEngine(ctx, orcaClient()) },
 		SessionRoutes: n.sessionRoutesCheckIn,
 		CodexHooks: func(ctx context.Context, lang i18n.Lang) (doctor.Check, bool) {
-			return doctor.CodexHooksCheck(ctx, lang, codexHookSource{n: n})
+			return doctor.CodexHooksCheck(ctx, lang, n.hookSource())
 		},
 		ClaudePlugin: doctorClaudePluginReadOnly,
 	}

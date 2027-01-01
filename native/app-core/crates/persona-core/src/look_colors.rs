@@ -9,7 +9,9 @@ pub fn valid_length(bytes: usize) -> bool {
     bytes != 0 && bytes <= MAX_PIXELS * 4 && bytes.is_multiple_of(4)
 }
 
-fn hue([r, g, b, a]: [u8; 4]) -> Option<usize> {
+// Exact hue in units of one bin, in [0, 36). Keep the denominator so the
+// neighborhood pass can compare with the two edges without another division.
+fn hue([r, g, b, a]: [u8; 4]) -> Option<(i32, i32)> {
     if a <= 200 {
         return None;
     }
@@ -19,15 +21,15 @@ fn hue([r, g, b, a]: [u8; 4]) -> Option<usize> {
     if max < 90 || 10 * delta <= 3 * max {
         return None;
     }
-    // Normalize before integer division: a negative red-sector numerator would truncate toward zero.
+    // The red-sector difference lies in [-delta, delta]. One turn always suffices.
     let numerator = if max == r {
-        (g - b).rem_euclid(6 * delta)
+        if g < b { g - b + 6 * delta } else { g - b }
     } else if max == g {
         b - r + 2 * delta
     } else {
         r - g + 4 * delta
     };
-    Some((6 * numerator / delta) as usize % 36)
+    Some((6 * numerator, delta))
 }
 
 /// The primary seed only, not the hub's subsequent palette and contrast adjustments.
@@ -38,8 +40,8 @@ pub fn seed(rgba: &[u8]) -> Result<[u8; 3], &'static str> {
     let (pixels, _) = rgba.as_chunks::<4>();
     let mut counts = [0u32; 36];
     for &pixel in pixels {
-        if let Some(bin) = hue(pixel) {
-            counts[bin] += 1;
+        if let Some((n, d)) = hue(pixel) {
+            counts[(n as u32 / d as u32) as usize] += 1;
         }
     }
     if counts.iter().sum::<u32>() < 50 {
@@ -57,7 +59,16 @@ pub fn seed(rgba: &[u8]) -> Result<[u8; 3], &'static str> {
     let middle = (near.iter().map(|&bin| counts[bin]).sum::<u32>() - 1) / 2;
     let mut channels = [[0u32; 256]; 3];
     for &pixel in pixels {
-        if hue(pixel).is_some_and(|bin| near.contains(&bin)) {
+        if let Some((n, d)) = hue(pixel) {
+            // Rotate the first selected bin to zero. Its three-bin interval is
+            // half-open even when the original neighborhood straddled bin 35.
+            let mut offset = n - near[0] as i32 * d;
+            if offset < 0 {
+                offset += 36 * d;
+            }
+            if offset >= 3 * d {
+                continue;
+            }
             for (histogram, value) in channels.iter_mut().zip(pixel) {
                 histogram[value as usize] += 1;
             }

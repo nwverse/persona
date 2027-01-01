@@ -153,7 +153,7 @@ func (r *kbOrganizeRuns) now() time.Time {
 
 // kbOrganizeLane is one run of the organize lane: the daily tidy, when it is due. It reports whether it did any work.
 func (c *Component) kbOrganizeLane(ctx context.Context, e *kb.Engine, r *kbOrganizeRuns) bool {
-	if !c.host.TopicsNow() {
+	if !c.topicsOn() {
 		return false
 	}
 	set := c.kbOrganizingNow()
@@ -170,7 +170,7 @@ func (c *Component) kbOrganizeLane(ctx context.Context, e *kb.Engine, r *kbOrgan
 		c.organizeBaseline(ctx, e, r, now)
 		return false
 	}
-	loc, ok := c.host.SavedZone(ctx)
+	loc, ok := c.kbZone(ctx)
 	if !ok {
 		return false
 	}
@@ -197,7 +197,7 @@ func (c *Component) kbOrganizeLane(ctx context.Context, e *kb.Engine, r *kbOrgan
 			delete(st.Topics, slug)
 		}
 	}
-	j := &organizeJob{c: c, e: e, r: r, st: st, set: set, lang: c.organizeLanguage(), owner: c.host.Owner(ctx)}
+	j := &organizeJob{c: c, e: e, r: r, st: st, set: set, lang: c.organizeLanguage(), owner: c.ownerName(ctx)}
 	return j.run(ctx, organizeCandidates(e, st, topics))
 }
 
@@ -266,7 +266,7 @@ func (c *Component) organizeSave(ctx context.Context, r *kbOrganizeRuns) {
 
 // organizeLanguage is the owner's language as the knowledge base's prompts take it ("" is Chinese).
 func (c *Component) organizeLanguage() string {
-	if l := c.host.OwnerLanguage(); i18n.Valid(l) && l != i18n.ZhHans {
+	if l := c.ownerLanguage(); i18n.Valid(l) && l != i18n.ZhHans {
 		return l.Name()
 	}
 	return ""
@@ -394,7 +394,7 @@ func (j *organizeJob) more(ctx context.Context) bool {
 	if j.stopped || ctx.Err() != nil {
 		return false
 	}
-	if !j.c.kbOrganizingNow().Enabled || !j.c.host.TopicsNow() {
+	if !j.c.kbOrganizingNow().Enabled || !j.c.topicsOn() {
 		j.stopped = true
 		return false
 	}

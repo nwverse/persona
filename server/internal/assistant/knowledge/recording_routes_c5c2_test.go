@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -19,8 +20,9 @@ type residentRecordingHub struct {
 	implicitBroadcastCalls atomic.Int64
 }
 
-func (h *residentRecordingHub) RecordingModuleOn() bool { return true }
-func (h *residentRecordingHub) RecordingOn() bool       { return true }
+func residentRecordingRuntime() *meetingbook.RecordingRuntime {
+	return meetingbook.NewRecordingRuntime(true, true, nil)
+}
 
 // RecordingNowConnectionIDs and BroadcastEvent are deliberately defined on the test host to prove that omitting the
 // explicit Options callbacks never falls back to implicit host type assertions.
@@ -39,8 +41,10 @@ func TestResidentRecordingExplicitOptions(t *testing.T) {
 	var broadcastMu sync.Mutex
 	var events []any
 
+	rt := residentRecordingRuntime()
 	c := newComponent(t, hub, nil, Options{
-		Dir: t.TempDir(),
+		Dir:              t.TempDir(),
+		RecordingRuntime: func() *meetingbook.RecordingRuntime { return rt },
 		RecordingNowConnections: func(context.Context) (map[string]bool, error) {
 			connCalls.Add(1)
 			return map[string]bool{}, nil
@@ -99,7 +103,11 @@ func TestResidentRecordingExplicitOptions(t *testing.T) {
 
 func TestResidentRecordingOptionsNotAssertedImplicitlyFromHost(t *testing.T) {
 	hub := &residentRecordingHub{fakeHub: newFakeHub()}
-	c := newComponent(t, hub, nil, Options{Dir: t.TempDir()})
+	rt := residentRecordingRuntime()
+	c := newComponent(t, hub, nil, Options{
+		Dir:              t.TempDir(),
+		RecordingRuntime: func() *meetingbook.RecordingRuntime { return rt },
+	})
 
 	// Without Options.RecordingNowConnections, ?now=1 fails closed with 503 recording_active_unavailable.
 	w := httptest.NewRecorder()
