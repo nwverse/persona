@@ -46,6 +46,11 @@ var rtcDarwinFFmpegCommand = func(path string, args []string) *exec.Cmd {
 // so the encoder's memory, queue and network use stay bounded. A variable for tests.
 var rtcDarwinFFmpegArgs = buildRTCDarwinFFmpegArgs
 
+// rtcDarwinBeforeRetireProcess is called while lifeMu is held, after a geometry-change reinitialization has detached
+// the active process and before that process is retired. Production leaves it nil; a test uses it to interleave an
+// unexpected process exit deterministically.
+var rtcDarwinBeforeRetireProcess func(*rtcDarwinFFmpegProcess)
+
 // rtcDarwinScaleFilter clamps the output to at most width by height and forces both output dimensions to even
 // numbers at least 2, so odd viewports and odd capture sizes never reach an H.264 encoder that rejects odd sizes.
 func rtcDarwinScaleFilter(width, height int) string {
@@ -345,10 +350,19 @@ func (e *rtcDarwinFFmpegEncoder) reinitialize() error {
 	old := e.proc
 	e.proc = nil
 	if old != nil {
+		if hook := rtcDarwinBeforeRetireProcess; hook != nil {
+			hook(old)
+		}
 		e.retireProcess(old)
 	}
 	if e.closing.Load() {
 		return errRTCVideoEncoderStopped
+	}
+	// The retired process may have exited unexpectedly before retireProcess marked it stopping. Its reaper then
+	// recorded the failure and closed the shared sample stream, so starting a replacement would send on a closed
+	// channel. Report that failure instead.
+	if err := e.Err(); err != nil {
+		return err
 	}
 	p, err := e.startProcess()
 	if err != nil {

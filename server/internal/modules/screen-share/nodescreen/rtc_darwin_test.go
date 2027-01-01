@@ -964,6 +964,9 @@ func TestRTCDarwinFFmpegEncoderHelperProcess(t *testing.T) {
 	case "sink":
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		os.Exit(0)
+	case "eof-fail":
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(3)
 	}
 }
 
@@ -1691,4 +1694,83 @@ func TestRTCDarwinFFmpegEncoderReinitializesOnGeometryChange(t *testing.T) {
 	waitWithin(t, 2*time.Second, "final encoder process reaped after Close", func() bool {
 		return errors.Is(syscall.Kill(thirdPID, 0), syscall.ESRCH)
 	})
+}
+
+func TestRTCDarwinFFmpegEncoderGeometryChangeAfterUnexpectedExitDoesNotRestart(t *testing.T) {
+	base := rtcDarwinTestFFmpegCommand(t, "eof-fail")
+	var mu sync.Mutex
+	spawns := 0
+	withRTCDarwinTestFFmpegCommand(t, func(path string, args []string) *exec.Cmd {
+		mu.Lock()
+		spawns++
+		mu.Unlock()
+		return base(path, args)
+	})
+	oldHook := rtcDarwinBeforeRetireProcess
+	t.Cleanup(func() { rtcDarwinBeforeRetireProcess = oldHook })
+	hookJoined := false
+	rtcDarwinBeforeRetireProcess = func(p *rtcDarwinFFmpegProcess) {
+		// Closing the helper's stdin makes it exit with an error without any shell or signal, racing the
+		// geometry-change retirement just as an external encoder crash would.
+		_ = p.stdin.Close()
+		select {
+		case <-p.done:
+			hookJoined = true
+		case <-time.After(3 * time.Second):
+		}
+	}
+	enc, err := startRTCDarwinFFmpeg(context.Background(), "/usr/bin/ffmpeg", rtcVideoEncoderVideoToolbox, defaultRTCVideoConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := enc.(*rtcDarwinFFmpegEncoder)
+	defer func() { _ = enc.Close() }()
+	jpeg := []byte{0xff, 0xd8, 0xff, 0xd9}
+	if err := enc.WriteFrame(screenport.PreviewVideoFrame{JPEG: jpeg, Width: 320, Height: 180}); err != nil {
+		t.Fatalf("first WriteFrame: %v", err)
+	}
+	oldPID := raw.currentProcess().cmd.Process.Pid
+	// The old process is still running, so the geometry-change frame enters reinitialize with no error yet. The
+	// hook then lets the old process exit unexpectedly and waits until its pump and reaper have recorded the
+	// failure, closed the shared sample stream and closed the process done channel.
+	writeErr := enc.WriteFrame(screenport.PreviewVideoFrame{JPEG: jpeg, Width: 720, Height: 1280})
+	if !hookJoined {
+		t.Fatal("old encoder process did not exit and reap during the geometry-change frame")
+	}
+	if writeErr == nil {
+		t.Fatal("geometry-change WriteFrame after unexpected exit succeeded, want the unexpected-exit error")
+	}
+	if !strings.Contains(writeErr.Error(), "exited") {
+		t.Fatalf("geometry-change WriteFrame error = %v, want unexpected-exit error", writeErr)
+	}
+	mu.Lock()
+	spawnCount := spawns
+	mu.Unlock()
+	if spawnCount != 1 {
+		t.Fatalf("encoder process spawns = %d, want 1 (no replacement after unexpected exit)", spawnCount)
+	}
+	if got := raw.currentProcess(); got != nil {
+		t.Fatalf("active encoder process after failed geometry change = %v, want nil", got)
+	}
+	select {
+	case _, ok := <-enc.Samples():
+		if ok {
+			t.Fatal("sample delivered after unexpected exit")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("sample stream was not closed after unexpected exit")
+	}
+	if err := enc.Err(); err == nil || !strings.Contains(err.Error(), "exited") {
+		t.Fatalf("Err = %v, want unexpected-exit error", err)
+	}
+	waitWithin(t, 2*time.Second, "unexpectedly exited encoder process reaped", func() bool {
+		return errors.Is(syscall.Kill(oldPID, 0), syscall.ESRCH)
+	})
+	start := time.Now()
+	if err := enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Close after failed geometry change took %s, want bounded teardown", elapsed)
+	}
 }
