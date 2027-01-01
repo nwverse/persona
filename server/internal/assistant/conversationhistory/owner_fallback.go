@@ -75,8 +75,13 @@ func (b *ReceiptBatch) Observe(it proto.Item, allowFirstTurn bool) int {
 	if it.FullSize != 0 || it.TS.IsZero() {
 		return idx
 	}
+	// Window fallback is only for messages that lost their client id: an id-bearing message had its precise
+	// lookup tried above and must not claim another receipt by time window (group senders, retries, spoofed ids).
+	if it.ClientMsgID != "" || b.itemIDMismatch(it) {
+		return idx
+	}
 	_, digest, ok := assistantshare.PrepareOwnerTypedReceipt(it.Text)
-	if !ok || digest == "" || b.idUnmatched(it) {
+	if !ok || digest == "" {
 		return idx
 	}
 	ob.candidate = true
@@ -87,30 +92,32 @@ func (b *ReceiptBatch) Observe(it proto.Item, allowFirstTurn bool) int {
 // exactMatch mirrors the precise paths of projectMessage and marks every receipt row they hit as occupied.
 // A receipt consumed here is never available to a later ID-less message's fallback claim.
 func (b *ReceiptBatch) exactMatch(it proto.Item, allowFirstTurn bool, origin assistantwire.AssistantMessageOrigin, senderKind assistantwire.AssistantMessageSenderKind) bool {
-	// Channel-wrapper items take only the strict client-id or echoed item-id path; they never use a window claim.
+	// Channel-wrapper items take only the strict client-id or echoed item-id path, gated on a recognized channel
+	// human sender; they never use a window claim.
 	if it.Botmux != nil {
-		if b.receipts.ChannelMatch(it) {
-			b.occupyClient(it.ClientMsgID)
-			b.occupyItem(it.ID)
-			return true
+		if origin != assistantwire.AssistantMessageOriginChannelHuman {
+			return false
 		}
-		return false
+		rows := b.receipts.channelMatchRows(it)
+		if len(rows) == 0 {
+			return false
+		}
+		for _, ri := range rows {
+			b.occupied[ri] = true
+		}
+		return true
 	}
 	if origin != "" || senderKind != "" {
 		return false
 	}
 	matched := false
-	if it.ClientMsgID != "" && it.ClientMsgID != assistantshare.FirstTurnReceiptKey {
-		if digest, ok := b.receipts.byClientMsgID[it.ClientMsgID]; ok && receiptDigestMatches(it, digest) {
-			b.occupyClient(it.ClientMsgID)
-			matched = true
-		}
+	for _, ri := range b.receipts.clientMatchRows(it, false, false) {
+		b.occupied[ri] = true
+		matched = true
 	}
-	if key := canonicalItemID(it.ID); key != "" {
-		if digest, ok := b.receipts.byItemID[key]; ok && receiptDigestMatches(it, digest) {
-			b.occupyItem(key)
-			matched = true
-		}
+	for _, ri := range b.receipts.itemMatchRows(it, false, false) {
+		b.occupied[ri] = true
+		matched = true
 	}
 	if allowFirstTurn && it.ClientMsgID == "" && b.receipts.hasFirstTurn &&
 		strictReceiptDigestMatches(it, b.receipts.firstTurnDigest) {
@@ -122,35 +129,16 @@ func (b *ReceiptBatch) exactMatch(it proto.Item, allowFirstTurn bool, origin ass
 	return matched
 }
 
-// idUnmatched reports that the item carries a strong client identity that did not verify against a receipt.
-// A non-empty client_msg_id absent from the receipt set (for example another person's channel id in a group chat),
-// or present with a different digest, must not fall back to a same-text receipt by time window. A transcript item id
-// that simply has no backfilled receipt is normal before the echo backfill and does not exclude window matching.
-func (b *ReceiptBatch) idUnmatched(it proto.Item) bool {
-	if it.ClientMsgID != "" && it.ClientMsgID != assistantshare.FirstTurnReceiptKey {
-		digest, ok := b.receipts.byClientMsgID[it.ClientMsgID]
-		if !ok || !receiptDigestMatches(it, digest) {
-			return true
-		}
-	}
-	if key := canonicalItemID(it.ID); key != "" {
-		if digest, ok := b.receipts.byItemID[key]; ok && !receiptDigestMatches(it, digest) {
+// itemIDMismatch reports an echoed item id whose scoped receipt digest differs. A line identity that points at a
+// different receipt must not window-claim another one. An item without a backfilled item_id is the normal pre-echo
+// state and does not exclude matching.
+func (b *ReceiptBatch) itemIDMismatch(it proto.Item) bool {
+	for _, ri := range b.receipts.itemRows(it) {
+		if !receiptDigestMatches(it, b.receipts.rows[ri].digest) {
 			return true
 		}
 	}
 	return false
-}
-
-func (b *ReceiptBatch) occupyClient(id string) {
-	for _, ri := range b.receipts.clientRowIdx[id] {
-		b.occupied[ri] = true
-	}
-}
-
-func (b *ReceiptBatch) occupyItem(id string) {
-	for _, ri := range b.receipts.itemRowIdx[canonicalItemID(id)] {
-		b.occupied[ri] = true
-	}
 }
 
 // Resolve builds the whole-batch bipartite edges and accepts only unique one-to-one pairings. A candidate touching

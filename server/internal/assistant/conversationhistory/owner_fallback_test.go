@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistantshare"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -491,7 +492,7 @@ func TestReadMessagesNaturalEndHasNilNextSeq(t *testing.T) {
 		{"mac", "sess-1"}: {fallbackReceipt(t, "app-uuid-1", fallbackText, created)},
 	}}
 	items := []proto.Item{fallbackItem(1, created.Add(time.Minute), fallbackText)}
-	call := func(_ context.Context, _, method string, _ map[string]any, out any) error {
+	call := func(_ context.Context, _, method string, _ any, out any) error {
 		if method != assistantwire.DeviceSessionItems {
 			t.Fatalf("unexpected method %s", method)
 		}
@@ -574,7 +575,7 @@ func TestReadMessagesLimitObservesRestOfPageForAmbiguity(t *testing.T) {
 		fallbackItem(1, created.Add(time.Minute), fallbackText),
 		fallbackItem(2, created.Add(2*time.Minute), fallbackText),
 	}
-	call := func(_ context.Context, _, method string, params map[string]any, out any) error {
+	call := func(_ context.Context, _, method string, params any, out any) error {
 		if method != assistantwire.DeviceSessionItems {
 			t.Fatalf("unexpected method %s", method)
 		}
@@ -582,7 +583,7 @@ func TestReadMessagesLimitObservesRestOfPageForAmbiguity(t *testing.T) {
 			Items     []proto.Item `json:"items"`
 			MoreAfter bool         `json:"more_after"`
 		})
-		after := params["after_seq"].(int)
+		after := params.(map[string]any)["after_seq"].(int)
 		for _, it := range items {
 			if it.Seq > after {
 				res.Items = append(res.Items, it)
@@ -619,7 +620,7 @@ func TestReadMessagesBackfilledItemIDAcrossSegmentProjection(t *testing.T) {
 	}}
 	it := fallbackItem(1, created.Add(2*time.Hour), fallbackText)
 	it.ID = "segment:seg-2:line-seg#0"
-	call := func(_ context.Context, _, _ string, _ map[string]any, out any) error {
+	call := func(_ context.Context, _, _ string, _ any, out any) error {
 		res := out.(*struct {
 			Items     []proto.Item `json:"items"`
 			MoreAfter bool         `json:"more_after"`
@@ -634,5 +635,134 @@ func TestReadMessagesBackfilledItemIDAcrossSegmentProjection(t *testing.T) {
 	}
 	if len(res.Messages) != 1 || res.Messages[0].Origin != assistantwire.AssistantMessageOriginHumanDirect {
 		t.Fatalf("segment item messages = %+v, want human_direct", res.Messages)
+	}
+}
+
+// TestReadMessagesSegmentStemScoping keeps same-named physical stems in different logical segments from shadowing
+// each other: the projected segment prefix selects the receipt row scope.
+func TestReadMessagesSegmentStemScoping(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	mk := func(client, text, itemID string) db.AssistantShareReceipt {
+		r := fallbackReceipt(t, client, text, created)
+		r.ItemID = itemID
+		return r
+	}
+	store := &fakeOwnerReceiptStore{rows: map[[2]string][]db.AssistantShareReceipt{
+		{"mac", "seg1"}: {mk("app-seg1", "Segment one note.", "line-shared")},
+		{"mac", "seg2"}: {mk("app-seg2", "Segment two note.", "line-shared")},
+	}}
+	lc := &db.LogicalConversation{
+		MachineID: "mac", SessionID: "root",
+		Segments: []logwire.Segment{
+			{ID: "seg1", Ordinal: 1, MachineID: "mac", SessionID: "seg1"},
+			{ID: "seg2", Ordinal: 2, MachineID: "mac", SessionID: "seg2"},
+		},
+	}
+	items := []proto.Item{
+		{Seq: 1, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText, ID: "line-shared#0", Text: "Segment one note."},
+		{Seq: 2, TS: created.Add(2 * time.Minute), Role: "user", Kind: proto.KindText, ID: "segment:seg2:line-shared#0", Text: "Segment two note."},
+	}
+	call := func(_ context.Context, _, _ string, _ any, out any) error {
+		res := out.(*struct {
+			Items     []proto.Item `json:"items"`
+			MoreAfter bool         `json:"more_after"`
+		})
+		res.Items = items
+		return nil
+	}
+	opts := conversationhistory.NewOptions(true, []string{"mac"}, func(m string) string { return m }, call, time.Now).
+		Logical(func(_, _ string) (*db.LogicalConversation, error) { return lc, nil }, nil)
+	res, err := opts.ReadMessages(context.Background(), store, proto.Session{MachineID: "mac", SessionID: "root"}, 0, time.Time{}, time.Time{}, 20, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Messages) != 2 {
+		t.Fatalf("messages = %d, want 2", len(res.Messages))
+	}
+	for i, msg := range res.Messages {
+		if msg.Origin != assistantwire.AssistantMessageOriginHumanDirect {
+			t.Fatalf("message %d (%q) origin=%q, want human_direct", i, msg.Text, msg.Origin)
+		}
+	}
+}
+
+// TestBotmuxSegmentItemCannotClaimAppReceiptByStem verifies channel isolation on the echoed item-id path: a group
+// sender's Botmux item in a later segment must not be promoted through an app receipt that shares the stem.
+func TestBotmuxSegmentItemCannotClaimAppReceiptByStem(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	app := fallbackReceipt(t, "app-seg2", "Group phrase.", created)
+	app.ItemID = "line-group"
+	store := &fakeOwnerReceiptStore{rows: map[[2]string][]db.AssistantShareReceipt{
+		{"mac", "seg2"}: {app},
+	}}
+	lc := &db.LogicalConversation{
+		MachineID: "mac", SessionID: "root",
+		Segments: []logwire.Segment{
+			{ID: "seg1", Ordinal: 1, MachineID: "mac", SessionID: "seg1"},
+			{ID: "seg2", Ordinal: 2, MachineID: "mac", SessionID: "seg2"},
+		},
+	}
+	it := proto.Item{
+		Seq: 1, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText,
+		ID: "segment:seg2:line-group#0", Text: "Group phrase.",
+		Botmux: &proto.Botmux{Kind: proto.BotmuxMessage, SenderType: proto.BotmuxSenderUser},
+	}
+	call := func(_ context.Context, _, _ string, _ any, out any) error {
+		res := out.(*struct {
+			Items     []proto.Item `json:"items"`
+			MoreAfter bool         `json:"more_after"`
+		})
+		res.Items = []proto.Item{it}
+		return nil
+	}
+	opts := conversationhistory.NewOptions(true, []string{"mac"}, func(m string) string { return m }, call, time.Now).
+		Logical(func(_, _ string) (*db.LogicalConversation, error) { return lc, nil }, nil)
+	res, err := opts.ReadMessages(context.Background(), store, proto.Session{MachineID: "mac", SessionID: "root"}, 0, time.Time{}, time.Time{}, 20, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Messages) != 1 {
+		t.Fatalf("messages = %d, want 1", len(res.Messages))
+	}
+	if res.Messages[0].Origin != assistantwire.AssistantMessageOriginChannelHuman {
+		t.Fatalf("origin = %q, want channel_human (not promoted to an app receipt)", res.Messages[0].Origin)
+	}
+}
+
+// TestReadMessagesLimitReachedBeforeUntilKeepsCursor ensures that when the output limit is reached mid-page and a
+// later item hits the until boundary, the unemitted in-range items are not silently dropped: NextSeq points at the
+// last emitted seq so the next read fetches them.
+func TestReadMessagesLimitReachedBeforeUntilKeepsCursor(t *testing.T) {
+	base := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	items := []proto.Item{
+		fallbackItem(1, base.Add(time.Minute), "First owner note."),
+		fallbackItem(2, base.Add(2*time.Minute), "Second owner note."),
+		fallbackItem(3, base.Add(3*time.Minute), "Out-of-range note."),
+	}
+	call := func(_ context.Context, _, _ string, params any, out any) error {
+		after := params.(map[string]any)["after_seq"].(int)
+		res := out.(*struct {
+			Items     []proto.Item `json:"items"`
+			MoreAfter bool         `json:"more_after"`
+		})
+		for _, it := range items {
+			if it.Seq > after {
+				res.Items = append(res.Items, it)
+			}
+		}
+		res.MoreAfter = true
+		return nil
+	}
+	opts := conversationhistory.NewOptions(true, []string{"mac"}, func(m string) string { return m }, call, time.Now)
+	until := base.Add(3 * time.Minute)
+	res, err := opts.ReadMessages(context.Background(), nil, proto.Session{MachineID: "mac", SessionID: "sess-1"}, 0, time.Time{}, until, 1, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Messages) != 1 || res.Messages[0].Seq != 1 {
+		t.Fatalf("messages = %+v, want only seq 1", res.Messages)
+	}
+	if res.NextSeq == nil || *res.NextSeq != 1 {
+		t.Fatalf("NextSeq = %v, want 1 so seq 2 is fetched after the until boundary scan", res.NextSeq)
 	}
 }

@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantshare"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -34,7 +35,6 @@ type OwnerReceiptStore interface {
 // conversation read. It performs no locking or write side effects and fails closed when empty or unmatched.
 type OwnerReceipts struct {
 	byClientMsgID   map[string]string // client_msg_id -> content_digest
-	byItemID        map[string]string // item_id -> content_digest
 	textByClientMsg map[string]string // client_msg_id -> original owner-typed text
 	firstTurnDigest string
 	firstTurnText   string
@@ -43,14 +43,16 @@ type OwnerReceipts struct {
 	// digest-and-time-window claims without mutating this lookup. The maps above keep their exact-match semantics.
 	rows          []ownerReceiptRow
 	clientRowIdx  map[string][]int // client_msg_id -> row indexes
-	itemRowIdx    map[string][]int // item_id -> row indexes
+	itemRowIdx    map[string][]int // canonical item stem -> row indexes
 	firstTurnRows []int
 }
 
-// ownerReceiptRow is one durable receipt as the fallback matcher needs it.
+// ownerReceiptRow is one durable receipt as the fallback matcher needs it. segmentID is the logical segment the
+// receipt's (machine, session) pair belongs to; "" for the first segment, a direct session and machine aliases.
 type ownerReceiptRow struct {
 	clientMsgID string
 	itemID      string
+	segmentID   string
 	digest      string
 	createdAt   time.Time
 }
@@ -58,15 +60,26 @@ type ownerReceiptRow struct {
 // NewOwnerReceipts builds an immutable OwnerReceipts lookup from persisted receipt rows.
 // The reserved FirstTurnReceiptKey is kept separate from client_msg_id matching so callers cannot spoof it.
 func NewOwnerReceipts(rows []db.AssistantShareReceipt) OwnerReceipts {
+	return newOwnerReceipts(rows, nil)
+}
+
+// newOwnerReceipts tags each row with the logical segment its (machine, session) pair belongs to. pairSeg is nil for
+// direct callers and tests, where every row is the first segment/direct scope ("").
+func newOwnerReceipts(rows []db.AssistantShareReceipt, pairSeg map[[2]string]string) OwnerReceipts {
 	if len(rows) == 0 {
 		return OwnerReceipts{}
 	}
 	var out OwnerReceipts
 	for _, r := range rows {
 		idx := len(out.rows)
+		segID := ""
+		if pairSeg != nil {
+			segID = pairSeg[[2]string{r.MachineID, r.SessionID}]
+		}
 		out.rows = append(out.rows, ownerReceiptRow{
 			clientMsgID: r.ClientMsgID,
 			itemID:      r.ItemID,
+			segmentID:   segID,
 			digest:      r.ContentDigest,
 			createdAt:   r.CreatedAt,
 		})
@@ -96,12 +109,6 @@ func NewOwnerReceipts(rows []db.AssistantShareReceipt) OwnerReceipts {
 			}
 		}
 		if key := canonicalItemID(r.ItemID); key != "" {
-			if out.byItemID == nil {
-				out.byItemID = map[string]string{}
-			}
-			if _, exists := out.byItemID[key]; !exists {
-				out.byItemID[key] = r.ContentDigest
-			}
 			if out.itemRowIdx == nil {
 				out.itemRowIdx = map[string][]int{}
 			}
@@ -109,6 +116,57 @@ func NewOwnerReceipts(rows []db.AssistantShareReceipt) OwnerReceipts {
 		}
 	}
 	return out
+}
+
+// itemRows returns receipt row indexes whose stored stem matches it.ID and whose logical segment scope matches the
+// segment prefix on the projected id ("" for the first segment/direct session). A flat single-value map would let
+// the first segment's same-named stem shadow a later segment's receipt; row plus scope keeps them separate.
+func (r OwnerReceipts) itemRows(it proto.Item) []int {
+	segID := ""
+	if seg, _, ok := proto.ParseSegmentItemID(it.ID); ok {
+		segID = seg
+	}
+	stem := canonicalItemID(it.ID)
+	var out []int
+	for _, ri := range r.itemRowIdx[stem] {
+		if r.rows[ri].segmentID == segID {
+			out = append(out, ri)
+		}
+	}
+	return out
+}
+
+// clientRows returns the receipt rows for a client_msg_id.
+func (r OwnerReceipts) clientRows(clientMsgID string) []int {
+	return r.clientRowIdx[clientMsgID]
+}
+
+// matchRows verifies digest for rows. When strict it requires a complete text and exact digest; otherwise a receipt
+// with an empty digest (legacy row) is accepted. channelOnly restricts to channel-connector client ids.
+func matchRows(it proto.Item, rows []int, strict, channelOnly bool, r OwnerReceipts) []int {
+	var matched []int
+	for _, ri := range rows {
+		row := r.rows[ri]
+		if channelOnly && !channel.ExternalClientMsgID(row.clientMsgID) {
+			continue
+		}
+		ok := strictReceiptDigestMatches(it, row.digest)
+		if !strict {
+			ok = receiptDigestMatches(it, row.digest)
+		}
+		if ok {
+			matched = append(matched, ri)
+		}
+	}
+	return matched
+}
+
+func (r OwnerReceipts) clientMatchRows(it proto.Item, strict, channelOnly bool) []int {
+	return matchRows(it, r.clientRows(it.ClientMsgID), strict, channelOnly, r)
+}
+
+func (r OwnerReceipts) itemMatchRows(it proto.Item, strict, channelOnly bool) []int {
+	return matchRows(it, r.itemRows(it), strict, channelOnly, r)
 }
 
 // OwnerText returns the persisted original owner text for clientMsgID. The reserved first-turn key is accepted only
@@ -134,40 +192,56 @@ func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, sess
 	}
 	type key struct{ machine, session string }
 	seen := map[key]bool{}
+	pairSeg := map[key]string{}
 	var rows []db.AssistantShareReceipt
-	add := func(m, sid string) {
-		if m == "" || sid == "" || seen[key{m, sid}] {
+	add := func(m, sid, segID string) {
+		if m == "" || sid == "" {
 			return
 		}
-		seen[key{m, sid}] = true
+		k := key{m, sid}
+		// The first segment and the logical root carry no "segment:" prefix; keep their scope "". A later segment
+		// contributes its id only when no first-segment/root scope was recorded for the same pair.
+		if segID != "" {
+			if cur, ok := pairSeg[k]; !ok || cur == "" {
+				pairSeg[k] = segID
+			}
+		}
+		if seen[k] {
+			return
+		}
+		seen[k] = true
 		got, err := rs.AssistantShareReceipts(ctx, m, sid)
 		if err != nil {
 			return
 		}
 		rows = append(rows, got...)
 	}
-	add(machine, session)
+	add(machine, session, "")
 	if o.sameMachine != nil {
 		for _, m := range o.machines {
 			if m != "" && o.sameMachine(m, machine) {
-				add(m, session)
+				add(m, session, "")
 			}
+		}
+	}
+	addLogical := func(lc *db.LogicalConversation) {
+		add(lc.MachineID, lc.SessionID, "")
+		for _, seg := range lc.Segments {
+			segID := ""
+			if seg.Ordinal > 1 {
+				segID = seg.ID
+			}
+			add(seg.MachineID, seg.SessionID, segID)
 		}
 	}
 	if o.logical != nil {
 		if lc, err := o.logical(machine, session); err == nil && lc != nil {
-			add(lc.MachineID, lc.SessionID)
-			for _, seg := range lc.Segments {
-				add(seg.MachineID, seg.SessionID)
-			}
+			addLogical(lc)
 		} else if lc, err := o.resolveLogicalRoot(session); err == nil && lc != nil {
-			add(lc.MachineID, lc.SessionID)
-			for _, seg := range lc.Segments {
-				add(seg.MachineID, seg.SessionID)
-			}
+			addLogical(lc)
 		}
 	}
-	return NewOwnerReceipts(rows)
+	return newOwnerReceipts(rows, pairSeg)
 }
 
 // Matches reports whether it is corroborated by a durable write-once owner receipt.
@@ -177,14 +251,12 @@ func (r OwnerReceipts) Matches(it proto.Item, allowFirstTurn bool) bool {
 		return false
 	}
 	if it.ClientMsgID != "" && it.ClientMsgID != assistantshare.FirstTurnReceiptKey {
-		if digest, ok := r.byClientMsgID[it.ClientMsgID]; ok {
-			return receiptDigestMatches(it, digest)
+		if len(r.clientMatchRows(it, false, false)) > 0 {
+			return true
 		}
 	}
-	if key := canonicalItemID(it.ID); key != "" {
-		if digest, ok := r.byItemID[key]; ok {
-			return receiptDigestMatches(it, digest)
-		}
+	if len(r.itemMatchRows(it, false, false)) > 0 {
+		return true
 	}
 	if allowFirstTurn && it.ClientMsgID == "" && r.hasFirstTurn {
 		return strictReceiptDigestMatches(it, r.firstTurnDigest)
@@ -192,20 +264,19 @@ func (r OwnerReceipts) Matches(it proto.Item, allowFirstTurn bool) bool {
 	return false
 }
 
-// ChannelMatch reports an exact, complete receipt for a Botmux/channel-wrapped item, by its channel client id or
-// the transcript line id echoed after the fact. It never uses the lenient digest shortcut or a time window.
+// ChannelMatch reports an exact, complete channel receipt for a Botmux/channel-wrapped item, by its channel client id
+// or the transcript line id echoed after the fact. Both paths enforce channel provenance so a group sender cannot match
+// an app receipt; it never uses the lenient digest shortcut or a time window.
 func (r OwnerReceipts) ChannelMatch(it proto.Item) bool {
-	if it.ClientMsgID != "" {
-		if digest, ok := r.byClientMsgID[it.ClientMsgID]; ok && strictReceiptDigestMatches(it, digest) {
-			return true
-		}
-	}
-	if key := canonicalItemID(it.ID); key != "" {
-		if digest, ok := r.byItemID[key]; ok && strictReceiptDigestMatches(it, digest) {
-			return true
-		}
-	}
-	return false
+	return len(r.clientMatchRows(it, true, true)) > 0 || len(r.itemMatchRows(it, true, true)) > 0
+}
+
+// channelMatchRows returns the verified channel-only receipt rows for a Botmux item.
+func (r OwnerReceipts) channelMatchRows(it proto.Item) []int {
+	var out []int
+	out = append(out, r.clientMatchRows(it, true, true)...)
+	out = append(out, r.itemMatchRows(it, true, true)...)
+	return out
 }
 
 func strictReceiptDigestMatches(it proto.Item, wantDigest string) bool {
@@ -282,7 +353,15 @@ func (o Options) ReadMessages(
 				}
 			}
 			if !until.IsZero() && !it.TS.IsZero() && !it.TS.Before(until) {
-				return flush(), nil // in time order: nothing more in range
+				result := flush()
+				// If the output limit was already reached earlier in this page, unemitted in-range items remain
+				// between the last emitted seq and this until boundary; keep a cursor so the next read fetches them
+				// instead of treating the time boundary as the end of the whole conversation.
+				if len(pending) == limit {
+					next := lastEmittedSeq
+					result.NextSeq = &next
+				}
+				return result, nil
 			}
 			inSince := since.IsZero() || !it.TS.Before(since)
 			// Observe every item of the page even after the output limit: the batch ambiguity decision must see

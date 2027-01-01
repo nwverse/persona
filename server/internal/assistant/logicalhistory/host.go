@@ -184,11 +184,12 @@ type Component struct {
 	replyMarks          replyMarkBook
 	contexts            contextbudget.Book // each conversation's last assistant.context answer
 	events              eventQueue
+	backfillSlots       chan struct{} // bounded concurrent session.echo receipt item_id writes
 }
 
 // New is logical history on h with empty books; write/switch ports are injected per domain via With*Services options.
 func New(h Host, opts ...Option) *Component {
-	c := &Component{host: h}
+	c := &Component{host: h, backfillSlots: make(chan struct{}, 4)}
 	for _, opt := range opts {
 		opt(c)
 	}
