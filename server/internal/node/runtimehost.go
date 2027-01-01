@@ -985,7 +985,7 @@ func (rh *RuntimeHost) event(h *runtimeowner.Conn, event string, params json.Raw
 				p.PIDs = nil
 			}
 			rh.reg.SetAssistantPIDs(h, p.PIDs, func(id string) bool {
-				return n != nil && (!n.recordsLoaded() || n.assistantCallers().RuntimeWorkerBoundToSession(h, id))
+				return n != nil && (!n.RecordsLoaded() || n.assistantCallers().RuntimeWorkerBoundToSession(h, id))
 			})
 			if p.WriteSandboxed != nil || p.WriteProfiles != nil {
 				var snapshot execpolicy.Snapshot

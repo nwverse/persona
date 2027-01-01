@@ -12,7 +12,7 @@ import { inboxForwardFallback } from "../../lib/message-source";
 import type { ChatLine } from "../../lib/turns";
 import { cx } from "../../ui/atoms";
 import { rowLoading } from "../../ui/row-loading";
-import { isRoutineSupervisionRound } from "../chat/background-round-summary";
+import { isRoutineSupervisionRound } from "../chat/routine-supervision";
 import type { HandoffHoverData } from "./HandoffHoverCard";
 
 // The action and its strings load only for a task that has a report.

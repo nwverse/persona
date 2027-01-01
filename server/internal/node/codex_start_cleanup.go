@@ -188,7 +188,7 @@ type failedCodexStart struct {
 }
 
 func (f failedCodexStart) Drop() {
-	f.n.readonlyReports.Make().RevokeSession(f.session) // before the row goes: no moment with a grant and no session
+	f.n.reportGrants.Make().RevokeSession(f.session) // before the row goes: no moment with a grant and no session
 	f.n.panes.RemoveAgentIfPane(f.session, f.created.Pane.String())
 }
 

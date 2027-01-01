@@ -23,7 +23,9 @@ type timelineBatchRecorder struct {
 	change   bool
 }
 
-func (h *timelineBatchRecorder) TimelineImportancePurposeModel() *ai.Client {
+func (h *timelineBatchRecorder) TimelineModels() TimelineModels { return h }
+
+func (h *timelineBatchRecorder) PurposeModel(string) *ai.Client {
 	return ai.NewRun(ai.Config{}, func(ctx context.Context, r ai.Request) (ai.Reply, error) {
 		h.requests = append(h.requests, r.Messages[0].Content)
 		if h.change {

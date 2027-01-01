@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
@@ -174,7 +175,7 @@ func (s *Service) directionsSync(ctx context.Context) {
 		// Routing may fall back to the manager. Never record a deleted location as this
 		// direction's host: a later reconciliation would mistake that guess for deletion proof.
 		if len(deleted) != 0 && slices.ContainsFunc(s.PhysicalAliases(host), func(alias string) bool {
-			row, ok := lookupRuntimeListID(deleted, alias, id)
+			row, ok := archiveread.LookupRuntimeListID(deleted, alias, id)
 			return ok && !row.Hidden
 		}) {
 			continue

@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -196,8 +197,8 @@ func TestRestartStillMarksAnAgentThatStopped(t *testing.T) {
 	n, f, _ := restartedNode(t)
 	n.boot.node = n.boot.node.Add(-30 * time.Second)
 	mustNoErr(t, os.Chtimes(f.sock, n.boot.node, n.boot.node))
-	n.observeReplay(sockRequest{Pane: restartPane}, hookInput{SessionID: sidA, HookEventName: "UserPromptSubmit"}, n.boot.node.Add(-time.Minute))
-	n.bindPaneSeen(restartPane, sidB, time.Now)
+	n.flow.Observation(n, n, bashGate{n}).Replay(sockRequest{Pane: restartPane}, hookwire.Input{SessionID: sidA, HookEventName: "UserPromptSubmit"}, n.boot.node.Add(-time.Minute))
+	n.BindPaneSeen(restartPane, sidB, time.Now)
 	herdrSilent(f)
 	notInterrupted(t, n, listSessions(t, n), "before herdr answered")
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))

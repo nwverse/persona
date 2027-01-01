@@ -11,4 +11,8 @@ object RustCoreProjections {
     fun sideFold(input: String): String = NativeBridge.projectSideFold(input)
     fun cardActions(input: String): String = NativeBridge.projectCardActions(input)
     fun modelNames(input: String): String = NativeBridge.projectModelNames(input)
+    fun countsViews(input: String): String = NativeBridge.projectCountsViews(input)
+    fun toolNames(input: String): String = NativeBridge.projectToolNames(input)
+    fun linkRouting(input: String): String = NativeBridge.projectLinkRouting(input)
+    fun permissionTitle(input: String): String = NativeBridge.projectPermissionTitle(input)
 }

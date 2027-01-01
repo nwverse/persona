@@ -24,6 +24,7 @@ import (
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -142,7 +143,7 @@ func (n *Node) claudeGatewayDefaultMode(ctx context.Context, launcher, cwd, conf
 // claudeSettingsDefaultMode reads permissions.defaultMode from the settings a Claude Code started with args takes.
 func (n *Node) claudeSettingsDefaultMode(args []string, cwd, configDir string) string {
 	return claude.SettingsDefaultMode(claudeManagedSettingsFiles(),
-		[][]string{claudeManagedSettingsDirs, claudeLinuxManagedSettingsDirs}, args, cwd, configDir, n.home)
+		[][]string{secgate.ClaudeManagedSettingsDirs, secgate.ClaudeLinuxManagedSettingsDirs}, args, cwd, configDir, n.home)
 }
 func (n *Node) setAutoDegraded(id string, degraded bool) {
 	if id == "" {
@@ -300,7 +301,7 @@ func (n *Node) conversationEditBlocked(id string, p *nodeassistant.Process) bool
 		return true
 	}
 	n.mu.Lock()
-	blocked := n.hookFlights.active(id) || n.processes.Recoveries().Of(id) != nil
+	blocked := n.flow.InFlight(id) || n.processes.Recoveries().Of(id) != nil
 	n.mu.Unlock()
 	if blocked || p == nil {
 		return blocked
@@ -814,7 +815,7 @@ func (n *Node) updateTerminalModes(ctx context.Context, e *modesEdit) error {
 		}
 		n.state.PreservePlanThen(id, prevMode, mode)
 		n.noteModes(id, mode, "")
-		n.followClaudeResumeMode(id, mode, true) // a herdr restore resumes it in the owner's pick (#18250)
+		n.FollowClaudeResumeMode(id, mode, true) // a herdr restore resumes it in the owner's pick (#18250)
 	}
 	if effort != "" {
 		if e.queued != nil {
@@ -967,7 +968,7 @@ func (n *Node) saveStoppedClaudeSettings(ctx context.Context, id, model, mode, e
 		n.mu.Unlock()
 	}
 	if mode != "" && had {
-		n.followClaudeResumeMode(id, mode, true)
+		n.FollowClaudeResumeMode(id, mode, true)
 	}
 	forgetOfflineScan()
 	n.notifySessions()

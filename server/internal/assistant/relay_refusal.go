@@ -18,7 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	"github.com/nwverse/persona/server/internal/assistant/undeliveredbg"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -35,10 +34,6 @@ func sendNotTaken(err error) bool {
 	err = supervisequeue.WithWriterRefusal(err)
 	code, _ := supervisequeue.ErrorCode(err)
 	return supervisequeue.SendNotTaken(err, relayFailureOf(err), code, CodeMachineOffline)
-}
-
-func viewActionRetryable(lang i18n.Lang, err error) (bool, string) {
-	return undeliveredbg.ViewActionRetryable(lang, err, ErrNoDevice, supervisequeue.ErrorCode, logicalSwitchingReason, CodeMachineOffline, time.Now().UTC())
 }
 
 // refusedForGood: the relay send failed with err, and the conversation will never take the message.

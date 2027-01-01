@@ -210,20 +210,18 @@ func archiveRequest(s *Service, mid, sid, role string, archived bool) *httptest.
 	r := httptest.NewRequest(http.MethodPost, "/", nil)
 	r.SetPathValue("sid", sid)
 	r.Header.Set(RoleHeader, role)
-	s.setAgentSessionArchive(w, r, mid, archived)
+	s.archives().SetHTTP(w, r, mid, archived)
 	return w
 }
 
 func archiveRows(t *testing.T, s *Service) []proto.Session {
 	t.Helper()
 	w := httptest.NewRecorder()
-	s.listArchivedSessions(w, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/archived", nil))
+	s.archives().ListHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/sessions/archived", nil))
 	if w.Code != http.StatusOK {
 		t.Fatalf("archives: %d %s", w.Code, w.Body)
 	}
-	var body struct {
-		Sessions []proto.Session `json:"sessions"`
-	}
+	var body assistantwire.FleetArchived
 	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}

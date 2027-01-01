@@ -10,6 +10,7 @@ import (
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
@@ -96,8 +97,8 @@ func (n *Node) fillSkillBranch(ctx context.Context, in localext.SkillRequest, f 
 		f.ProfileDir = n.profiles().ConfigDir(target.Launcher, selected)
 		f.OwnSettings = n.launcherConfig(ctx).LauncherOwnSettings(ctx, target.Launcher)
 		f.ManagedPaths = localext.NewManagedSettingsPaths(
-			claudeManagedSettings, claudeManagedSettingsDirs,
-			claudeLinuxManagedSettings, claudeLinuxManagedSettingsDirs)
+			secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs,
+			secgate.ClaudeLinuxManagedSettings, secgate.ClaudeLinuxManagedSettingsDirs)
 		f.UserOverrides = n.profiles().UserSkillsOff(f.ProfileDir, in.Cwd)
 	} else if f.AgentError == nil && plan.Codex {
 		n.fillCodexSkillFacts(in.SessionID, in.Cwd, target.Launcher, &f)

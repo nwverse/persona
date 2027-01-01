@@ -324,8 +324,8 @@ func TestPersonaClaudeIsNotResumedBare(t *testing.T) {
 	}
 
 	f.reset()
-	n.resumeOnSessionStart("w1:p2", startID) // the same session: already said
-	n.resumeOnSessionStart("w1:p9", sidB)    // a pane Persona did not start
+	n.ResumeOnSessionStart("w1:p2", startID) // the same session: already said
+	n.ResumeOnSessionStart("w1:p9", sidB)    // a pane Persona did not start
 	waitWithin(t, time.Second, "the unchanged resume state", func() bool {
 		started, _ := n.launches.Of("w1:p2")
 		_, other := n.launches.Of("w1:p9")
@@ -333,7 +333,7 @@ func TestPersonaClaudeIsNotResumedBare(t *testing.T) {
 	})
 	assertTrace(t, f.trace(), nil)
 
-	n.resumeOnSessionStart("w1:p2", sidB) // /clear: a new session in the same pane
+	n.ResumeOnSessionStart("w1:p2", sidB) // /clear: a new session in the same pane
 	waitCalls(t, f, "pane.report_agent_session", 1)
 	moved := resumeHeld("w1:p2", sidB, cmd(sidB))
 	assertTrace(t, f.trace(), moved[:])

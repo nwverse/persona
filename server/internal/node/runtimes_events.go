@@ -173,7 +173,7 @@ func (n *Node) runtimeEvent(h *runtimeowner.Conn, event string, params json.RawM
 		n.runtimeLiveEvent(h, params)
 	case "interaction.cancel":
 		if n.peer != nil {
-			_ = n.peer.Notify("interaction.cancel", n.activeAskTable().CancelNotice(params))
+			_ = n.peer.Notify("interaction.cancel", n.flow.Asks().CancelNotice(params))
 		}
 	}
 }
@@ -416,7 +416,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeowner.Conn, params json
 		}
 	}
 	res, ok, err := n.ask(ctx, ix)
-	if errors.Is(err, errNodeGone) {
+	if errors.Is(err, hooks.ErrDisconnected) {
 		return nil, &rpc.Error{Message: "node going away", Code: "node_gone"}
 	}
 	if err != nil {
@@ -544,14 +544,14 @@ func (n *Node) applyAgyPlanApprovedMode(h *runtimeowner.Conn, id string, pending
 }
 
 func (n *Node) runtimeBoundaryDecision(ctx context.Context, ix proto.Interaction, sid, cwd, stCwd string) (proto.Resolution, bool) {
-	return runtimeextras.BoundaryDecision(ctx, n.sessionBoundaryConstraints(sid), n.home, stCwd, cwd, ix,
-		n.dispatchReadonlyClassifier(ctx, sid, func() string { return stCwd }), n.workRoots.StateAndWorkDirs(n.home, n.dir)...)
+	return runtimeextras.BoundaryDecision(ctx, n.SessionBoundaryConstraints(sid), n.home, stCwd, cwd, ix,
+		n.commandGate().ReadonlyClassifier(ctx, sid, func() string { return stCwd }), n.workRoots.StateAndWorkDirs(n.home, n.dir)...)
 }
 
 func (n *Node) runtimeDispatchReadonlyDecision(ctx context.Context, ix proto.Interaction, sid, cwd, stCwd string, osSandboxed bool) (proto.Resolution, error) {
 	return runtimeextras.DispatchReadonlyDecision(ctx, ix, cwd,
 		n.workRoots.StateAndWorkDirs(n.home, n.dir), osSandboxed,
-		n.dispatchReadonlyClassifier(ctx, sid, func() string { return stCwd }))
+		n.commandGate().ReadonlyClassifier(ctx, sid, func() string { return stCwd }))
 }
 
 // runtimeAssistantCommandGate runs a local assistant_environment runtime's Bash command through Persona's shared
@@ -584,7 +584,7 @@ func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interac
 	call, _, original, editable := n.commandGate().EditableCall(cfg, command, gateCwd)
 	gateIx.EditableText = runtimeextras.GateEditableText(editable, original)
 	out, err := n.commandGate().Evaluate(ctx, session, gateCwd, command, gateIx)
-	if errors.Is(err, errNodeGone) {
+	if errors.Is(err, hooks.ErrDisconnected) {
 		return nil, true, &rpc.Error{Message: "node going away", Code: "node_gone"}
 	}
 	if err != nil {

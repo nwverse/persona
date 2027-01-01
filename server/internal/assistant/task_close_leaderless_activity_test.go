@@ -4,6 +4,7 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"reflect"
 	"strings"
 	"sync"
@@ -87,7 +88,7 @@ func TestLeaderlessCancellationLateOwnerActivityCommitsNothing(t *testing.T) {
 			setTaskViewer(t, s, agent.MachineID, agent.SessionID, false)
 			old := time.Now().Add(-time.Hour)
 			s.taskActivity.mu.Lock()
-			s.taskActivity.times[runtimeListID(agent.MachineID, agent.SessionID)] = old
+			s.taskActivity.times[archiveread.RuntimeListID(agent.MachineID, agent.SessionID)] = old
 			s.taskActivity.mu.Unlock()
 			if cur, cancelled := s.rehomeWorker(ctx, after); !cancelled || cur.DoneAt == nil || !cur.Cancelled() {
 				t.Fatalf("the cancellation could not retry after inactivity: %+v %v", cur, cancelled)

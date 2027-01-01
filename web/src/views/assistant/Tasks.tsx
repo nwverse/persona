@@ -21,7 +21,6 @@ import {
   answeredItems,
   cardFiled,
   cardSent,
-  dayLabel,
   field,
   feedNotice,
   getFeedState,
@@ -1075,8 +1074,6 @@ export const RouteChip = memo(function RouteChip({ conversation }: { conversatio
   );
 });
 
-export function DayLine({ date }: { date: Date }) {
-  return <div className="py-1 text-center text-label text-ink-3">{dayLabel(date)}</div>;
-}
+export { DayLine } from "../chat/DayLine";
 
 export { TaskMark, place };

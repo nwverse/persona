@@ -28,7 +28,7 @@ type agentSwitchHost struct{ s *Service }
 
 var _ agentswitch.Host = agentSwitchHost{}
 
-func (h agentSwitchHost) Store() Store                    { return h.s.archiveStore() }
+func (h agentSwitchHost) Store() Store                    { return h.s.store() }
 func (h agentSwitchHost) Logf(format string, args ...any) { h.s.logf(format, args...) }
 func (h agentSwitchHost) Call(ctx context.Context, device, method string, params, out any) error {
 	return h.s.call(ctx, device, method, params, out)
