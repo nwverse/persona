@@ -16,7 +16,7 @@ class PersonRefsTest {
             PersonRefs.parsePersonaPersonHref("  PERSONA://PERSON/GitHub/alice-dev "),
         )
         assertEquals(
-            PersonCandidate(query = "u_99", source = null),
+            PersonCandidate(query = "persona://person/u_99", source = null),
             PersonRefs.parsePersonaPersonHref("persona://person/u_99"),
         )
         assertEquals(
@@ -40,29 +40,32 @@ class PersonRefsTest {
             PersonRefs.codePersonCandidate("persona://person/lark/u_42"),
         )
         assertEquals(
+            PersonCandidate("persona://person/octocat", null),
+            PersonRefs.codePersonCandidate("persona://person/octocat"),
+        )
+        // Without provider-declared prefixes, `<prefix>:<id>` shorthands stay rejected (fail closed).
+        assertNull(PersonRefs.codePersonCandidate("github:octocat"))
+        assertNull(PersonRefs.codePersonCandidate("dir:alice_chen"))
+
+        // With provider-declared prefixes (including third-party prefixes like `dir`), `<prefix>:<id>` is accepted.
+        val declared = setOf("github", "gh", "dir")
+        assertEquals(
             PersonCandidate("github:octocat", "github"),
-            PersonRefs.codePersonCandidate("github:octocat"),
+            PersonRefs.codePersonCandidate("github:octocat", declared),
         )
         assertEquals(
             PersonCandidate("gh:octo-cat", "gh"),
-            PersonRefs.codePersonCandidate("gh:octo-cat"),
+            PersonRefs.codePersonCandidate("gh:octo-cat", declared),
         )
         assertEquals(
             PersonCandidate("gh:octocat", "gh"),
-            PersonRefs.codePersonCandidate("GH:@octocat"),
+            PersonRefs.codePersonCandidate("GH:@octocat", declared),
         )
         assertEquals(
-            PersonCandidate("lark:alice_chen", "lark"),
-            PersonRefs.codePersonCandidate("lark:alice_chen"),
+            PersonCandidate("dir:alice.42", "dir"),
+            PersonRefs.codePersonCandidate("dir:alice.42", declared),
         )
-        assertEquals(
-            PersonCandidate("feishu:ou_12345", "feishu"),
-            PersonRefs.codePersonCandidate("feishu:ou_12345"),
-        )
-        assertEquals(
-            PersonCandidate("larkx:alice.42", "larkx"),
-            PersonRefs.codePersonCandidate("larkx:alice.42"),
-        )
+        assertNull(PersonRefs.codePersonCandidate("other:alice", declared))
 
         // Rejected noise: paths, multi-dot domains, file extensions, numbers, hashes, versions, constants, camel/PascalCase, stopwords, too long, key:val/host:port.
         val rejected = listOf(
@@ -112,7 +115,7 @@ class PersonRefsTest {
             "a=b",
         )
         for (token in rejected) {
-            assertNull("Expected '$token' to be rejected", PersonRefs.codePersonCandidate(token))
+            assertNull("Expected '$token' to be rejected", PersonRefs.codePersonCandidate(token, declared))
         }
     }
 
@@ -125,7 +128,7 @@ class PersonRefsTest {
 
     @Test fun extractsMarkdownCandidatesAndSkipsFencedCodeBlocks() {
         val md = """
-            Ask `morganlin`, `taylor.1024`, `github:octocat`, `lark:bob_li`, @alice_chen and [Bob](persona://person/lark/ou_bob).
+            Ask `morganlin`, `taylor.1024`, `github:octocat`, `dir:bob_li`, `unknown:charlie`, @alice_chen, [Dana](persona://person/dana) and [Bob](persona://person/lark/ou_bob).
             Also ignore `useState`, `README.md`, `MAX_RETRIES`, `deadbeef`, `a.b.c`, `12345`, `kotlin`, `localhost:8080`, `type:string`.
 
             ```kotlin
@@ -141,14 +144,15 @@ class PersonRefsTest {
             Duplicate `morganlin` and @alice_chen should be deduplicated.
         """.trimIndent()
 
-        val candidates = PersonRefs.extractMarkdownCandidates(md)
+        val candidates = PersonRefs.extractMarkdownCandidates(md, setOf("github", "dir"))
         assertEquals(
             listOf(
+                "persona://person/dana",
                 "persona://person/lark/ou_bob",
                 "morganlin",
                 "taylor.1024",
                 "github:octocat",
-                "lark:bob_li",
+                "dir:bob_li",
                 "@alice_chen",
             ),
             candidates,

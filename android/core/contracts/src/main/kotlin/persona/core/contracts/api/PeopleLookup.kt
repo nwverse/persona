@@ -175,8 +175,14 @@ interface PeopleLookupStore {
     /** Scope key for image caching (distinct across pairings/hubs). */
     val scopeKey: String
 
-    /** Monotonic revision incremented whenever cached resolution entries change or are invalidated. */
+    /** Monotonic revision incremented whenever cached resolution entries or provider prefixes change. */
     val revision: StateFlow<Long>
+
+    /** Lowercased provider-declared shorthand prefixes currently known from `/api/v1/people-lookup/state`. */
+    fun prefixes(): Set<String> = emptySet()
+
+    /** Triggers an on-demand `/api/v1/people-lookup/state` probe when the hub advertises `people_lookup`. */
+    fun prefetchState() = Unit
 
     /** Enqueues [queries] for debounced batch resolution when the hub advertises `people_lookup`. */
     fun ask(queries: Collection<String>)

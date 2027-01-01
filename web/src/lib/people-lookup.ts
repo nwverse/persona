@@ -73,6 +73,54 @@ let generation = 0;
 
 let stateCache: { value: PeopleLookupState; at: number } | null = null;
 let statePromise: Promise<PeopleLookupState> | null = null;
+let cachedPrefixesKey = "";
+let cachedPrefixes: readonly string[] = [];
+
+function prefixesFromState(st: PeopleLookupState): string[] {
+  if (!st.available || !st.providers.length) return [];
+  const set = new Set<string>();
+  for (const p of st.providers) {
+    for (const raw of p.prefixes ?? []) {
+      const prefix = raw.trim().toLowerCase();
+      if (prefix) set.add(prefix);
+    }
+  }
+  return [...set].sort();
+}
+
+function updateCachedPrefixes(st: PeopleLookupState) {
+  const next = prefixesFromState(st);
+  const nextKey = next.join(",");
+  if (nextKey !== cachedPrefixesKey) {
+    cachedPrefixesKey = nextKey;
+    cachedPrefixes = next;
+    notify();
+  }
+}
+
+/** Return the sorted provider-declared shorthand prefixes currently known from `/people-lookup/state`. */
+export function peopleLookupPrefixes(): readonly string[] {
+  return cachedPrefixes;
+}
+
+/** Subscribe to active provider-declared shorthand prefixes from `GET /api/v1/people-lookup/state`.
+ *  Probes `/people-lookup/state` on demand when `enabled` is true and the hub advertises `people_lookup`. */
+export function usePeopleLookupPrefixes(enabled: boolean): readonly string[] {
+  const key = useSyncExternalStore(
+    subscribe,
+    () => (enabled ? cachedPrefixesKey : ""),
+    () => "",
+  );
+  useEffect(() => {
+    if (!enabled || !hasPeopleLookupFeature()) return;
+    const probe = () => {
+      void ensureAvailable();
+    };
+    probe();
+    return subscribe(probe);
+  }, [enabled]);
+  return useMemo(() => (enabled && key ? cachedPrefixes : EMPTY_QUERIES), [enabled, key]);
+}
 
 function notify() {
   listeners.forEach((fn) => fn());
@@ -119,12 +167,18 @@ async function ensureAvailable(): Promise<boolean> {
           available: Boolean(res?.available),
           providers: Array.isArray(res?.providers) ? res.providers : [],
         };
-        if (gen === generation) stateCache = { value: normalized, at: Date.now() };
+        if (gen === generation) {
+          stateCache = { value: normalized, at: Date.now() };
+          updateCachedPrefixes(normalized);
+        }
         return normalized;
       })
       .catch(() => {
         const fallback: PeopleLookupState = { available: false, providers: [] };
-        if (gen === generation) stateCache = { value: fallback, at: Date.now() };
+        if (gen === generation) {
+          stateCache = { value: fallback, at: Date.now() };
+          updateCachedPrefixes(fallback);
+        }
         return fallback;
       })
       .finally(() => {
@@ -279,6 +333,8 @@ export function resetPeopleLookup() {
   asking.clear();
   stateCache = null;
   statePromise = null;
+  cachedPrefixesKey = "";
+  cachedPrefixes = [];
   notify();
 }
 

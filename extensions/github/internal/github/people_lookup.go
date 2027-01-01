@@ -61,9 +61,11 @@ func (c *Connector) syncPeopleCacheGenLocked() {
 }
 
 // ParseGitHubPersonQuery extracts an exact GitHub login candidate from a raw query
-// ("@octocat", "octocat", "github:octocat", "gh:octocat", or "persona://person/github/octocat").
+// ("@octocat", "octocat", "github:octocat", "gh:octocat", "persona://person/octocat",
+// or "persona://person/github/octocat").
 // Returns (login, explicit, ok): explicit is true when the query carries explicit person intent
-// (a GitHub source prefix or a leading "@" mention) and false for bare tokens such as "octocat".
+// (a persona://person/... URI, a GitHub source prefix, or a leading "@" mention) and false for
+// bare tokens such as "octocat".
 // Returns ("", false, false) for anything that is not a strict GitHub login.
 func ParseGitHubPersonQuery(raw string) (string, bool, bool) {
 	s := strings.TrimSpace(raw)
@@ -74,11 +76,16 @@ func ParseGitHubPersonQuery(raw string) (string, bool, bool) {
 	if _, ok := strings.CutPrefix(strings.ToLower(s), "persona://person/"); ok {
 		origRest := s[len("persona://person/"):]
 		prefix, id, hasSlash := strings.Cut(origRest, "/")
-		if !hasSlash || (strings.ToLower(prefix) != "github" && strings.ToLower(prefix) != "gh") {
-			return "", false, false
+		if hasSlash {
+			if strings.ToLower(prefix) != "github" && strings.ToLower(prefix) != "gh" {
+				return "", false, false
+			}
+			s = strings.TrimSpace(id)
+		} else {
+			// Source-less explicit persona://person/<login> links still carry explicit person intent.
+			s = strings.TrimSpace(origRest)
 		}
 		explicit = true
-		s = strings.TrimSpace(id)
 	} else if idx := strings.IndexByte(s, ':'); idx > 0 {
 		prefix := strings.ToLower(s[:idx])
 		if prefix != "github" && prefix != "gh" {

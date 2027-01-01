@@ -12,12 +12,19 @@ describe("person-refs candidate extraction", () => {
     expect(codePersonCandidate("octo-cat")).toEqual({ query: "octo-cat" });
     expect(codePersonCandidate("@octocat")).toEqual({ query: "@octocat" });
     expect(codePersonCandidate("alice.z")).toEqual({ query: "alice.z" });
-    expect(codePersonCandidate("github:octocat")).toEqual({ query: "github:octocat", source: "github" });
-    expect(codePersonCandidate("gh:octo-cat")).toEqual({ query: "gh:octo-cat", source: "gh" });
-    expect(codePersonCandidate("GH:@octocat")).toEqual({ query: "gh:octocat", source: "gh" });
-    expect(codePersonCandidate("lark:alice_chen")).toEqual({ query: "lark:alice_chen", source: "lark" });
-    expect(codePersonCandidate("feishu:ou_12345")).toEqual({ query: "feishu:ou_12345", source: "feishu" });
-    expect(codePersonCandidate("larkx:alice.42")).toEqual({ query: "larkx:alice.42", source: "larkx" });
+
+    // Without provider-declared prefixes, `<prefix>:<id>` shorthands are rejected (fail closed).
+    expect(codePersonCandidate("github:octocat")).toBeNull();
+    expect(codePersonCandidate("dir:alice_chen")).toBeNull();
+
+    // With provider-declared prefixes (including third-party prefixes like `dir`), `<prefix>:<id>` is accepted.
+    const declared = ["github", "gh", "dir"];
+    expect(codePersonCandidate("github:octocat", declared)).toEqual({ query: "github:octocat", source: "github" });
+    expect(codePersonCandidate("gh:octo-cat", declared)).toEqual({ query: "gh:octo-cat", source: "gh" });
+    expect(codePersonCandidate("GH:@octocat", declared)).toEqual({ query: "gh:octocat", source: "gh" });
+    expect(codePersonCandidate("dir:alice.42", declared)).toEqual({ query: "dir:alice.42", source: "dir" });
+    // Undeclared prefix stays rejected even when other prefixes are active.
+    expect(codePersonCandidate("other:alice", declared)).toBeNull();
 
     for (const bad of [
       "src/app.tsx",
@@ -49,11 +56,11 @@ describe("person-refs candidate extraction", () => {
       "--flag",
       "a",
     ]) {
-      expect(codePersonCandidate(bad), `expected ${bad} to be rejected`).toBeNull();
+      expect(codePersonCandidate(bad, declared), `expected ${bad} to be rejected`).toBeNull();
     }
   });
 
-  it("parses explicit persona://person/<source>/<id> and persona://person/<id> links", () => {
+  it("parses explicit persona://person/<source>/<id> and source-less persona://person/<id> links preserving intent", () => {
     expect(parsePersonaPersonHref("persona://person/github/octocat")).toEqual({
       query: "persona://person/github/octocat",
       source: "github",
@@ -63,7 +70,7 @@ describe("person-refs candidate extraction", () => {
       source: "lark",
     });
     expect(parsePersonaPersonHref("persona://person/alice_chen")).toEqual({
-      query: "alice_chen",
+      query: "persona://person/alice_chen",
       source: undefined,
     });
     expect(parsePersonaPersonHref("https://github.com/octocat")).toBeNull();
@@ -74,19 +81,20 @@ describe("person-refs candidate extraction", () => {
     expect(refs.map((r) => r.query)).toEqual(["@octocat", "@alice_chen"]);
   });
 
-  it("extracts candidates from Markdown while skipping fenced code blocks", () => {
+  it("extracts candidates from Markdown using declared prefixes while skipping fenced code blocks", () => {
     const md = [
-      "Please sync with `alice_chen`, `github:octocat`, `lark:bob_li`, @octocat, and [Carol](persona://person/lark/u_carol).",
+      "Please sync with `alice_chen`, `github:octocat`, `dir:bob_li`, `unknown:charlie`, @octocat, [Dana](persona://person/dana), and [Carol](persona://person/lark/u_carol).",
       "Ignore `src/index.ts`, `useState`, `return`, `localhost:8080`, and `type:string`.",
       "```ts",
       "const secret_user = '@inside_fence';",
       "```",
     ].join("\n");
-    expect(extractMarkdownPersonCandidates(md)).toEqual([
+    expect(extractMarkdownPersonCandidates(md, ["github", "dir"])).toEqual([
+      "persona://person/dana",
       "persona://person/lark/u_carol",
       "alice_chen",
       "github:octocat",
-      "lark:bob_li",
+      "dir:bob_li",
       "@octocat",
     ]);
   });

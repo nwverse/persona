@@ -43,9 +43,11 @@ vi.mock("./store", async () => {
 
 import {
   askPeople,
+  peopleLookupPrefixes,
   resetPeopleLookup,
   resolvedPerson,
   usePeopleLookup,
+  usePeopleLookupPrefixes,
   type ResolvedPerson,
 } from "./people-lookup";
 
@@ -176,5 +178,37 @@ describe("people-lookup reconnect cache invalidation", () => {
     await flush();
     expect(resolvedPerson("@bob")?.name).toBe("Bob v2");
     expect(hub.apiMock.mock.calls.filter(([p]) => p === "/people-lookup/resolve")).toHaveLength(2);
+  });
+
+  it("publishes provider-declared prefixes from /people-lookup/state and clears them on reset", async () => {
+    function PrefixProbe() {
+      const prefixes = usePeopleLookupPrefixes(true);
+      return <div data-prefixes={prefixes.join(",")} />;
+    }
+    hub.apiMock.mockImplementation((path: string) => {
+      if (path === "/people-lookup/state") {
+        return Promise.resolve({
+          available: true,
+          providers: [
+            { extension: "custom-dir", contribution: "corp", name: "Corp", prefixes: ["Dir", "corp"] },
+            { extension: "github", contribution: "github", name: "GitHub", prefixes: ["gh", "github"] },
+          ],
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    act(() => {
+      root.render(<PrefixProbe />);
+    });
+    await flush();
+
+    expect(peopleLookupPrefixes()).toEqual(["corp", "dir", "gh", "github"]);
+    expect(host.querySelector("[data-prefixes]")?.getAttribute("data-prefixes")).toBe("corp,dir,gh,github");
+
+    act(() => {
+      resetPeopleLookup();
+    });
+    expect(peopleLookupPrefixes()).toEqual([]);
   });
 });

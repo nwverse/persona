@@ -109,16 +109,15 @@ describe("Markdown inline person pills and profile card popover", () => {
         has_card: false,
       },
       {
-        query: "github:octocat",
-        extension: "github",
-        contribution: "github",
+        query: "dir:octocat",
+        extension: "custom-dir",
+        contribution: "corp",
         id: "octocat",
-        name: "The Octocat",
-        handle: "@octocat",
-        subtitle: "GitHub",
-        avatar_url: "/api/v1/avatars/github/b2N0b2NhdA",
-        url: "https://github.com/octocat",
-        source_label: "GitHub",
+        name: "Dir Octocat",
+        handle: "dir:octocat",
+        subtitle: "Corp",
+        avatar_url: "/api/v1/avatars/custom-dir/b2N0b2NhdA",
+        source_label: "Corp",
         has_card: false,
       },
     ];
@@ -146,8 +145,9 @@ describe("Markdown inline person pills and profile card popover", () => {
         return Promise.resolve({
           available: true,
           providers: [
-            { extension: "github", contribution: "github", name: "GitHub" },
-            { extension: "larkx", contribution: "larkx", name: "Lark" },
+            { extension: "custom-dir", contribution: "corp", name: "Corp", prefixes: ["dir"] },
+            { extension: "github", contribution: "github", name: "GitHub", prefixes: ["github", "gh"] },
+            { extension: "larkx", contribution: "larkx", name: "Lark", prefixes: ["lark"] },
           ],
         });
       }
@@ -163,11 +163,11 @@ describe("Markdown inline person pills and profile card popover", () => {
 
     act(() => {
       root.render(
-        <Markdown text="Sync with `alice_chen`, `github:octocat`, @octocat, and keep `return`, `localhost:8080`, and `plain_var` as code." />,
+        <Markdown text="Sync with `alice_chen`, `dir:octocat`, @octocat, and keep `return`, `localhost:8080`, and `plain_var` as code." />,
       );
     });
 
-    await flush(150);
+    await flush(200);
 
     const pills = [...host.querySelectorAll<HTMLButtonElement>("[data-person-pill]")];
     expect(pills).toHaveLength(3);
@@ -177,8 +177,8 @@ describe("Markdown inline person pills and profile card popover", () => {
     expect(pills[0].textContent).not.toContain("u_alice");
     expect(pills[0].querySelector("img")?.getAttribute("src")).toContain("/api/v1/avatars/larkx/YWxpY2U");
 
-    expect(pills[1].textContent).toBe("The Octocat");
-    expect(pills[1].getAttribute("data-person-query")).toBe("github:octocat");
+    expect(pills[1].textContent).toBe("Dir Octocat");
+    expect(pills[1].getAttribute("data-person-query")).toBe("dir:octocat");
 
     expect(pills[2].textContent).toBe("The Octocat");
     expect(pills[2].querySelector("img")?.getAttribute("src")).toContain("/api/v1/avatars/github/b2N0b2NhdA");
@@ -212,7 +212,7 @@ describe("Markdown inline person pills and profile card popover", () => {
 
     // Clicking outside also dismisses the popover.
     await act(async () => {
-      pills[1].click();
+      pills[2].click();
       await vi.dynamicImportSettled();
     });
     await vi.waitFor(() => {

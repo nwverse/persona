@@ -55,6 +55,7 @@ class PeopleLookupRepository(
     private var generation: Long = 0L
     private var stateCache: StateCache? = null
     private var stateFlight: CompletableDeferred<PeopleLookupState>? = null
+    private var knownPrefixes: Set<String> = emptySet()
     @Volatile private var advertisedFeatures: Set<String> = connection?.lastHello?.features.orEmpty().toSet()
 
     private val _revision = MutableStateFlow(0L)
@@ -131,6 +132,21 @@ class PeopleLookupRepository(
         }
     }
 
+    override fun prefixes(): Set<String> = synchronized(lock) { knownPrefixes }
+
+    override fun prefetchState() {
+        if (!hasFeature()) return
+        val at = now()
+        val gen: Long
+        synchronized(lock) {
+            val cached = stateCache
+            if (cached != null && at - cached.at < STATE_TTL_MS) return
+            if (stateFlight != null) return
+            gen = generation
+        }
+        scope.launch { ensureAvailable(gen) }
+    }
+
     override fun ask(queries: Collection<String>) {
         if (queries.isEmpty() || !hasFeature()) return
         val at = now()
@@ -188,8 +204,21 @@ class PeopleLookupRepository(
             asking.clear()
             stateCache = null
             stateFlight = null
+            knownPrefixes = emptySet()
         }
         _revision.value = _revision.value + 1L
+    }
+
+    private fun extractPrefixes(state: PeopleLookupState): Set<String> {
+        if (!state.available || state.providers.isEmpty()) return emptySet()
+        val out = LinkedHashSet<String>()
+        for (p in state.providers) {
+            for (raw in p.prefixes) {
+                val prefix = raw.trim().lowercase(java.util.Locale.ROOT)
+                if (prefix.isNotEmpty()) out.add(prefix)
+            }
+        }
+        return out
     }
 
     private suspend fun ensureAvailable(gen: Long): Boolean {
@@ -231,13 +260,22 @@ class PeopleLookupRepository(
                 return false
             }
             val finishedAt = now()
+            var prefixesChanged = false
             synchronized(lock) {
                 if (stateFlight === flight) stateFlight = null
                 if (gen == generation) {
                     stateCache = StateCache(fetched, finishedAt)
+                    val nextPrefixes = extractPrefixes(fetched)
+                    if (nextPrefixes != knownPrefixes) {
+                        knownPrefixes = nextPrefixes
+                        prefixesChanged = true
+                    }
                 }
             }
             flight.complete(fetched)
+            if (prefixesChanged) {
+                _revision.value = _revision.value + 1L
+            }
             return fetched.available
         }
         return try {

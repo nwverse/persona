@@ -78,8 +78,9 @@ function isMath(n: HNode) {
  * or explicit `persona://person/...` links) with `<person-pill data-query="..." data-fallback="...">`.
  * Never touches fenced code blocks (`<pre>`), math, or ordinary links.
  */
-export function rehypePersonPills(matched: (query: string) => boolean) {
-  return () => (tree: HNode) => walkPeople(tree, matched);
+export function rehypePersonPills(matched: (query: string) => boolean, allowedPrefixes?: Iterable<string>) {
+  const prefixes = allowedPrefixes ? new Set(Array.from(allowedPrefixes, (p) => p.trim().toLowerCase()).filter(Boolean)) : undefined;
+  return () => (tree: HNode) => walkPeople(tree, matched, prefixes);
 }
 
 function makePersonPillNode(query: string, fallback: string): HNode {
@@ -96,7 +97,7 @@ function textOfNode(n: HNode): string {
   return (n.children ?? []).map(textOfNode).join("");
 }
 
-function walkPeople(node: HNode, matched: (query: string) => boolean) {
+function walkPeople(node: HNode, matched: (query: string) => boolean, allowedPrefixes?: ReadonlySet<string>) {
   if (!node.children) return;
   const next: HNode[] = [];
   for (const c of node.children) {
@@ -137,7 +138,7 @@ function walkPeople(node: HNode, matched: (query: string) => boolean) {
     if (c.tagName === "code") {
       if (c.children?.length === 1 && c.children[0].type === "text") {
         const raw = c.children[0].value ?? "";
-        const cand = codePersonCandidate(raw);
+        const cand = codePersonCandidate(raw, allowedPrefixes);
         if (cand && matched(cand.query)) {
           next.push(makePersonPillNode(cand.query, raw));
           continue;
@@ -146,7 +147,7 @@ function walkPeople(node: HNode, matched: (query: string) => boolean) {
       next.push(c);
       continue;
     }
-    walkPeople(c, matched);
+    walkPeople(c, matched, allowedPrefixes);
     next.push(c);
   }
   node.children = next;

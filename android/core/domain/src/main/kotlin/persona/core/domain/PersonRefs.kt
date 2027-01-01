@@ -23,7 +23,7 @@ data class PersonCandidate(
  *
  * Supports:
  * - Bare inline code handles (e.g. `` `alice_chen` ``, `` `alice.1024` ``, `` `@alice` ``)
- * - Explicit inline code shorthands with allowlisted prefixes (e.g. `` `github:octocat` ``, `` `gh:octocat` ``, `` `lark:alice` ``)
+ * - Explicit inline code shorthands using active provider-declared prefixes from `/api/v1/people-lookup/state`
  * - Plain-text `@handle` mentions outside code, links, and email addresses
  * - Explicit `persona://person/<source>/<id>` or `persona://person/<id>` URIs
  *
@@ -93,7 +93,7 @@ object PersonRefs {
     )
 
     private val EXPLICIT_PREFIX_RE = Regex(
-        """^(github|gh|lark|feishu|larkx):@?([A-Za-z0-9][A-Za-z0-9._-]{0,62}[A-Za-z0-9])$""",
+        """^([a-z0-9][a-z0-9_-]{0,31}):@?([A-Za-z0-9][A-Za-z0-9._-]{0,62}[A-Za-z0-9])$""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -113,15 +113,28 @@ object PersonRefs {
 
     private val INLINE_CODE_SCAN_RE = Regex("""(?<!`)`([^`\n]{2,64})`(?!`)""")
 
-    private fun parseExplicitPrefixPerson(raw: String): PersonCandidate? {
+    private fun normalizeAllowedPrefixes(allowedPrefixes: Collection<String>): Set<String> {
+        if (allowedPrefixes.isEmpty()) return emptySet()
+        val out = HashSet<String>(allowedPrefixes.size)
+        for (raw in allowedPrefixes) {
+            val p = raw.trim().lowercase(Locale.ROOT)
+            if (p.isNotEmpty()) out.add(p)
+        }
+        return out
+    }
+
+    private fun parseExplicitPrefixPerson(raw: String, allowedPrefixes: Set<String>): PersonCandidate? {
+        if (allowedPrefixes.isEmpty()) return null
         val m = EXPLICIT_PREFIX_RE.matchEntire(raw) ?: return null
         val source = m.groupValues[1].lowercase(Locale.ROOT)
+        if (source !in allowedPrefixes) return null
         val id = m.groupValues[2]
         if (".." in id || "__" in id || "--" in id) return null
         return PersonCandidate(query = "$source:$id", source = source)
     }
 
-    /** Parses an explicit `persona://person/<source>/<id>` or `persona://person/<id>` URI. */
+    /** Parses an explicit `persona://person/<source>/<id>` or source-less `persona://person/<id>` URI,
+     *  preserving the full URI so providers keep explicit person intent. */
     fun parsePersonaPersonHref(href: String): PersonCandidate? {
         val m = PERSONA_PERSON_RE.matchEntire(href.trim()) ?: return null
         val source = m.groupValues[1].takeIf { it.isNotEmpty() }?.lowercase(Locale.ROOT)
@@ -130,16 +143,19 @@ object PersonRefs {
             .getOrDefault(rawId)
             .trim()
         if (id.isEmpty() || id.length > 128 || id.any { it == '\r' || it == '\n' || it == '\u0000' }) return null
-        val query = if (source != null) "persona://person/$source/$id" else id
+        val query = if (source != null) "persona://person/$source/$id" else "persona://person/$id"
         return PersonCandidate(query = query, source = source)
     }
 
-    /** Returns a [PersonCandidate] if an inline code span token [raw] is a plausible person handle, or null. */
-    fun codePersonCandidate(raw: String): PersonCandidate? {
+    /** Returns a [PersonCandidate] if an inline code span token [raw] is a plausible person handle, or null.
+     *  When [allowedPrefixes] is non-empty (from active `people_lookup` provider state), also accepts
+     *  `<prefix>:<id>` shorthands whose prefix is declared by a running provider. */
+    fun codePersonCandidate(raw: String, allowedPrefixes: Collection<String> = emptySet()): PersonCandidate? {
         val s = raw.trim()
         if (s.length < 2 || s.length > 64) return null
         if (DISALLOWED_CODE_CHARS_RE.containsMatchIn(s)) {
-            return parsePersonaPersonHref(s) ?: parseExplicitPrefixPerson(s)
+            val normalized = normalizeAllowedPrefixes(allowedPrefixes)
+            return parsePersonaPersonHref(s) ?: parseExplicitPrefixPerson(s, normalized)
         }
         val hasAt = s.startsWith("@")
         val core = if (hasAt) s.substring(1) else s
@@ -173,8 +189,9 @@ object PersonRefs {
     }
 
     /** Collects unique candidate queries from Markdown [source], skipping fenced code blocks. */
-    fun extractMarkdownCandidates(source: String): List<String> {
+    fun extractMarkdownCandidates(source: String, allowedPrefixes: Collection<String> = emptySet()): List<String> {
         if (source.isEmpty()) return emptyList()
+        val normalized = normalizeAllowedPrefixes(allowedPrefixes)
         val queries = LinkedHashSet<String>()
         val withoutFences = FENCE_BLOCK_RE.replace(source, "\n")
 
@@ -183,7 +200,7 @@ object PersonRefs {
         }
 
         for (m in INLINE_CODE_SCAN_RE.findAll(withoutFences)) {
-            codePersonCandidate(m.groupValues[1])?.let { queries.add(it.query) }
+            codePersonCandidate(m.groupValues[1], normalized)?.let { queries.add(it.query) }
         }
 
         val plainText = INLINE_CODE_SCAN_RE.replace(withoutFences, " ")

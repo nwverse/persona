@@ -75,6 +75,7 @@ func TestResolvePeopleAndCard(t *testing.T) {
 			"not/a/path",
 			"github:octocat",
 			"gh:octocat",
+			"persona://person/octocat",
 			"persona://person/github/octocat",
 			"persona://person/gh/octocat",
 			"persona://person/lark/someone",
@@ -83,8 +84,8 @@ func TestResolvePeopleAndCard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Matches) != 6 {
-		t.Fatalf("matches = %+v, want 6 (@octocat, @noname, github:octocat, gh:octocat, persona://person/github/octocat, persona://person/gh/octocat)", res.Matches)
+	if len(res.Matches) != 7 {
+		t.Fatalf("matches = %+v, want 7 (@octocat, @noname, github:octocat, gh:octocat, persona://person/octocat, persona://person/github/octocat, persona://person/gh/octocat)", res.Matches)
 	}
 	first := res.Matches[0]
 	if first.Query != "@octocat" || first.Name != "The Octocat" || first.Handle != "@octocat" ||
@@ -96,7 +97,8 @@ func TestResolvePeopleAndCard(t *testing.T) {
 		t.Fatalf("noname fallback = %+v", second)
 	}
 	if res.Matches[2].Query != "github:octocat" || res.Matches[3].Query != "gh:octocat" ||
-		res.Matches[4].Query != "persona://person/github/octocat" || res.Matches[5].Query != "persona://person/gh/octocat" {
+		res.Matches[4].Query != "persona://person/octocat" ||
+		res.Matches[5].Query != "persona://person/github/octocat" || res.Matches[6].Query != "persona://person/gh/octocat" {
 		t.Fatalf("explicit prefix matches = %+v", res.Matches[2:])
 	}
 	// Cached hit: re-querying both positive (octocat) and negative (@missing-user, @example-org) does not call GitHub again.
@@ -235,6 +237,9 @@ func TestParseGitHubPersonQuery(t *testing.T) {
 		{"github:octo-cat", "octo-cat", true, true},
 		{"gh:octo-cat", "octo-cat", true, true},
 		{"gh:@octo-cat", "octo-cat", true, true},
+		{"persona://person/octocat", "octocat", true, true},
+		{"persona://person/@octocat", "octocat", true, true},
+		{"persona://person/", "", false, false},
 		{"persona://person/github/octocat", "octocat", true, true},
 		{"persona://person/gh/octocat", "octocat", true, true},
 		{"persona://person/lark/alice", "", false, false},

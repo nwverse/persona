@@ -310,7 +310,7 @@ func (s *Service) postResolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	lang := s.reqLang(r)
-	matches := s.resolveAcrossProviders(r.Context(), providers, queries, lang)
+	matches := s.resolveAcrossProviders(r.Context(), providers, queries, targetSource, lang)
 	if matches == nil {
 		matches = []resolvedPerson{}
 	}
@@ -384,14 +384,14 @@ func (s *Service) postCard(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, card)
 }
 
-func (s *Service) resolveAcrossProviders(ctx context.Context, providers []Provider, queries []string, lang string) []resolvedPerson {
+func (s *Service) resolveAcrossProviders(ctx context.Context, providers []Provider, queries []string, targetSource, lang string) []resolvedPerson {
 	found := make(map[string]resolvedPerson, len(queries))
 	remaining := slices.Clone(queries)
 	for _, p := range providers {
 		if len(remaining) == 0 {
 			break
 		}
-		hits := s.resolveWithProvider(ctx, p, remaining, lang)
+		hits := s.resolveWithProvider(ctx, p, remaining, targetSource, lang)
 		var next []string
 		for _, q := range remaining {
 			if person, ok := hits[q]; ok {
@@ -411,18 +411,55 @@ func (s *Service) resolveAcrossProviders(ctx context.Context, providers []Provid
 	return out
 }
 
-func (s *Service) resolveWithProvider(ctx context.Context, p Provider, queries []string, lang string) map[string]resolvedPerson {
+// providerWireQuery returns the query forwarded to p. When the caller explicitly scoped
+// POST /api/v1/people-lookup/resolve with a non-empty `source`, bare queries (no prefix, no
+// leading "@", no persona://person/ URI) are wrapped with the provider's own explicit prefix
+// so providers that reject bare words during unscoped resolution still honor source-scoped calls.
+func providerWireQuery(p Provider, q, targetSource string) string {
+	if targetSource == "" || strings.HasPrefix(q, "@") ||
+		strings.HasPrefix(strings.ToLower(q), "persona://person/") ||
+		strings.ContainsRune(q, ':') {
+		return q
+	}
+	prefix := targetSource
+	if len(p.prefixes) > 0 {
+		matchedPrefix := false
+		for _, pf := range p.prefixes {
+			if strings.EqualFold(pf, targetSource) {
+				prefix = pf
+				matchedPrefix = true
+				break
+			}
+		}
+		if !matchedPrefix {
+			prefix = p.prefixes[0]
+		}
+	}
+	if prefix == "" {
+		return q
+	}
+	return prefix + ":" + q
+}
+
+func (s *Service) resolveWithProvider(ctx context.Context, p Provider, queries []string, targetSource, lang string) map[string]resolvedPerson {
 	now := s.now()
 	pKey := providerKey(p)
 	out := make(map[string]resolvedPerson)
-	var toFetch []string
+	var toFetch []string // unique wire queries sent to p
+	wireByOrig := make(map[string]string, len(queries))
 	waits := make(map[string]*inflightResolve)
-	owned := make(map[string]*inflightResolve)
+	owned := make(map[string]*inflightResolve) // keyed by wire query
+	fetchSeen := make(map[string]bool, len(queries))
 
 	s.mu.Lock()
 	epoch := s.cacheEpoch
 	for _, q := range queries {
-		ck := pKey + "\x00" + lang + "\x00" + q
+		wq := providerWireQuery(p, q, targetSource)
+		wireByOrig[q] = wq
+		if fetchSeen[wq] {
+			continue
+		}
+		ck := pKey + "\x00" + lang + "\x00" + wq
 		if entry, ok := s.resolveCache[ck]; ok && now.Before(entry.expires) {
 			if entry.person != nil {
 				cp := *entry.person
@@ -437,8 +474,9 @@ func (s *Service) resolveWithProvider(ctx context.Context, p Provider, queries [
 		}
 		call := &inflightResolve{done: make(chan struct{})}
 		s.inflight[ck] = call
-		owned[q] = call
-		toFetch = append(toFetch, q)
+		owned[wq] = call
+		fetchSeen[wq] = true
+		toFetch = append(toFetch, wq)
 	}
 	s.mu.Unlock()
 
@@ -457,8 +495,8 @@ func (s *Service) resolveWithProvider(ctx context.Context, p Provider, queries [
 			s.logf("plugin %s: people_lookup.resolve %s: %v", p.extension, p.contribution, err)
 		} else {
 			wanted := make(map[string]bool, len(toFetch))
-			for _, q := range toFetch {
-				wanted[q] = true
+			for _, wq := range toFetch {
+				wanted[wq] = true
 			}
 			for _, m := range res.Matches {
 				if !wanted[m.Query] {
@@ -477,13 +515,12 @@ func (s *Service) resolveWithProvider(ctx context.Context, p Provider, queries [
 		if err == nil && s.cacheEpoch == epoch {
 			pruneResolveCache(s.resolveCache, finishAt)
 		}
-		for _, q := range toFetch {
-			ck := pKey + "\x00" + lang + "\x00" + q
-			call := owned[q]
-			if person, ok := fetched[q]; ok {
+		for _, wq := range toFetch {
+			ck := pKey + "\x00" + lang + "\x00" + wq
+			call := owned[wq]
+			if person, ok := fetched[wq]; ok {
 				cp := person
 				call.res = &cp
-				out[q] = person
 				if s.cacheEpoch == epoch {
 					s.resolveCache[ck] = cacheEntry{person: &cp, expires: finishAt.Add(s.positiveTTL)}
 				}
@@ -494,6 +531,18 @@ func (s *Service) resolveWithProvider(ctx context.Context, p Provider, queries [
 			close(call.done)
 		}
 		s.mu.Unlock()
+
+		for _, q := range queries {
+			if _, exists := out[q]; exists {
+				continue
+			}
+			wq := wireByOrig[q]
+			if person, ok := fetched[wq]; ok {
+				cp := person
+				cp.Query = q
+				out[q] = cp
+			}
+		}
 	}
 
 	for q, call := range waits {

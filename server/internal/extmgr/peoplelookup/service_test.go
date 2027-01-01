@@ -121,7 +121,7 @@ func TestServiceStateResolveCacheCoalesceAndCard(t *testing.T) {
 										URL:       "http://insecure.example.com/alice",
 									})
 								}
-								if q == "bob" {
+								if q == "bob" || q == "lark:bob" {
 									res.Matches = append(res.Matches, wire.PeopleLookupMatch{
 										Query:         q,
 										ID:            wire.PeopleLookupPersonID("u_bob"),
@@ -130,7 +130,7 @@ func TestServiceStateResolveCacheCoalesceAndCard(t *testing.T) {
 										AvatarAccount: "acct_1",
 									})
 								}
-								if q == "bad_media" {
+								if q == "bad_media" || q == "lark:bad_media" {
 									res.Matches = append(res.Matches, wire.PeopleLookupMatch{
 										Query:     q,
 										ID:        wire.PeopleLookupPersonID("u_bad"),
@@ -436,7 +436,8 @@ func TestServicePrioritizesMessagingDirectoryProvidersOverNonMessaging(t *testin
 		t.Fatalf("callOrder for @octocat = %v, want [larkx github]", callOrder)
 	}
 
-	// Explicit source filter still targets only the requested provider.
+	// Explicit source filter still targets only the requested provider, and forwards bare handles
+	// with explicit source-prefix context while preserving the caller's original query in matches.
 	callOrder = nil
 	w = do("POST", "/api/v1/people-lookup/resolve", `{"queries":["github:octocat"],"source":"gh"}`)
 	if w.Code != http.StatusOK {
@@ -451,5 +452,89 @@ func TestServicePrioritizesMessagingDirectoryProvidersOverNonMessaging(t *testin
 	}
 	if len(callOrder) != 1 || callOrder[0] != "github" {
 		t.Fatalf("callOrder for source=gh = %v, want [github]", callOrder)
+	}
+}
+
+func TestServiceSourceScopedBareQueryPreservesExplicitContext(t *testing.T) {
+	var seenQueries []string
+	svc := New(
+		func() []Provider {
+			return []Provider{
+				NewProvider(
+					"github",
+					wire.PeopleLookupContributionID("github"),
+					"GitHub",
+					[]string{"github", "gh"},
+					"github",
+					"",
+					func(ctx context.Context, method string, params, out any) error {
+						if method != methodResolve {
+							return nil
+						}
+						p := params.(wire.PeopleLookupResolveParams)
+						seenQueries = append(seenQueries, p.Queries...)
+						res := out.(*wire.PeopleLookupResolveResult)
+						for _, q := range p.Queries {
+							// Strict provider: only resolves explicit prefix queries, rejects bare "octocat".
+							if q == "gh:octocat" || q == "github:octocat" {
+								res.Matches = append(res.Matches, wire.PeopleLookupMatch{
+									Query:       q,
+									ID:          wire.PeopleLookupPersonID("octocat"),
+									Name:        "The Octocat",
+									SourceLabel: "GitHub",
+								})
+							}
+						}
+						return nil
+					},
+				),
+			}
+		},
+		func(r *http.Request) string { return "en" },
+		func(r *http.Request) bool { return true },
+		nil,
+	)
+
+	mux := http.NewServeMux()
+	svc.RegisterRoutes(mux)
+
+	do := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/api/v1/people-lookup/resolve", strings.NewReader(body))
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		return w
+	}
+
+	// Unscoped bare query stays bare and is rejected by the strict provider.
+	w := do(`{"queries":["octocat"]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("unscoped bare = %d %s", w.Code, w.Body.String())
+	}
+	var res resolveResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Matches) != 0 {
+		t.Fatalf("unscoped bare should not match strict provider, got %+v", res.Matches)
+	}
+	if len(seenQueries) != 1 || seenQueries[0] != "octocat" {
+		t.Fatalf("unscoped seenQueries = %v, want [octocat]", seenQueries)
+	}
+
+	// Source-scoped bare query receives explicit prefix on the wire and returns the caller's original query key.
+	seenQueries = nil
+	w = do(`{"queries":["octocat"],"source":"gh"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("source=gh bare = %d %s", w.Code, w.Body.String())
+	}
+	res = resolveResponse{}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Matches) != 1 || res.Matches[0].Query != "octocat" || res.Matches[0].ID != "octocat" {
+		t.Fatalf("source=gh bare match = %+v, want query=octocat id=octocat", res.Matches)
+	}
+	if len(seenQueries) != 1 || seenQueries[0] != "gh:octocat" {
+		t.Fatalf("source=gh seenQueries = %v, want [gh:octocat]", seenQueries)
 	}
 }
