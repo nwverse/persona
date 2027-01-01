@@ -4890,9 +4890,11 @@ func (c *Component) ScheduleRoutes() {
 		if (t.EveryRunNotice || t.Facts) && requestrole.OwnPersonFullDevice(r) {
 			t.NoticeGrant = t.NoticeBasis()
 		}
-		// The owner created this task in the app/web: attest its prompt and run location. The hub, never the
+		// Created from the owner's own signed-in device: attest its prompt and run location. The hub, never the
 		// request body, writes the fingerprint (#51797).
-		stampOwnerConfigTrust(nil, &t)
+		if requestrole.OwnPersonFullDevice(r) {
+			stampOwnerConfigTrust(nil, &t)
+		}
 		if err := c.commitTaskExecutionEdit(r.Context(), nil, t, edit); err != nil {
 			writeTaskExecutionCommitError(w, err)
 			return
@@ -5059,8 +5061,8 @@ func (c *Component) ScheduleRoutes() {
 			t.NoticeGrant = t.NoticeBasis()
 		}
 		// The owner editor save attests the definition even when unchanged (a full form is an owner attestation);
-		// a toggle/metadata-only body leaves the fingerprint untouched (#51797).
-		attestOwnerConfigForClientEdit(old, &t, ownerDefinitionField(raw))
+		// a toggle/metadata-only body and any other caller leave the fingerprint untouched (#51797).
+		attestOwnerConfigForClientEdit(old, &t, requestrole.OwnPersonFullDevice(r) && ownerDefinitionField(raw))
 		if err := c.commitTaskExecutionEdit(r.Context(), &old, t, edit); err != nil {
 			writeTaskExecutionCommitError(w, err)
 			return
@@ -5193,9 +5195,9 @@ func (c *Component) ScheduleRoutes() {
 				apierr.Write(w, http.StatusBadRequest, ErrTaskSelectionsOwner)
 				return
 			}
-			// The legacy app list is owner-authenticated and always carries the definition: attest it only for
-			// edits the owner is allowed to save.
-			attestOwnerConfigForClientEdit(prev, &t, true)
+			// The legacy app list always carries the definition: attest it only for edits the owner is allowed to
+			// save, from the owner's own device.
+			attestOwnerConfigForClientEdit(prev, &t, requestrole.OwnPersonFullDevice(r))
 			out = append(out, t)
 		}
 		var droppedPageRoutines []string

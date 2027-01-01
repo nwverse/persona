@@ -2246,8 +2246,8 @@ asks first, and a denial changes nothing. Recurring schedule creates, edits, and
 recurring-task approval card (pre-run `run_if` shell commands still require `ApproveRoutineCheck`).
 
 After upgrading, schedules created or edited before the owner-trust fingerprint existed keep waiting for the owner's
-Start on writable plans until the owner next changes the prompt or run location in the app/web (or a verified clean
-owner turn changes them). The old per-kind StartGrant list is no longer read; its stored JSON is ignored. This is
+Start on writable plans until the owner saves the task's definition from their own signed-in device (or a verified clean
+owner turn changes the prompt or run location). Other credentials may edit a task but never confirm it. The old per-kind StartGrant list is no longer read; its stored JSON is ignored. This is
 intentional: the new fingerprint attests the prompt and run location, while the whole-conversation external-content
 check still decides whether a round is clean.
 

@@ -81,7 +81,7 @@ func ownerConfigChanged(old, next Task) bool {
 	return ownerConfigFingerprint(old) != ownerConfigFingerprint(next)
 }
 
-// stampOwnerConfigTrust writes the owner trust fingerprint after an owner-authenticated App/web save. A create always
+// stampOwnerConfigTrust writes the owner trust fingerprint after an App/web save from the owner's own device. A create always
 // stamps; an edit stamps only when the prompt or run location changed, so a time/title/enabled edit keeps the existing
 // attestation (and does not create one for a legacy task).
 func stampOwnerConfigTrust(old *Task, next *Task) {
@@ -335,10 +335,11 @@ func ownerDefinitionField(raw map[string]json.RawMessage) bool {
 	return false
 }
 
-// attestOwnerConfigForClientEdit writes the owner fingerprint for an editor save that carries the definition. A
-// definition-less toggle/metadata-only edit keeps the previous attestation.
-func attestOwnerConfigForClientEdit(old Task, next *Task, fullDefinition bool) {
-	if !fullDefinition {
+// attestOwnerConfigForClientEdit writes the owner fingerprint when byOwner: an editor save from the owner's own device
+// that carries the definition. Any other edit keeps the previous attestation, which no longer matches once the prompt or
+// run location changed.
+func attestOwnerConfigForClientEdit(old Task, next *Task, byOwner bool) {
+	if !byOwner {
 		next.OwnerConfigTrust = old.OwnerConfigTrust
 		return
 	}

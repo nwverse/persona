@@ -2058,8 +2058,9 @@ the task's, with no wake-on, inbox source or space) starts its writable tasks wi
 (#51797): the schedule itself is the owner's standing request. Three server checks decide this:
 
 - **Owner-attested configuration fingerprint.** The hub writes a fingerprint of the prompt and run location (run
-  computer, working directory, conversation and space; not the model or effort) when the owner creates the task in
-  the app/web or saves a prompt/location change, or when a tool create/edit happens in a turn the hub verifies as
+  computer, working directory, conversation and space; not the model or effort) when the owner creates the task or
+  saves its definition from their own signed-in device (`requestrole.OwnPersonFullDevice`; the hub's master token, a
+  pairing code, an extension or an answer-only device may edit the task but never confirms it), or when a tool create/edit happens in a turn the hub verifies as
   owner-initiated and free of external content (`verifiedOwnerTurn` plus the current-turn content check; the
   model-supplied `user_requested` field is not evidence). Runtime compares the stored fingerprint with the current
   configuration. The fingerprint is stored under the legacy `start_grant` JSON key, is hub-only (never accepted from
