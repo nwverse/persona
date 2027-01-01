@@ -27,10 +27,10 @@ const subscribeProfileContext = (listener: () => void) => {
 };
 
 /** Independent safety settings, isolated by manager and credential context. */
-export function SafetyApprovalsSettings({ manager, approvalRouting }: { manager?: string; approvalRouting?: ReactNode }) {
+export function SafetyApprovalsSettings({ manager, approvalRouting, hideGlobalTier }: { manager?: string; approvalRouting?: ReactNode; hideGlobalTier?: boolean }) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const context = useSyncExternalStore(subscribeProfileContext, profileContext, profileContext);
-  return <SafetyApprovalsForContext key={JSON.stringify([manager, context, owner])} manager={manager} owner={owner} context={context} approvalRouting={approvalRouting} />;
+  return <SafetyApprovalsForContext key={JSON.stringify([manager, context, owner])} manager={manager} owner={owner} context={context} approvalRouting={approvalRouting} hideGlobalTier={hideGlobalTier} />;
 }
 
 function permissionModeInEffect(p: ModelPurpose): string | undefined {
@@ -54,7 +54,7 @@ function permissionModesForSafety(p: ModelPurpose, chosen: ModelProvider | undef
 }
 
 /** Independent safety settings in the existing lazy module. The initial catalog GET coalesces with the model page's. */
-function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }: { manager?: string; owner: string; context: string; approvalRouting?: ReactNode }) {
+function SafetyApprovalsForContext({ manager, owner, context, approvalRouting, hideGlobalTier }: { manager?: string; owner: string; context: string; approvalRouting?: ReactNode; hideGlobalTier?: boolean }) {
   const [data, setData] = useState<ModelConfigurationBody | null>(null);
   const [error, setError] = useState("");
   const [openId, setOpenId] = useState<string | null>(null);
@@ -247,21 +247,29 @@ function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }:
     <div data-testid="safety-approvals" className="mb-5">
       {unifiedTierSupported ? (
         <>
-          <Group anchor={CODING_AGENT_PERMISSION_ANCHOR} title={t("settings-agent-permissions.unified_title")}>
-            {error && (
-              <div className="px-4 py-3">
-                <p role="alert" className="mb-2 text-label text-red">{error}</p>
-                <Button tone="secondary" size="sm" onClick={() => void load(true)}>{t("settings-modelconfiguration.retry")}</Button>
-              </div>
-            )}
-            <UnifiedPermissionTierControl
-              tier={unifiedTier}
-              tiers={unifiedTiers}
-              explicit={unifiedTierExplicit}
-              busy={tierBusy || !manager}
-              onSave={(nextTier, confirmFullAccess) => void saveUnifiedTier(nextTier, confirmFullAccess)}
-            />
-          </Group>
+          {!hideGlobalTier && (
+            <Group anchor={CODING_AGENT_PERMISSION_ANCHOR} title={t("settings-agent-permissions.unified_title")}>
+              {error && (
+                <div className="px-4 py-3">
+                  <p role="alert" className="mb-2 text-label text-red">{error}</p>
+                  <Button tone="secondary" size="sm" onClick={() => void load(true)}>{t("settings-modelconfiguration.retry")}</Button>
+                </div>
+              )}
+              <UnifiedPermissionTierControl
+                tier={unifiedTier}
+                tiers={unifiedTiers}
+                explicit={unifiedTierExplicit}
+                busy={tierBusy || !manager}
+                onSave={(nextTier, confirmFullAccess) => void saveUnifiedTier(nextTier, confirmFullAccess)}
+              />
+            </Group>
+          )}
+          {hideGlobalTier && error && (
+            <div className="px-4 pb-2">
+              <p role="alert" className="mb-1 text-label text-red">{error}</p>
+              <Button tone="secondary" size="sm" onClick={() => void load(true)}>{t("settings-modelconfiguration.retry")}</Button>
+            </div>
+          )}
           {approvalRouting}
           {manager && (
             <Group title={t("settings-modelconfiguration.safety_approvals_title")} anchor="safety-approvals">
