@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // agyTestMetadata writes agy's conversation metadata (cache/conversation_metadata.json) under root, in the shape agy
@@ -140,7 +141,7 @@ func TestAgyPaneDropsStartScriptTitleAndUsesFirstPrompt(t *testing.T) {
 		{"agy", false},
 		{"", false},
 	} {
-		if got := isStartScriptTitle(tc.title); got != tc.want {
+		if got := transcript.IsStartScriptTitle(tc.title); got != tc.want {
 			t.Errorf("isStartScriptTitle(%q) = %v, want %v", tc.title, got, tc.want)
 		}
 	}

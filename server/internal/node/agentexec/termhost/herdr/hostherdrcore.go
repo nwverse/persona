@@ -33,11 +33,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// ErrTerminalFinished marks a terminal that has ended or disappeared. The node
-// keeps its own send pipeline's sentinel aliased to this value so errors.Is
-// stays true across the package boundary.
-var ErrTerminalFinished = errors.New("terminal finished")
-
 // CoreHost is herdr-core (hc), the runtime behind the Herdr desktop app.
 // Fields stay unexported: the node builds it through NewCoreHost with injected
 // adapters, and the white-box tests live in this package.
@@ -400,7 +395,7 @@ func (h *CoreHost) Prompt(ctx context.Context, pane host.PaneRef, text string) e
 	if h.fromTerminal(*t).Agent == "" {
 		err := host.Mark(fmt.Errorf("herdr-core: no agent runs in %s any more", pane.ID), host.ErrNotDelivered)
 		if t.State != "live" || (t.Foreground != nil && isShell(t.Foreground)) {
-			return host.Mark(err, ErrTerminalFinished)
+			return host.Mark(err, host.ErrTerminalFinished)
 		}
 		return err
 	}
@@ -408,7 +403,7 @@ func (h *CoreHost) Prompt(ctx context.Context, pane host.PaneRef, text string) e
 }
 
 // inputErr marks the herdr-core refusals that typed nothing (host.ErrNotDelivered): a program reporting a dialog
-// (blocked, also host.ErrDialogOpen), a finished or missing terminal (also ErrTerminalFinished), or a transient refusal.
+// (blocked, also host.ErrDialogOpen), a finished or missing terminal (also host.ErrTerminalFinished), or a transient refusal.
 func inputErr(err error) error {
 	switch {
 	case err == nil:
@@ -416,7 +411,7 @@ func inputErr(err error) error {
 	case herdrcore.IsKind(err, "blocked"):
 		return host.Mark(host.Mark(err, host.ErrNotDelivered), host.ErrDialogOpen)
 	case herdrcore.IsKind(err, "finished"), herdrcore.IsKind(err, "not_found"):
-		return host.Mark(host.Mark(hcErr(err), host.ErrNotDelivered), ErrTerminalFinished)
+		return host.Mark(host.Mark(hcErr(err), host.ErrNotDelivered), host.ErrTerminalFinished)
 	case herdrcore.IsKind(err, "status_mismatch"), herdrcore.IsKind(err, "unavailable"), errors.Is(err, herdrcore.ErrNoSocket):
 		return host.Mark(hcErr(err), host.ErrNotDelivered)
 	}

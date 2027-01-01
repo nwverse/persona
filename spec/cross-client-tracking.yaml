@@ -1731,7 +1731,7 @@ items:
     evidence:
       issues: [16714]
       paths:
-        - server/internal/extmgr/compose_link.go
+        - server/internal/extension/compose_link.go
         - web/src/lib/extension-ui-app-stream.ts
         - web/src/lib/extension-prompts.ts
         - apple/Packages/PersonaWire/Sources/PersonaWire/ExtensionComposeLink.swift

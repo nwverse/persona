@@ -40,6 +40,7 @@ func (s *webAuthnMemStore) AdminPasswordHash(context.Context) (string, error) {
 	defer s.mu.Unlock()
 	return s.hash, nil
 }
+
 func (s *webAuthnMemStore) SetAdminPassword(_ context.Context, hash string, ifUnset bool) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -49,6 +50,7 @@ func (s *webAuthnMemStore) SetAdminPassword(_ context.Context, hash string, ifUn
 	s.hash = hash
 	return true, nil
 }
+
 func (s *webAuthnMemStore) SetAdminPasswordSignOut(_ context.Context, hash, keep string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -60,12 +62,14 @@ func (s *webAuthnMemStore) SetAdminPasswordSignOut(_ context.Context, hash, keep
 	}
 	return nil
 }
+
 func (s *webAuthnMemStore) CreateAdminSession(_ context.Context, sess db.AdminSession) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sessions[sess.IDHash] = sess
 	return nil
 }
+
 func (s *webAuthnMemStore) AdminSessionByHash(_ context.Context, hash string) (*db.AdminSession, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -75,12 +79,14 @@ func (s *webAuthnMemStore) AdminSessionByHash(_ context.Context, hash string) (*
 	}
 	return &sess, nil
 }
+
 func (s *webAuthnMemStore) DeleteAdminSession(_ context.Context, hash string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.sessions, hash)
 	return nil
 }
+
 func (s *webAuthnMemStore) AdminWebAuthnCredentials(context.Context) ([]db.AdminWebAuthnCredential, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -88,17 +94,20 @@ func (s *webAuthnMemStore) AdminWebAuthnCredentials(context.Context) ([]db.Admin
 	copy(out, s.creds)
 	return out, nil
 }
+
 func (s *webAuthnMemStore) CountAdminWebAuthnCredentials(context.Context) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.creds), nil
 }
+
 func (s *webAuthnMemStore) CreateAdminWebAuthnCredential(_ context.Context, c db.AdminWebAuthnCredential) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.creds = append(s.creds, c)
 	return nil
 }
+
 func (s *webAuthnMemStore) UpdateAdminWebAuthnCredentialUsage(_ context.Context, credID []byte, credJSON json.RawMessage, signCount uint32, cloneWarning, backupEligible, backupState bool, usedAt time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -115,6 +124,7 @@ func (s *webAuthnMemStore) UpdateAdminWebAuthnCredentialUsage(_ context.Context,
 	}
 	return nil
 }
+
 func (s *webAuthnMemStore) DeleteAdminWebAuthnCredential(_ context.Context, id string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -269,12 +279,12 @@ func newWebAuthnTestAdmin(t *testing.T) (*Admin, *webAuthnMemStore, *http.ServeM
 	store := newWebAuthnMemStore(hash)
 	now := time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC)
 	admin := New(Deps{
-		HubName:    func() string { return "Test Hub" },
-		HubID:      func() string { return "hub-test-123" },
-		Version:    func() string { return "0.24.0" },
-		File:       func() AdminConfig { return AdminConfig{Access: AccessLAN, SessionHours: 12} },
-		Security:   func() SecurityView { return SecurityView{AuthFailures: 5, AuthWindowSeconds: 60, AuthBlockSeconds: 60} },
-		Scope:      func() AdminScope { return AdminScope{Access: AccessLAN} },
+		HubName:  func() string { return "Test Hub" },
+		HubID:    func() string { return "hub-test-123" },
+		Version:  func() string { return "0.24.0" },
+		File:     AdminConfig{Access: AccessLAN, SessionHours: 12},
+		Security: func() SecurityView { return SecurityView{AuthFailures: 5, AuthWindowSeconds: 60, AuthBlockSeconds: 60} },
+
 		Now:        func() time.Time { return now },
 		RemoteIP:   func(*http.Request) netip.Addr { return netip.MustParseAddr("127.0.0.1") },
 		AdminStore: func() (AdminStore, bool) { return store, true },
@@ -293,8 +303,8 @@ func TestWebAuthnOriginPolicy(t *testing.T) {
 		wantOK bool
 		wantRP string
 	}{
-		{"bare ipv4 http", "10.199.197.229:18660", false, "", false, ""},
-		{"bare ipv4 https", "10.199.197.229:18662", true, "", false, ""},
+		{"bare ipv4 http", "198.51.100.10:18660", false, "", false, ""},
+		{"bare ipv4 https", "198.51.100.10:18662", true, "", false, ""},
 		{"loopback ipv4", "127.0.0.1:18660", false, "", false, ""},
 		{"loopback ipv6", "[::1]:18660", false, "", false, ""},
 		{"http domain rejected", "hub.example.com:18660", false, "", false, ""},
@@ -353,7 +363,7 @@ func TestAdminWebAuthnEndToEnd(t *testing.T) {
 	}
 
 	// 1. Bare IP origin is refused cleanly.
-	rec := doReq(closed, http.MethodPost, "/api/v1/admin/webauthn/register/begin", map[string]any{"name": "YubiKey"}, true, "10.199.197.229:18662")
+	rec := doReq(closed, http.MethodPost, "/api/v1/admin/webauthn/register/begin", map[string]any{"name": "YubiKey"}, true, "198.51.100.10:18662")
 	if rec.Code != http.StatusBadRequest || !bytes.Contains(rec.Body.Bytes(), []byte("webauthn_unsupported_origin")) {
 		t.Fatalf("bare IP register/begin: status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -508,12 +518,12 @@ func TestWebAuthnCeremonyIsolationAndOriginHardening(t *testing.T) {
 		store := newWebAuthnMemStore(hash)
 		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 		admin := New(Deps{
-			HubName:    func() string { return "Test Hub" },
-			HubID:      func() string { return "hub-test-flood" },
-			Version:    func() string { return "0.24.0" },
-			File:       func() AdminConfig { return AdminConfig{Access: AccessLAN, SessionHours: 12} },
-			Security:   func() SecurityView { return SecurityView{AuthFailures: 5, AuthWindowSeconds: 60, AuthBlockSeconds: 60} },
-			Scope:      func() AdminScope { return AdminScope{Access: AccessLAN} },
+			HubName:  func() string { return "Test Hub" },
+			HubID:    func() string { return "hub-test-flood" },
+			Version:  func() string { return "0.24.0" },
+			File:     AdminConfig{Access: AccessLAN, SessionHours: 12},
+			Security: func() SecurityView { return SecurityView{AuthFailures: 5, AuthWindowSeconds: 60, AuthBlockSeconds: 60} },
+
 			Now:        func() time.Time { return now },
 			RemoteIP:   func(*http.Request) netip.Addr { return netip.MustParseAddr("127.0.0.1") },
 			AdminStore: func() (AdminStore, bool) { return store, true },

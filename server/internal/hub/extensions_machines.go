@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -54,7 +55,7 @@ func (h *Hub) hubMachinesPairLink(ctx context.Context, from, extID string, raw j
 			existingMachine = machineID
 		} else {
 			addName := name
-			if addName == "" && machineID != "" && adminMachineID.MatchString(machineID) {
+			if addName == "" && machineID != "" && httpauth.AdminMachineID.MatchString(machineID) {
 				addName = machineID
 			}
 			add = &machineAddRequest{

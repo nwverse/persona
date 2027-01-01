@@ -270,3 +270,11 @@ func init() {
 	nodeRPC(assistantwire.DeviceSkillInspect, (*Node).inspectSkillRPC)
 	nodeRPC(nodeproto.MethodAgentSkillsApply, (*Node).applyAgentSkills)
 }
+
+func (n *Node) SelectedInstructions(ctx context.Context, id, text string) (string, error) {
+	selected, err := n.Skills(ctx, id, text)
+	if err != nil || len(selected) == 0 {
+		return "", err
+	}
+	return localext.Instructions(selected), nil
+}

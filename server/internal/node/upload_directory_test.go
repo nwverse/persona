@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -122,8 +123,8 @@ func TestDirUploadConflicts(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := dirUpload(t, n, proj, "", "", "a.txt", []byte("new"))
-	if rpcCode(err) != proto.CodeExists {
-		t.Fatalf("no policy: %v (code %q)", err, rpcCode(err))
+	if runtimeextras.RPCCode(err) != proto.CodeExists {
+		t.Fatalf("no policy: %v (code %q)", err, runtimeextras.RPCCode(err))
 	}
 	var re *rpc.Error
 	if errors.As(err, &re); !strings.Contains(string(re.Data), `"a.txt"`) {
@@ -151,7 +152,7 @@ func TestDirUploadConflicts(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(proj, "d"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := dirUpload(t, n, proj, "", "replace", "d", []byte("x")); rpcCode(err) != proto.CodeExists {
+	if _, err := dirUpload(t, n, proj, "", "replace", "d", []byte("x")); runtimeextras.RPCCode(err) != proto.CodeExists {
 		t.Fatalf("replacing a folder: %v", err)
 	}
 	if st, err := os.Stat(filepath.Join(proj, "d")); err != nil || !st.IsDir() {
@@ -178,7 +179,7 @@ func TestDirUploadNameTakenMeanwhile(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ = json.Marshal(map[string]any{"upload_id": id})
-	if _, err := uploadCall(n, "file.upload.end", raw); rpcCode(err) != proto.CodeExists {
+	if _, err := uploadCall(n, "file.upload.end", raw); runtimeextras.RPCCode(err) != proto.CodeExists {
 		t.Fatalf("end: %v", err)
 	}
 	if b, _ := os.ReadFile(filepath.Join(proj, "b.txt")); !bytes.Equal(b, []byte("theirs")) {
@@ -212,7 +213,7 @@ func TestDirUploadRefused(t *testing.T) {
 		t.Error("an unknown conflict policy was taken")
 	}
 	raw, _ := json.Marshal(map[string]any{"name": "big.bin", "size": proto.MaxDirUploadBytes + 1, "dest": "dir", "dir": "~/proj"})
-	if _, err := uploadCall(n, "file.upload.begin", raw); rpcCode(err) != proto.CodeTooLarge {
+	if _, err := uploadCall(n, "file.upload.begin", raw); runtimeextras.RPCCode(err) != proto.CodeTooLarge {
 		t.Fatalf("over the cap: %v", err)
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexwrapper"
@@ -14,10 +13,6 @@ import (
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func readonlyStartUnsupported() error {
-	return refusal("readonly_unsupported", i18n.T(i18n.Default, "rpc-errors.readonly_unsupported"), nil)
-}
 
 func (n *Node) ensureLaunchersLoaded(ctx context.Context) {
 	if !mprobe.DefaultDiscovery.Loaded() {

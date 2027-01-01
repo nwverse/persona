@@ -3,9 +3,6 @@ package node
 import (
 	"context"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,6 +12,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -103,7 +103,7 @@ func TestTraexPaginatedHistoryListsAndReadsWithoutRollouts(t *testing.T) {
 	if rows := n.traexSessionsIn(map[string]bool{}, nil); len(rows) != 1 || rows[0].LastText != "The export is correct." {
 		t.Fatalf("the summary did not use the already-read transcript: %+v", rows)
 	}
-	if p := n.transcriptPath(threadMain); !strings.HasPrefix(p, n.dir+string(filepath.Separator)) {
+	if p := n.TranscriptPath(threadMain); !strings.HasPrefix(p, n.dir+string(filepath.Separator)) {
 		t.Fatalf("history materialized outside the node state: %q", p)
 	}
 	// Reading Persona's copy never creates or modifies TRAE's legacy rollouts.

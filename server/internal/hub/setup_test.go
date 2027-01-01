@@ -24,7 +24,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/managerconf"
 )
 
 var updateGolden = flag.Bool("update-hubjson-golden", false, "rewrite testdata/hubjson/*.golden.json")
@@ -296,7 +298,7 @@ func TestSetupNewInstall(t *testing.T) {
 	e, out := testSetupEnv(t, home, o, cmds, "docker", "systemctl", "loginctl", "herdr")
 	// The hub "starts" when the units do: the token is what setup wrote.
 	e.pingDB = func(context.Context, string) error {
-		cfg, _ := readHubJSON(e.root)
+		cfg, _ := httpauth.ReadHubJSON(e.root)
 		raw, _ := cfg.Get("token")
 		_ = json.Unmarshal(raw, &token)
 		return nil
@@ -692,8 +694,8 @@ func TestSetupAdminURL(t *testing.T) {
 // Rerunning with --listen / --tls (#4484): only a value that differs from hub.json's is mentioned, with both sides.
 func TestSetupKeptListenNote(t *testing.T) {
 	lan := ip4(192, 168, 1, 20)
-	file := func(s string) *jsonObject {
-		o, err := parseJSONObject([]byte(s))
+	file := func(s string) *httpauth.JSONObject {
+		o, err := managerconf.ParseObject([]byte(s))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -703,7 +705,7 @@ func TestSetupKeptListenNote(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		o    setupOptions
-		raw  *jsonObject
+		raw  *httpauth.JSONObject
 		want []string // "" when there is no note
 	}{
 		{"flags not given", setupOptions{listen: ":1", tls: ":2"}, fresh, nil},
@@ -738,7 +740,7 @@ func TestSetupFillsAFileNoHubHasRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.pingDB = func(_ context.Context, u string) error {
-		cfg, _ := readHubJSON(e.root)
+		cfg, _ := httpauth.ReadHubJSON(e.root)
 		raw, _ := cfg.Get("token")
 		_ = json.Unmarshal(raw, &token)
 		if u != "postgres://dbsh" {
@@ -790,7 +792,7 @@ func TestSetupRecordsTheInstallLanguage(t *testing.T) {
 				t.Fatal(err)
 			}
 			e.pingDB = func(context.Context, string) error {
-				cfg, _ := readHubJSON(e.root)
+				cfg, _ := httpauth.ReadHubJSON(e.root)
 				raw, _ := cfg.Get("token")
 				_ = json.Unmarshal(raw, &token)
 				return nil
@@ -918,7 +920,7 @@ func TestSetupMacLaunchAgent(t *testing.T) {
 	e.goos, e.uid = "darwin", 501
 	e.run = func(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
 		if name == "launchctl" && len(args) > 0 && args[0] == "bootstrap" { // the hub comes up with the agent
-			cfg, _ := readHubJSON(e.root)
+			cfg, _ := httpauth.ReadHubJSON(e.root)
 			raw, _ := cfg.Get("token")
 			_ = json.Unmarshal(raw, &token)
 		}
@@ -1178,7 +1180,7 @@ func TestSetupPrintsInItsLanguage(t *testing.T) {
 		e, out := testSetupEnv(t, home, o, cmds, "docker", "systemctl", "loginctl", "herdr")
 		e.l = l
 		e.pingDB = func(context.Context, string) error {
-			cfg, _ := readHubJSON(e.root)
+			cfg, _ := httpauth.ReadHubJSON(e.root)
 			raw, _ := cfg.Get("token")
 			_ = json.Unmarshal(raw, &token)
 			return nil

@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/checkpointrewind"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -46,7 +47,7 @@ func (n *Node) checkpointSessionGuard(ctx context.Context, session, action strin
 		return err
 	}
 	if n.sessionFlags().Visitor(session) {
-		return refusal("visitor_unsupported", "Visitor sessions cannot "+action+" checkpoints.", nil)
+		return sessionexec.Refusal("visitor_unsupported", "Visitor sessions cannot "+action+" checkpoints.", nil)
 	}
 	return nil
 }

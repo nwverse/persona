@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -156,7 +157,7 @@ func (n *Node) readDialogFor(pane string, p *paneDialog, codex bool) {
 }
 
 // forgetDialog drops what a pane's last read showed: keys went into it (the dialog may be gone).
-func (n *Node) forgetDialog(pane string) {
+func (n *Node) ForgetDialog(pane string) {
 	n.dialogs.mu.Lock()
 	delete(n.dialogs.m, pane)
 	n.dialogs.mu.Unlock()
@@ -192,7 +193,7 @@ func (n *Node) forceCloseAllowed(ctx context.Context, id string, params json.Raw
 	if n.panes.View().OnAgentsList(id) || n.isDriving(id) {
 		return false
 	}
-	if n.allowDialog(id) != "" || n.lostFirstPromptDialog(id) {
+	if n.AllowDialog(id) != "" || n.lostFirstPromptDialog(id) {
 		return n.dialogShown(ctx, a.PaneID)
 	}
 	status := a.AgentStatus
@@ -248,6 +249,6 @@ func (n *Node) codexHooksShown(ctx context.Context, pane string) bool {
 // lostFirstPromptDialog: the first message was kept out by a dialog, even when the host or a transcript in
 // progress has since called the Agent working. Other lost-first reasons are not dialogs and stay closed.
 func (n *Node) lostFirstPromptDialog(id string) bool {
-	p, ok := n.lostFirst.get(id)
-	return ok && (p.why == lostDialog || p.why == lostWorkDialog())
+	p, ok := n.lostFirst.Get(id)
+	return ok && (p.Reason() == termflow.LostDialog || p.Reason() == termflow.LostWorkDialog())
 }

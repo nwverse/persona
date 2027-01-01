@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
@@ -935,7 +936,7 @@ func TestOrcaPromptSubmitFails(t *testing.T) {
 		})
 		_, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "hello"})
 		var re *rpc.Error
-		if !errors.As(err, &re) || !maybeDelivered(err) {
+		if !errors.As(err, &re) || !sessionexec.MaybeDelivered(err) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -969,7 +970,7 @@ func TestNotRunningOnAnEngineWithoutResume(t *testing.T) {
 	st.Launcher = "claude-gpt"
 	recordtest.Set(n.state, sidA, st)
 	_, err = request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "hello"})
-	if code, _ := refusalOf(t, err); code != agentStopped {
+	if code, _ := refusalOf(t, err); code != proto.CodeAgentStopped {
 		t.Fatalf("a message to a stopped agent: %v", err)
 	}
 	starts := orcaTypedStarts(o)
@@ -987,7 +988,7 @@ func TestNotRunningOnAnEngineWithoutResume(t *testing.T) {
 	recordtest.Set(n.state, cx, recordtest.Row{Launcher: "codex", Cwd: orcaCwd})
 	o.Reset()
 	_, err = request(t, n, "session.send", map[string]any{"session_id": cx, "text": "hello"})
-	if code, _ := refusalOf(t, err); code != agentStopped {
+	if code, _ := refusalOf(t, err); code != proto.CodeAgentStopped {
 		t.Fatalf("codex: %v", err)
 	}
 	if c := o.Trace("terminal.create", "terminal.send"); len(c) != 0 {

@@ -16,6 +16,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	desktopws "github.com/nwverse/persona/server/internal/node/taskworkspace/desktop"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -153,7 +155,7 @@ func (n *Node) newDesktopSession(ctx context.Context, p runtimeStartParams) (*pr
 		return nil, desktop.ErrNoSessions
 	}
 	if p.PermissionMode == proto.ModePlan && !n.desktopPlanReady("") {
-		return nil, readonlyStartUnsupported()
+		return nil, termflow.ReadonlyStartUnsupported()
 	}
 	if strings.HasPrefix(strings.TrimSpace(p.Prompt), "/") {
 		return nil, desktop.NoCommands() // the first message goes to the inbox
@@ -180,7 +182,7 @@ func (n *Node) newDesktopSession(ctx context.Context, p runtimeStartParams) (*pr
 		}
 	}
 	seedErr := seedDesktopSession(ctx, claude, dir, id, s.Title)
-	path := n.transcriptPath(id)
+	path := n.TranscriptPath(id)
 	if seedErr != nil && path == "" {
 		return nil, desktop.NotSeeded(seedErr)
 	}
@@ -218,7 +220,7 @@ func (n *Node) resumeDesktopSession(ctx context.Context, p runtimeStartParams) (
 		return nil, err
 	}
 	if p.PermissionMode == proto.ModePlan && !n.desktopPlanReady(id) {
-		return nil, readonlyStartUnsupported()
+		return nil, termflow.ReadonlyStartUnsupported()
 	}
 	model, err := desktopSettings(p)
 	if err != nil {
@@ -241,7 +243,7 @@ func (n *Node) resumeDesktopSession(ctx context.Context, p runtimeStartParams) (
 	if pending { // a failed seed can leave its transcript before the start stamps the requested mode
 		if p.PermissionMode == proto.ModePlan {
 			n.state.ConfirmDesktopPlan(id, secgate.PlanThenOf(p.PermissionMode, p.PlanThen, proto.PermissionModes))
-		} else if path := n.transcriptPath(id); !st.DesktopImportPlan() && path != "" {
+		} else if path := n.TranscriptPath(id); !st.DesktopImportPlan() && path != "" {
 			desktop.StampStart(p.PermissionMode, p.Resume, id, path)
 		}
 	}
@@ -263,7 +265,7 @@ func (n *Node) takeDesktopStart(ctx context.Context, s *proto.Session, p runtime
 	}
 	ctx, cancel := context.WithTimeout(ctx, desktopFirstSendWait)
 	defer cancel()
-	if err := n.send(ctx, s.SessionID, p.Prompt, nil, sendOpts{}); err != nil {
+	if err := n.sender().Send(ctx, s.SessionID, p.Prompt, nil, inputwire.SendOptions{}); err != nil {
 		log.Printf("new desktop session %s: the first message did not go in: %v", s.SessionID, err)
 		return sessionexec.DesktopCreatedError(s, err, true)
 	}
@@ -294,7 +296,7 @@ func (n *Node) ensureDesktopImport(ctx context.Context, id string) error {
 	}
 	if n.state != nil {
 		if st, _ := n.state.Get(id); st.DesktopImportPlan() {
-			if err := desktop.StampMode(n.transcriptPath(id), proto.ModePlan); err != nil {
+			if err := desktop.StampMode(n.TranscriptPath(id), proto.ModePlan); err != nil {
 				return fmt.Errorf("could not set Claude Desktop plan mode: %w", err)
 			}
 		}

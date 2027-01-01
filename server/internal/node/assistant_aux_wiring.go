@@ -97,7 +97,7 @@ func (n *Node) profileSession(ctx context.Context, id string, resume bool) (node
 	if resume {
 		busy = func() bool { return n.hasRunningSubagent(id) }
 	}
-	return nodeassistant.NewProfileSession(selected, n.transcriptPath(id), p, busy), nil
+	return nodeassistant.NewProfileSession(selected, n.TranscriptPath(id), p, busy), nil
 }
 
 func (n *Node) selectProfile(ctx context.Context, id, launcher, asked string, resume bool) (string, error) {
@@ -470,7 +470,7 @@ func (n *Node) hasRunningSubagent(id string) bool {
 	if n == nil || id == "" {
 		return false
 	}
-	path := n.transcriptPath(id)
+	path := n.TranscriptPath(id)
 	if path == "" {
 		return false
 	}

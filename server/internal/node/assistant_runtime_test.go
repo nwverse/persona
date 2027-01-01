@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -151,7 +152,7 @@ func TestRuntimeAssistantQueue(t *testing.T) {
 		t.Fatalf("assistant send-now: %s, %v", out, err)
 	}
 	for _, method := range []string{edit, sendNow} {
-		if _, err := nodeCall(t, n, method, map[string]any{"session_id": id + subagentSep + child}); rpcCode(err) != "unsupported" || len(host.got(method)) != 1 {
+		if _, err := nodeCall(t, n, method, map[string]any{"session_id": id + subagentSep + child}); runtimeextras.RPCCode(err) != "unsupported" || len(host.got(method)) != 1 {
 			t.Fatalf("%s forwarded to subagent: %v", method, err)
 		}
 	}
@@ -161,7 +162,7 @@ func TestRuntimeAssistantQueue(t *testing.T) {
 		return conn == nil
 	})
 	for _, method := range []string{edit, sendNow} {
-		if _, err := nodeCall(t, n, method, map[string]any{"session_id": id}); rpcCode(err) != "runtime_away" {
+		if _, err := nodeCall(t, n, method, map[string]any{"session_id": id}); runtimeextras.RPCCode(err) != "runtime_away" {
 			t.Fatalf("%s offline: %v", method, err)
 		}
 	}

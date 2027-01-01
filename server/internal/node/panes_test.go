@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -128,7 +129,7 @@ func TestPaneAddressReachesOnlyTheTerminal(t *testing.T) {
 		t.Error("an empty pane address was accepted")
 	}
 	// The chat paths resolve a session id and never an address: typing into a shell through them is not possible.
-	if pane, err := n.paneFor(ctx, "pane:w1:p2"); err == nil {
+	if pane, err := n.terminalRoutes().PaneFor(ctx, "pane:w1:p2"); err == nil {
 		t.Errorf("paneFor accepted a pane address: %q", pane)
 	}
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": "pane:w1:p2", "text": "rm -rf ~"}); err == nil {
@@ -364,7 +365,7 @@ func TestPanesListSaysWhatEachHostCanDo(t *testing.T) {
 	if err != nil || !strings.Contains(string(b), `"abilities":{"rename":false,"close_pane":false,"split":false,"close_tab":false,"git":false,"run_here":false}`) {
 		t.Errorf("json = %s, %v", b, err)
 	}
-	if drivesScreen(&bmxStubHost{}) {
+	if termflow.DrivesScreen(&bmxStubHost{}) {
 		t.Error("botmux's terminals are driven by the node")
 	}
 }

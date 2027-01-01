@@ -15,6 +15,7 @@ import (
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -86,7 +87,7 @@ func (c agyCLI) autoCompact(ctx context.Context, host *runtimeConn, id string) e
 		return nodeassistant.RuntimeCompactingRefusal(ctx)
 	}
 	busy := func() error {
-		return refusal("busy", i18n.T(i18n.From(ctx), "assistant-conversation_segments.busy"), nil)
+		return sessionexec.Refusal("busy", i18n.T(i18n.From(ctx), "assistant-conversation_segments.busy"), nil)
 	}
 	row, ok := host.row(id)
 	if !ok || row.Starting || (row.Status != proto.StatusIdle && row.Status != proto.StatusDone) || !n.runtimes.ownsLive(host, id) {
@@ -166,7 +167,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 		n.logf("%s", nodekit.VisitorUnisolatedLog(id, cmp.Or(host.agent(), st.Launcher(), "runtime")))
 	}
 	if inbox && host != nil && !n.runtimeSupportsInbox(host) {
-		return nil, refusal(proto.CodeLauncherIncompatible, i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"), map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"})
+		return nil, sessionexec.Refusal(proto.CodeLauncherIncompatible, i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"), map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"})
 	}
 	var agyChannel *agyChannelSpec
 	var own runtimeCompacter

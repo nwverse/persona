@@ -179,7 +179,7 @@ func (n *Node) runCCPluginPermission(entry *resident.Perm, claude claudeProc, in
 	if in.MCPServer != nil {
 		ix.MCPServerName, ix.MCPConfigSource = in.MCPServer.Name, in.MCPServer.Source
 	}
-	if p := n.transcriptPath(sid); p != "" {
+	if p := n.TranscriptPath(sid); p != "" {
 		if st, err := os.Stat(p); err == nil {
 			m := n.meta(p, st)
 			ix.SessionTitle = m.title

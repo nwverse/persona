@@ -13,9 +13,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/assignment"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 	"github.com/nwverse/persona/server/internal/hub/routeowner"
@@ -55,7 +55,7 @@ var errInvalidManager = errors.New("expected a single valid manager ID")
 // (extensionReach); answered 403 codeOtherManager.
 var errOtherManager = errors.New("this extension's manager does not own it")
 
-const codeOtherManager = "other_manager"
+const codeOtherManager = httpauth.CodeOtherManager
 
 // namedManager is the manager r names itself, "" when it names none.
 func namedManager(r *http.Request) string {
@@ -96,22 +96,14 @@ func (h *Hub) knownManager(ctx context.Context, id string) bool {
 
 // rosterHas: id is a manager of the roster (has), and whether the roster could tell (sure: a failed lookup is not
 // "no").
-func (h *Hub) rosterHas(ctx context.Context, id string) (has, sure bool) {
-	if id == assistantwire.AssistantID {
-		return true, true
-	}
-	if c := h.busConnOf(id); c != nil {
-		return c.ident.Role != bus.RoleComponent, true
-	}
-	s := h.managerStore()
-	if s == nil {
-		return false, true
-	}
-	b, err := s.BusIdentityByID(ctx, id)
-	if err != nil {
-		return false, false
-	}
-	return b != nil && b.Role == bus.RoleManager, true
+func (h *Hub) rosterHas(ctx context.Context, id string) (bool, bool) {
+	return routeowner.RosterHas(ctx, id, func(id string) (string, bool) {
+		c := h.busConnOf(id)
+		if c == nil {
+			return "", false
+		}
+		return c.ident.Role, true
+	}, func() routeowner.RosterStore { return h.managerStore() })
 }
 
 // ownerCache keeps the default manager and the roster's identities for a moment: the default is asked on every
@@ -153,7 +145,7 @@ func (h *Hub) defaultOwnerOrErr(ctx context.Context) (string, error) {
 	}
 	gen := c.gen
 	c.mu.Unlock()
-	def, err := h.defaultManagerOrErr(ctx)
+	def, err := h.managerDirectory().DefaultOrErr(ctx)
 	if err != nil {
 		return def, err // the assistant, because the store did not answer: not kept
 	}
@@ -245,7 +237,7 @@ func (h *Hub) refreshDefaultOwner(parent context.Context, gen, myID uint64) {
 		}
 		c.mu.Unlock()
 	}()
-	def, err := h.defaultManagerOrErr(ctx)
+	def, err := h.managerDirectory().DefaultOrErr(ctx)
 	c.mu.Lock()
 	if c.gen == gen {
 		if err != nil {
@@ -378,7 +370,7 @@ func (h *Hub) byMachine(r *http.Request) (string, error) {
 	if mid == "" {
 		mid = r.PathValue("id")
 	}
-	return h.extensionsOwn(r, h.reg().MachineOwner(mid))
+	return h.managerSelector().Own(r, h.reg().MachineOwner(mid))
 }
 
 // byExecutionMachine: the manager of the computer an execution check names in its query or body
@@ -398,84 +390,25 @@ func (h *Hub) byExecutionMachine(r *http.Request) (string, error) {
 
 // bySession: the request's session ({mid}/{sid}); an extension's token, only its own manager's.
 func (h *Hub) bySession(r *http.Request) (string, error) {
-	return h.extensionsOwn(r, h.sessionOwner(r.PathValue("mid"), r.PathValue("sid")))
+	return h.managerSelector().Own(r, h.sessionOwner(r.PathValue("mid"), r.PathValue("sid")))
 }
 
 // byInteraction: the pending interaction ({id}) decides (an extension's token: only its own manager's); one that is
 // no longer pending goes by the request.
 func (h *Hub) byInteraction(r *http.Request) (string, error) {
 	if id := h.interactionOwner(r.PathValue("id")); id != "" {
-		return h.extensionsOwn(r, id)
+		return h.managerSelector().Own(r, id)
 	}
 	return h.managerSelector().Request(r)
-}
-
-// extensionsOwn is owner, the manager of the thing r is about; errOtherManager when r carries an extension's token
-// of another manager (an extension acts on its own manager's things only, as its manager does).
-func (h *Hub) extensionsOwn(r *http.Request, owner string) (string, error) {
-	if p := principalOf(r.Context()); p.Role == roleExtension && p.Manager != "" && owner != p.Manager {
-		return "", errOtherManager
-	}
-	return owner, nil
-}
-
-// extensionReach checks, before the request is served, that an extension's token p is about its own manager's
-// things only: a route of a machine ({mid}, machines/{id}), a session ({mid}/{sid}), a pending card
-// (interactions/{id}) or a conversation (assistant/conversations/{id}) of another manager's is errOtherManager. What a
-// route takes in its query or body is the route's to check (TestEveryExtensionRouteIsBounded). This covers the routes the hub serves itself as much
-// as the ones it forwards by owner (byMachine, bySession, byInteraction check the same).
-func (h *Hub) extensionReach(r *http.Request, p principal) error {
-	if p.Role != roleExtension || p.Manager == "" || h.apiMux == nil {
-		return nil
-	}
-	_, pattern := h.apiMux.Handler(r)
-	route, values := routeowner.PathValues(pattern, r)
-	mid := values["mid"]
-	if mid == "" && strings.HasPrefix(route, "/api/v1/machines/{id}") {
-		mid = values["id"]
-	}
-	if mid != "" && h.reg().MachineOwner(mid) != p.Manager {
-		return errOtherManager
-	}
-	if strings.HasPrefix(route, "/api/v1/interactions/{id}") {
-		if o := h.interactionOwner(values["id"]); o != "" && o != p.Manager {
-			return errOtherManager
-		}
-	}
-	if strings.HasPrefix(route, "/api/v1/assistant/conversations/{id}") {
-		if o := h.conversationOwner(values["id"]); o != "" && o != p.Manager {
-			return errOtherManager
-		}
-	}
-	return nil
 }
 
 // extensionManager is the manager whose extension's token r carries; "" for any other credential (then nothing is
 // limited by it).
 func extensionManager(r *http.Request) string {
-	if p := principalOf(r.Context()); p.Role == roleExtension {
-		return p.Manager
-	}
-	return ""
+	return principalOf(r.Context()).facts().ExtensionManager()
 }
-
-// byConversation: the manager whose conversation {id} is; one no snapshot lists goes by the request.
-// An extension's token reaches only its own manager's conversations.
 func (h *Hub) byConversation(r *http.Request) (string, error) {
-	if p := principalOf(r.Context()); p.Role == roleExtension && p.Manager != "" {
-		if id := h.conversationOwner(r.PathValue("id")); id != "" {
-			if _, err := h.extensionsOwn(r, id); err != nil {
-				return "", err
-			}
-		}
-		return h.managerSelector().Request(r)
-	}
-	if named := namedManager(r); named == "" {
-		if id := h.conversationOwner(r.PathValue("id")); id != "" {
-			return id, nil
-		}
-	}
-	return h.managerSelector().Request(r)
+	return h.managerSelector().ByConversation(r, h.conversationOwner)
 }
 
 // owner resolves r's manager with by and answers routing errors before forwarding.

@@ -304,9 +304,9 @@ func quitLiveCodex(ctx context.Context, t *testing.T, n *Node, pane, codexHome s
 		return false
 	}
 	for i := 0; i < 3 && running(); i++ {
-		_ = n.sendKeys(ctx, pane, "ctrl+c")
+		_ = n.paneIO().SendKeys(ctx, pane, "ctrl+c")
 		sleepCtx(ctx, 500*time.Millisecond)
-		_ = n.sendKeys(ctx, pane, "ctrl+c")
+		_ = n.paneIO().SendKeys(ctx, pane, "ctrl+c")
 		_ = waitLive(ctx, 10*time.Second, func() bool { return !running() })
 	}
 	if running() {

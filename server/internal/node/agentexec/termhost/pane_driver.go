@@ -101,3 +101,28 @@ func (d *PaneDriver) pressCtrlC(ctx context.Context, strict bool, before func() 
 	}
 	return nil
 }
+
+// TerminalTurn translates the common foreground check into the driver's
+// interrupt outcome. No terminal key is sent when the turn already ended.
+type TerminalTurn struct {
+	turn interface {
+		InterruptTurn(context.Context, string) (bool, error)
+	}
+}
+
+func NewTerminalTurn(turn interface {
+	InterruptTurn(context.Context, string) (bool, error)
+}) TerminalTurn {
+	return TerminalTurn{turn}
+}
+
+func (d TerminalTurn) Interrupt(ctx context.Context, b agentexec.Binding, _ agentexec.InterruptRequest) (agentexec.InterruptOutcome, error) {
+	active, err := d.turn.InterruptTurn(ctx, string(b.SessionID))
+	if err != nil {
+		return 0, err
+	}
+	if !active {
+		return agentexec.InterruptNotRunning, nil
+	}
+	return agentexec.InterruptRequested, nil
+}

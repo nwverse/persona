@@ -12,14 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
 )
 
 func resetCodexPipeSeen() { codexdesktop.CodexPipeUp = new(codexdesktop.PipeProbe).Up }

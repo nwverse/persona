@@ -10,9 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
@@ -84,7 +83,7 @@ func (n *Node) sessionStopCheck(ctx context.Context, id string) (devicewire.Sess
 	var missing bool
 	if !n.execution().ObserveIdle(ctx, id, func(ctx context.Context) bool {
 		st, saved := n.state.Get(id)
-		path := n.transcriptPath(id)
+		path := n.TranscriptPath(id)
 		src, registered := n.codexPool.Source(id)
 		if !registered {
 			src = codexdaemon.NewSource(n.legacyCodexHome(), id, "")
@@ -239,7 +238,7 @@ func (n *Node) recordsLoaded() bool {
 // (resumed under another profile or copied to another project: the new writes go to the new copy, the old one stays):
 // the newest is the one. A known path, reported by a hook or found here, is looked for again after half a minute, and
 // stays a candidate: a hook may name a file outside the directories searched.
-func (n *Node) transcriptPath(id string) string { return n.transcriptPathIn(id, nil) }
+func (n *Node) TranscriptPath(id string) string { return n.transcriptPathIn(id, nil) }
 
 // transcriptPathIn is transcriptPath with filesystem lookups shared by the list pass (nil: look up here).
 func (n *Node) transcriptPathIn(id string, pass *listRound) string {
@@ -407,7 +406,7 @@ func (n *Node) file(id string) (*transcript.File, error) {
 
 func (n *Node) exportFile(id string) (*transcript.File, error) {
 	unsupported := func() error {
-		return refusal(proto.CodeNodeOutdated, "The transcript is a database history projection.", nil)
+		return sessionexec.Refusal(proto.CodeNodeOutdated, "The transcript is a database history projection.", nil)
 	}
 	if _, _, projected := n.codexAppHistoryChat(id); projected {
 		return nil, unsupported()
@@ -448,7 +447,7 @@ func (n *Node) transcriptFile(id string) (*transcript.File, error) {
 			return nil, err
 		}
 	} else {
-		p := n.transcriptPath(id)
+		p := n.TranscriptPath(id)
 		if p == "" {
 			return nil, noTranscript{id}
 		}
@@ -495,7 +494,7 @@ func (n *Node) warmTranscripts(ctx context.Context) {
 // copied when its working directory moved). The session list's rev and updated_at read that file, so the items must
 // too (#1423). Relocate to another inode starts over. moved says it pointed the transcript elsewhere.
 func (n *Node) followCopy(id string, f *transcript.File) (moved bool) {
-	if p := n.transcriptPath(id); p != "" && p != f.Where() {
+	if p := n.TranscriptPath(id); p != "" && p != f.Where() {
 		f.Relocate(p)
 		return true
 	}

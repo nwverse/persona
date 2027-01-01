@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 )
 
 // Codex started from the phone (docs/integrations/codex.md "Starting from the phone"), the way session.start does it, against real Codex in the
@@ -179,7 +180,7 @@ func liveStartRound(t *testing.T, n *Node, c *herdr.Client, work, launcher, vari
 	}
 	off := lc.size()
 	word := fmt.Sprintf("again%d", r)
-	if err := n.send(bg, s.SessionID, "Reply with the single word: "+word, nil, sendOpts{}); err != nil {
+	if err := n.sender().Send(bg, s.SessionID, "Reply with the single word: "+word, nil, inputwire.SendOptions{}); err != nil {
 		return fmt.Errorf("send: %w", err)
 	}
 	if err := lc.rolloutAfter(off, 60*time.Second, word, `"final_answer"`); err != nil {

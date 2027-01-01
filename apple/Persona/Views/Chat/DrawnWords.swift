@@ -17,6 +17,9 @@ nonisolated struct DrawnWords: Sendable {
     private(set) var text = ""
     /// The links to the web and to files on the computer, one each even where code or emphasis splits its words.
     private(set) var links: [Target] = []
+    /// Inline person-pill links (`persona-person:`), kept separate from web/file `links` so long-press link lift and
+    /// file-icon scans stay untouched while `InlinePersonPills` still gets exact UTF-16 ranges.
+    private(set) var personLinks: [Target] = []
     /// Where a tap has a meaning of its own, not the word's: links of every kind, and code.
     private(set) var taken: [NSRange] = []
     /// Where a space of the source is not drawn: MarkdownUI leaves it out after bold, a link or code that starts a line, and the
@@ -148,7 +151,16 @@ nonisolated struct DrawnWords: Sendable {
         let range = NSRange(location: text.utf16.count, length: words.utf16.count)
         text += words
         if url != nil || code, range.length > 0 { taken.append(range) }
-        guard let url, range.length > 0, LinkAddress(url) != nil || LinkLift.path(url) != nil else { return }
+        guard let url, range.length > 0 else { return }
+        if PersonPillURL.parse(url) != nil {
+            if let last = personLinks.last, last.url == url, NSMaxRange(last.range) == range.location {
+                personLinks[personLinks.count - 1].range.length += range.length
+            } else {
+                personLinks.append(Target(range: range, url: url))
+            }
+            return
+        }
+        guard LinkAddress(url) != nil || LinkLift.path(url) != nil else { return }
         if let last = links.last, last.url == url, NSMaxRange(last.range) == range.location {
             links[links.count - 1].range.length += range.length
         } else {

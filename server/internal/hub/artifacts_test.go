@@ -29,6 +29,7 @@ import (
 	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
 	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/secretkey"
@@ -45,14 +46,14 @@ func TestArtifactsEndToEndServingIsolationHKDFAndHumanOnly(t *testing.T) {
 		PublicOrigin: "https://pages.example.com",
 	}
 	h.public.mu.Lock()
-	h.public.id = randomToken()
+	h.public.id = httpauth.RandomToken()
 	h.public.mu.Unlock()
-	setAdmin(h, AdminConfig{Access: accessAny})
+	setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessAny})
 
 	// Create an interactive human device token on a single-user hub (no owner_subjects yet).
 	makeDevToken := func(role, kind, machineID string) (string, string) {
 		t.Helper()
-		raw := "jd_" + randomToken()
+		raw := "jd_" + httpauth.RandomToken()
 		id := "dev_" + randomHex(6)
 		if err := store.CreateDeviceToken(ctx, db.DeviceToken{
 			ID:        id,
@@ -334,7 +335,7 @@ func TestArtifactsHumanOnlyRefusalsAllSixActionsAndBus(t *testing.T) {
 	h.cfg.PublicURL = "https://app.example.com"
 	h.cfg.Artifacts = &artifactowner.ArtifactsConfig{PublicOrigin: "https://pages.example.com"}
 	h.public.mu.Lock()
-	h.public.id = randomToken()
+	h.public.id = httpauth.RandomToken()
 	h.public.mu.Unlock()
 
 	// Verify NO bus RPC exists for any of the human-only actions (including permanent delete).
@@ -356,7 +357,7 @@ func TestArtifactsHumanOnlyRefusalsAllSixActionsAndBus(t *testing.T) {
 	h.cfg.Security.AllowReadOnlySessions = true
 	makeDevToken := func(role, kind, machineID string) (string, string) {
 		t.Helper()
-		raw := "jd_" + randomToken()
+		raw := "jd_" + httpauth.RandomToken()
 		id := "dev_" + randomHex(6)
 		dt := db.DeviceToken{
 			ID:        id,
@@ -509,7 +510,7 @@ func TestArtifactsInteractionResolveAutoUpdateBoundariesAndCrossOwner(t *testing
 	h.cfg.PublicURL = "https://app.example.com"
 	h.cfg.Artifacts = &artifactowner.ArtifactsConfig{PublicOrigin: "https://pages.example.com"}
 	h.public.mu.Lock()
-	h.public.id = randomToken()
+	h.public.id = httpauth.RandomToken()
 	h.public.mu.Unlock()
 	issuer := h.HubID()
 
@@ -523,7 +524,7 @@ func TestArtifactsInteractionResolveAutoUpdateBoundariesAndCrossOwner(t *testing
 		t.Fatal(err)
 	}
 	makeEnrolled := func(sub string) (string, string) {
-		raw := "jd_" + randomToken()
+		raw := "jd_" + httpauth.RandomToken()
 		id := "dev_" + randomHex(6)
 		if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: id, Name: "phone", Kind: "ios", Role: roleFull}, hashToken(raw)); err != nil {
 			t.Fatal(err)
@@ -702,14 +703,14 @@ func TestArtifactsAdminTokenlessPauseForceOfflineAndLogMasking(t *testing.T) {
 	h.cfg.PublicURL = "https://app.example.com"
 	h.cfg.Artifacts = &artifactowner.ArtifactsConfig{PublicOrigin: "https://pages.example.com"}
 	h.public.mu.Lock()
-	h.public.id = randomToken()
+	h.public.id = httpauth.RandomToken()
 	h.public.mu.Unlock()
-	setAdmin(h, AdminConfig{Access: accessAny})
+	setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessAny})
 
 	// Seed admin password & log in over TLS to obtain real __Host-persona_admin cookie + CSRF token.
-	pwHash, err := hashAdminPassword("correct-horse-battery-staple")
+	pwHash, err := httpauth.HashAdminPassword("correct-horse-battery-staple")
 	if err != nil {
-		t.Fatalf("hashAdminPassword: %v", err)
+		t.Fatalf("httpauth.HashAdminPassword: %v", err)
 	}
 	if _, err := store.SetAdminPassword(ctx, pwHash, false); err != nil {
 		t.Fatalf("SetAdminPassword: %v", err)
@@ -914,7 +915,7 @@ func TestArtifactsQuotasAndZipBomb(t *testing.T) {
 		},
 	}
 	h.public.mu.Lock()
-	h.public.id = randomToken()
+	h.public.id = httpauth.RandomToken()
 	h.public.mu.Unlock()
 
 	humanTok := artifactTestDevice(t, store, db.DeviceToken{Name: "web", Kind: "web", Role: roleFull})
@@ -1041,7 +1042,7 @@ func TestArtifactsMemberHubForwardingAndAdmin409(t *testing.T) {
 	})
 	member.public.id = "member-hub"
 	member.peerComponent().SetRunningGroup(true, federation.Group{Center: "center-hub", Term: 1})
-	setAdmin(member, AdminConfig{Access: accessAny})
+	setAdmin(member, httpauth.AdminConfig{Access: httpauth.AccessAny})
 	link := &federation.Link{H: member.peerComponent(), HubID: "center-hub", Ctx: ctx}
 	member.peerComponent().SetupPeerHTTP(link)
 	link.Proxy.Transport = registrationTransport(func(req *http.Request) (*http.Response, error) {
@@ -1107,14 +1108,14 @@ func TestArtifactsPermanentDeleteUniform404GCAndAudit(t *testing.T) {
 	h.cfg.PublicURL = "https://app.example.com"
 	h.cfg.Artifacts = &artifactowner.ArtifactsConfig{PublicOrigin: "https://pages.example.com"}
 	h.public.mu.Lock()
-	h.public.id = randomToken()
+	h.public.id = httpauth.RandomToken()
 	h.public.mu.Unlock()
-	setAdmin(h, AdminConfig{Access: accessAny})
+	setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessAny})
 
 	// Admin session for verifying admin endpoints return uniform 404 after deletion.
-	pwHash, err := hashAdminPassword("correct-horse-battery-staple")
+	pwHash, err := httpauth.HashAdminPassword("correct-horse-battery-staple")
 	if err != nil {
-		t.Fatalf("hashAdminPassword: %v", err)
+		t.Fatalf("httpauth.HashAdminPassword: %v", err)
 	}
 	if _, err := store.SetAdminPassword(ctx, pwHash, false); err != nil {
 		t.Fatalf("SetAdminPassword: %v", err)
@@ -1458,10 +1459,10 @@ func TestArtifactsAdminPermanentDeleteAuditAndOwnerNotification(t *testing.T) {
 	h.cfg.PublicURL = "https://app.example.com"
 	h.cfg.Artifacts = &artifactowner.ArtifactsConfig{PublicOrigin: "https://pages.example.com"}
 	h.public.mu.Lock()
-	h.public.id = randomToken()
+	h.public.id = httpauth.RandomToken()
 	h.public.mu.Unlock()
 	issuer := h.HubID()
-	setAdmin(h, AdminConfig{Access: accessAny})
+	setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessAny})
 
 	// Set up registered hub with Owner A and Owner B and connected WS clients.
 	subA, err := store.CreateOwnerSubject(ctx, issuer, "Owner A", "admin-seed", "seed A")
@@ -1473,7 +1474,7 @@ func TestArtifactsAdminPermanentDeleteAuditAndOwnerNotification(t *testing.T) {
 		t.Fatal(err)
 	}
 	makeEnrolled := func(sub string) (rawTok, credID string) {
-		rawTok = "jd_" + randomToken()
+		rawTok = "jd_" + httpauth.RandomToken()
 		credID = "dev_" + randomHex(6)
 		if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: credID, Name: "phone", Kind: "phone", Role: roleFull}, hashToken(rawTok)); err != nil {
 			t.Fatal(err)
@@ -1498,7 +1499,7 @@ func TestArtifactsAdminPermanentDeleteAuditAndOwnerNotification(t *testing.T) {
 	<-clientB.out
 
 	// Admin login.
-	pwHash, err := hashAdminPassword("correct-horse-battery-staple")
+	pwHash, err := httpauth.HashAdminPassword("correct-horse-battery-staple")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1684,7 +1685,7 @@ func TestArtifactsSingleOwnerAutoBindAndAssistantUnpublish(t *testing.T) {
 	h.cfg.PublicURL = "https://app.example.com"
 	h.cfg.Artifacts = &artifactowner.ArtifactsConfig{PublicOrigin: "https://pages.example.com"}
 	h.public.mu.Lock()
-	h.public.id = randomToken()
+	h.public.id = httpauth.RandomToken()
 	h.public.mu.Unlock()
 	issuer := h.HubID()
 
@@ -1693,7 +1694,7 @@ func TestArtifactsSingleOwnerAutoBindAndAssistantUnpublish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tokSolo := "jd_" + randomToken()
+	tokSolo := "jd_" + httpauth.RandomToken()
 	devID := "dev_" + randomHex(6)
 	if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: devID, Name: "web", Kind: "web", Role: roleFull}, hashToken(tokSolo)); err != nil {
 		t.Fatal(err)
@@ -1828,16 +1829,16 @@ func TestArtifactsAgentSessionEndToEndProvenanceAndAutoUpdateIsolation(t *testin
 	h.cfg.PublicURL = "https://app.example.com"
 	h.cfg.Artifacts = &artifactowner.ArtifactsConfig{PublicOrigin: "https://pages.example.com"}
 	h.public.mu.Lock()
-	h.public.id = randomToken()
+	h.public.id = httpauth.RandomToken()
 	h.public.mu.Unlock()
-	setAdmin(h, AdminConfig{Access: accessAny})
+	setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessAny})
 	issuer := h.HubID()
 
 	subA, err := store.CreateOwnerSubject(ctx, issuer, "Owner AG", "admin-1", "test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ownerTok := "jd_" + randomToken()
+	ownerTok := "jd_" + httpauth.RandomToken()
 	devID := "dev_" + randomHex(6)
 	if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: devID, Name: "iphone", Kind: "ios", Role: roleFull}, hashToken(ownerTok)); err != nil {
 		t.Fatal(err)
@@ -2087,7 +2088,7 @@ func TestArtifactsOwnerUploadNewVersionInPlace(t *testing.T) {
 	h.cfg.PublicURL = "https://app.example.com"
 	h.cfg.Artifacts = &artifactowner.ArtifactsConfig{PublicOrigin: "https://pages.example.com"}
 	h.public.mu.Lock()
-	h.public.id = randomToken()
+	h.public.id = httpauth.RandomToken()
 	h.public.mu.Unlock()
 	issuer := h.HubID()
 
@@ -2103,7 +2104,7 @@ func TestArtifactsOwnerUploadNewVersionInPlace(t *testing.T) {
 	makeEnrolled := func(subject string) string {
 		t.Helper()
 		id := "dev_" + randomHex(6)
-		raw := "jd_" + randomToken()
+		raw := "jd_" + httpauth.RandomToken()
 		if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: id, Name: "web", Kind: "web", Role: roleFull}, hashToken(raw)); err != nil {
 			t.Fatalf("CreateDeviceToken: %v", err)
 		}
@@ -2426,7 +2427,7 @@ func TestArtifactsUpdatePreservesExpiryAndSummaryAndDraftReuseAndRestoreActiveOn
 	h.cfg.PublicURL = "https://app.example.com"
 	h.cfg.Artifacts = &artifactowner.ArtifactsConfig{PublicOrigin: "https://pages.example.com"}
 	h.public.mu.Lock()
-	h.public.id = randomToken()
+	h.public.id = httpauth.RandomToken()
 	h.public.mu.Unlock()
 
 	tokA := artifactTestDevice(t, store, db.DeviceToken{
@@ -2593,7 +2594,7 @@ func TestArtifactsUpdatePreservesExpiryAndSummaryAndDraftReuseAndRestoreActiveOn
 func artifactTestDevice(t *testing.T, store *db.DB, tok db.DeviceToken) string {
 	t.Helper()
 	tok.ID = "dev_" + randomHex(6)
-	raw := "jd_" + randomToken()
+	raw := "jd_" + httpauth.RandomToken()
 	if err := store.CreateDeviceToken(t.Context(), tok, hashToken(raw)); err != nil {
 		t.Fatalf("CreateDeviceToken(%s): %v", tok.ID, err)
 	}
