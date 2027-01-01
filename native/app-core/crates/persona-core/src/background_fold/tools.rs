@@ -10,6 +10,7 @@ pub(super) struct Call<'a> {
     urgent: bool,
     action: bool,
     dispatcher: bool,
+    incomplete_close: bool,
     input: &'a Value,
     incomplete: bool,
 }
@@ -82,6 +83,10 @@ impl<'a> Call<'a> {
         let mut input = item.tool_input.as_ref().unwrap_or(&Value::Null);
         let incomplete = item.incomplete() || clipped(input);
         let dispatcher = matches!(name, "persona_tool_call" | "persona_call");
+        // A direct schedule call is incomplete for HasOwnerAlertAttempt only when storage
+        // lost bytes. A clipped finish argument itself also vetoes silent completion.
+        let incomplete_close =
+            (name == "supervision_finish" && incomplete) || (name == "schedule_run_quiet" && item.incomplete());
         if dispatcher {
             let envelope = input.as_object().ok_or("invalid tool envelope")?;
             if envelope.keys().any(|s| {
@@ -108,6 +113,7 @@ impl<'a> Call<'a> {
             urgent,
             action,
             dispatcher,
+            incomplete_close,
             input,
             incomplete,
         })
@@ -132,11 +138,14 @@ impl<'a> Call<'a> {
             facts.block(Lock::OwnerContent);
             facts.promoted_or_failed = true;
         }
-        facts.promoted_or_failed |= matches!(self.name, "ask_user" | "notify_user" | "urgent_call");
+        facts.promoted_or_failed |=
+            self.incomplete_close || matches!(self.name, "ask_user" | "notify_user" | "urgent_call");
     }
 
     pub(super) fn unpaired(&self, facts: &mut Evidence) {
         facts.block(Lock::Unknown);
+        // HasOwnerAlertAttempt needs a receipt to rule out escalation, even before a later silent finish.
+        facts.promoted_or_failed |= matches!(self.name, "task_review" | "task_plan" | "ask_escalate");
         // All quiet calls need a successful receipt, even when another one already closed.
         if self.name == "schedule_run_quiet" {
             facts.quiet_schedule = Some(false);

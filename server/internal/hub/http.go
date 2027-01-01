@@ -2349,7 +2349,7 @@ func (h *Hub) clientAdmission() httpauth.ClientAdmission[principal] {
 			return r.WithContext(context.WithValue(ctx, requestClientKey{}, c))
 		},
 		Stopping:     func() bool { return h.stopping.Load() || h.quiesce.switching.Load() },
-		AwaitManager: h.slot.AwaitManager, Check: func(ctx context.Context) (string, error) {
+		AwaitManager: h.slot.AwaitManager, AwaitHello: h.bus.initialHello.Await, Check: func(ctx context.Context) (string, error) {
 			return requestClientOf(ctx).incompatibility(h.admissionPolicy())
 		},
 		RejectWS: h.rejectClientWS,

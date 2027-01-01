@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Compile an independent C client against the exact release library and check its dynamic C exports (#8560, #8912).
 # The client replays the unchanged spec fixtures through every pure C projection: sort's empty_list, Needs You (18),
+# agent bots (8 rows + 2 orders + 3 chat lists), attention (6 summaries),
 # Assistant entries (64 snapshots + 13 grouped trays), triage (75 decisions + 14 lists + 3 related-key sets),
 # session search (32 shared arrays + 2 Web regressions), chat search (20 items), Inbox (65), sidebar chats (39),
 # fold changes and sources (13 + 11 cases, including swapped manifest checks),
@@ -55,6 +56,7 @@ args=("$ROOT/spec/fixtures" "$WORK/tests/entries_manifest.json" \
   "$WORK/tests/todo_counts_pref_scope_file_types_manifest.json" \
   "$WORK/tests/rewind_edit_manifest.json" \
   "$WORK/tests/graph_layout_minutes_wait_prompt_cache_manifest.json" \
+  "$WORK/tests/agent_summaries_manifest.json" \
   "$OUT/due_decay_scroll.json")
 "$OUT/c_abi_smoke" "${args[@]}"
 # Verify the positional contract with the compiled client too. Keep older argument slots intact.
@@ -71,8 +73,11 @@ expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:22}" "${args[@]:23}"
 expect_failure 1 'FAIL graph_layout/manifest' "${args[@]:0:21}" "${args[22]}" "${args[21]}" "${args[@]:23}"
 printf 'test-c-abi: ok missing argument 23 (exit 2), swapped arguments 22/23 (exit 1)\n'
 expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:23}" "${args[@]:24}"
-expect_failure 1 'FAIL due_decay_scroll/manifest' "${args[@]:0:22}" "${args[23]}" "${args[22]}" "${args[@]:24}"
+expect_failure 1 'FAIL agent summaries/manifest' "${args[@]:0:22}" "${args[23]}" "${args[22]}" "${args[@]:24}"
 printf 'test-c-abi: ok missing argument 24 (exit 2), swapped arguments 23/24 (exit 1)\n'
+expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:24}" "${args[@]:25}"
+expect_failure 1 'FAIL due_decay_scroll/manifest' "${args[@]:0:23}" "${args[24]}" "${args[23]}" "${args[@]:25}"
+printf 'test-c-abi: ok missing argument 25 (exit 2), swapped arguments 24/25 (exit 1)\n'
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
 python3 -I -c 'import pathlib,re,sys
 header=pathlib.Path(sys.argv[1]).read_text()

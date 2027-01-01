@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/memtrim"
@@ -157,6 +158,7 @@ type busState struct {
 	epochs         bus.EpochTracker
 	handover       bus.HandoverHold
 	childProbation hubedge.ChildProbationTracker
+	initialHello   httpauth.ManagerHello[busPresence]
 	moduleHold     taskcaps.ModuleHold
 	features       taskcaps.FeatureNotifier // tells the apps of features other than their hello's (hello.go)
 }
@@ -638,8 +640,7 @@ func (h *Hub) resumeBusEpochs() {
 }
 
 func (h *Hub) swapActiveBusConnLocked(c *busConn, p busPresence, epoch int64) (old *busConn, prev busPresence, reason string) {
-	old = h.bus.current[c.ident.ID]
-	if old != nil {
+	if old = h.bus.current[c.ident.ID]; old != nil {
 		prev = old.presence
 	}
 	if old == c {
@@ -775,6 +776,7 @@ func (h *Hub) busAccept(ctx context.Context, c *busConn, p busPresence) error {
 	}
 	old, prevPresence, closeReason := h.swapActiveBusConnLocked(c, p, epoch)
 	h.bus.mu.Unlock()
+	h.bus.initialHello.Changed() // capabilities are visible; never wait on the bus reader
 	c.once.Do(func() { close(c.helloed) })
 	if staleProb != nil {
 		staleProb.close(bus.CloseReplaced, "superseded probation")
@@ -921,6 +923,7 @@ func (h *Hub) handleManagerHandover(ctx context.Context, c *busConn, p assistant
 		}
 		curPresence := c.presence
 		h.bus.mu.Unlock()
+		h.bus.initialHello.Changed() // promotion publishes capabilities without another hello
 		if old != nil && old != c {
 			old.close(bus.CloseReplaced, cmp.Or(closeReason, "handover confirmed"))
 		}

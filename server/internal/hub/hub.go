@@ -156,12 +156,9 @@ type Hub struct {
 
 	// linkDesktops: the computers whose Persona Link says the user is at them (desktops.go); guarded by mu.
 	linkDesktops linkDesktops
-
-	// stopping: a planned stop has begun (beginStop, docs/operations/hub-restart.md): what the stop itself causes (machines going
-	// offline, their questions ending) is not news for the apps, which reconnect to the next hub in a moment.
+	// stopping: suppress stop-induced offline events while apps reconnect (beginStop, docs/operations/hub-restart.md).
 	stopping atomic.Bool
-	// slot: the hub's edge started this process (hub_edge.go, docs/operations/hub-restart.md "Blue-green switching: the hub's edge"); it listens on the edge's
-	// sockets, and an update or a rollback hands over to the next slot instead of exec'ing. nil: the hub listens itself.
+	// slot: edge-owned sockets and handover (hub_edge.go); nil means the hub listens itself.
 	slot *hubedge.Slot
 	// deltas: the live text of each session's message being generated, as last relayed (machine, session -> text): a
 	// client subscribing in the middle of it gets it after the backlog instead of waiting for the next token.
@@ -455,9 +452,9 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	startResidentHandoverWatch(ctx, h.build, h.logf)
 	h.sayMovedSections()
 	h.sayRetiredKeys()
-	h.slot.ExpectManager(h.cfg.Assistant.StartsBuiltin()) // before serveHTTP listens: clients' first requests wait for it
-	// The assistant, its own process on the bus (assistant_process.go); it carries the machines, so the hub's stop
-	// waits for it as it waited for the node connections.
+	h.slot.ExpectManager(h.cfg.Assistant.StartsBuiltin()) // ordinary HTTP startup admission
+	h.bus.initialHello.Configure(h.cfg.Assistant.StartsBuiltin() || h.cfg.Assistant.ServiceBound(), h.defaultOwnerOrErr, h.managerStore(), h.liveManagerHello)
+	// The stop waits for the assistant process and its machines (assistant_process.go).
 	h.nodeWorkers.Add(1)
 	go func() {
 		defer h.nodeWorkers.Done()

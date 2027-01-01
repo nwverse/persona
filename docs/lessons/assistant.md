@@ -2208,6 +2208,15 @@ A real sign-in attempt through ego lite ran into four walls in a row:
 - A mark for "the owner was told" that is kept for a computer outlives the conversation it was told about, and hides the next
   problem. It is kept with the conversations that wait, and counts while one of them does.
 
+## A question the computer did not answer is not a no (2027-01-02, #52863)
+
+- Choosing a launcher asks the computer about one after another. A question that failed was noted, but the note was read only
+  when the whole choice failed. The computer came back before the next question, and the message ran on the default without a
+  word. Once an answer is missing, nothing that is chosen after it counts, also when the choice succeeds.
+- An empty result hides the same thing: a launcher list that could not be read looked like a launcher of no agent. Return the
+  error beside the value where a choice depends on it.
+- To reproduce it, let only the first question fail. A test that keeps the computer away for all of them passes either way.
+
 ## Do not hold a message back for what only a new process can change
 
 A kept message waited for hours behind a Monitor, retried with back-off and refused each time. The conversation had

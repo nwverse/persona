@@ -37,6 +37,32 @@ fn project(projection: unsafe extern "C" fn(*const u8, usize) -> PersonaCoreByte
     serde_json::from_slice(&output).expect("the C ABI returned non-JSON bytes")
 }
 
+#[cfg(all(feature = "agent-bots", not(feature = "release-android")))]
+#[test]
+fn c_abi_empty_agent_lists_are_not_refusals() {
+    use persona_core::{persona_core_project_agent_bots as bots, persona_core_project_attention as attention};
+    use serde_json::json;
+    assert_eq!(
+        project(bots, &json!({"operation":"order","rows":[],"pins":[]})),
+        json!({"order":[],"needsYou":0})
+    );
+    assert_eq!(
+        project(
+            attention,
+            &json!({"sessions":[],"interactions":[],"mutes":{"sessions":[],"spaces":[]}})
+        ),
+        json!({"needs_you":0,"more":0,"items":[]})
+    );
+    assert!(call(bots, br#"{"operation":"chats","machineId":"m","node":{"bot_id":"b","chats":[]},"mayCreate":false,"mayCreate":true}"#).is_none());
+    assert!(
+        call(
+            attention,
+            br#"{"sessions":[],"interactions":[],"mutes":{"sessions":[],"spaces":[]},"cap":1,"cap":0}"#
+        )
+        .is_none()
+    );
+}
+
 #[cfg(not(feature = "release-android"))]
 #[test]
 fn c_abi_entries_distinguishes_empty_lists_from_an_invalid_snapshot() {
