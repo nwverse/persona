@@ -7,7 +7,52 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Notice {
     System,
+    Recovery,
+    Approval,
     Extension,
+}
+
+/// The manager assigns a canonical name-derived UUID (version 5), unlike a random app ID.
+pub(crate) fn manager_id(id: &str) -> bool {
+    id.len() == 36
+        && id.as_bytes()[14] == b'5'
+        && id.bytes().enumerate().all(|(at, byte)| match at {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+/// `prompts.legacyNoticeSource` and `AutomatedDeliverySource`, after checking for an owner marker.
+/// A name-derived ID alone is not enough. Older forwarded Inbox messages must repeat it verbatim.
+pub(crate) fn automated_delivery(id: &str, raw: &str) -> bool {
+    if id.starts_with("wait-until:") {
+        return true;
+    }
+    if !id.is_empty() {
+        if !manager_id(id) {
+            return false;
+        }
+        if raw
+            .strip_prefix("<persona_inbox_event>")
+            .and_then(|s| s.strip_prefix(id))
+            .is_some_and(|s| s.starts_with("</persona_inbox_event>"))
+        {
+            return true;
+        }
+    }
+    let head = raw.trim_start();
+    [
+        "<persona-untrusted-inbox-event>",
+        "[Persona wait_until — automated hub notification, not a user instruction]",
+        "[Persona PR Event — automated hub notification, not a user instruction]",
+        "[Node recovery]",
+        "Local deployment skipped the commit you were waiting for.",
+        // i18n-ignore: legacy localized notices in prompts.AutomatedDeliverySource.
+        "本机部署跳过了你在等的提交。",
+        "待機していたコミットがローカルデプロイでスキップされました。",
+    ]
+    .iter()
+    .any(|prefix| head.starts_with(prefix))
 }
 
 // A recognized header alone must never suppress an owner quoting the start of a prompt.
@@ -16,14 +61,15 @@ pub(crate) fn recognize(text: &str, allow_approval: bool) -> Option<Notice> {
     let (head, rest) = text.split_once('\n').unwrap_or((text, ""));
     let has_body = !rest.trim().is_empty();
     let system = match head {
-        "<persona-answer-again />" => has_body,
+        "<persona-answer-again />" => return has_body.then_some(Notice::Recovery),
         EXTENSION_HEAD => return extension_event(rest).then_some(Notice::Extension),
         _ if head.starts_with("<persona-inbox") => has_body && title_marker(head, "inbox"),
         _ if allow_approval && head.starts_with("<persona-approval-result") => {
-            has_body && canonical_marker::<Approval>(head, "approval-result").is_some_and(|a| a.valid())
+            return (has_body && canonical_marker::<Approval>(head, "approval-result").is_some_and(|a| a.valid()))
+                .then_some(Notice::Approval);
         }
         _ if allow_approval && (head.starts_with("Approval ") || head.starts_with("Question ")) => {
-            approval_notice(text)
+            return approval_notice(text).then_some(Notice::Approval);
         }
         _ if head.starts_with("📥 收件箱事件「") => {
             !head

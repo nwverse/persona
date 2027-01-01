@@ -840,7 +840,9 @@ bytes to each reader and pin both results for question and plan tools. Trimming 
 
 For old supervision messages compare both the raw transcript and the hub-annotated items. The raw classifier can
 recover the source without recovering the user level. `transcripttext.Project` preserves both, so a decision-only
-round marked for the owner survives on the client.
+round marked for the owner survives on the client. Replay the same text with an app ID, a restart ID and a logical
+relay ID: only the right delivery restores a missing recovery or approval marker. Check queued blocks on both sides
+of a wake, since entry membership alone does not determine which turn receives the promotion.
 
 ## Compare slot and time values as numbers, not JSON spellings (#52893)
 

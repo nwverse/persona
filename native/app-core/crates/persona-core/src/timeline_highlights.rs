@@ -170,7 +170,6 @@ struct Group {
     separate: bool,
     origin: Option<Origin>,
     supervision: bool,
-    legacy_user_level: bool,
 }
 
 // An image and the source-bearing text can be separate blocks in the same entry. Classify
@@ -216,12 +215,15 @@ fn classify<'a>(
         let mut marks = BTreeSet::new();
         let mut uses = HashMap::new();
         let mut results = HashMap::new();
-        let mut promoted = group.legacy_user_level;
+        // Promotion is evidence from the actual turn, including queued blocks but never past a wake.
+        let mut promoted = false;
         for item in turn {
             if stars.contains(&item.id) {
                 marks.insert(Mark::Starred);
             }
-            promoted |= item.promoted();
+            if group.origin == Some(Origin::Supervision) && !promoted {
+                promoted = item.promoted();
+            }
             if let Some(call) = item.call() {
                 match item.kind {
                     Kind::ToolUse => {

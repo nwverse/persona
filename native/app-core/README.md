@@ -1129,7 +1129,9 @@ Rust, the independent C11 client, host JNI and ArkTS compare every result in [ma
   `{inputs, stars}` for one cold session (up to 8 MiB). Both return `{inputs}` with compact positions only.
   Text and image blocks share an entry stem. A hidden exchange still ends the preceding turn. Leading attachment
   markup is ignored for `/loop` detection, not for input presence. Old unmarked notices retain their system or
-  extension origin. Hub annotation preserves the first supervision level before evaluating decision-only turns.
+  extension origin. The replay follows hub annotation for restart continuations, relayed approvals and the first
+  supervision level. Queued blocks can promote a decision only inside the turn, never beyond a wake. The Go
+  comparison checks the raw reader separately, including where it lacks the delivery metadata.
   Only live calls, stars and owner answers introduce marks. Existing `conclusion` marks survive normalization; obsolete marks and
   `changed_files` do not. The default `origin_format: "display"` uses `scheduled` and `relay`; `"wire"` emits
   the original `scheduled_task` and `conversation` spellings. Both are checked separately. The transcript classifier

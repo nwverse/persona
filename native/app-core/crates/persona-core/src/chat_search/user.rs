@@ -8,6 +8,7 @@ use serde_json::Value;
 use super::{Group, Message, Projection, injected, lines};
 use crate::{
     compat::{CONTEXT_TAGS, message_namespaces},
+    legacy_notice::automated_delivery,
     turns,
 };
 
@@ -152,35 +153,6 @@ fn source_metadata(body: &str) -> Option<injected::Source> {
         "notice" if source.owner_subscribed => Some(injected::Source::SubscribedNotice),
         _ => Some(injected::Source::Other),
     }
-}
-
-/// `legacyNoticeSource`: ordinary app IDs protect quotations of notices. A wait wake is
-/// identified by its ID in every language. A manager's name-derived UUID alone is not enough.
-fn automated_delivery(id: &str, raw: &str) -> bool {
-    if id.starts_with("wait-until:") {
-        return true;
-    }
-    if !id.is_empty() {
-        if !pattern!(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$").is_match(id) {
-            return false;
-        }
-        if raw.starts_with(&format!("<persona_inbox_event>{id}</persona_inbox_event>")) {
-            return true;
-        }
-    }
-    let head = raw.trim_start();
-    [
-        "<persona-untrusted-inbox-event>",
-        "[Persona wait_until — automated hub notification, not a user instruction]",
-        "[Persona PR Event — automated hub notification, not a user instruction]",
-        "[Node recovery]",
-        "Local deployment skipped the commit you were waiting for.",
-        // i18n-ignore: legacy localized notices in prompts.AutomatedDeliverySource.
-        "本机部署跳过了你在等的提交。",
-        "待機していたコミットがローカルデプロイでスキップされました。",
-    ]
-    .iter()
-    .any(|prefix| head.starts_with(prefix))
 }
 
 fn is_answer(raw: &str) -> bool {

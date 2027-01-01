@@ -1,10 +1,11 @@
 //! Input membership and the normalized origin that the native timeline displays.
 
-use super::{Block, Group, Kind};
+use super::{Block, Group, Kind, Role};
 use crate::background_fold::{
     matches_delivery,
-    text::{Prompt, legacy_prompt, opening},
+    text::{Opening, Prompt, legacy_prompt, opening},
 };
+use crate::legacy_notice::{Notice, automated_delivery, manager_id, recognize};
 use crate::projection_input::{message_source, optional_word, word};
 use serde::{Deserialize, Serialize};
 
@@ -154,14 +155,94 @@ pub(super) struct Automation {
     sender_type: Option<Sender>,
 }
 
+const LOGICAL_RELAY: &str = "segment-once:relay-";
+
 impl Block {
     pub(super) fn promoted(&self) -> bool {
-        self.supervision_user
-            || self.fold.as_ref().is_some_and(|f| f.supervision_user)
-            || self
-                .injected
-                .as_ref()
-                .is_some_and(|i| i.state == Some(State::Supervise) && i.level == Some(Level::User))
+        if self.supervision_user || self.fold.as_ref().is_some_and(|f| f.supervision_user) {
+            return true;
+        }
+        if let Some(injected) = &self.injected {
+            return injected.state == Some(State::Supervise) && injected.level == Some(Level::User);
+        }
+        // transcripttext.Project can recover the level even when ItemSource already found
+        // supervision. A relay needs a matching source; an app delivery never qualifies.
+        let id = self.client_msg_id.as_str();
+        if self.role != Role::User
+            || self.kind != Kind::Text
+            || !self.from.is_empty()
+            || !(id.is_empty() || id.starts_with(LOGICAL_RELAY))
+        {
+            return false;
+        }
+        let text = opening(&self.text);
+        if legacy_prompt(text.body) != Some(Prompt::User) {
+            return false;
+        }
+        let meta = text.source.and_then(message_source);
+        if text.source.is_some() && meta.is_none() {
+            return false; // owner or malformed explicit provenance
+        }
+        let source = self.source.as_ref().map(|s| s.kind);
+        if id.is_empty() {
+            return source != Some(Provenance::Scheduled);
+        }
+        source == Some(Provenance::Supervision)
+            || source.is_none() && meta.is_some_and(|s| s.kind == "supervision" && matches_delivery(id, &s))
+    }
+
+    fn provenance(&self, text: &Opening<'_>) -> Option<Provenance> {
+        if let Some(source) = &self.source {
+            return Some(source.kind);
+        }
+        let injected = self.injected.as_ref().map(|i| i.origin());
+        if self.kind != Kind::Text || !self.from.is_empty() {
+            return injected;
+        }
+        let id = self.client_msg_id.as_str();
+        if let Some(raw) = text.source {
+            let Some(meta) = message_source(raw) else {
+                return injected;
+            };
+            if matches_delivery(id, &meta) {
+                return Some(
+                    Provenance::deserialize(serde_json::Value::String(meta.kind)).unwrap_or(Provenance::Unknown),
+                );
+            }
+            return injected.or_else(|| {
+                (manager_id(id) && meta.kind == "notice" && meta.title.as_deref() == Some("Inbox"))
+                    .then_some(Provenance::System)
+            });
+        }
+        if injected.is_some() {
+            return injected;
+        }
+        if automated_delivery(id, &self.text) {
+            return Some(Provenance::System);
+        }
+        // A restart ID carries only answer-again. A logical relay without a source can
+        // carry an approval result, but never a pasted extension event or digest.
+        if !id.is_empty() {
+            if id.starts_with("turn-resume:") {
+                return (recognize(text.body, false) == Some(Notice::Recovery)).then_some(Provenance::System);
+            }
+            return (id.starts_with(LOGICAL_RELAY) && recognize(text.body, true) == Some(Notice::Approval))
+                .then_some(Provenance::System);
+        }
+        if text.relay {
+            return Some(Provenance::Relay);
+        }
+        match legacy_prompt(text.body) {
+            Some(Prompt::User | Prompt::Supervision) => Some(Provenance::Supervision),
+            Some(Prompt::Continuation) => Some(Provenance::AutoContinue),
+            Some(Prompt::Followup) => Some(Provenance::Scheduled),
+            _ => match recognize(text.body, true) {
+                Some(Notice::Extension) => Some(Provenance::Extension),
+                Some(Notice::System | Notice::Recovery | Notice::Approval) => Some(Provenance::System),
+                None if crate::cache_window::automatic_prompt(text.body) => Some(Provenance::System),
+                None => None,
+            },
+        }
     }
 }
 
@@ -263,45 +344,13 @@ fn image_tail(text: &str) -> Option<&str> {
 impl Group {
     pub(super) fn observe(&mut self, item: &Block, index: usize) {
         let text = opening(&item.text);
-        let mut source = item.source.as_ref().map(|s| s.kind);
-        let mut continuation = item.injected.as_ref().is_some_and(|injection| {
+        let source = item.provenance(&text);
+        let continuation = item.injected.as_ref().is_some_and(|injection| {
             matches!(
                 injection.state,
                 Some(State::Wake | State::LimitContinue | State::LimitFallback)
             )
         });
-        let local = item.kind == Kind::Text && item.from.is_empty();
-        if source.is_none()
-            && local
-            && let Some(meta) = text.source.and_then(message_source)
-            && matches_delivery(item.client_msg_id.as_str(), &meta)
-        {
-            source = Some(Provenance::deserialize(serde_json::Value::String(meta.kind)).unwrap_or(Provenance::Unknown));
-        }
-        if source.is_none() {
-            source = item.injected.as_ref().map(|i| i.origin());
-        }
-        if source.is_none() && local && item.client_msg_id.as_str().is_empty() && text.source.is_none() {
-            source = match legacy_prompt(text.body) {
-                Some(Prompt::User) => {
-                    self.legacy_user_level = true;
-                    Some(Provenance::Supervision)
-                }
-                Some(Prompt::Supervision) => Some(Provenance::Supervision),
-                Some(Prompt::Continuation) => {
-                    continuation = true;
-                    Some(Provenance::AutoContinue)
-                }
-                Some(Prompt::Followup) => Some(Provenance::Scheduled),
-                _ if text.relay => Some(Provenance::Relay),
-                _ => match crate::legacy_notice::recognize(text.body, true) {
-                    Some(crate::legacy_notice::Notice::Extension) => Some(Provenance::Extension),
-                    Some(crate::legacy_notice::Notice::System) => Some(Provenance::System),
-                    None if crate::cache_window::automatic_prompt(text.body) => Some(Provenance::System),
-                    None => None,
-                },
-            };
-        }
         let bot = item
             .botmux
             .as_ref()
