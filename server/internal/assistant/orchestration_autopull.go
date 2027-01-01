@@ -134,19 +134,30 @@ func (s *Service) autopullCanonMachine(machine string) string {
 
 func (s *Service) autopullNow() time.Time { return s.autopull.Now() }
 
+// autopullKey maps a leading conversation (or fixed id) to the stable id the replenish book keys by.
+func (s *Service) autopullKey(ctx context.Context, id string) string {
+	if id == "" {
+		return ""
+	}
+	if key, err := s.directionStoredKey(ctx, id); err == nil && key != "" {
+		return key
+	}
+	return id
+}
+
 func (s *Service) recordAutopullReplenishTodoCreated(ctx context.Context, dirID, todoID string) {
-	s.autopull.RecordReplenishTodoCreated(ctx, s.store(), s.logf, dirID, todoID)
+	s.autopull.RecordReplenishTodoCreated(ctx, s.store(), s.logf, s.autopullKey(ctx, dirID), todoID)
 }
 
 func (s *Service) recordAutopullReplenishTodoDeleted(ctx context.Context, t Todo, now time.Time) {
 	var supervisor string
 	var supUpdated time.Time
 	if t.Supervision != nil {
-		supervisor = t.Supervision.Supervisor
+		supervisor = s.autopullKey(ctx, t.Supervision.Supervisor)
 		supUpdated = t.Supervision.UpdatedAt
 	}
 	ev := autopull.NewDeletedTodoEvent(
-		t.ID, t.Notes, t.DirectionID, supervisor, t.Origin,
+		t.ID, t.Notes, s.autopullKey(ctx, t.DirectionID), supervisor, s.autopullKey(ctx, t.Origin),
 		t.DoneAt != nil && !t.Cancelled() && t.DoneBy != db.DoneByCancelled && t.StartError == "",
 		t.Cancelled() || t.CancelledAt != nil || t.DoneBy == db.DoneByCancelled || (t.Supervision != nil && t.Supervision.State == todobook.ReviewCancelled),
 		t.CancelledAt, t.DoneAt, supUpdated, t.UpdatedAt, t.CreatedAt,
@@ -366,7 +377,7 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 	}
 	activeSet := make(map[string]bool, len(dirs))
 	for _, d := range dirs {
-		activeSet[d.id] = true
+		activeSet[s.autopullKey(ctx, d.id)] = true
 	}
 	s.autopull.PruneCooldowns(ctx, s.store(), s.logf, activeSet, now)
 	if len(dirs) == 0 {
@@ -412,11 +423,12 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 			break
 		}
 		dir := dirs[idx]
+		dirKey := s.autopullKey(ctx, dir.id)
 		if sweep.Woken() >= maxPerTick {
 			sweep.RecordSkip(dir.id, assistantwire.SelfCheckAutopullTickCap)
 			continue
 		}
-		if s.autopull.InCooldown(dir.id, now, cooldown) {
+		if s.autopull.InCooldown(dirKey, now, cooldown) {
 			sweep.RecordSkip(dir.id, assistantwire.SelfCheckAutopullCooldown)
 			continue
 		}
@@ -487,7 +499,7 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 				}
 				break
 			}
-			s.autopull.RecordWake(dir.id, now)
+			s.autopull.RecordWake(dirKey, now)
 			if err != nil && !errors.Is(err, errSupervisionRelayUnconfirmed) {
 				if inQuietHours && !supervisequeue.RelayInDoubt(err) {
 					s.clearAutopullQuietTurn(dir.machine, dir.id)
@@ -573,9 +585,9 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 			s.clearAutopullReplenishTurn(dir.machine, dir.id)
 			break
 		}
-		s.autopull.RecordWake(dir.id, now)
+		s.autopull.RecordWake(dirKey, now)
 		if err == nil || errors.Is(err, errSupervisionRelayUnconfirmed) || supervisequeue.RelayInDoubt(err) {
-			s.autopull.RecordReplenishWake(ctx, s.store(), s.logf, dir.id, now)
+			s.autopull.RecordReplenishWake(ctx, s.store(), s.logf, dirKey, now)
 		}
 		if err != nil && !errors.Is(err, errSupervisionRelayUnconfirmed) {
 			if !supervisequeue.RelayInDoubt(err) {

@@ -39,6 +39,25 @@ func (c *Component) isDirectionLead(ctx context.Context, sid string) bool {
 	return c.directions != nil && sid != "" && c.directions.IsDirectionLead(ctx, sid)
 }
 
+// pinKey maps the conversation or fixed id a call names to the stable key the pin is stored under.
+func (c *Component) pinKey(ctx context.Context, dir string) (string, error) {
+	if identity, ok := c.directions.(DirectionIdentity); ok {
+		return identity.DirectionKey(ctx, dir)
+	}
+	return dir, nil
+}
+
+// pinLead answers the conversation to show for a stored key; without an identity port (unit fakes) the key is shown.
+func (c *Component) pinLead(ctx context.Context, key string) string {
+	if identity, ok := c.directions.(DirectionIdentity); ok {
+		if lead, ok := identity.DirectionLead(ctx, key); ok {
+			return lead
+		}
+		return ""
+	}
+	return key
+}
+
 func (c *Component) readDirectionPins(ctx context.Context) (map[string]assistantwire.ModelDirectionPin, int64, error) {
 	st := c.host.Store()
 	if st == nil {
@@ -64,7 +83,12 @@ func (c *Component) DirectionModelPin(ctx context.Context, dir string) (assistan
 		c.host.Logf("direction pins: %v", err)
 		return assistantwire.ModelDirectionPin{}, false
 	}
-	pin, ok := pins[dir]
+	key, err := c.pinKey(ctx, dir)
+	if err != nil {
+		c.host.Logf("direction pin identity: %v", err)
+		return assistantwire.ModelDirectionPin{}, false
+	}
+	pin, ok := pins[key]
 	if !ok || pin.Provider == "" || !c.isDirectionLead(ctx, dir) {
 		return assistantwire.ModelDirectionPin{}, false
 	}
@@ -101,15 +125,19 @@ func (c *Component) updateDirectionPin(ctx context.Context, dir string, pin *ass
 		if err != nil {
 			return false, err
 		}
-		cur, had := pins[dir]
+		key, err := c.pinKey(ctx, dir)
+		if err != nil {
+			return false, err
+		}
+		cur, had := pins[key]
 		if pin == nil && (!had || match != nil && !match(cur)) {
 			return false, nil
 		}
 		next := maps.Clone(pins)
 		if pin == nil {
-			delete(next, dir)
+			delete(next, key)
 		} else {
-			next[dir] = *pin
+			next[key] = *pin
 		}
 		_, updated, err := store.CompareSettingsRevisions(ctx, map[string]int64{DirectionPinsKey: revision}, map[string]any{DirectionPinsKey: next})
 		if err != nil {
@@ -214,9 +242,13 @@ func (c *Component) directionPinList(ctx context.Context) (assistantwire.ModelDi
 		return assistantwire.ModelDirectionPins{}, err
 	}
 	out := assistantwire.ModelDirectionPins{Pins: []assistantwire.ModelDirectionPin{}}
-	for _, id := range slices.Sorted(maps.Keys(pins)) {
-		if pin := pins[id]; pin.Provider != "" {
-			pin.DirectionID = wireids.SessionID(id)
+	for _, key := range slices.Sorted(maps.Keys(pins)) {
+		if pin := pins[key]; pin.Provider != "" {
+			lead := c.pinLead(ctx, key)
+			if lead == "" {
+				return assistantwire.ModelDirectionPins{}, errors.New("direction pin's lead is unknown")
+			}
+			pin.DirectionID = wireids.SessionID(lead)
 			out.Pins = append(out.Pins, pin)
 		}
 	}
@@ -224,8 +256,12 @@ func (c *Component) directionPinList(ctx context.Context) (assistantwire.ModelDi
 		out.Leads = []assistantwire.ModelDirectionLead{}
 		for _, id := range c.directions.DirectionLeads(ctx) {
 			title, _, _ := c.switchAllConversation(ctx, "", id)
+			key, err := c.pinKey(ctx, id)
+			if err != nil {
+				return assistantwire.ModelDirectionPins{}, err
+			}
 			out.Leads = append(out.Leads, assistantwire.ModelDirectionLead{DirectionID: wireids.SessionID(id), Title: cmp.Or(title, id),
-				Pinned: pins[id].Provider != ""})
+				Pinned: pins[key].Provider != ""})
 		}
 	}
 	return out, nil
@@ -319,14 +355,14 @@ func (s *switchAllPlan) planPins(ctx context.Context) (map[string]bool, error) {
 		return nil, err
 	}
 	pinned := map[string]bool{}
-	for _, id := range slices.Sorted(maps.Keys(pins)) {
-		pin := pins[id]
-		if pin.Provider == "" || !c.isDirectionLead(ctx, id) {
+	for key, pin := range pins {
+		lead := c.pinLead(ctx, key)
+		if lead == "" || pin.Provider == "" || !c.isDirectionLead(ctx, lead) {
 			continue
 		}
-		pinned[id] = true
-		title, _, _ := c.switchAllConversation(ctx, "", id)
-		s.skip(assistantwire.ModelSwitchTargetKindConversation, id, cmp.Or(title, id), assistantwire.ModelSwitchSkipCodePinnedDirection, "")
+		pinned[lead] = true
+		title, _, _ := c.switchAllConversation(ctx, "", lead)
+		s.skip(assistantwire.ModelSwitchTargetKindConversation, lead, cmp.Or(title, lead), assistantwire.ModelSwitchSkipCodePinnedDirection, "")
 	}
 	return pinned, nil
 }

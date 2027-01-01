@@ -139,6 +139,14 @@ type DirectionPort interface {
 	DirectionPinPick(ctx context.Context, machine, sid string) (ModelPick, bool)
 }
 
+// DirectionIdentity maps a wire direction id (a leading conversation or the fixed id) to the stable storage key and
+// back to the conversation that leads it. The root supplies the seat-backed mapping; unit fakes that lack it keep the
+// pre-handoff identity mapping.
+type DirectionIdentity interface {
+	DirectionKey(ctx context.Context, id string) (string, error)
+	DirectionLead(ctx context.Context, key string) (string, bool)
+}
+
 // ConversationPolicyPort supplies assistant-owned policy gates, conversation switch metadata, and pick-change
 // notifications applied during purpose execution, model picking, and Switch all models.
 type ConversationPolicyPort interface {

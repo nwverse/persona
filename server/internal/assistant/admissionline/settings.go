@@ -323,9 +323,9 @@ func MachineView(id, name, osName string, isHub bool, eff Effective, dedicated [
 	}
 }
 
-// DirectionCap resolves the direction line from the exact conversation id, the direction's
-// displayed name, the knowledge-base project and finally the global value. Empty ids/names skip
-// their map. Nil and zero mean unlimited.
+// DirectionCap resolves the direction line from the direction's stable id, the direction's displayed name, the
+// knowledge-base project and finally the global value. The root maps the supervising conversation to that id before
+// calling. Empty ids/names skip their map. Nil and zero mean unlimited.
 func DirectionCap(cfg assistantwire.AdmissionSettings, direction, directionName, project string) int {
 	if direction != "" {
 		if cap, ok := cfg.DirectionCapByDirection[direction]; ok && cap > 0 {

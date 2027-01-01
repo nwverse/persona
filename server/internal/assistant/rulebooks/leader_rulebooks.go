@@ -50,8 +50,9 @@ func (c *Component) LeaderSection(ctx context.Context, machine, session string, 
 	personal := ownersPersonal(ctx, machine, session)
 	now := time.Now()
 	d := prompts.LeaderRulebooks{Language: answerlang.Of(c.host.Hello(ctx).Locale)}
+	directionKey := c.directionKey(ctx, session)
 	for _, cfg := range books {
-		if !cfg.Audience.InjectSnapshot || !rulebookForLeader(cfg.Audience, session, project) {
+		if !cfg.Audience.InjectSnapshot || !rulebookForLeader(cfg.Audience, directionKey, project) {
 			continue
 		}
 		entries, err := c.Entries(ctx, cfg.Slug, personal)
@@ -74,8 +75,25 @@ func (c *Component) LeaderSection(ctx context.Context, machine, session string, 
 	return prompts.RenderLeaderRulebooks(d)
 }
 
-// rulebookForLeader says whether audience a includes the leader conversation session of a direction in project.
-func rulebookForLeader(a assistantwire.RulebookAudience, session, project string) bool {
+// directionKey is the stable id the leader:<id> audience is stored against. Hosts without the mapping (unit fakes)
+// answer the conversation id, which is the fixed id before a handoff.
+func (c *Component) directionKey(ctx context.Context, id string) string {
+	if id == "" {
+		return ""
+	}
+	if h, ok := c.host.(interface {
+		DirectionKey(context.Context, string) (string, error)
+	}); ok {
+		if key, err := h.DirectionKey(ctx, id); err == nil && key != "" {
+			return key
+		}
+	}
+	return id
+}
+
+// rulebookForLeader says whether audience a includes the direction key of the leader conversation in project. The
+// stored leader: role is the direction's stable id; project matching is unchanged.
+func rulebookForLeader(a assistantwire.RulebookAudience, directionKey, project string) bool {
 	if a.Project != "" && a.Project != project {
 		return false
 	}
@@ -83,7 +101,7 @@ func rulebookForLeader(a assistantwire.RulebookAudience, session, project string
 		if role == "leader" {
 			return true
 		}
-		if want, ok := strings.CutPrefix(role, "leader:"); ok && want != "" && (want == session || want == project) {
+		if want, ok := strings.CutPrefix(role, "leader:"); ok && want != "" && (want == directionKey || want == project) {
 			return true
 		}
 	}

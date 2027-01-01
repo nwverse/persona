@@ -47,6 +47,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/directionid"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -103,8 +104,20 @@ func (s *Service) enforceReadonlyRole(ctx context.Context, t *PlanTask, cache ma
 		})
 }
 
+// directionResolver maps an entry id to the direction the seats name for it; a broken succession fails closed.
+func (s *Service) directionResolver(ctx context.Context) manualreview.DirectionResolver {
+	return func(c context.Context, id string) (directionid.ID, error) {
+		ids, err := s.supervisors(c).Identities(c, []string{id})
+		if err != nil {
+			var zero directionid.ID
+			return zero, err
+		}
+		return ids.Of(id), nil
+	}
+}
+
 func (s *Service) enforceReviewParentGate(ctx context.Context, caller string, tasks []PlanTask, starting bool, roles map[string]rolePolicyLookup) ([]string, error) {
-	gate := manualreview.NewGate(s.store(), s.taskTodoForConversation, s.logf).WithParents(s.todo, func() []Todo { return s.todos.openWork(true) }, s.openTodoRepositories,
+	gate := manualreview.NewGate(s.store(), s.taskTodoForConversation, s.logf).WithDirectionResolver(s.directionResolver(ctx)).WithParents(s.todo, func() []Todo { return s.todos.openWork(true) }, s.openTodoRepositories,
 		func(ids []string) (map[string]bool, error) {
 			verdicts, err := s.todoVerdictsReadFor(ctx, ids, nil, nil, func(p sceneuse.TrackPolicy) bool { return p.DeniesMainRead() })
 			visible := map[string]bool{}

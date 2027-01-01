@@ -523,6 +523,11 @@ func (s *Service) models() *models.Component {
 		},
 		DirectionLeads:  func(ctx context.Context) []string { return directionLeads(s, ctx) },
 		IsDirectionLead: s.isLeader, DirectionPinPick: s.leadPinPick,
+		DirectionKey: s.directionStoredKey,
+		DirectionLead: func(ctx context.Context, key string) (string, bool) {
+			lead := s.directionLeadWire(ctx, key)
+			return lead, lead != ""
+		},
 		FollowAcrossAgents:       s.followHandoffOn,
 		HistoryTimeout:           func() time.Duration { return historyTimeout },
 		TaskStartTimeout:         func() time.Duration { return taskStartTimeout },

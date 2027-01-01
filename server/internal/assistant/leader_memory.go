@@ -173,6 +173,11 @@ func (s *Service) visibleLedgerUserDecisions(ctx context.Context, machine, sessi
 		return assembled{}
 	}
 	now := time.Now().UTC()
+	// Decision tags carry the direction's stable id; match the direction this session currently leads.
+	sessionDirection := session
+	if key, err := s.directionStoredKey(ctx, session); err == nil && key != "" {
+		sessionDirection = key
+	}
 	todosLoaded := false
 	lookupTodo := func(id string) (Todo, bool) {
 		if id == "" {
@@ -208,7 +213,7 @@ func (s *Service) visibleLedgerUserDecisions(ctx context.Context, machine, sessi
 		dirID := entryDirectionID(e)
 		matchesSession := e.Source.Session == session || slices.Contains(e.RelayedVia, session)
 		matchesProject := projectSlug != "" && slices.Contains(e.Scope.Project, projectSlug)
-		matchesDir := dirID != "" && dirID == session
+		matchesDir := dirID != "" && dirID == sessionDirection
 		matchesTodo := hasTodo && ((todo.Supervision != nil && todo.Supervision.Supervisor == session) ||
 			todo.Origin == session ||
 			(todo.DirectionID != "" && todo.DirectionID == session) ||

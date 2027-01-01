@@ -254,6 +254,13 @@ func (s *Service) taskDirectionAndProject(ctx context.Context, t *PlanTask) (dir
 		},
 		func() string { return s.taskDirectionOf(ctx, t) },
 	)
+	// The policy match keys on the direction's stable id, not the conversation that currently leads it.
+	if dirID != "" {
+		if fixed, err := s.directionStoredKey(ctx, dirID); err == nil {
+			dirID = fixed
+		}
+	}
+	return
 }
 
 // taskStartFacts collects the task's immutable work facts for start-defaults matching and safety guardrails.

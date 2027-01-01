@@ -64,6 +64,8 @@ type modelsPorts struct {
 	DirectionLeads           func(ctx context.Context) []string
 	IsDirectionLead          func(ctx context.Context, sid string) bool
 	DirectionPinPick         func(ctx context.Context, machine, sid string) (models.ModelPick, bool)
+	DirectionKey             func(ctx context.Context, id string) (string, error)
+	DirectionLead            func(ctx context.Context, key string) (string, bool)
 	FollowAcrossAgents       func(ctx context.Context) bool
 	HistoryTimeout           func() time.Duration
 	TaskStartTimeout         func() time.Duration
@@ -289,6 +291,20 @@ func (h modelsHost) IsDirectionLead(ctx context.Context, sid string) bool {
 
 func (h modelsHost) DirectionPinPick(ctx context.Context, machine, sid string) (models.ModelPick, bool) {
 	return h.modelsPorts.DirectionPinPick(ctx, machine, sid)
+}
+
+func (h modelsHost) DirectionKey(ctx context.Context, id string) (string, error) {
+	if h.modelsPorts.DirectionKey == nil {
+		return id, nil
+	}
+	return h.modelsPorts.DirectionKey(ctx, id)
+}
+
+func (h modelsHost) DirectionLead(ctx context.Context, key string) (string, bool) {
+	if h.modelsPorts.DirectionLead == nil {
+		return key, true
+	}
+	return h.modelsPorts.DirectionLead(ctx, key)
 }
 
 func (h modelsHost) FollowAcrossAgents(ctx context.Context) bool {

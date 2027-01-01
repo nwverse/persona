@@ -201,12 +201,13 @@ func (c *Component) auditRules(ctx context.Context, t auditTarget, now, asOf tim
 	}
 	rules := map[assistantwire.LedgerEntryID]string{}
 	budget := 24000
+	directionKey := c.directionKey(ctx, cmp.Or(t.Direction, t.Session))
 	for _, b := range c.LoadRulebooks(ctx) {
 		if t.Direction == "" {
 			if b.Audience.Project != "" || !slices.Contains(b.Audience.Roles, "main") {
 				continue
 			}
-		} else if !rulebookForLeader(b.Audience, t.Session, project) {
+		} else if !rulebookForLeader(b.Audience, directionKey, project) {
 			continue
 		}
 		entries, err := c.Entries(ctx, b.Slug, personal)

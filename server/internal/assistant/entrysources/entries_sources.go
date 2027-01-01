@@ -76,6 +76,25 @@ func interactionTodoID(ix proto.Interaction) string {
 	return ""
 }
 
+// directionTagOf names the direction id a scope value refers to, stored under the direction's stable id. Hosts without
+// the identity mapping (unit fakes) use the value as given, which is the fixed id before a handoff.
+func (c *Component) directionTagOf(ctx context.Context, id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ""
+	}
+	if h, ok := c.host.(interface {
+		DirectionKey(context.Context, string) (string, error)
+	}); ok {
+		key, err := h.DirectionKey(ctx, id)
+		if err != nil || strings.TrimSpace(key) == "" {
+			return ""
+		}
+		id = key
+	}
+	return DirectionTagPrefix + id
+}
+
 func (c *Component) cardDecisionScopeAndMeta(ctx context.Context, ix proto.Interaction) (projects []string, tags []string, expiresAt time.Time) {
 	addProject := func(slug string) {
 		slug = strings.TrimSpace(slug)
@@ -95,17 +114,17 @@ func (c *Component) cardDecisionScopeAndMeta(ctx context.Context, ix proto.Inter
 		addTag(TodoTagPrefix + todoID)
 		addProject(project)
 		if sup := strings.TrimSpace(supervisor); sup != "" && c.host.IsLeader(ctx, sup) {
-			addTag(DirectionTagPrefix + sup)
+			addTag(c.directionTagOf(ctx, sup))
 			if len(projects) == 0 {
 				slug, _ := c.host.LeaderBoundProject(ctx, sup)
 				addProject(slug)
 			}
 		} else if d := strings.TrimSpace(direction); d != "" {
-			addTag(DirectionTagPrefix + d)
+			addTag(c.directionTagOf(ctx, d))
 		}
 	}
 	if c.host.IsLeader(ctx, ix.SessionID) {
-		addTag(DirectionTagPrefix + ix.SessionID)
+		addTag(c.directionTagOf(ctx, ix.SessionID))
 		if len(projects) == 0 {
 			slug, _ := c.host.LeaderBoundProject(ctx, ix.SessionID)
 			addProject(slug)

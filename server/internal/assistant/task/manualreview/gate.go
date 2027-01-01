@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/directionid"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
@@ -163,8 +164,9 @@ type Task struct {
 type Gate struct {
 	store Store
 	lookup
-	parent func(context.Context, string, string) (book.Todo, error)
-	logf   func(string, ...any)
+	parent  func(context.Context, string, string) (book.Todo, error)
+	resolve DirectionResolver
+	logf    func(string, ...any)
 }
 
 func (g Gate) Enforce(ctx context.Context, caller string, tasks []Task, starting bool) ([]string, error) {
@@ -178,13 +180,21 @@ func (g Gate) Enforce(ctx context.Context, caller string, tasks []Task, starting
 			continue
 		}
 		if policy == nil {
-			cfg, err := Resolve(ctx, g.store, caller)
+			cfg, err := Resolve(ctx, g.store, caller, g.resolve)
 			if err != nil {
 				return nil, err
 			}
 			policy = &cfg
 		}
-		mode := policy.For(t.direction)
+		var dir directionid.ID
+		if len(policy.Directions) > 0 {
+			d, err := g.resolve(ctx, t.direction)
+			if err != nil {
+				return nil, err
+			}
+			dir = d
+		}
+		mode := policy.For(dir)
 		// A main-conversation dispatch may omit the parent's direction.
 		// Resolve its persisted label before considering ordinary takeover.
 		if t.explicit() && t.Parent != "" && len(policy.Directions) > 0 {
@@ -193,9 +203,13 @@ func (g Gate) Enforce(ctx context.Context, caller string, tasks []Task, starting
 				return nil, err
 			}
 			if found {
+				pdir, err := g.resolve(ctx, parent.DirectionID)
+				if err != nil {
+					return nil, err
+				}
 				effective := *policy
 				effective.Mode = mode
-				mode = effective.For(parent.DirectionID)
+				mode = effective.For(pdir)
 			}
 		}
 		if mode == Off && !t.attached {
@@ -241,6 +255,12 @@ func NewGate(st Store, parent func(context.Context, string, string) (book.Todo, 
 
 func (g Gate) WithParents(find func(context.Context, string) (book.Todo, bool, error), open func() []book.Todo, repos func(context.Context, []string) (map[string][]repository.TaskRepository, error), visible func([]string) (map[string]bool, error)) Gate {
 	g.lookup = lookup{Find: find, Open: open, Repositories: repos, Visible: visible}
+	return g
+}
+
+// WithDirectionResolver supplies the conversation/fixed-id to direction mapping used by the per-direction table.
+func (g Gate) WithDirectionResolver(resolve DirectionResolver) Gate {
+	g.resolve = resolve
 	return g
 }
 

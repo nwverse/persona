@@ -93,6 +93,7 @@ type fakeHost struct {
 	recall    func([]proto.AssistantEntry) []proto.AssistantEntry // RecallMemory; nil gives the page as it is
 	extension []proto.AssistantEntry                              // what RecallExtensionMemory answers
 	calls     []string
+	directionKey func(string) (string, error)
 }
 
 func (h *fakeHost) call(format string, args ...any) {

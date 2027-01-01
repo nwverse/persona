@@ -470,14 +470,15 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		{Setting: settings.ManagerEntry(manualreview.Key, getSet),
 			get: func(ctx context.Context) (string, error) { return manualreview.Document(ctx, s.store()) },
 			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-				if _, err := manualreview.Parse(raw); err != nil {
+				saved, err := manualreview.RewriteKeys(ctx, raw, s.directionResolver(ctx))
+				if err != nil {
 					return nil, err
 				}
 				before, err := manualreview.Document(ctx, s.store())
 				if err != nil {
 					return nil, err
 				}
-				return &ownChange{preview: &settingChangePreview{before: before, after: string(raw)}, apply: func(ctx context.Context) (string, error) { return manualreview.Save(ctx, s.store(), raw) }}, nil
+				return &ownChange{preview: &settingChangePreview{before: before, after: string(saved)}, apply: func(ctx context.Context) (string, error) { return manualreview.Save(ctx, s.store(), saved) }}, nil
 			}},
 		{Setting: settings.ManagerEntry(maxReworkRoundsKey, getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.maxReworkRounds(ctx)), nil },
@@ -2860,6 +2861,7 @@ func (s *Service) rulebooks() *rulebooks.Component {
 			return s.supervisionRoleOf(ctx, id).IsLeader()
 		},
 		DirectionProject:  s.rulebookDirectionProject,
+		DirectionKey:      s.directionStoredKey,
 		EntriesReadAccess: func(id string) (bool, bool) { return s.entries().ReadAccess(id) },
 		EntriesChanged:    s.rulebookEntriesChanged,
 	}).WithAdvisor(s.models(), s.directionLeadIDs, s.directionMachineNow, s.outwardReader)

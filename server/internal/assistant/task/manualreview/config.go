@@ -9,6 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/directionid"
+	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 )
 
 const Key = "assistant.review_slot_gate"
@@ -68,25 +71,97 @@ func Document(ctx context.Context, store Store) (string, error) {
 	return `"off"`, nil
 }
 
-// Resolve reads at dispatch time. A task label cannot lower the caller's policy.
-func Resolve(ctx context.Context, store Store, caller string) (config, error) {
+// DirectionResolver turns an entry id (a leading conversation or the direction's fixed id) into the direction it names.
+// A failed mapping read fails the dispatch; the zero id means no direction and is not an error.
+type DirectionResolver func(context.Context, string) (directionid.ID, error)
+
+// DirectionKey is the fixed id a direction is stored under.
+func DirectionKey(d directionid.ID) string { return directionidadapt.Store(d).ID }
+
+var (
+	errDirectionUnknown    = errors.New("review slot gate names a direction that cannot be resolved")
+	errDirectionCollision  = errors.New("review slot gate maps two direction keys to the same direction")
+	errDirectionUnresolved = errors.New("review slot gate needs the direction identities to resolve its keys")
+)
+
+// Resolve reads at dispatch time. A task label cannot lower the caller's policy. The table is keyed by the direction a
+// caller leads: with no per-direction entry the identities are not read, so a mapping failure cannot block a dispatch
+// whose global mode alone decides.
+func Resolve(ctx context.Context, store Store, caller string, resolve DirectionResolver) (config, error) {
 	doc, err := Document(ctx, store)
 	if err != nil {
 		return config{}, err
 	}
 	c, err := Parse([]byte(doc))
-	if m, ok := c.Directions[strings.TrimSpace(caller)]; ok {
-		c.Mode = m
+	if err != nil {
+		return config{}, err
 	}
-	return c, err
+	if len(c.Directions) > 0 {
+		if resolve == nil {
+			return config{}, errDirectionUnresolved
+		}
+		d, err := resolve(ctx, caller)
+		if err != nil {
+			return config{}, err
+		}
+		if key := DirectionKey(d); key != "" {
+			if m, ok := c.Directions[key]; ok {
+				c.Mode = m
+			}
+		}
+	}
+	return c, nil
 }
 
-func (c config) For(direction string) string {
-	m := c.Directions[strings.TrimSpace(direction)]
+func (c config) For(direction directionid.ID) string {
+	m := c.Directions[DirectionKey(direction)]
 	if m == Enforce || m == Shadow && c.Mode == Off {
 		return m
 	}
 	return c.Mode
+}
+
+// RewriteKeys turns the direction keys of a saved document into the fixed ids the directions keep. Two wire keys that
+// name one direction are refused, as duplicate keys were. When every key already is its direction's fixed id the
+// document bytes are returned unchanged.
+func RewriteKeys(ctx context.Context, raw json.RawMessage, resolve DirectionResolver) (json.RawMessage, error) {
+	c, err := Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(c.Directions) == 0 {
+		return raw, nil
+	}
+	if resolve == nil {
+		return nil, errDirectionUnresolved
+	}
+	mapped := make(map[string]string, len(c.Directions))
+	changed := false
+	for key, mode := range c.Directions {
+		d, err := resolve(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		fixed := DirectionKey(d)
+		if fixed == "" {
+			return nil, errDirectionUnknown
+		}
+		if _, dup := mapped[fixed]; dup {
+			return nil, errDirectionCollision
+		}
+		mapped[fixed] = mode
+		if fixed != key {
+			changed = true
+		}
+	}
+	if !changed {
+		return raw, nil
+	}
+	out, err := json.Marshal(config{Mode: c.Mode, Directions: mapped})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func Save(ctx context.Context, st Store, raw json.RawMessage) (string, error) {

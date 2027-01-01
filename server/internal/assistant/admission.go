@@ -191,13 +191,18 @@ func (s *Service) admissionMachineFacts(ctx context.Context, machineID string) (
 	return osName, nodeTimezone, isHub
 }
 
-// directionCap resolves one start's direction line. The count is taken per supervising conversation, so the first and
-// exact match is DirectionCapByDirection keyed by that conversation id; the same map also accepts the direction's
-// displayed name for a hand-written setting. A task's knowledge-base project stays as the fallback the original gate
-// shipped with, then the global DirectionCap. Nil and zero mean unlimited; only a positive value imposes a limit.
+// directionCap resolves one start's direction line. The setting is keyed by the direction's stable id, so the
+// supervising conversation taskDirection reports is mapped through the seats first. The same map also accepts the
+// direction's displayed name for a hand-written setting. A task's knowledge-base project stays as the fallback the
+// original gate shipped with, then the global DirectionCap. Nil and zero mean unlimited; only a positive value imposes
+// a limit. The in-flight count keeps matching the supervising conversation (directionCountLocked).
 func (s *Service) directionCap(ctx context.Context, direction, project string, cfg AdmissionSettings) int {
 	name, _ := s.directionDisplayName(ctx, direction)
-	return admissionline.DirectionCap(cfg, direction, name, project)
+	key := direction
+	if fixed, err := s.directionStoredKey(ctx, direction); err == nil {
+		key = fixed
+	}
+	return admissionline.DirectionCap(cfg, key, name, project)
 }
 
 // directionDisplayName is the displayed name of a current leader conversation (the directions tree's name), so a

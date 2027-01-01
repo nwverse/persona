@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -249,24 +250,34 @@ func (s *Service) fileDirectionSessionInput(ctx context.Context, in fileDirectio
 			}, nil
 		}
 		if *in.Target != "" {
-			rec, known, ok := s.directions().Snapshot(ctx, *in.Target)
+			ids, idErr := s.supervisors(ctx).Identities(ctx, []string{*in.Target})
+			if idErr != nil {
+				return directionFilingResult{}, &directionRefusal{
+					status: http.StatusServiceUnavailable, code: "direction_unavailable", err: errDirectionUnavailable,
+				}, nil
+			}
+			d := ids.Of(*in.Target)
+			fixed := directionidadapt.Store(d).ID
+			ask.target = &fixed
+			lead, _ := ids.Lead(d) // record, leader and space are read by the conversation that leads it
+			rec, known, ok := s.directions().Snapshot(ctx, lead)
 			if !ok {
 				return directionFilingResult{}, &directionRefusal{
 					status: http.StatusServiceUnavailable, code: "direction_unavailable", err: errDirectionUnavailable,
 				}, nil
 			}
-			if in.Extension && s.directionHiddenFromExtension(ctx, *in.Target, rec, known) {
+			if in.Extension && s.directionHiddenFromExtension(ctx, lead, rec, known) {
 				return directionFilingResult{}, &directionRefusal{
 					status: http.StatusNotFound, code: "direction_not_found", err: errDirectionNotFound,
 				}, nil
 			}
-			if *in.Target == cfg.Main || !slices.Contains(cfg.Leaders, *in.Target) {
+			if lead == "" || lead == cfg.Main || !slices.Contains(cfg.Leaders, lead) {
 				ask.dir = cond(known, directionEndedState, directionUnknown)
 			}
-		}
-		if *in.Target != "" && ask.listed {
-			if space, known := s.conversationSpace(ctx, *in.Target); known && spaceOf(ask.row) != space {
-				ask.spaceOK = false
+			if ask.listed && lead != "" {
+				if space, spaceKnown := s.conversationSpace(ctx, lead); spaceKnown && spaceOf(ask.row) != space {
+					ask.spaceOK = false
+				}
 			}
 		}
 	}
@@ -276,6 +287,18 @@ func (s *Service) fileDirectionSessionInput(ctx context.Context, in fileDirectio
 		}
 	}
 	out, refusal, err := s.fileDirectionSession(ctx, ask)
+	if err == nil && refusal == nil {
+		// Answer with the conversation clients know; a direction with no current lead leaves the field empty rather
+		// than exposing its fixed id as a conversation.
+		if out.Direction != nil {
+			lead := s.directionLeadWire(ctx, *out.Direction)
+			out.Direction = &lead
+		}
+		if out.Previous != nil {
+			lead := s.directionLeadWire(ctx, *out.Previous)
+			out.Previous = &lead
+		}
+	}
 	if err == nil && refusal == nil && out.Changed {
 		// The snapshot's keep follows the book at once (#11515), and publishing builds the tree again. Never under the
 		// book's lock: fileDirectionSession has let it go, and the snapshot reads the book.
@@ -576,14 +599,71 @@ func (s *Service) directionSessionsLocked(ctx context.Context) bool {
 }
 
 // directionSessionRecords returns a value copy: readers never hold or mutate the book's live map.
+// directionStoredKey is the fixed id a wire entry id names ("" for no direction).
+func (s *Service) directionStoredKey(ctx context.Context, id string) (string, error) {
+	if id == "" {
+		return "", nil
+	}
+	ids, err := s.supervisors(ctx).Identities(ctx, []string{id})
+	if err != nil {
+		return "", err
+	}
+	return directionidadapt.Store(ids.Of(id)).ID, nil
+}
+
+// directionLeadWire is the conversation to show for a fixed id, "" when it has no current lead.
+func (s *Service) directionLeadWire(ctx context.Context, fixed string) string {
+	if fixed == "" {
+		return ""
+	}
+	ids, err := s.supervisors(ctx).Identities(ctx, []string{fixed})
+	if err != nil {
+		return ""
+	}
+	if lead, ok := ids.Lead(directionidadapt.Restore(directionidadapt.Record{ID: fixed})); ok {
+		return lead
+	}
+	return ""
+}
+
 func (s *Service) directionSessionRecords(ctx context.Context) (map[string]directionFiling, error) {
 	b := &s.directionFilings
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if !s.directionSessionsLocked(ctx) {
+		b.mu.Unlock()
 		return nil, errors.New("direction sessions could not be read")
 	}
-	return directionRecordsOf(b.m), nil
+	records := directionRecordsOf(b.m)
+	b.mu.Unlock()
+	return s.directionRecordsForLeads(ctx, records), nil
+}
+
+// directionRecordsForLeads presents the book's stored fixed direction ids as the lead conversations the placement and
+// hidden-space checks key on; an entry with no current lead becomes "" so it is placed nowhere. An unreadable identity
+// leaves the keys as stored, which the conversation-keyed lookups miss and the hidden check fails closed on.
+func (s *Service) directionRecordsForLeads(ctx context.Context, records map[string]directionFiling) map[string]directionFiling {
+	if len(records) == 0 {
+		return records
+	}
+	known := make([]string, 0, len(records))
+	for _, e := range records {
+		if e.Direction != "" {
+			known = append(known, e.Direction)
+		}
+	}
+	ids, err := s.supervisors(ctx).Identities(ctx, known)
+	if err != nil {
+		return records
+	}
+	for key, e := range records {
+		if e.Direction == "" {
+			continue
+		}
+		lead, _ := ids.Lead(directionidadapt.Restore(directionidadapt.Record{ID: e.Direction}))
+		e.Direction = lead
+		records[key] = e
+	}
+	return records
 }
 
 func (s *Service) directionOrigins(ctx context.Context) (map[string]origins.Origin, error) {

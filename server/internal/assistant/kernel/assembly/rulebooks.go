@@ -30,6 +30,7 @@ type rulebooksPorts struct {
 	OwnerReader       func(ctx context.Context, machine string, session string) bool
 	IsLeader          func(ctx context.Context, id string) bool
 	DirectionProject  func(ctx context.Context, id string) (project string, open bool)
+	DirectionKey      func(ctx context.Context, id string) (string, error)
 	EntriesReadAccess func(id string) (bool, bool)
 	EntriesChanged    func(ev assistantwire.AssistantEntriesChanged) error
 }
@@ -108,6 +109,13 @@ func (h rulebooksHost) IsLeader(ctx context.Context, id string) bool {
 
 func (h rulebooksHost) DirectionProject(ctx context.Context, id string) (project string, open bool) {
 	return h.rulebooksPorts.DirectionProject(ctx, id)
+}
+
+func (h rulebooksHost) DirectionKey(ctx context.Context, id string) (string, error) {
+	if h.rulebooksPorts.DirectionKey == nil {
+		return id, nil
+	}
+	return h.rulebooksPorts.DirectionKey(ctx, id)
 }
 
 func (h rulebooksHost) EntriesReadAccess(id string) (bool, bool) {
