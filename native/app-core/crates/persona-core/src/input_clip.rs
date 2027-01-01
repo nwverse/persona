@@ -56,14 +56,15 @@ pub fn clip(json: &str, encoding: Encoding) -> Result<String, &'static str> {
         Encoding::Go => json.len(),
         Encoding::Sdk => encoded,
     };
+    let mut size = encoded;
     if original > MAX_INPUT {
-        let size = doc.shorten_strings(encoded);
+        size = doc.shorten_strings(size);
         if size > MAX_INPUT {
-            let size = doc.structural_size(size);
-            doc.prune(size, original, MAX_INPUT);
+            size = doc.structural_size(size);
+            size = doc.prune(size, original, MAX_INPUT);
         }
     }
-    let out = doc.render();
+    let out = doc.render(size);
     if out.len() > MAX_INPUT {
         return Err("input_clip: output exceeds budget");
     }
@@ -105,7 +106,7 @@ enum Container {
     Array,
 }
 
-impl Document {
+impl Document<'_> {
     fn shorten_strings(&mut self, mut first: usize) -> usize {
         let mut kept = 0;
         let mut long = Vec::new();
@@ -129,7 +130,7 @@ impl Document {
         if first <= MAX_INPUT || long.is_empty() {
             for (id, _, clipped) in long {
                 if let Some(quoted) = clipped {
-                    self.nodes[id].part = Part::Atom(quoted);
+                    self.nodes[id].part = Part::Atom(quoted.into());
                 }
             }
             return first;
@@ -150,7 +151,7 @@ impl Document {
                 let clipped = self.encoding.quote(&cut(&original.decoded, share));
                 if original.decoded.len() > share + NOTE_ROOM || clipped.len() < cost {
                     cost = clipped.len();
-                    *part = Part::Atom(clipped);
+                    *part = Part::Atom(clipped.into());
                 }
             }
             size += cost - 2;
@@ -158,7 +159,7 @@ impl Document {
         size
     }
 
-    fn prune(&mut self, mut size: usize, original: usize, budget: usize) {
+    fn prune(&mut self, mut size: usize, original: usize, budget: usize) -> usize {
         let mut heap = BinaryHeap::new();
         let mut visit = vec![0];
         let mut order = 0;
@@ -200,6 +201,7 @@ impl Document {
             }
         }
         self.add_marker(key, omitted.marker(original));
+        size
     }
 
     // Sum the live subtree only when detaching it. No ancestor updates, no visits to

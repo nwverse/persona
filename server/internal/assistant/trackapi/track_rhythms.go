@@ -2,6 +2,7 @@ package trackapi
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"time"
 
@@ -46,16 +47,23 @@ func (c *Component) createTrackRhythms(ctx context.Context, e Track) error {
 		schedule.Rearm(schedule.Task{}, &t, now)
 		made = append(made, t)
 	}
-	sc, err := c.host.Schedule().LockedSchedule(ctx)
+	var sched *schedule.Component
+	if c.schedule != nil {
+		sched = c.schedule()
+	}
+	if sched == nil {
+		return errors.New("schedule unavailable")
+	}
+	sc, err := sched.LockedSchedule(ctx)
 	if err != nil {
 		return err
 	}
 	tasks := append(slices.Clone(sc.Tasks), made...)
-	err = c.host.Schedule().SaveLocked(sc, tasks)
+	err = sched.SaveLocked(sc, tasks)
 	sc.Mu.Unlock()
 	if err != nil {
 		return err
 	}
-	c.host.Schedule().BroadcastSchedule()
+	sched.BroadcastSchedule()
 	return nil
 }

@@ -79,7 +79,7 @@ func TestRuntimeLiveForwardSanitizeAndCleanup(t *testing.T) {
 	var out liveTestBuf
 	n.peer = rpc.New("test", &out)
 	n.runtimes = newRuntimeDir()
-	host := &RuntimeHost{reg: n.runtimes, logger: log.New(io.Discard, "", 0)}
+	host := newNodeTestRuntime(n, "")
 	host.hub.Bind(n)
 
 	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "agy", Agent: "agy"})
@@ -294,10 +294,11 @@ func TestDaemonLinkForwardsSessionLive(t *testing.T) {
 func TestRuntimeLiveDoesNotOverrideClaudePane(t *testing.T) {
 	n, f, _ := herdrNode(t)
 	seedAgents(t, n, f, workingClaude())
+	t.Cleanup(n.listPush.Drain)
 	var out liveTestBuf
 	n.peer = rpc.New("test", &out)
 	n.runtimes = newRuntimeDir()
-	host := &RuntimeHost{reg: n.runtimes, logger: log.New(io.Discard, "", 0)}
+	host := newNodeTestRuntime(n, "")
 	host.hub.Bind(n)
 	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "ext"})
 	b, _ := json.Marshal(map[string]any{"sessions": []proto.Session{{SessionID: sidA, Agent: "claude", Status: proto.StatusWorking}}})

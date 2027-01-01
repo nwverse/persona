@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/profile"
+	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -27,7 +28,7 @@ type agyProfile = profile.Profile
 func init() {
 	// The leaf's remove/login flows call back into this node's platform seams.
 	profile.LocalDrain = drainLocalAgyProfile
-	profile.FindExecutable = findAgyExecutable
+	profile.FindExecutable = func() string { return companions.FindAgyExecutable(userHome(), agentSystemDirs) }
 }
 
 func validAgyProfileID(id string) bool { return profile.ValidID(id) }

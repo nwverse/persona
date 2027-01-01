@@ -1,8 +1,6 @@
 package knowledge
 
 import (
-	"github.com/nwverse/persona/server/internal/knowledgeuihost"
-
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
@@ -54,11 +53,11 @@ type fakeHub struct {
 	disconnected bool
 
 	// What the rest of the assistant answers, as a test sets it (the root's knowledge_wire.go asks the Service).
-	modules  moduleswitch.Set                                                   // the modules row (ModuleSwitch); none off unless set
-	grants   map[string]DocGrant                                                // ExtensionGrant by extension; none: nil, every sensitive document hidden
-	openWork []string                                                           // OpenTodoProjects: the projects unfinished to-dos are filed under
-	workErr  error                                                              // OpenTodoProjects fails with it (the to-dos cannot be read)
-	daySent  func(assistantwire.KBDayParams) (assistantwire.KBDayResult, error) // DaySent; nil: no recording module
+	modules   moduleswitch.Set                                                   // the modules row (ModuleSwitch); none off unless set
+	grants    map[string]DocGrant                                                // ExtensionGrant by extension; none: nil, every sensitive document hidden
+	openWork  []string                                                           // OpenTodoProjects: the projects unfinished to-dos are filed under
+	workErr   error                                                              // OpenTodoProjects fails with it (the to-dos cannot be read)
+	daySentFn func(assistantwire.KBDayParams) (assistantwire.KBDayResult, error) // DaySent override; nil: no recording module
 	// sentMarks: DaySent is the root's own (rootDayHub), the day with the owner's sends marked from the store's ledger.
 	sentMarks bool
 	// topicsOn is what TopicsNow answers (the topics are off unless a test turns them on).
@@ -185,12 +184,7 @@ func (f *fakeHub) Connected() bool {
 	return !f.disconnected
 }
 
-// EventPublisher: the fake hub has none (kbEventTestHub, in kb_events_test.go, has one).
-func (f *fakeHub) EventPublisher() EventPublisher { return nil }
-
-func (f *fakeHub) Owner(ctx context.Context) string { return f.Hello(ctx).Owner }
-
-func (f *fakeHub) OwnerLanguage() i18n.Lang {
+func (f *fakeHub) ownerLanguage() i18n.Lang {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.ownerLangSet {
@@ -199,34 +193,30 @@ func (f *fakeHub) OwnerLanguage() i18n.Lang {
 	return i18n.Default
 }
 
-// setOwnerLanguage has OwnerLanguage answer l from now on, "" (no language) included.
+// setOwnerLanguage has ownerLanguage answer l from now on, "" (no language) included.
 func (f *fakeHub) setOwnerLanguage(l i18n.Lang) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.ownerLang, f.ownerLangSet = l, true
 }
 
-// SavedZone and SavedOwnerAliases cannot be read while the database is down (a kbStore that is), as the root reads
+// SavedProfile cannot be read while the database is down (a kbStore that is), as the root reads
 // the saved settings from it.
-func (f *fakeHub) SavedZone(context.Context) (*time.Location, bool) {
+func (f *fakeHub) SavedProfile(context.Context) (SavedProfileView, bool) {
 	if f.settingsDown() {
-		return nil, false
+		return SavedProfileView{}, false
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.zone == nil {
-		return time.Local, true
+	loc := f.zone
+	if loc == nil {
+		loc = time.Local
 	}
-	return f.zone, true
+	return NewSavedProfileView(loc, f.ownerAliases), true
 }
 
-func (f *fakeHub) SavedOwnerAliases(context.Context) ([]string, bool) {
-	if f.settingsDown() {
-		return nil, false
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.ownerAliases, true
+func (f *fakeHub) RecordingRetention() RecordingRetentionView {
+	return NewRecordingRetentionView(0, 0, 0)
 }
 
 // setZone saves tz as the user's time zone.
@@ -255,7 +245,7 @@ func (f *fakeHub) setOwnerAliases(aliases ...string) {
 	f.mu.Unlock()
 }
 
-func (f *fakeHub) TopicsNow() bool {
+func (f *fakeHub) topicsNow() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.topicsOn
@@ -266,11 +256,6 @@ func (f *fakeHub) setTopics(on bool) {
 	f.mu.Lock()
 	f.topicsOn = on
 	f.mu.Unlock()
-}
-func (f *fakeHub) ModuleSwitch() moduleswitch.Set {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.modules
 }
 func (f *fakeHub) PurposeModel(string) *ai.Client { return ai.New(ai.Config{}) } // none configured
 
@@ -288,10 +273,9 @@ func (f *fakeHub) OpenTodoProjects(context.Context) ([]string, error) {
 
 func (f *fakeHub) InboxOfKBChat(context.Context, *kb.Chat) []ChatInboxItem { return nil }
 
-func (f *fakeHub) AttendResume(*kb.Engine) {}
-func (f *fakeHub) DaySent(ctx context.Context, e *kb.Engine, p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
+func (f *fakeHub) daySent(ctx context.Context, e *kb.Engine, p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
 	f.mu.Lock()
-	daySent, sentMarks := f.daySent, f.sentMarks
+	daySent, sentMarks := f.daySentFn, f.sentMarks
 	f.mu.Unlock()
 	if sentMarks {
 		return kbsent.Day(ctx, f.Store(), feedwindow.DayStart, e, p)
@@ -301,18 +285,9 @@ func (f *fakeHub) DaySent(ctx context.Context, e *kb.Engine, p assistantwire.KBD
 	}
 	return daySent(p)
 }
-func (f *fakeHub) EveningClock() (int, int)                      { return 21, 0 }
-func (f *fakeHub) FinalPasses(context.Context)                   {}
-func (f *fakeHub) HubSweep(*kb.Engine)                           {}
-func (f *fakeHub) MeetingRoomsSweep(context.Context, *kb.Engine) {}
-func (f *fakeHub) MinutesDaysNow() int                           { return 0 }
-func (f *fakeHub) RecordingAudioDaysNow() int                    { return 0 }
-func (f *fakeHub) RecordingHook(*kb.Engine)                      {}
-func (f *fakeHub) RecordingOn() bool                             { return false }
-func (f *fakeHub) RecordingModuleOn() bool                       { return false }
-func (f *fakeHub) RecordingTextDaysNow() int                     { return 0 }
-func (f *fakeHub) RecordingWait(time.Duration)                   {}
-func (f *fakeHub) TranscriptionReadyCached() bool                { return false }
+func (f *fakeHub) EveningClock() (int, int)       { return 21, 0 }
+func (f *fakeHub) FinalPasses(context.Context)    {}
+func (f *fakeHub) TranscriptionReadyCached() bool { return false }
 
 // TaskLessonSources answers the owner switch and source titles from test fields.
 func (f *fakeHub) TaskLessonSources(_ context.Context, ids []string) (bool, map[string]string) {
@@ -484,7 +459,19 @@ func newComponent(t *testing.T, h interface {
 		f.logf = testLogf(t)
 	}
 	f.mu.Unlock()
+	if o.HandleFallback == nil {
+		o.HandleFallback = f.HandleFallback
+	}
+	if o.Connected == nil {
+		o.Connected = f.Connected
+	}
+	if len(o.ModuleSwitch.IDs()) == 0 && len(f.modules.IDs()) > 0 {
+		o.ModuleSwitch = f.modules
+	}
 	c := New(h, o)
+	c.daySentHook = f.daySent
+	c.topicsOnHook = f.topicsNow
+	c.ownerLangHook = f.ownerLanguage
 	// Unit tests decide pressure explicitly; a loaded shared CI host must not defer the lane under test.
 	c.kbPressure.sample = func() kbResourceSample { return kbResourceSample{} }
 	reg := seam.NewRegistry(f, f, f, f)

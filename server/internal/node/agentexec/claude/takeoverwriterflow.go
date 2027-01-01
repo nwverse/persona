@@ -135,12 +135,22 @@ type TakeoverWriterPort interface {
 	FileStart(procStart string) string
 	// ProcessArgv reads a process's argv.
 	ProcessArgv(pid int) ([]string, error)
-	// IsClaudeCmd reports whether argv is a Claude invocation.
-	IsClaudeCmd(argv []string) bool
 	// SameProcess reports pid still carries the start mark.
 	SameProcess(pid int, start string) bool
-	// Sleep waits d or until ctx ends; false when ctx ended first.
-	Sleep(ctx context.Context, d time.Duration) bool
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 // ScanTakeoverWriters reads the selected profile's registry afresh and returns
@@ -200,7 +210,7 @@ func (w TakeoverWriter) CanStop(port TakeoverWriterPort) bool {
 		return false
 	}
 	argv, err := port.ProcessArgv(w.pid)
-	return err == nil && port.IsClaudeCmd(argv) && port.SameProcess(w.pid, w.start)
+	return err == nil && IsClaudeCmd(argv) && port.SameProcess(w.pid, w.start)
 }
 
 // Gone reports whether the writer has exited, using the kernel start mark and
@@ -265,7 +275,7 @@ func (w TakeoverWriter) Stop(ctx context.Context, id, profile string, port Takeo
 	wait, cancel := context.WithTimeout(ctx, exitWait)
 	defer cancel()
 	for !w.Gone(port) {
-		if !port.Sleep(wait, 100*time.Millisecond) {
+		if !sleepContext(wait, 100*time.Millisecond) {
 			return ErrTakeoverForkOnly
 		}
 	}

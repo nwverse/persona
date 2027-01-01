@@ -50,7 +50,7 @@ func (h *inboxHub) needsYouAndUnread() (needsYou, unread int) {
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
 	for _, it := range h.Service.inbox.look().Items() {
-		if it.Section() == StatusAction {
+		if it.Section() == record.StatusAction {
 			needsYou++
 		}
 		if it.Open() && !it.Read {
@@ -96,7 +96,7 @@ func TestInboxMailReadOnArrivalIsFiled(t *testing.T) {
 	h.Service.inbox.Hold()
 	open, read, by, tier, status := it.Open(), it.Read, it.DoneBy, it.Tier, it.Section()
 	h.Service.inbox.Release()
-	if open || !read || by != "read" || tier != TierNoise || status == StatusAction || !st.saved(it.ID) {
+	if open || !read || by != "read" || tier != TierNoise || status == record.StatusAction || !st.saved(it.ID) {
 		t.Fatalf("the read code: open %v read %v done_by %q tier %q status %q saved %v", open, read, by, tier, status, st.saved(it.ID))
 	}
 	if n, u := h.needsYouAndUnread(); n != needsYou || u != unread {

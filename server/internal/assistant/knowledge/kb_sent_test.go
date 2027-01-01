@@ -103,7 +103,7 @@ func TestKBDaySentStoreFailure(t *testing.T) {
 		if err := e.Store.AppendMessages(chat, []kb.Line{{At: at, Sender: "Example", Text: "content"}}); err != nil {
 			t.Fatal(err)
 		}
-		got, err := s.host.DaySent(context.Background(), e, assistantwire.KBDayParams{ID: assistantwire.KBEntityID(chat.ID), Day: at.In(e.Store.Zone()).Format("2006-01-02")})
+		got, err := s.daySent(context.Background(), e, assistantwire.KBDayParams{ID: assistantwire.KBEntityID(chat.ID), Day: at.In(e.Store.Zone()).Format("2006-01-02")})
 		_, failure := store.(*kbSentFailure)
 		if failure && err == nil || !failure && (err != nil || got.SentOrigin != "unavailable") {
 			t.Fatalf("got=%+v err=%v", got, err)

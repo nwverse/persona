@@ -333,6 +333,7 @@ func (h *Conn) StartedAs(spawned int) bool {
 func (h *Conn) acceptHello(hello runtimewire.Hello) {
 	cloned := hello.Clone()
 	h.hello, h.agentTraits = cloned, AgentTraits(cloned, h.daemon == "")
+	h.helloGen++
 }
 
 // AgentTraits are the traits of the agent that a hello names, else of its runtime id.
@@ -464,6 +465,7 @@ type Conn struct {
 	superseded                                        bool
 	acceptedAt                                        time.Time
 	profileGen                                        uint64
+	helloGen                                          uint64
 	agySandboxSent, helloReplied, enforceReadonlySent bool
 	capGen                                            uint64
 	agentTraits                                       runtimewire.Traits // what hello chose (agentTraits), stored with it

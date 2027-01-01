@@ -3,30 +3,31 @@
 
 use super::{Encoding, text::JsonText};
 use serde_json::value::RawValue;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-pub(super) struct Document {
-    pub nodes: Vec<Node>,
+pub(super) struct Document<'a> {
+    pub nodes: Vec<Node<'a>>,
     pub encoding: Encoding,
     retry_numbers: Vec<(usize, f64)>,
 }
 
-pub(super) struct Node {
-    key: Option<JsonText>,
+pub(super) struct Node<'a> {
+    key: Option<JsonText<'a>>,
     // JSON.parse overwrites a repeated property without moving its first position.
     position: usize,
-    pub part: Part,
+    pub part: Part<'a>,
 }
 
-pub(super) enum Part {
+pub(super) enum Part<'a> {
     Array(Vec<usize>),
     Object(Vec<usize>),
-    Text(JsonText),
-    Atom(String),
+    Text(JsonText<'a>),
+    Atom(Cow<'a, str>),
     Detached,
 }
 
-impl Part {
+impl Part<'_> {
     pub fn children_mut(&mut self) -> Option<&mut Vec<usize>> {
         match self {
             Self::Array(children) | Self::Object(children) => Some(children),
@@ -35,7 +36,7 @@ impl Part {
     }
 }
 
-impl Node {
+impl Node<'_> {
     fn name(&self) -> &str {
         &self.key.as_ref().expect("object member").decoded
     }
@@ -89,8 +90,8 @@ fn number(n: f64, encoding: Encoding) -> String {
     format!("{sign}{digits}")
 }
 
-impl Document {
-    pub fn read(raw: &RawValue, encoding: Encoding) -> Option<Self> {
+impl<'a> Document<'a> {
+    pub fn read(raw: &'a RawValue, encoding: Encoding) -> Option<Self> {
         let mut doc = Self {
             nodes: Vec::new(),
             encoding,
@@ -138,10 +139,15 @@ impl Document {
                         }
                         Part::Text(s)
                     } else {
-                        if matches!(first, b'-' | b'0'..=b'9') {
+                        // Validated integers of at most 15 digits are exact in binary64,
+                        // with the same spelling in fixed-point form. Keep -0 for the
+                        // normalization pass: SDK rewrites it, Go can retry verbatim.
+                        if matches!(first, b'-' | b'0'..=b'9')
+                            && (token.len() > 15 || token == "-0" || !token[1..].bytes().all(|b| b.is_ascii_digit()))
+                        {
                             numbers.push((id, token.parse::<f64>().ok()?));
                         }
-                        Part::Atom(token.to_owned())
+                        Part::Atom(Cow::Borrowed(token))
                     }
                 }
             };
@@ -171,7 +177,7 @@ impl Document {
 
     fn normalize_numbers(&mut self, numbers: Vec<(usize, f64)>) {
         for (id, n) in numbers {
-            self.nodes[id].part = Part::Atom(number(n, self.encoding));
+            self.nodes[id].part = Part::Atom(number(n, self.encoding).into());
         }
     }
 
@@ -185,6 +191,17 @@ impl Document {
     }
 
     fn order_keys(&mut self, id: usize) {
+        let Part::Object(fields) = &self.nodes[id].part else {
+            unreachable!()
+        };
+        // Strict UTF-8 order proves both uniqueness and the order needed for pruning.
+        // Equal decoded strings (including replacement characters) need the full check.
+        if fields
+            .windows(2)
+            .all(|pair| self.nodes[pair[0]].name() < self.nodes[pair[1]].name())
+        {
+            return;
+        }
         let mut children = std::mem::take(self.nodes[id].part.children_mut().expect("object"));
         // Keep the last value in the first property slot. Compare canonical quoted keys
         // here: two distinct JS strings can encode to the same replacement UTF-8 bytes.
@@ -237,17 +254,19 @@ impl Document {
         self.nodes.push(Node {
             key: Some(self.encoding.text(name)),
             position: id,
-            part: Part::Atom(value),
+            part: Part::Atom(value.into()),
         });
         self.nodes[0].part.children_mut().expect("root object").push(id);
     }
 
-    pub fn render(self) -> String {
+    pub fn render(mut self, size: usize) -> String {
+        // Indices are visited exactly once. Move child lists out of consumed nodes so
+        // sorting for output needs neither a clone nor a mutation of the pruning order.
         enum Emit {
             Value(usize),
             Token(char),
         }
-        let mut out = String::new();
+        let mut out = String::with_capacity(size.min(super::MAX_INPUT));
         let mut todo = vec![Emit::Value(0)];
         while let Some(next) = todo.pop() {
             let id = match next {
@@ -257,15 +276,15 @@ impl Document {
                 }
                 Emit::Value(id) => id,
             };
-            let node = &self.nodes[id];
+            let node = &mut self.nodes[id];
             if let Some(key) = &node.key {
                 out.push_str(&key.quoted);
                 out.push(':');
             }
-            let (open, close, children) = match &node.part {
-                Part::Array(ids) => ('[', ']', ids.clone()),
+            let (open, close, children) = match &mut node.part {
+                Part::Array(ids) => ('[', ']', std::mem::take(ids)),
                 Part::Object(ids) => {
-                    let mut ids = ids.clone();
+                    let mut ids = std::mem::take(ids);
                     match self.encoding {
                         // JS enumerates canonical array-index keys numerically before ordinary
                         // properties. This must not affect the UTF-8 order used for removals.

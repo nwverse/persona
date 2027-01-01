@@ -56,6 +56,41 @@ type TimelineModels interface {
 	ModelFingerprint(ctx context.Context, id string) (string, error)
 }
 
+// PageCallerGuard classifies whether a conversation is blocked from dashboard / web_publish tool visibility.
+// The zero value means allowed; non-zero values name the exact refusal reason preserved by PageCallerOf.
+type PageCallerGuard struct{ reason uint8 }
+
+var (
+	PageCallerAllowed              = PageCallerGuard{reason: 0}
+	PageCallerGuest                = PageCallerGuard{reason: 1}
+	PageCallerOutward              = PageCallerGuard{reason: 2}
+	PageCallerBackgroundSupervisor = PageCallerGuard{reason: 3}
+	PageCallerStartingRoutine      = PageCallerGuard{reason: 4}
+)
+
+// ModuleCardActionHandler dispatches module-owned card actions (Health and owner-words progress).
+// Returning false leaves the card to the regular views action flow.
+type ModuleCardActionHandler func(w http.ResponseWriter, r *http.Request, st ViewActionStore, conversation string, key string, in wire.ViewActionInput) bool
+
+// Option configures construction-time collaborators and runtime readers on a Component.
+type Option func(*Component)
+
+// WithRuntimeConfig wires construction-time runtime readers and independent collaborators (manager id, page routines,
+// schedule refresh, timeline models, durable history store, and module card-action dispatch) so they leave Host.
+func WithRuntimeConfig(
+	assistantID func() string,
+	pageRoutines func() PageRoutines,
+	schedule func() ScheduleRefresh,
+	timelineModels func() TimelineModels,
+	timelineHistory func(context.Context) TimelineHistoryStore,
+	moduleCardAction ModuleCardActionHandler,
+) Option {
+	return func(c *Component) {
+		c.assistantIDFn, c.pageRoutinesFn, c.scheduleFn = assistantID, pageRoutines, schedule
+		c.timelineModelsFn, c.timelineHistoryFn, c.moduleCardActionFn = timelineModels, timelineHistory, moduleCardAction
+	}
+}
+
 // Host is what the views take from the rest of the assistant: the platform's base, and what they ask of the other
 // parts, each the root Service's member or helper it names (docs/server/architecture.md "The assistant root
 // package"). The assembly package's viewsHost implements it from typed root function ports.
@@ -64,64 +99,23 @@ type Host interface {
 	platform.Routes
 	platform.SessionLookup
 
-	// AgentCallerSpace is Service.agentCallerSpace.
 	AgentCallerSpace(ctx context.Context, machine string, self string) string
-	// AssistantID is Service.id.
-	AssistantID() string
-	// BroadcastFeedItem is Service.broadcastFeedItem.
 	BroadcastFeedItem(ctx context.Context, conversation string, item assistantwire.FeedItem)
-	// CanonicalMachine returns the machine ID used by the manager.
 	CanonicalMachine(machine string) string
-	// ConfirmOutboundOrErr is Service.confirmOutboundOrErr.
 	ConfirmOutboundOrErr(ctx context.Context, machine string, self string, targetMachine string, targetSession string, tool string, text string, summary string, args json.RawMessage, nothing string) error
-	// ConversationAvailable is Service.conversationAvailable.
 	ConversationAvailable(ctx context.Context, machine string, id string) error
-	// ConversationEvent is Service.conversationEvent.
 	ConversationEvent(ctx context.Context, conversation string, ev any)
-	// ConversationSpace is Service.conversationSpace.
-	ConversationSpace(ctx context.Context, id string) (string, bool)
-	// DenyMainRead is Service.denyMainRead.
-	DenyMainRead(ctx context.Context, space string) bool
-	// ExitRedacts is Service.exitRedacts.
-	ExitRedacts(ctx context.Context, text string, sid string, space string) bool
-	// GuestOf is Service.guestOf.
-	GuestOf(ctx context.Context, machine string, session string) ([]string, bool, error)
-	// HandleModuleCardAction dispatches module-owned card actions (Health and owner-words progress); handled is false for regular cards.
-	HandleModuleCardAction(w http.ResponseWriter, r *http.Request, st ViewActionStore, conversation string, key string, in wire.ViewActionInput) bool
-	// IsBackgroundSupervisor reports whether session (or its attested fork base) is the background supervisor.
-	IsBackgroundSupervisor(ctx context.Context, session string) bool
-	// TimelineHistory returns the durable conversation history store with its enablement gate (nil when off).
-	TimelineHistory(ctx context.Context) TimelineHistoryStore
-	// MainChat is Service.mainChat.
-	MainChat(ctx context.Context) (string, string)
-	// OpenTaskPlansForSession is Service.openTaskPlansForSession.
-	OpenTaskPlansForSession(ctx context.Context, session string) []time.Time
-	// OutwardReader is Service.outwardReader.
-	OutwardReader(ctx context.Context, machine string, session string) bool
-	// PrepareOwnerSend fills model params and records owner-turn side effects (UserSpoke, approval detachment, and optional round preemption).
-	PrepareOwnerSend(ctx context.Context, machine string, conversation string, params map[string]any, lang i18n.Lang, preempt bool) error
-	// PageRoutines returns the explicit page-routine collaborator (pageroutine.Component with request-scoped capture).
-	PageRoutines() PageRoutines
-	// PendingInteractionsForSession is Service.pendingInteractionsForSession.
-	PendingInteractionsForSession(machine string, session string) []proto.Interaction
-	// LogicalTimelinePage serves one logical-history page of the given conversation for the timeline tail scan;
-	// hasMore reports whether another older page exists.
 	LogicalTimelinePage(ctx context.Context, conversation *db.LogicalConversation, before *int, limit int) (items []proto.Item, hasMore bool, err error)
-	// RedactedNotice is Service.redactedNotice.
-	RedactedNotice(ctx context.Context, l i18n.Lang, space string) (string, string)
-	// SameMachine is Service.sameMachine.
+	MainChat(ctx context.Context) (string, string)
+	OpenTaskPlansForSession(ctx context.Context, session string) []time.Time
+	PageCallerBlock(ctx context.Context, machine string, session string, listing bool, full bool) PageCallerGuard
+	PageOwnerSpaceHidden(ctx context.Context, callerSpace string, ownerRef string) bool
+	PendingInteractionsForSession(machine string, session string) []proto.Interaction
+	PrepareOwnerSend(ctx context.Context, machine string, conversation string, params map[string]any, lang i18n.Lang, preempt bool) error
+	RedactPageAlert(ctx context.Context, l i18n.Lang, ownerRef string, title string, body string) (string, string)
 	SameMachine(a string, b string) bool
-	// Schedule returns the narrow schedule collaborator for watch-page manual refresh (*schedule.Component).
-	Schedule() ScheduleRefresh
-	// SendOnce is Service.sendOnce.
 	SendOnce(ctx context.Context, machine string, params map[string]any) error
-	// ShowInSidebar is Service.showInSidebar.
 	ShowInSidebar(ctx context.Context, keys []string) error
-	// StartingPageScope reports whether a starting conversation is outward or a scheduled routine while tools are listed.
-	StartingPageScope(ctx context.Context, machine string, session string) (outward, routine, starting bool)
-	// TimelineModels returns the narrow models collaborator for the timeline importance judge (*models.Component).
-	TimelineModels() TimelineModels
-	// ViewSettings returns the root's effective/last-good settings slice for dashboards, timeline highlights, and timezone.
 	ViewSettings(ctx context.Context) SettingsView
 }
 
@@ -129,6 +123,12 @@ type Host interface {
 // Service's.
 type Component struct {
 	host                      Host
+	assistantIDFn             func() string
+	pageRoutinesFn            func() PageRoutines
+	scheduleFn                func() ScheduleRefresh
+	timelineModelsFn          func() TimelineModels
+	timelineHistoryFn         func(context.Context) TimelineHistoryStore
+	moduleCardActionFn        ModuleCardActionHandler
 	inlineFull                inlineFullBook              // views_inline.go: truncated replies whose full text was already scanned
 	inlineReconcile           inlineReconcileState        // views_inline.go: coalesced working-session inline-view reconciles and bounded retries
 	pages                     pagesRuntime                // pages_actions.go, pages_events.go: the pages' events, taps and turns (Dashboards)
@@ -142,9 +142,15 @@ type Component struct {
 }
 
 // New is the views component on h, its books empty as the Service's were.
-func New(h Host) *Component {
+func New(h Host, opts ...Option) *Component {
 	if h == nil {
 		panic("views.New: nil Host")
 	}
-	return &Component{host: h}
+	c := &Component{host: h}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
 }

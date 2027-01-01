@@ -166,8 +166,12 @@ func (s *fakeSlot) SetRefreshCheck(f func(reserve bool) error) { s.refresh = f }
 func TestWatchSlotRemembersItsChecks(t *testing.T) {
 	for _, which := range []string{"idle", "release", "refresh"} {
 		l, slot := newFrontLog(), &fakeSlot{}
-		fail := func(reason string) func() error { return func() error { return IdleRefusal("studio", reason) } }
-		l.WatchSlot(slot, fail("idle"), fail("release"), func(reserve bool) error { return fail("refresh")() })
+		l.WatchSlot(slot, func(reserve bool) error {
+			if reserve {
+				return IdleRefusal("studio", "release")
+			}
+			return IdleRefusal("studio", "idle")
+		}, func(reserve bool) error { return IdleRefusal("studio", "refresh") })
 		err := map[string]func() error{"idle": slot.idle, "release": slot.release,
 			"refresh": func() error { return slot.refresh(true) }}[which]()
 		l.refused(fmt.Errorf("%w: %s", hubedge.ErrBusy, err))
@@ -188,12 +192,19 @@ func TestHandoverSaysWhatRefused(t *testing.T) {
 		"a check without one": {errors.New("closed"), busy, nil},
 		"it switched":         {refusal, nil, nil},
 	} {
-		got, err := w.Handover(func() error {
+		until := time.Now().Add(time.Minute)
+		got, err := w.Handover(until, func() error {
+			if w.Deadline() != until {
+				t.Error("slot did not see the update deadline")
+			}
 			if tc.answer != nil {
 				_ = w.Watch(func() error { return tc.answer })()
 			}
 			return tc.err
 		})
+		if !w.Deadline().IsZero() {
+			t.Error("update deadline leaked into a later refresh")
+		}
 		if err != tc.err || got != tc.want {
 			t.Errorf("%s: %v, %v", name, got, err)
 		}

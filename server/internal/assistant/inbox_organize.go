@@ -55,7 +55,7 @@ func (h organizerHost) HiddenParent(ctx context.Context, id string) bool {
 	_ = h.s.ensureTodosLoaded(ctx)
 	return h.s.todosHidden(ctx, []string{id}, nil)[id]
 }
-func (h organizerHost) ReconcileStarts(ctx context.Context) { reconcileInboxAutoStarts(ctx, h.s) }
+func (h organizerHost) ReconcileStarts(ctx context.Context) { h.s.inbox.timing.Reconcile(ctx) }
 
 func (h organizerHost) Quarantine(ctx context.Context, cfg *assistantwire.InboxVisibilityConfig) {
 	h.s.inboxAccess().Quarantine(ctx, cfg)

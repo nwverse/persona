@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/conversationtopicsadapt"
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -67,7 +68,7 @@ func (s *Component) adoptConversationTopicsLogical(ctx context.Context, st conve
 	}
 	if historyGen == "" {
 		var page durablehistory.Page
-		if err := s.host.PhysicalHistoryCall(ctx, machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": id, "limit": 1, "lazy_images": true}, &page); err != nil {
+		if err := s.physicalHistoryCall(ctx, machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": id, "limit": 1, "lazy_images": true}, &page); err != nil {
 			return errors.Join(ErrUnavailable, err)
 		}
 		historyGen = page.History
@@ -76,7 +77,7 @@ func (s *Component) adoptConversationTopicsLogical(ctx context.Context, st conve
 		return errors.Join(ErrUnavailable, durablehistory.ErrGenerationUnavailable)
 	}
 	s.host.NoteSpace(ctx, machine, id, row, known)
-	if err := st.AdoptConversationAliases(ctx, machine, id, randomHex(16), sourceEngine, sourceLauncher, historyGen, s.host.PhysicalAliases(machine)); err != nil {
+	if err := st.AdoptConversationAliases(ctx, machine, id, randomHex(16), sourceEngine, sourceLauncher, historyGen, s.physicalAliases(machine)); err != nil {
 		if errors.Is(err, db.ErrConversationDeleted) {
 			return errConversationTopicsNotFound
 		}
@@ -84,7 +85,7 @@ func (s *Component) adoptConversationTopicsLogical(ctx context.Context, st conve
 			return errors.Join(ErrUnavailable, err)
 		}
 	}
-	s.host.LogicalChanged()
+	s.logicalChanged()
 	return nil
 }
 
@@ -110,11 +111,11 @@ func (s *Component) resolveConversationTopicsMode(ctx context.Context, machine, 
 	if c == nil {
 		return ConversationTopicResolved{}, errConversationTopicsNotFound
 	}
-	space, known := s.host.LogicalConversationSpace(ctx, c)
+	space, known := s.logicalConversationSpace(ctx, c)
 	if !known {
 		row, listed := s.host.HistorySession(ctx, c.MachineID, c.SessionID)
 		if s.host.NoteSpace(ctx, c.MachineID, c.SessionID, row, listed) {
-			space, known = s.host.LogicalConversationSpace(ctx, c)
+			space, known = s.logicalConversationSpace(ctx, c)
 		}
 	}
 	if !known {
@@ -169,7 +170,7 @@ func (c *Component) conversationTopicSource(ctx context.Context, resolved Conver
 	if itemID == "" {
 		return "", assistantwire.ConversationTopicSourceUnknown
 	}
-	raw, err := c.host.LogicalFullItem(ctx, resolved.Logical, "session.item", durablehistory.Params{SessionID: resolved.Logical.SessionID, ItemID: itemID, LazyImages: true})
+	raw, err := c.logicalFullItem(ctx, resolved.Logical, "session.item", durablehistory.Params{SessionID: resolved.Logical.SessionID, ItemID: itemID, LazyImages: true})
 	if err != nil {
 		var callErr *rpc.Error
 		if errors.As(err, &callErr) && callErr.Message == i18n.T(i18n.From(ctx), "assistant-conversation_segments.private_segment") {
@@ -181,7 +182,7 @@ func (c *Component) conversationTopicSource(ctx context.Context, resolved Conver
 	if json.Unmarshal(raw, &item) != nil || item.ID != itemID {
 		return "", assistantwire.ConversationTopicSourceMissing
 	}
-	return deeplink.At(c.host.ConversationLink(resolved.Logical.SessionID, resolved.Logical.MachineID), itemID), assistantwire.ConversationTopicSourceAvailable
+	return deeplink.At(c.conversationLink(resolved.Logical.SessionID, resolved.Logical.MachineID), itemID), assistantwire.ConversationTopicSourceAvailable
 }
 
 func (c *Component) conversationTopicsRead(ctx context.Context, resolved ConversationTopicResolved, snapshot *db.AssistantConversationTopicSnapshot) assistantwire.ConversationTopicsRead {
@@ -286,7 +287,7 @@ func WriteError(w http.ResponseWriter, err error) {
 func (c *Component) Routes() {
 	c.tensionBriefRoutes()
 	c.host.Handle("GET /api/v1/assistant/conversations/{id}/topics", func(w http.ResponseWriter, r *http.Request) {
-		ctx := c.host.WithRequestDeviceMemo(r.Context())
+		ctx := models.WithRequestDeviceMemo(r.Context())
 		id := r.PathValue("id")
 		resolved, err := c.conversationTopicsFromRequest(ctx, id)
 		if errors.Is(err, errConversationTopicsNotFound) {
@@ -316,7 +317,7 @@ func (c *Component) Routes() {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-model_pick.err_role"))
 			return
 		}
-		ctx := c.host.WithRequestDeviceMemo(r.Context())
+		ctx := models.WithRequestDeviceMemo(r.Context())
 		resolved, err := c.conversationTopicsFromRequestEnsuringLogical(ctx, r.PathValue("id"))
 		if err != nil {
 			c.host.Logf("conversation topics: refresh resolve failed for %s: %v", textfmt.Short(r.PathValue("id")), err)
@@ -331,7 +332,7 @@ func (c *Component) Routes() {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-model_pick.err_role"))
 			return
 		}
-		ctx := c.host.WithRequestDeviceMemo(r.Context())
+		ctx := models.WithRequestDeviceMemo(r.Context())
 		resolved, err := c.conversationTopicsFromRequestEnsuringLogical(ctx, r.PathValue("id"))
 		if err != nil {
 			WriteError(w, err)
@@ -375,7 +376,7 @@ func (c *Component) Routes() {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-model_pick.err_role"))
 			return
 		}
-		ctx := c.host.WithRequestDeviceMemo(r.Context())
+		ctx := models.WithRequestDeviceMemo(r.Context())
 		resolved, err := c.conversationTopicsFromRequest(ctx, r.PathValue("id"))
 		if err != nil {
 			WriteError(w, err)
