@@ -488,3 +488,30 @@ func TestDispositionMissingErrorDistinguishesEvictedFutureNonSeqAndOtherOp(t *te
 		t.Fatalf("future seq op error = %v, want plain not found", err)
 	}
 }
+
+func TestFindActiveDispositionByHashChecksAfterImages(t *testing.T) {
+	r := dispLedgerRule("rule-hash-after", StatusActive)
+	s := dispLedgerState(r)
+	before := s.Clone()
+	r.Status = StatusHard
+	r.ConfirmedBy = ConfirmedBySupervisor
+	r.SupervisorDecidedAt = "2026-12-29T00:00:00Z"
+	r.Revision++
+	op := RetirementOperation{At: "2026-12-29T00:00:00Z", Disposition: &DispositionState{BatchHash: "hash-a"}}
+	if err := s.FinishDisposition(&op, before, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := s.FindActiveDispositionByHash("hash-a"); !ok || got.ID != op.ID {
+		t.Fatalf("unchanged rule hash lookup got=%q ok=%v, want %q true", got.ID, ok, op.ID)
+	}
+	// Daily metadata noise must not break duplicate match (same semantics as UndoDisposition).
+	r.Exception = "daily exception note"
+	if got, ok := s.FindActiveDispositionByHash("hash-a"); !ok || got.ID != op.ID {
+		t.Fatalf("non-content metadata broke hash lookup: got=%q ok=%v", got.ID, ok)
+	}
+	// Once decided content diverges (demoted), the same hash must no longer match as duplicate.
+	s.DemoteRule(r.ID, "2026-12-30")
+	if got, ok := s.FindActiveDispositionByHash("hash-a"); ok {
+		t.Fatalf("demoted rule still matched old hash as duplicate: %q", got.ID)
+	}
+}

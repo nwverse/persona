@@ -83,11 +83,7 @@ func parseDispositionCall(raw json.RawMessage, roles []string) (dispositionArgs,
 }
 
 func dispositionBatchHash(ds []dispositionDecision) string {
-	norm := slices.Clone(ds)
-	for i := range norm {
-		norm[i].ExpectedRevision, norm[i].ExpectedRevisions = nil, nil
-	}
-	b, _ := json.Marshal(norm)
+	b, _ := json.Marshal(ds)
 	sum := sha256.Sum256(b)
 	return fmt.Sprintf("%x", sum[:])
 }
