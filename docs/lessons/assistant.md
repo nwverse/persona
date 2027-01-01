@@ -1609,7 +1609,11 @@ not a shorter message but a loss: every signal in it was acknowledged, so nobody
 With 45 interrupted tasks the supervisor was told of 26. Split by whole tasks before the send, and save the rest in the
 same write as the round that goes out. Do not put the rest back into the outbox from the queue: signals that were
 admitted once are marked as told, and several kinds then drop at their own recheck. A message that cannot be split later,
-because it carries a tracked delivery, needs the bound before it queues.
+because it was tried or tells a task's result, needs the bound before it queues.
+
+Do not keep a message apart only because it has a receipt to settle. While tracked to-do deliveries each kept their own
+message, one busy supervisor collected a message per wake, and every one behind the first took a turn of its own. Moving
+the receipt to the message that tells the signal is enough.
 
 ## A supervision hold belongs to the turn that ended (#15549)
 

@@ -392,3 +392,136 @@ func TestUncertainLargeRoundIsNotSplit(t *testing.T) {
 		}
 	})
 }
+
+// tracked is signal g with a delivery in the to-do outbox, which is settled only once a message told it.
+func (r *roundFixture) tracked(g map[string]any, source string) (map[string]any, todoruntime.Key) {
+	r.t.Helper()
+	key := todoruntime.NewKey(fmt.Sprint(g["Todo"]), source, todoruntime.PRStatusWake())
+	if _, _, err := todoruntime.NewOutbox(outboxStore{r.st}).Enqueue(r.t.Context(), key, "example wake"); err != nil {
+		r.t.Fatal(err)
+	}
+	g["todo_deliveries"] = []todoruntime.Key{key}
+	return g, key
+}
+
+// waiting is a supervision message that waits since minute and tells g.
+func (r *roundFixture) waiting(minute int, g map[string]any, deliveryID string) any {
+	at := r.base.Add(time.Duration(minute) * time.Minute)
+	return map[string]any{"tool": "supervise", "text": fmt.Sprintf("message %d", minute), "at": at, "queued_at": at, "todo_delivery_id": deliveryID, "signals": mustMarshalSignals(r.t, []map[string]any{g})}
+}
+
+// settled says which of keys the outbox holds as told.
+func (r *roundFixture) settled(keys []todoruntime.Key) (told int) {
+	r.t.Helper()
+	for _, key := range keys {
+		e, found, err := todoruntime.NewOutbox(outboxStore{r.st}).Lookup(r.t.Context(), key)
+		if err != nil || !found {
+			r.t.Fatalf("delivery %v: %v, %v", key, found, err)
+		}
+		if e.State() == todoruntime.Acked() {
+			told++
+		}
+	}
+	return told
+}
+
+// turns ends turns until nothing more is told, and returns what each told.
+func (r *roundFixture) turns(most int) (rounds [][]int) {
+	r.t.Helper()
+	for range most {
+		if text := r.turnOver(roundConversation); text != "" {
+			r.want("a round", text, r.told(text))
+			rounds = append(rounds, r.told(text))
+		}
+		<-time.After(time.Minute)
+	}
+	return rounds
+}
+
+// Messages that each have a to-do delivery to account for wait in the queue, others between them (#52088). They go out as
+// bounded rounds, every delivery is settled, and nothing is told twice, also when another manager goes on with them.
+func TestTrackedBacklogIsOneRound(t *testing.T) {
+	for name, tc := range map[string]struct {
+		tasks   int
+		restart bool
+		want    [][]int
+	}{
+		"one round":                    {6, false, [][]int{span(0, 6)}},
+		"more than one round":          {supervisequeue.RoundTasks + 4, false, [][]int{span(0, supervisequeue.RoundTasks), span(supervisequeue.RoundTasks, supervisequeue.RoundTasks+4)}},
+		"another manager for the rest": {supervisequeue.RoundTasks + 4, true, [][]int{span(supervisequeue.RoundTasks, supervisequeue.RoundTasks+4)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newRoundFixture(t, tc.tasks, proto.StatusWorking)
+				var queue []any
+				var keys []todoruntime.Key
+				for i := range r.n {
+					g := r.question(i, "Which one?")
+					if i%3 == 1 { // some have nothing to account for
+						queue = append(queue, r.waiting(i, g, ""))
+						continue
+					}
+					g, key := r.tracked(g, "question")
+					keys = append(keys, key)
+					queue = append(queue, r.waiting(i, g, fmt.Sprintf("delivery-%d", i)))
+				}
+				r.gather(proto.StatusWorking, queue)
+				if tc.restart {
+					r.want("the first round", r.turnOver(roundConversation), span(0, supervisequeue.RoundTasks))
+					r.start(proto.StatusWorking)
+				}
+				if got := r.turns(5); !slices.EqualFunc(got, tc.want, slices.Equal) {
+					t.Errorf("rounds tell of %v, want %v", got, tc.want)
+				}
+				if n := r.settled(keys); n != len(keys) {
+					t.Errorf("%d of %d deliveries are settled", n, len(keys))
+				}
+				if n := len(r.queued()); n != 0 {
+					t.Errorf("%d messages still wait", n)
+				}
+			})
+		})
+	}
+}
+
+// Two deliveries of one task and kind say different things, so one round does not stand in for both.
+func TestTwoDeliveriesOfOneTaskAreBothTold(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newRoundFixture(t, 2, proto.StatusWorking)
+		first, one := r.tracked(r.question(0, "First question?"), "first")
+		second, two := r.tracked(r.question(0, "Second question?"), "second")
+		other, three := r.tracked(r.question(1, "Another task?"), "other")
+		r.gather(proto.StatusWorking, []any{r.waiting(0, first, "delivery-1"), r.waiting(1, second, "delivery-2"), r.waiting(2, other, "delivery-3")})
+		if got, want := r.turns(4), [][]int{{0, 1}, {0}}; !slices.EqualFunc(got, want, slices.Equal) {
+			t.Errorf("rounds tell of %v, want %v", got, want)
+		}
+		if n := r.settled([]todoruntime.Key{one, two, three}); n != 3 {
+			t.Errorf("%d of 3 deliveries are settled", n)
+		}
+	})
+}
+
+// What is raised while tracked messages wait joins them: the queue does not grow by a message each time.
+func TestTrackedWakesJoinTheWaitingRound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newRoundFixture(t, 8, proto.StatusWorking)
+		var signals []map[string]any
+		var keys []todoruntime.Key
+		for i := range r.n { // each comes with a gather of its own
+			r.st.supervision[i].State = "pending_review"
+			g, key := r.tracked(map[string]any{"Todo": roundTask(i), "Kind": supervisequeue.SigReview, "Key": "done", "At": r.base.Add(time.Duration(i) * time.Second)}, "review")
+			g["NotBefore"] = time.Now().UTC().Add(time.Duration(i) * 30 * time.Second)
+			signals, keys = append(signals, g), append(keys, key)
+		}
+		r.gather(proto.StatusWorking, nil, signals...)
+		if n := len(r.queued()); n != 1 {
+			t.Errorf("%d messages wait, want one", n)
+		}
+		if got := r.turns(3); !slices.EqualFunc(got, [][]int{span(0, r.n)}, slices.Equal) {
+			t.Errorf("rounds tell of %v", got)
+		}
+		if n := r.settled(keys); n != len(keys) {
+			t.Errorf("%d of %d deliveries are settled", n, len(keys))
+		}
+	})
+}

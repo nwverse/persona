@@ -178,6 +178,30 @@ func (g Signal) ReplyNotice() agentwait.ReplyNotice {
 
 func (g Signal) HasTodoDelivery() bool { return len(g.Deliveries) != 0 }
 
+// ToldAlone: the message that tells g may not be told with others. A task's result is known by the message that tells it,
+// and a progress note with a delivery to account for would be left out beside what came after it.
+func (g Signal) ToldAlone() bool {
+	return g.TaskResultID != "" || g.HasTodoDelivery() && IsSupersededTransient(g.Kind, g.Report, g.Handoff)
+}
+
+// OneRound returns what says whether one round can also tell list, asked of each message in turn. It can not when list has
+// another delivery of a task and kind that the round tells already: only the newer would be said, and the other's receipt
+// never settled.
+func OneRound() func(list []Signal) bool {
+	told := map[string]Signal{}
+	return func(list []Signal) bool {
+		for _, g := range list {
+			if cur, ok := told[g.ID()]; ok && !slices.Equal(cur.Deliveries, g.Deliveries) {
+				return false
+			}
+		}
+		for _, g := range list {
+			told[g.ID()] = g
+		}
+		return true
+	}
+}
+
 func (g Signal) TurnScopedReport() bool {
 	return g.Kind == SigReport && g.DeliveryAssociationPR == "" && TurnScopedReportKey(g.Key)
 }
@@ -233,4 +257,9 @@ func LeaderEvent(g Signal) StopReceipt {
 		return LeaderMember(g.Todo, g.ID(), g.Key, g.RetryEpoch)
 	}
 	return StopEvent(g.Todo, g.Key, g.To, g.Recipient, g.Generation)
+}
+
+// WithoutDeliveries is list without the signals the to-do outbox accounts for.
+func WithoutDeliveries(list []Signal) []Signal {
+	return slices.DeleteFunc(slices.Clone(list), Signal.HasTodoDelivery)
 }

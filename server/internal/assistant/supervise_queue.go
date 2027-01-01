@@ -225,8 +225,10 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 	if merged != nil && !tried {
 		v, _ := s.relays.ReadSignals(ctx)
 		if q := v.Queues[to]; len(q) > 0 && relay.SameValue(q[0], msg) {
+			fits := supervisequeue.OneRound()
 			if compacted, abs, meta, stats := supervisequeue.CollectBacklog(q, func(m relay.Message) ([]supervisequeue.Signal, bool) {
-				return m.Backlog(v.InDoubt(to, m))
+				waiting, ok := m.Backlog(v.InDoubt(to, m))
+				return waiting, ok && fits(waiting)
 			}, func(m relay.Message) supervisequeue.QueueItemMeta {
 				return supervisequeue.DescribeQueueItem(m.QueuedAt, m.At, m.Depth, m.Urgent, m.DecisionAt)
 			}, supervisequeue.Signal.Meta, supervisequeue.MergeTwoSignals); len(compacted) > 0 {
@@ -405,14 +407,15 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 	var behind *relay.Message
 	if len(groups[to]) > 0 {
 		round, told := groups[to], entries[to]
-		if !tried && !anywhere && msg.TodoDeliveryID == "" && msg.DecisionImageRefs == "" && !msg.Withdrawn && !msg.DeliveryQueued {
+		if !tried && !anywhere && msg.DecisionImageRefs == "" && !msg.Withdrawn && !msg.DeliveryQueued {
 			in, later := s.splitRound(ctx, to, round, told, true, fresh)
 			if len(later) > 0 {
 				m, rest := next, supervisequeue.Pick(round, later)
-				m.OnceID = "" // a round of its own has its own delivery id
+				m.OnceID, m.TodoDeliveryID = "", "" // a round of its own has its own delivery ids
 				m.ClearAttemptState()
 				m.Signals, m.Urgent = supervisequeue.EncodeSignals(rest), relay.AnyDecision(rest)
 				m.Text = s.renderQueuedDigest(ctx, to, supervisequeue.Pick(told, later), fresh)
+				m = m.Tracked(to)
 				behind = &m
 				round, told = supervisequeue.Pick(round, in), supervisequeue.Pick(told, in)
 				next.Signals = supervisequeue.EncodeSignals(round)
@@ -420,6 +423,7 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 		}
 		next.Text = s.renderQueuedDigest(ctx, to, told, fresh)
 		next.Urgent = relay.AnyDecision(round)
+		next = next.Tracked(to)
 	}
 	if len(absorbed) > 0 {
 		supervisequeue.ApplyBacklog((*relay.Stored)(&next), backlogMeta, msg.Urgent, now)
@@ -470,7 +474,7 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 		m.Text = s.renderQueuedDigest(ctx, target, filteredEntries)
 		m.Signals, m.Urgent = supervisequeue.EncodeSignals(filtered), relay.AnyDecision(filtered)
 		m.DecisionImageRefs = taskapp.EncodeSignalImageRefs(filtered, func(g supervisequeue.Signal) (string, string) { return g.Todo, g.DecisionImageAskKey })
-		moved[target], movedSignals[target] = m, filtered
+		moved[target], movedSignals[target] = m.Tracked(target), filtered
 	}
 	revision := relay.DigestChange{Original: msg, Absorbed: absorbed, Anywhere: anywhere, Untouched: len(unresolved) > 0 || len(withdrawn) > 0,
 		Moved: moved, Signals: movedSignals, Deferred: deferred, Released: withdrawn}

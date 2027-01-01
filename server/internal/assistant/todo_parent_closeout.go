@@ -158,7 +158,7 @@ func (s *Service) pendingConcernCloseout(todoID string, covers func(superviseque
 // parentCloseoutTold persists idempotent wake markers for delivered or durably queued supervisequeue.SigParentCloseout signals.
 func (s *Service) parentCloseoutTold(ctx context.Context, list []supervisequeue.Signal) {
 	var wakes []wakemarks.Delivered
-	for _, g := range legacyTodoSignals(list) {
+	for _, g := range supervisequeue.WithoutDeliveries(list) {
 		if g.Kind == supervisequeue.SigParentCloseout && g.Todo != "" && g.Key != "" {
 			wakes = append(wakes, wakemarks.NewDelivered(g.Todo, g.Key, g.To))
 		}

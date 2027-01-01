@@ -55,15 +55,25 @@ func (r superseding) Enter(pending map[string]supervisequeue.Signal) bool {
 	return len(signals) > 0
 }
 
+// Tracked is msg, to go to to, with an id for the to-do deliveries it tells to be recorded under (Outbox): the one it has,
+// or its own.
+func (msg Message) Tracked(to string) Message {
+	signals, _ := supervisequeue.DecodeSignals[supervisequeue.Signal](msg.Signals)
+	if msg.TodoDeliveryID == "" && slices.ContainsFunc(signals, supervisequeue.Signal.HasTodoDelivery) {
+		msg.TodoDeliveryID = MessageID(to, msg)
+	}
+	return msg
+}
+
 // Backlog is the signals of a supervision message that nobody tried, for one digest to say with others; false: it is to go in
 // as it is.
 func (msg Message) Backlog(inDoubt bool) ([]supervisequeue.Signal, bool) {
 	m := msg
-	if m.Tool != SuperviseTool || m.Withdrawn || m.DecisionImageRefs != "" || !m.TriedAt.IsZero() || !m.DoubtedAt.IsZero() || m.Looks != 0 || !m.LookAfter.IsZero() || m.DeliveryQueued || m.TodoDeliveryID != "" || !m.Due.IsZero() || inDoubt {
+	if m.Tool != SuperviseTool || m.Withdrawn || m.DecisionImageRefs != "" || !m.TriedAt.IsZero() || !m.DoubtedAt.IsZero() || m.Looks != 0 || !m.LookAfter.IsZero() || m.DeliveryQueued || !m.Due.IsZero() || inDoubt {
 		return nil, false
 	}
 	signals, structured := supervisequeue.DecodeSignals[supervisequeue.Signal](m.Signals)
-	if !structured || len(signals) == 0 || slices.ContainsFunc(signals, func(g supervisequeue.Signal) bool { return g.HasTodoDelivery() || g.TaskResultID != "" }) {
+	if !structured || len(signals) == 0 || slices.ContainsFunc(signals, supervisequeue.Signal.ToldAlone) {
 		return nil, false
 	}
 	return signals, true

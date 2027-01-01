@@ -632,11 +632,9 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		// A recovered release of the same work can find the relay already admitted.
 		msg.OnceID = relay.MessageIDText(to, relay.Message{Tool: relay.SuperviseTool}, kept[0].Key)
 	}
-	if len(queued) > 0 && !managed && !result && msg.DecisionImageRefs == "" &&
+	if round := supervisequeue.OneRound(); len(queued) > 0 && round(queued) && round(kept) && msg.DecisionImageRefs == "" &&
 		!taskapp.RelayImageRefsPresent(queued, func(g supervisequeue.Signal) string { return g.DecisionImageAskKey }) &&
-		!slices.ContainsFunc(queued, func(g supervisequeue.Signal) bool {
-			return g.HasTodoDelivery() || g.TaskResultID != ""
-		}) && !slices.ContainsFunc(kept, supervisequeue.NeedsRevalidation) {
+		!slices.ContainsFunc(slices.Concat(queued, kept), supervisequeue.Signal.ToldAlone) && !slices.ContainsFunc(kept, supervisequeue.NeedsRevalidation) {
 		// The last message may still wait in the queue: this one takes its place with both.
 		recheckCtx := supervisequeue.WithQueuedNoticeBatch(ctx, turnSaidBatch(queued))
 		all := supervisequeue.MergeSignals(supervisequeue.MarkQueued(queued, func(g *supervisequeue.Signal) { g.QueuedCopy = true }), kept)
@@ -663,7 +661,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		}
 		msg.Text, msg.Urgent = render(allEntries), relay.AnyDecision(all)
 		msg.Signals = supervisequeue.EncodeSignals(all)
-		if replace && s.replaceQueuedSupervise(to, msg, carried) {
+		if replace && s.replaceQueuedSupervise(to, msg.Tracked(to), carried) {
 			delivered = all
 			accepted, enqueued = true, true
 			b.mu.Lock()
@@ -850,7 +848,11 @@ func (s *Service) queueDigest(to string, msg relay.Message, kept []supervisequeu
 // replaceQueuedSupervise: the supervision message that carries those signals still waits in the queue: msg, which tells them
 // too, takes its place (true).
 func (s *Service) replaceQueuedSupervise(to string, msg relay.Message, carried string) bool {
-	return s.autoSupervisionOn(context.Background()) && s.relays.ReplaceDigest(context.Background(), to, msg, carried)
+	replaced := s.autoSupervisionOn(context.Background()) && s.relays.ReplaceDigest(context.Background(), to, msg, carried)
+	if replaced {
+		s.noteRelayAdmission(msg)
+	}
+	return replaced
 }
 
 // digestEntryChecked revalidates a signal before delivery. A paused follow-up can leave the digest because

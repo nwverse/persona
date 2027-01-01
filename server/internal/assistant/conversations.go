@@ -219,13 +219,7 @@ func (s *Service) queueRelayDurable(to string, msg relay.Message) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if msg.TodoDeliveryID != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), relayWriteTimeout)
-		if err := s.noteTodoRelay(ctx, msg, false); err != nil {
-			s.logf("to-do Outbox: could not record relay admission: %v", err)
-		}
-		cancel()
-	}
+	s.noteRelayAdmission(msg)
 	go s.releaseHeldAsks(to)
 	return n, nil
 }

@@ -713,10 +713,11 @@ most 20 tasks (`supervisequeue.RoundTasks`): those that wait on a decision first
 its signals in one round. A receiver that has no tool to open the rest of a long message also gets no more than fits its
 8 KB, because what is cut would count as told. What is left over stays as the waiting message, saved together with the round that goes out, and takes in
 what is raised meanwhile. An idle supervisor gets the same bound; there the rest goes back to the durable outbox. A
-send that may already have arrived keeps its text and delivery id, so it is never split. Neither is a waiting
-message that accounts for a delivery of its own (a task result, a tracked to-do delivery, a decision with images). One
-that brings a tracked delivery together with other signals is bounded before it queues, and what is raised behind it
-waits as one round.
+send that may already have arrived keeps its text and delivery id, so it is never split. Messages that account for tracked
+to-do deliveries join and split like the others while nobody tried them: the message that tells a signal is the one its
+delivery is recorded under, in the queue's own write, and a replay after a restart records it again. Two deliveries of one
+task and kind stay in two rounds, because one entry would stand in for both. A task result and a decision with images keep
+a message of their own, and what is raised behind one waits as one round.
 
 The planning direction lead or live side conversation **supervises its own dispatched tasks** (`task_plan`, `agent_start`, and `agent_send` carrying a new `task` on an Agent it started or supervises), falling back to main only when the side conversation is gone, archived, or not an assistant conversation (#13362, #13657). The dispatch chat remains the task's `origin`; signals, cards, startup remedies and `task_review` follow the current supervisor. Explicit `agent_transfer` assignments survive restarts (#13344). Main chat keeps a read-only overview of side-supervised tasks with each task's origin conversation (id, title and link) and receives explicit owner-decision escalations, without taking over `task_review`: exactly one conversation can review a task at a time, including during a hand-over. When a side conversation is archived or gone, its open tasks move once to the main chat's follow-up with a notice explaining why (`server/internal/assistant/side_handover.go`), preserving the original conversation attribution on `SuperviseEntry`. The supervisor owns completion and quality.
 
