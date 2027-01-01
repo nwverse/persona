@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
 	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
+	pathgate "github.com/nwverse/persona/server/internal/node/secgate/paths"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -91,6 +92,7 @@ func (n *Node) inboxAgyRoots() []string {
 // extraction the policy core cannot own.
 func (n *Node) inboxSecretDenyEntries(includeAgy bool) []inboxSecretEntry {
 	claude, codex := n.knownAgentDirs()
+	claudeSecretNames, codexSecretNames := pathgate.CredentialNames()
 	var agyRoots []string
 	if includeAgy {
 		agyRoots = n.inboxAgyRoots()
@@ -153,7 +155,7 @@ func (n *Node) inboxPolicyEngine() *inboxpolicy.Engine {
 	return inboxpolicy.NewEngine(
 		inboxpolicy.WithHome(n.home),
 		inboxpolicy.WithResolver(func(p string) (string, error) {
-			real, err := n.realPath(p)
+			real, err := n.pathGuard().RealPath(p)
 			if err != nil {
 				if errors.Is(err, localpath.ErrOffLimits) {
 					return real, inboxpolicy.ErrOffLimits
@@ -166,7 +168,7 @@ func (n *Node) inboxPolicyEngine() *inboxpolicy.Engine {
 			return real, nil
 		}),
 		inboxpolicy.WithOffLimits(func(p string) error {
-			if err := n.offLimits(p); err != nil && errors.Is(err, localpath.ErrOffLimits) {
+			if err := n.pathGuard().OffLimits(p); err != nil && errors.Is(err, localpath.ErrOffLimits) {
 				return inboxpolicy.ErrOffLimits
 			}
 			return nil

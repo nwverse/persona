@@ -426,6 +426,24 @@ pub unsafe extern "C" fn persona_core_project_triage(input: *const u8, length: u
     .unwrap_or_else(|_| PersonaCoreBytes::empty())
 }
 
+/// Projects one sidebar snapshot off the UI thread. Not exported by Android Release.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_sidebar_chats(input: *const u8, length: usize) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(input) = json_input(input, length) else {
+            return PersonaCoreBytes::empty();
+        };
+        persona_core_domain::sidebar_chats::project(&input)
+            .as_ref()
+            .map_or_else(|_| PersonaCoreBytes::empty(), json_output)
+    }))
+    .unwrap_or_else(|_| PersonaCoreBytes::empty())
+}
+
 /// Searches a caller-timed session snapshot. A successful query with no hits returns `[]`.
 ///
 /// # Safety
@@ -437,6 +455,21 @@ pub unsafe extern "C" fn persona_core_project_session_search(input: *const u8, l
         let hits =
             json_input(input, length).and_then(|input| persona_core_domain::session_search::project(&input).ok());
         hits.as_ref().map_or_else(PersonaCoreBytes::empty, json_output)
+    }))
+    .unwrap_or_else(|_| PersonaCoreBytes::empty())
+}
+
+/// Ordered searchable fields and the nullable assistant index for one hub item. Host/debug only.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(all(feature = "chat-search", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_chat_search(input: *const u8, length: usize) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        let projection =
+            json_input(input, length).and_then(|input| persona_core_domain::chat_search::project(&input).ok());
+        projection.as_ref().map_or_else(PersonaCoreBytes::empty, json_output)
     }))
     .unwrap_or_else(|_| PersonaCoreBytes::empty())
 }

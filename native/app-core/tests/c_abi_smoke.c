@@ -596,7 +596,7 @@ static int member_compare(const void *a, const void *b) {
     return strcmp(ma->key, mb->key);
 }
 
-static void write_canonical(Buffer *b, const JValue *v) {
+static void write_json(Buffer *b, const JValue *v, int canonical) {
     if (b->failed) return;
     switch (v->kind) {
         case J_NULL: buf_str(b, "null"); return;
@@ -607,24 +607,25 @@ static void write_canonical(Buffer *b, const JValue *v) {
             buf_char(b, '[');
             for (size_t i = 0; i < v->u.array.count; i++) {
                 if (i) buf_char(b, ',');
-                write_canonical(b, v->u.array.items[i]);
+                write_json(b, v->u.array.items[i], canonical);
             }
             buf_char(b, ']');
             return;
         case J_OBJECT: {
             buf_char(b, '{');
             JMember *sorted = NULL;
-            if (v->u.object.count) {
+            if (canonical && v->u.object.count) {
                 sorted = malloc(v->u.object.count * sizeof(*sorted));
                 if (!sorted) { b->failed = 1; return; }
                 memcpy(sorted, v->u.object.members, v->u.object.count * sizeof(*sorted));
                 qsort(sorted, v->u.object.count, sizeof(*sorted), member_compare);
             }
+            const JMember *members = canonical ? sorted : v->u.object.members;
             for (size_t i = 0; i < v->u.object.count; i++) {
                 if (i) buf_char(b, ',');
-                write_json_string(b, sorted[i].key, strlen(sorted[i].key));
+                write_json_string(b, members[i].key, strlen(members[i].key));
                 buf_char(b, ':');
-                write_canonical(b, sorted[i].value);
+                write_json(b, members[i].value, canonical);
             }
             free(sorted);
             buf_char(b, '}');
@@ -632,6 +633,8 @@ static void write_canonical(Buffer *b, const JValue *v) {
         }
     }
 }
+
+static void write_canonical(Buffer *b, const JValue *v) { write_json(b, v, 1); }
 
 /* Deep semantic equality: object key order is insignificant, array order and every scalar are exact. */
 static int jequal(const JValue *a, const JValue *b) {
@@ -669,7 +672,8 @@ typedef PersonaCoreBytes (*Projection)(const uint8_t *, size_t);
 static JValue *project_case(Projection projection, const JValue *input) {
     if (!input) return NULL;
     Buffer encoded = {0};
-    write_canonical(&encoded, input); /* re-encoding is semantics-preserving: the core parses JSON */
+    /* Tool values in chat search follow wire order, not the canonical comparison order. */
+    write_json(&encoded, input, projection != persona_core_project_chat_search);
     if (encoded.failed) { buf_free(&encoded); return NULL; }
     PersonaCoreBytes result = projection((const uint8_t *)encoded.data, encoded.length);
     JValue *parsed = NULL;
@@ -1825,7 +1829,7 @@ static void check_needs_you(const char *fixtures) {
 
 static void check_entries(const char *fixtures, const char *manifest_path) {
     static const struct { const char *file; size_t count; int tray_only; } suites[] = {
-        {"cases.json", 52, 0}, {"tray/cases.json", 10, 1},
+        {"cases.json", 64, 0}, {"tray/cases.json", 13, 1},
     };
     char path[4096];
     JValue *manifest = load_json(manifest_path);
@@ -1858,7 +1862,7 @@ static void check_entries(const char *fixtures, const char *manifest_path) {
             }
             JValue *actual = project_case(persona_core_project_entries, jget(c, "input"));
             JValue *expected = jget(c, "expected");
-            /* Only the ten grouping cases leave the mobile lists unspecified. */
+            /* Only the tray suite leaves the mobile lists unspecified. */
             JValue *got = suites[f].tray_only ? jget(actual, "tray") : actual;
             JValue *want = suites[f].tray_only ? jget(expected, "tray") : expected;
             if (!got || !want || (suites[f].tray_only && jcount(expected) != 1) || !jequal(got, want)) {
@@ -1882,6 +1886,9 @@ static void check_entries(const char *fixtures, const char *manifest_path) {
     expect_empty(persona_core_project_entries, "entries", "invalid_utf8", "\xff");
     expect_empty(persona_core_project_entries, "entries", "invalid_json", "not JSON");
     expect_empty(persona_core_project_entries, "entries", "missing_fields", "{}");
+    expect_empty(persona_core_project_entries, "entries", "invalid_space_policy",
+        "{\"conversation\":\"a\",\"main\":\"a\",\"now\":\"2026-11-10T10:00:00Z\",\"todos\":[],\"sessions\":[],"
+        "\"interactions\":[],\"plans\":{},\"feed\":[],\"excluded_cross_chat_spaces\":\"local\"}");
     expect_empty(persona_core_project_entries, "entries", "invalid_time",
         "{\"conversation\":\"a\",\"main\":\"a\",\"now\":\"invalid\",\"todos\":[],\"sessions\":[],\"interactions\":[],\"plans\":{},\"feed\":[]}");
 }
@@ -1964,6 +1971,61 @@ static void check_triage(const char *fixtures, const char *manifest_path) {
     expect_empty(persona_core_project_triage, "triage", "missing_input", "{\"operation\":\"triage\"}");
     expect_empty(persona_core_project_triage, "triage", "invalid_time",
         "{\"operation\":\"groups\",\"input\":{\"now\":\"bad\",\"sessions\":[],\"todos\":[],\"include_quiet\":false}}");
+}
+
+/* ---------- sidebar chats: all five sections, including every group's color and ordered IDs ---------- */
+
+static void check_sidebar_chats(const char *fixtures, const char *manifest_path) {
+    const char *domain = "sidebar_chats";
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/sidebar-chats/cases.json", fixtures);
+    JValue *doc = load_json(path);
+    JValue *cases = jget(doc, "cases");
+    JValue *names = load_json(manifest_path);
+    const char *operation = jstr(jget(doc, "operation"));
+    long version = 0;
+    size_t matched = 0;
+    if (!jint(jget(doc, "schema_version"), &version) || version != 1 || !operation || strcmp(operation, domain) ||
+        !cases || cases->kind != J_ARRAY || jcount(cases) != 39 || !names || names->kind != J_ARRAY || jcount(names) != 39) {
+        fail(domain, "manifest", "expected version 1 and exactly 39 sidebar cases and names");
+        goto done;
+    }
+    for (size_t i = 0; i < 39; ++i) {
+        const JValue *c = jat(cases, i);
+        const char *name = jstr(jget(c, "name"));
+        if (!name || !*name || !jequal(jget(c, "name"), jat(names, i))) {
+            fail(domain, "manifest", "case name or order differs");
+            continue;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (jequal(jat(names, i), jat(names, j))) fail(domain, name, "duplicate case");
+        }
+        JValue *actual = project_case(persona_core_project_sidebar_chats, jget(c, "input"));
+        const JValue *expected = jget(c, "expected");
+        if (!actual || !expected || expected->kind != J_OBJECT || jcount(expected) != 5 || !jequal(actual, expected)) {
+            fail(domain, name, "ordered sections differ");
+        } else {
+            ++matched;
+            JValue *wrong = jclone(expected);
+            JValue *group = jat(jget(wrong, "groups"), 0);
+            jpush(jget(group ? group : wrong, group ? "chats" : "recent"), jstring("extra"));
+            if (!wrong || jequal(actual, wrong)) fail(domain, name, "extra row not detected");
+            jfree(wrong);
+        }
+        jfree(actual);
+    }
+    expect_empty(persona_core_project_sidebar_chats, domain, "invalid_utf8", "\xff");
+    expect_empty(persona_core_project_sidebar_chats, domain, "invalid_json", "not JSON");
+    expect_empty(persona_core_project_sidebar_chats, domain, "missing_fields", "{}");
+    expect_empty(persona_core_project_sidebar_chats, domain, "negative_limit",
+        "{\"assistant\":{\"machine_id\":\"hub\"},\"conversations\":[],\"recent_limit\":-1}");
+    expect_empty(persona_core_project_sidebar_chats, domain, "blank_id",
+        "{\"assistant\":{\"machine_id\":\"hub\"},\"conversations\":[{\"machine_id\":\"hub\",\"session_id\":\"\",\"state\":\"idle\"}]}");
+done:
+    if (matched != 39) fail(domain, "cases.json", "incomplete replay");
+    printf("c-abi: sidebar-chats/cases.json %zu/39 complete ordered sections\n", matched);
+    jfree(names);
+    jfree(doc);
 }
 
 /* ---------- session search: one shared inventory and clock, one query at a time ---------- */
@@ -2055,6 +2117,79 @@ done:
     if (matched != 32) fail(domain, "cases.json", "incomplete replay");
     printf("c-abi: session-search/cases.json %zu/32 complete ordered results\n", matched);
     jfree(input);
+    jfree(names);
+    jfree(doc);
+}
+
+/* ---------- chat search: only the hub item goes into the library ---------- */
+
+static void check_chat_search(const char *fixtures, const char *manifest_path) {
+    const char *domain = "chat-search";
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/chat-search/cases.json", fixtures);
+    JValue *doc = load_json(path);
+    JValue *cases = jget(doc, "cases");
+    JValue *names = load_json(manifest_path);
+    size_t matched = 0;
+    long version;
+    if (!jint(jget(doc, "version"), &version) || version != 1 || !cases || cases->kind != J_ARRAY ||
+        !names || names->kind != J_ARRAY || jcount(cases) != 20 || jcount(names) != 20) {
+        fail(domain, "manifest", "expected version 1 and exactly 20 items and names");
+        goto done;
+    }
+    for (size_t i = 0; i < 20; ++i) {
+        const JValue *c = jat(cases, i);
+        const char *name = jstr(jget(c, "name"));
+        if (!name || !*name || !jequal(jget(c, "name"), jat(names, i))) {
+            fail(domain, "manifest", "case name or order differs");
+            continue;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (jequal(jat(names, i), jat(names, j))) fail(domain, name, "duplicate name");
+        }
+        JValue *expected = jnew(J_OBJECT);
+        JValue *actual = project_case(persona_core_project_chat_search, jget(c, "item"));
+        if (!jset(expected, "fields", jclone(jget(c, "fields"))) || !jset(expected, "index", jclone(jget(c, "index"))) ||
+            !actual || !jequal(actual, expected)) {
+            fail(domain, name, "complete ordered fields or nullable index differ");
+        } else {
+            ++matched;
+            if (!jset(expected, "index", jstring("wrong index")) || jequal(actual, expected))
+                fail(domain, name, "wrong index not detected");
+            if (!jset(expected, "index", jclone(jget(c, "index"))) || !jset(expected, "fields", jnew(J_ARRAY)) ||
+                jequal(actual, expected)) fail(domain, name, "missing fields not detected");
+        }
+        jfree(actual);
+        jfree(expected);
+    }
+    const char ordered[] = "{\"id\":\"m\",\"seq\":1,\"kind\":\"tool_use\",\"role\":\"assistant\","
+        "\"tool_input\":{\"z\":\"first\",\"a\":[false,\"last\"]}}";
+    const char wanted[] = "{\"fields\":[[\"tool_input\",\"first\\nlast\"]],\"index\":null}";
+    JValue *tool = json_parse(ordered, sizeof(ordered) - 1);
+    JValue *output = project_case(persona_core_project_chat_search, tool);
+    JValue *want = json_parse(wanted, sizeof(wanted) - 1);
+    if (!output || !want || !jequal(output, want)) fail(domain, "tool_input", "wire order lost");
+    jfree(tool);
+    jfree(output);
+    jfree(want);
+    const char prompt[] = "{\"id\":\"m\",\"seq\":2,\"kind\":\"text\",\"role\":\"user\","
+        "\"text\":\"<persona-answer-again />\\nask again\"}";
+    const char no_words[] = "{\"fields\":[],\"index\":null}";
+    JValue *old = json_parse(prompt, sizeof(prompt) - 1);
+    output = project_case(persona_core_project_chat_search, old);
+    want = json_parse(no_words, sizeof(no_words) - 1);
+    if (!output || !want || !jequal(output, want)) fail(domain, "injected", "unmarked model prompt leaked");
+    jfree(old);
+    jfree(output);
+    jfree(want);
+    expect_empty(persona_core_project_chat_search, domain, "invalid_utf8", "\xff");
+    expect_empty(persona_core_project_chat_search, domain, "invalid_json", "not JSON");
+    expect_empty(persona_core_project_chat_search, domain, "missing_fields", "{}");
+    expect_empty(persona_core_project_chat_search, domain, "invalid_injected",
+        "{\"id\":\"m\",\"seq\":1,\"kind\":\"text\",\"role\":\"user\",\"injected\":[\"system\",\"line\",null]}");
+done:
+    if (matched != 20) fail(domain, "cases.json", "incomplete replay");
+    printf("c-abi: chat-search/cases.json %zu/20 ordered fields and nullable index\n", matched);
     jfree(names);
     jfree(doc);
 }
@@ -2558,8 +2693,9 @@ static void check_storage(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 6) {
-        fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> <inbox manifest> <triage manifest>\n");
+    if (argc != 8) {
+        fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
+                        "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -2570,8 +2706,10 @@ int main(int argc, char **argv) {
         "lines/wakes.json", "lines/work.json", "wire-envelope/frames.json",
         "triage/triage.json", "triage/groups.json", "triage/related.json",
         "entries/cases.json", "entries/tray/cases.json", "session-search/cases.json", "session-search/web-compat.json",
+        "chat-search/cases.json",
         "inbox/item_state.json", "inbox/hub_order.json", "inbox/sections.json", "inbox/filters.json", "inbox/agents.json",
         "inbox/ties.json", "inbox/status.json", "inbox/bar.json", "inbox/bar_landing.json", "inbox/bar_search.json",
+        "sidebar-chats/cases.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
     };
@@ -2591,7 +2729,9 @@ int main(int argc, char **argv) {
     check_triage(argv[1], argv[5]);
     check_session_search(argv[1], argv[3]);
     check_search_web_compat(argv[1]);
+    check_chat_search(argv[1], argv[7]);
     check_inbox(argv[1], argv[4]);
+    check_sidebar_chats(argv[1], argv[6]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();
@@ -2610,6 +2750,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 52+10, triage 75+14+3, session-search 32+2 Web, inbox 65, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, sidebar-chats 39, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }

@@ -116,11 +116,27 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_sidebar_chats(input: String) -> Result<String> {
+        let snapshot = serde_json::from_str(&input)
+            .map_err(|_| napi_ohos::Error::from_reason("sidebar_chats: invalid snapshot"))?;
+        let sections = persona_core::sidebar_chats::project(&snapshot).map_err(napi_ohos::Error::from_reason)?;
+        to_json(&sections)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_session_search(input: String) -> Result<String> {
         let snapshot = serde_json::from_str(&input)
             .map_err(|_| napi_ohos::Error::from_reason("session_search: invalid snapshot"))?;
         let hits = persona_core::session_search::project(&snapshot).map_err(napi_ohos::Error::from_reason)?;
         to_json(&hits)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_chat_search(input: String) -> Result<String> {
+        let item =
+            serde_json::from_str(&input).map_err(|_| napi_ohos::Error::from_reason("chat_search: invalid item"))?;
+        let projection = persona_core::chat_search::project(&item).map_err(napi_ohos::Error::from_reason)?;
+        to_json(&projection)
     }
 
     #[napi(catch_unwind)]

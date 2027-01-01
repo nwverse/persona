@@ -18,9 +18,9 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
-	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
 
 func writeCodexAppFinishedRollout(t *testing.T, codexHome, threadID, cwd string, age time.Duration, extraLines ...string) string {
@@ -417,7 +417,7 @@ func TestCodexAppAutomaticResumeSettlesAfterConsumingSavedStop(t *testing.T) {
 
 			resume := map[string]any{"resume_session_id": thread, "resume_automatic": true, "prompt": "Continue the task"}
 			_, err := request(t, n, "session.start", resume)
-			if err == nil || !strings.Contains(err.Error(), h.startErr.Error()) || sessionexec.StartFailedForSure(err) || h.workspaceAttempts != 1 {
+			if err == nil || !strings.Contains(err.Error(), h.startErr.Error()) || taskworkspace.StartFailedForSure(err) || h.workspaceAttempts != 1 {
 				t.Fatalf("first resume = %v, workspace attempts = %d, want one uncertain start", err, h.workspaceAttempts)
 			}
 			if cause := n.effectiveStopCause(thread); cause != proto.StopUnknown {

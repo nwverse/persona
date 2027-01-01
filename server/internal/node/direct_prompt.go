@@ -23,21 +23,11 @@ import (
 // directBuiltinTools is --tools under the direct profile: every Claude Code built-in tool.
 const directBuiltinTools = "default"
 
-// preparedPrompt reads the last assistant.prepare for this directory.
-func (n *Node) preparedPrompt(cwd string) assistantPrepareState {
-	key := assistantPrepareDir(cwd)
-	if key == "" {
-		return assistantPrepareState{}
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.assistantPrepared[key]
-}
-
 // Shorten only the copy used to launch a local main conversation.
 func (n *Node) localSystemLayer(cwd string, m modelExecution) string {
-	if !m.OpeningFrozen && m.IsMain && m.Origin != originInbox && m.External == nil && !n.preparedPrompt(cwd).direct {
-		m.SupervisionInstructions = nodekit.GuidedMainPolicy(cwd, n.preparedPrompt(cwd).guidedReference, m.SupervisionRole, m.SupervisionInstructions)
+	if !m.OpeningFrozen && m.IsMain && m.Origin != originInbox && m.External == nil && !n.preparations.Direct(cwd) {
+		_, guided, _ := n.preparations.OpeningReferences(cwd)
+		m.SupervisionInstructions = nodekit.GuidedMainPolicy(cwd, guided, m.SupervisionRole, m.SupervisionInstructions)
 	}
 	return m.systemLayer()
 }
@@ -56,7 +46,7 @@ func (n *Node) directSession(session string) bool {
 	if !idn.Direct {
 		return false
 	}
-	return n.preparedPrompt(idn.Cwd).direct
+	return n.preparations.Direct(idn.Cwd)
 }
 
 // directDynamicName reports a command whose only reason for a card is a bare program name an expansion supplies ($TOOL,

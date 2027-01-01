@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -294,7 +295,7 @@ func TestCodexSupervisionDeveloperInstructionsStartResume(t *testing.T) {
 				})
 				f.results[method] = map[string]any{"thread": map[string]any{"id": testThread}}
 				if tc.name == "guided" {
-					n.assistantPrepared = map[string]assistantPrepareState{assistantPrepareDir(cwd): {guidedReference: full}}
+					n.preparations.Store(cwd, toolgate.Preparation{}.WithPrompt(false, "", full))
 					if err := nodeassistant.WriteIfChanged(filepath.Join(cwd, prompts.SupervisionReferenceFile), []byte(full)); err != nil {
 						t.Fatal(err)
 					}

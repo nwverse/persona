@@ -80,12 +80,12 @@ func TestAnExtensionChangesThePermissionModeOfItsOwnConversationsOnly(t *testing
 		return map[string]any{}, nil
 	})
 	for _, mid := range []string{"mb", "mb2"} {
-		if _, err := h.moveMachine(context.Background(), mid, "m-0b0b0b"); err != nil {
+		if _, err := h.reg().MoveMachine(context.Background(), mid, "m-0b0b0b"); err != nil {
 			t.Fatal(err)
 		}
 	}
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"}}, devicewire.State{Machine: proto.Machine{ID: "mb2", Name: "mb2"}})
-	eventually(t, 5*time.Second, "mb", func() bool { return h.localMachine("mb") != nil && h.localMachine("mb2") != nil })
+	eventually(t, 5*time.Second, "mb", func() bool { return h.reg().MachineByID("mb") != nil && h.reg().MachineByID("mb2") != nil })
 	var res assistantwire.SnapshotResult
 	if err := b.call(t, assistantwire.MethodSnapshot, assistantwire.Snapshot{Epoch: "b", Seq: 1, Sessions: []assistantwire.SessionView{
 		{SessionID: "b1", MachineID: "mb", Origin: "extension", OriginRef: "bx", OpenedBy: "bx"},
@@ -103,7 +103,7 @@ func TestAnExtensionChangesThePermissionModeOfItsOwnConversationsOnly(t *testing
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "mb", Sessions: listed})
 	eventually(t, 5*time.Second, "B's conversations", func() bool {
 		_, v := h.conversation("b1")
-		_, listed := h.localMachine("mb").session("b4")
+		_, listed := h.reg().MachineByID("mb").session("b4")
 		return v.OpenedBy == "bx" && h.mainOf("mb", "b4") && listed
 	})
 	for _, ix := range []proto.Interaction{

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
@@ -75,6 +76,12 @@ func (b *Book) resolveLocked(ctx context.Context, id string, m channel.Message, 
 		m.Thread = ""
 		routing = channelroute.For(v, channel.ThreadModePerGroupAndTopic)
 	}
+	// A reply to a private message written before the handover can
+	// inherit only an address the host actually imported.
+	if botport.ChannelHold(id, 0) != nil && m.ChatKind == channel.ChatKindDirect && m.ReplyTo != "" && !strings.HasPrefix(m.ReplyTo, "v2:") && p.ThreadTopics != nil && p.ThreadTopics.Aliases[m.ReplyTo] != "" {
+		m.Thread = m.ReplyTo
+		routing = channelroute.For(v, "")
+	}
 	keys := routing.Keys(m)
 	if keys.Primary() == "" {
 		return ref, nil
@@ -110,7 +117,7 @@ func (b *Book) resolveTopicLocked(ref channelpace.Binding, p prefs, keys channel
 	}
 	p.ThreadTopics = channelroute.BindKeysWithRoot(p.ThreadTopics, keys, id, now, ref.IdleTTL(), b.st.ChannelAnchor, ref.Channel())
 	b.pruneLocked(ref.Channel(), id, p, now)
-	if len(p.ThreadTopics.Aliases) > channelroute.ThreadsKeep {
+	if len(p.ThreadTopics.Aliases) > channel.ThreadsKeep {
 		return channelpace.Binding{}, errTopicsBusy
 	}
 	if err := save(ref.Channel(), p); err != nil {

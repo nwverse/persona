@@ -163,8 +163,8 @@ type start struct {
 	Now, ChatNow, PostNow func() time.Time
 	PostLater             func(d time.Duration, f func())
 	ErrOffline            error
-	CanSendLocalImage     func(ctx context.Context, machine, sessionCwd string, isNew bool) bool
-	ResolveAnswerImage    func(ctx context.Context, machine string, allowLocal bool, address string) (channel.Blob, bool)
+	CanSendLocalImage     func(ctx context.Context, run *channel.Run, sessionCwd string, isNew bool) bool
+	ResolveAnswerImage    func(ctx context.Context, id string, run *channel.Run, address string) (channel.Blob, bool)
 }
 
 // Start is what the core gives the layer once, when it is made (internal/larkhost.Start has the same fields and says
@@ -178,18 +178,18 @@ type host struct {
 	Start
 }
 
-func (h host) canSendLocalImage(ctx context.Context, machine, sessionCwd string, isNew bool) bool {
+func (h host) canSendLocalImage(ctx context.Context, run *channel.Run, sessionCwd string, isNew bool) bool {
 	if h.CanSendLocalImage == nil {
 		return false
 	}
-	return h.CanSendLocalImage(ctx, machine, sessionCwd, isNew)
+	return h.CanSendLocalImage(ctx, run, sessionCwd, isNew)
 }
 
-func (h host) resolveAnswerImage(ctx context.Context, machine string, allowLocal bool, address string) (channel.Blob, bool) {
+func (h host) resolveAnswerImage(ctx context.Context, id string, run *channel.Run, address string) (channel.Blob, bool) {
 	if h.ResolveAnswerImage == nil {
 		return channel.Blob{}, false
 	}
-	return h.ResolveAnswerImage(ctx, machine, allowLocal, address)
+	return h.ResolveAnswerImage(ctx, id, run, address)
 }
 
 // Lang is the language of what the bot writes: the request's, else the owner's.

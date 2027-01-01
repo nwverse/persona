@@ -60,6 +60,20 @@ fn c_abi_entries_distinguishes_empty_lists_from_an_invalid_snapshot() {
 
 #[cfg(not(feature = "release-android"))]
 #[test]
+fn c_abi_sidebar_chats_returns_five_empty_arrays_only_on_success() {
+    use persona_core::persona_core_project_sidebar_chats as sidebar;
+    let input = serde_json::json!({"assistant":{"machine_id":"hub"},"conversations":[]});
+    assert_eq!(
+        project(sidebar, &input),
+        serde_json::json!({"directions": [], "pinned": [], "groups": [], "waiting": [], "recent": []})
+    );
+    for bad in [b"{}".as_slice(), b"[]", b"\xff", b""] {
+        assert!(call(sidebar, bad).is_none());
+    }
+}
+
+#[cfg(not(feature = "release-android"))]
+#[test]
 fn c_abi_triage_distinguishes_an_empty_list_from_an_invalid_snapshot() {
     use persona_core::persona_core_project_triage as triage;
     let input = serde_json::json!({
@@ -100,6 +114,21 @@ fn c_abi_session_search_distinguishes_an_empty_result_from_an_invalid_snapshot()
     for invalid in [b"{}".as_slice(), b"null", b"\xff", b""] {
         assert!(call(search, invalid).is_none());
     }
+}
+
+#[cfg(all(feature = "chat-search", not(feature = "release-android")))]
+#[test]
+fn c_abi_chat_search_distinguishes_no_fields_from_a_refusal() {
+    use persona_core::persona_core_project_chat_search as search;
+    let input = serde_json::json!({"id":"m", "seq":1, "kind":"image", "role":"user"});
+    assert_eq!(project(search, &input), serde_json::json!({"fields":[], "index":null}));
+    for invalid in [b"{}".as_slice(), b"null", b"\xff", b""] {
+        assert!(call(search, invalid).is_none());
+    }
+    let empty = unsafe { search(std::ptr::null(), 0) };
+    assert!(empty.data.is_null());
+    assert_eq!((empty.length, empty.capacity), (0, 0));
+    unsafe { persona_core_bytes_free(empty) };
 }
 
 #[cfg(not(feature = "release-android"))]

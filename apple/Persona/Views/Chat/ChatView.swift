@@ -2003,7 +2003,10 @@ struct ChatView: View {
     func agentCompactFloatingTopBar() -> some View {
         let link = model.connection.shown
         let showBack = !hidesBack && !railOpensSidebar
-        let hasFiles = panes.contains(.files)
+        let hasFiles = CompactFloatingChromeState.showsCompactFilesShortcut(
+            hasFilesPane: panes.contains(.files),
+            placements: headerShellPlacements
+        )
         return ChatSideSessionsHost(parent: key, on: host == nil, ui: sideUI) {
             CompactFloatingTopChrome(leadingInset: Theme.Space.m, hasPrimary: showBack) {
                 if showBack {

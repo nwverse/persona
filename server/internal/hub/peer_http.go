@@ -622,7 +622,7 @@ func (h *Hub) peerCLIRoutes(open *http.ServeMux) {
 
 // indexPeerMachines records this hub's current machines for the federation peer-count projection.
 func (h *Hub) indexPeerMachines(idx *peercount.Index) {
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		if !h.machineLeaving(m.cfg.ID) {
 			m.mu.Lock()
 			idx.Record(m.derived, m.paths)
@@ -634,8 +634,8 @@ func (h *Hub) indexPeerMachines(idx *peercount.Index) {
 // routeMachines is the local-computer rows of the admin routing picture, in the apps' machine-list order.
 func (h *Hub) routeMachines() []federation.RouteMachine {
 	var out []federation.RouteMachine
-	for _, m := range h.machineList() {
-		mm := h.localMachine(m.ID)
+	for _, m := range h.reg().MachineList() {
+		mm := h.reg().MachineByID(m.ID)
 		if mm == nil {
 			continue
 		}

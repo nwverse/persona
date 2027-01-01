@@ -66,7 +66,6 @@ func TestBuiltinProgramsSameFlows(t *testing.T) {
 		"TheCursorAndTheClickSound":                      TestTheCursorAndTheClickSound,
 		"NoAutoLock":                                     TestNoAutoLock,
 		"ComputerTellsReachTheMacInOrder":                TestComputerTellsReachTheMacInOrder,
-		"CallApps":                                       TestCallApps,
 		"ComputerAppsAreAskedOnce":                       TestComputerAppsAreAskedOnce,
 		"EgoExtension":                                   TestEgoExtension,
 		"IPhoneExtension":                                TestIPhoneExtension,

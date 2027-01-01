@@ -917,8 +917,8 @@ func (c *Component) recordStartFailure(ctx context.Context, machine, launcher, t
 }
 
 // RecordStartSuccess: an agent started with launcher on machine, so the terminal there runs it: terminal-only records
-// (not_in_terminal and hooks_review) clear. Any other record stays: a start that came up says nothing of the model
-// route or the key a check found broken.
+// (not_in_terminal and hooks_review) and stale start-specific failures (other/timeout) clear. Account, quota and
+// model-route records stay: a start that came up says nothing of the key, plan or model the check found broken.
 func (c *Component) RecordStartSuccess(ctx context.Context, machine, launcher string) {
 	c.recordStartSuccess(ctx, machine, launcher, true)
 }
@@ -928,7 +928,12 @@ func (c *Component) recordStartSuccess(ctx context.Context, machine, launcher st
 		launcher = "claude"
 	}
 	r, ok := c.LauncherHealth(ctx, machine, launcher)
-	if !ok || r.State == HealthOK || !(r.Kind == ErrKindNotInTerminal || confirmed && r.Kind == ErrKindTerminalReview) {
+	if !ok || r.State == HealthOK {
+		return
+	}
+	terminal := r.Kind == ErrKindNotInTerminal || confirmed && r.Kind == ErrKindTerminalReview
+	staleStart := r.Source == HealthSourceStart && (r.Kind == ErrKindOther || r.Kind == ErrKindTimeout)
+	if !terminal && !staleStart {
 		return
 	}
 	c.RecordHealth(ctx, machine, launcher, HealthResult{Ok: true, Source: HealthSourceStart, Observed: &r})

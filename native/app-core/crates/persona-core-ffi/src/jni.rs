@@ -335,6 +335,26 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectTriage<'a>
     .unwrap_or_default()
 }
 
+/// Complete sidebar sections for host/debug replay only. No Release Android entry point.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectSidebarChats<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let input: String = env.get_string(&input).ok()?.into();
+        let snapshot = serde_json::from_str(&input).ok()?;
+        let sections = persona_core_domain::sidebar_chats::project(&snapshot).ok()?;
+        env.new_string(serde_json::to_string(&sections).ok()?).ok()
+    }))
+    .ok()
+    .flatten()
+    .or_else(|| env.new_string("").ok())
+    .unwrap_or_default()
+}
+
 /// Ranked runtime session hits. Host/debug only; `[]` is a successful empty search, not a refusal.
 #[cfg(all(feature = "session-search", not(feature = "release-android")))]
 #[unsafe(no_mangle)]
@@ -347,6 +367,25 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectSessionSea
         let input: String = env.get_string(&input).ok()?.into();
         let hits = persona_core_domain::session_search::project(&serde_json::from_str(&input).ok()?).ok()?;
         env.new_string(serde_json::to_string(&hits).ok()?).ok()
+    }))
+    .ok()
+    .flatten()
+    .or_else(|| env.new_string("").ok())
+    .unwrap_or_default()
+}
+
+/// One hub item, never a transcript or a fixture case. Host/debug only; failures return an empty string.
+#[cfg(all(feature = "chat-search", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectChatSearch<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let input: String = env.get_string(&input).ok()?.into();
+        let projection = persona_core_domain::chat_search::project(&serde_json::from_str(&input).ok()?).ok()?;
+        env.new_string(serde_json::to_string(&projection).ok()?).ok()
     }))
     .ok()
     .flatten()

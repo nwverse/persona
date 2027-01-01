@@ -70,6 +70,13 @@ func init() {
 			feishu.host = h
 			return attendanceMeeting{botport.NopMeetingService()}
 		},
+		// This fixture models only the manager's connection lifecycle. The real
+		// installation and conversion run in the successor integration tests.
+		PrepareTransfer: func(context.Context, botport.MeetingService, func(context.Context) (string, error)) (string, botport.ChatLock, botport.ConvertChat, error) {
+			return "", nil, func(map[string]json.RawMessage, capabilitywire.Owner, func() (int64, error)) (map[string]any, error) {
+				return nil, nil
+			}, nil
+		},
 		BotSuccessor: capabilitywire.SuccessorDecl{Capability: botCapability, Point: "channel", ExtensionID: "example", ContributionID: "feishu"},
 	})
 }

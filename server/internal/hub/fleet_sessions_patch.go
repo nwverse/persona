@@ -17,7 +17,7 @@ func (c *busConn) listEpoch() *byte {
 }
 
 func (h *Hub) withOwnedFleetMachine(c *busConn, mid wireids.MachineID, fn func(*Machine, *byte)) {
-	m := h.localMachine(string(mid))
+	m := h.reg().MachineByID(string(mid))
 	if m == nil {
 		return
 	}
@@ -98,7 +98,7 @@ func (h *Hub) busFleetArchivedPatch(c *busConn, params json.RawMessage) {
 
 func (h *Hub) fleetListOwner(c *busConn, m *Machine, epoch *byte) bool {
 	// An event may have waited for the machine lock after busEvent checked the connection.
-	return epoch == c.listEpoch() && (epoch == nil || h.busCurrent(c)) && h.ownsMachine(c, m.cfg.ID) == nil
+	return epoch == c.listEpoch() && (epoch == nil || h.busCurrent(c)) && h.reg().OwnsMachine(c, m.cfg.ID) == nil
 }
 
 func (h *Hub) fleetPublisher(c *busConn, m *Machine, epoch *byte) sessioncache.PublishList {

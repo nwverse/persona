@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 	"github.com/nwverse/persona/server/internal/updatelayers"
 )
 
@@ -217,12 +218,12 @@ func (h *Hub) validateFixedManager(ctx context.Context, field, id string) error 
 // managerOwnsMachine: a machine of hub.json's, or one the apps see (a member hub's), is manager id's (machineOwner).
 func (h *Hub) managerOwnsMachine(id string) bool {
 	for _, mc := range h.cfgEntries() {
-		if h.machineOwner(mc.ID) == id {
+		if h.reg().MachineOwner(mc.ID) == id {
 			return true
 		}
 	}
-	for _, m := range h.machinesNow() {
-		if h.machineOwner(m.cfg.ID) == id {
+	for _, m := range h.reg().MachinesNow() {
+		if h.reg().MachineOwner(m.cfg.ID) == id {
 			return true
 		}
 	}
@@ -428,24 +429,24 @@ func (h *Hub) managerDeps() federation.ManagerDeps {
 
 		Commands:       h.managerCommands,
 		RestartManager: h.restartManager,
-		MoveMachine:    h.moveMachine,
-		MoveSource: h.moving.sources.Bind(h.moving.managers.RLocker(), h.knownManager, func(id string) buswire.Caller {
+		MoveMachine:    h.reg().MoveMachine,
+		MoveSource: h.sourceMoves.Bind(h.reg().WithSourceMove, h.knownManager, func(id string) buswire.Caller {
 			if h.busConnOf(id) == nil {
 				return nil
 			}
 			return h.managerCaller(id)
-		}, h.logf, errUnknownManager, errMoveOffline, errSourceInDoubt),
+		}, h.logf, registry.ErrUnknownManager, registry.ErrMoveOffline, errSourceInDoubt),
 		DevicesOwner:             h.devicesOwner,
 		UIPlacementsOwner:        h.uiPlacementsOwner,
 		RemovingManager:          h.removingManager,
 		HoldLinkSwitch:           h.holdManagerLinkSwitch,
-		KeepsAnyKnown:            h.keepsAnyKnown,
-		ReleaseDedicatedMachines: h.releaseManagerDedicatedMachines,
+		KeepsAnyKnown:            h.reg().KeepsAnyKnown,
+		ReleaseDedicatedMachines: h.reg().ReleaseManagerDedicatedMachines,
 		RevokeToken: func(ctx context.Context, id string) error {
 			_, err := h.revokeBusToken(ctx, id)
 			return err
 		},
-		ReleaseMachines:    h.releaseMachines,
+		ReleaseMachines:    func(ctx context.Context, id string) { h.reg().ReleaseMachines(ctx, id) },
 		ForgetManagerState: h.forgetManagerState,
 		PushNodeFeatures:   h.pushNodeFeatures,
 		ManagerUpdated:     h.managerUpdated,
@@ -455,13 +456,13 @@ func (h *Hub) managerDeps() federation.ManagerDeps {
 
 		ErrInstallCode:          federation.ErrInstallCode,
 		ErrNoManager:            errNoManager,
-		ErrNotMovable:           errNotMovable,
-		ErrUnknownManager:       errUnknownManager,
-		ErrOwnersUnknown:        errOwnersUnknown,
+		ErrNotMovable:           registry.ErrNotMovable,
+		ErrUnknownManager:       registry.ErrUnknownManager,
+		ErrOwnersUnknown:        registry.ErrOwnersUnknown,
 		ErrKeeperAway:           errKeeperAway,
 		ErrLinkSwitchInProgress: errLinkSwitchInProgress,
 		ErrKeepsMachines:        errKeepsMachines,
-		ErrMoveOffline:          errMoveOffline,
+		ErrMoveOffline:          registry.ErrMoveOffline,
 		ErrSourceInDoubt:        errSourceInDoubt,
 
 		SourceKey:            authSourceKey,

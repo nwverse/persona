@@ -369,11 +369,6 @@ func assistantInputOrigin(st record.View, requested modelExecution, resume bool)
 	return nodeassistant.InputOrigin(requested.Origin, requested.OriginKnown, st.OriginKnown(), resume, st.Origin())
 }
 
-func (n *Node) openingReferences(cwd string) (direct bool, guided, supervision string) {
-	prep := n.preparedPrompt(cwd)
-	return prep.direct, prep.guidedReference, prep.supervisionReference
-}
-
 // assistantMessage is one message to the assistant's conversation id, "" for a new one, as its sender has it. Without
 // text and images it only has the conversation's process start.
 type assistantMessage struct {
@@ -1121,7 +1116,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 		cwd = fileCwd
 	}
 	execution.opening = nodeassistant.ResolveLocalOpening(&execution.Execution, cmp.Or(cwd, fileCwd), !n.cli(agent).readsClaudeFile(),
-		resume, guest != nil || visitor, st.Opening(), n.openingReferences)
+		resume, guest != nil || visitor, st.Opening(), n.preparations.OpeningReferences)
 	var p *nodeassistant.Process
 	var preStateWritten, spawnedHere bool
 	var rewindBackupPath, rewindOrigPath string

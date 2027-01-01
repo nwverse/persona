@@ -358,7 +358,7 @@ Implementation: [Agent states](../protocol/agent-states.md),
 [scoped workers](../../server/internal/assistant/task_spawn.go),
 [usage](../../server/internal/proto/usage.go),
 [terminal send guards](../../server/internal/node/sendsafe.go) and
-[workspace stop evidence](../../server/internal/node/workspace_local.go).
+[workspace stop evidence](../../server/internal/node/taskworkspace/local/launch_stop_service.go).
 
 </details>
 

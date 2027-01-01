@@ -179,7 +179,7 @@ extension ChatView {
             }
         }
         // A different chat shown in place: its own cards decide whether another conversation needs you (#4348).
-        .onChange(of: key) { _, _ in
+        .onChange(of: key) { _, newKey in
             offeredNext = nil
             dock = QuestionDockState()
             scratch.scrollGesture.reset()
@@ -189,7 +189,11 @@ extension ChatView {
             editBranches.resetForSessionSwitch()
             #if os(iOS)
             menu.clearCopyToast()
-            floatingChrome.resetForConversationSwitch()
+            let presence = CompactFloatingDraftPresence.read(for: newKey, in: model)
+            floatingChrome.resetForConversationSwitch(
+                hasDraft: presence.hasDraft,
+                hasAttachments: presence.hasAttachments
+            )
             #endif
         }
         // Leaving the conversation (another agent shown in place, the page gone, or hidden in the shell: `onTabVisibility`)

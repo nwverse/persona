@@ -105,7 +105,7 @@ func TestAdoptedRunnerPreservesMCPAssistantIdentity(t *testing.T) {
 	if meta.ChildStartTime != wantStart {
 		t.Fatalf("runner metadata ChildStartTime = %q, want canonical procinfo.StartMark %q", meta.ChildStartTime, wantStart)
 	}
-	if roots := a.n.localAssistantRoots(); roots[meta.ChildPID] != id {
+	if roots := a.n.assistantCallers().LocalAssistantRoots(); roots[meta.ChildPID] != id {
 		t.Fatalf("pre-handover localAssistantRoots = %v, want pid %d -> %s", roots, meta.ChildPID, id)
 	}
 
@@ -126,7 +126,7 @@ func TestAdoptedRunnerPreservesMCPAssistantIdentity(t *testing.T) {
 	if q.StartedWith().PIDStart != wantStart {
 		t.Fatalf("adopted pidStart = %q, want %q", q.StartedWith().PIDStart, wantStart)
 	}
-	if roots := b.n.localAssistantRoots(); roots[meta.ChildPID] != id {
+	if roots := b.n.assistantCallers().LocalAssistantRoots(); roots[meta.ChildPID] != id {
 		t.Fatalf("post-handover localAssistantRoots = %v, want pid %d -> %s", roots, meta.ChildPID, id)
 	}
 	const mcpChildPID = 999991
@@ -136,11 +136,11 @@ func TestAdoptedRunnerPreservesMCPAssistantIdentity(t *testing.T) {
 		}
 		return parentPID(pid)
 	}
-	if gotID, rt, ok := b.n.mcpAssistantOf(mcpChildPID, nil, parent, id); !ok || gotID != id || rt != nil {
+	if gotID, rt, ok := b.n.assistantCallers().MCPAssistantOf(mcpChildPID, nil, parent, id); !ok || gotID != id || rt != nil {
 		t.Fatalf("mcpAssistantOf(adopted) = (%q, %v, %v), want (%q, nil, true)", gotID, rt, ok, id)
 	}
 	// Spoofed session_id from a descendant of the adopted assistant stays bound to the OS-verified conversation.
-	if gotID, rt, ok := b.n.mcpAssistantOf(mcpChildPID, nil, parent, "spoofed-session"); !ok || gotID != id || rt != nil {
+	if gotID, rt, ok := b.n.assistantCallers().MCPAssistantOf(mcpChildPID, nil, parent, "spoofed-session"); !ok || gotID != id || rt != nil {
 		t.Fatalf("mcpAssistantOf(spoofed) = (%q, %v, %v), want (%q, nil, true)", gotID, rt, ok, id)
 	}
 
@@ -151,10 +151,10 @@ func TestAdoptedRunnerPreservesMCPAssistantIdentity(t *testing.T) {
 			reused = "linux:2"
 		}
 		stubStartMarks(t, map[int]string{meta.ChildPID: reused})
-		if roots := b.n.localAssistantRoots(); roots[meta.ChildPID] != "" {
+		if roots := b.n.assistantCallers().LocalAssistantRoots(); roots[meta.ChildPID] != "" {
 			t.Fatalf("reused pid stayed in localAssistantRoots: %v", roots)
 		}
-		if gotID, _, ok := b.n.mcpAssistantOf(mcpChildPID, nil, parent, id); ok {
+		if gotID, _, ok := b.n.assistantCallers().MCPAssistantOf(mcpChildPID, nil, parent, id); ok {
 			t.Fatalf("reused pid descendant attributed to %q", gotID)
 		}
 	})
@@ -279,8 +279,8 @@ func TestAdoptedRunnerLegacyAndInvalidChildStartTime(t *testing.T) {
 				t.Fatalf("unmarked adopted process unexpectedly kept cmd.Process: %+v", nowOf(q).Cmd.Process)
 			}
 
-			roots := bf.n.localAssistantRoots()
-			gotID, _, ok := bf.n.mcpAssistantOf(mcpChildPID, nil, parent, id)
+			roots := bf.n.assistantCallers().LocalAssistantRoots()
+			gotID, _, ok := bf.n.assistantCallers().MCPAssistantOf(mcpChildPID, nil, parent, id)
 			if tc.wantVerified {
 				if roots[meta.ChildPID] != id {
 					t.Fatalf("localAssistantRoots = %v, want pid %d -> %s", roots, meta.ChildPID, id)

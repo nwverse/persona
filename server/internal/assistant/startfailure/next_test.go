@@ -11,25 +11,24 @@ import (
 // task_plan refuses exactly when NextStep says retry or wait. Every state it sends to task_retry is one task_retry takes:
 // a start with its key kept or in line for its computer, or one being remedied with retries left.
 func TestNextStep(t *testing.T) {
-	const most = 3
 	for bits := range 1 << 6 {
 		on := func(i int) bool { return bits>>i&1 == 1 }
 		inFlight, gated, keyed, reconnect, remedied, queued := on(0), on(1), on(2), on(3), on(4), on(5)
-		for retries := range most + 1 {
-			retry, wait := NextStep(inFlight, gated, keyed, reconnect, remedied, queued, retries, most)
-			taken := keyed || reconnect || remedied && retries < most
-			why := PlanRefusal(inFlight, gated, keyed, reconnect, remedied, queued, retries, most)
+		{
+			retry, wait := NextStep(inFlight, gated, keyed, reconnect, remedied, queued)
+			taken := keyed || reconnect || remedied
+			why := PlanRefusal(inFlight, gated, keyed, reconnect, remedied, queued)
 			switch {
 			case (why != "") != (retry || wait), strings.Contains(why, "use task_retry") != retry, wait && why != StartingAgain:
-				t.Errorf("%06b, %d retries: retry %v, wait %v, but a plan is refused with %q", bits, retries, retry, wait, why)
+				t.Errorf("%06b: retry %v, wait %v, but a plan is refused with %q", bits, retry, wait, why)
 			case retry && wait:
-				t.Errorf("%06b, %d retries: both retry and wait", bits, retries)
+				t.Errorf("%06b: both retry and wait", bits)
 			case retry && (!taken || inFlight || gated):
-				t.Errorf("%06b, %d retries: sent to task_retry, which refuses it", bits, retries)
+				t.Errorf("%06b: sent to task_retry, which refuses it", bits)
 			case wait && !inFlight && !queued:
-				t.Errorf("%06b, %d retries: waits for a start that is neither running nor queued", bits, retries)
+				t.Errorf("%06b: waits for a start that is neither running nor queued", bits)
 			case !retry && !wait && taken && !gated:
-				t.Errorf("%06b, %d retries: a plan would start a second Agent", bits, retries)
+				t.Errorf("%06b: a plan would start a second Agent", bits)
 			}
 		}
 	}
@@ -71,11 +70,11 @@ func TestRemedyReason(t *testing.T) {
 }
 
 func TestNextStepInFlightAlwaysWaits(t *testing.T) {
-	retry, wait := NextStep(true, false, false, false, false, false, 0, 3)
+	retry, wait := NextStep(true, false, false, false, false, false)
 	if retry || !wait {
 		t.Fatalf("NextStep(inFlight=true, unkeyed) = (retry=%v, wait=%v), want (false, true)", retry, wait)
 	}
-	if why := PlanRefusal(true, false, false, false, false, false, 0, 3); why != StartingAgain {
+	if why := PlanRefusal(true, false, false, false, false, false); why != StartingAgain {
 		t.Fatalf("PlanRefusal(inFlight=true, unkeyed) = %q, want %q", why, StartingAgain)
 	}
 	if got := ReuseStartPendingReason(false, false, false, true, StartingAgain, true); got != "another plan is starting an agent on it" {

@@ -551,11 +551,19 @@ func heldDevices(t *testing.T, st *heldMem, tick time.Duration) (*Devices, *publ
 
 // heldDevicesAt is heldDevices on clock now (nil: the time), set before its loop first looks.
 func heldDevicesAt(t *testing.T, st *heldMem, tick time.Duration, now func() time.Time) (*Devices, *published) {
+	return heldDevicesConfigured(t, st, tick, now, nil)
+}
+
+// heldDevicesConfigured lets a test replace options before the held loop starts, avoiding a data race with it.
+func heldDevicesConfigured(t *testing.T, st *heldMem, tick time.Duration, now func() time.Time, configure func(*Devices)) (*Devices, *published) {
 	t.Helper()
 	oldTick := heldTick
 	heldTick = tick
 	d := newTestDevices(t)
 	d.opts.Store = st
+	if configure != nil {
+		configure(d)
+	}
 	d.held.now = now
 	pub := &published{n: map[string]int{}}
 	d.opts.HeldChanged = pub.add

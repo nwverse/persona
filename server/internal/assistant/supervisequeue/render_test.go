@@ -100,7 +100,7 @@ func TestGoldenSupervise(t *testing.T) {
 		// #2570: a start whose tab the computer keeps, one that failed for good (its launcher could not start there, with
 		// the others it may retry with, #10365), one that started after a retry
 		{ID: "todo_7", Title: "修崩溃", Kind: "failed", Machine: "box", KeptUntil: "10:12", Question: "[oh-my-zsh] Would you like to update? [Y/n]",
-			Screen: "Last login: Mon Nov  9 22:01:13 on ttys004\n[oh-my-zsh] Would you like to update? [Y/n]", RetriesLeft: 3},
+			Screen: "Last login: Mon Nov  9 22:01:13 on ttys004\n[oh-my-zsh] Would you like to update? [Y/n]"},
 		{ID: "todo_8", Title: "跑基准", Kind: "failed", Detail: "终端运行不了「work」", RetryWith: []string{"claude"}, Machine: "box"},
 		{ID: "todo_9", Title: "整理日志", Kind: "started", Detail: "新标签里的 shell 停在一个提问上", Machine: "box"},
 		// #3618: nobody works on it any more: closed after a model error, closed, its computer away

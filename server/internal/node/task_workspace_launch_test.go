@@ -122,7 +122,7 @@ func TestOrcaBackendWorkspaceLaunchCwd(t *testing.T) {
 					t.Fatalf("ordinary Orca session reports %q, want %q", got.Cwd, container)
 				}
 				bound := recordtest.Of(n.state, startID).Pane // the hub carries no copy of the marker
-				if !n.backendOrcaStart(startID, bound) || n.backendOrcaStart(retryID, bound) {
+				if !n.localWorkspace().BackendOrcaStart(startID, bound) || n.localWorkspace().BackendOrcaStart(retryID, bound) {
 					t.Fatalf("restored Orca directory scope of %q", bound)
 				}
 				assertSession(start(retryID), startID)

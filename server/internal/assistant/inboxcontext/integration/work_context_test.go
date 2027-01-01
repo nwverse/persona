@@ -1365,7 +1365,7 @@ func TestExtensionChatRulesNeverApplyToHiddenRowsPostgres(t *testing.T) {
 // when a visibility boundary applies only to lark, rules on another source with zero items in memory
 // (such as a github repo mute) stay visible and deletable by extensions.
 func TestExtensionRuleListKeepsUnboundedEmptySourceRulesPostgres(t *testing.T) {
-	svc, _, _, seedPG := newPGWorkContextHarness(t, w.InboxConfig{
+	svc, st, _, seedPG := newPGWorkContextHarness(t, w.InboxConfig{
 		Visibility: &w.InboxVisibilityConfig{
 			Sources: []string{"lark"},
 			Chats:   []string{"chat-hidden"},
@@ -1380,11 +1380,11 @@ func TestExtensionRuleListKeepsUnboundedEmptySourceRulesPostgres(t *testing.T) {
 		StartedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour),
 		Lark: &assistant.InboxLark{FeedID: "chat-public", IsGroup: true, SenderID: "ou_1"},
 	})
-	// Create a github repository mute with zero github items in memory.
-	if _, err := svc.InboxRepoMutes(t.Context(), w.InboxRepoMutes{
-		Source: "github", Set: true, Repos: []string{"example/empty-source-repo"},
-	}); err != nil {
-		t.Fatalf("InboxRepoMutes: %v", err)
+	// Load a stored repository mute without creating an item for that source.
+	const repo = "example/empty-source-repo"
+	mute := ledger.InboxMute{ID: "m1", Source: "github", Tag: connector.TagRepo, Value: repo, Name: repo, CreatedAt: now}
+	if err := st.PutSetting(t.Context(), ledger.MutesKey, []ledger.InboxMute{mute}); err != nil {
+		t.Fatalf("store repository mute: %v", err)
 	}
 
 	extHeaders := map[string]string{
@@ -1403,14 +1403,18 @@ func TestExtensionRuleListKeepsUnboundedEmptySourceRulesPostgres(t *testing.T) {
 			repoMuteID, _ = m["id"].(string)
 		}
 	}
-	if repoMuteID == "" {
-		t.Fatalf("missing github repo mute id in %s", raw)
+	if repoMuteID != mute.ID {
+		t.Fatalf("want github repo mute id %q in %s", mute.ID, raw)
 	}
 	if c, _, r := callWorkContext(t, svc, http.MethodDelete, "/api/v1/inbox/mutes/"+repoMuteID, "", extHeaders); c != http.StatusOK {
 		t.Fatalf("ext DELETE /mutes/%s = %d %s", repoMuteID, c, r)
 	}
 	if c, _, r := callWorkContext(t, svc, http.MethodGet, "/api/v1/inbox/mutes", "", nil); c != http.StatusOK || strings.Contains(r, "example/empty-source-repo") {
 		t.Fatalf("owner GET /mutes still has deleted github repo mute: %d %s", c, r)
+	}
+	var kept []ledger.InboxMute
+	if _, err := st.Setting(t.Context(), ledger.MutesKey, &kept); err != nil || len(kept) != 0 {
+		t.Fatalf("stored mutes after deletion: %+v, %v", kept, err)
 	}
 }
 
