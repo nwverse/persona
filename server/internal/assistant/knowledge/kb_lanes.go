@@ -366,6 +366,9 @@ func (c *Component) kbProjectUpkeep(ctx context.Context, e *kb.Engine, scans *kb
 				c.host.Logf("kb: finished %d project(s) whose chats have all ended: %s", len(done), strings.Join(done, ", "))
 			}
 		})
+		if ctx.Err() != nil {
+			return
+		}
 		scans.ran(now, more)
 	}
 	if ctx.Err() == nil && now.Sub(scans.links) >= kbItemsPoll {

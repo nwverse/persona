@@ -258,9 +258,10 @@ func TestProjectBusyQueryDoesNotHoldDiskAndReceivesCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	ended := make(chan struct{})
+	scans := &kbProjectScans{links: time.Now()}
 	go func() {
 		defer close(ended)
-		c.kbProjectUpkeep(ctx, e, &kbProjectScans{links: time.Now()})
+		c.kbProjectUpkeep(ctx, e, scans)
 	}()
 	queryCtx := waitDiskSignal(t, h.started)
 	if deadline, ok := queryCtx.Deadline(); !ok || time.Until(deadline) > 5*time.Second {
@@ -271,6 +272,9 @@ func TestProjectBusyQueryDoesNotHoldDiskAndReceivesCancellation(t *testing.T) {
 	waitDiskSignal(t, ended)
 	if !errors.Is(queryCtx.Err(), context.Canceled) {
 		t.Fatalf("project busy query cancellation = %v", queryCtx.Err())
+	}
+	if !scans.due(time.Now()) {
+		t.Fatal("canceled busy query consumed the scan cadence")
 	}
 	tool.unlock()
 }
