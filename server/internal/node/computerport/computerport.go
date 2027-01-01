@@ -36,12 +36,9 @@ type BrowserBridge interface {
 	DownloadInfo(params json.RawMessage) (proto.BrowserDownloadInfo, error)
 	// DownloadChunk reads one byte range of a resolved download.
 	DownloadChunk(params json.RawMessage) (proto.BrowserDownloadChunk, error)
-	// CookiesList lists the sites with sign-ins in ego's profile, never cookie values.
-	CookiesList(ctx context.Context, params json.RawMessage) (*proto.BrowserCookies, error)
-	// CookiesImport imports the cookies the user picked into ego's profile.
-	CookiesImport(ctx context.Context, params json.RawMessage) (*proto.BrowserCookies, error)
-	// CookiesClear clears the cookies of the given sites, or all of them.
-	CookiesClear(ctx context.Context, params json.RawMessage) (*proto.BrowserCookies, error)
+	// Cookies lists, imports or clears sign-in cookies in ego's profile, never returning cookie values.
+	// method is one of "browser.cookies.list", "browser.cookies.import" or "browser.cookies.clear".
+	Cookies(ctx context.Context, method string, params json.RawMessage) (*proto.BrowserCookies, error)
 	// CookiesExport returns non-expired cookies for the requested registrable sites for cross-machine sync.
 	CookiesExport(ctx context.Context, params json.RawMessage) (*proto.BrowserCookieExport, error)
 }

@@ -59,16 +59,8 @@ func (computerUseBrowserBridge) DownloadChunk(params json.RawMessage) (proto.Bro
 	return nodebrowser.DownloadChunk(params)
 }
 
-func (computerUseBrowserBridge) CookiesList(ctx context.Context, params json.RawMessage) (*proto.BrowserCookies, error) {
-	return nodebrowser.Cookies(ctx, "browser.cookies.list", params)
-}
-
-func (computerUseBrowserBridge) CookiesImport(ctx context.Context, params json.RawMessage) (*proto.BrowserCookies, error) {
-	return nodebrowser.Cookies(ctx, "browser.cookies.import", params)
-}
-
-func (computerUseBrowserBridge) CookiesClear(ctx context.Context, params json.RawMessage) (*proto.BrowserCookies, error) {
-	return nodebrowser.Cookies(ctx, "browser.cookies.clear", params)
+func (computerUseBrowserBridge) Cookies(ctx context.Context, method string, params json.RawMessage) (*proto.BrowserCookies, error) {
+	return nodebrowser.Cookies(ctx, method, params)
 }
 
 func (computerUseBrowserBridge) CookiesExport(ctx context.Context, params json.RawMessage) (*proto.BrowserCookieExport, error) {

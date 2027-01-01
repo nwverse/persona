@@ -53,16 +53,8 @@ func (f *fakeBrowserBridge) DownloadChunk(json.RawMessage) (proto.BrowserDownloa
 	f.chunk++
 	return proto.BrowserDownloadChunk{Name: "f.bin"}, nil
 }
-func (f *fakeBrowserBridge) CookiesList(context.Context, json.RawMessage) (*proto.BrowserCookies, error) {
-	f.cookies = append(f.cookies, "list")
-	return &proto.BrowserCookies{}, nil
-}
-func (f *fakeBrowserBridge) CookiesImport(context.Context, json.RawMessage) (*proto.BrowserCookies, error) {
-	f.cookies = append(f.cookies, "import")
-	return &proto.BrowserCookies{}, nil
-}
-func (f *fakeBrowserBridge) CookiesClear(context.Context, json.RawMessage) (*proto.BrowserCookies, error) {
-	f.cookies = append(f.cookies, "clear")
+func (f *fakeBrowserBridge) Cookies(_ context.Context, method string, _ json.RawMessage) (*proto.BrowserCookies, error) {
+	f.cookies = append(f.cookies, method)
 	return &proto.BrowserCookies{}, nil
 }
 func (f *fakeBrowserBridge) CookiesExport(context.Context, json.RawMessage) (*proto.BrowserCookieExport, error) {
@@ -110,7 +102,11 @@ func TestEgoBuiltinDelegatesToTheComputerUseBridge(t *testing.T) {
 			t.Fatalf("%s: %v", method, err)
 		}
 	}
-	if len(fb.cookies) != 4 || fb.cookies[0] != "list" || fb.cookies[1] != "import" || fb.cookies[2] != "clear" || fb.cookies[3] != "export" {
+	if len(fb.cookies) != 4 ||
+		fb.cookies[0] != "browser.cookies.list" ||
+		fb.cookies[1] != "browser.cookies.import" ||
+		fb.cookies[2] != "browser.cookies.clear" ||
+		fb.cookies[3] != "export" {
 		t.Fatalf("cookies delegation: %v", fb.cookies)
 	}
 
