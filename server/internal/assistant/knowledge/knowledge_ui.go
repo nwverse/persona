@@ -18,7 +18,7 @@ import (
 
 // LoadUI binds the optional controls and execution once, before the loops start.
 func (c *Component) LoadUI() {
-	c.controls, c.dispatch = knowledgeuihost.New(c.host.ModuleSwitch(), knowledgeUIHost{c})
+	c.controls, c.dispatch = knowledgeuihost.New(c.moduleSwitch, knowledgeUIHost{c})
 }
 
 // HistoryTool keeps the original tool wire and the host's owner checks.

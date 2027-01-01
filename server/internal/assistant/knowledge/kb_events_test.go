@@ -42,9 +42,6 @@ func (f *kbEventTestHub) KBEvent(event string, params any) error {
 	return nil
 }
 
-// EventPublisher is the test hub itself: it takes the typed kb events.
-func (f *kbEventTestHub) EventPublisher() EventPublisher { return f }
-
 func (f *kbEventTestHub) eventsNow() []recordedKBEvent {
 	f.muEvents.Lock()
 	defer f.muEvents.Unlock()
@@ -68,7 +65,7 @@ func TestKBEventsFollowSuccessfulWritesAndForget(t *testing.T) {
 	f := &kbEventTestHub{fakeHub: newFakeHub()}
 	f.hello.KB = &assistantwire.KBSettings{}
 	f.setZone(t, "UTC")
-	s := newComponent(t, f, nil, Options{Dir: t.TempDir()})
+	s := newComponent(t, f, nil, Options{Dir: t.TempDir(), EventPublisher: func() EventPublisher { return f }})
 	e := kbEng(t, s)
 	if err := e.Store.PutChat(&kb.Chat{ID: "example-chat", Source: "example", Name: "示例会话"}); err != nil {
 		t.Fatal(err)
@@ -110,7 +107,7 @@ func TestKBForgottenWaitsForIndexCleanup(t *testing.T) {
 	f.hello.KB = &assistantwire.KBSettings{}
 	st := &failingKBIndex{newKBStore()}
 	f.setZone(t, "UTC")
-	s := newComponent(t, f, st, Options{Dir: t.TempDir()})
+	s := newComponent(t, f, st, Options{Dir: t.TempDir(), EventPublisher: func() EventPublisher { return f }})
 	_ = kbEng(t, s)
 	if _, err := s.Forget(context.Background(), "example"); err == nil {
 		t.Fatal("failed index deletion reported success")
@@ -126,7 +123,7 @@ func TestKBForgottenWaitsForIndexCleanup(t *testing.T) {
 func TestKBEventsDoNotBlockWritesAndQueueIsBounded(t *testing.T) {
 	block := make(chan struct{})
 	f := &kbEventTestHub{fakeHub: newFakeHub(), block: block}
-	s := New(f, Options{})
+	s := New(f, Options{EventPublisher: func() EventPublisher { return f }})
 	defer close(block)
 	done := make(chan struct{})
 	go func() {
