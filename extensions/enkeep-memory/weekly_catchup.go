@@ -49,12 +49,12 @@ func nextWeek(week string) (string, time.Time) {
 	return curate.ISOWeek(monday.Format("2006-01-02")), monday
 }
 
-func (a *app) rerunTickDays(today string) (run, all, forced []string, ok bool) {
+func (a *app) rerunTickDays(today string) (run, all []string, ok bool) {
 	if !a.c.St.TryLock() {
-		return nil, nil, nil, false
+		return nil, nil, false
 	}
 	all = a.c.RerunPlan()
-	forced = slices.Clone(a.c.St.S.ForceReruns)
+	forced := slices.Clone(a.c.St.S.ForceReruns)
 	a.c.St.Unlock()
 	for i, day := range all {
 		if day >= today {
@@ -72,7 +72,7 @@ func (a *app) rerunTickDays(today string) (run, all, forced []string, ok bool) {
 			run = append(run, day)
 		}
 	}
-	return run, all, forced, true
+	return run, all, true
 }
 
 type dailyGapPlan struct {
@@ -81,7 +81,7 @@ type dailyGapPlan struct {
 }
 
 // dailyGapPlan finds never-started days after the first known daily run; existing owners keep theirs.
-func (a *app) dailyGapPlan(now time.Time, withOld, waitForLock bool) dailyGapPlan {
+func (a *app) dailyGapPlan(now time.Time, withOld bool) dailyGapPlan {
 	var out dailyGapPlan
 	if _, enabled := curate.ParseScheduleTime(a.c.Config().DailyAt, now, a.c.Loc); !enabled {
 		return out
@@ -94,8 +94,7 @@ func (a *app) dailyGapPlan(now time.Time, withOld, waitForLock bool) dailyGapPla
 	done := map[string]bool{}
 	first := today
 	readState := func(s *store.State) {
-		manual := curate.RerunPlanDays(configured, s.RerunQueue)
-		for _, day := range slices.Concat(manual, s.ForceReruns, owned) {
+		for _, day := range slices.Concat(configured, s.RerunQueue, s.ForceReruns, owned) {
 			claimed[day] = true
 		}
 		for _, r := range s.Runs {
@@ -109,11 +108,7 @@ func (a *app) dailyGapPlan(now time.Time, withOld, waitForLock bool) dailyGapPla
 			first = min(first, r.Period)
 		}
 	}
-	if waitForLock {
-		a.c.St.Lock()
-		readState(a.c.St.S)
-		a.c.St.Unlock()
-	} else if !a.withStateNonBlocking(readState) {
+	if !a.withStateNonBlocking(readState) {
 		return out
 	}
 	if first == today {
@@ -140,11 +135,7 @@ func (a *app) dailyGapPlan(now time.Time, withOld, waitForLock bool) dailyGapPla
 		if !missing(day) {
 			continue
 		}
-		days := &out.waiting
-		if _, failures, _ := a.dailyBackoffUntil(day); failures >= len(dailyBackoffSchedule) {
-			days = &out.inactive
-		}
-		*days = append(*days, day)
+		out.waiting = append(out.waiting, day)
 	}
 	return out
 }

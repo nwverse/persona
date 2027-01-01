@@ -130,15 +130,17 @@ func (c *Curator) QueueRerunWithin(from, to, today string, force bool, wait time
 // The caller holds the lock or reads a state no one writes.
 func (c *Curator) RerunPlan() []string { return c.rerunPlan(c.St.S) }
 
-// RerunPlanDays merges configured and queued manual rerun days in order.
-func RerunPlanDays(configured, queued []string) []string {
-	out := slices.Concat(configured, queued)
-	sort.Strings(out)
-	return slices.Compact(out)
-}
-
 func (c *Curator) rerunPlan(st *store.State) []string {
-	return RerunPlanDays(c.Config().RerunDays(), st.RerunQueue)
+	seen := map[string]bool{}
+	var out []string
+	for _, d := range append(c.Config().RerunDays(), st.RerunQueue...) {
+		if !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // rerunPlanWaiting are the planned days not yet digested with the current prompt.

@@ -151,6 +151,63 @@ func TestTickFailedCatchupDayDoesNotBlockNextDay(t *testing.T) {
 	wantGapCalls(t, calls, "daily 2027-01-02")
 }
 
+func TestFiveRealCatchupFailuresStayVisibleAndDoNotBlockNextDay(t *testing.T) {
+	now := time.Date(2027, 1, 6, 6, 0, 0, 0, time.UTC)
+	a := gapTestApp(t, now)
+	a.c.Now = func() time.Time { return now }
+	seedValidCompletedDailyRun(a, "2026-12-31", time.Date(2027, 1, 1, 4, 0, 0, 0, time.UTC))
+	seedValidCompletedDailyRun(a, "2027-01-05", time.Date(2027, 1, 6, 4, 0, 0, 0, time.UTC))
+	const failedDay = "2027-01-01"
+	for failures := 1; failures <= len(dailyBackoffSchedule); failures++ {
+		failAllReads(a)
+		a.tick(context.Background())
+		waitUntilIdle(t, a, 15*time.Second)
+		if _, got, ok := a.dailyBackoffUntil(failedDay); !ok || got != failures {
+			t.Fatalf("failure %d: backoff ok=%v failures=%d", failures, ok, got)
+		}
+		if failures < len(dailyBackoffSchedule) {
+			now = now.Add(dailyBackoffDuration(failures) + time.Minute)
+		}
+	}
+
+	seedValidCompletedDailyRun(a, "2026-12-31", time.Date(2027, 1, 1, 4, 0, 0, 0, time.UTC))
+	seedValidCompletedDailyRun(a, "2027-01-05", time.Date(2027, 1, 6, 4, 0, 0, 0, time.UTC))
+	calls := capturePasses(a)
+	a.tick(context.Background())
+	wantGapCalls(t, calls, "daily 2027-01-02")
+	status, err := call(t, a, "enkeep_rerun_status", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	visible := false
+	for _, line := range strings.Split(status, "\n") {
+		if strings.HasPrefix(line, "Daily failure backoff:") && strings.Contains(line, failedDay) {
+			visible = true
+		}
+		if strings.HasPrefix(line, "Daily checkpoint: "+failedDay+" ") {
+			visible = true
+		}
+	}
+	if !visible {
+		t.Fatalf("failed day disappeared from status:\n%s", status)
+	}
+	if ready, missing := a.weeklyDaysReady(curate.ISOWeek(failedDay), map[string]bool{failedDay: true}); !ready {
+		t.Fatalf("weekly did not use its existing post-backoff release: missing=%v", missing)
+	}
+}
+
+func TestFiveFailuresWithoutCheckpointDoNotRetireCatchup(t *testing.T) {
+	now := time.Date(2027, 1, 6, 6, 0, 0, 0, time.UTC)
+	a := gapTestApp(t, now)
+	seedValidCompletedDailyRun(a, "2026-12-31", time.Date(2027, 1, 1, 4, 0, 0, 0, time.UTC))
+	seedValidCompletedDailyRun(a, "2027-01-05", time.Date(2027, 1, 6, 4, 0, 0, 0, time.UTC))
+	seedDailyBackoff(a, "2027-01-01", len(dailyBackoffSchedule), now.Add(-time.Minute))
+	calls := capturePasses(a)
+
+	a.tick(context.Background())
+	wantGapCalls(t, calls, "daily 2027-01-01")
+}
+
 func TestRealCatchupFailureUsesScheduledDailyBackoff(t *testing.T) {
 	now := time.Date(2027, 1, 6, 6, 0, 0, 0, time.UTC)
 	a := gapTestApp(t, now)
@@ -272,11 +329,10 @@ func TestTickPauseAndResumeCatchup(t *testing.T) {
 	wantGapCalls(t, calls, "daily 2027-01-01")
 }
 
-func TestCatchupStatusShowsWaitingOldAndExhausted(t *testing.T) {
+func TestCatchupStatusShowsWaitingAndOldOnly(t *testing.T) {
 	now := time.Date(2027, 1, 6, 6, 0, 0, 0, time.UTC)
 	a := gapTestApp(t, now)
-	seedGapRunRange(t, a, "2026-12-01", "2027-01-05", "2026-12-10", "2027-01-02", "2027-01-03")
-	seedDailyBackoff(a, "2027-01-03", len(dailyBackoffSchedule), now.Add(time.Hour))
+	seedGapRunRange(t, a, "2026-12-01", "2027-01-05", "2026-12-10", "2027-01-02")
 	calls := &[]string{}
 	recordGapStarts(t, a, calls)
 
@@ -296,10 +352,13 @@ func TestCatchupStatusShowsWaitingOldAndExhausted(t *testing.T) {
 	if line == "" {
 		t.Fatalf("missing catch-up status line:\n%s", status)
 	}
-	for _, want := range []string{"Daily catch-up waiting: none", "2026-12-10", "2027-01-03", "will not run automatically"} {
+	for _, want := range []string{"Daily catch-up waiting: none", "2026-12-10", "older than 14 days"} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("catch-up status %q missing %q", line, want)
 		}
+	}
+	if strings.Contains(line, "2027-01-03") || strings.Contains(line, "five failed attempts") {
+		t.Fatalf("recent failure policy leaked into status: %q", line)
 	}
 }
 
@@ -366,7 +425,7 @@ func TestDailyGapPlanUsesPureDatesInLocalZone(t *testing.T) {
 	a.tick(context.Background())
 	wantGapCalls(t, calls, "daily 2026-12-23")
 
-	plan := a.dailyGapPlan(now, true, false)
+	plan := a.dailyGapPlan(now, true)
 	for _, day := range append(append([]string{}, plan.waiting...), plan.inactive...) {
 		if day == "2027-01-05" {
 			t.Fatalf("yesterday must stay with the existing scheduler: %+v", plan)
@@ -395,7 +454,7 @@ func TestDailyGapPlanExcludesYesterdayAfterFirstRun(t *testing.T) {
 	a.c.Loc = loc
 	seedValidCompletedDailyRun(a, "2027-01-01", time.Date(2027, 1, 2, 4, 0, 0, 0, time.UTC))
 
-	plan := a.dailyGapPlan(now, true, false)
+	plan := a.dailyGapPlan(now, true)
 	for _, day := range append(append([]string{}, plan.waiting...), plan.inactive...) {
 		if day == "2027-01-05" {
 			t.Fatalf("yesterday must stay with the existing scheduler: %+v", plan)
@@ -403,29 +462,58 @@ func TestDailyGapPlanExcludesYesterdayAfterFirstRun(t *testing.T) {
 	}
 }
 
-func TestStartCatchupClassSurvivesStoreLockContention(t *testing.T) {
-	now := time.Date(2026, 11, 9, 6, 0, 0, 0, time.UTC)
-	a := gapTestApp(t, now)
-	seedGapRunRange(t, a, "2026-11-03", "2026-11-08", "2026-11-04")
-	recorder := &classRecordingModel{Model: a.c.Model}
-	a.c.Model = recorder
+func TestStartDoesNotWaitForStoreLock(t *testing.T) {
+	cases := []struct {
+		name    string
+		kind    string
+		period  string
+		catchup bool
+	}{
+		{name: "catchup", kind: "daily", period: "2026-11-04", catchup: true},
+		{name: "weekly", kind: "weekly", period: "2026-W45"},
+		{name: "yesterday", kind: "daily", period: "2026-11-08"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 11, 9, 6, 0, 0, 0, time.UTC)
+			a := gapTestApp(t, now)
+			seedGapRunRange(t, a, "2026-11-03", "2026-11-08", "2026-11-04")
+			recorder := &classRecordingModel{Model: a.c.Model}
+			a.c.Model = recorder
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.catchup {
+				ctx = withBackgroundCuration(ctx)
+			}
 
-	a.c.St.Lock()
-	startedCh := make(chan bool, 1)
-	go func() { startedCh <- a.start(context.Background(), "daily", "2026-11-04") }()
-	time.Sleep(50 * time.Millisecond)
-	a.c.St.Unlock()
-	if !<-startedCh {
-		t.Fatal("daily start was not accepted")
-	}
-	waitUntilIdle(t, a, 15*time.Second)
-	if len(recorder.classes) == 0 {
-		t.Fatal("synthetic catch-up made no model calls")
-	}
-	for _, class := range recorder.classes {
-		if class != model.ClassRegular {
-			t.Fatalf("model classes = %v, want all %q", recorder.classes, model.ClassRegular)
-		}
+			a.c.St.Lock()
+			startedCh := make(chan bool, 1)
+			go func() { startedCh <- a.start(ctx, tc.kind, tc.period) }()
+			select {
+			case started := <-startedCh:
+				if !started {
+					t.Fatal("start was not accepted")
+				}
+			case <-time.After(time.Second):
+				a.c.St.Unlock()
+				t.Fatal("start blocked behind the store lock")
+			}
+			if !tc.catchup {
+				cancel()
+			}
+			a.c.St.Unlock()
+			waitUntilIdle(t, a, 15*time.Second)
+			if tc.catchup {
+				if len(recorder.classes) == 0 {
+					t.Fatal("synthetic catch-up made no model calls")
+				}
+				for _, class := range recorder.classes {
+					if class != model.ClassRegular {
+						t.Fatalf("model classes = %v, want all %q", recorder.classes, model.ClassRegular)
+					}
+				}
+			}
+		})
 	}
 }
 

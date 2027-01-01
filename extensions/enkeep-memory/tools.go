@@ -780,8 +780,8 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 		if nowFn == nil {
 			nowFn = time.Now
 		}
-		if gaps := a.dailyGapPlan(nowFn().In(a.c.Loc), true, false); len(gaps.waiting)+len(gaps.inactive) > 0 {
-			fmt.Fprintf(&b, "\nDaily catch-up waiting: %s. Days that will not run automatically (14-day limit or five failed attempts): %s.",
+		if gaps := a.dailyGapPlan(nowFn().In(a.c.Loc), true); len(gaps.waiting)+len(gaps.inactive) > 0 {
+			fmt.Fprintf(&b, "\nDaily catch-up waiting: %s. Days that will not run automatically (older than 14 days): %s.",
 				firstNonEmptyStr(span(gaps.waiting), "none"), firstNonEmptyStr(span(gaps.inactive), "none"))
 		}
 		if bo := a.dailyBackoffStatus(nowFn()); bo != "" {
