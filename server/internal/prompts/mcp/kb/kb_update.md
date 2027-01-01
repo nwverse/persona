@@ -1,4 +1,4 @@
-dirs machine:path. (Un)merge alone. Tags win. remove_* unlinks. User-only: parent (""=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary. retire_memory: kb_get IDs (main/bound lead).{{template "shared/mcp_language" .}}
+dirs machine:path. Merge/unmerge alone. Tags win. User-only: parent (""=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary. retire_memory: kb_get IDs (main/bound lead).{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -31,7 +31,7 @@ dirs machine:path. (Un)merge alone. Tags win. remove_* unlinks. User-only: paren
     },
     "ack_timeline_through": {
       "type": "integer",
-      "description": "reviewed timeline_end"
+      "description": "reviewed timeline_end; with ack_timeline_hash"
     },
     "ack_timeline_hash": {
       "type": "string"
@@ -77,7 +77,7 @@ dirs machine:path. (Un)merge alone. Tags win. remove_* unlinks. User-only: paren
     "source_urls": {
       "type": "array",
       "items": { "type": "string" },
-      "description": "replace; [] clears"
+      "description": "replace"
     },
     "status": {
       "type": "string",

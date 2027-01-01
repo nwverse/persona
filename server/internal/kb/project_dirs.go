@@ -1,27 +1,32 @@
 package kb
 
 import (
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A project's code directories (Project.Dirs) are "<machine>:<path>" entries, the path in its machine's own syntax. An
 // entry without a machine holds on every one.
 
-// splitProjectDir is an entry's machine and path, cleaned; an empty path names no directory. C:\code is a Windows path
-// without a machine, not a machine C.
+// splitProjectDir is an entry's machine and path, cleaned; an empty path names no directory. A drive's colon ends no
+// machine: C:\code, c:\code and C:/code are Windows paths without one. Only c:/code is not: it is /code on a machine c.
 func splitProjectDir(entry string) (machine, dir string) {
-	machine, dir, ok := strings.Cut(entry, ":")
-	if !ok || len(machine) == 1 && strings.HasPrefix(dir, `\`) {
-		machine, dir = "", entry
+	machine, dir, ok := strings.Cut(strings.TrimSpace(entry), ":")
+	machine, dir = strings.TrimSpace(machine), strings.TrimSpace(dir)
+	if !ok {
+		machine, dir = "", machine
+	} else if whole := machine + ":" + dir; proto.WindowsPath(whole) && (strings.HasPrefix(dir, `\`) || machine[0] < 'a') {
+		machine, dir = "", whole
 	}
-	if dir = strings.TrimSpace(dir); dir != "" {
+	if dir != "" {
 		dir = proto.NodeClean(dir)
 	}
-	return strings.TrimSpace(machine), dir
+	return machine, dir
 }
 
 // sameProjectDir: a and b name one directory of one machine, however each is written.
@@ -68,14 +73,26 @@ func dirWithin(dir, root string) bool {
 	return dir == root || strings.HasPrefix(dir, root+"/")
 }
 
+// stateDir is the state directory of the computer this knowledge base is on, which a PERSONA_HOME can put under any
+// name. A manager made in the app has its own PERSONA_HOME in it, managers/<id> (managerconf.DefaultManagerDir).
+func stateDir() string {
+	home := identity.HomeDir()
+	if managers := filepath.Dir(home); filepath.Base(managers) == "managers" {
+		return filepath.Dir(managers)
+	}
+	return home
+}
+
 // managedRoot is the innermost directory Persona keeps for itself that holds the one with key dir, as a key; "" when
-// none does. They are this knowledge base, a state directory (~/.persona: the assistant's and the tracks' directories,
-// managers, scratch folders), and the two a node's PERSONA_WORK_DIR can put outside it: task-workspaces, and scratch
-// with its to-dos' folders (scratch/todo_…; a repository's own scratch folder is none).
+// none does. They are this knowledge base, a state directory (stateDir, and any ~/.persona: the assistant's and the
+// tracks' directories, managers, scratch folders), and the two a node's PERSONA_WORK_DIR can put outside it:
+// task-workspaces, and scratch with its to-dos' folders (scratch/todo_…; a repository's own scratch folder is none).
 func (e *Engine) managedRoot(dir string) string {
 	root := ""
-	if own := dirKey(e.Store.Dir); dirWithin(dir, own) {
-		root = own
+	for _, own := range []string{dirKey(stateDir()), dirKey(e.Store.Dir)} {
+		if dirWithin(dir, own) && len(own) > len(root) {
+			root = own
+		}
 	}
 	parts := strings.Split(dir, "/")
 	for i, name := range parts {

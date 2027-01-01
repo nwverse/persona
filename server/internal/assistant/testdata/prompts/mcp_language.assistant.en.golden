@@ -2477,7 +2477,7 @@
   },
   {
     "name": "kb_update",
-    "description": "dirs machine:path. (Un)merge alone. Tags win. remove_* unlinks. User-only: parent (\"\"=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary. retire_memory: kb_get IDs (main/bound lead).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "dirs machine:path. Merge/unmerge alone. Tags win. User-only: parent (\"\"=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary. retire_memory: kb_get IDs (main/bound lead).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2534,7 +2534,7 @@
         },
         "ack_timeline_through": {
           "type": "integer",
-          "description": "reviewed timeline_end"
+          "description": "reviewed timeline_end; with ack_timeline_hash"
         },
         "ack_timeline_hash": {
           "type": "string"
@@ -2609,7 +2609,7 @@
           "items": {
             "type": "string"
           },
-          "description": "replace; [] clears"
+          "description": "replace"
         },
         "status": {
           "type": "string",

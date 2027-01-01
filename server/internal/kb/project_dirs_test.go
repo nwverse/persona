@@ -2,11 +2,39 @@ package kb
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"slices"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/compat"
 )
+
+// A drive's colon is not a machine's, whichever slash follows an upper-case letter; a machine may still have a name of
+// one lower-case letter.
+func TestSplitProjectDir(t *testing.T) {
+	for entry, want := range map[string][2]string{
+		`C:\Code\App`:       {"", `C:\Code\App`},
+		`c:\code`:           {"", `C:\code`},
+		"C:/Code/App":       {"", `C:\Code\App`},
+		" C:/Code/App/ ":    {"", `C:\Code\App`},
+		"C: /Code":          {"", `C:\Code`},
+		"C:/":               {"", `C:\`},
+		"pc:C:/Code":        {"pc", `C:\Code`},
+		"pc:c:/code":        {"pc", `C:\code`},
+		"m:/repo":           {"m", "/repo"},
+		"c:/code":           {"c", "/code"},
+		"box: /code/./app/": {"box", "/code/app"},
+		"/code":             {"", "/code"},
+		`\\server\share\a`:  {"", `\\server\share\a`},
+		"C:":                {"C", ""},
+		":":                 {"", ""},
+		" ":                 {"", ""},
+	} {
+		if machine, dir := splitProjectDir(entry); machine != want[0] || dir != want[1] {
+			t.Errorf("%q is %q on %q, want %q on %q", entry, dir, machine, want[1], want[0])
+		}
+	}
+}
 
 // remove_dirs takes an entry off however it is written, after what the same update adds; nothing but the named
 // machine's entry goes.
@@ -15,6 +43,9 @@ func TestProjectRemoveDirs(t *testing.T) {
 		"the entry as written":   {have: []string{"box:/code/app", "box:/code/web"}, remove: []string{"box:/code/app"}, want: []string{"box:/code/web"}},
 		"the last one":           {have: []string{"box:/code/app"}, remove: []string{"box:/code/app"}},
 		"another spelling":       {have: []string{"box:/code/app/", "pc:C:/Code/App"}, remove: []string{"box: /code/./app", `pc:c:\code\app\`}},
+		"a drive, either slash":  {have: []string{`C:\Code\App`, "C:/Code/Web", `D:\Code\App`, "c:/Code/App"}, remove: []string{"C:/Code/App", `c:\code\web`}, want: []string{`D:\Code\App`, "c:/Code/App"}},
+		"adding a drive's path":  {have: []string{`C:\Code\Web`}, add: []string{"C:/Code/App", `c:\code\app\`, "C:/code/web"}, want: []string{`C:\Code\Web`, `C:\Code\App`}},
+		"a machine named m":      {have: []string{"m:/repo", "/repo", "m:/old"}, add: []string{"m:/new/"}, remove: []string{"m:/repo/"}, want: []string{"/repo", "m:/old", "m:/new"}},
 		"added and removed":      {have: []string{"box:/code/web"}, add: []string{"box:/code/app/", "box:/code/api"}, remove: []string{"box:/code/app"}, want: []string{"box:/code/web", "box:/code/api"}},
 		"only that machine's":    {have: []string{"box:/code", "mac:/code", "/code"}, remove: []string{"box:/code"}, want: []string{"mac:/code", "/code"}},
 		"not what is below":      {have: []string{"box:/code/app", "box:/"}, remove: []string{"box:/code", "box:", ""}, want: []string{"box:/code/app", "box:/"}},
@@ -82,6 +113,9 @@ func TestProjectsForDir(t *testing.T) {
 		{`box:C:\code`, `c:/Code/App/`, true},
 		{`C:\code\`, `C:\code\app`, true},
 		{`box:C:\code`, `C:\codes`, false},
+		{"C:/Code", `c:\code\sub`, true},
+		{"C:/Code", "/Code/sub", false},
+		{"m:/repo", "/repo/subpkg", false},
 		{"box:/", `C:\code`, false},
 
 		// Names that only look like Persona's stay the repository's own.
@@ -119,5 +153,64 @@ func TestProjectsForDir(t *testing.T) {
 		if got := len(e.ProjectsForDir("box", c.dir)) == 1; got != c.want {
 			t.Errorf("%q holds %q: %v, want %v", c.entry, c.dir, got, c.want)
 		}
+	}
+}
+
+// The project of a directory on a machine whose name is one letter.
+func TestProjectsForDirOneLetterMachine(t *testing.T) {
+	e := editEngine(t)
+	if err := e.Store.PutProject(&Project{Slug: "garden", Name: "Garden", Status: "active", Dirs: []string{"m:/repo"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.ProjectsForDir("m", "/repo/subpkg")) != 1 || len(e.ProjectsForDir("M", "/repo/subpkg")) != 0 {
+		t.Fatal("m:/repo is the directory of the machine m alone")
+	}
+}
+
+// A PERSONA_HOME without Persona's name in it is a state directory all the same, for the hub's own manager and for one
+// made in the app, whose own PERSONA_HOME and knowledge base are in the computer's.
+func TestProjectsForDirConfiguredHome(t *testing.T) {
+	srv := filepath.Join(t.TempDir(), "srv")
+	root := filepath.Join(srv, "persona")
+	for name, c := range map[string]struct{ home, kb string }{
+		"the hub's own manager":     {root, filepath.Join(root, "data")},
+		"a manager made in the app": {filepath.Join(root, "managers", "m-0a1b2c"), filepath.Join(root, "managers", "m-0a1b2c", "data")},
+		"a knowledge base outside":  {root, filepath.Join(srv, "kb")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("PERSONA_HOME", c.home)
+			s, err := NewStore(c.kb)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := &Engine{Store: s}
+			for _, c := range []struct {
+				entry, dir string
+				want       bool
+			}{
+				{srv, root, false},
+				{srv, root + "/tracks/garden/work", false},
+				{srv, root + "/tracks-m-0a1b2c/garden", false},
+				{srv, root + "/assistant", false},
+				{srv, root + "/managers/m-0a1b2c/data", false},
+				{srv, root + "/scratch/plot", false},
+				{srv, c.kb + "/chats", false},
+				{"/", root + "/assistant", false},
+
+				{srv, srv + "/other-repo", true},
+				{srv, root + "-site/src", true},
+				{srv, srv, true},
+				{root, root + "/assistant", true},
+				{root + "/tracks/garden", root + "/tracks/garden/work", true},
+				{root + "/tracks/garden", root + "/tracks/other", false},
+			} {
+				if err := s.PutProject(&Project{Slug: "garden", Name: "Garden", Status: "active", Dirs: []string{"box:" + c.entry}}); err != nil {
+					t.Fatal(err)
+				}
+				if got := len(e.ProjectsForDir("box", c.dir)) == 1; got != c.want {
+					t.Errorf("%q holds %q: %v, want %v", c.entry, c.dir, got, c.want)
+				}
+			}
+		})
 	}
 }

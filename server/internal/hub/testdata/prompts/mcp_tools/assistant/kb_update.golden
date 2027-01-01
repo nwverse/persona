@@ -1,6 +1,6 @@
 {
   "name": "kb_update",
-  "description": "dirs machine:path. (Un)merge alone. Tags win. remove_* unlinks. User-only: parent (\"\"=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary. retire_memory: kb_get IDs (main/bound lead).",
+  "description": "dirs machine:path. Merge/unmerge alone. Tags win. User-only: parent (\"\"=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary. retire_memory: kb_get IDs (main/bound lead).",
   "input_schema": {
     "type": "object",
     "required": [
@@ -57,7 +57,7 @@
       },
       "ack_timeline_through": {
         "type": "integer",
-        "description": "reviewed timeline_end"
+        "description": "reviewed timeline_end; with ack_timeline_hash"
       },
       "ack_timeline_hash": {
         "type": "string"
@@ -132,7 +132,7 @@
         "items": {
           "type": "string"
         },
-        "description": "replace; [] clears"
+        "description": "replace"
       },
       "status": {
         "type": "string",
