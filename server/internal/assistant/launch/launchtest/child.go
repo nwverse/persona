@@ -158,6 +158,7 @@ func (tc ChildCase) Caller(row proto.Session, tool, source, dir string) proto.Se
 }
 
 func (tc ChildCase) Reply(args map[string]any, row *proto.Session) *proto.StartInstead {
+	row.Agent = tc.Launcher()
 	if id, ok := args["session_id"].(string); ok {
 		row.SessionID = id
 	}
