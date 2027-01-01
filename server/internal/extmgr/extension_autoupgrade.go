@@ -501,13 +501,9 @@ func (u *extensionUpgrades) candidateIn(p *extension.Extension, l i18n.Lang) (up
 	}
 	bundleConsent := false
 	if len(m.Depends) > 0 || len(m.ExtensionPack) > 0 {
-		choices, unresolved, skipped := u.h.chooseBundle(context.Background(), m, mid)
-		bundleConsent = len(unresolved) > 0 || len(skipped) > 0 // the owner sees which members are left out
-		for child, choice := range choices {
-			if child != id && !choice.installed {
-				bundleConsent = true
-			}
-		}
+		plan := u.h.chooseBundle(context.Background(), m, mid)
+		bundleConsent = len(plan.Unresolved()) > 0 || len(plan.Skipped()) > 0 || // the owner sees which members are left out
+			slices.ContainsFunc(plan.Installs(), func(child string) bool { return child != id })
 	}
 	saved := u.h.extensions.reg.SavedConfig(p) // kept by the upgrade: the address an added config: entry names (#8570)
 	u.mu.Lock()
