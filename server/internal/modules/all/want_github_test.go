@@ -13,7 +13,7 @@ func init() { wantModules = append(wantModules, "github") }
 
 func TestGitHubMetadataRegistration(t *testing.T) {
 	info := githubMetadata{}.Info()
-	if info.ID != "github" || info.Origin != "builtin" || info.API != 1 || info.Feature != "module.github" || !info.HotReload || info.HostTarget == nil || info.HostTarget.Kind != "connector" || info.HostTarget.ID != "github" {
+	if info.ID != "github" || info.Origin != "builtin" || info.API != 1 || info.Feature != "module.github" || !info.HotReload || info.HostTarget == nil || info.HostTarget.Kind != "extension" || info.HostTarget.ID != "github" {
 		t.Fatalf("GitHub settings target: %+v", info)
 	}
 	if len(info.HubRoutes)+len(info.MCPTools)+len(info.Settings)+len(info.I18nNamespaces) != 0 {
@@ -25,9 +25,9 @@ func TestGitHubMetadataRegistration(t *testing.T) {
 		}
 	}
 	for _, module := range Builtin() {
-		if mInfo := module.Info(); mInfo.ID == "github" && !mInfo.DefaultOff() && mInfo.HostTarget != nil && mInfo.HostTarget.Kind == "connector" && mInfo.HostTarget.ID == "github" {
+		if mInfo := module.Info(); mInfo.ID == "github" && !mInfo.DefaultOff() && mInfo.HostTarget != nil && mInfo.HostTarget.Kind == "extension" && mInfo.HostTarget.ID == "github" {
 			return
 		}
 	}
-	t.Fatal("the default-on module switch lost its GitHub connector target")
+	t.Fatal("the default-on module switch lost its GitHub extension target")
 }

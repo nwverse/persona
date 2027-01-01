@@ -349,6 +349,9 @@ func ExtensionModules() []ExtensionModule {
 		// #16271: the Messages connector of the official imessage package (connectors/imessage); the node's built-in
 		// Messages reader follows this flag once the package takes the id over.
 		{ID: "imessage", Contributions: []string{"connectors/imessage"}},
+		// #51965: the GitHub connector of the official standalone github package (connectors/github); the retired
+		// built-in metadata shell fuses onto that extension card once it is installed.
+		{ID: "github", Contributions: []string{"connectors/github"}},
 		{ID: "office", Contributions: []string{"skills/persona-office"}},
 		// Wave C7 (#36339): once installed from the official market, the standalone recording extension announces
 		// module.recording while its api/recording contribution is on and withdraws it when disabled or uninstalled.

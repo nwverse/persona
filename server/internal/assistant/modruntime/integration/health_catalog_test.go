@@ -455,21 +455,49 @@ func TestHealthCapabilitiesCatalogReflectsClaimedExtension(t *testing.T) {
 		}
 	})
 
-	t.Run("not installed reflects module_off when off and unavailable when on", func(t *testing.T) {
+	t.Run("not installed is omitted from the list but its detail stays reachable", func(t *testing.T) {
 		if !compiled {
 			t.Skip("built-in health metadata is excluded in this build")
 		}
-		offSvc, _, _ := startEnv(t, false, false, false, modapi.ModuleOwnershipLegacy, false)
-		offItems := readCatalog(t, offSvc)
-		if len(offItems) != 1 || offItems[0].Availability.State != assistantwire.CapabilityStateModuleOff ||
-			offItems[0].Effective == nil || offItems[0].Effective.Usable {
-			t.Fatalf("uninstalled + off = %+v", offItems)
+		readHealthDetail := func(t *testing.T, svc *assistant.Service) assistantwire.CapabilityCatalogItem {
+			t.Helper()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+				assistantwire.CapabilitiesCatalogPath+"/extension/"+healthhost.ProviderID, nil)
+			req.Header.Set(assistantwire.ManagerHeader, managerID)
+			w := httptest.NewRecorder()
+			svc.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("GET health detail = %d %s", w.Code, w.Body)
+			}
+			var detail assistantwire.CapabilityDetail
+			if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil {
+				t.Fatal(err)
+			}
+			return detail.Item
 		}
+
+		offSvc, _, _ := startEnv(t, false, false, false, modapi.ModuleOwnershipLegacy, false)
+		if offItems := readCatalog(t, offSvc); len(offItems) != 0 {
+			t.Fatalf("uninstalled + off must be omitted from the catalog: %+v", offItems)
+		}
+		offDetail := readHealthDetail(t, offSvc)
+		if offDetail.Availability.State != assistantwire.CapabilityStateModuleOff ||
+			offDetail.Effective == nil || offDetail.Effective.Usable ||
+			offDetail.Effective.State != assistantwire.CapabilityEffectiveStatusDisabled {
+			t.Fatalf("off detail = %+v", offDetail)
+		}
+
 		onSvc, _, _ := startEnv(t, false, false, false, modapi.ModuleOwnershipLegacy, true)
-		onItems := readCatalog(t, onSvc)
-		if len(onItems) != 1 || onItems[0].Availability.State != assistantwire.CapabilityStateUnavailable ||
-			onItems[0].Effective == nil || onItems[0].Effective.Usable {
-			t.Fatalf("uninstalled + on = %+v", onItems)
+		if onItems := readCatalog(t, onSvc); len(onItems) != 0 {
+			t.Fatalf("uninstalled + on must be omitted from the catalog: %+v", onItems)
+		}
+		onDetail := readHealthDetail(t, onSvc)
+		if onDetail.Availability.State != assistantwire.CapabilityStateNeedsSetup ||
+			onDetail.Effective == nil || onDetail.Effective.State != assistantwire.CapabilityEffectiveStatusUnavailable ||
+			onDetail.Effective.ReasonCode != assistantwire.CapabilityReasonCodeMissingDependency ||
+			onDetail.Effective.NextAction != assistantwire.CapabilityNextActionInstall ||
+			onDetail.Effective.ProviderMissing != assistantwire.CapabilityProviderMissingTrue {
+			t.Fatalf("on detail = %+v", onDetail)
 		}
 	})
 }

@@ -203,13 +203,41 @@ export function projectedCatalogItem(item: IntegrationCatalogItem): IntegrationI
   };
 }
 
+/**
+ * True when a built-in extension host's standalone provider is not installed. Current Hubs set the explicit
+ * `provider_missing` flag (including on legacy `unavailable/runtime_error` payloads during rolling upgrade); older Hubs
+ * omit it and only expose the missing-dependency reason/action on a catalog-only `builtin_extension` placeholder.
+ * Such a row is a neutral "not installed" state and must never enter Needs attention.
+ */
+export function isExtensionProviderMissing(item: {
+  origin?: string;
+  availability?: { state?: string };
+  module_lifecycle?: unknown;
+  effective?: {
+    provider_missing?: boolean;
+    reason_code?: string;
+    next_action?: string;
+  };
+}): boolean {
+  const explicit = item.effective?.provider_missing;
+  if (typeof explicit === "boolean") return explicit;
+  return item.origin === "builtin_extension" &&
+    item.availability?.state !== "module_off" &&
+    Boolean(item.module_lifecycle) &&
+    item.effective?.reason_code === "missing_dependency" &&
+    item.effective?.next_action === "install";
+}
+
 /** Translates a pure `/api/v1/assistant/capabilities` item into the unified Settings catalog row. */
 export function capabilityCatalogItem(item: DecodedCapabilityCatalogItem): IntegrationItem {
   const { ref, origin, availability, categories, tier, module_lifecycle, contributions } = item;
   const { id, manager } = ref;
   const view = projectedIntegrationView(ref);
   const sourceState = view.kind === "source" ? view.state : undefined;
-  const status = projectionStatus(availability, ref);
+  const providerMissing = isExtensionProviderMissing(item);
+  const status = providerMissing
+    ? { text: t("settings-integrations.status_not_installed"), tone: "idle" as const }
+    : projectionStatus(availability, ref);
   const isBuiltinOrigin = origin === "builtin_module" || origin === "builtin_service" || origin === "builtin_extension" ||
     (origin === "standalone_connector" && Boolean(module_lifecycle?.compiled));
   const moduleId = module_lifecycle?.module_id ?? (ref.kind === "builtin_module" ? id : undefined);
@@ -243,7 +271,9 @@ export function capabilityCatalogItem(item: DecodedCapabilityCatalogItem): Integ
     statusText: status.text,
     tone: status.tone,
     subtitle,
-    alertTone: status.tone === "red" || status.tone === "orange" ? status.tone : undefined,
+    alertTone: providerMissing
+      ? undefined
+      : status.tone === "red" || status.tone === "orange" ? status.tone : undefined,
   };
 }
 

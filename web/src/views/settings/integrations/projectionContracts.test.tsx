@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n, t } from "../../../i18n";
 import { setPairedToken } from "../../../lib/api";
 import type { ExtensionAuth } from "../../../lib/extension-auth";
@@ -11,7 +11,8 @@ import { integrationManagerID, integrationResourceID, type IntegrationCatalogIte
 import { MANAGER_HEADER, resetManagerChoice } from "../../../lib/manager-choice";
 import { resetRoster, setRoster } from "../../../lib/managers";
 import { bindScopedAssistant, ownedAssistant } from "../../../lib/scoped-assistant-api";
-import { projectedCatalogItem } from "./projectedCatalog";
+import { capabilityCatalogItem, isExtensionProviderMissing, projectedCatalogItem } from "./projectedCatalog";
+import { groupIntegrationItems } from "./catalog";
 import { capabilityDetailModel, projectedDetailModel } from "./projectedDetail";
 import { useDetailConnectors } from "./useDetailConnectors";
 import { useExtensionAuthSync } from "./useExtensionAuthSync";
@@ -381,4 +382,70 @@ it("recognizes only the server's explicit missing-provider flag", () => {
   // Older managers omit the discriminator and retain the original reason/action fallback.
   expect(model(detail({ reason_code: "missing_dependency", next_action: "install" })).extensionProviderMissing).toBe(true);
   expect(model(detail({ reason_code: "missing_dependency", next_action: "install" }, "builtin_extension", true)).extensionProviderMissing).toBe(true);
+});
+
+describe("retired extension provider-missing placeholders in the catalog list", () => {
+  const catalogRef = (kind: string, id: string) => ({
+    manager: capabilityManagerID(work.id), kind, id: capabilityResourceID(id),
+  });
+  const placeholder = (effective?: Record<string, unknown>) => ({
+    ref: catalogRef("extension", "health"),
+    name: "Health",
+    origin: "builtin_extension",
+    categories: [integrationCategoryID("apps")],
+    tier: "featured",
+    // An older Hub still stamps runtime_error next to the explicit provider_missing flag.
+    availability: { state: "unavailable", reason: "runtime_error" },
+    module_lifecycle: {
+      module_id: capabilityModuleID("health"), enabled: true, loaded: true, compiled: true,
+      restart_required: false, hot_reload: true,
+    },
+    effective: effective ?? {
+      usable: false, state: "unavailable", reason_code: "missing_dependency",
+      next_action: "install", provider_missing: true,
+    },
+  });
+  const realFailure = {
+    ref: catalogRef("extension", "broken"),
+    name: "Broken",
+    origin: "installed_extension",
+    categories: [integrationCategoryID("tools")],
+    tier: "featured",
+    availability: { state: "unavailable", reason: "runtime_error" },
+    effective: {
+      usable: false, state: "unavailable", reason_code: "runtime_error",
+      next_action: "inspect_error", provider_missing: false,
+    },
+  };
+
+  it("recognizes the explicit flag and the legacy reason/action fallback, but not explicit false", () => {
+    expect(isExtensionProviderMissing(placeholder())).toBe(true);
+    expect(isExtensionProviderMissing(placeholder({
+      reason_code: "missing_dependency", next_action: "install",
+    }))).toBe(true);
+    expect(isExtensionProviderMissing(placeholder({
+      reason_code: "missing_dependency", next_action: "install", provider_missing: false,
+    }))).toBe(false);
+  });
+
+  it("filters placeholders out of the list and attention grouping while real failures stay", () => {
+    const raw = [
+      placeholder(),
+      placeholder({ reason_code: "missing_dependency", next_action: "install" }),
+      realFailure,
+    ];
+    const visible = raw.filter((item) => !isExtensionProviderMissing(item));
+    expect(visible.map((item) => item.ref.id)).toEqual(["broken"]);
+
+    const rows = visible.map((item) => capabilityCatalogItem(item as never));
+    const grouped = groupIntegrationItems(rows);
+    expect(grouped.attention.map((row) => row.id)).toEqual(["broken"]);
+
+    // The mapper itself stays neutral for detail surfaces and never raises an alert.
+    const row = capabilityCatalogItem(placeholder() as never);
+    expect(row.tone).toBe("idle");
+    expect(row.alertTone).toBeUndefined();
+    expect(row.statusText).toBe(t("settings-integrations.status_not_installed"));
+    expect(groupIntegrationItems([row]).attention).toHaveLength(0);
+  });
 });

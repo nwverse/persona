@@ -18,7 +18,7 @@ import { legacyModuleItems, readLegacyModules } from "./compat/legacy-modules";
 import { capabilityDetailModel, projectedDetailModel, projectedIntegrationTarget } from "./projectedDetail";
 import { integrationResourceKey } from "./model";
 import {
-  capabilityCatalogItem, capabilityResource, projectedCatalogItem, projectedResource, projectionSourceErrors,
+  capabilityCatalogItem, capabilityResource, isExtensionProviderMissing, projectedCatalogItem, projectedResource, projectionSourceErrors,
 } from "./projectedCatalog";
 import {
   useCapabilitiesCatalogProjection, useCapabilityDetailProjection, useIntegrationCatalogProjection,
@@ -146,8 +146,14 @@ export function useIntegrationData(route: IntegrationsRoute, manager: string, sp
   }, [capabilities, needsLegacyModules, manager, reloadDetail]);
   useEffect(() => onHubEvent("hello", (m) => !isResumed(m) && reloadCatalog()), [reloadCatalog]);
 
+  // Uninstalled retired extension shells are not integrations: hide them from the list even on older Hubs that still
+  // send the provider_missing placeholder. Direct detail routes still resolve through the detail endpoint.
+  const visibleCapItems = useMemo(
+    () => (capCatalog.value?.items ?? []).filter((item) => !isExtensionProviderMissing(item)),
+    [capCatalog.value],
+  );
   // Pure capabilities catalog preserves switched-off built-in modules (`module_off`) so users can discover and open them.
-  const capabilityRows = useMemo(() => capCatalog.value?.items.map(capabilityCatalogItem) ?? EMPTY, [capCatalog.value]);
+  const capabilityRows = useMemo(() => visibleCapItems.map(capabilityCatalogItem), [visibleCapItems]);
   const v1Rows = useMemo(() => v1Catalog.value?.items.filter((item) => item.availability.state !== "module_off").map(projectedCatalogItem)
     ?? EMPTY, [v1Catalog.value]);
   const moduleRows = useMemo(() => legacyModules.value ? legacyModuleItems(manager, legacyModules.value) : EMPTY,

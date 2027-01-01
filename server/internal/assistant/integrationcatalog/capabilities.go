@@ -33,7 +33,9 @@ type Capabilities struct {
 	items map[Key]assistantwire.CapabilityCatalogItem
 	// programOf leads from a built-in program's entry to the card of the module it is part of (groupPrograms).
 	programOf map[Key]Key
-	lang      i18n.Lang
+	// rejectedModules names modules whose built-in load failed beyond their switch; those placeholders stay listed.
+	rejectedModules map[assistantwire.CapabilityModuleID]bool
+	lang            i18n.Lang
 }
 
 func NewCapabilities(manager assistantwire.IntegrationManagerID, input Input, modules []ModuleState, off []string, lang i18n.Lang) *Capabilities {
@@ -52,7 +54,8 @@ func NewCapabilities(manager assistantwire.IntegrationManagerID, input Input, mo
 			!moduleFeatures[service.ModuleFeature]
 	})
 	book := newBook(manager, input, true)
-	c := &Capabilities{book: book, items: make(map[Key]assistantwire.CapabilityCatalogItem), programOf: make(map[Key]Key), lang: lang}
+	c := &Capabilities{book: book, items: make(map[Key]assistantwire.CapabilityCatalogItem), programOf: make(map[Key]Key),
+		rejectedModules: rejectedModules, lang: lang}
 	for key, node := range book.nodes {
 		if book.canonical(key) == key {
 			c.items[key] = capabilityItem(node)
@@ -105,6 +108,11 @@ func NewCapabilities(manager assistantwire.IntegrationManagerID, input Input, mo
 		}
 		rejected := item.ModuleLifecycle != nil && rejectedModules[item.ModuleLifecycle.ModuleID]
 		providerMissing := missingExtensionProvider(item, node)
+		if rejected {
+			// A rejected built-in module is a real load failure, not a missing market provider; keep the
+			// failure reason and the explicit false flag so clients keep it in Needs attention.
+			providerMissing = false
+		}
 		blocker := primaryBlocker(item, node, rejected)
 		if owner, ok := c.programOf[key]; ok && !c.items[owner].ModuleLifecycle.Loaded {
 			blocker = primaryBlocker(c.items[owner], book.nodes[owner], rejected)
@@ -144,7 +152,15 @@ func (c *Capabilities) moduleRoot(m ModuleState, provider assistantwire.Integrat
 			}
 			state = integrationUnavailable(assistantwire.IntegrationReasonManagedElsewhere)
 		} else {
-			state = integrationUnavailable(assistantwire.IntegrationReasonRuntimeError)
+			if host.Kind == modapi.HostTargetExtension {
+				// The standalone extension that owns this retired module's program is not installed. This is an
+				// install-from-market placeholder rather than a runtime failure: keep availability neutral so older
+				// clients do not mark it "Error" / Needs attention. The switch below still stamps module_off for a
+				// saved-off choice and runtime_error when the built-in module itself fails to load.
+				state = assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}
+			} else {
+				state = integrationUnavailable(assistantwire.IntegrationReasonRuntimeError)
+			}
 			if c.book.Failed(target.kind) {
 				return Key{}, false
 			}
@@ -219,6 +235,9 @@ func (c *Capabilities) attachModule(key Key, m ModuleState, provider assistantwi
 func (c *Capabilities) Catalog() assistantwire.CapabilityCatalog {
 	items := make([]assistantwire.CapabilityCatalogItem, 0, len(c.items))
 	for _, item := range c.items {
+		if c.hiddenRetiredPlaceholder(item) {
+			continue
+		}
 		item.Contributions = slices.Clone(item.Contributions)
 		for i := range item.Contributions {
 			item.Contributions[i].Names = nil
@@ -229,6 +248,22 @@ func (c *Capabilities) Catalog() assistantwire.CapabilityCatalog {
 		return cmp.Or(cmp.Compare(a.Ref.Kind, b.Ref.Kind), cmp.Compare(a.Ref.ID, b.Ref.ID))
 	})
 	return assistantwire.CapabilityCatalog{Items: items, Categories: catalogCategories(c.lang, items), Total: len(items)}
+}
+
+// hiddenRetiredPlaceholder reports a catalog-only placeholder for a retired HostTargetExtension module whose
+// standalone extension is not installed. Such a module is not a usable integration and stays out of the list and
+// category counts; the item remains in c.items so direct detail and legacy address routes still resolve. A rejected
+// built-in module is a real failure and stays listed, as does any extension-provided (installed) card.
+func (c *Capabilities) hiddenRetiredPlaceholder(item assistantwire.CapabilityCatalogItem) bool {
+	if item.ModuleLifecycle == nil {
+		return false
+	}
+	key := Resource(assistantwire.IntegrationKind(item.Ref.Kind), assistantwire.IntegrationResourceID(item.Ref.ID))
+	node := c.book.nodes[key]
+	if node == nil || !node.catalogOnly || node.item.Origin != assistantwire.IntegrationOriginBuiltinExtension {
+		return false
+	}
+	return !c.rejectedModules[item.ModuleLifecycle.ModuleID]
 }
 
 // Root resolves a detail request to exactly the same resource that appears in the catalog.
