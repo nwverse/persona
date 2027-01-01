@@ -11,7 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 )
 
 type externalTarget = w.ExternalInboxTarget
@@ -90,13 +89,7 @@ func (s *Service) externalTargetBriefs(ctx context.Context, config w.ExternalRou
 		all, ok := s.directions().All(ctx)
 		loaded = ok
 		if ok {
-			// Brief keys are the binding's stable direction id; the book is keyed by the current lead conversation.
-			records = make(map[string]directionowner.Direction, len(all))
-			for conversation, d := range all {
-				if fixed := directionidadapt.Store(ids.Of(conversation)).ID; fixed != "" {
-					records[fixed] = d
-				}
-			}
+			records = source.KeyDirectionRecords(ids, all)
 		}
 	}
 	return source.ExternalTargetBriefs(config, s.todoNow, records, loaded)

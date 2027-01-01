@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome" // the package's tests declare an outcome
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -284,15 +283,13 @@ func (s *Service) directionIdentities(ctx context.Context) (supervisionstore.Ide
 	return directory.Identities(ctx, known)
 }
 
-// directionStringIDs adapts the typed registry to the string-keyed seams the assistant components use.
-type directionStringIDs struct{ ids supervisionstore.Identities }
-
-func (a directionStringIDs) Of(id string) string {
-	return directionidadapt.Store(a.ids.Of(id)).ID
-}
-
-func (a directionStringIDs) Lead(id string) (string, bool) {
-	return a.ids.Lead(directionidadapt.Restore(directionidadapt.Record{ID: id}))
+// directionKeys loads the string-keyed component view of the direction registry.
+func (s *Service) directionKeys(ctx context.Context) (supervisionstore.DirectionKeys, error) {
+	ids, err := s.directionIdentities(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return supervisionstore.NewDirectionKeys(ids), nil
 }
 
 func (s *Service) migrateSupervisors(ctx context.Context) {

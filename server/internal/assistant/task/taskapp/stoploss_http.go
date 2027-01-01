@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	wire "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -45,11 +46,8 @@ func decodeStopLossBody(w http.ResponseWriter, body io.ReadCloser, dst any) erro
 	return nil
 }
 
-// DirectionIdentities maps direction ids to the stable storage id and back to the current lead conversation.
-type DirectionIdentities interface {
-	Of(id string) string
-	Lead(id string) (string, bool)
-}
+// DirectionIdentities is the shared direction mapping seam.
+type DirectionIdentities = supervisionstore.DirectionKeys
 
 // RegisterStopLoss binds the three full-owner Manager stop-loss HTTP endpoints:
 //   - GET /api/v1/assistant/stoploss
@@ -323,6 +321,25 @@ func ResolveStopLossRootTodo(todoID string, lookup func(string) (partOf, directi
 		cur = partOf
 	}
 	return cur, directionID
+}
+
+// ResolveStopLossDirection walks the PartOf chain, applies the caller fallback direction, and maps the resulting
+// conversation/text direction to the stable id. mapDirection keeps an unknown value unchanged when it returns "".
+func ResolveStopLossDirection(todoID, fallback string,
+	lookup func(string) (partOf, directionID string, ok bool),
+	mapDirection func(string) (string, error)) (rootTodoID, direction string, err error) {
+	rootID, dir := ResolveStopLossRootTodo(todoID, lookup)
+	if dir == "" {
+		dir = fallback
+	}
+	if dir != "" && mapDirection != nil {
+		mapped, mapErr := mapDirection(dir)
+		if mapErr != nil {
+			return rootID, "", mapErr
+		}
+		dir = mapped
+	}
+	return rootID, dir, nil
 }
 
 // StopLossTarget builds a normalized stoploss.Target from task/session attributes.

@@ -17,8 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/directionid"
-	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -42,19 +40,13 @@ func (s *Service) externalDirection(ctx context.Context, target externalTarget) 
 	if err != nil {
 		return "", directionowner.Direction{}, false, err
 	}
-	fixed := ids.StoredID(string(target.ID))
-	if directionidadapt.Store(fixed).ID == "" {
-		// Read succeeded: an unknown or ended direction keeps the existing main-conversation fallback.
-		return "", directionowner.Direction{}, false, nil
-	}
-	lead, ok := ids.Lead(fixed)
-	if !ok {
+	lead, ok := source.ResolveLead(ids, target, "")
+	if !ok || lead == "" {
 		return "", directionowner.Direction{}, false, nil
 	}
 	record, known, _ := s.directions().Snapshot(ctx, lead)
 	return lead, record, known && record.EndedAt == nil, nil
 }
-
 func (h externalDispatch) SendOwner(ctx context.Context, work w.ExternalInboxWork, dest *externalDelivery, route w.ExternalDeliveryRoute, save func() error) error {
 	s := h.Service
 	if dest.AutoTodo && route == w.ExternalDeliverySupervisorFirst {
@@ -167,44 +159,30 @@ func (s *Service) resolveExternalSupervisor(ctx context.Context, dest *externalD
 		t              Todo
 		todoFound      bool
 		supervisorLive bool
-		fixed          directionid.ID
+		taskDirection  string
 	)
 	if dest.Target.Kind == w.ExternalTargetTodo {
 		t, todoFound = s.todoNow(string(dest.Target.ID))
 		if todoFound && source.ExternalTodoOpen(t) {
-			if t.Supervision != nil && t.Supervision.Supervisor != "" {
-				id := t.Supervision.Supervisor
-				if c, ok := s.session(ctx, s.directionMachine(ctx, here, id), id); ok && c.Assistant {
+			if sup := t.Supervision; sup != nil && sup.Supervisor != "" {
+				if c, ok := s.session(ctx, s.directionMachine(ctx, here, sup.Supervisor), sup.Supervisor); ok && c.Assistant {
 					supervisorLive = true
 				}
 			}
-			directionID := t.DirectionID
-			if id, _, found := s.directionForTodo(ctx, t); found {
-				directionID = id
-			}
-			if directionID != "" {
-				fixed = ids.Of(directionID)
+			taskDirection = t.DirectionID
+			if id, _, ok := s.directionForTodo(ctx, t); ok {
+				taskDirection = id
 			}
 		}
-	} else {
-		fixed = ids.StoredID(string(dest.Target.ID))
 	}
-	if dest.Target.Kind == w.ExternalTargetTodo && (!todoFound || !source.ExternalTodoOpen(t)) {
-		return nil
+	lead, leadOK := source.ResolveLead(ids, dest.Target, taskDirection)
+	var d directionowner.Direction
+	directionFound := false
+	if leadOK && lead != "" {
+		record, known, _ := s.directions().Snapshot(ctx, lead)
+		d, directionFound = record, known && record.EndedAt == nil
 	}
-	var (
-		d              directionowner.Direction
-		directionFound bool
-		directionLead  string
-	)
-	if directionidadapt.Store(fixed).ID != "" {
-		if lead, ok := ids.Lead(fixed); ok {
-			directionLead = lead
-			record, known, _ := s.directions().Snapshot(ctx, lead)
-			d, directionFound = record, known && record.EndedAt == nil
-		}
-	}
-	facts := source.NewExternalRouteFacts(here.Main, t, todoFound, supervisorLive, d, directionFound, directionLead)
+	facts := source.NewExternalRouteFacts(here.Main, t, todoFound, supervisorLive, d, directionFound, lead)
 	supervisor, proceed := source.ExternalSupervisorID(dest.Target, facts)
 	if !proceed {
 		return nil
@@ -217,7 +195,6 @@ func (s *Service) resolveExternalSupervisor(ctx context.Context, dest *externalD
 	}
 	return nil
 }
-
 func (s *Service) recordExternalDelivery(ctx context.Context, work w.ExternalInboxWork, dest externalDelivery, owner, uncertain bool) error {
 	id := string(dest.Target.ID)
 	main := s.settings(ctx).Main

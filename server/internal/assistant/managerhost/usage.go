@@ -3,6 +3,7 @@ package managerhost
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"sync"
@@ -281,4 +282,52 @@ func DeferredUsageOwners[T any](service **T, lookup func(*T, context.Context, ma
 		}
 		return lookup(*service, ctx, sessions)
 	}
+}
+
+// DirectionMap maps each known leader conversation id to the stable direction id it leads. An empty mapping for a
+// known conversation is an error rather than a silent drop.
+func DirectionMap(of func(string) string, known map[string]bool) (map[string]string, error) {
+	out := make(map[string]string, len(known))
+	for conversation := range known {
+		direction := of(conversation)
+		if direction == "" {
+			return nil, fmt.Errorf("no direction mapping for supervisor conversation %q", conversation)
+		}
+		out[conversation] = direction
+	}
+	return out, nil
+}
+
+// ConvertDirection maps one task direction text to its stable id. Empty stays empty; a non-empty value that no
+// mapping knows is an error.
+func ConvertDirection(of func(string) string, raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	direction := of(raw)
+	if direction == "" {
+		return "", fmt.Errorf("no direction mapping for task direction %q", raw)
+	}
+	return direction, nil
+}
+
+// LeadConversations gives the conversation ids that currently lead the known directions, keyed for the legacy
+// workspace resolver's supervisor/origin membership checks.
+func LeadConversations(directions map[string]string, lead func(string) (string, bool)) map[string]string {
+	out := map[string]string{}
+	for stable := range directions {
+		if conversation, ok := lead(stable); ok {
+			out[conversation] = conversation
+		}
+	}
+	return out
+}
+
+// ConvertResolved turns the legacy resolver's todo-to-conversation answers into stable direction ids.
+func ConvertResolved(of func(string) string, resolved map[string]string) map[string]string {
+	out := make(map[string]string, len(resolved))
+	for todoID, raw := range resolved {
+		out[todoID] = of(raw)
+	}
+	return out
 }

@@ -159,13 +159,7 @@ func (s *Service) taskLinkRoutes() {
 	taskapp.RegisterInbox(c.HandleTask, fullRole, s)
 	taskapp.RegisterStopLoss(s.handle, fullRole, func() *stoploss.Controller { return stopLossCtrl(s) }, s.observeStoreWriteErr, func(ctx context.Context, d proto.StopLossDirective, snap proto.StopLossSnapshot) (int, int) {
 		return applyStopLossChange(s, ctx, d, snap)
-	}, func(ctx context.Context) (taskapp.DirectionIdentities, error) {
-		ids, err := s.directionIdentities(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return directionStringIDs{ids: ids}, nil
-	})
+	}, s.directionKeys)
 }
 
 func (s *Service) RepositoryTaskLinks(ctx context.Context, id string) ([]assistantwire.TaskLinkRecord, error) {

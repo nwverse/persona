@@ -747,14 +747,8 @@ func (s *Service) externalSources() *externalsources.Component {
 		IsPageRoutineConversation:     s.isPageRoutineConversation,
 		KnownSpace:                    s.knownSpace,
 		SourceRequiresChosenSender:    s.inboxAccess().RequiresChosenSender,
-		Identities: func(ctx context.Context) (externalsources.DirectionIdentities, error) {
-			ids, err := s.directionIdentities(ctx)
-			if err != nil {
-				return nil, err
-			}
-			return directionStringIDs{ids: ids}, nil
-		},
-		MainOn: s.externalSourceMainOn,
+		Identities:                    s.directionKeys,
+		MainOn:                        s.externalSourceMainOn,
 		OwnerTurnTexts: func(ctx context.Context, machine, session string) ([]string, bool) {
 			return s.schedule().VerifiedOwnerTurnTexts(ctx, machine, session)
 		},

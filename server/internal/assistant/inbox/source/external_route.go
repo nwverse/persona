@@ -7,9 +7,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/directionid"
+	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -177,4 +180,30 @@ func ExternalFeedConversation(target w.ExternalInboxTarget, todoOrigin string, l
 		return main
 	}
 	return todoOrigin
+}
+
+// ResolveLead returns the current lead conversation for a bound direction id or a legacy task direction text.
+func ResolveLead(ids supervisionstore.Identities, target w.ExternalInboxTarget, taskDirection string) (string, bool) {
+	var fixed directionid.ID
+	if target.Kind == w.ExternalTargetDirection {
+		fixed = ids.StoredID(string(target.ID))
+	} else if taskDirection != "" {
+		fixed = ids.Of(taskDirection)
+	}
+	if directionidadapt.Store(fixed).ID == "" {
+		return "", false
+	}
+	return ids.Lead(fixed)
+}
+
+// KeyDirectionRecords re-keys direction records (keyed by lead conversation) by their stable id using ids.
+// Records that cannot be mapped are omitted.
+func KeyDirectionRecords(ids supervisionstore.Identities, records map[string]directionowner.Direction) map[string]directionowner.Direction {
+	out := make(map[string]directionowner.Direction, len(records))
+	for conversation, record := range records {
+		if key := directionidadapt.Store(ids.Of(conversation)).ID; key != "" {
+			out[key] = record
+		}
+	}
+	return out
 }

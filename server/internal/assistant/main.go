@@ -705,15 +705,10 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 	if err != nil {
 		return nil, err
 	}
-	// The membership table keeps conversation keys for leaders and the stable direction ids everywhere else.
-	directions := make(map[string]string, len(knownConversations))
-	for conversation := range knownConversations {
-		direction := identities.Of(conversation)
-		stored := directionidadapt.Store(direction).ID
-		if stored == "" {
-			return nil, fmt.Errorf("no direction mapping for supervisor conversation %q", conversation)
-		}
-		directions[conversation] = stored
+	of := func(id string) string { return directionidadapt.Store(identities.Of(id)).ID }
+	directions, err := managerhost.DirectionMap(of, knownConversations)
+	if err != nil {
+		return nil, err
 	}
 	records, err := s.directionSessionRecords(ctx)
 	if err != nil {
@@ -736,30 +731,19 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 	}
 	links, _ := s.todos.agentLinks()
 	for _, l := range links {
-		direction := l.direction
-		if direction != "" {
-			direction = directionidadapt.Store(identities.Of(direction)).ID
-			if direction == "" {
-				return nil, fmt.Errorf("no direction mapping for task direction %q", l.direction)
-			}
+		direction, err := managerhost.ConvertDirection(of, l.direction)
+		if err != nil {
+			return nil, err
 		}
 		owners.Link(l.MachineID, l.SessionID, l.todo, direction, l.directionStored, l.LinkedAt, l.ReleasedAt, l.DismissedAt)
 	}
 	return owners.Lookup(s.canonical, conversationhistory.IndexLookup(index, s.PhysicalAliases), func(map[string]string) map[string]string {
-		// Legacy tasks infer a direction from the supervisor or origin conversation, which the workspace resolver
-		// still receives; give it the conversations that lead each known direction and convert every answer back.
-		conversations := map[string]string{}
-		for _, stable := range directions {
-			if lead, ok := identities.Lead(directionidadapt.Restore(directionidadapt.Record{ID: stable})); ok {
-				conversations[lead] = lead
-			}
+		lead := func(stable string) (string, bool) {
+			return identities.Lead(directionidadapt.Restore(directionidadapt.Record{ID: stable}))
 		}
+		conversations := managerhost.LeadConversations(directions, lead)
 		items := s.treeTodos()
 		resolved := s.directionOwners(items, true).resolveEffectiveDirections(items, conversations)
-		out := make(map[string]string, len(resolved))
-		for todoID, raw := range resolved {
-			out[todoID] = directionidadapt.Store(identities.Of(raw)).ID
-		}
-		return out
+		return managerhost.ConvertResolved(of, resolved)
 	}), nil
 }

@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -71,12 +72,8 @@ type Host interface {
 	WatchesChanged(ctx context.Context)
 }
 
-// DirectionIdentities is the supervisor registry's direction mapping: Of canonicalizes a caller or legacy id to the
-// stable direction id, Lead gives the conversation that currently leads it.
-type DirectionIdentities interface {
-	Of(id string) string
-	Lead(id string) (string, bool)
-}
+// DirectionIdentities is the supervisor registry mapping seam (aliased to the shared adapter).
+type DirectionIdentities = supervisionstore.DirectionKeys
 
 // Component is the external sources on a Host. It holds no state of its own: the bindings, the policies and the watch
 // rules are the store's.

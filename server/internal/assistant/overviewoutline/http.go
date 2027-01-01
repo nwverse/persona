@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -19,11 +20,8 @@ import (
 
 const maxRequestBytes = 256 * 1024
 
-// DirectionIdentities maps caller-visible direction ids to stable storage ids and back through the lead conversation.
-type DirectionIdentities interface {
-	Of(id string) string
-	Lead(id string) (string, bool)
-}
+// DirectionIdentities is the shared direction mapping seam.
+type DirectionIdentities = supervisionstore.DirectionKeys
 
 // host is what the assistant root lends the routes: its store, clock, the owner's language for model-facing output and
 // the display names of directions ("" is the main conversation).

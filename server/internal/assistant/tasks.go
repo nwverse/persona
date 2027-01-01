@@ -1632,43 +1632,37 @@ func stopLossCtrl(s *Service) *stoploss.Controller {
 }
 
 func stopLossTarget(s *Service, ctx context.Context, todoID, directionID, machine, launcher, model, session string) (stoploss.Target, error) {
-	rootID, dir := taskapp.ResolveStopLossRootTodo(todoID, func(id string) (string, string, bool) {
-		t, ok := s.todoNow(id)
-		if !ok {
-			return "", "", false
-		}
-		d := t.DirectionID
-		if d == "" {
-			if foundID, _, found := s.directionForTodo(ctx, t); found {
-				d = foundID
+	rootID, dir, err := taskapp.ResolveStopLossDirection(todoID, directionID,
+		func(id string) (string, string, bool) {
+			t, ok := s.todoNow(id)
+			if !ok {
+				return "", "", false
 			}
-		}
-		return t.PartOf, d, true
-	})
-	if dir == "" {
-		dir = directionID
-	}
-	if dir != "" {
-		ids, err := s.directionIdentities(ctx)
-		if err != nil {
-			return stoploss.Target{}, err
-		}
-		// A successful read with no mapping means this is not a known direction; keep the original value, which is
-		// the pre-stable-id behavior (the store-less tests name directions this way).
-		if fixed := directionidadapt.Store(ids.Of(dir)).ID; fixed != "" {
-			dir = fixed
-		}
+			d := t.DirectionID
+			if d == "" {
+				if foundID, _, found := s.directionForTodo(ctx, t); found {
+					d = foundID
+				}
+			}
+			return t.PartOf, d, true
+		},
+		func(raw string) (string, error) {
+			ids, err := s.directionIdentities(ctx)
+			if err != nil {
+				return "", err
+			}
+			if fixed := directionidadapt.Store(ids.Of(raw)).ID; fixed != "" {
+				return fixed, nil
+			}
+			return raw, nil // unknown: preserve the pre-stable-id value
+		})
+	if err != nil {
+		return stoploss.Target{}, err
 	}
 	if machine != "" {
 		machine = s.canonical(machine)
 	}
 	return taskapp.StopLossTarget(todoID, rootID, dir, machine, launcher, model, session), nil
-}
-
-// stopLossIdentityDecision fails closed when the direction mapping cannot be read: a safety control must not match
-// against a conversation spelling.
-func stopLossIdentityDecision(err error) stoploss.Decision {
-	return stoploss.DrainDecision(err.Error())
 }
 
 func evalStopLossTarget(s *Service, ctx context.Context, target stoploss.Target) stoploss.Decision {
@@ -1683,7 +1677,7 @@ func evalStopLossTarget(s *Service, ctx context.Context, target stoploss.Target)
 	}
 	resolved, err := stopLossTarget(s, ctx, tid, target.Direction(), target.Machine(), target.Launcher(), target.Model(), target.Session())
 	if err != nil {
-		return stopLossIdentityDecision(err)
+		return stoploss.DrainDecision(err.Error())
 	}
 	return stopLossCtrl(s).Evaluate(resolved)
 }
