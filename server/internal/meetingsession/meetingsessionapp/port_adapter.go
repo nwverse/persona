@@ -15,7 +15,7 @@ import (
 var ErrPortServiceUnavailable = errors.New("meeting session service is not configured")
 
 // PortAdapter binds the one resident Service to the domain-neutral, scalar-only session port the recording extension
-// defines (server/extensions/recording/sessionport.Port). It is a thin forwarding binding: it owns no state, lock or
+// defines (extensions/recording/internal/recording/sessionport.Port). It is a thin forwarding binding: it owns no state, lock or
 // rule of its own and delegates every call to the same Service the assistant wires, so the extension and the manager
 // hot paths share one in-process book. It deliberately does not import the extension port: the method set matches it
 // structurally, and the composition root asserts the binding. The stopped session row's status string is mapped here
