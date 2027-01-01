@@ -150,7 +150,7 @@ The replacement restarts the slot, as a switch does. It ends the connections to 
 | Computer | Waits | Why |
 | --- | --- | --- |
 | Its node announces `node_resume_v1` | No | Only a resident node does. It keeps its sessions for the next connection, and an update of the node is taken up again |
-| Offline | No | A node without a resident one ended with its connection, so nothing there is left to cut |
+| Offline | No | Without a resident node, its node ended with the connection, so nothing there is left to cut |
 | Offline while a node is installed there over ssh | Yes | The restart would stop the installation |
 | Expected back after a restart, or its manager is not connected | Yes | It may be running sessions. This passes within about 30 seconds or when the manager is back |
 | Any other, also one that does not say | Until it confirms that it is idle | Its node and the sessions in it end with the connection |
@@ -158,12 +158,14 @@ The replacement restarts the slot, as a switch does. It ends the connections to 
 The slot answers this, not the edge, so an edge from before the rule follows it as soon as the new slot serves.
 An update's own switch still asks every computer.
 
-A request under way has up to 2 seconds to finish (`hubedge.DrainWait`). An upload or download that needs longer is cut,
-as at a slot switch. A tool call that was already sent gets an error, and the Agent decides whether to repeat it.
+A request under way has up to 2 seconds to finish (`hubedge.DrainWait`), and new requests wait for it. An upload or
+download that needs longer is cut, as at a slot switch. A tool call that was already sent gets an error, and the Agent decides whether to repeat it.
 
-Measured in an isolated namespace (2027-01-01, v0.32.0 to a build of `main`, two computers with a streaming conversation
-each): clients were back on the same event stream after 0.3 to 0.6 seconds, or 5.8 seconds with one stale connection.
-Both conversation processes went on, and 589 messages arrived once each.
+Measured in an isolated namespace (2027-01-01, two computers that each stream a conversation all along): an update from
+v0.32.0 replaced the front process 32 seconds after confirmation, and clients were back on the same event stream after
+0.6 seconds. The next update took 32 seconds too, with 0.9 seconds for the clients while three stale connections were
+open. Under v0.32.0 one such connection made it 5.8 seconds. Both conversation processes went on, and every message
+arrived once.
 
 Rejected: passing the live connections through the exec so that nobody reconnects. A prototype carried 300 busy
 connections through five replacements without a break. It saves about half a second per update, right after a slot
