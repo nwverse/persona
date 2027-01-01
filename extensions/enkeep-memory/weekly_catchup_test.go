@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
 )
 
@@ -376,5 +378,101 @@ func TestForceRerunMissingDayBlocksWeekly(t *testing.T) {
 		if call == "weekly 2026-W48" {
 			t.Fatalf("weekly ignored force-rerun day: %v", *calls)
 		}
+	}
+}
+
+type alwaysFailWeeklyModel struct{}
+
+func (alwaysFailWeeklyModel) Complete(context.Context, model.Request) (model.Response, error) {
+	return model.Response{}, errors.New("synthetic weekly failure")
+}
+
+func TestWeeklyRealFailureBackoffAndRerunProgress(t *testing.T) {
+	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
+	a := newQueueRulingApp(t, &now)
+	a.c.Cfg.WeeklyAt = "05:30"
+	a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun("2026-W48"))
+	a.ov = nil
+	finishReportLedger(a, "2026-W48")
+	seedWeekDailyRuns(t, a, "2026-W49", "")
+	days, _ := curate.WeekDays("2026-W49")
+	day := days[1]
+	if _, err := a.c.QueueRerun(day, day, now.Format("2006-01-02"), false); err != nil {
+		t.Fatal(err)
+	}
+	a.c.Model = alwaysFailWeeklyModel{}
+	weeklyFailures := 0
+	var calls []string
+	a.startPassForTest = func(ctx context.Context, kind, period string) bool {
+		if kind == "weekly" && weeklyFailures == 0 {
+			weeklyFailures++
+			return a.start(ctx, kind, period)
+		}
+		calls = append(calls, kind+" "+period)
+		return true
+	}
+	a.tick(context.Background())
+	waitUntilIdle(t, a, 20*time.Second)
+	if _, failures, ok := a.dailyBackoffUntil(triedKey("weekly", "2026-W49")); !ok || failures != 1 {
+		t.Fatalf("weekly failure not backed off: ok=%v failures=%d", ok, failures)
+	}
+	now = now.Add(time.Minute)
+	a.tick(context.Background())
+	if len(calls) != 1 || calls[0] != "daily "+day {
+		t.Fatalf("one-minute retry calls=%v, want rerun daily", calls)
+	}
+	now = now.Add(5 * time.Minute)
+	a.tick(context.Background())
+	if len(calls) != 2 || calls[1] != "weekly 2026-W49" {
+		t.Fatalf("after backoff calls=%v, want weekly retry", calls)
+	}
+}
+
+func TestManualLaterWeekMovesPastFailingWeek(t *testing.T) {
+	now := time.Date(2026, 12, 21, 6, 0, 0, 0, time.UTC)
+	a := newQueueRulingApp(t, &now)
+	a.c.Cfg.WeeklyAt = "05:30"
+	a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun("2026-W48"), weeklyRun("2026-W50"))
+	a.ov = nil
+	finishReportLedger(a, "2026-W50")
+	seedDailyBackoff(a, triedKey("weekly", "2026-W49"), 3, now.Add(time.Hour))
+	seedWeekDailyRuns(t, a, "2026-W51", "")
+	calls := capturePasses(a)
+	a.tick(context.Background())
+	if len(*calls) != 1 || (*calls)[0] != "weekly 2026-W51" {
+		t.Fatalf("calls=%v, want progress to W51 without retrying failed W49", *calls)
+	}
+}
+
+func TestWeeklyReportWithWeeklyAtOffAndHighPressure(t *testing.T) {
+	for _, high := range []bool{false, true} {
+		t.Run(map[bool]string{false: "weekly_at_off", true: "high_pressure"}[high], func(t *testing.T) {
+			a, pid, _ := overviewApp(t)
+			h := &notifyHub{}
+			a.hubAPI = h
+			a.hubLoc = time.UTC
+			a.c.OnPublish = nil
+			a.c.Cfg.DailyAt, a.c.Cfg.WeeklyAt = "", "05:30"
+			now := time.Date(2026, 11, 24, 9, 0, 0, 0, time.UTC)
+			a.c.Now = func() time.Time { return now }
+			a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun("2026-W47"))
+			seedDailyBackoff(a, triedKey("weekly", "2026-W48"), 1, now.Add(time.Hour))
+			_ = a.ov.Update(func(s *overview.State) (bool, error) {
+				s.Weeks["2026-W47"] = &overview.Run{Changed: []string{pid}}
+				s.Months["2026-10"] = &overview.Run{}
+				return true, nil
+			})
+			if !high {
+				a.c.Cfg.WeeklyAt = ""
+			} else {
+				src := &switchPressure{}
+				src.high.Store(true)
+				a.c.Pressure = src
+			}
+			a.tick(context.Background())
+			if len(h.sent) != 1 {
+				t.Fatalf("high=%v reports=%d, want one", high, len(h.sent))
+			}
+		})
 	}
 }
