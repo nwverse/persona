@@ -55,6 +55,8 @@ var errReservedModelRelayMethod = &rpc.Error{
 
 var errModelRelayCrossOriginRedirect = errors.New("model relay: cross-origin redirect blocked")
 
+type modelRelayPeerKey struct{}
+
 // modelRelayHost manages hub-relayed model gateway streams (#52666) terminated on the manager.
 //
 // Protocol choice: HTTP-over-stream. Each remote HTTP/1.1 connection is carried over one model-* streams.Mux byte
@@ -306,6 +308,26 @@ func (m *Machine) onModelRelayDial(ctx context.Context, params json.RawMessage) 
 		return refuse(nodeproto.ModelRelayCodeBadRequest, "Invalid managed provider identifier.")
 	}
 
+	// Capture the current connection peer (preferring the exact peer that delivered this RPC when attached) so we can
+	// verify after reserve() that neither a disconnect/reconnect nor a revocation/shutdown raced with provider resolution.
+	reqPeer, _ := ctx.Value(modelRelayPeerKey{}).(*rpc.Peer)
+	if reqPeer == nil {
+		m.mu.Lock()
+		reqPeer = m.peer
+		m.mu.Unlock()
+	}
+
+	if d.stopping.Load() || m.stopped() {
+		return refuse(nodeproto.ModelRelayCodeUnavailable, "This manager is shutting down.")
+	}
+	if reqPeer != nil {
+		select {
+		case <-reqPeer.Done():
+			return refuse(nodeproto.ModelRelayCodeUnavailable, "The node connection closed before model relay started.")
+		default:
+		}
+	}
+
 	fromResolved := d.machineByID(m.cfg.ID)
 	if fromResolved == nil {
 		fromResolved = m
@@ -366,6 +388,28 @@ func (m *Machine) onModelRelayDial(ctx context.Context, params json.RawMessage) 
 		return refuse(limCode, limMsg)
 	}
 
+	// Register-then-check barrier (mirroring conn.go trackConn): if the machine disconnected, switched peers, was revoked,
+	// or the manager started stopping while ModelRelayResolve/transport setup ran, modelRelayCutMachine/CutAll may have
+	// snapshotted active sessions before reserve() inserted sess. Rechecking after reserve closes that race window cleanly.
+	m.mu.Lock()
+	curPeer := m.peer
+	m.mu.Unlock()
+	peerClosed := false
+	if reqPeer != nil {
+		select {
+		case <-reqPeer.Done():
+			peerClosed = true
+		default:
+		}
+	}
+	if d.stopping.Load() || m.stopped() || d.isMachineRevoked(fromResolved) || d.isMachineRevoked(m) || peerClosed || (reqPeer != nil && curPeer != reqPeer) || (reqPeer == nil && curPeer != nil) {
+		d.modelRelay.closeSession(sess, "machine cut during model relay dial")
+		if d.isMachineRevoked(fromResolved) || d.isMachineRevoked(m) {
+			return refuse(nodeproto.ModelRelayCodeForbidden, "This computer's credential has been revoked.")
+		}
+		return refuse(nodeproto.ModelRelayCodeUnavailable, "The node connection closed before model relay started.")
+	}
+
 	// Build a full-duplex in-memory half-close pipe pair: one side pumped by streams.Mux, the other served by Go's
 	// standard http.Server + httputil.ReverseProxy.
 	muxSide, httpSide := newHalfClosePipe()
@@ -404,7 +448,18 @@ func (m *Machine) onModelRelayDial(ctx context.Context, params json.RawMessage) 
 
 	// Ensure external session cuts (disconnect, revoke, manager shutdown) that cancel streamCtx also unblock
 	// singleConnListener.Accept and close srv so the Serve goroutine always exits promptly.
+	// Also watch reqPeer.Done() so a peer close cannot leave a session open even if detach() has not yet run.
 	stopWatch := context.AfterFunc(streamCtx, closeRelay)
+	if reqPeer != nil {
+		peerDone := reqPeer.Done()
+		go func() {
+			select {
+			case <-peerDone:
+				closeRelay()
+			case <-streamCtx.Done():
+			}
+		}()
+	}
 
 	trackedMuxSide := &modelRelayTrackedConn{
 		HalfCloseConn: muxSide,
@@ -471,10 +526,11 @@ func newModelRelayReverseProxy(targetURL *url.URL, rt http.RoundTripper) http.Ha
 		ModifyResponse: func(resp *http.Response) error {
 			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 				if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
-					resolved, err := resp.Request.URL.Parse(loc)
-					if err != nil || modelRelayOrigin(resolved) != upstreamOrigin || resolved.User != nil {
+					rewritten, ok := rewriteModelRelayLocation(resp.Request.URL, loc, upstreamOrigin, basePath)
+					if !ok {
 						return errModelRelayCrossOriginRedirect
 					}
+					resp.Header.Set("Location", rewritten)
 				}
 			}
 			return nil
@@ -511,6 +567,54 @@ func modelRelayOrigin(u *url.URL) string {
 		host = net.JoinHostPort(host, port)
 	}
 	return scheme + "://" + host
+}
+
+// rewriteModelRelayLocation verifies that a 3xx redirect Location stays within upstreamOrigin and basePath, and rewrites
+// it into a root-relative path inside the relay namespace so the node's loopback proxy can prefix `/mr/<token>` without
+// leaking the upstream's origin or letting a remote client escape the provider's basePath.
+func rewriteModelRelayLocation(reqURL *url.URL, loc, upstreamOrigin, basePath string) (string, bool) {
+	if reqURL == nil {
+		return "", false
+	}
+	resolved, err := reqURL.Parse(loc)
+	if err != nil || modelRelayOrigin(resolved) != upstreamOrigin || resolved.User != nil || resolved.Opaque != "" {
+		return "", false
+	}
+	targetPath := resolved.Path
+	if targetPath == "" {
+		targetPath = "/"
+	}
+	if hasUnsafeDecodedModelPath(targetPath) {
+		return "", false
+	}
+	if resolved.RawPath != "" && hasUnsafeRawModelPath(resolved.RawPath) {
+		return "", false
+	}
+	cleanTarget := path.Clean(targetPath)
+	if strings.HasSuffix(targetPath, "/") && !strings.HasSuffix(cleanTarget, "/") {
+		cleanTarget += "/"
+	}
+	relPath := cleanTarget
+	if basePath != "" && basePath != "/" {
+		normBase := strings.TrimRight(path.Clean(basePath), "/")
+		switch {
+		case cleanTarget == normBase || cleanTarget == normBase+"/":
+			relPath = "/"
+		case strings.HasPrefix(cleanTarget, normBase+"/"):
+			relPath = strings.TrimPrefix(cleanTarget, normBase)
+		default:
+			return "", false
+		}
+	}
+	if relPath == "" {
+		relPath = "/"
+	}
+	out := &url.URL{
+		Path:     relPath,
+		RawQuery: resolved.RawQuery,
+		Fragment: resolved.Fragment,
+	}
+	return out.String(), true
 }
 
 func mergeModelRelayQuery(baseQuery, reqQuery string) string {

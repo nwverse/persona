@@ -44,20 +44,22 @@ func (m *ManagedLaunchers) SetModelRelay(proxy *netdiag.ModelRelayProxy) {
 // applyModelRelay rewrites a RelayViaHub provider to point at this node's local loopback proxy URL
 // (`http://127.0.0.1:<port>/mr/<token>`), updates any gateway BaseURL lines in Env, clears hub-side
 // Proxy, and ensures NO_PROXY includes 127.0.0.1 and localhost so node-local HTTP_PROXY/HTTPS_PROXY
-// cannot hijack loopback relay traffic.
-func (m *ManagedLaunchers) applyModelRelay(l proto.ManagedLauncher) proto.ManagedLauncher {
+// cannot hijack loopback relay traffic. Returns ok=false (fail-closed) when RelayViaHub is true but the
+// local loopback proxy cannot be bound or allocate a token, so the node never falls back to dialing the
+// unrewritten direct/hub-loopback URL.
+func (m *ManagedLaunchers) applyModelRelay(l proto.ManagedLauncher) (proto.ManagedLauncher, bool) {
 	if !l.RelayViaHub {
-		return l
+		return l, true
 	}
 	m.mu.Lock()
 	proxy := m.relay
 	m.mu.Unlock()
 	if proxy == nil {
-		return l
+		return proto.ManagedLauncher{}, false
 	}
 	relayURL := proxy.RouteURL(l.Name)
 	if relayURL == "" {
-		return l
+		return proto.ManagedLauncher{}, false
 	}
 	l.BaseURL = relayURL
 	l.Proxy = ""
@@ -65,7 +67,7 @@ func (m *ManagedLaunchers) applyModelRelay(l proto.ManagedLauncher) proto.Manage
 	if l.Env != "" {
 		l.Env = rewriteRelayEnv(l.Env, relayURL)
 	}
-	return l
+	return l, true
 }
 
 func mergeRelayLoopbackNoProxy(existing string) string {
@@ -104,7 +106,11 @@ func (m *ManagedLaunchers) SetManaged(list []proto.ManagedLauncher) {
 			continue
 		}
 		l.Withheld = false
-		managed[l.Name] = m.applyModelRelay(l)
+		rewritten, ok := m.applyModelRelay(l)
+		if !ok {
+			continue // fail closed: never deliver unrewritten direct/hub-loopback URL when RelayViaHub loopback setup fails
+		}
+		managed[l.Name] = rewritten
 	}
 	infer := buildManagedInferLaunchers(managed)
 	m.mu.Lock()
@@ -122,7 +128,11 @@ func (m *ManagedLaunchers) SetCatalog(list []proto.ManagedLauncher) []string {
 		if l.Kind == "api" && l.API != "" && l.API != "messages" {
 			continue
 		}
-		managed[l.Name] = m.applyModelRelay(l)
+		rewritten, ok := m.applyModelRelay(l)
+		if !ok {
+			continue // fail closed: withhold relayed provider rather than exposing its direct upstream URL
+		}
+		managed[l.Name] = rewritten
 		// A pushed provider is kept ahead of a start. Managed agy providers follow the same on-demand policy as other
 		// runtimes: catalog updates only refresh the in-memory index and rev, and credentials are pulled when a session
 		// or probe uses that channel.
@@ -267,7 +277,11 @@ func (m *ManagedLaunchers) Ensure(ctx context.Context, name string, conn PullCon
 		return fmt.Errorf("fetch the settings of %s: the hub answered for %q", name, f.Name)
 	}
 	f.Withheld, f.Rev = false, l.Rev
-	f = m.applyModelRelay(f)
+	rewritten, ok := m.applyModelRelay(f)
+	if !ok {
+		return fmt.Errorf("hub relay loopback proxy unavailable for %s", name)
+	}
+	f = rewritten
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if c, still := m.byID[name]; still && c.Withheld && c.Rev == l.Rev {

@@ -383,6 +383,8 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 				return m.residentRestartBarrier(ctx, peer, *b.RestartBarrier)
 			}
 			ctx = context.WithValue(ctx, stateLoadConnKey{}, c)
+		} else if method == nodeproto.MethodModelRelayDial {
+			ctx = context.WithValue(ctx, modelRelayPeerKey{}, peer)
 		}
 		return m.onRequest(ctx, method, params)
 	}

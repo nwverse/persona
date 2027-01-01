@@ -200,3 +200,85 @@ func TestManagedLaunchersModelRelayMergesEnvNoProxy(t *testing.T) {
 		t.Fatalf("BOM export\\t no_proxy = %q, want loopback + quoted.example.com", got)
 	}
 }
+
+// Regression test for P3: when a RelayViaHub provider cannot obtain a local loopback proxy URL (nil or closed
+// ModelRelayProxy), ManagedLaunchers must fail closed by withholding the provider instead of delivering its
+// unrewritten direct/hub-loopback BaseURL or gateway env.
+func TestManagedLaunchersModelRelayFailsClosedWhenProxyUnavailable(t *testing.T) {
+	closedProxy := netdiag.NewModelRelayProxy(nil)
+	_ = closedProxy.Close()
+
+	for _, tc := range []struct {
+		name  string
+		proxy *netdiag.ModelRelayProxy
+	}{
+		{"nil_proxy", nil},
+		{"closed_proxy", closedProxy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := machineops.NewManagedLaunchers()
+			m.SetModelRelay(tc.proxy)
+
+			entries := []proto.ManagedLauncher{
+				{
+					Name:        "relayed_hidden",
+					Agent:       "claude",
+					BaseURL:     "http://127.0.0.1:18417",
+					APIKey:      "sk-hidden",
+					Model:       "m1",
+					Env:         "ANTHROPIC_BASE_URL=http://127.0.0.1:18417",
+					RelayViaHub: true,
+				},
+				{
+					Name:        "direct_kept",
+					Agent:       "claude",
+					BaseURL:     "https://gw.example.com",
+					APIKey:      "sk-direct",
+					Model:       "m1",
+					RelayViaHub: false,
+				},
+			}
+
+			m.SetManaged(entries)
+			if _, ok := m.Launcher("relayed_hidden"); ok {
+				t.Fatal("SetManaged must withhold RelayViaHub entry when loopback proxy is unavailable")
+			}
+			if _, ok := m.Launcher("direct_kept"); !ok {
+				t.Fatal("SetManaged must still keep non-relayed providers")
+			}
+
+			withheld := []proto.ManagedLauncher{
+				{
+					Name:        "relayed_catalog",
+					Agent:       "claude",
+					BaseURL:     "http://127.0.0.1:18417",
+					Withheld:    true,
+					Rev:         "r1",
+					Delivery:    proto.DeliveryPush,
+					RelayViaHub: true,
+				},
+				{
+					Name:        "direct_catalog",
+					Agent:       "claude",
+					BaseURL:     "https://gw.example.com",
+					Withheld:    true,
+					Rev:         "r1",
+					Delivery:    proto.DeliveryPush,
+					RelayViaHub: false,
+				},
+			}
+			prefetch := m.SetCatalog(withheld)
+			if _, ok := m.Catalog("relayed_catalog"); ok {
+				t.Fatal("SetCatalog must withhold RelayViaHub entry when loopback proxy is unavailable")
+			}
+			for _, name := range prefetch {
+				if name == "relayed_catalog" {
+					t.Fatal("SetCatalog must not schedule prefetch for withheld RelayViaHub entry")
+				}
+			}
+			if _, ok := m.Catalog("direct_catalog"); !ok {
+				t.Fatal("SetCatalog must still keep non-relayed providers")
+			}
+		})
+	}
+}

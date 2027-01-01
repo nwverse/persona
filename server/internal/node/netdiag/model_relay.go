@@ -267,6 +267,18 @@ func (p *ModelRelayProxy) newRoute(provider, token string) *modelRelayRoute {
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.Out.Host = "hub-model-stream.local"
 		},
+		ModifyResponse: func(resp *http.Response) error {
+			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+				if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
+					rewritten, ok := rewriteNodeModelRelayLocation(prefix, resp.Request.URL, loc)
+					if !ok {
+						return errModelRelayBadRedirect
+					}
+					resp.Header.Set("Location", rewritten)
+				}
+			}
+			return nil
+		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			status := http.StatusBadGateway
 			if errors.Is(err, errModelRelayOffline) {
@@ -283,7 +295,53 @@ func (p *ModelRelayProxy) newRoute(provider, token string) *modelRelayRoute {
 	}
 }
 
-var errModelRelayOffline = errors.New("model relay: manager link is not connected")
+var (
+	errModelRelayOffline     = errors.New("model relay: manager link is not connected")
+	errModelRelayBadRedirect = errors.New("model relay: unsafe redirect location")
+)
+
+// rewriteNodeModelRelayLocation maps a manager-relayed 3xx Location back into this route's `/mr/<token>` loopback
+// prefix so remote clients following redirects stay inside the authenticated hub relay. External origins or unsafe
+// paths are rejected fail-closed.
+func rewriteNodeModelRelayLocation(prefix string, reqURL *url.URL, loc string) (string, bool) {
+	if reqURL == nil {
+		return "", false
+	}
+	parsed, err := url.Parse(loc)
+	if err != nil || parsed.User != nil || parsed.Opaque != "" {
+		return "", false
+	}
+	if parsed.Scheme != "" || parsed.Host != "" {
+		if !strings.EqualFold(parsed.Scheme, reqURL.Scheme) || !strings.EqualFold(parsed.Host, reqURL.Host) {
+			return "", false
+		}
+	}
+	resolved := reqURL.ResolveReference(parsed)
+	targetPath := resolved.Path
+	if targetPath == "" {
+		targetPath = "/"
+	}
+	if hasUnsafeDecodedRelaySubpath(targetPath) {
+		return "", false
+	}
+	if resolved.RawPath != "" && hasUnsafeRawRelaySubpath(resolved.RawPath) {
+		return "", false
+	}
+	cleanTarget := path.Clean(targetPath)
+	if strings.HasSuffix(targetPath, "/") && !strings.HasSuffix(cleanTarget, "/") {
+		cleanTarget += "/"
+	}
+	outPath := prefix + cleanTarget
+	if cleanTarget == "/" {
+		outPath = prefix + "/"
+	}
+	out := &url.URL{
+		Path:     outPath,
+		RawQuery: resolved.RawQuery,
+		Fragment: resolved.Fragment,
+	}
+	return out.String(), true
+}
 
 func (p *ModelRelayProxy) dialStream(ctx context.Context, provider string) (net.Conn, error) {
 	conn := p.conn.Load()

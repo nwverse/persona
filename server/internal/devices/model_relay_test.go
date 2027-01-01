@@ -85,8 +85,15 @@ func (r *modelRelayRig) connect(managerAnnounces bool) {
 	m2nR, m2nW := io.Pipe()
 
 	mgrPeer := rpc.New("mgr", m2nW)
-	mgrPeer.OnRequest = r.machine.onRequest
-	mgrPeer.OnEvent = r.machine.onEvent
+	mgrPeer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		if method == nodeproto.MethodModelRelayDial {
+			ctx = context.WithValue(ctx, modelRelayPeerKey{}, mgrPeer)
+		}
+		return r.machine.onRequest(ctx, method, params)
+	}
+	mgrPeer.OnEvent = func(event string, params json.RawMessage) {
+		r.machine.dispatchPeerEvent(mgrPeer, event, params)
+	}
 
 	nodePeer := rpc.New("node", n2mW)
 	nodeMux := streams.New(nodePeer.Notify)
@@ -457,7 +464,7 @@ func TestModelRelaySecurityBoundaries(t *testing.T) {
 		t.Fatalf("cross-origin redirect status = %d, want 502", resp.StatusCode)
 	}
 
-	// Same-origin 302 stays allowed.
+	// Same-origin 302 stays allowed and rewrites Location into the node's `/mr/<token>` namespace.
 	resp, err = noFollow.Get(base + "/v1/redirect-same")
 	if err != nil {
 		t.Fatal(err)
@@ -465,6 +472,10 @@ func TestModelRelaySecurityBoundaries(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusFound {
 		t.Fatalf("same-origin redirect status = %d, want 302", resp.StatusCode)
+	}
+	wantPrefix := strings.TrimPrefix(base, "http://"+rig.proxy.Addr())
+	if loc := resp.Header.Get("Location"); loc != wantPrefix+"/v1/ok" {
+		t.Fatalf("same-origin redirect Location = %q, want %q", loc, wantPrefix+"/v1/ok")
 	}
 
 	// Path traversal (raw encoded dot-dot / slash) must be rejected with 400.
@@ -563,5 +574,225 @@ func TestModelRelayServeLoopClosesCleanlyWithoutLeak(t *testing.T) {
 				rig.devs.modelRelay.serveCount.Load(), rig.devs.modelRelay.activeCount.Load())
 		case <-tick.C:
 		}
+	}
+}
+
+// Regression test for P2: model-* stream frames must bypass the general per-machine session event queue (like net-*),
+// so a stalled ordinary event callback never delays or disconnects active HTTP/SSE model relay traffic.
+func TestModelRelayBypassesStalledSessionEventQueue(t *testing.T) {
+	t.Setenv(EnvAsyncEventQueue, "1")
+	entered, gate := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"bypass":true}`))
+	}))
+	defer upstream.Close()
+
+	d := New(Options{
+		ModelRelayResolve: func(_ context.Context, _, _ string) (ModelRelayTarget, error) {
+			return NewModelRelayTarget(upstream.URL, "", ""), nil
+		},
+		OnEvent: func(_, event string, _ json.RawMessage) bool {
+			if event == "slow.gate" {
+				close(entered)
+				<-gate
+				return true
+			}
+			return true
+		},
+		Logf: func(string, ...any) {},
+	})
+	d.mu.Lock()
+	rawMachine, _ := json.Marshal(MachineConfig{ID: "remote-q", Name: "Remote Queue", Kind: "link"})
+	d.cfg = devicewire.Config{Machines: []json.RawMessage{rawMachine}}
+	d.got = true
+	m := newMachine(d, MachineConfig{ID: "remote-q", Name: "Remote Queue", Kind: "link"})
+	m.ctx, m.stop = context.WithCancel(context.Background())
+	d.entries = []*Machine{m}
+	d.byID = map[string]*Machine{"remote-q": m}
+	d.mu.Unlock()
+	q := m.ensureEventQueue()
+	t.Cleanup(func() {
+		release()
+		m.stop()
+		_ = q.waitDone(5 * time.Second)
+		d.modelRelayCutAll("test cleanup")
+	})
+
+	proxy := netdiag.NewModelRelayProxy(nil)
+	t.Cleanup(func() { _ = proxy.Close() })
+
+	rig := &modelRelayRig{t: t, devs: d, machine: m, proxy: proxy}
+	rig.connect(true)
+	t.Cleanup(rig.disconnect)
+
+	// Stall the session event queue worker on a slow ordinary event.
+	m.dispatchPeerEvent(nil, "slow.gate", json.RawMessage(`{}`))
+	<-entered
+
+	// Model relay requests must complete immediately despite the stalled session event queue.
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(proxy.RouteURL("claude_gw") + "/v1/messages")
+	if err != nil {
+		t.Fatalf("model relay request blocked by stalled session event queue: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"bypass":true`) {
+		t.Fatalf("unexpected response while queue stalled: status=%d body=%q", resp.StatusCode, string(body))
+	}
+}
+
+// Regression test for P2: same-origin 3xx redirects (both root-relative and absolute same-origin, including upstreams
+// with a non-root basePath) are rewritten back into `/mr/<token>` so remote clients following redirects stay inside the
+// relay, while cross-origin redirects or redirects escaping basePath are blocked with 502.
+func TestModelRelaySameOriginRedirectRewrite(t *testing.T) {
+	var upstreamURL string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/gw/v1/rel-redirect":
+			http.Redirect(w, r, "/gw/v1/final?from=rel", http.StatusFound)
+		case "/gw/v1/abs-redirect":
+			http.Redirect(w, r, upstreamURL+"/gw/v1/final?from=abs", http.StatusTemporaryRedirect)
+		case "/gw/v1/escape-base":
+			http.Redirect(w, r, "/outside/secret", http.StatusFound)
+		case "/gw/v1/final":
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, "reached:%s?%s", r.URL.Path, r.URL.RawQuery)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	upstreamURL = upstream.URL
+
+	rig := newModelRelayRig(t, func(_ context.Context, _, _ string) (ModelRelayTarget, error) {
+		return NewModelRelayTarget(upstream.URL+"/gw", "", ""), nil
+	}, nil)
+	base := rig.proxy.RouteURL("redirect_gw")
+	prefix := strings.TrimPrefix(base, "http://"+rig.proxy.Addr())
+
+	// Auto-following client must complete both root-relative and absolute same-origin 3xx hops inside `/mr/<token>`.
+	var hops []string
+	follow := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+			hops = append(hops, req.URL.String())
+			if req.URL.Host != rig.proxy.Addr() || !strings.HasPrefix(req.URL.Path, prefix+"/") {
+				return fmt.Errorf("redirect escaped relay namespace: %s", req.URL.String())
+			}
+			return nil
+		},
+	}
+
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"/v1/rel-redirect", "reached:/gw/v1/final?from=rel"},
+		{"/v1/abs-redirect", "reached:/gw/v1/final?from=abs"},
+	} {
+		hops = nil
+		resp, err := follow.Get(base + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v (hops=%v)", tc.path, err, hops)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(body) != tc.want {
+			t.Fatalf("GET %s = %d %q, want 200 %q (hops=%v)", tc.path, resp.StatusCode, string(body), tc.want, hops)
+		}
+		if len(hops) != 1 {
+			t.Fatalf("GET %s expected 1 followed hop inside relay, got %v", tc.path, hops)
+		}
+	}
+
+	// Redirect escaping upstream basePath (`/outside/secret`) must be blocked with 502.
+	noFollow := &http.Client{
+		Timeout:       5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := noFollow.Get(base + "/v1/escape-base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("escape-base redirect status = %d, want 502", resp.StatusCode)
+	}
+}
+
+// Regression test for P2: if a machine disconnects or is revoked while onModelRelayDial is resolving its provider,
+// the post-reserve barrier must immediately refuse and close the session with zero leaked active sessions or Serve loops.
+func TestModelRelayDialRacesWithDisconnectAndRevoke(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	for _, mode := range []string{"disconnect", "revoke"} {
+		t.Run(mode, func(t *testing.T) {
+			inResolve := make(chan struct{})
+			resumeResolve := make(chan struct{})
+
+			rig := newModelRelayRig(t, func(_ context.Context, _, _ string) (ModelRelayTarget, error) {
+				close(inResolve)
+				<-resumeResolve
+				return NewModelRelayTarget(upstream.URL, "", ""), nil
+			}, nil)
+
+			rig.machine.mu.Lock()
+			peer := rig.machine.peer
+			rig.machine.mu.Unlock()
+
+			rawDial, _ := json.Marshal(nodeproto.ModelRelayDial{
+				ID:            nodeproto.ModelStreamInitiatorPrefix + "race-1",
+				Provider:      "race_gw",
+				StreamVersion: nodeproto.ModelStreamVersion,
+			})
+			errCh := make(chan error, 1)
+			go func() {
+				ctx := context.WithValue(context.Background(), modelRelayPeerKey{}, peer)
+				_, err := rig.machine.onModelRelayDial(ctx, rawDial)
+				errCh <- err
+			}()
+
+			<-inResolve
+			if mode == "disconnect" {
+				// Simulate detach() running before reserve() inserts the new session.
+				rig.machine.mu.Lock()
+				rig.machine.peer = nil
+				rig.machine.mu.Unlock()
+				rig.devs.modelRelayCutMachine(rig.machine, "machine disconnected")
+			} else {
+				rig.devs.RevokeMachine(devicewire.RevokeMachineRequest{
+					MachineID: "remote-1",
+					Reason:    "test revoke race",
+				})
+			}
+			close(resumeResolve)
+
+			err := <-errCh
+			var re *rpc.Error
+			if !errors.As(err, &re) {
+				t.Fatalf("%s race: expected rpc.Error refusal, got %v", mode, err)
+			}
+			wantCode := string(nodeproto.ModelRelayCodeUnavailable)
+			if mode == "revoke" {
+				wantCode = string(nodeproto.ModelRelayCodeForbidden)
+			}
+			if re.Code != wantCode {
+				t.Fatalf("%s race: code = %q, want %q (err=%v)", mode, re.Code, wantCode, err)
+			}
+			if got := rig.devs.modelRelay.activeCount.Load(); got != 0 {
+				t.Fatalf("%s race: leaked activeCount=%d, want 0", mode, got)
+			}
+			if got := rig.devs.modelRelay.serveCount.Load(); got != 0 {
+				t.Fatalf("%s race: leaked serveCount=%d, want 0", mode, got)
+			}
+		})
 	}
 }
