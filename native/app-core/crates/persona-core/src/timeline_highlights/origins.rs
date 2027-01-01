@@ -209,9 +209,12 @@ impl Block {
                     Provenance::deserialize(serde_json::Value::String(meta.kind)).unwrap_or(Provenance::Unknown),
                 );
             }
+            // A wait wake keeps its manager ID even when an old transcript includes a source
+            // block. Check the original envelope, never quoted text behind an owner marker.
             return injected.or_else(|| {
-                (manager_id(id) && meta.kind == "notice" && meta.title.as_deref() == Some("Inbox"))
-                    .then_some(Provenance::System)
+                (automated_delivery(id, &self.text)
+                    || manager_id(id) && meta.kind == "notice" && meta.title.as_deref() == Some("Inbox"))
+                .then_some(Provenance::System)
             });
         }
         if injected.is_some() {
