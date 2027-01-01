@@ -139,6 +139,9 @@ func (c *conversation) handOverBoundAs(name, kind, task, rest, delegation string
 		}
 		c.mu.Unlock()
 		r := c.newBoundRun(task, delegation, gen)
+		if kind == "" {
+			r.ask = task // an answer is for the one who asked
+		}
 		c.logf("run %s: for %s, in session %d", r.ID, name, sessionNo(gen))
 		switch unprompted := (sendFail{state: runRefused, code: "unprompted", prompt: "unprompted"}); {
 		case !spoken && task != "" && (anyway || soft) && r.task == strings.TrimSpace(task):
@@ -267,7 +270,7 @@ func (t *tracker) notSent(r *voiceRun, f sendFail) {
 	r.Code, r.Message, r.Draft, r.Clearable, r.resendable = f.code, f.reason, f.draft, f.clearable, f.resendable
 	notify := func() {
 		t.set(r, f.state)
-		c.tell(r, plainWords(prompts.RenderVoiceRefused(prompts.VoiceRefused{Lang: string(c.language()), Code: f.prompt, Task: r.task, Reason: f.reason, Plan: f.plan, To: c.target.to(), Resend: f.resendable})), true, false)
+		c.tell(r, plainWords(prompts.RenderVoiceRefused(prompts.VoiceRefused{Lang: string(c.language()), Code: f.prompt, Task: r.task, Reason: f.reason, Plan: f.plan, To: r.to(t), Resend: f.resendable})), true, false)
 	}
 	if !f.resendable && !f.kept {
 		notify()
@@ -351,6 +354,7 @@ func (t *tracker) sendBound(r *voiceRun, opts sendOpts, approval bool) {
 		r.Code, r.Message, r.Draft, r.Clearable, r.resendable = "", "", "", "", false
 		r.State = "" // a resend is sending again
 		t.set(r, runSending)
+		t.redirect(ctx, r)
 		err := t.sendTo(ctx, r, opts)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -367,7 +371,7 @@ func (t *tracker) sendBound(r *voiceRun, opts sendOpts, approval bool) {
 				f.reason, _ = localizeVoiceHubError(c.language(), f.reason)
 			}
 			if f.prompt == "dialog_open" {
-				f.plan = c.cardsWaiting(ctx, proto.IxPlan)
+				f.plan = r.lead == nil && c.cardsWaiting(ctx, proto.IxPlan)
 			}
 			t.notSent(r, f)
 			if f.state == runUnknown {
@@ -548,6 +552,9 @@ func (t *tracker) resume(runs []resumeRun) {
 		r := &voiceRun{task: clipRunes(x.Task, taskMost), Gen: -1, State: x.State}
 		r.Tasks = []string{r.task}
 		r.ID, r.Channel, r.MachineID, r.SessionID = x.ID, "voice", c.target.MachineID, c.target.SessionID
+		if r.lead = c.pl.leads.of(x.ID); r.lead != nil {
+			r.MachineID, r.SessionID = r.lead.at.machine, r.lead.at.session
+		}
 		r.Probe, r.Base = channel.Probe(x.Task), max(0, x.BaseSeq)
 		for _, id := range x.MsgIDs {
 			if id != "" && len(id) <= 64 && len(r.MsgIDs) < resumeMost {
@@ -565,6 +572,11 @@ func (t *tracker) resume(runs []resumeRun) {
 			r.unsent = true
 		case runBlocked: // waiting on something outside: its turns stop on that wait, each waits for its triage
 			r.waitOn, r.FollowContinuations = runBlocked, true
+		}
+		if r.lead == nil && c.target.Kind == "main" && !r.Held {
+			// This program may have restarted since: a run that it does not find here may have gone to a lead
+			// (front_lane.go). It is unknown then, and nobody is asked to say it again.
+			r.unsent = true
 		}
 		c.logf("run %s: handed back by the app (%s)", r.ID, firstNonEmpty(x.State, "no state"))
 		select {

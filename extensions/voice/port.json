@@ -348,10 +348,6 @@
       "dst": "internal/voice/reply_audio_test.go"
     },
     {
-      "src": "server/internal/modules/voice/runs.go",
-      "dst": "internal/voice/runs.go"
-    },
-    {
       "src": "server/internal/modules/voice/session.go",
       "dst": "internal/voice/session.go"
     },
@@ -402,10 +398,6 @@
     {
       "src": "server/internal/modules/voice/status.go",
       "dst": "internal/voice/status.go"
-    },
-    {
-      "src": "server/internal/modules/voice/suspend.go",
-      "dst": "internal/voice/suspend.go"
     },
     {
       "src": "server/internal/modules/voice/suspend_test.go",
@@ -879,7 +871,7 @@
     {
       "src": "server/internal/modules/voice/fakehub_test.go",
       "dst": "internal/voice/fakehub_test.go",
-      "why": "Adds a catch-all route recording unknown requests as 403 (otherRoutes), defines liveRoom for the recordings route, and uses the package's header constant for the voice origin header (the SDK wire package has no such constant); the hub socket, files, live-call and call routes are the built-in's."
+      "why": "Adds a catch-all route recording unknown requests as 403 (otherRoutes), defines liveRoom for the recordings route, and uses the package's header constant for the voice origin header (the SDK wire package has no such constant); the hub socket, files, live-call and call routes are the built-in's. The fake hub answers the front-lane route."
     },
     {
       "src": "server/internal/modules/voice/hub.go",
@@ -914,7 +906,7 @@
     {
       "src": "server/internal/modules/voice/observe.go",
       "dst": "internal/voice/observe.go",
-      "why": "sourceOf names a channel with the fixed rule of channels.go (no GET /api/v1/channels); the channel-name cache is gone."
+      "why": "sourceOf names a channel with the fixed rule of channels.go (no GET /api/v1/channels); the channel-name cache is gone. A run that the front lane gave to a lead is told under the lead's name."
     },
     {
       "src": "server/internal/modules/voice/observe_test.go",
@@ -924,7 +916,7 @@
     {
       "src": "server/internal/modules/voice/plugin.go",
       "dst": "internal/voice/plugin.go",
-      "why": "The SDK program wrapper: initialize builds the plugin from settings, secrets, hub URL/token and locale, the API is served on the hub's socket (503 until initialize), and the extension's context ends every call and job (callContext, endOpenCalls, stopping). The hub link follows /api/v1/ws; calls carry X-Persona-Device for the live-call registry and origin device; archives are written through the hub's file routes (archive.go). No osproc socket, PERSONA_* config or own listener: ext.Main handles the process protocol."
+      "why": "The SDK program wrapper: initialize builds the plugin from settings, secrets, hub URL/token and locale, the API is served on the hub's socket (503 until initialize), and the extension's context ends every call and job (callContext, endOpenCalls, stopping). The hub link follows /api/v1/ws; calls carry X-Persona-Device for the live-call registry and origin device; archives are written through the hub's file routes (archive.go). No osproc socket, PERSONA_* config or own listener: ext.Main handles the process protocol. The plugin keeps which runs went to a lead (front_lane.go)."
     },
     {
       "src": "server/internal/modules/voice/role_header_test.go",
@@ -939,7 +931,7 @@
     {
       "src": "server/internal/modules/voice/send.go",
       "dst": "internal/voice/send.go",
-      "why": "A send a meeting's room refuses with 409 meeting_ended ends the call as not_meeting_room."
+      "why": "A send a meeting's room refuses with 409 meeting_ended ends the call as not_meeting_room. A task of a call bound to the main conversation may go to the lead it belongs to, asked once before the first send (front_lane.go); a resend and a resumed run go where it went."
     },
     {
       "src": "server/internal/modules/voice/session_upstream.go",
@@ -1020,6 +1012,16 @@
       "src": "server/internal/modules/voice/wire.go",
       "dst": "internal/voice/wire.go",
       "why": "The fake dialect's wire is gone; quietContextWire's comment notes none of the package's wires implements it (the built-in's fake dialect did)."
+    },
+    {
+      "src": "server/internal/modules/voice/runs.go",
+      "dst": "internal/voice/runs.go",
+      "why": "A run may go to a lead (front_lane.go): what it is called in the words said of it, and a stop of the bound conversation is not its end."
+    },
+    {
+      "src": "server/internal/modules/voice/suspend.go",
+      "dst": "internal/voice/suspend.go",
+      "why": "A call may rest while a lead works for it (front_lane.go)."
     }
   ],
   "new": [
@@ -1098,6 +1100,14 @@
     {
       "dst": "internal/voice/speech_services_test.go",
       "why": "Endpoint selection, separate credentials and address-change behavior."
+    },
+    {
+      "dst": "internal/voice/front_lane.go",
+      "why": "The shared router (#52331): who takes a task of a call bound to the main conversation. The built-in module does not have it."
+    },
+    {
+      "dst": "internal/voice/front_lane_test.go",
+      "why": "Tests of front_lane.go: one hand-over to one conversation on refusal, doubt, resend and resume."
     }
   ],
   "dropped": [

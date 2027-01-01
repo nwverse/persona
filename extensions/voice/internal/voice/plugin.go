@@ -48,6 +48,7 @@ type Plugin struct {
 	archN  int
 	nonce  string
 	open   sync.Map // *conversation
+	leads  leadRuns // the runs that went to a lead (front_lane.go)
 	// avatarCalls are the calls that negotiated the avatar, by their video socket's token (avatar_stage.go), and
 	// avatarDial opens an avatar session (avatar_livekit.go; tests put a fake in its place).
 	avatarCalls sync.Map // string -> *conversation

@@ -516,12 +516,16 @@ func (c *conversation) flushRing() {
 }
 
 // works: the bound conversation works on something the call waits for (protocol 2): it works (as the tracker last
-// looked at it), or a run of the call's on it waits on its background work (held) or on something outside (blocked).
+// looked at it), or a run of the call's on it waits on its background work (held) or on something outside (blocked), or
+// a lead works on one (front_lane.go).
 func (t *tracker) works() bool {
 	if !t.obs.on {
 		return false
 	}
 	return t.busy || slices.ContainsFunc(t.runs, func(r *voiceRun) bool {
+		if r.lead != nil {
+			return !r.told && !r.waiting
+		}
 		return linkKey{r.MachineID, r.SessionID} == t.obs.key && !r.told && (r.State == runHeld || r.State == runBlocked)
 	})
 }

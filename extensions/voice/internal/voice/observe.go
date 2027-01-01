@@ -328,7 +328,7 @@ func (t *tracker) heartbeat(r *voiceRun, s *proto.Session, now time.Time) {
 	}
 	l := t.c.language()
 	activity := activityIn(l, s.Activity)
-	text := prompts.RenderVoiceProgress(prompts.VoiceProgress{Lang: string(l), To: t.c.target.to(), Do: "working",
+	text := prompts.RenderVoiceProgress(prompts.VoiceProgress{Lang: string(l), To: r.to(t), Do: "working",
 		Activity: activity, Elapsed: channel.Duration(l, now.Sub(from))})
 	t.c.logf("run %s: quiet for %v while it works: a heartbeat (%s)", r.ID, heartbeatAfter, firstNonEmpty(activityKind(s.Activity), "no step known"))
 	t.c.deliver(&sentWords{words: plainWords(text), prio: prioHeartbeat, run: r.ID, expires: time.Now().Add(heartbeatStale)})
@@ -473,7 +473,7 @@ func (t *tracker) waitOutside(r *voiceRun, w *proto.WorkState) {
 	}
 	if key := w.On + "\x00" + wait + "\x00" + agent; r.waitOn != key {
 		r.waitOn = key
-		t.say(r, plainWords(prompts.RenderVoiceProgress(prompts.VoiceProgress{Lang: string(t.c.language()), To: t.c.target.to(),
+		t.say(r, plainWords(prompts.RenderVoiceProgress(prompts.VoiceProgress{Lang: string(t.c.language()), To: r.to(t),
 			Do: "waiting", On: w.On, Wait: wait, Agent: agent})), wait != "" || agent != "")
 	}
 }

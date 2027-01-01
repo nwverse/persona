@@ -549,6 +549,20 @@ type voiceRun struct {
   Exception (#3504): while protocol 1 asks a main-chat question card by voice, every delegation answers that card (4.7); strip leading `回答：` (answer), do not send to main chat.
   #3502: models may copy prefixes with quotes from instructions (`「状态：到哪了」` ("Status: how far along?"), `"Stop: …"`, `「停止」：…` ("Stop: …")), so remove leading quotes / corner quotes and whitespace between prefix and colon before matching; if the utterance started quoted, strip its matching closing quote too.
 
+**To a direction lead** (#52331; the official package only, `extensions/voice/internal/voice/front_lane.go`). In a call bound
+to the main conversation, a task is put to the front lane first (`docs/assistant/assistant.md` "Asked by a call"). When that
+names a lead, the task goes to the lead's conversation as it would in a call bound to it, its run is followed there and the
+fast layer says the result under the lead's name.
+
+- It is asked once, just before the first send. A resend goes where the run went, and a send that ended `unknown` goes to
+  nobody else, since the lead may have it.
+- Anything else than a lead goes to the main conversation: the route is missing (an older hub), refused or late (3 s), or the
+  lead cannot be found. So does every task while the lane is off or the main conversation is idle.
+- Status, stop, answers, cards, meeting calls and calls bound to another conversation are not asked about. "Stop" still
+  stops the main conversation.
+- The package remembers the last 64 runs that went to a lead, for calls that are picked up again. After a restart it does
+  not know them. A run that it cannot find in the main conversation is then `unknown`, and nobody is asked to say it again.
+
 ### 4.5 Context for the fast layer
 
 **Opening**: instructions = `instructions.md` + `target.md`, about 2.5k tokens total; since #33179 about 1k more: the snapshot also has the main conversation's last 6 lines (200 characters each) when the call is bound elsewhere, the open to-dos (10) and the knowledge base's topics (10), read within the same 500 ms (`target.go` `readExtras`). After a result is told the snapshot is read again and told quietly: realtime replaces its instructions (`instructionsUpdater`), pipeline and the fake take `voice/snapshot_refresh` as quiet context, the live dialect gets it with its next commentary (`snapshot_refresh.go`). Connect upstream and fetch snapshot concurrently; wait at most 500 ms for missing snapshot parts, then proceed.
