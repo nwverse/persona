@@ -541,15 +541,9 @@ export function passesToApp(e: KeyEventLike, bindings: Bindings = snapshot, plat
 // Back and Forward use each platform's history chord: ⌘[ / ⌘] on macOS, Alt+← / Alt+→ elsewhere. They are fixed
 // platform gestures rather than rebindable commands (the registry's chords all carry Mod), so they live beside the
 // dispatcher and share its recording, overlay and focus rules. The shell registers their handlers (`nav-back`,
-// `nav-forward`); the arrows' tooltips read the same hint and ARIA spelling.
+// `nav-forward`).
 
 export type NavHistoryDirection = "back" | "forward";
-
-/** The platform chords of the in-app history commands (written as docs and tests spell them). */
-export const NAV_HISTORY_CHORDS: Record<NavHistoryDirection, Record<Platform, string>> = {
-  back: { mac: "Mod+[", other: "Alt+Left" },
-  forward: { mac: "Mod+]", other: "Alt+Right" },
-};
 
 export const navHistoryShortcutId = (dir: NavHistoryDirection): string => (dir === "back" ? "nav-back" : "nav-forward");
 
@@ -565,12 +559,6 @@ export function navHistoryShortcutOfEvent(e: KeyEventLike, platform: Platform = 
   }
   if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return null;
   return key === "Left" ? "back" : key === "Right" ? "forward" : null;
-}
-
-/** The chord as `aria-keyshortcuts` writes it: "Meta+[" on a Mac, "Alt+ArrowLeft" elsewhere. */
-export function navHistoryAriaKeyshortcuts(dir: NavHistoryDirection, platform: Platform = currentPlatform()): string {
-  if (platform === "mac") return `Meta+${dir === "back" ? "[" : "]"}`;
-  return `Alt+${dir === "back" ? "ArrowLeft" : "ArrowRight"}`;
 }
 
 export interface NavDispatchEnv {

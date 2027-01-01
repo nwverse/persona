@@ -240,7 +240,7 @@ func TestEmptySetStartsNothing(t *testing.T) {
 	if n.hostEnabled(proto.EngineHerdr) {
 		t.Error("herdr enabled in the empty set")
 	}
-	if _, err := n.startHerdrServer(context.Background()); err == nil {
+	if _, err := n.Server.StartServer(context.Background(), n.hosts, n.hostEnabled(proto.EngineHerdr)); err == nil {
 		t.Error("herdr started on a machine that does not enable it")
 	}
 }
@@ -519,7 +519,7 @@ func TestOneHostDownLeavesTheOther(t *testing.T) {
 // Pane-less operations follow the default host.
 func TestDefaultHostDecides(t *testing.T) {
 	n, hh, _, _ := setNode(t)
-	if h, _ := n.hostOfKind(""); h != hh {
+	if h, _ := n.browser().HostOfKind("", n.defaultKind); h != hh {
 		t.Errorf("hostOfKind default = %v", h)
 	}
 	if n.defaultEngineName() != "herdr" {

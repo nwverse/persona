@@ -3639,3 +3639,37 @@ items:
         - web/src/views/machines/WorkDirSetting.tsx
         - web/src/views/machines/useWorkDir.ts
         - web/src/views/machines/MachineDetail.tsx
+
+  - id: hub-update-idle-after-backup
+    title: Keep the completed backup visible when a hub update waits again
+    priority: P2
+    kind: sync-fix
+    client_changes:
+      - Keep Waiting for idle active and Backup complete on a live update or a fresh read when the hub reports `waiting_after_backup`.
+    impact: People following an update can tell whether the current update has already saved its snapshot.
+    rollout: The optional flag is absent on older hubs. The last saved receipt can belong to an earlier update.
+    clients:
+      server:
+        status: shipped
+        note: Checks computers before taking a snapshot and reports a later wait in both HTTP and push status.
+      web:
+        status: shipped
+        note: The existing update strip shows completed work independently of the active wait.
+      ios:
+        status: n/a
+        note: Apple shows the current phase and its details without a strip of completed stages.
+      android:
+        status: n/a
+        note: The update screen shows the current state and busy list without a strip of completed stages.
+      harmony:
+        status: n/a
+        note: Settings shows a state label without a strip of completed stages.
+    exit_bar: Every client with the stage strip preserves the completed backup through a second wait and reload.
+    evidence:
+      issues: [52440]
+      paths:
+        - server/internal/hub/updateprogram/pipeline.go
+        - web/src/views/settings/HubUpdatePipeline.tsx
+        - apple/Persona/Views/Settings/HubUpdateViews.swift
+        - android/feature/settings/src/main/kotlin/persona/feature/settings/HubUpdateScreen.kt
+        - harmony/entry/src/main/ets/core/PhoneSettingsNavigation.ts

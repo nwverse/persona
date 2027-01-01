@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -94,7 +95,7 @@ func TestSecretStartThroughScriptsAndShellLaunchers(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 			continue
 		}
-		line := start.Command(n.claudeCommandLine(claudeLaunch{Launcher: name}, "--session-id x", shellQuote), n.launcherConfig().LauncherCommandQ(name, shellQuote), n.bin, shellQuote)
+		line := start.Command(n.claudeCommandLine(termherdr.Launch{Launcher: name}, "--session-id x", shellQuote), n.launcherConfig().LauncherCommandQ(name, shellQuote), n.bin, shellQuote)
 		if !strings.HasPrefix(line, want[0]+ticket+want[1]) {
 			t.Errorf("%s: %s", name, line)
 		}
