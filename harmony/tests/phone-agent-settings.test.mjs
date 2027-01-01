@@ -5,7 +5,8 @@ import test from 'node:test';
 
 registerHooks({
   resolve(specifier,context,next) {
-    if (specifier.endsWith('/core/PhoneSettingsPermissions') || specifier.endsWith('/core/IdleCloseSettings') || specifier.endsWith('/core/AutomationGovernanceGuards') || specifier.endsWith('/core/UnifiedPermissionTier')) {
+    if (specifier.endsWith('/core/PhoneSettingsPermissions') || specifier.endsWith('/core/IdleCloseSettings') || specifier.endsWith('/core/AutomationGovernanceGuards') ||
+        specifier.endsWith('/core/UnifiedPermissionTier') || specifier.endsWith('/core/PermissionPolicy')) {
       return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
     }
     if (context.parentURL?.endsWith('/PhoneAgentSettings.ets') && specifier==='./Wire')
