@@ -86,7 +86,7 @@ func TestReplyRetryAfterARestartIsNotSentAgain(t *testing.T) {
 	if _, err := h.Service.replyInboxAs(ctx, it.ID, "看过了", ""); err != nil {
 		t.Fatal(err)
 	}
-	h.Service.inbox.replies.Delete(it.ID) // what a restart forgets
+	h.Service.inbox.leases.Delete(it.ID) // what a restart forgets
 	if _, err := h.Service.replyInboxAs(ctx, it.ID, "看过了", ""); err != nil || len(c.replies) != 1 {
 		t.Fatalf("the retry after a restart: %v, %v", err, c.replies)
 	}

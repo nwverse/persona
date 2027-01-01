@@ -1,4 +1,5 @@
 import { Wire } from './Wire';
+import { wireForwardBlock as encodeForwardBlock } from '../core/ChatForwardWire.ts';
 import type { EngineSwitchContext } from '../core/EngineSwitch.ts';
 import { engineSwitchOf } from '../core/EngineSwitch.ts';
 
@@ -17,10 +18,7 @@ export function wireContextBody(value: string): string {
 }
 
 export function wireForwardBlock(source: Record<string, Object>, tag: string): string {
-  const value = (key: string): string => Wire.text(source, key);
-  const keys = ['kind', 'title', 'url', 'msg', 'role', 'author', 'chat', 'project', 'machine', 'time'];
-  const attrs = keys.filter(k => k === 'kind' || k === 'title' || !!value(k)).map(k => k + '="' + wireContextAttribute(value(k)) + '"').join(' ');
-  return '<' + tag + ' ' + attrs + '>\n' + wireContextBody(value('text')) + '\n</' + tag + '>';
+  return encodeForwardBlock(source, tag);
 }
 
 export function hasExtensionSlots(features: string[]): boolean {

@@ -35,6 +35,7 @@ pub mod file_types;
 pub mod fold_changes;
 pub mod fold_sources;
 pub mod forward;
+pub mod graph_layout;
 #[rustfmt::skip]
 pub mod ids_wire;
 pub mod inbox;
@@ -46,12 +47,14 @@ pub mod link_routing;
 pub mod look_colors;
 #[cfg(feature = "markdown")]
 pub mod markdown;
+pub mod minutes_wait;
 pub mod model_names;
 pub mod navigation;
 pub mod needs_you;
 pub mod onboarding;
 pub mod permission_title;
 pub mod pref_scope;
+pub mod prompt_cache;
 pub mod recents;
 pub mod reply_language;
 pub mod rewind_edit;

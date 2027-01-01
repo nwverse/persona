@@ -30,12 +30,14 @@ func (h *timelineCacheHost) ViewSettings(context.Context) SettingsView {
 	return NewSettingsView(false, true, "")
 }
 func (h *timelineCacheHost) ConversationEvent(context.Context, string, any) {}
-func (h *timelineCacheHost) TimelineModels() TimelineModels                 { return h }
 func (h *timelineCacheHost) ModelFingerprint(context.Context, string) (string, error) {
 	return h.fp, nil
 }
-func (h *timelineCacheHost) TimelineHistory(context.Context) TimelineHistoryStore {
-	return h.hist
+func (h *timelineCacheHost) newComponent() *Component {
+	return New(h,
+		WithTimelineModels(func() TimelineModels { return h }),
+		WithTimelineHistory(func(context.Context) TimelineHistoryStore { return h.hist }),
+	)
 }
 
 // LogicalTimelinePage serves the fixture's items as one page for tests that adopt a logical conversation.

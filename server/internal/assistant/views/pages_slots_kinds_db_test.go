@@ -43,7 +43,7 @@ func TestPageSlotChartRefresh(t *testing.T) {
 	if _, _, err := database.BindAssistantPageRoutine(ctx, id, "routine", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	service := New(slotHost{host, id})
+	service := (slotHost{host, id}).newComponent()
 	web := &wire.UIContext{UIVersion: 10, Platform: "web"}
 	mustPage(t, service, id, wire.UIRequest{Action: "persona.overview", Values: map[string]string{"overview": "true"}, Context: web})
 

@@ -371,7 +371,7 @@ func pagesTestServiceL5(t *testing.T, also ...func(string, ...any)) (*Component,
 	if len(also) > 0 {
 		h.also = also[0]
 	}
-	return New(h), h, database
+	return New(h, h.routinesOption()), h, database
 }
 
 // setSettingsL5 is setSettings for a component on pagesHostL5.

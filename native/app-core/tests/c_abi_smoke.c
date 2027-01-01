@@ -20,6 +20,7 @@
 // This is Linux host C ABI evidence only, not Swift importer, Apple ABI, NAPI, device or performance evidence.
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
+#include <math.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -4197,8 +4198,124 @@ static void check_rewind_edit(const char *fixtures, const char *manifest_path) {
     expect_empty(project, "rewind_edit", "wrong shape", "{\"operation\":\"eligibility\",\"input\":[]}");
 }
 
+/* JSON has one number type. Compare all fields, allowing e.g. 2 vs 2.0 in slot coordinates
+ * and the binary64 rounding of a dollar difference. Other suites keep exact spelling. */
+static int projection_close(const JValue *got, const JValue *want) {
+    if (!got || !want || got->kind != want->kind || jcount(got) != jcount(want)) return 0;
+    if (want->kind == J_NUMBER) {
+        double a = strtod(got->u.number.text, NULL), b = strtod(want->u.number.text, NULL);
+        return isfinite(a) && isfinite(b) && fabs(a - b) <= 1e-9;
+    }
+    if (want->kind == J_OBJECT) {
+        for (size_t i = 0; i < jcount(want); ++i) {
+            const JMember *member = &want->u.object.members[i];
+            if (!projection_close(jget(got, member->key), member->value)) return 0;
+        }
+        return 1;
+    }
+    if (want->kind == J_ARRAY) {
+        for (size_t i = 0; i < jcount(want); ++i)
+            if (!projection_close(jat(got, i), jat(want, i))) return 0;
+        return 1;
+    }
+    return jequal(got, want);
+}
+
+static JValue *pick_fields(const JValue *source, const char *const keys[]) {
+    JValue *result = jnew(J_OBJECT);
+    for (size_t i = 0; keys[i]; ++i) {
+        const JValue *value = jget(source, keys[i]);
+        if (value && !jset(result, keys[i], jclone(value))) { jfree(result); return NULL; }
+    }
+    return result;
+}
+
+static int replay_publication(const JValue *row, const char *name) {
+    const char *const retained[] = {"hub", NULL};
+    const char *const fields[] = {"mode", "state", "final_done", "end", NULL};
+    JValue *input = pick_fields(row, retained);
+    JValue *want = pick_fields(jget(row, "transcription"), fields);
+    JValue *actual = project_case(persona_core_project_minutes_wait, input);
+    int ok = projection_close(actual, want);
+    if (!ok) fail("minutes_wait", name, "published progress differs");
+    jfree(actual);
+    jfree(want);
+    jfree(input);
+    return ok;
+}
+
+static void check_layout_wait_cache(const char *fixtures, const char *manifest_path) {
+    static const struct {
+        const char *kind, *file, *input, *control;
+        size_t count;
+        Projection project;
+    } suites[] = {
+        {"graph_layout", "graph-layout", "graph", "size", 19, persona_core_project_graph_layout},
+        {"minutes_wait", "minutes-wait", NULL, "line", 17, persona_core_project_minutes_wait},
+        {"prompt_cache", "prompt-cache", "input", "extra_usd", 6, persona_core_project_prompt_cache},
+    };
+    const char *const display[] = {"transcription", "minutes_state", "has_minutes", NULL};
+    JValue *manifest = load_json(manifest_path);
+    if (!manifest || manifest->kind != J_OBJECT || jcount(manifest) != 3) {
+        fail("layout_wait_cache", "manifest", "expected three suites");
+        jfree(manifest);
+        return;
+    }
+    size_t publications = 0;
+    for (size_t s = 0; s < sizeof(suites) / sizeof(suites[0]); ++s) {
+        const char *kind = suites[s].kind;
+        Projection project = suites[s].project;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s/cases.json", fixtures, suites[s].file);
+        JValue *doc = load_json(path);
+        const JValue *cases = jget(doc, "cases"), *names = jget(manifest, kind);
+        long version = 0;
+        if (!jint(jget(doc, "version"), &version) || version != 1 ||
+            !ordered_manifest_matches(cases, names, suites[s].count)) {
+            fail(kind, "manifest", "version, case names or order differ");
+            jfree(doc);
+            continue;
+        }
+        reject_swapped_names(kind, "manifest", cases, names);
+        size_t matched = 0;
+        for (size_t i = 0; i < suites[s].count; ++i) {
+            const JValue *row = jat(cases, i), *want = jget(row, "expected");
+            const char *name = jstr(jat(names, i));
+            JValue *input = suites[s].input ? jclone(jget(row, suites[s].input)) : pick_fields(row, display);
+            JValue *actual = project_case(project, input);
+            if (!projection_close(actual, want)) {
+                fail(kind, name, "complete projection differs");
+            } else {
+                ++matched;
+                JValue *wrong = jclone(want);
+                if (!jset(wrong, suites[s].control, jnumber(-1)) || projection_close(actual, wrong))
+                    fail(kind, name, "changed expectation not detected");
+                jfree(wrong);
+            }
+            jfree(actual);
+            jfree(input);
+            if (!suites[s].input && jget(row, "hub")) publications += replay_publication(row, name);
+        }
+        if (matched != suites[s].count) fail(kind, "cases", "incomplete replay");
+        check_display_errors(project, kind);
+        PersonaCoreBytes bad = project(NULL, 1);
+        if (bad.data || bad.length || bad.capacity) fail(kind, "null", "accepted null with nonzero length");
+        persona_core_bytes_free(bad);
+        printf("c-abi: %s %zu/%zu complete results; swapped manifest rejected\n", kind, matched, suites[s].count);
+        jfree(doc);
+    }
+    if (publications != 10) fail("minutes_wait", "hub", "incomplete publication replay");
+    const char undecided[] = "{\"hub\":{\"mode\":\"\"}}";
+    PersonaCoreBytes view = persona_core_project_minutes_wait((const uint8_t *)undecided, sizeof(undecided) - 1);
+    if (!view.data || view.length != 4 || memcmp(view.data, "null", 4))
+        fail("minutes_wait", "undecided", "expected JSON null, not a failed call");
+    persona_core_bytes_free(view);
+    printf("c-abi: minutes_wait/hub %zu/10 published views\n", publications);
+    jfree(manifest);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 24) {
+    if (argc != 25) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
@@ -4206,6 +4323,7 @@ int main(int argc, char **argv) {
                         "<reply language and look colors manifest> <injected and star manifest> "
                         "<sidebar and usage manifest> <message cases> <message manifest> "
                         "<to-do counts, preference scope and file types manifest> <rewind edit manifest> "
+                        "<graph layout, minutes wait and prompt cache manifest> "
                         "<timeline, wait and onboarding manifest>\n");
         return 2;
     }
@@ -4233,6 +4351,7 @@ int main(int argc, char **argv) {
         "usage-windows/visibility.json", "agent-names/names.json",
         "todo-counts/todo_counts.json", "pref-scope/cases.json",
         "rewind-edit/eligibility.json", "rewind-edit/rewind_points.json", "rewind-edit/branch_view.json",
+        "graph-layout/cases.json", "minutes-wait/cases.json", "prompt-cache/cases.json",
         "timeline-highlights/cases.json", "timeline-highlights/star-seq-cases.json",
         "todo-wait/todo_wait.json", "onboarding/cases.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
@@ -4279,7 +4398,8 @@ int main(int argc, char **argv) {
     check_messages(argv[19], argv[20]);
     check_counts_scope_types(argv[1], argv[21]);
     check_rewind_edit(argv[1], argv[22]);
-    check_timeline_wait_onboarding(argv[1], argv[23]);
+    check_layout_wait_cache(argv[1], argv[23]);
+    check_timeline_wait_onboarding(argv[1], argv[24]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();

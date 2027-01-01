@@ -216,7 +216,7 @@ func seedFailedInboxItem(t *testing.T, st *failingReconcileStore, id, sid string
 		},
 		"handling": map[string]any{
 			"owner":      "ai",
-			"state":      assistant.HandlingFailed,
+			"state":      record.HandlingFailed,
 			"error":      "Upstream model service has no eligible account available (503 no_account)",
 			"machine_id": "server",
 			"session_id": sid,
@@ -578,7 +578,7 @@ func TestServiceInboxRetryCrossEngineSwitchDetachesAndStartsFresh(t *testing.T) 
 			"context": "Original context", "tier": record.TierAction, "last": "m1",
 			"updated_at": now, "arrived_at": now,
 			"handling": map[string]any{
-				"owner": "ai", "state": assistant.HandlingFailed, "error": "Timed out without a suggestion",
+				"owner": "ai", "state": record.HandlingFailed, "error": "Timed out without a suggestion",
 				"machine_id": "server", "session_id": "s-failed-claude", "since": now,
 			},
 			"agent": map[string]any{
@@ -606,7 +606,7 @@ func TestServiceInboxRetryCrossEngineSwitchDetachesAndStartsFresh(t *testing.T) 
 			t.Fatalf("failed item must not be resurrected by cross-engine detach, got %d starts", starts)
 		}
 		it := readStoredInboxItem(t, st, itemID)
-		if it.Handling == nil || it.Handling.State != assistant.HandlingFailed {
+		if it.Handling == nil || it.Handling.State != record.HandlingFailed {
 			t.Fatalf("failed handling state changed: %+v", it.Handling)
 		}
 	})
@@ -865,7 +865,7 @@ func TestServiceInboxUpstreamTurnAndStartFailuresSurfacedInAllLocales(t *testing
 				wantErr := i18n.T(loc.lang, tc.wantKey)
 				waitUntil(t, 5*time.Second, "turn failure settles with localized upstream reason", func() bool {
 					it := readStoredInboxItem(t, st, itemID)
-					return it.Handling != nil && it.Handling.State == assistant.HandlingFailed
+					return it.Handling != nil && it.Handling.State == record.HandlingFailed
 				})
 				it := readStoredInboxItem(t, st, itemID)
 				if it.Handling.Error != wantErr || it.Agent.Error != wantErr {
@@ -935,7 +935,7 @@ func TestServiceInboxUpstreamTurnAndStartFailuresSurfacedInAllLocales(t *testing
 				wantErr := i18n.T(loc.lang, tc.wantKey)
 				waitUntil(t, 5*time.Second, "start failure settles AgentFailed with upstream reason", func() bool {
 					it := readStoredInboxItem(t, st, itemID)
-					return it.Handling != nil && it.Handling.State == assistant.HandlingFailed
+					return it.Handling != nil && it.Handling.State == record.HandlingFailed
 				})
 				it := readStoredInboxItem(t, st, itemID)
 				if it.Handling.Error != wantErr || it.Agent.Error != wantErr {
@@ -1069,7 +1069,7 @@ func TestServiceInboxUpstreamTurnAndStartFailuresSurfacedInAllLocales(t *testing
 		wantErr := i18n.T(i18n.En, "assistant-inbox_agent.start_failed")
 		waitUntil(t, 5*time.Second, "definite local start error settles as start_failed", func() bool {
 			it := readStoredInboxItem(t, st, itemID)
-			return it.Handling != nil && it.Handling.State == assistant.HandlingFailed
+			return it.Handling != nil && it.Handling.State == record.HandlingFailed
 		})
 		it := readStoredInboxItem(t, st, itemID)
 		if it.Handling.Error != wantErr {
@@ -1496,7 +1496,7 @@ func TestServiceInboxStartBackupChainFailoverProgression(t *testing.T) {
 		var failedCount, runningCount int
 		for _, id := range []string{"lark:f-fb:1", "lark:f-fb:2", "lark:f-fb:3"} {
 			it := readStoredInboxItem(t, st, id)
-			if it.Handling != nil && it.Handling.State == assistant.HandlingFailed {
+			if it.Handling != nil && it.Handling.State == record.HandlingFailed {
 				failedCount++
 			}
 			if it.Agent != nil && it.Agent.State == record.AgentRunning && it.Agent.SessionID != "" {

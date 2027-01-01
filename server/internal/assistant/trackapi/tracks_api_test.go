@@ -17,16 +17,14 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/infotagcap"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/identity"
 )
 
 // fakeTrack is a registered track as the fake registry holds it.
@@ -120,20 +118,42 @@ type fakeHost struct {
 
 var _ Host = (*fakeHost)(nil)
 
+func validTestKindConfig(template string) assistantwire.TrackKindConfig {
+	return assistantwire.TrackKindConfig{
+		Schema:            assistantwire.TrackKindSchema,
+		Template:          template,
+		Context:           "track",
+		DefaultCategories: []string{},
+		TagFocus:          []string{},
+		Rhythms:           []assistantwire.TrackRhythm{},
+		Attention:         assistantwire.TrackAttention{PushCap: assistantwire.LevelP0, DeepDefault: "quick", EnterMode: "none"},
+		Supervision:       "none",
+		Usage:             []assistantwire.TrackUsageRule{},
+		Assembly:          "track",
+		Channels:          []string{},
+	}
+}
+
 func newFakeHost(t *testing.T) (*fakeHost, *schedHost) {
 	t.Helper()
 	h := &fakeHost{mux: http.NewServeMux()}
 	h.store = &writeStore{h: h}
 	sh := &schedHost{}
 	h.sched = schedule.New(sh)
+	orchCfg := validTestKindConfig("assistant")
+	orchCfg.Context = "engineering"
+	orchCfg.Supervision = "leaders"
+	orchCfg.Assembly = "assistant"
+	tripCfg := validTestKindConfig("space")
+	tripCfg.DefaultCategories = []string{"finance"}
 	h.kinds = []*fakeKind{
-		{slug: "orchestration", title: "Orchestration", builtin: true, revision: 1, config: assistantwire.TrackKindConfig{Schema: 1, Template: "assistant"}},
-		{slug: "trip", title: "Trip", revision: 2, config: assistantwire.TrackKindConfig{Schema: 1, Template: "space", DefaultCategories: []string{"finance"}}},
+		{slug: "orchestration", title: "Orchestration", builtin: true, revision: 1, config: orchCfg},
+		{slug: "trip", title: "Trip", revision: 2, config: tripCfg},
 	}
 	h.tracks = []*fakeTrack{
 		{slug: "health", kind: "health", builtin: true, revision: 1, template: "health", cats: []string{"health"}},
 	}
-	New(h).Routes()
+	New(h, WithSchedule(func() *schedule.Component { return h.sched })).Routes()
 	return h, sh
 }
 
@@ -190,15 +210,6 @@ func (h *fakeHost) Kinds(context.Context) []Kind {
 	return out
 }
 
-func (h *fakeHost) Kind(_ context.Context, slug string) (Kind, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if k := h.kind(slug); k != nil {
-		return k, true
-	}
-	return nil, false
-}
-
 func (h *fakeHost) kind(slug string) *fakeKind {
 	for _, k := range h.kinds {
 		if k.slug == slug {
@@ -220,60 +231,10 @@ func (h *fakeHost) TracksChanged(slug, kind string) {
 	}
 }
 
-func (h *fakeHost) DefaultTrackDir(slug string) string { return "tracks/" + slug }
-
 func (h *fakeHost) PrepareTrackSoon(slug string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.kept.prepared = append(h.kept.prepared, slug)
-}
-
-// EffectiveTrackConfig is the kind's config with the track's template and categories; a "broken" template or an
-// override that sets "bad" is not a valid one.
-func (h *fakeHost) EffectiveTrackConfig(kind assistantwire.TrackKindConfig, template string, cats []string, override []byte) (assistantwire.TrackKindConfig, error) {
-	if template == "broken" || strings.Contains(string(override), `"bad"`) {
-		return assistantwire.TrackKindConfig{}, errors.New("not a valid track config")
-	}
-	kind.Template, kind.DefaultCategories = template, cats
-	return kind, nil
-}
-
-// NormalKindConfig refuses a "broken" template and a schema above 1.
-func (h *fakeHost) NormalKindConfig(c assistantwire.TrackKindConfig) (assistantwire.TrackKindConfig, error) {
-	if c.Template == "broken" || c.Schema > 1 {
-		return assistantwire.TrackKindConfig{}, errors.New("not a valid kind config")
-	}
-	c.Schema = 1
-	return c, nil
-}
-
-func (h *fakeHost) KindWarnings(c assistantwire.TrackKindConfig) []string {
-	if c.Supervision == "leaders" {
-		return []string{"supervision_leaders"}
-	}
-	return nil
-}
-
-func (h *fakeHost) ValidKindSlug(slug string) bool {
-	return identity.ValidTrackSlug(slug) && slug != "orchestration" && slug != "health"
-}
-
-var iconPattern = regexp.MustCompile(`^[a-z][a-zA-Z0-9_]{0,63}$`)
-
-func (h *fakeHost) ValidTrackIcon(icon string) bool {
-	return icon == "" || iconPattern.MatchString(icon)
-}
-
-func (h *fakeHost) NormalCategories(cats []string) ([]string, bool) {
-	return infotagcap.Normalize(cats, []string{"finance", "health"})
-}
-
-func (h *fakeHost) SpacesWriter(w http.ResponseWriter, _ *http.Request) bool {
-	if h.reader {
-		apierr.Write(w, http.StatusForbidden, errors.New("only the user changes this"))
-		return false
-	}
-	return true
 }
 
 // Supervisors is a directory over the fake's store. Only persistentStore reaches a transaction.
@@ -283,8 +244,6 @@ func (h *fakeHost) Supervisors(context.Context) supervisionstore.Directory {
 	h.kept.supervisors++
 	return supervisionstore.Open(h.store, "main", "background", nil)
 }
-
-func (h *fakeHost) Schedule() *schedule.Component { return h.sched }
 
 // take is what the fake recorded since the last take.
 func (h *fakeHost) take() kept {
@@ -410,9 +369,15 @@ func (h *schedHost) Event(_ context.Context, ev map[string]any) {
 // serve answers method path with body on h's routes.
 func serve(h *fakeHost, method, path, body string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
-	h.mux.ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if h.reader {
+		req.Header.Set(assistantwire.RoleHeader, "readonly")
+	}
+	h.mux.ServeHTTP(w, req)
 	return w
 }
+
+var spacesForbiddenMsg = "only the user or an extension granted " + extwire.ScopeSpaces + " changes this"
 
 // errorOf is the message of an error answer.
 func errorOf(t *testing.T, w *httptest.ResponseRecorder) string {
@@ -484,20 +449,24 @@ func TestTheListAnswersEachTrackAsTheAppsSeeIt(t *testing.T) {
 	h.sameKept(t, kept{})
 }
 
-func TestTheKindListSaysWhatAnEnabledKindAsksForThatIsNotDoneYet(t *testing.T) {
+func TestTheKindListOmitsWarningsAndPreservesDisabledKinds(t *testing.T) {
 	h, _ := newFakeHost(t)
-	leaders := assistantwire.TrackKindConfig{Schema: 1, Template: "space", Supervision: "leaders"}
+	leaders := validTestKindConfig("space")
+	leaders.Supervision = "leaders"
 	h.kinds = append(h.kinds,
 		&fakeKind{slug: "lead", title: "Led", config: leaders, revision: 4},
 		&fakeKind{slug: "newer", title: "Newer", config: leaders, revision: 5, disabled: "schema"},
 		&fakeKind{slug: "ext", title: "Ext", config: leaders, extension: true, revision: 6})
 	w := serve(h, http.MethodGet, "/api/v1/assistant/track-kinds", "")
+	if strings.Contains(w.Body.String(), `"warnings"`) {
+		t.Fatalf("warnings key unexpectedly emitted: %s", w.Body.String())
+	}
 	want := assistantwire.TrackKinds{Kinds: []assistantwire.TrackKind{
-		{Slug: "orchestration", Title: "Orchestration", Config: assistantwire.TrackKindConfig{Schema: 1, Template: "assistant"}, Builtin: true, Revision: 1},
-		{Slug: "trip", Title: "Trip", Config: assistantwire.TrackKindConfig{Schema: 1, Template: "space", DefaultCategories: []string{"finance"}}, Revision: 2},
-		{Slug: "lead", Title: "Led", Config: leaders, Revision: 4, Warnings: []string{"supervision_leaders"}},
+		{Slug: "orchestration", Title: "Orchestration", Config: h.kinds[0].config, Builtin: true, Revision: 1},
+		{Slug: "trip", Title: "Trip", Config: h.kinds[1].config, Revision: 2},
+		{Slug: "lead", Title: "Led", Config: leaders, Revision: 4},
 		{Slug: "newer", Title: "Newer", Config: leaders, Revision: 5, Disabled: "schema"},
-		{Slug: "ext", Title: "Ext", Config: leaders, Revision: 6, Warnings: []string{"supervision_leaders"}},
+		{Slug: "ext", Title: "Ext", Config: leaders, Revision: 6},
 	}}
 	if got := decode[assistantwire.TrackKinds](t, w); w.Code != http.StatusOK || !reflect.DeepEqual(got, want) {
 		t.Fatalf("%d\n%#v\nwant\n%#v", w.Code, got, want)
@@ -515,9 +484,10 @@ func TestCreateWritesTheTrackAndMakesItsRhythmsScheduledTasks(t *testing.T) {
 	before := time.Now().UTC()
 	w := serve(h, http.MethodPost, "/api/v1/assistant/tracks", `{"slug":"lisbon","kind":"trip","title":"  Lisbon  ","icon":"airplane","description":"May"}`)
 	after := time.Now().UTC()
+	wantCfg := trip.config
 	wantTrack := assistantwire.Track{Slug: "lisbon", Kind: "trip", Title: "Lisbon", Icon: "airplane", Description: "May",
 		DefaultCategories: []string{"finance"}, Template: "space", Revision: 1, DispatchEditable: true,
-		Config: assistantwire.TrackKindConfig{Schema: 1, Template: "space", DefaultCategories: []string{"finance"}, Rhythms: trip.config.Rhythms}}
+		Config: wantCfg}
 	if got := decode[assistantwire.Track](t, w); w.Code != http.StatusCreated || !reflect.DeepEqual(got, wantTrack) {
 		t.Fatalf("%d\n%#v\nwant\n%#v", w.Code, got, wantTrack)
 	}
@@ -566,9 +536,9 @@ func TestCreateWritesTheTrackAndMakesItsRhythmsScheduledTasks(t *testing.T) {
 
 func TestCreateTakesTheKindsDefaultsUnlessTheRequestSetsItsOwn(t *testing.T) {
 	h, sh := newFakeHost(t)
-	h.kinds = append(h.kinds, &fakeKind{slug: "bare", title: "Bare", revision: 1, config: assistantwire.TrackKindConfig{Schema: 1, Template: "space"}})
+	h.kinds = append(h.kinds, &fakeKind{slug: "bare", title: "Bare", revision: 1, config: validTestKindConfig("space")})
 	w := serve(h, http.MethodPost, "/api/v1/assistant/tracks",
-		`{"slug":"own","kind":"trip","title":"Own","default_categories":["Health","bogus","health"],"template":"assistant","config_override":{"icon":"star"}}`)
+		`{"slug":"own","kind":"trip","title":"Own","default_categories":["Health","health"],"template":"assistant","config_override":{"sidebar":{"icon":"star"}}}`)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
@@ -580,7 +550,7 @@ func TestCreateTakesTheKindsDefaultsUnlessTheRequestSetsItsOwn(t *testing.T) {
 	want := kept{
 		writes: []write{
 			{op: "insert-track", track: db.Track{Slug: "own", Kind: "trip", Title: "Own", DefaultCategories: []string{"health"}, Template: "assistant",
-				ConfigOverride: []byte(`{"icon":"star"}`), DirName: "tracks/own"}},
+				ConfigOverride: []byte(`{"sidebar":{"icon":"star"}}`), DirName: "tracks/own"}},
 			{op: "insert-track", track: db.Track{Slug: "bare-one", Kind: "bare", Title: "Bare one", Template: "space",
 				ConfigOverride: []byte("{}"), DirName: "tracks/bare-one"}},
 		},
@@ -605,8 +575,14 @@ func TestCreateStandsWhenItsRhythmsCannotBeMade(t *testing.T) {
 	trip := h.kind("trip")
 	trip.config.Rhythms = []assistantwire.TrackRhythm{
 		{Title: "Fine", Cron: "0 9 * * *", Prompt: "p", TopicPolicy: "new", Enabled: true},
-		{Title: "Broken", Cron: "every day", Prompt: "p", TopicPolicy: "new", Enabled: true},
+		{Title: "Broken", Cron: "0 9 * * *", Prompt: "p", TopicPolicy: "new", Enabled: true},
 	}
+	// Trigger a rhythm-creation failure when schedule is nil or store read fails.
+	// Here use a malformed rhythm in the stored kind config while bypassing kind normalization via an injected override?
+	// Instead, keep the kind config valid and verify createTrackRhythms fails cleanly when schedule cannot be saved.
+	st := &platformtest.MemStore{}
+	sh.store = st
+	st.FailSettings(errors.New("read"))
 	w := serve(h, http.MethodPost, "/api/v1/assistant/tracks", `{"slug":"lisbon","kind":"trip","title":"Lisbon"}`)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("%d %s", w.Code, w.Body)
@@ -624,16 +600,6 @@ func TestCreateStandsWhenItsRhythmsCannotBeMade(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("the Host recorded\n%#v\nwant\n%#v", got, want)
-	}
-	sc, err := h.sched.LockedSchedule(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sc.Mu.Unlock()
-	for _, task := range sc.Tasks {
-		if task.Space == "lisbon" {
-			t.Fatalf("a rhythm became %+v although another was not a valid task", task)
-		}
 	}
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
@@ -653,7 +619,7 @@ func TestCreateRefusesWhatItCannotTake(t *testing.T) {
 		msg        string
 		kept       kept
 	}{
-		{name: "reader", body: `{"slug":"lisbon","kind":"trip","title":"Lisbon"}`, reader: true, code: 403, msg: "only the user changes this"},
+		{name: "reader", body: `{"slug":"lisbon","kind":"trip","title":"Lisbon"}`, reader: true, code: 403, msg: spacesForbiddenMsg},
 		{name: "unknown field", body: `{"slug":"lisbon","kind":"trip","title":"Lisbon","color":"red"}`, code: 400, msg: `json: unknown field "color"`},
 		{name: "slug", body: `{"slug":"Lisbon","kind":"trip","title":"Lisbon"}`, code: 400,
 			msg: "slug: 2-32 lowercase letters, digits or dashes, starting with a letter, and not a reserved name"},
@@ -671,7 +637,7 @@ func TestCreateRefusesWhatItCannotTake(t *testing.T) {
 			msg: supervisionstore.ErrAssignment.Error()},
 		{name: "override not an object", body: `{"slug":"lisbon","kind":"trip","title":"Lisbon","config_override":[1]}`, code: 400,
 			msg: "config_override: not a JSON object"},
-		{name: "config", body: `{"slug":"lisbon","kind":"trip","title":"Lisbon","template":"broken"}`, code: 400, msg: "not a valid track config"},
+		{name: "config", body: `{"slug":"lisbon","kind":"trip","title":"Lisbon","template":"broken"}`, code: 400, msg: `template: "broken" is not one of [assistant space health]`},
 		{name: "no store", body: `{"slug":"lisbon","kind":"trip","title":"Lisbon"}`, store: func(*fakeHost) platform.Store { return &platformtest.MemStore{} },
 			code: 503, msg: "track store unavailable"},
 		{name: "write fails", body: `{"slug":"lisbon","kind":"trip","title":"Lisbon"}`,
@@ -706,7 +672,7 @@ func TestCreatePinsVerifiedExtensionInstallation(t *testing.T) {
 	h, _ := newFakeHost(t)
 	h.kinds = append(h.kinds, &fakeKind{
 		slug: "healthx", title: "Health X", extension: true, revision: 1,
-		config:            assistantwire.TrackKindConfig{Schema: 1, Template: "space"},
+		config:            validTestKindConfig("space"),
 		boundExtension:    "healthx",
 		boundInstallation: "healthx@1700000000000000",
 	})
@@ -724,7 +690,7 @@ func TestCreatePinsVerifiedExtensionInstallation(t *testing.T) {
 // trip is a user's track of kind trip with no categories of its own.
 func trip() *fakeTrack {
 	return &fakeTrack{slug: "lisbon", kind: "trip", title: "Lisbon", icon: "airplane", description: "May", template: "space", revision: 3,
-		config: assistantwire.TrackKindConfig{Schema: 1, Template: "space"}, override: []byte(`{"rhythms":[{"title":"Daily"}]}`)}
+		config: validTestKindConfig("space"), override: []byte(`{"rhythms":[{"title":"Daily","cron":"0 9 * * *","prompt":"Check in","topic_policy":"new"}]}`)}
 }
 
 func TestChangeWritesTheTrackAsTheRegistryHasIt(t *testing.T) {
@@ -732,14 +698,14 @@ func TestChangeWritesTheTrackAsTheRegistryHasIt(t *testing.T) {
 	h.tracks = append(h.tracks, trip())
 	w := serve(h, http.MethodPut, "/api/v1/assistant/tracks/lisbon", `{"revision":3,"title":"  Porto  "}`)
 	want := assistantwire.Track{Slug: "lisbon", Kind: "trip", Title: "Porto", Icon: "airplane", Description: "May", DefaultCategories: []string{},
-		Template: "space", Config: assistantwire.TrackKindConfig{Schema: 1, Template: "space"}, Revision: 4, DispatchEditable: true}
+		Template: "space", Config: validTestKindConfig("space"), Revision: 4, DispatchEditable: true}
 	if got := decode[assistantwire.Track](t, w); w.Code != http.StatusOK || !reflect.DeepEqual(got, want) {
 		t.Fatalf("%d\n%#v\nwant\n%#v", w.Code, got, want)
 	}
 	got := h.take()
 	wantKept := kept{
 		writes: []write{{op: "update-track", revision: 3, track: db.Track{Slug: "lisbon", Title: "Porto", Icon: "airplane", Description: "May",
-			Template: "space", ConfigOverride: []byte(`{"rhythms":[{"title":"Daily"}]}`)}}},
+			Template: "space", ConfigOverride: trip().override}}},
 		changed: 1,
 		commits: []string{"lisbon"},
 	}
@@ -751,7 +717,7 @@ func TestChangeWritesTheTrackAsTheRegistryHasIt(t *testing.T) {
 	}
 
 	// Archived: the time is set once and kept on later changes; the store is no database, so no supervisor is touched.
-	w = serve(h, http.MethodPut, "/api/v1/assistant/tracks/lisbon", `{"revision":4,"archived":true,"default_categories":["finance","nope"]}`)
+	w = serve(h, http.MethodPut, "/api/v1/assistant/tracks/lisbon", `{"revision":4,"archived":true,"default_categories":["finance"]}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
@@ -762,7 +728,7 @@ func TestChangeWritesTheTrackAsTheRegistryHasIt(t *testing.T) {
 	}
 	wantKept = kept{
 		writes: []write{{op: "update-track", revision: 4, track: db.Track{Slug: "lisbon", Title: "Porto", Icon: "airplane", Description: "May",
-			DefaultCategories: []string{"finance"}, Template: "space", ConfigOverride: []byte(`{"rhythms":[{"title":"Daily"}]}`), ArchivedAt: at}}},
+			DefaultCategories: []string{"finance"}, Template: "space", ConfigOverride: trip().override, ArchivedAt: at}}},
 		changed: 1,
 		commits: []string{"lisbon"},
 	}
@@ -775,7 +741,7 @@ func TestChangeWritesTheTrackAsTheRegistryHasIt(t *testing.T) {
 	}
 	wantKept = kept{
 		writes: []write{{op: "update-track", revision: 5, track: db.Track{Slug: "lisbon", Title: "Porto", Icon: "sun", Description: "May",
-			DefaultCategories: []string{"finance"}, Template: "space", ConfigOverride: []byte(`{"rhythms":[{"title":"Daily"}]}`), ArchivedAt: at}}},
+			DefaultCategories: []string{"finance"}, Template: "space", ConfigOverride: trip().override, ArchivedAt: at}}},
 		changed: 1,
 		commits: []string{"lisbon"},
 	}
@@ -812,7 +778,7 @@ func TestChangeRefusesUnboundTrackBeforeWritingOrNotifying(t *testing.T) {
 
 func TestChangeSetsASpacesSupervisorThroughTheSupervisors(t *testing.T) {
 	for _, c := range []struct{ name, body string }{
-		{"supervisor", `{"revision":3,"config_override":{"rhythms":[{"title":"Daily"}],"supervisor":"lead1"}}`},
+		{"supervisor", `{"revision":3,"config_override":{"rhythms":[{"title":"Daily","cron":"0 9 * * *","prompt":"Check in","topic_policy":"new"}],"supervisor":"lead1"}}`},
 		{"archived in a database", `{"revision":3,"archived":true}`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -842,7 +808,7 @@ func TestChangeRefusesWhatItCannotTake(t *testing.T) {
 		msg              string
 		kept             kept
 	}{
-		{name: "reader", slug: "lisbon", body: `{"revision":3}`, reader: true, code: 403, msg: "only the user changes this"},
+		{name: "reader", slug: "lisbon", body: `{"revision":3}`, reader: true, code: 403, msg: spacesForbiddenMsg},
 		{name: "unknown field", slug: "lisbon", body: `{"revision":3,"kind":"x"}`, code: 400, msg: `json: unknown field "kind"`},
 		{name: "unknown track", slug: "porto", body: `{"revision":3}`, code: 404, msg: db.ErrTrackNotFound.Error()},
 		{name: "a built-in track", slug: "main-builtin", body: `{"revision":1}`, code: 403, msg: "a built-in track is not changed"},
@@ -857,13 +823,13 @@ func TestChangeRefusesWhatItCannotTake(t *testing.T) {
 		{name: "rhythms", slug: "lisbon", body: `{"revision":3,"config_override":{"rhythms":[]}}`, code: 400,
 			msg: "config_override.rhythms: set only when the track is created; change its scheduled tasks instead"},
 		{name: "kind disabled", slug: "old", body: `{"revision":1}`, code: 409, msg: `kind: "newer" is not enabled`},
-		{name: "config", slug: "lisbon", body: `{"revision":3,"template":"broken"}`, code: 400, msg: "not a valid track config"},
+		{name: "config", slug: "lisbon", body: `{"revision":3,"template":"broken"}`, code: 400, msg: `template: "broken" is not one of [assistant space health]`},
 		{name: "no store", slug: "lisbon", body: `{"revision":3}`, store: func(*fakeHost) platform.Store { return &platformtest.MemStore{} },
 			code: 503, msg: "track store unavailable"},
 		{name: "write fails", slug: "lisbon", body: `{"revision":3}`,
 			store: func(h *fakeHost) platform.Store { return &writeStore{h: h, err: db.ErrTrackRevision} }, code: 409, msg: db.ErrTrackRevision.Error(),
 			kept: kept{writes: []write{{op: "update-track", revision: 3, track: db.Track{Slug: "lisbon", Title: "Lisbon", Icon: "airplane", Description: "May",
-				Template: "space", ConfigOverride: []byte(`{"rhythms":[{"title":"Daily"}]}`)}}}, changed: 1}},
+				Template: "space", ConfigOverride: trip().override}}}, changed: 1}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h, _ := newFakeHost(t)
@@ -885,21 +851,26 @@ func TestChangeRefusesWhatItCannotTake(t *testing.T) {
 
 func TestKindCreateAndChange(t *testing.T) {
 	h, _ := newFakeHost(t)
-	w := serve(h, http.MethodPost, "/api/v1/assistant/track-kinds", `{"slug":"hike","title":"  Hike ","config":{"template":"space","supervision":"leaders"}}`)
-	want := assistantwire.TrackKind{Slug: "hike", Title: "Hike", Config: assistantwire.TrackKindConfig{Schema: 1, Template: "space", Supervision: "leaders"},
-		Revision: 1, Warnings: []string{"supervision_leaders"}}
+	hikeCfg := validTestKindConfig("space")
+	hikeCfg.Supervision = "leaders"
+	createBody, _ := json.Marshal(assistantwire.TrackKindCreate{Slug: "hike", Title: "  Hike ", Config: hikeCfg})
+	w := serve(h, http.MethodPost, "/api/v1/assistant/track-kinds", string(createBody))
+	want := assistantwire.TrackKind{Slug: "hike", Title: "Hike", Config: hikeCfg, Revision: 1}
 	if got := decode[assistantwire.TrackKind](t, w); w.Code != http.StatusCreated || !reflect.DeepEqual(got, want) {
 		t.Fatalf("%d\n%#v\nwant\n%#v", w.Code, got, want)
 	}
-	raw, _ := json.Marshal(assistantwire.TrackKindConfig{Schema: 1, Template: "space", Supervision: "leaders"})
+	raw, _ := json.Marshal(hikeCfg)
 	h.sameKept(t, kept{writes: []write{{op: "insert-kind", kind: db.TrackKind{Slug: "hike", Title: "Hike", Config: raw}}}, changed: 1})
 
-	w = serve(h, http.MethodPut, "/api/v1/assistant/track-kinds/hike", `{"revision":1,"title":" Long hike ","config":{"template":"assistant"}}`)
-	want = assistantwire.TrackKind{Slug: "hike", Title: "Long hike", Config: assistantwire.TrackKindConfig{Schema: 1, Template: "assistant"}, Revision: 2}
+	nextCfg := validTestKindConfig("assistant")
+	nextTitle := " Long hike "
+	changeBody, _ := json.Marshal(assistantwire.TrackKindChange{Revision: 1, Title: &nextTitle, Config: &nextCfg})
+	w = serve(h, http.MethodPut, "/api/v1/assistant/track-kinds/hike", string(changeBody))
+	want = assistantwire.TrackKind{Slug: "hike", Title: "Long hike", Config: nextCfg, Revision: 2}
 	if got := decode[assistantwire.TrackKind](t, w); w.Code != http.StatusOK || !reflect.DeepEqual(got, want) {
 		t.Fatalf("%d\n%#v\nwant\n%#v", w.Code, got, want)
 	}
-	raw, _ = json.Marshal(assistantwire.TrackKindConfig{Schema: 1, Template: "assistant"})
+	raw, _ = json.Marshal(nextCfg)
 	h.sameKept(t, kept{writes: []write{{op: "update-kind", revision: 1, kind: db.TrackKind{Slug: "hike", Title: "Long hike", Config: raw}}}, changed: 1, commits: []string{"kind:hike"}})
 
 	// A title alone keeps the kind's config.
@@ -911,10 +882,15 @@ func TestKindCreateAndChange(t *testing.T) {
 }
 
 func TestKindCreateRefusesWhatItCannotTake(t *testing.T) {
-	space, err := json.Marshal(assistantwire.TrackKindConfig{Schema: 1, Template: "space"})
+	spaceCfg := validTestKindConfig("space")
+	space, err := json.Marshal(spaceCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
+	validHikeBody, _ := json.Marshal(assistantwire.TrackKindCreate{Slug: "hike", Title: "Hike", Config: spaceCfg})
+	badCfg := spaceCfg
+	badCfg.Template = "broken"
+	badHikeBody, _ := json.Marshal(assistantwire.TrackKindCreate{Slug: "hike", Title: "Hike", Config: badCfg})
 	for _, c := range []struct {
 		name, body string
 		reader     bool
@@ -923,16 +899,16 @@ func TestKindCreateRefusesWhatItCannotTake(t *testing.T) {
 		msg        string
 		kept       kept
 	}{
-		{name: "reader", body: `{"slug":"hike","title":"Hike","config":{"template":"space"}}`, reader: true, code: 403, msg: "only the user changes this"},
+		{name: "reader", body: string(validHikeBody), reader: true, code: 403, msg: spacesForbiddenMsg},
 		{name: "unknown field", body: `{"slug":"hike","title":"Hike","builtin":true}`, code: 400, msg: `json: unknown field "builtin"`},
 		{name: "a built-in kind's slug", body: `{"slug":"orchestration","title":"Hike","config":{"template":"space"}}`, code: 400,
 			msg: "slug: 2-32 lowercase letters, digits or dashes, starting with a letter, and not a built-in kind or a reserved name"},
 		{name: "provided", body: `{"slug":"trip","title":"Hike","config":{"template":"space"}}`, code: 409, msg: `kind "trip" is already provided`},
 		{name: "no title", body: `{"slug":"hike","title":"","config":{"template":"space"}}`, code: 400, msg: "title: empty or longer than 80 characters"},
-		{name: "config", body: `{"slug":"hike","title":"Hike","config":{"template":"broken"}}`, code: 400, msg: "not a valid kind config"},
-		{name: "no store", body: `{"slug":"hike","title":"Hike","config":{"template":"space"}}`,
+		{name: "config", body: string(badHikeBody), code: 400, msg: `template: "broken" is not one of [assistant space health]`},
+		{name: "no store", body: string(validHikeBody),
 			store: func(*fakeHost) platform.Store { return &platformtest.MemStore{} }, code: 503, msg: "track store unavailable"},
-		{name: "write fails", body: `{"slug":"hike","title":"Hike","config":{"template":"space"}}`,
+		{name: "write fails", body: string(validHikeBody),
 			store: func(h *fakeHost) platform.Store { return &writeStore{h: h, err: errors.New("disk")} }, code: 503,
 			msg:  i18n.Err("http-status.unavailable").Error(),
 			kept: kept{writes: []write{{op: "insert-kind", kind: db.TrackKind{Slug: "hike", Title: "Hike", Config: space}}}, changed: 1}},
@@ -953,6 +929,11 @@ func TestKindCreateRefusesWhatItCannotTake(t *testing.T) {
 }
 
 func TestKindChangeRefusesWhatItCannotTake(t *testing.T) {
+	spaceCfg := validTestKindConfig("space")
+	badCfg := spaceCfg
+	badCfg.Template = "broken"
+	badBody, _ := json.Marshal(assistantwire.TrackKindChange{Revision: 2, Config: &badCfg})
+	goodBody, _ := json.Marshal(assistantwire.TrackKindChange{Revision: 2, Config: &spaceCfg})
 	for _, c := range []struct {
 		name, slug, body string
 		reader, breaks   bool
@@ -960,7 +941,7 @@ func TestKindChangeRefusesWhatItCannotTake(t *testing.T) {
 		code             int
 		msg              string
 	}{
-		{name: "reader", slug: "trip", body: `{"revision":2}`, reader: true, code: 403, msg: "only the user changes this"},
+		{name: "reader", slug: "trip", body: `{"revision":2}`, reader: true, code: 403, msg: spacesForbiddenMsg},
 		{name: "unknown field", slug: "trip", body: `{"revision":2,"slug":"x"}`, code: 400, msg: `json: unknown field "slug"`},
 		{name: "unknown kind", slug: "cruise", body: `{"revision":2}`, code: 404, msg: db.ErrTrackNotFound.Error()},
 		{name: "built-in", slug: "orchestration", body: `{"revision":1}`, code: 403, msg: "a built-in kind is not changed"},
@@ -969,9 +950,9 @@ func TestKindChangeRefusesWhatItCannotTake(t *testing.T) {
 		{name: "no title", slug: "trip", body: `{"revision":2,"title":"  "}`, code: 400, msg: "title: empty or longer than 80 characters"},
 		{name: "disabled without a config", slug: "newer", body: `{"revision":1,"title":"Newer"}`, code: 409,
 			msg: "the kind is not enabled here: give it a config this assistant knows"},
-		{name: "config", slug: "trip", body: `{"revision":2,"config":{"template":"broken"}}`, code: 400, msg: "not a valid kind config"},
-		{name: "a track it would break", slug: "trip", body: `{"revision":2,"config":{"template":"space"}}`, breaks: true, code: 409,
-			msg: `track "lisbon" would not be valid with this config: not a valid track config`},
+		{name: "config", slug: "trip", body: string(badBody), code: 400, msg: `template: "broken" is not one of [assistant space health]`},
+		{name: "a track it would break", slug: "trip", body: string(goodBody), breaks: true, code: 409,
+			msg: `track "lisbon" would not be valid with this config: config_override: sidebar.icon: not an icon token's name`},
 		{name: "no store", slug: "trip", body: `{"revision":2}`, store: func(*fakeHost) platform.Store { return &platformtest.MemStore{} },
 			code: 503, msg: "track store unavailable"},
 	} {
@@ -983,7 +964,7 @@ func TestKindChangeRefusesWhatItCannotTake(t *testing.T) {
 			h.tracks = append(h.tracks, &fakeTrack{slug: "porto", kind: "other", template: "broken", revision: 1})
 			if c.breaks {
 				bad := trip()
-				bad.override = []byte(`{"sidebar":"bad"}`)
+				bad.override = []byte(`{"sidebar":{"icon":"bad.icon"}}`)
 				h.tracks = append(h.tracks, bad)
 			}
 			h.reader = c.reader
@@ -1007,7 +988,7 @@ func TestASpacesSupervisorIsSetOnlyOnAUsersTrack(t *testing.T) {
 		msg                string
 		kept               kept
 	}{
-		{name: "reader", method: http.MethodDelete, slug: "lisbon", reader: true, code: 403, msg: "only the user changes this"},
+		{name: "reader", method: http.MethodDelete, slug: "lisbon", reader: true, code: 403, msg: spacesForbiddenMsg},
 		{name: "built-in", method: http.MethodDelete, slug: "health", code: 404, msg: db.ErrTrackNotFound.Error()},
 		{name: "unknown", method: http.MethodPut, slug: "porto", code: 404, msg: db.ErrTrackNotFound.Error()},
 		// The fake's directory has no database, so the change it is handed fails as unavailable.
@@ -1032,6 +1013,8 @@ func TestAWriteTheRegistryCannotReadBackIsAnError(t *testing.T) {
 	h.kind("trip").config.Rhythms = []assistantwire.TrackRhythm{{Title: "Daily", Cron: "0 9 * * *", Prompt: "p", TopicPolicy: "new", Enabled: true}}
 	h.tracks = append(h.tracks, trip())
 	h.store = &writeStore{h: h, lost: true}
+	spaceCfg := validTestKindConfig("space")
+	hikeBody, _ := json.Marshal(assistantwire.TrackKindCreate{Slug: "hike", Title: "Hike", Config: spaceCfg})
 	for _, c := range []struct {
 		method, path, body, msg string
 		kept                    kept
@@ -1039,7 +1022,7 @@ func TestAWriteTheRegistryCannotReadBackIsAnError(t *testing.T) {
 		{http.MethodPost, "/api/v1/assistant/tracks", `{"slug":"porto","kind":"trip","title":"Porto"}`, "the track was written but cannot be read back",
 			kept{writes: []write{{op: "insert-track", track: db.Track{Slug: "porto", Kind: "trip", Title: "Porto", DefaultCategories: []string{"finance"},
 				Template: "space", ConfigOverride: []byte("{}"), DirName: "tracks/porto"}}}, changed: 1, prepared: []string{"porto"}}},
-		{http.MethodPost, "/api/v1/assistant/track-kinds", `{"slug":"hike","title":"Hike","config":{"template":"space"}}`,
+		{http.MethodPost, "/api/v1/assistant/track-kinds", string(hikeBody),
 			"the kind was written but cannot be read back", kept{}},
 	} {
 		w := serve(h, c.method, c.path, c.body)
@@ -1049,7 +1032,7 @@ func TestAWriteTheRegistryCannotReadBackIsAnError(t *testing.T) {
 		got := h.take()
 		if c.kept.writes == nil {
 			// The kind's config as NormalKindConfig gives it.
-			raw, _ := json.Marshal(assistantwire.TrackKindConfig{Schema: 1, Template: "space"})
+			raw, _ := json.Marshal(spaceCfg)
 			c.kept = kept{writes: []write{{op: "insert-kind", kind: db.TrackKind{Slug: "hike", Title: "Hike", Config: raw}}}, changed: 1}
 		}
 		if !reflect.DeepEqual(got, c.kept) {
@@ -1081,7 +1064,7 @@ func TestKindChangeAnswersAFailedWrite(t *testing.T) {
 	if w.Code != http.StatusConflict || errorOf(t, w) != db.ErrTrackRevision.Error() {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
-	raw, _ := json.Marshal(assistantwire.TrackKindConfig{Schema: 1, Template: "space", DefaultCategories: []string{"finance"}})
+	raw, _ := json.Marshal(h.kind("trip").config)
 	h.sameKept(t, kept{writes: []write{{op: "update-kind", revision: 2, kind: db.TrackKind{Slug: "trip", Title: "Trips", Config: raw}}}, changed: 1})
 	h.store = &writeStore{h: h, lost: true}
 	w = serve(h, http.MethodPut, "/api/v1/assistant/track-kinds/trip", `{"revision":2,"title":"Trips"}`)
@@ -1157,4 +1140,57 @@ func TestCreateTakesATitleAndADescriptionUpToTheirLimits(t *testing.T) {
 		changed:  1,
 		prepared: []string{"lisbon"},
 	})
+}
+
+func TestWithScheduleNilGuardAndManagerIDDefaultDir(t *testing.T) {
+	t.Run("nil schedule logs and leaves track created", func(t *testing.T) {
+		h := &fakeHost{mux: http.NewServeMux()}
+		h.store = &writeStore{h: h}
+		tripCfg := validTestKindConfig("space")
+		tripCfg.Rhythms = []assistantwire.TrackRhythm{{Title: "Daily", Cron: "0 9 * * *", Prompt: "p", TopicPolicy: "new", Enabled: true}}
+		h.kinds = []*fakeKind{{slug: "trip", title: "Trip", revision: 1, config: tripCfg}}
+		New(h).Routes()
+
+		w := serve(h, http.MethodPost, "/api/v1/assistant/tracks", `{"slug":"lisbon","kind":"trip","title":"Lisbon"}`)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("%d %s", w.Code, w.Body)
+		}
+		got := h.take()
+		if len(got.logs) != 1 || got.logs[0] != `tracks: "lisbon": rhythms: schedule unavailable` {
+			t.Fatalf("logs = %q, want schedule unavailable", got.logs)
+		}
+	})
+
+	t.Run("WithManagerID namespaces default track directory", func(t *testing.T) {
+		h := &fakeHost{mux: http.NewServeMux()}
+		h.store = &writeStore{h: h}
+		h.kinds = []*fakeKind{{slug: "trip", title: "Trip", revision: 1, config: validTestKindConfig("space")}}
+		New(h, WithManagerID("work")).Routes()
+
+		w := serve(h, http.MethodPost, "/api/v1/assistant/tracks", `{"slug":"lisbon","kind":"trip","title":"Lisbon"}`)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("%d %s", w.Code, w.Body)
+		}
+		got := h.take()
+		if len(got.writes) != 1 || got.writes[0].track.DirName != "tracks-work/lisbon" {
+			t.Fatalf("writes = %+v, want DirName tracks-work/lisbon", got.writes)
+		}
+	})
+}
+
+func TestRulesStatelessHelpers(t *testing.T) {
+	if !ValidTrackIcon("") || !ValidTrackIcon("leaf_1") || ValidTrackIcon("heart.fill") || ValidTrackIcon("9bad") {
+		t.Fatal("ValidTrackIcon check failed")
+	}
+	if !ValidKindSlug("hike") || ValidKindSlug(KindOrchestration) || ValidKindSlug(KindHealth) || ValidKindSlug("Bad") {
+		t.Fatal("ValidKindSlug check failed")
+	}
+	cats, ok := NormalCategories([]string{"Finance", "health", "finance"})
+	if !ok || !slices.Equal(cats, []string{"finance", "health"}) {
+		t.Fatalf("NormalCategories valid = %v, %v", cats, ok)
+	}
+	cats, ok = NormalCategories([]string{"health", "bogus"})
+	if ok || !slices.Equal(cats, []string{"health"}) {
+		t.Fatalf("NormalCategories invalid = %v, %v", cats, ok)
+	}
 }

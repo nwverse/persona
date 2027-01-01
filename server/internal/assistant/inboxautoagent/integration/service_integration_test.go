@@ -627,10 +627,10 @@ func TestServiceAutoStartImmediateNonBlockingAndCompletionNotify(t *testing.T) {
 	var sawAutoConfirmed, sawAgentChain bool
 	for _, rawEntry := range item["chain"].([]any) {
 		e, _ := rawEntry.(map[string]any)
-		if e["kind"] == assistant.ChainConfirmed && e["via"] == record.ViaAssistant {
+		if e["kind"] == record.ChainConfirmed && e["via"] == record.ViaAssistant {
 			sawAutoConfirmed = true
 		}
-		if e["kind"] == assistant.ChainAgent {
+		if e["kind"] == record.ChainAgent {
 			sawAgentChain = true
 			if txt, _ := e["text"].(string); strings.Contains(txt, "NEVER send external") {
 				t.Fatalf("chain agent title leaked guardrail text: %q", txt)
@@ -762,7 +762,7 @@ func TestServiceAutoStartDelayWindowUserInterventionAndRestartRecovery(t *testin
 			row["suggest_seq"] = 1
 			row["suggestion"] = map[string]any{
 				"version":       1,
-				"kind":          assistant.SuggestAgent,
+				"kind":          record.SuggestAgent,
 				"text":          "Prepare summary",
 				"at":            past.Add(-time.Minute),
 				"auto_start_at": past,
@@ -794,7 +794,7 @@ func TestServiceAutoStartDelayWindowUserInterventionAndRestartRecovery(t *testin
 			row["suggest_seq"] = 1
 			row["suggestion"] = map[string]any{
 				"version":       1,
-				"kind":          assistant.SuggestAgent,
+				"kind":          record.SuggestAgent,
 				"text":          "Recover overdue task after restart",
 				"at":            past.Add(-5 * time.Minute),
 				"auto_start_at": past,
@@ -826,7 +826,7 @@ func TestServiceAutoStartDelayWindowUserInterventionAndRestartRecovery(t *testin
 			row["suggest_seq"] = 1
 			row["suggestion"] = map[string]any{
 				"version":       1,
-				"kind":          assistant.SuggestAgent,
+				"kind":          record.SuggestAgent,
 				"text":          "Should not run after user closes item",
 				"at":            past.Add(-5 * time.Minute),
 				"auto_start_at": past,
@@ -953,7 +953,7 @@ func TestServiceAutoStartDelayWindowUserInterventionAndRestartRecovery(t *testin
 				}
 				row["suggestion"] = map[string]any{
 					"version":       1,
-					"kind":          assistant.SuggestAgent,
+					"kind":          record.SuggestAgent,
 					"text":          "Task " + id,
 					"at":            due.Add(-time.Minute),
 					"auto_start_at": due,
@@ -996,7 +996,7 @@ func TestServiceAutoStartDoubleAuthAndFailureNotifications(t *testing.T) {
 			row["suggest_seq"] = 1
 			row["suggestion"] = map[string]any{
 				"version":       1,
-				"kind":          assistant.SuggestAgent,
+				"kind":          record.SuggestAgent,
 				"text":          "Must be blocked by visibility",
 				"at":            past.Add(-5 * time.Minute),
 				"auto_start_at": past,
@@ -1029,7 +1029,7 @@ func TestServiceAutoStartDoubleAuthAndFailureNotifications(t *testing.T) {
 			row["suggest_seq"] = 1
 			row["suggestion"] = map[string]any{
 				"version":       1,
-				"kind":          assistant.SuggestAgent,
+				"kind":          record.SuggestAgent,
 				"text":          "Trigger failing start",
 				"at":            past.Add(-5 * time.Minute),
 				"auto_start_at": past,

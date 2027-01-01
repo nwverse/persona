@@ -838,6 +838,17 @@ A result ending in `Output:` and a newline after a timestamp header is empty to 
 before removing that header leaves the word `Output:` in the older HarmonyOS decision reader. Pass the original
 bytes to each reader and pin both results for question and plan tools. Trimming in the test adapter hides the difference.
 
+For old supervision messages compare both the raw transcript and the hub-annotated items. The raw classifier can
+recover the source without recovering the user level. `transcripttext.Project` preserves both, so a decision-only
+round marked for the owner survives on the client.
+
+## Compare slot and time values as numbers, not JSON spellings (#52893)
+
+The reference can write a depth as `2` and the same coordinate as `2.0`. Compare numeric leaves within the
+fixture tolerance while still checking key sets, array order and types. Check rounding thresholds separately:
+`119.99999999999999` seconds can become `120` in a default JSON decoder. Parse the original number in the
+projection and feed the published JSON straight into the display reader to catch a one-minute jump.
+
 ## Stream a large projection batch into Node (#52648)
 
 A Rust test can fill the stdin pipe while sending thousands of JSON cases. On Node 24 the synchronous

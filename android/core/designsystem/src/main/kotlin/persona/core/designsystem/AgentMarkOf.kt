@@ -60,7 +60,7 @@ val Session.agentMark: AgentMarkSpec?
         driver?.let { descriptor ->
             return agentMarkForDriver(descriptor, fallbackName = agentLabel, surface = surface, hostingEngine = engine)
         }
-        return when {
+        val mark = when {
             isCodex -> AgentMarkSpec(AgentMarkKind.Codex, "Codex", surface, engine)
             isTraeCliId(agent) -> AgentMarkSpec(AgentMarkKind.Trae, agentLabel, surface, engine)
             agent.equals("trae", ignoreCase = true) -> AgentMarkSpec(AgentMarkKind.Trae, "TRAE", surface, engine)
@@ -72,13 +72,15 @@ val Session.agentMark: AgentMarkSpec?
                 } else {
                     val vendor = resolveModelVendorMark(model)
                     if (vendor != null) {
-                        AgentMarkSpec(vendor.first, vendor.second, surface, engine)
+                        return AgentMarkSpec(vendor.first, vendor.second, surface, engine)
                     } else {
                         AgentMarkSpec(null, agentLabel, surface, engine)
                     }
                 }
             }
         }
+        if (observeDesignDecisions) observeSessionName(this, mark)
+        return mark
     }
 
 /**

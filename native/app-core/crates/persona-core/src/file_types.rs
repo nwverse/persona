@@ -31,10 +31,21 @@ fn sync_every(head: &[u8], offset: usize, size: usize) -> bool {
 }
 
 pub fn script_or_stream(head: &[u8]) -> FileType {
-    if !head.contains(&0) {
+    // A block of nonzero ASCII needs neither a NUL search nor UTF-8 decoding.
+    // The non-short-circuit fold lets the compiler check a block in parallel.
+    // The first other block starts on a character boundary; sync offsets, on
+    // the other hand, must always be relative to the original probe.
+    let mut rest = head;
+    while let Some((block, next)) = rest.split_first_chunk::<64>() {
+        if !block.iter().fold(true, |ascii, &b| ascii & (1..=0x7f).contains(&b)) {
+            break;
+        }
+        rest = next;
+    }
+    if !rest.contains(&0) {
         // Only an incomplete *valid* final code point has no error length. Surrogate,
         // overlong and out-of-range prefixes already have a definite invalid byte.
-        return match str::from_utf8(head) {
+        return match str::from_utf8(rest) {
             Ok(_) => FileType::TypeScript,
             Err(err) if err.error_len().is_none() => FileType::TypeScript,
             Err(_) => FileType::Unknown,
@@ -57,8 +68,9 @@ pub fn project_json(head: &[u8]) -> Result<String, &'static str> {
 pub fn project_ext_json(json: &str) -> Result<String, &'static str> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Extension {
-        ext: String,
+    struct Extension<'a> {
+        #[serde(borrow)]
+        ext: std::borrow::Cow<'a, str>,
     }
     let input: Record<Extension> = serde_json::from_str(json).map_err(|_| "file_types: invalid extension request")?;
     Ok(script_or_stream_ext(&input.ext).to_string())

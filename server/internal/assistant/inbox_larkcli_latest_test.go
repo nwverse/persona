@@ -193,7 +193,7 @@ func TestLarkDMTriagePreviewKeepsLatestMessageBoundary(t *testing.T) {
 	thing := connector.InboxThing{Thread: "larkcli:chat:oc_example", Kind: KindDM,
 		Preview: "[Image: img_example_new_screenshot]", Last: "om_new", At: time.Now(),
 		Context: "Example peer: Thanks, I can see it.\nExample peer: [Image: img_example_new_screenshot]"}
-	verdicts := h.Service.InboxTriagePreview(context.Background(), assistantwire.InboxTriagePreview{
+	verdicts := h.Service.inbox.triage.Preview(context.Background(), assistantwire.InboxTriagePreview{
 		Source: "larkcli", Things: []connector.InboxThing{thing}})
 	if len(verdicts) != 1 || verdicts[0].Tier != record.TierAction {
 		t.Fatalf("preview verdicts: %+v", verdicts)

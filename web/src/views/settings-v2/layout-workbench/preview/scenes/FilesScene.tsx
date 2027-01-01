@@ -56,12 +56,13 @@ export function FilesScene({
     onSelectItem,
     fileBrowserMoreMenu.anchor,
   );
-  // Only the six FileView header actions participate in the preview limit. Port, archive download
-  // and archive filter are independent tail controls in `projectFilePreviewToolbar`.
+  // Only the six FileView header actions participate in the preview limit. Port, archive download,
+  // archive filter and browser sign-ins are independent tail controls in `projectFilePreviewToolbar`.
   const FILE_PREVIEW_TAIL_IDS = new Set([
     "core/files.preview-port",
     "core/files.archive-entry-download",
     "core/files.archive-filter",
+    "core/files.preview-signins",
   ]);
   const fileToolbarSplit = visibleForBar(
     fileToolbarRegion.items, showHidden, fileToolbarRegion.limit, FILE_PREVIEW_TAIL_IDS,

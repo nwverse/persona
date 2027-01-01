@@ -58,6 +58,22 @@ fn reference(mut value: Value, original: usize, key: &str, encoding: Encoding) -
 }
 
 #[test]
+fn borrowed_tokens_still_follow_each_encoder() {
+    use super::{MAX_INPUT, clip};
+    // Force a re-encode even for Go. Integers can pass through unchanged;
+    // negative zero, exponent form and large integers depend on the encoder.
+    let numbers = r#"[-0,0,1,999999999999999,-999999999999999,1.0,1e1,9007199254740993]"#;
+    let raw = format!(r#"{{"a":{numbers},"b":"plain/🦀","c":"\u0061","d":"{}"}}"#, '\u{2028}');
+    let padded = format!("{raw:MAX_INPUT$} ");
+    for (mode, zero, separator) in [(Encoding::Go, "-0", "\\u2028"), (Encoding::Sdk, "0", "\u{2028}")] {
+        let expected = format!(
+            r#"{{"a":[{zero},0,1,999999999999999,-999999999999999,1,10,9007199254740992],"b":"plain/🦀","c":"a","d":"{separator}"}}"#
+        );
+        assert_eq!(clip(&padded, mode).unwrap(), expected);
+    }
+}
+
+#[test]
 fn bounded_tail_removals_match_naive_reencoding() {
     let wide: serde_json::Map<_, _> = (0..111).map(|i| (i.to_string(), json!(i))).collect();
     for mut value in [
@@ -76,8 +92,9 @@ fn bounded_tail_removals_match_naive_reencoding() {
                     for budget in [*limit, pair[0].0 - 1] {
                         let mut doc = Document::read(serde_json::from_str(&raw).unwrap(), mode).unwrap();
                         let size = doc.shorten_strings(doc.encoded_size());
-                        doc.prune(size, 99999, budget);
-                        let actual = doc.render();
+                        let predicted = doc.prune(size, 99999, budget);
+                        assert_eq!(predicted, *limit);
+                        let actual = doc.render(predicted);
                         assert_eq!(actual.len(), *limit);
                         assert!(actual.len() <= budget);
                         assert_eq!(serde_json::from_str::<Value>(&actual).unwrap(), *expected);

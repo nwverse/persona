@@ -106,6 +106,7 @@ class PersonaApp : Application() {
         continuityFactory // Capture before Hilt, and before a debug Activity can save the next selection.
         agentListAdapter
         persona.core.domain.answer.AnswerAdapters.install(AnswerSelection.choose(this))
+        if (persona.core.data.ProjectionAdapters.enabled) installDesignProjections()
         super.onCreate()
         PictureMemory.start(this) { chatData.storage.trimImages() }
         developingPersona.start()
