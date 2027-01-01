@@ -1687,8 +1687,8 @@ records are saved before cancellation: a later close failure leaves an auditable
 When a received investigation follow-up has no cancellation card, one of the owner's signed-in full devices can mint a
 scope-bound cancellation decision via `POST /api/v1/{todos,tasks}/{id}/decisions` with `"owner_cancel_intent": true`
 (and optional `expected_version`, `expected_owner_decision_id`, `idempotency_key`, and `supersedes_id` when intentionally
-replacing an active intent). An owner decision that commits after an intent is always recorded after it, even if its
-writer read the clock earlier, so cancellation with that intent then fails with 409. Clients mint the intent
+replacing an active intent). An owner decision is always recorded after every decision already on the to-do, even if
+its writer read the clock earlier, so cancellation with an older intent then fails with 409. Clients mint the intent
 and pass the returned decision ID as `owner_cancel_decision_id` to `POST /cancel`, `PATCH {done: true}`, `DELETE`, or
 `task_review(verdict="cancelled")`. Both direct HTTP execution and `task_review` verify that the follow-up's bound
 source findings and `binding_version`s still match the snapshotted scope, and a newer `owner_cancel_intent` invalidates

@@ -144,9 +144,9 @@ func TestCompactRecoverySourceScopeAndVerbatimDecisions(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 	now := time.Now().UTC()
 	for _, r := range []db.TodoDecisionRow{
+		{ID: "old-decision", TodoID: todo.ID, Choice: "OLD_ONLY", Source: db.DecisionManual, CreatedAt: now.AddDate(0, 0, -8)},
 		{ID: "user-decision", TodoID: todo.ID, Choice: "Keep the original words: 示例决定先完成任务A。", Source: db.DecisionThread, SourceMessage: "message-original", CreatedAt: now},
 		{ID: "agent-decision", TodoID: todo.ID, Choice: "AGENT_ONLY", Source: db.DecisionAgent, CreatedAt: now},
-		{ID: "old-decision", TodoID: todo.ID, Choice: "OLD_ONLY", Source: db.DecisionManual, CreatedAt: now.AddDate(0, 0, -8)},
 	} {
 		if _, err := database.InsertTodoDecision(ctx, r); err != nil {
 			t.Fatal(err)

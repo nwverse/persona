@@ -308,8 +308,21 @@ func (d *DB) CommitTodoDecisionAnswer(ctx context.Context, row TodoDecisionRow, 
 }
 
 // InsertTodoDecisionTx writes a decision as part of the caller's transaction. It returns the row as recorded: its
-// CreatedAt is later than r's when r is an owner decision that waited for a cancel intent (afterCancelIntentTx).
+// CreatedAt is later than r's when r is an owner decision that waited for another one (afterOwnerDecisionsTx).
 func InsertTodoDecisionTx(ctx context.Context, tx pgx.Tx, r TodoDecisionRow) (TodoDecisionRow, bool, error) {
+	return insertTodoDecisionTx(ctx, tx, r, afterOwnerDecisionsTx)
+}
+
+// CopyTodoDecisionTx is InsertTodoDecisionTx for a decision copied from another to-do. It keeps the time the owner made
+// it, so an old decision never becomes the latest one here.
+func CopyTodoDecisionTx(ctx context.Context, tx pgx.Tx, r TodoDecisionRow) (bool, error) {
+	_, inserted, err := insertTodoDecisionTx(ctx, tx, r, func(context.Context, pgx.Tx, TodoDecisionRow) (time.Time, error) {
+		return r.CreatedAt, nil
+	})
+	return inserted, err
+}
+
+func insertTodoDecisionTx(ctx context.Context, tx pgx.Tx, r TodoDecisionRow, recordedAt func(context.Context, pgx.Tx, TodoDecisionRow) (time.Time, error)) (TodoDecisionRow, bool, error) {
 	if r.Source == DecisionReported {
 		return r, false, errors.New("a report is written by ReportConcern")
 	}
@@ -322,7 +335,7 @@ func InsertTodoDecisionTx(ctx context.Context, tx pgx.Tx, r TodoDecisionRow) (To
 		return r, false, err
 	}
 	recorded := r
-	if recorded.CreatedAt, err = afterCancelIntentTx(ctx, tx, r); err != nil {
+	if recorded.CreatedAt, err = recordedAt(ctx, tx, r); err != nil {
 		return r, false, err
 	}
 	if r.SupersedesID != "" {
@@ -347,28 +360,28 @@ func advanceTodoUpdatedAt(ctx context.Context, tx pgx.Tx, todoID string, at time
 	return err
 }
 
-// afterCancelIntentTx returns when r is recorded. Writers read their clock before they wait for the to-do lock, so an
-// owner decision can commit after a cancel intent yet carry an earlier time. Cancellation accepts an intent only while
-// it is the owner's latest decision, so such a decision moves just past the intent. The caller holds the to-do lock.
-func afterCancelIntentTx(ctx context.Context, tx pgx.Tx, r TodoDecisionRow) (time.Time, error) {
+// afterOwnerDecisionsTx returns when r is recorded. Writers read their clock before they wait for the to-do lock, so an
+// owner decision can commit after another one yet carry the same or an earlier time. Cancellation trusts the latest owner
+// decision in (created_at, id) order, so an owner decision is recorded later than every decision already there: that
+// order then is the order they committed in, whatever their ids. Notes that are not the owner's keep their time, as no
+// check reads their order. The caller holds the to-do lock.
+func afterOwnerDecisionsTx(ctx context.Context, tx pgx.Tx, r TodoDecisionRow) (time.Time, error) {
 	if r.Source != DecisionManual && r.Source != DecisionCard && r.Source != DecisionThread {
 		return r.CreatedAt, nil
 	}
-	var intentAt *time.Time
-	if err := tx.QueryRow(ctx, `SELECT max(created_at) FROM todo_decisions
-		WHERE todo_id = $1 AND source = $2 AND starts_with(source_message, $3)`,
-		r.TodoID, DecisionManual, OwnerCancelIntentPrefix).Scan(&intentAt); err != nil {
+	var latest *time.Time
+	if err := tx.QueryRow(ctx, `SELECT max(created_at) FROM todo_decisions WHERE todo_id = $1`, r.TodoID).Scan(&latest); err != nil {
 		return time.Time{}, err
 	}
-	return afterCancelIntent(r.CreatedAt, intentAt), nil
+	return afterDecision(r.CreatedAt, latest), nil
 }
 
-// afterCancelIntent is at when it sorts after the intent (nil: none) at Postgres' microseconds, else just past it.
-func afterCancelIntent(at time.Time, intentAt *time.Time) time.Time {
-	if intentAt == nil || at.Truncate(time.Microsecond).After(*intentAt) {
+// afterDecision is at when it is later than latest (nil: none) at Postgres' microseconds, else just past latest.
+func afterDecision(at time.Time, latest *time.Time) time.Time {
+	if latest == nil || at.Truncate(time.Microsecond).After(*latest) {
 		return at
 	}
-	return intentAt.UTC().Add(time.Microsecond)
+	return latest.UTC().Add(time.Microsecond)
 }
 
 // All writers lock the to-do first. Take the card lock in a separate statement so

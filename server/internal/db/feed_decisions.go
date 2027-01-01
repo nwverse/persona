@@ -22,7 +22,7 @@ func lockFeedRef(ctx context.Context, tx pgx.Tx, kind, ref string) error {
 // ApplyFeedDecision compares and replaces one message body's exact stored version.
 // A superseding decision (Undo) additionally requires the latest card for its ref
 // in this conversation. Its audit commits with the body; false changes neither.
-// It returns the decision as recorded: like any owner decision, it sorts after a cancel intent it waited for.
+// It returns the decision as recorded: like any owner decision, it sorts after one it waited for.
 func (d *DB) ApplyFeedDecision(ctx context.Context, before FeedRow, body json.RawMessage, decision TodoDecisionRow, at time.Time) (TodoDecisionRow, bool, error) {
 	changed, recorded := false, decision
 	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
@@ -46,7 +46,7 @@ func (d *DB) ApplyFeedDecision(ctx context.Context, before FeedRow, body json.Ra
 		if err != nil || tag.RowsAffected() == 0 {
 			return err
 		}
-		if recorded.CreatedAt, err = afterCancelIntentTx(ctx, tx, decision); err != nil {
+		if recorded.CreatedAt, err = afterOwnerDecisionsTx(ctx, tx, decision); err != nil {
 			return err
 		}
 		if decision.SupersedesID != "" {

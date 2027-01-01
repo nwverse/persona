@@ -224,7 +224,7 @@ func TestFeedDraftDecisionWaitingOnCancelIntentSortsAfterIt(t *testing.T) {
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 	if _, ok, err := InsertTodoDecisionTx(ctx, tx, TodoDecisionRow{ID: "dec_intent", TodoID: decision.TodoID, Question: "owner_cancel_intent",
-		Choice: "cancel_follow_up", Source: DecisionManual, SourceMessage: OwnerCancelIntentPrefix + "dec_intent:scope:" + strings.Repeat("a", 64),
+		Choice: "cancel_follow_up", Source: DecisionManual, SourceMessage: "owner-cancel-intent:dec_intent:scope:" + strings.Repeat("a", 64),
 		CreatedAt: intentAt}); err != nil || !ok {
 		t.Fatalf("intent: %v %v", ok, err)
 	}

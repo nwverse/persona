@@ -542,6 +542,32 @@ func (o DBOverride) UseTodoState(machine db.TodoStateMachine) {
 	o.DB.UseTodoState(machine)
 }
 
+func (o RepoOverride) InsertTodoDecision(ctx context.Context, r db.TodoDecisionRow) (bool, error) {
+	if f, ok := o.over.(interface {
+		InsertTodoDecision(context.Context, db.TodoDecisionRow) (bool, error)
+	}); ok {
+		return f.InsertTodoDecision(ctx, r)
+	}
+	return o.Store.InsertTodoDecision(ctx, r)
+}
+
+// SaveTodoDecision also goes to a fake that replaces only InsertTodoDecision, so a test that makes the insert fail still
+// does. DBOverride needs none: *db.DB has no such method, and agentdelivery.SaveDecision calls its InsertTodoDecision.
+func (o RepoOverride) SaveTodoDecision(ctx context.Context, r db.TodoDecisionRow) (db.TodoDecisionRow, bool, error) {
+	if f, ok := o.over.(interface {
+		SaveTodoDecision(context.Context, db.TodoDecisionRow) (db.TodoDecisionRow, bool, error)
+	}); ok {
+		return f.SaveTodoDecision(ctx, r)
+	}
+	if f, ok := o.over.(interface {
+		InsertTodoDecision(context.Context, db.TodoDecisionRow) (bool, error)
+	}); ok {
+		inserted, err := f.InsertTodoDecision(ctx, r)
+		return r, inserted, err
+	}
+	return o.Store.SaveTodoDecision(ctx, r)
+}
+
 func (o RepoOverride) CreateTaskPlan(ctx context.Context, p db.TaskPlanRow) error {
 	if f, ok := o.over.(interface {
 		CreateTaskPlan(context.Context, db.TaskPlanRow) error

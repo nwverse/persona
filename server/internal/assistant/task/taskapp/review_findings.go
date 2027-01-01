@@ -23,8 +23,10 @@ const (
 	// FindingOwnerDecisionPrefix, followed by the decision's own ID, is the source the manager
 	// writes only on a finding-drop decision a verified owner made.
 	FindingOwnerDecisionPrefix = "owner-finding-drop:"
-	// OwnerCancelIntentPrefix is the store's marker, which also orders later owner decisions after an intent.
-	OwnerCancelIntentPrefix = db.OwnerCancelIntentPrefix
+	// OwnerCancelIntentPrefix, followed by "<id>:scope:<sha256>" (and optional ":key:<sha256>"),
+	// is the server-minted provenance marker written only when one of the owner's signed-in full
+	// devices explicitly issues an owner_cancel_intent decision on a received investigation follow-up.
+	OwnerCancelIntentPrefix = "owner-cancel-intent:"
 	// DefaultOwnerCancelIntentQuestion and DefaultOwnerCancelIntentChoice are language-neutral
 	// stable audit tokens recorded when a full device issues owner_cancel_intent without custom text.
 	DefaultOwnerCancelIntentQuestion = "owner_cancel_intent"

@@ -1,14 +1,19 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"pgregory.net/rapid"
 )
 
 func waitGroupBoundedDB(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, label string) {
@@ -192,7 +197,7 @@ func TestOwnerDecisionWaitingOnCancelIntentSortsAfterIt(t *testing.T) {
 				}()
 				return TodoDecisionRow{
 					ID: "dec_intent", TodoID: childID, Question: "owner_cancel_intent", Choice: "cancel_follow_up",
-					Source: DecisionManual, SourceMessage: OwnerCancelIntentPrefix + "dec_intent:scope:" + strings.Repeat("a", 64),
+					Source: DecisionManual, SourceMessage: "owner-cancel-intent:dec_intent:scope:" + strings.Repeat("a", 64),
 					CreatedAt: base.Add(2 * time.Second),
 				}, true, nil
 			})
@@ -229,7 +234,7 @@ func TestOwnerDecisionWaitingOnCancelIntentSortsAfterIt(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, r := range []TodoDecisionRow{
-			{ID: "dec_intent", Source: DecisionManual, SourceMessage: OwnerCancelIntentPrefix + "dec_intent:scope:" + strings.Repeat("a", 64), CreatedAt: base.Add(2 * time.Second)},
+			{ID: "dec_intent", Source: DecisionManual, SourceMessage: "owner-cancel-intent:dec_intent:scope:" + strings.Repeat("a", 64), CreatedAt: base.Add(2 * time.Second)},
 			{ID: "dec_agent", Source: DecisionAgent, CreatedAt: base.Add(time.Second)},
 		} {
 			r.TodoID, r.Question, r.Choice = "todo_order_agent", "Q "+r.ID, "C"
@@ -244,27 +249,108 @@ func TestOwnerDecisionWaitingOnCancelIntentSortsAfterIt(t *testing.T) {
 	})
 }
 
-func TestAfterCancelIntentBoundaries(t *testing.T) {
-	intent := time.Date(2026, 12, 30, 1, 2, 3, 456000, time.UTC)
-	past := intent.Add(time.Microsecond)
+func TestAfterDecisionBoundaries(t *testing.T) {
+	latest := time.Date(2026, 12, 30, 1, 2, 3, 456000, time.UTC)
+	past := latest.Add(time.Microsecond)
 	for _, tc := range []struct {
-		name     string
-		at       time.Time
-		intentAt *time.Time
-		want     time.Time
+		name   string
+		at     time.Time
+		latest *time.Time
+		want   time.Time
 	}{
-		{"no intent", intent.Add(-time.Hour), nil, intent.Add(-time.Hour)},
-		{"before", intent.Add(-time.Second), &intent, past},
-		{"same time", intent, &intent, past},
-		{"later only below a microsecond", intent.Add(999), &intent, past},
-		{"one microsecond later", past, &intent, past},
-		{"later in another zone", past.In(time.FixedZone("", 3600)), &intent, past},
+		{"none yet", latest.Add(-time.Hour), nil, latest.Add(-time.Hour)},
+		{"before", latest.Add(-time.Second), &latest, past},
+		{"same time", latest, &latest, past},
+		{"later only below a microsecond", latest.Add(999), &latest, past},
+		{"one microsecond later", past, &latest, past},
+		{"later in another zone", past.In(time.FixedZone("", 3600)), &latest, past},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := afterCancelIntent(tc.at, tc.intentAt); !got.Equal(tc.want) {
+			if got := afterDecision(tc.at, tc.latest); !got.Equal(tc.want) {
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// Owner decisions list in the order they committed, whatever times their writers sampled before they waited and however
+// their random ids sort. Cancellation takes the last one as the owner's latest word.
+func TestOwnerDecisionsListInCommitOrderRapid(t *testing.T) {
+	base := time.Date(2026, 12, 30, 1, 2, 3, 0, time.UTC)
+	check := func(t rapid.TB, sampled []time.Duration, ids []string) {
+		t.Helper()
+		var rows []TodoDecisionRow
+		for i, d := range sampled {
+			var latest *time.Time
+			for _, r := range rows {
+				if latest == nil || r.CreatedAt.After(*latest) {
+					latest = &r.CreatedAt
+				}
+			}
+			at := afterDecision(base.Add(d), latest)
+			if at.Before(base.Add(d)) {
+				t.Fatalf("decision %d moved back from %v to %v", i, base.Add(d), at)
+			}
+			// Postgres keeps microseconds.
+			rows = append(rows, TodoDecisionRow{ID: ids[i], CreatedAt: at.Truncate(time.Microsecond)})
+		}
+		listed := slices.Clone(rows)
+		slices.SortFunc(listed, func(a, b TodoDecisionRow) int {
+			return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), strings.Compare(a.ID, b.ID))
+		})
+		if !slices.EqualFunc(listed, rows, func(a, b TodoDecisionRow) bool { return a.ID == b.ID }) {
+			t.Fatalf("committed %v, listed %v", rows, listed)
+		}
+	}
+	// A card and a Keep both sampled before the intent, and the Keep's id sorts first.
+	check(t, []time.Duration{2 * time.Second, time.Second, time.Second}, []string{"dec_intent", "dec_z_card", "dec_a_keep"})
+	rapid.Check(t, func(rt *rapid.T) {
+		n := rapid.IntRange(1, 8).Draw(rt, "n")
+		ids := rapid.SliceOfNDistinct(rapid.StringMatching(`[a-z]{4}`), n, n, rapid.ID).Draw(rt, "ids")
+		sampled := make([]time.Duration, n)
+		for i := range sampled {
+			// Few distinct values, with sub-microsecond parts, so ties and reversals are common.
+			sampled[i] = time.Duration(rapid.IntRange(0, 3).Draw(rt, "us"))*time.Microsecond + time.Duration(rapid.IntRange(0, 999).Draw(rt, "ns"))
+		}
+		check(rt, sampled, ids)
+	})
+}
+
+// The store applies that order to every owner writer, and leaves a decision copied from another to-do at its own time.
+func TestOwnerDecisionsListInCommitOrderPostgres(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	base := time.Now().UTC().Truncate(time.Microsecond)
+	const id = "todo_commit_order"
+	if err := d.CreateTodo(ctx, TodoRow{ID: id, Title: "Commit order", CreatedAt: base, UpdatedAt: base}); err != nil {
+		t.Fatal(err)
+	}
+	row := func(decision, source string, after time.Duration) TodoDecisionRow {
+		return TodoDecisionRow{ID: decision, TodoID: id, Question: "Q " + decision, Choice: "C", Source: source, CreatedAt: base.Add(after)}
+	}
+	// Ids sort against commit order. No cancel intent is there: a Keep may reach the hub before one is minted.
+	for _, r := range []TodoDecisionRow{
+		row("dec_z_card", DecisionCard, 2*time.Second), row("dec_y_keep", DecisionManual, 2*time.Second),
+		row("dec_x_thread", DecisionThread, time.Second), row("dec_w_card", DecisionCard, time.Second),
+	} {
+		if ok, err := d.InsertTodoDecision(ctx, r); err != nil || !ok {
+			t.Fatalf("insert %s: %v %v", r.ID, ok, err)
+		}
+	}
+	if err := d.Transaction(ctx, func(tx pgx.Tx) error {
+		ok, err := CopyTodoDecisionTx(ctx, tx, row("dec_copied", DecisionManual, time.Second))
+		if err == nil && !ok {
+			err = errors.New("the copy was not written")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := d.ListTodoDecisions(ctx, id, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(rows); got != "dec_copied,dec_z_card,dec_y_keep,dec_x_thread,dec_w_card" || !rows[0].CreatedAt.Equal(base.Add(time.Second)) {
+		t.Fatalf("listed %s, copy at %v", got, rows[0].CreatedAt)
 	}
 }
 
@@ -279,7 +365,7 @@ func TestOwnerDecisionNeverMovesUpdatedAtBack(t *testing.T) {
 	}
 	intentAt, editAt := base.Add(2*time.Second), base.Add(3*time.Second)
 	if ok, err := d.InsertTodoDecision(ctx, TodoDecisionRow{ID: "dec_intent", TodoID: id, Question: "owner_cancel_intent", Choice: "cancel_follow_up",
-		Source: DecisionManual, SourceMessage: OwnerCancelIntentPrefix + "dec_intent:scope:" + strings.Repeat("a", 64), CreatedAt: intentAt}); err != nil || !ok {
+		Source: DecisionManual, SourceMessage: "owner-cancel-intent:dec_intent:scope:" + strings.Repeat("a", 64), CreatedAt: intentAt}); err != nil || !ok {
 		t.Fatalf("intent: %v %v", ok, err)
 	}
 	title := "Edited"

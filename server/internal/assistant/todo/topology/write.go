@@ -158,7 +158,7 @@ func (w Write) CopyDecisions(ctx context.Context, source, target string, newID f
 	for _, row := range rows {
 		row.ID, row.TodoID = newID(), target
 		row.SupersedesID, row.SupersededBy = "", ""
-		if _, _, err := db.InsertTodoDecisionTx(ctx, w.tx, row); err != nil {
+		if _, err := db.CopyTodoDecisionTx(ctx, w.tx, row); err != nil {
 			return err
 		}
 	}

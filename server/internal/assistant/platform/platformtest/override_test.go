@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
@@ -33,6 +34,29 @@ func TestStoreOverrideSendsTheFakesMethodToTheFake(t *testing.T) {
 	var st platform.Store = platformtest.OverrideDB(nil, settingFake{})
 	if _, err := st.Setting(t.Context(), "any", nil); err == nil || err.Error() != "from the fake" {
 		t.Fatalf("Setting = %v, want the fake's error", err)
+	}
+}
+
+// failingInsertFake replaces only the insert, as a test of a failed decision write does.
+type failingInsertFake struct{}
+
+func (failingInsertFake) InsertTodoDecision(context.Context, db.TodoDecisionRow) (bool, error) {
+	return false, errors.New("from the fake")
+}
+
+// The code saves decisions through agentdelivery.SaveDecision, which prefers a store's SaveTodoDecision to its insert.
+func TestStoreOverrideSendsASavedDecisionToTheFakesInsert(t *testing.T) {
+	for name, st := range map[string]interface {
+		InsertTodoDecision(context.Context, db.TodoDecisionRow) (bool, error)
+	}{
+		"database":   platformtest.OverrideDB(nil, failingInsertFake{}),
+		"repository": platformtest.OverrideRepos(nil, failingInsertFake{}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, _, err := agentdelivery.SaveDecision(t.Context(), st, db.TodoDecisionRow{}); err == nil || err.Error() != "from the fake" {
+				t.Fatalf("SaveDecision = %v, want the fake's error", err)
+			}
+		})
 	}
 }
 

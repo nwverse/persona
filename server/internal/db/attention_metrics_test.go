@@ -46,6 +46,7 @@ func TestAttentionDecisionResponseRowsRealPostgres(t *testing.T) {
 	insertInteraction("ix_old", now.Add(-30*time.Hour), nil)
 
 	decisions := []TodoDecisionRow{
+		{ID: "dec_old", TodoID: "todo_card", Source: DecisionCard, SourceMessage: "ix_old", CreatedAt: now.Add(-29 * time.Hour)},
 		{ID: "dec_card_first", TodoID: "todo_card", Source: DecisionCard, SourceMessage: "ix_card", CreatedAt: now.Add(-9 * time.Hour)},
 		{ID: "dec_card_superseding", TodoID: "todo_card", Source: DecisionCard, SourceMessage: "ix_card", CreatedAt: now.Add(-8 * time.Hour), SupersedesID: "dec_card_first"},
 		{ID: "dec_manual_expired", TodoID: "todo_ask_expired", Source: DecisionManual, CreatedAt: now.Add(-6 * time.Hour)},
@@ -57,7 +58,6 @@ func TestAttentionDecisionResponseRowsRealPostgres(t *testing.T) {
 		{ID: "dec_missing_card", TodoID: "todo_card", Source: DecisionCard, SourceMessage: "ix_missing", CreatedAt: now.Add(-3 * time.Hour)},
 		{ID: "dec_missing_expired", TodoID: "todo_ask_missing", Source: DecisionManual, CreatedAt: now.Add(-3 * time.Hour)},
 		{ID: "dec_invalid_clock", TodoID: "todo_card", Source: DecisionCard, SourceMessage: "ix_invalid", CreatedAt: now.Add(-2 * time.Hour)},
-		{ID: "dec_old", TodoID: "todo_card", Source: DecisionCard, SourceMessage: "ix_old", CreatedAt: now.Add(-29 * time.Hour)},
 		{ID: "dec_future", TodoID: "todo_card", Source: DecisionCard, SourceMessage: "ix_card", CreatedAt: now.Add(time.Hour)},
 	}
 	for i, row := range decisions {

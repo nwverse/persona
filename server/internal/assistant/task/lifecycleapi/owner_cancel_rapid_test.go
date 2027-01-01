@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -228,6 +229,162 @@ func TestOwnPersonFullDeviceAndDecisionCreateModelRapid(t *testing.T) {
 			}
 			if rec.Code != http.StatusOK && rec.Code != http.StatusConflict {
 				rt.Fatalf("step %d: unexpected status %d body=%s", step, rec.Code, rec.Body.String())
+			}
+		}
+	})
+}
+
+// Two clients, other devices' decisions and the supervisor's notes interleave on one follow-up. Whatever the order, an
+// intent is issued only to a caller that read the owner's latest decision, and an answer to anyone else changes nothing.
+func TestExpectedOwnerDecisionFenceModelRapid(t *testing.T) {
+	base := time.Date(2026, 12, 28, 5, 0, 0, 0, time.UTC)
+	invRaw, _ := json.Marshal(map[string]any{
+		"version": 1, "confirmed": 1,
+		"items": []map[string]any{{
+			"id": "f1", "reported_at": base.Add(time.Second),
+			"disposition": map[string]any{"id": "f1", "follow_up_todo_id": "t1"},
+		}},
+	})
+	// intent is what the model remembers of an issued one: its key and whether it still stands.
+	type intent struct{ key string }
+	rapid.Check(t, func(rt *rapid.T) {
+		st := &memIntentStore{
+			cur:     db.TodoRow{ID: "t1", StateRevision: 1, CreatedAt: base, UpdatedAt: base.Add(time.Second)},
+			sources: []db.TodoSupervisionRow{{TodoID: "p1", InvestigationFindings: invRaw}},
+		}
+		// The model: the ids of the owner's decisions in force, in commit order, and the intents among all ever issued.
+		var active []string
+		issued := map[string]intent{}
+		latest := func() string {
+			if len(active) == 0 {
+				return ""
+			}
+			return active[len(active)-1]
+		}
+		seq, clock := 0, base.Add(time.Minute)
+		newID := func() string { seq++; return fmt.Sprintf("dec_%d", seq) }
+		now := func() time.Time { clock = clock.Add(time.Second); return clock }
+		write := func(source, supersedes string) {
+			r := db.TodoDecisionRow{ID: newID(), TodoID: "t1", Question: "Q", Choice: "C", Source: source, SupersedesID: supersedes, CreatedAt: now()}
+			for i := range st.decisions {
+				if supersedes != "" && st.decisions[i].ID == supersedes {
+					st.decisions[i].SupersededBy = r.ID
+				}
+			}
+			st.decisions = append(st.decisions, r)
+			active = slices.DeleteFunc(active, func(id string) bool { return id == supersedes })
+			if source != db.DecisionAgent && source != db.DecisionOutcome {
+				active = append(active, r.ID)
+			}
+		}
+		h := lifecycleapi.ServeTodoDecisionCreate(
+			func(*http.Request) bool { return true },
+			func(context.Context, http.ResponseWriter) (any, bool) { return st, true },
+			func(string) bool { return true },
+			func(http.ResponseWriter, *http.Request, string, string) {},
+			newID, now, strings.TrimSpace,
+			func(_ context.Context, _ any, row db.TodoDecisionRow) (db.TodoDecisionRow, bool, error) {
+				return row, true, nil
+			},
+			nil,
+			func(w http.ResponseWriter, err error) { http.Error(w, err.Error(), http.StatusInternalServerError) },
+		)
+		ownerSource := rapid.SampledFrom([]string{db.DecisionManual, db.DecisionCard, db.DecisionThread})
+		read := [2]string{} // what each client read last
+		for range rapid.IntRange(1, 24).Draw(rt, "steps") {
+			client := rapid.IntRange(0, 1).Draw(rt, "client")
+			switch rapid.SampledFrom([]string{"read", "owner", "supersede", "agent", "issue", "issue", "issue"}).Draw(rt, "op") {
+			case "read":
+				read[client] = latest()
+			case "owner":
+				write(ownerSource.Draw(rt, "source"), "")
+			case "supersede":
+				if len(active) > 0 {
+					// An outcome can replace the owner's latest decision, which puts an earlier one back in front.
+					source := rapid.SampledFrom([]string{db.DecisionManual, db.DecisionCard, db.DecisionOutcome}).Draw(rt, "superseding source")
+					write(source, rapid.SampledFrom(active).Draw(rt, "superseded"))
+				}
+			case "agent":
+				write(db.DecisionAgent, "")
+			case "issue":
+				expected, key := read[client], rapid.SampledFrom([]string{"", "", "key-a", "key-b"}).Draw(rt, "key")
+				payload := map[string]any{"owner_cancel_intent": true, "expected_version": 1, "expected_owner_decision_id": expected}
+				if key != "" {
+					payload["idempotency_key"] = key
+				}
+				supersedes := ""
+				if rapid.Bool().Draw(rt, "replace") {
+					supersedes = expected
+					payload["supersedes_id"] = supersedes
+				}
+				// The racing write commits between the client's read and the lock.
+				if rapid.IntRange(0, 3).Draw(rt, "race") == 0 {
+					st.onLockBefore = func() { write(ownerSource.Draw(rt, "racing source"), "") }
+				}
+				raw, _ := json.Marshal(payload)
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/todos/t1/decisions", strings.NewReader(string(raw)))
+				setOwnerDeviceHeaders(req)
+				req.SetPathValue("id", "t1")
+				rec := httptest.NewRecorder()
+				h(rec, req)
+				raced := st.onLockBefore != nil
+				st.onLockBefore = nil
+
+				was, standing := latest(), issued[latest()]
+				_, latestIsIntent := issued[was]
+				ownRetry := latestIsIntent && key != "" && standing.key == key
+				keyUsed := false
+				for _, in := range issued {
+					keyUsed = keyUsed || key != "" && in.key == key
+				}
+				var out struct {
+					Decision db.TodoDecisionRow `json:"decision"`
+					Inserted bool               `json:"inserted"`
+					Expected *string            `json:"expected_owner_decision_id"`
+				}
+				switch rec.Code {
+				case http.StatusOK:
+					if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+						rt.Fatal(err)
+					}
+					if expected != was && !ownRetry {
+						rt.Fatalf("issued to a caller that read %q while the latest decision is %q (raced=%v)", expected, was, raced)
+					}
+					if out.Expected == nil || *out.Expected != expected {
+						rt.Fatalf("the answer does not confirm the check: %s", rec.Body.String())
+					}
+					if !out.Inserted {
+						if out.Decision.ID != was || !latestIsIntent {
+							rt.Fatalf("replay answered %q, latest is %q", out.Decision.ID, was)
+						}
+						continue
+					}
+					if ownRetry {
+						rt.Fatalf("an exact retry issued a second intent %q", out.Decision.ID)
+					}
+					active = append(slices.DeleteFunc(active, func(id string) bool { return id == out.Decision.SupersedesID }), out.Decision.ID)
+					issued[out.Decision.ID] = intent{key: key}
+				case http.StatusConflict:
+					if ownRetry && supersedes == "" {
+						rt.Fatalf("refused an exact retry of the intent in force: %s", rec.Body.String())
+					}
+					// A caller that read the latest decision is refused only over an intent in force or a used key.
+					if expected == was && !latestIsIntent && !keyUsed && supersedes == "" {
+						rt.Fatalf("refused a current caller: %s", rec.Body.String())
+					}
+				default:
+					rt.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+				}
+			}
+			// The store holds what the model does: a refusal wrote nothing and every write is in place.
+			var stored []string
+			for _, d := range st.decisions {
+				if d.Source != db.DecisionAgent && d.Source != db.DecisionOutcome && d.SupersededBy == "" {
+					stored = append(stored, d.ID)
+				}
+			}
+			if !slices.Equal(stored, active) {
+				rt.Fatalf("stored %v, model %v", stored, active)
 			}
 		}
 	})
