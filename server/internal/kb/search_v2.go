@@ -289,6 +289,7 @@ func (p *searchPlan) scanOverflow(files []*dirEnt, knownStats map[string]fileTim
 	for _, stage := range p.stages {
 		stage.filter = filter
 		stage.knownStats = knownStats
+		stage.verifySkippedDays = true
 	}
 	var order searchOrder
 	for _, d := range files {

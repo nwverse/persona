@@ -238,10 +238,41 @@ func (p *searchPlan) scan(order searchOrder, extraDirs []string) {
 	for !s.stopped() {
 		batch = lanes.next(batch[:0])
 		if len(batch) == 0 {
-			return
+			break
 		}
 		p.scanBatch(batch, &g)
 	}
+	if s.verifySkippedDays && len(g.skippedDays) > 0 && !s.stopped() {
+		s.verifyMissingDays(g.skippedDays, workers)
+	}
+}
+
+func (s *tieredScan) verifyMissingDays(days []*dirEnt, workers int) {
+	each(len(days), workers, func(i int) {
+		d := days[i]
+		if s.stopped() || !s.eligible(d.rel) {
+			return
+		}
+		st := s.req.statCandidate(d.rel, d.fullPath(s.engine.Store.Dir))
+		if !st.ok && !s.req.dirty[d.rel] {
+			s.stats.noteInterrupted()
+		}
+		s.stats.noteStat()
+	})
+}
+
+func (s *tieredScan) needDayStatCheck(c *scanCandidate) bool {
+	if !s.verifySkippedDays || c.st.ok {
+		return false
+	}
+	rel := c.d.rel
+	if s.knownStats != nil && s.knownStats[rel].ok {
+		return false
+	}
+	if s.req.directory != nil && !s.req.dirty[rel] && s.req.directory.snap.stamp(rel).ok {
+		return false
+	}
+	return true
 }
 
 // scanGroup is the files read between two merges, its slices reused by the next one.
@@ -250,6 +281,7 @@ type scanGroup struct {
 	readNext     func(i int) // readUnlessFull, bound once: groups of a single file are common
 	files        []*scanCandidate
 	got          []groupRead // of files; all zero between groups, so no text outlives its merge
+	skippedDays  []*dirEnt   // unstat'd overflow days skipped by dayCanRank/skipDate, verified for missing-file completeness
 	workers      int
 	size         int // how many files the next group takes
 	quiet        int // texts read since the last match
@@ -330,6 +362,9 @@ func (p *searchPlan) scanBatch(batch []*scanCandidate, g *scanGroup) {
 			d := c.d
 			if d.day {
 				if d.name == skipDate {
+					if s.needDayStatCheck(c) {
+						g.skippedDays = append(g.skippedDays, d)
+					}
 					batch = batch[1:]
 					continue
 				}
@@ -343,6 +378,9 @@ func (p *searchPlan) scanBatch(batch []*scanCandidate, g *scanGroup) {
 						if at.Before(worst.Recency) || at.Equal(worst.Recency) && d.rel >= worst.Path {
 							skipDate = d.name
 						}
+					}
+					if s.needDayStatCheck(c) {
+						g.skippedDays = append(g.skippedDays, d)
 					}
 					batch = batch[1:]
 					continue

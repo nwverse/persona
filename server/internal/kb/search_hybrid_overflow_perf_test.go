@@ -357,6 +357,78 @@ func TestSearchHybridOverflowMissingFileInterrupts(t *testing.T) {
 				text, total, hitCount, reason, err)
 		}
 	})
+
+	// Regression test for PR #52613 review finding: when an older overflow chat day was skipped
+	// by selectView stat batching (olderDays=true) AND subsequently pruned by dayCanRank/skipDate
+	// because an earlier overflow day already filled the chat bucket (limit=1, no coverage),
+	// a concurrent deletion hidden behind the cached directory listing must still trigger
+	// ErrSearchIncomplete — while a hidden (skipPath-denied) deleted day must NOT interrupt.
+	t.Run("missing_pruned_overflow_day_under_full_bucket", func(t *testing.T) {
+		e, dir, _ := buildHybridOverflowFixture(t, 275, 40)
+
+		// Add a newer overflow chat day that strictly matches the query so limit=1 saturates
+		// the chat bucket before older overflow days are reached (making dayCanRank return false).
+		baseDay := time.Date(2026, 5, 31, 0, 0, 0, 0, time.UTC)
+		pad := strings.Repeat("ordinary baseline archive filler line without target terms\n", 280)
+		winnerDay := baseDay.AddDate(0, 0, -276).Format(time.DateOnly)
+		winnerRel := fmt.Sprintf("chats/fill-000/messages/%s.md", winnerDay)
+		tierWrite(t, dir, winnerRel, "最新溢出命中: 量子网关 灰度发布\n"+pad)
+
+		// Add two much older overflow days (guaranteed past olderDays and rejected by dayCanRank/skipDate).
+		prunedVisibleRel := "chats/fill-001/messages/2018-01-01.md"
+		prunedHiddenRel := "chats/fill-002/messages/2018-01-01.md"
+		tierWrite(t, dir, prunedVisibleRel, "普通历史记录无命中词\n")
+		tierWrite(t, dir, prunedHiddenRel, "隐藏历史记录无命中词\n")
+		if err := ageFiles(dir, 2*time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.UpdateSearchIndex(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		e.Store.search.replaceDirectory(nil)
+
+		// Warm cached ranked order and verify prunedVisibleRel is NOT in the resident v2 snapshot.
+		if _, _, _, err := e.SearchTieredResultsContextOutcome(context.Background(), "量子网关 灰度发布", KindChat, true, 1, nil); err != nil {
+			t.Fatal(err)
+		}
+		if snap := e.Store.search.hybrid.slots[0]; snap != nil {
+			for _, f := range snap.files {
+				if f.rel == prunedVisibleRel || f.rel == prunedHiddenRel {
+					t.Fatalf("fixture error: %s admitted to resident view", f.rel)
+				}
+			}
+		}
+
+		// Delete prunedHiddenRel while preserving parent dir mtime -> must NOT fail when skipPath denies it.
+		hideRemoved := func(rel string) {
+			t.Helper()
+			target := filepath.Join(dir, rel)
+			parent := filepath.Dir(target)
+			info, err := os.Stat(parent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(target); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(parent, info.ModTime(), info.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		hideRemoved(prunedHiddenRel)
+		denyHidden := func(rel string) bool { return rel == prunedHiddenRel }
+		res, reason, _, err := e.SearchTieredResultsContextOutcome(context.Background(), "量子网关 灰度发布", KindChat, true, 1, denyHidden)
+		if err != nil || (reason != kbwire.SearchStopComplete && reason != kbwire.SearchStopResultLimit) || len(res) == 0 {
+			t.Fatalf("missing hidden pruned day must not interrupt: res=%+v reason=%s err=%v", res, reason, err)
+		}
+
+		// Now delete prunedVisibleRel (same date, hits dayCanRank/skipDate) while preserving parent dir mtime -> MUST interrupt.
+		hideRemoved(prunedVisibleRel)
+		res, reason, _, err = e.SearchTieredResultsContextOutcome(context.Background(), "量子网关 灰度发布", KindChat, true, 1, denyHidden)
+		if !errors.Is(err, ErrSearchIncomplete) || reason != kbwire.SearchStopIncomplete || res != nil {
+			t.Fatalf("missing visible pruned overflow day did not interrupt: res=%+v reason=%s err=%v", res, reason, err)
+		}
+	})
 }
 
 // TestSearchPlanFilterTighteningRapid compares tiered search with the exact multi-stage index

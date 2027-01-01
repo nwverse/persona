@@ -212,31 +212,32 @@ type bucketKey struct {
 }
 
 type tieredScan struct {
-	engine           *Engine
-	ctx              context.Context
-	stats            *searchRunStats
-	req              *searchRequest
-	ws               []string
-	filter           *searchFilter
-	kindFilter       string
-	skipPath         func(string) bool
-	scrubText        func(rel, raw string) string
-	skips            []func(string) bool
-	folded           func(string) bool
-	recording        *recordingSearchCache
-	coverage         *searchCoverage
-	alias            *aliasQuery
-	now              time.Time
-	zone             *time.Location
-	dayRanks         map[string]time.Time
-	gen              uint64
-	limit, entityCap int
-	mode, reportMode int
-	minRelaxedHits   int
-	matched          int
-	spill            map[string]*findText
-	knownStats       map[string]fileTime
-	buckets          map[bucketKey]*searchBucket
+	engine            *Engine
+	ctx               context.Context
+	stats             *searchRunStats
+	req               *searchRequest
+	ws                []string
+	filter            *searchFilter
+	kindFilter        string
+	skipPath          func(string) bool
+	scrubText         func(rel, raw string) string
+	skips             []func(string) bool
+	folded            func(string) bool
+	recording         *recordingSearchCache
+	coverage          *searchCoverage
+	alias             *aliasQuery
+	now               time.Time
+	zone              *time.Location
+	dayRanks          map[string]time.Time
+	gen               uint64
+	limit, entityCap  int
+	mode, reportMode  int
+	minRelaxedHits    int
+	matched           int
+	spill             map[string]*findText
+	knownStats        map[string]fileTime
+	verifySkippedDays bool
+	buckets           map[bucketKey]*searchBucket
 }
 
 // calendarRank orders date-only sources by archive day, never by the UTC
