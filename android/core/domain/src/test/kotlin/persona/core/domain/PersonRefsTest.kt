@@ -1,10 +1,21 @@
 package persona.core.domain
 
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import persona.core.contracts.JsonCodec
 import persona.core.contracts.api.PeopleLookupPrefix
+import java.io.File
 
 class PersonRefsTest {
     @Test fun parsesExplicitPersonaPersonUris() {
@@ -228,5 +239,49 @@ class PersonRefsTest {
         assertNull(PeopleLookupPrefix.parseOrNull("-leading"))
         assertNull(PeopleLookupPrefix.parseOrNull("bad prefix"))
         assertNull(PeopleLookupPrefix.parseOrNull("a".repeat(33)))
+    }
+
+    private fun fixtureFile(): File {
+        System.getProperty("persona.repo.root")?.let { root ->
+            val candidate = File(root, "spec/fixtures/people-lookup-bounds/cases.json")
+            if (candidate.isFile) return candidate
+        }
+        var dir: File? = File(System.getProperty("user.dir")).canonicalFile
+        while (dir != null) {
+            val candidate = File(dir, "spec/fixtures/people-lookup-bounds/cases.json")
+            if (candidate.isFile) return candidate
+            dir = dir.parentFile
+        }
+        error("Unable to locate spec/fixtures/people-lookup-bounds/cases.json")
+    }
+
+    private fun expandFixtureString(el: JsonElement): String = when (el) {
+        is JsonPrimitive -> el.content
+        is JsonObject -> el.getValue("prefix").jsonPrimitive.content +
+            el.getValue("repeat").jsonPrimitive.content.repeat(el.getValue("count").jsonPrimitive.int)
+        else -> error("Unexpected fixture string element: $el")
+    }
+
+    @Test fun replaysSharedPeopleLookupBoundsParseHrefFixtures() {
+        val root = JsonCodec.parseToJsonElement(fixtureFile().readText()).jsonObject
+        assertEquals(1, root.getValue("version").jsonPrimitive.int)
+        val cases = root.getValue("parse_href_cases").jsonArray
+        assertTrue(cases.isNotEmpty())
+        for (el in cases) {
+            val tc = el.jsonObject
+            val name = tc.getValue("name").jsonPrimitive.content
+            val href = expandFixtureString(tc.getValue("input").jsonObject.getValue("href"))
+            val expectedEl = tc.getValue("expected")
+            val expected = if (expectedEl is JsonNull) {
+                null
+            } else {
+                val obj = expectedEl.jsonObject
+                PersonCandidate(
+                    query = expandFixtureString(obj.getValue("query")),
+                    source = obj["source"]?.jsonPrimitive?.contentOrNull,
+                )
+            }
+            assertEquals("Fixture case '$name'", expected, PersonRefs.parsePersonaPersonHref(href))
+        }
     }
 }

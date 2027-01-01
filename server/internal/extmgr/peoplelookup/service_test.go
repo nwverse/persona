@@ -7,6 +7,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1043,4 +1045,64 @@ func TestParseSourcelessPersonaURIAndProviderWireQueryProperties(t *testing.T) {
 			}
 		}
 	})
+}
+
+type peopleLookupFixtureString struct {
+	raw string
+}
+
+func (s *peopleLookupFixtureString) UnmarshalJSON(data []byte) error {
+	var plain string
+	if err := json.Unmarshal(data, &plain); err == nil {
+		s.raw = plain
+		return nil
+	}
+	var spec struct {
+		Prefix string `json:"prefix"`
+		Repeat string `json:"repeat"`
+		Count  int    `json:"count"`
+	}
+	if err := json.Unmarshal(data, &spec); err != nil {
+		return err
+	}
+	s.raw = spec.Prefix + strings.Repeat(spec.Repeat, spec.Count)
+	return nil
+}
+
+func TestPeopleLookupQueryBoundsFixtures(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "spec", "fixtures", "people-lookup-bounds", "cases.json"))
+	if err != nil {
+		t.Fatalf("read shared people-lookup-bounds fixture: %v", err)
+	}
+	var doc struct {
+		Version           int `json:"version"`
+		ProviderWireCases []struct {
+			Name  string `json:"name"`
+			Input struct {
+				Prefixes     []string                  `json:"prefixes"`
+				TargetSource string                    `json:"target_source"`
+				Query        peopleLookupFixtureString `json:"query"`
+			} `json:"input"`
+			Expected struct {
+				OK        bool                      `json:"ok"`
+				WireQuery peopleLookupFixtureString `json:"wire_query"`
+			} `json:"expected"`
+		} `json:"provider_wire_cases"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("decode shared people-lookup-bounds fixture: %v", err)
+	}
+	if doc.Version != 1 || len(doc.ProviderWireCases) == 0 {
+		t.Fatalf("unexpected fixture doc: version=%d cases=%d", doc.Version, len(doc.ProviderWireCases))
+	}
+	for _, tc := range doc.ProviderWireCases {
+		t.Run(tc.Name, func(t *testing.T) {
+			p := NewProvider("ext", wire.PeopleLookupContributionID("c"), "Ext", tc.Input.Prefixes, "", "", nil)
+			got, ok := providerWireQuery(p, tc.Input.Query.raw, tc.Input.TargetSource)
+			if ok != tc.Expected.OK || got != tc.Expected.WireQuery.raw {
+				t.Fatalf("providerWireQuery(prefixes=%v, targetSource=%q, query=%q) = (%q, %v), want (%q, %v)",
+					tc.Input.Prefixes, tc.Input.TargetSource, tc.Input.Query.raw, got, ok, tc.Expected.WireQuery.raw, tc.Expected.OK)
+			}
+		})
+	}
 }

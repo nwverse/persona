@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   codePersonCandidate,
@@ -5,6 +6,23 @@ import {
   findTextPersonRefs,
   parsePersonaPersonHref,
 } from "./person-refs";
+
+type FixtureString = string | { prefix: string; repeat: string; count: number };
+
+function expandFixtureString(v: FixtureString): string {
+  return typeof v === "string" ? v : v.prefix + v.repeat.repeat(v.count);
+}
+
+const peopleLookupBoundsFixture = JSON.parse(
+  readFileSync(new URL("../../../spec/fixtures/people-lookup-bounds/cases.json", import.meta.url), "utf8"),
+) as {
+  version: number;
+  parse_href_cases: {
+    name: string;
+    input: { href: FixtureString };
+    expected: { query: FixtureString; source: string | null } | null;
+  }[];
+};
 
 describe("person-refs candidate extraction", () => {
   it("accepts plausible handles and @mentions while rejecting code, paths, domains, and numbers", () => {
@@ -152,5 +170,20 @@ describe("person-refs candidate extraction", () => {
       "dir:bob_li",
       "@octocat",
     ]);
+  });
+
+  it("replays every shared spec/fixtures/people-lookup-bounds parse_href case", () => {
+    expect(peopleLookupBoundsFixture.version).toBe(1);
+    expect(peopleLookupBoundsFixture.parse_href_cases.length).toBeGreaterThan(0);
+    for (const tc of peopleLookupBoundsFixture.parse_href_cases) {
+      const actual = parsePersonaPersonHref(expandFixtureString(tc.input.href));
+      const expected = tc.expected
+        ? {
+            query: expandFixtureString(tc.expected.query),
+            source: tc.expected.source ?? undefined,
+          }
+        : null;
+      expect(actual, tc.name).toEqual(expected);
+    }
   });
 });
