@@ -265,6 +265,12 @@ nonisolated extension APIClient {
         var supervisionBatchMinutes: Int?
         var supervisionTodoIntervalMinutes: Int?
         var supervisionDedupWindowMinutes: Int?
+        /// How often tasks are followed up (#52130): `immediate`, `every_10`, `every_30`, `every_60`, or `custom` for a
+        /// timing that is none of them, with its minutes in `supervisionIntervalMinutes`. nil from an older hub.
+        var supervisionFrequency: String?
+        var supervisionIntervalMinutes: Int?
+        /// How closely tasks are followed up (#52143): `light`, `standard`, `close` or `custom`. nil from an older hub.
+        var supervisionIntensity: String?
         /// Opt-in: non-forbidden command watches need no reviewer/owner card; nil from an older hub.
         var parkWatchAutoApprove: Bool?
         /// Suggest the next message after replies in open chats (#4696). Off by default; nil from a hub without the
@@ -416,6 +422,8 @@ nonisolated extension APIClient {
             case mainSupervisesOwnTasks = "main_supervises_own_tasks", backgroundSupervisor = "background_supervisor"
             case supervisionDigestEnabled = "supervision_digest_enabled", supervisionBatchMinutes = "supervision_batch_minutes"
             case supervisionTodoIntervalMinutes = "supervision_todo_interval_minutes", supervisionDedupWindowMinutes = "supervision_dedup_window_minutes"
+            case supervisionFrequency = "supervision_frequency", supervisionIntervalMinutes = "supervision_interval_minutes"
+            case supervisionIntensity = "supervision_intensity"
             case parkWatchAutoApprove = "park_watch_auto_approve"
             case meetingTranscriptionDefault = "meeting_transcription_default", meetingGlossary = "meeting_glossary"
             case meetingTranscriptionExtension = "meeting_transcription_extension"
@@ -711,6 +719,9 @@ nonisolated extension APIClient {
         var supervisionBatchMinutes: Int?
         var supervisionTodoIntervalMinutes: Int?
         var supervisionDedupWindowMinutes: Int?
+        /// How often (#52130) and how closely (#52143) to follow up, by name; `custom` is never written.
+        var supervisionFrequency: String?
+        var supervisionIntensity: String?
         var parkWatchAutoApprove: Bool?
         /// Hub transcription's settings (phase 5); `[]` clears the glossary. `meeting_transcription_ready` is read-only.
         var meetingTranscriptionDefault: String?
@@ -785,6 +796,7 @@ nonisolated extension APIClient {
             case mainBackgroundFolded = "main_background_folded", mainSupervisesOwnTasks = "main_supervises_own_tasks"
             case supervisionDigestEnabled = "supervision_digest_enabled", supervisionBatchMinutes = "supervision_batch_minutes"
             case supervisionTodoIntervalMinutes = "supervision_todo_interval_minutes", supervisionDedupWindowMinutes = "supervision_dedup_window_minutes"
+            case supervisionFrequency = "supervision_frequency", supervisionIntensity = "supervision_intensity"
             case parkWatchAutoApprove = "park_watch_auto_approve"
             case recentTaskChats = "recent_task_chats", conversationOrder = "conversation_order", leaderOrder = "leader_order"
             case meetingTranscriptionDefault = "meeting_transcription_default", meetingGlossary = "meeting_glossary"

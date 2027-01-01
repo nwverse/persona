@@ -38,6 +38,9 @@ import SwiftUI
         /// One of the three prompt-slimming switches (#29028), saved on its own.
         case promptSlim(AgentFollowUpText.PromptSlim, Bool)
         case mainSupervises(Bool)
+        /// How often and how closely to follow up (#52130, #52143), by the choice's name.
+        case followUpFrequency(String)
+        case followUpIntensity(String)
         case digestEnabled(Bool)
         case digestBatch(Int)
         case digestTodoInterval(Int)
@@ -53,7 +56,7 @@ import SwiftUI
         case namingMax(Int)
         case namingInterval(Int)
 
-        enum Field: Hashable { case startRequested, defaultPermission, workspace, replyWakeDefault, orchestrationPolicy, promptSlim(AgentFollowUpText.PromptSlim), mainSupervises, digestEnabled, digestBatch, digestTodoInterval, digestDedupWindow, agentTasks, waitUntil, closeEndedTerminals, herdrTerminalReclaim, herdrTerminalGrace, idleHours, archiveDays, naming, namingMax, namingInterval }
+        enum Field: Hashable { case startRequested, defaultPermission, workspace, replyWakeDefault, orchestrationPolicy, promptSlim(AgentFollowUpText.PromptSlim), mainSupervises, followUpFrequency, followUpIntensity, digestEnabled, digestBatch, digestTodoInterval, digestDedupWindow, agentTasks, waitUntil, closeEndedTerminals, herdrTerminalReclaim, herdrTerminalGrace, idleHours, archiveDays, naming, namingMax, namingInterval }
 
         var field: Field {
             switch self {
@@ -64,6 +67,8 @@ import SwiftUI
             case .orchestrationPolicy: .orchestrationPolicy
             case .promptSlim(let which, _): .promptSlim(which)
             case .mainSupervises: .mainSupervises
+            case .followUpFrequency: .followUpFrequency
+            case .followUpIntensity: .followUpIntensity
             case .digestEnabled: .digestEnabled
             case .digestBatch: .digestBatch
             case .digestTodoInterval: .digestTodoInterval
@@ -99,6 +104,8 @@ import SwiftUI
                 case .worker: b.promptWorkerSlim = on
                 }
             case .mainSupervises(let on): b.mainSupervisesOwnTasks = on
+            case .followUpFrequency(let name): b.supervisionFrequency = name
+            case .followUpIntensity(let name): b.supervisionIntensity = name
             case .digestEnabled(let on): b.supervisionDigestEnabled = on
             case .digestBatch(let n): b.supervisionBatchMinutes = n
             case .digestTodoInterval(let n): b.supervisionTodoIntervalMinutes = n
@@ -126,6 +133,8 @@ import SwiftUI
             case .orchestrationPolicy(let value, _): s.orchestrationPolicy = value
             case .promptSlim(let which, let on): which.set(on, in: &s)
             case .mainSupervises(let on): s.mainSupervisesOwnTasks = on
+            // Shown only once the hub confirms it: its answer says what the choice also changed.
+            case .followUpFrequency, .followUpIntensity: break
             case .digestEnabled(let on): s.supervisionDigestEnabled = on
             case .digestBatch(let n): s.supervisionBatchMinutes = n
             case .digestTodoInterval(let n): s.supervisionTodoIntervalMinutes = n
@@ -158,6 +167,10 @@ import SwiftUI
             target.orchestrationPolicyNotice = source.orchestrationPolicyNotice
         case .promptSlim(let which): if let v = which.value(in: source) { which.set(v, in: &target) }
         case .mainSupervises: if let v = source.mainSupervisesOwnTasks { target.mainSupervisesOwnTasks = v }
+        case .followUpFrequency:
+            if let v = source.supervisionFrequency { target.supervisionFrequency = v }
+            if let v = source.supervisionIntervalMinutes { target.supervisionIntervalMinutes = v }
+        case .followUpIntensity: if let v = source.supervisionIntensity { target.supervisionIntensity = v }
         case .digestEnabled: if let v = source.supervisionDigestEnabled { target.supervisionDigestEnabled = v }
         case .digestBatch: if let v = source.supervisionBatchMinutes { target.supervisionBatchMinutes = v }
         case .digestTodoInterval: if let v = source.supervisionTodoIntervalMinutes { target.supervisionTodoIntervalMinutes = v }
@@ -175,6 +188,26 @@ import SwiftUI
         }
     }
 
+    /// What the hub changed along with `field`, from its answer: a chosen frequency switches the older digest off, and
+    /// digest settings in effect make the frequency Custom.
+    private static func copyAlong(_ field: Change.Field, from answer: APIClient.AssistantState, to target: inout APIClient.AssistantState) {
+        switch field {
+        case .followUpFrequency: copy(.digestEnabled, from: answer, to: &target)
+        case .digestEnabled, .digestBatch, .digestTodoInterval, .digestDedupWindow: copy(.followUpFrequency, from: answer, to: &target)
+        default: break
+        }
+    }
+
+    /// Whether `answer` has the follow-up choice asked for, from the assistant the page read. True for any other change.
+    private static func confirmsFollowUp(_ change: Change, in answer: APIClient.AssistantState, manager: String?) -> Bool {
+        let ownerMatches = (manager ?? "").isEmpty || answer.manager == manager
+        switch change {
+        case .followUpFrequency(let name): return ownerMatches && answer.supervisionFrequency == name
+        case .followUpIntensity(let name): return ownerMatches && answer.supervisionIntensity == name
+        default: return true
+        }
+    }
+
     /// One pending Full Autonomy confirmation. The alert's button passes back the one it was shown with, so closing
     /// the alert (SwiftUI writes `isPresented = false` before running the button) never loses the owner's answer.
     struct AutonomousConfirmation: Equatable, Identifiable, Sendable {
@@ -187,6 +220,13 @@ import SwiftUI
     private(set) var error: String?
     /// Fields with a write out: their control waits for it.
     private(set) var saving: Set<Change.Field> = []
+    private static let digestFields: Set<Change.Field> = [.digestEnabled, .digestBatch, .digestTodoInterval, .digestDedupWindow]
+    /// Whether `field` waits for a write: its own, or one that changes it too (the frequency and the older digest).
+    func busy(_ field: Change.Field) -> Bool {
+        if saving.contains(field) { return true }
+        if field == .followUpFrequency { return !saving.isDisjoint(with: Self.digestFields) }
+        return Self.digestFields.contains(field) && saving.contains(.followUpFrequency)
+    }
     /// True while the Full Autonomy confirmation is on screen: nothing is sent until the owner confirms it.
     private(set) var autonomousConfirmShown = false
     /// The confirmation the alert asks about; only its own button's answer, given once, sends the write.
@@ -231,6 +271,7 @@ import SwiftUI
         return s.startRequestedTasks != nil || s.taskWorkspacePreference != nil || s.agentReplyWakeDefault != nil
             || !(s.orchestrationPolicy ?? "").isEmpty || unifiedPermissionTier(in: s) != nil
             || s.mainSupervisesOwnTasks != nil || s.agentTasks != nil
+            || s.supervisionFrequency != nil || s.supervisionIntensity != nil
             || s.supervisionDigestEnabled != nil || s.idleCloseHours != nil || s.archiveClosedDays != nil || s.agentAutoNaming != nil || s.closeEndedTerminals != nil
     }
 
@@ -259,10 +300,10 @@ import SwiftUI
         }
     }
 
-    /// Shows the change at once, sends it alone, and keeps the hub's answer for that field; a refusal puts back the value
-    /// the page had and says why.
+    /// Shows the change at once (a follow-up choice only once the hub confirms it), sends it alone, and keeps the hub's
+    /// answer for that field; a refusal puts back the value the page had and says why.
     func set(_ change: Change) async {
-        guard let api = writer, var shown = state, !saving.contains(change.field) else { return }
+        guard let api = writer, var shown = state, !busy(change.field) else { return }
         if Self.unifiedPermissionTier(in: shown) != nil {
             switch change {
             case .defaultPermission, .orchestrationPolicy:
@@ -289,7 +330,14 @@ import SwiftUI
                     throw APIError(status: 0, message: String(localized: "The assistant did not confirm the task orchestration policy. Reload before trying again."))
                 }
             }
-            if var now = state { Self.copy(change.field, from: answer, to: &now); state = now }
+            guard Self.confirmsFollowUp(change, in: answer, manager: before.manager) else {
+                throw APIError(status: 0, message: String(localized: "The Persona server did not confirm the follow-up setting. Reload before trying again."))
+            }
+            if var now = state {
+                Self.copy(change.field, from: answer, to: &now)
+                Self.copyAlong(change.field, from: answer, to: &now)
+                state = now
+            }
             deps.saved(answer)
         } catch {
             if var now = state { Self.copy(change.field, from: before, to: &now); state = now }
@@ -385,6 +433,36 @@ enum AgentFollowUpText {
         switch value {
         case guidedPolicy: String(localized: "Guided (default)")
         case autonomousPolicy: String(localized: "Full Autonomy")
+        default: value
+        }
+    }
+
+    /// How often to follow up (#52130) and how closely (#52143): the hub's names for the choices. `custom`, a timing or
+    /// depth that is none of them, is only shown.
+    static let followUpFrequencies = ["immediate", "every_10", "every_30", "every_60"]
+    static let followUpIntensities = ["light", "standard", "close"]
+    private static let customFollowUp = "custom"
+
+    /// `minutes` is the interval in effect, said with Custom; 0 is older digest settings, which have no one interval.
+    static func followUpFrequency(_ value: String, minutes: Int?) -> String {
+        switch value {
+        case "immediate": return String(localized: "As It Happens (Default) [Agent Follow-Up]")
+        case "every_10": return String(localized: "Every 10 Minutes [Agent Follow-Up]")
+        case "every_30": return String(localized: "Every 30 Minutes [Agent Follow-Up]")
+        case "every_60": return String(localized: "Every Hour [Agent Follow-Up]")
+        case customFollowUp:
+            guard let minutes, minutes > 0 else { return String(localized: "Custom [Agent Follow-Up]") }
+            return String(localized: "Custom, \(minutes) min [Agent Follow-Up]")
+        default: return value
+        }
+    }
+
+    static func followUpIntensity(_ value: String) -> String {
+        switch value {
+        case "light": String(localized: "Light [Agent Follow-Up]")
+        case "standard": String(localized: "Standard (Default) [Agent Follow-Up]")
+        case "close": String(localized: "Close [Agent Follow-Up]")
+        case customFollowUp: String(localized: "Custom [Agent Follow-Up]")
         default: value
         }
     }
@@ -686,7 +764,8 @@ struct AgentFollowUpView: View {
     }
 
     @ViewBuilder private func followUpSection(_ s: APIClient.AssistantState) -> some View {
-        if s.mainSupervisesOwnTasks != nil || s.agentTasks != nil || s.waitUntil != nil || s.agentReplyWakeDefault != nil {
+        if s.mainSupervisesOwnTasks != nil || s.supervisionFrequency != nil || s.supervisionIntensity != nil
+            || s.agentTasks != nil || s.waitUntil != nil || s.agentReplyWakeDefault != nil {
             Section {
                 if s.agentReplyWakeDefault != nil {
                     SegmentedChoice(String(localized: "Wake Persona After Agent Replies"),
@@ -702,6 +781,20 @@ struct AgentFollowUpView: View {
                     SettingsSwitchRow(title: String(localized: "Main Chat Supervises Its Own Tasks"), symbol: Theme.Icon.supervised, titleLines: 2,
                                       accessibilityID: "assistant-main-supervises-own-tasks", isOn: binding(on) { .mainSupervises($0) })
                         .disabled(page.saving.contains(.mainSupervises))
+                }
+                if let frequency = s.supervisionFrequency {
+                    namedChoice(String(localized: "How Often to Follow Up"), Theme.Icon.time, id: "followup-frequency", value: frequency,
+                                choices: AgentFollowUpText.followUpFrequencies, saving: page.busy(.followUpFrequency),
+                                hint: String(localized: "The shortest time between two follow-up rounds of one conversation, finished work included. Questions, failures and urgent work never wait.")) {
+                        AgentFollowUpText.followUpFrequency($0, minutes: s.supervisionIntervalMinutes)
+                    } change: { .followUpFrequency($0) }
+                }
+                if let intensity = s.supervisionIntensity {
+                    namedChoice(String(localized: "How Closely to Follow Up"), Theme.Icon.supervised, id: "followup-intensity", value: intensity,
+                                choices: AgentFollowUpText.followUpIntensities, saving: page.busy(.followUpIntensity),
+                                hint: String(localized: "Light relies on an Agent's report and its evidence. Standard checks each result. Close also follows progress and checks every criterion at its source. Work is never accepted without evidence.")) {
+                        AgentFollowUpText.followUpIntensity($0)
+                    } change: { .followUpIntensity($0) }
                 }
                 if let on = s.agentTasks {
                     SettingsSwitchRow(title: String(localized: "Follow Up Every Agent Persona Starts"), symbol: Theme.Icon.agents, titleLines: 2,
@@ -726,22 +819,22 @@ struct AgentFollowUpView: View {
             Section {
                 SettingsSwitchRow(title: String(localized: "Combine Routine Supervision Reminders"), symbol: Theme.Icon.supervised, titleLines: 2,
                                   accessibilityID: "assistant-supervision-digest", isOn: binding(on) { .digestEnabled($0) })
-                    .disabled(page.saving.contains(.digestEnabled))
+                    .disabled(page.busy(.digestEnabled))
                 if on {
                     if let minutes = s.supervisionBatchMinutes {
                         menu(String(localized: "Combined Message Window"), Theme.Icon.time, id: "followup-digest-batch", value: minutes,
                              choices: AgentFollowUpText.choices(AgentFollowUpText.digestMinutePresets, current: minutes), custom: .digestBatch,
-                             saving: page.saving.contains(.digestBatch)) { AgentFollowUpText.minutes($0) } change: { .digestBatch($0) }
+                             saving: page.busy(.digestBatch)) { AgentFollowUpText.minutes($0) } change: { .digestBatch($0) }
                     }
                     if let minutes = s.supervisionTodoIntervalMinutes {
                         menu(String(localized: "Minimum Gap for the Same Task"), Theme.Icon.time, id: "followup-digest-todo-interval", value: minutes,
                              choices: AgentFollowUpText.choices(AgentFollowUpText.digestMinutePresets, current: minutes), custom: .digestTodoInterval,
-                             saving: page.saving.contains(.digestTodoInterval)) { AgentFollowUpText.minutes($0) } change: { .digestTodoInterval($0) }
+                             saving: page.busy(.digestTodoInterval)) { AgentFollowUpText.minutes($0) } change: { .digestTodoInterval($0) }
                     }
                     if let minutes = s.supervisionDedupWindowMinutes {
                         menu(String(localized: "Similar Reminder Dedup Window"), Theme.Icon.time, id: "followup-digest-dedup", value: minutes,
                              choices: AgentFollowUpText.choices(AgentFollowUpText.digestMinutePresets, current: minutes), custom: .digestDedupWindow,
-                             saving: page.saving.contains(.digestDedupWindow)) { AgentFollowUpText.minutes($0) } change: { .digestDedupWindow($0) }
+                             saving: page.busy(.digestDedupWindow)) { AgentFollowUpText.minutes($0) } change: { .digestDedupWindow($0) }
                     }
                 }
             } header: {
@@ -836,6 +929,30 @@ struct AgentFollowUpView: View {
 
     private func binding(_ value: Bool, _ change: @escaping (Bool) -> AgentFollowUpModel.Change) -> Binding<Bool> {
         Binding(get: { value }, set: { v in Task { await page.set(change(v)) } })
+    }
+
+    /// A row with a menu of named choices and what they mean under it. A value that is none of them (Custom, or a newer
+    /// hub's) shows while it is in effect, and picking it writes nothing.
+    private func namedChoice(_ title: String, _ symbol: String, id: String, value: String, choices: [String], saving: Bool, hint: String,
+                             text: @escaping (String) -> String, change: @escaping (String) -> AgentFollowUpModel.Change) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            Picker(selection: Binding(get: { value }, set: { v in
+                guard v != value, choices.contains(v) else { return }
+                Task { await page.set(change(v)) }
+            })) {
+                if !choices.contains(value) { Text(text(value)).lineLimit(1).tag(value) }
+                ForEach(choices, id: \.self) { choice in Text(text(choice)).lineLimit(1).tag(choice) }
+            } label: {
+                Label { Text(title).lineLimit(2) } icon: { ThemedIcon(symbol) }
+            }
+            .pickerStyle(.menu)
+            .disabled(saving)
+            .accessibilityIdentifier(id)
+            Text(hint)
+                .font(Theme.Font.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     /// A row with a menu of values: the presets, the current one if set elsewhere, and Custom….

@@ -107478,6 +107478,328 @@
         }
       }
     },
+    "How Often to Follow Up": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "How Often to Follow Up"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フォローアップの頻度"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "多久跟进一次"
+          }
+        }
+      }
+    },
+    "The shortest time between two follow-up rounds of one conversation, finished work included. Questions, failures and urgent work never wait.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The shortest time between two follow-up rounds of one conversation, finished work included. Questions, failures and urgent work never wait."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 つの会話でフォローアップを行う最短の間隔です。完了した作業の確認も含みます。質問、失敗、緊急の作業は待ちません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同一个对话两轮跟进之间的最短间隔，已完成的工作也算在内。提问、失败和紧急的事不会等。"
+          }
+        }
+      }
+    },
+    "As It Happens (Default) [Agent Follow-Up]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "As It Happens (Default)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "発生のたび（既定）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "随时跟进（默认）"
+          }
+        }
+      }
+    },
+    "Every 10 Minutes [Agent Follow-Up]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Every 10 Minutes"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "10 分ごと"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每 10 分钟"
+          }
+        }
+      }
+    },
+    "Every 30 Minutes [Agent Follow-Up]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Every 30 Minutes"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "30 分ごと"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每 30 分钟"
+          }
+        }
+      }
+    },
+    "Every Hour [Agent Follow-Up]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Every Hour"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 時間ごと"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每小时"
+          }
+        }
+      }
+    },
+    "Custom [Agent Follow-Up]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Custom"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "カスタム"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自定义"
+          }
+        }
+      }
+    },
+    "Custom, %lld min [Agent Follow-Up]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Custom, %lld min"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "カスタム、%lld 分"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自定义，%lld 分钟"
+          }
+        }
+      }
+    },
+    "How Closely to Follow Up": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "How Closely to Follow Up"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フォローアップの細かさ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跟进得多细"
+          }
+        }
+      }
+    },
+    "Light relies on an Agent's report and its evidence. Standard checks each result. Close also follows progress and checks every criterion at its source. Work is never accepted without evidence.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Light relies on an Agent's report and its evidence. Standard checks each result. Close also follows progress and checks every criterion at its source. Work is never accepted without evidence."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「軽め」は Agent の報告とその証拠をもとに判断します。「標準」は結果を 1 つずつ確認します。「詳細」は進捗も追い、すべての基準を元の情報で確認します。証拠のない作業が承認されることはありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“轻”以 Agent 的报告和证据为准；“标准”会核对每项结果；“严”还会跟进过程，并逐条到源头核实。没有证据的工作一律不会通过验收。"
+          }
+        }
+      }
+    },
+    "Light [Agent Follow-Up]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Light"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "軽め"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "轻"
+          }
+        }
+      }
+    },
+    "Standard (Default) [Agent Follow-Up]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Standard (Default)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "標準（既定）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标准（默认）"
+          }
+        }
+      }
+    },
+    "Close [Agent Follow-Up]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "詳細"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "严"
+          }
+        }
+      }
+    },
+    "The Persona server did not confirm the follow-up setting. Reload before trying again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The Persona server did not confirm the follow-up setting. Reload before trying again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona サーバーがフォローアップの設定を確認できませんでした。再読み込みしてからもう一度お試しください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona 服务器没有确认跟进设置。请重新加载后再试。"
+          }
+        }
+      }
+    },
     "Follow Up Every Agent Persona Starts": {
       "extractionState": "manual",
       "localizations": {
@@ -307467,19 +307789,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "agent follow-up supervise supervisor idle stop archive closed sessions names rename workspace start tasks orchestration autonomy prompt shorter instructions"
+            "value": "agent follow-up supervise supervisor frequency interval how often how closely intensity idle stop archive closed sessions names rename workspace start tasks orchestration autonomy prompt shorter instructions"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "エージェント フォロー 監督 アイドル 停止 アーカイブ セッション 名前 ワークスペース タスク 開始 編成 全自動 プロンプト 簡潔な指示"
+            "value": "エージェント フォロー 監督 頻度 間隔 細かさ アイドル 停止 アーカイブ セッション 名前 ワークスペース タスク 開始 編成 全自動 プロンプト 簡潔な指示"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Agent 跟进 督办 闲置 停止 归档 会话 名字 改名 工作区 派任务 开始 编排 全托管 提示词 精简指令"
+            "value": "Agent 跟进 督办 频率 间隔 多久 多细 闲置 停止 归档 会话 名字 改名 工作区 派任务 开始 编排 全托管 提示词 精简指令"
           }
         }
       }

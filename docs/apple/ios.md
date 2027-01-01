@@ -3252,6 +3252,8 @@ hub sends (`GET /api/v1/assistant`, the value in effect). Who it is for: people 
 | Task orchestration | Task Orchestration | `orchestration_policy` (`guided`) | menu: Guided (default), Full Autonomy |
 | | Shorter Assistant Instructions, Fewer Repeated Context, Shorter Task Worker Instructions | `prompt_runtime_slim`, `prompt_context_dedup`, `prompt_worker_slim` (independent values) | switch each; editable under every tier |
 | Follow-up | Main Chat Supervises Its Own Tasks | `main_supervises_own_tasks` (on) | switch |
+| | How Often to Follow Up | `supervision_frequency` (`immediate`; #52130) | menu: As It Happens, Every 10 Minutes, Every 30 Minutes, Every Hour; Custom with its minutes only while in effect |
+| | How Closely to Follow Up | `supervision_intensity` (`standard`; #52143) | menu: Light, Standard, Close; Custom only while in effect |
 | | Follow Up Every Agent Persona Starts | `agent_tasks` (off) | switch |
 | Tidying up | Stop Idle Agents After | `idle_close_hours` (12; 0 never; at most 8760) | menu: Never, 1, 2, 4, 8, 12, 24, 48 hours, 1 week, Custom… |
 | | Archive Closed Sessions After | `archive_closed_days` (3; 0 never; at most 3650) | menu: Never, 1, 3, 7, 14, 30, 90 days, Custom… |
@@ -3270,6 +3272,11 @@ hub sends (`GET /api/v1/assistant`, the value in effect). Who it is for: people 
   request that names its manager, so those rows need `manager` in the read). The hub's answer is kept for that field
   and handed to `AppModel.assistantConfig`; a refusal puts the page's value back with a toast. A control waits while its
   own write is out.
+- **How often and how closely to follow up** (#52162): a choice is written by its name and shows only once the hub's
+  answer has it, from the same manager; otherwise the old value stays and a toast says so. What the choice also changed
+  (the minutes, the older digest switch) comes from that answer, and a digest change takes the frequency from its own.
+  The frequency and the digest rows wait for each other's writes. Custom (`supervision_interval_minutes` above 0 is said
+  with it) is listed only while it is in effect and is never written.
 - **Full Autonomy** (#26391): choosing it sends nothing yet; an alert says what then runs without a card and what still
   asks. Cancel keeps the policy; Turn On sends the one write that carries `confirm_autonomous: true` (the hub refuses
   `autonomous` without it). Stepping down to Guided is one tap with no alert.

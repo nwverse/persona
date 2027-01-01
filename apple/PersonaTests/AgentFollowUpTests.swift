@@ -80,6 +80,8 @@ struct AgentFollowUpTests {
             (.promptSlim(.contextDedup, true), "prompt_context_dedup", true),
             (.promptSlim(.worker, false), "prompt_worker_slim", false),
             (.mainSupervises(true), "main_supervises_own_tasks", true), (.agentTasks(true), "agent_tasks", true), (.waitUntil(true), "wait_until", true),
+            (.followUpFrequency("every_30"), "supervision_frequency", "every_30"),
+            (.followUpIntensity("close"), "supervision_intensity", "close"),
             (.digestEnabled(true), "supervision_digest_enabled", true),
             (.digestBatch(15), "supervision_batch_minutes", 15),
             (.digestTodoInterval(7), "supervision_todo_interval_minutes", 7),
@@ -419,6 +421,112 @@ struct AgentFollowUpTests {
         let state = try JSON.decoder.decode(APIClient.AssistantState.self, from: Data(json.utf8))
         #expect(state.defaultPermissionMode == "default")
         #expect(!AgentFollowUpModel.offered(state), "Default Permissions lives in Settings › Agent and Direction, not on the Agent Follow-Up page")
+    }
+
+    // MARK: How often and how closely to follow up (#52130, #52143)
+
+    /// The hub's state with both follow-up settings and the older digest switch they go with.
+    private static func followUp(_ frequency: String, _ minutes: Int, intensity: String = "standard", digest: Bool = false,
+                                 manager: String = "assistant") -> String {
+        state.replacingOccurrences(of: #""manager":"assistant","#,
+                                   with: #""manager":"\#(manager)","supervision_frequency":"\#(frequency)","supervision_interval_minutes":\#(minutes),"supervision_intensity":"\#(intensity)","supervision_digest_enabled":\#(digest),"#)
+    }
+
+    @Test func followUpChoicesAreReadAndAnOlderHubHasNone() throws {
+        let s = try JSON.decoder.decode(APIClient.AssistantState.self, from: Data(Self.followUp("custom", 45, intensity: "light").utf8))
+        #expect(s.supervisionFrequency == "custom" && s.supervisionIntervalMinutes == 45 && s.supervisionIntensity == "light")
+
+        let older = try JSON.decoder.decode(APIClient.AssistantState.self, from: Data(Self.state.utf8))
+        #expect(older.supervisionFrequency == nil && older.supervisionIntervalMinutes == nil && older.supervisionIntensity == nil,
+                "no row from a hub without them")
+
+        let old = try JSON.decoder.decode(APIClient.AssistantState.self, from: Data(Self.old.utf8))
+        #expect(!AgentFollowUpModel.offered(old))
+        for field in [#""supervision_frequency":"immediate""#, #""supervision_intensity":"standard""#] {
+            let alone = Self.old.replacingOccurrences(of: #""conversations":[]"#, with: #""conversations":[],\#(field)"#)
+            let state = try JSON.decoder.decode(APIClient.AssistantState.self, from: Data(alone.utf8))
+            #expect(AgentFollowUpModel.offered(state), "\(field)")
+        }
+    }
+
+    /// A choice shows only as the hub answers it, with the minutes and the older digest switch it also changed.
+    @Test func aFollowUpFrequencyShowsOnceConfirmedWithWhatItAlsoChanged() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/assistant", json: Self.followUp("custom", 45, digest: true))
+        let seen = Seen()
+        let page = page(hub, seen: seen)
+        var during: String?
+        var digestWaits = false
+        hub.on("PUT", "/api/v1/assistant") { _ in
+            during = page.state?.supervisionFrequency
+            digestWaits = page.busy(.digestEnabled) && page.busy(.followUpFrequency) && !page.busy(.followUpIntensity)
+            return Data(Self.followUp("every_10", 10).utf8)
+        }
+        await page.load()
+        await page.set(.followUpFrequency("every_10"))
+        #expect(during == "custom" && digestWaits, "not shown before the hub confirms it")
+        #expect(page.state?.supervisionFrequency == "every_10" && page.state?.supervisionIntervalMinutes == 10)
+        #expect(page.state?.supervisionDigestEnabled == false, "the choice switched the older digest off")
+        #expect(seen.saved.count == 1 && seen.toasts.isEmpty && page.saving.isEmpty)
+    }
+
+    @Test func aFollowUpIntensityShowsOnceConfirmed() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/assistant", json: Self.followUp("immediate", 0))
+        let page = page(hub)
+        var during: String?
+        hub.on("PUT", "/api/v1/assistant") { _ in
+            during = page.state?.supervisionIntensity
+            return Data(Self.followUp("immediate", 0, intensity: "light").utf8)
+        }
+        await page.load()
+        await page.set(.followUpIntensity("light"))
+        #expect(during == "standard" && page.state?.supervisionIntensity == "light")
+        let sent = Self.object(hub.sent("PUT", "/api/v1/assistant").first?.body)
+        #expect(sent.count == 1 && sent["supervision_intensity"] as? String == "light", "never with auto_supervision_mode: the hub refuses both")
+    }
+
+    /// An answer without the choice, with another one, or from another assistant leaves the page as it was and says so.
+    @Test func anUnconfirmedFollowUpChoiceIsNotShown() async throws {
+        let shown = Self.followUp("every_30", 30)
+        for answer in [Self.state, shown, Self.followUp("every_60", 60, intensity: "close", manager: "other")] {
+            for change in [AgentFollowUpModel.Change.followUpFrequency("every_60"), .followUpIntensity("close")] {
+                let hub = FakeHub()
+                hub.on("GET", "/api/v1/assistant", json: shown)
+                hub.on("PUT", "/api/v1/assistant", json: answer)
+                let seen = Seen()
+                let page = page(hub, seen: seen)
+                await page.load()
+                await page.set(change)
+                #expect(page.state?.supervisionFrequency == "every_30" && page.state?.supervisionIntervalMinutes == 30, "\(change)")
+                #expect(page.state?.supervisionIntensity == "standard", "\(change)")
+                #expect(seen.toasts.map(\.style) == [.error] && seen.saved.isEmpty && page.saving.isEmpty, "\(change)")
+            }
+        }
+    }
+
+    @Test func turningOnTheOlderDigestShowsTheFrequencyAsCustom() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/assistant", json: Self.followUp("immediate", 0))
+        hub.on("PUT", "/api/v1/assistant", json: Self.followUp("custom", 0, digest: true))
+        let page = page(hub)
+        await page.load()
+        await page.set(.digestEnabled(true))
+        #expect(page.state?.supervisionDigestEnabled == true && page.state?.supervisionFrequency == "custom")
+    }
+
+    @Test func followUpChoicesSayTheirValuesAndCustomIsNotOffered() {
+        #expect(AgentFollowUpText.followUpFrequencies == ["immediate", "every_10", "every_30", "every_60"])
+        #expect(AgentFollowUpText.followUpIntensities == ["light", "standard", "close"])
+        for name in AgentFollowUpText.followUpFrequencies { #expect(AgentFollowUpText.followUpFrequency(name, minutes: 0) != name) }
+        for name in AgentFollowUpText.followUpIntensities { #expect(AgentFollowUpText.followUpIntensity(name) != name) }
+        let custom = String(localized: "Custom [Agent Follow-Up]")
+        #expect(AgentFollowUpText.followUpFrequency("custom", minutes: 45) == String(localized: "Custom, \(45) min [Agent Follow-Up]"))
+        #expect(AgentFollowUpText.followUpFrequency("custom", minutes: 45).contains("45"))
+        #expect(AgentFollowUpText.followUpFrequency("custom", minutes: 0) == custom, "older digest settings have no one interval")
+        #expect(AgentFollowUpText.followUpFrequency("custom", minutes: nil) == custom)
+        #expect(AgentFollowUpText.followUpIntensity("custom") == custom)
+        #expect(AgentFollowUpText.followUpFrequency("every_5", minutes: 5) == "every_5", "a newer hub's choice shows as it is")
     }
 
     @Test func anotherAssistantsPageNamesThatOne() async throws {
