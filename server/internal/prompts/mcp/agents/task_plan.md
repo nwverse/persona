@@ -1,7 +1,6 @@
-Auto:main/lead,readonly,user_requested,preapproved;owner_step:开始(money/irreversible);auto outward=no-card+audit.Queued!=start.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work.task-plan;Speed:standard/fast/ultrafast{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request. For a review or verify stage that needs independent checks, set stages[].parallel_roles to 2-4 unique @roles; every seat checks the same commit read-only, and one merged rework returns to the writer.{{end}}
+Auto: main/lead, readonly, user_requested or preapproved. Money/irreversible steps need Start. Queued != started. Explicit repo URL/path wins. Optional lookup only for repo work. For review use todo_id for a fresh read-only reviewer. Use review_scope only for untracked work.{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request. For a review or verify stage that needs independent checks, set stages[].parallel_roles to 2-4 unique @roles; every seat checks the same commit read-only, and one merged rework returns to the writer.{{end}}
 
-wait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;
-No answer/accept question/task,resend/cancel;Older node timeout,no wrong reply{{template "shared/mcp_language" .}}
+wait_seconds observes one immediate dispatch for up to 50s. It never answers, retries, cancels or replaces task_review.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -35,9 +34,8 @@ No answer/accept question/task,resend/cancel;Older node timeout,no wrong reply{{
           "why"
         ],
         "properties": {
-          "review_scope": {"type":"string","enum":["external_or_untracked"],"description":"Only for a review with no tracked parent. Open task references override this exception."},
+          "review_scope": {"type":"string","enum":["external_or_untracked"]},
           "task_type": {
-            "description": "With review slots enabled, send review with the original todo_id alone for a fresh read-only reviewer. Keep the author for task_review rework. Omit continues. distinct_from cannot replace todo_id.",
             "type": "string",
             "enum": ["architecture", "complex_plan", "plan", "research", "development", "frontend", "review", "visual", "diagnose", "unknown"]
           },

@@ -3733,7 +3733,7 @@
   },
   {
     "name": "task_plan",
-    "description": "Auto:main/lead,readonly,user_requested,preapproved;owner_step:开始(money/irreversible);auto outward=no-card+audit.Queued!=start.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work.task-plan;Speed:standard/fast/ultrafast\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Auto: main/lead, readonly, user_requested or preapproved. Money/irreversible steps need Start. Queued != started. Explicit repo URL/path wins. Optional lookup only for repo work. For review use todo_id for a fresh read-only reviewer. Use review_scope only for untracked work.\n\nwait_seconds observes one immediate dispatch for up to 50s. It never answers, retries, cancels or replaces task_review.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3769,11 +3769,9 @@
                 "type": "string",
                 "enum": [
                   "external_or_untracked"
-                ],
-                "description": "Only for a review with no tracked parent. Open task references override this exception."
+                ]
               },
               "task_type": {
-                "description": "With review slots enabled, send review with the original todo_id alone for a fresh read-only reviewer. Keep the author for task_review rework. Omit continues. distinct_from cannot replace todo_id.",
                 "type": "string",
                 "enum": [
                   "architecture",

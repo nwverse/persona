@@ -97,4 +97,9 @@ For a new worker, set `read_scopes` on its task only when needed. For example, u
 - Omit `workspace` to use the defaults. Read-only work defaults to no workspace. Writable work defaults to a new workspace if the checkout is busy. Saved sources with `task_workflow: "shared_branch"` use the shared branch or container and queue when occupied.
 - An engine setup failure stops dispatch. Acceptance keeps workspaces. Only the owner can close terminals on acceptance.
 
-`wait_seconds` observes one immediately dispatchable task for up to 50 seconds.
+`wait_seconds` observes one immediately dispatchable task for up to 50 seconds. Omit it or set it to zero for a receipt only.
+A queue receipt does not confirm startup. A completed wait refers to the reply for this input.
+A question includes the pending interaction ID. A timeout, cancellation, interruption, unavailable
+session or failure ends observation. Older nodes may time out if they cannot correlate the reply.
+Keep the session ID when available. Waiting neither answers questions nor accepts, retries or cancels work.
+Use `task_review` for the supervisor's decision.
