@@ -22,8 +22,8 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ccplugin"
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
@@ -238,8 +238,6 @@ func claudeCmd(launcher, args, dir string, q func(string) string) string {
 	return inAgentEnv(dir, "HERDR_AGENT=claude "+launcher+" "+args+" --settings "+q(filepath.Join(dir, "claude-settings.json"))+
 		" --mcp-config "+q(filepath.Join(dir, "mcp.json"))+" --allowedTools "+q(ownToolsRule), q)
 }
-
-func claudeTakes(class, content string) bool { return peer.Takes(class, content) }
 
 func (p *fakePlugin) messages() []map[string]any {
 	p.mu.Lock()
@@ -510,11 +508,11 @@ func fakeClaudeHomeFiles(t *testing.T, script string) {
 		os.Unsetenv(k)
 	}
 	// Nor the machine's managed Claude Code policy (claudeEndpoint and resumeModelOf read it first).
-	managed, managedPaths, managedDirs := claudeManagedSettingsFiles, claudeManagedSettings, claudeManagedSettingsDirs
+	managed, managedPaths, managedDirs := claudeManagedSettingsFiles, secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs
 	claudeManagedSettingsFiles = func() []string { return nil }
-	claudeManagedSettings, claudeManagedSettingsDirs = nil, nil
+	secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs = nil, nil
 	t.Cleanup(func() {
-		claudeManagedSettingsFiles, claudeManagedSettings, claudeManagedSettingsDirs = managed, managedPaths, managedDirs
+		claudeManagedSettingsFiles, secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs = managed, managedPaths, managedDirs
 	})
 }
 

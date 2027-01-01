@@ -35,7 +35,7 @@ func (n *Node) InstalledClaude(ctx context.Context) string {
 }
 
 func (n *Node) roundActivity(p *nodeassistant.Process) bool {
-	return n.subagentUnder(p) || n.hookFlights.active(p.ID())
+	return n.subagentUnder(p) || n.flow.InFlight(p.ID())
 }
 
 // settleSoon has p, a round's process that just printed a line, looked at once it may have settled (roundSettled).

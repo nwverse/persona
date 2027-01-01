@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extmgr/memoryrpc"
+	"github.com/nwverse/persona/server/internal/kb/eventstore"
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
@@ -56,9 +57,15 @@ func (a archiveMemoryPurge) documents(ctx context.Context, chats []kbwire.Retain
 	if len(chats) == 0 {
 		return nil, nil
 	}
-	store, ok := a.manager.store.(interface {
+	type retainPurgeCandidateStore interface {
 		KBRetainPurgeCandidates(context.Context, kbwire.EventConsumer, []string) ([]kbwire.RetainPurgeCandidate, error)
-	})
+	}
+	store, ok := a.manager.store.(retainPurgeCandidateStore)
+	if !ok {
+		if es := eventstore.StoreOf(a.manager.store); es != nil {
+			store, ok = es, true
+		}
+	}
 	if !ok {
 		return nil, memorypurge.ErrUnavailable
 	}

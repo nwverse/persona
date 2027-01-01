@@ -21,6 +21,8 @@ import type * as ReplyModelMod from "./chat/ReplyModel";
 import type * as SentMod from "./assistant/Sent";
 import type * as SideReq from "./chat/SideRequestLabel";
 import type * as Peer from "./chat/PeerMessages";
+import { preloadMessagesAfterPaint } from "./chat/MessagesAfterPaint";
+export { InjectedHint, MergedBubble } from "./chat/MessagesAfterPaint";
 import { ENGINE_DIVIDER_HEIGHT, MODEL_DIVIDER_HEIGHT } from "./chat/virtual/estimate";
 
 /** Where a session dragged over a single chat can be dropped to split the view (App.tsx SingleChatSplitDropDock).
@@ -30,6 +32,8 @@ export const SplitDropZones = lazyOverlay(() => import("./SplitDropZones").then(
 
 /** What to do about a turn that ended on a model error (lib/turn-error-help.ts), for its error card. */
 export const turnErrorHelp = onDemand(() => import("../lib/turn-error-help"));
+/** Eligibility & resend helpers for "Compact and send again" / safeguards resend (lib/compact-resend.ts), prefetched after paint. */
+export const compactResendHelper = onDemand(() => import("../lib/compact-resend"));
 
 export { RETRY_MS } from "./LazyPart";
 
@@ -178,7 +182,7 @@ const botBlocked = { preload: () => import("../lib/bot-blocked") };
  *  asks for with Data Saver on too: they are drawn when the network or the server is failing, when their own fetch
  *  would likely fail as well. And what closes the chats of a blocked bot, which is no convenience to save. */
 export function preloadAfterPaint(only?: "notice"): Promise<unknown> {
-  const parts = only === "notice" ? [LazyNotice, LazyHint, botBlocked] : [SplitDropZones, LazyNotice, LazyHint, LazyContextGroup, LazyQuoteStack, LazyReplyModelLabel, LazySentLine, LazyCompactDivider, LazyEngineSwitchDivider, LazyModelChangeDivider, LazyCardReplyNote, LazySideRequestFrame, LazyCollapsedComposerModel, LazyPeerMessage, LazyLoopTick, LazyForwardBars, LazyForwardBlock, LazyForwardCards, { preload: turnErrorHelp.load }, botBlocked];
+  const parts = only === "notice" ? [LazyNotice, LazyHint, botBlocked] : [SplitDropZones, LazyNotice, LazyHint, LazyContextGroup, LazyQuoteStack, LazyReplyModelLabel, LazySentLine, LazyCompactDivider, { preload: preloadMessagesAfterPaint }, LazyEngineSwitchDivider, LazyModelChangeDivider, LazyCardReplyNote, LazySideRequestFrame, LazyCollapsedComposerModel, LazyPeerMessage, LazyLoopTick, LazyForwardBars, LazyForwardBlock, LazyForwardCards, { preload: turnErrorHelp.load }, { preload: compactResendHelper.load }, botBlocked];
   const all = Promise.all(parts.map((part) => part.preload()));
   all.catch(() => window.addEventListener("online", () => void preloadAfterPaint(only).catch(() => {}), { once: true }));
   return all;

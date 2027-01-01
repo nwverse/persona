@@ -2600,6 +2600,183 @@ static void check_reply_and_color(const char *fixtures, const char *manifest_pat
     persona_core_bytes_free(empty);
 }
 
+/* ---------- sidebar and usage replays ---------- */
+
+static JValue *sidebar_usage_fixture(const char *fixtures, const char *file) {
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/%s", fixtures, file);
+    return load_json(path);
+}
+
+static void expect_projection(Projection project, const char *domain, const char *name,
+                              const JValue *input, const JValue *expected) {
+    JValue *actual = project_case(project, input);
+    if (!actual || !expected || !jequal(actual, expected)) fail(domain, name, "complete JSON result differs");
+    jfree(actual);
+}
+
+/* The alias and product fixtures are objects, not arrays of named cases. Pin the exact
+ * key sequence independently and reject a swapped manifest even if both values agree. */
+static int object_manifest_matches(const JValue *object, const JValue *names, size_t count) {
+    if (!object || object->kind != J_OBJECT || jcount(object) != count || !names ||
+        names->kind != J_ARRAY || jcount(names) != count) return 0;
+    for (size_t i = 0; i < count; ++i) {
+        const char *name = jstr(jat(names, i));
+        if (!name || !*name || strcmp(object->u.object.members[i].key, name)) return 0;
+        for (size_t j = 0; j < i; ++j) if (jequal(jat(names, i), jat(names, j))) return 0;
+    }
+    return 1;
+}
+
+static void check_navigation(const char *fixtures, const JValue *manifest) {
+    const char *domain = "navigation";
+    JValue *doc = sidebar_usage_fixture(fixtures, "navigation/sidebar-default-hidden.json");
+    const JValue *cases = jget(doc, "cases"), *names = jget(manifest, domain), *sections = jget(manifest, "sections");
+    const char *capability = jstr(jget(doc, "capability"));
+    long version = 0;
+    if (!jint(jget(doc, "version"), &version) || version != 1 || !capability ||
+        strcmp(capability, "navigation_sidebar_visibility_v2") || !ordered_manifest_matches(cases, names, 5) ||
+        !sections || sections->kind != J_ARRAY || jcount(sections) != 5) {
+        fail(domain, "manifest", "version, capability, case names, order or sections differ");
+    } else {
+        reject_swapped_names(domain, "manifest", cases, names);
+        for (size_t i = 0; i < 5; ++i) {
+            const JValue *row = jat(cases, i);
+            JValue *expected = jclone(jget(row, "expected"));
+            if (!jset(expected, "sections", jclone(jat(sections, i)))) fail(domain, "sections", "missing sections");
+            expect_projection(persona_core_project_navigation, domain, jstr(jat(names, i)), jget(row, "input"), expected);
+            jfree(expected);
+        }
+    }
+    jfree(doc);
+    doc = sidebar_usage_fixture(fixtures, "navigation/sidebar-page-aliases.json");
+    const JValue *aliases = jget(manifest, "aliases"), *web = jget(doc, "web"), *legacy = jget(doc, "harmonyAliases");
+    if (!object_manifest_matches(doc, aliases, 2) || !web || web->kind != J_OBJECT ||
+        !legacy || legacy->kind != J_OBJECT || jcount(legacy) != 4) {
+        fail(domain, "aliases", "expected both saved spellings and all alias fields");
+    } else {
+        JValue *request = jnew(J_OBJECT);
+        if (!jset(request, "pages", jclone(web))) {
+            fail(domain, "aliases", "cannot build request");
+            jfree(request);
+            jfree(doc);
+            return;
+        }
+        JValue *pages = jget(request, "pages");
+        expect_projection(persona_core_project_navigation, domain, "web", request, web);
+        for (size_t i = 0; i < jcount(legacy); ++i) {
+            JMember field = legacy->u.object.members[i];
+            if (!jset(pages, field.key, jclone(field.value))) fail(domain, "aliases", "cannot overlay alias");
+        }
+        if (jequal(pages, web)) fail(domain, "aliases", "no legacy spelling exercised");
+        expect_projection(persona_core_project_navigation, domain, "harmonyAliases", request, web);
+        jfree(request);
+    }
+    jfree(doc);
+    check_display_errors(persona_core_project_navigation, domain);
+    expect_empty(persona_core_project_navigation, domain, "duplicate_assignment", "{\"pages\":{\"assign\":{\"kb\":\"a\",\"kb\":\"b\"}}}");
+    expect_empty(persona_core_project_navigation, domain, "duplicate_extra", "{\"pages\":{\"future\":1,\"future\":2}}");
+    expect_empty(persona_core_project_navigation, domain, "wrong_list", "{\"pages\":{\"shown\":true}}");
+    expect_empty(persona_core_project_navigation, domain, "injected", "{\"catalog\":[],\"record\":{},\"shown\":[]}");
+}
+
+static void check_usage_windows(const char *fixtures, const JValue *manifest) {
+    const char *domain = "usage_windows";
+    JValue *doc = sidebar_usage_fixture(fixtures, "usage-windows/visibility.json");
+    const JValue *accounts = jget(doc, "accounts"), *rows = jget(manifest, domain);
+    if (!jstr(jget(doc, "now")) || !accounts || accounts->kind != J_ARRAY || jcount(accounts) != 4 ||
+        !rows || rows->kind != J_ARRAY || jcount(rows) != 4 || jcount(jget(doc, "visible")) != 2) {
+        fail(domain, "manifest", "missing accounts, policy rows or visible IDs");
+    } else {
+        JValue *request = jnew(J_OBJECT), *expected = jnew(J_OBJECT);
+        jset(request, "now", jclone(jget(doc, "now")));
+        jset(request, "accounts", jclone(accounts));
+        jset(expected, "visible", jclone(jget(doc, "visible")));
+        jset(expected, "rows", jclone(rows));
+        expect_projection(persona_core_project_usage_windows, domain, "filter", request, expected);
+        JValue *wrong = jclone(expected);
+        JValue *actual = project_case(persona_core_project_usage_windows, request);
+        if (!actual || !jset(wrong, "visible", jnew(J_ARRAY)) || jequal(actual, wrong))
+            fail(domain, "filter", "wrong visibility not detected");
+        jfree(wrong);
+        wrong = jclone(expected);
+        if (!actual || !jset(jat(jget(wrong, "rows"), 0), "stale", jbool_value(1)) || jequal(actual, wrong))
+            fail(domain, "filter", "wrong stale flag not detected");
+        jfree(wrong);
+        jfree(actual);
+        jfree(request);
+        jfree(expected);
+        for (size_t i = 0; i < 4; ++i) {
+            const JValue *account = jat(accounts, i), *row = jat(rows, i);
+            const char *id = jstr(jget(account, "id"));
+            if (!id || !jstr(jget(row, "id")) || strcmp(id, jstr(jget(row, "id")))) {
+                fail(domain, "manifest", "wrong account order");
+                continue;
+            }
+            request = jnew(J_OBJECT);
+            jset(request, "now", jclone(jget(doc, "now")));
+            jset(request, "account", jclone(account));
+            expect_projection(persona_core_project_usage_windows, domain, id, request, jget(row, "stale"));
+            jfree(request);
+        }
+    }
+    jfree(doc);
+    check_display_errors(persona_core_project_usage_windows, domain);
+    expect_empty(persona_core_project_usage_windows, domain, "missing_now", "{\"account\":{}}");
+    expect_empty(persona_core_project_usage_windows, domain, "bad_now", "{\"now\":\"invalid\",\"accounts\":[]}");
+}
+
+static void check_agent_names(const char *fixtures, const JValue *manifest) {
+    const char *domain = "agent_names";
+    JValue *doc = sidebar_usage_fixture(fixtures, "agent-names/names.json");
+    const JValue *names = jget(doc, "names"), *kinds = jget(manifest, domain);
+    long version = 0;
+    if (!jint(jget(doc, "version"), &version) || version != 1 || !object_manifest_matches(names, kinds, 10)) {
+        fail(domain, "manifest", "version, agent kinds or order differ");
+    } else {
+        JValue *batch = jnew(J_OBJECT), *expected = jnew(J_ARRAY);
+        jset(batch, "kinds", jclone(kinds));
+        for (size_t i = 0; i < 10; ++i) {
+            const char *kind = jstr(jat(kinds, i));
+            JValue *single = jnew(J_OBJECT);
+            jset(single, "kind", jstring(kind));
+            expect_projection(persona_core_project_agent_names, domain, kind, single, jget(names, kind));
+            jpush(expected, jclone(jget(names, kind)));
+            jfree(single);
+        }
+        static const char *const readers[] = {"session", "apple_usage", "android_usage"};
+        for (size_t i = 0; i < 3; ++i) {
+            jset(batch, "reader", jstring(readers[i]));
+            expect_projection(persona_core_project_agent_names, domain, readers[i], batch, expected);
+        }
+        if (jcount(expected) == 10) {
+            JValue *first = jat(expected, 0);
+            expected->u.array.items[0] = jat(expected, 1);
+            expected->u.array.items[1] = first;
+            JValue *actual = project_case(persona_core_project_agent_names, batch);
+            if (!actual || jequal(actual, expected)) fail(domain, "batch", "wrong product order not detected");
+            jfree(actual);
+        } else fail(domain, "batch", "incomplete product list");
+        jfree(batch);
+        jfree(expected);
+    }
+    jfree(doc);
+    check_display_errors(persona_core_project_agent_names, domain);
+    expect_empty(persona_core_project_agent_names, domain, "wrong_type", "{\"kinds\":[false]}");
+    expect_empty(persona_core_project_agent_names, domain, "ambiguous", "{\"kind\":\"x\",\"kinds\":[]}");
+}
+
+static void check_sidebar_usage(const char *fixtures, const char *path) {
+    int before = failures;
+    JValue *manifest = load_json(path);
+    if (jcount(manifest) != 5) fail("sidebar-usage", "manifest", "missing or extra sections");
+    check_navigation(fixtures, manifest);
+    check_usage_windows(fixtures, manifest);
+    check_agent_names(fixtures, manifest);
+    jfree(manifest);
+    if (failures == before) puts("c-abi: navigation 5/5 + 2 aliases, usage 4/4 + filter, agent names 10/10 + 3 batches; swapped order rejected");
+}
+
 static void check_deep_links(const char *fixtures, const char *manifest_path) {
     static const struct { const char *op; size_t count; } suites[] = {{"build", 28}, {"links", 4}, {"parse", 78}};
     const char *domain = "deep-links";
@@ -3466,12 +3643,12 @@ static void check_storage(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 17) {
+    if (argc != 18) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
                         "<background fold manifest> <link and title manifest> <counts manifest> <tool names manifest> "
-                        "<reply language and look colors manifest>\n");
+                        "<reply language and look colors manifest> <sidebar and usage manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -3493,6 +3670,8 @@ int main(int argc, char **argv) {
         "model-names/names.json", "file-kinds/kinds.json",
         "counts/views.json", "token-count/cases.json",
         "tool-names/cases.json", "reply-language/cases.json", "look-colors/cases.json",
+        "navigation/sidebar-default-hidden.json", "navigation/sidebar-page-aliases.json",
+        "usage-windows/visibility.json", "agent-names/names.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
     };
@@ -3532,6 +3711,7 @@ int main(int argc, char **argv) {
     check_counts(argv[1], argv[14]);
     check_tool_names(argv[1], argv[15]);
     check_reply_and_color(argv[1], argv[16]);
+    check_sidebar_usage(argv[1], argv[17]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();

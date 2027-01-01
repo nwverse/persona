@@ -26,6 +26,7 @@ import { hasEffortOnly, hasModes } from "./session-actions";
 import { speedId } from "./session-speed";
 import type { Launcher, Session } from "./types";
 import { chosenManager, defaultKnown, defaultManager, onDefaultManager, onManagerChoice } from "./manager-choice";
+import { registerSessionModelsReader } from "./model-catalog-scope";
 
 /** One launcher's list as read: `list` undefined until a read answered, null from an older hub (it has no list). */
 export interface ModelList {
@@ -566,6 +567,8 @@ export function resetModelListsForTests(): void {
 
 /** Subscribes to every change of what was read (views/NewAgentModel.tsx useModelList follows one list with it). */
 export const subscribeModelLists = subscribe;
+
+registerSessionModelsReader({ subscribe, modelList, replyAliases, mainDefault });
 
 // For lib/session-model-more.ts only: the model panels' half, which loads with the panels rather than with the first
 // screen.

@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -69,7 +70,7 @@ func TestVisitorUnisolatedStartPathsMarkNewSession(t *testing.T) {
 		if got, unsure := n.visitorIn([]int{990003, 990002, 990001}, 0, 0); got != id || len(unsure) > 0 {
 			t.Errorf("a command in the visitor's terminal is %q's (%q), want %q", got, unsure, id)
 		}
-		n.panes.SwitchHosts(seedGrants{n.paneGrants()}) // as right after the node started again
+		n.panes.SwitchHosts(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}) // as right after the node started again
 		if got, _ := n.visitorIn([]int{990003, 990002, 990001}, 0, 0); got != id {
 			t.Errorf("before the terminals were listed, a command in the visitor's is %q's, want %q", got, id)
 		}

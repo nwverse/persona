@@ -114,7 +114,7 @@ func (n *Node) pollDialog(id, pane string, pid int, report dialogwire.OSC7501Sta
 func (n *Node) readDialogFor(pane string, p *paneDialog, codex bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	before := n.books().Picks().BeforeRead(pane)
-	text, err := n.dialogScreen(ctx, pane)
+	text, err := n.DialogScreen(ctx, pane)
 	cancel()
 	head := ""
 	if err == nil && codex {
@@ -161,7 +161,7 @@ func (n *Node) ForgetDialog(pane string) {
 	n.dialogs.mu.Lock()
 	delete(n.dialogs.m, pane)
 	n.dialogs.mu.Unlock()
-	n.forgetAllowDialog(pane)
+	n.ForgetAllowDialog(pane)
 }
 
 // forgetDialogs drops the panes no longer live.
@@ -237,12 +237,12 @@ func (n *Node) codexForceCloseWait(ctx context.Context, id string, a host.Agent,
 
 // dialogShown reads the pane now: a forced close must not act on a dialog already gone.
 func (n *Node) dialogShown(ctx context.Context, pane string) bool {
-	text, err := n.dialogScreen(ctx, pane)
+	text, err := n.DialogScreen(ctx, pane)
 	return err == nil && screen.DialogHead(text) != ""
 }
 
 func (n *Node) codexHooksShown(ctx context.Context, pane string) bool {
-	text, err := n.dialogScreen(ctx, pane)
+	text, err := n.DialogScreen(ctx, pane)
 	return err == nil && codexask.RestingDialogHead(text) != ""
 }
 

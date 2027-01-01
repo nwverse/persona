@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -58,9 +59,9 @@ func (s *Service) taskCloseWorkSnapshot(t Todo, now time.Time) *taskCloseWork {
 		if len(items) != 0 {
 			b := &s.taskActivity
 			b.mu.Lock()
-			quote := b.ownerExcerpt[runtimeListID(a.MachineID, a.SessionID)]
+			quote := b.ownerExcerpt[archiveread.RuntimeListID(a.MachineID, a.SessionID)]
 			b.mu.Unlock()
-			return &taskCloseWork{session: runtimeListID(a.MachineID, a.SessionID), title: fleetview.AgentTitle(fleetlive.SessionTitle(&c), 80), items: strings.Join(items, ", "), quote: quote,
+			return &taskCloseWork{session: archiveread.RuntimeListID(a.MachineID, a.SessionID), title: fleetview.AgentTitle(fleetlive.SessionTitle(&c), 80), items: strings.Join(items, ", "), quote: quote,
 				machine: a.MachineID, sessionID: a.SessionID, kinds: strings.Join(kinds, ","), wakeAt: wakeAt}
 		}
 	}
@@ -79,7 +80,7 @@ func (s *Service) rememberTaskCloseExcerpt(ref SessionRef, text string) {
 	if b.ownerExcerpt == nil || len(b.ownerExcerpt) >= 512 {
 		b.ownerExcerpt = make(map[string]string)
 	}
-	b.ownerExcerpt[runtimeListID(ref.MachineID, ref.SessionID)] = textfmt.Cut(text, 200)
+	b.ownerExcerpt[archiveread.RuntimeListID(ref.MachineID, ref.SessionID)] = textfmt.Cut(text, 200)
 }
 
 type taskCloseToolRefusal struct {

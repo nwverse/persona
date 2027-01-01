@@ -478,7 +478,7 @@ usage record is bypassed — the MCP server unpacks the envelope and runs the or
   canonical name drives tool-view correlation, runtime permission cards and the Codex live-tool status row. A
   malformed envelope or empty inner name falls back to the meta name instead of guessing.
 - **"Always" remembers the original tool, not the meta-tool.** On an Agent card, choosing "Always allow" writes a
-  grant in the node's process-memory table `fold_grants[sessionID][innerName]` (`server/internal/node/nodekit/fold_grants.go`)
+  grant in the node's process-memory table `fold_grants[sessionID][innerName]` (`server/internal/node/hooks/fold_grants.go`)
   and deliberately writes **no** `addRules` rule for `persona_tool_call`: a meta-tool rule would match every folded
   tool and become a wildcard. The next meta-call wrapping the same original name is allowed by the hook without a
   card; a call wrapping a different original name still shows its own card, and choosing Always for it grants only
@@ -1366,7 +1366,7 @@ Therefore this global group:
 - **Report only**: SessionStart, `UserPromptSubmit`, Stop, Notification, plus `PreToolUse` / PostToolUse for `AskUserQuestion` / `ExitPlanMode` (card appearance / answer signals). Every entry `async: true`, `timeout: 10`; **no** `PermissionRequest`, Elicitation, or phone-waiting PreToolUse.
 - **No answers**: phone answers still use screen cards and keys (“Screen cards for multiselect questions”).
 - **Hook process**: command `<personad> hook --persona-global` (`runHook`). With no herdr / Orca pane variable (empty `HookPane`), or absent `node.sock`, **exit immediately without output**, no socket connection / wait. Connected waits at most 3 seconds; output always empty. Like plugin hooks, carries owning Claude PID / start time to protect counters from PID reuse.
-- **No duplicate reports**: Persona-started sessions already load persona-hooks. Node identifies session ID: `n.state` sessions (started, resumed, forked by Persona) and assistant sessions are excluded, including turn counting (`takesReport`, `node/hooks.go`). An environment marker would require modifying launcher commands with assignment before user shell functions, differing in fish / zsh, so not used.
+- **No duplicate reports**: Persona-started sessions already load persona-hooks. Node identifies session ID: `n.state` sessions (started, resumed, forked by Persona) and assistant sessions are excluded, including turn counting (`TakesReport`, `node/hooks/observation.go`). An environment marker would require modifying launcher commands with assignment before user shell functions, differing in fish / zsh, so not used.
 - **No pane binding**: global hooks never call bindPane. Tmux servers (botmux) inherit `HERDR_PANE_ID` into later Claude processes; binding would steal the pane from its actual Claude (see Session IDs and transcripts). Node finds session / pane associations itself.
 - **Not treated as Persona hooks by hub**: node `hook.event` includes `report_only: true`; hub does not add session to hooked / hasHooks. Otherwise screen cards wait 1.5 seconds for a hook card that will never arrive. `hook_event` broadcasts still refresh session run state (`../protocol/protocol.md`), and Stop `stop_sig` remains deduplicated.
 - **Still drive turn counting**: these are the only signals for user-started sessions; `UserPromptSubmit` / Stop enter node turn counters. State rules: `../protocol/agent-states.md` (“Hook turn signals”).

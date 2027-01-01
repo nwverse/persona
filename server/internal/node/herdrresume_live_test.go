@@ -21,6 +21,7 @@ import (
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 )
 
@@ -219,7 +220,7 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 		list := make([]host.Agent, len(agents))
 		n.mu.Lock()
 		for i, a := range agents {
-			n.panes.Bind(n.paneGrants(), a.pane, a.id)
+			n.panes.Bind(readonlyreport.NewPaneGrants(&n.reportGrants), a.pane, a.id)
 			list[i] = host.Agent{Agent: "claude", PaneID: a.pane}
 		}
 		n.mu.Unlock()

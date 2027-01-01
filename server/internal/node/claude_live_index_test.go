@@ -4,6 +4,7 @@ package node
 
 import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 
 	"context"
 	"os"
@@ -25,7 +26,7 @@ func TestSessionListIdleClaudeSharesListPass(t *testing.T) {
 	usageTempRootsAre(t, home)
 	n := &Node{
 		home: home, dir: t.TempDir(), panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), panePIDs: map[string]panePID{},
-		hooks: newHookTurns(), runtimes: newRuntimeDir(), state: newRecords(),
+		flow: hooks.NewState(hooks.NewTurns(canBypassHook)), runtimes: newRuntimeDir(), state: newRecords(),
 	}
 	testSetScan(n, func() map[int]claude.ProcEnv { return nil })
 	var roots []string

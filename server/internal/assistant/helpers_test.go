@@ -82,24 +82,6 @@ func (s *Service) accepted(ctx context.Context, id, card string) bool {
 	return ok.taken
 }
 
-// agentArchiveChanges is when each of machine's archive records last changed, by session id. A later archive/restore
-// supersedes an older delete tombstone. A subsequent explicit delete still works, without a non-atomic write to two
-// settings keys.
-func (svc *Service) agentArchiveChanges(machine string) map[string]time.Time {
-	out := map[string]time.Time{}
-	defer svc.agentArchives.snapshot.Read()()
-	records := svc.agentArchives.snapshot.Load()
-	if records == nil {
-		return out
-	}
-	for _, rec := range *records {
-		if rec.Session.MachineID == machine {
-			out[rec.Session.SessionID] = rec.ChangedAt
-		}
-	}
-	return out
-}
-
 // inboxAgentPrompt is the AI twin's first message for an item (prompts/inbox/agent.md).
 func (b *inboxBook) inboxAgentPrompt(it *record.InboxItem, owner string, kbc *prompts.KBContext) string {
 	return b.inboxAgentPromptFor(it, owner, kbc, nil, 1, time.UTC)

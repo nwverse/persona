@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/larkgate/approval"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
@@ -446,7 +447,7 @@ func assertAssistantBypassClassification(t *testing.T, command string, cards int
 			}
 			if adapter == "claude" {
 				raw, _ := json.Marshal(map[string]string{"command": command})
-				out, err := preToolOutput(n.commandGate().Review(context.Background(), hookInput{SessionID: testThread, Cwd: cwd, ToolInput: raw}, command, proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)}))
+				out, err := preToolOutput(n.commandGate().Review(context.Background(), hookwire.Input{SessionID: testThread, Cwd: cwd, ToolInput: raw}, command, proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)}))
 				if err != nil {
 					t.Fatal(err)
 				}

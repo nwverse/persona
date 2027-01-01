@@ -136,6 +136,54 @@ func TestAPIBaseURLAndLaunchBaseURL(t *testing.T) {
 			"https://api.openai.com/v1",
 		},
 		{
+			ManagedLauncher{Kind: "api", API: "responses", BaseURL: "https://gw.example"},
+			"https://gw.example/v1",
+		},
+		{
+			ManagedLauncher{Kind: "api", API: "responses", BaseURL: "https://api.openai.com/"},
+			"https://api.openai.com/v1",
+		},
+		{
+			ManagedLauncher{Kind: "api", API: "responses", BaseURL: "https://api.openai.com/v1/"},
+			"https://api.openai.com/v1",
+		},
+		{
+			ManagedLauncher{Agent: "codex", BaseURL: "https://api.openai.com"},
+			"https://api.openai.com/v1",
+		},
+		{
+			ManagedLauncher{Agent: "codex", BaseURL: "https://gw.example/api/v1/"},
+			"https://gw.example/api/v1",
+		},
+		{
+			ManagedLauncher{Agent: "codex", BaseURL: "https://gw.example/openai/v1"},
+			"https://gw.example/openai/v1",
+		},
+		{
+			ManagedLauncher{Agent: "codex", BaseURL: "https://gw.example/v1beta"},
+			"https://gw.example/v1beta",
+		},
+		{
+			ManagedLauncher{Agent: "codex", BaseURL: "https://gateway.example/inference/go/openai/v1"},
+			"https://gateway.example/inference/go/openai/v1",
+		},
+		{
+			ManagedLauncher{Agent: "codex", BaseURL: "https://gateway.example/openai/deployments/demo?api-version=2024-10-21"},
+			"https://gateway.example/openai/deployments/demo?api-version=2024-10-21",
+		},
+		{
+			ManagedLauncher{Agent: "codex", BaseURL: "HTTPS://Gateway.Example"},
+			"HTTPS://Gateway.Example/v1",
+		},
+		{
+			ManagedLauncher{Agent: "codex", BaseURL: "https://user:pass@gw.example/v1"},
+			"https://user:pass@gw.example/v1",
+		},
+		{
+			ManagedLauncher{Agent: "codex", BaseURL: "https://gw.example/v1#top"},
+			"https://gw.example/v1#top",
+		},
+		{
 			ManagedLauncher{Kind: "api", API: "messages", BaseURL: "https://opencode.ai/inference/go/anthropic/v1/messages"},
 			"https://opencode.ai/inference/go/anthropic",
 		},

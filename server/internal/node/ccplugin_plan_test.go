@@ -37,7 +37,7 @@ func TestCCPluginDesktopExitPlanMode(t *testing.T) {
 			h.mu.Unlock()
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			in := hookInput{SessionID: sidA, ToolName: "ExitPlanMode", ToolInput: hookwire.Payload(`{"plan":"Step 1"}`)}
+			in := hookwire.Input{SessionID: sidA, ToolName: "ExitPlanMode", ToolInput: hookwire.Payload(`{"plan":"Step 1"}`)}
 			answer := ccplugin.NewReview(n.toolGate.Authorizer(), n.ask, n, n).Decide(ctx, in, proto.Interaction{ID: "ix_plan_test", SessionID: sidA, Agent: "claude",
 				CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(3 * time.Second)})
 			decision := n.encodePluginDecision(in, claudeProc{Entrypoint: tc.entrypoint}, answer)

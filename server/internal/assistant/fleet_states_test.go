@@ -84,7 +84,7 @@ func TestPublishedStateMarksIgnoreReads(t *testing.T) {
 			return s.decorated(machine), nil
 		}},
 		{"decoratedApart", func(_ *testing.T, s *Service) ([]proto.Session, error) {
-			shown, _, _ := s.decoratedApart(machine, s.archiveMark())
+			shown, _, _ := s.decoratedApart(machine, s.archives().Mark())
 			return shown, nil
 		}},
 		{"listedSessions", func(_ *testing.T, s *Service) ([]proto.Session, error) {

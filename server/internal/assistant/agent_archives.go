@@ -2,510 +2,220 @@ package assistant
 
 import (
 	"context"
-	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
-	"maps"
-	"net/http"
-	"sync"
-	"sync/atomic"
+	"encoding/json"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
+	agentidle "github.com/nwverse/persona/server/internal/assistant/agent/archive/idle"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
-	"github.com/nwverse/persona/server/internal/assistant/idleclose"
-	"github.com/nwverse/persona/server/internal/assistant/screencard"
-	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-const agentArchivesKey = "sessions.archived"
-const agentArchiveTimeout = 3 * time.Second
-
-func withArchiveSource(ctx context.Context, src *proto.ArchiveSource) context.Context {
-	return idleclose.WithArchiveSource(ctx, src)
-}
-func archiveSourceFrom(ctx context.Context) *proto.ArchiveSource {
-	return idleclose.ArchiveSourceFrom(ctx)
-}
-func clientPlatformFromRequest(r *http.Request) string {
-	return idleclose.ClientPlatformFromRequest(r, clip)
-}
-func requestArchiveSource(r *http.Request, kind proto.ArchiveSourceKind, action proto.ArchiveSourceAction) *proto.ArchiveSource {
-	return idleclose.RequestArchiveSource(r, kind, action, clip)
+func (s *Service) archives() *agentarchive.Owner {
+	h := s.agentArchiveHost()
+	return s.agentArchives.Connect(h)
 }
 
-// agentArchive is the root's name for the durable archive record now owned by the archiveread library; the alias keeps
-// the book, its maps and the root tests' composite literals on the exact same wire type.
-type agentArchive = archiveread.Record
-
-type agentArchiveBook struct {
-	once     sync.Once
-	gate     chan struct{}
-	snapshot archiveread.Publication
-	loaded   bool
-	records  map[string]agentArchive
-	// Pending automatic restores survive subsequent idle snapshots if a database
-	// write fails. They are retried; they are never reported as persisted success.
-	pending map[string]bool
-	// writes counts the record writes (saveAgentArchivesLocked), which stamp each record they change.
-	writes atomic.Uint64
-	// tails are the machines' archive-only rows as keys (archiveread.Tail), under the gate.
-	tails map[string]archiveread.Tail
+func (s *Service) idleArchives() *agentidle.Owner {
+	return s.agentIdle.Connect(s.agentArchiveHost(), s.archives())
 }
 
-// archiveMark is taken before reading a list the archive is applied to (archivedSessions): the records written
-// after it are newer than anything the list shows.
-func (svc *Service) archiveMark() uint64 { return svc.agentArchives.writes.Load() }
-
-// Archive mutations serialize through a cancellable gate. Readers of published
-// visibility metadata do not wait for a database operation holding the gate.
-func (b *agentArchiveBook) lock(ctx context.Context) error {
-	b.once.Do(func() { b.gate = make(chan struct{}, 1) })
-	select {
-	case b.gate <- struct{}{}:
-		if err := ctx.Err(); err != nil {
-			<-b.gate
-			return err
-		}
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-func (b *agentArchiveBook) unlock() { <-b.gate }
-
-func (svc *Service) loadAgentArchivesLocked(ctx context.Context) error {
-	b := &svc.agentArchives
-	if b.loaded {
-		return nil
-	}
-	store := svc.archiveStore()
-	if store == nil {
-		return errors.New("no database")
-	}
-	records := map[string]agentArchive{}
-	if _, err := store.Setting(ctx, agentArchivesKey, &records); err != nil {
-		return b.snapshot.Unread(err)
-	}
-	if records == nil {
-		records = map[string]agentArchive{}
-	}
-	idleclose.NormalizeLoadedArchiveTitles(records)
-	b.records, b.pending, b.loaded = records, map[string]bool{}, true
-	b.snapshot.First(&records, func() { fleetinventory.EachMachine(svc.devs, svc.HiddenAgentDirsChanged) })
-	return nil
+// agentArchiveHost is the root's only adapter to the archive packages. Embedding the two shared ports keeps the Base and
+// session lookup methods out of the component's own width; every archive-specific method is a one-line forwarding
+// statement. It also satisfies the call-time AutoHost, ToolHost, SupersededHost and EndedHost interfaces.
+type agentArchiveHost struct {
+	platform.Base
+	platform.SessionLookup
+	s *Service
 }
 
-func (svc *Service) saveAgentArchivesLocked(ctx context.Context, records map[string]agentArchive) error {
-	store := svc.archiveStore()
-	if store == nil {
-		return errors.New("no database")
-	}
-	idleclose.StampArchiveWrites(svc.agentArchives.records, records, svc.agentArchives.writes.Add(1))
-	if err := store.PutSetting(ctx, agentArchivesKey, records); err != nil {
-		return err
-	}
-	svc.agentArchives.records = records
-	svc.agentArchives.snapshot.Store(&records)
-	return nil
+func (s *Service) agentArchiveHost() agentArchiveHost {
+	return agentArchiveHost{Base: s, SessionLookup: s, s: s}
 }
 
-// archivedSessions includes archived and restored rows beyond the node's inventory window.
-func (svc *Service) archivedSessions(ctx context.Context, machine string, list []proto.Session, mark uint64) ([]proto.Session, bool, error) {
-	a, changed, err := svc.applyArchives(ctx, machine, list, mark, true)
-	return a.Whole(), changed, err
+var (
+	_ agentarchive.Host           = agentArchiveHost{}
+	_ agentidle.Host              = agentArchiveHost{}
+	_ agentarchive.AutoHost       = agentArchiveHost{}
+	_ agentarchive.ToolHost       = agentArchiveHost{}
+	_ agentarchive.SupersededHost = agentArchiveHost{}
+	_ agentarchive.EndedHost      = agentArchiveHost{}
+)
+
+func (h agentArchiveHost) Call(ctx context.Context, m, method string, params, out any) error {
+	return h.s.call(ctx, m, method, params, out)
+}
+func (h agentArchiveHost) NodeCall(ctx context.Context, m, method string, params, out any) error {
+	return h.s.nodeCall(ctx, m, method, params, out)
+}
+func (h agentArchiveHost) PhysicalSession(m, id string) (proto.Session, bool) {
+	if d := h.s.logicalHistory().PhysicalDevices(); d != nil {
+		return d.Session(m, id)
+	}
+	return proto.Session{}, false
+}
+func (h agentArchiveHost) MarkSeen(ctx context.Context, m, id string, at time.Time) {
+	h.s.fleet.list.MarkRead(ctx, activityHost{h.s}, m, id, at)
+}
+func (h agentArchiveHost) Late() {
+	fleetinventory.EachMachine(h.s.devs, h.s.HiddenAgentDirsChanged)
 }
 
-// archivedListed applies archive marks and activity restores to the listed rows only.
-func (svc *Service) archivedListed(ctx context.Context, machine string, list []proto.Session, mark uint64) ([]proto.Session, error) {
-	a, _, err := svc.applyArchives(ctx, machine, list, mark, false)
-	return a.List, err
+func (h agentArchiveHost) Canonical(m string) string { return h.s.canonical(m) }
+func (h agentArchiveHost) Machine(id string) (string, bool) {
+	m, ok := h.s.fleetMachineByID(id, false)
+	return m.ID, ok
 }
-
-// With rest set, applyArchives also collects the keys missing from the node's list.
-func (svc *Service) applyArchives(ctx context.Context, machine string, list []proto.Session, mark uint64, rest bool) (archiveread.Applied, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return archiveread.Applied{List: list}, false, err
+func (h agentArchiveHost) Machines() []string {
+	var ids []string
+	for _, m := range h.s.listFleetMachines(false) {
+		ids = append(ids, m.ID)
 	}
-	ctx, cancel := context.WithTimeout(ctx, agentArchiveTimeout)
-	defer cancel()
-	b := &svc.agentArchives
-	if err := b.lock(ctx); err != nil {
-		return b.snapshot.Project(machine, list, mark, rest), false, err
-	}
-	defer b.unlock()
-	if err := svc.loadAgentArchivesLocked(ctx); err != nil {
-		return archiveread.Applied{List: list}, false, err
-	}
-	if len(b.records) == 0 {
-		return archiveread.Applied{List: list, Of: b.snapshot.Load()}, false, nil
-	}
-	next, listed := archiveread.PlanRestores(machine, list, b.records, b.pending, mark, time.Now)
-	var saveErr error
-	if next != nil {
-		saveErr = svc.saveAgentArchivesLocked(ctx, next)
-		if saveErr == nil {
-			for key := range b.pending {
-				if rec, ok := next[key]; ok && !rec.Archived {
-					delete(b.pending, key)
-				}
-			}
-		}
-		listed = archiveread.MarkSessions(machine, list, b.records, b.pending, mark)
-	}
-	of := b.snapshot.Load()
-	var t archiveread.Tail
-	if rest {
-		t = b.tailFor(machine, of, b.records, listed)
-	}
-	return archiveread.Applied{Publication: &b.snapshot, List: list, Records: b.records, Of: of, Listed: listed, Tail: t.Keys, Restored: t.Restored,
-		Archived: t.Archived}, next != nil && saveErr == nil, saveErr
+	return ids
 }
-
-// archivedInventory is machine's whole list with the archive applied (archivedSessions), its children folded under
-// their parents among the rows left listed (foldInventory).
-func (svc *Service) archivedInventory(ctx context.Context, machine string) ([]proto.Session, bool, error) {
-	mark := svc.archiveMark()
-	list, known := svc.decoratedUnarchived(machine, false)
+func (h agentArchiveHost) Connection() agentidle.MachineStatus { return h.s.devs }
+func (h agentArchiveHost) Unarchived(m string) ([]proto.Session, error) {
+	rows, known := h.s.decoratedUnarchived(m, false)
 	if !known {
-		return nil, false, errUnknownSessionList
+		return nil, errUnknownSessionList
 	}
-	return svc.archiveInventory(ctx, machine, list, mark)
+	return rows, nil
+}
+func (h agentArchiveHost) Fold(m string, rows []proto.Session) {
+	h.s.foldInventory(m, rows)
+	h.s.decorateConversationWork(m, rows)
+}
+func (h agentArchiveHost) ReadNodeSession(m, id string) (proto.Session, bool, error) {
+	return h.s.readNodeSession(m, id)
+}
+func (h agentArchiveHost) NodeSession(m, id string) (proto.Session, bool) {
+	return h.s.logicalHistory().NodeSessionNoDB(m, id)
+}
+func (h agentArchiveHost) DecoratedSession(m, id string) (proto.Session, bool) {
+	return h.s.decoratedSession(m, id)
+}
+func (h agentArchiveHost) Visible(m string, rows []proto.Session) []proto.Session {
+	return fleetinventory.WithoutBlockedBots(m, rows, h.s.agentDirs)
 }
 
-// archiveInventory applies only activity visible at mark, so a publisher cannot undo an archive written after
-// the operation whose publication it is finishing.
-func (svc *Service) archiveInventory(ctx context.Context, machine string, list []proto.Session, mark uint64, opts ...inventoryOption) ([]proto.Session, bool, error) {
-	list, changed, err := svc.archivedSessions(ctx, machine, list, mark)
-	svc.foldInventory(machine, list, opts...)
-	svc.decorateConversationWork(machine, list)
-	return list, changed, err
+func (h agentArchiveHost) PublishList(m string) []proto.Session { return h.s.publishList(m) }
+func (h agentArchiveHost) PublishListAtArchiveMark(m string, mark ...uint64) ([]proto.Session, bool) {
+	return h.s.publishListAtArchiveMark(m, mark...)
+}
+func (h agentArchiveHost) RefreshDirectionTree(now bool) { h.s.refreshDirectionTree(now) }
+func (h agentArchiveHost) MarkRead(ctx context.Context, row proto.Session) {
+	h.s.fleet.list.MarkArchiveRead(ctx, activityHost{h.s}, row)
+}
+func (h agentArchiveHost) Reclaim(ctx context.Context, m, id, dir string) {
+	h.s.managedWorkspace().ReclaimOnArchiveAsync(ctx, m, id, dir)
+}
+func (h agentArchiveHost) EndDepartedCodexQuestions(m string) { h.s.endDepartedCodexQuestions(m) }
+func (h agentArchiveHost) WithdrawScreenCards(row proto.Session, keep func(proto.Interaction) bool) int {
+	return h.s.withdrawScreenCards(row, keep)
 }
 
-// archivedRow is the row machine's whole list (archivedInventory) has for session sid when its node does not list it:
-// its archive record's, found by its key instead of by building the list with every record of the machine. Its fold
-// is the caller's (foldSubset).
-func (svc *Service) archivedRow(ctx context.Context, machine, sid string) (proto.Session, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return proto.Session{}, false, err
-	}
-	ctx, cancel := context.WithTimeout(ctx, agentArchiveTimeout)
-	defer cancel()
-	b := &svc.agentArchives
-	if err := b.lock(ctx); err != nil { // as archivedSessions: the records last published
-		defer b.snapshot.Read()()
-		if records := b.snapshot.Load(); records != nil {
-			row, ok := archiveread.RowOf(machine, sid, *records)
-			return row, ok, err
-		}
-		return proto.Session{}, false, err
-	}
-	defer b.unlock()
-	if err := svc.loadAgentArchivesLocked(ctx); err != nil {
-		return proto.Session{}, false, err
-	}
-	row, ok := archiveread.RowOf(machine, sid, b.records)
-	return row, ok, nil
+func (h agentArchiveHost) PendingInteractions() []proto.Interaction { return h.s.pendingInteractions() }
+func (h agentArchiveHost) Resolve(id string, resolution proto.Resolution) error {
+	return h.s.resolve(id, resolution)
+}
+func (h agentArchiveHost) Directions(ctx context.Context) (map[string]direction.Direction, bool) {
+	return h.s.directions().All(ctx)
+}
+func (h agentArchiveHost) MainConversationID(ctx context.Context) string {
+	return h.s.settings(ctx).Main
+}
+func (h agentArchiveHost) Leader(ctx context.Context, id string) bool {
+	return h.s.supervisionRoleOf(ctx, id).IsLeader()
+}
+func (h agentArchiveHost) SessionActivityReason(ctx context.Context, m, sid string, now time.Time) string {
+	return h.s.sessionActivityReason(ctx, m, sid, now)
 }
 
-// tailFor is machine's Tail, kept in b.tails while records (of) and listed are the same. The gate is held.
-func (b *agentArchiveBook) tailFor(machine string, of *map[string]agentArchive, records map[string]agentArchive, listed string) archiveread.Tail {
-	if t, ok := b.tails[machine]; ok && t.Records == of && t.Listed == listed {
-		return t
-	}
-	t := archiveread.NewTail(machine, of, records, listed)
-	if b.tails == nil {
-		b.tails = map[string]archiveread.Tail{}
-	}
-	b.tails[machine] = t
-	return t
+func (h agentArchiveHost) AutoArchivePolicy(ctx context.Context) archiveread.AutoArchivePolicy {
+	return h.s.settings(ctx).Archiving.Policy()
+}
+func (h agentArchiveHost) FiledSessions(ctx context.Context) (map[[2]string]bool, error) {
+	return h.s.directionFiledSessions(ctx, h.s.settings(ctx))
+}
+func (h agentArchiveHost) PinnedSessions(m string) func(string) bool {
+	return h.s.agentPrefs().PinnedMatcher(m)
+}
+func (h agentArchiveHost) SnoozedSession(m string, row proto.Session, now time.Time) bool {
+	return h.s.agentPrefs().IsSnoozed(m, row, now)
+}
+func (h agentArchiveHost) ClosesEnded(ctx context.Context) bool {
+	return h.s.settings(ctx).Closing.ClosesEnded()
 }
 
-func (svc *Service) archiveStore() Store {
-	return svc.store()
+func (h agentArchiveHost) TodoInputs() ([]archiveread.TodoLinkInput, map[[2]string]bool) {
+	return h.s.todos.archiveInputs()
+}
+func (h agentArchiveHost) TodosLoaded() bool { return h.s.todosLoaded() }
+func (h agentArchiveHost) EnsureTodosLoaded(ctx context.Context) error {
+	return h.s.ensureTodosLoaded(ctx)
+}
+func (h agentArchiveHost) ResponsibleSessions() []todobook.SessionRef {
+	return h.s.todos.responsibleSessions()
+}
+func (h agentArchiveHost) TodoActive(key [2]string) bool {
+	_, ok := h.s.todos.activeTodo(key)
+	return ok
+}
+func (h agentArchiveHost) ReserveIdleClose(mid string, ids []string) (func(), string, bool) {
+	return h.s.reserveIdleClose(mid, ids)
+}
+func (h agentArchiveHost) CheckOpen(mid string, ids []string) string {
+	return h.s.checkOpenForArchive(mid, ids)
 }
 
-func lookupRuntimeListID[V any](m map[string]V, machine, session string) (V, bool) {
-	return archiveread.LookupRuntimeListID(m, machine, session)
+func (h agentArchiveHost) TodosHidden(ctx context.Context, ids []string) map[string]bool {
+	return h.s.todosHidden(ctx, ids, nil)
+}
+func (h agentArchiveHost) Manager() string { return h.s.id }
+func (h agentArchiveHost) WithExtensionReader(ctx context.Context, ext string) context.Context {
+	return h.s.withExtensionReader(ctx, ext)
+}
+func (h agentArchiveHost) ExtensionHides(ctx context.Context, space string) bool {
+	return h.s.extensionHides(ctx, space)
+}
+func (h agentArchiveHost) Restricted(ctx context.Context) bool {
+	return !readerGrant(ctx).scope.CoversEverything()
 }
 
-func runtimeListID(machine, session string) string {
-	return archiveread.RuntimeListID(machine, session)
+func (h agentArchiveHost) FindAgentFor(ctx context.Context, machine, self, wantedMachine, session string, action custody.Action) (assistantwire.Device, proto.Session, error) {
+	return h.s.findAgentFor(ctx, machine, self, wantedMachine, session, action)
+}
+func (h agentArchiveHost) Release(ctx context.Context, m, self string, target assistantwire.Device, row proto.Session, mode custody.Release, args json.RawMessage) (agentarchive.CloseResult, string, error) {
+	rel, err := h.s.custodyRelease(ctx, custodyReleaseRequest{CallerMachine: m, CallerSession: self, Target: target, Session: row, Mode: mode, Tool: "agent_archive", Args: args})
+	return rel.CloseResult, rel.DeclinedText, err
+}
+func (h agentArchiveHost) DismissAgentSendReplyTarget(self string, ref todobook.SessionRef, at time.Time) {
+	h.s.dismissAgentSendReplyTarget(self, ref, at)
 }
 
-// decorated applies manager-owned archive visibility and hub deletion notes to its final agent states.
-func (svc *Service) decorated(machine string) []proto.Session {
-	list, _, err := svc.archivedInventory(context.Background(), machine)
-	if err != nil && err != errUnknownSessionList {
-		svc.logf("load agent archives: %v", err)
-	}
-	return svc.withoutHubDeleted(machine, list)
+func (h agentArchiveHost) SupersededAgents() []todobook.AgentLink {
+	return h.s.todos.supersededAgents()
+}
+func (h agentArchiveHost) SupersededCurrent(link todobook.AgentLink) bool {
+	return h.s.todos.supersededLinkCurrent(link)
+}
+func (h agentArchiveHost) DoneTaskAgentRow(ctx context.Context, lists map[string]map[string]proto.Session, link todobook.AgentLink) (proto.Session, bool) {
+	return h.s.doneTaskAgentRow(ctx, lists, supersededAgent(link))
+}
+func (h agentArchiveHost) RetireSuperseded(ctx context.Context, link todobook.AgentLink, row proto.Session) {
+	h.s.archiveRetiredTaskAgent(ctx, supersededAgent(link), row)
+}
+func (h agentArchiveHost) ListedSessions(ctx context.Context, m string) ([]proto.Session, error) {
+	return h.s.listedSessions(ctx, m)
 }
 
-// decoratedInto is decorated with the machine's rows copied into buf's array instead of a new one (the live loop's
-// own list of the machine from its last round, fleetlive's fleetInputsInto). The node's rows overwrite the array's
-// whole before they are decorated. If the read fails, omit the machine from this round without replacing its marks
-// or fold with an empty inventory. A later round reads it again, using the same buffer.
-func (svc *Service) decoratedInto(machine string, buf []proto.Session, opts ...inventoryOption) []proto.Session {
-	mark := svc.archiveMark() // before the list is read, as archivedInventory
-	if buf == nil {
-		buf = []proto.Session{}
-	}
-	list, known := svc.nodeSessions(machine, buf, true)
-	if !known {
-		return buf[:0]
-	}
-	list, _, err := svc.archiveInventory(context.Background(), machine, svc.decorateInventory(machine, list, true, opts...), mark, opts...)
-	if err != nil {
-		svc.logf("load agent archives: %v", err)
-	}
-	return svc.filterHubDeletedInPlace(machine, list)
-}
-
-func (svc *Service) listArchivedSessions(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), agentArchiveTimeout)
-	defer cancel()
-	mid := r.URL.Query().Get("machine_id")
-	if mid != "" {
-		if m, ok := svc.fleetMachineByID(mid, false); !ok {
-			apierr.Write(w, http.StatusNotFound, i18n.Err("devices-api.unknown_machine"))
-			return
-		} else {
-			mid = m.ID
-		}
-	}
-	out := []proto.Session{}
-	ext := r.Header.Get(RoleHeader) == roleExtension // never a conversation of a space hidden from extensions (docs/extensions/extensions.md)
-	for _, m := range svc.listFleetMachines(false) {
-		if ctx.Err() != nil {
-			return
-		}
-		if mid != "" && mid != m.ID {
-			continue
-		}
-		list, changed, err := svc.archivedInventory(ctx, m.ID)
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			apierr.Write(w, http.StatusInternalServerError, i18n.Err("hub-agent_archives.storage"))
-			return
-		}
-		if changed {
-			svc.publishList(m.ID)
-		}
-		for _, row := range fleetinventory.WithoutBlockedBots(m.ID, list, svc.agentDirs) {
-			if ctx.Err() != nil {
-				return
-			}
-			if row.Archived && !row.Assistant && (!row.IsHidden() || r.URL.Query().Get("include_hidden") == "1") && !(ext && svc.extensionHides(ctx, runSpace(row))) {
-				row.Manager = svc.id
-				row.NativeArchive = svc.nativeArchiveView(m.ID, archiveread.SessionIDOf(row))
-				out = append(out, row)
-			}
-		}
-	}
-	out = fleetinventory.ReadBy(ext && !readerGrant(ctx).scope.CoversEverything(), out, func(ids []string) map[string]bool { return svc.todosHidden(ctx, ids, nil) })
-	idleclose.SortArchivedSessions(out, runtimeListID)
-	apierr.WriteJSON(w, map[string]any{"sessions": out})
-}
-
-// agentArchiveError is a refusal of an archive operation: the HTTP status and code the apps get, and its message.
-type agentArchiveError struct {
-	status int
-	code   string
-	err    error
-}
-
-func (e *agentArchiveError) Error() string { return e.err.Error() }
-func (e *agentArchiveError) Unwrap() error { return e.err }
-
-func archiveRefusal(status int, code string, err error) error {
-	return &agentArchiveError{status: status, code: code, err: err}
-}
-
-// writeAgentArchiveError answers an archive operation's error: its refusal, else a storage failure.
-func (svc *Service) writeAgentArchiveError(w http.ResponseWriter, err error) {
-	var refusal *agentArchiveError
-	if errors.As(err, &refusal) {
-		apierr.WriteCode(w, refusal.status, refusal.code, refusal.err)
-		return
-	}
-	svc.logf("agent archive: %v", err)
-	apierr.Write(w, http.StatusInternalServerError, i18n.Err("hub-agent_archives.storage"))
-}
-
-// agentArchiveTarget is machine mid's session sid as the archive sees it (the overlay applied), with the canonical
-// machine id; a refusal when there is no such machine or session, or it is an assistant conversation (those archive
-// in their own API). Every other agent, whatever its runtime, archives the same way.
-func (svc *Service) agentArchiveTarget(ctx context.Context, mid, sid string) (proto.Session, error) {
-	m, ok := svc.fleetMachineByID(mid, false)
-	if !ok {
-		return proto.Session{}, archiveRefusal(http.StatusNotFound, "", i18n.Err("devices-api.unknown_machine"))
-	}
-	list, _, err := svc.archivedInventory(ctx, m.ID)
-	if err != nil {
-		return proto.Session{}, err
-	}
-	for _, row := range list {
-		if row.SessionID != sid {
-			continue
-		}
-		if row.Assistant {
-			return proto.Session{}, archiveRefusal(http.StatusBadRequest, "", i18n.Err("hub-agent_archives.unsupported"))
-		}
-		row.MachineID = m.ID
-		if screencard.Ended(row) {
-			row.PendingInteractions = max(0, row.PendingInteractions-svc.withdrawScreenCards(row, func(ix proto.Interaction) bool {
-				latest, found := svc.logicalHistory().NodeSessionNoDB(row.MachineID, ix.SessionID)
-				return !found || screencard.Ended(latest) || svc.agentArchives.snapshot.Archived(row.MachineID, latest)
-			}))
-			if row.State == proto.StateNeedsYou && row.PendingInteractions == 0 {
-				row.State, row.BackgroundWorking = fleetstate.StateWithBackground(fleetstate.AgentState(row, row.SeenAt), row)
-			}
-		}
-		return row, nil
-	}
-	return proto.Session{}, archiveRefusal(http.StatusNotFound, "", i18n.Err("hub-deleted_sessions.unknown"))
-}
-
-// setAgentArchive archives (or restores) machine mid's session sid: the one way every caller changes an agent's
-// archive state (the apps' routes, "Archive and close", the assistant's tools). A busy session is refused (409).
-// The record is the manager's; the session's source stays as it is.
-func (svc *Service) setAgentArchive(ctx context.Context, mid, sid string, archived bool) (proto.Session, error) {
-	ctx, cancel := context.WithTimeout(ctx, agentArchiveTimeout)
-	defer cancel()
-	row, err := svc.agentArchiveTarget(ctx, mid, sid)
-	if err != nil {
-		return row, err
-	}
-	if archived && archiveread.ArchiveBusy(row) {
-		return row, archiveRefusal(http.StatusConflict, "agent_busy", i18n.ErrEnglish("hub-agent_archives."+archiveread.BusyRefusalKey(row, false)))
-	}
-	changedAt, err := svc.noteAgentArchiveAt(ctx, row, archived)
-	if err != nil {
-		return row, err
-	}
-	row.ArchiveChangedAt = archiveread.ChangedAt(changedAt)
-	if archived {
-		row.SetArchiveSource(archiveSourceFrom(ctx))
-	} else {
-		row.SetArchiveSource(nil)
-	}
-	svc.publishList(row.MachineID)
-	svc.refreshDirectionTree(false)
-	return row, nil
-}
-
-func (svc *Service) setAgentSessionArchive(w http.ResponseWriter, r *http.Request, mid string, archived bool) {
-	if !fullRole(r) {
-		apierr.Write(w, http.StatusForbidden, i18n.Err("hub-agent_archives.forbidden"))
-		return
-	}
-	if archived && r.URL.Query().Get("force") == "1" {
-		ctx := withArchiveSource(r.Context(), requestArchiveSource(r, proto.ArchiveSourceUser, proto.ArchiveActionForceArchive))
-		if err := svc.forceArchiveConfirmation(ctx, mid, r.PathValue("sid")); err != nil {
-			svc.writeAgentArchiveError(w, err)
-			return
-		}
-		apierr.WriteJSON(w, map[string]any{"ok": true, "archived": true, "close": map[string]any{"closed": true, "outcome": archiveCloseClosed}})
-		return
-	}
-	if archived && r.URL.Query().Get("close") == "1" {
-		svc.archiveAndCloseHTTP(w, r, mid)
-		return
-	}
-	action := proto.ArchiveActionArchive
-	if !archived {
-		action = proto.ArchiveActionUnarchive
-	}
-	ctx := withArchiveSource(r.Context(), requestArchiveSource(r, proto.ArchiveSourceUser, action))
-	row, err := svc.setAgentArchive(ctx, mid, r.PathValue("sid"), archived)
-	if err != nil {
-		svc.writeAgentArchiveError(w, err)
-		return
-	}
-	apierr.WriteJSON(w, map[string]any{"ok": true, "native": svc.nativeArchiveAwaited(r.Context(), row.MachineID, archiveread.SessionIDOf(row))}) // agent_archive_native.go
-}
-
-func (svc *Service) noteAgentArchive(ctx context.Context, s proto.Session, archived bool) error {
-	_, err := svc.noteAgentArchiveAt(ctx, s, archived)
-	return err
-}
-
-func (svc *Service) agentArchiveChangedAt(ctx context.Context, machine, sid string) (time.Time, error) {
-	if snap := svc.agentArchives.snapshot.Load(); snap != nil {
-		defer svc.agentArchives.snapshot.Read()()
-		return (*snap)[runtimeListID(machine, sid)].ChangedAt, nil
-	}
-	if svc.archiveStore() == nil {
-		return time.Time{}, nil
-	}
-	if err := svc.agentArchives.lock(ctx); err != nil {
-		return time.Time{}, err
-	}
-	defer svc.agentArchives.unlock()
-	if err := svc.loadAgentArchivesLocked(ctx); err != nil {
-		return time.Time{}, err
-	}
-	return svc.agentArchives.records[runtimeListID(machine, sid)].ChangedAt, nil
-}
-
-// noteAgentArchiveAt also returns the generation it wrote: a close started for this archive must complete only for
-// that same generation, not for a restore or re-archive written while its node call was out.
-func (svc *Service) noteAgentArchiveAt(ctx context.Context, s proto.Session, archived bool) (time.Time, error) {
-	ctx, cancel := context.WithTimeout(ctx, agentArchiveTimeout)
-	defer cancel()
-	b := &svc.agentArchives
-	if err := b.lock(ctx); err != nil {
-		return time.Time{}, err
-	}
-	if err := svc.loadAgentArchivesLocked(ctx); err != nil {
-		b.unlock()
-		return time.Time{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		b.unlock()
-		return time.Time{}, err
-	}
-	snapshot := archiveread.Snapshot(s)
-	snapshot.SessionID = archiveread.SessionIDOf(s) // a pane's row: its conversation's own id
-	key := runtimeListID(s.MachineID, snapshot.SessionID)
-	prev := b.records[key]
-	if exp, hasExp := idleclose.ExpectedArchiveGen(ctx); hasExp && !prev.ChangedAt.Equal(exp) {
-		b.unlock()
-		return time.Time{}, idleclose.ErrArchiveGenerationChanged
-	}
-	next := maps.Clone(b.records)
-	rec, changedAt := idleclose.BuildArchiveRecord(prev, snapshot, s, archived, time.Now().UTC(), archiveSourceFrom(ctx))
-	next[key] = rec.Continues(s.MachineID, s, b.records)
-	if err := svc.saveAgentArchivesLocked(ctx, next); err != nil {
-		b.unlock()
-		return time.Time{}, err
-	}
-	delete(b.pending, key)
-	if idleclose.ShouldQueueNativeArchive(next[key], prev, archived, svc.nativeArchiveAsked(key)) {
-		svc.nativeArchives().WantedWithGuard(snapshot, archived, idleclose.RetirementToken(ctx), archived && idleclose.RequiresRetirementToken(s, archiveSourceFrom(ctx)))
-	}
-	b.unlock()
-	if archived {
-		svc.withdrawScreenCards(s, func(proto.Interaction) bool { return svc.agentArchives.snapshot.Archived(s.MachineID, s) })
-		svc.endDepartedCodexQuestions(s.MachineID)
-		svc.fleet.list.MarkArchiveRead(ctx, activityHost{svc}, s)
-		if !s.Assistant && s.Cwd != "" && s.Status == proto.StatusOffline {
-			svc.managedWorkspace().ReclaimOnArchiveAsync(ctx, s.MachineID, snapshot.SessionID, s.Cwd)
-		}
-	}
-	return changedAt, nil
-}
-
-func (svc *Service) agentArchiveRoutes() {
-	svc.handle("GET /api/v1/sessions/archived", svc.listArchivedSessions)
-	svc.handle("POST /api/v1/sessions/{mid}/{sid}/archive", func(w http.ResponseWriter, r *http.Request) {
-		svc.setAgentSessionArchive(w, r, r.PathValue("mid"), true)
-	})
-	svc.handle("POST /api/v1/sessions/{mid}/{sid}/unarchive", func(w http.ResponseWriter, r *http.Request) {
-		svc.setAgentSessionArchive(w, r, r.PathValue("mid"), false)
-	})
+// archiveSessionLinks builds task links from one consistent read of the task book.
+func (s *Service) archiveSessionLinks() archiveread.SessionLinks {
+	return agentarchive.SessionLinks(s.agentArchiveHost())
 }

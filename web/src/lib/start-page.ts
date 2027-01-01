@@ -1,22 +1,15 @@
 // Where the app opens (#9071, #50254, docs/web/web.md "Start page"): New chat (`/persona/new`), unless the user chose
-// Main chat (`persona`) or another page in Settings › General › Start page. It also carries the sidebar's arrangement and Overview's (#9745, #10905) to and from the hub (below). The hub keeps the choice (GET / PUT /api/v1/navigation, its default manager's): a
-// hub has one owner, so every device of theirs follows. This browser keeps a copy, so an opening decides before the
-// first paint without waiting for the hub, and keeps the choice itself where the hub has no such route (404). Only an
-// opening at the root address goes there (a new tab, the installed app, the hub's address typed): a reload, Back /
-// Forward, a link to a page and the sidebar's Persona row are left alone. A page that is not there (its extension
-// removed or turned off, Messages or the workflow board switched off) opens New chat instead; the choice stays,
-// and Settings says so.
+// Main chat (`persona`) or another page in Settings › General › Start page. Hub synchronization for `/api/v1/navigation`
+// (start page, sidebar page arrangement, sidebar visibility, and Overview cards) lives in lib/navigation-sync.ts and is
+// loaded lazily on the first hub event or local edit so cold first paint pays zero bytes for reconciliation logic.
 import { useEffect } from "react";
-import { api, ApiError } from "./api";
+import { ApiError } from "./api";
 import { stripBase } from "./base";
 import { hasSlots, useExtensionPlacesLoaded } from "./extension-slots";
-import { feedCacheScope } from "./feed-cache";
-import { defaultManager, fromDefaultManager, onDefaultManager, useChosenManager } from "./manager-choice";
+import { onDefaultManager, useChosenManager } from "./manager-choice";
 import { NAV_PAGES } from "./persona-nav";
-import { adoptOverview, getOverviewPrefs, isSection, keepSections, noteOverviewKept, noteSectionsLocal, onOverviewSaved, overviewChosen, overviewElsewhere, overviewKept, readOverview, sectionsLocal, type CardEntry, type SectionEntry } from "./overview-cards";
-import { adoptSidebarEnabled, adoptSidebarOmitted, adoptSidebarPrefs, chosen, getSidebarEnabled, getSidebarOmitted, getSidebarPrefs, onSidebarPrefsSaved, readPrefs, type SidebarEdit } from "./sidebar-pages";
+import { onSidebarPrefsSaved, type SidebarEdit } from "./sidebar-pages";
 import { hasSidebarVisibility, hasSidebarVisibilityV2 } from "./sidebar-display";
-import { isResumed } from "./reconnect";
 import { navigate, parse, type Route } from "./router";
 import { enabledNavItems } from "../core/module-host";
 import { onHubEvent, useStore } from "./store";
@@ -53,10 +46,11 @@ export function keepStartPage(key: string) {
 let synced: boolean | null = null;
 export const startPageSynced = () => synced;
 
-/** Says the hub keeps the choice (true), or answered `e` (false for a 404 / 405: it has no such route). */
+/** Says the hub keeps the choice (true), resets to unknown (null), or answered `e` (false for a 404 / 405). */
 export function noteStartPageSynced(e?: unknown) {
   const was = synced;
-  if (!e) synced = true;
+  if (e === null) synced = null;
+  else if (!e) synced = true;
   else if (e instanceof ApiError && (e.status === 404 || e.status === 405)) synced = false;
   if (synced !== was) changed();
 }
@@ -132,385 +126,109 @@ export function useStartPageCheck(listed: (key: string) => boolean, boardKnown: 
 
 export { hasSidebarVisibility, hasSidebarVisibilityV2 };
 
-let omissionVersion = 0;
-let enabledVersion = 0;
+// Shared fence state updated by lib/navigation-sync.ts once loaded; read by lib/sidebar-visibility-write.ts.
+let fenceHelloScope: string | null | undefined;
+let fenceHelloOverview = 0;
+let fenceOmissionVersion = 0;
+let fenceEnabledVersion = 0;
+
+export function updateSidebarVisibilitySyncState(state: {
+  helloScope: string | null | undefined;
+  helloOverview: number;
+  omissionVersion: number;
+  enabledVersion: number;
+}) {
+  fenceHelloScope = state.helloScope;
+  fenceHelloOverview = state.helloOverview;
+  fenceOmissionVersion = state.omissionVersion;
+  fenceEnabledVersion = state.enabledVersion;
+}
 
 /** Internal hello/version fence shared with lib/sidebar-visibility-write.ts (loaded only with Settings/Workbench). */
 export const sidebarVisibilitySync = {
-  ready: (scope: string | null) => helloScope === scope,
-  hello: () => helloOverview,
-  nextOmission: () => ++omissionVersion,
-  omission: () => omissionVersion,
-  nextEnabled: () => ++enabledVersion,
-  enabled: () => enabledVersion,
+  ready: (scope: string | null) => fenceHelloScope === scope,
+  hello: () => fenceHelloOverview,
+  nextOmission: () => (navSyncMod ? navSyncMod.bumpOmissionVersion() : ++fenceOmissionVersion),
+  omission: () => fenceOmissionVersion,
+  nextEnabled: () => (navSyncMod ? navSyncMod.bumpEnabledVersion() : ++fenceEnabledVersion),
+  enabled: () => fenceEnabledVersion,
 };
 
-// Edits update this browser immediately; while a hello read is pending, replay their intent on its hub copy before
-// sending the complete arrangement. PUTs go in order, and failed edits remain for the next hello.
-let sending = false;
-let unsent = false;
-let readingSidebar: SidebarEdit[] | null = null;
-let editsSidebar = 0;
-let pushedSidebar = 0;
-let pendingSidebar: SidebarEdit[] = [];
-let heardSidebar: unknown[] = [];
-let answeredSidebar: string[] = [];
-let looseSidebar = false;
-let scopeSidebar = feedCacheScope();
-let ownerSidebar = 0;
-function ownSidebar() {
-  const scope = feedCacheScope();
-  if (scope !== scopeSidebar) {
-    scopeSidebar = scope;
-    ownerSidebar++;
-    sending = unsent = false;
-    readingSidebar = null;
-    editsSidebar = pushedSidebar = 0;
-    pendingSidebar = [];
-    heardSidebar = [];
-    answeredSidebar = [];
-    looseSidebar = false;
-    synced = null;
+// Lazy bridge to lib/navigation-sync.ts: preserves exact event order while keeping hub reconciliation and
+// overview-cards.ts off the first-screen bundle.
+type NavSyncMod = typeof import("./navigation-sync");
+type QueuedNavEvent =
+  | { kind: "hello"; msg: Record<string, unknown> }
+  | { kind: "default_manager"; was: { id: string | null } }
+  | { kind: "features_changed"; msg: Record<string, unknown> }
+  | { kind: "navigation"; msg: Record<string, unknown> }
+  | { kind: "sidebar_saved"; edit: SidebarEdit }
+  | { kind: "overview_saved" };
+
+let navSyncMod: NavSyncMod | null = null;
+let navSyncLoading: Promise<NavSyncMod> | null = null;
+const navSyncQueue: QueuedNavEvent[] = [];
+
+/** Test helper: attach an already-imported navigation-sync module synchronously before firing mocked hub events. */
+export function primeNavigationSync(mod: NavSyncMod) {
+  navSyncMod = mod;
+}
+
+function dispatchNavEvent(mod: NavSyncMod, ev: QueuedNavEvent) {
+  switch (ev.kind) {
+    case "hello": mod.handleHello(ev.msg); break;
+    case "default_manager": mod.handleDefaultManager(ev.was); break;
+    case "features_changed": mod.handleFeaturesChanged(ev.msg); break;
+    case "navigation": mod.handleNavigationPush(ev.msg); break;
+    case "sidebar_saved": mod.handleSidebarPrefsSaved(ev.edit); break;
+    case "overview_saved": mod.handleOverviewSaved(); break;
   }
-  return ownerSidebar;
 }
-const mergeSidebar = (v: unknown) => pendingSidebar.reduce((p, edit) => edit(p), readPrefs(v));
-function sendSidebar() {
-  const owner = ownSidebar();
-  if (synced === false || sending || readingSidebar) return;
-  sending = true;
-  const count = pendingSidebar.length;
-  const edits = ++editsSidebar;
-  const hello = helloOverview;
-  api<{ pages?: unknown }>("/navigation", { method: "PUT", json: { pages: getSidebarPrefs() } })
-    .then(
-      (r) => {
-        if (owner !== ownSidebar()) return;
-        noteStartPageSynced();
-        pendingSidebar.splice(0, count);
-        unsent = pendingSidebar.length > 0;
-        if (r.pages && hello === helloOverview) answeredSidebar.push(sidebarKey(r.pages));
-        else if (r.pages) looseSidebar = true;
-        if (edits === editsSidebar && !readingSidebar && r.pages) adoptSidebarPrefs(r.pages);
+
+function enqueueNavEvent(ev: QueuedNavEvent) {
+  if (navSyncMod) {
+    dispatchNavEvent(navSyncMod, ev);
+    return;
+  }
+  navSyncQueue.push(ev);
+  if (!navSyncLoading) {
+    navSyncLoading = import("./navigation-sync").then(
+      (mod) => {
+        navSyncMod = mod;
+        const pending = navSyncQueue.splice(0, navSyncQueue.length);
+        for (const item of pending) dispatchNavEvent(mod, item);
+        return mod;
       },
-      (e) => {
-        if (owner !== ownSidebar()) return;
-        noteStartPageSynced(e);
-        unsent = synced !== false;
+      (err) => {
+        navSyncLoading = null;
+        throw err;
       },
-    )
-    .finally(() => {
-      if (owner !== ownSidebar()) return;
-      sending = false;
-      settleSidebar();
-      if (edits !== editsSidebar && unsent) sendSidebar();
-    });
+    );
+    void navSyncLoading.catch(() => {});
+  }
 }
+
+/** Called by lib/overview-cards.ts when the user saves Overview prefs so start-page.ts does not statically import overview-cards.ts. */
+export function notifyOverviewSaved() {
+  enqueueNavEvent({ kind: "overview_saved" });
+}
+
 onSidebarPrefsSaved((_pages, edit) => {
-  ownSidebar();
-  editsSidebar++;
-  // A 404 blocks sends, but keep the edit for a manager that later offers the route.
-  pendingSidebar.push(edit);
-  readingSidebar?.push(edit);
-  unsent = true;
-  sendSidebar();
+  enqueueNavEvent({ kind: "sidebar_saved", edit });
 });
 
-// Match answers against ordered pushes, as Overview does, including fields newer clients preserve.
-const sidebarKey = (v: unknown) => JSON.stringify(readPrefs(v), (_key, value) =>
-  value && typeof value === "object" && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))) : value);
-function settleSidebar() {
-  let next = 0;
-  let last = -1;
-  heardSidebar.forEach((p, i) => {
-    if (next < answeredSidebar.length && sidebarKey(p) === answeredSidebar[next]) {
-      next++;
-      last = i;
-    }
-  });
-  if (next < answeredSidebar.length) return;
-  const latest = heardSidebar.at(-1);
-  const take = last >= 0 || looseSidebar;
-  heardSidebar = [];
-  answeredSidebar = [];
-  looseSidebar = false;
-  if (take && latest) adoptSidebarPrefs(mergeSidebar(latest));
-}
-
-// Overview's cards and sections (lib/overview-cards.ts) go the same way, sent on their own. A default manager from
-// before the field answers a change of only them with its own 400 (OLD_MANAGER), or takes the PUT and leaves them out
-// of its answer: the arrangement then stays in this browser (Overview's editor says so) until the next hello asks
-// again. One from before the sections (#9745's) refuses an arrangement that names one in its own words (NO_SECTIONS):
-// the cards then go on their own at once and from then on, so they follow on every device as before, while the sections
-// stay in this browser (noted per hub and sign-in, laid over the cards the hub sends, and the editor says so) until a
-// hello finds the manager takes them and sends them. Any other failure
-// (403, 5xx, the network, another 400) keeps the change and sends it again at the next hello. One change is on its way at a
-// time: one made meanwhile goes once that one is answered, the newest as this browser has it then, so the hub takes them in
-// the order they were made and the last answer says whether the newest reached it. Pushes heard meanwhile, and until the
-// hub's push of the last one taken comes (its answer can come first), are settled then (settleOverview), not dropped.
-const OLD_MANAGER = ["start is required", "start or pages is required"]; // #9328, #9351
-const NO_SECTIONS = 'overview: "" / "" is not an extension\'s card';
-let sendingOverview = false;
-let againOverview = false; // a change made while one was on its way
-let unsentOverview = false;
-let editsOverview = 0; // bumped by each change made here and each one sent: a hello's read that one overtook is not taken
-let heardOverview: unknown[] = []; // the arrangements the hub pushed meanwhile, in its order
-let answeredOverview: string[] = []; // its answers to our changes, in the same order, until it pushed the last of them
-let helloOverview = 0; // bumped by each hello that did not resume: the hub's pushes from before it do not come again
-// a change sent before such a hello was taken: its push may have gone with the old socket, so the pushes heard since are
-// settled without it, the newest taken (they come in the hub's order; its own, if it comes, is taken in turn)
-let looseOverview = false;
-let pushedOverview = 0; // bumped by each push of it: a hello's read begun before one is older than what it pushed
-// What else changed the arrangement since a read began: a push of it, or another tab's change to this sign-in's copy
-// (review of #9778, P1): a read that one overtook is not taken.
-const overviewVersion = () => pushedOverview + overviewElsewhere();
-// The sign-in all of this belongs to (lib/feed-cache.ts feedCacheScope: the hub, the account, the device and its
-// credentials, renewed at each sign-in and sign-out, a return to the same token too; review of #9778, P1). When it
-// changes, everything on its way is retired: a change sent, queued or not taken under the earlier one, its
-// answers and the pushes heard with them. An older request's answer, failure or end then changes nothing, and sends
-// nothing under the new one, which starts as a fresh load does, its own hello reading its own arrangement.
-let scopeOverview = feedCacheScope();
-let ownerOverview = 0; // bumped at each such change: a request carries the one it was sent under
-let helloScope: string | null | undefined; // the sign-in of the last hello: pushes before the next one's are the old socket's
-function retireOverview() {
-  ownerOverview++;
-  scopeOverview = feedCacheScope();
-  sendingOverview = againOverview = unsentOverview = looseOverview = false;
-  heardOverview = [];
-  answeredOverview = [];
-  noteOverviewKept(null);
-}
-/** The sign-in's generation, the earlier one's work retired first where it changed since. */
-function ownOverview() {
-  if (feedCacheScope() !== scopeOverview) retireOverview();
-  return ownerOverview;
-}
-// The hub passes a push on as it read it (internal/hub bus_broadcast.go), a card's keys in another order than its answer's:
-// an arrangement is compared card by card (and section by section).
-const overviewKey = (v: unknown) =>
-  JSON.stringify((Array.isArray(v) ? (v as Partial<CardEntry & SectionEntry>[]) : []).map((c) => [c?.extension, c?.id, c?.hidden ?? false, c?.span ?? "", c?.section]));
-// `probe`: a hello's, sent even where the hub did not keep it, and with the sections; `ask`: only whether the manager
-// takes the sections now, the cards being the hub's already.
-function sendOverview(probe = false, ask = false) {
-  const owner = ownOverview();
-  if (synced === false || (overviewKept() === false && !probe)) return; // this browser only
-  if (sendingOverview) return void (againOverview = true);
-  sendingOverview = true;
-  editsOverview++;
-  const hello = helloOverview;
-  const cardsOnly = !probe && sectionsLocal();
-  const list = getOverviewPrefs();
-  api<{ overview?: unknown }>("/navigation", { method: "PUT", json: { overview: cardsOnly ? list.filter((e) => !isSection(e)) : list } })
-    .then(
-      (r) => ({ ok: true as const, r }),
-      (e: unknown) => ({ ok: false as const, e }),
-    )
-    .then((done) => {
-      // the earlier sign-in's: its answer, failure and end change nothing here, nor is a change queued under it sent
-      if (owner !== ownOverview()) return;
-      try {
-        if (done.ok) {
-          const r = done.r;
-          noteStartPageSynced();
-          unsentOverview = false;
-          noteOverviewKept(Array.isArray(r.overview));
-          if (!cardsOnly) noteSectionsLocal(false);
-          // its push is still to come, unless it went out before a hello that did not resume
-          if (Array.isArray(r.overview) && hello === helloOverview) answeredOverview.push(overviewKey(r.overview));
-          else if (Array.isArray(r.overview)) looseOverview = true;
-        } else {
-          const e = done.e;
-          noteStartPageSynced(e);
-          const words = e instanceof ApiError && e.status === 400 ? String(e.body?.error) : "";
-          const old = OLD_MANAGER.includes(words);
-          const refused = words === NO_SECTIONS;
-          if (old) noteOverviewKept(false);
-          if (refused) {
-            noteSectionsLocal(true);
-            if (!ask) againOverview = true; // the cards on their own, now
-          }
-          unsentOverview = !old && !refused && synced !== false;
-        }
-      } finally {
-        sendingOverview = false;
-        if (againOverview) {
-          againOverview = false;
-          sendOverview();
-        }
-        if (!sendingOverview) settleOverview();
-      }
-    });
-}
-onOverviewSaved(() => {
-  editsOverview++;
-  sendOverview();
-});
-
-/** Once the last change on its way is answered and the hub pushed it: the hub pushes every change, these too, in its
- *  order, to every app, so an arrangement pushed before the last of ours is older than ours and one pushed after it is
- *  newer and is taken; with none, this browser's copy (the newest change) stays, as does a change the hub did not take,
- *  which goes again at the next hello. Our answers are found among the pushes in the order they were made, each after the
- *  one before, so a later push with the value of an earlier change of ours (another device putting the cards back as they
- *  were) is not taken for ours. Until the last is found (its answer can come before its push), pushes wait with it. */
-function settleOverview() {
-  let last = -1;
-  let next = 0;
-  heardOverview.forEach((p, i) => {
-    if (next < answeredOverview.length && overviewKey(p) === answeredOverview[next]) {
-      next++;
-      last = i;
-    }
-  });
-  if (!unsentOverview && next < answeredOverview.length) return;
-  const heard = heardOverview;
-  const loose = looseOverview;
-  heardOverview = [];
-  answeredOverview = [];
-  looseOverview = false;
-  if (!unsentOverview && (last >= 0 || loose) && last < heard.length - 1) takeOverview(heard[heard.length - 1]);
-}
-
-/** Takes the hub's arrangement as this browser's: under the sections while they are this browser's alone. One naming a
- *  section says the manager keeps them now. */
-function takeOverview(v: unknown) {
-  const list = readOverview(v);
-  if (list.some(isSection)) noteSectionsLocal(false);
-  adoptOverview(sectionsLocal() ? keepSections(getOverviewPrefs(), list) : list);
-}
-
-/** The hub's arrangement, read or pushed: taken at once, or settled with the change on its way or its push to come. A
- *  change the hub did not take stays over it until the next hello sends it again. */
-function hubOverview(v: unknown[]) {
-  noteOverviewKept(true);
-  if (!sendingOverview && !answeredOverview.length && !unsentOverview) return takeOverview(v);
-  heardOverview.push(v);
-  if (!sendingOverview) settleOverview();
-}
-
-function sidebarVisibilityVersion(features: unknown) {
-  if (!Array.isArray(features)) return 0;
-  return hasSidebarVisibilityV2(features) ? 2 : hasSidebarVisibility(features) ? 1 : 0;
-}
-let visibility = 0;
-let readFailed = false;
-let featuresDuringRead = false;
-
-// The hub's choices, read at every hello that did not resume (a resumed one gets the pushes it missed) and pushed on
-// each change. A hub that never stored one is handed the one this browser kept while there was no record. A read a
-// later hello or another sign-in overtook is left to that one, every field of it and any hand-over.
 onHubEvent("hello", (msg) => {
-  helloScope = feedCacheScope();
-  ownSidebar();
-  getSidebarPrefs();
-  visibility = sidebarVisibilityVersion(msg.features);
-  if (isResumed(msg)) return;
-  startNavigation();
+  enqueueNavEvent({ kind: "hello", msg });
 });
+
 onDefaultManager((was) => {
-  if (was.id !== defaultManager() && helloScope === feedCacheScope()) startNavigation();
+  enqueueNavEvent({ kind: "default_manager", was });
 });
-function startNavigation() {
-  // what the hub pushed before it does not come again: its read stands for it; and another sign-in's work is over
-  ownOverview();
-  helloOverview++;
-  heardOverview = [];
-  answeredOverview = [];
-  heardSidebar = [];
-  answeredSidebar = [];
-  looseSidebar = false;
-  readNavigation();
-}
 
-// The default manager may connect after hello. A feature update on the same socket must not
-// reset outstanding writes or their pushes. Coalesce updates that race the current read.
 onHubEvent("features_changed", (msg) => {
-  if (helloScope !== feedCacheScope()) return;
-  const before = visibility;
-  visibility = sidebarVisibilityVersion(msg.features);
-  if (readingSidebar) featuresDuringRead = true;
-  else if (readFailed || visibility > before) readNavigation();
+  enqueueNavEvent({ kind: "features_changed", msg });
 });
 
-function readNavigation() {
-  const hello = helloOverview;
-  const scope = feedCacheScope();
-  const overtaken = () => hello !== helloOverview || scope !== feedCacheScope();
-  const requested = visibility;
-  featuresDuringRead = false;
-  const start = current;
-  const edits = sendingOverview ? -1 : editsOverview;
-  const version = overviewVersion();
-  const sidebarEdits = editsSidebar;
-  const sidebarSending = sending;
-  const sidebarVersion = pushedSidebar;
-  const omissions = getSidebarOmitted();
-  const enabledPages = getSidebarEnabled();
-  readingSidebar = [...pendingSidebar]; // keep replay intent even if an earlier PUT is acknowledged during this read
-  api<{ start?: string; pages?: unknown; sidebar_omitted?: unknown; sidebar_enabled?: unknown; overview?: unknown }>("/navigation", { dedupe: false }).then(
-    (r) => {
-      if (overtaken()) return;
-      if (visibility > requested) return readNavigation();
-      readFailed = false;
-      noteStartPageSynced();
-      if (omissions === getSidebarOmitted()) adoptSidebarOmitted(r.sidebar_omitted);
-      if (enabledPages === getSidebarEnabled()) adoptSidebarEnabled(r.sidebar_enabled);
-      const handover: Record<string, unknown> = {};
-      if (start === current) {
-        if (typeof r.start === "string") keepStartPage(r.start);
-        else if (current) handover.start = current;
-      }
-      const replay = readingSidebar ?? [];
-      readingSidebar = null;
-      const freshSidebar = sidebarVersion === pushedSidebar;
-      if (r.pages && freshSidebar) {
-        if (pendingSidebar.length && (!sidebarSending || sidebarEdits !== editsSidebar)) {
-          adoptSidebarPrefs(replay.reduce((p, edit) => edit(p), readPrefs(r.pages)));
-        } else if (!sidebarSending && !unsent && sidebarEdits === editsSidebar) adoptSidebarPrefs(r.pages);
-      }
-      if (unsent || (!r.pages && !sidebarSending && freshSidebar && sidebarEdits === editsSidebar && chosen(getSidebarPrefs()))) sendSidebar();
-      if (Object.keys(handover).length) void api("/navigation", { method: "PUT", json: handover }).catch(() => {});
-      // ours, unless a change of it did not reach the hub or one was on its way or made since this read began, or the
-      // hub pushed one or another tab changed it meanwhile (newer than its answer, review of #9778, P1); else handed
-      // over (only while nothing newer came: the hub has one then), or asked again where it was refused
-      const fresh = version === overviewVersion();
-      if (Array.isArray(r.overview) && !unsentOverview && edits === editsOverview && fresh) {
-        hubOverview(r.overview);
-        if (sectionsLocal()) sendOverview(true, true); // an updated manager is handed the sections
-      } else if (unsentOverview || overviewKept() === false || (fresh && overviewChosen())) sendOverview(true);
-    },
-    (e) => {
-      if (overtaken()) return;
-      if (featuresDuringRead) return readNavigation();
-      readFailed = true;
-      // A missing route still means browser-only edits, but says nothing about cached visibility.
-      noteStartPageSynced(e);
-      readingSidebar = null;
-      if (unsent) sendSidebar();
-    },
-  );
-}
 onHubEvent("navigation", (msg) => {
-  if (helloScope !== feedCacheScope() || !fromDefaultManager(msg)) return;
-  if (typeof msg.start === "string") keepStartPage(msg.start);
-  ownSidebar();
-  if (Array.isArray(msg.sidebar_omitted)) {
-    omissionVersion++;
-    adoptSidebarOmitted(msg.sidebar_omitted);
-  }
-  if (Array.isArray(msg.sidebar_enabled)) {
-    enabledVersion++;
-    adoptSidebarEnabled(msg.sidebar_enabled);
-  }
-  if (msg.pages) {
-    pushedSidebar++;
-    if (!sending && !answeredSidebar.length) adoptSidebarPrefs(mergeSidebar(msg.pages));
-    else {
-      heardSidebar.push(msg.pages);
-      if (!sending) settleSidebar();
-    }
-  }
-  if (Array.isArray(msg.overview)) {
-    pushedOverview++;
-    hubOverview(msg.overview);
-  }
+  enqueueNavEvent({ kind: "navigation", msg });
 });
