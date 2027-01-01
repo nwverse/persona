@@ -244,6 +244,24 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
         }
       };
     }
+    if (typeof native.coreProjectModelNames === 'function') {
+      hooks.coreProjectModelNames = (input: string): string => {
+        try {
+          return native.coreProjectModelNames(input);
+        } catch (_) {
+          return '';
+        }
+      };
+    }
+    if (typeof native.coreProjectFileKinds === 'function') {
+      hooks.coreProjectFileKinds = (input: string): string => {
+        try {
+          return native.coreProjectFileKinds(input);
+        } catch (_) {
+          return '';
+        }
+      };
+    }
   } catch (_) {
     return hooks;
   }
@@ -292,6 +310,8 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectDeepLinks) names.push('coreProjectDeepLinks');
   if (hooks.coreProjectSideFold) names.push('coreProjectSideFold');
   if (hooks.coreProjectCardActions) names.push('coreProjectCardActions');
+  if (hooks.coreProjectModelNames) names.push('coreProjectModelNames');
+  if (hooks.coreProjectFileKinds) names.push('coreProjectFileKinds');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

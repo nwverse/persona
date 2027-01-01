@@ -26,6 +26,7 @@ pub mod chat_search;
 pub mod continuity;
 pub mod deep_links;
 pub mod entries;
+pub mod file_kinds;
 pub mod fold_changes;
 pub mod fold_sources;
 #[rustfmt::skip]
@@ -34,6 +35,7 @@ pub mod inbox;
 pub mod item;
 #[cfg(feature = "markdown")]
 pub mod markdown;
+pub mod model_names;
 pub mod needs_you;
 pub mod recents;
 #[cfg(feature = "session-search")]
