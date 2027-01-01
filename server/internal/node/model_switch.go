@@ -11,7 +11,10 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch/claudemodelpick"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -138,7 +141,7 @@ func (n *Node) setModel(ctx context.Context, id, model string, queued *recordwir
 		// One at a time with the messages: a send in flight is typing into the same box.
 		defer n.execution().Writes().Take(id)()
 	}
-	pane, err := n.paneFor(ctx, id)
+	pane, err := n.terminalRoutes().PaneFor(ctx, id)
 	if err != nil || n.paneProcessStopped(ctx, id, pane) {
 		if queued != nil {
 			return modelpool.ErrQueuedModelGone // the terminal the pick was made for is gone (queued_model.go)
@@ -167,12 +170,12 @@ func (n *Node) setModel(ctx context.Context, id, model string, queued *recordwir
 	}
 	// The same checks as a message: a dialog with the keyboard or a draft in the box refuses, nothing typed. On a
 	// plain screen (Orca) text in the box is probed: Claude's grey suggestion lets the command in (#17042, #19340).
-	if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{readBox: queued != nil}); err != nil {
+	if err := n.terminalInput().Check(ctx, pane, n.cli("claude"), inputwire.SendOptions{ReadBox: queued != nil}); err != nil {
 		return err
 	}
 	// The transcript as it is now: its model, and where it ends. What Claude Code writes after this is its record of
 	// the command typed below.
-	record, from, recordFrom := n.transcriptPath(id), "", int64(0)
+	record, from, recordFrom := n.TranscriptPath(id), "", int64(0)
 	if st, err := os.Stat(record); record != "" && err == nil {
 		from, recordFrom = n.meta(record, st).model, st.Size()
 	} else {
@@ -190,12 +193,12 @@ func (p modelCommandPort) InputReady(ctx context.Context, id, pane string, q *re
 func (p modelCommandPort) NoteModel(id, model, from string)      { p.n.noteModel(id, model, from) }
 func (p modelCommandPort) AwaitModel(id string, a awaitedModel)  { p.n.awaitModel(id, a) }
 func (p modelCommandPort) WaitForModel(ctx context.Context) bool { return sleepCtx(ctx, modelLook) }
-func (p modelCommandPort) DialogRefusal(text string) error       { return dialogRefusal(text) }
+func (p modelCommandPort) DialogRefusal(text string) error       { return termflow.DialogRefusal(text) }
 func (p modelCommandPort) InputHeld(id, text string) bool {
 	return p.n.terminalAwaitingInput(id) || terminalInputHeld(text)
 }
 func (p modelCommandPort) Escape(ctx context.Context, pane string) error {
-	return p.n.sendKeys(ctx, pane, "esc")
+	return p.n.paneIO().SendKeys(ctx, pane, "esc")
 }
 func (p modelCommandPort) NotifySessions() { p.n.notifySessions() }
 
@@ -235,7 +238,7 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 				return false, false, "", err
 			}
 			if mode != "" {
-				return false, false, "", refusal(proto.CodeModesUnsupported, "Codex 的会话在手机上只能改思考强度和模型，权限模式要在电脑上改", map[string]any{"delivered": "none"})
+				return false, false, "", sessionexec.Refusal(proto.CodeModesUnsupported, "Codex 的会话在手机上只能改思考强度和模型，权限模式要在电脑上改", map[string]any{"delivered": "none"})
 			}
 			if strings.TrimSpace(model) == "" && strings.TrimSpace(effort) == "" {
 				return false, false, "", nil
@@ -281,7 +284,7 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 	}
 	if model != "" {
 		if queued == nil && !n.isAssistantSession(id) && !isGuest && !n.externalCodex(id) && n.codexPath(id) == "" && n.traexPath(id) == "" {
-			if pane, pErr := n.paneFor(ctx, id); pErr != nil || n.paneProcessStopped(ctx, id, pane) {
+			if pane, pErr := n.terminalRoutes().PaneFor(ctx, id); pErr != nil || n.paneProcessStopped(ctx, id, pane) {
 				if saved, changedAny, saveErr := n.saveStoppedClaudeSettings(ctx, id, model, mode, effort); saveErr != nil {
 					return false, false, "", saveErr
 				} else if saved {

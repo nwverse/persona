@@ -119,6 +119,8 @@ tasks.withType<Test>().configureEach {
             .withPropertyName("triageManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/sidebar_chats_manifest.json"))
             .withPropertyName("sidebarChatsManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/fold_summary_manifest.json"))
+            .withPropertyName("foldSummaryManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/background_fold_manifest.json"))
             .withPropertyName("backgroundFoldManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/session_search_manifest.json"))

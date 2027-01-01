@@ -20,6 +20,7 @@ import (
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -288,7 +289,7 @@ func (agyRuntime) localPromptFiles(n *Node, h *runtimeConn) bool {
 }
 
 func (agyRuntime) startOptions(ctx context.Context, n *Node, h *runtimeConn, p runtimeStartParams, session string, readonly bool, params map[string]any) (account startAccount, err error) {
-	if err := runtimeextras.ValidateRuntimeOrchestratorModel(p.Model, p.Orchestrator, refusal); err != nil {
+	if err := runtimeextras.ValidateRuntimeOrchestratorModel(p.Model, p.Orchestrator); err != nil {
 		return account, err
 	}
 	if orch := p.Orchestrator.Normalized(); orch != nil {
@@ -309,7 +310,7 @@ func (agyRuntime) startOptions(ctx context.Context, n *Node, h *runtimeConn, p r
 func (agyRuntime) limitTurn(ctx context.Context, n *Node, h *runtimeConn, sid, launcher string, req *agentexec.SendRequest, forceRO, setChannel bool) (err error) {
 	enforceRO := forceRO || (sid != "" && n.isDispatchReadonly(sid))
 	if enforceRO && !n.runtimeSupportsEnforcedReadonlyForLauncher(h, launcher) {
-		return readonlyStartUnsupported()
+		return termflow.ReadonlyStartUnsupported()
 	}
 	ctx = n.withSessionAgySource(ctx, sid)
 	var ch *agyChannelSpec
@@ -323,7 +324,7 @@ func (agyRuntime) limitTurn(ctx context.Context, n *Node, h *runtimeConn, sid, l
 	}
 	if enforceRO {
 		if req.ReadonlySandbox, err = n.writes().AgyReadonlySandbox(ch, n.knownAgyDirs); err != nil {
-			return readonlyStartUnsupported()
+			return termflow.ReadonlyStartUnsupported()
 		}
 		req.EnforceReadonly = true
 	}

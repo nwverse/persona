@@ -491,6 +491,40 @@ pub unsafe extern "C" fn persona_core_project_chat_search(input: *const u8, leng
     .unwrap_or_else(|_| PersonaCoreBytes::empty())
 }
 
+/// Projects one unfolded work run into its ordered file changes. Host/debug only on Android.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_fold_changes(input: *const u8, length: usize) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        json_input(input, length)
+            .as_ref()
+            .map_or_else(PersonaCoreBytes::empty, |run| {
+                json_output(&persona_core_domain::fold_changes::project(run))
+            })
+    }))
+    .unwrap_or_else(|_| PersonaCoreBytes::empty())
+}
+
+/// Projects one unfolded work run into its ordered web sources. Host/debug only on Android.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_fold_sources(input: *const u8, length: usize) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        json_input(input, length)
+            .as_ref()
+            .map_or_else(PersonaCoreBytes::empty, |run| {
+                json_output(&persona_core_domain::fold_sources::project(run))
+            })
+    }))
+    .unwrap_or_else(|_| PersonaCoreBytes::empty())
+}
+
 /// Projects one Inbox operation. The caller frees the owned result, including an empty result on failure.
 ///
 /// # Safety

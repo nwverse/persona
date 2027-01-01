@@ -154,7 +154,7 @@ func (n *Node) sessionsInLine(line []int) iter.Seq2[string, bool] {
 				return
 			}
 			for _, pane := range n.agentCallers().PanesForKnownPID(pid) {
-				if !yield(n.paneCaller(pane), false) {
+				if !yield(n.PaneCaller(pane), false) {
 					return
 				}
 			}
@@ -186,7 +186,7 @@ func (n *Node) bindRequest(ctx context.Context, c net.Conn, req *sockRequest) bo
 	id, unsure := n.requestOf(c, 0)
 	id, ok := assistantguest.Binding(req.SessionID, id, unsure)
 	if id != "" {
-		assistantguest.Bind(req, id, n.paneCaller(req.Pane), n.agentCallers().TaskCodexCaller(req.CodexThreadID))
+		assistantguest.Bind(req, id, n.PaneCaller(req.Pane), n.agentCallers().TaskCodexCaller(req.CodexThreadID))
 	}
 	return ok
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
@@ -78,7 +79,7 @@ func TestOrcaSendRefusesADraft(t *testing.T) {
 			orcaBoxReads(o, "run the tests", c.draft, nil)
 			err := orcaSend(t, n, nil)
 			code, data := refusalOf(t, err)
-			if code != screen.InputDraft || data["draft"] != c.shown || data["delivered"] != deliveredNone {
+			if code != screen.InputDraft || data["draft"] != c.shown || data["delivered"] != sessionexec.DeliveredNone {
 				t.Fatalf("refusal %q %v: %v", code, data, err)
 			}
 			if got, ok := data["clearable"]; ok != c.clearable || ok && got != c.shown {

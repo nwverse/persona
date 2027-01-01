@@ -317,7 +317,7 @@ func (e assistantCodexSend) TurnBegins(p *nodeassistant.Process) { e.n.clearAssi
 
 func (e assistantCodexSend) StageImages(p *nodeassistant.Process, text string, images []proto.Image) (string, []string, error) {
 	n := ownerOf(p, e.n)
-	paths, err := n.saveImages(images)
+	paths, err := n.SaveImages(images)
 	if err != nil {
 		return "", nil, err
 	}

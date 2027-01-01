@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -143,7 +144,7 @@ func TestCodexDaemonPaneIsWorkingWhileItsTurnRuns(t *testing.T) {
 			}
 
 			active(true)
-			if err := n.send(context.Background(), remoteRaw, "run the tests", nil, sendOpts{}); err != nil {
+			if err := n.sender().Send(context.Background(), remoteRaw, "run the tests", nil, inputwire.SendOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			if got := status(); got != proto.StatusWorking {

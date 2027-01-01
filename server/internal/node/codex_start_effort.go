@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 )
 
 // codexOwnEffort is e without an effort the Codex that argv starts in cwd already runs (codexEffortInherited).
@@ -64,7 +65,7 @@ func codexPaneEnv(launch host.Launcher) []string {
 	if _, ok := launch.(*herdrHost); !ok {
 		return nil
 	}
-	return []string{"HERDR_ENV=1", "TERM_PROGRAM=herdr", herdrAgentEnv + "=" + herdrAgentFor(launch, "codex")}
+	return []string{"HERDR_ENV=1", "TERM_PROGRAM=herdr", classic.HerdrAgentEnv + "=" + classic.HerdrAgentFor(launch, "codex")}
 }
 
 // noProjectEffort: none of the project configs Codex may read for dir names an effort or a profile. The pure

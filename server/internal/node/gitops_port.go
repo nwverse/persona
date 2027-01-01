@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/checkpointrewind"
 	pathgate "github.com/nwverse/persona/server/internal/node/secgate/paths"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 )
@@ -43,7 +44,9 @@ func (d gitopsDeps) LookGH() (string, error) { return ghLookPath() }
 
 func (d gitopsDeps) GHMissing(err error) string { return ghMissing(err) }
 
-func (d gitopsDeps) Refuse(code, message string) error { return refusal(code, message, nil) }
+func (d gitopsDeps) Refuse(code, message string) error {
+	return sessionexec.Refusal(code, message, nil)
+}
 
 func (d gitopsDeps) CheckpointRefs(ctx context.Context, root, session string) ([]gitops.CheckpointRef, error) {
 	refs, err := checkpointrewind.Refs(ctx, localws.EnvGit{}.Git, root, session)

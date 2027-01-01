@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,19 +30,19 @@ func TestCodexTerminalQueueDispatchRequiresLivePaneAndBusyOwner(t *testing.T) {
 
 	// A terminal route whose pane does not match any live agent is fenced.
 	deadRoute := proto.SessionRouteRef{Kind: proto.SessionRouteTerminal, ID: "herdr:w1:p404"}
-	_, err = n.codexTerminalQueueDispatch(withSessionRoute(context.Background(), deadRoute), id)
-	if code := rpcCode(err); code != codeRouteUnavailable {
-		t.Fatalf("stale terminal lease must be %s, got %v", codeRouteUnavailable, err)
+	_, err = n.codexTerminalQueueDispatch(sessionexec.WithSessionRoute(context.Background(), deadRoute), id)
+	if code := runtimeextras.RPCCode(err); code != sessionexec.CodeRouteUnavailable {
+		t.Fatalf("stale terminal lease must be %s, got %v", sessionexec.CodeRouteUnavailable, err)
 	}
 
 	// Register a live Codex agent on the exact pane the route names, with the owner tracking
 	// an active turn: dispatch must select the app-server queue path.
 	pane := "herdr:w1:p7"
-	route := proto.SessionRouteRef{Kind: proto.SessionRouteTerminal, ID: terminalRouteID(pane)}
+	route := proto.SessionRouteRef{Kind: proto.SessionRouteTerminal, ID: sessionexec.TerminalRouteID(pane)}
 	seedLiveAgents(n, map[string]host.Agent{id: {Agent: "codex", PaneID: pane, AgentStatus: proto.StatusWorking}})
 
 	// Owner exists but the fixture thread is idle right after connect: not busy yet.
-	use, err = n.codexTerminalQueueDispatch(withSessionRoute(context.Background(), route), id)
+	use, err = n.codexTerminalQueueDispatch(sessionexec.WithSessionRoute(context.Background(), route), id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +53,7 @@ func TestCodexTerminalQueueDispatchRequiresLivePaneAndBusyOwner(t *testing.T) {
 	c := fixtureRemote(n, "one")
 	fixtureTurn(c, remoteRaw, "dispatch-turn")
 
-	use, err = n.codexTerminalQueueDispatch(withSessionRoute(context.Background(), route), id)
+	use, err = n.codexTerminalQueueDispatch(sessionexec.WithSessionRoute(context.Background(), route), id)
 	if err != nil || !use {
 		t.Fatalf("busy owner with a live leased pane must use the queue path: use=%v err=%v", use, err)
 	}
@@ -65,7 +67,7 @@ func TestCodexTerminalQueueHelperAddsPersistentQueueAndProjects(t *testing.T) {
 	home := t.TempDir()
 	f, c := connectRemoteFixture(t, n, home, "one", remoteRaw)
 	id := n.codexPool.Register(home, remoteRaw, "")
-	if err := n.send(context.Background(), id, "seed", nil, sendOpts{}); err != nil {
+	if err := n.sender().Send(context.Background(), id, "seed", nil, inputwire.SendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	fixtureTurn(c, remoteRaw, "helper-turn")
@@ -81,11 +83,11 @@ func TestCodexTerminalQueueHelperAddsPersistentQueueAndProjects(t *testing.T) {
 	}
 	f.Mu.Unlock()
 
-	ctx, queued := withSendQueued(sessionexec.WithSendTrace(t.Context(), "cmid-1"))
+	ctx, queued := sessionexec.WithQueuedFlag(sessionexec.WithSendTrace(t.Context(), "cmid-1"))
 	pane := "herdr:w1:p7"
 	seedLiveAgents(n, map[string]host.Agent{id: {Agent: "codex", PaneID: pane, AgentStatus: proto.StatusWorking}})
-	ctx = withSessionRoute(ctx, proto.SessionRouteRef{Kind: proto.SessionRouteTerminal, ID: terminalRouteID(pane)})
-	if err := n.send(ctx, id, "terminal marker", nil, sendOpts{}); err != nil {
+	ctx = sessionexec.WithSessionRoute(ctx, proto.SessionRouteRef{Kind: proto.SessionRouteTerminal, ID: sessionexec.TerminalRouteID(pane)})
+	if err := n.sender().Send(ctx, id, "terminal marker", nil, inputwire.SendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if !*queued {
@@ -98,7 +100,7 @@ func TestCodexTerminalQueueHelperAddsPersistentQueueAndProjects(t *testing.T) {
 	if got := fixtureQueue(c, id).Queued; len(got) == 0 || got[len(got)-1] != "terminal marker" {
 		t.Fatalf("queue/add must warm the projection cache, got %v", got)
 	}
-	if err := n.send(ctx, id, "course correction", nil, sendOpts{Steer: true}); err != nil || f.Count("turn/steer") != 1 || f.Count("thread/queue/add") != 1 {
+	if err := n.sender().Send(ctx, id, "course correction", nil, inputwire.SendOptions{Steer: true}); err != nil || f.Count("turn/steer") != 1 || f.Count("thread/queue/add") != 1 {
 		t.Fatalf("terminal steer: %v, requests = %v", err, f.Sent("turn/steer"))
 	}
 }

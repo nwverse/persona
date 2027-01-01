@@ -4,8 +4,9 @@
 //! records every callback. `harmony/tests/core-host/replay.test.mjs` and `transport.test.mjs` are its clients. The
 //! transport command also decodes raw payloads directly with `persona_core::transport`. The state command projects
 //! existing session/hub fixtures through `persona_core::state`. The projection command covers entries, triage, sidebar chats,
-//! background folds, session and chat search, deep links, Inbox, Needs You, answer/display, stream chunks, task indexes
-//! and turns. Only a device build links the NAPI library and exercises its argument conversion and thread-safe functions.
+//! fold changes and sources, background folds, session and chat search, deep links, Inbox, Needs You, answer/display,
+//! stream chunks, task indexes and turns. Only a device build links the NAPI library and exercises its argument
+//! conversion and thread-safe functions.
 //!
 //! # Framing
 //!
@@ -425,6 +426,14 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
             let sections =
                 persona_core::sidebar_chats::project(&snapshot).map_err(|e| format!("sidebar_chats: {e}"))?;
             serde_json::to_string(&sections).map_err(|e| e.to_string())
+        }
+        "fold_changes" => {
+            let run = serde_json::from_value(input.clone()).map_err(|_| "fold_changes: invalid run")?;
+            serde_json::to_string(&persona_core::fold_changes::project(&run)).map_err(|e| e.to_string())
+        }
+        "fold_sources" => {
+            let run = serde_json::from_value(input.clone()).map_err(|_| "fold_sources: invalid run")?;
+            serde_json::to_string(&persona_core::fold_sources::project(&run)).map_err(|e| e.to_string())
         }
         "background_fold" => {
             // Keep duplicate dispatcher keys observable, just as on the NAPI entry point.

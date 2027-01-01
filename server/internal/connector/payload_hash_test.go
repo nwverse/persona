@@ -124,3 +124,15 @@ func TestApplyDelegatedAlwaysAllowVerifiedFailClosed(t *testing.T) {
 		t.Fatalf("runs = %d, want 1", c.runs())
 	}
 }
+
+func TestPayloadHashIgnoresIntegerNumberSpelling(t *testing.T) {
+	const wantHash = "7674606a0f8845c81c47b8a8a73630ecaedc11a9f41874813102c4e51d63470e"
+	for name, args := range map[string]string{
+		"stored canonical": `{"number":1e1,"nested":{"per_page":9e2}}`,
+		"execution plain":  `{"number":10,"nested":{"per_page":900}}`,
+	} {
+		if got := PayloadHash("example", "example_write", json.RawMessage(args)); got != wantHash {
+			t.Errorf("%s payload hash = %s, want %s", name, got, wantHash)
+		}
+	}
+}

@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/inputbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
@@ -217,9 +218,9 @@ func TestOrcaIsolatedClaudeSend(t *testing.T) {
 	o, pane, api, ctx := c.o, c.pane, c.api, isoCtx(t)
 	n := o.node(t)
 	key := pane.String()
-	check := func(opts sendOpts) (time.Duration, error) {
+	check := func(opts inputwire.SendOptions) (time.Duration, error) {
 		start := time.Now()
-		err := n.checkPaneFor(ctx, key, "claude", opts)
+		err := n.terminalInput().Check(ctx, key, n.cli("claude"), opts)
 		return time.Since(start), err
 	}
 	median := func(ds []time.Duration) time.Duration {
@@ -227,7 +228,7 @@ func TestOrcaIsolatedClaudeSend(t *testing.T) {
 		return ds[len(ds)/2]
 	}
 	sent := 0
-	send := func(msg string, opts sendOpts) (checked, total time.Duration) {
+	send := func(msg string, opts inputwire.SendOptions) (checked, total time.Duration) {
 		t.Helper()
 		before := api.TurnCount()
 		checked, err := check(opts)
@@ -244,7 +245,7 @@ func TestOrcaIsolatedClaudeSend(t *testing.T) {
 		waitWithin(t, 20*time.Second, msg+" in the transcript", func() bool { return slices.Contains(o.typedMessages(t), msg) })
 		return checked, total
 	}
-	refused := func(opts sendOpts, draft string, clearable bool) time.Duration {
+	refused := func(opts inputwire.SendOptions, draft string, clearable bool) time.Duration {
 		t.Helper()
 		took, err := check(opts)
 		code, data := refusalOf(t, err)
@@ -274,38 +275,38 @@ func TestOrcaIsolatedClaudeSend(t *testing.T) {
 	// The new-session tip: nothing to probe.
 	var tip []time.Duration
 	for range 5 {
-		took, err := check(sendOpts{})
+		took, err := check(inputwire.SendOptions{})
 		if err != nil {
 			t.Fatalf("send check with the tip: %v", err)
 		}
 		tip = append(tip, took)
 	}
-	_, tipSend := send("say hello", sendOpts{})
-	send("again", sendOpts{})
+	_, tipSend := send("say hello", inputwire.SendOptions{})
+	send("again", inputwire.SendOptions{})
 	c.waitBox(t, "Claude's suggestion in the box", func(text string) bool { return text == suggestion })
 
 	// Claude's suggestion: probed each time, and back after.
 	var sug []time.Duration
 	for range 5 {
-		took, err := check(sendOpts{})
+		took, err := check(inputwire.SendOptions{})
 		if err != nil {
 			t.Fatalf("send check with the suggestion: %v", err)
 		}
 		sug = append(sug, took)
 		c.waitBox(t, "the suggestion back", func(text string) bool { return text == suggestion })
 	}
-	_, sugSend := send("check the logs", sendOpts{})
+	_, sugSend := send("check the logs", inputwire.SendOptions{})
 	c.waitBox(t, "Claude's suggestion in the box", func(text string) bool { return text == suggestion })
 
 	// A draft: refused, left as it was (a Q typed after it lands right after its last letter), nothing to the model.
 	turns := api.TurnCount()
 	const draft = "fix the flaky test"
 	typeDraft(draft, draft)
-	first := refused(sendOpts{}, draft, true)
+	first := refused(inputwire.SendOptions{}, draft, true)
 	if text, _ := c.box(t); text != draft {
 		t.Fatalf("draft left as %q", text)
 	}
-	again := refused(sendOpts{}, draft, true) // remembered: not probed again
+	again := refused(inputwire.SendOptions{}, draft, true) // remembered: not probed again
 	if err := o.h.SendText(ctx, pane, "Q"); err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +319,7 @@ func TestOrcaIsolatedClaudeSend(t *testing.T) {
 		t.Fatalf("%d turns went to the model while the draft was refused", got-turns)
 	}
 	// Clear and send: the model gets the message alone.
-	clearCheck, _ := send("summarize the change", sendOpts{ClearDraft: draft})
+	clearCheck, _ := send("summarize the change", inputwire.SendOptions{ClearDraft: draft})
 	c.waitBox(t, "Claude's suggestion in the box", func(text string) bool { return text == suggestion })
 
 	// Several rows: refused without clearable; a clear_draft for them is refused too, the draft untouched.
@@ -339,8 +340,8 @@ func TestOrcaIsolatedClaudeSend(t *testing.T) {
 		if !strings.Contains(shown, "\n") {
 			t.Fatalf("a draft of several rows read as one: %q", shown)
 		}
-		refused(sendOpts{}, shown, false)
-		refused(sendOpts{ClearDraft: shown}, shown, false)
+		refused(inputwire.SendOptions{}, shown, false)
+		refused(inputwire.SendOptions{ClearDraft: shown}, shown, false)
 		if text, _ := c.box(t); text != shown {
 			t.Fatalf("draft left as %q, was %q", text, shown)
 		}

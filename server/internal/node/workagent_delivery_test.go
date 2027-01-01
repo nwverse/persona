@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -92,7 +93,7 @@ func TestAgyFollowUpSendDelivery(t *testing.T) {
 				return
 			}
 			var re *rpc.Error
-			if !errors.As(err, &re) || deliveredOf(re) != deliveredUnknown {
+			if !errors.As(err, &re) || sessionexec.DeliveredOf(re) != sessionexec.DeliveredUnknown {
 				t.Fatalf("terminal success without native USER_INPUT returned err=%v, want delivered=unknown", err)
 			}
 			if got := len(f.trace("agent.prompt")); got != 1 {
@@ -258,7 +259,7 @@ func TestAgyPaneSendTagsClientMsgIDOnItemsAndWatch(t *testing.T) {
 		"client_msg_id": "msg-refused-3",
 	})
 	var re *rpc.Error
-	if !errors.As(err, &re) || deliveredOf(re) != deliveredNone {
+	if !errors.As(err, &re) || sessionexec.DeliveredOf(re) != sessionexec.DeliveredNone {
 		t.Fatalf("refused send err = %v, want delivered=none", err)
 	}
 	if err := appendUser(2, prompt3); err != nil {

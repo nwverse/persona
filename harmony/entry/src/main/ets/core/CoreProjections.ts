@@ -16,6 +16,9 @@ export interface CoreProjectionHooks {
   coreProjectTriage?: (input: string) => string;
   /** Optional host replay. Empty string signals failure, not an empty sidebar. */
   coreProjectSidebarChats?: (input: string) => string;
+  /** Optional unfolded-run replays. Empty string is failure, never a summary with no matches. */
+  coreProjectFoldChanges?: (input: string) => string;
+  coreProjectFoldSources?: (input: string) => string;
   /** Replay only. An absent hook or an empty string leaves the pure-TS fold reader in control. */
   coreProjectBackgroundFold?: (input: string) => string;
   /** Optional local ranking. Empty string is failure, not a successful search with no hits. */
@@ -54,6 +57,8 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectEntries) next.coreProjectEntries = source.coreProjectEntries;
   if (source.coreProjectTriage) next.coreProjectTriage = source.coreProjectTriage;
   if (source.coreProjectSidebarChats) next.coreProjectSidebarChats = source.coreProjectSidebarChats;
+  if (source.coreProjectFoldChanges) next.coreProjectFoldChanges = source.coreProjectFoldChanges;
+  if (source.coreProjectFoldSources) next.coreProjectFoldSources = source.coreProjectFoldSources;
   if (source.coreProjectBackgroundFold) next.coreProjectBackgroundFold = source.coreProjectBackgroundFold;
   if (source.coreProjectSessionSearch) next.coreProjectSessionSearch = source.coreProjectSessionSearch;
   if (source.coreProjectChatSearch) next.coreProjectChatSearch = source.coreProjectChatSearch;
@@ -99,6 +104,8 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectEntries) merged.coreProjectEntries = hooks.coreProjectEntries;
   if (hooks.coreProjectTriage) merged.coreProjectTriage = hooks.coreProjectTriage;
   if (hooks.coreProjectSidebarChats) merged.coreProjectSidebarChats = hooks.coreProjectSidebarChats;
+  if (hooks.coreProjectFoldChanges) merged.coreProjectFoldChanges = hooks.coreProjectFoldChanges;
+  if (hooks.coreProjectFoldSources) merged.coreProjectFoldSources = hooks.coreProjectFoldSources;
   if (hooks.coreProjectBackgroundFold) merged.coreProjectBackgroundFold = hooks.coreProjectBackgroundFold;
   if (hooks.coreProjectSessionSearch) merged.coreProjectSessionSearch = hooks.coreProjectSessionSearch;
   if (hooks.coreProjectChatSearch) merged.coreProjectChatSearch = hooks.coreProjectChatSearch;

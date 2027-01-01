@@ -142,7 +142,7 @@ func TestHerdrCoreSendCannotEndItsPaste(t *testing.T) {
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "hello\x1b[201~\x1b[Z"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.prompt(context.Background(), "herdr-core:t1", "go on\x1b[201~\x1b[Z\u009b"); err != nil {
+	if err := n.terminalInput().Prompt(context.Background(), "herdr-core:t1", "go on\x1b[201~\x1b[Z\u009b"); err != nil {
 		t.Fatal(err)
 	}
 	assertTrace(t, hc.trace("terminal.send"), []string{
@@ -483,7 +483,7 @@ func TestHerdrCoreSkipsANestedHerdr(t *testing.T) {
 func TestHerdrCoreHostBindsWrappedClaudeSession(t *testing.T) {
 	n, _, hc, home := hcNode(t)
 	const shellPID, wrapperPID, agentPID = 255517, 260927, 261033
-	wrapped := func(cmd string) *herdrCoreHost {
+	wrapped := func(cmd string) *herdr.CoreHost {
 		procs := map[int]proc{
 			shellPID: {cmd: "bash"}, wrapperPID: {ppid: shellPID, cmd: "bash"},
 			wrapperPID + 1: {ppid: wrapperPID, cmd: "bwrap"},

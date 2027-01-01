@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
@@ -119,7 +120,7 @@ func (n *Node) followAllow(session, pane string, gen int64, settle, every, lifet
 		if endReason != "" && (was != "" || readErrors >= allowReadErrorLimit) {
 			n.logf("allow on %s: %s", pane, endReason)
 		} else if was == "" && head != "" {
-			n.logf("allow on %s not taken: %q still holds the terminal", pane, clipDialog(head, 80))
+			n.logf("allow on %s not taken: %q still holds the terminal", pane, termflow.ClipDialog(head, 80))
 		}
 		if was != head && n.events != nil {
 			n.events.Poke(true) // a list rebuild carries it to the manager, which makes the screen card
@@ -132,7 +133,7 @@ func (n *Node) followAllow(session, pane string, gen int64, settle, every, lifet
 
 // allowDialog is the first line of the dialog that holds a session's terminal after an allow its Claude did not take,
 // "" when there is none.
-func (n *Node) allowDialog(session string) string {
+func (n *Node) AllowDialog(session string) string {
 	w := &n.allowed
 	w.mu.Lock()
 	defer w.mu.Unlock()

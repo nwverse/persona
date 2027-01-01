@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-
 	"sync"
 	"time"
 
@@ -77,7 +76,7 @@ func (n *Node) launcherModelCheck(ctx context.Context, name, model string) (stri
 // launcherOrchestratorCheck queries the runtime that would run this Assistant binding.
 // An absent owner or an older companion leaves the configuration unverified.
 func (n *Node) launcherOrchestratorCheck(ctx context.Context, name, model, sessionID string, roles *proto.OrchestratorConfig) (bool, error) {
-	if err := runtimeextras.ValidateRuntimeOrchestratorModel(model, roles, refusal); err != nil {
+	if err := runtimeextras.ValidateRuntimeOrchestratorModel(model, roles); err != nil {
 		return false, err
 	}
 	if !launchers.AssistantPurpose(ctx) {

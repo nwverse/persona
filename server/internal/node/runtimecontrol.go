@@ -15,6 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -207,7 +209,7 @@ var engineRuntimes = map[string]string{
 // engineRuntime is the runtime that is the host of a start in ctx (Paseo: the one the start named, else the machine's
 // default host), when it is connected and starts sessions; nil when that host is a terminal (herdr, Orca…).
 func (n *Node) engineRuntime(ctx context.Context) *runtimeConn {
-	id, ok := engineRuntimes[n.startKind(ctx)]
+	id, ok := engineRuntimes[n.StartKind(ctx)]
 	if !ok {
 		return nil
 	}
@@ -229,8 +231,8 @@ func (n *Node) engineRuntime(ctx context.Context) *runtimeConn {
 // engineRuntimeAway is why a session cannot start or continue on a machine whose engine is a runtime that is not
 // connected (Paseo not running, or its bridge not up yet). Nothing was started or sent.
 func (n *Node) engineRuntimeAway(ctx context.Context) error {
-	name := proto.EngineNames[n.startKind(ctx)]
-	return refusal(engineMissing, fmt.Sprintf("这台电脑的引擎是 %s，但 %s 现在没有连上 Persona（没在运行，或刚启动还没连上），不能在这里新开或接着会话，这次没有发送。"+
+	name := proto.EngineNames[n.StartKind(ctx)]
+	return sessionexec.Refusal(engineMissing, fmt.Sprintf("这台电脑的引擎是 %s，但 %s 现在没有连上 Persona（没在运行，或刚启动还没连上），不能在这里新开或接着会话，这次没有发送。"+
 		"在电脑上打开 %s 后再试。", name, name, name), nil)
 }
 
@@ -245,7 +247,7 @@ func (n *Node) resumeHostRefusal(ctx context.Context, host string) error {
 		return err
 	}
 	ctx = withStartHost(ctx, host)
-	if _, runtime := engineRuntimes[n.startKind(ctx)]; runtime && n.engineRuntime(ctx) == nil {
+	if _, runtime := engineRuntimes[n.StartKind(ctx)]; runtime && n.engineRuntime(ctx) == nil {
 		return n.engineRuntimeAway(ctx)
 	}
 	return nil
@@ -270,7 +272,7 @@ func (n *Node) startOnEngineRuntime(ctx context.Context, p runtimeStartParams) (
 	// (runtimeStart), never inside the engine.
 	if _, own := h.launcherNamed(p.Launcher); !own && p.Launcher != "" {
 		if p.RequireLauncher {
-			return nil, nil, refusal("launcher_missing", i18n.T(i18n.From(ctx), "hub-context_handoff.launcher_missing"), nil)
+			return nil, nil, sessionexec.Refusal("launcher_missing", i18n.T(i18n.From(ctx), "hub-context_handoff.launcher_missing"), nil)
 		}
 		if sameKind(h) {
 			p.AgentType = n.launcherConfig().AgentKind(p.Launcher, p.AgentType)
@@ -297,11 +299,11 @@ func (n *Node) takeOverInRuntime(ctx context.Context, h *runtimeConn, p runtimeS
 		if s, ok := h.runsTranscript(p.Resume); ok {
 			return &s, nil
 		}
-		return nil, refusal(notRunning, fmt.Sprintf("%s 不能接着这台电脑上没在运行的会话，这次没有发送。", h.label()), nil)
+		return nil, sessionexec.Refusal(termflow.NotRunning, fmt.Sprintf("%s 不能接着这台电脑上没在运行的会话，这次没有发送。", h.label()), nil)
 	}
 	// A running claude has it open: the runtime's own (an agent of its it does not list) is taken as it is; anyone
 	// else's would get a second writer, and the runtime refuses (open_elsewhere): the refusal says where it runs.
-	elsewhere := n.openElsewhereRefusal(p.Resume)
+	elsewhere := n.OpenElsewhereRefusal(p.Resume)
 	p.OpenElsewhere = elsewhere != nil
 	// What the session ran with, for what the takeover leaves out: its directory, and its launcher — a branch's is the
 	// provider of the session it was branched from (fork.go), so the runtime continues it on the same account rather
@@ -310,7 +312,7 @@ func (n *Node) takeOverInRuntime(ctx context.Context, h *runtimeConn, p runtimeS
 	p.Cwd = cmp.Or(p.Cwd, st.Cwd())
 	p.Launcher = cmp.Or(p.Launcher, st.Launcher())
 	if p.Cwd == "" {
-		if path := n.transcriptPath(p.Resume); path != "" {
+		if path := n.TranscriptPath(p.Resume); path != "" {
 			if fi, err := os.Stat(path); err == nil {
 				p.Cwd = n.meta(path, fi).cwd
 			}
@@ -322,7 +324,7 @@ func (n *Node) takeOverInRuntime(ctx context.Context, h *runtimeConn, p runtimeS
 		p.Effort = cmp.Or(p.Effort, effort)
 	}
 	s, _, err := n.runtimeStartOn(ctx, h, p)
-	if elsewhere != nil && rpcCode(err) == openElsewhere {
+	if elsewhere != nil && runtimeextras.RPCCode(err) == openElsewhere {
 		return nil, elsewhere
 	}
 	if err != nil {
@@ -401,7 +403,7 @@ func (n *Node) continueInRuntime(ctx context.Context, id, text string, images []
 	}
 	_, err = h.sender().Send(runtimeextras.PropagateRuntimeTrace(cctx), agentexec.SessionBinding(to), req)
 	if err != nil {
-		if !isRPCError(err) {
+		if !runtimeextras.IsRPCError(err) {
 			err = fmt.Errorf("%s: %w", h.label(), err)
 		}
 		n.logRuntimeSendErr(h, "session.send", to, err)

@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/runtimebind"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -3626,7 +3627,7 @@ func (b *runtimeRegistry) checkDispatchLocked(h *runtimeConn, id string, isDeskt
 	}
 	ownerMismatch := b.owner[id] != nil && b.owner[id] != h && (!handover || handoverFrom == nil || b.owner[id] != handoverFrom)
 	if len(owners) > 1 || (len(owners) == 1 && owners[0] != h) || ownerMismatch {
-		return 0, refusal("runtime_ambiguous", "multiple Antigravity Desktop companions match session "+id, nil)
+		return 0, sessionexec.Refusal("runtime_ambiguous", "multiple Antigravity Desktop companions match session "+id, nil)
 	}
 	if (leased || liveHandover) && (!liveOnH || (liveHandover && b.owner[id] != h)) {
 		return 0, b.awayErr(rtLabel)

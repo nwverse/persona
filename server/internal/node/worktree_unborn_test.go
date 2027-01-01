@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 )
 
@@ -29,9 +30,9 @@ func unbornRepo(t *testing.T, dir string) string {
 
 func assertNoCommits(t *testing.T, what string, err error) {
 	t.Helper()
-	if err == nil || rpcCode(err) != "worktree_no_commits" || strings.Contains(err.Error(), "invalid reference") ||
+	if err == nil || runtimeextras.RPCCode(err) != "worktree_no_commits" || strings.Contains(err.Error(), "invalid reference") ||
 		err.Error() == "" {
-		t.Fatalf("%s on a repository without commits = %v (code %q)", what, err, rpcCode(err))
+		t.Fatalf("%s on a repository without commits = %v (code %q)", what, err, runtimeextras.RPCCode(err))
 	}
 }
 

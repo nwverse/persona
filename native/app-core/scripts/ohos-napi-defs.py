@@ -53,6 +53,8 @@ SIGNATURES = {
     "coreProjectEntries": [("input", "string")],
     "coreProjectTriage": [("input", "string")],
     "coreProjectSidebarChats": [("input", "string")],
+    "coreProjectFoldChanges": [("input", "string")],
+    "coreProjectFoldSources": [("input", "string")],
     "coreProjectBackgroundFold": [("input", "string")],
     "coreProjectSessionSearch": [("input", "string")],
     "coreProjectChatSearch": [("input", "string")],

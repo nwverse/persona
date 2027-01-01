@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -128,7 +129,7 @@ func TestSendAGuideTookIsNotReportedDelivered(t *testing.T) {
 			if err == nil {
 				t.Fatal("send answered success for a message the guide took")
 			}
-			if _, data := refusalOf(t, err); data["delivered"] != deliveredUnknown {
+			if _, data := refusalOf(t, err); data["delivered"] != sessionexec.DeliveredUnknown {
 				t.Fatalf("delivered %v: %v", data["delivered"], err)
 			}
 			if prompts() != c.prompts || escs() != c.escPress {
@@ -206,8 +207,8 @@ func TestSendGuideRetryBlockedPreservesDeliveredOrUnknown(t *testing.T) {
 				t.Fatal("expected unknown delivery error")
 			}
 			code, data := refusalOf(t, err)
-			if data["delivered"] != deliveredUnknown {
-				t.Fatalf("delivered = %v (err=%v), want %q", data["delivered"], err, deliveredUnknown)
+			if data["delivered"] != sessionexec.DeliveredUnknown {
+				t.Fatalf("delivered = %v (err=%v), want %q", data["delivered"], err, sessionexec.DeliveredUnknown)
 			}
 			if tc.wantCode != "" && code != tc.wantCode {
 				t.Fatalf("code = %q (err=%v), want %q", code, err, tc.wantCode)

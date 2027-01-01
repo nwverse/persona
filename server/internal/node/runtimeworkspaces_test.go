@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -127,17 +128,17 @@ func TestWorktreePrepareOnARuntimeEngineIsUnsupported(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := nodeCall(t, n, "worktree.prepare", map[string]any{"cwd": "/w/app", "locale": "en"})
-	if err == nil || rpcCode(err) == proto.CodeWorktreeUnsupported || !strings.Contains(err.Error(), "Paseo is not connected") {
-		t.Fatalf("prepare with Paseo away = %v (code %q)", err, rpcCode(err))
+	if err == nil || runtimeextras.RPCCode(err) == proto.CodeWorktreeUnsupported || !strings.Contains(err.Error(), "Paseo is not connected") {
+		t.Fatalf("prepare with Paseo away = %v (code %q)", err, runtimeextras.RPCCode(err))
 	}
 	dialRuntime(t, n, paseoHello()) // no caps.workspaces
 	waitFor(t, "connected", func() bool { h, _, _ := n.runtimeEngine(""); return h != nil })
 	_, err = nodeCall(t, n, "worktree.prepare", map[string]any{"cwd": "/w/app"})
-	if rpcCode(err) != proto.CodeWorktreeUnsupported || !errors.Is(err, host.ErrUnsupported) {
-		t.Fatalf("prepare on a runtime keeping no workspaces = %v (code %q)", err, rpcCode(err))
+	if runtimeextras.RPCCode(err) != proto.CodeWorktreeUnsupported || !errors.Is(err, host.ErrUnsupported) {
+		t.Fatalf("prepare on a runtime keeping no workspaces = %v (code %q)", err, runtimeextras.RPCCode(err))
 	}
-	if _, err := nodeCall(t, n, "worktree.prepare", map[string]any{"cwd": "/w/app", "kind": "orca"}); err == nil || rpcCode(err) != "" {
-		t.Fatalf("a missing host is not a runtime without checkouts: %v (code %q)", err, rpcCode(err))
+	if _, err := nodeCall(t, n, "worktree.prepare", map[string]any{"cwd": "/w/app", "kind": "orca"}); err == nil || runtimeextras.RPCCode(err) != "" {
+		t.Fatalf("a missing host is not a runtime without checkouts: %v (code %q)", err, runtimeextras.RPCCode(err))
 	}
 }
 

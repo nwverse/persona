@@ -167,7 +167,7 @@ func (c claudeCLI) rewindAssistant(ctx context.Context, id string, o rewindOpts)
 }
 
 func (n *Node) prepareClaudePendingRewind(ctx context.Context, id string, p *nodeassistant.Process) (spawnRound, bool, string, string, error) {
-	anchor, fresh, backup, original, err := n.rewinds().PrepareClaude(ctx, id, p, n, n.transcriptPath)
+	anchor, fresh, backup, original, err := n.rewinds().PrepareClaude(ctx, id, p, n, n.TranscriptPath)
 	if err == nil && fresh && original != "" {
 		n.mu.Lock()
 		n.localTranscripts.Paths().Delete(id)
@@ -306,7 +306,7 @@ func (n *Node) persistedRewindLines(path string) []string {
 // others wait in Claude Code's queue as before. Every send comes through here first (admitAssistant), so a newer message waits for
 // them. It ends with n's connection, whatever ctx is. While any is left to send it says so, and tries them again by itself.
 func (n *Node) SendHeld(ctx context.Context, id string) error {
-	return n.assistantExec().ReplayHeld(ctx, n.serveCtx, n.state, n.peer, id, n.transcriptPath, n)
+	return n.assistantExec().ReplayHeld(ctx, n.serveCtx, n.state, n.peer, id, n.TranscriptPath, n)
 }
 
 // DeliverHeld re-enters admission with the original client identity and skill owner.

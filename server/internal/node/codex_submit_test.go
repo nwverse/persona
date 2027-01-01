@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -50,7 +51,7 @@ func TestCodexSendSubmission(t *testing.T) {
 						if err != nil {
 							t.Fatalf("consumed message failed: %v", err)
 						}
-					} else if !maybeDelivered(err) {
+					} else if !sessionexec.MaybeDelivered(err) {
 						t.Fatalf("unconfirmed submission must be uncertain, got %v", err)
 					}
 					pastes, enters := 0, 0
@@ -72,7 +73,7 @@ func TestCodexSendSubmission(t *testing.T) {
 					// The same uncertain request must not paste or submit again.
 					before := len(f.trace("agent.prompt", "pane.send_text", "pane.send_keys"))
 					_, retryErr := request(t, n, "session.send", params)
-					if (!success && !maybeDelivered(retryErr)) || (success && retryErr != nil) {
+					if (!success && !sessionexec.MaybeDelivered(retryErr)) || (success && retryErr != nil) {
 						t.Errorf("retry changed delivery outcome: %v", retryErr)
 					}
 					if got := len(f.trace("agent.prompt", "pane.send_text", "pane.send_keys")); got != before {

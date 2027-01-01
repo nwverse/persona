@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/causaltrace"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/telemetry"
@@ -121,14 +122,14 @@ func TestBeginNodeSendEmitsRelayedRuntimeAndTerminalSpans(t *testing.T) {
 	nodePeer.OnRequest = func(ctx context.Context, method string, _ json.RawMessage) (any, error) {
 		switch method {
 		case "runtime.send":
-			rtCtx, rtTiming := BeginNodeSend(ctx, t.Logf, "msg-agy-rt-1", "runtime")
+			rtCtx, rtTiming := sessionexec.BeginNodeSend(ctx, t.Logf, "msg-agy-rt-1", "runtime")
 			_ = telemetry.NodeSendOf(rtCtx).Runtime(func() (map[string]float64, error) {
 				return map[string]float64{"turn": 1, "credentials": 2, "worker": 3, "process": 4, "session": 5, "sent": 6, "ready": 8}, nil
 			})
 			rtTiming.Handed(nil)
 			rtTiming.End(nil)
 		case "terminal.send":
-			termCtx, termTiming := BeginNodeSend(ctx, t.Logf, "msg-agy-pane-1", "terminal")
+			termCtx, termTiming := sessionexec.BeginNodeSend(ctx, t.Logf, "msg-agy-pane-1", "terminal")
 			termTiming.Mark("typing_locked", true)
 			telemetry.NodeSendOf(termCtx).Wrote(true)
 			telemetry.NodeSendOf(termCtx).Confirmed(true, nil)

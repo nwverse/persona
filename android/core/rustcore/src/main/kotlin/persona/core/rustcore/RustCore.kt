@@ -115,6 +115,11 @@ internal object NativeBridge {
     /** Replays the sidebar sections off the UI thread. No JNI export in Release Android libraries. */
     @JvmStatic external fun projectSidebarChats(input: String): String
 
+    /** Fold replays only. Neither method has a JNI export in Android Release. */
+    @JvmStatic external fun projectFoldChanges(input: String): String
+
+    @JvmStatic external fun projectFoldSources(input: String): String
+
     /** Settled background round replay. An empty string means failure. No Android Release export. */
     @JvmStatic external fun projectBackgroundFold(input: String): String
 

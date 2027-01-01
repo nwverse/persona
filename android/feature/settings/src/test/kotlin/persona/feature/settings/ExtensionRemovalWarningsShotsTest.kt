@@ -15,6 +15,7 @@ import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.filterToOne
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
@@ -177,7 +178,7 @@ class ExtensionRemovalWarningsShotsTest {
                 }
             }
         }
-        rule.onNodeWithText("Files and non-sensitive preferences stay for a compatible reinstall.", substring = true).assertExists()
+        rule.onAllNodesWithText("Business data and ordinary preferences can be kept.", substring = true).assertCountEquals(2)
         rule.onNodeWithText("Saved records and their managed unlock keys stay separately for the owner to reconnect", substring = true).assertExists()
         rule.onNodeWithText("Anything still needing manual cleanup will be listed after removal", substring = true).assertExists()
         rule.onNodeWithText("the extension is still removed", substring = true).assertDoesNotExist()

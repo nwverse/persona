@@ -24,7 +24,7 @@ func (n *Node) codexEffortRow(id string, efforts *[]string, effort *string, m qu
 
 // metaOf is a session's transcript (rollout) meta, zero without one.
 func (n *Node) metaOf(id string) quickMeta {
-	if p := n.transcriptPath(id); p != "" {
+	if p := n.TranscriptPath(id); p != "" {
 		if st, err := os.Stat(p); err == nil {
 			return n.meta(p, st)
 		}
