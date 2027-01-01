@@ -318,6 +318,61 @@ func (l *Look) Check(where, tool string, args json.RawMessage) Verdict {
 	return Verdict{}
 }
 
+// NativeCheck decides one native (global HID) write against a screen snapshot (apps and windows in the same shape as
+// list_apps and list_windows). It applies Look.Check's rules and additionally fails closed whenever protected UI is
+// on the screen or frontmost, because native HID clicks and keys are posted globally rather than to a chosen app.
+func NativeCheck(where string, apps []App, windows []Window, tool string, args json.RawMessage) Verdict {
+	if apps == nil {
+		apps = []App{}
+	}
+	if windows == nil {
+		windows = []Window{}
+	}
+	appsRaw, _ := json.Marshal(struct {
+		Apps []App `json:"apps"`
+	}{apps})
+	windowsRaw, _ := json.Marshal(struct {
+		Windows []Window `json:"windows"`
+	}{windows})
+	read := func(name string, _ map[string]any) (json.RawMessage, bool) {
+		switch name {
+		case "list_apps":
+			return appsRaw, true
+		case "list_windows":
+			return windowsRaw, true
+		default:
+			return nil, false
+		}
+	}
+	look := NewLook(read, apps)
+	if v := look.Check(where, tool, args); v.Why != "" {
+		return v
+	}
+	for _, a := range apps {
+		if !a.Active {
+			continue
+		}
+		if IsPrompt(a.BundleID, a.Name) {
+			return Verdict{Why: PromptRefusal(where, a.Name), Rule: "prompt", App: a.Name}
+		}
+		if Is(a.BundleID, a.Name) {
+			return Verdict{Why: Refusal(where, "it could reach "+a.Name), Rule: "covered", App: a.Name}
+		}
+	}
+	for i, k := range look.kinds {
+		if !look.windows[i].OnScreen {
+			continue
+		}
+		switch k {
+		case prompt:
+			return Verdict{Why: PromptRefusal(where, look.names[i]), Rule: "prompt", App: look.names[i]}
+		case settings:
+			return Verdict{Why: Refusal(where, "it could reach "+look.names[i]), Rule: "covered", App: look.names[i]}
+		}
+	}
+	return Verdict{}
+}
+
 // aimed is the protected app t aims at by pid, window id or window title, if any.
 func (l *Look) aimed(t target) (string, bool) {
 	titles := t.allTitles()

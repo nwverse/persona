@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/nwverse/persona/server/internal/extmgr/computerpersona"
 	"github.com/nwverse/persona/server/internal/protectedapps"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -53,6 +54,16 @@ func (h *Manager) protectedLook(ctx context.Context, m *Machine, known []protect
 	look := protectedapps.NewLook(func(tool string, args map[string]any) (json.RawMessage, bool) { return read(tool, args, false) }, known)
 	look.Reread(func(tool string, args map[string]any) (json.RawMessage, bool) { return read(tool, args, true) })
 	return look
+}
+
+// nativeScreenCheck reads the native screen snapshot and decides one native write against protectedapps.NativeCheck.
+func (h *Manager) nativeScreenCheck(ctx context.Context, m *Machine, session, tool string, in map[string]any) (protectedapps.Verdict, []protectedapps.App) {
+	raw, _ := json.Marshal(in)
+	res, err := h.computerNativeCall(ctx, m, session, "", "screen", map[string]any{}, nil)
+	if err != nil {
+		return protectedapps.Verdict{Why: protectedapps.UncheckedBecause(err.Error()), Rule: "unchecked"}, nil
+	}
+	return computerpersona.NativeScreenCheck(m.name(), res, tool, raw)
 }
 
 // unnamedSteps: some step names no app of its own and the call names none (protectedapps.UnnamedSteps).
