@@ -97,6 +97,13 @@ func fakeSlot(name string) int {
 		}
 		return nil
 	})
+	// A planned switch refuses while "offline device" is set; the front process's replacement does not ask for that.
+	s.SetRefreshCheck(func(bool) error {
+		if busy.Load() {
+			return errors.New("device \"local\": conversation_turn")
+		}
+		return nil
+	})
 	var websockets sync.WaitGroup
 	srv := &http.Server{ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 		return context.WithValue(ctx, localKey{}, c.LocalAddr().String())
