@@ -2,14 +2,59 @@ package agentdelivery
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"sync"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 const compactFailureCap = 128
+
+type draftStore interface {
+	PutSystemEventPayload(ctx context.Context, machine, session, id string, payload []byte) error
+}
+
+// KeepUnsentText preserves only the caller's words after a confirmed compaction
+// refusal. A draft confers no send authority. Never put its contents in an error:
+// the same error also appears in the supervisor's bounded park warning.
+func KeepUnsentText(ctx context.Context, refusal error, machine, sender, messageID, text string,
+	store draftStore, canExpand func(context.Context, string, string) bool) error {
+	if callerror.Delivered(refusal) != "none" {
+		return refusal
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if store != nil && machine != "" && sender != "" && text != "" && canExpand(ctx, machine, sender) {
+		id, _ := textfmt.SummarizeSystemEvent(machine, sender, assistantwire.SystemEvent{
+			Key: "unsent:" + messageID, Payload: text, Excerpt: "Unsent message",
+		})
+		if err := store.PutSystemEventPayload(ctx, machine, sender, id, []byte(text)); err == nil {
+			return fmt.Errorf("Message not sent. Recover the original text with expand_event({\"id\":%q}) in this conversation. Reattach any files when retrying. %w", id, refusal)
+		}
+	}
+	return fmt.Errorf("Message not sent. Could not save a recovery copy. Keep the original text for retry. %w", refusal)
+}
+
+// LiveSendReceipt describes the node's acknowledgement of a live agent_send.
+func LiveSendReceipt(agent, machine string, afterTurn, compacted, queued bool) string {
+	switch {
+	case afterTurn:
+		return fmt.Sprintf("Queued for %s on %s: it is in the middle of a turn and its context is nearly full, so once "+
+			"the turn ends it is compacted with its own /compact and then reads the message.", agent, machine)
+	case compacted:
+		return fmt.Sprintf("Sent to %s on %s after compacting its nearly full context with its own /compact.", agent, machine)
+	case queued:
+		return fmt.Sprintf("Queued for %s on %s: it is in the middle of a turn and reads the message once what it is doing now ends.", agent, machine)
+	default:
+		return fmt.Sprintf("Sent to %s on %s.", agent, machine)
+	}
+}
 
 // ParseCompactDeliveryEvent decodes a node's session.compact_delivery payload.
 func ParseCompactDeliveryEvent(params json.RawMessage) (nodeproto.CompactDeliveryEvent, bool) {

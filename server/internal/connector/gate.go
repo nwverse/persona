@@ -431,9 +431,10 @@ func outboundPreviewCheck(ctx context.Context) func(context.Context, *proto.Appr
 }
 
 type describedAction struct {
-	ok      bool
-	act     Action
-	summary string
+	ok               bool
+	act              Action
+	summary          string
+	summaryTruncated bool
 }
 
 func confirmsEach(ctx context.Context) bool {
@@ -452,12 +453,77 @@ func ConfirmsEach(ctx context.Context) bool { return confirmsEach(ctx) }
 const cardMost = 16000
 
 // card is Describe's words as the card shows them: at most cardMost runes, saying how much was left out.
-func card(summary string) string {
+// The bool reports whether the card cap cut the summary, so the caller can downgrade the review state.
+func card(summary string) (text string, truncated bool) {
 	r := []rune(summary)
 	if len(r) <= cardMost {
-		return summary
+		return summary, false
 	}
-	return string(r[:cardMost]) + fmt.Sprintf("\n\n（后面还有 %d 字，卡片只显示前 %d 字）", len(r)-cardMost, cardMost)
+	return string(r[:cardMost]) + fmt.Sprintf("\n\n（后面还有 %d 字，卡片只显示前 %d 字）", len(r)-cardMost, cardMost), true
+}
+
+// resolveActionOutboundReviewState resolves a connector action's additive outbound review state declaration
+// with the server precedence: outward message channels, canonical previews and explicit message declarations
+// are message; an absent (legacy connector) or unrecognized declaration is unknown (fail closed); and an
+// external_operation_complete is downgraded to external_operation_incomplete when the server card cap
+// truncated or blanked the summary.
+func resolveActionOutboundReviewState(name string, act Action, summary string, summaryTruncated bool) proto.OutboundReviewState {
+	declared := proto.ParseOutboundReviewState(string(act.OutboundReviewState))
+	if act.Preview != nil || proto.OutwardMessageChannel(name) || declared == proto.OutboundReviewStateMessage {
+		return proto.OutboundReviewStateMessage
+	}
+	switch declared {
+	case proto.OutboundReviewStateExternalOperationComplete:
+		if summaryTruncated || strings.TrimSpace(summary) == "" {
+			return proto.OutboundReviewStateExternalOperationIncomplete
+		}
+		return proto.OutboundReviewStateExternalOperationComplete
+	case proto.OutboundReviewStateExternalOperationIncomplete, proto.OutboundReviewStateOpaqueAgentProxy, proto.OutboundReviewStateUnknown:
+		return declared
+	default:
+		return proto.OutboundReviewStateUnknown
+	}
+}
+
+// actionOutboundReviewState evaluates the review floor an action's resolved outbound review state would
+// require if the action were prepared as a card. It is used by the persisted-UserRule path so a direct
+// ThroughRule decision cannot bypass a non-message state or the review floor.
+func actionOutboundReviewState(name string, act Action, summary string, summaryTruncated bool) (proto.OutboundReviewState, bool) {
+	state := resolveActionOutboundReviewState(name, act, summary, summaryTruncated)
+	ix := proto.Interaction{
+		Kind: proto.IxPermission, ToolName: name, Summary: summary,
+		OutboundReviewState: state, MessagePreview: act.Preview,
+	}
+	if state == proto.OutboundReviewStateMessage {
+		ix.OutwardWrite = true
+	}
+	ix.EnforceMessagePreviewReviewFloor()
+	return ix.OutboundReviewState, ix.RequiresReview
+}
+
+// ActionOutboundReviewState resolves an action's outbound review state and review floor after applying the
+// server card cap to summary, for callers deciding whether a card may offer persistent auto-allow options.
+func ActionOutboundReviewState(name string, act Action, summary string) (proto.OutboundReviewState, bool) {
+	text, truncated := card(summary)
+	return actionOutboundReviewState(name, act, text, truncated)
+}
+
+// guardedAutoConfirmFloorOK reports whether the resolved outbound review state satisfies the cardless guarded
+// auto-confirm floor: only a complete canonical message preview or a complete, untruncated external operation
+// summary qualifies. opaque_agent_proxy, incomplete or unknown states, an absent declaration, a missing or
+// truncated preview and a truncated summary all fall back to the phone confirmation card.
+func guardedAutoConfirmFloorOK(state proto.OutboundReviewState, summary string, summaryTruncated bool, preview *proto.ApprovalMessagePreview) bool {
+	if summaryTruncated {
+		return false
+	}
+	switch state {
+	case proto.OutboundReviewStateMessage:
+		return preview != nil && !preview.Truncated && strings.TrimSpace(preview.Body) != ""
+	case proto.OutboundReviewStateExternalOperationComplete:
+		return strings.TrimSpace(summary) != ""
+	default:
+		return false
+	}
 }
 
 // gatePlan is the result of evaluating the write gate before asking the owner on the phone:
@@ -472,6 +538,9 @@ type gatePlan struct {
 	summary     string
 	// preview is the optional canonical outbound message preview described by the connector.
 	preview *proto.ApprovalMessagePreview
+	// outboundReviewState is the server-resolved outbound review state of the prepared card.
+	outboundReviewState proto.OutboundReviewState
+	cardTruncated       bool
 	// format is how the card draws summary: connectorwire.FormatMarkdown, or "" for literal text.
 	format    string
 	batch     *batchOwner
@@ -487,7 +556,7 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 	hasPrecheck := privacy != nil || previewCheck != nil
 	cc, _ := CallContextOf(ctx)
 	call := gateCall{conversation: cc.ConversationID, owner: OwnerCallerOf(ctx), roles: cc.CallerRoles}
-	d, rule, used := decide(rules, c.Manifest(), c.ID(), name, args, !each && !hasPrecheck, call)
+	d, rule, _ := decide(rules, c.Manifest(), c.ID(), name, args, false, call)
 	if d == Allow && each {
 		d = Confirm
 	}
@@ -504,7 +573,8 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 			res := proto.TextResult(err.Error(), true)
 			return describedAction{}, &res
 		}
-		desc = describedAction{ok: true, act: act, summary: card(summary)}
+		text, truncated := card(summary)
+		desc = describedAction{ok: true, act: act, summary: text, summaryTruncated: truncated}
 		return desc, nil
 	}
 	if d == Allow && hasPrecheck {
@@ -520,13 +590,7 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 			d, clamped = Confirm, true
 		} else {
 			privacy, previewCheck = nil, nil
-			if rule != nil && rule.use != nil {
-				d, rule, used = decide(rules, c.Manifest(), c.ID(), name, args, true, call)
-			}
 		}
-	}
-	if d == Allow && rule != nil && rule.use != nil && used > 0 && onUsed != nil && rule.use.id != "" {
-		onUsed(ctx, rule.use.id, used)
 	}
 	switch d {
 	case Deny:
@@ -538,8 +602,29 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 		res := proto.ErrorResult(proto.ToolErrorDeclined, text, 0)
 		return gatePlan{result: &res}
 	case Allow:
+		if rule != nil && rule.fromUser {
+			got, errRes := describeOnce()
+			if errRes != nil {
+				return gatePlan{result: errRes}
+			}
+			state, requiresReview := actionOutboundReviewState(name, got.act, got.summary, got.summaryTruncated)
+			if state != proto.OutboundReviewStateMessage || requiresReview {
+				return prepareCardFor(ctx, rule, nil, c, a, name, args, privacy, previewCheck, "", clamped, desc)
+			}
+		}
 		if rule != nil && rule.matchedRole != "" && !emitCallerRoleAudit(ctx, pol.callerRoleAudit, newCallerRoleAudit(c, rule, cc, name, args)) {
 			return prepareCardFor(ctx, rule, nil, c, a, name, args, privacy, previewCheck, "", clamped, desc)
+		}
+		// Consume a turn-limited or TTL user rule only once every fallback has been ruled out and this
+		// call really returns ThroughRule, so a card fallback never spends a use or persists used_count.
+		if rule != nil && rule.use != nil {
+			used, ok := rule.use.tryConsume(userRuleNow())
+			if !ok {
+				return prepareCardFor(ctx, nil, autoConfirm, c, a, name, args, privacy, previewCheck, "", clamped, desc)
+			}
+			if used > 0 && onUsed != nil && rule.use.id != "" {
+				onUsed(ctx, rule.use.id, used)
+			}
 		}
 		if rule != nil && rule.scope != "" && pol.autoAllowed != nil {
 			pol.autoAllowed(ctx, rule.ruleID, c.ID(), name)
@@ -636,9 +721,10 @@ type gatePolicy struct {
 func prepareCardFor(ctx context.Context, rule *Rule, autoConfirm []AutoConfirmPolicy, c Connector, a Actions, name string, args json.RawMessage,
 	privacy func(context.Context) bool, previewCheck func(context.Context, *proto.ApprovalMessagePreview) bool, notice string, clamped bool, desc describedAction) gatePlan {
 	var (
-		act     Action
-		summary string
-		err     error
+		act              Action
+		summary          string
+		summaryTruncated bool
+		err              error
 	)
 	// Guarded conditional auto-confirm requires ALL of:
 	//  1. no explicit Confirm rule in connector_gate (rule == nil)
@@ -659,8 +745,10 @@ func prepareCardFor(ctx context.Context, rule *Rule, autoConfirm []AutoConfirmPo
 							res := proto.TextResult(err.Error(), true)
 							return gatePlan{result: &res}
 						}
-						summary = card(summary)
+						summary, summaryTruncated = card(summary)
+						state := resolveActionOutboundReviewState(name, act, summary, summaryTruncated)
 						if validateAutoConfirmGrant(grant, autoConfirmNow(), match.maxTTL) &&
+							guardedAutoConfirmFloorOK(state, summary, summaryTruncated, act.Preview) &&
 							(act.Preview == nil || len(act.Preview.Attachments) == 0) &&
 							(privacy == nil || !privacy(ctx)) &&
 							(previewCheck == nil || !previewCheck(ctx, act.Preview)) {
@@ -693,14 +781,14 @@ func prepareCardFor(ctx context.Context, rule *Rule, autoConfirm []AutoConfirmPo
 		}
 	}
 	if desc.ok {
-		act, summary = desc.act, desc.summary
+		act, summary, summaryTruncated = desc.act, desc.summary, desc.summaryTruncated
 	} else {
 		act, summary, err = a.Describe(ctx, name, args)
 		if err != nil {
 			res := proto.TextResult(err.Error(), true)
 			return gatePlan{result: &res}
 		}
-		summary = card(summary)
+		summary, summaryTruncated = card(summary)
 	}
 confirmCard:
 	through := LetThrough{Kind: ThroughCard, Summary: summary}
@@ -712,12 +800,14 @@ confirmCard:
 	}
 	wp, declared := c.Manifest().WritePolicyFor(name)
 	return gatePlan{
-		through:   through,
-		needsCard: true,
-		summary:   summary,
-		preview:   act.Preview,
-		format:    cardFormat(act.Format),
-		ownerOnly: declared && wp.Ledger != "",
+		through:             through,
+		needsCard:           true,
+		summary:             summary,
+		preview:             act.Preview,
+		outboundReviewState: resolveActionOutboundReviewState(name, act, summary, summaryTruncated),
+		cardTruncated:       summaryTruncated,
+		format:              cardFormat(act.Format),
+		ownerOnly:           declared && wp.Ledger != "",
 	}
 }
 

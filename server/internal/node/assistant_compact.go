@@ -62,7 +62,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 	}
 	if saved, ok := n.state.Get(id); ok && proto.IsExternalLauncher(saved.Launcher()) {
 		var finish func()
-		ctx, finish = n.beginExternalStartup(ctx, id)
+		ctx, finish = n.processes.BeginExternalStart(ctx, id)
 		defer finish()
 	}
 	defer n.assistantExec().Life().Take(id)() // not while a send or a restore has this conversation's process (model_restore.go)

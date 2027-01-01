@@ -109,7 +109,7 @@ func (c *taskTestConn) handOver() {
 func (c *taskTestConn) takeOver() []*Process {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	adopted, _ := c.seat().TakeOver()
+	adopted := c.seat().TakeOver()
 	return adopted
 }
 

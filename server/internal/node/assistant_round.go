@@ -69,7 +69,7 @@ func (n *Node) roundSettled(p *nodeassistant.Process) {
 	}
 	n.settleConversationEdit(p)
 	if retire {
-		n.seat().RetireRound(n.assistantExec(), n.state, n.recoveries(), p, settleFor(), n.roundActivity)
+		n.seat().RetireRound(n.assistantExec(), n.state, n.processes.Recoveries(), p, settleFor(), n.roundActivity)
 	}
 	n.notifySessionsSoon()
 }

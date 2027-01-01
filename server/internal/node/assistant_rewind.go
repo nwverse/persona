@@ -117,7 +117,7 @@ func (n *Node) assistantConversationAgent(ctx context.Context, id string, st rec
 }
 
 func (n *Node) rewinds() nodeassistant.Rewinds {
-	return n.seat().Rewinds(n.state, n.recoveries(), n.assistantExec(), settleFor(), keeperStopGrace, keeperKillWait)
+	return n.seat().Rewinds(n.state, n.processes.Recoveries(), n.assistantExec(), settleFor(), keeperStopGrace, keeperKillWait)
 }
 
 func (n *Node) RewindActivity(p *nodeassistant.Process) bool {

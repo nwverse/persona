@@ -666,7 +666,7 @@ func TestRestoreModelRefusesActiveRecovery(t *testing.T) {
 			if s := e.view(t); s.ModelRestore != nil {
 				t.Fatalf("unexpected ModelRestore during active recovery: %+v", s.ModelRestore)
 			}
-			e.n.recoveries().Drop(rsID)
+			e.n.processes.Recoveries().Drop(rsID)
 			if p != nil {
 				p.ReleaseTurn() // the turn it was delivered to is over too
 			}

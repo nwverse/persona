@@ -6,7 +6,6 @@
 github.com/nwverse/persona/sdk/go/wire
 internal/assistantwire
 internal/capabilitywire
-internal/captureswire
 internal/connectorwire
 internal/conversationlog/logread
 internal/conversationlog/logwire
