@@ -312,7 +312,8 @@ fn row<'a>(computer: &'a Computer, b: &'a Roster) -> Result<Row<'a>, &'static st
             } else {
                 String::new()
             },
-            chats_available: computer.chats,
+            // HeldBots can retain the node's capability while the bot is away or blocked.
+            chats_available: computer.chats && computer.reachable && !b.blocked,
             waiting: b.waiting.iter().map(|w| &**w).collect(),
             blocked: b.blocked,
         },

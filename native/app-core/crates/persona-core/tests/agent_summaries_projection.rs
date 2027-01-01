@@ -109,6 +109,36 @@ fn shared_attention() {
 
 #[cfg(feature = "agent-bots")]
 #[test]
+fn held_chat_capability_is_not_current_availability() {
+    // HeldBots keeps the last advertised capability when the machine goes away. A chat
+    // awaiting approval (state=blocked) is not a folder block (blocked=true).
+    for (reachable, blocked, available) in [
+        (true, false, true),
+        (false, false, false),
+        (true, true, false),
+        (false, true, false),
+    ] {
+        for chats in [false, true] {
+            let row = bots(&json!({"operation":"row",
+                "computer":{"id":"studio","reachable":reachable,"chats":chats},
+                "roster":{"bot_id":"bot-1","name":"Helper","state":"blocked","blocked":blocked,
+                    "home_session_id":"home"}}));
+            assert_eq!(
+                row["bot"].get("chatsAvailable"),
+                (chats && available).then_some(&Value::Bool(true)),
+                "reachable={reachable}, blocked={blocked}, chats={chats}"
+            );
+            assert_eq!(
+                row["bot"]["status"],
+                if reachable { "needs_you" } else { "unavailable" }
+            );
+            assert_eq!(row["canSend"], false, "sending still requires a folder");
+        }
+    }
+}
+
+#[cfg(feature = "agent-bots")]
+#[test]
 fn status_precedence_send_and_optional_fields_are_independent() {
     for state in ["idle", "working", "blocked", "future"] {
         for flags in 0..64 {
@@ -204,6 +234,71 @@ fn order_is_independent_of_input_order_and_chat_creation_requires_both_grants() 
 fn snapshot() -> Value {
     json!({"sessions":[{"machine_id":"m","session_id":"s","space_name":"p","state":"needs_you",
         "updated_at":"2026-01-02T01:00:00Z"}], "interactions":[], "mutes":{"sessions":[],"spaces":[]}})
+}
+
+const GO_ZERO_TIMES: [&str; 3] = [
+    "0001-01-01T00:00:00Z",
+    "0001-01-01T00:00:00+00:00",
+    "0001-01-01T08:00:00+08:00",
+];
+
+#[test]
+fn unknown_link_times_use_session_fallback_or_an_undated_card() {
+    // The endpoints of Go's UnixNano range and one nanosecond on either side.
+    for (raw, rendered) in GO_ZERO_TIMES.into_iter().map(|t| (t, None)).chain([
+        ("1677-09-21T00:12:43.145224191Z", None),
+        ("1677-09-21T00:12:43.145224192Z", Some("1677-09-21T00:12:43Z")),
+        ("1970-01-01T00:00:00Z", None),
+        ("2262-04-11T23:47:16.854775807Z", Some("2262-04-11T23:47:16Z")),
+        ("2262-04-11T23:47:16.854775808Z", None),
+    ]) {
+        let mut input = snapshot();
+        input["sessions"][0]["state_since"] = json!(raw);
+        let result = summary(&input);
+        assert_eq!(
+            result["items"][0]["since"],
+            rendered.unwrap_or("2026-01-02T01:00:00Z"),
+            "{raw}"
+        );
+
+        input["interactions"] = json!([{"machine_id":"m","session_id":"s","id":"ix","kind":"plan","created_at":raw}]);
+        input["sessions"].as_array_mut().unwrap().extend([
+            json!({"machine_id":"m","session_id":"a","state":"needs_you"}),
+            json!({"machine_id":"m","session_id":"z","state":"needs_you","updated_at":"1969-12-31T23:59:59Z"}),
+        ]);
+        let result = summary(&input);
+        // Unknown ties the undated screen, ahead of a real negative timestamp. A card
+        // must not borrow updated_at, or it would precede the undated screen too.
+        let at = match rendered {
+            None => 1,
+            Some("1677-09-21T00:12:43Z") => 2,
+            Some(_) => 0,
+        };
+        let item = &result["items"][at];
+        assert_eq!(item["interaction_id"], "ix", "{raw}");
+        assert_eq!(item.get("since").and_then(Value::as_str), rendered, "{raw}");
+    }
+}
+
+#[test]
+fn missing_and_explicit_go_zero_cards_tie_by_id_before_link_rendering() {
+    // fillLink sorts time.Time before wireTime. An omitted created_at decodes as Go zero,
+    // so it cannot outrank the same instant written explicitly with a smaller card ID.
+    for zero in GO_ZERO_TIMES {
+        let mut input = snapshot();
+        input["interactions"] = json!([
+            {"machine_id":"m","session_id":"s","id":"z","kind":"question"},
+            {"machine_id":"m","session_id":"s","id":"a","kind":"permission","created_at":zero},
+        ]);
+        for _ in 0..2 {
+            let result = summary(&input);
+            let item = &result["items"][0];
+            assert_eq!(item["interaction_id"], "a", "{zero}");
+            assert_eq!(item["kind"], "permission");
+            assert!(item.get("since").is_none());
+            input["interactions"].as_array_mut().unwrap().reverse();
+        }
+    }
 }
 
 #[test]

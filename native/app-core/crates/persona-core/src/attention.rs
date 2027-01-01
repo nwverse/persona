@@ -98,8 +98,10 @@ impl Card {
         CardOwner::from_delegation(self.kind == CardKind::Question, self.delegating)
     }
 
-    fn priority(&self) -> (bool, Option<Time>, &InteractionID) {
-        (self.delegating, self.created_at, &self.id)
+    fn priority(&self) -> (bool, Time, &InteractionID) {
+        // fillLink compares Go time.Time before converting to UnixNano. Missing and
+        // explicit zero times tie by ID; other instants keep their chronological order.
+        (self.delegating, self.created_at.unwrap_or(GO_ZERO), &self.id)
     }
 }
 
@@ -154,9 +156,15 @@ struct Item<'a> {
     route: String,
 }
 
-// fleetcountadapt.wireTime uses signed Unix nanoseconds; zero is its unknown sentinel.
+// Go's time.Time{} is 0001-01-01T00:00:00Z, independent of the wire offset.
+const GO_ZERO: Time = Time(-62_135_596_800 * 1_000_000_000);
+
+// fleetcountadapt.wireTime maps absent, zero and non-representable instants to unknown.
 fn instant(time: Option<Time>) -> i64 {
-    time.and_then(|t| i64::try_from(t.0).ok()).unwrap_or_default()
+    match time {
+        None | Some(GO_ZERO) => 0,
+        Some(Time(ns)) => i64::try_from(ns).unwrap_or_default(),
+    }
 }
 
 /// Count against row state, not card presence. Rank at full precision before rendering UTC seconds.
