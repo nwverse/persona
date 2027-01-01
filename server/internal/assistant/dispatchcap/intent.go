@@ -194,13 +194,15 @@ func DisplayCapability(capability, deliveredMode string) string {
 }
 
 // CallerBlocksFullAccessInheritance reports whether caller restriction flags disallow inheriting the owner's
-// global Full access tier on bare `capability: "workspace"` or autonomous writable role-pipeline stages.
+// global Full access tier on bare `capability: "workspace"` or autonomous writable role-pipeline stages for
+// gated plan dispatches (`task_plan` / `role_pipeline`).
 //
 // Structural and trust-boundary restrictions (guest, external watch wake, external/outward origin not cleared
 // as an eligible owner channel, active meeting/JustMe turn, or trust-lookup failure) always fail closed.
-// Ordinary external-data turn taint is excluded because dispatch authorization (owner Start card vs autonomous
-// gate) is decided separately, and omitting `capability` already resolves via TaskDefault without consulting
-// whole-turn external-data taint.
+// Ordinary external-data turn taint is excluded only on gated plan paths where dispatch admission (owner Start
+// card vs autonomous gate) is decided separately and omitting `capability` resolves via TaskDefault without
+// consulting whole-turn external-data taint; ungated direct starts (`agent_start`, `dispatch_start`, and
+// task-leader worker starts) continue to treat `tainted` as fail-closed.
 func CallerBlocksFullAccessInheritance(guest, waking, external, meeting, failed bool) bool {
 	return guest || waking || external || meeting || failed
 }

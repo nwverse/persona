@@ -1200,6 +1200,19 @@ func TestBareWorkspaceCapabilityInheritsGlobalFullAccessAcrossDispatches(t *test
 				t.Fatalf("%s tainted-turn admitted bare workspace params = %+v, want permission_mode=bypassPermissions", conv, got)
 			}
 		}
+
+		// Direct agent_start during an external-data-tainted turn is refused by the live tool gate
+		// (and tools.go also keeps callerRestrictions == zero fail-closed as defense-in-depth).
+		taintedStartArgs, _ := json.Marshal(map[string]any{
+			"machine": "box", "cwd": "/code/app", "tier": "@dev",
+			"capability": "workspace", "prompt": "Direct agent_start during tainted turn.",
+		})
+		taintedStartRes := env.svc.Tool(ctx, assistant.ToolCall{
+			Name: "agent_start", MachineID: "server", SessionID: "conv1", Arguments: taintedStartArgs,
+		})
+		if !taintedStartRes.IsError || !strings.Contains(toolResultText(taintedStartRes), "requires owner confirmation") {
+			t.Fatalf("tainted agent_start = %+v, want owner confirmation refusal", taintedStartRes)
+		}
 	})
 
 	t.Run("non-owner-channel and restricted callers stay fail-closed at acceptEdits on bare capability=workspace", func(t *testing.T) {

@@ -112,7 +112,8 @@ func (s *Service) autonomousCaller(ctx context.Context, machine, session string,
 		if _, err := st.Setting(ctx, settingsKey, &live); err != nil {
 			return autonomy.EvaluateCaller(autonomy.NewCallerContext(policy, machine, session).WithTrustVerificationError(true).WithContentProvenance(autonomy.CallerProvenance(autonomy.ContentTaintFromContext(ctx), autonomy.IsExternalDataTurnContext(ctx), false, false, false)))
 		}
-		eff, policy = s.effective(ctx, live), s.effective(ctx, live).Permissions.Policy()
+		eff = s.effective(ctx, live)
+		policy = eff.Permissions.Policy()
 	}
 	if machine == "" || session == "" {
 		return autonomy.EvaluateCaller(autonomy.NewCallerContext(policy, machine, session).WithUnauthenticated(true).WithContentProvenance(autonomy.CallerProvenance(autonomy.ContentTaintFromContext(ctx), autonomy.IsExternalDataTurnContext(ctx), false, false, false)))
