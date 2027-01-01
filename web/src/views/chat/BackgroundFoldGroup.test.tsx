@@ -866,6 +866,32 @@ describe("groupAssistantLines coalescing automated feed notices and auto-section
       ...lockedReceipts.map((item): DisplayLine => ({ kind: "feed", id: `feed-${item.id}`, item })),
     ], { coalesceBackground: true });
     expect(keptOut.map((g) => g.kind)).toEqual(["background_group", "feed", "feed", "feed", "feed", "feed"]);
+
+    // Unverdicted assistant routed rows carrying new_agent/new_agent_machine stay in settled_dispatch (not supervision).
+    const successorRouted: FeedItem = {
+      ...prEventRouted("routed-successor", at("2026-12-10T09:15:00Z")),
+      body: { from: "assistant", new_agent: "sess-2", new_agent_machine: "mac-1", text: "Continue on successor" },
+    };
+    const successorOutside = groupAssistantLines([
+      { kind: "chat", id: bg1!.id, line: bg1! },
+      { kind: "feed", id: `feed-${successorRouted.id}`, item: successorRouted },
+    ], {
+      coalesceBackground: true,
+      foldClasses: new Set(["supervision"]),
+      timelineVerdictIds: new Set(),
+      insideFeedIds: new Set(),
+    });
+    expect(successorOutside.map((g) => g.kind)).toEqual(["background_group", "feed"]);
+    const successorInside = groupAssistantLines([
+      { kind: "chat", id: bg1!.id, line: bg1! },
+      { kind: "feed", id: `feed-${successorRouted.id}`, item: successorRouted },
+    ], {
+      coalesceBackground: true,
+      foldClasses: new Set(["settled_dispatch"]),
+      timelineVerdictIds: new Set(),
+      insideFeedIds: new Set(),
+    });
+    expect(successorInside.map((g) => g.kind)).toEqual(["background_group"]);
   });
 });
 

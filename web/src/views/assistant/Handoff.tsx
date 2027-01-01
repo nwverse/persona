@@ -1,7 +1,7 @@
 // What a hand-off is, and how the conversation's feed lines group into hand-off runs and background folds: what the first
 // screen needs of them. Their cards are in HandoffGroup.tsx.
 import { createContext, lazy, type ReactNode, Suspense, useEffect, useRef, useState } from "react";
-import { field, hasLockedRoutedBody, isConfirmedInboxAutoForward, isInboxAutoForwardFeed, lockedByBody, sentByPersona, startFailure, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
+import { field, hasLockedRoutedBody, isConfirmedInboxAutoForward, isInboxAutoForwardFeed, lockedByBody, routedFallbackTimelineClass, sentByPersona, startFailure, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { isSettledDispatchedFeed } from "../../lib/dispatched-feed";
 import { isLegacyCodexRouteFeed } from "../../lib/compatibility";
 export { isSettledDispatchedFeed, isSettledDispatchedTodo, planTaskRun, planTaskTodo } from "../../lib/dispatched-feed";
@@ -314,8 +314,7 @@ function isSourceCoalescedFeedDisplay(
   if (opts.foldClasses !== undefined) {
     if (insideBody) return true;
     if (!isAutomatedBackgroundFeed(item)) return false;
-    const classId = isInboxAutoForward(item) ? "inbox_auto_forward" : "supervision";
-    return opts.foldClasses.has(classId);
+    return opts.foldClasses.has(routedFallbackTimelineClass(item));
   }
   return isAutomatedBackgroundFeed(item) || insideBody;
 }

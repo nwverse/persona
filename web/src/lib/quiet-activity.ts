@@ -1,5 +1,5 @@
 import type { FeedItem, TaskPlan } from "./feed";
-import { hasLockedRoutedBody, isConfirmedInboxAutoForward, isInboxAutoForwardFeed, sentByPersona } from "./feed";
+import { hasLockedRoutedBody, isConfirmedInboxAutoForward, isInboxAutoForwardFeed, routedFallbackTimelineClass, sentByPersona } from "./feed";
 import { isSettledDispatchedFeed } from "./dispatched-feed";
 import type { Todo } from "./todos";
 import type { ChatLine } from "./turns";
@@ -88,8 +88,7 @@ function inRound(item: FeedItem, line: QuietRound, settlement: BackgroundActivit
     } else if (item.kind === "task") {
       if (!settlement.foldClasses.has("settled_dispatch")) return false;
     } else if (item.kind === "routed") {
-      const classId = isInboxAutoForwardFeed(item) ? "inbox_auto_forward" : "supervision";
-      if (!settlement.foldClasses.has(classId)) return false;
+      if (!settlement.foldClasses.has(routedFallbackTimelineClass(item))) return false;
     } else if (item.kind === "answered") {
       if (!settlement.foldClasses.has("answered_receipt")) return false;
     }
