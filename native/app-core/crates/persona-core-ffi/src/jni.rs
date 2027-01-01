@@ -527,14 +527,39 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectCardAction
 }
 
 #[cfg(not(feature = "release-android"))]
+fn replay_value(run: impl FnOnce() -> Option<String>) -> String {
+    catch_unwind(AssertUnwindSafe(run)).ok().flatten().unwrap_or_default()
+}
+
+#[cfg(all(test, not(feature = "release-android")))]
+#[test]
+fn replay_failure_keeps_the_empty_string_sentinel() {
+    assert_eq!(replay_value(|| panic!("projection failed")), "");
+    assert_eq!(replay_value(|| None), "");
+    assert_eq!(replay_value(|| Some("false".into())), "false");
+}
+
+#[cfg(not(feature = "release-android"))]
 fn replay_json<'a>(
     mut env: JNIEnv<'a>,
     input: JString<'a>,
     project: fn(&str) -> Result<String, &'static str>,
 ) -> JString<'a> {
-    catch_unwind(AssertUnwindSafe(|| {
+    let output = replay_value(|| {
+        if env.exception_check().ok()? {
+            return None;
+        }
         let input: String = env.get_string(&input).ok()?.into();
-        env.new_string(project(&input).unwrap_or_default()).ok()
+        project(&input).ok()
+    });
+    // Conversion or projection may have failed without a JVM exception. In that
+    // case Kotlin still needs a real empty string. Never allocate with an exception
+    // pending, and never retry a failed NewStringUTF.
+    catch_unwind(AssertUnwindSafe(|| {
+        if env.exception_check().ok()? {
+            return None;
+        }
+        env.new_string(output).ok()
     }))
     .ok()
     .flatten()
@@ -544,6 +569,26 @@ fn replay_json<'a>(
         _ => None,
     })
     .unwrap_or_default()
+}
+
+#[cfg(all(feature = "link-routing", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectLinkRouting<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::link_routing::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectPermissionTitle<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::permission_title::project_json)
 }
 
 /// Host/debug only. Successful false and empty labels are JSON, not the failure sentinel.
