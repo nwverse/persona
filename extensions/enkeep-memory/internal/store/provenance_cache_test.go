@@ -144,6 +144,13 @@ func TestEnsureProvenanceCacheRecomputesAndIsIdempotent(t *testing.T) {
 	if !rep2.Skipped || rep2.EntriesUpdated != 0 {
 		t.Fatalf("second EnsureProvenanceCache was not a no-op: %+v", rep2)
 	}
+
+	// A v1 cache must rerun once after the schema/provenance change.
+	st.ProvenanceCacheVersion = 1
+	rep3 := EnsureProvenanceCache(st)
+	if rep3.Skipped || rep3.VersionFrom != 1 || rep3.VersionTo != CurrentProvenanceCacheVersion || rep3.EntriesScanned == 0 {
+		t.Fatalf("v1 EnsureProvenanceCache did not recompute: %+v", rep3)
+	}
 }
 
 func countOSOpenFDsUnderDir(dir string) (int, bool) {

@@ -300,8 +300,7 @@ func ResolveEvidenceSessionProvenance(ev Evidence, hint SessionQuoteHint) Eviden
 	// Explicit dispatch/relay marks cannot be overridden by a row's old class.
 	ownerRow := ev.Who == WhoSelf && strings.EqualFold(strings.TrimSpace(ev.Role), "user") &&
 		!ev.Reported && ev.Authority != AuthReportedByOther && ev.Authority != AuthAIInferred
-	ownClass := evClass == SessionDirectHuman || evClass == SessionCodingAgent
-	overrideDispatch := ownerRow && ownClass && !IsNonOwnerOrUnverifiedSpeaker(speaker) && !revoked &&
+	overrideDispatch := ownerRow && evClass == SessionDirectHuman && !IsNonOwnerOrUnverifiedSpeaker(speaker) && !revoked &&
 		(hint.SessionClass == SessionDispatchedTask || hint.SessionClass == SessionMetaDev)
 	if isPersonaDispatchedHint(hint) || ev.Authority == AuthAutomatedDispatch ||
 		isManagedSessionClass(evClass) || (isManagedSessionClass(hint.SessionClass) && !overrideDispatch) {

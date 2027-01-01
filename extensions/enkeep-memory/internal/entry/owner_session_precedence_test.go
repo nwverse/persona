@@ -105,3 +105,30 @@ func TestScheduledAndProgramSpeakerShareEveryReadersVeto(t *testing.T) {
 		}
 	}
 }
+
+func TestDispatchedCodingAndInvalidOwnerRowsStayManaged(t *testing.T) {
+	base := Evidence{
+		Source: SrcAgent, Ref: "agents/host-a/ses-dev", Who: WhoSelf, Role: "user",
+		Authority: AuthDirectSelfCorrection, SessionClass: SessionCodingAgent,
+		Quote: "Run the requested repository task.",
+	}
+	for _, hintClass := range []SessionClass{SessionDispatchedTask, SessionMetaDev} {
+		for name, mutate := range map[string]func(*Evidence){
+			"coding row":        func(ev *Evidence) { ev.SessionClass = SessionCodingAgent },
+			"assistant role":    func(ev *Evidence) { ev.Role = "assistant" },
+			"reported by other": func(ev *Evidence) { ev.Authority = AuthReportedByOther },
+			"invalid row class": func(ev *Evidence) { ev.SessionClass = SessionClass("unexpected-class") },
+		} {
+			ev := base
+			mutate(&ev)
+			hint := SessionQuoteHint{SessionClass: hintClass}
+			p := ResolveEvidenceSessionProvenance(ev, hint)
+			if !p.Managed || p.Class != hintClass {
+				t.Fatalf("%s/%s provenance=%+v, want managed %s", hintClass, name, p, hintClass)
+			}
+			if !IsAutomatedOwnerQuote(ev, hint, ProfileDefault) {
+				t.Fatalf("%s/%s must remain an automated owner-quote exclusion", hintClass, name)
+			}
+		}
+	}
+}

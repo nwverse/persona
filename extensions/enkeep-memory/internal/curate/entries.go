@@ -288,7 +288,7 @@ func allBlockedAgentSessions(s *store.State, e *entry.Entry) bool {
 		switch ev.SessionClass {
 		case entry.SessionDispatchedTask, entry.SessionMetaDev, entry.SessionScheduled:
 		default:
-			if hint.SessionClass == entry.SessionMetaDev {
+			if hint.SessionClass == entry.SessionMetaDev && entry.ResolveEvidenceSessionProvenance(ev, hint).Class != entry.SessionDirectHuman {
 				continue
 			}
 			return false

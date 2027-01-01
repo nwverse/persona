@@ -127,6 +127,34 @@ func TestBlockedUntrustedAgentAuthorityChecksSessionHint(t *testing.T) {
 	}
 }
 
+func TestBlockedMetaDevAuthorityMatchesDirectHumanResolver(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ev   entry.Evidence
+		want bool
+	}{
+		{name: "verified direct human", ev: entry.Evidence{Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfCorrection, SessionClass: entry.SessionDirectHuman}, want: false},
+		{name: "coding agent", ev: entry.Evidence{Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfCorrection, SessionClass: entry.SessionCodingAgent}, want: true},
+		{name: "unresolved speaker", ev: entry.Evidence{Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfCorrection, SessionClass: entry.SessionDirectHuman, Speaker: norm.UnverifiedSpeaker}, want: true},
+		{name: "assistant role", ev: entry.Evidence{Who: entry.WhoSelf, Role: "assistant", Authority: entry.AuthDirectSelfCorrection, SessionClass: entry.SessionDirectHuman}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := &store.State{SeenSessions: map[string]*store.SeenSession{
+				"host-a/ses-meta": {SessionClass: entry.SessionMetaDev},
+			}}
+			ev := tc.ev
+			ev.Source = entry.SrcAgent
+			ev.Ref = "agents/host-a/ses-meta"
+			ev.Day = "2026-12-12"
+			ev.Quote = "Verify the source before changing the rule"
+			e := &entry.Entry{ID: "e-meta", Facet: entry.Workflow, Grain: entry.Action, Evidence: []entry.Evidence{ev}}
+			if got := blockedUntrustedAgentAuthority(st, e); got != tc.want {
+				t.Fatalf("blockedUntrustedAgentAuthority = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestEvidenceIsDirectUserRejectsAutomatedAndNonOwner(t *testing.T) {
 	autoEv := entry.Evidence{
 		Source:       entry.SrcAgent,

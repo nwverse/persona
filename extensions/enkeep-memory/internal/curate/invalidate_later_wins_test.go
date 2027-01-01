@@ -127,6 +127,30 @@ func TestSupersedeDispatchedOwnerDateUsesUnifiedResolution(t *testing.T) {
 	}
 }
 
+func TestSupersedeOldOwnerDateWinsAgainstNewerCallOrder(t *testing.T) {
+	c := lockedCurator(t)
+	oldOwner := act(entry.World, "owner later correction", "agents/host-a/ses-owner", "2026-12-30", "verify the source first")
+	newOwner := act(entry.World, "owner earlier correction", "agents/host-a/ses-owner", "2026-12-24", "change the mode")
+	for _, e := range []*entry.Entry{oldOwner, newOwner} {
+		e.Evidence[0].Who = entry.WhoSelf
+		e.Evidence[0].Authority = entry.AuthDirectSelfCorrection
+		e.Evidence[0].SessionClass = entry.SessionDirectHuman
+	}
+	oldOwner.ID, newOwner.ID = "e-old-owner", "e-new-owner"
+	c.St.S.Entries[oldOwner.ID] = oldOwner
+	c.St.S.Entries[newOwner.ID] = newOwner
+	c.St.S.SeenSessions = map[string]*store.SeenSession{
+		"host-a/ses-owner": {SessionClass: entry.SessionDispatchedTask},
+	}
+	if err := c.supersede(oldOwner.ID, newOwner.ID, "2026-12-24", "t"); err != nil {
+		t.Fatal(err)
+	}
+	oldOwner, newOwner = c.St.S.Entries[oldOwner.ID], c.St.S.Entries[newOwner.ID]
+	if !oldOwner.Live() || newOwner.Live() || !slices.Contains(newOwner.Flags, flagSupersededBy+oldOwner.ID) {
+		t.Fatalf("later old-side owner date must win: old=%+v new=%+v", oldOwner, newOwner)
+	}
+}
+
 func TestInvalidateRemainsPureExecution(t *testing.T) {
 	c := lockedCurator(t)
 	laterID := c.Observe(act(entry.World, "project-x later statement", "chats/c2", "2026-12-25", "quote-later"), "t")
