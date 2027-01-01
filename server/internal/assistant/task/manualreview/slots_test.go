@@ -172,7 +172,7 @@ func TestReviewReconcilesMissedTurn(t *testing.T) {
 		if status == "done" {
 			sess.Status = proto.StatusDone
 		}
-		err := (Host{}).Reconcile(t.Context(), row, now, time.Hour, func(context.Context, string, string) (proto.Session, bool) { return sess, true }, func(_ context.Context, mid, sid string) {
+		err := (Host{}).Reconcile(t.Context(), row, now, time.Hour, time.Hour, func(context.Context, string, string) (proto.Session, bool) { return sess, true }, func(_ context.Context, mid, sid string) {
 			if mid != "box" || sid != "reviewer" {
 				t.Fatal("wrong session")
 			}
@@ -199,7 +199,93 @@ func TestRunningReviewStaysExclusiveUntilReviewerEnds(t *testing.T) {
 		t.Fatal("explicit verdict missing")
 	}
 	v.DecideReview("accepted", now)
-	if v.ReviewSlots[0].Verdict != "accepted" || v.CanReview() != nil {
-		t.Fatal("supervisor verdict not recorded")
+	if v.ReviewSlots[0].Verdict != "rework" || v.CanReview() != nil {
+		t.Fatal("early supervisor decision was overwritten")
+	}
+}
+
+// Exercise the pre-slot row codec, including its loss of unknown JSON fields.
+// It must neither allocate a synthetic AutoReview nor erase a manual round.
+func TestReviewSlotLegacyRewrite(t *testing.T) {
+	type legacyAuto struct {
+		book.AutoReview
+		WorkerSessionID string `json:"worker_session_id,omitempty"`
+	}
+	for _, automatic := range []bool{false, true} {
+		v := book.Supervision{Supervisor: "lead", ReviewSlots: []book.ManualReviewSlot{{ID: "first", State: "running", Report: "Inspect shutdown"}}, OwnerWork: []book.OwnerSessionWork{{MachineID: "box", SessionID: "author"}}}
+		if automatic {
+			v.AutoReview = &book.AutoReview{ID: "auto", WorkerSessionID: "author", State: "running"}
+		}
+		row := v.Row("parent")
+		var legacy []book.OwnerSessionWork
+		if err := json.Unmarshal(row.OwnerWork, &legacy); err != nil {
+			t.Fatal(err)
+		}
+		older := book.Supervision{OwnerWork: legacy}
+		if len(row.AutoReview) > 0 {
+			var a legacyAuto
+			if err := json.Unmarshal(row.AutoReview, &a); err != nil {
+				t.Fatal(err)
+			}
+			a.AutoReview.WorkerSessionID = a.WorkerSessionID
+			older.AutoReview = &a.AutoReview
+			row.AutoReview, _ = json.Marshal(a)
+		}
+		if (older.AutoReview != nil) != automatic {
+			t.Fatalf("old tick would see a phantom review: %s", row.AutoReview)
+		}
+		if older.OwnerSessionWork("box", "author") == nil || older.UnconfirmedOwnerInstructions([]book.TodoAgent{{MachineID: "box", SessionID: "author"}}) != 0 {
+			t.Fatal("owner history changed")
+		}
+		older.RecordAssignment("box", "other", time.Now())
+		row.OwnerWork, _ = json.Marshal(older.OwnerWork)
+		restored := book.SupervisionFromRow(row)
+		if !slices.Equal(v.ReviewSlots, restored.ReviewSlots) || len(restored.OwnerWork) != 2 || restored.OwnerSessionWork("box", "other") == nil {
+			t.Fatalf("lost state after legacy rewrite: %+v", restored)
+		}
+		if automatic && (restored.AutoReview == nil || restored.AutoReview.WorkerSessionID != "author") {
+			t.Fatal("lost real review")
+		}
+	}
+	old := book.SupervisionFromRow(db.TodoSupervisionRow{AutoReview: json.RawMessage(`{"review_slots":[{"id":"old","state":"running"}]}`)})
+	if old.AutoReview != nil || old.RunningReview("old") == nil || len(old.Row("parent").AutoReview) != 0 {
+		t.Fatal("earlier slot format not recovered")
+	}
+}
+
+func TestReviewVerdictFormattingAndEarlyRework(t *testing.T) {
+	now := time.Now()
+	for text, want := range map[string]string{"Verdict: REWORK": "rework", "## **Verdict:** **REWORK**": "rework", "**PASS**": "accepted", "### Verdict: PASS_WITH_MINOR": "accepted", "* CHANGES_REQUESTED *": "rework", "Previously REWORK, now clean": ""} {
+		var slot book.ManualReviewSlot
+		slot.Finish(text, now)
+		if slot.Verdict != want {
+			t.Errorf("%q got %q, want %q", text, slot.Verdict, want)
+		}
+	}
+	v := book.Supervision{Supervisor: "lead"}
+	for range 2 {
+		v.ReviewSlots = append(v.ReviewSlots, book.ManualReviewSlot{State: "running", StartedAt: now})
+		v.DecideReview("rework", now)
+		if err := v.CanReview(); err == nil || !strings.Contains(err.Error(), "REVIEW_SLOT_BUSY") {
+			t.Fatalf("early verdict released reviewer: %v", err)
+		}
+		v.ReviewSlots[len(v.ReviewSlots)-1].Finish("PASS", now)
+	}
+	if err := v.CanReview(); err == nil || !strings.Contains(err.Error(), "REVIEW_ROUND_CAP_REACHED") {
+		t.Fatalf("early decisions bypassed cap: %v", err)
+	}
+}
+
+func TestReviewIsNeverLastAgent(t *testing.T) {
+	at := time.Now()
+	review := book.TodoAgent{Source: book.SourceReview, SessionID: "reviewer", ReleasedAt: &at}
+	if got := book.LastAgent(book.Todo{Agents: []book.TodoAgent{review}}); got.SessionID != "" {
+		t.Fatal(got)
+	}
+	for _, source := range []string{"worker", "spawned"} {
+		author := book.TodoAgent{Source: source, SessionID: "author", ReleasedAt: &at}
+		if got := book.LastAgent(book.Todo{Agents: []book.TodoAgent{author, review}}); got.SessionID != "author" {
+			t.Fatal(got)
+		}
 	}
 }

@@ -466,16 +466,9 @@ func (v *Supervision) Row(todoID string) db.TodoSupervisionRow {
 		raw = json.RawMessage{}
 	}
 	var auto json.RawMessage
-	ownerWork, _ := json.Marshal(v.OwnerWork)
-	if len(v.OwnerWork) == 0 {
-		ownerWork = json.RawMessage("[]")
-	}
-	if v.AutoReview != nil || len(v.ReviewSlots) > 0 {
-		stored := storedReviews{AutoReview: v.AutoReview, ReviewSlots: v.ReviewSlots}
-		if v.AutoReview != nil {
-			stored.WorkerSessionID = v.AutoReview.WorkerSessionID
-		}
-		auto, _ = json.Marshal(stored)
+	ownerWork := v.privateWorkJSON()
+	if v.AutoReview != nil {
+		auto, _ = json.Marshal(storedReviews{AutoReview: v.AutoReview, WorkerSessionID: v.AutoReview.WorkerSessionID})
 	}
 	waits, investigation := taskapp.MarshalOptionalJSON(v.Waits), taskapp.MarshalOptionalJSON(v.Investigation)
 	row := db.TodoSupervisionRow{TodoID: todoID, InvestigationFindings: investigation, Supervisor: v.Supervisor, SupervisorSource: v.SupervisorSource, DoneWhen: v.DoneWhen, Criteria: v.Criteria, ExpectMinutes: v.ExpectMinutes,
@@ -563,7 +556,7 @@ func DecodeSupervision(r db.TodoSupervisionRow) *Supervision {
 		return nil
 	}
 	if len(r.OwnerWork) > 0 {
-		_ = json.Unmarshal(r.OwnerWork, &v.OwnerWork)
+		v.restorePrivateWork(r.OwnerWork)
 	}
 	v.StalledReworkRounds = v.StalledReworkRoundsOf()
 	if len(r.InvestigationFindings) != 0 {
@@ -574,7 +567,10 @@ func DecodeSupervision(r db.TodoSupervisionRow) *Supervision {
 	if len(r.AutoReview) > 0 {
 		var a storedReviews
 		if json.Unmarshal(r.AutoReview, &a) == nil {
-			v.ReviewSlots = a.ReviewSlots
+			// Read the earlier slot format once. Never write slots back into auto_review.
+			if len(v.ReviewSlots) == 0 {
+				v.ReviewSlots = a.ReviewSlots
+			}
 			if a.AutoReview != nil {
 				a.AutoReview.WorkerSessionID = a.WorkerSessionID
 			}

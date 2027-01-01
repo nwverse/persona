@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -13,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 const (
@@ -40,9 +40,9 @@ func (d decision) Error() string { b, _ := json.Marshal(d); return string(b) }
 
 // Literal multilingual dispatch vocabulary. Match the purpose only in title
 // or goal. References may also appear in the detailed instructions.
-var reviewWords = regexp.MustCompile("(?i)\\b(?:(?:code|pr|pull[ -]request|final|independent|mandatory|second[ -]tier)[ -]+review|re-?review|r[1-9][ -]+review)\\b|\u7ec8\u5ba1|\u590d\u5ba1|\u5f3a\u5ba1|\u4e8c\u6863\u5ba1|\u4ee3\u7801\u5ba1|\u72ec\u7acb\u5ba1\u67e5")
-var reasonWords = regexp.MustCompile("(?i)\u5ba1|\u590d\u6838|\u9a8c\u6536|\\b(?:review|verification|acceptance|recheck)\\b")
-var todoID = regexp.MustCompile(`\btodo_[a-fA-F0-9]+\b`)
+var reviewWords = lazyre.New("(?i)\\b(?:(?:code|pr|pull[ -]request|final|independent|mandatory|second[ -]tier)[ -]+review|re-?review|r[1-9][ -]+review)\\b|\u7ec8\u5ba1|\u590d\u5ba1|\u5f3a\u5ba1|\u4e8c\u6863\u5ba1|\u4ee3\u7801\u5ba1|\u72ec\u7acb\u5ba1\u67e5") // i18n-ignore: literal multilingual dispatch vocabulary
+var reasonWords = lazyre.New("(?i)\u5ba1|\u590d\u6838|\u9a8c\u6536|\\b(?:review|verification|acceptance|recheck)\\b")                                                                                                                                              // i18n-ignore: literal multilingual dispatch vocabulary
+var todoID = lazyre.New(`\btodo_[a-fA-F0-9]+\b`)
 
 type lookup struct {
 	Open         func() []book.Todo

@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/manualreview"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -84,8 +85,9 @@ var (
 
 // autoReviewBook holds the lazily created code-review runtime coordinator (Singleflight, BudgetTracker, blocked streaks, cleanup).
 type autoReviewBook struct {
-	mu    sync.Mutex
-	coord *codereview.Coordinator
+	manual manualreview.Launches
+	mu     sync.Mutex
+	coord  *codereview.Coordinator
 }
 
 func (s *Service) codeReviewCoord() *codereview.Coordinator {
@@ -487,6 +489,23 @@ func (s *Service) updateAutoReview(ctx context.Context, todoID, id string, chang
 		return false
 	}
 	return ok
+}
+
+func (s *Service) reviewHost() manualreview.Host {
+	return manualreview.NewHost(s.updateSupervisionGuarded, s.linkReviewer, s.signal, s.codeReviewHost())
+}
+
+func (s *Service) manualReviewer(ctx context.Context, machine, sid string) (manualreview.Ref, bool) {
+	machine = s.canonical(machine)
+	if s.ensureTodosLoaded(ctx) != nil {
+		return manualreview.Ref{}, false
+	}
+	s.autoRuns.manual.Wait(ctx, machine, sid, func() bool { _, active := s.loadedTaskOf(machine, sid); return active })
+	if !s.isReviewer(machine, sid) {
+		return manualreview.Ref{}, false
+	}
+	rows, _ := s.todos.linkedTodos(machine, sid, s.sameMachine)
+	return manualreview.Find(rows, machine, sid)
 }
 
 // linkReviewer records the reviewer on the todo (sourceReview, released: see above).
@@ -988,7 +1007,7 @@ func (s *Service) autoReviewTick(ctx context.Context, now time.Time) {
 	})
 	activeRuns := make(map[string]bool)
 	for _, t := range runs {
-		if err := s.reviewHost().Reconcile(ctx, t, now, max(autoReviewStartWait, taskStartTimeout+taskFailTimeout), s.session, s.autoReviewTurnEnded); err != nil {
+		if err := s.reviewHost().Reconcile(ctx, t, now, max(autoReviewStartWait, taskStartTimeout+taskFailTimeout), limits.MaxDuration, s.session, s.autoReviewTurnEnded); err != nil {
 			s.logf("review recovery: %v", err)
 		}
 		v := t.Supervision

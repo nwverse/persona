@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
@@ -99,6 +100,40 @@ func (s *Service) enforceReadonlyRole(ctx context.Context, t *PlanTask, cache ma
 			}
 			return n, rt, f, err
 		})
+}
+
+func (s *Service) enforceReviewParentGate(ctx context.Context, caller string, tasks []PlanTask, starting bool, roles map[string]rolePolicyLookup) ([]string, error) {
+	gate := manualreview.NewGate(s.store(), s.taskTodoForConversation, s.logf).WithParents(s.todo, func() []Todo { return s.todos.openWork(true) }, s.openTodoRepositories,
+		func(ids []string) (map[string]bool, error) {
+			verdicts, err := s.todoVerdictsReadFor(ctx, ids, nil, nil, func(p sceneuse.TrackPolicy) bool { return p.DeniesMainRead() })
+			visible := map[string]bool{}
+			for id, v := range verdicts {
+				visible[id] = v == todoShown
+			}
+			return visible, err
+		})
+	batch := make([]manualreview.Task, len(tasks))
+	for i := range tasks {
+		t := &tasks[i]
+		// Preview the effective role on a copy before clipping or gate evaluation.
+		// Keep the original request for the existing permission and conflict checks.
+		effective := *t
+		if !strings.EqualFold(strings.TrimSpace(t.TaskType), "review") {
+			if err := s.enforceReadonlyRole(ctx, &effective, roles); err != nil {
+				return nil, fmt.Errorf("task %d: %w", i+1, err)
+			}
+		}
+		readonly := taskapp.IsReadonlyTask(effective.Readonly, effective.Permission, effective.Capability)
+		batch[i] = manualreview.NewTask(t.TaskType, t.ReviewScope, t.ReuseTodo, t.DirectionID).
+			WithRequest(t.Title, t.Goal, t.Prompt, t.Context).
+			WithReferences(t.Continues, t.DistinctFrom, readonly).
+			WithContext(t.PartOf, t.After, t.DoneWhen, t.AgentNotes).
+			WithLaunch(t.Skipped, t.manualReview, t.RolePipeline != nil, func(author TodoAgent) {
+				t.manualReview, t.Readonly, t.Capability, t.Permission = true, true, "readonly", ""
+				t.Machine, t.Cwd = cmp.Or(t.Machine, author.MachineID), cmp.Or(t.Cwd, author.Cwd)
+			})
+	}
+	return gate.Enforce(ctx, caller, batch, starting)
 }
 
 // taskPlanFrom is task_plan from sessionID: a conversation (scope nil), or the agent of the task leader's task in scope,
@@ -190,7 +225,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	if previewParents {
 		return s.previewPlanParents(ctx, machine, sessionID, a.Tasks)
 	}
-	gateWarnings, err := s.enforceReviewParentGate(ctx, sessionID, a.Tasks, false)
+	rolePolicies := map[string]rolePolicyLookup{}
+	gateWarnings, err := s.enforceReviewParentGate(ctx, sessionID, a.Tasks, false, rolePolicies)
 	if err != nil {
 		return "", err
 	}
@@ -221,7 +257,6 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	reused := map[string]bool{}
 	modes := map[string]string{} // each computer's Claude Code default mode, read once for this plan
-	rolePolicies := map[string]rolePolicyLookup{}
 	dispatchSession := sessionID
 	if scope != nil && scope.task.Origin != "" {
 		dispatchSession = scope.task.Origin
@@ -817,7 +852,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		var b strings.Builder
 		fmt.Fprintf(&b, "Queued %d worker(s) beneath your task %s for dispatch:\n", len(started.Tasks), scope.task.ID)
 		for _, t := range started.Tasks {
-			if t.Error != "" {
+			if t.manualReview && t.Error == "" {
+				fmt.Fprintf(&b, "- Independent read-only review started on todo %s. The original author remains assigned.\n", t.ReuseTodo)
+			} else if t.Error != "" {
 				fmt.Fprintf(&b, "- %s on %s: dispatch failed: %s\n", t.Title, t.Machine, t.Error)
 			} else if t.Queue != nil {
 				b.WriteString(s.queuedPlanReceipt(t))

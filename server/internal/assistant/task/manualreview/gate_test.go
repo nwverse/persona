@@ -194,3 +194,15 @@ func TestParentDirectionEnablesSlotFromMain(t *testing.T) {
 		t.Fatalf("waiting review was converted to a takeover: %v", err)
 	}
 }
+
+func TestReviewDirectionKeysNormalized(t *testing.T) {
+	c, err := Parse([]byte(`{"mode":"off","directions":{" team ":"enforce"}}`))
+	if err != nil || c.For("team") != Enforce || c.Directions["team"] != Enforce {
+		t.Fatalf("trimmed key: %v %v", c, err)
+	}
+	for _, raw := range []string{`{"mode":"off","directions":{" ":"enforce"}}`, `{"mode":"off","directions":{"team":"off"," team ":"shadow"}}`} {
+		if _, err := Parse([]byte(raw)); err == nil {
+			t.Fatal("invalid direction keys accepted")
+		}
+	}
+}

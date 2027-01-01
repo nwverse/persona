@@ -1,7 +1,9 @@
 package book
 
 import (
+	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 )
@@ -9,15 +11,16 @@ import (
 // ManualReviewSlot belongs to the original task. Only the supervisor can
 // record a task verdict. The reviewer's result is advisory.
 type ManualReviewSlot struct {
-	ID        string    `json:"id"`
-	State     string    `json:"state"`
-	MachineID string    `json:"machine_id,omitempty"`
-	SessionID string    `json:"session_id,omitempty"`
-	StartedAt time.Time `json:"started_at"`
-	EndedAt   time.Time `json:"ended_at,omitzero"`
-	Report    string    `json:"report,omitempty"`
-	Verdict   string    `json:"verdict,omitempty"`
-	DecidedAt time.Time `json:"decided_at,omitzero"`
+	ID           string    `json:"id"`
+	State        string    `json:"state"`
+	MachineID    string    `json:"machine_id,omitempty"`
+	SessionID    string    `json:"session_id,omitempty"`
+	OfflineSince time.Time `json:"offline_since,omitzero"`
+	StartedAt    time.Time `json:"started_at"`
+	EndedAt      time.Time `json:"ended_at,omitzero"`
+	Report       string    `json:"report,omitempty"`
+	Verdict      string    `json:"verdict,omitempty"`
+	DecidedAt    time.Time `json:"decided_at,omitzero"`
 }
 
 const ManualVia = "manual_review:"
@@ -32,7 +35,7 @@ func (v *Supervision) CanReview() error {
 		if slot.State == "running" {
 			return errors.New("REVIEW_SLOT_BUSY: the parent already has a running review")
 		}
-		if slot.State == "failed" {
+		if slot.State == "failed" && slot.DecidedAt.IsZero() {
 			continue
 		}
 		if slot.Verdict != ReviewRework {
@@ -63,7 +66,7 @@ func (v *Supervision) DecideReview(verdict string, at time.Time) {
 		return
 	}
 	slot := &v.ReviewSlots[len(v.ReviewSlots)-1]
-	if slot.State != "completed" || !slot.DecidedAt.IsZero() || at.Before(slot.StartedAt) {
+	if slot.State == "failed" || !slot.DecidedAt.IsZero() || at.Before(slot.StartedAt) {
 		return
 	}
 	slot.Verdict, slot.DecidedAt = verdict, at
@@ -81,14 +84,61 @@ func (s *ManualReviewSlot) Finish(text string, at time.Time) {
 	s.Report, s.EndedAt, s.State = text, at, "completed"
 	// Only an explicit verdict at the beginning counts. Do not interpret
 	// mentions of previous verdicts in quoted findings as decisions.
-	token, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
-	token, _, _ = strings.Cut(token, ":")
-	switch strings.ToUpper(strings.TrimSpace(token)) {
+	if !s.DecidedAt.IsZero() {
+		return
+	}
+	line, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
+	clean := func(x string) string { return strings.Trim(x, " #*_`\t\r") }
+	label, rest, hasLabel := strings.Cut(clean(line), ":")
+	if hasLabel && strings.EqualFold(clean(label), "verdict") {
+		line = rest
+	}
+	token, _, _ := strings.Cut(clean(line), ":")
+	switch strings.ToUpper(clean(token)) {
 	case "REWORK", "CHANGES_REQUESTED":
 		s.Verdict = ReviewRework
-	case "APPROVE", "ACCEPTED":
+	case "APPROVE", "ACCEPTED", "PASS", "PASS_WITH_MINOR", "APPROVE_WITH_MINOR":
 		s.Verdict = ReviewAccepted
 	}
+}
+
+// Older managers rewrite every supervision column from typed values. Only
+// owner_work is private, keyed by session and preserved without triggering a
+// review, a wait or a finding. Reserve a non-addressable key (empty machine)
+// with no assignment or owner instruction. The versioned payload must be in
+// the known session_id field because old encoders discard unknown properties.
+const slotRecordPrefix = ManualVia + "v1:"
+
+func (v *Supervision) privateWorkJSON() json.RawMessage {
+	work := v.OwnerWork
+	if len(v.ReviewSlots) > 0 {
+		payload, _ := json.Marshal(v.ReviewSlots)
+		work = append(slices.Clip(work), OwnerSessionWork{SessionID: slotRecordPrefix + string(payload)})
+	}
+	if len(work) == 0 {
+		return json.RawMessage("[]")
+	}
+	raw, _ := json.Marshal(work)
+	return raw
+}
+
+func (v *Supervision) restorePrivateWork(raw json.RawMessage) {
+	var work []OwnerSessionWork
+	if json.Unmarshal(raw, &work) != nil {
+		return
+	}
+	v.OwnerWork = slices.DeleteFunc(work, func(w OwnerSessionWork) bool {
+		payload, ok := strings.CutPrefix(w.SessionID, slotRecordPrefix)
+		if !ok || w.MachineID != "" || w.Instruction != nil || !w.AssignedAt.IsZero() {
+			return false
+		}
+		var slots []ManualReviewSlot
+		if json.Unmarshal([]byte(payload), &slots) != nil {
+			return false
+		}
+		v.ReviewSlots = slots
+		return true
+	})
 }
 
 func (v *Supervision) HasRunningReview() bool {

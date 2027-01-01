@@ -1017,7 +1017,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if decodeErr != nil && (a.ReportID == "" || readonlyStop) {
 		return "", supervisequeue.InvalidReport(supervisequeue.FormatReportArgsError(decodeErr))
 	}
-	if ref, ok := s.manualReviewer(ctx, s.canonical(machine), session); ok && decodeErr == nil && !readonlyStop {
+	if ref, ok := s.manualReviewer(ctx, machine, session); ok && decodeErr == nil && !readonlyStop {
 		return s.reviewHost().Report(ctx, ref, a, now)
 	}
 	if readonlyStop {

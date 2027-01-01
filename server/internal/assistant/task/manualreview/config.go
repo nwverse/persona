@@ -42,11 +42,15 @@ func Parse(raw json.RawMessage) (config, error) {
 	if !valid(c.Mode) {
 		return config{}, errors.New("review_slot_gate expects off, shadow or enforce")
 	}
+	normalized := make(map[string]string, len(c.Directions))
 	for d, m := range c.Directions {
-		if strings.TrimSpace(d) == "" || !valid(m) {
+		d = strings.TrimSpace(d)
+		if _, duplicate := normalized[d]; duplicate || d == "" || !valid(m) {
 			return config{}, errors.New("invalid review gate direction")
 		}
+		normalized[d] = m
 	}
+	c.Directions = normalized
 	return c, nil
 }
 
@@ -71,7 +75,7 @@ func Resolve(ctx context.Context, store Store, caller string) (config, error) {
 		return config{}, err
 	}
 	c, err := Parse([]byte(doc))
-	if m, ok := c.Directions[caller]; ok {
+	if m, ok := c.Directions[strings.TrimSpace(caller)]; ok {
 		c.Mode = m
 	}
 	return c, err

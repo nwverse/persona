@@ -32,7 +32,15 @@
             "why"
           ],
           "properties": {
+            "review_scope": {
+              "type": "string",
+              "enum": [
+                "external_or_untracked"
+              ],
+              "description": "Only for a review with no tracked parent. Open task references override this exception."
+            },
             "task_type": {
+              "description": "With review slots enabled, send review with the original todo_id alone for a fresh read-only reviewer. Keep the author for task_review rework. Omit continues. distinct_from cannot replace todo_id.",
               "type": "string",
               "enum": [
                 "architecture",
@@ -91,6 +99,14 @@
                 "type": "string"
               },
               "description": "Full-text rule slugs"
+            },
+            "project_memory_mode": {
+              "type": "string",
+              "enum": [
+                "index",
+                "full",
+                "none"
+              ]
             },
             "skip_project_memory": {
               "type": "boolean",

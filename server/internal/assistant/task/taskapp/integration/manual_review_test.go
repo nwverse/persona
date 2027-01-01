@@ -3,11 +3,13 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/manualreview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -50,6 +52,13 @@ func (h *reviewSlotHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) 
 type reviewSlotDevices struct {
 	*waitUntilDevices
 	reviewer *reviewSlotHub
+}
+
+func (d *reviewSlotDevices) Canonical(id string) string {
+	if id == "box-alias" {
+		return "box"
+	}
+	return id
 }
 
 func (d *reviewSlotDevices) CallNode(ctx context.Context, mid, method string, params json.RawMessage) (json.RawMessage, error) {
@@ -115,7 +124,7 @@ func TestManualReviewOriginalTask(t *testing.T) {
 			if err = st.PutSetting(t.Context(), manualreview.Key, "off"); err != nil {
 				t.Fatal(err)
 			}
-			res := callAgentTool(t, s, "box", "review01", "report_to_supervisor", json.RawMessage(`{"kind":"done","text":"REWORK\nFix shutdown handling"}`))
+			res := callAgentTool(t, s, "box-alias", "review01", "report_to_supervisor", json.RawMessage(`{"kind":"done","text":"REWORK\nFix shutdown handling"}`))
 			if res.IsError {
 				t.Fatalf("report: %+v", res.Content)
 			}
@@ -165,4 +174,55 @@ func TestManualReviewShadowReceiptAndEnforcement(t *testing.T) {
 			t.Fatalf("%s: %s %v", tc.kind, text, err)
 		}
 	}
+}
+
+// The parent check sees effective read-only intent even when the caller leaves
+// the boolean false. Exercise both the warning receipt and the hard refusal.
+func TestManualReviewImplicitReadonly(t *testing.T) {
+	for _, tc := range []struct{ field, value string }{
+		{"permission", "plan"}, {"capability", "readonly"}, {"tier", "guarded"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			initial, hub, store, id := setupWaitUntilEnv(t)
+			initial.Close()
+			st := &reviewSlotStore{store}
+			s := newService(assistant.Options{Hub: hub, Devices: newWaitUntilDevices(hub), Store: func() assistant.Store { return st }, Logf: t.Logf})
+			defer s.Close()
+			if tc.field == "tier" {
+				profiles := models.ModelProfiles{Revision: 1, Profiles: []models.ModelProfile{{ID: "test", Name: "Test", Tiers: map[string]models.ModelTier{
+					"guarded": {Launcher: "claude", Readonly: true},
+				}}}}
+				if err := st.PutSetting(t.Context(), models.ModelProfilesKey, profiles); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.PutSetting(t.Context(), models.ModelProfileStateKey, models.ModelProfileState{Active: "test"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			task := map[string]any{"task_type": "research", "machine": "box", "workspace": "none", "cwd": "/code/app", "title": "Independent code review", "prompt": "Inspect the change on " + id, "done_when": []string{"Shutdown checked"}, "role": "worker", "why": "Local checkout", "owner_step": "irreversible", "readonly": false, tc.field: tc.value}
+			plan := map[string]any{"tasks": []any{task}}
+			for _, mode := range []string{"enforce", "shadow"} {
+				if err := st.PutSetting(t.Context(), manualreview.Key, mode); err != nil {
+					t.Fatal(err)
+				}
+				text, err := runToolJSON(t, s, "lead0001", "task_plan", plan)
+				if (err != nil) != (mode == "enforce") || !strings.Contains(text, manualreview.Disguised) || !strings.Contains(text, id) || !strings.Contains(text, mode) {
+					t.Fatalf("%s: %q, %v", mode, text, err)
+				}
+			}
+		})
+	}
+}
+
+// The parent check hides IDs unless the history store can verify visibility.
+func (s *reviewSlotStore) FeedConversations(_ context.Context, refs, kinds []string) (map[string][]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string][]string{}
+	for _, item := range s.feed {
+		if slices.Contains(refs, item.Ref) && slices.Contains(kinds, item.Kind) && item.Conversation != "" {
+			out[item.Ref] = append(out[item.Ref], item.Conversation)
+		}
+	}
+	return out, nil
 }
