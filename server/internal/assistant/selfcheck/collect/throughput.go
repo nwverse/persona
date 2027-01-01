@@ -211,7 +211,7 @@ func (c *Component) collectUsageThroughput(
 			}
 		}
 
-		machineKey := selfcheck.NormalizeMachineID(sp.Machine)
+		machineKey := selfcheck.NormalizeMachineID(string(sp.Machine))
 		entry := byMachine[machineKey]
 		if entry == nil {
 			machineName := ""

@@ -220,10 +220,10 @@ func (d *Devices) annualReview(ctx context.Context, year int, now time.Time) (de
 		mIdx := int(bounds[s.Span].In(loc).Month()) - 1
 		addTokens(&monthTotals[mIdx], t)
 		agents.add(annualReviewAgentKey(s.Agent), t)
-		machines.add(s.Machine, t)
+		machines.add(string(s.Machine), t)
 		models.add(usageModelKey(s.Model), t)
 
-		key, res, ok := dirs.projectOf(s.Machine, s.Dir)
+		key, res, ok := dirs.projectOf(string(s.Machine), s.Dir)
 		if key == "" || projectKind(key) == usageProjectUnknown {
 			continue
 		}
@@ -232,7 +232,7 @@ func (d *Devices) annualReview(ctx context.Context, year int, now time.Time) (de
 			p = &projectSum{key: key}
 			projects[key] = p
 		}
-		p.add(s.Machine, res, ok, t)
+		p.add(string(s.Machine), res, ok, t)
 	}
 
 	out.TotalTokens = tokensTotal(out.Total)

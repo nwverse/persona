@@ -156,7 +156,7 @@ func (s *usageBatchMemStore) PutUsages(ctx context.Context, writes []usagestore.
 	s.calls = append(s.calls, len(writes))
 	s.mu.Unlock()
 	for _, w := range writes {
-		_ = s.PutUsage(ctx, w.Machine, w.Buckets, w.ReplaceFrom)
+		_ = s.PutUsage(ctx, string(w.Machine), w.Buckets, w.ReplaceFrom)
 	}
 	return nil, nil
 }

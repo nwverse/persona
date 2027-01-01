@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/usagemeter"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Store owns PostgreSQL persistence for machine_usage, usage_dirs,
@@ -111,7 +112,7 @@ func (s *Store) AddUsage(ctx context.Context, machine string, buckets []proto.Us
 		return err
 	}
 	ctx = db.Background(ctx) // a batch write of the manager's own work: the background pool (#18578)
-	rejected, err := s.PutUsages(ctx, []UsageWrite{{Machine: machine, Buckets: buckets, Add: true}})
+	rejected, err := s.PutUsages(ctx, []UsageWrite{{Machine: wireids.MachineID(machine), Buckets: buckets, Add: true}})
 	if err == nil && len(rejected) > 0 {
 		return rejected[0]
 	}
@@ -175,7 +176,7 @@ func queueUsage(b *pgx.Batch, w UsageWrite, prior usageSnapshot) {
 		if i < len(w.Directions) {
 			parts = w.Directions[i]
 		}
-		var shards map[string]proto.UsageCounts
+		var shards map[wireids.SessionID]proto.UsageCounts
 		if i < len(w.SessionShards) {
 			shards = w.SessionShards[i]
 		}
@@ -225,7 +226,7 @@ func (s *Store) PutUsage(ctx context.Context, machine string, buckets []proto.Us
 		return err
 	}
 	ctx = db.Background(ctx) // a batch write of the manager's own work: the background pool (#18578)
-	_, err := s.PutUsages(ctx, []UsageWrite{{Machine: machine, Buckets: buckets, ReplaceFrom: replaceFrom}})
+	_, err := s.PutUsages(ctx, []UsageWrite{{Machine: wireids.MachineID(machine), Buckets: buckets, ReplaceFrom: replaceFrom}})
 	return err
 }
 

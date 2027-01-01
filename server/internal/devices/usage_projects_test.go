@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const appKey = "git:github.com/acme/app"
@@ -433,7 +434,7 @@ func TestUsageProjectsTempFolders(t *testing.T) {
 			if b.Dir == proto.UsageDirTemp {
 				machine = "old"
 			}
-			st.spans = append(st.spans, usagestore.UsageDirSpan{Span: 6, Machine: machine, Dir: b.Dir, Model: "opus", Agent: "claude", Launcher: "claude", Output: b.Output, Requests: 1})
+			st.spans = append(st.spans, usagestore.UsageDirSpan{Span: 6, Machine: wireids.MachineID(machine), Dir: b.Dir, Model: "opus", Agent: "claude", Launcher: "claude", Output: b.Output, Requests: 1})
 		}
 		d := New(Options{Hub: &fakeHost{}, Store: st, Location: func() *time.Location { return loc }})
 		b, _ := json.Marshal(map[string]any{"dirs": []proto.UsageDir{gone}}) // this run's memory: temp

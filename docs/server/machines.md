@@ -456,7 +456,7 @@ machines, and one project's breakdown (`devices/usage_projects.go`, `devicewire/
   credentials, URL or query can be stored even from a broken node; `temp` carries no name, host or place, so the apps
   never show a temporary folder's (random) name. A refused resolution is logged by count only. A directory resolved
   to `temp` is summed with `:temp` into the one `temp` project and shows no place.
-- **Sums** (`db.UsageDirSpans`): every machine's rows summed into the calendar's day bounds (and today's hours for a
+- **Sums** (`usagestore.UsageDirSpans`): every machine's rows summed into the calendar's day bounds (and today's hours for a
   breakdown) by machine and directory, and for a breakdown by agent, model and launcher too; Go maps each machine's
   directory to its project. A directory no node resolved is `unknown`. So a range's projects and its not-split part add
   up to exactly the calendar's total for the same days. Without Postgres both come from memory (the last 26 hours).
@@ -467,7 +467,7 @@ machines, and one project's breakdown (`devices/usage_projects.go`, `devicewire/
 - **Breakdown**: by computer, Agent, model, launcher and place (each working tree or folder on each computer, worktrees
   marked), the last 7 days by day and today by the hour, its share of every project's tokens, and its cache hit rate.
 - **By model** (#23284, `devices/usage_models.go`): each range also carries `models`, the same total by model, largest
-  first, with each model's tokens, requests and share of the range (`db.UsageSpans` split by model, from memory without
+  first, with each model's tokens, requests and share of the range (`usagestore.UsageSpans` split by model, from memory without
   Postgres), so a range's models add up to the calendar's total for the same days. A model's ids are folded into one
   key by the web's `bareModel` rules (a gateway's vendor path, Bedrock's prefix and version suffix, Vertex's `@date`
   and a trailing `-YYYYMMDD` go; a context size such as `[1m]` stays); `""` is usage that named no model. The five
@@ -479,7 +479,7 @@ machines, and one project's breakdown (`devices/usage_projects.go`, `devicewire/
   for one no longer here) and `agents` (the agent as `key`, `""` for usage stored before agents were kept apart), the
   same total split each way, largest first, so the web's one range picker (Today / 3 days / 7 days) splits the same
   count by project, model, machine or agent. Machines come from the same rows by directory as the projects; agents
-  from `db.UsageSpans` split by agent, as `GET /api/v1/usage/hours` reads its agents. Both are left out when empty; an
+  from `usagestore.UsageSpans` split by agent, as `GET /api/v1/usage/hours` reads its agents. Both are left out when empty; an
   older manager sends neither, and the web then has the last 7 days' machines and agents from the hours alone.
 - **Rolling upgrades**: the node splits by directory only after the manager answers `usage.features` with `dirs: true`;
   an older manager answers `unknown method`, and the node sends its buckets summed as before (there, several buckets of
@@ -567,7 +567,7 @@ The history starts the day the manager began keeping it; the days before are onl
   first line is before its end (#9616: a computer with recent transcripts only spent its first hour on empty weeks, looking for each week's start in every
   large file). Each file's first line is read once a run (64 KB); those reads and the searches for a week's start count against the rate as well.
 - **Gently**: the reads are limited to 4 MB a second for all transcripts together, at most 256 KB at a time, and the scan ends with the connection.
-- **Stored once** (`db.PutUsageBackfill`, table `usage_backfill`): the node sends each week's hours oldest first, whole hours a request (about 2,000 buckets), the week's last request saying it is read through its last hour. The manager stores an hour
+- **Stored once** (`usagestore.PutUsageBackfill`, table `usage_backfill`): the node sends each week's hours oldest first, whole hours a request (about 2,000 buckets), the week's last request saying it is read through its last hour. The manager stores an hour
   (as hour rows, `step = 3600`) only when the machine had no row in it before the request, so the live meter's count of an hour always stays; in the same transaction it records
   the last hour sent and, with the last request, when the scan finished. A scan cut off (a restart, a dropped connection) asks again on the next connection and reads from the
   hour after the last stored; a request sent twice adds nothing. Once finished, the node is not asked again.

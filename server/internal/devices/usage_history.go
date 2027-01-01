@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Token usage history (docs/server/machines.md "Token usage history"): the calendar of tokens a day on the assistant's
@@ -262,7 +263,7 @@ func (u *usageBook) spans(bounds []time.Time, by usagestore.UsageBy) []usagestor
 			}
 			s := sums[kk]
 			if s == nil {
-				s = &usagestore.UsageSpan{Span: i, Machine: kk.machine, Agent: kk.agent, Model: kk.model}
+				s = &usagestore.UsageSpan{Span: i, Machine: wireids.MachineID(kk.machine), Agent: kk.agent, Model: kk.model}
 				sums[kk] = s
 			}
 			s.Input += b.Input
@@ -343,13 +344,14 @@ func (d *Devices) usageHours(ctx context.Context, n int, now time.Time) (UsageHo
 		tok := spanTokens(s)
 		out.Hours[s.Span].plus(tok)
 		out.Total.plus(tok)
-		sh := shares[s.Machine]
+		mid := string(s.Machine)
+		sh := shares[mid]
 		if sh == nil {
-			sh = &UsageMachineShare{ID: s.Machine}
-			if m := d.machineByID(s.Machine); m != nil {
+			sh = &UsageMachineShare{ID: mid}
+			if m := d.machineByID(mid); m != nil {
 				sh.Name = m.cfg.Name
 			}
-			shares[s.Machine] = sh
+			shares[mid] = sh
 		}
 		sh.plus(tok)
 	}

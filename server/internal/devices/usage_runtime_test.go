@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type runtimeUsageStore struct {
@@ -17,7 +18,7 @@ type runtimeUsageStore struct {
 }
 
 func (s *runtimeUsageStore) AddUsage(_ context.Context, m string, b []proto.UsageBucket) error {
-	s.saved = append(s.saved, usagestore.UsageWrite{Machine: m, Buckets: b, Add: true})
+	s.saved = append(s.saved, usagestore.UsageWrite{Machine: wireids.MachineID(m), Buckets: b, Add: true})
 	return nil
 }
 

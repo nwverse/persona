@@ -214,7 +214,7 @@ func (d *Devices) dirMap(ctx context.Context) (usageDirMap, error) {
 			return nil, err
 		}
 		for _, r := range rows {
-			put(r.Machine, r.UsageDir)
+			put(string(r.Machine), r.UsageDir)
 		}
 	}
 	d.usage.mu.Lock()
@@ -281,7 +281,7 @@ func (u *usageBook) dirSpans(bounds []time.Time, detail bool, dirs []string) []u
 			}
 			s := sums[kk]
 			if s == nil {
-				s = &usagestore.UsageDirSpan{Span: kk.span, Machine: id, Dir: k.dir, Agent: kk.agent, Model: kk.model, Launcher: kk.launcher}
+				s = &usagestore.UsageDirSpan{Span: kk.span, Machine: wireids.MachineID(id), Dir: k.dir, Agent: kk.agent, Model: kk.model, Launcher: kk.launcher}
 				sums[kk] = s
 			}
 			s.Input += b.Input
@@ -414,8 +414,8 @@ func (d *Devices) usageProjects(ctx context.Context, now time.Time) (devicewire.
 			}
 			t := dirSpanTokens(s)
 			addTokens(&r.Total, t)
-			machines.add(s.Machine, t)
-			key, res, ok := dirs.projectOf(s.Machine, s.Dir)
+			machines.add(string(s.Machine), t)
+			key, res, ok := dirs.projectOf(string(s.Machine), s.Dir)
 			if key == "" {
 				addTokens(&r.NotSplit, t)
 				continue
@@ -425,7 +425,7 @@ func (d *Devices) usageProjects(ctx context.Context, now time.Time) (devicewire.
 				p = &projectSum{key: key}
 				sums[key] = p
 			}
-			p.add(s.Machine, res, ok, t)
+			p.add(string(s.Machine), res, ok, t)
 		}
 		for _, p := range sums {
 			if tokensTotal(p.tokens) > 0 {
@@ -525,12 +525,12 @@ func (d *Devices) usageProjectDetail(ctx context.Context, key string, now time.T
 	}
 	header := &projectSum{key: key}
 	for _, s := range spans {
-		res, ok, in := mine(s.Machine, s.Dir)
+		res, ok, in := mine(string(s.Machine), s.Dir)
 		if !in || s.Span < 0 || s.Span >= usageProjectDays {
 			continue
 		}
 		addTokens(&out.Days[s.Span].Tokens, dirSpanTokens(s))
-		header.add(s.Machine, res, ok, dirSpanTokens(s))
+		header.add(string(s.Machine), res, ok, dirSpanTokens(s))
 	}
 	if len(header.names) == 0 { // nothing in the week: named after its resolutions all the same
 		header.names = map[[2]string]int64{}
@@ -557,23 +557,23 @@ func (d *Devices) usageProjectDetail(ctx context.Context, key string, now time.T
 		}
 		places := map[placeKey]*devicewire.UsagePlace{}
 		for _, s := range spans {
-			res, ok, in := mine(s.Machine, s.Dir)
+			res, ok, in := mine(string(s.Machine), s.Dir)
 			if !in || !inRange(s.Span, n) {
 				continue
 			}
 			t := dirSpanTokens(s)
 			addTokens(&b.Total, t)
-			machines.add(s.Machine, t)
+			machines.add(string(s.Machine), t)
 			agents.add(s.Agent, t)
 			models.add(s.Model, t)
 			launchers.add(s.Launcher, t)
 			if !ok { // a token's usage (assistant, temp, unknown) has no place to show
 				continue
 			}
-			pk := placeKey{s.Machine, cmp.Or(res.Place, res.Dir), res.Worktree}
+			pk := placeKey{string(s.Machine), cmp.Or(res.Place, res.Dir), res.Worktree}
 			p := places[pk]
 			if p == nil {
-				p = &devicewire.UsagePlace{Machine: wireids.MachineID(s.Machine), Place: pk.place, Worktree: pk.worktree}
+				p = &devicewire.UsagePlace{Machine: s.Machine, Place: pk.place, Worktree: pk.worktree}
 				places[pk] = p
 			}
 			addTokens(&p.Tokens, t)
@@ -601,7 +601,7 @@ func (d *Devices) usageProjectDetail(ctx context.Context, key string, now time.T
 		out.Hours[i] = devicewire.UsageProjectHour{T: t.Unix(), Hour: t.Hour()}
 	}
 	for _, s := range hourSpans {
-		if _, _, in := mine(s.Machine, s.Dir); in && s.Span >= 0 && s.Span < len(out.Hours) {
+		if _, _, in := mine(string(s.Machine), s.Dir); in && s.Span >= 0 && s.Span < len(out.Hours) {
 			addTokens(&out.Hours[s.Span].Tokens, dirSpanTokens(s))
 		}
 	}

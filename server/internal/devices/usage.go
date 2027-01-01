@@ -11,7 +11,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devices/maintenance"
 	"github.com/nwverse/persona/server/internal/devices/usagestore"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Token usage by machine (docs/server/machines.md "Token usage", #4973). The nodes meter their transcripts per minute,
@@ -351,9 +353,29 @@ func (d *Devices) saveUsage(ctx context.Context, st usageStore, writes []usageWr
 		return
 	}
 	owners, deferred := d.usageOwners(ctx, writes)
+	var ownerLookup func(wireids.MachineID, wireids.SessionID, int64) devicewire.UsageOwner
+	if owners != nil {
+		ownerLookup = func(machine wireids.MachineID, session wireids.SessionID, minute int64) devicewire.UsageOwner {
+			return owners(string(machine), string(session), minute)
+		}
+	}
 	batch := make([]usagestore.UsageWrite, len(writes))
 	for i, w := range writes {
-		batch[i] = usagestore.UsageWrite{Machine: w.machine, Buckets: w.buckets, ReplaceFrom: w.replaceFrom, Add: w.add, Dirs: w.dirs, Directions: w.allocations(owners), SessionShards: w.sessionShards, OwnerLookup: owners, DeferOwnership: deferred}
+		var typedShards []map[wireids.SessionID]proto.UsageCounts
+		if len(w.sessionShards) > 0 {
+			typedShards = make([]map[wireids.SessionID]proto.UsageCounts, len(w.sessionShards))
+			for j, m := range w.sessionShards {
+				if len(m) == 0 {
+					continue
+				}
+				tm := make(map[wireids.SessionID]proto.UsageCounts, len(m))
+				for sid, c := range m {
+					tm[wireids.SessionID(sid)] = c
+				}
+				typedShards[j] = tm
+			}
+		}
+		batch[i] = usagestore.UsageWrite{Machine: wireids.MachineID(w.machine), Buckets: w.buckets, ReplaceFrom: w.replaceFrom, Add: w.add, Dirs: w.dirs, Directions: w.allocations(owners), SessionShards: typedShards, OwnerLookup: ownerLookup, DeferOwnership: deferred}
 	}
 	wctx, cancel := context.WithTimeout(ctx, usageWriteTimeout)
 	defer cancel()

@@ -88,7 +88,7 @@ func (d *Devices) usageDayFor(ctx context.Context, cal time.Time, loc *time.Loca
 		}
 		t := dirSpanTokens(s)
 		addTokens(&out.Total, t)
-		machines.add(s.Machine, t)
+		machines.add(string(s.Machine), t)
 		models.add(s.Model, t)
 	}
 	out.Machines = machines.sorted(func(id string) string {

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -88,15 +89,14 @@ func (s *selfCheckThroughputTestStore) UsageSpans(_ context.Context, bounds []ti
 			continue
 		}
 		k := key{span: idx}
-		switch by {
-		case usagestore.UsageByMachine:
+		if by == usagestore.UsageByMachine {
 			k.machine = r.Machine
-		case usagestore.UsageByAgent:
+		} else if by == usagestore.UsageByAgent {
 			k.agent = r.Agent
 		}
 		sp := agg[k]
 		if sp == nil {
-			sp = &usagestore.UsageSpan{Span: idx, Machine: k.machine, Agent: k.agent}
+			sp = &usagestore.UsageSpan{Span: idx, Machine: wireids.MachineID(k.machine), Agent: k.agent}
 			agg[k] = sp
 		}
 		sp.Input += r.Input

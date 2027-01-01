@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // memStore is the platform settings store the in-memory self-check fixtures embed.
@@ -317,7 +318,7 @@ func (s *selfCheckThroughputTestStore) UsageSpans(_ context.Context, bounds []ti
 		}
 		sp := agg[k]
 		if sp == nil {
-			sp = &usagestore.UsageSpan{Span: idx, Machine: k.machine, Agent: k.agent}
+			sp = &usagestore.UsageSpan{Span: idx, Machine: wireids.MachineID(k.machine), Agent: k.agent}
 			agg[k] = sp
 		}
 		sp.Input += r.Input

@@ -9,7 +9,7 @@ import (
 
 // UsageWrite is one node's "usage" notification to store (PutUsage's arguments).
 type UsageWrite struct {
-	Machine     string
+	Machine     wireids.MachineID
 	Buckets     []proto.UsageBucket
 	ReplaceFrom time.Time
 	Add         bool // runtime-only deltas, never reconstructed by a file scan
@@ -21,10 +21,10 @@ type UsageWrite struct {
 	// decomposition of that bucket (proto.UsageReportBucket.Sessions), persisted
 	// for task attribution. It is a split of the parent totals, never extra
 	// counts. Nil means the notification carried no session partition.
-	SessionShards []map[string]proto.UsageCounts
+	SessionShards []map[wireids.SessionID]proto.UsageCounts
 	// OwnerLookup resolves a session's direction and role for per-session delta
 	// attribution during shard-aware replay. Nil disables shard delta replay.
-	OwnerLookup func(machine, session string, minute int64) UsageOwner
+	OwnerLookup func(machine wireids.MachineID, session wireids.SessionID, minute int64) UsageOwner
 	// DeferOwnership preserves the last confirmed parts and shard checkpoint on a lookup error.
 	DeferOwnership bool
 }
@@ -45,11 +45,11 @@ const (
 
 // UsageSpan is the tokens of one span of UsageSpans' bounds: every machine's, or one machine's, agent's or model's.
 type UsageSpan struct {
-	Span       int    // bounds[Span] to bounds[Span+1]
-	Machine    string // UsageByMachine's; "" otherwise
-	Agent      string // UsageByAgent's ("" for the rows stored before agents were kept apart); "" otherwise
-	Model      string // UsageByModel's, as the Agent named it ("" when it named none); "" otherwise
-	Input      int64  // not from the cache
+	Span       int               // bounds[Span] to bounds[Span+1]
+	Machine    wireids.MachineID // UsageByMachine's; "" otherwise
+	Agent      string            // UsageByAgent's ("" for the rows stored before agents were kept apart); "" otherwise
+	Model      string            // UsageByModel's, as the Agent named it ("" when it named none); "" otherwise
+	Input      int64             // not from the cache
 	CacheWrite int64
 	CacheRead  int64
 	Output     int64
@@ -59,7 +59,7 @@ type UsageSpan struct {
 // UsageDirRow is one machine's latest resolution of one directory (usage_dirs; docs/server/machines.md "Token usage by
 // project").
 type UsageDirRow struct {
-	Machine string
+	Machine wireids.MachineID
 	proto.UsageDir
 }
 
@@ -67,7 +67,8 @@ type UsageDirRow struct {
 // agent, model and launcher there.
 type UsageDirSpan struct {
 	Span                         int // bounds[Span] to bounds[Span+1]
-	Machine, Dir                 string
+	Machine                      wireids.MachineID
+	Dir                          string
 	Agent, Model, Launcher       string // UsageDirSpans' detail; "" otherwise
 	Input, CacheWrite, CacheRead int64
 	Output                       int64

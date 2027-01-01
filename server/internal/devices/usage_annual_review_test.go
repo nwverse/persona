@@ -281,7 +281,7 @@ func (s *annualReviewMemStore) UsageSpans(_ context.Context, bounds []time.Time,
 				}
 				sp := sums[k]
 				if sp == nil {
-					sp = &usagestore.UsageSpan{Span: i, Machine: k.machine, Agent: k.agent}
+					sp = &usagestore.UsageSpan{Span: i, Machine: wireids.MachineID(k.machine), Agent: k.agent}
 					sums[k] = sp
 				}
 				sp.Input += r.tokens.Input
@@ -339,7 +339,7 @@ func (s *annualReviewMemStore) UsageDirSpans(_ context.Context, bounds []time.Ti
 				sp := sums[k]
 				if sp == nil {
 					sp = &usagestore.UsageDirSpan{
-						Span: i, Machine: r.machine, Dir: r.dir,
+						Span: i, Machine: wireids.MachineID(r.machine), Dir: r.dir,
 						Agent: k.agent, Model: k.model, Launcher: k.launcher,
 					}
 					sums[k] = sp
