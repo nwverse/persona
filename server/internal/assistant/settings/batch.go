@@ -757,7 +757,7 @@ func BatchConflictGroup(key string) string {
 		return "assistant.agent_card_supervision"
 	case DeliveryGateKey, DoneNeedsDeliveryKey:
 		return DeliveryGateKey
-	case permissions.PermissionTierKey, permissions.OrchestrationPolicyKey:
+	case permissions.PermissionTierKey, permissions.OrchestrationPolicyKey, permissions.PermissionPolicyKey:
 		return permissions.PermissionTierKey
 	default:
 		return key
