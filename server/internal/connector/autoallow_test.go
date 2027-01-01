@@ -36,7 +36,7 @@ func (c autoTestConn) Actions() []proto.Tool {
 }
 
 func (c autoTestConn) Describe(_ context.Context, name string, args json.RawMessage) (Action, string, error) {
-	return Action{Name: name}, name + " " + string(args), nil
+	return Action{Name: name, Preview: &proto.ApprovalMessagePreview{Channel: "message_send", Operation: "send", Body: "full body"}}, name + " " + string(args), nil
 }
 
 func (c autoTestConn) Do(_ context.Context, name string, _ json.RawMessage) (string, error) {
@@ -459,7 +459,7 @@ func (c unblockedTestConn) Actions() []proto.Tool {
 }
 
 func (c unblockedTestConn) Describe(_ context.Context, name string, args json.RawMessage) (Action, string, error) {
-	return Action{Name: name}, name + " " + string(args), nil
+	return Action{Name: name, Preview: &proto.ApprovalMessagePreview{Channel: "message_send", Operation: "send", Body: "full body"}}, name + " " + string(args), nil
 }
 
 func (c unblockedTestConn) Do(_ context.Context, _ string, _ json.RawMessage) (string, error) {

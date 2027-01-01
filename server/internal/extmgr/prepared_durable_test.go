@@ -289,3 +289,22 @@ func (m *memSettingsStore) PutSetting(_ context.Context, key string, v any) erro
 	m.settings[key] = raw
 	return nil
 }
+
+func TestDurableConnectorReplayPreservesReviewFloorAcrossRestart(t *testing.T) {
+	ctx, c := context.Background(), &toggleStatusConnector{status: connector.Status{State: connector.StateOK}}
+	h := newTestManager(t)
+	h.store, h.connectors = newSentLedgerStore(), h.newConnectors(nil)
+	mustAddConnector(t, h, c)
+	args := json.RawMessage(`{"channel":"general","text":"hello team"}`)
+	d, _ := approval.NewDurable(approval.FamilyExtConnector, "sample_post", args)
+	meta := extConnectorDurableMeta{ConnectorID: "sample", CardSummary: "Post sample update", ThroughSummary: "Post sample update", PayloadHashVersion: 1, ApprovedPayloadHash: connector.PayloadHash("sample", "sample_post", args)}
+	d, _ = d.WithMeta(meta)
+	now := time.Now().UTC()
+	d = d.WithOrigin("box", "conv1").WithPolicy(proto.DecisionIrreversible, false, false).WithOccurrence("ix_durable_floor", now, now.Add(15*time.Minute))
+	if _, err := h.ExecuteDurableApproval(ctx, d, testAutoRes); !errors.Is(err, approval.ErrNotApplied) || c.applied.Load() != 0 {
+		t.Fatalf("autonomous replay err=%v applied=%d, want ErrNotApplied/0", err, c.applied.Load())
+	}
+	if out, err := h.ExecuteDurableApproval(ctx, d, proto.Resolution{Allow: &testAllowTrue}); err != nil || out != "Posted." || c.applied.Load() != 1 {
+		t.Fatalf("owner replay = (%q, %v) applied=%d, want Posted./1", out, err, c.applied.Load())
+	}
+}

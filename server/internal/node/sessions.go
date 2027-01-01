@@ -605,7 +605,7 @@ func (n *Node) decorateIn(s *proto.Session, pass *listRound) {
 	pc, _ := n.ccPlugins.Compaction(s.SessionID)
 	n.hooks.ApplyIdleCompaction(s, pc.Started, pc.Pid, pc.ProcStart, peer.PluginCompactionTTL, func() { n.ccPlugins.EndCompaction(s.SessionID, pc.Pid) }, func() bool { return n.claudeTranscriptOpen(s.SessionID, "", pass) }, processAlive, time.Now())
 	n.processes.ShowMark(n.recoveryRecords(), s) // node-owned recovery marker, and the shipped fallback-card projection (#7824)
-	n.decorateAssistantExitError(s)
+	n.processes.DecorateExitError(s)
 	if hasState && st.TaskExecution() {
 		classifyTaskTurnFailure(s)
 	}
