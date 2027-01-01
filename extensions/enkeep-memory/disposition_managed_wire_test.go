@@ -124,7 +124,7 @@ func TestDispositionConnectorAuthorizedRolesDedupAcrossRestartAndEvictedUndo(t *
 	dir := a.ledgerHolder().Dir()
 
 	writeArgs := dispositionArgs{
-		LedgerID:  dispositionLedgerID,
+		LedgerID: dispositionLedgerID,
 		Decisions: []dispositionDecision{
 			{Action: "harden", RuleID: r.ID, ExpectedRevision: dispRev(0)},
 			{Action: "discard", CorrectionIDs: []string{e.ID}, Reason: "covered"},

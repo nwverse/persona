@@ -17,6 +17,7 @@ import (
 )
 
 const dispositionLedgerID = "enkeep-correction-ledger"
+
 var afterDispositionLedgerCommit func() error
 
 func schemaFromJSON(raw string) map[string]any {
