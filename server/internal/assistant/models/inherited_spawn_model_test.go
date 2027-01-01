@@ -60,8 +60,6 @@ func TestInheritedSpawnModelReadsOnlyTheParentsCatalog(t *testing.T) {
 
 type spawnCatalogHost struct{ *reviewCodeHost }
 
-func (spawnCatalogHost) SameMachine(a, b string) bool { return a == b }
-
 func TestInheritedSpawnModelUsesDeclarationsOnTheParentsMachine(t *testing.T) {
 	const reply, route, gateway = "upstream/model-x", "relay/model-x", "https://relay.example.invalid"
 	ctx := t.Context()
