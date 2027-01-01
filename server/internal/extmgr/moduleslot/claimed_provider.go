@@ -17,6 +17,26 @@ func DeclaredProvider(id string) assistantwire.IntegrationModuleProvider {
 	return assistantwire.IntegrationModuleProvider{}
 }
 
+// InstalledProviderModule returns the module contract an official installed package may satisfy
+// for integration catalog projection: either a host-listed extension module or a retired built-in
+// connector module named by extraConnectors.
+func InstalledProviderModule(id string, extraConnectors ...string) (modapi.ExtensionModule, bool) {
+	for _, m := range modapi.ExtensionModules() {
+		if string(m.ID) == id {
+			return m, true
+		}
+	}
+	for _, cid := range extraConnectors {
+		if cid != "" && cid == id {
+			return modapi.ExtensionModule{
+				ID:            modapi.ModuleID(cid),
+				Contributions: []string{"connectors/" + cid},
+			}, true
+		}
+	}
+	return modapi.ExtensionModule{}, false
+}
+
 // HotAliasProvider projects a verified built-in module alias onto its catalog provider and availability.
 // An enabled alias whose runtime is not yet ready reports not_connected instead of available.
 func HotAliasProvider(

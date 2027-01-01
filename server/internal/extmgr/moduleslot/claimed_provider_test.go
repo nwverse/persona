@@ -1,10 +1,12 @@
 package moduleslot_test
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr/moduleslot"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
@@ -215,5 +217,31 @@ func TestDeclaredProvider(t *testing.T) {
 		if got := moduleslot.DeclaredProvider(id); got != (assistantwire.IntegrationModuleProvider{}) {
 			t.Fatalf("DeclaredProvider(%q) = %+v, want zero", id, got)
 		}
+	}
+}
+
+func TestInstalledProviderModule(t *testing.T) {
+	if m, ok := moduleslot.InstalledProviderModule("imessage", "github"); !ok || m.ID != "imessage" || len(m.Contributions) != 1 || m.Contributions[0] != "connectors/imessage" {
+		t.Fatalf("InstalledProviderModule(imessage) = (%+v, %v)", m, ok)
+	}
+	m, ok := moduleslot.InstalledProviderModule("github", "github")
+	if !ok || m.ID != "github" || m.RequiresHTTP || len(m.Contributions) != 1 || m.Contributions[0] != "connectors/github" {
+		t.Fatalf("InstalledProviderModule(github) = (%+v, %v)", m, ok)
+	}
+	withConnector := &extension.Manifest{
+		ID:          "github",
+		Contributes: map[string]json.RawMessage{"connectors": json.RawMessage(`[{"id":"github","name":"GitHub","capabilities":["status"]}]`)},
+	}
+	withoutConnector := &extension.Manifest{ID: "github", Contributes: map[string]json.RawMessage{}}
+	if !moduleslot.ProvidesModule(m, withConnector) || moduleslot.ProvidesModule(m, withoutConnector) {
+		t.Fatalf("ProvidesModule(github) did not gate on connectors/github")
+	}
+	for _, id := range []string{"", "unknown", "health"} {
+		if got, ok := moduleslot.InstalledProviderModule(id, "github"); ok || got.ID != "" {
+			t.Fatalf("InstalledProviderModule(%q) = (%+v, %v), want zero/false", id, got, ok)
+		}
+	}
+	if got, ok := moduleslot.InstalledProviderModule("github"); ok || got.ID != "" {
+		t.Fatalf("InstalledProviderModule(github without extra) = (%+v, %v), want zero/false", got, ok)
 	}
 }
