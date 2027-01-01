@@ -33,6 +33,7 @@ mkdir -p "$OUT"
 "$CC_BIN" -std=c11 -Wall -Wextra -Werror -pedantic \
   -I"$WORK/crates/persona-core-ffi/include" "$WORK/tests/c_abi_smoke.c" \
   -L"$WORK/target/release" -Wl,-rpath,"$WORK/target/release" -lpersona_core -lz -o "$OUT/c_abi_smoke"
+python3 -I "$WORK/tests/message_projection_cases.py" > "$OUT/message_cases.json"
 "$OUT/c_abi_smoke" "$ROOT/spec/fixtures" "$WORK/tests/entries_manifest.json" \
   "$WORK/tests/session_search_manifest.json" "$WORK/tests/inbox_manifest.json" \
   "$WORK/tests/triage_manifest.json" "$WORK/tests/sidebar_chats_manifest.json" \
@@ -40,7 +41,8 @@ mkdir -p "$OUT"
   "$WORK/tests/deep_links_manifest.json" "$WORK/tests/side_fold_manifest.json" "$WORK/tests/card_actions_manifest.json" \
   "$WORK/tests/background_fold_manifest.json" "$WORK/tests/link_routing_permission_title_manifest.json" \
   "$WORK/tests/counts_manifest.json" "$WORK/tests/tool_names_manifest.json" \
-  "$WORK/tests/reply_language_look_colors_manifest.json"
+  "$WORK/tests/reply_language_look_colors_manifest.json" \
+  "$OUT/message_cases.json" "$WORK/tests/message_projection_manifest.json"
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
 python3 -I -c 'import pathlib,re,sys
 header=pathlib.Path(sys.argv[1]).read_text()

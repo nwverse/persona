@@ -434,6 +434,9 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
     let kind: String = serde_json::from_str(frame.kind.get()).map_err(|_| "projection: kind is not a string")?;
     let kind = kind.as_str();
     match kind {
+        "forward" => return persona_core::forward::project_json(frame.input.get()).map_err(str::to_owned),
+        "time_rule" => return persona_core::time_rule::project_json(frame.input.get()).map_err(str::to_owned),
+        "input_clip" => return persona_core::input_clip::project_json(frame.input.get()).map_err(str::to_owned),
         "reply_language" => {
             return persona_core::reply_language::project_json(frame.input.get()).map_err(str::to_owned);
         }

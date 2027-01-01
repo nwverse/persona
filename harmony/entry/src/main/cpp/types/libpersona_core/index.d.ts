@@ -38,6 +38,9 @@ export interface PersonaCoreNative {
   coreProjectToolNames(input: string): string;
   coreProjectReplyLanguage(input: string): string;
   coreProjectLookColors(rgba: Uint8Array): string;
+  coreProjectForward(input: string): string;
+  coreProjectTimeRule(input: string): string;
+  coreProjectInputClip(input: string): string;
   coreProjectAnswer(input: string): string;
   coreDisplayAnswer(label: string): string;
   coreProjectStreamChunks(input: string): string;

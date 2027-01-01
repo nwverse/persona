@@ -1,0 +1,211 @@
+//! Bound tool argument objects as encoded by the hub or the runtime SDK. The JSON document is
+//! a string at the projection boundary: re-encoding it in the adapter would lose the original size.
+
+#![forbid(unsafe_code)]
+
+mod document;
+
+use crate::projection_input::{Record, word};
+use document::{Document, Part};
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+pub const MAX_INPUT: usize = 24 * 1024;
+const HALF: usize = MAX_INPUT / 2;
+const MIN_SHARE: usize = 256;
+const NOTE_ROOM: usize = 48;
+const MARKER: &str = "zz_persona_clipped";
+const INVALID: &str = "input_clip: invalid request";
+
+#[derive(Clone, Copy, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Encoding {
+    Go,
+    Sdk,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    #[serde(deserialize_with = "word")]
+    encoding: Encoding,
+    json: String,
+}
+
+pub fn project_json(json: &str) -> Result<String, &'static str> {
+    let input: Record<Input> = serde_json::from_str(json).map_err(|_| INVALID)?;
+    clip(&input.json, input.encoding)
+}
+
+/// `json` is the original tool JSON (SDK: the result of JSON.stringify). As with both readers,
+/// non-objects are not tool argument records and pass through, as do inputs already within budget.
+pub fn clip(json: &str, encoding: Encoding) -> Result<String, &'static str> {
+    let raw: &RawValue = serde_json::from_str(json).map_err(|_| INVALID)?;
+    if !raw.get().starts_with('{') || encoding == Encoding::Go && json.len() <= MAX_INPUT {
+        return Ok(json.to_owned());
+    }
+    let mut doc = Document::read(raw, encoding).ok_or(INVALID)?;
+    // The hub budgets the supplied wire bytes; the SDK starts from the parsed object.
+    let original = match encoding {
+        Encoding::Go => json.len(),
+        Encoding::Sdk => doc.original_size(),
+    };
+    if original > MAX_INPUT {
+        let size = doc.shorten_strings();
+        if size > MAX_INPUT {
+            doc.prune(size, original, MAX_INPUT);
+        }
+    }
+    let out = doc.render();
+    if out.len() > MAX_INPUT {
+        return Err("input_clip: output exceeds budget");
+    }
+    Ok(out)
+}
+
+fn note(bytes: usize) -> String {
+    format!("\n…（已截断，共 {bytes} 字节）") // i18n-ignore: persisted transcript cut marker
+}
+
+fn cut(text: &str, n: usize) -> String {
+    let end = text.floor_char_boundary(n);
+    format!("{}{}", &text[..end], note(text.len()))
+}
+
+#[derive(Default)]
+struct Omissions {
+    items: usize,
+    fields: usize,
+}
+
+impl Omissions {
+    fn marker(&self, original: usize) -> String {
+        let message = format!(
+            "Omitted {} array items and {} object fields.{}",
+            self.items,
+            self.fields,
+            note(original)
+        );
+        serde_json::json!({ "note": message }).to_string()
+    }
+}
+
+// Heap priority is current width, not encoded size. All arrays precede any object;
+// ties use preorder after sorting object keys by their decoded UTF-8 bytes.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Container {
+    Object,
+    Array,
+}
+
+impl Document {
+    fn shorten_strings(&mut self) -> usize {
+        let mut kept = 0;
+        let mut long = Vec::new();
+        for (id, node) in self.nodes.iter_mut().enumerate() {
+            if let Part::Text(text) = &mut node.part {
+                let original = std::mem::take(text);
+                let quoted = if original.len() > HALF {
+                    self.encoding.quote(&cut(&original, HALF))
+                } else {
+                    self.encoding.quote(&original)
+                };
+                if original.len() > MIN_SHARE {
+                    kept += original.len().min(HALF);
+                    long.push((id, original, quoted.len()));
+                }
+                node.part = Part::Atom(quoted);
+            }
+        }
+        let first: usize = self.nodes.iter().map(|n| n.local_size()).sum();
+        if first <= MAX_INPUT || long.is_empty() {
+            return first;
+        }
+        // Empty each long string in the first pass (leaving both quotes) to price all other data.
+        // A negative allowance clamps to the same floor without unsigned subtraction or overflow.
+        let strings: usize = long.iter().map(|(_, _, len)| len - 2).sum();
+        let rest = first - strings;
+        let share =
+            (MAX_INPUT.saturating_sub(rest) as u128 * kept as u128 / strings as u128 / long.len() as u128) as usize;
+        let share = share.saturating_sub(NOTE_ROOM).clamp(MIN_SHARE, HALF);
+        let mut size = first;
+        for (id, original, old_size) in long {
+            if original.len() <= share {
+                continue;
+            }
+            // Start again from the original string, not the first pass's prefix and note.
+            let mut clipped = self.encoding.quote(&cut(&original, share));
+            if original.len() <= share + NOTE_ROOM {
+                let whole = self.encoding.quote(&original);
+                if whole.len() <= clipped.len() {
+                    clipped = whole;
+                }
+            }
+            size = size - old_size + clipped.len();
+            self.nodes[id].part = Part::Atom(clipped);
+        }
+        size
+    }
+
+    fn prune(&mut self, mut size: usize, original: usize, budget: usize) {
+        let mut heap = BinaryHeap::new();
+        let mut visit = vec![0];
+        let mut order = 0;
+        while let Some(id) = visit.pop() {
+            let (kind, children) = match &self.nodes[id].part {
+                Part::Object(children) => (Container::Object, children),
+                Part::Array(children) => (Container::Array, children),
+                _ => continue,
+            };
+            if !children.is_empty() {
+                heap.push((kind, children.len(), Reverse(order), id));
+                order += 1;
+                visit.extend(children.iter().rev());
+            }
+        }
+        // The marker is a fixed root member, outside both the priority and removal order.
+        let key = self.free_key(MARKER);
+        let mut omitted = Omissions::default();
+        size += self.encoding.quote(&key).len() + 1 + omitted.marker(original).len() + 1;
+        while size > budget {
+            let Some((kind, width, rank, id)) = heap.pop() else {
+                break;
+            };
+            let Some(children) = self.nodes[id].part.children_mut() else {
+                continue; // An earlier removal already detached this entire subtree.
+            };
+            let child = children.pop().expect("nonempty heap entry");
+            size -= usize::from(id == 0 || width > 1);
+            size -= self.detach(child, &mut visit);
+            let count = match kind {
+                Container::Array => &mut omitted.items,
+                Container::Object => &mut omitted.fields,
+            };
+            let old_digits = (*count).max(1).ilog10();
+            *count += 1;
+            size += (count.ilog10() - old_digits) as usize;
+            if width > 1 {
+                heap.push((kind, width - 1, rank, id));
+            }
+        }
+        self.add_marker(key, omitted.marker(original));
+    }
+
+    // Sum the live subtree only when detaching it. No ancestor updates, no visits to
+    // previously detached children, and no recursive drops on deeply nested inputs.
+    fn detach(&mut self, child: usize, stack: &mut Vec<usize>) -> usize {
+        let mut saved = 0;
+        stack.push(child);
+        while let Some(id) = stack.pop() {
+            let node = &mut self.nodes[id];
+            saved += node.local_size();
+            if let Some(children) = node.part.children_mut() {
+                stack.append(children);
+            }
+            node.part = Part::Detached;
+        }
+        saved
+    }
+}

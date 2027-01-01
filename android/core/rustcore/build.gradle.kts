@@ -146,6 +146,8 @@ tasks.withType<Test>().configureEach {
             .withPropertyName("linkRoutingPermissionTitleManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/tool_names_manifest.json"))
             .withPropertyName("toolNamesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.files(coreWorkspace.file("tests/message_projection_manifest.json"), coreWorkspace.file("tests/message_projection_cases.py"))
+            .withPropertyName("messageProjectionCases").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/reply_language_look_colors_manifest.json"))
             .withPropertyName("replyLanguageLookColorsManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         filter {

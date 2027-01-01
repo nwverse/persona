@@ -3465,13 +3465,80 @@ static void check_storage(void) {
     if (!failures) puts("c-abi: scoped cache, launch and repeated-key chat restored across workers");
 }
 
+/* Independent calls through the checked-in header. The fixture adapter expands the compact
+ * spec directives without loading Rust. For clipping even the document's exact bytes matter. */
+static int message_matches(Projection project, PersonaCoreBytes bytes, const JValue *actual, const JValue *expected) {
+    if (!actual || !expected) return 0;
+    if (project != persona_core_project_input_clip) return jequal(actual, expected);
+    return jstr(expected) && bytes.length <= 24576 && bytes.length == expected->u.string.length &&
+        !memcmp(bytes.data, jstr(expected), bytes.length);
+}
+
+static void check_messages(const char *cases_path, const char *manifest_path) {
+    static const struct {
+        const char *suite, *key;
+        size_t count;
+        Projection project;
+    } suites[] = {
+        {"forward", "forward", 12, persona_core_project_forward},
+        {"time_rule", "time_rule", 12, persona_core_project_time_rule},
+        {"go", "input_clip", 21, persona_core_project_input_clip},
+        {"sdk", "input_clip", 21, persona_core_project_input_clip},
+    };
+    JValue *doc = load_json(cases_path), *manifest = load_json(manifest_path);
+    if (jcount(doc) != 4 || jcount(manifest) != 3) fail("messages", "manifest", "wrong suite set");
+    for (size_t s = 0; s < sizeof(suites) / sizeof(suites[0]); ++s) {
+        const char *suite = suites[s].suite;
+        const JValue *cases = jget(doc, suite), *names = jget(manifest, suites[s].key);
+        Projection project = suites[s].project;
+        if (!ordered_manifest_matches(cases, names, suites[s].count)) {
+            fail("messages", suite, "incomplete or reordered manifest");
+            continue;
+        }
+        reject_swapped_names("messages", suite, cases, names);
+        size_t matched = 0;
+        for (size_t i = 0; i < jcount(cases); ++i) {
+            const JValue *row = jat(cases, i), *input = jget(row, "input"), *want = jget(row, "expected");
+            const char *name = jstr(jget(row, "name"));
+            if (!input || !want) { fail(suite, name, "missing request or expectation"); continue; }
+            Buffer bytes = {0};
+            write_json(&bytes, input, 0);
+            if (bytes.failed) { fail(suite, name, "cannot encode request"); buf_free(&bytes); continue; }
+            PersonaCoreBytes result = project((const uint8_t *)bytes.data, bytes.length);
+            JValue *got = result.data && result.length ? json_parse(result.data, result.length) : NULL;
+            const char *mode = jstr(jget(input, "encoding"));
+            if (project == persona_core_project_input_clip && (!mode || strcmp(mode, suite)))
+                fail(suite, name, "wrong input encoding");
+            if (message_matches(project, result, got, want)) matched++;
+            else fail(suite, name, "complete result mismatch");
+            if (i < 2 && message_matches(project, result, got, jget(jat(cases, 1 - i), "expected")))
+                fail(suite, name, "swapped expectations not detected");
+            jfree(got);
+            persona_core_bytes_free(result);
+            buf_free(&bytes);
+        }
+        if (matched != suites[s].count) fail("messages", suite, "incomplete replay");
+        printf("c-abi: %s/%s %zu/%zu complete results\n", suites[s].key, suite, matched, suites[s].count);
+        check_display_errors(project, suite);
+        PersonaCoreBytes bad = project(NULL, 1);
+        if (bad.data || bad.length || bad.capacity) fail(suite, "null", "accepted null with nonzero length");
+        persona_core_bytes_free(bad);
+    }
+    expect_empty(persona_core_project_forward, "forward", "over limit", "{\"operation\":\"budget\",\"count\":31}");
+    expect_empty(persona_core_project_time_rule, "time_rule", "no calendar",
+                 "{\"at\":\"2026-12-31T12:00:00Z\",\"now\":\"2027-01-01T12:00:00Z\"}");
+    expect_empty(persona_core_project_input_clip, "input_clip", "invalid document", "{\"encoding\":\"go\",\"json\":\"[\"}");
+    jfree(manifest);
+    jfree(doc);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 17) {
+    if (argc != 19) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
                         "<background fold manifest> <link and title manifest> <counts manifest> <tool names manifest> "
-                        "<reply language and look colors manifest>\n");
+                        "<reply language and look colors manifest> <message cases> <message manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -3532,6 +3599,7 @@ int main(int argc, char **argv) {
     check_counts(argv[1], argv[14]);
     check_tool_names(argv[1], argv[15]);
     check_reply_and_color(argv[1], argv[16]);
+    check_messages(argv[17], argv[18]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();
