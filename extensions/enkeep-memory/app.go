@@ -1888,6 +1888,7 @@ func (a *app) tick(ctx context.Context) {
 	// before opening the next one.
 	monday := now.AddDate(0, 0, -int((now.Weekday()+6)%7))
 	lastWeek := curate.ISOWeek(monday.AddDate(0, 0, -1).Format("2006-01-02"))
+	today := now.Format("2006-01-02")
 	weeklyAt, weeklyEnabled := curate.ParseScheduleTime(weeklyAtStr, now, c.Loc)
 	done, stateOK := a.latestCompletedWeek(lastWeek)
 	next, after := lastWeek, time.Time{}
@@ -1934,13 +1935,11 @@ func (a *app) tick(ctx context.Context) {
 			if yesterdayPending {
 				dailySet[yesterday] = true
 			}
-			var rerunDays []string
-			locked := c.St.TryLock()
-			if locked {
-				rerunDays = append(c.RerunPlan(), c.St.S.ForceReruns...)
-				c.St.Unlock()
+			rerun, locked := a.rerunTickDays(today)
+			for _, day := range rerun.forced {
+				dailySet[day] = true
 			}
-			for _, day := range rerunDays {
+			for _, day := range rerun.planned {
 				dailySet[day] = true
 			}
 			if ready, missing := a.weeklyDaysReady(next, dailySet); locked && ready {
@@ -1958,33 +1957,24 @@ func (a *app) tick(ctx context.Context) {
 	// rerun_range: only completed local days are rerun, one at a time with the current daily prompt. An early daily
 	// must not suppress the formal pass after the day ends. Each day runs only once per prompt.
 	// The days asked for by the enkeep_rerun tool (State.RerunQueue) run the same way.
-	if c.DailyInFlight() || !c.St.TryLock() {
-		return
-	}
 	if c.DailyInFlight() {
-		c.St.Unlock()
 		return
 	}
-	days := c.RerunPlan()
-	forced := slices.Clone(c.St.S.ForceReruns)
-	c.St.Unlock()
-	today := now.Format("2006-01-02")
-	for i, day := range days {
-		if day >= today {
-			days = days[:i]
-			break
-		}
+	rerun, locked := a.rerunTickDays(today)
+	if !locked || c.DailyInFlight() {
+		return
 	}
+	days := rerun.all
 	// Days queued with force (enkeep_rerun force) run first, although they carry the current prompt's marker.
-	for _, day := range forced {
-		if pressureBlocked || day >= today || a.attempted(day) || a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
+	for _, day := range rerun.forced {
+		if pressureBlocked || a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
 			continue
 		}
 		a.startPass(ctx, "daily", day)
 		return
 	}
-	for _, day := range days {
-		if pressureBlocked || a.reran(day) || a.attempted(day) || a.dailyInBackoff(day, nowFn()) {
+	for _, day := range rerun.planned {
+		if pressureBlocked || a.dailyInBackoff(day, nowFn()) {
 			continue
 		}
 		if a.pressureHeld(tickCtx, day, nowFn()) {

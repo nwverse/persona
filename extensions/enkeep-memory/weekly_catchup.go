@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
@@ -48,6 +49,41 @@ func nextWeek(week string) (string, time.Time) {
 	return curate.ISOWeek(monday.Format("2006-01-02")), monday
 }
 
+type rerunTickDays struct {
+	forced  []string
+	planned []string
+	all     []string
+}
+
+func (a *app) rerunTickDays(today string) (rerunTickDays, bool) {
+	var out rerunTickDays
+	if !a.c.St.TryLock() {
+		return out, false
+	}
+	out.all = a.c.RerunPlan()
+	out.forced = slices.Clone(a.c.St.S.ForceReruns)
+	a.c.St.Unlock()
+	for i, day := range out.all {
+		if day >= today {
+			out.all = out.all[:i]
+			break
+		}
+	}
+	forced := out.forced[:0]
+	for _, day := range out.forced {
+		if day < today && !a.attempted(day) {
+			forced = append(forced, day)
+		}
+	}
+	out.forced = forced
+	for _, day := range out.all {
+		if !a.reran(day) && !a.attempted(day) {
+			out.planned = append(out.planned, day)
+		}
+	}
+	return out, true
+}
+
 func (a *app) weeklyDaysReady(week string, waiting map[string]bool) (bool, []string) {
 	days, err := curate.WeekDays(week)
 	if err != nil {
@@ -59,11 +95,8 @@ func (a *app) weeklyDaysReady(week string, waiting map[string]bool) (bool, []str
 			continue
 		}
 		if waiting[day] {
-			_, failures, backedOff := a.dailyBackoffUntil(day)
-			if backedOff && failures < 3 {
-				return false, nil
-			}
-			if !backedOff && !a.reran(day) && !a.attempted(day) {
+			_, failures, _ := a.dailyBackoffUntil(day)
+			if failures < len(dailyBackoffSchedule) {
 				return false, nil
 			}
 		}

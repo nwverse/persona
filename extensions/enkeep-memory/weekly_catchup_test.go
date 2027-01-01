@@ -2,7 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"log"
+	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -10,6 +14,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
 )
 
 func seedWeekDailyRuns(t *testing.T, a *app, week, skip string) {
@@ -38,6 +43,20 @@ func capturePasses(a *app) *[]string {
 
 func finishReportLedger(a *app, week string) {
 	_ = saveLedger(a.c.St.Dir, &weeklyLedger{Week: week, Pushed: true})
+}
+
+func writeQueuedRerun(t *testing.T, a *app, day, today string, force bool) {
+	t.Helper()
+	a.rerunsMu.Lock()
+	defer a.rerunsMu.Unlock()
+	q := append(a.readReruns(), queuedRerun{From: day, To: day, Today: today, Force: force})
+	b, err := json.Marshal(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.rerunsPath(), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestWeeklyCatchupStartsOldestNextWeek(t *testing.T) {
@@ -92,6 +111,70 @@ func TestWeeklyCatchupReleasesWeekWhenMissingDayHasNoQueue(t *testing.T) {
 	}
 }
 
+func TestOldFailedRerunDayDoesNotBlockWeekly(t *testing.T) {
+	now := time.Date(2026, 12, 21, 6, 0, 0, 0, time.UTC)
+	a := newQueueRulingApp(t, &now)
+	a.c.Cfg.WeeklyAt = "05:30"
+	a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun("2026-W46"))
+	a.ov = nil
+	finishReportLedger(a, "2026-W46")
+	days, _ := curate.WeekDays("2026-W47")
+	skip := days[2]
+	seedWeekDailyRuns(t, a, "2026-W47", skip)
+	a.c.St.S.RerunQueue = []string{skip}
+	a.tried = append(a.tried, skip)
+	seedDailyBackoff(a, skip, 1, now.Add(time.Hour))
+	logs := &syncLogBuffer{}
+	previous := log.Writer()
+	log.SetOutput(logs)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	calls := capturePasses(a)
+	a.tick(context.Background())
+	if len(*calls) != 1 || (*calls)[0] != "weekly 2026-W47" {
+		t.Fatalf("calls=%v, want weekly W47 despite unretryable old day", *calls)
+	}
+	if !strings.Contains(logs.String(), "weekly 2026-W47 starts with missing daily days") ||
+		!strings.Contains(logs.String(), skip) {
+		t.Fatalf("missing-day log does not name %s: %s", skip, logs.String())
+	}
+}
+
+func TestWeeklyWaitsUntilBackoffScheduleExhausted(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failures int
+		wantWeek bool
+	}{
+		{name: "schedule_not_finished", failures: len(dailyBackoffSchedule) - 1},
+		{name: "schedule_finished", failures: len(dailyBackoffSchedule), wantWeek: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
+			a := newQueueRulingApp(t, &now)
+			a.c.Cfg.WeeklyAt = "05:30"
+			a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun("2026-W47"))
+			a.ov = nil
+			finishReportLedger(a, "2026-W47")
+			days, _ := curate.WeekDays("2026-W48")
+			skip := days[3]
+			seedWeekDailyRuns(t, a, "2026-W48", skip)
+			if _, err := a.c.QueueRerun(skip, skip, now.Format("2006-01-02"), false); err != nil {
+				t.Fatal(err)
+			}
+			seedDailyBackoff(a, skip, tc.failures, now.Add(time.Hour))
+			calls := capturePasses(a)
+			a.tick(context.Background())
+			want := 0
+			if tc.wantWeek {
+				want = 1
+			}
+			if len(*calls) != want || (want == 1 && (*calls)[0] != "weekly 2026-W48") {
+				t.Fatalf("failures=%d calls=%v, wantWeek=%v", tc.failures, *calls, tc.wantWeek)
+			}
+		})
+	}
+}
+
 func TestUnfinishedDailyCheckpointBlocksWeekly(t *testing.T) {
 	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
 	a := newQueueRulingApp(t, &now)
@@ -99,8 +182,11 @@ func TestUnfinishedDailyCheckpointBlocksWeekly(t *testing.T) {
 	a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun("2026-W48"))
 	a.ov = nil
 	finishReportLedger(a, "2026-W48")
-	writeAppCheckpointMeta(t, a.c.St.Dir, "2026-12-03", curate.DailyStageS2)
-	seedDailyBackoff(a, "2026-12-03", 1, now.Add(time.Hour))
+	const day = "2026-12-03"
+	seedValidCompletedDailyRun(a, day, time.Date(2026, 12, 4, 4, 0, 0, 0, time.UTC))
+	a.c.St.S.Reruns = append(a.c.St.S.Reruns, day+"@"+schema.DailyPrompt)
+	writeAppCheckpointMeta(t, a.c.St.Dir, day, curate.DailyStageS6)
+	seedDailyBackoff(a, day, 1, now.Add(time.Hour))
 	calls := capturePasses(a)
 	a.tick(context.Background())
 	for _, call := range *calls {
@@ -285,13 +371,17 @@ func TestWeeklyFailureBackoffDoesNotStarveRerunQueue(t *testing.T) {
 	a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun("2026-W48"))
 	a.ov = nil
 	finishReportLedger(a, "2026-W48")
+	cp := &curate.WeeklyCheckpoint{Version: 1, Week: "2026-W48"}
+	if err := curate.SaveWeeklyCheckpoint(a.c.St.Dir, cp); err != nil {
+		t.Fatal(err)
+	}
 	seedWeekDailyRuns(t, a, "2026-W49", "")
 	days, _ := curate.WeekDays("2026-W49")
 	day := days[1]
 	if _, err := a.c.QueueRerun(day, day, now.Format("2006-01-02"), false); err != nil {
 		t.Fatal(err)
 	}
-	seedDailyBackoff(a, triedKey("weekly", "2026-W49"), 1, now.Add(time.Hour))
+	seedDailyBackoff(a, triedKey("weekly", "2026-W48"), 1, now.Add(time.Hour))
 	calls := capturePasses(a)
 	a.tick(context.Background())
 	if len(*calls) != 1 || (*calls)[0] != "daily "+day {
@@ -300,13 +390,13 @@ func TestWeeklyFailureBackoffDoesNotStarveRerunQueue(t *testing.T) {
 }
 
 func TestTwoWeekCatchupRunsThroughTickOrder(t *testing.T) {
-	now := time.Date(2027, 1, 4, 6, 0, 0, 0, time.UTC)
+	now := time.Date(2027, 1, 11, 6, 0, 0, 0, time.UTC)
 	a, pid, _ := overviewApp(t)
 	h := &notifyHub{}
 	a.hubAPI = h
 	a.hubLoc = time.UTC
 	a.c.Now = func() time.Time { return now }
-	a.c.Cfg.DailyAt, a.c.Cfg.WeeklyAt = "", "05:30"
+	a.c.Cfg.DailyAt, a.c.Cfg.WeeklyAt = "", "23:59"
 	a.c.Cfg.FastMinutes = 0
 	a.c.Cfg.BackfillDays = 0
 	a.c.Cfg.RerunRange = ""
@@ -323,6 +413,12 @@ func TestTwoWeekCatchupRunsThroughTickOrder(t *testing.T) {
 		calls = append(calls, kind+" "+period)
 		switch kind {
 		case "weekly":
+			if period == "2026-W53" {
+				led := loadLedger(a.c.St.Dir)
+				if led.Week != "2026-W52" || !led.Pushed || len(h.sent) != 1 {
+					t.Fatalf("W53 started before W52 report: ledger=%+v reports=%d", led, len(h.sent))
+				}
+			}
 			a.c.St.Lock()
 			a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun(period))
 			a.c.St.Unlock()
@@ -373,9 +469,7 @@ func TestForceRerunMissingDayBlocksWeekly(t *testing.T) {
 	days, _ := curate.WeekDays("2026-W48")
 	skip := days[3]
 	seedWeekDailyRuns(t, a, "2026-W48", skip)
-	a.c.St.Lock()
-	a.c.St.S.ForceReruns = append(a.c.St.S.ForceReruns, skip)
-	a.c.St.Unlock()
+	writeQueuedRerun(t, a, skip, now.Format("2006-01-02"), true)
 	calls := capturePasses(a)
 	a.tick(context.Background())
 	for _, call := range *calls {
