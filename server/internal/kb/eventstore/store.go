@@ -1,4 +1,8 @@
-package db
+// Package eventstore persists knowledge-base durable source events and consumer
+// retain checkpoints in PostgreSQL over the domain-neutral db.Executor seam.
+//
+//persona:layer application
+package eventstore
 
 import (
 	"context"
@@ -8,13 +12,72 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
+
+// Store owns PostgreSQL persistence for kb_source_events and
+// kb_event_checkpoints without expanding *db.DB.
+type Store struct {
+	exec db.Executor
+}
+
+// New builds a Store over any db.Executor implementation.
+func New(exec db.Executor) *Store {
+	return &Store{exec: exec}
+}
+
+// NewFromDB wraps database through db.NewExecutor so every statement and
+// transaction uses the guarded pool, role bulkheads, and manager writer-lease
+// fence.
+func NewFromDB(database *db.DB) *Store {
+	return New(db.NewExecutor(database))
+}
+
+// StoreOf returns raw when it already exposes a *Store or, when raw is a
+// non-nil *db.DB (or wraps one), adapts it via NewFromDB. Returns nil when raw
+// cannot provide a KB event store.
+func StoreOf(raw any) *Store {
+	if raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case *Store:
+		return v
+	case *db.DB:
+		if v == nil {
+			return nil
+		}
+		return NewFromDB(v)
+	case db.SQLHandle:
+		return New(v)
+	case *db.SQLHandle:
+		if v == nil {
+			return nil
+		}
+		return New(v)
+	}
+	if p, ok := raw.(interface{ KBEventStore() *Store }); ok {
+		return p.KBEventStore()
+	}
+	return nil
+}
+
+func (s *Store) executor() (db.Executor, error) {
+	if s == nil || s.exec == nil {
+		return nil, db.ErrNilExecutor
+	}
+	return s.exec, nil
+}
 
 // AppendKBDurableEvents mirrors committed file receipts at their original
 // positions. Repeated appends return the same identity without using another
 // position. A conflicting receipt is a storage error, never an overwrite.
-func (d *DB) AppendKBDurableEvents(ctx context.Context, stream kbwire.EventStreamID, events []kbwire.DurableEvent) error {
+func (s *Store) AppendKBDurableEvents(ctx context.Context, stream kbwire.EventStreamID, events []kbwire.DurableEvent) error {
+	exec, err := s.executor()
+	if err != nil {
+		return err
+	}
 	if stream == "" || len(events) > kbwire.SourceEventPageMost {
 		return errors.New("invalid source event batch")
 	}
@@ -61,7 +124,7 @@ func (d *DB) AppendKBDurableEvents(ctx context.Context, stream kbwire.EventStrea
 				AND source_revision=$6 AND source_epoch=$7 AND source_refs=$8::jsonb AND observed_at=$9
 				FROM kb_source_events WHERE stream_id=$1 AND position=$2`, args...)
 	}
-	return d.fencedWriteTx(ctx, "kb_source_events", func(ctx context.Context, tx pgx.Tx) error {
+	return db.FencedWriteTx(ctx, exec, "kb_source_events", func(ctx context.Context, tx pgx.Tx) error {
 		// Consume pairs in input order. On failure, drain the batch before
 		// rollback but preserve the first error, including its position.
 		br := tx.SendBatch(ctx, batch)
@@ -87,9 +150,13 @@ func (d *DB) AppendKBDurableEvents(ctx context.Context, stream kbwire.EventStrea
 
 // KBDurableEventFrontier finds the last contiguous mirrored receipt. It can
 // detect an interior hole as well as an unmirrored tail after a crash/restore.
-func (d *DB) KBDurableEventFrontier(ctx context.Context, stream kbwire.EventStreamID) (kbwire.EventPosition, error) {
+func (s *Store) KBDurableEventFrontier(ctx context.Context, stream kbwire.EventStreamID) (kbwire.EventPosition, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return 0, err
+	}
 	var position kbwire.EventPosition
-	err := d.pool.QueryRow(ctx, `SELECT COALESCE(
+	err = exec.QueryRow(ctx, `SELECT COALESCE(
 		(SELECT MIN(previous) FROM (
 		 SELECT position, LAG(position, 1, 0::bigint) OVER (ORDER BY position) AS previous
 		 FROM kb_source_events WHERE stream_id=$1
@@ -98,11 +165,17 @@ func (d *DB) KBDurableEventFrontier(ctx context.Context, stream kbwire.EventStre
 	return position, err
 }
 
-func (d *DB) KBDurableEventsAfter(ctx context.Context, stream kbwire.EventStreamID, after kbwire.EventPosition, limit int) ([]kbwire.DurableEvent, error) {
+// KBDurableEventsAfter reads one bounded page of durable source events strictly
+// after the given position, ordered by position.
+func (s *Store) KBDurableEventsAfter(ctx context.Context, stream kbwire.EventStreamID, after kbwire.EventPosition, limit int) ([]kbwire.DurableEvent, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	if stream == "" || after < 0 || limit <= 0 || limit > kbwire.SourceEventPageMost {
 		return nil, errors.New("invalid source event page")
 	}
-	rows, err := d.pool.Query(ctx, `SELECT position, event_id, kind, source_refs, observed_at
+	rows, err := exec.Query(ctx, `SELECT position, event_id, kind, source_refs, observed_at
 		FROM kb_source_events WHERE stream_id=$1 AND position>$2 ORDER BY position LIMIT $3`, stream, after, limit)
 	if err != nil {
 		return nil, err
@@ -125,12 +198,16 @@ func (d *DB) KBDurableEventsAfter(ctx context.Context, stream kbwire.EventStream
 
 // KBEventCheckpoint is the independent applied position of a consumer in
 // this stream. A consumer that has never acknowledged anything starts at zero.
-func (d *DB) KBEventCheckpoint(ctx context.Context, stream kbwire.EventStreamID, consumer kbwire.EventConsumer) (kbwire.EventPosition, error) {
+func (s *Store) KBEventCheckpoint(ctx context.Context, stream kbwire.EventStreamID, consumer kbwire.EventConsumer) (kbwire.EventPosition, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return 0, err
+	}
 	if stream == "" || strings.TrimSpace(string(consumer)) == "" {
 		return 0, errors.New("invalid source event consumer")
 	}
 	var position kbwire.EventPosition
-	err := d.pool.QueryRow(ctx, `SELECT position FROM kb_event_checkpoints WHERE stream_id=$1 AND consumer=$2`, stream, consumer).Scan(&position)
+	err = exec.QueryRow(ctx, `SELECT position FROM kb_event_checkpoints WHERE stream_id=$1 AND consumer=$2`, stream, consumer).Scan(&position)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, nil
 	}
@@ -140,11 +217,15 @@ func (d *DB) KBEventCheckpoint(ctx context.Context, stream kbwire.EventStreamID,
 // AdvanceKBEventCheckpoint acknowledges exactly the next settled event.
 // Duplicated or stale acknowledgements are harmless. A gap or an event that
 // has not been registered cannot advance the watermark, even across workers.
-func (d *DB) AdvanceKBEventCheckpoint(ctx context.Context, stream kbwire.EventStreamID, consumer kbwire.EventConsumer, position kbwire.EventPosition) error {
+func (s *Store) AdvanceKBEventCheckpoint(ctx context.Context, stream kbwire.EventStreamID, consumer kbwire.EventConsumer, position kbwire.EventPosition) error {
+	exec, err := s.executor()
+	if err != nil {
+		return err
+	}
 	if stream == "" || strings.TrimSpace(string(consumer)) == "" || position <= 0 {
 		return errors.New("invalid source event acknowledgement")
 	}
-	return d.fencedWriteTx(ctx, "kb_event_checkpoints", func(ctx context.Context, tx pgx.Tx) error {
+	return db.FencedWriteTx(ctx, exec, "kb_event_checkpoints", func(ctx context.Context, tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `INSERT INTO kb_event_checkpoints (stream_id,consumer,position) VALUES ($1,$2,0)
 			ON CONFLICT (stream_id,consumer) DO NOTHING`, stream, consumer); err != nil {
 			return err
