@@ -6,19 +6,15 @@
 # An interface no line here knows takes at most 10 methods and needs no line.
 # python3 scripts/ci/lower_baselines.py --only node-interface-width lowers the numbers and drops the line of an
 # interface that is gone. Nothing raises them.
-agentexec/modelpool.TerminalPort                  51
 agentexec/termhost/orcahost.Local                 24
 taskworkspace/local.Host                          21
 agentexec/termhost/orcahost.BridgeLocal           22
 machineops/local.BrowserHost                      19
-agentexec/modelpool.terminalInput                 15
 assistant.GateDeps                                18
 assistant.ProxyEnvDeps                            2 
 agentexec/claude.ReadyPort                        16
-agentexec/modelpool.terminalModes                 13
 agentexec/claude/desktop.DesktopModelsPort        14
 agentexec/cursor.AssistantBridgeHost              13
-agentexec/modelpool.terminalEffortDriver          13
 agentexec/modelswitch.ModelCommandPort            13
 agentexec/termhost.ClaudeSpeedDeps                13
 compactbeforeinput.Gate                           11
@@ -27,7 +23,6 @@ agentexec/claude.TakeoverWriterPort               11
 computerport.BrowserBridge                        11
 larkgateport.Gate                                 11
 computerport.CuaBridge                            10
-agentexec/modelpool.terminalHost                  9
 assistant.WarmProxy                               9
 machineops/local.CopyHost                         7
 agentexec/claude.ReadyProbe                       8
@@ -43,7 +38,6 @@ turnresume.GateDeps                               7
 workspace/gitops.Deps                             7
 agentexec/modelpool.AssistantValidationPort       6
 agentexec/modelpool.Worker                        6
-agentexec/modelpool.terminalQueue                 1
 agentexec/termhost/herdr.PaneSource               6
 checkpointrewind.Port                             5
 screenport.Media                                  6

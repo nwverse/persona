@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // An ask_user nobody answers becomes a to-do, and the owner's first decision on it goes back to the conversation that asked
@@ -39,7 +40,7 @@ func (s *Service) askExpiredResolution(ix proto.Interaction, r proto.Resolution)
 // ownQuestionExpired: the assistant's question ix ended unanswered because its card expired (askround.QuestionExpired
 // owns it; its history is read here).
 func (s *Service) ownQuestionExpired(ix proto.Interaction) bool {
-	if ix.ToolName != "ask_user" {
+	if !toolcaps.ForQuestion(ix.ToolName).Ask() {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), historyTimeout)

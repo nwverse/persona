@@ -197,6 +197,33 @@ fn line_matrix() -> Trials {
     trials
 }
 
+#[test]
+fn consecutive_edits_keep_independent_frontiers_and_merge_clean_paths() {
+    let mut edits = Vec::new();
+    let mut expected = 0;
+    for n in [1, 24, 3, 61, 5, 7, 1] {
+        // Different frontier widths in one MultiEdit. Equal ends, a repeated line
+        // and the final newline must not leak into the next replacement's counts.
+        edits.push(json!({"old_string":format!("same\n{}tail\n", "old\n".repeat(n)),
+                          "new_string":format!("same\n{}tail\n", "new\n".repeat(n))}));
+        expected += n;
+    }
+    let items = json!([
+        call("a", "MultiEdit", json!({"path":"/src/file","edits":edits})),
+        result("a", "ok"),
+        call(
+            "b",
+            "Edit",
+            json!({"path":"/src/./file", "old_string":"one\n", "new_string":"one\ntwo\n"})
+        ),
+        result("b", "ok")
+    ]);
+    assert_eq!(
+        summaries(&json!({"items":items}))["changes"],
+        json!([change("/src/file", expected + 1, expected, true)])
+    );
+}
+
 fn edit_matrix() -> Trials {
     let mut trials = vec![];
     for (raw, path) in [

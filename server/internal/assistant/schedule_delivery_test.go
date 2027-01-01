@@ -32,7 +32,7 @@ func TestTaskNewConversationDeliveryBoundary(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeHub().withMachine()
 			s := newTestService(t, f)
-			s.runRetry = time.Second
+			s.schedule().SchedState().RunRetry = time.Second
 			var sends atomic.Int32
 			f.answerNode(DeviceAssistantSend, func(string, json.RawMessage) (any, error) {
 				sends.Add(1)
@@ -47,7 +47,7 @@ func TestTaskNewConversationDeliveryBoundary(t *testing.T) {
 				if len(f.pushed()) != 1 {
 					t.Fatal("failed one-off did not notify the owner")
 				}
-				<-time.After(10 * s.runRetry)
+				<-time.After(10 * s.schedule().SchedState().RunRetry)
 				synctest.Wait()
 				want := int32(1)
 				if tc.retry {
@@ -64,7 +64,7 @@ func TestTaskNewConversationDeliveryBoundary(t *testing.T) {
 func TestTaskOwnConversationUncertainFailureNotifies(t *testing.T) {
 	f := newFakeHub().withMachine()
 	s := newTestService(t, f)
-	s.runRetry = time.Second
+	s.schedule().SchedState().RunRetry = time.Second
 	setTasks(s, schedule.Task{ID: "job", Prompt: "Check files", Repeat: schedule.RepeatOnce, At: time.Now().Add(-time.Minute)})
 	first, err := runNow(t, s, "job")
 	if err != nil {
@@ -96,7 +96,7 @@ func TestTaskOwnConversationUncertainFailureNotifies(t *testing.T) {
 		if len(f.pushed()) != before+1 {
 			t.Fatal("uncertain resume lost its failure notice")
 		}
-		<-time.After(10 * s.runRetry)
+		<-time.After(10 * s.schedule().SchedState().RunRetry)
 		synctest.Wait()
 		if sends.Load() != 1 {
 			t.Fatalf("uncertain resume was retried %d times", sends.Load())
@@ -107,7 +107,7 @@ func TestTaskOwnConversationUncertainFailureNotifies(t *testing.T) {
 func TestTaskUncertainManualRunCancelsPendingRetry(t *testing.T) {
 	f := newFakeHub().withMachine()
 	s := newTestService(t, f)
-	s.runRetry = time.Second
+	s.schedule().SchedState().RunRetry = time.Second
 	var sends atomic.Int32
 	f.answerNode(DeviceAssistantSend, func(string, json.RawMessage) (any, error) {
 		if sends.Add(1) == 1 {
@@ -121,11 +121,11 @@ func TestTaskUncertainManualRunCancelsPendingRetry(t *testing.T) {
 		if _, err := s.schedule().RunTask(task, task.At, time.Now(), false, false); err == nil {
 			t.Fatal("unsent request reported success")
 		}
-		<-time.After(s.runRetry / 2)
+		<-time.After(s.schedule().SchedState().RunRetry / 2)
 		if _, err := s.schedule().RunTask(task, task.At, time.Now(), true, false); err == nil {
 			t.Fatal("manual run with lost reply reported success")
 		}
-		<-time.After(10 * s.runRetry)
+		<-time.After(10 * s.schedule().SchedState().RunRetry)
 		synctest.Wait()
 		if sends.Load() != 2 {
 			t.Fatalf("earlier retry resent a manual run with uncertain delivery: %d sends", sends.Load())
@@ -139,7 +139,7 @@ func TestTaskPreparationFailureNotifiesAndRetries(t *testing.T) {
 			f := newFakeHub().withMachine()
 			st := newSettingsFaultStore()
 			s := newServiceOn(t, f, st)
-			s.runRetry = time.Second
+			s.schedule().SchedState().RunRetry = time.Second
 			if phase == "model snapshot" {
 				st.setFailRead(models.ModelRecordKey("task.job"))
 			} else {
@@ -156,7 +156,7 @@ func TestTaskPreparationFailureNotifiesAndRetries(t *testing.T) {
 				if len(f.pushed()) != 1 {
 					t.Fatal("preparation failure silently lost the one-off")
 				}
-				<-time.After(10 * s.runRetry)
+				<-time.After(10 * s.schedule().SchedState().RunRetry)
 				synctest.Wait()
 				_, runs := scheduleState(s)
 				if len(runs) != 2 || !runs[1].Retried || f.sent() != 0 {

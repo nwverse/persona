@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/permissionmodel/modelwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -31,6 +32,9 @@ type CallerContext struct {
 	supervisedTaskTrusted  bool
 	trustedSchedule        bool
 	ownerConversation      bool
+	provenance             modelwire.ContentProvenance
+	permissionPolicy       modelwire.Policy
+	hasPermissionPolicy    bool
 }
 
 // NewCallerContext starts a fail-closed CallerContext for policy and caller (machineID, sessionID).
@@ -84,6 +88,22 @@ func (c CallerContext) WithExternalDataTurn(v bool) CallerContext {
 	return c
 }
 
+// WithContentProvenance declares the content provenance of the turn explicitly. An explicit owner or trusted
+// provenance replaces the coarse whole-turn external-data taint flag; untrusted external provenance keeps the turn
+// under the untrusted external trigger ceiling.
+func (c CallerContext) WithContentProvenance(p modelwire.ContentProvenance) CallerContext {
+	c.provenance = p
+	return c
+}
+
+// WithPermissionPolicy attaches the canonical 3+1 policy in force so live tool gating can evaluate the Trigger Trust
+// Axis with the owner's actual policy instead of a default.
+func (c CallerContext) WithPermissionPolicy(p modelwire.Policy) CallerContext {
+	c.permissionPolicy = p
+	c.hasPermissionPolicy = true
+	return c
+}
+
 // WithRoles sets the verified internal session-chain role flags.
 func (c CallerContext) WithRoles(isMain, isDirectionLeader, isBackgroundSupervisor, supervisedTaskTrusted bool) CallerContext {
 	c.isMain = isMain
@@ -107,14 +127,17 @@ func (c CallerContext) WithOwnerConversation(v bool) CallerContext {
 
 // TrustDecision is the fail-closed outcome of EvaluateCaller.
 type TrustDecision struct {
-	policy      string
-	allowed     bool
-	role        assistantwire.AutonomousCallerRole
-	reason      string
-	originTaint string
-	machineID   string
-	sessionID   string
-	userSends   bool
+	policy              string
+	allowed             bool
+	role                assistantwire.AutonomousCallerRole
+	reason              string
+	originTaint         string
+	machineID           string
+	sessionID           string
+	userSends           bool
+	provenance          modelwire.ContentProvenance
+	permissionPolicy    modelwire.Policy
+	hasPermissionPolicy bool
 }
 
 // WithUserSends notes that the owner turned off the card of their own for each message sent as them
@@ -132,6 +155,9 @@ func (d TrustDecision) Allowed() bool {
 
 // OriginTaint returns the taint origin when a verified trusted role is operating under external-data taint.
 func (d TrustDecision) OriginTaint() string { return d.originTaint }
+
+// ContentProvenance returns the resolved content provenance of the turn.
+func (d TrustDecision) ContentProvenance() modelwire.ContentProvenance { return d.provenance }
 
 // AllowedForInternalLowRisk reports whether a verified trusted internal role under autonomous mode
 // may execute strictly low-risk internal/local/reversible actions while carrying external-data taint.
@@ -298,17 +324,19 @@ func TurnOriginPageHumanItems(page proto.TurnOriginPage, maxItems int) ([]proto.
 //     trusted role never outweighs one.
 func EvaluateCaller(c CallerContext) TrustDecision {
 	if !permissions.IsAutonomousOrchestration(c.policy) {
-		return TrustDecision{policy: c.policy, reason: "policy_not_autonomous", machineID: c.machineID, sessionID: c.sessionID}
+		return TrustDecision{
+			policy: c.policy, reason: "policy_not_autonomous", machineID: c.machineID, sessionID: c.sessionID,
+			provenance: resolveCallerProvenance(c), permissionPolicy: c.permissionPolicy, hasPermissionPolicy: c.hasPermissionPolicy,
+		}
 	}
 	return EvaluateCallerTrust(c)
 }
 func verifyCaller(c CallerContext) TrustDecision {
+	provenance := resolveCallerProvenance(c)
 	deny := func(reason string) TrustDecision {
 		return TrustDecision{
-			allowed:   false,
-			reason:    reason,
-			machineID: c.machineID,
-			sessionID: c.sessionID,
+			allowed: false, reason: reason, machineID: c.machineID, sessionID: c.sessionID,
+			provenance: provenance, permissionPolicy: c.permissionPolicy, hasPermissionPolicy: c.hasPermissionPolicy,
 		}
 	}
 
@@ -331,7 +359,7 @@ func verifyCaller(c CallerContext) TrustDecision {
 		return deny("external_origin_session")
 	}
 	taintReason := ""
-	if c.externalDataTurn {
+	if provenance == modelwire.ProvenanceUntrustedExternal {
 		taintReason = "external_data_turn"
 	}
 	var role assistantwire.AutonomousCallerRole
@@ -357,19 +385,30 @@ func verifyCaller(c CallerContext) TrustDecision {
 	}
 	if taintReason != "" {
 		return TrustDecision{
-			allowed:     false,
-			role:        role,
-			reason:      taintReason,
-			originTaint: taintReason,
-			machineID:   c.machineID,
-			sessionID:   c.sessionID,
+			allowed: false, role: role, reason: taintReason, originTaint: taintReason, machineID: c.machineID,
+			sessionID: c.sessionID, provenance: provenance, permissionPolicy: c.permissionPolicy,
+			hasPermissionPolicy: c.hasPermissionPolicy,
 		}
 	}
 	return TrustDecision{
-		allowed:   true,
-		role:      role,
-		reason:    allowReason,
-		machineID: c.machineID,
-		sessionID: c.sessionID,
+		allowed: true, role: role, reason: allowReason, machineID: c.machineID, sessionID: c.sessionID,
+		provenance: provenance, permissionPolicy: c.permissionPolicy, hasPermissionPolicy: c.hasPermissionPolicy,
+	}
+}
+
+// resolveCallerProvenance resolves the content provenance of a caller. Explicit provenance wins; an unknown value
+// fails closed to untrusted external; an unspecified value derives untrusted external from the legacy whole-turn
+// taint flag or an external, guest or watch origin, and owner otherwise.
+func resolveCallerProvenance(c CallerContext) modelwire.ContentProvenance {
+	switch c.provenance {
+	case modelwire.ProvenanceOwner, modelwire.ProvenanceTrusted, modelwire.ProvenanceUntrustedExternal:
+		return c.provenance
+	case modelwire.ProvenanceUnspecified:
+		if c.externalDataTurn || c.externalOrigin || c.externalWatchWake || c.guest {
+			return modelwire.ProvenanceUntrustedExternal
+		}
+		return modelwire.ProvenanceOwner
+	default:
+		return modelwire.ProvenanceUntrustedExternal
 	}
 }

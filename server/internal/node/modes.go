@@ -865,8 +865,8 @@ func (n *Node) bypassByRestart(ctx context.Context, e *modesEdit) (restarts, ans
 			return false, false, nil
 		}
 	}
-	if err := n.switching().QueueRestart(ctx, e.id, e.mode, errRestartProcessUnknown); err != nil {
-		if errors.Is(err, errRestartProcessUnknown) {
+	if err := n.switching().QueueRestart(ctx, e.id, e.mode, modelpool.ErrRestartProcessUnknown); err != nil {
+		if errors.Is(err, modelpool.ErrRestartProcessUnknown) {
 			if pane, paneErr := n.terminalRoutes().PaneFor(ctx, e.id); paneErr == nil && n.paneProcessStopped(ctx, e.id, pane) {
 				if answered, saveErr := n.saveForResume(ctx, e); saveErr != nil || answered {
 					return false, answered, saveErr

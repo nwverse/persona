@@ -6,7 +6,7 @@
 mod text;
 mod tools;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -29,7 +29,7 @@ struct Round {
 #[serde(transparent)]
 pub struct ItemId(String);
 
-#[derive(Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Debug, Deserialize, Eq, Hash, PartialEq)]
 #[serde(transparent)]
 struct ToolId(String);
 
@@ -276,13 +276,16 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
     if first.ts.is_none_or(|t| t == GO_ZERO) {
         facts.block(Lock::Unknown);
     }
-    let mut ids = BTreeSet::new();
-    let mut calls = BTreeMap::new();
+    // Keep settled IDs to reject reuse, but retain call details only until their result.
+    // Unpaired calls all apply the same lock and can only veto quiet evidence.
+    let mut ids = HashSet::with_capacity(items.len());
+    let mut seen_calls = HashSet::new();
+    let mut calls = HashMap::new();
     let mut reply = None;
     let mut promoted = None;
     let mut seq = 0;
     for (i, item) in items.iter().enumerate() {
-        if item.id.0.trim().is_empty() || !ids.insert(&item.id) || item.seq <= 0 || item.seq < seq {
+        if item.id.0.trim().is_empty() || !ids.insert(&item.id.0) || item.seq <= 0 || item.seq < seq {
             return Err("invalid round identity or order");
         }
         seq = item.seq;
@@ -307,15 +310,14 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
                     reply = None;
                 }
                 call.observe(&mut facts);
-                if calls.insert(item.tool_id()?, Some(call)).is_some() {
+                let id = item.tool_id()?;
+                if !seen_calls.insert(id) {
                     return Err("duplicate tool call");
                 }
+                calls.insert(id, call);
             }
             Kind::ToolResult => {
-                let call = calls
-                    .get_mut(item.tool_id()?)
-                    .and_then(Option::take)
-                    .ok_or("unpaired tool result")?;
+                let call = calls.remove(item.tool_id()?).ok_or("unpaired tool result")?;
                 facts.clean_finish = None;
                 call.settle(item, i, &mut facts);
             }
@@ -324,7 +326,7 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
             _ => (),
         }
     }
-    for call in calls.values().flatten() {
+    for call in calls.values() {
         call.unpaired(&mut facts);
     }
     let silent = facts

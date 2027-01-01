@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 const maxDisplayRunes = 1000
@@ -266,7 +267,7 @@ func PersonalAction(ix proto.Interaction) bool {
 	if ix.ToolName == proto.SecretHandoffTool || proto.SecretRunEnvInteraction(ix) {
 		return true
 	}
-	if ix.ToolName == "ask_user" {
+	if toolcaps.ForQuestion(ix.ToolName).Ask() {
 		var rights struct {
 			OwnerAction string `json:"owner_action"`
 		}

@@ -26,14 +26,25 @@ func Evaluate(req EvalRequest, policy Policy, registry *CapabilityRegistry) Eval
 		}
 		return earlyDeny(reason, "")
 	}
+	return evaluateDescriptor(desc, req, policy)
+}
+
+// evaluateDescriptor evaluates one validated or registered descriptor against req and policy. It is shared by
+// Evaluate and EvaluateTool so both entry points apply the same default-deny, trigger trust ceiling, provenance and
+// inherited-ceiling invariants.
+func evaluateDescriptor(desc ActionDescriptor, req EvalRequest, policy Policy) EvalResult {
 	if err := ValidateActionDescriptor(desc); err != nil {
 		return earlyDeny(ReasonDenyInvalidDescriptor, "")
 	}
 	if !validTriggerSource(req.Trigger.Source) {
 		return earlyDeny(ReasonDenyInvalidTrigger, "")
 	}
+	if !validContentProvenance(req.Trigger.Provenance) {
+		return earlyDeny(ReasonDenyInvalidProvenance, "")
+	}
+	effectiveSource := EffectiveTriggerSource(req.Trigger)
 	policyMutation := isPolicyMutation(desc)
-	if policyMutation && req.Trigger.Source != TriggerOwnerDirect {
+	if policyMutation && effectiveSource != TriggerOwnerDirect {
 		r := earlyDeny(ReasonDenyPolicyMutationTrigger, TrackCredentialsSovereignty)
 		r.RequiresAudit = true
 		return r
@@ -334,8 +345,27 @@ func evalCredentialTrack(sub CredentialSubDomain, pol CredentialDomainPolicy, ta
 }
 
 func triggerCeiling(req EvalRequest, tp TriggerPolicy, desc ActionDescriptor, target TargetInfo) (Outcome, ReasonCode, RuleID) {
+	baseOutcome, baseReason, baseRule := ceilingForSource(req, tp, desc, target, req.Trigger.Source, false)
+	if req.Trigger.Provenance == ProvenanceUnspecified {
+		return baseOutcome, baseReason, baseRule
+	}
+	// Explicit content provenance intersects the declared trigger source ceiling with the provenance ceiling:
+	// untrusted external provenance never loosens the declared source, and an external source is never loosened by
+	// owner or trusted provenance. Untrusted external provenance clamps allowlisted or full-delegation non-read
+	// actions to an explicit owner confirmation instead of silently allowing them.
+	untrustedOutcome, untrustedReason, untrustedRule := ceilingForSource(req, tp, desc, target, TriggerExternalUntrusted, true)
+	if EffectiveContentProvenance(req.Trigger) != ProvenanceUntrustedExternal {
+		return baseOutcome, baseReason, baseRule
+	}
+	if outcomeRank(untrustedOutcome) >= outcomeRank(baseOutcome) {
+		return untrustedOutcome, untrustedReason, untrustedRule
+	}
+	return baseOutcome, baseReason, baseRule
+}
+
+func ceilingForSource(req EvalRequest, tp TriggerPolicy, desc ActionDescriptor, target TargetInfo, source TriggerSource, clampUntrusted bool) (Outcome, ReasonCode, RuleID) {
 	readOnly := desc.SideEffect == SideEffectRead && desc.HighRiskKind == HighRiskNone
-	switch req.Trigger.Source {
+	switch source {
 	case TriggerOwnerDirect:
 		return OutcomeAllow, ReasonAllowOwnerDirect, ""
 	case TriggerAutomationRule:
@@ -370,11 +400,17 @@ func triggerCeiling(req EvalRequest, tp TriggerPolicy, desc ActionDescriptor, ta
 				return OutcomeAllow, ReasonAllowExternalReadOnly, ""
 			}
 			if matchesList(req.Action, tp.ExternalAllowedActions) {
+				if clampUntrusted {
+					return OutcomeConfirm, ReasonConfirmExternalUntrustedAction, ""
+				}
 				return OutcomeAllow, ReasonAllowExternalAllowlisted, ""
 			}
 			return OutcomeDeny, ReasonDenyExternalNotAllowlisted, ""
 		case ExternalFullDelegation:
-			return OutcomeAllow, ReasonAllowExternalFullDelegation, ""
+			if readOnly || !clampUntrusted {
+				return OutcomeAllow, ReasonAllowExternalFullDelegation, ""
+			}
+			return OutcomeConfirm, ReasonConfirmExternalUntrustedAction, ""
 		default:
 			return OutcomeDeny, ReasonDenyInvalidExternalTier, ""
 		}

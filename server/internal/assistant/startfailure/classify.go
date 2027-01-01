@@ -46,6 +46,9 @@ func Classify(o Observation) Fact {
 			f.kind, f.command = KindTerminalReview(), CommandCodex()
 			return f
 		}
+		if re.Code == assistantwire.CodeAssistantStartFailed && json.Unmarshal(re.Data, &data) == nil && data["reason"] == assistantwire.ReasonCodexHomeMismatch {
+			return codedFact(assistantwire.CodeCodexHomeMismatch, "", "")
+		}
 		return codedFact(re.Code, "", "")
 	}
 	var sessionText string
@@ -57,6 +60,9 @@ func Classify(o Observation) Fact {
 				f := codedFact(s.StartErrorCode, "", "")
 				f.kind, f.command = KindTerminalReview(), CommandCodex()
 				return f
+			}
+			if s.StartErrorCode == assistantwire.CodeAssistantStartFailed && s.StartErrorArgs["reason"] == assistantwire.ReasonCodexHomeMismatch {
+				return codedFact(assistantwire.CodeCodexHomeMismatch, "", "")
 			}
 			return codedFact(s.StartErrorCode, s.StartErrorArgs["where"], s.StartErrorArgs["kind"])
 		case s.StartError != "":
@@ -212,7 +218,7 @@ func codedFact(code, where, problem string) Fact {
 		proto.CodeCodexInvalidConfigModel, proto.CodeNodeOutdated, proto.CodeLauncherKindMissing, proto.CodeLauncherIncompatible, proto.CodeModelNotOffered,
 		"visitor_ownership_unavailable", "visitor_unsupported", "visitor_system_unsupported", "visitor_session_mismatch", "visitor_start_unconfirmed",
 		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive, "task_workspace_busy",
-		"backend_workspace_unsupported", "backend_workspace_start_refused", "codex_writable_symlink", proto.CodeCodexEffortTerminal:
+		"backend_workspace_unsupported", "backend_workspace_start_refused", "codex_writable_symlink", assistantwire.CodeCodexHomeMismatch, proto.CodeCodexEffortTerminal:
 		f.kind = KindRequestRejected()
 	default:
 		if strings.HasPrefix(code, "codex_takeover_") {

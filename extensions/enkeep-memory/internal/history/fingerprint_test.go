@@ -68,8 +68,8 @@ func TestFingerprintDayStableAndSensitive(t *testing.T) {
 
 func TestStableBucketAndNightBucket(t *testing.T) {
 	// Stable: same id always maps to the same bucket; distribution spreads a sample.
-	b1 := StableBucket("openwechat.synthpol", 7)
-	b2 := StableBucket("openwechat.synthpol", 7)
+	b1 := StableBucket("whatsapp.synthpol", 7)
+	b2 := StableBucket("whatsapp.synthpol", 7)
 	if b1 != b2 || b1 < 0 || b1 >= 7 {
 		t.Fatalf("stable bucket = %d/%d", b1, b2)
 	}

@@ -35,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // The interactions (docs/protocol/protocol.md "Interactions"): the cards the user answers on the phone — a hook's permission, question
@@ -117,7 +118,7 @@ func (s *Service) holdUnroutedInternalAgentCard(ix proto.Interaction, reason str
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if ix.ToolName != cardAskUser && !s.internalAgentReviewExpected(ctx, ix) {
+	if !toolcaps.ForQuestion(ix.ToolName).Ask() && !s.internalAgentReviewExpected(ctx, ix) {
 		return false
 	}
 	src := s.inputCardSource(ix, false)
@@ -1012,7 +1013,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 	by := cmpOr(endedByOf("", &r), db.EndedBy(ctx))
 	// A manager work card is answered in the manager, not by the stopped agent. Its local dismiss/defer choices remain
 	// valid, but an answer that would send text must be refused before the card is claimed and its answer is retried.
-	if ix, ok := s.pendingIx(id); ok && ix.ToolName == workCardTool && workResolutionSends(ix, r) {
+	if ix, ok := s.pendingIx(id); ok && toolcaps.ForQuestion(ix.ToolName).Work() && workResolutionSends(ix, r) {
 		if sess, found := s.decoratedSession(ix.MachineID, ix.SessionID); found && stoppedAgent(sess) {
 			return &rpc.Error{Code: "agent_stopped", Message: "the agent has stopped and cannot receive this answer"}
 		} else if _, code, broken := s.brokenModelSession(ix.MachineID, ix.SessionID); broken && !(code == proto.TurnErrorModelRoute && workResolutionIsContinue(ix, r)) {
@@ -1027,7 +1028,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		questionSourceFacts = q.sourceFacts
 	}
 	s.questions.mu.Unlock()
-	who := cardbook.NewAnswerer(by, expected.matches).On(approver).Knowing(questionSourceFacts).Standing(authorization != nil).Saving(durableQuestion)
+	who := cardbook.NewAnswerer(by, expected.matches).On(approver).Knowing(questionSourceFacts).Standing(authorization != nil).Saving(func(ix proto.Interaction) bool { return toolcaps.DurableQuestion(string(ix.Kind), ix.ToolName) })
 	if expected != nil {
 		who = who.Supervising(expected.supervisorDecision).Reviewing(expected.handed)
 	}
@@ -1082,7 +1083,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 	told := redacted(ix, r)
 	workCommitted := false
 	local, isLocal := got.Local(ctx)
-	if !isLocal && ix.ToolName == workCardTool && workResolutionSends(ix, r) {
+	if !isLocal && toolcaps.ForQuestion(ix.ToolName).Work() && workResolutionSends(ix, r) {
 		_, err := s.workAnswerCommit(ctx, id, r, func() error {
 			err := s.writeQuestionOutcome(ix, status, by, told)
 			workCommitted = err == nil
@@ -1125,7 +1126,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		}
 	} else if workCommitted {
 		s.fleet.cards.Saved(p, nil)
-	} else if durableQuestion(ix) {
+	} else if toolcaps.DurableQuestion(string(ix.Kind), ix.ToolName) {
 		if err := s.persistQuestion(p, ix, status, told); err != nil {
 			return err
 		}

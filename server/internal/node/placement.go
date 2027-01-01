@@ -639,7 +639,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 		}
 	}
 	for _, a := range cursorAgents {
-		id := n.cursorPaneSessionID(a, cursorBound[a.PaneID])
+		id := n.cursor.PaneSessionID(n.home, a, cursorBound[a.PaneID], n.cursorRecord)
 		if id == "" || liveTaken(m, id) {
 			id = otherSession(a)
 		}
