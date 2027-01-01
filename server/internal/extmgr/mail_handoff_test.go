@@ -204,7 +204,7 @@ func TestMailStandardHandoffPostgres(t *testing.T) {
 	start := func(m *Manager) {
 		writeMailBinHint(t, m)
 		startHostedMail(m)
-		opts := m.subscriptionOptions(subscriptions.NewDBStore(store))
+		opts := m.subscriptionOptions(subscriptions.NewDBStoreOf(store))
 		opts.Clock = clock
 		m.subs.Use(subscriptions.New(opts))
 	}
