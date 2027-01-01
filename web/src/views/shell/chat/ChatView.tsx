@@ -116,14 +116,16 @@ import { orcaChatRenamesSpace } from "../../../lib/host-abilities";
 import { homeSession, spaceLabel } from "../../../lib/space-name";
 import { REPIN_AT_BOTTOM, anchoredScroll, decideEmbeddedResizeSettle, followsAgain, isScrollbarPress, jumpLabel, leavesOnKey, leavesOnScrollbarDrag, leavesOnTouch, leavesOnWheel, followsAfterUnfold, TOUCH_INTENT, UNFOLD_PAUSE, type ScrollAnchor } from "../../../lib/disclosure";
 import {
-  EARLIER_REACH,
   canAutoLoadEarlier,
   canPinEndInLayout,
   clearAtQuery,
   createScrollWriterState,
   decideToEndStrategy,
+  earlierPrefetchReach,
+  postRewriteAutoEarlierGuard,
   SHORT_HOP_GLIDE_MAX_MS,
   SHORT_HOP_OFFSET_MAX_PX,
+  viewportUnderfilled,
   writeScrollTop,
   type ScrollMode,
 } from "../../../lib/chat-scroll-fsm";
@@ -964,6 +966,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const isFollowing = useCallback(() => atEnd.current && scrollMode.current === "following", []);
   const readingItems = useRef<() => readonly string[] | undefined>(undefined);
   const viewsDown = useRef<(block: string) => number | undefined>(() => undefined);
+  const viewsRowKey = useRef<Map<string, string>>(new Map());
   const onMainNewestItemsRequested = useCallback(() => {
     onNewestItemsRequested?.();
     warmMarkdown();
@@ -1011,6 +1014,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const requestFoldBackground = timelineEffective
     ? Boolean(adoptedPolicy?.foldClasses)
     : foldPolicyOn && foldSurface;
+  const scroller = useRef<HTMLDivElement>(null);
   const live = useTranscript(mid, sid, {
     starting: Boolean(launching), updatedAt: session?.updated_at, rev: session?.rev, clearFloorSeq: session?.clear_floor_seq,
     cache: cache ?? (mainCache ? { ...mainCache, main: true } : undefined), assistant,
@@ -1024,6 +1028,10 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     onNewestItemsRequested: isMain ? onMainNewestItemsRequested : onNewestItemsRequested, onFirstItemsRead, isFollowing,
     reading: () => readingItems.current?.(),
     viewsDown: useCallback((block: string) => viewsDown.current(block), []),
+    viewport: () => {
+      const el = scroller.current;
+      return el ? { contentHeight: el.scrollHeight, viewportHeight: el.clientHeight, viewUnit: el.clientHeight + earlierPrefetchReach(el.clientHeight) } : undefined;
+    },
   });
   const recoveryScope = useMemo<ChatRecoveryScope>(() => ({}), [mid, sid, shownManager, mainCache?.scope]);
   useLayoutEffect(() => {
@@ -1961,7 +1969,6 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
 
   // ── scrolling (lib/disclosure.ts "following the end"): the end stays in view until the reader scrolls away from it;
   // older pages landing above keep the view still ──
-  const scroller = useRef<HTMLDivElement>(null);
   // the element itself, for the effects that listen on it: once the session arrives the page's frame can change (a
   // terminal to switch to) and React then draws the chat in another element, so listeners left on the first one stop
   // following the end (an agent's page opened by its address did not keep its live text in view, #1309)
@@ -1975,10 +1982,20 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const widthBucket = useWidthBucket(scrollEl);
   const rowSwap = useRef<RowSwap>({});
   // A view here is its height and the reach where older turns load by themselves (`canAutoLoadEarlier`).
+  // Measure in content coordinates for both virtualized and flow rows, including grouped supervision rows whose
+  // wrapper has no `data-line="seg:<block>"` but is keyed by its group row.
   viewsDown.current = (block) => {
-    const el = scroller.current, line = `seg:${block}`;
-    const top = virtualRef.current ? virtualRef.current.offsetOfLine(line) : chatLineRow(el, line)?.getBoundingClientRect().top;
-    return el && top !== undefined ? top / (el.clientHeight + EARLIER_REACH) : undefined;
+    const el = scroller.current;
+    if (!el) return undefined;
+    const line = `seg:${block}`, key = viewsRowKey.current.get(block) ?? viewsRowKey.current.get(line) ?? line;
+    let top = virtualRef.current?.offsetOfLine(line) ?? virtualRef.current?.offsetOfLine(block) ?? virtualRef.current?.rangeOfKey(key)?.start;
+    if (top === undefined) {
+      const escaped = key.replace(/["\\]/g, "\\$&");
+      const row = el.querySelector<HTMLElement>(`[data-flow-row="${escaped}"],[data-virtual-key="${escaped}"]`);
+      if (row) top = (row.firstElementChild ?? row).getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop;
+    }
+    const height = el.clientHeight;
+    return top === undefined || height <= 0 ? undefined : top / (height + earlierPrefetchReach(height));
   };
   const semanticAnchor = useRef<SemanticAnchor | null>(null);
   const decisionScroll = useRef<DecisionScroll>(null);
@@ -2823,12 +2840,18 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   }, [holdLanding, landCarried, moveView, restoreReadingAnchor, setScrollTop, sessionKey, settleResizeAnchor]);
   const [topOverlayEl, setTopOverlayEl] = useState<HTMLDivElement | null>(null);
   const autoEarlierCountRef = useRef(0);
+  // The transcript cursor when the last automatic fill was requested. A cursor that moves older is progress; a
+  // repeated cursor is a stalled read that stays under the small #36511 cap.
+  const autoEarlierCursorRef = useRef("");
+  const autoEarlierHeightRef = useRef(0);
   // When the reader last scrolled by hand (a wheel, a finger, a key): only that re-arms the automatic earlier pages
   // below. The scroll that keeps the reader's place after a page lands is not the reader's (#36511).
   const readerScrolledAt = useRef(0);
   const [autoEarlierExhausted, setAutoEarlierExhausted] = useState(false);
   useEffect(() => {
     autoEarlierCountRef.current = 0;
+    autoEarlierCursorRef.current = "";
+    autoEarlierHeightRef.current = 0;
     setAutoEarlierExhausted(false);
   }, [sessionKey]);
   const [showCollapseEarlierPill, setShowCollapseEarlierPill] = useState(false);
@@ -3053,7 +3076,6 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   }, [follow, scrollEl, cancelNavigation, detached, setScrollTop, captureReadingAnchor]);
 
   const firstPagePaint = useRef<"waiting" | "deferred">(undefined);
-  const MAX_AUTO_EARLIER_FILLS = 4;
   const loadEarlierNearTop = (scrollingUp = false) => {
     const el = scroller.current;
     // A pending return starts at scrollTop 0. Let pageToReadingLine own paging until it lands or is cancelled.
@@ -3064,6 +3086,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
         mode: gliding.current ? "jumping_to_end" : anchor.current ? "disclosure_anchored" : scrollMode.current,
         detached,
         scrollTop: el.scrollTop,
+        clientHeight: el.clientHeight,
         hasMore: earlier.hasMore,
         loadingEarlier: earlier.loadingEarlier,
         loading: tr.loading,
@@ -3082,11 +3105,19 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     const nonScrollable = fitsViewport(el);
     if (scrollingUp) {
       autoEarlierCountRef.current = 0;
+      autoEarlierCursorRef.current = "";
+      autoEarlierHeightRef.current = 0;
       setAutoEarlierExhausted(false);
-    } else if (autoEarlierCountRef.current >= MAX_AUTO_EARLIER_FILLS) {
-      if (detachBackground) setAutoEarlierExhausted(true);
-      return;
     } else {
+      const cursor = `${tr.items[0]?.seq}|${earlier.stretches.length}|${earlier.stretches[0]?.items[0]?.seq}`;
+      const stalled = autoEarlierCountRef.current > 0 && (autoEarlierCursorRef.current === cursor || el.scrollHeight <= autoEarlierHeightRef.current);
+      const cap = viewportUnderfilled(el.scrollHeight, el.clientHeight) && !stalled ? 12 : 4;
+      if (autoEarlierCountRef.current >= cap) {
+        if (detachBackground) setAutoEarlierExhausted(true);
+        return;
+      }
+      autoEarlierCursorRef.current = cursor;
+      autoEarlierHeightRef.current = el.scrollHeight;
       autoEarlierCountRef.current += 1;
     }
     if (!atEnd.current && !jumping.current && scrollMode.current !== "landing_target" && !kept.current.place && !pendingTarget.current && nonScrollable) follow(true);
@@ -3132,7 +3163,11 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     // reader's place after an earlier page lands goes past `EARLIER_REACH` too, and re-armed them forever (#36511).
     const byReader = dragging.current || touchScrolling.current || Date.now() - readerScrolledAt.current < READER_SCROLL_MS;
     if (byReader && delta < 0) resizeWasAtEnd.current = false;
-    if (byReader && el.scrollTop >= EARLIER_REACH && autoEarlierCountRef.current > 0) autoEarlierCountRef.current = 0;
+    if (byReader && el.scrollTop >= earlierPrefetchReach(el.clientHeight) && autoEarlierCountRef.current > 0) {
+      autoEarlierCountRef.current = 0;
+      autoEarlierCursorRef.current = "";
+      autoEarlierHeightRef.current = 0;
+    }
     loadEarlierNearTop(byReader && delta < 0);
   };
 
@@ -4757,9 +4792,13 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
         timelineHasVisibleRows || shownPending.length > 0 || renderedOutbox.length > 0 || Boolean(bannerError);
       // With no page of the hub's before, this is the chat's first one: what it replaces is a saved copy, or nothing
       // when the main chat read it again the way it folds its rounds.
-      const guard = prevHistory.hub && replacementHasVisibleSurface;
+      const guard = postRewriteAutoEarlierGuard(Boolean(prevHistory.hub), earlier.hasMore, replacementHasVisibleSurface, height, el.clientHeight);
       suppressAutoEarlier.current = guard || !earlier.hasMore;
       rewriteGuardArmed.current = guard;
+      autoEarlierCountRef.current = 0;
+      autoEarlierCursorRef.current = "";
+      autoEarlierHeightRef.current = 0;
+      setAutoEarlierExhausted(false);
     }
 
     if (pendingCollapseScrollRef.current && collapsed) {
@@ -5621,7 +5660,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   useEffect(() => {
     const wasRewrite = rewriteGuardArmed.current;
     if (!wasRewrite && !detachBackground) return;
-    if (!wasRewrite && autoEarlierCountRef.current >= MAX_AUTO_EARLIER_FILLS) {
+    if (!wasRewrite && autoEarlierCountRef.current >= (viewportUnderfilled(scroller.current?.scrollHeight ?? 0, scroller.current?.clientHeight ?? 0) ? 12 : 4)) {
       if (!timelineHasVisibleRows && earlier.hasMore && !earlier.loadingEarlier && !tr.loading && !tr.replacing && !tr.error) {
         setAutoEarlierExhausted(true);
       }
@@ -5783,6 +5822,9 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     }
   };
   const pushLineRow = (key: string, line: ChatLine, node: ReactNode, extra?: Partial<VirtualTranscriptRow>) => {
+    viewsRowKey.current.set(key, line.id);
+    viewsRowKey.current.set(line.id, key);
+    for (const id of lineItemIds(line)) viewsRowKey.current.set(id, key);
     if (line.kind === "segment") {
       const identity = line.id;
       transcriptRows.push({
@@ -6717,10 +6759,15 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
               {earlier.host && <Suspense fallback={null}><EarlierStretches {...earlier.host} scroller={scrollEl} widthBucket={widthBucket} onRowSizeChange={onVirtualRowSize} holdRows={holdRows} /></Suspense>}
               <SessionAwaitingProvider mid={mid} sid={sid} steps={sessionSteps}>
                 {(() => {
+                  viewsRowKey.current.clear();
                   if (assistant) groupedAssistantLines.forEach((d) => {
                     if (d.kind === "chat") pushFailedRows(d.id, renderUndelivered);
                     if (d.kind === "background_group") {
-                      for (const l of d.lines) pushFailedRows(l.id, renderUndelivered);
+                      for (const l of d.lines) {
+                        viewsRowKey.current.set(l.id, d.id);
+                        for (const id of lineItemIds(l)) viewsRowKey.current.set(id, d.id);
+                        pushFailedRows(l.id, renderUndelivered);
+                      }
                       transcriptRows.push({
                         key: d.id,
                         kind: "background_group",
