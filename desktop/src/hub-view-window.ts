@@ -70,18 +70,24 @@ export function hubViewWindow(host: BaseWindow, view: WebContentsView): BrowserW
     flashFrame: (flag: boolean) => {
       if (flag) {
         if (isClosed()) return;
-        const current = hostFlashCounts.get(host) ?? 0;
-        if (current === 0) {
-          host.flashFrame(true);
-          if (isClosed()) {
-            if (!host.isDestroyed() && (hostFlashCounts.get(host) ?? 0) === 0) {
-              try { host.flashFrame(false); } catch { /* Best-effort rollback on synchronous teardown. */ }
-            }
-            return;
-          }
-        }
         flashCount++;
         hostFlashCounts.set(host, (hostFlashCounts.get(host) ?? 0) + 1);
+        try {
+          host.flashFrame(true);
+        } catch (error) {
+          if (flashCount > 0) {
+            flashCount--;
+            const after = Math.max(0, (hostFlashCounts.get(host) ?? 0) - 1);
+            if (after === 0) hostFlashCounts.delete(host);
+            else hostFlashCounts.set(host, after);
+          }
+          throw error;
+        }
+        if (isClosed() && flashCount > 0) {
+          const remaining = flashCount;
+          flashCount = 0;
+          releaseFlash(remaining, true);
+        }
         return;
       }
       if (flashCount === 0) return;

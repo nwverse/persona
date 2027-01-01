@@ -281,7 +281,7 @@ test("shared host flashFrame stays active across two Hub views until both ringer
     assert.equal(host.flashing, true);
 
     b.ringer.ring({ ...sampleRing, id: "call_b" });
-    assert.deepEqual(host.flashCalls, [true]);
+    assert.deepEqual(host.flashCalls, [true, true]);
     assert.equal(host.flashing, true);
     assert.equal(a.ringer.size, 1);
     assert.equal(b.ringer.size, 1);
@@ -290,26 +290,66 @@ test("shared host flashFrame stays active across two Hub views until both ringer
       a.ringer.stop("call_a");
       assert.equal(a.ringer.size, 0);
       assert.equal(b.ringer.size, 1);
-      assert.deepEqual(host.flashCalls, [true], "stopping Hub A must not cancel Hub B taskbar flash");
+      assert.deepEqual(host.flashCalls, [true, true], "stopping Hub A must not cancel Hub B taskbar flash");
       assert.equal(host.flashing, true);
 
       b.ringer.stop("call_b");
       assert.equal(b.ringer.size, 0);
-      assert.deepEqual(host.flashCalls, [true, false]);
+      assert.deepEqual(host.flashCalls, [true, true, false]);
       assert.equal(host.flashing, false);
     } else {
       b.ringer.stop("call_b");
       assert.equal(b.ringer.size, 0);
       assert.equal(a.ringer.size, 1);
-      assert.deepEqual(host.flashCalls, [true], "stopping Hub B must not cancel Hub A taskbar flash");
+      assert.deepEqual(host.flashCalls, [true, true], "stopping Hub B must not cancel Hub A taskbar flash");
       assert.equal(host.flashing, true);
 
       a.ringer.stop("call_a");
       assert.equal(a.ringer.size, 0);
-      assert.deepEqual(host.flashCalls, [true, false]);
+      assert.deepEqual(host.flashCalls, [true, true, false]);
       assert.equal(host.flashing, false);
     }
   }
+});
+
+test("new incoming call re-asserts host.flashFrame(true) after OS window focus clears prior flash", async t => {
+  const hubViewWindow = await loadHubViewWindow(t);
+  const host = new MockHost();
+  const winA = hubViewWindow(host as unknown as BaseWindow, new MockView(new MockWebContents()) as unknown as WebContentsView);
+  const winB = hubViewWindow(host as unknown as BaseWindow, new MockView(new MockWebContents()) as unknown as WebContentsView);
+  const a = createRingerForWindow(winA);
+  const b = createRingerForWindow(winB);
+
+  a.ringer.ring({ ...sampleRing, id: "call_a" });
+  assert.deepEqual(host.flashCalls, [true]);
+  assert.equal(host.flashing, true);
+
+  // Windows FlashWindowEx and Linux urgency hints clear native flashing when the host gains focus.
+  host.flashing = false;
+
+  // A subsequent incoming call on Hub B must re-trigger host.flashFrame(true) while Hub A's lease is still held.
+  b.ringer.ring({ ...sampleRing, id: "call_b" });
+  assert.deepEqual(host.flashCalls, [true, true]);
+  assert.equal(host.flashing, true);
+
+  // A second call on Hub A after another focus clear also re-triggers host.flashFrame(true).
+  host.flashing = false;
+  a.ringer.ring({ ...sampleRing, id: "call_a2" });
+  assert.deepEqual(host.flashCalls, [true, true, true]);
+  assert.equal(host.flashing, true);
+
+  // Stopping Hub A's calls must keep host flashing while Hub B is still ringing.
+  a.ringer.stopAll();
+  assert.equal(a.ringer.size, 0);
+  assert.equal(b.ringer.size, 1);
+  assert.deepEqual(host.flashCalls, [true, true, true]);
+  assert.equal(host.flashing, true);
+
+  // Stopping the last call on Hub B turns host flashing off once.
+  b.ringer.stop("call_b");
+  assert.equal(b.ringer.size, 0);
+  assert.deepEqual(host.flashCalls, [true, true, true, false]);
+  assert.equal(host.flashing, false);
 });
 
 test("multiple concurrent calls on a single Hub view keep host flashing until the last call stops", async t => {
@@ -322,23 +362,23 @@ test("multiple concurrent calls on a single Hub view keep host flashing until th
   ringer.ring({ ...sampleRing, id: "call_1" });
   ringer.ring({ ...sampleRing, id: "call_2" });
   assert.equal(ringer.size, 2);
-  assert.deepEqual(host.flashCalls, [true]);
+  assert.deepEqual(host.flashCalls, [true, true]);
   assert.equal(host.flashing, true);
 
   // Re-ringing one call while another call is active must not flicker flash off.
   ringer.ring({ ...sampleRing, id: "call_2", body: "Updated ring" });
   assert.equal(ringer.size, 2);
-  assert.deepEqual(host.flashCalls, [true]);
+  assert.deepEqual(host.flashCalls, [true, true, true]);
   assert.equal(host.flashing, true);
 
   ringer.stop("call_1");
   assert.equal(ringer.size, 1);
-  assert.deepEqual(host.flashCalls, [true]);
+  assert.deepEqual(host.flashCalls, [true, true, true]);
   assert.equal(host.flashing, true);
 
   ringer.stop("call_2");
   assert.equal(ringer.size, 0);
-  assert.deepEqual(host.flashCalls, [true, false]);
+  assert.deepEqual(host.flashCalls, [true, true, true, false]);
   assert.equal(host.flashing, false);
 });
 
@@ -360,19 +400,19 @@ test("destroying a ringing Hub view releases its remaining flash leases without 
     a.ringer.ring({ ...sampleRing, id: "call_a1" });
     a.ringer.ring({ ...sampleRing, id: "call_a2" });
     b.ringer.ring({ ...sampleRing, id: "call_b1" });
-    assert.deepEqual(host.flashCalls, [true]);
+    assert.deepEqual(host.flashCalls, [true, true, true]);
 
     if (mode === "destroy") winA.destroy();
     else wcA.destroyExternally();
 
     assert.equal(a.ringer.size, 0);
     assert.equal(b.ringer.size, 1);
-    assert.deepEqual(host.flashCalls, [true], `${mode}: destroying Hub A must keep Hub B flashing`);
+    assert.deepEqual(host.flashCalls, [true, true, true], `${mode}: destroying Hub A must keep Hub B flashing`);
     assert.equal(host.flashing, true);
 
     b.ringer.stop("call_b1");
     assert.equal(b.ringer.size, 0);
-    assert.deepEqual(host.flashCalls, [true, false], `${mode}: Hub A leases must not leak after teardown`);
+    assert.deepEqual(host.flashCalls, [true, true, true, false], `${mode}: Hub A leases must not leak after teardown`);
     assert.equal(host.flashing, false);
   }
 
@@ -413,6 +453,37 @@ test("destroying a ringing Hub view releases its remaining flash leases without 
   assert.equal(hostThrow.flashing, false);
 });
 
+test("out-of-order webContents.destroyed window releases host flash lease once finalize runs", async t => {
+  const hubViewWindow = await loadHubViewWindow(t);
+  const host = new MockHost();
+  const wc = new MockWebContents();
+  const win = hubViewWindow(host as unknown as BaseWindow, new MockView(wc) as unknown as WebContentsView);
+  const { ringer } = createRingerForWindow(win);
+  let closedCount = 0;
+  win.once("closed", () => { closedCount++; });
+
+  ringer.ring({ ...sampleRing, id: "call_window" });
+  assert.deepEqual(host.flashCalls, [true]);
+  assert.equal(host.flashing, true);
+
+  // Flip webContents.destroyed before the "destroyed" event fires; main.ts's isDestroyed() guard skips flashFrame(false).
+  wc.destroyed = true;
+  assert.equal(win.isDestroyed(), true);
+  ringer.stop("call_window");
+  assert.equal(ringer.size, 0);
+  assert.deepEqual(host.flashCalls, [true]);
+  assert.equal(host.flashing, true);
+  assert.equal(closedCount, 0);
+
+  // Once the "destroyed" event fires, finalize() releases the remaining lease and clears host flash once.
+  wc.emit("destroyed");
+  assert.equal(closedCount, 1);
+  assert.deepEqual(host.flashCalls, [true, false]);
+  assert.equal(host.flashing, false);
+  assert.equal(host.listenerCount("closed"), 0);
+  assert.equal(wc.listenerCount("destroyed"), 0);
+});
+
 test("duplicate stops, post-teardown calls, destroyed host, rollback, re-entrancy, and separate hosts stay isolated", async t => {
   const hubViewWindow = await loadHubViewWindow(t);
 
@@ -429,18 +500,18 @@ test("duplicate stops, post-teardown calls, destroyed host, rollback, re-entranc
   winA.flashFrame(true);
   winA.flashFrame(false);
   winA.flashFrame(false);
-  assert.deepEqual(host.flashCalls, [true], "extra false on A must not release B's lease");
+  assert.deepEqual(host.flashCalls, [true, true], "extra false on A must not release B's lease");
 
   winB.flashFrame(false);
   winB.flashFrame(false);
-  assert.deepEqual(host.flashCalls, [true, false]);
+  assert.deepEqual(host.flashCalls, [true, true, false]);
   assert.equal(host.flashing, false);
 
   // 2. Post-teardown calls on a destroyed view are no-ops.
   winA.destroy();
   assert.doesNotThrow(() => winA.flashFrame(true));
   assert.doesNotThrow(() => winA.flashFrame(false));
-  assert.deepEqual(host.flashCalls, [true, false]);
+  assert.deepEqual(host.flashCalls, [true, true, false]);
 
   // 3. Separate BaseWindow hosts keep independent flash counts.
   const hostOther = new MockHost();
@@ -454,7 +525,7 @@ test("duplicate stops, post-teardown calls, destroyed host, rollback, re-entranc
 
   // 4. Closing the host skips native flashFrame(false) and later calls are no-ops.
   host.closeExternally();
-  assert.deepEqual(host.flashCalls, [true, false, true]);
+  assert.deepEqual(host.flashCalls, [true, true, false, true]);
   assert.doesNotThrow(() => winB.flashFrame(true));
   assert.doesNotThrow(() => winB.flashFrame(false));
 
@@ -463,9 +534,11 @@ test("duplicate stops, post-teardown calls, destroyed host, rollback, re-entranc
   assert.doesNotThrow(() => deadWin.flashFrame(true));
   assert.doesNotThrow(() => deadWin.flashFrame(false));
 
-  // 6. Error rollback when host.flashFrame(true) or showInactive() throws, and recovery when host.flashFrame(false) throws.
+  // 6. Error rollback when host.flashFrame(true) throws (idle and while another view holds a lease) or showInactive() throws,
+  // and recovery when host.flashFrame(false) throws.
   const hostErr = new MockHost();
   const winErr = hubViewWindow(hostErr as unknown as BaseWindow, new MockView(new MockWebContents()) as unknown as WebContentsView);
+  const winErrPeer = hubViewWindow(hostErr as unknown as BaseWindow, new MockView(new MockWebContents()) as unknown as WebContentsView);
   const ringerErr = createRingerForWindow(winErr);
   hostErr.throwOnFlashTrue = true;
   assert.doesNotThrow(() => ringerErr.ringer.ring({ ...sampleRing, id: "call_err" }));
@@ -473,12 +546,24 @@ test("duplicate stops, post-teardown calls, destroyed host, rollback, re-entranc
   assert.equal(ringerErr.closedNotifications, 1);
   assert.deepEqual(hostErr.flashCalls, []);
 
+  // Throwing on flashFrame(true) while a peer view holds a lease rolls back only the failed view's lease.
   hostErr.throwOnFlashTrue = false;
+  winErrPeer.flashFrame(true);
+  assert.deepEqual(hostErr.flashCalls, [true]);
+  hostErr.throwOnFlashTrue = true;
+  assert.doesNotThrow(() => ringerErr.ringer.ring({ ...sampleRing, id: "call_err_active" }));
+  assert.equal(ringerErr.ringer.size, 0);
+  assert.equal(ringerErr.closedNotifications, 2);
+  hostErr.throwOnFlashTrue = false;
+  winErrPeer.flashFrame(false);
+  assert.deepEqual(hostErr.flashCalls, [true, false]);
+  assert.equal(hostErr.flashing, false);
+
   const ringerShowErr = createRingerForWindow(winErr, { throwShowInactive: true });
   assert.doesNotThrow(() => ringerShowErr.ringer.ring({ ...sampleRing, id: "call_show_err" }));
   assert.equal(ringerShowErr.ringer.size, 0);
   assert.equal(ringerShowErr.closedNotifications, 1);
-  assert.deepEqual(hostErr.flashCalls, [true, false]);
+  assert.deepEqual(hostErr.flashCalls, [true, false, true, false]);
   assert.equal(hostErr.flashing, false);
 
   winErr.flashFrame(true);
@@ -488,9 +573,9 @@ test("duplicate stops, post-teardown calls, destroyed host, rollback, re-entranc
   winErr.flashFrame(false);
   winErr.flashFrame(true);
   winErr.flashFrame(false);
-  assert.deepEqual(hostErr.flashCalls, [true, false, true, true, false]);
+  assert.deepEqual(hostErr.flashCalls, [true, false, true, false, true, true, false]);
 
-  // 7. Re-entrant view teardown inside host.flashFrame(true) rolls back host flash cleanly.
+  // 7. Re-entrant teardown and sibling lease acquire/release inside host.flashFrame(true) stay balanced.
   const hostReenter = new MockHost();
   const wcReenter = new MockWebContents();
   const winReenter = hubViewWindow(hostReenter as unknown as BaseWindow, new MockView(wcReenter) as unknown as WebContentsView);
@@ -500,6 +585,38 @@ test("duplicate stops, post-teardown calls, destroyed host, rollback, re-entranc
   winReenter.flashFrame(true);
   assert.deepEqual(hostReenter.flashCalls, [true, false]);
   assert.equal(hostReenter.flashing, false);
+
+  // Re-entrant view destruction without "destroyed" event yet still rolls back the lease before returning.
+  const hostFlagFlip = new MockHost();
+  const wcFlagFlip = new MockWebContents();
+  const winFlagFlip = hubViewWindow(hostFlagFlip as unknown as BaseWindow, new MockView(wcFlagFlip) as unknown as WebContentsView);
+  hostFlagFlip.onFlashFrame = flag => {
+    if (flag) wcFlagFlip.destroyed = true;
+  };
+  winFlagFlip.flashFrame(true);
+  assert.deepEqual(hostFlagFlip.flashCalls, [true, false]);
+  assert.equal(hostFlagFlip.flashing, false);
+  wcFlagFlip.emit("destroyed");
+  assert.deepEqual(hostFlagFlip.flashCalls, [true, false]);
+
+  // Re-entrant sibling acquire+release during winA.flashFrame(true) must not turn off winA's lease.
+  const hostSibling = new MockHost();
+  const winSibA = hubViewWindow(hostSibling as unknown as BaseWindow, new MockView(new MockWebContents()) as unknown as WebContentsView);
+  const winSibB = hubViewWindow(hostSibling as unknown as BaseWindow, new MockView(new MockWebContents()) as unknown as WebContentsView);
+  let reentered = false;
+  hostSibling.onFlashFrame = flag => {
+    if (flag && !reentered) {
+      reentered = true;
+      winSibB.flashFrame(true);
+      winSibB.flashFrame(false);
+    }
+  };
+  winSibA.flashFrame(true);
+  assert.deepEqual(hostSibling.flashCalls, [true, true]);
+  assert.equal(hostSibling.flashing, true);
+  winSibA.flashFrame(false);
+  assert.deepEqual(hostSibling.flashCalls, [true, true, false]);
+  assert.equal(hostSibling.flashing, false);
 });
 
 test("seeded multi-view flashFrame and teardown interleavings match reference lease model", async t => {
@@ -509,8 +626,10 @@ test("seeded multi-view flashFrame and teardown interleavings match reference le
   let destroyWhileOtherActive = 0;
   let destroyLastActive = 0;
   let duplicateFalseWhileOtherActive = 0;
-  let throwOnTrueInjected = 0;
+  let throwOnTrueIdleInjected = 0;
+  let throwOnTrueActiveInjected = 0;
   let throwOnFalseInjected = 0;
+  let reflashAfterFocusClear = 0;
   let hostCloseWhileFlashing = 0;
   let host2ActiveDuringHost1Transitions = 0;
 
@@ -538,25 +657,25 @@ test("seeded multi-view flashFrame and teardown interleavings match reference le
     let host2Leases = 0;
     const totalLeases = () => leases[0]! + leases[1]! + leases[2]!;
 
-    for (let step = 0; step < 28; step++) {
+    for (let step = 0; step < 30; step++) {
       const prevCalls = expectedCalls.length;
-      const action = next(20);
+      const action = next(21);
       if (action < 7) {
-        // flashFrame(true) on a view of host1 (with occasional native throw).
+        // flashFrame(true) on a view of host1 (with occasional native throw on both idle and active hosts).
         const idx = next(3);
         const fail = next(8) === 0;
         host1.throwOnFlashTrue = fail;
-        const willCallHost = alive[idx]! && host1Alive && totalLeases() === 0;
+        const willCallHost = alive[idx]! && host1Alive;
         if (willCallHost && fail) {
-          throwOnTrueInjected++;
+          if (totalLeases() === 0) throwOnTrueIdleInjected++;
+          else throwOnTrueActiveInjected++;
           assert.throws(() => views[idx]!.win.flashFrame(true), /flashFrame\(true\) failed/);
         } else {
           views[idx]!.win.flashFrame(true);
           if (alive[idx]! && host1Alive) {
-            if (totalLeases() === 0) {
-              expectedCalls.push(true);
-              expectedFlashing = true;
-            }
+            if (totalLeases() > 0 && !expectedFlashing) reflashAfterFocusClear++;
+            expectedCalls.push(true);
+            expectedFlashing = true;
             leases[idx]! += 1;
             const activeViews = leases.filter(n => n > 0).length;
             if (activeViews >= 2) multiViewOverlap++;
@@ -619,6 +738,12 @@ test("seeded multi-view flashFrame and teardown interleavings match reference le
           }
           host1.closeExternally();
         }
+      } else if (action === 18) {
+        // Simulate OS window focus clearing the native flash while leases remain active.
+        if (host1Alive && expectedFlashing) {
+          host1.flashing = false;
+          expectedFlashing = false;
+        }
       } else {
         // Exercise isolated host2 concurrently.
         if (next(2) === 0) {
@@ -675,8 +800,10 @@ test("seeded multi-view flashFrame and teardown interleavings match reference le
   assert.ok(destroyWhileOtherActive > 0, "seeded model must exercise destroying a ringing view while another still flashes");
   assert.ok(destroyLastActive > 0, "seeded model must exercise destroying the last ringing view on a live host");
   assert.ok(duplicateFalseWhileOtherActive > 0, "seeded model must exercise duplicate false while another view flashes");
-  assert.ok(throwOnTrueInjected > 0, "seeded model must exercise flashFrame(true) throw rollback");
+  assert.ok(throwOnTrueIdleInjected > 0, "seeded model must exercise flashFrame(true) throw rollback on idle host");
+  assert.ok(throwOnTrueActiveInjected > 0, "seeded model must exercise flashFrame(true) throw rollback while active");
   assert.ok(throwOnFalseInjected > 0, "seeded model must exercise flashFrame(false) throw recovery");
+  assert.ok(reflashAfterFocusClear > 0, "seeded model must exercise re-flashing after OS focus clears flash");
   assert.ok(hostCloseWhileFlashing > 0, "seeded model must exercise host close while flashing");
   assert.ok(host2ActiveDuringHost1Transitions > 0, "seeded model must exercise concurrent isolated hosts");
 });
