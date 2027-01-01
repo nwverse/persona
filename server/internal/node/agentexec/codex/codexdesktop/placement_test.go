@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"pgregory.net/rapid"
 )
@@ -64,8 +65,8 @@ func TestFolderIndexMatchesTrailingSlashAndUncleanedPaths(t *testing.T) {
 	if got := idx.Place(dirty); got != 1 {
 		t.Fatalf("FolderIndex.Place(%q) = %d, want 1", dirty, got)
 	}
-	if got := FolderKey(""); got != "" {
-		t.Fatalf("FolderKey(\"\") = %q, want empty", got)
+	if got := localpath.FolderKey(""); got != "" {
+		t.Fatalf("localpath.FolderKey(\"\") = %q, want empty", got)
 	}
 }
 

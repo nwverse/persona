@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	desktopws "github.com/nwverse/persona/server/internal/node/taskworkspace/desktop"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -75,7 +76,7 @@ func (n *Node) newCodexAppChat(ctx context.Context, p runtimeStartParams, nameHi
 	home := n.codexHome()
 	projectID, err := codexdesktop.ParseProjectID(home, p.DesktopProjectID,
 		func(h string) string { return canonicalCodexHome(h, "") },
-		func(h, id string) string { return codexDesktopProjectID(h, id) },
+		desktopws.ProjectID,
 		func(h string) (codexdesktop.ProjectSnapshot, error) {
 			return codexDesktopProjectSnapshot(h)
 		})

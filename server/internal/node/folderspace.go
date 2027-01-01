@@ -5,7 +5,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhierarchy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -117,5 +117,5 @@ func placeInFolders(list []proto.Session, workspaces []folderWorkspace, def stri
 		ws = append(ws, codexhierarchy.NewFolderWorkspace(w.kind, w.space))
 	}
 	codexhierarchy.PlaceInFolders(list, ws, def, projectSpace, dirSpace, codexAppKind,
-		physical, rowDir, spaceFolder, codexdesktop.FolderKey, orcahost.StandsForFolder)
+		physical, rowDir, spaceFolder, localpath.FolderKey, orcahost.StandsForFolder)
 }

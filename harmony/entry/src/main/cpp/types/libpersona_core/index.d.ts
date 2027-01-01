@@ -21,6 +21,7 @@ export interface PersonaCoreNative {
   coreProjectTriage(input: string): string;
   coreProjectSidebarChats(input: string): string;
   coreProjectSessionSearch(input: string): string;
+  coreProjectChatSearch(input: string): string;
   coreProjectInbox(input: string): string;
   coreProjectAnswer(input: string): string;
   coreDisplayAnswer(label: string): string;

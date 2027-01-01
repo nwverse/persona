@@ -3,7 +3,6 @@ package channelimages
 import (
 	"context"
 	"errors"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,7 +16,7 @@ import (
 var (
 	errSensitivePath = errors.New("image path is in a credential or configuration location")
 	errSymlink       = errors.New("symbolic links are not allowed for answer images")
-	errFeishuType    = errors.New("not a PNG, JPEG, WebP or GIF")
+	errImageType     = errors.New("not a PNG, JPEG, WebP or GIF")
 )
 
 // ReadStrict reads a local answer image strictly inside r's directory with no symbolic links
@@ -68,9 +67,9 @@ func (r Root) ReadStrict(path string, check func([]byte) error, fit func([]byte)
 	if err := rejectSymlinkComponents(realRoot, rel); err != nil {
 		return channel.Blob{}, err
 	}
-	mime, ok := feishuImageMIME(data)
+	mime, ok := answerImageMIME(data)
 	if !ok {
-		return channel.Blob{}, errFeishuType
+		return channel.Blob{}, errImageType
 	}
 	if len(data) <= channel.ImageMost {
 		if check == nil {
@@ -88,7 +87,7 @@ func (r Root) ReadStrict(path string, check func([]byte) error, fit func([]byte)
 	if err != nil {
 		return channel.Blob{}, err
 	}
-	mime, ok = feishuImageMIME(img.Data)
+	mime, ok = answerImageMIME(img.Data)
 	if !ok || len(img.Data) > channel.ImageMost {
 		return channel.Blob{}, errTooLarge
 	}
@@ -159,9 +158,9 @@ func rejectSymlinkComponents(realRoot, rel string) error {
 	return nil
 }
 
-// feishuImageMIME returns the MIME type detected from magic bytes when it is one of the formats
-// both remoteimage decodes and Feishu's im/v1/images API accepts: PNG, JPEG, WebP or GIF.
-func feishuImageMIME(data []byte) (string, bool) {
+// answerImageMIME returns the MIME type detected from magic bytes when it is one of the formats
+// supported by the channel image decoder: PNG, JPEG, WebP or GIF.
+func answerImageMIME(data []byte) (string, bool) {
 	mime, _, ok := botcard.DetectImageMIME(data)
 	if !ok {
 		return "", false
@@ -174,9 +173,7 @@ func feishuImageMIME(data []byte) (string, bool) {
 	}
 }
 
-// AnswerImagePort is the constructor-built read-only port promoted through larkHost so the Lark
-// module can resolve Feishu answer images (public http(s) URLs through remoteimage, and owner-DM
-// local files strictly inside the local assistant directory) without growing the assistant root.
+// AnswerImagePort resolves standalone Markdown images for channel replies.
 type AnswerImagePort struct {
 	localRoot func(ctx context.Context, machine string) Root
 	fetcher   *remoteimage.Fetcher
@@ -189,50 +186,30 @@ func NewAnswerImagePort(localRoot func(context.Context, string) Root, fetcher *r
 	return AnswerImagePort{localRoot: localRoot, fetcher: fetcher, get: get, logf: logf}
 }
 
-// CanSendLocalImage reports whether a conversation on machine running in sessionCwd (or starting
-// fresh there) can deliver local assistant-directory images on the owner's private Feishu DM.
-func (p AnswerImagePort) CanSendLocalImage(ctx context.Context, machine, sessionCwd string, isNew bool) bool {
-	if p.localRoot == nil {
+// The host decides whether the destination is private. Pushes and mirrors have no run.
+func (p AnswerImagePort) CanSendLocalImage(ctx context.Context, run *channel.Run, sessionCwd string, isNew bool) bool {
+	if run == nil || run.TargetKind == channel.TargetAgent || !channel.PrivateReply(run.Ext) || p.localRoot == nil {
 		return false
 	}
-	root := p.localRoot(ctx, machine)
+	root := p.localRoot(ctx, run.MachineID)
 	return root.Reads() && (isNew || root.IsDir(sessionCwd))
 }
 
-// ResolveAnswerImage loads one standalone Markdown block image for a Feishu card. Public http(s)
-// URLs go through remoteimage (open internet only, decoded and fitted within channel.ImageMost).
-// Local paths are read only when allowLocal is true (owner DM on a local machine), strictly inside
-// the assistant directory with symlinks and credential paths rejected.
-func (p AnswerImagePort) ResolveAnswerImage(ctx context.Context, machine string, allowLocal bool, address string) (channel.Blob, bool) {
+func (p AnswerImagePort) ResolveAnswerImage(ctx context.Context, id string, run *channel.Run, address string) (channel.Blob, bool) {
 	logf := p.logf
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
 	if IsLocal(address) {
-		if !allowLocal || p.localRoot == nil {
+		if !p.CanSendLocalImage(ctx, run, "", true) {
 			return channel.Blob{}, false
 		}
-		root := p.localRoot(ctx, machine)
-		var check func([]byte) error
-		var fit func([]byte) (*remoteimage.Image, error)
-		if p.fetcher != nil {
-			check = func(data []byte) error { return p.fetcher.Check(ctx, data) }
-			fit = func(data []byte) (*remoteimage.Image, error) { return p.fetcher.Fit(ctx, data, channel.ImageMost) }
-		}
-		blob, err := root.ReadStrict(address, check, fit)
-		if err != nil {
-			logf("channels: %s: local answer image skipped: %v", channel.Feishu, err)
-			return channel.Blob{}, false
-		}
-		return blob, true
-	}
-	u, err := url.Parse(address)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") {
-		return channel.Blob{}, false
+		root := p.localRoot(ctx, run.MachineID)
+		return localImage(ctx, id, root, address, p.fetcher, logf, true)
 	}
 	get := p.get
 	if get == nil && p.fetcher != nil {
 		get = p.fetcher.Get
 	}
-	return fetch(ctx, channel.Feishu, address, get, logf)
+	return fetch(ctx, id, address, get, logf)
 }

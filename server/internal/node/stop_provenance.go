@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -187,7 +188,7 @@ func (n *Node) supervisorResumeAllowed(id, mode, launcher string) error {
 // resume_failed: stopped by Persona's own step, which the assistant may try again, never unknown (#11441). Nothing
 // when the resume went (err nil) or the Agent runs after all.
 func (n *Node) noteResumeFailed(id string, err error) {
-	if err == nil || !sessionexec.StartFailedForSure(err) {
+	if err == nil || !taskworkspace.StartFailedForSure(err) {
 		return // an uncertain start may still bring it up: a second resume must not start it twice (unknown, #8214)
 	}
 	if _, live := n.agent(id); live {

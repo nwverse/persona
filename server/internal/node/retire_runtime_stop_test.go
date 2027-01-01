@@ -159,3 +159,19 @@ func TestSessionStopExternalRuntimeSessions(t *testing.T) {
 		}
 	})
 }
+
+func TestRuntimeLaunchSourceRouteReturnsNilForKnownDisconnectedSession(t *testing.T) {
+	n := &Node{runtimes: newRuntimeRegistry()}
+	const sessionID = "opencode-ses-known-away"
+	n.runtimes.known[sessionID] = knownSession{runtime: opencodeRuntimeID, label: "OpenCode"}
+
+	rt, known, runtimeID := (runtimeLaunchSource{n}).Route(sessionID)
+	if rt != nil || !known || !runtimeID {
+		t.Fatalf("Route = (%T, %v, %v), want nil interface, known and runtime ID", rt, known, runtimeID)
+	}
+
+	rt, known, runtimeID = (runtimeLaunchSource{n}).Route("0d000000-0000-4000-8000-00000000000a")
+	if rt != nil || known || runtimeID {
+		t.Fatalf("ordinary terminal Route = (%T, %v, %v), want nil, unknown and non-runtime", rt, known, runtimeID)
+	}
+}
