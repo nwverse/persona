@@ -330,6 +330,7 @@
   "plan_covered_waiting": "已创建",
   "plan_overlap_suspected_title": "这项工作可能已由「{title}」处理",
   "plan_overlap_suspected_untitled": "这项工作可能已由现有任务处理",
+  "plan_overlap_cannot_start": "此任务无法单独启动。请打开原任务查看。",
   "plan_overlap_will_skip": "将跳过",
   "plan_overlap_will_start": "将单独启动",
   "plan_overlap_start_anyway": "仍要启动",

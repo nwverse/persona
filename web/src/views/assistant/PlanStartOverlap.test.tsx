@@ -109,6 +109,39 @@ describe("plan start overlap notice", () => {
     expect(dismissPlan).toHaveBeenCalledWith(plan);
   });
 
+  it("keeps a hard 409 visible without offering either separate start action", async () => {
+    const plan: TaskPlan = { id: "single", state: "open", conversation: "main",
+      tasks: [{ title: "Follow up", prompt: "Check", machine: "box", cwd: "project" }] };
+    startPlan.mockRejectedValueOnce(new ApiError(409, "Review", {
+      code: "plan_overlap", conflicts: [{ task_index: 0, certainty: "suspected", todo_id: "original", hard_identity: true }],
+    }));
+    await act(async () => { root.render(<PlanCard plan={plan} />); });
+    await flush();
+    await act(async () => { host.querySelector<HTMLButtonElement>('[data-testid="plan-primary"]')!.click(); });
+    await flush();
+    expect(host.textContent).toContain(t("assistant-tasks.plan_overlap_cannot_start"));
+    expect(host.textContent).not.toContain(t("assistant-tasks.plan_overlap_start_anyway"));
+    expect(host.querySelector("[data-plan-overlap-open]")).not.toBeNull();
+    expect(startPlan).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips a hard identity while allowing a separate start for another row", async () => {
+    const plan: TaskPlan = { id: "mixed", state: "open", conversation: "main",
+      tasks: ["First", "Second"].map(title => ({ title, prompt: "Check", machine: "box", cwd: "project" })),
+      start: { reason: "owner_step", overlaps: [
+        { task_index: 0, certainty: "suspected", hard_identity: true, todo_id: todoID("original") },
+        { task_index: 1, certainty: "suspected", todo_id: todoID("another") },
+      ] } };
+    await act(async () => { root.render(<PlanCard plan={plan} />); });
+    await flush();
+    expect(host.querySelector('[data-plan-overlap-toggle="0"]')).toBeNull();
+    await act(async () => { host.querySelector<HTMLButtonElement>('[data-plan-overlap-toggle="1"]')!.click(); });
+    await flush();
+    await act(async () => { host.querySelector<HTMLButtonElement>('[data-testid="plan-primary"]')!.click(); });
+    await flush();
+    expect(startPlan.mock.calls[0]?.[4]).toEqual({ skipIndices: [0], allowOverlapIndices: [1] });
+  });
+
   it("collapses confirmed overlap in a 3-task plan and sends skip_indices for only that item", async () => {
     const t0: PlanTask = { title: "Fix 7 SSTD bugs", prompt: "Fix 7", machine: "box", cwd: "/code/app" };
     const t1: PlanTask = { title: "Fix SSTD-007 & 010", prompt: "Fix 007", machine: "box", cwd: "/code/app" };

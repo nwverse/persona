@@ -65,6 +65,14 @@
         "ja": { "stringUnit": { "state": "translated", "value": "別タスクとして開始" } }
       }
     },
+    "Cannot start separately [Plan Card]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "This task can’t start separately. Open the existing task to review it." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "此任务无法单独启动。请打开原任务查看。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "このタスクは個別に開始できません。元のタスクを開いて確認してください。" } }
+      }
+    },
     "Start anyway [Plan Card]": {
       "extractionState": "manual",
       "localizations": {

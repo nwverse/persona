@@ -61,11 +61,8 @@ type planOverlapConflictsError struct {
 }
 
 func (e *planOverlapConflictsError) Error() string {
-	if len(e.conflicts) == 0 {
-		return "plan overlaps existing work"
-	}
-	if e.conflicts[0].err != nil {
-		return e.conflicts[0].err.Error()
+	if err := e.Unwrap(); err != nil {
+		return err.Error()
 	}
 	return "plan overlaps existing work"
 }
@@ -78,10 +75,9 @@ func (e *planOverlapConflictsError) Unwrap() error {
 }
 
 type planOverlapMatch struct {
-	overlap      assistantwire.PlanTaskOverlap
-	extraTodos   []wireids.TodoID
-	hardIdentity bool
-	todo         Todo
+	overlap    assistantwire.PlanTaskOverlap
+	extraTodos []wireids.TodoID
+	todo       Todo
 }
 
 func (s *Service) planOverlapTodoURL(ctx context.Context, id string) string {
@@ -226,15 +222,15 @@ func (s *Service) overlapCandidateTodos(ctx context.Context) []Todo {
 func (s *Service) makeOverlapMatch(ctx context.Context, taskIndex int, certainty assistantwire.PlanOverlapCertainty, hardIdentity bool, todo Todo) *planOverlapMatch {
 	return &planOverlapMatch{
 		overlap: assistantwire.PlanTaskOverlap{
-			TaskIndex: taskIndex,
-			Certainty: certainty,
-			TodoID:    wireids.TodoID(todo.ID),
-			TodoTitle: strings.TrimSpace(todo.Title),
-			TodoURL:   s.planOverlapTodoURL(ctx, todo.ID),
-			TodoState: s.todoOverlapState(ctx, todo),
+			TaskIndex:    taskIndex,
+			Certainty:    certainty,
+			TodoID:       wireids.TodoID(todo.ID),
+			TodoTitle:    strings.TrimSpace(todo.Title),
+			TodoURL:      s.planOverlapTodoURL(ctx, todo.ID),
+			TodoState:    s.todoOverlapState(ctx, todo),
+			HardIdentity: hardIdentity,
 		},
-		hardIdentity: hardIdentity,
-		todo:         todo,
+		todo: todo,
 	}
 }
 
@@ -522,12 +518,13 @@ func (s *Service) refreshOpenPlanSuspectedOverlaps(ctx context.Context, conversa
 				var ov dispatchOverlap
 				if errors.As(err, &ov) && ov.todoID != "" {
 					suspected = append(suspected, assistantwire.PlanTaskOverlap{
-						TaskIndex: i,
-						Certainty: ov.certaintyOrDefault(),
-						TodoID:    wireids.TodoID(ov.todoID),
-						TodoTitle: strings.TrimSpace(ov.todoTitle),
-						TodoURL:   s.planOverlapTodoURL(ctx, ov.todoID),
-						TodoState: ov.todoState,
+						TaskIndex:    i,
+						Certainty:    ov.certaintyOrDefault(),
+						TodoID:       wireids.TodoID(ov.todoID),
+						TodoTitle:    strings.TrimSpace(ov.todoTitle),
+						TodoURL:      s.planOverlapTodoURL(ctx, ov.todoID),
+						TodoState:    ov.todoState,
+						HardIdentity: ov.hardIdentity,
 					})
 				}
 			}
@@ -552,12 +549,13 @@ func (s *Service) planConflictsToOverlaps(ctx context.Context, conflicts []planO
 			u = s.planOverlapTodoURL(ctx, string(c.todo))
 		}
 		out = append(out, assistantwire.PlanTaskOverlap{
-			TaskIndex: c.taskIndex,
-			Certainty: c.certainty,
-			TodoID:    c.todo,
-			TodoTitle: strings.TrimSpace(c.todoTitle),
-			TodoURL:   u,
-			TodoState: c.todoState,
+			TaskIndex:    c.taskIndex,
+			Certainty:    c.certainty,
+			TodoID:       c.todo,
+			TodoTitle:    strings.TrimSpace(c.todoTitle),
+			TodoURL:      u,
+			TodoState:    c.todoState,
+			HardIdentity: c.hardIdentity,
 		})
 	}
 	return dispatchmatch.SortedOverlaps(out)
@@ -610,7 +608,7 @@ func (s *Service) overlapErrorForMatch(ctx context.Context, caller string, task 
 		err = dispatchmatch.ExistingTodoEntryError(todo.ID, todo.Title, "matches this request", target, canSend, todo.DoneAt != nil)
 	}
 	return dispatchOverlap{error: err, todoID: todo.ID, todoTitle: todo.Title, taskIndex: match.overlap.TaskIndex,
-		certainty: match.overlap.Certainty, todoState: match.overlap.TodoState, hardIdentity: match.hardIdentity}
+		certainty: match.overlap.Certainty, todoState: match.overlap.TodoState, hardIdentity: match.overlap.HardIdentity}
 }
 
 func appendDistinctFrom(task *PlanTask, todoID, reason string) {
@@ -671,7 +669,7 @@ func (s *Service) resolvePlanStartOverlaps(ctx context.Context, p *TaskPlan, fro
 				todoTitle:    m.overlap.TodoTitle,
 				todoURL:      m.overlap.TodoURL,
 				todoState:    m.overlap.TodoState,
-				hardIdentity: m.hardIdentity,
+				hardIdentity: m.overlap.HardIdentity,
 				err:          s.overlapErrorForMatch(ctx, p.Conversation, p.Tasks[i], m),
 			})
 		}

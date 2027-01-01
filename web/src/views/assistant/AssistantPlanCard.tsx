@@ -156,6 +156,7 @@ function parseApiOverlapConflicts(raw: unknown): PlanTaskOverlap[] {
     out.push({
       task_index: taskIndex,
       certainty,
+      ...(rec.hard_identity === true ? { hard_identity: true } : {}),
       ...(rawTodoId ? { todo_id: todoID(rawTodoId) } : {}),
       ...(typeof rec.todo_title === "string" && rec.todo_title.trim() ? { todo_title: rec.todo_title.trim() } : {}),
       ...(typeof rec.todo_url === "string" && safeTodoUrl(rec.todo_url) ? { todo_url: safeTodoUrl(rec.todo_url) } : {}),
@@ -281,7 +282,8 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
   }
   if (runtimeConflicts.planId === plan.id) {
     for (const ov of runtimeConflicts.items) {
-      if (!overlapsByIndex.has(ov.task_index)) overlapsByIndex.set(ov.task_index, ov);
+      const current = overlapsByIndex.get(ov.task_index);
+      if (!current || (ov.hard_identity && current.certainty !== "confirmed")) overlapsByIndex.set(ov.task_index, ov);
     }
   }
   const activeOverrides = overrideStart.planId === plan.id ? overrideStart.map : {};
@@ -292,7 +294,7 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
     const certainty = certParsed === "confirmed" ? "confirmed" : ov ? "suspected" : undefined;
     const isConfirmedCovered = Boolean(task.skipped || task.covered_by || certainty === "confirmed");
     const suspected = !isConfirmedCovered && certainty === "suspected" ? ov : undefined;
-    const isPreSkipped = Boolean(suspected && !(activeOverrides[i] ?? activeDraft?.editedIndices.has(i)));
+    const isPreSkipped = Boolean(suspected && (suspected.hard_identity || !(activeOverrides[i] ?? activeDraft?.editedIndices.has(i))));
     const willStart = !alreadyStarted && !isConfirmedCovered && !isPreSkipped;
     return { ov, certainty, alreadyStarted, isConfirmedCovered, suspected, isPreSkipped, willStart };
   });
@@ -302,9 +304,9 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
   const allowOverlapIndices: number[] = [];
   classifications.forEach((c, i) => {
     if (c.willStart) activeIndicesSet.add(i);
-    if (c.isConfirmedCovered || c.alreadyStarted) coveredIndicesSet.add(i);
+    if (c.isConfirmedCovered || c.alreadyStarted || c.suspected?.hard_identity) coveredIndicesSet.add(i);
     if (!plan.tasks[i]!.skipped && (c.certainty === "confirmed" || c.isPreSkipped)) skipIndices.push(i);
-    if (c.suspected && activeOverrides[i]) allowOverlapIndices.push(i);
+    if (c.suspected && c.willStart && activeOverrides[i]) allowOverlapIndices.push(i);
   });
   const onDismiss = () => run(() => dismissPlan(plan));
   const dismissLabel = partial
@@ -312,7 +314,7 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
     : t("assistant-tasks.plan_dismiss");
   const startCount = activeIndicesSet.size;
   const hasAnySkipped = startCount < plan.tasks.length;
-  const singleSuspected = plan.tasks.length === 1 && startCount === 0 && Boolean(classifications[0]?.suspected);
+  const singleSuspected = plan.tasks.length === 1 && startCount === 0 && Boolean(classifications[0]?.suspected && !classifications[0].suspected.hard_identity);
   const startOptions = skipIndices.length > 0 || allowOverlapIndices.length > 0
     ? { ...(skipIndices.length > 0 ? { skipIndices } : {}), ...(allowOverlapIndices.length > 0 ? { allowOverlapIndices } : {}) }
     : undefined;
@@ -564,7 +566,7 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
         const susId = sus ? String(sus.todo_id ?? "").trim() : "";
         const susUrl = sus ? safeTodoUrl(sus.todo_url) : "";
         const susTitle = sus?.todo_title?.trim() ?? "";
-        const susMsg = susTitle
+        const susMsg = sus?.hard_identity ? t("assistant-tasks.plan_overlap_cannot_start") : susTitle
           ? t("assistant-tasks.plan_overlap_suspected_title", { title: susTitle })
           : t("assistant-tasks.plan_overlap_suspected_untitled");
         return (
@@ -617,18 +619,20 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
                       {t("assistant-tasks.plan_overlap_open")}
                     </button>
                   )}
-                  <button
-                    type="button"
-                    data-plan-overlap-toggle={i}
-                    disabled={busy}
-                    onClick={() => setOverrideStart((prev) => ({
-                      planId: plan.id,
-                      map: { ...(prev.planId === plan.id ? prev.map : {}), [i]: c.isPreSkipped },
-                    }))}
-                    className="whitespace-nowrap rounded-full bg-surface/90 px-2.5 py-0.5 font-semibold text-orange shadow-hairline hover:bg-surface disabled:opacity-50"
-                  >
-                    {c.isPreSkipped ? t("assistant-tasks.plan_overlap_start_anyway") : t("assistant-tasks.plan_overlap_skip_task")}
-                  </button>
+                  {!sus.hard_identity && (
+                    <button
+                      type="button"
+                      data-plan-overlap-toggle={i}
+                      disabled={busy}
+                      onClick={() => setOverrideStart((prev) => ({
+                        planId: plan.id,
+                        map: { ...(prev.planId === plan.id ? prev.map : {}), [i]: c.isPreSkipped },
+                      }))}
+                      className="whitespace-nowrap rounded-full bg-surface/90 px-2.5 py-0.5 font-semibold text-orange shadow-hairline hover:bg-surface disabled:opacity-50"
+                    >
+                      {c.isPreSkipped ? t("assistant-tasks.plan_overlap_start_anyway") : t("assistant-tasks.plan_overlap_skip_task")}
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -764,7 +768,7 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
               setWorkspaceChoice({});
               setUltraChoice({});
               setDraft({ key: draftKey, edits, editedIndices: editedSet });
-            } else void startWith(edits, editOptions);
+            } else if (finalSkip.length < plan.tasks.length) void startWith(edits, editOptions);
           }}
         />
       </Suspense>}

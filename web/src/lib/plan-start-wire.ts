@@ -106,6 +106,11 @@ export interface PlanTaskOverlap {
   todo_url?: string;
   /** Current semantic state of the existing to-do. */
   todo_state?: PlanOverlapTodoState;
+  /**
+   * True when the hub forbids a separate start for this match. A suspected match with this flag must stay skipped,
+   * with the original task accessible. Absence preserves ordinary overlap behavior.
+   */
+  hard_identity?: boolean;
 }
 
 /**

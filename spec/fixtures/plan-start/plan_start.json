@@ -77,6 +77,27 @@
       }
     },
     {
+      "name": "only the second suspected match allows a separate start",
+      "expected": {
+        "start": {
+          "reason": "owner_step",
+          "overlaps": [
+            {
+              "task_index": 0,
+              "certainty": "suspected",
+              "todo_id": "todo_research",
+              "hard_identity": true
+            },
+            {
+              "task_index": 1,
+              "certainty": "suspected",
+              "todo_id": "todo_followup"
+            }
+          ]
+        }
+      }
+    },
+    {
       "name": "open plan with needs_you and done overlap states and settled covered_by",
       "expected": {
         "start": {

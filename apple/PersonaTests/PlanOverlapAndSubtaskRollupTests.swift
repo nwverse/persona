@@ -228,6 +228,24 @@ struct PlanOverlapAndSubtaskRollupTests {
         #expect(toasts.last?.style == .success)
     }
 
+    @Test func hardOverlapStaysVisibleWithoutSeparateStart() {
+        let task = PlanTask(title: "Follow up", prompt: "Check", machine: "box", cwd: "project")
+        var hard = makeOverlap(index: 0)
+        hard.hardIdentity = true
+        let single = makeOverlapPlan(tasks: [task], overlaps: [makeOverlap(index: 0)])
+        let blocked = PlanOverlapResolution(plan: single, runtimeConflicts: [hard], overrides: [0: true], editedIndices: [0])
+        #expect(!blocked.singleSuspected)
+        #expect(blocked.settledIndices == [0])
+        #expect(PlanOverlapResolution(plan: single).settledIndices.isEmpty)
+        #expect(blocked.rows[0].suspected?.todoId == hard.todoId)
+        #expect(blocked.startCount == 0 && blocked.allowOverlapIndices.isEmpty)
+        #expect(blocked.skipIndices == [0] && !blocked.rows[0].confirmedCovered)
+        let mixed = makeOverlapPlan(tasks: [task, task], overlaps: [hard, makeOverlap(index: 1)])
+        let choice = PlanOverlapResolution(plan: mixed, overrides: [0: true, 1: true])
+        #expect(choice.settledIndices == [0])
+        #expect(choice.skipIndices == [0] && choice.allowOverlapIndices == [1] && choice.activeIndices == [1])
+    }
+
     @Test func overlapResolutionConfirmedSkipsOnlyUnskippedRows() {
         let tasks = [
             PlanTask(title: "Confirmed", prompt: "A", machine: "box", cwd: "/a"),

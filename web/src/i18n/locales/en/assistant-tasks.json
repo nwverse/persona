@@ -350,6 +350,7 @@
   "plan_covered_waiting": "Already created",
   "plan_overlap_suspected_title": "This work may already be covered by \"{title}\"",
   "plan_overlap_suspected_untitled": "This work may already be covered by an existing task",
+  "plan_overlap_cannot_start": "This task can’t start separately. Open the existing task to review it.",
   "plan_overlap_will_skip": "Will skip",
   "plan_overlap_will_start": "Will start separately",
   "plan_overlap_start_anyway": "Start anyway",

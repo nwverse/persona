@@ -141,6 +141,9 @@ type PlanTaskOverlap struct {
 	TodoURL string `json:"todo_url,omitempty"`
 	// Current semantic state of the existing to-do.
 	TodoState PlanOverlapTodoState `json:"todo_state,omitempty"`
+	// True when the hub forbids a separate start for this match. A suspected match with this flag must stay skipped,
+	// with the original task accessible. Absence preserves ordinary overlap behavior.
+	HardIdentity bool `json:"hard_identity,omitempty"`
 }
 
 // PlanTaskCoveredBy: recorded coverage attribution stored on a settled PlanTask when skipped or auto-reconciled

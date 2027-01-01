@@ -158,14 +158,18 @@ public nonisolated struct PlanTaskOverlap: Codable, Hashable, Sendable {
     public var todoUrl: String?
     /// Current semantic state of the existing to-do.
     public var todoState: PlanOverlapTodoState?
+    /// True when the hub forbids a separate start for this match. A suspected match with this flag must stay skipped,
+    /// with the original task accessible. Absence preserves ordinary overlap behavior.
+    public var hardIdentity: Bool?
 
-    public init(taskIndex: Int = 0, certainty: PlanOverlapCertainty = .unknown(""), todoId: TodoID? = nil, todoTitle: String? = nil, todoUrl: String? = nil, todoState: PlanOverlapTodoState? = nil) {
+    public init(taskIndex: Int = 0, certainty: PlanOverlapCertainty = .unknown(""), todoId: TodoID? = nil, todoTitle: String? = nil, todoUrl: String? = nil, todoState: PlanOverlapTodoState? = nil, hardIdentity: Bool? = nil) {
         self.taskIndex = taskIndex
         self.certainty = certainty
         self.todoId = todoId
         self.todoTitle = todoTitle
         self.todoUrl = todoUrl
         self.todoState = todoState
+        self.hardIdentity = hardIdentity
     }
 
     enum CodingKeys: String, CodingKey {
@@ -175,6 +179,7 @@ public nonisolated struct PlanTaskOverlap: Codable, Hashable, Sendable {
         case todoTitle = "todo_title"
         case todoUrl = "todo_url"
         case todoState = "todo_state"
+        case hardIdentity = "hard_identity"
     }
 
     public init(from decoder: Decoder) throws {
@@ -185,6 +190,7 @@ public nonisolated struct PlanTaskOverlap: Codable, Hashable, Sendable {
         self.todoTitle = try? c.decodeIfPresent(String.self, forKey: .todoTitle)
         self.todoUrl = try? c.decodeIfPresent(String.self, forKey: .todoUrl)
         self.todoState = try? c.decodeIfPresent(PlanOverlapTodoState.self, forKey: .todoState)
+        self.hardIdentity = try? c.decodeIfPresent(Bool.self, forKey: .hardIdentity)
     }
 }
 

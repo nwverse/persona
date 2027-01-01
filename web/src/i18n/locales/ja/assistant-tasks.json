@@ -330,6 +330,7 @@
   "plan_covered_waiting": "作成済み",
   "plan_overlap_suspected_title": "この作業は「{title}」で既に対応されている可能性があります",
   "plan_overlap_suspected_untitled": "この作業は既存のタスクで既に対応されている可能性があります",
+  "plan_overlap_cannot_start": "このタスクは個別に開始できません。元のタスクを開いて確認してください。",
   "plan_overlap_will_skip": "スキップ予定",
   "plan_overlap_will_start": "別タスクとして開始",
   "plan_overlap_start_anyway": "このまま開始",
