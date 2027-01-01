@@ -94,9 +94,16 @@ type PersonaControlStatus struct {
 	// DiffSupported reports whether the helper can return an observation image for the frame tracker. PR1
 	// Persona Input carries no screen frames; the hub must not claim dirty-rect diffs for this backend.
 	DiffSupported bool `json:"diff_supported,omitempty"`
+	// Grounding is the visual grounding protocol version this node can serve ("persona_grounding_v1") when a
+	// VisionGrounder is configured; empty means visual grounding fallback is unavailable. Optional and additive.
+	Grounding string `json:"grounding,omitempty"`
 	// LastError is a short, non-secret reason the last control op was refused.
 	LastError PersonaControlError `json:"last_error,omitempty"`
 }
+
+// PersonaGroundingV1 is the visual grounding fallback protocol version reported in PersonaControlStatus.Grounding
+// and requested through PersonaControlRequest.Grounding. It is optional and additive: older nodes ignore it.
+const PersonaGroundingV1 = "persona_grounding_v1"
 
 // PersonaControlRequest is one first-party control operation sent through computer.call on the persona_native
 // backend. Every field is optional except Op; the node validates target app/pid/window, tree_revision, lease epoch and
@@ -133,6 +140,12 @@ type PersonaControlRequest struct {
 	// Diff asks the kernel to run the same frame-tracker dirty-rect pipeline as computer.call on the optional
 	// observation screenshot returned by the helper.
 	Diff bool `json:"diff,omitempty"`
+	// Grounding requests visual grounding fallback ("persona_grounding_v1") when semantic/AX target resolution
+	// fails with element_not_found. Empty disables the fallback; unknown versions fail closed on batch execution.
+	Grounding string `json:"grounding,omitempty"`
+	// Capture asks the helper to include a captured PNG/JPEG frame in the response image for visual grounding.
+	// Additive and optional; older helpers ignore it and return no image, which fails closed.
+	Capture bool `json:"capture,omitempty"`
 	// Reason is a non-secret human-readable reason for preempt/release, used in logs only.
 	Reason string `json:"reason,omitempty"`
 }
@@ -346,6 +359,8 @@ type ControlBatchStepReceipt struct {
 	LeaseEpoch   int64                  `json:"lease_epoch,omitempty"`
 	ResolvedRef  string                 `json:"resolved_ref,omitempty"`
 	RecoverUsed  bool                   `json:"recover_used,omitempty"`
+	// Grounding is the visual grounding protocol used to resolve this step's target ("persona_grounding_v1").
+	Grounding string `json:"grounding,omitempty"`
 }
 
 // ControlBatchReceipt is the structured result of one ControlBatch execution: per-step receipts plus the terminal
