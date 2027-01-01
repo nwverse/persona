@@ -51,7 +51,8 @@ import type {
   InteractionResolutionInfo
 } from '../core/DelegateDecisions';
 import {
-  outwardMessageChannel,
+  payloadExplicitlyRequiresReview,
+  payloadHasOutboundMessageIndicators,
   payloadOutboundReviewState,
   payloadRequiresReview,
   interactionOutwardCard as wireInteractionOutwardCard
@@ -890,53 +891,6 @@ function previewReplyDisplay(preview: Record<string, Object>): string {
   return Wire.text(preview, 'reply_to').trim();
 }
 
-function hasPresentValue(obj: Record<string, Object>, key: string): boolean {
-  if (!Object.keys(obj).includes(key)) return false;
-  const value = obj[key];
-  return value !== undefined && value !== null;
-}
-
-function hasOutboundMessageMetadata(data: Record<string, Object>): boolean {
-  if (hasPresentValue(data, 'editable_text') || hasPresentValue(data, 'editableText')) return true;
-  const senders = data['sender_options'];
-  const camelSenders = data['senderOptions'];
-  if ((Array.isArray(senders) && (senders as Object[]).length > 0) ||
-    (Array.isArray(camelSenders) && (camelSenders as Object[]).length > 0)) return true;
-  if ((Wire.text(data, 'default_sender') || Wire.text(data, 'defaultSender')).trim().length > 0) return true;
-  if ((Wire.text(data, 'draft_sha256') || Wire.text(data, 'draftSha256')).trim().length > 0) return true;
-  return hasPresentValue(data, 'lint_report') || hasPresentValue(data, 'lintReport');
-}
-
-/** Mirrors server Rule 1: a message indicator always wins over a declared non-message review state. */
-function hasOutboundMessageIndicators(request: Decision): boolean {
-  const root = rawRecord(request);
-  const interaction = Wire.object(root, 'interaction');
-  const data = Wire.object(root, 'data');
-  const nestedInteraction = Wire.object(data, 'interaction');
-  const containers = [root, interaction, data, nestedInteraction];
-  const records: Record<string, Object>[] = containers;
-  let hasGatedCommand = false;
-  let hasOutwardWrite = false;
-  for (let i = 0; i < containers.length; i++) {
-    const card = Wire.object(containers[i], 'card');
-    if (Object.keys(card).length > 0) records.push(card);
-  }
-  for (let i = 0; i < records.length; i++) {
-    const record = records[i];
-    if (hasPresentValue(record, 'message_preview') || hasPresentValue(record, 'messagePreview')) return true;
-    if (outwardMessageChannel(Wire.text(record, 'tool_name') || Wire.text(record, 'toolName'))) return true;
-    if (hasOutboundMessageMetadata(record)) return true;
-    if (hasPresentValue(record, 'gated_command')) hasGatedCommand = true;
-    const outwardWrite = record['outward_write'];
-    const camelOutwardWrite = record['outwardWrite'];
-    if (outwardWrite === true || outwardWrite === 'true' || outwardWrite === '1' ||
-      camelOutwardWrite === true || camelOutwardWrite === 'true' || camelOutwardWrite === '1') {
-      hasOutwardWrite = true;
-    }
-  }
-  return hasGatedCommand && hasOutwardWrite;
-}
-
 function missingOutboundPreviewReview(): OutboundBodyReview {
   return {
     body: '', subject: '', attachments: [],
@@ -955,8 +909,9 @@ export function interactionOutboundBodyReview(request: Decision): OutboundBodyRe
   const preview = Wire.object(data, 'message_preview');
   const editable = Wire.text(data, 'editable_text').trim();
   const hasEditable = editable.length > 0;
-  const declaredState = payloadOutboundReviewState(rawRecord(request));
-  const messageIndicators = hasOutboundMessageIndicators(request);
+  const raw = rawRecord(request);
+  const declaredState = payloadOutboundReviewState(raw);
+  const messageIndicators = hasPreview || payloadHasOutboundMessageIndicators(raw);
 
   const targetName = Wire.text(preview, 'target_name').trim();
   const targetId = Wire.text(preview, 'target_id').trim();
@@ -1039,6 +994,11 @@ export function interactionOutboundBodyBlocked(request: Decision, truncationRevi
 export function interactionSessionAllowance(request:Decision):boolean {
   const data=rawInteraction(request), agent=Wire.text(data,'agent');
   if (request.kind!=='permission' || ['secret_run','secret_handoff', PROPOSE_EXTERNAL_ACTIONS_TOOL].includes(Wire.text(data,'tool_name'))) return false;
+  const raw=rawRecord(request);
+  const outboundReviewState=payloadOutboundReviewState(raw);
+  if (outboundReviewState!=='' && outboundReviewState!=='message') return false;
+  if (outboundReviewState==='message' && payloadExplicitlyRequiresReview(raw)) return false;
+  if (outboundReviewState==='' && interactionOutwardCard(request) && !interactionOutboundBodyBlocked(request)) return false;
   if (interactionHasSenderOptions(request) || interactionHasEditableText(request) || interactionHasVoiceLintHardBlocks(request)) return false;
   if (Wire.has(data,'always_honored')) return Wire.bool(data,'always_honored');
   if (agent && agent!=='claude') return !!Wire.text(data,'always_label').trim();
