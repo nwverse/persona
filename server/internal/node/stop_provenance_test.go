@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident/listpush"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"pgregory.net/rapid"
@@ -212,7 +213,7 @@ func TestUnconfirmedAutomaticStopDoesNotGrantRecovery(t *testing.T) {
 	if err == nil {
 		t.Fatal("scripted Agent unexpectedly stopped")
 	}
-	if code, _ := refusalOf(t, err); code != notStopped {
+	if code, _ := refusalOf(t, err); code != termflow.NotStopped {
 		t.Fatalf("unexpected stop failure: %v", err)
 	}
 	if n.stopCause(sidA) != proto.StopUnknown {
@@ -352,7 +353,7 @@ func TestGuardedResumeRejectsStaleRowsAndPermissionOverrides(t *testing.T) {
 		n.state.Stopped(sidA, proto.StopIdle)
 		cached := proto.Session{SessionID: sidA, Agent: "claude", Host: proto.EngineHerdr, Status: proto.StatusOffline,
 			Capabilities: &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: n.stopCause(sidA)}}
-		if err := n.close(t.Context(), sidA); err != nil {
+		if err := n.stops().Close(t.Context(), sidA, proto.StopUser, nil); err != nil {
 			t.Fatal(err)
 		}
 		f.reset()
@@ -393,7 +394,7 @@ func TestClosingStoppedTerminalsRecordsUserIntent(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "exit":
-				if err := n.exitAgent(t.Context(), sidA); err != nil {
+				if err := n.stops().Exit(t.Context(), sidA); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -672,7 +673,7 @@ func TestFailedUserCloseKeepsRecordedCause(t *testing.T) {
 	c, stop := newCloseCauseNode(t, noCause, proto.StopIdle)
 	defer stop()
 	c.answer = func() error { return &rpc.Error{Code: "busy", Message: "not now"} }
-	if closed, _, err := c.closeRuntimeWithCauseToken(t.Context(), c.h, closeCauseID, proto.StopUser); closed || rpcCode(err) != "busy" {
+	if closed, _, err := c.closeRuntimeWithCauseToken(t.Context(), c.h, closeCauseID, proto.StopUser); closed || runtimeextras.RPCCode(err) != "busy" {
 		t.Fatalf("close = %v, %v; want the plugin's refusal", closed, err)
 	}
 	if conn, got := c.causes(t); conn != noCause || got != proto.StopIdle {

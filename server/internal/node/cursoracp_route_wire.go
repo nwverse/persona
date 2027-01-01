@@ -17,6 +17,8 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
@@ -55,7 +57,7 @@ func (n *Node) willRouteCursorACPStart(ctx context.Context, host, inPane, resume
 		return false
 	}
 	startCtx := withStartHost(ctx, host)
-	if _, engine := engineRuntimes[n.startKind(startCtx)]; engine {
+	if _, engine := engineRuntimes[n.StartKind(startCtx)]; engine {
 		return false
 	}
 	if n.runtimes == nil {
@@ -71,7 +73,7 @@ func (n *Node) willRouteCursorACPStart(ctx context.Context, host, inPane, resume
 		return n.isCursorACPSession(resume)
 	}
 	kind := n.startAgentType(launcher, agentType)
-	return workAgentKind(launcher, kind) == cursorAgent && n.cursorACPEnabled()
+	return runtimeextras.WorkAgentKind(launcher, kind) == cursorAgent && n.cursorACPEnabled()
 }
 
 func (n *Node) tryStartCursorACP(ctx context.Context, host, inPane, resume, launcher, agentType string, rp runtimeStartParams) (*proto.Session, error, bool) {
@@ -81,7 +83,7 @@ func (n *Node) tryStartCursorACP(ctx context.Context, host, inPane, resume, laun
 	}
 	// Never intercept starts explicitly targeting an engine runtime (Paseo/Orca/Cindy/T3Code).
 	startCtx := withStartHost(ctx, host)
-	if _, engine := engineRuntimes[n.startKind(startCtx)]; engine {
+	if _, engine := engineRuntimes[n.StartKind(startCtx)]; engine {
 		return nil, nil, false
 	}
 
@@ -102,7 +104,7 @@ func (n *Node) tryStartCursorACP(ctx context.Context, host, inPane, resume, laun
 			return nil, nil, false
 		}
 		if h == nil {
-			return nil, refusal(cursor.CodeACPUnavailable, "Cursor ACP runtime is not connected to resume this session.", nil), true
+			return nil, sessionexec.Refusal(cursor.CodeACPUnavailable, "Cursor ACP runtime is not connected to resume this session.", nil), true
 		}
 		if rp.Model != "" {
 			if concrete, err := n.cursorPaneStartModel(ctx, cmp.Or(launcher, cursorAgent), rp.Model, rp.Effort); err == nil && concrete != "" {
@@ -116,7 +118,7 @@ func (n *Node) tryStartCursorACP(ctx context.Context, host, inPane, resume, laun
 
 	// Only handle Cursor launches.
 	kind := n.startAgentType(launcher, agentType)
-	if workAgentKind(launcher, kind) != cursorAgent {
+	if runtimeextras.WorkAgentKind(launcher, kind) != cursorAgent {
 		return nil, nil, false
 	}
 
@@ -138,10 +140,10 @@ func (n *Node) tryStartCursorACP(ctx context.Context, host, inPane, resume, laun
 
 	if h == nil {
 		// Bridge not connected: fall back to terminal if local terminal engine is available.
-		if _, termErr := n.launcherFor(n.startKind(startCtx)); termErr == nil {
+		if _, termErr := n.launcherFor(n.StartKind(startCtx)); termErr == nil {
 			return nil, nil, false
 		} else {
-			return nil, refusal(cursor.CodeACPUnavailable, fmt.Sprintf("Cursor ACP runtime is unavailable and no local terminal engine is available (%v).", termErr), nil), true
+			return nil, sessionexec.Refusal(cursor.CodeACPUnavailable, fmt.Sprintf("Cursor ACP runtime is unavailable and no local terminal engine is available (%v).", termErr), nil), true
 		}
 	}
 
@@ -150,18 +152,18 @@ func (n *Node) tryStartCursorACP(ctx context.Context, host, inPane, resume, laun
 		return s, nil, true
 	}
 
-	code := rpcCode(err)
+	code := runtimeextras.RPCCode(err)
 	if code == cursor.CodeACPAuthRequired {
 		// Never fall back to terminal when Cursor CLI is simply not signed in.
 		return nil, err, true
 	}
 	if cursor.ShouldFallbackStartError(code) {
 		// Automatically fall back to terminal ONLY when a local terminal engine is available.
-		if _, termErr := n.launcherFor(n.startKind(startCtx)); termErr == nil {
+		if _, termErr := n.launcherFor(n.StartKind(startCtx)); termErr == nil {
 			n.logf("cursor-acp start failed (%v); falling back to terminal", err)
 			return nil, nil, false
 		} else {
-			return nil, refusal(code, fmt.Sprintf("Cursor ACP failed (%s) and no local terminal engine is available (%v).", err.Error(), termErr), nil), true
+			return nil, sessionexec.Refusal(code, fmt.Sprintf("Cursor ACP failed (%s) and no local terminal engine is available (%v).", err.Error(), termErr), nil), true
 		}
 	}
 	return nil, err, true
@@ -308,7 +310,7 @@ func (n *Node) sendCursorInput(ctx context.Context, t nodeassistant.Target, h *r
 		if reason != "" {
 			data["reason"] = reason
 		}
-		return refusal(code, msg, data)
+		return sessionexec.Refusal(code, msg, data)
 	}); err != nil {
 		return "", err
 	}
@@ -413,7 +415,7 @@ func (n *Node) sendCursorInput(ctx context.Context, t nodeassistant.Target, h *r
 		n.state.CursorDelivered(id, cmp.Or(launcher, cursorAgent), cwd, mode, callerModeExplicit, isMain, nextOpening)
 	}
 	if res.Queued() {
-		markSendQueued(ctx)
+		sessionexec.MarkQueued(ctx, false)
 	}
 	n.notifySessions()
 	return id, nil

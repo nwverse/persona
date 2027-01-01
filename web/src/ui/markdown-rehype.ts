@@ -5,7 +5,7 @@ import { parseStandaloneAgentEmbedTag } from "../lib/agent-embed";
 import { isMachineRef } from "../lib/machine-refs";
 import { codePathRef, findPathRefs, splitAtRefs, type PathRef } from "../lib/path-refs";
 import { optionValue, pathNames } from "../lib/path-labels";
-import { codePersonCandidate, findTextPersonRefs, parsePersonaPersonHref, splitTextPersonRefs } from "../lib/person-refs";
+import { codePersonCandidate, findTextPersonRefs, normalizePeopleLookupPrefixes, parsePersonaPersonHref, splitTextPersonRefs } from "../lib/person-refs";
 
 // The little of hast these plugins need.
 type HNode = { type: string; tagName?: string; value?: string; properties?: Record<string, unknown>; children?: HNode[] };
@@ -78,8 +78,10 @@ function isMath(n: HNode) {
  * or explicit `persona://person/...` links) with `<person-pill data-query="..." data-fallback="...">`.
  * Never touches fenced code blocks (`<pre>`), math, or ordinary links.
  */
-export function rehypePersonPills(matched: (query: string) => boolean) {
-  return () => (tree: HNode) => walkPeople(tree, matched);
+export function rehypePersonPills(matched: (query: string) => boolean, allowedPrefixes?: Iterable<string>) {
+  const normalized = allowedPrefixes ? normalizePeopleLookupPrefixes(allowedPrefixes) : [];
+  const prefixes = normalized.length ? new Set(normalized) : undefined;
+  return () => (tree: HNode) => walkPeople(tree, matched, prefixes);
 }
 
 function makePersonPillNode(query: string, fallback: string): HNode {
@@ -96,7 +98,7 @@ function textOfNode(n: HNode): string {
   return (n.children ?? []).map(textOfNode).join("");
 }
 
-function walkPeople(node: HNode, matched: (query: string) => boolean) {
+function walkPeople(node: HNode, matched: (query: string) => boolean, allowedPrefixes?: ReadonlySet<string>) {
   if (!node.children) return;
   const next: HNode[] = [];
   for (const c of node.children) {
@@ -137,7 +139,7 @@ function walkPeople(node: HNode, matched: (query: string) => boolean) {
     if (c.tagName === "code") {
       if (c.children?.length === 1 && c.children[0].type === "text") {
         const raw = c.children[0].value ?? "";
-        const cand = codePersonCandidate(raw);
+        const cand = codePersonCandidate(raw, allowedPrefixes);
         if (cand && matched(cand.query)) {
           next.push(makePersonPillNode(cand.query, raw));
           continue;
@@ -146,7 +148,7 @@ function walkPeople(node: HNode, matched: (query: string) => boolean) {
       next.push(c);
       continue;
     }
-    walkPeople(c, matched);
+    walkPeople(c, matched, allowedPrefixes);
     next.push(c);
   }
   node.children = next;

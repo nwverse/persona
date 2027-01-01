@@ -5,17 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/herdr"
-	"github.com/nwverse/persona/server/internal/herdrcore"
-	"github.com/nwverse/persona/server/internal/host"
-	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
-	"github.com/nwverse/persona/server/internal/orcart"
-	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
-	"github.com/nwverse/persona/server/internal/osproc/osproctest"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/transcript"
 	"maps"
 	"net"
 	"os"
@@ -26,6 +15,19 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/herdrcore"
+	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
+	"github.com/nwverse/persona/server/internal/orcart"
+	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
+	"github.com/nwverse/persona/server/internal/osproc/osproctest"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // Universal herdr helpers for every node compile shard. Mechanically split from the former
@@ -773,21 +775,36 @@ const powerShellLiteralPattern = `'(?:[^'‘’‚‛]|''|‘‘|’’|‚‚|�
 // startFileCommand reads the command behind a POSIX source line or a PowerShell start line.
 // The fake reads the file before the node can remove it, so hooks see the command the pane would run.
 func startFileCommand(text string) (string, bool) {
-	if match := powerShellStartLineRE.FindStringSubmatch(text); match != nil {
-		return powerShellStartFileCommand(unquotePowerShellLiteral(match[1]))
+	match := powerShellStartLineRE.FindStringSubmatch(text)
+	var file string
+	if match != nil {
+		file = unquotePowerShellLiteral(match[1])
+		if filepath.Ext(file) != ".ps1" {
+			return "", false
+		}
+	} else {
+		if !strings.HasPrefix(text, ". ") && !strings.HasPrefix(text, "source ") {
+			return "", false
+		}
+		_, file, _ = strings.Cut(text, " ")
+		file, _, _ = strings.Cut(file, " && true ")
+		file = strings.TrimSuffix(strings.TrimPrefix(file, "'"), "'")
 	}
-	_, file, ok := strings.Cut(text, " ")
-	if !ok || !strings.HasPrefix(text, ". ") && !strings.HasPrefix(text, "source ") {
-		return "", false
-	}
-	file, _, _ = strings.Cut(file, " && true ")
-	file = strings.TrimSuffix(strings.TrimPrefix(file, "'"), "'")
-	if !strings.HasPrefix(filepath.Base(file), startScriptPrefix) {
+	if !strings.HasPrefix(filepath.Base(file), startfile.StartScriptPrefix) {
 		return "", false
 	}
 	b, err := os.ReadFile(file)
 	if err != nil {
 		return "", false
+	}
+	if match != nil {
+		// powerShellStartScript wraps the prelude and command in a try block to restore the pane's environment.
+		_, body, ok := strings.Cut(string(b), "\ntry {\n")
+		end := strings.LastIndex(body, "\n} catch {")
+		if !ok || end < 0 {
+			return "", false
+		}
+		return body[:end], true
 	}
 	_, cmd, _ := strings.Cut(strings.TrimSuffix(string(b), "\n"), "\n") // after its rm of itself
 	return cmd, true
@@ -829,7 +846,7 @@ func zshWithShellPID(f *fakeHerdr, pid int) {
 		map[string]any{"pid": pid, "name": "zsh", "argv0": "-zsh"}}}})
 }
 
-func hcHost(hc *fakeHC) *herdrCoreHost {
+func hcHost(hc *fakeHC) *termherdr.CoreHost {
 	return newHerdrCoreHost(&herdrcore.Client{Socket: hc.sock})
 }
 

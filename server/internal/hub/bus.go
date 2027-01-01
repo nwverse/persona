@@ -208,7 +208,7 @@ type busConn struct {
 	replaced bool // a newer connection of the identity took over
 	ended    bool
 	// The two reported views expire with the connection.
-	inboxNeedsYou inboxCounts
+	inboxNeedsYou federation.InboxCounts
 	countsView    json.RawMessage
 
 	// roster is the managers event on its way to it (sendRoster): the newest list, its number and the one sent last.
@@ -274,7 +274,7 @@ func (h *Hub) busCaller(w http.ResponseWriter, r *http.Request, roles ...string)
 		h.securityError(w, r, http.StatusForbidden, "tls_required", 0)
 		return db.BusIdentity{}, false
 	}
-	if public && h.authRateLimited(w, r, false) {
+	if public && h.failureBudget().RateLimited(w, r, false) {
 		return db.BusIdentity{}, false
 	}
 	tok, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -1006,7 +1006,7 @@ func (h *Hub) busEnded(c *busConn) {
 	c.ended = true
 	current := h.bus.current[c.ident.ID] == c
 	if current && c.ident.Role != bus.RoleComponent {
-		h.extLost.lost(c.ident.ID, time.Now()) // as it goes off the bus: its extensions may still call (extensions_proof.go)
+		h.extProofs.Lost(c.ident.ID, time.Now()) // as it goes off the bus: its extensions may still call (extensions_proof.go)
 	}
 	if current {
 		delete(h.bus.current, c.ident.ID)
@@ -1029,7 +1029,7 @@ func (h *Hub) busEnded(c *busConn) {
 		h.dropLeftManager(c.ident.ID)
 	}
 	h.forgetDevicesSentConn(c)
-	h.retireRelays(c.ident.ID, c) // its idle relay streams (extensions_relays.go)
+	h.ext.relays.Retire(c.ident.ID, c) // its idle relay streams (extensions_relays.go)
 	if current {
 		h.busSlog().Info("bus: disconnected", slog.String("event", "disconnected"), slog.String("manager", c.ident.ID))
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1257,7 +1257,7 @@ func (h *Hub) busHangUp(id string, code websocket.StatusCode, reason string) {
 		if c.ident.ID == id {
 			c.replaced, cut = true, append(cut, c)
 			if h.bus.current[id] == c && c.ident.Role != bus.RoleComponent {
-				h.extLost.lost(id, time.Now())
+				h.extProofs.Lost(id, time.Now())
 			}
 		}
 	}
@@ -1348,7 +1348,7 @@ func (h *Hub) revokeBusToken(ctx context.Context, id string) (bool, error) {
 	h.clearModuleHold(id, true)
 	h.listReads.ForgetManager(id)
 	h.ownersChanged()      // the roster kept (ownership.go) no longer has it
-	h.extRoster.forget(id) // not in the roster any more, from now on (extensions_proof.go)
+	h.extProofs.Forget(id) // not in the roster any more, from now on (extensions_proof.go)
 	h.releaseComponentPrefixes(id)
 	h.busHangUp(id, bus.CloseRevoked, "its token was revoked")
 	return ok, nil

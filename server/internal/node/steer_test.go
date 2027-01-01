@@ -9,7 +9,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -37,7 +40,7 @@ func TestSteerCodexTurn(t *testing.T) {
 			home := t.TempDir()
 			f, c := connectRemoteFixture(t, n, home, "one", remoteRaw)
 			id := n.codexPool.Register(home, remoteRaw, "")
-			if err := n.send(t.Context(), id, "first", nil, sendOpts{}); err != nil {
+			if err := n.sender().Send(t.Context(), id, "first", nil, inputwire.SendOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			thread := c.LoadedThreads()[remoteRaw]
@@ -59,8 +62,8 @@ func TestSteerCodexTurn(t *testing.T) {
 				return map[string]any{"queuedSubmission": map[string]string{"id": "held"}}, method == "thread/queue/add"
 			}
 			f.Mu.Unlock()
-			ctx, queued := withSendQueued(t.Context())
-			err := n.send(ctx, id, "next", nil, sendOpts{Steer: true})
+			ctx, queued := sessionexec.WithQueuedFlag(t.Context())
+			err := n.sender().Send(ctx, id, "next", nil, inputwire.SendOptions{Steer: true})
 			if (err != nil) != tc.wantErr || f.Count("turn/start") != 1+tc.start || f.Count("turn/steer") != tc.steer || f.Count("thread/queue/add") != tc.queue || *queued != (tc.queue == 1) || f.Count("turn/interrupt") != 0 {
 				t.Fatalf("err %v, starts %v, steers %v, queued %v", err, f.Sent("turn/start"), f.Sent("turn/steer"), *queued)
 			}
@@ -135,7 +138,7 @@ func TestSteerRuntime(t *testing.T) {
 			rt.mu.Unlock()
 			p := map[string]any{"session_id": id, "text": "next", "client_msg_id": "steer-once", "steer": !tc.queue}
 			out, err := nodeCall(t, n, "session.send", p)
-			if rpcCode(err) != tc.wantCode || (err != nil) != (tc.wantCode != "") {
+			if runtimeextras.RPCCode(err) != tc.wantCode || (err != nil) != (tc.wantCode != "") {
 				t.Fatalf("err = %v, want %q", err, tc.wantCode)
 			}
 			if err != nil {
@@ -253,11 +256,11 @@ func TestSteerClaudeAgent(t *testing.T) {
 			if tc.pending {
 				n.setPendingInteractionSessions([]string{"s1"})
 			}
-			if tc.name == "unanswered" && rpcCode(n.a2aInterruptBusy(t.Context(), "s1", "claude")) != "a2a_session_busy" {
+			if tc.name == "unanswered" && runtimeextras.RPCCode(n.relay().InterruptBusy(t.Context(), "s1", "claude")) != "a2a_session_busy" {
 				t.Error("a busy Claude must defer A2A delivery before the first reply")
 			}
-			ctx, queued := withSendQueued(t.Context())
-			err := n.send(ctx, "s1", "next", nil, sendOpts{Steer: tc.steer})
+			ctx, queued := sessionexec.WithQueuedFlag(t.Context())
+			err := n.sender().Send(ctx, "s1", "next", nil, inputwire.SendOptions{Steer: tc.steer})
 			if err != nil || !reflect.DeepEqual(h.actions, tc.want) || n.stopCause("s1") != "" || *queued != (len(tc.want) == 1 && h.path != "") {
 				t.Fatalf("send %v, actions %v, stop %q, queued %v", err, h.actions, n.stopCause("s1"), *queued)
 			}
@@ -306,12 +309,12 @@ func TestSteerAssistantCodex(t *testing.T) {
 				f.errors = map[string]string{"turn/steer": "wrong turn"}
 			}
 			f.mu.Unlock()
-			ctx, queued := withSendQueued(t.Context())
+			ctx, queued := sessionexec.WithQueuedFlag(t.Context())
 			if choice, ok := tc.choice.(bool); ok {
 				ctx = sessionassistant.WithInterject(ctx, choice)
 			}
 			err := askCodex(ctx, n, c, "", "next", nil)
-			if (err != nil) != tc.rejected || (tc.rejected && !maybeDelivered(err)) {
+			if (err != nil) != tc.rejected || (tc.rejected && !sessionexec.MaybeDelivered(err)) {
 				t.Fatalf("delivery error = %v", err)
 			}
 			adds, steers := len(f.sent("thread/queue/add")), len(f.sent("turn/steer"))

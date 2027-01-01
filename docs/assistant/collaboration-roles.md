@@ -132,8 +132,27 @@ omitting `revision` or the `blocked` state still renders through the documented 
 Read-only stages run on the role's configured launcher and runtime with `capability=readonly` and the read-only stage
 instruction, without hard `enforce_readonly` hooks or rerouting to another Agent for hard read-only support
 ([to-dos](todos.md), "Read-only planned tasks"). Allow-all launchers (such as Claude Code) run in `bypassPermissions`,
-and other launchers run in `default` (or the role's explicit permission mode when set). Pass explicit
-`boundary_constraints` when hard runtime write or command restrictions are required.
+and other launchers run in `default` (or the role's explicit permission mode when set). Reviews and verifications run
+on their configured Agent, record `readonly_mode: "instructions"`, never start in `plan` or wider than the work they
+review when that mode is on record, and stay read-only in the pipeline document (they never count as the author, and
+rework returns to the author's session and checkout). Pass explicit `boundary_constraints` when hard runtime write or
+command restrictions are required.
+
+A pass counts only when the code stood still while it was reviewed. The manager reads `git.status` in the author's
+checkout when a review begins and again before it takes a pass, from a reviewer, from each seat and from the supervisor.
+It does not count when the checkout is at another commit than the one under review, when the state of a tracked file is
+not the one the review began with (modified, staged, deleted or restored since), when the directory is no Git checkout
+any more or belongs to another one, or when it cannot be read. Then the opinion stays on record as an attempt that was
+not accepted, nothing after it starts, and the supervisor gets the stage with the expected and the actual commit, the
+changed files and the reviewer's words. Nothing is ever reset or cleaned. Files that were uncommitted or untracked
+before the review, and untracked ones that appear during it (test output, say), take nothing from a pass: its attempt
+names them in `checkout_note`, and so do the outcome the supervisor reads and the pipeline's technical detail. A review
+with no beginning on record, one started before an upgrade say, is held to its commit alone, and the note says so. The
+supervisor's own pass is refused only when the checkout is read to be at another commit; when the computer is away or
+the directory is gone it counts, noted as not verified. `changes`, `blocked` and reviews of a report, or of a commit
+made on no computer of the owner's (a personal Agent's), read no checkout. The reading cannot show a further edit of a
+file that was modified already, a change that was undone again, ignored files or other refs
+(`server/internal/assistant/rolepipeline/checkout.go`).
 
 **A stage that did not start goes to the task's supervisor**, within half a minute and also after a restart
 (`server/internal/assistant/rolepipeline/auto_hand_over.go`). It is the owner's own hand-over, made by the manager: the
@@ -240,6 +259,7 @@ The stage persists one strongly typed `verify_seats` entry per seat:
 | `session_id`, `machine_id` | The independent read-only session and computer the seat runs on. |
 | `head` | The exact upstream commit SHA the stage locked when it entered; every seat must name this same full SHA. |
 | `summary`, `findings` | The seat's conclusion and its blocking findings/evidence. |
+| `readonly_mode` | How the seat is kept read-only (for example `instructions`). |
 | `started_at` | When the read-only session started, anchoring the bounded timeout across restarts. |
 
 When the pipeline advances to the stage it locks the commit the preceding commit-producing stage accepted

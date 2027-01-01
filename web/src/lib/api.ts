@@ -1,5 +1,5 @@
 import { botNews } from "./bot-shut";
-import { errorObjectHasTerminalStop } from "./api-errors";
+import { errorObjectHasTerminalStop, errorObjectIsNonRetryable } from "./api-errors";
 import { type SignOutDiagnostics, type SignOutReason, storedCredentials, storeCredentials, compatibleEnvelope } from "./compatibility";
 // REST client for the hub. The page is served by the hub itself (same origin), so every path is relative.
 
@@ -920,8 +920,8 @@ export function isTransient(e: unknown): boolean {
   if (isNetworkFailure(e)) return true; // fetch: the connection failed (an abort is a DOMException); a page bug is no gap
   if (!(e instanceof ApiError) || ![502, 503, 504].includes(e.status)) return false;
   if (!e.isJson) return true;
-  if (e.code || e.body.delivered !== undefined || e.body.retryable === false) return false;
-  return !errorObjectHasTerminalStop(e.body);
+  if (e.code || e.body.delivered !== undefined) return false;
+  return !errorObjectIsNonRetryable(e.body) && !errorObjectHasTerminalStop(e.body);
 }
 
 const RESTART_GAP_CODES = new Set([

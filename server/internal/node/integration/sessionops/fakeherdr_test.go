@@ -25,6 +25,7 @@ type terminal struct {
 	typed []string // each request that types into the pane or closes it, "method params", in order
 
 	// Claude configuration. The zero values reproduce the Codex terminal fixture exactly.
+	anonymous   bool   // a terminal-only row, with no native session id
 	agentKind   string // "claude" to report a Claude agent; "" is the Codex default
 	agentStatus string // agent_status for the reported agent
 	agentID     string // agent_session id; defaults to the Codex thread
@@ -226,6 +227,9 @@ func (h *terminal) answer(method string, params json.RawMessage) (any, func(stri
 	}
 	agent := map[string]any{"agent": kind, "agent_status": status, "pane_id": curPane, "tab_id": "w1:t1", "workspace_id": "w1",
 		"cwd": cwd, "agent_session": agentSession}
+	if h.anonymous {
+		delete(agent, "agent_session")
+	}
 	if h.agentLeft {
 		agent = map[string]any{"pane_id": curPane, "tab_id": "w1:t1", "workspace_id": "w1", "cwd": cwd}
 	}

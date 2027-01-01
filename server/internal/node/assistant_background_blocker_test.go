@@ -23,6 +23,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -67,8 +69,8 @@ func decodeBusyRefusal(t *testing.T, err error) (*rpc.Error, busyRefusalPayload)
 	if err := json.Unmarshal(re.Data, &payload); err != nil {
 		t.Fatalf("unmarshal refusal data %s: %v", re.Data, err)
 	}
-	if payload.Delivered != deliveredNone {
-		t.Fatalf("delivered = %q, want %q", payload.Delivered, deliveredNone)
+	if payload.Delivered != sessionexec.DeliveredNone {
+		t.Fatalf("delivered = %q, want %q", payload.Delivered, sessionexec.DeliveredNone)
 	}
 	return re, payload
 }
@@ -694,7 +696,7 @@ func TestCodexSegmentRetireWaitsForPhaseOneInventory(t *testing.T) {
 				t.Fatal("retire did not join Phase 1 inventory")
 			}
 			conn.Receive(agentexec.CodexMessage{ID: list.ID, Result: agentexec.CodexPayload(json.RawMessage(test.data))})
-			if err := <-result; test.retired && err != nil || !test.retired && rpcCode(err) != "busy" {
+			if err := <-result; test.retired && err != nil || !test.retired && runtimeextras.RPCCode(err) != "busy" {
 				t.Fatalf("retire with %s inventory: %v", test.name, err)
 			}
 			st, ok := recordtest.Get(n.state, p.ID())
@@ -711,7 +713,7 @@ func TestCodexSegmentRetireWaitsForPhaseOneInventory(t *testing.T) {
 	t.Run("new turn arrived before busy was set", func(t *testing.T) {
 		n := codexTestNode(t)
 		p, _, _, hub := installCodexTaskFixtureOn(t, n, agentexec.CodexLink{Thread: testThread, Turn: "new-turn"}, func(v *procNow) { v.Busy, v.Tasks, v.TasksObserved = false, nil, true })
-		if _, err := n.segmentOps().Retire(t.Context(), n.state, p.ID(), 4, 0); rpcCode(err) != "busy" {
+		if _, err := n.segmentOps().Retire(t.Context(), n.state, p.ID(), 4, 0); runtimeextras.RPCCode(err) != "busy" {
 			t.Fatalf("retire allowed the new turn: %v", err)
 		}
 		st, exists := recordtest.Get(n.state, p.ID())
@@ -1035,7 +1037,7 @@ func TestCodexOrdinaryRestartWaitsAndRechecksTaskInventory(t *testing.T) {
 		conn.Receive(agentexec.CodexMessage{ID: list.ID, Result: agentexec.CodexPayload(json.RawMessage(`{"data":[{"command":"still running"}]}`))})
 		select {
 		case err := <-result:
-			if rpcCode(err) != assistantwire.CodeConversationBusy {
+			if runtimeextras.RPCCode(err) != assistantwire.CodeConversationBusy {
 				t.Fatalf("send with a running terminal: %v, want conversation busy", err)
 			}
 		case <-ctx.Done():
@@ -1260,7 +1262,7 @@ func TestCheckTurnUsageWaitsForAMessageOnItsWay(t *testing.T) {
 	modelProbeCache.Lock()
 	go func() {
 		defer close(done)
-		nodeassistant.CheckTurnUsage(p, n.transcriptPath(p.ID()), n.recoveries().SendsAgain(id), &n.usageRetried, n.cacheWarmPool(), n.turnUsageActions(), n.logger.Printf)
+		nodeassistant.CheckTurnUsage(p, n.TranscriptPath(p.ID()), n.recoveries().SendsAgain(id), &n.usageRetried, n.cacheWarmPool(), n.turnUsageActions(), n.logger.Printf)
 	}()
 	<-preparing
 	waitFor(t, "the refused turn's end", func() bool { return p.Stopped() || goroutineAt("select", "keyqueue.(*Queue).Take(") })

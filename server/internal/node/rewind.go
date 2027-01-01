@@ -9,6 +9,8 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	claudeexec "github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -136,7 +138,7 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 			return nil, roErr
 		}
 		if rewindRO && o.Restore != RestoreConversation {
-			return nil, readonlyStartUnsupported()
+			return nil, termflow.ReadonlyStartUnsupported()
 		}
 		launcher := ""
 		if n.state != nil {
@@ -155,12 +157,12 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 		return n.callRuntimeRewind(cctx, h, id, params, roGen, roCapGen, rewindRO, launcher)
 	}
 	if n.enforcedReadonlyRuntimeOf(id) != "" || n.runtimes.isPendingReadonly(n.readonlySessionIDs(nil, id)...) {
-		return nil, readonlyStartUnsupported()
+		return nil, termflow.ReadonlyStartUnsupported()
 	}
 	if _, known := n.codexPool.Source(id); known {
 		return n.rewindCodex(ctx, id, o)
 	}
-	pane, err := n.paneFor(ctx, id)
+	pane, err := n.terminalRoutes().PaneFor(ctx, id)
 	if err != nil {
 		return nil, rewindError(rewindUnsupported, "这个会话没有在终端里运行，不能回退。")
 	}
@@ -169,7 +171,7 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 	if !ok {
 		return nil, rewindError(rewindUnsupported, "只有 Claude 会话能回退。")
 	}
-	if !n.canTypeText(pane) {
+	if !n.paneIO().CanTypeText(pane) {
 		return nil, rewindError(rewindUnsupported, "这台电脑的终端不能输入文字，没法打开回退界面。")
 	}
 	switch a.AgentStatus {
@@ -207,7 +209,7 @@ func (h rewindHost) ReadPane(ctx context.Context, pane string) (string, error) {
 
 func (h rewindHost) ReadInput(ctx context.Context, pane string) (string, error) {
 	if !h.n.plainScreen(pane) {
-		if s, err := h.n.readPaneANSI(ctx, pane, "visible", 60); err == nil {
+		if s, err := h.n.ReadPaneANSI(ctx, pane, "visible", 60); err == nil {
 			return s, nil
 		}
 	}
@@ -215,11 +217,11 @@ func (h rewindHost) ReadInput(ctx context.Context, pane string) (string, error) 
 }
 
 func (h rewindHost) SendKeys(ctx context.Context, pane string, keys ...string) error {
-	return h.n.sendKeys(ctx, pane, keys...)
+	return h.n.paneIO().SendKeys(ctx, pane, keys...)
 }
 
 func (h rewindHost) SendText(ctx context.Context, pane, text string) error {
-	return h.n.sendText(ctx, pane, text)
+	return h.n.paneIO().SendText(ctx, pane, text)
 }
 
 func (h rewindHost) Refusal(code, message, draft string) error {
@@ -227,7 +229,7 @@ func (h rewindHost) Refusal(code, message, draft string) error {
 	if draft != "" {
 		data["draft"] = draft
 	}
-	return refusal(code, message, data)
+	return sessionexec.Refusal(code, message, data)
 }
 
 func (h rewindHost) RewindFile(id string) (*transcript.File, error) {

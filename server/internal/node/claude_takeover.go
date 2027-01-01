@@ -14,7 +14,9 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -27,7 +29,7 @@ type claudeTakeoverSource struct {
 }
 
 func claudeTakeoverRefusal(key string) error {
-	return refusal("claude_takeover_"+key, i18n.Err("claude-takeover."+key).Error(), nil)
+	return sessionexec.Refusal("claude_takeover_"+key, i18n.Err("claude-takeover."+key).Error(), nil)
 }
 
 // The session row is an availability hint. The node checks the transcript and live writer again on both requests.
@@ -80,7 +82,7 @@ func (n *Node) claudeTakeoverSource(id string) (claudeTakeoverSource, error) {
 	if n.sessionScope == nil {
 		_, indexed = readClaudeDesktopIndex(n.home).About[id]
 	}
-	launcher, execution := n.resumeLauncher(st, id, sendOpts{})
+	launcher, execution := n.resumeLauncher(st, id, inputwire.SendOptions{})
 	execution.Model = firstNonEmpty(execution.Model, m.model)
 	execution.Source, execution.ConfigDir, execution.PlanThen, execution.EnforceReadonly, execution.SkipLiveReplies = st.ModelSource(), profile, st.PlanThen(), st.DispatchReadonly(), st.SkipLiveReplies()
 	mode, effort := n.currentModes(id, m)
@@ -151,7 +153,7 @@ func (n *Node) commitClaudeTakeover(ctx context.Context, id, token string, confi
 		return nil, err
 	}
 	// Host and launcher checks can block. Only a writer from the confirmed plan may still be stopped now.
-	launch, err := n.launcherFor(n.startKind(hostCtx))
+	launch, err := n.launcherFor(n.StartKind(hostCtx))
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +209,7 @@ func (n *Node) claudeTakeoverWriter(id, profile string) (claude.TakeoverWriter, 
 }
 
 func (n *Node) checkClaudeTakeoverStart(ctx context.Context, id string, r resumed) (context.Context, error) {
-	ctx, err := n.takeoverHost(n.withResumeHost(ctx, id))
+	ctx, err := n.takeoverHost(n.WithResumeHost(ctx, id))
 	if err != nil {
 		return ctx, claudeTakeoverRefusal("fork_only")
 	}

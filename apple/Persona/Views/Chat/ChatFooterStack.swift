@@ -904,8 +904,7 @@ private struct ChatAssistantTaskFooterView: View {
         }
         // Out of the way of a voice call (docs/assistant/voice.md 6.2「During call」), back when it ends.
         HiddenDuringCall(key: key) {
-            // Needs You (always visible), In Progress and neutral Wrap Up in one row (#3393, #16165); Finished opens
-            // from the tray header instead of staying persistent on the collapsed bar.
+            // One scrollable row above the composer, including Finished on iPhone.
             if !NativeTemplateStore.shared.plainMainChat || layout.reading {
                 // It steps aside with the cards while the @ list is open: above the keyboard they do not fit together.
                 if !mentionOpen {

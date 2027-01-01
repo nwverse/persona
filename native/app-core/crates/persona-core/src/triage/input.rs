@@ -250,8 +250,8 @@ impl Todo {
 
 impl List {
     pub fn visible(&self) -> Result<Vec<&Todo>, &'static str> {
-        let mut ids = HashSet::new();
-        let mut visible = Vec::new();
+        let mut ids = HashSet::with_capacity(self.todos.len());
+        let mut visible = Vec::with_capacity(self.todos.len());
         for t in &self.todos {
             t.validate()?;
             if !ids.insert(&t.id) {

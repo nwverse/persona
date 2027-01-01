@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/promptcontent"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -31,7 +32,7 @@ func fileSelectionUnavailable(ctx context.Context) error {
 
 // These content refusals occur before delivery and require a new selection or a different execution context.
 func fileSelectionRefusal(ctx context.Context, messageKey string) error {
-	return refusal("file_unavailable", i18n.T(i18n.From(ctx), messageKey), map[string]any{"retryable": false})
+	return sessionexec.Refusal("file_unavailable", i18n.T(i18n.From(ctx), messageKey), map[string]any{"retryable": false})
 }
 
 // selectedFiles uses the same path guard as the file viewer, on the executing node, on every turn.

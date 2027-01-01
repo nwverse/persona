@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
@@ -65,7 +66,7 @@ func (n *Node) hostDue(kind string, last time.Time, kicked bool) bool {
 	if !ok {
 		// TmuxHost supplies no inventory. Its empty tick would supersede a
 		// switch probe every second. Native CLI discovery still runs each tick.
-		_, passive := n.hosts.Get(kind).(*tmuxHost)
+		_, passive := n.hosts.Get(kind).(*termhost.TmuxHost)
 		return !passive || last.IsZero() || kicked
 	}
 	return termherdr.HostDue(sig, last, kicked, n.hostHasTraex(kind))

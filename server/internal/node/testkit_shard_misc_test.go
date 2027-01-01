@@ -120,23 +120,6 @@ const noConfig = "\x00no config file"
 // PaneCloseIf keeps its connection idle during the final safety checks.
 const connDeadline = 30 * time.Second
 
-func powerShellStartFileCommand(file string) (string, bool) {
-	if !strings.HasPrefix(filepath.Base(file), startScriptPrefix) || filepath.Ext(file) != ".ps1" {
-		return "", false
-	}
-	b, err := os.ReadFile(file)
-	if err != nil {
-		return "", false
-	}
-	// powerShellStartScript wraps the prelude and command in a try block to restore the pane's environment.
-	_, body, ok := strings.Cut(string(b), "\ntry {\n")
-	end := strings.LastIndex(body, "\n} catch {")
-	if !ok || end < 0 {
-		return "", false
-	}
-	return body[:end], true
-}
-
 // W10-1e1: shared cluster fixtures/helpers referenced across shard boundaries or by untagged
 // tests. Moved here (not copied) from the cluster test files; every shard compiles this file.
 

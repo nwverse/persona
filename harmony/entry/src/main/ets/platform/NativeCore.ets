@@ -195,6 +195,35 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     if (typeof native.coreProjectInbox === 'function') {
       hooks.coreProjectInbox = projectInbox;
     }
+    // Replay only. Keep optional probes after the hooks used on production paths.
+    if (typeof native.coreProjectFoldChanges === 'function') {
+      hooks.coreProjectFoldChanges = (input: string): string => {
+        try {
+          return native.coreProjectFoldChanges(input);
+        } catch (_) {
+          return '';
+        }
+      };
+    }
+    if (typeof native.coreProjectFoldSources === 'function') {
+      hooks.coreProjectFoldSources = (input: string): string => {
+        try {
+          return native.coreProjectFoldSources(input);
+        } catch (_) {
+          return '';
+        }
+      };
+    }
+    if (typeof native.coreProjectCardActions === 'function') {
+      hooks.coreProjectCardActions = (input: string): string => {
+        try {
+          return native.coreProjectCardActions(input);
+        } catch (_) {
+          // Do not turn a failed replay into a successful result with no card.
+          return '';
+        }
+      };
+    }
     if (typeof native.coreProjectDeepLinks === 'function') {
       hooks.coreProjectDeepLinks = (input: string): string => {
         try {
@@ -245,10 +274,13 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectEntries) names.push('coreProjectEntries');
   if (hooks.coreProjectTriage) names.push('coreProjectTriage');
   if (hooks.coreProjectSidebarChats) names.push('coreProjectSidebarChats');
+  if (hooks.coreProjectFoldChanges) names.push('coreProjectFoldChanges');
+  if (hooks.coreProjectFoldSources) names.push('coreProjectFoldSources');
   if (hooks.coreProjectSessionSearch) names.push('coreProjectSessionSearch');
   if (hooks.coreProjectChatSearch) names.push('coreProjectChatSearch');
   if (hooks.coreProjectInbox) names.push('coreProjectInbox');
   if (hooks.coreProjectDeepLinks) names.push('coreProjectDeepLinks');
+  if (hooks.coreProjectCardActions) names.push('coreProjectCardActions');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

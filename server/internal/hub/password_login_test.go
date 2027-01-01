@@ -97,9 +97,9 @@ func passwordTestHub(t *testing.T) (*Hub, *passwordMemStore, *adminClient, *admi
 	h, parent, _ := adminTestHub(t)
 	s := &passwordMemStore{adminMemStore: parent, tokens: map[string]db.DeviceToken{}}
 	h.store = s
-	setAdmin(h, AdminConfig{Access: accessLoopback})
+	setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessLoopback})
 	cookie := "admin-test-cookie"
-	s.sessions[sha256Hex(cookie)] = db.AdminSession{IDHash: sha256Hex(cookie), CSRF: "csrf-test", ExpiresAt: time.Now().Add(time.Hour)}
+	s.sessions[httpauth.SHA256Hex(cookie)] = db.AdminSession{IDHash: httpauth.SHA256Hex(cookie), CSRF: "csrf-test", ExpiresAt: time.Now().Add(time.Hour)}
 	// The existing admin guard also requires a configured administrator password.
 	s.hash = "configured-admin-password"
 	admin := &adminClient{t: t, h: h.routes(), remote: "127.0.0.1:1234", tls: true, csrf: "csrf-test", cookie: &http.Cookie{Name: compat.AdminCookieNames(true)[1], Value: cookie}}

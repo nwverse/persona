@@ -115,6 +115,11 @@ internal object NativeBridge {
     /** Replays the sidebar sections off the UI thread. No JNI export in Release Android libraries. */
     @JvmStatic external fun projectSidebarChats(input: String): String
 
+    /** Fold replays only. Neither method has a JNI export in Android Release. */
+    @JvmStatic external fun projectFoldChanges(input: String): String
+
+    @JvmStatic external fun projectFoldSources(input: String): String
+
     /** Ranked local session search replay. No JNI export in Release Android libraries. */
     @JvmStatic external fun projectSessionSearch(input: String): String
 
@@ -126,6 +131,9 @@ internal object NativeBridge {
 
     /** Host/debug replay only. Rejected links return JSON; malformed requests return an empty string. */
     @JvmStatic external fun projectDeepLinks(input: String): String
+
+    /** Host/debug card replay only. An absent card returns {}, malformed input an empty string. */
+    @JvmStatic external fun projectCardActions(input: String): String
 
     /** Projects a session_state or hub_state fixture through the pure host adapter. No runtime handle needed. */
     @JvmStatic external fun projectState(input: String): String

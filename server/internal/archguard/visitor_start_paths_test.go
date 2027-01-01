@@ -30,6 +30,7 @@ var visitorStarts = map[string]string{
 	"startTaskSuccessor":       "startTaskSuccessor",       // the to-do its stopped Agents were on
 	"tryWorkTurn1Failover":     "startResolved",            // Turn-1 zero-progress 503/529 replacement bound to the same to-do (startTaskAgent/startResolved)
 	"startRoleWorker":          "startResolved",            // a role stage's or verification seat's to-do
+	"startManualReview":        "startResolved",            // the original task and its supervisor
 	"runAutoReview":            "runAutoReview",            // the reviewed to-do
 	"startSessionReview":       "startResolved",            // started from the reviewed session
 	"A2ALaunch":                "startResolved",            // started from the session that sent the task (a2ahop, its Host's StartResolved)

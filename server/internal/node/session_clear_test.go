@@ -93,7 +93,7 @@ func TestSessionClearClaude(t *testing.T) {
 		t.Fatalf("Claude starts = %q", starts)
 	}
 	resume := strings.Join(f.trace("pane.report_agent_session"), "\n")
-	if !strings.Contains(resume, "--resume "+id) || n.transcriptPath(sidA) == "" || n.transcriptPath(id) != "" {
+	if !strings.Contains(resume, "--resume "+id) || n.TranscriptPath(sidA) == "" || n.TranscriptPath(id) != "" {
 		t.Fatalf("resume report or transcript continuity is incorrect: %s", resume)
 	}
 	checkClearTitle(t, n, id, "My agent")
@@ -380,7 +380,7 @@ func TestSessionClearCodexPreservesLiveSettings(t *testing.T) {
 	}
 	t.Run("rollout model and effort override startup", func(t *testing.T) {
 		n, f, home, cwd := clearCodexNode(t)
-		rollout := n.transcriptPath(sidB)
+		rollout := n.TranscriptPath(sidB)
 		if rollout == "" {
 			t.Fatal("missing rollout path for sidB")
 		}
@@ -396,7 +396,7 @@ func TestSessionClearCodexPreservesLiveSettings(t *testing.T) {
 
 	t.Run("no-effort model drops stale startup effort", func(t *testing.T) {
 		n, f, home, cwd := clearCodexNode(t)
-		rollout := n.transcriptPath(sidB)
+		rollout := n.TranscriptPath(sidB)
 		writeFile(t, filepath.Join(codexHomeOf(rollout), "models_cache.json"), cxModelsCache)
 		appendLine(t, rollout, cxSettingsLine("gpt-c", ""))
 

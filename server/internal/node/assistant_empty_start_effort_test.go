@@ -35,7 +35,7 @@ func TestAssistantSessionsPublishesEffortBeforeTranscriptExists(t *testing.T) {
 	n.processes.Register(id, "", testProc(agentexec.ProcessStart{ID: id, Cwd: cwd, Launcher: "gw", Agent: "claude", Cmd: &exec.Cmd{}, LastActive: time.Now()}))
 	n.mu.Unlock()
 
-	if path := n.transcriptPath(id); path != "" {
+	if path := n.TranscriptPath(id); path != "" {
 		t.Fatalf("expected no transcript file before first user turn, got %q", path)
 	}
 

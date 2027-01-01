@@ -9,6 +9,10 @@ import (
 // RouteKey identifies the manager's lease on an input context.
 type RouteKey struct{}
 
+func WithSessionRoute(ctx context.Context, route proto.SessionRouteRef) context.Context {
+	return context.WithValue(ctx, RouteKey{}, route)
+}
+
 func RouteFrom(ctx context.Context) (proto.SessionRouteRef, bool) {
 	route, ok := ctx.Value(RouteKey{}).(proto.SessionRouteRef)
 	return route, ok && route.Valid()
@@ -25,5 +29,5 @@ func ApplyRoute(ctx context.Context, id string, route proto.SessionRouteRef, ser
 	if route.Kind == proto.SessionRouteAppServer {
 		id = servers.SessionIDForRoute(id, route)
 	}
-	return context.WithValue(ctx, RouteKey{}, route), id
+	return WithSessionRoute(ctx, route), id
 }

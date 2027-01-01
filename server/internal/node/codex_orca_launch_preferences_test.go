@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 )
 
@@ -328,7 +329,7 @@ func TestOrcaCodexLaunchPreferencesRefuseUnsafeOrUnavailableLaunches(t *testing.
 			}
 			f.answerPreferences(answer)
 			err := f.start(t, nil)
-			if got := rpcCode(err); got != "codex_launch_preferences" {
+			if got := runtimeextras.RPCCode(err); got != "codex_launch_preferences" {
 				t.Errorf("session.start error code = %q, want codex_launch_preferences (error: %v)", got, err)
 			}
 			want := cmp.Or(tc.reason, "shell")

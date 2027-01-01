@@ -43,6 +43,35 @@ final class QuietReceiptsUITests: XCTestCase {
         openingAFinishedRowKeepsIt()
     }
 
+    /// Start with the bar folded. Forcing the tray open at launch would hide a missing entry.
+    @MainActor func testPhoneOpensFinishedAndAllTasksFromTheBar() throws {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { throw XCTSkip("iPhone task history") }
+        continueAfterFailure = false
+        for appearance in ["light", "dark"] {
+            // Pin the mock chat even if an earlier test left a different conversation selected.
+            launch(appearance, "L", ["-openAssistant", "server/b2e4d6f8-0000-4000-8000-000000000001",
+                                     "-openChatsFresh", "YES"])
+            let finished = app.buttons["action-bar.finished"]
+            XCTAssertTrue(finished.waitForExistence(timeout: 30))
+            let running = app.buttons["action-bar.running"]
+            XCTAssertTrue(running.exists)
+            XCTAssertEqual(finished.frame.midY, running.frame.midY, accuracy: 1)
+            XCTAssertFalse(finished.isSelected)
+            shot("finished-bar-\(appearance)")
+            finished.tap()
+            let tray = app.descendants(matching: .any)["action-tray.finished"].firstMatch
+            XCTAssertTrue(tray.waitForExistence(timeout: 5))
+            XCTAssertTrue(finished.isSelected)
+            let seen = tray.buttons.matching(identifier: "action-tray.finished-row")
+                .matching(NSPredicate(format: "label CONTAINS %@", Self.finishedTasks[2].0)).firstMatch
+            XCTAssertTrue(seen.waitForExistence(timeout: 5))
+            shot("finished-history-\(appearance)")
+            app.buttons["action-tray.board"].tap()
+            XCTAssertTrue(app.buttons["tasks-board-close"].waitForExistence(timeout: 5))
+            shot("finished-board-\(appearance)")
+        }
+    }
+
     /// The main chat, up from its bottom to the hand-off cards: the settings task's says why it did not start, the
     /// release task's that it was cut off, and no receipt is drawn near them (the settings task's failed one, the release
     /// task's interrupted one and the finished tasks' are in the feed).
@@ -183,9 +212,10 @@ final class QuietReceiptsUITests: XCTestCase {
         app = XCUIApplication()
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
         // The default manager's Persona page: the mock's hub has more than one, and its tasks are the default's.
-        app.launchArguments = ["-pairURL", pair, "-tab", "assistant", "-app.tab", "assistant", "-openAssistantManager", "assistant",
+        app.launchArguments = ["-pairURL", pair, "-tab", "assistant", "-app.tab", "assistant",
                                "-ui.scheme", appearance, "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
                                "-UIPreferredContentSizeCategoryName", Self.sizes[size] ?? Self.sizes["L"]!] + extra
+        if !extra.contains("-openAssistant") { app.launchArguments += ["-openAssistantManager", "assistant"] }
         app.launchPinned()
         dismissIconNotice()
     }

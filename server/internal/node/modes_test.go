@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -70,7 +71,7 @@ func TestTuiSetEffortReturnsDeliveryRefusalOnHerdrCore(t *testing.T) {
 		hc.handle("terminal.send", func(map[string]any) any { return hcFail{"blocked"} })
 		err := n.setModes(context.Background(), sidA, "plan", "high")
 		code, data := refusalOf(t, err)
-		if code != "dialog_open" || data["delivered"] != deliveredUnknown || data["partial"] != true {
+		if code != "dialog_open" || data["delivered"] != sessionexec.DeliveredUnknown || data["partial"] != true {
 			t.Fatalf("partial mode+effort returned code=%q data=%v, want dialog_open delivered=unknown partial=true", code, data)
 		}
 		if detail, _ := data["detail"].(string); detail == "" {
@@ -91,7 +92,7 @@ func TestTuiSetEffortReturnsDeliveryRefusalOnHerdrCore(t *testing.T) {
 		hc.handle("terminal.send", func(map[string]any) any { return hcFail{"unavailable"} })
 		err := n.setModes(context.Background(), sidA, "plan", "high")
 		code, data := refusalOf(t, err)
-		if code != "not_delivered" || data["delivered"] != deliveredUnknown || data["partial"] != true || data["reason"] != "terminal_refused" {
+		if code != "not_delivered" || data["delivered"] != sessionexec.DeliveredUnknown || data["partial"] != true || data["reason"] != "terminal_refused" {
 			t.Fatalf("partial unavailable returned code=%q data=%v", code, data)
 		}
 		if strings.Contains(err.Error(), "什么都没输入") {
@@ -110,7 +111,7 @@ func TestTuiSetEffortReturnsDeliveryRefusalOnHerdrCore(t *testing.T) {
 		n.books().Switches().Restarts().Set(sidA, proto.ModeBypass, time.Now(), switchflow.NewProcess(4242, "start-1", "", 0))
 		err := n.setModes(context.Background(), sidA, "plan", "high")
 		code, data := refusalOf(t, err)
-		if code != "dialog_open" || data["delivered"] != deliveredUnknown {
+		if code != "dialog_open" || data["delivered"] != sessionexec.DeliveredUnknown {
 			t.Fatalf("cancelled restart+effort returned code=%q data=%v, want dialog_open delivered=unknown", code, data)
 		}
 		if got := n.books().Switches().Restarts().Ticket(sidA).Mode(); got != "" {
@@ -150,7 +151,7 @@ func TestTuiSetEffortReturnsDeliveryRefusalOnHerdrCore(t *testing.T) {
 		hc.handle("terminal.send", func(map[string]any) any { return hcFail{"blocked"} })
 		_, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "launcher": "claude", "effort": "high"})
 		code, data := refusalOf(t, err)
-		if code != "dialog_open" || data["delivered"] != deliveredUnknown || data["partial"] != true {
+		if code != "dialog_open" || data["delivered"] != sessionexec.DeliveredUnknown || data["partial"] != true {
 			t.Fatalf("cancelled launcher switch+effort = code=%q data=%v, want dialog_open delivered=unknown partial=true", code, data)
 		}
 		if n.switching().Pending(sidA) != nil {
@@ -168,7 +169,7 @@ func TestTuiSetEffortReturnsDeliveryRefusalOnHerdrCore(t *testing.T) {
 		})
 		err := n.setModes(context.Background(), sidA, "plan", "high")
 		_, data := refusalOf(t, err)
-		if data["delivered"] != deliveredUnknown || data["partial"] != true || data["retryable"] != false {
+		if data["delivered"] != sessionexec.DeliveredUnknown || data["partial"] != true || data["retryable"] != false {
 			t.Fatalf("partial draft error data=%v (err=%v), want delivered=unknown partial=true retryable=false", data, err)
 		}
 		if detail, _ := data["detail"].(string); !strings.Contains(detail, "输入框") {

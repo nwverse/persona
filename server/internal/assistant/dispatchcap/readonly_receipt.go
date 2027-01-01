@@ -31,10 +31,13 @@ func ReadonlyStillApplies(lang i18n.Lang, title string, readonly bool, capabilit
 // EchoReadonly is EchoTask for a read-only launch. Read-only tasks rely on prompt instructions and run with their
 // settled permission mode. A receipt can be written before the start settles the mode for fit; kept says that the start
 // keeps permission instead, as a task dispatched again with continues does.
-func EchoReadonly(_ assistantwire.ResolvedLaunchWire, fit TaskLauncher, permission string, kept bool, _ string) string {
+func EchoReadonly(resolved assistantwire.ResolvedLaunchWire, fit TaskLauncher, permission string, kept bool, _ string) string {
 	mode := permission
 	if !kept {
 		mode = TaskDefault(fit, true, permission, "", nil)
+	}
+	if resolved.ReadonlyMode == assistantwire.ReadonlyModeInstructions {
+		mode = ReviewMode(fit, resolved.ReviewModeLimit)
 	}
 	return " [capability=readonly, permission_mode=" + cmp.Or(mode, proto.ModeDefault) + "]"
 }

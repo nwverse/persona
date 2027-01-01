@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -34,8 +35,8 @@ func TestResumeOnlyPersistedRuntimeSessionAwayBeforeConnect(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected runtime_away error while runtime is disconnected, got nil")
 	}
-	if rpcCode(err) != "runtime_away" {
-		t.Fatalf("err = %v (code %q), want runtime_away", err, rpcCode(err))
+	if runtimeextras.RPCCode(err) != "runtime_away" {
+		t.Fatalf("err = %v (code %q), want runtime_away", err, runtimeextras.RPCCode(err))
 	}
 	if strings.Contains(err.Error(), "is gone") {
 		t.Fatalf("must not misclassify disconnected runtime session as gone: %v", err)
@@ -69,8 +70,8 @@ func TestResumeOnlyRuntimeSessionAwayBeforeInitialSessionsList(t *testing.T) {
 		"text":        "handover during cold scan",
 		"resume_only": true,
 	})
-	if err == nil || rpcCode(err) != "runtime_away" {
-		t.Fatalf("before initial runtime.sessions: err = %v (code %q), want runtime_away", err, rpcCode(err))
+	if err == nil || runtimeextras.RPCCode(err) != "runtime_away" {
+		t.Fatalf("before initial runtime.sessions: err = %v (code %q), want runtime_away", err, runtimeextras.RPCCode(err))
 	}
 	if got := len(rt.got("session.items")); got != 0 {
 		t.Fatalf("probed runtime with session.items %d times before initial sessions list; want 0", got)
@@ -200,8 +201,8 @@ func TestResumeOnlyRuntimeSessionProbesReadyRuntimeOutsideRecentList(t *testing.
 			"text":        "transient probe failure",
 			"resume_only": true,
 		})
-		if err == nil || rpcCode(err) != "runtime_away" {
-			t.Fatalf("err = %v (code %q), want runtime_away", err, rpcCode(err))
+		if err == nil || runtimeextras.RPCCode(err) != "runtime_away" {
+			t.Fatalf("err = %v (code %q), want runtime_away", err, runtimeextras.RPCCode(err))
 		}
 	})
 }
@@ -223,8 +224,8 @@ func TestResumeOnlyWaitsForStateLoadBeforeDeciding(t *testing.T) {
 		}
 		recordtest.Load(n.state, map[string]recordtest.Row{sid: record})
 		n.state.EndLoad()
-		if err := <-done; err == nil || rpcCode(err) != "runtime_away" {
-			t.Fatalf("err = %v (code %q), want runtime_away after state load", err, rpcCode(err))
+		if err := <-done; err == nil || runtimeextras.RPCCode(err) != "runtime_away" {
+			t.Fatalf("err = %v (code %q), want runtime_away after state load", err, runtimeextras.RPCCode(err))
 		}
 	})
 }

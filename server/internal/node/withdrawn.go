@@ -172,14 +172,14 @@ func (n *Node) lookForWithdrawalLocked(ctx context.Context, id, pane string, sen
 // Read the host's own status. The derived session status can still be
 // working precisely because the node hasn't observed this withdrawal yet.
 func (n *Node) withdrawalBox(ctx context.Context, id string, w withdrawnTurn) (string, screen.Input) {
-	a, err := n.paneAgent(ctx, w.pane)
-	if err != nil || a == nil || a.Agent != "claude" || n.paneCaller(w.pane) != id || (a.SessionID() != "" && a.SessionID() != id) {
+	a, err := n.paneIO().PaneAgent(ctx, w.pane)
+	if err != nil || a == nil || a.Agent != "claude" || n.PaneCaller(w.pane) != id || (a.SessionID() != "" && a.SessionID() != id) {
 		n.missedWithdrawal(id, "unverified Claude pane")
 	} else if pidSession := n.sessionFromKnownProcess(w.pane); pidSession != "" && pidSession != id {
 		n.missedWithdrawal(id, "session changed")
 	} else if a.AgentStatus != proto.StatusIdle && a.AgentStatus != proto.StatusDone || claude.SpinnerTitle(a.RawTitle) {
 		n.missedWithdrawal(id, "host busy")
-	} else if ansi, err := n.readPaneANSI(ctx, w.pane, "visible", 60); err != nil {
+	} else if ansi, err := n.ReadPaneANSI(ctx, w.pane, "visible", 60); err != nil {
 		n.missedWithdrawal(id, "screen unavailable")
 	} else if !claude.AtRestOnScreen(ansi) {
 		n.missedWithdrawal(id, "screen busy")
@@ -208,7 +208,7 @@ func (n *Node) withdrawn(id string, f *transcript.File, w withdrawnTurn) bool {
 	if r, ok := n.echoes.MarkWithdrawn(id, line, time.Now()); ok && seen {
 		n.notifyEcho(r)
 	}
-	n.forgetMeta(n.transcriptPath(id)) // the session list's quick read: the turn is over
+	n.forgetMeta(n.TranscriptPath(id)) // the session list's quick read: the turn is over
 	if n.events != nil {
 		n.events.Poke(true)
 	}
@@ -247,5 +247,5 @@ func (n *Node) clearWithdrawnDraft(ctx context.Context, id, pane, shown string) 
 	}
 	// A lost acknowledgment or readback must not authorize another clear.
 	n.withdraws.cleared(id)
-	return n.sendKeys(ctx, pane, keys...) == nil
+	return n.paneIO().SendKeys(ctx, pane, keys...) == nil
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -53,7 +54,7 @@ func TestSessionStartSpeedRefusalsPrecedeStartup(t *testing.T) {
 				params["resume_session_id"] = tc.resume
 			}
 			_, err := request(t, n, "session.start", params)
-			if code := rpcCode(err); code != tc.want {
+			if code := runtimeextras.RPCCode(err); code != tc.want {
 				t.Errorf("refusal = %q (%v), want %q", code, err, tc.want)
 			}
 			n.mu.Lock()
@@ -80,7 +81,7 @@ func TestSessionStartSpeedRefusesExternalAndPaseoRuntimes(t *testing.T) {
 		_, err := request(t, n, "session.start", map[string]any{
 			"cwd": t.TempDir(), "launcher": name, "prompt": "hello", "speed": "fast",
 		})
-		if code := rpcCode(err); code != "agent_speed_unsupported" {
+		if code := runtimeextras.RPCCode(err); code != "agent_speed_unsupported" {
 			t.Errorf("refusal = %q (%v), want agent_speed_unsupported", code, err)
 		}
 		if got := host.got("session.start"); len(got) != 0 {
@@ -101,7 +102,7 @@ func TestSessionStartSpeedRefusesExternalAndPaseoRuntimes(t *testing.T) {
 		_, err := request(t, n, "session.start", map[string]any{
 			"cwd": t.TempDir(), "launcher": "paseo-codex", "prompt": "hello", "speed": "fast",
 		})
-		if code := rpcCode(err); code != "agent_speed_unsupported" {
+		if code := runtimeextras.RPCCode(err); code != "agent_speed_unsupported" {
 			t.Errorf("refusal = %q (%v), want agent_speed_unsupported", code, err)
 		}
 		if got := host.got("session.start"); len(got) != 0 {
@@ -348,7 +349,7 @@ func TestSessionStartSpeedRefusesCursorACPBeforeDispatch(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := request(t, n, "session.start", tc.params)
-			if code := rpcCode(err); code != "agent_speed_unsupported" {
+			if code := runtimeextras.RPCCode(err); code != "agent_speed_unsupported" {
 				t.Errorf("refusal = %q (%v), want agent_speed_unsupported", code, err)
 			}
 		})

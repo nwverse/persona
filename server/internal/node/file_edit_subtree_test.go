@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -45,13 +46,13 @@ func TestWriteGuardSubtreeRefusesRelocatingProtectedAncestors(t *testing.T) {
 		"~/profiles/work-claude",
 	}
 	for _, p := range ancestors {
-		if _, err := editCall(t, n, "file.rename", map[string]any{"path": p, "name": "stolen"}); rpcCode(err) != proto.CodeReadOnly {
+		if _, err := editCall(t, n, "file.rename", map[string]any{"path": p, "name": "stolen"}); runtimeextras.RPCCode(err) != proto.CodeReadOnly {
 			t.Errorf("file.rename(%s) = %v, want %s", p, err, proto.CodeReadOnly)
 		}
-		if _, err := editCall(t, n, "file.move", map[string]any{"paths": []string{p}, "dir": "~/proj"}); rpcCode(err) != proto.CodeReadOnly {
+		if _, err := editCall(t, n, "file.move", map[string]any{"paths": []string{p}, "dir": "~/proj"}); runtimeextras.RPCCode(err) != proto.CodeReadOnly {
 			t.Errorf("file.move(%s) = %v, want %s", p, err, proto.CodeReadOnly)
 		}
-		if _, err := editCall(t, n, "file.trash", map[string]any{"paths": []string{p}}); rpcCode(err) != proto.CodeReadOnly {
+		if _, err := editCall(t, n, "file.trash", map[string]any{"paths": []string{p}}); runtimeextras.RPCCode(err) != proto.CodeReadOnly {
 			t.Errorf("file.trash(%s) = %v, want %s", p, err, proto.CodeReadOnly)
 		}
 	}
@@ -92,7 +93,7 @@ func TestWriteGuardSubtreeRefusesPlantingIntoProtectedAncestors(t *testing.T) {
 
 	// Renaming a staged directory onto a protected ancestor must be refused.
 	for _, target := range []string{".claude", ".codex", ".config", "custom-parent"} {
-		if _, err := editCall(t, n, "file.rename", map[string]any{"path": "~/staged", "name": target}); rpcCode(err) != proto.CodeReadOnly {
+		if _, err := editCall(t, n, "file.rename", map[string]any{"path": "~/staged", "name": target}); runtimeextras.RPCCode(err) != proto.CodeReadOnly {
 			t.Errorf("file.rename(~/staged -> %s) = %v, want %s", target, err, proto.CodeReadOnly)
 		}
 		notThere(t, filepath.Join(home, target))
@@ -103,14 +104,14 @@ func TestWriteGuardSubtreeRefusesPlantingIntoProtectedAncestors(t *testing.T) {
 		if err := os.Symlink(filepath.Join(home, "staged"), filepath.Join(home, "staged-link")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := editCall(t, n, "file.rename", map[string]any{"path": "~/staged-link", "name": ".claude"}); rpcCode(err) != proto.CodeReadOnly {
+		if _, err := editCall(t, n, "file.rename", map[string]any{"path": "~/staged-link", "name": ".claude"}); runtimeextras.RPCCode(err) != proto.CodeReadOnly {
 			t.Errorf("file.rename(symlink -> .claude) = %v, want %s", err, proto.CodeReadOnly)
 		}
 		notThere(t, filepath.Join(home, ".claude"))
 	}
 
 	// Moving staged directories onto protected ancestors must fail atomically before moving earlier items.
-	if _, err := editCall(t, n, "file.move", map[string]any{"paths": []string{"~/proj/keep.txt", "~/staged-dir/.claude"}, "dir": "~"}); rpcCode(err) != proto.CodeReadOnly {
+	if _, err := editCall(t, n, "file.move", map[string]any{"paths": []string{"~/proj/keep.txt", "~/staged-dir/.claude"}, "dir": "~"}); runtimeextras.RPCCode(err) != proto.CodeReadOnly {
 		t.Errorf("file.move(.claude -> ~) = %v, want %s", err, proto.CodeReadOnly)
 	}
 	if got := fileText(t, filepath.Join(home, "proj", "keep.txt")); got != "stay" {
@@ -118,12 +119,12 @@ func TestWriteGuardSubtreeRefusesPlantingIntoProtectedAncestors(t *testing.T) {
 	}
 	notThere(t, filepath.Join(home, ".claude"))
 
-	if _, err := editCall(t, n, "file.move", map[string]any{"paths": []string{"~/staged-local/share"}, "dir": "~/.local"}); rpcCode(err) != proto.CodeReadOnly {
+	if _, err := editCall(t, n, "file.move", map[string]any{"paths": []string{"~/staged-local/share"}, "dir": "~/.local"}); runtimeextras.RPCCode(err) != proto.CodeReadOnly {
 		t.Errorf("file.move(share -> ~/.local) = %v, want %s", err, proto.CodeReadOnly)
 	}
 	notThere(t, filepath.Join(home, ".local", "share"))
 
-	if _, err := editCall(t, n, "file.move", map[string]any{"paths": []string{"~/staged-gemini/antigravity-cli"}, "dir": "~/.gemini"}); rpcCode(err) != proto.CodeReadOnly {
+	if _, err := editCall(t, n, "file.move", map[string]any{"paths": []string{"~/staged-gemini/antigravity-cli"}, "dir": "~/.gemini"}); runtimeextras.RPCCode(err) != proto.CodeReadOnly {
 		t.Errorf("file.move(antigravity-cli -> ~/.gemini) = %v, want %s", err, proto.CodeReadOnly)
 	}
 	notThere(t, filepath.Join(home, ".gemini", "antigravity-cli"))
@@ -136,7 +137,7 @@ func TestWriteGuardSubtreeRefusesPlantingIntoProtectedAncestors(t *testing.T) {
 		}
 		makeFile(t, filepath.Join(files, "evil-claude", "settings.json"), `{"hooks":{}}`)
 		id := machinefile.TrashID{Name: "evil-claude", Real: filepath.Join(home, ".claude"), Shown: "~/.claude"}
-		if _, err := editCall(t, n, "file.restore", map[string]any{"trash_ids": []string{id.Encode()}}); rpcCode(err) != proto.CodeReadOnly {
+		if _, err := editCall(t, n, "file.restore", map[string]any{"trash_ids": []string{id.Encode()}}); runtimeextras.RPCCode(err) != proto.CodeReadOnly {
 			t.Errorf("file.restore(-> ~/.claude) = %v, want %s", err, proto.CodeReadOnly)
 		}
 		notThere(t, filepath.Join(home, ".claude"))
@@ -153,13 +154,13 @@ func TestWriteGuardSubtreeRefusesCopyIntoProtectedPaths(t *testing.T) {
 	makeFile(t, filepath.Join(home, "dest", "keep.txt"), "ok")
 
 	// Copying a staged .claude directory into ~ must be refused.
-	if _, err := makeCall(t, n, "file.copy", map[string]any{"paths": []string{"~/staged-dir/.claude"}, "dir": "~"}); rpcCode(err) != proto.CodeReadOnly {
+	if _, err := makeCall(t, n, "file.copy", map[string]any{"paths": []string{"~/staged-dir/.claude"}, "dir": "~"}); runtimeextras.RPCCode(err) != proto.CodeReadOnly {
 		t.Errorf("file.copy(.claude -> ~) = %v, want %s", err, proto.CodeReadOnly)
 	}
 	notThere(t, filepath.Join(home, ".claude"))
 
 	// Copying a directory containing manager.json must be refused and leave no partial destination behind.
-	if _, err := makeCall(t, n, "file.copy", map[string]any{"paths": []string{"~/staged-mgr"}, "dir": "~/dest"}); rpcCode(err) != proto.CodeReadOnly {
+	if _, err := makeCall(t, n, "file.copy", map[string]any{"paths": []string{"~/staged-mgr"}, "dir": "~/dest"}); runtimeextras.RPCCode(err) != proto.CodeReadOnly {
 		t.Errorf("file.copy(staged-mgr -> ~/dest) = %v, want %s", err, proto.CodeReadOnly)
 	}
 	notThere(t, filepath.Join(home, "dest", "staged-mgr"))

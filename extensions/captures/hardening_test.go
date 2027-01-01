@@ -156,7 +156,7 @@ func (h *pagedConflictHub) RecordsScan(ctx context.Context, p wire.RecordsScanPa
 	h.mu.Unlock()
 
 	full, err := h.memoryRecordHub.RecordsScan(ctx, wire.RecordsScanParams{
-		Collection: p.Collection, Order: p.Order, LowerB64: p.LowerB64, Limit: recordScanPage,
+		Collection: p.Collection, Order: p.Order, LowerB64: p.LowerB64, UpperB64: p.UpperB64, Limit: recordScanPage,
 	})
 	if err != nil || pageSize <= 0 {
 		return full, err

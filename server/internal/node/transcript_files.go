@@ -10,8 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -84,12 +82,9 @@ func (n *Node) sessionStopCheck(ctx context.Context, id string) (devicewire.Sess
 	var missing bool
 	if !n.execution().ObserveIdle(ctx, id, func(ctx context.Context) bool {
 		st, saved := n.state.Get(id)
-		path := n.transcriptPath(id)
-		src, registered := n.codexPool.Source(id)
-		if !registered {
-			src = codexdaemon.NewSource(n.legacyCodexHome(), id, "")
-		}
-		if !rolloutUUID(src.Thread()) || src.Home() == "" || !n.codexPool.MatchesSourceID(id, src) {
+		path := n.TranscriptPath(id)
+		src, registered, opaqueUnregistered, ok := n.codexPool.ResolveStopSource(id, path)
+		if !ok {
 			return false
 		}
 		missing = !saved && !registered && path == ""
@@ -101,15 +96,14 @@ func (n *Node) sessionStopCheck(ctx context.Context, id string) (devicewire.Sess
 			return false
 		}
 		archived := path != "" && codexPathArchived(src.Home(), path, nil)
-		if !n.stopInventoryClear(ctx, id, archived) {
-			return false
-		}
-		if n.RefreshHostInventory(ctx, true) != nil || !n.codexThreadUnheld(ctx, id, src) {
+		if !n.stopInventoryClear(ctx, id, archived) || n.RefreshHostInventory(ctx, true) != nil || !n.codexStopUnheld(ctx, id, src, opaqueUnregistered) {
 			return false
 		}
 		history = nodekit.StoppedHistory(id, path, st.StopCause(), st.IsSubagent())
 		now, ok := n.state.Get(id)
-		return saved == ok && now.StartedAt().Equal(st.StartedAt()) && now.StopCauseAt() == st.StopCauseAt() && n.stopInventoryClear(ctx, id, archived)
+		_, nowRegistered := n.codexPool.Source(id)
+		return saved == ok && now.StartedAt().Equal(st.StartedAt()) && now.StopCauseAt() == st.StopCauseAt() &&
+			n.stopInventoryClear(ctx, id, archived) && (!opaqueUnregistered || !nowRegistered)
 	}) {
 		return out, nil
 	}
@@ -239,7 +233,7 @@ func (n *Node) recordsLoaded() bool {
 // (resumed under another profile or copied to another project: the new writes go to the new copy, the old one stays):
 // the newest is the one. A known path, reported by a hook or found here, is looked for again after half a minute, and
 // stays a candidate: a hook may name a file outside the directories searched.
-func (n *Node) transcriptPath(id string) string { return n.transcriptPathIn(id, nil) }
+func (n *Node) TranscriptPath(id string) string { return n.transcriptPathIn(id, nil) }
 
 // transcriptPathIn is transcriptPath with filesystem lookups shared by the list pass (nil: look up here).
 func (n *Node) transcriptPathIn(id string, pass *listRound) string {
@@ -407,7 +401,7 @@ func (n *Node) file(id string) (*transcript.File, error) {
 
 func (n *Node) exportFile(id string) (*transcript.File, error) {
 	unsupported := func() error {
-		return refusal(proto.CodeNodeOutdated, "The transcript is a database history projection.", nil)
+		return sessionexec.Refusal(proto.CodeNodeOutdated, "The transcript is a database history projection.", nil)
 	}
 	if _, _, projected := n.codexAppHistoryChat(id); projected {
 		return nil, unsupported()
@@ -448,7 +442,7 @@ func (n *Node) transcriptFile(id string) (*transcript.File, error) {
 			return nil, err
 		}
 	} else {
-		p := n.transcriptPath(id)
+		p := n.TranscriptPath(id)
 		if p == "" {
 			return nil, noTranscript{id}
 		}
@@ -495,7 +489,7 @@ func (n *Node) warmTranscripts(ctx context.Context) {
 // copied when its working directory moved). The session list's rev and updated_at read that file, so the items must
 // too (#1423). Relocate to another inode starts over. moved says it pointed the transcript elsewhere.
 func (n *Node) followCopy(id string, f *transcript.File) (moved bool) {
-	if p := n.transcriptPath(id); p != "" && p != f.Where() {
+	if p := n.TranscriptPath(id); p != "" && p != f.Where() {
 		f.Relocate(p)
 		return true
 	}

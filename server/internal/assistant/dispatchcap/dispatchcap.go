@@ -248,3 +248,17 @@ func TaskDefault(fit TaskLauncher, readonly bool, current, configured string, al
 func PromptOnlyReadonlyMode(fit TaskLauncher, _ bool) string {
 	return TaskDefault(fit, true, proto.ModeDefault, "", nil)
 }
+
+// ReviewMode is the mode a pipeline review starts in when only its instructions hold it back: never plan, in which an
+// Agent without the guard waits for an approval or is refused, and never past limit, the mode the work it reviews was
+// allowed (empty: not known, so its launcher's own default for a task).
+func ReviewMode(fit TaskLauncher, limit string) string {
+	mode := PromptOnlyReadonlyMode(fit, false)
+	if limit == "" || mode != proto.ModeBypass {
+		return mode
+	}
+	if fit.SupportsPermissionMode(limit) && limit != proto.ModePlan {
+		return limit
+	}
+	return proto.ModeDefault
+}

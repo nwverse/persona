@@ -8,7 +8,7 @@ import { conversationDeleted, conversationKeyDeleted, onConversationDeleted } fr
 import { t } from "../i18n";
 import { toast } from "../ui/atoms";
 import { ApiError, credentialOwner, errorText, getToken, isEdgeAuthError, isWriteBlockedByCompat, onCredentialChange, sessionPath } from "./api";
-import { errorObjectHasTerminalStop } from "./api-errors";
+import { errorObjectHasTerminalStop, errorObjectIsNonRetryable } from "./api-errors";
 import { recoverUnsentDraft, splitQuotes } from "./drafts";
 import { BASE } from "./base";
 import { conversationKey, pickedLauncher, pickedModel } from "./assistant-chat";
@@ -54,6 +54,9 @@ export interface OutboxEntry {
    *  (keepOutgoing); cleared once it is sent, retried or settled by a Check. */
   code?: string;
   autoRetryBlocked?: true;
+  /** The failure carried a direct terminal model stop (refusal or account restriction, even nested under `error` or
+   *  `response.error`): a conflicting compaction receipt must not overwrite it into an automatic compaction retry. */
+  terminalStop?: true;
   dialog?: string;
   dialogMachine?: string;
   dialogSession?: string;
@@ -569,18 +572,20 @@ export function degradePendingToUnconfirmed(
   write(key, [...existing.filter((e) => e.id !== sent.id), degraded]);
 }
 
-export const clearFailure = { error: undefined, code: undefined, autoRetryBlocked: undefined, dialog: undefined, dialogMachine: undefined, dialogSession: undefined };
+export const clearFailure = { error: undefined, code: undefined, autoRetryBlocked: undefined, terminalStop: undefined, dialog: undefined, dialogMachine: undefined, dialogSession: undefined };
 export const clearAutoCheck = { autoCheckStopped: undefined, autoCheckCount: undefined, nextAutoCheckAt: undefined };
 type FailureDetails = Pick<OutboxEntry, keyof typeof clearFailure>;
 
 export function failureDetails(err: unknown): FailureDetails {
   const apiError = err instanceof ApiError ? err : undefined;
   const body = apiError?.code === "dialog_open" ? apiError.body : undefined;
-  const stopsRetry = apiError !== undefined && (apiError.body.retryable === false || errorObjectHasTerminalStop(apiError.body));
+  const terminalStop = apiError !== undefined && errorObjectHasTerminalStop(apiError.body);
+  const stopsRetry = terminalStop || (apiError !== undefined && errorObjectIsNonRetryable(apiError.body));
   return {
     error: failureText(err),
     code: apiError?.code,
     autoRetryBlocked: stopsRetry ? true : undefined,
+    terminalStop: terminalStop ? true : undefined,
     dialog: nonEmptyString(body?.dialog),
     dialogMachine: nonEmptyString(body?.machine_id),
     dialogSession: nonEmptyString(body?.session_id),
@@ -758,7 +763,7 @@ export function keepOutgoing(key: string, e: Outgoing) {
       id: e.id, text: e.text, at: e.at, launcher: e.launcher, model: e.model, newId: e.newId, inDoubt: e.inDoubt,
       checkFailed: e.checkFailed, autoCheckStopped: e.autoCheckStopped, autoCheckCount: e.autoCheckCount, nextAutoCheckAt: e.nextAutoCheckAt,
       unconfirmedEcho: e.unconfirmedEcho, lostImages: e.lostImages,
-      error: e.error, code: e.code, autoRetryBlocked: e.autoRetryBlocked, dialog: e.dialog, dialogMachine: e.dialogMachine, dialogSession: e.dialogSession,
+      error: e.error, code: e.code, autoRetryBlocked: e.autoRetryBlocked, terminalStop: e.terminalStop, dialog: e.dialog, dialogMachine: e.dialogMachine, dialogSession: e.dialogSession,
       relay: e.relay, state: e.state, acceptedAt: e.acceptedAt, rowAt: rowAt(e), wordsOnly: e.wordsOnly, clearable: e.clearable, images: imageCount,
       editGroupId: e.editGroupId, reuseImagesFromItemId: e.reuseImagesFromItemId, afterRewind: e.afterRewind, inboxItemId: e.inboxItemId,
       ...queuedFields,
@@ -1316,8 +1321,8 @@ export function startOutboxRechecks(): () => void {
 
 /** A send the conversation refused only because it was compacting its context (code compacting, nothing typed): it
  *  waits in the bubble as queued and goes again by itself once compaction ends (#25317), never as a failed send. */
-export function waitsForCompaction(e: Pick<OutboxEntry, "state" | "code" | "inDoubt" | "autoRetryBlocked">): boolean {
-  return e.state === "failed" && !e.inDoubt && e.code === "compacting" && !e.autoRetryBlocked;
+export function waitsForCompaction(e: Pick<OutboxEntry, "state" | "code" | "inDoubt" | "autoRetryBlocked" | "terminalStop">): boolean {
+  return e.state === "failed" && !e.inDoubt && e.code === "compacting" && !e.autoRetryBlocked && !e.terminalStop;
 }
 
 /** Sends again every message of this conversation that waits for its compaction (waitsForCompaction). */

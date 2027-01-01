@@ -4,10 +4,6 @@ package node
 
 import (
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +12,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/link"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sqlitecli"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -108,7 +108,7 @@ func TestCodexAppChatHistoryComesFromTheAppsDatabase(t *testing.T) {
 	if !strings.Contains(s, transcript.InterruptedNotice) {
 		t.Fatalf("the interrupted turn is not marked: %s", s)
 	}
-	p := n.transcriptPath(id)
+	p := n.TranscriptPath(id)
 	if !strings.HasPrefix(p, n.dir) {
 		t.Fatalf("transcript at %q, want under the state directory", p)
 	}
@@ -180,7 +180,7 @@ func TestCodexAppChatListedWithTheAppsTime(t *testing.T) {
 		{thread: appChat, id: "t0", status: "completed", ordinal: 0, items: [][2]string{userItem("u0", "fix the export")}},
 	})
 	id, _ := readChat(t, n, appChat) // writes the copy
-	if err := os.Chtimes(n.transcriptPath(id), old, old); err != nil {
+	if err := os.Chtimes(n.TranscriptPath(id), old, old); err != nil {
 		t.Fatal(err)
 	}
 	used := time.Now().Add(-time.Hour).Truncate(time.Millisecond) // a turn in the App since; nobody read it here
@@ -217,7 +217,7 @@ func TestCodexAppHistoryRebuildsLegacyMarks(t *testing.T) {
 	if _, err := n.file(id); err != nil {
 		t.Fatal(err)
 	}
-	p := n.transcriptPath(id)
+	p := n.TranscriptPath(id)
 	const withImage = `{"type":"image","text":"","data":"iVBORw0KGgo=","mimeType":"image/png"}`
 	raw, err := os.ReadFile(p)
 	if err != nil || !strings.Contains(string(raw), withImage) {
@@ -554,7 +554,7 @@ func TestCodexAppChatHistoryFollowsTheDatabase(t *testing.T) {
 	}
 
 	// The file was cut short (a write that stopped halfway): unlike its mark, it is written anew.
-	p := n.transcriptPath(id)
+	p := n.TranscriptPath(id)
 	if err := os.Truncate(p, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -752,12 +752,12 @@ func TestCodexAppChatHistoryMidChange(t *testing.T) {
 
 	// Rolled back to its first message, asked again and still running: no finished turn, no transcript.
 	writeCodexHistory(t, home, []historyTurn{{thread: appChat, id: "t0b", status: "inProgress", ordinal: 0, items: [][2]string{userItem("u0b", "asked again")}}})
-	p := n.transcriptPath(id)
+	p := n.TranscriptPath(id)
 	n.file(id)
 	if _, err := os.Stat(p); !os.IsNotExist(err) {
 		t.Fatalf("the rolled back turns' file stays: %v", err)
 	}
-	if got := n.transcriptPath(id); got != "" {
+	if got := n.TranscriptPath(id); got != "" {
 		t.Fatalf("transcript at %q with no finished turn", got)
 	}
 }
@@ -819,7 +819,7 @@ func TestCodexAppChatHistoryFailureBackoffAndLockErrors(t *testing.T) {
 	}
 
 	// The directory cannot take the lock file: given up at once, not after the wait for another writer.
-	p := n.transcriptPath(id)
+	p := n.TranscriptPath(id)
 	dir := filepath.Dir(p)
 	for _, name := range []string{filepath.Base(p) + ".lock"} {
 		os.Remove(filepath.Join(dir, name))

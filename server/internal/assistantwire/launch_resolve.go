@@ -73,6 +73,10 @@ type LaunchDraftInput struct {
 	// ReadonlyElsewhere lets read-only work whose role has no Agent that enforces it on this computer run on another one
 	// there that does (ReadonlyFallbackOutsideRole). It never makes the work writable. Never read from a request.
 	ReadonlyElsewhere bool `json:"-"`
+	// PipelineReview marks the review or verification of a trusted collaboration pipeline. It runs on the Agent it is
+	// configured with: held to read-only where that Agent can be, else by its instructions alone (ReadonlyModeInstructions).
+	// The caller decides it, never a request: a visitor's, an inbox's or an explicitly read-only task keeps the hard guard.
+	PipelineReview bool `json:"-"`
 }
 
 // LaunchDefaultsInput carries one defaults layer (SpaceDefault, ModelConfig, or parent Custody) into launchadapt.Facts.
@@ -210,8 +214,13 @@ type ResolvedLaunchWire struct {
 	ReadonlyFallback    *ReadonlyFallbackWire      `json:"readonly_fallback,omitempty"`
 	Sources             LaunchSourcesWire          `json:"sources"`
 	Notices             []LaunchNoticeWire         `json:"notices,omitempty"`
-	// ReadonlyMode records the assistant policy at launch resolution. Empty and unknown values retain sandbox enforcement.
+	// ReadonlyMode records the assistant policy at launch resolution, or for a pipeline review what really holds its Agent
+	// back. Empty and unknown values retain sandbox enforcement.
 	ReadonlyMode string `json:"readonly_mode,omitempty"`
+	// PipelineReview is the draft's: a computer that refuses to enforce read-only leaves the review to its instructions.
+	PipelineReview bool `json:"-"`
+	// ReviewModeLimit is the most a review on instructions alone may start in, the mode of the work it reviews.
+	ReviewModeLimit string `json:"-"`
 }
 
 // TaskCardBody carries a task wake or the launch binding recorded before its session exists.
@@ -462,6 +471,10 @@ func claudeModelMatchesTier(model, tier string) bool {
 	return matched
 }
 
+// ReadonlyModeInstructions is the ReadonlyMode of a pipeline review whose own Agent cannot be held to read-only on its
+// computer: only its instructions keep it from writing. A hub from before this value reads it as enforced.
+const ReadonlyModeInstructions = "instructions"
+
 // WithReadonlyMode records the assistant policy without changing the other resolved choices.
 // Deprecated: assistant.readonly_mode is retired; read-only tasks always use prompt constraints.
 func (r ResolvedLaunchWire) WithReadonlyMode(mode string) ResolvedLaunchWire {
@@ -473,6 +486,9 @@ func (r ResolvedLaunchWire) WithReadonlyMode(mode string) ResolvedLaunchWire {
 // Hard read-only enforcement is retired, so follow-ups keep prompt-based read-only constraints without enforcing
 // node-side hard read-only guards.
 func (r ResolvedLaunchWire) FollowReadonlyMode(prior ResolvedLaunchWire, _ string) ResolvedLaunchWire {
+	if prior.ReadonlyMode == ReadonlyModeInstructions && r.ReadonlyMode == "" {
+		r.ReadonlyMode = ReadonlyModeInstructions
+	}
 	if r.Capability == "" && prior.Capability == "readonly" {
 		r.Capability = prior.Capability
 	}

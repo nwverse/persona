@@ -52,13 +52,13 @@ func (h *Hub) renameMachine(ctx context.Context, id, name, by, via string) (stri
 			return h.renamed(ctx, id, was, shown, by, via), nil
 		}
 		found := false
-		err := editHubJSON(h.cfg.dir, func(o *jsonObject) error {
-			list, err := machineEntries(o)
+		err := httpauth.EditHubJSON(h.cfg.dir, func(o *httpauth.JSONObject) error {
+			list, err := httpauth.MachineEntries(o)
 			if err != nil {
 				return err
 			}
 			for _, raw := range list {
-				if machineEntryID(raw) == id {
+				if httpauth.MachineEntryID(raw) == id {
 					var mc MachineConfig
 					_ = json.Unmarshal(raw, &mc)
 					was, found = cmp.Or(mc.Name, id), true
@@ -70,7 +70,7 @@ func (h *Hub) renameMachine(ctx context.Context, id, name, by, via string) (stri
 			case was == shown:
 				return nil
 			}
-			return setMachineField(o, id, "name", shown)
+			return httpauth.SetMachineField(o, id, "name", shown)
 		})
 		if err != nil {
 			return "", err

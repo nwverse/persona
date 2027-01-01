@@ -350,7 +350,7 @@ func StartRequest(spec *assistantwire.RolePipelinePlanSpec, roles []assistantwir
 			stages[i].ReadOnly = true
 		}
 	}
-	return assistantwire.RolePipelineStartRequest{Stages: stages, MaxReworkRounds: spec.MaxReworkRounds}, true
+	return assistantwire.RolePipelineStartRequest{Stages: stages, MaxReworkRounds: spec.MaxReworkRounds, HoldReviews: readonly}, true
 }
 
 // BlocksReview reports whether a running pipeline has not passed its final contract yet, and why. An agent that
@@ -784,6 +784,10 @@ func OutcomeFor(decision assistantwire.RolePipelineDecision, seatRole assistantw
 	case decision.WaitReview:
 		out.WaitReview = true
 		out.Note = "Collaboration pipeline: the final stage passed. The task is now in pending review; the supervisor reviews it with task_review."
+	case decision.Withheld && !decision.Rework:
+		// Its supervisor gets the stage with the reason and this opinion (handOverNotStarted).
+		out.Intermediate = true
+		out.Note = "Collaboration pipeline: your opinion is recorded, but " + decision.Reason + ". Leave the checkout as it is: do not reset, clean or commit anything. The supervisor takes it from here."
 	case decision.State == assistantwire.RolePipelineNeedsUser:
 		out.NeedsUser = true
 		out.Note = "Collaboration pipeline: it now needs the user (" + decision.Reason + ")."
@@ -798,6 +802,9 @@ func OutcomeFor(decision assistantwire.RolePipelineDecision, seatRole assistantw
 		out.Note = fmt.Sprintf("Collaboration pipeline: stage accepted; stage %d is next.", decision.NextStage+1)
 	default:
 		out.Note = "Collaboration pipeline: recorded."
+	}
+	if decision.CheckoutNote != "" {
+		out.Note += " About the checkout: " + decision.CheckoutNote + "."
 	}
 	return out
 }
@@ -924,6 +931,7 @@ func WorkerDraft(p *assistantwire.RolePipeline, stage assistantwire.RolePipeline
 	d := assistantwire.LaunchDraftInput{Machine: machine, Workdir: cwd, Preset: string(stage.Role), Todo: string(p.TodoID), ReadonlyWork: stage.ReadOnly}
 	if stage.ReadOnly {
 		d.Capability, d.LegacyPermissionMode = "readonly", "plan"
+		d.PipelineReview = ReviewsOnInstructions(p, stage)
 	}
 	for i := len(p.HotSwaps) - 1; i >= 0; i-- {
 		swap := p.HotSwaps[i]
@@ -943,7 +951,20 @@ func ResolvedStage(stage assistantwire.RolePipelineStage, r assistantwire.Resolv
 	if runtime == "unknown" {
 		runtime = ""
 	}
-	return StageLaunch{Launcher: r.LegacyLauncher, Runtime: runtime, Model: r.EffectiveModel(), Channel: r.Channel, Effort: r.Effort, Speed: r.Speed, ReadOnly: r.Capability == "readonly", Worktree: stage.Worktree}
+	return StageLaunch{Launcher: r.LegacyLauncher, Runtime: runtime, Model: r.EffectiveModel(), Channel: r.Channel, Effort: r.Effort, Speed: r.Speed, ReadOnly: stage.ReadOnly, Worktree: stage.Worktree}
+}
+
+// MayReviewOnInstructions reports whether p's reviews may run on their own Agents' instructions where those cannot be held
+// to read-only. A task that was itself asked to only read keeps the hard guard, also in a document from before it was
+// recorded, which cannot tell why all its stages read.
+func MayReviewOnInstructions(p *assistantwire.RolePipeline) bool {
+	return p != nil && (p.ReviewByInstructions || !PureReadOnly(p))
+}
+
+// ReviewsOnInstructions is MayReviewOnInstructions for one stage: only reviews and verifications do, never other stages
+// that read.
+func ReviewsOnInstructions(p *assistantwire.RolePipeline, stage assistantwire.RolePipelineStage) bool {
+	return stage.ReadOnly && stage.Reviews() && MayReviewOnInstructions(p)
 }
 
 // PreviewPlan normalizes a planned task's role pipeline before approval, returning (nil, nil) when
@@ -962,11 +983,13 @@ func PureReadOnly(p *assistantwire.RolePipeline) bool {
 }
 
 // PreviewDirect checks the entire plan before agent_start creates a terminal.
-func PreviewDirect(a *assistantwire.AgentStartInput, roles []assistantwire.CollaborationRole, maxRework int, now time.Time) (*assistantwire.RolePipelineStartRequest, *assistantwire.RolePipeline, error) {
+// trusted is asked whether the caller's reviews may run on instructions alone (TrustsReviews).
+func PreviewDirect(a *assistantwire.AgentStartInput, roles []assistantwire.CollaborationRole, maxRework int, now time.Time, trusted func() bool) (*assistantwire.RolePipelineStartRequest, *assistantwire.RolePipeline, error) {
 	in, ok := StartRequest(a.RolePipeline, roles, dispatchcap.ReadonlyIntent(false, a.PermissionMode, a.Capability))
 	if !ok {
 		return nil, nil, nil
 	}
+	in.HoldReviews = in.HoldReviews || !trusted()
 	preview, err := Normalize("agent-start", a.Prompt, in, maxRework, now, roles)
 	if err != nil {
 		return nil, nil, fmt.Errorf("the role pipeline is not valid; no agent was started: %w", err)

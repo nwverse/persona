@@ -12,7 +12,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
@@ -207,7 +209,7 @@ func claudeQueue(t *testing.T, status string, record bool) testkit.ModelQueue {
 				return true
 			})
 		},
-		Code: rpcCode, ModesTUIFailed: proto.CodeModesTUIFailed,
+		Code: runtimeextras.RPCCode, ModesTUIFailed: proto.CodeModesTUIFailed,
 	}
 }
 
@@ -382,7 +384,7 @@ func TestQueuedModelAbandonsRefusedOrOfflinePick(t *testing.T) {
 		if q := row.PendingModelValue(); q == nil || string(q.Error) != modelpool.ErrQueuedModelGone.Error() {
 			t.Fatalf("offline queue = %+v", q)
 		}
-		if r := n.resumeWith(sidA, sendOpts{}); r.execution.Model == "opus" || r.launcher != "claude" {
+		if r := n.resumeWith(sidA, inputwire.SendOptions{}); r.execution.Model == "opus" || r.launcher != "claude" {
 			t.Fatalf("resume inherited the queued pick: %+v", r)
 		}
 	})

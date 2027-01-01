@@ -13,6 +13,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -219,10 +221,6 @@ func (b *runtimeRegistry) authorizesInput(session string, w *runtimeInputWait) b
 	return source.confirmed && b.inputBindings[session] == source
 }
 
-func changedInputPrompt() error {
-	return refusal(screen.PromptChanged, i18n.T(i18n.Default, "command-input.prompt_changed"), nil)
-}
-
 // Claim the exact wait under the registry lock. Keep its connection for the call:
 // a new owner must never receive the previous runtime's line.
 func (b *runtimeRegistry) claimInput(session, id string) (*runtimeConn, *runtimeInputWait, error) {
@@ -236,10 +234,10 @@ func (b *runtimeRegistry) claimInput(session, id string) (*runtimeConn, *runtime
 				}
 				if claim, claimed := w.source.claims[w.occurrence]; claimed {
 					if claim.inFlight {
-						return nil, nil, refusal(codeCommandInputRefused, i18n.T(i18n.Default, "command-input.refused_plain"), nil)
+						return nil, nil, sessionexec.Refusal(codeCommandInputRefused, i18n.T(i18n.Default, "command-input.refused_plain"), nil)
 					}
 					if claim.retryOn != h.serial {
-						return nil, nil, changedInputPrompt()
+						return nil, nil, termflow.ChangedInputPrompt()
 					}
 				}
 				if w.source.claims == nil {
@@ -250,7 +248,7 @@ func (b *runtimeRegistry) claimInput(session, id string) (*runtimeConn, *runtime
 			}
 		}
 	}
-	return nil, nil, changedInputPrompt()
+	return nil, nil, termflow.ChangedInputPrompt()
 }
 
 func (n *Node) runtimeInputAnswer(ctx context.Context, session, id string, r proto.Resolution) error {
@@ -277,7 +275,7 @@ func (n *Node) runtimeInputAnswer(ctx context.Context, session, id string, r pro
 		n.runtimes.mu.Unlock()
 	}()
 	if n.Blocked(session, w.card.Cwd) {
-		return changedInputPrompt()
+		return termflow.ChangedInputPrompt()
 	}
 	if r.Dismiss || r.Allow == nil || !*r.Allow {
 		ended = true
@@ -285,7 +283,7 @@ func (n *Node) runtimeInputAnswer(ctx context.Context, session, id string, r pro
 	}
 	line := r.Values[proto.CommandInputField]
 	if problem := proto.CommandInputLineProblem(line); problem != "" {
-		return refusal(codeCommandInputLine, i18n.T(i18n.Default, "command-input.line_"+problem), map[string]any{"problem": problem})
+		return sessionexec.Refusal(codeCommandInputLine, i18n.T(i18n.Default, "command-input.line_"+problem), map[string]any{"problem": problem})
 	}
 	ctx, cancel := context.WithTimeout(ctx, agyInputSendWait)
 	defer cancel()
@@ -303,17 +301,17 @@ func (n *Node) runtimeInputAnswer(ctx context.Context, session, id string, r pro
 		switch re.Code {
 		case screen.PromptChanged:
 			ended = true
-			return changedInputPrompt()
+			return termflow.ChangedInputPrompt()
 		case codeCommandInputRefused:
-			return refusal(re.Code, i18n.T(i18n.Default, "command-input.refused_plain"), nil)
+			return sessionexec.Refusal(re.Code, i18n.T(i18n.Default, "command-input.refused_plain"), nil)
 		case codeCommandInputUnreachable:
-			return refusal(re.Code, i18n.T(i18n.Default, "command-input.unreachable"), nil)
+			return sessionexec.Refusal(re.Code, i18n.T(i18n.Default, "command-input.unreachable"), nil)
 		case codeCommandInputLine:
-			return refusal(re.Code, i18n.T(i18n.Default, "command-input.line_control"), nil)
+			return sessionexec.Refusal(re.Code, i18n.T(i18n.Default, "command-input.line_control"), nil)
 		}
 	}
 	if errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) || errors.Is(err, rpc.ErrSuspended) {
-		return refusal(codeCommandInputUnreachable, i18n.T(i18n.Default, "command-input.unreachable"), nil)
+		return sessionexec.Refusal(codeCommandInputUnreachable, i18n.T(i18n.Default, "command-input.unreachable"), nil)
 	}
 	retryOn = h.serial
 	return &rpc.Error{Code: codeCommandInputUnconfirmed, Message: i18n.T(i18n.Default, "command-input.unconfirmed"), Data: json.RawMessage(`{"delivered":"unknown"}`)}

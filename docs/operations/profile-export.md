@@ -46,7 +46,7 @@ not hash the manifest itself.
 | Location | Contents |
 | --- | --- |
 | `profile/about.md`, `profile/memory/` | About me and locally available Auto Memory notes, when present. |
-| `profile/settings.json`, `profile/models.json`, `profile/ui-layout.json` | Portable preferences with descriptions, including the authoritative `assistant.permission_tier`, model choices (with the legacy `default_permission_mode` kept for compatibility), appearance and layout. |
+| `profile/settings.json`, `profile/models.json`, `profile/ui-layout.json` | Portable preferences with descriptions, including the authoritative `assistant.permission_policy` (3+1 policy preset and blocks), the legacy `assistant.permission_tier` kept for compatibility, model choices (with the legacy `default_permission_mode` kept for compatibility), appearance and layout. |
 | `profile/routines-watches.json` | Schedules, watches, saved places, inbox rules and subscriptions. |
 | `profile/credentials-todo.md` | Accounts, providers and extension secrets to set up again, not their credentials. |
 | `todos/open-todos.json` | Selected open work and direction summaries without source session bindings. |
@@ -71,10 +71,12 @@ Give the destination assistant access to the reviewed files and ask it directly:
    to their replacements. Confirm timing and side effects before enabling any routine or watch.
 2. Approve changes in small groups. Have the assistant use the destination's normal settings, to-do, memory,
    knowledge and extension tools or APIs. Do not overwrite a database or copy runtime directories. Restore
-   permissions in order: when `assistant.permission_tier` is present in `profile/settings.json`, treat it as the
-   authoritative level and do not first write legacy `default_permission_mode=bypassPermissions` or
-   `orchestration_policy=guided` separately. Restoring full access always requires the owner's explicit
-   confirmation in Persona. Sign in again through settings using the checklist, never by sending secrets in chat.
+   permissions in order: when `assistant.permission_policy` is present in `profile/settings.json`, treat it as the
+   authoritative 3+1 policy and restore it through destination settings with the owner's explicit confirmation for
+   any escalation; otherwise, when `assistant.permission_tier` is present, treat it as the authoritative legacy
+   level and do not first write legacy `default_permission_mode=bypassPermissions` or `orchestration_policy=guided`
+   separately. Legacy mixed profiles never silently elevate on restore. Restoring full access or any wider
+   authority always requires the owner's explicit confirmation in Persona. Sign in again through settings using the checklist, never by sending secrets in chat.
    No import command or special skill is needed.
 3. Restore approved Markdown through the knowledge tools. The running manager indexes changes on its next pass.
    To trigger a fresh scan, restart the **destination manager**. Never transfer `.search/`; the

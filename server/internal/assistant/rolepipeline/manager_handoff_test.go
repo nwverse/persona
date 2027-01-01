@@ -129,7 +129,10 @@ func (d *handoffTestDelivery) Save(_ context.Context, p *assistantwire.RolePipel
 	return Clone(p), nil
 }
 
-func (*handoffTestDelivery) Call(context.Context, string, string, any, any) error { return nil }
+func (d *handoffTestDelivery) Call(ctx context.Context, _, method string, _, out any) error {
+	err, _ := cleanCheckout(func() (*assistantwire.RolePipeline, error) { return d.h.Load(ctx, "") }, method, out)
+	return err
+}
 func (d *handoffTestDelivery) Link(context.Context, assistantwire.RolePipelineStageSession) error {
 	d.h.mu.Lock()
 	defer d.h.mu.Unlock()

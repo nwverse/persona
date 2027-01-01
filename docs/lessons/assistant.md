@@ -2334,3 +2334,15 @@ move, looking up either of the first two by the root id can miss the record; cop
   The physical index's one pointer per key is not enough to prove uniqueness.
 - Merging segment copies is not permission to discard `waiting` records. Only a terminal failure with no logical
   `reason` produces `input_delivery_failed`; ordinary `receipt_expired` queue rows keep their existing semantics.
+
+## A pipeline review and its author's checkout (#51797)
+
+- **A reviewer's word is not the state of its checkout.** A review that runs on instructions shares the author's
+  directory with the other seats, so a pass is only taken after the manager has read `git.status` there itself: the
+  commit, and the tracked files' state against the one the review began with. Do not ask for a clean directory: an
+  author's stray file or a verifier's test output would block every pass, the supervisor's too, until somebody deletes
+  files that are not theirs. Name such files instead, and leave the supervisor a way on. `worktree.status` is no
+  substitute: it names no commit, and a failed read leaves `Dirty` at zero. Read before the compare-and-set write, never
+  under a lock, and keep an opinion that does not count instead of refusing it.
+- **`readonly_unsupported` does not always mean that nothing started.** A runtime can answer with a session that
+  the node then refuses. Only `delivered: "none"` frees the start key and allows a second start.

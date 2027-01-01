@@ -63,7 +63,7 @@ func (n *Node) rememberAssistantExitError(id, text, kind string, retiring *nodea
 
 	var rev int64
 	var lastText string
-	if path := n.transcriptPath(id); path != "" {
+	if path := n.TranscriptPath(id); path != "" {
 		if st, err := os.Stat(path); err == nil {
 			m := n.meta(path, st)
 			rev, lastText = st.Size(), snippet(nodeassistant.AnswerText(m.answer, m.lastText))

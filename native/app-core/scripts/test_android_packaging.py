@@ -87,12 +87,17 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeBridge_projectTriage', 'persona_core_project_triage',
                                'Java_persona_core_rustcore_NativeBridge_projectSidebarChats',
                                'persona_core_project_sidebar_chats',
+                               'Java_persona_core_rustcore_NativeBridge_projectFoldChanges',
+                               'persona_core_project_fold_changes',
+                               'Java_persona_core_rustcore_NativeBridge_projectFoldSources',
+                               'persona_core_project_fold_sources',
                                'Java_persona_core_rustcore_NativeBridge_projectSessionSearch',
                                'persona_core_project_session_search',
                                'Java_persona_core_rustcore_NativeBridge_projectChatSearch',
                                'persona_core_project_chat_search',
                                'Java_persona_core_rustcore_NativeBridge_projectInbox', 'persona_core_project_inbox',
-                               'Java_persona_core_rustcore_NativeBridge_projectDeepLinks', 'persona_core_project_deep_links'):
+                               'Java_persona_core_rustcore_NativeBridge_projectDeepLinks', 'persona_core_project_deep_links',
+                               'Java_persona_core_rustcore_NativeBridge_projectCardActions', 'persona_core_project_card_actions'):
                     lib.write_text(valid + symbol + '\n')
                     result = run()
                     self.assertNotEqual(result.returncode, 0)

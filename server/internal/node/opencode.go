@@ -8,6 +8,8 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -96,15 +98,15 @@ func (n *Node) terminalOnlyCalls(ctx context.Context, method, id string, r termi
 	case "session.item", "session.image", "session.visualization":
 		return nil, fmt.Errorf("no item"), true
 	case "session.watch", "session.unwatch":
-		return okResult(nil), nil, true
+		return runtimeextras.OKResult(nil), nil, true
 	case "session.send":
-		return nil, refusal(r.code, r.notice+"。这次没有发送。", nil), true
+		return nil, sessionexec.Refusal(r.code, r.notice+"。这次没有发送。", nil), true
 	case "session.interrupt":
 		a, _ := n.agent(id)
-		err := n.sendKeys(ctx, a.PaneID, "escape")
-		return okResult(err), err, true
+		err := n.paneIO().SendKeys(ctx, a.PaneID, "escape")
+		return runtimeextras.OKResult(err), err, true
 	case "session.modes", "session.queue.edit", "session.queue.send_now":
-		return nil, refusal("unsupported", r.kind+" 没有这个操作", nil), true
+		return nil, sessionexec.Refusal("unsupported", r.kind+" 没有这个操作", nil), true
 	}
 	return nil, nil, false
 }

@@ -331,7 +331,7 @@ func CloseEffortPicker(ctx context.Context, d EffortKeys, pane string) error {
 		if err != nil {
 			return err
 		}
-		if EffortPickerShown(screen.Plain(s)) {
+		if screen.EffortPickerShown(screen.Plain(s)) {
 			gone = time.Time{}
 			if !pressed {
 				if d.AwaitingInput(pane) {
@@ -359,7 +359,7 @@ func CloseEffortPicker(ctx context.Context, d EffortKeys, pane string) error {
 // closed true once it is gone (err nil). A screen with no picker leaves closed false and presses nothing.
 func CloseStrayPicker(ctx context.Context, d EffortKeys, pane string) (closed bool, err error) {
 	s, err := d.ReadPane(ctx, pane)
-	if err != nil || !EffortPickerShown(screen.Plain(s)) {
+	if err != nil || !screen.EffortPickerShown(screen.Plain(s)) {
 		return false, err
 	}
 	d.Logf("pane %s: closing a /effort picker left open", pane)

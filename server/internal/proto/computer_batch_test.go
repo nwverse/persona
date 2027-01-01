@@ -167,3 +167,24 @@ func TestControlBatchCandidateGovernance(t *testing.T) {
 		t.Fatal("approved protected candidate passed")
 	}
 }
+
+func TestControlBatchFillModesValidate(t *testing.T) {
+	base := validBatch()
+	for _, mode := range []ControlFillMode{"", ControlFillModeTypeText, ControlFillModeSetValue, ControlFillModeSecret} {
+		b := base
+		b.Steps[1].Action = &PersonaControlAction{Op: "fill", Ref: "e:1", FillMode: mode}
+		if err := b.Validate(); err != nil {
+			t.Fatalf("fill_mode %q rejected: %v", mode, err)
+		}
+	}
+	bad := base
+	bad.Steps[1].Action = &PersonaControlAction{Op: "fill", Ref: "e:1", FillMode: "replace"}
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "unsupported fill_mode") {
+		t.Fatalf("unknown fill_mode = %v", err)
+	}
+	secretText := base
+	secretText.Steps[1].Action = &PersonaControlAction{Op: "fill", Ref: "e:1", FillMode: ControlFillModeSecret, Text: "raw"}
+	if err := secretText.Validate(); err == nil || !strings.Contains(err.Error(), "raw text") {
+		t.Fatalf("secret fill with text = %v", err)
+	}
+}

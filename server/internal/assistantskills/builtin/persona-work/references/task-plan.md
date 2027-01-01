@@ -50,7 +50,10 @@ For a new worker, set `read_scopes` on its task only when needed. For example, u
 
 ## Brief and completion
 
+- With review slots enabled, send a single `task_type: "review"` task with the original `todo_id`, the requested model and the review checklist. Omit `continues` and session identifiers. A fresh read-only reviewer reports to the existing supervisor. Use `task_review` with `verdict: "rework"` on the original task to reach its author. Only one review runs at a time. Two consecutive rework verdicts stop further rounds.
+- Use `review_scope` set to `external_or_untracked` only for a review outside tracked work. An open task reference or bound repository link overrides that exception. `distinct_from` cannot waive the parent requirement.
 - `task_type` describes this stage's deliverable. Use `architecture` for architectural decisions, `complex_plan` for a complex implementation plan, `plan` for routine planning, `research` for investigation without a diagnosis, `development` or `frontend` for implementation, `review` for code review, `visual` for visual design and `diagnose` for troubleshooting. Omit it when uncertain. Reassess each stage independently of the role. It cannot override an explicit model or grant permission.
+- `project_memory_mode` selects `index`, `full` or `none` for initial project context. Omit it for the worker default. `skip_project_memory` takes precedence.
 - `title` names the deliverable. `prompt` holds the goal, bounds and new facts, and the manager adds project context, criteria and rules. `context` holds extra facts outside project background. `skip_project_memory: true` leaves project and direction memory out of the prompt.
 - Briefing granularity follows the role's `briefing_style` (shown as `brief: outcome` or `brief: guided` in `<persona-context>`; unset keeps the global `orchestration_policy` and the model's own judgment). For `outcome` roles (strong models such as Neon XHigh, Astra or Opus), write only the outcome, audience, settled decisions, red lines, acceptance criteria and relevant Skills or references; do not prescribe page layout, file splits, function shapes or step order, so the model and its Skills can choose them. For `guided` roles, spell the steps and structure the task when they are part of the contract. The style sets the default; an explicit owner instruction in the request always wins.
 - `agent_notes`: project or topic note slugs whose full text joins the Agent's first message when the owner has turned on `assistant.agent_notes_dispatch`, within that block's byte budget; with the switch off it adds nothing.
@@ -93,4 +96,9 @@ For a new worker, set `read_scopes` on its task only when needed. For example, u
 - Omit `workspace` to use the defaults. Read-only work defaults to no workspace. Writable work defaults to a new workspace if the checkout is busy. Saved sources with `task_workflow: "shared_branch"` use the shared branch or container and queue when occupied.
 - An engine setup failure stops dispatch. Acceptance keeps workspaces. Only the owner can close terminals on acceptance.
 
-`wait_seconds` observes one immediately dispatchable task for up to 50 seconds.
+`wait_seconds` observes one immediately dispatchable task for up to 50 seconds. Omit it or set it to zero for a receipt only.
+A queue receipt does not confirm startup. A completed wait refers to the reply for this input.
+A question includes the pending interaction ID. A timeout, cancellation, interruption, unavailable
+session or failure ends observation. Older nodes may time out if they cannot correlate the reply.
+Keep the session ID when available. Waiting neither answers questions nor accepts, retries or cancels work.
+Use `task_review` for the supervisor's decision.

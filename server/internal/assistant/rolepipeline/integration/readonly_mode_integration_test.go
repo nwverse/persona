@@ -39,14 +39,31 @@ func (e *rolePermEnv) setting(t *testing.T, body string) {
 	}
 }
 
-func (e *rolePermEnv) planPipeline(t *testing.T, stages ...map[string]any) string {
-	t.Helper()
-	return e.plan(t, "conv1", map[string]any{
+func pipelineTask(stages ...map[string]any) map[string]any {
+	return map[string]any{
 		"title": "Reviewed work", "readonly": false, "role": "worker", "machine": "box", "cwd": "/code/app",
 		"workspace": "none", "why": "box has the repo", "user_requested": true, "prompt": "Investigate, implement, and review.",
 		"done_when":     []string{"Fixed and reviewed"},
 		"role_pipeline": map[string]any{"enabled": true, "stages": stages},
-	})
+	}
+}
+
+func (e *rolePermEnv) planPipeline(t *testing.T, stages ...map[string]any) string {
+	t.Helper()
+	return e.plan(t, "conv1", pipelineTask(stages...))
+}
+
+func (e *rolePermEnv) startPipeline(t *testing.T, stages ...map[string]any) {
+	t.Helper()
+	e.start(e.planPipeline(t, stages...))
+}
+
+// waitStage returns the start parameters of the n-th Agent (from 1) once the task links it.
+func (e *rolePermEnv) waitStage(t *testing.T, n int) map[string]any {
+	t.Helper()
+	e.hub.waitStarts(t, n)
+	waitLinkedSession(t, e.svc, e.hub, "rp-sess-"+string(rune('0'+n)))
+	return e.hub.startAt(n - 1)
 }
 
 func TestReadonlyStagesUsePromptConstraintsWithoutHardEnforcement(t *testing.T) {
