@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -41,6 +40,3 @@ func (s *Service) inboxExtensionContext(ctx context.Context) ([]prompts.Extensio
 	}
 	return out, c.res.NeverQuote
 }
-
-// errDraftWithheld: the draft repeated a sentence an extension marked never to quote, and so did the rewrite; no draft.
-var errDraftWithheld = i18n.Err("assistant-inbox_triage.draft_withheld")

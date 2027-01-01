@@ -464,6 +464,9 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
             return persona_core::attention_decay::project_json(frame.input.get()).map_err(str::to_owned);
         }
         "screen_input" => return persona_core::screen_input::project_json(frame.input.get()).map_err(str::to_owned),
+        "graph_layout" => return persona_core::graph_layout::project_json(frame.input.get()).map_err(str::to_owned),
+        "minutes_wait" => return persona_core::minutes_wait::project_json(frame.input.get()).map_err(str::to_owned),
+        "prompt_cache" => return persona_core::prompt_cache::project_json(frame.input.get()).map_err(str::to_owned),
         "reply_language" => {
             return persona_core::reply_language::project_json(frame.input.get()).map_err(str::to_owned);
         }

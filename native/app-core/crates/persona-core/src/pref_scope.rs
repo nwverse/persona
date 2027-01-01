@@ -134,8 +134,18 @@ fn validate_list(preferences: &[Preference]) -> Result<(), &'static str> {
     if preferences.len() > MAX_PREFERENCES {
         return Err("pref_scope: too many preferences");
     }
-    let mut seen = BTreeSet::new();
-    if preferences.iter().any(|p| !seen.insert(&p.0.key)) {
+    // Only four keys can resolve. Check those short lists without a tree, but
+    // preserve duplicate-before-value errors and bounded work on longer invalid lists.
+    let duplicate = if preferences.len() <= 4 {
+        preferences
+            .iter()
+            .enumerate()
+            .any(|(i, p)| preferences[..i].iter().any(|q| q.0.key == p.0.key))
+    } else {
+        let mut seen = BTreeSet::new();
+        preferences.iter().any(|p| !seen.insert(&p.0.key))
+    };
+    if duplicate {
         return Err("pref_scope: duplicate key");
     }
     Ok(())

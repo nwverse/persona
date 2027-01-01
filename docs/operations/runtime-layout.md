@@ -139,7 +139,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `finished-terminal-tails/` | [Node terminal reclaim](../../server/internal/node/agentexec/termhost/reclaim/finished_close.go) | No | No | Node-local terminal tails saved before reclaiming finished Agent panes. |
 | `start-evidence/` | [Node start diagnostics](../../server/internal/node/startevidence_bundle.go) | No | No | Capped local bundles (start script, pane capture, record) kept after a failed Agent start for diagnosis; safe to delete. |
 | `repos/` | [Node Git mirrors](../../server/internal/node/taskworkspace/local/repo_mirror.go) | No | No | Git mirrors and the repository locks shared with Node work stores. |
-| `runtime-packages/` | Node Agent bridges ([opencode](../../server/internal/node/opencodebridge.go), [Kiro](../../server/internal/node/kirobridge.go)) | No | No | Agent bridge packages installed and managed by the Node. |
+| `runtime-packages/` | Node Agent bridges ([opencode](../../server/internal/node/runtimehost/companions/opencode.go), [Kiro](../../server/internal/node/runtimehost/companions/kiro.go)) | No | No | Agent bridge packages installed and managed by the Node. |
 | `agy-profiles/` | [Node Antigravity profiles](../../server/internal/node/agy_profiles.go) | No | No | Local profile metadata and per-profile HOME directories. Native OAuth credentials reside in these private homes and stay on the device across Hub upgrades. |
 | `agy-usage/` | [Node Antigravity quota reads](../../server/internal/node/agentexec/agy/usagedir/usagedir.go) | No | No | One usage-only `~/.gemini` per Antigravity data directory: links to its sign-in and settings, rebuilt before every quota read, and closed whole as a secret folder. |
 | `cache/` | [Hub, Manager, and Node](../../server/internal/identity/paths.go) | No | No | Derived images, media, downloads, package caches, and Hub What's New highlights can be fetched or rebuilt. |
@@ -215,7 +215,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `guest-meeting/` | [Node meeting guests](../../server/internal/node/assistant/guest/prepare.go) | No | No | Node-local work directories for short-lived meeting guests. |
 | `memory-merge/` | [Node memory merge](../../server/internal/node/assistant/memory/merge.go) | No | No | Node-local recovery files from Assistant memory merge runs. |
 | `memory-dream/` | [Node memory organization](../../server/internal/node/localext/dream_change.go) | No | No | Node-local receipts and recovery copies for Assistant memory organization. |
-| `agy-proxy` | [Node Antigravity bridge](../../server/internal/node/agybridge.go) | No | No | Node-local Antigravity bridge endpoint information. |
+| `agy-proxy` | [Node Antigravity bridge](../../server/internal/node/runtimehost/companions/agy.go) | No | No | Node-local Antigravity bridge endpoint information. |
 | `agy-hooks.off` | [Node Antigravity hooks](../../server/internal/node/agyhooks.go) | No | No | Local preference to leave Antigravity hooks uninstalled. |
 | `cursor-hooks.off` | [Node Cursor CLI hooks](../../server/internal/node/agentexec/cursor/cursorhooks.go) | No | No | Local preference to leave Cursor CLI hooks uninstalled. |
 | `cursor-usage.off` | Operator and [Node Cursor CLI usage probe](../../server/internal/node/agentexec/cursor/usage_probe.go) | No | No | Local preference to skip Cursor CLI quota probes. |

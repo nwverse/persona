@@ -657,6 +657,10 @@ runs, not page timers or redirects scheduled after the call returns. A popup can
 `waitForEvent("popup")` returns it, so popups are outside this slice's site boundary; extensions should navigate with
 `task.newPage()` and `page.goto()` instead.
 
+A new task space's first tab may open on the browser's own new tab page. While it has been nowhere else, the node empties
+it to `about:blank` before the script runs. Every other address outside the declared sites is refused, internal browser
+pages included.
+
 **Compatibility:** a `browser.run` grant with no `permissions.browser.sites` keeps today's all-site behavior for one
 compatibility release. Its install and extension pages show a visible warning that the access is not limited to
 declared sites. The next release will deny undeclared navigation for those extensions too; extension authors must add

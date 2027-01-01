@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
+	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,12 +24,8 @@ func (n *Node) agyDesktopHostPIDs() []int {
 	return agyDesktopHubPIDsOf(n.home)
 }
 
-func agyDesktopFileOwnedByCurrentUser(info os.FileInfo) bool {
-	return agy.DesktopFileOwnedByCurrentUser(info)
-}
-
 func readAgyDesktopHubPIDs(home string) []int {
-	return agy.ReadDesktopHubPIDs(home, agyDesktopHubAlive)
+	return agy.ReadDesktopHubPIDs(home, companions.DesktopHubAlive)
 }
 
 // boundQuietAgyAssistantsIn drops from rows the Antigravity assistant conversations that are quiet (a compaction in

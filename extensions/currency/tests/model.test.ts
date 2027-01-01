@@ -172,3 +172,161 @@ test("zero fractional rates are rejected, terminating decimals round half-up, an
     assert.equal(JSON.parse(view.state ?? "{}").converted, false);
   } finally { renderer.dispose(); }
 });
+
+test("formatForDisplay preserves exact decimals beyond binary float precision across locales and fallback", () => {
+  const cmToM = unitConversion("99999999999999999", "cm", "m");
+  assert.equal(cmToM.result, "999999999999999.99");
+  const displayed = formatForDisplay(cmToM.result, "en");
+  assert.equal(displayed, "999,999,999,999,999.99");
+  assert.equal(displayed.replace(/,/g, ""), cmToM.result);
+
+  // Boundary decimals with <= 15 integer digits where Number(rounded) rounds or drops digits.
+  assert.equal(formatForDisplay("999999999999999.01", "en"), "999,999,999,999,999.01");
+  assert.equal(formatForDisplay("-999999999999999.99", "en"), "-999,999,999,999,999.99");
+  assert.equal(formatForDisplay("-999999999999999.01", "en"), "-999,999,999,999,999.01");
+  assert.equal(formatForDisplay("99999999999999.99", "en"), "99,999,999,999,999.99");
+  assert.equal(formatForDisplay("10000000000.000001", "en"), "10,000,000,000.000001");
+  assert.equal(formatForDisplay("100000000000.000001", "en"), "100,000,000,000.000001");
+  assert.equal(formatForDisplay("123456789012.345679", "en"), "123,456,789,012.345679");
+  assert.equal(formatForDisplay("999999999999999", "en"), "999,999,999,999,999");
+
+  // Half-up rounding at the 7th fractional digit still carries accurately at 15+ digits.
+  assert.equal(formatForDisplay("999999999999999.9999994", "en"), "999,999,999,999,999.999999");
+  assert.equal(formatForDisplay("999999999999999.9999995", "en"), "1000000000000000");
+
+  // >15 integer digits preserve the existing ungrouped rounded string contract unchanged.
+  assert.equal(formatForDisplay("99999999999999999", "en"), "99999999999999999");
+  assert.equal(formatForDisplay("999999999999999999.999999", "en"), "999999999999999999.999999");
+  assert.equal(formatForDisplay("-99999999999999999.5", "de"), "-99999999999999999.5");
+
+  // Non-English locales and invalid-locale fallback preserve exact digits too.
+  assert.equal(formatForDisplay("999999999999999.99", "de"), "999.999.999.999.999,99");
+  assert.equal(formatForDisplay("999999999999999.99", "zh-Hans"), "999,999,999,999,999.99");
+  assert.equal(formatForDisplay("999999999999999.99", "ja"), "999,999,999,999,999.99");
+  assert.equal(formatForDisplay("999999999999999.99", "bad_locale_!!!"), "999,999,999,999,999.99");
+  assert.equal(formatForDisplay("999999999999999.01", "bad_locale_!!!"), "999,999,999,999,999.01");
+
+  // Ordinary values, small values, and negative zero remain unchanged.
+  assert.equal(formatForDisplay("1234.5678909", "en"), "1,234.567891");
+  assert.equal(formatForDisplay("-0.0000004", "en"), "0");
+  assert.equal(formatForDisplay("-0.0000005", "en"), "-0.000001");
+
+  // Extreme magnitudes (>15 integer digits) preserve the exact rounded string verbatim.
+  const huge = `${"9".repeat(320)}.12`;
+  assert.equal(formatForDisplay(huge, "en"), huge);
+});
+
+test("formatForDisplay matches an independent pure-string decimal oracle across bounded seeded inputs", () => {
+  // Independent string-only half-up rounding (6 digits) + grouping oracle (no Number() or BigInt rounding).
+  function oracleRound6(raw: string): { neg: boolean; whole: string; frac: string } {
+    let neg = raw.startsWith("-");
+    const unsigned = neg ? raw.slice(1) : raw;
+    const [rawWhole, rawFrac = ""] = unsigned.split(".");
+    let whole = rawWhole.replace(/^0+(?=\d)/, "") || "0";
+    let frac = rawFrac;
+    if (frac.length > 6) {
+      const roundUp = frac[6] >= "5";
+      frac = frac.slice(0, 6);
+      if (roundUp) {
+        const digits = (whole + frac).split("").map(ch => ch.charCodeAt(0) - 48);
+        let carry = 1;
+        for (let i = digits.length - 1; i >= 0 && carry; i--) {
+          const sum = digits[i] + carry;
+          digits[i] = sum % 10;
+          carry = Math.floor(sum / 10);
+        }
+        if (carry) digits.unshift(1);
+        const joined = digits.join("");
+        whole = joined.slice(0, joined.length - 6);
+        frac = joined.slice(joined.length - 6);
+      }
+    }
+    frac = frac.replace(/0+$/, "");
+    if (whole === "0" && frac === "") neg = false;
+    return { neg, whole, frac };
+  }
+
+  function oracleFormat(raw: string, groupSep: string, decSep: string): string {
+    const { neg, whole, frac } = oracleRound6(raw);
+    if (whole.length > 15) return (neg ? "-" : "") + whole + (frac ? `.${frac}` : "");
+    const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, groupSep);
+    return (neg ? "-" : "") + grouped + (frac ? `${decSep}${frac}` : "");
+  }
+
+  // Deterministic LCG PRNG (no Math.random or wall clock).
+  let state = 0x51f15e;
+  const nextInt = (max: number) => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state % max;
+  };
+  const randDigits = (len: number, nonzeroFirst = false) => {
+    let out = "";
+    for (let i = 0; i < len; i++) {
+      out += String(i === 0 && nonzeroFirst ? 1 + nextInt(9) : nextInt(10));
+    }
+    return out;
+  };
+
+  const samples: string[] = [];
+  for (let i = 0; i < 240; i++) {
+    const neg = nextInt(3) === 0;
+    let whole: string;
+    let frac: string;
+    const bucket = i % 6;
+    if (bucket === 0) {
+      // Float64 danger zone: 10..15 integer digits + 2..6 fractional digits (>15 sig digits).
+      whole = nextInt(2) === 0 ? "9".repeat(12 + nextInt(4)) : randDigits(11 + nextInt(5), true);
+      frac = nextInt(2) === 0 ? `${"0".repeat(nextInt(5))}${1 + nextInt(9)}` : randDigits(2 + nextInt(5));
+    } else if (bucket === 1) {
+      // Carry-into-integer rounding cases across varying integer lengths.
+      whole = nextInt(2) === 0 ? "9".repeat(1 + nextInt(18)) : randDigits(1 + nextInt(18), true);
+      frac = `999999${5 + nextInt(5)}`;
+    } else if (bucket === 2) {
+      // Large integer part (16..36 digits) with optional fractional digits.
+      whole = randDigits(16 + nextInt(21), true);
+      frac = nextInt(2) === 0 ? "" : randDigits(1 + nextInt(8));
+    } else if (bucket === 3) {
+      // Sub-unit values near zero, including rounding to 0 and +/-0.000001.
+      whole = "0";
+      frac = `${"0".repeat(nextInt(7))}${randDigits(1 + nextInt(4))}`;
+    } else {
+      // General mixed lengths (1..15 whole, 0..9 frac).
+      whole = nextInt(5) === 0 ? "0" : randDigits(1 + nextInt(15), true);
+      frac = nextInt(4) === 0 ? "" : randDigits(1 + nextInt(9));
+    }
+    samples.push(`${neg ? "-" : ""}${whole}${frac ? `.${frac}` : ""}`);
+  }
+
+  let floatUnsafeSmallWhole = 0;
+  let largeWhole = 0;
+  let negativeCount = 0;
+  let carryIntoWhole = 0;
+  let differsFromNumberPath = 0;
+
+  for (const raw of samples) {
+    const rounded = oracleRound6(raw);
+    const roundedCanonical = `${rounded.neg ? "-" : ""}${rounded.whole}${rounded.frac ? `.${rounded.frac}` : ""}`;
+    const expectedEn = oracleFormat(raw, ",", ".");
+    const expectedDe = oracleFormat(raw, ".", ",");
+
+    assert.equal(formatForDisplay(raw, "en"), expectedEn, `en mismatch for ${raw}`);
+    assert.equal(formatForDisplay(raw, "bad_locale_!!!"), expectedEn, `fallback mismatch for ${raw}`);
+    assert.equal(formatForDisplay(raw, "de"), expectedDe, `de mismatch for ${raw}`);
+
+    if (rounded.whole.length <= 15 && rounded.whole.length + rounded.frac.length > 15) {
+      floatUnsafeSmallWhole++;
+      const broken = new Intl.NumberFormat("en", { maximumFractionDigits: rounded.frac.length }).format(Number(roundedCanonical));
+      if (broken !== expectedEn) differsFromNumberPath++;
+    }
+    if (rounded.whole.length > 15) largeWhole++;
+    if (rounded.neg) negativeCount++;
+    const rawWhole = (raw.startsWith("-") ? raw.slice(1) : raw).split(".")[0].replace(/^0+(?=\d)/, "") || "0";
+    if (rounded.whole !== rawWhole) carryIntoWhole++;
+  }
+
+  assert.ok(floatUnsafeSmallWhole >= 30, `expected >= 30 float-unsafe small-whole samples, got ${floatUnsafeSmallWhole}`);
+  assert.ok(differsFromNumberPath >= 25, `expected >= 25 samples that break Number(), got ${differsFromNumberPath}`);
+  assert.ok(largeWhole >= 30, `expected >= 30 large-whole samples, got ${largeWhole}`);
+  assert.ok(negativeCount >= 30, `expected >= 30 negative samples, got ${negativeCount}`);
+  assert.ok(carryIntoWhole >= 10, `expected >= 10 carry-into-whole samples, got ${carryIntoWhole}`);
+});

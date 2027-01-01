@@ -185,7 +185,7 @@ func TestUpdateHandoverBusyReturnsToWaitingIdleAndRetries(t *testing.T) {
 }
 
 // Reproduces #10826 (HI-CE1) limits after a busy handover abort: turning auto updates off stops
-// an automatic update, repeated busy aborts respect the original manualIdle ceiling, and
+// an automatic update, repeated busy aborts respect the original grace period ceiling, and
 // "Update now" overrides the idle wait and makes canHandoverIdle return true.
 func TestUpdateHandoverBusyRespectsLimitsAndUpdateNow(t *testing.T) {
 	t.Run("auto off", func(t *testing.T) {
@@ -211,20 +211,28 @@ func TestUpdateHandoverBusyRespectsLimitsAndUpdateNow(t *testing.T) {
 		}
 	})
 
-	t.Run("manualIdle ceiling", func(t *testing.T) {
+	t.Run("grace period ceiling", func(t *testing.T) {
 		p := newPublisher(t, "v2-202611021700", 202611021700)
 		h, _, target, _ := updatingHub(t, p, "release")
 		h.upd.IdleEvery = 15 * time.Millisecond
-		h.upd.ManualIdle = 80 * time.Millisecond
-		h.upd.Handover = func(context.Context, string, int64) error { return hubedge.ErrBusy }
+		h.upd.IdleGrace = 80 * time.Millisecond
+		done := make(chan struct{})
+		h.upd.Handover = func(context.Context, string, int64) error {
+			until := h.upd.FrontWait.Deadline()
+			if until.IsZero() || time.Now().Before(until) {
+				return hubedge.ErrBusy
+			}
+			close(done)
+			return nil
+		}
 
 		ctx := context.Background()
 		requireNoError(t, resultError(h.upd.Check(ctx)))
 		requireNoError(t, h.upd.Begin(ctx, false))
 
-		waitForUpdate(t, h.upd, "failed at manualIdle ceiling", func() bool { return h.upd.View().State == "failed" })
-		if b, _ := os.ReadFile(target); string(b) != "#!/bin/sh\necho old\n" {
-			t.Fatal("old binary was not restored after manualIdle timeout")
+		receiveWithin(t, done, 5*time.Second, "retry after activity deadline")
+		if b, _ := os.ReadFile(target); string(b) != string(p.script) || h.upd.ForceRequested() {
+			t.Fatal("failed to switch normally at the deadline")
 		}
 	})
 
@@ -245,11 +253,11 @@ func TestUpdateHandoverBusyRespectsLimitsAndUpdateNow(t *testing.T) {
 		requireNoError(t, resultError(h.upd.Check(ctx)))
 		requireNoError(t, h.upd.Begin(ctx, false))
 		waitForUpdate(t, h.upd, "waiting_idle", func() bool { return h.upd.View().State == "waiting_idle" })
-		if h.upd.CanHandoverIdle() == nil {
+		if h.upd.CanHandoverIdle(false) == nil {
 			t.Fatal("canHandoverIdle should be false while a session is working and now is false")
 		}
 		requireNoError(t, h.upd.Begin(ctx, true))
-		if h.upd.CanHandoverIdle() != nil {
+		if h.upd.CanHandoverIdle(false) != nil {
 			t.Fatal("canHandoverIdle should be true once Update now is requested")
 		}
 		receiveWithin(t, second, 5*time.Second, "Update now did not retry handover")

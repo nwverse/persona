@@ -67,10 +67,12 @@ func (h *topicsLifecycleHost) SetRunCtx(ctx context.Context) {
 	h.mu.Unlock()
 }
 
-func (h *topicsLifecycleHost) AutoOn(context.Context) bool {
+func (h *topicsLifecycleHost) Settings(context.Context) TopicSettings {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.auto
+	var s TopicSettings
+	s.Turn(AutoKey, h.auto)
+	return s
 }
 
 func (h *topicsLifecycleHost) SetAuto(v bool) {
@@ -79,35 +81,34 @@ func (h *topicsLifecycleHost) SetAuto(v bool) {
 	h.mu.Unlock()
 }
 
-func (h *topicsLifecycleHost) KnowledgeModel() JSONModel {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.model
+func (h *topicsLifecycleHost) newComponent() *Component {
+	c := New(h)
+	c.knowledgeHook = func() JSONModel {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.model
+	}
+	c.linkHook = func(session, machine string) string { return "/c/" + machine + "/" + session }
+	c.logicalSpaceHook = func(context.Context, *db.LogicalConversation) (string, bool) { return "", true }
+	c.logicalItemHook = h.logicalFullItem
+	c.logicalPageHook = h.logicalHistoryPage
+	return c
 }
 
 func (h *topicsLifecycleHost) Handle(pattern string, fn http.HandlerFunc) {
 	h.mux.HandleFunc(pattern, fn)
 }
 
-func (h *topicsLifecycleHost) WithRequestDeviceMemo(ctx context.Context) context.Context { return ctx }
-func (h *topicsLifecycleHost) RequestMachine(context.Context, string) string             { return "m1" }
-func (h *topicsLifecycleHost) PhysicalAliases(machine string) []string                   { return []string{machine} }
-func (h *topicsLifecycleHost) PhysicalSameMachine(a, b string) bool                      { return a == b }
-func (h *topicsLifecycleHost) Persistent(context.Context, string, string) bool           { return true }
-func (h *topicsLifecycleHost) ConversationLink(session, machine string) string {
-	return "/c/" + machine + "/" + session
-}
-func (h *topicsLifecycleHost) LogicalConversationSpace(context.Context, *db.LogicalConversation) (string, bool) {
-	return "", true
-}
-func (h *topicsLifecycleHost) TodoOpen(context.Context, string) bool { return false }
+func (h *topicsLifecycleHost) RequestMachine(context.Context, string) string   { return "m1" }
+func (h *topicsLifecycleHost) Persistent(context.Context, string, string) bool { return true }
+func (h *topicsLifecycleHost) TodoOpen(context.Context, string) bool           { return false }
 func (h *topicsLifecycleHost) TodoViews(context.Context, []db.AssistantConversationTopicRow) map[string]assistantwire.ConversationTopicTodoProjection {
 	return nil
 }
 func (h *topicsLifecycleHost) ConversationEvent(context.Context, string, any) {
 	h.eventCalls.Add(1)
 }
-func (h *topicsLifecycleHost) LogicalFullItem(_ context.Context, _ *db.LogicalConversation, _ string, p durablehistory.Params) (json.RawMessage, error) {
+func (h *topicsLifecycleHost) logicalFullItem(_ context.Context, _ *db.LogicalConversation, _ string, p durablehistory.Params) (json.RawMessage, error) {
 	h.mu.Lock()
 	items := append([]proto.Item(nil), h.items...)
 	h.mu.Unlock()
@@ -118,7 +119,7 @@ func (h *topicsLifecycleHost) LogicalFullItem(_ context.Context, _ *db.LogicalCo
 	}
 	return nil, errors.New("item not found")
 }
-func (h *topicsLifecycleHost) LogicalHistoryPage(_ context.Context, _ LogicalStore, _ *db.LogicalConversation, p durablehistory.Params) (durablehistory.Page, error) {
+func (h *topicsLifecycleHost) logicalHistoryPage(_ context.Context, _ LogicalStore, _ *db.LogicalConversation, p durablehistory.Params) (durablehistory.Page, error) {
 	h.mu.Lock()
 	items := append([]proto.Item(nil), h.items...)
 	h.mu.Unlock()
@@ -280,7 +281,7 @@ func TestOrganizeNilModelAndConcurrentSetModel(t *testing.T) {
 		store := &topicsLifecycleStore{logical: logical}
 		h := newTopicsLifecycleHost(t, store)
 		h.items = []proto.Item{{ID: "item-1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Review release plan"}}
-		c := New(h)
+		c := h.newComponent()
 		c.conversationTopicWorkers.After = func(time.Duration, func()) *time.Timer { return nil }
 		resolved := ConversationTopicResolved{
 			Key:     db.AssistantConversationTopicKey{MachineID: "m1", LogicalConversationID: "conv-nil-model"},
@@ -312,7 +313,7 @@ func TestOrganizeNilModelAndConcurrentSetModel(t *testing.T) {
 		m1 := topicsFuncModel{fn: func(context.Context, ai.Request, any) error { return nil }}
 		m2 := topicsFuncModel{fn: func(context.Context, ai.Request, any) error { return nil }}
 		h.model = m1
-		c := New(h)
+		c := h.newComponent()
 
 		var wg sync.WaitGroup
 		wg.Add(2)
@@ -352,7 +353,7 @@ func TestWorkerLifecycleRunCtxAndTimerBounds(t *testing.T) {
 			<-ctx.Done()
 			return ctx.Err()
 		}}
-		c := New(h)
+		c := h.newComponent()
 		c.conversationTopicWorkers.After = func(time.Duration, func()) *time.Timer { return nil }
 
 		done := make(chan struct{})
@@ -381,7 +382,7 @@ func TestWorkerLifecycleRunCtxAndTimerBounds(t *testing.T) {
 		h := newTopicsLifecycleHost(t, store)
 		h.SetRunCtx(nil)
 		h.SetAuto(false)
-		c := New(h)
+		c := h.newComponent()
 
 		panicked := false
 		var panicVal any
@@ -404,7 +405,7 @@ func TestWorkerLifecycleRunCtxAndTimerBounds(t *testing.T) {
 
 	t.Run("clear backoff does not leak timerGen and synchronous callback does not leak timers", func(t *testing.T) {
 		h := newTopicsLifecycleHost(t, nil)
-		c := New(h)
+		c := h.newComponent()
 		for i := range 50 {
 			c.conversationTopicsClearBackoff(db.AssistantConversationTopicKey{
 				MachineID:             "m1",
@@ -465,7 +466,7 @@ func TestWorkerLifecycleRunCtxAndTimerBounds(t *testing.T) {
 		runCtx, cancelRun := context.WithCancel(t.Context())
 		cancelRun()
 		h.SetRunCtx(runCtx)
-		c := New(h)
+		c := h.newComponent()
 		c.conversationTopicsChanged(db.AssistantConversationTopicKey{MachineID: "m1", LogicalConversationID: "conv-stopped"}, 2)
 		c.conversationTopicEvents.mu.Lock()
 		pending := len(c.conversationTopicEvents.pending)
@@ -498,7 +499,7 @@ func TestManualRefreshDoesNotAuthorizeSubsequentAutoPassWhenOff(t *testing.T) {
 		return nil
 	}}
 
-	c := New(h)
+	c := h.newComponent()
 	key := db.AssistantConversationTopicKey{MachineID: "m1", LogicalConversationID: "conv-manual-leak"}
 	jobKey := conversationTopicJobKey(key)
 	c.conversationTopicWorkers.Running = map[string]bool{jobKey: true}
@@ -567,7 +568,7 @@ func TestSendReceiptAndRouteTargetNormalization(t *testing.T) {
 				h.spaceConvFn = func(context.Context, string, string, *string) (proto.Session, error) {
 					return proto.Session{SessionID: targetFull}, nil
 				}
-				c := New(h)
+				c := h.newComponent()
 				resolved := ConversationTopicResolved{Key: db.AssistantConversationTopicKey{MachineID: "m1", LogicalConversationID: "conv-src"}}
 				items := []proto.Item{
 					{ID: "item-send", Seq: 1, Kind: proto.KindToolUse, ToolUseID: "tu-1", ToolName: "conversation_send",
@@ -602,7 +603,7 @@ func TestSendReceiptAndRouteTargetNormalization(t *testing.T) {
 		h.spaceConvFn = func(context.Context, string, string, *string) (proto.Session, error) {
 			return proto.Session{}, errors.New("not listed")
 		}
-		c := New(h)
+		c := h.newComponent()
 		c.Routes()
 
 		// POST /topics/items with 8-char prefix target.
@@ -666,7 +667,7 @@ func TestOrganizeSuppressesRemovalsWhenSanitizeDropsProposal(t *testing.T) {
 		res.RemovedTopicIDs = []string{"saved"}
 		return nil
 	}}
-	c := New(h)
+	c := h.newComponent()
 	c.conversationTopicWorkers.After = func(time.Duration, func()) *time.Timer { return nil }
 	resolved := ConversationTopicResolved{
 		Key:     db.AssistantConversationTopicKey{MachineID: "m1", LogicalConversationID: "conv-merge-drop"},

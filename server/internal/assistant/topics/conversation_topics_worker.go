@@ -450,7 +450,7 @@ func (c *Component) deferConversationTopicPaused(resolved ConversationTopicResol
 func (c *Component) generationJobAllowed(manual bool) bool {
 	// An owner's explicit refresh is manual. Automatic event passes and their retries are not, and stop while the
 	// automatic-organization setting is off.
-	return manual || c.host.AutoOn(context.Background())
+	return manual || c.host.Settings(context.Background()).Auto()
 }
 
 func (c *Component) scheduleConversationTopics(resolved ConversationTopicResolved) {
@@ -623,7 +623,7 @@ func (c *Component) runConversationTopicJob(job conversationTopicJob) {
 }
 
 func (c *Component) TurnSettled(ctx context.Context, machine, sid string) {
-	if !c.host.AutoOn(ctx) {
+	if !c.host.Settings(ctx).Auto() {
 		return
 	}
 	if !c.host.HistoryEligible(ctx, machine, sid) {
@@ -756,7 +756,7 @@ func (c *Component) conversationTopicAnchorIntact(ctx context.Context, resolved 
 		return false, nil
 	}
 	from, through := seq, seq
-	anchor, err := c.host.LogicalHistoryPage(ctx, resolved.Store, resolved.Logical, durablehistory.Params{
+	anchor, err := c.logicalHistoryPage(ctx, resolved.Store, resolved.Logical, durablehistory.Params{
 		SessionID: resolved.Logical.SessionID, From: &from, Through: &through, LazyImages: true,
 	})
 	if err != nil {
@@ -829,7 +829,7 @@ func (c *Component) readConversationTopicHistoryOnce(ctx context.Context, resolv
 	if coldStart && after == 0 {
 		// Cold-starting a long conversation from sequence 0 wastes passes on weeks-old history before reaching recent turns.
 		// Probe the tail once and bound the initial scan to the most recent window when the conversation exceeds it.
-		tail, err := c.host.LogicalHistoryPage(ctx, resolved.Store, resolved.Logical, durablehistory.Params{
+		tail, err := c.logicalHistoryPage(ctx, resolved.Store, resolved.Logical, durablehistory.Params{
 			SessionID: resolved.Logical.SessionID, Limit: 1, LazyImages: true,
 		})
 		if err != nil {
@@ -841,7 +841,7 @@ func (c *Component) readConversationTopicHistoryOnce(ctx context.Context, resolv
 	}
 	for pageIndex := 0; pageIndex < conversationTopicHistoryPages; pageIndex++ {
 		cursor := after
-		page, err := c.host.LogicalHistoryPage(ctx, resolved.Store, resolved.Logical, durablehistory.Params{
+		page, err := c.logicalHistoryPage(ctx, resolved.Store, resolved.Logical, durablehistory.Params{
 			SessionID: resolved.Logical.SessionID, After: &cursor, Limit: conversationTopicPageSize, LazyImages: true,
 		})
 		if err != nil {
@@ -1145,7 +1145,7 @@ func (c *Component) conversationTopicModel() JSONModel {
 	if override != nil {
 		return override
 	}
-	return c.host.KnowledgeModel()
+	return c.knowledgeModel()
 }
 
 // conversationTopicSanitizeDroppedProposal reports whether any writable model

@@ -78,6 +78,7 @@ internal fun Item.searchFields(): List<Pair<String, String>> = buildList {
         "text" -> if (role == "user") {
             // A message Persona wrote for the model: the line the chat shows (and what a scheduled task asks).
             val injected = injectedOf(this@searchFields)
+            if (persona.core.data.ProjectionAdapters.enabled) observeInjected(this@searchFields, injected)
             if (injected != null) add("event", listOfNotNull(injected.line, injected.detail).joinToString("\n"))
             else userSearchFields(text.orEmpty()).forEach { (group, value) -> add(group, value) }
         } else add("text", assistantCardText(text.orEmpty()))

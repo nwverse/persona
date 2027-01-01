@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agytest"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -238,8 +239,7 @@ func TestAgyProfileDisableNotifiesLaunchersChangedOnDrainFailure(t *testing.T) {
 	go func() { _ = nodePeer.Serve(ctx, c1) }()
 
 	reg := newRuntimeDir()
-	h := linkRuntime(t, reg, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID})
-	h.MarkAgy(true, false)
+	linkRuntimeSpec(t, reg, runtimeowner.NewOpenConn(nil), runtimewire.Hello{Runtime: agyRuntimeID}, true)
 	n := &Node{
 		home:     home,
 		peer:     nodePeer,

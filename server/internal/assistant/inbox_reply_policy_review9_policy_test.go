@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"errors"
+
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -276,9 +277,9 @@ func replyPolicyReview9PolicyCheckMergedReplacementLegacy(t *testing.T, h *inbox
 
 func TestInboxReplyPolicyMergeChainTrimPreservesActiveInstruction(t *testing.T) {
 	h, it, instruction := replyPolicyReview9PolicyMergedInstructionLegacy(t, func(base time.Time) []record.InboxChainEntry {
-		entries := make([]record.InboxChainEntry, 0, chainMax)
-		for i := 0; i < chainMax; i++ {
-			entries = append(entries, record.InboxChainEntry{Kind: ChainReported, At: base.Add(time.Duration(i) * time.Millisecond), Detail: "synthetic-member-progress-" + strconv.Itoa(i)})
+		entries := make([]record.InboxChainEntry, 0, record.ChainMax)
+		for i := 0; i < record.ChainMax; i++ {
+			entries = append(entries, record.InboxChainEntry{Kind: record.ChainReported, At: base.Add(time.Duration(i) * time.Millisecond), Detail: "synthetic-member-progress-" + strconv.Itoa(i)})
 		}
 		return entries
 	})
@@ -287,7 +288,7 @@ func TestInboxReplyPolicyMergeChainTrimPreservesActiveInstruction(t *testing.T) 
 }
 
 func TestInboxReplyPolicyMergeMemberDecisionDoesNotConsumeSurvivorInstruction(t *testing.T) {
-	for _, decision := range []string{ChainConfirmed, ChainRejected} {
+	for _, decision := range []string{record.ChainConfirmed, record.ChainRejected} {
 		t.Run(decision, func(t *testing.T) {
 			h, it, instruction := replyPolicyReview9PolicyMergedInstructionLegacy(t, func(base time.Time) []record.InboxChainEntry {
 				return []record.InboxChainEntry{{Kind: decision, At: base, Detail: "Decision about the member row's own suggestion"}}
@@ -465,7 +466,7 @@ func TestInboxReplyPolicyEditedAgentInstructionRequiresTextReviewLegacySchema(t 
 	it.Context = "Synthetic original conversation for an edited Agent instruction"
 	it.ReplyCategory, it.ReplyMode = "ordinary_coordination", record.ReplyRouteOwnerDraft
 	it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
-	g := &record.InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the original request", At: time.Now(), MachineID: "server", Cwd: "/work"}
+	g := &record.InboxSuggestion{Version: 1, Kind: record.SuggestAgent, Text: "Inspect the original request", At: time.Now(), MachineID: "server", Cwd: "/work"}
 	record.SnapshotReplyPolicy(g, it, legacyReplyPolicyTestConfig())
 	it.Suggestion = g
 	h.Service.originSet(t.Context(), "server", "parent-session", conversationhistory.OriginInbox, it.ID, "")
@@ -827,7 +828,7 @@ func TestInboxReplyPolicyEditedAgentInstructionRequiresTextReview(t *testing.T) 
 		replyPolicyTestSetContentVersion(it, record.ReplyPolicyContentVersion(it))
 		replyPolicyTestSetPolicyRevision(it, "test-v1")
 	}
-	g := &record.InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the original request", At: time.Now(), MachineID: "server", Cwd: "/work"}
+	g := &record.InboxSuggestion{Version: 1, Kind: record.SuggestAgent, Text: "Inspect the original request", At: time.Now(), MachineID: "server", Cwd: "/work"}
 	record.SnapshotReplyPolicy(g, it, replyPolicyTestConfig())
 	it.Suggestion = g
 	h.Service.originSet(t.Context(), "server", "parent-session", conversationhistory.OriginInbox, it.ID, "")

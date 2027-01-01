@@ -196,6 +196,13 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectScreenInput(input: String): String
 
+    /** Off-thread host/debug replays only. A non-null empty string signals failure. */
+    @JvmStatic external fun projectGraphLayout(input: String): String
+
+    @JvmStatic external fun projectMinutesWait(input: String): String
+
+    @JvmStatic external fun projectPromptCache(input: String): String
+
     /** Host/debug replays only. These do not replace hub counts, settings or file previews. */
     @JvmStatic external fun projectTodoCounts(input: String): String
 

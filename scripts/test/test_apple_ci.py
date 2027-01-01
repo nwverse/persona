@@ -1302,6 +1302,7 @@ class MacOSDeploymentFloorTests(unittest.TestCase):
         "PersonaChat": [".iOS(.v18)", ".visionOS(.v26)"],
         "PersonaClientInfo": [".iOS(.v18)", ".visionOS(.v26)", ".watchOS(.v10)"],
         "PersonaCore": [".iOS(.v18)"],
+        "PersonaDesign": [".iOS(.v18)", ".visionOS(.v26)", ".watchOS(.v10)"],
         "PersonaKit": [".iOS(.v18)", ".visionOS(.v26)"],
         "PersonaSettings": [".iOS(.v18)", ".visionOS(.v26)"],
         "PersonaSSH": [".iOS(.v18)", ".visionOS(.v26)"],
@@ -1357,6 +1358,7 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
         "PersonaSettings unit tests",
         "PersonaChat unit tests",
         "PersonaAssistant unit tests",
+        "PersonaDesign unit tests",
         "PersonaKit unit tests",
         "PersonaScreenCore unit tests",
         "PersonaScreenKit unit tests",
@@ -1923,6 +1925,7 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
             "PersonaSettings unit tests",
             "PersonaChat unit tests",
             "PersonaAssistant unit tests",
+            "PersonaDesign unit tests",
             "PersonaKit unit tests",
             "Blocking calls on the main actor (isolation lint)",
             "Resolve Swift packages (Persona)",
@@ -2080,7 +2083,7 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
                 elif lane == "packages":
                     self.assertIn("PersonaSSH native tunnel integration tests", labels)
                     self.assertIn("PersonaClientInfo unit tests", labels)
-                    for package in ("PersonaAppCore", "PersonaSettings", "PersonaChat", "PersonaAssistant"):
+                    for package in ("PersonaAppCore", "PersonaSettings", "PersonaChat", "PersonaAssistant", "PersonaDesign"):
                         with self.subTest(package=package):
                             label = f"{package} unit tests"
                             self.assertEqual(labels.count(label), 1)
@@ -2089,7 +2092,10 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
                             self.assertTrue(command[4].endswith(f"/source/apple/Packages/{package}"))
                             self.assertEqual(command[5], "--scratch-path")
                             self.assertTrue(command[6].endswith(f"/spm-cache/{package}"))
-                            self.assertEqual(command[7:], ["-Xswiftc", "-warnings-as-errors"])
+                            flags = ["-Xswiftc", "-warnings-as-errors"]
+                            if package == "PersonaDesign":
+                                flags += ["-Xswiftc", "-strict-concurrency=complete"]
+                            self.assertEqual(command[7:], flags)
                     self.assertIn("PersonaKit unit tests", labels)
                     self.assertNotIn("Unsigned iOS and embedded watch/extensions build", labels)
 

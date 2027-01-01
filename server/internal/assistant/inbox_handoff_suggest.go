@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
-	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"strings"
 	"sync"
 	"time"
+
+	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"

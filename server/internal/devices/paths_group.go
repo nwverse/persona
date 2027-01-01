@@ -251,7 +251,20 @@ func (d *Devices) fleetRegroup() {
 			started = append(started, derivedStart{m: m, mctx: mctx, hubID: hubID})
 		}
 	}
-	changed := len(gone) > 0 || len(started) > 0 || !maps.Equal(newAbsorbed, f.absorbed) || !samePaths(f.paths, newPaths)
+	// A regroup can move an alias between owners. Both owners' projections
+	// depend on their alias sets, even if neither session list changed.
+	var changedIDs []string
+	for m, paths := range f.paths {
+		if !samePaths(paths, newPaths[m]) {
+			changedIDs = append(changedIDs, m.cfg.ID)
+		}
+	}
+	for m := range newPaths {
+		if _, existed := f.paths[m]; !existed {
+			changedIDs = append(changedIDs, m.cfg.ID)
+		}
+	}
+	changed := len(gone) > 0 || len(started) > 0 || !maps.Equal(newAbsorbed, f.absorbed) || len(changedIDs) > 0
 	f.derived, f.derivedByID, f.absorbed, f.paths, f.pathOwner = newDerived, newDerivedByID, newAbsorbed, newPaths, newPathOwner
 	f.order = append(listed, derivedList...)
 	nIDs := len(f.ids)
@@ -264,11 +277,9 @@ func (d *Devices) fleetRegroup() {
 		close(f.changed)
 		f.changed = make(chan struct{})
 		wake = slices.AppendSeq(slices.Clone(cfgs), maps.Keys(newPaths))
+		d.bumpSessionsSeq(changedIDs...)
 	}
 	f.mu.Unlock()
-	if changed {
-		d.bumpSessionsSeq()
-	}
 	d.netCutBeforeStop(gone, nil)
 	for m, cancel := range cancels {
 		if cancel != nil {
@@ -329,10 +340,8 @@ func orderPaths(ps []*nodePath) []*nodePath {
 	})
 	return ps
 }
-func samePaths(a, b map[*Machine][]*nodePath) bool {
-	return maps.EqualFunc(a, b, func(pa, pb []*nodePath) bool {
-		return slices.EqualFunc(pa, pb, func(x, y *nodePath) bool { return x.key == y.key && x.src == y.src && x.rec.Avail == y.rec.Avail })
-	})
+func samePaths(a, b []*nodePath) bool {
+	return slices.EqualFunc(a, b, func(x, y *nodePath) bool { return x.key == y.key && x.src == y.src && x.rec.Avail == y.rec.Avail })
 }
 func (d *Devices) wakeOwnerOf(m *Machine) {
 	d.fleet.mu.Lock()

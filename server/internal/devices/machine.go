@@ -1281,8 +1281,8 @@ func (m *Machine) setSessionsStateDelta(list []proto.Session, markInitial, compl
 	}
 	m.sessionsUnforwarded = false
 	m.lastSeen = time.Now().UTC()
+	m.d.bumpSessionsSeq(m.cfg.ID)
 	m.mu.Unlock()
-	m.d.bumpSessionsSeq()
 	m.lanes.observeSessions(list)
 	m.sendRouteFences(fences)
 	return annotated
@@ -1422,11 +1422,21 @@ func (m *Machine) appendSessionListState(dst []proto.Session, now time.Time) ([]
 func (m *Machine) sessionsWhere(keep func(*proto.Session) bool) []proto.Session {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var out []proto.Session
-	for i := range m.sessions { // by index: a range value copies every (large) session it passes
+	// Record positions so keep runs once per row and the large result rows
+	// never need to move during slice growth under the machine lock.
+	var first [16]int
+	hits := first[:0]
+	for i := range m.sessions {
 		if keep(&m.sessions[i]) {
-			out = append(out, m.sessions[i])
+			hits = append(hits, i)
 		}
+	}
+	if len(hits) == 0 {
+		return nil
+	}
+	out := make([]proto.Session, len(hits))
+	for i, pos := range hits {
+		out[i] = m.sessions[pos]
 	}
 	return out
 }
@@ -1563,11 +1573,9 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			}
 			if len(changed) > 0 {
 				m.recordDeltaLocked(SessionDelta{changed: changed})
+				m.d.bumpSessionsSeq(m.cfg.ID)
 			}
 			m.mu.Unlock()
-			if len(changed) > 0 {
-				m.d.bumpSessionsSeq()
-			}
 		}
 	case "session.items":
 		var p struct {
