@@ -358,6 +358,7 @@ func TestRootHelpersAndScanGate(t *testing.T) {
 	// t.TempDir is absolute on every platform; "/tmp/..." is not on Windows.
 	tmp := t.TempDir()
 	home1, customAgy, home2 := filepath.Join(tmp, "home1"), filepath.Join(tmp, "custom-agy"), filepath.Join(tmp, "home2")
+	defaultRoot := filepath.Join(tmp, "default")
 	if got := agyswarm.DataDirFromEnvMap(map[string]string{
 		"HOME":                       home1,
 		"ANTIGRAVITY_CLI_CONFIG_DIR": customAgy,
@@ -381,31 +382,31 @@ func TestRootHelpersAndScanGate(t *testing.T) {
 		calls.Add(1)
 		return root2
 	}
-	gate.ScanPID(&mu, &extra, "/tmp/default", 1234, func() time.Time { return now }, 30*time.Second, readPID)
-	gate.ScanPID(&mu, &extra, "/tmp/default", 1234, func() time.Time { return now.Add(5 * time.Second) }, 30*time.Second, readPID)
+	gate.ScanPID(&mu, &extra, defaultRoot, 1234, func() time.Time { return now }, 30*time.Second, readPID)
+	gate.ScanPID(&mu, &extra, defaultRoot, 1234, func() time.Time { return now.Add(5 * time.Second) }, 30*time.Second, readPID)
 	if calls.Load() != 1 || len(extra) != 1 || extra[0] != root2 {
 		t.Fatalf("ScanPID calls=%d extra=%v", calls.Load(), extra)
 	}
-	gate.ScanPID(&mu, &extra, "/tmp/default", 1234, func() time.Time { return now.Add(-time.Minute) }, 30*time.Second, readPID)
+	gate.ScanPID(&mu, &extra, defaultRoot, 1234, func() time.Time { return now.Add(-time.Minute) }, 30*time.Second, readPID)
 	if calls.Load() != 2 {
 		t.Fatalf("ScanPID calls after backward clock step = %d, want 2", calls.Load())
 	}
 
 	ctx, cancel := context.WithCancel(t.Context())
 	var paneCalls int
-	gate.ScanPane(ctx, &mu, &extra, "/tmp/default", "w1:p1", func() time.Time { return now }, 30*time.Second, func(context.Context, string) []string {
+	gate.ScanPane(ctx, &mu, &extra, defaultRoot, "w1:p1", func() time.Time { return now }, 30*time.Second, func(context.Context, string) []string {
 		paneCalls++
 		cancel()
 		return nil
 	})
-	gate.ScanPane(t.Context(), &mu, &extra, "/tmp/default", "w1:p1", func() time.Time { return now.Add(time.Second) }, 30*time.Second, func(context.Context, string) []string {
+	gate.ScanPane(t.Context(), &mu, &extra, defaultRoot, "w1:p1", func() time.Time { return now.Add(time.Second) }, 30*time.Second, func(context.Context, string) []string {
 		paneCalls++
 		return nil
 	})
 	if paneCalls != 2 {
 		t.Fatalf("ScanPane calls after canceled scan = %d, want 2", paneCalls)
 	}
-	gate.ScanPane(t.Context(), &mu, &extra, "/tmp/default", "w1:p1", func() time.Time { return now.Add(-time.Minute) }, 30*time.Second, func(context.Context, string) []string {
+	gate.ScanPane(t.Context(), &mu, &extra, defaultRoot, "w1:p1", func() time.Time { return now.Add(-time.Minute) }, 30*time.Second, func(context.Context, string) []string {
 		paneCalls++
 		return nil
 	})
@@ -413,7 +414,7 @@ func TestRootHelpersAndScanGate(t *testing.T) {
 		t.Fatalf("ScanPane calls after backward clock step = %d, want 3", paneCalls)
 	}
 
-	pfx := agyswarm.PrefixForRoot("/tmp/default", root2, "agy", func(yield func(string, string, string) bool) {
+	pfx := agyswarm.PrefixForRoot(defaultRoot, root2, "agy", func(yield func(string, string, string) bool) {
 		yield("agy2", root2, "work-"+testCoordUUID)
 	}, func(a, b string) bool { return a == b })
 	if pfx != "work-" {
