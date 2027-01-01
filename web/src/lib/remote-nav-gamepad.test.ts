@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { readPads, REPEAT_AFTER_MS, REPEAT_EVERY_MS, watchPads, type PadLike, type PadState } from "./gamepad";
+import { readPads, REPEAT_AFTER_MS, REPEAT_EVERY_MS, watchPads, type PadLike, type PadState } from "./remote-nav-gamepad";
 
 const pad = (down: number[] = [], axes: number[] = [0, 0], more: Partial<PadLike> = {}): PadLike =>
   ({ index: 0, connected: true, mapping: "standard", axes, buttons: Array.from({ length: 17 }, (_, i) => ({ pressed: down.includes(i) })), ...more });

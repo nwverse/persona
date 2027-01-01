@@ -1,6 +1,6 @@
 // Which key events are the six keys. Remotes, presenters and TV browsers send different names for the same button
 // (docs in the RFC's key table); anything with a modifier, and anything an input method is composing, is not ours.
-import type { RemoteKey } from "./model";
+import type { RemoteKey } from "./remote-nav-model";
 
 export interface KeyLike {
   key: string;

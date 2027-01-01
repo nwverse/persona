@@ -1,7 +1,7 @@
 # Six-key navigation
 
 `cases.json` says where the focus goes when up, down, left, right, confirm or back is pressed, so that every client moves the
-same way. `web/src/remote-nav/model.ts` is the reference implementation and `model.test.ts` reads every case.
+same way. `web/src/lib/remote-nav-model.ts` is the reference implementation and `remote-nav-model.test.ts` reads every case.
 
 - `layouts`: named screens. A layout has `layers` (the page, then what lies over it; the last one takes the keys), a layer
   has `zones`, a zone has `stops`. Boxes are `[x, y, width, height]` in one coordinate space.

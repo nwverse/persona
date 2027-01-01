@@ -1,7 +1,7 @@
 // A game controller as the six keys (Gamepad API, standard mapping): the D-pad or the left stick moves, the bottom face
 // button confirms, the right one goes back. A controller sends no events, it has to be read: that happens only while one
 // is connected and the page is in front, and stops entirely otherwise.
-import type { PressEvent, RemoteKey } from "./model";
+import type { PressEvent, RemoteKey } from "./remote-nav-model";
 
 /** What is read of a controller, so the rules are tested with plain objects. */
 export interface PadLike {

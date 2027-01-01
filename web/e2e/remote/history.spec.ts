@@ -61,8 +61,11 @@ for (const phone of [true, false]) {
 }
 
 test("on a desktop the switch on adds no entry either, and the browser's Back goes a page back", async ({ open, page }) => {
+  const loaded: string[] = [];
+  page.on("request", (r) => loaded.push(new URL(r.url()).pathname));
   const remote = await open("/agents");
   await page.waitForTimeout(1500);
+  expect(loaded.some((p) => /remote-nav-controller/.test(p)), "the code loads with the switch on, so the checks above can fail").toBe(true);
   await remote.wake();
   await remote.walk("down", /给天气 App/, 30);
   await remote.press("ok");

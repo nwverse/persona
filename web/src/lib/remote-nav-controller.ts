@@ -1,13 +1,13 @@
-// Six-key navigation on the page: takes the keys before anything else does, asks model.ts what they mean for what
-// dom.ts sees, and carries it out. It owns the ring and the DOM focus while the remote is in use, and steps aside for
+// Six-key navigation on the page: takes the keys before anything else does, asks remote-nav-model.ts what they mean for what
+// remote-nav-dom.ts sees, and carries it out. It owns the ring and the DOM focus while the remote is in use, and steps aside for
 // the mouse and for a field the user clicked or typed into. Loaded only while Settings › Labs › Remote control is on.
-import { goBack } from "../lib/nav-stack";
-import { composing } from "../lib/send-history";
-import { GUARDED, isEditor, isTerminal, noteGuarded, overlays, scan, typingTarget, type Scan } from "./dom";
-import { backEntries, onAndroid } from "./android-back";
-import { watchPads, type PadEvent } from "./gamepad";
-import { remoteKey } from "./keys";
-import { backSteps, entry, press, repair, step, type Effect, type Held, type NavState, type Rect, type RemoteKey } from "./model";
+import { goBack } from "./nav-stack";
+import { composing } from "./send-history";
+import { GUARDED, isEditor, isTerminal, noteGuarded, overlays, scan, typingTarget, type Scan } from "./remote-nav-dom";
+import { backEntries, onAndroid } from "./remote-nav-android-back";
+import { watchPads, type PadEvent } from "./remote-nav-gamepad";
+import { remoteKey } from "./remote-nav-keys";
+import { backSteps, entry, press, repair, step, type Effect, type Held, type NavState, type Rect, type RemoteKey } from "./remote-nav-model";
 
 const EDITABLE = "input, textarea, select, [contenteditable=true], [contenteditable='']";
 const START: NavState = { focus: null, zone: null };

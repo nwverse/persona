@@ -4,7 +4,7 @@
 //
 // The entries are added as the user goes in, not one again after each Back: Chrome passes over an entry that was added
 // without a press in between, and Back would then leave the page with things still open.
-import { openOverlay, overlayDepth } from "../lib/back-close";
+import { openOverlay, overlayDepth } from "./back-close";
 
 export const onAndroid = (nav: Pick<Navigator, "userAgent"> = navigator): boolean => /\bAndroid\b/.test(nav.userAgent);
 

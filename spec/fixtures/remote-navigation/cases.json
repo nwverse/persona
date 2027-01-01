@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "about": "Six-key navigation, one set of cases for every client: layout + focus + key -> new focus. Rects are [x, y, width, height]. A layout's last layer takes the keys. `expect` lists what must hold of the new state (focus, zone, trail, memory, editing, by) and the effect; what it leaves out is not checked. Each platform's test reads this file; web/src/remote-nav/model.ts is the reference.",
+  "about": "Six-key navigation, one set of cases for every client: layout + focus + key -> new focus. Rects are [x, y, width, height]. A layout's last layer takes the keys. `expect` lists what must hold of the new state (focus, zone, trail, memory, editing, by) and the effect; what it leaves out is not checked. Each platform's test reads this file; web/src/lib/remote-nav-model.ts is the reference.",
   "layouts": {
     "conversation": {"layers": [
       {"id": "page", "zones": [

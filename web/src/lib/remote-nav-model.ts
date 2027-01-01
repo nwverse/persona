@@ -1,5 +1,5 @@
 // Six-key navigation (up, down, left, right, confirm, back): the rules, with no DOM, clock or React in them. The page's
-// side (dom.ts, controller.ts) describes what is on screen as a Layout, asks `step` what a key does, and carries out the
+// side (remote-nav-dom.ts, remote-nav-controller.ts) describes what is on screen as a Layout, asks `step` what a key does, and carries out the
 // Effect. spec/fixtures/remote-navigation/cases.json holds "layout + focus + key -> new focus" for every client to test
 // against, so a rule changes there first.
 //

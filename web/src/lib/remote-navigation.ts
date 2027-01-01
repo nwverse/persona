@@ -1,6 +1,6 @@
 // Whether the six-key remote control mode is on (Settings › Labs › Remote control). Local to this browser, off by
 // default: the remote is paired with this screen, which the hub cannot see. app-after-render.ts reads it after the first
-// screen and loads this and ../remote-nav only when it is on; nothing else changes while it is off.
+// screen and loads this and remote-nav-controller.ts only when it is on; nothing else changes while it is off.
 import { storePreference, subscribePreference } from "./labs";
 
 export const REMOTE_NAVIGATION_KEY = "persona.labs.remote_navigation";
@@ -40,7 +40,7 @@ export function startRemoteNavigation(): void {
       stop?.();
       stop = null;
     } else if (!stop) {
-      void import("../remote-nav/controller").then((m) => {
+      void import("./remote-nav-controller").then((m) => {
         if (mine === turn && !stop) stop = m.startRemote();
       }).catch(() => {});
     }

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { openOverlay, overlayDepth } from "../lib/back-close";
-import { backEntries, onAndroid } from "./android-back";
+import { openOverlay, overlayDepth } from "./back-close";
+import { backEntries, onAndroid } from "./remote-nav-android-back";
 
 const settled = () => new Promise((done) => setTimeout(done, 40));
 const goBack = async () => {

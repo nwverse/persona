@@ -1,7 +1,7 @@
-// The page as a Layout (model.ts): which controls can be seen, what zone each is in, and what lies on top. It reads the
+// The page as a Layout (remote-nav-model.ts): which controls can be seen, what zone each is in, and what lies on top. It reads the
 // landmarks and roles the page already has (main, the sidebar root, the side panel, the chat's scroller and dock,
 // dialogs and menus), so a page needs no code of its own to work with six keys.
-import { type Layer, type Layout, type Rect, type Stop, type Zone, type ZoneKind } from "./model";
+import { type Layer, type Layout, type Rect, type Stop, type Zone, type ZoneKind } from "./remote-nav-model";
 
 export interface Scan {
   layout: Layout;

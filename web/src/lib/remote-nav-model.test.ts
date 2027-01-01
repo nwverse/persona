@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import cases from "../../../spec/fixtures/remote-navigation/cases.json";
-import { backSteps, entry, press, repair, rowsOf, step, type Held, type Layout, type NavState, type PressEvent, type Rect, type RemoteKey } from "./model";
+import { backSteps, entry, press, repair, rowsOf, step, type Held, type Layout, type NavState, type PressEvent, type Rect, type RemoteKey } from "./remote-nav-model";
 
 const layouts = cases.layouts as unknown as Record<string, Layout>;
 const START: NavState = { focus: null, zone: null };

@@ -1,5 +1,5 @@
 // A game controller, played by made-up readings of navigator.getGamepads(): no controller was at hand. The rules for
-// each button are in src/remote-nav/gamepad.test.ts; here it goes through the page, with the same protection as keys.
+// each button are in src/lib/remote-nav-gamepad.test.ts; here it goes through the page, with the same protection as keys.
 import type { Page } from "@playwright/test";
 import { AGENT, appears, expect, test, type Hub, type Remote } from "./fixtures";
 

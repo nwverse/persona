@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { remoteKey } from "./keys";
+import { remoteKey } from "./remote-nav-keys";
 
 const ev = (key: string, more: object = {}) => ({ key, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, ...more });
 
