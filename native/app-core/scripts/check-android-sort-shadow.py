@@ -23,6 +23,8 @@ SHADOW_SYMBOLS = {
     "persona_core_project_triage": "To-do triage C replay",
     "Java_persona_core_rustcore_NativeBridge_projectSidebarChats": "sidebar chats replay",
     "persona_core_project_sidebar_chats": "sidebar chats C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectBackgroundFold": "background fold replay",
+    "persona_core_project_background_fold": "background fold C replay",
     "Java_persona_core_rustcore_NativeBridge_projectSessionSearch": "session search replay",
     "persona_core_project_session_search": "session search C replay",
     "Java_persona_core_rustcore_NativeBridge_projectInbox": "Inbox replay",

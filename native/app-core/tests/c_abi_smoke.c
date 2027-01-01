@@ -2024,6 +2024,66 @@ done:
     jfree(doc);
 }
 
+/* ---------- one settled background round: only the items cross the ABI ---------- */
+
+static void check_background_fold(const char *fixtures, const char *manifest_path) {
+    const char *domain = "background_fold";
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/background-fold/cases.json", fixtures);
+    JValue *doc = load_json(path), *manifest = load_json(manifest_path);
+    const JValue *cases = jget(doc, "cases"), *names = jget(manifest, "names");
+    const JValue *extra = jget(manifest, "additional_settled_locks");
+    long version = 0;
+    size_t matched = 0, added = 0;
+    if (!jint(jget(doc, "version"), &version) || version != 1 || !cases || cases->kind != J_ARRAY ||
+        jcount(cases) != 20 || !names || names->kind != J_ARRAY || jcount(names) != 20 ||
+        !extra || extra->kind != J_OBJECT || jcount(extra) != 2) {
+        fail(domain, "manifest", "expected version 1, 20 ordered names and two additional lock reasons");
+        goto done;
+    }
+    for (size_t i = 0; i < 20; ++i) {
+        const JValue *c = jat(cases, i);
+        const char *name = jstr(jget(c, "name"));
+        int folds;
+        if (!name || !*name || !jequal(jget(c, "name"), jat(names, i)) || !jbool(jget(c, "folds"), &folds)) {
+            fail(domain, "manifest", "case name, order or fold flag differs");
+            continue;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (jequal(jat(names, i), jat(names, j))) fail(domain, name, "duplicate case");
+        }
+        const JValue *lock = jget(c, "lock"), *marked = jget(c, "marked");
+        if (jget(extra, name)) {
+            if (lock || folds) fail(domain, name, "cannot override a fixture verdict");
+            else { lock = jget(extra, name); ++added; }
+        }
+        JValue *input = jnew(J_OBJECT), *expected = jnew(J_OBJECT);
+        if (!jset(input, "items", jclone(jget(c, "items"))) || !jset(expected, "folds", jbool_value(folds)) ||
+            (lock && !jset(expected, "lock", jclone(lock))) || (marked && !jset(expected, "marked", jclone(marked)))) {
+            fail(domain, name, "cannot build request or expectation");
+        } else {
+            JValue *actual = project_case(persona_core_project_background_fold, input);
+            if (!actual || !jequal(actual, expected)) fail(domain, name, "fold, settled lock or marked item differs");
+            else ++matched;
+            if (!jset(expected, "folds", jbool_value(!folds)) || (actual && jequal(actual, expected)))
+                fail(domain, name, "inverted fold flag not detected");
+            jfree(actual);
+        }
+        jfree(expected);
+        jfree(input);
+    }
+    expect_empty(persona_core_project_background_fold, domain, "invalid_utf8", "\xff");
+    expect_empty(persona_core_project_background_fold, domain, "invalid_json", "not JSON");
+    expect_empty(persona_core_project_background_fold, domain, "missing_round", "{}");
+    expect_empty(persona_core_project_background_fold, domain, "empty_round", "{\"items\":[]}");
+    expect_empty(persona_core_project_background_fold, domain, "bad_row", "{\"items\":[[]]}");
+done:
+    if (matched != 20 || added != 2) fail(domain, "cases.json", "incomplete replay");
+    printf("c-abi: background-fold/cases.json %zu/20 fold, lock and mark\n", matched);
+    jfree(manifest);
+    jfree(doc);
+}
+
 /* ---------- session search: one shared inventory and clock, one query at a time ---------- */
 
 static void check_search_web_compat(const char *fixtures) {
@@ -2616,9 +2676,9 @@ static void check_storage(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 7) {
+    if (argc != 8) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
-                        "<inbox manifest> <triage manifest> <sidebar chats manifest>\n");
+                        "<inbox manifest> <triage manifest> <sidebar chats manifest> <background fold manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -2631,7 +2691,7 @@ int main(int argc, char **argv) {
         "entries/cases.json", "entries/tray/cases.json", "session-search/cases.json", "session-search/web-compat.json",
         "inbox/item_state.json", "inbox/hub_order.json", "inbox/sections.json", "inbox/filters.json", "inbox/agents.json",
         "inbox/ties.json", "inbox/status.json", "inbox/bar.json", "inbox/bar_landing.json", "inbox/bar_search.json",
-        "sidebar-chats/cases.json",
+        "sidebar-chats/cases.json", "background-fold/cases.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
     };
@@ -2653,6 +2713,7 @@ int main(int argc, char **argv) {
     check_search_web_compat(argv[1]);
     check_inbox(argv[1], argv[4]);
     check_sidebar_chats(argv[1], argv[6]);
+    check_background_fold(argv[1], argv[7]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();
@@ -2671,6 +2732,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, inbox 65, sidebar-chats 39, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, inbox 65, sidebar-chats 39, background-fold 20, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }

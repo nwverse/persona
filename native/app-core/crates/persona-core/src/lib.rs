@@ -12,6 +12,7 @@ mod todo;
 #[rustfmt::skip]
 pub mod agent_view_wire;
 pub mod answer;
+pub mod background_fold;
 pub mod cache_format;
 pub mod cache_window;
 pub mod continuity;

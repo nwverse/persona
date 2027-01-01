@@ -169,6 +169,21 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
   } catch (_) {
     return hooks;
   }
+  // Probe independently: an older native module may throw on access to an absent symbol.
+  try {
+    if (typeof native.coreProjectBackgroundFold === 'function') {
+      hooks.coreProjectBackgroundFold = (input: string): string => {
+        try {
+          return native.coreProjectBackgroundFold(input);
+        } catch (_) {
+          // No verdict: leave folding to the pure-TS reader, never hide a round on error.
+          return '';
+        }
+      };
+    }
+  } catch (_) {
+    return hooks;
+  }
   return hooks;
 }
 
@@ -206,6 +221,7 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectEntries) names.push('coreProjectEntries');
   if (hooks.coreProjectTriage) names.push('coreProjectTriage');
   if (hooks.coreProjectSidebarChats) names.push('coreProjectSidebarChats');
+  if (hooks.coreProjectBackgroundFold) names.push('coreProjectBackgroundFold');
   if (hooks.coreProjectSessionSearch) names.push('coreProjectSessionSearch');
   if (hooks.coreProjectInbox) names.push('coreProjectInbox');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');

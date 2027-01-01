@@ -4,7 +4,7 @@
 //! records every callback. `harmony/tests/core-host/replay.test.mjs` and `transport.test.mjs` are its clients. The
 //! transport command also decodes raw payloads directly with `persona_core::transport`. The state command projects
 //! existing session/hub fixtures through `persona_core::state`. The projection command covers entries, triage, sidebar chats,
-//! session search, Inbox, Needs You, answer/display, stream chunks, task indexes and turns. None loads the NAPI library
+//! background folds, session search, Inbox, Needs You, answer/display, stream chunks, task indexes and turns. None loads the NAPI library
 //! or proves its glue (argument conversion, thread-safe functions), which only a device build links.
 //!
 //! # Framing
@@ -426,6 +426,7 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
                 persona_core::sidebar_chats::project(&snapshot).map_err(|e| format!("sidebar_chats: {e}"))?;
             serde_json::to_string(&sections).map_err(|e| e.to_string())
         }
+        "background_fold" => persona_core::background_fold::project_json(&input.to_string()).map_err(str::to_owned),
         "session_search" => {
             let input = serde_json::from_value(input.clone()).map_err(|_| "session_search: invalid snapshot")?;
             let hits = persona_core::session_search::project(&input).map_err(|e| format!("session_search: {e}"))?;

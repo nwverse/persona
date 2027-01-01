@@ -115,6 +115,9 @@ internal object NativeBridge {
     /** Replays the sidebar sections off the UI thread. No JNI export in Release Android libraries. */
     @JvmStatic external fun projectSidebarChats(input: String): String
 
+    /** Settled background round replay. An empty string means failure. No Android Release export. */
+    @JvmStatic external fun projectBackgroundFold(input: String): String
+
     /** Ranked local session search replay. No JNI export in Release Android libraries. */
     @JvmStatic external fun projectSessionSearch(input: String): String
 

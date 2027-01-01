@@ -1,0 +1,421 @@
+//! Replay the unchanged Go/Web examples, then cross tool outcomes with earlier and later failures.
+//! The trace contains requests only; reference readers never receive native answers or case names.
+
+use std::collections::BTreeSet;
+
+use persona_core::background_fold::{Input, project, project_json};
+use serde_json::{Value, json};
+
+const CASES: &str = include_str!("../../../../../spec/fixtures/background-fold/cases.json");
+const MANIFEST: &str = include_str!("../../../tests/background_fold_manifest.json");
+
+fn check(input: &Value, expected: Value) {
+    if std::env::var_os("PERSONA_BACKGROUND_FOLD_TRACE").is_some() {
+        println!("background-fold-input: {input}");
+    }
+    let round: Input = serde_json::from_value(input.clone()).unwrap();
+    let actual = serde_json::to_value(project(&round).unwrap()).unwrap();
+    assert_eq!(actual, expected, "{input}");
+    let bridged: Value = serde_json::from_str(&project_json(&input.to_string()).unwrap()).unwrap();
+    assert_eq!(bridged, actual);
+    assert_eq!(actual["folds"], actual.get("lock").is_none());
+    if let Some(marked) = actual.get("marked") {
+        assert_eq!(actual["folds"], false);
+        assert!(input["items"].as_array().unwrap().iter().any(|it| it["id"] == *marked));
+    }
+}
+
+#[test]
+fn all_shared_folds_locks_and_marks_in_order() {
+    let doc: Value = serde_json::from_str(CASES).unwrap();
+    let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    let names = manifest["names"].as_array().unwrap();
+    let mut extra = manifest["additional_settled_locks"].as_object().unwrap().clone();
+    let cases = doc["cases"].as_array().unwrap();
+    assert_eq!(doc["version"], 1);
+    assert_eq!(cases.len(), 20);
+    assert_eq!(names.len(), 20);
+    assert_eq!(
+        names.iter().map(|v| v.as_str().unwrap()).collect::<BTreeSet<_>>().len(),
+        20
+    );
+    assert_eq!(extra.len(), 2);
+    for (case, name) in cases.iter().zip(names) {
+        assert_eq!(&case["name"], name);
+        let mut expected = json!({"folds": case["folds"].as_bool().unwrap()});
+        // Go asserts only supplied locks. The other two non-folding reasons come from settled TimelineEntries.
+        if let Some(lock) = case.get("lock") {
+            expected["lock"] = lock.clone();
+        } else if case["folds"] == false {
+            expected["lock"] = extra.remove(name.as_str().unwrap()).unwrap();
+        }
+        if let Some(marked) = case.get("marked") {
+            expected["marked"] = marked.clone();
+        }
+        check(&json!({"items":case["items"]}), expected);
+        assert!(project_json(&case.to_string()).is_err(), "accepted answers for {name}");
+    }
+    assert!(extra.is_empty());
+}
+
+fn round(source: &str, body: Vec<Value>) -> Value {
+    let mut opener =
+        json!({"role":"user", "kind":"text", "source":{"kind":source,"title":"Daily check"}, "text":"Check status."});
+    if source == "supervision" {
+        opener["injected"] = json!({"kind":"system", "state":"supervise", "line":"Supervision"});
+    } else if source == "patrol" {
+        opener["injected"] = json!({"kind":"followup", "state":"daily", "line":"Daily check"});
+    }
+    let mut items = vec![opener];
+    items.extend(body);
+    for (i, item) in items.iter_mut().enumerate() {
+        item["id"] = json!(format!("item-{}#0", i + 1));
+        item["seq"] = json!(i + 1);
+        item["ts"] = json!("2026-02-28T08:00:00Z");
+    }
+    json!({"items":items})
+}
+
+fn call(id: &str, name: &str, args: Value) -> Value {
+    json!({"role":"assistant", "kind":"tool_use", "tool_use_id":id,"tool_name":name,"tool_input":args})
+}
+
+fn result(id: &str, text: &str, failed: bool) -> Value {
+    json!({"role":"user", "kind":"tool_result", "tool_use_id":id, "text":text, "is_error":failed})
+}
+
+fn answer(text: &str, failed: bool) -> Value {
+    json!({"role":"assistant", "kind":"text", "text":text, "is_error":failed})
+}
+
+fn notice(text: &str) -> Value {
+    json!({"role":"system", "kind":"notice", "text":text})
+}
+
+fn verdict(lock: Option<&str>, marked: Option<usize>) -> Value {
+    let mut expected = json!({"folds":lock.is_none()});
+    if let Some(reason) = lock {
+        expected["lock"] = json!(reason);
+    }
+    if let Some(index) = marked {
+        expected["marked"] = json!(format!("item-{index}#0"));
+    }
+    expected
+}
+
+const FAILURE: &str = "failure_or_alert";
+const OWNER: &str = "owner_content";
+const PENDING: &str = "pending";
+const UNKNOWN: &str = "unknown";
+const NOISE: &str = "API Error: response encountered a generation error";
+
+#[test]
+fn bounded_earlier_failure_work_and_closing_item_priority() {
+    let work = call("a", "Read", json!({}));
+    let ok = result("a", "{}", false);
+    let failed = result("a", "API Error: tool failed", true);
+    let review = |args| call("a", "mcp__persona__task_review", args);
+    let actions = [
+        (vec![work.clone(), ok.clone()], None),
+        (vec![work.clone(), failed.clone()], None),
+        (
+            vec![
+                work.clone(),
+                failed,
+                call("b", "Read", json!({})),
+                result("b", "ok", false),
+            ],
+            None,
+        ),
+        (vec![work], Some(UNKNOWN)),
+        (
+            vec![call(
+                "a",
+                "mcp__persona__ask_user",
+                json!({"questions":[{"question":"Proceed?"}]}),
+            )],
+            Some(UNKNOWN),
+        ),
+        (vec![review(json!({"verdict":"accepted"})), ok.clone()], None),
+        (vec![review(json!({"verdict":"needs_user"})), ok.clone()], Some(PENDING)),
+        (
+            vec![review(json!({"verdict":"accepted", "user_check":true})), ok.clone()],
+            Some(PENDING),
+        ),
+        (vec![review(json!({"verdict":"future"})), ok.clone()], Some(UNKNOWN)),
+        (
+            vec![
+                review(json!({"verdict":"parked"})),
+                result("a", r#"{"owner_action":true}"#, false),
+            ],
+            Some(PENDING),
+        ),
+        (
+            vec![
+                review(json!({"verdict":"rework"})),
+                result("a", r#"{"background":true}"#, false),
+            ],
+            None,
+        ),
+        (
+            vec![
+                call("a", "mcp__persona__supervision_finish", json!({"visibility":"user"})),
+                ok.clone(),
+            ],
+            Some(OWNER),
+        ),
+        (vec![call("a", "urgent_call", json!({})), ok.clone()], Some(FAILURE)),
+        (
+            vec![call("a", "mcp__persona__notify_user", json!({"push_level":"P1"})), ok],
+            None,
+        ),
+    ];
+    let mut narration = answer("API Error: quoted in progress", false);
+    narration["narration"] = json!(true);
+    let mut refusal = notice("Request refused.");
+    refusal["model_refusal"] = json!({"subtype":"model_refusal_no_fallback"});
+    let tails = [
+        (None, None),
+        (Some(narration), None),
+        (Some(notice("API 错误：529（正在重试）")), None), // i18n-ignore: transcript marker
+        (Some(notice("API 错误：529（重试 10 次后放弃）")), Some(FAILURE)), // i18n-ignore: transcript marker
+        (Some(notice("已中断")), Some(FAILURE)),           // i18n-ignore: transcript marker
+        (Some(refusal), Some(FAILURE)),
+        (Some(answer("Failed.", true)), Some(FAILURE)),
+        (Some(answer("API Error: disconnected", false)), Some(FAILURE)),
+        (
+            Some(answer("You've hit your weekly limit · resets 6pm", false)),
+            Some(FAILURE),
+        ),
+        (Some(answer("Prompt is too long.", false)), Some(FAILURE)),
+        (
+            Some(answer("Prompt is too long means the request did not fit.", false)),
+            Some(OWNER),
+        ),
+        (Some(answer("The log mentions API Error: 500.", false)), Some(OWNER)),
+        (Some(answer("Done.", false)), Some(OWNER)),
+    ];
+    let mut count = 0;
+    for source in ["patrol", "scheduled_task", "conversation", "supervision"] {
+        for early in [false, true] {
+            for (work, boundary) in &actions {
+                for (tail, outcome) in &tails {
+                    let mut body = vec![answer("Checking.", early)];
+                    body.extend_from_slice(work);
+                    body.extend(tail.iter().cloned());
+                    // A closing call, unlike later work, does not displace earlier prose.
+                    // FormalReplies prefers that prose even if an error follows it.
+                    let retained = !early && work[0]["tool_name"] == "mcp__persona__supervision_finish";
+                    let marked = if retained && *outcome != Some(OWNER) {
+                        Some(2)
+                    } else {
+                        outcome.map(|_| body.len() + 1).or(early.then_some(2))
+                    };
+                    let reason = match (*boundary, *outcome) {
+                        (Some(OWNER), _) | (_, Some(OWNER)) => Some(OWNER),
+                        (Some(PENDING), _) => Some(PENDING),
+                        (Some(FAILURE), _) | (_, Some(FAILURE)) => Some(FAILURE),
+                        _ if early => Some(FAILURE),
+                        _ => *boundary,
+                    };
+                    check(&round(source, body), verdict(reason, marked));
+                    count += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(count, 4 * 2 * 14 * 13);
+}
+
+#[test]
+fn bounded_silent_disposition_never_suppresses_later_real_failures() {
+    let mut count = 0;
+    for tool in ["mcp__persona__supervision_finish", "mcp__persona__interaction_answer"] {
+        for (receipt, failed, recorded) in [
+            (r#"{"visibility":"silent"}"#, false, true),
+            (r#"{"visibility":"silent"}"#, true, false),
+            (r#"{"visibility":"silent","noop":true}"#, false, false),
+            (r#"{"visibility":"silent","downgraded":true}"#, false, false),
+            ("not a receipt", false, false),
+        ] {
+            for error in [false, true] {
+                for resumed in [false, true] {
+                    let clean = recorded && !error && !resumed;
+                    let mut refusal = answer(NOISE, true);
+                    refusal["model_refusal"] = json!({});
+                    for (tail, noise) in [
+                        (answer(NOISE, true), true),
+                        (answer("No response returned.", true), true),
+                        (answer("API Error: 503", true), false),
+                        (notice("已中断"), false), // i18n-ignore: transcript marker
+                        (refusal, false),
+                    ] {
+                        let mut body = vec![
+                            call("a", "Read", json!({})),
+                            result("a", "result", error),
+                            call("b", tool, json!({"visibility":"silent"})),
+                            result("b", receipt, failed),
+                        ];
+                        if resumed {
+                            body.extend([call("c", "Read", json!({})), result("c", "ok", false)]);
+                        }
+                        body.push(tail);
+                        let expected = if clean && noise {
+                            verdict(None, None)
+                        } else {
+                            verdict(Some(FAILURE), Some(body.len() + 1))
+                        };
+                        check(&round("supervision", body), expected);
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(count, 2 * 5 * 2 * 2 * 5);
+}
+
+#[test]
+fn receipts_can_close_prose_but_unrelated_tools_cannot_silence_a_failure() {
+    let close = call(
+        "a",
+        "persona_tool_call",
+        json!({"name":"schedule_run_quiet", "arguments":{}}),
+    );
+    for (text, quiet) in [
+        (r#"{"quiet":true,"status":"OK"}"#, true),
+        (r#"{"quiet":true,"ok":false}"#, false),
+        (r#"{"quiet":true,"error":"unavailable"}"#, false),
+        (r#"{"quiet":true,"quiet":true}"#, false),
+        (r#"Output: {"quiet":true}"#, false),
+    ] {
+        let input = round(
+            "scheduled_task",
+            vec![answer("Finished.", false), close.clone(), result("a", text, false)],
+        );
+        check(
+            &input,
+            if quiet {
+                verdict(None, None)
+            } else {
+                verdict(Some(OWNER), Some(2))
+            },
+        );
+    }
+    for (tool, silent) in [
+        ("persona.supervision_finish", true),
+        ("mcp__other__supervision_finish", false),
+    ] {
+        let receipt = "Created At: 2026-02-28T08:00:00Z\nCompleted At: 2026-02-28T08:00:01Z\nOutput:\n{\"visibility\":\"silent\"}";
+        let input = round(
+            "supervision",
+            vec![
+                call("a", tool, json!({})),
+                result("a", receipt, false),
+                answer(NOISE, true),
+            ],
+        );
+        check(
+            &input,
+            if silent {
+                verdict(None, None)
+            } else {
+                verdict(Some(FAILURE), Some(4))
+            },
+        );
+    }
+}
+
+#[test]
+fn owner_provenance_and_incomplete_actions_stay_visible() {
+    let work = vec![
+        call("a", "mcp__persona__task_review", json!({"verdict":"accepted"})),
+        result("a", "{}", false),
+    ];
+    for key in ["owner_quoted", "owner_subscribed"] {
+        let mut input = round("conversation", work.clone());
+        input["items"][0]["source"][key] = json!(true);
+        check(&input, verdict(Some(OWNER), None));
+    }
+    let mut plain = round("patrol", work.clone());
+    plain["items"][0].as_object_mut().unwrap().remove("source");
+    plain["items"][0].as_object_mut().unwrap().remove("injected");
+    check(&plain, verdict(Some(OWNER), None));
+    for index in [1, 2] {
+        let mut clipped = round("scheduled_task", work.clone());
+        clipped["items"][index]["stored"] = json!({"complete":false});
+        check(&clipped, verdict(Some(UNKNOWN), None));
+    }
+    let mut marked = round("patrol", work);
+    marked["items"][1]["supervision_user"] = json!(true);
+    check(&marked, verdict(Some(OWNER), Some(2)));
+}
+
+#[test]
+fn cutoffs_are_anchored_and_prose_is_not_an_error() {
+    for (text, lock) in [
+        ("You’ve hit your session limit · resets 6pm", FAILURE),
+        ("You've hit your target. The limit is unchanged.", OWNER),
+        ("You've hit your unlimited allowance.", OWNER),
+        ("Prompt is too long · automatic compaction failed: full", FAILURE),
+        (
+            "Prompt is too long · automatic compaction failed in the example.",
+            OWNER,
+        ),
+        ("Individual quota reached", FAILURE),
+        ("API Error: 500", FAILURE),
+        ("Please run /login · API Error: 403", FAILURE),
+        ("The 'sample' model is not supported when using this account", FAILURE),
+        (
+            "This conversation was compacted natively by a client. Compaction is sealed to that account.",
+            FAILURE,
+        ),
+    ] {
+        check(
+            &round("conversation", vec![answer(text, false)]),
+            verdict(Some(lock), Some(2)),
+        );
+    }
+}
+
+#[test]
+fn malformed_or_ambiguous_rounds_never_authorize_folding() {
+    for raw in [
+        "",
+        "not JSON",
+        "[]",
+        "{}",
+        r#"{"items":null}"#,
+        r#"{"items":[]}"#,
+        r#"{"items":[[]]}"#,
+    ] {
+        assert!(project_json(raw).is_err(), "{raw}");
+    }
+    let good = round("patrol", vec![call("a", "Read", json!({})), result("a", "ok", false)]);
+    for (row, key, value) in [
+        (0, "id", json!(" ")),
+        (0, "source", json!(["patrol"])),
+        (0, "ts", json!("yesterday")),
+        (1, "role", json!(false)),
+        (1, "id", json!("item-1#0")),
+        (1, "tool_use_id", json!(null)),
+        (2, "seq", json!(0)),
+        (2, "seq", json!(1)),
+        (2, "tool_use_id", json!("other")),
+        (2, "is_error", json!(1)),
+        (2, "wake", json!(true)),
+        (2, "model_refusal", json!([])),
+    ] {
+        let mut bad = good.clone();
+        bad["items"][row][key] = value;
+        assert!(project_json(&bad.to_string()).is_err(), "{bad}");
+    }
+    for duplicate in 0..3 {
+        let mut bad = good.clone();
+        let mut last = good["items"][duplicate].clone();
+        last["id"] = json!("next");
+        last["seq"] = json!(4);
+        bad["items"].as_array_mut().unwrap().push(last);
+        assert!(project_json(&bad.to_string()).is_err(), "{bad}");
+    }
+}

@@ -1,0 +1,150 @@
+//! Transcript markers, not localized copy. Match the start of an error or a canonical whole
+//! line as in assistantwire.CutOff; a quotation in a progress update is not a failed answer.
+
+use super::{Item, Kind, Role};
+
+const INTERRUPTED: &str = "已中断"; // i18n-ignore: transcript.InterruptedNotice
+const API_NOTICE: &str = "API 错误："; // i18n-ignore: transcript.APIErrorPrefix
+const RETRYING: &str = "（正在重试）"; // i18n-ignore: transcript.APIRetrying
+
+impl Item {
+    fn answer(&self) -> bool {
+        self.role == Role::Assistant && self.kind == Kind::Text && self.narration != Some(true)
+    }
+
+    pub(super) fn interrupt(&self) -> bool {
+        self.kind == Kind::Notice && self.text() == INTERRUPTED
+    }
+
+    pub(super) fn failure(&self) -> bool {
+        if self.model_refusal.is_some() {
+            return true;
+        }
+        if self.answer() {
+            return self.is_error == Some(true) || cut_off(self.text());
+        }
+        if self.kind != Kind::Notice || self.task.is_some() || self.wake == Some(true) {
+            return false;
+        }
+        let text = self.text().trim_end_matches([' ', '\t', '\r', '\n']);
+        text == INTERRUPTED || (text.starts_with(API_NOTICE) && !text.ends_with(RETRYING)) || cut_off(text)
+    }
+
+    pub(super) fn formal_reply(&self) -> bool {
+        let text = self.text().trim();
+        if !self.answer() || self.codex_heartbeat_quiet == Some(true) || text.is_empty() || self.failure() {
+            return false;
+        }
+        let words = text.trim_end_matches(['.', '。', '!', '！', ' ']); // i18n-ignore: runtime placeholders
+        self.full_size.unwrap_or_default() > 0
+            || !["no response requested", "(no content)", "no content", "[no content]"]
+                .iter()
+                .any(|s| words.eq_ignore_ascii_case(s))
+    }
+
+    // Only after a completed silent supervision round. Never suppress a refusal or an interrupt.
+    pub(super) fn tail_noise(&self) -> bool {
+        if self.model_refusal.is_some() {
+            return false;
+        }
+        let lower = self.text().trim().to_ascii_lowercase();
+        let message = lower.strip_prefix("api error:").unwrap_or(&lower).trim();
+        lower.is_empty()
+            || message.contains("response encountered a generation error")
+            || matches!(
+                message,
+                "no response returned." | "no response returned. please try again."
+            )
+    }
+}
+
+fn cut_off(text: &str) -> bool {
+    let text = text.trim();
+    const PREFIXES: &[&str] = &[
+        "API Error:",
+        "There's an issue with the selected model",
+        "Failed to authenticate",
+        "OAuth token has expired",
+        "Invalid API key",
+        "Not logged in ·",
+        "Request too large",
+        "Please run /login",
+        "Login expired ·",
+        "OAuth token revoked ·",
+        "Login reached its time limit ·",
+        "Request rejected (429) · upstream account quota usage limit has been reached; an account becomes available again at ",
+    ];
+    if PREFIXES.iter().any(|prefix| text.starts_with(prefix)) || usage_limit(text) || context_overflow(text) {
+        return true;
+    }
+    if let Some(rest) = text.strip_prefix("The '")
+        && let Some((model, account)) = rest.split_once("' model is not supported when using ")
+    {
+        return !model.is_empty() && !model.contains('\'') && !account.is_empty() && !text.contains(['\r', '\n']);
+    }
+    if starts_ascii(text, "this conversation was compacted natively by ") {
+        let lower = text.to_ascii_lowercase();
+        return lower.contains("compaction is sealed") && lower.contains("to that account");
+    }
+    text.strip_suffix('.').unwrap_or(text) == "⚠ NOT_FOUND (code 404): Requested entity was not found"
+}
+
+fn starts_ascii(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+}
+
+// The limit must be a word in the first clause, at most 40 characters after the prefix.
+fn usage_limit(text: &str) -> bool {
+    let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    if let Some(rest) = text
+        .strip_prefix("You've hit your ")
+        .or_else(|| text.strip_prefix("You’ve hit your "))
+    {
+        let clause = rest.split(['·', '\n', '.']).next().unwrap_or_default();
+        return clause.char_indices().take(41).any(|(i, _)| {
+            clause[i..].starts_with("limit")
+                && !clause.as_bytes()[..i].last().is_some_and(word)
+                && !clause.as_bytes().get(i + 5).is_some_and(word)
+        });
+    }
+    let text = text.strip_prefix('⚠').map_or(text, |s| {
+        s.trim_start_matches('\u{fe0f}').trim_start_matches([' ', '\t'])
+    });
+    let text = text
+        .strip_prefix("RESOURCE_EXHAUSTED:")
+        .or_else(|| text.strip_prefix("RESOURCE_EXHAUSTED (code 429):"))
+        .map_or(text, |s| s.trim_start_matches([' ', '\t']));
+    ["Individual quota reached", "Third-party quota reached"]
+        .iter()
+        .any(|s| {
+            text.strip_prefix(s)
+                .is_some_and(|rest| !rest.as_bytes().first().is_some_and(word))
+        })
+}
+
+fn context_overflow(text: &str) -> bool {
+    const PROMPT: &str = "prompt is too long";
+    const FAILED: &str = "automatic compaction failed";
+    if !starts_ascii(text, PROMPT) {
+        return false;
+    }
+    let rest = &text[PROMPT.len()..];
+    if matches!(rest, "" | ".") {
+        return true;
+    }
+    let Some(reason) = rest.trim_start().strip_prefix('·').map(str::trim_start) else {
+        return false;
+    };
+    if !starts_ascii(reason, FAILED) {
+        return false;
+    }
+    let tail = &reason[FAILED.len()..];
+    matches!(tail, "" | ".")
+        || tail
+            .strip_prefix(':')
+            .map(str::trim_start)
+            .or_else(|| tail.strip_prefix(" - "))
+            .or_else(|| tail.trim_start().strip_prefix('('))
+            .is_some_and(|s| !s.is_empty() && !s.starts_with(char::is_whitespace) && !s.contains(['\r', '\n']))
+}

@@ -444,6 +444,23 @@ pub unsafe extern "C" fn persona_core_project_sidebar_chats(input: *const u8, le
     .unwrap_or_else(|_| PersonaCoreBytes::empty())
 }
 
+/// Projects one settled background round. Not exported by Android Release.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_background_fold(input: *const u8, length: usize) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        let json = std::str::from_utf8(unsafe { slice(input, length) }).ok()?;
+        let result = persona_core_domain::background_fold::project_json(json).ok()?;
+        Some(PersonaCoreBytes::from_vec(result.into_bytes()))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_else(PersonaCoreBytes::empty)
+}
+
 /// Searches a caller-timed session snapshot. A successful query with no hits returns `[]`.
 ///
 /// # Safety
