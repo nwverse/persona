@@ -29,7 +29,7 @@ feed                  19   # embeds platform.Base
 approvaldurable       18   # embeds platform.Base
 autofresh             18   # embeds platform.Base
 externalsources       18   # embeds platform.Base, platform.Request
-urgentcall            17   # embeds platform.Base, platform.Routes
+urgentcall            7    # embeds platform.Base, platform.Routes
 sessionreview         16   # embeds platform.Base, platform.Routes
 machinehandoff        16   # embeds nothing
 availability          15   # embeds platform.Base, platform.Routes, platform.SessionLookup

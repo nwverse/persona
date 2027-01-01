@@ -49,7 +49,6 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
-	"github.com/nwverse/persona/server/internal/wireids"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
 	"net/http"
 	"strings"
@@ -1732,12 +1731,7 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 
 	t.Run("NewUrgentCall", func(t *testing.T) {
 		full := UrgentCallPorts{
-			ChannelsCopied:   func(string, string, string, string) {},
-			ChannelsPushed:   func(string, string, string, string) {},
-			ExitRedacts:      func(context.Context, string, string, string) bool { return false },
-			JustMeNow:        func(string, string) bool { return false },
 			MainConversation: func(context.Context) (string, string) { return "", "" },
-			NorthStarNoted:   func() {},
 			PendingIx:        func(string) (proto.Interaction, bool) { return proto.Interaction{}, false },
 			Presence: func(context.Context, time.Time, string) assistantwire.UrgentCallPresence {
 				return assistantwire.UrgentCallPresence{}
@@ -1745,34 +1739,21 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			PushResult: func(context.Context, assistantwire.Notification) (assistantwire.NotifyResult, error) {
 				return assistantwire.NotifyResult{}, nil
 			},
-			RecordNotify:   func(context.Context, string, string, string) {},
-			RedactedNotice: func(context.Context, i18n.Lang, string) (string, string) { return "", "" },
-			ReviewCallLive: func(context.Context, db.UrgentCall, string, wireids.DeviceID, time.Time) {},
-			Ringer:         func() urgentcall.CallRinger { return nil },
-			SelfSpace:      func(context.Context, string) (string, bool) { return "", false },
-			ToolsChanged:   func() {},
-			TrackRedacts:   func(context.Context, string) bool { return false },
-			WorkEvent:      func(string, string, string, map[string]any) {},
+			RedactNotice: func(_ context.Context, _, title, body string) (string, string, urgentcall.NoticeRedaction) {
+				return title, body, urgentcall.NoticeUnredacted
+			},
+			SyncChannels: func(urgentcall.ChannelSyncKind, string, string, string, string) {},
+			WorkEvent:    func(string, string, string, map[string]any) {},
 		}
 		assertMissingPortPanic(t, "Base", func() { NewUrgentCall(nil, nonNilRoutes, full) })
 		assertMissingPortPanic(t, "Routes", func() { NewUrgentCall(nonNilBase, nil, full) })
 		assertRequiredPorts(t, full, []portDrop[UrgentCallPorts]{
-			{"ChannelsCopied", func(p *UrgentCallPorts) { p.ChannelsCopied = nil }},
-			{"ChannelsPushed", func(p *UrgentCallPorts) { p.ChannelsPushed = nil }},
-			{"ExitRedacts", func(p *UrgentCallPorts) { p.ExitRedacts = nil }},
-			{"JustMeNow", func(p *UrgentCallPorts) { p.JustMeNow = nil }},
 			{"MainConversation", func(p *UrgentCallPorts) { p.MainConversation = nil }},
-			{"NorthStarNoted", func(p *UrgentCallPorts) { p.NorthStarNoted = nil }},
 			{"PendingIx", func(p *UrgentCallPorts) { p.PendingIx = nil }},
 			{"Presence", func(p *UrgentCallPorts) { p.Presence = nil }},
 			{"PushResult", func(p *UrgentCallPorts) { p.PushResult = nil }},
-			{"RecordNotify", func(p *UrgentCallPorts) { p.RecordNotify = nil }},
-			{"RedactedNotice", func(p *UrgentCallPorts) { p.RedactedNotice = nil }},
-			{"ReviewCallLive", func(p *UrgentCallPorts) { p.ReviewCallLive = nil }},
-			{"Ringer", func(p *UrgentCallPorts) { p.Ringer = nil }},
-			{"SelfSpace", func(p *UrgentCallPorts) { p.SelfSpace = nil }},
-			{"ToolsChanged", func(p *UrgentCallPorts) { p.ToolsChanged = nil }},
-			{"TrackRedacts", func(p *UrgentCallPorts) { p.TrackRedacts = nil }},
+			{"RedactNotice", func(p *UrgentCallPorts) { p.RedactNotice = nil }},
+			{"SyncChannels", func(p *UrgentCallPorts) { p.SyncChannels = nil }},
 			{"WorkEvent", func(p *UrgentCallPorts) { p.WorkEvent = nil }},
 		}, func(p UrgentCallPorts) { NewUrgentCall(nonNilBase, nonNilRoutes, p) })
 		if NewUrgentCall(nonNilBase, nonNilRoutes, full) == nil {
