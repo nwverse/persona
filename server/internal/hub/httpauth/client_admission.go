@@ -49,18 +49,17 @@ func (h clientAdmission[P]) Admit(w http.ResponseWriter, r *http.Request, p P) *
 		writeErr(w, http.StatusServiceUnavailable, i18n.Err("hub-selfupdate.err_restarting"))
 		return nil
 	}
-	if r.URL.Path == "/api/v1/ws" {
-		if h.AwaitHello != nil && !h.AwaitHello(r.Context()) {
+	if r.URL.Path != "/api/v1/ws" {
+		h.AwaitManager(r.Context())
+	}
+	code, err := h.Check(r.Context())
+	if err == nil || h.recoveryRequest(r) || ScopedDeviceRoute(h.Mux, r) == assistantwire.ScopeA2A {
+		if err == nil && r.URL.Path == "/api/v1/ws" && h.AwaitHello != nil && !h.AwaitHello(r.Context()) {
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Retry-After", "1")
 			writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, i18n.Err("hub-assistant_link.offline"))
 			return nil
 		}
-	} else {
-		h.AwaitManager(r.Context())
-	}
-	code, err := h.Check(r.Context())
-	if err == nil || h.recoveryRequest(r) || ScopedDeviceRoute(h.Mux, r) == assistantwire.ScopeA2A {
 		return r
 	}
 	if allow, selfList := h.recoveryAdmitted(r, who, code); allow {

@@ -5,11 +5,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -231,4 +233,99 @@ func TestManagerHelloExternalRegistryFailureIsUnavailable(t *testing.T) {
 			t.Fatal("failed identity lookup was treated as an explicit no-manager configuration")
 		}
 	})
+}
+
+func TestRealtimeAdmissionChecksProtocolBeforeManager(t *testing.T) {
+	for _, c := range []struct {
+		name, code string
+		online     bool
+	}{
+		{"outdated app during cold start", compat.CodeAppTooOld, false},
+		{"outdated hub during cold start", compat.CodeHubTooOld, false},
+		{"compatible client during cold start", "", false},
+		{"compatible client after manager arrival", "", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var gate ManagerHello[struct{}]
+				gate.Configure(true, func(context.Context) (string, error) { return "default", nil }, nil,
+					func(string) (struct{}, bool, []string) { return struct{}{}, c.online, nil })
+				var calls []string
+				admission := helloAdmission(func(ctx context.Context) bool {
+					calls = append(calls, "await")
+					return gate.Await(ctx)
+				})
+				admission.AwaitManager = func(context.Context) { t.Fatal("realtime request entered ordinary HTTP startup wait") }
+				protocolErr := errors.New("synthetic protocol incompatibility")
+				admission.Check = func(context.Context) (string, error) {
+					calls = append(calls, "check")
+					if c.code != "" {
+						return c.code, protocolErr
+					}
+					return "", nil
+				}
+				admission.RejectWS = func(w http.ResponseWriter, _ *http.Request, code string, err error) {
+					calls = append(calls, "reject")
+					if code != c.code || err != protocolErr {
+						t.Fatalf("protocol rejection = %s, %v; want %s, original error", code, err, c.code)
+					}
+					writeErrCode(w, http.StatusConflict, code, err)
+				}
+				response := httptest.NewRecorder()
+				request := httptest.NewRequest(http.MethodGet, "/api/v1/ws", nil).WithContext(t.Context())
+				started := time.Now()
+				got := admission.Admit(response, request, Principal{Role: RoleFull})
+				wantCalls, wantWait, wantStatus := []string{"check", "reject"}, time.Duration(0), http.StatusConflict
+				if c.code == "" {
+					wantCalls = []string{"check", "await"}
+					wantStatus = http.StatusOK
+					if !c.online {
+						wantWait, wantStatus = ManagerHelloWait, http.StatusServiceUnavailable
+					}
+				}
+				if !slices.Equal(calls, wantCalls) || time.Since(started) != wantWait || response.Code != wantStatus {
+					t.Fatalf("calls=%v wait=%v status=%d; want %v %v %d", calls, time.Since(started), response.Code, wantCalls, wantWait, wantStatus)
+				}
+				if (got != nil) != (c.code == "" && c.online) {
+					t.Fatalf("admitted=%v with protocol=%q and manager online=%v", got != nil, c.code, c.online)
+				}
+				if c.code != "" && response.Header().Get("Retry-After") != "" {
+					t.Fatal("protocol rejection was replaced with an offline retry")
+				}
+			})
+		})
+	}
+}
+
+func TestRealtimeAdmissionExemptRolesSkipProtocolAndManager(t *testing.T) {
+	admission := helloAdmission(func(context.Context) bool { t.Fatal("service negotiation awaited client capabilities"); return false })
+	admission.Check = func(context.Context) (string, error) {
+		t.Fatal("service role entered client protocol admission")
+		return "", nil
+	}
+	for _, role := range []string{"link", "link_pair", "peer", "peer_pair", RoleExtension} {
+		request := httptest.NewRequest(http.MethodGet, "/api/v1/ws", nil)
+		if admission.Admit(httptest.NewRecorder(), request, Principal{Role: role}) == nil {
+			t.Fatalf("service role %s was rejected", role)
+		}
+	}
+}
+
+func TestRealtimeAdmissionRecoveryIgnoresClientProtocolFailure(t *testing.T) {
+	admission := helloAdmission(func(context.Context) bool { t.Fatal("recovery request awaited realtime capabilities"); return false })
+	admission.Check = func(context.Context) (string, error) {
+		return compat.CodeAppTooOld, errors.New("synthetic outdated app")
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/hub/recovery", func(http.ResponseWriter, *http.Request) {})
+	admission.Mux = mux
+	for _, c := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/hub/recovery"},
+		{http.MethodPost, "/api/v1/auth/browser-login/approve"},
+	} {
+		request := httptest.NewRequest(c.method, c.path, nil)
+		if admission.Admit(httptest.NewRecorder(), request, Principal{Role: RoleFull}) == nil {
+			t.Fatalf("recovery route %s was rejected", c.path)
+		}
+	}
 }
