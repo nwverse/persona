@@ -17,7 +17,7 @@ import (
 )
 
 // Bus token identifiers are distinct from device credentials. The creation and revocation handlers live in bus.go.
-const busTokenPrefix = "jb_"
+const busTokenPrefix = httpauth.BusTokenPrefix
 
 var busManagerID = lazyre.New(`^[a-z][a-z0-9-]{0,31}$`)
 

@@ -200,4 +200,18 @@ struct DuoFoldedCodexDrawerTests {
             #expect(pan.openRefusal(from: CGPoint(x: 160, y: 400), dx: -24, dy: 2, in: root) == nil)
         }
     }
+
+    @Test("Open Codex rail close button relies on native surface without stacking softShadow")
+    func codexRailCloseButtonOmitsStackedSoftShadow() throws {
+        let appleRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let source = try String(
+            contentsOf: appleRoot.appending(path: "Persona/Views/Shell/DuoFoldedCodexDrawer.swift"),
+            encoding: .utf8
+        )
+        #expect(source.contains(".surface(interactive: true, in: .circle)"))
+        #expect(source.contains(".overlay(Circle().strokeBorder(Theme.cardStroke, lineWidth: Theme.Size.hairline))"))
+        #expect(!source.contains("StyleSpec.current.softShadow"))
+    }
 }

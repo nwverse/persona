@@ -1,7 +1,8 @@
-package hub
+package federation
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"io"
 	"net"
@@ -38,42 +39,48 @@ const (
 )
 
 // relayPools are the managers' relay transports, by manager id.
-type relayPools struct {
+type RelayPools[C any] = relayPools[C]
+type relayPools[C any] struct {
 	mu   sync.Mutex
-	by   map[string]*relayPool
-	ping [2]time.Duration // tests: relayPingEvery and relayPingTimeout
-	// rounds, when a test sets it, hears each round of pingRelay: whether the stream was idle, whether it was pinged,
+	by   map[string]*relayPool[C]
+	Ping [2]time.Duration // tests: relayPingEvery and relayPingTimeout
+	// Rounds, when a test sets it, hears each round of pingRelay: whether the stream was idle, whether it was pinged,
 	// and the ping's error (the stream is closed by then).
-	rounds func(idle, pinged bool, err error)
-	// probed, when a test sets it, hears each pre-write liveness probe in RoundTrip.
-	probed func(reused bool, err error)
+	Rounds func(idle, pinged bool, err error)
+	// Probed, when a test sets it, hears each pre-write liveness probe in RoundTrip.
+	Probed func(reused bool, err error)
 }
 
 // relayPool is the relay streams of one manager bus connection (bus; nil: none, a pool of one request).
-type relayPool struct {
-	ps      *relayPools
-	bus     *busConn
+type relayPool[C any] struct {
+	ps      *relayPools[C]
+	bus     *C
 	tr      *http.Transport
 	retired atomic.Bool // no longer its manager's current: it keeps no stream idle
 }
 
 // relayPool is the relay streams of manager id's current bus connection. The pool of a connection that is no longer
 // its current one is retired here, if its ending has not done it yet.
-func (h *Hub) relayPool(id string) *relayPool {
-	c := h.busConnOf(id)
-	ps := &h.ext.relays
+func (ps *relayPools[C]) Pool(id string, c *C, dial func(context.Context, string) (net.Conn, error)) *relayPool[C] {
 	ps.mu.Lock()
-	defer ps.mu.Unlock()
+	var old *relayPool[C]
+	defer func() {
+		ps.mu.Unlock()
+		if old != nil {
+			go old.tr.CloseIdleConnections()
+		}
+	}()
 	p := ps.by[id]
 	if p != nil && p.bus == c {
 		return p
 	}
 	if p != nil {
 		delete(ps.by, id)
-		p.retire()
+		p.retired.Store(true)
+		old = p
 	}
-	p = &relayPool{ps: ps, bus: c, tr: &http.Transport{
-		DialContext:           func(ctx context.Context, _, _ string) (net.Conn, error) { return h.dialManager(ctx, id) },
+	p = &relayPool[C]{ps: ps, bus: c, tr: &http.Transport{
+		DialContext:           func(ctx context.Context, _, _ string) (net.Conn, error) { return dial(ctx, id) },
 		MaxIdleConns:          relayIdleMost,
 		MaxIdleConnsPerHost:   relayIdleMost,
 		IdleConnTimeout:       relayIdleFor,
@@ -84,7 +91,7 @@ func (h *Hub) relayPool(id string) *relayPool {
 		return p
 	}
 	if ps.by == nil {
-		ps.by = map[string]*relayPool{}
+		ps.by = map[string]*relayPool[C]{}
 	}
 	ps.by[id] = p
 	return p
@@ -92,8 +99,7 @@ func (h *Hub) relayPool(id string) *relayPool {
 
 // retireRelays closes the idle relay streams of manager id's bus connection c (it ended); those still answering are
 // closed as they finish.
-func (h *Hub) retireRelays(id string, c *busConn) {
-	ps := &h.ext.relays
+func (ps *relayPools[C]) Retire(id string, c *C) {
 	ps.mu.Lock()
 	p := ps.by[id]
 	if p == nil || p.bus != c {
@@ -106,19 +112,19 @@ func (h *Hub) retireRelays(id string, c *busConn) {
 }
 
 // retire keeps no more streams idle in p. Closing a stream waits for the WebSocket's close handshake, so not here.
-func (p *relayPool) retire() {
+func (p *relayPool[C]) retire() {
 	p.retired.Store(true)
 	go p.tr.CloseIdleConnections()
 }
 
 // settle is a request's end: a stream it put back in a pool retired meanwhile is closed.
-func (p *relayPool) settle() {
+func (p *relayPool[C]) Settle() {
 	if p.retired.Load() {
 		go p.tr.CloseIdleConnections()
 	}
 }
 
-const relayRetryBodyLimit = 1 << 20 // 1 MiB: extension UI and API payloads are small JSON; larger bodies stream once
+const RelayRetryBodyLimit = 1 << 20 // 1 MiB: extension UI and API payloads are small JSON; larger bodies stream once
 
 func isIdempotentRelayRequest(req *http.Request) bool {
 	switch req.Method {
@@ -128,24 +134,24 @@ func isIdempotentRelayRequest(req *http.Request) bool {
 	return req.Header.Get("Idempotency-Key") != "" || req.Header.Get("X-Idempotency-Key") != ""
 }
 
-// cloneRelayRequest clones req and buffers up to relayRetryBodyLimit (1 MiB) so Go's net/http Transport can safely
+// cloneRelayRequest clones req and buffers up to RelayRetryBodyLimit (1 MiB) so Go's net/http Transport can safely
 // replay a non-idempotent request on nothingWrittenError (after a failed pre-write probe) without mutating the
-// caller's *http.Request fields. Bodies larger than relayRetryBodyLimit stream unbuffered without GetBody.
+// caller's *http.Request fields. Bodies larger than RelayRetryBodyLimit stream unbuffered without GetBody.
 func cloneRelayRequest(req *http.Request) (*http.Request, error) {
 	base := req.Clone(req.Context())
 	if req.Body == nil || req.Body == http.NoBody || req.GetBody != nil {
 		return base, nil
 	}
-	if req.Header.Get("Upgrade") != "" || req.ContentLength > relayRetryBodyLimit {
+	if req.Header.Get("Upgrade") != "" || req.ContentLength > RelayRetryBodyLimit {
 		return base, nil
 	}
 	orig := req.Body
-	b, err := io.ReadAll(io.LimitReader(orig, relayRetryBodyLimit+1))
+	b, err := io.ReadAll(io.LimitReader(orig, RelayRetryBodyLimit+1))
 	if err != nil {
 		_ = orig.Close()
 		return nil, err
 	}
-	if len(b) > relayRetryBodyLimit {
+	if len(b) > RelayRetryBodyLimit {
 		base.Body = struct {
 			io.Reader
 			io.Closer
@@ -162,7 +168,7 @@ func cloneRelayRequest(req *http.Request) (*http.Request, error) {
 	return base, nil
 }
 
-func (p *relayPool) probeTimeout() time.Duration {
+func (p *relayPool[C]) probeTimeout() time.Duration {
 	if p.ps != nil {
 		_, timeout := p.ps.pingTimes()
 		return timeout
@@ -175,7 +181,7 @@ func (p *relayPool) probeTimeout() time.Duration {
 // stream with a WebSocket ping (1 ping RTT) before writeLoop writes any request bytes: if the probe fails, the dead
 // stream is closed immediately so writeLoop fails with nothingWrittenError, and net/http automatically replays the
 // request on a fresh stream via GetBody. Requests that pass the probe or already wrote bytes are never retried.
-func (p *relayPool) RoundTrip(req *http.Request) (*http.Response, error) {
+func (p *relayPool[C]) RoundTrip(req *http.Request) (*http.Response, error) {
 	idempotent := isIdempotentRelayRequest(req)
 	outReq := req
 	if !idempotent {
@@ -203,8 +209,8 @@ func (p *relayPool) RoundTrip(req *http.Request) (*http.Response, error) {
 					_ = c.ws.CloseNow()
 					_ = c.Close()
 				}
-				if p.ps != nil && p.ps.probed != nil {
-					p.ps.probed(info.Reused, perr)
+				if p.ps != nil && p.ps.Probed != nil {
+					p.ps.Probed(info.Reused, perr)
 				}
 			}
 		},
@@ -220,17 +226,17 @@ func (p *relayPool) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // pingTimes are relayPingEvery and relayPingTimeout, or what a test set.
-func (ps *relayPools) pingTimes() (every, timeout time.Duration) {
-	return durationOr(ps.ping[0], relayPingEvery), durationOr(ps.ping[1], relayPingTimeout)
+func (ps *relayPools[C]) pingTimes() (every, timeout time.Duration) {
+	return cmp.Or(max(0, ps.Ping[0]), relayPingEvery), cmp.Or(max(0, ps.Ping[1]), relayPingTimeout)
 }
 
 // pingRelay pings rc's stream ws while it waits in the pool, and closes it when no pong comes back in time, even if
 // a request took it meanwhile (such a request would wait for an answer that is not coming; one that has not been
 // written yet fails to write, and net/http sends it again on another stream). A stream with a request on it is not
 // pinged: the pong may wait behind an answer the client reads slowly.
-func (h *Hub) pingRelay(ctx context.Context, ws *websocket.Conn, rc *relayConn) {
-	every, timeout := h.ext.relays.pingTimes()
-	rounds := h.ext.relays.rounds
+func (ps *relayPools[C]) pingRelay(ctx context.Context, ws *websocket.Conn, rc *relayConn) {
+	every, timeout := ps.pingTimes()
+	Rounds := ps.Rounds
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
@@ -251,11 +257,45 @@ func (h *Hub) pingRelay(ctx context.Context, ws *websocket.Conn, rc *relayConn) 
 			_ = ws.CloseNow() // no close handshake: a side that sends no pong sends no close either
 			_ = rc.Close()
 		}
-		if rounds != nil {
-			rounds(idle, pinged, err)
+		if Rounds != nil {
+			Rounds(idle, pinged, err)
 		}
 		if err != nil {
 			return
 		}
 	}
 }
+
+func (h *relayPools[C]) Stream(ws *websocket.Conn, done func()) net.Conn {
+	cctx, cancel := context.WithCancel(context.Background())
+	nc := websocket.NetConn(cctx, ws, websocket.MessageBinary)
+	rc := &relayConn{Conn: nc, ws: ws, done: func() {
+		cancel()
+		done()
+	}}
+	go h.pingRelay(cctx, ws, rc)
+	return rc
+}
+
+// relayConn ends its relay when it is closed.
+type relayConn struct {
+	net.Conn
+	ws   *websocket.Conn
+	once sync.Once
+	done func()
+	// uses counts the requests the transport gave it, idleAt is that count when it last went back to the pool idle
+	// (relayPool.RoundTrip): it waits there while they are equal.
+	uses, idleAt atomic.Uint64
+}
+
+// idle says whether c waits in its pool for a request.
+func (c *relayConn) idle() bool { return c.idleAt.Load() == c.uses.Load() }
+func (c *relayConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.done)
+	return err
+}
+
+func (p *relayPool[C]) Retired() bool     { return p.retired.Load() }
+func (p *relayPool[C]) BoundTo(c *C) bool { return p.bus == c }
+func (ps *relayPools[C]) Len() int        { ps.mu.Lock(); defer ps.mu.Unlock(); return len(ps.by) }

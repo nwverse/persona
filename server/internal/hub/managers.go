@@ -4,11 +4,8 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"net/http"
 	"slices"
-	"sort"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -17,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
-	"github.com/nwverse/persona/server/internal/updatelayers"
 )
 
 // Managers (docs/assistant/managers.md): every bus identity of role manager is one, all equal, each a whole assistant. The
@@ -26,12 +22,6 @@ import (
 // belongs to none (the default, at first the assistant the hub starts). All of it is the hub's own: identities,
 // connections and auth. The HTTP layer for the roster, join and install scripts lives in hub/federation; this file
 // keeps the store, roster projection, bus lifecycle and permission state it is wired to.
-
-// The default manager: the assistant the hub starts (assistantwire.AssistantID), unless the user picked another.
-const managerDefaultKey = "managers.default"
-
-// managerBuiltinHideKey: the user asked to keep the built-in manager out of the switcher while it is not used (#9055).
-const managerBuiltinHideKey = "managers.builtin_hide"
 
 // managerStore is what the roster needs of the store beyond busStore (internal/db/bus.go on Postgres).
 type managerStore interface {
@@ -55,132 +45,6 @@ func (h *Hub) managerStore() managerStore {
 	return s
 }
 
-// defaultManager is the manager the entries that belong to none go to (Siri, the shortcuts, the assistant page as
-// the app opens): the user's pick when it is still in the roster, else the assistant.
-func (h *Hub) defaultManager(ctx context.Context) string {
-	id, _ := h.defaultManagerOrErr(ctx)
-	return id
-}
-
-// defaultManagerOrErr is defaultManager saying when it is the assistant only because the store did not answer.
-func (h *Hub) defaultManagerOrErr(ctx context.Context) (string, error) {
-	s := h.managerStore()
-	if s == nil {
-		return assistantwire.AssistantID, nil
-	}
-	var id string
-	ok, err := s.Setting(ctx, managerDefaultKey, &id)
-	if err != nil {
-		return assistantwire.AssistantID, err
-	}
-	if !ok || id == "" {
-		return assistantwire.AssistantID, nil
-	}
-	b, err := s.BusIdentityByID(ctx, id)
-	if err != nil {
-		return assistantwire.AssistantID, err
-	}
-	if b == nil || b.Role != bus.RoleManager {
-		return assistantwire.AssistantID, nil
-	}
-	return id, nil
-}
-
-// managerList is the roster: every manager, then the ones being installed; the default first, then by name.
-func (h *Hub) managerList(ctx context.Context) ([]federation.ManagerInfo, error) {
-	s := h.managerStore()
-	if s == nil {
-		return nil, errors.New("no database")
-	}
-	idents, err := h.busIdentities(ctx, s)
-	if err != nil {
-		return nil, err
-	}
-	def := h.defaultOwner(ctx)
-	hide := h.builtinHide(ctx)
-	builtinNameCustom := h.builtinNameCustom(ctx)
-	live := map[string]busPresence{}
-	for _, p := range h.busRoster() {
-		live[p.ID] = p
-	}
-	needsYou := h.inboxNeedsYou()
-	out := []federation.ManagerInfo{}
-	for _, b := range idents {
-		if b.Role != bus.RoleManager {
-			continue
-		}
-		builtin := h.builtinManager(b.ID)
-		// The built-in assistant's seeded default follows request language; an owner-chosen name (even the seed literal, recorded by the rename marker) is kept.
-		m := federation.ManagerInfo{ID: b.ID, Name: managerDisplayName(h.contextLang(ctx), builtin, b.Name, builtinNameCustom), Default: b.ID == def, Builtin: builtin,
-			Host: b.Host, MachineUID: b.MachineUID, OS: b.OS, Arch: b.Arch, Deploy: b.Deploy, Version: b.Version, LastSeen: b.LastSeen}
-		if p, ok := live[b.ID]; ok {
-			since := p.Since
-			m.Online, m.Since = true, &since
-			m.Host, m.MachineUID, m.OS, m.Arch, m.Deploy, m.Version = p.Host, p.MachineUID, p.OS, p.Arch, p.Deploy, p.Version
-			m.PendingRestart = p.PendingRestart
-			if p.Switch != nil {
-				sw := updatelayers.RedactSwitch(*p.Switch)
-				m.Switch = &sw
-			}
-			m.InboxNeedsYou, m.InboxUnreadNeedsYou = needsYou[b.ID].Count, needsYou[b.ID].Unread
-			m.InboxHasOpenHandoffs = needsYou[b.ID].HasOpenHandoffs
-			m.Main, m.MainMachineID = h.rosterMainConversation(b.ID)
-			federation.ApplyManagerCapabilities(&m, p.Capabilities)
-			m.TasksContractsV1 = p.offersTaskContracts()
-			m.TasksWriteRoutesV1 = p.offersTaskWrites()
-			m.TasksInboxV1 = p.offersTaskInbox()
-			m.TasksDecisionLaterV1 = p.offersTaskDecisionLater()
-			m.TasksSearchV1 = p.offersTaskSearch()
-			m.TasksSummaryV2 = p.offersTaskSummaryV2()
-			m.TasksConversationFilter = p.offersTaskConversationFilter()
-			m.TasksRoundsV1 = p.offersTaskRounds()
-			m.TasksWriteAckV2 = p.offersTaskWriteAckV2()
-			m.ModuleFeatures = h.managerModuleFeatures(p)
-		}
-		if m.Builtin {
-			// Not hidden while it is used: the default, a computer of its own, or something in its inbox that needs
-			// the user (else the apps would mark that something waits where the switcher cannot go).
-			waiting := m.InboxNeedsYou != nil && *m.InboxNeedsYou > 0
-			m.Hide = hide
-			m.Hidden = hide && !m.Default && !waiting && !h.managerOwnsMachine(b.ID)
-		}
-		out = append(out, m)
-	}
-	pending, err := s.PendingManagerInstalls(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, c := range pending {
-		if c.ManagerID == assistantwire.AssistantID { // the built-in manager's binding code: it is in the roster already
-			continue
-		}
-		until := c.ExpiresAt
-		out = append(out, federation.ManagerInfo{ID: c.ManagerID, Name: c.Name, Installing: &until})
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Default != out[j].Default {
-			return out[i].Default
-		}
-		if (out[i].Installing == nil) != (out[j].Installing == nil) {
-			return out[i].Installing == nil
-		}
-		return out[i].Name < out[j].Name
-	})
-	return out, nil
-}
-
-// builtinHide: the user asked to keep the built-in manager out of the switcher (managerInfo.Hide); false when the
-// store cannot say.
-func (h *Hub) builtinHide(ctx context.Context) bool {
-	s := h.managerStore()
-	if s == nil {
-		return false
-	}
-	var hide bool
-	ok, err := s.Setting(ctx, managerBuiltinHideKey, &hide)
-	return err == nil && ok && hide
-}
-
 // devicesOwner is the manager that carries the unassigned machines.
 func (h *Hub) devicesOwner() string {
 	if h != nil && h.cfg != nil && h.cfg.DevicesOwner != "" {
@@ -190,29 +54,7 @@ func (h *Hub) devicesOwner() string {
 }
 
 func (h *Hub) validateDevicesOwner(ctx context.Context) error {
-	return h.validateFixedManager(ctx, "devices_owner", h.cfg.DevicesOwner)
-}
-
-// validateFixedManager checks the persisted role. An identity can be enrolled after the Hub starts.
-func (h *Hub) validateFixedManager(ctx context.Context, field, id string) error {
-	if id == "" {
-		return nil
-	}
-	if !busManagerID.MatchString(id) {
-		return fmt.Errorf("%s %q is not a valid manager ID", field, clip(id, 64))
-	}
-	s := h.managerStore()
-	if s == nil {
-		return fmt.Errorf("%s cannot be checked without the manager store", field)
-	}
-	ident, err := s.BusIdentityByID(ctx, id)
-	if err != nil {
-		return fmt.Errorf("check %s %q: %w", field, id, err)
-	}
-	if ident != nil && ident.Role != bus.RoleManager {
-		return fmt.Errorf("%s %q requires a manager identity", field, id)
-	}
-	return nil
+	return h.managerDirectory().ValidateFixed(ctx, "devices_owner", h.cfg.DevicesOwner)
 }
 
 // managerOwnsMachine: a machine of hub.json's, or one the apps see (a member hub's), is manager id's (machineOwner).
@@ -266,7 +108,7 @@ func (h *Hub) tellManagers() {
 // triaged one by one move the count a step each, and the apps reload more than the roster on that push.
 func init() {
 	handleBusEvent(assistantwire.EventInboxNeedsYou, func(h *Hub, c *busConn, params json.RawMessage) {
-		var p inboxCounts
+		var p federation.InboxCounts
 		if json.Unmarshal(params, &p) != nil || p.Count == nil || *p.Count < 0 || c.ident.Role != bus.RoleManager {
 			return
 		}
@@ -342,18 +184,11 @@ func (h *Hub) updateManagerStatus(c *busConn, status assistantwire.ManagerStatus
 // are one push, and the roster they then read has the newest numbers.
 const inboxNeedsYouPushDelay = time.Second
 
-// A missing count differs from zero. Each event replaces this immutable snapshot.
-type inboxCounts struct {
-	Count           *int  `json:"count"`
-	Unread          *int  `json:"unread"`
-	HasOpenHandoffs *bool `json:"has_open_handoffs"`
-}
-
 func sameInboxValue[T comparable](a, b *T) bool { return a == b || a != nil && b != nil && *a == *b }
 
 // inboxNeedsYou is the count each connected manager reported on its connection, by id; none for one that has not.
-func (h *Hub) inboxNeedsYou() map[string]inboxCounts {
-	out := map[string]inboxCounts{}
+func (h *Hub) inboxNeedsYou() map[string]federation.InboxCounts {
+	out := map[string]federation.InboxCounts{}
 	h.bus.mu.Lock()
 	defer h.bus.mu.Unlock()
 	for id, c := range h.bus.current {
@@ -362,26 +197,6 @@ func (h *Hub) inboxNeedsYou() map[string]inboxCounts {
 		}
 	}
 	return out
-}
-
-// newManagerID is an id for a manager made in the app: m- and six hex digits, not one in the roster.
-func (h *Hub) newManagerID(ctx context.Context) (string, error) {
-	s := h.managerStore()
-	pending, err := s.PendingManagerInstalls(ctx)
-	if err != nil {
-		return "", err
-	}
-	for range 8 {
-		id := "m-" + randomHex(3)
-		b, err := s.BusIdentityByID(ctx, id)
-		if err != nil {
-			return "", err
-		}
-		if b == nil && !slices.ContainsFunc(pending, func(c db.ManagerInstallCode) bool { return c.ManagerID == id }) {
-			return id, nil // nor one made and still waiting for its install
-		}
-	}
-	return "", errors.New("no free manager id")
 }
 
 // managerRoutes are the roster's endpoints for the apps (docs/protocol/protocol.md "Managers"). Reading is open to every
@@ -405,13 +220,13 @@ func (h *Hub) managerInstallRoutes(mux *http.ServeMux) {
 // managerDeps wires the federation manager HTTP layer to the root's roster, store, lifecycle and permission state.
 func (h *Hub) managerDeps() federation.ManagerDeps {
 	return federation.ManagerDeps{
-		List:           h.managerList,
+		List:           h.managerDirectory().List,
 		DefaultOwner:   h.defaultOwner,
 		BotConflicts:   h.managerBotConflicts,
 		HasStore:       func() bool { return h.managerStore() != nil },
-		NewManagerID:   h.newManagerID,
+		NewManagerID:   h.managerDirectory().NewID,
 		NewInstallCode: h.installCodeService().New,
-		ManagerByID:    h.managerByID,
+		ManagerByID:    h.managerDirectory().ByID,
 		RenameIdentity: func(ctx context.Context, id, name string) error {
 			_, err := h.managerStore().RenameBusIdentity(ctx, id, name)
 			return err
@@ -420,15 +235,15 @@ func (h *Hub) managerDeps() federation.ManagerDeps {
 			return h.managerStore().PutSetting(ctx, managerBuiltinNameCustomKey, true)
 		},
 		SetDefault: func(ctx context.Context, id string) error {
-			return h.managerStore().PutSetting(ctx, managerDefaultKey, id)
+			return h.managerStore().PutSetting(ctx, federation.ManagerDefaultKey, id)
 		},
 		SetBuiltinHidden: func(ctx context.Context, hidden bool) error {
-			return h.managerStore().PutSetting(ctx, managerBuiltinHideKey, hidden)
+			return h.managerStore().PutSetting(ctx, federation.ManagerBuiltinHideKey, hidden)
 		},
 		OwnsMachine: h.managerOwnsMachine,
 
 		Commands:       h.managerCommands,
-		RestartManager: h.restartManager,
+		RestartManager: h.managerRestart().ServeHTTP,
 		MoveMachine:    h.reg().MoveMachine,
 		MoveSource: h.sourceMoves.Bind(h.reg().WithSourceMove, h.knownManager, func(id string) buswire.Caller {
 			if h.busConnOf(id) == nil {
@@ -455,7 +270,7 @@ func (h *Hub) managerDeps() federation.ManagerDeps {
 		Logf:               h.logf,
 
 		ErrInstallCode:          federation.ErrInstallCode,
-		ErrNoManager:            errNoManager,
+		ErrNoManager:            federation.ErrNoManager,
 		ErrNotMovable:           registry.ErrNotMovable,
 		ErrUnknownManager:       registry.ErrUnknownManager,
 		ErrOwnersUnknown:        registry.ErrOwnersUnknown,
@@ -497,37 +312,6 @@ func (h *Hub) managerDeps() federation.ManagerDeps {
 	}
 }
 
-// managerByID is manager id as the roster has it (installing ones too).
-func (h *Hub) managerByID(ctx context.Context, id string) (federation.ManagerInfo, error) {
-	list, err := h.managerList(ctx)
-	if err != nil {
-		return federation.ManagerInfo{}, err
-	}
-	for _, m := range list {
-		if m.ID == id {
-			return m, nil
-		}
-	}
-	return federation.ManagerInfo{}, errNoManager
-}
-
-var errNoManager = errors.New("no such manager")
-
-// findManager is managerByID for a handler: false once it answered (404, 503). The federation roster handlers have
-// their own equivalent; this one stays for the root admin-machines call site.
-func (h *Hub) findManager(w http.ResponseWriter, r *http.Request, id string) (federation.ManagerInfo, bool) {
-	m, err := h.managerByID(r.Context(), id)
-	switch {
-	case errors.Is(err, errNoManager):
-		writeErrCode(w, http.StatusNotFound, "no_manager", fmt.Errorf("no manager %q", clip(id, 64)))
-		return m, false
-	case err != nil:
-		writeErr(w, http.StatusServiceUnavailable, err)
-		return m, false
-	}
-	return m, true
-}
-
 // installCodeService wires federation's code owner to this Hub's store and connection lifecycle. The once value is
 // only initialization: every port closure reads the current store, config and rate limiter.
 func (h *Hub) installCodeService() *federation.InstallCodes {
@@ -556,4 +340,46 @@ func (h *Hub) installCodeService() *federation.InstallCodes {
 		})
 	})
 	return &h.bus.installCodes
+}
+
+// A presence snapshot retains the manager's reported capabilities for this read.
+func (h *Hub) managerDirectory() federation.Directory[managerStore] {
+	return federation.Directory[managerStore]{
+		Store:        func() (managerStore, bool) { s := h.managerStore(); return s, s != nil },
+		Identities:   func(ctx context.Context, s managerStore) ([]db.BusIdentity, error) { return h.busIdentities(ctx, s) },
+		DefaultOwner: h.defaultOwner, BuiltinNameCustom: h.builtinNameCustom,
+		Inbox: h.inboxNeedsYou, Builtin: h.builtinManager, OwnsMachine: h.managerOwnsMachine, ValidID: busManagerID.MatchString,
+		Language: h.contextLang, Main: h.rosterMainConversation, RandomHex: randomHex,
+		Live: func() []federation.RosterPresence {
+			roster := h.busRoster()
+			out := make([]federation.RosterPresence, 0, len(roster))
+			for _, p := range roster {
+				out = append(out, federation.RosterPresence{
+					ID: p.ID, Name: p.Name, Role: p.Role,
+					Host: p.Host, MachineUID: p.MachineUID, OS: p.OS, Arch: p.Arch,
+					Deploy: p.Deploy, Version: p.Version, Since: p.Since, PendingRestart: p.PendingRestart,
+					Switch: p.Switch, Capabilities: p.Capabilities, Tasks: p.taskCapsPresence(),
+					ModuleFeatures: func() []string { return h.managerModuleFeatures(p) },
+				})
+			}
+			return out
+		},
+	}
+}
+
+func (h *Hub) managerRestart() federation.ManagerRestart {
+	return federation.ManagerRestart{
+		ByID:          h.managerDirectory().ByID,
+		StartsBuiltin: func() bool { return h.cfg.Assistant.StartsBuiltin() },
+		ChildMode:     AssistantModeChild, RestartTarget: h.assistantProc.RestartTarget,
+		Offline: errAssistantOffline, BusOffline: errBusOffline,
+		Connected: func(id string) (string, []string, buswire.Caller) {
+			h.bus.mu.Lock()
+			defer h.bus.mu.Unlock()
+			c := h.bus.current[id]
+			if c == nil {
+				return "", nil, nil
+			}
+			return c.presence.Deploy, c.presence.Capabilities, c
+		}}
 }

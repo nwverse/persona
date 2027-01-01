@@ -1,4 +1,4 @@
-package extmgr
+package storage_test
 
 import (
 	"encoding/base64"
@@ -41,16 +41,16 @@ func TestRecordCommitRequestChecksExactCollectionGrant(t *testing.T) {
 }
 
 func TestRecordInitializationRefsAreStablePseudonyms(t *testing.T) {
-	owner, installation := recordInitializationRefs("manager-a", "storage-a")
-	againOwner, againInstallation := recordInitializationRefs("manager-a", "storage-a")
+	owner, installation := storage.RecordInitializationRefs("manager-a", "storage-a")
+	againOwner, againInstallation := storage.RecordInitializationRefs("manager-a", "storage-a")
 	if owner != againOwner || installation != againInstallation || len(owner) != 64 || len(installation) != 64 {
 		t.Fatalf("refs are not stable SHA-256 pseudonyms: %q %q", owner, installation)
 	}
-	_, otherInstallation := recordInitializationRefs("manager-a", "storage-b")
+	_, otherInstallation := storage.RecordInitializationRefs("manager-a", "storage-b")
 	if installation == otherInstallation {
 		t.Fatal("different storage identities share an installation ref")
 	}
-	otherOwner, _ := recordInitializationRefs("manager-b", "storage-a")
+	otherOwner, _ := storage.RecordInitializationRefs("manager-b", "storage-a")
 	if owner == otherOwner {
 		t.Fatal("different managers share an owner ref")
 	}

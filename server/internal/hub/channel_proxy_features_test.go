@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -31,7 +32,7 @@ func TestChannelProxyPreserveFollowsLiveDefaultManager(t *testing.T) {
 	for _, id := range []string{legacy, capable} {
 		store.byID[id] = db.BusIdentity{ID: id, Role: bus.RoleManager}
 	}
-	if err := store.PutSetting(t.Context(), managerDefaultKey, legacy); err != nil {
+	if err := store.PutSetting(t.Context(), federation.ManagerDefaultKey, legacy); err != nil {
 		t.Fatal(err)
 	}
 	h.ownersChanged()
@@ -68,7 +69,7 @@ func TestChannelProxyPreserveFollowsLiveDefaultManager(t *testing.T) {
 		t.Fatalf("the live default manager's capability was not passed through: %v", got)
 	}
 
-	if err := store.PutSetting(t.Context(), managerDefaultKey, capable); err != nil {
+	if err := store.PutSetting(t.Context(), federation.ManagerDefaultKey, capable); err != nil {
 		t.Fatal(err)
 	}
 	h.ownersChanged()

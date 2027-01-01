@@ -5,7 +5,9 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sessionlist"
 )
 
 // agent.changed: the extensions' wake-up for a session they may read (docs/extensions/extensions.md "Agent changes").
@@ -111,14 +113,14 @@ type agentChanges struct {
 type agentSeen struct {
 	state agentState
 	pass  uint64
-	// space and cwd are the row's, what tells a space's conversation (spaceRow): kept so that an event waiting is
+	// space and cwd are the row's, what tells a space's conversation (sessionlist.SpaceRow): kept so that an event waiting is
 	// checked against them as it is sent, without reading the computer's list.
 	space, cwd string
 }
 
 // rows compares machine's list, as the apps get it, with the one before and returns the sessions whose state changed
 // (ended: its status left working), a session new to the list among them. Never a space's conversation
-// (spaceSession, as sessionHiddenFromExtensions has it): nothing is told of it, and one that leaves its space is told
+// (sessionlist.SpaceSession, as sessionHiddenFromExtensions has it): nothing is told of it, and one that leaves its space is told
 // of as a session new to the list, never as a turn that ended while it was hidden. A session gone
 // from the list is forgotten and not told of: the hub can no longer say whether the extensions are shown it. An event
 // still waiting for a session that is gone from the list, or is a space's now, is withdrawn.
@@ -138,11 +140,11 @@ func (q *agentChanges) rows(machine string, list []proto.Session) (changed []age
 		s := &list[i]
 		now := agentStateOf(s)
 		old, had := prev[s.SessionID]
-		if had && (old.space != s.Space || old.cwd != s.Cwd) && spaceRow(old.space, old.cwd) {
+		if had && (old.space != s.Space || old.cwd != s.Cwd) && sessionlist.SpaceRow(old.space, old.cwd) {
 			had = false // it was a space's conversation: out of the space, it is new to what the extensions are shown
 		}
 		prev[s.SessionID] = agentSeen{state: now, pass: q.pass, space: s.Space, cwd: s.Cwd}
-		if !known || had && old.state == now || spaceSession(s) {
+		if !known || had && old.state == now || sessionlist.SpaceSession(s) {
 			continue
 		}
 		changed = append(changed, agentChanged{MachineID: machine, SessionID: s.SessionID,
@@ -161,7 +163,7 @@ func (q *agentChanges) rows(machine string, list []proto.Session) (changed []age
 				return false
 			}
 			row, listed := prev[k.session]
-			return !listed || spaceRow(row.space, row.cwd)
+			return !listed || sessionlist.SpaceRow(row.space, row.cwd)
 		})
 	}
 	return changed
@@ -200,7 +202,7 @@ func (q *agentChanges) shown(machine, sid string) bool {
 	q.mu.Lock()
 	row, listed := q.seen[machine][sid]
 	q.mu.Unlock()
-	return listed && !spaceRow(row.space, row.cwd)
+	return listed && !sessionlist.SpaceRow(row.space, row.cwd)
 }
 
 // mark puts a change of k in the backlog, folded into the one waiting if there is one; start: nothing drains it yet,
@@ -290,7 +292,7 @@ func (h *Hub) agentRowsChanged(owner string, m *Machine, list []proto.Session) {
 // agentTurnEnded tells the extensions that a turn of session sid of computer machine ended (its Stop hook ran).
 // Never of a session they are not shown (sessionHiddenFromExtensions: one of a space, or one the hub does not list).
 func (h *Hub) agentTurnEnded(machine, sid string) {
-	if sid == "" || h.sessionHiddenFromExtensions(machine, sid) {
+	if sid == "" || extsocket.SessionHiddenFromExtensions(machine, sid, h.extensionSessionSpace) {
 		return
 	}
 	h.agentChanged(h.reg().MachineOwner(machine), machine, sid, true)
@@ -300,8 +302,8 @@ func (h *Hub) agentTurnEnded(machine, sid string) {
 // shown (hiddenFromExtensions: a private one, one of a space), of a session they are not shown
 // (sessionHiddenFromExtensions), nor of a display copy, whose own card says it of the session it belongs to.
 func (h *Hub) agentCardChanged(ix proto.Interaction) {
-	if ix.MirrorOf != "" || ix.MachineID == "" || ix.SessionID == "" || h.hiddenFromExtensions(ix) ||
-		h.sessionHiddenFromExtensions(ix.MachineID, ix.SessionID) {
+	if ix.MirrorOf != "" || ix.MachineID == "" || ix.SessionID == "" || extsocket.HiddenFromExtensions(ix, h.extensionSessionSpace) ||
+		extsocket.SessionHiddenFromExtensions(ix.MachineID, ix.SessionID, h.extensionSessionSpace) {
 		return
 	}
 	h.agentChanged(h.reg().MachineOwner(ix.MachineID), ix.MachineID, ix.SessionID, false)

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 )
 
@@ -49,7 +50,7 @@ func TestHubErrorSummary(t *testing.T) {
 	if scope := extwire.RouteScopes["GET "+endpoint]; scope != "" {
 		t.Fatalf("diagnostics must require full credentials, got extension scope %q", scope)
 	}
-	if scope := h.scopedDeviceRoute(httptest.NewRequest(http.MethodGet, endpoint, nil)); scope != "" {
+	if scope := httpauth.ScopedDeviceRoute(h.apiMux, httptest.NewRequest(http.MethodGet, endpoint, nil)); scope != "" {
 		t.Fatalf("diagnostics must require full credentials, got device scope %q", scope)
 	}
 

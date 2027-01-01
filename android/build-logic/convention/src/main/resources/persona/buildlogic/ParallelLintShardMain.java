@@ -26,10 +26,12 @@ import java.util.Set;
  * by overriding Project.getUastSourceList(driver, main) so:
  *  - FirUastEnvironment still receives 100% of javaSourceFolders / testSourceFolders for exact K2 FIR resolution.
  *  - Project.getSubset() stays null so LintDriver executes full project-level analysis without IDE subset skips.
- *  - Shard 0 runs all non-sharded checks (resources, manifest, build scripts, generated sources, proguard, toml,
- *    properties, and classfiles) plus its LPT-balanced slice of source files.
- *  - Shards 1..N-1 run their LPT-balanced slice of source files (preserving javaClassFolders so classfile checks do
- *    not emit a spurious "No .class files were found" LintError) and emit partial results for deterministic merging.
+ *  - Every shard retains full resource, asset, manifest, proguard, properties, toml, and classfile inputs so
+ *    detectors whose source checks depend on resource/class traversal (such as LayoutInflationDetector or
+ *    StringFormatDetector) observe complete project state on every shard; duplicate non-sharded incidents are
+ *    deduplicated deterministically during merge by taking per-shard max multiplicity.
+ *  - Shard 0 also runs Gradle build script checks (owning AGP's shared --cache-dir) plus generated and testFixture
+ *    UAST contexts, while main/unitTest UAST source files are partitioned disjointly across all shards.
  */
 public class ParallelLintShardMain {
     public static void main(String[] args) throws Exception {
@@ -189,38 +191,8 @@ public class ParallelLintShardMain {
         }
 
         @Override
-        public List<File> getResourceFolders() {
-            return shardIndex == 0 ? super.getResourceFolders() : Collections.emptyList();
-        }
-
-        @Override
-        public List<File> getGeneratedResourceFolders() {
-            return shardIndex == 0 ? super.getGeneratedResourceFolders() : Collections.emptyList();
-        }
-
-        @Override
-        public List<File> getAssetFolders() {
-            return shardIndex == 0 ? super.getAssetFolders() : Collections.emptyList();
-        }
-
-        @Override
         public List<File> getGradleBuildScripts() {
             return shardIndex == 0 ? super.getGradleBuildScripts() : Collections.emptyList();
-        }
-
-        @Override
-        public List<File> getProguardFiles() {
-            return shardIndex == 0 ? super.getProguardFiles() : Collections.emptyList();
-        }
-
-        @Override
-        public List<File> getPropertyFiles() {
-            return shardIndex == 0 ? super.getPropertyFiles() : Collections.emptyList();
-        }
-
-        @Override
-        public List<File> getTomlFiles() {
-            return shardIndex == 0 ? super.getTomlFiles() : Collections.emptyList();
         }
     }
 }

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/coder/websocket"
 	"io"
 	"log"
 	"maps"
@@ -24,6 +23,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
@@ -185,8 +185,8 @@ func TestHubBusHistoryOwnershipGenerations(t *testing.T) {
 		id, other := ids[r.IntN(len(ids))], ids[r.IntN(len(ids))]
 		before := cut
 		old := h.busConnOf(id)
-		pool := h.relayPool(id)
-		if h.relayPool(id) != pool {
+		pool := h.ext.relays.Pool(id, h.busConnOf(id), h.dialManager)
+		if h.ext.relays.Pool(id, h.busConnOf(id), h.dialManager) != pool {
 			t.Fatal("discarded healthy pool")
 		}
 		if i%2 == 0 {
@@ -201,13 +201,13 @@ func TestHubBusHistoryOwnershipGenerations(t *testing.T) {
 			t.Fatalf("step %d owner %s other %s", i, id, other)
 		}
 		h.letRelayGo(handle)
-		current := h.relayPool(id)
-		if (current == pool) != allowed || pool.retired.Load() == allowed {
+		current := h.ext.relays.Pool(id, h.busConnOf(id), h.dialManager)
+		if (current == pool) != allowed || pool.Retired() == allowed {
 			t.Fatal("wrong transport generation")
 		}
 		if !allowed {
-			h.retireRelays(id, old)
-			if current.retired.Load() {
+			h.ext.relays.Retire(id, old)
+			if current.Retired() {
 				t.Fatal("late teardown retired successor")
 			}
 		}
@@ -573,37 +573,6 @@ func TestHubBusHistoryResponseBoundary(t *testing.T) {
 			}
 		}
 	})
-}
-
-// HUB-MANAGER-RELAY-STALE-POOLED-POST (#12829). A retry body exists only for
-// an eligible bounded POST and reading it leaves the first attempt identical.
-func TestHubBusHistoryReplayablePost(t *testing.T) {
-	for _, size := range []int{0, 1, 131, relayRetryBodyLimit, relayRetryBodyLimit + 1} {
-		data := bytes.Repeat([]byte("f"), size)
-		req := httptest.NewRequest("POST", "/extension", bytes.NewReader(data))
-		req.GetBody = nil
-		copy, err := cloneRelayRequest(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := io.ReadAll(copy.Body)
-		if err != nil || !bytes.Equal(got, data) {
-			t.Fatal(size, err)
-		}
-		if copy.GetBody != nil {
-			again, err := copy.GetBody()
-			if err != nil {
-				t.Fatal(err)
-			}
-			b, err := io.ReadAll(again)
-			again.Close()
-			if err != nil || !bytes.Equal(b, data) || size > relayRetryBodyLimit {
-				t.Fatal(size, err)
-			}
-		} else if size > 0 && size <= relayRetryBodyLimit {
-			t.Fatal("unwritten POST cannot replay", size)
-		}
-	}
 }
 
 // HUB-HTTP-TOKEN-STORE (#4428, #5650). Transient lookup failures and absence

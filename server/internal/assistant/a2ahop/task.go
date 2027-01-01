@@ -463,7 +463,19 @@ func (s *Engine) A2AValidateSendOpts(ctx context.Context, c a2aCaller, opts a2aS
 	return opts, nil
 }
 
+func (s *Engine) hasPhysicalLaunchTarget(id string) bool {
+	if phys, hasPhys := s.d.PhysicalDevices().(physicalLaunchDevices); hasPhys && phys != nil {
+		_, found := phys.Summary(id)
+		return found
+	}
+	return true
+}
+
 func ValidateLaunchTarget(s *Engine, ctx context.Context, cfg assistantwire.A2AConfig, caller, to a2aRef, contextID string, launch *a2aLaunch) (Device, error) {
+	return validateLaunchTarget(s, ctx, cfg, caller, to, contextID, launch, true)
+}
+
+func validateLaunchTarget(s *Engine, ctx context.Context, cfg assistantwire.A2AConfig, caller, to a2aRef, contextID string, launch *a2aLaunch, requirePhysical bool) (Device, error) {
 	if caller.Session == "" || to.Session != "" || contextID != "" {
 		return Device{}, errA2AInvalid
 	}
@@ -477,7 +489,11 @@ func ValidateLaunchTarget(s *Engine, ctx context.Context, cfg assistantwire.A2AC
 			autoSpaceWorkdir = launch.CWD != ""
 		}
 	}
-	cwd, perm, err := relaypriority.ValidateA2ALaunchParams(caller.Session, to.Machine, to.Session, contextID, launch.CWD, launch.PermissionMode, dev.ID, dev.Home, ok && s.A2AMachineAllowed(ctx, cfg, to.Machine), errA2AInvalid, errA2AUnavailable)
+	allowed := ok && s.A2AMachineAllowed(ctx, cfg, to.Machine)
+	if allowed && requirePhysical && !s.hasPhysicalLaunchTarget(cmp.Or(dev.ID, to.Machine)) {
+		allowed = false
+	}
+	cwd, perm, err := relaypriority.ValidateA2ALaunchParams(caller.Session, to.Machine, to.Session, contextID, launch.CWD, launch.PermissionMode, dev.ID, dev.Home, allowed, errA2AInvalid, errA2AUnavailable)
 	if err != nil {
 		return Device{}, err
 	}
@@ -492,7 +508,7 @@ func ValidateLaunchTarget(s *Engine, ctx context.Context, cfg assistantwire.A2AC
 	if s.agentWorkdirBlocked(ctx, dev, launch.CWD) {
 		return Device{}, errA2ATrackDir
 	}
-	if autoSpaceWorkdir {
+	if autoSpaceWorkdir && (requirePhysical || s.hasPhysicalLaunchTarget(cmp.Or(dev.ID, to.Machine))) {
 		if err := s.EnsureSpaceWorkdir(ctx, dev, callerSpace, launch.CWD); err != nil {
 			return Device{}, err
 		}
@@ -561,16 +577,19 @@ func (s *Engine) A2AStart(ctx context.Context, st a2aStore, cfg assistantwire.A2
 	requestContext := contextID
 	if launch != nil {
 		explicitCallerCeiling := launch.CallerCeiling != ""
-		dev, err := ValidateLaunchTarget(s, ctx, cfg, c.Ref, to, contextID, launch)
+		dev, err := validateLaunchTarget(s, ctx, cfg, c.Ref, to, contextID, launch, false)
 		if err != nil {
 			return nil, err
 		}
 		requestedPermissionMode := launch.PermissionMode
-		// Check for an idempotent retry BEFORE validating current launch toggle, caller permission,
-		// model resolution, or user confirmation, so a caller recovering from a lost launch reply
-		// is never blocked by later policy/mode changes or re-prompted.
+		// Check for an idempotent retry BEFORE validating physical host existence, current launch toggle,
+		// caller permission, model resolution, or user confirmation, so a caller recovering from a lost
+		// launch reply is never blocked by later policy/mode/host changes or re-prompted.
 		if old, err := DecodeA2A(st.A2ARequest(ctx, c.Owner, id)); old != nil || err != nil {
 			return CheckRetry(old, err, to, requestContext, text, wake, launch, opts)
+		}
+		if !s.hasPhysicalLaunchTarget(cmp.Or(dev.ID, to.Machine)) {
+			return nil, errA2AUnavailable
 		}
 		if !cfg.LaunchAllowed() {
 			return nil, errA2ALaunchDisabled
@@ -758,9 +777,10 @@ func (s *Engine) AdmitDispatch(ctx context.Context, from a2aRef, target, request
 	if err := s.checkDispatchCapacity(ctx, from, now, surface); err != nil {
 		return nil, false, err
 	}
-	if dev, ok := s.machineByName(ctx, target); !ok || dev.StatusTimedOut && !dev.Reachable {
+	switch _, state := s.launchTargetState(ctx, target, now); state {
+	case launchTargetUnresponsive:
 		return nil, false, fmt.Errorf("cannot confirm the status of %s; nothing was started", target)
-	} else if !dev.Online && !dev.Reachable {
+	case launchTargetOffline:
 		return nil, false, fmt.Errorf("%s is offline; nothing was started", target)
 	}
 	if refused != nil {

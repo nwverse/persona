@@ -158,4 +158,15 @@ class ParallelLintAnalysisTest {
             temp.deleteRecursively()
         }
     }
+
+    @Test fun shardMainPreservesResourceFoldersAcrossNonZeroShards() {
+        val src = ParallelLintSharding::class.java
+            .getResourceAsStream("/persona/buildlogic/ParallelLintShardMain.java")
+            ?.bufferedReader()
+            ?.use { it.readText() }
+            ?: error("Missing ParallelLintShardMain.java resource")
+        assertTrue("Non-zero shards must not strip getResourceFolders()", !src.contains("getResourceFolders()"))
+        assertTrue("Non-zero shards must not strip getGeneratedResourceFolders()", !src.contains("getGeneratedResourceFolders()"))
+        assertTrue("Non-zero shards must not strip getAssetFolders()", !src.contains("getAssetFolders()"))
+    }
 }

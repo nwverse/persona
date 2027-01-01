@@ -158,7 +158,7 @@ func TestDevelopmentPauseRefusesOuterWriteRoutes(t *testing.T) {
 	h.passwordLoginRoutes(mux)
 	h.browserLoginRoutes(mux)
 	h.managerJoinRoutes(mux)
-	setAdmin(h, AdminConfig{Access: accessAny})
+	setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessAny})
 	h.adminRoutes(mux, http.NotFoundHandler(), http.NotFoundHandler())
 	ctx := context.Background()
 	if err := h.quiesce.pause(ctx); err != nil {
@@ -200,7 +200,7 @@ func TestDevelopmentPauseSkipsAndWaitsForDeviceTokenTouch(t *testing.T) {
 		hash:      hashToken(tok),
 	}
 	h.store = store
-	handler := h.auth(h.quiesceGate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := h.requestAuth().Wrap(h.quiesceGate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})))
 

@@ -357,3 +357,16 @@ func (s *State) itemsTold(data []byte, frame map[string]json.RawMessage) []byte 
 	}
 	return b
 }
+
+// PendingAction checks the pending card, without granting a read of an unknown session.
+func (space SessionSpace) PendingAction(find func(string) (proto.Interaction, bool)) func(string) (proto.Interaction, bool) {
+	return func(id string) (proto.Interaction, bool) {
+		ix, ok := find(id)
+		if !ok {
+			return proto.Interaction{}, false
+		}
+		return ix, ActionCardHidden(ix, space)
+	}
+}
+
+func (space SessionSpace) ActionHidden(ix proto.Interaction) bool { return ActionCardHidden(ix, space) }
