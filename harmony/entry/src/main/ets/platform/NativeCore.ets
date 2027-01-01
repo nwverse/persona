@@ -149,6 +149,9 @@ function displayReplay(available: () => boolean, project: (input: string) => str
 
 function buildNativeCoreHooks(): CoreProjectionHooks {
   const hooks: CoreProjectionHooks = {};
+  // Probe each replay separately. Neither older symbols nor these new ones may hide a sibling.
+  bindLinkRouting(hooks);
+  bindPermissionTitle(hooks);
   hooks.coreProjectModelNames = displayReplay(() => typeof native.coreProjectModelNames === 'function',
     (input: string): string => native.coreProjectModelNames(input));
   hooks.coreProjectFileKinds = displayReplay(() => typeof native.coreProjectFileKinds === 'function',
@@ -298,6 +301,36 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
   return hooks;
 }
 
+function bindLinkRouting(hooks: CoreProjectionHooks): void {
+  try {
+    if (typeof native.coreProjectLinkRouting !== 'function') return;
+    hooks.coreProjectLinkRouting = (input: string): string => {
+      try {
+        return native.coreProjectLinkRouting(input);
+      } catch (_) {
+        return '';
+      }
+    };
+  } catch (_) {
+    return;
+  }
+}
+
+function bindPermissionTitle(hooks: CoreProjectionHooks): void {
+  try {
+    if (typeof native.coreProjectPermissionTitle !== 'function') return;
+    hooks.coreProjectPermissionTitle = (input: string): string => {
+      try {
+        return native.coreProjectPermissionTitle(input);
+      } catch (_) {
+        return '';
+      }
+    };
+  } catch (_) {
+    return;
+  }
+}
+
 /**
  * Registers all already-exported `libpersona_core_ohos.so` projection symbols once into `CoreProjections`
  * and propagates them to `StreamMarkdown`, `InteractionDecision`, `AssistantRecentChats`,
@@ -341,6 +374,8 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectDeepLinks) names.push('coreProjectDeepLinks');
   if (hooks.coreProjectSideFold) names.push('coreProjectSideFold');
   if (hooks.coreProjectCardActions) names.push('coreProjectCardActions');
+  if (hooks.coreProjectLinkRouting) names.push('coreProjectLinkRouting');
+  if (hooks.coreProjectPermissionTitle) names.push('coreProjectPermissionTitle');
   if (hooks.coreProjectModelNames) names.push('coreProjectModelNames');
   if (hooks.coreProjectFileKinds) names.push('coreProjectFileKinds');
   if (hooks.coreProjectToolNames) names.push('coreProjectToolNames');

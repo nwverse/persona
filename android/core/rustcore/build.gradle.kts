@@ -135,6 +135,8 @@ tasks.withType<Test>().configureEach {
             .withPropertyName("sideFoldManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/card_actions_manifest.json"))
             .withPropertyName("cardActionsManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/link_routing_permission_title_manifest.json"))
+            .withPropertyName("linkRoutingPermissionTitleManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/tool_names_manifest.json"))
             .withPropertyName("toolNamesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         filter {

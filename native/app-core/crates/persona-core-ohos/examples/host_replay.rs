@@ -5,7 +5,8 @@
 //! transport command also decodes raw payloads directly with `persona_core::transport`. The state command projects
 //! existing session/hub fixtures through `persona_core::state`. The projection command covers entries, triage, sidebar chats,
 //! fold changes and sources, background folds, session and chat search, deep links, Inbox, side fold, pending cards,
-//! model names, file kinds, tool names, Needs You, answer/display, stream chunks, task indexes and turns. Only a device build
+//! link classification, permission titles, model names, file kinds, tool names, Needs You, answer/display, stream chunks, task
+//! indexes and turns. Only a device build
 //! links the NAPI library and exercises its argument conversion and thread-safe functions.
 //!
 //! # Framing
@@ -427,7 +428,8 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
         }
     })?;
     let kind: String = serde_json::from_str(frame.kind.get()).map_err(|_| "projection: kind is not a string")?;
-    match kind.as_str() {
+    let kind = kind.as_str();
+    match kind {
         "tool_names" => return persona_core::tool_names::project_json(frame.input.get()).map_err(str::to_owned),
         "model_names" => return persona_core::model_names::project_json(frame.input.get()).map_err(str::to_owned),
         "file_kinds" => return persona_core::file_kinds::project_json(frame.input.get()).map_err(str::to_owned),
@@ -438,7 +440,7 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
     }
     let input = &serde_json::from_str::<serde_json::Value>(frame.input.get())
         .map_err(|_| "projection: input is not valid JSON")?;
-    match kind.as_str() {
+    match kind {
         "needs_you" => {
             let input = serde_json::from_value(input.clone()).map_err(|_| "needs_you: invalid snapshot")?;
             let projection = persona_core::needs_you::project(&input).map_err(|e| format!("needs_you: {e}"))?;
@@ -488,6 +490,30 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
         "deep_links" => persona_core::deep_links::project_json(&input.to_string()).map_err(str::to_owned),
         "side_fold" => persona_core::side_fold::project_json(&input.to_string()).map_err(str::to_owned),
         "card_actions" => persona_core::card_actions::project_json(&input.to_string()).map_err(str::to_owned),
+        "link_routing" | "permission_title" | "link_routing_raw" | "permission_title_raw" => {
+            // Registered hooks pass the raw NAPI string, even if it is malformed JSON.
+            // Also accept the usual object envelope without erasing duplicate fields.
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Request<'a> {
+                #[serde(rename = "kind")]
+                _kind: String,
+                #[serde(borrow)]
+                input: &'a serde_json::value::RawValue,
+            }
+            let request: Request<'_> = serde_json::from_slice(bytes).map_err(|_| "projection: invalid request")?;
+            let raw = if kind.ends_with("_raw") {
+                input.as_str().ok_or("projection: expected a JSON string")?
+            } else {
+                request.input.get()
+            };
+            if matches!(kind, "link_routing" | "link_routing_raw") {
+                persona_core::link_routing::project_json(raw)
+            } else {
+                persona_core::permission_title::project_json(raw)
+            }
+            .map_err(str::to_owned)
+        }
         "answer" => {
             let input: persona_core::answer::Input = serde_json::from_value(input.clone())
                 .map_err(|error| format!("answer: input does not decode: {error}"))?;
