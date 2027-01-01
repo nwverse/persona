@@ -1,5 +1,7 @@
 {
+  "export_too_large": "The sample history is too large for one download. Read /api/v1/assistant/health/history/samples in pages. Keep the original after cursor (default 0) and types filter. If a page is too large, lower limit and retry the same page. Use each successful page’s next value as after until has_more is false.",
   "forbidden": "This credential cannot read or change the Health archive.",
   "invalid_query": "Check the cursor, type, time range and limit (1–2000), then try again.",
+  "page_too_large": "This sample page is too large. Keep after and types unchanged and retry with a smaller limit. If limit is already 1, stop without advancing the cursor.",
   "unavailable": "The Health archive is unavailable right now. Try again later."
 }

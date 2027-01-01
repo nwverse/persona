@@ -33,6 +33,9 @@ export interface CoreProjectionHooks {
   coreProjectSideFold?: (input: string) => string;
   /** Optional replay only. An absent card is {}, not the empty-string failure sentinel. */
   coreProjectCardActions?: (input: string) => string;
+  /** Display-only host replays. A successful empty label or false comparison is still JSON. */
+  coreProjectModelNames?: (input: string) => string;
+  coreProjectFileKinds?: (input: string) => string;
   /** Optional tool display replay only. An empty string signals unavailability. */
   coreProjectToolNames?: (input: string) => string;
   coreProjectAnswer?: (input: string) => string;
@@ -72,6 +75,8 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectDeepLinks) next.coreProjectDeepLinks = source.coreProjectDeepLinks;
   if (source.coreProjectSideFold) next.coreProjectSideFold = source.coreProjectSideFold;
   if (source.coreProjectCardActions) next.coreProjectCardActions = source.coreProjectCardActions;
+  if (source.coreProjectModelNames) next.coreProjectModelNames = source.coreProjectModelNames;
+  if (source.coreProjectFileKinds) next.coreProjectFileKinds = source.coreProjectFileKinds;
   if (source.coreProjectToolNames) next.coreProjectToolNames = source.coreProjectToolNames;
   if (source.coreProjectAnswer) next.coreProjectAnswer = source.coreProjectAnswer;
   if (source.coreDisplayAnswer) next.coreDisplayAnswer = source.coreDisplayAnswer;
@@ -122,6 +127,8 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectDeepLinks) merged.coreProjectDeepLinks = hooks.coreProjectDeepLinks;
   if (hooks.coreProjectSideFold) merged.coreProjectSideFold = hooks.coreProjectSideFold;
   if (hooks.coreProjectCardActions) merged.coreProjectCardActions = hooks.coreProjectCardActions;
+  if (hooks.coreProjectModelNames) merged.coreProjectModelNames = hooks.coreProjectModelNames;
+  if (hooks.coreProjectFileKinds) merged.coreProjectFileKinds = hooks.coreProjectFileKinds;
   if (hooks.coreProjectToolNames) merged.coreProjectToolNames = hooks.coreProjectToolNames;
   if (hooks.coreProjectAnswer) merged.coreProjectAnswer = hooks.coreProjectAnswer;
   if (hooks.coreDisplayAnswer) merged.coreDisplayAnswer = hooks.coreDisplayAnswer;
@@ -152,15 +159,23 @@ export function getCoreProjections(): Readonly<CoreProjectionHooks> {
 // Replay only. A caller's decoder can reject an unsupported result by returning undefined.
 // Keep the pure-TS reader outside the try block so even a failing fallback runs only once.
 export function projectSideFoldOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return projectOrFallback(activeHooks.coreProjectSideFold, input, decode, pureTS);
+  return replayOrFallback(activeHooks.coreProjectSideFold, input, decode, pureTS);
+}
+
+export function projectModelNamesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectModelNames, input, decode, pureTS);
+}
+
+export function projectFileKindsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectFileKinds, input, decode, pureTS);
 }
 
 /** Replay only. A decoded null, empty subject or empty arguments array is a successful result. */
 export function projectToolNamesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return projectOrFallback(activeHooks.coreProjectToolNames, input, decode, pureTS);
+  return replayOrFallback(activeHooks.coreProjectToolNames, input, decode, pureTS);
 }
 
-function projectOrFallback<T>(project: ((input: string) => string) | undefined, input: string,
+function replayOrFallback<T>(project: ((input: string) => string) | undefined, input: string,
   decode: (json: string) => T | undefined, pureTS: () => T): T {
   if (project) {
     try {

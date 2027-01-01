@@ -61,6 +61,14 @@ export function hostCardActions(input) {
   return project(12, 'card_actions', input);
 }
 
+export function hostModelNames(input) {
+  return project(12, 'model_names', input);
+}
+
+export function hostFileKinds(input) {
+  return project(12, 'file_kinds', input);
+}
+
 export function hostToolNames(input) {
   return project(12, 'tool_names', input);
 }

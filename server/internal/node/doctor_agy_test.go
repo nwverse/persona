@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -119,7 +120,7 @@ func TestAgyBridgeProxyRestartWaitsForIdle(t *testing.T) {
 			}
 			next() <- "proxy-a" // Initial signature, before child startup.
 			probe := next()
-			var builtin *runtimeConn
+			var builtin *runtimeowner.Conn
 			if busy {
 				client, hello := startAgyHello(t, ctx, host, host.builtinAgyInstance())
 				defer client.Close()
@@ -127,9 +128,7 @@ func TestAgyBridgeProxyRestartWaitsForIdle(t *testing.T) {
 					t.Fatal(err)
 				}
 				waitFor(t, "companion registered", func() bool { builtin, _ = host.agyPeers(host.builtinAgyInstance()); return builtin != nil })
-				builtin.mu.Lock()
-				builtin.sessions = []proto.Session{{SessionID: "s1", Status: proto.StatusWorking}}
-				builtin.mu.Unlock()
+				host.reg.SetSessions(builtin, []proto.Session{{SessionID: "s1", Status: proto.StatusWorking}})
 			}
 			probe <- "proxy-b"
 			probe = next() // One changed probe cannot restart the child.
@@ -142,9 +141,7 @@ func TestAgyBridgeProxyRestartWaitsForIdle(t *testing.T) {
 					probe <- "proxy-b"
 					probe = next() // Busy turns survive even beyond the binary drain limit.
 				}
-				builtin.mu.Lock()
-				builtin.sessions[0].Status = proto.StatusIdle
-				builtin.mu.Unlock()
+				host.reg.SetSessions(builtin, []proto.Session{{SessionID: "s1", Status: proto.StatusIdle}})
 			}
 			probe <- "proxy-b"
 			select {

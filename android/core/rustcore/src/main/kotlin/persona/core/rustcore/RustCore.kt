@@ -141,6 +141,11 @@ internal object NativeBridge {
     /** Host/debug card replay only. An absent card returns {}, malformed input an empty string. */
     @JvmStatic external fun projectCardActions(input: String): String
 
+    /** Display-only replays. An empty result signals rejection. Neither JNI symbol ships in Android Release. */
+    @JvmStatic external fun projectModelNames(input: String): String
+
+    @JvmStatic external fun projectFileKinds(input: String): String
+
     /** Host/debug tool replay only. Failure is empty, unlike JSON null, an empty subject or an empty list. */
     @JvmStatic external fun projectToolNames(input: String): String
 

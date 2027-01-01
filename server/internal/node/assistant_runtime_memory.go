@@ -32,7 +32,7 @@ func (n *Node) recordedRuntimeSessionCwd(session string) string {
 		}
 	}
 	if n.runtimes != nil {
-		if row, _, ok := n.runtimes.rowOf(session); ok && row.Cwd != "" {
+		if row, _, ok := n.runtimes.RowOf(session); ok && row.Cwd != "" {
 			return row.Cwd
 		}
 	}

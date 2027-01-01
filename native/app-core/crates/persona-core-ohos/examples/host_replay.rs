@@ -5,8 +5,8 @@
 //! transport command also decodes raw payloads directly with `persona_core::transport`. The state command projects
 //! existing session/hub fixtures through `persona_core::state`. The projection command covers entries, triage, sidebar chats,
 //! fold changes and sources, background folds, session and chat search, deep links, Inbox, side fold, pending cards,
-//! tool names, Needs You, answer/display, stream chunks, task indexes and turns. Only a device build links the NAPI library and
-//! exercises its argument conversion and thread-safe functions.
+//! model names, file kinds, tool names, Needs You, answer/display, stream chunks, task indexes and turns. Only a device build
+//! links the NAPI library and exercises its argument conversion and thread-safe functions.
 //!
 //! # Framing
 //!
@@ -412,11 +412,25 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
     if !raw.get().starts_with('{') {
         return Err("projection: input is not an object".into());
     }
-    let frame: ProjectionFrame<'_> =
-        serde_json::from_slice(bytes).map_err(|_| "projection: expected exactly kind and input")?;
+    let frame: ProjectionFrame<'_> = serde_json::from_slice(bytes).map_err(|_| {
+        // Keep the existing named errors for the display replays on duplicate frame fields.
+        let fields = serde_json::from_slice::<BTreeMap<String, &serde_json::value::RawValue>>(bytes).ok();
+        let kind = fields
+            .as_ref()
+            .and_then(|f| f.get("kind"))
+            .and_then(|raw| serde_json::from_str::<&str>(raw.get()).ok());
+        match kind {
+            Some("model_names") => "model_names: invalid request",
+            Some("file_kinds") => "file_kinds: invalid request",
+            Some("background_fold") => "background_fold: invalid request",
+            _ => "projection: expected exactly kind and input",
+        }
+    })?;
     let kind: String = serde_json::from_str(frame.kind.get()).map_err(|_| "projection: kind is not a string")?;
     match kind.as_str() {
         "tool_names" => return persona_core::tool_names::project_json(frame.input.get()).map_err(str::to_owned),
+        "model_names" => return persona_core::model_names::project_json(frame.input.get()).map_err(str::to_owned),
+        "file_kinds" => return persona_core::file_kinds::project_json(frame.input.get()).map_err(str::to_owned),
         "background_fold" => {
             return persona_core::background_fold::project_json(frame.input.get()).map_err(str::to_owned);
         }

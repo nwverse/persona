@@ -171,12 +171,12 @@ func TestResumeHostSelection(t *testing.T) {
 			}
 		})
 	}
-	n.runtimes = newRuntimeRegistry()
-	n.runtimes.known[sidA] = knownSession{runtime: proto.EnginePaseo}
+	n.runtimes = newRuntimeDir()
+	rememberRuntimeSession(t, n.runtimes, proto.EnginePaseo, "", sidA)
 	if got := n.StartKind(n.WithResumeHost(context.Background(), sidA)); got != proto.EnginePaseo {
 		t.Fatalf("runtime ownership = %q", got)
 	}
-	delete(n.runtimes.known, sidA)
+	n.runtimes = newRuntimeDir()
 	recordtest.Put(n.state, sidA, recordtest.Row{Pane: "orca:t1:l1"})
 	n.bindPaneSeen("orca:t1:l1", sidB, time.Now) // the tab it left runs another session: it is still where it was last
 	if got := n.StartKind(n.WithResumeHost(context.Background(), sidA)); got != proto.EngineOrca {

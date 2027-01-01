@@ -250,12 +250,22 @@ func TestPersonaStartedSessionsKeepRuntimeTranscriptHistory(t *testing.T) {
 		return map[string]any{"session": map[string]any{"session_id": runtimeID, "transcript": transcriptID, "cwd": "/src/app", "launcher": "dsh", "status": "idle"}}, nil
 	}
 	r.mu.Unlock()
-	waitFor(t, "companion launcher", func() bool { return n.runtimes.launcherRuntime("dsh") != nil })
+	waitFor(t, "companion launcher", func() bool { return n.runtimes.LauncherRuntime("dsh") != nil })
 	recorded := 0
+	var lockProbeDone chan struct{}
 	recordtest.OnSave(n.state, func(string, recordtest.Row) {
-		if recorded++; n.runtimes.mu.TryLock() {
-			n.runtimes.mu.Unlock()
+		recorded++
+		// Probe from another goroutine: if the registry lock were already released, ownerOf would return immediately.
+		probed := make(chan struct{})
+		lockProbeDone = probed
+		go func() {
+			_ = n.runtimes.OwnerOf(runtimeID)
+			close(probed)
+		}()
+		select {
+		case <-probed:
 			t.Error("the start was recorded after the registry let go of the session")
+		case <-time.After(15 * time.Millisecond):
 		}
 		if !n.state.OwnsLaunch(transcriptID) {
 			t.Error("the record is sent before its transcript names it")
@@ -263,6 +273,9 @@ func TestPersonaStartedSessionsKeepRuntimeTranscriptHistory(t *testing.T) {
 	})
 	if _, err := nodeCall(t, n, "session.start", map[string]any{"launcher": "dsh", "cwd": "/src/app"}); err != nil || recorded != 1 {
 		t.Fatalf("start: %v, recorded %d times", err, recorded)
+	}
+	if lockProbeDone != nil {
+		<-lockProbeDone
 	}
 	recordtest.OnSave(n.state, nil)
 	query := map[string]any{"source": "claude", "since": now.Add(-time.Hour).Format(time.RFC3339Nano)}

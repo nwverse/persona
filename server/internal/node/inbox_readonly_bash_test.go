@@ -236,8 +236,8 @@ func TestInboxLocalReadOnlyBashRuntimesAndNoAlwaysBash(t *testing.T) {
 		_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{
 			{SessionID: inboxSID, Title: "Inbox", Cwd: repo, Status: proto.StatusIdle, PermissionMode: proto.ModeDefault},
 		}})
-		waitFor(t, "agy inbox session listed", func() bool { _, _, ok := n.runtimes.rowOf(inboxSID); return ok })
-		h, _, ok := n.runtimes.belongs(inboxSID)
+		waitFor(t, "agy inbox session listed", func() bool { _, _, ok := n.runtimes.RowOf(inboxSID); return ok })
+		h, _, ok := n.runtimes.Belongs(inboxSID)
 		if !ok || h == nil {
 			t.Fatal("missing runtime conn for inboxSID")
 		}

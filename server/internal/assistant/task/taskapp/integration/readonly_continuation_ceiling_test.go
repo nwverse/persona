@@ -179,9 +179,9 @@ func TestReadonlyContinuationOfTheSameProfileFollowsTheSetting(t *testing.T) {
 	})
 }
 
-// Under sandbox the computer enforces a read-only task, so it goes on elsewhere in the mode it always had.
+// A read-only continuation keeps its predecessor's plan mode without setting enforce_readonly.
 func TestEnforcedReadonlyContinuationKeepsItsModeElsewhere(t *testing.T) {
-	for launcher, want := range map[string]string{"claude": proto.ModeBypass, "codex": proto.ModePlan} {
+	for _, launcher := range []string{"claude", "codex"} {
 		t.Run(launcher, func(t *testing.T) {
 			t.Parallel()
 			e := newReadonlyModeEnv(t, "sandbox")
@@ -195,9 +195,9 @@ func TestEnforcedReadonlyContinuationKeepsItsModeElsewhere(t *testing.T) {
 				t.Fatalf("assign: %d %s", code, body)
 			}
 			next := e.next(t, "server")
-			assertReadonlyStart(t, "next Agent", next, true)
-			if next["permission_mode"] != want {
-				t.Fatalf("the next Agent starts in %v, want %s", next["permission_mode"], want)
+			assertReadonlyStart(t, "next Agent", next, false)
+			if next["permission_mode"] != proto.ModePlan {
+				t.Fatalf("the next Agent starts in %v, want %s", next["permission_mode"], proto.ModePlan)
 			}
 		})
 	}

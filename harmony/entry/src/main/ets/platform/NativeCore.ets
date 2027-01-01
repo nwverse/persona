@@ -107,8 +107,30 @@ function ensureProjectionTargetsAttached(): void {
   });
 }
 
+// Probe each optional export separately. An older module can throw on lookup as well as on call.
+function displayReplay(available: () => boolean, project: (input: string) => string): ((input: string) => string) | undefined {
+  try {
+    if (!available()) return undefined;
+  } catch (_) {
+    return undefined;
+  }
+  return (input: string): string => {
+    try {
+      return project(input);
+    } catch (_) {
+      return '';
+    }
+  };
+}
+
 function buildNativeCoreHooks(): CoreProjectionHooks {
   const hooks: CoreProjectionHooks = {};
+  hooks.coreProjectModelNames = displayReplay(() => typeof native.coreProjectModelNames === 'function',
+    (input: string): string => native.coreProjectModelNames(input));
+  hooks.coreProjectFileKinds = displayReplay(() => typeof native.coreProjectFileKinds === 'function',
+    (input: string): string => native.coreProjectFileKinds(input));
+  hooks.coreProjectToolNames = displayReplay(() => typeof native.coreProjectToolNames === 'function',
+    (input: string): string => native.coreProjectToolNames(input));
   try {
     if (typeof native.coreProjectSort === 'function') {
       hooks.coreProjectSort = (input: string): string => native.coreProjectSort(input);
@@ -224,16 +246,6 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
         }
       };
     }
-    if (typeof native.coreProjectToolNames === 'function') {
-      hooks.coreProjectToolNames = (input: string): string => {
-        try {
-          return native.coreProjectToolNames(input);
-        } catch (_) {
-          // Fall back to the client, not a valid JSON null, empty subject or empty list.
-          return '';
-        }
-      };
-    }
     if (typeof native.coreProjectDeepLinks === 'function') {
       hooks.coreProjectDeepLinks = (input: string): string => {
         try {
@@ -318,6 +330,8 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectDeepLinks) names.push('coreProjectDeepLinks');
   if (hooks.coreProjectSideFold) names.push('coreProjectSideFold');
   if (hooks.coreProjectCardActions) names.push('coreProjectCardActions');
+  if (hooks.coreProjectModelNames) names.push('coreProjectModelNames');
+  if (hooks.coreProjectFileKinds) names.push('coreProjectFileKinds');
   if (hooks.coreProjectToolNames) names.push('coreProjectToolNames');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');

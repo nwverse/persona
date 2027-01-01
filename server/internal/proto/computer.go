@@ -182,6 +182,76 @@ type PersonaControlAction struct {
 	Direction string `json:"direction,omitempty"`
 	// Amount is scroll amount in points/notches.
 	Amount int `json:"amount,omitempty"`
+
+	// xZero and yZero record that an axis was explicitly present as the exact coordinate zero (decoded from the wire or
+	// produced by window-local to global coordinate translation), so validation and JSON encoding do not mistake it
+	// for a missing coordinate. They are never serialized; MarshalJSON writes an explicit zero x or y key when set.
+	xZero bool
+	yZero bool
+}
+
+// HasCoordinates reports whether both x and y were supplied. An explicit zero decoded from the wire or preserved by
+// coordinate translation counts as supplied; an omitted axis does not.
+func (a PersonaControlAction) HasCoordinates() bool {
+	return (a.X != 0 || a.xZero) && (a.Y != 0 || a.yZero)
+}
+
+// HasAnyCoordinate reports whether either axis carries a supplied coordinate, including an explicit zero.
+func (a PersonaControlAction) HasAnyCoordinate() bool {
+	return a.X != 0 || a.Y != 0 || a.xZero || a.yZero
+}
+
+// PreserveCoordinates records which axes currently hold an exact zero so later validation and JSON encoding keep the
+// supplied coordinates. Hub coordinate translation calls it after rebinding window-local pixels to global points.
+func (a *PersonaControlAction) PreserveCoordinates() {
+	a.xZero = a.X == 0
+	a.yZero = a.Y == 0
+}
+
+// MarshalJSON writes the existing wire shape while keeping an explicit zero x or y key when coordinate presence was
+// recorded; plain int omitempty would drop a legitimate global coordinate zero. Swift's ControlAction decoder reads
+// x and y as optional Int, so an explicit 0 decodes as present instead of missing.
+func (a PersonaControlAction) MarshalJSON() ([]byte, error) {
+	type plain PersonaControlAction
+	if !a.xZero && !a.yZero {
+		return json.Marshal(plain(a))
+	}
+	p := plain(a)
+	out := struct {
+		*plain
+		X *int `json:"x,omitempty"`
+		Y *int `json:"y,omitempty"`
+	}{plain: &p}
+	if a.X != 0 || a.xZero {
+		x := a.X
+		out.X = &x
+	}
+	if a.Y != 0 || a.yZero {
+		y := a.Y
+		out.Y = &y
+	}
+	return json.Marshal(out)
+}
+
+// UnmarshalJSON decodes the wire shape and remembers an explicitly present zero x or y, which plain int decoding
+// cannot distinguish from an omitted coordinate.
+func (a *PersonaControlAction) UnmarshalJSON(data []byte) error {
+	type plain PersonaControlAction
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	var presence struct {
+		X *int `json:"x"`
+		Y *int `json:"y"`
+	}
+	if err := json.Unmarshal(data, &presence); err != nil {
+		return err
+	}
+	*a = PersonaControlAction(p)
+	a.xZero = presence.X != nil && *presence.X == 0
+	a.yZero = presence.Y != nil && *presence.Y == 0
+	return nil
 }
 
 // ControlBatch is the typed, bounded batch DSL (persona_batch_v1, BATCH-DSL-GAP-002). It is the stable primary
@@ -547,7 +617,7 @@ func validateControlBatchAction(a *PersonaControlAction) error {
 	}
 	switch a.Op {
 	case "click", "double_click", "right_click":
-		if strings.TrimSpace(a.Ref) == "" && (a.X == 0 || a.Y == 0) {
+		if strings.TrimSpace(a.Ref) == "" && !a.HasCoordinates() {
 			return fmt.Errorf("%s requires ref or x and y", a.Op)
 		}
 		if a.Text != "" || a.Key != "" || a.Direction != "" || a.Amount != 0 {
@@ -586,7 +656,7 @@ func validateControlBatchAction(a *PersonaControlAction) error {
 			return errors.New("scroll accepts only direction, amount and modifiers")
 		}
 	case "focus":
-		if strings.TrimSpace(a.Ref) == "" && (a.X == 0 || a.Y == 0) {
+		if strings.TrimSpace(a.Ref) == "" && !a.HasCoordinates() {
 			return errors.New("focus requires ref or x and y")
 		}
 		if a.Text != "" || a.Key != "" || a.Direction != "" || a.Amount != 0 {

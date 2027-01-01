@@ -9,10 +9,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -30,7 +32,13 @@ func TestRuntimeAwayKeepsItsClaudeConversations(t *testing.T) {
 		codex    = "paseo-c2" // another agent's: no transcript here
 	)
 	t.Setenv("PERSONA_HOME", "")
-	n, _ := runtimeNode(t)
+	now := time.Now()
+	var nowMu sync.Mutex
+	n, _ := runtimeNodeTimed(t, runtimeowner.NewTiming().WithNow(func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}))
 	t.Cleanup(freshOffline)
 	dir := filepath.Join(n.home, ".claude", "projects", "-src-app")
 	writeClaudeRun(t, dir, claudeID, time.Minute, "sdk-cli", "sdk-cli") // Paseo's transcripts read as one-shot runs
@@ -99,11 +107,9 @@ func TestRuntimeAwayKeepsItsClaudeConversations(t *testing.T) {
 	// Away again, and away for longer than the list of sessions not running goes back: they go.
 	_ = host.conn.Close()
 	waitFor(t, "away again", func() bool { return runtimeGone(n, "paseo") && listed(t, n)[claudeID].Status == proto.StatusOffline })
-	n.runtimes.mu.Lock()
-	a := n.runtimes.away["paseo"]
-	a.Gone = time.Now().Add(-runtimereg.UnlistedKeep - time.Second)
-	n.runtimes.away["paseo"] = a
-	n.runtimes.mu.Unlock()
+	nowMu.Lock()
+	now = now.Add(runtimereg.UnlistedKeep + time.Second)
+	nowMu.Unlock()
 	freshOffline()
 	if s, ok := listed(t, n)[claudeID]; ok {
 		t.Fatalf("listed long after its runtime left: %+v", s)

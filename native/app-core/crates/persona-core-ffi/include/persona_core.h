@@ -111,6 +111,11 @@ PersonaCoreBytes persona_core_project_side_fold(const uint8_t *input, size_t len
 // Projects a card_actions::Input off the UI thread. No card returns {}, not an empty buffer.
 // Does not execute any action. Not exported by Android Release.
 PersonaCoreBytes persona_core_project_card_actions(const uint8_t *input, size_t length);
+// Display only, never model selection. JSON operation: display {id} -> {name,context},
+// same {picked,answered} -> boolean, compact {input} -> string (including ""). No Android Release export.
+PersonaCoreBytes persona_core_project_model_names(const uint8_t *input, size_t length);
+// JSON {name} -> {kind,color}. A null color inherits its surroundings. No Android Release export.
+PersonaCoreBytes persona_core_project_file_kinds(const uint8_t *input, size_t length);
 // Off-thread tool display replay: {check, input, tool?, skipping?}. JSON null, "" and [] are successes;
 // only a malformed request or failure returns an empty buffer. Not exported by Android Release.
 PersonaCoreBytes persona_core_project_tool_names(const uint8_t *input, size_t length);

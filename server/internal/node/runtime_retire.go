@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
@@ -16,7 +17,7 @@ type runtimeRetirement struct {
 	ExpectedRev       int64
 	HasExpectedRev    bool
 	ExpectedUpdatedAt time.Time
-	LeasedRuntime     *runtimeConn
+	LeasedRuntime     *runtimeowner.Conn
 	LeasedGen         uint64
 	HasLease          bool
 }
@@ -29,7 +30,7 @@ func (guard runtimeRetirement) TryRetire(ctx context.Context, id string, cause p
 			return true, false, "", rerr
 		}
 		if ok {
-			dctx := runtimeextras.RetireDispatchCtx(ctx, isAgyDesktopSessionID(id), gen, false, memRev)
+			dctx := runtimeextras.RetireDispatchCtx(ctx, runtimeowner.IsAgyDesktopSessionID(id), gen, false, memRev)
 			done, token, err := n.closeRuntimeWithCauseToken(dctx, h, id, cause)
 			return true, done, token, err
 		}
@@ -40,7 +41,7 @@ func (guard runtimeRetirement) TryRetire(ctx context.Context, id string, cause p
 			return true, false, "", rerr
 		}
 		if !ok {
-			if guard.HasLease && !h.hasLiveRow(id) {
+			if guard.HasLease && !h.HasLiveRow(id) {
 				if route, has := sessionexec.RouteFrom(ctx); has {
 					return true, false, "", sessionexec.RouteUnavailable(route)
 				}
@@ -54,13 +55,13 @@ func (guard runtimeRetirement) TryRetire(ctx context.Context, id string, cause p
 
 // runtimeCloseTarget returns the runtime that owns id when its listed row is closeable and still, without treating a
 // runtime's row as a terminal session.
-func (n *Node) runtimeCloseTarget(ctx context.Context, id string, reversibleOnly bool, leased *runtimeConn, leasedGen uint64, hasLease bool) (*runtimeConn, uint64, uint64, proto.Session, bool, error) {
-	var h *runtimeConn
+func (n *Node) runtimeCloseTarget(ctx context.Context, id string, reversibleOnly bool, leased *runtimeowner.Conn, leasedGen uint64, hasLease bool) (*runtimeowner.Conn, uint64, uint64, proto.Session, bool, error) {
+	var h *runtimeowner.Conn
 	var expectGen uint64
 	if hasLease {
 		h, expectGen = leased, leasedGen
 	} else {
-		h, expectGen, _, _ = n.runtimes.belongsGen(id)
+		h, expectGen, _, _ = n.runtimes.BelongsGen(id)
 	}
 	if h == nil {
 		return nil, 0, 0, proto.Session{}, false, nil
@@ -72,13 +73,11 @@ func (n *Node) runtimeCloseTarget(ctx context.Context, id string, reversibleOnly
 	if a, ok := n.agent(id); ok && a.PaneID != "" {
 		return nil, 0, 0, proto.Session{}, false, nil
 	}
-	h.mu.Lock()
-	pane := h.panes[id]
-	h.mu.Unlock()
+	pane := h.PaneOf(id)
 	if pane != "" {
 		return nil, 0, 0, proto.Session{}, false, nil
 	}
-	row, ok := h.row(id)
+	row, ok := h.Row(id)
 	if !ok || !runtimeextras.RuntimeCloseRowEligible(row, reversibleOnly) || n.isAssistantSession(id) || n.runtimeAssistant(id) {
 		return h, gen, memRev, row, false, nil
 	}
@@ -98,7 +97,7 @@ func (n *Node) checkRetireRuntimeIdle(ctx context.Context, id string) error {
 	return nil
 }
 
-func (n *Node) retireRuntimeGuarded(ctx context.Context, h *runtimeConn, expectGen, _ uint64, id string, cause proto.StopCause, guard runtimeRetirement) (bool, string, error) {
+func (n *Node) retireRuntimeGuarded(ctx context.Context, h *runtimeowner.Conn, expectGen, _ uint64, id string, cause proto.StopCause, guard runtimeRetirement) (bool, string, error) {
 	if n.switching().UnderWay(id) {
 		return false, "", sessionexec.Refusal(termflow.NotRetirable, "still starting", nil)
 	}
@@ -141,7 +140,7 @@ func (n *Node) retireRuntimeGuarded(ctx context.Context, h *runtimeConn, expectG
 		return false, "", sessionexec.Refusal(termflow.NotRetirable, msg, nil)
 	}
 	extra := runtimeextras.BuildRetireExtra(guard.HasExpectedRev, guard.ExpectedRev, guard.ExpectedUpdatedAt)
-	dctx := runtimeextras.RetireDispatchCtx(rctx, isAgyDesktopSessionID(id), expectGen, guard.HasLease, memRev2)
+	dctx := runtimeextras.RetireDispatchCtx(rctx, runtimeowner.IsAgyDesktopSessionID(id), expectGen, guard.HasLease, memRev2)
 	closed, token, err := n.closeRuntimeWithCauseToken(dctx, h2, id, cause, extra)
 	if err != nil {
 		return retireErr(err)
@@ -151,7 +150,7 @@ func (n *Node) retireRuntimeGuarded(ctx context.Context, h *runtimeConn, expectG
 
 type runtimeRetireCloseKey struct{}
 
-func (n *Node) runtimeClose(ctx context.Context, h *runtimeConn, id string, extra ...map[string]any) (bool, string, error) {
+func (n *Node) runtimeClose(ctx context.Context, h *runtimeowner.Conn, id string, extra ...map[string]any) (bool, string, error) {
 	payload, params, err := runtimeextras.MarshalRetirePayload(id, extra...)
 	if err != nil {
 		return false, "", err
@@ -166,7 +165,7 @@ func (n *Node) runtimeClose(ctx context.Context, h *runtimeConn, id string, extr
 			return false, "", err
 		}
 	}
-	dispatchCtx := runtimeextras.RetireDispatchCtx(ctx, isAgyDesktopSessionID(id), gen, dctx.Leased(), memRev)
+	dispatchCtx := runtimeextras.RetireDispatchCtx(ctx, runtimeowner.IsAgyDesktopSessionID(id), gen, dctx.Leased(), memRev)
 	callCtx := context.WithValue(dispatchCtx, runtimeRetireCloseKey{}, true)
 	res, err, handled := n.runtimeHandle(callCtx, h, "session.close", params)
 	if !handled {
@@ -178,7 +177,7 @@ func (n *Node) runtimeClose(ctx context.Context, h *runtimeConn, id string, extr
 	return true, runtimeextras.RetireResultToken(res), nil
 }
 
-func (n *Node) closeRuntimeWithCauseToken(ctx context.Context, h *runtimeConn, id string, cause proto.StopCause, extra ...map[string]any) (closed bool, token string, err error) {
+func (n *Node) closeRuntimeWithCauseToken(ctx context.Context, h *runtimeowner.Conn, id string, cause proto.StopCause, extra ...map[string]any) (closed bool, token string, err error) {
 	before := proto.StopUnknown
 	if cause == proto.StopUser {
 		before = cause
@@ -203,29 +202,21 @@ func (n *Node) closeRuntimeWithCauseToken(ctx context.Context, h *runtimeConn, i
 //
 // undo takes back this one write: the connection and the record each get the cause they had, unless something newer (a
 // run, another stop, the runtime's own report) has replaced it there.
-func (n *Node) runtimeStopCause(ctx context.Context, h *runtimeConn, id string, cause proto.StopCause, durable bool) (undo func(), err error) {
+func (n *Node) runtimeStopCause(ctx context.Context, h *runtimeowner.Conn, id string, cause proto.StopCause, durable bool) (undo func(), err error) {
 	dctx := runtimeextras.RuntimeDispatchFrom(ctx)
-	closeGen := h.closeGenOf(id)
-	connCause, onConn := h.stopCause(id)
+	closeGen := h.CloseGenOf(id)
+	connCause, onConn := h.StopCause(id)
 	if n.runtimes != nil {
-		if !n.runtimes.setStopCauseAtGen(h, id, dctx.Gen(), dctx.HasGen(), cause) {
+		if !n.runtimes.SetStopCauseAtGen(h, id, dctx.Gen(), dctx.HasGen(), cause) {
 			return func() {}, nil
 		}
 	} else {
-		h.setStopCause(id, cause)
+		h.SetStopCause(id, cause)
 	}
 	var at int64 // the record's version of this write; 0 without a record
 	var recordCause proto.StopCause
 	undo = func() {
-		h.mu.Lock()
-		if h.stopCauses[id] == cause && h.closeGen[id] == closeGen { // another close that went through keeps its cause
-			if onConn {
-				h.stopCauses[id] = connCause
-			} else {
-				delete(h.stopCauses, id)
-			}
-		}
-		h.mu.Unlock()
+		h.TakeBackStopCause(id, cause, closeGen, connCause, onConn)
 		if at != 0 {
 			n.state.RestoreStopCause(id, recordCause, cause, at)
 		}

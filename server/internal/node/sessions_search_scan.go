@@ -27,7 +27,7 @@ func (n *Node) searchClaudeCandidates(ctx context.Context) []sessionexec.SearchC
 	n.mu.Lock()
 	forked := maps.Clone(n.forked)
 	n.mu.Unlock()
-	unlisted := n.runtimes.unlistedTranscripts()
+	unlisted := n.runtimes.UnlistedTranscripts()
 	desktop := readClaudeDesktopIndex(n.home)
 	elig := n.newEligCtx(keep, forked, unlisted, desktop)
 	var out []sessionexec.SearchCandidate

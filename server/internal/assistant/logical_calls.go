@@ -173,7 +173,7 @@ func (s *Service) logicalPhysical(pc PhysicalCtx, machine, method string, params
 	pc.noteDispatched()
 	if d := s.logicalHistory().PhysicalDevices(); d != nil {
 		if original, ok := ctx.Value(logicalTransportKey{}).(devicewire.NodeCall); ok {
-			original.MachineID, original.Method, original.Params = machine, method, raw
+			original.MachineID, original.Method, original.Params, original.Backfill = machine, method, raw, original.Backfill || devicewire.IsBackfillCall(ctx, method)
 			request, _ := json.Marshal(original)
 			wireMethod := devicewire.MethodCall
 			if ctx.Value(logicalRetireLaneKey{}) != nil && nodeproto.SupportsRetireCancel(method) {
@@ -189,7 +189,7 @@ func (s *Service) logicalPhysical(pc PhysicalCtx, machine, method string, params
 		}
 		return d.CallNode(ctx, machine, method, raw)
 	}
-	return s.hub.DeviceCall(ctx, DeviceCall{Device: machine, Method: method, Params: raw})
+	return s.hub.DeviceCall(ctx, DeviceCall{Device: machine, Method: method, Params: raw, Backfill: devicewire.IsBackfillCall(ctx, method)})
 }
 
 func logicalSendMethod(method string) bool {

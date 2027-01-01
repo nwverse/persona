@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
@@ -100,7 +101,7 @@ func agyEffortModel(model, effort string) string {
 
 func (n *Node) agyPaneStartModel(ctx context.Context, launcher, model, effort string) (string, error) {
 	managedModel := ""
-	if !shellLauncherNames()[launcher] {
+	if !runtimeowner.ShellLauncherNames()[launcher] {
 		if managed, ok := n.managed.Launcher(launcher); ok {
 			managedModel = managed.Model
 		}
@@ -148,16 +149,16 @@ func (n *Node) agyAutoModeUnavailable(launcher string) bool {
 		return false
 	}
 	name := cmp.Or(launcher, agyAgent)
-	h := n.runtimes.launcherRuntime(name)
+	h := n.runtimes.LauncherRuntime(name)
 	if h == nil && name != agyAgent {
-		h = n.runtimes.launcherRuntime(agyAgent)
+		h = n.runtimes.LauncherRuntime(agyAgent)
 	}
 	if h == nil {
 		return false
 	}
-	l, ok := h.launcherNamed(name)
+	l, ok := h.LauncherNamed(name)
 	if !ok && name != agyAgent {
-		l, ok = h.launcherNamed(agyAgent)
+		l, ok = h.LauncherNamed(agyAgent)
 	}
 	return ok && l.PermissionModes != 0 && !slices.Contains(l.PermissionModes.List(), "auto")
 }
@@ -336,7 +337,7 @@ func (n *Node) workAgentStartCommand(ctx context.Context, launch host.Launcher, 
 func (n *Node) finishPiStart(ctx context.Context, launch host.Launcher, created *host.Created, cwd, launcher, model, prompt string, done func(), before map[string]bool) (*proto.Session, error) {
 	pane := created.Pane.String()
 	id, err := light.WaitForExtension(ctx, piResumeWait, func() (string, bool) {
-		id := n.runtimes.sessionInPane(pane, n.ownPane)
+		id := n.runtimes.SessionInPane(pane, n.ownPane)
 		return id, id != ""
 	})
 	if id == "" {
@@ -350,12 +351,12 @@ func (n *Node) finishPiStart(ctx context.Context, launch host.Launcher, created 
 	if err := n.refreshHosts(ctx); err != nil {
 		return nil, err
 	}
-	_, owner, live := n.runtimes.rowOf(id)
+	_, owner, live := n.runtimes.RowOf(id)
 	if before != nil {
-		if !live || owner.agent() != piAgent || owner.remoteAgent() || owner.isDaemon() {
+		if !live || owner.Agent() != piAgent || owner.RemoteAgent() || owner.IsDaemon() {
 			return nil, nodekit.ErrVisitorMismatch
 		}
-		if err := assistantguest.ClaimVisitor(n.state, id, before, recordwire.VisitorStart{}, runtimeIDRe.MatchString(id)); err != nil {
+		if err := assistantguest.ClaimVisitor(n.state, id, before, recordwire.VisitorStart{}, runtimeowner.ValidID(id)); err != nil {
 			return nil, err
 		}
 	}

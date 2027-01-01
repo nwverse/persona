@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"strings"
 	"time"
 
@@ -123,16 +124,14 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 	if n.isAssistantSession(id) {
 		return n.rewindAssistant(ctx, id, o)
 	}
-	if s, h, ok := n.runtimes.rowOf(id); ok {
-		h.mu.Lock()
-		supported := h.hello.Caps.Rewind
-		h.mu.Unlock()
-		if err := o.request().CheckRuntime(s, false, supported, strings.Contains(id, subagentSep), n.runtimes.activeCompaction(id) != nil); err != nil {
+	if s, h, ok := n.runtimes.RowOf(id); ok {
+		supported := h.Facts().Hello().Caps.Rewind
+		if err := o.request().CheckRuntime(s, false, supported, strings.Contains(id, subagentSep), n.runtimes.Compacting(id)); err != nil {
 			return nil, err
 		}
 		cctx, cancel := context.WithTimeout(ctx, rewindTotalLimit)
 		defer cancel()
-		roGen, roCapGen := h.currentProfileGen(), h.currentCapGen()
+		roGen, roCapGen := h.CurrentProfileGen(), h.CurrentCapGen()
 		rewindRO, roErr := n.readonlyActionGate(cctx, h, id, roGen, roCapGen, false, false, nil, "", false)
 		if roErr != nil {
 			return nil, roErr
@@ -156,7 +155,7 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 		}
 		return n.callRuntimeRewind(cctx, h, id, params, roGen, roCapGen, rewindRO, launcher)
 	}
-	if n.enforcedReadonlyRuntimeOf(id) != "" || n.runtimes.isPendingReadonly(n.readonlySessionIDs(nil, id)...) {
+	if n.enforcedReadonlyRuntimeOf(id) != "" || n.runtimes.IsPendingReadonly(n.readonlySessionIDs(nil, id)...) {
 		return nil, termflow.ReadonlyStartUnsupported()
 	}
 	if _, known := n.codexPool.Source(id); known {
@@ -313,15 +312,15 @@ func (n *Node) applyRewound(id string, f *transcript.File, span transcript.Span)
 
 // callRuntimeRewind checks the exact profile and capability generations again
 // just before handing the mutation to the runtime.
-func (n *Node) callRuntimeRewind(ctx context.Context, h *runtimeConn, id string, params map[string]any, roGen, roCapGen uint64, rewindRO bool, launcher string) (map[string]any, error) {
+func (n *Node) callRuntimeRewind(ctx context.Context, h *runtimeowner.Conn, id string, params map[string]any, roGen, roCapGen uint64, rewindRO bool, launcher string) (map[string]any, error) {
 	n.invalidateRuntimeReadFlights(id)
 	defer n.invalidateRuntimeReadFlights(id)
 	if _, err := n.readonlyActionGate(ctx, h, id, roGen, roCapGen, rewindRO, true, nil, launcher, false); err != nil {
 		return nil, err
 	}
 	var res map[string]any
-	finish := n.runtimes.agyWorkBegin(h, "session.rewind", id)
-	err := h.peer.Call(ctx, "session.rewind", params, &res)
+	finish := n.runtimes.AgyWorkBegin(h, "session.rewind", id)
+	err := h.Peer().Call(ctx, "session.rewind", params, &res)
 	finish(err, false)
 	return res, err
 }

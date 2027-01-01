@@ -526,18 +526,15 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectCardAction
     .unwrap_or_default()
 }
 
-/// Off-thread tool display replay. The empty string signals failure, not JSON null or an empty subject.
-#[cfg(all(feature = "tool-names", not(feature = "release-android")))]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectToolNames<'a>(
+#[cfg(not(feature = "release-android"))]
+fn replay_json<'a>(
     mut env: JNIEnv<'a>,
-    _class: JClass<'a>,
     input: JString<'a>,
+    project: fn(&str) -> Result<String, &'static str>,
 ) -> JString<'a> {
     catch_unwind(AssertUnwindSafe(|| {
         let input: String = env.get_string(&input).ok()?.into();
-        let output = persona_core_domain::tool_names::project_json(&input).unwrap_or_default();
-        env.new_string(output).ok()
+        env.new_string(project(&input).unwrap_or_default()).ok()
     }))
     .ok()
     .flatten()
@@ -547,6 +544,39 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectToolNames<
         _ => None,
     })
     .unwrap_or_default()
+}
+
+/// Host/debug only. Successful false and empty labels are JSON, not the failure sentinel.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectModelNames<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::model_names::project_json)
+}
+
+/// Host/debug only. An unknown extension still returns a complete JSON result.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectFileKinds<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::file_kinds::project_json)
+}
+
+/// Off-thread tool display replay. The empty string signals failure, not JSON null or an empty subject.
+#[cfg(all(feature = "tool-names", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectToolNames<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::tool_names::project_json)
 }
 
 /// Projects a session_state or hub_state fixture through the same pure host adapter as ArkTS. Debug/test only: no

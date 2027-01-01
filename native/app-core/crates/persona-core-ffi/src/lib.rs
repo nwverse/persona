@@ -594,6 +594,41 @@ pub unsafe extern "C" fn persona_core_project_card_actions(input: *const u8, len
     .unwrap_or_else(PersonaCoreBytes::empty)
 }
 
+#[cfg(not(feature = "release-android"))]
+unsafe fn replay_json(
+    input: *const u8,
+    length: usize,
+    project: fn(&str) -> Result<String, &'static str>,
+) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        let json = std::str::from_utf8(unsafe { slice(input, length) }).ok()?;
+        Some(PersonaCoreBytes::from_vec(project(json).ok()?.into_bytes()))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_else(PersonaCoreBytes::empty)
+}
+
+/// Replays one display operation. Even an empty label is JSON, not the failure sentinel.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_model_names(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::model_names::project_json) }
+}
+
+/// Classifies a filename for display. Does not open the path.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_file_kinds(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::file_kinds::project_json) }
+}
+
 /// Replays one tool display request. Even a missing label has an owned JSON result (`null`).
 ///
 /// # Safety
@@ -601,14 +636,7 @@ pub unsafe extern "C" fn persona_core_project_card_actions(input: *const u8, len
 #[cfg(all(feature = "tool-names", not(feature = "release-android")))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn persona_core_project_tool_names(input: *const u8, length: usize) -> PersonaCoreBytes {
-    catch_unwind(AssertUnwindSafe(|| {
-        let json = std::str::from_utf8(unsafe { slice(input, length) }).ok()?;
-        let result = persona_core_domain::tool_names::project_json(json).ok()?;
-        Some(PersonaCoreBytes::from_vec(result.into_bytes()))
-    }))
-    .ok()
-    .flatten()
-    .unwrap_or_else(PersonaCoreBytes::empty)
+    unsafe { replay_json(input, length, persona_core_domain::tool_names::project_json) }
 }
 
 /// Applies one question-answer operation (`persona_core::answer::Input`). Returns the complete `Transition` JSON, or

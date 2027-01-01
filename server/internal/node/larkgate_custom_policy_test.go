@@ -639,7 +639,7 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "runtime row bypass", func() bool {
-			row, _, ok := n.runtimes.rowOf(sid)
+			row, _, ok := n.runtimes.RowOf(sid)
 			return ok && row.PermissionMode == proto.ModeBypass
 		})
 

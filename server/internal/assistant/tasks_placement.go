@@ -177,7 +177,7 @@ func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, ow
 	if err != nil {
 		return models.StartAgent{}, err
 	}
-	cp := rolepipeline.TaskReadonlyMode(resolved, t.ownerApproved, func() string { return t.startReadonlyMode(s.settings(ctx).Permissions.Readonly()) })
+	cp := rolepipeline.TaskReadonlyMode(resolved, t.ownerApproved, func() string { return "" })
 	t.Resolved = &cp
 	if pick != nil {
 		t.tierChoice = pick
@@ -290,7 +290,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if (t.HandoffID != "" || t.HandoffOperationID != "") && (t.Permission != "" || t.Readonly) {
 		t.preservePermission = true
 	}
-	t.normalizeReadonlyPermission(s.settings(ctx).Permissions.Readonly())
+	t.normalizeReadonlyPermission()
 	settledPermission := t.Permission
 	if err := t.normalizeMachinePolicy(); err != nil {
 		return "", "", err
@@ -499,7 +499,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			t.Permission = settledPermission
 		} else {
 			t.Permission = *t.CallerPermission // a different runtime settles from the caller's value, not an earlier try's mode
-			t.normalizeReadonlyPermission(s.settings(ctx).Permissions.Readonly())
+			t.normalizeReadonlyPermission()
 		}
 	}
 	if mode := dispatchcap.TaskWorkspaceMode(t.Capability, resolved, t.CallerPermission, t.Readonly); mode != "" && !t.preservePermission {
@@ -911,9 +911,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		params["plan_then"] = resolved.PlanThen
 	}
 	s.setPlanThen(ctx, m.ID, params, t.Capability)
-	if assistantwire.TaskEnforcesReadonly(t.Readonly, t.Resolved) {
-		params["enforce_readonly"] = true
-	}
 	if len(t.ToolEnv) > 0 {
 		params["tool_env"] = maps.Clone(t.ToolEnv)
 	}
@@ -1435,7 +1432,7 @@ func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func
 	if t.Resolved != nil && !t.Resolved.SameExplicitChoicesForModel(resolved, t.Model) {
 		return assistantwire.ResolvedLaunchWire{}, pick, models.StartAgent{}, nil, errors.New("resolved launch drifted from explicit preflight choices")
 	}
-	cp, params := rolepipeline.TaskReadonlyMode(resolved, t.ownerApproved, func() string { return t.startReadonlyMode(s.settings(ctx).Permissions.Readonly()) }), map[string]any{}
+	cp, params := rolepipeline.TaskReadonlyMode(resolved, t.ownerApproved, func() string { return "" }), map[string]any{}
 	if t.spawnedSubagent {
 		cp.ReadonlyMode = ""
 		cp.LegacyMode = t.Permission

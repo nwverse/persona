@@ -461,10 +461,7 @@ func TestLocalAgySlotSwitch(t *testing.T) {
 						t.Fatal(err)
 					}
 					builtin, _ := next.agyPeers(co.instance)
-					builtin.mu.Lock()
-					builtin.sessionsListed = true
-					builtin.sessions = []proto.Session{{SessionID: "turn", Status: proto.StatusWorking}}
-					builtin.mu.Unlock()
+					next.reg.SetSessions(builtin, []proto.Session{{SessionID: "turn", Status: proto.StatusWorking}})
 					if probe != nil {
 						probe(func() {
 							_ = client.Close()
@@ -476,9 +473,7 @@ func TestLocalAgySlotSwitch(t *testing.T) {
 					if probe != nil {
 						return
 					}
-					builtin.mu.Lock()
-					builtin.sessions[0].Status = proto.StatusIdle
-					builtin.mu.Unlock()
+					next.reg.SetSessions(builtin, []proto.Session{{SessionID: "turn", Status: proto.StatusIdle}})
 					waitFor(t, "upgrade after idle", stopped)
 					_ = client.Close()
 				}

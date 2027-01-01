@@ -243,6 +243,8 @@ class Store:
             ("read_position", "INTEGER NOT NULL DEFAULT 0"),
             ("last_position", "INTEGER NOT NULL DEFAULT 0"),
             ("estimate", "INTEGER NOT NULL DEFAULT 0"),
+            ("unpushed_checked_at", "REAL NOT NULL DEFAULT 0"),
+            ("unpushed_checked_pos", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col not in columns:
                 self._db.execute("ALTER TABLE chats ADD COLUMN %s %s" % (col, ddl))
@@ -541,7 +543,26 @@ class Store:
     def mute_chat(self, chat, mute, checked_at):
         if mute not in ("muted", "normal", "unknown"):
             raise ValueError("unknown chat mute state")
-        self._do("UPDATE chats SET mute = ?, checked_at = ? WHERE id = ?", mute, checked_at, chat)
+        self._do(
+            "UPDATE chats SET mute = ?, checked_at = ?, unpushed_checked_at = ? WHERE id = ?",
+            mute, checked_at, checked_at, chat,
+        )
+
+    def note_unpushed_checked(self, rows):
+        """Batch-record (chat_id, checked_at, last_position) after checking or closing unpushed message gaps."""
+        params = [
+            (float(checked_at), max(0, int(last_pos or 0)), str(cid))
+            for cid, checked_at, last_pos in rows if cid
+        ]
+        if not params:
+            return
+        with self._lock:
+            self._db.executemany(
+                "UPDATE chats SET unpushed_checked_at = ?,"
+                " unpushed_checked_pos = MAX(unpushed_checked_pos, ?) WHERE id = ?",
+                params,
+            )
+            self._db.commit()
 
     def record_incoming_unread(self, chat, position):
         pos = max(0, int(position or 0))
@@ -739,6 +760,25 @@ class Store:
     def newest_position(self, chat):
         row = self._one("SELECT MAX(position) AS p FROM messages WHERE history_only = 0 AND chat = ?", chat)
         return (row or {}).get("p") or 0
+
+    def newest_positions(self, chats):
+        """Return {chat_id: newest positive non-history position} for chats in one indexed query."""
+        ids = [str(c) for c in dict.fromkeys(chats) if c]
+        if not ids:
+            return {}
+        out = {}
+        for i in range(0, len(ids), 200):
+            chunk = ids[i:i + 200]
+            marks = ",".join("?" for _ in chunk)
+            for row in self._all(
+                "SELECT chat, MAX(position) AS p FROM messages"
+                " WHERE history_only = 0 AND chat IN (%s) GROUP BY chat" % marks,
+                *chunk,
+            ):
+                pos = int(row.get("p") or 0)
+                if pos > 0:
+                    out[row["chat"]] = pos
+        return out
 
     def after(self, seq, limit):
         """Up to limit messages kept after row seq, in the order they were kept."""

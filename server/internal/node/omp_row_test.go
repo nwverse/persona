@@ -29,7 +29,7 @@ func ompExtension(t *testing.T, rh *RuntimeHost, runtime string, rows ...map[str
 	_ = rt.peer.Notify("runtime.sessions", map[string]any{"sessions": rows})
 	waitFor(t, "the omp extension's list", func() bool {
 		for _, r := range rows {
-			if rh.reg.ownerOf(r["session_id"].(string)) == nil {
+			if rh.reg.OwnerOf(r["session_id"].(string)) == nil {
 				return false
 			}
 		}
