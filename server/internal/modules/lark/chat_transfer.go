@@ -32,6 +32,24 @@ type transferState struct {
 	Anchors channel.Anchors     `json:"channel_anchor"`
 }
 
+type transferChat struct {
+	id    string
+	group bool
+}
+
+func (c transferChat) owns(a assistantwire.ChannelAnchor) bool {
+	return c.id != "" && a.Contribution == channel.Feishu && string(a.ChatID) == c.id && a.TopicID == "" && a.Private != c.group
+}
+
+func (s *transferState) addAnchor(target botTarget, a assistantwire.ChannelAnchor) error {
+	before := len(channel.StoredAnchors(s.Anchors, target.MachineID, target.SessionID))
+	s.Anchors = s.Anchors.With(target.MachineID, target.SessionID, a)
+	if len(channel.StoredAnchors(s.Anchors, target.MachineID, target.SessionID)) != before+1 {
+		return fmt.Errorf("no free reply position for %q", a.ReplyTo)
+	}
+	return nil
+}
+
 func nativeTarget(t botTarget) (channel.Target, error) {
 	if t.Task || t.TaskText != "" || t.Space != "" || t.TodoID != "" {
 		return channel.Target{}, errors.New("a task or space cannot become a channel target")
@@ -76,22 +94,28 @@ func restoredTarget(t channel.Target) (botTarget, error) {
 	return dst, nil
 }
 
-func projectThreads(st *botState, p *transferPrefs, groups, defaultGroups map[string]bool, shared *transferState, next func() (int64, error)) error {
+func projectThreads(st *botState, p *transferPrefs, groups, defaultGroups map[string]bool, chatKeys map[string]transferChat, shared *transferState, next func() (int64, error)) error {
 	// Private reply indexes and group topic-session bindings have separate native budgets.
 	if len(st.Threads) > channel.ThreadsKeep || len(st.TopicSessions) > botThreadsKeep {
 		return errors.New("channel thread capacity exceeded")
 	}
-	rows := map[string]*assistantwire.ChannelThreadBinding{}
+	now := time.Now().UTC()
+	p.Topics = &assistantwire.ChannelTopics{Aliases: map[string]assistantwire.ChannelTopicID{}, Entities: map[assistantwire.ChannelTopicID]assistantwire.ChannelTopic{}}
 	for _, group := range []bool{false, true} {
 		threads := st.Threads
 		if group {
 			threads = st.TopicSessions
 		}
 		for key, b := range threads {
-			if b == nil || key == "" || b.At.IsZero() {
+			if b == nil || key == "" {
 				return fmt.Errorf("missing binding for %q", key)
 			}
-			if group {
+			route, chatLevel := chatKeys[key]
+			if chatLevel {
+				if group != route.group {
+					return fmt.Errorf("misplaced chat route %q", key)
+				}
+			} else if group {
 				chat, topic, ok := strings.Cut(key, "/")
 				if !ok || !groups[chat] || topic == "" || strings.Contains(topic, "/") {
 					return fmt.Errorf("unknown group topic %q", key)
@@ -101,10 +125,33 @@ func projectThreads(st *botState, p *transferPrefs, groups, defaultGroups map[st
 				return fmt.Errorf("ambiguous reply %q", key)
 			}
 			target, err := nativeTarget(b.Target)
-			if err != nil || target.SessionID == "" {
+			main := b.Target.Kind == targetMain && !group && !chatLevel
+			if err != nil || target.SessionID == "" && !main {
 				return fmt.Errorf("unresolved reply %q", key)
 			}
-			rows[key] = &assistantwire.ChannelThreadBinding{MachineID: wireids.MachineID(target.MachineID), SessionID: wireids.SessionID(target.SessionID), At: b.At}
+			for _, root := range b.ChatRoots {
+				if !route.owns(root) {
+					return fmt.Errorf("invalid chat reply position for %q", key)
+				}
+				if err := shared.addAnchor(b.Target, root); err != nil {
+					return err
+				}
+			}
+			// Native pruning keeps undated replies. Start their channel idle window at transfer.
+			at := b.At
+			if at.IsZero() {
+				at = now
+			}
+			// Keep each address independent even if two replies point to the same conversation.
+			id := assistantwire.ChannelTopicID(channel.AnchorID(channel.Feishu, key))
+			topic := assistantwire.ChannelTopic{Generation: 1, Binding: assistantwire.ChannelThreadBinding{
+				Main: main, MachineID: wireids.MachineID(target.MachineID), SessionID: wireids.SessionID(target.SessionID), At: at,
+			}}
+			if strings.HasPrefix(key, channel.TopicKeyPrefix) {
+				topic.StructuredKey = key
+			}
+			p.Topics.Aliases[key] = id
+			p.Topics.Entities[id] = topic
 		}
 	}
 	keys := slices.Sorted(maps.Keys(st.Topics))
@@ -137,10 +184,8 @@ func projectThreads(st *botState, p *transferPrefs, groups, defaultGroups map[st
 			return err
 		}
 		anchor := assistantwire.ChannelAnchor{Contribution: channel.Feishu, ChatID: assistantwire.ChannelChatID(chat), TopicID: assistantwire.ChannelTopicID(topic), ReplyTo: a.MessageID, Sequence: seq}
-		before := len(channel.StoredAnchors(shared.Anchors, target.MachineID, target.SessionID))
-		shared.Anchors = shared.Anchors.With(target.MachineID, target.SessionID, anchor)
-		if len(channel.StoredAnchors(shared.Anchors, target.MachineID, target.SessionID)) != before+1 {
-			return fmt.Errorf("no free reply position for %q", key)
+		if err := shared.addAnchor(target, anchor); err != nil {
+			return err
 		}
 	}
 	for key, a := range st.Topics {
@@ -153,77 +198,79 @@ func projectThreads(st *botState, p *transferPrefs, groups, defaultGroups map[st
 			return fmt.Errorf("ambiguous or excess reply anchor %q", key)
 		}
 	}
-	p.Threads = rows
-	// Each address keeps its own queue even if two bindings currently point
-	// at the same conversation. A later /new must only reset one address.
-	p.Topics = &assistantwire.ChannelTopics{Aliases: map[string]assistantwire.ChannelTopicID{}, Entities: map[assistantwire.ChannelTopicID]assistantwire.ChannelTopic{}}
-	for key, b := range rows {
-		id := assistantwire.ChannelTopicID(channel.AnchorID(channel.Feishu, key))
-		topic := assistantwire.ChannelTopic{Generation: 1, Binding: *b}
-		if strings.HasPrefix(key, "v2:") {
-			topic.StructuredKey = key
-		}
-		p.Topics.Aliases[key] = id
-		p.Topics.Entities[id] = topic
-	}
+	p.Threads = channel.LegacyBindings(p.Topics)
 	return nil
 }
 
-func restoreThreads(st *botState, p *transferPrefs, groups, defaultGroups map[string]bool, anchors channel.Anchors) error {
-	rows := p.Threads
-	knownTopics := map[string]bool{}
-	if p.Topics != nil {
-		markKnownTopic := func(routeKey string) {
-			for group := range groups {
-				if suffix, ok := strings.CutPrefix(routeKey, channel.TopicKey(group, "")); ok {
-					knownTopics[group+"/"+suffix] = true
-				}
+func restoreThreads(st *botState, p *transferPrefs, groups, defaultGroups map[string]bool, chatKeys map[string]transferChat, anchors channel.Anchors) error {
+	// Check even unbound aliases. LegacyBindings intentionally omits them.
+	topicOf := func(key string) (string, string, error) {
+		if !strings.HasPrefix(key, "v2:") || chatKeys[key].id != "" {
+			return "", "", nil
+		}
+		for group := range groups {
+			if suffix, ok := strings.CutPrefix(key, channel.TopicKey(group, "")); ok && suffix != "" && !strings.Contains(suffix, "/") {
+				return group, suffix, nil
 			}
 		}
+		return "", "", fmt.Errorf("cannot identify channel route %q", key)
+	}
+	rows := p.Threads
+	knownTopics := map[string]bool{}
+	threads := map[string]*botThread{}
+	seenMain := map[assistantwire.ChannelTopicID]bool{}
+	if p.Topics != nil {
 		for key, id := range p.Topics.Aliases {
 			entity, ok := p.Topics.Entities[id]
-			if !ok {
+			if !ok || key == "" || id == "" {
 				return fmt.Errorf("unknown topic binding %q", key)
 			}
-			markKnownTopic(key)
-			markKnownTopic(entity.StructuredKey)
+			b := entity.Binding
+			if b.Main {
+				old := st.Threads[key]
+				if old == nil || old.Target != (botTarget{Kind: targetMain}) || strings.HasPrefix(key, "v2:") ||
+					b.MachineID != "" || b.SessionID != "" || b.At.IsZero() || entity.Generation != 1 || entity.StructuredKey != "" || seenMain[id] {
+					return fmt.Errorf("invalid main reply %q", key)
+				}
+				seenMain[id] = true
+				threads[key] = &botThread{Target: old.Target, Title: old.Title, At: b.At}
+				continue
+			}
+			if b.MachineID != "" && b.SessionID == "" {
+				return fmt.Errorf("incomplete channel binding %q", key)
+			}
+			// Admission alone (for example /help) does not replace a dormant reply root.
+			for _, alias := range []string{key, entity.StructuredKey} {
+				chat, topic, err := topicOf(alias)
+				if err != nil {
+					return err
+				}
+				if chat != "" && (b.SessionID != "" || entity.Generation > 1) {
+					knownTopics[chat+"/"+topic] = true
+				}
+			}
 		}
 		rows = channel.LegacyBindings(p.Topics)
 		if p.Threads != nil && !maps.EqualFunc(rows, p.Threads, func(a, b *assistantwire.ChannelThreadBinding) bool { return a != nil && b != nil && *a == *b }) {
 			return errors.New("channel topic and reply bindings disagree")
 		}
 	}
-	privateRows, topicRows := 0, 0
-	for key := range rows {
-		if strings.HasPrefix(key, channel.TopicKeyPrefix) {
-			topicRows++
-		} else {
-			privateRows++
-		}
-	}
-	if privateRows > botThreadsKeep || topicRows > botThreadsKeep {
-		return errors.New("bot thread capacity exceeded")
-	}
-	threads := map[string]*botThread{}
 	sessions := map[string]*botThread{}
 	topics := map[string]*topicAnchor{}
 	for key, b := range rows {
-		if b == nil || b.SessionID == "" || b.MachineID == "" || b.At.IsZero() {
+		if key == "" || b == nil || b.Main || b.SessionID == "" || b.MachineID == "" || b.At.IsZero() {
 			return fmt.Errorf("incomplete channel binding %q", key)
 		}
-		chat, topic := "", ""
+		chat, topic, err := topicOf(key)
+		if err != nil {
+			return err
+		}
 		old := st.Threads[key]
-		if strings.HasPrefix(key, "v2:") {
-			for group := range groups {
-				if suffix, ok := strings.CutPrefix(key, channel.TopicKey(group, "")); ok {
-					chat, topic = group, suffix
-					break
-				}
-			}
-			if chat == "" || topic == "" || strings.Contains(topic, "/") {
-				return fmt.Errorf("cannot identify group route %q", key)
-			}
+		route, chatLevel := chatKeys[key]
+		if chat != "" {
 			key = chat + "/" + topic
+		}
+		if chat != "" || route.group {
 			old = st.TopicSessions[key]
 		}
 		target := botTarget{Kind: targetPersona, MachineID: string(b.MachineID), SessionID: string(b.SessionID)}
@@ -232,19 +279,32 @@ func restoreThreads(st *botState, p *transferPrefs, groups, defaultGroups map[st
 			next.Target = old.Target
 			next.Title = old.Title
 		}
-		if chat == "" {
+		if chatLevel {
+			for _, a := range channel.StoredAnchors(anchors, target.MachineID, target.SessionID) {
+				if route.owns(a) {
+					next.ChatRoots = append(next.ChatRoots, a)
+				}
+			}
+		}
+		if chat == "" && !route.group {
 			threads[key] = next
 			continue
 		}
 		sessions[key] = next
-		if a := st.Topics[key]; a != nil {
-			topics[key] = a
+		if chatLevel {
+			continue
+		}
+		prev := st.Topics[key]
+		if prev != nil && st.TopicSessions[key] != nil {
+			topics[key] = prev
 		}
 		for _, a := range channel.StoredAnchors(anchors, target.MachineID, target.SessionID) {
 			if a.Contribution != channel.Feishu || string(a.ChatID) != chat || string(a.TopicID) != topic {
 				continue
 			}
-			if prev := topics[key]; prev == nil || a.ReplyTo != prev.MessageID {
+			if prev != nil && a.ReplyTo == prev.MessageID {
+				topics[key] = prev
+			} else {
 				next := &topicAnchor{MessageID: a.ReplyTo, At: b.At}
 				if prev != nil {
 					next.MessageID, next.Fallbacks = formats.PushTopicAnchor(prev.MessageID, prev.Fallbacks, a.ReplyTo)
@@ -253,6 +313,9 @@ func restoreThreads(st *botState, p *transferPrefs, groups, defaultGroups map[st
 			}
 			break
 		}
+	}
+	if len(threads) > botThreadsKeep || len(sessions) > botThreadsKeep {
+		return errors.New("bot thread capacity exceeded")
 	}
 	// Preserve default-topic reply positions that had no conversation route at
 	// takeover. A binding created by the successor was handled above and wins.
@@ -287,8 +350,8 @@ func readTransfer(raw json.RawMessage, dst any) error {
 }
 
 // ConvertBotChat builds the complete replacement before any settings are
-// written. The dormant native record supplies only historical titles, agent
-// kinds and reply fallbacks. Active routes always come from the current side.
+// written. The dormant native record supplies historical titles, agent kinds,
+// reply fallbacks and unbound answer-only roots. The current side owns active routes.
 func ConvertBotChat(raw map[string]json.RawMessage, to capabilitywire.Owner, next func() (int64, error)) (map[string]any, error) {
 	const bot = "bots.feishu"
 	const prefs = "channels"
@@ -327,8 +390,15 @@ func ConvertBotChat(raw map[string]json.RawMessage, to capabilitywire.Owner, nex
 	}
 	groups := map[string]bool{}
 	defaultGroups := map[string]bool{}
+	// Native lookups use message IDs or chat/topic. Keep chat-level keys verbatim
+	// in their respective indexes for the next takeover, never as a topic or the private default.
+	chatKeys := map[string]transferChat{"v2:direct:" + cfg.Owner.Chat: {id: cfg.Owner.Chat}}
 	for _, g := range cfg.Groups {
+		if g.ID == "" || g.ID == cfg.Owner.Chat {
+			return nil, errors.New("invalid group chat")
+		}
 		groups[g.ID] = true
+		chatKeys["v2:group:"+g.ID] = transferChat{id: g.ID, group: true}
 		if strings.TrimSpace(g.Space) == "" && g.TodoMode.Effective() == assistantwire.TopicAnswerOnly {
 			defaultGroups[g.ID] = true
 		}
@@ -354,7 +424,7 @@ func ConvertBotChat(raw map[string]json.RawMessage, to capabilitywire.Owner, nex
 			return nil, err
 		}
 		p.Target = &target
-		if err := projectThreads(&chat, &p, groups, defaultGroups, &shared, next); err != nil {
+		if err := projectThreads(&chat, &p, groups, defaultGroups, chatKeys, &shared, next); err != nil {
 			return nil, err
 		}
 		seen := shared.Seen[channel.Feishu]
@@ -380,7 +450,7 @@ func ConvertBotChat(raw map[string]json.RawMessage, to capabilitywire.Owner, nex
 			return nil, err
 		}
 		chat.Current = target
-		if err := restoreThreads(&chat, &p, groups, defaultGroups, shared.Anchors); err != nil {
+		if err := restoreThreads(&chat, &p, groups, defaultGroups, chatKeys, shared.Anchors); err != nil {
 			return nil, err
 		}
 		chat.Seen = shared.Seen[channel.Feishu]
