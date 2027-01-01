@@ -399,7 +399,7 @@ func (c *Component) runScriptTaskOnce(t Task, due, now time.Time, manual, retrie
 	defer cancel()
 	var result proto.ScheduledScriptResult
 	if err := c.host.NodeCall(callCtx, machine, proto.MethodScheduledScript, program, &result); err != nil {
-		outErr, unknown := classifyScriptCallError(baseCtx, callCtx, err, c.host.SendUnknown)
+		outErr, unknown := classifyScriptCallError(baseCtx, callCtx, err, c.sendUnknown)
 		return c.settleScriptOutcome(cur, run, outErr, unknown, "")
 	}
 

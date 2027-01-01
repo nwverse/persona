@@ -7,7 +7,7 @@ One Rust library under the iOS, Android and HarmonyOS clients' native UIs. Desig
 
 | Crate | What it is |
 | --- | --- |
-| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `injected` / `star_prompt` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `navigation` / `usage_windows` / `agent_names` / `recents`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
+| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `injected` / `star_prompt` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `navigation` / `usage_windows` / `agent_names` / `recents`, `forward` / `time_rule` / `input_clip`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
 | `persona-core-runtime` | Runs `persona-core` on one worker thread. `dispatch` is lock-free on the caller: it pushes an encoded action onto the worker's channel, with the pending count and stop flag in atomics. The worker applies actions, sends requests to the client and builds each chat's patch. `changed` wakes the client once per batch, and the client pulls the patch with `drain`. `wire` holds every type that crosses the boundary. |
 | `persona-core-ffi` | The entry points, built as `libpersona_core`: C functions for Swift (`include/persona_core.h`) and JNI functions for Android's `persona.core.rustcore.NativeBridge`. Each catches panics and returns its failure value. The JNI dispatch moves the action bytes into the worker's channel without a second copy. |
 | `persona-core-ohos` | HarmonyOS's single NAPI library. Its default host build tests the close-safe runtime registry and all shared fixtures; the `ohos` feature adds ohos-rs's NAPI entry points and thread-safe callbacks, supplied by the device runtime. |
@@ -142,6 +142,7 @@ emulator results never fill the physical-device column.
 | `counts_views` / `token_count` | [14 kept-view events](../../spec/fixtures/counts/README.md#kept-views), [26 labels](../../spec/fixtures/token-count/README.md), malformed requests and bounded matrices | All 40, debug/test only | All 40, independent C11 client | | All 40 through both the helper and registered hooks | Export and declaration checked, module not loaded | Android Debug compares kept views; HarmonyOS reuses validated token labels (#52479, #52602) | No device run |
 | `tool_names` | [81 shared tool call cases](../../spec/fixtures/tool-names/README.md), malformed requests and bounded matrices | All 81 and a Kotlin differential, debug/test only | All 81, independent C11 client | | All 81 through the helper and registered hook | Export and declaration checked, module not loaded | Android Debug compares names, subjects, commands and arguments; HarmonyOS reuses validated names and labels (#52404, #52602) | No device run |
 | `reply_language` / `look_colors` | [22 replies](../../spec/fixtures/reply-language/README.md), [five PNGs](../../spec/fixtures/look-colors/README.md), malformed inputs and bounded matrices | All 27 and 66 Kotlin offers, debug/test only | All 27, independent C11 client | | All 27 through the helper and registered hooks | Exports and declarations checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52572) | No device run |
+| `forward` / `time_rule` / `input_clip` | [12 forward operations](../../spec/fixtures/forward/README.md), [12 time forms](../../spec/fixtures/time-rule/README.md), [21 arguments per encoder](../../spec/fixtures/input-clip/README.md) and bounded matrices | All 66 under CheckJNI, debug/test only | All 66, independent C11 client | | All 66 through both the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52736) | No device run |
 | `navigation` / `usage_windows` / `agent_names` | [Five catalogs](../../spec/fixtures/navigation/README.md), both alias spellings, four accounts and ten product names, bounded matrices | All fixtures under CheckJNI, debug/test only | All fixtures, independent C11 client | | All fixtures through the helper and registered hooks | Compile and declaration checks only | No production reader switch (#52648) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `answer` | 15 question + 9 recommendation cases (#9233), including newline / NBSP / TAB trimming, and the draft each click leaves (#9238) | Full 15 + 9 | Full 15 + 9 | Full 15 + 9 on macOS (#8952 plus #9233) | Full 15 + 9 through host projection | Not measured | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -942,6 +943,49 @@ with Go, Python 3, Node.js 24 and the locked Web dependencies:
 cargo test --locked -p persona-core --test sidebar_usage_projection differential_against_go_and_web -- --ignored --nocapture
 ```
 
+## Forwarding, relative time and tool arguments (#52736)
+
+For native maintainers replaying existing message contracts offline. Run these synchronous operations off the UI
+thread. They do not open a link, read a clock, consult a timezone database or change what a production page shows.
+
+- `forward` accepts an `operation`. `budget` takes `count` (1–30) and returns the per-message code point limit.
+  `url` takes `machine`, `session` and `item`. It writes a session link and escapes `#`, `&` and `+` in an item so
+  neither a fragment nor form decoding can change its identity. `write` accepts `blocks` in the
+  [fixture shape](../../spec/fixtures/forward/README.md), optional `chat_order` (transcript item IDs, missing
+  picks last), `note` and `cut_note`. The host supplies display text, titles and localized notes; a shortened
+  block requires a nonblank cut note. Omit the note to serialize just the blocks. `read` takes `message` and
+  returns `{blocks, groups, rest}`. Groups index the original leading blocks, including positions occupied by
+  non-forward separators. An unresolvable forward stands alone. Unknown attributes survive; no role is inferred.
+- `time_rule` takes RFC 3339 `at` and `now`, plus `calendar`. Use `{source:"timestamps"}` only if both offsets
+  already describe the viewing zone, `{source:"offset", minutes}` for a fixed offset east of UTC, or
+  `{source:"local", at:[y,m,d], now:[y,m,d]}` for two host-resolved Gregorian days in any IANA zone.
+  The result is the [form](../../spec/fixtures/time-rule/README.md), not localized text. Clock skew ahead reads
+  `just_now`. A past time across midnight reads as a date even within 45 seconds (as in the native calendar
+  readers; Web checks the 45-second threshold first). On the same day use the exact elapsed time, not a
+  pre-rounded second, and cap hours at 23 even on a long daylight-saving day.
+- `input_clip` takes `{encoding:"go"|"sdk", json:string}` and returns the actual JSON bytes. The hub counts
+  original wire bytes and keeps in-budget documents byte for byte. The SDK counts the object as encoded by
+  `JSON.stringify`. Non-objects pass through. Each mode reproduces its own handling of separators and numeric
+  notation. Two string passes precede one priority queue of attached containers: arrays before objects, then
+  largest width, then UTF-8-key preorder. Only detached subtrees are summed again. The marker is outside the
+  queue, but its root comma and every additional count digit cost bytes. The [escaped object](../../spec/fixtures/input-clip/README.md)
+  keeps 254 fields in Go and 271 in the SDK; comparing either against the other's serialized size is incorrect.
+
+The four host clients use the [ordered manifest](tests/message_projection_manifest.json) and a Python 3
+[fixture expander](tests/message_projection_cases.py) that never calls Rust. The 12 forward operations include
+one URL reconstructed from the read case and the reversed pick order of the multi-message write. Compare entire
+results, including all retained fields and exact encoded bytes for both sets of 21 tool inputs. C returns an empty
+buffer on error, JNI a non-null empty string, and NAPI an error. The optional ArkTS hooks take a decoder and a
+pure TypeScript fallback. Android Release exports none of the six new C and JNI functions.
+
+Run the [reader differential](tests/message_differential.mjs) from `native/app-core` with Go, Node.js 24,
+Python 3 and the locked Web dependencies. It calls Web's context, grouping, ordering and date readers, the
+runtime SDK's `clipInput` and the actual Go `clipJSON` through a test overlay:
+
+```sh
+cargo test --locked -p persona-core --test message_projections differential_against_web_go_and_runtime -- --ignored --nocapture
+```
+
 ## Android comparisons and HarmonyOS consumers (#52150)
 
 Android Debug builds opt in with `-Ppersona.projections=shadow`. The Kotlin results stay authoritative. All
@@ -1214,6 +1258,8 @@ snapshots and 13 grouped trays, `persona_core_project_triage` for 75 decisions, 
 `persona_core_project_counts_views` for 14 transitions and `persona_core_project_token_count` for 26 labels,
 `persona_core_project_tool_names` for all 81 tool display results,
 `persona_core_project_reply_language` for 22 replies and `persona_core_project_look_colors` for five decoded PNGs,
+`persona_core_project_forward` for 12 operations, `persona_core_project_time_rule` for 12 forms and
+`persona_core_project_input_clip` for 21 complete documents in each encoding,
 `persona_core_project_navigation` for five catalogs and both saved spellings, `persona_core_project_usage_windows`
 for the four account decisions and their visible windows, `persona_core_project_agent_names` for ten singles and three batches,
 `persona_core_project_inbox` for 65 item, list and bar results, `persona_core_project_sidebar_chats` for the 39 sidebar
@@ -1530,7 +1576,8 @@ The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAg
 `coreProjectInbox`, `coreProjectDeepLinks`, `coreProjectSideFold`, `coreProjectCardActions`, `coreProjectLinkRouting`,
 `coreProjectPermissionTitle`, `coreProjectInjected`, `coreProjectStarPrompt`, `coreProjectModelNames`,
 `coreProjectFileKinds`, `coreProjectToolNames`, `coreProjectReplyLanguage`, `coreProjectLookColors`,
-`coreProjectNavigation`, `coreProjectUsageWindows`, `coreProjectAgentNames`, `coreProjectAnswer`,
+`coreProjectNavigation`, `coreProjectUsageWindows`, `coreProjectAgentNames`,
+`coreProjectForward`, `coreProjectTimeRule`, `coreProjectInputClip`, `coreProjectAnswer`,
 `coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),
 `coreProjectViewedImages` (#9577), `coreProjectRecents` (#9584), `coreProjectTaskIndex` and `coreProjectTurns`; their

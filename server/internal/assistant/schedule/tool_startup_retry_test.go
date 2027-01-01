@@ -145,6 +145,7 @@ func newRecordingToolStartupHarness(t *testing.T, runCtx context.Context, errs .
 	sh.sendUnknown = func(error) bool { return false }
 	h := &recordingStartHost{startSequenceHost: sh}
 	c := NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts())
+	c.sendUnknownFn = h.SendUnknown
 	c.sched.Loaded = true
 	c.setTransientRandForTest(func(int64) int64 { return 0 })
 	// Default policy: 3 general retries; tool-startup refusals must still tighten to 2 retries (10s -> 25s).
