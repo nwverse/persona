@@ -288,12 +288,7 @@ func TestCompressionIndexCallbacksReleaseDiskAndPropagateCancellation(t *testing
 			c, e, _, tool := heavyDiskFixture(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			src := ConnectorSource{id: "example", connector: "example"}
-			if _, err := e.Ingest(ctx, src, kb.SourceChat{ID: "garden", Name: "Garden", Kind: "group"}, []kb.SourceMessage{{
-				ID: "first", SenderID: "example", SenderName: "Example", Type: "TEXT", Text: "Synthetic update", At: time.Now().Add(-time.Hour),
-			}}); err != nil {
-				t.Fatal(err)
-			}
+			archiveDiskGroup(t, ctx, e)
 			if err := c.SetChatCompressor(ctx, chatCompressorFunc(func(context.Context, prompts.KBCompressInput) (kbwire.ChatDigest, error) {
 				return kbwire.ChatDigest{Summary: "Synthetic summary", People: []kbwire.ChatPersonNote{{Name: "Example", Note: "A new synthetic note"}}}, nil
 			})); err != nil {
@@ -331,10 +326,7 @@ func TestCompressionIndexCallbacksReleaseDiskAndPropagateCancellation(t *testing
 func TestCompressionHostContentionLogsYieldAndKeepsWorkDue(t *testing.T) {
 	c, e, log, tool := heavyDiskFixture(t)
 	ctx := t.Context()
-	src := ConnectorSource{id: "example", connector: "example"}
-	if _, err := e.Ingest(ctx, src, kb.SourceChat{ID: "garden", Name: "Garden", Kind: "group"}, []kb.SourceMessage{{ID: "first", SenderID: "example", SenderName: "Example", Type: "TEXT", Text: "Synthetic update", At: time.Now().Add(-time.Hour)}}); err != nil {
-		t.Fatal(err)
-	}
+	archiveDiskGroup(t, ctx, e)
 	started, release := make(chan struct{}), make(chan struct{})
 	if err := c.SetChatCompressor(ctx, chatCompressorFunc(func(ctx context.Context, _ prompts.KBCompressInput) (kbwire.ChatDigest, error) {
 		close(started)
@@ -358,4 +350,25 @@ func TestCompressionHostContentionLogsYieldAndKeepsWorkDue(t *testing.T) {
 		t.Fatal("host contention did not remain due with a yield log")
 	}
 	tool.unlock()
+}
+
+// A plain group is opt-in. Select it explicitly so these publication tests
+// exercise a real pending chat rather than silently ingesting zero messages.
+func archiveDiskGroup(t *testing.T, ctx context.Context, e *kb.Engine) {
+	t.Helper()
+	selection := kb.Defaults()
+	group := selection.Messages.Rules[kb.RuleGroup]
+	group.On = true
+	selection.Messages.Rules[kb.RuleGroup] = group
+	e.Selection = func() *kb.Selection { return &selection }
+	src := ConnectorSource{id: "example", connector: "example"}
+	if n, err := e.Ingest(ctx, src, kb.SourceChat{ID: "garden", Name: "Garden", Kind: "group"}, []kb.SourceMessage{{
+		ID: "first", SenderID: "example", SenderName: "Example", Type: "TEXT", Text: "Synthetic update", At: time.Now().Add(-time.Hour),
+	}}); err != nil || n != 1 {
+		t.Fatalf("selected group ingest: messages=%d error=%v", n, err)
+	}
+	due := e.DueForCompression(time.Now())
+	if len(due) != 1 || due[0].ID != kb.ChatID("example", "garden") || due[0].Pending != 1 {
+		t.Fatalf("selected group is not pending compression: %+v", due)
+	}
 }

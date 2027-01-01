@@ -11,6 +11,8 @@ an independent nonblocking flock descriptor before releasing the model; an elaps
 Also trace nested persistence helpers: a person-note writer can hide an index mirror inside a nominally local commit.
 Return the persisted snapshot, collect mirrors, and publish them after disk release with the caller context. Test both
 the person and chat callback while blocked; a project-only index test does not exercise compression.
+Group fixtures must opt into the normal selection rule and assert the ingested count and pending compression state
+before waiting for callbacks. Otherwise default-off selection silently creates no work and a timeout tests nothing.
 
 
 ## Check the computers before taking the update snapshot (#52440)
