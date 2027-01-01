@@ -1,8 +1,7 @@
-//go:build !node_shard || node_assistant
-
-package node
+package sessionops_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,10 +12,12 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
+// Pinned-skill instruction redaction, moved from the node root: preparation and the CLI capability report both
+// go through public RPC (assistant.prepare and assistant.cli_capabilities); only files are asserted directly.
 func TestAssistantPreparePinnedSkillInstructions(t *testing.T) {
-	n, _ := testNode(t)
 	root := t.TempDir()
 	t.Setenv("PERSONA_SKILLS_DIR", root)
+	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
 	path := filepath.Join(root, "review", "SKILL.md")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
@@ -28,14 +29,11 @@ func TestAssistantPreparePinnedSkillInstructions(t *testing.T) {
 	const agents = "# Other runtimes\n\nText.\n"
 	params := map[string]any{"dir": ".persona/assistant", "claude_md": claude,
 		"non_claude_instructions": nodeproto.AssistantInstructionVariants{Full: agents}}
-	prepare := func() string {
-		t.Helper()
-		out, err := n.handle(t.Context(), "assistant.prepare", mustJSON(params))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return out.(map[string]any)["cwd"].(string)
-	}
+
+	n := startNode(t, nil)
+	n.configure()
+	prepare := func() string { return prepareGuides(t, n, params) }
+
 	read := func(dir, name string) string {
 		t.Helper()
 		b, err := os.ReadFile(filepath.Join(dir, name))
@@ -52,6 +50,7 @@ func TestAssistantPreparePinnedSkillInstructions(t *testing.T) {
 		}
 		return got
 	}
+
 	cwd := prepare()
 	if read(cwd, "CLAUDE.md") != nodeassistant.SharedAssistantStub || read(cwd, "AGENTS.md") != nodeassistant.SharedAssistantStub {
 		t.Fatal("shared CLAUDE.md/AGENTS.md did not keep constant stub")
@@ -59,11 +58,21 @@ func TestAssistantPreparePinnedSkillInstructions(t *testing.T) {
 	if readPrep(cwd, false) != claude || readPrep(cwd, true) != agents {
 		t.Fatal("the default prepare changed instruction bytes")
 	}
+
 	pins := assistantwire.PinnedSkillSelection{Names: []string{"review", "persona-settings"}, Language: "en"} // settings_v2 omitted: provisioned
 	params["pinned_skills"] = pins
 	prepare()
 	actual := strings.TrimPrefix(readPrep(cwd, false), claude)
-	report := n.cliCapabilities(assistantwire.CLICapabilitiesRequest{Launcher: "codex", PinnedSkills: pins}).SkillSummaries
+	req := assistantwire.CLICapabilitiesRequest{Launcher: "codex", PinnedSkills: pins}
+	rep := n.call(assistantwire.DeviceCLICapabilities, req)
+	if rep.result == "" {
+		t.Fatalf("assistant.cli_capabilities failed: %+v", rep)
+	}
+	var caps assistantwire.CLICapabilities
+	if err := json.Unmarshal([]byte(rep.result), &caps); err != nil {
+		t.Fatalf("decode cli capabilities %s: %v", rep.result, err)
+	}
+	report := caps.SkillSummaries
 	if report == nil || len(actual) != report.Bytes || !strings.Contains(actual, "Check the change's behavior.") || !strings.Contains(actual, "reset any Persona setting.") ||
 		strings.Contains(actual, "PRIVATE BODY") || readPrep(cwd, true) != agents+actual {
 		t.Fatal("prepared instructions disagree with the redacted byte report")
