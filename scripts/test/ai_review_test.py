@@ -1256,7 +1256,14 @@ class EndToEndDriverFlowTests(unittest.TestCase):
                 return 200, {"id": "sesn-warm", "status": "running"}
             if "/events?" in url:
                 if calls == 1:
-                    return 200, {"data": [{"type": "session.status_running"}, {"type": "user.message"}]}
+                    # Intermediate agent.message while turn is still running must NOT complete early.
+                    return 200, {
+                        "data": [
+                            {"type": "agent.message", "content": [{"type": "text", "text": "Inspecting diff..."}]},
+                            {"type": "session.status_running"},
+                            {"type": "user.message"},
+                        ]
+                    }
                 return 200, {
                     "data": [
                         {"type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
@@ -1271,6 +1278,69 @@ class EndToEndDriverFlowTests(unittest.TestCase):
             sess = client.poll_until_done("sesn-warm", timeout_seconds=30.0, interval_seconds=0.1)
         self.assertEqual(sess["id"], "sesn-warm")
         self.assertEqual(calls, 2)
+
+    def test_deduped_blocking_finding_still_requests_changes_without_active_bot_request(self):
+        fp = ai_review.compute_fingerprint_hash("server/app.py|p1|upgraded")
+        threads = [
+            {
+                "id": "PRRT_upgraded",
+                "isResolved": False,
+                "comments": {
+                    "nodes": [
+                        {
+                            "author": {"login": "personaside-bot[bot]"},
+                            "body": f"**🟡 P2 · [P2] Old note**\n\nBody\n\n<!-- personaside-bot:fp:{fp} -->",
+                        }
+                    ]
+                },
+            }
+        ]
+        agent_json = json.dumps(
+            {
+                "summary": "Previously P2 issue is now P1 blocking.",
+                "findings": [
+                    {
+                        "fingerprint": "server/app.py|p1|upgraded",
+                        "title": "[P1] Blocking bug",
+                        "body": "Now confirmed crash.",
+                        "severity": "P1",
+                        "code_location": {"path": "server/app.py", "start_line": 12, "end_line": 12},
+                    }
+                ],
+                "overall_correctness": "patch is incorrect",
+            }
+        )
+        # No active CHANGES_REQUESTED review (e.g., earlier review was COMMENT or dismissed) -> must post REQUEST_CHANGES.
+        gh_no_active = FakeGitHubClient(
+            pr=make_pr(),
+            threads=threads,
+            reviews=[{"id": 701, "state": "DISMISSED", "user": {"login": "personaside-bot[bot]"}}],
+        )
+        outcome1 = ai_review.run_review(
+            make_config(),
+            gh_factory=lambda *a, **kw: gh_no_active,
+            ark_factory=lambda *a, **kw: FakeArkClient(agent_json),
+        )
+        self.assertEqual(outcome1["deduped"], 1)
+        self.assertEqual(outcome1["inline_posted"], 0)
+        self.assertEqual(outcome1["review_event"], "REQUEST_CHANGES")
+        self.assertEqual(len(gh_no_active.created_reviews), 1)
+        self.assertEqual(gh_no_active.created_reviews[0][1]["event"], "REQUEST_CHANGES")
+
+        # When an active bot CHANGES_REQUESTED already exists and all findings are deduped -> skip redundant review.
+        gh_active = FakeGitHubClient(
+            pr=make_pr(),
+            threads=threads,
+            reviews=[{"id": 702, "state": "CHANGES_REQUESTED", "user": {"login": "personaside-bot[bot]"}}],
+        )
+        outcome2 = ai_review.run_review(
+            make_config(),
+            gh_factory=lambda *a, **kw: gh_active,
+            ark_factory=lambda *a, **kw: FakeArkClient(agent_json),
+        )
+        self.assertEqual(outcome2["deduped"], 1)
+        self.assertIsNone(outcome2["review_event"])
+        self.assertEqual(gh_active.created_reviews, [])
 
     def test_pagination_fails_closed_when_truncated(self):
         # REST issue comments truncated past max_pages -> raises ReviewError.

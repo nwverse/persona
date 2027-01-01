@@ -737,10 +737,12 @@ class ArkClient:
         """Poll until the submitted user turn has actually executed and settled.
 
         Ark can keep `session.status == "running"` while its warm container stays alive after
-        `end_turn` (`integrations/managed-agents/test/runtime.test.js:394`). Therefore we read
-        and classify session events on EVERY poll independently of `session.status`, returning as
-        soon as the event log records turn completion (`session.status_idle` with non-requires_action
-        stop reason, or an `agent.message` after the latest `user.message` once idle).
+        `end_turn` (`integrations/managed-agents/test/runtime.test.js:394`), and can also emit
+        intermediate `agent.message` events while a turn is still running
+        (`integrations/managed-agents/test/map.test.js:52`). Therefore we inspect events on EVERY
+        poll and only treat the turn as complete on a current-turn `session.status_idle` (not
+        `requires_action`), or when `session.status` has settled to `idle` after observing the turn
+        start and an `agent.message` is present.
         """
         deadline = time.monotonic() + timeout_seconds
         seen_running = False
@@ -760,10 +762,6 @@ class ArkClient:
                 return session
             if turn_state == "working":
                 seen_running = True
-            elif status and status not in ACTIVE_SESSION_STATUSES and seen_running and any(
-                ev.get("type") == "agent.message" for ev in events
-            ):
-                return session
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -811,17 +809,18 @@ class ArkClient:
 def _infer_turn_completion_from_desc_events(events: list[dict[str, Any]]) -> str:
     """Inspect newest-first session events since the latest `user.message` and classify turn state.
 
+    Mirrors `integrations/managed-agents/lib/map.js` (`logStatus`): intermediate `agent.message`
+    events emitted while a turn is running do NOT mark completion; only a current-turn
+    `session.status_idle` (not `requires_action`) signals `"done"`.
+
     Returns one of:
-    - "done": an `agent.message` or `session.status_idle` (not `requires_action`) landed after the latest `user.message`.
-    - "working": the latest `user.message` is queued/running (no completion event after it yet).
-    - "terminated": a `session.status_terminated` landed after the latest `user.message`.
-    - "unknown": no relevant events observed yet.
+    - "done": `session.status_idle` (not `requires_action`) is the latest status event.
+    - "working": `session.status_running` / `session.status_rescheduled` / `requires_action` / `user.message`.
+    - "terminated": `session.status_terminated` is the latest status event.
+    - "unknown": no status or user.message event observed yet.
     """
-    saw_agent_message = False
     for event in events:
         etype = event.get("type")
-        if etype == "user.message":
-            return "done" if saw_agent_message else "working"
         if etype == "session.status_terminated":
             return "terminated"
         if etype in ("session.status_running", "session.status_rescheduled"):
@@ -831,9 +830,9 @@ def _infer_turn_completion_from_desc_events(events: list[dict[str, Any]]) -> str
             if stop_reason.get("type") == "requires_action":
                 return "working"
             return "done"
-        if etype == "agent.message":
-            saw_agent_message = True
-    return "done" if saw_agent_message else "unknown"
+        if etype == "user.message":
+            return "working"
+    return "unknown"
 
 
 def select_agent(pr_number: int, agent_byok: str, agent_deepseek: str) -> tuple[str, bool]:
@@ -2027,11 +2026,16 @@ def publish_review_outputs(
         deduped_count=deduped_count,
     )
 
+    existing_reviews = gh.list_reviews(pr_number)
+    active_bot_change_requests = find_active_bot_change_request_ids(existing_reviews)
+
     review_event: str | None = None
     if new_inline_comments:
         review_event = "REQUEST_CHANGES" if has_blocking_findings(effective_review) else "COMMENT"
-    elif has_blocking_findings(effective_review) and not deduped_count:
-        # All eligible blocking findings overflowed max_inline and have no open thread yet.
+    elif has_blocking_findings(effective_review) and not active_bot_change_requests:
+        # Even if all blocking findings matched existing open bot threads (e.g., an earlier P2
+        # upgraded to P1, or a prior CHANGES_REQUESTED review was dismissed), re-submit
+        # REQUEST_CHANGES unless an active bot change request is confirmed.
         review_event = "REQUEST_CHANGES"
 
     dismissed_reviews = 0
@@ -2052,8 +2056,7 @@ def publish_review_outputs(
 
         # Clear any stale CHANGES_REQUESTED reviews left by this bot once the PR passes cleanly.
         if conclusion == "success":
-            stale_change_requests = find_active_bot_change_request_ids(gh.list_reviews(pr_number))
-            for stale_id in stale_change_requests:
+            for stale_id in active_bot_change_requests:
                 gh.dismiss_review(
                     pr_number,
                     stale_id,
@@ -2089,7 +2092,7 @@ def publish_review_outputs(
                 },
             )
     elif conclusion == "success":
-        dismissed_reviews = len(find_active_bot_change_request_ids(gh.list_reviews(pr_number)))
+        dismissed_reviews = len(active_bot_change_requests)
 
     return {
         "conclusion": conclusion,
