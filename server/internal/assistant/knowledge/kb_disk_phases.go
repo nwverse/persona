@@ -30,23 +30,18 @@ func (c *Component) diskRetryImmediately(ctx context.Context, step string, err e
 	return false
 }
 
-// Each startup pass rechecks host admission. Pure local passes retain a short
-// cooperative disk phase; mixed passes release before any index callback.
+// Each startup pass rechecks host admission. Pure local passes retain admission
+// and the caller context; mixed passes release before any index callback.
 func (c *Component) kbStartupPass(ctx context.Context, e *kb.Engine, step int) bool {
 	session, ok := c.beginHeavyDisk(ctx, e, kbHeavyStartup, false)
 	if !ok {
 		return false
 	}
-	ctx = heavydisk.WithPhases(ctx, session)
-	if step != 1 && step != 5 {
-		phase, end, err := heavydisk.BeginPhase(ctx)
-		if err != nil {
-			c.diskRetryImmediately(ctx, kbHeavyStartup, err)
-			return false
-		}
-		defer end()
-		ctx = phase
+	defer session.End()
+	if step == 1 || step == 5 {
+		session.End()
 	}
+
 	switch step {
 	case 0:
 		// Projects from before keywords existed get them at their next rewrite: the active ones are rewritten now (a

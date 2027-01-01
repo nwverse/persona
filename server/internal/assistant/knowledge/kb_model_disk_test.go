@@ -6,14 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
-
-	"github.com/nwverse/persona/server/internal/kb/heavydisk"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kb/heavydisk"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -524,4 +524,35 @@ func TestCompressionIndexWaitDoesNotBlockIngestion(t *testing.T) {
 	}
 	cancel()
 	waitDiskSignal(t, ended)
+}
+
+// Probe deadline consultation without waiting on a wall-clock phase timer.
+// A pure local startup pass must use caller cancellation, not create a phase.
+type startupDeadlineProbe struct {
+	context.Context
+	queries atomic.Int32
+}
+
+func (c *startupDeadlineProbe) Deadline() (time.Time, bool) {
+	c.queries.Add(1)
+	return time.Now().Add(-time.Second), true
+}
+
+func TestLocalStartupPassesPreserveCallerContextAndAdvance(t *testing.T) {
+	for _, step := range []int{0, 2, 3, 4, 6} {
+		t.Run(fmt.Sprintf("step_%d", step), func(t *testing.T) {
+			c, e, _, tool := heavyDiskFixture(t)
+			ctx := &startupDeadlineProbe{Context: t.Context()}
+			c.kb.passed, c.kb.startupStep = false, step
+			c.kbStartupPasses(ctx, e)
+			if !c.kb.passed || c.kb.startupStep != 7 || ctx.Err() != nil {
+				t.Fatalf("local startup stalled: step=%d passed=%v caller=%v", c.kb.startupStep, c.kb.passed, ctx.Err())
+			}
+			if ctx.queries.Load() != 0 {
+				t.Fatal("local startup introduced a phase deadline instead of preserving caller cancellation")
+			}
+			tool.lock()
+			tool.unlock()
+		})
+	}
 }

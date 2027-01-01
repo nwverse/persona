@@ -398,8 +398,9 @@ compression rereads live chat metadata under the apply/chat locks, preserving ne
 admitted finish together before observers run. The disk budget is cooperative: it is checked between scan files and before admitting
 a commit, and never unlocks underneath a filesystem operation already in the kernel. It is not a hard deadline for a stalled syscall.
 
-Startup maintenance rechecks host exclusion between every pass. Pure local startup passes and compression retag/backoff
-maintenance take short cooperative disk phases; mixed startup passes release admission before index callbacks.
+Startup maintenance rechecks host exclusion between every pass. Pure local startup passes retain their admitted cooperative session and the caller context until that pass completes;
+they have no five-second phase deadline, since an interrupted one-time full scan has no resumable cursor. Compression
+retag/backoff maintenance takes disk phases; mixed startup passes release admission before index callbacks.
 Recording retention and the daily prune check host exclusion before admission, then release the claim: these mixed
 operations contain index or provider callbacks and use their existing store mutation locks for consistency. Admission
 is not a reservation for their entire run; host work can begin after admission. Derived person-file updates still use

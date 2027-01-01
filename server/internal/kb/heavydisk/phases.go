@@ -31,12 +31,12 @@ func WithPhases(ctx context.Context, admission *Session) context.Context {
 // BeginPhase takes one nonwaiting, bounded disk claim. Call end before invoking
 // observers or remote callbacks. A busy host defers publication without writing.
 func BeginPhase(ctx context.Context) (context.Context, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", ErrPhase, err)
+	}
 	// Deadline callbacks can lag behind their clock, including unlocked fallback.
 	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
 		return nil, nil, fmt.Errorf("%w: %w", ErrPhase, context.DeadlineExceeded)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, fmt.Errorf("%w: %w", ErrPhase, err)
 	}
 	l, _ := ctx.Value(phaseKey{}).(*Lock)
 	if l == nil {

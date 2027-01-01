@@ -189,3 +189,15 @@ func TestEndPhaseCancelsTimerWithoutCancelingCaller(t *testing.T) {
 		t.Fatalf("phase release: phase=%v parent=%v holders=%d", phase.Err(), ctx.Err(), holders(l))
 	}
 }
+
+func TestBeginPhasePreservesExplicitCancellationBeforeExpiredClock(t *testing.T) {
+	locked, l := phaseFixture(t)
+	for _, parent := range []context.Context{t.Context(), locked} {
+		ctx, cancel := context.WithCancel(parent)
+		cancel()
+		_, _, err := BeginPhase(expiredClockContext{ctx})
+		if !errors.Is(err, ErrPhase) || !errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || holders(l) != 0 {
+			t.Fatalf("explicit cancellation lost to expired clock: %v, holders=%d", err, holders(l))
+		}
+	}
+}
