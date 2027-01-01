@@ -207,6 +207,14 @@ pub(super) fn word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Resu
     T::deserialize(String::deserialize(d)?.into_deserializer())
 }
 
+/// As for `word`, an explicit null is allowed but {"variant":null} is not.
+/// Use `serde(default)` on the field only if omission is also valid.
+pub(super) fn optional_word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
+    Option::<String>::deserialize(d)?
+        .map(|s| T::deserialize(s.into_deserializer()))
+        .transpose()
+}
+
 #[derive(Debug)]
 pub(super) struct Record<T>(T);
 

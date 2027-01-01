@@ -54,11 +54,13 @@ import {
 } from '../core/OutboundSenders';
 import type { FeedPathOptions, PagedFeedSnapshot, TailPageLane, TailReadState } from '../core/FeedTailProtocol';
 import {
-  advanceTailReadState, buildConversationFeedPath, buildNextFeedSyncPath, ConversationCausality, ConversationFeedWindow,
-  FeedPageOrder, conversationFeedWindow, forgetConversationFeed, latestFeedInstant, mergeFeedRows, mergeFeedTimelineEntries,
-  pruneFeedTimelineEntries, createInitialTailReadState, DEFAULT_FEED_TAIL_LIMIT, hydrateFeedItemsWithPlans,
-  MAIN_FEED_TAIL_LIMIT, parsePagedFeedSnapshot, resolveFeedItemPlan, shouldPrunePendingPlans, supportsFeedTail,
-  supportsFeedTimelineMetaForManager
+  advanceTailReadState, buildConversationFeedPath, buildNextFeedSyncPath, collectTimelineEntryItemIds,
+  conflictsWithHeldTodoDependentTimelineEntry, ConversationCausality, ConversationFeedWindow, FeedPageOrder,
+  conversationFeedWindow, forgetConversationFeed, invalidateTodoDependentFeedTimelineEntries, latestFeedInstant,
+  mergeFeedRows, mergeFeedTimelineEntries, pruneFeedTimelineEntries, pruneUncoveredTodoTimelineIds,
+  createInitialTailReadState, DEFAULT_FEED_TAIL_LIMIT, hydrateFeedItemsWithPlans, MAIN_FEED_TAIL_LIMIT,
+  parsePagedFeedSnapshot, resolveFeedItemPlan, shouldPrunePendingPlans, supportsFeedTail,
+  supportsFeedTimelineMetaForManager, tombstoneUncoveredTodoDependentFeedTimelineEntries
 } from '../core/FeedTailProtocol';
 
 export type { FeedPathOptions, PagedFeedSnapshot, TailPageLane, TailReadState };
@@ -386,9 +388,7 @@ export class AssistantFeedModel {
   private eventRefreshDueAt: number = 0;
   private refreshAfterFlight?: Promise<void>;
   private headRecoveryAttempts: number = 0;
-  private lastEventRefreshAt: number = 0;
-  private lastTodosReadAt: number = 0;
-  private todosDirty: boolean = false;
+  private lastEventRefreshAt: number = 0; private lastTodosReadAt: number = 0; private todosDirty: boolean = false; private todoTimelineEpoch: number = 0; private todoReprojectPending: boolean = false; private todoUncoveredIds: Set<string> = new Set();
 
   private current(run: number): boolean {
     const client = this.client;
@@ -568,7 +568,7 @@ export class AssistantFeedModel {
     this.machineId = ''; this.owner = ''; this.conversationId = ''; this.pageRead = 0;
     this.clearEventRefreshTimer();
     this.headRecoveryAttempts = 0;
-    this.lastEventRefreshAt = 0; this.lastTodosReadAt = 0; this.todosDirty = false;
+    this.lastEventRefreshAt = 0; this.lastTodosReadAt = 0; this.todosDirty = false; this.todoTimelineEpoch = 0; this.todoReprojectPending = false; this.todoUncoveredIds = new Set();
     this.setRouteAdmission(undefined);
     this.generation++;
     this.client = undefined; this.repository = undefined; this.refreshPromise = undefined; this.refreshRun = -1;
@@ -630,6 +630,13 @@ export class AssistantFeedModel {
     const frame = Wire.parse(raw);
     if (Wire.has(frame,'manager') && Wire.text(frame,'manager')!==this.owner) return;
     const type=Wire.text(frame,'type');
+    if (type==='todo' || type==='todos' || type==='task' || type==='tasks') {
+      this.todoTimelineEpoch++;
+      const inv = invalidateTodoDependentFeedTimelineEntries(this.timelineEntries);
+      if (inv.changed) this.timelineEntries = inv.entries;
+      if (inv.hasTodoDependent) { this.todoReprojectPending = true; this.feedWindow.requestHead(); this.scheduleEventRefresh(run, true); }
+      return;
+    }
     if (type==='task_plan') {
       this.repository?.invalidateInFlightGets?.('/api/v1/todos');
       this.repository?.invalidateInFlightGets?.('/api/v1/tasks');
@@ -682,7 +689,12 @@ export class AssistantFeedModel {
       this.pageOrder.pushed(Wire.text(item, 'id'), this.pageRead);
       this.mergeItems([item]);
       const pushedMeta = Wire.rows(frame, 'timeline_entries');
-      if (pushedMeta.length) this.timelineEntries = mergeFeedTimelineEntries(this.timelineEntries, pushedMeta, this.items);
+      if (pushedMeta.length) {
+        const fence = this.todoReprojectPending || this.todoUncoveredIds.size > 0 || this.feedWindow.needsHead ||
+          conflictsWithHeldTodoDependentTimelineEntry(this.timelineEntries, pushedMeta);
+        this.timelineEntries = mergeFeedTimelineEntries(this.timelineEntries, pushedMeta, this.items, fence);
+        if (fence && invalidateTodoDependentFeedTimelineEntries(pushedMeta).hasTodoDependent) { this.todoReprojectPending = true; this.feedWindow.requestHead(); }
+      }
       const view = Wire.object(Wire.object(item, 'body'), 'view'), id = Wire.text(view, 'id');
       if (id && Wire.text(item, 'ref') === id) this.mergeViews(Wire.payload([id], [view]));
       const itemKind = Wire.text(item, 'kind').toLowerCase();
@@ -828,6 +840,7 @@ export class AssistantFeedModel {
   private mergeItems(incoming: Record<string, Object>[]): void {
     this.items = mergeFeedRows(this.items, incoming, this.timeline);
     if (this.timelineEntries.length) this.timelineEntries = pruneFeedTimelineEntries(this.timelineEntries, this.items);
+    if (this.todoUncoveredIds.size) this.todoUncoveredIds = pruneUncoveredTodoTimelineIds(this.todoUncoveredIds, this.items);
     // Receipts can arrive after the directory; enrich recovery rows when they do.
     void this.todoController.ensureRecoveryDetails();
   }
@@ -855,14 +868,8 @@ export class AssistantFeedModel {
     this.taskCards = mergeFeedRows(this.taskCards, scoped);
   }
 
-  private mergePage(
-    result: Record<string, Object>,
-    sequence: number,
-    complete: boolean,
-    lane: TailPageLane,
-    snapshot: PagedFeedSnapshot,
-    scoped: Record<string, Object>[]
-  ): void {
+  private mergePage(result: Record<string, Object>, sequence: number, complete: boolean, lane: TailPageLane,
+    snapshot: PagedFeedSnapshot, scoped: Record<string, Object>[], todoEpochAtStart: number = this.todoTimelineEpoch): void {
     const nextTailState = advanceTailReadState(this.tailState, snapshot, lane);
     this.tailState = nextTailState;
     if (lane === 'initial') {
@@ -896,7 +903,17 @@ export class AssistantFeedModel {
         useMergedPendingIds ? this.tailPendingPlanIds : undefined
       );
     }
-    if (snapshot.timelineEntries.length) this.timelineEntries = mergeFeedTimelineEntries(this.timelineEntries, snapshot.timelineEntries, this.items);
+    if (snapshot.timelineEntries.length) {
+      const stale = todoEpochAtStart !== this.todoTimelineEpoch;
+      this.timelineEntries = mergeFeedTimelineEntries(this.timelineEntries, snapshot.timelineEntries, this.items, stale);
+      if (stale && invalidateTodoDependentFeedTimelineEntries(snapshot.timelineEntries).hasTodoDependent) {
+        this.todoReprojectPending = true; this.feedWindow.requestHead(); this.scheduleEventRefresh(this.generation, true);
+      } else if (!stale && this.todoUncoveredIds.size) {
+        const refreshed = new Set<string>();
+        collectTimelineEntryItemIds(snapshot.timelineEntries, refreshed);
+        this.todoUncoveredIds = pruneUncoveredTodoTimelineIds(this.todoUncoveredIds, this.items, refreshed);
+      }
+    }
     if (Wire.has(result, 'task_cards') && Array.isArray(result['task_cards'])) this.mergeTaskCards(Wire.rows(result, 'task_cards'));
     if (Wire.has(result, 'tray')) this.acceptServerTray(result['tray'] as Object | undefined);
     this.mergeViews(Wire.object(result, 'views'));
@@ -919,7 +936,7 @@ export class AssistantFeedModel {
     publish?: () => boolean
   ): Promise<Record<string, Object> | undefined> {
     if (!this.current(run) || !this.repository) return undefined;
-    const path = this.feedPath(cursor, since, options), sequence = ++this.pageRead;
+    const path = this.feedPath(cursor, since, options), sequence = ++this.pageRead, todoEpochAtStart = this.todoTimelineEpoch;
     const headIntent = lane === 'initial' ? this.feedWindow.intent : undefined, rewriteEpoch = this.feedWindow.rewriteEpoch;
     const result = await this.repository.call(path, 'GET', {}, '', undefined, false, undefined, false, undefined, { 'X-Persona-Features': ASSISTANT_FEED_FULL_FEATURE });
     if (!this.current(run)) return undefined;
@@ -937,7 +954,7 @@ export class AssistantFeedModel {
       }
       const active = this.pageOrder.select(scoped, sequence, (id: string): Record<string, Object> | undefined => this.itemById(id), this.feedWindow);
       if (this.current(run)) { if (this.feedWindow.needsHead) this.scheduleHeadRecovery(run); else this.headRecoveryAttempts = 0; }
-      this.mergePage(result, sequence, isComplete, lane, snapshot, active);
+      this.mergePage(result, sequence, isComplete, lane, snapshot, active, todoEpochAtStart);
     }
     return result;
   }
@@ -969,7 +986,15 @@ export class AssistantFeedModel {
     }
   }
 
-  private async drainPendingTailPages(run: number, initialCursor: string): Promise<boolean> {
+  private finishTodoReprojection(todoEpochBefore: number, covered: ReadonlySet<string>): void {
+    if (!this.todoReprojectPending || todoEpochBefore !== this.todoTimelineEpoch) return;
+    const res = tombstoneUncoveredTodoDependentFeedTimelineEntries(this.timelineEntries, covered);
+    if (res.changed) this.timelineEntries = res.entries;
+    this.todoUncoveredIds = pruneUncoveredTodoTimelineIds(new Set(res.uncoveredIds), this.items);
+    this.todoReprojectPending = false;
+  }
+
+  private async drainPendingTailPages(run: number, initialCursor: string, covered?: Set<string>): Promise<boolean> {
     let pendingCursor = initialCursor;
     const seen = new Set<string>();
     for (let page = 0; pendingCursor && page < 20; page++) {
@@ -977,6 +1002,7 @@ export class AssistantFeedModel {
       seen.add(pendingCursor);
       const pendingResult = await this.readPage(run, '', '', { pendingCursor, plansRef: true }, 'pending');
       if (!pendingResult || !this.current(run)) return false;
+      if (covered) collectTimelineEntryItemIds(Wire.rows(pendingResult, 'timeline_entries'), covered);
       const next = Wire.text(pendingResult, 'pending_cursor').trim();
       if (next === pendingCursor) break;
       pendingCursor = next;
@@ -986,90 +1012,69 @@ export class AssistantFeedModel {
 
   private async refreshCurrent(run: number, fromEvent: boolean = false): Promise<void> {
     try {
-      const initial = !this.hasLoaded || this.feedWindow.needsHead;
+      const initial = !this.hasLoaded || this.feedWindow.needsHead, todoEpochBefore = this.todoTimelineEpoch;
       const tailSupported = this.supportsTailRead();
       if (initial && tailSupported) {
         this.tailState = createInitialTailReadState(true);
         const tailLimit = this.isMainConversation() ? MAIN_FEED_TAIL_LIMIT : DEFAULT_FEED_TAIL_LIMIT;
         let firstResult: Record<string, Object> | undefined;
-        try {
-          firstResult = await this.readPage(run, '', '', { tail: tailLimit, plansRef: true }, 'initial');
-        } catch (error) {
-          if (this.errorKey(error as Error) === 'unsupported') {
-            if (this.current(run)) this.feedUnavailable = true;
-            return;
-          }
+        try { firstResult = await this.readPage(run, '', '', { tail: tailLimit, plansRef: true }, 'initial'); } catch (error) {
+          if (this.errorKey(error as Error) === 'unsupported') { if (this.current(run)) this.feedUnavailable = true; return; }
           throw error as Error;
         }
         if (!firstResult || !this.current(run)) return;
         const firstSnapshot = parsePagedFeedSnapshot(firstResult, this.conversationId);
+        const covered = new Set<string>();
+        collectTimelineEntryItemIds(firstSnapshot.timelineEntries, covered);
         if (firstSnapshot.usedTailLane) {
-          this.nextCursor = firstSnapshot.olderCursor;
-          this.feedUnavailable = false;
-          this.hasLoaded = true;
-          if (firstSnapshot.pendingCursor) {
-            const drained = await this.drainPendingTailPages(run, firstSnapshot.pendingCursor);
-            if (!drained || !this.current(run)) return;
-          }
+          this.nextCursor = firstSnapshot.olderCursor; this.feedUnavailable = false; this.hasLoaded = true;
+          if (firstSnapshot.pendingCursor && !(await this.drainPendingTailPages(run, firstSnapshot.pendingCursor, covered))) return;
+          this.finishTodoReprojection(todoEpochBefore, covered);
           await this.refreshTodos(run, fromEvent);
           return;
         }
         // Manager rolled back or ignored `tail`: adopt legacy response cleanly.
-        this.tailState = createInitialTailReadState(false);
-        this.nextCursor = firstSnapshot.nextCursor;
-        this.feedUnavailable = false;
-        this.hasLoaded = true;
+        this.tailState = createInitialTailReadState(false); this.nextCursor = firstSnapshot.nextCursor; this.feedUnavailable = false; this.hasLoaded = true;
         let fallbackCursor = firstSnapshot.nextCursor;
         for (let page = 1; fallbackCursor && page < 4; page++) {
           const before = fallbackCursor;
           const nextResult = await this.readPage(run, fallbackCursor, '', undefined, 'older');
           if (!nextResult || !this.current(run)) return;
-          fallbackCursor = Wire.text(nextResult, 'next_cursor');
-          this.nextCursor = fallbackCursor;
+          collectTimelineEntryItemIds(Wire.rows(nextResult, 'timeline_entries'), covered);
+          fallbackCursor = Wire.text(nextResult, 'next_cursor'); this.nextCursor = fallbackCursor;
           if (fallbackCursor === before) break;
         }
         if (!this.current(run)) return;
+        this.finishTodoReprojection(todoEpochBefore, covered);
         await this.refreshTodos(run, fromEvent);
         return;
       }
-
-      if (!initial && tailSupported && this.tailState.pendingCursor) {
-        const drained = await this.drainPendingTailPages(run, this.tailState.pendingCursor);
-        if (!drained || !this.current(run)) return;
-      }
-
+      if (!initial && tailSupported && this.tailState.pendingCursor && !(await this.drainPendingTailPages(run, this.tailState.pendingCursor))) return;
       const usePlansRef = tailSupported && this.tailState.tailSupported;
       const since = initial ? '' : (usePlansRef && this.tailState.watermark ? this.tailState.watermark : latestFeedInstant(this.items));
       const sinceOptions: FeedPathOptions | undefined = usePlansRef ? { plansRef: true } : undefined;
       let result: Record<string, Object> | undefined;
-      try {
-        result = await this.readPage(run, '', since, sinceOptions, initial ? 'initial' : 'since');
-      } catch (error) {
-        // Older Hubs provide the conversation transcript without the optional activity feed.
-        if (initial && this.errorKey(error as Error) === 'unsupported') {
-          if (this.current(run)) this.feedUnavailable = true;
-          return;
-        }
+      try { result = await this.readPage(run, '', since, sinceOptions, initial ? 'initial' : 'since'); } catch (error) {
+        if (initial && this.errorKey(error as Error) === 'unsupported') { if (this.current(run)) this.feedUnavailable = true; return; }
         throw error as Error;
       }
       if (!result || !this.current(run)) return;
+      const coveredLegacy = initial && this.todoReprojectPending ? new Set<string>() : undefined;
+      if (coveredLegacy) collectTimelineEntryItemIds(Wire.rows(result, 'timeline_entries'), coveredLegacy);
       if (initial) this.nextCursor = Wire.text(result, 'next_cursor');
       this.feedUnavailable = false; this.hasLoaded = true;
       let cursor = Wire.text(result, 'next_cursor');
-      // A refresh window can be large; bound it and continue from its newest timestamp on the next refresh.
       for (let page = 1; cursor && page < 4; page++) {
         const before = cursor;
         result = await this.readPage(run, cursor, '', sinceOptions, initial ? 'older' : 'since');
         if (!result || !this.current(run)) return;
+        if (coveredLegacy) collectTimelineEntryItemIds(Wire.rows(result, 'timeline_entries'), coveredLegacy);
         cursor = Wire.text(result, 'next_cursor');
-        // The next cursor is the boundary after the newest page actually read.
-        // Keep it only for the initial, full-history window: a later since
-        // refresh has a separate cursor and must not replace the older-history
-        // boundary exposed by Load more.
         if (initial) this.nextCursor = cursor;
         if (cursor === before) break;
       }
       if (!this.current(run)) return;
+      if (coveredLegacy) this.finishTodoReprojection(todoEpochBefore, coveredLegacy);
       await this.refreshTodos(run, fromEvent);
     } catch (error) {
       if (this.current(run)) this.error = this.errorKey(error as Error);

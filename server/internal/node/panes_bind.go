@@ -13,16 +13,12 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
-// sessionFromProcess reads the session a pane's claude runs from ~/.claude/sessions/<pid>.json, which Claude Code
+// sessionFromProcessIn reads the session a pane's claude runs from ~/.claude/sessions/<pid>.json, which Claude Code
 // keeps current (a /clear moves it to a new session id). The pane's pid is cached for a minute; not finding it only
 // for a few seconds: right after node starts the claudes' config directories are not all known yet, and a minute of
 // "no pid file" let a stale pane binding show another session after every redeploy (2026-10-31).
-func (n *Node) sessionFromProcess(pane string) string {
-	return n.sessionFromProcessIn(pane, nil)
-}
-
 func (n *Node) sessionFromProcessIn(pane string, liveByPID map[int]claudeProc) string {
-	fresh := n.observations.Fresh(&n.mu, pane)
+	fresh := n.observations.Fresh(pane)
 	n.mu.Lock()
 	c := n.panePIDs[pane]
 	n.mu.Unlock()
@@ -35,12 +31,8 @@ func (n *Node) sessionFromProcessIn(pane string, liveByPID map[int]claudeProc) s
 	return n.sessionOfPIDIn(pane, pid, liveByPID)
 }
 
-// sessionFromKnownProcess is sessionFromProcess without asking the pane's host: from the pid an earlier look found,
+// sessionFromKnownProcessIn is sessionFromProcessIn without asking the pane's host: from the pid an earlier look found,
 // however long ago ("" when none was found).
-func (n *Node) sessionFromKnownProcess(pane string) string {
-	return n.sessionFromKnownProcessIn(pane, nil)
-}
-
 func (n *Node) sessionFromKnownProcessIn(pane string, liveByPID map[int]claudeProc) string {
 	n.mu.Lock()
 	c := n.panePIDs[pane]
@@ -48,18 +40,18 @@ func (n *Node) sessionFromKnownProcessIn(pane string, liveByPID map[int]claudePr
 	return n.sessionOfPIDIn(pane, c.pid, liveByPID)
 }
 
+func (n *Node) sessionOfPIDIn(pane string, pid int, liveByPID map[int]claudeProc) string {
+	if p, hit := liveByPID[pid]; hit && p.SessionID != "" {
+		return p.SessionID
+	}
+	return n.SessionOfPID(pane, pid)
+}
+
 // SessionOfPID is the session the claude with pid runs, from its sessions/<pid>.json; with the file gone the pane's pid
 // is forgotten, and the next look at the pane finds it again.
 func (n *Node) SessionOfPID(pane string, pid int) string {
-	return n.sessionOfPIDIn(pane, pid, nil)
-}
-
-func (n *Node) sessionOfPIDIn(pane string, pid int, liveByPID map[int]claudeProc) string {
 	if pid == 0 {
 		return ""
-	}
-	if p, hit := liveByPID[pid]; hit && p.SessionID != "" {
-		return p.SessionID
 	}
 	f, st, ok := n.claudeDirsOwner().SessionFileInfo(pid)
 	if !ok {

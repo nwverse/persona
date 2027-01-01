@@ -189,6 +189,16 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_injected(input: String) -> Result<String> {
+        persona_core::injected::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_star_prompt(input: String) -> Result<String> {
+        persona_core::star_prompt::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_model_names(input: String) -> Result<String> {
         persona_core::model_names::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }
@@ -221,6 +231,21 @@ mod binding {
     #[napi(catch_unwind)]
     pub fn core_project_look_colors(rgba: Uint8ArraySlice<'_>) -> Result<String> {
         persona_core::look_colors::project_json(rgba.as_ref()).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_navigation(input: String) -> Result<String> {
+        persona_core::navigation::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_usage_windows(input: String) -> Result<String> {
+        persona_core::usage_windows::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_agent_names(input: String) -> Result<String> {
+        persona_core::agent_names::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }
 
     #[napi(catch_unwind)]
