@@ -46,7 +46,7 @@ const localKey = (d: Date) => d.toLocaleDateString("sv");
 function tokenDays() {
   const now = new Date();
   return Array.from({ length: 8 }, (_, i) => {
-    const at = new Date(now.getTime() - (7 - i) * DAY);
+    const at = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (7 - i));
     return { date: localKey(at), in: 1000 + i * 100, out: 2000 + i * 100, cache_write: 3000 + i * 100, cache_read: 4000 + i * 100, req: 12 };
   });
 }
