@@ -1,7 +1,11 @@
 package ledger
 
 import (
+	"encoding/json"
+	"fmt"
 	"reflect"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
@@ -27,25 +31,30 @@ func TestDispositionRetentionDeletesOldestNotNewest(t *testing.T) {
 	s := dispLedgerState(dispLedgerRule("rule-a", StatusActive))
 	first := ""
 	last := ""
-	for i := 0; i < 31; i++ {
-		before := s.Clone()
+	for i := 0; i < maxDispositionOps+1; i++ {
 		r := s.Rules["rule-a"]
-		r.Text = "Synthetic wording version " + string(rune('a'+i))
+		before := dispLedgerState(cloneDispositionRule(r))
+		r.Text = fmt.Sprintf("Synthetic wording version %d", i)
 		r.Revision++
 		op := RetirementOperation{At: "2026-12-29T00:00:00Z"}
-		s.FinishDisposition(&op, before, nil)
+		if err := s.FinishDisposition(&op, before, nil); err != nil {
+			t.Fatalf("batch %d: %v", i, err)
+		}
 		if i == 0 {
 			first = op.ID
 		}
-		if i == 30 {
+		if i == maxDispositionOps {
 			last = op.ID
 		}
 	}
-	if len(s.RetirementOps) != 30 {
-		t.Fatalf("operations=%d, want 30", len(s.RetirementOps))
+	if len(s.RetirementOps) != maxDispositionOps {
+		t.Fatalf("operations=%d, want %d", len(s.RetirementOps), maxDispositionOps)
 	}
 	if _, ok := s.DispositionOperation(first); ok {
 		t.Fatal("oldest batch was retained")
+	}
+	if _, err := s.UndoDisposition(first, "2026-12-29T01:00:00Z", nil); err == nil || !strings.Contains(err.Error(), "outside undo retention window") {
+		t.Fatalf("evicted batch undo error = %v, want outside undo retention window", err)
 	}
 	if _, ok := s.DispositionOperation(last); !ok {
 		t.Fatal("newest batch was deleted")
@@ -112,7 +121,9 @@ func TestUndoComparesOnlyDecidedContentAndBlocksChangedText(t *testing.T) {
 	r.Text = "Supervisor text"
 	r.CompactText = "Supervisor text"
 	op := RetirementOperation{}
-	s.FinishDisposition(&op, before, nil)
+	if err := s.FinishDisposition(&op, before, nil); err != nil {
+		t.Fatal(err)
+	}
 	r.Exception = "later daily exception"
 	r.Situation = "later occasion"
 	r.ConfirmedAt = "2026-12-30"
@@ -128,7 +139,9 @@ func TestUndoComparesOnlyDecidedContentAndBlocksChangedText(t *testing.T) {
 	before2 := s2.Clone()
 	r2.Text = "Supervisor text"
 	op2 := RetirementOperation{}
-	s2.FinishDisposition(&op2, before2, nil)
+	if err := s2.FinishDisposition(&op2, before2, nil); err != nil {
+		t.Fatal(err)
+	}
 	r2.Text = "Later user wording"
 	if _, err := s2.UndoDisposition(op2.ID, "2026-12-30", nil); err == nil || !strings.Contains(err.Error(), "text") {
 		t.Fatalf("changed-content undo error = %v", err)
@@ -144,7 +157,9 @@ func TestUndoNewRuleWithLaterEvidenceRefusesDeletion(t *testing.T) {
 	created.EvidenceIDs = []string{"entry-first"}
 	s.Rules[created.ID] = created
 	op := RetirementOperation{}
-	s.FinishDisposition(&op, NewState(), nil)
+	if err := s.FinishDisposition(&op, NewState(), nil); err != nil {
+		t.Fatal(err)
+	}
 	created.EvidenceIDs = append(created.EvidenceIDs, "entry-later")
 	_, err := s.UndoDisposition(op.ID, "2026-12-30", nil)
 	if err == nil || !strings.Contains(err.Error(), "later evidence") {
@@ -181,7 +196,9 @@ func TestUndoMergeReplaysDirectEvidenceWithProvenance(t *testing.T) {
 		t.Fatal(err)
 	}
 	op := RetirementOperation{}
-	s.FinishDisposition(&op, before, nil)
+	if err := s.FinishDisposition(&op, before, nil); err != nil {
+		t.Fatal(err)
+	}
 
 	e := &entry.Entry{
 		ID: "entry-direct", Facet: entry.Interaction, Type: "correction",
@@ -240,5 +257,188 @@ func TestUndoMergeReplaysDirectEvidenceWithProvenance(t *testing.T) {
 	}
 	if !slices.Contains(got.DistinctScenes, "chats/synth-direct") {
 		t.Fatalf("scene lost: %v", got.DistinctScenes)
+	}
+}
+
+func syntheticRichRule(id, seed string, evCount int) *LedgerRule {
+	r := dispLedgerRule(id, StatusActive)
+	r.Text = "Synthetic rule wording " + seed
+	r.CompactText = r.Text
+	for i := 0; i < evCount; i++ {
+		eid := fmt.Sprintf("e-%s-%03d", id, i)
+		day := fmt.Sprintf("2026-11-%02d", (i%28)+1)
+		r.EvidenceIDs = append(r.EvidenceIDs, eid)
+		r.ViolationIDs = append(r.ViolationIDs, eid)
+		r.ViolationEvents = append(r.ViolationEvents, SightingEvent{ID: eid, Day: day, Quote: "Synthetic quote payload " + seed})
+		r.HydratedDays = append(r.HydratedDays, day)
+		r.DistinctScenes = append(r.DistinctScenes, fmt.Sprintf("chats/synth-%02d", i%10))
+	}
+	return r
+}
+
+func TestDispositionRetentionByteCapAndOversizedReject(t *testing.T) {
+	// 1. Single batch exceeding 3 MB is rejected before modifying RetirementOps.
+	big := NewState()
+	beforeBig := NewState()
+	for i := 0; i < 60; i++ {
+		id := fmt.Sprintf("rule-big-%02d", i)
+		r := syntheticRichRule(id, strings.Repeat("x", 160), 75)
+		beforeBig.Rules[id] = cloneDispositionRule(r)
+		r.Text += " updated"
+		r.Revision++
+		big.Rules[id] = r
+	}
+	existing := RetirementOperation{ID: "rop-keep-existing", Kind: DispositionKind, At: "2026-12-28T00:00:00Z", Disposition: &DispositionState{}}
+	big.RetirementOps = append(big.RetirementOps, existing)
+	overOp := RetirementOperation{At: "2026-12-29T00:00:00Z"}
+	if err := big.FinishDisposition(&overOp, beforeBig, nil); err == nil || !strings.Contains(err.Error(), "split") {
+		t.Fatalf("oversized single batch error = %v, want split hint", err)
+	}
+	if len(big.RetirementOps) != 1 || big.RetirementOps[0].ID != existing.ID {
+		t.Fatalf("oversized reject mutated existing ops: %+v", big.RetirementOps)
+	}
+
+	// 2. Repeated medium batches (~700 KB each) evict oldest at the 3 MB boundary well before 200 batches.
+	s := NewState()
+	for i := 0; i < 12; i++ {
+		id := fmt.Sprintf("rule-med-%02d", i)
+		s.Rules[id] = syntheticRichRule(id, strings.Repeat("y", 140), 70)
+	}
+	var ids []string
+	for round := 0; round < 7; round++ {
+		before := NewState()
+		for id, r := range s.Rules {
+			before.Rules[id] = cloneDispositionRule(r)
+			r.Text = fmt.Sprintf("Synthetic medium round %d %s", round, id)
+			r.Revision++
+		}
+		op := RetirementOperation{At: "2026-12-29T00:00:00Z"}
+		if err := s.FinishDisposition(&op, before, nil); err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+		ids = append(ids, op.ID)
+	}
+	if len(s.RetirementOps) >= len(ids) || len(s.RetirementOps) == 0 {
+		t.Fatalf("expected byte-cap eviction before 200 batches, kept %d of %d", len(s.RetirementOps), len(ids))
+	}
+	totalBytes := 0
+	for _, op := range s.RetirementOps {
+		b, _ := json.MarshalIndent(op, "    ", "  ")
+		totalBytes += len(b) + 2
+	}
+	if totalBytes > maxDispositionBytes {
+		t.Fatalf("retained disposition bytes = %d, want <= %d", totalBytes, maxDispositionBytes)
+	}
+	if _, err := s.UndoDisposition(ids[0], "2026-12-29T01:00:00Z", nil); err == nil || !strings.Contains(err.Error(), "outside undo retention window") {
+		t.Fatalf("byte-evicted undo error = %v, want outside undo retention window", err)
+	}
+	if _, err := s.UndoDisposition(ids[len(ids)-1], "2026-12-29T01:00:00Z", nil); err != nil {
+		t.Fatalf("newest retained batch should undo: %v", err)
+	}
+}
+
+func TestDispositionRetentionIndependentOfMaxRetirementOps(t *testing.T) {
+	s := dispLedgerState(dispLedgerRule("rule-iso", StatusActive))
+	for i := 0; i < MaxRetirementOps; i++ {
+		s.RetirementOps = append(s.RetirementOps, RetirementOperation{
+			ID: fmt.Sprintf("ret-%03d", i), Kind: RetireOpLedgerRule, At: "2026-12-28T00:00:00Z",
+		})
+	}
+	for i := 0; i < maxDispositionOps; i++ {
+		r := s.Rules["rule-iso"]
+		before := dispLedgerState(cloneDispositionRule(r))
+		r.Text = fmt.Sprintf("Synthetic iso batch %d", i)
+		r.Revision++
+		op := RetirementOperation{At: "2026-12-29T00:00:00Z"}
+		if err := s.FinishDisposition(&op, before, nil); err != nil {
+			t.Fatalf("disp %d: %v", i, err)
+		}
+	}
+	countByKind := func() (ord, disp int) {
+		for _, op := range s.RetirementOps {
+			if op.Kind == DispositionKind {
+				disp++
+			} else {
+				ord++
+			}
+		}
+		return ord, disp
+	}
+	if ord, disp := countByKind(); ord != MaxRetirementOps || disp != maxDispositionOps {
+		t.Fatalf("after filling both: ord=%d disp=%d, want %d/%d", ord, disp, MaxRetirementOps, maxDispositionOps)
+	}
+	s.appendRetirementOp(RetirementOperation{ID: "ret-extra", Kind: RetireOpLedgerRule, At: "2026-12-29T01:00:00Z"})
+	if ord, disp := countByKind(); ord != MaxRetirementOps || disp != maxDispositionOps {
+		t.Fatalf("ordinary append squeezed disposition: ord=%d disp=%d", ord, disp)
+	}
+	r := s.Rules["rule-iso"]
+	before := dispLedgerState(cloneDispositionRule(r))
+	r.Text = "Synthetic iso overflow"
+	r.Revision++
+	op := RetirementOperation{At: "2026-12-29T02:00:00Z"}
+	if err := s.FinishDisposition(&op, before, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ord, disp := countByKind(); ord != MaxRetirementOps || disp != maxDispositionOps {
+		t.Fatalf("disposition append squeezed ordinary: ord=%d disp=%d", ord, disp)
+	}
+}
+
+func TestDispositionRetention3MBHeapBudget(t *testing.T) {
+	base := NewState()
+	for i := 0; i < 5; i++ {
+		id := fmt.Sprintf("rule-mem-%02d", i)
+		base.Rules[id] = syntheticRichRule(id, strings.Repeat("m", 80), 30)
+	}
+	baseBytes, err := EncodeState(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := base.Clone()
+	for round := 0; round < 30; round++ {
+		before := NewState()
+		for id, r := range full.Rules {
+			before.Rules[id] = cloneDispositionRule(r)
+			r.Text = fmt.Sprintf("Synthetic mem round %d %s", round, id)
+			r.Revision++
+		}
+		op := RetirementOperation{At: "2026-12-29T00:00:00Z"}
+		if err := full.FinishDisposition(&op, before, nil); err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+	}
+	fullBytes, err := EncodeState(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diskDelta := len(fullBytes) - len(baseBytes)
+	if diskDelta < 2_700_000 || diskDelta > maxDispositionBytes+20_000 {
+		t.Fatalf("unexpected 3MB test disk delta=%d (base=%d full=%d)", diskDelta, len(baseBytes), len(fullBytes))
+	}
+	base, full = nil, nil
+	runtime.GC()
+	debug.FreeOSMemory()
+	loadedBase, err := ParseState(baseBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.GC()
+	var mBefore, mAfter runtime.MemStats
+	runtime.ReadMemStats(&mBefore)
+	loadedFull, err := ParseState(fullBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&mAfter)
+	runtime.KeepAlive(loadedBase)
+	runtime.KeepAlive(loadedFull)
+	var heapDelta uint64
+	if mAfter.HeapAlloc > mBefore.HeapAlloc {
+		heapDelta = mAfter.HeapAlloc - mBefore.HeapAlloc
+	}
+	t.Logf("3MB retention disk_delta=%d B heap_alloc_delta=%d B (%.2f MiB)", diskDelta, heapDelta, float64(heapDelta)/(1<<20))
+	if heapDelta > 5<<20 {
+		t.Fatalf("3MB disposition retention heap delta %.2f MiB (%d B) exceeds 5 MiB budget", float64(heapDelta)/(1<<20), heapDelta)
 	}
 }

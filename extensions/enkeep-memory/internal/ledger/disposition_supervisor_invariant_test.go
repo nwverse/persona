@@ -153,7 +153,9 @@ func TestSupervisorInvariantDailyAccounting(t *testing.T) {
 				// the daily fill-if-empty path is exercised for every outcome.
 				r.CompactText = ""
 				op := RetirementOperation{At: supInvAsOf + "T09:00:00Z"}
-				s.FinishDisposition(&op, before, nil)
+				if err := s.FinishDisposition(&op, before, nil); err != nil {
+					t.Fatal(err)
+				}
 				after := supInvSnap(r)
 
 				res := Record(s, ObservationEvent{

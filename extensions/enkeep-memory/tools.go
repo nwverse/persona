@@ -158,7 +158,7 @@ var writeTools = []tool{
 			"ids":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "1 to 20 entry ids (memory-extension:<id> or <id>)"},
 			"reason": map[string]any{"type": "string", "description": "why the entries are wrong (at most 300 characters)"},
 		}}},
-	{Name: "enkeep_correction_decide", Description: "Apply a batch of supervisor correction dispositions: harden, catalog, rewrite, merge, route after an external destination write, discard with a reason, or undo a recent batch. Records supervisor rather than user confirmation and refuses user-edited rules. Optional repeat=true is only for a repeated miss the system did not already recognize as a correction, requires correction_ids and a verified owner quote on the occurrence day, is forbidden for discard, and counts as a normal violation without changing hardening thresholds. A write: the hub confirms it unless allowed for the caller.",
+	{Name: "enkeep_correction_decide", Description: "Apply a batch of supervisor correction dispositions to ledger_id=enkeep-correction-ledger: harden, catalog, rewrite, merge, route after an external destination write, who, demote, discard with a reason, or undo a recent batch. Requires hub-verified main or leader role, records supervisor rather than user confirmation, and refuses user-edited rules. Optional repeat=true is only for a repeated miss the system did not already recognize as a correction, requires correction_ids and a verified owner quote on the occurrence day, is forbidden for discard, and counts as a normal violation without changing hardening thresholds. A write: the hub confirms it unless allowed for the caller.",
 		InputSchema: correctionDecideSchema()},
 	{Name: "enkeep_overview_run", Description: "Run a pass of enkeep memory's periodic cross-event overview now, in the " +
 		"background: weekly (the week's cross-event synthesis, period YYYY-Www), monthly (consolidation and drift, period " +
@@ -406,7 +406,7 @@ func (a *app) doOnce(ctx context.Context, id string, run func() (string, error))
 // describe is a write's card: what it will do, in the user's words, from its checked arguments and the pages'
 // snapshot (no network, never the store's lock: a run holds it for tens of minutes). An error refuses the call before
 // the user is asked.
-func (a *app) describe(name string, raw json.RawMessage) (string, error) {
+func (a *app) describe(name string, raw json.RawMessage, callerRoles ...string) (string, error) {
 	switch name {
 	case "enkeep_rerun":
 		var in struct {
@@ -516,12 +516,15 @@ func (a *app) describe(name string, raw json.RawMessage) (string, error) {
 		}
 		return "enkeep 记忆：把 " + period + " 的周报重新推送到你的手机（短摘要，全文在插件页「定期总览」）。", nil
 	case "enkeep_correction_decide":
-		var in dispositionArgs
-		if err := strictDecode(raw, &in); err != nil {
+		in, err := parseDispositionCall(raw, callerRoles)
+		if err != nil {
 			return "", err
 		}
 		if in.UndoOpID != "" {
 			return "撤回这一批主管决定：放回这一批之前的样子，期间新来的证据保留。", nil
+		}
+		if prev, ok := a.ledgerSnapshot().FindActiveDispositionByHash(dispositionBatchHash(in.Decisions)); ok {
+			return fmt.Sprintf("enkeep 记忆：这批决定已生效（%s），重复提交不会再次修改账本。", prev.ID), nil
 		}
 		if err := a.validateDispositions(a.ledgerSnapshot(), a.dispositionSnapshot(), in.Decisions); err != nil {
 			return "", err
@@ -533,8 +536,8 @@ func (a *app) describe(name string, raw json.RawMessage) (string, error) {
 				counts["repeat"]++
 			}
 		}
-		msg := fmt.Sprintf("enkeep 记忆：本批共 %d 项——定成必须遵守 %d、定成日常目录 %d、改写 %d、合并 %d、归到空间/项目/知识库 %d、限定使用角色 %d、写明理由丢弃 %d。只改你的记忆，可用操作编号撤回。",
-			len(in.Decisions), counts["harden"], counts["catalog"], counts["rewrite"], counts["merge"], counts["route"], counts["who"], counts["discard"])
+		msg := fmt.Sprintf("enkeep 记忆：本批共 %d 项——定成必须遵守 %d、定成日常目录 %d、改写 %d、合并 %d、归到空间/项目/知识库 %d、限定使用角色 %d、降级 %d、写明理由丢弃 %d。只改你的记忆，可用操作编号撤回。",
+			len(in.Decisions), counts["harden"], counts["catalog"], counts["rewrite"], counts["merge"], counts["route"], counts["who"], counts["demote"], counts["discard"])
 		if counts["repeat"] > 0 {
 			msg += fmt.Sprintf("其中 %d 项标为重犯。", counts["repeat"])
 		}
@@ -627,7 +630,7 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 	return a.callToolWithMeta(ctx, name, raw, "", "")
 }
 
-func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMessage, requestID, callerSession string) (string, error) {
+func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMessage, requestID, callerSession string, callerRoles ...string) (string, error) {
 	switch name {
 	case "enkeep_rule_list":
 		return a.ruleListTool(ctx, raw)
@@ -646,7 +649,7 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 	case "enkeep_mark_wrong":
 		return a.markWrongTool(ctx, raw)
 	case "enkeep_correction_decide":
-		return a.dispositionWriteTool(ctx, raw)
+		return a.dispositionWriteTool(ctx, raw, callerRoles)
 	case "enkeep_people_manage":
 		return a.peopleManageTool(ctx, raw)
 	case "enkeep_seed_import", "enkeep_seed_preview":

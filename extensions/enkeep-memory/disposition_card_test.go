@@ -10,16 +10,16 @@ import (
 
 func TestDispositionConfirmationCardUsesChineseCountsAndUndoWording(t *testing.T) {
 	a, _ := newDispositionApp(t, nil, dispRule("rule-a", ledger.StatusActive))
-	raw, _ := json.Marshal(dispositionArgs{Decisions: []dispositionDecision{{Action: "harden", RuleID: "rule-a", ExpectedRevision: dispRev(0)}}})
-	text, err := a.describe("enkeep_correction_decide", raw)
+	raw, _ := json.Marshal(dispositionArgs{LedgerID: dispositionLedgerID, Decisions: []dispositionDecision{{Action: "harden", RuleID: "rule-a", ExpectedRevision: dispRev(0)}}})
+	text, err := a.describe("enkeep_correction_decide", raw, "leader")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(text, "定成必须遵守 1") || strings.Contains(text, "Apply ") {
 		t.Fatalf("decision card %q", text)
 	}
-	raw, _ = json.Marshal(dispositionArgs{UndoOpID: "dop-synth"})
-	text, err = a.describe("enkeep_correction_decide", raw)
+	raw, _ = json.Marshal(dispositionArgs{LedgerID: dispositionLedgerID, UndoOpID: "dop-synth"})
+	text, err = a.describe("enkeep_correction_decide", raw, "leader")
 	if err != nil {
 		t.Fatal(err)
 	}

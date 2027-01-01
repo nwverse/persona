@@ -29,7 +29,9 @@ func TestUndoReplayCrossDayViolationMatchesDirectAccounting(t *testing.T) {
 		t.Fatal("supervisor catalog failed")
 	}
 	op := RetirementOperation{}
-	s.FinishDisposition(&op, before, nil)
+	if err := s.FinishDisposition(&op, before, nil); err != nil {
+		t.Fatal(err)
+	}
 	e := replayReviewEntry("entry-cross-day", "chats/synth-cross-day", "2026-12-27", "2026-12-27")
 	st := &store.State{Entries: map[string]*entry.Entry{e.ID: e}}
 	AccountFromEntryWithPolicy(s, st, e, RelViolation, "2026-12-29", DefaultPolicy())
@@ -59,7 +61,9 @@ func TestUndoReplayReturnsDropBackingEvidenceToDrop(t *testing.T) {
 		t.Fatal(err)
 	}
 	op := RetirementOperation{}
-	s.FinishDisposition(&op, before, nil)
+	if err := s.FinishDisposition(&op, before, nil); err != nil {
+		t.Fatal(err)
+	}
 	e := replayReviewEntry("entry-drop-backing", "chats/synth-drop-backing", "2026-12-29", "2026-12-29")
 	e.LedgerRef = drop.ID
 	st := &store.State{Entries: map[string]*entry.Entry{e.ID: e}}
@@ -98,7 +102,9 @@ func TestUndoReplayMismatchRejectsWholeBatchWithoutChangingLedger(t *testing.T) 
 		t.Fatal("supervisor catalog failed")
 	}
 	op := RetirementOperation{}
-	s.FinishDisposition(&op, before, nil)
+	if err := s.FinishDisposition(&op, before, nil); err != nil {
+		t.Fatal(err)
+	}
 	e := replayReviewEntry("entry-unreproduced", "chats/synth-replay-mismatch", "2026-12-29", "2026-12-29")
 	st := &store.State{Entries: map[string]*entry.Entry{e.ID: e}}
 	// A raw entry ID resolves to the backing entry, but normal accounting emits a
