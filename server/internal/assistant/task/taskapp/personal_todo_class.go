@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/askround/askroundwire"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -26,7 +26,7 @@ func (class TodoClass) HasPersonal() bool { return class.personal }
 func (class TodoClass) HasTask() bool     { return class.task }
 
 func ClassifyTodo(row db.TodoRow, captured, execution bool) TodoClass {
-	if askround.IsAskTodo(row.ID) || strings.HasPrefix(row.ID, "ask:") || row.Kind == db.KindConcern {
+	if askroundwire.IsAskTodo(row.ID) || strings.HasPrefix(row.ID, "ask:") || row.Kind == db.KindConcern {
 		return TodoClass{}
 	}
 	itemType := strings.TrimSpace(row.ItemType)
