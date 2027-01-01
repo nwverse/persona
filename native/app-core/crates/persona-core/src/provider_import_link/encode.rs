@@ -273,7 +273,9 @@ fn encode(request: &CopyRequest) -> Option<Encoded> {
     if units(base_url) > MAX_URL || base_url.contains(web_whitespace) {
         return None;
     }
-    codec::Origin::parse(base_url)?;
+    if !codec::plain_url(base_url) {
+        return None;
+    }
     let auth = match request.key.as_deref().map(trim) {
         None | Some("") => None,
         Some(key) if key.len() <= MAX_KEY && !key.chars().any(|c| web_whitespace(c) || c.is_control()) => Some(Auth {

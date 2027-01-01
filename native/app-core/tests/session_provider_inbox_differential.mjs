@@ -72,8 +72,8 @@ async function webReaders(t) {
   return {
     inboxSourceVisibility,
     encode({ provider, key }) {
-      const pasted = key && linkKey(key);
-      const result = key && !pasted ? null : linkPayload(provider, pasted);
+      const pasted = key?.trim() ? linkKey(key) : undefined;
+      const result = pasted === null ? null : linkPayload(provider, pasted);
       return result ? { ...result, fragment: `import=${encodeImportData(result.payload)}` } : { payload: null };
     },
     async detail({ target, lookup, body }) {
@@ -114,16 +114,16 @@ function kotlinDetail({ outcome, row }) {
   const { machine_id, session_id, archived, unlisted = false } = row;
   const info = { outcome, machine_id, session_id, archived, unlisted };
   if (unlisted) {
-    const { read, send, terminal, modes, model, queue_edit, rewind, edit_in_place } = row.capabilities;
     info.can_fork = row.can_fork;
-    info.capabilities = { read, send, terminal, modes, model, queue_edit, rewind, edit_in_place };
+    info.has_pending_switch = row.pending_switch != null;
+    info.capabilities = row.capabilities;
   }
   return info;
 }
 
 test('session, provider and source decisions match their original readers', async t => {
   const batch = matrix();
-  const counts = { detail: 447, errors: 436, server: 1550, encode: 168, links: 478, presence: 30, options: 9 };
+  const counts = { detail: 448, errors: 436, server: 1580, encode: 196, links: 517, presence: 30, options: 9 };
   assert.deepEqual(Object.fromEntries(Object.entries(batch).map(([op, rows]) => [op, rows.length])), counts);
   const dir = mkdtempSync(join(tmpdir(), 'native-readers-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -146,6 +146,13 @@ test('session, provider and source decisions match their original readers', asyn
           // tombstone (it only records permanent deletion on an HTTP error).
           const row = await web.detail(input);
           if (row?.archived && row.agent === 'Agent' && !input.body.agent) delete row.agent;
+          // Web preserves a pending switch as inert metadata; the native reader
+          // drops it from a read-only result. Check each behavior before comparing.
+          if (input.body.pending_switch && row?.unlisted) {
+            assert.deepEqual(row.pending_switch, input.body.pending_switch);
+            assert.equal(result.row.pending_switch, undefined);
+            delete row.pending_switch;
+          }
           assert.deepEqual(result.row, row, `Web ${label}`);
           break;
         }

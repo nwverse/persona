@@ -32,16 +32,25 @@ class SessionReaderTest {
                             put("unlisted", row.unlisted)
                             if (row.unlisted) {
                                 put("can_fork", row.canFork)
+                                put("has_pending_switch", row.pendingSwitch != null)
                                 val caps = requireNotNull(row.capabilities)
                                 putJsonObject("capabilities") {
                                     put("read", caps.read)
                                     put("send", caps.send)
+                                    put("interrupt", caps.interrupt)
+                                    put("approve", caps.approve)
                                     put("terminal", caps.terminal)
+                                    put("attach", caps.attach)
                                     put("modes", caps.modes)
                                     put("model", caps.model)
+                                    put("close", caps.close)
+                                    put("rename", caps.rename)
                                     put("queue_edit", caps.queueEdit)
+                                    put("queue_send_now", caps.queueSendNow)
                                     put("rewind", caps.rewind)
+                                    put("rewind_code", caps.rewindCode)
                                     put("edit_in_place", caps.editInPlace)
+                                    put("answer_questions", caps.answerQuestions)
                                 }
                             }
                         }

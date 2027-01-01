@@ -27,6 +27,7 @@ function sessions({ detail, errors, server }) {
       detail.push({ target, lookup: true, body: { ...clean, capabilities: { ...clean.capabilities, [name]: value } } });
     }
   }
+  detail.push({ target, lookup: true, body: { ...clean, pending_switch: { launcher: 'gateway' } } });
   for (const lookup of flags) for (const assistant of flags) for (const archived of flags) {
     for (const read of [...flags, undefined]) for (const send of [...flags, undefined]) {
       detail.push({ target, lookup, body: { ...clean, archived, assistant, capabilities: { read, send } } });
@@ -62,6 +63,16 @@ function sessions({ detail, errors, server }) {
   for (const extra of [{ starting: true }, { pending_interactions: 1 }, { archive_changed_at: after }, { deleted: true },
     { source_kind: 'claude_bg', status: 'blocked' }, { source_kind: 'claude_cli', status: 'blocked', capabilities: { approve: true } }]) {
     server.push({ ...request, listed: true, row: { ...row, ...extra }, raw_body: {}, deleted_ledger });
+  }
+  for (const machine_id of [undefined, '', target.machine_id]) {
+    const archived = { ...request, listed: true, row: { ...row, machine_id } };
+    server.push({ ...archived, call_error: { code: 'not_found' } });
+    for (const archive_changed_at of ['0001-01-01T00:00:00Z', '0001-01-01T01:00:00+01:00', after]) {
+      for (const archive_source of [undefined, { kind: 'user' }, {}]) {
+        const raw_body = { session_id: target.session_id, archive_changed_at: before, archive_source: { kind: 'assistant' } };
+        server.push({ ...archived, row: { ...archived.row, archive_changed_at, archive_source }, raw_body });
+      }
+    }
   }
   for (const raw_body of [null, 'not an object', [], 0, { session_id: null, deleted: true }, { ...history, archived: true }]) {
     server.push({ ...request, raw_body });
@@ -103,6 +114,22 @@ function providers({ links, encode }) {
       }
     }
   }
+  for (const version of ['%FF', '%80', '%FF%30', '%zz', '%31', '%FF%']) {
+    paste(`persona://provider/import?v=${version}&data=e30`);
+    paste(`${web}e30&v=${version}`);
+  }
+  // The copy dialog parses like a browser. The import path uses Go net/url.
+  for (const url of ['https://example.invalid/$API', 'https://example.invalid/`name`', 'https://example.invalid/v1/%zz',
+    'https://exa%6dple.invalid/v1', 'https://%C3%BC.example.invalid/v1', 'https://%25.example.invalid',
+    'https://[fe80::1%25en0]:8080/v1', 'https://[abc]:90/v1', 'https://[example.invalid]/v1', 'https://example.invalid:',
+    'https://example.invalid:00065535', 'https://example.invalid/%FF', 'https://example.invalid/\u0007',
+    'https:example.invalid/v1', 'https:///example.invalid', 'https://user@example.invalid', 'https://@example.invalid',
+    'https://256.1.1.1', 'https://127.1', 'https://example.invalid/a b', 'https://127.0.0.999', 'https://0x7f.1',
+    'https://%40example.invalid', 'https://%zz.invalid', 'https://exa%2fmple.invalid', 'http://[::1]/v1']) {
+    encode.push({ provider: { ...provider, base_url: url } });
+    withEndpoint({ baseUrl: url });
+  }
+  withEndpoint({ baseUrl: 'https://%C3%BC.example.invalid', modelsUrl: 'https://ü.example.invalid/models' });
   for (const suffix of ['/models', ':443/models', ':444/models', ':99999/models', '/?q', '#', '/%xx']) {
     withEndpoint({ modelsUrl: `https://EXAMPLE.invalid${suffix}` });
   }
@@ -148,7 +175,7 @@ function providers({ links, encode }) {
   }
   for (const base_url of [undefined, '', baseUrl, 'not a URL', 'ftp://example.invalid/', 'https://user@example.invalid/',
     'https://example.invalid:65536', baseUrl + '?', baseUrl + '#', baseUrl + '/a b']) encode.push({ provider: { ...provider, base_url } });
-  for (const key of [undefined, ' FALSE-KEY ', 'a'.repeat(4096), 'a'.repeat(4097), 'a\nb', 'a\tb', 'a\u0000b', 'a b']) {
+  for (const key of [undefined, '', '  \t ', ' FALSE-KEY ', 'a'.repeat(4096), 'a'.repeat(4097), 'a\nb', 'a\tb', 'a\u0000b', 'a b']) {
     encode.push({ provider: { ...provider, api_key: 'not-for-export' }, key });
   }
   for (const [n, width] of [[0,0],[256,0],[257,0],[200,100],[200,200],[200,250]]) {

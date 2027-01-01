@@ -68,7 +68,12 @@ fn params<'a>(query: &'a str, field: &str, require_version: bool) -> Result<Cow<
     let (mut version, mut data) = (None, None);
     for (key, raw) in pairs(query) {
         let key = unescape(key, true, true).ok_or_else(invalid)?;
-        let value = unescape(raw, true, true).ok_or_else(invalid)?;
+        // QueryUnescape accepts any escaped octet. An invalid UTF-8 sequence
+        // cannot be an ASCII version or base64url data: classify it exactly like
+        // an empty value, *after* checking for duplicates and malformed escapes.
+        let value = unescape(raw, true, true)
+            .or_else(|| valid_escapes(raw).then_some(Cow::Borrowed("")))
+            .ok_or_else(invalid)?;
         match key.as_ref() {
             "v" if version.is_none() => version = Some(value),
             k if k == field && data.is_none() => data = Some(value),
@@ -129,6 +134,164 @@ pub(super) fn payload(text: &str) -> Result<Value, Note> {
     value.is_object().then_some(value).ok_or_else(invalid)
 }
 
+fn valid_escapes(raw: &str) -> bool {
+    raw.split('%').skip(1).all(|p| {
+        p.as_bytes()
+            .get(..2)
+            .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+    })
+}
+
+fn host_port(authority: &str) -> Option<(&str, &str)> {
+    let (host, port) = if let Some(bracket) = authority.strip_prefix('[') {
+        let (host, suffix) = bracket.split_once(']')?;
+        (
+            host,
+            if suffix.is_empty() {
+                ""
+            } else {
+                suffix.strip_prefix(':')?
+            },
+        )
+    } else {
+        authority.split_once(':').unwrap_or((authority, ""))
+    };
+    if host.is_empty()
+        || !port.is_empty() && (!port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err())
+    {
+        return None;
+    }
+    Some((host, port))
+}
+
+// For a browser special URL an all-numeric last label triggers an IPv4 parse.
+// Short, octal and hexadecimal forms are valid here, not for keyless loopback.
+fn browser_host(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let last = host.rsplit('.').next().unwrap_or_default();
+    if last.is_empty()
+        || !last.bytes().all(|b| b.is_ascii_digit())
+            && !last
+                .strip_prefix("0x")
+                .is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return true;
+    }
+    let mut parts = host.split('.').peekable();
+    for index in 0..4 {
+        let Some(part) = parts.next().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let (digits, radix) = if let Some(hex) = part.strip_prefix("0x") {
+            (hex, 16)
+        } else if part.starts_with('0') && part.len() > 1 {
+            (&part[1..], 8)
+        } else {
+            (part, 10)
+        };
+        if digits.starts_with('+') {
+            return false;
+        }
+        let Ok(n) = u64::from_str_radix(if digits.is_empty() { "0" } else { digits }, radix) else {
+            return false;
+        };
+        if parts.peek().is_none() {
+            return n < (1u64 << (32 - index * 8));
+        }
+        if n > 255 {
+            return false;
+        }
+    }
+    false
+}
+
+/// The copy dialog checks the browser's URL, but writes the original text. In
+/// particular a literal percent in the *path* doesn't invalidate an export.
+pub(super) fn plain_url(url: &str) -> bool {
+    if url.contains(['?', '#']) {
+        return false;
+    }
+    let Some((scheme, rest)) = url.trim_matches(|c| c <= ' ').split_once(':') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let authority = rest
+        .trim_start_matches(['/', '\\'])
+        .split(['/', '\\'])
+        .next()
+        .unwrap_or_default();
+    // The URL API treats empty userinfo as no username or password.
+    let authority = authority
+        .strip_prefix('@')
+        .or_else(|| authority.strip_prefix(":@"))
+        .unwrap_or(authority);
+    let Some((host, _)) = host_port(authority) else {
+        return false;
+    };
+    if authority.starts_with('[') {
+        return host.parse::<Ipv6Addr>().is_ok();
+    }
+    let Some(decoded) = unescape(host, false, true) else {
+        return false;
+    };
+    if decoded
+        .bytes()
+        .any(|b| b <= b' ' || b == 127 || b"#%/:<>?@[\\]^|".contains(&b))
+    {
+        return false;
+    }
+    browser_host(&decoded.to_lowercase())
+}
+
+fn host_byte(b: u8) -> bool {
+    !b.is_ascii() || b.is_ascii_alphanumeric() || b"!\"$&'()*+,-.;<=>[]_~:".contains(&b)
+}
+
+// net/url allows percent-encoded non-ASCII host bytes and the percent sign,
+// not escaped ASCII letters. A scoped IPv6 literal has separate zone rules.
+fn hub_host(host: &str, bracketed: bool) -> Option<String> {
+    let (name, zone) = if bracketed {
+        match host.split_once("%25") {
+            Some((addr, zone)) if !zone.is_empty() => (addr, Some(zone)),
+            Some(_) => return None,
+            None => (host, None),
+        }
+    } else {
+        if host.contains('[') {
+            return None;
+        }
+        (host, None)
+    };
+    if !name.bytes().all(|b| b == b'%' || host_byte(b))
+        || !name.split('%').skip(1).all(|s| {
+            s.starts_with("25")
+                || s.as_bytes()
+                    .first()
+                    .is_some_and(|b| matches!(b, b'8'..=b'9' | b'a'..=b'f' | b'A'..=b'F'))
+        })
+    {
+        return None;
+    }
+    let mut result = unescape(name, false, true)?.to_lowercase();
+    if bracketed {
+        result.parse::<Ipv6Addr>().ok()?;
+    }
+    if let Some(zone) = zone {
+        if !zone.bytes().all(|b| b == b'%' || host_byte(b)) {
+            return None;
+        }
+        let zone = unescape(zone, false, true)?;
+        if !zone.bytes().all(|b| host_byte(b) || b == b'%' || b == b' ') {
+            return None;
+        }
+        result.push('%');
+        result.push_str(&zone.to_lowercase());
+    }
+    Some(result)
+}
+
 #[derive(PartialEq)]
 pub(super) struct Origin<'a> {
     https: bool,
@@ -149,44 +312,14 @@ impl<'a> Origin<'a> {
             return None;
         }
         let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-        if authority.contains(['@', '\\', ' ', '"', '<', '>', '^', '`', '{', '}', '|', '%'])
-            || path.split('%').skip(1).any(|p| {
-                !p.as_bytes()
-                    .get(..2)
-                    .is_some_and(|b| b.iter().all(u8::is_ascii_hexdigit))
-            })
-        {
+        if !valid_escapes(path) || authority.contains('@') {
             return None;
         }
-        let (host, port) = if let Some(bracket) = authority.strip_prefix('[') {
-            let (host, suffix) = bracket.split_once(']')?;
-            host.parse::<Ipv6Addr>().ok()?;
-            (
-                host,
-                if suffix.is_empty() {
-                    ""
-                } else {
-                    suffix.strip_prefix(':')?
-                },
-            )
-        } else {
-            if authority.contains(['[', ']']) {
-                return None;
-            }
-            authority.split_once(':').unwrap_or((authority, ""))
-        };
-        if host.is_empty()
-            || !port.is_empty() && (!port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err())
-        {
-            return None;
-        }
+        let (host, port) = host_port(authority)?;
+        let host = hub_host(host, authority.starts_with('['))?;
         let default_port = if https { "443" } else { "80" };
         let port = if port == default_port { "" } else { port };
-        Some(Self {
-            https,
-            host: host.to_lowercase(),
-            port,
-        })
+        Some(Self { https, host, port })
     }
 
     pub(super) fn loopback(&self) -> bool {
@@ -199,6 +332,26 @@ impl<'a> Origin<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_and_hub_validate_different_url_components() {
+        for (url, browser, hub) in [
+            ("https://example.invalid/v1/%zz", true, false),
+            ("https://exa%6dple.invalid/v1", true, false),
+            ("https://%C3%BC.example.invalid/v1", true, true),
+            ("https://%25.example.invalid/v1", false, true),
+            ("https://[fe80::1%25en0]/v1", false, true),
+            ("https://[::1]/v1", true, true),
+            ("https://example.invalid:65536/v1", false, false),
+            ("https://user@example.invalid/v1", false, false),
+            ("https://127.1/v1", true, true),
+            ("https://256.1.1.1/v1", false, true),
+        ] {
+            assert_eq!(plain_url(url), browser, "{url}");
+            assert_eq!(Origin::parse(url).is_some(), hub, "{url}");
+        }
+        assert!(!Origin::parse("http://127.1").unwrap().loopback());
+    }
 
     #[test]
     fn all_byte_values_and_canonical_tails() {

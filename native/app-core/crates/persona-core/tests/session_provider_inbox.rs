@@ -295,12 +295,84 @@ fn only_verified_history_overrides_the_node_and_newer_activity_unhides_it() {
     }
 }
 
+#[test]
+fn the_client_fills_a_sparse_machine_and_zero_archive_time_does_not_override_the_node() {
+    for id in [None, Some(""), Some("m")] {
+        let mut row = json!({"session_id":"s","archived":true});
+        if let Some(mid) = id {
+            row["machine_id"] = json!(mid);
+        }
+        let snapshot = run(
+            "server",
+            json!({"target":target(),"owner":"mgr","listed":true,
+            "row":row,"call_error":{"code":"not_found"}}),
+        );
+        assert_eq!(snapshot["outcome"], "archived_snapshot");
+        assert_eq!(snapshot["body"]["machine_id"], id.unwrap_or_default());
+        assert_eq!(detail(&snapshot["body"])["row"]["machine_id"], "m");
+        for when in [
+            "0001-01-01T00:00:00Z",
+            "0001-01-01T01:00:00+01:00",
+            "2026-03-02T12:00:00Z",
+        ] {
+            row["archive_changed_at"] = json!(when);
+            let node_time = "2026-01-01T00:00:00Z";
+            let overlay = run(
+                "server",
+                json!({"target":target(),"owner":"mgr","listed":true,
+                "row":row,"raw_body":{"session_id":"s","archive_changed_at":node_time}}),
+            );
+            assert_eq!(overlay["outcome"], "archived_overlay");
+            assert_eq!(
+                overlay["body"]["archive_changed_at"],
+                if when.starts_with("0001") { node_time } else { when }
+            );
+        }
+    }
+}
+
 fn encode(provider: Value) -> Value {
     run("encode", json!({"provider":provider}))
 }
 
 fn paste(text: &str) -> Value {
     run("links", json!({"text":text}))
+}
+
+#[test]
+fn broken_escapes_and_unknown_version_bytes_have_distinct_notes() {
+    for (version, code) in [
+        ("%FF", "link_version"),
+        ("%FF%30", "link_version"),
+        ("%z", "link_invalid"),
+        ("%FF%", "link_invalid"),
+    ] {
+        for text in [
+            format!("persona://provider/import?v={version}&data=e30"),
+            format!("https://example.invalid/#import=e30&v={version}"),
+        ] {
+            assert_eq!(paste(&text)["notes"], json!([{"code":code}]));
+        }
+    }
+    let p = json!({"name":"Example","source":"persona","base_url":"https://example.invalid/$API"});
+    let encoded = encode(p);
+    let text = format!("https://example.invalid/#{}", encoded["fragment"].as_str().unwrap());
+    assert_eq!(
+        paste(&text),
+        json!({"format":"link","drafts":[],"notes":[{"code":"url_shell", "name":"Example"}]})
+    );
+    for name in ["sk-example-only", "https://example.invalid", "Copied PLACEHOLDER"] {
+        let encoded = run(
+            "encode",
+            json!({"provider":{"name":name,"source":"persona",
+            "base_url":"https://example.invalid/$API"},"key":"PLACEHOLDER"}),
+        );
+        let text = format!("https://example.invalid/#{}", encoded["fragment"].as_str().unwrap());
+        assert_eq!(
+            paste(&text),
+            json!({"format":"link","drafts":[],"notes":[{"code":"url_shell"}]})
+        );
+    }
 }
 
 #[test]

@@ -178,8 +178,12 @@ fn fill(obj: &mut Object, key: &str, value: &str) {
 // `proto.Session` encodes its required scalars and zero times even when the
 // caller supplied a sparse archived row. Node replies, including overlays, are
 // maps and must *not* gain these defaults.
-fn snapshot(row: &mut Object, key: &SessionKey, owner: ManagerId) {
-    fill(row, "machine_id", key.machine_id.as_str());
+fn snapshot(row: &mut Object, owner: ManagerId) {
+    // A sparse list row still serializes the machine's zero value. The client
+    // supplies the requested machine only after it has validated the archive.
+    if row.get("machine_id").is_none_or(Value::is_null) {
+        row.insert("machine_id".into(), "".into());
+    }
     row.insert("manager".into(), owner.0.into());
     for key in ["started_by_persona", "assistant"] {
         row.entry(key).or_insert(false.into());
@@ -202,10 +206,14 @@ fn overlay(body: &mut Object, row: &Object, key: &SessionKey) {
             fill(body, name, value);
         }
     }
-    for name in ["archive_changed_at", "archive_source"] {
-        if let Some(value) = row.get(name).filter(|v| !v.is_null()) {
-            body.insert(name.into(), value.clone());
-        }
+    const GO_ZERO: Time = Time(-62_135_596_800_000_000_000);
+    if instant(row, "archive_changed_at").is_some_and(|at| at != GO_ZERO) {
+        body.insert("archive_changed_at".into(), row["archive_changed_at"].clone());
+    }
+    if let Some(source) = row.get("archive_source").and_then(Value::as_object) {
+        let mut source = source.clone();
+        source.entry("kind").or_insert_with(|| "".into());
+        body.insert("archive_source".into(), Value::Object(source));
     }
 }
 
@@ -269,7 +277,7 @@ pub(super) fn resolve(raw: &str) -> Result<String, &'static str> {
     let removed_at = request.deleted_ledger.get(&key.session_id);
     if let Some(err) = request.call_error {
         if archived {
-            snapshot(&mut row, key, request.owner);
+            snapshot(&mut row, request.owner);
             return reply(ArchivedSnapshot, row);
         }
         if !request.listed && removed_at.is_some() && remote == Some(Code::NotFound) {

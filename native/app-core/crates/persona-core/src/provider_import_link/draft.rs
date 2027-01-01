@@ -128,9 +128,14 @@ pub(super) fn convert(provider: Provider<'_>) -> Import {
     };
     let e = &endpoints[pick];
     if shell_expands(e.base) {
-        // A refusal can travel farther than the draft. Never include the name,
-        // a user-controlled value, even when it looks like an ordinary label.
-        return Import::refused(Note::new(UrlShell));
+        // The paste reader names the validated provider, never the rejected URL or key.
+        let safe_name = !super::validate::secret_like(name)
+            && !name.contains("://")
+            && !key
+                .into_iter()
+                .chain(endpoints.iter().filter_map(|ep| ep.key))
+                .any(|k| name.contains(k.trim()));
+        return Import::refused(Note::named(UrlShell, if safe_name { name } else { "" }));
     }
     let (kind, api, mut auth) = match e.protocol {
         Protocol::Messages => (ProviderKind::Launcher, Api::Messages, Auth::Unspecified),

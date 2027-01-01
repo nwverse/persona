@@ -1085,11 +1085,16 @@ or rejected results. No screen calls them. Android Release excludes all three pa
   `deleted` classification is not an instruction to clear an outbox. Web records deletion only on a matching
   404/410 error. `server` replays `ResolveInfo` with the owner, listed row if present, optional deletion ledger
   and either `raw_body` or `call_error`. Keep the original body on passthrough. The hub treats a null session ID as
-  absent and an empty status as unspecified. A client requires a matching ID for every accepted row.
+  absent and an empty status as unspecified. A failed RPC returns the archived row's own machine ID (empty for an
+  old snapshot); a client fills the machine on accepting that row. A zero archive timestamp never replaces a node
+  timestamp. Native clients clear pending switches on unlisted rows; Web retains that metadata without enabling it.
 - `provider_import_link` accepts `encode` with a listed provider and an optional separately pasted key. It never
   reads a stored key. Preserve insertion order, compact UTF-8 and unpadded base64url. Try model details, IDs only,
-  then no models. A non-shareable provider returns `payload: null`. `links` accepts `{text}` and returns format,
-  ordered draft fields and notes. Validate all endpoints before picking one. Never log the request, fragment or
+  then no models. A non-shareable provider returns `payload: null`. The copy dialog follows browser URL syntax;
+  the hub rejects malformed path escapes and percent-encoded ASCII host letters when importing. `links` accepts
+  `{text}` and returns format, ordered draft fields and notes. Validate all endpoints before picking one. A valid
+  payload with a shell expression in its endpoint names the provider in `url_shell`, not the rejected address;
+  omit a name that itself resembles a credential or contains the pasted key. Never log the request, fragment or
   reply: a valid link may carry a key. This reader never opens a URL or runs a command. The hub remains the
   authority for parsing and saving. Shell and configuration-file imports are outside the link contract.
 - `inbox_sources` accepts `presence` with a map of offers, including false entries, and optional `stored_sources`.
