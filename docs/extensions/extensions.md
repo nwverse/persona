@@ -4093,6 +4093,31 @@ The [source handler contract](source-api-handlers.md) defines the separate typed
   - **Space** (#6003): every assistant process has `PERSONA_SPACE` in its environment: `health` in the health space (`docs/assistant/health.md`), `main` everywhere else, decided by the conversation's directory when the node starts the process (`assistantSpace` in `node/larkgate/approval/launch.go`). An extension's skills and commands reach every space; a command meant for one space checks this rather than its working directory, which a `cd` in front of the command changes without a confirmation. Overriding it takes `PERSONA_SPACE=… <command>`, which the gate does not let through unless the gate lists the variable in `allowed_env`, so it goes to the normal permission prompt. Next to it, `PERSONA_TRACK_KIND` names the kind of the conversation's track (#13472, `docs/assistant/health.md` "Tracks and kinds"): `orchestration` in the main space, `space` in the health space and a domain space, a user's kind in a track of that kind; a command may serve some kinds only. It is missing when the node was not told the kind (an older node or manager, or a process resumed before its directory was prepared since the node started), which such a command takes as unknown. Beside both, `PERSONA_CATEGORIES` carries the conversation's sorted comma-separated information categories (#13246, `docs/assistant/health.md` "Information categories"): empty (`PERSONA_CATEGORIES=`) for general, `health` in the health space, or comma-separated names such as `emotion,finance`. It is omitted when unknown (an older node or manager, a directory not prepared since the node started, a turn waiting to be tagged, or an unreadable store), which a command treats as sensitive. Agents never inherit `PERSONA_TRACK_KIND` or `PERSONA_CATEGORIES`.
   - The gate file is read in strict mode and checked at install time (the script must be inside a skill); credentials cannot start with `PERSONA_` / `PERSONA_` or be `PATH`.
 
+### Shared operating rules in a packaged skill
+
+Extension authors can keep a short operating procedure in the skill itself. Mark one excerpt in the packaged
+`SKILL.md` with the installed extension ID and one required capability. Keep role-specific policies, such as how
+the main assistant handles the Inbox, in the separate `instructions` file. Never put private context in the skill.
+
+```markdown
+<!-- persona:shared example gate:lookup -->
+Use the selected account. Run each read separately and verify the source before quoting it.
+<!-- /persona:shared -->
+```
+
+Use `gate:lookup` for the extension's enabled command whose script belongs to this skill, or
+`tool:example_lookup` for its own enabled MCP tool. The block is plain Markdown of at most 2 KiB.
+Each delimiter occupies a separate line. Duplicate blocks, embedded comments and malformed boundaries
+are ignored. Unmarked skills keep their existing behavior. See the English collaboration, messaging and
+usage examples in `server/internal/extmgr/skillrules/testdata/`.
+
+The manager checks the effective contribution, command ownership or live tool offer on each prepare.
+Data-directory skills and memory sources cannot contribute these excerpts. The assistant separately checks
+the directory's authorization, including connector sign-in where required. The node verifies the installed
+extension, full skill digest and exact source in both runtime trees. A missing copy or a personal override
+suppresses the excerpt. A directory can receive up to 8 KiB including attribution, in skill order.
+These instructions confer no authority. Calls still pass the existing policy and confirmation checks.
+
 ### Assistant tools (`mcp_tools`, #13401)
 
 A package declares the tools its program serves to the assistant in `contributes.mcp_tools` (extension point version 1; the program must speak the extension protocol). Each item is one tool the model may call, using the same shape as a built-in module's `modapi.Info` `mcp_tools` slot. The manifest is checked while it is parsed and the tools are shown and agreed to on the install page (see "Consent at install" below). Read tools are offered to main-space assistant conversations and allowed coding Agents and called through `mcp_tools.call` (see "Serving the read tools" below); write tools are offered to main-space assistant conversations only and every use asks the owner through a card before the one-shot `mcp_tools.do` (see "Serving the write tools" below).

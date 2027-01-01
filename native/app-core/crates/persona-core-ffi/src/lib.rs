@@ -609,6 +609,26 @@ unsafe fn replay_json(
     .unwrap_or_else(PersonaCoreBytes::empty)
 }
 
+/// Classifies a literal host without resolving or opening it.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(all(feature = "link-routing", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_link_routing(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::link_routing::project_json) }
+}
+
+/// Picks a localization key, never grants a permission.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_permission_title(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::permission_title::project_json) }
+}
+
 /// Replays one display operation. Even an empty label is JSON, not the failure sentinel.
 ///
 /// # Safety

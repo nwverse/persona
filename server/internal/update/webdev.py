@@ -78,6 +78,9 @@ PROGRESS_INTERVAL = 0.75
 # the two independent web processes from exhausting a workstation that also runs agents.
 BUILD_TARGET_WORKERS = 2
 NODE_HEAP_LIMIT_MB = 6144
+# The TypeScript and Vite steps each peak around 4-5 GiB RSS, so low-memory hosts serialize them and
+# defer Go targets until the Web build finishes. Unknown memory uses the conservative policy.
+WEB_OVERLAP_MIN_MEMORY_GB = 24
 # internal/hub embeds the generated web dist, while internal/runtimepkg embeds generated runtime
 # packages. persona-node and persona-manager never import internal/hub, so they can start as soon as
 # runtime generation finishes, overlapping the web build. personad and persona-hub wait for web assets.
@@ -574,6 +577,11 @@ def physical_memory_bytes():
     return None
 
 
+def web_build_overlaps():
+    memory = physical_memory_bytes()
+    return memory is not None and memory >= WEB_OVERLAP_MIN_MEMORY_GB * (1024 ** 3)
+
+
 def target_worker_count():
     # Two target workers is the intended ceiling; small CPUs or memory leave headroom for the hub and agents.
     cores = os.cpu_count() or 1
@@ -592,7 +600,7 @@ def go_package_jobs(workers):
 
 class TargetBuildPool:
     def __init__(self, targets, server, env, tags, ldflags, request, root, artifacts,
-                 progress, workers, package_jobs, processes):
+                 progress, workers, package_jobs, processes, overlap_web_go=True):
         self.targets = targets
         self.server = server
         self.env = env
@@ -605,6 +613,7 @@ class TargetBuildPool:
         self.workers = workers
         self.package_jobs = package_jobs
         self.processes = processes
+        self.overlap_web_go = overlap_web_go
         self.runtime_ready = threading.Event()
         self.web_ready = threading.Event()
         self.failed = threading.Event()
@@ -658,6 +667,10 @@ class TargetBuildPool:
 
     def _worker(self):
         try:
+            if not self.overlap_web_go:
+                while not self.web_ready.wait(0.1):
+                    if self.failed.is_set():
+                        return
             self._drain(self._early, wait_runtime=True)
             while not self.web_ready.wait(0.1):
                 if self.failed.is_set():
@@ -761,7 +774,7 @@ class TargetBuildPool:
             thread.join(timeout=30)
 
 
-def run_web_build(web, web_env, processes, pool):
+def run_web_build(web, web_env, processes, pool, *, parallel):
     errors = []
 
     def run_step(label, argv):
@@ -771,29 +784,37 @@ def run_web_build(web, web_env, processes, pool):
             errors.append(exc)
             pool.fail(exc)
 
-    def check_failed():
-        if pool.failed.is_set():
-            raise Cancelled()
+    def raise_if_failed():
+        if pool.error is not None:
+            raise pool.error
+        if errors:
+            raise errors[0]
 
-    typecheck = threading.Thread(target=lambda: run_step(
-        "web_typecheck", ["node", "scripts/typecheck.mjs", "--src-only"]), daemon=True)
-
-    def web_main():
+    def run_pake_and_vite():
         run_step("web_pake", ["npm", "run", "pake:build"])
-        check_failed()
+        raise_if_failed()
         run_step("web_vite", ["node", "scripts/heap.mjs", "vite", "build",
                               "--mode", "development-update"])
 
-    main_build = threading.Thread(target=web_main, daemon=True)
-    typecheck.start()
-    main_build.start()
-    typecheck.join()
-    main_build.join()
-    if pool.error is not None:
-        raise pool.error
-    if errors:
-        raise errors[0]
+    if parallel:
+        typecheck = threading.Thread(target=lambda: run_step(
+            "web_typecheck", ["node", "scripts/typecheck.mjs", "--src-only"]), daemon=True)
+        main_build = threading.Thread(target=run_pake_and_vite, daemon=True)
+        typecheck.start()
+        main_build.start()
+        typecheck.join()
+        main_build.join()
+        raise_if_failed()
+    else:
+        run_step("web_pake", ["npm", "run", "pake:build"])
+        raise_if_failed()
+        run_step("web_typecheck", ["node", "scripts/typecheck.mjs", "--src-only"])
+        raise_if_failed()
+        run_step("web_vite", ["node", "scripts/heap.mjs", "vite", "build",
+                              "--mode", "development-update"])
+        raise_if_failed()
     run_step("web_subapps", ["node", "scripts/build-subapps.mjs"])
+    raise_if_failed()
 
 
 def digest(path, on_read=None):
@@ -1073,10 +1094,11 @@ def build_artifacts(request, progress):
                 "files": {}, "programs": {}, "nodes": {"persona-node": {}}}
 
     processes = ProcessRegistry()
+    web_overlap = web_build_overlaps()
     workers = target_worker_count()
     package_jobs = go_package_jobs(workers)
     pool = TargetBuildPool(targets, server, env, tags, flags, request, root, artifacts,
-                           progress, workers, package_jobs, processes)
+                           progress, workers, package_jobs, processes, web_overlap)
     pool.start()
 
     runtime_error = []
@@ -1102,7 +1124,7 @@ def build_artifacts(request, progress):
         web_env = web_build_environment(privacy_env, web)
         progress.step("web_build")
         with timed("web_build"):
-            run_web_build(web, web_env, processes, pool)
+            run_web_build(web, web_env, processes, pool, parallel=web_overlap)
 
         with timed("runtime_packages"):
             progress.step("runtime_packages")

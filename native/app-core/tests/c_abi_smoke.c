@@ -2115,6 +2115,69 @@ static void reject_swapped_names(const char *domain, const char *suite, const JV
     jfree(swapped);
 }
 
+/* Both policies return the fixture's exact JSON, including a bare class string or an empty title key. */
+static void check_link_and_title(const char *fixtures, const char *manifest_path) {
+    static const struct {
+        const char *domain, *file;
+        size_t count;
+        Projection project;
+    } suites[] = {
+        {"link-routing", "url-classification.json", 50, persona_core_project_link_routing},
+        {"permission-title", "cases.json", 16, persona_core_project_permission_title},
+    };
+    JValue *manifest = load_json(manifest_path);
+    if (!manifest || manifest->kind != J_OBJECT || jcount(manifest) != 2) {
+        fail("link and title", "manifest", "expected two suites");
+        jfree(manifest);
+        return;
+    }
+    for (size_t s = 0; s < sizeof(suites) / sizeof(suites[0]); ++s) {
+        const char *domain = suites[s].domain;
+        Projection project = suites[s].project;
+        const int link = project == persona_core_project_link_routing;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s/%s", fixtures, domain, suites[s].file);
+        JValue *doc = load_json(path);
+        const JValue *cases = jget(doc, "cases"), *names = jget(manifest, domain);
+        long version = 0;
+        if (!jint(jget(doc, "version"), &version) || version != 1 ||
+            !ordered_manifest_matches(cases, names, suites[s].count)) {
+            fail(domain, "manifest", "version, names or order differ");
+            jfree(doc);
+            continue;
+        }
+        reject_swapped_names(domain, suites[s].file, cases, names);
+        size_t matched = 0;
+        for (size_t i = 0; i < suites[s].count; ++i) {
+            const JValue *row = jat(cases, i), *expected = jget(row, "expected");
+            const char *name = jstr(jat(names, i));
+            JValue *request = link ? jnew(J_OBJECT) : jclone(jget(row, "input"));
+            if (link && !jset(request, "url", jclone(jget(row, "url")))) fail(domain, name, "missing URL");
+            JValue *actual = project_case(project, request);
+            if (!actual || !jstr(link ? expected : jget(expected, "key")) || !jequal(actual, expected)) {
+                fail(domain, name, "complete result differs");
+            } else {
+                ++matched;
+                JValue *wrong = link ? jstring("wrong") : jclone(expected);
+                if (!wrong || (!link && !jset(wrong, "key", jstring("wrong"))) || jequal(actual, wrong))
+                    fail(domain, name, "wrong classification or title not detected");
+                jfree(wrong);
+            }
+            jfree(actual);
+            jfree(request);
+        }
+        expect_empty(project, domain, "invalid_utf8", "\xff");
+        expect_empty(project, domain, "invalid_json", "not JSON");
+        expect_empty(project, domain, "positional", link ? "[\"\"]" : "[\"\",\"\"]");
+        expect_empty(project, domain, "bad_field", link ? "{}" : "{\"command\":false}");
+        expect_empty(project, domain, "injected_result", link ? "{\"url\":\"\",\"expected\":\"public\"}" : "{\"key\":\"\"}");
+        if (matched != suites[s].count) fail(domain, suites[s].file, "incomplete replay");
+        printf("c-abi: %s %zu/%zu complete results; swapped manifest rejected\n", domain, matched, suites[s].count);
+        jfree(doc);
+    }
+    jfree(manifest);
+}
+
 static void check_owner_paths(const char *fixtures) {
     const char *domain = "deep-links/owner-paths";
     char path[4096];
@@ -3185,11 +3248,11 @@ static void check_storage(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 13) {
+    if (argc != 14) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
-                        "<background fold manifest>\n");
+                        "<background fold manifest> <link and title manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -3207,6 +3270,7 @@ int main(int argc, char **argv) {
         "side-fold/cases.json",
         "card-actions/cases.json", "card-actions/leader-and-review.json",
         "background-fold/cases.json",
+        "link-routing/url-classification.json", "permission-title/cases.json",
         "model-names/names.json", "file-kinds/kinds.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
@@ -3240,6 +3304,8 @@ int main(int argc, char **argv) {
     check_owner_paths(argv[1]);
     check_card_actions(argv[1], argv[11]);
     check_background_fold(argv[1], argv[12]);
+    check_link_and_title(argv[1], argv[13]);
+
     check_model_names(argv[1]);
     check_file_kinds(argv[1]);
     check_stream(argv[1]);
@@ -3260,6 +3326,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, sidebar-chats 39, fold changes 13, fold sources 11, deep-links 28+4+78+12, side-fold 15, card-actions 33+4, background-fold 20, model-names 164, file-kinds 426, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, sidebar-chats 39, fold changes 13, fold sources 11, deep-links 28+4+78+12, side-fold 15, card-actions 33+4, background-fold 20, link-routing 50, permission-title 16, model-names 164, file-kinds 426, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }
