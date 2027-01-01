@@ -25,7 +25,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
-	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -515,9 +514,6 @@ func (c *Component) kbKick() {
 	default:
 	}
 }
-
-// ModuleSwitch reports the module switch wired into the knowledge base at construction.
-func (c *Component) ModuleSwitch() moduleswitch.Set { return c.moduleSwitch }
 
 // Connected: the assistant is connected to the hub now (true for a hub that cannot tell, the unit tests' fake).
 func (c *Component) Connected() bool {

@@ -61,7 +61,13 @@ func (h knowledgeHost) SavedProfile(ctx context.Context) (knowledge.SavedProfile
 }
 
 func (h knowledgeHost) RecordingRetention() knowledge.RecordingRetentionView {
-	return knowledge.NewRecordingRetentionView(h.s.recordingTextDaysNow(), h.s.recordingAudioDaysNow(), h.s.minutesDaysNow())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	v, ok := h.s.settingsLastGood(ctx)
+	if !ok {
+		return knowledge.NewRecordingRetentionView(0, kb.DefaultRecordingDays, 0)
+	}
+	return knowledge.NewRecordingRetentionView(recordingTextDaysOf(v), recordingAudioDaysOf(v), minutesDaysSetting(v))
 }
 
 func (h knowledgeHost) PurposeModel(id string) *ai.Client { return h.s.models().PurposeModel(id) }
