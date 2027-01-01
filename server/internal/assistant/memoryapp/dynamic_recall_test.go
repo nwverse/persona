@@ -65,6 +65,28 @@ func makeDynamicFixtureEntries(t *testing.T) []memoryapp.Entry {
 	return []memoryapp.Entry{sceneEntry, entityEntry, bodyEntry}
 }
 
+func TestLeaderProjectEntriesRecordsRenderedBytes(t *testing.T) {
+	entry, ok, _ := memoryapp.FromWire(wire.MemoryEntry{
+		ID: "leader-project", Text: "qa: leader project rule", Subjects: []string{"ops-core"}, Status: "active", Rank: 900,
+	})
+	if !ok {
+		t.Fatal("expected valid project entry")
+	}
+	entry = entry.AtSource("ext-leader", true, false)
+	norm := func(s string) string { return strings.ToLower(strings.Join(strings.Fields(s), " ")) }
+	_, delivered, rendered := memoryapp.LeaderProjectEntries(
+		"ops-core", "Ops Core", "en", 1536, nil, []memoryapp.Entry{entry}, memrecall.NewTurnDedup(), norm, nil,
+	)
+	if len(delivered) != 1 {
+		t.Fatalf("delivered = %+v, want one project entry", delivered)
+	}
+	id := memoryapp.ExtensionEntryIDPrefix + "leader-project"
+	want := len(memoryapp.FactLine(entry.PromptText("en")))
+	if rendered[id] != want || want == 0 {
+		t.Fatalf("rendered bytes = %d, want %d", rendered[id], want)
+	}
+}
+
 func TestSceneDynamicWithRecallNoLegacyBackfill(t *testing.T) {
 	norm := func(s string) string { return strings.ToLower(strings.Join(strings.Fields(s), " ")) }
 	noTail := func(memoryapp.Entry) string { return "" }

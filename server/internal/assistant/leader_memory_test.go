@@ -122,12 +122,12 @@ func TestLeaderProjectProvenanceTailAndWholeLineBudget(t *testing.T) {
 		s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "qa-tail", Text: text, Subjects: []string{"天气-app"}, Status: "active", Where: where}}}})}
 	}
 	setEntry("qa leader rule")
-	_, entries, rendered := s.leaderProjectMemoryEntriesWith(ctx, "server", "conv_lead", nil)
-	if len(entries) != 1 || !strings.Contains(entries[0].Text, "qa leader rule") || !strings.Contains(entries[0].Text, "QA Origin") || rendered[memoryExtensionIDPrefix+"qa-tail"] != len(entries[0].Text) {
-		t.Fatalf("leader provenance tail, bytes, or entries missing: %+v %+v", entries, rendered)
+	_, entries := s.leaderProjectMemoryEntriesWith(ctx, "server", "conv_lead", nil)
+	if len(entries) != 1 || !strings.Contains(entries[0].Text, "qa leader rule") || !strings.Contains(entries[0].Text, "QA Origin") {
+		t.Fatalf("leader provenance tail missing: %+v", entries)
 	}
 	setEntry(strings.Repeat("x", 1520))
-	_, entries, _ = s.leaderProjectMemoryEntriesWith(ctx, "server", "conv_lead", dedup)
+	_, entries = s.leaderProjectMemoryEntriesWith(ctx, "server", "conv_lead", dedup)
 	if len(entries) != 0 || dedup.Has(memoryExtensionIDPrefix+"qa-tail", normalizeMemoryLine(strings.Repeat("x", 1520))) {
 		t.Fatalf("over-budget leader line was clipped, carried, or recorded: %+v", entries)
 	}
