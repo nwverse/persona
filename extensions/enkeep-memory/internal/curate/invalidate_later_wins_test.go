@@ -120,7 +120,7 @@ func TestSupersedeDispatchedOwnerDateUsesUnifiedResolution(t *testing.T) {
 				if !b.Live() || a.Live() {
 					t.Fatalf("owner date should keep B live: a=%+v b=%+v", a, b)
 				}
-			} else if a.Live() || !b.Live() {
+			} else if !a.Live() || b.Live() {
 				t.Fatalf("scheduled row must not change all-evidence winner: a=%+v b=%+v", a, b)
 			}
 		})
