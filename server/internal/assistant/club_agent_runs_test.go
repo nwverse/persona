@@ -127,15 +127,6 @@ func clubCallTool(t *testing.T, s *Service, name string, args map[string]any) pr
 	return s.mcpCall(context.Background(), "server", "conv1", name, raw, true)
 }
 
-func clubResultText(r proto.ToolResult) string {
-	var b strings.Builder
-	for _, c := range r.Content {
-		b.WriteString(c.Text)
-		b.WriteString("\n")
-	}
-	return b.String()
-}
-
 func supervised(t *testing.T, s *Service, id string) {
 	t.Helper()
 	if cur := todoNow(s, id); cur.Supervision == nil || cur.Supervision.Supervisor == "" {
@@ -146,8 +137,6 @@ func supervised(t *testing.T, s *Service, id string) {
 }
 
 func clubHasKind(s *Service, id, kind string) bool { return slices.Contains(pendingKinds(s, id), kind) }
-
-func pendingCount(s *Service, id string) int { return len(pendingKinds(s, id)) }
 
 // The whole loop: a start opens and follows a to-do, the Agent works (running), stops on a confirmation (waiting wakes
 // the supervisor once), goes on after it, and its reply finishes the run (done asks for review), each wake once.
@@ -167,11 +156,11 @@ func TestClubAgentStartFollowsATodoAndWakesSupervision(t *testing.T) {
 	if !ok || todo.Title != "Port the parser to Go" || todo.ExternalRun.Status != assistantwire.TodoExternalRunStatusRunning {
 		t.Fatalf("followed to-do = %+v (%v)", todo, ok)
 	}
-	if text := clubResultText(res); !strings.Contains(text, todo.ID) || !strings.Contains(text, "club_agent_read") {
+	if text := res.Content[len(res.Content)-1].Text; !strings.Contains(text, todo.ID) || !strings.Contains(text, "club_agent_read") {
 		t.Fatalf("the result does not name the to-do: %s", text)
 	}
 	supervised(t, s, todo.ID)
-	base := pendingCount(s, todo.ID)
+	base := len(pendingKinds(s, todo.ID))
 
 	// Still working: the owner's message is the latest.
 	stretch := todoNow(s, todo.ID).ExternalRun.UpdatedAt
@@ -188,13 +177,13 @@ func TestClubAgentStartFollowsATodoAndWakesSupervision(t *testing.T) {
 	if waiting.ExternalRun.Status != assistantwire.TodoExternalRunStatusWaiting || !clubHasKind(s, todo.ID, supervisequeue.SigIdle) {
 		t.Fatalf("waiting: run=%+v pending=%v", waiting.ExternalRun, pendingKinds(s, todo.ID))
 	}
-	afterWait := pendingCount(s, todo.ID)
+	afterWait := len(pendingKinds(s, todo.ID))
 	if afterWait != base+1 {
 		t.Fatalf("waiting woke %d times: %v", afterWait-base, pendingKinds(s, todo.ID))
 	}
 	s.pollClubAgentRuns(ctx, time.Now())
 	s.pollClubAgentRuns(ctx, time.Now())
-	if pendingCount(s, todo.ID) != afterWait {
+	if len(pendingKinds(s, todo.ID)) != afterWait {
 		t.Fatalf("a repeated read woke again: %v", pendingKinds(s, todo.ID))
 	}
 
@@ -219,10 +208,10 @@ func TestClubAgentStartFollowsATodoAndWakesSupervision(t *testing.T) {
 		done.Supervision.State != todobook.ReviewPending || !clubHasKind(s, todo.ID, supervisequeue.SigReview) {
 		t.Fatalf("done: run=%+v ledger=%+v pending=%v", done.ExternalRun, done.Supervision, pendingKinds(s, todo.ID))
 	}
-	reviews := pendingCount(s, todo.ID)
+	reviews := len(pendingKinds(s, todo.ID))
 	reads := len(ext.argsOf(clubAgentReadTool))
 	s.pollClubAgentRuns(ctx, time.Now())
-	if pendingCount(s, todo.ID) != reviews || len(ext.argsOf(clubAgentReadTool)) != reads {
+	if len(pendingKinds(s, todo.ID)) != reviews || len(ext.argsOf(clubAgentReadTool)) != reads {
 		t.Fatalf("a finished run was read or woke again: reads %d→%d, pending %v", reads, len(ext.argsOf(clubAgentReadTool)), pendingKinds(s, todo.ID))
 	}
 }
@@ -238,8 +227,7 @@ func TestClubAgentSendLinksTheNamedTodoAndRestarts(t *testing.T) {
 	todo, _ := todoByTitle(s, "Review the parser")
 	supervised(t, s, todo.ID)
 
-	res := clubCallTool(t, s, clubAgentSendTool, map[string]any{"session_key": clubTestKey, "text": "Review it", "todo_id": todo.ID})
-	if res.IsError {
+	if res := clubCallTool(t, s, clubAgentSendTool, map[string]any{"session_key": clubTestKey, "text": "Review it", "todo_id": todo.ID}); res.IsError {
 		t.Fatalf("send: %+v", res)
 	}
 	var forwarded map[string]any
@@ -262,8 +250,7 @@ func TestClubAgentSendLinksTheNamedTodoAndRestarts(t *testing.T) {
 		t.Fatal(err)
 	}
 	clubCallTool(t, s, clubAgentSendTool, map[string]any{"session_key": clubTestKey, "text": "Also check errors"})
-	again := todoNow(s, todo.ID)
-	if again.ExternalRun == nil || again.ExternalRun.Status != assistantwire.TodoExternalRunStatusRunning || !again.ExternalRun.UpdatedAt.After(stretch) {
+	if again := todoNow(s, todo.ID); again.ExternalRun == nil || again.ExternalRun.Status != assistantwire.TodoExternalRunStatusRunning || !again.ExternalRun.UpdatedAt.After(stretch) {
 		t.Fatalf("a new stretch did not start: %+v", again.ExternalRun)
 	}
 	// The old answer is still the latest message, from before this stretch: not the new reply.
@@ -350,11 +337,7 @@ func TestClubAgentAsyncAnswerAfterAcknowledgementWakesAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.supervise.mu.Lock()
-	for k := range s.supervise.pending {
-		if strings.HasPrefix(k, todo.ID+"|") {
-			delete(s.supervise.pending, k)
-		}
-	}
+	clear(s.supervise.pending)
 	s.supervise.mu.Unlock()
 
 	answer := clubMsg{Role: "assistant", At: stretch.Add(3 * time.Hour).Format(time.RFC3339), Text: "方案已完成：plan.md。"} // i18n-ignore
@@ -365,5 +348,22 @@ func TestClubAgentAsyncAnswerAfterAcknowledgementWakesAgain(t *testing.T) {
 	if done.ExternalRun.Status != assistantwire.TodoExternalRunStatusDone || done.ExternalRun.Summary != answer.Text ||
 		done.Supervision.State != todobook.ReviewPending || !clubHasKind(s, todo.ID, supervisequeue.SigReview) {
 		t.Fatalf("the late answer: run=%+v ledger=%+v pending=%v", done.ExternalRun, done.Supervision, pendingKinds(s, todo.ID))
+	}
+}
+
+// A reply over the external-run contract's 1000 bytes, or with control characters (a terminal's escapes), is fitted to
+// it, not refused: the run finishes and its supervisor is woken, with no summary when nothing readable is left.
+func TestClubAgentUnfitReplyStillFinishesTheRun(t *testing.T) {
+	for reply, want := range map[string]string{strings.Repeat("😀", 300): strings.Repeat("😀", 250), "\x1b[31mFAIL\x1b[0m x\x07": "[31mFAIL [0m x", "\x1b\x00\x07\x7f": ""} {
+		s, ext := clubService(t)
+		clubCallTool(t, s, clubAgentStartTool, map[string]any{"account_id": "acc_1", "text": "Port the parser"})
+		todo, _ := s.todos.clubRun(clubTestKey)
+		supervised(t, s, todo.ID)
+		ext.setRead(clubRead("done", clubMsg{Role: "assistant", At: time.Now().Format(time.RFC3339), Text: reply}))
+		s.pollClubAgentRuns(context.Background(), time.Now())
+		if got := todoNow(s, todo.ID); got.ExternalRun.Status != assistantwire.TodoExternalRunStatusDone || got.ExternalRun.Summary != want ||
+			got.Supervision.State != todobook.ReviewPending || !clubHasKind(s, todo.ID, supervisequeue.SigReview) {
+			t.Errorf("reply %.20q: run=%+v review=%q pending=%v", reply, got.ExternalRun, got.Supervision.State, pendingKinds(s, todo.ID))
+		}
 	}
 }
