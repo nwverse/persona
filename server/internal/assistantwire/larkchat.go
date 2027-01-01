@@ -48,30 +48,56 @@ type ChatThread struct {
 	ChatRoots []ChannelAnchor `json:"chat_roots,omitempty"`
 }
 
-// TopicBindingForSession returns the most recent group-topic key bound to exactly this persona conversation.
-// A deterministic key tie-break keeps root-message and topic-id aliases of one binding on a stable route.
-func TopicBindingForSession(sessions map[string]*ChatThread, machine, session string) (chatID, threadID string, ok bool) {
+// TopicBindingForSession returns the group-topic key bound to exactly this persona conversation. Entries older than
+// keep (a zero At is undated legacy state) are expired. A root message alias (om_…) and the real topic key (omt_…) of
+// one binding share a chat and resolve to the canonical topic key. One conversation bound to several group chats or
+// several distinct topics is ambiguous and fails closed instead of silently choosing a destination.
+func TopicBindingForSession(sessions map[string]*ChatThread, machine, session string, now time.Time, keep time.Duration) (chatID, threadID string, ok bool) {
 	if machine == "" || session == "" {
 		return "", "", false
 	}
-	best, bestAt := "", time.Time{}
+	type binding struct{ chat, thread string }
+	byChat := map[string][]binding{}
 	for key, t := range sessions {
 		if t == nil || t.Target.Kind != ChatPersona || t.Target.MachineID != machine || t.Target.SessionID != session {
 			continue
 		}
-		chat, thread, found := strings.Cut(key, "/")
-		if !found || chat == "" || thread == "" {
+		if !t.At.IsZero() && now.Sub(t.At) > keep {
 			continue
 		}
-		if best == "" || t.At.After(bestAt) || t.At.Equal(bestAt) && key < best {
-			best, bestAt = key, t.At
+		chat, thread, found := strings.Cut(key, "/")
+		if !found || chat == "" || thread == "" || strings.Contains(thread, "/") ||
+			strings.HasPrefix(chat, "v2:") ||
+			chat != strings.TrimSpace(chat) || thread != strings.TrimSpace(thread) {
+			continue
+		}
+		byChat[chat] = append(byChat[chat], binding{chat: chat, thread: thread})
+	}
+	if len(byChat) != 1 {
+		return "", "", false // no binding, or the conversation is bound to more than one group chat
+	}
+	var keys []binding
+	for _, list := range byChat {
+		keys = list
+	}
+	var canonical, roots []binding
+	for _, b := range keys {
+		if strings.HasPrefix(b.thread, "om_") {
+			roots = append(roots, b)
+		} else {
+			canonical = append(canonical, b)
 		}
 	}
-	if best == "" {
-		return "", "", false
+	switch {
+	case len(canonical) == 1:
+		return canonical[0].chat, canonical[0].thread, true // the real topic key wins over root-message aliases
+	case len(canonical) > 1:
+		return "", "", false // several distinct topics in the same chat
+	case len(roots) == 1:
+		return roots[0].chat, roots[0].thread, true // legacy state with only a root-message key
+	default:
+		return "", "", false // several root aliases without a canonical topic: ambiguous
 	}
-	chatID, threadID, _ = strings.Cut(best, "/")
-	return chatID, threadID, true
 }
 
 // ChatResolved is a target as it is now: the machine and conversation, and what to call it. IsNew: no conversation

@@ -83,6 +83,17 @@ type LarkMirrorTurn struct {
 	Asked, Question, Answer, Turn string
 }
 
+// MirrorDedupInput is the byte input of the native mirror's application-level dedup uuid. The DM input (no thread
+// IDs) stays byte-identical to the historical key; a group/topic destination is appended so a DM and two topics for
+// the same turn cannot be silently deduplicated into one Feishu post.
+func MirrorDedupInput(to LarkMirror, turn LarkMirrorTurn) string {
+	input := to.MachineID + "\x00" + to.SessionID + "\x00" + turn.Turn + "\x00" + turn.Asked + "\x00" + turn.Answer
+	if to.ThreadChatID != "" || to.ThreadID != "" {
+		input += "\x00" + string(to.ThreadChatID) + "\x00" + string(to.ThreadID)
+	}
+	return input
+}
+
 // LarkAgentDone is the visible content and reply title of a finished Agent notice cleared by Core.
 type LarkAgentDone struct {
 	Head, Text, Place, Secondary, ThreadTitle string

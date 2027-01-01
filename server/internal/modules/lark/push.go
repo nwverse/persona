@@ -204,8 +204,8 @@ func (l *Layer) Mirror(ctx context.Context, to assistantwire.LarkMirror, lang i1
 	}
 	cards := answerCardsWithImages(ctx, lang, s.linkNamer(ctx), turn.Answer, false, nil, foot, nil, nil, s.answerImageResolver(nil))
 	s.finishMirrorCards(ctx, cards, to.SessionRef, strings.TrimSpace(oneLine(to.Label)), turn.Answer)
-	// Two turns that asked and answered alike still need independent keys.
-	sum := sha256.Sum256([]byte(to.MachineID + "\x00" + to.SessionID + "\x00" + turn.Turn + "\x00" + turn.Asked + "\x00" + turn.Answer))
+	// Two turns that asked and answered alike still need independent keys; the destination is part of the input.
+	sum := sha256.Sum256([]byte(assistantwire.MirrorDedupInput(to, turn)))
 	s.postMirror(ctx, mirrorSend{to: to, lang: lang, cards: cards, key: "m" + hex.EncodeToString(sum[:8])}, 0)
 }
 

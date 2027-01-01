@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -107,22 +108,45 @@ type TopicBindingSource interface {
 	TopicBindingForSession(ctx context.Context, machine, session string) (chatID, threadID string, ok bool)
 }
 
+// topicStatusSource reports the live group authorization snapshot (the module's cached Feishu status).
+type topicStatusSource interface {
+	StatusKept(ctx context.Context) (assistantwire.FeishuStatus, error)
+}
+
 type topicAnchorPort interface {
 	TopicAnchor(ctx context.Context, chatID, threadID string) string
 }
 
 // SpaceTopicForSession is the only gate that turns a background turn into an explicit topic destination: a non-main
-// conversation without a scheduled task, with space provenance and an exact persona-conversation route. Scheduled
-// deliveries keep their separate existing path, and a missing/empty route never authorizes a DM fallback.
+// conversation without a scheduled task, with space provenance, an exact persona-conversation route, and a target
+// group that is currently bound to that same space. Scheduled deliveries keep their separate existing path, and a
+// missing/empty route or a group rebound to another space never authorizes a DM fallback.
 func SpaceTopicForSession(ctx context.Context, source TopicBindingSource, machine, session, task string, main bool, sess proto.Session) (chatID, threadID string, ok bool) {
-	if main || task != "" || spacework.SpaceOf(sess) == "" || source == nil {
+	space := spacework.SpaceOf(sess)
+	if main || task != "" || space == "" || source == nil {
 		return "", "", false
 	}
 	if sess.MachineID != "" {
 		machine = sess.MachineID
 	}
 	chatID, threadID, bound := source.TopicBindingForSession(ctx, machine, session)
-	return chatID, threadID, bound && chatID != "" && threadID != ""
+	if !bound || chatID == "" || threadID == "" {
+		return "", "", false
+	}
+	statusSource, hasStatus := source.(topicStatusSource)
+	if !hasStatus {
+		return "", "", false
+	}
+	st, err := statusSource.StatusKept(ctx)
+	if err != nil {
+		return "", "", false
+	}
+	// The group must still be opted in to this conversation's space; a group unbound or rebound to another space
+	// keeps its old TopicSessions entry but must not receive this space's background result.
+	if strings.TrimSpace(st.TopicSpaces[chatID]) != space {
+		return "", "", false
+	}
+	return chatID, threadID, true
 }
 
 // MirrorChecked sends a finished turn to the plugin channels whose sync/push feature is on, unless a push already
@@ -134,6 +158,21 @@ func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, q
 	parent := ctx // each channel's send gets its own time from the fan-out parent
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	// No plugin push channel: skip every session, privacy and topic lookup on the hot path.
+	channels := p.TextChannels(ctx)
+	hasPushChannel := false
+	feishuPlugin := false
+	for _, v := range channels {
+		if v.Capabilities.Push {
+			hasPushChannel = true
+		}
+		if v.ID == channel.Feishu && v.Source == channel.SourcePlugin {
+			feishuPlugin = true
+		}
+	}
+	if !hasPushChannel {
+		return
+	}
 	main := p.IsMainOn(ctx, machine, session)
 	task, group := p.TaskOfConversation(ctx, machine, session)
 	if !quietCleared && p.QuietTaskTurn(ctx, machine, session) {
@@ -147,7 +186,12 @@ func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, q
 		return
 	}
 
+	// A plugin-owned Feishu channel owns its own routes and authorization; the built-in bots.feishu.state it
+	// reverse-looks-up is dormant. Never let that stale state bypass the global switches or WokeByTask.
 	binder, _ := p.(TopicBindingSource)
+	if feishuPlugin {
+		binder = nil
+	}
 	topicChat, topicThread, spaceTopic := SpaceTopicForSession(ctx, binder, machine, session, task, main, sess)
 	topicReply := ""
 	if spaceTopic {
@@ -166,7 +210,6 @@ func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, q
 		return // only an exact space-topic binding releases a background-held turn
 	}
 
-	channels := p.TextChannels(ctx)
 	eligible := false
 	for _, v := range channels {
 		if v.Capabilities.Push && (spaceTopic && v.ID == channel.Feishu || FeatureOn(v, channel.FeatureSync) || FeatureOn(v, channel.FeaturePushes)) {

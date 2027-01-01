@@ -138,3 +138,24 @@ func TestTopicBindingForSessionMatchesOnlyExactPersonaConversation(t *testing.T)
 		}
 	}
 }
+
+// Bindings older than the retention window are ignored at reverse lookup even when the state was loaded once and
+// no prune/save has run since.
+func TestTopicBindingForSessionExpiresStaleBindings(t *testing.T) {
+	s := newTestService(t, newFakeHub())
+	now := time.Unix(10_000_000, 0)
+	s.ch().now = func() time.Time { return now }
+	ctx := t.Context()
+	c := s.chat()
+	target := botTarget{Kind: targetPersona, MachineID: "server", SessionID: "space-1"}
+	c.rememberTopicSession(ctx, "oc_old", "omt_old", target, "Old")
+
+	now = now.Add(botThreadsKeepFor + time.Hour)
+	s.ch().now = func() time.Time { return now }
+	c.rememberTopicSession(ctx, "oc_new", "omt_new", target, "New")
+
+	chat, thread, ok := s.layer.TopicBindingForSession(ctx, "server", "space-1")
+	if !ok || chat != "oc_new" || thread != "omt_new" {
+		t.Fatalf("expired binding returned %q/%q, %v; want oc_new/omt_new", chat, thread, ok)
+	}
+}

@@ -772,7 +772,7 @@ func (l *Layer) TopicBindingForSession(ctx context.Context, machine, session str
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	c.loadBotLocked(ctx)
-	return assistantwire.TopicBindingForSession(b.st.TopicSessions, machine, session)
+	return assistantwire.TopicBindingForSession(b.st.TopicSessions, machine, session, b.clock().UTC(), botThreadsKeepFor)
 }
 
 // chatBook is the chat's records as the core reads and writes them (assistantwire.ChatBook), under b.mu.
