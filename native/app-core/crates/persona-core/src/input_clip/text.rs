@@ -10,7 +10,7 @@ pub(super) struct JsonText {
 }
 
 impl Encoding {
-    pub fn quote(self, s: &str) -> String {
+    pub(super) fn quote(self, s: &str) -> String {
         let quoted = serde_json::to_string(s).expect("JSON string");
         if self == Self::Go && quoted.contains(['\u{2028}', '\u{2029}']) {
             quoted.replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029")
@@ -19,14 +19,14 @@ impl Encoding {
         }
     }
 
-    pub fn text(self, decoded: String) -> JsonText {
+    pub(super) fn text(self, decoded: String) -> JsonText {
         JsonText {
             quoted: self.quote(&decoded),
             decoded,
         }
     }
 
-    pub fn read_text(self, token: &str) -> Option<JsonText> {
+    pub(super) fn read_text(self, token: &str) -> Option<JsonText> {
         if let Ok(s) = serde_json::from_str(token) {
             return Some(self.text(s));
         }
