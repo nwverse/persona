@@ -94,3 +94,62 @@ func TestConcurrentDiskPhasesHaveIndependentClaims(t *testing.T) {
 		t.Fatalf("concurrent phases leaked %d holders", holders(l))
 	}
 }
+
+type observedCancelContext struct {
+	context.Context
+	checked chan struct{}
+	once    sync.Once
+}
+
+func (c *observedCancelContext) Err() error {
+	err := c.Context.Err()
+	c.once.Do(func() { close(c.checked) })
+	return err
+}
+
+func TestAcquireRechecksCancellationAfterLocalContention(t *testing.T) {
+	ctx, l := phaseFixture(t)
+	parent, cancel := context.WithCancel(ctx)
+	defer cancel()
+	observed := &observedCancelContext{Context: parent, checked: make(chan struct{})}
+	l.mu.Lock()
+	result := make(chan error, 1)
+	go func() {
+		h, err := l.TryAcquire(observed)
+		h.Release()
+		result <- err
+	}()
+	<-observed.checked
+	cancel()
+	l.mu.Unlock()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) || holders(l) != 0 {
+			t.Fatalf("canceled acquisition = %v, holders=%d", err, holders(l))
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("canceled acquisition did not finish")
+	}
+}
+
+func TestResumeHonorsCancellationWithAnExistingClaim(t *testing.T) {
+	ctx, l := phaseFixture(t)
+	s, err := l.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.End()
+	parent, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := s.Resume(parent); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Resume(canceled) = %v", err)
+	}
+	// Cancellation must not unlock underneath an admitted writer.
+	if !s.Held() {
+		t.Fatal("Resume released an existing claim before its writer ended")
+	}
+	s.End()
+	if holders(l) != 0 {
+		t.Fatal("ending the canceled writer leaked a claim")
+	}
+}

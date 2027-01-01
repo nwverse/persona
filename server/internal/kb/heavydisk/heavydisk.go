@@ -68,9 +68,16 @@ func (l *Lock) TryAcquire(ctx context.Context) (*Hold, error) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if l.holders == 0 {
 		f, err := tryLock(l.path)
 		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			unlock(f)
 			return nil, err
 		}
 		l.f = f
@@ -141,6 +148,9 @@ func (s *Session) Resume(ctx context.Context) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.h != nil {
 		return nil
 	}
