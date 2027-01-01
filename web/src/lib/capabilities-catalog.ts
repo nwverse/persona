@@ -279,29 +279,14 @@ export function decodeCapabilitiesCatalog(raw: unknown, manager: string): Decode
   if (!rec || !Array.isArray(rec.items)) throw new AssistantScopeUnverified();
   if (rec.categories !== undefined && !Array.isArray(rec.categories)) throw new AssistantScopeUnverified();
   const rawItems = rec.items.map((item) => decodeCapabilityCatalogItem(item, manager));
-  const rawCategories = decodeCategoryMetas(rec.categories);
-  const rawTotal = typeof rec.total === "number" && Number.isSafeInteger(rec.total) && rec.total >= 0
+  const categories = decodeCategoryMetas(rec.categories);
+  const total = typeof rec.total === "number" && Number.isSafeInteger(rec.total) && rec.total >= 0
     ? rec.total
     : rawItems.length;
-  // Rolling-upgrade compatibility: current Hubs already omit uninstalled retired placeholders server-side and keep
-  // server-owned category counts authoritative. Only when an older Hub still includes provider-missing placeholders in
-  // the list do we drop them and subtract their contribution from the Hub's category counts and total.
-  const removed = rawItems.filter(isExtensionProviderMissing);
-  if (removed.length === 0) {
-    return { categories: rawCategories, items: rawItems, total: rawTotal };
-  }
-  const items = rawItems.filter((item) => !isExtensionProviderMissing(item));
-  const removedByCategory = new Map<string, number>();
-  for (const item of removed) {
-    for (const catId of item.categories) {
-      removedByCategory.set(catId, (removedByCategory.get(catId) ?? 0) + 1);
-    }
-  }
-  const categories = rawCategories.map((cat) => {
-    const drop = removedByCategory.get(cat.id) ?? 0;
-    return drop > 0 ? { ...cat, count: Math.max(0, cat.count - drop) } : cat;
-  });
-  return { categories, items, total: Math.max(0, rawTotal - removed.length) };
+  // Rolling-upgrade compatibility: drop settled uninstalled retired placeholders returned by older Hubs
+  // while preserving restart-pending placeholders and keeping server-owned category counts/total untouched.
+  const items = rawItems.filter((item) => !isExtensionProviderMissing(item) || item.module_lifecycle?.restart_required === true);
+  return { categories, items, total };
 }
 
 /** Decodes `GET /api/v1/assistant/capabilities/{kind}/{id}` while verifying manager ownership and target identity. */

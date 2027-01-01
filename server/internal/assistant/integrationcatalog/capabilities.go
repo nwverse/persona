@@ -113,11 +113,6 @@ func NewCapabilities(manager assistantwire.IntegrationManagerID, input Input, mo
 		}
 		rejected := item.ModuleLifecycle != nil && rejectedModules[item.ModuleLifecycle.ModuleID]
 		providerMissing := missingExtensionProvider(item, node)
-		if rejected {
-			// A rejected built-in module is a real load failure, not a missing market provider; keep the
-			// failure reason and the explicit false flag so clients keep it in Needs attention.
-			providerMissing = false
-		}
 		blocker := primaryBlocker(item, node, rejected)
 		if owner, ok := c.programOf[key]; ok && !c.items[owner].ModuleLifecycle.Loaded {
 			blocker = primaryBlocker(c.items[owner], book.nodes[owner], rejected)
@@ -255,12 +250,13 @@ func (c *Capabilities) Catalog() assistantwire.CapabilityCatalog {
 	return assistantwire.CapabilityCatalog{Items: items, Categories: catalogCategories(c.lang, items), Total: len(items)}
 }
 
-// hiddenRetiredPlaceholder reports a catalog-only placeholder for a retired HostTargetExtension module whose
-// standalone extension is not installed. Such a module is not a usable integration and stays out of the list and
-// category counts; the item remains in c.items so direct detail and legacy address routes still resolve. A rejected
-// built-in module is a real failure and stays listed, as does any extension-provided (installed) card.
+// hiddenRetiredPlaceholder reports a settled catalog-only placeholder for a retired HostTargetExtension module
+// whose standalone extension is not installed. Such a module is not a usable integration and stays out of the list
+// and category counts; the item remains in c.items so direct detail and legacy address routes still resolve. A
+// rejected built-in module is a real failure and stays listed, as does a restart-pending placeholder (so the
+// restart badge and action remain reachable) and any extension-provided (installed) card.
 func (c *Capabilities) hiddenRetiredPlaceholder(item assistantwire.CapabilityCatalogItem) bool {
-	if item.ModuleLifecycle == nil {
+	if item.ModuleLifecycle == nil || item.ModuleLifecycle.RestartRequired {
 		return false
 	}
 	key := Resource(assistantwire.IntegrationKind(item.Ref.Kind), assistantwire.IntegrationResourceID(item.Ref.ID))
@@ -274,8 +270,7 @@ func (c *Capabilities) hiddenRetiredPlaceholder(item assistantwire.CapabilityCat
 // recordResolutionAliases registers resolution-only aliases so direct detail and rolling-upgrade routes keep
 // resolving even when a retired placeholder is omitted from Catalog() or its live connector is absent.
 func (c *Capabilities) recordResolutionAliases(key Key, m ModuleState) {
-	item := c.items[key]
-	if c.hiddenRetiredPlaceholder(item) {
+	if node := c.book.nodes[key]; node != nil && node.catalogOnly && node.item.Origin == assistantwire.IntegrationOriginBuiltinExtension {
 		builtinKey := Resource(builtinModuleKind, assistantwire.IntegrationResourceID(m.manifest.ID))
 		if builtinKey != key {
 			c.aliases[builtinKey] = key

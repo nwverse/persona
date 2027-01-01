@@ -193,10 +193,11 @@ it("keeps current-Hub category counts authoritative and strips legacy provider-m
   expect(current.categories[0]!.count).toBe(5);
   expect(current.total).toBe(5);
 
-  // Older Hub includes uninstalled retired placeholders; decoder drops them and subtracts only their counts.
+  // Older Hub includes uninstalled retired placeholders; decoder drops settled ones while preserving
+  // restart-pending placeholders and keeping server-owned category counts/total untouched.
   const legacy = decodeCapabilitiesCatalog({
     categories: [
-      { id: "apps", label: "Apps", order: 0, count: 3 },
+      { id: "apps", label: "Apps", order: 0, count: 4 },
       { id: "data", label: "Data", order: 1, count: 2 },
     ],
     items: [
@@ -221,6 +222,16 @@ it("keeps current-Hub category counts authoritative and strips legacy provider-m
         effective: { usable: false, state: "unavailable", reason_code: "missing_dependency", next_action: "install", provider_missing: true },
       },
       {
+        ref: { manager: "assistant", kind: "extension", id: "recording" },
+        name: "Recording",
+        origin: "builtin_extension",
+        categories: ["apps"],
+        tier: "featured",
+        availability: { state: "needs_setup" },
+        module_lifecycle: { module_id: "recording", enabled: false, loaded: true, compiled: true, restart_required: true, hot_reload: false },
+        effective: { usable: false, state: "unavailable", reason_code: "missing_dependency", next_action: "install", provider_missing: true },
+      },
+      {
         ref: { manager: "assistant", kind: "extension", id: "live-builtin" },
         name: "Live Builtin",
         origin: "builtin_extension",
@@ -231,11 +242,11 @@ it("keeps current-Hub category counts authoritative and strips legacy provider-m
         effective: { usable: false, state: "unavailable", reason_code: "missing_dependency", next_action: "install" },
       },
     ],
-    total: 3,
+    total: 4,
   }, "assistant");
-  expect(legacy.items.map((item) => item.ref.id)).toEqual(["live-builtin"]);
-  expect(legacy.categories.map((cat) => [cat.id, cat.count])).toEqual([["apps", 2], ["data", 1]]);
-  expect(legacy.total).toBe(1);
+  expect(legacy.items.map((item) => item.ref.id)).toEqual(["recording", "live-builtin"]);
+  expect(legacy.categories.map((cat) => [cat.id, cat.count])).toEqual([["apps", 4], ["data", 2]]);
+  expect(legacy.total).toBe(4);
 
   // Older Hub rejected built-in module stamped provider_missing: true next to reason_code: module_load_failed;
   // decoder must keep the load failure visible in the catalog and preserve category counts.

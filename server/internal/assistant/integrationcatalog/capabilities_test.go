@@ -719,17 +719,46 @@ func TestCapabilityCatalogOfficialGitHubFusesOntoExtensionCard(t *testing.T) {
 	}
 }
 
-func TestCapabilityCatalogRejectedExtensionModuleIsNotMissingProvider(t *testing.T) {
+func TestCapabilityCatalogRejectedExtensionModuleKeepsWireProviderMissing(t *testing.T) {
 	c := NewCapabilities("assistant", Input{}, []ModuleState{
 		NewModuleState(manifestFor(t, "health"), true, false, false, true),
 	}, nil, i18n.En)
+	if c.Catalog().Total != 1 {
+		t.Fatalf("rejected module should stay listed in catalog, got %+v", c.Catalog().Items)
+	}
 	item := capabilityDetail(t, c, "extension", "health").Item
 	if item.Availability.State != assistantwire.CapabilityStateUnavailable ||
 		item.Availability.Reason != assistantwire.CapabilityAvailabilityReasonRuntimeError {
 		t.Fatalf("rejected module availability = %+v, want runtime_error", item.Availability)
 	}
 	assertEffective(t, item, "unavailable", "module_load_failed", "inspect_error")
-	assertProviderMissing(t, item, false)
+	// Preserve provider_missing=true so older Web clients keep routing the rejected built-in extension to
+	// BuiltinModuleDetail during rolling upgrades; newer clients special-case module_load_failed.
+	assertProviderMissing(t, item, true)
+}
+
+func TestCapabilityCatalogRestartPendingPlaceholderStaysVisible(t *testing.T) {
+	// Cold HostTargetExtension module (recording) with a pending switch change (enabled != !appliedOff)
+	// must stay in Catalog() so the restart badge and action remain visible.
+	pendingDisable := NewCapabilities("assistant", Input{}, []ModuleState{
+		NewModuleState(manifestFor(t, "recording"), false, true, false, false),
+	}, []string{"recording"}, i18n.En)
+	if pendingDisable.Catalog().Total != 1 {
+		t.Fatalf("restart-pending disable catalog = %+v, want 1 visible item", pendingDisable.Catalog().Items)
+	}
+	if !pendingDisable.Catalog().Items[0].ModuleLifecycle.RestartRequired {
+		t.Fatalf("expected RestartRequired=true, got %+v", pendingDisable.Catalog().Items[0].ModuleLifecycle)
+	}
+
+	pendingEnable := NewCapabilities("assistant", Input{}, []ModuleState{
+		NewModuleState(manifestFor(t, "recording"), true, false, true, false),
+	}, nil, i18n.En)
+	if pendingEnable.Catalog().Total != 1 {
+		t.Fatalf("restart-pending enable catalog = %+v, want 1 visible item", pendingEnable.Catalog().Items)
+	}
+	if !pendingEnable.Catalog().Items[0].ModuleLifecycle.RestartRequired {
+		t.Fatalf("expected RestartRequired=true, got %+v", pendingEnable.Catalog().Items[0].ModuleLifecycle)
+	}
 }
 
 func TestCapabilityCatalogInstalledExtensionRuntimeFailureStaysAttention(t *testing.T) {
