@@ -1205,10 +1205,9 @@ Regression coverage includes `TestLegacyStateRetryAndWireRoundTrip`, `TestBuilti
 
 ### Messages after Manager rollback (#52382)
 
-Operators can restore a Manager independently of its Mac. In both
-[v0.30.0](https://github.com/nwverse/persona/blob/v0.30.0/server/internal/extmgr/builtin_programs.go#L75-L86) and
-[v0.31.0](https://github.com/nwverse/persona/blob/v0.31.0/server/internal/extmgr/builtin_programs.go#L75-L86),
-[`callIMessageMac`](https://github.com/nwverse/persona/blob/v0.31.0/server/internal/extmgr/imessage.go#L53)
+Operators can restore a Manager independently of its Mac. In both `v0.30.0` and `v0.31.0`,
+`callIMessageMac` in `server/internal/extmgr/imessage.go` (line 53) calls
+`callBuiltinProgram` in `server/internal/extmgr/builtin_programs.go` (lines 75–86). The Manager
 selects `plugin.node.call` only when `builtin_programs` contains `imessage`. Otherwise it sends
 `connector.list`, `connector.chats`, `connector.older`, `connector.changes` or `connector.search` directly.
 The Manager selects once per call. A failed package call never triggers a second read.

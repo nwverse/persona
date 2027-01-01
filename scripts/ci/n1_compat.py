@@ -116,11 +116,11 @@ def run_compiled_probe(binary, server_dir, pattern, env, label, package="db"):
 
 
 def add_previous_worktree(worktree, previous):
-    """Create a detached worktree for `previous` checking out only `server` and `sdk/go` when sparse-checkout works."""
+    """Create a detached worktree for `previous` with the server and its local Go dependencies."""
     git("worktree", "add", "--no-checkout", "--detach", str(worktree), previous)
     sparse = subprocess.run(
         ["git", "-c", "core.hooksPath=" + os.devnull, "-C", str(worktree),
-         "sparse-checkout", "set", "--cone", "server", "sdk/go"],
+         "sparse-checkout", "set", "--cone", "server", "sdk/go", "extensions/imessage"],
         capture_output=True, text=True, timeout=120,
     )
     if sparse.returncode != 0:

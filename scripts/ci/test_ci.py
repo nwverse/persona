@@ -189,6 +189,13 @@ class PathTests(unittest.TestCase):
         for filename in ("scripts/release/check_no_callkit.py", "scripts/test/test_apple_no_callkit.py"):
             self.assertTrue(paths.select([filename])["apple"], filename)
 
+    def test_standalone_messages_reader_selects_server_and_image(self):
+        for path in ("extensions/imessage/go.mod", "extensions/imessage/legacy/reader.go"):
+            with self.subTest(path=path):
+                selected = paths.select([path])
+                self.assertTrue(selected["server"])
+                self.assertTrue(selected["image"])
+
     def test_deleted_and_renamed_old_paths_are_relevant(self):
         self.assertTrue(paths.select(["apple/Old.swift", "docs/archive/new.md"])["apple"])
         self.assertTrue(paths.select([".github/workflows/release.yml"])["image"])
@@ -292,6 +299,7 @@ class PullRequestBaseTests(unittest.TestCase):
                    GITHUB_ENV=str(runner / "env"), GITHUB_OUTPUT=str(self.output_file), RUNNER_TEMP=runner.as_posix())
         for path, expected, core in (
             ("docs/guide.md", [], False),
+            ("extensions/imessage/legacy/reader.go", ["archguard=true", "cross_cutting=true", "extensions=true"], False),
             ("docs/assistant/prompts.md", ["cross_cutting=true"], False),
             ("docs/extensions/lark-migration-inventory.md", ["cross_cutting=true"], False),
             ("harmony/entry/src/main/ets/core/KnowledgeMapOutline.ts", ["cross_cutting=true"], False),
@@ -1052,6 +1060,7 @@ class ManualWorkflowTests(unittest.TestCase):
             step for step in jobs['cross-cutting-guards']['steps'] if str(step.get('uses', '')).startswith('actions/checkout@')
         )
         self.assertIn('harmony/entry/src/main/ets/core', cross_checkout['with']['sparse-checkout'].splitlines())
+        self.assertIn('extensions/imessage', cross_checkout['with']['sparse-checkout'].splitlines())
         self.assertEqual(jobs['archguard']['name'], 'Go archguard Delta Gate')
         self.assertEqual(jobs['archguard']['needs'], ['static', 'archguard-checks', 'cross-cutting-guards'])
         self.assertIn("!cancelled()", jobs['archguard']['if'])
