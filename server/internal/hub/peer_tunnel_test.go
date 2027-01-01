@@ -1723,7 +1723,7 @@ func restartRealTunnelHub(t *testing.T, rh *realTunnelHub) *realTunnelHub {
 // linkComputer adds a computer to center and returns its pairing code; pairLink pairs persona-link with it alone.
 func linkComputer(t *testing.T, center *realTunnelHub, id string) *pairCode {
 	t.Helper()
-	requireNoError(t, center.h.addMachine(&MachineConfig{ID: id, Name: id, Kind: kindLink}, "admin"))
+	requireNoError(t, center.h.enrollment().Add(&MachineConfig{ID: id, Name: id, Kind: kindLink}, "admin"))
 	pc, err := center.h.newPairCode(context.Background(), id)
 	requireNoError(t, err)
 	return pc

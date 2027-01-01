@@ -33,7 +33,7 @@ type busNode struct {
 }
 
 func (b *busNode) Call(ctx context.Context, method string, params, out any) error {
-	if b.h.isRevokedID(b.id) {
+	if b.h.machineAccess().RevokedID(b.id) {
 		return rpc.NotSent(&rpc.Error{Code: "machine_revoked", Message: "machine is revoked"})
 	}
 	owner := b.h.reg().MachineOwner(b.id)

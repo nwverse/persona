@@ -349,6 +349,13 @@ credentials with it.
   test that only waits for "two machines" passes without the fix; start merged, mark one pending, and wait for the
   split.
 
+## Keep rejected computers out until their manager lets go
+
+A missing trust row means confirmed. During rejection, mark the computer as leaving before asking its keeper
+to remove it. Undo the mark if that request fails. After removal, keep the block and the pending row until
+credential revocation and trust cleanup succeed. Ordinary removal revokes credentials before deleting the entry
+so a failed revocation leaves a target for retry. Exercise the two orders separately.
+
 ## Scope requested reconnects to the peer that closed (2026-12-10, #28449)
 
 An SSH update closes its current RPC peer before waiting for the replacement. Treat that close as planned using a
