@@ -27,7 +27,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -700,7 +699,7 @@ func outwardReceipts(t *testing.T, st Store) []outwardReceipt {
 type outboundMemoryStore struct {
 	*inboxMemStore
 	auditMu      sync.Mutex
-	audit        []db.SentAsUser
+	audit        []connectorwire.SentAsUser
 	failAudit    bool
 	failOutcome  bool
 	claims       map[string]string
@@ -762,7 +761,7 @@ func (st *outboundMemoryStore) CompareSetting(ctx context.Context, key string, r
 	return true, st.PutSetting(ctx, key, value)
 }
 
-func (st *outboundMemoryStore) RecordSentAsUser(_ context.Context, row db.SentAsUser) (id int64, err error) {
+func (st *outboundMemoryStore) RecordSentAsUser(_ context.Context, row connectorwire.SentAsUser) (id int64, err error) {
 	defer func() {
 		if err == nil && st.afterRecord != nil {
 			err = st.afterRecord()
@@ -1039,7 +1038,7 @@ func startMessageSendCard(t *testing.T, s *Service, machine, session, raw string
 }
 
 // lastAudit is the last sent-as-user row the store kept, with its let_through.
-func (st *outboundMemoryStore) lastAudit() (db.SentAsUser, map[string]string) {
+func (st *outboundMemoryStore) lastAudit() (connectorwire.SentAsUser, map[string]string) {
 	st.auditMu.Lock()
 	defer st.auditMu.Unlock()
 	var lt map[string]string

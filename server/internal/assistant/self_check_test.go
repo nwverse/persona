@@ -95,10 +95,10 @@ func (h *helloSwitchHub) hello(ctx context.Context) (Hello, error) {
 	return out, err
 }
 
-func makeSentRow(at time.Time, connector, action, chat, identity, throughKind, scenario, outcome string) db.SentAsUser {
+func makeSentRow(at time.Time, connector, action, chat, identity, throughKind, scenario, outcome string) connectorwire.SentAsUser {
 	target, _ := json.Marshal(map[string]string{"chat": chat, "identity": identity})
 	through, _ := json.Marshal(map[string]string{"kind": throughKind, "scenario": scenario, "outcome": outcome})
-	return db.SentAsUser{
+	return connectorwire.SentAsUser{
 		At:         at,
 		Connector:  connector,
 		Action:     action,
@@ -154,7 +154,7 @@ func TestSelfCheckSummaryAnswersAllThreeQuestionsAndLocales(t *testing.T) {
 		modelUsage: map[string]db.ModelUsage{
 			"agent.title": {Calls: 15, Failures: 4}, // 26.7%
 		},
-		sentAsUser: []db.SentAsUser{
+		sentAsUser: []connectorwire.SentAsUser{
 			// 3 manual bot-channel group approvals on oc_synthetic_bot_group without an existing rule -> MUST recommend!
 			makeSentRow(now.Add(-1*time.Hour), "larkcli", "message_send", "oc_synthetic_bot_group", "bot", "card", "assistant_message", "sent"),
 			makeSentRow(now.Add(-2*time.Hour), "larkcli", "message_send", "oc_synthetic_bot_group", "bot", "card", "assistant_message", "already_delivered"),
@@ -315,7 +315,7 @@ func TestSelfCheckBotCandidateFailClosedChecksAndScenarioDifferentiation(t *test
 	recalled2 := makeSentRow(now.Add(-2*time.Hour), "larkcli", "message_send", "oc_recalled_group", "bot", "card", "assistant_message", "sent")
 	recalled2.RecalledAt = &recalledAt
 
-	makeReplyRow := func(at time.Time, chat, replyTo, replyInThread string) db.SentAsUser {
+	makeReplyRow := func(at time.Time, chat, replyTo, replyInThread string) connectorwire.SentAsUser {
 		row := makeSentRow(at, "larkcli", "message_send", chat, "bot", "card", "assistant_message", "sent")
 		meta := map[string]string{"chat": chat, "identity": "bot"}
 		if replyTo != "" {
@@ -330,7 +330,7 @@ func TestSelfCheckBotCandidateFailClosedChecksAndScenarioDifferentiation(t *test
 
 	st := &selfCheckTestStore{
 		memStore: &memStore{},
-		sentAsUser: []db.SentAsUser{
+		sentAsUser: []connectorwire.SentAsUser{
 			// 1:1 bot_dm -> MUST NOT recommend!
 			makeSentRow(now.Add(-1*time.Hour), "larkcli", "message_send", "oc_bot_dm_chat", "bot", "card", "assistant_message", "sent"),
 			makeSentRow(now.Add(-2*time.Hour), "larkcli", "message_send", "oc_bot_dm_chat", "bot", "card", "assistant_message", "sent"),

@@ -25,7 +25,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -103,7 +104,7 @@ type inboxForwardTodoIndex struct {
 }
 
 // addForwardChatWriters records the Lark chats each open task spoke in, for the index's chat match.
-func addForwardChatWriters(idx *inboxlink.ForwardIndex, open map[string]todobook.Todo, rows []db.SentAsUser, allowed func(string, time.Time) bool) {
+func addForwardChatWriters(idx *inboxlink.ForwardIndex, open map[string]todobook.Todo, rows []connectorwire.SentAsUser, allowed func(string, time.Time) bool) {
 	tasksByAgent := map[SessionRef][]string{}
 	for id, t := range open {
 		for _, a := range t.Agents {
@@ -185,10 +186,10 @@ func (s *Service) forwardIndex(ctx context.Context) *inboxForwardTodoIndex {
 		s.logf("inbox: task repository links could not be read: %v", err)
 		return nil
 	}
-	var rows []db.SentAsUser
+	var rows []connectorwire.SentAsUser
 	cfg := s.settings(ctx)
 	now := time.Now()
-	if st, ok := s.store().(chatSentStore); ok && cfg.ChatReplyRelay != nil && *cfg.ChatReplyRelay {
+	if st, ok := sentstore.Resolve[chatSentStore](s.store()); ok && cfg.ChatReplyRelay != nil && *cfg.ChatReplyRelay {
 		if sent, err := st.SentAsUsersForArchive(ctx, connector.Lark, now.Add(-chatReplyWindow), now); err == nil {
 			rows = sent
 			s.ensureChatReplyTakeoverLoaded(ctx)

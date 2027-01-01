@@ -1,4 +1,4 @@
-package db
+package sentstore
 
 import (
 	"bytes"
@@ -19,20 +19,20 @@ import (
 
 // A row is read back as it was written, newest first; empty JSON fields come back as empty objects.
 func TestSentAsUserRecord(t *testing.T) {
-	d := open(t)
+	s, _, _ := openSentStore(t)
 	ctx := context.Background()
 	at := time.Date(2026, 11, 6, 8, 0, 0, 0, time.UTC)
-	id, err := d.RecordSentAsUser(ctx, SentAsUser{At: at, Connector: "github", Action: "github_comment",
+	id, err := s.RecordSentAsUser(ctx, SentAsUser{At: at, Connector: "github", Action: "github_comment",
 		Target: json.RawMessage(`{"ref":"example-org/example-repo#12"}`), Text: "Looks good.", Summary: "comment on example-org/example-repo#12",
 		Origin:     json.RawMessage(`{"machine_id":"mac","session_id":"s1"}`),
 		LetThrough: json.RawMessage(`{"kind":"card","interaction_id":"ix_1"}`)})
 	if err != nil || id == 0 {
 		t.Fatalf("record: %d %v", id, err)
 	}
-	if _, err := d.RecordSentAsUser(ctx, SentAsUser{At: at.Add(time.Minute), Connector: "mail", Action: "mail_send"}); err != nil {
+	if _, err := s.RecordSentAsUser(ctx, SentAsUser{At: at.Add(time.Minute), Connector: "mail", Action: "mail_send"}); err != nil {
 		t.Fatal(err)
 	}
-	rows, next, err := d.SentAsUsers(ctx, 0, 0, "")
+	rows, next, err := s.SentAsUsers(ctx, 0, 0, "")
 	if err != nil || next != 0 || len(rows) != 2 || rows[0].Connector != "mail" || rows[1].ID != id {
 		t.Fatalf("rows %+v next %d %v", rows, next, err)
 	}
@@ -52,21 +52,21 @@ func TestSentAsUserRecord(t *testing.T) {
 
 // The ledger pages back by id, at most 200 rows at a time, and can be read for one connector.
 func TestSentAsUserPaging(t *testing.T) {
-	d := open(t)
+	s, _, _ := openSentStore(t)
 	ctx := context.Background()
 	for i := range 5 {
 		c := "github"
 		if i%2 == 1 {
 			c = "mail"
 		}
-		if _, err := d.RecordSentAsUser(ctx, SentAsUser{Connector: c, Action: c + "_x", Text: fmt.Sprint(i)}); err != nil {
+		if _, err := s.RecordSentAsUser(ctx, SentAsUser{Connector: c, Action: c + "_x", Text: fmt.Sprint(i)}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	var texts []string
 	var before int64
 	for pages := 0; ; pages++ {
-		rows, next, err := d.SentAsUsers(ctx, before, 2, "")
+		rows, next, err := s.SentAsUsers(ctx, before, 2, "")
 		if err != nil || len(rows) == 0 || len(rows) > 2 || pages > 2 {
 			t.Fatalf("page %d: %+v %v", pages, rows, err)
 		}
@@ -84,32 +84,33 @@ func TestSentAsUserPaging(t *testing.T) {
 	if fmt.Sprint(texts) != "[4 3 2 1 0]" {
 		t.Fatalf("paged: %v", texts)
 	}
-	rows, next, err := d.SentAsUsers(ctx, 0, 2, "mail")
+	rows, next, err := s.SentAsUsers(ctx, 0, 2, "mail")
 	if err != nil || next != 0 || len(rows) != 2 || rows[0].Text != "3" || rows[1].Text != "1" {
 		t.Fatalf("mail's: %+v next %d %v", rows, next, err)
 	}
 	// An exact fit has no next page.
-	if rows, next, err = d.SentAsUsers(ctx, 0, 5, ""); err != nil || len(rows) != 5 || next != 0 {
+	if rows, next, err = s.SentAsUsers(ctx, 0, 5, ""); err != nil || len(rows) != 5 || next != 0 {
 		t.Fatalf("exact page: %d rows, next %d, %v", len(rows), next, err)
 	}
 	for i := range SentAsUserMost {
-		if _, err := d.RecordSentAsUser(ctx, SentAsUser{Connector: "github", Action: "github_x", Text: fmt.Sprint("more ", i)}); err != nil {
+		if _, err := s.RecordSentAsUser(ctx, SentAsUser{Connector: "github", Action: "github_x", Text: fmt.Sprint("more ", i)}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if rows, next, err = d.SentAsUsers(ctx, 0, 1000, ""); err != nil || len(rows) != SentAsUserMost || next == 0 {
+	if rows, next, err = s.SentAsUsers(ctx, 0, 1000, ""); err != nil || len(rows) != SentAsUserMost || next == 0 {
 		t.Fatalf("too many asked for: %d rows, next %d, %v", len(rows), next, err)
 	}
 }
 
 func TestSentAsUsersForArchive(t *testing.T) {
-	d, ctx := open(t), context.Background()
+	s, _, _ := openSentStore(t)
+	ctx := context.Background()
 	// This local day starts on the previous UTC date. SQL compares instants, not dates.
 	since := time.Date(2026, 11, 6, 0, 0, 0, 0, time.FixedZone("archive", 9*60*60))
 	until := since.AddDate(0, 0, 1)
 	record := func(connector string, at time.Time, text string) int64 {
 		t.Helper()
-		id, err := d.RecordSentAsUser(ctx, SentAsUser{At: at, Connector: connector, Action: "send",
+		id, err := s.RecordSentAsUser(ctx, SentAsUser{At: at, Connector: connector, Action: "send",
 			Target: json.RawMessage(`{"chat":"thread"}`), Text: text, MessageRef: "ref-" + text})
 		if err != nil {
 			t.Fatal(err)
@@ -127,10 +128,10 @@ func TestSentAsUsersForArchive(t *testing.T) {
 		record("example", since.Add(time.Duration(i)*time.Minute), fmt.Sprint(i))
 	}
 	recalled := until.Add(time.Hour)
-	if ok, err := d.MarkSentAsUserRecalled(ctx, second, recalled); err != nil || !ok {
+	if ok, err := s.MarkSentAsUserRecalled(ctx, second, recalled); err != nil || !ok {
 		t.Fatalf("recall: %v %v", ok, err)
 	}
-	rows, err := d.SentAsUsersForArchive(ctx, "example", since, until)
+	rows, err := s.SentAsUsersForArchive(ctx, "example", since, until)
 	if err != nil || len(rows) != SentAsUserMost+4 {
 		t.Fatalf("archive: %d rows, %v", len(rows), err)
 	}
@@ -148,69 +149,72 @@ func TestSentAsUsersForArchive(t *testing.T) {
 		}
 	}
 	for _, bounds := range [][2]time.Time{{since, since}, {until, since}} {
-		if rows, err := d.SentAsUsersForArchive(ctx, "example", bounds[0], bounds[1]); err != nil || len(rows) != 0 {
+		if rows, err := s.SentAsUsersForArchive(ctx, "example", bounds[0], bounds[1]); err != nil || len(rows) != 0 {
 			t.Fatalf("empty interval: %+v %v", rows, err)
 		}
 	}
-	if rows, err := d.SentAsUsersForArchive(ctx, "", since, until); err != nil || len(rows) != 0 {
+	if rows, err := s.SentAsUsersForArchive(ctx, "", since, until); err != nil || len(rows) != 0 {
 		t.Fatalf("an empty connector must not read every connector: %+v %v", rows, err)
 	}
 }
 
 // A prepared query must use both connector and time in its index conditions after pgx starts using a generic plan.
 func TestSentAsUsersForArchiveIndexed(t *testing.T) {
-	d, ctx := open(t), context.Background()
-	tx, err := d.pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `INSERT INTO sent_as_user (connector, action, at)
-		SELECT 'example-' || (g % 40), 'send', '2026-11-06T00:00:00Z'::timestamptz - g * interval '1 minute'
-		FROM generate_series(1, 6000) g`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, `ANALYZE sent_as_user`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, `PREPARE archive_sends(text, timestamptz, timestamptz) AS `+sentAsUsersForArchiveSQL); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _, _ = tx.Exec(ctx, `DEALLOCATE archive_sends`) }()
-	for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
-		if _, err := tx.Exec(ctx, `SET LOCAL plan_cache_mode = `+mode); err != nil {
-			t.Fatal(err)
+	_, _, exec := openSentStore(t)
+	ctx := context.Background()
+	errRollback := fmt.Errorf("rollback test tx")
+	err := exec.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `INSERT INTO sent_as_user (connector, action, at)
+			SELECT 'example-' || (g % 40), 'send', '2026-11-06T00:00:00Z'::timestamptz - g * interval '1 minute'
+			FROM generate_series(1, 6000) g`); err != nil {
+			return err
 		}
-		rows, err := tx.Query(ctx, `EXPLAIN EXECUTE archive_sends('example-7', '2026-11-05T00:00:00Z', '2026-11-06T00:00:00Z')`)
-		if err != nil {
-			t.Fatal(err)
+		if _, err := tx.Exec(ctx, `ANALYZE sent_as_user`); err != nil {
+			return err
 		}
-		lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
-		if err != nil {
-			t.Fatal(err)
+		if _, err := tx.Exec(ctx, `PREPARE archive_sends(text, timestamptz, timestamptz) AS `+sentAsUsersForArchiveSQL); err != nil {
+			return err
 		}
-		plan := strings.Join(lines, "\n")
-		if !strings.Contains(plan, "sent_as_user_connector_at") || strings.Contains(plan, "Seq Scan") {
-			t.Fatalf("%s did not use the archive index:\n%s", mode, plan)
+		defer func() { _, _ = tx.Exec(ctx, `DEALLOCATE archive_sends`) }()
+		for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+			if _, err := tx.Exec(ctx, `SET LOCAL plan_cache_mode = `+mode); err != nil {
+				return err
+			}
+			rows, err := tx.Query(ctx, `EXPLAIN EXECUTE archive_sends('example-7', '2026-11-05T00:00:00Z', '2026-11-06T00:00:00Z')`)
+			if err != nil {
+				return err
+			}
+			lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
+			if err != nil {
+				return err
+			}
+			plan := strings.Join(lines, "\n")
+			if !strings.Contains(plan, "sent_as_user_connector_at") || strings.Contains(plan, "Seq Scan") {
+				t.Fatalf("%s did not use the archive index:\n%s", mode, plan)
+			}
 		}
+		return errRollback
+	})
+	if err != nil && err != errRollback {
+		t.Fatal(err)
 	}
 }
 
 // Prune deletes what is older than the cut and nothing else.
 func TestSentAsUserPrune(t *testing.T) {
-	d := open(t)
+	s, _, _ := openSentStore(t)
 	ctx := context.Background()
 	now := time.Now()
 	for _, age := range []time.Duration{100 * 24 * time.Hour, 91 * 24 * time.Hour, 89 * 24 * time.Hour, time.Hour} {
-		if _, err := d.RecordSentAsUser(ctx, SentAsUser{At: now.Add(-age), Connector: "github", Action: "github_comment", Text: age.String()}); err != nil {
+		if _, err := s.RecordSentAsUser(ctx, SentAsUser{At: now.Add(-age), Connector: "github", Action: "github_comment", Text: age.String()}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	n, err := d.PruneSentAsUser(ctx, now.Add(-90*24*time.Hour))
+	n, err := s.PruneSentAsUser(ctx, now.Add(-90*24*time.Hour))
 	if err != nil || n != 2 {
 		t.Fatalf("pruned %d %v", n, err)
 	}
-	rows, _, _ := d.SentAsUsers(ctx, 0, 10, "")
+	rows, _, _ := s.SentAsUsers(ctx, 0, 10, "")
 	if len(rows) != 2 {
 		t.Fatalf("left %+v", rows)
 	}
@@ -218,26 +222,26 @@ func TestSentAsUserPrune(t *testing.T) {
 
 // A row is read by its id, with every column; an id that is not there is not an error.
 func TestSentAsUserByID(t *testing.T) {
-	d := open(t)
+	s, _, _ := openSentStore(t)
 	ctx := context.Background()
 	at := time.Date(2026, 11, 6, 8, 0, 0, 0, time.UTC)
-	id, err := d.RecordSentAsUser(ctx, SentAsUser{At: at, Connector: "github", Action: "github_comment", MessageRef: "3000000001",
+	id, err := s.RecordSentAsUser(ctx, SentAsUser{At: at, Connector: "github", Action: "github_comment", MessageRef: "3000000001",
 		Target: json.RawMessage(`{"ref":"example-org/example-repo#12"}`), Text: "Looks good.", Summary: "comment on example-org/example-repo#12",
 		Origin: json.RawMessage(`{"machine_id":"mac"}`), LetThrough: json.RawMessage(`{"kind":"card","interaction_id":"ix_1"}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.RecordSentAsUser(ctx, SentAsUser{Connector: "mail", Action: "mail_send"}); err != nil {
+	if _, err := s.RecordSentAsUser(ctx, SentAsUser{Connector: "mail", Action: "mail_send"}); err != nil {
 		t.Fatal(err)
 	}
-	row, ok, err := d.SentAsUserByID(ctx, id)
+	row, ok, err := s.SentAsUserByID(ctx, id)
 	if err != nil || !ok || row.ID != id || !row.At.Equal(at) || row.Connector != "github" || row.Action != "github_comment" ||
 		row.MessageRef != "3000000001" || row.Text != "Looks good." || row.Summary != "comment on example-org/example-repo#12" ||
 		row.RecalledAt != nil || string(row.Target) != `{"ref": "example-org/example-repo#12"}` ||
 		string(row.Origin) != `{"machine_id": "mac"}` || string(row.LetThrough) != `{"kind": "card", "interaction_id": "ix_1"}` {
 		t.Fatalf("%+v %v %v", row, ok, err)
 	}
-	if row, ok, err := d.SentAsUserByID(ctx, id+100); err != nil || ok || row.ID != 0 {
+	if row, ok, err := s.SentAsUserByID(ctx, id+100); err != nil || ok || row.ID != 0 {
 		t.Fatalf("a row that is not there: %+v %v %v", row, ok, err)
 	}
 }
@@ -245,24 +249,24 @@ func TestSentAsUserByID(t *testing.T) {
 // Marking a row recalled sets its recalled_at once and touches nothing else: not another column, not another row, and
 // not the time of the first mark when it is asked again.
 func TestSentAsUserMarkRecalled(t *testing.T) {
-	d := open(t)
+	s, _, _ := openSentStore(t)
 	ctx := context.Background()
 	record := func(text string) int64 {
 		t.Helper()
-		id, err := d.RecordSentAsUser(ctx, SentAsUser{Connector: "github", Action: "github_comment", MessageRef: "7", Text: text})
+		id, err := s.RecordSentAsUser(ctx, SentAsUser{Connector: "github", Action: "github_comment", MessageRef: "7", Text: text})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return id
 	}
 	first, other := record("first"), record("other")
-	before, _, _ := d.SentAsUserByID(ctx, first)
+	before, _, _ := s.SentAsUserByID(ctx, first)
 
 	at := time.Date(2026, 11, 7, 9, 30, 0, 0, time.UTC)
-	if done, err := d.MarkSentAsUserRecalled(ctx, first, at); err != nil || !done {
+	if done, err := s.MarkSentAsUserRecalled(ctx, first, at); err != nil || !done {
 		t.Fatalf("first mark: %v %v", done, err)
 	}
-	row, _, _ := d.SentAsUserByID(ctx, first)
+	row, _, _ := s.SentAsUserByID(ctx, first)
 	if row.RecalledAt == nil || !row.RecalledAt.Equal(at) {
 		t.Fatalf("recalled_at %v, want %v", row.RecalledAt, at)
 	}
@@ -270,19 +274,19 @@ func TestSentAsUserMarkRecalled(t *testing.T) {
 	if gotJSON, _ := json.Marshal(row); string(gotJSON) != mustJSON(t, before) {
 		t.Fatalf("another column changed:\n%s\n%s", gotJSON, mustJSON(t, before))
 	}
-	if done, err := d.MarkSentAsUserRecalled(ctx, first, at.Add(time.Hour)); err != nil || done {
+	if done, err := s.MarkSentAsUserRecalled(ctx, first, at.Add(time.Hour)); err != nil || done {
 		t.Fatalf("second mark: %v %v", done, err)
 	}
-	if row, _, _ := d.SentAsUserByID(ctx, first); row.RecalledAt == nil || !row.RecalledAt.Equal(at) {
+	if row, _, _ := s.SentAsUserByID(ctx, first); row.RecalledAt == nil || !row.RecalledAt.Equal(at) {
 		t.Fatalf("the first mark was moved to %v", row.RecalledAt)
 	}
-	if done, err := d.MarkSentAsUserRecalled(ctx, other+100, at); err != nil || done {
+	if done, err := s.MarkSentAsUserRecalled(ctx, other+100, at); err != nil || done {
 		t.Fatalf("a row that is not there: %v %v", done, err)
 	}
-	if row, _, _ := d.SentAsUserByID(ctx, other); row.RecalledAt != nil {
+	if row, _, _ := s.SentAsUserByID(ctx, other); row.RecalledAt != nil {
 		t.Fatalf("another row was marked: %v", row.RecalledAt)
 	}
-	rows, _, _ := d.SentAsUsers(ctx, 0, 10, "")
+	rows, _, _ := s.SentAsUsers(ctx, 0, 10, "")
 	if len(rows) != 2 || rows[1].ID != first || rows[1].RecalledAt == nil || rows[0].RecalledAt != nil {
 		t.Fatalf("the list: %+v", rows)
 	}
@@ -298,10 +302,10 @@ func mustJSON(t *testing.T, v any) string {
 }
 
 func TestSentAsUserExactMessageReceipt(t *testing.T) {
-	d := open(t)
+	s, _, _ := openSentStore(t)
 	ctx := context.Background()
 	at := time.Now().UTC()
-	_, err := d.RecordSentAsUser(ctx, SentAsUser{At: at, Connector: "larkcli", Action: "send", MessageRef: "om_example_sent"})
+	_, err := s.RecordSentAsUser(ctx, SentAsUser{At: at, Connector: "larkcli", Action: "send", MessageRef: "om_example_sent"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +318,7 @@ func TestSentAsUserExactMessageReceipt(t *testing.T) {
 		{"om_example_other", at.Add(-time.Minute), false},
 		{"om_example_sent", at.Add(time.Minute), false},
 	} {
-		got, err := d.HasSentAsUserMessage(ctx, tc.message, tc.since)
+		got, err := s.HasSentAsUserMessage(ctx, tc.message, tc.since)
 		if err != nil || got != tc.want {
 			t.Errorf("%s: got %v, error %v, want %v", tc.message, got, err, tc.want)
 		}
@@ -322,9 +326,9 @@ func TestSentAsUserExactMessageReceipt(t *testing.T) {
 }
 
 func TestSentAsUserSetResult(t *testing.T) {
-	d := open(t)
+	s, _, _ := openSentStore(t)
 	ctx := context.Background()
-	id, err := d.RecordSentAsUser(ctx, SentAsUser{
+	id, err := s.RecordSentAsUser(ctx, SentAsUser{
 		Connector:  "larkcli",
 		Action:     "message_send",
 		Target:     json.RawMessage(`{"chat":"oc_example","identity":"bot"}`),
@@ -334,10 +338,10 @@ func TestSentAsUserSetResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.SetSentAsUserResult(ctx, id, "sent", "  om_example_sent  "); err != nil {
+	if err := s.SetSentAsUserResult(ctx, id, "sent", "  om_example_sent  "); err != nil {
 		t.Fatal(err)
 	}
-	row, ok, err := d.SentAsUserByID(ctx, id)
+	row, ok, err := s.SentAsUserByID(ctx, id)
 	if err != nil || !ok || row.MessageRef != "om_example_sent" {
 		t.Fatalf("after first result: row=%+v ok=%v err=%v", row, ok, err)
 	}
@@ -353,13 +357,13 @@ func TestSentAsUserSetResult(t *testing.T) {
 	if firstSettledSeq <= 0 {
 		t.Fatalf("settled_seq not allocated on pending->sent: %+v", row)
 	}
-	if err := d.SetSentAsUserResult(ctx, id, "sent", "om_different_ref"); err != nil {
+	if err := s.SetSentAsUserResult(ctx, id, "sent", "om_different_ref"); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.SetSentAsUserOutcome(ctx, id, "already_delivered"); err != nil {
+	if err := s.SetSentAsUserOutcome(ctx, id, "already_delivered"); err != nil {
 		t.Fatal(err)
 	}
-	row, _, err = d.SentAsUserByID(ctx, id)
+	row, _, err = s.SentAsUserByID(ctx, id)
 	if err != nil || row.MessageRef != "om_example_sent" || row.SettledSeq != firstSettledSeq {
 		t.Fatalf("row mutated on repeat settlement: row=%+v wantSeq=%d err=%v", row, firstSettledSeq, err)
 	}
@@ -370,7 +374,7 @@ func TestSentAsUserSetResult(t *testing.T) {
 	}
 
 	// Oversize or empty refs leave message_ref empty.
-	id2, err := d.RecordSentAsUser(ctx, SentAsUser{
+	id2, err := s.RecordSentAsUser(ctx, SentAsUser{
 		Connector:  "larkcli",
 		Action:     "message_send",
 		LetThrough: json.RawMessage(`{"outcome":"pending"}`),
@@ -378,19 +382,19 @@ func TestSentAsUserSetResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.SetSentAsUserResult(ctx, id2, "sent", strings.Repeat("x", 201)); err != nil {
+	if err := s.SetSentAsUserResult(ctx, id2, "sent", strings.Repeat("x", 201)); err != nil {
 		t.Fatal(err)
 	}
-	row2, _, err := d.SentAsUserByID(ctx, id2)
+	row2, _, err := s.SentAsUserByID(ctx, id2)
 	if err != nil || row2.MessageRef != "" {
 		t.Fatalf("oversize ref was persisted: %+v %v", row2, err)
 	}
 }
 
 func TestSentAsUserSetSettlement(t *testing.T) {
-	d := open(t)
+	s, _, _ := openSentStore(t)
 	ctx := context.Background()
-	id, err := d.RecordSentAsUser(ctx, SentAsUser{
+	id, err := s.RecordSentAsUser(ctx, SentAsUser{
 		Connector:  "plugone",
 		Action:     "message_send",
 		Target:     json.RawMessage(`{"chat":"oc_example_group","identity":"user","connector":"plugone"}`),
@@ -402,7 +406,7 @@ func TestSentAsUserSetSettlement(t *testing.T) {
 	}
 
 	// Merge new recall metadata while preserving hub-owned identity/chat/connector keys and dropping command.
-	if err := d.SetSentAsUserSettlement(ctx, id, "sent", "om_plug_123", "outbound_send", map[string]string{
+	if err := s.SetSentAsUserSettlement(ctx, id, "sent", "om_plug_123", "outbound_send", map[string]string{
 		"conversation": "feed_example_42",
 		"account":      "1",
 		"identity":     "bot",      // must NOT overwrite existing hub key "user"
@@ -413,7 +417,7 @@ func TestSentAsUserSetSettlement(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	row, ok, err := d.SentAsUserByID(ctx, id)
+	row, ok, err := s.SentAsUserByID(ctx, id)
 	if err != nil || !ok {
 		t.Fatalf("read back: ok=%v err=%v", ok, err)
 	}
@@ -439,10 +443,10 @@ func TestSentAsUserSetSettlement(t *testing.T) {
 	}
 
 	// Subsequent call after pending -> sent cannot overwrite action or message_ref.
-	if err := d.SetSentAsUserSettlement(ctx, id, "sent", "om_other", "mutated_action", nil); err != nil {
+	if err := s.SetSentAsUserSettlement(ctx, id, "sent", "om_other", "mutated_action", nil); err != nil {
 		t.Fatal(err)
 	}
-	row, _, err = d.SentAsUserByID(ctx, id)
+	row, _, err = s.SentAsUserByID(ctx, id)
 	if err != nil || row.MessageRef != "om_plug_123" || row.Action != "outbound_send" {
 		t.Fatalf("after second settlement: %+v err=%v", row, err)
 	}
@@ -489,17 +493,17 @@ func TestSentAsUserSettlementSanitizers(t *testing.T) {
 }
 
 func TestSentAsUserVoiceGateColumnsRoundTripAndLegacyNulls(t *testing.T) {
-	d := open(t)
+	s, _, exec := openSentStore(t)
 	ctx := context.Background()
 	at := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
 
 	// 1. Legacy N-1 row written without the 7 new columns keeps all 7 columns SQL NULL and reads back with zero values.
 	var legacyID int64
-	if err := d.pool.QueryRow(ctx, `INSERT INTO sent_as_user (at, connector, action, text)
+	if err := exec.QueryRow(ctx, `INSERT INTO sent_as_user (at, connector, action, text)
 		VALUES ($1, 'lark', 'POST /conversations/c1/messages', 'legacy row') RETURNING id`, at).Scan(&legacyID); err != nil {
 		t.Fatalf("insert legacy row: %v", err)
 	}
-	legacy, ok, err := d.SentAsUserByID(ctx, legacyID)
+	legacy, ok, err := s.SentAsUserByID(ctx, legacyID)
 	if err != nil || !ok {
 		t.Fatalf("read legacy row: ok=%v err=%v", ok, err)
 	}
@@ -519,7 +523,7 @@ func TestSentAsUserVoiceGateColumnsRoundTripAndLegacyNulls(t *testing.T) {
 		},
 		AutoFixes: []proto.VoiceAutoFixCode{proto.VoiceAutoFixCodeTrailingPeriod},
 	}
-	fullID, err := d.RecordSentAsUser(ctx, SentAsUser{
+	fullID, err := s.RecordSentAsUser(ctx, SentAsUser{
 		At:              at.Add(time.Minute),
 		Connector:       "lark",
 		Action:          "message_send",
@@ -557,13 +561,13 @@ func TestSentAsUserVoiceGateColumnsRoundTripAndLegacyNulls(t *testing.T) {
 		}
 	}
 
-	byID, ok, err := d.SentAsUserByID(ctx, fullID)
+	byID, ok, err := s.SentAsUserByID(ctx, fullID)
 	if err != nil || !ok {
 		t.Fatalf("SentAsUserByID: ok=%v err=%v", ok, err)
 	}
 	checkFull("SentAsUserByID", byID)
 
-	listed, _, err := d.SentAsUsers(ctx, 0, 10, "lark")
+	listed, _, err := s.SentAsUsers(ctx, 0, 10, "lark")
 	if err != nil || len(listed) != 2 {
 		t.Fatalf("SentAsUsers: len=%d err=%v", len(listed), err)
 	}
@@ -572,19 +576,19 @@ func TestSentAsUserVoiceGateColumnsRoundTripAndLegacyNulls(t *testing.T) {
 		t.Fatalf("SentAsUsers legacy row: %+v", listed[1])
 	}
 
-	archived, err := d.SentAsUsersForArchive(ctx, "lark", at.Add(-time.Minute), at.Add(5*time.Minute))
+	archived, err := s.SentAsUsersForArchive(ctx, "lark", at.Add(-time.Minute), at.Add(5*time.Minute))
 	if err != nil || len(archived) != 2 {
 		t.Fatalf("SentAsUsersForArchive: len=%d err=%v", len(archived), err)
 	}
 	checkFull("SentAsUsersForArchive", archived[1])
 
 	// 3. Unset fields persist as SQL NULL (not empty strings).
-	emptyID, err := d.RecordSentAsUser(ctx, SentAsUser{At: at.Add(2 * time.Minute), Connector: "mail", Action: "mail_send"})
+	emptyID, err := s.RecordSentAsUser(ctx, SentAsUser{At: at.Add(2 * time.Minute), Connector: "mail", Action: "mail_send"})
 	if err != nil {
 		t.Fatalf("record empty optional fields: %v", err)
 	}
 	var allNull bool
-	if err := d.pool.QueryRow(ctx, `SELECT origin_kind IS NULL AND node_id IS NULL AND lang IS NULL AND voice_tier IS NULL
+	if err := exec.QueryRow(ctx, `SELECT origin_kind IS NULL AND node_id IS NULL AND lang IS NULL AND voice_tier IS NULL
 		AND pipeline_version IS NULL AND lint_hits IS NULL AND edit_reason IS NULL
 		FROM sent_as_user WHERE id = $1`, emptyID).Scan(&allNull); err != nil || !allNull {
 		t.Fatalf("unset optional fields were not stored as NULL: allNull=%v err=%v", allNull, err)
@@ -597,7 +601,7 @@ func TestSentAsUserVoiceGateColumnsRoundTripAndLegacyNulls(t *testing.T) {
 		"voice_tier":  {Connector: "lark", Action: "send", VoiceTier: connectorwire.VoiceTier("Z")},
 		"edit_reason": {Connector: "lark", Action: "send", EditReason: proto.VoiceLintEditReason("made_up")},
 	} {
-		if _, err := d.RecordSentAsUser(ctx, bad); err == nil {
+		if _, err := s.RecordSentAsUser(ctx, bad); err == nil {
 			t.Errorf("RecordSentAsUser accepted invalid %s", name)
 		}
 	}
@@ -610,7 +614,7 @@ func TestSentAsUserVoiceGateColumnsRoundTripAndLegacyNulls(t *testing.T) {
 		"lint_hits_array": `INSERT INTO sent_as_user (connector, action, lint_hits) VALUES ('lark', 'send', '[]'::jsonb)`,
 		"edit_reason_chk": `INSERT INTO sent_as_user (connector, action, edit_reason) VALUES ('lark', 'send', 'invalid')`,
 	} {
-		if _, err := d.pool.Exec(ctx, sqlStmt); err == nil {
+		if _, err := exec.Exec(ctx, sqlStmt); err == nil {
 			t.Errorf("CHECK constraint %s did not reject invalid SQL insert", name)
 		}
 	}
@@ -620,20 +624,20 @@ func TestSentAsUserVoiceGateColumnsRoundTripAndLegacyNulls(t *testing.T) {
 // a row that names neither keep them NULL. The Go writer refuses a value the ledger cannot keep; Postgres takes any,
 // as the columns carry no CHECK for N-1 compatibility.
 func TestSentAsUserAuthoredAndToneCard(t *testing.T) {
-	d := open(t)
+	s, _, exec := openSentStore(t)
 	ctx := context.Background()
 	at := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
 	var legacyID int64
-	if err := d.pool.QueryRow(ctx, `INSERT INTO sent_as_user (at, connector, action, text)
+	if err := exec.QueryRow(ctx, `INSERT INTO sent_as_user (at, connector, action, text)
 		VALUES ($1, 'larkcli', 'message_send', 'written before the columns') RETURNING id`, at).Scan(&legacyID); err != nil {
 		t.Fatal(err)
 	}
-	modelID, err := d.RecordSentAsUser(ctx, SentAsUser{At: at.Add(time.Minute), Connector: "larkcli", Action: "message_send",
+	modelID, err := s.RecordSentAsUser(ctx, SentAsUser{At: at.Add(time.Minute), Connector: "larkcli", Action: "message_send",
 		Text: "See you at three.", Authored: proto.SentAuthoredModelEdited, ToneCard: "tc_0123456789abcdef", ToneCardVersion: proto.ToneCardVersionMost}) // a core card's id, the highest version
 	if err != nil {
 		t.Fatal(err)
 	}
-	ownerID, err := d.RecordSentAsUser(ctx, SentAsUser{At: at.Add(2 * time.Minute), Connector: "larkcli", Action: "message_send",
+	ownerID, err := s.RecordSentAsUser(ctx, SentAsUser{At: at.Add(2 * time.Minute), Connector: "larkcli", Action: "message_send",
 		Text: "Typed by hand.", Authored: proto.SentAuthoredOwner})
 	if err != nil {
 		t.Fatal(err)
@@ -650,21 +654,21 @@ func TestSentAsUserAuthoredAndToneCard(t *testing.T) {
 			}
 		}
 	}
-	listed, _, err := d.SentAsUsers(ctx, 0, 10, "larkcli")
+	listed, _, err := s.SentAsUsers(ctx, 0, 10, "larkcli")
 	if err != nil {
 		t.Fatal(err)
 	}
 	check("SentAsUsers", listed)
-	archived, err := d.SentAsUsersForArchive(ctx, "larkcli", at.Add(-time.Minute), at.Add(time.Hour))
+	archived, err := s.SentAsUsersForArchive(ctx, "larkcli", at.Add(-time.Minute), at.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
 	check("SentAsUsersForArchive", archived)
-	if one, ok, err := d.SentAsUserByID(ctx, modelID); err != nil || !ok || one.Authored != proto.SentAuthoredModelEdited || one.ToneCard != "tc_0123456789abcdef" {
+	if one, ok, err := s.SentAsUserByID(ctx, modelID); err != nil || !ok || one.Authored != proto.SentAuthoredModelEdited || one.ToneCard != "tc_0123456789abcdef" {
 		t.Fatalf("SentAsUserByID: %+v ok=%v err=%v", one, ok, err)
 	}
 	var null bool
-	if err := d.pool.QueryRow(ctx, `SELECT tone_card IS NULL FROM sent_as_user WHERE id = $1`, ownerID).Scan(&null); err != nil || !null {
+	if err := exec.QueryRow(ctx, `SELECT tone_card IS NULL FROM sent_as_user WHERE id = $1`, ownerID).Scan(&null); err != nil || !null {
 		t.Fatalf("an unset tone card is NULL: %v %v", null, err)
 	}
 	for name, bad := range map[string]SentAsUser{
@@ -675,18 +679,18 @@ func TestSentAsUserAuthoredAndToneCard(t *testing.T) {
 		"version below 1":         {Connector: "larkcli", Action: "send", ToneCard: "warm-brief", ToneCardVersion: -1},
 		"version above the bound": {Connector: "larkcli", Action: "send", ToneCard: "warm-brief", ToneCardVersion: proto.ToneCardVersionMost + 1},
 	} {
-		if _, err := d.RecordSentAsUser(ctx, bad); err == nil {
+		if _, err := s.RecordSentAsUser(ctx, bad); err == nil {
 			t.Errorf("RecordSentAsUser accepted an invalid %s", name)
 		}
 	}
 	// The columns carry no CHECK (the N-1 gap rules): a row an older or foreign writer left outside the closed set reads
 	// back as it is, and its authorship is not the model's to this side (outboundvoice.LedgerAuthored).
 	var foreign int64
-	if err := d.pool.QueryRow(ctx, `INSERT INTO sent_as_user (connector, action, authored, tone_card_version)
+	if err := exec.QueryRow(ctx, `INSERT INTO sent_as_user (connector, action, authored, tone_card_version)
 		VALUES ('larkcli', 'send', 'assistant', 2) RETURNING id`).Scan(&foreign); err != nil {
 		t.Fatalf("a column refused a value only the writer holds: %v", err)
 	}
-	if one, ok, err := d.SentAsUserByID(ctx, foreign); err != nil || !ok || one.Authored != "assistant" || one.Authored.ByModel() || one.ToneCardVersion != 2 {
+	if one, ok, err := s.SentAsUserByID(ctx, foreign); err != nil || !ok || one.Authored != "assistant" || one.Authored.ByModel() || one.ToneCardVersion != 2 {
 		t.Fatalf("a foreign row: %+v ok=%v err=%v", one, ok, err)
 	}
 }
@@ -791,12 +795,12 @@ func TestNullableLintHitsPreservesAndSanitizesObservations(t *testing.T) {
 }
 
 func TestSentAsUserLintHitsNULSanitizationAndMalformedReadFailOpen(t *testing.T) {
-	d := open(t)
+	s, _, exec := openSentStore(t)
 	ctx := context.Background()
 	at := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 
 	// 1. NUL bytes and invalid UTF-8 inside LintHits must be stripped before JSONB write (no SQLSTATE 22P05).
-	dirtyID, err := d.RecordSentAsUser(ctx, SentAsUser{
+	dirtyID, err := s.RecordSentAsUser(ctx, SentAsUser{
 		At:        at,
 		Connector: "lark-failopen",
 		Action:    "message_send",
@@ -819,7 +823,7 @@ func TestSentAsUserLintHitsNULSanitizationAndMalformedReadFailOpen(t *testing.T)
 	if err != nil {
 		t.Fatalf("RecordSentAsUser with NUL in lint_hits failed: %v", err)
 	}
-	dirtyRow, ok, err := d.SentAsUserByID(ctx, dirtyID)
+	dirtyRow, ok, err := s.SentAsUserByID(ctx, dirtyID)
 	if err != nil || !ok || dirtyRow.LintHits == nil {
 		t.Fatalf("read back sanitized row: ok=%v err=%v row=%+v", ok, err, dirtyRow)
 	}
@@ -833,25 +837,25 @@ func TestSentAsUserLintHitsNULSanitizationAndMalformedReadFailOpen(t *testing.T)
 
 	// 2. Malformed JSONB lint_hits and empty '{}' must fail open to LintHits == nil without breaking queries.
 	var badID, emptyObjID int64
-	if err := d.pool.QueryRow(ctx, `INSERT INTO sent_as_user (at, connector, action, text, lint_hits)
+	if err := exec.QueryRow(ctx, `INSERT INTO sent_as_user (at, connector, action, text, lint_hits)
 		VALUES ($1, 'lark-failopen', 'message_send', 'malformed', '{"hard_blocks":"bad"}'::jsonb) RETURNING id`,
 		at.Add(time.Minute)).Scan(&badID); err != nil {
 		t.Fatalf("insert malformed lint_hits row: %v", err)
 	}
-	if err := d.pool.QueryRow(ctx, `INSERT INTO sent_as_user (at, connector, action, text, lint_hits)
+	if err := exec.QueryRow(ctx, `INSERT INTO sent_as_user (at, connector, action, text, lint_hits)
 		VALUES ($1, 'lark-failopen', 'message_send', 'empty-obj', '{}'::jsonb) RETURNING id`,
 		at.Add(2*time.Minute)).Scan(&emptyObjID); err != nil {
 		t.Fatalf("insert empty-object lint_hits row: %v", err)
 	}
 
 	for name, id := range map[string]int64{"malformed": badID, "empty-obj": emptyObjID} {
-		row, ok, err := d.SentAsUserByID(ctx, id)
+		row, ok, err := s.SentAsUserByID(ctx, id)
 		if err != nil || !ok || row.LintHits != nil {
 			t.Fatalf("SentAsUserByID(%s): ok=%v err=%v lint_hits=%+v", name, ok, err, row.LintHits)
 		}
 	}
 
-	listed, _, err := d.SentAsUsers(ctx, 0, 10, "lark-failopen")
+	listed, _, err := s.SentAsUsers(ctx, 0, 10, "lark-failopen")
 	if err != nil || len(listed) != 3 {
 		t.Fatalf("SentAsUsers with malformed sibling: len=%d err=%v", len(listed), err)
 	}
@@ -861,7 +865,7 @@ func TestSentAsUserLintHitsNULSanitizationAndMalformedReadFailOpen(t *testing.T)
 		t.Fatalf("SentAsUsers rows = %+v", listed)
 	}
 
-	archived, err := d.SentAsUsersForArchive(ctx, "lark-failopen", at.Add(-time.Minute), at.Add(5*time.Minute))
+	archived, err := s.SentAsUsersForArchive(ctx, "lark-failopen", at.Add(-time.Minute), at.Add(5*time.Minute))
 	if err != nil || len(archived) != 3 {
 		t.Fatalf("SentAsUsersForArchive with malformed sibling: len=%d err=%v", len(archived), err)
 	}
@@ -873,13 +877,13 @@ func TestSentAsUserLintHitsNULSanitizationAndMalformedReadFailOpen(t *testing.T)
 }
 
 func TestQuerySendFactsLarkPrimaryAccountOneAndIsolation(t *testing.T) {
-	d := open(t)
+	s, _, _ := openSentStore(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
 	record := func(connector, targetJSON, text string, offset time.Duration) int64 {
 		t.Helper()
-		id, err := d.RecordSentAsUser(ctx, SentAsUser{
+		id, err := s.RecordSentAsUser(ctx, SentAsUser{
 			At:         now.Add(offset),
 			Connector:  connector,
 			Action:     "message_send",
@@ -902,7 +906,7 @@ func TestQuerySendFactsLarkPrimaryAccountOneAndIsolation(t *testing.T) {
 
 	// 1. Default Lark lookup (AccountScope="1", AllowDefaultAccount=true) includes "", "default", and "1",
 	//    while strictly excluding secondary account "2".
-	larkDefaultRows, err := d.QuerySendFacts(ctx, SendFactQuery{
+	larkDefaultRows, err := s.QuerySendFacts(ctx, SendFactQuery{
 		AccountScope:    "1",
 		Since:           now.Add(-time.Hour),
 		DeliveredOnly:   true,
@@ -926,7 +930,7 @@ func TestQuerySendFactsLarkPrimaryAccountOneAndIsolation(t *testing.T) {
 	}
 
 	// 2. Explicit secondary Lark account ("2", AllowDefaultAccount=false) sees ONLY "2".
-	larkAcct2Rows, err := d.QuerySendFacts(ctx, SendFactQuery{
+	larkAcct2Rows, err := s.QuerySendFacts(ctx, SendFactQuery{
 		AccountScope:    "2",
 		Since:           now.Add(-time.Hour),
 		DeliveredOnly:   true,
@@ -944,7 +948,7 @@ func TestQuerySendFactsLarkPrimaryAccountOneAndIsolation(t *testing.T) {
 	}
 
 	// 3. Default non-Lark lookup (AccountScope="default", AllowDefaultAccount=true) includes ONLY ""/"default" (NOT "1").
-	mailDefaultRows, err := d.QuerySendFacts(ctx, SendFactQuery{
+	mailDefaultRows, err := s.QuerySendFacts(ctx, SendFactQuery{
 		AccountScope:    "default",
 		Since:           now.Add(-time.Hour),
 		DeliveredOnly:   true,

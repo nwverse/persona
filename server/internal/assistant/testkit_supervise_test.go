@@ -32,6 +32,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -514,7 +515,7 @@ type selfCheckTestStore struct {
 	nsCards        []db.NorthStarCard
 	nsErr          error
 	modelUsage     map[string]db.ModelUsage
-	sentAsUser     []db.SentAsUser
+	sentAsUser     []connectorwire.SentAsUser
 	cardSettingErr error
 	putSettingsErr error // what PutSettings answers (nil: memStore's)
 }
@@ -573,8 +574,8 @@ func (s *selfCheckTestStore) ModelUsageByPurpose(context.Context, time.Time, int
 	return s.modelUsage, nil
 }
 
-func (s *selfCheckTestStore) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]db.SentAsUser, error) {
-	var out []db.SentAsUser
+func (s *selfCheckTestStore) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]connectorwire.SentAsUser, error) {
+	var out []connectorwire.SentAsUser
 	for _, row := range s.sentAsUser {
 		if (connector == "" || row.Connector == connector) && !row.At.Before(since) && row.At.Before(until) {
 			out = append(out, row)

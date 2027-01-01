@@ -1,5 +1,14 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## An event that comes once needs somewhere to wait (#52755)
+
+A node restart ends a turn with one list update, often while the node still loads its state or its runtime is not
+connected. Settling on that event alone strands the turn, and repeating it for every list that still shows the error
+reads the store on every push. `server/internal/assistant/turnresume` therefore records why an interrupted relay turn
+waits (`reason` in `conversation_turn_executions`) and the existing sweep retries only such rows. Record the evidence
+too: the row can lose its stop cause before the block passes. A turn without evidence must leave the sweep, and every
+ledger write compares the row it was judged from, so a slower settlement cannot erase a newer refusal.
+
 ## Classic terminal delivery states and refusal markers (#50115)
 
 - herdr's `done` is a live agent waiting after a completed turn, alongside `idle` and `working` for prompt delivery. Cover both sides of the paste boundary, including registration while `done`, when validating terminal state.

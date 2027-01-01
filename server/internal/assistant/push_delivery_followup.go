@@ -269,7 +269,7 @@ func (s *Service) maybeExternalReceipt(ctx context.Context, machine, session str
 	if running {
 		return
 	}
-	st, ok := s.store().(outboundreceipt.Store)
+	st, ok := outboundreceipt.StoreOf(s.store())
 	if !ok {
 		return
 	}

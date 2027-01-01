@@ -15,8 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -31,7 +31,10 @@ const (
 type watchAckStore interface {
 	LoadExternalInboxItem(context.Context, w.ExternalInboxItemID) (json.RawMessage, error)
 	ClaimExternalWatchAck(context.Context, w.ExternalWatchID, string, time.Time) (bool, error)
-	RecordSentAsUser(context.Context, db.SentAsUser) (int64, error)
+}
+
+type watchAckSentStore interface {
+	RecordSentAsUser(context.Context, connectorwire.SentAsUser) (int64, error)
 	SetSentAsUserOutcome(context.Context, int64, string) error
 }
 
@@ -40,7 +43,7 @@ type watchAckResultStore interface {
 }
 
 type watchAckIntentStore interface {
-	RecordSentAsUserIntent(context.Context, db.SentAsUser) (int64, bool, error)
+	RecordSentAsUserIntent(context.Context, connectorwire.SentAsUser) (int64, bool, error)
 }
 
 type watchAckSettlementSeqStore interface {
@@ -66,11 +69,11 @@ type watchAckAgent struct {
 }
 
 type watchAckSend struct {
-	store   watchAckStore
+	sent    watchAckSentStore
 	watchID w.ExternalWatchID
 	inboxID string
 	auditID int64
-	row     db.SentAsUser
+	row     connectorwire.SentAsUser
 	params  map[string]any
 }
 
@@ -103,8 +106,14 @@ func (c *Component) prepareWatchAck(ctx context.Context, watch w.ExternalWatch, 
 	case work.ReceivedAt.IsZero() || now.Sub(work.ReceivedAt) > watchAckFreshness:
 		return skip("the message arrived more than 15 minutes ago")
 	}
-	store, ok := c.host.Store().(watchAckStore)
-	if !ok {
+	rawStore := c.host.Store()
+	store, ok := rawStore.(watchAckStore)
+	sentRaw := any(sentstore.StoreOf(rawStore))
+	if sentRaw == (*sentstore.Store)(nil) {
+		sentRaw = rawStore
+	}
+	sentLedger, sentOK := sentRaw.(watchAckSentStore)
+	if !ok || !sentOK {
 		return skip("the store cannot read inbox items or record sends")
 	}
 	raw, err := store.LoadExternalInboxItem(ctx, work.InboxID)
@@ -185,7 +194,7 @@ func (c *Component) prepareWatchAck(ctx context.Context, watch w.ExternalWatch, 
 		throughMap["inbox_item_id"] = itemID
 	}
 	through, _ := json.Marshal(throughMap)
-	row := db.SentAsUser{
+	row := connectorwire.SentAsUser{
 		At:              time.Now(),
 		Connector:       item.Source,
 		Action:          "message_send",
@@ -200,10 +209,10 @@ func (c *Component) prepareWatchAck(ctx context.Context, watch w.ExternalWatch, 
 		auditID  int64
 		existing bool
 	)
-	if is, ok := store.(watchAckIntentStore); ok {
+	if is, ok := sentLedger.(watchAckIntentStore); ok {
 		auditID, existing, err = is.RecordSentAsUserIntent(ctx, row)
 	} else {
-		auditID, err = store.RecordSentAsUser(ctx, row)
+		auditID, err = sentLedger.RecordSentAsUser(ctx, row)
 	}
 	if err != nil {
 		c.host.Logf("watch auto-reply %s: not sent to inbox item %s: recording the send failed: %v", watch.ID, inboxID, err)
@@ -225,7 +234,7 @@ func (c *Component) prepareWatchAck(ctx context.Context, watch w.ExternalWatch, 
 		params["account_scope"] = accountScope
 	}
 	return watchAckSend{
-		store:   store,
+		sent:    sentLedger,
 		watchID: watch.ID,
 		inboxID: inboxID,
 		auditID: auditID,
@@ -268,13 +277,13 @@ func (c *Component) sendWatchAck(ctx context.Context, send watchAckSend) {
 		settledSeq   int64
 		transitioned = true
 	)
-	if ss, ok := send.store.(watchAckSettlementSeqStore); ok {
+	if ss, ok := send.sent.(watchAckSettlementSeqStore); ok {
 		settledSeq, transitioned, saveErr = ss.SetSentAsUserSettlementSeq(settleCtx, send.auditID, outcome, ref, "", nil)
-	} else if rs, ok := send.store.(watchAckResultStore); ok {
+	} else if rs, ok := send.sent.(watchAckResultStore); ok {
 		saveErr = rs.SetSentAsUserResult(settleCtx, send.auditID, outcome, ref)
 		settledSeq = send.auditID
 	} else {
-		saveErr = send.store.SetSentAsUserOutcome(settleCtx, send.auditID, outcome)
+		saveErr = send.sent.SetSentAsUserOutcome(settleCtx, send.auditID, outcome)
 		settledSeq = send.auditID
 	}
 	releaseInFlight()
