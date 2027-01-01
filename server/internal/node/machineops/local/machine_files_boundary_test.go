@@ -68,7 +68,7 @@ func TestMachineFilesPathAndSymlinkBoundarySafety(t *testing.T) {
 	}
 
 	host := newGuardedBrowserTestHost(home)
-	eng := NewBrowserEngine(host)
+	eng := host.newEngine()
 
 	assertBoundary := func(name string, err error) {
 		t.Helper()
@@ -148,7 +148,7 @@ func TestMachineFilesChunkTranslatesChangedMarker(t *testing.T) {
 		Length:   5,
 		Revision: "stale-rev",
 	})
-	_, err := HandleMachineFiles(context.Background(), host, &UploadRegistry{}, MachineFileUploadLimit(0), proto.MethodMachineFilesChunk, raw)
+	_, err := HandleMachineFiles(context.Background(), host, host, &UploadRegistry{}, MachineFileUploadLimit(0), proto.MethodMachineFilesChunk, raw)
 	if !errors.Is(err, localpath.ErrFileChanged) {
 		t.Fatalf("expected the file-changed sentinel on stale revision via HandleMachineFiles, got %v", err)
 	}

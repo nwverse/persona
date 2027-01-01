@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/schedulewatch"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -176,17 +177,14 @@ func (c *Component) TaskGrantBasis(ctx context.Context, t Task) (string, error) 
 	return t.GrantBasis(models.MergeModel(base, record.Binding)), nil
 }
 
-type scheduleGrantKey struct{}
-
 // ScheduleGranting marks the owner's Start (ownerStart) as also letting the plan's scheduled task start these kinds by
-// itself: the card's option (POST …/start schedule_grant). scheduleGrants reads the mark in startPlan.
+// itself: the card's option (POST …/start schedule_grant). ScheduleGrants reads the mark in startPlan.
 func ScheduleGranting(ctx context.Context) context.Context {
-	return context.WithValue(ctx, scheduleGrantKey{}, true)
+	return scheduledrun.ScheduleGranting(ctx)
 }
 
 func ScheduleGrants(ctx context.Context) bool {
-	on, _ := ctx.Value(scheduleGrantKey{}).(bool)
-	return on
+	return scheduledrun.ScheduleGrants(ctx)
 }
 
 // GrantScheduleBasisKind adds kind to schedule id's grant when its basis is still basis.

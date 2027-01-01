@@ -139,7 +139,7 @@ func (c *Component) startScheduledConversation(ctx context.Context, task, snapsh
 	if err == nil && !matched {
 		c.noteRunRound(sess.MachineID, sess.SessionID, task.ID, task.RunGrantBasis, task.promptRunID, startedAt, snapshot)
 	}
-	return sess, err != nil && c.host.SendUnknown(err), err
+	return sess, err != nil && c.sendUnknown(err), err
 }
 
 func (c *Component) startBriefingInNativeSession(ctx context.Context, task, snapshot Task, text string, ex TaskExecution, dispatch *scheduledDispatchTracker) (proto.Session, bool, error) {
@@ -162,7 +162,7 @@ func (c *Component) startBriefingInNativeSession(ctx context.Context, task, snap
 	c.noteRunRound(sess.MachineID, sess.SessionID, task.ID, task.RunGrantBasis, task.promptRunID, time.Now(), snapshot)
 	if err := c.resumeOwn(ctx, sess.MachineID, sess.SessionID, params, task.PromptSelections, dispatch); err != nil {
 		c.EndRound(sess.MachineID, sess.SessionID, task.ID)
-		return sess, c.host.SendUnknown(err), nativeThreadStartedError{err}
+		return sess, c.sendUnknown(err), nativeThreadStartedError{err}
 	}
 	sess.Status, sess.State = proto.StatusWorking, proto.StateWorking
 	return sess, false, nil

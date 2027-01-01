@@ -362,7 +362,7 @@ pub fn utc_timestamp(value: &str) -> Option<i128> {
     Some((local - offset) * 1_000_000_000 + fraction)
 }
 
-fn days_in_month(year: i128, month: i128) -> u8 {
+pub(crate) fn days_in_month(year: i128, month: i128) -> u8 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,

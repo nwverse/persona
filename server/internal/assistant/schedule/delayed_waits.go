@@ -785,7 +785,7 @@ func (c *Component) rearmScheduledWait(ctx context.Context, wait DelayedWait, pe
 func (s *Component) RestoreDelayedWaits(ctx context.Context) bool {
 	s.delayedRecoveryMu.Lock()
 	defer s.delayedRecoveryMu.Unlock()
-	if !s.host.StoreInstalled() {
+	if !s.storeInstalled() {
 		s.delayedRestoredDone.Store(true)
 		return true
 	}
@@ -868,7 +868,7 @@ func (s *Component) RestoreDelayedWaits(ctx context.Context) bool {
 			}
 		case DelayedFanoutWake:
 			if w.Fanout != nil && w.Claim == "" {
-				s.host.EnsureFanoutLoaded(ctx)
+				s.ensureFanoutLoaded(ctx)
 				s.delayedRestored[w.ID] = true
 				s.host.ArmFanoutWake(w, true)
 			}

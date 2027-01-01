@@ -552,10 +552,10 @@ func TestUpdateSettings(t *testing.T) {
 	}
 }
 
-// The release publishes a node binary for every platform it has. The hub downloads all of them, not only those of the
-// machines it happens to know: a machine added later, or one that had not connected in this hub's life when it
-// updated, is deployed to from these files (internal/devices nodeBinary), and nothing else fetches its platform.
-func TestUpdateDownloadsEveryNodePlatformInTheRelease(t *testing.T) {
+// The release publishes a node binary for every platform it has. The hub downloads those of its own platform and of the
+// machines it knows: for a machine added later, or one that had not connected when the hub updated, the manager fetches
+// its platform's from the release (internal/devices/packages.go, #52680).
+func TestUpdateDownloadsTheNodePlatformsOfItsMachines(t *testing.T) {
 	nodes := t.TempDir()
 	t.Setenv("PERSONA_NODE_BINARIES", nodes)
 	script := []byte("#!/bin/sh\necho v2\n")
@@ -574,16 +574,6 @@ func TestUpdateDownloadsEveryNodePlatformInTheRelease(t *testing.T) {
 			m.Files[plat] = f
 			served["/dl/"+f.Remote()] = body
 		}
-		// A Windows build keeps its .exe (#10968): releases up to 0.9.1 left it out, and the hub kept the old one.
-		body := gz(script)
-		sum, binSum := sha256.Sum256(body), sha256.Sum256(script)
-		f := update.File{Name: "personad-windows-amd64.exe.gz", Size: int64(len(body)),
-			SHA256: hex.EncodeToString(sum[:]), BinarySHA256: hex.EncodeToString(binSum[:])}
-		if update.ThisEdition.Marker() != "" {
-			f.Served = update.ThisEdition.Served(f.Name)
-		}
-		m.Files["windows-amd64"] = f
-		served["/dl/"+f.Remote()] = body
 	})
 	p.extra = served
 	var mu sync.Mutex
@@ -594,6 +584,7 @@ func TestUpdateDownloadsEveryNodePlatformInTheRelease(t *testing.T) {
 	m.mu.Lock()
 	m.info.OS, m.info.Arch = "plan9", "386" // a machine that has connected: the hub knows its platform
 	m.mu.Unlock()
+	h.cfg.Machines = []MachineConfig{{ID: "box", Kind: "ssh"}, {ID: "fresh", Kind: "ssh"}}
 	// One added since, never connected: it has not reported its os and arch yet.
 	fresh := newMachine(h, MachineConfig{ID: "fresh", Name: "Fresh", Kind: "ssh"})
 	h.reg().AddRosterMachine("fresh", fresh)
@@ -614,7 +605,7 @@ func TestUpdateDownloadsEveryNodePlatformInTheRelease(t *testing.T) {
 	// The hub's own platform is here too: its binary is that platform's node binary, and a machine on the hub's
 	// platform added later is deployed to from this file.
 	own := runtime.GOOS + "-" + runtime.GOARCH
-	want := []string{known, unknown, own}
+	want := []string{known, own}
 	staged := filepath.Join(h.upd.Dir, fmt.Sprint(int64(202611021700)), "nodes")
 	for _, plat := range want {
 		if _, err := os.Stat(filepath.Join(staged, "personad-"+plat)); err != nil {
@@ -642,21 +633,15 @@ func TestUpdateDownloadsEveryNodePlatformInTheRelease(t *testing.T) {
 	} else if !bytes.Equal(b, p.script) {
 		t.Fatalf("the node binary for %s is not the hub's binary: %d bytes, gzip %v", own, len(b), len(b) > 1 && b[0] == 0x1f && b[1] == 0x8b)
 	}
-	if _, err := os.Stat(filepath.Join(staged, "personad-windows-amd64.exe")); err != nil {
-		t.Fatalf("the release's Windows node build was not downloaded: %v", err)
+	if n := counts["/dl/"+update.ThisEdition.Served("personad-"+unknown+".gz")]; n != 0 {
+		t.Fatalf("the node binary for %s, which no machine needs, was fetched %d times", unknown, n)
 	}
 	// What the new hub does with them: "Redeploy" takes them from NodeBinaryDir (internal/devices nodeBinary).
-	if err := os.WriteFile(filepath.Join(nodes, "personad-windows-amd64.exe"), []byte("the old Windows build"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	h.upd.UpdateNodes(update.Pending{Nodes: staged})
 	for _, plat := range want {
 		if _, err := os.Stat(filepath.Join(nodes, "personad-"+plat)); err != nil {
 			t.Fatalf("no node binary for %s in NodeBinaryDir: %v", plat, err)
 		}
-	}
-	if b, err := os.ReadFile(filepath.Join(nodes, "personad-windows-amd64.exe")); err != nil || !bytes.Equal(b, script) {
-		t.Fatalf("the Windows node build was not replaced: %q %v", b, err)
 	}
 }
 

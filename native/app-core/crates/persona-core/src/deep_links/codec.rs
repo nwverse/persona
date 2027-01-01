@@ -4,15 +4,17 @@
 use std::borrow::Cow;
 
 #[derive(Clone, Copy)]
-pub(super) enum Encoding {
+pub(crate) enum Encoding {
     Segment,
     Query,
+    ForwardSegment,
+    ForwardItem,
     DesktopPath,
     Component,
     Form,
 }
 
-pub(super) fn escape(out: &mut String, value: &str, mode: Encoding) {
+pub(crate) fn escape(out: &mut String, value: &str, mode: Encoding) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for byte in value.bytes() {
         let keep = byte.is_ascii_alphanumeric()
@@ -20,6 +22,9 @@ pub(super) fn escape(out: &mut String, value: &str, mode: Encoding) {
             || match mode {
                 Encoding::Segment => b"~$&+:=@".contains(&byte),
                 Encoding::Query => byte == b'~',
+                Encoding::ForwardSegment => b"~!$&'()*+,;=:@".contains(&byte),
+                // Keep an item in a single query value even for readers using form decoding.
+                Encoding::ForwardItem => b"~!$'()*,;=:@/?".contains(&byte),
                 Encoding::DesktopPath => byte.is_ascii_graphic() && !b"\"<>`{}".contains(&byte),
                 Encoding::Component => b"~!*'()".contains(&byte),
                 Encoding::Form => byte == b'*',
@@ -36,7 +41,7 @@ pub(super) fn escape(out: &mut String, value: &str, mode: Encoding) {
     }
 }
 
-fn unescape(value: &str, form: bool, strict: bool) -> Option<Cow<'_, str>> {
+pub(crate) fn unescape(value: &str, form: bool, strict: bool) -> Option<Cow<'_, str>> {
     if !value.contains('%') && !(form && value.contains('+')) {
         return Some(Cow::Borrowed(value));
     }

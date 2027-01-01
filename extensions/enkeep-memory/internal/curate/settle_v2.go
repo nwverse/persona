@@ -1280,6 +1280,9 @@ func mergedSessionQuoteHint(base, staged *store.State, ref string) entry.Session
 	if strings.TrimSpace(out.Cwd) == "" || (entry.HasWeakTaskTodoPath(hs.Cwd) && !entry.HasWeakTaskTodoPath(out.Cwd)) {
 		out.Cwd = hs.Cwd
 	}
+	if cls, reason, ok := entry.ExplicitAutomatedSessionOverride(hb, hs); ok {
+		out.SessionClass, out.StickyBy = cls, reason
+	}
 	return out
 }
 
@@ -1331,9 +1334,6 @@ func qualifyingFastCorrectionRowWithQuote(base, staged *store.State, rows []entr
 		if ev.Reported || strings.EqualFold(strings.TrimSpace(ev.Era), entry.EraHistory) || ev.Ch == entry.ChannelASR {
 			continue
 		}
-		if ev.SessionClass.IsUntrusted() {
-			continue
-		}
 		src := strings.TrimSpace(ev.Source)
 		ref := strings.TrimSpace(ev.Ref)
 		refLower := strings.ToLower(ref)
@@ -1349,7 +1349,7 @@ func qualifyingFastCorrectionRowWithQuote(base, staged *store.State, rows []entr
 			continue
 		}
 		hint := mergedSessionQuoteHint(base, staged, ref)
-		if hint.SessionClass.IsUntrusted() || entry.HasWeakTaskTodoPath(hint.Cwd) ||
+		if entry.HasWeakTaskTodoPath(hint.Cwd) ||
 			strings.EqualFold(strings.TrimSpace(hint.FirstMsgRelay), "persona_weak") ||
 			strings.EqualFold(strings.TrimSpace(hint.FirstMsgRelay), "weak") {
 			continue
