@@ -10,7 +10,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/resident"
@@ -44,7 +43,7 @@ func (n *Node) switchingFor(opts inputwire.SendOptions) switchflow.Flow {
 	b := n.books()
 	flow := switchflow.New(b.Switches(), b.Picks(), n.state, &n.panes, n.execution(), switchSessions{n}, switchTerminals{n, opts},
 		switchConnection{n}, stopWait, n.logf)
-	return flow.WithEdits(modelpool.NewTerminalEdits(terminalEditPort{n}, flow, b.Picks(), switchflow.MaxAge))
+	return flow.WithEdits(n.terminalEditsWith(flow))
 }
 
 // switchConnection is what this connection's list shows of a switch.
