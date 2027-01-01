@@ -712,8 +712,8 @@ func New(version string, args ...any) (*Node, error) {
 	if n.uid, err = filelocal.LoadMachineUID(dir); err != nil {
 		n.logger.Printf("machine uid: %v", err) // the hubs then treat this computer as theirs alone
 	}
-	n.loadBlockedAgentDirs()   // before the first hook or replay: the hub tells them again once connected (agentdirs.go)
-	n.blockedSessions().Load() // before the first host scan or hook (herdrsessions.go)
+	n.loadBlockedAgentDirs()                   // before the first hook or replay: the hub tells them again once connected (agentdirs.go)
+	n.namedSessions.At(n.dir, n.logger).Load() // before the first host scan or hook (herdrsessions.go)
 	if n.dir != "" {
 		if err := n.flow.Folds().BindFile(filepath.Join(n.dir, hooks.FoldGrantsFile)); err != nil {
 			n.logger.Printf("fold grants: %v", err)
@@ -730,7 +730,7 @@ func New(version string, args ...any) (*Node, error) {
 	n.bindCodex()
 	n.codexPool.Configure(proto.CodexConfig{})
 	n.hosts = host.NewRegistry(nodeHosts(proto.EngineHerdr, false, n.logger.Printf)...) // herdr until engine.use, botmux until the hub says
-	n.blockedSessions().Sync(n.hosts)
+	n.namedSessions.At(n.dir, n.logger).Sync(n.hosts)
 	n.resetSignals()
 	go filelocal.SweepTerminalUploads(dir, time.Now()) // pasted files older than a week (upload_sweep.go)
 	if cacheDir, err := localpath.PrivateCacheDir("transcript-index"); err == nil {

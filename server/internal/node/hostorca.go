@@ -32,7 +32,7 @@ type orcaHost struct {
 
 type orcaLocal struct{ *orcaHost }
 
-func newOrcaEngineHost(logf engineLog) host.Host {
+func newOrcaEngineHost(logf func(string, ...any)) host.Host {
 	return newOrcaHost(orcahost.Client(logf))
 }
 

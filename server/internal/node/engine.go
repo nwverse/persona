@@ -29,16 +29,14 @@ import (
 // set are registered, and each runs isolated from the others: refreshes in parallel, each watcher refreshing only its
 // own host (termhost/scan, termhost/herdr), so one host that is slow or down does not hold up another.
 
-type engineLog = func(string, ...any)
-
 type engineDriver struct {
-	newHost func(engineLog) host.Host
+	newHost func(func(string, ...any)) host.Host
 	probe   func(*Node, context.Context) proto.Engine
 }
 
 type engineRegistry map[string]engineDriver
 
-func (drivers engineRegistry) host(kind string, logf engineLog) host.Host {
+func (drivers engineRegistry) host(kind string, logf func(string, ...any)) host.Host {
 	if driver, builtin := drivers[kind]; builtin {
 		if driver.newHost != nil {
 			return driver.newHost(logf)
@@ -49,7 +47,7 @@ func (drivers engineRegistry) host(kind string, logf engineLog) host.Host {
 	return extra.Open(kind, logf)
 }
 
-func (drivers engineRegistry) hosts(choice proto.EngineChoice, logf engineLog) []host.Host {
+func (drivers engineRegistry) hosts(choice proto.EngineChoice, logf func(string, ...any)) []host.Host {
 	var hosts []host.Host
 	for _, kind := range choice.Hosts {
 		if current := drivers.host(kind, logf); current != nil {
@@ -129,19 +127,6 @@ func (n *Node) startWhenConfigured(ctx context.Context) {
 	n.watchEngine(ctx)
 }
 
-// engineHosts are the hosts of a single engine (the set it stands for, engineHostsFor).
-func engineHosts(engine string, logf engineLog) []host.Host {
-	return engineHostsFor(proto.EngineHostsOf(engine), logf)
-}
-
-func engineHostsFor(choice proto.EngineChoice, logf engineLog) []host.Host {
-	return engineDrivers.hosts(choice, logf)
-}
-
-// defaultHostKind is the default host of a single engine: the engine itself, except for the combined engine, whose
-// full-capability host is classic herdr.
-func defaultHostKind(engine string) string { return proto.EngineHostsOf(engine).Default }
-
 // engine is the single engine closest to the set in use (node.info's engine, user-facing names).
 func (n *Node) engine() string {
 	n.eng.mu.Lock()
@@ -186,12 +171,12 @@ func (n *Node) watchEngine(ctx context.Context) {
 // watchFocus starts the full-client observer alongside the Herdr subscription.
 func (n *Node) watchFocus(ctx context.Context) { go n.fullViews().WatchFocus(ctx) }
 
-func (drivers engineRegistry) reconcile(choice proto.EngineChoice, all []host.Host, on bool, logf engineLog) (hosts, added []host.Host, removed []string) {
+func (drivers engineRegistry) reconcile(choice proto.EngineChoice, all []host.Host, on bool, logf func(string, ...any)) (hosts, added []host.Host, removed []string) {
 	have := map[string]host.Host{}
 	for _, h := range all {
 		have[h.Kind()] = h
 	}
-	// The set's hosts in its order (as engineHostsFor builds them), then the others (tmux, botmux) as they were.
+	// The set's hosts in its order (as engineDrivers.hosts builds them), then the others (tmux, botmux) as they were.
 	for _, kind := range choice.Hosts {
 		h := have[kind]
 		switch {
@@ -304,7 +289,7 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 	engine := proto.LegacyEngine(c)
 	n.eng.mu.Lock()
 	n.hosts.Set(nodeHostsFor(c, n.eng.botmux.Enabled(), n.logf)...)
-	n.blockedSessions().Sync(n.hosts)
+	n.namedSessions.At(n.dir, n.logger).Sync(n.hosts)
 	n.eng.botmux.SyncOwner(n.hosts)
 	n.resetSignals()
 	n.eng.name, n.eng.set = engine, &c
@@ -313,7 +298,7 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 	gen := n.inventory.SwitchGeneration(&n.outsideListGen)                          // a list begun before the switch is not published after it
 	n.panePIDs = map[string]panePID{}
 	n.codexPanePIDs = nil
-	n.observations.ResetLocked()
+	n.observations.Reset()
 	terms := n.terms.Take(func(string) bool { return true })
 	n.mu.Unlock()
 	n.sent.Forget() // the new engine's list goes once even when the old one's was the same (sessions_sent.go)
@@ -343,7 +328,7 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 
 var engineDrivers = engineRegistry{
 	proto.EngineHerdr: {newHost: openHerdrHost},
-	proto.EngineHerdrCore: {newHost: func(logf engineLog) host.Host {
+	proto.EngineHerdrCore: {newHost: func(logf func(string, ...any)) host.Host {
 		client := herdrcore.New()
 		client.Log = logf
 		return newHerdrCoreHost(client)
@@ -357,7 +342,7 @@ var engineDrivers = engineRegistry{
 	proto.EngineT3Code: {probe: (*Node).t3codeEngine},
 }
 
-func openHerdrHost(logf engineLog) host.Host {
+func openHerdrHost(logf func(string, ...any)) host.Host {
 	client := herdr.New()
 	client.Log = logf
 	if own := herdr.OwnSession(); logf != nil && own != "" {

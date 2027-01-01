@@ -301,7 +301,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 		}
 		unknown = append(unknown, a)
 	}
-	n.observations.ObserveLocked(unknown, time.Now())
+	n.observations.Observe(unknown, time.Now())
 	n.mu.Unlock()
 	var omps []familyNote
 	for _, a := range family {
@@ -357,8 +357,8 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			// The process file is the pane's session. Remember it so the next empty read (a missed scan, a pid of 0,
 			// the socket down) does not fall through to a stale hook binding or the newest transcript — often the
 			// parent this pane forked from, whose files stay newer. A new file (/resume, a fork) replaces it.
-			n.observations.Remember(&n.mu, a.PaneID, id)
-		} else if remembered := n.observations.Session(&n.mu, a.PaneID); remembered != "" {
+			n.observations.Remember(a.PaneID, id)
+		} else if remembered := n.observations.Session(a.PaneID); remembered != "" {
 			id = remembered
 		}
 		if j, ok := parked[id]; ok { // the same, as the pane's own claude tells it
@@ -382,7 +382,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			}
 		}
 		if id == "" || liveTaken(m, id) {
-			if n.observations.Fresh(&n.mu, a.PaneID) {
+			if n.observations.Fresh(a.PaneID) {
 				continue // its claude has not written sessions/<pid>.json yet; the newest transcript is an older session
 			}
 			id = n.guessSession(a, m)
@@ -721,7 +721,7 @@ func (n *Node) followScanLocked(agents []host.Agent, moves []launchMove) {
 			}
 		}
 	}
-	n.observations.PruneLocked(&n.panes)
+	n.observations.Prune(n.panes.View())
 }
 
 // agyScan is what the scan that found m, judged by v, knows of its Antigravity panes besides the rows. heard is as

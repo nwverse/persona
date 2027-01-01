@@ -64,7 +64,7 @@ func TestAPidFileNotFoundIsLookedForAgainSoon(t *testing.T) {
 	})
 	n, home := testNode(t)
 	n.hosts, n.panePIDs = herdrHosts(h), map[string]panePID{}
-	if got := n.sessionFromProcess("w:p1"); got != "" {
+	if got := n.sessionFromProcessIn("w:p1", nil); got != "" {
 		t.Fatalf("no pid file yet, got %q", got)
 	}
 	dir := filepath.Join(home, ".claude", "sessions")
@@ -75,7 +75,7 @@ func TestAPidFileNotFoundIsLookedForAgainSoon(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.panePIDs["w:p1"] = panePID{checked: time.Now().Add(-scan.PanePIDRetry - time.Second)}
-	if got := n.sessionFromProcess("w:p1"); got != id {
+	if got := n.sessionFromProcessIn("w:p1", nil); got != id {
 		t.Fatalf("looked again after %v: %q, want %q", scan.PanePIDRetry, got, id)
 	}
 }

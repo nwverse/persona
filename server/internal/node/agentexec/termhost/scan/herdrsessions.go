@@ -26,24 +26,28 @@ import (
 )
 
 // Sessions remembers the blocked names and the ids seen in their panes.
-// The connection mutex protects these bindings together with pane and stream updates.
-type Sessions struct{ blocked termherdr.BlockedState }
+// Its lock protects both lists. Reads of durable records and calls to the
+// host, disk and peer run after the lock is released.
+type Sessions struct {
+	mu      sync.Mutex
+	blocked termherdr.BlockedState
+}
 
+// Blocking binds changes to the directory where they are persisted.
 type Blocking struct {
 	sessions *Sessions
-	mu       *sync.Mutex
 	dir      string
 	logger   *log.Logger
 }
 
-func (s *Sessions) At(mu *sync.Mutex, dir string, logger *log.Logger) Blocking {
-	return Blocking{s, mu, dir, logger}
+func (s *Sessions) At(dir string, logger *log.Logger) Blocking {
+	return Blocking{s, dir, logger}
 }
 
 // Apply applies the hub's blocked named herdr sessions list.
 func (n Blocking) Apply(names []string, hosts *host.Registry, book *panes.PaneBook, streams *termhost.Streams, peer *rpc.Peer) bool {
 	clean := proto.CleanBlockedHerdrSessions(names)
-	n.mu.Lock()
+	n.sessions.mu.Lock()
 	v := book.View()
 	before := n.sessions.blocked.Names()
 	newlyBlocked := map[string]bool{}
@@ -67,7 +71,7 @@ func (n Blocking) Apply(names []string, hosts *host.Registry, book *panes.PaneBo
 	}
 	n.sessions.blocked.SetNames(clean)
 	changed := !slices.Equal(before, clean)
-	n.mu.Unlock()
+	n.sessions.mu.Unlock()
 
 	n.Sync(hosts)
 	if !changed {
@@ -89,14 +93,14 @@ func (n Blocking) Sync(hosts *host.Registry) {
 	if !ok || h.NamedSessions() == nil {
 		return
 	}
-	n.mu.Lock()
+	n.sessions.mu.Lock()
 	blocked := n.sessions.blocked.Names()
-	n.mu.Unlock()
+	n.sessions.mu.Unlock()
 	h.NamedSessions().SetBlocked(blocked)
 }
 
 func (n Blocking) endBlockedHerdrStreams(blocked map[string]bool, book *panes.PaneBook, streams *termhost.Streams, peer *rpc.Peer) {
-	n.mu.Lock()
+	n.sessions.mu.Lock()
 	v := book.View()
 	ended := streams.Take(func(id string) bool {
 		sess := ""
@@ -109,7 +113,7 @@ func (n Blocking) endBlockedHerdrStreams(blocked map[string]bool, book *panes.Pa
 		}
 		return blocked[sess]
 	})
-	n.mu.Unlock()
+	n.sessions.mu.Unlock()
 	streams.End(peer, ended, "this herdr session is blocked in Persona settings")
 }
 
@@ -118,8 +122,8 @@ func (n Blocking) Has(name string) bool {
 	if name == "" {
 		return false
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.sessions.mu.Lock()
+	defer n.sessions.mu.Unlock()
 	return n.sessions.blocked.Has(name)
 }
 
@@ -146,9 +150,9 @@ func (n Blocking) Note(sid, sess string) bool {
 	if sid == "" || sess == "" {
 		return false
 	}
-	n.mu.Lock()
+	n.sessions.mu.Lock()
 	changed := n.sessions.blocked.Has(sess) && n.sessions.blocked.NoteID(sid, sess)
-	n.mu.Unlock()
+	n.sessions.mu.Unlock()
 	if !changed { // every list names the sessions again: nothing to write, and the offline list stays
 		return false
 	}
@@ -161,14 +165,14 @@ func (n Blocking) Contains(sid string, records *record.Store) bool {
 	if sid == "" {
 		return false
 	}
-	n.mu.Lock()
+	n.sessions.mu.Lock()
 	if n.sessions.blocked.Empty() {
-		n.mu.Unlock()
+		n.sessions.mu.Unlock()
 		return false
 	}
 	sess := n.sessions.blocked.ID(sid)
 	blocked := sess != "" && n.sessions.blocked.Has(sess)
-	n.mu.Unlock()
+	n.sessions.mu.Unlock()
 	if !blocked && records != nil {
 		if st, ok := records.Get(sid); ok && st.Pane() != "" {
 			blocked = n.PaneBlocked(st.Pane())
@@ -193,19 +197,19 @@ func (n Blocking) Load() {
 		n.logger.Printf("blocked herdr sessions: %v", err)
 		return
 	}
-	n.mu.Lock()
 	blocked, ids := termherdr.CleanBlockedDisk(disk)
+	n.sessions.mu.Lock()
 	n.sessions.blocked.Load(blocked, ids)
-	n.mu.Unlock()
+	n.sessions.mu.Unlock()
 }
 
 func (n Blocking) save() {
 	if n.dir == "" {
 		return
 	}
-	n.mu.Lock()
+	n.sessions.mu.Lock()
 	disk := n.sessions.blocked.Disk()
-	n.mu.Unlock()
+	n.sessions.mu.Unlock()
 	if disk.Blocked == nil {
 		disk.Blocked = []string{}
 	}

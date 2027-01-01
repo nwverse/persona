@@ -861,12 +861,12 @@ func TestEngineHerdrHostDrivesNamedSessions(t *testing.T) {
 	t.Setenv("HERDR_SOCKET_PATH", "")
 	t.Setenv("HERDR_SESSION", "")
 	t.Setenv("PERSONA_HOME", "")
-	hs := engineHosts(proto.EngineHerdr, nil)
+	hs := engineDrivers.hosts(proto.EngineHostsOf(proto.EngineHerdr), nil)
 	if h, ok := hs[0].(*herdrHost); !ok || h.NamedSessions() == nil {
 		t.Fatalf("engine host %#v drives no named sessions", hs[0])
 	}
 	t.Setenv("HERDR_SESSION", "work") // a node told to use a session of its own
-	if h := engineHosts(proto.EngineHerdr, nil)[0].(*herdrHost); h.NamedSessions() != nil || h.OwnSession() != "work" {
+	if h := engineDrivers.hosts(proto.EngineHostsOf(proto.EngineHerdr), nil)[0].(*herdrHost); h.NamedSessions() != nil || h.OwnSession() != "work" {
 		t.Errorf("a node on session work: named %v, own %q", h.NamedSessions(), h.OwnSession())
 	}
 }
