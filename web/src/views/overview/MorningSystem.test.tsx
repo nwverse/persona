@@ -64,7 +64,7 @@ function deferred<T = unknown>(): Deferred<T> {
 }
 
 function localYesterdayKey(now: Date): string {
-  return localDayKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1));
+  return new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate() - 1)).toISOString().slice(0, 10);
 }
 
 function daysAnswer(yesterday: string, today: string, yesterdayTokens: number) {
