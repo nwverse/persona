@@ -5196,7 +5196,10 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const harness = session && !assistant ? sessionAgentName(session) : undefined;
   // Streaming makes the turn live again, but an Agent's existing wait / subagent bar stays as it was while the answer
   // streams. Only the new command line is withheld there; in a quiet turn the four-kind order decides the bar.
-  const commandQueueHeld = session?.agent === "agy" && session.background_waiting === true && hasBlockingBackgroundCommand(session);
+  const legacyBackgroundWork = Boolean(session && typeof session.waiting === "boolean" &&
+    session.background_tasks_count === undefined && (session.background_count ?? 0) > 0);
+  const commandQueueHeld = session?.agent === "agy" && session.background_waiting === true &&
+    (hasBlockingBackgroundCommand(session) || legacyBackgroundWork);
   // The stale wait flag can outlive the turn. Hide only the background-only presentation; once the foreground turn is
   // active again, keep the normal dock and live status.
   const taskOnlyWait = Boolean(session && isPureBackgroundWait(session) && !hasBlockingBackgroundCommand(session));
