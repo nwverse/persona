@@ -363,7 +363,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		}
 		ref, _ := ctx.Value(startOwnerKey{}).(*startOwnerRef)
 		var cancel context.CancelFunc
-		ctx, cancel = codexstart.ReviewContext(ctx, n.peer, ref != nil && n.handsOn != nil)
+		ctx, cancel = codexstart.ReviewContext(ctx, n.peer, ref != nil && n.processes.Resident() != nil)
 		defer cancel()
 		p := codexstart.ReviewPorts{Host: h, Created: created, Session: anchor, RawThread: id, CardID: randHex(16), Wait: n.codexStartWait(pane, codexStartPoll, codexStartWait),
 			Ask: n.askCodexReview, Connected: func() bool { return n.reviewSeat().connected() },

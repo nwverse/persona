@@ -54,7 +54,7 @@ func (c *Component) pushCursorHistory(ctx context.Context, machine string) {
 		return
 	}
 	for _, d := range c.host.DeviceList(ctx) {
-		if !d.Online || (machine != "" && d.ID != machine && !c.host.SameMachine(d.ID, machine)) || c.host.MachinePending(ctx, d.ID) {
+		if !d.Online || (machine != "" && d.ID != machine && !c.samePhysicalMachine(d.ID, machine)) || c.host.MachinePending(ctx, d.ID) {
 			continue
 		}
 		go func() {

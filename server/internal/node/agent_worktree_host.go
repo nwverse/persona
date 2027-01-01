@@ -37,7 +37,7 @@ func (n *Node) worktreeAdd(ctx context.Context, kind, cwd, branch, nameHint stri
 	if err != nil {
 		return res, sessionexec.Refusal("not_a_repository", "the folder is not in a Git repository", nil)
 	}
-	h, _ := n.hostOfKind(kind) // the host's checkouts directory; without one, herdr's
+	h, _ := n.browser().HostOfKind(kind, n.defaultKind) // the host's checkouts directory; without one, herdr's
 	branch = strings.TrimSpace(branch)
 	// On Orca, Orca makes it, under the Orca worktree the folder is (hostorca_agentworktree.go).
 	if o, ok := h.(*orcaHost); ok {
@@ -60,7 +60,7 @@ func (n *Node) worktreeStatusOn(ctx context.Context, kind, cwd string, rt *runti
 	if runtime {
 		place = runtimeCheckoutPlace{n: n, rt: rt}
 	} else {
-		h, _ := n.hostOfKind(kind)
+		h, _ := n.browser().HostOfKind(kind, n.defaultKind)
 		place = terminalCheckoutPlace{n: n, h: h}
 	}
 	return n.localWorkspace().AgentWorktreeStatus(ctx, cwd, place, runtime)
@@ -80,7 +80,7 @@ func (n *Node) worktreeRemove(ctx context.Context, kind, path string, deleteBran
 	// made it (taskworkspace/local/review_copy.go). An engine runtime made no workspace of it, so the runtime's way refused it as
 	// not_our_worktree, which the manager reads as gone already: every copy stayed on the disk (#8135).
 	if runtime {
-		h, _ := n.hostOfKind(kind)
+		h, _ := n.browser().HostOfKind(kind, n.defaultKind)
 		if n.localWorkspace().IsReviewCopy(ctx, h, p) {
 			rt, runtime = nil, false
 		}
@@ -104,7 +104,7 @@ func (n *Node) worktreeRemove(ctx context.Context, kind, path string, deleteBran
 	// Orca holds as a project of its own (a folder project's, made with Git, #13363) goes the git way, and Orca then
 	// forgets the project.
 	var forget func()
-	if h, _ := n.hostOfKind(kind); h != nil {
+	if h, _ := n.browser().HostOfKind(kind, n.defaultKind); h != nil {
 		if o, ok := h.(*orcaHost); ok {
 			w, lookupErr := o.AgentWorktreeAt(ctx, st.Path)
 			if lookupErr != nil {

@@ -679,6 +679,36 @@ pub unsafe extern "C" fn persona_core_project_tool_names(input: *const u8, lengt
     unsafe { replay_json(input, length, persona_core_domain::tool_names::project_json) }
 }
 
+/// Replay reply language and the three translation offers off the UI thread.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_reply_language(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::reply_language::project_json) }
+}
+
+/// Borrow raw, straight RGBA8 rather than a JSON pixel array. Check the byte budget before making a slice.
+///
+/// # Safety
+/// For a valid byte length, a non-null `rgba` must be readable and immutable for `length` bytes during this call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_look_colors(rgba: *const u8, length: usize) -> PersonaCoreBytes {
+    use persona_core_domain::look_colors;
+    catch_unwind(AssertUnwindSafe(|| {
+        if rgba.is_null() || !look_colors::valid_length(length) {
+            return None;
+        }
+        let seed = look_colors::project_json(unsafe { slice(rgba, length) }).ok()?;
+        Some(PersonaCoreBytes::from_vec(seed.into_bytes()))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_else(PersonaCoreBytes::empty)
+}
+
 /// Applies one question-answer operation (`persona_core::answer::Input`). Returns the complete `Transition` JSON, or
 /// an empty buffer when the operation is not allowed to produce one (invalid page, out-of-range option). Pure
 /// function, same buffer ownership as `persona_core_project_sort`.

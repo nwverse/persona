@@ -813,3 +813,74 @@ func TestRapidMovingWithinWindowMonotonicity(t *testing.T) {
 		}
 	})
 }
+
+// TestRapidClassifyViewsPartialOmitsHistoricalAndMatchesWhole verifies that:
+//  1. Whole snapshots fold all historical rows into listed[""] and omit per-ID historical entries.
+//  2. Partial snapshots omit historical rows completely (neither listed[id] nor listed[""]) so
+//     merging into a whole snapshot never duplicates a historical row alongside listed[""].
+//  3. Active (non-historical) rows in a partial snapshot produce the exact same class, fingerprint,
+//     and next_change_at clock as in the whole snapshot.
+func TestRapidClassifyViewsPartialOmitsHistoricalAndMatchesWhole(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		type row struct {
+			class todoview.Class
+			fp    [32]byte
+			at    time.Time
+		}
+		n := rapid.IntRange(1, 12).Draw(t, "n")
+		facts := make([]todoview.Facts, n)
+		views := make([]assistantwire.TodoSummary, n)
+		sums := make([]assistantwire.TaskSummary, n)
+		hist := make([]bool, n)
+		now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+		for i := range n {
+			id := "todo_" + string(rune('a'+i))
+			facts[i] = todoview.Facts{ID: id}
+			hist[i] = rapid.Bool().Draw(t, "hist_"+id)
+			sums[i] = rapidTaskSummary(t)
+			sums[i].ID = assistantwire.TaskID(id)
+			if !hist[i] && rapid.Bool().Draw(t, "hasClock_"+id) {
+				views[i].NextChangeAt = now.Add(time.Duration(i+1) * time.Minute)
+			}
+		}
+		cachesWhole := make([][32]byte, n)
+		listedWhole, nextWhole := ClassifyViews(facts, views, true, func(i int) (assistantwire.TaskSummary, bool, time.Time, *[32]byte) {
+			return sums[i], true, views[i].NextChangeAt, &cachesWhole[i]
+		}, func(i int) bool { return hist[i] }, func(c todoview.Class, fp [32]byte, at time.Time) row { return row{c, fp, at} })
+
+		cachesPartial := make([][32]byte, n)
+		listedPartial, nextPartial := ClassifyViews(facts, views, false, func(i int) (assistantwire.TaskSummary, bool, time.Time, *[32]byte) {
+			return sums[i], true, views[i].NextChangeAt, &cachesPartial[i]
+		}, func(i int) bool { return hist[i] }, func(c todoview.Class, fp [32]byte, at time.Time) row { return row{c, fp, at} })
+
+		if _, hasEmpty := listedPartial[""]; hasEmpty {
+			t.Fatal("partial ClassifyViews emitted cold digest key \"\"")
+		}
+		anyHist := false
+		for i := range n {
+			id := facts[i].ID
+			if hist[i] {
+				anyHist = true
+				if _, ok := listedWhole[id]; ok {
+					t.Fatalf("whole ClassifyViews retained per-ID historical row %s", id)
+				}
+				if _, ok := listedPartial[id]; ok {
+					t.Fatalf("partial ClassifyViews emitted historical row %s", id)
+				}
+				if _, ok := nextPartial[id]; ok {
+					t.Fatalf("partial ClassifyViews emitted clock for historical row %s", id)
+				}
+			} else {
+				if listedPartial[id] != listedWhole[id] {
+					t.Fatalf("active row %s diverged between whole and partial ClassifyViews", id)
+				}
+				if !nextPartial[id].Equal(nextWhole[id]) {
+					t.Fatalf("active row %s clock diverged: partial=%v whole=%v", id, nextPartial[id], nextWhole[id])
+				}
+			}
+		}
+		if _, hasCold := listedWhole[""]; hasCold != anyHist {
+			t.Fatalf("whole cold digest presence=%v, want %v", hasCold, anyHist)
+		}
+	})
+}
