@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/frontlane"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
@@ -300,7 +301,7 @@ func (s *Service) relayRefusedNotice(ctx context.Context, machine, to string, ms
 	if c, ok := s.session(ctx, machine, to); ok {
 		name = conversationName(c, s.settings(ctx).Main)
 	}
-	about.Language, about.Tool, about.ID, about.Title, about.Excerpt = answerLanguage(s.hello(ctx).Locale), msg.Tool, to, name, clip(oneLine(msg.Text), 120)
+	about.Language, about.Tool, about.ID, about.Title, about.Excerpt = answerLanguage(s.hello(ctx).Locale), msg.Tool, to, name, cmp.Or(frontlane.Words(msg), clip(oneLine(msg.Text), 120))
 	return relay.Message{From: to, FromTitle: "对话「" + name + "」", Tool: relay.RefusedTool, State: supervisequeue.NoticeState(about), Text: prompts.RenderRelayRefused(about), // i18n-ignore: the queue's label, as the task notices'
 		At: time.Now().UTC()}, true
 }

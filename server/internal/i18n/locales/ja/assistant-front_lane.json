@@ -1,3 +1,5 @@
 {
-  "answered": "質問：{said}\n\n{answer}"
+  "answered": "質問：{said}\n\n{answer}",
+  "handed": "メッセージ：{said}\n\n「{lead}」に渡しました。結果はこのチャットに届きます。",
+  "taken_back": "このメッセージはすでに Persona に届いています。"
 }

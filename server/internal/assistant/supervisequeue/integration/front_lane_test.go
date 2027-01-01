@@ -14,10 +14,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/frontlane"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	devicestate "github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // laneStore keeps the work events too, as the database returns them.
@@ -56,6 +60,8 @@ func (s *laneStore) FrontLaneClaim(_ context.Context, conversation, id string) (
 	return s.claims[i], true, nil
 }
 
+var _ frontlane.Store = (*laneStore)(nil)
+
 func (s *laneStore) ClaimFrontLane(ctx context.Context, c db.FrontLaneClaim) (db.FrontLaneClaim, error) {
 	if old, ok, _ := s.FrontLaneClaim(ctx, c.Conversation, c.ClientMsgID); ok {
 		return old, nil
@@ -66,14 +72,26 @@ func (s *laneStore) ClaimFrontLane(ctx context.Context, c db.FrontLaneClaim) (db
 	return c, nil
 }
 
-func (s *laneStore) FrontLaneAnswers(_ context.Context, _ string, _ time.Time, _ int) (out []db.FrontLaneClaim, _ error) {
+func (s *laneStore) ReturnFrontLane(_ context.Context, conversation, id, _ string) (bool, error) {
 	s.eventsMu.Lock()
 	defer s.eventsMu.Unlock()
-	return slices.DeleteFunc(slices.Clone(s.claims), func(c db.FrontLaneClaim) bool { return c.Claim != db.FrontLaneFront }), nil
+	i := slices.IndexFunc(s.claims, func(c db.FrontLaneClaim) bool {
+		return c.Conversation == conversation && c.ClientMsgID == id && c.Claim == db.FrontLaneLead
+	})
+	if i >= 0 {
+		s.claims[i].Claim, s.claims[i].Lead, s.claims[i].Said = db.FrontLaneMain, "", ""
+	}
+	return i >= 0, nil
+}
+
+func (s *laneStore) FrontLaneTaken(_ context.Context, _ string, _ time.Time, _ int) (out []db.FrontLaneClaim, _ error) {
+	s.eventsMu.Lock()
+	defer s.eventsMu.Unlock()
+	return slices.DeleteFunc(slices.Clone(s.claims), func(c db.FrontLaneClaim) bool { return c.Claim == db.FrontLaneMain }), nil
 }
 
 func (s *laneStore) TellFrontLane(ctx context.Context, _, by string) ([]db.FrontLaneClaim, error) {
-	rows, _ := s.FrontLaneAnswers(ctx, "", time.Time{}, 0)
+	rows, _ := s.FrontLaneTaken(ctx, "", time.Time{}, 0)
 	s.eventsMu.Lock()
 	defer s.eventsMu.Unlock()
 	if s.toldBy == nil {
@@ -115,6 +133,62 @@ func (s *laneStore) WorkEvents(_ context.Context, since time.Time) ([]db.WorkEve
 	s.eventsMu.Lock()
 	defer s.eventsMu.Unlock()
 	return slices.DeleteFunc(slices.Clone(s.events), func(e db.WorkEvent) bool { return e.At.Before(since) }), nil
+}
+
+func (s *laneStore) Feed(_ context.Context, conversation string, since time.Time, _ int) ([]db.FeedRow, error) {
+	s.eventsMu.Lock()
+	defer s.eventsMu.Unlock()
+	return slices.DeleteFunc(slices.Clone(s.feed), func(r db.FeedRow) bool { return r.Conversation != conversation || !r.At.After(since) }), nil
+}
+
+func (s *laneStore) OpenTaskPlans(context.Context) ([]db.TaskPlanRow, error) { return nil, nil }
+
+// laneHub reaches one computer and knows of another one that is away.
+type laneHub struct {
+	*backlogHub
+	live *laneLive
+}
+
+// laneLive is what the apps were told of receipts, in order.
+type laneLive struct {
+	mu     sync.Mutex
+	states []assistantwire.FrontLaneState
+}
+
+func (h laneHub) Broadcast(_ context.Context, b assistant.Broadcast) {
+	var ev assistantwire.FeedEvent
+	var body assistantwire.FeedNoticeBody
+	if json.Unmarshal(b.Message, &ev) == nil && json.Unmarshal(ev.Item.Body, &body) == nil && body.FrontLane != nil && body.FrontLane.Lead != nil {
+		h.live.mu.Lock()
+		defer h.live.mu.Unlock()
+		h.live.states = append(h.live.states, body.FrontLane.Lead.State)
+	}
+}
+
+func (h laneHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
+	if call.Method == assistant.DeviceDevicesList {
+		return json.RawMessage(`{"devices":[{"id":"server","online":true,"reachable":true},{"id":"away","online":false}]}`), nil
+	}
+	return h.backlogHub.DeviceCall(ctx, call)
+}
+
+const laneHome = "/home/u"
+
+// laneDevices says where the computer keeps the conversations, which is what makes them Persona's.
+type laneDevices struct{ autoReviewDevices }
+
+func (d laneDevices) Summary(id string) (devicestate.Summary, bool) {
+	s, ok := d.autoReviewDevices.Summary(id)
+	s.Home = laneHome
+	return s, ok
+}
+
+func (d laneDevices) List() []devicestate.Summary {
+	list := d.autoReviewDevices.List()
+	for i := range list {
+		list[i].Home = laneHome
+	}
+	return list
 }
 
 // laneModule is a module that routes owner messages, and keeps those it was asked about.
@@ -316,6 +390,200 @@ func TestFrontLaneAnswers(t *testing.T) {
 		svc.ConversationSent(t.Context(), assistant.ConversationSent{MachineID: "server", SessionID: "main-conv", ClientMsgID: "message-0002", Outcome: assistantwire.ConversationFailed})
 		if text, _ := send(svc, "message-0004", "And the one after")["text"].(string); strings.Count(text, "How many are left?") != 1 {
 			t.Errorf("the next message goes out as %q", text)
+		}
+	})
+}
+
+// A message that belongs to a lead goes to that lead once, as the owner's own words, and its receipt follows it. Nothing
+// of it reaches the main conversation but that it was handed on, or the whole words when the lead does not take them.
+func TestFrontLaneHandsToLead(t *testing.T) {
+	const words = "Please move the blue button"
+	type world struct {
+		svc      *assistant.Service
+		hub      *backlogHub
+		st       *laneStore
+		live     *laneLive
+		asked    *[]modapi.OwnerMessage
+		start    func(main, lead string)
+		sessions func(main, lead string)
+	}
+	run := func(name string, seed map[string]any, test func(t *testing.T, w *world)) {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := &world{st: &laneStore{backlogStore: newBacklogStore(false)}, hub: &backlogHub{}, live: &laneLive{}}
+				settings := map[string]any{"machine_id": "server", "main": "main-conv", "leaders": []string{"lead-conv", "away-conv", "health-conv", "spent-conv"}, "front_lane": true}
+				maps.Copy(settings, seed)
+				w.st.seedSetting("assistant", settings)
+				devices := &autoReviewHub{sessions: map[string][]proto.Session{}}
+				rows := func(main, lead string) []proto.Session {
+					list := []proto.Session{
+						{SessionID: "main-conv", MachineID: "server", Assistant: true, Status: main},
+						{SessionID: "lead-conv", MachineID: "server", Assistant: true, Status: lead, Title: "Website"},
+						{SessionID: "away-conv", MachineID: "away", Assistant: true, Status: proto.StatusIdle, Title: "Away"},
+						{SessionID: "health-conv", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Title: "Health", Space: "health"},
+						{SessionID: "spent-conv", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Title: "Spent", TurnErrorKind: proto.TurnErrorUsageLimit},
+					}
+					for i := range list {
+						list[i].Cwd = identity.StateDirOn(laneHome, "", identity.AssistantDirName("assistant"))
+					}
+					return list
+				}
+				w.sessions = func(main, lead string) {
+					list := rows(main, lead)
+					w.hub.mu.Lock()
+					w.hub.sessions = list
+					w.hub.mu.Unlock()
+					devices.mu.Lock()
+					devices.sessions["server"] = list
+					devices.mu.Unlock()
+					w.svc.SessionsChanged(t.Context(), assistant.DeviceSessions{MachineID: "server", Sessions: list})
+					synctest.Wait()
+				}
+				w.start = func(main, lead string) {
+					w.asked = &[]modapi.OwnerMessage{}
+					w.hub.sessions = rows(main, lead)
+					w.svc = assistant.New(assistant.Options{Hub: laneHub{w.hub, w.live}, Modules: []modapi.Module{laneModule{new(sync.Mutex), w.asked}},
+						Devices: laneDevices{autoReviewDevices{hub: devices}}, Store: func() assistant.Store { return w.st }})
+					w.sessions(main, lead)
+				}
+				test(t, w)
+			})
+		})
+	}
+	send := func(t *testing.T, w *world, id, text, back string) map[string]any {
+		t.Helper()
+		params := map[string]any{"text": text, "client_msg_id": id}
+		if back != "" {
+			params[assistantwire.FrontLaneBackParam] = back
+		}
+		out, err := w.svc.SendParams(t.Context(), assistant.SendParams{MachineID: "server", SessionID: "main-conv", Human: true, FrontLane: true, Params: params})
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		return out
+	}
+	got := func(w *world, conversation, text string) (n int) {
+		for _, s := range w.hub.snapshotSends() {
+			if s.SessionID == conversation && strings.Contains(s.Text, text) {
+				n++
+			}
+		}
+		return n
+	}
+	receipt := func(t *testing.T, w *world) assistantwire.FrontLaneLead {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		w.svc.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/conversations/main-conv/feed?since=1999-01-01T00:00:00Z", nil))
+		var page struct {
+			Items []assistantwire.FeedItem
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatalf("%v: %s", err, rec.Body)
+		}
+		var found []assistantwire.FrontLaneLead
+		for _, it := range page.Items {
+			var body assistantwire.FeedNoticeBody
+			if json.Unmarshal(it.Body, &body) == nil && body.FrontLane != nil && body.FrontLane.Lead != nil && strings.Contains(body.Text, words) {
+				found = append(found, *body.FrontLane.Lead)
+			}
+		}
+		if len(found) != 1 {
+			t.Fatalf("%d receipts: %s", len(found), rec.Body)
+		}
+		return found[0]
+	}
+
+	run("an idle lead has it at once, and its result comes back", nil, func(t *testing.T, w *world) {
+		w.start(proto.StatusWorking, proto.StatusIdle)
+		for range 2 {
+			if out := send(t, w, "message-0001", words, ""); out[assistantwire.FrontLaneTakenParam] != true {
+				t.Fatalf("with the leads %+v the message goes out as %.200v", (*w.asked)[0].Leads, out)
+			}
+		}
+		if leads := (*w.asked)[0].Leads; len(*w.asked) != 1 || len(leads) != 1 || leads[0].ID != "lead-conv" {
+			t.Errorf("asked %d times, with the leads %+v: the others are away, in another space and out of their limit", len(*w.asked), leads)
+		}
+		if got(w, "lead-conv", words) != 1 || got(w, "main-conv", words) != 0 {
+			t.Fatalf("sent: %+v", w.hub.snapshotSends())
+		}
+		if text := w.hub.snapshotSends()[0].Text; !strings.Contains(text, `kind="owner-request" message_id="message-0001"`) || !strings.Contains(text, "in the main conversation while it was working") {
+			t.Errorf("the lead reads %s", text)
+		}
+		if r := receipt(t, w); r.ID != "lead-conv" || r.State != assistantwire.FrontLaneHanded {
+			t.Errorf("the receipt says %+v", r)
+		}
+		// The next manager finds the main conversation idle, and the app tries again.
+		w.start(proto.StatusIdle, proto.StatusIdle)
+		if out := send(t, w, "message-0001", words, ""); out[assistantwire.FrontLaneTakenParam] != true || got(w, "lead-conv", words) != 1 {
+			t.Errorf("after a restart the message goes out as %v, and the lead has it %d times", out, got(w, "lead-conv", words))
+		}
+		// The owner takes it back too late.
+		if out := send(t, w, "message-0009", words, "message-0001"); out[assistantwire.FrontLaneTakenParam] != true {
+			t.Errorf("the lead has it, and it goes to the main conversation as %v", out)
+		}
+		args, _ := json.Marshal(map[string]string{"id": "main-conv", "text": "The button is up now."})
+		if res := w.svc.Tool(t.Context(), assistant.ToolCall{MachineID: "server", SessionID: "lead-conv", Name: "conversation_send", Arguments: args}); res.IsError {
+			t.Fatalf("%+v", res)
+		}
+		synctest.Wait()
+		if r := receipt(t, w); got(w, "main-conv", "The button is up now.") != 1 || r.State != assistantwire.FrontLaneAnswered {
+			t.Errorf("the result came back %d times, and the receipt says %+v", got(w, "main-conv", "The button is up now."), r)
+		}
+		if got := slices.Compact(w.live.states); !slices.Equal(got, []assistantwire.FrontLaneState{assistantwire.FrontLaneWaiting, assistantwire.FrontLaneHanded, assistantwire.FrontLaneAnswered}) {
+			t.Errorf("the apps were told %q", got)
+		}
+		if text, _ := send(t, w, "message-0002", "Thanks", "")["text"].(string); !strings.Contains(text, words) || !strings.Contains(text, "Handed to: Website") || !strings.HasSuffix(text, "Thanks") {
+			t.Errorf("the main conversation is told %q", text)
+		}
+	})
+	run("a busy lead gets it after its turn, and a restart does not lose it", nil, func(t *testing.T, w *world) {
+		w.start(proto.StatusWorking, proto.StatusWorking)
+		send(t, w, "message-0001", words, "")
+		if r := receipt(t, w); got(w, "lead-conv", words) != 0 || r.State != assistantwire.FrontLaneWaiting || r.Waits != assistantwire.FrontLaneBusy {
+			t.Fatalf("the busy lead has it %d times, and the receipt says %+v", got(w, "lead-conv", words), r)
+		}
+		w.start(proto.StatusIdle, proto.StatusWorking)
+		w.sessions(proto.StatusIdle, proto.StatusIdle)
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		if r := receipt(t, w); got(w, "lead-conv", words) != 1 || got(w, "main-conv", words) != 0 || r.State != assistantwire.FrontLaneHanded {
+			t.Errorf("the lead has it %d times and the main conversation %d, and the receipt says %+v", got(w, "lead-conv", words), got(w, "main-conv", words), r)
+		}
+	})
+	run("taken back before a busy lead has it", nil, func(t *testing.T, w *world) {
+		w.start(proto.StatusWorking, proto.StatusWorking)
+		send(t, w, "message-0001", words, "")
+		out := send(t, w, "message-0009", words, "message-0001")
+		if text, _ := out["text"].(string); text != words || out[assistantwire.FrontLaneTakenParam] != nil || out[assistantwire.FrontLaneBackParam] != nil {
+			t.Fatalf("the message goes back as %v", out)
+		}
+		w.sessions(proto.StatusWorking, proto.StatusIdle)
+		if r := receipt(t, w); got(w, "lead-conv", words) != 0 || r.State != assistantwire.FrontLaneReturned {
+			t.Errorf("the lead has it %d times, and the receipt says %+v", got(w, "lead-conv", words), r)
+		}
+	})
+	run("a lead that refuses it gives the main conversation the whole words", nil, func(t *testing.T, w *world) {
+		w.start(proto.StatusWorking, proto.StatusIdle)
+		long := words + " " + strings.Repeat("and then the next one ", 20) + "to the end."
+		w.hub.sendError = func(once string) error {
+			if strings.HasPrefix(once, "handover_front_") {
+				return &rpc.Error{Code: "channel_required", Message: "no", Data: json.RawMessage(`{"delivered":"none","retryable":false}`)}
+			}
+			return nil
+		}
+		send(t, w, "message-0001", long, "")
+		w.sessions(proto.StatusIdle, proto.StatusIdle)
+		time.Sleep(25 * time.Hour)
+		synctest.Wait()
+		if r := receipt(t, w); got(w, "main-conv", long) != 1 || r.State != assistantwire.FrontLaneRefused {
+			t.Errorf("the main conversation has it %d times, and the receipt says %+v", got(w, "main-conv", long), r)
+		}
+	})
+	run("a policy against sending to leads", map[string]any{"dispatch_policy": map[string]any{"rules": []map[string]any{{"conversation_class": "main", "deny": []string{"send_to_leader"}}}}}, func(t *testing.T, w *world) {
+		w.start(proto.StatusWorking, proto.StatusIdle)
+		if out := send(t, w, "message-0001", words, ""); out["text"] != words || len((*w.asked)[0].Leads) != 0 || got(w, "lead-conv", words) != 0 {
+			t.Errorf("the message goes out as %v, with the leads %+v", out, (*w.asked)[0].Leads)
 		}
 	})
 }

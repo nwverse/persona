@@ -5,11 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -33,22 +35,30 @@ const (
 	earlierFor  = time.Hour
 )
 
+// What a manager that starts looks at: claims this old, and this many.
+const (
+	recoverFor  = 24 * time.Hour
+	recoverMost = 20
+)
+
 // Store keeps who took each message.
 type Store interface {
 	FrontLaneClaim(ctx context.Context, conversation, id string) (db.FrontLaneClaim, bool, error)
 	ClaimFrontLane(ctx context.Context, c db.FrontLaneClaim) (db.FrontLaneClaim, error)
-	FrontLaneAnswers(ctx context.Context, conversation string, since time.Time, most int) ([]db.FrontLaneClaim, error)
+	ReturnFrontLane(ctx context.Context, conversation, id, by string) (bool, error)
+	FrontLaneTaken(ctx context.Context, conversation string, since time.Time, most int) ([]db.FrontLaneClaim, error)
 	TellFrontLane(ctx context.Context, conversation, by string) ([]db.FrontLaneClaim, error)
 	FrontLaneNotTold(ctx context.Context, conversation, by string) error
 }
 
-// Lane takes the owner's messages to the main conversation that can be answered while it works (#52083). Every message
-// gets one claim, written before anything acts on it: whoever holds the claim is the only one that answers. What cannot
-// be answered, in time or at all, is the conversation's, and goes the way it always did.
+// Lane takes the owner's messages to the main conversation that can be answered while it works, or that belong to a
+// direction lead (#52083). Every message gets one claim, written before anything acts on it: whoever holds the claim is
+// the only one that acts. Everything else, and any doubt, is the conversation's, and goes the way it always did.
 type Lane struct {
 	line    *Line
 	store   Store
 	router  modapi.OwnerMessageRouter // the loaded module that decides and answers, nil without one
+	leads   Leads
 	state   func() (string, bool)
 	message func(ctx context.Context, text string) modapi.OwnerMessage
 	show    func(ctx context.Context, id string, a assistantwire.FrontLaneAnswer) error
@@ -56,19 +66,21 @@ type Lane struct {
 }
 
 // New is the lane of one conversation. state is what the conversation is doing and whether that is work, message the
-// owner's message as router is given it, show puts an answer into the conversation's feed, once for each id, and
-// decided counts a decision.
-func New(line *Line, store Store, router modapi.OwnerMessageRouter, state func() (string, bool),
+// owner's message as router is given it, show puts an answer or a receipt into the conversation's feed, once for each
+// id, and decided counts a decision.
+func New(line *Line, store Store, router modapi.OwnerMessageRouter, leads Leads, state func() (string, bool),
 	message func(ctx context.Context, text string) modapi.OwnerMessage,
 	show func(ctx context.Context, id string, a assistantwire.FrontLaneAnswer) error,
 	decided func(state, outcome, by string, took time.Duration)) Lane {
-	return Lane{line: line, store: store, router: router, state: state, message: message, show: show, decided: decided}
+	return Lane{line: line, store: store, router: router, leads: leads, state: state, message: message, show: show, decided: decided}
 }
 
-// Take decides who has the owner's message p and says whether it was answered here. Then it must not be delivered. An
-// error means that nobody has it, and the sender tries again.
+// Take decides who has the owner's message p and says whether somebody beside the conversation does. Then it must not be
+// delivered. An error means that the sender tries again.
 func (l Lane) Take(ctx context.Context, p assistantwire.SendParams) (bool, error) {
 	l.line.recovered.Do(func() { _ = l.Recover(ctx, p.SessionID) }) // an answer it misses comes with a retry of its message
+	back, _ := p.Params[assistantwire.FrontLaneBackParam].(string)
+	delete(p.Params, assistantwire.FrontLaneBackParam)
 	id, text, plain := ownWords(p)
 	before, leave := l.line.enter(p.SessionID)
 	defer leave()
@@ -81,71 +93,135 @@ func (l Lane) Take(ctx context.Context, p assistantwire.SendParams) (bool, error
 		return false, fmt.Errorf("front lane: %w", err)
 	}
 	if !claimed {
-		c = db.FrontLaneClaim{Conversation: p.SessionID, ClientMsgID: id, Claim: db.FrontLaneMain}
-		if answer := l.answer(ctx, p, text, len(before)); answer != "" {
-			c.Claim, c.Said, c.Answer = db.FrontLaneFront, text, answer
+		if back == "" {
+			c = l.decide(ctx, p, text, len(before))
+		} else if returned, err := l.giveBack(ctx, p.SessionID, back, id); err != nil || !returned {
+			return err == nil, err
+		} else {
+			c = db.FrontLaneClaim{Claim: db.FrontLaneMain}
 		}
-		c.At = time.Now().UTC()
+		c.Conversation, c.ClientMsgID, c.At = p.SessionID, id, time.Now().UTC()
 		if c, err = l.store.ClaimFrontLane(ctx, c); err != nil {
 			return false, fmt.Errorf("front lane: %w", err)
 		}
 	}
-	if c.Claim != db.FrontLaneFront {
+	if c.Claim == db.FrontLaneMain {
 		wait(ctx, before)
 		return false, nil
 	}
-	return true, l.put(ctx, c)
+	return true, l.settle(ctx, c, claimed)
 }
 
-// answer is the front lane's answer to text, "" when the message is the conversation's.
-func (l Lane) answer(ctx context.Context, p assistantwire.SendParams, text string, deciding int) (answer string) {
+// errTakenBack refuses to send a message a second time. Its sender keeps the words, so nothing is lost when the first time
+// failed and nobody heard.
+var errTakenBack = i18n.Err("assistant-front_lane.taken_back")
+
+// giveBack takes message id from the lead it was handed to, for the conversation to get it as message by. false: the lead
+// keeps it. An error when the conversation has it already, as another message.
+func (l Lane) giveBack(ctx context.Context, conversation, id, by string) (bool, error) {
+	c, ok, err := l.store.FrontLaneClaim(ctx, conversation, id)
+	if err != nil || !ok {
+		return err == nil, err // no claim: it is long gone, and its words are a new message
+	}
+	give := func() (bool, error) { return l.store.ReturnFrontLane(ctx, conversation, id, by) }
+	if c.Claim != db.FrontLaneLead {
+		if returned, err := give(); err != nil || returned {
+			return returned, err
+		}
+		return false, errTakenBack
+	}
+	returned, err := l.leads.back(ctx, c, give)
+	if err == nil && !returned {
+		err = l.settle(ctx, c, true) // a manager that stopped in between may have left it with nobody
+	}
+	return returned, err
+}
+
+// settle does what claim c says: it shows the answer, or hands the message to the lead and shows that. Each happens once
+// however often it is called. again: it may have been called for c before.
+func (l Lane) settle(ctx context.Context, c db.FrontLaneClaim, again bool) error {
+	ctx = context.WithoutCancel(ctx)
+	shown := assistantwire.FrontLaneAnswer{ClientMsgID: wireids.ClientMsgID(c.ClientMsgID), Said: c.Said, Answer: c.Answer}
+	if c.Claim != db.FrontLaneLead {
+		return l.show(ctx, receiptPrefix+key(c), shown)
+	}
+	if err := l.leads.open(ctx, c); err != nil {
+		return err
+	}
+	shown.Lead = l.leads.receipt(ctx, c)
+	if err := l.show(ctx, receiptPrefix+key(c), shown); err != nil {
+		return err
+	}
+	return l.leads.hand(ctx, c, again)
+}
+
+// key names message c in the hand-overs and the feed.
+func key(c db.FrontLaneClaim) string {
+	sum := sha256.Sum256([]byte(c.Conversation + "\x00" + c.ClientMsgID))
+	return hex.EncodeToString(sum[:12])
+}
+
+// decide is who takes text, before it is claimed: with the answer, the lead, or the conversation.
+func (l Lane) decide(ctx context.Context, p assistantwire.SendParams, text string, deciding int) db.FrontLaneClaim {
+	toMain := db.FrontLaneClaim{Claim: db.FrontLaneMain}
 	state, works := l.state()
 	if !p.FrontLane || l.router == nil || !works {
-		return ""
+		return toMain
 	}
 	start, route := time.Now(), modapi.OwnerMessageRoute{Outcome: modapi.OwnerMessageMain, By: byFull}
 	defer func() { l.decided(state, route.Outcome, route.By, time.Since(start)) }()
 	if deciding >= parallel {
-		return ""
+		return toMain
 	}
 	m := l.message(ctx, text)
+	if !carries(text) {
+		m.Leads = nil
+	}
 	routing, cancel := context.WithTimeout(ctx, decideWithin)
 	defer cancel()
-	if route = l.router.RouteOwnerMessage(routing, m); route.Outcome != modapi.OwnerMessageAnswer {
-		return ""
-	}
-	answering, done := context.WithTimeout(ctx, answerWithin)
-	defer done()
-	earlier, _ := l.store.FrontLaneAnswers(answering, p.SessionID, start.Add(-earlierFor), earlierMost) // without them it answers all the same
-	for _, e := range earlier {
-		m.Earlier = append(m.Earlier, modapi.OwnerMessageAnswered{Said: e.Said, Answer: e.Answer})
-	}
-	if answer = strings.TrimSpace(l.router.AnswerOwnerMessage(answering, m)); answer == "" {
+	switch route = l.router.RouteOwnerMessage(routing, m); route.Outcome {
+	case modapi.OwnerMessageLeadTo:
+		if !slices.ContainsFunc(m.Leads, func(lead modapi.OwnerMessageLead) bool { return lead.ID == route.Lead }) {
+			route = modapi.OwnerMessageRoute{Outcome: modapi.OwnerMessageMain, By: byInvalid}
+			return toMain
+		}
+		return db.FrontLaneClaim{Claim: db.FrontLaneLead, Said: text, Lead: string(route.Lead)}
+	case modapi.OwnerMessageAnswer:
+		if answer := l.answer(ctx, p.SessionID, m, start); answer != "" {
+			return db.FrontLaneClaim{Claim: db.FrontLaneFront, Said: text, Answer: answer}
+		}
 		route.By = byNoAnswer
 	}
-	return answer
+	return toMain
 }
 
-func (l Lane) put(ctx context.Context, c db.FrontLaneClaim) error {
-	sum := sha256.Sum256([]byte(c.Conversation + "\x00" + c.ClientMsgID))
-	return l.show(context.WithoutCancel(ctx), "feed_front_"+hex.EncodeToString(sum[:12]),
-		assistantwire.FrontLaneAnswer{ClientMsgID: wireids.ClientMsgID(c.ClientMsgID), Said: c.Said, Answer: c.Answer})
+// answer is the answer to m, which came at at. "" is none.
+func (l Lane) answer(ctx context.Context, conversation string, m modapi.OwnerMessage, at time.Time) string {
+	ctx, done := context.WithTimeout(ctx, answerWithin)
+	defer done()
+	earlier, _ := l.store.FrontLaneTaken(ctx, conversation, at.Add(-earlierFor), earlierMost) // without them it answers all the same
+	for _, e := range earlier {
+		if e.Answer != "" {
+			m.Earlier = append(m.Earlier, modapi.OwnerMessageAnswered{Said: e.Said, Answer: e.Answer})
+		}
+	}
+	return strings.TrimSpace(l.router.AnswerOwnerMessage(ctx, m))
 }
 
-// Recover shows the answers of the last day that a manager which stopped in between may not have shown.
+// Recover settles the claims of the last day that a manager which stopped in between may have left.
 func (l Lane) Recover(ctx context.Context, conversation string) error {
-	answers, err := l.store.FrontLaneAnswers(ctx, conversation, time.Now().Add(-24*time.Hour), 20)
-	for _, c := range answers {
+	taken, err := l.store.FrontLaneTaken(ctx, conversation, time.Now().Add(-recoverFor), recoverMost)
+	for _, c := range taken {
 		if err == nil {
-			err = l.put(ctx, c)
+			err = l.settle(ctx, c, true)
 		}
 	}
 	return err
 }
 
-// Tell puts what was answered since the last time in front of the owner's message in params, which goes to the
-// conversation. A retry of it is told the same again.
-func Tell(ctx context.Context, st Store, conversation string, params map[string]any) error {
+// Tell puts what was answered or handed to a lead since the last time in front of the owner's message in params, which
+// goes to the conversation. A retry of it is told the same again. title names a lead.
+func Tell(ctx context.Context, st Store, title func(ctx context.Context, lead string) string, conversation string, params map[string]any) error {
 	id, _ := params["client_msg_id"].(string)
 	text, _ := params["text"].(string)
 	if id == "" || strings.HasPrefix(strings.TrimSpace(text), "/") {
@@ -157,7 +233,11 @@ func Tell(ctx context.Context, st Store, conversation string, params map[string]
 	}
 	var answered []prompts.FrontLaneAnswered
 	for _, c := range told {
-		answered = append(answered, prompts.FrontLaneAnswered{Said: c.Said, Answer: c.Answer})
+		said := prompts.FrontLaneAnswered{Said: c.Said, Answer: c.Answer}
+		if c.Claim == db.FrontLaneLead {
+			said.Lead = title(ctx, c.Lead)
+		}
+		answered = append(answered, said)
 	}
 	params["text"] = strings.TrimSpace(strings.TrimSpace(prompts.RenderFrontLaneTold(answered)) + "\n" + text)
 	return nil

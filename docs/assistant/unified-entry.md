@@ -884,8 +884,9 @@ before the hand-over was sent again or moved does not), the oldest delivered one
 that waits untried is never named.
 A reply that is refused or dropped leaves its hand-over `delivered` for the next one. In a lead's queue a hand-over goes
 after the outcomes to report and before the rest (`docs/assistant/assistant.md`, "Messages from the system wait for the
-owner"). Besides the log, only the start rule below reads the hand-overs (a hand-over past its 14 days marks no lead): no
-route, event or client shows them.
+owner"). Besides the log, only the start rule below reads the hand-overs (a hand-over past its 14 days marks no lead), and
+the front lane shows its own ones (ids `handover_front_…`) as receipts in the main conversation (`docs/assistant/assistant.md`,
+"Front lane"): no other route, event or client shows them.
 
 **Start in a lead after a hand-over** (#11699, `server/internal/assistant/relay_lead_hold.go`). Since decision rights
 (2026-11-23) this no longer holds a lead's plan back: a lead's own plan is its release and starts at once ("A supervisor's

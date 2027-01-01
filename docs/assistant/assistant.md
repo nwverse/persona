@@ -3017,11 +3017,11 @@ follows the same durable-hold model in `held_operations` (`kind = "start"`, `ses
 ## Front lane (#52083)
 
 The main conversation runs one turn at a time, so a message the owner sends during a turn waits for it. The front lane is
-to answer such a message beside it, or hand it to a direction lead. So far it answers (step 1) or only measures (step 0),
-each with its own Labs switch, both off by default:
+to answer such a message beside it, or hand it to a direction lead. It does both, or only measures, each with its own Labs
+switch, both off by default:
 
-- `front_lane`: a message that reading can answer is answered at once. Every other outcome, `route` and `steer` included,
-  still goes to the main conversation.
+- `front_lane`: a message that reading can answer is answered at once, and one that belongs to a lead goes to that lead.
+  Every other outcome, `steer` included, goes to the main conversation.
 - `front_lane_shadow`: where each message would have gone is counted. Delivery does not wait for the lane and does not
   change. It does nothing while `front_lane` is on.
 
@@ -3039,8 +3039,8 @@ each with its own Labs switch, both off by default:
   of the model use `assistant.reception`, which follows Processing until it is given its own. Without the module, and
   with the switches off, nothing is asked.
 - **What it reads.** The message (at most 2,000 characters), the last text and activity of the main conversation, and the
-  leads that conversation may reach now: not one in a space it may not read, on a computer that is away, or at its usage
-  limit.
+  leads that conversation may send to now without asking the owner: none in another space, on a computer that is away or at
+  its usage limit, and none at all in Just me or when the dispatch policy bars the main conversation from sending to leads.
 - **What is counted.** Only the owner's own messages (not a shared link, another person's words or an automatic message),
   and a retry once. One `front_lane` or `front_lane_shadow` work event each, kept 30 days: what the conversation was
   doing, the outcome, what decided and the milliseconds. No text, no lead and no message id.
@@ -3050,8 +3050,9 @@ each with its own Labs switch, both off by default:
 `Service.SendParams` puts the owner's message to the lane (`conversation/frontlane/lane.go`) before anything else prepares
 it for the main conversation. Two things cannot then act on one message, and none is lost:
 
-- **A claim comes first.** `assistant_front_lane_claims` has one row per conversation, `client_msg_id` and part: `main`
-  or `front`. It is inserted before the message goes anywhere and never changes, so the first writer wins. A retry, also
+- **A claim comes first.** `assistant_front_lane_claims` has one row per conversation, `client_msg_id` and part: `main`,
+  `front` or `lead` with the lead. It is inserted before the message goes anywhere, so the first writer wins, and only the
+  owner changes it, from `lead` to `main` ("To a lead" below). A retry, also
   after a restart, reads the row and decides nothing. An idle conversation's messages get a row too: a retry that finds it
   working must not be answered beside it. A claim that cannot be read or written refuses the send, and the app tries again.
 - **The answer is part of the claim.** It is written with it, in one row, and only then shown. Before that nothing has
@@ -3073,6 +3074,31 @@ it for the main conversation. Two things cannot then act on one message, and non
 - **What the main conversation knows.** The owner's next message to it carries what was answered since the last one
   (`assistant/front_lane_told.md`), so it neither answers again nor contradicts it. This starts no turn. A retry carries
   the same again, and a message that did not go in leaves it to the next one.
+
+### To a lead
+
+`conversation/frontlane/leads.go` hands the message on. It has no authority of its own: it is the `conversation_send` that
+the main conversation would have made, and the lead treats it by its own rules.
+
+- **What the lead gets.** The owner's words, whole and unchanged, as a verified quote ("Hand-overs" in
+  `docs/assistant/unified-entry.md`) that its tasks can cite, and `assistant/front_lane_lead.md`, which says where the result
+  goes. The quote's message is the claimed one: the hub took it from the owner's own app and no transcript has it. A message
+  over 2,000 characters, which a quote would cut, never goes to a lead.
+- **Once.** The message waits in the lead's relay queue under one `once_id` made from the claim. A retry, or the first
+  message after a restart, finishes what was started. When the lead may have it already, its transcript is read before
+  anything is sent again, as for any relay in doubt. A lead that works gets it after its turn, and one whose computer went
+  away when it is back.
+- **The receipt.** One `notice` in the main conversation's feed, `front_lane: {client_msg_id, said, lead: {id, title, state,
+  waits?}}`. `state` is the hand-over's as the item is read, and each change is sent as the same item: `waiting` (`waits`:
+  `busy` or `offline`), `handed`, `answered`, `returned` or `refused`; absent once the hand-over is forgotten.
+- **The result** comes back as the lead's `conversation_send` to the main conversation, which tells the owner. The owner's
+  next message to it carries what was handed on. When the lead refuses the message for good or is gone, the line that tells
+  the main conversation so has the owner's whole words.
+- **Send to Persona instead.** The app sends the words as a new message with `front_lane_back`, the `client_msg_id` of the
+  first one. The manager takes the first one out of the lead's queue, which works only when it surely did not go in, then
+  changes its claim, and then treats the new one as the main conversation's. Otherwise it answers like any message somebody
+  else has (`front_lane` in the answer) and nothing changes. The claim notes which message took it back: a second device that
+  asks as well is refused, unless the first one did not go in.
 
 ## Availability metrics (#4924)
 

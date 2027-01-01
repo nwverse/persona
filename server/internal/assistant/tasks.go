@@ -927,6 +927,9 @@ func (s *Service) presentFeedItem(ctx context.Context, it assistantwire.FeedItem
 	if it.Kind == modapi.FeedKindBrief {
 		return s.presentBriefAcceptance(ctx, it)
 	}
+	if it.Kind == feedNotice {
+		it.Body = s.frontLaneHands().Present(ctx, it.ID, it.Body)
+	}
 	if it.Kind != feedPlan || len(it.Body) == 0 {
 		return it
 	}

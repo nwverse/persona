@@ -175,3 +175,9 @@ func (b *Ledger) Delivered(ctx context.Context, to string, msg Message, queued b
 	b.saveSoon()
 	return resumed
 }
+
+// Withdraw takes the message with hand-over id out of to's queue, and answers once that is saved. false: it does not wait
+// there, or a try of it may have gone in.
+func (b *Ledger) Withdraw(to, id string) bool {
+	return len(b.delivery().TakeSaved(context.Background(), to, func(m Message) bool { return m.Handover == id && !m.pinned() })) > 0
+}

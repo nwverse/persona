@@ -19,10 +19,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
@@ -100,14 +102,18 @@ func (s *Service) routeLeaders(ctx context.Context) []routeLeader {
 	})
 }
 
-// frontLaneLeads are the leads an owner's message in the main conversation may go to now: those that conversation may
-// reach, whose computer is there and whose model is not out of its limit.
+// frontLaneLeads are the leads an owner's message in the main conversation may go to now: those that conversation may send
+// to without asking, in its own space, whose computer is there and whose model is not out of its limit.
 func (s *Service) frontLaneLeads(ctx context.Context, cfg Settings) []modapi.OwnerMessageLead {
+	machine := s.directionMachine(ctx, cfg, cfg.Main)
+	if s.meetingHooks().JustMeNow(machine, cfg.Main) || s.classLimit(ctx, machine, cfg.Main).Denies(dc.ActionSendToLeader) {
+		return nil
+	}
 	space, known := s.selfSpace(ctx, cfg.Main)
 	return convpins.ReachableLeads(s.routeLeaders(ctx), known, func(l routeLeader) (modapi.OwnerMessageLead, bool) {
 		c, listed := s.session(ctx, s.directionMachine(ctx, cfg, l.ID), l.ID)
 		d, _ := s.device(ctx, c.MachineID)
-		return modapi.OwnerMessageLead{ID: wireids.ConversationID(l.ID), Title: l.Title, Project: l.Project}, listed && d.Online && d.Reachable && !s.crossSpaceDenied(ctx, space, spaceOf(c)) && limitOfTurn(c).TurnErrorKind != proto.TurnErrorUsageLimit
+		return modapi.OwnerMessageLead{ID: wireids.ConversationID(l.ID), Title: l.Title, Project: l.Project}, listed && d.Online && d.Reachable && spaceOf(c) == space && limitOfTurn(c).TurnErrorKind != proto.TurnErrorUsageLimit
 	})
 }
 
@@ -708,17 +714,16 @@ func (h directionHandoffHost) FinishHandoff(ctx context.Context, _, _ string) {
 func (s *Service) frontLaneTakes(ctx context.Context, p SendParams) (bool, error) {
 	cfg := s.settings(ctx)
 	st, ok := s.store().(frontlane.Store)
-	if !ok || p.SessionID != cfg.Main || !cfg.Features.On(featurechannel.FeatureFrontLane()) {
-		return false, nil
+	if _, back := p.Params[assistantwire.FrontLaneBackParam].(string); !ok || !back && (p.SessionID != cfg.Main || !cfg.Features.On(featurechannel.FeatureFrontLane())) {
+		return false, nil // a message that is taken back has its claim, whatever changed since
 	}
 	ref := SessionRef{MachineID: p.MachineID, SessionID: p.SessionID}
 	router, _ := s.moduleKernel(ctx).OwnerMessageRouter()
-	taken, err := frontlane.New(&s.avail.lane, st, router,
+	taken, err := frontlane.New(&s.avail.lane, st, router, s.frontLaneHands(),
 		func() (string, bool) { return s.availability().FrontLaneState(ref) },
 		func(ctx context.Context, text string) modapi.OwnerMessage { return s.frontLaneMessage(ctx, p, text) },
 		func(ctx context.Context, id string, a assistantwire.FrontLaneAnswer) error {
-			_, err := s.appendFeedOnce(ctx, id, p.SessionID, feedNotice, "", noticeBody{FrontLane: &a,
-				Text: i18n.T(s.lang(ctx), "assistant-front_lane.answered", i18n.Args{"said": a.Said, "answer": a.Answer})})
+			_, err := s.appendFeedOnce(ctx, id, p.SessionID, feedNotice, "", noticeBody{FrontLane: &a, Text: frontlane.Plain(s.lang(ctx), a)})
 			return err
 		},
 		func(state, outcome, by string, took time.Duration) {
@@ -740,8 +745,53 @@ func (s *Service) tellFrontLane(ctx context.Context, p SendParams, params map[st
 	if !ok || p.SessionID != cfg.Main || !cfg.Features.On(featurechannel.FeatureFrontLane()) {
 		return
 	}
-	if err := frontlane.Tell(ctx, st, p.SessionID, params); err != nil {
+	if err := frontlane.Tell(ctx, st, s.frontLaneTitle, p.SessionID, params); err != nil {
 		s.logf("front lane: %v", err) // the message goes without it, and the next one tells
+	}
+}
+
+// frontLaneHands are the leads the front lane hands messages to.
+func (s *Service) frontLaneHands() frontlane.Leads {
+	lead := func(ctx context.Context, id string) (machine string, c proto.Session, online bool) {
+		machine = s.directionMachineNow(ctx, id)
+		c, _ = s.session(ctx, machine, id)
+		d, _ := s.device(ctx, machine)
+		return machine, c, d.Online && d.Reachable
+	}
+	return frontlane.NewLeads(&s.handovers, s.relays, s.frontLaneTitle, s.keepQuote, func(ctx context.Context, id string) string {
+		switch _, c, online := lead(ctx, id); {
+		case !online:
+			return assistantwire.FrontLaneOffline
+		case c.Status == proto.StatusWorking || c.Starting:
+			return assistantwire.FrontLaneBusy
+		}
+		return ""
+	}, func(ctx context.Context, id string) {
+		go s.ReleaseHeldAsks(id)
+		s.publish(ctx)
+		machine, _, _ := lead(ctx, id)
+		s.drainIfIdle(ctx, machine, id)
+	})
+}
+
+// frontLaneTitle names conversation id.
+func (s *Service) frontLaneTitle(ctx context.Context, id string) string {
+	cfg := s.settings(ctx)
+	c, ok := s.session(ctx, s.directionMachine(ctx, cfg, id), id)
+	if !ok {
+		c.SessionID = id
+	}
+	return conversationName(c, cfg.Main)
+}
+
+// frontLaneChanged shows the apps the receipt of hand-over e as it stands now.
+func (s *Service) frontLaneChanged(e relayfold.Handover) {
+	if id := frontlane.ReceiptOf(e.ID); id != "" {
+		go func() {
+			if it, err := s.feedItem(s.runCtx(), id); err == nil && it != nil {
+				s.broadcastFeedItem(s.runCtx(), e.From, s.presentFeedItem(s.runCtx(), *it, nil))
+			}
+		}()
 	}
 }
 

@@ -369,5 +369,14 @@
   "placement_headroom_active": "运行中 {count} 个",
   "placement_headroom_load": "负载 {load}/{cores} 核",
   "codex_effort_terminal": "为使用指定的推理强度，Codex 将通过终端启动。审批和提问将通过终端画面处理。",
-  "front_lane_answered": "Persona 忙碌时的回答"
+  "front_lane_answered": "Persona 忙碌时的回答",
+  "front_lane_handed_to": "已交给",
+  "front_lane_waiting": "等它开始",
+  "front_lane_busy": "它正在忙，忙完就处理",
+  "front_lane_offline": "它所在的电脑离线",
+  "front_lane_handed": "正在处理，结果会发回这里",
+  "front_lane_lead_answered": "结果已发回这里",
+  "front_lane_refused": "它无法接收，已转给 Persona",
+  "front_lane_returned": "已从「{lead}」收回，交给 Persona",
+  "front_lane_take_back": "改交给 Persona"
 }

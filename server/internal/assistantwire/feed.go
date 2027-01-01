@@ -64,12 +64,37 @@ type FeedNoticeBody struct {
 	FrontLane *FrontLaneAnswer `json:"front_lane,omitempty"`
 }
 
-// FrontLaneAnswer is the owner's message ClientMsgID and its answer, neither of which is in the transcript.
+// FrontLaneAnswer is the owner's message ClientMsgID, which is not in the transcript, and its answer, or the lead it was
+// handed to.
 type FrontLaneAnswer struct {
 	ClientMsgID wireids.ClientMsgID `json:"client_msg_id"`
 	Said        string              `json:"said"`
-	Answer      string              `json:"answer"`
+	Answer      string              `json:"answer,omitempty"`
+	Lead        *FrontLaneLead      `json:"lead,omitempty"`
 }
+
+// FrontLaneLead is the direction lead that an owner's message was handed to, and how that stands as the item is read.
+type FrontLaneLead struct {
+	ID    wireids.ConversationID `json:"id"`
+	Title string                 `json:"title"`
+	State FrontLaneState         `json:"state,omitempty"`
+	// Waits is why a FrontLaneWaiting message waits: FrontLaneBusy or FrontLaneOffline, "" for neither.
+	Waits string `json:"waits,omitempty"`
+}
+
+// FrontLaneState is how a message handed to a lead stands. "" is not known any more.
+type FrontLaneState string
+
+const (
+	FrontLaneWaiting  FrontLaneState = "waiting"  // the lead did not take it yet
+	FrontLaneHanded   FrontLaneState = "handed"   // the lead has it
+	FrontLaneAnswered FrontLaneState = "answered" // the lead sent the main conversation something back
+	FrontLaneReturned FrontLaneState = "returned" // the owner gave it to the main conversation instead
+	FrontLaneRefused  FrontLaneState = "refused"  // the lead cannot take it: the main conversation has the words
+
+	FrontLaneBusy    = "busy"
+	FrontLaneOffline = "offline"
+)
 
 // NoticeCauseRestart is FeedNoticeBody.Cause for a turn interrupted by a restart.
 const NoticeCauseRestart = "restart"

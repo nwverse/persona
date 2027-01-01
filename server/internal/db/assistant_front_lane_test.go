@@ -47,10 +47,10 @@ func TestFrontLaneClaims(t *testing.T) {
 		}
 		return out
 	}
-	if got := ids(d.FrontLaneAnswers(ctx, "main", at.Add(time.Second), 5)); !slices.Equal(got, []string{"m3"}) {
+	if got := ids(d.FrontLaneTaken(ctx, "main", at.Add(time.Second), 5)); !slices.Equal(got, []string{"m3"}) {
 		t.Errorf("answers since = %v", got)
 	}
-	if got := ids(d.FrontLaneAnswers(ctx, "main", at, 1)); !slices.Equal(got, []string{"m3"}) {
+	if got := ids(d.FrontLaneTaken(ctx, "main", at, 1)); !slices.Equal(got, []string{"m3"}) {
 		t.Errorf("the latest answer = %v", got)
 	}
 	for _, step := range []struct {
@@ -76,5 +76,53 @@ func TestFrontLaneClaims(t *testing.T) {
 	}
 	if _, err := d.ClaimFrontLane(ctx, FrontLaneClaim{Conversation: "main", ClientMsgID: "m7", Claim: FrontLaneFront, At: at}); err == nil {
 		t.Error("an answer with no words was claimed")
+	}
+}
+
+// A message that was handed to a lead is one the conversation did not get. It can go back to it once, and only from a lead.
+func TestFrontLaneLeadClaims(t *testing.T) {
+	ctx := t.Context()
+	d, err := Open(ctx, migratedDatabase(t, ManagerSet), ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	at := time.Date(2027, 1, 1, 9, 0, 0, 0, time.UTC)
+	for _, c := range []FrontLaneClaim{
+		{ClientMsgID: "m1", Claim: FrontLaneLead, Said: "Move the button", Lead: "lead-1"},
+		{ClientMsgID: "m2", Claim: FrontLaneFront, Said: "How many?", Answer: "Two."},
+	} {
+		c.Conversation, c.At = "main", at
+		if _, err := d.ClaimFrontLane(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := d.ClaimFrontLane(ctx, FrontLaneClaim{Conversation: "main", ClientMsgID: "m3", Claim: FrontLaneLead, Said: "x", At: at}); err == nil {
+		t.Error("a message was handed to no lead")
+	}
+	if c, ok, err := d.FrontLaneClaim(ctx, "main", "m1"); err != nil || !ok || c.Lead != "lead-1" || c.Said != "Move the button" {
+		t.Errorf("the claim = %+v, %v, %v", c, ok, err)
+	}
+	if rows, err := d.FrontLaneTaken(ctx, "main", at, 5); err != nil || len(rows) != 2 {
+		t.Errorf("the conversation did not get %+v (%v), want both", rows, err)
+	}
+	if rows, err := d.TellFrontLane(ctx, "main", "m4"); err != nil || len(rows) != 2 {
+		t.Errorf("the conversation is told of %+v (%v), want both", rows, err)
+	}
+	for _, step := range []struct {
+		id, by string
+		want   bool
+	}{{"m1", "m5", true}, {"m1", "m5", true}, {"m1", "m6", false}, {"m2", "m5", false}, {"m9", "m5", false}, {"", "m5", false}, {"m1", "m6", true}} {
+		if step.id == "" { // that message did not go in
+			if err := d.FrontLaneNotTold(ctx, "main", step.by); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got, err := d.ReturnFrontLane(ctx, "main", step.id, step.by); err != nil || got != step.want {
+			t.Errorf("giving %s back as %s = %v, %v, want %v", step.id, step.by, got, err, step.want)
+		}
+	}
+	if c, _, _ := d.FrontLaneClaim(ctx, "main", "m1"); c.Claim != FrontLaneMain || c.Lead != "" || c.Said != "" {
+		t.Errorf("the claim given back = %+v", c)
 	}
 }

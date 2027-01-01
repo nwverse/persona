@@ -6,7 +6,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FeedItem } from "../../lib/feed";
 import { closePanel, getPanel } from "../../lib/panel";
-import { refresh } from "../../lib/store";
+import { refresh, upsertSession } from "../../lib/store";
+import type { Session } from "../../lib/types";
 import { t } from "../../i18n";
 import { FeedLineView } from "./Tasks";
 
@@ -102,6 +103,33 @@ describe("FeedLineView notice", () => {
     expect(line?.textContent).toContain("Two: Alpha and Beta.");
     expect(line?.textContent).toContain(t("assistant-tasks.front_lane_answered"));
     expect(host.querySelector('[data-testid="feed-notice"]')).toBeNull();
+  });
+
+  it.each([
+    ["waiting", "busy", "front_lane_busy", true],
+    ["waiting", "offline", "front_lane_offline", true],
+    ["waiting", undefined, "front_lane_waiting", true],
+    ["handed", undefined, "front_lane_handed", false],
+    ["answered", undefined, "front_lane_lead_answered", false],
+    ["refused", undefined, "front_lane_refused", false],
+    [undefined, undefined, undefined, false],
+  ] as const)("shows a message handed to a lead: %s %s", async (state, waits, words, back) => {
+    for (const session_id of ["c1", "lead-1"]) upsertSession({ machine_id: "m", session_id, assistant: true, status: "idle" } as Session);
+    const front_lane = { client_msg_id: "m1", said: "Move the button", lead: { id: "lead-1", title: "Website", state, waits } };
+    await act(async () => root.render(<FeedLineView item={item("notice", { text: "Handed on", front_lane })} />));
+    await vi.waitFor(() => expect(host.querySelector('[data-testid="front-lane-lead"]')).not.toBeNull());
+    const line = host.querySelector('[data-testid="front-lane-lead"]');
+    expect(line?.textContent).toContain("Move the button");
+    expect(line?.querySelector("a")?.textContent).toBe("Website");
+    if (words) expect(line?.textContent).toContain(t(`assistant-tasks.${words}`));
+    expect(Boolean(line?.querySelector("button"))).toBe(back);
+  });
+
+  it("shows a message that was taken back as one line, for it is further down", async () => {
+    const front_lane = { client_msg_id: "m1", said: "Move the button", lead: { id: "lead-1", title: "Website", state: "returned" } };
+    await act(async () => root.render(<FeedLineView item={item("notice", { text: "Handed on", front_lane })} />));
+    await vi.waitFor(() => expect(host.querySelector('[data-testid="front-lane-lead"]')).not.toBeNull());
+    expect(host.textContent).toBe(t("assistant-tasks.front_lane_returned", { lead: "Website" }));
   });
 
   it("still skips a kind it does not know", () => {

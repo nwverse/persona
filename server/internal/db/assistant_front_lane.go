@@ -12,27 +12,29 @@ import (
 const (
 	FrontLaneMain  = "main"  // the main conversation's queue
 	FrontLaneFront = "front" // answered beside it
+	FrontLaneLead  = "lead"  // handed to the direction lead in Lead
 )
 
 // frontLaneKeep is how long a claim is kept. A message is retried for minutes.
 const frontLaneKeep = 30 * 24 * time.Hour
 
-// FrontLaneClaim is who took one of the owner's messages to a conversation (#52083). Said and Answer are an answered
-// message's alone.
+// FrontLaneClaim is who took one of the owner's messages to a conversation (#52083). Said is kept of a message that the
+// conversation itself did not get, Answer of an answered one.
 type FrontLaneClaim struct {
 	Conversation string
 	ClientMsgID  string
 	Claim        string
 	Said         string
 	Answer       string
+	Lead         string
 	At           time.Time
 }
 
-const frontLaneColumns = `conversation, client_msg_id, claim, said, answer, at`
+const frontLaneColumns = `conversation, client_msg_id, claim, said, answer, lead, at`
 
 func scanFrontLane(row pgx.CollectableRow) (FrontLaneClaim, error) {
 	var c FrontLaneClaim
-	err := row.Scan(&c.Conversation, &c.ClientMsgID, &c.Claim, &c.Said, &c.Answer, &c.At)
+	err := row.Scan(&c.Conversation, &c.ClientMsgID, &c.Claim, &c.Said, &c.Answer, &c.Lead, &c.At)
 	return c, err
 }
 
@@ -60,8 +62,8 @@ func (d *DB) ClaimFrontLane(ctx context.Context, c FrontLaneClaim) (FrontLaneCla
 		return FrontLaneClaim{}, errors.New("front lane claim: conversation, message, claim and time are required")
 	}
 	tag, err := d.pool.Exec(ctx, `INSERT INTO assistant_front_lane_claims (`+frontLaneColumns+`)
-		VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (conversation, client_msg_id, part) DO NOTHING`,
-		c.Conversation, c.ClientMsgID, c.Claim, c.Said, c.Answer, c.At)
+		VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (conversation, client_msg_id, part) DO NOTHING`,
+		c.Conversation, c.ClientMsgID, c.Claim, c.Said, c.Answer, c.Lead, c.At)
 	if err != nil {
 		return FrontLaneClaim{}, err
 	}
@@ -77,20 +79,30 @@ func (d *DB) ClaimFrontLane(ctx context.Context, c FrontLaneClaim) (FrontLaneCla
 	return c, nil
 }
 
-// FrontLaneAnswers are the latest answered messages of conversation since since, at most most of them, oldest first.
-func (d *DB) FrontLaneAnswers(ctx context.Context, conversation string, since time.Time, most int) ([]FrontLaneClaim, error) {
-	return d.frontLaneRows(ctx, `SELECT * FROM (SELECT `+frontLaneColumns+` FROM assistant_front_lane_claims
-		WHERE conversation=$1 AND claim='front' AND at >= $2 ORDER BY at DESC LIMIT $3) latest ORDER BY at`, conversation, since, most)
+// ReturnFrontLane gives message id, which was handed to a lead, back to its conversation as the message by. false: it is
+// not with a lead, and went to the conversation as another message than by, which went in as far as anybody knows
+// (FrontLaneNotTold).
+func (d *DB) ReturnFrontLane(ctx context.Context, conversation, id, by string) (bool, error) {
+	tag, err := d.pool.Exec(ctx, `UPDATE assistant_front_lane_claims SET claim='main', lead='', said='', told_by=$3
+		WHERE conversation=$1 AND client_msg_id=$2 AND part=0 AND (claim='lead' OR claim='main' AND told_by IN ('', $3))`, conversation, id, by)
+	return tag.RowsAffected() > 0, err
 }
 
-// TellFrontLane are the answered messages that conversation is told of with the owner's message by: those it was not
+// FrontLaneTaken are the latest messages since since that conversation did not get itself, at most most of them, oldest
+// first.
+func (d *DB) FrontLaneTaken(ctx context.Context, conversation string, since time.Time, most int) ([]FrontLaneClaim, error) {
+	return d.frontLaneRows(ctx, `SELECT * FROM (SELECT `+frontLaneColumns+` FROM assistant_front_lane_claims
+		WHERE conversation=$1 AND claim IN ('front', 'lead') AND at >= $2 ORDER BY at DESC LIMIT $3) latest ORDER BY at`, conversation, since, most)
+}
+
+// TellFrontLane are the messages it did not get itself that conversation is told of with the owner's message by: those it was not
 // told of yet, and on a retry of by the same ones again.
 func (d *DB) TellFrontLane(ctx context.Context, conversation, by string) ([]FrontLaneClaim, error) {
 	return d.frontLaneRows(ctx, `WITH told AS (UPDATE assistant_front_lane_claims SET told_by=$2
-		WHERE conversation=$1 AND claim='front' AND told_by IN ('', $2) RETURNING `+frontLaneColumns+`) SELECT * FROM told ORDER BY at`, conversation, by)
+		WHERE conversation=$1 AND claim IN ('front', 'lead') AND told_by IN ('', $2) RETURNING `+frontLaneColumns+`) SELECT * FROM told ORDER BY at`, conversation, by)
 }
 
-// FrontLaneNotTold takes back TellFrontLane for a message that did not go in.
+// FrontLaneNotTold takes back what TellFrontLane and ReturnFrontLane noted for a message that did not go in.
 func (d *DB) FrontLaneNotTold(ctx context.Context, conversation, by string) error {
 	if by == "" {
 		return nil

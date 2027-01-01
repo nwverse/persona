@@ -1,3 +1,5 @@
 {
-  "answered": "You asked: {said}\n\n{answer}"
+  "answered": "You asked: {said}\n\n{answer}",
+  "handed": "You wrote: {said}\n\nHanded to {lead}, which sends the result to this chat.",
+  "taken_back": "Persona already has this message."
 }

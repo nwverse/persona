@@ -1,3 +1,5 @@
 {
-  "answered": "你问：{said}\n\n{answer}"
+  "answered": "你问：{said}\n\n{answer}",
+  "handed": "你说：{said}\n\n已交给「{lead}」，结果会发回这里。",
+  "taken_back": "Persona 已经收到这条消息了。"
 }

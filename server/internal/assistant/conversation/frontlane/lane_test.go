@@ -15,13 +15,17 @@ import (
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
+var testTime = time.Date(2027, 1, 1, 9, 0, 0, 0, time.UTC)
+
 // memStore is the claims as the database keeps them.
 type memStore struct {
 	mu     sync.Mutex
 	rows   map[string]db.FrontLaneClaim
 	told   map[string]string
 	broken error
-	lost   bool // the claim is written, and its caller never hears so
+	stuck  error // claims are read, and not changed
+	strict bool  // a claim has to name its message, as in the database
+	lost   bool  // the claim is written, and its caller never hears so
 }
 
 func (s *memStore) FrontLaneClaim(_ context.Context, conversation, id string) (db.FrontLaneClaim, bool, error) {
@@ -37,6 +41,9 @@ func (s *memStore) ClaimFrontLane(ctx context.Context, c db.FrontLaneClaim) (db.
 	if err := errors.Join(s.broken, ctx.Err()); err != nil {
 		return db.FrontLaneClaim{}, err
 	}
+	if s.strict && (c.Conversation == "" || c.ClientMsgID == "" || c.At.IsZero()) {
+		return db.FrontLaneClaim{}, errors.New("no message")
+	}
 	key := c.Conversation + "/" + c.ClientMsgID
 	if old, ok := s.rows[key]; ok {
 		return old, nil
@@ -49,11 +56,26 @@ func (s *memStore) ClaimFrontLane(ctx context.Context, c db.FrontLaneClaim) (db.
 	return c, nil
 }
 
-func (s *memStore) FrontLaneAnswers(_ context.Context, conversation string, since time.Time, _ int) (out []db.FrontLaneClaim, _ error) {
+func (s *memStore) ReturnFrontLane(_ context.Context, conversation, id, by string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := errors.Join(s.broken, s.stuck); err != nil {
+		return false, err
+	}
+	c, ok := s.rows[conversation+"/"+id]
+	if !ok || c.Claim != db.FrontLaneLead && (c.Claim != db.FrontLaneMain || s.told[id] != "" && s.told[id] != by) {
+		return false, nil
+	}
+	c.Claim, c.Lead, c.Said, s.told[id] = db.FrontLaneMain, "", "", by
+	s.rows[conversation+"/"+id] = c
+	return true, nil
+}
+
+func (s *memStore) FrontLaneTaken(_ context.Context, conversation string, since time.Time, _ int) (out []db.FrontLaneClaim, _ error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, c := range s.rows {
-		if c.Conversation == conversation && c.Claim == db.FrontLaneFront && !c.At.Before(since) {
+		if c.Conversation == conversation && c.Claim != db.FrontLaneMain && !c.At.Before(since) {
 			out = append(out, c)
 		}
 	}
@@ -62,7 +84,7 @@ func (s *memStore) FrontLaneAnswers(_ context.Context, conversation string, sinc
 }
 
 func (s *memStore) TellFrontLane(_ context.Context, conversation, by string) (out []db.FrontLaneClaim, _ error) {
-	rows, _ := s.FrontLaneAnswers(context.Background(), conversation, time.Time{}, 0)
+	rows, _ := s.FrontLaneTaken(context.Background(), conversation, time.Time{}, 0)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, c := range rows {
@@ -102,7 +124,11 @@ func (m *module) RouteOwnerMessage(ctx context.Context, msg modapi.OwnerMessage)
 	m.mu.Unlock()
 	select {
 	case <-time.After(m.routing):
-		return modapi.OwnerMessageRoute{Outcome: m.outcome, By: "model"}
+		route := modapi.OwnerMessageRoute{Outcome: m.outcome, By: "model"}
+		if route.Outcome == modapi.OwnerMessageLeadTo {
+			route.Lead = "lead-1"
+		}
+		return route
 	case <-ctx.Done():
 		return modapi.OwnerMessageRoute{Outcome: modapi.OwnerMessageMain, By: "timeout"}
 	}
@@ -123,6 +149,7 @@ func (m *module) AnswerOwnerMessage(ctx context.Context, msg modapi.OwnerMessage
 // world is one manager: a second one over the same store is the manager after a restart.
 type world struct {
 	lane    Lane
+	desk    *desk
 	shown   map[string]assistantwire.FrontLaneAnswer
 	works   bool
 	counted []string
@@ -130,10 +157,12 @@ type world struct {
 }
 
 func newWorld(st *memStore, m *module, shown map[string]assistantwire.FrontLaneAnswer) *world {
-	w := &world{shown: shown, works: true}
-	w.lane = New(new(Line), st, m,
+	w := &world{shown: shown, works: true, desk: newDesk()}
+	w.lane = New(new(Line), st, m, w.desk.leads(),
 		func() (string, bool) { return "background", w.works },
-		func(_ context.Context, text string) modapi.OwnerMessage { return modapi.OwnerMessage{Text: text} },
+		func(_ context.Context, text string) modapi.OwnerMessage {
+			return modapi.OwnerMessage{Text: text, Leads: []modapi.OwnerMessageLead{{ID: "lead-1", Title: "Website"}}}
+		},
 		func(_ context.Context, id string, a assistantwire.FrontLaneAnswer) error {
 			w.mu.Lock()
 			defer w.mu.Unlock()
@@ -164,9 +193,15 @@ func TestTake(t *testing.T) {
 		taken   bool
 		counted string
 	}{
-		"a question it can answer":       {module: answers, taken: true, counted: "answer model"},
-		"work for the conversation":      {module: module{outcome: modapi.OwnerMessageMain}, counted: "main model"},
-		"a lead's":                       {module: module{outcome: modapi.OwnerMessageLeadTo}, counted: "route model"},
+		"a question it can answer":  {module: answers, taken: true, counted: "answer model"},
+		"work for the conversation": {module: module{outcome: modapi.OwnerMessageMain}, counted: "main model"},
+		"a lead's":                  {module: module{outcome: modapi.OwnerMessageLeadTo}, taken: true, counted: "route model"},
+		"a lead that is not offered": {module: module{outcome: modapi.OwnerMessageLeadTo}, counted: "main invalid", change: func(w *world, _ *assistantwire.SendParams) {
+			w.lane.message = func(_ context.Context, text string) modapi.OwnerMessage { return modapi.OwnerMessage{Text: text} }
+		}},
+		"too long for a lead": {module: module{outcome: modapi.OwnerMessageLeadTo}, counted: "main invalid", change: func(_ *world, p *assistantwire.SendParams) {
+			p.Params["text"] = strings.Repeat("word ", 500)
+		}},
 		"a correction":                   {module: module{outcome: modapi.OwnerMessageSteer}, counted: "steer model"},
 		"a question it cannot answer":    {module: module{outcome: modapi.OwnerMessageAnswer}, counted: "answer no_answer"},
 		"a late decision":                {module: module{outcome: modapi.OwnerMessageAnswer, answer: "a", routing: time.Minute}, counted: "main timeout"},
@@ -324,7 +359,7 @@ func TestTellAndRecover(t *testing.T) {
 	tell := func(id, text string) string {
 		t.Helper()
 		params := map[string]any{"client_msg_id": id, "text": text}
-		if err := Tell(t.Context(), st, "main", params); err != nil {
+		if err := Tell(t.Context(), st, w.desk.title, "main", params); err != nil {
 			t.Fatal(err)
 		}
 		return params["text"].(string)

@@ -348,7 +348,7 @@ export const FeedLineView = memo(function FeedLineView({ item, simplified = fals
       return <Suspense fallback={rowLoading}><LazyUrgentCallLine item={item} /></Suspense>;
     case "notice": {
       const beside = frontLaneAnswer(item);
-      if (beside) return <Suspense fallback={rowLoading}><LazyFrontLaneLine {...beside} /></Suspense>;
+      if (beside) return <Suspense fallback={rowLoading}><LazyFrontLaneLine conversation={item.conversation} {...beside} /></Suspense>;
       const legacyRoute = isLegacyCodexRouteFeed(item);
       const text = legacyRoute ? t("assistant-tasks.codex_effort_terminal") : feedNotice(item);
       if (!text) return null;

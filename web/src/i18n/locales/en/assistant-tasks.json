@@ -391,5 +391,14 @@
   "placement_headroom_active": "{count} active",
   "placement_headroom_load": "load {load}/{cores} cores",
   "codex_effort_terminal": "Codex will start in the terminal to use the requested reasoning effort. Approvals and questions will use the terminal screen.",
-  "front_lane_answered": "Answered while Persona was working"
+  "front_lane_answered": "Answered while Persona was working",
+  "front_lane_handed_to": "Handed to",
+  "front_lane_waiting": "waiting for it to start",
+  "front_lane_busy": "it is working and takes this next",
+  "front_lane_offline": "its computer is offline",
+  "front_lane_handed": "working on it, the result comes back here",
+  "front_lane_lead_answered": "the result is in this chat",
+  "front_lane_refused": "it could not take this, so Persona has it",
+  "front_lane_returned": "Taken back from {lead} and sent to Persona",
+  "front_lane_take_back": "Send to Persona instead"
 }

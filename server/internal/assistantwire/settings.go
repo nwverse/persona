@@ -324,6 +324,11 @@ type SendParams struct {
 // delivered.
 const FrontLaneTakenParam = "front_lane_taken"
 
+// FrontLaneBackParam names the client_msg_id of a message that was handed to a lead, in a new message with its words: the
+// owner wants the main conversation to take it instead. When that lead has it already, nothing changes and
+// FrontLaneTakenParam comes back.
+const FrontLaneBackParam = "front_lane_back"
+
 // KeepUndeliveredParams is assistant.keep_undelivered's params. Params are the app's message as it came (text, images,
 // launcher, model; never what SendParams made of it): a retry runs SendParams again. Human is SendParams.Human for it;
 // Error the failure the owner is told, Code its code ("" for none).

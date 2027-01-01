@@ -28,6 +28,7 @@ const (
 	HandoverAnswered     = "answered"
 	HandoverNotDelivered = "not_delivered"
 	HandoverGone         = "gone"
+	HandoverTakenBack    = "taken_back" // the code of one the owner took back before it went in
 )
 
 // handoverMoves are the states a hand-over comes to each state from ("": a send not accepted yet). Nothing else moves
@@ -77,7 +78,8 @@ type handoverBook struct {
 	replySeq   uint64
 	replyClaim map[string]uint64
 
-	deps atomic.Pointer[bookDeps]
+	deps    atomic.Pointer[bookDeps]
+	changed atomic.Pointer[func(Handover)]
 }
 
 // bookDeps is immutable after publication; store itself reads the Service's current store on every load.
@@ -189,23 +191,53 @@ func randomID(n int) string {
 	return hex.EncodeToString(buf)
 }
 
+// Open keeps a hand-over under an id its caller made, as queued, unless it is kept already. Its message goes into the
+// queue after this, so a caller that stops in between finds here that it has to look for the message first.
+func (b *HandoverBook) Open(id, from, to, toTitle, conversation, messageID string) (saved bool) {
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	if !b.LoadLocked(context.Background()) {
+		return false
+	}
+	if _, ok := b.M[id]; ok {
+		return true
+	}
+	now := time.Now().UTC()
+	e := Handover{ID: id, From: from, To: to, ToTitle: toTitle, Conversation: conversation, MessageID: messageID, At: now, ChangedAt: now}
+	b.Move(&e, HandoverQueued, "", now)
+	b.M[id] = e
+	b.SaveLocked(now)
+	return true
+}
+
+// OnChange has changed called with each hand-over whose state changed from now on, after that is saved.
+func (b *HandoverBook) OnChange(changed func(Handover)) { b.changed.Store(&changed) }
+
 // Change runs change on id under the lock and saves when it changed something. A pending hand-over is offered with
 // state ""; one past HandoverMemory is not offered.
 func (b *HandoverBook) Change(id string, change func(e *Handover, now time.Time) bool) bool {
 	if id == "" {
 		return false
 	}
+	e, ok := b.change(id, change)
+	if f := b.changed.Load(); ok && f != nil {
+		(*f)(e)
+	}
+	return ok
+}
+
+func (b *HandoverBook) change(id string, change func(e *Handover, now time.Time) bool) (Handover, bool) {
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
 	if !b.LoadLocked(context.Background()) {
-		return false
+		return Handover{}, false
 	}
 	now := time.Now().UTC()
 	if !b.ChangeLocked(id, now, change) {
-		return false
+		return Handover{}, false
 	}
 	b.SaveLocked(now)
-	return true
+	return b.M[id], true
 }
 
 // ChangeLocked is Change's step without the save; Mu is held and the book loaded.
