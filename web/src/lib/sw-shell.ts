@@ -286,7 +286,7 @@ export async function verifiedCachedShell(
   return undefined;
 }
 
-/** Drops the cached shell when a hashed asset it depends on is confirmed missing (404) on the hub. */
+/** Drops the cached shell when a hashed asset it depends on is confirmed missing (direct 404 or 410) on the hub. */
 export async function dropShellIfMissingAsset(
   shellCache: CacheLike,
   pathname: string,
