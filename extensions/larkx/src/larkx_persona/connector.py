@@ -7124,6 +7124,9 @@ class Connector:
     def _collect_doc_bodies(self, candidates, generation, account, forgotten):
         from . import docs
 
+        def active():
+            return self._generation_active(generation, account) and self.store.forgotten() == forgotten
+
         def before_request():
             time.sleep(max(0, self._next_doc_request - time.monotonic()))
             remaining = deadline - time.monotonic()
@@ -7132,11 +7135,12 @@ class Connector:
             self._next_doc_request = time.monotonic() + 0.3
             return remaining
 
-        if not account or not self._history_lock.acquire(blocking=False):
-            return
+        if not candidates or not account or not self._history_lock.acquire(blocking=False):
+            return active()
         guard = docs.collection_guard.set(before_request)
         try:
             end = time.monotonic() + 5
+            versions = {}
             left = 4
             # Rotate even after errors so inaccessible hits cannot starve the rest.
             cursor = "doc_cursor:" + hashlib.sha256(account.encode()).hexdigest()
@@ -7144,8 +7148,8 @@ class Connector:
             for index, (entry, updated) in enumerate(candidates[start:] + candidates[:start], start):
                 if not left or max(time.monotonic(), self._next_doc_request) >= end:
                     break
-                if not self._generation_active(generation, account) or self.store.forgotten() != forgotten:
-                    break
+                if not active():
+                    return False
                 try:
                     link = docs.parse_doc_url(entry.get("url"))
                     if link["token"] != entry["id"]:
@@ -7167,8 +7171,7 @@ class Connector:
                         entry.update(content=body, body_hash=hashlib.sha256(data).hexdigest(),
                                      body_bytes=len(data), body_state="truncated" if partial else "complete",
                                      body_fetched_at=rfc3339(time.time()))
-                    if self._generation_active(generation, account) and self.store.forgotten() == forgotten:
-                        self.store.set_meta(key, updated)
+                    versions[key] = updated
                 except docs.DocError as exc:
                     if exc.status == 429:
                         self._next_doc_request = time.monotonic() + 60
@@ -7177,6 +7180,15 @@ class Connector:
                         break
                 except Exception as exc:
                     self._log("collecting doc body failed: %s" % type(exc).__name__)
+            # A discarded batch must leave all its versions eligible for the next poll.
+            if not active():
+                return False
+            for key, updated in versions.items():
+                try:
+                    self.store.set_meta(key, updated)
+                except Exception as exc:
+                    self._log("saving doc version failed: %s" % type(exc).__name__)
+            return True
         finally:
             docs.collection_guard.reset(guard)
             self._history_lock.release()
@@ -7223,12 +7235,11 @@ class Connector:
                 items.append(entry)
                 if h.get("doc_type", "doc") in ("doc", "docx", "wiki"):
                     candidates.append((entry, _parse_float(h.get("update_at"))))
-            self._collect_doc_bodies(candidates, generation, me, forgotten)
         try:
             items.extend(self._calendar_items())
         except Exception as e:
             self._log("listing calendar items failed: %s" % type(e).__name__)
-        if not self._generation_active(generation, me) or self.store.forgotten() != forgotten:
+        if not self._collect_doc_bodies(candidates, generation, me, forgotten):
             return {"items": []}
         return {"items": items}
 

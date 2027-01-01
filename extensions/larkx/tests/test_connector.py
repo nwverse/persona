@@ -4067,6 +4067,35 @@ class CalendarTest(unittest.TestCase):
         self.c.items_list({})
         self.assertEqual(self.backend.read_document.call_count, 6)
 
+    def test_doc_body_discarded_batch_retries_unchanged_versions(self):
+        hits = self.doc_hits("docx", "docx")
+        self.backend.read_document = mock.Mock(return_value=self.raw_doc("body"))
+
+        def forget():
+            self.c.store.mark_deleted("withdrawn")
+            return []
+
+        def read(url):
+            if url == hits[1]["url"]:
+                forget()
+            return self.raw_doc("discarded")
+
+        for stage in ("calendar", "second read"):
+            with self.subTest(stage=stage):
+                for hit in hits:
+                    hit["update_at"] += 1
+                if stage == "calendar":
+                    with mock.patch.object(self.c, "_calendar_items", side_effect=forget):
+                        self.assertEqual(self.c.items_list({})["items"], [])
+                else:
+                    with mock.patch.object(self.backend, "read_document", side_effect=read):
+                        self.assertEqual(self.c.items_list({})["items"], [])
+                items = self.c.items_list({})["items"]
+                self.assertEqual([item.get("content") for item in items], ["body", "body"])
+                self.backend.read_document.reset_mock()
+                self.c.items_list({})
+                self.backend.read_document.assert_not_called()
+
     def test_doc_body_discards_inflight_forget_or_account_change(self):
         self.doc_hits("docx")
         for attr in ("forgotten", "generation"):
