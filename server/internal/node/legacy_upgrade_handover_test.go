@@ -291,8 +291,8 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 		bf.n.runtimeHost = nextHost
 
 		bf.n.installRunnerAdoptions()
-		adopted := bf.n.takeOverAssistants()
-		bf.n.resumeAssistants(adopted)
+		adopted := bf.n.seat().TakeOver()
+		bf.n.seat().ResumeAdopted(bf.n.state, adopted, true, adoptionOutput{bf.n})
 		if len(adopted) != 1 || adopted[0].ID() != convID {
 			t.Fatalf("adopted Claude conversations = %v, want [%s]", adopted, convID)
 		}
@@ -415,7 +415,7 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 
 		data := agyCompanionTestDir(t)
 		lostConv := newUUID()
-		if err := writeRunnerRecord(data, runnerRecord{
+		if err := writeRunnerRecord(data, nodeassistant.RunnerRecord{
 			Conv:        lostConv,
 			RunnerPID:   1 << 22,
 			RunnerStart: "dead-runner",

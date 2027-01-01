@@ -97,6 +97,8 @@ SIGNATURES = {
     "coreProjectTaskIndex": [("input", "string")],
     "coreProjectTurns": [("input", "string")],
     "coreProjectMarkdown": [("input", "string")],
+    "coreProjectAgentBots": [("input", "string")],
+    "coreProjectAttention": [("input", "string")],
 }
 
 

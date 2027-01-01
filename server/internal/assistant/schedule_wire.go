@@ -694,9 +694,6 @@ func (s *Service) callDevice(ctx context.Context, call DeviceCall) (json.RawMess
 	return s.schedule().WaitTaskExecution(ctx, call, once)
 }
 
-// isStopping: the assistant is shutting down.
-func (s *Service) isStopping() bool { return s.stopping.Load() }
-
 // nodeLayer: the assistant reaches the machines through its device layer (s.devs), not only the hub's calls.
 func (s *Service) nodeLayer() bool { return s.devs != nil }
 

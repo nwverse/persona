@@ -142,7 +142,7 @@ func TestCheckTurnUsageRetriesARefusedMessageOnce(t *testing.T) {
 			if owner.Session(sid) != p || p.Turning() {
 				return false
 			}
-			owner.Take(sid)
+			standaloneSeat(&owner).Take(sid)
 			return true
 		},
 		func(_ context.Context, _ *Process, text string, again *Again) error {
@@ -203,14 +203,14 @@ func TestCheckTurnUsageAfterAFinishedTurnAndBusyProcess(t *testing.T) {
 			if owner.Session(sid) != p || p.Working() || len(tasks) > 0 {
 				return false
 			}
-			owner.Take(sid)
+			standaloneSeat(&owner).Take(sid)
 			return true
 		},
 		func(sid string, p *Process) bool {
 			if owner.Session(sid) != p || p.Turning() {
 				return false
 			}
-			owner.Take(sid)
+			standaloneSeat(&owner).Take(sid)
 			return true
 		},
 		func(context.Context, *Process, string, *Again) error { resends++; return nil },
@@ -277,7 +277,7 @@ func TestCheckTurnUsageGivesWayAndWaitsForInFlightMessage(t *testing.T) {
 			if owner.Session(sid) != proc || proc.Turning() {
 				return false
 			}
-			owner.Take(sid)
+			standaloneSeat(&owner).Take(sid)
 			return true
 		},
 		func(context.Context, *Process, string, *Again) error {
@@ -298,7 +298,7 @@ func TestCheckTurnUsageGivesWayAndWaitsForInFlightMessage(t *testing.T) {
 		t.Fatal("process stopped while write lock was held")
 	}
 	recoveries.Cancel(id, nil)
-	owner.Take(id)
+	standaloneSeat(&owner).Take(id)
 	close(release)
 	writeMu.Unlock()
 	<-done

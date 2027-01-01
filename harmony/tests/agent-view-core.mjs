@@ -183,3 +183,11 @@ function send(command, payload) {
   if (size < 1 || result.stdout[4] !== 1) throw new Error('core rejected the input: ' + body);
   return body;
 }
+
+export function hostAgentBots(input) {
+  return project(12, 'agent_bots', input);
+}
+
+export function hostAttention(input) {
+  return project(12, 'attention', input);
+}

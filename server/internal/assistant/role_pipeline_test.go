@@ -1894,7 +1894,7 @@ func TestRapidAutonomousPlanStagePermission(t *testing.T) {
 		}
 		mode := append(by, PlanTask{})[0].Permission // "" when no task is the to-do's
 		want := !nothing && len(by) < 2 && (mode == proto.ModeBypass || mode == "" && origin == "full")
-		if got, _ := s.autonomousPlanStagePermission(ctx, todo); (got == proto.ModeBypass) != want {
+		if got, _ := s.autonomousPlanStagePermission(ctx, todo, ""); (got == proto.ModeBypass) != want {
 			t.Fatalf("granted %q, want bypass %v: %+v, plans %+v", got, want, todo, s.queueCandidatePlans(ctx))
 		}
 	})

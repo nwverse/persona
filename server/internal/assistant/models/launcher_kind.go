@@ -92,35 +92,48 @@ func (s *Component) OtherKindPick(ctx context.Context, machine, sid, launcher st
 func (c *Component) LauncherAgent(ctx context.Context, machine, name string) string {
 	if memo := TaskViewMemoFrom(ctx); memo != nil {
 		return memo.agents.read(taskViewLauncherKey{machine, name}, func() string {
-			return c.readLauncherAgent(ctx, machine, name)
+			agent, _ := c.readLauncherAgent(ctx, machine, name)
+			return agent
 		})
 	}
-	return c.readLauncherAgent(ctx, machine, name)
+	agent, _ := c.readLauncherAgent(ctx, machine, name)
+	return agent
 }
 
-func (c *Component) readLauncherAgent(ctx context.Context, machine, name string) string {
+// AskedLauncherAgent is LauncherAgent where a message's launcher is chosen: a relayed message waits for a computer whose list
+// can't be read (Asked), instead of taking the launcher for one of no agent.
+func (c *Component) AskedLauncherAgent(ctx context.Context, machine, name string) string {
+	if !Relaying(ctx) {
+		return c.LauncherAgent(ctx, machine, name)
+	}
+	agent, err := c.readLauncherAgent(ctx, machine, name)
+	_ = Asked(ctx, err)
+	return agent
+}
+
+// readLauncherAgent is LauncherAgent's answer, and why there is none when the launcher could not be looked up.
+func (c *Component) readLauncherAgent(ctx context.Context, machine, name string) (string, error) {
 	if proto.IsExternalLauncher(name) {
-		agent, _ := c.externalLauncherAgent(ctx, machine, name)
-		return agent
+		return c.externalLauncherAgent(ctx, machine, name)
 	}
 	if AssistantKind(name) != "" {
-		return name
+		return name, nil
 	}
 	if m, managed := c.ManagedOn(ctx, machine, name); managed {
-		return m.AgentType()
+		return m.AgentType(), nil
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	picker, err := c.PickerLaunchers(cctx, machine)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	for _, l := range picker {
 		if l.Name == name {
-			return cmp.Or(l.AgentType, l.Agent)
+			return cmp.Or(l.AgentType, l.Agent), nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
 // LauncherRuntimeSource reports the runtime source of launcher name on machine when it is a

@@ -1,4 +1,4 @@
-package nodekit
+package assistant
 
 import (
 	"errors"
@@ -120,7 +120,7 @@ func TestIsOtherShellLauncherProfile(t *testing.T) {
 		for _, fn := range opts {
 			fn(&o)
 		}
-		return IsOtherShellLauncherProfile(
+		return isOtherShellLauncherProfile(
 			home, profilesRoot, o.launcher, selected, configPath(selected), private,
 			o.defaultDir, o.userDir, recorded,
 			func() (string, error) { return o.legacy, o.legacyErr },
@@ -405,21 +405,21 @@ func TestSignInCandidates(t *testing.T) {
 	profilesRoot := "/home/u/.persona/profiles"
 	same := func(a, b string) bool { return a == b }
 
-	got := SignInCandidates(home, profilesRoot, "claude", "/home/u/.claude-gpt", "default", same, func(dir string) bool {
+	got := signInCandidates(home, profilesRoot, "claude", "/home/u/.claude-gpt", "default", same, func(dir string) bool {
 		return dir == "/home/u/.persona/profiles/claude"
 	})
 	if want := []string{"/home/u/.persona/profiles/claude", "default"}; !slices.Equal(got, want) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 
-	got = SignInCandidates(home, profilesRoot, "claude", "/home/u/.persona/profiles/claude", "~/.claude-alt", same, func(string) bool {
+	got = signInCandidates(home, profilesRoot, "claude", "/home/u/.persona/profiles/claude", "~/.claude-alt", same, func(string) bool {
 		return true
 	})
 	if want := []string{"/home/u/.claude-alt"}; !slices.Equal(got, want) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 
-	got = SignInCandidates(home, profilesRoot, "claude", "/home/u/.claude-gpt", "relative/dir", same, func(string) bool {
+	got = signInCandidates(home, profilesRoot, "claude", "/home/u/.claude-gpt", "relative/dir", same, func(string) bool {
 		return false
 	})
 	if len(got) != 0 {

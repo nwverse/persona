@@ -720,7 +720,7 @@ func matchPlanTask(todoID string, p *TaskPlan) (index int, named, clear bool) {
 
 // autonomousPlanStagePermission recovers bypassPermissions for a writable role stage from prior bypass custody or
 // inherits the global Full access tier for an unrestricted initial writer, failing closed to workspace otherwise.
-func (s *Service) autonomousPlanStagePermission(ctx context.Context, t todobook.Todo, stageRole ...string) (string, string) {
+func (s *Service) autonomousPlanStagePermission(ctx context.Context, t todobook.Todo, role string) (string, string) {
 	p, at, err := s.findPlanAssignment(ctx, t, nil)
 	clear := true
 	if p == nil && err == nil && t.PlanID != "" {
@@ -735,18 +735,14 @@ func (s *Service) autonomousPlanStagePermission(ctx context.Context, t todobook.
 	originMachine := s.conversationMachine(ctx, t.Origin, "")
 	ceiling, _ := s.callerCapabilityCeiling(ctx, originMachine, t.Origin, true)
 	var tiers map[string]assistantwire.ModelTier
-	role := ""
-	if len(stageRole) > 0 {
-		role = stageRole[0]
-		if prof, _ := s.models().RoleSnapshot(ctx); prof != nil {
-			tiers = prof.Tiers
-		}
+	if prof, _ := s.models().RoleSnapshot(ctx); prof != nil {
+		tiers = prof.Tiers
 	}
 	return rolepipeline.ResolveAutonomousStagePermission(ctx, s.rolePipelineManagerHost(), t.ID, func(fn func(string, string)) {
 		for _, a := range t.Agents {
 			fn(a.MachineID, a.SessionID)
 		}
-	}, err == nil && clear && (p == nil || planInForce(t, p) || (p.State == planStarted && at >= 0 && permconfirm.ValidateReplacementOwner(p.Conversation, t.Origin, pt.Supervisor, todobook.SupervisorOf(t), func() string { lead, _ := s.defaultPlanSupervisor(ctx, p.Conversation, pt.Parent); return lead }) == nil)), pt.Readonly, pt.PermissionDeferred, pt.Permission, pt.Capability,
+	}, err == nil && clear && (p == nil || planInForce(t, p) || (p.State == planStarted && at >= 0 && permconfirm.ValidateReplacementOwner(p.Conversation, t.Origin, pt.Supervisor, todobook.SupervisorOf(t), func() string { lead, _ := s.defaultPlanSupervisor(ctx, p.Conversation, pt.Parent); return lead }) == nil)), p != nil && at >= 0 && !s.readonlyPlanHistory(ctx, t.ID, p.ID), pt.Readonly, pt.PermissionDeferred, pt.Permission, pt.Capability,
 		s.settings(ctx).Permissions.Tier(), ceiling,
 		t.InboxItem != "" || t.Origin == "" || t.Origin == conversationhistory.OriginInbox || s.callerRestrictions(ctx, s.canonical(originMachine), t.Origin, true) != (callerRestrictions{}), role, tiers)
 }
