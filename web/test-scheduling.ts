@@ -1,4 +1,4 @@
-import { statSync, statfsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,21 +14,6 @@ import type { Plugin } from "vite";
 export function testCompileCacheEnv(env: Record<string, string | undefined> = process.env): Record<string, string> {
   if (env.CI && !env.NODE_COMPILE_CACHE) return {};
   return { NODE_COMPILE_CACHE: env.NODE_COMPILE_CACHE || fileURLToPath(new URL("./node_modules/.cache/node-compile-cache", import.meta.url)) };
-}
-
-/**
- * In CI, the tests' own temporary files go to Linux's folder in memory: a few small files each, about 7 MB at once. On
- * the host's disk, creating one can wait longer than the test may take (#52631). A caller's TMPDIR stands, and a
- * folder that is missing or nearly full is left alone.
- */
-export function testTemporaryFolderEnv(env: Record<string, string | undefined> = process.env, folder = "/dev/shm"): Record<string, string> {
-  if (!env.CI || env.TMPDIR) return {};
-  try {
-    const { bavail, bsize } = statfsSync(folder);
-    return bavail * bsize >= 32 * 1024 * 1024 ? { TMPDIR: folder } : {};
-  } catch {
-    return {};
-  }
 }
 
 // Every isolated file loads the shared catalog and its own module graph. Spawning one
