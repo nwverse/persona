@@ -21,6 +21,10 @@ export function hostTriage(input) {
   return project(12, 'triage', input);
 }
 
+export function hostSidebarChats(input) {
+  return project(12, 'sidebar_chats', input);
+}
+
 export function hostSessionSearch(input) {
   return project(12, 'session_search', input);
 }

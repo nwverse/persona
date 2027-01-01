@@ -62,6 +62,7 @@ spec/
     speakers-align/   speaker timeline numbering, overlap pairing, trimming, two-layer alignment, eligibility, stats and quality checks, checked by the hub (web and mock later)
     speakers-names/   speaker display-name four-row table (including also) and roster edit rules (naming, auto-merge, undo, no chains, clear), checked by the hub (web and mock later)
     tool-names/       tool names, subjects and arguments in words, checked by Android (iOS later)
+    sidebar-chats/    ordered directions, pins, chat groups, Waiting and Recent in the Persona sidebar
     session-search/   ranked runtime session hits from a query, a complete local snapshot and an explicit clock
     chat-search/      what search in chat and the assistant's chat index find of each item, checked by web (Go and Android later)
     screen-link/      the live screen's session wire, checked by the node (Go) and the iPhone (PersonaScreenKit)
@@ -100,6 +101,7 @@ spec/
 | attention | [README](fixtures/attention/README.md): Persona Link's "Needs you" summary counts what the web app's badge counts, checked by Go and the web app |
 | link-routing | Shared URL host classification (`url-classification.json`), replayed by the Go node policy and the Web link-routing engine, and the link-routing wire samples (`config.json`) checked by the hub and the web app |
 | counts | [README](fixtures/counts/README.md): the surface table, every place a count is drawn on each client, the count it draws and whether drawing the manager's view would show today's number, held to the code by `scripts/test/test_counts_surfaces.py`; and the agreement report, which compares what the iOS and Android needs-you replays count (`scripts/test/counts_agreement.py`, #11900) |
+| sidebar-chats | [Sidebar sections](fixtures/sidebar-chats/README.md): directions, pinned chats, ordered tag groups, Waiting and Recent. Web, Apple and [the Rust projection](../native/app-core/README.md#sidebar-chats-52106) share all 39 cases, replayed through C11, host JNI and the ArkTS host. Client-specific folding is separate. |
 | session-search | [README](fixtures/session-search/README.md): 32 ranked runtime session queries (#7624). Go, Web and [the native projection](../native/app-core/README.md#runtime-session-search-51974) compare the complete ordered hits, including the C11, host JNI and ArkTS host replays. The [native manifest](../native/app-core/tests/session_search_manifest.json) pins only case names and order. |
 | chat-export | [README](fixtures/chat-export/README.md): a conversation exported as Markdown (#7375): who wrote each part, merged replies, work steps on and off, cut text and fences, written by the web app |
 | inbox | [Inbox contracts](fixtures/inbox/README.md): the [native projection](../native/app-core/README.md#inbox-list-and-section-bar-52084), C11, host JNI and ArkTS host compare all 65 original `expected` objects across ten files. The [native manifest](../native/app-core/tests/inbox_manifest.json) pins names per file and supplies the list headings. This slice excludes localized follow-up text, showcase and handoff memory. |

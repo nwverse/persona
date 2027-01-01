@@ -29,6 +29,7 @@ RECORDS = [
     "function coreProjectNeedsYou(input: string): string",
     "function coreProjectEntries(input: string): string",
     "function coreProjectTriage(input: string): string",
+    "function coreProjectSidebarChats(input: string): string",
     "function coreProjectSessionSearch(input: string): string",
     "function coreProjectInbox(input: string): string",
     "function coreProjectAnswer(input: string): string",
