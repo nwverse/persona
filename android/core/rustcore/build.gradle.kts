@@ -121,6 +121,8 @@ tasks.withType<Test>().configureEach {
             .withPropertyName("sessionSearchManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/inbox_manifest.json"))
             .withPropertyName("inboxManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/side_fold_manifest.json"))
+            .withPropertyName("sideFoldManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         filter {
             excludeTestsMatching("persona.core.rustcore.RustCoreBoundaryCostTest")
             excludeTestsMatching("persona.core.rustcore.KotlinCodecComparisonTest")

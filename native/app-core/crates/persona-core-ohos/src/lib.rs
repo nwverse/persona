@@ -129,6 +129,11 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_side_fold(input: String) -> Result<String> {
+        persona_core::side_fold::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_answer(input: String) -> Result<String> {
         let input: persona_core::answer::Input = from_json(&input)?;
         let transition = persona_core::answer::project(&input)

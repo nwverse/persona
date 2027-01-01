@@ -6,6 +6,23 @@ use std::{fmt, marker::PhantomData, ops::Deref};
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer};
 
+use crate::ids_wire::{MachineID, SessionID};
+
+/// A snapshot key. Session IDs are opaque and can contain slashes; only the machine separates the pair.
+#[derive(Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(super) struct SessionKey {
+    pub machine_id: MachineID,
+    pub session_id: SessionID,
+}
+
+impl SessionKey {
+    pub(super) fn valid(&self) -> bool {
+        !self.machine_id.as_str().trim().is_empty()
+            && !self.machine_id.as_str().contains('/')
+            && !self.session_id.as_str().trim().is_empty()
+    }
+}
+
 /// Parse the wire instant once, before either filtering or sorting a snapshot.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(try_from = "String")]

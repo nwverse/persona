@@ -458,6 +458,23 @@ pub unsafe extern "C" fn persona_core_project_inbox(input: *const u8, length: us
     .unwrap_or_else(PersonaCoreBytes::empty)
 }
 
+/// Replays side-session placements, root states and card routes. Never shipped in Android Release.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_side_fold(input: *const u8, length: usize) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        let json = std::str::from_utf8(unsafe { slice(input, length) }).ok()?;
+        let result = persona_core_domain::side_fold::project_json(json).ok()?;
+        Some(PersonaCoreBytes::from_vec(result.into_bytes()))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_else(PersonaCoreBytes::empty)
+}
+
 /// Applies one question-answer operation (`persona_core::answer::Input`). Returns the complete `Transition` JSON, or
 /// an empty buffer when the operation is not allowed to produce one (invalid page, out-of-range option). Pure
 /// function, same buffer ownership as `persona_core_project_sort`.

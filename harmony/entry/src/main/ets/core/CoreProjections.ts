@@ -18,6 +18,8 @@ export interface CoreProjectionHooks {
   coreProjectSessionSearch?: (input: string) => string;
   /** Replay only. An absent hook or empty string leaves the existing Inbox reader in control. */
   coreProjectInbox?: (input: string) => string;
+  /** Optional off-thread replay only. SideSessions continues to use the manager's placements. */
+  coreProjectSideFold?: (input: string) => string;
   coreProjectAnswer?: (input: string) => string;
   coreDisplayAnswer?: (label: string) => string;
   coreProjectStreamChunks?: (input: string) => string;
@@ -47,6 +49,7 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectTriage) next.coreProjectTriage = source.coreProjectTriage;
   if (source.coreProjectSessionSearch) next.coreProjectSessionSearch = source.coreProjectSessionSearch;
   if (source.coreProjectInbox) next.coreProjectInbox = source.coreProjectInbox;
+  if (source.coreProjectSideFold) next.coreProjectSideFold = source.coreProjectSideFold;
   if (source.coreProjectAnswer) next.coreProjectAnswer = source.coreProjectAnswer;
   if (source.coreDisplayAnswer) next.coreDisplayAnswer = source.coreDisplayAnswer;
   if (source.coreProjectStreamChunks) next.coreProjectStreamChunks = source.coreProjectStreamChunks;
@@ -88,6 +91,7 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectTriage) merged.coreProjectTriage = hooks.coreProjectTriage;
   if (hooks.coreProjectSessionSearch) merged.coreProjectSessionSearch = hooks.coreProjectSessionSearch;
   if (hooks.coreProjectInbox) merged.coreProjectInbox = hooks.coreProjectInbox;
+  if (hooks.coreProjectSideFold) merged.coreProjectSideFold = hooks.coreProjectSideFold;
   if (hooks.coreProjectAnswer) merged.coreProjectAnswer = hooks.coreProjectAnswer;
   if (hooks.coreDisplayAnswer) merged.coreDisplayAnswer = hooks.coreDisplayAnswer;
   if (hooks.coreProjectStreamChunks) merged.coreProjectStreamChunks = hooks.coreProjectStreamChunks;
@@ -112,6 +116,21 @@ export function resetCoreProjections(): void {
 
 export function getCoreProjections(): Readonly<CoreProjectionHooks> {
   return activeHooks;
+}
+
+// Replay only. Let the caller keep its pure-TS reader and decide how to consume the native JSON.
+// Do not run the fallback inside the try block: even a failing fallback must run only once.
+export function projectSideFoldOrFallback<T>(input: string, decode: (json: string) => T, pureTS: () => T): T {
+  const project = activeHooks.coreProjectSideFold;
+  if (project) {
+    try {
+      const result = project(input);
+      if (result) return decode(result);
+    } catch (_) {
+      return pureTS();
+    }
+  }
+  return pureTS();
 }
 
 export function hasCoreProjection(name: CoreProjectionHookName): boolean {

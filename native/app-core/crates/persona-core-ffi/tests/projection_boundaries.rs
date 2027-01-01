@@ -122,6 +122,29 @@ fn c_abi_inbox_distinguishes_no_items_from_a_refusal() {
     unsafe { persona_core_bytes_free(empty) };
 }
 
+#[cfg(not(feature = "release-android"))]
+#[test]
+fn c_abi_side_fold_distinguishes_no_rows_from_a_refusal() {
+    use persona_core::persona_core_project_side_fold as fold;
+    let empty = serde_json::json!({"sessions":[], "interactions":[]});
+    assert_eq!(
+        project(fold, &empty),
+        serde_json::json!({"fold":{}, "rows":[], "cards":[]})
+    );
+    for bad in [
+        b"".as_slice(),
+        b"\xff",
+        b"{}",
+        br#"{"sessions":[[]],"interactions":[]}"#,
+    ] {
+        assert!(call(fold, bad).is_none());
+    }
+    let refused = unsafe { fold(std::ptr::null(), 0) };
+    assert!(refused.data.is_null());
+    assert_eq!((refused.length, refused.capacity), (0, 0));
+    unsafe { persona_core_bytes_free(refused) };
+}
+
 #[test]
 fn c_abi_needs_you_distinguishes_zero_from_invalid_and_returns_owned_rows() {
     let doc: Value = serde_json::from_slice(&fs::read(fixtures().join("needs-you/cases.json")).unwrap()).unwrap();

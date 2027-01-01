@@ -156,6 +156,16 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
         }
       };
     }
+    if (typeof native.coreProjectSideFold === 'function') {
+      hooks.coreProjectSideFold = (input: string): string => {
+        try {
+          return native.coreProjectSideFold(input);
+        } catch (_) {
+          // Signal the pure-TS fallback. A successful empty inventory is still JSON.
+          return '';
+        }
+      };
+    }
   } catch (_) {
     return hooks;
   }
@@ -197,6 +207,7 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectTriage) names.push('coreProjectTriage');
   if (hooks.coreProjectSessionSearch) names.push('coreProjectSessionSearch');
   if (hooks.coreProjectInbox) names.push('coreProjectInbox');
+  if (hooks.coreProjectSideFold) names.push('coreProjectSideFold');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

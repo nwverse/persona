@@ -27,5 +27,10 @@ and "Checkable rules"). These cases pin the fold the manager computes and what a
   input order, each with its folded `state`. `expected.cards` gives each card's `home` and `chat` as
   `<machine id>/<session id>`.
 - All data is made up.
-- Run: `TestSideFoldFollowsTheSharedFixtures` in `server/internal/assistant/fleet_side_fold_test.go`. Each client adds a
-  test reading these cases (#7944).
+- Go: `TestSideFoldFollowsTheSharedFixtures` in `server/internal/assistant/fleet_side_fold_test.go` calls the manager.
+  Web applies its result to the input and checks the list and cards in `web/src/lib/side-fold.fixture.test.ts` (#7944).
+- [Native replay](../../../native/app-core/README.md#side-session-folding-52194): Rust, C11, host JNI and the ArkTS host
+  check the same [ordered list of 15 names](../../../native/app-core/tests/side_fold_manifest.json). Only `input` goes
+  to the projection. Compare the entire JSON object, including missing keys and array order. When adding a case, source
+  the answer independently, update the manifest and replay counts together, then run `scripts/ci/core.sh` and
+  `./gradlew :core:rustcore:test` (the latter from `android/`).

@@ -26,6 +26,7 @@ pub mod needs_you;
 pub mod recents;
 #[cfg(feature = "session-search")]
 pub mod session_search;
+pub mod side_fold;
 pub mod sort;
 pub mod state;
 pub mod stream_chunks;

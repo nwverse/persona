@@ -54,6 +54,7 @@ SIGNATURES = {
     "coreProjectTriage": [("input", "string")],
     "coreProjectSessionSearch": [("input", "string")],
     "coreProjectInbox": [("input", "string")],
+    "coreProjectSideFold": [("input", "string")],
     "coreProjectAnswer": [("input", "string")],
     "coreDisplayAnswer": [("label", "string")],
     "coreProjectStreamChunks": [("input", "string")],

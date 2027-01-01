@@ -7,7 +7,8 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 
 use crate::ids_wire::{ConversationID, InteractionID, TodoID};
-pub(super) use crate::todo::{ReviewState, SessionKey as Key};
+pub(super) use crate::projection_input::SessionKey as Key;
+pub(super) use crate::todo::ReviewState;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -87,7 +87,8 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeBridge_projectTriage', 'persona_core_project_triage',
                                'Java_persona_core_rustcore_NativeBridge_projectSessionSearch',
                                'persona_core_project_session_search',
-                               'Java_persona_core_rustcore_NativeBridge_projectInbox', 'persona_core_project_inbox'):
+                               'Java_persona_core_rustcore_NativeBridge_projectInbox', 'persona_core_project_inbox',
+                               'Java_persona_core_rustcore_NativeBridge_projectSideFold', 'persona_core_project_side_fold'):
                     lib.write_text(valid + symbol + '\n')
                     result = run()
                     self.assertNotEqual(result.returncode, 0)
