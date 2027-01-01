@@ -64,6 +64,11 @@ export interface CoreProjectionHooks {
   coreProjectInputClip?: (input: string) => string;
   /** Optional rewind/edit replay only. The hub still decides whether a rewind executes. */
   coreProjectRewindEdit?: (input: string) => string;
+  /** Optional replays only. Keep the hub's counts, effective settings and MIME authoritative. */
+  coreProjectTodoCounts?: (input: string) => string;
+  coreProjectPrefScope?: (input: string) => string;
+  coreProjectFileTypesExt?: (input: string) => string;
+  coreProjectFileTypes?: (head: Uint8Array) => string;
   coreProjectAnswer?: (input: string) => string;
   coreDisplayAnswer?: (label: string) => string;
   coreProjectStreamChunks?: (input: string) => string;
@@ -119,6 +124,10 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectTimeRule) next.coreProjectTimeRule = source.coreProjectTimeRule;
   if (source.coreProjectInputClip) next.coreProjectInputClip = source.coreProjectInputClip;
   if (source.coreProjectRewindEdit) next.coreProjectRewindEdit = source.coreProjectRewindEdit;
+  if (source.coreProjectTodoCounts) next.coreProjectTodoCounts = source.coreProjectTodoCounts;
+  if (source.coreProjectPrefScope) next.coreProjectPrefScope = source.coreProjectPrefScope;
+  if (source.coreProjectFileTypesExt) next.coreProjectFileTypesExt = source.coreProjectFileTypesExt;
+  if (source.coreProjectFileTypes) next.coreProjectFileTypes = source.coreProjectFileTypes;
   if (source.coreProjectAnswer) next.coreProjectAnswer = source.coreProjectAnswer;
   if (source.coreDisplayAnswer) next.coreDisplayAnswer = source.coreDisplayAnswer;
   if (source.coreProjectStreamChunks) next.coreProjectStreamChunks = source.coreProjectStreamChunks;
@@ -186,6 +195,10 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectTimeRule) merged.coreProjectTimeRule = hooks.coreProjectTimeRule;
   if (hooks.coreProjectInputClip) merged.coreProjectInputClip = hooks.coreProjectInputClip;
   if (hooks.coreProjectRewindEdit) merged.coreProjectRewindEdit = hooks.coreProjectRewindEdit;
+  if (hooks.coreProjectTodoCounts) merged.coreProjectTodoCounts = hooks.coreProjectTodoCounts;
+  if (hooks.coreProjectPrefScope) merged.coreProjectPrefScope = hooks.coreProjectPrefScope;
+  if (hooks.coreProjectFileTypesExt) merged.coreProjectFileTypesExt = hooks.coreProjectFileTypesExt;
+  if (hooks.coreProjectFileTypes) merged.coreProjectFileTypes = hooks.coreProjectFileTypes;
   if (hooks.coreProjectAnswer) merged.coreProjectAnswer = hooks.coreProjectAnswer;
   if (hooks.coreDisplayAnswer) merged.coreDisplayAnswer = hooks.coreDisplayAnswer;
   if (hooks.coreProjectStreamChunks) merged.coreProjectStreamChunks = hooks.coreProjectStreamChunks;
@@ -290,6 +303,29 @@ export function projectUsageWindowsOrFallback<T>(input: string, decode: (json: s
 
 export function projectAgentNamesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectAgentNames, input, decode, pureTS);
+}
+
+export function projectTodoCountsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectTodoCounts, input, decode, pureTS);
+}
+
+export function projectPrefScopeOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectPrefScope, input, decode, pureTS);
+}
+
+export function projectFileTypesExtOrFallback(input: string, pureTS: () => boolean): boolean {
+  return replayOrFallback(activeHooks.coreProjectFileTypesExt, input, (json: string): boolean | undefined => {
+    const matched = JSON.parse(json) as boolean;
+    return typeof matched === 'boolean' ? matched : undefined;
+  }, pureTS);
+}
+
+/** An empty MIME string is a successful unknown result, unlike an empty native return. */
+export function projectFileTypesOrFallback(head: Uint8Array, pureTS: () => string): string {
+  return replayOrFallback(activeHooks.coreProjectFileTypes, head, (json: string): string | undefined => {
+    const mime = JSON.parse(json) as string;
+    return mime === 'text/typescript' || mime === 'video/mp2t' || mime === '' ? mime : undefined;
+  }, pureTS);
 }
 
 export type LinkUrlClass = 'public' | 'private' | 'metadata' | 'invalid';
