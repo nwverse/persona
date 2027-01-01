@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -70,13 +69,16 @@ func (n *Node) assistantAsideRPC(ctx context.Context, p assistantAsideParams) (a
 	if reason != "" {
 		return assistantAsideResult{}, sessionexec.Refusal("aside_unsupported", reason, nil)
 	}
+	if p.SideOf == "" || p.SideOf == p.NewSessionID {
+		p.SideOf = parent.SessionID
+	}
 	side := n.cli(agent).(sideSource) // asideRefusal let it through
 	if copied, err := side.copySide(ctx, parent, p); copied != nil || err != nil {
 		if err != nil {
 			return assistantAsideResult{}, err
 		}
 		n.notifySessions()
-		copied.Agent, copied.Parent = agent, firstNonEmpty(copied.Parent, nodekit.AsideParentID(parent.SessionID, p.SideOf, copied.SessionID))
+		copied.Agent, copied.Parent = agent, p.SideOf
 		return *copied, nil
 	}
 	st, _ := n.state.Get(parent.SessionID)
@@ -92,7 +94,7 @@ func (n *Node) assistantAsideRPC(ctx context.Context, p assistantAsideParams) (a
 		effort = firstValidEffort(agent, parent.Effort, m.EffortFor(model), st.AppEffort(), modelswitch.InheritedModelEffort(model, st.Model(), st.ModelEffort(), agySameModel))
 	}
 	return assistantAsideResult{Record: n.sideRecord(ctx, parent), Agent: agent, Launcher: launcher, Model: model,
-		Parent: nodekit.AsideParentID(parent.SessionID, p.SideOf, p.NewSessionID), Cwd: cwd, PermissionMode: mode, Effort: effort, ConfigDir: st.ConfigDir()}, nil
+		Parent: p.SideOf, Cwd: cwd, PermissionMode: mode, Effort: effort, ConfigDir: st.ConfigDir()}, nil
 }
 
 // asideRefusal is the agent of assistant conversation s, or why it cannot have a side chat.
@@ -139,9 +141,9 @@ type sideSource interface {
 
 func (claudeCLI) hasSides(proto.Session) bool { return true }
 func (c claudeCLI) copySide(ctx context.Context, parent proto.Session, p assistantAsideParams) (*assistantAsideResult, error) {
-	id, midTurn, err := c.n.forkWith(ctx, parent.SessionID, "", forkOptions{newID: p.NewSessionID, title: strings.TrimSpace(p.Title), asideOf: nodekit.AsideParentID(parent.SessionID, p.SideOf, p.NewSessionID)})
+	id, midTurn, err := c.n.forkWith(ctx, parent.SessionID, "", forkOptions{newID: p.NewSessionID, title: strings.TrimSpace(p.Title), asideOf: p.SideOf})
 	if err == nil {
-		return &assistantAsideResult{SessionID: id, MidTurn: midTurn, Parent: nodekit.AsideParentID(parent.SessionID, p.SideOf, id)}, nil
+		return &assistantAsideResult{SessionID: id, MidTurn: midTurn}, nil
 	}
 	if code := runtimeextras.RPCCode(err); code == "fork_unsupported" || code == "fork_turn_running" {
 		return nil, nil // its only turn still running, or a transcript the copy cannot read
@@ -152,9 +154,7 @@ func (c claudeCLI) sideMode(id string) string       { return c.n.assistantModeOf
 func (claudeCLI) sideLauncher(proto.Session) string { return "" }
 
 func (codexCLI) hasSides(proto.Session) bool { return true }
-func (codexCLI) copySide(context.Context, proto.Session, assistantAsideParams) (*assistantAsideResult, error) {
-	return nil, nil
-}
+func (codexCLI) copySide(context.Context, proto.Session, assistantAsideParams) (*assistantAsideResult, error) { return nil, nil }
 func (c codexCLI) sideMode(id string) string       { return c.n.codexPermissionMode(id) }
 func (codexCLI) sideLauncher(proto.Session) string { return "" }
 
