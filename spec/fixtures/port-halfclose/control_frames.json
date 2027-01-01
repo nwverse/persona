@@ -32,6 +32,42 @@
       }
     },
     {
+      "name": "unicode_escape_leading_plus",
+      "description": "Signed unicode escape with leading plus must be rejected across all runtimes.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\"t\":\"\\u+065of\"}",
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "name": "unicode_escape_leading_minus",
+      "description": "Signed unicode escape with leading minus must be rejected.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\"t\":\"\\u-065of\"}",
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "name": "unicode_escape_fullwidth_digit",
+      "description": "Unicode escape with non-ASCII fullwidth digit must be rejected.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\"t\":\"\\u\uff10065of\"}",
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "name": "unicode_escape_arabic_indic_digit",
+      "description": "Unicode escape with non-ASCII Arabic-Indic digit must be rejected.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\"t\":\"\\u\u0660065of\"}",
+      "expected": {
+        "valid": false
+      }
+    },
+    {
       "name": "exact_256_bytes_eof",
       "description": "Valid EOF control frame padded with structural spaces to exactly 256 UTF-8 bytes is accepted.",
       "source": "docs/protocol/protocol.md",

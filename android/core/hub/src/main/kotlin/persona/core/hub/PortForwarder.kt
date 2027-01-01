@@ -349,8 +349,18 @@ class PortForwarder internal constructor(
                                 't' -> out.append('\t')
                                 'u' -> {
                                     if (i + 4 > s.length) return null
-                                    val code = s.substring(i, i + 4).toIntOrNull(16) ?: return null
-                                    i += 4
+                                    // Require strict ASCII hex digits [0-9a-fA-F]; reject leading +/- or non-ASCII digits.
+                                    var code = 0
+                                    repeat(4) {
+                                        val h = s[i++]
+                                        val digit = when (h) {
+                                            in '0'..'9' -> h - '0'
+                                            in 'a'..'f' -> h - 'a' + 10
+                                            in 'A'..'F' -> h - 'A' + 10
+                                            else -> return null
+                                        }
+                                        code = (code shl 4) or digit
+                                    }
                                     out.append(code.toChar())
                                 }
                                 else -> return null

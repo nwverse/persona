@@ -7,6 +7,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -113,6 +114,7 @@ class PortForwarderTest {
         MockWebServer().use { hub ->
             val requestBytes = StringBuilder()
             val sawPrematureClose = AtomicBoolean(false)
+            val sawFailure = AtomicBoolean(false)
             val sawEof = CountDownLatch(1)
             val closed = CountDownLatch(1)
             hub.enqueue(
@@ -139,6 +141,10 @@ class PortForwarderTest {
                         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                             closed.countDown()
                         }
+
+                        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                            sawFailure.set(true)
+                        }
                     }),
             )
             val forwarder = PortForwarder(http) { hub.url("/") to "device-token" }
@@ -156,6 +162,7 @@ class PortForwarderTest {
                 }
                 assertTrue("hub should receive EOF control frame", sawEof.await(5, TimeUnit.SECONDS))
                 assertTrue("websocket onClosed should fire after both halves end", closed.await(5, TimeUnit.SECONDS))
+                assertEquals("normal half-close path must not trigger onFailure", false, sawFailure.get())
                 assertEquals("request-before-eof", requestBytes.toString())
                 assertEquals(false, sawPrematureClose.get())
                 awaitZeroPumps(forwarder)
@@ -177,6 +184,7 @@ class PortForwarderTest {
             val received = StringBuilder()
             val sawClientEof = CountDownLatch(1)
             val closed = CountDownLatch(1)
+            val sawFailure = AtomicBoolean(false)
             hub.enqueue(
                 MockResponse()
                     .addHeader("Sec-WebSocket-Protocol", "persona-port-halfclose.1")
@@ -203,6 +211,10 @@ class PortForwarderTest {
                         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                             closed.countDown()
                         }
+
+                        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                            sawFailure.set(true)
+                        }
                     }),
             )
             val forwarder = PortForwarder(http) { hub.url("/") to "device-token" }
@@ -220,6 +232,7 @@ class PortForwarderTest {
                 }
                 assertTrue("hub should receive client EOF control frame", sawClientEof.await(5, TimeUnit.SECONDS))
                 assertTrue("websocket onClosed should fire after both halves finish", closed.await(5, TimeUnit.SECONDS))
+                assertEquals("normal reverse half-close path must not trigger onFailure", false, sawFailure.get())
                 assertEquals("client-after-remote-eof", received.toString())
                 awaitZeroPumps(forwarder)
             } finally {
@@ -234,6 +247,7 @@ class PortForwarderTest {
             val received = LinkedBlockingQueue<String>()
             val sawTextFrame = AtomicBoolean(false)
             val closed = CountDownLatch(1)
+            val sawFailure = AtomicBoolean(false)
             hub.enqueue(
                 MockResponse()
                     .addHeader("Sec-WebSocket-Protocol", "binary")
@@ -253,6 +267,10 @@ class PortForwarderTest {
                         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                             closed.countDown()
                         }
+
+                        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                            sawFailure.set(true)
+                        }
                     }),
             )
             val forwarder = PortForwarder(http) { hub.url("/") to "device-token" }
@@ -268,6 +286,7 @@ class PortForwarderTest {
                     assertEquals("", client.getInputStream().readBytes().decodeToString())
                 }
                 assertTrue("legacy hub websocket onClosed should fire", closed.await(5, TimeUnit.SECONDS))
+                assertEquals("legacy graceful close must not trigger onFailure", false, sawFailure.get())
                 assertEquals("legacy-req", received.poll(5, TimeUnit.SECONDS))
                 assertEquals(false, sawTextFrame.get())
                 awaitZeroPumps(forwarder)
@@ -349,7 +368,8 @@ class PortForwarderTest {
     }
 
     // #9418 P1: replay shared sequence cases including duplicate EOF, post-EOF binary data, invalid & oversized frames,
-    // asserting real websocket teardown callback (onClosed/onFailure), local socket EOF, and zero active pumps.
+    // asserting expected.eof_delivered, real websocket teardown callback (onClosed vs onFailure), non-timeout local
+    // socket closure, and zero active pumps.
     @Test fun halfCloseSequenceViolationsAbortAndReleasePump() = runBlocking {
         val root = loadHalfCloseFixture()
         for (item in root["sequence_cases"]!!.jsonArray) {
@@ -358,25 +378,43 @@ class PortForwarderTest {
             val frames = obj["frames"]!!.jsonArray
             val expected = obj["expected"]!!.jsonObject
             val wantAbort = expected["abort"]!!.jsonPrimitive.boolean
+            val wantEofDelivered = expected["eof_delivered"]!!.jsonPrimitive.boolean
             val wantData = expected["data"]!!.jsonPrimitive.content
 
             MockWebServer().use { hub ->
-                val serverEnded = CountDownLatch(1)
+                val serverClosed = CountDownLatch(1)
+                val serverFailed = CountDownLatch(1)
                 val sawClientClose = AtomicBoolean(false)
                 val sawFailure = AtomicBoolean(false)
+                val releaseViolation = CountDownLatch(1)
                 hub.enqueue(
                     MockResponse()
                         .addHeader("Sec-WebSocket-Protocol", "persona-port-halfclose.1")
                         .withWebSocketUpgrade(object : WebSocketListener() {
                             override fun onOpen(webSocket: WebSocket, response: Response) {
-                                for (f in frames) {
-                                    val fo = f.jsonObject
+                                fun sendFrame(fo: kotlinx.serialization.json.JsonObject) {
                                     val kind = fo["kind"]!!.jsonPrimitive.content
                                     val payload = fo["payload"]!!.jsonPrimitive.content
                                     if (kind == "binary") {
                                         val _ = webSocket.send(payload.encodeUtf8())
                                     } else {
                                         val _ = webSocket.send(payload)
+                                    }
+                                }
+                                if (wantAbort && wantEofDelivered && frames.size >= 2) {
+                                    // Send the valid first EOF, wait until the client confirms real TCP FIN delivery,
+                                    // then send the violating trailing frame while the local socket remains open.
+                                    sendFrame(frames[0].jsonObject)
+                                    Thread {
+                                        if (releaseViolation.await(5, TimeUnit.SECONDS)) {
+                                            for (idx in 1 until frames.size) {
+                                                sendFrame(frames[idx].jsonObject)
+                                            }
+                                        }
+                                    }.apply { isDaemon = true }.start()
+                                } else {
+                                    for (f in frames) {
+                                        sendFrame(f.jsonObject)
                                     }
                                 }
                             }
@@ -387,12 +425,12 @@ class PortForwarderTest {
                             }
 
                             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                                serverEnded.countDown()
+                                serverClosed.countDown()
                             }
 
                             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                                 sawFailure.set(true)
-                                serverEnded.countDown()
+                                serverFailed.countDown()
                             }
                         }),
                 )
@@ -402,28 +440,51 @@ class PortForwarderTest {
                     Socket("127.0.0.1", port).use { client ->
                         client.soTimeout = 3000
                         if (wantAbort) {
-                            // Keep the local socket open while the server sends the violating sequence so only the
-                            // forwarder's own violation abort can close the WebSocket and local socket.
+                            if (wantEofDelivered) {
+                                // Verify the first valid EOF actually delivered TCP FIN (eof_delivered == true)
+                                // without closing the WebSocket prematurely.
+                                val got = client.getInputStream().readBytes().decodeToString()
+                                assertEquals("case $name: data before EOF mismatch", wantData, got)
+                                assertEquals("case $name: first valid EOF must not abort before violation", false, sawFailure.get())
+                                assertEquals("case $name: pump must stay active after single EOF", 1, forwarder.activePumpCount())
+                                releaseViolation.countDown()
+                            }
+                            // Keep the local socket open while the violating frame arrives so only the
+                            // forwarder's own violation abort can cancel the WebSocket and close the local socket.
                             assertTrue(
-                                "case $name: violation must abort websocket while local socket is still open",
-                                serverEnded.await(2, TimeUnit.SECONDS),
+                                "case $name: violation must abort websocket via onFailure while local socket is open",
+                                serverFailed.await(2, TimeUnit.SECONDS),
                             )
                             assertTrue(
                                 "case $name: violation must cancel websocket (onFailure), not graceful close",
                                 sawFailure.get() && !sawClientClose.get(),
                             )
-                            val trailing = runCatching { client.getInputStream().readBytes() }
-                            assertTrue(
-                                "case $name: local socket should reach EOF or error after abort",
-                                trailing.isFailure || trailing.getOrThrow().isEmpty(),
-                            )
+                            if (!wantEofDelivered) {
+                                val trailing = runCatching { client.getInputStream().readBytes() }
+                                val ex = trailing.exceptionOrNull()
+                                assertEquals(
+                                    "case $name: local socket read must not time out (got SocketTimeoutException)",
+                                    false,
+                                    ex is SocketTimeoutException,
+                                )
+                                assertTrue(
+                                    "case $name: local socket should reach EOF or non-timeout IO error after abort",
+                                    ex != null || trailing.getOrThrow().isEmpty(),
+                                )
+                            }
                         } else {
+                            assertTrue("case $name: non-abort sequence must expect eof_delivered", wantEofDelivered)
                             val got = client.getInputStream().readBytes().decodeToString()
                             assertEquals("case $name: data mismatch", wantData, got)
                             client.shutdownOutput()
                             assertTrue(
                                 "case $name: websocket did not reach onClosed",
-                                serverEnded.await(3, TimeUnit.SECONDS),
+                                serverClosed.await(3, TimeUnit.SECONDS),
+                            )
+                            assertEquals(
+                                "case $name: normal sequence must not trigger onFailure",
+                                false,
+                                sawFailure.get(),
                             )
                         }
                     }

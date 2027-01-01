@@ -402,9 +402,19 @@ func TestPortWebSocketBridgeHalfCloseAndRollingUpgrade(t *testing.T) {
 					t.Fatal(err)
 				}
 				awaitBridgeClosed("client abort after EOF")
-				// Verify the node-side TCP peer was actually torn down.
-				if _, err := upstream3.Read(make([]byte, 1)); err == nil {
-					t.Fatal("expected upstream TCP socket to be closed after client abort")
+				// Verify the node-side TCP peer was actually torn down by writing on the still-open
+				// write direction (calling Read after prior EOF would only re-read the earlier FIN).
+				_ = upstream3.SetWriteDeadline(time.Now().Add(2 * time.Second))
+				var writeErr error
+				payload := bytes.Repeat([]byte("x"), 4096)
+				for range 64 {
+					if _, err := upstream3.Write(payload); err != nil {
+						writeErr = err
+						break
+					}
+				}
+				if writeErr == nil || errors.Is(writeErr, os.ErrDeadlineExceeded) {
+					t.Fatalf("expected non-timeout write failure on closed upstream TCP socket, got %v", writeErr)
 				}
 			}()
 		})
@@ -603,12 +613,252 @@ func TestPortHalfCloseViolationTeardownIsImmediate(t *testing.T) {
 			if gotData.String() != tc.wantData {
 				t.Fatalf("data=%q, want %q", gotData.String(), tc.wantData)
 			}
-			// Verify the client-side underlying connection actually closes.
+			// Verify the client-side underlying connection actually closes (excluding timeout/cancel).
 			rctx, rcancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer rcancel()
-			if _, _, err := ws.Read(rctx); err == nil {
-				t.Fatal("expected underlying websocket connection to be closed")
+			if _, _, err := ws.Read(rctx); err == nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				t.Fatalf("expected underlying websocket connection to be closed, got err=%v", err)
 			}
 		})
 	}
+}
+
+func TestPortHalfCloseWriteFailureStateTransitions(t *testing.T) {
+	done := make(chan struct{})
+	var firstErr, secondErr, writeAfterErr error
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			InsecureSkipVerify: true,
+			Subprotocols:       []string{portHalfCloseSubprotocol},
+		})
+		if err != nil {
+			return
+		}
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		conn := newWSHalfCloseConn(ctx, c, cancel, nil)
+		defer conn.wait()
+		defer conn.Close()
+		// Close underlying transport before CloseWrite so writing {"t":"eof"} fails.
+		_ = c.CloseNow()
+		firstErr = conn.CloseWrite()
+		secondErr = conn.CloseWrite()
+		_, writeAfterErr = conn.Write([]byte("after-fail"))
+	}))
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), &websocket.DialOptions{
+		Subprotocols: []string{portHalfCloseSubprotocol, "binary"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.CloseNow()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not complete")
+	}
+	if firstErr == nil {
+		t.Fatal("expected first CloseWrite to fail on closed transport")
+	}
+	if secondErr == nil {
+		t.Fatal("second CloseWrite after failed EOF write must not return nil")
+	}
+	if writeAfterErr == nil {
+		t.Fatal("Write after failed CloseWrite must fail")
+	}
+}
+
+func TestPortHalfClosePostEOFViolationRaceAndPartialPayload(t *testing.T) {
+	t.Run("trailing violation frame immediately after bidirectional EOF", func(t *testing.T) {
+		done := make(chan struct{})
+		var violated atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(done)
+			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+				InsecureSkipVerify: true,
+				Subprotocols:       []string{portHalfCloseSubprotocol},
+			})
+			if err != nil {
+				return
+			}
+			c.SetReadLimit(1 << 20)
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			conn := newWSHalfCloseConn(ctx, c, cancel, func(error) { violated.Store(true) })
+			defer conn.wait()
+			defer conn.Close()
+
+			buf := make([]byte, 64)
+			if _, err := conn.Read(buf); !errors.Is(err, io.EOF) {
+				t.Errorf("expected io.EOF, got %v", err)
+				return
+			}
+			if err := conn.CloseWrite(); err != nil {
+				t.Errorf("CloseWrite: %v", err)
+				return
+			}
+			_ = conn.Close()
+		}))
+		t.Cleanup(srv.Close)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), &websocket.DialOptions{
+			Subprotocols: []string{portHalfCloseSubprotocol, "binary"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ws.CloseNow()
+
+		// Send valid EOF immediately followed by a trailing violation frame instead of normal Close.
+		if err := ws.Write(ctx, websocket.MessageText, []byte(portHalfCloseEOFMessage)); err != nil {
+			t.Fatal(err)
+		}
+		_ = ws.Write(ctx, websocket.MessageBinary, []byte("illegal-after-eof"))
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handler blocked on trailing violation frame after bidirectional EOF")
+		}
+		rctx, rcancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer rcancel()
+		var closeErr error
+		for {
+			typ, b, err := ws.Read(rctx)
+			if err != nil {
+				closeErr = err
+				break
+			}
+			// Server may have written its own {"t":"eof"} before observing the trailing violation.
+			if typ != websocket.MessageText || string(b) != portHalfCloseEOFMessage {
+				t.Fatalf("unexpected frame from server: (%v, %q)", typ, b)
+			}
+		}
+		if closeErr == nil || errors.Is(closeErr, context.DeadlineExceeded) || errors.Is(closeErr, context.Canceled) {
+			t.Fatalf("expected closed websocket after violation, got %v", closeErr)
+		}
+	})
+
+	t.Run("partial oversized fragmented text payload aborts immediately", func(t *testing.T) {
+		done := make(chan struct{})
+		var aborted atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(done)
+			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+				InsecureSkipVerify: true,
+				Subprotocols:       []string{portHalfCloseSubprotocol},
+			})
+			if err != nil {
+				return
+			}
+			c.SetReadLimit(1 << 20)
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			conn := newWSHalfCloseConn(ctx, c, cancel, nil)
+			defer conn.wait()
+			defer conn.Close()
+
+			if _, err := conn.Read(make([]byte, 64)); err != nil && !errors.Is(err, io.EOF) {
+				aborted.Store(true)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), &websocket.DialOptions{
+			Subprotocols: []string{portHalfCloseSubprotocol, "binary"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ws.CloseNow()
+
+		// Stream a fragmented text message whose first flushed fragment (> 4 KiB coder/websocket buffer)
+		// already exceeds portControlMaxBytes, leaving FIN=0 (never calling Writer.Close) to prove the hub
+		// aborts immediately without waiting for the rest of the message or close handshake.
+		mw, err := ws.Writer(ctx, websocket.MessageText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mw.Write(bytes.Repeat([]byte(" "), 8192)); err != nil {
+			t.Fatal(err)
+		}
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("hub blocked waiting for unfinished oversized text payload")
+		}
+		if !aborted.Load() {
+			t.Fatal("expected partial oversized text payload to abort")
+		}
+	})
+
+	t.Run("silent client after bidirectional EOF closes within bounded gracefulCloseWait", func(t *testing.T) {
+		done := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(done)
+			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+				InsecureSkipVerify: true,
+				Subprotocols:       []string{portHalfCloseSubprotocol},
+			})
+			if err != nil {
+				return
+			}
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			conn := newWSHalfCloseConn(ctx, c, cancel, nil)
+			defer conn.wait()
+			defer conn.Close()
+
+			if _, err := conn.Read(make([]byte, 64)); !errors.Is(err, io.EOF) {
+				t.Errorf("expected io.EOF, got %v", err)
+				return
+			}
+			if err := conn.CloseWrite(); err != nil {
+				t.Errorf("CloseWrite: %v", err)
+				return
+			}
+			_ = conn.Close()
+		}))
+		t.Cleanup(srv.Close)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), &websocket.DialOptions{
+			Subprotocols: []string{portHalfCloseSubprotocol, "binary"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ws.CloseNow()
+
+		if err := ws.Write(ctx, websocket.MessageText, []byte(portHalfCloseEOFMessage)); err != nil {
+			t.Fatal(err)
+		}
+		typ, b, err := ws.Read(ctx)
+		if err != nil || typ != websocket.MessageText || string(b) != portHalfCloseEOFMessage {
+			t.Fatalf("expected server EOF frame, got (%v, %q, %v)", typ, b, err)
+		}
+		// Deliberately never send a client Close frame; hub must still reclaim well under 5s.
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("hub did not reclaim silent peer within bounded gracefulCloseWait")
+		}
+		rctx, rcancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer rcancel()
+		if _, _, err := ws.Read(rctx); err == nil || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected underlying websocket closed after bounded wait, got %v", err)
+		}
+	})
 }
