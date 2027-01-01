@@ -538,7 +538,13 @@ fn replay_json<'a>(
     project: fn(&str) -> Result<String, &'static str>,
 ) -> JString<'a> {
     replay_string(env, |env| {
-        let input: String = env.get_string(&input).ok()?.into();
+        if input.is_null() {
+            return None;
+        }
+        let chars = env.get_string(&input).ok()?;
+        // JavaStr's String conversion replaces unpaired surrogates. Reject them rather
+        // than recognizing or returning a different message from the one supplied.
+        let input = cesu8::from_java_cesu8(chars.to_bytes()).ok()?;
         project(&input).ok()
     })
 }
@@ -583,6 +589,26 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectPermission
     input: JString<'a>,
 ) -> JString<'a> {
     replay_json(env, input, persona_core_domain::permission_title::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectInjected<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::injected::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectStarPrompt<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::star_prompt::project_json)
 }
 
 /// Host/debug only. Successful false and empty labels are JSON, not the failure sentinel.

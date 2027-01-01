@@ -203,6 +203,14 @@ pub(super) fn word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Resu
     T::deserialize(String::deserialize(d)?.into_deserializer())
 }
 
+/// As for `word`, an explicit null is allowed but {"variant":null} is not.
+/// Use `serde(default)` on the field only if omission is also valid.
+pub(super) fn optional_word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
+    Option::<String>::deserialize(d)?
+        .map(|s| T::deserialize(s.into_deserializer()))
+        .transpose()
+}
+
 /// Keep a future kind verbatim for display. It is never evidence of a known card action.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(from = "String", rename_all = "snake_case")]
@@ -227,12 +235,6 @@ impl From<String> for CardKind {
             _ => Self::Unknown(raw),
         }
     }
-}
-
-pub(super) fn optional_word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
-    Option::<String>::deserialize(d)?
-        .map(|s| T::deserialize(s.into_deserializer()))
-        .transpose()
 }
 
 // Match proto.AnswerDelivery.AfterAttempt: an unknown delivery is uncertain, never a fresh request.
