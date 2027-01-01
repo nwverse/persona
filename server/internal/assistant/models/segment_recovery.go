@@ -188,6 +188,9 @@ func (c *Component) defaultInstead(ctx context.Context, t segmentTurn, def *Defa
 	if !ok || c.ModelPickRefusal(ctx, t.exec, name, c.host.Lang(ctx), false) != nil {
 		return nil, nil
 	}
+	if err := unanswered(ctx); err != nil {
+		return nil, err
+	}
 	next := t.params(false)
 	if err := PreservePermissionMode(next, func() error { return def.Apply(WithPoolMachine(ctx, t.exec), next) }); err != nil {
 		return nil, err
@@ -279,6 +282,9 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 // the segment's model where to has it, else to's own default (picked) or what the purpose is set to on it, and the note
 // that says so.
 func (c *Component) substituteInstead(ctx context.Context, t segmentTurn, args i18n.Args, to string, picked bool) (map[string]any, error) {
+	if err := unanswered(ctx); err != nil {
+		return nil, err
+	}
 	next := t.params(true)
 	gone, _ := args["launcher"].(string)
 	if err := PreservePermissionMode(next, func() error {

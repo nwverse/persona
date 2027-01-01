@@ -778,7 +778,7 @@ func (c *Component) ApplyLogicalSegmentDefault(
 				message: p, askedModel: askedModel, model: curModel, effort: curEffort, mode: curPermMode,
 				byDefault: follows, follows: follows && curModel == "",
 			})
-			if err != nil {
+			if err = cmp.Or(err, unanswered(ctx)); err != nil {
 				return curLauncher, true, err
 			}
 			if next != nil {

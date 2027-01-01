@@ -172,6 +172,29 @@ func Asked(ctx context.Context, err error) error {
 	return err
 }
 
+// unanswered is why the computer did not answer for a launcher that the relayed message of ctx may go to, nil when it always
+// did, and for any other message. Relay drops what is resolved after that, so that must not take the default's recovery
+// probe: nothing would give it back before it times out.
+func unanswered(ctx context.Context) error {
+	if r, ok := ctx.Value(relayingKey{}).(*relaying); ok {
+		return r.unreachable
+	}
+	return nil
+}
+
+// RelayedAgent is agent, what LauncherAgent says a launcher runs. Where that is "", perhaps only because the computer's list
+// did not come, a relayed message goes by the engine that the computer names when asked for the launcher itself (Asked).
+func RelayedAgent(ctx context.Context, agent string, engine func() (string, error)) string {
+	if agent != "" || !Relaying(ctx) {
+		return agent
+	}
+	e, err := engine()
+	if err != nil {
+		return ""
+	}
+	return proto.AssistantEngineKind(e)
+}
+
 // definiteRefusal reports whether err is an answer: of the hub, or of a computer that was reached.
 func definiteRefusal(err error) bool {
 	re, ok := errors.AsType[*rpc.Error](err)
@@ -188,8 +211,8 @@ func (c *Component) Relay(ctx context.Context, machine, sid, purpose string, sup
 			follows := purpose == PurposeMain || purpose == PurposeSupervise || followsDefault || c.FollowsDefaults(ctx, machine, sid)
 			look := &relaying{}
 			handled, err := typed(context.WithValue(WithLauncherPurpose(ctx, "assistant"), relayingKey{}, look), machine, sid, next, c.host.Lang(ctx), true, follows)
-			if err != nil && look.unreachable != nil {
-				return rpc.NotSent(look.unreachable) // nothing is known of the launchers there
+			if look.unreachable != nil {
+				return rpc.NotSent(look.unreachable) // also when it has answered for another launcher since
 			}
 			if err != nil {
 				return c.relayHeld(ctx, pick.Launcher, err)

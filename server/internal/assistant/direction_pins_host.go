@@ -97,7 +97,9 @@ func (s *Service) logicalLeadPinPick(ctx context.Context, machine, sid, execMach
 	}
 	return convswitch.PlanLogicalLeadPin(machine, execMachine, curLauncher, curEngine, curModel, l, model, effort,
 		func(on, name string) string {
-			return s.models().LauncherAgent(models.WithUnhidden(ctx, name), on, name)
+			return models.RelayedAgent(ctx, s.models().LauncherAgent(models.WithUnhidden(ctx, name), on, name), func() (string, error) {
+				return s.segmentEngine(ctx, on)(name)
+			})
 		},
 		func(on, name string) (string, error) {
 			return s.segmentEngine(ctx, on)(name)
