@@ -230,6 +230,8 @@ internal class AgentPermissionsModel(
         val api = assistant ?: return
         val currentState = mutable.value
         if (currentState.saving || tier !in currentState.unifiedTiers) return
+        // A manager that projects the canonical 3+1 policy only accepts writes through the policy flow.
+        if (currentState.config?.supportsPermissionPolicy == true) return
         if (currentState.unifiedTierExplicit && tier == currentState.unifiedTier) return
         if (tier == PermissionTier.FullAccess && !confirmFullAccess) return
         val expectedManager = currentState.config?.manager?.takeIf(String::isNotBlank)
@@ -404,7 +406,10 @@ internal fun LazyListScope.agentPermissionsSections(
     onReloadAgentPermissions: () -> Unit = {},
 ) {
     val policySupported = policyState?.supported == true
-    if (!state.hasAnySection && !policySupported && state.loadError == null) return
+    // The manager's own config can already carry the canonical 3+1 policy even when the policy
+    // model's separate config read failed; never fall back to legacy tier writes in that case.
+    val canonicalPolicyPresent = policySupported || (policyState != null && state.config?.supportsPermissionPolicy == true)
+    if (!state.hasAnySection && !canonicalPolicyPresent && state.loadError == null) return
     val enabled = !state.saving
 
     state.loadError?.let { error ->
@@ -429,7 +434,9 @@ internal fun LazyListScope.agentPermissionsSections(
         }
     }
 
-    if (policyState != null && policyState.supported) {
+    if (policyState != null && canonicalPolicyPresent) {
+        // Unsupported policy state renders its own load error and Reload action; legacy tier
+        // controls stay hidden so the owner cannot write a legacy tier over a canonical policy.
         permissionPolicySections(policyState, policyActions)
         state.supervisionScope?.let { scope ->
             supervisionScopeSection(scope, enabled, onPickSupervision)

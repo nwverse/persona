@@ -1,5 +1,7 @@
 package persona.feature.settings
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.collectAsState
@@ -7,10 +9,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -18,6 +22,7 @@ import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
+import kotlin.random.Random
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -55,12 +60,14 @@ import persona.core.contracts.api.PermissionPolicy
 import persona.core.contracts.api.PermissionPolicyProjection
 import persona.core.contracts.api.PermissionPolicyWrite
 import persona.core.contracts.api.PermissionPreset
+import persona.core.contracts.api.PermissionTier
 import persona.core.contracts.api.PermissionWorkspaceTier
 import persona.core.contracts.api.Run
 import persona.core.contracts.api.ScheduledTask
 import persona.core.contracts.api.TriageSwitches
 import persona.core.contracts.api.defaultPermissionPolicy
 import persona.core.contracts.api.permissionMatchingPreset
+import persona.core.contracts.api.permissionPolicyEscalates
 import persona.core.contracts.api.permissionPresetPolicy
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.R as DsR
@@ -612,6 +619,146 @@ class PermissionPolicyModelTest {
         assertTrue(state.discardEnabled)
     }
 
+    /**
+     * Bounded seeded model-based test: a small reference machine for the load/edit/discard/save/
+     * escalation transitions must match the real PermissionPolicyModel state after every step.
+     */
+    @Test fun boundedSeededModelBasedTestMatchesPermissionPolicyReferenceTransitions() = runBlocking {
+        val presets = PermissionPreset.SELECTABLE
+        val allPresets = presets + PermissionPreset.Custom
+        repeat(48) { seed ->
+            val random = Random(seed)
+            val fake = FakePermissionAssistant(policyConfig(PermissionPreset.StrictControl))
+            fake.updateHandler = { update -> echoUpdate(fake.config, update) }
+            val model = PermissionPolicyModel(fake)
+            model.load()
+            var saved: PermissionPreset = PermissionPreset.StrictControl
+            var draft: PermissionPreset = PermissionPreset.StrictControl
+            var pending = false
+            repeat(30) { step ->
+                when (random.nextInt(6)) {
+                    0 -> {
+                        val next = allPresets[random.nextInt(allPresets.size)]
+                        model.selectPreset(next)
+                        if (next.selectable && draft != next) {
+                            draft = next
+                            pending = false
+                        }
+                    }
+                    1 -> {
+                        model.discard()
+                        if (draft != saved) {
+                            draft = saved
+                            pending = false
+                        }
+                    }
+                    2 -> {
+                        val newer = presets[random.nextInt(presets.size)]
+                        fake.config = policyConfig(newer)
+                        model.load()
+                        val cleanBefore = draft == saved
+                        saved = newer
+                        if (cleanBefore) draft = newer
+                    }
+                    3 -> {
+                        model.save()
+                        if (draft != saved) {
+                            val escalates = permissionPolicyEscalates(
+                                permissionPresetPolicy(saved)!!,
+                                permissionPresetPolicy(draft)!!,
+                            )
+                            if (escalates) {
+                                pending = true
+                            } else {
+                                saved = draft
+                                pending = false
+                            }
+                        }
+                    }
+                    4 -> {
+                        model.confirmEscalation()
+                        if (pending) {
+                            saved = draft
+                            pending = false
+                        }
+                    }
+                    else -> {
+                        model.cancelEscalation()
+                        pending = false
+                    }
+                }
+                val state = model.state.value
+                val where = "seed=$seed step=$step"
+                assertTrue(where, state.supported)
+                assertEquals(where, saved, state.savedPreset)
+                assertEquals(where, permissionPresetPolicy(draft), state.draft)
+                assertEquals(where, draft, state.selectedPreset)
+                assertEquals(where, draft != saved, state.dirty)
+                assertEquals(where, pending, state.pendingConfirmation != null)
+                assertEquals(where, state.dirty || state.reconciliationPending, state.saveEnabled)
+                assertEquals(where, state.dirty, state.discardEnabled)
+                if (!state.dirty) assertEquals(where, saved, state.selectedPreset)
+            }
+        }
+    }
+
+    /**
+     * Bounded seeded property test over in-flight refresh interleavings: a draft that is still
+     * dirty when the refresh completes is preserved, while a discarded draft adopts the newer hub
+     * policy for both saved and draft and leaves the page clean.
+     */
+    @Test fun boundedSeededPropertyTestInFlightRefreshPreservesOnlyLiveEdits() = runBlocking {
+        val presets = PermissionPreset.SELECTABLE
+        repeat(32) { seed ->
+            val random = Random(seed)
+            val fake = FakePermissionAssistant(policyConfig(PermissionPreset.StrictControl))
+            val model = PermissionPolicyModel(fake)
+            model.load()
+            val newer = presets.filter { it != PermissionPreset.StrictControl }[random.nextInt(presets.size - 1)]
+            fake.config = policyConfig(newer)
+            val gate = CompletableDeferred<Unit>()
+            val requested = CompletableDeferred<Unit>()
+            fake.gate = gate
+            fake.requested = requested
+            val job = launch { model.load() }
+            requested.await()
+            val savedBefore: PermissionPreset = PermissionPreset.StrictControl
+            var draft: PermissionPreset = savedBefore
+            repeat(1 + random.nextInt(6)) {
+                when (random.nextInt(3)) {
+                    0 -> {
+                        val next = presets[random.nextInt(presets.size)]
+                        model.selectPreset(next)
+                        draft = next
+                    }
+                    1 -> {
+                        model.discard()
+                        draft = savedBefore
+                    }
+                    else -> {
+                        model.discard()
+                        val next = presets[random.nextInt(presets.size)]
+                        model.selectPreset(next)
+                        draft = next
+                    }
+                }
+            }
+            gate.complete(Unit)
+            job.join()
+
+            val state = model.state.value
+            val where = "seed=$seed draft=$draft newer=$newer"
+            assertEquals(where, newer, state.savedPreset)
+            val expectedDraft = if (draft != savedBefore) draft else newer
+            assertEquals(where, permissionPresetPolicy(expectedDraft), state.draft)
+            assertEquals(where, expectedDraft, state.selectedPreset)
+            assertEquals(where, expectedDraft != newer, state.dirty)
+            assertEquals(where, state.draft != state.savedPolicy, state.dirty)
+            assertEquals(where, state.dirty, state.discardEnabled)
+            assertEquals(where, state.dirty, state.saveEnabled)
+        }
+    }
+
     @Test fun cleanRefreshAdoptsNewServerProjectionIntoDraft() = runBlocking {
         val fake = FakePermissionAssistant(policyConfig(PermissionPreset.StrictControl))
         val model = PermissionPolicyModel(fake)
@@ -655,6 +802,96 @@ class PermissionPolicyModelTest {
         assertEquals(PermissionAutomationTier.RuleAllowlist, summary.automationTier)
         assertEquals(PermissionExternalTier.ReadOnlyDraft, summary.externalTier)
         assertNull("legacy orchestration is ignored when the 3+1 projection exists", summary.legacyOrchestration)
+    }
+}
+
+@RunWith(AndroidJUnit4::class)
+@Config(sdk = [35])
+class AgentPermissionsCanonicalPolicyGuardTest {
+    @get:Rule val rule = createComposeRule()
+
+    @Test fun unifiedTierSaveIsSuppressedWhenConfigCarriesCanonicalPolicy() = runBlocking {
+        val writes = mutableListOf<AssistantConfigUpdate>()
+        val config = AssistantConfig(
+            manager = "assistant",
+            permissionTier = PermissionTier.Default,
+            permissionTierExplicit = true,
+            permissionTiers = PermissionTier.ALL,
+            agentCardSupervision = "main_only",
+            permissionPolicy = PermissionPolicyProjection(
+                PermissionPreset.StrictControl,
+                permissionPresetPolicy(PermissionPreset.StrictControl)!!,
+            ),
+        )
+        val assistant = object : AssistantManagement {
+            override suspend fun warm() = Unit
+            override suspend fun endConversation(session: SessionKey) = Unit
+            override suspend fun tasks(): List<ScheduledTask> = emptyList()
+            override suspend fun saveTask(task: ScheduledTask): ScheduledTask = task
+            override suspend fun deleteTask(id: String) = Unit
+            override suspend fun runTask(id: String): SessionKey = error("unused")
+            override suspend fun freshTask(id: String): ScheduledTask = error("unused")
+            override suspend fun runs(): List<Run> = emptyList()
+            override suspend fun notes(): AssistantNotes = error("unused")
+            override suspend fun setNotes(text: String) = Unit
+            override suspend fun memory(): List<MemoryFile> = emptyList()
+            override suspend fun saveMemory(name: String, content: String) = Unit
+            override suspend fun config() = config
+            override suspend fun updateConfig(update: AssistantConfigUpdate): AssistantConfig {
+                writes += update
+                return config
+            }
+            override suspend fun memoryCards() = error("unused")
+            override suspend fun deleteMemory(name: String) = error("unused")
+        }
+        val model = AgentPermissionsModel(models = null, assistant = assistant)
+        model.load()
+        assertTrue(model.state.value.unifiedTierSupported)
+        model.saveUnifiedTier(PermissionTier.AcceptEdits, confirmFullAccess = false)
+        assertTrue("legacy tier writes must be suppressed when the config carries a 3+1 policy", writes.isEmpty())
+    }
+
+    @Test fun canonicalPolicyLoadFailureShowsPolicyErrorInsteadOfLegacyTierControls() {
+        val state = AgentPermissionsUiState(
+            config = AssistantConfig(
+                manager = "assistant",
+                permissionTier = PermissionTier.Default,
+                permissionTierExplicit = true,
+                permissionTiers = PermissionTier.ALL,
+                agentCardSupervision = "main_only",
+                permissionPolicy = PermissionPolicyProjection(
+                    PermissionPreset.StrictControl,
+                    permissionPresetPolicy(PermissionPreset.StrictControl)!!,
+                ),
+            ),
+        )
+        val policyState = PermissionPolicyUiState(
+            loaded = true,
+            loadError = ResText.of(DsR.string.designsystem_perm_refresh_failed),
+        )
+        rule.setContent {
+            PersonaTheme(reduceMotion = true) {
+                Box(Modifier.fillMaxSize().background(PersonaTheme.palette.background)) {
+                    LazyColumn(Modifier.fillMaxSize()) {
+                        agentPermissionsSections(
+                            state = state,
+                            personaExpanded = false,
+                            onTogglePersonaExpanded = {},
+                            onPickAgentDefault = {},
+                            onPickSupervision = {},
+                            onPickRole = {},
+                            onResetRole = {},
+                            onPickPersonaDefault = {},
+                            policyState = policyState,
+                        )
+                    }
+                }
+            }
+        }
+        rule.onNodeWithTag("permission-policy-refresh-error").assertIsDisplayed()
+        rule.onAllNodesWithTag("unified-permission-tier").assertCountEquals(0)
+        rule.onAllNodesWithTag("agent-perm-default").assertCountEquals(0)
+        rule.onNodeWithTag("agent-perm-supervision").assertIsDisplayed()
     }
 }
 
