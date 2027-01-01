@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/iphoneport"
 	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 	"log"
 	"os"
 	"path/filepath"
@@ -147,10 +148,9 @@ func TestLegacyBrowserCookiesExportRoutesRemoteProfileWithoutEgo(t *testing.T) {
 		t.Skip("fake browser script uses sh")
 	}
 	n := cookieTestNode(t)
-	bin := filepath.Join(t.TempDir(), "fake-chrome")
 	script := `#!/usr/bin/env bash
 while IFS= read -r -d '' req <&3; do id=$(printf '%s' "$req" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); method=$(printf '%s' "$req" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p'); case "$method" in Browser.getVersion) res='{"product":"Chrome/131.0"}' ;; Storage.getCookies) res='{"cookies":[{"name":"sid","value":"fake-s3cr3t","domain":".example.com","path":"/","expires":0,"session":true,"secure":true,"httpOnly":false,"sameSite":""}]}' ;; Target.getTargets) res='{"targetInfos":[]}' ;; *) res='{}' ;; esac; printf '{"id":%s,"result":%s}\0' "$id" "$res" >&4; [ "$method" = "Browser.close" ] && exit 0; done`
-	check(t, os.WriteFile(bin, []byte(script), 0o755) == nil, "write fake browser")
+	bin := fakeexe.WriteMode(t, filepath.Join(t.TempDir(), "fake-chrome"), script, 0o755)
 	t.Setenv("PERSONA_CHROME", bin)
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	withFakeBrowserBridge(t, nil)
