@@ -4,7 +4,6 @@ import (
 	"context"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
@@ -13,20 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-type cursorState struct {
-	on atomic.Bool
-
-	history cursor.HistoryStore
-
-	wmu     sync.Mutex
-	watches map[string]*cursorWatchHandle
-
-	hooksMu    sync.Mutex
-	hooksWait  sync.WaitGroup
-	preCompact cursor.PreCompactStore
-	roots      cursor.AssistantRootStore
-}
-
 type cursorACPBridgeState struct {
 	mu          sync.Mutex
 	cancel      context.CancelFunc
@@ -34,11 +19,6 @@ type cursorACPBridgeState struct {
 	instance    string
 	defaultMode string
 	active      *cursor.ACPBridge
-}
-
-type cursorWatchHandle struct {
-	cancel context.CancelFunc
-	stored bool
 }
 
 // cursorRuntime is Cursor CLI behind a connection.
@@ -58,7 +38,7 @@ func (cursorRuntime) describe(n *Node, _ *runtimeowner.Conn, _ string, row *prot
 	if row == nil {
 		return
 	}
-	pc := cursor.LookupPreCompactSessionInfo(row, n.cursorPreCompactPath(), &n.cursor.preCompact)
+	pc := cursor.LookupPreCompactSessionInfo(row, n.cursorPreCompactPath(), n.cursor.PreCompactStore())
 	if pc.ContextTokens() > 0 {
 		info["context_tokens"] = pc.ContextTokens()
 	}

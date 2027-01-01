@@ -27,10 +27,7 @@ func (wait DelayedWait) scheduledRetry() *ScheduledLimitRetry {
 }
 
 func (c *Component) scheduleNotStartedRetry(run ScheduleRun) {
-	delay := RunRetryDelay
-	if custom := c.host.RunRetry(); custom > 0 {
-		delay = custom
-	}
+	delay := c.runRetryDelay()
 	wait := DelayedWait{
 		ID:     "oneoff_" + scheduledrun.DispatchWaitID(run.RefID, run.Due, run.At),
 		Kind:   DelayedOneOffRetry,

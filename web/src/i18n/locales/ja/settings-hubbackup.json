@@ -54,6 +54,8 @@
   "purpose_local_managers": "ローカル Manager の設定、所有情報、更新状態、およびデータベースダンプと対になる鍵です。",
   "purpose_assistant_workspace": "Manager が準備した内蔵アシスタントの指示・スキル・ワークスペース状態です。",
   "purpose_manager_assistant_workspace": "このコンピューター上の別 Manager のアシスタントワークスペースです。",
+  "purpose_assistant_tmp": "アシスタントタスクが作成した一時作業ファイルやリポジトリのクローンです。再生成または再取得できます。",
+  "purpose_manager_assistant_tmp": "別 Manager のアシスタントワークスペースにある一時作業ファイルやリポジトリのクローンです。再生成または再取得できます。",
   "purpose_assistant_tracks": "Manager が参照するアシスタントトラックの指示・履歴・ファイルです。",
   "purpose_manager_tracks": "このコンピューター上の別 Manager のトラックワークスペースです。",
   "purpose_assistant_settings": "インストール済みツールが読み込むアシスタントのフックと設定です。",

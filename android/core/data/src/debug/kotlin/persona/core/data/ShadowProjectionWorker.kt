@@ -12,11 +12,15 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 
-internal enum class ProjectionKind { NeedsYou, SessionSearch, InboxList, InboxBar, Entries, Triage, TriageGroups, Related, DeepLinks }
+internal enum class ProjectionKind {
+    NeedsYou, SessionSearch, InboxList, InboxBar, Entries, Triage, TriageGroups, Related, DeepLinks,
+    SideFold, SidePanel, CardRoutes, CardActions, DecisionCards, ModelDisplay, ModelCompact, ModelSame,
+}
 internal enum class ProjectionRule {
     Match, Unsupported, Rejected, Failure, Rows, BadgeRows, Badge, SearchMembership, SearchOrder, Groups, Counts, Bar,
     NeedsYou, Running, Review, Parked, Verify, Shelved, Finished, Fresh, Activity, Tray,
     Section, Decision, LastActivity, RelatedKeys, Page, Refusal,
+    SideMembers, SideRollup, CardRoutes, CardClass, CardReview, CardActions, ModelName, ModelContext, ModelIdentity,
 }
 
 internal const val MAX_PROJECTION_RECORDS = 4096

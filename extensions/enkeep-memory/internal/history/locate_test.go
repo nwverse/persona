@@ -42,8 +42,8 @@ func locateRound(t *testing.T, kb *fakeKB, store *Store, q *TypedQueue, cfg Disc
 func TestLocateChatNewDaysBootstrapAndEra(t *testing.T) {
 	now := time.Date(2026, 12, 5, 2, 0, 0, 0, time.UTC)
 	kb := newFakeKB()
-	kb.chats = []KBChat{{ID: "chat-a", Source: "openwechat", Updated: now}}
-	meta := KBMeta{ID: "chat-a", Source: "openwechat", Messages: 3, LastAt: time.Date(2025, 6, 15, 10, 0, 0, 0, time.UTC)}
+	kb.chats = []KBChat{{ID: "chat-a", Source: "whatsapp", Updated: now}}
+	meta := KBMeta{ID: "chat-a", Source: "whatsapp", Messages: 3, LastAt: time.Date(2025, 6, 15, 10, 0, 0, 0, time.UTC)}
 	kb.metas["chat-a"] = meta
 	kb.setChain("chat-a", map[string][]string{
 		"2025-06-14": {"09:00 SynthPol: older imported day"},
@@ -76,7 +76,7 @@ func TestLocateChatNewDaysBootstrapAndEra(t *testing.T) {
 		t.Fatalf("queue pending = %d, want 1", len(pending))
 	}
 	item := pending[0]
-	if item.Day != "2025-06-15" || item.Era != EraHistory || item.Source != "openwechat" || item.Batch != "locate-batch" {
+	if item.Day != "2025-06-15" || item.Era != EraHistory || item.Source != "whatsapp" || item.Batch != "locate-batch" {
 		t.Fatalf("queued item wrong: %+v", item)
 	}
 	if item.Fingerprint == "" {
@@ -145,7 +145,7 @@ func TestLocateChatAppendedDaySupersedesOldPending(t *testing.T) {
 		t.Fatalf("first scan enqueued = %d", first.Enqueued)
 	}
 
-	// A new message is appended to the same day file (OWC tail-append semantics).
+	// A new message is appended to the same day file (connector tail-append semantics).
 	meta.Messages = 3
 	kb.metas["chat-a"] = meta
 	kb.addDay("chat-a", "2025-06-15", []string{"09:00 SynthPol: hello", "09:01 Rho: hi", "09:02 SynthPol: one more"}, "")

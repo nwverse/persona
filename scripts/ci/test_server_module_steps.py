@@ -37,8 +37,7 @@ ci_run_step() {
             docker.write_text('#!/bin/sh\ntest "$1" = rm\n')
             docker.chmod(0o700)
             modules = root / "server/internal/modules"
-            (root / "server/extensions/volc").mkdir(parents=True)
-            modules.mkdir(parents=True)
+            (modules / "voice").mkdir(parents=True)
             steps = root / "scheduled"
             env = {**os.environ, "PATH": str(bindir) + os.pathsep + os.environ["PATH"],
                    "TEST_STEPS": str(steps), "PERSONA_CI_FULL_JOBS": "1"}
@@ -73,9 +72,9 @@ ci_run_step() {
                 if expanded:
                     for module in ("screen-share", "phone-extra", "lark"):
                         (modules / module).mkdir()
-                    for extension in ("github", "imessage"):
-                        (root / "server/extensions" / extension).mkdir()
                     (root / "server/internal/modules/all").mkdir(parents=True, exist_ok=True)
+                    (root / "server/internal/modules/all/github.go").write_text("package all\n")
+                    (root / "server/internal/modules/all/imessage_standard.go").write_text("package all\n")
                     (root / "server/internal/modules/all/mail.go").write_text("package all\n")
                     (root / "server/internal/modules/all/recording.go").write_text("package all\n")
                 with self.subTest(expanded=expanded):
@@ -167,14 +166,13 @@ ci_run_step() {
                         self.assertRegex(command, rf"\b{tag}\b")
                     for label, lane in (("Builds without the recording module", "node"),
                                         ("Builds without the Lark module", "core-node"),
-                                        ("Messages stays out of trimmed commands", "managers"),
                                         ("Builds without the connector modules", "managers")):
                         self.assertEqual(where.get(label), lane if expanded else None)
                     for rows in (remote, local):
                         self.assertEqual(sum(label == "Postgres readiness" for _, label, *_ in rows), 8)
                         self.assertEqual(sum(label == "Browser runner resources" for _, label, *_ in rows), 2)
 
-    def test_imessage_standard_extension_schedules_connector_steps_on_its_own(self):
+    def test_connector_metadata_files_schedule_connector_steps(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             for name in ("scripts/ci/server.sh", "scripts/test/go_trimpath.sh"):
@@ -195,23 +193,31 @@ ci_run_step() {
             env = {**os.environ, "PATH": str(bindir) + os.pathsep + os.environ["PATH"],
                    "TEST_STEPS": str(steps), "CI_SERVER_TESTS": "0"}
 
-            def labels():
+            def trace_managers():
                 steps.write_text("")
                 subprocess.run([host_bash.bash(), str(root / "scripts/ci/server.sh"), "managers"], cwd=root, env=env,
                                check=True, capture_output=True, text=True, timeout=30)
-                return [line.split("\t", 1)[0] for line in steps.read_text().splitlines()]
+                return [line.split("\t", 1) for line in steps.read_text().splitlines()]
 
-            # A legacy server/internal/modules/imessage directory without server/extensions/{github,imessage}
-            # must not schedule the connector steps.
+            # Legacy retired directories without composition-root connector metadata files
+            # must not schedule the connector trim step.
             (root / "server/internal/modules/imessage").mkdir(parents=True)
-            self.assertNotIn("Messages stays out of trimmed commands", labels())
-            self.assertNotIn("Builds without the connector modules", labels())
-
-            # server/extensions/imessage on its own (without github) schedules both connector steps.
             (root / "server/extensions/imessage").mkdir(parents=True)
-            got = labels()
-            self.assertIn("Messages stays out of trimmed commands", got)
-            self.assertIn("Builds without the connector modules", got)
+            self.assertNotIn("Builds without the connector modules", [label for label, _ in trace_managers()])
+
+            # Either composition-root metadata file schedules the connector trim step for both tags.
+            all_dir = root / "server/internal/modules/all"
+            all_dir.mkdir(parents=True)
+            for filename in ("imessage_standard.go", "github.go"):
+                with self.subTest(filename=filename):
+                    marker = all_dir / filename
+                    marker.write_text("package all\n")
+                    rows = trace_managers()
+                    cmds = [cmd for label, cmd in rows if label == "Builds without the connector modules"]
+                    self.assertEqual(len(cmds), 1)
+                    self.assertIn("persona_without_github", cmds[0])
+                    self.assertIn("persona_without_imessage", cmds[0])
+                    marker.unlink()
 
     def test_module_link_imports_stay_in_external_test_packages_for_build_cache_sharing(self):
         # Keeping `import _ ".../internal/modules/all"` in external `_test` packages prevents every

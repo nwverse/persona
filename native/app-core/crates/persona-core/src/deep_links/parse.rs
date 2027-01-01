@@ -197,9 +197,8 @@ fn app(host: &str, raw: &str, hubs: &[Record<Hub>], desktop: bool) -> Result<Par
     let query = Query::parse(search).ok_or(Reason::Unsafe)?;
     let path = Path::parse(raw_path).ok_or(Reason::Unsafe)?;
     let desktop = desktop && !raw.contains('#');
-    let host = host.to_ascii_lowercase();
-    let (page, route) = if host != "open" {
-        (route::page(&host, &path, &query), None)
+    let (page, route) = if !host.eq_ignore_ascii_case("open") {
+        (route::page(&host.to_ascii_lowercase(), &path, &query), None)
     } else if !path.parts.is_empty() {
         (
             route::page("", &path, &query),
@@ -255,10 +254,9 @@ fn resolve(url: &str, hubs: &[Record<Hub>], desktop: bool) -> Result<Parsed, Rea
     let (scheme, rest) = url.split_once(':').ok_or(Reason::External)?;
     let is_app = message_namespaces().iter().any(|s| s.eq_ignore_ascii_case(scheme));
     if forbidden(url)
-        || matches!(
-            scheme.to_ascii_lowercase().as_str(),
-            "javascript" | "data" | "file" | "vbscript"
-        )
+        || ["javascript", "data", "file", "vbscript"]
+            .iter()
+            .any(|name| scheme.eq_ignore_ascii_case(name))
     {
         return Err(Reason::Unsafe);
     }

@@ -44,60 +44,11 @@ func setupCursorBashBypassFixture(t *testing.T) (home, workDir, pkgDir, sshSecre
 	return home, workDir, pkgDir, sshSecret
 }
 
-// installRealisticReadonlyProbes wires package probes to check symlink-resolved
-// paths relative to baseCwd against home/.ssh, mirroring secgate's production
-// inboxReadOnlyPathAllowed / inboxReadOnlyLocalCommand behavior.
-func installRealisticReadonlyProbes(t *testing.T, sshDir string) {
+// installRealisticReadonlyProbes returns the explicit policy fixture for symlink-resolved paths relative to
+// baseCwd against home/.ssh, mirroring secgate's production inboxReadOnlyPathAllowed behavior.
+func installRealisticReadonlyProbes(t *testing.T, sshDir string) ReadonlyPolicy {
 	t.Helper()
-	origPath, origBash, origCmd := PathAllowedProbe, LocalBashProbe, LocalCommandProbe
-	t.Cleanup(func() {
-		PathAllowedProbe, LocalBashProbe, LocalCommandProbe = origPath, origBash, origCmd
-	})
-
-	isSafePath := func(arg, baseCwd string) bool {
-		raw := arg
-		if !filepath.IsAbs(raw) {
-			if baseCwd == "" {
-				return false
-			}
-			raw = filepath.Join(baseCwd, raw)
-		}
-		clean := filepath.Clean(raw)
-		if clean == sshDir || strings.HasPrefix(clean, sshDir+string(filepath.Separator)) {
-			return false
-		}
-		if resolved, ok := resolveCursorContainmentPath(raw); ok {
-			if resolved == sshDir || strings.HasPrefix(resolved, sshDir+string(filepath.Separator)) {
-				return false
-			}
-		}
-		return true
-	}
-
-	PathAllowedProbe = func(_, arg, baseCwd string, _ bool) bool {
-		return isSafePath(arg, baseCwd)
-	}
-	LocalBashProbe = func(_, _, _, _ string) bool { return false }
-	LocalCommandProbe = func(_ string, name string, args []string, baseCwd string, _ bool) bool {
-		switch name {
-		case "pwd", "true", "false":
-			return len(args) == 0
-		case "git":
-			return len(args) > 0 && (args[0] == "status" || args[0] == "log")
-		case "cat":
-			if len(args) == 0 {
-				return false
-			}
-			for _, a := range args {
-				if strings.HasPrefix(a, "-") || !isSafePath(a, baseCwd) {
-					return false
-				}
-			}
-			return true
-		default:
-			return false
-		}
-	}
+	return &cursorTestReadonlyPolicy{sshDir: sshDir, commands: "realistic"}
 }
 
 func bashToolJSON(t *testing.T, cmd string) json.RawMessage {
@@ -114,7 +65,7 @@ func bashToolJSON(t *testing.T, cmd string) json.RawMessage {
 // reject printf options while still allowing ordinary literal formatting.
 func TestCursorACPReadOnlyBashRejectsPrintfVarAssignment(t *testing.T) {
 	home, workDir, _, sshSecret := setupCursorBashBypassFixture(t)
-	installRealisticReadonlyProbes(t, filepath.Dir(sshSecret))
+	policy := installRealisticReadonlyProbes(t, filepath.Dir(sshSecret))
 
 	denied := []struct {
 		name string
@@ -128,7 +79,7 @@ func TestCursorACPReadOnlyBashRejectsPrintfVarAssignment(t *testing.T) {
 	}
 	for _, tc := range denied {
 		t.Run("denied/"+tc.name, func(t *testing.T) {
-			if cursorACPAutoApprove(proto.ModePlan, "Bash", bashToolJSON(t, tc.cmd), workDir, home) {
+			if cursorACPAutoApprove(proto.ModePlan, "Bash", bashToolJSON(t, tc.cmd), workDir, home, policy) {
 				t.Fatalf("cursorACPAutoApprove(plan) allowed %q", tc.cmd)
 			}
 		})
@@ -144,7 +95,7 @@ func TestCursorACPReadOnlyBashRejectsPrintfVarAssignment(t *testing.T) {
 	}
 	for _, tc := range allowed {
 		t.Run("allowed/"+tc.name, func(t *testing.T) {
-			if !cursorACPAutoApprove(proto.ModePlan, "Bash", bashToolJSON(t, tc.cmd), workDir, home) {
+			if !cursorACPAutoApprove(proto.ModePlan, "Bash", bashToolJSON(t, tc.cmd), workDir, home, policy) {
 				t.Fatalf("cursorACPAutoApprove(plan) unexpectedly denied %q", tc.cmd)
 			}
 		})
@@ -155,7 +106,7 @@ func TestCursorACPReadOnlyBashRejectsPrintfVarAssignment(t *testing.T) {
 // nonexistent paths or regular files must never pass read-only auto-approval.
 func TestCursorACPReadOnlyBashRejectsCDFlagsAndWrappers(t *testing.T) {
 	home, workDir, pkgDir, sshSecret := setupCursorBashBypassFixture(t)
-	installRealisticReadonlyProbes(t, filepath.Dir(sshSecret))
+	policy := installRealisticReadonlyProbes(t, filepath.Dir(sshSecret))
 
 	denied := []struct {
 		name string
@@ -172,7 +123,7 @@ func TestCursorACPReadOnlyBashRejectsCDFlagsAndWrappers(t *testing.T) {
 	}
 	for _, tc := range denied {
 		t.Run("denied/"+tc.name, func(t *testing.T) {
-			if cursorACPAutoApprove(proto.ModeDefault, "Bash", bashToolJSON(t, tc.cmd), workDir, home) {
+			if cursorACPAutoApprove(proto.ModeDefault, "Bash", bashToolJSON(t, tc.cmd), workDir, home, policy) {
 				t.Fatalf("cursorACPAutoApprove(default) allowed %q", tc.cmd)
 			}
 		})
@@ -187,7 +138,7 @@ func TestCursorACPReadOnlyBashRejectsCDFlagsAndWrappers(t *testing.T) {
 	}
 	for _, tc := range allowed {
 		t.Run("allowed/"+tc.name, func(t *testing.T) {
-			if !cursorACPAutoApprove(proto.ModeDefault, "Bash", bashToolJSON(t, tc.cmd), workDir, home) {
+			if !cursorACPAutoApprove(proto.ModeDefault, "Bash", bashToolJSON(t, tc.cmd), workDir, home, policy) {
 				t.Fatalf("cursorACPAutoApprove(default) unexpectedly denied %q", tc.cmd)
 			}
 		})
@@ -200,15 +151,15 @@ func TestCursorACPReadOnlyBashRejectsCDFlagsAndWrappers(t *testing.T) {
 // validate subsequent commands against every directory they can actually run in.
 func TestCursorACPReadOnlyBashTracksCDControlFlowSoundly(t *testing.T) {
 	home, workDir, _, sshSecret := setupCursorBashBypassFixture(t)
-	installRealisticReadonlyProbes(t, filepath.Dir(sshSecret))
+	policy := installRealisticReadonlyProbes(t, filepath.Dir(sshSecret))
 
 	// Sanity: direct cat of workDir/deep.txt (symlink to ~/.ssh/id_rsa) is denied.
-	if cursorACPAutoApprove(proto.ModePlan, "Bash", bashToolJSON(t, "cat deep.txt"), workDir, home) {
+	if cursorACPAutoApprove(proto.ModePlan, "Bash", bashToolJSON(t, "cat deep.txt"), workDir, home, policy) {
 		t.Fatal("sanity: direct cat deep.txt in workDir should be denied")
 	}
 
 	// Legitimate: `cd pkg && cat deep.txt` runs cat ONLY if cd pkg succeeds (reading pkg/deep.txt).
-	if !cursorACPAutoApprove(proto.ModePlan, "Bash", bashToolJSON(t, "cd pkg && cat deep.txt"), workDir, home) {
+	if !cursorACPAutoApprove(proto.ModePlan, "Bash", bashToolJSON(t, "cd pkg && cat deep.txt"), workDir, home, policy) {
 		t.Fatal("legitimate `cd pkg && cat deep.txt` should be allowed")
 	}
 
@@ -228,7 +179,7 @@ func TestCursorACPReadOnlyBashTracksCDControlFlowSoundly(t *testing.T) {
 	}
 	for _, tc := range bypasses {
 		t.Run(tc.name, func(t *testing.T) {
-			if cursorACPAutoApprove(proto.ModePlan, "Bash", bashToolJSON(t, tc.cmd), workDir, home) {
+			if cursorACPAutoApprove(proto.ModePlan, "Bash", bashToolJSON(t, tc.cmd), workDir, home, policy) {
 				t.Fatalf("control-flow bypass %q was auto-approved in plan mode", tc.cmd)
 			}
 		})
@@ -242,7 +193,7 @@ func TestCursorACPReadOnlyBashTracksCDControlFlowSoundly(t *testing.T) {
 // present, cursorACPReadOnlyBash must fail closed.
 func TestRapidCursorACPReadOnlyBashSoundness(t *testing.T) {
 	home, workDir, pkgDir, sshSecret := setupCursorBashBypassFixture(t)
-	installRealisticReadonlyProbes(t, filepath.Dir(sshSecret))
+	policy := installRealisticReadonlyProbes(t, filepath.Dir(sshSecret))
 
 	type step struct {
 		op  string // "&&", "||", "|", ";", "\n" (unused for first)
@@ -419,7 +370,7 @@ func TestRapidCursorACPReadOnlyBashSoundness(t *testing.T) {
 			sb.WriteString(stepCmdText(st.cmd))
 		}
 		cmd := sb.String()
-		got := cursorACPReadOnlyBash(cmd, workDir, home)
+		got := cursorACPReadOnlyBash(policy, cmd, workDir, home)
 		if mustReject(steps) && got {
 			rt.Fatalf("cursorACPReadOnlyBash UNSOUNDLY allowed %q", cmd)
 		}

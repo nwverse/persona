@@ -256,10 +256,10 @@ func (h nodeCursorBridgeHost) CursorAssistantRootsPath() string {
 }
 func (h nodeCursorBridgeHost) PreCompactPath() string { return h.n.cursorPreCompactPath() }
 func (h nodeCursorBridgeHost) PreCompactStore() *cursor.PreCompactStore {
-	return &h.n.cursor.preCompact
+	return h.n.cursor.PreCompactStore()
 }
 func (h nodeCursorBridgeHost) AssistantRootStore() *cursor.AssistantRootStore {
-	return &h.n.cursor.roots
+	return h.n.cursor.AssistantRootStore()
 }
 func (h nodeCursorBridgeHost) ContextWindowLookup(model string, recorded, used int) int {
 	return transcriptindex.ContextWindowOf(model, recorded, used)

@@ -140,23 +140,17 @@ func TestStandardExtensionImports(t *testing.T) {
 // A successful build can still pull an omitted module in through an indirect host import.
 func TestTrimmedCommandsExcludeOptionalPackages(t *testing.T) {
 	t.Parallel()
-	github := []string{"extensions/github", "internal/modules/github", "internal/extmgr/githubport"}
 	lark := []string{"extensions/lark", "internal/modules/lark"}
-	engines := []string{"extensions/engines-extra", "internal/modules/engines-extra"}
-	mail := []string{"extensions/mail"}
-	imessage := []string{"extensions/imessage"}
-	history := []string{"extensions/knowledge-history", "internal/knowledgeuihost/historyadapt"}
+	engines := []string{"internal/modules/engines-extra"}
+	history := []string{"internal/knowledgeuihost/historyadapt"}
 	computeruse := []string{"internal/modules/computer-use/nodebrowser"}
 	for tag, excluded := range map[string][]string{
-		"persona_without_github":            github,
 		"persona_without_engines_extra":     engines,
 		"persona_without_lark":              lark,
-		"persona_without_mail":              mail,
-		"persona_without_imessage":          imessage,
 		"persona_without_knowledge_history": history,
 		"persona_without_knowledge_ui":      history,
 		"persona_without_computer_use":      computeruse,
-		"persona_core_only":                 slices.Concat(engines, github, lark, mail, imessage, history, computeruse),
+		"persona_core_only":                 slices.Concat(engines, lark, history, computeruse),
 	} {
 		t.Run(tag, func(t *testing.T) {
 			t.Parallel()

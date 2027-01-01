@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/askround/askroundwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 const (
@@ -137,7 +138,7 @@ func KeepDecision(ix *proto.Interaction, a DeadlineArgs, d Deadline) {
 // DeadlineOf reads back the deadline stored on an ask_user interaction.
 func DeadlineOf(ix proto.Interaction) (Deadline, bool) {
 	var a DeadlineArgs
-	if ix.ToolName != "ask_user" || json.Unmarshal(ix.ToolInput, &a) != nil || a.Deadline == "" || !a.Reversible.Known() {
+	if !toolcaps.ForQuestion(ix.ToolName).Ask() || json.Unmarshal(ix.ToolInput, &a) != nil || a.Deadline == "" || !a.Reversible.Known() {
 		return Deadline{}, false
 	}
 	at, err := time.Parse(time.RFC3339Nano, a.Deadline)

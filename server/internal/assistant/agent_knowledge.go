@@ -18,10 +18,6 @@ var agentKnowledgeToolNames = []string{assistantwire.KBAgentSearch, assistantwir
 // NotesEnabled reports whether dispatched Agents get the owner's working rules; unset is off.
 func (v Settings) NotesEnabled() bool { return settings.BoolOn(v.AgentNotesDispatch) }
 
-func isPrivateKnowledgeTool(name string) bool {
-	return knowledge.IsFolderTool(name) || slices.Contains(agentKnowledgeToolNames, name)
-}
-
 // Discovery and direct calls both require an open task link.
 func (s *Service) agentKnowledgeAllowed(ctx context.Context, machine, session string) bool {
 	_, linked := s.taskOf(ctx, s.canonical(machine), session)

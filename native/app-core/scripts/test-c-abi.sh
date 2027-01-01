@@ -7,7 +7,7 @@
 # deep links (110 + 12 owner paths), side fold (15), pending cards (33 + 4 direction and review cases),
 # background folds (20), link classification (50), permission titles (16), model names (164),
 # file kinds (208 extensions in two spellings + 10 plain files), kept views and token counts (14 + 26),
-# answer and display_answer (15 + 9 cases), stream_chunks (21), stream_repair (80 complete objects, #9241),
+# tool names (81), answer and display_answer (15 + 9 cases), stream_chunks (21), stream_repair (80 complete objects, #9241),
 # plain_open_fence (5 explicit + 31 source-derived expectations, #9563), turns (57 static
 # cases with the checked-in current-iOS overlay applied by the client), task_index (5 complete expected objects plus
 # the background receipt), viewed_images
@@ -38,7 +38,7 @@ mkdir -p "$OUT"
   "$WORK/tests/chat_search_manifest.json" "$WORK/tests/fold_summary_manifest.json" \
   "$WORK/tests/deep_links_manifest.json" "$WORK/tests/side_fold_manifest.json" "$WORK/tests/card_actions_manifest.json" \
   "$WORK/tests/background_fold_manifest.json" "$WORK/tests/link_routing_permission_title_manifest.json" \
-  "$WORK/tests/counts_manifest.json"
+  "$WORK/tests/counts_manifest.json" "$WORK/tests/tool_names_manifest.json"
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
 python3 -I -c 'import pathlib,re,sys
 header=pathlib.Path(sys.argv[1]).read_text()

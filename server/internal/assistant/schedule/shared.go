@@ -10,13 +10,23 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
+
+// DefaultSettingCardWait is how long a schedule approval card waits for the owner before expiring (matching
+// settings_tool.go's settingCardWait).
+const DefaultSettingCardWait = 15 * time.Minute
+
+// titleTask is the fixed-title kind for a scheduled task's conversation (matching titles.go's titleTask).
+const titleTask = "定时" // i18n-ignore: stored fixed title kind, matches titles.go titleTask
 
 // What the schedule uses of the root package's small helpers, here so it does not reach back for them. Each is a copy
 // of the root's (named after it), which keeps its own: the request's body, the settings' compare-and-swap, what a
@@ -27,6 +37,88 @@ func randomHex(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+// newSessionUUID generates a UUID-shaped random conversation id, matching the root's newGuestSessionID (guest.go).
+func newSessionUUID() string {
+	id := randomHex(16)
+	return fmt.Sprintf("%s-%s-%s-%s-%s", id[:8], id[8:12], id[12:16], id[16:20], id[20:])
+}
+
+// sameTurn reports whether c is still at the turn that began at turnAt (matching agentdelivery.SameTurn).
+func sameTurn(c proto.Session, turnAt time.Time) bool {
+	d := c.UpdatedAt.Sub(turnAt)
+	return d > -2*time.Second && d < 2*time.Second
+}
+
+// NextFanoutSlot is keptwatch.NextSlot over sender's deferred wakes among waits; deadline waits carry NotBefore.
+func NextFanoutSlot(actual map[string]time.Time, waits []DelayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time {
+	var queued []keptwatch.Queued
+	for _, w := range waits {
+		if w.Kind == DelayedFanoutWake && w.Fanout != nil && w.Fanout.Sender == sender {
+			queued = append(queued, keptwatch.NewDeadlineQueued(w.ID, w.Fanout.Target, w.At, w.Fanout.NotBefore, w.Claim != ""))
+		}
+	}
+	return keptwatch.NextSlot(actual, queued, excludeID, beforeAt, now)
+}
+
+// fetchLastTurnItems reads the latest turn of (machine, sid) over platform.Base, matching Service.lastTurnItems.
+func fetchLastTurnItems(ctx context.Context, base platform.Base, machine, sid string) ([]proto.Item, bool) {
+	_, items, err := turnread.FetchLastTurns(ctx, base, machine, sid, 1)
+	return items, err == nil
+}
+
+func (c *Component) lastTurnItems(ctx context.Context, machine, sid string) ([]proto.Item, bool) {
+	if c.lastTurnFn != nil {
+		return c.lastTurnFn(ctx, machine, sid)
+	}
+	return fetchLastTurnItems(ctx, c.host, machine, sid)
+}
+
+func (c *Component) taskOwnOrigin(ctx context.Context, t Task) bool {
+	if c.taskOriginFn != nil {
+		return c.taskOriginFn(ctx, t)
+	}
+	if c.originsOf == nil {
+		return false
+	}
+	o, _ := c.originsOf().Of(ctx, t.RunSessionID)
+	return o.Is(originTaskKind) && (o.Ref() == "" || o.Ref() == t.ID) && o.Names(t.RunMachineID)
+}
+
+func (c *Component) userOpened(ctx context.Context, id string) bool {
+	if c.userOpenedFn != nil {
+		return c.userOpenedFn(ctx, id)
+	}
+	if c.originsOf == nil {
+		return false
+	}
+	o, _ := c.originsOf().Of(ctx, id)
+	return o.Is("user") && o.ByStart() && o.Extension() == ""
+}
+
+func (c *Component) titleFixed(machine, id string, started time.Time, topic string) {
+	if c.titles != nil && c.titles.Fixed(machine, id, started, titleTask, topic, c.host.Location(context.Background()), false) {
+		c.host.Publish(context.Background())
+	}
+}
+
+func (c *Component) clearOriginDevice(sid string) {
+	if c.originDevices != nil {
+		c.originDevices.Set(sid, "")
+	}
+}
+
+func (c *Component) noteAsked(session string) {
+	if c.doneAlerts != nil {
+		c.doneAlerts.NoteAsked(session, time.Now())
+	}
+}
+
+func (c *Component) noteReportTurn(session string) {
+	if c.doneAlerts != nil {
+		c.doneAlerts.NoteReportTurn(session, time.Now())
+	}
 }
 
 // writeBodyErr answers a body decodeBody could not use: 413 (proto.CodeTooLarge) when err is over the limit, else 400
