@@ -6,11 +6,15 @@ pub(super) struct Case {
     name: String,
     pub input: Value,
     want: Value,
+    // When the hub restores missing metadata, pin the raw reader separately as well.
+    before_annotation: Option<Value>,
 }
 
 const EXTENSION: &str =
     include_str!("../../../../../../server/internal/assistant/testdata/prompts/extension_event.minimal.golden");
 const OWNER: &str = r#"<persona-context kind="message-source">{"author":"user"}</persona-context>"#;
+const RELAY: &str = "segment-once:relay-example";
+const RESUME: &str = "turn-resume:example";
 
 fn opening(text: &str) -> Value {
     json!({"id":"u#0","seq":1,"kind":"text","role":"user","text":text})
@@ -31,12 +35,18 @@ fn position(origin: Option<&str>, mark: Option<&str>) -> Value {
 }
 
 fn add_turn(rows: &mut Vec<Case>, name: &str, item: Value, origin: Option<&str>) {
+    add_delivery(rows, name, item, origin, origin);
+}
+
+fn add_delivery(rows: &mut Vec<Case>, name: &str, item: Value, raw: Option<&str>, annotated: Option<&str>) {
     for starred in [false, true] {
         let stars = if starred { vec!["u#0"] } else { vec![] };
+        let mark = starred.then_some("starred");
         rows.push(Case {
             name: format!("{name}/star={starred}"),
             input: json!({"items":[item],"starred_item_ids":stars,"origin_format":"wire"}),
-            want: position(origin, starred.then_some("starred")),
+            want: position(annotated, mark),
+            before_annotation: (raw != annotated).then(|| position(raw, mark)),
         });
     }
 }
@@ -87,6 +97,7 @@ pub(super) fn history() -> Vec<Case> {
         name: "attachment/queued".into(),
         input: json!({"items":[queued],"starred_item_ids":["u#0"]}),
         want: json!({"inputs":[]}),
+        before_annotation: None,
     });
 
     // i18n-ignore: original historical protocol headers, not user-facing copy.
@@ -145,6 +156,30 @@ pub(super) fn history() -> Vec<Case> {
         let mut app = opening(text);
         app["client_msg_id"] = json!("app-send");
         add_turn(&mut rows, &format!("{name}/app"), app, None);
+        // Only the matching recovery or approval envelope is annotated on these deliveries.
+        for (id, recognized) in [
+            (RESUME, name == "answer-again"),
+            (
+                RELAY,
+                matches!(name, "approval" | "old approval" | "old question" | "consumed"),
+            ),
+        ] {
+            for protected in [false, true] {
+                let mut item = if protected {
+                    opening(&format!("{OWNER}\n{text}"))
+                } else {
+                    opening(text)
+                };
+                item["client_msg_id"] = json!(id);
+                add_delivery(
+                    &mut rows,
+                    &format!("{name}/{id}/owner={protected}"),
+                    item,
+                    None,
+                    (recognized && !protected).then_some("system"),
+                );
+            }
+        }
     }
     for text in [
         "<persona-answer-again />",
@@ -158,22 +193,89 @@ pub(super) fn history() -> Vec<Case> {
     ] {
         add_turn(&mut rows, "quoted or malformed notice", opening(text), None);
     }
+    let manager = "00000000-0000-5000-8000-000000000001";
+    let app = "00000000-0000-4000-8000-000000000001";
+    let inbox = "<persona-untrusted-inbox-event>\nUpdate";
+    let event = format!("<persona_inbox_event>{manager}</persona_inbox_event>\nBody");
+    let meta = r#"<persona-context kind="message-source">{"kind":"notice","title":"Inbox"}</persona-context>"#;
+    for (id, expected) in [("", true), (manager, true), (app, false), ("app-send", false)] {
+        for (name, text, recognized) in [
+            ("forwarded", inbox, expected),
+            ("explicit", meta, expected),
+            ("bound", &event, id == manager),
+            ("mentioned", "See <persona-untrusted-inbox-event>", false),
+        ] {
+            for protected in [false, true] {
+                let mut item = if protected {
+                    opening(&format!("{OWNER}\n{text}"))
+                } else {
+                    opening(text)
+                };
+                item["client_msg_id"] = json!(id);
+                add_turn(
+                    &mut rows,
+                    &format!("inbox/{name}/{id}/owner={protected}"),
+                    item,
+                    (recognized && !protected).then_some("system"),
+                );
+            }
+        }
+    }
+    let source =
+        r#"<persona-context kind="message-source">{"kind":"supervision","relay_id":"relay-example"}</persona-context>"#;
     for (first, second) in [("user", "info"), ("info", "user"), ("triage", "user")] {
         let text = format!(
             "📋 督办：你派出去的任务有 1 个要你处理\n这是 Persona 的督办消息\n<persona-supervision level=\"{first}\" />\n<persona-supervision level=\"{second}\" />"
         ); // i18n-ignore: supervision template
-        let item = opening(&text);
-        rows.push(Case {
-            name: format!("supervision/{first}"),
-            input: json!({"origin_format":"wire","items":[item,
-            {"id":"q","seq":2,"role":"assistant","kind":"tool_use","tool_name":"AskUserQuestion","tool_use_id":"q"},
-            {"id":"r","seq":3,"role":"user","kind":"tool_result","tool_use_id":"q","text":"The user answered: yes"}]}),
-            want: if first == "user" {
-                position(Some("supervision"), Some("decision"))
+        if first == "user" {
+            // A queued block belongs to the active turn even if its entry stem differs. A wake cuts the turn off.
+            for (id, wake, promote) in [("u#1", false, true), ("v#0", false, true), ("u#1", true, false)] {
+                let mut queued = opening(&text);
+                queued["id"] = json!(id);
+                queued["seq"] = json!(4);
+                queued["queued"] = json!(true);
+                queued["wake"] = json!(wake);
+                rows.push(Case {
+                    name: format!("supervision/queued/{id}/wake={wake}"),
+                    input: json!({"origin_format":"wire","items":[
+                        {"id":"u#0","seq":1,"role":"user","kind":"text","text":"Check","source":{"kind":"supervision"}},
+                        {"id":"q","seq":2,"role":"assistant","kind":"tool_use","tool_name":"AskUserQuestion","tool_use_id":"q"},
+                        {"id":"r","seq":3,"role":"user","kind":"tool_result","tool_use_id":"q","text":"The user answered: yes"}, queued]}),
+                    want: position(Some("supervision"), promote.then_some("decision")),
+                    before_annotation: promote.then(|| json!({"inputs":[]})),
+                });
+            }
+        }
+        for (name, context, id, structured, expected) in [
+            ("plain", "", "", false, Some("supervision")),
+            ("embedded", source, "", false, Some("supervision")),
+            ("structured", "", "", true, Some("supervision")),
+            ("relay", source, RELAY, false, Some("supervision")),
+            ("known relay", "", RELAY, true, Some("supervision")),
+            ("mismatch", source, "segment-once:relay-other", false, None),
+            ("unbound", "", RELAY, false, None),
+            ("app", source, "app-send", false, None),
+            ("protected", OWNER, "", false, None),
+        ] {
+            let mut item = if context.is_empty() {
+                opening(&text)
             } else {
-                json!({"inputs":[]})
-            },
-        });
+                opening(&format!("{context}\n{text}"))
+            };
+            item["client_msg_id"] = json!(id);
+            if structured {
+                item["source"] = json!({"kind":"supervision"});
+            }
+            let promote = expected.is_some() && first == "user";
+            rows.push(Case {
+                name: format!("supervision/{first}/{name}"),
+                input: json!({"origin_format":"wire","items":[item,
+                {"id":"q","seq":2,"role":"assistant","kind":"tool_use","tool_name":"AskUserQuestion","tool_use_id":"q"},
+                {"id":"r","seq":3,"role":"user","kind":"tool_result","tool_use_id":"q","text":"The user answered: yes"}]}),
+                want: position(expected, (expected.is_none() || promote).then_some("decision")),
+                before_annotation: promote.then(|| json!({"inputs":[]})),
+            });
+        }
     }
     rows
 }
@@ -232,6 +334,7 @@ pub(super) fn reply_steps() -> Vec<Case> {
                     name: format!("reply/{parent}/{state}/sibling={sibling}"),
                     input: json!({"now":NOW,"todo":task,"steps":steps,"sessions":sessions}),
                     want,
+                    before_annotation: None,
                 });
             }
         }
@@ -264,9 +367,10 @@ pub(super) fn check(go: &Value, history: &[Case], replies: &[Case]) {
             differences.push(case.name.as_str());
         }
         let actual = timeline(&case.input);
-        if actual != *projected || *projected != case.want {
+        let expected_raw = case.before_annotation.as_ref().unwrap_or(&case.want);
+        if actual != *projected || *projected != case.want || raw != expected_raw {
             errors.push(format!(
-                "{}: Rust={actual}, Go={projected}, raw={raw}, expected={}",
+                "{}: Rust={actual}, Go={projected}, raw={raw}, expected={}; expected_raw={expected_raw}",
                 case.name, case.want
             ));
         }
@@ -289,5 +393,9 @@ pub(super) fn check(go: &Value, history: &[Case], replies: &[Case]) {
         errors.len()
     );
     assert!(errors.is_empty(), "{}", errors.join("\n"));
-    assert_eq!(differences, ["supervision/user"]);
+    assert_eq!(
+        differences.len(),
+        17,
+        "10 recovery/approval rows and 7 owner-level digests"
+    );
 }
