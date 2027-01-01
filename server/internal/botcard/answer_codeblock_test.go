@@ -479,3 +479,295 @@ func TestAnswerCodeBlockAndTableInvariantsRapid(t *testing.T) {
 		}
 	})
 }
+
+func TestAnswerListNestedIndentedCodeBlocks(t *testing.T) {
+	cases := []struct {
+		name           string
+		md             string
+		wantProseURL   string
+		wantHeading    string
+		wantCodeSubstr []string
+	}{
+		{
+			name: "unordered list item baseCol=2 indented code block",
+			md: strings.Join([]string{
+				"- Item intro",
+				"",
+				"      # fake title inside list code",
+				"      ## fake section inside list code",
+				"      ---",
+				"      PS: fake notation inside list code",
+				"      https://sentinel-list-code.example.invalid/u1",
+				"      | lc1 | lc2 |",
+				"      |---|---|",
+				"      | a | b |",
+				"",
+				"      | lc3 | lc4 |",
+				"      |---|---|",
+				"      | c | d |",
+				"",
+				"## Real Section",
+				"See https://prose.example.invalid/u1",
+			}, "\n"),
+			wantProseURL: "https://prose.example.invalid/u1",
+			wantHeading:  "**Real Section**",
+			wantCodeSubstr: []string{
+				"      # fake title inside list code",
+				"      | lc1 | lc2 |",
+				"      | lc3 | lc4 |",
+			},
+		},
+		{
+			name: "ordered list items baseCol=3 and baseCol=4 indented code blocks",
+			md: strings.Join([]string{
+				"1. Ordered three",
+				"",
+				"       ## fake ordered3 heading",
+				"       ---",
+				"       https://sentinel-ord3.example.invalid/x",
+				"       | o1 | o2 |",
+				"       |---|---|",
+				"       | 1 | 2 |",
+				"",
+				"10. Ordered four",
+				"",
+				"        ## fake ordered4 heading",
+				"        https://sentinel-ord4.example.invalid/y",
+				"        | o3 | o4 |",
+				"        |---|---|",
+				"        | 3 | 4 |",
+				"",
+				"## After Ordered",
+				"See https://prose.example.invalid/ord",
+			}, "\n"),
+			wantProseURL: "https://prose.example.invalid/ord",
+			wantHeading:  "**After Ordered**",
+			wantCodeSubstr: []string{
+				"       | o1 | o2 |",
+				"        | o3 | o4 |",
+			},
+		},
+		{
+			name: "two-level nested list indented code block including fake fence",
+			md: strings.Join([]string{
+				"- Outer",
+				"  - Inner",
+				"",
+				"        ```md",
+				"        ## fake nested heading",
+				"        ---",
+				"        https://sentinel-nested.example.invalid/z",
+				"        | n1 | n2 |",
+				"        |---|---|",
+				"        | 1 | 2 |",
+				"",
+				"  - Sibling item with https://prose.example.invalid/nested",
+				"## Real After Nested",
+			}, "\n"),
+			wantProseURL: "https://prose.example.invalid/nested",
+			wantHeading:  "**Real After Nested**",
+			wantCodeSubstr: []string{
+				"          ```md",
+				"          | n1 | n2 |",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := CountMarkdownTables(tc.md); got != 0 {
+				t.Fatalf("CountMarkdownTables = %d, want 0", got)
+			}
+			if out, kept := LimitMarkdownTables(tc.md, 0); kept != 0 || out != tc.md {
+				t.Fatalf("LimitMarkdownTables touched list-nested indented code: kept=%d changed=%v", kept, out != tc.md)
+			}
+
+			a, cards := renderCards(t, tc.md, 6000, 5)
+			if len(cards) != 1 || a.Clipped {
+				t.Fatalf("parts=%d clipped=%v, want 1/false", len(cards), a.Clipped)
+			}
+			c := cards[0]
+			if c.header() != nil {
+				t.Fatalf("list-nested indented code created unexpected header: %v", c.header())
+			}
+			els := c.elements()
+			native, mdTables := countCardTables(els)
+			if native != 0 || mdTables != 0 {
+				t.Fatalf("list-nested indented code leaked tables: native=%d markdown=%d", native, mdTables)
+			}
+			var headings []string
+			for _, el := range els {
+				if el["text_size"] == "heading" {
+					headings = append(headings, el["content"].(string))
+				}
+				if el["text_size"] == "notation" {
+					t.Fatalf("list-nested indented code emitted unexpected notation: %v", el)
+				}
+			}
+			if len(headings) != 1 || headings[0] != tc.wantHeading {
+				t.Fatalf("headings = %v, want [%s]", headings, tc.wantHeading)
+			}
+			urls, _ := buttonURLs(els)
+			if len(urls) != 1 || urls[0] != tc.wantProseURL {
+				t.Fatalf("button URLs = %v, want [%s]", urls, tc.wantProseURL)
+			}
+			body := allContent(els)
+			for _, sub := range tc.wantCodeSubstr {
+				if !strings.Contains(body, sub) {
+					t.Fatalf("missing code substring %q in rendered body:\n%s", sub, body)
+				}
+			}
+		})
+	}
+}
+
+func TestAnswerListNestedIndentedCodeInvariantsRapid(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		nBlocks := rapid.IntRange(2, 12).Draw(rt, "nBlocks")
+		var (
+			parts        []string
+			sentinelURLs = map[string]bool{}
+			codeTokens   []string
+			tableCount   int
+			sentinelIdx  int
+		)
+
+		for b := 0; b < nBlocks; b++ {
+			kind := rapid.IntRange(0, 4).Draw(rt, fmt.Sprintf("kind_%d", b))
+			switch kind {
+			case 0: // 1-level or 2-level list item with baseCol+4 indented code block
+				sentinelIdx++
+				u := fmt.Sprintf("https://sentinel-list-indent.example.invalid/s%d", sentinelIdx)
+				sentinelURLs[u] = true
+				outerMarker := rapid.SampledFrom([]string{"- ", "1. ", "10. "}).Draw(rt, fmt.Sprintf("om_%d", b))
+				nested := rapid.Bool().Draw(rt, fmt.Sprintf("nested_%d", b))
+				extra := rapid.IntRange(0, 2).Draw(rt, fmt.Sprintf("extra_%d", b))
+				fakeFence := rapid.Bool().Draw(rt, fmt.Sprintf("ff_%d", b))
+				innerBlank := rapid.Bool().Draw(rt, fmt.Sprintf("ib_%d", b))
+
+				var bl []string
+				bl = append(bl, outerMarker+fmt.Sprintf("Item %d", b))
+				baseCol := len(outerMarker)
+				if nested {
+					innerMarker := rapid.SampledFrom([]string{"- ", "1. "}).Draw(rt, fmt.Sprintf("im_%d", b))
+					bl = append(bl, strings.Repeat(" ", baseCol)+innerMarker+fmt.Sprintf("Sub %d", b))
+					baseCol += len(innerMarker)
+				}
+				codeIndent := strings.Repeat(" ", baseCol+4+extra)
+				tok := fmt.Sprintf("code_tok_%d", sentinelIdx)
+				codeTokens = append(codeTokens, tok)
+				bl = append(bl, "")
+				if fakeFence {
+					bl = append(bl, codeIndent+"```md")
+				}
+				bl = append(bl,
+					codeIndent+"# "+tok,
+					codeIndent+"---",
+					codeIndent+u,
+					codeIndent+"| k1 | k2 |",
+					codeIndent+"|---|---|",
+					codeIndent+"| "+tok+" | v |",
+				)
+				if innerBlank {
+					bl = append(bl, "", codeIndent+"**keep:**"+tok)
+				}
+				// Optionally add a baseCol..baseCol+3 continuation or nested list item after exiting code.
+				if rapid.Bool().Draw(rt, fmt.Sprintf("cont_%d", b)) {
+					contIndent := strings.Repeat(" ", baseCol+rapid.IntRange(0, 3).Draw(rt, fmt.Sprintf("ci_%d", b)))
+					bl = append(bl, "", contIndent+"- Follow-up sub-item")
+				}
+				bl = append(bl, "", fmt.Sprintf("End list %d.", b))
+				parts = append(parts, strings.Join(bl, "\n"))
+			case 1: // real GFM pipe table (up to 10)
+				if tableCount >= 10 {
+					parts = append(parts, fmt.Sprintf("Plain paragraph %d.", b))
+					continue
+				}
+				tableCount++
+				var tl []string
+				tl = append(tl, fmt.Sprintf("| T%dA | T%dB |", tableCount, tableCount), "|---|---|")
+				rows := rapid.IntRange(1, 2).Draw(rt, fmt.Sprintf("tr_%d", b))
+				for r := 0; r < rows; r++ {
+					tl = append(tl, fmt.Sprintf("| r%d | v%d |", r, r))
+				}
+				parts = append(parts, strings.Join(tl, "\n"))
+			case 2: // normal nested list with blank line (must NOT become code)
+				parts = append(parts, strings.Join([]string{
+					fmt.Sprintf("- Normal list %d", b),
+					"",
+					fmt.Sprintf("    - Nested item %d with **bold:**ok", b),
+				}, "\n"))
+			case 3: // list item with baseCol+3 real fenced code block
+				sentinelIdx++
+				u := fmt.Sprintf("https://sentinel-list-fence.example.invalid/f%d", sentinelIdx)
+				sentinelURLs[u] = true
+				parts = append(parts, strings.Join([]string{
+					fmt.Sprintf("- Fenced list %d", b),
+					"",
+					"     ```go",
+					"     ## fenced heading",
+					"     " + u,
+					"     | fa | fb |",
+					"     |---|---|",
+					"     | 1 | 2 |",
+					"     ```",
+					"",
+					"After fence list.",
+				}, "\n"))
+			case 4: // prose with live link
+				parts = append(parts, fmt.Sprintf("## Heading %d\n\nSee https://prose.example.invalid/p%d", b, b))
+			}
+		}
+
+		md := strings.Join(parts, "\n\n")
+
+		// 1. CardMarkdown must be strictly idempotent.
+		c1 := CardMarkdown(md)
+		if c2 := CardMarkdown(c1); c2 != c1 {
+			rt.Fatalf("CardMarkdown not idempotent:\nmd:\n%s\nc1:\n%s\nc2:\n%s", md, c1, c2)
+		}
+
+		// 2. LimitMarkdownTables must bound tables, keep idempotence, and never touch list-nested code tokens.
+		limit := rapid.IntRange(0, 7).Draw(rt, "limit")
+		out1, kept1 := LimitMarkdownTables(md, limit)
+		gotCount := CountMarkdownTables(out1)
+		if gotCount > limit || kept1 != gotCount {
+			rt.Fatalf("LimitMarkdownTables(limit=%d): kept=%d count=%d\nmd:\n%s\nout:\n%s", limit, kept1, gotCount, md, out1)
+		}
+		out2, kept2 := LimitMarkdownTables(out1, limit)
+		if out2 != out1 || kept2 != kept1 {
+			rt.Fatalf("LimitMarkdownTables(limit=%d) not idempotent: kept %d -> %d\nout1:\n%s\nout2:\n%s", limit, kept1, kept2, out1, out2)
+		}
+		for _, tok := range codeTokens {
+			if !strings.Contains(out1, "| "+tok+" | v |") {
+				rt.Fatalf("LimitMarkdownTables rewrote list-nested indented code table token %q:\nout:\n%s", tok, out1)
+			}
+		}
+
+		// 3. RenderAnswerWithImages must pass ValidateCardNesting, stay within MaxCardTables, and never leak sentinel URLs.
+		ans := RenderAnswerWithImages(context.Background(), md, 6000, 10, nil, nil)
+		for i, part := range ans.Parts {
+			card := part.Fill(part.Card("summary"))
+			raw := card.JSON()
+			if err := ValidateCardNesting(raw); err != nil {
+				rt.Fatalf("part %d ValidateCardNesting failed: %v\nmd:\n%s\njson:\n%s", i, err, md, raw)
+			}
+			var m decoded
+			if err := json.Unmarshal([]byte(raw), &m); err != nil {
+				rt.Fatalf("part %d bad JSON: %v", i, err)
+			}
+			els := m.elements()
+			native, mdTables := countCardTables(els)
+			if native+mdTables > MaxCardTables {
+				rt.Fatalf("part %d total tables = %d (native=%d markdown=%d), exceeds MaxCardTables=%d\nmd:\n%s",
+					i, native+mdTables, native, mdTables, MaxCardTables, md)
+			}
+			urls, _ := buttonURLs(els)
+			for _, u := range urls {
+				if sentinelURLs[u] {
+					rt.Fatalf("part %d leaked list-nested code sentinel URL %q\nmd:\n%s", i, u, md)
+				}
+			}
+		}
+	})
+}

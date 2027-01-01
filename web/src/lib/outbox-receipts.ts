@@ -2,6 +2,7 @@
 // after it. Loaded when a message waits on its receipt, to stay off the first screen; without it the bubble just stays.
 import { t } from "../i18n";
 import { api, ApiError, credentialOwner, getToken, isWriteBlockedByCompat, onCredentialChange, sessionPath, subscribeCredentialOwner } from "./api";
+import { errorObjectHasAccountRestriction } from "./api-errors";
 import { isEcho, type Seen } from "./echo";
 import { activityOf, isUUID } from "./format";
 import { getSession, getState, onHubEvent, subscribe } from "./store";
@@ -229,6 +230,12 @@ export async function readReceipt(mid: string, sid: string, entry: OutboxEntry, 
   return { result, open };
 }
 
+/** Whether the entry's own failure was a terminal refusal or account restriction: a conflicting compaction receipt
+ *  must not turn it into an automatic compaction retry. */
+function stopsForReview(code: string | undefined): boolean {
+  return code === "safeguards_refusal" || code === "account_hold" || errorObjectHasAccountRestriction({ code });
+}
+
 /** What a receipt settles; undefined when it settles nothing. `missing`: the hub says it has no such operation. */
 export function judge(op: ClientOperation | undefined, missing: boolean, entry: OutboxEntry, mid: string, sid: string): Verdict | undefined {
   const settled = { clearable: undefined, checkFailed: undefined, unconfirmedEcho: undefined, ...clearAutoCheck };
@@ -253,7 +260,7 @@ export function judge(op: ClientOperation | undefined, missing: boolean, entry: 
   }
   if (entry.state === "sent" && !entry.queued) return undefined;
   if (receipt?.state === "failed" || delivered === "none") {
-    if (outcome?.code === "compacting" && (entry.code === "safeguards_refusal" || entry.code === "account_hold")) return undefined;
+    if (outcome?.code === "compacting" && stopsForReview(entry.code)) return undefined;
     const failure = outcome ? failureDetails(outcome) : { ...clearFailure, error: t("lib-outbox.delivery_failed") };
     return { result: "not_applied", patch: { ...failure, ...clearAutoCheck, queued: undefined, queuedScope: undefined, restoredAt: undefined, state: "failed", inDoubt: false, newId: true, checkFailed: undefined, unconfirmedEcho: undefined, inChat: undefined } };
   }

@@ -225,8 +225,8 @@ func (n *Node) codexForceCloseWait(ctx context.Context, id string, a host.Agent,
 	if !hasRef || status != proto.StatusIdle && status != proto.StatusDone {
 		return codexask.RestingPane(host.ParsePane(a.PaneID), status) && n.codexHooksShown(ctx, a.PaneID)
 	}
-	_, t, err := n.codexOwner(id)
-	appWorking := err == nil && t.status == proto.StatusWorking
+	_, t, err := n.codexPool.Owner(id)
+	appWorking := err == nil && t.Status() == proto.StatusWorking
 	if turnWorking || appWorking {
 		return false
 	}

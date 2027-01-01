@@ -3,8 +3,9 @@ package node
 import (
 	"cmp"
 	"context"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"os"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
@@ -34,7 +35,7 @@ var traexThreadsForHome = codexPaginatedThreads
 // rows asking for a TRAE id then take one snapshot instead of re-acquiring its lock and map each time. A nil pass
 // resolves the snapshot directly, exactly as n.traexThread does.
 func (n *Node) traexThreadIn(id string, pass *rolloutRound) (appdb.Thread, bool) {
-	t, ok := pass.paginatedThreadOf(codexSource{home: n.traexHome(), thread: id})
+	t, ok := pass.paginatedThreadOf(codexdaemon.NewSource(n.traexHome(), id, ""))
 	if !ok {
 		return appdb.Thread{}, false
 	}

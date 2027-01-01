@@ -4,6 +4,8 @@ package node
 
 import (
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"path/filepath"
 	"testing"
 	"time"
@@ -27,7 +29,7 @@ func TestSessionInfoReportsSavedStopCause(t *testing.T) {
 					t.Fatalf("archived rollout still listed: %+v", rows)
 				}
 			} else {
-				n.codices.threads[remoteRaw] = codexSource{home: n.codexHome(), thread: remoteRaw}
+				fixtureSource(n.codexPool, remoteRaw, codexdaemon.NewSource(n.codexHome(), remoteRaw, ""))
 			}
 			for _, tc := range []struct {
 				name  string
@@ -69,7 +71,7 @@ func TestSessionInfoReportsSavedStopCause(t *testing.T) {
 func stoppedCodexFixture(t *testing.T, ext string) (*Node, func(bool)) {
 	t.Helper()
 	n, f, _ := codexHistoryNode(t)
-	n.codexHanded()
+	n.codexPool.Handed()
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	old := time.Now().Add(-8 * 24 * time.Hour)
 	recordtest.Put(n.state, remoteRaw, recordtest.Row{Launcher: "codex", Cwd: n.home, StartedAt: old, Pane: "gone", StopCause: proto.StopTaskCompleted})
@@ -114,7 +116,7 @@ func TestSessionInfoCheckStopped(t *testing.T) {
 			n.state.BeginLoad()
 			check(false)
 			n.state.EndLoad()
-			n.takeovers.writers = func(codexSource) ([]codexWriter, error) {
+			n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) {
 				n.execution().Input().Arrive(remoteRaw)()
 				return nil, nil
 			}
@@ -132,7 +134,7 @@ func TestSessionInfoCheckStopped(t *testing.T) {
 			n.panes.Claim("binding", remoteRaw)
 			check(false)
 			n.panes.Unclaim(remoteRaw)
-			n.takeovers.lockHeld = func(codexSource) bool { return true }
+			n.takeovers.lockHeld = func(codexdaemon.Source) bool { return true }
 			check(false)
 			n.takeovers.lockHeld = nil
 			_, finish := n.beginExternalStartup(t.Context(), remoteRaw)
@@ -153,16 +155,25 @@ func TestSessionInfoCheckStopped(t *testing.T) {
 			check(false)
 			n.runtimes.backAgain("worker")
 			check(true)
-			n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return []codexWriter{{}}, nil }
+			n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return []codexWriter{{}}, nil }
 			check(false)
 			n.takeovers.writers = nil
-			n.codices.remotes["offline"] = &codexRemote{spec: proto.CodexServer{ID: "offline", Home: n.legacyCodexHome()}}
+			cfg := n.codexPool.Inventory()
+			offline := cfg
+			offline.Servers = []proto.CodexServer{{ID: "offline", Home: n.legacyCodexHome(), Endpoint: "ws://127.0.0.1:1"}}
+			n.codexPool.Configure(offline)
 			check(false)
-			delete(n.codices.remotes, "offline")
+			resetCodexPool(n)
+			fixtureCodexIndex(n)
+			n.codexPool.Configure(cfg)
+			n.codexPool.Handed()
 			check(true)
-			n.codices.checked = func() ([]codexProcess, bool) { return nil, false }
+			setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, false })
 			check(false)
-			n.codices.checked = func() ([]codexProcess, bool) { n.startsBegun.begin(remoteRaw, n.startWait()); return nil, true }
+			setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) {
+				n.startsBegun.begin(remoteRaw, n.startWait())
+				return nil, true
+			})
 			check(false)
 		})
 	}
@@ -172,8 +183,8 @@ func TestSessionInfoChecksUnlistedAppServerThreads(t *testing.T) {
 	n, check := stoppedCodexFixture(t, ".jsonl")
 	f, _ := connectRemoteFixture(t, n, n.legacyCodexHome(), "peer", "aaaa1111")
 	check(true)
-	f.mu.Lock()
-	f.threads = append(f.threads, remoteRaw)
-	f.mu.Unlock()
+	f.Mu.Lock()
+	f.Threads = append(f.Threads, remoteRaw)
+	f.Mu.Unlock()
 	check(false)
 }

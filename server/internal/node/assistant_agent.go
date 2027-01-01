@@ -136,7 +136,7 @@ func (n *Node) conversationAgent(id string) string {
 	}
 	switch {
 	case path == "":
-		if _, known := n.codexSource(id); known || strings.HasPrefix(id, "c0de-") {
+		if _, known := n.codexPool.Source(id); known || strings.HasPrefix(id, "c0de-") {
 			return "codex"
 		}
 		return ""

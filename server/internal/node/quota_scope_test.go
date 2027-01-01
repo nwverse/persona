@@ -1,8 +1,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"path/filepath"
-	"sync"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
@@ -18,17 +18,17 @@ func TestTerminalQuotaScopeWiredToProfileSources(t *testing.T) {
 	home := t.TempDir()
 	claudePath := filepath.Join(home, ".claude", "projects", "-home", "s1.jsonl")
 	codexHome := filepath.Join(home, ".codex")
-	n := &Node{
-		mu:      sync.Mutex{},
-		codices: &codexRegistry{mu: sync.Mutex{}, threads: map[string]codexSource{"t1": {home: codexHome}}},
-	}
+	n := &Node{home: home, allowTempCodexHomes: true}
+	resetCodexPool(n)
+	const thread = "abcdef01-1111-4222-8000-000000000020"
+	fixtureSource(n.codexPool, thread, codexdaemon.NewSource(codexHome, thread, ""))
 	n.localTranscripts.Paths().Replace(map[string]string{"s1": claudePath}, nil)
 	for _, tc := range []struct {
 		id, agent, want string
 	}{
 		{"s1", "claude", usagequota.ProfileScopeForDir("claude", filepath.Join(home, ".claude"), realPath)},
 		{"s1", "", usagequota.ProfileScopeForDir("claude", filepath.Join(home, ".claude"), realPath)},
-		{"t1", "codex", usagequota.ProfileScopeForDir("codex", codexHome, realPath)},
+		{thread, "codex", usagequota.ProfileScopeForDir("codex", codexHome, realPath)},
 		{"s1", "cursor", ""},
 		{"missing", "codex", ""},
 	} {

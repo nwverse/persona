@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+
 	"github.com/nwverse/persona/server/internal/host"
 	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
@@ -90,7 +92,7 @@ func TestDesktopWorkspacesKeepRuntimeCatalog(t *testing.T) {
 		t.Fatalf("runtime project lost its identity: %+v", got)
 	}
 	for _, row := range got {
-		if row.Source == codexAppSource && row.Title == "Desktop project" && row.Cwd == dir {
+		if row.Source == codexdesktop.LauncherSource && row.Title == "Desktop project" && row.Cwd == dir {
 			return
 		}
 	}

@@ -8,6 +8,7 @@ import { conversationDeleted, conversationKeyDeleted, onConversationDeleted } fr
 import { t } from "../i18n";
 import { toast } from "../ui/atoms";
 import { ApiError, credentialOwner, errorText, getToken, isEdgeAuthError, isWriteBlockedByCompat, onCredentialChange, sessionPath } from "./api";
+import { errorObjectHasTerminalStop } from "./api-errors";
 import { recoverUnsentDraft, splitQuotes } from "./drafts";
 import { BASE } from "./base";
 import { conversationKey, pickedLauncher, pickedModel } from "./assistant-chat";
@@ -575,10 +576,11 @@ type FailureDetails = Pick<OutboxEntry, keyof typeof clearFailure>;
 export function failureDetails(err: unknown): FailureDetails {
   const apiError = err instanceof ApiError ? err : undefined;
   const body = apiError?.code === "dialog_open" ? apiError.body : undefined;
+  const stopsRetry = apiError !== undefined && (apiError.body.retryable === false || errorObjectHasTerminalStop(apiError.body));
   return {
     error: failureText(err),
     code: apiError?.code,
-    autoRetryBlocked: apiError?.body.retryable === false ? true : undefined,
+    autoRetryBlocked: stopsRetry ? true : undefined,
     dialog: nonEmptyString(body?.dialog),
     dialogMachine: nonEmptyString(body?.machine_id),
     dialogSession: nonEmptyString(body?.session_id),

@@ -216,6 +216,17 @@ export function errorObjectHasAccountRestriction(obj: Record<string, unknown>, d
   return false;
 }
 
+/** Whether a gateway error body directly reports a terminal model stop (a refusal or an account restriction) that a
+ *  retry cannot undo. Only direct stop fields and a message that opens with the refusal count; quoted diagnostics and
+ *  nested traces do not. */
+export function errorObjectHasTerminalStop(obj: Record<string, unknown>): boolean {
+  const stopType = (obj.stop_details as { type?: unknown } | undefined)?.type;
+  const message = (obj.error as { message?: unknown } | undefined)?.message;
+  const refusal = [obj.stop_reason, stopType].some(value => typeof value === "string" && value.trim().toLowerCase() === "refusal")
+    || (typeof message === "string" && /^(?:the model['’]s\s+)?safety classifier refused\b/i.test(message.trim()));
+  return refusal || errorObjectHasAccountRestriction(obj);
+}
+
 /** Whether text carries a structured API error envelope explicitly reporting an account suspension or disablement
  *  (matching server/internal/modelretry.AccountRestricted). Ignores ordinary prose and tool output. */
 export function accountRestrictedError(text?: string | null): boolean {

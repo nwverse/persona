@@ -35,7 +35,8 @@ func TestOmpLiveAttachesToHerdrAndRuntime(t *testing.T) {
 	resetSettingsBook(n)
 	n.localTranscripts.Files().Replace(map[string]*transcript.File{})
 	n.transcriptMetaCache.ClearMetaAndScans()
-	n.claudeDirs, n.codices = newTestClaudeDirs(n), newCodexRegistry()
+	n.claudeDirs = newTestClaudeDirs(n)
+	resetCodexPool(n)
 	testSetScan(n, func() map[int]claude.ProcEnv { return nil }) // only the explicitly attached herdr, not unrelated processes
 	n.logger = log.New(io.Discard, "", 0)
 
