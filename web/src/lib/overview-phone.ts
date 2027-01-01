@@ -1,6 +1,6 @@
-// Whether the user's phones draw Overview as arranged here (navigation's `overview_phone`, docs/protocol/protocol.md
-// "Navigation"). Loaded with Overview's editor, the only place that shows or changes it. A default manager from before the
-// field answers no `overview` with the list of cards: the editor then offers no switch.
+// Whether the user's phones draw Overview as arranged on the web (navigation's `overview_phone`, docs/protocol/protocol.md
+// "Navigation"). Settings › Appearance shows and changes it. A default manager from before the field answers no `overview`
+// with the list of cards: there is then no switch.
 import { useCallback, useEffect, useState } from "react";
 import { api, CLIENT_PLATFORM } from "./api";
 import { extRoot } from "./extension-api";

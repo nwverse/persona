@@ -107,6 +107,7 @@ function buildSharedIndex(desktop: boolean): SearchGroup[] {
   { tab: "appearance", group: t("ui-look.conversation_topics_bar"), hint: t("ui-look.conversation_topics_bar_hint"), anchor: "conversation-topics-bar" },
   { tab: "appearance", group: t("settings-ui-layout.item_msg_react"), hint: t("settings-ui-layout.item_msg_react_desc"), anchor: "message-reactions" },
   { tab: "appearance", group: t("ui-look.nav_rail_side"), hint: words(t("ui-look.nav_rail_side_right"), t("ui-look.nav_rail_side_left"), t("ui-look.nav_rail_side_hint")), anchor: "nav-rail-side" },
+  { tab: "appearance", group: t("settings-v2.overview_phones"), hint: words(t("sidebar.nav_home"), t("settings-v2.overview_phones_hint")), anchor: "overview-phones" },
   { tab: "appearance", group: t("settings-v2.appearance_layout_card_row"), hint: words(t("settings-v2.appearance_layout_card_title"), t("settings-v2.appearance_layout_card_hint")), anchor: "interface-layout-entry" },
   { tab: "appearance", group: t("settings-pref-scope.toggle_label"), hint: words(t("settings-pref-scope.title"), t("settings-pref-scope.toggle_hint")), anchor: "preference-scope-toggle" },
   { tab: "appearance", group: t("settings-v2.surfaces_toggle"), hint: words(t("settings-v2.surfaces_title"), t("settings-v2.surfaces_hint")), anchor: "surface-host" },

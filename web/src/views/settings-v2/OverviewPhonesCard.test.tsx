@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// The switch in Overview's editor that has the user's phones follow the arrangement (lib/overview-phone.ts): offered only
+// The switch in Settings › Appearance that has the user's phones follow Overview's arrangement (lib/overview-phone.ts): offered only
 // where the manager keeps it, off until chosen, following other devices, and put back when a change is not saved.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -18,7 +18,8 @@ vi.mock("../../lib/manager-choice", async (actual) => ({ ...(await actual<typeof
 
 import { t } from "../../i18n";
 import { Toasts } from "../../ui/atoms";
-import { OverviewArrange } from "./OverviewArrange";
+import { OverviewArrange } from "../extensions/OverviewArrange";
+import { OverviewPhonesCard } from "./OverviewPhonesCard";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -37,11 +38,18 @@ afterEach(() => {
 });
 const draw = (answer: unknown) => {
   hub.answer = answer;
-  return act(async () => root.render(<><OverviewArrange items={[]} onDone={() => {}} /><Toasts /></>));
+  return act(async () => root.render(<><OverviewPhonesCard /><Toasts /></>));
 };
-const toggle = () => host.querySelector<HTMLElement>(`[aria-label="${t("extensions-overviewarrange.phones")}"]`);
+const toggle = () => host.querySelector<HTMLElement>(`[aria-label="${t("settings-v2.overview_phones")}"]`);
 
 describe("Use this layout on my phones", () => {
+  it("is in Settings, and Overview's editor only says where", async () => {
+    hub.answer = { ui: [], overview: { phone: false, items: [] } };
+    await act(async () => root.render(<OverviewArrange items={[]} onDone={() => {}} />));
+    expect(host.querySelector('[role="switch"]')).toBeNull();
+    expect(host.textContent).toContain(t("extensions-overviewarrange.phones_where", { appearance: t("settings.appearance") }));
+  });
+
   it("is not offered by a manager that can't keep it", async () => {
     await draw({ ui: [] });
     expect(toggle()).toBeNull();
@@ -64,6 +72,6 @@ describe("Use this layout on my phones", () => {
     hub.put.mockRejectedValue(new Error("hub unreachable"));
     await act(async () => toggle()!.click());
     expect(toggle()?.getAttribute("aria-checked")).toBe("false");
-    expect(document.body.textContent).toContain(t("extensions-overviewarrange.phones_failed", { error: "hub unreachable" }));
+    expect(document.body.textContent).toContain(t("settings-v2.overview_phones_failed", { error: "hub unreachable" }));
   });
 });

@@ -30,7 +30,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["appearance", { category: "appearance" }, [
     "appearance", "theme", "tone", "surface-style", "glass-translucency", "theme-color", "reply-highlight", "extension-theme", "typography", "text-size", "chat-width", "chat-composer-width", "tray-height", "font",
     "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "sidebar-conversation-tree", "directions-order", "sidebar-time-sort", "phone-nav", "turn-loading",
-    "turn-loading-icon", "turn-loading-surface", "assistant-token-speed", "conversation-topics-bar", "message-reactions", "nav-rail-side", "interface-layout-entry", "preference-scope-toggle", "surface-host", "composer-quota-window",
+    "turn-loading-icon", "turn-loading-surface", "assistant-token-speed", "conversation-topics-bar", "message-reactions", "nav-rail-side", "interface-layout-entry", "preference-scope-toggle", "surface-host", "composer-quota-window", "overview-phones",
   ]],
   ["persona", { category: "automation" }, [
     "inbox-twin", "routines", "watches", "park-watch-auto-approve", "watch-stall-guard", "quiet-tasks", "background-folded", "main-background-to-notifications", "follow-up-behavior",

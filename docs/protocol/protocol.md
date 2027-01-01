@@ -10250,7 +10250,7 @@ every device of theirs follows it.
   have after the last of them; none: at the end, where the cards are by default), and stores and pushes that. Like the others, it is left out until stored, and an app hands
   over the arrangement it kept while there was none.
 - `overview_phone` (`true` or `false`) is whether phones draw Overview as `overview` arranges it. Until the user turns it on
-  (**Use this layout on my phones** where the web arranges Overview) the phone apps keep their own Overview, so an upgrade changes
+  (**Use this layout on my phones** in the web's Settings › Appearance) the phone apps keep their own Overview, so an upgrade changes
   nothing on a phone by itself. Like the others it is left out until stored. Nobody negotiates it: a manager that has it answers
   the resolved layout below, and one from before it does not.
 - **The resolved layout.** `GET /api/v1/extensions/-/ui?overview=1` adds `"overview": {"phone": <bool>, "items": [<entry>…]}` to the list:

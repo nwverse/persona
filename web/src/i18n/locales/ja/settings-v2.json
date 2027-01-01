@@ -465,5 +465,8 @@
   "usage_confirm": "すべて消去",
   "usage_cleared": "消去しました",
   "usage_failed": "更新できませんでした。現在の設定を確認してください。",
-  "usage_retry": "再試行"
+  "usage_retry": "再試行",
+  "overview_phones": "スマートフォンでもこのレイアウトを使う",
+  "overview_phones_hint": "iPhone と Android スマートフォンの概要に、Web で並べた順番でカードが表示されます。Web で非表示にしたものは、スマートフォンでも表示されません。",
+  "overview_phones_failed": "保存できませんでした: {error}"
 }

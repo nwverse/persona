@@ -57,7 +57,7 @@ const ANCHORED_CATEGORIES = {
     "typography", "font", "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "sidebar-pages", "sidebar-visibility", "sidebar-conversation-tree",
     "phone-nav", "turn-loading", "turn-loading-icon", "turn-loading-surface", "assistant-token-speed", "conversation-topics-bar", "message-reactions", "nav-rail-side",
     "recent-chats", "directions-max-visible", "directions-order", "sidebar-time-sort", "sidebar-usage", "sidebar-usage-alert", "composer-quota-window", "usage",
-    "sidebar-keep-place", "surface-host", "interface-layout-entry", "preference-scope-toggle",
+    "sidebar-keep-place", "surface-host", "interface-layout-entry", "preference-scope-toggle", "overview-phones",
   ],
   "interface-layout": ["interface-layout"],
   notifications: ["messages-entry", "messages-sources", "messages-collab", "messages-collab-lark", "messages-collab-lark-template", "messages-agents", "messages-mix-coding", "system", "notify-system", "notify-quiet", "notify-island", "held-pushes", "done", "attention-decay", "extension-alerts", "read-group"],
