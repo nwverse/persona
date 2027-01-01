@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -83,7 +85,7 @@ func TestCodexListPassMatchesPerThreadLookups(t *testing.T) {
 	if listed[archive] || listed[program] {
 		t.Fatalf("listed %v: an archived rollout and a program's run stay hidden", listed)
 	}
-	if rolloutPath(home, archive) == "" {
+	if codexhistory.RolloutPath(home, archive) == "" {
 		t.Fatal("the archived rollout must stay readable by id")
 	}
 	// Six rollouts in two directories: codexPathArchived compares directory identity via os.SameFile on

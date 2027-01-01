@@ -1,12 +1,24 @@
 package askroundwire
 
 import (
+	"errors"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+// ErrInteractionIDReused means an interaction ID names a different occurrence.
+var ErrInteractionIDReused = errors.New("interaction id belongs to a different occurrence")
+
+// AskTodoPrefix is the prefix of every to-do a question became.
+const AskTodoPrefix = "todo_ask_"
+
+// IsAskTodo reports whether id is a to-do that came from a question.
+func IsAskTodo(id string) bool {
+	return len(id) >= len(AskTodoPrefix) && id[:len(AskTodoPrefix)] == AskTodoPrefix
+}
 
 // AskLater is the record of a question asked without waiting, until its conversation was told how it ended.
 type AskLater struct {

@@ -7,8 +7,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // TestTaskOutcomesAcceptanceMatrix pins the supervisor's acceptance matrix in
@@ -23,10 +25,10 @@ func TestTaskOutcomesAcceptanceMatrix(t *testing.T) {
 	link := base.Add(-30 * time.Minute)
 	release := base.Add(90 * time.Minute)
 
-	shard := func(minute time.Time, machine, session, agent, model, dir string, in, cr int64, req int) (db.UsageBucketRow, db.UsageSessionShardRow) {
-		b := db.UsageBucketRow{MachineID: machine, Ts: minute, Step: 60, Model: model, Agent: agent, Dir: dir,
+	shard := func(minute time.Time, machine, session, agent, model, dir string, in, cr int64, req int) (usagestore.UsageBucketRow, usagestore.UsageSessionShardRow) {
+		b := usagestore.UsageBucketRow{MachineID: wireids.MachineID(machine), Ts: minute, Step: 60, Model: model, Agent: agent, Dir: dir,
 			Input: in, CacheRead: cr, Output: 10, Requests: req}
-		s := db.UsageSessionShardRow{MachineID: machine, Ts: minute, Model: model, Agent: agent, Dir: dir, SessionID: session,
+		s := usagestore.UsageSessionShardRow{MachineID: wireids.MachineID(machine), Ts: minute, Model: model, Agent: agent, Dir: dir, SessionID: wireids.SessionID(session),
 			Input: in, CacheRead: cr, Output: 10, Requests: req}
 		return b, s
 	}
@@ -45,15 +47,15 @@ func TestTaskOutcomesAcceptanceMatrix(t *testing.T) {
 	// on a machine/time with exactly one active binding. Machine-time uniqueness
 	// is never enough to attribute (no request/session identity), so it lands
 	// in missing_evidence rather than on the task.
-	unB := db.UsageBucketRow{MachineID: "m2", Ts: base.Add(5 * time.Minute), Step: 60, Model: "mystery", Agent: "claude", Dir: "~/work/x",
+	unB := usagestore.UsageBucketRow{MachineID: "m2", Ts: base.Add(5 * time.Minute), Step: 60, Model: "mystery", Agent: "claude", Dir: "~/work/x",
 		Input: 70, Output: 5, Requests: 1}
-	unS := db.UsageSessionShardRow{MachineID: "m2", Ts: base.Add(5 * time.Minute), Model: "mystery", Agent: "claude", Dir: "~/work/x",
+	unS := usagestore.UsageSessionShardRow{MachineID: "m2", Ts: base.Add(5 * time.Minute), Model: "mystery", Agent: "claude", Dir: "~/work/x",
 		Input: 70, Output: 5, Requests: 1}
 
 	st := &fakeTaskStore{
 		enabled: true,
-		buckets: []db.UsageBucketRow{pb, cb, t2aB, t2bB, agyB, unB},
-		shards:  []db.UsageSessionShardRow{ps, cs, t2aS, t2bS, agyS, unS},
+		buckets: []usagestore.UsageBucketRow{pb, cb, t2aB, t2bB, agyB, unB},
+		shards:  []usagestore.UsageSessionShardRow{ps, cs, t2aS, t2bS, agyS, unS},
 		agents: []db.TodoAgentRow{
 			{TodoID: "p1", MachineID: "m1", SessionID: "sp", LinkedAt: link, ReleasedAt: &release},
 			{TodoID: "c1", MachineID: "m1", SessionID: "sc", LinkedAt: link, ReleasedAt: &release},
@@ -337,10 +339,10 @@ func TestTaskOutcomesParentFilterFamilyConsistent(t *testing.T) {
 	link := base.Add(-20 * time.Minute)
 	release := base.Add(40 * time.Minute)
 
-	mk := func(minute time.Time, session, model string, in, cr int64) (db.UsageBucketRow, db.UsageSessionShardRow) {
-		b := db.UsageBucketRow{MachineID: "m1", Ts: minute, Step: 60, Model: model, Agent: "claude", Dir: "~/work/fam",
+	mk := func(minute time.Time, session, model string, in, cr int64) (usagestore.UsageBucketRow, usagestore.UsageSessionShardRow) {
+		b := usagestore.UsageBucketRow{MachineID: "m1", Ts: minute, Step: 60, Model: model, Agent: "claude", Dir: "~/work/fam",
 			Input: in, CacheRead: cr, CacheWrite: 5, Output: 7, Requests: 3}
-		s := db.UsageSessionShardRow{MachineID: "m1", Ts: minute, Model: model, Agent: "claude", Dir: "~/work/fam", SessionID: session,
+		s := usagestore.UsageSessionShardRow{MachineID: "m1", Ts: minute, Model: model, Agent: "claude", Dir: "~/work/fam", SessionID: wireids.SessionID(session),
 			Input: in, CacheRead: cr, CacheWrite: 5, Output: 7, Requests: 3}
 		return b, s
 	}
@@ -348,8 +350,8 @@ func TestTaskOutcomesParentFilterFamilyConsistent(t *testing.T) {
 	cb, cs := mk(base.Add(time.Minute), "sc", "child-model", 333, 444)
 	st := &fakeTaskStore{
 		enabled: true,
-		buckets: []db.UsageBucketRow{pb, cb},
-		shards:  []db.UsageSessionShardRow{ps, cs},
+		buckets: []usagestore.UsageBucketRow{pb, cb},
+		shards:  []usagestore.UsageSessionShardRow{ps, cs},
 		agents: []db.TodoAgentRow{
 			{TodoID: "fam-parent", MachineID: "m1", SessionID: "sp", LinkedAt: link, ReleasedAt: &release},
 			{TodoID: "fam-child", MachineID: "m1", SessionID: "sc", LinkedAt: link, ReleasedAt: &release},

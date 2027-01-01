@@ -16,7 +16,7 @@ func (n *Node) RefreshPaneAfterExit(pane string, herdrOnly bool) {
 	if !changed {
 		return
 	}
-	n.codexWaitEnded(ended)
+	n.waitDriver().Ended(ended)
 	n.events.PanesChanged(&n.panes)
 	n.notifySessionsSoon()
 	if n.events != nil {

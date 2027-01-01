@@ -2712,7 +2712,7 @@ export struct PhoneAgentSettingsPage {
             }.width('100%').constraintSize({minHeight:48}).padding({left:15,right:12,top:5,bottom:5})
             if (index<this.follow.length-1 || !this.model.demo) this.separator()
           },(key:string) => key + ':' + String(this.form.data[key]))
-          if (!this.model.demo) {
+          if (this.hasUnifiedPermissionTier() && !this.model.demo) {
             Button({ type: ButtonType.Normal }) {
               Row({ space: 8 }) {
                 Column({ space: 2 }) {

@@ -1,0 +1,307 @@
+{
+  "extName": {
+    "message": "Persona ブラウザーセッション同期"
+  },
+  "extDescription": {
+    "message": "ブラウザーの1つのサイトの Cookie と localStorage を Persona のリモートブラウザープロファイルへ送信し、サイトごとに取り消します。"
+  },
+  "popupTitle": {
+    "message": "ブラウザーセッション同期"
+  },
+  "signOut": {
+    "message": "サインアウト"
+  },
+  "pairingHeading": {
+    "message": "Persona に接続"
+  },
+  "pairingHint": {
+    "message": "Persona サーバーのアドレスを入力し、Persona Web またはサインイン済みの Persona アプリでサインインを承認します。"
+  },
+  "hubUrlLabel": {
+    "message": "Persona サーバーのアドレス"
+  },
+  "hubUrlPlaceholder": {
+    "message": "https://persona.example.com"
+  },
+  "startSignIn": {
+    "message": "サインインを開始"
+  },
+  "pairingWaiting": {
+    "message": "承認を待っています..."
+  },
+  "openWebAuth": {
+    "message": "Persona Web を開いて承認"
+  },
+  "pairingConfirmHint": {
+    "message": "承認した端末に表示された2桁の数字を入力してください。"
+  },
+  "confirmLabel": {
+    "message": "2桁の数字"
+  },
+  "confirmButton": {
+    "message": "確認"
+  },
+  "pairingDenied": {
+    "message": "サインイン要求は拒否されました。"
+  },
+  "pairingVoided": {
+    "message": "サインイン要求は無効になりました。"
+  },
+  "pairingExpired": {
+    "message": "サインイン要求の有効期限が切れました。もう一度開始してください。"
+  },
+  "pairingNumberInvalid": {
+    "message": "承認した端末に表示された2桁の数字を入力してください。"
+  },
+  "connectionLabel": {
+    "message": "サーバー: $HOST$",
+    "placeholders": {
+      "host": {
+        "content": "$1"
+      }
+    }
+  },
+  "currentSiteHeading": {
+    "message": "現在のサイト"
+  },
+  "siteLabel": {
+    "message": "サイト"
+  },
+  "originLabel": {
+    "message": "オリジン"
+  },
+  "targetHeading": {
+    "message": "送信先"
+  },
+  "machineLabel": {
+    "message": "コンピューター"
+  },
+  "machinePlaceholder": {
+    "message": "コンピューターを選択"
+  },
+  "profileLabel": {
+    "message": "ブラウザープロファイル"
+  },
+  "profilePlaceholder": {
+    "message": "ブラウザープロファイルを選択"
+  },
+  "profileRemoteStrict": {
+    "message": "リモートブラウザー（厳格）"
+  },
+  "profileRemotePrivateAllowed": {
+    "message": "リモートブラウザー（プライベートネットワーク許可）"
+  },
+  "machineOption": {
+    "message": "$NAME$（$STATE$）",
+    "placeholders": {
+      "name": {
+        "content": "$1"
+      },
+      "state": {
+        "content": "$2"
+      }
+    }
+  },
+  "onlineMachine": {
+    "message": "オンライン"
+  },
+  "offlineMachine": {
+    "message": "オフライン"
+  },
+  "machinesEmpty": {
+    "message": "この Persona サーバーで利用できるコンピューターがありません。"
+  },
+  "reviewButton": {
+    "message": "サイトへのアクセスを許可して確認"
+  },
+  "reviewingButton": {
+    "message": "このサイトを読み取り中..."
+  },
+  "confirmHeading": {
+    "message": "送信前の確認"
+  },
+  "summarySite": {
+    "message": "サイト: $SITE$",
+    "placeholders": {
+      "site": {
+        "content": "$1"
+      }
+    }
+  },
+  "summaryOrigin": {
+    "message": "オリジン: $ORIGIN$",
+    "placeholders": {
+      "origin": {
+        "content": "$1"
+      }
+    }
+  },
+  "summaryTarget": {
+    "message": "送信先: $MACHINE$ / $PROFILE$",
+    "placeholders": {
+      "machine": {
+        "content": "$1"
+      },
+      "profile": {
+        "content": "$2"
+      }
+    }
+  },
+  "summaryCookies": {
+    "message": "Cookie: $COUNT$ 件",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "summaryLocalStorage": {
+    "message": "localStorage キー: $COUNT$ 件",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "summarySkipped": {
+    "message": "スキップした Cookie: $COUNT$ 件",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "summaryNoValues": {
+    "message": "表示されるのはサイト、オリジン、送信先、件数のみです。Cookie の値、localStorage の内容、トークンは表示しません。"
+  },
+  "pushButton": {
+    "message": "リモートブラウザーへ送信"
+  },
+  "pushingButton": {
+    "message": "送信中..."
+  },
+  "discardButton": {
+    "message": "破棄"
+  },
+  "revokeButton": {
+    "message": "このサイトを取り消す"
+  },
+  "revokingButton": {
+    "message": "取り消し中..."
+  },
+  "pushSuccess": {
+    "message": "$MACHINE$ / $PROFILE$ へ Cookie $COOKIES$ 件と localStorage キー $KEYS$ 件を送信しました。",
+    "placeholders": {
+      "cookies": {
+        "content": "$1"
+      },
+      "keys": {
+        "content": "$2"
+      },
+      "machine": {
+        "content": "$3"
+      },
+      "profile": {
+        "content": "$4"
+      }
+    }
+  },
+  "revokeSuccess": {
+    "message": "$MACHINE$ / $PROFILE$ で $SITE$ を取り消しました（クリアしたオリジン $ORIGINS$ 件）。",
+    "placeholders": {
+      "site": {
+        "content": "$1"
+      },
+      "origins": {
+        "content": "$2"
+      },
+      "machine": {
+        "content": "$3"
+      },
+      "profile": {
+        "content": "$4"
+      }
+    }
+  },
+  "errorHubUrl": {
+    "message": "https:// または http:// で始まる有効な Persona サーバーのアドレスを入力してください。"
+  },
+  "errorAuth": {
+    "message": "Persona のサインインの有効期限が切れたか、取り消されました。サインアウトして再接続してください。"
+  },
+  "errorForbidden": {
+    "message": "自分でサインインした Persona アプリのみがブラウザーのサインイン状態を同期できます。"
+  },
+  "errorCapabilityMissing": {
+    "message": "そのコンピューターの Persona はブラウザーストレージの同期（remote_browser_storage_state_v1）に対応していません。そのコンピューターの Persona を更新してから再試行してください。"
+  },
+  "errorRemoteCookiesUnsupported": {
+    "message": "そのコンピューターの Persona は古すぎてリモートブラウザーの Cookie を管理できません。そのコンピューターの Persona を更新してから再試行してください。"
+  },
+  "errorOffline": {
+    "message": "そのコンピューターはオフラインです。オンラインにしてから再試行してください。"
+  },
+  "errorQuota": {
+    "message": "このサイトは同期の上限を超えています（本文 8 MiB、オリジン 20 件、オリジンあたり localStorage 500 件かつ 1 MiB、Cookie 20,000 件、Cookie あたり 8,192 バイト）。何も送信されていません。"
+  },
+  "errorInvalidSite": {
+    "message": "このサイトは同期できません。HTTPS の登録可能なサイト（または localhost、127.0.0.1、::1 のページ）を開いて再試行してください。"
+  },
+  "errorHttpsRequired": {
+    "message": "サインイン状態を同期するには、このサイトを HTTPS で開いてください。HTTP のオリジンは localhost、127.0.0.1、::1 のみ受け付けます。"
+  },
+  "errorUnsupportedScheme": {
+    "message": "このページは HTTP または HTTPS のウェブサイトではないため、同期する内容がありません。"
+  },
+  "errorIpNotAllowed": {
+    "message": "localhost、127.0.0.1、::1 以外の IP アドレスのサイトには対応していません。"
+  },
+  "errorPublicSuffix": {
+    "message": "このアドレスはパブリックサフィックスであり、登録可能なサイトではありません。"
+  },
+  "errorInvalidHost": {
+    "message": "このサイトのアドレスは同期に使用できません。"
+  },
+  "errorInvalidProfile": {
+    "message": "リモートブラウザープロファイルを選択してください。"
+  },
+  "errorInvalidRequest": {
+    "message": "Persona サーバーがリクエストを受け付けませんでした。何も変更されていません。"
+  },
+  "errorNoData": {
+    "message": "このサイトには送信できる Cookie または localStorage がありません。"
+  },
+  "errorNotFound": {
+    "message": "選択したコンピューターが見つからないか、この Persona サーバーはサイトのストレージ状態同期に対応していません。Persona サーバーを更新してから再試行してください。"
+  },
+  "errorHubPermissionDenied": {
+    "message": "接続するには Persona サーバーのアドレスへのアクセスを許可してから再試行してください。"
+  },
+  "errorPermissionDenied": {
+    "message": "サイトへのアクセスが許可されませんでした。もう一度クリックし、このサイトへのアクセスを許可してください。"
+  },
+  "errorCookiesUnavailable": {
+    "message": "ブラウザーがこのサイトの Cookie の読み取りを許可しませんでした。サイトへのアクセスを許可して再試行してください。"
+  },
+  "errorLocalStorageUnavailable": {
+    "message": "ページが localStorage の読み取りを許可しませんでした。ページを再読み込みして再試行してください。"
+  },
+  "errorOriginMismatch": {
+    "message": "読み取り中にページのオリジンが変わりました。ページを再読み込みして再試行してください。"
+  },
+  "errorConflict": {
+    "message": "リモートブラウザーがリクエストを拒否しました。コンピューターがオンラインで最新であることを確認して再試行してください。"
+  },
+  "errorHubTooOld": {
+    "message": "この Persona サーバーは古すぎてこの手順に対応していません。Persona サーバーを更新してから再試行してください。"
+  },
+  "errorNetwork": {
+    "message": "Persona サーバーに接続できませんでした。接続を確認して再試行してください。"
+  },
+  "errorUnexpected": {
+    "message": "問題が発生しました。何も送信されていません。"
+  },
+  "errorSelectionRequired": {
+    "message": "先にコンピューターとブラウザープロファイルを選択してください。"
+  }
+}

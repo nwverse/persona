@@ -6,7 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -29,7 +29,18 @@ func (b *Book) Loop(ctx context.Context, tick func(context.Context, bool)) {
 }
 
 type UsageLedger interface {
-	UsageSpans(context.Context, []time.Time, db.UsageBy) ([]db.UsageSpan, error)
+	UsageSpans(context.Context, []time.Time, usagestore.UsageBy) ([]usagestore.UsageSpan, error)
+}
+
+// UsageLedgerOf adapts a raw store (such as *db.DB or *repositorystore.Store) into a UsageLedger.
+func UsageLedgerOf(raw any) UsageLedger {
+	if l, ok := raw.(UsageLedger); ok {
+		return l
+	}
+	if s := usagestore.StoreOf(raw); s != nil {
+		return s
+	}
+	return nil
 }
 
 // IdleSweep belongs to one BeginTick/EndTick interval. Keep only the highest
@@ -48,7 +59,7 @@ func (b *Book) BeginIdle(ctx context.Context, now time.Time, ledger UsageLedger,
 	var requests, tokens int64
 	ok := false
 	if ledger != nil {
-		spans, err := ledger.UsageSpans(ctx, []time.Time{now.Add(-IdleUsageWindow), now}, db.UsageSum)
+		spans, err := ledger.UsageSpans(ctx, []time.Time{now.Add(-IdleUsageWindow), now}, usagestore.UsageSum)
 		ok = err == nil
 		for _, sp := range spans {
 			requests += int64(sp.Requests)

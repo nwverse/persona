@@ -36,6 +36,7 @@ func filePreviewRegionDecls() []regionDecl {
 					recAtBoth("ios", more).
 					hostPreAdoption("ios", pinned),
 				hostedEntry("core/files.archive-filter", pinned, "web", "harmony", "ios"),
+				webEntry("core/files.preview-signins", hidden),
 				hostedEntry("core/files.preview-share", hidden, "android").hostPreAdoption("android", more),
 			},
 		},
