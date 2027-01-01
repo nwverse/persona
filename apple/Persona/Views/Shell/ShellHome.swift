@@ -39,6 +39,7 @@ struct NewConversationHome<FallbackComposer: View>: View {
     @Environment(\.statusBarRow) private var statusRow
     @Environment(\.shell) private var shell
     #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.duoExpandedSafeBottom) private var duoExpandedSafeBottom
     @Environment(\.duoSideBarEdge) private var duoSideBarEdge
     @Environment(\.duoTrailingActionRailShown) private var duoTrailingActionRailShown
@@ -86,6 +87,28 @@ struct NewConversationHome<FallbackComposer: View>: View {
 
     private var footerSurface: Color {
         layout.isShell ? Theme.pageBackground : Theme.groupedPage
+    }
+
+    private var isCompactWidth: Bool {
+        #if os(iOS)
+        horizontalSizeClass == .compact
+        #else
+        false
+        #endif
+    }
+
+    private var usesPhoneReading: Bool {
+        #if os(iOS)
+        ChatLayout.usesReading(
+            on: layout.isShell,
+            backgroundActivity: false,
+            shellChat: layout.isShell,
+            usesPhoneChats: model.usesPhoneChats,
+            shellPhoneChats: shell?.phoneChats == true
+        )
+        #else
+        false
+        #endif
     }
 
     /// What the page shows: the start error, or under `-showHomeState error` a sample one on shell (screenshots).
@@ -166,7 +189,8 @@ struct NewConversationHome<FallbackComposer: View>: View {
     }
 
     @inline(never) private func homeScroll() -> AnyView {
-        let chatLayout = ChatLayout(on: true, reading: shell?.phoneChats == true)
+        let reading = usesPhoneReading
+        let chatLayout = ChatLayout(on: true, reading: reading)
         let bottomMargin: CGFloat = pending == nil
             ? NewConversationHomeLayout.fade
             : (layout.isShell ? ChatView.newestGap(for: chatLayout) : ChatView.newestGap)
@@ -183,6 +207,7 @@ struct NewConversationHome<FallbackComposer: View>: View {
                 // The page's height inside its margins, the message at its bottom (a long one runs up out of it, as the
                 // chat shows its newest end).
                 .containerRelativeFrame(.vertical, alignment: .bottom)
+                .environment(\.chatLayout, reading ? chatLayout : .off)
             } else if cleared {
                 Color.clear
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -266,7 +291,13 @@ struct NewConversationHome<FallbackComposer: View>: View {
                     call: call,
                     send: send
                 )
-                .environment(\.phoneChatComposer, layout.isShell && shell?.phoneChats == true)
+                .environment(\.phoneChatComposer, ChatLayout.usesPhoneComposer(
+                    reading: usesPhoneReading,
+                    shellChat: layout.isShell,
+                    viewingChild: false,
+                    inSpace: false,
+                    isCompactWidth: isCompactWidth
+                ))
                 .environment(\.mentionRoom, listRoom)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                     if layout.tracksMentionAndNeedsRoom { room.composerAtRest($0, typeSize: typeSize) }
@@ -277,7 +308,7 @@ struct NewConversationHome<FallbackComposer: View>: View {
                 }
             }
         }
-        .padding(.horizontal, layout.isShell && shell?.phoneChats == true ? Theme.PhoneChats.inset : Theme.Space.m)
+        .padding(.horizontal, usesPhoneReading ? Theme.PhoneChats.inset : Theme.Space.m)
         .padding(.bottom, footerBottomPadding)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
             if layout.tracksMentionAndNeedsRoom, abs(listRoom.mentionFooter - h) >= 1 { listRoom.mentionFooter = h }
