@@ -32,6 +32,7 @@ type page struct {
 	Pos        map[string]int `json:"pos,omitempty"`   // list name -> offset; each list owns its position
 	From       *page          `json:"from,omitempty"`  // previous browsing layer for old clients
 	PartFilter string         `json:"pf,omitempty"`    // person-card part filter
+	Edit       bool           `json:"edit,omitempty"`  // entry detail: show the editor only after tapping Edit
 	Show       string         `json:"show,omitempty"`  // "reported": a card with its reported-only lines unfolded; rulebook filter, or "priority" on Review
 	Query      string         `json:"q,omitempty"`     // people tab or rulebook search query
 	FB         string         `json:"fb,omitempty"`    // transient in-memory feedback ID for managed rulebook or review batch actions
@@ -64,7 +65,7 @@ func tabsFor(graph bool) []wire.Tab {
 var statusLabel = map[string]string{
 	"candidate": "待确认", "active": "有效", "stale": "过时", "superseded": "被取代", "rejected": "已驳回", "merged": "已合并",
 	"habitual": "稳定习惯", "stable": "稳定", "shifting": "在变", "deleted": "已删", "seed": "种子（还没有证据）", "observed": "偶现", "recurring": "反复", "established": "固定", "dormant": "休眠",
-	"pending": "待确认", "later": "稍后", "accepted": "已合入", "auto": "自动合入", "expired": "已过期", "blocked": "等 hub 支持", "held": "被锁着", "undone": "已撤销",
+	"pending": "待确认", "later": "稍后", "accepted": "已合入", "auto": "自动合入", "expired": "已过期", "blocked": "暂时不能处理", "held": "受保护，未自动改", "undone": "已撤销",
 }
 
 var riskTone = map[string]string{"low": wire.TonePositive, "medium": wire.ToneCaution, "high": wire.ToneDanger}
@@ -236,9 +237,6 @@ func (a *app) listPage(t tr, s page) *wire.View {
 		if cfg := c.Config(); cfg.Shadow(st.Installed, time.Now()) {
 			head.Items = append(head.Items, secondary(fmt.Sprintf("影子期（前 %d 天）：只提议、不改知识库。点「对」「不对」帮它校准，各类提议的准确率够了再开自动合入。", cfg.ShadowDays)))
 		}
-		if p, ok := c.Live.Progress(); ok {
-			head.Items = append(head.Items, wire.Component{Type: wire.ComponentText, Text: progressText(p, time.Now()) + "。下面是上次整理完的结果，跑完会更新。", Tone: wire.ToneCaution})
-		}
 		a.mu.Lock()
 		if a.running != "" && !strings.HasPrefix(a.running, "daily") && !strings.HasPrefix(a.running, "weekly") {
 			head.Items = append(head.Items, secondary("正在运行："+a.running))
@@ -353,21 +351,21 @@ func (a *app) proposalPage(t tr, s page) *wire.View {
 	if p == nil {
 		return &wire.View{Title: "不见了", Sections: []wire.Section{{Items: []wire.Component{{Type: wire.ComponentEmpty, Title: "这条提议不见了"}}}}}
 	}
-	v := &wire.View{Title: p.ID}
+	v := &wire.View{Title: curate.ProposalKinds[p.Kind].Title}
 	title := short(p.Title, 1900)
 	if title == "" {
-		title = p.ID
+		title = curate.ProposalKinds[p.Kind].Title
 	}
 	info := []wire.Component{text(title)}
 	if p.Detail != "" {
 		info = append(info, secondary(short(p.Detail, 1900)))
 	}
-	info = append(info, secondary(short(fmt.Sprintf("风险：%s · 状态：%s · 改动：%s", p.Risk, statusLabel[p.Status], p.Target), 1900)))
+	info = append(info, secondary(statusLabel[p.Status]))
 	switch {
 	case p.Status == "held":
-		info = append(info, secondary(short(p.Needs+"。要改，请先在知识库里自己改那一处，或者把锁交还。", 1900)))
+		info = append(info, secondary(short("这一项和你或其他扩展改过的内容有冲突；先在知识库里处理那一处，再回来决定。", 1900)))
 	case p.Needs != "":
-		info = append(info, secondary(short("要等 hub 支持："+p.Needs+"。现在只列出来，不执行。", 1900)))
+		info = append(info, secondary(short("这一项要等助手服务的新版本才能处理，现在不用决定。", 1900)))
 	}
 	var ch curate.Change
 	_ = json.Unmarshal(p.Change, &ch)
@@ -644,12 +642,12 @@ var browsingActions = map[string]browsingAction{
 		*s = page{Tab: tabFacets, Facet: v["facet"]}
 		return "", true, nil
 	},
-	"facet:chart": func(_ *app, s *page, v map[string]string, _ tr) (string, bool, error) {
-		mode := chartModeCount
-		if v["chart_mode"] == chartModeShare {
-			mode = chartModeShare
+	"facet:state": func(_ *app, s *page, v map[string]string, _ tr) (string, bool, error) {
+		state := v["state"]
+		if state != "invalid" && state != "wrong" {
+			state = ""
 		}
-		*s = page{Tab: tabFacets, Class: mode}
+		s.Show, s.Pos = state, nil
 		return "", true, nil
 	},
 	"check": func(_ *app, s *page, v map[string]string, _ tr) (string, bool, error) {
@@ -657,6 +655,10 @@ var browsingActions = map[string]browsingAction{
 		return "", true, nil
 	},
 	"people:search": browseSearch, "entry:search": browseSearch, "card:search": browseSearch,
+	"entry:edit": func(_ *app, s *page, _ map[string]string, _ tr) (string, bool, error) {
+		s.Edit = true
+		return "", true, nil
+	},
 	"card:filter": func(_ *app, s *page, v map[string]string, _ tr) (string, bool, error) {
 		s.PartFilter, s.Pos = v["part"], nil
 		return "", true, nil
@@ -868,106 +870,24 @@ func (a *app) health(ctx context.Context, r *ext.UIRequest) (*wire.View, error) 
 	if a.c == nil {
 		return &wire.View{Title: "记忆体检", Sections: []wire.Section{{Items: []wire.Component{secondary("还没准备好")}}}}, nil
 	}
-	c := a.c
-	var owner wire.KBOwner
-	if c.Src != nil {
-		owner, _ = c.Src.Owner(ctx)
+	t := a.lang(r)
+	st, done := a.read()
+	defer done()
+	v := &wire.View{Title: t.s("记忆体检", "Memory health")}
+	v.Sections = append(v.Sections, wire.Section{Items: []wire.Component{secondary(a.curationStatus(t, st))}})
+	open := func(id, title string, page page) *wire.Action {
+		return ext.Open(id, "enkeep-memory", page, title)
 	}
-	var names []string
-	for _, n := range append(append([]string{owner.Name}, owner.Aliases...), c.Config().OwnerAliases...) {
-		if strings.TrimSpace(n) != "" {
-			names = append(names, n)
-		}
-	}
-	if len(names) == 0 {
-		names = []string{"还不知道：请在助手设置里填你的名字和别名"}
-	}
-	v := &wire.View{Title: "记忆体检"}
-	v.Sections = append(v.Sections, wire.Section{Title: "我是谁", Footer: "在助手设置里改你的别名；这里额外的写法在扩展设置的 owner_aliases。",
-		Items: []wire.Component{text(strings.Join(names, "、"))}})
-	cp := a.weeklyCheckpoint()
-	if a.backgroundPaused() {
-		items := []wire.Component{{
-			Type: wire.ComponentText,
-			Text: "pause_background 已开启：所有自动后台调度已暂停，在线记忆读取、页面浏览、手动标记与按需工具仍完全可用。",
-			Tone: wire.ToneCaution,
-		}}
-		if cp != nil {
-			items = append(items, secondary(fmt.Sprintf("已保留周级断点：%s · 阶段 %s（已完成 %d/%d 阶段，模型调用 %d 次），关闭暂停后将精确续跑。",
-				cp.Week, cp.Stage, cp.CompletedTopStages(), curate.WeeklyTotalStages, cp.ModelCalls)))
-		}
-		v.Sections = append(v.Sections, wire.Section{Title: "后台定时调度已暂停", Items: items})
-	}
-	// Never the store's lock here: a daily pass holds it for its whole run, and the hub gives up on a page after 20
-	// seconds (a 502). What the page shows is the snapshot taken when the state last settled, and the progress of the
-	// run in progress.
-	running := false
-	if p, ok := c.Live.Progress(); ok {
-		running = true
-		v.Sections = append(v.Sections, wire.Section{Title: "整理中", Footer: "下面是上次整理完的结果；这次跑完会更新。",
-			Items: []wire.Component{{Type: wire.ComponentText, Text: progressText(p, time.Now()), Tone: wire.ToneCaution}}})
-	}
-	if !running && !a.backgroundPaused() && cp != nil {
-		v.Sections = append(v.Sections, wire.Section{
-			Title:  "周级断点进度",
-			Footer: "检测到未完成的周级断点文件（weekly-checkpoint.json），下次周级任务将自动跳过已完成阶段与批次并精确续跑。",
-			Items: []wire.Component{{
-				Type: wire.ComponentText,
-				Text: fmt.Sprintf("周 %s · 阶段 %s（已完成 %d/%d 阶段，模型调用 %d 次，更新于 %s）",
-					cp.Week, cp.Stage, cp.CompletedTopStages(), curate.WeeklyTotalStages, cp.ModelCalls, cp.UpdatedAt),
-				Tone: wire.ToneCaution,
-			}},
-		})
-	}
-	if report := a.unfinishedCheckpointReport(); report.Count > 0 && report.Level != curate.UnfinishedCheckpointLevelOK {
-		tone := wire.ToneDanger
-		if report.Level == curate.UnfinishedCheckpointLevelWarn {
-			tone = wire.ToneCaution
-		}
-		v.Sections = append(v.Sections, wire.Section{
-			Title:  "Unfinished daily checkpoints",
-			Footer: "Unfinished checkpoints are never deleted by age-based cleanup. They resume oldest first when background work is allowed; explicit cleanup remains a user or operator decision.",
-			Items:  []wire.Component{{Type: wire.ComponentText, Text: report.Summary(), Tone: tone}},
-		})
-	}
-	v.Sections = append(v.Sections, runtimeHealthSection(a.runtimeHealth()))
-	snap := c.Live.Snapshot()
-	if snap != nil && snap.State != nil && snap.State.SourceClean != nil {
-		v.Sections = append(v.Sections, sourceCleanSection(snap.State.SourceClean))
-	}
-	if snap != nil && len(snap.FunnelToks) > 0 {
-		var rows [][]string
-		for _, k := range sortedKeys(snap.FunnelToks) {
-			rows = append(rows, []string{k, fmt.Sprint(snap.FunnelToks[k])})
-		}
-		v.Sections = append(v.Sections, wire.Section{Title: "分拣 " + snap.FunnelDay, Items: []wire.Component{{Type: wire.ComponentTable,
-			Columns: []wire.TableColumn{{Title: "结论"}, {Title: "约 token"}}, Rows: rows}}})
-	}
-	if snap != nil && snap.Daily != nil && len(snap.Daily.Refusals) > 0 {
-		v.Sections = append(v.Sections, refusalSections(snap.Daily)...)
-	}
-	if snap != nil && snap.State != nil {
-		if sec, ok := a.healthV05Section(snap.State); ok {
-			v.Sections = append(v.Sections, sec)
-		}
-	}
-	v.Sections = append(v.Sections, wire.Section{Items: []wire.Component{
-		button("现在跑一次日级（昨天）", "run-daily", ""), button("现在跑一次周级（上周）", "run-weekly", ""),
+	v.Sections = append(v.Sections, wire.Section{Title: t.s("可以做的事", "Things you can do"), Items: []wire.Component{
+		row(t.s("整理记录", "Run history"), t.s("查看每次整理的结果", "See what each run finished"), nil,
+			open("open:tab:reports", t.s("整理记录", "Run history"), page{Tab: tabReports})),
+		row(t.s("抽查记忆是否准确", "Check accuracy"), t.s("对照原话逐条看", "Compare memories with their sources"), nil,
+			open("open:tab:check", t.s("抽查记忆是否准确", "Check accuracy"), page{Tab: tabCheck})),
+		row(t.s("自动整理与使用范围", "Curation and scope"), t.s("整理开关、来源和私人信息范围", "Schedules, sources and private-data scope"), nil,
+			open("open:tab:switches", t.s("自动整理与使用范围", "Curation and scope"), page{Tab: tabSwitches})),
+		row(t.s("已删除的记忆", "Deleted memories"), t.s("搜索并恢复删掉的条目", "Find and restore deleted entries"), nil,
+			open("open:deleted", t.s("已删除的记忆", "Deleted memories"), page{Tab: tabFacets, Show: "deleted"})),
 	}})
-	a.mu.Lock()
-	trial, failed := a.lastTrial, a.lastErr
-	a.mu.Unlock()
-	items := []wire.Component{
-		{Type: wire.ComponentField, Name: "day", Label: "哪天", Kind: wire.FieldKindDate, Placeholder: "空着就是昨天"},
-		{Type: wire.ComponentButton, Title: "试跑这一天", Action: &wire.Action{ID: "trial-daily", Submit: true}},
-	}
-	if trial != "" {
-		items = append(items, secondary(trial))
-	}
-	if strings.HasPrefix(failed, "试跑") {
-		items = append(items, secondary(failed))
-	}
-	v.Sections = append(v.Sections, wire.Section{Title: "试跑", Footer: "用你给这个扩展选的模型跑一天的日级整理：不写知识库、不保存结果，报告留在扩展的数据目录 dryruns/。", Items: items})
 	return v, nil
 }
 

@@ -41,23 +41,23 @@ func (t tr) f(zh, en string, args ...any) string { return fmt.Sprintf(t.s(zh, en
 // code is the language code written into entries made from the page (the first-run answers).
 func (t tr) code() string { return map[bool]string{true: "en", false: "zh"}[t.en] }
 
-// facetLabel names a facet with its number (①…⑥, ⑤′).
+// facetLabel is the one display name for a facet on every phone page.
 func (t tr) facetLabel(f entry.Facet) string {
 	switch f {
 	case entry.Interaction:
-		return t.s("① 和 AI 的交互", "① Working with the AI")
+		return t.s("合作方式", "Working together")
 	case entry.Tools:
-		return t.s("② AI 和工具", "② The AI and its tools")
+		return t.s("工具使用", "Tools")
 	case entry.Judgement:
-		return t.s("③ 默认判断", "③ Default judgements")
+		return t.s("判断习惯", "Judgement")
 	case entry.Workflow:
-		return t.s("④ 处理方式", "④ Ways of handling things")
+		return t.s("处理方式", "Ways of working")
 	case entry.World:
-		return t.s("⑤ 人、项目和事实", "⑤ People, projects and facts")
+		return t.s("人和项目", "People and projects")
 	case entry.People:
-		return t.s("⑤′ 有来往的人", "⑤′ People you deal with")
+		return t.s("人物", "People")
 	case entry.Persona:
-		return t.s("⑥ 关于你", "⑥ About you")
+		return t.s("个人特征", "About you")
 	}
 	return string(f)
 }
@@ -120,7 +120,7 @@ func (t tr) statusLabel(s entry.Status) string {
 	case entry.Retired:
 		return t.s("废弃", "retired")
 	}
-	return string(s)
+	return t.s("其他状态", "Other status")
 }
 
 func (t tr) markLabel(m string) string {
@@ -171,9 +171,14 @@ func (t tr) sourceLabel(code, name string) string {
 		return t.s("已发消息溯源", "Sent messages provenance")
 	}
 	if name != "" {
-		return code + " " + name
+		return name
 	}
-	return code
+	for _, r := range code {
+		if r > 127 {
+			return code
+		}
+	}
+	return t.s("其他来源", "Other source")
 }
 
 // missingLabel says why a source is not there (entry.SourceStatus.Missing), in plain words.
@@ -182,7 +187,7 @@ func (t tr) missingLabel(st *entry.SourceStatus) string {
 	case "no_scope":
 		return t.s("没授权", "not granted")
 	case "waiting_hub":
-		return t.f("等 hub（%s）", "waiting for the hub (%s)", st.Waiting)
+		return t.s("暂时还不能自动读取，不影响已有内容", "not available automatically yet; existing content is unaffected")
 	case "offline":
 		return t.s("助手电脑离线", "the assistant's computer is offline")
 	case "not_connected":
@@ -195,9 +200,9 @@ func (t tr) missingLabel(st *entry.SourceStatus) string {
 		return t.s("读取出错", "could not be read")
 	}
 	if st.Waiting != "" {
-		return t.f("等 hub（%s）", "waiting for the hub (%s)", st.Waiting)
+		return t.s("暂时还不能自动读取，不影响已有内容", "not available automatically yet; existing content is unaffected")
 	}
-	return st.Missing
+	return t.s("暂时无法读取", "temporarily unavailable")
 }
 
 func (t tr) exitLabel(x string) string {
@@ -356,7 +361,7 @@ func (t tr) ledgerStatusLabel(st ledger.RuleStatus) string {
 	case ledger.StatusRetired:
 		return t.s("已停用", "Retired")
 	}
-	return string(st)
+	return t.s("其他状态", "Other status")
 }
 
 func (t tr) exitDispLabel(d string) string {
@@ -374,7 +379,7 @@ func (t tr) exitDispLabel(d string) string {
 	case entry.ExitDispExcluded:
 		return t.s("未进常驻", "Excluded")
 	}
-	return d
+	return t.s("其他状态", "Other status")
 }
 
 func (t tr) exitReasonLabel(r string) string {
@@ -439,7 +444,7 @@ func (t tr) exitReasonLabel(r string) string {
 	if r == "" {
 		return "—"
 	}
-	return r
+	return t.s("其他原因", "Other reason")
 }
 
 func (t tr) peopleDimLabel(dim string) string {

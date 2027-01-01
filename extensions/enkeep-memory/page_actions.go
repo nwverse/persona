@@ -588,6 +588,9 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 			return verb == curate.ActDelete || verb == curate.ActCatAdd || verb == curate.ActCatRemove, c.UserAct(id, verb, value)
 		})
 		if err == nil {
+			if verb == curate.ActEdit {
+				s.Edit = false
+			}
 			toast = map[string]string{curate.ActEdit: t.s("改好了：以后整理不会覆盖你的版本", "Saved: curation never overwrites your wording"),
 				curate.ActPin: t.s("钉住了", "Pinned"), curate.ActUnpin: t.s("取消钉住了", "Unpinned"),
 				curate.ActDelete:    t.s("删掉了，也撤出了出口；可以恢复", "Deleted and withdrawn from the exits; it can be restored"),

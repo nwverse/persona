@@ -232,13 +232,13 @@ func TestOverviewCardCountsEntries(t *testing.T) {
 			}
 		}
 	}
-	want := map[string]string{"建议先看": "1", "最近整理": "还没运行"}
+	want := map[string]string{"待确认": "1", "最近整理": "还没运行"}
 	for k, w := range want {
 		if got[k] != w {
 			t.Errorf("%s = %q, want %q (card %v)", k, got[k], w, got)
 		}
 	}
-	if len(labels) != 2 || labels[0] != "建议先看" || labels[1] != "最近整理" {
+	if len(labels) != 2 || labels[0] != "待确认" || labels[1] != "最近整理" {
 		t.Errorf("labels %v", labels)
 	}
 	// The host caps an overview card at two sections and twelve components.

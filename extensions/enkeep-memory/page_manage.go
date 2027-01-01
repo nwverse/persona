@@ -24,6 +24,7 @@ type manageTile struct {
 // was removed from the old start page.
 func (a *app) managePage(ctx context.Context, t tr, st *store.State) *wire.View {
 	v := &wire.View{Title: t.s("管理记忆", "Manage memory")}
+	v.Sections = append(v.Sections, wire.Section{Items: []wire.Component{secondary(a.curationStatus(t, st))}})
 	tiles := a.manageTiles(ctx, t, st)
 	grid := wire.Component{Type: wire.ComponentGrid, MaxColumns: 3, Tiles: make([]wire.Tile, 0, len(tiles))}
 	for _, x := range tiles {

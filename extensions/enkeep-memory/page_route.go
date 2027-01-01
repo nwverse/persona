@@ -140,12 +140,9 @@ func (a *app) v4List(ctx context.Context, t tr, state *page, uiVersion int) *wir
 	return v
 }
 
-// headItems: the run in progress, another task running, the last error.
+// headItems: another task running, the model wait and the last error.
 func (a *app) headItems(t tr, st *store.State) []wire.Component {
 	var out []wire.Component
-	if p, ok := a.c.Live.Progress(); ok {
-		out = append(out, toned(progressText(p, time.Now())+t.s("。下面是上次整理完的结果，跑完会更新。", ". Below is the last finished result; it updates when the run ends."), wire.ToneCaution))
-	}
 	if text, tone := a.pauseLine(t, st, time.Now()); text != "" {
 		out = append(out, toned(text, tone))
 	}
@@ -180,7 +177,7 @@ func (a *app) pauseLine(t tr, st *store.State, now time.Time) (string, string) {
 	}
 	why := cp.Reason
 	if why == "" {
-		why = t.s("hub 没有给出原因", "the hub gave no reason")
+		why = t.s("助手服务没有给出原因", "the assistant service gave no reason")
 	}
 	if cp.What == "assistant" {
 		// The assistant's computer was away: its conversations, one of the day's sources, could not be read.
@@ -190,8 +187,8 @@ func (a *app) pauseLine(t tr, st *store.State, now time.Time) (string, string) {
 	}
 	if cp.What == curate.WhatHeld {
 		// The hub held the model's connection (model_paused): a wait, not a failure.
-		return fmt.Sprintf(t.s("模型那边忙（hub 压闸：%s），%s 这一天先不算读完，%s 闸开后接着读。",
-			"The model's connection is busy (held by the hub: %s); %s is not counted as read yet and goes on at %s, when the hold lets go."),
+		return fmt.Sprintf(t.s("模型那边忙（服务暂时限流：%s），%s 这一天先不算读完，%s 闸开后接着读。",
+			"The model's connection is busy (temporarily limited by the service: %s); %s is not counted as read yet and goes on at %s, when the hold lets go."),
 			why, cp.Day, clock(cp.NextTry)), wire.ToneCaution
 	}
 	if cp.Fails < curate.PausedAfter {

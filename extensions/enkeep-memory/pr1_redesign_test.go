@@ -115,7 +115,7 @@ func TestPR1HomeStructureAndCopy(t *testing.T) {
 	if !titles["我的画像"] || !titles["助手规则"] {
 		t.Fatalf("home entry tiles = %v, want 我的画像 and 助手规则", titles)
 	}
-	for _, want := range []string{"助手如何理解我", "建议先看", "管理记忆", "近期回顾"} {
+	for _, want := range []string{"助手如何理解我", "待确认", "管理记忆", "近期回顾"} {
 		if !strings.Contains(zh, want) {
 			t.Errorf("home missing %q", want)
 		}
@@ -162,27 +162,13 @@ func TestPR1ManagePageEntries(t *testing.T) {
 	}
 }
 
-// The topics landing shows a stacked two-series bar chart in count mode plus exact-number
-// cards that independently navigate to each facet.
-func TestPR1TopicsChartAndCards(t *testing.T) {
+// The topics landing has no chart: exact-number cards independently navigate to each facet.
+func TestPR1TopicsCardsOnly(t *testing.T) {
 	a := v4App(t)
 	seed(a)
 	v, zh := render(t, a, page{Tab: tabFacets}, "zh-Hans")
-	chart := findChart(v)
-	if chart == nil {
-		t.Fatal("topics overview has no chart")
-	}
-	if chart.Kind != wire.ChartKindBar || !chart.Stacked {
-		t.Fatalf("chart must be a stacked bar, got kind=%s stacked=%v", chart.Kind, chart.Stacked)
-	}
-	if len(chart.Series) != 2 {
-		t.Fatalf("chart must have two series, got %d", len(chart.Series))
-	}
-	if chart.Series[0].Name != "已确定" || chart.Series[1].Name != "仍在观察" {
-		t.Fatalf("unexpected series names %q / %q", chart.Series[0].Name, chart.Series[1].Name)
-	}
-	if len(chart.Series[0].Points) != len(facetsShown) {
-		t.Fatalf("chart points = %d, want %d facets", len(chart.Series[0].Points), len(facetsShown))
+	if chart := findChart(v); chart != nil {
+		t.Fatalf("topics overview must not carry a chart: %+v", chart)
 	}
 	if !strings.Contains(zh, "按分类查看") {
 		t.Fatal("topics overview missing card section title")
@@ -195,46 +181,41 @@ func TestPR1TopicsChartAndCards(t *testing.T) {
 		if tile.Action == nil || tile.Action.Push == nil {
 			t.Errorf("facet card %q must navigate", tile.Title)
 		}
+		if strings.ContainsAny(tile.Title, "①②③④⑤⑥") {
+			t.Errorf("facet card %q carries a numeric prefix", tile.Title)
+		}
 	}
 }
 
-// Switching the chart to share mode stores the mode and renders percentages.
-func TestPR1ChartModeSwitch(t *testing.T) {
+// A facet card's number is exactly the unfiltered list total, including entries
+// that are no longer live and concrete child actions.
+func TestPR1FacetCardTotalMatchesList(t *testing.T) {
 	a := v4App(t)
 	a.c.St.S.Entries = map[string]*entry.Entry{
-		"one":   {ID: "one", Facet: entry.Interaction, Status: entry.Stable},
-		"two":   {ID: "two", Facet: entry.Interaction, Status: entry.Candidate},
-		"three": {ID: "three", Facet: entry.Interaction, Status: entry.Candidate},
-		"four":  {ID: "four", Facet: entry.Interaction, Status: entry.Candidate},
+		"one":     {ID: "one", Facet: entry.Interaction, Status: entry.Stable},
+		"two":     {ID: "two", Facet: entry.Interaction, Status: entry.Candidate},
+		"three":   {ID: "three", Facet: entry.Interaction, Status: entry.Candidate},
+		"four":    {ID: "four", Facet: entry.Interaction, Status: entry.Candidate},
+		"retired": {ID: "retired", Facet: entry.Interaction, Status: entry.Retired, ValidTo: "2026-12-01"},
+		"child":   {ID: "child", Facet: entry.Interaction, Grain: entry.Action, Parent: "one", Status: entry.Candidate},
 	}
-	_, next := act(t, a, page{Tab: tabFacets}, "facet:chart", map[string]string{"chart_mode": "share"}, "zh-Hans")
-	if next.Class != chartModeShare {
-		t.Fatalf("next.Class = %q, want share", next.Class)
-	}
-	v, _ := render(t, a, next, "zh-Hans")
-	chart := findChart(v)
-	if chart == nil || chart.Unit != "%" {
-		t.Fatalf("share chart must use percent unit, got %+v", chart)
-	}
-	if len(chart.Series) != 2 {
-		t.Fatalf("share series: %+v", chart.Series)
-	}
-	for i, series := range chart.Series {
-		if len(series.Points) != len(facetsShown) {
-			t.Fatalf("missing topics: %+v", series)
-		}
-		for j, point := range series.Points {
-			want := 0.0
-			if facetsShown[j] == entry.Interaction {
-				want = []float64{25, 75}[i]
-			}
-			if point.Value != want || point.Display != fmt.Sprintf("%.0f%%", want) {
-				t.Errorf("%s / %s = %+v, want %.0f%%", series.Name, point.Label, point, want)
-			}
+	v, topicsZH := render(t, a, page{Tab: tabFacets}, "zh-Hans")
+	cards := findGrid(v, 3)
+	var got string
+	for _, tile := range cards.Tiles {
+		if tile.Title == "合作方式" {
+			got = tile.Value
 		}
 	}
-	if got := chartMode("bogus"); got != chartModeCount {
-		t.Fatalf("chartMode(bogus) = %q, want count", got)
+	if got != "6" {
+		t.Fatalf("facet card value = %q, want 6", got)
+	}
+	if !strings.Contains(topicsZH, "另有 2 条") {
+		t.Fatalf("card does not explain the 2 entries outside established/learning: %s", topicsZH)
+	}
+	_, list := render(t, a, page{Tab: tabFacets, Facet: string(entry.Interaction)}, "zh-Hans")
+	if !strings.Contains(list, "全部记忆（6）") {
+		t.Fatalf("opened list does not show all 6 entries: %s", list)
 	}
 }
 
@@ -658,8 +639,8 @@ func TestPR1LegacyTopicsRoundTrip(t *testing.T) {
 				c.want(t, page{Tab: tabStart})
 				c.tap(t, "tab", map[string]string{"tab": tabFacets})
 				c.want(t, page{Tab: tabFacets})
-				if findChart(c.view) == nil {
-					t.Fatal("topic overview not restored")
+				if findGrid(c.view, 3) == nil {
+					t.Fatal("topic cards not restored")
 				}
 			}
 		})

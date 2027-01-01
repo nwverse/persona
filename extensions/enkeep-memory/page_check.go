@@ -167,7 +167,7 @@ func tally(t tr, marks []string) string {
 func checkChoices(t tr) []wire.Choice {
 	out := []wire.Choice{}
 	for _, k := range []string{"u1", "u2", "u3", "u4", "u5", "u6"} {
-		out = append(out, wire.Choice{Value: k, Title: strings.ToUpper(k) + " " + facetShort(uFacets[k])})
+		out = append(out, wire.Choice{Value: k, Title: t.facetLabel(uFacets[k])})
 	}
 	return append(out, wire.Choice{Value: "u7", Title: t.s("U7 画像卡", "U7 cards")}, wire.Choice{Value: "u8", Title: t.s("U8 谁说的", "U8 speakers")},
 		wire.Choice{Value: "f1", Title: t.s("F1 事实", "F1 facts")})
@@ -345,7 +345,7 @@ func (a *app) checkSpeakers(t tr, st *store.State, s page) []wire.Section {
 			who = t.s("你", "you")
 		}
 		if who == "" {
-			who = strings.TrimPrefix(c.Who, "person:")
+			who = personName(st, c.Who, t)
 		}
 		items = append(items, row("「"+short(c.Quote, 140)+"」", t.f("这句话是不是 %s 说的？ · %s", "Is this by %s? · %s", who, c.Day), nil, nil))
 		if p, ok := pj.Speakers[fmt.Sprintf("%s@%s#%d", c.Ref, c.Day, c.N)]; ok {

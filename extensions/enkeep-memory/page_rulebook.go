@@ -297,8 +297,8 @@ func (a *app) rulebooksHeroSection(ctx context.Context, t tr) wire.Section {
 	cat := a.loadRulebookCatalog(tctx)
 	return a.buildRulebooksEntrySection(t, cat,
 		t.s("托管规矩集", "Managed rulebooks"),
-		t.s("由 Hub 统一维护的通用规则集：有更新替代关系、行数和篇幅限制，只读取展示，与你的个人记忆分开保存。",
-			"Generic rule sets maintained by the Hub, with update chains, line and length limits, and read-only views; kept separate from your personal memory."),
+		t.s("由助手服务统一维护的通用规则集：有更新替代关系、行数和篇幅限制，只读取展示，与你的个人记忆分开保存。",
+			"Generic rule sets maintained by the assistant service, with update chains, line and length limits, and read-only views; kept separate from your personal memory."),
 		false,
 	)
 }
@@ -310,9 +310,9 @@ func (a *app) rulebooksLedgerEntrySection(ctx context.Context, t tr) wire.Sectio
 	defer cancel()
 	cat := a.loadRulebookCatalog(tctx)
 	return a.buildRulebooksEntrySection(t, cat,
-		t.s("托管规矩集（Hub 权威账本）", "Managed rulebooks (Hub ledger)"),
-		t.s("托管规矩集直接读写 Hub 权威账本，独立于下方本地自动归纳的规则账本，不会混入个人常驻记忆块。",
-			"Managed rulebooks read and write the Hub ledger directly, kept strictly separate from the local extracted rule ledger below and never mixed into personal standing memory."),
+		t.s("托管规矩集（助手服务的统一账本）", "Managed rulebooks (assistant service ledger)"),
+		t.s("托管规矩集直接读写 助手服务的统一账本，独立于下方本地自动归纳的规则账本，不会混入个人常驻记忆块。",
+			"Managed rulebooks read and write the assistant service ledger directly, kept strictly separate from the local extracted rule ledger below and never mixed into personal standing memory."),
 		true,
 	)
 }
@@ -324,13 +324,13 @@ func (a *app) buildRulebooksEntrySection(t tr, cat rulebookCatalog, title, foote
 		var badge *wire.Badge
 		switch cat.Degraded {
 		case "waiting_hub":
-			sub = t.s("等待 Hub 升级提供规矩集接口；点开查看兼容性说明", "Waiting for Hub rulebook RPC support; tap for compatibility details")
-			badge = &wire.Badge{Text: t.s("等 Hub 升级", "Waiting for Hub"), Tone: wire.ToneCaution}
+			sub = t.s("等待助手服务升级提供规矩集接口；点开查看兼容性说明", "Waiting for the assistant service rulebook RPC support; tap for compatibility details")
+			badge = &wire.Badge{Text: t.s("等 助手服务升级", "Waiting for the assistant service"), Tone: wire.ToneCaution}
 		case "no_scope":
 			sub = t.s("尚未授予账本访问权限；点开查看授权说明", "Ledger permission not granted yet; tap for details")
 			badge = &wire.Badge{Text: t.s("待授权", "Needs grant"), Tone: wire.ToneCaution}
 		case "unavailable":
-			sub = t.s("当前未连接 Hub 账本；连上 Hub 后可在此管理规矩集", "Hub ledger not connected; connect to Hub to manage rulebooks here")
+			sub = t.s("当前未连接助手服务账本；连上助手服务后可在此管理规矩集", "assistant service ledger not connected; connect to the assistant service to manage rulebooks here")
 			badge = &wire.Badge{Text: t.s("未连接", "Offline"), Tone: wire.ToneNeutral}
 		default:
 			sub = t.s("读取托管规矩集失败；点开查看详情或重试", "Could not load managed rulebooks; tap for details or retry")
@@ -349,7 +349,7 @@ func (a *app) buildRulebooksEntrySection(t tr, cat rulebookCatalog, title, foote
 			Items: []wire.Component{
 				row(
 					t.s("托管规矩集", "Managed rulebooks"),
-					t.s("Hub 尚未配置托管规矩集；在 Hub 设置中按需启用后即可在此查看与维护", "No managed rulebooks configured on the Hub yet; enable in Hub settings to browse and edit here"),
+					t.s("助手服务尚未配置托管规矩集；在助手服务设置中按需启用后即可在此查看与维护", "No managed rulebooks configured on the assistant service yet; enable in assistant service settings to browse and edit here"),
 					&wire.Badge{Text: t.s("0 个", "0 sets"), Tone: wire.ToneNeutral},
 					openList,
 				),
@@ -530,7 +530,7 @@ func (a *app) rulebooksPage(ctx context.Context, t tr, s page) *wire.View {
 					{
 						Type:   wire.ComponentEmpty,
 						Title:  t.s("尚未配置托管规矩集", "No managed rulebooks configured"),
-						Detail: t.s("在 Hub 设置（assistant.rulebooks）中注册一个或多个通用规矩集后，即可在这里查看预算水位、按分组浏览、新增或修订规矩，并预览只读渲染稿。", "Register one or more generic rulebooks in Hub settings (assistant.rulebooks) to track line/byte budgets, browse by group, create or revise rules, and preview read-only Markdown views here."),
+						Detail: t.s("在助手服务设置中注册一个或多个通用规矩集后，即可在这里查看预算水位、按分组浏览、新增或修订规矩，并预览只读渲染稿。", "Register one or more generic rulebooks in assistant service settings to track line/byte budgets, browse by group, create or revise rules, and preview read-only Markdown views here."),
 					},
 					button(t.s("刷新列表", "Refresh list"), "rb:refresh", ""),
 				},
@@ -769,7 +769,7 @@ func (a *app) rulebookDetailPage(ctx context.Context, t tr, s page, slug string)
 
 	addTitle := t.s("+ 新增规矩", "+ Add rule")
 	if degraded == "waiting_hub" {
-		addTitle = t.s("+ 新增规矩（待 Hub 升级）", "+ Add rule (waiting for Hub)")
+		addTitle = t.s("+ 新增规矩（待助手服务升级）", "+ Add rule (waiting for assistant service)")
 	} else if degraded == "no_scope" {
 		addTitle = t.s("+ 新增规矩（待授权）", "+ Add rule (needs grant)")
 	}
@@ -946,7 +946,7 @@ func rulebookActiveRow(t tr, slug string, e rulebook.EntryView, now time.Time, d
 	retireTitle := t.s("退役", "Retire")
 	retireConfirm := t.f("确认退役规矩「%s」并移入历史归档？", "Retire rule %q and move it to archived history?", short(e.Key, 40))
 	if degraded == "waiting_hub" {
-		retireConfirm = t.s("当前 Hub 尚未升级写接口，确认尝试提交退役？", "Hub write RPC is not available yet; try submitting retire anyway?")
+		retireConfirm = t.s("当前 助手服务尚未升级写接口，确认尝试提交退役？", "assistant service write RPC is not available yet; try submitting retire anyway?")
 	} else if degraded == "no_scope" {
 		retireConfirm = t.s("尚未授予写权限，确认尝试提交退役？", "Write permission is not granted yet; try submitting retire anyway?")
 	}
@@ -1063,13 +1063,13 @@ func (a *app) rulebookNewPage(ctx context.Context, t tr, s page, slug string) *w
 	formFields := buildRuleFormFields(t, cfg, nil, draft)
 	v.Sections = append(v.Sections, wire.Section{
 		Title:  t.s("规矩内容", "Rule details"),
-		Footer: t.s("保存后将直写 Hub 权威账本（by=user, source.ui=enkeep-memory），并自动失效本地短期缓存。", "Writes directly to the Hub ledger (by=user, source.ui=enkeep-memory) and invalidates the short in-memory cache."),
+		Footer: t.s("保存后将直写 助手服务的统一账本，并自动失效本地短期缓存。", "Writes directly to the assistant service ledger and invalidates the short in-memory cache."),
 		Items:  formFields,
 	})
 
 	btnTitle := t.s("保存新增规矩", "Save new rule")
 	if degraded == "waiting_hub" {
-		btnTitle = t.s("保存新增规矩（待 Hub 升级）", "Save new rule (waiting for Hub)")
+		btnTitle = t.s("保存新增规矩（待助手服务升级）", "Save new rule (waiting for assistant service)")
 	} else if degraded == "no_scope" {
 		btnTitle = t.s("保存新增规矩（待授权）", "Save new rule (needs grant)")
 	}
@@ -1230,9 +1230,9 @@ func (a *app) rulebookEntryPage(ctx context.Context, t tr, s page, slug, entryID
 		retireTitle := t.s("停用并移入历史", "Retire to history")
 		wrongTitle := t.s("标错撤回", "Withdraw as wrong")
 		if degraded == "waiting_hub" {
-			saveTitle += t.s(" · 待 Hub 升级", " (waiting for Hub)")
-			retireTitle += t.s(" · 待 Hub 升级", " (waiting for Hub)")
-			wrongTitle += t.s(" · 待 Hub 升级", " (waiting for Hub)")
+			saveTitle += t.s(" · 待助手服务升级", " (waiting for assistant service)")
+			retireTitle += t.s(" · 待助手服务升级", " (waiting for assistant service)")
+			wrongTitle += t.s(" · 待助手服务升级", " (waiting for assistant service)")
 		} else if degraded == "no_scope" {
 			saveTitle += t.s(" · 待授权", " (needs grant)")
 			retireTitle += t.s(" · 待授权", " (needs grant)")
@@ -1306,7 +1306,7 @@ func (a *app) rulebookEntryPage(ctx context.Context, t tr, s page, slug, entryID
 		}
 		restoreTitle := t.s("以此版本恢复为现行", "Restore this version as active")
 		if degraded == "waiting_hub" {
-			restoreTitle += t.s(" · 待 Hub 升级", " (waiting for Hub)")
+			restoreTitle += t.s(" · 待助手服务升级", " (waiting for assistant service)")
 		} else if degraded == "no_scope" {
 			restoreTitle += t.s(" · 待授权", " (needs grant)")
 		}
@@ -1469,7 +1469,7 @@ func (a *app) rulebookPreviewPage(ctx context.Context, t tr, s page, slug string
 	mdItems = append(mdItems, rulebookMarkdownChunks(t, bodyMD)...)
 	v.Sections = append(v.Sections, wire.Section{
 		Title:  t.s("确定性现行版 Markdown（只读）", "Deterministic active Markdown (read-only)"),
-		Footer: t.s("与 Hub 渲染器与只读物化文件共享同一确定性排版与 SHA-256 摘要。", "Matches the deterministic layout and SHA-256 digest used by Hub snapshots and read-only materialized views."),
+		Footer: t.s("与 助手服务渲染器与只读物化文件共享同一确定性排版与 SHA-256 摘要。", "Matches the deterministic layout and SHA-256 digest used by assistant service snapshots and read-only materialized views."),
 		Items:  mdItems,
 	})
 
@@ -1981,8 +1981,8 @@ func rbSuccessFeedback(slug string, res rulebook.UpsertResult) *rbFeedback {
 		fb.DetailEN = fmt.Sprintf("Revision %s (supersedes %s); budget %d/%d lines, %d/%d bytes.",
 			id, res.Supersedes, res.Budget.Lines, res.Budget.MaxLines, res.Budget.Bytes, res.Budget.MaxBytes)
 	default:
-		fb.TitleZH = "已新增规矩并同步 Hub 账本"
-		fb.TitleEN = "Rule created in Hub ledger"
+		fb.TitleZH = "已新增规矩并同步到统一账本"
+		fb.TitleEN = "Rule created in the shared ledger"
 		fb.DetailZH = fmt.Sprintf("新条目 %s（key=%s）；预算 %d/%d 行、%d/%d 字节。",
 			id, key, res.Budget.Lines, res.Budget.MaxLines, res.Budget.Bytes, res.Budget.MaxBytes)
 		fb.DetailEN = fmt.Sprintf("Entry %s (key=%s); budget %d/%d lines, %d/%d bytes.",
@@ -2066,24 +2066,24 @@ func rbFeedbackFromErr(slug, entryID string, err error, draft map[string]string)
 	case errors.Is(err, hubapi.ErrWaitingHub):
 		fb.Kind = "waiting_hub"
 		fb.Tone = wire.ToneCaution
-		fb.TitleZH = "等待 Hub 升级：写接口尚未就绪"
-		fb.TitleEN = "Waiting for Hub upgrade: write RPC unavailable"
-		fb.DetailZH = "当前 Hub 尚未提供 assistant.entries.write / withdraw 接口；读态视图仍可正常浏览，待 Hub 升级后即可直接写入。"
-		fb.DetailEN = "This Hub does not expose assistant.entries.write / withdraw yet; read views remain available until Hub is upgraded."
+		fb.TitleZH = "等待助手服务升级：写接口尚未就绪"
+		fb.TitleEN = "Waiting for the assistant service upgrade: write RPC unavailable"
+		fb.DetailZH = "当前助手服务尚未提供 the rulebook write interface 接口；读态视图仍可正常浏览，待助手服务升级后即可直接写入。"
+		fb.DetailEN = "This assistant service does not expose the rulebook write interface yet; read views remain available until the assistant service is upgraded."
 	case errors.Is(err, hubapi.ErrNoScope):
 		fb.Kind = "no_scope"
 		fb.Tone = wire.ToneCaution
-		fb.TitleZH = "等待授权：尚未授予 assistant.entries.write 权限"
-		fb.TitleEN = "Waiting for permission: assistant.entries.write not granted"
-		fb.DetailZH = "扩展当前未获得 assistant.entries.write 写权限；读态视图仍可正常浏览，待 Hub 授予该权限并更新清单后即可提交修改。"
-		fb.DetailEN = "The assistant.entries.write scope is not granted yet; read views remain available until the scope is granted."
+		fb.TitleZH = "等待授权：尚未授予规矩集写入权限"
+		fb.TitleEN = "Waiting for permission: rulebook write access not granted"
+		fb.DetailZH = "扩展当前未获得 规矩集写入权限；读态视图仍可正常浏览，待 助手服务授予该权限并更新清单后即可提交修改。"
+		fb.DetailEN = "Rulebook write access is not granted yet; read views remain available until the scope is granted."
 	case errors.Is(err, rulebook.ErrClientUnavailable):
 		fb.Kind = "waiting_hub"
 		fb.Tone = wire.ToneCaution
-		fb.TitleZH = "未连接 Hub 权威账本，暂无法写入"
-		fb.TitleEN = "Hub ledger client is not connected"
-		fb.DetailZH = "托管规矩集不写本地副本；请连上 Hub 后重试。"
-		fb.DetailEN = "Managed rulebooks never write local copies; connect to the Hub and retry."
+		fb.TitleZH = "未连接 助手服务的统一账本，暂无法写入"
+		fb.TitleEN = "assistant service ledger client is not connected"
+		fb.DetailZH = "托管规矩集不写本地副本；请连上助手服务后重试。"
+		fb.DetailEN = "Managed rulebooks never write local copies; connect to the assistant service and retry."
 	default:
 		fb.Kind = "error"
 		fb.Tone = wire.ToneDanger
@@ -2184,22 +2184,22 @@ func rbDegradedSection(t tr, degraded string, readOnlyFallback bool, err error) 
 	var title, body string
 	switch degraded {
 	case "waiting_hub":
-		title = t.s("等待 Hub 升级支持托管规矩集", "Waiting for Hub managed-rulebook RPC upgrade")
+		title = t.s("等待助手服务升级支持托管规矩集", "Waiting for the assistant service managed-rulebook RPC upgrade")
 		if readOnlyFallback {
-			body = t.s("当前 Hub 尚未提供 assistant.rulebooks.list / assistant.entries.write 接口，已自动降级为只读账本视图展示现有规矩；待 Hub 升级后可启用新增、编辑与退役。",
-				"This Hub does not yet expose assistant.rulebooks.list / assistant.entries.write. Showing discovered rules in read-only fallback mode; write actions require Hub upgrade.")
+			body = t.s("当前助手服务尚未提供 规矩集读取和写入接口，已自动降级为只读账本视图展示现有规矩；待助手服务升级后可启用新增、编辑与退役。",
+				"This assistant service does not yet expose rulebook read and write interfaces. Showing discovered rules in read-only fallback mode; write actions require assistant service upgrade.")
 		} else {
-			body = t.s("当前 Hub 尚未提供托管规矩集 RPC（assistant.rulebooks.list / assistant.entries.write）。请升级 Hub 后使用；其余 5 个主页面不受影响。",
-				"This Hub does not yet provide managed-rulebook RPCs (assistant.rulebooks.list / assistant.entries.write). Upgrade the Hub to enable this page; the other 5 main tabs are unaffected.")
+			body = t.s("当前助手服务尚未提供托管规矩集读写接口。请升级 助手服务 后使用；其余 5 个主页面不受影响。",
+				"This assistant service does not yet provide managed-rulebook read and write interfaces. Upgrade the assistant service to enable this page; the other 5 main tabs are unaffected.")
 		}
 	case "no_scope":
 		title = t.s("尚未授予账本访问或写权限", "Ledger scope not granted yet")
-		body = t.s("扩展需要 Hub 授予 assistant.entries.read（读）与 assistant.entries.write（写）权限后方可读写托管规矩集。授权前保持安全降级，不影响现有页面。",
-			"Managed rulebooks require Hub grants assistant.entries.read (read) and assistant.entries.write (write). Degrading gracefully until granted; existing pages remain unaffected.")
+		body = t.s("扩展需要 助手服务授予 读取和写入权限后方可读写托管规矩集。授权前保持安全降级，不影响现有页面。",
+			"Managed rulebooks require assistant service grants rulebook read and write access. Degrading gracefully until granted; existing pages remain unaffected.")
 	case "unavailable":
-		title = t.s("未连接到 Hub 权威账本", "Not connected to Hub ledger")
-		body = t.s("托管规矩集严格以 Hub 账本为唯一真相源（零本地副本）。当前处于离线或本地回放模式，连上 Hub 后自动恢复。",
-			"Managed rulebooks use the Hub ledger as the single source of truth (zero local copies). Currently offline or in local replay mode; reconnect to Hub to browse and edit.")
+		title = t.s("未连接到 助手服务的统一账本", "Not connected to assistant service ledger")
+		body = t.s("托管规矩集严格以 助手服务账本为唯一真相源（零本地副本）。当前处于离线或本地回放模式，连上助手服务后自动恢复。",
+			"Managed rulebooks use the assistant service ledger as the single source of truth (zero local copies). Currently offline or in local replay mode; reconnect to the assistant service to browse and edit.")
 	default:
 		title = t.s("暂时无法读取托管规矩集", "Managed rulebooks temporarily unavailable")
 		if err != nil {
@@ -2456,11 +2456,11 @@ func rbStatusLabel(t tr, status string) string {
 func rbErrSummary(t tr, err error) string {
 	switch rbDegraded(err) {
 	case "waiting_hub":
-		return t.s("等待 Hub 升级", "waiting for Hub")
+		return t.s("等待助手服务升级", "waiting for assistant service")
 	case "no_scope":
 		return t.s("等待授权", "permission needed")
 	case "unavailable":
-		return t.s("未连接 Hub", "hub offline")
+		return t.s("暂时连接不上助手服务", "assistant service unavailable")
 	default:
 		if err == nil {
 			return ""

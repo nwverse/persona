@@ -44,29 +44,31 @@ func TestPR2ReviewGroupsMixedStatuses(t *testing.T) {
 	if len(g.Priority) != 2 || len(g.Normal) != 2 || len(g.Later) != 1 || len(g.Record) != 3 {
 		t.Fatalf("groups = pri %d norm %d later %d record %d", len(g.Priority), len(g.Normal), len(g.Later), len(g.Record))
 	}
-	if len(g.All) != 8 {
-		t.Fatalf("all active = %d, want 8", len(g.All))
+	if len(g.All) != 5 {
+		t.Fatalf("decidable All = %d, want 5", len(g.All))
 	}
 	seen := map[string]int{}
 	for _, p := range g.All {
 		seen[p.ID]++
 	}
-	for _, id := range []string{"K-pri-kind", "K-pri-risk", "K-norm-1", "K-norm-2", "K-later-1", "K-blocked-1", "K-held-1", "K-auto-unack"} {
+	for _, id := range []string{"K-pri-kind", "K-pri-risk", "K-norm-1", "K-norm-2", "K-later-1"} {
 		if seen[id] != 1 {
 			t.Errorf("%s not exactly once in All", id)
 		}
 	}
-	if seen["K-auto-acked"] != 0 || seen["K-accepted"] != 0 || seen["K-expired"] != 0 {
-		t.Errorf("inactive proposals leaked into the queue: %v", seen)
+	for _, id := range []string{"K-blocked-1", "K-held-1", "K-auto-unack", "K-auto-acked", "K-accepted", "K-expired"} {
+		if seen[id] != 0 {
+			t.Errorf("record or inactive proposal leaked into All: %s", id)
+		}
 	}
-	// Home priority count and card use the same classification.
-	if got := len(a.proposalPriority(st)); got != 2 {
-		t.Fatalf("proposalPriority = %d, want 2", got)
+	// Home count and card use the same decidable classification.
+	if got := len(a.reviewGroupsClassify(st).All); got != 5 {
+		t.Fatalf("home review count = %d, want 5", got)
 	}
 	card := a.todayCard(trOf("zh-Hans", ""), st, 6)
 	raw, _ := json.Marshal(card)
-	if !strings.Contains(string(raw), `"value":"2"`) {
-		t.Fatalf("overview card must show priority 2: %s", raw)
+	if !strings.Contains(string(raw), `"value":"5"`) {
+		t.Fatalf("overview card must show the shared decidable total 5: %s", raw)
 	}
 }
 
