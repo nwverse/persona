@@ -76,6 +76,7 @@ const ANCHORED_CATEGORIES = {
     "relay-replies", "recent-task-chats", "next-suggestions", "dashboards", "main-auto-rotate", "auto-fresh-segment",
     "dispatch-tasks", "admission", "admission-gate", "start-requested", "workspace-preference", "workspace-cleanup-retention", "workspace-naming", "task-trust", "task-attention", "reply-wake-default", "task-workspace-moved", "task-workspace-enable", "agents", "wait-until", "inbox-todo-forward",
     "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
+    "supervision-frequency", "supervision-interval-minutes", "supervision-intensity",
     "supervision-digest", "supervision-batch-minutes", "supervision-todo-interval-minutes", "supervision-dedup-window-minutes",
     "delivery-gate",
     "accept-goal-landing-check", "accept-unlanded-followup", "handoff-requires-structure",

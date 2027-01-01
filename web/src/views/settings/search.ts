@@ -278,6 +278,8 @@ function buildSharedIndex(desktop: boolean): SearchGroup[] {
   ...([
     ["main_supervises", "main-supervises"],
     ["auto_supervision_mode", "auto-supervision-mode"],
+    ["follow_up_frequency", "supervision-frequency"],
+    ["follow_up_intensity", "supervision-intensity"],
     ["supervision_triage", "supervision-triage"],
     ["supervision_digest", "supervision-digest"],
     ["stale_todo_enabled", "stale-todo-enabled"],

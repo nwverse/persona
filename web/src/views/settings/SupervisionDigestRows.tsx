@@ -86,7 +86,7 @@ export function SupervisionDigestRows({
             stackOnNarrow
             anchor={field.replaceAll("_", "-")}
           >
-            <DigestMinutesField
+            <MinutesField
               value={info[field] ?? 0}
               disabled={disabled}
               label={label}
@@ -100,13 +100,16 @@ export function SupervisionDigestRows({
   );
 }
 
-function DigestMinutesField({
+/** A number of minutes up to a day, saved on Enter or when it loses the focus. */
+export function MinutesField({
   value,
+  min = 0,
   disabled,
   label,
   onCommit,
 }: {
   value: number;
+  min?: number;
   disabled?: boolean;
   label: string;
   onCommit: (value: number) => void;
@@ -120,14 +123,14 @@ function DigestMinutesField({
   const commit = () => {
     const next = Number(draft);
     setDraft(String(value));
-    if (draft.trim() === "" || !Number.isInteger(next) || next < 0 || next > MAX_DIGEST_MINUTES) return;
+    if (draft.trim() === "" || !Number.isInteger(next) || next < min || next > MAX_DIGEST_MINUTES) return;
     if (next !== value) onCommit(next);
   };
   return (
     <input
       type="number"
       inputMode="numeric"
-      min={0}
+      min={min}
       max={MAX_DIGEST_MINUTES}
       step={1}
       aria-label={label}

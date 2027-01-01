@@ -56,6 +56,7 @@ import { hasPromptSlim, isPromptSlimLocked, PromptSlimRows, promptSlimOf, type P
 import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow, type WorkspaceCleanupPolicyPatch } from "./WorkspaceCleanupRetention";
 import { ParkWatchAutoApprove } from "./ParkWatchAutoApprove";
 import { WatchStallSettings } from "./WatchStallSettings";
+import { SupervisionFollowUpRows, followUpAnswer, supportsSupervisionFollowUp, type SupervisionFollowUpPatch } from "./SupervisionFollowUpRows";
 import { SupervisionDigestRows, supportsSupervisionDigest, type SupervisionDigestPatch } from "./SupervisionDigestRows";
 
 const StandingAuthorizations = lazyPage(() => import("./StandingAuthorizations").then((m) => m.StandingAuthorizations));
@@ -170,6 +171,10 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
   /** Which automatic supervision messages are sent (#16417, docs/assistant/unified-entry.md): "all" (default),
    *  "outcomes" (results and decisions, no routine check-ins) or "off"; unset from a hub before it. */
   auto_supervision_mode?: string;
+  /** How often and how closely tasks are followed up (#52130, #52143); absent from a hub before them. */
+  supervision_frequency?: string;
+  supervision_interval_minutes?: number;
+  supervision_intensity?: string;
   supervision_triage?: boolean;
   /** Opt-in routine supervision digest (#24025); absent from a hub before it. */
   supervision_digest_enabled?: boolean;
@@ -260,6 +265,7 @@ const AGENT_CARD_SUPERVISION_SCOPES = ["main_only", "supervised", "all", "off"] 
 const LEGACY_AGENT_CARD_SUPERVISION_SCOPES = ["all", "off"] as const;
 const ADVANCED_AUTOMATION_ANCHORS = new Set([
   "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
+  "supervision-frequency", "supervision-interval-minutes", "supervision-intensity",
   "supervision-digest", "supervision-batch-minutes", "supervision-todo-interval-minutes", "supervision-dedup-window-minutes",
   "delivery-gate", "orchestration-policy", "claude-interactive", "cache-keepalive", "work-guide",
   "stale-todo-enabled", "stale-todo-after-minutes", "stale-todo-brief-after-minutes", "stale-todo-owner-after-minutes",
@@ -630,7 +636,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   };
 
   const [digestBusy, setDigestBusy] = useState(false);
-  const saveDigest = async (patch: SupervisionDigestPatch) => {
+  const saveDigest = async (patch: SupervisionDigestPatch | SupervisionFollowUpPatch, unconfirmed = "settings-assistantsettings.supervision_digest_unconfirmed") => {
     if (!info) return;
     const previous = Object.fromEntries(Object.keys(patch).map(key => [key, info[key as keyof AssistantState]]));
     setInfo((i) => i ? { ...i, ...patch } : i);
@@ -638,9 +644,9 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
     try {
       const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
       if (r.manager !== manager || Object.entries(patch).some(([key, value]) => r[key as keyof AssistantState] !== value)) {
-        throw new Error(t("settings-assistantsettings.supervision_digest_unconfirmed"));
+        throw new Error(t(unconfirmed));
       }
-      setInfo((i) => i ? { ...i, ...patch } : i);
+      setInfo((i) => i ? { ...i, ...followUpAnswer(r), ...patch } : i);
     } catch (e) {
       setInfo((i) => i ? { ...i, ...previous } : i);
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
@@ -1186,11 +1192,11 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
     (typeof info?.cache_keepalive_max === "number" && info.cache_keepalive_max !== CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_max);
   const workGuideCustomized = info?.work_guide === false;
   const hasAdvancedAutomation = typeof info?.main_supervises_own_tasks === "boolean" || supervisionMode !== undefined ||
-    typeof info?.supervision_triage === "boolean" || supportsSupervisionDigest(info) || typeof info?.stale_todo_enabled === "boolean" || typeof info?.direction_decisions_wait === "boolean" || typeof info?.delivery_gate === "string" ||
+    typeof info?.supervision_triage === "boolean" || supportsSupervisionDigest(info) || supportsSupervisionFollowUp(info) || typeof info?.stale_todo_enabled === "boolean" || typeof info?.direction_decisions_wait === "boolean" || typeof info?.delivery_gate === "string" ||
     typeof info?.orchestration_policy === "string" || hasPromptSlim(info) || typeof info?.claude_interactive === "boolean" ||
     cacheKeepaliveCustomized || workGuideCustomized;
   const advancedAutomationCustomized = info?.main_supervises_own_tasks === true ||
-    (supervisionMode !== undefined && supervisionMode !== "all") || info?.supervision_triage === true || info?.supervision_digest_enabled === true || info?.direction_decisions_wait === true ||
+    (supervisionMode !== undefined && supervisionMode !== "all") || info?.supervision_triage === true || info?.supervision_digest_enabled === true || (info?.supervision_interval_minutes ?? 0) > 0 || info?.supervision_intensity === "light" || info?.supervision_intensity === "close" || info?.direction_decisions_wait === true ||
     (typeof info?.delivery_gate === "string" && info.delivery_gate !== "merged") ||
     (typeof info?.orchestration_policy === "string" && info.orchestration_policy !== "guided") || info?.claude_interactive === true ||
     cacheKeepaliveCustomized || workGuideCustomized;
@@ -1532,6 +1538,12 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
                   <Switch on={info.main_supervises_own_tasks} onChange={(on) => void setAgents({ main_supervises_own_tasks: on })} disabled={agentsBusy} label={t("settings-assistantsettings.main_supervises")} />
                 </Row>
               )}
+              <SupervisionFollowUpRows
+                info={info}
+                disabled={info.manager !== manager || digestBusy}
+                messagesOff={supervisionMode === "off"}
+                onSave={(patch) => void saveDigest(patch, "settings-assistantsettings.follow_up_unconfirmed")}
+              />
               {supervisionMode !== undefined && (
                 <Row label={t("settings-assistantsettings.auto_supervision_mode")} hint={t("settings-assistantsettings.auto_supervision_mode_hint")} wrapHint stackOnNarrow anchor="auto-supervision-mode">
                   <select aria-label={t("settings-assistantsettings.auto_supervision_mode")} value={supervisionMode}

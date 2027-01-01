@@ -282,6 +282,7 @@ export function detectModifiedCategories(
     }
     if (assistant.main_tasks_quiet === false || assistant.idle_auto_rotate === true) modified.add("general");
     if (assistant.auto_supervision_mode && assistant.auto_supervision_mode !== "all") modified.add("automation");
+    if (Number(assistant.supervision_interval_minutes ?? 0) > 0 || assistant.supervision_intensity === "light" || assistant.supervision_intensity === "close") modified.add("automation");
     if (assistant.supervision_digest_enabled === true || assistant.direction_decisions_wait === true) modified.add("automation");
     if (assistant.stale_todo_enabled === false
       || assistant.stale_todo_after_minutes !== undefined && assistant.stale_todo_after_minutes !== 1440

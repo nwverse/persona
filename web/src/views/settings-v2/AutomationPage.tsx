@@ -78,6 +78,12 @@ import {
   type SupervisionDigestPatch,
   type SupervisionDigestState,
 } from "../settings/SupervisionDigestRows";
+import {
+  SupervisionFollowUpRows,
+  supportsSupervisionFollowUp,
+  type SupervisionFollowUpPatch,
+  type SupervisionFollowUpState,
+} from "../settings/SupervisionFollowUpRows";
 import { plainErrorText } from "./plain-error-text";
 
 /** A profile read may apply only while mounted, not aborted, and no /assistant mutation landed after it started. */
@@ -96,7 +102,7 @@ export function automationProfileReadAllowed(
 const InboxTwinSettings = lazyPage(() => import("../settings/InboxTwinSettings").then((m) => m.InboxTwinSettings));
 const WorkspaceNaming = lazyPage(() => import("../../ui/WorkspaceNaming").then((m) => m.WorkspaceNamingSettingsGroup));
 
-interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, TodosV2AttentionPrefs, SupervisionDigestState, PromptSlimInfo {
+interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, TodosV2AttentionPrefs, SupervisionDigestState, SupervisionFollowUpState, PromptSlimInfo {
   manager?: string;
   main_tasks_quiet?: boolean;
   main_background_folded?: boolean;
@@ -530,7 +536,7 @@ function AutomationPageInner({
     }
   };
 
-  const saveDigest = async (patch: SupervisionDigestPatch) => {
+  const saveDigest = async (patch: SupervisionDigestPatch | SupervisionFollowUpPatch, unconfirmed = "settings-assistantsettings.supervision_digest_unconfirmed") => {
     if (readOnly || busyField || !info) return;
     const snapshot = fence.snapshotAuthorities();
     const fields = Object.keys(patch);
@@ -544,7 +550,7 @@ function AutomationPageInner({
       const r = await scopedApi<AutomationProfile>("/assistant", { method: "PUT", json: patch });
       if (!fence.accepts(ticket)) return;
       if (r.manager !== ticket.manager || Object.entries(patch).some(([key, value]) => r[key as keyof AutomationProfile] !== value)) {
-        throw new Error(t("settings-assistantsettings.supervision_digest_unconfirmed"));
+        throw new Error(t(unconfirmed));
       }
       const accepted = fence.filterAuthoritativeFields(snapshot, Object.keys(r), ticket);
       fence.confirmFields(accepted);
@@ -684,6 +690,7 @@ function AutomationPageInner({
       || supervisionMode !== undefined
       || typeof info.supervision_triage === "boolean"
       || supportsSupervisionDigest(info)
+      || supportsSupervisionFollowUp(info)
       || typeof info.stale_todo_enabled === "boolean"
       || typeof info.direction_decisions_wait === "boolean"
       || typeof info.delivery_gate === "string"
@@ -1322,6 +1329,12 @@ function AutomationPageInner({
               />
             </Row>
           )}
+          <SupervisionFollowUpRows
+            info={info}
+            disabled={readOnly || busyField === "supervision_digest"}
+            messagesOff={supervisionMode === "off"}
+            onSave={(patch) => void saveDigest(patch, "settings-assistantsettings.follow_up_unconfirmed")}
+          />
           {supervisionMode !== undefined && (
             <Row
               anchor="auto-supervision-mode"
