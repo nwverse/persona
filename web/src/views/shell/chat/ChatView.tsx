@@ -1979,11 +1979,11 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   viewsDown.current = (block) => {
     const el = scroller.current;
     if (!el) return undefined;
-    const line = `seg:${block}`;
-    let top = virtualRef.current?.offsetOfLine(line);
+    const line = `seg:${block}`, key = viewsRowKey.current.get(block) ?? viewsRowKey.current.get(line) ?? line;
+    let top = virtualRef.current?.offsetOfLine(line) ?? virtualRef.current?.offsetOfLine(block);
     if (top === undefined) {
-      const key = (viewsRowKey.current.get(line) ?? line).replace(/["\\]/g, "\\$&");
-      const row = el.querySelector<HTMLElement>(`[data-flow-row="${key}"],[data-virtual-key="${key}"]`);
+      const escaped = key.replace(/["\\]/g, "\\$&");
+      const row = el.querySelector<HTMLElement>(`[data-flow-row="${escaped}"],[data-virtual-key="${escaped}"]`);
       if (row) top = (row.firstElementChild ?? row).getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop;
     }
     const height = el.clientHeight;
@@ -5799,6 +5799,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     }
   };
   const pushLineRow = (key: string, line: ChatLine, node: ReactNode, extra?: Partial<VirtualTranscriptRow>) => {
+    viewsRowKey.current.set(key, line.id);
     if (line.kind === "segment") {
       const identity = line.id;
       transcriptRows.push({
@@ -6728,7 +6729,6 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
               {earlier.host && <Suspense fallback={null}><EarlierStretches {...earlier.host} scroller={scrollEl} widthBucket={widthBucket} onRowSizeChange={onVirtualRowSize} holdRows={holdRows} /></Suspense>}
               <SessionAwaitingProvider mid={mid} sid={sid} steps={sessionSteps}>
                 {(() => {
-                  viewsRowKey.current.clear();
                   if (assistant) groupedAssistantLines.forEach((d) => {
                     if (d.kind === "chat") pushFailedRows(d.id, renderUndelivered);
                     if (d.kind === "background_group") {

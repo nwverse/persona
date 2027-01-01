@@ -27,6 +27,7 @@ vi.mock("../shell/chat/Composer", async (importOriginal) => ({ ...await importOr
 const transcript = vi.hoisted(() => ({
   items: [] as Item[],
   history: "h1" as string | undefined,
+  lastOptions: undefined as Record<string, unknown> | undefined,
   replaceEpoch: 0,
   reconcileEpoch: 0,
   pageEpoch: 0,
@@ -60,7 +61,11 @@ const transcriptSplitB = vi.hoisted(() => ({
   loadEarlier: (() => Promise.resolve(undefined)) as () => Promise<symbol | undefined>,
 }));
 vi.mock("./useTranscript", () => ({
-  useTranscript: (_mid: string, sid: string) => (sid === "blank-main-split-b" ? transcriptSplitB : transcript),
+  useTranscript: (_mid: string, sid: string, options?: Record<string, unknown>) => {
+    if (sid === "blank-main-split-b") return transcriptSplitB;
+    transcript.lastOptions = options;
+    return transcript;
+  },
 }));
 vi.mock("./NavRail", async (importOriginal) => ({
   ...await importOriginal<typeof import("./NavRail")>(),
@@ -165,6 +170,7 @@ beforeEach(() => {
     streaming: "",
     loadEarlier: vi.fn(() => Promise.resolve(undefined)),
   });
+  transcript.lastOptions = undefined;
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -249,6 +255,23 @@ describe("ChatView blank main timeline after a background-only history rewrite (
     renderChat();
     await flush();
     expect(loadEarlier).not.toHaveBeenCalled();
+  });
+
+  it("resolves a system wake notice row and its viewport unit through the ChatView callbacks", async () => {
+    const wakeItems: Item[] = [
+      { id: "wake#0", seq: 100, ts: "2026-12-07T08:00:00Z", role: "system", kind: "notice", wake: true, text: "Background task updated" },
+      { id: "wake-a#0", seq: 101, ts: "2026-12-07T08:00:10Z", role: "assistant", kind: "text", text: "The background check finished." },
+    ];
+    size = { scrollHeight: 2000, clientHeight: 800 };
+    top = 0;
+    Object.assign(transcript, { items: wakeItems, history: "h2", replaceEpoch: 1 });
+    renderChat();
+    await flush();
+    const viewsDown = transcript.lastOptions?.viewsDown as ((block: string) => number | undefined) | undefined;
+    expect(viewsDown).toBeTypeOf("function");
+    expect(typeof viewsDown!("wake#0")).toBe("number");
+    const viewport = transcript.lastOptions?.viewport as (() => { contentHeight: number; viewportHeight: number; viewUnit?: number }) | undefined;
+    expect(viewport?.().viewUnit).toBe(1400);
   });
 
   it("resets the automatic fill budget on a new under-filled history rewrite", async () => {

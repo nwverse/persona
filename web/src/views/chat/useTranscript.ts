@@ -31,6 +31,7 @@ import { archivedNow } from "../../lib/agent-archive-state";
 import { createItemCoalescer, type ItemCoalescer } from "../../lib/item-coalescer";
 
 import type { Carried } from "./carry-over";
+import type { FollowingViewport } from "../../lib/following-window";
 
 type ReconcileModule = typeof import("../../lib/transcript-reconcile");
 let cachedReconcile: ReconcileModule["reconcileHistoryTail"] | undefined;
@@ -433,8 +434,8 @@ export function useTranscript(mid: string, sid: string, opts: {
   reading?: () => readonly string[] | undefined;
   /** How far down the row named after a message's block is (`followingWindowStart`). */
   viewsDown?: (block: string) => number | undefined;
-  /** Rendered content and viewport heights for the live trim viewport-fill invariant. */
-  viewport?: () => { contentHeight: number; viewportHeight: number } | undefined;
+  /** Rendered content, viewport heights and viewsDown unit for the live trim viewport-fill invariant. */
+  viewport?: () => FollowingViewport | undefined;
 } = {}): Transcript {
   const { ephemeral } = opts;
   const request = ephemeral?.request ?? api;
@@ -1190,12 +1191,10 @@ export function useTranscript(mid: string, sid: string, opts: {
       if (!ready || !authoritative || partialPage || replacing.current || holed || expandedClear.current ||
           coming.current !== drawnRef.current || foldReads.current.size || pendingGapFill || gapTimer.current !== undefined) return undefined;
       const first = itemsRef.current[0], at = first ? latest.findIndex((row) => row.id === first.id) : -1;
-      if (at <= 0) return undefined;
-      const available = latest.slice(0, at);
-      if (available[at - 1].seq > before) return undefined;
+      if (at <= 0 || latest[at - 1].seq > before) return undefined;
       let from = Math.max(0, at - 128);
-      while (from > 0 && available[from].seq === available[from - 1].seq) from--;
-      const older = available.slice(from), page = Symbol();
+      while (from > 0 && latest[from].seq === latest[from - 1].seq) from--;
+      const older = latest.slice(from, at), page = Symbol();
       coalescer.current?.flush();
       trimAfterPush.current = false;
       landed.current = { before, rows: older };

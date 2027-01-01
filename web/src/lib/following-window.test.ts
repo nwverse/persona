@@ -101,6 +101,41 @@ describe("followingWindowStart viewport and turn boundaries", () => {
     expect(2000 * tail / rows.length).toBeGreaterThanOrEqual(1600);
   });
 
+  it("measures system wake-notice boundaries instead of failing closed on wake-only histories", () => {
+    const rows: Item[] = [];
+    for (let turn = 0; turn < 70; turn++) {
+      const seq = turn * 3 + 1;
+      rows.push(item(`wake-notice-${turn}`, seq, { role: "system", kind: "notice", wake: true }));
+      rows.push(item(`tool-${turn}`, seq + 1, { kind: "tool_use", tool_name: "Read" }));
+      rows.push(item(`reply-${turn}`, seq + 2));
+    }
+    const down: Record<string, number> = { "wake-notice-30": 1, "wake-notice-69": 3 };
+    const start = followingWindowStart(rows, emptyExpanded, (block) => down[block], {
+      contentHeight: 4200, viewportHeight: 800, viewUnit: 1400,
+    });
+    expect(start).toBe(90);
+    expect(rows[start].wake).toBe(true);
+    expect(rows[start].role).toBe("system");
+  });
+
+  it("skips cuts inside a large folded group and keeps the group start without quadratic scans", () => {
+    const rows: Item[] = [];
+    for (let i = 0; i < 70; i++) rows.push(item(`prefix-${i}`, i + 1));
+    for (let turn = 0; turn < 600; turn++) {
+      const seq = 100 + turn * 2;
+      rows.push(userInput(`fold-ask-${turn}`, seq));
+      rows.push(item(`fold-say-${turn}`, seq));
+    }
+    rows.push(userInput("newest", 2000));
+    const down: Record<string, number> = { newest: 2 };
+    for (let turn = 0; turn < 600; turn++) down[`fold-ask-${turn}`] = 1;
+    const start = followingWindowStart(rows, emptyExpanded, (block) => down[block], {
+      contentHeight: 4200, viewportHeight: 800, viewUnit: 1400,
+    });
+    expect(start).toBe(70);
+    expect(rows[start].id).toBe("fold-ask-0");
+  });
+
   it("rejects a compact folded tail whose measured height is below two viewport heights", () => {
     const rows: Item[] = [];
     for (let i = 0; i < 5; i++) rows.push(item(`tall-${i}`, i + 1));

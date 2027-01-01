@@ -64,7 +64,7 @@ export function followingWindowStart(
   const last = viewsDown ? 1 : Math.max(0, rows.length - fillFloor);
   for (let at = rows.length - 1; at >= last; at--) {
     if (!startsTurn(rows[at])) continue;
-    const from = lineStart(at), blocks = rows.slice(from, at + 1).filter(isUserInput);
+    const from = lineStart(at), blocks = rows.slice(from, at + 1).filter((row) => isUserInput(row) || row.wake === true);
     const down = viewsDown ? blocks.map((row) => viewsDown(row.id)).find((views) => views !== undefined) : undefined;
     boundaries.push({ at, from, down });
     at = from;
@@ -75,6 +75,12 @@ export function followingWindowStart(
     boundaries.forEach((boundary, index) => { boundary.down = -index; });
   }
   const minTail = hasLayout && !measured ? fillFloor : FOLLOWING_WINDOW_ITEMS / 2;
+  const olderDowns: (number | undefined)[] = [];
+  let nextOlderDown: number | undefined;
+  for (let index = boundaries.length - 1; index >= 0; index--) {
+    olderDowns[index] = nextOlderDown;
+    if (boundaries[index].down !== undefined) nextOlderDown = boundaries[index].down;
+  }
   let start = -1, newest: number | undefined;
   for (let index = 0; index < boundaries.length; index++) {
     const boundary = boundaries[index];
@@ -83,9 +89,9 @@ export function followingWindowStart(
     else if (down !== undefined && newest - down >= 1 && rows.length - boundary.at >= minTail) {
       if (measured) {
         const startTop = down * viewUnit;
-        const previous = boundaries.slice(index + 1).find((next) => next.down !== undefined);
+        const previousDown = olderDowns[index];
         // A cut inside one visual fold group (the previous measurable row shares or exceeds this offset) is unsafe.
-        if (previous && previous.down! * viewUnit >= startTop) continue;
+        if (previousDown !== undefined && previousDown * viewUnit >= startTop) continue;
         // Validate the retained tail with the real measured row offset, never a row-count height estimate.
         if (contentHeight - startTop < viewportHeight * FOLLOWING_KEEP_VIEWS) continue;
       }
