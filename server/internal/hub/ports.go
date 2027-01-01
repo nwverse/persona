@@ -224,7 +224,7 @@ func (h *Hub) bridgeStream(w http.ResponseWriter, r *http.Request, mux *streams.
 	case halfClose:
 		protocols = []string{portHalfCloseSubprotocol}
 	}
-	c, transportReadErr, err := acceptPortWebSocket(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, Subprotocols: protocols})
+	c, err := acceptPortWebSocket(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, Subprotocols: protocols})
 	if err != nil {
 		mux.Abort(id, err)
 		return
@@ -234,7 +234,7 @@ func (h *Hub) bridgeStream(w http.ResponseWriter, r *http.Request, mux *streams.
 	ctx, done := context.WithCancel(r.Context())
 	defer done()
 	if halfClose && strings.EqualFold(c.Subprotocol(), portHalfCloseSubprotocol) {
-		conn := newWSHalfCloseConn(ctx, c, done, func(err error) { mux.Abort(id, err) }, transportReadErr)
+		conn := newWSHalfCloseConn(ctx, c, done, func(err error) { mux.Abort(id, err) })
 		defer conn.wait()
 		defer conn.Close()
 		mux.StartHalfClose(id, conn, false)
@@ -251,59 +251,38 @@ func (h *Hub) bridgeStream(w http.ResponseWriter, r *http.Request, mux *streams.
 	}
 }
 
-type readTrackingConn struct {
+type eofAsUnexpectedConn struct {
 	net.Conn
-	readErr atomic.Pointer[error]
 }
 
-func (c *readTrackingConn) Read(p []byte) (int, error) {
+func (c *eofAsUnexpectedConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
-	if err != nil {
-		e := err
-		c.readErr.CompareAndSwap(nil, &e)
+	if errors.Is(err, io.EOF) {
+		return n, io.ErrUnexpectedEOF
 	}
 	return n, err
 }
 
-func (c *readTrackingConn) err() error {
-	if p := c.readErr.Load(); p != nil {
-		return *p
-	}
-	return nil
-}
-
-type readTrackingResponseWriter struct {
+type eofAsUnexpectedResponseWriter struct {
 	http.ResponseWriter
-	conn *readTrackingConn
 }
 
-func (w *readTrackingResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *eofAsUnexpectedResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-func (w *readTrackingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+func (w *eofAsUnexpectedResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	nc, brw, err := http.NewResponseController(w.ResponseWriter).Hijack()
 	if err != nil {
 		return nil, nil, err
 	}
-	tc := &readTrackingConn{Conn: nc}
-	w.conn = tc
-	return tc, brw, nil
+	return &eofAsUnexpectedConn{Conn: nc}, brw, nil
 }
 
-// acceptPortWebSocket upgrades the request and wraps the hijacked net.Conn so wsHalfCloseConn can
-// detect a truncated FIN=0 control fragment whose continuation hit transport EOF (which
-// coder/websocket's msgReader.Read otherwise folds into io.EOF).
-func acceptPortWebSocket(w http.ResponseWriter, r *http.Request, opts *websocket.AcceptOptions) (*websocket.Conn, func() error, error) {
-	rw := &readTrackingResponseWriter{ResponseWriter: w}
-	c, err := websocket.Accept(rw, r, opts)
-	if err != nil {
-		return nil, nil, err
-	}
-	return c, func() error {
-		if rw.conn == nil {
-			return nil
-		}
-		return rw.conn.err()
-	}, nil
+// acceptPortWebSocket upgrades the request and wraps the hijacked net.Conn so transport-level io.EOF
+// maps to io.ErrUnexpectedEOF. bufio.Reader still delivers every complete FIN=1 frame in byte order
+// (including when TLS returns (n>0, io.EOF) on the same Read), while a truncated FIN=0 fragment
+// missing its FIN=1 continuation hits io.ErrUnexpectedEOF instead of being folded into message io.EOF.
+func acceptPortWebSocket(w http.ResponseWriter, r *http.Request, opts *websocket.AcceptOptions) (*websocket.Conn, error) {
+	return websocket.Accept(&eofAsUnexpectedResponseWriter{ResponseWriter: w}, r, opts)
 }
 
 type wsWriteState uint8
@@ -325,13 +304,12 @@ const (
 // (which coder/websocket replies to automatically) and executes cancel() + CloseNow() BEFORE waiting on
 // watchDone on timeout or parent cancellation so even a blocked Close reply write is broken immediately.
 type wsHalfCloseConn struct {
-	c                *websocket.Conn
-	parent           context.Context
-	ctx              context.Context
-	cancel           context.CancelFunc
-	end              func()
-	onAbort          func(error)
-	transportReadErr func() error
+	c       *websocket.Conn
+	parent  context.Context
+	ctx     context.Context
+	cancel  context.CancelFunc
+	end     func()
+	onAbort func(error)
 
 	reader  io.Reader
 	writeMu sync.Mutex
@@ -347,20 +325,9 @@ type wsHalfCloseConn struct {
 	watchWG    sync.WaitGroup
 }
 
-func newWSHalfCloseConn(parent context.Context, c *websocket.Conn, end func(), onAbort func(error), transportReadErr ...func() error) *wsHalfCloseConn {
+func newWSHalfCloseConn(parent context.Context, c *websocket.Conn, end func(), onAbort func(error)) *wsHalfCloseConn {
 	ioCtx, cancel := context.WithCancel(parent)
-	var readErr func() error
-	if len(transportReadErr) > 0 {
-		readErr = transportReadErr[0]
-	}
-	return &wsHalfCloseConn{c: c, parent: parent, ctx: ioCtx, cancel: cancel, end: end, onAbort: onAbort, transportReadErr: readErr}
-}
-
-func (w *wsHalfCloseConn) transportErr() error {
-	if w.transportReadErr == nil {
-		return nil
-	}
-	return w.transportReadErr()
+	return &wsHalfCloseConn{c: c, parent: parent, ctx: ioCtx, cancel: cancel, end: end, onAbort: onAbort}
 }
 
 func (w *wsHalfCloseConn) Read(p []byte) (int, error) {
@@ -397,16 +364,6 @@ func (w *wsHalfCloseConn) Read(p []byte) (int, error) {
 				_ = w.c.CloseNow()
 				return 0, err
 			}
-			if terr := w.transportErr(); terr != nil {
-				// A FIN=0 control fragment containing {"t":"eof"} whose missing continuation hit underlying
-				// transport EOF must never be accepted as a graceful directional EOF.
-				w.mu.Lock()
-				w.violated = true
-				w.mu.Unlock()
-				w.cancel()
-				_ = w.c.CloseNow()
-				return 0, fmt.Errorf("truncated port control frame: %w", io.ErrUnexpectedEOF)
-			}
 			w.mu.Lock()
 			w.readEOF = true
 			var watchDone chan struct{}
@@ -433,15 +390,18 @@ func (w *wsHalfCloseConn) Read(p []byte) (int, error) {
 }
 
 func (w *wsHalfCloseConn) isBenignPostEOFErr(err error, localClosed bool, st wsWriteState) bool {
-	switch websocket.CloseStatus(err) {
-	case websocket.StatusNormalClosure, websocket.StatusGoingAway, websocket.StatusNoStatusRcvd:
-		return localClosed || st == wsWriteSent || st == wsWriteClosing
+	if status := websocket.CloseStatus(err); status != -1 {
+		switch status {
+		case websocket.StatusNormalClosure, websocket.StatusGoingAway, websocket.StatusNoStatusRcvd:
+			return localClosed || st == wsWriteSent || st == wsWriteClosing
+		default:
+			// Non-normal WebSocket close status (e.g. 1002 StatusProtocolError) is never benign,
+			// even if local Close() concurrently cancelled w.ctx after a stalled Close reply write.
+			return false
+		}
 	}
-	// Exempt only errors caused by our own Close()/cancel() teardown, never peer protocol errors.
-	if localClosed && (errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) || w.ctx.Err() != nil) {
-		return true
-	}
-	return false
+	// Exempt only errors directly caused by local Close()/cancel() teardown, never peer protocol errors.
+	return localClosed && (errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled))
 }
 
 func (w *wsHalfCloseConn) watchAfterEOF(watchDone chan struct{}) {

@@ -588,12 +588,20 @@ func TestPortHalfCloseViolationTeardownIsImmediate(t *testing.T) {
 			}
 			defer ws.CloseNow()
 
-			for _, f := range tc.frames {
+			for i, f := range tc.frames {
 				typ := websocket.MessageText
 				if f.kind == "binary" {
 					typ = websocket.MessageBinary
 				}
-				_ = ws.Write(ctx, typ, []byte(f.payload))
+				err := ws.Write(ctx, typ, []byte(f.payload))
+				if err != nil {
+					// A 128 KiB unread oversized frame can observe an early peer reset once the server
+					// aborts after reading the first 257 bytes; timeouts/cancellations or errors on small
+					// frames are always failures.
+					if len(f.payload) <= 64<<10 || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+						t.Fatalf("write frame %d (%s, %d bytes): %v", i, f.kind, len(f.payload), err)
+					}
+				}
 			}
 			if !tc.wantAbort {
 				// Read server's EOF control frame and complete normal closure.
@@ -694,7 +702,7 @@ func TestPortHalfClosePostEOFViolationRaceAndPartialPayload(t *testing.T) {
 				return
 			}
 			defer close(done)
-			c, transportErr, err := acceptPortWebSocket(w, r, &websocket.AcceptOptions{
+			c, err := acceptPortWebSocket(w, r, &websocket.AcceptOptions{
 				InsecureSkipVerify: true,
 				Subprotocols:       []string{portHalfCloseSubprotocol},
 			})
@@ -709,7 +717,7 @@ func TestPortHalfClosePostEOFViolationRaceAndPartialPayload(t *testing.T) {
 				case violatedCh <- abortErr:
 				default:
 				}
-			}, transportErr)
+			})
 			defer conn.wait()
 			defer conn.Close()
 
@@ -736,9 +744,14 @@ func TestPortHalfClosePostEOFViolationRaceAndPartialPayload(t *testing.T) {
 		}
 		defer ws.CloseNow()
 
-		// Send valid EOF followed immediately by a trailing violation frame instead of normal Close.
+		// Send valid EOF, wait for server's EOF so bidirectional EOF is established (and server
+		// is inside Close()'s gracefulCloseWait), then send a trailing violation frame instead of normal Close.
 		if err := ws.Write(ctx, websocket.MessageText, []byte(portHalfCloseEOFMessage)); err != nil {
 			t.Fatal(err)
+		}
+		typ, b, err := ws.Read(ctx)
+		if err != nil || typ != websocket.MessageText || string(b) != portHalfCloseEOFMessage {
+			t.Fatalf("expected server EOF before trailing violation, got (%v, %q, %v)", typ, b, err)
 		}
 		if err := ws.Write(ctx, websocket.MessageBinary, []byte("illegal-after-eof")); err != nil {
 			t.Fatalf("write trailing violation frame: %v", err)
@@ -760,20 +773,8 @@ func TestPortHalfClosePostEOFViolationRaceAndPartialPayload(t *testing.T) {
 		}
 		rctx, rcancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer rcancel()
-		var closeErr error
-		for {
-			typ, b, err := ws.Read(rctx)
-			if err != nil {
-				closeErr = err
-				break
-			}
-			// Server may have written its own {"t":"eof"} before observing the trailing violation.
-			if typ != websocket.MessageText || string(b) != portHalfCloseEOFMessage {
-				t.Fatalf("unexpected frame from server: (%v, %q)", typ, b)
-			}
-		}
-		if closeErr == nil || errors.Is(closeErr, context.DeadlineExceeded) || errors.Is(closeErr, context.Canceled) {
-			t.Fatalf("expected closed websocket after violation, got %v", closeErr)
+		if _, _, err := ws.Read(rctx); err == nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			t.Fatalf("expected closed websocket after violation, got %v", err)
 		}
 	})
 
@@ -1027,7 +1028,7 @@ func TestPortHalfCloseTruncatedFragmentedEOFAborts(t *testing.T) {
 			return
 		}
 		defer close(directDone)
-		c, transportErr, err := acceptPortWebSocket(w, r, &websocket.AcceptOptions{
+		c, err := acceptPortWebSocket(w, r, &websocket.AcceptOptions{
 			InsecureSkipVerify: true,
 			Subprotocols:       []string{portHalfCloseSubprotocol},
 		})
@@ -1036,7 +1037,7 @@ func TestPortHalfCloseTruncatedFragmentedEOFAborts(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
-		conn := newWSHalfCloseConn(ctx, c, cancel, nil, transportErr)
+		conn := newWSHalfCloseConn(ctx, c, cancel, nil)
 		defer conn.wait()
 		defer conn.Close()
 		_, directReadErr = conn.Read(make([]byte, 64))
@@ -1138,7 +1139,7 @@ func TestPortHalfCloseBlockedCloseReplyUnblockedByCloseNow(t *testing.T) {
 		}
 		defer close(closeDone)
 		rw := &blockingCloseReplyRW{ResponseWriter: w, enter: closeWriteEntered}
-		c, transportErr, err := acceptPortWebSocket(rw, r, &websocket.AcceptOptions{
+		c, err := acceptPortWebSocket(rw, r, &websocket.AcceptOptions{
 			InsecureSkipVerify: true,
 			Subprotocols:       []string{portHalfCloseSubprotocol},
 		})
@@ -1147,7 +1148,7 @@ func TestPortHalfCloseBlockedCloseReplyUnblockedByCloseNow(t *testing.T) {
 		}
 		ctx, done := context.WithCancel(parentCtx)
 		defer done()
-		conn := newWSHalfCloseConn(ctx, c, done, nil, transportErr)
+		conn := newWSHalfCloseConn(ctx, c, done, nil)
 		defer conn.wait()
 		defer conn.Close()
 
@@ -1220,7 +1221,7 @@ func TestPortHalfClosePostEOFProtocolErrorNotIgnored(t *testing.T) {
 			return
 		}
 		defer close(done)
-		c, transportErr, err := acceptPortWebSocket(w, r, &websocket.AcceptOptions{
+		c, err := acceptPortWebSocket(w, r, &websocket.AcceptOptions{
 			InsecureSkipVerify: true,
 			Subprotocols:       []string{portHalfCloseSubprotocol},
 		})
@@ -1234,7 +1235,7 @@ func TestPortHalfClosePostEOFProtocolErrorNotIgnored(t *testing.T) {
 			case abortCh <- abortErr:
 			default:
 			}
-		}, transportErr)
+		})
 		defer conn.wait()
 		defer conn.Close()
 
@@ -1286,5 +1287,265 @@ func TestPortHalfClosePostEOFProtocolErrorNotIgnored(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("handler did not finish")
+	}
+}
+
+// TestPortHalfClosePostEOFProtocolErrorWithBlockedCloseReplyNotExempted proves that when a peer sends
+// StatusProtocolError (1002) and watchAfterEOF's automatic Close reply stalls until Close() breaks it
+// via either the 250ms gracefulCloseWait timeout or parent context cancellation (calling cancel() +
+// CloseNow()), watchAfterEOF still sets conn.violated and reports the 1002 protocol error via onAbort
+// (never silently exempted by localClosed/w.ctx.Err()).
+func TestPortHalfClosePostEOFProtocolErrorWithBlockedCloseReplyNotExempted(t *testing.T) {
+	cases := []struct {
+		name         string
+		cancelParent bool
+	}{
+		{name: "250ms gracefulCloseWait timeout", cancelParent: false},
+		{name: "parent context cancellation", cancelParent: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			closeWriteEntered := make(chan struct{})
+			closeCalled := make(chan struct{})
+			done := make(chan struct{})
+			abortCh := make(chan error, 1)
+			var violated atomic.Bool
+			parentCtx, parentCancel := context.WithCancel(t.Context())
+			defer parentCancel()
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+					http.NotFound(w, r)
+					return
+				}
+				defer close(done)
+				rw := &blockingCloseReplyRW{ResponseWriter: w, enter: closeWriteEntered}
+				c, err := acceptPortWebSocket(rw, r, &websocket.AcceptOptions{
+					InsecureSkipVerify: true,
+					Subprotocols:       []string{portHalfCloseSubprotocol},
+				})
+				if err != nil {
+					return
+				}
+				ctx, cancel := context.WithCancel(parentCtx)
+				defer cancel()
+				conn := newWSHalfCloseConn(ctx, c, cancel, func(abortErr error) {
+					select {
+					case abortCh <- abortErr:
+					default:
+					}
+				})
+				defer func() {
+					conn.wait()
+					conn.mu.Lock()
+					violated.Store(conn.violated)
+					conn.mu.Unlock()
+				}()
+				defer conn.Close()
+
+				if _, err := conn.Read(make([]byte, 64)); !errors.Is(err, io.EOF) {
+					t.Errorf("expected io.EOF, got %v", err)
+					return
+				}
+				if err := conn.CloseWrite(); err != nil {
+					t.Errorf("CloseWrite: %v", err)
+					return
+				}
+				// Wait until watchAfterEOF is blocked inside writeClose(1002), then enter Close().
+				select {
+				case <-closeWriteEntered:
+				case <-time.After(2 * time.Second):
+					t.Error("timed out waiting for blocked 1002 Close reply write")
+					return
+				}
+				close(closeCalled)
+				_ = conn.Close()
+			}))
+			t.Cleanup(srv.Close)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), &websocket.DialOptions{
+				Subprotocols: []string{portHalfCloseSubprotocol, "binary"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ws.CloseNow()
+
+			if err := ws.Write(ctx, websocket.MessageText, []byte(portHalfCloseEOFMessage)); err != nil {
+				t.Fatal(err)
+			}
+			typ, b, err := ws.Read(ctx)
+			if err != nil || typ != websocket.MessageText || string(b) != portHalfCloseEOFMessage {
+				t.Fatalf("expected server EOF, got (%v, %q, %v)", typ, b, err)
+			}
+			go func() { _ = ws.Close(websocket.StatusProtocolError, "stalled reply protocol failure") }()
+
+			select {
+			case <-closeCalled:
+			case <-time.After(2 * time.Second):
+				t.Fatal("Close() after blocked 1002 Close reply write was never entered")
+			}
+			start := time.Now()
+			if tc.cancelParent {
+				parentCancel()
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("Close() blocked on stalled 1002 Close reply write")
+			}
+			if elapsed := time.Since(start); elapsed >= time.Second {
+				t.Fatalf("Close() took %v to unblock stalled 1002 Close reply write, want < 1s", elapsed)
+			}
+			select {
+			case err := <-abortCh:
+				if websocket.CloseStatus(err) != websocket.StatusProtocolError {
+					t.Fatalf("expected StatusProtocolError in abort callback, got %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("1002 StatusProtocolError was silently exempted when Close() broke stalled reply")
+			}
+			if !violated.Load() {
+				t.Fatal("expected conn.violated=true after post-EOF 1002 protocol error")
+			}
+		})
+	}
+}
+
+// sameReadEOFConn simulates Go's crypto/tls.(*Conn).Read returning (n>0, io.EOF) on a single Read
+// call (e.g. a WebSocket frame immediately followed by TLS close_notify).
+type sameReadEOFConn struct {
+	net.Conn
+	chunk []byte
+	sent  bool
+}
+
+func (c *sameReadEOFConn) Read(p []byte) (int, error) {
+	if !c.sent {
+		c.sent = true
+		n := copy(p, c.chunk)
+		return n, io.EOF
+	}
+	return 0, io.EOF
+}
+
+type sameReadEOFRW struct {
+	http.ResponseWriter
+	frame []byte
+}
+
+func (w *sameReadEOFRW) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *sameReadEOFRW) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	nc, brw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	return &sameReadEOFConn{Conn: nc, chunk: w.frame}, brw, nil
+}
+
+// TestPortHalfCloseSameReadEOFDeliverVsTruncated verifies that when the underlying hijacked conn
+// returns (n>0, io.EOF) on the same Read call (as Go crypto/tls does on close_notify):
+//   - a complete FIN=1 {"t":"eof"} control frame is accepted and delivers io.EOF cleanly;
+//   - a truncated FIN=0 {"t":"eof"} fragment missing its FIN=1 continuation aborts with io.ErrUnexpectedEOF.
+func TestPortHalfCloseSameReadEOFDeliverVsTruncated(t *testing.T) {
+	makeMaskedTextFrame := func(fin bool, payload string) []byte {
+		mask := [4]byte{0x12, 0x34, 0x56, 0x78}
+		b0 := byte(0x01) // opcode=Text
+		if fin {
+			b0 |= 0x80
+		}
+		frame := make([]byte, 2+4+len(payload))
+		frame[0] = b0
+		frame[1] = 0x80 | byte(len(payload))
+		copy(frame[2:6], mask[:])
+		for i := range len(payload) {
+			frame[6+i] = payload[i] ^ mask[i%4]
+		}
+		return frame
+	}
+
+	cases := []struct {
+		name    string
+		fin     bool
+		wantEOF bool
+	}{
+		{name: "complete FIN=1 eof with same-read io.EOF delivers io.EOF", fin: true, wantEOF: true},
+		{name: "truncated FIN=0 eof with same-read io.EOF aborts", fin: false, wantEOF: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := makeMaskedTextFrame(tc.fin, portHalfCloseEOFMessage)
+			var readErr error
+			done := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+					http.NotFound(w, r)
+					return
+				}
+				defer close(done)
+				rw := &sameReadEOFRW{ResponseWriter: w, frame: frame}
+				c, err := acceptPortWebSocket(rw, r, &websocket.AcceptOptions{
+					InsecureSkipVerify: true,
+					Subprotocols:       []string{portHalfCloseSubprotocol},
+				})
+				if err != nil {
+					readErr = err
+					return
+				}
+				ctx, cancel := context.WithCancel(r.Context())
+				defer cancel()
+				conn := newWSHalfCloseConn(ctx, c, cancel, nil)
+				defer conn.wait()
+				defer conn.Close()
+				_, readErr = conn.Read(make([]byte, 64))
+			}))
+			t.Cleanup(srv.Close)
+
+			raw, err := net.DialTimeout("tcp", strings.TrimPrefix(srv.URL, "http://"), 3*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			_ = raw.SetDeadline(time.Now().Add(5 * time.Second))
+			req := fmt.Sprintf("GET / HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: %s, binary\r\n\r\n",
+				strings.TrimPrefix(srv.URL, "http://"), portHalfCloseSubprotocol)
+			if _, err := io.WriteString(raw, req); err != nil {
+				t.Fatal(err)
+			}
+			br := bufio.NewReader(raw)
+			statusLine, err := br.ReadString('\n')
+			if err != nil || !strings.Contains(statusLine, "101") {
+				t.Fatalf("upgrade status %q, err=%v", statusLine, err)
+			}
+			for {
+				line, err := br.ReadString('\n')
+				if err != nil {
+					t.Fatal(err)
+				}
+				if line == "\r\n" {
+					break
+				}
+			}
+
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("handler did not complete")
+			}
+			if tc.wantEOF {
+				if !errors.Is(readErr, io.EOF) {
+					t.Fatalf("complete FIN=1 frame with same-read io.EOF must deliver io.EOF, got %v", readErr)
+				}
+			} else {
+				if readErr == nil || errors.Is(readErr, io.EOF) || !errors.Is(readErr, io.ErrUnexpectedEOF) {
+					t.Fatalf("truncated FIN=0 frame with same-read io.EOF must abort with io.ErrUnexpectedEOF, got %v", readErr)
+				}
+			}
+		})
 	}
 }
