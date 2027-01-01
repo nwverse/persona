@@ -274,6 +274,9 @@
   "errorNotFound": {
     "message": "The selected computer was not found, or this Persona server does not support site storage-state sync. Update the Persona server, then try again."
   },
+  "errorHubPermissionDenied": {
+    "message": "Allow access to your Persona server address to connect, then try again."
+  },
   "errorPermissionDenied": {
     "message": "Site access was not granted. Click again and allow access to this site to read its cookies and localStorage."
   },

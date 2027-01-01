@@ -60,6 +60,24 @@ test("deriveSite applies private suffixes, wildcards and exceptions like the Pub
   assert.equal(publicSuffixOf("a.b.ck"), "b.ck");
 });
 
+test("deriveSite refuses public suffixes that are easy to miss instead of widening scope", () => {
+  assert.deepEqual(deriveSite("com.ro"), { ok: false, error: "public_suffix" });
+  assert.equal(deriveSite("app.example.com.ro").site, "example.com.ro");
+  assert.equal(deriveSite("a.b.example.com.ro").site, "example.com.ro");
+  assert.deepEqual(deriveSite("x.futurecms.at"), { ok: false, error: "public_suffix" });
+  assert.deepEqual(deriveSite("ex.futurecms.at"), { ok: false, error: "public_suffix" });
+  assert.equal(deriveSite("a.x.futurecms.at").site, "a.x.futurecms.at");
+  assert.deepEqual(deriveSite("x.run.app"), { ok: false, error: "public_suffix" });
+  assert.deepEqual(deriveSite("mtls.run.app"), { ok: false, error: "public_suffix" });
+  assert.deepEqual(deriveSite("oci.customer-oci.com"), { ok: false, error: "public_suffix" });
+  assert.deepEqual(permissionOriginsForSite("com.ro"), []);
+  assert.deepEqual(permissionOriginsForSite("x.run.app"), []);
+  const derived = siteFromUrl("https://app.example.com.ro/inbox");
+  assert.equal(derived.ok, true);
+  assert.equal(derived.site, "example.com.ro");
+  assert.equal(derived.origin, "https://app.example.com.ro");
+});
+
 test("deriveSite accepts explicit loopback hosts and refuses everything else fail-closed", () => {
   assert.deepEqual(deriveSite("localhost"), { ok: true, site: "localhost", host: "localhost", loopback: true });
   assert.deepEqual(deriveSite("127.0.0.1"), { ok: true, site: "127.0.0.1", host: "127.0.0.1", loopback: true });

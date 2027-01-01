@@ -9,6 +9,7 @@ import {
   classifyHttpError,
   confirmBrowserLogin,
   deviceHeaders,
+  hubPermissionOrigins,
   listMachines,
   normalizeHubUrl,
   pollBrowserLogin,
@@ -59,6 +60,15 @@ test("deviceHeaders carries the full device bearer token and Hub client conventi
     "Accept-Language": "en",
   });
   assert.throws(() => deviceHeaders(""), (error) => error instanceof HubRequestError && error.kind === "auth");
+});
+
+test("hubPermissionOrigins targets only the Persona server origin", () => {
+  assert.deepEqual(hubPermissionOrigins("https://persona.example.com/"), ["https://persona.example.com/*"]);
+  assert.deepEqual(hubPermissionOrigins("https://persona.example.com/base/"), ["https://persona.example.com/*"]);
+  assert.deepEqual(hubPermissionOrigins("http://localhost:8080/"), ["http://localhost/*"]);
+  assert.deepEqual(hubPermissionOrigins("http://[::1]:8080/"), ["http://[::1]/*"]);
+  assert.deepEqual(hubPermissionOrigins("ftp://persona.example.com"), []);
+  assert.deepEqual(hubPermissionOrigins(""), []);
 });
 
 test("Browser QR sign-in calls use the existing Hub handshake shapes", async () => {

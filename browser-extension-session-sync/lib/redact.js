@@ -28,6 +28,7 @@ export const ERROR_KEYS = Object.freeze({
   not_found: "errorNotFound",
   permission_denied: "errorPermissionDenied",
   permission_missing: "errorPermissionDenied",
+  hub_permission_denied: "errorHubPermissionDenied",
   cookies_unavailable: "errorCookiesUnavailable",
   local_storage_unavailable: "errorLocalStorageUnavailable",
   origin_mismatch: "errorOriginMismatch",

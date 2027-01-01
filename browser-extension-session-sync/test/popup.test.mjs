@@ -86,11 +86,11 @@ async function flush() {
   }
 }
 
-function installPopup(t, { storage = {}, fetchReply = null, requestGrant = true, cookies = [], localStorageItems = [] } = {}) {
+function installPopup(t, { storage = {}, fetchReply = null, requestGrant = true, hubGranted = true, cookies = [], localStorageItems = [] } = {}) {
   const { elements, document } = buildDocument();
   const store = new Map(Object.entries(storage));
   const fetchCalls = [];
-  const permissionState = { origins: [], requests: [] };
+  const permissionState = { origins: hubGranted ? ["https://persona.example.com/*"] : [], requests: [] };
   const tabCalls = [];
   const cookieCalls = [];
   const scriptCalls = [];
@@ -197,6 +197,7 @@ const PAIRED = {
 
 test("popup starts on pairing with no preselected target and requests sign-in on click", async (t) => {
   const env = installPopup(t, {
+    hubGranted: false,
     fetchReply: async (url) => (url.endsWith("/api/v1/auth/browser-login/start")
       ? jsonResponse(200, { id: "req_1", secret: "challenge-secret-value", qr: {}, url: "persona://browser-login?request=req_1", expires_at: "2027-01-01T00:10:00Z" })
       : null),
@@ -211,6 +212,7 @@ test("popup starts on pairing with no preselected target and requests sign-in on
   env.elements.get("hub-url-input").value = "https://persona.example.com/";
   env.elements.get("connect-form").dispatch("submit");
   await flush();
+  assert.deepEqual(env.permissionState.requests[0], ["https://persona.example.com/*"], "the Hub origin is requested before the first Hub fetch");
   assert.equal(env.fetchCalls.length, 1);
   assert.equal(env.fetchCalls[0].url, "https://persona.example.com/api/v1/auth/browser-login/start");
   assert.equal(env.fetchCalls[0].init.method, "POST");
@@ -223,6 +225,39 @@ test("popup starts on pairing with no preselected target and requests sign-in on
   env.elements.get("open-web-auth-btn").dispatch("click");
   assert.equal(env.tabCalls.length, 1);
   assert.equal(env.tabCalls[0].url, "https://persona.example.com/#/authorize-browser?request=req_1");
+});
+
+test("denied Hub host permission blocks sign-in before any network request", async (t) => {
+  const env = installPopup(t, { hubGranted: false, requestGrant: false });
+  await import(`../popup.js?hubdenied=${t.name}`);
+  await flush();
+  env.elements.get("hub-url-input").value = "https://persona.example.com/";
+  env.elements.get("connect-form").dispatch("submit");
+  await flush();
+  assert.deepEqual(env.permissionState.requests, [["https://persona.example.com/*"]]);
+  assert.equal(env.fetchCalls.length, 0, "no Hub request is sent without Hub host permission");
+  assert.equal(env.elements.get("pairing-error").hidden, false);
+  assert.equal(env.elements.get("pairing-error").textContent, "Allow access to your Persona server address to connect, then try again.");
+  assert.equal(env.elements.get("pairing-progress").hidden, true);
+  assert.equal(env.intervals.length, 0);
+});
+
+test("a revoked Hub host permission blocks push and revoke with an actionable message", async (t) => {
+  const env = installPopup(t, { storage: PAIRED, cookies: [SECRET_COOKIE], localStorageItems: SECRET_STORAGE });
+  await import(`../popup.js?hubrevoked=${t.name}`);
+  await flush();
+  env.elements.get("machine-select").value = "box-1";
+  env.elements.get("machine-select").dispatch("change");
+  env.elements.get("profile-select").value = "remote_strict";
+  env.elements.get("profile-select").dispatch("change");
+  env.permissionState.origins = [];
+  env.elements.get("revoke-btn").dispatch("click");
+  await flush();
+  assert.equal(env.elements.get("action-error").hidden, false);
+  assert.equal(env.elements.get("action-error").textContent, "Allow access to your Persona server address to connect, then try again.");
+  assert.equal(env.fetchCalls.filter((call) => call.init.method === "DELETE").length, 0);
+  const text = allVisibleText(env.elements);
+  for (const secret of SECRETS) assert.equal(text.includes(secret), false, `hub permission error leaked ${secret}`);
 });
 
 test("main view has zero default selection and requires explicit target selection before actions", async (t) => {

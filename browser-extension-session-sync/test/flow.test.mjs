@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  checkHubPermission,
   clearPairing,
+  ensureHubPermission,
   ensureSitePermission,
   loadMachines,
   pushSite,
@@ -150,6 +152,39 @@ test("ensureSitePermission fails closed when the grant is denied or not persiste
   };
   assert.equal((await ensureSitePermission("example.com", { permissions: throwing })).error.kind, "permission_denied");
   assert.equal((await ensureSitePermission("co.uk", { permissions: fakePermissions() })).error.kind, "invalid_site");
+});
+
+test("ensureHubPermission requests the Hub origin and verifies the grant before any Hub call", async () => {
+  const permissions = fakePermissions({ granted: [] });
+  const result = await ensureHubPermission("https://persona.example.com/", { permissions });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.origins, ["https://persona.example.com/*"]);
+  assert.deepEqual(permissions.state.requests, [["https://persona.example.com/*"]]);
+
+  const already = fakePermissions({ granted: ["https://persona.example.com/*"] });
+  const reused = await ensureHubPermission("https://persona.example.com", { permissions: already });
+  assert.equal(reused.ok, true);
+  assert.deepEqual(already.state.requests, [], "an existing Hub grant does not prompt again");
+
+  const denied = fakePermissions({ requestResult: false });
+  assert.deepEqual(await ensureHubPermission("https://persona.example.com", { permissions: denied }), {
+    ok: false,
+    error: { kind: "hub_permission_denied", key: "errorHubPermissionDenied" },
+  });
+  const notPersisted = fakePermissions({ requestResult: true, grantOnRequest: false });
+  assert.equal((await ensureHubPermission("https://persona.example.com", { permissions: notPersisted })).error.kind, "hub_permission_denied");
+  const wrongHost = fakePermissions({ granted: [], getAllOrigins: ["https://other.example/*"] });
+  assert.equal((await ensureHubPermission("https://persona.example.com", { permissions: wrongHost })).error.kind, "hub_permission_denied");
+  assert.equal((await ensureHubPermission("ftp://persona.example.com", { permissions: fakePermissions() })).error.kind, "invalid_host");
+});
+
+test("checkHubPermission fails closed when a Hub grant is missing or revoked", async () => {
+  const missing = await checkHubPermission("https://persona.example.com", { permissions: fakePermissions({ granted: [] }) });
+  assert.deepEqual(missing, { ok: false, error: { kind: "hub_permission_denied", key: "errorHubPermissionDenied" } });
+  const covered = await checkHubPermission("https://persona.example.com", { permissions: fakePermissions({ granted: ["https://*/*"] }) });
+  assert.equal(covered.ok, true);
+  assert.equal((await checkHubPermission("https://persona.example.com", { permissions: fakePermissions({ granted: ["https://persona.example.com/*"] }) })).ok, true);
+  assert.equal((await checkHubPermission("https://persona.example.com", { permissions: fakePermissions({ granted: ["http://persona.example.com/*"] }) })).error.kind, "hub_permission_denied");
 });
 
 test("verifyGrantedOrigins requires both contains and a covering getAll result", async () => {

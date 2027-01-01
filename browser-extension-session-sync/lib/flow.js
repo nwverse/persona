@@ -11,6 +11,7 @@ import {
 } from "./collect.js";
 import {
   HubRequestError,
+  hubPermissionOrigins,
   listMachines,
   pushStorageState,
   revokeSite as hubRevokeSite,
@@ -87,6 +88,42 @@ export async function ensureSitePermission(site, { permissions }) {
   }
   if (!granted) return fail("permission_denied");
   return { ok: true, origins };
+}
+
+// ensureHubPermission requests the Persona server origin from the click gesture that starts sign-in
+// and verifies the returned grant. Extension pages fetch the Hub API cross-origin, so pairing cannot
+// start without this host permission.
+export async function ensureHubPermission(hubUrl, { permissions }) {
+  const origins = hubPermissionOrigins(hubUrl);
+  if (origins.length === 0) return fail("invalid_host");
+  let granted = false;
+  try {
+    const contained = await permissions.contains({ origins });
+    if (contained === true) granted = await verifyGrantedOrigins(origins, permissions);
+  } catch {
+    granted = false;
+  }
+  if (!granted) {
+    let requested = false;
+    try {
+      requested = await permissions.request({ origins });
+    } catch {
+      requested = false;
+    }
+    if (requested !== true) return fail("hub_permission_denied");
+    granted = await verifyGrantedOrigins(origins, permissions);
+  }
+  if (!granted) return fail("hub_permission_denied");
+  return { ok: true, origins };
+}
+
+// checkHubPermission verifies an existing Hub origin grant without prompting. Every Hub call after
+// pairing checks it so a revoked grant fails closed with an actionable message.
+export async function checkHubPermission(hubUrl, { permissions }) {
+  const origins = hubPermissionOrigins(hubUrl);
+  if (origins.length === 0) return fail("invalid_host");
+  const granted = await verifyGrantedOrigins(origins, permissions);
+  return granted ? { ok: true, origins } : fail("hub_permission_denied");
 }
 
 export async function readLocalStorage(tabId, expectedOrigin, { scripting }) {

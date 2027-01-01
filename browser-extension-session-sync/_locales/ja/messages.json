@@ -274,6 +274,9 @@
   "errorNotFound": {
     "message": "選択したコンピューターが見つからないか、この Persona サーバーはサイトのストレージ状態同期に対応していません。Persona サーバーを更新してから再試行してください。"
   },
+  "errorHubPermissionDenied": {
+    "message": "接続するには Persona サーバーのアドレスへのアクセスを許可してから再試行してください。"
+  },
   "errorPermissionDenied": {
     "message": "サイトへのアクセスが許可されませんでした。もう一度クリックし、このサイトへのアクセスを許可してください。"
   },

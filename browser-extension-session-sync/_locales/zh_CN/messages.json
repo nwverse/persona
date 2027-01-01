@@ -274,6 +274,9 @@
   "errorNotFound": {
     "message": "未找到所选计算机，或此 Persona 服务器不支持站点存储状态同步。请更新 Persona 服务器后重试。"
   },
+  "errorHubPermissionDenied": {
+    "message": "请允许访问你的 Persona 服务器地址以进行连接，然后重试。"
+  },
   "errorPermissionDenied": {
     "message": "未授予站点访问权限。请再次点击并允许访问此站点以读取其 Cookie 和 localStorage。"
   },

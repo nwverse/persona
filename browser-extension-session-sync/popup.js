@@ -4,7 +4,9 @@
 // console. The pending payload lives in this popup's memory only and is discarded on push or close.
 
 import {
+  checkHubPermission,
   clearPairing,
+  ensureHubPermission,
   ensureSitePermission,
   loadMachines,
   pushSite,
@@ -245,6 +247,12 @@ async function refreshMachines() {
   if (!state.pairing) return;
   state.machines = [];
   populateMachines();
+  const permission = await checkHubPermission(state.pairing.hubUrl, { permissions: chrome.permissions });
+  if (!permission.ok) {
+    showActionError(t(permission.error.key));
+    updateControls();
+    return;
+  }
   const response = await loadMachines({ hubUrl: state.pairing.hubUrl, token: state.pairing.token, fetchFn: fetch });
   if (!response.ok) {
     showActionError(t(response.error.key));
@@ -305,6 +313,14 @@ async function pollOnce() {
   state.polling = true;
   const challenge = state.challenge;
   try {
+    const permission = await checkHubPermission(challenge.hubUrl, { permissions: chrome.permissions });
+    if (!permission.ok) {
+      stopPolling();
+      state.challenge = null;
+      setHidden("pairing-progress", true);
+      showPairingError(t(permission.error.key));
+      return;
+    }
     const response = await pollBrowserLogin(challenge.hubUrl, { id: challenge.id, secret: challenge.secret }, { fetchFn: fetch });
     if (state.challenge !== challenge) return;
     if (response.state === "approved" && response.token && response.id) {
@@ -358,6 +374,11 @@ async function beginSignIn() {
   state.busy = true;
   updateControls();
   try {
+    const permission = await ensureHubPermission(hubUrl, { permissions: chrome.permissions });
+    if (!permission.ok) {
+      showPairingError(t(permission.error.key));
+      return;
+    }
     const challenge = await startBrowserLogin(hubUrl, { name: t("extName") }, { fetchFn: fetch });
     state.challenge = {
       hubUrl,
@@ -391,6 +412,11 @@ async function confirmSignIn() {
   updateControls();
   const challenge = state.challenge;
   try {
+    const permission = await checkHubPermission(challenge.hubUrl, { permissions: chrome.permissions });
+    if (!permission.ok) {
+      showPairingError(t(permission.error.key));
+      return;
+    }
     const issued = await confirmBrowserLogin(challenge.hubUrl, { id: challenge.id, secret: challenge.secret, number }, { fetchFn: fetch });
     if (state.challenge !== challenge) return;
     if (issued.state === "approved" && issued.token && issued.id) {
@@ -434,7 +460,10 @@ async function signOut() {
   updateControls();
   try {
     if (state.pairing) {
-      await revokeDeviceCredential(state.pairing.hubUrl, state.pairing.token, state.pairing.deviceId, { fetchFn: fetch });
+      const permission = await checkHubPermission(state.pairing.hubUrl, { permissions: chrome.permissions });
+      if (permission.ok) {
+        await revokeDeviceCredential(state.pairing.hubUrl, state.pairing.token, state.pairing.deviceId, { fetchFn: fetch });
+      }
     }
     await clearPairing(chrome.storage.local);
     state.pairing = null;
@@ -506,6 +535,11 @@ async function onPushClick() {
   setText("push-btn", t("pushingButton"));
   updateControls();
   try {
+    const permission = await checkHubPermission(state.pairing.hubUrl, { permissions: chrome.permissions });
+    if (!permission.ok) {
+      showActionError(t(permission.error.key));
+      return;
+    }
     const response = await pushSite({
       hubUrl: state.pairing.hubUrl,
       token: state.pairing.token,
@@ -551,6 +585,11 @@ async function onRevokeClick() {
   setText("revoke-btn", t("revokingButton"));
   updateControls();
   try {
+    const permission = await checkHubPermission(state.pairing.hubUrl, { permissions: chrome.permissions });
+    if (!permission.ok) {
+      showActionError(t(permission.error.key));
+      return;
+    }
     const response = await revokeSite({
       hubUrl: state.pairing.hubUrl,
       token: state.pairing.token,

@@ -23,8 +23,9 @@ open the popup and click an action.
 ## Pairing (own-device credential)
 
 1. Open the popup and enter your Persona server address (for example `https://persona.example.com`).
-2. Click **Start sign-in**. The extension starts the existing Browser QR sign-in handshake
-   (`POST /api/v1/auth/browser-login/start`, `/poll`, `/confirm`).
+2. Click **Start sign-in**. The extension first asks for host access to that Persona server origin so
+   the popup can call the Hub API, verifies the grant, then starts the existing Browser QR sign-in
+   handshake (`POST /api/v1/auth/browser-login/start`, `/poll`, `/confirm`).
 3. Click **Open Persona Web to approve** and approve the request from your signed-in Persona Web, or
    approve it from a signed-in Persona app. If the approving device shows a two-digit number, enter it
    in the popup and confirm.
@@ -69,8 +70,10 @@ and cache storage) in one atomic node call.
 ## Permissions and privacy
 
 - `manifest_version: 3` with `optional_host_permissions` only: `https://*/*` and `http://*/*`. There
-  is no `host_permissions` key and no `<all_urls>` pattern. A host permission is requested only for the
-  active tab's eTLD+1 after an explicit click, and is verified before every read.
+  is no `host_permissions` key and no `<all_urls>` pattern. A host permission is requested only for
+  (a) the Persona server origin when you click **Start sign-in** and (b) the active tab's eTLD+1 when
+  you click **Grant site access and review**. Each grant is verified with `chrome.permissions.contains`
+  and `chrome.permissions.getAll` before use, and every Hub call re-checks the Hub origin grant.
 - Permissions: `activeTab`, `cookies`, `scripting` and `storage`.
 - No background page or service worker, no content scripts, no web accessible resources, no telemetry.
 - Zero default selection: the target computer and profile selects start empty, and the confirmation
@@ -82,9 +85,10 @@ and cache storage) in one atomic node call.
 - Fail-closed site rules: only HTTPS registrable sites, or explicit loopback pages (`localhost`,
   `127.0.0.1`, `::1`, HTTP allowed), are accepted. Bare public suffixes, non-loopback IP addresses,
   malformed labels and non-HTTP(S) pages are refused before any permission request or read.
-- The extension bundles a compact subset of the Public Suffix List to derive eTLD+1. The Hub
-  re-validates every site, origin, cookie and quota with the full Public Suffix List
-  (`server/internal/browsercookies`), so an unknown suffix fails closed on the Hub.
+- The extension bundles the complete multi-label, wildcard and exception rules from the Public
+  Suffix List snapshot embedded in the Hub's publicsuffix library, so a host the Hub treats as a bare
+  public suffix is refused here instead of widening cookie collection. The Hub re-validates every
+  site, origin, cookie and quota with the same full Public Suffix List (`server/internal/browsercookies`).
 
 ## Limits and errors
 

@@ -39,6 +39,25 @@ export function normalizeHubUrl(raw) {
   return `${parsed.origin}${pathname}`;
 }
 
+// hubPermissionOrigins returns the match pattern for the Persona server origin itself. Extension
+// pages fetch the Hub API cross-origin, so the popup requests and verifies this host permission on
+// the explicit sign-in click before any Hub call. Match patterns ignore ports, so one pattern covers
+// every port of that host.
+export function hubPermissionOrigins(hubUrl) {
+  const base = normalizeHubUrl(hubUrl);
+  if (!base) return [];
+  let parsed;
+  try {
+    parsed = new URL(base);
+  } catch {
+    return [];
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return [];
+  const host = parsed.hostname.toLowerCase();
+  if (!host) return [];
+  return [`${parsed.protocol}//${host}/*`];
+}
+
 function requireHubBase(hubUrl) {
   const base = normalizeHubUrl(hubUrl);
   if (!base) throw new HubRequestError("invalid_host");
