@@ -58,7 +58,7 @@ func TestStatusUpdateRepairsInvalidTimes(t *testing.T) {
 
 func TestStatusUpdateFailureIsLogged(t *testing.T) {
 	ht := newHistoryTest(t, &fakeHistory{})
-	if err := os.Mkdir(historyStatusPath(ht.data), 0o700); err != nil {
+	if err := os.MkdirAll(historyStatusPath(ht.data), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	var logs []string
