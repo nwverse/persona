@@ -255,7 +255,8 @@ func Render(cfg assistantwire.RulebookConfig, entries []proto.AssistantEntry, no
 
 // GetRulebooks is assistant.rulebooks as saved, a JSON list.
 func (c *Component) GetRulebooks(ctx context.Context) (string, error) {
-	raw, err := json.Marshal(c.LoadRulebooks(ctx))
+	books := c.displayBookKeys(ctx, c.LoadRulebooks(ctx))
+	raw, err := json.Marshal(books)
 	return "now: " + string(raw) + "\n", err
 }
 
@@ -268,6 +269,10 @@ func (s *Component) SetRulebooks(ctx context.Context, raw json.RawMessage) (*Cha
 		return nil, i18n.Err("assistant-settings_tool.bad_rulebooks", i18n.Args{"err": err.Error()})
 	}
 	value, err := cleanRulebooks(in)
+	if err != nil {
+		return nil, i18n.Err("assistant-settings_tool.bad_rulebooks", i18n.Args{"err": err.Error()})
+	}
+	value, err = s.rewriteBookKeys(ctx, value)
 	if err != nil {
 		return nil, i18n.Err("assistant-settings_tool.bad_rulebooks", i18n.Args{"err": err.Error()})
 	}

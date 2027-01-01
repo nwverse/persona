@@ -76,23 +76,24 @@ type todoRow struct{ project, supervisor, direction string }
 // RecallMemory and JournalMemory record each entry by its id (JournalMemory with its extension), marked "and more"
 // when the entry carries any other field.
 type fakeHost struct {
-	query     RecallQuery
-	project   string
-	store     platform.Store
-	owner     string
-	guest     bool
-	guestErr  error
-	outward   bool
-	active    map[[2]string]string // the to-do active in a machine's conversation
-	todos     map[string]todoRow
-	leaders   map[string]bool
-	bound     map[string]string // a leader's bound project's slug
-	sessions  map[[2]string]proto.Session
-	page      proto.AssistantEntriesResult // what ListEntries answers
-	listErr   error
-	recall    func([]proto.AssistantEntry) []proto.AssistantEntry // RecallMemory; nil gives the page as it is
-	extension []proto.AssistantEntry                              // what RecallExtensionMemory answers
-	calls     []string
+	query        RecallQuery
+	project      string
+	store        platform.Store
+	owner        string
+	guest        bool
+	guestErr     error
+	outward      bool
+	active       map[[2]string]string // the to-do active in a machine's conversation
+	todos        map[string]todoRow
+	leaders      map[string]bool
+	bound        map[string]string // a leader's bound project's slug
+	sessions     map[[2]string]proto.Session
+	page         proto.AssistantEntriesResult // what ListEntries answers
+	listErr      error
+	recall       func([]proto.AssistantEntry) []proto.AssistantEntry // RecallMemory; nil gives the page as it is
+	extension    []proto.AssistantEntry                              // what RecallExtensionMemory answers
+	calls        []string
+	directionKey func(string) (string, error)
 }
 
 func (h *fakeHost) call(format string, args ...any) {
@@ -398,7 +399,10 @@ func TestACardDecisionTakesItsToDoProjectDirectionAndExpiry(t *testing.T) {
 			if !tc.noTodoInTheBookFor {
 				r.host.todos = map[string]todoRow{"todo-1": tc.todo}
 			}
-			projects, tags, expiresAt := r.c.cardDecisionScopeAndMeta(ctx, tc.ix)
+			projects, tags, expiresAt, scopeErr := r.c.cardDecisionScopeAndMeta(ctx, tc.ix)
+			if scopeErr != nil {
+				t.Fatal(scopeErr)
+			}
 			if !slices.Equal(projects, tc.projects) || !slices.Equal(tags, tc.tags) || !expiresAt.Equal(tc.expiresAt) {
 				t.Fatalf("got (%q, %q, %v), want (%q, %q, %v)", projects, tags, expiresAt, tc.projects, tc.tags, tc.expiresAt)
 			}

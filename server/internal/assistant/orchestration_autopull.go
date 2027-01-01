@@ -135,21 +135,34 @@ func (s *Service) autopullCanonMachine(machine string) string {
 func (s *Service) autopullNow() time.Time { return s.autopull.Now() }
 
 func (s *Service) recordAutopullReplenishTodoCreated(ctx context.Context, dirID, todoID string) {
-	s.autopull.RecordReplenishTodoCreated(ctx, s.store(), s.logf, dirID, todoID)
+	key, err := s.directionFixed(ctx, dirID)
+	if err != nil {
+		s.logf("autopull replenish created: direction identities unavailable: %v", err)
+		return
+	}
+	s.autopull.RecordReplenishTodoCreated(ctx, s.store(), s.logf, key, todoID)
 }
 
 func (s *Service) recordAutopullReplenishTodoDeleted(ctx context.Context, t Todo, now time.Time) {
-	var supervisor string
-	var supUpdated time.Time
-	if t.Supervision != nil {
-		supervisor = t.Supervision.Supervisor
-		supUpdated = t.Supervision.UpdatedAt
+	known := []string{t.DirectionID, t.Origin}
+	rawSupervisor := ""
+	var supervisionUpdatedAt time.Time
+	hasSupervision := t.Supervision != nil
+	if hasSupervision {
+		rawSupervisor = t.Supervision.Supervisor
+		supervisionUpdatedAt = t.Supervision.UpdatedAt
+		known = append(known, rawSupervisor)
 	}
-	ev := autopull.NewDeletedTodoEvent(
-		t.ID, t.Notes, t.DirectionID, supervisor, t.Origin,
+	ids, err := s.directionIdentities(ctx, known)
+	if err != nil {
+		s.logf("autopull replenish deleted: direction identities unavailable: %v", err)
+		return
+	}
+	ev := autopull.NewReplenishDeletedTodoEvent(
+		t.ID, t.Notes, t.DirectionID, rawSupervisor, t.Origin, hasSupervision,
 		t.DoneAt != nil && !t.Cancelled() && t.DoneBy != db.DoneByCancelled && t.StartError == "",
 		t.Cancelled() || t.CancelledAt != nil || t.DoneBy == db.DoneByCancelled || (t.Supervision != nil && t.Supervision.State == todobook.ReviewCancelled),
-		t.CancelledAt, t.DoneAt, supUpdated, t.UpdatedAt, t.CreatedAt,
+		t.CancelledAt, t.DoneAt, supervisionUpdatedAt, t.UpdatedAt, t.CreatedAt, ids.Fixed,
 	)
 	s.autopull.RecordReplenishTodoDeleted(ctx, s.store(), s.logf, ev, now)
 }
@@ -363,9 +376,20 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 	if !loaded {
 		return 0
 	}
+	// Resolve every bucket once. A failed identity read skips the whole tick: pruning or waking against raw
+	// conversation ids could delete another direction's cooldown or wake the wrong lead.
+	knownLeads := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		knownLeads = append(knownLeads, d.id)
+	}
+	identities, err := s.supervisors(ctx).Identities(ctx, knownLeads)
+	if err != nil {
+		s.logf("autopull tick skipped: direction identities unavailable: %v", err)
+		return 0
+	}
 	activeSet := make(map[string]bool, len(dirs))
 	for _, d := range dirs {
-		activeSet[d.id] = true
+		activeSet[identities.Fixed(d.id)] = true
 	}
 	s.autopull.PruneCooldowns(ctx, s.store(), s.logf, activeSet, now)
 	if len(dirs) == 0 {
@@ -411,11 +435,12 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 			break
 		}
 		dir := dirs[idx]
+		dirKey := identities.Fixed(dir.id)
 		if sweep.Woken() >= maxPerTick {
 			sweep.RecordSkip(dir.id, assistantwire.SelfCheckAutopullTickCap)
 			continue
 		}
-		if s.autopull.InCooldown(dir.id, now, cooldown) {
+		if s.autopull.InCooldown(dirKey, now, cooldown) {
 			sweep.RecordSkip(dir.id, assistantwire.SelfCheckAutopullCooldown)
 			continue
 		}
@@ -486,7 +511,7 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 				}
 				break
 			}
-			s.autopull.RecordWake(dir.id, now)
+			s.autopull.RecordWake(dirKey, now)
 			if err != nil && !errors.Is(err, errSupervisionRelayUnconfirmed) {
 				if inQuietHours && !supervisequeue.RelayInDoubt(err) {
 					s.clearAutopullQuietTurn(dir.machine, dir.id)
@@ -572,9 +597,9 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 			s.clearAutopullReplenishTurn(dir.machine, dir.id)
 			break
 		}
-		s.autopull.RecordWake(dir.id, now)
+		s.autopull.RecordWake(dirKey, now)
 		if err == nil || errors.Is(err, errSupervisionRelayUnconfirmed) || supervisequeue.RelayInDoubt(err) {
-			s.autopull.RecordReplenishWake(ctx, s.store(), s.logf, dir.id, now)
+			s.autopull.RecordReplenishWake(ctx, s.store(), s.logf, dirKey, now)
 		}
 		if err != nil && !errors.Is(err, errSupervisionRelayUnconfirmed) {
 			if !supervisequeue.RelayInDoubt(err) {

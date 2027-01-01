@@ -217,7 +217,7 @@ func (s *Service) taskDirectionAndProject(ctx context.Context, t *PlanTask) (dir
 		return "", ""
 	}
 	todos := make(map[string]Todo, 3)
-	return startdefaults.ResolveDirectionAndProject(
+	dirID, project = startdefaults.ResolveDirectionAndProject(
 		t.Project,
 		[]string{t.TodoID, t.ReuseTodo, t.Parent},
 		func(id string) (string, string, string, bool) {
@@ -254,6 +254,18 @@ func (s *Service) taskDirectionAndProject(ctx context.Context, t *PlanTask) (dir
 		},
 		func() string { return s.taskDirectionOf(ctx, t) },
 	)
+	// Match rules on the direction's stable id; an ordinary/main conversation stays its own id (KeyOrRaw), while an
+	// identity read failure disables direction matching for this start rather than guessing.
+	if dirID != "" {
+		key, err := s.directionFixed(ctx, dirID)
+		if err != nil {
+			s.logf("start defaults direction identities unavailable: %v", err)
+			dirID = ""
+		} else {
+			dirID = key
+		}
+	}
+	return
 }
 
 // taskStartFacts collects the task's immutable work facts for start-defaults matching and safety guardrails.

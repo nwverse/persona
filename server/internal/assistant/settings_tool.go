@@ -468,16 +468,27 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		s.supervisionPromptSetting(supervisionprompt.LeaderAcceptanceKey, getSet),
 		s.supervisionPromptSetting(supervisionprompt.AutoReviewFocusKey, getSet),
 		{Setting: settings.ManagerEntry(manualreview.Key, getSet),
-			get: func(ctx context.Context) (string, error) { return manualreview.Document(ctx, s.store()) },
+			get: func(ctx context.Context) (string, error) {
+				raw, err := manualreview.Document(ctx, s.store())
+				if err != nil {
+					return "", err
+				}
+				return displayReviewGate(ctx, s, raw), nil
+			},
 			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-				if _, err := manualreview.Parse(raw); err != nil {
+				saved, err := manualreview.RewriteKeys(ctx, raw, s.directionResolver(ctx))
+				if err != nil {
 					return nil, err
 				}
 				before, err := manualreview.Document(ctx, s.store())
 				if err != nil {
 					return nil, err
 				}
-				return &ownChange{preview: &settingChangePreview{before: before, after: string(raw)}, apply: func(ctx context.Context) (string, error) { return manualreview.Save(ctx, s.store(), raw) }}, nil
+				shownAfter, err := manualreview.DisplayDocument(ctx, saved, s.directionShown)
+				if err != nil {
+					return nil, err
+				}
+				return &ownChange{preview: &settingChangePreview{before: displayReviewGate(ctx, s, before), after: string(shownAfter)}, apply: func(ctx context.Context) (string, error) { return manualreview.Save(ctx, s.store(), saved) }}, nil
 			}},
 		{Setting: settings.ManagerEntry(maxReworkRoundsKey, getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.maxReworkRounds(ctx)), nil },
@@ -2859,7 +2870,13 @@ func (s *Service) rulebooks() *rulebooks.Component {
 		IsLeader: func(ctx context.Context, id string) bool {
 			return s.supervisionRoleOf(ctx, id).IsLeader()
 		},
-		DirectionProject:  s.rulebookDirectionProject,
+		DirectionProject: s.rulebookDirectionProject,
+		DirectionKey: func(ctx context.Context, id string) (string, error) {
+			return s.directionFixed(ctx, id)
+		},
+		DirectionLead: func(ctx context.Context, key string) (string, bool) {
+			return s.directionShown(ctx, key)
+		},
 		EntriesReadAccess: func(id string) (bool, bool) { return s.entries().ReadAccess(id) },
 		EntriesChanged:    s.rulebookEntriesChanged,
 	}).WithAdvisor(s.models(), s.directionLeadIDs, s.directionMachineNow, s.outwardReader)
@@ -2894,6 +2911,15 @@ func bookChange(c *rulebooks.Change, err error) (*ownChange, error) {
 func (s *Service) rulebookOwnerReader(ctx context.Context, machine string, session string) bool {
 	_, guest, err := s.guestOf(ctx, machine, session)
 	return err == nil && !guest && !isOutwardReader(ctx)
+}
+
+// displayReviewGate renders stored fixed direction keys as the current lead conversations for owner display.
+func displayReviewGate(ctx context.Context, s *Service, raw string) string {
+	shown, err := manualreview.DisplayDocument(ctx, json.RawMessage(raw), s.directionShown)
+	if err != nil {
+		return raw
+	}
+	return string(shown)
 }
 
 func (s *Service) rulebookDirectionProject(ctx context.Context, id string) (string, bool) {

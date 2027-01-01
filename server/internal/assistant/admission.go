@@ -138,6 +138,15 @@ func (s *Service) readAdmissionSettings(ctx context.Context) (AdmissionSettings,
 			return AdmissionSettings{}, err
 		}
 	}
+	// The stored map is keyed by stable ids; the in-memory cache and the public cap lookup use the lead conversations.
+	// Read the identities once for all entries. A failure returns an error so the last-good fallback is used.
+	if len(v.DirectionCapByDirection) > 0 {
+		ids, err := s.directionIdentities(ctx, slices.Collect(maps.Keys(v.DirectionCapByDirection)))
+		if err != nil {
+			return AdmissionSettings{}, err
+		}
+		v.DirectionCapByDirection = admissionline.DisplayDirectionCapKeys(maps.Clone(v.DirectionCapByDirection), ids.Shown)
+	}
 	b.mu.Lock()
 	if b.gen == gen {
 		cp := v
@@ -191,10 +200,11 @@ func (s *Service) admissionMachineFacts(ctx context.Context, machineID string) (
 	return osName, nodeTimezone, isHub
 }
 
-// directionCap resolves one start's direction line. The count is taken per supervising conversation, so the first and
-// exact match is DirectionCapByDirection keyed by that conversation id; the same map also accepts the direction's
-// displayed name for a hand-written setting. A task's knowledge-base project stays as the fallback the original gate
-// shipped with, then the global DirectionCap. Nil and zero mean unlimited; only a positive value imposes a limit.
+// directionCap resolves one start's direction line. The setting is keyed by the direction's stable id, so the
+// supervising conversation taskDirection reports is mapped through the seats first. The same map also accepts the
+// direction's displayed name for a hand-written setting. A task's knowledge-base project stays as the fallback the
+// original gate shipped with, then the global DirectionCap. Nil and zero mean unlimited; only a positive value imposes
+// a limit. The in-flight count keeps matching the supervising conversation (directionCountLocked).
 func (s *Service) directionCap(ctx context.Context, direction, project string, cfg AdmissionSettings) int {
 	name, _ := s.directionDisplayName(ctx, direction)
 	return admissionline.DirectionCap(cfg, direction, name, project)
@@ -977,7 +987,16 @@ func (s *Service) compareAdmissionSetting(ctx context.Context, expected int64, i
 		return false, errors.New("the store cannot compare settings")
 	}
 	in.Revision = expected + 1
-	saved, err := cas.CompareSetting(ctx, admissionSettingsKey, expected, in)
+	ids, err := s.directionIdentities(ctx, slices.Collect(maps.Keys(in.DirectionCapByDirection)))
+	if err != nil {
+		return false, err
+	}
+	stored := in
+	stored.DirectionCapByDirection, err = admissionline.RewriteDirectionCapKeys(maps.Clone(in.DirectionCapByDirection), ids.Fixed)
+	if err != nil {
+		return false, err
+	}
+	saved, err := cas.CompareSetting(ctx, admissionSettingsKey, expected, stored)
 	if err != nil {
 		return false, err
 	}

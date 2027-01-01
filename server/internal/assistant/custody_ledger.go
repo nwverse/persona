@@ -15,7 +15,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/manualreview"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/directionid"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome" // the package's tests declare an outcome
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -268,6 +270,39 @@ func (s *Service) supervisors(ctx context.Context) supervisionstore.Directory {
 		s.directionRolesChanged(ctx, slices.DeleteFunc(before, spaceOnly), slices.DeleteFunc(after, spaceOnly))
 		s.mcpChanges.Notify()
 	})
+}
+
+func (s *Service) directionIdentities(ctx context.Context, known []string) (supervisionstore.Identities, error) {
+	return s.supervisors(ctx).Identities(ctx, known)
+}
+
+// directionFixed fetches the seat mapping for one id and returns its stable key (raw when not a direction).
+func (s *Service) directionFixed(ctx context.Context, id string) (string, error) {
+	ids, err := s.directionIdentities(ctx, []string{id})
+	if err != nil {
+		return "", err
+	}
+	return ids.Fixed(id), nil
+}
+
+// directionShown fetches the seat mapping for one stored key and returns its display conversation.
+func (s *Service) directionShown(ctx context.Context, key string) (string, bool) {
+	ids, err := s.directionIdentities(ctx, []string{key})
+	if err != nil {
+		return "", false
+	}
+	return ids.Shown(key)
+}
+
+// directionResolver adapts the seat snapshot to the review gate's ID-returning resolver.
+func (s *Service) directionResolver(ctx context.Context) manualreview.DirectionResolver {
+	return func(c context.Context, id string) (directionid.ID, error) {
+		ids, err := s.directionIdentities(c, []string{id})
+		if err != nil {
+			return directionid.ID{}, err
+		}
+		return ids.Of(id), nil
+	}
 }
 
 func (s *Service) migrateSupervisors(ctx context.Context) {

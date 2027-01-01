@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -317,7 +318,16 @@ func (s *Service) directionDeleted(ctx context.Context) (map[[2]string]bool, err
 // (the write's limit, with the book as records has it and the computers as look has them).
 func (s *Service) directionHeld(ctx context.Context, rules directionRules, records map[string]directionFiling, direction string,
 	except [2]string, look *directionLook) (int, error) {
-	placed, err := s.directionPlacements(ctx, rules, records, func(d string) bool { return d == direction }, look)
+	records, err := s.directionRecordsForLeads(ctx, records)
+	if err != nil {
+		return 0, err
+	}
+	ids, err := s.directionIdentities(ctx, []string{direction})
+	if err != nil {
+		return 0, err
+	}
+	lead, _ := ids.Lead(directionidadapt.Restore(directionidadapt.Record{ID: direction}))
+	placed, err := s.directionPlacements(ctx, rules, records, func(d string) bool { return d == lead }, look)
 	if err != nil {
 		return 0, err
 	}

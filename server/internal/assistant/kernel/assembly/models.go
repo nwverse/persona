@@ -50,6 +50,8 @@ type modelsPorts struct {
 	DirectionLeads           func(ctx context.Context) []string
 	IsDirectionLead          func(ctx context.Context, sid string) bool
 	DirectionPinPick         func(ctx context.Context, machine, sid string) (models.ModelPick, bool)
+	DirectionKey             func(ctx context.Context, id string) (string, error)
+	DirectionLead            func(ctx context.Context, key string) (string, bool)
 	FollowAcrossAgents       func(ctx context.Context) bool
 	WorkflowBudgetController func() *workflowbudget.Controller
 	OnWorkflowBudgetResumed  func(ctx context.Context, wf assistantwire.WorkflowID)
@@ -88,6 +90,8 @@ func requireModelsPorts(base platform.Base, routes platform.Routes, sessions pla
 		portCheck{"FollowAcrossAgents", p.FollowAcrossAgents != nil},
 		portCheck{"IsDirectionLead", p.IsDirectionLead != nil},
 		portCheck{"DirectionLeads", p.DirectionLeads != nil},
+		portCheck{"DirectionKey", p.DirectionKey != nil},
+		portCheck{"DirectionLead", p.DirectionLead != nil},
 		portCheck{"DirectionPinPick", p.DirectionPinPick != nil},
 		portCheck{"WorkflowBudgetController", p.WorkflowBudgetController != nil},
 		portCheck{"OnWorkflowBudgetResumed", p.OnWorkflowBudgetResumed != nil},
@@ -233,6 +237,14 @@ func (h modelsHost) IsDirectionLead(ctx context.Context, sid string) bool {
 
 func (h modelsHost) DirectionPinPick(ctx context.Context, machine, sid string) (models.ModelPick, bool) {
 	return h.modelsPorts.DirectionPinPick(ctx, machine, sid)
+}
+
+func (h modelsHost) DirectionKey(ctx context.Context, id string) (string, error) {
+	return h.modelsPorts.DirectionKey(ctx, id)
+}
+
+func (h modelsHost) DirectionLead(ctx context.Context, key string) (string, bool) {
+	return h.modelsPorts.DirectionLead(ctx, key)
 }
 
 func (h modelsHost) FollowAcrossAgents(ctx context.Context) bool {

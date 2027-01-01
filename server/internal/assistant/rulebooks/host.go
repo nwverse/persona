@@ -54,6 +54,10 @@ type Host interface {
 	// DirectionProject is the project of the direction conversation id leads (conversation/direction), and whether
 	// that direction is open (it has not ended); "", false when there is none (2 uses).
 	DirectionProject(ctx context.Context, id string) (project string, open bool)
+	// DirectionKey maps a lead conversation or fixed id to the stable direction id leader roles store.
+	DirectionKey(ctx context.Context, id string) (string, error)
+	// DirectionLead maps a stored fixed direction id to its current lead conversation ("" when none).
+	DirectionLead(ctx context.Context, key string) (string, bool)
 	// EntriesReadAccess is the ledger API's ReadAccess: whether the extension's live grant reads the ledger (1 uses).
 	EntriesReadAccess(id string) (bool, bool)
 	// EntriesChanged tells the extensions that subscribed that a ledger entry changed (the hub's EntriesEvent); nil

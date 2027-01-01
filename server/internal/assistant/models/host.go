@@ -89,11 +89,14 @@ type DeviceLayer interface {
 	UsageGatewaySourceForURL(baseURL string) (string, bool)
 }
 
-// DirectionPort supplies direction-lead membership, lead enumeration, and compatibility-checked direction-pin picks.
+// DirectionPort supplies direction-lead membership, lead enumeration, stable-id mapping, and compatibility-checked
+// direction-pin picks.
 type DirectionPort interface {
 	IsDirectionLead(ctx context.Context, sid string) bool
 	DirectionLeads(ctx context.Context) []string
 	DirectionPinPick(ctx context.Context, machine, sid string) (ModelPick, bool)
+	DirectionKey(ctx context.Context, id string) (string, error)
+	DirectionLead(ctx context.Context, key string) (string, bool)
 }
 
 // ConversationPolicyPort supplies assistant-owned policy gates, conversation switch metadata, and pick-change

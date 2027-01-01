@@ -323,9 +323,9 @@ func MachineView(id, name, osName string, isHub bool, eff Effective, dedicated [
 	}
 }
 
-// DirectionCap resolves the direction line from the exact conversation id, the direction's
-// displayed name, the knowledge-base project and finally the global value. Empty ids/names skip
-// their map. Nil and zero mean unlimited.
+// DirectionCap resolves the direction line from the direction's stable id, the direction's displayed name, the
+// knowledge-base project and finally the global value. The root maps the supervising conversation to that id before
+// calling. Empty ids/names skip their map. Nil and zero mean unlimited.
 func DirectionCap(cfg assistantwire.AdmissionSettings, direction, directionName, project string) int {
 	if direction != "" {
 		if cap, ok := cfg.DirectionCapByDirection[direction]; ok && cap > 0 {
@@ -344,6 +344,42 @@ func DirectionCap(cfg assistantwire.AdmissionSettings, direction, directionName,
 		return *cfg.DirectionCap
 	}
 	return DefaultDirectionCap
+}
+
+// RewriteDirectionCapKeys maps the id-or-name keys of a direction cap map to stable ids via resolve. resolve is the
+// pure Identities.Fixed mapping (non-direction keys are returned unchanged). Duplicate final keys are rejected.
+func RewriteDirectionCapKeys(m map[string]int, resolve func(string) string) (map[string]int, error) {
+	if len(m) == 0 {
+		return m, nil
+	}
+	out := make(map[string]int, len(m))
+	for key, cap := range m {
+		final := resolve(key)
+		if final == "" {
+			final = key
+		}
+		if _, dup := out[final]; dup {
+			return nil, fmt.Errorf("direction_cap_by_direction entry %q duplicates another direction after identity mapping", final)
+		}
+		out[final] = cap
+	}
+	return out, nil
+}
+
+// DisplayDirectionCapKeys renders stored fixed ids as their current lead conversation; keys without a lead (names or
+// stale ids) are kept verbatim.
+func DisplayDirectionCapKeys(m map[string]int, lead func(string) (string, bool)) map[string]int {
+	if len(m) == 0 {
+		return m
+	}
+	out := make(map[string]int, len(m))
+	for key, cap := range m {
+		if conversation, ok := lead(key); ok && conversation != "" {
+			key = conversation
+		}
+		out[key] = cap
+	}
+	return out
 }
 
 // ValidateDynamic validates the dynamic-slot, spill and repository-path additions. Empty values

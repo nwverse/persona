@@ -223,42 +223,6 @@ func TestLedgerCardDecisionsAttachTaskProjectDirectionScopeAndTTL(t *testing.T) 
 	}
 }
 
-func TestCardDecisionScopeAndMetaUnit(t *testing.T) {
-	ctx := context.Background()
-	s, _ := notesEnv(t)
-	createdAt := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
-	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
-
-	s.todos.mu.Lock()
-	if s.todos.todos == nil {
-		s.todos.todos = map[string]*Todo{}
-	}
-	s.todos.todos["todo_weather"] = &Todo{ID: "todo_weather", Title: "Ship weather", Supervision: &Supervision{Supervisor: "conv_lead"}}
-	s.todos.todos["todo_noproj"] = &Todo{ID: "todo_noproj", Title: "Main chore", Supervision: &Supervision{Supervisor: "conv1"}}
-	s.todos.mu.Unlock()
-
-	for _, c := range []struct {
-		ix             proto.Interaction
-		projects, tags []string
-	}{
-		// A main-chat card bound to a leader's todo inherits that leader's project, todo tag, direction tag, and 14d TTL.
-		{proto.Interaction{ID: "ix-1", MachineID: "server", SessionID: "conv1", TodoID: wireids.TodoID("todo_weather")},
-			[]string{"天气-app"}, []string{"todo:todo_weather", "direction:conv_lead"}},
-		// A main-chat card for a project-less main task still carries todo tag and deterministic TTL so it cannot leak to other directions.
-		{proto.Interaction{ID: "ix-2", MachineID: "server", SessionID: "conv1", ToolInput: json.RawMessage(`{"todo_id":"todo_noproj"}`)},
-			nil, []string{"todo:todo_noproj"}},
-		// A direction-leader card without todo_id inherits leader direction tag and bound project.
-		{proto.Interaction{ID: "ix-3", MachineID: "server", SessionID: "conv_lead"}, []string{"天气-app"}, []string{"direction:conv_lead"}},
-	} {
-		c.ix.CreatedAt = createdAt
-		projects, tags, exp := s.entrySources().ScopeAndMetaForTest(ctx, c.ix)
-		if !slices.Equal(projects, c.projects) || !exp.Equal(createdAt.Add(s.entrySources().DecisionTTLForTest())) ||
-			slices.ContainsFunc(c.tags, func(tag string) bool { return !slices.Contains(tags, tag) }) {
-			t.Errorf("%s: meta = (%v, %v, %v), want projects %v, tags including %v, expiry %v", c.ix.ID, projects, tags, exp, c.projects, c.tags, createdAt.Add(s.entrySources().DecisionTTLForTest()))
-		}
-	}
-}
-
 func TestEntriesAskUserAnswerIsQueryableAndModelQuotesStayInferred(t *testing.T) {
 	database := todoTestDB(t)
 	e := newAskTodoEnv(t, database)
