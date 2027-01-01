@@ -24,36 +24,37 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
 func TestPlannedSwitchRequiresReportedEmptyFleet(t *testing.T) {
 	h := newTestHub(t)
-	if h.verifyIdleRoster(true) == nil {
-		t.Fatal("no inventory report")
-	}
+	requireThat(t, h.verifyIdleRoster(true) != nil, "no inventory report")
 	h.reg().ReplaceUpOpen(map[string]bool{h.devicesOwner(): true})
-	if h.verifyIdleRoster(true) != nil {
-		t.Fatal("stable, explicitly empty fleet blocked")
-	}
+	requireThat(t, h.verifyIdleRoster(true) == nil, "stable, explicitly empty fleet blocked")
 	h.cfg.Machines = []MachineConfig{{ID: "missing"}}
-	if h.verifyIdleRoster(true) == nil {
-		t.Fatal("missing configured peer")
-	}
+	requireThat(t, h.verifyIdleRoster(true) != nil, "missing configured peer")
 }
 
-func TestPlannedSwitchMissingEntryKeepsAnEmptyIDInTheRosterScan(t *testing.T) {
-	h := newTestHub(t)
+// What the hub knows of a computer decides whether the front process's replacement waits for it (VerifyRefreshIdle).
+func TestRefreshWaitsOnlyForAComputerItCuts(t *testing.T) {
+	h, m, _, _ := updatingHub(t, newPublisher(t, "v2-202611021700", 202611021700), "release")
 	h.reg().ReplaceUpOpen(map[string]bool{h.devicesOwner(): true})
-	h.cfg.Machines = []MachineConfig{{ID: ""}, {ID: "missing-after-empty"}}
-	for _, reserve := range []bool{false, true} {
-		err := h.verifyIdleOf(reserve, func(string) bool { return true })
-		device, reason, ok := updateprogram.IdleRefusalParts(err)
-		if !ok || device != "" || reason != "missing_from_device_roster" {
-			t.Fatalf("reserve=%v: refusal = %v (%q, %q, %v), want the empty first missing entry preserved", reserve, err, device, reason, ok)
+	setSessions(m, proto.Session{SessionID: "s", Status: proto.StatusWorking})
+	check := func(what, want string) {
+		if _, reason, _ := updateprogram.IdleRefusalParts(hubActivity{h}.CheckRefreshIdle(true)); reason != want || h.verifyIdleRoster(true) == nil {
+			t.Errorf("%s: refused for %q, want %q; an update waits in every case", what, reason, want)
 		}
 	}
+	check("a node that ends with its connection", busyConversationTurn)
+	m.online = false
+	check("offline", "")
+	m.warmUntil = time.Now().Add(time.Minute)
+	check("expected back", busyConversationTurn)
+	m.online, m.warmUntil, m.info.Capabilities = true, time.Time{}, []string{nodeproto.NodeResume}
+	check("resident node", "")
 }
 
 func TestUpdateWithoutEdgeNeedsNativeProof(t *testing.T) {
@@ -597,9 +598,7 @@ func TestUpdateDownloadsEveryNodePlatformInTheRelease(t *testing.T) {
 	}
 	// A never-connected machine cannot prove idle. Exercise the platform
 	// download contract with the operator-confirmed path instead.
-	if h.verifyIdleRoster(true) == nil {
-		t.Fatal("a never-connected node authorized a planned restart")
-	}
+	requireThat(t, h.verifyIdleRoster(true) != nil, "a never-connected node authorized a planned restart")
 	if err := h.upd.Begin(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}

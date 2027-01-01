@@ -431,8 +431,10 @@ asked through it, so they confirm that they are idle, and take no new work for s
 question before the switch then goes to the other managers' computers only. If anything fails after that, the assistant is
 started again.
 After a confirmed update the hub also replaces its front process (`hub edge`), which holds the port. It asks for that
-every 30 seconds until every computer confirms that it is idle and the installed program passes its upgrade check,
-without a deadline. The hub's log says what the wait is for when a reason is new, and then at most once an hour for
+every 30 seconds until the installed program passes its upgrade check and no computer is in the way. Sessions on a
+computer with a resident node survive the replacement and do not hold it, so it usually takes place within a minute.
+A computer without one, or one that the hub cannot tell, has to confirm that it is idle, without a deadline
+([hub-restart.md](hub-restart.md#what-the-edges-replacement-waits-for)). The hub's log says what the wait is for when a reason is new, and then at most once an hour for
 each; `personad hub doctor` names the reason, the computer if one is in the way, and how long the hub that runs now has
 waited in all.
 Choosing **Update now** explicitly bypasses this Hub wait and can interrupt local or connection-owned
@@ -1339,8 +1341,8 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
    packages or writing history. A restart before the rename repeats the checks. After the rename, the installed build resumes
    the remaining work. If the watchdog or edge claimed the marker first, confirmation stops.
 
-   After confirmation cleanup, a local slot checks every 30 seconds for idle before [refreshing the replaced edge](hub-restart.md#blue-green-switching-the-hubs-edge-internalhubedge).
-   An offline computer can delay that refresh without holding up confirmation or node updates.
+   After confirmation cleanup, a local slot checks every 30 seconds whether it can [refresh the replaced edge](hub-restart.md#what-the-edges-replacement-waits-for).
+   A session that the refresh would cut delays it without holding up confirmation or node updates.
    This separate handoff never uses the earlier **Update Now** override. The replacement edge advertises its own controlled cutover protocol.
 
    **Finishing record**: `update/development/adopting.json` with `install_complete: true` and either no `controlled_attempt` or one

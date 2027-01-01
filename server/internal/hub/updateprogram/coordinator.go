@@ -715,7 +715,8 @@ func (u *coordinator) refreshEdgeWhenIdle(ctx context.Context, resume bool) {
 	if u.hub.Slot() != nil {
 		slot = u.hub.Slot().Name
 	}
-	attempt := RefreshAttempt(ctx, resume, u.Dir, u.hub.ControlPath(), slot, u.hub.Build(), u.Self, u.FrontWait.Watch(u.CanHandoverIdle), u.EdgeConfirmed, u.EdgeRefresh)
+	attempt := RefreshAttempt(ctx, resume, u.Dir, u.hub.ControlPath(), slot, u.hub.Build(), u.Self,
+		u.FrontWait.Watch(func() error { return u.hub.Activity.CheckRefreshIdle(false) }), u.EdgeConfirmed, u.EdgeRefresh)
 	if err := WaitForRefresh(ctx, u.IdleEvery, resume, u.Load, u.reserveEdgeRefresh, attempt, u.FrontWait); err != nil && ctx.Err() == nil {
 		u.hub.Logf("update: edge refresh: %v", err)
 	}

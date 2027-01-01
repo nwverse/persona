@@ -128,14 +128,47 @@ Other points:
 - A slot exits unexpectedly: the edge holds connections and restarts it with backoff; after 5 failed starts in a row, the edge exits itself and leaves it to the service manager.
 - The LAN address set in `public.tls_listen` is no longer on this machine (DHCP changed it): the edge does not hold that port, the slot cannot get its socket either (`ErrNoSocket`),
   so it starts normally with TLS off, the same as when the hub listens itself (`docs/assistant/onboarding.md` 4.1).
-- After a self-update confirms and finishes cleanup, the local slot waits for idle before asking the edge to reload
-  its replaced executable. The edge checks that it is the confirmed slot's file, runs `upgrade check` and asks about
+- After a self-update confirms and finishes cleanup, the local slot asks the edge to reload its replaced executable.
+  It first asks the computers whose sessions that would cut to confirm that they are idle ([below](#what-the-edges-replacement-waits-for)).
+  The edge checks that it is the confirmed slot's file, runs `upgrade check` and asks the slot about
   idle again. It stops accepting, releases the slot and execs the installed `hub run` under the same PID. Both
   systemd and self-bound ports keep their TCP backlogs. Existing clients reconnect after the planned shutdown.
   A failed check leaves the slot serving; a failed exec restarts it behind the old edge. Neither retries that file.
+  A program that starts and then fails is the service manager's to restart, as at any other start.
+- Once the slot has exited for that replacement, the connections left get 250 ms (`handoffLinger`) together. Before,
+  each had up to 5 seconds, so one client that lost its network without closing disconnected everybody for that long.
+  The edge that is being replaced decides this, so the update that brings the change still has the old limit.
 - A manual `hub switch` alone does not reload the edge. A resident edge that predates the refresh request needs
   one service restart to pick up the capability. `personad hub doctor` (or `persona-hub doctor`) can report a
   replaced executable while the old edge still runs. Docker continues to manage its edge separately.
+
+#### What the edge's replacement waits for
+
+The replacement restarts the slot, as a switch does. It ends the connections to the computers and nothing else there
+(`VerifyRefreshIdle` and `restartCuts` in `hub/updateprogram/activity.go`):
+
+| Computer | Waits | Why |
+| --- | --- | --- |
+| Its node announces `node_resume_v1` | No | Only a resident node does. It keeps its sessions for the next connection, and an update of the node is taken up again |
+| Offline | No | A node without a resident one ended with its connection, so nothing there is left to cut |
+| Offline while a node is installed there over ssh | Yes | The restart would stop the installation |
+| Expected back after a restart, or its manager is not connected | Yes | It may be running sessions. This passes within about 30 seconds or when the manager is back |
+| Any other, also one that does not say | Until it confirms that it is idle | Its node and the sessions in it end with the connection |
+
+The slot answers this, not the edge, so an edge from before the rule follows it as soon as the new slot serves.
+An update's own switch still asks every computer.
+
+A request under way has up to 2 seconds to finish (`hubedge.DrainWait`). An upload or download that needs longer is cut,
+as at a slot switch. A tool call that was already sent gets an error, and the Agent decides whether to repeat it.
+
+Measured in an isolated namespace (2027-01-01, v0.32.0 to a build of `main`, two computers with a streaming conversation
+each): clients were back on the same event stream after 0.3 to 0.6 seconds, or 5.8 seconds with one stale connection.
+Both conversation processes went on, and 589 messages arrived once each.
+
+Rejected: passing the live connections through the exec so that nobody reconnects. A prototype carried 300 busy
+connections through five replacements without a break. It saves about half a second per update, right after a slot
+switch that reconnects everybody anyway. It would need a format for connections and unwritten bytes that stays compatible
+across versions, and a program that fails after it took the connections over could not go back to the old one.
 
 Why not two hubs serving at once (that gateway's parallel switch): the hub has many things that can only exist once at a time: machine connections, assistant processes, bots, connectors, extensions, and database migrations.
 Old and new coexist only during the standby self-check, with a 1–2 second hold at handover. Measured (NAS, 2026-11-06): one switch took 0.68 seconds, with 607 requests across 4 concurrent streams during it and 0 failures.
