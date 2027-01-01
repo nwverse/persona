@@ -139,8 +139,13 @@ func (c *chatGitHub) Describe(_ context.Context, name string, args json.RawMessa
 	if body == "" {
 		body = fields.Text
 	}
-	if body != "" {
-		act.Preview = &proto.ApprovalMessagePreview{Channel: name, Operation: "comment", Body: body}
+	if name == "github_review" {
+		act.OutboundReviewState = proto.OutboundReviewStateExternalOperationComplete
+	} else {
+		act.OutboundReviewState = proto.OutboundReviewStateMessage
+		if body != "" {
+			act.Preview = &proto.ApprovalMessagePreview{Channel: name, Operation: "comment", Body: body}
+		}
 	}
 	return act, name + " " + string(args), nil
 }

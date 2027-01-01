@@ -16,6 +16,7 @@ type contractConnector struct {
 	action  Action
 	summary string
 	runs    int
+	doCalls int
 }
 
 func (c *contractConnector) ID() string {
@@ -40,6 +41,7 @@ func (c *contractConnector) Describe(context.Context, string, json.RawMessage) (
 }
 func (c *contractConnector) Do(context.Context, string, json.RawMessage) (string, error) {
 	c.runs++
+	c.doCalls++
 	return "done", nil
 }
 
@@ -282,6 +284,94 @@ func TestLegacyDescriptorPersistedRuleFallsBackToCard(t *testing.T) {
 	prep, immediate = r.PrepareCall(roleCtx, "github_comment", args)
 	if prep != nil || immediate == nil || immediate.IsError || r.UserRuleUsedCount(rule.ID()) != 1 || len(usedEvents) != 1 || usedEvents[0] != 1 {
 		t.Fatalf("through rule did not consume exactly once: prep=%v immediate=%+v used=%d events=%v", prep != nil, immediate, r.UserRuleUsedCount(rule.ID()), usedEvents)
+	}
+}
+
+// TestGitHubReviewWithBodyStaysExternalOperationComplete is the regression for ma-review finding 5115587621:
+// a github_review carrying a body declares external_operation_complete with no message preview, so the server
+// keeps it outside the message channel, forces a card for persisted user rules, and keeps the review floor.
+func TestGitHubReviewWithBodyStaysExternalOperationComplete(t *testing.T) {
+	summary := "在 GitHub 上要求修改（request changes）example-org/example-repo#12「Add the example」：\n\n请补测试"
+	act := Action{Name: "github_review", OutboundReviewState: proto.OutboundReviewStateExternalOperationComplete}
+	if act.Preview != nil {
+		t.Fatalf("review action must not carry a message preview: %+v", act.Preview)
+	}
+	state, requiresReview := ActionOutboundReviewState("github_review", act, summary)
+	if state != proto.OutboundReviewStateExternalOperationComplete || !requiresReview {
+		t.Fatalf("ActionOutboundReviewState = %q, requiresReview=%v; want external_operation_complete/true", state, requiresReview)
+	}
+
+	now := time.Now()
+	ordinary, err := AutoAllowRule("github", "github_review", AutoAllowConversation, "conv-review", "", "", AutoAllowWhileConversation, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limited, err := ChatRuleFor("github", "github_comment", json.RawMessage(`{"ref":"example-org/example-repo#12"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	limited.At = now
+	limited.MaxUses = 1
+	limited.ExpiresAt = now.Add(time.Hour)
+
+	for _, tc := range []struct {
+		name  string
+		rules []UserRule
+	}{
+		{"ordinary user rule", []UserRule{ordinary}},
+		{"ordinary and limited user rules", []UserRule{ordinary, limited}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewRegistry(nil)
+			c := &contractConnector{id: "github", name: "github_review", action: act, summary: summary}
+			if err := r.Add(c); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.SetUserRules(tc.rules); err != nil {
+				t.Fatal(err)
+			}
+			var usedEvents []int
+			r.SetUserRuleUsed(func(_ context.Context, id string, used int) {
+				if id == limited.ID() {
+					usedEvents = append(usedEvents, used)
+				}
+			})
+			args := json.RawMessage(`{"repo":"example-org/example-repo","number":12,"event":"REQUEST_CHANGES","body":"请补测试"}`)
+			prep, immediate := r.PrepareCall(ownerInConv("conv-review"), "github_review", args)
+			if prep == nil || immediate != nil {
+				t.Fatalf("persisted rule bypassed review floor: prep=%+v immediate=%+v", prep, immediate)
+			}
+			if c.runs != 0 || c.doCalls != 0 {
+				t.Fatalf("review ran without a card: runs=%d doCalls=%d", c.runs, c.doCalls)
+			}
+			if prep.OutboundReviewState() != proto.OutboundReviewStateExternalOperationComplete {
+				t.Fatalf("card state = %q, want external_operation_complete", prep.OutboundReviewState())
+			}
+			if prep.Preview() != nil {
+				t.Fatalf("card preview = %+v, want nil", *prep.Preview())
+			}
+			if r.UserRuleUsedCount(limited.ID()) != 0 || len(usedEvents) != 0 {
+				t.Fatalf("card fallback consumed the limited rule: used=%d events=%v", r.UserRuleUsedCount(limited.ID()), usedEvents)
+			}
+			if r.UserRuleUsedCount(ordinary.ID()) != 0 {
+				t.Fatalf("card fallback consumed the ordinary rule: used=%d", r.UserRuleUsedCount(ordinary.ID()))
+			}
+			prep.Discard()
+		})
+	}
+
+	ix := proto.Interaction{
+		Kind: proto.IxPermission, ToolName: "github_review", Summary: summary,
+		OutboundReviewState: state, MessagePreview: act.Preview,
+	}
+	ix.EnforceMessagePreviewReviewFloor()
+	if !ix.RequiresReview {
+		t.Fatalf("review interaction requiresReview = false: %+v", ix)
+	}
+	yes := true
+	res := proto.Resolution{AnsweredBy: proto.AnsweredByAssistant, Reason: "autonomous", Allow: &yes}
+	if proto.AutonomousAllowed(ix, res, now) {
+		t.Fatalf("review interaction allowed autonomous approval: %+v", ix)
 	}
 }
 
