@@ -34,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
@@ -724,7 +725,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			}
 		}
 	}
-	orchestrates := scope == nil && s.planSupervisorOrchestrates(ctx, machine, sessionID, a.Tasks)
+	unattendedRun := scope == nil && s.unattendedRunConversation(ctx, sessionID, turnProv)
+	orchestrates := scope == nil && !unattendedRun && s.planSupervisorOrchestrates(ctx, machine, sessionID, a.Tasks)
 	var redact, confirmOutbound bool
 	var space string
 	if scope == nil {
@@ -893,7 +895,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 				b.WriteString(i18n.T(s.lang(ctx), dispatchmatch.ReadonlyScopeWaitHintKey(prev.ClosedForGood()), i18n.Args{"todo": tid}) + "\n")
 			}
 		}
-		b.WriteString(startfailure.PlanWaitReceiptFooter(p.ID, hasWritable && !s.hasPlanSupervisionRole(ctx, machine, sessionID)))
+		b.WriteString(startfailure.PlanWaitReceiptFooter(p.ID, hasWritable && (unattendedRun || !s.hasPlanSupervisionRole(ctx, machine, sessionID))))
 		b.WriteString(s.planReceiptNotes(ctx, p.Tasks, reuse+dups, conflictHints))
 		b.WriteString(quotaPreviewNotes(s.lang(ctx), p.Tasks, quotaPreviews))
 		if _, talking := s.relays.Presence(time.Now())[sessionID]; talking {
@@ -1576,6 +1578,16 @@ func (s *Service) checkRetryPermissions(ctx context.Context, t PlanTask) error {
 }
 
 func (t *PlanTask) checkRole(byLeader bool) error { return planproposal.CheckRole(t.Role, byLeader) }
+
+// unattendedRunConversation: a scheduled task started this conversation for its runs, and the owner did not write this
+// turn. Handing out work makes it a supervisor, which would start its later plans whatever they had read, so without the
+// owner it goes by the schedule's own rule alone (TrustedOwnerScheduleRound), whatever woke it. The origin record also
+// names a conversation its task has let go of; one that cannot be read counts. Main, leads and background are not side.
+func (s *Service) unattendedRunConversation(ctx context.Context, sessionID string, turn schedule.TurnProvenance) bool {
+	o, known := s.origins().Of(ctx, sessionID)
+	return turn != schedule.TurnInteractive && (!known || o.Is(conversationhistory.OriginTask)) &&
+		s.supervisionRoleOf(ctx, sessionID) == supervisionrole.RoleSide()
+}
 
 // planSupervisorOrchestrates requires a supervision role and a ceiling covering every task.
 func (s *Service) planSupervisorOrchestrates(ctx context.Context, machine, sessionID string, tasks []PlanTask) bool {
