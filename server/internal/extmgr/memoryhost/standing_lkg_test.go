@@ -80,7 +80,7 @@ func (c *lkgTestCaller) Call(ctx context.Context, method string, params, out any
 	case "transient":
 		return rpc.ErrClosed
 	case "empty":
-		page = []byte(`{"entries":[],"tagged":true,"has_more":false}`)
+		page = []byte(`{"entries":[],"tagged":true,"has_more":false,"standing_first":true}`)
 	}
 	*(out.(*json.RawMessage)) = page
 	return nil
