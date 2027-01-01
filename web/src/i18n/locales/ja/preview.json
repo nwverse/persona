@@ -92,5 +92,9 @@
   "allow_private": "プライベートネットワークを許可",
   "blocked_metadata": "クラウドメタデータのアドレスはブロックされています。",
   "blocked_private": "このプライベートまたはローカルネットワークのアドレスには明示的な許可が必要です。",
-  "blocked_invalid": "このアドレスはリモートブラウザーで開けません。"
+  "blocked_invalid": "このアドレスはリモートブラウザーで開けません。",
+  "transport_label": "プレビューの転送方式：{transport}",
+  "transport_webrtc": "WebRTC",
+  "transport_connecting": "接続中…",
+  "transport_cdp": "CDP"
 }
