@@ -291,13 +291,6 @@ func (h *modelRunErrHub) DeviceList(ctx context.Context) []assistantwire.Device 
 	return h.serviceHost.DeviceList(ctx)
 }
 
-func (h *modelRunErrHub) MachineByName(ctx context.Context, id string) (assistantwire.Device, bool) {
-	if h.expired(ctx) {
-		return assistantwire.Device{}, false
-	}
-	return h.serviceHost.MachineByName(ctx, id)
-}
-
 func (h *modelRunErrHub) Call(ctx context.Context, device, method string, params, out any) error {
 	if device == assistantwire.DeviceAll && method == assistantwire.DeviceDevicesList && h.expired(ctx) {
 		return ctx.Err()

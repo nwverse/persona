@@ -604,14 +604,6 @@ func (h *serviceHost) AppCall(_ context.Context, app, method string, params any,
 
 // The models' own Host methods, as the root's modelsHost answers them for its tests' Service.
 
-func (*serviceHost) AgyNodeConfigureCall(context.Context, string) (devicewire.NodeCall, bool) {
-	return devicewire.NodeCall{}, false
-}
-
-func (*serviceHost) BotmuxOwnerNodeCall(context.Context, string) (devicewire.NodeCall, bool) {
-	return devicewire.NodeCall{}, false
-}
-
 func (h *serviceHost) AssistantID() string { return "" }
 
 func (h *serviceHost) DeviceLayer() DeviceLayer {
@@ -622,26 +614,7 @@ func (h *serviceHost) DeviceLayer() DeviceLayer {
 
 func (h *serviceHost) PhysicalDeviceLayer() DeviceLayer { return h.DeviceLayer() }
 
-func (h *serviceHost) FleetOn() bool { return h.DeviceLayer() != nil }
-
 func (h *serviceHost) Standalone() bool { return false }
-
-func (h *serviceHost) Canonical(machine string) string {
-	if d := h.DeviceLayer(); d != nil {
-		return d.Canonical(machine)
-	}
-	return machine
-}
-
-func (h *serviceHost) SameMachine(a, b string) bool {
-	if a == "" || b == "" {
-		return false
-	}
-	if d := h.DeviceLayer(); d != nil {
-		return d.Canonical(a) == d.Canonical(b)
-	}
-	return a == b
-}
 
 func (h *serviceHost) MachinePending(context.Context, string) bool { return false }
 
@@ -767,14 +740,6 @@ func (h *serviceHost) SavedLauncher(ctx context.Context) (string, bool) {
 	return v.Launcher, ok
 }
 
-func (h *serviceHost) SavedEffectiveLauncher(ctx context.Context) (string, bool) {
-	v, ok := h.savedSettings(ctx)
-	if !ok {
-		return "", false
-	}
-	return h.effective(ctx, v).Launcher, true
-}
-
 // AssistantDefaultLauncher is the root's assistantDefaultLauncher: the cached settings while fresh, else one read that
 // does not refresh the cache.
 func (h *serviceHost) AssistantDefaultLauncher(ctx context.Context) string {
@@ -791,30 +756,6 @@ func (h *serviceHost) AssistantDefaultLauncher(ctx context.Context) string {
 		_, _ = st.Setting(ctx, rootSettingsKey, &v)
 	}
 	return h.effective(ctx, v).Launcher
-}
-
-func (h *serviceHost) MainMachine(ctx context.Context) string { return h.Settings(ctx).machineID }
-
-func (h *serviceHost) LauncherNow(ctx context.Context) string {
-	if rec, err := h.c.ModelRecord(ctx, "assistant"); err == nil && rec.Binding.Provider != "" {
-		return strings.TrimPrefix(rec.Binding.Provider, "launcher.")
-	}
-	return h.Settings(ctx).launcher
-}
-
-func (h *serviceHost) MachineByName(ctx context.Context, id string) (assistantwire.Device, bool) {
-	list := h.DeviceList(ctx)
-	for _, m := range list {
-		if m.ID == id {
-			return m, true
-		}
-	}
-	for _, m := range list {
-		if strings.EqualFold(m.Name, id) || strings.EqualFold(m.SSHHost, id) {
-			return m, true
-		}
-	}
-	return assistantwire.Device{}, false
 }
 
 // AdmissionLauncherGroups is the root's admissionLauncherGroups: the launcher groups of the admission setting as
@@ -865,29 +806,6 @@ func (h *serviceHost) ProfileChanged(context.Context) { h.c.InvalidateLauncherLi
 func (h *serviceHost) StartEventWrite(write func()) { go write() }
 
 func (h *serviceHost) HistoryTimeout() time.Duration { return 5 * time.Second }
-
-// The root's per-request device list memo (devices_list_cache.go): the fake keeps no list, only the marks the models
-// read, and the models' settings memo the root's memo turns on with it. The fake has no WithRequestDevices: the root's
-// seeds the memo with the devices it is given; the tests that reach it get rootHostM8's (host_m8_test.go).
-
-type requestDeviceMemoKey struct{}
-
-func (h *serviceHost) WithRequestDeviceMemo(ctx context.Context) context.Context {
-	return context.WithValue(WithSettingsMemo(ctx), requestDeviceMemoKey{}, true)
-}
-
-func (h *serviceHost) WithoutRequestDeviceMemo(ctx context.Context) context.Context {
-	if !h.InRequestDeviceMemo(ctx) {
-		return ctx
-	}
-	ctx = context.WithValue(ctx, requestDeviceMemoKey{}, nil)
-	return context.WithValue(ctx, SettingsMemoKey{}, nil)
-}
-
-func (h *serviceHost) InRequestDeviceMemo(ctx context.Context) bool {
-	on, _ := ctx.Value(requestDeviceMemoKey{}).(bool)
-	return on
-}
 
 // The root's test helpers the moved tests use, for the component on serviceHost.
 

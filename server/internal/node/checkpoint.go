@@ -30,7 +30,7 @@ func (p checkpointPort) SessionCwd(session string) string {
 	return ""
 }
 func (p checkpointPort) WorktreeBase(root string) string {
-	h, _ := p.n.hostOfKind("")
+	h, _ := p.n.browser().HostOfKind("", p.n.defaultKind)
 	return filepath.Join(p.n.localWorkspace().CheckoutsDir(h, filepath.Base(filepath.Clean(root))), "forks")
 }
 

@@ -5,15 +5,13 @@ import (
 	"errors"
 	"strconv"
 
-	"github.com/nwverse/persona/server/internal/osproc"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -110,7 +108,7 @@ func (o inventoryOwners) CodexServers() (proto.CodexConfig, map[string]doctor.In
 func (o inventoryOwners) Hosts() (hosts []host.Host, settled, configured bool) {
 	n := o.n
 	n.eng.mu.Lock()
-	ready, chosen := n.eng.ready, n.eng.botmux != nil
+	ready, chosen := n.eng.ready, n.eng.botmux.Chosen()
 	n.eng.mu.Unlock()
 	if ready != nil && chosen {
 		select {

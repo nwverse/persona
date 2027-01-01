@@ -6,6 +6,7 @@ package models
 
 import (
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/turnerr"
 )
 
@@ -15,6 +16,39 @@ func LauncherTurnFailed(sess proto.Session) bool { return turnerr.LauncherTurnFa
 // LatestTurnError is turnError whatever sess's state now.
 func LatestTurnError(sess proto.Session) (text, kind string) {
 	return turnerr.LatestTurnError(sess)
+}
+
+// LimitOfTurn returns sess's latest turn error decorated with what it says of a usage limit, matching limitwait.DecorateLimit.
+func LimitOfTurn(sess proto.Session) proto.Session {
+	out := proto.Session{TurnErrorResetsAt: sess.TurnErrorResetsAt, UpdatedAt: sess.UpdatedAt}
+	out.TurnError, out.TurnErrorKind = LatestTurnError(sess)
+	if out.TurnErrorKind == "" {
+		if kind, _ := transcript.GatewayErrorKind(out.TurnError, out.UpdatedAt); kind != "" {
+			out.TurnErrorKind = kind
+		} else if usageLimitTurnText(out.TurnError) {
+			out.TurnErrorKind = proto.TurnErrorUsageLimit
+		}
+	}
+	if out.TurnError == "" || out.TurnErrorKind != proto.TurnErrorUsageLimit {
+		out.TurnErrorResetsAt, out.TurnErrorResumes, out.TurnErrorAfterWork = nil, false, false
+		return out
+	}
+	if out.TurnErrorResetsAt == nil {
+		if t, ok := UsageLimitResetText(out.TurnError, out.UpdatedAt); ok {
+			out.TurnErrorResetsAt = &t
+		}
+	}
+	return out
+}
+
+func usageLimitTurnText(text string) bool {
+	if transcript.UsageLimitText(text) {
+		return true
+	}
+	if kind, _ := proto.CLIErrorKind(text); kind != "" {
+		return kind == proto.CLIErrorQuota
+	}
+	return ClassifyLauncherError(text) == ErrKindUsageLimit
 }
 
 // TurnErrorCode is what a turn's model API error says is wrong.

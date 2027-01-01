@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,15 +27,8 @@ func (h *cursorPermModeHost) Settings(ctx context.Context) SettingsView {
 
 func (*cursorPermModeHost) DeviceLayer() DeviceLayer         { return nil }
 func (*cursorPermModeHost) PhysicalDeviceLayer() DeviceLayer { return nil }
-func (*cursorPermModeHost) Canonical(machine string) string  { return machine }
 func (*cursorPermModeHost) MachinePending(context.Context, string) bool {
 	return false
-}
-func (*cursorPermModeHost) AgyNodeConfigureCall(context.Context, string) (devicewire.NodeCall, bool) {
-	return devicewire.NodeCall{}, false
-}
-func (*cursorPermModeHost) BotmuxOwnerNodeCall(context.Context, string) (devicewire.NodeCall, bool) {
-	return devicewire.NodeCall{}, false
 }
 func (*cursorPermModeHost) Logf(string, ...any) {}
 

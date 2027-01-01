@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
@@ -23,8 +24,8 @@ import (
 // renameWorktree targets a listed host container, including one with no Agents.
 func (n *Node) renameWorktree(ctx context.Context, kind, workspace, name string) error {
 	name = strings.Join(strings.Fields(name), " ")
-	if workspace == "" || name == "" || utf8.RuneCountInString(name) > maxLabel {
-		return fmt.Errorf("worktree and a name of 1 to %d characters are required", maxLabel)
+	if workspace == "" || name == "" || utf8.RuneCountInString(name) > scan.MaxLabel {
+		return fmt.Errorf("worktree and a name of 1 to %d characters are required", scan.MaxLabel)
 	}
 	if rt, runtime, err := n.worktreeRuntime(ctx, kind); runtime { // an engine runtime's workspace: its title
 		if err != nil {
@@ -32,7 +33,7 @@ func (n *Node) renameWorktree(ctx context.Context, kind, workspace, name string)
 		}
 		return n.runtimeRenameWorkspace(ctx, rt, workspace, name)
 	}
-	h, err := n.hostOfKind(kind)
+	h, err := n.browser().HostOfKind(kind, n.defaultKind)
 	if err != nil {
 		return err
 	}
@@ -62,7 +63,7 @@ func (n *Node) renameWorktree(ctx context.Context, kind, workspace, name string)
 
 // renameSpace renames a workspace (what the phone calls a space) in the host it is in (spaceOrganizer) and returns the
 // name it shows now: a named herdr session's with the session in front (sessionLabel, #2196), which the hub keys pins
-// and to-do links by; on the own herdr server never the home space's label (ordinarySpaceLabel), and the home space
+// and to-do links by; on the own herdr server never the home space's label (scan.OrdinarySpaceLabel), and the home space
 // itself is not renamed (home_space_rename, herdrHost.RenameSpace). An engine runtime's space (Paseo's project, by its
 // id or one of its workspaces') is renamed in the runtime (runtimeworkspaces_manage.go).
 func (n *Node) renameSpace(ctx context.Context, workspaceID, name string) (string, error) {
@@ -84,7 +85,7 @@ func (n *Node) renameSpace(ctx context.Context, workspaceID, name string) (strin
 		if session, _ := herdr.SplitID(workspaceID); session != "" {
 			return classic.SessionLabel(session, strings.TrimPrefix(name, session+classic.SessionLabelSep)), nil
 		}
-		return ordinarySpaceLabel(name), nil
+		return scan.OrdinarySpaceLabel(name), nil
 	}
 	return name, nil
 }
@@ -156,7 +157,7 @@ func (n *Node) renameSession(ctx context.Context, id string, tab, title *string)
 		if name == "" || !live || a.TabID == "" {
 			return fmt.Errorf("the tab can only be renamed while the session runs in a terminal")
 		}
-		org, _, err := paneCap[host.Organizer](n, a.PaneID)
+		org, _, err := scan.PaneCap[host.Organizer](n.hosts, a.PaneID)
 		if err != nil {
 			return err
 		}
