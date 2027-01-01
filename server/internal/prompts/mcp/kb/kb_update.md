@@ -1,4 +1,4 @@
-dirs machine:path. Merge/unmerge alone. Tags win. remove_* unlinks. User-only: parent (""=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary owner. retire_memory: kb_get IDs (main/bound lead).{{template "shared/mcp_language" .}}
+dirs machine:path. (Un)merge alone. Tags win. remove_* unlinks. User-only: parent (""=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary. retire_memory: kb_get IDs (main/bound lead).{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -31,7 +31,7 @@ dirs machine:path. Merge/unmerge alone. Tags win. remove_* unlinks. User-only: p
     },
     "ack_timeline_through": {
       "type": "integer",
-      "description": "reviewed timeline_end; with ack_timeline_hash"
+      "description": "reviewed timeline_end"
     },
     "ack_timeline_hash": {
       "type": "string"
@@ -56,7 +56,7 @@ dirs machine:path. Merge/unmerge alone. Tags win. remove_* unlinks. User-only: p
       "properties": {
         "id": { "type": "string" },
         "title": { "type": "string" },
-        "target": { "type": "string", "description": "YYYY-MM-DD" },
+        "target": { "type": "string", "format": "date" },
         "state": { "type": "string", "enum": ["open", "accepted", "not_accepted"] },
         "remove": { "type": "boolean" }
       }
@@ -88,7 +88,7 @@ dirs machine:path. Merge/unmerge alone. Tags win. remove_* unlinks. User-only: p
     "note": { "type": "string" },
     "communication_style": {
       "type": "string",
-      "description": "chats/people; \"\" clears"
+      "description": "\"\" clears"
     },
     "importance": {
       "type": "string",
@@ -130,6 +130,10 @@ dirs machine:path. Merge/unmerge alone. Tags win. remove_* unlinks. User-only: p
       "items": { "type": "string" }
     },
     "dirs": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "remove_dirs": {
       "type": "array",
       "items": { "type": "string" }
     },

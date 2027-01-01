@@ -2477,7 +2477,7 @@
   },
   {
     "name": "kb_update",
-    "description": "dirs machine:path. Merge/unmerge alone. Tags win. remove_* unlinks. User-only: parent (\"\"=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary owner. retire_memory: kb_get IDs (main/bound lead).",
+    "description": "dirs machine:path. (Un)merge alone. Tags win. remove_* unlinks. User-only: parent (\"\"=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary. retire_memory: kb_get IDs (main/bound lead).",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2534,7 +2534,7 @@
         },
         "ack_timeline_through": {
           "type": "integer",
-          "description": "reviewed timeline_end; with ack_timeline_hash"
+          "description": "reviewed timeline_end"
         },
         "ack_timeline_hash": {
           "type": "string"
@@ -2565,7 +2565,7 @@
             },
             "target": {
               "type": "string",
-              "description": "YYYY-MM-DD"
+              "format": "date"
             },
             "state": {
               "type": "string",
@@ -2630,7 +2630,7 @@
         },
         "communication_style": {
           "type": "string",
-          "description": "chats/people; \"\" clears"
+          "description": "\"\" clears"
         },
         "importance": {
           "type": "string",
@@ -2693,6 +2693,12 @@
           }
         },
         "dirs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "remove_dirs": {
           "type": "array",
           "items": {
             "type": "string"
