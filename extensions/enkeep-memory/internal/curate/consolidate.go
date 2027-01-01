@@ -926,6 +926,7 @@ func (c *Curator) fileInto(a, t *entry.Entry, why string, run *store.Run) {
 // flagOnceWrong marks an entry started beside one the user (or the assistant) marked wrong: "曾被标不对", with the
 // wrong entry's id after the colon.
 const flagOnceWrong = "once_wrong:"
+
 var errMissingQuoteDate = errors.New("missing quote date")
 
 // markedWrong: the entry's last verdict is wrong (entry.Live is false for it, but it is still a filing target).
