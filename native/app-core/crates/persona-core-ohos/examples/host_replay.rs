@@ -435,18 +435,22 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
             let run = serde_json::from_value(input.clone()).map_err(|_| "fold_sources: invalid run")?;
             serde_json::to_string(&persona_core::fold_sources::project(&run)).map_err(|e| e.to_string())
         }
-        "background_fold" => {
-            // Keep duplicate dispatcher keys observable, just as on the NAPI entry point.
+        "background_fold" | "agent_bots" | "attention" => {
+            // Keep duplicate input fields observable, just as on the NAPI entry points.
             #[derive(serde::Deserialize)]
             #[serde(deny_unknown_fields)]
             struct Request<'a> {
-                #[serde(rename = "kind")]
-                _kind: &'a str,
+                kind: &'a str,
                 #[serde(borrow)]
                 input: &'a serde_json::value::RawValue,
             }
-            let request: Request = serde_json::from_slice(bytes).map_err(|_| "background_fold: invalid request")?;
-            persona_core::background_fold::project_json(request.input.get()).map_err(str::to_owned)
+            let request: Request = serde_json::from_slice(bytes).map_err(|_| format!("{kind}: invalid request"))?;
+            let project = match request.kind {
+                "agent_bots" => persona_core::agent_bots::project_json,
+                "attention" => persona_core::attention::project_json,
+                _ => persona_core::background_fold::project_json,
+            };
+            project(request.input.get()).map_err(str::to_owned)
         }
         "session_search" => {
             let input = serde_json::from_value(input.clone()).map_err(|_| "session_search: invalid snapshot")?;

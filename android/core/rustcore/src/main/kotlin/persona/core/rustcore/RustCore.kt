@@ -106,6 +106,11 @@ internal object NativeBridge {
     /** Replays a complete Agents Needs You snapshot. No JNI export in Release Android libraries. */
     @JvmStatic external fun projectNeedsYou(input: String): String
 
+    /** Off-thread bot and Persona Link replays. Empty on rejection; no Android Release exports. */
+    @JvmStatic external fun projectAgentBots(input: String): String
+
+    @JvmStatic external fun projectAttention(input: String): String
+
     /** Replays a caller-timed Assistant entries snapshot. No JNI export in Release Android libraries. */
     @JvmStatic external fun projectEntries(input: String): String
 

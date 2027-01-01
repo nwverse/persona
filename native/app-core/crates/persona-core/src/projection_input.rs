@@ -45,6 +45,7 @@ pub(super) struct MessageSource {
     pub owner_quoted: bool,
     pub owner_subscribed: bool,
     pub relay_id: String,
+    pub reaction_id: String,
 }
 
 /// Only the first leading source record counts. A malformed record or the owner's sentinel
@@ -63,13 +64,8 @@ pub(super) fn message_source(body: &str) -> Option<MessageSource> {
             "owner_subscribed" => source.owner_subscribed = value.as_bool()?,
             "owner_quoted" => source.owner_quoted = value.as_bool()?,
             "title" => source.title = Some(value.as_str()?.to_owned()),
-            "turn_model"
-            | "conversation_id"
-            | "push"
-            | "schedule_run_id"
-            | "reaction_id"
-            | "task_result_turn_id"
-            | "origin" => {
+            "reaction_id" => source.reaction_id = value.as_str()?.to_owned(),
+            "turn_model" | "conversation_id" | "push" | "schedule_run_id" | "task_result_turn_id" | "origin" => {
                 value.as_str()?;
             }
             _ => (),
@@ -194,6 +190,69 @@ impl TryFrom<String> for Time {
         crate::state::utc_timestamp(&value)
             .map(Self)
             .ok_or("invalid RFC 3339 timestamp")
+    }
+}
+
+/// Wire words must be strings. A unit-variant decoder alone also accepts objects and indices.
+pub(super) fn word<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<T, D::Error> {
+    use serde::de::IntoDeserializer;
+    T::deserialize(String::deserialize(d)?.into_deserializer())
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CardKind {
+    Question,
+    Elicitation,
+    Plan,
+    Permission,
+    Screen,
+    #[serde(other)]
+    Unknown,
+}
+
+pub(super) fn optional_word<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    use serde::de::IntoDeserializer;
+    Option::<String>::deserialize(d)?
+        .map(|s| T::deserialize(s.into_deserializer()))
+        .transpose()
+}
+
+// Match proto.AnswerDelivery.AfterAttempt: an unknown delivery is uncertain, never a fresh request.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AnswerDelivery {
+    #[serde(rename = "")]
+    Open,
+    Queued,
+    Unconfirmed,
+    InputDraft,
+    DialogOpen,
+    CodexAnswerGone,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Both fleet surfaces discard display copies before attributing cards to their asking session.
+#[derive(Debug, Deserialize)]
+pub(super) struct CardDelivery {
+    mirror_of: Option<crate::ids_wire::InteractionID>,
+    #[serde(default)]
+    question_source_unavailable: bool,
+    #[serde(default, deserialize_with = "optional_word")]
+    answer_delivery: Option<AnswerDelivery>,
+}
+
+impl CardDelivery {
+    pub(super) fn display_copy(&self) -> bool {
+        self.mirror_of.as_ref().is_some_and(|id| !id.as_str().is_empty())
+            || self.question_source_unavailable
+            || matches!(
+                self.answer_delivery,
+                Some(AnswerDelivery::Queued | AnswerDelivery::Unconfirmed | AnswerDelivery::Unknown)
+            )
     }
 }
 

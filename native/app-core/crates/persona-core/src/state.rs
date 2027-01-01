@@ -69,7 +69,7 @@ pub fn project_fixture(input: &FixtureInput) -> Result<Value, String> {
 }
 
 /// A state known to every client. A future wire value decodes as `Unknown`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentState {
     #[serde(rename = "needs_you")]
@@ -79,6 +79,7 @@ pub enum AgentState {
     Idle,
     Offline,
     #[default]
+    #[serde(other)]
     Unknown,
 }
 
@@ -498,10 +499,14 @@ pub(crate) enum CardOwner {
 
 impl CardOwner {
     pub(crate) fn of(kind: &str, delegating: bool) -> Self {
-        match (delegating, kind) {
+        Self::from_delegation(kind == "question", delegating)
+    }
+
+    pub(crate) fn from_delegation(question: bool, delegating: bool) -> Self {
+        match (delegating, question) {
             (false, _) => Self::User,
-            (true, "question") => Self::Assistant,
-            (true, _) => Self::Supervisor,
+            (true, true) => Self::Assistant,
+            (true, false) => Self::Supervisor,
         }
     }
 }

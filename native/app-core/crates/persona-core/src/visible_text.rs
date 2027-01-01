@@ -8,7 +8,7 @@ use crate::search_card::Card;
 use comrak::nodes::NodeValue;
 use comrak::{Arena, Options, parse_document};
 
-pub(super) fn words(source: &str) -> String {
+pub(crate) fn plain(source: &str) -> String {
     if source.is_empty() {
         return String::new();
     }
@@ -18,7 +18,7 @@ pub(super) fn words(source: &str) -> String {
     options.extension.cjk_friendly_emphasis = true;
     let mut text = Visible::default();
     text.markdown(source, &options, true);
-    text.plain.to_lowercase()
+    text.plain
 }
 
 // A clipped answer can leave a script open. The caller starts fresh for each independent field.

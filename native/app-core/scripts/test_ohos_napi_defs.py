@@ -27,6 +27,8 @@ RECORDS = [
     "function coreProjectSort(input: string): string",
     "function coreProjectAgentViews(input: string): string",
     "function coreProjectNeedsYou(input: string): string",
+    "function coreProjectAgentBots(input: string): string",
+    "function coreProjectAttention(input: string): string",
     "function coreProjectEntries(input: string): string",
     "function coreProjectTriage(input: string): string",
     "function coreProjectSidebarChats(input: string): string",

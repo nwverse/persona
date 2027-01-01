@@ -50,6 +50,8 @@ SIGNATURES = {
     "coreProjectSort": [("input", "string")],
     "coreProjectAgentViews": [("input", "string")],
     "coreProjectNeedsYou": [("input", "string")],
+    "coreProjectAgentBots": [("input", "string")],
+    "coreProjectAttention": [("input", "string")],
     "coreProjectEntries": [("input", "string")],
     "coreProjectTriage": [("input", "string")],
     "coreProjectSidebarChats": [("input", "string")],

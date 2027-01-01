@@ -13,6 +13,14 @@ export function hostNeedsYou(input) {
   return project(12, 'needs_you', input);
 }
 
+export function hostAgentBots(input) {
+  return project(12, 'agent_bots', input);
+}
+
+export function hostAttention(input) {
+  return project(12, 'attention', input);
+}
+
 export function hostEntries(input) {
   return project(12, 'entries', input);
 }

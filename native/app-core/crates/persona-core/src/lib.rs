@@ -8,14 +8,20 @@ mod compat;
 mod fold_input;
 mod markdown_syntax;
 mod projection_input;
-#[cfg(any(feature = "chat-search", feature = "session-search"))]
+#[cfg(any(feature = "agent-bots", feature = "chat-search", feature = "session-search"))]
 mod search_card;
 mod todo;
+#[cfg(any(feature = "agent-bots", feature = "session-search"))]
+mod visible_text;
+
+#[cfg(feature = "agent-bots")]
+pub mod agent_bots;
 
 // Generated from schema/wire/agent-view.schema.json by scripts/gen/extension_schema.py; kept byte for byte.
 #[rustfmt::skip]
 pub mod agent_view_wire;
 pub mod answer;
+pub mod attention;
 pub mod background_fold;
 pub mod cache_format;
 pub mod cache_window;

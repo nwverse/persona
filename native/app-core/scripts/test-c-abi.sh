@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Compile an independent C client against the exact release library and check its dynamic C exports (#8560, #8912).
 # The client replays the unchanged spec fixtures through every pure C projection: sort's empty_list, Needs You (18),
+# agent bots (8 rows + 2 orders + 3 chat lists), attention (6 summaries),
 # Assistant entries (64 snapshots + 13 grouped trays), triage (75 decisions + 14 lists + 3 related-key sets),
 # session search (32 shared arrays + 2 Web regressions), chat search (20 items), Inbox (65), sidebar chats (39),
 # fold changes and sources (13 + 11 cases, including swapped manifest checks),
@@ -35,7 +36,7 @@ mkdir -p "$OUT"
   "$WORK/tests/triage_manifest.json" "$WORK/tests/sidebar_chats_manifest.json" \
   "$WORK/tests/chat_search_manifest.json" "$WORK/tests/fold_summary_manifest.json" \
   "$WORK/tests/deep_links_manifest.json" "$WORK/tests/side_fold_manifest.json" "$WORK/tests/card_actions_manifest.json" \
-  "$WORK/tests/background_fold_manifest.json"
+  "$WORK/tests/background_fold_manifest.json" "$WORK/tests/agent_summaries_manifest.json"
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
 python3 -I -c 'import pathlib,re,sys
 header=pathlib.Path(sys.argv[1]).read_text()

@@ -10,7 +10,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::ids_wire::{InteractionID, MachineID, SessionID};
-use crate::state::{AgentState, CardOwner, utc_timestamp};
+use crate::projection_input::{CardDelivery, Time};
+use crate::state::{AgentState, CardOwner};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,18 +27,6 @@ struct Mutes {
     sessions: BTreeSet<String>,
     spaces: BTreeSet<String>,
     allowed: BTreeSet<String>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
-#[serde(try_from = "String")]
-struct Time(i128);
-
-impl TryFrom<String> for Time {
-    type Error = &'static str;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        utc_timestamp(&value).map(Self).ok_or("invalid RFC 3339 timestamp")
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -111,21 +100,6 @@ impl Session {
     }
 }
 
-// Match proto.AnswerDelivery.AfterAttempt: an unknown delivery is uncertain, never a fresh request.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum AnswerDelivery {
-    #[serde(rename = "")]
-    Open,
-    Queued,
-    Unconfirmed,
-    InputDraft,
-    DialogOpen,
-    CodexAnswerGone,
-    #[serde(other)]
-    Unknown,
-}
-
 #[derive(Debug, Deserialize)]
 struct Card {
     id: InteractionID,
@@ -133,24 +107,10 @@ struct Card {
     session_id: SessionID,
     kind: String,
     created_at: Option<Time>,
-    mirror_of: Option<InteractionID>,
     #[serde(default)]
     delegating: bool,
-    #[serde(default)]
-    question_source_unavailable: bool,
-    answer_delivery: Option<AnswerDelivery>,
-}
-
-impl Card {
-    // fleetcountadapt.Card drops display copies before recording a card on its asking session.
-    fn display_copy(&self) -> bool {
-        self.mirror_of.as_ref().is_some_and(|id| !id.as_str().is_empty())
-            || self.question_source_unavailable
-            || matches!(
-                self.answer_delivery,
-                Some(AnswerDelivery::Queued | AnswerDelivery::Unconfirmed | AnswerDelivery::Unknown)
-            )
-    }
+    #[serde(flatten)]
+    delivery: CardDelivery,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -259,7 +219,7 @@ pub fn project(input: &Input) -> Result<Projection, &'static str> {
         {
             return Err("invalid or duplicate interaction");
         }
-        if card.display_copy() {
+        if card.delivery.display_copy() {
             continue;
         }
         let owner = CardOwner::of(&card.kind, card.delegating);

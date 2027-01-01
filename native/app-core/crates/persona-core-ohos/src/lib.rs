@@ -102,6 +102,16 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_agent_bots(input: String) -> Result<String> {
+        persona_core::agent_bots::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_attention(input: String) -> Result<String> {
+        persona_core::attention::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_entries(input: String) -> Result<String> {
         let projection = persona_core::entries::project(&from_json(&input)?).map_err(napi_ohos::Error::from_reason)?;
         to_json(&projection)

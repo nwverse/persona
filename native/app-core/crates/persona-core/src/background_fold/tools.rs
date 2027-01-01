@@ -137,6 +137,8 @@ impl<'a> Call<'a> {
 
     pub(super) fn unpaired(&self, facts: &mut Evidence) {
         facts.block(Lock::Unknown);
+        // HasOwnerAlertAttempt needs a receipt to rule out escalation, even before a later silent finish.
+        facts.promoted_or_failed |= matches!(self.name, "task_review" | "task_plan" | "ask_escalate");
         // All quiet calls need a successful receipt, even when another one already closed.
         if self.name == "schedule_run_quiet" {
             facts.quiet_schedule = Some(false);

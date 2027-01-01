@@ -276,6 +276,44 @@ fn bounded_silent_disposition_never_suppresses_later_real_failures() {
 }
 
 #[test]
+fn missing_owner_receipts_veto_silent_completion_on_either_side_of_the_finish() {
+    for (name, args) in [
+        ("task_review", json!({"verdict":"accepted"})),
+        ("task_review", json!({"verdict":"parked"})),
+        ("task_review", json!({"verdict":"rework"})),
+        ("task_plan", json!({})),
+        ("ask_escalate", json!({})),
+        ("Read", json!({})),
+    ] {
+        for action in [
+            call("a", name, args.clone()),
+            call(
+                "a",
+                "mcp__persona__persona_tool_call",
+                json!({"name":name,"arguments":args}),
+            ),
+        ] {
+            for position in 0..=2 {
+                let mut body = vec![
+                    call("b", "supervision_finish", json!({"visibility":"silent"})),
+                    result("b", r#"{"visibility":"silent"}"#, false),
+                ];
+                body.insert(position, action.clone());
+                check(&round("supervision", body.clone()), verdict(Some(UNKNOWN), None));
+                body.push(answer(NOISE, true));
+                // Ordinary unfinished work locks the round too, but only resumed work invalidates its finish.
+                let expected = if name == "Read" && position < 2 {
+                    verdict(Some(UNKNOWN), None)
+                } else {
+                    verdict(Some(FAILURE), Some(5))
+                };
+                check(&round("supervision", body), expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn receipts_can_close_prose_but_unrelated_tools_cannot_silence_a_failure() {
     let close = call(
         "a",
@@ -573,6 +611,90 @@ fn persisted_legacy_sources_must_match_the_managers_delivery() {
                 };
                 check(&input, expected);
             }
+        }
+    }
+}
+
+#[test]
+fn legacy_reactions_bind_both_ids_and_never_grant_a_fold() {
+    for (id, relay, reaction, bound) in [
+        ("segment-once:relay-a", "relay-a", "relay-a", true),
+        ("segment-once:relay-a", "relay-a", "relay-b", false),
+        ("segment-once:relay-a", "relay-a", "", false),
+        ("segment-once:relay-a", "relay-b", "relay-b", false),
+        ("segment-once:relay-a", "", "relay-a", false),
+        ("segment-once:sched-a", "sched-a", "sched-a", false),
+        ("app", "app", "app", false),
+        ("", "relay-a", "relay-a", true),
+        ("", "relay-a", "relay-b", false),
+    ] {
+        let source = json!({"kind":"reaction","relay_id":relay,"reaction_id":reaction});
+        // TimelineEntries has no class for a reaction without a silent reaction receipt.
+        check_segment(id, source, bound, UNKNOWN);
+    }
+}
+
+#[test]
+fn legacy_schedules_supply_display_provenance_but_not_fold_authority() {
+    for kind in ["patrol", "followup", "scheduled_task"] {
+        for (id, relay, bound) in [
+            ("segment-once:sched-a", "sched-a", true),
+            ("segment-once:sched-a", "", true),
+            ("segment-once:sched-a", "sched-b", false),
+            ("segment-once:relay-a", "relay-a", false),
+            ("app", "app", false),
+        ] {
+            // StructuredItemSource recognizes the delivery for display; raw ItemSource does not.
+            check_segment(id, json!({"kind":kind,"relay_id":relay,"title":"Run"}), bound, OWNER);
+        }
+        // A real follow-up template already supplies its own authorization (prompts.ParseInjected).
+        for failure in [false, true] {
+            let mut input = round("conversation", if failure { vec![answer(NOISE, true)] } else { vec![] });
+            let first = &mut input["items"][0];
+            first.as_object_mut().unwrap().remove("source");
+            first["client_msg_id"] = json!("segment-once:sched-a");
+            let source = json!({"kind":kind,"relay_id":"sched-a"});
+            first["text"] = json!(format!(
+                "<persona-context kind=\"message-source\">{source}</persona-context>\n⏰ Run（定时任务）\nCheck." // i18n-ignore: legacy wire template
+            ));
+            check(&input, verdict(failure.then_some(FAILURE), failure.then_some(2)));
+        }
+    }
+}
+
+fn check_segment(id: &str, source: Value, bound: bool, lock: &str) {
+    for control in [
+        "plain",
+        "peer",
+        "owner_quoted",
+        "owner_subscribed",
+        "sentinel",
+        "explicit",
+    ] {
+        for failure in [false, true] {
+            let mut input = round("conversation", if failure { vec![answer(NOISE, true)] } else { vec![] });
+            let first = &mut input["items"][0];
+            first.as_object_mut().unwrap().remove("source");
+            first["client_msg_id"] = json!(id);
+            let mut meta = source.clone();
+            match control {
+                "peer" => first["from"] = json!("other"),
+                "owner_quoted" | "owner_subscribed" => meta[control] = json!(true),
+                "sentinel" => meta["author"] = json!("user"),
+                "explicit" => first["source"] = json!({"kind":"conversation","owner_quoted":true}),
+                _ => (),
+            }
+            first["text"] = json!(format!(
+                r#"<persona-context kind="message-source">{meta}</persona-context>Run."#
+            ));
+            let display = bound && control == "plain";
+            check(
+                &input,
+                verdict(
+                    Some(if display { lock } else { OWNER }),
+                    (display && failure).then_some(2),
+                ),
+            );
         }
     }
 }

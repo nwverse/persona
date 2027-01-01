@@ -107,8 +107,27 @@ function ensureProjectionTargetsAttached(): void {
   });
 }
 
+// Isolate each optional probe: an older NAPI module may throw even on property access.
+function optionalReplay(resolve: () => (input: string) => string): ((input: string) => string) | undefined {
+  try {
+    if (typeof resolve() !== 'function') return undefined;
+  } catch (_) {
+    return undefined;
+  }
+  return (input: string): string => {
+    try {
+      return resolve()(input);
+    } catch (_) {
+      return '';
+    }
+  };
+}
+
 function buildNativeCoreHooks(): CoreProjectionHooks {
   const hooks: CoreProjectionHooks = {};
+  hooks.coreProjectAgentBots = optionalReplay(() => native.coreProjectAgentBots);
+  hooks.coreProjectAttention = optionalReplay(() => native.coreProjectAttention);
+  hooks.coreProjectBackgroundFold = optionalReplay(() => native.coreProjectBackgroundFold);
   try {
     if (typeof native.coreProjectSort === 'function') {
       hooks.coreProjectSort = (input: string): string => native.coreProjectSort(input);
@@ -247,21 +266,6 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
   } catch (_) {
     return hooks;
   }
-  // Probe independently: an older native module may throw on access to an absent symbol.
-  try {
-    if (typeof native.coreProjectBackgroundFold === 'function') {
-      hooks.coreProjectBackgroundFold = (input: string): string => {
-        try {
-          return native.coreProjectBackgroundFold(input);
-        } catch (_) {
-          // No verdict: leave folding to the pure-TS reader, never hide a round on error.
-          return '';
-        }
-      };
-    }
-  } catch (_) {
-    return hooks;
-  }
   return hooks;
 }
 
@@ -296,6 +300,8 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectSort) names.push('coreProjectSort');
   if (hooks.coreProjectAgentViews) names.push('coreProjectAgentViews');
   if (hooks.coreProjectNeedsYou) names.push('coreProjectNeedsYou');
+  if (hooks.coreProjectAgentBots) names.push('coreProjectAgentBots');
+  if (hooks.coreProjectAttention) names.push('coreProjectAttention');
   if (hooks.coreProjectEntries) names.push('coreProjectEntries');
   if (hooks.coreProjectTriage) names.push('coreProjectTriage');
   if (hooks.coreProjectSidebarChats) names.push('coreProjectSidebarChats');

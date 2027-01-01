@@ -12,7 +12,8 @@ name = "persona_core"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
-default = ["chat-search", "session-search"]
+default = ["agent-bots", "chat-search", "session-search"]
+agent-bots = ["persona-core-domain/agent-bots"]
 chat-search = ["persona-core-domain/chat-search"]
 session-search = ["persona-core-domain/session-search"]
 test-support = ["persona-core-runtime/test-support"]

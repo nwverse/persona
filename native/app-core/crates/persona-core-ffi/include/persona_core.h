@@ -77,6 +77,11 @@ PersonaCoreBytes persona_core_transport_frame(const uint8_t *input, size_t lengt
 // Projects one complete Agents snapshot (needs_you::Input) into ordered rows, badge_rows, badge and header.
 // bot_homes is the counted Home Chat subset and is omitted when zero.
 PersonaCoreBytes persona_core_project_needs_you(const uint8_t *input, size_t length);
+// Host replays only; run off the UI thread. Neither is exported by Android Release.
+// operation: row (computer, roster), order (rows, pins), or chats (machineId, node, mayCreate).
+PersonaCoreBytes persona_core_project_agent_bots(const uint8_t *input, size_t length);
+// One {sessions, interactions, mutes, cap?} snapshot -> {needs_you, more, items}. No push is sent.
+PersonaCoreBytes persona_core_project_attention(const uint8_t *input, size_t length);
 // Projects an Assistant snapshot with caller-supplied now (entries::Input) into the shared rows, platform
 // differences, activity and complete tray. Not exported by Android Release libraries.
 PersonaCoreBytes persona_core_project_entries(const uint8_t *input, size_t length);

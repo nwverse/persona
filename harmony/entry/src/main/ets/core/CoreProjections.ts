@@ -10,6 +10,9 @@ export interface CoreProjectionHooks {
   coreProjectSort?: (input: string) => string;
   coreProjectAgentViews?: (input: string) => string;
   coreProjectNeedsYou?: (input: string) => string;
+  /** Optional off-thread replays. The manager still supplies live rows and counts. */
+  coreProjectAgentBots?: (input: string) => string;
+  coreProjectAttention?: (input: string) => string;
   /** Optional snapshot replay only. The manager's conversation tray remains authoritative. */
   coreProjectEntries?: (input: string) => string;
   /** Optional replay only. Never overrides the manager's To-do list or counts. */
@@ -58,6 +61,8 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectSort) next.coreProjectSort = source.coreProjectSort;
   if (source.coreProjectAgentViews) next.coreProjectAgentViews = source.coreProjectAgentViews;
   if (source.coreProjectNeedsYou) next.coreProjectNeedsYou = source.coreProjectNeedsYou;
+  if (source.coreProjectAgentBots) next.coreProjectAgentBots = source.coreProjectAgentBots;
+  if (source.coreProjectAttention) next.coreProjectAttention = source.coreProjectAttention;
   if (source.coreProjectEntries) next.coreProjectEntries = source.coreProjectEntries;
   if (source.coreProjectTriage) next.coreProjectTriage = source.coreProjectTriage;
   if (source.coreProjectSidebarChats) next.coreProjectSidebarChats = source.coreProjectSidebarChats;
@@ -107,6 +112,8 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectSort) merged.coreProjectSort = hooks.coreProjectSort;
   if (hooks.coreProjectAgentViews) merged.coreProjectAgentViews = hooks.coreProjectAgentViews;
   if (hooks.coreProjectNeedsYou) merged.coreProjectNeedsYou = hooks.coreProjectNeedsYou;
+  if (hooks.coreProjectAgentBots) merged.coreProjectAgentBots = hooks.coreProjectAgentBots;
+  if (hooks.coreProjectAttention) merged.coreProjectAttention = hooks.coreProjectAttention;
   if (hooks.coreProjectEntries) merged.coreProjectEntries = hooks.coreProjectEntries;
   if (hooks.coreProjectTriage) merged.coreProjectTriage = hooks.coreProjectTriage;
   if (hooks.coreProjectSidebarChats) merged.coreProjectSidebarChats = hooks.coreProjectSidebarChats;
@@ -162,8 +169,19 @@ export function projectSideFoldOrFallback<T>(input: string, decode: (json: strin
 }
 
 /** Optional off-thread replay. Leave the existing pure-TS reader in charge if native is unavailable. */
+export function projectAgentBotsOr(input: string, pureTS: () => string): string {
+  return replayOr(activeHooks.coreProjectAgentBots, input, pureTS);
+}
+
+export function projectAttentionOr(input: string, pureTS: () => string): string {
+  return replayOr(activeHooks.coreProjectAttention, input, pureTS);
+}
+
 export function projectBackgroundFoldOr(input: string, pureTS: () => string): string {
-  const hook = activeHooks.coreProjectBackgroundFold;
+  return replayOr(activeHooks.coreProjectBackgroundFold, input, pureTS);
+}
+
+function replayOr(hook: ((input: string) => string) | undefined, input: string, pureTS: () => string): string {
   if (!hook) return pureTS();
   let result: string;
   try {
