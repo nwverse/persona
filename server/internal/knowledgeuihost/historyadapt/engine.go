@@ -229,10 +229,9 @@ func (r *session) open() error {
 	}
 	var archives []history.ArchiveSource
 	unavailableControl := false
-	saved, savedErr := sourceStatus(a.DataDir())
-	if savedErr != nil {
-		return savedErr
-	}
+	// File-level read failures must reach getStatus under an approved grant,
+	// where the existing persistence-stop path records and reports them.
+	saved, _ := sourceStatus(a.DataDir())
 	for _, src := range cfg.Sources {
 		if r.releaseOnly != "" && src.Name != r.releaseOnly {
 			continue
