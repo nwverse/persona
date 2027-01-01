@@ -698,6 +698,9 @@ class TaskWorkspaceModel(
     // response can never compare equal to a post-refresh request even if generations collide.
     private val okrDetailSeq = AtomicLong(0L)
     private val latestDetailSeqByKey = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    // Model-wide snapshot epoch: never resets on direction/account switches, so revisiting a
+    // direction cannot reuse a prior visit's generation number and accept its stale responses.
+    private val okrEpoch = AtomicLong(0L)
 
     private val _state = MutableStateFlow(
         TaskWorkspaceUiState(
@@ -970,7 +973,10 @@ class TaskWorkspaceModel(
         overviewSeq.incrementAndGet()
         _state.update { prev ->
             prev.copy(
-                okr = DirectionOkrUiState(scopeKey = scopeId),
+                okr = DirectionOkrUiState(
+                    scopeKey = scopeId,
+                    okrSnapshotGen = okrEpoch.incrementAndGet(),
+                ),
                 okrOverview = if (clearOverview) OkrOverviewState() else prev.okrOverview,
             )
         }
@@ -1007,7 +1013,7 @@ class TaskWorkspaceModel(
                     unavailable = false,
                     // A new snapshot generation invalidates on-demand task details and page
                     // tokens; in-flight responses are dropped by the generation/token checks.
-                    okrSnapshotGen = prev.okr.okrSnapshotGen + 1,
+                    okrSnapshotGen = okrEpoch.incrementAndGet(),
                     linkedTaskDetails = emptyMap(),
                     loadingLinkedTaskIds = emptySet(),
                 ),

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -26,6 +27,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import persona.core.designsystem.JButton
@@ -295,6 +297,8 @@ private fun OkrKeyResultRow(
     } else {
         stringResource(R.string.task_workspace_okr_kr_expand, kr.title)
     }
+    val stateExpandedLabel = stringResource(R.string.task_workspace_okr_state_expanded)
+    val stateCollapsedLabel = stringResource(R.string.task_workspace_okr_state_collapsed)
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -303,12 +307,20 @@ private fun OkrKeyResultRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(min = Tokens.MinTouch.android)
                 .testTag("task-workspace-okr-kr-${kr.id}")
                 .clickable(
                     role = Role.Button,
                     onClickLabel = expandDescription,
                     onClick = onToggle,
                 )
+                .semantics {
+                    stateDescription = if (expanded) {
+                        stateExpandedLabel
+                    } else {
+                        stateCollapsedLabel
+                    }
+                }
                 .padding(vertical = Tokens.Space.s),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -399,6 +411,7 @@ private fun OkrKeyResultRow(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .heightIn(min = Tokens.MinTouch.android)
                                         .clip(PersonaTheme.shapes.controlShape)
                                         .clickable(role = Role.Button) { onOpenTask(taskId) }
                                         .testTag("task-workspace-okr-task-$taskId")
@@ -407,6 +420,13 @@ private fun OkrKeyResultRow(
                                 ) {
                                     JStatusDot(status = task.status, size = Tokens.Size.dotS)
                                     Spacer(Modifier.width(Tokens.Space.s))
+                                    Text(
+                                        text = task.status.localizedLabel,
+                                        style = PersonaTheme.type.micro,
+                                        color = PersonaTheme.palette.ink3,
+                                        maxLines = 1,
+                                    )
+                                    Spacer(Modifier.width(Tokens.Space.xs))
                                     Text(
                                         text = task.title,
                                         style = PersonaTheme.type.callout,
@@ -429,6 +449,7 @@ private fun OkrKeyResultRow(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .heightIn(min = Tokens.MinTouch.android)
                                         .padding(vertical = Tokens.Space.xs)
                                         .testTag("task-workspace-okr-task-placeholder-$taskId")
                                         .semantics {
@@ -782,6 +803,7 @@ private fun OkrOverviewRow(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = Tokens.MinTouch.android)
             .clip(PersonaTheme.shapes.controlShape)
             .clickable(role = Role.Button, onClickLabel = openDescription, onClick = onClick)
             .testTag("task-workspace-okr-overview-dir-${item.directionId}")

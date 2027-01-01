@@ -828,6 +828,28 @@ class TaskWorkspaceModelsTest {
     }
 
     @Test
+    fun snapshotGenerationNeverRepeatsAcrossDirectionRevisits() = runTest {
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ -> snapshotWire(dir) },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+
+        model.selectDirection("dir_a")
+        val genA = model.state.value.okr.okrSnapshotGen
+        model.selectDirection("dir_b")
+        val genB = model.state.value.okr.okrSnapshotGen
+        model.selectDirection("dir_a")
+        val genARevisit = model.state.value.okr.okrSnapshotGen
+
+        assertTrue("A gen $genA must be > 0", genA > 0L)
+        assertTrue("B gen $genB must exceed A $genA", genB > genA)
+        assertTrue(
+            "revisit gen $genARevisit must exceed B $genB and never reuse A",
+            genARevisit > genB,
+        )
+    }
+
+    @Test
     fun linkedTaskDetailHydratesTaskAbsentFromActiveMap() = runTest {
         val fake = FakeTaskWorkspaceApi(
             directionOkr = { dir, _ -> snapshotWire(dir, linkedTaskIds = listOf("t_closed")) },

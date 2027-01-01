@@ -180,6 +180,8 @@
     <string name="task_workspace_okr_kr_status_paused">Paused</string>
     <string name="task_workspace_okr_kr_expand">Show details for %1$s</string>
     <string name="task_workspace_okr_kr_collapse">Hide details for %1$s</string>
+    <string name="task_workspace_okr_state_expanded">Expanded</string>
+    <string name="task_workspace_okr_state_collapsed">Collapsed</string>
     <string name="task_workspace_okr_kr_criteria_label">Acceptance criteria</string>
     <string name="task_workspace_okr_kr_criteria_empty">No acceptance criteria listed.</string>
     <string name="task_workspace_okr_kr_notes_label">Progress notes</string>

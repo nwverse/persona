@@ -180,6 +180,8 @@
     <string name="task_workspace_okr_kr_status_paused">一時停止</string>
     <string name="task_workspace_okr_kr_expand">%1$s の詳細を表示</string>
     <string name="task_workspace_okr_kr_collapse">%1$s の詳細を非表示</string>
+    <string name="task_workspace_okr_state_expanded">展開済み</string>
+    <string name="task_workspace_okr_state_collapsed">折りたたみ</string>
     <string name="task_workspace_okr_kr_criteria_label">受け入れ基準</string>
     <string name="task_workspace_okr_kr_criteria_empty">受け入れ基準は登録されていません。</string>
     <string name="task_workspace_okr_kr_notes_label">進捗メモ</string>

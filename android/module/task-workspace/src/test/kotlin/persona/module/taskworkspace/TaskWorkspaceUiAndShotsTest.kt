@@ -879,6 +879,58 @@ class TaskWorkspaceUiAndShotsTest {
 
     @Config(sdk = [35], qualifiers = "en-w360dp-h2400dp-xhdpi")
     @Test
+    fun interactiveOkrRowsMeetMinimumTouchTarget() {
+        val state = sampleOkrUiState()
+        rule.setContent {
+            OkrShotHost(dark = false) {
+                DirectionOkrBoardCard(
+                    okr = state,
+                    resolveTask = { id ->
+                        if (id == "t_epic") OkrLinkedTask(id, "Android Task Workspace module", Status.Working) else null
+                    },
+                    onOpenTask = {},
+                    onRefresh = {},
+                    onToggleKr = {},
+                    onLoadMoreNotes = {},
+                    onLoadMorePoints = {},
+                )
+            }
+        }
+        val minPx = with(rule.density) { persona.core.designsystem.Tokens.MinTouch.android.toPx() }
+        val krHeight = rule.onNodeWithTag("task-workspace-okr-kr-kr_startup")
+            .fetchSemanticsNode().boundsInRoot.height
+        assertTrue("KR row height $krHeight < $minPx", krHeight >= minPx - 1f)
+
+        rule.onNodeWithTag("task-workspace-okr-kr-kr_startup").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("task-workspace-okr-kr-kr_startup")
+            .assert(
+                androidx.compose.ui.test.SemanticsMatcher.expectValue(
+                    androidx.compose.ui.semantics.SemanticsProperties.StateDescription,
+                    "Expanded",
+                ),
+            )
+        val taskHeight = rule.onNodeWithTag("task-workspace-okr-task-t_epic")
+            .fetchSemanticsNode().boundsInRoot.height
+        assertTrue("Task row height $taskHeight < $minPx", taskHeight >= minPx - 1f)
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h1000dp-xhdpi")
+    @Test
+    fun overviewRowsMeetMinimumTouchTarget() {
+        rule.setContent {
+            OkrShotHost(dark = false) {
+                DirectionOkrOverviewCard(state = sampleOverviewState(), onSelectDirection = {})
+            }
+        }
+        val minPx = with(rule.density) { persona.core.designsystem.Tokens.MinTouch.android.toPx() }
+        val height = rule.onNodeWithTag("task-workspace-okr-overview-dir-dir_mobile")
+            .fetchSemanticsNode().boundsInRoot.height
+        assertTrue("Overview row height $height < $minPx", height >= minPx - 1f)
+    }
+
+    @Config(sdk = [35], qualifiers = "en-w360dp-h2400dp-xhdpi")
+    @Test
     fun captureDirectionOkrLightDarkFullBoardShots() {
         var dark by mutableStateOf(false)
         val state = sampleOkrUiState()

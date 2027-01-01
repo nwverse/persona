@@ -180,6 +180,8 @@
     <string name="task_workspace_okr_kr_status_paused">已暂停</string>
     <string name="task_workspace_okr_kr_expand">展开 %1$s 的详情</string>
     <string name="task_workspace_okr_kr_collapse">收起 %1$s 的详情</string>
+    <string name="task_workspace_okr_state_expanded">已展开</string>
+    <string name="task_workspace_okr_state_collapsed">已收起</string>
     <string name="task_workspace_okr_kr_criteria_label">验收标准</string>
     <string name="task_workspace_okr_kr_criteria_empty">暂未列出验收标准。</string>
     <string name="task_workspace_okr_kr_notes_label">进展记录</string>
