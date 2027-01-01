@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"pgregory.net/rapid"
+
+	"github.com/nwverse/persona/server/internal/modules/computer-use/nodecua/grounding"
 )
 
 // TestRapidSoMAnnotateAndValidate checks deterministic Set-of-Marks generation, strict bounds and result validation
@@ -81,15 +83,15 @@ func TestRapidSoMAnnotateAndValidate(t *testing.T) {
 		conf := rapid.Float64Range(-0.5, 1.5).Draw(rt, "conf")
 		ambiguous := rapid.Bool().Draw(rt, "ambiguous")
 		candidates := rapid.IntRange(0, 3).Draw(rt, "candidates")
-		res := GroundResult{Confidence: conf, Ambiguous: ambiguous, Candidates: candidates}
+		res := grounding.GroundResult{Confidence: conf, Ambiguous: ambiguous, Candidates: candidates}
 		if usePoint {
-			res.Point = &GroundPoint{X: px, Y: py}
+			res.Point = &grounding.GroundPoint{X: px, Y: py}
 		} else {
 			res.MarkID = markID
 		}
 
 		wantCode := ""
-		var wantPoint GroundPoint
+		var wantPoint grounding.GroundPoint
 		switch {
 		case ambiguous || candidates > 1:
 			wantCode = controlCodeAmbiguousTarget
@@ -101,7 +103,7 @@ func TestRapidSoMAnnotateAndValidate(t *testing.T) {
 			if px < 0 || py < 0 || px >= width || py >= height {
 				wantCode = controlCodeGroundingBounds
 			} else {
-				wantPoint = GroundPoint{X: px, Y: py}
+				wantPoint = grounding.GroundPoint{X: px, Y: py}
 			}
 		case markID == 0:
 			wantCode = controlCodeGroundingInvalid
@@ -109,7 +111,7 @@ func TestRapidSoMAnnotateAndValidate(t *testing.T) {
 			wantCode = controlCodeGroundingBounds
 		default:
 			m := ann.Marks[markID-1]
-			wantPoint = GroundPoint{X: m.CenterX, Y: m.CenterY}
+			wantPoint = grounding.GroundPoint{X: m.CenterX, Y: m.CenterY}
 		}
 		pt, code, _ := validateGroundResult(res, ann.Marks, width, height)
 		if code != wantCode {

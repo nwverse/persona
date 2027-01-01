@@ -27,6 +27,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/modules/computer-use/nodecua/grounding"
 	"github.com/nwverse/persona/server/internal/protectedapps"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -54,65 +55,19 @@ const (
 	controlCodeCoordinateUnmapped = "coordinate_unmapped"
 )
 
-// GroundPoint is a point in captured frame pixels.
-type GroundPoint struct {
-	X int
-	Y int
-}
-
-// GroundMark is one deterministic Set-of-Marks candidate in captured frame pixels.
-type GroundMark struct {
-	ID      int
-	X       int
-	Y       int
-	Width   int
-	Height  int
-	CenterX int
-	CenterY int
-}
-
-// GroundRequest is one visual grounding request. Frame is the annotated PNG produced by the deterministic SoM
-// annotator; Marks describes the numbered markers drawn on it. Target is a short non-secret description of the
-// semantic target lookup.
-type GroundRequest struct {
-	Protocol  string
-	Target    string
-	Frame     []byte
-	MediaType string
-	Width     int
-	Height    int
-	Marks     []GroundMark
-}
-
-// GroundResult is the grounder's answer: exactly one of MarkID or Point, a confidence in [0, 1], and optional
-// ambiguity signals. Ambiguous, Candidates > 1, low confidence, out-of-bounds or malformed results fail closed.
-type GroundResult struct {
-	MarkID     int
-	Point      *GroundPoint
-	Confidence float64
-	Ambiguous  bool
-	Candidates int
-}
-
-// VisionGrounder is the injected visual grounding seam. Implementations may call a model or other service; nodecua
-// itself never performs external network calls. Ground must honor ctx cancellation and deadline.
-type VisionGrounder interface {
-	Ground(ctx context.Context, req GroundRequest) (GroundResult, error)
-}
-
 var (
 	visionGrounderMu   sync.RWMutex
-	visionGrounderHost VisionGrounder
+	visionGrounderHost grounding.VisionGrounder
 )
 
 // SetVisionGrounder installs the node's visual grounder. Called once by the composition root; nil clears it.
-func SetVisionGrounder(g VisionGrounder) {
+func SetVisionGrounder(g grounding.VisionGrounder) {
 	visionGrounderMu.Lock()
 	defer visionGrounderMu.Unlock()
 	visionGrounderHost = g
 }
 
-func currentVisionGrounder() VisionGrounder {
+func currentVisionGrounder() grounding.VisionGrounder {
 	visionGrounderMu.RLock()
 	defer visionGrounderMu.RUnlock()
 	return visionGrounderHost
@@ -160,7 +115,7 @@ type somAnnotation struct {
 	MediaType string
 	Width     int
 	Height    int
-	Marks     []GroundMark
+	Marks     []grounding.GroundMark
 }
 
 // somGrid chooses a deterministic bounded grid for width x height: at most groundingMaxMarks cells, each cell at
@@ -202,12 +157,12 @@ func somGrid(width, height int) (cols, rows int) {
 }
 
 // buildSoMMarks partitions the frame into bounded integer grid cells with stable row-major mark IDs 1..N.
-func buildSoMMarks(width, height int) []GroundMark {
+func buildSoMMarks(width, height int) []grounding.GroundMark {
 	cols, rows := somGrid(width, height)
 	if cols == 0 || rows == 0 {
 		return nil
 	}
-	marks := make([]GroundMark, 0, cols*rows)
+	marks := make([]grounding.GroundMark, 0, cols*rows)
 	id := 1
 	for r := 0; r < rows; r++ {
 		y0 := r * height / rows
@@ -218,7 +173,7 @@ func buildSoMMarks(width, height int) []GroundMark {
 			if x1 <= x0 || y1 <= y0 {
 				continue
 			}
-			marks = append(marks, GroundMark{
+			marks = append(marks, grounding.GroundMark{
 				ID: id, X: x0, Y: y0, Width: x1 - x0, Height: y1 - y0,
 				CenterX: (x0 + x1) / 2, CenterY: (y0 + y1) / 2,
 			})
@@ -269,7 +224,7 @@ func drawRectOutline(img *image.RGBA, r image.Rectangle, thickness int, c color.
 }
 
 // drawSoMMark draws one crisp bounded cell border and numbered label fully clipped to the cell and image bounds.
-func drawSoMMark(img *image.RGBA, mark GroundMark) {
+func drawSoMMark(img *image.RGBA, mark grounding.GroundMark) {
 	cell := image.Rect(mark.X, mark.Y, mark.X+mark.Width, mark.Y+mark.Height).Intersect(img.Bounds())
 	if cell.Empty() {
 		return
@@ -386,39 +341,39 @@ func annotateSoMFrame(raw []byte) (somAnnotation, error) {
 
 // validateGroundResult enforces the fail-closed grounding result contract: no ambiguity, confidence at or above
 // the minimum threshold, exactly one of mark ID or point, and strict image bounds.
-func validateGroundResult(res GroundResult, marks []GroundMark, width, height int) (GroundPoint, string, string) {
+func validateGroundResult(res grounding.GroundResult, marks []grounding.GroundMark, width, height int) (grounding.GroundPoint, string, string) {
 	if res.Ambiguous || res.Candidates > 1 {
-		return GroundPoint{}, controlCodeAmbiguousTarget, "visual grounder returned an ambiguous target"
+		return grounding.GroundPoint{}, controlCodeAmbiguousTarget, "visual grounder returned an ambiguous target"
 	}
 	if math.IsNaN(res.Confidence) || math.IsInf(res.Confidence, 0) || res.Confidence > 1 {
-		return GroundPoint{}, controlCodeGroundingInvalid, "visual grounder returned an invalid confidence"
+		return grounding.GroundPoint{}, controlCodeGroundingInvalid, "visual grounder returned an invalid confidence"
 	}
 	if res.Confidence < groundingMinConfidence {
-		return GroundPoint{}, controlCodeGroundingLowConf, "visual grounder confidence is below the minimum threshold"
+		return grounding.GroundPoint{}, controlCodeGroundingLowConf, "visual grounder confidence is below the minimum threshold"
 	}
 	hasMark := res.MarkID != 0
 	hasPoint := res.Point != nil
 	if hasMark == hasPoint {
-		return GroundPoint{}, controlCodeGroundingInvalid, "visual grounder must return exactly one mark id or point"
+		return grounding.GroundPoint{}, controlCodeGroundingInvalid, "visual grounder must return exactly one mark id or point"
 	}
-	var p GroundPoint
+	var p grounding.GroundPoint
 	if hasMark {
 		found := false
 		for _, mark := range marks {
 			if mark.ID == res.MarkID {
-				p = GroundPoint{X: mark.CenterX, Y: mark.CenterY}
+				p = grounding.GroundPoint{X: mark.CenterX, Y: mark.CenterY}
 				found = true
 				break
 			}
 		}
 		if !found {
-			return GroundPoint{}, controlCodeGroundingBounds, "visual grounder returned an out-of-bounds mark id"
+			return grounding.GroundPoint{}, controlCodeGroundingBounds, "visual grounder returned an out-of-bounds mark id"
 		}
 	} else {
 		p = *res.Point
 	}
 	if p.X < 0 || p.Y < 0 || p.X >= width || p.Y >= height {
-		return GroundPoint{}, controlCodeGroundingBounds, "visual grounder returned out-of-bounds coordinates"
+		return grounding.GroundPoint{}, controlCodeGroundingBounds, "visual grounder returned out-of-bounds coordinates"
 	}
 	return p, "", ""
 }
@@ -437,7 +392,7 @@ func validGroundingWindow(w *proto.PersonaControlWindow) bool {
 
 // mapGroundPoint maps a captured frame pixel into global display points using the target window geometry and fails
 // closed when the window is unavailable, the frame does not match the window image, or the result is out of bounds.
-func mapGroundPoint(tree *proto.PersonaControlTree, frameW, frameH int, p GroundPoint) (int, int, string, string) {
+func mapGroundPoint(tree *proto.PersonaControlTree, frameW, frameH int, p grounding.GroundPoint) (int, int, string, string) {
 	if p.X < 0 || p.Y < 0 || p.X >= frameW || p.Y >= frameH {
 		return 0, 0, controlCodeGroundingBounds, "grounded point is outside the captured frame"
 	}
@@ -531,47 +486,38 @@ func groundedActionSupportsCoordinates(op string) bool {
 	}
 }
 
-// callVisionGrounder invokes the injected grounder with a bounded timeout and a panic-safe asynchronous wait so a
-// stuck grounder can never exceed the step or grounding deadline. No retry is attempted.
-func callVisionGrounder(ctx context.Context, g VisionGrounder, req GroundRequest) (GroundResult, string, string) {
+// callVisionGrounder invokes the injected grounder with a bounded timeout and an asynchronous wait so a stuck
+// grounder can never exceed the step or grounding deadline. No retry is attempted.
+func callVisionGrounder(ctx context.Context, g grounding.VisionGrounder, req grounding.GroundRequest) (grounding.GroundResult, string, string) {
 	if code := groundingContextCode(ctx.Err()); code != "" {
-		return GroundResult{}, code, "visual grounding timed out or was canceled"
+		return grounding.GroundResult{}, code, "visual grounding timed out or was canceled"
 	}
 	gctx, cancel := context.WithTimeout(ctx, groundingCallTimeout)
 	defer cancel()
 	type groundCallResult struct {
-		res      GroundResult
-		err      error
-		panicked bool
+		res grounding.GroundResult
+		err error
 	}
 	ch := make(chan groundCallResult, 1)
 	go func() {
-		defer func() {
-			if recover() != nil {
-				ch <- groundCallResult{panicked: true}
-			}
-		}()
 		res, err := g.Ground(gctx, req)
 		ch <- groundCallResult{res: res, err: err}
 	}()
 	select {
 	case <-gctx.Done():
 		if code := groundingContextCode(gctx.Err()); code != "" {
-			return GroundResult{}, code, "visual grounding timed out or was canceled"
+			return grounding.GroundResult{}, code, "visual grounding timed out or was canceled"
 		}
-		return GroundResult{}, controlCodeGroundingFailed, "visual grounding failed"
+		return grounding.GroundResult{}, controlCodeGroundingFailed, "visual grounding failed"
 	case out := <-ch:
-		if out.panicked {
-			return GroundResult{}, controlCodeGroundingFailed, "visual grounding failed"
-		}
 		if out.err != nil {
 			if code := groundingContextCode(out.err); code != "" {
-				return GroundResult{}, code, "visual grounding timed out or was canceled"
+				return grounding.GroundResult{}, code, "visual grounding timed out or was canceled"
 			}
 			if code := groundingContextCode(gctx.Err()); code != "" {
-				return GroundResult{}, code, "visual grounding timed out or was canceled"
+				return grounding.GroundResult{}, code, "visual grounding timed out or was canceled"
 			}
-			return GroundResult{}, controlCodeGroundingFailed, "visual grounding failed"
+			return grounding.GroundResult{}, controlCodeGroundingFailed, "visual grounding failed"
 		}
 		return out.res, "", ""
 	}
@@ -667,7 +613,7 @@ func (s *controlService) groundBatchTarget(ctx context.Context, state *batchExec
 		return groundedTarget{}, code, "visual grounding timed out or was canceled"
 	}
 	// Never log or receipt the frame bytes; the grounder sees only the annotated frame and mark table.
-	req := GroundRequest{
+	req := grounding.GroundRequest{
 		Protocol:  personaGroundingV1,
 		Target:    groundingTargetText(step),
 		Frame:     ann.Frame,

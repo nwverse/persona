@@ -18,18 +18,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/modules/computer-use/nodecua/grounding"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type fakeVisionGrounder struct {
 	mu     sync.Mutex
-	calls  []GroundRequest
-	result GroundResult
+	calls  []grounding.GroundRequest
+	result grounding.GroundResult
 	err    error
 	block  <-chan struct{}
 }
 
-func (g *fakeVisionGrounder) Ground(ctx context.Context, req GroundRequest) (GroundResult, error) {
+func (g *fakeVisionGrounder) Ground(ctx context.Context, req grounding.GroundRequest) (grounding.GroundResult, error) {
 	g.mu.Lock()
 	g.calls = append(g.calls, req)
 	block := g.block
@@ -40,7 +41,7 @@ func (g *fakeVisionGrounder) Ground(ctx context.Context, req GroundRequest) (Gro
 		<-block
 	}
 	if err != nil {
-		return GroundResult{}, err
+		return grounding.GroundResult{}, err
 	}
 	return result, nil
 }
@@ -51,16 +52,16 @@ func (g *fakeVisionGrounder) callCount() int {
 	return len(g.calls)
 }
 
-func (g *fakeVisionGrounder) lastCall() GroundRequest {
+func (g *fakeVisionGrounder) lastCall() grounding.GroundRequest {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if len(g.calls) == 0 {
-		return GroundRequest{}
+		return grounding.GroundRequest{}
 	}
 	return g.calls[len(g.calls)-1]
 }
 
-func setTestVisionGrounder(t *testing.T, g VisionGrounder) {
+func setTestVisionGrounder(t *testing.T, g grounding.VisionGrounder) {
 	t.Helper()
 	old := currentVisionGrounder()
 	SetVisionGrounder(g)
@@ -327,28 +328,28 @@ func TestSoMGridDeterministicAndBounded(t *testing.T) {
 func TestValidateGroundResultFailClosed(t *testing.T) {
 	marks := buildSoMMarks(320, 240)
 	valid := marks[4]
-	inside := GroundPoint{X: 10, Y: 20}
+	inside := grounding.GroundPoint{X: 10, Y: 20}
 	cases := []struct {
 		name     string
-		res      GroundResult
+		res      grounding.GroundResult
 		wantCode string
-		wantPt   *GroundPoint
+		wantPt   *grounding.GroundPoint
 	}{
-		{"mark accepted", GroundResult{MarkID: valid.ID, Confidence: 0.9}, "", &GroundPoint{X: valid.CenterX, Y: valid.CenterY}},
-		{"point accepted", GroundResult{Point: &inside, Confidence: 0.7}, "", &inside},
-		{"ambiguous flag", GroundResult{MarkID: valid.ID, Confidence: 0.99, Ambiguous: true}, controlCodeAmbiguousTarget, nil},
-		{"multiple candidates", GroundResult{MarkID: valid.ID, Confidence: 0.99, Candidates: 2}, controlCodeAmbiguousTarget, nil},
-		{"low confidence", GroundResult{MarkID: valid.ID, Confidence: 0.2}, controlCodeGroundingLowConf, nil},
-		{"confidence above one", GroundResult{MarkID: valid.ID, Confidence: 1.2}, controlCodeGroundingInvalid, nil},
-		{"nan confidence", GroundResult{MarkID: valid.ID, Confidence: math.NaN()}, controlCodeGroundingInvalid, nil},
-		{"inf confidence", GroundResult{MarkID: valid.ID, Confidence: math.Inf(1)}, controlCodeGroundingInvalid, nil},
-		{"mark out of range", GroundResult{MarkID: len(marks) + 1, Confidence: 0.9}, controlCodeGroundingBounds, nil},
-		{"negative mark", GroundResult{MarkID: -1, Confidence: 0.9}, controlCodeGroundingBounds, nil},
-		{"negative x", GroundResult{Point: &GroundPoint{X: -1, Y: 5}, Confidence: 0.9}, controlCodeGroundingBounds, nil},
-		{"x at width", GroundResult{Point: &GroundPoint{X: 320, Y: 5}, Confidence: 0.9}, controlCodeGroundingBounds, nil},
-		{"y at height", GroundResult{Point: &GroundPoint{X: 5, Y: 240}, Confidence: 0.9}, controlCodeGroundingBounds, nil},
-		{"both mark and point", GroundResult{MarkID: valid.ID, Point: &inside, Confidence: 0.9}, controlCodeGroundingInvalid, nil},
-		{"neither mark nor point", GroundResult{Confidence: 0.9}, controlCodeGroundingInvalid, nil},
+		{"mark accepted", grounding.GroundResult{MarkID: valid.ID, Confidence: 0.9}, "", &grounding.GroundPoint{X: valid.CenterX, Y: valid.CenterY}},
+		{"point accepted", grounding.GroundResult{Point: &inside, Confidence: 0.7}, "", &inside},
+		{"ambiguous flag", grounding.GroundResult{MarkID: valid.ID, Confidence: 0.99, Ambiguous: true}, controlCodeAmbiguousTarget, nil},
+		{"multiple candidates", grounding.GroundResult{MarkID: valid.ID, Confidence: 0.99, Candidates: 2}, controlCodeAmbiguousTarget, nil},
+		{"low confidence", grounding.GroundResult{MarkID: valid.ID, Confidence: 0.2}, controlCodeGroundingLowConf, nil},
+		{"confidence above one", grounding.GroundResult{MarkID: valid.ID, Confidence: 1.2}, controlCodeGroundingInvalid, nil},
+		{"nan confidence", grounding.GroundResult{MarkID: valid.ID, Confidence: math.NaN()}, controlCodeGroundingInvalid, nil},
+		{"inf confidence", grounding.GroundResult{MarkID: valid.ID, Confidence: math.Inf(1)}, controlCodeGroundingInvalid, nil},
+		{"mark out of range", grounding.GroundResult{MarkID: len(marks) + 1, Confidence: 0.9}, controlCodeGroundingBounds, nil},
+		{"negative mark", grounding.GroundResult{MarkID: -1, Confidence: 0.9}, controlCodeGroundingBounds, nil},
+		{"negative x", grounding.GroundResult{Point: &grounding.GroundPoint{X: -1, Y: 5}, Confidence: 0.9}, controlCodeGroundingBounds, nil},
+		{"x at width", grounding.GroundResult{Point: &grounding.GroundPoint{X: 320, Y: 5}, Confidence: 0.9}, controlCodeGroundingBounds, nil},
+		{"y at height", grounding.GroundResult{Point: &grounding.GroundPoint{X: 5, Y: 240}, Confidence: 0.9}, controlCodeGroundingBounds, nil},
+		{"both mark and point", grounding.GroundResult{MarkID: valid.ID, Point: &inside, Confidence: 0.9}, controlCodeGroundingInvalid, nil},
+		{"neither mark nor point", grounding.GroundResult{Confidence: 0.9}, controlCodeGroundingInvalid, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -365,21 +366,21 @@ func TestValidateGroundResultFailClosed(t *testing.T) {
 
 func TestMapGroundPointBoundsAndGeometry(t *testing.T) {
 	tree := groundingTestTree()
-	gx, gy, code, _ := mapGroundPoint(tree, 320, 240, GroundPoint{X: 159, Y: 17})
+	gx, gy, code, _ := mapGroundPoint(tree, 320, 240, grounding.GroundPoint{X: 159, Y: 17})
 	if code != "" || gx != 180 || gy != 59 {
 		t.Fatalf("mapped = (%d,%d) code=%q, want (180,59)", gx, gy, code)
 	}
-	if _, _, code, _ := mapGroundPoint(tree, 320, 240, GroundPoint{X: 320, Y: 0}); code != controlCodeGroundingBounds {
+	if _, _, code, _ := mapGroundPoint(tree, 320, 240, grounding.GroundPoint{X: 320, Y: 0}); code != controlCodeGroundingBounds {
 		t.Fatalf("out-of-frame code = %q", code)
 	}
-	if _, _, code, _ := mapGroundPoint(tree, 640, 480, GroundPoint{X: 10, Y: 10}); code != controlCodeCoordinateUnmapped {
+	if _, _, code, _ := mapGroundPoint(tree, 640, 480, grounding.GroundPoint{X: 10, Y: 10}); code != controlCodeCoordinateUnmapped {
 		t.Fatalf("frame mismatch code = %q", code)
 	}
-	if _, _, code, _ := mapGroundPoint(&proto.PersonaControlTree{}, 320, 240, GroundPoint{X: 10, Y: 10}); code != controlCodeCoordinateUnmapped {
+	if _, _, code, _ := mapGroundPoint(&proto.PersonaControlTree{}, 320, 240, grounding.GroundPoint{X: 10, Y: 10}); code != controlCodeCoordinateUnmapped {
 		t.Fatalf("missing window code = %q", code)
 	}
 	negative := &proto.PersonaControlTree{Window: &proto.PersonaControlWindow{X: -100, Y: -50, Width: 160, Height: 120, Scale: 2}}
-	gx, gy, code, _ = mapGroundPoint(negative, 320, 240, GroundPoint{X: 0, Y: 0})
+	gx, gy, code, _ = mapGroundPoint(negative, 320, 240, grounding.GroundPoint{X: 0, Y: 0})
 	if code != "" || gx != -100 || gy != -50 {
 		t.Fatalf("negative origin mapped = (%d,%d) code=%q", gx, gy, code)
 	}
@@ -400,7 +401,7 @@ func TestGroundingStatusSignal(t *testing.T) {
 func TestGroundingUnknownProtocolRejectedBeforeExecution(t *testing.T) {
 	h := &batchFakeHelper{tree: groundingTestTree(), screen: benignGroundingScreen(), screenImage: testGroundingPNG(t, 320, 240)}
 	svc := newBatchTestService(t, h)
-	g := &fakeVisionGrounder{result: GroundResult{MarkID: 1, Confidence: 0.9}}
+	g := &fakeVisionGrounder{result: grounding.GroundResult{MarkID: 1, Confidence: 0.9}}
 	setTestVisionGrounder(t, g)
 	openBatchLease(t, svc, "TextEdit", 1)
 	before := len(helperSeenRequests(h))
@@ -417,7 +418,7 @@ func TestGroundingNotRequestedOrMissingGrounderFailsClosed(t *testing.T) {
 	t.Run("not requested", func(t *testing.T) {
 		h := &batchFakeHelper{tree: groundingTestTree(), screen: benignGroundingScreen(), screenImage: testGroundingPNG(t, 320, 240)}
 		svc := newBatchTestService(t, h)
-		g := &fakeVisionGrounder{result: GroundResult{MarkID: 1, Confidence: 0.9}}
+		g := &fakeVisionGrounder{result: grounding.GroundResult{MarkID: 1, Confidence: 0.9}}
 		setTestVisionGrounder(t, g)
 		openBatchLease(t, svc, "TextEdit", 1)
 		res, err := runGroundingBatch(t, svc, "")
@@ -462,7 +463,7 @@ func TestGroundingProtectedAppRefusals(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &batchFakeHelper{tree: groundingTestTree(), screenImage: frame, screenSeq: tc.screens}
 			svc := newBatchTestService(t, h)
-			g := &fakeVisionGrounder{result: GroundResult{MarkID: 5, Confidence: 0.9}}
+			g := &fakeVisionGrounder{result: grounding.GroundResult{MarkID: 5, Confidence: 0.9}}
 			setTestVisionGrounder(t, g)
 			openBatchLease(t, svc, "TextEdit", 1)
 			res, err := runGroundingBatch(t, svc, proto.PersonaGroundingV1)
@@ -487,19 +488,19 @@ func TestGroundingResultFailuresHaltBatch(t *testing.T) {
 	marks := buildSoMMarks(320, 240)
 	cases := []struct {
 		name     string
-		result   GroundResult
+		result   grounding.GroundResult
 		wantCode string
 	}{
-		{"ambiguous", GroundResult{MarkID: 1, Confidence: 0.99, Ambiguous: true}, controlCodeAmbiguousTarget},
-		{"candidates", GroundResult{MarkID: 1, Confidence: 0.99, Candidates: 2}, controlCodeAmbiguousTarget},
-		{"low confidence", GroundResult{MarkID: 1, Confidence: 0.3}, controlCodeGroundingLowConf},
-		{"mark out of bounds", GroundResult{MarkID: len(marks) + 1, Confidence: 0.99}, controlCodeGroundingBounds},
-		{"point negative", GroundResult{Point: &GroundPoint{X: -1, Y: 10}, Confidence: 0.99}, controlCodeGroundingBounds},
-		{"point past width", GroundResult{Point: &GroundPoint{X: 320, Y: 10}, Confidence: 0.99}, controlCodeGroundingBounds},
-		{"point past height", GroundResult{Point: &GroundPoint{X: 10, Y: 240}, Confidence: 0.99}, controlCodeGroundingBounds},
-		{"no target", GroundResult{Confidence: 0.99}, controlCodeGroundingInvalid},
-		{"both targets", GroundResult{MarkID: 1, Point: &GroundPoint{X: 10, Y: 10}, Confidence: 0.99}, controlCodeGroundingInvalid},
-		{"invalid confidence", GroundResult{MarkID: 1, Confidence: 1.5}, controlCodeGroundingInvalid},
+		{"ambiguous", grounding.GroundResult{MarkID: 1, Confidence: 0.99, Ambiguous: true}, controlCodeAmbiguousTarget},
+		{"candidates", grounding.GroundResult{MarkID: 1, Confidence: 0.99, Candidates: 2}, controlCodeAmbiguousTarget},
+		{"low confidence", grounding.GroundResult{MarkID: 1, Confidence: 0.3}, controlCodeGroundingLowConf},
+		{"mark out of bounds", grounding.GroundResult{MarkID: len(marks) + 1, Confidence: 0.99}, controlCodeGroundingBounds},
+		{"point negative", grounding.GroundResult{Point: &grounding.GroundPoint{X: -1, Y: 10}, Confidence: 0.99}, controlCodeGroundingBounds},
+		{"point past width", grounding.GroundResult{Point: &grounding.GroundPoint{X: 320, Y: 10}, Confidence: 0.99}, controlCodeGroundingBounds},
+		{"point past height", grounding.GroundResult{Point: &grounding.GroundPoint{X: 10, Y: 240}, Confidence: 0.99}, controlCodeGroundingBounds},
+		{"no target", grounding.GroundResult{Confidence: 0.99}, controlCodeGroundingInvalid},
+		{"both targets", grounding.GroundResult{MarkID: 1, Point: &grounding.GroundPoint{X: 10, Y: 10}, Confidence: 0.99}, controlCodeGroundingInvalid},
+		{"invalid confidence", grounding.GroundResult{MarkID: 1, Confidence: 1.5}, controlCodeGroundingInvalid},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -570,7 +571,7 @@ func TestGroundingTimeoutAndCancellation(t *testing.T) {
 	t.Run("canceled context skips grounder", func(t *testing.T) {
 		h := &batchFakeHelper{tree: groundingTestTree(), screen: benignGroundingScreen(), screenImage: frame}
 		svc := newBatchTestService(t, h)
-		g := &fakeVisionGrounder{result: GroundResult{MarkID: 1, Confidence: 0.9}}
+		g := &fakeVisionGrounder{result: grounding.GroundResult{MarkID: 1, Confidence: 0.9}}
 		setTestVisionGrounder(t, g)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -601,7 +602,7 @@ func TestPersonaNativeAXMissGroundsAndActs(t *testing.T) {
 	frame := testGroundingPNG(t, 320, 240)
 	h := &batchFakeHelper{tree: groundingTestTree(), screen: benignGroundingScreen(), screenImage: frame}
 	svc := newBatchTestService(t, h)
-	g := &fakeVisionGrounder{result: GroundResult{MarkID: 5, Confidence: 0.9}}
+	g := &fakeVisionGrounder{result: grounding.GroundResult{MarkID: 5, Confidence: 0.9}}
 	setTestVisionGrounder(t, g)
 	openBatchLease(t, svc, "TextEdit", 1)
 	res, err := runGroundingBatch(t, svc, proto.PersonaGroundingV1)
@@ -638,7 +639,7 @@ func TestPersonaNativeAXMissGroundsAndActs(t *testing.T) {
 	if len(req.Marks) != len(buildSoMMarks(320, 240)) {
 		t.Fatalf("ground request marks = %d", len(req.Marks))
 	}
-	var marked GroundMark
+	var marked grounding.GroundMark
 	for _, m := range req.Marks {
 		if m.ID == 5 {
 			marked = m
@@ -674,7 +675,7 @@ func TestPersonaNativeAXMissGroundsAndActs(t *testing.T) {
 func TestGroundingAcceptsPointResult(t *testing.T) {
 	h := &batchFakeHelper{tree: groundingTestTree(), screen: benignGroundingScreen(), screenImage: testGroundingPNG(t, 320, 240)}
 	svc := newBatchTestService(t, h)
-	g := &fakeVisionGrounder{result: GroundResult{Point: &GroundPoint{X: 160, Y: 120}, Confidence: 0.8}}
+	g := &fakeVisionGrounder{result: grounding.GroundResult{Point: &grounding.GroundPoint{X: 160, Y: 120}, Confidence: 0.8}}
 	setTestVisionGrounder(t, g)
 	openBatchLease(t, svc, "TextEdit", 1)
 	res, err := runGroundingBatch(t, svc, proto.PersonaGroundingV1)
@@ -696,7 +697,7 @@ func TestGroundingAcceptsPointResult(t *testing.T) {
 func TestGroundingRejectsNonCoordinateActAndPreservesSecrets(t *testing.T) {
 	h := &batchFakeHelper{tree: groundingTestTree(), screen: benignGroundingScreen(), screenImage: testGroundingPNG(t, 320, 240)}
 	svc := newBatchTestService(t, h)
-	g := &fakeVisionGrounder{result: GroundResult{MarkID: 5, Confidence: 0.9}}
+	g := &fakeVisionGrounder{result: grounding.GroundResult{MarkID: 5, Confidence: 0.9}}
 	setTestVisionGrounder(t, g)
 	openBatchLease(t, svc, "TextEdit", 1)
 	batch := proto.ControlBatch{

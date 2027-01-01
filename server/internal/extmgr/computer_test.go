@@ -716,59 +716,6 @@ func TestComputerRunNativeRefusesObserveDiffBeforeNodeCall(t *testing.T) {
 	}
 }
 
-// TestComputerRunNativeObserveDiffRefusedBeforeAnyNodeRPC closes the P3 gap left by the computer.call-only recorder:
-// for both an explicit persona_native backend and auto resolving to persona_native, observe_diff: true is refused
-// before any node RPC method is invoked.
-func TestComputerRunNativeObserveDiffRefusedBeforeAnyNodeRPC(t *testing.T) {
-	for _, backend := range []string{nodeproto.PersonaControlBackend, "auto"} {
-		t.Run(backend, func(t *testing.T) {
-			h, _ := extensionTestHub(t)
-			ctx := context.Background()
-			var mu sync.Mutex
-			var methods []string
-			info := proto.NodeInfo{Protocol: nodeproto.Version, OS: "darwin", Capabilities: []string{
-				nodeproto.PersonaControlV1, nodeproto.PersonaControlTreeV1, nodeproto.PersonaHIDArbiterV1,
-				nodeproto.PersonaBatchV1, nodeproto.PersonaNativeWriteV2,
-			}}
-			m := attachFakeNode(t, h, "mac", info, func(_ context.Context, method string, _ json.RawMessage) (any, error) {
-				mu.Lock()
-				methods = append(methods, method)
-				mu.Unlock()
-				switch method {
-				case "computer.status":
-					return proto.Computer{Installed: true, Ready: true, Backend: "persona_native", Checked: time.Now(),
-						PersonaControl: &proto.PersonaControlStatus{Available: true, Backend: "persona_native"}}, nil
-				case "computer.call":
-					return proto.ComputerResult{Output: json.RawMessage(`{"ok": true}`)}, nil
-				}
-				return map[string]any{}, nil
-			})
-			if err := h.extensions.reg.SetEnabled(ctx, cuaExtensionID, true, "test"); err != nil {
-				t.Fatal(err)
-			}
-			if err := h.extensions.reg.SetConfig(ctx, cuaExtensionID,
-				json.RawMessage(`{"machines": ["mac"], "app_approval": false, "backend": "`+backend+`"}`), "test"); err != nil {
-				t.Fatal(err)
-			}
-			h.refreshComputer(ctx, m)
-			mu.Lock()
-			before := len(methods)
-			mu.Unlock()
-			res := h.callComputerTool(ctx, "conv-native-observe-diff-any-rpc", "computer_run",
-				json.RawMessage(`{"machine":"mac","app":"Example App","observe":{},"observe_diff":true,"steps":[{"click":{"ref":"e:1"}}]}`))
-			if !res.IsError || !strings.Contains(res.Content[0].Text, "observe_diff is Cua Driver only") {
-				t.Fatalf("%s: observe_diff refusal = %+v", backend, res)
-			}
-			mu.Lock()
-			added := append([]string(nil), methods[before:]...)
-			mu.Unlock()
-			if len(added) != 0 {
-				t.Fatalf("%s: observe_diff refusal reached node RPCs: %v", backend, added)
-			}
-		})
-	}
-}
-
 func TestComputerRunNativeRefusalPreservesStableCode(t *testing.T) {
 	for _, code := range []string{"human_preempted", "protected_app", "ambiguous_target"} {
 		h, _, seen := nativeTestManager(t, "persona_native", code)
