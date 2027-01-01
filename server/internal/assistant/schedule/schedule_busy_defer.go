@@ -10,7 +10,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
-	"github.com/nwverse/persona/server/internal/assistant/schedulewatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -210,16 +209,15 @@ type permissionCardWaiter interface {
 }
 
 // permissionCardHolds reports whether the task's own conversation is stopped on an unanswered permission card rather
-// than still executing a turn or waiting on a question. Manager-only cards are already removed by ownSession.
+// than still working or waiting on a question. The turn that raised the card is not over, so a node reports the
+// conversation as working for as long as the card waits: what tells the two apart is the state, needs_you. Manager-only
+// cards are already removed by ownSession.
 func (c *Component) permissionCardHolds(ctx context.Context, machine, session string) bool {
 	if session == "" {
 		return false
 	}
 	sess, ok := c.ownSession(ctx, machine, session)
-	if !ok || schedulewatch.SessionInProgress(sess) {
-		return false
-	}
-	return c.permissionCardWaiting(machine, session)
+	return ok && sess.State == proto.StateNeedsYou && c.permissionCardWaiting(machine, session)
 }
 
 // permissionCardWaiting reports whether the named conversation currently has an unanswered permission card. It does
