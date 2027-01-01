@@ -1575,8 +1575,13 @@ class TasksStore(
                     dropPlans { id, plan -> plan.conversation == conversation && plan.isPendingStart && id !in pages.plans && !changedSince(read.changes, id) }
                 }
                 // Only a first or whole read brings back what was let go of. What went while it was on its way it does not.
+                val staleTodoVerdicts = feedChanges.changedSince(read.changes, TODO_TIMELINE_KEY) &&
+                    pages.timelineEntries.any(::isTodoDependentMovableFeedEntry)
                 val complete = start.first && read.cuts == feedCuts[conversation]
-                if (complete) fullFeedReads.remove(conversation)
+                if (complete && !staleTodoVerdicts) fullFeedReads.remove(conversation)
+                if (staleTodoVerdicts && conversation in activeConversations) {
+                    askFeed(conversation, FeedAsk(latest = true, whole = true))
+                }
                 // It reaches what the hub had told of before: with the cards held from before it, one unbroken feed.
                 val joined = moved == null && had != null && had === read.mark && had.at?.let { oldest?.isAfter(it) } == false
                 val gone = moved ?: if (tail == null) emptySet() else goneBefore(read, if (start.first) oldest else floor, start.first && !joined, pages)
@@ -1781,15 +1786,85 @@ class TasksStore(
         }
         if (pages.timelineEntries.isNotEmpty()) {
             val moved = movedFrom(read)
-            val eligible = pages.timelineEntries.filter { entry ->
+            val todosChanged = feedChanges.changedSince(read.changes, TODO_TIMELINE_KEY)
+            val eligible = pages.timelineEntries.mapNotNull { entry ->
                 val itemId = entry.anchor.itemId?.raw?.takeIf(String::isNotBlank)
-                itemId == null || !feedChanges.changedSince(read.changes, if (moved) toldKey(read.owner, itemId) else cardKey(itemId))
+                val itemChanged = itemId != null && feedChanges.changedSince(read.changes, if (moved) toldKey(read.owner, itemId) else cardKey(itemId))
+                if (itemChanged) return@mapNotNull null
+                if (todosChanged && isTodoDependentMovableFeedEntry(entry)) {
+                    entry.copy(
+                        eligibility = persona.core.contracts.generated.TimelineEligibility.LockedOutside,
+                        lockReason = persona.core.contracts.generated.TimelineLockReason.UnknownValue,
+                    )
+                } else {
+                    entry
+                }
             }
             if (eligible.isNotEmpty()) {
                 mergeFeedTimelineEntries(read.conversation, eligible)
             }
+            if (todosChanged && pages.timelineEntries.any(::isTodoDependentMovableFeedEntry)) {
+                fullFeedReads += read.conversation
+            }
         }
         cards.snapshot(read.conversation, pages.views, pages.viewActions, pages.viewBlocks.toList())
+    }
+
+    /**
+     * Whether [entry] is a movable feed verdict whose server eligibility depends on live linked todo state
+     * (`audience`, `owner_requested`, or task lifecycle). Routine `supervision` routed receipts rely only on their own
+     * immutable body facts, whereas `inbox_auto_forward` and `settled_dispatch` depend on live todo cards.
+     */
+    private fun isTodoDependentMovableFeedEntry(entry: persona.core.contracts.generated.TimelineEntryMeta): Boolean =
+        entry.anchor.sourceKind == persona.core.contracts.generated.TimelineSourceKind.Feed &&
+            entry.eligibility == persona.core.contracts.generated.TimelineEligibility.Movable &&
+            (entry.classId == persona.core.contracts.generated.TimelineEntryClass.InboxAutoForward ||
+                entry.classId == persona.core.contracts.generated.TimelineEntryClass.SettledDispatch)
+
+    /**
+     * Fails closed any cached movable feed `timeline_entries` whose server verdict depends on live todo state
+     * (`inbox_auto_forward` and `settled_dispatch`), and schedules a whole-feed reprojection for open conversations
+     * whose verdicts were invalidated (docs/SUPER_RULES.md rule 5).
+     */
+    private fun invalidateTodoDependentFeedTimelineEntries(reprojectActive: Boolean = true) {
+        val conversationsToReproject = synchronized(feedLock) {
+            feedChanges.note(TODO_TIMELINE_KEY)
+            val invalidated = LinkedHashSet<String>()
+            _feedTimelineEntries.update { held ->
+                if (held.isEmpty()) return@update held
+                var changed = false
+                val next = LinkedHashMap<String, List<persona.core.contracts.generated.TimelineEntryMeta>>(held.size)
+                for ((conversation, entries) in held) {
+                    var convChanged = false
+                    val updated = entries.map { entry ->
+                        if (isTodoDependentMovableFeedEntry(entry)) {
+                            convChanged = true
+                            entry.copy(
+                                eligibility = persona.core.contracts.generated.TimelineEligibility.LockedOutside,
+                                lockReason = persona.core.contracts.generated.TimelineLockReason.UnknownValue,
+                            )
+                        } else {
+                            entry
+                        }
+                    }
+                    if (convChanged) {
+                        changed = true
+                        invalidated += conversation
+                        next[conversation] = updated
+                    } else {
+                        next[conversation] = entries
+                    }
+                }
+                if (changed) next else held
+            }
+            if (invalidated.isNotEmpty()) {
+                fullFeedReads += invalidated
+                if (reprojectActive) invalidated.filter { it in activeConversations } else emptyList()
+            } else {
+                emptyList()
+            }
+        }
+        conversationsToReproject.forEach { load(it, whole = true) }
     }
 
     /**
@@ -3457,7 +3532,10 @@ class TasksStore(
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             connection.events.collect { e ->
                 when (e) {
-                    is TodosEvent -> requestTodosReload(immediate = false)
+                    is TodosEvent -> {
+                        invalidateTodoDependentFeedTimelineEntries()
+                        requestTodosReload(immediate = false)
+                    }
                     is persona.core.contracts.TodoSendStateEvent -> {
                         if (externalTodoSendSettlements == null) {
                             val settled = answerDeliveryTracker.onEvent(e, connection.currentHello.value)
@@ -3516,6 +3594,7 @@ class TasksStore(
                 if (online) synchronized(feedLock) { feedConnection++ }
                 online = it == ConnectionState.Online
                 if (online) {
+                    invalidateTodoDependentFeedTimelineEntries(reprojectActive = false)
                     reloadTodos()
                     agentLookup.refresh(connected = true)
                     sessionHints.tryEmit(true)
@@ -3530,6 +3609,8 @@ class TasksStore(
     }
 
     companion object {
+        private const val TODO_TIMELINE_KEY = "todo-timeline"
+
         /** The [busy] key of a task's "Retry". */
         fun retryKey(todoId: String) = "retry:$todoId"
 

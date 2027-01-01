@@ -55,10 +55,10 @@ import {
 import type { FeedPathOptions, PagedFeedSnapshot, TailPageLane, TailReadState } from '../core/FeedTailProtocol';
 import {
   advanceTailReadState, buildConversationFeedPath, buildNextFeedSyncPath, ConversationCausality, ConversationFeedWindow,
-  FeedPageOrder, conversationFeedWindow, forgetConversationFeed, latestFeedInstant, mergeFeedRows, mergeFeedTimelineEntries,
-  pruneFeedTimelineEntries, createInitialTailReadState, DEFAULT_FEED_TAIL_LIMIT, hydrateFeedItemsWithPlans,
-  MAIN_FEED_TAIL_LIMIT, parsePagedFeedSnapshot, resolveFeedItemPlan, shouldPrunePendingPlans, supportsFeedTail,
-  supportsFeedTimelineMetaForManager
+  FeedPageOrder, conversationFeedWindow, forgetConversationFeed, invalidateTodoDependentFeedTimelineEntries,
+  latestFeedInstant, mergeFeedRows, mergeFeedTimelineEntries, pruneFeedTimelineEntries, createInitialTailReadState,
+  DEFAULT_FEED_TAIL_LIMIT, hydrateFeedItemsWithPlans, MAIN_FEED_TAIL_LIMIT, parsePagedFeedSnapshot, resolveFeedItemPlan,
+  shouldPrunePendingPlans, supportsFeedTail, supportsFeedTimelineMetaForManager
 } from '../core/FeedTailProtocol';
 
 export type { FeedPathOptions, PagedFeedSnapshot, TailPageLane, TailReadState };
@@ -386,9 +386,7 @@ export class AssistantFeedModel {
   private eventRefreshDueAt: number = 0;
   private refreshAfterFlight?: Promise<void>;
   private headRecoveryAttempts: number = 0;
-  private lastEventRefreshAt: number = 0;
-  private lastTodosReadAt: number = 0;
-  private todosDirty: boolean = false;
+  private lastEventRefreshAt: number = 0; private lastTodosReadAt: number = 0; private todosDirty: boolean = false; private todoTimelineEpoch: number = 0;
 
   private current(run: number): boolean {
     const client = this.client;
@@ -568,7 +566,7 @@ export class AssistantFeedModel {
     this.machineId = ''; this.owner = ''; this.conversationId = ''; this.pageRead = 0;
     this.clearEventRefreshTimer();
     this.headRecoveryAttempts = 0;
-    this.lastEventRefreshAt = 0; this.lastTodosReadAt = 0; this.todosDirty = false;
+    this.lastEventRefreshAt = 0; this.lastTodosReadAt = 0; this.todosDirty = false; this.todoTimelineEpoch = 0;
     this.setRouteAdmission(undefined);
     this.generation++;
     this.client = undefined; this.repository = undefined; this.refreshPromise = undefined; this.refreshRun = -1;
@@ -630,6 +628,12 @@ export class AssistantFeedModel {
     const frame = Wire.parse(raw);
     if (Wire.has(frame,'manager') && Wire.text(frame,'manager')!==this.owner) return;
     const type=Wire.text(frame,'type');
+    if (type==='todo' || type==='todos' || type==='task' || type==='tasks') {
+      this.todoTimelineEpoch++;
+      const inv = invalidateTodoDependentFeedTimelineEntries(this.timelineEntries);
+      if (inv.changed) { this.timelineEntries = inv.entries; this.feedWindow.requestHead(); this.scheduleEventRefresh(run, true); }
+      return;
+    }
     if (type==='task_plan') {
       this.repository?.invalidateInFlightGets?.('/api/v1/todos');
       this.repository?.invalidateInFlightGets?.('/api/v1/tasks');
@@ -855,14 +859,8 @@ export class AssistantFeedModel {
     this.taskCards = mergeFeedRows(this.taskCards, scoped);
   }
 
-  private mergePage(
-    result: Record<string, Object>,
-    sequence: number,
-    complete: boolean,
-    lane: TailPageLane,
-    snapshot: PagedFeedSnapshot,
-    scoped: Record<string, Object>[]
-  ): void {
+  private mergePage(result: Record<string, Object>, sequence: number, complete: boolean, lane: TailPageLane,
+    snapshot: PagedFeedSnapshot, scoped: Record<string, Object>[], todoEpochAtStart: number = this.todoTimelineEpoch): void {
     const nextTailState = advanceTailReadState(this.tailState, snapshot, lane);
     this.tailState = nextTailState;
     if (lane === 'initial') {
@@ -896,7 +894,14 @@ export class AssistantFeedModel {
         useMergedPendingIds ? this.tailPendingPlanIds : undefined
       );
     }
-    if (snapshot.timelineEntries.length) this.timelineEntries = mergeFeedTimelineEntries(this.timelineEntries, snapshot.timelineEntries, this.items);
+    if (snapshot.timelineEntries.length) {
+      const stale = todoEpochAtStart !== this.todoTimelineEpoch;
+      this.timelineEntries = mergeFeedTimelineEntries(this.timelineEntries, snapshot.timelineEntries, this.items, stale);
+      if (stale && invalidateTodoDependentFeedTimelineEntries(snapshot.timelineEntries).changed) {
+        this.feedWindow.requestHead();
+        this.scheduleEventRefresh(this.generation, true);
+      }
+    }
     if (Wire.has(result, 'task_cards') && Array.isArray(result['task_cards'])) this.mergeTaskCards(Wire.rows(result, 'task_cards'));
     if (Wire.has(result, 'tray')) this.acceptServerTray(result['tray'] as Object | undefined);
     this.mergeViews(Wire.object(result, 'views'));
@@ -919,7 +924,7 @@ export class AssistantFeedModel {
     publish?: () => boolean
   ): Promise<Record<string, Object> | undefined> {
     if (!this.current(run) || !this.repository) return undefined;
-    const path = this.feedPath(cursor, since, options), sequence = ++this.pageRead;
+    const path = this.feedPath(cursor, since, options), sequence = ++this.pageRead, todoEpochAtStart = this.todoTimelineEpoch;
     const headIntent = lane === 'initial' ? this.feedWindow.intent : undefined, rewriteEpoch = this.feedWindow.rewriteEpoch;
     const result = await this.repository.call(path, 'GET', {}, '', undefined, false, undefined, false, undefined, { 'X-Persona-Features': ASSISTANT_FEED_FULL_FEATURE });
     if (!this.current(run)) return undefined;
@@ -937,7 +942,7 @@ export class AssistantFeedModel {
       }
       const active = this.pageOrder.select(scoped, sequence, (id: string): Record<string, Object> | undefined => this.itemById(id), this.feedWindow);
       if (this.current(run)) { if (this.feedWindow.needsHead) this.scheduleHeadRecovery(run); else this.headRecoveryAttempts = 0; }
-      this.mergePage(result, sequence, isComplete, lane, snapshot, active);
+      this.mergePage(result, sequence, isComplete, lane, snapshot, active, todoEpochAtStart);
     }
     return result;
   }

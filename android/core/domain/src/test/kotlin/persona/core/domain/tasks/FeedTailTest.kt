@@ -37,6 +37,7 @@ import persona.core.contracts.SessionsEvent
 import persona.core.contracts.TaskPlanEvent
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
+import persona.core.contracts.TodosEvent
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.FeedPageReader
 import persona.core.contracts.api.FeedTail
@@ -44,6 +45,14 @@ import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.TasksApi
 import persona.core.contracts.generated.ConversationTray
 import persona.core.contracts.generated.ConversationTrayEpoch
+import persona.core.contracts.generated.TimelineAnchor
+import persona.core.contracts.generated.TimelineEligibility
+import persona.core.contracts.generated.TimelineEntryClass
+import persona.core.contracts.generated.TimelineEntryID
+import persona.core.contracts.generated.TimelineEntryMeta
+import persona.core.contracts.generated.TimelineItemID
+import persona.core.contracts.generated.TimelineLockReason
+import persona.core.contracts.generated.TimelineSourceKind
 
 /** Reading a large feed: one read at a time, the latest cards first, and never more of it held than the text budget. */
 class FeedTailTest {
@@ -1087,6 +1096,189 @@ class FeedTailTest {
             val counted = feedTextChars(FeedItem("i", "c", body = body))
             assertTrue("$counted for $exact", counted in exact..exact + 2)
         }
+    }
+
+    /**
+     * When a linked todo changes (e.g. edited to `audience=human` or `owner_requested` on another device),
+     * `TodosEvent` must immediately fail-closed cached movable todo-dependent feed verdicts (`inbox_auto_forward` /
+     * `settled_dispatch`), trigger a whole-feed reprojection for open conversations, keep unaffected `supervision`
+     * verdicts intact, and prevent an in-flight pre-event read from re-poisoning the store with a stale movable verdict.
+     */
+    @Test fun todosEventInvalidatesStaleRoutedReceiptTimelineVerdictsAndReprojects() = runBlocking {
+        val fwdItem = FeedItem(
+            id = "r-fwd",
+            conversation = "c",
+            at = now.minusSeconds(30).toString(),
+            kind = "routed",
+            ref = "todo-1",
+            body = buildJsonObject {
+                put("from", "assistant")
+                put("inbox_item", "inbox-1")
+                put("todo_forward_status", "forwarded")
+                put("text", "Inbox auto-forward (forwarded): owner follow-up")
+            },
+        )
+        val supItem = FeedItem(
+            id = "r-sup",
+            conversation = "c",
+            at = now.minusSeconds(20).toString(),
+            kind = "routed",
+            ref = "todo-1",
+            body = buildJsonObject {
+                put("from", "assistant")
+                put("text", "PR event: CI passed")
+            },
+        )
+        fun meta(
+            id: String,
+            classId: TimelineEntryClass,
+            eligibility: TimelineEligibility = TimelineEligibility.Movable,
+            lockReason: TimelineLockReason? = null,
+        ) = TimelineEntryMeta(
+            id = TimelineEntryID("feed:$id"),
+            classId = classId,
+            eligibility = eligibility,
+            lockReason = lockReason,
+            anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Feed, itemId = TimelineItemID(id)),
+        )
+
+        val movableFwd = meta("r-fwd", TimelineEntryClass.InboxAutoForward)
+        val lockedFwd = meta("r-fwd", TimelineEntryClass.InboxAutoForward, TimelineEligibility.LockedOutside, TimelineLockReason.OwnerContent)
+        val movableSup = meta("r-sup", TimelineEntryClass.Supervision)
+
+        var serverMeta = listOf(movableFwd, movableSup)
+        var readGate: CompletableDeferred<Unit>? = null
+        val askedSince = mutableListOf<String?>()
+        val hub = object : TasksApi by Hub(emptyList()) {
+            override fun feedPages(conversation: String) = object : FeedPageReader {
+                override val owner = "assistant"
+                override suspend fun tail(cursor: String?): FeedTail? = null
+                override suspend fun read(since: String?, cursor: String?): FeedResponse {
+                    askedSince += since
+                    val snapshot = serverMeta
+                    readGate?.await()
+                    val items = if (since == null) listOf(fwdItem, supItem) else emptyList()
+                    val entries = if (since == null) snapshot else emptyList()
+                    return FeedResponse(items = items, timelineEntries = entries, watermark = now.toString())
+                }
+            }
+        }
+        val store = store(hub)
+        store.open()
+        assertEquals(listOf(movableFwd, movableSup), store.feedTimelineEntries.value["c"])
+        assertEquals(listOf<String?>(null), askedSince)
+
+        // Todo is edited on another device to audience=human / owner_requested; server now locks r-fwd outside.
+        // Hold the reprojection read so we observe the immediate fail-closed state before the server answers.
+        serverMeta = listOf(lockedFwd, movableSup)
+        val reprojectGate = CompletableDeferred<Unit>()
+        readGate = reprojectGate
+        connection.events.emit(TodosEvent())
+
+        val duringRefresh = store.feedTimelineEntries.value["c"].orEmpty().associateBy { it.anchor.itemId?.raw }
+        assertEquals(TimelineEligibility.LockedOutside, duringRefresh["r-fwd"]?.eligibility)
+        assertEquals(TimelineLockReason.UnknownValue, duringRefresh["r-fwd"]?.lockReason)
+        assertEquals(movableSup, duringRefresh["r-sup"])
+        // Open conversation scheduled a whole-feed reread (since == null), not an empty incremental read.
+        assertEquals(listOf<String?>(null, null), askedSince)
+
+        // Completing the whole-feed reprojection installs the fresh authoritative owner_content lock.
+        readGate = null
+        reprojectGate.complete(Unit)
+        assertEquals(listOf(lockedFwd, movableSup), store.feedTimelineEntries.value["c"])
+
+        // A stale in-flight feed read that started before a TodosEvent must not overwrite the invalidated verdict
+        // back to movable when its response arrives after the event.
+        serverMeta = listOf(movableFwd, movableSup)
+        store.load("c", whole = true)
+        assertEquals(listOf(movableFwd, movableSup), store.feedTimelineEntries.value["c"])
+
+        val staleGate = CompletableDeferred<Unit>()
+        readGate = staleGate
+        store.load("c", whole = true) // captured movableFwd before TodosEvent
+        serverMeta = listOf(lockedFwd, movableSup)
+        connection.events.emit(TodosEvent()) // invalidates immediately and queues a fresh whole read
+        val afterEventBeforeStaleCompletes = store.feedTimelineEntries.value["c"].orEmpty().associateBy { it.anchor.itemId?.raw }
+        assertEquals(TimelineEligibility.LockedOutside, afterEventBeforeStaleCompletes["r-fwd"]?.eligibility)
+
+        // Release the stale response; its movableFwd must be fenced out and the queued whole read brings lockedFwd.
+        readGate = null
+        staleGate.complete(Unit)
+        assertEquals(listOf(lockedFwd, movableSup), store.feedTimelineEntries.value["c"])
+
+        // 3. A cold initial feed read that was in flight before TodosEvent must also fail closed and re-read
+        // when its pre-event movable verdict lands after the event (nothing was cached yet when TodosEvent fired).
+        val coldStore = store(hub)
+        serverMeta = listOf(movableFwd, movableSup)
+        val coldGate = CompletableDeferred<Unit>()
+        readGate = coldGate
+        val coldAskedBefore = askedSince.size
+        coldStore.open() // starts initial read capturing movableFwd
+        serverMeta = listOf(lockedFwd, movableSup)
+        connection.events.emit(TodosEvent()) // arrives before coldStore has any cached timelineEntries
+        readGate = null
+        coldGate.complete(Unit) // pre-event read lands, gets fenced to locked_outside, and triggers fresh whole read
+        assertEquals(listOf(lockedFwd, movableSup), coldStore.feedTimelineEntries.value["c"])
+        assertEquals(listOf<String?>(null, null), askedSince.drop(coldAskedBefore))
+    }
+
+    @Test fun todosEventMarksClosedConversationForWholeFeedRereadOnReopen() = runBlocking {
+        val fwdItem = FeedItem(
+            id = "r-fwd-closed",
+            conversation = "c",
+            at = now.minusSeconds(30).toString(),
+            kind = "routed",
+            ref = "todo-2",
+            body = buildJsonObject {
+                put("from", "assistant")
+                put("inbox_item", "inbox-2")
+                put("todo_forward_status", "forwarded")
+                put("text", "Inbox auto-forward (forwarded): closed chat")
+            },
+        )
+        val movableFwd = TimelineEntryMeta(
+            id = TimelineEntryID("feed:r-fwd-closed"),
+            classId = TimelineEntryClass.InboxAutoForward,
+            eligibility = TimelineEligibility.Movable,
+            anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Feed, itemId = TimelineItemID("r-fwd-closed")),
+        )
+        val lockedFwd = movableFwd.copy(
+            eligibility = TimelineEligibility.LockedOutside,
+            lockReason = TimelineLockReason.OwnerContent,
+        )
+        var serverMeta = listOf(movableFwd)
+        val askedSince = mutableListOf<String?>()
+        val hub = object : TasksApi by Hub(emptyList()) {
+            override fun feedPages(conversation: String) = object : FeedPageReader {
+                override val owner = "assistant"
+                override suspend fun tail(cursor: String?): FeedTail? = null
+                override suspend fun read(since: String?, cursor: String?): FeedResponse {
+                    askedSince += since
+                    return if (since == null) {
+                        FeedResponse(items = listOf(fwdItem), timelineEntries = serverMeta, watermark = now.toString())
+                    } else {
+                        FeedResponse(watermark = now.toString())
+                    }
+                }
+            }
+        }
+        val store = store(hub)
+        store.retainConversation("c")
+        store.load("c")
+        store.releaseConversation("c")
+        assertEquals(listOf(movableFwd), store.feedTimelineEntries.value["c"])
+
+        // TodosEvent while conversation is closed fails closed immediately without triggering an eager background fetch.
+        serverMeta = listOf(lockedFwd)
+        connection.events.emit(TodosEvent())
+        assertEquals(TimelineEligibility.LockedOutside, store.feedTimelineEntries.value["c"]?.single()?.eligibility)
+        assertEquals(1, askedSince.size)
+
+        // Reopening performs a full read (since == null) and reconciles to the authoritative server verdict.
+        store.retainConversation("c")
+        store.load("c")
+        assertEquals(listOf<String?>(null, null), askedSince)
+        assertEquals(listOf(lockedFwd), store.feedTimelineEntries.value["c"])
     }
 
     private companion object {

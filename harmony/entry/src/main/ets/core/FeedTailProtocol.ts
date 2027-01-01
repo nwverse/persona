@@ -483,6 +483,45 @@ function sameFeedTimelineEntry(a: Record<string, Object>, b: Record<string, Obje
     asString(a['lock_reason']) === asString(b['lock_reason']);
 }
 
+/**
+ * Whether a feed `timeline_entries` record is a movable verdict whose server eligibility depends on live linked todo
+ * state (`audience`, `owner_requested`, or task lifecycle). Routine `supervision` routed receipts depend only on
+ * immutable body facts, whereas `inbox_auto_forward` and `settled_dispatch` depend on live todo cards.
+ */
+export function isTodoDependentMovableFeedTimelineEntry(entry: Record<string, Object>): boolean {
+  const anchor = asRecord(entry['anchor']);
+  if (!anchor || asString(anchor['source_kind']) !== 'feed') return false;
+  if (asString(entry['eligibility']) !== 'movable') return false;
+  const classId = asString(entry['class_id']);
+  return classId === 'inbox_auto_forward' || classId === 'settled_dispatch';
+}
+
+/**
+ * Fails closed any cached movable todo-dependent feed `timeline_entries` (`inbox_auto_forward` / `settled_dispatch`)
+ * by marking them `locked_outside` with `lock_reason: 'unknown'` until a fresh authoritative feed projection replaces
+ * them (docs/SUPER_RULES.md rule 5).
+ */
+export function invalidateTodoDependentFeedTimelineEntries(
+  entries: readonly Record<string, Object>[]
+): { readonly entries: Record<string, Object>[]; readonly changed: boolean } {
+  if (!entries.length) return { entries: entries.slice(), changed: false };
+  let changed = false;
+  const next: Record<string, Object>[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (isTodoDependentMovableFeedTimelineEntry(entry)) {
+      changed = true;
+      const locked = copyRecord(entry);
+      locked['eligibility'] = 'locked_outside';
+      locked['lock_reason'] = 'unknown';
+      next.push(locked);
+    } else {
+      next.push(entry);
+    }
+  }
+  return { entries: changed ? next : entries.slice(), changed };
+}
+
 /** Drop feed `timeline_entries` whose anchor `item_id` is no longer retained in `items`. */
 export function pruneFeedTimelineEntries(
   entries: readonly Record<string, Object>[],
@@ -506,12 +545,16 @@ export function pruneFeedTimelineEntries(
 export function mergeFeedTimelineEntries(
   existing: readonly Record<string, Object>[],
   incoming: readonly Record<string, Object>[],
-  items: readonly Record<string, Object>[]
+  items: readonly Record<string, Object>[],
+  lockTodoDependentMovableIncoming: boolean = false
 ): Record<string, Object>[] {
-  if (!incoming.length) return pruneFeedTimelineEntries(existing, items);
+  const usable = lockTodoDependentMovableIncoming
+    ? invalidateTodoDependentFeedTimelineEntries(incoming).entries
+    : incoming;
+  if (!usable.length) return pruneFeedTimelineEntries(existing, items);
   const incomingByKey = new Map<string, Record<string, Object>[]>();
-  for (let i = 0; i < incoming.length; i++) {
-    const entry = incoming[i];
+  for (let i = 0; i < usable.length; i++) {
+    const entry = usable[i];
     const key = feedTimelineEntryKey(entry);
     if (!key) continue;
     let list = incomingByKey.get(key);
