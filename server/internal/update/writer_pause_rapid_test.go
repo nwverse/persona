@@ -142,8 +142,14 @@ func TestWriterPauseProtocolModel(t *testing.T) {
 				rt.Fatalf("no request, but %v and %d pauses", err, pauses)
 			}
 		case pauses == 0:
-			if !errors.Is(err, context.Canceled) || ctx.Err() == nil || cancelAt == "never" {
+			if !errors.Is(err, context.Canceled) || cancelAt == "never" {
 				rt.Fatalf("no pause without a cancellation: %v", err)
+			}
+			// The refusal can return just before the cancellation reaches the helper, which runs on its own goroutine.
+			select {
+			case <-ctx.Done():
+			case <-time.After(10 * time.Second):
+				rt.Fatal("the cancellation never reached the helper")
 			}
 		case cancelAt == "before":
 			rt.Fatal("paused after the cancellation")
