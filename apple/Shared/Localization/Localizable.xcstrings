@@ -143888,29 +143888,29 @@
         }
       }
     },
-    "Off by default. Highlight tap locations and swipe trails on screen for device recordings. [Settings Labs]": {
+    "Highlight tap locations and swipe trails on screen for device recordings. [Developing Persona]": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Off by default. Highlight tap locations and swipe trails on screen for device recordings."
+            "value": "Highlight tap locations and swipe trails on screen for device recordings."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "默认关闭。在真机录屏时于屏幕上显示点击落点与滑动轨迹。"
+            "value": "在真机录屏时于屏幕上显示点击落点与滑动轨迹。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "初期設定ではオフです。端末の画面収録時にタップ位置とスワイプの軌跡を表示します。"
+            "value": "端末の画面収録時にタップ位置とスワイプの軌跡を表示します。"
           }
         }
       }
     },
-    "Show Touches [Settings Labs]": {
+    "Show Touches [Developing Persona]": {
       "localizations": {
         "en": {
           "stringUnit": {

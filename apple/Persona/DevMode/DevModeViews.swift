@@ -39,6 +39,14 @@ struct DevModeSection: View {
                     Text("Call Handle").lineLimit(1)
                 }
                 .accessibilityIdentifier("dev-mode-call-handle")
+                // Screen-recording aid: highlights tap locations and swipe trails over all windows while enabled.
+                SettingsSwitchRow(
+                    title: String(localized: "Show Touches [Developing Persona]"),
+                    detail: String(localized: "Highlight tap locations and swipe trails on screen for device recordings. [Developing Persona]"),
+                    symbol: Theme.Icon.tap,
+                    accessibilityID: "dev-mode-show-touches",
+                    isOn: Binding(get: { dev.showTouches }, set: { dev.setShowTouches($0) })
+                )
                 #endif
             }
         } footer: {

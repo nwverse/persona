@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 import SwiftUI
 
-// Tokens for the iOS Show Touches screen-recording overlay (Settings › Labs).
+// Tokens for the iOS Show Touches screen-recording overlay (Settings › About › Developing Persona).
 // Kept in Shared/Design so every design constant stays outside UIKit/SwiftUI views (`TokenRatchetTests`).
 
 nonisolated extension Theme {

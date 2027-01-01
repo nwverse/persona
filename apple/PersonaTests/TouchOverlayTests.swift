@@ -35,6 +35,48 @@ struct TouchOverlayTests {
         #expect(!TouchOverlayPrefs.isEnabled(defaults: defaults))
     }
 
+    @Test func devModeShowTouchesDefaultsOffPersistsAndGatesBehindDevMode() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let recorder = DevRecorder(store: DevStore(directory: dir))
+        let dev = DevMode(recorder: recorder, defaults: defaults)
+
+        #expect(!dev.isOn)
+        #expect(!dev.showTouches)
+        #expect(!dev.showTouchesInUse)
+
+        // Persisting showTouches while Developing Persona is off keeps it inactive until Developing Persona is enabled.
+        dev.setShowTouches(true)
+        #expect(dev.showTouches)
+        #expect(!dev.showTouchesInUse)
+        #expect(TouchOverlayPrefs.isEnabled(defaults: defaults))
+
+        dev.setOn(true)
+        #expect(dev.isOn)
+        #expect(dev.showTouchesInUse)
+
+        // Re-creating DevMode from the same defaults restores the persisted Show Touches choice.
+        let reloaded = DevMode(recorder: recorder, defaults: defaults)
+        #expect(reloaded.isOn)
+        #expect(reloaded.showTouches)
+        #expect(reloaded.showTouchesInUse)
+
+        dev.setShowTouches(false)
+        #expect(!dev.showTouches)
+        #expect(!dev.showTouchesInUse)
+        #expect(!TouchOverlayPrefs.isEnabled(defaults: defaults))
+
+        dev.setShowTouches(true)
+        #expect(dev.showTouchesInUse)
+        dev.setOn(false)
+        #expect(!dev.isOn)
+        #expect(!dev.showTouchesInUse)
+    }
+
     // MARK: - Pure State Machine
 
     @Test func singleTouchBeganMovedEndedFadesAndReturnsToIdle() {

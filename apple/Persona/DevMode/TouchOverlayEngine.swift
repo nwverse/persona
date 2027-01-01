@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-/// Local device preference for Settings › Labs › Show Touches (iOS screen-recording aid).
+/// Local device preference for Settings › About › Developing Persona › Show Touches (iOS screen-recording aid).
 /// Defaults to off and stays local to this device.
 nonisolated enum TouchOverlayPrefs {
     static let enabledKey = "dev.showTouches"

@@ -3,7 +3,7 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
-/// Manages the iOS Show Touches screen-recording overlay (Settings › Labs › This Device).
+/// Manages the iOS Show Touches screen-recording overlay (Settings › About › Developing Persona).
 ///
 /// Design invariants:
 /// - Off by default: zero overlay windows, zero gesture watchers, zero observers, zero display links.

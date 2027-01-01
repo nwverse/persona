@@ -48,7 +48,7 @@ struct PersonaApp: App {
                 // MetricKit's crashes, hangs and slow launches for the error reports (#34775): after the first frame, off the main actor.
                 .task { MetricKitReporter.shared.start() }
                 // Restore the local Show Touches screen-recording aid only after the first frame (P10).
-                .task { TouchOverlayController.shared.syncFromDefaults() }
+                .task { TouchOverlayController.shared.setEnabled(DevMode.shared.showTouchesInUse) }
                 #endif
                 #if DEBUG && os(iOS)
                 .task { ProductionContinuityShadow.shared.install() } // Lazy: no core is created until a real input arrives.
