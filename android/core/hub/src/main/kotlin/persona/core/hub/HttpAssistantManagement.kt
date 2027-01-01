@@ -762,10 +762,6 @@ class HttpAssistantManagement private constructor(
         JsonCodec.decodeFromJsonElement(
             request("GET", listOf("api", "v1", "assistant", "tasks", "cron"), query = mapOf("cron" to expression)),
         )
-    override suspend fun revokeTaskStartGrant(id: String, kind: String?): ScheduledTask {
-        val body = kind?.trim()?.takeIf(String::isNotEmpty)?.let { buildJsonObject { put("kind", it) } }
-        return assistant("DELETE", "tasks", taskId(id), "start-grant", body = body).task()
-    }
     override suspend fun skipNextTask(id: String, at: String): ScheduledTask {
         require(at.isNotBlank())
         return skipNextRequest {

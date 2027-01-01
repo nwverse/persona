@@ -1,4 +1,4 @@
-package db
+package pgstore
 
 import (
 	"context"
@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/nwverse/persona/server/internal/db"
 	wire "github.com/nwverse/persona/server/internal/nodegraphwire"
 )
 
@@ -86,7 +87,11 @@ func enqueueGraphSignal(ctx context.Context, tx pgx.Tx, s wire.Signal, now time.
 
 // ClaimDueSignals leases due pending signals and reclaims expired deliveries in due order.
 // Locked deliveries are skipped so another worker can make progress independently.
-func (s *NodeGraphStore) ClaimDueSignals(ctx context.Context, kinds []wire.SignalKind, owner wire.LeaseOwner, limit int, leaseTTL time.Duration, now time.Time) ([]wire.Delivery, error) {
+func (s *Store) ClaimDueSignals(ctx context.Context, kinds []wire.SignalKind, owner wire.LeaseOwner, limit int, leaseTTL time.Duration, now time.Time) ([]wire.Delivery, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	if owner == "" || leaseTTL <= 0 {
 		return nil, fmt.Errorf("nodegraph: a lease requires an owner and a positive duration")
 	}
@@ -94,7 +99,7 @@ func (s *NodeGraphStore) ClaimDueSignals(ctx context.Context, kinds []wire.Signa
 		return nil, nil
 	}
 	var deliveries []wire.Delivery
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	err = db.BeginTxWithOptions(ctx, exec, pgx.TxOptions{}, func(tx pgx.Tx) error {
 		for len(deliveries) < limit {
 			remaining := limit - len(deliveries)
 			rows, err := tx.Query(ctx, `WITH due AS (
@@ -179,11 +184,15 @@ func ackGraphSignal(ctx context.Context, tx pgx.Tx, claim wire.Claim, now time.T
 }
 
 // RetrySignalAfter releases the current delivery and schedules its next attempt.
-func (s *NodeGraphStore) RetrySignalAfter(ctx context.Context, claim wire.Claim, delay time.Duration, reason string, now time.Time) error {
+func (s *Store) RetrySignalAfter(ctx context.Context, claim wire.Claim, delay time.Duration, reason string, now time.Time) error {
+	exec, err := s.executor()
+	if err != nil {
+		return err
+	}
 	if delay < 0 {
 		return fmt.Errorf("nodegraph: negative retry delay")
 	}
-	tag, err := s.pool.Exec(ctx, `UPDATE nodegraph_signals SET
+	tag, err := exec.Exec(ctx, `UPDATE nodegraph_signals SET
 		state = CASE WHEN max_attempts > 0 AND attempts >= max_attempts THEN 'dead' ELSE 'pending' END,
 		deliver_at = $4, last_error = $5, updated_at = $3, lease_owner = '', lease_until = NULL
 		WHERE `+liveGraphClaim, claim.SignalID, claim.Generation, now, now.Add(delay), reason)
@@ -194,13 +203,17 @@ func (s *NodeGraphStore) RetrySignalAfter(ctx context.Context, claim wire.Claim,
 }
 
 // DiscardSignal ends a live delivery with a terminal failure or cancellation.
-func (s *NodeGraphStore) DiscardSignal(ctx context.Context, claim wire.Claim, state wire.SignalState, reason string, now time.Time) error {
+func (s *Store) DiscardSignal(ctx context.Context, claim wire.Claim, state wire.SignalState, reason string, now time.Time) error {
+	exec, err := s.executor()
+	if err != nil {
+		return err
+	}
 	switch state {
 	case wire.SignalDead, wire.SignalCancelled, wire.SignalFenced:
 	default:
 		return fmt.Errorf("nodegraph: invalid discard state %q", state)
 	}
-	tag, err := s.pool.Exec(ctx, `UPDATE nodegraph_signals SET state = $4, last_error = $5,
+	tag, err := exec.Exec(ctx, `UPDATE nodegraph_signals SET state = $4, last_error = $5,
 		updated_at = $3, lease_owner = '', lease_until = NULL WHERE `+liveGraphClaim, claim.SignalID, claim.Generation, now, state, reason)
 	if err == nil && tag.RowsAffected() == 0 {
 		return wire.ErrInvalidClaim
@@ -209,12 +222,16 @@ func (s *NodeGraphStore) DiscardSignal(ctx context.Context, claim wire.Claim, st
 }
 
 // ListGraphSignals lists matching outbox entries in delivery order.
-func (s *NodeGraphStore) ListGraphSignals(ctx context.Context, f wire.SignalFilter) ([]wire.Signal, error) {
+func (s *Store) ListGraphSignals(ctx context.Context, f wire.SignalFilter) ([]wire.Signal, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	var dst *string
 	if f.Dst != nil {
 		dst = optionalGraphNodeID(*f.Dst)
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+graphSignalColumns+` FROM nodegraph_signals
+	rows, err := exec.Query(ctx, `SELECT `+graphSignalColumns+` FROM nodegraph_signals
 		WHERE ($1::text IS NULL OR dst_node_id = $1) AND ($2 = '' OR kind = $2)
 			AND ($3 = '' OR state = $3) AND ($4 = '' OR idempotency_key = $4)
 			AND ($5::timestamptz IS NULL OR deliver_at <= $5)

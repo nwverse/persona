@@ -151,7 +151,7 @@ type coordinator struct {
 	Services                         Finder
 	Notify                           func(title, body string)
 	ConfirmIn, IdleEvery, ManualIdle time.Duration
-	DevRun                           func(context.Context, *update.DevelopmentConfig, string, string, map[string]any, any, func(), func(update.DevelopmentProgress)) error
+	DevRun                           func(context.Context, *update.DevelopmentConfig, string, string, map[string]any, any, update.DevelopmentPause, func(update.DevelopmentProgress)) error
 
 	// TestAfterBackupRecoveryCheck runs in tests right after UnrecoveredSnapshot
 	// and before re-acquiring u.Mu in PUT /api/v1/hub/update/settings.

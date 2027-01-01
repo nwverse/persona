@@ -11,6 +11,7 @@ import (
 	"weak"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -264,6 +265,61 @@ func (o *Owner) Provisional(key string) *Process {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.byKey[key]
+}
+
+// NativeCodexGateEligible reports whether p is a live, non-guest, non-visitor,
+// non-router, non-inbox native Codex assistant process.
+func (p *Process) NativeCodexGateEligible() bool {
+	if p == nil || p.NativeCodex() == nil || p.Stopped() || !p.Attributable() {
+		return false
+	}
+	started := p.StartedWith()
+	_, _, model, origin := p.StartedAs()
+	return !started.Guest && !started.Visitor && started.Origin != modelswitch.OriginInbox && origin != modelswitch.OriginInbox && !model.IsRouter()
+}
+
+// NativeCodexGate returns the live, non-guest, non-visitor, non-router,
+// non-inbox native Codex assistant process for id, or nil. allowProvisional
+// allows startup discovery while p is only indexed under its provisional key
+// (both before and after Named(id), prior to formal session registration).
+func (o *Owner) NativeCodexGate(id string, allowProvisional bool) *Process {
+	if o == nil || id == "" {
+		return nil
+	}
+	p := o.lookupNativeCodex(id, allowProvisional)
+	if !p.NativeCodexGateEligible() {
+		return nil
+	}
+	return p
+}
+
+func (o *Owner) lookupNativeCodex(id string, allowProvisional bool) *Process {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if p := o.bySession[id]; p != nil {
+		return p
+	}
+	if !allowProvisional {
+		return nil
+	}
+	if p := o.byKey[id]; p != nil {
+		return p
+	}
+	for _, p := range o.byKey {
+		if p != nil && p.NativeCodex() != nil && !p.Stopped() && p.Attributable() && string(p.Identity().ID) == id {
+			return p
+		}
+	}
+	return nil
+}
+
+// NativeCodexCwd returns the launch working directory of a live native Codex
+// assistant eligible for gate tools, or "" if none exists.
+func (o *Owner) NativeCodexCwd(id string) string {
+	if p := o.NativeCodexGate(id, false); p != nil {
+		return p.StartedWith().Cwd
+	}
+	return ""
 }
 
 // Has: conversation id has a process here, running or not.

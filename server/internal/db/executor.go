@@ -154,3 +154,33 @@ func FencedWriteTx(ctx context.Context, exec Executor, tableName string, fn func
 		return exec.TransactionContext(ctx, fn)
 	}
 }
+
+// BeginTxWithOptions runs fn in a transaction with explicit pgx.TxOptions (such as pgx.Serializable)
+// over exec's underlying guarded pool, preserving #18578 pool-guard and role-bulkhead semantics.
+// A nil or detached executor fails closed with ErrNilExecutor. Non-SQLHandle executors that implement
+// BeginTxWithOptions(context.Context, pgx.TxOptions, func(pgx.Tx) error) error receive opts directly;
+// all other non-nil Executors fall back to exec.Transaction.
+func BeginTxWithOptions(ctx context.Context, exec Executor, opts pgx.TxOptions, fn func(pgx.Tx) error) error {
+	if exec == nil {
+		return ErrNilExecutor
+	}
+	switch h := exec.(type) {
+	case SQLHandle:
+		if h.db == nil || h.db.pool == nil {
+			return ErrNilExecutor
+		}
+		return pgx.BeginTxFunc(ctx, h.db.pool, opts, fn)
+	case *SQLHandle:
+		if h == nil || h.db == nil || h.db.pool == nil {
+			return ErrNilExecutor
+		}
+		return pgx.BeginTxFunc(ctx, h.db.pool, opts, fn)
+	default:
+		if runner, ok := exec.(interface {
+			BeginTxWithOptions(ctx context.Context, opts pgx.TxOptions, fn func(pgx.Tx) error) error
+		}); ok {
+			return runner.BeginTxWithOptions(ctx, opts, fn)
+		}
+		return exec.Transaction(ctx, fn)
+	}
+}

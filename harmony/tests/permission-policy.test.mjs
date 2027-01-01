@@ -10,7 +10,8 @@ registerHooks({
       specifier.endsWith('/core/PhoneSettingsPermissions') ||
       specifier.endsWith('/core/IdleCloseSettings') ||
       specifier.endsWith('/core/AutomationGovernanceGuards') ||
-      specifier.endsWith('/core/UnifiedPermissionTier')
+      specifier.endsWith('/core/UnifiedPermissionTier') ||
+      specifier.endsWith('/core/PermissionPolicy')
     ) {
       return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
     }
@@ -500,8 +501,9 @@ test('Permissions home renders the unified 4-block 3+1 policy with presets, migr
     'permission_policy_scope_legacy',
     'permission_policy_migration_reconfirm',
     'permission_policy_migration_downgrade',
-    'settings.supervision_scope',
-    'settings.permission_policy.supervision',
+    ".id('settings.permission_policy.supervision_scope')",
+    ".id('settings.permission_policy.supervision_scope.'+scope)",
+    ".id('settings.permission_policy.supervision')",
     'setAgentCardSupervision',
     'supervisionScopeOf'
   ]) {

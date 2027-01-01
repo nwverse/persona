@@ -204,6 +204,7 @@ func ApplyManagerFeatures(
 	features []string,
 	once *sync.Once,
 	toolVisibility, netTunnel, routeLeases, listPatch, goalWait, firstTry *atomic.Bool,
+	tunnels ...interface{ SetModelRelaySupported(bool) },
 ) {
 	if len(features) == 0 || once == nil {
 		return
@@ -215,6 +216,12 @@ func ApplyManagerFeatures(
 		listPatch.Store(slices.Contains(features, nodeproto.SessionListPatch))
 		goalWait.Store(slices.Contains(features, assistantwire.NodeGoalWait))
 		firstTry.Store(slices.Contains(features, nodeproto.NotifyFirstTry))
+		modelRelay := slices.Contains(features, nodeproto.ModelRelay)
+		for _, t := range tunnels {
+			if t != nil {
+				t.SetModelRelaySupported(modelRelay)
+			}
+		}
 	})
 }
 
