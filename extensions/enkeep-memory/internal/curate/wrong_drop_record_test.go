@@ -114,16 +114,46 @@ func TestObserveWrongLineageDropRecordsAtEntryGate(t *testing.T) {
 	}
 }
 
+func TestWrongLineageDropRecordsLazyEvidenceCoordinates(t *testing.T) {
+	_, eagerE, _, _ := wrongDropFixture(t)
+	_, lazy := openDualLazyCurateStores(t, []*entry.Entry{eagerE})
+	stored := lazy.S.Entries[eagerE.ID]
+	if !lazy.S.IsEvidenceLazy(stored) {
+		t.Fatal("fixture did not externalize the candidate evidence")
+	}
+	lazy.S.WrongLineages = []entry.LineageTombstone{{LedgerRef: "lr-synthetic", EvidenceIDs: []string{eagerE.ID}, MarkedAt: "2027-01-02"}}
+	c := &Curator{St: lazy, Cfg: Defaults(), Loc: time.UTC, Now: func() time.Time {
+		return time.Date(2027, 1, 3, 4, 0, 0, 0, time.UTC)
+	}}
+	if !c.wrongLineageBlocks(stored, stored.ID, true, stored) {
+		t.Fatal("blocked lazy-evidence candidate was not refused")
+	}
+	rows := lazy.S.Rejections
+	if len(rows) != 2 {
+		t.Fatalf("rejections=%d, want both externalized evidence rows", len(rows))
+	}
+	for _, n := range []string{"#7#0", "#8#0"} {
+		found := false
+		for _, r := range rows {
+			found = found || strings.Contains(r.Source, n)
+		}
+		if !found {
+			t.Fatalf("missing evidence coordinate %s in %+v", n, rows)
+		}
+	}
+}
+
 func TestDailyReportShowsWrongDropCountsOnlyWhenPresent(t *testing.T) {
 	c, e, _, _ := wrongDropFixture(t)
 	c.wrongLineageBlocks(e, e.ID, true, e)
 	run := &store.Run{Counts: map[string]int{}}
-	report := c.dailyReport("2027-01-01", run, store.Funnel{})
-	if !strings.Contains(report, "旧标错拦截：2 条证据，其中核实本人原话 1 条") {
+	// Both evidence days precede this report day; the cumulative line still counts them.
+	report := c.dailyReport("2027-01-05", run, store.Funnel{})
+	if !strings.Contains(report, "旧标错拦截：累计 2 条证据，其中核实本人原话 1 条") {
 		t.Fatalf("report lacks wrong-drop counts:\n%s", report)
 	}
 	c.St.S.Rejections = nil
-	if report := c.dailyReport("2027-01-01", run, store.Funnel{}); strings.Contains(report, "旧标错拦截") {
+	if report := c.dailyReport("2027-01-05", run, store.Funnel{}); strings.Contains(report, "旧标错拦截") {
 		t.Fatal("zero wrong drops must keep the report line hidden")
 	}
 }

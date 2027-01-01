@@ -84,8 +84,8 @@ func (c *Curator) dailyReport(day string, run *store.Run, f store.Funnel) string
 		}
 		b.WriteString("\n")
 	}
-	if total, owners := c.wrongLineageDropCounts(day); total > 0 {
-		fmt.Fprintf(&b, "\n旧标错拦截：%d 条证据，其中核实本人原话 %d 条。\n", total, owners)
+	if total, owners := c.wrongLineageDropCounts(); total > 0 {
+		fmt.Fprintf(&b, "\n旧标错拦截：累计 %d 条证据，其中核实本人原话 %d 条。\n", total, owners)
 	}
 	if kinds := orderedRecordingKinds(run.RecordingByKind); len(kinds) > 0 {
 		b.WriteString("\n### 录音按类型统计\n\n| 类型 | 扫描 | 准入 | 摘要 | 通过 | 标记 | 拒绝 | 拒绝原因 |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n")
@@ -188,9 +188,9 @@ func (c *Curator) rejectionCounts(day string) map[string]int {
 	return out
 }
 
-func (c *Curator) wrongLineageDropCounts(day string) (total, owners int) {
+func (c *Curator) wrongLineageDropCounts() (total, owners int) {
 	for _, r := range c.St.S.Rejections {
-		if r.Code != store.RejectionWrongLineageBlock || firstNonEmpty(r.EvidenceDay, r.Day) != day {
+		if r.Code != store.RejectionWrongLineageBlock {
 			continue
 		}
 		total++

@@ -160,7 +160,7 @@ func (c *Curator) recordWrongLineageDrop(src *entry.Entry, id string, ts entry.L
 	}
 	markedAt := strings.TrimSpace(ts.MarkedAt)
 	day := c.now().In(c.loc()).Format(time.DateOnly)
-	evs := src.Evidence
+	evs := c.St.S.EntryEvidence(src)
 	if len(evs) == 0 {
 		evs = []entry.Evidence{{}}
 	}
