@@ -1,0 +1,74 @@
+// Pre-resolve every external resolvable configuration and AGP/KSP tool classpath across all
+// Android subprojects (compile, runtime, debug/release unitTest and androidTest, KSP,
+// Kotlin compiler plugins, Android Lint runtime tool/checks, AAPT2, and moduleGuard lexer)
+// so ~/.gradle/caches/modules-2/files-2.1 is complete for cross-runner Gradle Configuration
+// Cache reuse without touching android/build-logic/** (#52827).
+gradle.projectsEvaluated { g ->
+    g.rootProject.allprojects.each { p ->
+        p.tasks.register("personaPrefetchExternalDeps") {
+            doLast {
+                int resolved = 0
+                int skipped = 0
+                int files = 0
+                def resolveConf = { org.gradle.api.artifacts.Configuration conf ->
+                    if (!conf.canBeResolved) return
+                    try {
+                        def view = conf.incoming.artifactView { v ->
+                            v.lenient(true)
+                            v.componentFilter { id ->
+                                !(id instanceof org.gradle.api.artifacts.component.ProjectComponentIdentifier)
+                            }
+                        }
+                        files += view.files.files.size()
+                        resolved++
+                    } catch (Throwable t) {
+                        skipped++
+                        logger.info("Skipping configuration {}:{} ({})", p.path, conf.name, t.message)
+                    }
+                }
+                p.buildscript.configurations.each(resolveConf)
+                p.configurations.each(resolveConf)
+
+                // Resolve detached tool configurations wired directly onto AGP / KSP / guard tasks
+                // (e.g., AAPT2 linux binary, KSP symbol-processing-aa-embeddable, moduleGuard lexer).
+                if (g.parent == null && p.path == ":app") {
+                    def mergeTask = p.tasks.findByName("mergeDebugResources")
+                    if (mergeTask != null && mergeTask.hasProperty("aapt2")) {
+                        try {
+                            files += mergeTask.aapt2.binaryDirectory.files.size()
+                            resolved++
+                        } catch (Throwable t) {
+                            skipped++
+                            logger.info("Skipping :app:mergeDebugResources aapt2 ({})", t.message)
+                        }
+                    }
+                    def kspTask = p.tasks.findByName("kspDebugKotlin")
+                    if (kspTask != null && kspTask.hasProperty("kspClasspath")) {
+                        try {
+                            files += kspTask.kspClasspath.files.size()
+                            resolved++
+                        } catch (Throwable t) {
+                            skipped++
+                            logger.info("Skipping :app:kspDebugKotlin kspClasspath ({})", t.message)
+                        }
+                    }
+                    def guardTask = p.tasks.findByName("moduleGuard")
+                    if (guardTask != null && guardTask.hasProperty("lexer")) {
+                        try {
+                            files += guardTask.lexer.files.size()
+                            resolved++
+                        } catch (Throwable t) {
+                            skipped++
+                            logger.info("Skipping :app:moduleGuard lexer ({})", t.message)
+                        }
+                    }
+                }
+
+                logger.lifecycle(
+                    "personaPrefetchExternalDeps {}: resolved={} skipped={} files={}",
+                    p.path, resolved, skipped, files
+                )
+            }
+        }
+    }
+}
