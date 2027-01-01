@@ -19,25 +19,30 @@ type planNode struct {
 	kind      string            // "plain", "pack", "source" (this manager can't run it) or "missing" (in no market)
 	installed string            // the installed version, "" when it is not
 	needs     map[string]string // id to version range: a pack's members, or what an extension depends on
+	needed    map[string]string // the same of version 1.0.0, when that is installed
 }
 
 func (n planNode) manifest(id, version string) *extension.Manifest {
-	m := &extension.Manifest{ID: id, Version: version}
-	for _, child := range slices.Sorted(maps.Keys(n.needs)) {
+	m, needs := &extension.Manifest{ID: id, Version: version}, n.needs
+	if version == "1.0.0" {
+		needs = n.needed
+	}
+	for _, child := range slices.Sorted(maps.Keys(needs)) {
 		if n.kind == "pack" {
-			m.ExtensionPack = append(m.ExtensionPack, extension.PackMember{ID: child, Version: n.needs[child]})
+			m.ExtensionPack = append(m.ExtensionPack, extension.PackMember{ID: child, Version: needs[child]})
 		} else {
-			m.Depends = append(m.Depends, extension.Dependency{ID: child, Version: n.needs[child]})
+			m.Depends = append(m.Depends, extension.Dependency{ID: child, Version: needs[child]})
 		}
 	}
 	return m
 }
 
-// drawPlanGraph draws a graph with no cycle, no deeper than maxDepth. Ids are in no order of depth.
-func drawPlanGraph(t *rapid.T) map[string]planNode {
+// drawPlanGraph draws a graph with no cycle, no deeper than maxDepth, and its ids from the root down: a package needs only
+// later ones. The names are in no order of depth.
+func drawPlanGraph(t *rapid.T) (map[string]planNode, []string) {
 	layers := make([][]string, maxDepth+1)
 	layers[0] = []string{"root"}
-	for i := range rapid.IntRange(1, 8).Draw(t, "packages") {
+	for i := range rapid.IntRange(1, 12).Draw(t, "packages") {
 		layer := rapid.IntRange(1, maxDepth).Draw(t, "layer")
 		layers[layer] = append(layers[layer], fmt.Sprintf("p%d", i))
 	}
@@ -45,18 +50,27 @@ func drawPlanGraph(t *rapid.T) map[string]planNode {
 	for depth, ids := range layers {
 		below := slices.Concat(layers[depth+1:]...)
 		for _, id := range ids {
-			kinds := []string{"pack", "pack", "pack", "source", "source", "source", "plain", "missing"} // mostly what makes an empty pack
-			node := planNode{needs: map[string]string{}}
+			// Mostly what makes an empty pack.
+			kinds := []string{"pack", "pack", "pack", "source", "source", "source", "plain", "plain", "missing", "missing"}
+			drawNeeds := func(label string) map[string]string {
+				needs := map[string]string{}
+				if len(below) > 0 {
+					for _, child := range rapid.SliceOfNDistinct(rapid.SampledFrom(below), 1, min(3, len(below)), rapid.ID).Draw(t, id+" "+label) {
+						needs[child] = rapid.SampledFrom([]string{"", ">=1.0.0", ">=2.0.0", ">=2.0.0"}).Draw(t, id+" "+label+" range of "+child)
+					}
+				}
+				return needs
+			}
+			var node planNode
 			if id == "root" {
 				kinds = []string{"pack", "pack", "pack", "plain"}
 			} else {
-				node.installed = rapid.SampledFrom([]string{"", "", "", "", "1.0.0", "2.0.0"}).Draw(t, id+" installed")
+				node.installed = rapid.SampledFrom([]string{"", "", "", "1.0.0", "1.0.0", "1.0.0", "2.0.0"}).Draw(t, id+" installed")
 			}
 			node.kind = rapid.SampledFrom(kinds).Draw(t, id+" kind")
-			if len(below) > 0 {
-				for _, child := range rapid.SliceOfNDistinct(rapid.SampledFrom(below), 1, min(3, len(below)), rapid.ID).Draw(t, id+" needs") {
-					node.needs[child] = rapid.SampledFrom([]string{"", ">=1.0.0", ">=2.0.0"}).Draw(t, id+" range of "+child)
-				}
+			node.needs = drawNeeds("needs")
+			if node.installed == "1.0.0" {
+				node.needed = drawNeeds("needed")
 			}
 			if node.kind == "pack" && len(node.needs) == 0 {
 				node.kind = "source" // a pack has members
@@ -64,28 +78,33 @@ func drawPlanGraph(t *rapid.T) map[string]planNode {
 			graph[id] = node
 		}
 	}
-	return graph
+	return graph, slices.Concat(layers...)
 }
 
-// planOutcome says by the rules, not by how Choose finds it, what happens to every package the root reaches.
-func planOutcome(graph map[string]planNode) (goesIn, leftOut, blocked []string) {
+// planOutcome says by the rules, not by how Choose finds it, what happens to every package the root reaches. Everything
+// that asks for a package comes before it in order, so one pass settles which version, and so which needs, each ends with.
+func planOutcome(graph map[string]planNode, order []string) (goesIn, leftOut, blocked []string) {
 	type state struct{ hard, outdated bool }
-	reached := map[string]state{}
-	var reach func(string)
-	reach = func(id string) {
-		node := graph[id]
-		if id != "root" && node.installed == "" && (node.kind == "source" || node.kind == "missing") {
-			return // nothing says what it would need
+	reached := map[string]state{"root": {}}
+	needs := map[string]map[string]string{}
+	for _, id := range order {
+		node, unavailable := graph[id], graph[id].kind == "source" || graph[id].kind == "missing"
+		at, ok := reached[id]
+		if !ok || node.installed == "" && unavailable {
+			continue // nothing asks for it, or nothing says what it would need
 		}
-		for child, needs := range node.needs {
+		needs[id] = node.needs
+		if node.installed == "1.0.0" && (!at.outdated || unavailable) {
+			needs[id] = node.needed // it stays, in range or for want of a replacement
+		}
+		for child, version := range needs[id] {
 			s := reached[child]
 			s.hard = s.hard || node.kind != "pack"
-			s.outdated = s.outdated || needs == ">=2.0.0" && graph[child].installed == "1.0.0"
+			s.outdated = s.outdated || version == ">=2.0.0" && graph[child].installed == "1.0.0"
 			reached[child] = s
-			reach(child)
 		}
 	}
-	reach("root")
+	delete(reached, "root")
 	// Nothing comes of a package that can't run here and is not installed, nor of a pack of only such packages.
 	var nothing func(string) bool
 	nothing = func(id string) bool {
@@ -93,7 +112,7 @@ func planOutcome(graph map[string]planNode) (goesIn, leftOut, blocked []string) 
 		if node.kind != "pack" {
 			return node.kind == "source" && node.installed == ""
 		}
-		for member := range node.needs {
+		for member := range needs[id] {
 			if !nothing(member) || graph[member].kind == "source" && reached[member].hard {
 				return false
 			}
@@ -124,11 +143,12 @@ func planOutcome(graph map[string]planNode) (goesIn, leftOut, blocked []string) 
 }
 
 // A plan leaves out exactly the packages nothing comes of here that are not installed and that only packs list. What an
-// extension depends on, an installed version out of range and a root that would bring nothing block instead (#52245).
+// extension depends on, an installed version out of range and a root that would bring nothing block instead. What only a
+// replaced version needed has no part in it (#52245).
 func TestRapidChooseLeavesOutOnlyWhatNothingNeeds(t *testing.T) {
 	cantRun := errors.New("can't run here")
 	rapid.Check(t, func(t *rapid.T) {
-		graph := drawPlanGraph(t)
+		graph, order := drawPlanGraph(t)
 		var registered []*extension.Extension
 		for id, node := range graph {
 			if node.installed != "" {
@@ -156,7 +176,7 @@ func TestRapidChooseLeavesOutOnlyWhatNothingNeeds(t *testing.T) {
 			}
 		}
 		slices.Sort(blocked)
-		wantIn, wantOut, wantBlocked := planOutcome(graph)
+		wantIn, wantOut, wantBlocked := planOutcome(graph, order)
 		if got := slices.Sorted(maps.Keys(plan.Skipped())); !slices.Equal(got, wantOut) {
 			t.Errorf("left out %v, want %v", got, wantOut)
 		}

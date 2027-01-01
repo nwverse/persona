@@ -2,6 +2,7 @@ package bundleplan
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -163,5 +164,77 @@ func TestChooseDropsFailuresOfEarlierRounds(t *testing.T) {
 	}
 	if got := plan.Downloads(); len(got) != 1 || got[0].Manifest().Version != "2.0.0" {
 		t.Fatalf("downloads %+v", got)
+	}
+}
+
+// An installed version out of range is walked before its replacement is known. What only the old version asked for fails
+// nothing, leaves nothing out and brings nothing in once the new one no longer asks for it (#52245).
+func TestChooseForgetsWhatOnlyAReplacedVersionAskedFor(t *testing.T) {
+	cantRun := errors.New("can't run here")
+	for _, tc := range []struct {
+		name                          string
+		old, replacement              *extension.Manifest
+		asked                         string // what the old version made the plan look for
+		installs, skipped, unresolved string
+	}{
+		{"skip", packOf("mid", "source"), depending("mid"), "source", "mid root", "", ""},
+		{"pick", depending("mid", "plain"), depending("mid"), "plain", "mid root", "", ""},
+		{"dependency now only a member", depending("mid", "source"), packOf("mid", "plain", "source"), "source", "mid plain root", "source", ""},
+		{"failure of both", depending("mid", "gone"), depending("mid", "gone"), "gone", "mid root", "", "gone"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.replacement.Version = "2.0.0"
+			root := depending("root")
+			root.Depends = []extension.Dependency{{ID: "mid", Version: ">=2.0.0"}}
+			installed := []*extension.Extension{{Full: tc.old,
+				Record: extension.Record{ID: "mid", Version: "1.0.0", Source: extension.SourceInstalled}}}
+			offered := map[string]*extension.Manifest{"mid": tc.replacement, "plain": depending("plain")}
+			asked := map[string]bool{}
+			plan := Choose(t.Context(), i18n.En, root, "market", installed, func(id string, _ Requirements) (Choice, error) {
+				asked[id] = true
+				if id == "source" {
+					return CantRun(cantRun), cantRun
+				}
+				if m := offered[id]; m != nil {
+					return Offer(extension.MarketRecord{ID: "market"}, &extension.MarketEntry{Parsed: m}), nil
+				}
+				return Choice{}, errors.New("not offered")
+			})
+			if !asked[tc.asked] {
+				t.Fatalf("looked for %v, never for %s: the old version was not walked", asked, tc.asked)
+			}
+			if got := strings.Join(plan.Installs(), " "); got != tc.installs {
+				t.Errorf("installs %q, want %q", got, tc.installs)
+			}
+			if got := strings.Join(slices.Sorted(maps.Keys(plan.Skipped())), " "); got != tc.skipped {
+				t.Errorf("skipped %q, want %q", got, tc.skipped)
+			}
+			var want []string
+			if tc.unresolved != "" {
+				want = []string{Unresolved(i18n.En, tc.unresolved, errors.New("not offered"))}
+			}
+			if got := plan.Unresolved(); !slices.Equal(got, want) {
+				t.Errorf("unresolved %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// A plan that never settles says so beside what failed in its last round only.
+func TestChooseUnstablePlanReportsItsLastRound(t *testing.T) {
+	picks := 0
+	plan := Choose(t.Context(), i18n.En, depending("root", "flip"), "market", nil, func(id string, _ Requirements) (Choice, error) {
+		if id != "flip" {
+			return Choice{}, errors.New("not offered")
+		}
+		picks++ // each round picks a version that depends on another missing package
+		return Offer(extension.MarketRecord{ID: "market"}, &extension.MarketEntry{Parsed: depending("flip", fmt.Sprintf("gone%d", picks))}), nil
+	})
+	if picks != planningRounds {
+		t.Fatalf("settled after %d rounds", picks)
+	}
+	want := []string{Unresolved(i18n.En, fmt.Sprintf("gone%d", planningRounds-1), errors.New("not offered")), i18n.T(i18n.En, "hub-extension_model.unstable_plan")}
+	if got := plan.Unresolved(); !slices.Equal(got, want) {
+		t.Fatalf("unresolved %q, want %q", got, want)
 	}
 }
