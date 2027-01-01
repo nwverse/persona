@@ -117,15 +117,39 @@ func TestLatestCompletedWeekIgnoresOlderCheckpoint(t *testing.T) {
 	if err := curate.SaveWeeklyCheckpoint(a.c.St.Dir, cp); err != nil {
 		t.Fatal(err)
 	}
-	if got := a.latestCompletedWeek(); got != "2026-W51" {
-		t.Fatalf("latest = %s, want W51", got)
+	if got, _, ok := a.latestCompletedWeek(); !ok || got != "2026-W51" {
+		t.Fatalf("latest = %s ok=%v, want W51", got, ok)
 	}
 	cp.Week = "2026-W52"
 	if err := curate.SaveWeeklyCheckpoint(a.c.St.Dir, cp); err != nil {
 		t.Fatal(err)
 	}
-	if got := a.latestCompletedWeek(); got != "2026-W52" {
+	if got, _, _ := a.latestCompletedWeek(); got != "2026-W52" {
 		t.Fatalf("latest = %s, want unfinished W52", got)
+	}
+}
+
+func TestWeeklyCatchupFillsGapBeforeManuallyRunNewerWeek(t *testing.T) {
+	now := time.Date(2027, 1, 4, 6, 0, 0, 0, time.UTC)
+	a := newQueueRulingApp(t, &now)
+	a.c.Cfg.WeeklyAt = "05:30"
+	a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun("2026-W51"), weeklyRun("2026-W53"))
+	a.ov = nil
+	finishReportLedger(a, "2026-W53")
+	seedWeekDailyRuns(t, a, "2026-W52", "")
+	calls := capturePasses(a)
+	a.tick(context.Background())
+	if len(*calls) != 1 || (*calls)[0] != "weekly 2026-W52" {
+		t.Fatalf("calls = %v, want gap week W52 before W54", *calls)
+	}
+}
+
+func TestLatestCompletedWeekReportsUnavailableState(t *testing.T) {
+	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
+	a := newQueueRulingApp(t, &now)
+	a.c.St = nil
+	if _, _, ok := a.latestCompletedWeek(); ok {
+		t.Fatal("missing state snapshot must not look like an empty run history")
 	}
 }
 
@@ -168,9 +192,9 @@ func TestCatchupWeeklyReportPushesOnceAcrossRestart(t *testing.T) {
 }
 
 func TestWeekAfterSundayIsDecemberMonthMonday(t *testing.T) {
-	next, after, ok := nextWeek("2026-W53")
-	if !ok || next != "2027-W01" || after.Format("2006-01-02") != "2027-01-04" {
-		t.Fatalf("next=%s after=%s ok=%v", next, after, ok)
+	next, after := nextWeek("2026-W53")
+	if next != "2027-W01" || after.Format("2006-01-02") != "2027-01-04" {
+		t.Fatalf("next=%s after=%s", next, after)
 	}
 	now := time.Date(2027, 1, 4, 6, 0, 0, 0, time.UTC)
 	a := newQueueRulingApp(t, &now)

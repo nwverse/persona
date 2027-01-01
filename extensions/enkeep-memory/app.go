@@ -1849,9 +1849,7 @@ func (a *app) tick(ctx context.Context) {
 		}
 	}
 	dailyAtStr, weeklyAtStr := a.scheduleTimes()
-	// One ordered daily queue: durable unfinished checkpoints, pressure-owed
-	// days, and a newly due yesterday. Dedup and sort oldest first; each tick
-	// starts at most one pass and start()/runMu keep execution single-flight.
+	// Ordered daily queue: unfinished checkpoints, pressure-owed days and yesterday.
 	dailyAt, dailyEnabled := curate.ParseScheduleTime(dailyAtStr, now, c.Loc)
 	yesterdayPending := dailyEnabled && (!a.ran("daily", yesterday) || a.hasPendingDailyCheckpoint(yesterday))
 	yesterdayDue := yesterdayPending && !now.Before(dailyAt)
@@ -1871,9 +1869,6 @@ func (a *app) tick(ctx context.Context) {
 	}
 	slices.Sort(dailyDays)
 	for _, day := range dailyDays {
-		// A day that is temporarily waiting never blocks another date. The
-		// queue is revisited on the next tick, and yesterday's due slot keeps
-		// its old priority for weekly work only while it remains runnable.
 		if pressureBlocked || a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
 			continue
 		}
@@ -1883,16 +1878,21 @@ func (a *app) tick(ctx context.Context) {
 	if yesterdayDue && !pressureBlocked {
 		return
 	}
-	// Finish the latest completed week's overview, month and report before opening
-	// the next one. An unfinished checkpoint for that week resumes first.
 	monday := now.AddDate(0, 0, -int((now.Weekday()+6)%7))
 	lastWeek := curate.ISOWeek(monday.AddDate(0, 0, -1).Format("2006-01-02"))
 	weeklyAt, weeklyEnabled := curate.ParseScheduleTime(weeklyAtStr, now, c.Loc)
-	done := a.latestCompletedWeek()
+	done, previous, stateOK := a.latestCompletedWeek()
 	next, after := lastWeek, time.Time{}
+	if !stateOK {
+		next = ""
+	}
 	if done != "" {
-		var ok bool
-		if next, after, ok = nextWeek(done); !ok { return }
+		next, after = nextWeek(done)
+	}
+	if previous != "" {
+		if gap, _ := nextWeek(previous); gap < done {
+			next = gap
+		}
 	}
 	if weeklyEnabled {
 		if done != "" && a.hasPendingWeeklyCheckpoint(done) && !pressureBlocked {
@@ -1912,14 +1912,16 @@ func (a *app) tick(ctx context.Context) {
 			}
 		}
 	}
-	if done != "" && (a.isDraining() || a.closing.Load() || tickCtx.Err() != nil) {
+	if a.isDraining() || a.closing.Load() || tickCtx.Err() != nil {
 		return
 	}
 	if done != "" {
-		if err := a.weeklyTick(tickCtx, time.Now(), done); err != nil { log.Printf("enkeep-memory: weekly report: %v", err) }
+		if err := a.weeklyTick(tickCtx, time.Now(), done); err != nil {
+			log.Printf("enkeep-memory: weekly report: %v", err)
+		}
 	}
 	if weeklyEnabled {
-		nextDue := next <= lastWeek && (done == "" || a.overviewSettled(done)) &&
+		nextDue := next != "" && next <= lastWeek && (done == "" || a.overviewSettled(done)) &&
 			(next != lastWeek || now.Weekday() != time.Monday || !now.Before(weeklyAt))
 		if nextDue && !pressureBlocked && !a.isDraining() && !a.closing.Load() && tickCtx.Err() == nil {
 			if yesterdayPending {
