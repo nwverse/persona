@@ -346,8 +346,8 @@ describe("sending from another page", () => {
     expect(outbox()["m/s"]).toBeUndefined();
   });
 
-  it.each(["done", "missing"] as const)("checks an interrupted 409 against the original receipt and chat draft (%s)", async (receipt) => {
-    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(interruptedResponse(409));
+  it.each([202, 409, 502].flatMap(status => ["done", "missing"].map(receipt => ({ status, receipt }))))("checks an interrupted $status against the original receipt and chat draft ($receipt)", async ({ status, receipt }) => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(interruptedResponse(status));
     vi.stubGlobal("fetch", fetcher);
     const path = "/api/v1/sessions/m/s/messages";
     const draft = { text: "Check this attachment.", images: [{ mime: "image/png", data: "AQ==" }] };
