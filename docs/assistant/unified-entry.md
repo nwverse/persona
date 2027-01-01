@@ -2089,10 +2089,11 @@ waits for the owner's Start on `owner_step` irreversible, outward or spending ta
 
 Work the schedule handed out is supervised from its run conversation, which gives that conversation a supervisor's role.
 The role lets it review and message its tasks. It does not start plans there: unless the owner wrote the current turn,
-a conversation that began as a scheduled task's run goes by the three checks above alone, whether the schedule, a
-supervision message, another conversation or a reminder woke it, and also after the task moved to a new conversation
-(`unattendedRunConversation`). An unreadable origin record counts as such a run. This covers a plan that continues an
-earlier task too: approval of the task does not carry over to its next plan. Main, direction leads, the background
+a conversation that began as a scheduled task's run starts writable work only as an ordinary conversation may (the
+three checks above, or a directory the owner trusted), whether the schedule, a supervision message, another
+conversation or a reminder woke it, and also after the task moved to a new conversation (`unattendedRunConversation`).
+An unreadable origin record counts as such a run. A plan that continues an earlier task goes the same way: the Start
+given to that task does not cover the next plan. Main, direction leads, the background
 supervisor, ordinary side conversations and a conversation the owner linked to a schedule (`session_id`) are unchanged.
 
 An unanswered permission card does not answer itself: the next occurrence may move to a fresh conversation once,
