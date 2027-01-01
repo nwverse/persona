@@ -47,7 +47,7 @@ type publicState struct {
 	// testPlaintext is an already-bound listener injected by a test. serveHTTP takes ownership of it as it does of a
 	// listener it opened itself; nil keeps the production bind unchanged.
 	testPlaintext net.Listener
-	proxy         *proxyPolicy                     // security.proxy_protocol, read by startPublic
+	proxy         *httpauth.ProxyProtocolPolicy    // security.proxy_protocol, read by startPublic
 	trustedProxy  *httpauth.ProxyAssertionVerifier // security.trusted_proxy, compiled by startPublic
 	proxyLog      proxyLog
 	addresses     addressSource
@@ -102,14 +102,14 @@ func (h *Hub) startPublic(ctx context.Context) error {
 	if err := artifactowner.ValidateConfig(h.cfg.Artifacts, artifactHost{h: h}.ConfigView()); err != nil {
 		return err
 	}
-	proxy, err := h.cfg.Security.ProxyProtocol.policy()
+	proxy, err := h.cfg.Security.ProxyProtocol.Policy()
 	if err != nil {
 		return err
 	}
 	h.public.proxy = proxy
 	if proxy != nil {
 		h.logf("hub: PROXY protocol %s", proxy)
-		if proxy.tls && !proxy.http && h.cfg.Public.TLSListen == "" {
+		if proxy.OnTLS() && !proxy.OnHTTP() && h.cfg.Public.TLSListen == "" {
 			h.logf("hub: security.proxy_protocol is for the TLS listener, and public.tls_listen is not set: no header is read")
 		}
 	}
@@ -157,7 +157,7 @@ func (h *Hub) startPublic(ctx context.Context) error {
 			}
 		}
 		// The PROXY header comes before the TLS handshake: the TLS server reads through it.
-		ln = h.proxyListener(ln, func(p *proxyPolicy) bool { return p.tls })
+		ln = h.proxyListener(ln, func(p *httpauth.ProxyProtocolPolicy) bool { return p.OnTLS() })
 		h.public.listener = ln
 		h.public.server = newHubHTTPServer(h.cfg.Public.TLSListen, nil)
 		h.public.server.ErrorLog = log.New(&handshakeNoise{logf: h.logf}, "", 0)
@@ -391,7 +391,7 @@ func (h *Hub) serveHTTP(ctx context.Context) error {
 	handler := hubedge.IdleBodies(h.routes()) // a body that stops coming is answered and let go (bodyidle.go)
 	plain := newHubHTTPServer(h.cfg.Listen, handler)
 	plain.BaseContext = func(net.Listener) context.Context { return requestCtx }
-	if p := h.public.proxy; p != nil && p.public {
+	if p := h.public.proxy; p != nil && p.IsPublic() {
 		plain.ConnContext = publicProxyConnContext
 	}
 	errs := make(chan error, 2)
@@ -414,7 +414,7 @@ func (h *Hub) serveHTTP(ctx context.Context) error {
 	if activated {
 		h.logf("hub: listening on the socket systemd passed (%s): restarts refuse no connection", ln.Addr())
 	}
-	ln = h.proxyListener(ln, func(p *proxyPolicy) bool { return p.http })
+	ln = h.proxyListener(ln, func(p *httpauth.ProxyProtocolPolicy) bool { return p.OnHTTP() })
 	servers = append(servers, plain)
 	h.slot.Serve(plain)
 	listeners = append(listeners, ln)

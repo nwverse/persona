@@ -231,28 +231,7 @@ func (d *doctorReport) config(dir string) *Config {
 	default:
 		d.ok("security.private_network_only", i18n.T(l, "hub-doctor.private_network_off"))
 	}
-	if pp := cfg.Security.ProxyProtocol; pp != nil {
-		switch p, err := pp.policy(); {
-		case err != nil:
-			d.problem("security.proxy_protocol", i18n.T(l, "hub-doctor.proxy_protocol_invalid", i18n.Args{"error": err.Error()}))
-		case p.tls && !p.http && cfg.Public.TLSListen == "":
-			d.problem("security.proxy_protocol", i18n.T(l, "hub-doctor.proxy_protocol_idle"))
-		default:
-			d.ok("security.proxy_protocol", i18n.T(l, "hub-doctor.proxy_protocol_ok",
-				i18n.Args{"sources": strings.Join(pp.From, i18n.T(l, "hub-doctor.list_separator"))}))
-		}
-	}
-	if tp := cfg.Security.TrustedProxy; tp != nil {
-		if v, err := httpauth.NewProxyAssertionVerifier(tp, nil); err != nil {
-			d.problem("security.trusted_proxy", i18n.T(l, "hub-doctor.trusted_proxy_invalid", i18n.Args{"error": err.Error()}))
-		} else {
-			d.ok("security.trusted_proxy", i18n.T(l, "hub-doctor.trusted_proxy_ok", i18n.Args{
-				"header":  v.HeaderName(),
-				"sources": strings.Join(v.FromStrings(), i18n.T(l, "hub-doctor.list_separator")),
-				"keys":    v.KeyCount(),
-			}))
-		}
-	}
+	httpauth.ReportDoctorProxyConfig(l, cfg.Security.ProxyProtocol, cfg.Security.TrustedProxy, cfg.Public.TLSListen, d.ok, d.problem)
 	certFile, keyFile := cfg.Public.CertFile, cfg.Public.KeyFile
 	if certFile == "" && keyFile == "" {
 		certFile, keyFile = filepath.Join(dir, "tls", "hub.crt"), filepath.Join(dir, "tls", "hub.key")

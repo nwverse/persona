@@ -1,6 +1,7 @@
 package httpauth
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
@@ -391,5 +392,202 @@ func TestTakeProxyAssertionStripsHeader(t *testing.T) {
 	}
 	if len(cleaned.Header.Values(DefaultProxyAssertionHeader)) != 0 {
 		t.Fatal("duplicate assertion headers were not stripped")
+	}
+}
+
+func TestRequestAuthProxyAssertionIntegration(t *testing.T) {
+	pub1, priv1 := generateTestEd25519Key(t)
+	pub2, priv2 := generateTestEd25519Key(t)
+	now := time.Unix(1_700_000_000, 0).UTC()
+	v, err := NewProxyAssertionVerifier(&TrustedProxyConfig{
+		From: []string{"127.0.0.1/32"},
+		AssertionPublicKeys: map[string]string{
+			"k1": base64.RawURLEncoding.EncodeToString(pub1),
+			"k2": base64.StdEncoding.EncodeToString(pub2),
+		},
+		Issuer:          "https://proxy.example.com",
+		AllowedSubjects: []string{"owner@example.com"},
+		AllowedRoles:    []string{RoleFull, RoleAnswer, RoleScoped},
+		MaxTTLSeconds:   60,
+	}, func() time.Time { return now })
+	if err != nil {
+		t.Fatalf("NewProxyAssertionVerifier: %v", err)
+	}
+
+	makeTok := func(priv ed25519.PrivateKey, kid, role, jti string) string {
+		return signTestProxyAssertion(t, priv, jwsHeader{Alg: "EdDSA", Kid: kid}, proxyAssertionClaims{
+			Iss:      "https://proxy.example.com",
+			Sub:      "owner@example.com",
+			Role:     role,
+			DeviceID: "browser-42",
+			Iat:      now.Unix(),
+			Exp:      now.Add(45 * time.Second).Unix(),
+			Jti:      jti,
+		})
+	}
+
+	buildAuth := func(enabled bool) (http.Handler, *Principal, *string) {
+		var captured Principal
+		var downstreamHdr string
+		a := RequestAuth[Principal]{
+			Client: ClientAdmission[Principal]{
+				Facts:        func(p Principal) Principal { return p },
+				Bind:         func(r *http.Request, _ Principal) *http.Request { return r },
+				Stopping:     func() bool { return false },
+				AwaitManager: func(context.Context) {},
+				Check:        func(context.Context) (string, error) { return "", nil },
+			},
+			Budget: FailureBudget{
+				Public:    func(r *http.Request) bool { return HasForwardingHeaders(r) || !RemoteAddrIP(r.RemoteAddr).IsLoopback() },
+				Forwarded: func(*http.Request) bool { return false },
+				SourceKey: func(r *http.Request) string { return SourceKey(r, RemoteAddrIP(r.RemoteAddr)) },
+				ProxyKey:  func(*http.Request) string { return "" },
+				Device: FailureBook{
+					Retry: func(string, time.Time) time.Duration { return 0 },
+					Fail:  func(string, time.Time) int { return 1 },
+				},
+				Error: func(w http.ResponseWriter, _ *http.Request, status int, code string, _ int) {
+					w.Header().Set("X-Test-ErrCode", code)
+					w.WriteHeader(status)
+				},
+			},
+			Local:        func(*http.Request) bool { return false },
+			FromIdentity: func(p Principal) Principal { return p },
+			Resolve: func(_ context.Context, tok string) (Principal, bool, error) {
+				if tok == "master-secret" {
+					return Principal{Role: RoleFull}, true, nil
+				}
+				return Principal{}, false, nil
+			},
+			Spoken: func(Principal, *http.Request, []byte) bool { return false },
+			Touch:  func(string) {},
+			Peer:   func(context.Context, Principal) {},
+			Observe: func(next http.Handler, w http.ResponseWriter, r *http.Request, p Principal) {
+				captured = p
+				next.ServeHTTP(w, r)
+			},
+		}
+		if enabled {
+			a.ProxyAssertion = func(r *http.Request, raw string) (Principal, bool) {
+				p, err := v.Verify(RemoteAddrIP(r.RemoteAddr), raw)
+				if err != nil {
+					return Principal{}, false
+				}
+				return p, true
+			}
+		}
+		h := a.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			downstreamHdr = r.Header.Get(DefaultProxyAssertionHeader)
+			w.WriteHeader(http.StatusOK)
+		}))
+		return h, &captured, &downstreamHdr
+	}
+
+	// Disabled: ignores assertion header and still strips it for legitimate requests.
+	disabledH, _, disabledHdr := buildAuth(false)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/machines", nil)
+	req.RemoteAddr = "127.0.0.1:40001"
+	req.Header.Set(DefaultProxyAssertionHeader, makeTok(priv1, "k1", RoleFull, "jti-off"))
+	rec := httptest.NewRecorder()
+	disabledH.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("disabled status = %d, want 401", rec.Code)
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "/api/v1/machines", nil)
+	req2.RemoteAddr = "127.0.0.1:40002"
+	req2.Header.Set("Authorization", "Bearer master-secret")
+	req2.Header.Set(DefaultProxyAssertionHeader, makeTok(priv1, "k1", RoleFull, "jti-off-2"))
+	rec2 := httptest.NewRecorder()
+	disabledH.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || *disabledHdr != "" {
+		t.Fatalf("disabled strip: status=%d hdr=%q", rec2.Code, *disabledHdr)
+	}
+
+	// Enabled: trusted peer succeeds, strips header, maps to non-empty ID, supports rotation, blocks replay/spoof/downgrade/messaging writes.
+	enabledH, captured, downstreamHdr := buildAuth(true)
+
+	reqOK := httptest.NewRequest(http.MethodGet, "/api/v1/machines", nil)
+	reqOK.RemoteAddr = "127.0.0.1:50001"
+	reqOK.Header.Set("X-Forwarded-For", "203.0.113.9")
+	reqOK.Header.Set(DefaultProxyAssertionHeader, makeTok(priv1, "k1", RoleFull, "jti-wrap-1"))
+	recOK := httptest.NewRecorder()
+	enabledH.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK || captured.ID != "proxy:browser-42" || captured.RegisteredDevice || *downstreamHdr != "" {
+		t.Fatalf("valid assertion: status=%d principal=%+v hdr=%q", recOK.Code, *captured, *downstreamHdr)
+	}
+
+	// Master token through forwarded proxy still hits master_token_local_only.
+	reqMaster := httptest.NewRequest(http.MethodGet, "/api/v1/machines", nil)
+	reqMaster.RemoteAddr = "127.0.0.1:50001"
+	reqMaster.Header.Set("X-Forwarded-For", "203.0.113.9")
+	reqMaster.Header.Set("Authorization", "Bearer master-secret")
+	recMaster := httptest.NewRecorder()
+	enabledH.ServeHTTP(recMaster, reqMaster)
+	if recMaster.Code != http.StatusForbidden || recMaster.Header().Get("X-Test-ErrCode") != "master_token_local_only" {
+		t.Fatalf("forwarded master token: status=%d code=%q", recMaster.Code, recMaster.Header().Get("X-Test-ErrCode"))
+	}
+
+	// Key rotation k2 succeeds.
+	reqRot := httptest.NewRequest(http.MethodGet, "/api/v1/machines", nil)
+	reqRot.RemoteAddr = "127.0.0.1:50002"
+	reqRot.Header.Set("X-Forwarded-For", "203.0.113.9")
+	reqRot.Header.Set(DefaultProxyAssertionHeader, makeTok(priv2, "k2", RoleFull, "jti-wrap-2"))
+	recRot := httptest.NewRecorder()
+	enabledH.ServeHTTP(recRot, reqRot)
+	if recRot.Code != http.StatusOK {
+		t.Fatalf("rotated key: status=%d", recRot.Code)
+	}
+
+	// Replayed jti -> 401.
+	reqRep := httptest.NewRequest(http.MethodGet, "/api/v1/machines", nil)
+	reqRep.RemoteAddr = "127.0.0.1:50003"
+	reqRep.Header.Set(DefaultProxyAssertionHeader, makeTok(priv1, "k1", RoleFull, "jti-wrap-1"))
+	recRep := httptest.NewRecorder()
+	enabledH.ServeHTTP(recRep, reqRep)
+	if recRep.Code != http.StatusUnauthorized {
+		t.Fatalf("replay: status=%d, want 401", recRep.Code)
+	}
+
+	// Untrusted peer with spoofed XFF -> 401.
+	reqSpoof := httptest.NewRequest(http.MethodGet, "/api/v1/machines", nil)
+	reqSpoof.RemoteAddr = "198.51.100.77:50004"
+	reqSpoof.Header.Set("X-Forwarded-For", "127.0.0.1")
+	reqSpoof.Header.Set(DefaultProxyAssertionHeader, makeTok(priv1, "k1", RoleFull, "jti-wrap-spoof"))
+	recSpoof := httptest.NewRecorder()
+	enabledH.ServeHTTP(recSpoof, reqSpoof)
+	if recSpoof.Code != http.StatusUnauthorized {
+		t.Fatalf("untrusted peer: status=%d, want 401", recSpoof.Code)
+	}
+
+	// Invalid assertion + valid Bearer token fails closed (no downgrade).
+	reqConflict := httptest.NewRequest(http.MethodGet, "/api/v1/machines", nil)
+	reqConflict.RemoteAddr = "127.0.0.1:50005"
+	reqConflict.Header.Set("Authorization", "Bearer master-secret")
+	reqConflict.Header.Set(DefaultProxyAssertionHeader, "bad.jws.token")
+	recConflict := httptest.NewRecorder()
+	enabledH.ServeHTTP(recConflict, reqConflict)
+	if recConflict.Code != http.StatusUnauthorized {
+		t.Fatalf("conflicting invalid assertion: status=%d, want 401", recConflict.Code)
+	}
+
+	// Plaintext forwarding user headers -> 401.
+	reqPlain := httptest.NewRequest(http.MethodGet, "/api/v1/machines", nil)
+	reqPlain.RemoteAddr = "127.0.0.1:50006"
+	reqPlain.Header.Set("X-Forwarded-User", "owner@example.com")
+	reqPlain.Header.Set("X-Remote-User", "owner@example.com")
+	recPlain := httptest.NewRecorder()
+	enabledH.ServeHTTP(recPlain, reqPlain)
+	if recPlain.Code != http.StatusUnauthorized {
+		t.Fatalf("plaintext user headers: status=%d, want 401", recPlain.Code)
+	}
+
+	// Messaging outward write gate stays enforced.
+	reqMsg := httptest.NewRequest(http.MethodPost, "/api/v1/messaging/chat/send", nil)
+	reqMsg.RemoteAddr = "127.0.0.1:50007"
+	reqMsg.Header.Set(DefaultProxyAssertionHeader, makeTok(priv1, "k1", RoleFull, "jti-wrap-msg"))
+	recMsg := httptest.NewRecorder()
+	enabledH.ServeHTTP(recMsg, reqMsg)
+	if recMsg.Code != http.StatusForbidden {
+		t.Fatalf("messaging write: status=%d, want 403", recMsg.Code)
 	}
 }

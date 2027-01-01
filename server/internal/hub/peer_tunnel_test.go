@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/federation/tunneltest"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -82,7 +83,7 @@ func startRealTunnelHub(t *testing.T, opts realTunnelHubOpts) *realTunnelHub {
 	if opts.certs != nil {
 		cfg.Public.CertFile = opts.certs.CertFile
 		cfg.Public.KeyFile = opts.certs.KeyFile
-		cfg.Security.ProxyProtocol = &ProxyProtocolConfig{
+		cfg.Security.ProxyProtocol = &httpauth.ProxyProtocolConfig{
 			From:      []string{"127.0.0.1/32"},
 			Listeners: []string{"tls"},
 			Public:    true,
