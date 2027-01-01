@@ -71,16 +71,6 @@ func (t Task) HasOwnerTrust() bool {
 	return ok
 }
 
-// ClearOwnerTrust drops the stored record (test fixtures for legacy tasks).
-func (t *Task) ClearOwnerTrust() { t.OwnerConfigTrust = nil }
-
-// WithOwnerConfigTrust returns the task with its owner config fingerprint attached, for test fixtures that stand in
-// for an owner App/web save.
-func (t Task) WithOwnerConfigTrust() Task {
-	t.OwnerConfigTrust = encodeOwnerConfigTrust(ownerConfigFingerprint(t))
-	return t
-}
-
 // OwnerConfigFingerprint is the exported digest of the owner-trusted prompt/run-location dimensions.
 func OwnerConfigFingerprint(t Task) string {
 	return ownerConfigFingerprint(t)
@@ -107,12 +97,6 @@ func stampOwnerConfigTrust(old *Task, next *Task) {
 func ownerConfigTrusted(t Task) bool {
 	rec, ok := t.ownerTrustRecord()
 	return ok && rec.Fingerprint == ownerConfigFingerprint(t)
-}
-
-// externalDataToolHost is the host seam for extension tools that declare external_data (exttools.TaintsTurn). The
-// schedule component only sees the narrow predicate; test hosts without it classify no extension tools.
-type externalDataToolHost interface {
-	ExternalDataTool(name string) bool
 }
 
 // localSafeTools are the built-in local file/command tools. Local commands are accepted as a deliberate tradeoff;
@@ -174,14 +158,7 @@ func (c *Component) toolReadsExternal(it proto.Item) bool {
 	if it.Kind != proto.KindToolUse {
 		return false
 	}
-	name := itemToolName(it)
-	if cleanRoundTool(name) {
-		return false
-	}
-	if h, ok := c.host.(externalDataToolHost); ok && h.ExternalDataTool(it.ToolName) {
-		return true
-	}
-	return true
+	return !cleanRoundTool(itemToolName(it))
 }
 
 // itemHasExternalSource reports whether a user item carries content from outside the current scheduled prompt: any
@@ -347,9 +324,10 @@ func (c *Component) currentTurnOwnerClean(ctx context.Context, machine, session 
 	return true
 }
 
-// OwnerRunCleanConversation reports whether session is the persisted own run conversation of an eligible,
-// fingerprint-matched task. The decision reads stored task state (not an in-memory marker), so it is identical after
-// a hub restart: such a round omits the live snapshot, which is not part of the transcript scan.
+// OwnerRunCleanConversation reports whether session is a clean owner round conversation of an eligible,
+// fingerprint-matched task. Two proofs are accepted, both checked against the current task fingerprint:
+// the persisted adopted run conversation (survives restart), or the round registered before the node starts
+// the conversation under the hub-provided session id (covers the agent's first context fetch before adoption).
 func (c *Component) OwnerRunCleanConversation(ctx context.Context, machine, session string) bool {
 	if session == "" {
 		return false
@@ -371,6 +349,21 @@ func (c *Component) OwnerRunCleanConversation(ctx context.Context, machine, sess
 			return false
 		}
 		return true
+	}
+	// Pre-start registration window: the node may fetch context before AdoptConversation persists the session.
+	// A mismatched/unsupported id is ended and never leaves a registration for the returned session, so it fails here.
+	if machine == "" {
+		return false
+	}
+	round, ok := sc.liveRoundLocked(machine, session, c.scheduleNow())
+	if !ok {
+		return false
+	}
+	for i := range sc.Tasks {
+		t := sc.Tasks[i]
+		if t.ID == round.Task && t.ownerRoundEligible() && ownerConfigTrusted(t) {
+			return true
+		}
 	}
 	return false
 }

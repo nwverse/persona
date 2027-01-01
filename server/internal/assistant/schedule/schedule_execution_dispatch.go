@@ -116,27 +116,36 @@ func TaskResumeParamsFor(t Task, text string, ex TaskExecution, compactIfFull bo
 	return params
 }
 
-func (c *Component) startScheduledConversation(ctx context.Context, task, snapshot Task, text string, ex TaskExecution, canNameSession bool, dispatch *scheduledDispatchTracker) (proto.Session, bool, error) {
+func (c *Component) startScheduledConversation(ctx context.Context, task, snapshot Task, text string, ex TaskExecution, canNameSession bool, dispatch *scheduledDispatchTracker) (proto.Session, bool, bool, error) {
 	ctx = c.withDefaultLauncher(ctx, task)
 	briefing := snapshot.ScheduledBriefingAllowed()
 	if briefing && !canNameSession {
-		return c.startBriefingInNativeSession(ctx, task, snapshot, text, ex, dispatch)
+		sess, unknown, err := c.startBriefingInNativeSession(ctx, task, snapshot, text, ex, dispatch)
+		return sess, unknown, true, err
 	}
+	// A fingerprint-trusted owner round must prove its first turn has no live snapshot: pre-register the hub-provided
+	// session id before the node starts, so the agent's context fetch during session.start already sees the clean round.
+	trustedRound := task.ownerRoundEligible() && ownerConfigTrusted(task)
 	startedAt := time.Now()
 	var newID string
-	if briefing {
+	if briefing || trustedRound {
 		newID = c.host.NewGuestSessionID()
 		c.noteRunRound(ex.MachineID, newID, task.ID, "", task.promptRunID, startedAt, snapshot)
 	}
 	sess, err := c.host.StartTaskConversation(ctx, task, text, ex, newID)
+	// matched keeps the original meaning: a named id came back unchanged; rounds that did not name an id are the
+	// ordinary post-start registration path.
 	matched := newID != "" && sess.SessionID == newID && sess.MachineID == ex.MachineID
+	trustedMismatch := trustedRound && newID != "" && !matched
 	if newID != "" && (err != nil || !matched) {
 		c.EndRound(ex.MachineID, newID, task.ID)
 	}
-	if err == nil && !matched {
+	// Register the actual conversation as before, except on a trusted-round id mismatch: that conversation cannot be
+	// proven snapshot-free, so it gets no clean round and the caller drops its adoption.
+	if err == nil && !matched && !trustedMismatch {
 		c.noteRunRound(sess.MachineID, sess.SessionID, task.ID, "", task.promptRunID, startedAt, snapshot)
 	}
-	return sess, err != nil && c.host.SendUnknown(err), err
+	return sess, err != nil && c.host.SendUnknown(err), !trustedMismatch, err
 }
 
 func (c *Component) startBriefingInNativeSession(ctx context.Context, task, snapshot Task, text string, ex TaskExecution, dispatch *scheduledDispatchTracker) (proto.Session, bool, error) {

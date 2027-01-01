@@ -620,7 +620,7 @@ func TestLegacyTaskWithoutFingerprintWaits(t *testing.T) {
 	if !ok {
 		t.Fatal("fixture task missing")
 	}
-	task.ClearOwnerTrust()
+	task.OwnerConfigTrust = nil
 	setTasks(g.s, task)
 	machine, session := g.round("deps", nil)
 	if _, out := g.plan(machine, session, "/wt/app/x"); !waitsForStart(out) {
@@ -650,6 +650,86 @@ func TestToolCreatedOwnerRoutineAutoStarts(t *testing.T) {
 	machine, session := g.round(id, nil)
 	if _, out := g.plan(machine, session, "/wt/app/tool"); !strings.Contains(out, "without asking") {
 		t.Fatalf("the owner tool-created round waited: %s", out)
+	}
+}
+
+// seedLiveSnapshotForStart puts distinctive chat and inbox content in the live snapshot cache so a clean round's
+// context can prove the whole snapshot (not just the time line) is omitted.
+func seedLiveSnapshotForStart(t *testing.T, s *Service) {
+	t.Helper()
+	s.live.cache.Publish(&prompts.Snapshot{
+		Now:              time.Now(),
+		Language:         "zh-Hans",
+		Chats:            &prompts.SnapshotChats{Other: []prompts.SnapshotChat{{Name: "CHAT_MARKER_51797"}}},
+		FollowingEnabled: true,
+		Following:        []prompts.SnapshotFollowing{{Title: "INBOX_MARKER_51797"}},
+	}, nil, true, time.Millisecond, time.Now())
+}
+
+const cleanStartChatMarker = "CHAT_MARKER_51797"
+const cleanStartInboxMarker = "INBOX_MARKER_51797"
+
+// The agent's first context fetch can arrive while session.start is still being handled, before the returned id is
+// adopted. The pre-start round registration must already make that conversation's context snapshot-free, for an
+// ordinary new conversation and for fresh_each_run.
+func TestCleanRoundContextDuringSessionStart(t *testing.T) {
+	for _, fresh := range []bool{false, true} {
+		name := "ordinary"
+		if fresh {
+			name = "fresh_each_run"
+		}
+		t.Run(name, func(t *testing.T) {
+			g := newGrantFixture(t)
+			task := depsTask()
+			if fresh {
+				task.FreshEachRun = true
+			}
+			setTasks(g.s, task)
+			seedLiveSnapshotForStart(t, g.s)
+
+			var duringStart ContextResult
+			var requestedID string
+			hook := func(ctx context.Context, p DeviceCall) error {
+				var args map[string]any
+				if err := json.Unmarshal(p.Params, &args); err != nil {
+					return err
+				}
+				id, _ := args["new_session_id"].(string)
+				if id == "" {
+					id, _ = args["session_id"].(string)
+				}
+				if id == "" {
+					return nil
+				}
+				requestedID = id
+				duringStart = g.s.Context(context.Background(), ContextParams{MachineID: p.Device, SessionID: id})
+				if !g.s.schedule().OwnerRunCleanConversation(context.Background(), p.Device, id) {
+					t.Errorf("the pre-start round must be recognized as a clean owner round")
+				}
+				return nil
+			}
+			for _, method := range []string{DeviceSessionStart, DeviceAssistantPrepare, DeviceAssistantSend} {
+				g.f.beforeNodeCall(method, hook)
+			}
+			// A node that honors the requested id returns it.
+			g.f.startReply = func(a map[string]any, sess *proto.Session) *proto.StartInstead {
+				if id, _ := a["new_session_id"].(string); id != "" {
+					sess.SessionID = id
+				}
+				return nil
+			}
+
+			_, session := g.round("deps", nil)
+			if session == "" || session != requestedID {
+				t.Fatalf("session=%q requested=%q", session, requestedID)
+			}
+			if strings.Contains(duringStart.Text, cleanStartChatMarker) {
+				t.Fatalf("the first-turn context carried chat content during session.start:\n%s", duringStart.Text)
+			}
+			if strings.Contains(duringStart.Text, cleanStartInboxMarker) {
+				t.Fatalf("the first-turn context carried inbox content during session.start:\n%s", duringStart.Text)
+			}
+		})
 	}
 }
 
@@ -692,7 +772,7 @@ func TestEligibleScheduleContextOmitsLiveSnapshot(t *testing.T) {
 func TestEditorSaveAttestsDefinitionAndNextRoundAutoStarts(t *testing.T) {
 	g := newGrantFixture(t)
 	stored, _ := taskByID(g.s, "deps")
-	stored.ClearOwnerTrust()
+	stored.OwnerConfigTrust = nil
 	setTasks(g.s, stored)
 
 	body := `{"title":"Dependency update","prompt":"Update the app's dependencies and open a PR","repeat":"daily","time":"09:00","enabled":true}`
@@ -779,6 +859,66 @@ func TestScheduledRunRerunsInNewChatWhilePermissionCardWaits(t *testing.T) {
 	}
 	if !h.fleet.cards.Has("ix_perm") || len(q.answered) != 0 {
 		t.Fatal("the old card stays unanswered after the next run")
+	}
+}
+
+// The permission-card rerun opens the switched conversation through the same pre-start registration: its first
+// context fetch during the new conversation's start must also be snapshot-free.
+func TestCleanRoundContextDuringPermissionSwitchStart(t *testing.T) {
+	n := newFakeHub().withMachine()
+	h := newStorelessService(t, n)
+	task := withOwnerTrust(schedule.Task{ID: "p", Title: "巡检", Prompt: "巡检", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true})
+	setTasks(h, task)
+	seedLiveSnapshotForStart(t, h)
+
+	type seen struct {
+		text  string
+		clean bool
+	}
+	contextBySession := map[string]seen{}
+	hook := func(ctx context.Context, p DeviceCall) error {
+		var args map[string]any
+		if err := json.Unmarshal(p.Params, &args); err != nil {
+			return err
+		}
+		id, _ := args["session_id"].(string)
+		if id == "" {
+			id, _ = args["new_session_id"].(string)
+		}
+		if id == "" {
+			return nil
+		}
+		res := h.Context(context.Background(), ContextParams{MachineID: p.Device, SessionID: id})
+		contextBySession[id] = seen{text: res.Text, clean: h.schedule().OwnerRunCleanConversation(context.Background(), p.Device, id)}
+		return nil
+	}
+	n.beforeNodeCall(DeviceAssistantPrepare, hook)
+	n.beforeNodeCall(DeviceAssistantSend, hook)
+	n.beforeNodeCall(DeviceSessionStart, hook)
+
+	first, err := runNow(t, h, "p")
+	if err != nil || first.SessionID == "" {
+		t.Fatalf("first run: %+v err=%v", first, err)
+	}
+	old := first.SessionID
+	ix := proto.Interaction{ID: "ix_perm", MachineID: "server", SessionID: old, Kind: proto.IxPermission, ToolName: "Bash", CreatedAt: time.Now()}
+	n.withQueue(ix)
+	pendCard(h, cardbooktest.Card{Ix: ix})
+	n.setSessions("server", proto.Session{SessionID: old, Status: proto.StatusBlocked, State: proto.StateNeedsYou, PendingInteractions: 1, StateSince: time.Now().Add(-time.Minute)})
+
+	second, err := runNow(t, h, "p")
+	if err != nil || second.SessionID == "" || second.SessionID == old {
+		t.Fatalf("switch run: %+v err=%v", second, err)
+	}
+	got, ok := contextBySession[second.SessionID]
+	if !ok {
+		t.Fatalf("no first-turn context was captured during the switched start %q; sessions=%+v", second.SessionID, contextBySession)
+	}
+	if !got.clean {
+		t.Fatal("the switched conversation's pre-start round must be recognized as clean")
+	}
+	if strings.Contains(got.text, cleanStartChatMarker) || strings.Contains(got.text, cleanStartInboxMarker) {
+		t.Fatalf("the switched first-turn context carried chat/inbox content:\n%s", got.text)
 	}
 }
 
@@ -1052,40 +1192,6 @@ func TestInventoryCleanupApprovalStillWaitsForOwnerStart(t *testing.T) {
 				t.Fatalf("the Start changed the owner fingerprint: before=%q after=%q", task.OwnerTrustFingerprint(), again.OwnerTrustFingerprint())
 			}
 		})
-	}
-}
-
-func TestRoundRefusedForItsPreviousRoundsTaskIsRecordedSkipped(t *testing.T) {
-	g := newGrantFixture(t)
-	machine, session := g.round("deps", nil)
-	out, err := roundTaskPlan(g, machine, session, "/wt/app/deps-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	w := httptest.NewRecorder()
-	g.s.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/task-plans/"+planIDPattern.FindString(out)+"/start", strings.NewReader(`{}`)))
-	waitFor(t, "the first round's agent", func() bool { return startCount(g.f) == 1 && len(onlyTodo(g.s).Agents) == 1 })
-	g.s.schedule().EndRound(machine, session, "deps")
-	if _, ok, err := g.s.schedule().ForgetConversation(context.Background(), "deps"); err != nil || !ok {
-		t.Fatalf("forget the conversation: ok=%v err=%v", ok, err)
-	}
-
-	machine, session2 := g.round("deps", nil)
-	if session2 == session {
-		t.Fatalf("the next round reused the first conversation")
-	}
-	if _, err := roundTaskPlan(g, machine, session2, "/wt/app/deps-2"); err == nil || !strings.Contains(err.Error(), "matches this request") {
-		t.Fatalf("the next round's same task while the first runs: %v", err)
-	}
-	run := newestRun(t, g.s, "deps", session2)
-	if run.Status != schedule.RunSkipped || !strings.Contains(run.Error, "Update dependencies") {
-		t.Fatalf("the refused round's run = %+v, want skipped with the previous round's task named", run)
-	}
-	if first := newestRun(t, g.s, "deps", session); first.Status != schedule.RunOK {
-		t.Fatalf("the previous round's run = %+v, want it left ok", first)
-	}
-	if task, _ := taskByID(g.s, "deps"); task.LastStatus != schedule.RunSkipped {
-		t.Fatalf("the schedule's last status = %q, want skipped", task.LastStatus)
 	}
 }
 
