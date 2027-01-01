@@ -1993,13 +1993,34 @@ func (c *Curator) Unmerge(id, run string) error {
 	return nil
 }
 
+func lastQuoteDay(s *store.State, rootID string, e *entry.Entry) (best string) {
+	for _, id := range append([]string{rootID}, e.Members...) {
+		if m := entryOrCold(s, id); m != nil && (id == rootID || !m.Deleted) {
+			for _, ev := range append(slices.Clip(s.EntryEvidence(m)), entry.Evidence{Day: m.Last}, entry.Evidence{Day: m.First}) {
+				if claimRereadValidDay(ev.Day) && ev.Day > best {
+					best = ev.Day
+				}
+			}
+		}
+	}
+	return best
+}
+
 // Invalidate marks an entry no longer true from day on (newer evidence says otherwise, 5.4, 5.5): ValidTo is set and
 // the entry is kept, with the newer entry recorded, never deleted.
 func (c *Curator) Invalidate(oldID, newerID, day, run string) error {
 	s := c.St.S
-	old := s.Entries[oldID]
-	if old == nil {
-		return fmt.Errorf("no entry %s", oldID)
+	old, newer := s.Entries[oldID], s.Entries[newerID]
+	if old == nil || newer == nil {
+		return fmt.Errorf("no entry %s/%s", oldID, newerID)
+	}
+	oldDay, newerDay := lastQuoteDay(s, oldID, old), lastQuoteDay(s, newerID, newer)
+	if oldDay == "" || newerDay == "" {
+		c.logf("invalidate %s/%s skipped: missing quote date", oldID, newerID)
+		return fmt.Errorf("%w: %s vs %s", errMissingQuoteDate, oldID, newerID)
+	}
+	if oldDay > newerDay {
+		oldID, newerID, old, day = newerID, oldID, newer, oldDay
 	}
 	if old.Pinned || old.User != nil {
 		return fmt.Errorf("%s is the user's: not invalidated by the curator", oldID)
