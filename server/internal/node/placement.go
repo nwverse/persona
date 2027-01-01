@@ -8,6 +8,9 @@ import (
 	"maps"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
@@ -377,7 +380,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 		}
 		if id == "" {
 			id = n.panes.View().Session(a.PaneID)
-			if isCodexWaitID(id) {
+			if codexask.IsWaitID(id) {
 				id = "" // a Codex that waited for its first message ran here (codex_waiting.go); this agent is another
 			}
 		}
@@ -395,7 +398,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 	// Codex panes: the thread named in the title (what the pane shows now: a /resume in Codex changes it), else what
 	// herdr's Codex integration or our own start said. An unidentified Codex in a herdr tab has its own waiting row.
 	if n.codexPool != nil {
-		n.codexPaneReads.retain(codex)
+		n.codexPaneReads.Retain(codex)
 	}
 	paneDeadline := time.Now().Add(n.CodexHomeListBudget())
 	pidOf := func(a host.Agent) (int, string, time.Time) {
@@ -418,26 +421,26 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 	for outcome == panes.ScanStale {
 		view := n.panes.View()
 		n.mu.Lock()
-		hookBefore := maps.Clone(n.codexHookPanes)
+		hookBefore := n.hookBook.Bindings()
 		n.mu.Unlock()
 		paneUpdate, restartedCodex, leftCodex := n.codexPanes.PlanObserve(codex, maps.Collect(view.All()), view.Starting, pidOf, heard, time.Now(), view.IdlePaneAllowed)
-		prevByPane := codexhome.PrevCodexAgentsByPane(view.Agents(), isCodexWaitID)
+		prevByPane := codexhome.PrevCodexAgentsByPane(view.Agents(), codexask.IsWaitID)
 		curM := maps.Clone(baseM)
 		var (
 			unnamed, manual []host.Agent
-			named           = map[*panes.Wait]codexPaneMatch{}
+			named           = map[*panes.Wait]codexterminal.PaneMatch{}
 			codexReleases   [][2]string
 			dropManualWaits []*panes.Wait
 			restoreWaits    []*panes.Wait
 		)
 		unknownCodex = nil
 		for _, a := range codex {
-			w, needRestore := n.codexWaitPlanned(view, a.PaneID)
+			w, needRestore := n.waitDriver().Plan(view, a.PaneID)
 			bound, reported := view.Session(a.PaneID), a.SessionID()
 			replacedID, isRestarted := restartedCodex[a.PaneID]
 			isRestarted = isRestarted && !view.Starting(a.PaneID)
 			if isRestarted {
-				if excludedPublic := firstNonEmpty(prevByPane[a.PaneID], bound, replacedID); excludedPublic != "" && !isCodexWaitID(excludedPublic) {
+				if excludedPublic := firstNonEmpty(prevByPane[a.PaneID], bound, replacedID); excludedPublic != "" && !codexask.IsWaitID(excludedPublic) {
 					restartedCodex[a.PaneID] = excludedPublic
 					paneUpdate.SetExcluded(a.PaneID, excludedPublic)
 				}
@@ -445,7 +448,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 					dropManualWaits = append(dropManualWaits, w)
 					w, needRestore, bound = nil, false, ""
 				}
-				if bound != "" && !isCodexWaitID(bound) {
+				if bound != "" && !codexask.IsWaitID(bound) {
 					codexReleases = append(codexReleases, [2]string{a.PaneID, bound})
 					bound = ""
 				}
@@ -453,15 +456,15 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			if w != nil && needRestore {
 				restoreWaits = append(restoreWaits, w)
 			}
-			if w == nil && reported == "" && isCodexWaitID(bound) {
+			if w == nil && reported == "" && codexask.IsWaitID(bound) {
 				curM[bound] = a
 				continue
 			}
 			excludedID := n.codexPanes.ExcludedIDFrom(paneUpdate, a.PaneID)
 			aForID, reported, ignoreHook := codexhome.IsolateRestartedAgent(a, reported, excludedID, hookBefore[a.PaneID], isRestarted)
-			look, ok := n.codexPaneIdentityWith(aForID, bound, w != nil, curM, paneDeadline, ignoreHook)
+			look, ok := n.identityReader().PaneIdentity(aForID, bound, w != nil, curM, paneDeadline, ignoreHook)
 			if ok && excludedID != "" {
-				look.id, look.named, look.titled = codexhome.FilterExcludedIdentity(excludedID, look.id, look.named, look.titled)
+				look.ID, look.Named, look.Titled = codexhome.FilterExcludedIdentity(excludedID, look.ID, look.Named, look.Titled)
 			}
 			if w != nil {
 				if ok {
@@ -471,7 +474,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 				continue
 			}
 			if !ok {
-				if preserved := codexhome.PreservedUnknownSession(bound, prevByPane[a.PaneID], isRestarted, isCodexWaitID); preserved != "" {
+				if preserved := codexhome.PreservedUnknownSession(bound, prevByPane[a.PaneID], isRestarted, codexask.IsWaitID); preserved != "" {
 					if unknownCodex == nil {
 						unknownCodex = map[string]string{}
 					}
@@ -479,7 +482,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 				}
 				continue
 			}
-			id := look.id
+			id := look.ID
 			if _, taken := curM[id]; id == "" || taken {
 				kind := host.ParsePane(a.PaneID).Kind
 				if kind == host.Herdr || kind == host.HerdrCore {
@@ -511,7 +514,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			if !n.codexPanes.AppearedAtFrom(paneUpdate, a.PaneID).IsZero() && postByCwd[firstNonEmpty(a.ForegroundCwd, a.Cwd)] > 1 {
 				continue // multiple post-startup candidate panes in one directory: refuse to guess
 			}
-			if id := n.codexSessionWith(paneUpdate, a, curM); id != "" {
+			if id := n.identityReader().Guess(paneUpdate, a, curM); id != "" {
 				curM[id] = a
 				if guessedCodex == nil {
 					guessedCodex = map[string]string{}
@@ -547,12 +550,12 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			n.codexPanes.Commit(paneUpdate, guessedCodex, unknownCodex)
 		})
 		for w, look := range named {
-			plan = plan.WithHeard(w, look.named, look.titled)
+			plan = plan.WithHeard(w, look.Named, look.Titled)
 		}
 		if outcome = n.panes.CommitScan(grants, plan); outcome == panes.ScanCommitted {
-			codexhome.PruneStaleHooks(n.codexHookPanes, hookBefore, leftCodex, restartedCodex)
+			n.hookBook.Prune(hookBefore, leftCodex, restartedCodex)
 			if len(restoreWaits) > 0 {
-				n.lookForWaitsLocked()
+				n.waitDriver().Start()
 			}
 			after = then
 			n.followScanLocked(agents, moves)
@@ -583,11 +586,11 @@ func (n *Node) judgeScanLocked(v panes.View, epoch, gen uint64, found map[string
 func (n *Node) judgeScanWithRestartedLocked(v panes.View, epoch, gen uint64, found map[string]host.Agent, onList map[string]bool, manual []host.Agent, heard map[string]bool, restartedCodex map[string]string) (plan panes.ScanPlan, moves []launchMove, after []func()) {
 	m := maps.Clone(found)
 	for id, a := range found {
-		if isCodexWaitID(id) && v.Session(a.PaneID) != id {
+		if codexask.IsWaitID(id) && v.Session(a.PaneID) != id {
 			// The look for threads won a concurrent refresh. Follow the current binding, including a pane that left.
 			delete(m, id)
 			_, isRestarted := restartedCodex[a.PaneID]
-			if bound := v.Session(a.PaneID); bound != "" && !isRestarted && !isCodexWaitID(bound) && !liveTaken(m, bound) {
+			if bound := v.Session(a.PaneID); bound != "" && !isRestarted && !codexask.IsWaitID(bound) && !liveTaken(m, bound) {
 				m[bound] = a
 			}
 		}
@@ -608,12 +611,12 @@ func (n *Node) judgeScanWithRestartedLocked(v panes.View, epoch, gen uint64, fou
 			continue
 		}
 		// Its own row until its thread is known. Only Persona starts have a recorded launcher.
-		w := panes.NewWait(codexWaitID(), a.PaneID, firstNonEmpty(a.ForegroundCwd, a.Cwd), time.Now().UTC(), true, restartedCodex[a.PaneID])
+		w := panes.NewWait(codexask.WaitID(), a.PaneID, firstNonEmpty(a.ForegroundCwd, a.Cwd), time.Now().UTC(), true, restartedCodex[a.PaneID])
 		m[w.ID()] = a
 		waits[w.Pane()] = w
 		after = append(after, func() { // for a restart, unless its thread was identified or its pane went by now
 			n.mu.Lock()
-			n.lookForWaitsLocked()
+			n.waitDriver().Start()
 			n.mu.Unlock()
 			n.state.RecordManualWait(w, time.Now, n.bindings().Observe)
 		})

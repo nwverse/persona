@@ -94,11 +94,7 @@ func (n *Node) effectiveStopCause(id string) proto.StopCause {
 	if st, ok := n.state.Get(id); ok {
 		return st.StopCause()
 	}
-	src, m, ok := n.idleAppHistory(id)
-	if !ok {
-		return proto.StopUnknown
-	}
-	return n.codexHistoryStopCause(id, src, m, n.codexResumableIn(context.Background(), id, nil))
+	return n.idleAppStopCause(id)
 }
 
 // noteGatewayRunning keeps a live observation after a gateway error even inside recordRunning's five-minute
@@ -163,7 +159,7 @@ func (n *Node) supervisorResumeAllowed(id, mode, launcher string) error {
 	if cause == proto.StopUnknown {
 		// A Codex thread archived in Codex itself was put away there, likely by the user: as an Agent archived in
 		// Persona (the hub's resumeAllowed), only a recorded non-user stop lets the assistant restore and resume it.
-		if home, _, ok := n.codexThread(id); ok && codexArchived(home, n.codexPath(id)) {
+		if n.archivedRollout(id) {
 			return sessionexec.Refusal("resume_not_allowed", "Supervisor resume of an archived Codex session needs a recorded "+
 				"non-user stop; stop cause is unknown. Use the owner's Resume.", nil)
 		}
@@ -199,15 +195,15 @@ func (n *Node) noteResumeFailed(id string, err error) {
 }
 
 // idleAppHistory loads the on-disk evidence for an App session without a saved stop cause.
-func (n *Node) idleAppHistory(id string) (codexdaemon.Source, quickMeta, bool) {
+func (n *Node) idleAppStopCause(id string) proto.StopCause {
 	src, ok := n.codexPool.Source(id)
 	if !ok || src.Path() == "" || !codexAppOriginIn(src, nil) {
-		return src, quickMeta{}, false
+		return proto.StopUnknown
 	}
 	st, err := os.Stat(src.Path())
 	if err != nil {
-		return src, quickMeta{}, false
+		return proto.StopUnknown
 	}
 	m := n.meta(src.Path(), st)
-	return src, m, true
+	return n.codexHistoryStopCause(id, src, m, n.handoff().Resumable(context.Background(), id, n.inspectList(nil)))
 }

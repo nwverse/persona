@@ -128,7 +128,11 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeBridge_projectAgentNames', 'persona_core_project_agent_names',
                                'Java_persona_core_rustcore_NativeBridge_projectForward', 'persona_core_project_forward',
                                'Java_persona_core_rustcore_NativeBridge_projectTimeRule', 'persona_core_project_time_rule',
-                               'Java_persona_core_rustcore_NativeBridge_projectInputClip', 'persona_core_project_input_clip'):
+                               'Java_persona_core_rustcore_NativeBridge_projectInputClip', 'persona_core_project_input_clip',
+                               'Java_persona_core_rustcore_NativeBridge_projectTodoCounts', 'persona_core_project_todo_counts',
+                               'Java_persona_core_rustcore_NativeBridge_projectPrefScope', 'persona_core_project_pref_scope',
+                               'Java_persona_core_rustcore_NativeBridge_projectFileTypesExt', 'persona_core_project_file_types_ext',
+                               'Java_persona_core_rustcore_NativeBridge_projectFileTypes', 'persona_core_project_file_types'):
                     lib.write_text(valid + symbol + '\n')
                     result = run()
                     self.assertEqual(result.returncode, 1, (lib.parent.name, symbol, result.stderr))

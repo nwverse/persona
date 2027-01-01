@@ -69,7 +69,7 @@ func TestHerdrCoreNativeLive(t *testing.T) {
 			command := "claude --session-id " + newUUID()
 			if agent == "codex" {
 				file := filepath.Join(cwd, "start.json")
-				data, _ := json.Marshal(codexStartFile{Argv: []string{"codex", "--no-alt-screen"}, Prompt: "Reply exactly ok", Dir: cwd})
+				data, _ := json.Marshal(codexstart.StartFile{Argv: []string{"codex", "--no-alt-screen"}, Prompt: "Reply exactly ok", Dir: cwd})
 				if err := os.WriteFile(file, data, 0o600); err != nil {
 					t.Fatal(err)
 				}
