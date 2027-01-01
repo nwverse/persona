@@ -912,35 +912,45 @@ func (e *streamOpenError) Unwrap() error { return e.err }
 
 // streamDialRetryable distinguishes lossy new connections from deterministic HTTP, credential and TLS failures.
 func streamDialRetryable(err error, he *httpError) (bool, time.Duration) {
-	if he != nil {
-		if he.status >= http.StatusInternalServerError || he.status == http.StatusTooManyRequests {
-			return true, he.retry
+	retryAfter := time.Duration(0)
+	relevant := false
+	if he != nil && (he.status >= http.StatusInternalServerError || he.status == http.StatusTooManyRequests) {
+		relevant = true
+		retryAfter = he.retry
+	}
+	forEachError(err, func(child error) bool {
+		var he *httpError
+		if errors.As(child, &he) {
+			if he.status >= http.StatusInternalServerError || he.status == http.StatusTooManyRequests {
+				relevant = true
+				retryAfter = max(retryAfter, he.retry)
+			}
+			return false
 		}
-		return false, 0
-	}
-	if errors.Is(err, errPin) || errors.Is(err, errCredentialRefused) {
-		return false, 0
-	}
-	var certErr *tls.CertificateVerificationError
-	if errors.As(err, &certErr) {
-		return false, 0
-	}
-	if retryable, retryAfter := transientRelayError(err); retryable {
-		return true, retryAfter
-	}
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		err = urlErr.Err
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) {
-		return true, 0
-	}
-	if errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return true, 0
-	}
-	return false, 0
+		if retryable, hint := transientRelayError(child); retryable {
+			relevant = true
+			retryAfter = max(retryAfter, hint)
+			return false
+		}
+		if errors.Is(child, errPin) || errors.Is(child, errCredentialRefused) {
+			return false
+		}
+		var certErr *tls.CertificateVerificationError
+		if errors.As(child, &certErr) {
+			return false
+		}
+		var urlErr *url.Error
+		if errors.As(child, &urlErr) {
+			child = urlErr.Err
+		}
+		var netErr net.Error
+		if errors.As(child, &netErr) || errors.Is(child, context.DeadlineExceeded) ||
+			errors.Is(child, io.EOF) || errors.Is(child, io.ErrUnexpectedEOF) {
+			relevant = true
+		}
+		return false
+	})
+	return relevant, retryAfter
 }
 
 // forward opens only the resident node socket and bridges it to the hub's stream.

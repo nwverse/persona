@@ -42,6 +42,7 @@ var errLinkStreamOpen = errors.New("Persona Link stream did not open")
 type linkStreamOpenError struct {
 	err        error
 	retryAfter time.Duration
+	linkCtx    context.Context
 }
 
 func (e *linkStreamOpenError) Error() string { return e.err.Error() }
@@ -220,7 +221,7 @@ func (d *Devices) acceptLink(conn *websocket.Conn, a devicewire.Accept) {
 			err := fmt.Errorf("Persona Link: %s", textfmt.Clip(msg.Error, 300))
 			retryWait := time.Duration(msg.RetryAfterMS) * time.Millisecond
 			if msg.Retryable || transientLinkStreamError(msg.Error) {
-				err = &linkStreamOpenError{err: err, retryAfter: retryWait}
+				err = &linkStreamOpenError{err: err, retryAfter: retryWait, linkCtx: l.ctx}
 			}
 			l.deliver(msg.ID, linkStream{err: err})
 		case "rename":

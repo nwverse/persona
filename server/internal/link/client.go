@@ -185,22 +185,64 @@ var (
 	plannedOutageMax = 15 * time.Minute
 )
 
-func managerOfflineError(end error) *httpError {
-	var he *httpError
-	if errors.As(end, &he) && he.status == http.StatusServiceUnavailable && he.code == assistantwire.CodeAssistantOffline {
-		return he
+type plannedOutageState struct {
+	active bool
+	since  time.Time
+}
+
+func (s *plannedOutageState) begin(now time.Time) {
+	s.active = true
+	s.since = now
+}
+
+func (s *plannedOutageState) ensure(now time.Time) {
+	if !s.active || s.since.IsZero() {
+		s.begin(now)
 	}
-	switch joined := end.(type) {
+}
+
+func (s *plannedOutageState) reset() {
+	s.active = false
+	s.since = time.Time{}
+}
+
+func (s *plannedOutageState) expired(now time.Time) bool {
+	return s.active && !s.since.IsZero() && now.Sub(s.since) >= plannedOutageMax
+}
+
+func (s *plannedOutageState) relevant(end error) bool {
+	return plannedOutageStillRelevant(end)
+}
+
+func forEachError(err error, fn func(error) bool) bool {
+	if err == nil || fn(err) {
+		return err != nil
+	}
+	switch joined := err.(type) {
 	case interface{ Unwrap() []error }:
 		for _, child := range joined.Unwrap() {
-			if found := managerOfflineError(child); found != nil {
-				return found
+			if forEachError(child, fn) {
+				return true
 			}
 		}
 	case interface{ Unwrap() error }:
-		return managerOfflineError(joined.Unwrap())
+		return forEachError(joined.Unwrap(), fn)
 	}
-	return nil
+	return false
+}
+
+func managerOfflineError(end error) *httpError {
+	var found *httpError
+	forEachError(end, func(err error) bool {
+		var he *httpError
+		if errors.As(err, &he) && he.status == http.StatusServiceUnavailable &&
+			he.code == assistantwire.CodeAssistantOffline {
+			found = he
+			return true
+		}
+		return false
+	})
+	return found
 }
 
 func managerOffline(end error) bool { return managerOfflineError(end) != nil }
@@ -232,11 +274,16 @@ func plannedOutageStillRelevant(end error) bool {
 	if managerOffline(end) {
 		return true
 	}
-	var he *httpError
-	if errors.As(end, &he) {
-		return he.status >= http.StatusInternalServerError
-	}
-	if retryable, _ := transientRelayError(end); retryable {
+	if forEachError(end, func(err error) bool {
+		var he *httpError
+		if errors.As(err, &he) && he.status >= http.StatusInternalServerError {
+			return true
+		}
+		if retryable, _ := transientRelayError(err); retryable {
+			return true
+		}
+		return false
+	}) {
 		return true
 	}
 	switch websocket.CloseStatus(end) {
@@ -375,8 +422,7 @@ func watchMode(ctx context.Context, path, mode string, cancel context.CancelFunc
 func runActive(ctx context.Context, o Options, rep *reporter, b backoff) {
 	rep.switchTo(ModeActive)
 	memory := routeMemory{path: o.Path, addresses: o.routeAddrs, network: systemDirectNetwork}
-	plannedOutage := false
-	var plannedOutageSince time.Time
+	outage := plannedOutageState{}
 	if memory.addresses == nil {
 		memory.addresses = net.InterfaceAddrs
 	} else {
@@ -401,8 +447,7 @@ func runActive(ctx context.Context, o Options, rep *reporter, b backoff) {
 		l, end := dialActive(ctx, c, o.SSHBin, last, &memory)
 		state := "waiting"
 		if end == nil {
-			plannedOutage = false
-			plannedOutageSince = time.Time{}
+			outage.reset()
 			for {
 				start := time.Now()
 				rep.links++
@@ -442,12 +487,11 @@ func runActive(ctx context.Context, o Options, rep *reporter, b backoff) {
 		}
 		wait := b.next()
 		rateWait, canProbe := retryWait(end, wait)
-		plannedOutageExpired := plannedOutage && !plannedOutageSince.IsZero() &&
-			time.Since(plannedOutageSince) >= plannedOutageMax
-		if plannedOutage && !managerOffline(end) && !plannedOutageStillRelevant(end) {
+		plannedOutageExpired := outage.expired(time.Now())
+		if outage.active && !managerOffline(end) && !outage.relevant(end) {
 			// Terminal or unrelated failures end the planned-outage episode before the switch, preserving ordinary
 			// backoff and the normal recovery probe (for example, pin changes).
-			plannedOutage, plannedOutageSince = false, time.Time{}
+			outage.reset()
 		}
 		var reach func(context.Context) bool
 		switch {
@@ -459,31 +503,27 @@ func runActive(ctx context.Context, o Options, rep *reporter, b backoff) {
 		case plannedStop(end):
 			// A planned restart or slot switch: come back at once (plannedRedialJitter); should the hub not answer yet,
 			// the next failure backs off from the start again.
-			plannedOutage = true
-			plannedOutageSince = time.Now()
+			outage.begin(time.Now())
 			b, wait = backoff{}, plannedRedial()
 		case errors.Is(end, errCredentialRefused):
-			plannedOutage, plannedOutageSince = false, time.Time{}
+			outage.reset()
 			state, wait = "refused", refusedWait
 			end = NewTextError("link-errors.credential_refused", nil)
 		case !canProbe:
 			wait = rateWait
 		case websocket.CloseStatus(end) == CloseReplaced:
-			plannedOutage, plannedOutageSince = false, time.Time{}
+			outage.reset()
 			wait = replaceWait
 			end = NewTextError("link-errors.replaced", nil)
 		case websocket.CloseStatus(end) == CloseRevoked:
-			plannedOutage, plannedOutageSince = false, time.Time{}
+			outage.reset()
 			state, wait = "refused", refusedWait
 			end = NewTextError("link-errors.credential_revoked", nil)
-		case (managerOffline(end) || plannedOutage) && !plannedOutageExpired &&
-			(!plannedOutage || plannedOutageStillRelevant(end)):
+		case (managerOffline(end) || outage.active) && !plannedOutageExpired &&
+			(!outage.active || outage.relevant(end)):
 			// The hub explicitly says its manager is away, or a planned stop has not reconnected yet. Keep trying on a
 			// short bounded cadence while the manager and its fleet reconnect; after the outage budget, use backoff.
-			plannedOutage = true
-			if plannedOutageSince.IsZero() {
-				plannedOutageSince = time.Now()
-			}
+			outage.ensure(time.Now())
 			b, wait = backoff{}, managerRetryWait(end)
 		case wait > probeOver:
 			reach = hubProbe(c)

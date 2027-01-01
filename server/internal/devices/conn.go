@@ -298,8 +298,19 @@ func (m *Machine) establishVia(ctx context.Context, p *nodePath, via string) (*n
 			if wait > rem {
 				wait = rem
 			}
-			if !sleepCtx(ctx, wait) {
+			timer := time.NewTimer(wait)
+			var linkDone <-chan struct{}
+			if streamErr != nil && streamErr.linkCtx != nil {
+				linkDone = streamErr.linkCtx.Done()
+			}
+			select {
+			case <-ctx.Done():
+				timer.Stop()
 				return nil, ctx.Err()
+			case <-linkDone:
+				timer.Stop()
+				return nil, context.Canceled
+			case <-timer.C:
 			}
 		}
 	}
