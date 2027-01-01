@@ -1,6 +1,7 @@
 #if os(iOS)
 import Foundation
 import Observation
+import PersonaWire
 import os
 import UIKit
 import UserNotifications

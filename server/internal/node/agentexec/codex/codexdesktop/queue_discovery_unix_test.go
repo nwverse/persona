@@ -5,22 +5,21 @@ package codexdesktop
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 )
 
 const codexThreadQueueHelp = "Usage: codex queue --thread <THREAD> --message <TEXT> --client-user-message-id <ID>"
 
 func useBundledCLIs(t *testing.T, clis ...string) {
 	t.Helper()
-	bundled, writer, env, prepare, kill := BundledCodexCLIs, CodexQueueDesktopWriter, DesktopSeedEnv, PrepareDesktopChild, KillGroupOnCancel
+	bundled, writer := BundledCodexCLIs, CodexQueueDesktopWriter
 	t.Cleanup(func() {
-		BundledCodexCLIs, CodexQueueDesktopWriter, DesktopSeedEnv, PrepareDesktopChild, KillGroupOnCancel = bundled, writer, env, prepare, kill
+		BundledCodexCLIs, CodexQueueDesktopWriter = bundled, writer
 	})
-	DesktopSeedEnv = func(env []string) []string { return env }
-	PrepareDesktopChild, KillGroupOnCancel = func(*exec.Cmd) {}, func(*exec.Cmd) {}
 	BundledCodexCLIs = func() []string { return clis }
 }
 
@@ -40,9 +39,9 @@ func TestCodexNativeQueueOfALinkedDefaultHome(t *testing.T) {
 		t.Fatal(err)
 	}
 	useBundledCLIs(t, cli)
-	scan := ScanCodexProcesses
-	ScanCodexProcesses = func() []Process { return nil } // no desktop runs: only the default profile's queue opens
-	t.Cleanup(func() { ScanCodexProcesses = scan })
+	scan := scanProcesses
+	scanProcesses = func() []codexdiscovery.Process { return nil } // no desktop runs: only the default profile's queue opens
+	t.Cleanup(func() { scanProcesses = scan })
 	if got := CodexDesktopQueueCLI(target); got != cli {
 		t.Fatalf("queue CLI of the linked default home = %q, want %q", got, cli)
 	}

@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// The assistant's words written before a tool call (#1966): Claude Code streams them as text and records them as a
 /// thinking block. Their live copy goes once that thinking line is in, also when the clear came while the chat was not

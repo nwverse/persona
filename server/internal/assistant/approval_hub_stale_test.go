@@ -15,6 +15,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -106,7 +107,7 @@ func TestPreparedHubLostHandleReportsOriginalConversationExactlyOnce(t *testing.
 				done <- preparedTestResult{out: out, err: err}
 			}()
 			ft.waitPending(1)
-			if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), id, "Why?", "owner-"+id, nil, nil); err != nil {
+			if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), id, "Why?", "owner-"+id, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			awaitPreparedTest(t, done)

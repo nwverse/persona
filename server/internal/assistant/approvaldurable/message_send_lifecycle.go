@@ -883,6 +883,12 @@ func (c *Component) finishLogicalInteractionRoute(ctx context.Context, id string
 	}
 }
 
+// abortJournal drives the journal abort through the host's current steps/port.
+func (c *Component) abortJournal(ctx context.Context, ix proto.Interaction) {
+	steps, jp := c.host.Journal()
+	steps.Aborted(jp, ctx, ix)
+}
+
 func (c *Component) abortJournalEntry(ctx context.Context, ix proto.Interaction, abortJournal func(context.Context, proto.Interaction)) {
 	if abortJournal != nil {
 		abortJournal(context.WithoutCancel(ctx), ix)
@@ -914,7 +920,7 @@ func (c *Component) finishWithdrawnOccurrence(ctx context.Context, ix proto.Inte
 		}
 		return matched, nil
 	}
-	if rerr := c.host.RecordEndBy(ix, "cancelled", db.EndedByWithdrawn, r); rerr != nil {
+	if rerr := c.host.RecordEndOccurrenceStrictBy(ix, "cancelled", db.EndedByWithdrawn, r); rerr != nil {
 		return false, rerr
 	}
 	return true, nil
@@ -1055,7 +1061,6 @@ func (c *Component) WithdrawMessageSend(
 	liveIx *proto.Interaction,
 	releaseAdmission func(),
 	p ResolvePort,
-	abortJournal func(context.Context, proto.Interaction),
 	onNonLiveFinalized func(proto.Interaction, proto.Resolution),
 ) (string, error) {
 	_, _, rec, err := c.AuthorizeMessageSendWithdraw(ctx, id, physM, physS, reason, liveIx, aliases)
@@ -1067,7 +1072,7 @@ func (c *Component) WithdrawMessageSend(
 		wait := held.Wait()
 		switch held.Found() {
 		case cardbook.WithdrawNone:
-			return c.WithdrawNonLiveMessageSend(ctx, id, reason, rec, time.Now().UTC(), abortJournal, onNonLiveFinalized)
+			return c.WithdrawNonLiveMessageSend(ctx, id, reason, rec, time.Now().UTC(), c.abortJournal, onNonLiveFinalized)
 		case cardbook.WithdrawSettled:
 			if releaseAdmission != nil {
 				releaseAdmission()
@@ -1353,11 +1358,10 @@ func (c *Component) HandleAsyncReserveFailure(ctx context.Context, id string, cr
 func (c *Component) CancelAsyncPlaceholder(
 	ctx context.Context,
 	ix proto.Interaction,
-	abortJournal func(context.Context, proto.Interaction),
 	finishCancel func(context.Context, proto.Interaction),
 ) {
 	if c.IsWithdrawn(ctx, ix.ID) {
-		abortJournal(ctx, ix)
+		c.abortJournal(ctx, ix)
 		return
 	}
 	c.CancelComposing(ctx, ix.ID, ix.CreatedAt)

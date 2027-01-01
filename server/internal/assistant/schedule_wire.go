@@ -79,7 +79,7 @@ func (h scheduleHost) Ask(ctx context.Context, ix proto.Interaction) (proto.Reso
 	if r, ok := h.s.tryAutonomousRoutineCheck(ctx, ix); ok {
 		return r, nil
 	}
-	return h.s.ask(ctx, ix)
+	return h.s.Ask(ctx, ix)
 }
 func (h scheduleHost) ClearConversationOriginDevice(sid string) {
 	h.s.clearConversationOriginDevice(sid)

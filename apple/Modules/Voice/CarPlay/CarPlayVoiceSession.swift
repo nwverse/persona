@@ -1,6 +1,7 @@
 #if os(iOS)
 import AVFoundation
 import Foundation
+import PersonaWire
 
 /// Why CarPlay will not open the microphone prompt on the phone (in a pocket while driving).
 nonisolated enum CarPlayMicGate {

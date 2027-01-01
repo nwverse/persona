@@ -195,7 +195,7 @@ sync, and a new wait of any of them is a new generation. The legacy `NodeGoalWai
 
 New `task_review parked` admissions require `next_actor=external` plus an observable object (URL, sent contact, PR/deploy/event binding or runnable watch); a target label and clock alone are insufficient. A watch is preflighted after command approval, and the task's linked Agent must be stopped: a starting/working session, queued input or running background work rejects the park, as does an unreachable session whose stop cannot be confirmed. Internal-date postponements already awaiting an owner's consent keep their legacy approval-card path, but new requests cannot use that path to bypass the external-wait rule.
 
-On the node (`server/internal/node/codex_goal_sync.go`):
+On the node (`server/internal/node/agentexec/codex/codexdaemon/goal.go`):
 
 - **Pause** an `active` goal when its session enters a wait.
 - **Resume** only a paused goal this guard itself owns, after that wait clears. A goal paused by the user is never

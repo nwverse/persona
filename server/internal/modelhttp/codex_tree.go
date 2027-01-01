@@ -70,3 +70,6 @@ func SetDottedOverride(config CodexConfigTree, raw string) error {
 	current[keys[len(keys)-1]] = wrapped.Value
 	return nil
 }
+
+// SetTree stores a nested table in the same form used by decoded TOML.
+func (t CodexConfigTree) SetTree(key string, table CodexConfigTree) { t[key] = map[string]any(table) }

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
@@ -50,6 +51,8 @@ import (
 
 // conversationAttention gets the main conversation's unread cache on first use, including for a zero-value Service
 // built by a test.
+type approvalEndHandledKey struct{}
+
 func (s *Service) conversationAttention() *convattention.Component {
 	if c := s.convAttention.Load(); c != nil {
 		return c
@@ -284,10 +287,10 @@ func (s *Service) turnEndSeen(ctx context.Context, machine string, sess proto.Se
 	// A new assistant conversation is named after its first turn; a task from one may be done. After the items of the turn (a channel's answer is read from them). Advance approval clarification turn state synchronously inside inOrder so a delayed TurnEnded goroutine (for example blocked in A2AReady) cannot race out of order against a subsequent turn-start.
 	endCtx := context.WithValue(context.WithValue(ctx, supervisionEndKey{}, end), approvalEndHandledKey{}, true)
 	after(func() {
-		tells := s.fleet.cards.TurnEnded(ref.MachineID, ref.SessionID, s.approvalWindows())
+		tells := s.fleet.cards.TurnEnded(ref.MachineID, ref.SessionID, approvaldurable.Windows(resolvePortFor(s), approvalInitialWait, approvalStaleNoticeAfter))
 		go func() {
 			for _, ix := range tells {
-				s.show(ix)
+				s.ShowCard(ix)
 			}
 			s.TurnEnded(endCtx, ref)
 		}()

@@ -170,7 +170,13 @@ internal suspend fun createChatWiring(
                     persona.core.domain.artifacts.ArtifactOriginSecurity.normalizeOrigin(address)?.let(::add)
                 }
             }
-        })
+        },
+        peopleLookup = persona.core.data.PeopleLookupRepository(
+            scopeKey = data.scope.path,
+            api = HttpPeopleLookupApi(connection, ::current),
+            connection = group,
+            scope = data.coroutineScope,
+        ))
 }
 
 /** Resolve each operation against the current route and reject late replies from a previous route. */

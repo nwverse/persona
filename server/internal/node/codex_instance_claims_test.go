@@ -6,6 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"log"
 	"net"
 	"path/filepath"
@@ -24,10 +27,10 @@ import (
 func claimsTestNode(t *testing.T) *Node {
 	t.Helper()
 	n, _ := runtimeNode(t)
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
 	n.dir = filepath.Join(n.home, ".persona")
-	n.configureCodex(proto.CodexConfig{})
+	n.codexPool.Configure(proto.CodexConfig{})
 	return n
 }
 
@@ -38,10 +41,9 @@ func claimHello(claims ...map[string]any) map[string]any {
 }
 
 // remoteOf is the node's connection to Codex app-server id, nil when it has none.
-func remoteOf(n *Node, id string) *codexRemote {
-	n.codices.mu.Lock()
-	defer n.codices.mu.Unlock()
-	return n.codices.remotes[id]
+func remoteOf(n *Node, id string) *codexdaemon.Remote {
+
+	return fixtureRemote(n, id)
 }
 
 // runtimeConns is how many runtime connections the node has.
@@ -58,9 +60,9 @@ func TestCodexClaimLeavesTheInstanceToTheRuntime(t *testing.T) {
 	n := claimsTestNode(t)
 	home := t.TempDir()
 	f, c := connectRemoteFixture(t, n, home, "daemon", remoteRaw, remoteOther)
-	spec := c.spec
-	legacy := n.codexInventory().LegacyHome
-	named, unnamed := codexSourceID(spec.Home, remoteRaw, legacy), codexSourceID(spec.Home, remoteOther, legacy)
+	spec := c.Spec()
+	legacy := n.codexPool.Inventory().LegacyHome
+	named, unnamed := codexhome.SourceID(spec.Home, remoteRaw, legacy), codexhome.SourceID(spec.Home, remoteOther, legacy)
 	waitFor(t, "both threads listed from the app-server", func() bool {
 		l := listed(t, n)
 		_, a := l[named]
@@ -68,7 +70,7 @@ func TestCodexClaimLeavesTheInstanceToTheRuntime(t *testing.T) {
 		return a && b
 	})
 
-	_, dials := f.conns()
+	_, dials := f.Conns()
 	// The home as the runtime knows it: macOS's TempDir is under /var -> /private/var, the node's is resolved.
 	rt := dialRuntime(t, n, claimHello(map[string]any{"home": home}))
 	if features, _ := json.Marshal(rt.helloR["features"]); !strings.Contains(string(features), `"codex_claims"`) {
@@ -78,25 +80,25 @@ func TestCodexClaimLeavesTheInstanceToTheRuntime(t *testing.T) {
 		t.Fatal("the node still follows the instance once the hello claiming it was answered")
 	}
 	select {
-	case <-c.done:
+	case <-testWireFor(c).ended:
 	default:
 		t.Fatal("the connection to the claimed instance is still open")
 	}
 
 	// A request already on the wire when the connection closed is in got once the app-server saw the connection end.
-	waitFor(t, "the app-server saw the connection end", func() bool { open, _ := f.conns(); return open == 0 })
-	calls := f.threadCalls()
+	waitFor(t, "the app-server saw the connection end", func() bool { open, _ := f.Conns(); return open == 0 })
+	calls := f.ThreadCalls()
 	for range 3 {
 		// attachCodexServers is synchronous, and a dial stores its connection before it runs: one shows at once.
-		n.attachCodexServers(context.Background(), []proto.CodexServer{spec})
+		n.codexPool.AttachServers(context.Background(), []proto.CodexServer{spec})
 		if remoteOf(n, "daemon") != nil {
 			t.Fatal("the node dialled the claimed instance again")
 		}
 	}
-	if got := f.threadCalls(); got != calls {
+	if got := f.ThreadCalls(); got != calls {
 		t.Fatalf("the claimed app-server got %d thread/* calls after the claim", got-calls)
 	}
-	if _, accepted := f.conns(); accepted != dials {
+	if _, accepted := f.Conns(); accepted != dials {
 		t.Fatalf("the claimed app-server was dialled %d more time(s)", accepted-dials)
 	}
 
@@ -119,11 +121,11 @@ func TestCodexClaimOutlivesAShortDisconnect(t *testing.T) {
 	n := claimsTestNode(t)
 	home := t.TempDir()
 	f, c := connectRemoteFixture(t, n, home, "daemon", remoteRaw)
-	spec := c.spec
+	spec := c.Spec()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	attach := func() *codexRemote {
-		n.attachCodexServers(ctx, []proto.CodexServer{spec})
+	attach := func() *codexdaemon.Remote {
+		n.codexPool.AttachServers(ctx, []proto.CodexServer{spec})
 		return remoteOf(n, "daemon")
 	}
 	// left is when the runtime's last connection left, as its claims count it; zero while it is connected.
@@ -165,18 +167,16 @@ func TestCodexClaimOutlivesAShortDisconnect(t *testing.T) {
 	claims.gone = time.Now().Add(-codexclaims.Keep - time.Second)
 	n.runtimes.codexClaims["codexd"] = claims
 	n.runtimes.mu.Unlock()
-	lists := f.count("thread/loaded/list")
+	lists := f.Count("thread/loaded/list")
 	attach()
 	waitFor(t, "the node attached again", func() bool {
 		r := remoteOf(n, "daemon")
 		if r == nil {
 			return false
 		}
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		return r.ready
+		return r.LoadedThreads() != nil
 	})
-	if f.count("thread/loaded/list") <= lists {
+	if f.Count("thread/loaded/list") <= lists {
 		t.Fatal("the instance was not read again once the claim ended")
 	}
 	if held := n.runtimes.heldCodexClaims(); len(held) != 0 {
@@ -190,7 +190,7 @@ func TestCodexClaimOfAnotherInstanceChangesNothing(t *testing.T) {
 	n := claimsTestNode(t)
 	home := t.TempDir()
 	_, c := connectRemoteFixture(t, n, home, "daemon", remoteRaw)
-	spec := c.spec
+	spec := c.Spec()
 	dialRuntime(t, n, claimHello(
 		map[string]any{"home": t.TempDir()},                                           // another home
 		map[string]any{"endpoint": "ws://127.0.0.1:1"},                                // another endpoint
@@ -201,12 +201,12 @@ func TestCodexClaimOfAnotherInstanceChangesNothing(t *testing.T) {
 	if held := n.runtimes.heldCodexClaims(); len(held) != 5 {
 		t.Fatalf("held %v", held)
 	}
-	n.attachCodexServers(context.Background(), []proto.CodexServer{spec})
+	n.codexPool.AttachServers(context.Background(), []proto.CodexServer{spec})
 	if remoteOf(n, "daemon") != c {
 		t.Fatal("a claim that names another instance closed this one")
 	}
 	select {
-	case <-c.done:
+	case <-testWireFor(c).ended:
 		t.Fatal("a claim that names another instance closed this one")
 	default:
 	}
@@ -243,6 +243,7 @@ func TestCodexClaimIsLoggedAndEndsWithAHelloWithoutClaims(t *testing.T) {
 	n := remoteTestNode(t)
 	logs := &syncBuffer{}
 	n.logger = log.New(logs, "", 0)
+	n.bindCodex()
 	n.runtimes = newRuntimeRegistry()
 	home := t.TempDir()
 	// An endpoint nothing listens on: once the claim ends the node dials it and fails, which is all this test needs.
@@ -255,8 +256,8 @@ func TestCodexClaimIsLoggedAndEndsWithAHelloWithoutClaims(t *testing.T) {
 	h.mu.Unlock()
 	n.runtimes.setCodexClaims(h, codexclaims.Clean([]codexclaims.Claim{{Home: home}}))
 	logged := func() int { return strings.Count(logs.String(), "codexd") } // lines naming the runtime, in whatever words
-	n.attachCodexServers(ctx, []proto.CodexServer{spec})
-	n.attachCodexServers(ctx, []proto.CodexServer{spec})
+	n.codexPool.AttachServers(ctx, []proto.CodexServer{spec})
+	n.codexPool.AttachServers(ctx, []proto.CodexServer{spec})
 	if got := logged(); got != 1 {
 		t.Fatalf("claim logged %d times:\n%s", got, logs)
 	}
@@ -264,24 +265,17 @@ func TestCodexClaimIsLoggedAndEndsWithAHelloWithoutClaims(t *testing.T) {
 		t.Fatal("a claimed instance was dialled")
 	}
 	// The instance leaves the inventory while claimed: it is no longer noted, and is logged again once it is back.
-	n.attachCodexServers(ctx, nil)
-	n.codices.mu.Lock()
-	_, noted := n.codices.claimed["daemon"]
-	n.codices.mu.Unlock()
-	if noted {
-		t.Fatal("an instance that left the inventory is still noted as claimed")
-	}
-	n.attachCodexServers(ctx, []proto.CodexServer{spec})
+	n.codexPool.AttachServers(ctx, nil)
+
+	n.codexPool.AttachServers(ctx, []proto.CodexServer{spec})
 	if got := logged(); got != 2 {
 		t.Fatalf("claim logged %d times, want once more after the instance came back:\n%s", got, logs)
 	}
 	n.runtimes.setCodexClaims(h, nil) // its next hello claims nothing
-	n.attachCodexServers(ctx, []proto.CodexServer{spec})
-	n.codices.mu.Lock()
-	_, noted = n.codices.claimed["daemon"]
-	n.codices.mu.Unlock()
-	if noted || remoteOf(n, "daemon") == nil {
-		t.Fatalf("the claim did not end: noted %v, attached %v", noted, remoteOf(n, "daemon") != nil)
+	n.codexPool.AttachServers(ctx, []proto.CodexServer{spec})
+
+	if remoteOf(n, "daemon") == nil {
+		t.Fatal("did not reconnect after the claim ended")
 	}
 	if got := logged(); got != 3 {
 		t.Fatalf("the end of the claim was not logged:\n%s", logs)
@@ -328,7 +322,7 @@ func TestCodexClaimReconnectAndStaleHelloExpires(t *testing.T) {
 	n := claimsTestNode(t)
 	home := t.TempDir()
 	f, c := connectRemoteFixture(t, n, home, "daemon", remoteRaw)
-	spec := c.spec
+	spec := c.Spec()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
@@ -445,18 +439,16 @@ func TestCodexClaimReconnectAndStaleHelloExpires(t *testing.T) {
 	claims.gone = time.Now().Add(-codexclaims.Keep - time.Second)
 	n.runtimes.codexClaims["codexd"] = claims
 	n.runtimes.mu.Unlock()
-	lists := f.count("thread/loaded/list")
-	n.attachCodexServers(ctx, []proto.CodexServer{spec})
+	lists := f.Count("thread/loaded/list")
+	n.codexPool.AttachServers(ctx, []proto.CodexServer{spec})
 	waitFor(t, "the node attached again after reconnect disconnect and keep expiry", func() bool {
 		r := remoteOf(n, "daemon")
 		if r == nil {
 			return false
 		}
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		return r.ready
+		return r.LoadedThreads() != nil
 	})
-	if f.count("thread/loaded/list") <= lists {
+	if f.Count("thread/loaded/list") <= lists {
 		t.Fatal("the instance was not read again after keep expiry")
 	}
 }

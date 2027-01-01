@@ -3,6 +3,7 @@ import PersonaKit
 import Testing
 import UIKit
 @testable import Persona
+import PersonaWire
 
 /// The file viewer's models (docs/apple/ios.md「File viewer」): lines and pages of a text file, colors worked out in chunks,
 /// the JSON outline, Markdown cut into pieces, and which mentioned paths are linked.

@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 
 /// Which of the assistant's conversations scheduled tasks and follow-ups started (#2838; the web does the same, #2824).
 /// They are listed on Scheduled Tasks, under each task, and marked as a task's wherever else they are (#5195). Known

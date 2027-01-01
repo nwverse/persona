@@ -496,7 +496,7 @@ func TestTerminalPermissionWaitsForHookThenApplies(t *testing.T) {
 	knownProcess(t, n, 4101)
 	events := modeRestartEvents(t, n)
 	n.noteModes(sidA, proto.ModeBypass, "")
-	leave := n.enterActiveAsk(context.Background(), proto.Interaction{SessionID: sidA})
+	leave := n.Enter(context.Background(), proto.Interaction{SessionID: sidA})
 	cycleModes(t, f, "w1:p1", "acceptEdits")
 	if err := setModes(t, n, sidA, proto.ModeDefault, ""); err != nil {
 		t.Fatal(err)

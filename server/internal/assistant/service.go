@@ -369,7 +369,7 @@ type Service struct {
 	originDevices  connector.OriginDevices
 	storeApprovals secrets.Approvals
 	ownerWaits     ownerActionWaits
-	durables       approvalDurableRef // the durable prepared approvals, made on first use (approvaldurable_wire.go)
+	durables       atomic.Pointer[approvaldurable.Component] // the durable prepared approvals, made on first use (approvaldurable_wire.go)
 	hubMu          sync.Mutex
 	hub            Hub
 	storeFn        atomic.Pointer[func() Store]
@@ -714,7 +714,7 @@ func newTopicsPorts(s *Service) assembly.TopicsPorts {
 		},
 		NoteSpace:           s.conversationTopicNoteSpace,
 		Persistent:          s.conversationTopicBoardPersistent,
-		PhysicalAliases:     s.physicalAliases,
+		PhysicalAliases:     s.PhysicalAliases,
 		PhysicalHistoryCall: s.PhysicalHistoryCall,
 		PhysicalSameMachine: s.physicalSameMachine,
 		RecoverySpace:       s.conversationTopicsRecoverySpace,
@@ -2034,7 +2034,7 @@ func (s *Service) TurnEnded(ctx context.Context, r SessionRef) {
 	s.clearDeliveryFollowupTurn(r.SessionID)
 	s.a2aHop.A2ARecipientIdle(ctx, a2ahop.Ref{r.MachineID, r.SessionID})
 	if ctx.Value(approvalEndHandledKey{}) == nil { // turnEndSeen did both already (fleet_sessions.go)
-		clarifyFlow.TurnEnded(resolvePortFor(s), r.MachineID, r.SessionID)
+		(approvaldurable.ClarifyFlow{}).TurnEnded(resolvePortFor(s), r.MachineID, r.SessionID)
 		s.autonomyEngine().ClearExternalDataTurnOnTurnEnded(s.canonical(r.MachineID), r.SessionID)
 	}
 	meeting := s.meetingHooks().TurnEnded(r.MachineID, r.SessionID)

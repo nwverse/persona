@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import Persona
 
@@ -317,5 +318,129 @@ struct CompactFloatingChromeTests {
         #expect(controller.pendingFocusRequest == nil)
         #expect(controller.pendingAttachRequest == nil)
         #expect(controller.pendingDictationRequest == nil)
+    }
+
+    @Test func foldedDuoCompactRailGateActivatesStrictlyOnFoldedCoverScreen() {
+        // Folded iPhone Duo cover screen (trailing and 180-degree rotated leading edges) with opt-in enabled.
+        #expect(CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: true,
+            isPhone: true,
+            isCompactWidth: true,
+            railEdge: .trailing,
+            windowWidth: 466
+        ))
+        #expect(CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: true,
+            isPhone: true,
+            isCompactWidth: true,
+            railEdge: .leading,
+            windowWidth: 466
+        ))
+
+        // Preference disabled never activates.
+        #expect(!CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: false,
+            isPhone: true,
+            isCompactWidth: true,
+            railEdge: .trailing,
+            windowWidth: 466
+        ))
+
+        // Ordinary compact iPhone keeps top-left floating capsule.
+        #expect(!CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: true,
+            isPhone: true,
+            isCompactWidth: true,
+            railEdge: nil,
+            windowWidth: 393
+        ))
+
+        // Unfolded iPhone Duo (portrait 669 pt & landscape 951 pt) never triggers.
+        #expect(!CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: true,
+            isPhone: true,
+            isCompactWidth: false,
+            railEdge: nil,
+            windowWidth: 669
+        ))
+        #expect(!CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: true,
+            isPhone: true,
+            isCompactWidth: false,
+            railEdge: .trailing,
+            windowWidth: 951
+        ))
+
+        // iPad and boundary/invalid widths never trigger.
+        #expect(!CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: true,
+            isPhone: false,
+            isCompactWidth: true,
+            railEdge: .trailing,
+            windowWidth: 375
+        ))
+        #expect(!CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: true,
+            isPhone: true,
+            isCompactWidth: true,
+            railEdge: .trailing,
+            windowWidth: Theme.Shell.outerDisplayWidest
+        ))
+    }
+
+    @MainActor @Test func foldedDuoCompactRailGeometryScrollRoomAndDrawerFadeAlignWithCodexRail() throws {
+        // Aligns global Y with TabSwitchLayout.systemBarTop (174 pt) regardless of AssistantDrawerLayout top padding.
+        let topClearance = DuoFoldedCodexDrawerLayout.railTopClearance(windowWidth: 466)
+        #expect(topClearance == Theme.Shell.systemBarTopOuter)
+        #expect(CompactFloatingFoldedRailLayout.topOffset(windowWidth: 466, containerTopPad: 0) == topClearance)
+        #expect(CompactFloatingFoldedRailLayout.topOffset(windowWidth: 466, containerTopPad: SplitTopPadState.minimum) == topClearance - SplitTopPadState.minimum)
+        #expect(CompactFloatingFoldedRailLayout.topOffset(windowWidth: 466, containerTopPad: -12) == topClearance)
+        #expect(CompactFloatingFoldedRailLayout.topOffset(windowWidth: 466, containerTopPad: .nan) == topClearance)
+        #expect(CompactFloatingFoldedRailLayout.topOffset(windowWidth: 466, containerTopPad: topClearance + 40) == 0)
+
+        // Folded Duo vertical rail removes top-left capsule obstruction so top scroll room drops to modest breathing room.
+        #expect(CompactFloatingChromeMetrics.topScrollRoom(hasVerticalRail: false) == Theme.Size.avatarXL)
+        #expect(CompactFloatingChromeMetrics.topScrollRoom(hasVerticalRail: true) == Theme.Space.s)
+
+        // Agent chats under vertical side bars stay ineligible unless folded Duo rail is active.
+        var sideBarAgent = baseInputs()
+        sideBarAgent.isSideBars = true
+        #expect(!sideBarAgent.isEligible)
+        sideBarAgent.hasFoldedDuoRail = true
+        #expect(sideBarAgent.isEligible)
+
+        // Vertical rail controls preserve >= 44 pt HIG tap targets and match 48 pt system bar geometry.
+        let railMetrics = ChromeCircleMetrics.compactFloatingRail()
+        #expect(railMetrics.diameter == Theme.Shell.systemBarItem)
+        #expect(railMetrics.geometry.effectiveTapTarget >= Theme.Size.tapTarget)
+
+        // Closed-state rail fades cleanly via ShellRailDrawerFade as DuoFoldedCodexRailOverlay opens.
+        #expect(DuoFoldedCodexDrawerLayout.closedRailOpacity(progress: 0) == 1)
+        #expect(DuoFoldedCodexDrawerLayout.closedRailOpacity(progress: 1) == 0)
+        #expect(DuoFoldedCodexDrawerLayout.closedRailScale(progress: 0.5, reduceMotion: false) < 1)
+        #expect(DuoFoldedCodexDrawerLayout.closedRailScale(progress: 0.5, reduceMotion: true) == 1)
+
+        // Both Persona and Agent compact floating top bars route through CompactFloatingTopChrome + ShellRailDrawerFade.
+        let appleRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let compactChromeSource = try String(
+            contentsOf: appleRoot.appending(path: "Persona/Views/Chat/CompactFloatingChrome.swift"),
+            encoding: .utf8
+        )
+        #expect(compactChromeSource.contains("struct CompactFloatingFoldedRail<"))
+        #expect(compactChromeSource.contains(".modifier(ShellRailDrawerFade())"))
+
+        let topBarSource = try String(
+            contentsOf: appleRoot.appending(path: "Persona/Views/Assistant/AssistantTopBar.swift"),
+            encoding: .utf8
+        )
+        #expect(topBarSource.contains("CompactFloatingTopChrome("))
+
+        let chatSource = try String(
+            contentsOf: appleRoot.appending(path: "Persona/Views/Chat/ChatView.swift"),
+            encoding: .utf8
+        )
+        #expect(chatSource.contains("CompactFloatingTopChrome("))
     }
 }

@@ -379,7 +379,7 @@ func (b *todoBook) cardCancellation(machine, dispatch, interactionSession string
 
 func (s *Service) showPrivateCard(ix proto.Interaction) bool {
 	if shown, ok := s.fleet.cards.UnroutePrivate(ix); ok {
-		s.show(shown)
+		s.ShowCard(shown)
 	}
 	return true
 }
@@ -595,7 +595,7 @@ func (s *Service) attachChainRoute(ctx context.Context, ix proto.Interaction, la
 	if routed != cardbook.RouteAttached {
 		return true // a stale announcement never falls through to the owner
 	}
-	s.show(shown)
+	s.ShowCard(shown)
 	s.workEvent(ix.MachineID, ix.SessionID, "ask_routed_chain", map[string]any{
 		"to": ladder[0], "kind": ix.Kind, "id": ix.ID, "chain": strings.Join(ladder, " > "),
 	})

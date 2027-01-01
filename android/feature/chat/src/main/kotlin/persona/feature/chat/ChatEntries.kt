@@ -108,6 +108,8 @@ data class ChatAppBindings(
     /** This hub's bots and their chats, for the chats that are a bot's; null when unavailable. */
     val bots: AgentBots? = null,
     val botChats: BotChats? = null,
+    /** Pairing-scoped `people_lookup` store for inline person pills and profile cards; null when unavailable. */
+    val peopleLookup: PeopleLookupStore? = null,
 )
 
 interface ChatWiringSource {
@@ -477,6 +479,17 @@ fun ChatDestination(
                         )
                         AssistDraftBus.claim(AssistDraftTarget.Session(target))
                         navigator.navigate(conversationRoute(target, assistant = true))
+                    },
+                    peopleLookup = wiring?.peopleLookup,
+                    canOpenMessagingSource = ::supportsNativeMessagingSource,
+                    onOpenMessagingChat = { source, conversationId ->
+                        if (supportsNativeMessagingSource(source)) {
+                            if (conversationId.isNotBlank()) {
+                                navigator.navigate(persona.core.navigation.LarkChatRoute(conversationId))
+                            } else {
+                                navigator.navigate(persona.core.navigation.LarkMessagesRoute)
+                            }
+                        }
                     }),
                 renderStyle = style,
                 embedded = embedded, showTopBar = showTopBar,

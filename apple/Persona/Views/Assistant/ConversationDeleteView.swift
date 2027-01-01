@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// Localized copy for permanently deleting an assistant conversation (`assistant_conversation_delete`).

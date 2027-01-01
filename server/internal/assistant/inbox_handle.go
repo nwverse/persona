@@ -91,7 +91,7 @@ func inboxOriginDeleted(s *Service, rows map[string]deletedConversation, ids map
 	if machine == "" {
 		return ids[sid]
 	}
-	return slices.ContainsFunc(s.physicalAliases(machine), func(alias string) bool {
+	return slices.ContainsFunc(s.PhysicalAliases(machine), func(alias string) bool {
 		_, ok := lookupRuntimeListID(rows, alias, sid)
 		return ok
 	})
@@ -157,7 +157,7 @@ func (s *Service) deliverNotes(ctx context.Context, r ledger.Ref) {
 	}
 	s.quarantineInboxVisibility(ctx, fullCfg.Visibility)
 	owner, language := inboxPromptOwner(hello), answerLanguage(hello.Locale)
-	turnDraftSeq, turnDraftSeqErr := s.approvalDurable().CurrentGlobalSeq(ctx)
+	turnDraftSeq, turnDraftSeqErr := s.Durable().CurrentGlobalSeq(ctx)
 	now := time.Now()
 	// Forgotten (drop) while this was on its way: nothing goes, and the lock this may have put back goes again. One of an
 	// item kept under the id since is another's, and stays.
@@ -422,7 +422,7 @@ func (s *Service) inboxCoordinationContext(ctx context.Context, itemID, language
 	}
 	cards := approvaldurable.PendingSends(&s.fleet.cards)
 	bindings := approvaldurable.BindingsFromPairs(s.externalSources().LookupBindingLabels(ctx, extPath))
-	return history.FormatCoordinationContext(coordinationInputFromView(s.approvalDurable().BuildCoordinationView(ctx, tk, "", "", cards, bindings, now)), language, loc)
+	return history.FormatCoordinationContext(coordinationInputFromView(s.Durable().BuildCoordinationView(ctx, tk, "", "", cards, bindings, now)), language, loc)
 }
 
 func inboxAgentRichContext(ctx context.Context, s *Service, itemID string, snap inboxcontext.ItemSnapshot, sent inboxcontext.AgentSends, kbc *prompts.KBContext, owner, language string, loc *time.Location, now time.Time) *prompts.InboxAgentRichContext {

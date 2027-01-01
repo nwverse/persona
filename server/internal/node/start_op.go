@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -335,23 +337,15 @@ func (n *Node) settleSessionStart(ctx context.Context, method string, p *session
 	if err := n.identityConflict(method, p); err != nil {
 		return nil, release, err
 	}
-	if n.externalCodex(p.ResumeSessionID) && !n.codexResumableIn(withStartHost(ctx, p.Host), p.ResumeSessionID, nil) { // codex_resume.go
-		if src, ok := n.codexSource(p.ResumeSessionID); ok && codexAppOriginIn(src, nil) {
-			if running, _ := n.codexAppRunningNow(src.home); running {
-				return nil, release, refusal("codex_read_only", i18n.T(i18n.From(ctx), "codex-takeover.app_running"), nil)
-			}
-		}
-		return nil, release, refusal("codex_read_only", "外部 Codex 会话只能接入原 app-server，不能用启动器恢复", nil)
+	if err := n.checkExternalResume(ctx, p.ResumeSessionID, p.Host); err != nil {
+		return nil, release, err
 	}
 	route, hasRoute, err := callRoute(ctx, params)
 	if err != nil {
 		return nil, release, err
 	}
 	if hasRoute {
-		if route.Kind == proto.SessionRouteAppServer {
-			p.SessionID = n.codexSessionIDForRoute(p.SessionID, route)
-		}
-		ctx = withSessionRoute(ctx, route)
+		ctx, p.SessionID = sessionexec.ApplyRoute(ctx, p.SessionID, route, n.codexPool)
 	}
 	if err := n.startOwnerRefusal(ctx, method, p.SessionID, route, hasRoute); err != nil {
 		return nil, release, err

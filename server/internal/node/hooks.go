@@ -71,7 +71,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		n.noteHerdrSessionID(sid, sess)
 		return nil, nil // a blocked named herdr session (herdrsessions.go): nothing reported, no card; Claude Code asks itself
 	}
-	if n.sessionBlocked(sid, in.Cwd) {
+	if n.Blocked(sid, in.Cwd) {
 		return nil, nil // a blocked Agent folder (agentdirs.go): nothing reported, no card; Claude Code asks itself
 	}
 	if req.ReportOnly && !n.takesReport(in) {
@@ -544,7 +544,7 @@ func (n *Node) ask(ctx context.Context, ix proto.Interaction) (proto.Resolution,
 func (n *Node) askOnce(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
 	var origin string
 	if ix.SessionID != "" && n.peer != nil {
-		defer n.enterActiveAsk(ctx, ix)()
+		defer n.Enter(ctx, ix)()
 		origin = n.assistantOrigin(ix.SessionID)
 		if origin == "" {
 			if parent, _, ok := splitRuntimeChild(ix.SessionID); ok {
@@ -555,11 +555,11 @@ func (n *Node) askOnce(ctx context.Context, ix proto.Interaction) (proto.Resolut
 	return n.decided.Authorize(ctx, n.peer, ix, origin)
 }
 
-// enterActiveAsk marks ix's session as holding an in-flight interaction.create RPC. When the session is currently
+// Enter marks ix's session as holding an in-flight interaction.create RPC. When the session is currently
 // listed via claudeSessions (outside Persona's managed panes), entering flushes sessions.changed (Capabilities.Approve
 // = true) to the wire before interaction.create reaches the hub so clients do not lock the card, and leaving pokes a
 // refresh once the last active interaction for that session finishes.
-func (n *Node) enterActiveAsk(ctx context.Context, ix proto.Interaction) func() {
+func (n *Node) Enter(ctx context.Context, ix proto.Interaction) func() {
 	id := ix.SessionID
 	first, leave := n.activeAskTable().Enter(ctx, ix)
 	if first && n.isOutsideListed(id) {
@@ -623,7 +623,7 @@ func (n *Node) observeReplay(req sockRequest, in hookInput, at time.Time) (strin
 		n.noteHerdrSessionID(sid, sess)
 		return "", false // a blocked named herdr session (herdrsessions.go): kept while the hub was away, never sent
 	}
-	if n.sessionBlocked(sid, in.Cwd) {
+	if n.Blocked(sid, in.Cwd) {
 		return "", false // a blocked Agent folder (agentdirs.go): kept while the hub was away, never sent
 	}
 	if req.ReportOnly && !n.takesReport(in) {

@@ -2,6 +2,7 @@ import AVFoundation
 import CoreMedia
 import CoreVideo
 import Observation
+import PersonaWire
 import SwiftUI
 #if canImport(PersonaInputKit)
 import PersonaInputKit

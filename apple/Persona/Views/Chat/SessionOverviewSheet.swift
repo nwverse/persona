@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// Sections of the unified Session Overview (#27, #14322), ordered:

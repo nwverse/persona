@@ -260,7 +260,7 @@ func (s *Service) ownerChannelAppOutboundCaller(ctx context.Context, machine, se
 		})
 }
 
-func (s *Service) tryAutonomousPreparedCard(ctx context.Context, ix *proto.Interaction, operation *approvalops.Operation) (approvalops.Outcome, bool, error) {
+func (s *Service) TryAutonomousPreparedCard(ctx context.Context, ix *proto.Interaction, operation *approvalops.Operation) (approvalops.Outcome, bool, error) {
 	if operation.ScopedSwitch != nil && !s.autonomousOrchestration(ctx) {
 		return s.autonomyEngine().PrepareSwitch(ctx, s.store(), *ix, operation, func(ctx context.Context) (autonomy.TrustDecision, string, bool) {
 			caller := s.autonomousCaller(ctx, ix.MachineID, ix.SessionID)

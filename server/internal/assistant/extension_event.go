@@ -271,7 +271,7 @@ func (s *Service) queueObservedEvent(machine, to string, msg relay.Message, dire
 		return "", false, err
 	}
 	if delivery == assistantwire.EventQueued {
-		go s.releaseHeldAsks(to)
+		go s.ReleaseHeldAsks(to)
 	}
 	return delivery, shouldDrain, nil
 }

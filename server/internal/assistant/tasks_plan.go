@@ -1244,6 +1244,7 @@ func (s *Service) bindExecutionGrant(ctx context.Context, t *PlanTask, grant db.
 		return err
 	}
 	permconfirm.BindGrantFields(grant, permconfirm.GrantRoleReadonly(ctx, s.models(), grant), &t.Machine, &t.MachinePolicy, &t.Tier, &t.Launcher, &t.ExecutionDecisionID, &t.PermissionSource, &t.Permission, &t.CallerPermission, &t.ReadonlyOwnerApproved, &t.preservePermission, machineFixed)
+	t.Machine = s.canonical(t.Machine)
 	return nil
 }
 func (s *Service) checkExecutionStart(ctx context.Context, t *PlanTask, m Device, r assistantwire.ResolvedLaunchWire, fit models.StartAgent) error {

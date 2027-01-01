@@ -22,6 +22,8 @@ const offlineWindow = sessionexec.OfflineWindow
 
 var offlineCache struct {
 	sync.Mutex
+	scan    sessionexec.OfflineScanGate
+	gen     uint64
 	at      time.Time
 	scanDur time.Duration // wall cost of the last full refresh, drives offlineRefreshTTL
 	home    string        // whose scan it is: another node's (tests run many in one process) scans its own
@@ -33,18 +35,23 @@ var offlineCache struct {
 // appendOffline appends to dst the recent transcripts without a live agent, straight into the caller's list (sessionList's);
 // the directory scan is cached, with a refresh interval that grows with the scan's own cost (see offlineRefreshTTL).
 func (n *Node) appendOffline(dst []proto.Session, live map[string]bool) []proto.Session {
-	offlineCache.Lock()
-	defer offlineCache.Unlock()
-	if time.Since(offlineCache.at) > sessionexec.OfflineRefreshTTL(offlineCache.scanDur) || offlineCache.home != n.offlineCacheKey() {
-		started := time.Now()
-		offlineCache.list = n.scanOffline()
-		offlineCache.desktop = claudedesktop.ReadIndex(n.home).Listing() // its files were just read: unchanged ones are not parsed again
-		offlineCache.scanDur = time.Since(started)
-		offlineCache.at, offlineCache.home = time.Now(), n.offlineCacheKey()
-	}
-	for i := range offlineCache.list {
-		if !live[offlineCache.list[i].SessionID] {
-			dst = append(dst, offlineCache.list[i])
+	list := sessionexec.GetOfflineScan(&offlineCache.scan, n.offlineCacheKey(), time.Now,
+		func(k string, now time.Time) sessionexec.OfflineCacheSnapshot[proto.Session] {
+			offlineCache.Lock()
+			defer offlineCache.Unlock()
+			return sessionexec.CheckOfflineCache(offlineCache.at, offlineCache.scanDur, offlineCache.home, offlineCache.list, offlineCache.gen, k, now)
+		},
+		func(k string, startGen uint64, res sessionexec.OfflineCacheResult[proto.Session, claudedesktop.Listing], now time.Time) {
+			offlineCache.Lock()
+			defer offlineCache.Unlock()
+			sessionexec.CommitOfflineScan(&offlineCache.at, &offlineCache.scanDur, &offlineCache.home, &offlineCache.list, &offlineCache.desktop, offlineCache.gen, k, startGen, res, now)
+		},
+		func() ([]proto.Session, claudedesktop.Listing) {
+			return n.scanOffline(), claudedesktop.ReadIndex(n.home).Listing()
+		})
+	for i := range list {
+		if !live[list[i].SessionID] {
+			dst = append(dst, list[i])
 		}
 	}
 	return dst
@@ -105,6 +112,7 @@ func (n *Node) alwaysListed() map[string]bool {
 // forgetOfflineScan drops the cached scan of offline transcripts: the next list scans again.
 func forgetOfflineScan() {
 	offlineCache.Lock()
+	offlineCache.gen++
 	offlineCache.at = time.Time{}
 	offlineCache.Unlock()
 }
@@ -226,9 +234,22 @@ func (n *Node) scanOffline() []proto.Session {
 	limit := [...]int{others: 80, assistants: maxAssistantOffline, keptOnes: len(cands), desktopOnes: claudedesktop.MaxOffline,
 		desktopFolded: claudedesktop.MaxFolded, spaceOnes: sessionexec.MaxSpaceOffline}
 	var counted, ownedCounted [len(limit)]int
-	listed := map[string]bool{}
-	shown := map[string]bool{} // what the desktop app's rules look at: rows are left out before they are counted
-	for _, c := range cands {
+	listed, shown := map[string]bool{}, map[string]bool{}
+	prewarm := sessionexec.NewOfflineWavePrewarmer(len(cands), limit[:], 0,
+		func(j int) sessionexec.OfflineWaveSpec {
+			id := strings.TrimSuffix(filepath.Base(cands[j].path), ".jsonl")
+			return sessionexec.NewOfflineWaveSpec(id, cands[j].count, ownedOnly && n.state.OwnsLaunch(id), !keep[id] && !forked[id] && desktop.Hidden(id, nil))
+		},
+		func(j int) (quickMeta, bool) {
+			cj := cands[j]
+			jid := strings.TrimSuffix(filepath.Base(cj.path), ".jsonl")
+			if cj.oneShot && n.oneShotRun(jid, filepath.Base(filepath.Dir(cj.path)), cj.path, cj.st, elig.persona) {
+				return quickMeta{}, true
+			}
+			return n.meta(cj.path, cj.st), false
+		},
+	)
+	for i, c := range cands {
 		id := strings.TrimSuffix(filepath.Base(c.path), ".jsonl")
 		if listed[id] {
 			continue // an older copy in another config directory (newest first): it used to win, and list the session twice
@@ -237,14 +258,14 @@ func (n *Node) scanOffline() []proto.Session {
 		if counted[c.count] >= limit[c.count] && (!owned || ownedCounted[c.count] >= limit[c.count]) {
 			continue
 		}
-		if c.oneShot && n.oneShotRun(id, filepath.Base(filepath.Dir(c.path)), c.path, c.st, elig.persona) {
+		m, skipped := prewarm.Eval(i, counted[:], ownedCounted[:], listed)
+		if skipped {
 			continue
 		}
 		listed[id] = true
 		if !keep[id] && !forked[id] && desktop.Hidden(id, shown) {
 			continue // an archived session of the desktop app, or a transcript its session went on from
 		}
-		m := n.meta(c.path, c.st)
 		// Whether the transcript belongs in this node's Agent work at all, and where it is listed: a launcher health
 		// check's run, a session deleted in the desktop app, a directory outside this node's scope or blocked, and
 		// another Persona's assistant conversation on this computer are all left out here (agent_session_eligible.go).
@@ -283,7 +304,7 @@ func (n *Node) scanOffline() []proto.Session {
 }
 
 func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *listRound) []proto.Session {
-	if n.state == nil || n.codices == nil {
+	if n.state == nil || n.codexPool == nil {
 		return nil
 	}
 	cwds := n.state.CodexAssistantCwds()
@@ -305,7 +326,7 @@ func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *listRound) []
 		if !ok {
 			continue
 		}
-		path := rolloutPathIn(src.home, src.thread, pass.rolloutFacts())
+		path := rolloutPathIn(src.Home(), src.Thread(), pass.rolloutFacts())
 		if path == "" {
 			continue
 		}
@@ -345,27 +366,14 @@ func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *listRound) []
 
 var nonAlnum = lazyre.New(`[^A-Za-z0-9]`)
 
-// maxAssistantOffline is how many of the assistant directory's quiet transcripts the list keeps, apart from the 80
-// newest of every other directory.
 const maxAssistantOffline = sessionexec.MaxAssistantOffline
 
-// assistantProject is the projects directory name Claude Code keeps for this node's assistant directory.
-func (n *Node) assistantProject() string {
-	return sessionexec.AssistantProjectName(n.home)
-}
+func (n *Node) assistantProject() string { return sessionexec.AssistantProjectName(n.home) }
 
-// assistantDirOfProject is the directory of this node's assistant (or its health space) whose projects directory
-// Claude Code names base, "" for any other. Only this node's own names map back: the projects directory's name is
-// lossy ("/", ".", "-" and "_" all become "-"), so the former state directory's or a symlinked home's cannot be told
-// apart from another directory's (assistant-bin, another manager's assistant-m-<hex>).
 func (n *Node) assistantDirOfProject(base string) string {
 	return sessionexec.AssistantProjectOf(n.home, base)
 }
 
-// assistantHome is the directory session id is listed in at rest: the directory its node record says it started in,
-// when that is an assistant or space directory (the unresolved path its running process and resumes use), else cwd
-// (what its transcript says: where an assistant conversation started, an agent's latest directory, #2368). A record
-// of a scoped node's unlisted built-in directory (unlistedAssistantDir) is passed over for the transcript's.
 func (n *Node) assistantHome(id, cwd string) string {
 	if n.state == nil {
 		return cwd
@@ -376,22 +384,13 @@ func (n *Node) assistantHome(id, cwd string) string {
 	return cwd
 }
 
-// isMeetingRoomProject: base is the projects folder of a meeting room's directory (guest-meeting/<recording id> in the
-// node's state directory, either spelling).
-func isMeetingRoomProject(base string) bool {
-	return sessionexec.IsMeetingRoomProject(base)
-}
+func isMeetingRoomProject(base string) bool { return sessionexec.IsMeetingRoomProject(base) }
 
-// isLauncherCheckRun: the transcript at path is a launcher health check's: its directory — a temp directory the check
-// made and removed when it ended — no longer exists, and the run started there (the head's start directory, which
-// Claude Code names even after `cd`s; the check never runs a Bash that could move). A directory of the user's own with
-// a similar name exists, so the name alone is not enough (#2959). The head is the meta the listing has already read.
 func isLauncherCheckRun(path string, m quickMeta) bool {
 	base := filepath.Base(filepath.Dir(path))
 	if !sessionexec.LauncherCheckProject(base) {
 		return false
 	}
 	st, err := os.Stat(m.start)
-	startDirExists := err == nil && st.IsDir()
-	return sessionexec.LauncherCheckRun(base, m.start, startDirExists)
+	return sessionexec.LauncherCheckRun(base, m.start, err == nil && st.IsDir())
 }

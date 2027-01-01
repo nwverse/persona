@@ -769,7 +769,7 @@ func (n *Node) quitAgentRound(ctx context.Context, id, pane string, only host.Ho
 			// While mid-turn on an app-server, abort the turn at the protocol level first so Ctrl+C reaches an
 			// idle composer; otherwise keep Ctrl+C-only keys (codex_waiting_test.go) and follow up within Codex's
 			// ~1s "Press Ctrl-C again to exit" window before stopWait expires it (#12389).
-			wireInterrupted := n.interruptCodexActiveTurn(ctx, id)
+			wireInterrupted := n.codexPool.InterruptActiveTurn(ctx, id)
 			if err := check(); err != nil {
 				return false, err
 			}
@@ -1019,8 +1019,8 @@ func (n *Node) resumeOtherWith(ctx context.Context, id string, st codexResume, t
 		return err // Refuse conflicting permissions before creating a workspace, tab or attachment.
 	}
 	argv = codexTaskArgs(codexExecutionArgs(argv, n.codexOwnEffort(ctx, argv, codexPaneEnv(launch), st.cwd, modelExecution{Model: st.model, Effort: st.effort})), st.instructions)
-	if src, ok := n.codexSource(id); ok {
-		argv = codextakeover.HomeArgv(argv, src.home, canonicalCodexHome(n.codexHome(), n.home))
+	if src, ok := n.codexPool.Source(id); ok {
+		argv = codextakeover.HomeArgv(argv, src.Home(), canonicalCodexHome(n.codexHome(), n.home))
 	}
 	if err := n.restoreArchivedCodex(ctx, id); err != nil {
 		return err
@@ -1119,13 +1119,8 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 	defer typed.done()
 	n.bindPaneSeen(pane, id, func() time.Time { return time.Time{} }) // the pane runs this thread (kept in its state): no guessing another rollout for it
 	n.panes.BindGrant(n.paneGrants(), reportToken, pane, id, 0)
-	if src, ok := n.codexSource(id); ok && src.home != "" && n.codices != nil {
-		n.codices.mu.Lock()
-		if n.codices.byPane == nil {
-			n.codices.byPane = map[string]string{}
-		}
-		n.codices.byPane[pane] = src.home
-		n.codices.mu.Unlock()
+	if src, ok := n.codexPool.Source(id); ok && src.Home() != "" && n.codexPool != nil {
+		n.codexPool.BindPane(pane, src.Home())
 	}
 	resumeWait := codexResumeWait
 	if deferPrompt && codexStartWait > resumeWait {

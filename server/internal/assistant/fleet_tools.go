@@ -758,9 +758,9 @@ func (s *Service) externalSources() *externalsources.Component {
 		TodosChanged:     s.todosChanged,
 		ToolsNamed:       s.externalSourceToolsNamed,
 		TrackTitle:       s.externalSourceTrackTitle,
-		WaitPreparedCard: s.waitPreparedCard,
+		WaitPreparedCard: preparedFor(s).Wait,
 		WatchesChanged:   s.broadcastWatchesChanged,
-	}).WithSendFactNotifier(s.approvalDurable().NotifySentRow).
+	}).WithSendFactNotifier(s.Durable().NotifySentRow).
 		WithLeaderCaller(s.externalSourceLeaderCaller)
 }
 

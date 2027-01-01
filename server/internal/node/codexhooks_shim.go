@@ -22,7 +22,7 @@ import (
 
 var codexHookHomes = codexhome.NewHomeIndex(0, 0, 0)
 
-func (n *Node) ensureCodexHooks(homes []string) {
+func (n *Node) EnsureCodexHooks(homes []string) {
 	if n.sessionScope != nil || n.dir == "" || n.bin == "" {
 		return
 	}
@@ -52,7 +52,7 @@ func (n *Node) ensureCodexHooks(homes []string) {
 		return nil
 	}
 	for _, home := range homes {
-		if n.codexDirBlockedIn(home, nil) || n.codexTemporaryHome(home) {
+		if n.codexPool.DirBlocked(home, nil) || n.codexPool.TemporaryHome(home) {
 			continue
 		}
 		codexHookHomes.Probe(home, time.Now().Add(codexhome.DefaultScanWait), func() []string { return install(home) })
@@ -67,7 +67,7 @@ type codexHookState struct {
 
 func (n *Node) handleCodexHook(req sockRequest) bool {
 	var report codexhooks.Report
-	if n.codices == nil || len(req.Input) > 16<<10 || json.Unmarshal(req.Input, &report) != nil || n.paneHerdrSessionBlocked(req.Pane) {
+	if n.codexPool == nil || len(req.Input) > 16<<10 || json.Unmarshal(req.Input, &report) != nil || n.paneHerdrSessionBlocked(req.Pane) {
 		return false
 	}
 	event := report.Event
@@ -103,7 +103,7 @@ func (n *Node) handleCodexHook(req sockRequest) bool {
 		return false
 	}
 	subagent := report.AgentID != "" || event == codexhooks.EventSubagentStart || event == codexhooks.EventSubagentStop || origin.Sub()
-	id := n.registerCanonicalCodex(home, thread, path)
+	id := n.codexPool.RegisterCanonical(home, thread, path)
 	if id == "" {
 		return false
 	}
@@ -155,7 +155,7 @@ func (n *Node) handleCodexHook(req sockRequest) bool {
 			sig.Poke(false)
 		}
 	}
-	n.notifyCodex()
+	n.codexPool.Notify()
 	return true
 }
 
@@ -165,7 +165,7 @@ func (n *Node) codexHook(id string) codexHookState {
 	return n.codexHooks[id]
 }
 
-func (n *Node) pruneCodexHooks(now time.Time) {
+func (n *Node) PruneCodexHooks(now time.Time) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for id, o := range n.codexHooks {
