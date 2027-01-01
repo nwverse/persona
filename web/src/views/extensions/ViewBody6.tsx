@@ -72,7 +72,7 @@ export function Badge({ badge }: { badge: { text: string; tone?: string; color?:
   if (!badge.text) return null;
   if (colorOf(badge.color))
     return (
-      <span className="inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-full px-1.5 text-[11px] font-medium text-ink" style={{ background: hueTint(badge.color), boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${hue(badge.color)} 45%, transparent)` }}>
+      <span className="inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-full px-1.5 text-submeta font-medium text-ink" style={{ background: hueTint(badge.color), boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${hue(badge.color)} 45%, transparent)` }}>
         {/* the text stays in the ink (a named color is never text's); a dot of the color says which */}
         <span aria-hidden className="mr-1 inline-block size-1.5 rounded-full" style={{ background: hue(badge.color) }} />
         {badge.text}

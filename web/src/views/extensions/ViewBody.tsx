@@ -281,7 +281,7 @@ export function Section({ section, embedded, compact, unified, bare, card, onPic
         ),
       )}
       {more && runs[runs.length - 1].standalone && <MoreLine more={more} busy={rest.busy} onMore={rest.onMore!} onObserveMore={rest.onObserveMore} preserveObserver={!!rest.nodeHandlers} divided={false} />}
-      {section.footer && <p className={cx("leading-relaxed text-ink-3", compact ? "px-4 pb-1 text-[11px]" : card ? "px-4 pt-1.5 pb-1 text-submeta" : "mt-1.5 px-1 text-submeta")}>{section.footer}</p>}
+      {section.footer && <p className={cx("text-submeta leading-relaxed text-ink-3", compact ? "px-4 pb-1" : card ? "px-4 pt-1.5 pb-1" : "mt-1.5 px-1")}>{section.footer}</p>}
     </section>
   );
 }
@@ -580,7 +580,7 @@ function NativeItem({ item: it, compact, unified, values, setValue, busy, onPres
       // UI version 6: a section's big title and a small heading (headings, so a screen reader can move by them)
       if (style === "title" || style === "headline") {
         const H = style === "title" ? "h3" : "h4";
-        return <H className={cx("px-4 break-words text-ink select-text", style === "title" ? "pt-3 pb-1 text-[17px] leading-snug font-semibold" : "pt-2.5 pb-0.5 text-[14px] leading-snug font-semibold")}>{it.text}</H>;
+        return <H className={cx("px-4 break-words text-ink select-text", style === "title" ? "pt-3 pb-1 text-[17px] leading-snug font-semibold" : "pt-2.5 pb-0.5 text-body leading-snug font-semibold")}>{it.text}</H>;
       }
       return (
         <p className={cx("px-4 py-2.5 leading-relaxed whitespace-pre-wrap break-words select-text", style === "secondary" ? "text-tree-row text-ink-2" : style === "caption" ? "text-submeta text-ink-3" : "text-meta text-ink")}>
