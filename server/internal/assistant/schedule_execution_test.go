@@ -219,10 +219,15 @@ func TestTaskExecutionLegacyEditMergesConcurrentRun(t *testing.T) {
 			}
 			if tc.want == http.StatusOK {
 				if after.Title != "Updated" || after.Prompt != "New prompt" || after.RunExecution == nil ||
-					after.RunSessionID == "" || after.LastSessionID != after.RunSessionID || !after.LastRun.Equal(now) ||
-					!after.At.Equal(now.Add(30*time.Minute)) || len(after.Tags) != 0 {
+					after.RunSessionID != "" || after.LastSessionID != beforeRelease.RunSessionID ||
+					!after.LastRun.Equal(now) || !after.At.Equal(now.Add(30*time.Minute)) || len(after.Tags) != 0 {
 					t.Fatalf("edit lost the schedule or run: %+v", after)
 				}
+				// The first owner attestation rotates the adopted conversation; its binding is cleared for the next
+				// round while the last-run observation and execution snapshot stay merged.
+				beforeRelease.RunMachineID, beforeRelease.RunSessionID, beforeRelease.RunLauncher =
+					after.RunMachineID, after.RunSessionID, after.RunLauncher
+				beforeRelease.OwnerConfigTrust = after.OwnerConfigTrust
 				beforeRelease.Title, beforeRelease.Prompt, beforeRelease.Tags = after.Title, after.Prompt, after.Tags // no tags: nil or []
 			}
 			if stillExists && !reflect.DeepEqual(beforeRelease, after) {
@@ -337,7 +342,7 @@ func TestTaskExecutionSaveAllowsConcurrentScheduleActivity(t *testing.T) {
 			model := modelRecordOf(t, s, "task.job")
 			if jobRuns {
 				if task.Title != "Slow edit" || task.Cwd != "/work/project" || model.Binding.Model != "slow-model" ||
-					model.Revision != 1 || task.RunExecution == nil || task.LastSessionID != task.RunSessionID ||
+					model.Revision != 1 || task.RunExecution == nil || task.RunSessionID != "" || task.LastSessionID == "" ||
 					!task.At.Equal(now.Add(30*time.Minute)) {
 					t.Fatalf("validated edit lost scheduling state or settings: %+v %+v", task, model)
 				}

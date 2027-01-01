@@ -392,7 +392,10 @@ func (c *Component) RotateRunConversationAfterTrust(taskID string) {
 	if t.RunSessionID == "" && t.RunMachineID == "" {
 		return
 	}
-	t.RunMachineID, t.RunSessionID, t.RunLauncher, t.RunExecution = "", "", "", nil
+	// Clear the adopted conversation binding so the next run opens a fresh chat. RunExecution is only the execution
+	// binding snapshot (machine/model/cwd, no conversation content): keeping it lets the next run label the execution
+	// transition; it cannot make the run reuse the old session.
+	t.RunMachineID, t.RunSessionID, t.RunLauncher = "", "", ""
 	_ = c.SaveLocked(sc, sc.Tasks)
 }
 

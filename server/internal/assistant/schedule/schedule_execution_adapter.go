@@ -477,6 +477,13 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			c.host.Logf("task %s into its conversation %s: %v; starting a new one", t.ID, textfmt.Short(t.RunSessionID), err)
 		}
 	}
+	// A trust rotation cleared the conversation binding while keeping the execution snapshot: label an execution
+	// transition for history even though the next run opens a fresh session.
+	if t.RunSessionID == "" && t.RunExecution != nil {
+		if reason := taskExecutionChangeReason(t, ex, model.override); reason != "" {
+			run.ConversationReason = reason
+		}
+	}
 	text := TaskPrompt(t, due, now, loc, manual, kb, false)
 	// A newly created conversation has no pre-send transcript. Its first terminal item therefore differs from this
 	// empty baseline even when the turn fails before startConversation returns.
