@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/searchindex"
 	"github.com/nwverse/persona/server/internal/chatsearch"
 	"github.com/nwverse/persona/server/internal/chatsearch/searchtext"
@@ -595,7 +596,7 @@ func TestSearchSweepDropsDeletedWithoutPerCursorLockDBQueries(t *testing.T) {
 	// deletedSearchKeys's unlocked DB reload.
 	st.dmu.Lock()
 	ledger := st.ledgerLocked(ctx)
-	delete(ledger, runtimeListID("server", "chat-19"))
+	delete(ledger, archiveread.RuntimeListID("server", "chat-19"))
 	st.dmu.Unlock()
 	if err := st.PutSetting(ctx, deletedConversationsKey, ledger); err != nil {
 		t.Fatal(err)

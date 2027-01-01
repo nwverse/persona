@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
@@ -266,7 +267,7 @@ func TestDecisionAgentReplyDoesNotAffectAnsweredOrNextRound(t *testing.T) {
 	}
 	// The next independent completion is judged after owner inactivity, not while the owner's message is still recent.
 	s2.taskActivity.mu.Lock()
-	s2.taskActivity.times[runtimeListID(a2.MachineID, a2.SessionID)] = time.Now().Add(-taskUserIdle - time.Second)
+	s2.taskActivity.times[archiveread.RuntimeListID(a2.MachineID, a2.SessionID)] = time.Now().Add(-taskUserIdle - time.Second)
 	s2.taskActivity.mu.Unlock()
 	waitsForReview(t, s2, f2, todo2.ID, "The agent needs a choice between two rollout options.")
 	revised := rolloutDecision()

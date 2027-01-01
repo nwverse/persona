@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/searchindex"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -224,7 +225,7 @@ func TestSearchDeletedRestartPurgesWithEmptyInventory(t *testing.T) {
 	s, feed, store, list := searchFixture(t)
 	s.searchIndex().SweepIndex(context.Background())
 	ctx := context.Background()
-	if err := s.store().PutSetting(ctx, deletedConversationsKey, map[string]deletedConversation{runtimeListID("server", "trip"): {Machine: "server", ID: "trip", At: time.Now()}}); err != nil {
+	if err := s.store().PutSetting(ctx, deletedConversationsKey, map[string]deletedConversation{archiveread.RuntimeListID("server", "trip"): {Machine: "server", ID: "trip", At: time.Now()}}); err != nil {
 		t.Fatal(err)
 	}
 	list.f.setSessions("server")

@@ -33,7 +33,7 @@ func (n *Node) machineNodeInfo(ctx context.Context, params json.RawMessage) (any
 		}
 	}
 	if parsed {
-		resident.ApplyManagerFeatures(q.ManagerFeatures, &n.managerInfoOnce, &n.managerToolVisibility, &n.managerNetTunnel, &n.managerRouteLeases, &n.managerListPatch, &n.managerGoalWait, n.hookOut.FirstTry())
+		resident.ApplyManagerFeatures(q.ManagerFeatures, &n.managerInfoOnce, &n.managerToolVisibility, &n.managerNetTunnel, &n.managerRouteLeases, &n.managerListPatch, &n.managerGoalWait, n.flow.Outbox().FirstTry())
 		n.resident.ManagerEpochs().NoteHandshake(&n.mgrEpoch, q.ManagerScope, q.ManagerEpoch, rpc.CallerEpoch(ctx))
 		n.resident.HandoverHold().ObserveHandshake(ctx, &n.mgrEpoch, n.peer, q.ManagerEpoch, rpc.CallerEpoch(ctx), q.Probation)
 		if q.RouteEpochPrefix != "" {
@@ -45,20 +45,11 @@ func (n *Node) machineNodeInfo(ctx context.Context, params json.RawMessage) (any
 }
 
 func (n *Node) machineHerdrServerStart(ctx context.Context, params json.RawMessage) (any, error) {
-	return n.startHerdrServer(ctx)
+	return n.Server.StartServer(ctx, n.hosts, n.hostEnabled(proto.EngineHerdr))
 }
 
 func (n *Node) machineHerdrServerStatus(ctx context.Context, params json.RawMessage) (any, error) {
-	running, known := n.herdrRunning(ctx)
-	installing, installErr := n.herdrInstalling() // herdrinstall.go
-	out := map[string]any{"running": running, "known": known, "installing": installing, "install_error": installErr}
-	var q struct {
-		CheckStart bool `json:"check_start"`
-	}
-	if json.Unmarshal(params, &q) == nil && q.CheckStart && known {
-		out["start_blocked"] = !running && !installing && n.herdrStartBlocked(ctx)
-	}
-	return out, nil
+	return n.Server.Status(ctx, n.hosts, params), nil
 }
 
 func (n *Node) machineCredentialGhToken(ctx context.Context, params json.RawMessage) (any, error) {

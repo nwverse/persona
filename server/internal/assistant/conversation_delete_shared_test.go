@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -135,7 +136,7 @@ func TestDeletedConversationSharedDatabaseDoesNotLoseTombstones(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"work-0000-0000", "sleep-000-0000"} {
-		if _, ok := rows[runtimeListID("server", id)]; !ok {
+		if _, ok := rows[archiveread.RuntimeListID("server", id)]; !ok {
 			t.Fatalf("stale map overwrote tombstone for %s: %+v", id, rows)
 		}
 	}

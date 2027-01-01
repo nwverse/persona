@@ -233,5 +233,5 @@ func (s *Service) isAssistantConversation(ctx context.Context, machine, session 
 			row.Assistant = s.backgroundMatcher(ctx, m.ID).matches(&row)
 		}
 		return row, found, err
-	}, s.archivedRow, s.deletionRows)
+	}, s.archives().Lookup, s.deletionRows)
 }

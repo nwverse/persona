@@ -1,7 +1,6 @@
 # Per test file of server/internal/node built on Windows: the #! scripts it still writes some other way than
 # fakeexe (node_fake_tools_test.go, #32726). The counts only go down; a file at 0 comes off.
 agentplugin_test.go 1
-agentsandbox_test.go 1
 agy_desktop_mcp_test.go 2
 agy_launcher_runtime_test.go 9
 agy_profiles_test.go 2
@@ -45,7 +44,6 @@ gitstash_test.go 2
 gitwrite_test.go 1
 guest_launcher_env_test.go 1
 herdragent_shell_test.go 1
-herdrinstall_test.go 1
 hostherdr_sessions_test.go 1
 inbox_memory_policy_test.go 2
 kirobridge_test.go 2
@@ -64,7 +62,6 @@ modelrun_test.go 7
 opencodebridge_test.go 1
 paseobridge_test.go 1
 prompts_golden_test.go 1
-readonly_start_test.go 2
 routine_check_test.go 1
 runner_handover_gate_test.go 1
 selfprogram_test.go 1

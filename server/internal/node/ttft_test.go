@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -110,7 +111,7 @@ func TestTurnTTFTTrackerRawRuntimeAnnotation(t *testing.T) {
 func TestLiveReplyHooksMeasureTTFT(t *testing.T) {
 	const sid = "11111111-0000-4000-8000-000000000011"
 	n := &Node{state: newRecords()}
-	n.liveTurnHook(hookInput{HookEventName: "UserPromptSubmit", SessionID: sid, PromptID: "prompt-1"})
+	n.LiveTurnHook(hookwire.Input{HookEventName: "UserPromptSubmit", SessionID: sid, PromptID: "prompt-1"})
 	displayRaw, _ := json.Marshal(map[string]any{"hook_event_name": "MessageDisplay", "session_id": sid, "prompt_id": "prompt-1", "message_id": "m1", "index": 0, "final": true, "delta": "x"})
 	n.displayHook(displayRaw)
 

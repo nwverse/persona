@@ -46,7 +46,7 @@ func (c *connectionCarry) adopt(n *Node) {
 	n.ownerLines.Adopt(c.ownerLines)
 	n.state.AdoptPending(&c.finished.state)
 	if c.readonly != nil {
-		n.readonlyReports.Set(c.readonly)
+		n.reportGrants.Set(c.readonly)
 	}
 }
 

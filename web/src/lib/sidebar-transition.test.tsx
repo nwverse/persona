@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, StrictMode, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 // the rail's module graph (its assistant menu) reads matchMedia when it loads: before the tests' own stub
 vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
@@ -20,7 +20,7 @@ vi.mock("./sidebar-motion", () => ({
 import { PANEL_GAP, revealSidebar, SIDEBAR_DEFAULT, setSidebarCollapsed, sidebarRail, sidebarShown, takeFocusHandoff, toggleMaximized, toggleSidebarColumn, useLayout } from "./layout";
 import { clearSidebarLocate, getPendingSidebarLocate, locateInSidebar, onSidebarLocate } from "./sidebar-api";
 import { useSidebarLocate } from "./sidebar-locate";
-import { preloadSidebarMotion, SIDEBAR_COLLAPSE_MS, SIDEBAR_EXPAND_MS, SIDEBAR_RAIL_WIDTH, SPATIAL_SIDEBAR_RAIL_WIDTH, sidebarRailWidth, useSidebarTransition, type MacContourDriver, type SidebarMode } from "./sidebar-transition";
+import { preloadSidebarFrames, preloadSidebarMotion, SIDEBAR_COLLAPSE_MS, SIDEBAR_EXPAND_MS, SIDEBAR_RAIL_WIDTH, SPATIAL_SIDEBAR_RAIL_WIDTH, sidebarRailWidth, useSidebarTransition, type MacContourDriver, type SidebarMode } from "./sidebar-transition";
 import { CollapseButton } from "../views/shell/navigation/SidebarRail";
 import { useSidebarGlide } from "../views/SidebarParts";
 
@@ -141,6 +141,10 @@ function Harness({
     </div>
   );
 }
+
+beforeAll(async () => {
+  await preloadSidebarFrames();
+});
 
 beforeEach(() => {
   reducedMotion = false;
@@ -404,13 +408,13 @@ describe("useSidebarTransition", () => {
     expect(mainEl().style.getPropertyValue("--mac-header-inset")).toBe("16px");
 
     advanceFrame(SIDEBAR_COLLAPSE_MS, () => {
-      expect(contourDraw).toHaveBeenLastCalledWith(168);
-      expect(mainEl().style.getPropertyValue("--mac-header-inset")).toBe("202px");
+      expect(contourDraw).toHaveBeenLastCalledWith(112);
+      expect(mainEl().style.getPropertyValue("--mac-header-inset")).toBe("146px");
     });
     expect(mainEl().style.getPropertyValue("--mac-header-inset")).toBe("");
 
     act(() => root.render(<Harness mode="expanded" macWindowed contourDraw={contourDraw} />));
-    expect(contourDraw).toHaveBeenLastCalledWith(168);
+    expect(contourDraw).toHaveBeenLastCalledWith(112);
     advanceFrame(SIDEBAR_EXPAND_MS, () => {
       expect(contourDraw).toHaveBeenLastCalledWith(0);
       expect(mainEl().style.getPropertyValue("--mac-header-inset")).toBe("16px");

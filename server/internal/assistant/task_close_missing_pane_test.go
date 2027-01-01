@@ -59,8 +59,8 @@ func TestMissingPaneFinishesCompletedTaskRetirement(t *testing.T) {
 			if !seen[key].stopped || len(refused) != 0 {
 				t.Fatalf("missing pane still unresolved: seen=%+v refusals=%+v", seen[key], refused)
 			}
-			rec := (*s.agentArchives.snapshot.Load())[runtimeListID(row.MachineID, row.SessionID)]
-			if !rec.Archived || rec.ClosedAt.IsZero() || rec.Session.Capabilities.StopCause != proto.StopUnknown {
+			rec, archived, _ := s.agentArchives.Published().Row(row.MachineID, row.SessionID)
+			if !archived || !rec.Archived || !s.agentArchives.Published().ClosedAfter(row.MachineID, row.SessionID, time.Time{}) || rec.Capabilities.StopCause != proto.StopUnknown {
 				t.Fatalf("missing pane was not archived with unknown stop provenance: %+v", rec)
 			}
 		})
@@ -170,7 +170,7 @@ func TestCloseEndedTerminalDistinguishesMissingPane(t *testing.T) {
 			f.setSessions("box")
 			f.answerNode(deviceSessionRetire, func(string, json.RawMessage) (any, error) { return nil, tc.err })
 			s := New(Options{Hub: f, Logf: testLogf(t)})
-			closed, err := s.closeEndedTerminal(t.Context(), "box", "s1", proto.StopUnknown)
+			closed, err := s.archives().CloseEnded(t.Context(), s.agentArchiveHost(), "box", "s1", proto.StopUnknown)
 			if tc.gone {
 				if !closed || err != nil {
 					t.Fatalf("close of missing pane = %t, %v", closed, err)

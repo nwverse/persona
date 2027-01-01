@@ -475,7 +475,7 @@ func (n *Node) declineGuide(ctx context.Context, pane string) error {
 	n.ForgetDialog(pane)
 	for end := time.Now().Add(noticeSettle); ; {
 		time.Sleep(noticeSettle / 10)
-		s, err := n.dialogScreen(ctx, pane)
+		s, err := n.DialogScreen(ctx, pane)
 		if err != nil {
 			return err
 		}

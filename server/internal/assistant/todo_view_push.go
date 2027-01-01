@@ -88,7 +88,7 @@ func (s *Service) todoViewsSeen(gen, writes uint64, p todoProjection, ids map[st
 	if len(moves) > 0 {
 		return s.viewBook.CommitSeenAt(s, &s.revision, gen, writes, moves[0], listed, next, ids, p.err != nil, p.taskListErr != nil, s.todos.window.Enabled())
 	}
-	return s.viewBook.CommitSeen(s, &s.revision, gen, writes, listed, next, ids, p.err != nil, p.taskListErr != nil, s.todos.window.Enabled())
+	return s.viewBook.CommitPartial(s, &s.revision, gen, writes, listed, next, ids, taskview.SkippedHistorical(p.facts, p.historical), p.err != nil, p.taskListErr != nil, s.todos.window.Enabled())
 }
 
 // ---- the runs ----

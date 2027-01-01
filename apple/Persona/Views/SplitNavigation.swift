@@ -282,7 +282,7 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
 
     private var regularLayoutBase: some View {
         regularSplitContent
-            #if DEBUG
+            #if DEBUG && os(iOS)
             // The perf UI tests' cue (`FrameProbe.toggleSidebar`): the Sidebar layout's column folded or brought back as
             // its buttons do it. Reads `$columns` dynamically so repeated toggles always see the live visibility.
             .onAppear {

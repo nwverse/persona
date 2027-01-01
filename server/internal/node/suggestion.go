@@ -13,7 +13,7 @@ func (n *Node) SuggestionEligible(id string) bool {
 	n.mu.Lock()
 	watched := n.watchBook.ActiveValue(id) != nil || n.watchBook.WaitingValue(id) != nil
 	n.mu.Unlock()
-	return watched && !n.hasPendingInteraction(id) && !n.activeAskTable().Active(id)
+	return watched && !n.hasPendingInteraction(id) && !n.flow.Asks().Active(id)
 }
 
 func (n *Node) NotifySuggestionsChanged() { n.notifySessionsSoon() }

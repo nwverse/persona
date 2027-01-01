@@ -51,10 +51,7 @@ func (n *Node) applyHubModules(features []string) {
 
 	screenport.ApplyModuleSwitch(screenLinksOn(), n.links.EndAll, n.media)
 	if wasOn != on {
-		select {
-		case n.engRep.extraKick <- struct{}{}:
-		default:
-		}
+		n.engRep.ModulesChanged()
 	}
 	n.terms.End(n.peer, terms, "the machine's terminal engine is unavailable: module engines-extra is switched off")
 	if changed && !n.sessionListingPending.Load() {

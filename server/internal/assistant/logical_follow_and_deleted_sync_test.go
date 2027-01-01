@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -98,7 +99,7 @@ func TestHistorySweepSkipsSoftDeletedPhysicalSessionsSilently(t *testing.T) {
 	s.logicalChanged()
 
 	if err := database.PutSetting(ctx, deletedConversationsKey, map[string]deletedConversation{
-		runtimeListID("server", "deleted-chat"): {Machine: "server", ID: "deleted-chat", At: time.Now()},
+		archiveread.RuntimeListID("server", "deleted-chat"): {Machine: "server", ID: "deleted-chat", At: time.Now()},
 	}); err != nil {
 		t.Fatalf("PutSetting: %v", err)
 	}

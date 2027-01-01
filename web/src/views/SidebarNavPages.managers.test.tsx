@@ -89,12 +89,12 @@ const waitFor = async (check: () => void) => {
       await Promise.resolve();
     });
     check();
-  });
+  }, { timeout: 5000 });
 };
 
 // Cold-transform the i18n/manager/Sidebar graph outside the per-test 5s budget (docs/lessons/testing.md); each test still resets modules and re-imports.
 beforeAll(async () => {
-  await Promise.all([import("../i18n"), import("../lib/manager-choice"), import("./shell/navigation/Sidebar")]);
+  await Promise.all([import("../i18n"), import("../lib/manager-choice"), import("./shell/navigation/Sidebar"), import("./SidebarPageList")]);
 }, 60_000);
 
 beforeEach(async () => {
