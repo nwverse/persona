@@ -1,7 +1,7 @@
 // The front lane (#52083): a message to a busy main conversation that Persona answered beside it, or handed to a direction's
 // lead. The message is not in the transcript. The conversation's feed has it, with what became of it, in one notice.
 import type { FeedItem } from "./feed";
-import { forgetOutgoing, list, outboxKey, write } from "./outbox";
+import { forgetOutgoing, list, outboxKey, write, type OutboxEntry } from "./outbox";
 import { queueToSession } from "./outbox-ask";
 
 /** waiting: the lead did not take it yet. returned: the main chat got it instead. refused: the lead cannot take it, and the
@@ -44,9 +44,12 @@ export function dropAnswered(mid: string, sid: string, id: string) {
   if (list(key).some((e) => e.id === id)) write(key, list(key).filter((e) => e.id !== id));
 }
 
+/** Whether an outbox has the message with this id on its way back to the main chat. */
+export const goingBack = (entries: readonly OutboxEntry[] | undefined, id: string): boolean => Boolean(entries?.some((e) => e.frontLaneBack === id));
+
 /** Sends the message to the main chat after all, unless its lead has it by now. It is an ordinary message of its own from
  *  here, so a failure keeps its words, with Retry. */
 export function takeBack(mid: string, sid: string, a: FrontLaneAnswer): Promise<boolean> {
-  if (list(outboxKey(mid, sid)).some((e) => e.frontLaneBack === a.client_msg_id)) return Promise.resolve(false);
+  if (goingBack(list(outboxKey(mid, sid)), a.client_msg_id)) return Promise.resolve(false);
   return queueToSession(mid, sid, { text: a.said }, { frontLaneBack: a.client_msg_id }).sent;
 }
