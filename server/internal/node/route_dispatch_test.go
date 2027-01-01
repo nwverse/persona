@@ -272,7 +272,7 @@ func TestCodexTerminalControlsWithAppServerLease(t *testing.T) {
 			"session_id": remoteRaw, "force": true,
 			"route": proto.SessionRouteRef{Kind: proto.SessionRouteTerminal, ID: "herdr:missing"},
 		})
-		if refusalCode(err) != codeRouteUnavailable || len(h.trace("pane.send_keys", "tab.close")) != 0 {
+		if refusalCode(err) != sessionexec.CodeRouteUnavailable || len(h.trace("pane.send_keys", "tab.close")) != 0 {
 			t.Fatalf("close accepted a missing pane: %v, calls=%v", err, h.trace())
 		}
 	})

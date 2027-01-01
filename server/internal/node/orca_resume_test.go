@@ -4,9 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
-	"github.com/nwverse/persona/server/internal/testkit"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,10 +16,14 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // Resuming a stopped Codex, TRAE CLI or pi session on Orca the way herdr does (#17044): a new terminal in the Orca
@@ -112,7 +113,7 @@ func TestOrcaResumesAStoppedCodex(t *testing.T) {
 	files := orcaStartFiles(t, o, procs)
 	// A plain message does not bring it back on Orca either (#4754, #17809): refused, with no terminal opened or typed in.
 	_, err := request(t, n, "session.send", map[string]any{"session_id": startThread, "text": "go on"})
-	if code, _ := refusalOf(t, err); code != agentStopped {
+	if code, _ := refusalOf(t, err); code != proto.CodeAgentStopped {
 		t.Fatalf("a message to the stopped Codex: %v", err)
 	}
 	if calls := o.Trace("terminal.create", "terminal.send"); len(calls) != 0 || len(files()) != 0 {
@@ -327,8 +328,8 @@ func TestKeyedResumeRPCReplaysAfterNodeRestart(t *testing.T) {
 func TestCodexTakeoverHostIncludesOrca(t *testing.T) {
 	n, _, _, _ := orcaCodexNode(t, "cx")
 	ctx, err := n.takeoverHost(t.Context())
-	if err != nil || n.startKind(ctx) != proto.EngineOrca {
-		t.Fatalf("takeoverHost = (%q, %v), want orca", n.startKind(ctx), err)
+	if err != nil || n.StartKind(ctx) != proto.EngineOrca {
+		t.Fatalf("takeoverHost = (%q, %v), want orca", n.StartKind(ctx), err)
 	}
 }
 
@@ -452,7 +453,7 @@ func TestOrcaRefusesWhatItDoesNotResume(t *testing.T) {
 	// A message to a session Orca has nothing of to continue: not_running naming the engine, for the hub to word.
 	const unknown = "0e000000-0000-4000-8000-0000000000e3"
 	_, err = request(t, n, "session.send", map[string]any{"session_id": unknown, "text": "hello"})
-	if code, data := refusalOf(t, err); code != notRunning || data["reason"] != proto.NotRunningEngine || data["engine"] != "Orca" ||
+	if code, data := refusalOf(t, err); code != termflow.NotRunning || data["reason"] != proto.NotRunningEngine || data["engine"] != "Orca" ||
 		data["delivered"] != "none" || err.Error() != i18n.T(i18n.Default, "rpc-errors.not_running_engine", i18n.Args{"engine": "Orca"}) {
 		t.Errorf("message to an unknown session: %v %v", err, data)
 	}

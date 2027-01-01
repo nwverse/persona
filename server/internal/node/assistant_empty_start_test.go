@@ -155,7 +155,7 @@ func TestAssistantEmptyStartSurvivesNodeRestart(t *testing.T) {
 			stopAndWait([]*nodeassistant.Process{p})
 		}
 	})
-	if !next.isAssistantSession(id) || next.transcriptPath(id) != "" {
+	if !next.isAssistantSession(id) || next.TranscriptPath(id) != "" {
 		t.Fatal("the empty session must be recognized from its record before any transcript exists")
 	}
 	const message = "First message after node restart"

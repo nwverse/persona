@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -124,7 +125,7 @@ func TestRetirementMissingPaneRespectsLiveSessionsAndTransientErrors(t *testing.
 			case "busy before stop":
 				a.AgentStatus = proto.StatusBlocked
 				h.layout = &host.Layout{Agents: []host.Agent{a}}
-				wantCode = notRetirable
+				wantCode = termflow.NotRetirable
 			case "moved and busy":
 				a.PaneID, a.AgentStatus = "w1:p2", proto.StatusWorking
 				h.afterFailure = &host.Layout{Agents: []host.Agent{a}}
@@ -170,7 +171,7 @@ func TestGuardedRetirementChecksUpdatedAtBeforeTryingToClose(t *testing.T) {
 		"session_id": sidA, "close_terminal": true, "expected_updated_at": a.LastTextAt.Add(-time.Minute),
 		"expected_pane_id": a.PaneID,
 	})
-	if code, _ := refusalOf(t, err); code != notRetirable || h.keyCount != 0 || h.closeCount != 0 {
+	if code, _ := refusalOf(t, err); code != termflow.NotRetirable || h.keyCount != 0 || h.closeCount != 0 {
 		t.Fatalf("newer activity did not prevent retirement: err=%v keys=%d closes=%d", err, h.keyCount, h.closeCount)
 	}
 }
@@ -186,7 +187,7 @@ func TestRetirementMissingPanePreservesOtherToolOwnership(t *testing.T) {
 	rt.acceptHello(runtimeHello{Runtime: opencodeRuntimeID, Agent: opencodeAgent})
 	const id = "opencode-ses-live"
 	n.runtimes.setSessions(rt, []proto.Session{{SessionID: id, Agent: opencodeAgent, Status: proto.StatusWorking}})
-	for _, tc := range []struct{ method, code string }{{"session.stop", noTerminal}, {nodeproto.StopIfIdle, notRetirable}} {
+	for _, tc := range []struct{ method, code string }{{"session.stop", termflow.NoTerminal}, {nodeproto.StopIfIdle, termflow.NotRetirable}} {
 		_, err := request(t, n, tc.method, map[string]any{"session_id": id, "retire": tc.method == nodeproto.StopIfIdle, "stop_cause": proto.StopIdle})
 		if code, _ := refusalOf(t, err); code != tc.code {
 			t.Fatalf("%s changed the other tool's refusal: %v", tc.method, err)

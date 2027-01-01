@@ -41,23 +41,13 @@ func FoldMachinePresence(physicalHas func(string) bool, read func() ([]db.Logica
 	}
 }
 
-// ProjectMachines enriches the physical list and appends logical roots whose active
-// segments have a physical summary. A physical entry keeps its own resource fields.
+// ProjectMachines keeps physical machine entries with their own physical online and
+// reachability state, and appends removed logical roots whose active segments have a
+// physical summary.
 func ProjectMachines(out []devices.Summary, rows []db.LogicalConversation, summary func(string) (devices.Summary, bool)) []devices.Summary {
 	seen := map[string]bool{}
 	for i := range out {
 		seen[out[i].ID] = true
-		if !out[i].Online {
-			if source, ok := summary(out[i].ID); ok && source.Online {
-				continue
-			}
-			if target, live := OnlineTarget(rows, out[i].ID, summary); live {
-				out[i].Online = true
-				if tm, ok := summary(target); ok {
-					out[i].Reachable = tm.Reachable
-				}
-			}
-		}
 	}
 	for i := range rows {
 		c := &rows[i]
@@ -75,22 +65,15 @@ func ProjectMachines(out []devices.Summary, rows []db.LogicalConversation, summa
 	return out
 }
 
-// ResolvePhysicalSummary returns the physical summary for machine, setting its canonical ID
-// and inheriting online/reachability from a live logical target when the physical host is offline.
-func ResolvePhysicalSummary(machine string, canonical func(string) string, summary func(string) (devices.Summary, bool), liveTarget func(string) (string, bool)) (devices.Summary, bool) {
+// ResolvePhysicalSummary returns the physical summary for machine with its canonical ID,
+// preserving its own physical online and reachability state instead of inheriting liveness
+// from a logical conversation's active segment on another host.
+func ResolvePhysicalSummary(machine string, canonical func(string) string, summary func(string) (devices.Summary, bool), _ func(string) (string, bool)) (devices.Summary, bool) {
 	m, ok := summary(machine)
 	if !ok {
 		return devices.Summary{}, false
 	}
 	m.ID = canonical(machine)
-	if !m.Online {
-		if target, live := liveTarget(machine); live {
-			m.Online = true
-			if tm, found := summary(target); found {
-				m.Reachable = tm.Reachable
-			}
-		}
-	}
 	return m, true
 }
 

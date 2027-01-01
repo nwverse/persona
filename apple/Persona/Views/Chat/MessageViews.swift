@@ -30,7 +30,7 @@ extension MarkdownUI.Theme {
                 InlineCodeInk()
             }
             .strong { FontWeight(.semibold) }
-            .link { ForegroundColor(Theme.accent) }
+            .link { PersonPillLinkInk() }
             .heading1 { config in personaHeading1(config) }
             .heading2 { config in personaHeading2(config) }
             .heading3 { config in personaHeading3(config) }
@@ -2187,12 +2187,21 @@ struct LinkedMarkdown: View {
     @Environment(\.fileScope) private var scope
     @Environment(\.chatPin) private var pin
     @Environment(\.answerFiles) private var answerFiles
+    @Environment(\.replyStreaming) private var streaming
     var plain: MarkdownContent
     var paths: PathMarkdown
     /// The message's memo key: with the paths linked, the key of the linked Markdown.
     var key: String
+    /// Pre-extracted person-lookup candidates (`AssistantRowText.peopleCandidates`); falls back to memoized extraction.
+    var peopleCandidates: [String]? = nil
 
     private static let memo = TextMemo<MarkdownContent>(limit: 512)
+    private static let candidatesMemo = TextMemo<[String]>(limit: 256)
+
+    private var candidates: [String] {
+        if let peopleCandidates { return peopleCandidates }
+        return Self.candidatesMemo(paths.source) { PersonRefs.extractMarkdownPersonCandidates($0) }
+    }
 
     /// The paths of a message that are there to open, which it links: none outside a chat. Only a message with paths
     /// reads the presence (and is drawn again when an answer comes). Also how its words are laid out to select them
@@ -2226,8 +2235,15 @@ struct LinkedMarkdown: View {
         #endif
         let there = Self.linkable(paths, model: model, scope: scope)
         let drawn = Self.settled(there, model: model, scope: scope, pin: pin)
-        Markdown(content(there, drawn: drawn))
+        let personQueries = streaming ? [] : candidates
+        let matchedPeople = personQueries.isEmpty ? [:] : (model?.peopleLookup.resolvedMap(for: personQueries) ?? [:])
+        let pillsContext: InlinePersonPillsContext? = matchedPeople.isEmpty
+            ? nil
+            : InlinePersonPillsContext(people: matchedPeople, avatarVersion: PersonPillAvatarCache.shared.version)
+        Markdown(content(there, drawn: drawn, people: matchedPeople))
             .environment(\.fileIconFolders, drawn.isEmpty ? nil : folders(in: drawn))
+            .environment(\.inlinePersonPills, pillsContext)
+            .lookUpPeople(personQueries)
             .transformEnvironment(\.pressesLinks) { $0 = $0 || !paths.asked.isEmpty } // a long press on one shows its whole path
     }
 
@@ -2235,25 +2251,31 @@ struct LinkedMarkdown: View {
 
     private func folders(in drawn: Set<String>) -> Set<String> { drawn.filter { kind($0) == .dir } }
 
-    private func content(_ there: [String], drawn: Set<String>) -> MarkdownContent {
+    private func content(_ there: [String], drawn: Set<String>, people: [String: ResolvedPerson]) -> MarkdownContent {
         // In a chat on the iPhone and iPad a tap on inline code copies it (#2984): its spans are links the chat's
-        // `openURL` answers (`CodeCopyMarkdown`), the ones linked to a file first.
+        // `openURL` answers (`CodeCopyMarkdown`), the ones linked to a file or person pill first.
         #if os(iOS)
         let copies = scope != nil
         #else
         let copies = false
         #endif
         let paths = paths
-        guard !there.isEmpty else {
+        let peopleNames = people.mapValues(\.name)
+        let peopleSig = people.isEmpty ? "" : people.keys.sorted().map { "\($0)\u{1F}\(peopleNames[$0] ?? "")" }.joined(separator: "\n")
+        guard !there.isEmpty || !people.isEmpty else {
             return copies ? Self.memo(key + "\u{1}") { _ in MarkdownContent(lines: CodeCopyMarkdown.linked(paths.source)) } : plain
         }
         // A file reads as its name with its icon (#40074); a folder keeps its path. What each reads as is part of the key: the
         // answers may change.
-        let names = Self.names(paths, among: answerFiles).filter { drawn.contains($0.key) && kind($0.key) == .file }
+        let names = there.isEmpty ? [:] : Self.names(paths, among: answerFiles).filter { drawn.contains($0.key) && kind($0.key) == .file }
         let reads = there.map { $0 + "\u{1}" + (drawn.contains($0) ? "+" : "") + (names[$0] ?? "") }
-        return Self.memo(key + "\u{0}" + reads.joined(separator: "\n")) { _ in
-            let linked = paths.linked(plainCode: copies, names: names, marks: drawn.contains, asCode: { !drawn.contains($0) }) { there.contains($0) }.markdown
-            return MarkdownContent(lines: copies ? CodeCopyMarkdown.linked(linked) : linked)
+        let memoKey = key + "\u{0}" + reads.joined(separator: "\n") + "\u{3}" + peopleSig + (copies ? "\u{1}" : "")
+        return Self.memo(memoKey) { _ in
+            let step1 = there.isEmpty
+                ? paths.source
+                : paths.linked(plainCode: copies, names: names, marks: drawn.contains, asCode: { !drawn.contains($0) }) { there.contains($0) }.markdown
+            let step2 = peopleNames.isEmpty ? step1 : PersonMarkdown.linked(step1, resolved: peopleNames).markdown
+            return MarkdownContent(lines: copies ? CodeCopyMarkdown.linked(step2) : step2)
         }
     }
 }
@@ -2348,6 +2370,8 @@ nonisolated struct AssistantRowText {
     let pressesLinks: Bool
     /// It has an inline formula: its blocks are drawn with formulas on the baseline (#36057, `formulaBaselines`).
     let drawsFormulas: Bool
+    /// Candidate person identifiers outside fenced/indented code blocks (`people_lookup`, #51808).
+    let peopleCandidates: [String]
     init(_ text: String) {
         pressesLinks = !Links.scan(text).isEmpty
         // Steps that go on at "5." under a line of text are a list (`ReplyBreaks`, #2088); bold next to CJK punctuation
@@ -2357,6 +2381,7 @@ nonisolated struct AssistantRowText {
         markdown = MarkdownContent(lines: source)
         let paths = PathMarkdown(source)
         self.paths = paths
+        peopleCandidates = PersonRefs.extractMarkdownPersonCandidates(source)
         let files = FilePaths.find(in: text)
         self.files = files
         asked = PathRefs.unique(paths.asked + files, limit: 40)

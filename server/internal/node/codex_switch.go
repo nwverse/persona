@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -68,7 +69,7 @@ func (c codexCLI) CheckLauncher(ctx context.Context, launcher, model string) err
 		if err := c.n.codexFunctionLauncher(ctx, launcher, true); err != nil {
 			return switchflow.EngineUnsupported(err.Error())
 		}
-		return refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s does not run Codex", launcher), nil)
+		return sessionexec.Refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s does not run Codex", launcher), nil)
 	}
 	return c.n.launcherTakes(ctx, launcher, model)
 }
@@ -123,7 +124,7 @@ func (c codexCLI) resumeLeg(ctx context.Context, m *switchflow.Move, prompt stri
 	}
 	err = n.resumeCodex(ctx, launch, id, codexResume{cwd: cwd, launcher: ps.Launcher, mode: m.Mode()}, argv, prompt, a.WorkspaceID, "")
 	if err != nil {
-		if maybeDelivered(err) {
+		if sessionexec.MaybeDelivered(err) {
 			codexResumes.Store(id, time.Now()) // it may still come up in the pane: no second writer of the thread
 		}
 		return err
@@ -184,7 +185,7 @@ func (c codexCLI) Folder(id string, _ host.Agent) string {
 // (resumeCodex adds `resume <id>`): in permission mode mode (plan read-only, bypassPermissions without approvals or
 // sandbox) with model execution e, less an effort Codex's config already runs in cwd (codexOwnEffort).
 func (n *Node) codexResumeArgv(ctx context.Context, launcher, mode, cwd string, e modelExecution) (host.Launcher, []string, error) {
-	launch, err := n.launcherFor(n.startKind(ctx))
+	launch, err := n.launcherFor(n.StartKind(ctx))
 	if err != nil {
 		return nil, nil, err
 	}

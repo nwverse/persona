@@ -124,6 +124,20 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_fold_changes(input: String) -> Result<String> {
+        let run =
+            serde_json::from_str(&input).map_err(|_| napi_ohos::Error::from_reason("fold_changes: invalid run"))?;
+        to_json(&persona_core::fold_changes::project(&run))
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_fold_sources(input: String) -> Result<String> {
+        let run =
+            serde_json::from_str(&input).map_err(|_| napi_ohos::Error::from_reason("fold_sources: invalid run"))?;
+        to_json(&persona_core::fold_sources::project(&run))
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_session_search(input: String) -> Result<String> {
         let snapshot = serde_json::from_str(&input)
             .map_err(|_| napi_ohos::Error::from_reason("session_search: invalid snapshot"))?;

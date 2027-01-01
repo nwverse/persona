@@ -47,7 +47,7 @@ func (o inventoryOwners) SubagentDir(id, launcher string) (dir string, byCodex b
 	if _, codex := o.n.codexPool.Source(id); codex || launcherAgentType(launcher) == "codex" {
 		return "", true
 	}
-	return subagentlife.Directory(o.n.transcriptPath(id)), false
+	return subagentlife.Directory(o.n.TranscriptPath(id)), false
 }
 
 func (o inventoryOwners) Assistants() ([]doctor.InventoryAssistant, string) {

@@ -6,6 +6,7 @@ import importlib.util
 import json
 from pathlib import Path
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -161,75 +162,80 @@ class PrebuiltArtifactsTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "missing or not a regular file"):
                 mod.verify_bundle(bundle, COMMIT, ["personad-linux-amd64"], False, go_bin=str(fake_go))
 
+    def _setup_deploy_fixture(self, root: Path) -> tuple[Path, Path, str, dict[str, str]]:
+        repo = root / "repo"
+        (repo / "scripts/deploy").mkdir(parents=True)
+        (repo / "web").mkdir(parents=True)
+        (repo / "server").mkdir(parents=True)
+        for rel in (
+            "scripts/deploy/deploy.sh",
+            "scripts/deploy/default-branch.sh",
+            "scripts/deploy/install.sh",
+            "scripts/deploy/prebuilt_artifacts.py",
+            "scripts/deploy/web-swap.sh",
+            "scripts/operations/operation_lock.py",
+            "scripts/persona_identity.py",
+            "scripts/persona_config.py",
+        ):
+            dst = repo / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, dst)
+        (repo / "web/package.json").write_text('{"name":"web"}\n', encoding="utf-8")
+        env_git = {
+            "PATH": "/usr/bin:/bin",
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        subprocess.check_call(["git", "init", "-q"], cwd=repo, env=env_git)
+        subprocess.check_call(["git", "add", "."], cwd=repo, env=env_git)
+        subprocess.check_call(["git", "commit", "-q", "-m", "init"], cwd=repo, env=env_git)
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=env_git, text=True).strip()
+
+        state_dir = root / "state"
+        state_dir.mkdir()
+        hostname = subprocess.check_output(["hostname", "-s"], text=True).strip()
+        hostnames = sorted({hostname, socket.gethostname(), socket.gethostname().split(".")[0]})
+        cfg = root / "config.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "hub": {"machine": "local", "url": "http://127.0.0.1:18660"},
+                    "machines": [{"id": "local", "ssh": "local", "os": "linux", "arch": "amd64", "hostnames": hostnames}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Shadow npm with a trap that fails if deploy.sh attempts a local web build.
+        tools = root / "tools"
+        tools.mkdir()
+        fake_exe.write(
+            tools / "npm",
+            "#!/bin/sh\necho 'npm should not run with --prebuilt-dir' >&2\nexit 99\n",
+        )
+        (root / "home").mkdir()
+        run_env = {
+            "PATH": f"{tools}:/usr/local/bin:/usr/bin:/bin",
+            "HOME": str(root / "home"),
+            "PERSONA_HOME": str(state_dir),
+            "PERSONA_CONFIG": str(cfg),
+            "PERSONA_OPERATION_DEPLOY_LOCKED": "1",
+            "PERSONA_DEPLOY_ANY_COMMIT": "1",
+        }
+        return repo, state_dir, head, run_env
+
     def test_deploy_sh_web_with_prebuilt_dir_skips_npm_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            repo = root / "repo"
-            (repo / "scripts/deploy").mkdir(parents=True)
-            (repo / "web").mkdir(parents=True)
-            (repo / "server").mkdir(parents=True)
-            for rel in (
-                "scripts/deploy/deploy.sh",
-                "scripts/deploy/default-branch.sh",
-                "scripts/deploy/install.sh",
-                "scripts/deploy/prebuilt_artifacts.py",
-                "scripts/deploy/web-swap.sh",
-                "scripts/persona_identity.py",
-                "scripts/persona_config.py",
-            ):
-                dst = repo / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(ROOT / rel, dst)
-            (repo / "web/package.json").write_text('{"name":"web"}\n', encoding="utf-8")
-            env_git = {
-                "PATH": "/usr/bin:/bin",
-                "GIT_AUTHOR_NAME": "Test",
-                "GIT_AUTHOR_EMAIL": "test@example.com",
-                "GIT_COMMITTER_NAME": "Test",
-                "GIT_COMMITTER_EMAIL": "test@example.com",
-                "GIT_CONFIG_GLOBAL": "/dev/null",
-                "GIT_CONFIG_NOSYSTEM": "1",
-            }
-            subprocess.check_call(["git", "init", "-q"], cwd=repo, env=env_git)
-            subprocess.check_call(["git", "add", "."], cwd=repo, env=env_git)
-            subprocess.check_call(["git", "commit", "-q", "-m", "init"], cwd=repo, env=env_git)
-            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=env_git, text=True).strip()
-
+            repo, state_dir, head, run_env = self._setup_deploy_fixture(root)
             bundle = build_fixture_bundle(
                 root,
                 commit=head,
                 web_files={"index.html": "<html>prebuilt</html>", "assets/main-abcdef12.js": "ok"},
             )
-            state_dir = root / "state"
-            state_dir.mkdir()
-            hostname = subprocess.check_output(["hostname", "-s"], text=True).strip()
-            cfg = root / "config.json"
-            cfg.write_text(
-                json.dumps(
-                    {
-                        "hub": {"machine": "local", "url": "http://127.0.0.1:18660"},
-                        "machines": [{"id": "local", "ssh": "local", "os": "linux", "arch": "amd64", "hostnames": [hostname]}],
-                    }
-                ),
-                encoding="utf-8",
-            )
-            # Shadow npm with a trap that fails if deploy.sh attempts a local web build.
-            tools = root / "tools"
-            tools.mkdir()
-            fake_exe.write(
-                tools / "npm",
-                "#!/bin/sh\necho 'npm should not run with --prebuilt-dir' >&2\nexit 99\n",
-            )
-
-            run_env = {
-                "PATH": f"{tools}:/usr/local/bin:/usr/bin:/bin",
-                "HOME": str(root / "home"),
-                "PERSONA_HOME": str(state_dir),
-                "PERSONA_CONFIG": str(cfg),
-                "PERSONA_OPERATION_DEPLOY_LOCKED": "1",
-                "PERSONA_DEPLOY_ANY_COMMIT": "1",
-            }
-            (root / "home").mkdir()
             proc = subprocess.run(
                 [BASH, "scripts/deploy/deploy.sh", "--prebuilt-dir", str(bundle), "web"],
                 cwd=repo,
@@ -241,6 +247,120 @@ class PrebuiltArtifactsTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
             self.assertEqual((state_dir / "web/index.html").read_text(encoding="utf-8"), "<html>prebuilt</html>")
             self.assertEqual(mod.tree_digest(repo / "web/dist"), json.loads((bundle / "manifest.json").read_text())["web_tree_digest"])
+
+    def test_deploy_sh_web_resolves_relative_prebuilt_dir_against_caller_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, state_dir, head, run_env = self._setup_deploy_fixture(root)
+
+            # 1. Relative --prebuilt-dir with spaces from the repository root (locked).
+            spaced_parent = repo / "spaced parent"
+            spaced_parent.mkdir()
+            repo_bundle = build_fixture_bundle(
+                spaced_parent,
+                commit=head,
+                web_files={"index.html": "<html>from-repo-root</html>", "assets/main-11111111.js": "r1"},
+            )
+            proc = subprocess.run(
+                [BASH, "scripts/deploy/deploy.sh", "--prebuilt-dir", "./spaced parent/bundle", "web"],
+                cwd=repo,
+                env=run_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            self.assertEqual((state_dir / "web/index.html").read_text(encoding="utf-8"), "<html>from-repo-root</html>")
+            self.assertEqual(
+                mod.tree_digest(repo / "web/dist"),
+                json.loads((repo_bundle / "manifest.json").read_text())["web_tree_digest"],
+            )
+
+            # 2. Relative --prebuilt-dir=... and PERSONA_DEPLOY_PREBUILT_DIR from an external caller cwd.
+            caller_dir = root / "caller"
+            caller_dir.mkdir()
+            ext_bundle = build_fixture_bundle(
+                caller_dir,
+                commit=head,
+                web_files={"index.html": "<html>from-caller-cwd</html>", "assets/main-22222222.js": "r2"},
+            )
+            sub_caller = caller_dir / "nested"
+            sub_caller.mkdir()
+            proc = subprocess.run(
+                [BASH, str(repo / "scripts/deploy/deploy.sh"), "--prebuilt-dir=../bundle", "web"],
+                cwd=sub_caller,
+                env=run_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            self.assertEqual((state_dir / "web/index.html").read_text(encoding="utf-8"), "<html>from-caller-cwd</html>")
+
+            env_rel = dict(run_env, PERSONA_DEPLOY_PREBUILT_DIR="./bundle")
+            proc = subprocess.run(
+                [BASH, str(repo / "scripts/deploy/deploy.sh"), "web"],
+                cwd=caller_dir,
+                env=env_rel,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            self.assertEqual(
+                mod.tree_digest(repo / "web/dist"),
+                json.loads((ext_bundle / "manifest.json").read_text())["web_tree_digest"],
+            )
+
+            # 3. Unlocked invocation preserves caller cwd across the operation_lock.py re-exec.
+            unlocked_env = dict(run_env)
+            unlocked_env.pop("PERSONA_OPERATION_DEPLOY_LOCKED", None)
+            unlocked_bundle = build_fixture_bundle(
+                sub_caller,
+                commit=head,
+                web_files={"index.html": "<html>unlocked-reexec</html>", "assets/main-33333333.js": "r3"},
+            )
+            proc = subprocess.run(
+                [BASH, str(repo / "scripts/deploy/deploy.sh"), "--prebuilt-dir", "./bundle", "web"],
+                cwd=sub_caller,
+                env=unlocked_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            self.assertEqual((state_dir / "web/index.html").read_text(encoding="utf-8"), "<html>unlocked-reexec</html>")
+            self.assertEqual(
+                mod.tree_digest(repo / "web/dist"),
+                json.loads((unlocked_bundle / "manifest.json").read_text())["web_tree_digest"],
+            )
+
+            # 4. Relative symlink bundle directories (with or without trailing slash) remain rejected.
+            bundle_link = caller_dir / "bundle-link"
+            bundle_link.symlink_to(ext_bundle)
+            for rel_arg in ("./bundle-link", "./bundle-link/"):
+                proc = subprocess.run(
+                    [BASH, str(repo / "scripts/deploy/deploy.sh"), "--prebuilt-dir", rel_arg, "web"],
+                    cwd=caller_dir,
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(proc.returncode, 1, msg=f"{rel_arg}: {proc.stdout}{proc.stderr}")
+                self.assertIn("missing or is a symlink", proc.stderr, msg=rel_arg)
+
+            # 5. Empty --prebuilt-dir="" still overrides a relative PERSONA_DEPLOY_PREBUILT_DIR to disable prebuilt mode.
+            proc = subprocess.run(
+                [BASH, str(repo / "scripts/deploy/deploy.sh"), "--prebuilt-dir=", "web"],
+                cwd=caller_dir,
+                env=dict(run_env, PERSONA_DEPLOY_PREBUILT_DIR="./nonexistent"),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(proc.returncode, 99, msg=proc.stdout + proc.stderr)
+            self.assertIn("npm should not run", proc.stderr)
 
 
 if __name__ == "__main__":

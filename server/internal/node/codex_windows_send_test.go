@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -162,7 +163,7 @@ func TestCodexWindowsSendEntersOnceTheBoxShowsThePaste(t *testing.T) {
 				}
 				return
 			}
-			if !maybeDelivered(err) {
+			if !sessionexec.MaybeDelivered(err) {
 				t.Fatalf("send = %v, want delivery unknown: the message may sit in the box", err)
 			}
 			if submitted {

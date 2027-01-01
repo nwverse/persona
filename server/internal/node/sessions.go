@@ -9,12 +9,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhierarchy"
-
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhierarchy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
@@ -25,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -423,7 +423,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	n.attachSessionRoutes(out, agents)
 	if probe := n.foregroundStall.Observe(out, now, func(s *proto.Session) bool {
 		return foregroundStallHostExcluded(s) ||
-			pass.codexFacts().rowUnavailable(s.SessionID) || n.waitsForInput(s.SessionID)
+			pass.codexFacts().rowUnavailable(s.SessionID) || n.WaitsForInput(s.SessionID)
 	}); probe != nil {
 		go n.captureForegroundStall(probe)
 	}
@@ -443,7 +443,7 @@ func (n *Node) livePaneRow(ctx context.Context, r *listedPane) {
 		WorkspaceID: a.WorkspaceID, AgentName: a.Name, Title: a.Title, Agent: a.Agent,
 		ExternalURL: a.ExternalURL, Chat: a.Chat, Topic: a.Topic, Dispatched: a.Dispatched,
 	}
-	if isStartScriptTitle(s.Title) {
+	if transcript.IsStartScriptTitle(s.Title) {
 		s.Title = ""
 	}
 	if r.pane.Kind == host.Botmux { // messages go through it, on no route of the CLI's
@@ -470,7 +470,7 @@ func (n *Node) livePaneRow(ctx context.Context, r *listedPane) {
 	}
 	n.mu.Unlock()
 	// Seed before runtime controls: a nil native row implies full terminal access, including keys.
-	if h := n.hosts.Get(r.pane.Kind); h != nil && !drivesScreen(h) {
+	if h := n.hosts.Get(r.pane.Kind); h != nil && !termflow.DrivesScreen(h) {
 		s.Capabilities = &proto.SessionCapabilities{
 			Read: true, Send: !r.parked, Terminal: false, Modes: proto.CanModes(false), Model: proto.Bool(false),
 			Rewind: proto.Bool(false), RewindCode: proto.Bool(false),
@@ -482,7 +482,7 @@ func (n *Node) livePaneRow(ctx context.Context, r *listedPane) {
 		s.AttentionReason = a.Attention
 	}
 	rested := s.Status
-	if why := n.lostFirstPrompt(id, s.Status); why != "" { // its first message did not go in (firstprompt.go)
+	if why := n.opening().Reason(id, s.Status); why != "" { // its first message did not go in (firstprompt.go)
 		s.Status, s.AttentionReason = proto.StatusBlocked, why
 	}
 	if !r.parked && !n.isDriving(id) {
@@ -491,7 +491,7 @@ func (n *Node) livePaneRow(ctx context.Context, r *listedPane) {
 		}
 	}
 	// An allow its Claude did not take: the dialog it left holds the terminal, whatever herdr says (allowwatch.go).
-	if head := n.allowDialog(id); head != "" && !r.parked && !n.isDriving(id) {
+	if head := n.AllowDialog(id); head != "" && !r.parked && !n.isDriving(id) {
 		s.Status, s.AttentionReason = proto.StatusBlocked, head
 	}
 	r.steps.settled()

@@ -2028,6 +2028,19 @@ done:
     jfree(doc);
 }
 
+/* ---------- folded work: exact ordered names, never expectations in the input ---------- */
+
+static int fold_manifest_matches(const JValue *names, const JValue *cases, size_t count) {
+    if (!names || names->kind != J_ARRAY || jcount(names) != count ||
+        !cases || cases->kind != J_ARRAY || jcount(cases) != count) return 0;
+    for (size_t i = 0; i < count; ++i) {
+        const JValue *name = jat(names, i), *actual = jget(jat(cases, i), "name");
+        if (!jstr(name) || !*jstr(name) || !jstr(actual) || !jequal(name, actual)) return 0;
+        for (size_t j = 0; j < i; ++j) if (jequal(name, jat(names, j))) return 0;
+    }
+    return 1;
+}
+
 /* ---------- deep links: names are unique within a section, not across sections ---------- */
 
 static int link_manifest_matches(const JValue *cases, const JValue *names, size_t count) {
@@ -2039,6 +2052,53 @@ static int link_manifest_matches(const JValue *cases, const JValue *names, size_
         for (size_t j = 0; j < i; ++j) if (jequal(name, jat(names, j))) return 0;
     }
     return 1;
+}
+
+static void check_fold_summary(const char *fixtures, const JValue *manifest, const char *domain,
+                               const char *key, size_t count, Projection project) {
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/%s/cases.json", fixtures, domain);
+    JValue *doc = load_json(path);
+    const JValue *cases = jget(doc, "cases"), *names = jget(manifest, domain);
+    long version = 0;
+    size_t matched = 0;
+    if (!jint(jget(doc, "version"), &version) || version != 1 || !fold_manifest_matches(names, cases, count)) {
+        fail(domain, "manifest", "version, case names or order differ");
+        jfree(doc);
+        return;
+    }
+    JValue *swapped = jclone(names);
+    if (swapped) {
+        JValue *first = jat(swapped, 0);
+        swapped->u.array.items[0] = jat(swapped, 1);
+        swapped->u.array.items[1] = first;
+    }
+    if (!swapped || fold_manifest_matches(swapped, cases, count)) fail(domain, "manifest", "swap not detected");
+    jfree(swapped);
+    for (size_t i = 0; i < count; ++i) {
+        const JValue *c = jat(cases, i), *expected = jget(c, "expected");
+        const char *name = jstr(jat(names, i));
+        JValue *actual = project_case(project, jget(c, "input"));
+        if (!actual || !jget(expected, key) || jget(expected, key)->kind != J_ARRAY || !jequal(actual, expected)) {
+            fail(domain, name, "complete ordered summary differs");
+        } else {
+            ++matched;
+            JValue *wrong = jclone(expected);
+            jpush(jget(wrong, key), jnew(J_OBJECT));
+            if (!wrong || jequal(actual, wrong)) fail(domain, name, "extra row not detected");
+            jfree(wrong);
+        }
+        jfree(actual);
+    }
+    expect_empty(project, domain, "invalid_utf8", "\xff");
+    expect_empty(project, domain, "invalid_json", "not JSON");
+    expect_empty(project, domain, "missing_items", "{}");
+    expect_empty(project, domain, "positional_run", "[[]]");
+    expect_empty(project, domain, "invalid_item", "{\"items\":[{}]}");
+    expect_empty(project, domain, "expected_in_input", "{\"items\":[],\"expected\":{}}");
+    if (matched != count) fail(domain, "cases.json", "incomplete replay");
+    printf("c-abi: %s/cases.json %zu/%zu complete ordered summaries\n", domain, matched, count);
+    jfree(doc);
 }
 
 static void check_deep_links(const char *fixtures, const char *manifest_path) {
@@ -2805,9 +2865,10 @@ static void check_storage(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 9) {
+    if (argc != 10) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
-                        "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> <deep links manifest>\n");
+                        "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
+                        "<fold summary manifest> <deep links manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -2821,7 +2882,7 @@ int main(int argc, char **argv) {
         "chat-search/cases.json",
         "inbox/item_state.json", "inbox/hub_order.json", "inbox/sections.json", "inbox/filters.json", "inbox/agents.json",
         "inbox/ties.json", "inbox/status.json", "inbox/bar.json", "inbox/bar_landing.json", "inbox/bar_search.json",
-        "sidebar-chats/cases.json", "deep-links/cases.json",
+        "sidebar-chats/cases.json", "fold-changes/cases.json", "fold-sources/cases.json", "deep-links/cases.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
     };
@@ -2844,7 +2905,12 @@ int main(int argc, char **argv) {
     check_chat_search(argv[1], argv[7]);
     check_inbox(argv[1], argv[4]);
     check_sidebar_chats(argv[1], argv[6]);
-    check_deep_links(argv[1], argv[8]);
+    JValue *fold_names = load_json(argv[8]);
+    if (jcount(fold_names) != 2) fail("fold", "manifest", "expected two suites");
+    check_fold_summary(argv[1], fold_names, "fold-changes", "changes", 13, persona_core_project_fold_changes);
+    check_fold_summary(argv[1], fold_names, "fold-sources", "sources", 11, persona_core_project_fold_sources);
+    jfree(fold_names);
+    check_deep_links(argv[1], argv[9]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();
@@ -2863,6 +2929,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, deep-links 28+4+78, sidebar-chats 39, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, sidebar-chats 39, fold changes 13, fold sources 11, deep-links 28+4+78, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }

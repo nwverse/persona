@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -190,7 +191,7 @@ func TestReadonlyEffortEditClearsAckAndPendingPlan(t *testing.T) {
 			h.notePendingPlanMode(id, proto.ModeBypass, nil)
 			setRuntimeAnswer(runtime, func(string, json.RawMessage) (any, error) { return map[string]any{"permission_mode": reply}, nil })
 			_, err := nodeCall(t, n, "session.modes", map[string]any{"session_id": id, "effort": "high"})
-			if refused := rpcCode(err) == proto.CodeModesUnsupported; refused != (reply == proto.ModeBypass) || !refused && err != nil || len(runtime.got("session.modes")) != 1 {
+			if refused := runtimeextras.RPCCode(err) == proto.CodeModesUnsupported; refused != (reply == proto.ModeBypass) || !refused && err != nil || len(runtime.got("session.modes")) != 1 {
 				t.Fatalf("assistant=%v reply=%s: %v", assistant, reply, err)
 			}
 			_, pending := h.takePendingPlanMode(id)

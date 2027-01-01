@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -117,7 +118,7 @@ func TestHerdrStopKeepsTheTerminal(t *testing.T) {
 	f.reset()
 
 	_, err := request(t, n, "session.stop", map[string]any{"session_id": sidA, "retire": true})
-	if code, _ := refusalOf(t, err); code != notRetirable {
+	if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
 		t.Fatalf("retire stopped a working agent: %v", err)
 	}
 	quitsOn(f, "w1:p1", sidA, nil, shellPane("w1:p1", "w1:t1", "w1", cwd, sidA))
@@ -151,7 +152,7 @@ func TestHerdrStopNeverClosesAnAgentThatStays(t *testing.T) {
 	f.reset()
 
 	_, err := request(t, n, "session.stop", map[string]any{"session_id": sidA})
-	if code, _ := refusalOf(t, err); code != notStopped {
+	if code, _ := refusalOf(t, err); code != termflow.NotStopped {
 		t.Fatalf("stop = %v", err)
 	}
 	if got := f.trace("pane.send_keys"); len(got) != 4 {
@@ -223,7 +224,7 @@ func TestHerdrArchiveAndCloseClosesTheTerminal(t *testing.T) {
 	f.reset()
 
 	_, err := request(t, n, "session.retire", map[string]any{"session_id": sidB, "close_terminal": true})
-	if code, _ := refusalOf(t, err); code != notRetirable {
+	if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
 		t.Fatalf("closed a working agent: %v", err)
 	}
 	res, err := request(t, n, "session.retire", map[string]any{"session_id": sidA, "close_terminal": true})

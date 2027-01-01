@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	pathgate "github.com/nwverse/persona/server/internal/node/secgate/paths"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -150,7 +152,7 @@ func (h localWorkspaceHost) WorktreeOpened(ctx context.Context, engine host.Host
 	_ = h.n.refreshHosts(ctx, engine)
 }
 
-func (localWorkspaceHost) Unsupported(h host.Host) error { return unsupported(h) }
+func (localWorkspaceHost) Unsupported(h host.Host) error { return termhost.Unsupported(h) }
 func (localWorkspaceHost) PaneID(pane string) string     { return panePrefix + pane }
 
 type runtimeSessionPort struct {
@@ -183,7 +185,7 @@ func (r *runtimeSessionPort) ConfirmClosed(ctx context.Context, id string) (clos
 	owner, _, _ := r.n.runtimes.belongs(id)
 	held = r.n.runtimeSessionLocallyHeld(id)
 	closed = err == nil && page.Closed
-	notFound = rpcCode(err) == codeNotFound
+	notFound = runtimeextras.RPCCode(err) == codeNotFound
 	sameOwner = owner == r.h
 	return closed, notFound, sameOwner, listed, row, held, err
 }

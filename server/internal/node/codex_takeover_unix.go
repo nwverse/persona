@@ -12,7 +12,9 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
+	"github.com/nwverse/persona/server/internal/tmux"
 )
 
 // Test hooks for OS process-environment and tmux-foreground verification.
@@ -104,7 +106,7 @@ func (n *Node) takeoverScreenHost(kind string) host.Host {
 	}
 	switch kind {
 	case host.Tmux:
-		return newTmuxHost()
+		return termhost.NewTmuxHost(tmux.Client{})
 	case host.Herdr:
 		return newHerdrHost(herdr.New(), nil)
 	case host.HerdrCore:
@@ -116,7 +118,7 @@ func (n *Node) takeoverScreenHost(kind string) host.Host {
 }
 
 func (n *Node) codexQuitTmux(ctx context.Context, writer codexWriter, pane, socket string) (func() error, bool, error) {
-	paneStr := tmuxPaneOf(pane, socket)
+	paneStr := termhost.TmuxPaneOf(pane, socket)
 	if paneStr == "" {
 		return nil, false, codexdaemon.TakeoverRefusal("unavailable")
 	}
@@ -126,8 +128,8 @@ func (n *Node) codexQuitTmux(ctx context.Context, writer codexWriter, pane, sock
 		return nil, false, codexdaemon.TakeoverRefusal("unavailable")
 	}
 	var inspect codextakeover.TmuxInspector
-	if th, ok := h.(*tmuxHost); ok {
-		sock, id := splitTmuxPane(ref.ID)
+	if th, ok := h.(*termhost.TmuxHost); ok {
+		sock, id := termhost.SplitTmuxPane(ref.ID)
 		inspect = func(ctx context.Context) (codextakeover.TmuxPaneInfo, error) {
 			info, err := th.ClientFor(sock).PaneInfo(ctx, id)
 			if err != nil {

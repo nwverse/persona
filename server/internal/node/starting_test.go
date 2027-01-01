@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -62,7 +63,7 @@ func TestItemsOfStartingSession(t *testing.T) {
 		}
 	}
 	_, err := n.handle(context.Background(), "session.items", json.RawMessage(`{"session_id":"99999999-2222-3333-4444-555555555555"}`))
-	if rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundUnknownSession {
+	if runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundUnknownSession {
 		t.Fatalf("an unknown session should still fail, got %v", err)
 	}
 }
@@ -226,7 +227,7 @@ func TestItemsOfMoreSessionsThatHaveNotWrittenYet(t *testing.T) {
 	}
 	gone := func(what, id string) {
 		t.Helper()
-		if _, err := items(id); rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
+		if _, err := items(id); runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
 			t.Errorf("%s: want not_found no_transcript, got %v", what, err)
 		}
 	}
@@ -295,7 +296,7 @@ func TestItemsOfASessionWhileItsResumeRuns(t *testing.T) {
 			case <-time.After(10 * time.Second):
 				t.Fatal("the Resume never typed its line")
 			}
-			if refused && n.transcriptPath(id) != "" {
+			if refused && n.TranscriptPath(id) != "" {
 				t.Error("the refused turn's file is still there")
 			}
 			if res, err := read(); err != nil {

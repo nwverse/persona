@@ -106,12 +106,6 @@ struct ChromeCircleMetrics {
         )
     }
 
-    /// Soft-tinted workspace shortcut circle inside `CompactFloatingTopCapsule`.
-    static let compactFloatingTinted = ChromeCircleMetrics(
-        geometry: ChromeCircleGeometry(diameter: Theme.Size.wellM, maxTypeSize: .xxLarge),
-        font: Theme.Font.secondaryStrong
-    )
-
     /// Compact 36 pt circle inside `CompactFloatingBottomCluster`.
     static let compactBottom = ChromeCircleMetrics(
         geometry: ChromeCircleGeometry(diameter: Theme.Size.wellL, maxTypeSize: .xxLarge),

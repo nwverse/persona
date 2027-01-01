@@ -28,7 +28,6 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/hub/routeowner"
 	"github.com/nwverse/persona/server/internal/hub/routeowner/lists"
-	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hub/transcripttext"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
@@ -84,7 +83,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		if slices.Contains(assistantwire.ReactionRoutes, pattern) {
 			api.HandleFunc(pattern, httpauth.ReactionHandler(func(r *http.Request) (string, bool) {
 				p := principalOf(r.Context())
-				return p.Role, userDeviceWrite(p)
+				return p.Role, p.facts().UserDeviceWrite()
 			}, h.scopedPublicSession, h.sessionOwner, h.forwardHTTP))
 			continue
 		}
@@ -102,7 +101,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			continue
 		case assistantwire.RouteCapabilityInspect, assistantwire.RouteWorkspaceReclaimSummary, assistantwire.RouteWorkspaceReclaimRun:
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-				if !h.requireStorageFullRole(w, r) {
+				if !httpauth.RequireStorageFullRole(w, requestRole(r)) {
 					return
 				}
 				h.forwardOwned(w, r, h.byRequest)
@@ -152,7 +151,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		}
 		if pattern == assistantwire.RouteOutboundAdaptTone || pattern == assistantwire.RouteOutboundDocBrief {
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-				if !userDeviceWrite(principalOf(r.Context())) {
+				if !principalOf(r.Context()).facts().UserDeviceWrite() {
 					writeErrCode(w, http.StatusForbidden, httpauth.CodeMessagingWriteNeedsDevice, httpauth.ErrMessagingWriteNeedsDevice)
 					return
 				}
@@ -214,18 +213,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			}
 		}
 		if pattern == "POST /api/v1/sessions/{mid}/{sid}/unread-promote" {
-			next := relay
-			relay = h.extensionControllable(func(w http.ResponseWriter, r *http.Request) {
-				if restrictedAgentData(r) {
-					if m := h.reg().MachineByID(r.PathValue("mid")); m != nil {
-						if s, ok := m.session(r.PathValue("sid")); !ok || s.Archived {
-							writeErr(w, http.StatusNotFound, sessioncache.ErrDeleteUnknown)
-							return
-						}
-					}
-				}
-				next(w, r)
-			})
+			relay = h.privateSessions().Promote(relay)
 		}
 		if pattern == "GET /api/v1/machines/{mid}/launchers/{name}/start-options" {
 			next := relay

@@ -6,6 +6,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -14,7 +15,7 @@ func TestCodexDaemonPaneCompacts(t *testing.T) {
 	n, f, _, _ := daemonPane(t)
 	n.codexPool.JoinPanes(context.Background(), n.codexPool.ObserveExits(&n.codexPanes))
 	waitFor(t, "joined", func() bool { return n.codexPool.Joined(remoteRaw) })
-	if err := n.send(context.Background(), remoteRaw, "/compact", nil, sendOpts{}); err != nil {
+	if err := n.sender().Send(context.Background(), remoteRaw, "/compact", nil, inputwire.SendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if f.Count("thread/compact/start") != 1 || f.Count("turn/start") != 0 {

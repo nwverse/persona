@@ -111,7 +111,7 @@ func (s portSources) CodexThread(thread string, line []int, parent func(int) (in
 }
 
 func (s portSources) DesktopPIDs() []int            { return s.n.agyDesktopHostPIDs() }
-func (s streamSite) PaneSession(pane string) string { return s.n.paneCaller(pane) }
+func (s streamSite) PaneSession(pane string) string { return s.n.PaneCaller(pane) }
 func (s streamSite) LiveTerminals() []string        { return s.n.livePanes() }
 func (s streamSite) ShellLineage(lookup context.Context, pane string, line, ancestors []int) bool {
 	h, ref, err := s.n.paneHost(pane)
