@@ -101,3 +101,33 @@ func TestRunConversationStartsWorkOnlyUnderItsSchedulesRule(t *testing.T) {
 		})
 	}
 }
+
+// A node asks for recovery content on its own when it compacts a conversation. That content is the live snapshot's (the
+// owner's to-dos, waits, decisions and notes) and the transcript does not show it, so a conversation that may start work
+// unattended never gets it. One that waits for Start gets it like any other.
+func TestCompactionRecoveryStaysOutOfATrustedRunConversation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		trusted bool
+	}{{name: "trusted", trusted: true}, {name: "not trusted"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, hub, st := seedTrustedService(t, permissions.OrchestrationGuided)
+			task := schedule.Task{ID: "deps", Title: "Dependency update", Prompt: "Update the dependencies", Repeat: schedule.RepeatDaily, Time: "03:00",
+				Enabled: true, CreatedBy: "assistant", RunMachineID: "server", RunSessionID: "run-sess", RunLauncher: "claude"}
+			if tc.trusted {
+				task.OwnerConfigTrust, _ = json.Marshal(map[string]string{"config_fingerprint": schedule.OwnerConfigFingerprint(task)})
+			}
+			if err := st.PutSetting(t.Context(), schedule.TasksKey, []schedule.Task{task}); err != nil {
+				t.Fatal(err)
+			}
+			hub.sessions["server"] = append(hub.sessions["server"], proto.Session{MachineID: "server", SessionID: "run-sess", Assistant: true, Agent: "claude",
+				Launcher: "claude", Cwd: "/home/dev/.persona/assistant", PermissionMode: proto.ModeBypass})
+			for _, only := range []bool{true, false} {
+				got := svc.Context(t.Context(), assistant.ContextParams{MachineID: "server", SessionID: "run-sess", RecoveryID: "checkpoint", RecoveryOnly: only})
+				if (got.Recovery == "") != tc.trusted {
+					t.Errorf("recovery_only=%v: got %q, want none: %v", only, got.Recovery, tc.trusted)
+				}
+			}
+		})
+	}
+}

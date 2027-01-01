@@ -2074,7 +2074,7 @@ the task's, with no wake-on, inbox source or space) starts its writable tasks wi
   takes an id the hub registered first; Codex opens an empty thread, which reads no context, and the hub registers it
   before the prompt. Other Agents start as usual and keep their conversation, and their tasks wait for Start. So does a
   conversation the node gave another id or Agent than asked, which the task does not keep. A proven conversation never
-  gets the snapshot, and a launcher whose type cannot be read now starts nothing but keeps the snapshot out. Each save
+  gets the snapshot, nor the recovery content a node asks for after compacting it, and a launcher whose type cannot be read now starts nothing but keeps the snapshot out. Each save
   of the task list lets a trusted task go of any conversation that ran without that trust or proof (the first owner
   save, another prompt or location, facts or a state note removed, an earlier definition restored, or another title,
   since the prompts already in the conversation carry the old one), so a kept
