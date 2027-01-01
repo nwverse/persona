@@ -434,14 +434,18 @@ func (c *Component) tagKB(ctx context.Context, text string, focus []string, budg
 // RetryKBWrite requires a real classification. A missing model, CLI skip or
 // conversation fallback must never release a previously unclassified write.
 func (c *Component) RetryKBWrite(ctx context.Context, text, space string, budget time.Duration) ([]string, error) {
-	ctx, cancel := context.WithTimeout(ctx, budget)
-	defer cancel()
+	// The budget bounds model resolution and configuration only. Each chunk gets
+	// its own timeout in tagKB, so a long payload is not restarted at chunk zero
+	// because the whole sequential loop shared one deadline.
+	setupCtx, cancelSetup := context.WithTimeout(ctx, budget)
 	modelsHost := c.host.Models()
-	binding, err := modelsHost.ResolveModel(ctx, models.PurposeInfoTag)
+	binding, err := modelsHost.ResolveModel(setupCtx, models.PurposeInfoTag)
 	if err != nil {
+		cancelSetup()
 		return nil, err
 	}
-	cfg, err := modelsHost.ApiConfig(ctx, binding)
+	cfg, err := modelsHost.ApiConfig(setupCtx, binding)
+	cancelSetup()
 	if err != nil || !cfg.Configured() || space == "" && cfg.RunLauncher != "" {
 		return nil, errors.New("knowledge classification unavailable")
 	}

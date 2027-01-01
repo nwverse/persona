@@ -354,13 +354,16 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		}
 		if inspect := WriteInspectOf(ctx); inspect != nil {
 			if text := UpdateWriteText(args); text != "" {
+				// Pin before the model call: an edit during classification must
+				// be detected as a conflict, not absorbed into the baseline.
+				fp, fpErr := capturePendingFingerprint(e, name, args)
 				cats, err := inspect(text)
 				if err != nil {
 					// Administrative actions require the original live authority.
 					if len(a.RetireMemory) != 0 || a.Unmerge || a.MergeInto != "" || a.RepublishSummary {
 						return "", err
 					}
-					return c.savePending(ctx, e, name, args, err)
+					return c.savePending(ctx, e, name, args, err, fp, fpErr)
 				}
 				a.SensitiveCategories = cats
 			}

@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // Pending writes are private KB records. Search skips dot directories and no
@@ -49,7 +50,25 @@ type pendingWrite struct {
 	Args     json.RawMessage  `json:"args"`
 }
 
-func (c *Component) savePending(ctx context.Context, e *kb.Engine, tool string, args json.RawMessage, refusal error) (string, error) {
+type pendingFingerprint struct {
+	target   string
+	stamp    int64
+	sidecars map[string]int64
+}
+
+// capturePendingFingerprint pins the destination before classification starts,
+// so an edit landing during a slow or failed model call is not folded into the
+// baseline and later replayed over the newer content.
+func capturePendingFingerprint(e *kb.Engine, tool string, args json.RawMessage) (pendingFingerprint, error) {
+	p := pendingWrite{Tool: tool, Args: args}
+	id, stamp, sidecars, err := p.target(e)
+	if err != nil {
+		return pendingFingerprint{}, err
+	}
+	return pendingFingerprint{target: id, stamp: stamp, sidecars: sidecars}, nil
+}
+
+func (c *Component) savePending(ctx context.Context, e *kb.Engine, tool string, args json.RawMessage, refusal error, fp pendingFingerprint, fpErr error) (string, error) {
 	var failure sceneuse.TagFailure
 	caller := kbrel.CallerFromContext(ctx)
 	if !errors.As(refusal, &failure) || !kbrel.CanWrite(caller) || e.Store.ReadOnly() {
@@ -59,14 +78,13 @@ func (c *Component) savePending(ctx context.Context, e *kb.Engine, tool string, 
 	if pendingCredentials(args) {
 		return "", errors.New("plaintext credentials are never stored in the knowledge base")
 	}
+	if fpErr != nil {
+		return "", fpErr
+	}
 	p := pendingWrite{Category: "unknown", Tool: tool, Space: caller.Space, Args: args,
 		NotOwner: caller.Guest || c.host.OutwardReader(ctx) || requestrole.NotOwner(ctx),
-		Retain:   canRetainSummary(ctx)}
-	var err error
-	p.Target, p.Stamp, p.Sidecars, err = p.target(e)
-	if err != nil {
-		return "", err
-	}
+		Retain:   canRetainSummary(ctx),
+		Target:   fp.target, Stamp: fp.stamp, Sidecars: fp.sidecars}
 	if err := p.store(e.Store.Dir); err != nil {
 		return "", errors.New("could not save the private pending knowledge write")
 	}
@@ -117,6 +135,11 @@ func (p pendingWrite) target(e *kb.Engine) (string, int64, map[string]int64, err
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", 0, nil, kb.ErrNotFound
 	}
+	// A queued create pinned while the entity was absent must not resurrect a
+	// project that was created and then deleted during the classification wait.
+	if errors.Is(err, os.ErrNotExist) && a.Kind == kb.KindProject && projectTrashed(e, id) {
+		return "", 0, nil, kb.ErrNotFound
+	}
 	var stamp int64
 	if err == nil {
 		stamp = st.ModTime().UnixNano()
@@ -136,6 +159,17 @@ func (p pendingWrite) target(e *kb.Engine) (string, int64, map[string]int64, err
 		}
 	}
 	return id, stamp, sidecars, nil
+}
+
+// projectTrashed reports whether a soft-deleted project batch still exists for
+// the resolved slug, so deletion wins over a queued create.
+func projectTrashed(e *kb.Engine, id string) bool {
+	for _, entry := range e.Trash() {
+		if entry.ID == id || entry.Slug == id {
+			return true
+		}
+	}
+	return false
 }
 
 // sidecarFiles lists whole-value files that user updates replace without
@@ -213,7 +247,8 @@ func (p pendingWrite) writeFile(path string) error {
 
 func privateDir(dir string) bool {
 	info, err := os.Lstat(dir)
-	return err == nil && info.IsDir() && info.Mode().Perm()&0077 == 0
+	// Windows reports synthetic broad permission bits; only POSIX carries the real mode.
+	return err == nil && info.IsDir() && (!osproc.PosixFileMode || info.Mode().Perm()&0077 == 0)
 }
 
 type writeTagger func(context.Context, string, string, time.Duration) ([]string, error)

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 var pendingTables = sceneuse.NewTables(map[string]sceneuse.Scene{"kb_write": sceneuse.SceneKBWrite},
@@ -60,7 +61,7 @@ func TestPendingWriteIsPrivateUntilClassified(t *testing.T) {
 			}
 			path := pendingFiles(t, h.e, 1)[0]
 			st, err := os.Stat(path)
-			if err != nil || st.Mode().Perm() != 0600 {
+			if err != nil || osproc.PosixFileMode && st.Mode().Perm() != 0600 {
 				t.Fatalf("private mode: %v, %v", st, err)
 			}
 			raw, err := os.ReadFile(path)
@@ -229,6 +230,105 @@ func TestPendingDoesNotReplaceNewerNote(t *testing.T) {
 	}
 	if !strings.HasSuffix(pendingFiles(t, h.e, 1)[0], ".held") {
 		t.Fatal("conflicting write was lost")
+	}
+}
+
+// The destination fingerprint is captured before classification starts, so an
+// edit landing while the model call is still waiting is part of the conflict
+// baseline rather than being absorbed into it.
+func TestPendingFingerprintCapturedBeforeClassificationWait(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		seed       func(t *testing.T, h *fakeHost)
+		queued     string
+		concurrent string
+		assert     func(t *testing.T, h *fakeHost)
+	}{
+		{
+			name:       "project note",
+			seed:       func(t *testing.T, h *fakeHost) {},
+			queued:     `{"kind":"projects","id":"leaf","note":"Queued note"}`,
+			concurrent: `{"kind":"projects","id":"leaf","note":"Note written during the wait"}`,
+			assert: func(t *testing.T, h *fakeHost) {
+				p := h.e.FindProject("leaf")
+				if p == nil || p.Note != "Note written during the wait" {
+					t.Fatalf("newer note was overwritten or lost: %+v", p)
+				}
+			},
+		},
+		{
+			name: "chat summary",
+			seed: func(t *testing.T, h *fakeHost) {
+				if err := h.e.Store.PutChat(&kb.Chat{ID: "synthetic-chat", Name: "Synthetic chat"}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := callKBUpdate(h, relationToolContext(), `{"kind":"chats","id":"synthetic-chat","summary":"Initial summary"}`); err != nil {
+					t.Fatal(err)
+				}
+			},
+			queued:     `{"kind":"chats","id":"synthetic-chat","summary":"Queued summary"}`,
+			concurrent: `{"kind":"chats","id":"synthetic-chat","summary":"Summary written during the wait"}`,
+			assert: func(t *testing.T, h *fakeHost) {
+				body, err := os.ReadFile(filepath.Join(h.e.Store.Dir, "chats", "synthetic-chat", "summary.md"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(body), "Summary written during the wait") || strings.Contains(string(body), "Queued summary") {
+					t.Fatalf("newer summary was overwritten: %s", body)
+				}
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newHost(t)
+			test.seed(t, h)
+			ctx := WithWriteInspect(relationToolContext(), func(text string) ([]string, error) {
+				// The foreground edit lands while classification is still in flight.
+				if _, err := callKBUpdate(h, relationToolContext(), test.concurrent); err != nil {
+					t.Error(err)
+				}
+				_, err := sceneuse.EvaluateKBWrite(pendingTables, sceneuse.InfoUse{},
+					outboundscan.CredentialKinds(text), context.DeadlineExceeded)
+				return nil, err
+			})
+			if _, err := callKBUpdate(h, ctx, test.queued); err != nil {
+				t.Fatal(err)
+			}
+			RetryPendingWrites(t.Context(), h.e, pendingTables, writableTrack,
+				func(context.Context, string, string, time.Duration) ([]string, error) { return nil, nil },
+				time.Second)
+			paths := pendingFiles(t, h.e, 1)
+			if !strings.HasSuffix(paths[0], ".held") {
+				t.Fatalf("edit during classification wait was not detected: %s", paths[0])
+			}
+			test.assert(t, h)
+		})
+	}
+}
+
+// A queued create pinned while the project was absent must not resurrect it
+// after a foreground create followed by soft deletion.
+func TestPendingQueuedCreateDoesNotResurrectDeletedProject(t *testing.T) {
+	h := newHost(t)
+	ctx := failedInspection(relationToolContext(), context.DeadlineExceeded)
+	if _, err := callKBUpdate(h, ctx, `{"kind":"projects","id":"leaf","note":"Queued note"}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := callKBUpdate(h, relationToolContext(), `{"kind":"projects","id":"leaf","note":"Foreground note"}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.e.DeleteProject("leaf", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	RetryPendingWrites(t.Context(), h.e, pendingTables, writableTrack,
+		func(context.Context, string, string, time.Duration) ([]string, error) { return nil, nil },
+		time.Second)
+	paths := pendingFiles(t, h.e, 1)
+	if !strings.HasSuffix(paths[0], ".held") {
+		t.Fatalf("delete/recreate cycle did not hold the queued create: %s", paths[0])
+	}
+	if h.e.FindProject("leaf") != nil {
+		t.Fatal("queued create resurrected the deleted project")
 	}
 }
 

@@ -101,12 +101,15 @@ func (c *Component) relationTool(ctx context.Context, engine *kb.Engine, args js
 	}
 	if inspect := WriteInspectOf(ctx); inspect != nil {
 		if text := UpdateWriteText(args); text != "" {
+			// Pin before the model call so a relation edit during the wait is
+			// not folded into the stored baseline.
+			fp, fpErr := capturePendingFingerprint(engine, "kb_relations", args)
 			cats, err := inspect(text)
 			if err != nil {
 				if validation := validateRelationPayload(engine, caller, a.Kind, a.ID, a.RelationsAdd, a.RelationsRemove); validation != nil {
 					return "", validation
 				}
-				return c.savePending(ctx, engine, "kb_relations", args, err)
+				return c.savePending(ctx, engine, "kb_relations", args, err, fp, fpErr)
 			}
 			if len(cats) > 0 {
 				return "", fmt.Errorf("this isn't written to knowledge-base relations: relation metadata carries sensitive categories (scene: kb_write, rule: deny, categories: %s); record sensitive notes on the entity with kb_update instead. Nothing was saved", strings.Join(cats, ", "))
