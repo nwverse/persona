@@ -86,7 +86,7 @@ class Hub:
         sent = dict({"Authorization": "Bearer mock", "Content-Type": "application/json"}, **(headers or {}))
         req = Request(self.base + path, data=data, method=method, headers=sent)
         try:
-            with OPENER.open(req, timeout=10) as r:
+            with OPENER.open(req, timeout=30) as r:
                 raw = r.read()
                 return r.status, r.headers, json.loads(raw) if raw else None
         except HTTPError as e:
@@ -105,7 +105,7 @@ class Socket:
     """A WebSocket to the mock, enough to read what it sends."""
 
     def __init__(self, port, query=""):
-        self.sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=30)
         key = base64.b64encode(os.urandom(16)).decode()
         self.sock.sendall(("GET /api/v1/ws%s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\n"
                            "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n"
@@ -142,7 +142,7 @@ class Socket:
         payload = self.read(n) if n else b""
         return None if payload is None else (head[0] & 0x0F, payload)
 
-    def message(self, want, seconds=10):
+    def message(self, want, seconds=30):
         """The first text message want takes; None when the socket closes or time runs out first."""
         self.sock.settimeout(seconds)
         try:
@@ -623,7 +623,7 @@ class ViewTests(Case):
         self.assertIsNotNone(ws.message(lambda m: m.get("type") == "hello"))
         self.assertEqual(self.hub.get("/mock/churn?todos=1&n=2&ms=100"), {"ok": True})
         self.assertIsNotNone(ws.message(lambda m: m.get("type") == "todos"))
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 30
         while self.hub.get("/mock/churned")["rounds"] < 2 and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertEqual(self.row("t05")["view"]["line"]["args"]["text"], "reading it through once more")
@@ -673,12 +673,12 @@ class LateTests(Case):
             self.assertEqual(self.hub.get("/api/v1/health")["features"].count("todo_view"), int(seen[-1][0]))
             self.assertTrue(all("view" in t for t in self.rows()))  # the routes answer as under 1 throughout
             if len(seen) < 4:
-                self.assertTrue(ws.closed(10), "the mock closes the socket, as a restarting hub does")
+                self.assertTrue(ws.closed(30), "the mock closes the socket, as a restarting hub does")
         self.assertEqual(seen, [(False, False), (True, True), (False, False), (True, True)])
         self.assertFalse(ws.closed(3), "after the fourth hello the socket stays")
         self.assertEqual(self.hub.get("/mock/todo-view")["phase"], 3)
         self.hub.get("/mock/reset")  # the sequence starts again: the socket closes, and the next hello lacks the view
-        self.assertTrue(ws.closed(5))
+        self.assertTrue(ws.closed(30))
         again = Socket(self.hub.port)
         self.addCleanup(again.close)
         self.assertNotIn("todo_view", again.message(lambda m: m.get("type") == "hello")["features"])

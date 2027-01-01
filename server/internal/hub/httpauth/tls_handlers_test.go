@@ -371,13 +371,13 @@ func TestSelectPairViaWithNextScrubAndAndroidQueryCompat(t *testing.T) {
 func TestNetworkViewUsesAtomicTLSPins(t *testing.T) {
 	called := 0
 	a := New(Deps{
-		Listen:         ":18660",
-		Public:         func() PublicView { return PublicView{TLSListen: ":18662"} },
-		Security:       func() SecurityView { return SecurityView{} },
-		File:           func() AdminConfig { return AdminConfig{Access: AccessLoopback} },
-		Env:            func() *AdminConfig { return nil },
-		Disk:           func() (*DiskConfigView, error) { return nil, nil },
-		Scope:          func() AdminScope { return AdminScope{Access: AccessLoopback} },
+		Listen:   ":18660",
+		Public:   func() PublicView { return PublicView{TLSListen: ":18662"} },
+		Security: func() SecurityView { return SecurityView{} },
+		File:     AdminConfig{Access: AccessLoopback},
+		Env:      func() *AdminConfig { return nil },
+		Disk:     func() (*DiskConfigView, error) { return nil, nil },
+
 		TLSPins:        func() (int, string, string) { called++; return 18662, "fp-cur", "fp-nxt" },
 		Endpoints:      func() []EndpointView { return nil },
 		RequestLang:    func(*http.Request) i18n.Lang { return i18n.En },

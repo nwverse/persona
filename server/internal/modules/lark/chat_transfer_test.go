@@ -188,6 +188,19 @@ func TestChatTransferDefaultGroupAnchorRoundTrip(t *testing.T) {
 		t.Fatalf("receipts changed: %v", got.Seen)
 	}
 
+	t.Run("observing a command keeps the reply position", func(t *testing.T) {
+		got, _, _ := convertChatRoundTrip(t, st, func(p *transferPrefs, _ *transferState) {
+			key := channel.TopicKey("group", "omt_default")
+			p.Topics.Aliases[key] = "observed"
+			p.Topics.Entities["observed"] = assistantwire.ChannelTopic{
+				Generation: 1, StructuredKey: key, Binding: assistantwire.ChannelThreadBinding{At: at.Add(time.Minute)},
+			}
+		})
+		if !reflect.DeepEqual(got.Topics, st.Topics) || len(got.TopicSessions) != 0 {
+			t.Fatalf("command changed the dormant topic: %+v", got)
+		}
+	})
+
 	t.Run("a space binding still requires a session", func(t *testing.T) {
 		raw := chatSnapshot(st)
 		raw["bots.feishu"] = json.RawMessage(`{"owner":{"open_id":"owner","chat_id":"dm","at":"2026-01-01T00:00:00Z"},"topic_chats":[{"chat_id":"group","space":"research"}]}`)
@@ -227,6 +240,127 @@ func TestChatTransferDefaultGroupAnchorRoundTrip(t *testing.T) {
 			t.Fatalf("reset topic regained an old session: %+v", got.TopicSessions)
 		}
 	})
+}
+
+func TestChatTransferPrivateReplies(t *testing.T) {
+	current := botTarget{Kind: targetPersona, MachineID: "m", SessionID: "elsewhere"}
+	for _, tc := range []struct {
+		id     string
+		thread botThread
+	}{
+		{"digest", botThread{Target: botTarget{Kind: targetMain}, Title: "Summary", At: time.Now().UTC()}},
+		{"undated", botThread{Target: botTarget{Kind: targetAgent, MachineID: "m", SessionID: "agent"}, Title: "Older card"}},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			st := botState{Current: current, Threads: map[string]*botThread{tc.id: &tc.thread}}
+			start := time.Now().UTC()
+			got, prefs, _ := convertChatRoundTrip(t, st, nil)
+			entity := prefs.Topics.Entities[prefs.Topics.Aliases[tc.id]]
+			if entity.Generation != 1 || got.Current != current || got.Threads[tc.id] == nil {
+				t.Fatalf("lost reply or changed private target: %+v %+v", entity, got)
+			}
+			if tc.thread.Target.Kind == targetMain && (!entity.Binding.Main || entity.Binding.SessionID != "" || prefs.Threads[tc.id] != nil) {
+				t.Fatalf("main reply became a fixed session: %+v", entity)
+			}
+			thread := *got.Threads[tc.id]
+			if tc.thread.At.IsZero() {
+				if entity.Binding.At.Before(start) || !thread.At.Equal(entity.Binding.At) || prefs.Threads[tc.id] == nil {
+					t.Fatalf("undated reply would expire on first use: %+v", entity)
+				}
+				thread.At = time.Time{}
+			}
+			if !reflect.DeepEqual(thread, tc.thread) {
+				t.Fatalf("reply changed: got %+v want %+v", thread, tc.thread)
+			}
+		})
+	}
+}
+
+func TestRapidChatTransferDormantAnchor(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		at := time.Unix(100, 0).UTC()
+		anchor := &topicAnchor{MessageID: "root", Fallbacks: []string{"older"}, At: at}
+		st := botState{Topics: map[string]*topicAnchor{"group/topic": anchor}}
+		key := channel.TopicKey("group", "topic")
+		entity := assistantwire.ChannelTopic{Generation: rapid.Uint64Range(0, 4).Draw(rt, "generation"), StructuredKey: key}
+		bound := rapid.Bool().Draw(rt, "bound")
+		if bound {
+			entity.Binding = assistantwire.ChannelThreadBinding{MachineID: "m", SessionID: "s", At: at}
+		}
+		if rapid.Bool().Draw(rt, "opaque alias") {
+			key = "message"
+		}
+		p := &transferPrefs{Topics: &assistantwire.ChannelTopics{
+			Aliases:  map[string]assistantwire.ChannelTopicID{key: "id"},
+			Entities: map[assistantwire.ChannelTopicID]assistantwire.ChannelTopic{"id": entity},
+		}}
+		groups := map[string]bool{"group": true}
+		if err := restoreThreads(&st, p, groups, groups, nil, nil); err != nil {
+			rt.Fatal(err)
+		}
+		want := !bound && entity.Generation <= 1
+		if got := st.Topics["group/topic"]; (got != nil) != want || want && !reflect.DeepEqual(got, anchor) {
+			rt.Fatalf("dormant anchor after %+v: %+v", entity, got)
+		}
+	})
+}
+
+func TestChatTransferChatRoutes(t *testing.T) {
+	at := time.Now().UTC()
+	st := botState{Current: botTarget{Kind: targetMain}}
+	rows := map[string]*assistantwire.ChannelThreadBinding{
+		"v2:group:group": {MachineID: "m", SessionID: "group-session", At: at},
+		"v2:direct:dm":   {MachineID: "m", SessionID: "private-session", At: at},
+	}
+	got, _, cleared := convertChatRoundTrip(t, st, func(p *transferPrefs, _ *transferState) {
+		p.Threads, p.Topics = rows, nil
+	})
+	if got.Current != st.Current || len(got.Topics) != 0 || cleared.Threads != nil || cleared.Topics != nil {
+		t.Fatalf("chat routes changed the private target or created a topic: %+v %+v", got, cleared)
+	}
+	again, prefs, _ := convertChatRoundTrip(t, got, nil)
+	if !reflect.DeepEqual(prefs.Threads, rows) || !reflect.DeepEqual(again, got) {
+		t.Fatalf("chat route drift: %+v %+v", prefs, again)
+	}
+	for key := range rows {
+		if topic := prefs.Topics.Entities[prefs.Topics.Aliases[key]]; topic.StructuredKey != "" || topic.Binding != *rows[key] {
+			t.Fatalf("chat route became a topic: %s %+v", key, topic)
+		}
+	}
+}
+
+func TestChatTransferRejectsForeignRoutes(t *testing.T) {
+	for _, key := range []string{"v2:unknown:group", "v2:group:", "v2:group:other", "v2:direct:", "v2:direct:group", "v2:direct:dm:extra", "v2:topic:4:group:t", "v2:topic:5:group:"} {
+		t.Run(key, func(t *testing.T) {
+			at := time.Now().UTC()
+			raw := chatSnapshot(botState{Threads: map[string]*botThread{key: {Target: botTarget{Kind: targetPersona, MachineID: "m", SessionID: "s"}, At: at}}})
+			if updates, err := ConvertBotChat(raw, capabilitywire.OwnerExtension, testSequence()); err == nil || updates != nil {
+				t.Fatalf("imported reserved reply key %q", key)
+			}
+			raw = chatSnapshot(botState{})
+			moved, err := ConvertBotChat(raw, capabilitywire.OwnerExtension, testSequence())
+			if err != nil {
+				t.Fatal(err)
+			}
+			applyChatUpdates(t, raw, moved)
+			p := transferPrefs{Target: &channel.Target{Kind: channel.TargetMain}, Threads: map[string]*assistantwire.ChannelThreadBinding{
+				key: {MachineID: "m", SessionID: "s", At: at},
+			}}
+			raw["channels"], _ = json.Marshal(map[string]transferPrefs{channel.Feishu: p})
+			if updates, err := ConvertBotChat(raw, capabilitywire.OwnerBuiltin, testSequence()); err == nil || updates != nil {
+				t.Fatalf("restored foreign route %q", key)
+			}
+			p.Threads = nil
+			p.Topics = &assistantwire.ChannelTopics{
+				Aliases:  map[string]assistantwire.ChannelTopicID{key: "unbound"},
+				Entities: map[assistantwire.ChannelTopicID]assistantwire.ChannelTopic{"unbound": {Generation: 1}},
+			}
+			raw["channels"], _ = json.Marshal(map[string]transferPrefs{channel.Feishu: p})
+			if updates, err := ConvertBotChat(raw, capabilitywire.OwnerBuiltin, testSequence()); err == nil || updates != nil {
+				t.Fatalf("accepted unknown unbound alias %q", key)
+			}
+		})
+	}
 }
 
 func TestChatTransferHeavyPrivateRepliesAndTopic(t *testing.T) {
@@ -289,6 +423,14 @@ func TestChatTransferRefusesLoss(t *testing.T) {
 		"orphan anchor":       {Topics: map[string]*topicAnchor{"other/group": {MessageID: "x"}}},
 		"task":                {Current: botTarget{Kind: targetPersona, Task: true}},
 		"incomplete agent":    {Current: botTarget{Kind: targetAgent}},
+		"empty reply":         {Threads: map[string]*botThread{"om": {}}},
+		"new conversation":    {Threads: map[string]*botThread{"om": {Target: botTarget{Kind: targetPersona}}}},
+		"main with a session": {Threads: map[string]*botThread{"om": {Target: botTarget{Kind: targetMain, SessionID: "s"}}}},
+		"main group topic":    {TopicSessions: map[string]*botThread{"group/t": {Target: botTarget{Kind: targetMain}}}},
+		"foreign chat root": {Threads: map[string]*botThread{"v2:direct:dm": {
+			Target:    botTarget{Kind: targetPersona, MachineID: "m", SessionID: "s"},
+			ChatRoots: []assistantwire.ChannelAnchor{{Contribution: channel.Feishu, ChatID: "group", ReplyTo: "om", Sequence: 1}},
+		}}},
 		"receipts": {Seen: func() []string {
 			var ids []string
 			for i := range botSeenKeep + 1 {

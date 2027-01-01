@@ -29,6 +29,8 @@ export interface CoreProjectionHooks {
   coreProjectDeepLinks?: (input: string) => string;
   /** Optional off-thread replay only. SideSessions continues to use the manager's placements. */
   coreProjectSideFold?: (input: string) => string;
+  /** Optional replay only. An absent card is {}, not the empty-string failure sentinel. */
+  coreProjectCardActions?: (input: string) => string;
   coreProjectAnswer?: (input: string) => string;
   coreDisplayAnswer?: (label: string) => string;
   coreProjectStreamChunks?: (input: string) => string;
@@ -64,6 +66,7 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectInbox) next.coreProjectInbox = source.coreProjectInbox;
   if (source.coreProjectDeepLinks) next.coreProjectDeepLinks = source.coreProjectDeepLinks;
   if (source.coreProjectSideFold) next.coreProjectSideFold = source.coreProjectSideFold;
+  if (source.coreProjectCardActions) next.coreProjectCardActions = source.coreProjectCardActions;
   if (source.coreProjectAnswer) next.coreProjectAnswer = source.coreProjectAnswer;
   if (source.coreDisplayAnswer) next.coreDisplayAnswer = source.coreDisplayAnswer;
   if (source.coreProjectStreamChunks) next.coreProjectStreamChunks = source.coreProjectStreamChunks;
@@ -111,6 +114,7 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectInbox) merged.coreProjectInbox = hooks.coreProjectInbox;
   if (hooks.coreProjectDeepLinks) merged.coreProjectDeepLinks = hooks.coreProjectDeepLinks;
   if (hooks.coreProjectSideFold) merged.coreProjectSideFold = hooks.coreProjectSideFold;
+  if (hooks.coreProjectCardActions) merged.coreProjectCardActions = hooks.coreProjectCardActions;
   if (hooks.coreProjectAnswer) merged.coreProjectAnswer = hooks.coreProjectAnswer;
   if (hooks.coreDisplayAnswer) merged.coreDisplayAnswer = hooks.coreDisplayAnswer;
   if (hooks.coreProjectStreamChunks) merged.coreProjectStreamChunks = hooks.coreProjectStreamChunks;

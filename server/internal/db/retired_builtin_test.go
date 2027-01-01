@@ -600,6 +600,175 @@ func TestBackfillRetiredBuiltinRecordingSpaceRecordingsEvidence(t *testing.T) {
 	}
 }
 
+// TestBackfillRetiredBuiltinModuleEnabledEvidence covers the opt-in recording
+// path: the modules enabled list proves the module ran even when every
+// recording stayed in files and assistant_space_recordings has no active row.
+// Every fail-closed guard still blocks the write.
+func TestBackfillRetiredBuiltinModuleEnabledEvidence(t *testing.T) {
+	recordingManifest := retiredFrozenManifest(t, "recording")
+	evidence := []extension.RetiredEvidence{
+		extension.NewRetiredEvidence(extension.RetiredEvidenceAccountTable, "assistant_space_recordings"),
+		extension.NewRetiredEvidence(extension.RetiredEvidenceModuleEnabled, "recording"),
+	}
+	enableRecording := func(d *DB) {
+		setRetiredSetting(t, d, ModulesSettingKey, map[string]any{"enabled": []string{"recording"}})
+	}
+
+	t.Run("enabled with no space rows writes", func(t *testing.T) {
+		d := retiredBackfillDB(t)
+		ctx := t.Context()
+		enableRecording(d)
+
+		written, err := d.BackfillRetiredBuiltin(ctx, "recording", recordingManifest, evidence, false)
+		if err != nil {
+			t.Fatalf("backfill: %v", err)
+		}
+		if !written {
+			t.Fatal("modules.enabled containing recording must prove prior opt-in use")
+		}
+		var source string
+		var enabled bool
+		if err := d.pool.QueryRow(ctx,
+			`SELECT source, enabled FROM plugins WHERE id=$1`, "recording").Scan(&source, &enabled); err != nil {
+			t.Fatal(err)
+		}
+		if source != extension.SourceBuiltin || !enabled {
+			t.Fatalf("restored row source=%q enabled=%v, want built-in on", source, enabled)
+		}
+	})
+
+	t.Run("missing modules row writes nothing", func(t *testing.T) {
+		d := retiredBackfillDB(t)
+		written, err := d.BackfillRetiredBuiltin(t.Context(), "recording", recordingManifest, evidence, false)
+		if err != nil {
+			t.Fatalf("backfill: %v", err)
+		}
+		if written {
+			t.Fatal("a server with no modules choice must not be treated as having run recording")
+		}
+		if n := countRetiredRows(t, d, "recording"); n != 0 {
+			t.Fatalf("plugin rows = %d, want 0", n)
+		}
+	})
+
+	t.Run("enabled list without recording writes nothing", func(t *testing.T) {
+		d := retiredBackfillDB(t)
+		setRetiredSetting(t, d, ModulesSettingKey, map[string]any{"enabled": []string{"health"}})
+		written, err := d.BackfillRetiredBuiltin(t.Context(), "recording", recordingManifest, evidence, false)
+		if err != nil {
+			t.Fatalf("backfill: %v", err)
+		}
+		if written {
+			t.Fatal("another module in enabled must not prove recording use")
+		}
+	})
+
+	t.Run("explicitly disabled writes nothing", func(t *testing.T) {
+		d := retiredBackfillDB(t)
+		setRetiredSetting(t, d, ModulesSettingKey,
+			map[string]any{"enabled": []string{"recording"}, "disabled": []string{"recording"}})
+		written, err := d.BackfillRetiredBuiltin(t.Context(), "recording", recordingManifest, evidence, false)
+		if err != nil {
+			t.Fatalf("backfill: %v", err)
+		}
+		if written {
+			t.Fatal("the saved disable choice must block the backfill")
+		}
+	})
+
+	t.Run("module held off writes nothing", func(t *testing.T) {
+		d := retiredBackfillDB(t)
+		enableRecording(d)
+		written, err := d.BackfillRetiredBuiltin(t.Context(), "recording", recordingManifest, evidence, true)
+		if err != nil {
+			t.Fatalf("backfill: %v", err)
+		}
+		if written {
+			t.Fatal("registry module hold must block the backfill")
+		}
+	})
+
+	t.Run("stop shell writes nothing", func(t *testing.T) {
+		d := retiredBackfillDB(t)
+		enableRecording(d)
+		setRetiredSetting(t, d, builtinStopShellPrefix+"recording", true)
+		written, err := d.BackfillRetiredBuiltin(t.Context(), "recording", recordingManifest, evidence, false)
+		if err != nil {
+			t.Fatalf("backfill: %v", err)
+		}
+		if written {
+			t.Fatal("an uninstall stop shell must block the backfill")
+		}
+	})
+
+	t.Run("retained settings write nothing", func(t *testing.T) {
+		d := retiredBackfillDB(t)
+		enableRecording(d)
+		if _, err := d.pool.Exec(t.Context(), `INSERT INTO extension_retained_settings
+			(storage_id, extension_key, installed_at, provider, version, config)
+			VALUES ($1,$2,now(),'fixture-provider','1.0.0','{}'::jsonb)`,
+			"recording", "recording"); err != nil {
+			t.Fatalf("seed retained: %v", err)
+		}
+		written, err := d.BackfillRetiredBuiltin(t.Context(), "recording", recordingManifest, evidence, false)
+		if err != nil {
+			t.Fatalf("backfill: %v", err)
+		}
+		if written {
+			t.Fatal("retained settings from an uninstall must block the backfill")
+		}
+	})
+
+	t.Run("occupied slot writes nothing", func(t *testing.T) {
+		d := retiredBackfillDB(t)
+		enableRecording(d)
+		at := time.Now().UTC().Truncate(time.Microsecond)
+		row := extension.Record{
+			ID: "recording", Source: extension.SourceInstalled, Version: "1.2.11",
+			Manifest: json.RawMessage(`{"id":"recording"}`), Enabled: true,
+			Config: json.RawMessage(`{}`), InstalledAt: at, UpdatedAt: at, NewInstallation: true,
+		}
+		if err := d.PutExtension(t.Context(), row); err != nil {
+			t.Fatalf("seed market row: %v", err)
+		}
+		written, err := d.BackfillRetiredBuiltin(t.Context(), "recording", recordingManifest, evidence, false)
+		if err != nil {
+			t.Fatalf("backfill: %v", err)
+		}
+		if written {
+			t.Fatal("an occupied slot must not be overwritten")
+		}
+	})
+
+	t.Run("empty module reference is a programming error", func(t *testing.T) {
+		d := retiredBackfillDB(t)
+		_, err := d.BackfillRetiredBuiltin(t.Context(), "recording", recordingManifest,
+			[]extension.RetiredEvidence{extension.NewRetiredEvidence(
+				extension.RetiredEvidenceModuleEnabled, "")}, false)
+		if err == nil {
+			t.Fatal("an empty module-enabled reference must return an error, not prove use")
+		}
+	})
+
+	t.Run("active space row proves before the module list", func(t *testing.T) {
+		d := retiredBackfillDB(t)
+		if _, err := d.PutSpaceRecording(t.Context(), SpaceRecording{
+			ID: "6f1c2a3b-0000-4000-8000-00000000cccc", Slug: "track", FileName: "rec.md",
+			Revision: 1, StartedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("seed space recording: %v", err)
+		}
+		// No modules row: the account-table proof alone must still write.
+		written, err := d.BackfillRetiredBuiltin(t.Context(), "recording", recordingManifest, evidence, false)
+		if err != nil {
+			t.Fatalf("backfill: %v", err)
+		}
+		if !written {
+			t.Fatal("an active space-recording row must still prove prior use")
+		}
+	})
+}
+
 // TestBackfillRetiredBuiltinSettingKeyEvidence covers GitHub's github_auth
 // settings row; only existence is checked, the value is never read.
 func TestBackfillRetiredBuiltinSettingKeyEvidence(t *testing.T) {

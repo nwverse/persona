@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import persona.core.contracts.api.PeopleLookupPrefix
 
 class PersonRefsTest {
     @Test fun parsesExplicitPersonaPersonUris() {
@@ -16,7 +17,7 @@ class PersonRefsTest {
             PersonRefs.parsePersonaPersonHref("  PERSONA://PERSON/GitHub/alice-dev "),
         )
         assertEquals(
-            PersonCandidate(query = "u_99", source = null),
+            PersonCandidate(query = "persona://person/u_99", source = null),
             PersonRefs.parsePersonaPersonHref("persona://person/u_99"),
         )
         assertEquals(
@@ -39,8 +40,39 @@ class PersonRefsTest {
             PersonCandidate("persona://person/lark/u_42", "lark"),
             PersonRefs.codePersonCandidate("persona://person/lark/u_42"),
         )
+        assertEquals(
+            PersonCandidate("persona://person/octocat", null),
+            PersonRefs.codePersonCandidate("persona://person/octocat"),
+        )
+        // Without provider-declared prefixes, `<prefix>:<id>` shorthands stay rejected (fail closed).
+        assertNull(PersonRefs.codePersonCandidate("github:octocat"))
+        assertNull(PersonRefs.codePersonCandidate("dir:alice_chen"))
 
-        // Rejected noise: paths, multi-dot domains, file extensions, numbers, hashes, versions, constants, camel/PascalCase, stopwords, too long.
+        // With provider-declared prefixes (including third-party prefixes like `dir`), `<prefix>:<id>` is accepted.
+        val declared = setOf(
+            PeopleLookupPrefix.parse("github"),
+            PeopleLookupPrefix.parse("gh"),
+            PeopleLookupPrefix.parse("dir"),
+        )
+        assertEquals(
+            PersonCandidate("github:octocat", "github"),
+            PersonRefs.codePersonCandidate("github:octocat", declared),
+        )
+        assertEquals(
+            PersonCandidate("gh:octo-cat", "gh"),
+            PersonRefs.codePersonCandidate("gh:octo-cat", declared),
+        )
+        assertEquals(
+            PersonCandidate("gh:octocat", "gh"),
+            PersonRefs.codePersonCandidate("GH:@octocat", declared),
+        )
+        assertEquals(
+            PersonCandidate("dir:alice.42", "dir"),
+            PersonRefs.codePersonCandidate("dir:alice.42", declared),
+        )
+        assertNull(PersonRefs.codePersonCandidate("other:alice", declared))
+
+        // Rejected noise: paths, multi-dot domains, file extensions, numbers, hashes, versions, constants, camel/PascalCase, stopwords, too long, key:val/host:port.
         val rejected = listOf(
             "",
             "a",
@@ -64,6 +96,18 @@ class PersonRefsTest {
             "return",
             "kotlin",
             "localhost",
+            "localhost:8080",
+            "http://example.com",
+            "https://github.com/octocat",
+            "C:\\Users\\alice",
+            "a:b",
+            "foo:bar",
+            "type:string",
+            "github:a",
+            "github:-bad",
+            "github:bad-",
+            "github:a..b",
+            "github:foo/bar",
             "android",
             "alice.",
             "alice_",
@@ -76,7 +120,7 @@ class PersonRefsTest {
             "a=b",
         )
         for (token in rejected) {
-            assertNull("Expected '$token' to be rejected", PersonRefs.codePersonCandidate(token))
+            assertNull("Expected '$token' to be rejected", PersonRefs.codePersonCandidate(token, declared))
         }
     }
 
@@ -89,8 +133,8 @@ class PersonRefsTest {
 
     @Test fun extractsMarkdownCandidatesAndSkipsFencedCodeBlocks() {
         val md = """
-            Ask `morganlin`, `taylor.1024`, @alice_chen and [Bob](persona://person/lark/ou_bob).
-            Also ignore `useState`, `README.md`, `MAX_RETRIES`, `deadbeef`, `a.b.c`, `12345`, `kotlin`.
+            Ask `morganlin`, `taylor.1024`, `github:octocat`, `dir:bob_li`, `unknown:charlie`, @alice_chen, [Dana](persona://person/dana) and [Bob](persona://person/lark/ou_bob).
+            Also ignore `useState`, `README.md`, `MAX_RETRIES`, `deadbeef`, `a.b.c`, `12345`, `kotlin`, `localhost:8080`, `type:string`.
 
             ```kotlin
             val ignored = "@fenced_user"
@@ -105,16 +149,32 @@ class PersonRefsTest {
             Duplicate `morganlin` and @alice_chen should be deduplicated.
         """.trimIndent()
 
-        val candidates = PersonRefs.extractMarkdownCandidates(md)
+        val candidates = PersonRefs.extractMarkdownCandidates(
+            md,
+            setOf(PeopleLookupPrefix.parse("github"), PeopleLookupPrefix.parse("dir")),
+        )
         assertEquals(
             listOf(
+                "persona://person/dana",
                 "persona://person/lark/ou_bob",
                 "morganlin",
                 "taylor.1024",
+                "github:octocat",
+                "dir:bob_li",
                 "@alice_chen",
             ),
             candidates,
         )
         assertTrue(candidates.none { "fenced" in it || "tilde" in it })
+    }
+
+    @Test fun peopleLookupPrefixParsesCanonicalValuesAndRejectsInvalidOnes() {
+        assertEquals("dir", PeopleLookupPrefix.parse(" Dir ").raw)
+        assertEquals("my_ext-1", PeopleLookupPrefix.parse("MY_EXT-1").raw)
+        assertNull(PeopleLookupPrefix.parseOrNull(""))
+        assertNull(PeopleLookupPrefix.parseOrNull("   "))
+        assertNull(PeopleLookupPrefix.parseOrNull("-leading"))
+        assertNull(PeopleLookupPrefix.parseOrNull("bad prefix"))
+        assertNull(PeopleLookupPrefix.parseOrNull("a".repeat(33)))
     }
 }

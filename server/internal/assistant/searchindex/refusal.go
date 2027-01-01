@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extwire"
 )
 
 // The assistant store keeps one snapshot per index, written only on changed sweeps.
@@ -85,33 +86,65 @@ func (x *searchIndex) setMissing(k searchKey, ver int64) {
 	}
 }
 
-func (c *Component) restoreRefusals(ctx context.Context, reset int64) {
+func (c *Component) restoreRefusals(ctx context.Context, reset int64) bool {
 	var snap refusalSnapshot
 	if ok, err := c.host.Store().Setting(ctx, refusalSetting, &snap); err != nil {
 		c.host.Logf("assistant: search index: load refusals: %v", err)
-		return
+		return false
 	} else if !ok {
-		return
+		return true
 	} else if snap.Reset != reset {
 		if len(snap.Rows) > 0 || len(snap.Missing) > 0 {
 			c.search.mu.Lock()
 			c.search.refusalsDirty = true
 			c.search.mu.Unlock()
 		}
-		return
+		return true
 	}
+
+	keys := make(map[searchKey]struct{}, len(snap.Rows)+len(snap.Missing))
+	for machine, sessions := range snap.Rows {
+		for id := range sessions {
+			keys[searchKey{machine, id}] = struct{}{}
+		}
+	}
+	for machine, sessions := range snap.Missing {
+		for id := range sessions {
+			keys[searchKey{machine, id}] = struct{}{}
+		}
+	}
+
 	mine := c.host.Hello(ctx).Assistant.Machines
 	c.host.DeletionFence().Lock()
 	defer c.host.DeletionFence().Unlock()
+	// Check the deletion ledger under DeletionFence without holding search.mu: deletions cannot commit
+	// concurrently while the fence is held, search.mu never spans DB IO, and transient ledger read errors
+	// abort restore cleanly without dropping persisted entries or marking refusalsDirty.
+	unavailable := map[searchKey]bool{}
+	for k := range keys {
+		if extwire.IsWebBundleReviewSession(k.session) {
+			unavailable[k] = true
+			continue
+		}
+		deleted, err := c.host.ConversationDeleted(ctx, k.machine, k.session)
+		if err != nil {
+			c.host.Logf("assistant: search index: check refusal deletion: %v", err)
+			return false
+		}
+		if deleted {
+			unavailable[k] = true
+		}
+	}
+
 	c.search.mu.Lock()
 	defer c.search.mu.Unlock()
 	for machine, sessions := range snap.Rows {
 		for id, r := range sessions {
-			if c.host.ConversationAvailable(ctx, machine, id) != nil {
+			k := searchKey{machine, id}
+			if unavailable[k] {
 				c.search.refusalsDirty = true
 				continue
 			}
-			k := searchKey{machine, id}
 			cur := c.search.cursors[k]
 			if cur.history != r.History || cur.afterSeq != r.AfterSeq || (isMachineRefusalKey(r.Key) && slices.Contains(mine, machine)) {
 				c.search.refusalsDirty = true
@@ -122,11 +155,11 @@ func (c *Component) restoreRefusals(ctx context.Context, reset int64) {
 	}
 	for machine, sessions := range snap.Missing {
 		for id, m := range sessions {
-			if c.host.ConversationAvailable(ctx, machine, id) != nil {
+			k := searchKey{machine, id}
+			if unavailable[k] {
 				c.search.refusalsDirty = true
 				continue
 			}
-			k := searchKey{machine, id}
 			cur, hasCur := c.search.cursors[k]
 			if hasCur != m.HasCursor || cur.history != m.History || cur.afterSeq != m.AfterSeq {
 				c.search.refusalsDirty = true
@@ -135,6 +168,7 @@ func (c *Component) restoreRefusals(ctx context.Context, reset int64) {
 			c.search.missingRev[k] = m.Version
 		}
 	}
+	return true
 }
 
 func (c *Component) saveRefusals(ctx context.Context) {

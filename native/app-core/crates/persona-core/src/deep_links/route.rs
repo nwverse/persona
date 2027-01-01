@@ -3,60 +3,132 @@
 
 use super::codec::{Encoding, Path, Query, escape};
 use super::{
-    ConversationID, ExtensionID, InboxItemID, MachineID, Page, SessionID, SessionView, Subview, TodoID, item_key,
+    ConversationID, ExtensionID, InboxItemID, KnowledgeKind, MachineID, Page, SessionID, SessionView, SettingsOwner,
+    SettingsTab, Subview, TodoID,
 };
 use crate::compat::ASSISTANT_PATHS;
 
-fn settings(parts: &[&str], query: &Query) -> Option<Page> {
-    let manager = query.get("manager").to_owned();
-    let (tab, sub) = match parts {
-        [] => (query.get("tab"), String::new()),
-        ["sent"] => ("sent", String::new()),
-        ["extensions", "-market", market, id] => ("integrations", format!("-market/{market}/{id}")),
-        [
-            tab @ ("integrations" | "channels" | "connectors" | "sources" | "extensions" | "plugins"),
-            tail @ ..,
-        ] => (*tab, tail.join("/")),
-        _ => return None,
+fn split_owner(raw: &str) -> (&str, Option<&str>) {
+    match raw.split_once('@') {
+        Some((id, owner)) if !id.is_empty() => (id, (!owner.is_empty()).then_some(owner)),
+        _ => (raw, None),
+    }
+}
+
+fn source_item(id: &str) -> bool {
+    id == "-sources" || id.starts_with("-sources:")
+}
+
+// A source state in an integration belongs to a second codec, not the outer path decoder.
+// Keep its escapes and any trailing separator. A legacy sources state is instead decoded.
+fn settings_sub(tab: &SettingsTab, tail: &str, owner: Option<&str>) -> Option<String> {
+    if *tab == SettingsTab::Sources {
+        return Path::component(tail);
+    }
+    let (first, rest) = tail.split_at(tail.find('/').unwrap_or(tail.len()));
+    let first = Path::component(first)?;
+    let mut sub = if *tab == SettingsTab::Integrations && source_item(split_owner(&first).0) {
+        let mut sub = first;
+        escape(&mut sub, rest, Encoding::DesktopPath);
+        sub
+    } else {
+        Path::component(tail.trim_end_matches('/'))?
+    };
+    if let Some(owner) = owner {
+        // The owner on a detail wins over the list default. Only these reserved
+        // items can carry one; for markets and channels it goes on the nested ID.
+        let detail = if let Some(market) = sub.strip_prefix("-market/") {
+            market.split_once('/').map_or("", |(_, detail)| detail)
+        } else {
+            sub.strip_prefix("-channels/").unwrap_or(&sub)
+        };
+        let item = detail.split('/').next()?;
+        if !item.is_empty()
+            && (!item.starts_with('-') || item == "-sent" || source_item(item))
+            && split_owner(item).1.is_none()
+        {
+            let end = sub.len() - detail.len() + item.len();
+            sub.insert_str(end, &format!("@{owner}"));
+        }
+    }
+    Some(sub)
+}
+
+fn settings(parts: &[&str], raw: &str, query: &Query) -> Option<Page> {
+    let (tab, sub, owner) = if let [head, ..] = parts {
+        let (raw_head, tail) = raw.split_once('/').unwrap_or((raw, ""));
+        if raw_head.is_empty() {
+            return None;
+        }
+        let (id, owner) = split_owner(head);
+        let tab = match SettingsTab::parse(id) {
+            SettingsTab::Sent if *head == id && parts.len() == 1 => SettingsTab::Sent,
+            SettingsTab::Plugins if *head == id => SettingsTab::Extensions,
+            // Older pushes used the extensions path for a market item. Web redirects
+            // that route after parsing it; native readers return its canonical tab.
+            SettingsTab::Extensions if *head == id && matches!(parts, [_, "-market", _, _]) => {
+                SettingsTab::Integrations
+            }
+            tab if tab.is_integration() => tab,
+            _ => return None,
+        };
+        let sub = settings_sub(&tab, tail, owner)?;
+        (tab, sub, owner)
+    } else {
+        (SettingsTab::parse(query.get("tab")), String::new(), None)
     };
     let (tab, item) = match tab {
-        "sent" => ("connectors", "-sent"),
-        "plugins" | "extensions" => {
-            let value = if !sub.is_empty() {
-                &sub
-            } else if query.0.iter().any(|(key, _)| key == "extension") {
-                query.get("extension")
+        SettingsTab::Sent => (SettingsTab::Connectors, "-sent".to_owned()),
+        SettingsTab::Unknown(_) => (SettingsTab::Root, String::new()),
+        tab => {
+            let tab = if tab == SettingsTab::Plugins {
+                SettingsTab::Extensions
             } else {
-                query.get("plugin")
+                tab
             };
-            ("extensions", value)
-        }
-        "general" | "appearance" | "messaging" | "persona" | "prompts" | "notifications" | "agents" | "shortcuts"
-        | "advanced" | "devices" | "hub" | "managers" | "knowledge" | "avatar" | "labs" => (tab, ""),
-        _ => {
-            let key = match tab {
-                "sources" => Some("state"),
-                "integrations" => Some("integration"),
-                _ => item_key(tab),
+            let item = if !sub.is_empty() {
+                sub
+            } else if tab == SettingsTab::Extensions && !query.0.iter().any(|(key, _)| key == "extension") {
+                query.get("plugin").to_owned()
+            } else {
+                tab.read_key().map_or_else(String::new, |key| query.get(key).to_owned())
             };
-            match key {
-                Some(key) => (tab, if sub.is_empty() { query.get(key) } else { sub.as_str() }),
-                None => ("", ""),
-            }
+            (tab, item)
         }
     };
+    // Web keeps the first two distinct, nonempty owners in query-then-path order
+    // so a conflicting source owner cannot silently replace the requested manager.
+    let mut owners = query
+        .0
+        .iter()
+        .filter(|(k, v)| k == "manager" && !v.is_empty())
+        .map(|(_, v)| v.as_str())
+        .chain(owner);
+    let manager = owners.next();
+    let other = if tab.is_integration() {
+        owners.find(|v| Some(*v) != manager)
+    } else {
+        None
+    };
     Some(Page::Settings {
-        tab: tab.into(),
-        item: item.into(),
-        manager,
+        tab,
+        item,
+        manager: manager.map(|id| SettingsOwner(id.to_owned())),
+        other_manager: other.map(|id| SettingsOwner(id.to_owned())),
     })
 }
 
-fn known_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "projects" | "topics" | "chats" | "people" | "docs" | "meetings" | "events" | "recordings"
-    )
+fn knowledge(kind: &str, rest: &[&str]) -> Option<Page> {
+    let kind = KnowledgeKind::parse(kind);
+    kind.segment().ok()?;
+    Some(if rest.is_empty() {
+        Page::Knowledge { kind }
+    } else {
+        Page::KnowledgeEntry {
+            kind,
+            id: rest.join("/"),
+        }
+    })
 }
 
 fn session(machine: &str, id: &str, query: &Query) -> Page {
@@ -91,20 +163,23 @@ fn terminal(id: &str) -> Page {
 /// An empty host denotes a hub path, not a legacy app form.
 pub(super) fn page(host: &str, path: &Path<'_>, q: &Query) -> Option<Page> {
     let parts: Vec<&str> = path.parts.iter().map(String::as_str).collect();
+    let p = parts.as_slice();
+    // A Settings subroute is opaque state, not a sequence of nonblank IDs. It may
+    // include encoded whitespace. Path::parse has already checked every component.
+    match (host, p) {
+        ("settings", [_, ..]) => return settings(p, path.raw.strip_prefix('/')?, q),
+        ("", ["settings"]) => return settings(&[], "", q),
+        ("", ["settings", rest @ ..]) => return settings(rest, path.raw.strip_prefix("/settings/")?, q),
+        _ => (),
+    }
     if parts.iter().any(|s| s.trim().is_empty()) {
         return None;
     }
-    let p = parts.as_slice();
     if !host.is_empty() {
         return match (host, p) {
             ("session", [m, s]) => Some(session(m, s, q)),
             ("task", [id]) => Some(Page::Todo { id: TodoID::new(*id) }),
-            ("kb", [kind]) if known_kind(kind) => Some(Page::Knowledge { kind: (*kind).into() }),
-            ("kb", [kind, rest @ ..]) if known_kind(kind) => Some(Page::KnowledgeEntry {
-                kind: (*kind).into(),
-                id: rest.join("/"),
-            }),
-            ("settings", [_, ..]) => settings(p, q),
+            ("kb", [kind, rest @ ..]) => knowledge(kind, rest),
             ("extension", [ext, ui]) => Some(extension(ext, ui, q)),
             ("terminal", [id]) if !id.contains(char::is_whitespace) => Some(terminal(id)),
             _ => None,
@@ -136,12 +211,10 @@ pub(super) fn page(host: &str, path: &Path<'_>, q: &Query) -> Option<Page> {
             mode: q.get("mode").into(),
             date: q.get("date").into(),
         },
-        ["kb"] => Page::Knowledge { kind: String::new() },
-        ["kb", kind] if known_kind(kind) => Page::Knowledge { kind: (*kind).into() },
-        ["kb", kind, id] if known_kind(kind) => Page::KnowledgeEntry {
-            kind: (*kind).into(),
-            id: (*id).into(),
+        ["kb"] => Page::Knowledge {
+            kind: KnowledgeKind::Root,
         },
+        ["kb", kind, rest @ ..] if rest.len() <= 1 => return knowledge(kind, rest),
         ["machines"] => Page::Machines {},
         ["machines", id] => Page::Machine {
             id: MachineID::new(*id),
@@ -149,7 +222,6 @@ pub(super) fn page(host: &str, path: &Path<'_>, q: &Query) -> Option<Page> {
             range: q.get("range").into(),
         },
         ["machines", id, "terminal"] => terminal(id),
-        ["settings", rest @ ..] => return settings(rest, q),
         ["extension" | "plugin", ext, ui] => extension(ext, ui, q),
         _ => return None,
     })

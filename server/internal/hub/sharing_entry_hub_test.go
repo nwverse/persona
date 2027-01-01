@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -80,7 +81,7 @@ func TestSharingDefaultOriginAndPublicViewerThroughEntryHub(t *testing.T) {
 		testPush(h)
 		h.live = newLiveActivities(h)
 		h.public.id = id
-		setAdmin(h, AdminConfig{Access: accessAny})
+		setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessAny})
 
 		srv := httptest.NewTLSServer(h.routes())
 		port := srv.Listener.Addr().(*net.TCPAddr).Port

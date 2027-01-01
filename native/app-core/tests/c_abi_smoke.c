@@ -2041,9 +2041,9 @@ static int fold_manifest_matches(const JValue *names, const JValue *cases, size_
     return 1;
 }
 
-/* ---------- deep links: names are unique within a section, not across sections ---------- */
+/* ---------- exact ordered names, unique within each section ---------- */
 
-static int link_manifest_matches(const JValue *cases, const JValue *names, size_t count) {
+static int ordered_manifest_matches(const JValue *cases, const JValue *names, size_t count) {
     if (!cases || cases->kind != J_ARRAY || jcount(cases) != count ||
         !names || names->kind != J_ARRAY || jcount(names) != count) return 0;
     for (size_t i = 0; i < count; ++i) {
@@ -2101,6 +2101,100 @@ static void check_fold_summary(const char *fixtures, const JValue *manifest, con
     jfree(doc);
 }
 
+static void reject_swapped_names(const char *domain, const char *suite, const JValue *cases, const JValue *names) {
+    JValue *swapped = jclone(names);
+    if (!swapped || jcount(swapped) < 2) {
+        fail(domain, suite, "cannot copy manifest");
+        jfree(swapped);
+        return;
+    }
+    JValue *first = jat(swapped, 0);
+    swapped->u.array.items[0] = jat(swapped, 1);
+    swapped->u.array.items[1] = first;
+    if (ordered_manifest_matches(cases, swapped, jcount(names))) fail(domain, suite, "wrong name order not detected");
+    jfree(swapped);
+}
+
+static void check_owner_paths(const char *fixtures) {
+    const char *domain = "deep-links/owner-paths";
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/deep-links/owner-paths.json", fixtures);
+    JValue *doc = load_json(path);
+    const JValue *rows = jget(doc, "parse");
+    long version = 0;
+    size_t matched = 0;
+    if (!jint(jget(doc, "version"), &version) || version != 1 || jcount(rows) != 12)
+        fail(domain, "fixtures", "expected version 1 with 12 cases");
+    for (size_t i = 0; i < jcount(rows); ++i) {
+        const JValue *c = jat(rows, i);
+        const char *name = jstr(jget(c, "name"));
+        JValue *request = jnew(J_OBJECT), *expected = jnew(J_OBJECT);
+        jset(request, "operation", jstring("parse"));
+        jset(request, "url", jclone(jget(c, "url")));
+        jset(request, "hubs", jnew(J_ARRAY));
+        jset(expected, "page", jclone(jget(c, "page")));
+        if (jget(c, "reason")) jset(expected, "reason", jclone(jget(c, "reason")));
+        JValue *actual = project_case(persona_core_project_deep_links, request);
+        if (!name || !actual || !jequal(actual, expected)) fail(domain, name ? name : "case", "page differs");
+        else ++matched;
+        jfree(request);
+        jfree(actual);
+        jfree(expected);
+    }
+    expect_empty(persona_core_project_deep_links, domain, "unknown_kind",
+                 "{\"operation\":\"build\",\"page\":{\"page\":\"knowledge\",\"kind\":\"future\"}}");
+    printf("c-abi: %s %zu/12 complete results\n", domain, matched);
+    jfree(doc);
+}
+
+static void check_card_actions(const char *fixtures, const char *manifest_path) {
+    const char *domain = "card-actions";
+    static const char *const extra[] = {"supervisor-is-current", "expired-owner-does-not-fall-through",
+        "dismissal-is-the-same-instant", "review-required-without-secondary-actions"};
+    JValue *names = load_json(manifest_path);
+    for (int supplemental = 0; supplemental < 2; ++supplemental) {
+        const char *file = supplemental ? "leader-and-review.json" : "cases.json";
+        const size_t count = supplemental ? sizeof(extra) / sizeof(*extra) : 33;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/card-actions/%s", fixtures, file);
+        JValue *doc = load_json(path);
+        const JValue *cases = jget(doc, "cases");
+        long version = 0;
+        if (!jint(jget(doc, "schema_version"), &version) || version != 1 || jcount(cases) != count ||
+            (!supplemental && !ordered_manifest_matches(cases, names, count))) {
+            fail(domain, file, "version, case name, order or count differs");
+            jfree(doc);
+            continue;
+        }
+        if (!supplemental) reject_swapped_names(domain, file, cases, names);
+        size_t matched = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const JValue *c = jat(cases, i), *expected = jget(c, "expected");
+            const char *name = jstr(jget(c, "name"));
+            JValue *actual = project_case(persona_core_project_card_actions, jget(c, "input"));
+            if (!name || (supplemental && strcmp(name, extra[i])) || !expected || expected->kind != J_OBJECT ||
+                !actual || !jequal(actual, expected)) {
+                fail(domain, name ? name : file, "name or complete card differs");
+            } else {
+                ++matched;
+                JValue *wrong = jclone(expected);
+                if (!jset(wrong, "card_class", jstring("wrong")) || jequal(actual, wrong))
+                    fail(domain, name, "wrong card class not detected");
+                jfree(wrong);
+            }
+            jfree(actual);
+        }
+        printf("c-abi: %s/%s %zu/%zu complete results\n", domain, file, matched, count);
+        jfree(doc);
+    }
+    jfree(names);
+    expect_empty(persona_core_project_card_actions, domain, "invalid_utf8", "\xff");
+    expect_empty(persona_core_project_card_actions, domain, "invalid_json", "not JSON");
+    expect_empty(persona_core_project_card_actions, domain, "missing_kind", "{\"shape\":\"interaction\",\"interaction\":{}}");
+    expect_empty(persona_core_project_card_actions, domain, "positional", "{\"shape\":\"decision\",\"facts\":[],\"expired\":false}");
+    expect_empty(persona_core_project_card_actions, domain, "injected_result", "{\"shape\":\"reply_draft\",\"expected\":{}}");
+}
+
 static void check_deep_links(const char *fixtures, const char *manifest_path) {
     static const struct { const char *op; size_t count; } suites[] = {{"build", 28}, {"links", 4}, {"parse", 78}};
     const char *domain = "deep-links";
@@ -2118,17 +2212,11 @@ static void check_deep_links(const char *fixtures, const char *manifest_path) {
     for (size_t s = 0; s < sizeof(suites) / sizeof(*suites); ++s) {
         const char *op = suites[s].op;
         const JValue *cases = jget(doc, op), *names = jget(manifest, op);
-        if (!link_manifest_matches(cases, names, suites[s].count)) {
+        if (!ordered_manifest_matches(cases, names, suites[s].count)) {
             fail(domain, op, "case name, order or count differs");
             continue;
         }
-        JValue *swapped = jclone(names);
-        if (!swapped) { fail(domain, op, "cannot copy manifest"); continue; }
-        JValue *first = jat(swapped, 0);
-        swapped->u.array.items[0] = jat(swapped, 1);
-        swapped->u.array.items[1] = first;
-        if (link_manifest_matches(cases, swapped, suites[s].count)) fail(domain, op, "wrong name order not detected");
-        jfree(swapped);
+        reject_swapped_names(domain, op, cases, names);
         size_t matched = 0;
         for (size_t i = 0; i < suites[s].count; ++i) {
             const JValue *c = jat(cases, i);
@@ -2913,10 +3001,10 @@ static void check_storage(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 11) {
+    if (argc != 12) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
-                        "<fold summary manifest> <deep links manifest> <side fold manifest>\n");
+                        "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -2930,8 +3018,9 @@ int main(int argc, char **argv) {
         "chat-search/cases.json",
         "inbox/item_state.json", "inbox/hub_order.json", "inbox/sections.json", "inbox/filters.json", "inbox/agents.json",
         "inbox/ties.json", "inbox/status.json", "inbox/bar.json", "inbox/bar_landing.json", "inbox/bar_search.json",
-        "sidebar-chats/cases.json", "fold-changes/cases.json", "fold-sources/cases.json", "deep-links/cases.json",
+        "sidebar-chats/cases.json", "fold-changes/cases.json", "fold-sources/cases.json", "deep-links/cases.json", "deep-links/owner-paths.json",
         "side-fold/cases.json",
+        "card-actions/cases.json", "card-actions/leader-and-review.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
     };
@@ -2961,6 +3050,8 @@ int main(int argc, char **argv) {
     jfree(fold_names);
     check_deep_links(argv[1], argv[9]);
     check_side_fold(argv[1], argv[10]);
+    check_owner_paths(argv[1]);
+    check_card_actions(argv[1], argv[11]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();
@@ -2979,6 +3070,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, sidebar-chats 39, fold changes 13, fold sources 11, deep-links 28+4+78, side-fold 15, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, sidebar-chats 39, fold changes 13, fold sources 11, deep-links 28+4+78+12, side-fold 15, card-actions 33+4, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }

@@ -84,6 +84,18 @@ func TestCredentialBoundaries(t *testing.T) {
 func TestPermissionTierExportAndRestoreGuide(t *testing.T) {
 	profile := newProfile()
 	profile.setting("assistant", map[string]any{
+		"permission_policy": map[string]any{
+			"preset":    "custom",
+			"unwanted":  "drop-me",
+			"workspace": map[string]any{"tier": "auto_edit", "confirm_high_risk_changes": true},
+			"trigger":   map[string]any{"automation_tier": "rule_allowlist", "external_tier": "read_only_draft"},
+			"personal":  map[string]any{"money_spending": map[string]any{"tier": "auto_within_scope", "scope": map[string]any{"daily_cap_cents": 1000}}},
+			"credentials": map[string]any{
+				"passwords_login": map[string]any{"tier": "managed_vault_auto_fill", "allowed_vault_targets": []any{"vault://login/*", "secret=hidden"}},
+				"second_factor":   map[string]any{"tier": "owner_isolated_only"},
+				"unknown_domain":  map[string]any{"tier": "full_delegation"},
+			},
+		},
 		"permission_tier":         "acceptEdits",
 		"default_permission_mode": "acceptEdits",
 		"orchestration_policy":    "guided",
@@ -100,7 +112,46 @@ func TestPermissionTierExportAndRestoreGuide(t *testing.T) {
 	if _, ok := profile.preferences["assistant.orchestration_policy"]; !ok {
 		t.Fatalf("orchestration policy preference missing: %+v", profile.preferences)
 	}
-	for _, want := range []string{"assistant.permission_tier", "authoritative", "default_permission_mode", "orchestration_policy", "explicit confirmation"} {
+	policyEntry, ok := profile.preferences["assistant.permission_policy"].(map[string]any)
+	if !ok || policyEntry["description"] == "" || policyEntry["value"] == nil {
+		t.Fatalf("canonical 3+1 permission_policy missing from settings export: %+v", profile.preferences)
+	}
+	policyValue, _ := policyEntry["value"].(map[string]any)
+	if _, leaked := policyValue["unwanted"]; leaked {
+		t.Fatal("unknown top-level policy field exported")
+	}
+	if policyValue["preset"] != "custom" {
+		t.Fatalf("preset dropped: %+v", policyValue)
+	}
+	trigger, _ := policyValue["trigger"].(map[string]any)
+	workspace, _ := policyValue["workspace"].(map[string]any)
+	if trigger["automation_tier"] != "rule_allowlist" || trigger["external_tier"] != "read_only_draft" ||
+		workspace["tier"] != "auto_edit" || workspace["confirm_high_risk_changes"] != true {
+		t.Fatalf("defined top-level policy fields dropped: %+v", policyValue)
+	}
+	credentials, _ := policyValue["credentials"].(map[string]any)
+	if _, leaked := credentials["unknown_domain"]; leaked {
+		t.Fatal("unknown credential domain exported")
+	}
+	passwords, _ := credentials["passwords_login"].(map[string]any)
+	targets, _ := passwords["allowed_vault_targets"].([]any)
+	if passwords["tier"] != "managed_vault_auto_fill" || len(targets) != 2 || targets[0] != "vault://login/*" || targets[1] != "[redacted]" {
+		t.Fatalf("3+1 credentials schema not exported cleanly: %+v", policyValue)
+	}
+	if credentials["second_factor"] == nil {
+		t.Fatalf("credential domain dropped: %+v", credentials)
+	}
+	personal, _ := policyValue["personal"].(map[string]any)
+	money, _ := personal["money_spending"].(map[string]any)
+	scope, _ := money["scope"].(map[string]any)
+	if money["tier"] != "auto_within_scope" || scope["daily_cap_cents"] != 1000 {
+		t.Fatalf("personal policy fields dropped: %+v", policyValue)
+	}
+	raw, _ := json.Marshal(policyValue)
+	if strings.Contains(string(raw), "hidden") || strings.Contains(string(raw), "drop-me") {
+		t.Fatalf("dropped or secret policy content leaked in export: %s", raw)
+	}
+	for _, want := range []string{"assistant.permission_policy", "assistant.permission_tier", "authoritative", "default_permission_mode", "orchestration_policy", "explicit confirmation", "never silently elevate"} {
 		if !strings.Contains(guide, want) {
 			t.Errorf("restore guide lacks %q", want)
 		}

@@ -33,11 +33,13 @@ if [ "${1:-}" = --help ] || [ "${1:-}" = -h ]; then
   sed -n '2,/^set -/s/^# //p' "$0"
   exit 0
 fi
-cd "$(dirname "$0")/../.."
+repo_root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 # All callers, including remote build computers, serialize against the hub's lock.
 if [ "${PERSONA_OPERATION_DEPLOY_LOCKED:-}" != 1 ]; then
-  exec python3 scripts/operations/operation_lock.py deploy -- bash "$PWD/scripts/deploy/deploy.sh" "$@"
+  exec python3 "$repo_root/scripts/operations/operation_lock.py" deploy -- bash "$repo_root/scripts/deploy/deploy.sh" "$@"
 fi
+caller_pwd=$(pwd -W 2>/dev/null || pwd -P)
+cd -- "$repo_root"
 # Shared default-branch resolution and detached-worktree helper; sourcing it keeps this script and out-of-tree build
 # orchestration from hardcoding master (#1064, #2361).
 # shellcheck source=scripts/deploy/default-branch.sh
@@ -133,6 +135,11 @@ if [ "$platform_filter" != auto ] && [ -n "$platform_filter" ]; then
     [[ " ${ALL_PLATFORMS[*]} " == *" $name "* ]] || invalid_platform "$name"
   done
   selected_platforms=" ${requested[*]} "
+fi
+if [ -n "$prebuilt_dir" ]; then
+  # Anchor relative prebuilt paths to the caller's cwd before `cd server`, without resolving symlinks
+  # so prebuilt_artifacts.py still rejects symlinked bundle directories.
+  prebuilt_dir=$(python3 -c 'from pathlib import Path; import sys; p = Path(sys.argv[2]); print(p if p.is_absolute() else Path(sys.argv[1]) / p)' "$caller_pwd" "$prebuilt_dir")
 fi
 set -- ${ARGS[@]+"${ARGS[@]}"}
 # Only from a checkout that has everything already on the default branch: a hub or web deploy from an older branch

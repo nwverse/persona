@@ -18,6 +18,9 @@ pub mod agent_view_wire;
 pub mod answer;
 pub mod cache_format;
 pub mod cache_window;
+pub mod card_actions;
+#[rustfmt::skip]
+pub mod card_actions_wire;
 #[cfg(feature = "chat-search")]
 pub mod chat_search;
 pub mod continuity;

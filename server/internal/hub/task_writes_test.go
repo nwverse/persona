@@ -151,7 +151,7 @@ func TestCoreTaskWritesRouteByManager(t *testing.T) {
 		taskHTTP(t, mux, method, laterPath, h.cfg.Token, team, "", "{}", http.StatusConflict)
 	}
 	current := connect(team, teamToken, "inbox-writer", true, &teamCalls, assistantwire.CapabilityTaskInbox, assistantwire.CapabilityTaskDecisionLater)
-	list, err := h.managerList(t.Context())
+	list, err := h.managerDirectory().List(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}

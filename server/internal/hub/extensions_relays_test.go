@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -135,8 +134,8 @@ type pingRound struct {
 // returns. Set before any stream is dialled.
 func pingRounds(h *Hub) <-chan pingRound {
 	ch := make(chan pingRound, 1024)
-	h.ext.relays.ping = [2]time.Duration{50 * time.Millisecond, 200 * time.Millisecond}
-	h.ext.relays.rounds = func(idle, pinged bool, err error) {
+	h.ext.relays.Ping = [2]time.Duration{50 * time.Millisecond, 200 * time.Millisecond}
+	h.ext.relays.Rounds = func(idle, pinged bool, err error) {
 		select {
 		case ch <- pingRound{idle, pinged, err}:
 		default: // a test that stopped reading
@@ -290,25 +289,25 @@ func TestRelayPoolFollowsTheManagersConnection(t *testing.T) {
 		}
 	}
 	setCurrent(c1)
-	p1 := h.relayPool(id)
-	if p1.bus != c1 || p1.retired.Load() || h.relayPool(id) != p1 {
+	p1 := h.ext.relays.Pool(id, h.busConnOf(id), h.dialManager)
+	if !p1.BoundTo(c1) || p1.Retired() || h.ext.relays.Pool(id, h.busConnOf(id), h.dialManager) != p1 {
 		t.Fatal("the current connection's pool is not kept")
 	}
 	setCurrent(c2) // replaced: before c1's end is seen
-	p2 := h.relayPool(id)
-	if p2 == p1 || p2.bus != c2 || !p1.retired.Load() || p2.retired.Load() {
-		t.Fatalf("after the manager's connection was replaced: a new pool %v, the old one retired %v", p2 != p1, p1.retired.Load())
+	p2 := h.ext.relays.Pool(id, h.busConnOf(id), h.dialManager)
+	if p2 == p1 || !p2.BoundTo(c2) || !p1.Retired() || p2.Retired() {
+		t.Fatalf("after the manager's connection was replaced: a new pool %v, the old one retired %v", p2 != p1, p1.Retired())
 	}
-	h.retireRelays(id, c1) // the replaced one's end
-	if p2.retired.Load() || h.relayPool(id) != p2 {
+	h.ext.relays.Retire(id, c1) // the replaced one's end
+	if p2.Retired() || h.ext.relays.Pool(id, h.busConnOf(id), h.dialManager) != p2 {
 		t.Fatal("the replaced connection's end retired its successor's pool")
 	}
-	h.retireRelays(id, c2)
-	if !p2.retired.Load() {
+	h.ext.relays.Retire(id, c2)
+	if !p2.Retired() {
 		t.Fatal("the connection's end did not retire its pool")
 	}
 	setCurrent(nil)
-	if p := h.relayPool(id); p.bus != nil || !p.retired.Load() || len(h.ext.relays.by) != 0 {
+	if p := h.ext.relays.Pool(id, h.busConnOf(id), h.dialManager); !p.BoundTo(nil) || !p.Retired() || h.ext.relays.Len() != 0 {
 		t.Fatal("a pool is kept for a manager off the bus")
 	}
 }
@@ -651,9 +650,9 @@ func TestRelayedPostRetriesWhenReusedIdleStreamClosed(t *testing.T) {
 		link = newSlowLink(t, strings.TrimPrefix(hub, "http://"), 0)
 		return link.url()
 	})
-	h.ext.relays.ping = [2]time.Duration{15 * time.Second, 150 * time.Millisecond}
+	h.ext.relays.Ping = [2]time.Duration{15 * time.Second, 150 * time.Millisecond}
 	probeFailed := make(chan struct{}, 1)
-	h.ext.relays.probed = func(reused bool, err error) {
+	h.ext.relays.Probed = func(reused bool, err error) {
 		if reused && err != nil {
 			select {
 			case probeFailed <- struct{}{}:
@@ -768,24 +767,6 @@ func TestRelayedPostDoesNotRetryWhenHandlerDropsBeforeHeaders(t *testing.T) {
 	}
 	if got := x.accepted.Load(); got != 1 {
 		t.Fatalf("accepted %d streams, want 1", got)
-	}
-}
-
-// cloneRelayRequest must not mutate the caller's *http.Request and must normalize chunked ContentLength on the clone.
-func TestCloneRelayRequestPreservesCallerRequest(t *testing.T) {
-	const payload = `{"action":"save"}`
-	req, _ := http.NewRequest("POST", "http://manager/api/v1/extensions/callee/-/ui/card", io.NopCloser(strings.NewReader(payload)))
-	req.ContentLength = -1
-
-	base, err := cloneRelayRequest(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if req.GetBody != nil || req.ContentLength != -1 {
-		t.Fatalf("caller request mutated: GetBody=%v ContentLength=%d", req.GetBody != nil, req.ContentLength)
-	}
-	if base.GetBody == nil || base.ContentLength != int64(len(payload)) {
-		t.Fatalf("cloned request: GetBody=%v ContentLength=%d, want %d", base.GetBody != nil, base.ContentLength, len(payload))
 	}
 }
 

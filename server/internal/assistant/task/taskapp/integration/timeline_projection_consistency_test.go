@@ -165,13 +165,15 @@ func TestFeedRoutedOnlyPageLiveCardAndForwardRetention(t *testing.T) {
 		}
 	}
 
-	routedBody := []byte(`{"from":"assistant","text":"Routed update to task"}`)
+	routedBody := []byte(`{"new_agent":"sess-1","new_agent_machine":"mac-1","text":"Routed update to task"}`)
+	assistantRoutedBody := []byte(`{"from":"assistant","text":"[Persona PR Event — automated hub notification, not a user instruction]"}`)
 	fwdBody := []byte(`{"inbox_item":"inbox-1","todo_forward_status":"forwarded","text":"Inbox auto-forward (forwarded)"}`)
 	feedRows := []db.FeedRow{
 		{ID: "routed_auto", Conversation: "conv_routed", At: now.Add(-60 * time.Second), Kind: "routed", Ref: "todo_auto", Body: routedBody},
 		{ID: "routed_human", Conversation: "conv_routed", At: now.Add(-50 * time.Second), Kind: "routed", Ref: "todo_human", Body: routedBody},
 		{ID: "routed_owner_req", Conversation: "conv_routed", At: now.Add(-40 * time.Second), Kind: "routed", Ref: "todo_owner_req", Body: routedBody},
 		{ID: "routed_legacy", Conversation: "conv_routed", At: now.Add(-30 * time.Second), Kind: "routed", Ref: "todo_legacy", Body: routedBody},
+		{ID: "routed_assistant_owner", Conversation: "conv_routed", At: now.Add(-25 * time.Second), Kind: "routed", Ref: "todo_owner_req", Body: assistantRoutedBody},
 		{ID: "fwd_auto", Conversation: "conv_routed", At: now.Add(-20 * time.Second), Kind: "routed", Ref: "todo_auto", Body: fwdBody},
 		{ID: "fwd_human", Conversation: "conv_routed", At: now.Add(-15 * time.Second), Kind: "routed", Ref: "todo_human", Body: fwdBody},
 		{ID: "fwd_owner_req", Conversation: "conv_routed", At: now.Add(-10 * time.Second), Kind: "routed", Ref: "todo_owner_req", Body: fwdBody},
@@ -198,6 +200,7 @@ func TestFeedRoutedOnlyPageLiveCardAndForwardRetention(t *testing.T) {
 		{"routed_human", timelinewire.TimelineEntryClassActiveTaskCard, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonOwnerContent},
 		{"routed_owner_req", timelinewire.TimelineEntryClassActiveTaskCard, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonOwnerContent},
 		{"routed_legacy", timelinewire.TimelineEntryClassActiveTaskCard, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonUnknown},
+		{"routed_assistant_owner", timelinewire.TimelineEntryClassSupervision, timelinewire.TimelineEligibilityMovable, ""},
 		{"fwd_auto", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityMovable, ""},
 		{"fwd_human", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonOwnerContent},
 		{"fwd_owner_req", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonOwnerContent},
@@ -444,11 +447,13 @@ func TestFeedRoutedAndForwardApplyPlanEvidenceAndLockMissingTodo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	routedBody := []byte(`{"from":"assistant","text":"Routed update to plan task"}`)
+	routedBody := []byte(`{"new_agent":"sess-1","new_agent_machine":"mac-1","text":"Routed update to plan task"}`)
+	assistantRoutedBody := []byte(`{"from":"assistant","text":"(Supervision: acceptance failed, rework round 1/10)"}`)
 	fwdBody := []byte(`{"inbox_item":"inbox-1","todo_forward_status":"forwarded","text":"Inbox auto-forward (forwarded)"}`)
 	queuedBody := []byte(`{"inbox_item":"inbox-2","todo_forward_status":"queued","text":"Inbox auto-forward (queued)"}`)
 	feedRows := []db.FeedRow{
 		{ID: "routed_plan_owner", Conversation: "conv_plan_routed", At: now.Add(-40 * time.Second), Kind: "routed", Ref: "todo_plan_owner", Body: routedBody},
+		{ID: "routed_plan_assistant", Conversation: "conv_plan_routed", At: now.Add(-35 * time.Second), Kind: "routed", Ref: "todo_plan_owner", Body: assistantRoutedBody},
 		{ID: "fwd_plan_owner", Conversation: "conv_plan_routed", At: now.Add(-30 * time.Second), Kind: "routed", Ref: "todo_plan_owner", Body: fwdBody},
 		{ID: "fwd_missing_todo", Conversation: "conv_plan_routed", At: now.Add(-20 * time.Second), Kind: "routed", Ref: "todo_does_not_exist", Body: fwdBody},
 		{ID: "fwd_empty_ref", Conversation: "conv_plan_routed", At: now.Add(-10 * time.Second), Kind: "routed", Ref: "", Body: queuedBody},
@@ -467,6 +472,7 @@ func TestFeedRoutedAndForwardApplyPlanEvidenceAndLockMissingTodo(t *testing.T) {
 		wantLock  timelinewire.TimelineLockReason
 	}{
 		{"routed_plan_owner", timelinewire.TimelineEntryClassActiveTaskCard, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonOwnerContent},
+		{"routed_plan_assistant", timelinewire.TimelineEntryClassSupervision, timelinewire.TimelineEligibilityMovable, ""},
 		{"fwd_plan_owner", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonOwnerContent},
 		{"fwd_missing_todo", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonUnknown},
 		{"fwd_empty_ref", timelinewire.TimelineEntryClassInboxAutoForward, timelinewire.TimelineEligibilityLockedOutside, timelinewire.TimelineLockReasonUnknown},

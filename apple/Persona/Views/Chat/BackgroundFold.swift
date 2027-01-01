@@ -33,7 +33,7 @@ nonisolated enum BackgroundFoldCategory: String, CaseIterable, Hashable, Sendabl
         case .extensionKind: .extensionInfo
         case .notice: .taskDoneNotice
         case .autoForward: .inboxAutoForward
-        case .autoRouted: .settledDispatch
+        case .autoRouted: .supervision
         case .autoSection: .autoRollover
         }
     }

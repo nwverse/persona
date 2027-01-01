@@ -454,6 +454,7 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
         "inbox" => persona_core::inbox::project_json(&input.to_string()).map_err(str::to_owned),
         "deep_links" => persona_core::deep_links::project_json(&input.to_string()).map_err(str::to_owned),
         "side_fold" => persona_core::side_fold::project_json(&input.to_string()).map_err(str::to_owned),
+        "card_actions" => persona_core::card_actions::project_json(&input.to_string()).map_err(str::to_owned),
         "answer" => {
             let input: persona_core::answer::Input = serde_json::from_value(input.clone())
                 .map_err(|error| format!("answer: input does not decode: {error}"))?;

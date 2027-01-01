@@ -27,6 +27,7 @@ export interface PersonaCoreNative {
   coreProjectInbox(input: string): string;
   coreProjectDeepLinks(input: string): string;
   coreProjectSideFold(input: string): string;
+  coreProjectCardActions(input: string): string;
   coreProjectAnswer(input: string): string;
   coreDisplayAnswer(label: string): string;
   coreProjectStreamChunks(input: string): string;

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -347,12 +348,12 @@ func (n *Node) handoffReference(id string) (string, string) {
 	return nodeassistant.HandoffReference(native, path)
 }
 
-func (n *Node) assistantHandoff(ctx context.Context, id string, skipBackground bool) (assistant.Handoff, error) {
+func (n *Node) assistantHandoff(ctx context.Context, id string, skipBackground, summaryOnly bool) (assistant.Handoff, error) {
 	if !n.runtimeAssistant(id) {
 		if !nodeclient.ValidSessionID(id) {
 			return assistant.Handoff{}, errors.New("invalid session id")
 		}
-		return nodeassistant.FileHandoff(n, id, n.TranscriptPath(id), skipBackground)
+		return nodeassistant.FileHandoff(n, id, n.TranscriptPath(id), skipBackground, summaryOnly)
 	}
 	ctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
@@ -363,27 +364,23 @@ func (n *Node) assistantHandoff(ctx context.Context, id string, skipBackground b
 	if host == nil {
 		return assistant.Handoff{}, sessionexec.Refusal("gone", "The runtime conversation history is unavailable.", nil)
 	}
-	var page struct {
-		Items []proto.Item `json:"items"`
-	}
-	args := struct {
-		SessionID string `json:"session_id"`
-		Limit     int    `json:"limit"`
-	}{id, nodeassistant.HandoffPageLimit}
-	if err := host.peer.Call(ctx, "session.items", args, &page); err != nil {
+	items, err := nodeassistant.ReadHandoffItems(ctx, host.peer, id, summaryOnly)
+	if err != nil {
 		return assistant.Handoff{}, err
 	}
 	var history nodeassistant.CompactHistory
 	if conv, ok := strings.CutPrefix(id, agyAgent+"-"); ok && localAgyCompactionRuntime(host) && nodeclient.ValidSessionID(conv) {
 		dir := n.agyRootFor(conv)
-		if root, err := agyBrain(dir, conv); err == nil {
+		root, err := agyBrain(dir, conv)
+		if err == nil {
 			defer root.Close()
-			if h, _, err := n.agyRead(root, filepath.Join(dir, conv), conv, nil); err == nil {
-				history = h
-			}
+			history, _, err = n.agyRead(root, filepath.Join(dir, conv), conv, nil)
+		}
+		if summaryOnly && err != nil && !errors.Is(err, os.ErrNotExist) {
+			return assistant.Handoff{}, errors.New("could not read the local compaction summary")
 		}
 	}
-	return nodeassistant.RuntimeHandoff(page.Items, history, skipBackground), nil
+	return nodeassistant.RuntimeHandoff(items, history, skipBackground, summaryOnly), nil
 }
 
 // CompactInstructions prefers an explicit manager answer, including an empty override.
