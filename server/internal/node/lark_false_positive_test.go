@@ -488,7 +488,8 @@ func TestLarkRelativeBodyFileAfterCd(t *testing.T) {
 
 func larkCLIActor(args []string) string {
 	if r := larkgate.LarkGateRules(); r != nil {
-		return r.ActorLabel(args)
+		_, label := r.Actor(args)
+		return label
 	}
 	return ""
 }

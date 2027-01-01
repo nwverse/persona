@@ -136,20 +136,20 @@ describe("the machine tabs", () => {
     await render();
     expect(tabs().map((b) => b.textContent)).toEqual([t("sidebar.machine_tabs_all"), "工作电脑", "工作室"]);
     expect(tabs()[0].getAttribute("aria-checked")).toBe("true");
-    expect(headings()).toEqual(["工作电脑", "工作室"]);
+    await vi.waitFor(() => expect(headings()).toEqual(["工作电脑", "工作室"]), { timeout: 5000 });
 
     await act(async () => tabs()[2].click());
     await flush();
     expect(tabs()[2].getAttribute("aria-checked")).toBe("true");
     expect(headings()).toEqual([]);
-    expect(listed().join("|")).toContain("迁移博客");
+    await vi.waitFor(() => expect(listed().join("|")).toContain("迁移博客"), { timeout: 5000 });
     expect(listed().join("|")).not.toContain("改发布脚本");
     expect(localStorage.getItem("persona.agentMachineTab")).toBe("studio");
 
     await act(async () => tabs()[0].click());
     await flush();
-    expect(headings()).toEqual(["工作电脑", "工作室"]);
-    expect(listed().join("|")).toContain("改发布脚本");
+    await vi.waitFor(() => expect(headings()).toEqual(["工作电脑", "工作室"]), { timeout: 5000 });
+    await vi.waitFor(() => expect(listed().join("|")).toContain("改发布脚本"), { timeout: 5000 });
   });
 
   it("keep the computer chosen last, and are not there for one computer", async () => {

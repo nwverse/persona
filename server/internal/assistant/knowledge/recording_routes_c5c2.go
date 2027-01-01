@@ -160,12 +160,12 @@ type recordingUploadGate struct {
 }
 
 func (c *Component) recordingResidentRoutes(engine func(http.ResponseWriter, *http.Request) *kb.Engine) {
-	if !c.host.RecordingModuleOn() {
+	if !c.recordingModuleOn() {
 		return
 	}
 	route := func(pattern string, fn http.HandlerFunc) {
 		c.route(pattern, func(w http.ResponseWriter, r *http.Request) {
-			if !c.host.RecordingOn() {
+			if !c.recordingOn() {
 				http.NotFound(w, r)
 				return
 			}
@@ -194,16 +194,16 @@ func (c *Component) recordingResidentRoutes(engine func(http.ResponseWriter, *ht
 	route(residentDayAudioPattern, func(w http.ResponseWriter, r *http.Request) {
 		c.putDayAudioUpload(w, r, engine)
 	})
-	c.host.HandleFallback("/api/v1/recordings", c.recordingFallback("GET, HEAD"))
-	c.host.HandleFallback("/api/v1/recordings/{$}", c.recordingFallback("GET, HEAD"))
-	c.host.HandleFallback("/api/v1/recordings/{id}", c.recordingFallback("DELETE"))
+	c.handleFallback("/api/v1/recordings", c.recordingFallback("GET, HEAD"))
+	c.handleFallback("/api/v1/recordings/{$}", c.recordingFallback("GET, HEAD"))
+	c.handleFallback("/api/v1/recordings/{id}", c.recordingFallback("DELETE"))
 }
 
 // recordingFallback answers the methods a recording path has no route for: absent (404) while nothing supplies
 // recording, ServeMux's 405 otherwise.
 func (c *Component) recordingFallback(allow string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !c.host.RecordingOn() {
+		if !c.recordingOn() {
 			http.NotFound(w, r)
 			return
 		}
@@ -228,8 +228,7 @@ func (c *Component) deleteRecording(w http.ResponseWriter, r *http.Request, e *k
 		return
 	}
 	if deleted {
-		go c.host.MeetingRoomsSweep(context.WithoutCancel(r.Context()), e)
-		c.host.HubSweep(e)
+		go c.sweepMeetingRooms(context.WithoutCancel(r.Context()), e)
 	}
 	apierr.WriteJSON(w, residentDeletedResponse{Deleted: deleted})
 }

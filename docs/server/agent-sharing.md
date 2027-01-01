@@ -363,7 +363,7 @@ remain `ownership_unbound` (administrator attribution only):
 - Relayed turns delivered via `conversation_send` (for example, a main
   conversation relaying work to a supervisor conversation); turn tokens are not
   forwarded across relay chains.
-- Unattended turns: scheduled tasks, patrols, supervision rounds, `StartGrant`
+- Unattended turns: scheduled tasks, patrols, supervision rounds, trusted scheduled-round
   automatic starts, automatic retries, and continuations.
 - Sticky "last human device" state (`OriginDeviceID` or prior turns).
 - Turns containing external, injected, task, wake, or mixed-owner items.
@@ -460,7 +460,7 @@ When an enrolled owner personally taps **Start** on a task plan card
   verification, or targeted an un-upgraded node—the session starts normally as
   `ownership_unbound` (administrator attribution only) and **never falls back
   to a Step 1 pending-claim candidate**.
-- Direct `agent_start` dispatches, automatic plan starts, and `StartGrant`
+- Direct `agent_start` dispatches, automatic plan starts, and trusted scheduled-round
   starts never use Step 2.
 
 Sharing-authority handover follows the hub's trusted roster: its staged entries
@@ -917,7 +917,7 @@ fixture, never the production database.
   positive relay-header policy. No arbitrary manager error text reaches public JSON.
 - Delegated attribution threats: prompt injection through tool results or
   external items never grants direct ownership; unattended, relayed, retried,
-  continued, `StartGrant`, resumed/forked, and sticky-cache turns receive
+  continued, trusted scheduled starts, resumed/forked, and sticky-cache turns receive
   neither candidate nor direct ownership; cross-owner candidate inspection and
   confirmation return `404` and cross-owner plan-card Start grants no ownership;
   turn tokens and plan-start grants enforce replay limits, TTL, domain
