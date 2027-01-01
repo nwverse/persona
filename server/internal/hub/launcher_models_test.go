@@ -68,25 +68,24 @@ func TestLauncherModelsEndpoint(t *testing.T) {
 	}
 }
 
-// The model picked in "New agent" reaches the node's start (it used to be dropped with the request's other unknown keys).
-func TestSessionStartTakesPickedModel(t *testing.T) {
-	h, _ := modelTestHub(t)
-	var got map[string]any
-	modelsNode(t, h, MachineConfig{ID: "box"}, func(method string, p map[string]any) (any, error) {
-		if method == "session.start" {
-			got = p
-			return map[string]any{"session": proto.Session{SessionID: "s1"}}, nil
+func startWithSettings(settings string) startplantest.WithNode {
+	return func(t *testing.T, handle func(string, map[string]any) (any, error)) startplantest.Post {
+		h, _ := modelTestHub(t)
+		modelsNode(t, h, MachineConfig{ID: "box"}, handle)
+		connectAssistant(t, h) // what a new Agent runs on is the manager's to fill in (agents.start_params)
+		if w := modelsRequest(h, "PUT", "/api/v1/assistant?manager=assistant", settings); w.Code != http.StatusOK {
+			t.Fatalf("settings: %d %s", w.Code, w.Body)
 		}
-		return map[string]any{}, nil
-	})
-	connectAssistant(t, h) // what a new Agent runs on is the manager's to fill in (agents.start_params)
-	w := modelsRequest(h, "POST", "/api/v1/sessions", `{"machine_id":"box","cwd":"/code","launcher":"claude","model":"gateway/model-a","effort":"high"}`)
-	if w.Code != http.StatusOK {
-		t.Fatalf("%d %s", w.Code, w.Body)
+		return sessionPost(h)
 	}
-	if got["model"] != "gateway/model-a" || got["effort"] != "high" || got["launcher"] != "claude" || got["model_fingerprint"] == nil {
-		t.Fatalf("node got %+v", got)
-	}
+}
+
+func TestSessionStartTakesPickedModel(t *testing.T) {
+	startplantest.PickedModel(t, startWithSettings(`{}`))
+}
+
+func TestReadonlyStartUnderGlobalFullAccess(t *testing.T) {
+	startplantest.ReadonlyUnderFullAccess(t, startWithSettings(`{"default_permission_mode":"bypassPermissions","confirm_autonomous":true}`))
 }
 
 // Models' list for a launcher provider comes from a machine that has the launcher and is online, and says which;

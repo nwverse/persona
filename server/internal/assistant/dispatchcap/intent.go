@@ -141,6 +141,16 @@ func PlanThenAfterApproval(capability, then string) string {
 	return strings.TrimSpace(then)
 }
 
+// PlanThenForStart is PlanThenAfterApproval for one resolved start. An enforced read-only start records at most a
+// workspace-level mode, whatever the user's default is: the hub refuses a read-only plan that continues above it.
+func PlanThenForStart(enforceReadonly bool, capability, then string) string {
+	next := PlanThenAfterApproval(capability, then)
+	if enforceReadonly && next != "" {
+		return WorkspacePlanThen(next)
+	}
+	return next
+}
+
 // RequiredTaskCeiling is the authority a planned task needs. callerBypassPermission records the legacy exception in
 // which a readonly task explicitly names bypassPermissions; ordinary writable work needs workspace and a bypass task
 // needs full.

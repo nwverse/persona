@@ -874,7 +874,7 @@ func TestAgentStartConfirmedPlanRetry(t *testing.T) {
 				if err != nil || row == nil || json.Unmarshal(row.ResolvedLaunch, &launch) != nil {
 					t.Fatalf("worker %d custody: %+v, %v", i, row, err)
 				}
-				if tc.want == "workspace" && start["plan_then"] != proto.ModeDefault || tc.want == "full" && start["plan_then"] != proto.ModeBypass {
+				if tc.want == "workspace" && start["plan_then"] != proto.ModeDefault || tc.want == "full" && start["plan_then"] != proto.ModeBypass || tc.want == "readonly" && start["plan_then"] != proto.ModeDefault {
 					t.Errorf("worker %d plan_then=%v for %q", i, start["plan_then"], tc.want)
 				}
 				if launch.Capability != tc.want || start["permission_mode"] != proto.ModePlan || (start["enforce_readonly"] == true) != (tc.want == "readonly") {

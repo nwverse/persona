@@ -904,10 +904,10 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		expectID = newStartSessionID()
 		params["session_id"] = expectID
 	}
-	s.setPlanThen(ctx, m.ID, params, t.Capability)
 	if assistantwire.TaskEnforcesReadonly(t.Readonly, t.Resolved) {
 		params["enforce_readonly"] = true
 	}
+	s.setPlanThen(ctx, m.ID, params, t.Capability)
 	if len(t.ToolEnv) > 0 {
 		params["tool_env"] = maps.Clone(t.ToolEnv)
 	}

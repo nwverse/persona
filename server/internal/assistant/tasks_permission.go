@@ -66,7 +66,7 @@ func (s *Service) claudeDefaultMode(ctx context.Context, machine string) string 
 	return ""
 }
 
-// setPlanThen records the post-approval mode; workspace capability=plan is clamped to a workspace-level mode.
+// setPlanThen records the post-approval mode; capability=plan and enforced read-only starts stay at a workspace-level mode.
 func (s *Service) setPlanThen(ctx context.Context, machine string, params map[string]any, capability string) {
 	if mode, _ := params["permission_mode"].(string); mode != "plan" {
 		return
@@ -75,7 +75,7 @@ func (s *Service) setPlanThen(ctx context.Context, machine string, params map[st
 	if then == "" {
 		then = s.taskPermission(ctx, machine, nil)
 	}
-	if then = dispatchcap.PlanThenAfterApproval(capability, then); then != "" {
+	if then = dispatchcap.PlanThenForStart(params["enforce_readonly"] == true, capability, then); then != "" {
 		params["plan_then"] = then
 	}
 }
