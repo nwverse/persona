@@ -989,18 +989,42 @@ def compute_fingerprint_hash(fingerprint: str) -> str:
 
 
 def normalize_severity_and_priority(finding: dict[str, Any]) -> tuple[str, int]:
-    raw_sev = str(finding.get("severity") or "").strip().upper()
-    if raw_sev in SEVERITY_TO_PRIORITY:
-        return raw_sev, SEVERITY_TO_PRIORITY[raw_sev]
+    """Derive `(severity, priority)` from severity/priority/title fields, failing closed on conflicts.
+
+    Per REVIEW.md:14-15 and REVIEW.md:31, inconsistent severity signals must never silently
+    downgrade a blocking P0/P1 finding behind a lower-severity label. Inspect all three fields:
+    reject invalid non-empty values and conflicting combinations where any provided field disagrees.
+    """
+    candidates: list[tuple[str, int]] = []
+
+    raw_sev_val = finding.get("severity")
+    if raw_sev_val is not None and str(raw_sev_val).strip() != "":
+        raw_sev = str(raw_sev_val).strip().upper()
+        if raw_sev not in SEVERITY_TO_PRIORITY:
+            raise ReviewError(f"Review finding has invalid severity: {raw_sev_val!r}")
+        candidates.append(("severity", SEVERITY_TO_PRIORITY[raw_sev]))
+
     raw_prio = finding.get("priority")
-    if isinstance(raw_prio, int) and not isinstance(raw_prio, bool) and raw_prio in PRIORITY_TO_SEVERITY:
-        return PRIORITY_TO_SEVERITY[raw_prio], raw_prio
+    if raw_prio is not None:
+        if isinstance(raw_prio, bool) or not isinstance(raw_prio, int) or raw_prio not in PRIORITY_TO_SEVERITY:
+            raise ReviewError(f"Review finding has invalid priority: {raw_prio!r}")
+        candidates.append(("priority", raw_prio))
+
     title = str(finding.get("title") or "")
     match = re.match(r"^\s*\[P([0-3])\]", title, re.IGNORECASE)
     if match:
-        prio = int(match.group(1))
-        return PRIORITY_TO_SEVERITY[prio], prio
-    return "P2", 2
+        candidates.append(("title", int(match.group(1))))
+
+    if not candidates:
+        return "P2", 2
+
+    distinct_prios = {prio for _, prio in candidates}
+    if len(distinct_prios) > 1:
+        summary = ", ".join(f"{field}=P{prio}" for field, prio in candidates)
+        raise ReviewError(f"Review finding has conflicting severity fields ({summary})")
+
+    prio = candidates[0][1]
+    return PRIORITY_TO_SEVERITY[prio], prio
 
 
 def _extract_line_bounds(loc: dict[str, Any]) -> tuple[int | None, int | None]:

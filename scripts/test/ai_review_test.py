@@ -528,6 +528,17 @@ class JsonExtractionAndNormalizationTests(unittest.TestCase):
                     "overall_correctness": "patch is correct",
                 }
             )
+        # Conflicting severity/priority/title fields must fail closed instead of downgrading P1 to P2.
+        for bad_finding in (
+            {"title": "[P1] Conflict", "body": "Crash.", "severity": "P2", "priority": 1},
+            {"title": "[P0] Title vs severity", "body": "Leak.", "severity": "P2"},
+            {"title": "Invalid severity", "body": "Crash.", "severity": "P9"},
+            {"title": "Invalid priority", "body": "Crash.", "priority": 9},
+        ):
+            with self.assertRaises(ai_review.ReviewError):
+                ai_review.normalize_review_payload(
+                    {"findings": [bad_finding], "overall_correctness": "patch is correct"}
+                )
 
         # When P2 appears before P1 with the same fingerprint, P1 must win so blocking severity is preserved.
         colliding = ai_review.normalize_review_payload(
