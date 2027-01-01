@@ -25,7 +25,7 @@ logicalhistory        22   # embeds platform.Base, platform.Routes
 convswitch            15   # embeds platform.Base, platform.Routes
 trackapi              10   # embeds nothing
 task/supervisionpolicy 20   # embeds nothing
-feed                  19   # embeds platform.Base
+feed                  10   # embeds platform.Base
 approvaldurable       18   # embeds platform.Base
 autofresh             4    # embeds platform.Base
 externalsources       18   # embeds platform.Base, platform.Request
