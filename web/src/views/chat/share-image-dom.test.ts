@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { processShareCardDom } from "./share-image-dom";
+import { buildSharePlainText, extractCleanRangeText, extractMaskOnceFragments, processShareCardDom } from "./share-image-dom";
 
 const BASE_OPTS = {
   mode: "off" as const,
@@ -98,5 +98,100 @@ describe("share-image-dom dedupeSvgIds", () => {
     expect(innerShape.getAttribute("clip-path")).toBe("url(#inner-clip-pv0)");
     expect(svgs[0]!.querySelector("use")!.getAttribute("href")).toBe("#inner-shape-pv0");
     expect(svgs[2]!.querySelector("g")!.getAttribute("id")).toBe("g1-pv1");
+  });
+});
+
+describe("share-image-dom person pills", () => {
+  it("neutralizes <button data-person-pill> to static <span>, does not annotate pill avatar <img> as a removable block, and supports redaction and highlighting without touching monogram decor", () => {
+    const root = document.createElement("div");
+    root.innerHTML = `
+      <div data-export-block data-export-block-key="msg:1" data-export-block-role="assistant" data-export-block-author="Persona">
+        <div data-share-body-root="">
+          <div class="prose-j">
+            <p>
+              Approved (
+              <button type="button" data-person-pill="" aria-haspopup="dialog" aria-expanded="false" class="person-pill">
+                <img src="/api/v1/avatars/larkx/YWxpY2U?size=32&amp;sig=tok" alt="" width="16" height="16" class="person-pill-avatar">
+                <span class="person-pill-name">Alice Chen</span>
+              </button>,
+              <button type="button" data-person-pill="" aria-haspopup="dialog" aria-expanded="false" class="person-pill">
+                <span aria-hidden="true" data-person-mono="green" class="person-pill-avatar person-pill-mono">B</span>
+                <span class="person-pill-name">Bob Lin</span>
+              </button>
+              )
+            </p>
+            <img src="/api/v1/files/chart.png" alt="Chart">
+          </div>
+        </div>
+      </div>
+    `;
+
+    const stats = processShareCardDom(root, {
+      ...BASE_OPTS,
+      mode: "redact",
+      customTerms: ["Bob Lin"],
+      highlights: [{ text: "Alice Chen", color: "amber", style: "fill" }],
+    });
+
+    // Interactive buttons are converted to non-interactive <span> pills.
+    expect(root.querySelector("button[data-person-pill]")).toBeNull();
+    const pills = root.querySelectorAll<HTMLElement>("span[data-person-pill]");
+    expect(pills).toHaveLength(2);
+    expect(pills[0]!.hasAttribute("aria-haspopup")).toBe(false);
+
+    // Avatar <img> inside a pill is NOT marked as an independent removable block; standalone content <img> still is.
+    const pillImg = pills[0]!.querySelector<HTMLImageElement>("img")!;
+    expect(pillImg.dataset.shareBlockId).toBeUndefined();
+    expect(pillImg.getAttribute("src")).toContain("/api/v1/avatars/larkx/YWxpY2U");
+    const standaloneImg = root.querySelector<HTMLImageElement>('img[alt="Chart"]')!;
+    expect(standaloneImg.dataset.shareBlockId).toBeTruthy();
+
+    // Custom redaction redacts Bob Lin's display name without corrupting the aria-hidden monogram initial.
+    expect(stats.counts.custom).toBe(1);
+    expect(pills[1]!.querySelector(".person-pill-mono")?.textContent).toBe("B");
+    expect(pills[1]!.querySelector("[data-redact-id]")?.textContent).toBe("[redacted]");
+
+    // Highlight wraps Alice Chen inside the pill cleanly.
+    expect(pills[0]!.querySelector(".quote-hl")?.textContent).toBe("Alice Chen");
+
+    // Plain text assembly skips decorative monogram initials while keeping display names and applying redaction.
+    const plain = buildSharePlainText({
+      heading: false,
+      messages: [],
+      anonSender: false,
+      speakerLabels: { user: "User", assistant: "Persona" },
+      redactOptions: {
+        mode: "redact",
+        categories: { secrets: true, pii: true, networkPaths: true, custom: true },
+        customTerms: ["Bob Lin"],
+      },
+      deletedRoot: (() => {
+        const clean = document.createElement("div");
+        clean.innerHTML = `
+          <div data-export-block data-export-block-key="msg:1" data-export-block-role="assistant" data-export-block-author="Persona">
+            <div data-share-body-root="">
+              <div class="prose-j">
+                <p>Approved (<span data-person-pill="" class="person-pill"><img src="/api/v1/avatars/larkx/a"><span class="person-pill-name">Alice Chen</span></span>, <span data-person-pill="" class="person-pill"><span aria-hidden="true" class="person-pill-mono">B</span><span class="person-pill-name">Bob Lin</span></span>)</p>
+              </div>
+            </div>
+          </div>
+        `;
+        return clean;
+      })(),
+    });
+    expect(plain).toBe("Persona:\nApproved (Alice Chen, [redacted])");
+    expect(plain).not.toContain("BBob");
+  });
+
+  it("extractMaskOnceFragments and extractCleanRangeText ignore decorative aria-hidden monogram badges inside person pills", () => {
+    const p = document.createElement("p");
+    p.innerHTML =
+      'Reviewer <span data-person-pill="" class="person-pill">' +
+      '<span aria-hidden="true" class="person-pill-mono">B</span>' +
+      '<span class="person-pill-name">Bob Lin</span></span>';
+    const range = document.createRange();
+    range.selectNodeContents(p.querySelector("[data-person-pill]")!);
+    expect(extractMaskOnceFragments(range, "BBob Lin")).toEqual(["Bob Lin"]);
+    expect(extractCleanRangeText(range)).toBe("Bob Lin");
   });
 });

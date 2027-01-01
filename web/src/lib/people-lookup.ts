@@ -209,6 +209,11 @@ export function resolvedPerson(query: string): ResolvedPerson | undefined {
   return known.get(query)?.person ?? undefined;
 }
 
+/** Whether any people_lookup resolution requests are queued or in flight. */
+export function hasPendingPeopleLookup(): boolean {
+  return Boolean(timer) || waiting.size > 0 || asking.size > 0 || Boolean(statePromise);
+}
+
 /** Fetch on-demand full profile card for a resolved person. */
 export async function fetchPersonCard(
   person: Pick<ResolvedPerson, "extension" | "contribution" | "id">,
