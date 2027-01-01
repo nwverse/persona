@@ -980,7 +980,7 @@ const tpmSpan = 2
 
 func (u *usageBook) summary(now time.Time, loc *time.Location) UsageSummary {
 	y, mo, d := now.In(loc).Date()
-	today := time.Date(y, mo, d, 0, 0, 0, 0, loc).Unix()
+	today := usageDayStart(y, mo, d, loc).Unix()
 	from := now.Unix()/60*60 - tpmSpan*60
 	elapsed := float64(now.Unix()-from) / 60
 	out := UsageSummary{Machines: []MachineUsage{}, Hourly: make([]int64, 24)}
