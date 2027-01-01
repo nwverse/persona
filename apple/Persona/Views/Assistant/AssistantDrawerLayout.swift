@@ -276,6 +276,7 @@ struct AssistantDrawerLayout<Sidebar: View, Page: View, CodexRail: View>: View {
             }
             .environment(\.duoFoldedCodexEdge, activeCodexEdge)
             .environment(\.duoFoldedCodexDrawer, codexOverlay ? drawer : nil)
+            .environment(\.duoFoldedCodexTopPad, codexOverlay ? top : 0)
             .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
             .background { (codexOverlay ? Theme.pageBackground : backdrop).ignoresSafeArea() }
             #if os(iOS)
