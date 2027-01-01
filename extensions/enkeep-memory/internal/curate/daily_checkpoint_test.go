@@ -407,12 +407,31 @@ func TestDailyCheckpoint_ResumeEveryStage_ZeroDuplicateModelCalls(t *testing.T) 
 				t.Fatalf("PendingDailyCheckpoint = %t/%t, want true/%t", pending, committed, tc.committed)
 			}
 
+			if tc.name == "stage2_unit3" && meta.Done != 3 {
+				t.Fatalf("completed digest units after interruption = %d, want 3", meta.Done)
+			}
+
 			// A fresh process resumes the day.
 			second := newCkptStepModel(ckptClock())
 			c2 := openCkptCurator(t, dir, second, ckptClock(), false)
+			var sourceCounter *countingDailySource
+			if tc.name == "stage2_unit3" {
+				sourceCounter = &countingDailySource{Source: c2.Src}
+				c2.Src = sourceCounter
+			}
 			run, err := c2.RunDaily(context.Background(), ckptDay, false)
 			if err != nil {
 				t.Fatalf("resumed RunDaily: %v", err)
+			}
+			if sourceCounter != nil {
+				for method, n := range sourceCounter.counts() {
+					if method != "List" && method != "List:projects" && n != 0 {
+						t.Fatalf("Stage-2 resume reread source %s: %d", method, n)
+					}
+				}
+			}
+			if sourceCounter != nil && (run.Counts["digest_raw_reused"] < 3 || run.Counts["digested"] != ckptUnits) {
+				t.Fatalf("completed digest progress was invalidated: %+v", run.Counts)
 			}
 			if tc.committed && run.Counts["daily_stance_resume"] != 1 {
 				t.Fatalf("resumed pass after the commit ran more than the stance pass: %v", run.Counts)
