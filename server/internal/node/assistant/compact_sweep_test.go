@@ -41,7 +41,7 @@ func TestSweepCompactions(t *testing.T) {
 	}
 	records := &runningCompactions{since: at, ended: map[string]string{}}
 	o.SweepCompactions(records, []string{"exited", "replaced", "runs it", "just ended", "ended since"})
-	if len(records.ended) != 2 || records.ended["exited"] != w122CompactSweepExitedMessage || records.ended["replaced"] != w122CompactSweepRestartedMessage {
+	if len(records.ended) != 2 || records.ended["exited"] != compactSweepExitedMessage || records.ended["replaced"] != compactSweepRestartedMessage {
 		t.Fatalf("ended %q", records.ended)
 	}
 }

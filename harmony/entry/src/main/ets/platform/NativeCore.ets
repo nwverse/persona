@@ -160,6 +160,8 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectCountsViews(input));
   hooks.coreProjectTokenCount = displayReplay(() => typeof native.coreProjectTokenCount === 'function',
     (input: string): string => native.coreProjectTokenCount(input));
+  hooks.coreProjectToolNames = displayReplay(() => typeof native.coreProjectToolNames === 'function',
+    (input: string): string => native.coreProjectToolNames(input));
   try {
     if (typeof native.coreProjectSort === 'function') {
       hooks.coreProjectSort = (input: string): string => native.coreProjectSort(input);
@@ -382,6 +384,7 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectFileKinds) names.push('coreProjectFileKinds');
   if (hooks.coreProjectCountsViews) names.push('coreProjectCountsViews');
   if (hooks.coreProjectTokenCount) names.push('coreProjectTokenCount');
+  if (hooks.coreProjectToolNames) names.push('coreProjectToolNames');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

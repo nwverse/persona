@@ -32,33 +32,34 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: 31
+      max-parallel: 33
       matrix:
-        # Thirty-one lanes balanced by task time; each runs its share in one Gradle invocation (scripts/ci/android-shards.py).
-        lane: [lint-core-module, lint-feature-chat, lint-feature-settings, lint-feature-other, lint-app, lint-platform, lint-spacepro, build-apk, build-guards, test-feature-chat-shots, test-feature-chat-core, test-feature-settings-shots-1, test-feature-settings-shots-2, test-feature-settings-core, test-feature-assistant-shots, test-feature-assistant-core, test-feature-agents, test-feature-other, test-core-hub, test-core-other, test-modules, test-app-debug-shots, test-app-debug-core, test-app-release-shots, test-app-release-core, test-platform-spacepro, core-alone-test-shots, core-alone-test-core, core-alone-lint, hub-edition-core-only, hub-edition-full]
+        # Thirty-three lanes balanced by task time; each runs its share in one Gradle invocation (scripts/ci/android-shards.py).
+        lane: [lint-core-module, lint-feature-chat, lint-feature-settings, lint-feature-agents, lint-feature-assistant, lint-feature-other, lint-app, lint-platform, lint-spacepro, build-apk, build-guards, test-feature-chat-shots, test-feature-chat-core, test-feature-settings-shots-1, test-feature-settings-shots-2, test-feature-settings-core, test-feature-assistant-shots, test-feature-assistant-core, test-feature-agents, test-feature-other, test-core-hub, test-core-other, test-modules, test-app-debug-shots, test-app-debug-core, test-app-release-shots, test-app-release-core, test-platform-spacepro, core-alone-test-shots, core-alone-test-core, core-alone-lint, hub-edition-core-only, hub-edition-full]
     env:
       # Heavy self-hosted runners (9C/34Gi reserved, 30C/110Gi burst; up to 3 pods per 32C node) need bounded per-pod
       # worker and JVM processor counts so 3 concurrent Android pods do not thrash 32 host cores with 30-thread GC/JIT
       # pools (#52100). Keep Gradle workers at 10, Robolectric test forks at 6 (8 on dedicated heavy single-task
-      # unit-test lanes) with -XX:ActiveProcessorCount=2 (recycling every 80 classes under a 2 GiB heap), an 8-core
-      # Gradle/Kotlin daemon cap (keeping Kotlin JVM IR codegen on its default single-threaded backend because Kotlin
-      # 2.4.21's -Xbackend-threads > 1 has an upstream unsynchronized ArrayList.add race in
+      # unit-test lanes including Shots shards) with -XX:ActiveProcessorCount=2 (recycling every 80 classes under a
+      # 2 GiB heap), an 8-core Gradle/Kotlin daemon cap (keeping Kotlin JVM IR codegen on its default single-threaded
+      # backend because Kotlin 2.4.21's -Xbackend-threads > 1 has an upstream unsynchronized ArrayList.add race in
       # JvmIrCodegenFactory.invokeCodegen$lambda$0 that crashes compilation intermittently, #52374), out-of-process
       # 4g Android Lint workers (runLintInProcess=false so AGP 9.5 honors lint.heapSize and isolates per-component
       # CoreApplicationEnvironment / GC heaps), and parallel UAST source sharding on large lintAnalyzeDebug tasks
       # (6 main / 2 unitTest shards on 217k-LOC lint-spacepro, 4 main / 2 unitTest on lint-feature-settings,
-      # lint-feature-chat, lint-app, core-alone-lint, and lint-platform where only 89-file :platform:phonetools
-      # crosses the 80-file sharding threshold, and 2 main / 2 unitTest on multi-module lint-feature-other plus
-      # 2 main / 1 unitTest on lint-core-module) so core-change cache misses stay under 3 minutes (#52266, #52374, #52459).
+      # lint-feature-chat, lint-feature-agents, lint-feature-assistant, lint-app, core-alone-lint, and lint-platform
+      # where only 89-file :platform:phonetools crosses the 80-file sharding threshold, and 2 main / 2 unitTest on
+      # multi-module lint-feature-other plus 2 main / 1 unitTest on lint-core-module) so core-change cache misses stay
+      # under 3 minutes (#52266, #52374, #52459, #52530).
       ANDROID_CI_MAX_WORKERS: '10'
-      ANDROID_CI_TEST_FORKS: ${{ (matrix.lane == 'test-feature-settings-shots-1' || matrix.lane == 'test-feature-settings-shots-2' || matrix.lane == 'test-feature-settings-core' || matrix.lane == 'test-feature-chat-core' || matrix.lane == 'core-alone-test-core' || matrix.lane == 'test-app-debug-core' || matrix.lane == 'test-app-release-core') && '8' || '6' }}
+      ANDROID_CI_TEST_FORKS: ${{ (matrix.lane == 'test-feature-settings-shots-1' || matrix.lane == 'test-feature-settings-shots-2' || matrix.lane == 'test-feature-settings-core' || matrix.lane == 'test-feature-chat-shots' || matrix.lane == 'test-feature-chat-core' || matrix.lane == 'test-feature-assistant-shots' || matrix.lane == 'core-alone-test-shots' || matrix.lane == 'core-alone-test-core' || matrix.lane == 'test-app-debug-shots' || matrix.lane == 'test-app-debug-core' || matrix.lane == 'test-app-release-shots' || matrix.lane == 'test-app-release-core') && '8' || '6' }}
       ANDROID_CI_TEST_FORK_EVERY: '80'
       ANDROID_CI_TEST_MAX_HEAP: '2048m'
       ANDROID_CI_TEST_JVM_CPUS: '2'
       ANDROID_CI_LINT_IN_PROCESS: 'false'
       ANDROID_CI_LINT_HEAP_SIZE: '4g'
-      ANDROID_CI_LINT_SHARDS: ${{ matrix.lane == 'lint-spacepro' && '6' || ((matrix.lane == 'lint-feature-settings' || matrix.lane == 'lint-feature-chat' || matrix.lane == 'lint-app' || matrix.lane == 'core-alone-lint' || matrix.lane == 'lint-platform') && '4' || ((matrix.lane == 'lint-core-module' || matrix.lane == 'lint-feature-other') && '2' || '1')) }}
-      ANDROID_CI_LINT_TEST_SHARDS: ${{ (matrix.lane == 'lint-spacepro' || matrix.lane == 'lint-feature-settings' || matrix.lane == 'lint-feature-chat' || matrix.lane == 'lint-app' || matrix.lane == 'core-alone-lint' || matrix.lane == 'lint-feature-other') && '2' || '1' }}
+      ANDROID_CI_LINT_SHARDS: ${{ matrix.lane == 'lint-spacepro' && '6' || ((matrix.lane == 'lint-feature-settings' || matrix.lane == 'lint-feature-chat' || matrix.lane == 'lint-feature-agents' || matrix.lane == 'lint-feature-assistant' || matrix.lane == 'lint-app' || matrix.lane == 'core-alone-lint' || matrix.lane == 'lint-platform') && '4' || ((matrix.lane == 'lint-core-module' || matrix.lane == 'lint-feature-other') && '2' || '1')) }}
+      ANDROID_CI_LINT_TEST_SHARDS: ${{ (matrix.lane == 'lint-spacepro' || matrix.lane == 'lint-feature-settings' || matrix.lane == 'lint-feature-chat' || matrix.lane == 'lint-feature-agents' || matrix.lane == 'lint-feature-assistant' || matrix.lane == 'lint-app' || matrix.lane == 'core-alone-lint' || matrix.lane == 'lint-feature-other') && '2' || '1' }}
       ANDROID_CI_GRADLE_JVMARGS: '-Xmx12g -Xss2m -XX:ActiveProcessorCount=8 -Dfile.encoding=UTF-8'
       ANDROID_CI_KOTLIN_JVMARGS: '-Xmx10g -Xss2m -XX:ActiveProcessorCount=8'
       PERSONA_TERMINAL_VT_JOBS: '10'
@@ -371,6 +372,7 @@ jobs:
         with:
           name: android-source-evidence-${{ inputs.commit || github.sha }}-${{ matrix.lane }}
           retention-days: 2
+          compression-level: 1
           if-no-files-found: error
           path: |
             android/build/reports/profile/
@@ -421,17 +423,43 @@ jobs:
           set -euo pipefail
           printf '%s\n' "$REQUESTED_COMMIT" | grep -E '^[0-9a-f]{40}$' > /dev/null
           printf 'commit=%s\n' "$REQUESTED_COMMIT" >> "$GITHUB_OUTPUT"
-      # android_result.py only reads downloaded receipt JSONs and writes result.json (std-lib only),
-      # so a treeless shallow sparse checkout of /scripts/ci/android_result.py avoids checking out ~75k files.
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.commit || github.sha }}
-          fetch-depth: 1
-          filter: tree:0
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /scripts/ci/android_result.py
-          persist-credentials: false
+      # android_result.py only reads downloaded receipt JSONs and writes result.json (std-lib only).
+      # Use a minimal filter-free alternates-aware sparse checkout with --depth=2 when local alternates exist
+      # (so Git negotiates delta packs against the runner's main mirror in ~1-2s instead of downloading a full
+      # depth-1 pack), falling back to --depth=1 --filter=blob:none when alternates are absent (#52530).
+      - id: checkout
+        name: Sparse shallow checkout for exact-source verification
+        env:
+          CI_SERVER_URL: ${{ github.server_url }}
+          CI_REPOSITORY: ${{ github.repository }}
+          CI_SHA: ${{ inputs.commit || github.sha }}
+          CI_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          git init -q .
+          git config --local gc.auto 0
+          git remote add origin "$CI_SERVER_URL/$CI_REPOSITORY"
+          mkdir -p .git/info
+          printf '%s\n' '/scripts/ci/android_result.py' > .git/info/sparse-checkout
+          git config --local core.sparseCheckout true
+          fetch_args=(-c protocol.version=2)
+          if [ -n "${CI_TOKEN:-}" ]; then
+            auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$CI_TOKEN" | base64 | tr -d '\n')"
+            # Ephemeral per-command auth only: never write credentials into .git/config.
+            fetch_args+=(-c "http.${CI_SERVER_URL}/.extraheader=${auth_header}")
+          fi
+          fetch_opts=(--depth=2)
+          if [ ! -s .git/objects/info/alternates ]; then
+            fetch_opts=(--depth=1 --filter=blob:none)
+          fi
+          git "${fetch_args[@]}" fetch --no-tags --prune --no-recurse-submodules \
+            "${fetch_opts[@]}" origin "$CI_SHA"
+          git checkout --force --quiet FETCH_HEAD
+          if [ "$(git rev-parse --verify HEAD)" != "$CI_SHA" ]; then
+            echo "Checkout HEAD mismatch: expected $CI_SHA" >&2
+            exit 1
+          fi
       - name: Download run-bound lane receipts
         uses: actions/download-artifact@v4
         with:

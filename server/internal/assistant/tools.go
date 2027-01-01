@@ -98,6 +98,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 	"github.com/nwverse/persona/server/internal/toolfold"
 	"github.com/nwverse/persona/server/internal/toolschema"
 )
@@ -256,14 +257,15 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 
 // Capture the round before dispatch. The tool runs unlocked and can outlive its turn.
 func (s *Service) runWithBackgroundProgress(ctx context.Context, call ToolCall, run func() (string, error)) (string, error) {
-	if !supervisepure.IsBackgroundProgressTool(call.Name) || !s.isBackgroundCallerOn(ctx, call.MachineID, call.SessionID) {
+	caps := toolcaps.ForTool(call.Name)
+	if caps.BackgroundProgress() == supervisepure.BackgroundNone() || !s.isBackgroundCallerOn(ctx, call.MachineID, call.SessionID) {
 		return run()
 	}
 	ref := s.background.RoundRef()
 	res, err := run()
-	if err == nil && supervisepure.BackgroundToolProgress(call.Name, res) {
+	if err == nil && backgroundToolProgress(call, res) {
 		s.noteBackgroundToolProgress(ctx, ref, call)
-		if call.Name == "interaction_answer" && supervisepure.IsSilentFinishReceipt(res) {
+		if caps.SilentFinishReceipt() && supervisepure.IsSilentFinishReceipt(res) {
 			s.background.Progress(ref, "supervision_finish", "")
 		}
 	}
@@ -285,17 +287,18 @@ func (s *Service) appTool(ctx context.Context, app string, call ToolCall, args j
 func (s *Service) runTool(ctx context.Context, machine, self, name string, args json.RawMessage) (res string, err error) {
 	defer func() { s.tasks.sendFailures.ObserveToolCall(self, name, args, res, err, time.Now()) }()
 	defer func() { res = s.directionIdleReceiptHint(ctx, self, name, args, res, err) }() // #33595 A
-	if slices.Contains(healthToolNames, name) && s.agentCallerSpace(ctx, machine, self) != SpaceHealth {
+	if healthhost.ReservedHealthTool(name) && s.agentCallerSpace(ctx, machine, self) != SpaceHealth {
 		return "", errors.New(name + " is only available in a known Health conversation")
 	}
 	// What is said in a space stays there (docs/assistant/health.md "How directories and memory are isolated"): a space
 	// whose policy says so writes nothing to the knowledge base, nor changes or starts what is imported into it
 	// (kb_history_status only reads).
-	if name == "memory_remember" && !s.knowledge.MemoryRetainConfigured() {
+	if caps := toolcaps.ForTool(name); caps.Knowledge() == toolcaps.KnowledgeRemember() && !s.knowledge.MemoryRetainConfigured() {
 		return "", errors.New("memory writer unavailable")
 	}
 	historyControl := slices.Contains(knowledgeuihost.Tools(s.moduleSwitch), name)
-	if name == "kb_update" || name == "memory_remember" || name == "kb_relations" || historyControl && name != "kb_history_status" {
+	caps := toolcaps.ForTool(name)
+	if toolcaps.NeedsKBWrite(name, historyControl) {
 		if err := s.borrow().KBWrite(ctx, self); err != nil { // a turn that holds a private space's borrow (#29609)
 			return "", err
 		}
@@ -306,14 +309,14 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	// The NoKBWrite guard above still refuses the three writes first.
 	if historyControl {
 		var opening proto.Item
-		if (name == "kb_history_plan" || name == "kb_history_resume") && s.verifiedOwnerRequestTurn(ctx, machine, self, &opening) {
+		if caps.Knowledge() == toolcaps.KnowledgeHistoryReview() && s.verifiedOwnerRequestTurn(ctx, machine, self, &opening) {
 			ctx = context.WithValue(ctx, knowledgeuihost.ReviewTurn{}, knowledgeuihost.NewReviewTurn(machine, self, cmp.Or(opening.ClientMsgID, opening.ID), opening.Seq))
 		}
 		return s.knowledge.HistoryTool(ctx, name, args)
 	}
 	if requestrole.MarksNotOwner(name) { // what a conversation not the owner's asks of these is not the owner's either
 		notOwner, known := s.notOwnerSession(ctx, machine, self)
-		if !known && name != "kb_update" && name != "kb_get" && name != "direction_get" { // These tools enforce non-owner limits themselves.
+		if !known && !caps.NonOwnerSelfEnforced() { // These tools enforce non-owner limits themselves.
 			return "", i18n.Err("assistant-aside.source_unverified")
 		}
 		ctx = requestrole.WithNotOwner(ctx, notOwner || !known)
@@ -401,11 +404,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		space, spaceKnown := s.selfSpace(ctx, self)
 		_, guest, guestErr := s.guestOf(ctx, machine, self)
 		policy := s.trackPolicy(ctx, space)
-		if guest && guestErr == nil && name == "kb_search" {
+		if guest && guestErr == nil && caps.Knowledge() == toolcaps.KnowledgeSearch() {
 			ctx = kbtools.WithGuestMemory(ctx, self)
-		} else if name == "memory_remember" && spaceKnown && space == "" && guestErr == nil && !guest && s.isMain(ctx, self) && s.canReadPersonalMemory(ctx, machine, self) {
+		} else if caps.Knowledge() == toolcaps.KnowledgeRemember() && spaceKnown && space == "" && guestErr == nil && !guest && s.isMain(ctx, self) && s.canReadPersonalMemory(ctx, machine, self) {
 			ctx = kbtools.WithGlobalRuleCheck(ctx, s.rulebooks().ApprovedGlobalRule)
-		} else if (name == "kb_search" || name == "memory_remember") && !guest && guestErr == nil && !s.isMain(ctx, self) && memoryapp.SceneConfigured(s.memoryExtension) && s.isLeader(ctx, self) {
+		} else if (caps.Knowledge() == toolcaps.KnowledgeSearch() || caps.Knowledge() == toolcaps.KnowledgeRemember()) && !guest && guestErr == nil && !s.isMain(ctx, self) && memoryapp.SceneConfigured(s.memoryExtension) && s.isLeader(ctx, self) {
 			project, _ := s.leaderBoundProject(ctx, self)
 			ctx = kbtools.WithMemoryProject(ctx, project)
 		}
@@ -2261,7 +2264,7 @@ func (s *Service) Ask(ctx context.Context, ix proto.Interaction) (proto.Resoluti
 	s.cardAsks.Store(ix.ID, cmp.Or(cardSourceOf(ctx), ownCardSource(ix))) // what its push is counted as (card_layers.go)
 	defer s.cardAsks.Delete(ix.ID)
 	q := &question{ix: ix, answer: make(chan proto.Resolution, 1), sourceFacts: outboundvoice.SourceFactsFromContext(ctx)}
-	if ix.ToolName == "ask_user" && ix.Kind == proto.IxQuestion {
+	if toolcaps.ForQuestion(ix.ToolName).Ask() && ix.Kind == proto.IxQuestion {
 		q.release = make(chan struct{})
 	}
 	s.questions.mu.Lock()
@@ -2317,8 +2320,7 @@ func (s *Service) withdrawWaitingCards(session string) {
 	s.questions.mu.Lock()
 	var mine []*question
 	for _, q := range s.questions.m {
-		tool := q.ix.ToolName
-		if q.ix.SessionID == session && (tool == "ask_user" || tool == "todo_delete") && !q.userSpoke && !q.withdrawn && !q.later {
+		if q.ix.SessionID == session && toolcaps.ForTool(q.ix.ToolName).ReleaseOnUserSpeech() && !q.userSpoke && !q.withdrawn && !q.later {
 			q.userSpoke = true
 			mine = append(mine, q)
 		}
@@ -2431,7 +2433,7 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 	// its turn takes to do so (ask_release.go): the answer goes to the call or is told as a message, never lost between.
 	s.questions.mu.Lock()
 	if !q.later {
-		if q.handLocked(r) && q.ix.ToolName == "ask_user" && !q.withdrawn {
+		if q.handLocked(r) && toolcaps.ForQuestion(q.ix.ToolName).Ask() && !q.withdrawn {
 			status := endStatus(r)
 			if s.askExpiredResolution(q.ix, r) {
 				status = "expired"

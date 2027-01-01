@@ -2,6 +2,7 @@ package cardpolicy
 
 import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // Ledger category ids mirror the root card ledger's six decision kinds plus the
@@ -27,7 +28,7 @@ func GateClass(source string, category int, override assistantwire.PushGateClass
 	if source == "ask_user" || kind == assistantwire.NotifyDecide {
 		return assistantwire.PushGateDecision
 	}
-	if kind == assistantwire.NotifyInput && toolName == "ask_user" {
+	if kind == assistantwire.NotifyInput && toolcaps.ForQuestion(toolName).Ask() {
 		return assistantwire.PushGateDecision
 	}
 	if category == ledgerCatSubscribed || kind == assistantwire.NotifyDone || kind == assistantwire.NotifyHealthWater {

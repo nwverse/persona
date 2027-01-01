@@ -394,7 +394,10 @@ class VoiceMockTests(unittest.TestCase):
             self.assertEqual(ready["avatar"]["state"], "starting")
             token = ready["avatar"]["token"]
             self.assertRegex(token, r"^[0-9a-f]{32}$")
-            ws.until(lambda f: f["type"] == "avatar" and f["state"] == "live")
+            scripted = ws.until(lambda event: event["type"] == "run" and event["state"] == "done")
+            scripted.extend(ws.until(lambda event: event["type"] == "reply" and event["state"] == "end"))
+            if not any(event["type"] == "avatar" and event["state"] == "live" for event in scripted):
+                ws.until(lambda event: event["type"] == "avatar" and event["state"] == "live")
             self.assertEqual(self.status("/api/v1/extensions/voice/avatar/ws?call=" + "0" * 32),
                              (404, {"code": "avatar_not_found", "error": "no call with that avatar token"}))
             # `token` is the hub's own auth, removed before an extension sees the query: never what the socket reads
@@ -402,13 +405,12 @@ class VoiceMockTests(unittest.TestCase):
             video = Socket(self.port, "/api/v1/extensions/voice/avatar/ws?call=" + token)
             self.assertEqual(video.status, 101)
             ws.send({"type": "avatar_view", "on": True})
-            # the first picture is a keyframe (idle, or the voice's first reply at this pace), its parameter sets first
             op, first = video.frame()
             self.assertEqual((op, first[0], first[1] & 1), (2, 0x11, 1))
+            self.assertEqual(struct.unpack(">I", first[2:6])[0], 0, "idle after the scripted replies")
             self.assertEqual((first[14:18], first[18] & 0x1F), (b"\x00\x00\x00\x01", 7), "SPS first")
-            # Start an explicit reply via /mock/voice2?avatar_reply=on rather than racing the paced script's
-            # 0.36s..0.64s handed->quiet window against Media.LEAD (0.30s) on a busy CI runner (#52100).
             self.get("/mock/voice2?avatar_reply=on")
+            ws.until(lambda event: event["type"] == "reply" and event["state"] == "start", timeout=5)
             opus = ws.until_binary(timeout=10)
             self.assertEqual(opus[0], 0x02)
             spoken, opus_pts = struct.unpack(">IQ", opus[1:13])

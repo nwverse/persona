@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 const (
@@ -43,7 +44,7 @@ func formatOwnPendingAskUsers(list []AskLater, machine, session string) string {
 			continue
 		}
 		ix := a.Interaction
-		if ix.ID == "" || ix.Kind != proto.IxQuestion || ix.ToolName != "ask_user" {
+		if ix.ID == "" || ix.Kind != proto.IxQuestion || !toolcaps.ForQuestion(ix.ToolName).Ask() {
 			continue
 		}
 		if ix.MachineID != machine || ix.SessionID != session {
@@ -85,7 +86,7 @@ func Depth(ix proto.Interaction) string {
 	var input struct {
 		Depth string `json:"depth"`
 	}
-	if ix.ToolName != "ask_user" || json.Unmarshal(ix.ToolInput, &input) != nil || assistantwire.ValidateDepth(input.Depth) != nil {
+	if !toolcaps.ForQuestion(ix.ToolName).Ask() || json.Unmarshal(ix.ToolInput, &input) != nil || assistantwire.ValidateDepth(input.Depth) != nil {
 		return ""
 	}
 	return input.Depth

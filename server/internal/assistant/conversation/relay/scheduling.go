@@ -472,6 +472,15 @@ func (b *Ledger) TakeAlerts(ctx context.Context, now time.Time, threshold time.D
 func (b *Ledger) TurnSettling(to string)                    { b.delivery().TurnSettling(to) }
 func (b *Ledger) Woken(ctx context.Context, to string) bool { return b.delivery().Woken(ctx, to) }
 
+// RetryNow is Woken for the owner, who asks for what waits for to: a hold on its setup or its computer, also one that no
+// timer ends, is over, and so is each message's own wait.
+func (b *Ledger) RetryNow(ctx context.Context, to string) bool {
+	return b.delivery().Woken(ctx, to, func() {
+		b.held(&b.st).RetryNow(to)
+		b.clearRetry(to)
+	})
+}
+
 // RestoreAccepted gives the message with id that waits for to the delivery its receiver had accepted before a restart, by
 // receipt, which was made at. present: it waits there. known false: that cannot be read.
 func (b *Ledger) RestoreAccepted(ctx context.Context, to, id string, receipt *supervisequeue.Receipt, at time.Time) (present, known bool) {

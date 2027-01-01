@@ -90,6 +90,10 @@ func filterFromWire(in assistantwire.ExternalPreFilter) (externalbinding.PreFilt
 	if err != nil {
 		return zero, err
 	}
+	tags, err := filterTags(in.Tags)
+	if err != nil {
+		return zero, err
+	}
 	botFilter := externalbinding.BotFilterAllow()
 	if in.ExcludeBots {
 		botFilter = externalbinding.BotFilterExclude()
@@ -98,7 +102,31 @@ func filterFromWire(in assistantwire.ExternalPreFilter) (externalbinding.PreFilt
 	if in.MatchBodyOnly {
 		textScope = externalbinding.TextScopeBodyOnly()
 	}
-	return externalbinding.NewPreFilter(kinds, keywords, mentions, senders).WithOptions(botFilter, textScope), nil
+	return externalbinding.NewPreFilter(kinds, keywords, mentions, senders).WithTags(tags).WithOptions(botFilter, textScope), nil
+}
+
+func filterTags(raw map[string][]string) (externalbinding.FilterTags, error) {
+	var zero externalbinding.FilterTags
+	if len(raw) == 0 {
+		return zero, nil
+	}
+	entries := make([]externalbinding.FilterTag, 0, len(raw))
+	for rawKey, rawValues := range raw {
+		key, err := unpack(externalbinding.ParseFilterTagKey(rawKey))
+		if err != nil {
+			return zero, err
+		}
+		values, err := filterTerms(rawValues, false)
+		if err != nil {
+			return zero, err
+		}
+		tag, err := unpack(externalbinding.NewFilterTag(key, values))
+		if err != nil {
+			return zero, err
+		}
+		entries = append(entries, tag)
+	}
+	return unpack(externalbinding.NewFilterTags(entries))
 }
 
 func filterTerms(raw []string, lower bool) (externalbinding.FilterTerms, error) {
@@ -155,6 +183,20 @@ func (r *termsReader) VisitFilterTerm(term externalbinding.FilterTerm) {
 	r.terms = append(r.terms, term.Wire())
 }
 
+type tagsReader struct{ tags map[string][]string }
+
+func (r *tagsReader) VisitFilterTag(key externalbinding.FilterTagKey, values externalbinding.FilterTerms) {
+	var tr termsReader
+	values.Accept(&tr)
+	if len(tr.terms) == 0 {
+		return
+	}
+	if r.tags == nil {
+		r.tags = map[string][]string{}
+	}
+	r.tags[key.Wire()] = tr.terms
+}
+
 type filterReader struct {
 	filter assistantwire.ExternalPreFilter
 }
@@ -174,6 +216,12 @@ func (r *filterReader) VisitPreFilter(kinds, keywords, mentions, senders externa
 func (r *filterReader) VisitPreFilterOptions(botFilter externalbinding.BotFilter, textScope externalbinding.TextScope) {
 	r.filter.ExcludeBots = botFilter.Wire() == "exclude_bots"
 	r.filter.MatchBodyOnly = textScope.Wire() == "body_only"
+}
+
+func (r *filterReader) VisitPreFilterTags(tags externalbinding.FilterTags) {
+	var tr tagsReader
+	tags.Accept(&tr)
+	r.filter.Tags = tr.tags
 }
 
 func filterWire(f externalbinding.PreFilter) assistantwire.ExternalPreFilter {

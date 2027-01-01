@@ -12,14 +12,17 @@ import (
 	"time"
 )
 
-// macOS preview video encoder probe. Fixed executable paths are tried in order and each candidate must pass an
-// encoder-list check plus a short bounded self-test through the exact runtime argv: hardware h264_videotoolbox,
-// then software libx264, then the CDP fallback. The answer is cached by the ffmpeg file like the screen x264 probe
-// in screenx264.go; a failed probe is retried only after rtcDarwinProbeRetry.
+// macOS preview video encoder probe. Fixed executable paths are tried in order, matching the screen x264 paths in
+// screenx264.go and docs/operations/persona-link-install.md. Every existing binary is considered in order: when the
+// first existing ffmpeg has no usable H.264 encoder the probe falls through to the next fixed path, and only then
+// falls back to CDP. Each candidate must pass an encoder-list check plus a short bounded self-test through the exact
+// runtime argv: hardware h264_videotoolbox, then software libx264. The answer is cached by the fixed files like the
+// screen x264 probe; a failed probe is retried only after rtcDarwinProbeRetry.
 
 var (
-	// rtcDarwinFFmpegPaths are the fixed ffmpeg locations checked in order. Never searched on PATH.
-	rtcDarwinFFmpegPaths = []string{"/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg", "/bin/ffmpeg"}
+	// rtcDarwinFFmpegPaths are the fixed ffmpeg locations checked in order. Never searched on PATH. The first three
+	// match screenFFmpegPaths: Homebrew on Apple silicon and on Intel, then MacPorts.
+	rtcDarwinFFmpegPaths = []string{"/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/local/bin/ffmpeg", "/usr/bin/ffmpeg", "/bin/ffmpeg"}
 
 	rtcDarwinProbeWait  = 5 * time.Second
 	rtcDarwinProbeRetry = time.Minute
@@ -51,7 +54,7 @@ func selectRTCVideoEncoder(ctx context.Context, cfg rtcVideoConfig) rtcVideoEnco
 }
 
 func (p *rtcDarwinEncoderProbe) selectEncoder(ctx context.Context, cfg rtcVideoConfig) rtcVideoEncoderSelection {
-	path, key := p.candidateKey()
+	candidates, key := p.candidates()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := rtcDarwinProbeNow()
@@ -62,19 +65,29 @@ func (p *rtcDarwinEncoderProbe) selectEncoder(ctx context.Context, cfg rtcVideoC
 	p.have = true
 	p.key = key
 	p.kind, p.ffmpegPath, p.failedAt = rtcVideoEncoderCDP, "", time.Time{}
-	if path == "" {
+	if len(candidates) == 0 {
 		return p.selectionFor(cfg)
 	}
-	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rtcDarwinProbeWait)
-	kind, why := p.probe(probeCtx, path)
-	cancel()
-	if kind == rtcVideoEncoderCDP {
-		p.failedAt = rtcDarwinProbeNow()
-		log.Printf("preview rtc video: %s has no usable H.264 encoder (%s)", path, why)
-		return p.selectionFor(cfg)
+	var reasons []string
+	for _, candidate := range candidates {
+		if ctx.Err() != nil {
+			reasons = append(reasons, ctx.Err().Error())
+			break
+		}
+		// Each candidate gets its own bounded deadline so a hanging binary cannot keep the probe from falling
+		// through to the next fixed path.
+		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rtcDarwinProbeWait)
+		kind, why := p.probe(probeCtx, candidate.path)
+		cancel()
+		if kind != rtcVideoEncoderCDP {
+			p.kind, p.ffmpegPath = kind, candidate.path
+			log.Printf("preview rtc video: using %s encoder from %s", kind, candidate.path)
+			return p.selectionFor(cfg)
+		}
+		reasons = append(reasons, fmt.Sprintf("%s: %s", candidate.path, why))
 	}
-	p.kind, p.ffmpegPath = kind, path
-	log.Printf("preview rtc video: using %s encoder from %s", kind, path)
+	p.failedAt = rtcDarwinProbeNow()
+	log.Printf("preview rtc video: no fixed ffmpeg path has a usable H.264 encoder (%s)", strings.Join(reasons, "; "))
 	return p.selectionFor(cfg)
 }
 
@@ -91,17 +104,28 @@ func (p *rtcDarwinEncoderProbe) selectionFor(cfg rtcVideoConfig) rtcVideoEncoder
 	}
 }
 
-// candidateKey is the first executable ffmpeg at the fixed paths and the cache key of its file and mtime; both are
-// empty when no executable ffmpeg exists.
-func (p *rtcDarwinEncoderProbe) candidateKey() (path, key string) {
+// rtcDarwinProbeCandidate is one existing executable ffmpeg at the fixed paths with its file identity.
+type rtcDarwinProbeCandidate struct {
+	path string
+	key  string
+}
+
+// candidates returns every executable ffmpeg at the fixed paths in order, together with a cache key covering all of
+// them, so a change to any candidate (a brew upgrade, or a newly installed fallback) invalidates the cached answer.
+// Both are empty when no executable ffmpeg exists.
+func (p *rtcDarwinEncoderProbe) candidates() ([]rtcDarwinProbeCandidate, string) {
+	var list []rtcDarwinProbeCandidate
+	var keys []string
 	for _, candidate := range rtcDarwinFFmpegPaths {
 		st, err := os.Stat(candidate)
 		if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0o111 == 0 {
 			continue
 		}
-		return candidate, fmt.Sprintf("%s|%d|%d", candidate, st.Size(), st.ModTime().UnixNano())
+		key := fmt.Sprintf("%s|%d|%d", candidate, st.Size(), st.ModTime().UnixNano())
+		list = append(list, rtcDarwinProbeCandidate{path: candidate, key: key})
+		keys = append(keys, key)
 	}
-	return "", ""
+	return list, strings.Join(keys, "\n")
 }
 
 // probe selects the first usable encoder in the fixed order VideoToolbox, libx264, and otherwise CDP with a reason.
