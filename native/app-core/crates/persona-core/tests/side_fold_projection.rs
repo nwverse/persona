@@ -12,9 +12,13 @@ fn run(input: &Value) -> Value {
 }
 
 fn matrix(input: Value) -> Value {
+    probe("side-fold-input", input)
+}
+
+fn probe(label: &str, input: Value) -> Value {
     // Feed these exact requests to the real manager and Web reader without exposing any answers.
     if std::env::var_os("PERSONA_SIDE_FOLD_TRACE").is_some() {
-        println!("side-fold-input: {input}");
+        println!("{label}: {input}");
     }
     run(&input)
 }
@@ -353,6 +357,43 @@ fn orphan_subagents_are_not_roots_but_their_requests_stay_reachable() {
                 p["archived"] = json!(true);
                 let got = matrix(json!({"sessions":[s,p],"interactions":[card("kid")],"paged":paged}));
                 assert_eq!(got, json!({"fold":{},"rows":[],"cards":[route("kid","kid","kid")]}));
+            }
+        }
+    }
+}
+
+#[test]
+fn roots_hide_metadata_only_delegates_without_inventing_a_fold() {
+    for source in [
+        json!({"agent":"codex"}),
+        json!({"source_kind":"codex_rollout"}),
+        json!({"agent":"other"}),
+    ] {
+        for (field, value, ancestry) in [
+            ("parent_thread_id", "thread", true),
+            ("parent_session_id", "missing", true),
+            ("root_session_id", "missing", true),
+            ("root_session_id", "delegate", false),
+            ("asking_parent_session_id", "missing", false),
+            ("parent_thread_id", "", false),
+        ] {
+            for paged in [false, true] {
+                let mut delegate = row("delegate", "needs_you");
+                delegate
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(source.as_object().unwrap().clone());
+                delegate[field] = json!(value);
+                let input = json!({"sessions":[row("visible", "idle"),delegate],"paged":paged,"interactions":[card("delegate")]});
+                let mut rows = vec![json!({"id":"m/visible","state":"idle"})];
+                if !ancestry || source["agent"] == "other" {
+                    rows.push(json!({"id":"m/delegate","state":"needs_you"}));
+                }
+                assert_eq!(
+                    probe("side-fold-roots", input.clone()),
+                    json!({"fold":{},"rows":rows,"cards":[route("delegate","delegate","delegate")]}),
+                    "{input}"
+                );
             }
         }
     }

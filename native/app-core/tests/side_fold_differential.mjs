@@ -33,7 +33,12 @@ function inputs() {
   assert.equal(panes.length, 2 * 2 * 3);
   assert.equal(matrix.length, original + pairs.length + panes.length);
   assert.equal(new Set(matrix.map(row => JSON.stringify(row))).size, matrix.length);
-  return [...doc.cases.map(c => c.input), ...matrix];
+  const inventory = [...doc.cases.map(c => c.input), ...matrix];
+  const metadata = [...trace.matchAll(/side-fold-roots: (.+)$/gm)].map(m => JSON.parse(m[1]));
+  assert.equal(metadata.length, 3 * 6 * 2);
+  const requests = [...inventory, ...metadata];
+  assert.equal(new Set(requests.map(row => JSON.stringify(row))).size, requests.length);
+  return { requests, inventoryCount: inventory.length };
 }
 
 function manager(requests) {
@@ -57,7 +62,7 @@ function manager(requests) {
 }
 
 test('side-fold: Rust matches Go and Web on the unchanged corpus and every bounded input', async t => {
-  const requests = inputs();
+  const { requests, inventoryCount } = inputs();
   const go = manager(requests);
   assert.equal(go.length, requests.length);
   const server = await createServer({ root: web, configFile: false, logLevel: 'error',
@@ -72,12 +77,20 @@ test('side-fold: Rust matches Go and Web on the unchanged corpus and every bound
   const host = startCore();
   t.after(() => host.kill());
   const key = s => `${s.machine_id}/${s.session_id}`;
+  const shown = sessions => foldRows(sessions).map(s => ({ id: key(s), state: activityOf(s) }));
+  let metadataOnly = 0;
   for (const [i, input] of requests.entries()) {
     const actual = await host.projection('side_fold', input);
-    const { sent, ...reference } = go[i];
+    const { sent, roots, ...reference } = go[i];
     assert.deepEqual(actual, reference, `manager mismatch at ${i}: ${JSON.stringify(input)}`);
-    // Use the rows the hub sends, before its roots filter. Web independently picks roots and state.
-    const rows = foldRows(sent).map(s => ({ id: key(s), state: activityOf(s) }));
+    // Keep the full-inventory check for every original input. Old metadata-only delegates lack
+    // Web's explicit bit: pin the unfiltered reader too, then check the actual roots=1 page.
+    const inventory = shown(sent);
+    if (i >= inventoryCount) {
+      assert.deepEqual(inventory, [{ id: 'm/visible', state: 'idle' }, { id: 'm/delegate', state: 'needs_you' }]);
+      if (roots.length === 1) metadataOnly++;
+    }
+    const rows = i < inventoryCount ? inventory : shown(roots);
     const bySession = new Map(sent.map(s => [key(s), s]));
     const cards = input.interactions.map(ix => {
       const s = bySession.get(key(ix));
@@ -88,6 +101,8 @@ test('side-fold: Rust matches Go and Web on the unchanged corpus and every bound
     });
     assert.deepEqual({ rows, cards }, { rows: actual.rows, cards: actual.cards }, `Web mismatch at ${i}: ${JSON.stringify(input)}`);
   }
+  assert.equal(metadataOnly, 12, 'only legacy delegates without the explicit flag differ on an unfiltered Web inventory');
   await host.end();
-  t.diagnostic(`${requests.length} snapshots matched: 15 fixtures + ${requests.length - 15} bounded cases`);
+  t.diagnostic(`${inventoryCount} snapshots matched: 15 fixtures + ${inventoryCount - 15} bounded cases`);
+  t.diagnostic(`${requests.length - inventoryCount} metadata probes matched Go and Web roots pages; ${metadataOnly} raw-inventory differences pinned`);
 });

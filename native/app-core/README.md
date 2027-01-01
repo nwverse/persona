@@ -496,7 +496,8 @@ On a complete inventory, child links take priority over side links, and a side c
 The manager's `sidePair` admits only same-kind links: an Agent under an Agent or an Assistant side chat under an
 Assistant conversation. `tabSeat` excludes every Assistant row, even if its side parent is missing. Explicit child
 links are independent. The hub keeps archived Assistant rows but omits archived Agents. An orphan subagent has no
-root row of its own; its cards remain reachable.
+root row of its own; its cards remain reachable. Like the hub index, this includes Codex delegates identified only
+by a parent thread, parent session or different root ID. A private thread ID never creates a fold edge.
 Walk down from the roots, carrying the nearest side and counting each descendant's **own** state once. This leaves
 cycles and paths into them untouched without recursion. On a page, use the supplied placements and `children`
 without inferring edges or producing a new fold. Cards can carry their own placement when their session is off-page.
@@ -515,8 +516,11 @@ PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" node --test te
 The [differential test](tests/side_fold_differential.mjs) takes requests without answers from `PERSONA_SIDE_FOLD_TRACE`.
 A temporary Go test overlay calls `foldInventory` and `withTask` for full snapshots, or `FileCards` on already
 decorated pages. It checks membership with `PlanIndexPass` and the hub's `roots` filter, and state with `FoldedState`.
-Web gets Go's sent rows before the roots filter and reads them with `foldRows`, `activityOf`, `requestHome` and
-`cardChat`. The Rust suite alone needs neither Go nor Web.
+Web reads the manager's complete inventory with `foldRows`, `activityOf`, `requestHome` and `cardChat` for the
+15 fixtures and 5,731 bounded inputs. A separate 36-case probe covers legacy delegation metadata. Here the hub
+recognizes 12 orphans without an explicit `is_subagent` bit. Web's local `foldRows` on the raw inventory keeps
+those rows; the test pins that difference and also checks Web on the hub's actual roots, which agree with Rust.
+The Rust suite alone needs neither Go nor Web.
 
 Call off the UI thread. On rejection `persona_core_project_side_fold` returns an empty owned buffer,
 `NativeBridge.projectSideFold` an empty string and `coreProjectSideFold` an error. Both native exports are absent

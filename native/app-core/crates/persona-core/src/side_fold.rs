@@ -183,21 +183,26 @@ fn present(id: &Option<SessionID>) -> Option<&SessionID> {
 }
 
 impl Session {
-    fn child(&self) -> bool {
-        self.is_subagent
-            || present(&self.parent_session_id).is_some()
-            || present(&self.asking_parent_session_id).is_some()
+    fn has_public_ancestry(&self) -> bool {
+        present(&self.parent_session_id).is_some()
             || present(&self.root_session_id).is_some_and(|id| *id != self.key.session_id)
     }
 
-    // Session.IsChild and IsAgentIntroduced answer different questions: a provider's private
-    // thread link can identify an introduced pane, but cannot name a public parent session.
+    fn child(&self) -> bool {
+        self.is_subagent || self.has_public_ancestry() || present(&self.asking_parent_session_id).is_some()
+    }
+
+    // Match the hub's indexed Subagent bit. A private thread ID can establish delegation but
+    // cannot name a public fold parent. An asking-parent link alone is not delegation.
+    fn subagent(&self) -> bool {
+        self.is_subagent
+            || (self.agent.as_deref() == Some("codex")
+                || self.source_kind.as_ref().is_some_and(|s| s.starts_with("codex_")))
+                && (self.has_public_ancestry() || self.parent_thread_id.as_ref().is_some_and(|id| !id.is_empty()))
+    }
+
     fn introduced_pane(&self) -> bool {
-        self.agent_introduced
-            || self.subagent_origin.as_ref().is_some_and(|s| !s.is_empty())
-            || self.parent_thread_id.as_ref().is_some_and(|id| !id.is_empty())
-                && (self.agent.as_deref() == Some("codex")
-                    || self.source_kind.as_ref().is_some_and(|s| s.starts_with("codex_")))
+        self.agent_introduced || self.subagent_origin.as_ref().is_some_and(|s| !s.is_empty()) || self.subagent()
     }
 
     fn listed(&self) -> bool {
@@ -353,7 +358,7 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
                     .is_some_and(|&p| sessions[p].listed())
         });
         // Modern roots lists keep a subagent's pending card reachable, never a second root row.
-        if s.listed() && !s.is_subagent && !folded {
+        if s.listed() && !s.subagent() && !folded {
             let state = f.children.map_or(s.state, |c| c.state(s.state, s.awaits_reply));
             out.rows.push(Row { id: id.clone(), state });
         }

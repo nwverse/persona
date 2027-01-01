@@ -66,8 +66,10 @@ func TestSideFoldNativeReference(t *testing.T) {
 			Rows  []map[string]string               `json:"rows"`
 			Cards []map[string]string               `json:"cards"`
 			Sent  []proto.Session                   `json:"sent"`
+			Roots []proto.Session                   `json:"roots"`
 		}
 		result.Sent = []proto.Session{}
+		result.Roots = []proto.Session{}
 		result.Fold = make(map[string]proto.SessionHierarchy)
 		result.Rows = []map[string]string{}
 		result.Cards = []map[string]string{}
@@ -84,6 +86,7 @@ func TestSideFoldNativeReference(t *testing.T) {
 				}
 			}
 			if visible[id] {
+				result.Roots = append(result.Roots, r)
 				result.Rows = append(result.Rows, map[string]string{"id": id, "state": r.FoldedState()})
 			}
 		}
