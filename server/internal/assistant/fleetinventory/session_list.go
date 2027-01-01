@@ -60,6 +60,7 @@ type PriorTurn struct {
 	lastText                      string
 	updatedAt                     time.Time
 	capacityTurn                  models.SessionTurnOutcome
+	turnError                     string
 
 	workingBeforeUnknown, reconnectedBeforeUnknown, lateRecovery bool
 	launcher, lastNonPlanMode                                    string
@@ -128,6 +129,9 @@ func (p PriorTurn) LastObservation() (status string, rev int64, lastText string,
 	return p.status, p.rev, p.lastText, p.updatedAt
 }
 
+// TurnErrorChanged reports whether sess rests with another turn error than the row did.
+func (p PriorTurn) TurnErrorChanged(sess *proto.Session) bool { return p.turnError != sess.TurnError }
+
 // TurnContext returns the loop, goal-turn, wake and a2a-idle facts.
 func (p PriorTurn) TurnContext() (nativeLoop, goalTurn, wokeByTask, a2aIdle bool) {
 	return p.nativeLoop, p.goalTurn, p.wokeByTask, p.a2aIdle
@@ -181,6 +185,7 @@ func Observe(machine string, rows []proto.Session, conn time.Time, unsure []prot
 			capacityTurn:    models.SessionTurnOutcomeOf(sess),
 			lastText:        sess.LastText,
 			updatedAt:       sess.UpdatedAt,
+			turnError:       sess.TurnError,
 			launcher:        sess.Launcher,
 			lastNonPlanMode: lastNonPlan,
 			readOnly:        ro,
