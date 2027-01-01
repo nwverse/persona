@@ -28,13 +28,21 @@ function usageDays(dates: readonly string[] = [...BASE_DATES, "2026-12-05"]): Us
 }
 
 function withTZ<T>(zone: string, fn: () => T): T {
+  const hadTZ = Object.prototype.hasOwnProperty.call(process.env, "TZ");
   const saved = process.env.TZ;
+  const initialZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   process.env.TZ = zone;
   try {
     return fn();
   } finally {
-    if (saved === undefined) delete process.env.TZ;
-    else process.env.TZ = saved;
+    if (!hadTZ || saved === undefined) {
+      delete process.env.TZ;
+      if (initialZone && Intl.DateTimeFormat().resolvedOptions().timeZone !== initialZone) {
+        process.env.TZ = initialZone;
+      }
+    } else {
+      process.env.TZ = saved;
+    }
   }
 }
 

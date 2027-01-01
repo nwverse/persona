@@ -27,7 +27,7 @@ export interface TokenWeekParts {
 export interface TokenWeekBucket {
   /** The bucket's day as a local `YYYY-MM-DD` (the browser zone, `toLocaleDateString("sv")`). */
   date: string;
-  /** The bucket's moment (noon-free midnight local), for weekday formatting. */
+  /** The bucket's local midnight (first valid moment on a midnight-skip day, or next day's midnight if the calendar day was skipped), for weekday formatting. */
   at: Date;
   /** The chart's axis/tooltip label: compact `MM/DD`, timezone-neutral from the day key. */
   label: string;
