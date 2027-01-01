@@ -695,7 +695,8 @@ func TestAudioBridgeDayFirstChunk(t *testing.T) {
 	}
 	client := h.client(t, h.token)
 	pcm := audioBridgePCM(0, 20)
-	if _, err := client.PutRangeDayFirstChunk(t.Context(), id, 0, pcm); err != nil {
+	firstState, err := client.PutRangeDayFirstChunk(t.Context(), id, 0, pcm)
+	if err != nil {
 		t.Fatalf("PutRangeDayFirstChunk: %v", err)
 	}
 	deadlinePath := filepath.Join(h.st.Path(kb.KindRecording, id), "attachments", "audio", recordingwire.DayAudioDeadlineFile)
@@ -710,9 +711,16 @@ func TestAudioBridgeDayFirstChunk(t *testing.T) {
 	if left := time.Until(due); left < 35*time.Hour+50*time.Minute || left > 36*time.Hour {
 		t.Fatalf("deadline window = %v, want about 36h", left)
 	}
+	if !firstState.AudioUntil().Equal(due) {
+		t.Fatalf("PUT state audio_until = %s, want %s", firstState.AudioUntil(), due)
+	}
 	// A later append with the same option must not move the deadline.
-	if _, err := client.AppendDayFirstChunk(t.Context(), id, 20, audioBridgePCM(20, 10)); err != nil {
+	secondState, err := client.AppendDayFirstChunk(t.Context(), id, 20, audioBridgePCM(20, 10))
+	if err != nil {
 		t.Fatalf("AppendDayFirstChunk: %v", err)
+	}
+	if !secondState.AudioUntil().Equal(due) {
+		t.Fatalf("append state audio_until = %s, want unchanged %s", secondState.AudioUntil(), due)
 	}
 	second, err := os.ReadFile(deadlinePath)
 	if err != nil {
