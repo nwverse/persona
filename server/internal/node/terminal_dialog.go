@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/inputbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
@@ -59,14 +58,22 @@ func (n *Node) dialogKeys(ctx context.Context, id, rev, option string) (d *scree
 
 // dialogIn is the dialog on pane's screen, nil when there is none; one too long to read refuses an answer.
 func (n *Node) dialogIn(ctx context.Context, pane string) (*screen.Dialog, error) {
-	text, err := n.dialogScreen(ctx, pane)
+	text, err := n.DialogScreen(ctx, pane)
 	if errors.Is(err, errDialogCut) {
 		return nil, sessionexec.Refusal(termflow.NotDelivered, dialogCutMessage, nil)
 	}
 	if err != nil {
 		return nil, err
 	}
-	return screen.ParseDialog(text), nil
+	dialog := screen.ParseDialog(text)
+	if dialog != nil && strings.Contains(text, "• Queued follow-up inputs") && screen.ReadCodex(text).View == screen.CodexAsyncPane {
+		editor := dialog.Options[len(dialog.Options)-1]
+		if editor.Label != "Other" || editor.Detail != "" {
+			draft := strings.TrimSpace(editor.Label + "\n" + editor.Detail)
+			return nil, sessionexec.Refusal(screen.InputDraft, termflow.DraftMessage(draft), nil)
+		}
+	}
+	return dialog, nil
 }
 
 // answerable is d, read from pane, when it is the dialog with revision rev and may be answered; else the refusal. The
@@ -75,7 +82,7 @@ func (n *Node) answerable(id, pane, rev string, d *screen.Dialog) (*screen.Dialo
 	if !sameDialog(d, rev) {
 		return nil, n.promptChanged(id, pane, rev, d)
 	}
-	if n.activeAskTable().Replaced(id, d) {
+	if n.flow.Asks().Replaced(id, d) {
 		n.logf("session %s: its hook waits on another question than dialog %s, which its screen shows", id, rev)
 		return nil, n.promptChanged(id, pane, rev, nil)
 	}
@@ -121,13 +128,13 @@ func (n *Node) dialogMulti(ctx context.Context, id, rev string, want []string, t
 func (n *Node) dialogPorts(id string) claude.DialogPorts {
 	return claude.DialogPorts{SendKeys: n.paneIO().SendKeys, SendText: n.paneIO().SendText,
 		Read: func(ctx context.Context, pane string) (*screen.Dialog, error) {
-			text, err := n.dialogScreen(ctx, pane)
+			text, err := n.DialogScreen(ctx, pane)
 			if err != nil {
 				n.logf("session %s: reading pane %s for its dialog: %v", id, pane, err)
 				return nil, err
 			}
 			d := screen.ParseDialog(text)
-			if n.activeAskTable().Replaced(id, d) {
+			if n.flow.Asks().Replaced(id, d) {
 				return nil, nil
 			}
 			return d, nil
@@ -219,18 +226,6 @@ func failure(code, message string, data map[string]any) error {
 		e.Data, _ = json.Marshal(data)
 	}
 	return e
-}
-
-// hostFailure is the failure code (terminal_open_failed, tab_close_failed…) of something the engine would not do, err
-// its words, which the hub's words name (data detail, #17057). It still matches what err matches (errors.Is, As), and
-// a coded refusal err already is stays as it is: it says more.
-func hostFailure(ctx context.Context, code string, err error) error {
-	var re *rpc.Error
-	if errors.As(err, &re) && re.Code != "" {
-		return err
-	}
-	return host.Mark(failure(code, i18n.T(i18n.From(ctx), "rpc-errors."+code, i18n.Args{"detail": err.Error()}),
-		map[string]any{"detail": err.Error()}), err)
 }
 
 // paneReady is the generic CLI readiness check; the CLI types override it.

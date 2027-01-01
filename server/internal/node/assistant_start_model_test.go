@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -36,9 +37,9 @@ sleep 30
 			for _, k := range append([]string{"CLAUDE_CONFIG_DIR"}, nodeassistant.ClaudeModelVars()...) {
 				t.Setenv(k, "")
 			}
-			managed, managedDirs := claudeManagedSettings, claudeManagedSettingsDirs
-			claudeManagedSettings, claudeManagedSettingsDirs = nil, nil
-			t.Cleanup(func() { claudeManagedSettings, claudeManagedSettingsDirs = managed, managedDirs })
+			managed, managedDirs := secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs
+			secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs = nil, nil
+			t.Cleanup(func() { secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs = managed, managedDirs })
 
 			n := codexTestNode(t)
 			n.home = os.Getenv("HOME")

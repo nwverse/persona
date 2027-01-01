@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // This file is the asking conversation's side of #18759, as pure decisions over values the root reads: which question
@@ -181,7 +182,7 @@ func ExpiredResolution(ix proto.Interaction, r proto.Resolution, fleetOn bool, n
 // interaction's history says ("expired", "resolved", "dismissed", "cancelled": fleet_ix_own.go), "" when it says
 // nothing yet; with no history, its time being up says it.
 func QuestionExpired(ix proto.Interaction, outcome string, now time.Time) bool {
-	if ix.ToolName != "ask_user" {
+	if !toolcaps.ForQuestion(ix.ToolName).Ask() {
 		return false
 	}
 	switch outcome {

@@ -58,6 +58,8 @@
   "relay_scope_held": "Messages to “{conversation}” are held because launcher “{launcher}” can’t be used on its computer. Allow that computer for the provider in Model configuration, check the provider’s key, or choose another launcher for this conversation.",
   "relay_pick_held_title": "Messages paused: this conversation can’t run as it is set up",
   "relay_pick_held": "Messages to “{conversation}” are held because it can’t run as it is set up. Choose another launcher, model or permission mode for this conversation, and they are delivered.",
+  "relay_codex_home_held_title": "Messages paused: Codex launcher uses a different home",
+  "relay_codex_home_held": "Messages to “{conversation}” are paused because the selected Codex launcher uses a different Codex home than this conversation. Restore its original launcher or start a fresh segment to resume delivery.",
   "relay_passing_held_title": "Messages have been waiting for an hour",
   "relay_passing_held": "Messages to “{conversation}” haven’t been accepted for an hour. Persona keeps trying and gives a message up after 24 hours. Open the conversation to see what it is doing.",
   "relay_expired": "A message to this conversation was not accepted for 24 hours, so Persona gave it up. Open the conversation to see what is wrong. Other conversations on that computer whose messages end around the same time get no notice of their own.",

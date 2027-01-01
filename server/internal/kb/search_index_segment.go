@@ -641,6 +641,91 @@ func (s *indexSeg) candidatesAny(clauses []gramClause) (bitset, error) {
 	return union, nil
 }
 
+func gramClausesEqual(a, b []gramClause) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].lo != b[i].lo || a[i].hi != b[i].hi || !slices.Equal(a[i].all, b[i].all) {
+			return false
+		}
+	}
+	return true
+}
+
+// candidatesStages computes per-stage candidate bitsets in a single segment file open,
+// reusing identical stage predicates (for example when fallbackNone and fallbackProximity
+// share the same term slice) so repeated terms are read from disk at most once.
+func (s *indexSeg) candidatesStages(stages []stageFilterClause) ([]bitset, bitset, error) {
+	f, err := s.open()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	stageCands := make([]bitset, len(stages))
+	union := newBitset(len(s.docs))
+	for i, st := range stages {
+		var cur bitset
+		if len(st.aliasGroups) == 0 {
+			for j := range i {
+				prev := stages[j]
+				if len(prev.aliasGroups) == 0 && prev.any == st.any && gramClausesEqual(prev.clauses, st.clauses) {
+					cur = stageCands[j]
+					break
+				}
+			}
+		}
+		if cur == nil {
+			switch {
+			case len(st.aliasGroups) > 0:
+				cur = newBitset(len(s.docs))
+				cur.fill(len(s.docs))
+				for _, grp := range st.aliasGroups {
+					gset := newBitset(len(s.docs))
+					for _, alt := range grp {
+						one, err := s.candidatesIn(f, alt)
+						if err != nil {
+							return nil, nil, err
+						}
+						for w := range gset {
+							gset[w] |= one[w]
+						}
+					}
+					anySet := uint64(0)
+					for w := range cur {
+						cur[w] &= gset[w]
+						anySet |= cur[w]
+					}
+					if anySet == 0 {
+						break
+					}
+				}
+			case st.any:
+				cur = newBitset(len(s.docs))
+				for _, c := range st.clauses {
+					one, err := s.candidatesIn(f, []gramClause{c})
+					if err != nil {
+						return nil, nil, err
+					}
+					for w := range cur {
+						cur[w] |= one[w]
+					}
+				}
+			default:
+				cur, err = s.candidatesIn(f, st.clauses)
+				if err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+		stageCands[i] = cur
+		for w := range union {
+			union[w] |= cur[w]
+		}
+	}
+	return stageCands, union, nil
+}
+
 // candidatesIn is candidates read from f, the segment's file.
 func (s *indexSeg) candidatesIn(f io.ReaderAt, clauses []gramClause) (bitset, error) {
 	var err error

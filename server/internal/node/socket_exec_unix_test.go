@@ -82,7 +82,7 @@ func TestSocketExecChild(t *testing.T) {
 			case "runtime":
 				serveQueued(t, rt.ln, count, nil, func(c net.Conn) { rh.serve(t.Context(), c) })
 			case "attach":
-				serveQueued(t, tr.sockets.binding(tr.config.AttachPath).ln, count, isQueuedAttachClient, func(c net.Conn) {
+				serveQueued(t, tr.sockets.Binding(tr.config.AttachPath).ln, count, isQueuedAttachClient, func(c net.Conn) {
 					_, _ = fmt.Fprintln(c, version)
 				})
 			default:

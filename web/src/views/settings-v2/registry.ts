@@ -135,8 +135,10 @@ export const V2_EXTRA_SEARCH: readonly {
 export interface SearchV2Options {
   /** Maximum number of setting items to return (default 40; pass Infinity to return all matches). */
   limit?: number;
-  /** Hub feature flags used to filter capability-gated rows (`terminal-mode`, `sidebar-*`, `put-in-terminal`). */
+  /** Hub feature flags used to filter capability-gated rows (`terminal-mode`, `sidebar-*`, `put-in-terminal`, `changelog-auto-popup`). */
   hubFeatures?: readonly string[] | null;
+  /** Whether the current browser session is read-only (hides write-only hub settings such as `changelog-auto-popup`). */
+  readOnlySession?: boolean;
   /** Assistant manager ID used for manager-scoped Interface Layout module availability checks. */
   manager?: string;
   /** Optional override for Interface Layout entry availability gating (defaults to `isWorkbenchEntryAvailable`). */
@@ -217,6 +219,7 @@ export function searchV2Settings(
     features,
     hasDirectionDecisionsWait,
     hubFeatures: options?.hubFeatures,
+    readOnlySession: options?.readOnlySession,
   });
   for (const g of candidates) {
     const url = new URL(`/settings?tab=${encodeURIComponent(g.tab)}${g.anchor ? `#${encodeURIComponent(g.anchor)}` : ""}`, "https://example.invalid");

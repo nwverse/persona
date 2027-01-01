@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // newUnixTestServer serves handler over a real Unix socket and returns a
@@ -51,6 +52,35 @@ func TestNewAndFromEnv(t *testing.T) {
 	}
 	if c.socketPath != "/tmp/from-env.sock" || c.token != "env-token" {
 		t.Fatalf("FromEnv = %q %q", c.socketPath, c.token)
+	}
+}
+
+func TestStateAudioUntilIsOptionalAndTolerant(t *testing.T) {
+	want := time.Date(2027, 1, 17, 10, 0, 0, 123000000, time.UTC)
+	tests := []struct {
+		name string
+		raw  string
+		want time.Time
+	}{
+		{name: "present", raw: `{"spans":[[0,2]],"audio_until":"2027-01-17T10:00:00.123Z"}`, want: want},
+		{name: "absent", raw: `{"spans":[[0,2]]}`},
+		{name: "null", raw: `{"spans":[[0,2]],"audio_until":null}`},
+		{name: "wrong shape", raw: `{"spans":[[0,2]],"audio_until":123}`},
+		{name: "malformed time", raw: `{"spans":[[0,2]],"audio_until":"not-a-time"}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var st State
+			if err := json.Unmarshal([]byte(tc.raw), &st); err != nil {
+				t.Fatalf("decode must preserve held coverage: %v", err)
+			}
+			if len(st.Spans()) != 1 || st.Spans()[0] != [2]int64{0, 2} {
+				t.Fatalf("spans = %v", st.Spans())
+			}
+			if !st.AudioUntil().Equal(tc.want) {
+				t.Fatalf("audio until = %s, want %s", st.AudioUntil(), tc.want)
+			}
+		})
 	}
 }
 
@@ -102,6 +132,9 @@ func TestClientRoundTrip(t *testing.T) {
 	}
 	if st.ConfirmedTo() != 2 || gotMethod != "POST" || gotPath != "/audio/append" || gotFrom != "0" || gotID != id {
 		t.Fatalf("append state=%+v request=%s %s %s %s", st, gotMethod, gotPath, gotFrom, gotID)
+	}
+	if !st.AudioUntil().IsZero() {
+		t.Fatalf("legacy state without audio_until decoded a deadline: %s", st.AudioUntil())
 	}
 	if gotAuth != "Bearer test-token" || len(gotBody) != 4 {
 		t.Fatalf("auth=%q body=%d", gotAuth, len(gotBody))

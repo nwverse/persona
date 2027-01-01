@@ -72,6 +72,22 @@ import SwiftUI
     var phoneChats = false
     var phoneEditorOpen = false
     var editingBar = false
+    @ObservationIgnored private var raisedMessageLifts: Set<ObjectIdentifier> = []
+    /// A chat message or link is lifted over the page (`MessageLiftLayer`): disables `DrawerPan`
+    /// so selection-handle drags and lifted-card scrolling are never hijacked by the drawer or pager.
+    private(set) var messageLiftRaised = false
+
+    func setMessageLiftRaised(_ raised: Bool, for token: ObjectIdentifier) {
+        if raised {
+            raisedMessageLifts.insert(token)
+        } else {
+            raisedMessageLifts.remove(token)
+        }
+        let next = !raisedMessageLifts.isEmpty
+        if messageLiftRaised != next {
+            messageLiftRaised = next
+        }
+    }
     var tabBar = false {
         didSet {
             guard tabBar != oldValue else { return }

@@ -50,10 +50,7 @@ func (d seamDefects) Report(r *http.Request, err defect.Defect) {
 	d.s.logf("assistant: defect on %s: %v\n%s", r.Pattern, err, debug.Stack())
 }
 
-func (s *Service) JobStore() bgjob.Store {
-	st, _ := s.store().(bgjob.Store)
-	return st
-}
+func (s *Service) JobStore() bgjob.Store { return bgjob.StoreOf(s.store()) }
 func (s *Service) JobReady(ctx context.Context) bool {
 	return s.knowledge != nil && s.knowledge.Connected() && !s.hello(ctx).Assistant.Standby
 }

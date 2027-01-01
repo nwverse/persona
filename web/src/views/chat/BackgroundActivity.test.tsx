@@ -5,7 +5,10 @@
 // fixture is fictional.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { preloadAfterPaint } from "../after-paint";
+
+beforeAll(() => preloadAfterPaint());
 import type { Item } from "../../lib/types";
 import { initI18n } from "../../i18n";
 

@@ -36,6 +36,11 @@ import { bindSessionSearchCore, clearSessionSearchCore } from '../core/Assistant
 import { bindInboxCore, clearInboxCore } from '../core/InboxSectionProjection';
 import { bindSidebarChatsCore, clearSidebarChatsCore } from '../core/SidebarChatProjection';
 import { bindFoldChangesCore, clearFoldChangesCore } from '../core/FoldChangesProjection';
+import { bindSideFoldCore, clearSideFoldCore } from '../core/SideFoldProjection';
+import { bindModelNamesCore, clearModelNamesCore } from '../core/ModelNamesProjection';
+import { bindPermissionTitleCore, clearPermissionTitleCore } from '../core/PermissionTitleProjection';
+import { bindTokenFormatCore, clearTokenFormatCore } from '../core/TokenFormatProjection';
+import { bindToolNamesCore, clearToolNamesCore } from '../core/ToolNamesProjection';
 import type { ProjectionWorker } from '../core/BackgroundProjection';
 
 // Keep the registered functions themselves transferable. Never send the registry, model or a closure to another isolate.
@@ -72,6 +77,59 @@ function projectFoldChanges(input: string): string {
     return native.coreProjectFoldChanges(input);
   } catch (_) {
     return '';
+  }
+}
+
+@Concurrent
+function projectSideFold(input: string): string {
+  try {
+    return native.coreProjectSideFold(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectModelNames(input: string): string {
+  try {
+    return native.coreProjectModelNames(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectPermissionTitle(input: string): string {
+  try {
+    return native.coreProjectPermissionTitle(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectTokenCount(input: string): string {
+  try {
+    return native.coreProjectTokenCount(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectToolNames(input: string): string {
+  try {
+    return native.coreProjectToolNames(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+function optionalWorker(available: () => boolean, project: (input: string) => string): ((input: string) => string) | undefined {
+  try {
+    return available() ? project : undefined;
+  } catch (_) {
+    return undefined;
   }
 }
 
@@ -118,6 +176,11 @@ function ensureProjectionTargetsAttached(): void {
     bindInboxCore(projectionWorker(hooks.coreProjectInbox));
     bindSidebarChatsCore(projectionWorker(hooks.coreProjectSidebarChats));
     bindFoldChangesCore(projectionWorker(hooks.coreProjectFoldChanges));
+    bindSideFoldCore(projectionWorker(hooks.coreProjectSideFold));
+    bindModelNamesCore(projectionWorker(hooks.coreProjectModelNames));
+    bindPermissionTitleCore(projectionWorker(hooks.coreProjectPermissionTitle));
+    bindTokenFormatCore(projectionWorker(hooks.coreProjectTokenCount));
+    bindToolNamesCore(projectionWorker(hooks.coreProjectToolNames));
     if (hooks.coreProjectAgentViews) {
       AgentViewCore.fallback = hooks.coreProjectAgentViews;
     }
@@ -128,17 +191,22 @@ function ensureProjectionTargetsAttached(): void {
     clearInboxCore();
     clearSidebarChatsCore();
     clearFoldChangesCore();
+    clearSideFoldCore();
+    clearModelNamesCore();
+    clearPermissionTitleCore();
+    clearTokenFormatCore();
+    clearToolNamesCore();
   });
 }
 
 // Probe each optional export separately. An older module can throw on lookup as well as on call.
-function displayReplay(available: () => boolean, project: (input: string) => string): ((input: string) => string) | undefined {
+function displayReplay<I>(available: () => boolean, project: (input: I) => string): ((input: I) => string) | undefined {
   try {
     if (!available()) return undefined;
   } catch (_) {
     return undefined;
   }
-  return (input: string): string => {
+  return (input: I): string => {
     try {
       return project(input);
     } catch (_) {
@@ -151,15 +219,26 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
   const hooks: CoreProjectionHooks = {};
   // Probe each replay separately. Neither older symbols nor these new ones may hide a sibling.
   bindLinkRouting(hooks);
-  bindPermissionTitle(hooks);
-  hooks.coreProjectModelNames = displayReplay(() => typeof native.coreProjectModelNames === 'function',
-    (input: string): string => native.coreProjectModelNames(input));
+  // Register the transferable functions themselves, not the replay wrapper's capturing closure.
+  hooks.coreProjectPermissionTitle = optionalWorker(() => typeof native.coreProjectPermissionTitle === 'function', projectPermissionTitle);
+  hooks.coreProjectTokenCount = optionalWorker(() => typeof native.coreProjectTokenCount === 'function', projectTokenCount);
+  hooks.coreProjectToolNames = optionalWorker(() => typeof native.coreProjectToolNames === 'function', projectToolNames);
+  hooks.coreProjectSideFold = optionalWorker(() => typeof native.coreProjectSideFold === 'function', projectSideFold);
+  hooks.coreProjectModelNames = optionalWorker(() => typeof native.coreProjectModelNames === 'function', projectModelNames);
   hooks.coreProjectFileKinds = displayReplay(() => typeof native.coreProjectFileKinds === 'function',
     (input: string): string => native.coreProjectFileKinds(input));
   hooks.coreProjectCountsViews = displayReplay(() => typeof native.coreProjectCountsViews === 'function',
     (input: string): string => native.coreProjectCountsViews(input));
-  hooks.coreProjectTokenCount = displayReplay(() => typeof native.coreProjectTokenCount === 'function',
-    (input: string): string => native.coreProjectTokenCount(input));
+  hooks.coreProjectReplyLanguage = displayReplay(() => typeof native.coreProjectReplyLanguage === 'function',
+    (input: string): string => native.coreProjectReplyLanguage(input));
+  hooks.coreProjectLookColors = displayReplay(() => typeof native.coreProjectLookColors === 'function',
+    (rgba: Uint8Array): string => native.coreProjectLookColors(rgba));
+  hooks.coreProjectNavigation = displayReplay(() => typeof native.coreProjectNavigation === 'function',
+    (input: string): string => native.coreProjectNavigation(input));
+  hooks.coreProjectUsageWindows = displayReplay(() => typeof native.coreProjectUsageWindows === 'function',
+    (input: string): string => native.coreProjectUsageWindows(input));
+  hooks.coreProjectAgentNames = displayReplay(() => typeof native.coreProjectAgentNames === 'function',
+    (input: string): string => native.coreProjectAgentNames(input));
   try {
     if (typeof native.coreProjectSort === 'function') {
       hooks.coreProjectSort = (input: string): string => native.coreProjectSort(input);
@@ -272,16 +351,6 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
         }
       };
     }
-    if (typeof native.coreProjectSideFold === 'function') {
-      hooks.coreProjectSideFold = (input: string): string => {
-        try {
-          return native.coreProjectSideFold(input);
-        } catch (_) {
-          // Signal the pure-TS fallback. A successful empty inventory is still JSON.
-          return '';
-        }
-      };
-    }
   } catch (_) {
     return hooks;
   }
@@ -309,21 +378,6 @@ function bindLinkRouting(hooks: CoreProjectionHooks): void {
     hooks.coreProjectLinkRouting = (input: string): string => {
       try {
         return native.coreProjectLinkRouting(input);
-      } catch (_) {
-        return '';
-      }
-    };
-  } catch (_) {
-    return;
-  }
-}
-
-function bindPermissionTitle(hooks: CoreProjectionHooks): void {
-  try {
-    if (typeof native.coreProjectPermissionTitle !== 'function') return;
-    hooks.coreProjectPermissionTitle = (input: string): string => {
-      try {
-        return native.coreProjectPermissionTitle(input);
       } catch (_) {
         return '';
       }
@@ -382,6 +436,12 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectFileKinds) names.push('coreProjectFileKinds');
   if (hooks.coreProjectCountsViews) names.push('coreProjectCountsViews');
   if (hooks.coreProjectTokenCount) names.push('coreProjectTokenCount');
+  if (hooks.coreProjectToolNames) names.push('coreProjectToolNames');
+  if (hooks.coreProjectReplyLanguage) names.push('coreProjectReplyLanguage');
+  if (hooks.coreProjectLookColors) names.push('coreProjectLookColors');
+  if (hooks.coreProjectNavigation) names.push('coreProjectNavigation');
+  if (hooks.coreProjectUsageWindows) names.push('coreProjectUsageWindows');
+  if (hooks.coreProjectAgentNames) names.push('coreProjectAgentNames');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

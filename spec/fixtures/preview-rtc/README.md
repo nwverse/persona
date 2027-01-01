@@ -6,6 +6,9 @@ replays `signaling.json`, `fsm-cases.json` and `rolling-upgrade.json` through `r
 property and route authorization tests in `rtc_fsm_test.go` and `rtc_signal_test.go`. The Go node module
 `server/internal/modules/screen-share/nodescreen` replays `signaling.json` and `fsm-cases.json` against its peer
 validation and state machine, and replays `datachannel.json` against its DataChannel decoder and bridge dispatch.
+The Go contracts package `server/internal/proto` replays `machine-projection.json` for `Machine.preview_webrtc`
+marshal and unmarshal behavior, and the Go composition root `server/internal/hubcli` replays it against the live
+module-gated capability projection.
 
 - `signaling.json`: versioned, strictly additive signaling envelopes (offer, answer, trickle ICE candidate and
   degrade) bound to a preview session and tab with a positive monotonic `(epoch, generation)` pair. Invalid shapes
@@ -24,5 +27,9 @@ validation and state machine, and replays `datachannel.json` against its DataCha
   resize, degrade, heartbeat), the 65536-byte message bound and fail-closed rejection cases. Valid cases also round
   trip through the versioned binary frame (`version=1`, one-byte kind tag, big-endian uint32 payload length, JSON
   payload).
+- `machine-projection.json`: minimized `Machine.preview_webrtc` projections for a legacy manager without the
+  modules marker, a manager whose live screen-share module is off, and a manager whose live screen-share module is
+  on. The node advertises `preview_webrtc_v1` at protocol 1 in each case. `wire` fixes the JSON emitted for
+  `preview_webrtc`: present as `true` when projected on and omitted when projected off.
 
 Expected values are authored here, never generated from the implementation under test (#51948).

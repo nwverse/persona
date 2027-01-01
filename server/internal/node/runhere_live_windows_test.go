@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -63,10 +64,10 @@ func TestLiveWindowsRunAgentHere(t *testing.T) {
 	// What TestMain and the test files' init changed for the unit tests goes back to production for this run: herdr on
 	// Windows names no pane shell (herdrstart_windows.go), claude's version is asked of the login shell (it decides
 	// --plugin-dir), and herdr orders the node's reports by time.
-	oldPaneShell, oldVersion, oldSeq := herdrPaneShell, claudeVersionOf, herdr.ReportSeq
-	herdrPaneShell, claudeVersionOf = func() string { return "" }, claudeVersion
+	oldPaneShell, oldVersion, oldSeq := termherdr.PaneShell, claudeVersionOf, herdr.ReportSeq
+	termherdr.PaneShell, claudeVersionOf = func() string { return "" }, claudeVersion
 	herdr.ReportSeq = func() int64 { return time.Now().UnixNano() }
-	t.Cleanup(func() { herdrPaneShell, claudeVersionOf, herdr.ReportSeq = oldPaneShell, oldVersion, oldSeq })
+	t.Cleanup(func() { termherdr.PaneShell, claudeVersionOf, herdr.ReportSeq = oldPaneShell, oldVersion, oldSeq })
 	cases := map[string]bool{}
 	for _, c := range strings.Split(os.Getenv("PERSONA_LIVE_CASES"), ",") {
 		if c = strings.TrimSpace(c); c != "" {

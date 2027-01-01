@@ -3,7 +3,6 @@ package schedule
 import (
 	"context"
 	"encoding/json"
-	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
@@ -18,24 +17,17 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// briefingOwnerHost answers OwnerFindingDropRequest by the owner's person header, the part of the root's
-// ownerFindingDropRequest (todo_decisions.go) this test varies; the root also requires the full role and no extension.
-type briefingOwnerHost struct{ *tagsTestHost }
-
-func (h *briefingOwnerHost) OwnerFindingDropRequest(r *http.Request) bool {
-	return r.Header.Get(assistantwire.PersonHeader) == "1"
-}
-
 func TestTaskBriefingNoticeRequiresOwnerConfiguration(t *testing.T) {
 	c := newServiceOnL4(t, newFakeHubL4(), &platformtest.MemStore{})
 	base := c.host.(*hostL4).FakeBase
 	c.host.(*hostL4).models = models.New(&tagsModelHost{&modelsTestHost{base: base}})
-	c.host = &briefingOwnerHost{&tagsTestHost{c.host.(*hostL4)}}
+	c.host = &tagsTestHost{c.host.(*hostL4)}
 	c.ScheduleRoutes()
 	save := func(method, path, body string, owner bool) Task {
 		t.Helper()
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
 		if owner {
+			r.Header.Set(assistantwire.RoleHeader, "full")
 			r.Header.Set(assistantwire.PersonHeader, "1")
 		}
 		route := method + " /api/v1/assistant/tasks"
@@ -109,6 +101,7 @@ func newNoticeTurn(t *testing.T, words string, vouched bool, tasks ...Task) (*Co
 	}
 	h := &noticeTurnHost{ownerTurnHost: turn, pause: pause}
 	c.host = h
+	c.userOpenedFn = h.UserOpened
 	return c, h
 }
 

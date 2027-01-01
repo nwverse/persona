@@ -288,7 +288,7 @@ func TestKeptConversationSendsThroughTheNextConnection(t *testing.T) {
 	api := newFakeAPI(t)
 	keeper := newResidentShare()
 	discard := log.New(io.Discard, "", 0)
-	first := &Node{dir: t.TempDir(), handsOn: keeper.kept, logger: discard}
+	first := joinTestResident(&Node{dir: t.TempDir(), logger: discard}, keeper)
 	first.commands.Share(&keeper.gates)
 	first.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL)}}, time.Now())
 	t.Cleanup(func() { first.commandLink().Proxy().Close() })
@@ -297,7 +297,7 @@ func TestKeptConversationSendsThroughTheNextConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	next := &Node{dir: t.TempDir(), handsOn: keeper.kept, logger: discard}
+	next := joinTestResident(&Node{dir: t.TempDir(), logger: discard}, keeper)
 	next.commands.Share(&keeper.gates)
 	next.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL)}}, time.Now())
 	next.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].Env["EXAMPLE_TOKEN"] = "rotated" })

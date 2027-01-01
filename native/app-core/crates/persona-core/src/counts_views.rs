@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
@@ -16,11 +17,13 @@ use crate::projection_input::{Record, word};
 #[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 struct ManagerId(String);
 
+// Borrow unescaped keys and metadata from the validated raw view. Escaped strings
+// are owned; equality and duplicate checks still use the decoded spelling.
 #[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-struct CountId(String);
+struct CountId<'a>(#[serde(borrow)] Cow<'a, str>);
 
 #[derive(Deserialize, PartialEq)]
-struct Epoch(String);
+struct Epoch<'a>(#[serde(borrow)] Cow<'a, str>);
 
 #[derive(Deserialize)]
 #[serde(transparent)]
@@ -80,17 +83,18 @@ fn supplied<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Opti
 // Read only the required metadata and n for each open-ended count ID. Never rebuild the wire
 // object from this index: that would lose future fields, row details and exact JSON numbers.
 #[derive(Deserialize)]
-struct Index {
-    epoch: Epoch,
+struct Index<'a> {
+    #[serde(borrow)]
+    epoch: Epoch<'a>,
     rev: u64,
     #[serde(rename = "as_of")]
     _as_of: u64,
-    #[serde(rename = "build")]
-    _build: String,
-    #[serde(deserialize_with = "by_id")]
-    counts: BTreeMap<CountId, Record<Metric>>,
-    #[serde(default, rename = "totals", deserialize_with = "by_id")]
-    _totals: BTreeMap<CountId, u64>,
+    #[serde(borrow, rename = "build")]
+    _build: Cow<'a, str>,
+    #[serde(borrow, deserialize_with = "by_id")]
+    counts: BTreeMap<CountId<'a>, Record<Metric>>,
+    #[serde(borrow, default, rename = "totals", deserialize_with = "by_id")]
+    _totals: BTreeMap<CountId<'a>, u64>,
 }
 
 #[derive(Deserialize)]
@@ -99,10 +103,10 @@ struct Metric {
 }
 
 // A normal map would silently discard an earlier value of the same ID while forwarding both.
-fn by_id<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<BTreeMap<CountId, T>, D::Error> {
+fn by_id<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<BTreeMap<CountId<'de>, T>, D::Error> {
     struct Unique<T>(PhantomData<T>);
     impl<'de, T: Deserialize<'de>> Visitor<'de> for Unique<T> {
-        type Value = BTreeMap<CountId, T>;
+        type Value = BTreeMap<CountId<'de>, T>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("counts by unique id")
@@ -123,7 +127,7 @@ fn by_id<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<BTreeMa
 
 struct View<'a> {
     raw: &'a RawValue,
-    index: Record<Index>,
+    index: Record<Index<'a>>,
 }
 
 const INVALID: &str = "counts_views: invalid input";
@@ -152,7 +156,7 @@ struct Kept<'a> {
 #[derive(Serialize)]
 pub struct Projection<'a> {
     kept: Vec<Kept<'a>>,
-    totals: BTreeMap<CountId, u64>,
+    totals: BTreeMap<CountId<'a>, u64>,
 }
 
 pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
@@ -213,7 +217,7 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
     }
 
     let mut kept = Vec::with_capacity(views.len());
-    let mut totals = BTreeMap::<CountId, u64>::new();
+    let mut totals = BTreeMap::<CountId<'_>, u64>::new();
     for ((hub, manager), view) in views {
         for (id, metric) in &view.index.counts {
             let total = totals.entry(CountId(id.0.clone())).or_default();

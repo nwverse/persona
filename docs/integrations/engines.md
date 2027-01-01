@@ -433,7 +433,7 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
   for an answer, background work, running subagents or workflows, a `/loop`, queued messages, a server it runs), assistant
   conversations, other tools' sessions, Agents Persona did not start, panes without Persona's mark for the session. An
   Agent that quit can have its shell closed on Herdr or Orca. The transcript stays and Resume opens a new tab
-  (`server/internal/assistant/agent_terminal_close.go`).
+  (`server/internal/assistant/agent/archive/agent_terminal_close.go`).
 - **Closing one task's tab after acceptance** (#10201): the owner can opt in when starting a new planned task. After
   `task_review` saves its acceptance as done, or the owner passes a task it accepted with `user_check`, Persona can
   close the original Herdr or Orca tab of that task's Claude Code or Codex Agent. It checks the tab and running process from dispatch, the current layout and focus, open terminal views,
@@ -1118,7 +1118,7 @@ After reboot, launchd / systemd starts node, but no terminal has started classic
 
 ### When herdr is not installed
 
-New computers often lack herdr (#2847); previously Start only said "herdr not installed," requiring someone to log in and install it. Node now installs it (`node/herdrinstall.go`):
+New computers often lack herdr (#2847); previously Start only said "herdr not installed," requiring someone to log in and install it. Node now installs it (`node/agentexec/termhost/herdr/herdrinstall.go`):
 
 - **What**: official herdr release binary for OS / CPU (linux / macos × x86_64 / aarch64), **version pinned** to match other computers
   (currently 0.8.0, not `latest.json`). Verify hardcoded sha256 before installing to `~/.local/bin/herdr` (no sudo, on node PATH).
@@ -1201,7 +1201,7 @@ Audience: everyone with Orca enabled on a computer (#17037). Orca is a desktop a
   reader's language) or `missing`. A stopped Orca keeps the version the macOS app's `Info.plist` says.
 - **Kept current**: while the node is connected it asks Orca again every 10 seconds (`orcaEngineEvery`: one `status.get` on the local
   socket, or only a look for the metadata file when there is none) and sends `engines.changed` when Orca's row changed
-  (`node/orcaengine.go`); the manager puts the engines on the machine and the apps get it as on any change
+  (`node/agentexec/termhost/orca/orcaengine.go`); the manager puts the engines on the machine and the apps get it as on any change
   (`devices/engines_changed.go`). So opening or quitting Orca reaches the engine pickers, the web's Orca worktree actions and the
   notice below within about 10 seconds, without the node reconnecting. Older nodes send no `state` and no `engines.changed`.
 - **The notice**: the Agents list shows "Orca isn't running on <computer>" with what to do ("Open Orca on that computer…") for an
@@ -1214,7 +1214,7 @@ Audience: everyone with Orca enabled on a computer (#17037). Orca is a desktop a
 - **A start Orca cannot take** is refused `engine_missing` naming Orca, with `engine: "orca"` and `reason` `not_running` ("Open Orca on
   it and try again"), `not_installed` (install it, or choose another engine) or `incompatible` (update Orca and Persona); the hub words
   it in the reader's language (`rpc-errors.engine_<reason>`), and Orca's own error is the detail, never herdr's
-  (`node/orcaengine.go` `orcaMissing`). Nothing is created or typed.
+  (`node/agentexec/termhost/orca/errors.go` `EngineMissingError`). Nothing is created or typed.
 - **Doctor and health**: `personad node doctor` has an `orca` line where Orca is installed (running is OK with its version; stopped or
   incompatible is a warning saying what to do); a machine without Orca gets no line. The machine page's "Terminal and engine" stands on
   herdr's line where herdr is enabled and on Orca's where Orca is, so an Orca-only computer is not reported as having its engine off
@@ -1238,7 +1238,7 @@ hubs and logs (`docs/protocol/rolling-upgrade-compatibility.md`, "Orca refusals 
 | `not_delivered` | `terminal_refused`, `terminal_finished`, `screen_unreadable` | nothing was typed; a `screen_unreadable` from a failed read also names its class in `read_error` (`unsupported`, `truncated`, `terminal_finished`, `timeout`, `canceled`, `failed`), and the node logs the read's error with the pane and its host (`node/sessionexec/terminal/input.go`, #36072) |
 | `agent_busy` | `terminal_changed` | a Close of a stopped Agent whose terminal changed (`node/orca_terminal_close.go`); for a herdr terminal that holds something else, `occupant` (`agent`, `command`, `shell`) with `program`, `title`, `folder`, `working` and a `close_token` the user's confirmation sends back as `terminal_token` (`node/agentexec/termhost/reclaim/occupant.go`, #22965) |
 | `terminal_open_failed`, `tab_close_failed`, `pane_close_failed`, `pane_split_failed` | | the engine would not open, close or split; its words in the summary (`detail`) |
-| `tab_name_invalid`, `tab_gone`, `pane_gone` | | the terminal browser's checks (`node/panes_actions.go`) |
+| `tab_name_invalid`, `tab_gone`, `pane_gone` | | the terminal browser's checks (`node/agentexec/termhost/scan/panes_actions.go`) |
 | `pane_has_agent`, `pane_not_at_prompt`, `pane_foreground_unknown`, `pane_directory_unknown` | `unreadable` (the last but one) | Run Agent Here's checks |
 | `close_not_in_terminal` | | a Close of an Agent that runs in no terminal of the computer |
 | `unsupported` | `engine_unsupported`, the bridge's `orca_*` | a capability the engine lacks (the words stay `unsupported: <engine> cannot do this`), or an Orca chat's |

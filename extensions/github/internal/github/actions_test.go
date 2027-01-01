@@ -143,3 +143,63 @@ func TestDescribeMarksWriteCardMarkdown(t *testing.T) {
 		}
 	}
 }
+
+// A comment is an outward message with a canonical preview; a review is an external operation whose
+// approval-critical event and body stay in the card summary and which must never carry a message preview
+// (the server would reclassify it as a message and could bypass the review floor).
+func TestDescribeOutboundReviewClassification(t *testing.T) {
+	c, _, _ := fakeWrites(t)
+	ctx := context.Background()
+
+	comment := json.RawMessage(`{"repo":"example-org/example-repo","number":12,"body":"看过了，可以合。"}`)
+	act, card, err := c.Describe(ctx, "github_comment", comment)
+	if err != nil {
+		t.Fatalf("comment: %v", err)
+	}
+	if act.OutboundReviewState != "message" {
+		t.Fatalf("comment state = %q, want message", act.OutboundReviewState)
+	}
+	if act.Preview == nil {
+		t.Fatal("comment preview is nil")
+	}
+	if act.Preview.Operation != "comment" || act.Preview.Body != "看过了，可以合。" || act.Preview.OriginalRunes != len([]rune("看过了，可以合。")) {
+		t.Fatalf("comment preview = %+v", *act.Preview)
+	}
+	if !strings.HasSuffix(card, "看过了，可以合。") {
+		t.Fatalf("comment card %q", card)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		args  string
+		title string
+		body  string
+	}{
+		{"APPROVE without body", `{"repo":"example-org/example-repo","number":12,"event":"APPROVE"}`, "【批准】在 GitHub 上批准（approve）这个 PR：example-org/example-repo#12「Add the example」", ""},
+		{"APPROVE with body", `{"repo":"example-org/example-repo","number":12,"event":"APPROVE","body":"LGTM"}`, "【批准】在 GitHub 上批准（approve）这个 PR：example-org/example-repo#12「Add the example」", "LGTM"},
+		{"REQUEST_CHANGES with body", `{"repo":"example-org/other","number":3,"event":"REQUEST_CHANGES","body":"请补测试"}`, "在 GitHub 上要求修改（request changes）example-org/other#3", "请补测试"},
+		{"COMMENT with body", `{"repo":"example-org/example-repo","number":12,"event":"COMMENT","body":"一个疑问"}`, "在 GitHub 上评审（comment）example-org/example-repo#12「Add the example」", "一个疑问"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			act, card, err := c.Describe(ctx, "github_review", json.RawMessage(tc.args))
+			if err != nil {
+				t.Fatalf("Describe: %v", err)
+			}
+			if act.OutboundReviewState != "external_operation_complete" {
+				t.Fatalf("state = %q, want external_operation_complete", act.OutboundReviewState)
+			}
+			if act.Preview != nil {
+				t.Fatalf("review preview = %+v, want nil", *act.Preview)
+			}
+			if tc.body == "" {
+				if card != tc.title {
+					t.Fatalf("card = %q, want %q", card, tc.title)
+				}
+				return
+			}
+			if !strings.HasPrefix(card, tc.title) || !strings.HasSuffix(card, "：\n\n"+tc.body) {
+				t.Fatalf("card = %q, want title %q and body %q", card, tc.title, tc.body)
+			}
+		})
+	}
+}

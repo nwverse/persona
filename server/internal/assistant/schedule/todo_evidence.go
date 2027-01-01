@@ -117,7 +117,7 @@ func (c *Component) scheduledTodoSnapshot(ctx context.Context, task Task, run Sc
 			o.Machine() == a.MachineID() && o.IsTask() && o.Ref() == task.ID {
 			continue // Origin ownership outlives rotation, bounded run history and manager restarts.
 		}
-		items, read := c.host.LastTurnItems(ctx, a.MachineID(), a.SessionID())
+		items, read := c.lastTurnItems(ctx, a.MachineID(), a.SessionID())
 		key := EvidenceHash([2]string{a.MachineID(), a.SessionID()})
 		if !read {
 			out.Unknown = true

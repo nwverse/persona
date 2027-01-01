@@ -277,7 +277,7 @@ func TestAssistantControlStartupRefusal(t *testing.T) {
 // A failed first start restores shown state, but a genuine missing-command retry must still carry the request.
 func TestAssistantControlStartRetryKeepsRequestedSettings(t *testing.T) {
 	f := cliTest(t)
-	f.n.startTries = nodeassistant.NewStartTries(3, 10*time.Millisecond)
+	tries := nodeassistant.NewStartTries(3, 10*time.Millisecond)
 	script := `if [ ! -e "$CLI_FAKE_DIR/retry-ready" ]; then
   : > "$CLI_FAKE_DIR/retry-ready"
   echo 'zsh: command not found: claude' >&2
@@ -285,7 +285,7 @@ func TestAssistantControlStartRetryKeepsRequestedSettings(t *testing.T) {
 fi
 ` + fakeCLI
 	replaceFakeClaude(t, script)
-	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello", mode: "acceptEdits", effort: "high"})
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello", mode: "acceptEdits", effort: "high", startTries: tries})
 	if err != nil {
 		t.Fatalf("retry with settings: %v", err)
 	}

@@ -84,7 +84,10 @@ func (s *Service) finishCodexAnswer(card *cardbook.Card, r proto.Resolution, by,
 }
 
 func (s *Service) settleNativeQuestion(card *cardbook.Card, out codexq.Outcome) {
-	if !s.fleet.cards.EndNative(card, out, nativeCardStore{s}) {
+	release := s.fleet.codexTurn.Take()
+	ended := s.fleet.cards.EndNative(card, out, nativeCardStore{s})
+	release()
+	if !ended {
 		return
 	}
 	if out.Status() == "resolved" {

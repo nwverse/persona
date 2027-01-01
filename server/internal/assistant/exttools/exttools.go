@@ -107,28 +107,6 @@ func NotOfferedResult(name string) proto.ToolResult {
 	return proto.TextResult(name+" is not offered in this conversation", true)
 }
 
-// RefuseCall returns the refusal result and true when an extension tool is
-// called from a non-main space. It returns the zero result and false otherwise;
-// the caller then proceeds to the manager dispatch.
-func RefuseCall(owner any, assistant bool, name, callerSpace string) (proto.ToolResult, bool) {
-	if IsExtensionTool(owner, assistant, name) && callerSpace != "" {
-		return NotOfferedResult(name), true
-	}
-	return proto.ToolResult{}, false
-}
-
-// BeforeCall is the one-stop seam for mcpCallWithOrigin: it reports whether the
-// call is an offered extension tool (so the root attaches the call context as for
-// connectors) and, when that tool is called from a non-main space, the refusal
-// result to return.
-func BeforeCall(owner any, assistant bool, name, callerSpace string) (extTool bool, result proto.ToolResult, refuse bool) {
-	extTool = IsExtensionTool(owner, assistant, name)
-	if extTool && callerSpace != "" {
-		return true, NotOfferedResult(name), true
-	}
-	return extTool, proto.ToolResult{}, false
-}
-
 // SpaceBinding is the installation generation pinned to an isolated space. The manager verifies it; a non-empty
 // value here is only the host's claim.
 type SpaceBinding = connector.SpaceBinding

@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/secgate"
-	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -31,19 +30,20 @@ import (
 // terminal or put on a command line.
 
 // setManaged is launchers.managed (an older manager): every entry with its secrets.
-func (n *Node) setManaged(list []proto.ManagedLauncher) {
+func (n *Node) setManaged(list []proto.ManagedLauncher) func() {
 	n.managed.SetManaged(list)
 	forgetOfflineScan() // cached transcript rows include the launcher's context window
-	n.ensureCursorHooksAsync()
+	return n.cursor.EnsureHooksAsync(n.cursorHookSettings(), n.logf)
 }
 
 // setCatalog is launchers.catalog: the providers in this computer's scope. A pushed one (delivery push) is fetched right
 // away, one after another in the background.
-func (n *Node) setCatalog(list []proto.ManagedLauncher) {
+func (n *Node) setCatalog(list []proto.ManagedLauncher) func() {
 	prefetch := n.managed.SetCatalog(list)
 	forgetOfflineScan()
-	n.ensureCursorHooksAsync()
+	wait := n.cursor.EnsureHooksAsync(n.cursorHookSettings(), n.logf)
 	n.launcherConfig().Prefetch(prefetch, n)
+	return wait
 }
 
 // Peer is the current connection's peer for the managed-launcher pull owner.
@@ -143,7 +143,7 @@ func LaunchWithSecrets(ctx context.Context, ticket string, shell bool, argv []st
 	env := append(modelswitch.WithoutEnv(os.Environ(), launchers.EnvNames(handed)), handed...)
 	env = secgate.WithOpGuardEnv(env, nodeclient.DataDir())
 	if launchhook.Configured(env) {
-		if err := readonlyreport.LaunchHookGuard(env); err != nil {
+		if err := secgate.LaunchHookGuard(env); err != nil {
 			return err
 		}
 		home, _ := os.UserHomeDir()
@@ -182,13 +182,13 @@ func sandboxLauncher(agent string, rest, command, env []string) ([]string, []str
 	inner := func() *sandbox.StatusReason {
 		switch agent {
 		case "claude", "":
-			return claudeInnerReason(rest, env, cwd, home, nil)
+			return secgate.ClaudeInnerReason(rest, env, cwd, home, nil)
 		case "codex":
-			return codexInnerReason(append([]string{"codex"}, rest...), env, cwd, home)
+			return secgate.CodexInnerReason(append([]string{"codex"}, rest...), env, cwd, home)
 		default:
 			return sandbox.NewStatusReason("node-doctor.sandbox_unmanaged_agent", i18n.Args{"agent": agent})
 		}
 	}
 	logf := func(format string, a ...any) { fmt.Fprintf(os.Stderr, "personad launch: "+format+"\n", a...) }
-	return wrapAgent("launch "+agent, home, identity.DataDir(home), cwd, settingsArgs(rest), inner, command, env, logf)
+	return secgate.WrapAgent("launch "+agent, home, identity.DataDir(home), cwd, secgate.SettingsArgs(rest), inner, command, env, logf)
 }

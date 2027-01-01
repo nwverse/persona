@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/protectedapps"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -29,6 +28,7 @@ type batchStepOutcome struct {
 	code        string
 	reason      string
 	resolvedRef string
+	grounding   string
 }
 
 type batchExecState struct {
@@ -36,6 +36,8 @@ type batchExecState struct {
 	target            controlTarget
 	secrets           map[string]string
 	boundRefs         map[string]string
+	grounded          map[string]groundedTarget
+	groundSeq         int
 	lastTree          *proto.PersonaControlTree
 	treeRevision      int64
 	batchTreeRevision int64
@@ -75,6 +77,9 @@ func (s *controlService) executeBatch(ctx context.Context, req proto.PersonaCont
 		return batchFailureResult(req.Op, controlCodeInvalidRequest, "batch is required", nil, start), nil
 	}
 	if err := batch.Validate(); err != nil {
+		return batchFailureResult(req.Op, controlCodeInvalidRequest, err.Error(), nil, start), nil
+	}
+	if err := validateGroundingMode(req.Grounding); err != nil {
 		return batchFailureResult(req.Op, controlCodeInvalidRequest, err.Error(), nil, start), nil
 	}
 	if req.ApprovalRevision != 0 && req.ApprovalRevision != batch.ApprovalRevision {
@@ -120,6 +125,7 @@ func (s *controlService) executeBatch(ctx context.Context, req proto.PersonaCont
 		target:            target,
 		secrets:           secretValues,
 		boundRefs:         map[string]string{},
+		grounded:          map[string]groundedTarget{},
 		treeRevision:      batch.TreeRevision,
 		batchTreeRevision: batch.TreeRevision,
 		deadline:          start.Add(time.Duration(batch.TotalTimeoutMS) * time.Millisecond),
@@ -185,7 +191,7 @@ func (s *controlService) executeBatch(ctx context.Context, req proto.PersonaCont
 			receipts = append(receipts, proto.ControlBatchStepReceipt{
 				Index: i, ID: step.ID, Kind: step.Kind, Status: status, Code: out.code, Reason: out.reason,
 				ElapsedMS: time.Since(stepStart).Milliseconds(), TreeRevision: state.treeRevision,
-				LeaseEpoch: req.LeaseEpoch, ResolvedRef: out.resolvedRef, RecoverUsed: true,
+				LeaseEpoch: req.LeaseEpoch, ResolvedRef: out.resolvedRef, RecoverUsed: true, Grounding: out.grounding,
 			})
 			executed++
 			if !out.ok {
@@ -205,7 +211,7 @@ func (s *controlService) executeBatch(ctx context.Context, req proto.PersonaCont
 		receipts = append(receipts, proto.ControlBatchStepReceipt{
 			Index: i, ID: step.ID, Kind: step.Kind, Status: status, Code: out.code, Reason: out.reason,
 			ElapsedMS: time.Since(stepStart).Milliseconds(), TreeRevision: state.treeRevision,
-			LeaseEpoch: req.LeaseEpoch, ResolvedRef: out.resolvedRef,
+			LeaseEpoch: req.LeaseEpoch, ResolvedRef: out.resolvedRef, Grounding: out.grounding,
 		})
 		executed++
 		if !out.ok {
@@ -425,22 +431,7 @@ func (s *controlService) batchProtectedScreen(ctx context.Context, req proto.Per
 		}
 		return controlCodeProtected, reason
 	}
-	var snap struct {
-		Apps    []protectedapps.App    `json:"apps"`
-		Windows []protectedapps.Window `json:"windows"`
-	}
-	raw, err := json.Marshal(resp.Screen)
-	if err != nil {
-		return controlCodeProtected, "protected screen could not be verified: " + err.Error()
-	}
-	if err := json.Unmarshal(raw, &snap); err != nil {
-		return controlCodeProtected, "protected screen could not be verified: " + err.Error()
-	}
-	tool, args := batchActionGuardJSON(req, act)
-	if v := protectedapps.NativeCheck("this Mac", snap.Apps, snap.Windows, tool, args); v.Why != "" {
-		return controlCodeProtected, v.Why
-	}
-	return "", ""
+	return protectedScreenVerdict(req, resp.Screen, act)
 }
 
 // batchActionGuardJSON converts one native write primitive into the protectedapps action shape for NativeCheck.
@@ -539,13 +530,21 @@ func (s *controlService) batchFind(ctx context.Context, state *batchExecState, s
 		return batchStepOutcome{code: code, reason: reason}
 	}
 	ref, _, code, reason := controlBatchResolveTarget(step, tree, state.boundRefs)
-	if code != "" {
+	grounding := ""
+	if code == "element_not_found" && state.req.Grounding == personaGroundingV1 {
+		target, gcode, greason := s.groundBatchTarget(ctx, state, step)
+		if gcode != "" {
+			return batchStepOutcome{code: gcode, reason: greason}
+		}
+		ref = target.Ref
+		grounding = personaGroundingV1
+	} else if code != "" {
 		return batchStepOutcome{code: code, reason: reason}
 	}
 	if step.ID != "" {
 		state.boundRefs[string(step.ID)] = ref
 	}
-	return batchStepOutcome{ok: true, resolvedRef: ref}
+	return batchStepOutcome{ok: true, resolvedRef: ref, grounding: grounding}
 }
 
 func (s *controlService) batchAct(ctx context.Context, state *batchExecState, step proto.ControlBatchStep) batchStepOutcome {
@@ -558,6 +557,28 @@ func (s *controlService) batchAct(ctx context.Context, state *batchExecState, st
 			return batchStepOutcome{code: "element_unavailable", reason: "unbound find reference $" + id}
 		}
 		act.Ref = ref
+	}
+	resolvedRef := act.Ref
+	grounding := ""
+	if strings.HasPrefix(act.Ref, groundingRefPrefix) {
+		target, ok := state.grounded[act.Ref]
+		if !ok {
+			return batchStepOutcome{code: "element_unavailable", reason: "grounded target is unavailable"}
+		}
+		if !groundedActionSupportsCoordinates(act.Op) {
+			return batchStepOutcome{code: controlCodeGroundingAction, reason: "visual grounding supports coordinate actions only"}
+		}
+		if act.HasAnyCoordinate() {
+			return batchStepOutcome{code: controlCodeInvalidRequest, reason: "action cannot mix a grounded target and explicit coordinates"}
+		}
+		act.Ref = ""
+		act.X, act.Y = target.X, target.Y
+		act.PreserveCoordinates()
+		grounding = personaGroundingV1
+		// Re-check the protected-app guard with the grounded coordinates BEFORE dispatching the act.
+		if code, reason := s.batchProtectedScreen(ctx, state.req, &act, groundingBudget(ctx, state)); code != "" {
+			return batchStepOutcome{code: code, reason: reason}
+		}
 	}
 	if ticketedFill(act) {
 		// Secret-ticket fills only: explicit fill_mode "secret" plus the legacy omitted-mode empty-text shape.
@@ -624,7 +645,7 @@ func (s *controlService) batchAct(ctx context.Context, state *batchExecState, st
 		s.arbiter.SetTreeRevision(resp.TreeRevision)
 		state.treeRevision = resp.TreeRevision
 	}
-	return batchStepOutcome{ok: true, resolvedRef: act.Ref}
+	return batchStepOutcome{ok: true, resolvedRef: resolvedRef, grounding: grounding}
 }
 
 func (s *controlService) batchAssert(ctx context.Context, state *batchExecState, step proto.ControlBatchStep) batchStepOutcome {

@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // SecretOrForm reports whether ix asks for a password, structured fields, or an MCP elicitation form.
@@ -89,7 +90,7 @@ func OwnersOwnCard(ix proto.Interaction, screenReason string) bool {
 	if HardOwnerOnlyDirect(ix, screenReason) || ix.DecisionClass.Valid() {
 		return true
 	}
-	return ix.Kind == proto.IxQuestion && ix.ToolName == "ask_user" && QuestionOwnerSource(ix) != ""
+	return ix.Kind == proto.IxQuestion && toolcaps.ForQuestion(ix.ToolName).Ask() && QuestionOwnerSource(ix) != ""
 }
 
 // Routable reports whether ix can enter a supervision ladder or custody chain before service-level custody and
@@ -101,7 +102,7 @@ func Routable(ix proto.Interaction, asksForInput bool) bool {
 	}
 	switch ix.Kind {
 	case proto.IxQuestion:
-		return len(ix.Questions) > 0 && (ix.ToolName != "ask_user" || QuestionOwnerSource(ix) == "") && asksForInput
+		return len(ix.Questions) > 0 && (!toolcaps.ForQuestion(ix.ToolName).Ask() || QuestionOwnerSource(ix) == "") && asksForInput
 	case proto.IxPermission, proto.IxPlan:
 		return true
 	case proto.IxScreen:
@@ -154,7 +155,7 @@ func OwnCardSource(ix proto.Interaction, outboundVerb bool) string {
 	switch {
 	case ix.ToolName == proto.SecretHandoffTool || ix.ToolName == proto.SecretRunTool || SecretOrForm(ix):
 		return "secret_form"
-	case ix.ToolName == "ask_user":
+	case toolcaps.ForQuestion(ix.ToolName).Ask():
 		if src := QuestionOwnerSource(ix); src != "" {
 			return src
 		}
@@ -172,7 +173,7 @@ func OwnCardSource(ix proto.Interaction, outboundVerb bool) string {
 
 // InputCardSourceWithWhy derives the ledger source for an interaction push without Service-owned ask state.
 func InputCardSourceWithWhy(ix proto.Interaction, outboundVerb, escalated bool, whyOwner string) string {
-	if ix.ToolName == "ask_user" {
+	if toolcaps.ForQuestion(ix.ToolName).Ask() {
 		if src := QuestionOwnerSource(ix); src != "" {
 			return src
 		}

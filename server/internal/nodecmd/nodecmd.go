@@ -241,7 +241,7 @@ func runNode(ctx context.Context, args []string, b Build) error {
 		case "agy-desktop-mcp": // Persona's scoped MCP entry in Antigravity's mcp_config.json (node/agy_desktop_mcp.go)
 			return node.AgyDesktopMCPCommand(args[1:], os.Stdout)
 		case "cursor-hooks": // Persona's entries in the Cursor CLI's hooks file (node/cursorhooks.go)
-			return node.CursorHooksCommand(args[1:], os.Stdout)
+			return runCursorHooksCommand(args[1:], os.Stdout)
 		case "reset-uid":
 			if err := noExtraArgs("reset-uid", args[1:]); err != nil {
 				exitNodeUsage(err)

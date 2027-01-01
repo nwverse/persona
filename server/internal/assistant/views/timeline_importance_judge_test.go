@@ -130,8 +130,6 @@ func (m *deadlineTimelineChatModel) Chat(ctx context.Context, _ ai.Request) (ai.
 // unpausedHost holds no model connection paused, so the judge retries a timed-out call.
 type unpausedHost struct{ onStore }
 
-func (unpausedHost) ModelPaused(error) (bool, bool) { return false, false }
-
 // A CLI-launched background model needs seconds just to start, so each importance call (the first try and every
 // retry) gets at least 45 seconds before its deadline, not the 20 seconds that timed out a quarter of the calls, and
 // a job's own deadline does not cut the last retry short (#36161).

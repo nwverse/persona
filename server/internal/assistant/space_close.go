@@ -2,10 +2,11 @@ package assistant
 
 import (
 	"context"
-	"errors"
 	"net/http"
 
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistant/spaceclose"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -34,8 +35,8 @@ const (
 // one the root makes: it holds no state but the Service's spaceCloses field, which it reads and writes on every
 // request.
 func (svc *Service) spaceCloseRoutes() {
-	spaceclose.New(spaceCloseHost{svc}, &svc.spaceCloses, agentArchiveTimeout, archiveCloseClosed, archiveCloseNotRunning,
-		archiveCloseFailed).Routes()
+	spaceclose.New(spaceCloseHost{svc}, &svc.spaceCloses, agentarchive.Timeout, agentarchive.CloseClosed, agentarchive.CloseNotRunning,
+		agentarchive.CloseFailed).Routes()
 }
 
 // spaceCloseHost is the space close's Host: the Service it forwards to, held in a field (platform_host.go says why).
@@ -57,7 +58,7 @@ func (h spaceCloseHost) MachineID(id string) (string, bool) {
 }
 
 func (h spaceCloseHost) ArchivedInventory(ctx context.Context, machine string) ([]proto.Session, bool, error) {
-	return h.s.archivedInventory(ctx, machine)
+	return h.s.archives().Inventory(ctx, machine)
 }
 
 func (h spaceCloseHost) AgentArchiveBusy(row proto.Session) bool { return archiveread.ArchiveBusy(row) }
@@ -65,36 +66,32 @@ func (h spaceCloseHost) AgentArchiveBusy(row proto.Session) bool { return archiv
 func (h spaceCloseHost) AgentCloseBusy(row proto.Session) bool { return archiveread.CloseBusy(row) }
 
 func (h spaceCloseHost) ArchiveAndClose(ctx context.Context, machine, id string) (outcome, reasonKey, detail string, err error) {
-	res, err := h.s.archiveAndCloseAgentSession(ctx, machine, id)
-	return res.Outcome, res.ReasonKey, res.Detail, err
+	res, err := h.s.archives().ArchiveAndClose(ctx, machine, id)
+	return res.Outcome(), res.ReasonKey(), res.Detail(), err
 }
 
 // ArchiveRefusal reads the archive's refusal (agentArchiveError).
 func (h spaceCloseHost) ArchiveRefusal(err error) (status int, code string, ok bool) {
-	var refusal *agentArchiveError
-	if !errors.As(err, &refusal) {
-		return 0, "", false
-	}
-	return refusal.status, refusal.code, true
+	return agentarchive.Refusal(err)
 }
 
 func (h spaceCloseHost) SetAgentArchive(ctx context.Context, machine, id string, archived bool) (proto.Session, error) {
-	return h.s.setAgentArchive(ctx, machine, id, archived)
+	return h.s.archives().Set(ctx, machine, id, archived)
 }
 
 func (h spaceCloseHost) WriteAgentArchiveError(w http.ResponseWriter, err error) {
-	h.s.writeAgentArchiveError(w, err)
+	h.s.archives().WriteError(w, err)
 }
 
 func (h spaceCloseHost) PublishList(machine string) []proto.Session { return h.s.publishList(machine) }
 
 func (h spaceCloseHost) RequestArchiveSource(r *http.Request, kind proto.ArchiveSourceKind, action proto.ArchiveSourceAction) context.Context {
-	return withArchiveSource(r.Context(), requestArchiveSource(r, kind, action))
+	return idleclose.WithArchiveSource(r.Context(), idleclose.RequestArchiveSource(r, kind, action, clip))
 }
 
 func (h spaceCloseHost) EnsureArchiveSource(ctx context.Context, kind proto.ArchiveSourceKind, action proto.ArchiveSourceAction) context.Context {
-	if archiveSourceFrom(ctx) != nil {
+	if idleclose.ArchiveSourceFrom(ctx) != nil {
 		return ctx
 	}
-	return withArchiveSource(ctx, &proto.ArchiveSource{Kind: kind, Action: action})
+	return idleclose.WithArchiveSource(ctx, &proto.ArchiveSource{Kind: kind, Action: action})
 }

@@ -97,7 +97,7 @@ class RuntimePathSpec(NamedTuple):
     scope: str = "runtime"
 
 
-BACKUP_POLICY_VERSION = 12
+BACKUP_POLICY_VERSION = 13
 HISTORY_GZIP = "files.tar.gz"
 HISTORY_ZSTD = "files.tar.zst"
 ZSTD = ("zstd", "-q", "-1", "-T6", "-c")
@@ -144,6 +144,8 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("data/", "state", True, True, "knowledge_base", "The default knowledge base, including history, attachments and committed source event receipts referenced by the Manager."),
     RuntimePathSpec("uploads/", "state", True, True, "uploads", "Persisted conversation and task files referenced by Hub or Manager state."),
     RuntimePathSpec("artifacts/", "excluded", False, False, "published_artifacts", "Content-addressed static site blobs for published web pages survive Hub upgrades in place."),
+    RuntimePathSpec("assistant/tmp/", "excluded", False, False, "assistant_tmp", "Temporary Agent working files and repository clones inside the built-in Assistant workspace are disposable and can be fetched again."),
+    RuntimePathSpec("assistant" + MANAGER_ID_SUFFIX + "tmp/", "excluded", False, False, "manager_assistant_tmp", "Temporary Agent working files and repository clones inside another Manager's Assistant workspace are disposable and can be fetched again."),
     RuntimePathSpec("extensions/cache/", "excluded", False, False, "extension_cache", "Downloaded extension packages can be fetched again."),
     RuntimePathSpec("extensions/run/", "excluded", False, False, "extension_run", "Extension sockets and work directories are recreated on launch."),
     RuntimePathSpec("extensions/machine-tools/", "excluded", False, False, "extension_machine_tools", "Links to host-installed tools used by extensions are recreated on launch."),

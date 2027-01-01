@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/nativearchive"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -234,7 +235,7 @@ func TestTaskStalledContinuationResumesOriginalSession(t *testing.T) {
 	f.mu.Unlock()
 	for _, call := range calls {
 		switch call.Method {
-		case deviceSessionRetire, "session.close", deviceSessionArchive, deviceWorkspaceClose, "worktree.remove":
+		case deviceSessionRetire, "session.close", nativearchive.SessionArchive, deviceWorkspaceClose, "worktree.remove":
 			t.Fatalf("timeout or continuation discarded retained state with %s", call.Method)
 		}
 	}

@@ -205,7 +205,11 @@ func TestVerifiedOwnerTurnWithAuthoritativeLongTurn(t *testing.T) {
 		h.sent["c-owner"] = ownerOpen.Text
 		h.sent["c-queued"] = queuedOwner.Text
 		h.turnOrigin = &proto.TurnOrigin{Complete: true, Opening: &ownerOpen, UserItems: []proto.Item{ownerOpen, queuedOwner}}
-		checkOwnerTurn(t, func() *Component { return New(h) }, true, []string{ownerOpen.Text, queuedOwner.Text})
+		checkOwnerTurn(t, func() *Component {
+			c := New(h)
+			c.userOpenedFn = h.UserOpened
+			return c
+		}, true, []string{ownerOpen.Text, queuedOwner.Text})
 	})
 
 	t.Run("long_turn_with_mid_turn_peer_refused", func(t *testing.T) {

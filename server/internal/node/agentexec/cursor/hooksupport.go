@@ -22,11 +22,4 @@ func sameGroups(a, b []json.RawMessage) bool {
 	return true
 }
 
-var StableHookBinIn func(bin, dir, home string) string
-
-func stableAgyHookBinIn(bin, dir, home string) string {
-	if StableHookBinIn != nil {
-		return StableHookBinIn(bin, dir, home)
-	}
-	return bin
-}
+func stableAgyHookBinIn(bin, dir, home string) string { return bin }

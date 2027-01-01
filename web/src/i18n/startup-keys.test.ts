@@ -305,14 +305,15 @@ describe("startupMatcher", () => {
       expect(configured(`lib-work-groups.${key}`), `lib-work-groups.${key}`).toBe(!key.startsWith("live_"));
     }
     expect(configured("chat-composer.dictate")).toBe(true);
+    expect(configured("lib-state-labels.needs_you")).toBe(true);
+    // Assistant task trays load on demand with views/assistant/Tasks.tsx (TasksLazy.tsx), so their labels leave startup.
     for (const key of [
       "assistant-tasks.tray_finished",
-      "lib-state-labels.needs_you",
       "assistant-tasks.tray_review",
       "assistant-tasks.tray_running",
       "assistant-tasks.tray_verify",
     ]) {
-      expect(configured(key), key).toBe(true);
+      expect(configured(key), key).toBe(false);
     }
     expect(typeof newAgentMessages.start_refused).toBe("string");
     expect(configured("lib-new-agent.start_refused")).toBe(false);
@@ -416,7 +417,6 @@ describe("startupMatcher", () => {
     const configured = startupMatcher(startup);
     expect(configured("chat-chatview.escape_again")).toBe(true);
     for (const key of ["settings-shortcutsettings.escape", "settings-shortcutsettings.escape_hint",
-      "sidebar.nav_history_hint_back_to", "sidebar.nav_history_hint_forward_to",
       "lib-connection.detail_online", "lib-connection.detail_no_network", "lib-connection.detail_restarting"]) {
       expect(configured(key), key).toBe(false);
     }

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/browsercookieswire"
 )
 
 // Computer is a Mac the assistant may operate through Cua Driver (the built-in plugin cua, docs/extensions/computer-use.md). In
@@ -94,9 +96,16 @@ type PersonaControlStatus struct {
 	// DiffSupported reports whether the helper can return an observation image for the frame tracker. PR1
 	// Persona Input carries no screen frames; the hub must not claim dirty-rect diffs for this backend.
 	DiffSupported bool `json:"diff_supported,omitempty"`
+	// Grounding is the visual grounding protocol version this node can serve ("persona_grounding_v1") when a
+	// VisionGrounder is configured; empty means visual grounding fallback is unavailable. Optional and additive.
+	Grounding string `json:"grounding,omitempty"`
 	// LastError is a short, non-secret reason the last control op was refused.
 	LastError PersonaControlError `json:"last_error,omitempty"`
 }
+
+// PersonaGroundingV1 is the visual grounding fallback protocol version reported in PersonaControlStatus.Grounding
+// and requested through PersonaControlRequest.Grounding. It is optional and additive: older nodes ignore it.
+const PersonaGroundingV1 = "persona_grounding_v1"
 
 // PersonaControlRequest is one first-party control operation sent through computer.call on the persona_native
 // backend. Every field is optional except Op; the node validates target app/pid/window, tree_revision, lease epoch and
@@ -133,6 +142,12 @@ type PersonaControlRequest struct {
 	// Diff asks the kernel to run the same frame-tracker dirty-rect pipeline as computer.call on the optional
 	// observation screenshot returned by the helper.
 	Diff bool `json:"diff,omitempty"`
+	// Grounding requests visual grounding fallback ("persona_grounding_v1") when semantic/AX target resolution
+	// fails with element_not_found. Empty disables the fallback; unknown versions fail closed on batch execution.
+	Grounding string `json:"grounding,omitempty"`
+	// Capture asks the helper to include a captured PNG/JPEG frame in the response image for visual grounding.
+	// Additive and optional; older helpers ignore it and return no image, which fails closed.
+	Capture bool `json:"capture,omitempty"`
 	// Reason is a non-secret human-readable reason for preempt/release, used in logs only.
 	Reason string `json:"reason,omitempty"`
 }
@@ -346,6 +361,8 @@ type ControlBatchStepReceipt struct {
 	LeaseEpoch   int64                  `json:"lease_epoch,omitempty"`
 	ResolvedRef  string                 `json:"resolved_ref,omitempty"`
 	RecoverUsed  bool                   `json:"recover_used,omitempty"`
+	// Grounding is the visual grounding protocol used to resolve this step's target ("persona_grounding_v1").
+	Grounding string `json:"grounding,omitempty"`
 }
 
 // ControlBatchReceipt is the structured result of one ControlBatch execution: per-step receipts plus the terminal
@@ -961,6 +978,48 @@ type BrowserCookie struct {
 	HostOnly bool    `json:"host_only,omitempty"`
 }
 
+// UnmarshalJSON accepts both the Persona snake_case cookie keys and the Playwright camelCase keys (httpOnly,
+// sameSite, hostOnly). An explicit hostOnly/host_only value is always honored. When it is absent, Playwright-shaped
+// input (the camelCase httpOnly/sameSite markers) infers host-only scope from a domain without a leading dot, matching
+// browser semantics. Legacy snake_case input keeps the historical default of a domain cookie (HostOnly false), so the
+// hub-to-node forwarding of an explicit false value (omitted by omitempty after marshalling) decodes back to false
+// instead of being re-inferred.
+func (c *BrowserCookie) UnmarshalJSON(data []byte) error {
+	type alias BrowserCookie
+	var aux struct {
+		alias
+		HTTPOnlyCamel *bool   `json:"httpOnly"`
+		SameSiteCamel *string `json:"sameSite"`
+		HostOnlyCamel *bool   `json:"hostOnly"`
+		HostOnlySnake *bool   `json:"host_only"`
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*c = BrowserCookie(aux.alias)
+	if aux.HTTPOnlyCamel != nil {
+		c.HTTPOnly = *aux.HTTPOnlyCamel
+	}
+	if aux.SameSiteCamel != nil {
+		c.SameSite = *aux.SameSiteCamel
+	}
+	switch {
+	case aux.HostOnlyCamel != nil:
+		c.HostOnly = *aux.HostOnlyCamel
+	case aux.HostOnlySnake != nil:
+		c.HostOnly = *aux.HostOnlySnake
+	default:
+		playwrightShape := aux.HTTPOnlyCamel != nil || aux.SameSiteCamel != nil
+		if playwrightShape {
+			domain := strings.ToLower(strings.TrimSpace(c.Domain))
+			c.HostOnly = !strings.HasPrefix(domain, ".")
+		} else {
+			c.HostOnly = false
+		}
+	}
+	return nil
+}
+
 // BrowserCookieSite is a site with cookies in ego lite's profile (browser.cookies.list): never a value or a name.
 type BrowserCookieSite struct {
 	Domain  string    `json:"domain"` // the registrable part shown to the user: example.com for .example.com and www.example.com
@@ -1040,27 +1099,56 @@ func (p *BrowserCookieProfile) UnmarshalJSON(b []byte) error {
 
 // BrowserCookiesParams is the request body shared by browser.cookies.list, import, clear and export. Profile is
 // optional; an older client omits it and gets the assistant browser, and a hub sends a non-empty profile only to a
-// node that advertises remote_browser_cookies_v1.
+// node that advertises remote_browser_cookies_v1. IncludeStorage is sent only to a node advertising
+// remote_browser_storage_state_v1 and makes browser.cookies.clear also clear the revoked sites' origin storage.
 type BrowserCookiesParams struct {
-	Profile BrowserCookieProfile `json:"profile,omitempty"`
-	Cookies []BrowserCookie      `json:"cookies,omitempty"`
-	Sites   []string             `json:"sites,omitempty"`
-	All     bool                 `json:"all,omitempty"`
+	Profile        BrowserCookieProfile `json:"profile,omitempty"`
+	Cookies        []BrowserCookie      `json:"cookies,omitempty"`
+	Sites          []string             `json:"sites,omitempty"`
+	All            bool                 `json:"all,omitempty"`
+	IncludeStorage bool                 `json:"include_storage,omitempty"`
 }
 
 // BrowserCookies answers browser.cookies.*: the sites now (after an import or a clear), and what was done.
 type BrowserCookies struct {
-	Sites    []BrowserCookieSite  `json:"sites"`
-	Imported int                  `json:"imported,omitempty"`
-	Skipped  int                  `json:"skipped,omitempty"` // expired or malformed
-	Removed  int                  `json:"removed,omitempty"`
-	Profile  BrowserCookieProfile `json:"profile,omitempty"`
+	Sites          []BrowserCookieSite  `json:"sites"`
+	Imported       int                  `json:"imported,omitempty"`
+	Skipped        int                  `json:"skipped,omitempty"` // expired or malformed
+	Removed        int                  `json:"removed,omitempty"`
+	ClearedOrigins int                  `json:"cleared_origins,omitempty"`
+	Profile        BrowserCookieProfile `json:"profile,omitempty"`
 }
 
 // BrowserCookieExport answers browser.cookies.export for cross-machine sync: only cookies for requested sites.
 type BrowserCookieExport struct {
 	Cookies []BrowserCookie      `json:"cookies"`
 	Profile BrowserCookieProfile `json:"profile,omitempty"`
+}
+
+// BrowserStorageState is the Playwright-compatible storage state payload accepted by the remote-profile
+// storage-state route: every entry must belong to one of the declared registrable sites (or an explicit loopback
+// origin matching a loopback site entry).
+type BrowserStorageState struct {
+	Sites   []string                                `json:"sites"`
+	Cookies []BrowserCookie                         `json:"cookies,omitempty"`
+	Origins []browsercookieswire.StorageStateOrigin `json:"origins,omitempty"`
+}
+
+// BrowserStorageStateImportParams is the request body of the node method browser.storage_state.import.
+type BrowserStorageStateImportParams struct {
+	Profile BrowserCookieProfile                    `json:"profile,omitempty"`
+	Sites   []string                                `json:"sites"`
+	Cookies []BrowserCookie                         `json:"cookies,omitempty"`
+	Origins []browsercookieswire.StorageStateOrigin `json:"origins,omitempty"`
+}
+
+// BrowserStorageStateImportResult answers browser.storage_state.import with value-free counts and the sites now.
+type BrowserStorageStateImportResult struct {
+	Sites               []BrowserCookieSite  `json:"sites"`
+	ImportedCookies     int                  `json:"imported_cookies"`
+	ImportedOrigins     int                  `json:"imported_origins"`
+	ImportedStorageKeys int                  `json:"imported_storage_keys"`
+	Profile             BrowserCookieProfile `json:"profile,omitempty"`
 }
 
 // ComputerJob is one install or grant the node runs in the background (docs/extensions/computer-use.md "One-tap installation").

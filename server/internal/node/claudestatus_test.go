@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
@@ -87,13 +88,13 @@ func TestClaudeStatusBlockedRequestsPreventRecovery(t *testing.T) {
 	m := quickMeta{turnOpen: true, lastTextAt: now.Add(-time.Second)}
 	for name, setup := range map[string]func(*Node){
 		"active question": func(n *Node) {
-			_, leave := n.activeAsks.Enter(t.Context(), proto.Interaction{SessionID: sidA, Kind: proto.IxQuestion})
+			_, leave := n.flow.Asks().Enter(t.Context(), proto.Interaction{SessionID: sidA, Kind: proto.IxQuestion})
 			t.Cleanup(func() { leave() })
 		},
 		"plugin permission": func(n *Node) {
 			n.approvalLedger().SeedForTest(resident.NewPermForTest(resident.NewPermRequest(sidA, 0, "seed", "", "Bash", "", ""), time.Now()))
 		},
-		"allow dialog":  func(n *Node) { n.allowed.m = map[string]*allowWatch{sidA: {head: "Permission required"}} },
+		"allow dialog":  func(n *Node) { n.ObserveDialog(sidA, n.BeginDialog(sidA, "w1:p1"), "Permission required", false) },
 		"cached dialog": func(n *Node) { n.dialogs.m = map[string]*paneDialog{"w1:p1": {at: now, head: "Choose an option"}} },
 		"visible dialog": func(n *Node) {
 			n.hosts = host.NewRegistry(&screenHost{bareHost: bareHost{kind: host.Herdr}, screen: screenFixture(t, "claude-2.1.309-auto-mode-notice-120.txt")})
@@ -484,7 +485,7 @@ func TestAgentStatusOfAForegroundTurn(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.body+"\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			n := &Node{hooks: newHookTurns(),
+			n := &Node{flow: hooks.NewState(hooks.NewTurns(canBypassHook)),
 				panes: panes.SeededForTest(nil, map[string]host.Agent{id: {Agent: "claude", AgentStatus: tc.status, RawTitle: tc.title}}, nil)}
 			n.localTranscripts.Paths().Replace(map[string]string{id: path}, nil)
 			if tc.hookOpen {
@@ -493,9 +494,9 @@ func TestAgentStatusOfAForegroundTurn(t *testing.T) {
 				if err := os.Chtimes(path, old, old); err != nil {
 					t.Fatal(err)
 				}
-				n.hooks.Prompt(id, old)
-				n.hooks.Stop(id, old)
-				n.hooks.Prompt(id, now.Add(-time.Second))
+				n.flow.Turns().Prompt(id, old)
+				n.flow.Turns().Stop(id, old)
+				n.flow.Turns().Prompt(id, now.Add(-time.Second))
 			}
 			if got := busyAgent(n, id); got != tc.want {
 				t.Fatalf("busy = %v, want %v", got, tc.want)

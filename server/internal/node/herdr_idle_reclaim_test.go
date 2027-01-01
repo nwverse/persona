@@ -74,16 +74,16 @@ func TestFinishedTerminalSessionMovedPanes(t *testing.T) {
 func TestBindPaneDropsStaleBinding(t *testing.T) {
 	n, _, _ := herdrNode(t)
 	first, second := bindReadonlyReport(t, n, "w1:p1", sidA), bindReadonlyReport(t, n, "w1:p2", sidB)
-	n.bindPaneSeen("w1:p1", sidA, time.Now)
-	n.bindPaneSeen("w1:p2", sidB, time.Now)
-	if reg := n.readonlyReports.Make(); !reg.Has(first) || !reg.Has(second) {
+	n.BindPaneSeen("w1:p1", sidA, time.Now)
+	n.BindPaneSeen("w1:p2", sidB, time.Now)
+	if reg := n.reportGrants.Make(); !reg.Has(first) || !reg.Has(second) {
 		t.Fatal("a repeated hook ended the grant of an unchanged binding")
 	}
-	n.bindPaneSeen("w1:p3", sidA, time.Now)
-	if n.panes.View().Session("w1:p1") != "" || n.panes.View().Session("w1:p3") != sidA || n.panes.View().Session("w1:p2") != sidB || n.readonlyReports.Make().Has(first) || !n.readonlyReports.Make().Has(second) {
+	n.BindPaneSeen("w1:p3", sidA, time.Now)
+	if n.panes.View().Session("w1:p1") != "" || n.panes.View().Session("w1:p3") != sidA || n.panes.View().Session("w1:p2") != sidB || n.reportGrants.Make().Has(first) || !n.reportGrants.Make().Has(second) {
 		t.Fatalf("panes = %v", maps.Collect(n.panes.View().All()))
 	}
-	if n.bindPaneSeen("w1:p2", sidC, time.Now); n.readonlyReports.Make().Has(second) {
+	if n.BindPaneSeen("w1:p2", sidC, time.Now); n.reportGrants.Make().Has(second) {
 		t.Fatal("the pane's next session left the previous one's grant")
 	}
 }

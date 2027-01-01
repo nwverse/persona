@@ -81,7 +81,21 @@ fn extension(path: &str) -> &str {
 /// Classify by the last extension alone. Unknown names and ambiguous `.key` files are plain.
 pub fn classify(name: &str) -> FileKind {
     use FileKind::*;
-    match extension(name).to_lowercase().as_str() {
+    let ext = extension(name);
+    // Keep common suffixes on the stack. Full Unicode lowercasing can map a non-ASCII
+    // letter to an ASCII extension, and longer suffixes still use the same table.
+    let mut short = [0; 16];
+    let lower;
+    let suffix = if ext.len() <= short.len() && ext.is_ascii() {
+        let bytes = &mut short[..ext.len()];
+        bytes.copy_from_slice(ext.as_bytes());
+        bytes.make_ascii_lowercase();
+        std::str::from_utf8(bytes).expect("ASCII suffix")
+    } else {
+        lower = ext.to_lowercase();
+        &lower
+    };
+    match suffix {
         "pdf" => Pdf,
         "md" | "markdown" | "mdx" | "mkd" | "txt" | "rst" | "log" | "rtf" | "doc" | "docx" | "docm" | "dot"
         | "dotx" | "odt" | "pages" | "wps" | "wpd" => Document,

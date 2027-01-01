@@ -14,7 +14,7 @@ import type { DirectionFiledSession, DirectionTree } from "../lib/direction-tree
 import { activityOf } from "../lib/format";
 import { ALWAYS_SHOWN_CAP, planRecent, type AlwaysKind, type RecentPlan } from "../lib/sidebar-recent";
 import type { AssistantInfo, ConversationGroup, Session } from "../lib/types";
-import { resolveSidebarDirections, type SidebarDirectionEntry } from "./SidebarDirections";
+import { resolveSidebarDirections, type SidebarDirectionEntry } from "../lib/direction-conversations";
 import { unreadShown } from "./shell/navigation/SidebarRows";
 import type { ProjectedSidebarConversations } from "./sidebar-placements";
 

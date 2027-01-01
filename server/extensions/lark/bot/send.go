@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/extensions/lark/botcodec"
 	"github.com/nwverse/persona/server/extensions/lark/formats"
 )
 
@@ -432,7 +433,7 @@ func classifySendError(err error) (string, string) {
 		case pe.status >= 500 || pe.code == codeMessageBeingSent || pe.code == codePlatformInternalError:
 			return segUnknown, pe.Error()
 		case pe.status == http.StatusTooManyRequests ||
-			pe.code == 99991400 || pe.code == 230020 || pe.code == codeOpRateLimited ||
+			pe.code == botcodec.CodeRateLimited || pe.code == botcodec.CodeChatRateLimited || pe.code == codeOpRateLimited ||
 			pe.status >= 400 ||
 			(pe.status >= 200 && pe.status < 300 && pe.code != 0):
 			return segFailed, pe.Error()
@@ -456,9 +457,9 @@ func (e *platformError) Error() string {
 }
 
 const (
-	codeMessageBeingSent      = 230049
-	codeOpRateLimited         = 230429
-	codePlatformInternalError = 99991500
+	codeMessageBeingSent      = botcodec.CodeMessageBeingSent
+	codeOpRateLimited         = botcodec.CodeOpRateLimited
+	codePlatformInternalError = botcodec.CodePlatformInternalError
 )
 
 type feishuAPI struct {
@@ -575,8 +576,5 @@ func (a *feishuAPI) updateCardMessage(ctx context.Context, messageID, cardJSON s
 }
 
 func clip(s string, n int) string {
-	if n <= 0 {
-		return ""
-	}
-	return truncateUTF8Bytes(s, n)
+	return botcodec.TruncateUTF8Bytes(s, n)
 }

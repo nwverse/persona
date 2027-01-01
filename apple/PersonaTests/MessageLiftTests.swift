@@ -1,6 +1,10 @@
 import CoreGraphics
 import Foundation
+import SwiftUI
 import Testing
+#if os(iOS)
+import UIKit
+#endif
 @testable import Persona
 
 /// Where a long-pressed message and its bar go (#603): the message stays put when it can, the bar goes under it, above
@@ -252,4 +256,206 @@ struct LiftSegmentsTests {
         #expect(LiftLayout.snap(lines, to: rows, reach: 10).map(\.at) == [120, 144, 168], "unmoved, they find no rows")
         #expect(LiftLayout.snap(lines, to: rows, reach: 10, moved: 900).map(\.at) == rows)
     }
+}
+
+/// Regression tests for iOS / iPhone Duo message lift text selection (#52621):
+/// 1. Outer `DrawerPan` disables while a message lift is raised and checks `typing` before all direction branches.
+/// 2. Bubbleless lifted cards reserve `Theme.Lift.handleReach` padding without pushing past screen bounds.
+/// 3. Clearing the selection inside `LiftUITextView` keeps selection mode active for re-selection.
+/// 4. Image-only / empty-text messages hide `.selectText` and ignore `selectInPlace`.
+@MainActor
+struct LiftTextSelectionInteractionTests {
+    @Test func cardPaddingReservesHandleReachInBubblelessReadingModeAndStaysWithinBounds() {
+        let bounds = CGRect(x: 0, y: 60, width: 382, height: 700)
+        // Bubbleless reading mode uses Theme.PhoneChats.inset (20 pt) on both sides.
+        let readingFrame = CGRect(x: 20, y: 200, width: 342, height: 120)
+        let readingPad = LiftLayout.cardPadding(card: true, frame: readingFrame, bounds: bounds)
+        #expect(readingPad.top == Theme.Lift.handleReach)
+        #expect(readingPad.bottom == Theme.Lift.handleReach)
+        #expect(readingPad.leading == Theme.Lift.handleReach)
+        #expect(readingPad.trailing == Theme.Lift.handleReach)
+        #expect(readingFrame.minX - readingPad.leading >= bounds.minX)
+        #expect(readingFrame.maxX + readingPad.trailing <= bounds.maxX)
+
+        // Agents chats use narrower 12 pt side margins: vertical padding stays handleReach while horizontal clamps inside bounds.
+        let agentFrame = CGRect(x: 12, y: 200, width: 358, height: 120)
+        let agentPad = LiftLayout.cardPadding(card: true, frame: agentFrame, bounds: bounds)
+        #expect(agentPad.top == Theme.Lift.handleReach)
+        #expect(agentPad.bottom == Theme.Lift.handleReach)
+        #expect(agentPad.leading == 12)
+        #expect(agentPad.trailing == 12)
+        #expect(agentFrame.minX - agentPad.leading == bounds.minX)
+        #expect(agentFrame.maxX + agentPad.trailing == bounds.maxX)
+
+        // Boxed messages keep zero extra card padding.
+        let boxedPad = LiftLayout.cardPadding(card: false, frame: readingFrame, bounds: bounds)
+        #expect(boxedPad == EdgeInsets())
+    }
+
+    @Test func shellStateTracksRaisedMessageLiftsIdempotently() {
+        let shell = ShellState(page: 0, pageCount: 2)
+        let firstMenu = MessageMenu()
+        let secondMenu = MessageMenu()
+        let first = ObjectIdentifier(firstMenu)
+        let second = ObjectIdentifier(secondMenu)
+        #expect(first != second)
+        #expect(!shell.messageLiftRaised)
+
+        shell.setMessageLiftRaised(false, for: first)
+        #expect(!shell.messageLiftRaised)
+
+        shell.setMessageLiftRaised(true, for: first)
+        #expect(shell.messageLiftRaised)
+        shell.setMessageLiftRaised(true, for: second)
+        #expect(shell.messageLiftRaised)
+
+        shell.setMessageLiftRaised(false, for: first)
+        #expect(shell.messageLiftRaised, "still raised while second lift is active")
+
+        shell.setMessageLiftRaised(false, for: second)
+        #expect(!shell.messageLiftRaised)
+    }
+
+    @Test func emptyTextMessagesHideSelectTextAndIgnoreSelectInPlace() {
+        let menu = MessageMenu()
+        let imageOnly = MessageBarInfo(id: "img-1", text: "", isUser: true, date: nil, pending: false)
+        let whitespaceOnly = MessageBarInfo(id: "ws-1", text: "  \n\t ", isUser: false, date: nil, pending: false)
+        let deferred = MessageBarInfo(id: "cut-1", text: "", isUser: false, date: nil, pending: false,
+                                      rest: MessageRest(read: { "Loaded" }, words: { $0 }))
+        let normal = MessageBarInfo(id: "txt-1", text: "Hello", isUser: false, date: nil, pending: false)
+
+        #expect(!MessageActionBar.hasSelectableText(imageOnly))
+        #expect(!MessageActionBar.hasSelectableText(whitespaceOnly))
+        #expect(MessageActionBar.hasSelectableText(deferred))
+        #expect(MessageActionBar.hasSelectableText(normal))
+
+        let imageActions = MessageActionBar.actions(for: imageOnly, menu: menu, placement: nil)
+        #expect(!imageActions.contains { $0.placement == .selectText })
+        #expect(MessageActionBar.count(id: imageOnly.id, isUser: true, menu: menu, selectableText: false)
+                == MessageActionBar.count(id: imageOnly.id, isUser: true, menu: menu, selectableText: true) - 1)
+
+        let normalActions = MessageActionBar.actions(for: normal, menu: menu, placement: nil)
+        #expect(normalActions.contains { $0.placement == .selectText })
+
+        menu.lift = MessageLift(bar: imageOnly, frame: CGRect(x: 20, y: 100, width: 200, height: 200),
+                                press: CGPoint(x: 100, y: 100), preview: AnyView(EmptyView()), card: false)
+        menu.selectInPlace(at: nil)
+        #expect(menu.inPlace == nil, "empty-text lifted message must not enter broken selection mode")
+    }
+
+    #if os(iOS)
+    @Test func drawerPanYieldsToFirstResponderTextInputInBothDirectionsIncludingCodexEdge() {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 382, height: 800))
+        let root = UIView(frame: window.bounds)
+        let textView = LiftUITextView()
+        textView.frame = CGRect(x: 4, y: 120, width: 374, height: 220)
+        textView.show("Select any word from this folded Duo assistant reply.", .reply(quiet: false))
+        root.addSubview(textView)
+        window.addSubview(root)
+        window.makeKeyAndVisible()
+        defer {
+            textView.resignFirstResponder()
+            root.removeFromSuperview()
+            window.isHidden = true
+        }
+
+        let became = textView.becomeFirstResponder()
+        #expect(became)
+
+        let drawer = AssistantDrawer()
+        let pager = ShellPager()
+        pager.setPageCount(2)
+        let pan = DrawerPan.Coordinator(drawer: drawer)
+        pan.pager = pager
+        pan.codexEdgeOpens = true
+
+        // Rightward drag from the left edge band (codexEdgeOpens) on an active UITextInput must be refused.
+        let nearLeftEdge = CGPoint(x: 24, y: 180)
+        #expect(pan.closedDecision(from: nearLeftEdge, dx: 24, dy: 2, in: root).refusal == "typing")
+        // Rightward drag from the middle (main-screen drawer open) must also be refused.
+        let middle = CGPoint(x: 180, y: 180)
+        #expect(pan.closedDecision(from: middle, dx: 24, dy: 2, in: root).refusal == "typing")
+        // Leftward drag (pager toward Agents) must also be refused.
+        #expect(pan.closedDecision(from: middle, dx: -24, dy: 2, in: root).refusal == "typing")
+
+        // Outside the text view, normal closed drawer and pager drags still work.
+        let outside = CGPoint(x: 24, y: 500)
+        #expect(pan.closedDecision(from: outside, dx: 24, dy: 2, in: root).refusal == nil)
+        #expect(pan.closedDecision(from: outside, dx: 24, dy: 2, in: root).mode == .drawer)
+        #expect(pan.closedDecision(from: CGPoint(x: 200, y: 500), dx: -24, dy: 2, in: root).refusal == nil)
+        #expect(pan.closedDecision(from: CGPoint(x: 200, y: 500), dx: -24, dy: 2, in: root).mode == .pager)
+    }
+
+    @Test func drawerPanDoesNotBlockScrollViewsWhenDisabledOrWhenMessageLiftIsActive() {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 382, height: 800))
+        let root = UIView(frame: window.bounds)
+        let scroll = UIScrollView(frame: CGRect(x: 20, y: 120, width: 342, height: 300))
+        root.addSubview(scroll)
+        window.addSubview(root)
+        defer {
+            root.removeFromSuperview()
+            window.isHidden = true
+        }
+
+        let drawer = AssistantDrawer()
+        let pan = DrawerPan.Coordinator(drawer: drawer)
+        let gesture = DrawerPan.Recognizer()
+        root.addGestureRecognizer(gesture)
+
+        // Baseline: enabled with no message lift requires scroll view pan to wait.
+        pan.enabled = true
+        #expect(pan.gestureRecognizer(gesture, shouldBeRequiredToFailBy: scroll.panGestureRecognizer))
+
+        // Disabled (e.g. ShellState.messageLiftRaised == true): scroll view never waits on DrawerPan.
+        pan.enabled = false
+        #expect(!pan.gestureRecognizer(gesture, shouldBeRequiredToFailBy: scroll.panGestureRecognizer))
+
+        // Active MessageLiftActiveMark in the same window (e.g. standalone Assistant or phone Sidebar): yields even if enabled.
+        pan.enabled = true
+        let marker = MessageLiftActiveMark.Marker()
+        MessageLiftActiveMark.register(marker)
+        root.addSubview(marker)
+        #expect(MessageLiftActiveMark.isActive(in: root))
+        #expect(!pan.gestureRecognizer(gesture, shouldBeRequiredToFailBy: scroll.panGestureRecognizer))
+
+        marker.removeFromSuperview()
+        #expect(!MessageLiftActiveMark.isActive(in: root))
+        #expect(pan.gestureRecognizer(gesture, shouldBeRequiredToFailBy: scroll.panGestureRecognizer))
+    }
+
+    @Test func clearingSelectionInsideLiftTextViewKeepsSelectionOverlayAliveForReselection() {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 382, height: 800))
+        let textView = LiftUITextView()
+        textView.frame = CGRect(x: 4, y: 120, width: 374, height: 180)
+        textView.show("First line of reply.\nSecond line of reply.", .reply(quiet: false))
+        window.addSubview(textView)
+        window.makeKeyAndVisible()
+        textView.layoutIfNeeded()
+        defer {
+            textView.resignFirstResponder()
+            textView.removeFromSuperview()
+            window.isHidden = true
+        }
+
+        // Simulate Select All.
+        let total = textView.attributedText.length
+        #expect(total > 0)
+        textView.selectedRange = NSRange(location: 0, length: total)
+        textView.textViewDidChangeSelection(textView)
+        #expect(textView.picked)
+
+        // Simulate single-tap clearing the selection: view stays mounted & selectable, only picked resets.
+        textView.selectedRange = NSRange(location: 5, length: 0)
+        textView.textViewDidChangeSelection(textView)
+        #expect(!textView.picked)
+        #expect(textView.superview === window)
+        #expect(textView.isSelectable)
+
+        // Simulate subsequent double-tap / drag re-selecting one word.
+        textView.selectedRange = NSRange(location: 0, length: 5)
+        textView.textViewDidChangeSelection(textView)
+        #expect(textView.picked)
+        #expect(textView.selectedRange == NSRange(location: 0, length: 5))
+    }
+    #endif
 }

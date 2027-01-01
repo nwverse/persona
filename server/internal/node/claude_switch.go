@@ -387,7 +387,7 @@ func (c claudeCLI) Process(ctx context.Context, id string) switchflow.Process {
 // the terminal host when sure.
 func (c claudeCLI) Gone(ctx context.Context, id string, t switchflow.RestartTicket, sure bool) (why, code string, err error) {
 	n := c.n
-	hp, hs := n.hooks.Process(id)
+	hp, hs := n.flow.Turns().Process(id)
 	a, _ := n.agent(id)
 	why, code = t.Gone(processAlive(t.Proc().PID(), t.Proc().Start()), a.PaneID, hp, hs, hp > 0 && processAlive(hp, hs))
 	if why != "" || !sure || t.Proc().PID() > 0 {
@@ -459,14 +459,6 @@ func (n *Node) reportModeRestart(id, mode, outcome, reason string) {
 	_ = n.peer.Notify(proto.EventModeRestart, proto.ModeRestartEvent{SessionID: id, Mode: mode, Outcome: outcome, Reason: reason})
 }
 
-// errRestartProcessUnknown: Allow All by a restart is refused where Persona cannot tell which claude process the pick
-// is for, so it could not tell when that process is gone (#10296). Coded so the hub returns 409 instead of 502.
-var errRestartProcessUnknown = sessionexec.Refusal(
-	proto.CodeModesProcessUnknown,
-	"Persona cannot tell which Claude Code process runs this session, so it cannot restart it in Full access; check the terminal or stop and resume the session, then try again",
-	map[string]any{"delivered": "none", "retryable": true},
-)
-
 // needsModeRestart: mode can reach session id's running agent only by starting it again (Allow All for a claude whose
 // process has no bypass flag).
 func (n *Node) needsModeRestart(id, mode string) bool {
@@ -478,10 +470,10 @@ func (n *Node) needsModeRestart(id, mode string) bool {
 }
 
 func (n *Node) canBypassKnownIn(ctx context.Context, id string, pass *claudeRound) (canBypass, known bool) {
-	if n.hooks.CanBypass(id) {
+	if n.flow.Turns().CanBypass(id) {
 		return true, true
 	}
-	if hp, hs := n.hooks.Process(id); hp > 0 && processAlive(hp, hs) {
+	if hp, hs := n.flow.Turns().Process(id); hp > 0 && processAlive(hp, hs) {
 		return false, true
 	}
 	var proc claude.LiveProc
@@ -491,9 +483,9 @@ func (n *Node) canBypassKnownIn(ctx context.Context, id string, pass *claudeRoun
 		pid, start := n.agentProcessIn(id, pass)
 		proc = claude.NewLiveProc(pid, start, "", 0, nil)
 	}
-	if proc.PID() > 0 && n.hooks != nil {
-		n.hooks.Agent(id, proc.PID(), proc.Start(), time.Now())
-		if n.hooks.CanBypass(id) {
+	if proc.PID() > 0 && n.flow.Turns() != nil {
+		n.flow.Turns().Agent(id, proc.PID(), proc.Start(), time.Now())
+		if n.flow.Turns().CanBypass(id) {
 			return true, true
 		}
 	}
@@ -625,7 +617,7 @@ func liveClaudeCanBypass(p claude.LiveProc) bool {
 }
 
 func (n *Node) agentProcessIn(id string, pass *claudeRound) (pid int, start string) {
-	if pid, start := n.hooks.Process(id); pid > 0 && processAlive(pid, start) {
+	if pid, start := n.flow.Turns().Process(id); pid > 0 && processAlive(pid, start) {
 		return pid, start
 	}
 	if c, ok := n.liveClaudeByIDIn(id, pass); ok {

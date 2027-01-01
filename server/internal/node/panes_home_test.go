@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
-	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -27,7 +27,7 @@ func homeTestSpaces(cwd string, home bool) map[string]any {
 	agent := claudeAgent(sidA, proto.StatusWorking, "w1:p1", "w1:t1", "w1", cwd, "fix it")
 	panes := []any{agent}
 	if home {
-		spaces = append(spaces, map[string]any{"workspace_id": "w3", "label": homeSpaceLabel, "number": 3})
+		spaces = append(spaces, map[string]any{"workspace_id": "w3", "label": scan.HomeSpaceLabel, "number": 3})
 		tabs = append(tabs, map[string]any{"tab_id": "w3:t1", "workspace_id": "w3", "label": "shell", "number": 1})
 		panes = append(panes, shellPane("w3:p1", "w3:t1", "w3", "", ""))
 	}
@@ -75,14 +75,14 @@ func TestHomeShellMakesTheSpaceOnFirstUse(t *testing.T) {
 		t.Errorf("result = %v", res)
 	}
 	assertTrace(t, f.trace("workspace.create", "tab.create", "tab.rename", "pane.report_metadata"), []string{
-		call("workspace.create", map[string]any{"cwd": realHome, "label": homeSpaceLabel, "focus": false}),
+		call("workspace.create", map[string]any{"cwd": realHome, "label": scan.HomeSpaceLabel, "focus": false}),
 		call("tab.rename", map[string]any{"tab_id": "w3:t1", "label": "shell"}),
 	})
 	if _, err := n.terminalPane(context.Background(), "pane:w3:p1"); err != nil {
 		t.Errorf("the new pane is not addressable: %v", err)
 	}
 
-	list, err := n.listPanes(context.Background())
+	list, err := n.browser().ListPanes(context.Background(), n.defaultKind)
 	if err != nil || len(list.Hosts) != 1 {
 		t.Fatalf("list: %+v, %v", list.Hosts, err)
 	}
@@ -145,7 +145,7 @@ func TestHomeShellReusesTheNewestPlainShell(t *testing.T) {
 			panes = append(panes, shellPane("w5:p1", "w5:t1", "w5", home, ""),
 				shellPane("w5:p8", "w5:t3", "w5", home, ""), shellPane("w5:p7", "w5:t3", "w5", home, ""))
 		}
-		return snapshot([]any{map[string]any{"workspace_id": "w5", "label": homeSpaceLabel, "number": 1},
+		return snapshot([]any{map[string]any{"workspace_id": "w5", "label": scan.HomeSpaceLabel, "number": 1},
 			map[string]any{"workspace_id": "w1", "label": "proj", "number": 2}}, tabs, []any{agent}, panes)
 	}
 	f.reply("session.snapshot", snap(true))
@@ -190,7 +190,7 @@ func TestHomeShellOpensANewTabInTheFolderAsked(t *testing.T) {
 		t.Fatalf("result = %v, %v", res, err)
 	}
 	assertTrace(t, f.trace("workspace.create", "tab.create"), []string{
-		call("workspace.create", map[string]any{"cwd": realHome, "label": homeSpaceLabel, "focus": false}),
+		call("workspace.create", map[string]any{"cwd": realHome, "label": scan.HomeSpaceLabel, "focus": false}),
 		call("tab.create", map[string]any{"workspace_id": "w3", "cwd": realProj, "label": "shell-2", "focus": false}),
 	})
 
@@ -253,9 +253,9 @@ func TestHomeShellRefusals(t *testing.T) {
 	}
 
 	hn, hf, hc, home := hcNode(t)
-	hc.setTerminals(hcTerminal("t1", "", "", 0, "", home, homeSpaceLabel, "shell", ""))
-	if _, err := request(t, hn, nodeproto.MethodPanesHome, map[string]any{"reuse": true}); !isCode(err, homeSpaceUnavailable) {
-		t.Fatalf("herdr-core: err %v, want %s", err, homeSpaceUnavailable)
+	hc.setTerminals(hcTerminal("t1", "", "", 0, "", home, scan.HomeSpaceLabel, "shell", ""))
+	if _, err := request(t, hn, nodeproto.MethodPanesHome, map[string]any{"reuse": true}); !isCode(err, scan.HomeSpaceUnavailable) {
+		t.Fatalf("herdr-core: err %v, want %s", err, scan.HomeSpaceUnavailable)
 	}
 	if got := hf.trace(); len(got) != 0 {
 		t.Fatalf("classic herdr was asked: %v", got)
@@ -263,7 +263,7 @@ func TestHomeShellRefusals(t *testing.T) {
 	if got := hc.trace(); len(got) != 0 {
 		t.Fatalf("herdr-core was changed: %v", got)
 	}
-	list, err := hn.listPanes(context.Background())
+	list, err := hn.browser().ListPanes(context.Background(), hn.defaultKind)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,11 +279,11 @@ func TestHomeShellRefusals(t *testing.T) {
 	}
 
 	on, _, _, oh := orcaPlainNode(t)
-	if on.paneAbilities(oh).HomeSpace || keepsHomeSpace(oh) {
+	if on.browser().PaneAbilities(oh, on.defaultKind()).HomeSpace || scan.KeepsHomeSpace(oh) {
 		t.Error("Orca keeps a home space")
 	}
-	if _, err := request(t, on, nodeproto.MethodPanesHome, map[string]any{}); !isCode(err, homeSpaceUnavailable) {
-		t.Fatalf("Orca: err %v, want %s", err, homeSpaceUnavailable)
+	if _, err := request(t, on, nodeproto.MethodPanesHome, map[string]any{}); !isCode(err, scan.HomeSpaceUnavailable) {
+		t.Fatalf("Orca: err %v, want %s", err, scan.HomeSpaceUnavailable)
 	}
 }
 
@@ -291,25 +291,6 @@ func TestHomeShellRefusals(t *testing.T) {
 func isCode(err error, code string) bool {
 	var re *rpc.Error
 	return errors.As(err, &re) && re.Code == code
-}
-
-// Only a workspace of the own classic herdr server labelled exactly "Persona ~/" is the home space, the lowest id of
-// several; herdr's own "~" (a workspace it opened in the home folder), a named session's (its id qualified) and
-// herdr-core's never are.
-func TestHomeSpaceIsTheOwnServersPersonaWorkspace(t *testing.T) {
-	spaces := []host.Space{{ID: "@work:w1", Label: homeSpaceLabel}, {ID: "w7", Label: homeSpaceLabel},
-		{ID: "w4", Label: homeSpaceLabel}, {ID: "w1", Label: "~"}, {ID: "w2", Label: "Persona ~"}, {ID: "w3", Label: "~/"}}
-	if got := homeSpaceAmong(&herdrHost{}, spaces); got != "w4" {
-		t.Errorf("home space = %q, want w4", got)
-	}
-	for _, s := range []host.Space{{ID: "@work:w1", Label: homeSpaceLabel}, {ID: "w1", Label: "~"}} {
-		if homeSpaceCandidate(&herdrHost{}, s) {
-			t.Errorf("%+v was taken for the home space", s)
-		}
-	}
-	if got := homeSpaceAmong(&termherdr.CoreHost{}, spaces); got != "" {
-		t.Errorf("herdr-core home space = %q", got)
-	}
 }
 
 // herdr labels a workspace it opens in the home folder without a name "~" itself, and that is often the user's first
@@ -336,7 +317,7 @@ func TestHerdrsOwnTildeWorkspaceStaysOrdinary(t *testing.T) {
 			map[string]any{"tab_id": "w1:t2", "workspace_id": "w1", "label": "2", "number": 2}}
 		panes := []any{agent, shellPane("w1:p2", "w1:t2", "w1", realHome, "")}
 		if made {
-			spaces = append(spaces, map[string]any{"workspace_id": "w2", "label": homeSpaceLabel, "number": 2})
+			spaces = append(spaces, map[string]any{"workspace_id": "w2", "label": scan.HomeSpaceLabel, "number": 2})
 			tabs = append(tabs, map[string]any{"tab_id": "w2:t1", "workspace_id": "w2", "label": "shell", "number": 1})
 			panes = append(panes, shellPane("w2:p1", "w2:t1", "w2", realHome, ""))
 		}
@@ -355,7 +336,7 @@ func TestHerdrsOwnTildeWorkspaceStaysOrdinary(t *testing.T) {
 		t.Errorf("the Agent in herdr's ~ workspace: space %q %q, role %q (listed %v)", s.SpaceID, s.SpaceName,
 			s.SpaceRole.PaneSpaceRole(), ok)
 	}
-	list, err := n.listPanes(ctx)
+	list, err := n.browser().ListPanes(ctx, n.defaultKind)
 	if err != nil || len(list.Hosts) != 1 || len(list.Hosts[0].Workspaces) != 1 || list.Hosts[0].Workspaces[0].Role != "" {
 		t.Fatalf("list: %+v, %v; want w1 with no role", list.Hosts, err)
 	}
@@ -363,14 +344,14 @@ func TestHerdrsOwnTildeWorkspaceStaysOrdinary(t *testing.T) {
 	if err != nil || !slices.ContainsFunc(catalog.Workspaces, func(w proto.Workspace) bool { return w.ID == "w1" && w.Title == "~" }) {
 		t.Errorf("catalog = %+v, %v; want herdr's ~ workspace in it", catalog.Workspaces, err)
 	}
-	if ws := n.firstLaunchSpace(host.Herdr); ws != "w1" {
+	if ws := n.browser().FirstLaunchSpace(host.Herdr); ws != "w1" {
 		t.Errorf("firstLaunchSpace = %q, want w1", ws)
 	}
 	launch := n.hosts.Get(host.Herdr).(host.Launcher)
 	if ws, err := n.workspaceFor(ctx, launch, tilde); err != nil || ws != "w1" {
 		t.Errorf("workspaceFor(a folder named ~) = %q, %v; want w1", ws, err)
 	}
-	if s, err := spaceHoldingDirectory(ctx, n.hosts.Get(host.Herdr), sub); err != nil || s.Workspace() != "w1" {
+	if s, err := scan.SpaceHoldingDirectory(ctx, n.hosts.Get(host.Herdr), sub); err != nil || s.Workspace() != "w1" {
 		t.Errorf("the space holding %s = %+v, %v; want w1", sub, s, err)
 	}
 
@@ -380,9 +361,9 @@ func TestHerdrsOwnTildeWorkspaceStaysOrdinary(t *testing.T) {
 		t.Fatalf("reuse = %v, %v; want the new home space's first shell, not herdr's ~ shell w1:p2", res, err)
 	}
 	assertTrace(t, f.trace("workspace.create", "tab.create"), []string{
-		call("workspace.create", map[string]any{"cwd": realHome, "label": homeSpaceLabel, "focus": false}),
+		call("workspace.create", map[string]any{"cwd": realHome, "label": scan.HomeSpaceLabel, "focus": false}),
 	})
-	list, err = n.listPanes(ctx)
+	list, err = n.browser().ListPanes(ctx, n.defaultKind)
 	if err != nil || len(list.Hosts) != 1 {
 		t.Fatalf("list: %+v, %v", list.Hosts, err)
 	}
@@ -405,7 +386,7 @@ func TestAutomaticPlacementLeavesTheHomeSpaceOut(t *testing.T) {
 	ctx := context.Background()
 	proj := mkdir(t, filepath.Join(home, "proj"))
 	realProj, _ := filepath.EvalSymlinks(proj)
-	homeSpace := map[string]any{"workspace_id": "w1", "label": homeSpaceLabel, "number": 1, "cwd": realProj}
+	homeSpace := map[string]any{"workspace_id": "w1", "label": scan.HomeSpaceLabel, "number": 1, "cwd": realProj}
 	f.reply("session.snapshot", snapshot([]any{homeSpace},
 		[]any{map[string]any{"tab_id": "w1:t1", "workspace_id": "w1", "label": "shell", "number": 1}}, nil,
 		[]any{shellPane("w1:p1", "w1:t1", "w1", realProj, "")}))
@@ -413,7 +394,7 @@ func TestAutomaticPlacementLeavesTheHomeSpaceOut(t *testing.T) {
 	if err := n.refreshHosts(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if ws := n.firstLaunchSpace(host.Herdr); ws != "" {
+	if ws := n.browser().FirstLaunchSpace(host.Herdr); ws != "" {
 		t.Errorf("firstLaunchSpace = %q with only the home space", ws)
 	}
 
@@ -430,7 +411,7 @@ func TestAutomaticPlacementLeavesTheHomeSpaceOut(t *testing.T) {
 
 	f.reset()
 	launch := n.hosts.Get(host.Herdr).(host.Launcher)
-	if _, err := createStartSpaceWithDir(ctx, launch, n.dir, proj, homeSpaceLabel); err != nil {
+	if _, err := createStartSpaceWithDir(ctx, launch, n.dir, proj, scan.HomeSpaceLabel); err != nil {
 		t.Fatal(err)
 	}
 	var labels []string
@@ -452,18 +433,18 @@ func TestRenamingNeverMakesOrUnmakesTheHomeSpace(t *testing.T) {
 	n, f, _ := herdrNode(t)
 	spaces := []any{map[string]any{"workspace_id": "w1", "label": "~", "number": 1},
 		map[string]any{"workspace_id": "w2", "label": "docs", "number": 2},
-		map[string]any{"workspace_id": "w3", "label": homeSpaceLabel, "number": 3}}
+		map[string]any{"workspace_id": "w3", "label": scan.HomeSpaceLabel, "number": 3}}
 	f.reply("workspace.list", map[string]any{"workspaces": spaces})
 	f.reply("session.snapshot", snapshot(spaces, nil, nil, nil))
 	for _, tc := range []struct{ method, name string }{{"space.rename", "mine"}, {"worktree.rename", "mine"},
-		{"space.rename", homeSpaceLabel}} {
+		{"space.rename", scan.HomeSpaceLabel}} {
 		f.reset()
 		params := map[string]any{"workspace_id": "w3", "name": tc.name}
 		if tc.method == "worktree.rename" {
 			params["kind"] = host.Herdr
 		}
-		if _, err := request(t, n, tc.method, params); !isCode(err, homeSpaceRename) {
-			t.Errorf("%s of the home space to %q: err %v, want %s", tc.method, tc.name, err, homeSpaceRename)
+		if _, err := request(t, n, tc.method, params); !isCode(err, scan.HomeSpaceRename) {
+			t.Errorf("%s of the home space to %q: err %v, want %s", tc.method, tc.name, err, scan.HomeSpaceRename)
 		}
 		if got := f.trace("workspace.rename"); len(got) != 0 {
 			t.Errorf("%s renamed the home space: %v", tc.method, got)
@@ -471,11 +452,11 @@ func TestRenamingNeverMakesOrUnmakesTheHomeSpace(t *testing.T) {
 	}
 
 	f.reset()
-	res, err := request(t, n, "space.rename", map[string]any{"workspace_id": "w2", "name": homeSpaceLabel})
+	res, err := request(t, n, "space.rename", map[string]any{"workspace_id": "w2", "name": scan.HomeSpaceLabel})
 	if err != nil || res["name"] != "Persona ~" {
 		t.Fatalf("rename to the home space's label = %v, %v; want the name Persona ~", res, err)
 	}
-	if _, err := request(t, n, "worktree.rename", map[string]any{"kind": host.Herdr, "workspace_id": "w2", "name": homeSpaceLabel}); err != nil {
+	if _, err := request(t, n, "worktree.rename", map[string]any{"kind": host.Herdr, "workspace_id": "w2", "name": scan.HomeSpaceLabel}); err != nil {
 		t.Fatal(err)
 	}
 	if res, err := request(t, n, "space.rename", map[string]any{"workspace_id": "w1", "name": "proj"}); err != nil || res["name"] != "proj" {
@@ -503,7 +484,7 @@ func TestFolderSpacesLeaveTheHomeSpaceOut(t *testing.T) {
 	}))
 	agent := claudeAgent(sidA, proto.StatusWorking, "w3:p2", "w3:t2", "w3", realHome, "in my terminals")
 	f.reply("session.snapshot", snapshot(
-		[]any{map[string]any{"workspace_id": "w3", "label": homeSpaceLabel, "number": 3, "cwd": realHome}},
+		[]any{map[string]any{"workspace_id": "w3", "label": scan.HomeSpaceLabel, "number": 3, "cwd": realHome}},
 		[]any{map[string]any{"tab_id": "w3:t1", "workspace_id": "w3", "label": "shell", "number": 1},
 			map[string]any{"tab_id": "w3:t2", "workspace_id": "w3", "label": "shell-2", "number": 2}},
 		[]any{agent}, []any{shellPane("w3:p1", "w3:t1", "w3", realHome, ""), agent}))
@@ -538,7 +519,7 @@ func TestSubagentsTakeTheirRootsSpaceRole(t *testing.T) {
 	f.reply("session.snapshot", snapshot(
 		[]any{map[string]any{"workspace_id": "w1", "label": "proj", "number": 1, "cwd": cwd},
 			map[string]any{"workspace_id": "w2", "label": "docs", "number": 2},
-			map[string]any{"workspace_id": "w3", "label": homeSpaceLabel, "number": 3, "cwd": realHome}},
+			map[string]any{"workspace_id": "w3", "label": scan.HomeSpaceLabel, "number": 3, "cwd": realHome}},
 		[]any{map[string]any{"tab_id": "w1:t1", "workspace_id": "w1", "label": "child", "number": 1},
 			map[string]any{"tab_id": "w2:t1", "workspace_id": "w2", "label": "docs", "number": 1},
 			map[string]any{"tab_id": "w3:t2", "workspace_id": "w3", "label": "shell-2", "number": 2},
@@ -552,8 +533,8 @@ func TestSubagentsTakeTheirRootsSpaceRole(t *testing.T) {
 		sid, space, name string
 		role             proto.SessionSpaceRole
 	}{
-		{sidA, "w3", homeSpaceLabel, proto.SessionSpaceHome},
-		{sidB, "w3", homeSpaceLabel, proto.SessionSpaceHome},
+		{sidA, "w3", scan.HomeSpaceLabel, proto.SessionSpaceHome},
+		{sidB, "w3", scan.HomeSpaceLabel, proto.SessionSpaceHome},
 		{sidC, "w2", "docs", proto.SessionSpaceOrdinary},
 		{sidD, "w2", "docs", proto.SessionSpaceOrdinary},
 	} {
@@ -578,7 +559,7 @@ func TestWorkspaceCatalogLeavesTheHomeSpaceOut(t *testing.T) {
 	snap := homeTestSpaces(cwd, true)
 	spaces := snap["snapshot"].(map[string]any)["workspaces"].([]any)
 	snap["snapshot"].(map[string]any)["workspaces"] = append(spaces,
-		map[string]any{"workspace_id": "w9", "label": homeSpaceLabel, "number": 9},
+		map[string]any{"workspace_id": "w9", "label": scan.HomeSpaceLabel, "number": 9},
 		map[string]any{"workspace_id": "w4", "label": "~", "number": 4},
 		map[string]any{"workspace_id": "w5", "label": "Persona ~", "number": 5})
 	f.reply("session.snapshot", snap)
@@ -595,22 +576,11 @@ func TestWorkspaceCatalogLeavesTheHomeSpaceOut(t *testing.T) {
 	}
 }
 
-// A label the node is given for a workspace is never the home space's: exactly "Persona ~/" loses its last "/"; every
-// other label is kept as it is.
-func TestOrdinarySpaceLabelIsNeverTheHomeSpaces(t *testing.T) {
-	for _, c := range [][2]string{{homeSpaceLabel, "Persona ~"}, {"~", "~"}, {"Persona ~", "Persona ~"}, {"proj", "proj"},
-		{" Persona ~/", " Persona ~/"}, {"", ""}} {
-		if got := ordinarySpaceLabel(c[0]); got != c[1] || homeSpaceCandidate(&herdrHost{}, host.Space{ID: "w1", Label: got}) {
-			t.Errorf("ordinarySpaceLabel(%q) = %q, want %q", c[0], got, c[1])
-		}
-	}
-}
-
 // A worktree asked for by folder alone (the Assistant's, a task's) never takes the home space as its source and parent,
 // even when a home shell sits in the repository and no other workspace holds it: herdr makes it from the folder.
 func TestWorktreeFromAFolderNeverOpensUnderTheHomeSpace(t *testing.T) {
 	w := worktreeNode(t)
-	homeSpace := map[string]any{"workspace_id": "w1", "label": homeSpaceLabel, "number": 1}
+	homeSpace := map[string]any{"workspace_id": "w1", "label": scan.HomeSpaceLabel, "number": 1}
 	panes := []any{map[string]any{"workspace_id": "w1", "tab_id": "w1:t1", "pane_id": "w1:p1", "cwd": w.repo}}
 	w.f.reply("workspace.list", map[string]any{"workspaces": []any{homeSpace}})
 	w.f.reply("pane.list", map[string]any{"panes": panes})
