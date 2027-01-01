@@ -56,6 +56,8 @@ else
   d=".cache/persona-test-$(basename "$PWD")"
   ssh "$PERSONA_HUB_SSH" "mkdir -p ~/$d"
   rsync -a --delete --exclude bin server/ "$PERSONA_HUB_SSH":"$d/server/" || exit 1
+  rsync -a --delete sdk/go/ "$PERSONA_HUB_SSH":"$d/sdk/go/" || exit 1
+  rsync -a --delete extensions/imessage/ "$PERSONA_HUB_SSH":"$d/extensions/imessage/" || exit 1
   ssh "$PERSONA_HUB_SSH" "cd ~/$d/server && export GOOS=$(uname -s | tr A-Z a-z) GOARCH=$(uname -m | sed s/x86_64/amd64/) \
     CGO_ENABLED=0 && /usr/local/go/bin/go test -c -tags codexlive -o /tmp/persona-$$-node.test ./internal/node/ && \
     /usr/local/go/bin/go build -tags $TAGS -o /tmp/persona-$$-personad ./cmd/personad" || exit 1
