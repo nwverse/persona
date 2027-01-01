@@ -22,8 +22,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kbtools/kbtoolstest"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/connector/conformance/imessagetest"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/imessagewire"
@@ -208,9 +208,7 @@ func newArchiveSwitchRig(t *testing.T, remote, holdReply, oldPeer bool, drop ...
 
 func newArchiveSwitchRigMode(t *testing.T, remote bool, mode string, oldPeer bool, drop ...*archiveDropBegin) *archiveSwitchRig {
 	t.Helper()
-	if _, ok := builtinext.LookupProgram(imessagewire.ID); !ok {
-		t.Skip("Messages is not built in")
-	}
+	executable, builtins := imessagetest.LegacyBuiltin(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	node := &archiveSwitchNode{entered: make(chan struct{}), release: make(chan struct{})}
 	store := &archiveSwitchStore{writes: make(chan bool, 32),
@@ -273,7 +271,8 @@ func newArchiveSwitchRigMode(t *testing.T, remote bool, mode string, oldPeer boo
 	bh := NewBusHub(BusOptions{Hub: hub, Token: "synthetic", Backoff: 10 * time.Millisecond})
 	s := New(Options{Hub: bh, Store: func() Store { return store.over }, KB: &knowledge.Options{Dir: t.TempDir()}})
 	bh.svc = s
-	h := extmgr.New(extmgr.Options{Dir: t.TempDir(), Config: &extmgr.Config{IMessage: &imessagewire.Config{Machine: "example"}},
+	h := extmgr.New(extmgr.Options{BuiltinExecutable: executable, ExtraBuiltins: builtins,
+		Dir: t.TempDir(), Config: &extmgr.Config{IMessage: &imessagewire.Config{Machine: "example"}},
 		Store: store.over, Devices: node, Assistant: bh.Answer, AssistantEvent: bh.TellLocal})
 	delayed := &delayedArchiveReply{Extensions: h, mode: mode, returned: make(chan struct{}), release: make(chan struct{})}
 	ext = h

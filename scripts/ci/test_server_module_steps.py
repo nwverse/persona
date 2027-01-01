@@ -39,10 +39,11 @@ ci_run_step() {
             modules = root / "server/internal/modules"
             (modules / "voice").mkdir(parents=True)
             steps = root / "scheduled"
+            # The unsharded commands below assume the default Go flags on a clean runner.
             env = {**os.environ, "PATH": str(bindir) + os.pathsep + os.environ["PATH"],
-                   "TEST_STEPS": str(steps), "PERSONA_CI_FULL_JOBS": "1"}
+                   "TEST_STEPS": str(steps), "PERSONA_CI_FULL_JOBS": "1", "GOENV": os.devnull}
             for name in ("PERSONA_CI_PAIRED_SERVER_SHARDS", "PERSONA_CI_FULL_INCLUDE", "PERSONA_CI_FULL_EXCLUDE",
-                         "PERSONA_CI_SERVER_VETTED"):
+                         "PERSONA_CI_SERVER_VETTED", "GOFLAGS"):
                 env.pop(name, None)
 
             def trace(script, *args, tests="1"):
@@ -166,6 +167,7 @@ ci_run_step() {
                         self.assertRegex(command, rf"\b{tag}\b")
                     for label, lane in (("Builds without the recording module", "node"),
                                         ("Builds without the Lark module", "core-node"),
+                                        ("Messages stays out of trimmed commands", "managers"),
                                         ("Builds without the connector modules", "managers")):
                         self.assertEqual(where.get(label), lane if expanded else None)
                     for rows in (remote, local):
@@ -203,7 +205,9 @@ ci_run_step() {
             # must not schedule the connector trim step.
             (root / "server/internal/modules/imessage").mkdir(parents=True)
             (root / "server/extensions/imessage").mkdir(parents=True)
-            self.assertNotIn("Builds without the connector modules", [label for label, _ in trace_managers()])
+            labels = [label for label, _ in trace_managers()]
+            self.assertNotIn("Builds without the connector modules", labels)
+            self.assertNotIn("Messages stays out of trimmed commands", labels)
 
             # Either composition-root metadata file schedules the connector trim step for both tags.
             all_dir = root / "server/internal/modules/all"
@@ -217,7 +221,23 @@ ci_run_step() {
                     self.assertEqual(len(cmds), 1)
                     self.assertIn("persona_without_github", cmds[0])
                     self.assertIn("persona_without_imessage", cmds[0])
+                    guards = [cmd for label, cmd in rows if label == "Messages stays out of trimmed commands"]
+                    self.assertEqual(len(guards), 1)
+                    for required in ("TestTrimmedCommandsExcludeOptionalPackages", "persona_without_imessage", "persona_core_only"):
+                        self.assertIn(required, guards[0])
                     marker.unlink()
+
+            # An earlier connector failure must fail the lane without hiding the trimmed Messages checks.
+            log = root / "go-tests"
+            go = bindir / "go"
+            go.write_text('#!/bin/sh\necho "$*" >> "$TEST_LOG"\ncase "$*" in *persona_without_github*extmgr*) exit 1;; esac\n')
+            go.chmod(0o700)
+            cmd = cmds[0].removeprefix("bash -c ")
+            result = subprocess.run([host_bash.bash(), "-c", cmd], cwd=root, env=dict(env, TEST_LOG=str(log)), timeout=30)
+            self.assertNotEqual(result.returncode, 0)
+            calls = log.read_text().splitlines()
+            for tag in ("persona_without_github", "persona_without_imessage"):
+                self.assertTrue(any(tag in line and "IMessage" in line and "./internal/extmgr/" in line for line in calls))
 
     def test_module_link_imports_stay_in_external_test_packages_for_build_cache_sharing(self):
         # Keeping `import _ ".../internal/modules/all"` in external `_test` packages prevents every

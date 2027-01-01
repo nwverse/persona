@@ -16,11 +16,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/connector/proc"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/imessagewire"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // The Chinese text in this file is synthetic data a Mac returns, kept as it was in the tests it came from.
@@ -82,7 +84,7 @@ func RepoRoot(t *testing.T) string {
 func BuildBinary(t *testing.T) (binary string, manifestRaw []byte) {
 	t.Helper()
 	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("go is required to compile the standalone Messages extension")
+		t.Fatal("go is required to compile the standalone Messages extension")
 	}
 	root := RepoRoot(t)
 	extDir := filepath.Join(root, "extensions", imessagewire.ID)
@@ -114,6 +116,28 @@ func BuildBinary(t *testing.T) (binary string, manifestRaw []byte) {
 		t.Fatalf("build standalone imessage extension: %v", builtBinaryErr)
 	}
 	return builtBinaryPath, builtManifest
+}
+
+// LegacyBuiltin gives a single Manager the retired Messages slot. The standalone
+// binary takes no subcommand. Other programs still run in the test executable.
+func LegacyBuiltin(t *testing.T) (string, []builtinext.StandardExtension) {
+	t.Helper()
+	bin, manifest := BuildBinary(t)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	executable := filepath.Join(t.TempDir(), "personad")
+	script := `#!/bin/sh
+if [ "$1" = imessage ]; then exec ` + osproc.ShellQuote(bin) + `; fi
+exec ` + osproc.ShellQuote(self) + ` "$@"
+`
+	if err := os.WriteFile(executable, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	return executable, []builtinext.StandardExtension{{
+		Module: imessagewire.ID, Subcommand: imessagewire.ID, Manifest: manifest, AutoHandoff: true,
+	}}
 }
 
 // StartWithHandler starts the standalone extensions/imessage hub binary with a custom host

@@ -134,7 +134,7 @@ func TestInboxVisibilityUnsupportedSourceStopsSubscriptionRunner(t *testing.T) {
 }
 
 func TestInboxVisibilitySelectedIMessageCannotEnableAI(t *testing.T) {
-	h := newTestManager(t)
+	h := legacyIMessageManager(t)
 	h.cfg.Inbox.Visibility = &assistantwire.InboxVisibilityConfig{Sources: []string{"imessage"}, DirectChats: true}
 	if !h.inboxVisibilityBlocksSource("imessage") {
 		t.Fatal("iMessage was treated as a provider with inbox_visibility preflight")
@@ -146,7 +146,6 @@ func TestInboxVisibilitySelectedIMessageCannotEnableAI(t *testing.T) {
 
 	h.store = newMemStore()
 	h.connectors = connector.NewRegistry(nil)
-	needsIMessageModule(t) // the enablement route and its connector below belong to this module
 	imessageNode(t, h, func(method string, _ json.RawMessage) (any, error) {
 		return json.RawMessage(`{"connectors":[{"id":"imessage","status":"ok"}]}`), nil
 	})

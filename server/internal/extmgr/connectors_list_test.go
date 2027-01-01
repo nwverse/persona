@@ -27,7 +27,7 @@ func (c *identifiedTestConnector) ExtensionIdentity() (connector.ExtensionIdenti
 }
 
 func TestListedConnectorsConfigSourceAndAuthMode(t *testing.T) {
-	h := newTestManager(t)
+	h := legacyIMessageManager(t)
 	st := &extensionStore{keepStore: newKeepStore(), rows: map[string]extension.Record{}, secrets: map[string]map[string]string{}}
 	h.store = st
 	h.connectors = connector.NewRegistry(nil)

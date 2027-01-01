@@ -283,7 +283,10 @@ if [ "$lane" = all ] || [ "$lane" = core-node ]; then
 fi
 if [ "$lane" = all ] || [ "$lane" = managers ]; then
   if [ -f server/internal/modules/all/github.go ] || [ -f server/internal/modules/all/imessage_standard.go ]; then
-    GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the connector modules' 900 bash -c 'cd server && for t in persona_without_github persona_without_imessage; do go test -tags "$t" -count=1 -timeout=6m ./internal/githubwire/... ./internal/imessagewire/... ./internal/connector/... ./cmd/persona-node/... && go test -tags "$t" -count=1 -timeout=6m -run "GitHub|IMessage|Connector|Inbox|Sent|Recall|Golden|Subscription|Market|Audit" ./internal/extmgr/ && go test -tags "$t" -count=1 -timeout=6m -run "TestCI|TestIMessage|Builtin|LocalConnector" ./internal/assistant/ ./internal/assistant/owndb/ ./internal/node/ || exit 1; done'
+    # Keep the managers lane's Messages check on the same dependency rules as the full archguard run.
+    ci_run 'Messages stays out of trimmed commands' 180 bash -ec 'cd server; go test -count=1 -run "^TestTrimmedCommandsExcludeOptionalPackages$/^(persona_without_imessage|persona_core_only)$" ./internal/archguard'
+    # Run both tags even if one package fails. Report every failure to the lane.
+    GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the connector modules' 900 bash -c 'cd server || exit 1; rc=0; for t in persona_without_github persona_without_imessage; do go test -tags "$t" -count=1 -timeout=6m ./internal/githubwire/... ./internal/imessagewire/... ./internal/connector/... ./cmd/persona-node/... || rc=1; go test -tags "$t" -count=1 -timeout=6m -run "GitHub|IMessage|Connector|Inbox|Sent|Recall|Golden|Subscription|Market|Audit" ./internal/extmgr/ || rc=1; go test -tags "$t" -count=1 -timeout=6m -run "TestCI|TestIMessage|Builtin|LocalConnector" ./internal/assistant/ ./internal/assistant/owndb/ ./internal/node/ ./internal/modules/all/node/ || rc=1; done; exit "$rc"'
   fi
 fi
 

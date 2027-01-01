@@ -424,9 +424,8 @@ The extension has its own Go module. Run `GOWORK=off GOPROXY=off go test -race -
 
 For people reading Messages on one selected Mac, the verified official standalone package in
 `extensions/imessage` provides the read-only Manager program and Darwin leased node reader
-(the duplicate bundled copy was retired in #51770). The tagged composition
-root keeps `messagesMetadata` (`module.imessage` and Settings target) so older nodes and host switches stay
-compatible without linking the reader. The Manager uses the connector protocol and
+(the duplicate bundled copy was retired in #51770). The Manager composition root keeps
+`messagesMetadata` (`module.imessage` and Settings target) so older nodes and host switches stay compatible. The Manager uses the connector protocol and
 `server/internal/imessagewire` for owner pages. It never imports the reader. Only the package
 requires installation of a leased program and approval of its permissions.
 
@@ -439,8 +438,9 @@ or hiding the Inbox source stops content reads without changing the owner's save
 taking away their Messages view. See `docs/extensions/extensions.md` ("Programs running on computers").
 
 Older Managers can call either `connector.*` or `plugin.node.call`. The node routes both to the live lease
-when present. Without a live lease (or with `persona_without_imessage` / `persona_core_only`),
-`server/internal/node/imessageport` has no bundled fallback and answers as a computer without Messages.
+when present. Without a lease, the node composition root supplies the standalone extension's read-only
+handler through `server/internal/node/imessageport` for [Manager rollback](../protocol/rolling-upgrade-compatibility.md#messages-after-manager-rollback-52382).
+A switched-off or trimmed reader (`persona_without_imessage` or `persona_core_only`) answers as a computer without Messages.
 The node still announces `builtin_handoffs: ["imessage"]` to accept an official package lease.
 Without an active installation the Manager exposes no connector and returns 404 on `/api/v1/imessage`.
 

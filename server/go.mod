@@ -22,6 +22,7 @@ require (
 	github.com/lnquy/cron v1.1.1
 	github.com/mdp/qrterminal/v3 v3.2.1
 	github.com/nwaples/rardecode/v2 v2.4.6
+	github.com/nwverse/persona-extensions/extensions/imessage v0.0.0
 	github.com/nwverse/persona/sdk/go v0.0.0
 	github.com/nwverse/persona/server/extensions/lark v0.0.0
 	github.com/pelletier/go-toml/v2 v2.2.4
@@ -207,6 +208,8 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261005182115-fad411399dd8 // indirect
 	google.golang.org/grpc v1.85.0 // indirect
 )
+
+replace github.com/nwverse/persona-extensions/extensions/imessage => ../extensions/imessage
 
 replace github.com/nwverse/persona/sdk/go => ../sdk/go
 

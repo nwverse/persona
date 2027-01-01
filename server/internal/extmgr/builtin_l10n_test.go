@@ -96,8 +96,7 @@ func TestBuiltinExtensionsEnglishLocalization(t *testing.T) {
 		})
 	}
 	t.Run(imessageExtensionID, func(t *testing.T) {
-		needsIMessageModule(t)
-		checkBuiltinEnglishLocalization(t, h, imessageExtensionID)
+		checkBuiltinEnglishLocalization(t, legacyIMessageMarketHub(t), imessageExtensionID)
 	})
 	t.Run(voiceExtensionID, func(t *testing.T) {
 		needsVoiceModule(t)

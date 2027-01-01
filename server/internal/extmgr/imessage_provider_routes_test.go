@@ -219,17 +219,15 @@ func imessageProviderRouteHub(t *testing.T, answer func(string, json.RawMessage)
 }
 
 // imessageBuiltinRouteHub builds the built-in route hub with the same canned answer and the built-in imessage
-// row configured with machines ["mac"] and enabled, as builtinIMessageConnectorHub does. It skips on a build
-// without the iMessage module.
+// row configured with machines ["mac"] and enabled, as builtinIMessageConnectorHub does.
 func imessageBuiltinRouteHub(t *testing.T, answer func(string, json.RawMessage) (any, error)) *Manager {
 	t.Helper()
-	needsIMessageModule(t)
-	h, _ := imessageMarketHub(t)
+	h := legacyIMessageMarketHub(t)
 	imessageNode(t, h, answer)
 	reg := h.extensions.reg
 	p := reg.Snapshot(imessageExtensionID)
 	if p == nil || p.Record.Source != extension.SourceBuiltin {
-		t.Skip("the built-in imessage row is absent on this build")
+		t.Fatal("the legacy Messages fixture did not register its built-in row")
 	}
 	ctx := context.Background()
 	_, revision := reg.ConfigSnapshot(p)
@@ -286,7 +284,7 @@ func TestIMessageProviderRoutesStatusParity(t *testing.T) {
 				t.Fatalf("provider status = %v, want %q (body %s)", outP["status"], tc.status, imessageJSON(t, outP))
 			}
 
-			// Compare the embedded program when it is available.
+			// Compare the legacy Manager with the same Mac response.
 			hm := imessageBuiltinRouteHub(t, tc.answer)
 			if tc.offline {
 				// The built-in hub's fake Mac is the one imessageNode added under the same id; find it.

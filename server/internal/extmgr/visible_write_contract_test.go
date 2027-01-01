@@ -183,9 +183,7 @@ func TestVisibleWriteContractBuiltinConnectors(t *testing.T) {
 	if _, ok := builtinext.LookupProgram("mail"); ok {
 		connectors = append(connectors, mailFixture{h: &Manager{mail: testMail(t)}})
 	}
-	if _, ok := builtinext.LookupProgram("imessage"); ok {
-		connectors = append(connectors, newTestIMessage(t))
-	}
+	connectors = append(connectors, newTestIMessage(t))
 	if cliport.InBuild() {
 		lc := cliport.NewConnector(cliwire.Config{})
 		connectors = append(connectors, lc)

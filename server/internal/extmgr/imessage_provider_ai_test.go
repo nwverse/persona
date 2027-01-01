@@ -910,7 +910,6 @@ func TestIMessageProviderAIHandOffNeverEnabledBeforeBridge(t *testing.T) {
 			var h *Manager
 			var logPath string
 			if tc.forward {
-				needsIMessageModule(t)
 				h, logPath = imessageAIForwardStagedHub(t, tc.aiOff)
 			} else {
 				rec := &imessageRouteRecorder{}
@@ -1005,7 +1004,6 @@ func TestIMessageProviderAIHandOffNeverEnabledBeforeBridge(t *testing.T) {
 
 // Rolling back a held package preserves the saved switch without restarting sharing.
 func TestIMessageProviderAIOffRollbackRestoresBuiltin(t *testing.T) {
-	needsIMessageModule(t)
 	ctx := context.Background()
 
 	h := builtinIMessageConnectorHub(t, "")
@@ -1315,7 +1313,6 @@ func assertBuiltinMessagesHeld(t *testing.T, h *Manager) {
 }
 
 func TestIMessageProviderAIRollbackPreservesOwnerChoice(t *testing.T) {
-	needsIMessageModule(t)
 	ctx := t.Context()
 	for _, staged := range []bool{true, false} {
 		h := builtinIMessageConnectorHub(t, "")

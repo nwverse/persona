@@ -16,7 +16,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -36,11 +35,12 @@ type protoFrame struct {
 
 func packageDir(t *testing.T) string {
 	t.Helper()
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("runtime.Caller failed")
+	// Go runs the tests in the package directory even with -trimpath.
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
 	}
-	return filepath.Dir(file)
+	return dir
 }
 
 // buildNodeBinary builds the real main package into a temp file with the Go toolchain running the tests.
@@ -48,7 +48,7 @@ func buildNodeBinary(t *testing.T) string {
 	t.Helper()
 	goBin, err := exec.LookPath("go")
 	if err != nil {
-		t.Skip("the Go toolchain is not on PATH; cannot build the node binary for the stderr test")
+		t.Fatal(err)
 	}
 	bin := filepath.Join(t.TempDir(), "imessage")
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)

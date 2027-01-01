@@ -1194,7 +1194,7 @@ Keep the fixtures while any supported upgrade, rollback or restore still has the
 | Edge | Current consumer and behavior | Exit condition |
 | --- | --- | --- |
 | [Session import](../../server/internal/node/session_state_compat.go) | Restored pre-Postgres computers read `sessions.json` and send ordinary `state.put` events. A failed write keeps the source for retry. A completed upload archives it as `.migrated`. Corrupt input goes to `.corrupt`. | Retire when every supported restore source has hub-backed session state or a separate importer. Never delete old files during startup. |
-| [Built-in RPC names](../../server/internal/node/builtin_compat.go) | Hubs predating `builtin_programs` use `computer.*`, `browser.*` and five `connector.*` calls. The last group keeps its method name and the installed package's live lease takes priority. | Retire direct names when all supported hub versions use `plugin.node.call`, including after rollback. Keep connector names inside its payload. |
+| [Built-in RPC names](../../server/internal/node/builtin_compat.go) | Hubs predating `builtin_programs` use `computer.*`, `browser.*` and five `connector.*` calls. Managers also use the direct name when the node omits the program ID. A live Messages lease takes priority on both routes. | Retire direct names when all supported hub versions use `plugin.node.call`, including after rollback. Keep connector names inside its payload. |
 | [MCP registration](../../server/internal/node/generated.go) | All supported hubs recognize the current namespace. Older processes and stored transcripts may still name the alias. | Keep historical readers and the restricted alias process until existing registrations can no longer launch it. |
 | [Route translation](../../server/internal/node/route_compat.go) | Older managers and single-route writers omit `route_epoch`. Supplied epochs are fenced against the canonical session. External runtimes receive their own session ID without manager lease fields. | Require the epoch only when every supported writer, including single-route calls, supplies it. Keep runtime translation until the runtime contract itself changes. |
 | [Closed task cleanup](../../server/internal/node/taskworkspace/local/worktree_reclaim.go) | Older managers send `worktree.reclaim` for a registered checkout on its exact task branch. The managed workspace deletion guard still applies. | Remove when all supported managers and outstanding cleanup requests use workspace receipts. |
@@ -1202,6 +1202,26 @@ Keep the fixtures while any supported upgrade, rollback or restore still has the
 Regression coverage includes `TestLegacyStateRetryAndWireRoundTrip`, `TestBuiltinProgramsAnswerLikeTheirOldNames`,
 `TestConfigureHubFeaturesNarrowsSharedMCPConfig`, `TestRouteEpochCompatibilityAcrossVersions` and
 `TestNodeRouteEpochFencingOnResumeWakeAndAlias` in the node package.
+
+### Messages after Manager rollback (#52382)
+
+Operators can restore a Manager independently of its Mac. In both
+[v0.30.0](https://github.com/nwverse/persona/blob/v0.30.0/server/internal/extmgr/builtin_programs.go#L75-L86) and
+[v0.31.0](https://github.com/nwverse/persona/blob/v0.31.0/server/internal/extmgr/builtin_programs.go#L75-L86),
+[`callIMessageMac`](https://github.com/nwverse/persona/blob/v0.31.0/server/internal/extmgr/imessage.go#L53)
+selects `plugin.node.call` only when `builtin_programs` contains `imessage`. Otherwise it sends
+`connector.list`, `connector.chats`, `connector.older`, `connector.changes` or `connector.search` directly.
+The Manager selects once per call. A failed package call never triggers a second read.
+
+Both routes use the leased program while it owns the slot. Without a lease, a full node uses the
+[standalone extension's reader](../../extensions/imessage/legacy/reader.go) through `imessageport`.
+A hub that publishes module flags must enable `module.imessage`. Hubs without flags retain the old default.
+With the module off or trimmed out, the node omits the program ID and reports an empty list without a lease.
+It still advertises `builtin_handoffs` for the official package. Retiring the reader also requires that no
+supported Manager can need a read without a lease, even when it sends the wrapped call.
+
+`TestIMessageReaderAfterRollback`, `TestPluginIMessageHandoff` and `TestIMessageReaderMatrix` cover the
+reader, lease priority and Manager routing respectively.
 
 ## Start-defaults field convergence (#11719)
 

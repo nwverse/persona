@@ -60,7 +60,7 @@ func seedHasEntries(data json.RawMessage) bool {
 }
 
 func (h *Manager) addStandardBuiltins(reg *extension.Registry) {
-	for _, desc := range builtinext.StandardExtensions(moduleswitch.Set{}) {
+	for _, desc := range append(builtinext.StandardExtensions(moduleswitch.Set{}), h.opts.ExtraBuiltins...) {
 		if err := h.addStandardBuiltin(reg, desc); err != nil {
 			h.logf("standard extension %s: %v", desc.Subcommand, err)
 		}

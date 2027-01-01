@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/extension"
 )
 
@@ -14,11 +13,8 @@ import (
 // package nor counts states for them, the apps' settings see no node_machines nor added confirm (nothing shown
 // changes), and a machine that connects still gets what it always got from cua and ego.
 func TestBuiltinExtensionsAreBuiltinNodePrograms(t *testing.T) {
-	h, _ := extensionTestHub(t)
-	ids := []string{cuaExtensionID, egoExtensionID}
-	if _, ok := builtinext.LookupProgram("imessage"); ok { // the iMessage extension is its module's: absent without it (persona_without_imessage, persona_core_only)
-		ids = append(ids, imessageExtensionID)
-	}
+	h := legacyIMessageMarketHub(t)
+	ids := []string{cuaExtensionID, egoExtensionID, imessageExtensionID}
 	for _, id := range ids {
 		p := h.extensions.reg.Get(id)
 		if p == nil || !p.Manifest.Node.Builtin() || p.Manifest.NodeProgram() != nil {

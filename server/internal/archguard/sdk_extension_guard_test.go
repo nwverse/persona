@@ -22,6 +22,7 @@ const (
 	sdkGuardSDK        = sdkGuardRepo + "/sdk/go"
 	sdkGuardPlugins    = sdkGuardModule + "/plugins"    // retired legacy plugin directory; must not return
 	sdkGuardExtensions = sdkGuardModule + "/extensions" // holds in-repo standalone standard extension modules
+	sdkGuardMessages   = "github.com/nwverse/persona-extensions/extensions/imessage"
 )
 
 // sdkWithin says the import path p is path or a package under it.
@@ -132,14 +133,10 @@ func sdkImports(t *testing.T, dir string) map[string][]string {
 }
 
 // The SDK is what extensions may use of this repository, let through by its path: every file is read whatever its build
-// constraints, and it imports nothing of this repository but itself (no server package). The SDK is the only code of
-// this repository a build takes from outside server/: the server's go.mod puts no other local directory outside server/,
-// nor a version of this repository's code, in place of a module, and a workspace in the repository (an editor's, say)
-// uses only the server and the SDK. An in-repo standard extension module directly under server/extensions/<id> may be
-// replaced 1:1 by ./extensions/<id> in server/go.mod so same-source modules build offline, provided its own go.mod and
-// every .go file in it satisfy strict isolation (no symlinks, no server/internal or sibling-extension imports, no nested
-// sub-modules). So all code in a build of the server is the server's (held by these guards), an audited in-repo
-// extension module's, the SDK's or a published module's.
+// constraints, and it imports nothing of this repository but itself (no server package). Only the SDK and audited
+// extension modules may be local replacements. A server workspace still uses only the server and SDK. The node's
+// rollback reader lives in its standalone module (#52382) and gets the same isolation audit as server/extensions.
+// Only the tagged node composition root may import its legacy entry point.
 func TestTheSDKStandsAlone(t *testing.T) {
 	sdkDir := filepath.Join(serverDir, "..", "sdk", "go")
 	repoRootDir := filepath.Join(serverDir, "..")
@@ -177,6 +174,13 @@ func TestTheSDKStandsAlone(t *testing.T) {
 	if err := json.Unmarshal(out, &mod); err != nil {
 		t.Fatal(err)
 	}
+	for _, file := range serverGoFiles(t) {
+		for _, imp := range file.imports {
+			if sdkWithin(imp, sdkGuardMessages) && (file.pkg != modulesNode || file.name != "imessage.go" || imp != sdkGuardMessages+"/legacy") {
+				t.Errorf("%s/%s imports %s outside the node rollback binding", file.pkg, file.name, imp)
+			}
+		}
+	}
 	serverRoot := sdkResolved(t, serverDir)
 	for _, r := range mod.Replace {
 		if r.Old.Path == sdkGuardSDK && r.New.Path == "../sdk/go" && r.New.Version == "" {
@@ -195,7 +199,7 @@ func TestTheSDKStandsAlone(t *testing.T) {
 }
 
 // validateServerExtensionReplace reports whether a replace entry in server/go.mod matches an exact 1:1 in-repo
-// standard extension module (github.com/nwverse/persona/server/extensions/<id> => ./extensions/<id>) and audits that
+// standard extension module (server/extensions/<id> or the standalone rollback reader) and audits that
 // extension module's go.mod and Go sources. Entries that do not match the exact 1:1 pattern return matched=false so
 // the caller falls through to sdkBadReplace.
 func validateServerExtensionReplace(goBin, serverRoot, oldPath, newPath, newVersion string) (matched bool, problems []string) {
@@ -203,15 +207,18 @@ func validateServerExtensionReplace(goBin, serverRoot, oldPath, newPath, newVers
 		return false, nil
 	}
 	id, ok := strings.CutPrefix(oldPath, sdkGuardExtensions+"/")
-	if !ok || id == "" || id == "." || id == ".." || strings.ContainsAny(id, `/\`) {
-		return false, nil
-	}
-	if newPath != "./extensions/"+id {
-		return false, nil
-	}
 	extParent := filepath.Join(serverRoot, "extensions")
+	sdkPath := "../../../sdk/go"
+	standalone := oldPath == sdkGuardMessages && newPath == "../extensions/imessage"
+	if standalone {
+		id = "imessage"
+		extParent = filepath.Join(filepath.Dir(serverRoot), "extensions")
+		sdkPath = "../../sdk/go"
+	} else if !ok || id == "" || id == "." || id == ".." || strings.ContainsAny(id, `/\`) || newPath != "./extensions/"+id {
+		return false, nil
+	}
 	if info, err := os.Lstat(extParent); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return true, []string{"server/extensions is not a real directory"}
+		return true, []string{"extension parent is not a real directory"}
 	}
 	dir := filepath.Join(extParent, id)
 	if info, err := os.Lstat(dir); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
@@ -219,11 +226,11 @@ func validateServerExtensionReplace(goBin, serverRoot, oldPath, newPath, newVers
 	}
 	realExtParent, err := filepath.EvalSymlinks(extParent)
 	if err != nil {
-		return true, []string{fmt.Sprintf("resolve server/extensions: %v", err)}
+		return true, []string{fmt.Sprintf("resolve extension parent: %v", err)}
 	}
 	realDir, err := filepath.EvalSymlinks(dir)
 	if err != nil || !sdkInside(realDir, realExtParent) {
-		return true, []string{fmt.Sprintf("extensions/%s escapes server/extensions", id)}
+		return true, []string{fmt.Sprintf("extensions/%s escapes its parent", id)}
 	}
 	gomod := filepath.Join(dir, "go.mod")
 	if info, err := os.Lstat(gomod); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
@@ -247,12 +254,15 @@ func validateServerExtensionReplace(goBin, serverRoot, oldPath, newPath, newVers
 		problems = append(problems, fmt.Sprintf("extensions/%s/go.mod declares module %q, want %q", id, mod.Module.Path, oldPath))
 	}
 	for _, r := range mod.Require {
-		if sdkWithin(r.Path, sdkGuardRepo) && !sdkWithin(r.Path, sdkGuardSDK) {
+		if sdkWithin(r.Path, sdkGuardRepo) && !sdkWithin(r.Path, sdkGuardSDK) || standalone && forbiddenExtensionGoModule(id, r.Path) != "" {
 			problems = append(problems, fmt.Sprintf("extensions/%s requires %s: an extension module may use only the SDK from this repository", id, r.Path))
 		}
 	}
 	for _, r := range mod.Replace {
-		if r.Old.Path == sdkGuardSDK && r.New.Path == "../../../sdk/go" && r.New.Version == "" {
+		if standalone && r.Old.Path == "github.com/nwverse/persona-extensions/pluginkit" && r.New.Path == "../../pluginkit" && r.New.Version == "" {
+			continue // the standalone command uses pluginkit, the reader does not
+		}
+		if r.Old.Path == sdkGuardSDK && r.New.Path == sdkPath && r.New.Version == "" {
 			continue // the SDK, from its directory in this repository
 		}
 		if why := sdkBadReplace(r.Old.Path, r.New.Path, r.New.Version); why != "" {
@@ -271,6 +281,15 @@ func validateServerExtensionReplace(goBin, serverRoot, oldPath, newPath, newVers
 		rel, _ := filepath.Rel(serverRoot, path)
 		rel = filepath.ToSlash(rel)
 		if d.Type()&os.ModeSymlink != 0 {
+			// The fixture link recorded in port.json must point to the real testdata tree
+			// audited by this same walk. It cannot bring in files from outside the module.
+			if standalone && path == filepath.Join(dir, "internal", "imessage", "testdata") {
+				target, err := os.Readlink(path)
+				fi, statErr := os.Lstat(filepath.Join(dir, "testdata"))
+				if err == nil && filepath.ToSlash(target) == "../../testdata" && statErr == nil && fi.IsDir() {
+					return nil
+				}
+			}
 			problems = append(problems, fmt.Sprintf("%s is a symbolic link: an extension module's files are its own", rel))
 			return nil
 		}
@@ -289,7 +308,7 @@ func validateServerExtensionReplace(goBin, serverRoot, oldPath, newPath, newVers
 			return nil // cannot be built, so it imports nothing
 		}
 		for _, imp := range imps {
-			if !sdkOwn(imp, oldPath) {
+			if !sdkOwn(imp, oldPath) || standalone && forbiddenExtensionGoModule(id, imp) != "" {
 				problems = append(problems, fmt.Sprintf("%s imports %s: an extension module may import only stdlib, third-party modules, the SDK, or itself", rel, imp))
 			}
 		}
@@ -668,11 +687,40 @@ func TestServerExtensionReplaceGuard(t *testing.T) {
 		}
 	})
 
+	t.Run("standalone reader uses the same source audit", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, "extensions/imessage/go.mod", "module "+sdkGuardMessages+"\n\ngo 1.25.0\n")
+		check := func(wantOK bool) {
+			t.Helper()
+			matched, problems := validateServerExtensionReplace(goBin, filepath.Join(root, "server"), sdkGuardMessages, "../extensions/imessage", "")
+			if !matched || (len(problems) == 0) != wantOK {
+				t.Fatalf("matched=%v problems=%q, want audited and valid=%v", matched, problems, wantOK)
+			}
+		}
+		check(true)
+		if runtime.GOOS != "windows" {
+			writeFile(t, root, "extensions/imessage/internal/imessage/reader.go", "package imessage\n")
+			link := filepath.Join(root, "extensions", "imessage", "internal", "imessage", "testdata")
+			if err := os.Symlink("../../testdata", link); err != nil {
+				t.Fatal(err)
+			}
+			check(false)
+			writeFile(t, root, "extensions/imessage/testdata/fixture.go", "package fixture\n")
+			check(true)
+		}
+		for _, imp := range []string{sdkGuardModule + "/internal/node", "github.com/nwverse/persona-extensions/extensions/other"} {
+			writeFile(t, root, "extensions/imessage/legacy/reader.go", "package legacy\nimport _ "+strconv.Quote(imp)+"\n")
+			check(false)
+		}
+	})
+
 	t.Run("non-matching replacements fall through to sdkBadReplace", func(t *testing.T) {
 		root := newValidRoot(t, "sample")
 		for _, tc := range []struct {
 			name, oldPath, newPath, newVersion string
 		}{
+			{"standalone sibling", "github.com/nwverse/persona-extensions/extensions/other", "../extensions/other", ""},
+			{"redirected reader", sdkGuardMessages, "../extensions/other", ""},
 			{"foreign alias to extension dir", "example.com/foo", "./extensions/sample", ""},
 			{"mismatched extension alias", sdkGuardExtensions + "/other", "./extensions/sample", ""},
 			{"subpath inside extensions", sdkGuardExtensions + "/sample/sub", "./extensions/sample/sub", ""},

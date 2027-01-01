@@ -12,14 +12,23 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connector/conformance/imessagetest"
 	"github.com/nwverse/persona/server/internal/imessagewire"
-	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
-func needsIMessageModule(t *testing.T) {
+// Simulate a pre-retirement Manager only for the lifetime of this fixture.
+// Its old personad subcommand runs the real standalone connector over stdio.
+func legacyIMessageManager(t *testing.T) *Manager {
 	t.Helper()
-	if _, ok := builtinext.LookupProgram(imessagewire.ID); !ok {
-		t.Skip("Messages is not in this build")
-	}
+	h := newTestManager(t)
+	h.opts.BuiltinExecutable, h.opts.ExtraBuiltins = imessagetest.LegacyBuiltin(t)
+	return h
+}
+
+func legacyIMessageMarketHub(t *testing.T) *Manager {
+	t.Helper()
+	h := legacyIMessageManager(t)
+	h.store = &marketTestStore{extensionStore: newExtensionStore()}
+	startTestExtensions(t, h)
+	return h
 }
 
 // Start only the Messages slot. Fence tests need a registered connector but
@@ -48,7 +57,6 @@ func startTestMessages(t *testing.T, h *Manager, machine string, run bool) {
 
 func newTestIMessage(t *testing.T) connector.Connector {
 	t.Helper()
-	needsIMessageModule(t)
 	return imessagetest.Open(t)
 }
 
@@ -58,14 +66,11 @@ func imessagePersonKey(handle string) string {
 	return hex.EncodeToString(sum[:6])
 }
 
-// Without the iMessage module (persona_without_imessage, persona_core_only), or with it switched off in the `modules`
-// setting the manager started with, the manager has no Messages connector, even with manager.json's imessage.machine
-// set: none is registered, there is no built-in Messages extension, and /api/v1/imessage answers that it is not
-// configured.
+// A real Manager has no built-in Messages connector, even with a saved Mac.
 func TestIMessageManagerWithoutBuiltin(t *testing.T) {
 	h := newTestManager(t)
-	if _, ok := builtinext.LookupProgram("imessage"); ok { // built in: switched off at run time, absent the same way
-		h.SyncModules(moduleswitch.Off("imessage"))
+	if _, ok := builtinext.LookupProgram(imessagewire.ID); ok {
+		t.Fatal("Messages was registered globally")
 	}
 	h.connectors = connector.NewRegistry(nil)
 	h.cfg.IMessage = &imessagewire.Config{Machine: "mac"}
