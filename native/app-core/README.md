@@ -620,7 +620,9 @@ still requires exactly 12 production JNI exports on each ABI.
 - A new Finished row supplies its actual `triage` decision and clock before Seen. On the worker, also compare
   `relatedKeys` for that task and `triageTodos` for the tray inventory, not the manager's board. Mixed managers,
   missing active sessions, ambiguous legacy pending counts and local-only card or parent overrides are unsupported.
-- `resolveHubRoute` compares the complete `HubLinks.parse` page and paired hub or refusal before routing.
+- `resolveHubRoute` observes the complete `HubLinks.parse` page and paired hub or refusal before routing.
+  The navigation module alone translates Android route keys. The worker invokes that conversion after admission;
+  the data observer compares only neutral values. Only the Debug integration test depends on the navigation library.
   Unnamed or duplicate profiles, client-only screens, encoded traversal, conflicting owners and other unsupported
   syntax cannot count as matches. No link is opened by the observer.
 

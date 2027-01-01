@@ -1,6 +1,7 @@
 package persona.core.data
 
 import java.time.Instant
+import kotlinx.serialization.json.JsonObject
 import persona.core.contracts.FeedItem
 import persona.core.contracts.Interaction
 import persona.core.contracts.Session
@@ -16,7 +17,6 @@ import persona.core.domain.inbox.InboxListSettings
 import persona.core.domain.tasks.AssistantEntries
 import persona.core.domain.tasks.Triage
 import persona.core.inbox.InboxSnapshot
-import persona.core.navigation.HubLinks
 
 /** The compiler removes the entire branch, including argument evaluation, before shrinking. */
 object ProjectionAdapters {
@@ -26,7 +26,7 @@ object ProjectionAdapters {
         local: AssistantEntries) = Unit
     fun triageGroups(todos: List<Todo>, sessions: List<Session>, cards: List<Interaction>, now: Long, restored: Map<String, Long>) = Unit
     fun triage(todo: Todo, sessions: Map<SessionKey, Session>, now: Long, local: Triage) = Unit
-    fun deepLinks(url: String, hubs: List<HubLinks.Hub>, local: HubLinks.Result) = Unit
+    fun deepLinks(url: String, count: Int, profiles: () -> List<Pair<String, List<String>>>, decision: () -> JsonObject?) = Unit
     internal fun needsYou(raw: List<Session>, cards: List<Interaction>, mutes: HubPreferenceSet, viewed: List<Session>) = Unit
     fun search(query: String, sessions: List<Session>, covered: Set<String?>, machines: Map<String, String>,
         pins: Set<String>, now: Instant, local: List<Session>, limit: Int) = Unit

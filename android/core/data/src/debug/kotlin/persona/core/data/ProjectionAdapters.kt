@@ -1,6 +1,7 @@
 package persona.core.data
 
 import java.time.Instant
+import kotlinx.serialization.json.JsonObject
 import persona.core.contracts.FeedItem
 import persona.core.contracts.Interaction
 import persona.core.contracts.Session
@@ -16,7 +17,6 @@ import persona.core.domain.inbox.InboxListSettings
 import persona.core.domain.tasks.AssistantEntries
 import persona.core.domain.tasks.Triage
 import persona.core.inbox.InboxSnapshot
-import persona.core.navigation.HubLinks
 
 /** Capture only published snapshots and the original Kotlin decisions. No native result returns to the caller. */
 object ProjectionAdapters {
@@ -42,7 +42,8 @@ object ProjectionAdapters {
         triage.related(todo)
     }
 
-    fun deepLinks(url: String, hubs: List<HubLinks.Hub>, local: HubLinks.Result) = links.observe(url, hubs, local)
+    fun deepLinks(url: String, count: Int, profiles: () -> List<Pair<String, List<String>>>, decision: () -> JsonObject?) =
+        links.observe(url, count, profiles, decision)
 
     internal fun needsYou(raw: List<Session>, cards: List<Interaction>, mutes: HubPreferenceSet, viewed: List<Session>) =
         attention.observe(raw, cards, mutes, viewed)

@@ -2,6 +2,7 @@ package persona.core.data
 
 import java.io.File
 import java.time.Instant
+import java.time.ZoneOffset
 import java.util.logging.Handler
 import java.util.logging.LogRecord
 import java.util.logging.Logger
@@ -35,6 +36,12 @@ import persona.core.contracts.JsonCodec
 import persona.core.contracts.Session
 import persona.core.contracts.SessionBot
 import persona.core.contracts.api.HubPreferenceSet
+import persona.core.contracts.generated.OwnerAsk
+import persona.core.contracts.generated.TodoLine
+import persona.core.contracts.generated.TodoListSection
+import persona.core.contracts.generated.TodoPhase
+import persona.core.contracts.generated.TodoReason
+import persona.core.contracts.generated.TodoSummary
 import persona.core.contracts.withAgentViews
 import persona.core.domain.FixtureReader
 import persona.core.domain.inbox.InboxBar
@@ -48,6 +55,7 @@ import persona.core.domain.tasks.assistantEntries
 import persona.core.domain.tasks.triage
 import persona.core.inbox.InboxSnapshot
 import persona.core.navigation.HubLinks
+import persona.core.navigation.shadowLinkDecision
 import persona.core.rustcore.RustCoreProjections
 
 class ShadowProjectionAdaptersTest {
@@ -232,6 +240,19 @@ class ShadowProjectionAdaptersTest {
         observe(chat, main, todos, sessions, requests, plans, feed, at, emptyMap(), false, local)
     }
 
+    @Test fun taskReplayKeepsOnlyTheGeneratedDecisionFieldsAndPreservesWaitPresence() {
+        for (canWait in listOf(true, false, null)) {
+            val expected = TodoSummary(phase = TodoPhase.Waiting, section = TodoListSection.CanWait,
+                reason = TodoReason.CanWait, canWait = canWait)
+            val view = expected.copy(line = TodoLine(key = "line-private"), rank = 3,
+                asks = listOf(OwnerAsk(id = "ask-private", text = "content-private")))
+            val encoded = taskRecord(todo.copy(view = view), ZoneOffset.UTC).getValue("view").jsonObject
+            assertEquals(expected, JsonCodec.decodeFromJsonElement<TodoSummary>(encoded))
+            assertEquals(if (canWait == null) 3 else 4, encoded.size)
+            assertFalse(encoded.toString().contains("private"))
+        }
+    }
+
     @Test fun entriesCompareTheAndroidSplitAndTrayThroughHostJni() {
         val cases = FixtureReader.read("entries") + FixtureReader.read("entries/tray").filter { it.file == "cases.json" }
         assertEquals(77, cases.size)
@@ -292,6 +313,17 @@ class ShadowProjectionAdaptersTest {
         }
     }
 
+    private fun ShadowDeepLinksAdapter.observe(url: String, profiles: List<HubLinks.Hub>, local: HubLinks.Result) {
+        val caller = Thread.currentThread()
+        observe(url, profiles.size, {
+            check(Thread.currentThread() !== caller)
+            profiles.map { it.id to it.addresses }
+        }, {
+            check(Thread.currentThread() !== caller)
+            shadowLinkDecision(url, local)
+        })
+    }
+
     @Test fun shellParserAndRealJniAgreeOnAllSharedPairingsPagesAndRefusals() {
         val file = File(System.getProperty("persona.repo.root"), "spec/fixtures/deep-links/cases.json")
         val doc = Json.parseToJsonElement(file.readText()).jsonObject
@@ -345,7 +377,7 @@ class ShadowProjectionAdaptersTest {
                 at, emptyMap(), false, entries)
             ProjectionAdapters.triageGroups(tasks, sessions, emptyList(), at, emptyMap())
             ProjectionAdapters.triage(todo, sessions.associateBy { it.key }, at, placed)
-            ProjectionAdapters.deepLinks(link, hubs, result)
+            ProjectionAdapters.deepLinks(link, hubs.size, { hubs.map { it.id to it.addresses } }, { shadowLinkDecision(link, result) })
             ProjectionAdapters.worker.awaitIdle()
             assertEquals(5, reports.size)
             assertNotEquals(caller, threads.single())

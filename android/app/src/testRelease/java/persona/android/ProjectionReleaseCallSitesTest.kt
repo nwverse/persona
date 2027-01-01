@@ -22,7 +22,8 @@ class ProjectionReleaseCallSitesTest {
                 val code = checkNotNull(javaClass.getResourceAsStream("/$file")).use { it.readBytes().toString(Charsets.ISO_8859_1) }
                 for (ref in listOf("persona/core/data/ProjectionAdapters", "persona/core/rustcore/RustCoreProjections",
                     "persona/core/data/ShadowEntriesAdapter", "persona/core/data/ShadowTriageAdapter",
-                    "persona/core/data/ShadowDeepLinksAdapter", "persona/core/data/ShadowProjectionWorker")) {
+                    "persona/core/data/ShadowDeepLinksAdapter", "persona/core/data/ShadowProjectionWorker",
+                    "persona/core/navigation/ShadowLinkDecisionKt", "shadowLinkDecision")) {
                     assertFalse("$file -> $ref", code.contains(ref))
                 }
             }

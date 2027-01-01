@@ -22,6 +22,7 @@ import persona.core.navigation.ConversationKind
 import persona.core.navigation.HubFileRoute
 import persona.core.navigation.HubLinks
 import persona.core.navigation.HubPage
+import persona.core.navigation.shadowLinkDecision
 import persona.core.navigation.MachineDetailRoute
 import persona.core.navigation.MessageJumps
 import persona.core.navigation.Navigator
@@ -175,7 +176,8 @@ internal fun resolveHubRoute(link: String, hubs: List<String>, namespace: String
         group.hubs.map { member -> HubLinks.Hub(member.hubId, if (group.id == selectedId) hubs else emptyList()) }
     }
     val result = HubLinks.parse(link, profiles)
-    if (ProjectionAdapters.enabled) ProjectionAdapters.deepLinks(link, profiles, result)
+    if (ProjectionAdapters.enabled) ProjectionAdapters.deepLinks(link, profiles.size,
+        { profiles.map { it.id to it.addresses } }, { shadowLinkDecision(link, result) })
     if (result !is HubLinks.Result.Page) return null
     return resolveHubPage(result.page, namespace, sessions, assistant, groups, result.hub?.takeIf { it.isNotBlank() })
 }

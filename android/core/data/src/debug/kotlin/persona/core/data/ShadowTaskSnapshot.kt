@@ -15,6 +15,7 @@ import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
 import persona.core.contracts.TodoPRStatus
 import persona.core.contracts.Workflow
+import persona.core.contracts.generated.TodoSummary
 
 // Even the related-keys operation requires a complete task identity and both timestamps.
 internal fun Todo.hasTaskIdentity() = id.isNotBlank() && !createdAt.isNullOrBlank() && !updatedAt.isNullOrBlank()
@@ -78,12 +79,12 @@ internal fun taskRecord(t: Todo, zone: ZoneId) = buildJsonObject {
         put("dismissed_at", a.dismissedAt)
         if (!a.startError.isNullOrEmpty()) put("start_error", "present")
     } }))
-    t.view?.let { view -> put("view", buildJsonObject {
-        put("phase", view.phase.raw)
-        put("section", view.section.raw)
-        put("reason", view.reason.raw)
-        put("can_wait", view.canWait)
-    }) }
+    t.view?.let { view ->
+        // Use the generated wire names without copying display lines or owner questions into the replay.
+        put("view", JsonCodec.encodeToJsonElement(TodoSummary(
+            phase = view.phase, section = view.section, reason = view.reason, canWait = view.canWait,
+        )))
+    }
     t.wait?.let { put("wait", buildJsonObject { put("kind", it.kind.raw) }) }
     t.ask?.let { ask -> put("ask", buildJsonObject {
         put("outcome", ask.outcome)

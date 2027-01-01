@@ -7,6 +7,8 @@ import org.junit.Test
 class ProjectionReleaseIsolationTest {
     @Test fun noWorkerAdaptersNativeWrappersOrRuntimeSwitch() {
         assertFalse(ProjectionAdapters.enabled)
+        val stub = ProjectionAdapters::class.java.getResourceAsStream("ProjectionAdapters.class")!!.use { it.readBytes() }
+        assertFalse(stub.toString(Charsets.ISO_8859_1).contains("persona/core/navigation/"))
         assertFalse(BuildConfig::class.java.declaredFields.any { it.name == "COMPARE_PROJECTIONS" })
         for (name in listOf("persona.core.data.ShadowNeedsYouAdapter", "persona.core.data.ShadowSessionSearchAdapter",
             "persona.core.data.ShadowInboxAdapter", "persona.core.data.ShadowEntriesAdapter",
