@@ -370,16 +370,12 @@ func (s *Service) redactedNotice(ctx context.Context, l i18n.Lang, space string)
 // sessionSpacePolicyBlocked reports whether session sid lives in an isolated/redacting track on
 // settings.MachineID, MainMachineID, hintMachine, or any known device.
 func (s *Service) sessionSpacePolicyBlocked(ctx context.Context, hintMachine, sid string, toMain ...bool) bool {
-	if sid == "" {
-		return false
-	}
-	if s.selfPolicy(ctx, sid).BlocksTaskTransfer(toMain...) {
-		return true
+	if sid == "" || s.selfPolicy(ctx, sid).BlocksTaskTransfer(toMain...) {
+		return sid != ""
 	}
 	seen := map[string]bool{}
 	checkMachine := func(mid string) bool {
-		mid = s.canonical(mid)
-		if mid == "" || seen[mid] {
+		if mid = s.canonical(mid); mid == "" || seen[mid] {
 			return false
 		}
 		seen[mid] = true

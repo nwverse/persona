@@ -193,20 +193,6 @@ func DisplayCapability(capability, deliveredMode string) string {
 	return strings.TrimSpace(capability)
 }
 
-// CallerBlocksFullAccessInheritance reports whether caller restriction flags disallow inheriting the owner's
-// global Full access tier on bare `capability: "workspace"` or autonomous writable role-pipeline stages for
-// gated plan dispatches (`task_plan` / `role_pipeline`).
-//
-// Structural and trust-boundary restrictions (guest, external watch wake, external/outward origin not cleared
-// as an eligible owner channel, active meeting/JustMe turn, or trust-lookup failure) always fail closed.
-// Ordinary external-data turn taint is excluded only on gated plan paths where dispatch admission (owner Start
-// card vs autonomous gate) is decided separately and omitting `capability` resolves via TaskDefault without
-// consulting whole-turn external-data taint; ungated direct starts (`agent_start`, `dispatch_start`, and
-// task-leader worker starts) continue to treat `tainted` as fail-closed.
-func CallerBlocksFullAccessInheritance(guest, waking, external, meeting, failed bool) bool {
-	return guest || waking || external || meeting || failed
-}
-
 // InheritFullAccessOverBareWorkspace returns capability cleared to "" when a bare `capability: "workspace"`
 // argument on a writable dispatch should inherit the owner's configured global Full access tier instead of
 // silently downgrading to `acceptEdits`; otherwise it returns capability unchanged. Callers frequently treat
@@ -220,7 +206,7 @@ func CallerBlocksFullAccessInheritance(guest, waking, external, meeting, failed 
 //   - the task is not read-only (`!readonly`),
 //   - the owner's explicitly persisted global tier is Full access (`explicitGlobalTier == TierFullAccess`),
 //   - the caller's verified capability ceiling is `"full"`,
-//   - the caller has no guest, meeting, inbox, non-owner-channel outward/external, external-watch-wake, or trust-check restriction,
+//   - the caller has no guest, meeting, inbox, non-owner-channel outward/external, external-watch-wake, taint, or trust-check restriction,
 //   - no continuation execution grant or read-only scope-change gate binds the task (`!boundContinuation`).
 func InheritFullAccessOverBareWorkspace(capability, permission string, readonly bool, explicitGlobalTier, callerCeiling string, callerRestricted, boundContinuation bool) string {
 	if readonly || boundContinuation || callerRestricted ||

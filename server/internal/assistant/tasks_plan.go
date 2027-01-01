@@ -437,7 +437,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 		if capCeiling, _ := s.callerCapabilityCeiling(ctx, machine, caller, scope == nil); true {
-			t.Capability = dispatchcap.InheritFullAccessOverBareWorkspace(t.Capability, asked, t.Readonly, s.settings(ctx).Permissions.SavedTier(), capCeiling, s.callerRestrictions(ctx, s.canonical(dispatchMachine), dispatchSession, true).blocksFullAccessInheritance() || t.InboxItem != "" || (scope != nil && (scope.task.InboxItem != "" || s.callerRestrictions(ctx, s.canonical(machine), caller) != (callerRestrictions{}))), t.ExecutionDecisionID != "" || t.ReadonlyScopeChange)
+			t.Capability = dispatchcap.InheritFullAccessOverBareWorkspace(t.Capability, asked, t.Readonly, s.settings(ctx).Permissions.SavedTier(), capCeiling, s.callerRestrictions(ctx, s.canonical(dispatchMachine), dispatchSession, true) != (callerRestrictions{}) || t.InboxItem != "" || (scope != nil && (scope.task.InboxItem != "" || s.callerRestrictions(ctx, s.canonical(machine), caller) != (callerRestrictions{}))), t.ExecutionDecisionID != "" || t.ReadonlyScopeChange)
 		}
 		if err := t.ModelAliases.Validate(); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)

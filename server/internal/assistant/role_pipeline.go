@@ -827,7 +827,7 @@ func (s *Service) autonomousPlanStagePermission(ctx context.Context, t Todo, sta
 		}
 	}, err == nil && clear && (p == nil || planInForce(t, p) || (p.State == planStarted && at >= 0 && permconfirm.ValidateReplacementOwner(p.Conversation, t.Origin, pt.Supervisor, supervisorOf(t), func() string { lead, _ := s.defaultPlanSupervisor(ctx, p.Conversation, pt.Parent); return lead }) == nil)), pt.Readonly, pt.PermissionDeferred, pt.Permission, pt.Capability,
 		s.settings(ctx).Permissions.Tier(), ceiling,
-		t.InboxItem != "" || t.Origin == "" || t.Origin == conversationhistory.OriginInbox || s.callerRestrictions(ctx, s.canonical(originMachine), t.Origin, true).blocksFullAccessInheritance(), role, tiers)
+		t.InboxItem != "" || t.Origin == "" || t.Origin == conversationhistory.OriginInbox || s.callerRestrictions(ctx, s.canonical(originMachine), t.Origin, true) != (callerRestrictions{}), role, tiers)
 }
 
 func (s *Service) roleLinks(todoID string) *roleLinkHost {

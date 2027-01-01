@@ -1159,7 +1159,7 @@ func TestBareWorkspaceCapabilityInheritsGlobalFullAccessAcrossDispatches(t *test
 		}
 	})
 
-	t.Run("external-data-tainted turn on trusted owner conversation keeps Start card gate yet inherits bypassPermissions once admitted", func(t *testing.T) {
+	t.Run("external-data-tainted turn keeps bare capability=workspace fail-closed at acceptEdits and refuses agent_start", func(t *testing.T) {
 		ctx := autonomy.WithExternalDataTurnContext(context.Background())
 		at := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
 		sessions := []proto.Session{
@@ -1173,8 +1173,9 @@ func TestBareWorkspaceCapabilityInheritsGlobalFullAccessAcrossDispatches(t *test
 			t.Fatal(err)
 		}
 
-		// Both main and lark-owner during an external-data turn: bare capability="workspace" matches omitting capability
-		// (inherits bypassPermissions after admission, rather than silently dropping to acceptEdits).
+		// Both main and lark-owner during an external-data-tainted turn keep bare capability="workspace"
+		// fail-closed at acceptEdits (never silently escalating to bypassPermissions under taint),
+		// and lark-owner still waits on the Start card.
 		for i, conv := range []string{"conv1", "lark-owner"} {
 			args, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
 				"title": "Tainted turn task " + conv, "readonly": false, "role": "worker",
@@ -1196,8 +1197,8 @@ func TestBareWorkspaceCapabilityInheritsGlobalFullAccessAcrossDispatches(t *test
 				env.start(planID)
 			}
 			env.hub.waitStarts(t, i+1)
-			if got := env.hub.startAt(i); got["permission_mode"] != proto.ModeBypass {
-				t.Fatalf("%s tainted-turn admitted bare workspace params = %+v, want permission_mode=bypassPermissions", conv, got)
+			if got := env.hub.startAt(i); got["permission_mode"] != string(proto.DriverPermissionModeAcceptEdits) {
+				t.Fatalf("%s tainted-turn bare workspace params = %+v, want fail-closed permission_mode=acceptEdits", conv, got)
 			}
 		}
 
