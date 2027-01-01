@@ -852,18 +852,20 @@ describe("groupAssistantLines coalescing automated feed notices and auto-section
       expect(countBackgroundGroup(groups[0]!.lines, groups[0]!.entries), mode).toBe(5);
     }
 
-    // Unverdicted fail-visible routed receipts (interrupted, still_running, owner_referenced) stay outside.
+    // Unverdicted fail-visible routed receipts (interrupted, still_running, owner_referenced, blank text) stay outside.
     const [bg1] = buildFoldLines(items.slice(0, 3));
     const lockedReceipts: FeedItem[] = [
       { ...prEventRouted("routed-int", at("2026-12-10T09:11:00Z")), body: { from: "assistant", interrupted: true, text: "Stopped and redirected" } },
       { ...prEventRouted("routed-run", at("2026-12-10T09:12:00Z")), body: { from: "assistant", still_running: true, text: "Still running" } },
       { ...prEventRouted("routed-own", at("2026-12-10T09:13:00Z")), body: { from: "assistant", owner_referenced: true, text: "Owner reference" } },
+      { ...prEventRouted("routed-blank", at("2026-12-10T09:14:00Z")), body: { from: "assistant", text: "   " } },
+      { ...prEventRouted("routed-missing-text", at("2026-12-10T09:14:30Z")), body: { from: "assistant" } },
     ];
     const keptOut = groupAssistantLines([
       { kind: "chat", id: bg1!.id, line: bg1! },
       ...lockedReceipts.map((item): DisplayLine => ({ kind: "feed", id: `feed-${item.id}`, item })),
     ], { coalesceBackground: true });
-    expect(keptOut.map((g) => g.kind)).toEqual(["background_group", "feed", "feed", "feed"]);
+    expect(keptOut.map((g) => g.kind)).toEqual(["background_group", "feed", "feed", "feed", "feed", "feed"]);
   });
 });
 

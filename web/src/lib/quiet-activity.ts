@@ -1,5 +1,5 @@
 import type { FeedItem, TaskPlan } from "./feed";
-import { isConfirmedInboxAutoForward, isInboxAutoForwardFeed, sentByPersona } from "./feed";
+import { hasLockedRoutedBody, isConfirmedInboxAutoForward, isInboxAutoForwardFeed, sentByPersona } from "./feed";
 import { isSettledDispatchedFeed } from "./dispatched-feed";
 import type { Todo } from "./todos";
 import type { ChatLine } from "./turns";
@@ -73,17 +73,7 @@ function inRound(item: FeedItem, line: QuietRound, settlement: BackgroundActivit
   if (!ROUND_FEED.has(item.kind)) return false;
   // A server locked_outside verdict never enters any background group (docs/protocol/protocol.md).
   if (item.timeline?.eligibility === "locked_outside") return false;
-  if (item.kind === "routed" && item.body?.relay === "answer") return false;
-  // Interrupted, still-running, or owner-referenced routed receipts stay fail-visible on the main timeline even when
-  // no server verdict has arrived yet.
-  if (item.kind === "routed" && (
-    item.body?.interrupted === true
-    || item.body?.still_running === true
-    || item.body?.owner_quoted === true
-    || item.body?.owner_subscribed === true
-    || item.body?.owner_referenced === true
-    || Boolean(item.body?.owner_reference)
-  )) return false;
+  if (item.kind === "routed" && (item.body?.relay === "answer" || hasLockedRoutedBody(item))) return false;
   // A task card may move only after its live to-do/plan proves terminal settlement. Running, waiting, failed,
   // interrupted or unknown cards stay on the main timeline even when their timestamp falls inside this round (#37329).
   if (item.kind === "task" && !isSettledDispatchedFeed(item, settlement.plans, settlement.todos)) return false;

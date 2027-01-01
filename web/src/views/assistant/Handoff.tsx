@@ -1,7 +1,7 @@
 // What a hand-off is, and how the conversation's feed lines group into hand-off runs and background folds: what the first
 // screen needs of them. Their cards are in HandoffGroup.tsx.
 import { createContext, lazy, type ReactNode, Suspense, useEffect, useRef, useState } from "react";
-import { field, isConfirmedInboxAutoForward, isInboxAutoForwardFeed, lockedByBody, sentByPersona, startFailure, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
+import { field, hasLockedRoutedBody, isConfirmedInboxAutoForward, isInboxAutoForwardFeed, lockedByBody, sentByPersona, startFailure, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { isSettledDispatchedFeed } from "../../lib/dispatched-feed";
 import { isLegacyCodexRouteFeed } from "../../lib/compatibility";
 export { isSettledDispatchedFeed, isSettledDispatchedTodo, planTaskRun, planTaskTodo } from "../../lib/dispatched-feed";
@@ -271,23 +271,10 @@ export function isInboxAutoForward(item: FeedItem): boolean {
   return isInboxAutoForwardFeed(item);
 }
 
-/** Whether an assistant-authored `routed` feed item carries a fail-visible body lock flag (interrupted, still_running,
- *  or owner provenance) so unverdicted fallback coalescing never hides an alert or owner-referenced receipt. */
-function hasLockedRoutedBody(item: FeedItem): boolean {
-  const body = item.body;
-  if (!body) return false;
-  return body.interrupted === true
-    || body.still_running === true
-    || body.owner_quoted === true
-    || body.owner_subscribed === true
-    || body.owner_referenced === true
-    || Boolean(body.owner_reference);
-}
-
 /** Whether a feed item is an automated background routing/auto-forward receipt eligible to coalesce into an inline
  *  background fold group. Strictly excludes user-authored routed messages, owner answer relays (`relay === "answer"`),
- *  interrupted/still-running/owner-referenced receipts, failed/fallback/unconfirmed Inbox delivery audits, and
- *  non-routed cards (plans, tasks, decisions, notices, errors). */
+ *  interrupted/still-running/owner-referenced/incomplete receipts, failed/fallback/unconfirmed Inbox delivery audits,
+ *  and non-routed cards (plans, tasks, decisions, notices, errors). */
 export function isAutomatedBackgroundFeed(item: FeedItem): boolean {
   if (!sentByPersona(item) || item.body?.relay === "answer" || hasLockedRoutedBody(item)) return false;
   if (isInboxAutoForwardFeed(item) && !isConfirmedInboxAutoForward(item)) return false;

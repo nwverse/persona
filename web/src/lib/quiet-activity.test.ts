@@ -329,13 +329,26 @@ describe("Background activity projection", () => {
       ...feed("f-owner", "routed", 3),
       body: { from: "assistant", owner_referenced: true, text: "Owner ref" },
     };
-    const split = splitBackgroundActivity(lines, [autoRouted, interrupted, stillRunning, ownerRef], undefined, {
+    const blankText: FeedItem = {
+      ...feed("f-blank", "routed", 3),
+      body: { from: "assistant", text: "   " },
+    };
+    const missingText: FeedItem = {
+      ...feed("f-missing", "routed", 3),
+      body: { from: "assistant" },
+    };
+    const split = splitBackgroundActivity(lines, [autoRouted, interrupted, stillRunning, ownerRef, blankText, missingText], undefined, {
       foldClasses: new Set(["supervision"]),
       insideFeedIds: new Set(),
       timelineVerdictIds: new Set(),
     });
     expect(split.activity).toHaveLength(1);
     expect(split.activity[0].feed.map((item) => item.id)).toEqual(["f-auto-routed"]);
-    expect(split.timelineFeed.map((item) => item.id)).toEqual(["f-interrupted", "f-running", "f-owner"]);
+    expect(split.timelineFeed.map((item) => item.id)).toEqual(["f-interrupted", "f-running", "f-owner", "f-blank", "f-missing"]);
+
+    // Legacy unadopted split (foldClasses undefined) also keeps blank assistant routed receipts outside.
+    const legacySplit = splitBackgroundActivity(chatLines([input, finish, receipt, answer, next], { main: true }), [autoRouted, blankText, missingText]);
+    expect(legacySplit.activity[0].feed.map((item) => item.id)).toEqual(["f-auto-routed"]);
+    expect(legacySplit.timelineFeed.map((item) => item.id)).toEqual(["f-blank", "f-missing"]);
   });
 });
