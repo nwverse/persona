@@ -46,6 +46,7 @@ import { PreferenceScopeControls } from "../settings/PreferenceScopeControls";
 import { UsageSettingsRow } from "../settings/UsageSettingsRow";
 import { WebShellPicker } from "../settings/WebShellPicker";
 import { AppearanceCustomizationSection } from "./AppearanceCustomization";
+import { OverviewPhonesCard } from "./OverviewPhonesCard";
 
 export function AppearancePage({
   onOpenInterfaceLayout,
@@ -108,6 +109,8 @@ export function AppearancePage({
       )}
 
       <SidebarPagesGroup />
+
+      <OverviewPhonesCard />
 
       <Group title={t("ui-look.icons_and_nav")} anchor="icons-nav" collapsible>
         <AgentIconStyleRows />

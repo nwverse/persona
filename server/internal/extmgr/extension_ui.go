@@ -718,10 +718,7 @@ func (h *Manager) extensionUIRoutes(api *http.ServeMux) {
 		places := h.extensions.localizeUI(h.requestLang(r), h.extensions.uiPlaces(placement, base, discoveryUIPlatform(r), caps))
 		pagesOverview := r.URL.Query().Get("pages_overview") == "1"
 		places = append(places, h.pagesPlaces(r, placement, pagesOverview)...) // the assistant's pages, after the extensions' own (pages_hook.go)
-		if h.opts.LegacyUIPlaces != nil {
-			places = h.opts.LegacyUIPlaces(places)
-		}
-		writeJSON(w, map[string]any{"ui": uiPlacesOut(r, places)})
+		writeJSON(w, h.opts.ExportUI.Answer(r, places, principalOf(r.Context()).Extension == "", uiPlacesOut))
 	})
 	api.HandleFunc("POST /api/v1/extensions/{id}/-/ui/{ui}", func(w http.ResponseWriter, r *http.Request) {
 		if role := principalOf(r.Context()).Role; role != roleFull {

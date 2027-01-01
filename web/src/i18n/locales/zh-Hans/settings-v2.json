@@ -465,5 +465,8 @@
   "usage_confirm": "确认清空",
   "usage_cleared": "已清空",
   "usage_failed": "无法更新，请重新查看当前设置。",
-  "usage_retry": "重试"
+  "usage_retry": "重试",
+  "overview_phones": "手机也用这个布局",
+  "overview_phones_hint": "iPhone 和安卓手机的总览会按网页上排好的顺序显示卡片。网页上隐藏的，手机上也不显示。",
+  "overview_phones_failed": "没保存成功：{error}"
 }

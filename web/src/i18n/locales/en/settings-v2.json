@@ -466,5 +466,8 @@
   "usage_confirm": "Clear all counts",
   "usage_cleared": "Cleared",
   "usage_failed": "Could not update counts. Check the current setting.",
-  "usage_retry": "Check again"
+  "usage_retry": "Check again",
+  "overview_phones": "Use this layout on my phones",
+  "overview_phones_hint": "Your iPhone and Android phones show Overview's cards in the order you arranged on the web. What you hide there is hidden on your phones too.",
+  "overview_phones_failed": "Couldn't save: {error}"
 }

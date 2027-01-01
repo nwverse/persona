@@ -421,6 +421,7 @@ go server/internal/assistant/modruntime/integration core
 go server/internal/assistant/nativearchive core
 go server/internal/assistant/navprefs core
 go server/internal/assistant/navprefs/navprefshttp core
+go server/internal/assistant/navprefs/uiexport core
 go server/internal/assistant/nodeadapters core
 go server/internal/assistant/noderecovery core
 go server/internal/assistant/nodeupdate core
@@ -874,6 +875,7 @@ go server/internal/extmgr/storage core
 go server/internal/extmgr/syncsucc core
 go server/internal/extmgr/textlookup core
 go server/internal/extmgr/twinmigrate core
+go server/internal/extmgr/uifeed core
 go server/internal/extmgr/workspacetarget core
 go server/internal/extmgr/workspacetarget/workspacetargettest core
 go server/internal/extmgr/xcall core

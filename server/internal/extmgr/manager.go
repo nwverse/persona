@@ -48,6 +48,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/peoplelookup"
 	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
 	"github.com/nwverse/persona/server/internal/extmgr/syncsucc"
+	"github.com/nwverse/persona/server/internal/extmgr/uifeed"
 	"github.com/nwverse/persona/server/internal/extmgr/xcall"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -216,8 +217,8 @@ type Options struct {
 	OnSendFact func(connectorwire.SentAsUser, int64)
 	// DRQuarantine reports whether the manager is in disaster-recovery quarantine safe mode.
 	DRQuarantine func() bool
-	// LegacyUIPlaces filters the existing UI discovery feed at the Manager's export boundary.
-	LegacyUIPlaces func([]UIPlace) []UIPlace
+	// ExportUI filters the existing UI discovery feed at the Manager's export boundary and adds Overview's arrangement.
+	ExportUI uifeed.Export[UIPlace]
 }
 
 // Manager is the extensions, connectors and bots as the manager runs them.

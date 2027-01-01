@@ -4,13 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistant/navprefs"
 	"github.com/nwverse/persona/server/internal/assistant/navprefs/navprefshttp"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementshttp"
-	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
@@ -26,14 +24,6 @@ func (s *Service) navigationRoutes() {
 		s.broadcastEvent(ctx, navigationChangedEvent{Type: "navigation", Record: changed})
 	}, func(ctx context.Context) bool {
 		return s.moduleKernel(ctx).Loaded(modapi.PersonalTodosModule)
-	})
-}
-
-// Older clients automatically add unrecognized cards and sidebar pages. A declaration marked default-hidden belongs
-// only to the placement contract, regardless of which client reads these original feeds.
-func legacyUIPlacementFeed(places []extmgr.UIPlace) []extmgr.UIPlace {
-	return slices.DeleteFunc(places, func(place extmgr.UIPlace) bool {
-		return place.DefaultHidden && (place.Placement == "overview_card" || place.Placement == "nav_page")
 	})
 }
 

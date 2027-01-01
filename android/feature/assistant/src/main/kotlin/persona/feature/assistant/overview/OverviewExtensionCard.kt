@@ -13,6 +13,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -21,12 +22,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -47,6 +50,7 @@ import persona.core.contracts.api.ExtensionView
 import persona.core.contracts.api.ExtensionViewAction
 import persona.core.contracts.api.ExtensionViewItem
 import persona.core.contracts.api.ExtensionViewSection
+import persona.core.contracts.api.OverviewEntry
 import persona.core.designsystem.FeedbackStyle
 import persona.core.designsystem.InlineTone
 import persona.core.designsystem.JButton
@@ -82,6 +86,8 @@ data class OverviewCardUiState(
     val actingActionId: String? = null,
     val error: String? = null,
     val unsupported: Boolean = false,
+    /** When [view] was last drawn by its extension (epoch ms); null before the first one. */
+    val updatedAt: Long? = null,
 ) {
     val busy: Boolean get() = loading || actingActionId != null
 }
@@ -94,20 +100,44 @@ data class OverviewCardActionOutcome(
     val error: String? = null,
 )
 
+/**
+ * The cards' last views, for as long as their hub's pairing is open. A card leaves the composition when it scrolls away or
+ * the user opens another page; without this, one that cannot be drawn again would come back with nothing but the error.
+ */
+class OverviewCardViews {
+    private val last = ConcurrentHashMap<String, OverviewCardUiState>()
+
+    internal operator fun get(place: ExtensionUiPlace): OverviewCardUiState? = last[key(place)]
+
+    internal fun keep(place: ExtensionUiPlace, state: OverviewCardUiState) {
+        if (state.view == null) last.remove(key(place))
+        else last[key(place)] = OverviewCardUiState(view = state.view, updatedAt = state.updatedAt)
+    }
+
+    private fun key(place: ExtensionUiPlace) = OverviewEntry.cardKey(place.extension, place.id)
+}
+
 /** Stateful controller for a single extension `overview_card` (loads, refreshes, executes interactive actions). */
 class OverviewExtensionCardController(
     private val api: ExtensionUi,
     val place: ExtensionUiPlace,
+    private val views: OverviewCardViews? = null,
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
     private val context = ExtensionUiContext(size = "compact", platform = "android")
-    private val mutable = MutableStateFlow(OverviewCardUiState())
+    private val mutable = MutableStateFlow(views?.get(place) ?: OverviewCardUiState())
     val state: StateFlow<OverviewCardUiState> = mutable.asStateFlow()
 
     suspend fun load() {
+        draw()
+        views?.keep(place, mutable.value)
+    }
+
+    private suspend fun draw() {
         mutable.update { it.copy(loading = true, error = null) }
         try {
             val view = api.renderUi(place.extension, place.id, context = context, state = mutable.value.view?.state)
-            mutable.value = OverviewCardUiState(view = view, loading = false)
+            mutable.value = OverviewCardUiState(view = view, loading = false, updatedAt = clock())
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: ExtensionUiUnsupported) {
@@ -146,7 +176,7 @@ class OverviewExtensionCardController(
                 state = currentState,
                 values = values,
             )
-            applyResult(result)
+            applyResult(result).also { views?.keep(place, mutable.value) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -157,7 +187,7 @@ class OverviewExtensionCardController(
 
     private suspend fun applyResult(result: ExtensionUiResult): OverviewCardActionOutcome {
         when {
-            result.view != null -> mutable.update { it.copy(view = result.view, actingActionId = null, error = null) }
+            result.view != null -> mutable.update { it.copy(view = result.view, actingActionId = null, error = null, updatedAt = clock()) }
             result.items.isNotEmpty() -> {
                 val patched = patchItems(mutable.value.view, result.items)
                 mutable.update { it.copy(view = patched, actingActionId = null, error = null) }
@@ -266,8 +296,9 @@ fun OverviewExtensionCard(
     onOpenRoute: (ExtensionUiRoute) -> Unit,
     modifier: Modifier = Modifier,
     invalidations: Flow<ExtensionUiEvent> = emptyFlow(),
+    views: OverviewCardViews? = null,
 ) {
-    val controller = remember(api, place.extension, place.id) { OverviewExtensionCardController(api, place) }
+    val controller = remember(api, views, place.extension, place.id) { OverviewExtensionCardController(api, place, views) }
     val state by controller.state.collectAsState()
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -333,12 +364,15 @@ fun OverviewExtensionCard(
                 },
             )
             when {
-                state.view != null -> OverviewCardBody(
-                    view = state.view!!,
-                    state = state,
-                    onAction = ::triggerAction,
-                    onOpenUrl = { url -> if (isHttpsUrl(url)) { val _ = runCatching { uriHandler.openUri(url) } } },
-                )
+                state.view != null -> {
+                    OverviewCardBody(
+                        view = state.view!!,
+                        state = state,
+                        onAction = ::triggerAction,
+                        onOpenUrl = { url -> if (isHttpsUrl(url)) { val _ = runCatching { uriHandler.openUri(url) } } },
+                    )
+                    if (state.error != null) OverviewCardUpdateFailed(state) { scope.launch { controller.load() } }
+                }
                 state.error != null -> OverviewCardError(
                     detail = state.error.orEmpty(),
                     loading = state.loading,
@@ -394,6 +428,37 @@ private fun OverviewCardHeader(
             Spacer(Modifier.width(Tokens.Space.s))
             JIcon(PersonaIcons.disclosure, null, size = Tokens.Space.l, tint = palette.ink3)
         }
+    }
+}
+
+/** A refresh failed: the card keeps its last view, says so and how old that is, with Retry. */
+@Composable
+private fun OverviewCardUpdateFailed(state: OverviewCardUiState, onRetry: () -> Unit) {
+    val updatedAt = state.updatedAt ?: return
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var now by remember(updatedAt) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(updatedAt, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                now = System.currentTimeMillis()
+                delay(FRESHNESS_TICK_MS)
+            }
+        }
+    }
+    val age = overviewCardAge(now - updatedAt)
+    OverviewCardError(stringResource(R.string.assistant_overview_ext_update_failed, age), state.loading, onRetry)
+}
+
+private const val FRESHNESS_TICK_MS = 30_000L
+
+@Composable
+private fun overviewCardAge(elapsedMs: Long): String {
+    val minutes = (elapsedMs / 60_000L).coerceAtLeast(0L)
+    return when {
+        minutes < 1 -> stringResource(R.string.assistant_overview_ext_age_now)
+        minutes < 60 -> minutes.toInt().let { pluralStringResource(R.plurals.assistant_overview_ext_age_minutes, it, it) }
+        minutes < 24 * 60 -> (minutes / 60).toInt().let { pluralStringResource(R.plurals.assistant_overview_ext_age_hours, it, it) }
+        else -> (minutes / (24 * 60)).toInt().let { pluralStringResource(R.plurals.assistant_overview_ext_age_days, it, it) }
     }
 }
 

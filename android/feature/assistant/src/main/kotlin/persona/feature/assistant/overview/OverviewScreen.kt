@@ -38,6 +38,7 @@ import persona.core.contracts.api.ExtensionUiPlace
 import persona.core.contracts.api.NavigationSyncStatus
 import persona.core.contracts.api.OverviewCardSpan
 import persona.core.contracts.api.OverviewEntry
+import persona.core.contracts.api.OverviewLayout
 import persona.core.contracts.api.OverviewNavigationState
 import persona.core.contracts.api.OverviewNavigationStore
 import persona.core.contracts.api.TodoSendReceiptSource
@@ -129,6 +130,10 @@ fun OverviewScreen(
     onBack: (() -> Unit)? = null,
     now: ZonedDateTime = ZonedDateTime.now(),
     morning: OverviewMorning? = null,
+    /** The user's arrangement, when they chose to have phones follow it: the tiles then follow it too. */
+    sharedLayout: OverviewLayout? = null,
+    /** Where the cards keep their last views while this page is not shown. */
+    cardViews: OverviewCardViews? = null,
 ) {
     val context = LocalContext.current
     val resolvedFoldStore = foldStore ?: remember(context, scopeKey) { SharedPrefsOverviewFoldStore(context, scopeKey) }
@@ -245,7 +250,7 @@ fun OverviewScreen(
         }
 
         if (!arranging && morning != null) {
-            item("overview-morning") { OverviewTiles(morning, now, actions) }
+            item("overview-morning") { OverviewTiles(morning, now, actions, sharedLayout) }
             if (morning.failed) item("overview-refresh-error") {
                 JNotice(
                     stringResource(R.string.assistant_morning_failed),
@@ -322,6 +327,7 @@ fun OverviewScreen(
                                 },
                                 extensionUi = extensionUi,
                                 invalidations = extensionInvalidations,
+                                cardViews = cardViews,
                                 onOpenRoute = actions.onOpenExtensionRoute,
                             )
                         }
@@ -608,6 +614,7 @@ private fun LazyListScope.overviewExtensionCardsRun(
     onToggle: () -> Unit,
     extensionUi: ExtensionUi,
     invalidations: Flow<ExtensionUiEvent>,
+    cardViews: OverviewCardViews?,
     onOpenRoute: (ExtensionUiRoute) -> Unit,
 ) {
     item(key = "$runKey-header") {
@@ -630,6 +637,7 @@ private fun LazyListScope.overviewExtensionCardsRun(
                     place = cardItem.card,
                     onOpenRoute = onOpenRoute,
                     invalidations = invalidations,
+                    views = cardViews,
                 )
             }
         }
@@ -646,6 +654,7 @@ private fun LazyListScope.overviewExtensionCardsRun(
                     place = row.single().card,
                     onOpenRoute = onOpenRoute,
                     invalidations = invalidations,
+                    views = cardViews,
                 )
             } else {
                 Row(
@@ -660,6 +669,7 @@ private fun LazyListScope.overviewExtensionCardsRun(
                                 place = cardItem.card,
                                 onOpenRoute = onOpenRoute,
                                 invalidations = invalidations,
+                                views = cardViews,
                             )
                         }
                     }

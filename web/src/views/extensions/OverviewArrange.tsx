@@ -132,6 +132,7 @@ function EditHead({ selected, order, total, hasCards, guided, toggleExpanded, on
       <p className="w-full text-label text-ink-3">
         {!synced ? t("settings.start_page_footer_local") : sectionsHere ? t("extensions-overviewarrange.sections_local") : t("settings.start_page_footer_synced")}
       </p>
+      <p className="w-full text-label text-ink-3">{t("extensions-overviewarrange.phones_where", { appearance: t("settings.appearance") })}</p>
       {toggleExpanded && <SetupGuide order={order} hasCards={hasCards} guided={guided} toggleExpanded={toggleExpanded} />}
     </div>
   );
