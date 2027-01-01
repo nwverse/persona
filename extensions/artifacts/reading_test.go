@@ -5,7 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -147,4 +151,280 @@ func TestConversationKeptBackForAMoment(t *testing.T) {
 	if got := rowTitles(show("")); got != "plan.md" {
 		t.Errorf("given again: lists %q", got)
 	}
+}
+
+type filteredPagesSource struct {
+	*fakeHubSource
+	mu        sync.Mutex
+	pages     map[int]itemsPage
+	requested []int
+}
+
+func (s *filteredPagesSource) SessionItems(_ context.Context, _, _ string, after int) (itemsPage, error) {
+	s.mu.Lock()
+	s.requested = append(s.requested, after)
+	page, ok := s.pages[after]
+	s.mu.Unlock()
+	if !ok {
+		return itemsPage{}, fmt.Errorf("unexpected after_seq=%d", after)
+	}
+	return page, nil
+}
+
+func (s *filteredPagesSource) SessionEnd(_ context.Context, _, _ string) (int, error) {
+	return 100, nil
+}
+
+// An empty filtered page that still advances to_seq with more_after=true must advance the cursor instead of stopping
+// early and dropping later pages' artifacts.
+func TestEmptyFilteredPageAdvancesWithToSeq(t *testing.T) {
+	now := time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)
+	wrote := func(seq int, path string) hubSessionItem {
+		return hubSessionItem{Seq: seq, TS: now, Kind: "tool_use", ToolName: "Write", ToolInput: json.RawMessage(`{"file_path":"` + path + `"}`)}
+	}
+	said := func(seq int, path string) hubSessionItem {
+		return hubSessionItem{Seq: seq, TS: now, Kind: "text", Role: "assistant", Text: "file: " + path}
+	}
+
+	t.Run("realHubSource decodes to_seq on items and session end", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Query().Get("limit") == "1" {
+				_, _ = w.Write([]byte(`{"items":[],"to_seq":85,"more_after":false,"history":"h1"}`))
+				return
+			}
+			switch r.URL.Query().Get("after_seq") {
+			case "0":
+				_, _ = w.Write([]byte(`{"items":[],"to_seq":40,"more_after":true,"history":"h1"}`))
+			case "40":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items":      []hubSessionItem{wrote(50, "/work/trip/plan.md"), said(55, "/work/trip/plan.md")},
+					"to_seq":     85,
+					"more_after": false,
+					"history":    "h1",
+				})
+			default:
+				http.Error(w, "unexpected after_seq", http.StatusBadRequest)
+			}
+		}))
+		defer srv.Close()
+
+		src := newRealHubSource(nil, srv.URL, "token")
+		end, err := src.SessionEnd(context.Background(), "m1", "s1")
+		if err != nil || end != 85 {
+			t.Fatalf("SessionEnd = (%d, %v), want (85, nil)", end, err)
+		}
+		page, err := src.SessionItems(context.Background(), "m1", "s1", 0)
+		if err != nil {
+			t.Fatalf("SessionItems(0): %v", err)
+		}
+		if page.ToSeq != 40 || !page.MoreAfter {
+			t.Fatalf("SessionItems(0) = %+v, want ToSeq=40 MoreAfter=true", page)
+		}
+	})
+
+	t.Run("collector reads past empty filtered pages and saves to_seq cursor", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "cache", savedFolder)
+		src := &filteredPagesSource{
+			fakeHubSource: &fakeHubSource{
+				machines: []hubMachine{{ID: "m1", Kind: "local"}},
+				cwd:      "/work",
+			},
+			pages: map[int]itemsPage{
+				0:  {Items: nil, ToSeq: 40, MoreAfter: true, History: "h1"},
+				40: {Items: []hubSessionItem{wrote(50, "/work/trip/later.md"), said(55, "/work/trip/later.md")}, ToSeq: 80, MoreAfter: true, History: "h1"},
+				80: {Items: nil, ToSeq: 100, MoreAfter: false, History: "h1"},
+			},
+		}
+		c := NewCollector(src, "/home/alex-example", func() time.Time { return now })
+		c.saved.dir = dir
+		c.firstWait = 5 * time.Second
+		focus := Focus{MachineID: "m1", ID: "s1"}
+
+		files, done, err := c.Show(context.Background(), focus, false)
+		if err != nil || !done {
+			t.Fatalf("Show = (%v, done=%v, err=%v), want 1 artifact", files, done, err)
+		}
+		if len(files) != 1 || files[0].Title != "later.md" {
+			t.Fatalf("files = %+v, want [later.md]", files)
+		}
+		saved := c.saved.load(focus)
+		if saved == nil || saved.After != 100 {
+			t.Fatalf("saved cursor = %+v, want After=100", saved)
+		}
+	})
+
+	t.Run("legacy hub without to_seq still advances by item seq and terminates on empty page", func(t *testing.T) {
+		src := &filteredPagesSource{
+			fakeHubSource: &fakeHubSource{
+				machines: []hubMachine{{ID: "m1", Kind: "local"}},
+				cwd:      "/work",
+			},
+			pages: map[int]itemsPage{
+				0:  {Items: []hubSessionItem{wrote(10, "/work/trip/legacy.md"), said(12, "/work/trip/legacy.md")}, MoreAfter: true, History: "h1"},
+				12: {Items: nil, MoreAfter: true, History: "h1"},
+			},
+		}
+		c := NewCollector(src, "/home/alex-example", func() time.Time { return now })
+		c.firstWait = 5 * time.Second
+		files, done, err := c.Show(context.Background(), Focus{MachineID: "m1", ID: "s1"}, false)
+		if err != nil || !done {
+			t.Fatalf("Show = (%v, done=%v, err=%v)", files, done, err)
+		}
+		if len(files) != 1 || files[0].Title != "legacy.md" {
+			t.Fatalf("files = %+v, want [legacy.md]", files)
+		}
+	})
+}
+
+type lookupSource struct {
+	*fakeHubSource
+	mu       sync.Mutex
+	endErr   map[string]error
+	itemsErr map[string]error
+}
+
+func (s *lookupSource) SessionEnd(ctx context.Context, mid, sid string) (int, error) {
+	s.mu.Lock()
+	err, custom := s.endErr[mid]
+	s.mu.Unlock()
+	if custom {
+		if err != nil {
+			return 0, err
+		}
+		return s.fakeHubSource.SessionEnd(ctx, mid, sid)
+	}
+	return s.fakeHubSource.SessionEnd(ctx, mid, sid)
+}
+
+func (s *lookupSource) SessionItems(ctx context.Context, mid, sid string, after int) (itemsPage, error) {
+	s.mu.Lock()
+	err, custom := s.itemsErr[mid]
+	s.mu.Unlock()
+	if custom && err != nil {
+		return itemsPage{}, err
+	}
+	return s.fakeHubSource.SessionItems(ctx, mid, sid, after)
+}
+
+// Transient machine lookup errors must surface as retryable errors instead of latching blind, and once a previously
+// blind conversation becomes readable again, a subsequent non-forced read must clear blind and restore its artifacts.
+func TestBlindClearsOnRecoveryAndTransientLookupErrorsAreRetained(t *testing.T) {
+	now := time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)
+	chat := Focus{ID: "chat"}
+	wrote := func(seq int, path string) hubSessionItem {
+		return hubSessionItem{Seq: seq, TS: now, Kind: "tool_use", ToolName: "Write", ToolInput: json.RawMessage(`{"file_path":"` + path + `"}`)}
+	}
+	said := func(seq int, path string) hubSessionItem {
+		return hubSessionItem{Seq: seq, TS: now, Kind: "text", Role: "assistant", Text: "file: " + path}
+	}
+
+	t.Run("non-gone lookup failure returns retryable error instead of marking blind", func(t *testing.T) {
+		origRetry := readAgainAfter
+		readAgainAfter = []time.Duration{time.Millisecond}
+		defer func() { readAgainAfter = origRetry }()
+
+		transient := errors.New("GET /items: HTTP 503")
+		src := &lookupSource{
+			fakeHubSource: &fakeHubSource{
+				machines: []hubMachine{{ID: "m1", Kind: "local"}, {ID: "m2", Kind: "remote", Name: "Work Mac"}},
+				msgs:     map[string][]wire.AssistantMessage{"chat": {{Seq: 1, At: now, Role: "assistant", Text: "file: /work/trip/plan.md"}}},
+				items:    map[string][]hubSessionItem{"m2/chat": {wrote(1, "/work/trip/plan.md"), said(2, "/work/trip/plan.md")}},
+				cwd:      "/work",
+			},
+			endErr: map[string]error{"m1": errGone, "m2": transient},
+		}
+		clock := func() time.Time { return now }
+		c := NewCollector(src, "/home/alex-example", clock)
+		c.firstWait = 5 * time.Second
+
+		files, done, err := c.Show(context.Background(), chat, false)
+		if !errors.Is(err, transient) || !done || len(files) != 0 {
+			t.Fatalf("transient failure: files=%v done=%v err=%v, want %v", files, done, err, transient)
+		}
+		if c.Blind(chat) {
+			t.Fatalf("conversation marked blind on transient lookup failure")
+		}
+
+		// When the transient failure clears, the next read recovers without needing force.
+		src.mu.Lock()
+		delete(src.endErr, "m2")
+		src.mu.Unlock()
+		now = now.Add(time.Minute)
+		files, done, err = c.Show(context.Background(), chat, false)
+		if err != nil || !done || len(files) != 1 || files[0].Title != "plan.md" {
+			t.Fatalf("after recovery: files=%+v done=%v err=%v, want [plan.md]", files, done, err)
+		}
+		if c.Blind(chat) {
+			t.Fatalf("conversation remained blind after successful lookup")
+		}
+	})
+
+	t.Run("blind clears on next read once session becomes available again", func(t *testing.T) {
+		src := &lookupSource{
+			fakeHubSource: &fakeHubSource{
+				machines: []hubMachine{{ID: "m1", Kind: "local"}},
+				msgs:     map[string][]wire.AssistantMessage{"chat": {{Seq: 1, At: now, Role: "assistant", Text: "file: /work/trip/plan.md"}}},
+				items:    map[string][]hubSessionItem{},
+				cwd:      "/work",
+			},
+		}
+		clock := func() time.Time { return now }
+		c := NewCollector(src, "/home/alex-example", clock)
+		c.firstWait = 5 * time.Second
+
+		// First read: every machine confirms errGone -> blind.
+		files, done, err := c.Show(context.Background(), chat, false)
+		if err != nil || !done || len(files) != 0 || !c.Blind(chat) {
+			t.Fatalf("initial blind read: files=%v done=%v err=%v blind=%v", files, done, err, c.Blind(chat))
+		}
+
+		// Session becomes available on m1; after cacheTTL, a normal (non-forced) read should recover and clear blind.
+		src.items["m1/chat"] = []hubSessionItem{wrote(1, "/work/trip/plan.md"), said(2, "/work/trip/plan.md")}
+		now = now.Add(time.Minute)
+		c.Show(context.Background(), chat, false)
+		for until := time.Now().Add(5 * time.Second); time.Now().Before(until); time.Sleep(5 * time.Millisecond) {
+			files, _, err = c.Show(context.Background(), chat, false)
+			if err == nil && !c.Blind(chat) && len(files) == 1 && files[0].Title == "plan.md" {
+				return
+			}
+		}
+		t.Fatalf("after session returned: files=%+v err=%v blind=%v, want [plan.md] and blind=false", files, err, c.Blind(chat))
+	})
+
+	t.Run("blind set on known host clears once SessionItems succeeds again", func(t *testing.T) {
+		src := &lookupSource{
+			fakeHubSource: &fakeHubSource{
+				machines: []hubMachine{{ID: "m1", Kind: "local"}},
+				msgs:     map[string][]wire.AssistantMessage{"chat": {{Seq: 1, At: now, Role: "assistant", Text: "file: /work/trip/plan.md"}}},
+				items:    map[string][]hubSessionItem{"m1/chat": {wrote(1, "/work/trip/plan.md"), said(2, "/work/trip/plan.md")}},
+				cwd:      "/work",
+			},
+			itemsErr: map[string]error{"m1": errGone},
+		}
+		clock := func() time.Time { return now }
+		c := NewCollector(src, "/home/alex-example", clock)
+		c.firstWait = 5 * time.Second
+
+		// SessionEnd finds m1 (cv.host="m1"), then SessionItems returns errGone -> cv.blind=true while cv.host="m1".
+		_, done, err := c.Show(context.Background(), chat, false)
+		if err != nil || !done || !c.Blind(chat) {
+			t.Fatalf("initial read: done=%v err=%v blind=%v", done, err, c.Blind(chat))
+		}
+
+		// Once SessionItems works again, a normal read after cacheTTL must not stay stuck in blind.
+		src.mu.Lock()
+		delete(src.itemsErr, "m1")
+		src.mu.Unlock()
+		now = now.Add(time.Minute)
+		c.Show(context.Background(), chat, false)
+		for until := time.Now().Add(5 * time.Second); time.Now().Before(until); time.Sleep(5 * time.Millisecond) {
+			files, _, err := c.Show(context.Background(), chat, false)
+			if err == nil && !c.Blind(chat) && len(files) == 1 && files[0].Title == "plan.md" {
+				return
+			}
+		}
+		files, _, err := c.Show(context.Background(), chat, false)
+		t.Fatalf("after SessionItems recovered on known host: files=%+v err=%v blind=%v", files, err, c.Blind(chat))
+	})
 }

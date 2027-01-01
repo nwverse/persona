@@ -1,6 +1,8 @@
 package models
 
 import (
+	"context"
+
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -21,6 +23,12 @@ func (a StartAgent) resolvedMode(mode string, r assistantwire.ResolvedLaunchWire
 		}
 	}
 	return a.StartMode(mode)
+}
+
+// NamesMode reports whether a start of r gives its launcher the admitted mode. A launcher that takes no mode, or not
+// this one, starts without.
+func (c *Component) NamesMode(ctx context.Context, r assistantwire.ResolvedLaunchWire) bool {
+	return c.StartAgentForResolved(ctx, r).StartMode(r.LegacyMode) != ""
 }
 
 // TaskStartMode settles the final node mode after placement and any launcher switch.

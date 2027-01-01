@@ -603,7 +603,7 @@ func TestAttachReplacementPreservesSessionOwnership(t *testing.T) {
 	if old == next || first.Current() || first.Release() || !next.logical.Current() {
 		t.Fatal("stale manager still owns the connection")
 	}
-	if h := (gateHost{next}); old.gates().Serving() != h {
+	if h := next.commandLink(); old.commandLink().Proxy().Serving() != h {
 		t.Fatal("stale callback retook the gate")
 	}
 	if next.execution() != d {

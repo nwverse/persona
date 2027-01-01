@@ -396,7 +396,7 @@ func (c claudeCLI) turnFresh(id string) bool {
 
 func (c claudeCLI) compactCollides(ctx context.Context, id, pane string, busy bool) bool {
 	a, hasAgent := c.n.agent(id)
-	_, compacting := c.n.ccPlugins.compaction(id)
+	_, compacting := c.n.ccPlugins.Compaction(id)
 	working := (hasAgent && claude.SpinnerTitle(a.RawTitle)) || compacting
 	if !working && pane != "" {
 		text, err := c.n.readPane(ctx, pane, "recent", claude.LiveLines)
@@ -416,7 +416,7 @@ func (c claudeCLI) compactSigns(ctx context.Context, id, pane string) (terminal,
 		}
 	}
 	if !terminal {
-		_, compacting := c.n.ccPlugins.compaction(id)
+		_, compacting := c.n.ccPlugins.Compaction(id)
 		evidence = evidence || compacting || c.turnFresh(id)
 	}
 	return terminal, evidence

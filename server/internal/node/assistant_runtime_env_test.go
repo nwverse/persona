@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/larkgate/approval"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -74,6 +75,7 @@ func runtimeAssistantEnvironment(t *testing.T, raw json.RawMessage) map[string]s
 }
 
 func TestRuntimeAssistantEnvironmentCapable(t *testing.T) {
+	saveAndRestoreNodeLauncherState(t)
 	n, hub := runtimeNode(t)
 	assistantHub(hub)
 	cwd := prepareRuntimeAssistantEnvironment(t, n, false)
@@ -103,7 +105,7 @@ func TestRuntimeAssistantEnvironmentCapable(t *testing.T) {
 	}
 	for name, want := range map[string]string{
 		"PERSONA_ASSISTANT_BIN": bin,
-		"PERSONA_SPACE":         spaceMain,
+		"PERSONA_SPACE":         approval.MainSpace,
 		"EXAMPLE_ACCOUNT":       "2",
 		"EXAMPLE_TOKEN":         "fake-credential-handle=with-equals",
 	} {
@@ -128,7 +130,7 @@ func TestRuntimeAssistantEnvironmentWithholdsProxyCredentials(t *testing.T) {
 	api := newFakeAPI(t)
 	n, hub := runtimeNode(t)
 	n.runtimeHost.leaseDisconnectGrace = 40 * time.Millisecond
-	t.Cleanup(func() { n.gates().Close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	assistantHub(hub)
 	cwd := prepareRuntimeAssistantEnvironment(t, n, true)
 	n.mu.Lock()
@@ -208,7 +210,7 @@ func TestRuntimeAssistantEnvironmentWithholdsProxyCredentials(t *testing.T) {
 			t.Fatalf("%s leaked EXAMPLE_TOKEN", label)
 		}
 	}
-	if got := addressesOf(n.gates(), "session-a1", "session-a1-fork", ""); got != 1 {
+	if got := addressesOf(n.commandLink().Proxy(), "session-a1", "session-a1-fork", ""); got != 1 {
 		t.Fatalf("expected 1 idempotent proxy lease, got %d addresses", got)
 	}
 
@@ -228,7 +230,7 @@ func TestRuntimeAssistantEnvironmentWithholdsProxyCredentials(t *testing.T) {
 func TestRuntimeAssistantEnvironmentRelaySocketEnvProxy(t *testing.T) {
 	n, hub := runtimeNode(t)
 	n.runtimeHost.leaseDisconnectGrace = 40 * time.Millisecond
-	t.Cleanup(func() { n.gates().Close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	assistantHub(hub)
 	cwd := prepareRuntimeAssistantEnvironment(t, n, false)
 
@@ -326,7 +328,7 @@ func TestRuntimeAssistantEnvironmentSessionAndCommandIsolationAndCleanup(t *test
 	api2 := newFakeAPI(t)
 	n, hub := runtimeNode(t)
 	n.runtimeHost.leaseDisconnectGrace = 40 * time.Millisecond
-	t.Cleanup(func() { n.gates().Close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	assistantHub(hub)
 	cwd := prepareRuntimeAssistantEnvironment(t, n, true)
 
@@ -526,7 +528,7 @@ func TestRuntimeAssistantEnvironmentSessionAndCommandIsolationAndCleanup(t *test
 	// Disconnecting permanently without reconnecting reclaims the remaining session leases once grace expires.
 	_ = host2.conn.Close()
 	waitFor(t, "runtime leases released on disconnect", func() bool {
-		return addressesOf(n.gates(), s1, s2, "session-iso-fork", "") == 0
+		return addressesOf(n.commandLink().Proxy(), s1, s2, "session-iso-fork", "") == 0
 	})
 	for _, goneBase := range []string{b2ex, b2ex2, bfex, bfex2} {
 		if code, _ := send(t, "GET", goneBase+"/api/v1/me", ""); code != http.StatusNotFound {
@@ -542,7 +544,7 @@ func TestRuntimeAssistantEnvironmentPersistentWorkerCloseAndResume(t *testing.T)
 	api := newFakeAPI(t)
 	n, hub := runtimeNode(t)
 	n.runtimeHost.leaseDisconnectGrace = 120 * time.Millisecond
-	t.Cleanup(func() { n.gates().Close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	assistantHub(hub)
 
 	var relayCalls atomic.Int32
@@ -722,7 +724,7 @@ func TestRuntimeAssistantEnvironmentPersistentWorkerCloseAndResume(t *testing.T)
 		t.Fatalf("send after working close rotated URLs: got %q/%q want %q/%q", env["EXAMPLE_BASE"], env["RELAY_BASE"], heldBase, heldRelay)
 	}
 	assertWorkerLive("after resume from working session.close")
-	if got := addressesOf(n.gates(), sid, ""); got != 2 {
+	if got := addressesOf(n.commandLink().Proxy(), sid, ""); got != 2 {
 		t.Fatalf("after close/resume: %d addresses, want 2", got)
 	}
 
@@ -850,7 +852,7 @@ func TestRuntimeAssistantEnvironmentDisconnectBetweenHubConnectionsReleasesKeepe
 
 	n, hub := runtimeNodeOn(t, shared)
 	keeper.joins(n)
-	t.Cleanup(func() { n.gates().Close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	assistantHub(hub)
 	_ = prepareRuntimeAssistantEnvironment(t, n, true)
 	n.mu.Lock()
@@ -886,7 +888,7 @@ func TestRuntimeAssistantEnvironmentInSpaceSemantics(t *testing.T) {
 	api := newFakeAPI(t)
 	n, hub := runtimeNode(t)
 	n.runtimeHost.leaseDisconnectGrace = 40 * time.Millisecond
-	t.Cleanup(func() { n.gates().Close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	assistantHub(hub)
 	hub.mu.Lock()
 	hub.resolve = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: boolp(true)} }
@@ -940,7 +942,7 @@ func TestRuntimeAssistantEnvironmentInSpaceSemantics(t *testing.T) {
 	if !gateProxyURLRe.MatchString(base) {
 		t.Fatalf("EXAMPLE_BASE = %q, want proxy address", base)
 	}
-	if !n.gates().SpaceSession(sid) {
+	if !n.commandLink().Proxy().SpaceSession(sid) {
 		t.Fatalf("expected Proxy.MarkSpace(%q) to be latched", sid)
 	}
 
@@ -960,7 +962,7 @@ func TestRuntimeAssistantEnvironmentInSpaceSemantics(t *testing.T) {
 
 	// Even when larkCheck runs outside healthCwd (after a cd), spaceSession keeps confirm-writes + empty AlwaysKeys.
 	ix := proto.Interaction{SessionID: sid, ExpiresAt: time.Now().Add(time.Minute)}
-	if d, _, err := n.larkCheck(context.Background(), sid, t.TempDir(), `ex POST /conversations/7123/messages '{"text":"hi"}'`, ix); err != nil || d != "allow" {
+	if d, _, err := n.commandGate().Check(context.Background(), sid, t.TempDir(), `ex POST /conversations/7123/messages '{"text":"hi"}'`, ix); err != nil || d != "allow" {
 		t.Fatalf("larkCheck = %q (%v), want allow", d, err)
 	}
 	hub.mu.Lock()
@@ -1004,12 +1006,12 @@ func TestRuntimeAssistantEnvironmentInSpaceSemantics(t *testing.T) {
 	// Permanent runtime disconnect revokes the proxy URL while keeping the space latch intact.
 	_ = host.conn.Close()
 	waitFor(t, "space lease released on disconnect", func() bool {
-		return addressesOf(n.gates(), sid, "") == 0
+		return addressesOf(n.commandLink().Proxy(), sid, "") == 0
 	})
 	if code, _ := send(t, "GET", base+"/api/v1/me", ""); code != http.StatusNotFound {
 		t.Fatalf("disconnected space lease returned %d, want 404", code)
 	}
-	if !n.gates().SpaceSession(sid) {
+	if !n.commandLink().Proxy().SpaceSession(sid) {
 		t.Fatalf("space latch cleared on disconnect; must stay latched")
 	}
 }
