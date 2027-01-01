@@ -115,7 +115,7 @@ func (h Host) Record(ctx context.Context, ref Ref, kind, text string, evidence [
 		return true
 	})
 	if err == nil && changed {
-		h.signal(supervisequeue.Signal{Todo: ref.parent, Kind: supervisequeue.SigReport, Key: book.ManualVia + ref.id + ":" + now.Format(time.RFC3339Nano), At: now, Machine: ref.machine, Session: ref.session, Report: kind, Detail: "Independent review: " + text, Evidence: evidence})
+		h.signal(supervisequeue.Signal{Todo: ref.parent, Kind: supervisequeue.SigReport, Key: book.ManualVia + ref.id + ":" + now.Format(time.RFC3339Nano), At: now, LatestReportAt: now, Machine: ref.machine, Session: ref.session, Report: kind, Detail: "Independent review: " + text, Evidence: evidence})
 	}
 	return err
 }
@@ -192,7 +192,11 @@ func (h Host) Reconcile(ctx context.Context, t book.Todo, now time.Time, startWa
 		}
 		return nil
 	}
-	if row, ok := session(ctx, ref.machine, ref.session); ok && !row.Starting && !row.BackgroundWorking && row.Status != proto.StatusWorking && row.State != proto.StateWorking && (row.Status == proto.StatusDone || row.State == proto.StateIdle && row.UpdatedAt.After(slot.StartedAt)) {
+	row, ok := session(ctx, ref.machine, ref.session)
+	if !ok || row.Starting || row.BackgroundWorking || row.Status == proto.StatusWorking || row.State == proto.StateWorking {
+		return nil
+	}
+	if row.Status == proto.StatusDone || row.State == proto.StateIdle && row.UpdatedAt.After(slot.StartedAt) {
 		ended(ctx, ref.machine, ref.session)
 	}
 	return nil

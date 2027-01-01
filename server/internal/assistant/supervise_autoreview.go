@@ -771,7 +771,7 @@ func (s *Service) sendAutoReviewRework(ctx context.Context, t Todo, worker proto
 // autoReviewTurnEnded: a session on machine finished a turn; when it is a running review's reviewer, its answer ends
 // the review (and any deduplicated Singleflight followers). Called from TurnEnded, on its own.
 func (s *Service) autoReviewTurnEnded(ctx context.Context, machine, sid string) {
-	if ref, ok := s.manualReviewer(machine, sid); ok && !s.hasPendingSessionInteraction(machine, sid) {
+	if ref, ok := s.manualReviewer(ctx, machine, sid); ok && !s.hasPendingSessionInteraction(machine, sid) {
 		reply, _, _ := s.codeReviewCoord().ReadReplyAndBudget(ctx, s.codeReviewHost(), machine, sid)
 		if err := s.reviewHost().Record(ctx, ref, supervisequeue.UpReportDone, cmp.Or(reply, "Review ended without a final report"), nil, time.Now().UTC(), false); err != nil {
 			s.logf("manual review completion: %v", err)

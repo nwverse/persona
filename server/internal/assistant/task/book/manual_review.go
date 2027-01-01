@@ -63,13 +63,10 @@ func (v *Supervision) DecideReview(verdict string, at time.Time) {
 		return
 	}
 	slot := &v.ReviewSlots[len(v.ReviewSlots)-1]
-	if slot.State == "failed" || !slot.DecidedAt.IsZero() || at.Before(slot.StartedAt) {
+	if slot.State != "completed" || !slot.DecidedAt.IsZero() || at.Before(slot.StartedAt) {
 		return
 	}
 	slot.Verdict, slot.DecidedAt = verdict, at
-	if slot.State == "running" {
-		slot.State, slot.EndedAt = "completed", at
-	}
 }
 
 func (v *Supervision) ManualRework() bool {
@@ -85,7 +82,8 @@ func (s *ManualReviewSlot) Finish(text string, at time.Time) {
 	// Only an explicit verdict at the beginning counts. Do not interpret
 	// mentions of previous verdicts in quoted findings as decisions.
 	token, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
-	switch strings.ToUpper(strings.TrimSpace(strings.TrimSuffix(token, ":"))) {
+	token, _, _ = strings.Cut(token, ":")
+	switch strings.ToUpper(strings.TrimSpace(token)) {
 	case "REWORK", "CHANGES_REQUESTED":
 		s.Verdict = ReviewRework
 	case "APPROVE", "ACCEPTED":

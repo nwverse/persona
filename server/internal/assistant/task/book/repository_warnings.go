@@ -2,9 +2,10 @@ package book
 
 import (
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
 	"slices"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
 )
 
 type RepositoryTask struct {

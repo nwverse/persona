@@ -41,8 +41,8 @@ func (s *Service) reviewHost() manualreview.Host {
 	return manualreview.NewHost(s.updateSupervisionGuarded, s.linkReviewer, s.signal)
 }
 
-func (s *Service) manualReviewer(machine, sid string) (manualreview.Ref, bool) {
-	if !s.isReviewer(machine, sid) {
+func (s *Service) manualReviewer(ctx context.Context, machine, sid string) (manualreview.Ref, bool) {
+	if s.ensureTodosLoaded(ctx) != nil || !s.isReviewer(machine, sid) {
 		return manualreview.Ref{}, false
 	}
 	rows, _ := s.todos.linkedTodos(machine, sid, s.sameMachine)

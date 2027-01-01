@@ -51,15 +51,15 @@ type lookup struct {
 	Visible      func([]string) (map[string]bool, error)
 }
 
-func (in input) Explicit() bool { return strings.EqualFold(strings.TrimSpace(in.Kind), "review") }
+func (in input) explicit() bool { return strings.EqualFold(strings.TrimSpace(in.Kind), "review") }
 
-// Check evaluates before clipping, duplicate exemptions or workspace changes.
+// check evaluates before clipping, duplicate exemptions or workspace changes.
 // Visibility filters the receipt only. A hidden parent still prevents bypass.
-func Check(ctx context.Context, mode string, in input, l lookup, now time.Time) (*decision, error) {
+func check(ctx context.Context, mode string, in input, l lookup, now time.Time) (*decision, error) {
 	if mode == Off || in.Parent != "" {
 		return nil, nil
 	}
-	explicit := in.Explicit()
+	explicit := in.explicit()
 	if !explicit && (!in.Readonly || !reviewWords.MatchString(in.Title+"\n"+in.Goal)) {
 		return nil, nil
 	}
@@ -174,7 +174,7 @@ func (g Gate) Enforce(ctx context.Context, caller string, tasks []Task, starting
 		if starting && t.skipped {
 			continue
 		}
-		if !t.Explicit() && (!t.Readonly || t.Parent != "" || !reviewWords.MatchString(t.Title+"\n"+t.Goal)) {
+		if !t.explicit() && (!t.Readonly || t.Parent != "" || !reviewWords.MatchString(t.Title+"\n"+t.Goal)) {
 			continue
 		}
 		if policy == nil {
@@ -185,10 +185,23 @@ func (g Gate) Enforce(ctx context.Context, caller string, tasks []Task, starting
 			policy = &cfg
 		}
 		mode := policy.For(t.direction)
+		// A main-conversation dispatch may omit the parent's direction.
+		// Resolve its persisted label before considering ordinary takeover.
+		if t.explicit() && t.Parent != "" && len(policy.Directions) > 0 {
+			parent, found, err := g.Find(ctx, t.Parent)
+			if err != nil {
+				return nil, err
+			}
+			if found {
+				effective := *policy
+				effective.Mode = mode
+				mode = effective.For(parent.DirectionID)
+			}
+		}
 		if mode == Off && !t.attached {
 			continue
 		}
-		if t.Explicit() && t.Parent != "" {
+		if t.explicit() && t.Parent != "" {
 			if t.Continues != "" || t.pipeline || len(tasks) != 1 {
 				return nil, errors.New("dispatch one parent review without continues or a role pipeline")
 			}
@@ -202,7 +215,7 @@ func (g Gate) Enforce(ctx context.Context, caller string, tasks []Task, starting
 			t.attach(book.LastAgent(parent))
 			continue
 		}
-		d, err := Check(ctx, mode, t.input, g.lookup, time.Now())
+		d, err := check(ctx, mode, t.input, g.lookup, time.Now())
 		if err != nil {
 			if mode == Enforce {
 				return nil, err
@@ -243,7 +256,7 @@ func (t Task) WithReferences(continues string, distinct []briefs.TaskDistinctFro
 	return t
 }
 func (t Task) WithContext(partOf string, after, criteria, notes []string) Task {
-	if t.Explicit() || t.Readonly {
+	if t.explicit() || t.Readonly {
 		t.Extra = slices.Concat([]string{partOf}, after, criteria, notes)
 	}
 	return t
@@ -267,7 +280,7 @@ func RejectSession(raw json.RawMessage) error {
 	}
 	for _, t := range in.Tasks {
 		if len(t.Session) > 0 || len(t.Resume) > 0 {
-			return errors.New("manual review requires a fresh session; omit session_id and resume_session_id")
+			return errors.New("manual review requires a fresh session. Omit session_id and resume_session_id")
 		}
 	}
 	return nil

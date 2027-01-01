@@ -49,6 +49,7 @@ No answer/accept question/task,resend/cancel;Older node timeout,no wrong reply{{
             "description": "{{if eq .Lang "en"}}Match the role's `brief` granularity; see persona-work task-plan.{{else if eq .Lang "ja"}}ロールの `brief` 粒度に合わせる（詳細は task-plan）。{{else}}按角色 `brief` 粒度写，细则见 task-plan。{{end}}"{{end}}
           },
           "agent_notes": {{template "shared/agent_notes_schema" .}},
+          "project_memory_mode": {"type": "string", "enum": ["index", "full", "none"]},
           "skip_project_memory": {
             "type": "boolean",
             "description": "default false;no project/direction memory prompt"

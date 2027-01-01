@@ -186,3 +186,20 @@ func TestReviewReconcilesMissedTurn(t *testing.T) {
 		t.Fatalf("ended %d times", called)
 	}
 }
+
+func TestRunningReviewStaysExclusiveUntilReviewerEnds(t *testing.T) {
+	now := time.Now().UTC()
+	v := book.Supervision{Supervisor: "lead", ReviewSlots: []book.ManualReviewSlot{{ID: "slot", State: "running", StartedAt: now}}}
+	v.DecideReview("rework", now)
+	if v.CanReview() == nil {
+		t.Fatal("supervisor released a running reviewer")
+	}
+	v.ReviewSlots[0].Finish("REWORK: fix cancellation", now)
+	if v.ReviewSlots[0].Verdict != "rework" {
+		t.Fatal("explicit verdict missing")
+	}
+	v.DecideReview("accepted", now)
+	if v.ReviewSlots[0].Verdict != "accepted" || v.CanReview() != nil {
+		t.Fatal("supervisor verdict not recorded")
+	}
+}

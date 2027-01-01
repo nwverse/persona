@@ -62,7 +62,7 @@ func TestReviewParentRules(t *testing.T) {
 		{"review on parent", input{Kind: "review", Parent: "todo_ab"}, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d, err := Check(t.Context(), Enforce, tc.in, lookup, now)
+			d, err := check(t.Context(), Enforce, tc.in, lookup, now)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -81,7 +81,7 @@ func TestReviewParentRules(t *testing.T) {
 		})
 	}
 	for _, word := range []string{"\u7ec8\u5ba1", "\u590d\u5ba1", "\u5f3a\u5ba1", "\u4e8c\u6863\u5ba1", "\u4ee3\u7801\u5ba1", "\u72ec\u7acb\u5ba1\u67e5", "R1 \u590d\u5ba1", "R9 \u590d\u5ba1", "final review", "re-review", "code review", "PR REVIEW"} {
-		d, err := Check(t.Context(), Enforce, input{Title: word, Readonly: true, Prompt: "todo_ab"}, lookup, now)
+		d, err := check(t.Context(), Enforce, input{Title: word, Readonly: true, Prompt: "todo_ab"}, lookup, now)
 		if err != nil || d == nil || d.Code != Disguised {
 			t.Errorf("missed %q", word)
 		}
@@ -137,7 +137,7 @@ func TestReviewScopeCannotHideInternalReferences(t *testing.T) {
 	now := time.Now()
 	l := testLookup(now)
 	for _, extra := range [][]string{{"todo_ab"}, {link}} {
-		d, err := Check(t.Context(), Enforce, input{Kind: "review", Scope: External, Extra: extra}, l, now)
+		d, err := check(t.Context(), Enforce, input{Kind: "review", Scope: External, Extra: extra}, l, now)
 		if err != nil || d == nil || !slices.Contains(d.Matches, "todo_ab") {
 			t.Fatalf("extra references: %v %v", d, err)
 		}
@@ -145,13 +145,13 @@ func TestReviewScopeCannotHideInternalReferences(t *testing.T) {
 	l.Repositories = func(context.Context, []string) (map[string][]repository.TaskRepository, error) {
 		return nil, errors.New("offline")
 	}
-	if _, err := Check(t.Context(), Enforce, input{Kind: "review", Scope: External, Goal: link}, l, now); err == nil {
+	if _, err := check(t.Context(), Enforce, input{Kind: "review", Scope: External, Goal: link}, l, now); err == nil {
 		t.Fatal("unverified external review admitted")
 	}
 	l.Find = func(context.Context, string) (book.Todo, bool, error) {
 		return book.Todo{}, false, errors.New("offline")
 	}
-	if _, err := Check(t.Context(), Enforce, input{Kind: "review", Scope: External, Goal: "todo_ab"}, l, now); err == nil {
+	if _, err := check(t.Context(), Enforce, input{Kind: "review", Scope: External, Goal: "todo_ab"}, l, now); err == nil {
 		t.Fatal("failed lookup treated as absence")
 	}
 }
@@ -164,5 +164,33 @@ func TestReviewSessionSelection(t *testing.T) {
 	}
 	if err := RejectSession([]byte(`{"tasks":[{"title":"Check"}]}`)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestParentDirectionEnablesSlotFromMain(t *testing.T) {
+	ctx := t.Context()
+	st := &platformtest.MemStore{}
+	if _, err := Save(ctx, st, []byte(`{"mode":"off","directions":{"team":"shadow"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	parent := book.Todo{ID: "todo_ab", DirectionID: "team", Supervision: &book.Supervision{Supervisor: "team"}, Agents: []book.TodoAgent{{SessionID: "author"}}}
+	l := testLookup(time.Now())
+	l.Find = func(context.Context, string) (book.Todo, bool, error) { return parent, true, nil }
+	g := Gate{store: st, lookup: l, parent: func(context.Context, string, string) (book.Todo, error) { return parent, nil }}
+	var called bool
+	task := NewTask("review", "", "todo_ab", "").WithLaunch(false, false, false, func(a book.TodoAgent) { called = a.SessionID == "author" })
+	if _, err := g.Enforce(ctx, "main", []Task{task}, false); err != nil || !called {
+		t.Fatalf("parent direction ignored: %v", err)
+	}
+	if _, err := Save(ctx, st, []byte(`"off"`)); err != nil {
+		t.Fatal(err)
+	}
+	called = false
+	if _, err := g.Enforce(ctx, "main", []Task{task}, false); err != nil || called {
+		t.Fatalf("rollback ignored: %v", err)
+	}
+	task.attached = true
+	if _, err := g.Enforce(ctx, "main", []Task{task}, true); err != nil || !called {
+		t.Fatalf("waiting review was converted to a takeover: %v", err)
 	}
 }

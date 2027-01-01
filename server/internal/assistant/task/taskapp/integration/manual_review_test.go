@@ -137,3 +137,32 @@ func TestManualReviewOriginalTask(t *testing.T) {
 		})
 	}
 }
+
+func TestManualReviewShadowReceiptAndEnforcement(t *testing.T) {
+	s, _, st, id := setupWaitUntilEnv(t)
+	defer s.Close()
+	task := map[string]any{"task_type": "review", "machine": "box", "workspace": "none", "cwd": "/code/app", "title": "Check shutdown", "prompt": "Inspect the change", "done_when": []string{"Shutdown checked"}, "role": "worker", "why": "Local checkout", "owner_step": "irreversible", "readonly": true}
+	plan := map[string]any{"tasks": []any{task}}
+	if err := st.PutSetting(t.Context(), manualreview.Key, "shadow"); err != nil {
+		t.Fatal(err)
+	}
+	text, err := runToolJSON(t, s, "lead0001", "task_plan", plan)
+	if err != nil || !strings.Contains(text, manualreview.RequiresParent) || !strings.Contains(text, "shadow") {
+		t.Fatalf("shadow: %s, %v", text, err)
+	}
+	if err = st.PutSetting(t.Context(), manualreview.Key, "enforce"); err != nil {
+		t.Fatal(err)
+	}
+	task["distinct_from"] = []map[string]string{{"todo_id": id, "reason": "Independent review"}}
+	for _, tc := range []struct{ kind, scope, code string }{
+		{"review", "", manualreview.RequiresParent},
+		{"review", manualreview.External, manualreview.RequiresParent},
+		{"research", "", manualreview.Disguised},
+	} {
+		task["task_type"], task["review_scope"], task["goal"] = tc.kind, tc.scope, "Independent code review"
+		text, err = runToolJSON(t, s, "lead0001", "task_plan", plan)
+		if err == nil || !strings.Contains(text, tc.code) {
+			t.Fatalf("%s: %s %v", tc.kind, text, err)
+		}
+	}
+}
