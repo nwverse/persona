@@ -22,7 +22,6 @@ import type * as ReplyModelMod from "./chat/ReplyModel";
 import type * as SentMod from "./assistant/Sent";
 import type * as SideReq from "./chat/SideRequestLabel";
 import type * as Peer from "./chat/PeerMessages";
-import { outboxMessage } from "../lib/outbox";
 import { ENGINE_DIVIDER_HEIGHT, MODEL_DIVIDER_HEIGHT } from "./chat/virtual/estimate";
 import type * as NavHistory from "./NavHistoryMenu";
 
@@ -150,7 +149,7 @@ export function OutboxBubbles(props: ComponentProps<typeof LazyOutboxBubbles>) {
         <div key={entry.id} data-outbox={entry.id} className="flex flex-col gap-1.5">
           <div className="flex justify-end">
             <div className="max-w-[88%] rounded-bubble bg-bubble-user px-3.5 py-2 text-body whitespace-pre-wrap text-ink [overflow-wrap:anywhere]">
-              {outboxMessage(entry).text}
+              {entry.text}
             </div>
           </div>
         </div>
