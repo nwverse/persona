@@ -161,7 +161,7 @@ func TestRunRespectsLegacyRemovalWithoutReAddingOrBreakingRollbackMarker(t *test
 	}
 }
 
-func TestRunSeedsFreshOfficialMarketWithCatalogBranch(t *testing.T) {
+func TestRunSeedsFreshOfficialMarketWithRollbackSafeSeedSpec(t *testing.T) {
 	key := testKey(t)
 	o := extension.OfficialMarket{
 		Spec:        "github:example/persona@catalog",
@@ -176,16 +176,37 @@ func TestRunSeedsFreshOfficialMarketWithCatalogBranch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantSpec, _ := extension.ParseMarket(o.Spec)
+	wantSpec, _ := extension.ParseMarket(o.SeedSpec())
 	wantID := extension.MarketID(wantSpec)
-	if len(ids) != 1 || ids[0] != wantID || len(hooks.inserted) != 1 || hooks.inserted[0].Spec != o.Spec {
-		t.Fatalf("seeded = ids:%v inserted:%+v", ids, hooks.inserted)
+	if len(ids) != 1 || ids[0] != wantID || len(hooks.inserted) != 1 || hooks.inserted[0].Spec != o.SeedSpec() {
+		t.Fatalf("seeded = ids:%v inserted:%+v, want spec %q", ids, hooks.inserted, o.SeedSpec())
 	}
 	var marker struct {
 		Spec string `json:"spec"`
 	}
-	if ok, err := st.Setting(t.Context(), "extension_official_market", &marker); err != nil || !ok || marker.Spec != o.Spec {
-		t.Fatalf("marker = %+v (ok=%v err=%v), want %q", marker, ok, err, o.Spec)
+	if ok, err := st.Setting(t.Context(), "extension_official_market", &marker); err != nil || !ok || marker.Spec != o.SeedSpec() {
+		t.Fatalf("marker = %+v (ok=%v err=%v), want %q", marker, ok, err, o.SeedSpec())
+	}
+}
+
+func TestRunSeedsCanonicalSpecWhenNoLegacySpecsConfigured(t *testing.T) {
+	key := testKey(t)
+	o := extension.OfficialMarket{
+		Spec:       "github:example/persona@catalog",
+		SigningKey: key,
+	}
+	withOfficial(t, o)
+	st := newMemStore()
+	hooks := &captureHooks{}
+	ids, err := Run(t.Context(), o, "extension_official_market", "", "rotated", st,
+		map[string]extension.MarketRecord{}, hooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSpec, _ := extension.ParseMarket(o.Spec)
+	wantID := extension.MarketID(wantSpec)
+	if len(ids) != 1 || ids[0] != wantID || len(hooks.inserted) != 1 || hooks.inserted[0].Spec != o.Spec {
+		t.Fatalf("seeded = ids:%v inserted:%+v, want spec %q", ids, hooks.inserted, o.Spec)
 	}
 }
 

@@ -966,6 +966,13 @@ class PublisherTests(CatalogFixture, unittest.TestCase):
         self.assertEqual(publisher.visibility_skippable_ids([migrating_planned], body), {"demo"})
         migrating_pushed = dict(self.candidate, packages=[{"url": oci.package_url("demo", "sha256:" + "2" * 64), "sha256": "2" * 64, "size": 3}])
         self.assertEqual(publisher.visibility_skippable_ids([migrating_pushed], body), {"demo"})
+        # active_repositories retains both the newly planned monorepo repo and the prior legacy repo so
+        # cumulative downloads are summed across namespaces instead of resetting.
+        repos = publisher.active_repositories(body, {"entries": [migrating_pushed]})
+        self.assertEqual(repos["demo"], [
+            oci.repository("demo"),
+            oci.repository("demo", prefix=oci.LEGACY_PREFIX),
+        ])
 
     def test_one_extension_failure_is_isolated_and_healthy_extensions_publish(self):
         server = fake_oci.FakeRegistry()

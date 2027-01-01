@@ -30,6 +30,23 @@ var Official = OfficialMarket{
 	PreviousSigningKeys: []string{"ed25519:hcYSzYZjIC0RZYSnQFf9WQvtdFwRoH/d1kILFWNkNmc="},
 }
 
+// SeedSpec is the persisted market spec written when seeding a fresh hub during a rolling-upgrade transition.
+// While LegacySpecs is non-empty, seeding persists the first legacy spec so rolling back to an N-1 binary that only
+// recognizes the legacy repository still treats the hub's official market and extension_official_market marker as
+// official without losing provenance or seeding a duplicate. At runtime, Market.fetchRaw reads Official.Spec first
+// (falling back to the stored legacy spec only on unavailability).
+func (o OfficialMarket) SeedSpec() string {
+	if o.Spec == "" {
+		return ""
+	}
+	for _, legacy := range o.LegacySpecs {
+		if legacy != "" {
+			return legacy
+		}
+	}
+	return o.Spec
+}
+
 // allSpecs returns the current official spec followed by any configured legacy specs.
 func (o OfficialMarket) allSpecs() []string {
 	if o.Spec == "" {

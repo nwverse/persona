@@ -46,10 +46,11 @@ func ClaimNoticeDue(authority string, sw settings.ModuleSwitch, hasRecords bool)
 }
 
 // ClaimNoticeLink is the extension's page in the default official market: Install while it is missing, then Open
-// settings, which holds the claim. "" when the market's address cannot be read. Prefer ClaimNoticeLinkFor when a
-// store is available so upgraded hubs point at their preserved official market ID.
+// settings, which holds the claim. "" when the market's address cannot be read. Uses Official.SeedSpec() so it matches
+// the persisted market ID seeded on both upgraded and freshly initialized hubs during rolling upgrades. Prefer
+// ClaimNoticeLinkFor when a store is available so manually registered official aliases resolve to their exact ID.
 func ClaimNoticeLink() string {
-	spec, err := extension.ParseMarket(extension.Official.Spec)
+	spec, err := extension.ParseMarket(extension.Official.SeedSpec())
 	if err != nil {
 		return ""
 	}

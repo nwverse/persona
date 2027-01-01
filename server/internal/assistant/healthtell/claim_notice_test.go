@@ -135,17 +135,17 @@ func TestClaimNoticeWordsAndLink(t *testing.T) {
 		t.Fatalf("told in %d languages", len(seen))
 	}
 	// The path the clients' shared cases open (spec/fixtures/deep-links/cases.json, "an extension in a market").
-	wantSpec, err := extension.ParseMarket(extension.Official.Spec)
+	// ClaimNoticeLink() uses Official.SeedSpec(), matching the persisted official market ID during N-1 transition.
+	seedSpec, err := extension.ParseMarket(extension.Official.SeedSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantFresh := "/settings/integrations/-market/" + extension.MarketID(wantSpec) + "/health"
-	if link := ClaimNoticeLink(); !assistantwire.PushLinkOK(link) || link != wantFresh {
-		t.Fatalf("ClaimNoticeLink() = %q, want %q", link, wantFresh)
+	wantSeed := "/settings/integrations/-market/" + extension.MarketID(seedSpec) + "/health"
+	if link := ClaimNoticeLink(); !assistantwire.PushLinkOK(link) || link != wantSeed || link != "/settings/integrations/-market/4d009a497c/health" {
+		t.Fatalf("ClaimNoticeLink() = %q, want %q", link, wantSeed)
 	}
 
-	// Upgraded hub: ClaimNoticeLinkFor resolves the preserved legacy official market ID (4d009a497c) instead of
-	// hashing the new Official.Spec.
+	// Upgraded hub: ClaimNoticeLinkFor resolves the preserved legacy official market ID (4d009a497c).
 	upgraded := newClaimNoticeStore(t, healthhost.AuthorityLegacy, true, settings.ModuleSwitch{})
 	upgraded.markets = []extension.MarketRecord{
 		{ID: "private123", Spec: "https://market.example.com/persona-extensions.json"},
@@ -155,23 +155,28 @@ func TestClaimNoticeWordsAndLink(t *testing.T) {
 		t.Fatalf("upgraded ClaimNoticeLinkFor() = %q, want legacy official market ID", link)
 	}
 
-	// Fresh hub with the new official market registered uses its registered ID.
+	// Hub with canonical official market registered directly uses that registered ID.
+	canonicalSpec, err := extension.ParseMarket(extension.Official.Spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCanonical := "/settings/integrations/-market/" + extension.MarketID(canonicalSpec) + "/health"
 	fresh := newClaimNoticeStore(t, healthhost.AuthorityLegacy, true, settings.ModuleSwitch{})
 	fresh.markets = []extension.MarketRecord{
-		{ID: extension.MarketID(wantSpec), Spec: extension.Official.Spec},
+		{ID: extension.MarketID(canonicalSpec), Spec: extension.Official.Spec},
 	}
-	if link := ClaimNoticeLinkFor(t.Context(), fresh); !assistantwire.PushLinkOK(link) || link != wantFresh {
-		t.Fatalf("fresh ClaimNoticeLinkFor() = %q, want %q", link, wantFresh)
+	if link := ClaimNoticeLinkFor(t.Context(), fresh); !assistantwire.PushLinkOK(link) || link != wantCanonical {
+		t.Fatalf("canonical ClaimNoticeLinkFor() = %q, want %q", link, wantCanonical)
 	}
 
 	// Store without markets registered (or returning an error) falls back to ClaimNoticeLink().
 	empty := newClaimNoticeStore(t, healthhost.AuthorityLegacy, true, settings.ModuleSwitch{})
-	if link := ClaimNoticeLinkFor(t.Context(), empty); link != wantFresh {
-		t.Fatalf("empty ClaimNoticeLinkFor() = %q, want %q", link, wantFresh)
+	if link := ClaimNoticeLinkFor(t.Context(), empty); link != wantSeed {
+		t.Fatalf("empty ClaimNoticeLinkFor() = %q, want %q", link, wantSeed)
 	}
 	empty.marketsErr = errors.New("synthetic read error")
-	if link := ClaimNoticeLinkFor(t.Context(), empty); link != wantFresh {
-		t.Fatalf("error fallback ClaimNoticeLinkFor() = %q, want %q", link, wantFresh)
+	if link := ClaimNoticeLinkFor(t.Context(), empty); link != wantSeed {
+		t.Fatalf("error fallback ClaimNoticeLinkFor() = %q, want %q", link, wantSeed)
 	}
 }
 

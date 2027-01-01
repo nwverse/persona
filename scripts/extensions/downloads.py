@@ -309,11 +309,13 @@ def read_downloads(extension_id, pacer=None, sleeper=time.sleep, repository=None
 def snapshot(extension_ids, reader=read_downloads, first_release_ids=(), repositories=None):
     """Exact counters for every id, plus the first releases whose package page is not public yet.
 
-    Only `first_release_ids`, which the signed catalog has never listed, may be `not_public`. The same
-    404 for a listed extension, and any other failure for any extension, stops the whole snapshot.
-    When `repositories` maps an extension id to its OCI repository path (e.g. a legacy
-    `nwverse/persona-extensions/<id>` package not yet republished to `nwverse/persona/extensions/<id>`),
-    that package's page is read directly.
+    Only `first_release_ids`, which the signed catalog has never listed (or which are publishing their
+    first package to a new OCI namespace), may be `not_public`. The same 404 for a listed extension,
+    and any other failure for any extension, stops the whole snapshot.
+    When `repositories` maps an extension id to one OCI repository path (str) or a sequence of OCI
+    repository paths (e.g. both the new `nwverse/persona/extensions/<id>` and retired
+    `nwverse/persona-extensions/<id>` packages during mixed-namespace transition), each package's
+    public counter is read and summed so cumulative downloads never drop across the namespace move.
     """
     ids = sorted(extension_ids)
     if len(set(ids)) != len(ids):
@@ -322,7 +324,16 @@ def snapshot(extension_ids, reader=read_downloads, first_release_ids=(), reposit
     repo_map = dict(repositories) if repositories else {}
     if reader is read_downloads:
         pacer = Pacer(min_interval=MIN_REQUEST_INTERVAL)
-        worker = lambda ext_id: read_downloads(ext_id, pacer=pacer, repository=repo_map.get(ext_id))
+
+        def worker(ext_id):
+            spec = repo_map.get(ext_id)
+            if isinstance(spec, (list, tuple, set)):
+                # Deduplicate while preserving order; every listed repository contributes to cumulative total.
+                repos = list(dict.fromkeys(spec))
+                if not repos:
+                    return read_downloads(ext_id, pacer=pacer)
+                return sum(read_downloads(ext_id, pacer=pacer, repository=repo) for repo in repos)
+            return read_downloads(ext_id, pacer=pacer, repository=spec)
     else:
         worker = reader
 

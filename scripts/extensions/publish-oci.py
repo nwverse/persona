@@ -744,17 +744,32 @@ def visibility_skippable_ids(entries, body):
 
 
 def active_repositories(current, plan):
-    """Map each catalog extension id to the OCI repository path of its active release packages."""
+    """Map each catalog extension id to all OCI repository paths referenced across its current and planned releases.
+
+    During the nwverse/persona-extensions/<id> -> nwverse/persona/extensions/<id> transition, an extension
+    whose older baseline/previous release lived in the legacy namespace and whose new release targets the
+    monorepo namespace keeps both repositories in order (new first so an un-published new package still
+    triggers NotPublic visibility gating, followed by legacy so cumulative downloads are summed rather than
+    resetting to zero).
+    """
     repos = {}
+
+    def add(ext_id, packages):
+        for pkg in packages:
+            url = pkg.get("url", "")
+            if isinstance(url, str) and url.startswith("oci:"):
+                repo, _ = oci.parse_url_with_repo(url, ext_id)
+                bucket = repos.setdefault(ext_id, [])
+                if repo not in bucket:
+                    bucket.append(repo)
+
+    # Planned entries first so a newly created monorepo package is checked first for visibility.
+    for entry in plan["entries"]:
+        add(entry["manifest"]["id"], entry.get("packages", ()))
     for entry in current["extensions"]:
         ext_id = entry["manifest"]["id"]
-        rel = catalog.current_release(entry)
-        if rel["packages"] and rel["packages"][0]["url"].startswith("oci:"):
-            repos[ext_id], _ = oci.parse_url_with_repo(rel["packages"][0]["url"], ext_id)
-    for entry in plan["entries"]:
-        ext_id = entry["manifest"]["id"]
-        if entry["packages"] and entry["packages"][0]["url"].startswith("oci:"):
-            repos[ext_id], _ = oci.parse_url_with_repo(entry["packages"][0]["url"], ext_id)
+        for release in (entry, *entry.get("releases", ())):
+            add(ext_id, release.get("packages", ()))
     return repos
 
 

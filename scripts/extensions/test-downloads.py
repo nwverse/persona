@@ -297,6 +297,47 @@ class DownloadTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 downloads.package_url(bad)
 
+    def test_snapshot_sums_cumulative_downloads_across_multiple_namespaces(self):
+        seen_urls = []
+
+        def fake_urlopen(request, timeout=45):
+            seen_urls.append(request.full_url)
+
+            class FakeResponse:
+                status = 200
+                url = request.full_url
+                headers = {}
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self, _limit):
+                    if "persona%2Fextensions%2Fdemo" in request.full_url:
+                        return b'<span>Total downloads</span><h3 title="15">15</h3>'
+                    if "persona-extensions%2Fdemo" in request.full_url:
+                        return b'<span>Total downloads</span><h3 title="1,200">1.2K</h3>'
+                    raise AssertionError("unexpected URL: " + request.full_url)
+
+            return FakeResponse()
+
+        with mock.patch.object(downloads.urllib.request, "urlopen", side_effect=fake_urlopen):
+            result = downloads.snapshot(
+                ["demo"],
+                repositories={
+                    "demo": [
+                        "nwverse/persona/extensions/demo",
+                        "nwverse/persona-extensions/demo",
+                        "nwverse/persona/extensions/demo",
+                    ]
+                },
+            )
+        self.assertEqual(result["downloads"], {"demo": 1215})
+        self.assertEqual(result["not_public"], [])
+        self.assertEqual(len(seen_urls), 2)
+
     def test_parse_retry_after_and_pacer_backoff(self):
         now = downloads.datetime.datetime(2026, 11, 24, 10, 0, 0, tzinfo=downloads.datetime.timezone.utc)
         self.assertEqual(downloads.parse_retry_after("7", now=now), 7.0)

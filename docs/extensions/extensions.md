@@ -3424,11 +3424,14 @@ Older hubs have none of this: they preview synchronously as before and wait for 
 
 - **When it is added**: the first time the hub loads marketplaces (same for a fresh install and for an upgrade from a version without this feature), it registers it and reads the index once in the background;
   the setting `extension_official_market` records that it has been added (it records the spec), so it is **added only once**: if the user deletes it, it does not come back by itself; to have it again, add it by hand.
-  When an existing hub upgrades from a retired spec listed in `Official.LegacySpecs`, the persisted `plugin_markets`
-  row keeps its legacy market id, spec and removal marker in Postgres so rolling back to an N-1 binary remains lossless;
-  at runtime `Market.FetchSigned` reads `Official.Spec` (`github:nwverse/persona@catalog`) first and falls back to the
-  stored legacy spec only on unavailability, while fresh hubs seed `Official.Spec` directly. If the owner previously
-  removed that legacy official marketplace, their choice is preserved and the market is not re-added.
+  During the rolling-upgrade transition window (`Official.LegacySpecs` non-empty), both upgraded hubs and newly seeded
+  hubs keep the downgrade-compatible persisted spec (`Official.SeedSpec()`, `github:nwverse/persona-extensions`) and
+  marker in Postgres so rolling back to an N-1 binary remains lossless (preserving official identity, compiled-in pin,
+  provenance and removal choices without seeding duplicates). At runtime, `Market.FetchSigned` reads `Official.Spec`
+  (`github:nwverse/persona@catalog`) first for every legacy official alias (`github:`, `git:`, and direct HTTPS) and
+  falls back to the stored legacy spec only on unavailability. Once `Official.LegacySpecs` is retired after the N-1
+  window, fresh hubs seed `Official.Spec` directly. If the owner previously removed that legacy official marketplace,
+  their choice is preserved and the market is not re-added.
   Until that first read ends the market only has a "not verified yet" placeholder, which the apps show as unreachable, so the catalog
   and markets endpoints wait for a first read in flight of a market this hub has never read, at most 10 seconds or until the request
   ends (#5626, `awaitFirstReads`): a newcomer's first look at the marketplace is the catalog. A market read before, even one whose

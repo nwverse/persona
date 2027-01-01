@@ -336,13 +336,14 @@ func (m *Market) VerifyKeys() []string {
 }
 
 // fetchRaw never reads an adjacent signature or another catalog filename.
-// For an existing GitHub official market whose stored Spec still points at a retired LegacySpecs repository (kept in
-// Postgres for N-1 binary rollback compatibility), fetchRaw tries Official.Spec first so upgraded Hubs immediately read
-// from the monorepo catalog branch, and falls back to the stored legacy Spec only on transport/HTTP unavailability (for
-// example before the catalog branch is initialized). Any catalog bytes returned by Official.Spec are verified directly
-// without falling back, so a bad signature on the primary still quarantines the market.
+// For any existing official market whose stored Spec still points at a retired LegacySpecs repository (whether
+// registered as github:, git:, or a direct HTTPS catalog URL, kept in Postgres for N-1 binary rollback compatibility),
+// fetchRaw tries Official.Spec first so upgraded Hubs immediately read from the monorepo catalog branch, and falls back
+// to the stored legacy Spec only on transport/HTTP unavailability (for example before the catalog branch is initialized).
+// Any catalog bytes returned by Official.Spec are verified directly without falling back, so a bad signature on the
+// primary still quarantines the market.
 func (m *Market) fetchRaw(ctx context.Context) ([]byte, error) {
-	if m.Spec.isGitHub() && Official.IsLegacy(m.Spec.String()) {
+	if Official.IsLegacy(m.Spec.String()) {
 		if canonical, err := ParseMarket(Official.Spec); err == nil && canonical.isGitHub() &&
 			canonical.String() != m.Spec.String() {
 			primary := *m

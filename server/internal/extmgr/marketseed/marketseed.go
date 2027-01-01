@@ -38,7 +38,10 @@ type Hooks interface {
 //   - Owners who previously removed the legacy official market keep it removed (marker is left untouched if already
 //     matching Official.Spec or a LegacySpec, avoiding any one-way marker rewrite that would confuse a rolled-back N-1
 //     binary into re-seeding the removed market).
-//   - Fresh hubs seed Official.Spec (github:nwverse/persona@catalog) with the compiled-in signing key.
+//   - Fresh hubs seed Official.SeedSpec() (during the N-1 transition window, the downgrade-compatible persisted spec
+//     github:nwverse/persona-extensions) with the compiled-in signing key, so rolling back even a brand-new hub to an
+//     N-1 binary preserves official market recognition, compiled-in pin, provenance, and removal marker without seeding
+//     a duplicate. At runtime, Market.fetchRaw still reads Official.Spec (github:nwverse/persona@catalog) first.
 func Run(
 	ctx context.Context,
 	o extension.OfficialMarket,
@@ -51,7 +54,10 @@ func Run(
 	if o.Spec == "" {
 		return nil, nil
 	}
-	canonicalSpec, err := extension.ParseMarket(o.Spec)
+	if _, err := extension.ParseMarket(o.Spec); err != nil {
+		return nil, err
+	}
+	seedSpec, err := extension.ParseMarket(o.SeedSpec())
 	if err != nil {
 		return nil, err
 	}
@@ -62,14 +68,14 @@ func Run(
 	if err != nil {
 		return nil, err
 	}
-	// Preserve a legacy marker value if already set so an N-1 rollback still recognizes that the owner saw (and may
-	// have deleted) the official marketplace and does not re-seed a duplicate.
+	// Preserve a recognized official marker (current or legacy), and write SeedSpec() on first seed so an N-1 rollback
+	// recognizes the marker and never re-seeds a duplicate or a removed official marketplace.
 	mark := func() error {
 		if found && (done.Spec == o.Spec || o.IsLegacy(done.Spec)) {
 			return nil
 		}
 		registered := done
-		registered.Spec = o.Spec
+		registered.Spec = seedSpec.String()
 		if err := store.PutSetting(ctx, markerKey, registered); err != nil {
 			return err
 		}
@@ -144,10 +150,10 @@ func Run(
 		return refreshIDs, nil
 	}
 
-	// 4. First-time seed for a fresh hub.
+	// 4. First-time seed for a fresh hub (persisting SeedSpec() for N-1 rollback safety; runtime fetch still hits Official.Spec first).
 	rec := extension.MarketRecord{
-		ID:         extension.MarketID(canonicalSpec),
-		Spec:       canonicalSpec.String(),
+		ID:         extension.MarketID(seedSpec),
+		Spec:       seedSpec.String(),
 		SigningKey: o.SigningKey,
 		AddedAt:    time.Now(),
 		Warnings:   []string{},

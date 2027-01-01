@@ -177,6 +177,44 @@ func TestLegacyOfficialMarketFetchPrefersCanonicalSpecAndSharesOCICredential(t *
 		}
 	})
 
+	t.Run("legacy HTTPS and git aliases also prefer canonical catalog branch without leaking token", func(t *testing.T) {
+		for _, rawSpec := range []string{
+			"https://raw.githubusercontent.com/example/persona-extensions/main/persona-extensions.json",
+			"git:https://github.com/example/persona-extensions.git#main",
+		} {
+			t.Run(rawSpec, func(t *testing.T) {
+				var paths, queries, auths []string
+				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					paths = append(paths, r.URL.Path)
+					queries = append(queries, r.URL.RawQuery)
+					auths = append(auths, r.Header.Get("Authorization"))
+					if r.URL.Path == "/repos/example/persona/contents/"+IndexFile && r.URL.Query().Get("ref") == "catalog" {
+						_, _ = w.Write(canonicalCatalog)
+						return
+					}
+					http.NotFound(w, r)
+				}))
+				defer srv.Close()
+				spec, err := ParseMarket(rawSpec)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m := &Market{Spec: spec, Token: "secret-should-not-cross-kind", Client: srv.Client(), GitHubAPI: srv.URL}
+				f, err := m.FetchSigned(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if f.Index.Name != "Canonical Official" {
+					t.Fatalf("fetched name = %q, want Canonical Official", f.Index.Name)
+				}
+				if len(paths) != 1 || paths[0] != "/repos/example/persona/contents/"+IndexFile ||
+					queries[0] != "ref=catalog" || auths[0] != "" {
+					t.Fatalf("requests = paths:%v queries:%v auth:%v", paths, queries, auths)
+				}
+			})
+		}
+	})
+
 	t.Run("legacy official row authorizes canonical monorepo OCI namespace", func(t *testing.T) {
 		legacySpec, _ := ParseMarket("github:example/persona-extensions")
 		m := &Market{Spec: legacySpec, Token: "ghp_same_owner"}
