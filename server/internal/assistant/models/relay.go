@@ -182,13 +182,13 @@ func unanswered(ctx context.Context) error {
 	return nil
 }
 
-// RelayedAgent is agent, what LauncherAgent says a launcher runs. Where that is "", perhaps only because the computer's list
+// RelayedAgent is agent, what LauncherAgent says launcher runs. Where that is "", perhaps only because the computer's list
 // did not come, a relayed message goes by the engine that the computer names when asked for the launcher itself (Asked).
-func RelayedAgent(ctx context.Context, agent string, engine func() (string, error)) string {
+func RelayedAgent(ctx context.Context, agent, launcher string, engine func(launcher string) (string, error)) string {
 	if agent != "" || !Relaying(ctx) {
 		return agent
 	}
-	e, err := engine()
+	e, err := engine(launcher)
 	if err != nil {
 		return ""
 	}

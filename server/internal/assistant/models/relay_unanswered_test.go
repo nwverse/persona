@@ -138,8 +138,8 @@ func TestRelayedAgentOfALauncherThatIsNotListed(t *testing.T) {
 			if !tc.typed {
 				ctx = context.WithValue(ctx, relayingKey{}, &relaying{})
 			}
-			got := RelayedAgent(ctx, tc.agent, func() (string, error) {
-				asked = true
+			got := RelayedAgent(ctx, tc.agent, "shell", func(launcher string) (string, error) {
+				asked = launcher == "shell"
 				return tc.engine, Asked(ctx, tc.err)
 			})
 			if got != tc.want || asked != tc.asks || (unanswered(ctx) != nil) != tc.waits {
