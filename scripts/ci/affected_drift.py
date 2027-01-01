@@ -131,7 +131,7 @@ def _lane_constants(lane_paths):
     global GO_READ_INPUTS, GO_READ_SCOPE, RUNTIME_READ_INPUTS
     # The server lane's inputs outside server/ whose Go readers check-fast runs instead of the lane.
     GO_READ_INPUTS = tuple(pattern for pattern in lane_paths.FILTERS["server"]
-                           if not pattern.startswith(("server/", "sdk/", "scripts/ci/", ".github/"))
+                           if not pattern.startswith(("server/", "sdk/", "extensions/imessage/", "scripts/ci/", ".github/"))
                            and pattern != "scripts/test/go_trimpath.sh")
     GO_READ_SCOPE = GO_READ_INPUTS + tuple(sorted({pattern.split("/")[0] + "/**"
                                                    for pattern in lane_paths.SERVER_CLIENT_INPUTS}))

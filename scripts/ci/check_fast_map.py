@@ -121,6 +121,8 @@ TABLE = (
         (("server/*",), ("server-build",)),
         # sdk/go is its own module: its tests run there, not server's build.
         (("sdk/go/*",), ("sdk-go",)),
+        # extensions/imessage is replaced into server/go.mod (rollback reader): rebuild server and run its guards/vet.
+        (("extensions/imessage/*",), ("server-build",)),
         (("android/*",), ("android",)),
         ((".github/*",), ("pr-needs-issue",)),
         # CI's extension-schema job: the conformance test, the sdk bundle test and the Go wire round trip.
@@ -144,7 +146,7 @@ TABLE = (
     # and, for Windows, the changed group (#12894). Each is a job of its own: a vet that runs past its timeout on a cold
     # build cache then cannot turn a contract test's FAIL into the guard job's TIMEOUT.
     (
-        (("server/*", "sdk/go/*"), ("go-guards", "go-vet")),
+        (("server/*", "sdk/go/*", "extensions/imessage/*"), ("go-guards", "go-vet")),
     ),
     # gofmt reads only the changed Go files of the trees CI's Go formatting step covers (#12894).
     (
