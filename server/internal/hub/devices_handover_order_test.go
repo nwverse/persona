@@ -82,9 +82,9 @@ func configHasMachine(cfg devicewire.Config, machineID string) bool {
 
 func sentConfigOf(t *testing.T, h *Hub, id string) devicewire.Config {
 	t.Helper()
-	h.devices.mu.Lock()
-	b := append([]byte(nil), h.devices.sent[id]...)
-	h.devices.mu.Unlock()
+
+	b := append([]byte(nil), h.reg().SentBytes(id)...)
+
 	var cfg devicewire.Config
 	if len(b) > 0 {
 		if err := json.Unmarshal(b, &cfg); err != nil {
@@ -96,8 +96,7 @@ func sentConfigOf(t *testing.T, h *Hub, id string) devicewire.Config {
 
 func TestPushDevicesConfigSerializesConcurrentPushesWithoutStaleOverwrite(t *testing.T) {
 	h := newTestHub(t)
-	h.devices.started = true
-	h.devices.entries = []MachineConfig{{ID: "m-old"}}
+	h.reg().ReplaceConfigEntries([]MachineConfig{{ID: "m-old"}}, true)
 
 	log := &devicesConfigLog{}
 	c := rosterConn(h, devicesOwner, log)
@@ -176,8 +175,7 @@ func TestPushDevicesConfigSerializesConcurrentPushesWithoutStaleOverwrite(t *tes
 
 func TestPushDevicesConfigDoesNotOverwriteNewerDevicesHello(t *testing.T) {
 	h := newTestHub(t)
-	h.devices.started = true
-	h.devices.entries = []MachineConfig{{ID: "m-old"}}
+	h.reg().ReplaceConfigEntries([]MachineConfig{{ID: "m-old"}}, true)
 
 	log := &devicesConfigLog{}
 	c := rosterConn(h, devicesOwner, log)
@@ -250,8 +248,7 @@ func TestPushDevicesConfigDoesNotOverwriteNewerDevicesHello(t *testing.T) {
 
 func TestPushDevicesConfigSkipsConnectionDuringPendingManagerHello(t *testing.T) {
 	h := newTestHub(t)
-	h.devices.started = true
-	h.devices.entries = []MachineConfig{{ID: "m-old"}}
+	h.reg().ReplaceConfigEntries([]MachineConfig{{ID: "m-old"}}, true)
 
 	helloMidEntered := make(chan struct{})
 	releaseHelloMid := make(chan struct{})
@@ -297,9 +294,9 @@ func TestPushDevicesConfigSkipsConnectionDuringPendingManagerHello(t *testing.T)
 	}
 
 	// Config changes while managerHello is between busAccept and devicesHello.
-	h.devices.mu.Lock()
-	h.devices.entries = append(h.devices.entries, MachineConfig{ID: "m-new"})
-	h.devices.mu.Unlock()
+
+	h.reg().SetConfigEntries(append(h.reg().StagedEntries(), MachineConfig{ID: "m-new"}))
+
 	h.pushDevicesConfigNow()
 
 	if got := log.all(); len(got) != 0 {
@@ -321,8 +318,7 @@ func TestPushDevicesConfigSkipsConnectionDuringPendingManagerHello(t *testing.T)
 
 func TestSupersededConnectionCannotReceiveStalePushOrOverwriteSent(t *testing.T) {
 	h := newTestHub(t)
-	h.devices.started = true
-	h.devices.entries = []MachineConfig{{ID: "m-old"}}
+	h.reg().ReplaceConfigEntries([]MachineConfig{{ID: "m-old"}}, true)
 
 	log1 := &devicesConfigLog{}
 	c1 := rosterConn(h, devicesOwner, log1)
@@ -406,8 +402,7 @@ func TestSupersededConnectionCannotReceiveStalePushOrOverwriteSent(t *testing.T)
 
 func TestReconnectReceivesConfigEvenWhenIdenticalToPriorConnSent(t *testing.T) {
 	h := newTestHub(t)
-	h.devices.started = true
-	h.devices.entries = []MachineConfig{{ID: "m-one"}}
+	h.reg().ReplaceConfigEntries([]MachineConfig{{ID: "m-one"}}, true)
 
 	log1 := &devicesConfigLog{}
 	c1 := rosterConn(h, devicesOwner, log1)

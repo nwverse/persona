@@ -1,7 +1,9 @@
 package persona.buildlogic
 
 import com.android.build.gradle.internal.lint.AndroidLintAnalysisTask
+import com.android.build.gradle.internal.lint.AndroidLintTask
 import com.android.build.gradle.internal.lint.ArtifactInput
+import com.android.build.gradle.internal.lint.LintMode
 import java.io.File
 import java.lang.reflect.Array as ReflectArray
 import java.lang.reflect.Field
@@ -23,7 +25,7 @@ import org.gradle.api.logging.Logging
 import org.gradle.api.provider.Property
 
 /**
- * Configures Android Lint partial-result determinism and parallel module analysis (#50900, #51856):
+ * Configures Android Lint partial-result determinism and parallel module analysis (#50900, #51856, #51961):
  *
  * 1. **Per-component parallel analysis without the 5-hop serial chain**: AGP 9.5's default
  *    `android.experimental.lint.analysisPerComponent=true` runs `main`, `unitTest`, and `androidTest` lint analysis
@@ -33,11 +35,20 @@ import org.gradle.api.provider.Property
  *    `@InputFiles` of downstream main `AndroidLintAnalysisTask`s, creating a 5-hop serial chain
  *    (`:core:designsystem -> :feature:inbox -> :feature:chat -> :feature:assistant -> :app`) and cascading cache misses.
  *    Clearing those analysis-time partial-result inputs on `AndroidLintAnalysisTask` matches AGP's own
- *    `analysisPerComponent=false` analysis-phase semantics while keeping `lintReportDebug` (`AndroidLintTask`,
- *    `LintMode.REPORTING`) untouched so every module's `main`, `unitTest`, and `androidTest` partial results are still
- *    merged with zero coverage loss.
+ *    `analysisPerComponent=false` analysis-phase semantics.
  *
- * 2. **Deterministic `ThreadConstraint` partial-result bytes**: `InferredThreadDetector` (`JoinEffectDetector`)
+ * 2. **Report-phase decoupling when `checkDependencies` is false (#51961)**: AGP 9.5's
+ *    `AndroidLintTask.VariantCreationAction.configure` also wires every transitive project dependency's `main`,
+ *    `unitTest`, `androidTest`, and `testFixtures` partial results onto `AndroidLintTask.dependencyPartialResults`
+ *    even when `lint.checkDependencies` is `false` and no dynamic features exist. In that mode, Lint's
+ *    `LintCliClient.mergeState` only reads partial results for `roots` and nested components sharing the same
+ *    `modulePath` (wired via `partialResults` and `nestedComponentPartialResults`). Clearing unused
+ *    `dependencyPartialResults` when `lintMode == REPORTING`, `checkDependencies != true`, and
+ *    `dynamicFeatureLintModels` is empty eliminates redundant upstream `lintAnalyzeDebug*` fan-in inside downstream
+ *    lanes (`lint-app`, `core-alone-lint`, `lint-feature-settings`, `lint-spacepro`) with byte-identical reports
+ *    and zero coverage loss.
+ *
+ * 3. **Deterministic `ThreadConstraint` partial-result bytes**: `InferredThreadDetector` (`JoinEffectDetector`)
  *    serializes unsorted enum-keyed sets/maps whose `Enum.hashCode()` varies per JVM. Canonicalizing those files in
  *    `AndroidLintAnalysisTask.doLast` keeps partial-result outputs byte-deterministic across runners.
  */
@@ -47,13 +58,16 @@ fun Project.configureDeterministicLintPartialResults() {
         val lintClasspath: FileCollection = lintTool.classpath
         doLast(CanonicalizeThreadConstraintAction(partialDir, lintClasspath))
     }
-    // AGP registers AndroidLintAnalysisTask in its own afterEvaluate via TaskFactoryUtils.registerTask, whose
-    // PerComponentCreationAction runs AFTER any configureEach registered earlier at plugin-apply time. Registering
-    // the decoupler in afterEvaluate ensures our configureEach executes AFTER AGP's PerComponentCreationAction has
-    // populated variantInputs.mainArtifact and before Gradle resolves the task dependency graph (#51856).
+    // AGP registers AndroidLintAnalysisTask and AndroidLintTask in its own afterEvaluate via TaskFactoryUtils.registerTask,
+    // whose CreationAction runs AFTER any configureEach registered earlier at plugin-apply time. Registering the
+    // decoupler in afterEvaluate ensures our configureEach executes AFTER AGP's CreationAction has populated
+    // variantInputs / dependencyPartialResults and before Gradle resolves the task dependency graph (#51856).
     afterEvaluate {
         tasks.withType(AndroidLintAnalysisTask::class.java).configureEach {
             UpstreamLintPartialResultsDecoupler.decouple(this)
+        }
+        tasks.withType(AndroidLintTask::class.java).configureEach {
+            UpstreamLintPartialResultsDecoupler.decoupleReport(this)
         }
     }
 }
@@ -70,6 +84,29 @@ internal object UpstreamLintPartialResultsDecoupler {
             variantInputs.androidTestArtifact.orNull,
             variantInputs.testFixturesArtifact.orNull,
         ).forEach(::decoupleArtifactInput)
+    }
+
+    /**
+     * When `checkDependencies` is false (the default) and there are no dynamic features, Android Lint's
+     * `LintCliClient.mergeState` (in `LintMode.REPORTING` / `DriverMode.MERGE`) only reads partial results for
+     * `roots` plus nested components sharing the same `modulePath` (the module's own `main`, `unitTest`,
+     * `androidTest`, and `testFixtures` artifacts, wired via `partialResults` and `nestedComponentPartialResults`).
+     * AGP 9.5 still wires every transitive project dependency's main/unitTest/androidTest/testFixtures partial results
+     * onto `AndroidLintTask.dependencyPartialResults`, forcing downstream `lintReportDebug` (such as `:app:lintDebug`,
+     * `:feature:settings:lintDebug`, and `:spacepro:lintDebug`) to re-execute upstream `lintAnalyzeDebug*` tasks that
+     * are already covered by their own disjoint CI lint lanes and ignored during merge.
+     *
+     * Clearing `dependencyPartialResults` ONLY when `lintMode == REPORTING`, `checkDependencies == false`, and
+     * `dynamicFeatureLintModels` is empty eliminates that redundant upstream analysis fan-in with zero rule or report
+     * coverage loss while preserving `mainDependencyLintModels` (needed for merged manifests and module graph wiring),
+     * `partialResults`, and `nestedComponentPartialResults`.
+     */
+    fun decoupleReport(task: AndroidLintTask) {
+        if (task.lintMode.orNull != LintMode.REPORTING) return
+        if (task.projectInputs.lintOptions.checkDependencies.orNull == true) return
+        // Leave dynamic-feature aggregation untouched if a dynamic feature is ever introduced.
+        if (!task.dynamicFeatureLintModels.isEmpty) return
+        clearLockedFileCollection(task.dependencyPartialResults)
     }
 
     internal fun decoupleArtifactInput(artifact: ArtifactInput) {

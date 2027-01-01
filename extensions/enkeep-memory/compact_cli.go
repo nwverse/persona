@@ -3183,7 +3183,7 @@ func compactState(dir string, dry bool) (*compactStateCLIReport, error) {
 					rejGzip.AbortAll()
 					return nil, err
 				}
-				if r.Day != "" && r.Day < rejCut {
+				if store.RejectionExpired(r, rejCut) {
 					tierRep.RejectionsArchived++
 					if !dry {
 						if err := rejGzip.Write(compactMonthOfDay(r.Day), r); err != nil {

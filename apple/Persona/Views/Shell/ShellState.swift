@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// The ChatGPT-style shell on an iPhone (docs/apple/ios.md「New shell」): Assistant (the Persona assistant) and Agents (the Agents list)

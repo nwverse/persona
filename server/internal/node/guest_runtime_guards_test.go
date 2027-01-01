@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -242,7 +243,7 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 				t.Fatalf("guest setModes leaked owner env %s: %#v", forbidden, envMap)
 			}
 		}
-		if _, err := os.Stat(n.assistantBin(cwd)); !os.IsNotExist(err) {
+		if _, err := os.Stat(toolgate.AssistantBin(n.dir, n.home, cwd)); !os.IsNotExist(err) {
 			t.Fatalf("guest setModes created owner assistantBin dir: err=%v", err)
 		}
 
@@ -1314,10 +1315,10 @@ func TestGuestRuntimeGuardsRound8Regressions(t *testing.T) {
 			return 0, errors.New("no parent")
 		}
 	}
-	if sid, ok := n.runtimeWorkerInLine(h, []int{4243, 4242, 4200}, fakeParent); !ok || sid != extID {
+	if sid, ok := n.assistantCallers().RuntimeWorkerInLine(h, []int{4243, 4242, 4200}, fakeParent); !ok || sid != extID {
 		t.Fatalf("runtimeWorkerInLine(revoked guest) = (%q, %v), want (%q, true)", sid, ok, extID)
 	}
-	if sid, gotH, ok := n.runtimeWorkerSessionInLine([]int{4243, 4242, 4200}, nil, fakeParent); !ok || sid != extID || gotH != h {
+	if sid, gotH, ok := n.assistantCallers().RuntimeWorkerSessionInLine([]int{4243, 4242, 4200}, nil, fakeParent); !ok || sid != extID || gotH != h {
 		t.Fatalf("runtimeWorkerSessionInLine(revoked guest) = (%q, %v, %v), want (%q, h, true)", sid, gotH, ok, extID)
 	}
 
@@ -1395,13 +1396,13 @@ func TestGuestRuntimeGuardsRound9Regressions(t *testing.T) {
 		t.Fatalf("assistantWorkers() after clearAttestedWorker = %+v, want empty", workers)
 	}
 	line := []int{os.Getpid(), os.Getppid()}
-	if gotID, ok := n.runtimeWorkerInLine(h, line, parentPID); ok || gotID != "" {
+	if gotID, ok := n.assistantCallers().RuntimeWorkerInLine(h, line, parentPID); ok || gotID != "" {
 		t.Fatalf("runtimeWorkerInLine(still-alive closed worker) = (%q, %v), want (\"\", false)", gotID, ok)
 	}
-	if gotID, ok := n.closedRuntimeWorkerInLine(line, h, parentPID); !ok || gotID != revokedID {
+	if gotID, ok := n.assistantCallers().ClosedRuntimeWorkerInLine(line, h, parentPID); !ok || gotID != revokedID {
 		t.Fatalf("closedRuntimeWorkerInLine(still-alive closed worker) = (%q, %v), want (%q, true)", gotID, ok, revokedID)
 	}
-	if gotID, _, ok := n.runtimeWorkerSessionInLine(line, h, parentPID); !ok || gotID != revokedID {
+	if gotID, _, ok := n.assistantCallers().RuntimeWorkerSessionInLine(line, h, parentPID); !ok || gotID != revokedID {
 		t.Fatalf("runtimeWorkerSessionInLine(still-alive closed worker) = (%q, %v), want (%q, true)", gotID, ok, revokedID)
 	}
 
@@ -1409,10 +1410,10 @@ func TestGuestRuntimeGuardsRound9Regressions(t *testing.T) {
 	partialGuestID := "agy-r9-partial-guest"
 	guestCwd := filepath.Join(home, ".persona", "guest")
 	n.runtimes.setSessions(h, []proto.Session{{SessionID: partialGuestID, Cwd: guestCwd}})
-	if !n.runtimeWorkerBoundToSession(h, partialGuestID) {
+	if !n.assistantCallers().RuntimeWorkerBoundToSession(h, partialGuestID) {
 		t.Fatal("runtimeWorkerBoundToSession(partial .persona/guest) = false, want true")
 	}
-	if !n.runtimeWorkerBoundToSession(h, revokedID) {
+	if !n.assistantCallers().RuntimeWorkerBoundToSession(h, revokedID) {
 		t.Fatal("runtimeWorkerBoundToSession(revoked guest) = false, want true")
 	}
 
@@ -1551,10 +1552,10 @@ func TestGuestRuntimeGuardsRound10Regressions(t *testing.T) {
 
 	// clearAttestedWorkerPID keeps still-alive PID in closedWorkers (negative containment without positive authority).
 	p12Node.runtimes.clearAttestedWorkerPID(h12, "agy-r10-w1", os.Getpid())
-	if gotID, ok := p12Node.runtimeWorkerInLine(h12, []int{os.Getpid(), os.Getppid()}, parentPID); ok || gotID != "" {
+	if gotID, ok := p12Node.assistantCallers().RuntimeWorkerInLine(h12, []int{os.Getpid(), os.Getppid()}, parentPID); ok || gotID != "" {
 		t.Fatalf("after clearAttestedWorkerPID runtimeWorkerInLine = (%q, %v), want (\"\", false)", gotID, ok)
 	}
-	if gotID, ok := p12Node.closedRuntimeWorkerInLine([]int{os.Getpid(), os.Getppid()}, h12, parentPID); !ok || gotID != "agy-r10-w1" {
+	if gotID, ok := p12Node.assistantCallers().ClosedRuntimeWorkerInLine([]int{os.Getpid(), os.Getppid()}, h12, parentPID); !ok || gotID != "agy-r10-w1" {
 		t.Fatalf("after clearAttestedWorkerPID closedRuntimeWorkerInLine = (%q, %v), want (\"agy-r10-w1\", true)", gotID, ok)
 	}
 
@@ -1570,7 +1571,7 @@ func TestGuestRuntimeGuardsRound10Regressions(t *testing.T) {
 	p12bNode.runtimes.conns[3] = h12b
 	p12bNode.runtimes.mu.Unlock()
 	p12bNode.runtimes.setAssistantPIDs(h12b, map[string]int{"agy-r10-owner-b": os.Getpid()}, func(string) bool { return true })
-	if gotID, ok := p12bNode.closedRuntimeWorkerInLine([]int{os.Getpid(), os.Getppid()}, h12b, parentPID); !ok || gotID != "agy-r10-guest-a" {
+	if gotID, ok := p12bNode.assistantCallers().ClosedRuntimeWorkerInLine([]int{os.Getpid(), os.Getppid()}, h12b, parentPID); !ok || gotID != "agy-r10-guest-a" {
 		t.Fatalf("after setAssistantPIDs reassignment attempt closedRuntimeWorkerInLine = (%q, %v), want (\"agy-r10-guest-a\", true)", gotID, ok)
 	}
 	h12b.mu.Lock()
@@ -1592,7 +1593,7 @@ func TestGuestRuntimeGuardsRound10Regressions(t *testing.T) {
 	if err := p12cNode.runtimes.bindAttestedAssistantWorkerWithEpoch(h12c, "agy-r10-swap", os.Getpid()+100000, false, false, 0); err != nil {
 		t.Fatalf("bindAttestedAssistantWorkerWithEpoch swap error: %v", err)
 	}
-	if gotID, ok := p12cNode.closedRuntimeWorkerInLine([]int{os.Getpid(), os.Getppid()}, h12c, parentPID); !ok || gotID != "agy-r10-swap" {
+	if gotID, ok := p12cNode.assistantCallers().ClosedRuntimeWorkerInLine([]int{os.Getpid(), os.Getppid()}, h12c, parentPID); !ok || gotID != "agy-r10-swap" {
 		t.Fatalf("after bind overwrite previous live PID closedRuntimeWorkerInLine = (%q, %v), want (\"agy-r10-swap\", true)", gotID, ok)
 	}
 
@@ -1665,16 +1666,16 @@ func TestGuestRuntimeGuardsRound11Regressions(t *testing.T) {
 		n.runtimes.clearAttestedWorkerPID(h, sid, os.Getpid())
 
 		// Must NOT appear in positive assistantRoots().
-		if got := n.assistantRoots()[os.Getpid()]; got != "" {
+		if got := n.assistantCallers().AssistantRoots()[os.Getpid()]; got != "" {
 			t.Fatalf("revoked worker appeared in assistantRoots(): %q", got)
 		}
 		// Must NOT pass mcpAssistantOf (even when naming valid Owner Assistant session).
-		if gotID, gotRT, ok := n.mcpAssistantOf(os.Getpid(), nil, parentPID, sid); ok || gotID != "" || gotRT != nil {
+		if gotID, gotRT, ok := n.assistantCallers().MCPAssistantOf(os.Getpid(), nil, parentPID, sid); ok || gotID != "" || gotRT != nil {
 			t.Fatalf("revoked worker passed mcpAssistantOf = (%q, %v, %v), want (\"\", nil, false)", gotID, gotRT, ok)
 		}
 		// Racing setAssistantPIDs for the SAME session must NOT resurrect a revoked worker.
 		n.runtimes.setAssistantPIDs(h, map[string]int{sid: os.Getpid()}, func(string) bool { return true })
-		if got := n.assistantRoots()[os.Getpid()]; got != "" {
+		if got := n.assistantCallers().AssistantRoots()[os.Getpid()]; got != "" {
 			t.Fatalf("racing setAssistantPIDs resurrected revoked worker: %q", got)
 		}
 		// bindAttestedAssistantWorkerWithEpoch must also reject a revoked worker PID while alive.
@@ -1709,7 +1710,7 @@ func TestGuestRuntimeGuardsRound11Regressions(t *testing.T) {
 		if workers := n.runtimes.assistantWorkers(); len(workers) != 0 {
 			t.Fatalf("clearAssistantPIDs left active workers: %+v", workers)
 		}
-		if gotID, _, ok := n.runtimeWorkerSessionInLine([]int{os.Getpid(), os.Getppid()}, h1, parentPID); !ok || gotID != guestID {
+		if gotID, _, ok := n.assistantCallers().RuntimeWorkerSessionInLine([]int{os.Getpid(), os.Getppid()}, h1, parentPID); !ok || gotID != guestID {
 			t.Fatalf("after clearAssistantPIDs runtimeWorkerSessionInLine = (%q, %v), want (%q, true)", gotID, ok, guestID)
 		}
 
@@ -1719,10 +1720,10 @@ func TestGuestRuntimeGuardsRound11Regressions(t *testing.T) {
 		h2.pid = os.Getppid()
 		attachTestConns(n, h2)
 		n.runtimes.setSessions(h2, []proto.Session{{SessionID: ownerID, Cwd: ownerCwd}})
-		if gotID, _, ok := n.mcpAssistantOf(os.Getpid(), nil, parentPID, ownerID); ok || gotID != "" {
+		if gotID, _, ok := n.assistantCallers().MCPAssistantOf(os.Getpid(), nil, parentPID, ownerID); ok || gotID != "" {
 			t.Fatalf("after companion reconnect, closed guest worker impersonated owner in mcpAssistantOf: (%q, %v)", gotID, ok)
 		}
-		if gotID, _, ok := n.runtimeWorkerSessionInLine([]int{os.Getpid(), os.Getppid()}, nil, parentPID); !ok || gotID != guestID {
+		if gotID, _, ok := n.assistantCallers().RuntimeWorkerSessionInLine([]int{os.Getpid(), os.Getppid()}, nil, parentPID); !ok || gotID != guestID {
 			t.Fatalf("after companion reconnect runtimeWorkerSessionInLine = (%q, %v), want (%q, true)", gotID, ok, guestID)
 		}
 
@@ -1737,11 +1738,11 @@ func TestGuestRuntimeGuardsRound11Regressions(t *testing.T) {
 		attachTestConns(n2, hd)
 		n2.runtimes.setSessions(hd, []proto.Session{{SessionID: inboxID, Cwd: ownerCwd}})
 		n2.runtimes.demoteAttestedWorker(hd, inboxID)
-		if gotID, _, ok := n2.mcpAssistantOf(os.Getpid(), nil, parentPID, inboxID); ok || gotID != "" {
+		if gotID, _, ok := n2.assistantCallers().MCPAssistantOf(os.Getpid(), nil, parentPID, inboxID); ok || gotID != "" {
 			t.Fatalf("demoted inbox worker passed mcpAssistantOf = (%q, %v), want (\"\", false)", gotID, ok)
 		}
 		n2.runtimes.setAssistantPIDs(hd, map[string]int{inboxID: os.Getpid()}, func(string) bool { return true })
-		if got := n2.assistantRoots()[os.Getpid()]; got != "" {
+		if got := n2.assistantCallers().AssistantRoots()[os.Getpid()]; got != "" {
 			t.Fatalf("demoted inbox worker was resurrected by setAssistantPIDs: %q", got)
 		}
 	})
@@ -1869,15 +1870,15 @@ func TestGuestRuntimeGuardsRound12Regressions(t *testing.T) {
 		n.runtimes.setSessions(h2, []proto.Session{{SessionID: ownerID, Cwd: ownerCwd}})
 
 		// Even before remove(h1) runs, W must be contained in closedWorkers and denied Owner Assistant impersonation.
-		if gotID, _, ok := n.mcpAssistantOf(os.Getpid(), nil, parentPID, ownerID); ok || gotID != "" {
+		if gotID, _, ok := n.assistantCallers().MCPAssistantOf(os.Getpid(), nil, parentPID, ownerID); ok || gotID != "" {
 			t.Fatalf("pre-remove reconnect gap allowed owner impersonation: (%q, %v)", gotID, ok)
 		}
-		if _, closed := n.closedRuntimeWorkerInLine([]int{os.Getpid(), os.Getppid()}, nil, parentPID); !closed {
+		if _, closed := n.assistantCallers().ClosedRuntimeWorkerInLine([]int{os.Getpid(), os.Getppid()}, nil, parentPID); !closed {
 			t.Fatal("expected W to be in closedRuntimeWorkerInLine before remove(h1)")
 		}
 		// h2 must NOT hijack W to ownerID before remove(h1).
 		n.runtimes.setAssistantPIDs(h2, map[string]int{ownerID: os.Getpid()}, func(string) bool { return true })
-		if got := n.assistantRoots()[os.Getpid()]; got != "" {
+		if got := n.assistantCallers().AssistantRoots()[os.Getpid()]; got != "" {
 			t.Fatalf("h2 hijacked W to %q before remove(h1)", got)
 		}
 		if err := n.runtimes.bindAttestedAssistantWorkerChecked(h2, ownerID, os.Getpid(), false, false, 0, nil); err == nil {
@@ -1899,13 +1900,13 @@ func TestGuestRuntimeGuardsRound12Regressions(t *testing.T) {
 			t.Fatalf("bind h3: %v", err)
 		}
 		p3.Close(errors.New("eof"))
-		if n2.runtimes.assistantIn([]int{os.Getpid(), os.Getppid()}) != nil {
+		if n2.runtimes.AssistantIn([]int{os.Getpid(), os.Getppid()}) != nil {
 			t.Fatal("assistantIn matched connection whose peer.Done() is closed")
 		}
 		if workers := n2.runtimes.assistantWorkers(); len(workers) != 0 {
 			t.Fatalf("closed peer leaked active workers: %+v", workers)
 		}
-		if _, closed := n2.closedRuntimeWorkerInLine([]int{os.Getpid(), os.Getppid()}, nil, parentPID); !closed {
+		if _, closed := n2.assistantCallers().ClosedRuntimeWorkerInLine([]int{os.Getpid(), os.Getppid()}, nil, parentPID); !closed {
 			t.Fatal("closed peer failed to emit unremoved worker as closed")
 		}
 	})
@@ -1944,16 +1945,16 @@ func TestGuestRuntimeGuardsRound12Regressions(t *testing.T) {
 		n.runtimes.remove(h1)
 		// h2 reports runtime.assistant_pids {inboxID: W} -> must restore attested provenance!
 		n.runtimes.setAssistantPIDs(h2, map[string]int{inboxID: os.Getpid()}, func(string) bool { return true })
-		if got := n.assistantRoots()[os.Getpid()]; got != inboxID {
+		if got := n.assistantCallers().AssistantRoots()[os.Getpid()]; got != inboxID {
 			t.Fatalf("after reconnect restore assistantRoots = %q, want %q", got, inboxID)
 		}
 		// Now demote inboxID to Owner Assistant: pre-demotion worker W MUST be removed and revoked!
 		n.runtimes.demoteAttestedWorker(h2, inboxID)
-		if got := n.assistantRoots()[os.Getpid()]; got != "" {
+		if got := n.assistantCallers().AssistantRoots()[os.Getpid()]; got != "" {
 			t.Fatalf("demoteAttestedWorker left reconnected attested worker active: %q", got)
 		}
 		n.runtimes.setAssistantPIDs(h2, map[string]int{inboxID: os.Getpid()}, func(string) bool { return true })
-		if got := n.assistantRoots()[os.Getpid()]; got != "" {
+		if got := n.assistantCallers().AssistantRoots()[os.Getpid()]; got != "" {
 			t.Fatalf("setAssistantPIDs resurrected demoted reconnected worker: %q", got)
 		}
 
@@ -1973,7 +1974,7 @@ func TestGuestRuntimeGuardsRound12Regressions(t *testing.T) {
 		n2.runtimes.clearAssistantPIDs()
 		n2.runtimes.clearAttestedWorkerPID(hB, sidB, os.Getpid())
 		n2.runtimes.setAssistantPIDs(hB, map[string]int{sidB: os.Getpid()}, func(string) bool { return true })
-		if got := n2.assistantRoots()[os.Getpid()]; got != "" {
+		if got := n2.assistantCallers().AssistantRoots()[os.Getpid()]; got != "" {
 			t.Fatalf("soft-cleared then clearAttestedWorkerPID worker resurrected: %q", got)
 		}
 		if err := n2.runtimes.bindAttestedAssistantWorkerChecked(hB, sidB, os.Getpid(), false, false, 0, nil); err == nil {
@@ -2000,10 +2001,10 @@ func TestGuestRuntimeGuardsRound12Regressions(t *testing.T) {
 
 		// Even with parent lookup saying selfPID's parent is PID 1 (reparented orphan), containment holds!
 		reparented := func(int) (int, error) { return 1, nil }
-		if gotID, closed := n.closedRuntimeWorkerInLine([]int{selfPID, 1}, nil, reparented); !closed || gotID != guestID {
+		if gotID, closed := n.assistantCallers().ClosedRuntimeWorkerInLine([]int{selfPID, 1}, nil, reparented); !closed || gotID != guestID {
 			t.Fatalf("orphaned closedRuntimeWorkerInLine = (%q, %v), want (%q, true)", gotID, closed, guestID)
 		}
-		if gotID, _, ok := n.runtimeWorkerSessionInLine([]int{selfPID, 1}, nil, reparented); !ok || gotID != guestID {
+		if gotID, _, ok := n.assistantCallers().RuntimeWorkerSessionInLine([]int{selfPID, 1}, nil, reparented); !ok || gotID != guestID {
 			t.Fatalf("orphaned runtimeWorkerSessionInLine = (%q, %v), want (%q, true)", gotID, ok, guestID)
 		}
 	})
@@ -2152,7 +2153,7 @@ func TestGuestRuntimeGuardsRound13Regressions(t *testing.T) {
 		if seenPIDs[w1] != guestID || seenPIDs[w2] != guestID {
 			t.Fatalf("assistantWorkers() = %+v, want both w1=%d and w2=%d bound to %q", workers, w1, w2, guestID)
 		}
-		if gotID, _, ok := n.mcpAssistantOf(w2, nil, parentPID, ownerID); !ok || gotID != guestID {
+		if gotID, _, ok := n.assistantCallers().MCPAssistantOf(w2, nil, parentPID, ownerID); !ok || gotID != guestID {
 			t.Fatalf("mcpAssistantOf(w2, ownerID) = (%q, %v), want force-bound (%q, true)", gotID, ok, guestID)
 		}
 
@@ -2314,29 +2315,29 @@ func TestGuestRuntimeGuardsRound14Regressions(t *testing.T) {
 		n.runtimes.owner[guestID] = h1
 		n.runtimes.mu.Unlock()
 
-		if !n.runtimeWorkerBoundToSession(h1, guestID) {
+		if !n.assistantCallers().RuntimeWorkerBoundToSession(h1, guestID) {
 			t.Fatal("owning guest-capable runtime h1 was unexpectedly denied runtimeWorkerBoundToSession")
 		}
-		if n.runtimeWorkerBoundToSession(h2NonGuest, guestID) {
+		if n.assistantCallers().RuntimeWorkerBoundToSession(h2NonGuest, guestID) {
 			t.Fatal("non-owning non-guest runtime h2 was allowed to bind to h1's active guest room")
 		}
-		if n.runtimeWorkerBoundToSession(h3GuestCapable, guestID) {
+		if n.assistantCallers().RuntimeWorkerBoundToSession(h3GuestCapable, guestID) {
 			t.Fatal("non-owning guest-capable runtime h3 was allowed to bind to h1's active guest room")
 		}
 		// Even after h1 disconnects (owner cleared), neither h2 nor h3 may bind to the unowned active guest room.
 		n.runtimes.mu.Lock()
 		delete(n.runtimes.owner, guestID)
 		n.runtimes.mu.Unlock()
-		if n.runtimeWorkerBoundToSession(h2NonGuest, guestID) {
+		if n.assistantCallers().RuntimeWorkerBoundToSession(h2NonGuest, guestID) {
 			t.Fatal("non-guest runtime h2 bound to active guest room after h1 disconnect")
 		}
-		if n.runtimeWorkerBoundToSession(h3GuestCapable, guestID) {
+		if n.assistantCallers().RuntimeWorkerBoundToSession(h3GuestCapable, guestID) {
 			t.Fatal("non-owning runtime h3 bound to active guest room after h1 disconnect")
 		}
 		// Non-runtime session ID must also be rejected on guest fallback.
 		claudeGuestID := "11111111-2222-3333-4444-555555555555"
 		recordtest.Put(n.state, claudeGuestID, recordtest.Row{Guest: []string{"meeting_say"}, GuestKind: sessionassistant.GuestMeeting})
-		if n.runtimeWorkerBoundToSession(h1, claudeGuestID) {
+		if n.assistantCallers().RuntimeWorkerBoundToSession(h1, claudeGuestID) {
 			t.Fatal("runtimeWorkerBoundToSession matched non-runtime Claude guest UUID")
 		}
 	})
@@ -2446,13 +2447,13 @@ func TestGuestRuntimeGuardsRound15Regressions(t *testing.T) {
 
 		// Post-restart before any runtime lists guestID (belongs known == false):
 		// runtimeMayName must NOT fall through to runtimeSessionID(guestID) for non-owning or non-guest runtimes.
-		if n.runtimeMayName(hOther, guestID) {
+		if n.assistantCallers().RuntimeMayName(hOther, guestID) {
 			t.Fatal("runtimeMayName allowed non-guest runtime hOther to name unknown-in-registry active guest")
 		}
-		if n.runtimeMayName(hExt, guestID) {
+		if n.assistantCallers().RuntimeMayName(hExt, guestID) {
 			t.Fatal("runtimeMayName allowed external agy hExt to name unknown-in-registry active guest")
 		}
-		if n.runtimeMayName(hBuiltin, guestID) {
+		if n.assistantCallers().RuntimeMayName(hBuiltin, guestID) {
 			t.Fatal("runtimeMayName allowed unowning hBuiltin to name active guest before ownership")
 		}
 
@@ -2462,7 +2463,7 @@ func TestGuestRuntimeGuardsRound15Regressions(t *testing.T) {
 		n.runtimes.owner[guestID] = hBuiltin
 		n.runtimes.known[guestID] = knownSession{runtime: agyRuntimeID, at: time.Now()}
 		n.runtimes.mu.Unlock()
-		if !n.runtimeAssistantChat(hBuiltin, guestID) || !n.runtimeWorkerBoundToSession(hBuiltin, guestID) || !n.runtimeMayName(hBuiltin, guestID) {
+		if !n.assistantCallers().RuntimeAssistantChat(hBuiltin, guestID) || !n.assistantCallers().RuntimeWorkerBoundToSession(hBuiltin, guestID) || !n.assistantCallers().RuntimeMayName(hBuiltin, guestID) {
 			t.Fatal("owning built-in guest-capable runtime hBuiltin was denied guest access")
 		}
 
@@ -2472,13 +2473,13 @@ func TestGuestRuntimeGuardsRound15Regressions(t *testing.T) {
 		if !n.runtimes.owns(hExt, guestID) {
 			t.Fatal("precondition: expected external agy hExt to inherit owns() via b.known")
 		}
-		if n.runtimeAssistantChat(hExt, guestID) {
+		if n.assistantCallers().RuntimeAssistantChat(hExt, guestID) {
 			t.Fatal("runtimeAssistantChat allowed external agy companion hExt on active guest")
 		}
-		if n.runtimeWorkerBoundToSession(hExt, guestID) {
+		if n.assistantCallers().RuntimeWorkerBoundToSession(hExt, guestID) {
 			t.Fatal("runtimeWorkerBoundToSession allowed external agy companion hExt on active guest")
 		}
-		if n.runtimeMayName(hExt, guestID) {
+		if n.assistantCallers().RuntimeMayName(hExt, guestID) {
 			t.Fatal("runtimeMayName allowed external agy companion hExt on active guest")
 		}
 
@@ -2486,7 +2487,7 @@ func TestGuestRuntimeGuardsRound15Regressions(t *testing.T) {
 		// yet all 3 helpers must still refuse because runtimeSupportsGuest(hOther) is false.
 		attachTestConns(n, hOther)
 		n.runtimes.setSessions(hOther, []proto.Session{{SessionID: guestID, Cwd: roomDir}})
-		if n.runtimeAssistantChat(hOther, guestID) || n.runtimeWorkerBoundToSession(hOther, guestID) || n.runtimeMayName(hOther, guestID) {
+		if n.assistantCallers().RuntimeAssistantChat(hOther, guestID) || n.assistantCallers().RuntimeWorkerBoundToSession(hOther, guestID) || n.assistantCallers().RuntimeMayName(hOther, guestID) {
 			t.Fatal("non-guest runtime hOther bypassed guest guard by listing guestID")
 		}
 	})
@@ -2773,14 +2774,14 @@ func TestGuestRuntimeGuardsRound16Regressions(t *testing.T) {
 		})
 
 		// Baseline: bound guest worker is locked to guestID even when naming ownerID.
-		if id, _, ok := n.mcpAssistantOf(childPID, nil, parent, ownerID); !ok || id != guestID {
+		if id, _, ok := n.assistantCallers().MCPAssistantOf(childPID, nil, parent, ownerID); !ok || id != guestID {
 			t.Fatalf("baseline mcpAssistantOf = (%q, %v), want (%q, true)", id, ok, guestID)
 		}
 
 		// Trigger A: hOther lists guestID so hBuiltin loses ownership -> runtimeWorkerBoundToSession becomes false.
 		// Must refuse rather than falling through to runtimeMayName(hBuiltin, ownerID).
 		n.runtimes.setSessions(hOther, []proto.Session{{SessionID: guestID, Cwd: roomDir}})
-		if id, _, ok := n.mcpAssistantOf(childPID, nil, parent, ownerID); ok {
+		if id, _, ok := n.assistantCallers().MCPAssistantOf(childPID, nil, parent, ownerID); ok {
 			t.Fatalf("Trigger A (ownership lost) escalated to owner via runtimeMayName: got (%q, true)", id)
 		}
 
@@ -2789,7 +2790,7 @@ func TestGuestRuntimeGuardsRound16Regressions(t *testing.T) {
 		rh.agy().mu.Lock()
 		rh.agy().instance = "inst-r16-p12-rotated"
 		rh.agy().mu.Unlock()
-		if id, _, ok := n.mcpAssistantOf(childPID, nil, parent, ownerID); ok {
+		if id, _, ok := n.assistantCallers().MCPAssistantOf(childPID, nil, parent, ownerID); ok {
 			t.Fatalf("Trigger B (instance rotated) escalated to owner via runtimeMayName: got (%q, true)", id)
 		}
 	})
@@ -2924,17 +2925,17 @@ func TestGuestRuntimeGuardsRound17Regressions(t *testing.T) {
 
 		// Ownership lost on inner guest worker: assistantOf and mcpAssistantOf must stop at innerPID instead of climbing to outerPID.
 		n.runtimes.setSessions(hOther, []proto.Session{{SessionID: guestID, Cwd: roomDir}})
-		if id, ok := n.assistantOf(peerPIDVal, parent); ok {
+		if id, ok := n.assistantCallers().AssistantOf(peerPIDVal, parent); ok {
 			t.Fatalf("assistantOf climbed over unbound inner worker to outer owner: got (%q, true)", id)
 		}
-		if id, _, ok := n.mcpAssistantOf(peerPIDVal, nil, parent, ownerID); ok {
+		if id, _, ok := n.assistantCallers().MCPAssistantOf(peerPIDVal, nil, parent, ownerID); ok {
 			t.Fatalf("mcpAssistantOf climbed over unbound inner worker to outer owner: got (%q, true)", id)
 		}
 
 		// otherAssistantWorker must return true when nearest worker (innerPID=guestID) differs from ownerID even if outerPID=ownerID.
 		workers := n.runtimes.allAssistantWorkers()
-		line := lineage(peerPIDVal, parent)
-		if !otherAssistantWorker(workers, hBuiltin, ownerID, line, func(w string) bool { return w == ownerID }) {
+		line := toolgate.Lineage(peerPIDVal, parent)
+		if !n.assistantCallers().OtherAssistantWorker(workerSnapshot(workers), hBuiltin, ownerID, line, func(w string) bool { return w == ownerID }) {
 			t.Fatalf("otherAssistantWorker masked closer guest worker behind outer owner match")
 		}
 
@@ -2949,7 +2950,7 @@ func TestGuestRuntimeGuardsRound17Regressions(t *testing.T) {
 		hBuiltin.mu.Lock()
 		delete(hBuiltin.attestedPIDs, guestID)
 		hBuiltin.mu.Unlock()
-		if id, ok := n.assistantOf(peerPIDVal, parent); ok {
+		if id, ok := n.assistantCallers().AssistantOf(peerPIDVal, parent); ok {
 			t.Fatalf("assistantOf climbed over closed inner worker to outer owner: got (%q, true)", id)
 		}
 	})
@@ -3018,7 +3019,7 @@ func TestGuestRuntimeGuardsRound17Regressions(t *testing.T) {
 			t.Fatalf("guestSessionInfo(transcript-aliased) = (guest=%v, room=%v, tools=%v), want (true, true, nil)", isGuest, isRoom, tools)
 		}
 		// Runtime claiming offline Claude guest UUID directly (!runtimeSessionID) must be denied on runtimeMayName & runtime.sock.
-		if n.runtimeMayName(hBuiltin, claudeGuestUUID) {
+		if n.assistantCallers().RuntimeMayName(hBuiltin, claudeGuestUUID) {
 			t.Fatalf("runtimeMayName allowed runtime to claim non-runtime Claude guest UUID %q", claudeGuestUUID)
 		}
 		resCall, err := rh.request(context.Background(), hBuiltin, "mcp.call", mustHistoryJSON(t, map[string]any{

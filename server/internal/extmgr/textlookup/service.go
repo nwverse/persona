@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const (
@@ -160,8 +161,8 @@ func (s *Service) getState(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) postLookup(w http.ResponseWriter, r *http.Request) {
 	var b lookupBody
-	if status, err := decodeBody(r, &b, 8<<10); err != nil {
-		writeErr(w, status, "", err.Error())
+	if status, code, err := decodeBody(r, &b, 8<<10); err != nil {
+		writeErr(w, status, code, err.Error())
 		return
 	}
 	word, around, ok := parseLookupBody(b)
@@ -206,8 +207,8 @@ func (s *Service) deleteWord(w http.ResponseWriter, r *http.Request) {
 func (s *Service) changeWord(w http.ResponseWriter, r *http.Request, save bool) {
 	var b lookupBody
 	if save {
-		if status, err := decodeBody(r, &b, 8<<10); err != nil {
-			writeErr(w, status, "", err.Error())
+		if status, code, err := decodeBody(r, &b, 8<<10); err != nil {
+			writeErr(w, status, code, err.Error())
 			return
 		}
 	} else {
@@ -245,21 +246,21 @@ func (s *Service) changeWord(w http.ResponseWriter, r *http.Request, save bool) 
 	writeJSON(w, http.StatusOK, res)
 }
 
-func decodeBody(r *http.Request, out any, limit int64) (int, error) {
+func decodeBody(r *http.Request, out any, limit int64) (int, string, error) {
 	if r.Body == nil {
-		return http.StatusBadRequest, errors.New("a JSON body with word")
+		return http.StatusBadRequest, "", errors.New("a JSON body with word")
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
-		return http.StatusBadRequest, errors.New("a JSON body with word")
+		return http.StatusBadRequest, "", errors.New("a JSON body with word")
 	}
 	if int64(len(raw)) > limit {
-		return http.StatusRequestEntityTooLarge, errors.New("request body too large")
+		return http.StatusRequestEntityTooLarge, proto.CodeTooLarge, errors.New("request body too large")
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
-		return http.StatusBadRequest, errors.New("a JSON body with word")
+		return http.StatusBadRequest, "", errors.New("a JSON body with word")
 	}
-	return 0, nil
+	return 0, "", nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

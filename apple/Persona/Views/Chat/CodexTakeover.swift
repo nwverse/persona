@@ -1,4 +1,5 @@
 import Observation
+import PersonaWire
 import SwiftUI
 
 /// One takeover flow for the iOS chat notice and the Agents row menu (iPhone and iPad), aligned with

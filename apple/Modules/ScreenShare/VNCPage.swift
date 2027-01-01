@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 #if os(iOS) && canImport(PersonaScreenKit)
 import PersonaScreenKit

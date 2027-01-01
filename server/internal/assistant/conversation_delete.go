@@ -159,7 +159,7 @@ func (s *Service) refreshDurableConversationDeletion(ctx context.Context, machin
 
 func (s *Service) deletedConversation(ctx context.Context, machine, id string) (deletedConversation, bool, error) {
 	if st, ok := s.store().(durableConversationDeletions); ok {
-		for _, alias := range s.physicalAliases(machine) {
+		for _, alias := range s.PhysicalAliases(machine) {
 			raw, found, err := st.ConversationDeletion(ctx, alias, id)
 			if err != nil {
 				return deletedConversation{}, false, err
@@ -184,7 +184,7 @@ func (s *Service) deletedConversation(ctx context.Context, machine, id string) (
 	if len(b.rows) == 0 {
 		return deletedConversation{}, false, nil
 	}
-	for _, alias := range s.physicalAliases(machine) {
+	for _, alias := range s.PhysicalAliases(machine) {
 		if row, ok := lookupRuntimeListID(b.rows, alias, id); ok {
 			return row, true, nil
 		}
@@ -235,7 +235,7 @@ func (s *Service) deletionRows(ctx context.Context, machine string, list []proto
 	if len(rows) == 0 {
 		return list
 	}
-	aliases := s.physicalAliases(machine)
+	aliases := s.PhysicalAliases(machine)
 	var seen map[string]bool
 	w := 0
 	for i := range list {
@@ -433,7 +433,7 @@ func (s *Service) searchIndex() *searchindex.Component {
 			return s.settings(ctx).MachineID
 		},
 		OwnerLines:      s.searchOwnerLines,
-		PhysicalAliases: s.physicalAliases,
+		PhysicalAliases: s.PhysicalAliases,
 		StoreDurable:    func() bool { return s.todoDB() != nil },
 	}))
 	return s.search.Load()
@@ -450,7 +450,7 @@ func (s *Service) searchDeletionLedger(ctx context.Context) func(machine, sessio
 	return func(machine, session string) bool {
 		aliases, ok := aliasesByMachine[machine]
 		if !ok {
-			aliases = s.physicalAliases(machine)
+			aliases = s.PhysicalAliases(machine)
 			aliasesByMachine[machine] = aliases
 		}
 		for _, alias := range aliases {

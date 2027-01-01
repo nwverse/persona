@@ -1,4 +1,5 @@
 #if os(iOS)
+import PersonaWire
 import SwiftUI
 
 /// A session's dev servers to preview (#150, docs/web/preview.md "iPhone"): opened from the chat's ⋯ › Preview and from

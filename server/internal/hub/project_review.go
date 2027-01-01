@@ -42,7 +42,7 @@ func (h *Hub) projectReviewAppSource(r *http.Request, machine, session, id strin
 		return db.ProjectReviewOwnerRelay{}, false
 	}
 	unscoped := h.isMainOn(machine, session)
-	if m := h.machineByID(machine); m != nil {
+	if m := h.reg().MachineByID(machine); m != nil {
 		row, ok := m.session(session)
 		if !ok && started != nil && started.SessionID == session {
 			row, ok = sessioncache.NormalizeLegacyOrigin(*started), true

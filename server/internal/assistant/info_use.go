@@ -367,6 +367,6 @@ func (h outboundHost) TaskRestricted(ctx context.Context, home, id string) (bool
 func (h outboundHost) Lang(ctx context.Context) i18n.Lang { return h.s.lang(ctx) }
 func (h outboundHost) NewCardID() string                  { return "ix_" + randomHex(6) }
 func (h outboundHost) Ask(ctx context.Context, card proto.Interaction) (proto.Resolution, error) {
-	return h.s.ask(withCard(ctx, cardSecretForm), card)
+	return h.s.Ask(withCard(ctx, cardSecretForm), card)
 }
 func (h outboundHost) Logf(format string, args ...any) { h.s.logf(format, args...) }

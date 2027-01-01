@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -263,5 +264,68 @@ func TestResolvePeopleParallelAndPartialOnDeadline(t *testing.T) {
 	}
 	if len(res.Matches) != 2 || res.Matches[0].Query != "alice" || res.Matches[1].Query != "bob" {
 		t.Fatalf("expected partial matches [alice, bob] preserving order, got %+v", res.Matches)
+	}
+}
+
+func TestResolvePeopleCancelWhileSemaphoreFullDoesNotDeadlock(t *testing.T) {
+	// Populate more uncached logins than peopleMaxConcurrent (5) so the dispatch loop blocks waiting for a
+	// semaphore slot while all 5 workers are busy; cancelling the context mid-flight must not drain an extra
+	// semaphore slot and deadlock wg.Wait().
+	allSlotsFull := make(chan struct{})
+	release := make(chan struct{})
+	var entered atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if entered.Add(1) == peopleMaxConcurrent {
+			close(allSlotsFull)
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		http.Error(w, "cancelled", http.StatusRequestTimeout)
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+
+	c := New(Config{}, "laptop", func(context.Context, string) (string, error) { return "tok", nil })
+	c.api = srv.URL
+	c.client = srv.Client()
+
+	queries := make([]string, peopleMaxConcurrent+4)
+	for i := range queries {
+		queries[i] = fmt.Sprintf("user-%d", i)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.ResolvePeople(ctx, wire.PeopleLookupResolveParams{
+			Contribution: wire.PeopleLookupContributionID("github"),
+			Queries:      queries,
+		})
+		done <- err
+	}()
+
+	select {
+	case <-allSlotsFull:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for semaphore slots to fill")
+	}
+	// Let the dispatch loop reach the select waiting on sem <- struct{}{}, then cancel.
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ResolvePeople returned unexpected error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ResolvePeople deadlocked on cancellation while semaphore was full")
 	}
 }

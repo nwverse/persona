@@ -495,6 +495,7 @@ internal fun InteractionForm(
                 PermissionVoiceLintBanner(interaction, draft, update, editable && !supervisorHeld)
                 PermissionRequestSummary(interaction)
                 OutboundPreviewBlock(interaction, expandState = outboundPreviewState)
+                if (!supervisorHeld) PermissionFieldsOutboundBody(interaction)
                 PermissionApprovalSummaryLine(interaction)
                 if (!supervisorHeld) PermissionSenderPicker(interaction, draft, update, editable)
                 if (!supervisorHeld && !interaction.hasFieldsForm) PermissionEditableTextSection(interaction, draft, update, editable)

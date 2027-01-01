@@ -19,6 +19,7 @@ import unicodedata
 _REAL_SLEEP = time.sleep
 from collections import namedtuple
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from . import calendar_card, feed, outbound, transport
@@ -146,10 +147,11 @@ AGENT_TYPES = ("TEXT", "POST")
 CHANNEL_IMAGE_MOST = 3 << 20
 CHANNEL_IMAGES_MOST = 4
 AGENT_FRESH_SECONDS = 600
-# How long an external sender may claim a queued offer and how long its report may take. Both stay below the
-# hub's channel.send RPC limit (two minutes for a connector extension) and the 30 s socket read header window.
-OUTBOUND_CLAIM_WAIT_SECONDS = 25
-OUTBOUND_REPORT_WAIT_SECONDS = 25
+# One hand-over gets a single 25 s deadline: from persisting the delivery through the direct POST, its response
+# and the read-back wait. It stays below the hub's channel.send RPC limit (two minutes for a connector extension).
+OUTBOUND_DEADLINE_SECONDS = 25
+# The Hub's stable code for a call it never forwarded (docs/extensions/extensions.md "Invoking a registered endpoint").
+EXTENSION_NOT_CALLED = "extension_not_called"
 # Stored send result when an external sender confirmed delivery but gave no message id.
 EXTERNAL_SEND_RESULT = "__larkx_external__"
 # Short request summary handed to an external-delivery sender (one line, capped).
@@ -719,7 +721,7 @@ class SessionOver(RpcError):
 
 class Connector:
     def __init__(self, backend, store, hub, rules="", suffix="", prefix="", retention_days=KEEP_DAYS, command_threads=(),
-                 trusted_rules=(), *, guest_suffix="", tz=None, locale=DEFAULT_LOCALE):
+                 trusted_rules=(), *, guest_suffix="", tz=None, locale=DEFAULT_LOCALE, hub_url="", hub_token=""):
         self.backend = backend
         # The user's time zone from the hub (`hub.timezone`); None keeps local time for date-only calendar input and
         # displayed event times.
@@ -739,10 +741,15 @@ class Connector:
         self._sending = set()
         # Un-ID'd forwarded echoes kept until their live copy arrives (or expires), so echoed commands never loop.
         self._pending_forward_echoes = []
-        # Extensions contributing to the exported outbound_sender point (ids only), and their live claim waiters.
-        self._outbound_senders = []
-        self._outbound_waiters = []
-        # The one wait for each offered ref in this process. Every delivery state change happens under the lock.
+        # The hub API entry and this run's extension token (initialize.hub): the only way to reach a registered
+        # invoke_http endpoint. The token's scope list is empty; the hub authorizes the exact registered path.
+        self.hub_url = (hub_url or "").rstrip("/")
+        self.hub_token = hub_token or ""
+        # The extensions registered at the exported outbound_sender point with their invoke_path, in registry order.
+        # larkx hands an answer over only when exactly one is present.
+        self._outbound_target_items = []
+        # The one wait for each handed-over ref in this process, ended by the POST response or a read-back. Every
+        # delivery state change happens under the lock.
         self._outbound_waits = {}
         self._outbound_lock = threading.RLock()
         self.retention_days = normalize_retention_days(retention_days)
@@ -3236,77 +3243,127 @@ class Connector:
     OUTBOUND_SENDER_POINT = "outbound_sender"
 
     def set_outbound_contributions(self, contributions):
-        """Track the extensions registered at the outbound_sender point (initialize and change events)."""
+        """Track the extensions registered at the outbound_sender point, with the invoke_path each registered
+        endpoint calls at (initialize and change events). Only items carrying a path can be invoked."""
         items = (contributions or {}).get(self.OUTBOUND_SENDER_POINT) or []
-        ids = []
-        for item in items:
-            if isinstance(item, dict):
-                ext = str(item.get("extension") or "").strip()
-                if ext and ext not in ids:
-                    ids.append(ext)
+        targets = []
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            ext = str(entry.get("extension") or "").strip()
+            contribution = entry.get("item")
+            if not ext or not isinstance(contribution, dict):
+                continue
+            path = contribution.get("invoke_path")
+            if not isinstance(path, str):
+                continue
+            if not path.startswith("/") or len(path) > 200:
+                continue
+            target = (ext, path)
+            if target not in targets:
+                targets.append(target)
         with self._outbound_lock:
-            if ids != self._outbound_senders:
-                self._outbound_senders = ids
-                self._log("outbound sender registrations: %s" % (", ".join(ids) if ids else "none"))
+            if targets != self._outbound_target_items:
+                self._outbound_target_items = targets
+                self._log("outbound sender registrations: %s"
+                          % (", ".join("%s%s" % (ext, path) for ext, path in targets) if targets else "none"))
 
-    def outbound_sender_ids(self):
+    def _outbound_targets(self):
         with self._outbound_lock:
-            return list(self._outbound_senders)
+            return list(self._outbound_target_items)
 
     @staticmethod
     def _outbound_summary(text):
         return " ".join((text or "").split())[:HOOK_SUMMARY_MOST]
 
-    def outbound_claim(self, extension_id, wait=OUTBOUND_CLAIM_WAIT_SECONDS):
-        """Long-poll for one offer for the sole registered sender. Returns None after the wait."""
-        wait = max(1.0, min(float(wait), OUTBOUND_CLAIM_WAIT_SECONDS))
+    def _invoke_url(self, extension, invoke_path):
+        """The Hub route that forwards to the registered endpoint; empty when this start gave no Hub entry."""
+        if not self.hub_url or not self.hub_token:
+            return ""
+        return "%s/api/v1/extensions/%s%s" % (
+            self.hub_url, quote(extension, safe=""), invoke_path)
+
+    def _start_invoke(self, key, offer, extension, invoke_path, deadline):
+        """POST the offer once in a daemon thread, so the network wait neither holds a lock nor occupies the
+        receive/RPC reader. The thread settles the delivery from the response; the caller waits on the same event."""
+        thread = threading.Thread(
+            target=self._invoke_sender,
+            args=(key, offer, extension, invoke_path, deadline),
+            name="outbound-invoke:%s" % key, daemon=True)
+        thread.start()
+
+    def _invoke_sender(self, key, offer, extension, invoke_path, deadline):
+        """Deliver one offer by direct POST and classify the response.
+
+        A definite answer (ok:false or the Hub's extension_not_called) settles the delivery failed and lets larkx
+        send at once. Any other failure is unknown: the offer stays open for read-back until the deadline.
+        """
+        if deadline - time.time() <= 0:
+            return  # The deadline passed before the thread could POST; the wait closes the offer itself.
+        url = self._invoke_url(extension, invoke_path)
+        if not url:
+            self._settle_invoke_failure(key)
+            return
+        body = json.dumps(offer, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + self.hub_token}
+        try:
+            # Lazy import: hooks imports the backend layer, not the connector.
+            from . import hooks
+            status, _content_type, data = hooks.fetch_answer(
+                url, body, headers, deadline - time.time())
+        except Exception:
+            # Timeout, dropped connection, redirect, oversized or cut body: nothing proves whether it was sent.
+            return
+        self._handle_invoke_response(key, status, data)
+
+    def _handle_invoke_response(self, key, status, data):
+        # An over-long body is not parsed: it cannot be a trustworthy answer, so the outcome stays unknown.
+        from . import hooks
+        if len(data) > hooks.ANSWER_MOST:
+            return
+        parsed = None
+        if isinstance(data, (bytes, bytearray)) and data:
+            try:
+                parsed = json.loads(bytes(data).decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                parsed = None
+        code = ""
+        if isinstance(parsed, dict) and isinstance(parsed.get("code"), str):
+            code = parsed["code"]
+        # The Hub answers extension_not_called before forwarding; a contributor returning it is treated the same.
+        if code == EXTENSION_NOT_CALLED:
+            self._settle_invoke_failure(key)
+            return
+        if status != 200 or not isinstance(parsed, dict) or type(parsed.get("ok")) is not bool:
+            # A non-200 status, invalid JSON or a non-boolean ok is not a definite failure: wait for read-back/deadline.
+            return
+        if parsed["ok"] is False:
+            self._settle_invoke_failure(key)
+            return
+        message_id = parsed.get("message_id")
+        message_id = message_id[:128] if isinstance(message_id, str) and message_id.strip() else ""
+        sent_text = parsed.get("text")
         with self._outbound_lock:
-            if len(self._outbound_senders) != 1 or self._outbound_senders[0] != extension_id:
-                raise RpcError("no outbound sender registration", "forbidden")
-            waiter = {"extension": extension_id, "event": threading.Event(), "offer": None}
-            self._outbound_waiters.append(waiter)
-        waiter["event"].wait(wait)
+            row = self.store.outbound_delivery(key)
+        fingerprint = sent_fingerprint(sent_text, row) if isinstance(sent_text, str) and row is not None else ""
         with self._outbound_lock:
-            # An offer placed as the wait timed out has already taken the waiter off the list.
-            if waiter in self._outbound_waiters:
-                self._outbound_waiters.remove(waiter)
-            return waiter["offer"]
+            confirmed = self.store.settle_outbound_delivery(
+                key, "succeeded", message_id=message_id, fingerprint=fingerprint)
+            if confirmed is not None:
+                self._wake_deliveries([key, *confirmed])
+
+    def _settle_invoke_failure(self, key):
+        """A definite 'not sent': end the offer as failed so the waiting caller sends the answer itself at once.
+        A settlement past the deadline returns None and wakes nothing, as the deadline wait ends it itself."""
+        with self._outbound_lock:
+            confirmed = self.store.settle_outbound_delivery(key, "failed")
+            if confirmed is not None:
+                self._wake_deliveries([key, *confirmed])
 
     def _wake_deliveries(self, refs):
         for ref in refs:
             if ref in self._outbound_waits:
                 self._outbound_waits[ref].set()
-
-    def outbound_report(self, extension_id, params):
-        ref = params.get("ref")
-        if not isinstance(ref, str) or not ref:
-            raise RpcError("missing ref", "invalid_params")
-        ok, message_id, sent_text = params.get("ok") is True, params.get("message_id"), params.get("text")
-        message_id = message_id[:128] if isinstance(message_id, str) and message_id.strip() else ""
-        with self._outbound_lock:
-            row = self._reported_delivery(extension_id, ref)
-        # Reading the text takes as long as it is; nobody else has to wait for that.
-        fingerprint = sent_fingerprint(sent_text, row) if ok and isinstance(sent_text, str) else ""
-        with self._outbound_lock:
-            self._reported_delivery(extension_id, ref)
-            if ok:
-                confirmed = self.store.settle_outbound_delivery(
-                    ref, "succeeded", message_id=message_id, fingerprint=fingerprint)
-            else:
-                confirmed = self.store.settle_outbound_delivery(ref, "failed")
-            if confirmed is None:
-                raise RpcError("delivery deadline passed", "conflict")
-            self._wake_deliveries([ref, *confirmed])
-            return {"ref": ref, "ok": ok}
-
-    def _reported_delivery(self, extension_id, ref):
-        """The open delivery a report is about. Caller holds _outbound_lock."""
-        if len(self._outbound_senders) != 1 or self._outbound_senders[0] != extension_id:
-            raise RpcError("no outbound sender registration", "forbidden")
-        row = self.store.outbound_delivery(ref)
-        if row is None or row["extension"] != extension_id or row["state"] != "offered":
-            raise RpcError("delivery is unknown or closed", "not_found")
-        return row
 
     def _external_body_blocked(self, request, text):
         """True when an unsuffixed echo of this body would itself start a command, hook or route, or has the user's own
@@ -3336,7 +3393,7 @@ class Connector:
         self._outbound_waits[key].wait(max(0.0, deadline - time.time()))
         with self._outbound_lock:
             del self._outbound_waits[key]
-            # Only an offer not confirmed is closed: a report or echo may have come in as the wait timed out.
+            # Only an offer not confirmed is closed: the POST response or an echo may have come in as the wait timed out.
             ended = self.store.expire_outbound_delivery(key)
             row = self.store.outbound_delivery(key)
             if row["state"] == "closed" and not ended:
@@ -3375,35 +3432,35 @@ class Connector:
             return Place(row["request"], False, topic_group)
         return Place(row["anchor"][len("topic:"):], True, topic_group)
 
-    def _open_claim(self, key):
-        """The claim of the sole registered sender that may take key, or None. Caller holds _outbound_lock."""
-        waiter = next((w for w in self._outbound_waiters if [w["extension"]] == self._outbound_senders), None)
-        return waiter if waiter is not None and self.store.outbound_delivery(key) is None else None
-
     def _external_deliver(self, key, session, request, body, place, command_reply_in_thread, verify_before_offer=None):
-        """Offer one answer to the registered sender, once per ref, and wait for its report or echo.
+        """Hand one answer to the single registered sender, once per ref, and wait for its response or read-back.
 
-        Returns the confirmed send result, or None when larkx must send the regular suffix message, which it does only for
-        the session and claim of this request, and with it the Place of the answer: an echo counts only there, and larkx
-        itself answers in the same one. That is the given place unless Feishu, asked only when a sender waits, says that
-        the chat is a topic group. Awaiting the report stays outside _session_lock and _outbound_lock.
+        Returns the confirmed send result, or None when larkx must send the regular suffix message, which it does only
+        for the session and claim of this request, and with it the Place of the answer: an echo counts only there, and
+        larkx itself answers in the same one. That is the given place unless Feishu, asked only when there is one
+        registered sender, says that the chat is a topic group. Preparing the offer and waiting stay outside
+        _session_lock and _outbound_lock; the POST runs on its own thread.
         """
+        offer = row = None
         try:
-            with self._outbound_lock:
-                waiting = self._open_claim(key) is not None
-            if waiting:
+            targets = self._outbound_targets()
+            if len(targets) == 1:
+                target = targets[0]
                 place = self._answer_place(session, request, command_reply_in_thread)
-            deadline = self._offer_answer(key, session, request, body, place, verify_before_offer)
+                offer, row = self._offer_answer(
+                    key, session, request, body, place, verify_before_offer, target)
         except RpcError:
             raise  # The request may not be answered any more, by anyone.
         except Exception as e:
             self._log("preparing an external send failed: %s" % type(e).__name__)
             if self.store.outbound_delivery(key) is not None:
                 raise
-            deadline = None  # Nothing was handed out: larkx sends the answer itself.
-        result = self._await_delivery(key, deadline) if deadline is not None else None
-        if deadline is None:
+            offer = row = None  # Nothing was handed out: larkx sends the answer itself.
+        if offer is None:
             self._require(session)
+            return None, place
+        # The POST thread was started while the offer locks were held; it settles the wait itself.
+        result = self._await_delivery(key, row["deadline"])
         return result, place
 
     def _session(self):
@@ -3470,37 +3527,41 @@ class Connector:
             return True
         return None
 
-    def _offer_answer(self, key, session, request, body, place, verify_before_offer):
-        """Hand the answer to a waiting sender. Returns when its report is due, or None when nothing was handed out.
+    def _offer_answer(self, key, session, request, body, place, verify_before_offer, target):
+        """Persist the answer for the sole registered sender and return its offer and delivery row, or (None, None) when
+        nothing is handed out.
 
         The offer names the chat, the message and the people by Feishu's own numeric ids, which its id exchange turns into
         those of the official API. What is not certain is not offered: larkx then sends the answer itself. All that may
-        ask Feishu comes first and outside the locks. From the last look at the session until the sender has its offer,
+        ask Feishu comes first and outside the locks. From the last look at the session until the delivery is persisted,
         _lock keeps it from ending in any way, an expiry the long connection reports included; it is the innermost of the
         connector's locks. The offer says what the store does in the transaction that persists it, so a recall or a
         message that contradicts the chat's kind counts until the last moment.
         """
-        chat, target, in_thread = request["chat"], place.target, place.in_thread
+        chat, target_id, in_thread = request["chat"], place.target, place.in_thread
+        # A ref already has a delivery record (a closed/failed attempt, or a restart): never hand it out twice.
+        if self.store.outbound_delivery(key) is not None:
+            return None, None
         if not place.offered or not echo_fingerprints(body):
-            return None
+            return None, None
         if self._external_body_blocked(request, body):
             self._log("external send skipped: body triggers a self command")
-            return None
+            return None, None
         fetched, forgotten = None, self.store.forgotten()  # Read before Feishu is asked.
-        if in_thread and self.store.message(target) is None:
+        if in_thread and self.store.message(target_id) is None:
             # The sender replies to that message wherever it is, so Feishu has to say where. Nothing of it is kept.
-            fetched = self._ask(session, "message_by_id", target)
+            fetched = self._ask(session, "message_by_id", target_id)
         fingerprint, mentions = self._expected_mentions(request, body, session)
         if session.account in mentions:
             self._log("external send skipped: the answer mentions the user")  # Its echo would start a request.
-            return None
+            return None, None
         if self._mentions_wake_bot(mentions, session):
             self._log("external send skipped: the answer mentions a bot")
-            return None
+            return None, None
         offer = {}
 
         def compose(now):
-            stored, kept = self.store.message(request["id"]), self.store.message(target)
+            stored, kept = self.store.message(request["id"]), self.store.message(target_id)
             # Each copy may know what the other does not: that the message was withdrawn, or is somewhere else.
             under = [m for m in (kept, fetched) if m is not None]
             if stored is None or not under:
@@ -3511,14 +3572,14 @@ class Connector:
 
             def fits(m):
                 said = m["said_kind"] if "said_kind" in m else said_kind(m)  # As stored, or as it came from Feishu.
-                return (str(m["id"]), str(m["chat"])) == (target, str(chat)) and said in ("", kind) and m["type"] != "SYSTEM"
+                return (str(m["id"]), str(m["chat"])) == (target_id, str(chat)) and said in ("", kind) and m["type"] != "SYSTEM"
 
             if not kind or str(stored["chat"]) != str(chat) or not all(map(fits, under)):
                 return None
             if in_thread and any(map(_withdrawn, under)) or verify_before_offer is not None and _withdrawn(stored):
                 return None  # Nobody can reply to it any more, or larkx itself refuses to answer it.
             asked_at = stored["at"] if stored["at"] > 0 else now
-            deadline = now + OUTBOUND_REPORT_WAIT_SECONDS
+            deadline = now + OUTBOUND_DEADLINE_SECONDS
             offer.update({
                 "ref": key, "body": body, "chat_id": chat, "chat_kind": kind, "message_id": request["id"],
                 "in_thread": bool(in_thread), "requested_at": rfc3339(asked_at), "deadline": rfc3339(deadline),
@@ -3530,17 +3591,20 @@ class Connector:
             if place.open_chat_id:
                 offer["open_chat_id"] = place.open_chat_id
             if in_thread:
-                offer["reply_to_id"] = target
+                offer["reply_to_id"] = target_id
             return {
                 "ref": key, "account": session.account, "chat": chat, "request": request["id"],
-                "fingerprint": fingerprint, "anchor": "topic:" + target if in_thread else MAIN_STREAM,
-                "topic_group": place.topic_group, "mentions": mentions, "extension": waiter["extension"],
+                "fingerprint": fingerprint, "anchor": "topic:" + target_id if in_thread else MAIN_STREAM,
+                "topic_group": place.topic_group, "mentions": mentions, "extension": target[0],
                 "created_at": asked_at, "deadline": deadline}
 
         with self._session_lock, self._outbound_lock:
-            waiter = self._open_claim(key)
-            if waiter is None:
-                return None
+            # The registration can change while Feishu is asked: hand over only while the same sole target is current.
+            if self._outbound_target_items != [target]:
+                return None, None
+            # Re-check under the lock: a retry/re-entry may have persisted a row after the lock-free pre-check.
+            if self.store.outbound_delivery(key) is not None:
+                return None, None
             if verify_before_offer is not None:
                 verify_before_offer()
             with self._lock:
@@ -3548,13 +3612,16 @@ class Connector:
                 row = self.store.create_outbound_delivery(compose)
                 if row is not None:
                     self._outbound_waits[key] = threading.Event()
-                    self._outbound_waiters.remove(waiter)
-                    waiter["offer"] = offer
-                    waiter["event"].set()
+                    # Start the POST while the session/outbound locks are held: logout cannot interleave between
+                    # persistence and hand-over, and a start failure settles as definite non-delivery here.
+                    try:
+                        self._start_invoke(key, offer, target[0], target[1], row["deadline"])
+                    except Exception:
+                        self._settle_invoke_failure(key)
         if row is None:
             self._log("external send skipped: the request, its chat or the message to reply to cannot be confirmed")
-            return None
-        return row["deadline"]
+            return None, None
+        return offer, row
 
     def _mentions_wake_bot(self, mentions, session):
         """Whether one of these accounts is a bot while mentioning one wakes it or calls a hook (_queue_bot_mention): an echo

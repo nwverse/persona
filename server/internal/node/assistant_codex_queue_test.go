@@ -4,6 +4,7 @@ package node
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"reflect"
 	"testing"
 	"time"
@@ -44,7 +45,7 @@ func TestAssistantCodexQueueLongTurn(t *testing.T) {
 	row := codexAssistantRow(t, n)
 	revision := row.Capabilities.QueueRevision
 	for range 3 {
-		c.RememberQueueSnapshot(row.Queued, revision, time.Now().Add(-codexQueueCacheTTL-time.Second))
+		c.RememberQueueSnapshot(row.Queued, revision, time.Now().Add(-codexdaemon.QueueCacheTTL-time.Second))
 		got := codexAssistantRow(t, n)
 		if !reflect.DeepEqual(got.Queued, []string{"still waiting"}) || revision == "" || got.Capabilities.QueueRevision != revision ||
 			got.Capabilities.QueueSendNow == nil || !*got.Capabilities.QueueSendNow {

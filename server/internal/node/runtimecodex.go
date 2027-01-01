@@ -3,6 +3,8 @@ package node
 import (
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
@@ -37,8 +39,8 @@ type codexClaim struct {
 	live    bool
 }
 
-func (n *Node) runtimeCodexChecklist(row *proto.Session, sourceID string, src codexSource, pass *rolloutRound) {
-	path := src.path
+func (n *Node) runtimeCodexChecklist(row *proto.Session, sourceID string, src codexdaemon.Source, pass *rolloutRound) {
+	path := src.Path()
 	if history := n.codexAppHistoryPath(src, pass); history != "" {
 		path = history
 	}
@@ -53,8 +55,8 @@ func (n *Node) runtimeCodexChecklist(row *proto.Session, sourceID string, src co
 			}
 		}
 	}
-	if _, thread, err := n.codexOwner(sourceID); err == nil {
-		thread.checklist.Apply(row, rolloutAt)
+	if _, thread, err := n.codexPool.Owner(sourceID); err == nil {
+		thread.Checklist().Apply(row, rolloutAt)
 	}
 }
 

@@ -1,0 +1,22 @@
+[
+  "user_words",
+  "inline_references",
+  "quoted_context",
+  "card_reply",
+  "html_card_reply",
+  "page_tap",
+  "view_errors",
+  "attached_images",
+  "file_card",
+  "pasted_content",
+  "injected_supervision",
+  "injected_followup_detail",
+  "assistant_reply",
+  "assistant_markdown",
+  "assistant_markdown_strong",
+  "assistant_card",
+  "thinking",
+  "tool_call",
+  "tool_result",
+  "notice"
+]

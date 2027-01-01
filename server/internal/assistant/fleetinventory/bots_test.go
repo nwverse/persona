@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -406,6 +407,38 @@ func TestArchivedBots(t *testing.T) {
 		if len(got) != 0 {
 			t.Errorf("%s: %+v", what, got)
 		}
+	}
+}
+
+// askedDevices are given what a computer is to be asked about.
+type askedDevices struct {
+	sessions []string
+	unnamed  map[string]string
+	rest     map[string]time.Time
+}
+
+func (d *askedDevices) LearnBotChats(_ string, _ any, kept func() ([]string, map[string]string, map[string]time.Time)) {
+	d.sessions, d.unnamed, d.rest = kept()
+}
+
+// The computer is asked about the records that say Orca, and apart about those that name no app. Of these the ones that name no bot either may
+// still be a blocked bot's. One that names its app is another's. One without a folder may be in a blocked one, and is no part of the rest.
+func TestWhatAComputerIsAskedAbout(t *testing.T) {
+	at, part := time.Unix(1_700_000_000, 0), archiveread.Part{Records: map[string]archiveread.Record{}}
+	tool, codex := archivedRow("tool", "/work/site"), botRow("codex", "/work/site", "")
+	tool.SourceInstanceID, codex.SourceKind = "another", "codex_history"
+	elsewhere := botRow("elsewhere", "/work/site", "")
+	elsewhere.MachineID = "laptop"
+	for _, row := range []proto.Session{archivedRow("orcas", "/work/site"), botRow("plain", "/work/site", ""), codex, botRow("a bot's", "/work/site", "bot-1"), botRow("no folder", "", ""), tool, elsewhere} {
+		part.Records[archiveread.RuntimeListID(row.MachineID, row.SessionID)] = archiveread.Record{Session: archiveread.KeepSession(archiveread.Snapshot(row)), Archived: true, ChangedAt: at}
+	}
+	var asked askedDevices
+	fleetinventory.ArchivedBots(&asked, "studio", part)
+	if want := map[string]string{"plain": "/work/site", "codex": "/work/site", "a bot's": "/work/site", "no folder": ""}; !slices.Equal(asked.sessions, []string{"orcas"}) || !maps.Equal(asked.unnamed, want) {
+		t.Errorf("asked about %q and %q", asked.sessions, asked.unnamed)
+	}
+	if want := map[string]time.Time{"plain": at, "codex": at}; !maps.Equal(asked.rest, want) {
+		t.Errorf("the rest is %v", asked.rest)
 	}
 }
 

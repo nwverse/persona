@@ -1,4 +1,5 @@
 import PersonaKit
+import PersonaWire
 import SwiftUI
 
 /// "Rewind to before this turn" under a last turn that was refused, failed or was interrupted. What was refused stays in the

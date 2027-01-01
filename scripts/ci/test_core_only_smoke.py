@@ -23,7 +23,7 @@ module_e2e = _load("module_e2e_for_test", CI_DIR / "module-e2e.py")
 class CoreOnlySmokeDiscoveryTests(unittest.TestCase):
     def test_module_extensions_finds_standard_programs(self):
         extensions = smoke.module_extensions()
-        self.assertEqual(extensions.get("imessage"), ["imessage"])
+        self.assertNotIn("imessage", extensions)
         self.assertNotIn("mail", extensions)
         self.assertNotIn("volc", extensions)
 
@@ -99,7 +99,7 @@ class CoreOnlySmokeDiscoveryTests(unittest.TestCase):
                 if path == "/api/v1/managers":
                     return 200, "{}"
                 if path == "/api/v1/extensions":
-                    return 200, json.dumps({"extensions": [{"id": "imessage"}]})
+                    return 200, json.dumps({"extensions": []})
                 if path == "/api/v1/connectors?all=1":
                     return 200, json.dumps({"connectors": []})
                 return 404, ""

@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -242,9 +243,9 @@ func codexWaitNode(t *testing.T) (n *Node, f *fakeHerdr, home, cwd string) {
 	t.Helper()
 	n, f, home = herdrNode(t)
 	withCodexWaits(t)
-	n.codices = newCodexRegistry()
-	n.configureCodex(proto.CodexConfig{Homes: []string{filepath.Join(home, ".codex")}})
-	n.codices.checked, n.codices.scan = nil, func() []codexProcess { return nil }
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{filepath.Join(home, ".codex")}})
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
 	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}})
 	return n, f, home, mkdir(t, filepath.Join(home, "proj"))
 }
@@ -275,12 +276,12 @@ func TestCodexWaitingRowsInOneDirectory(t *testing.T) {
 	pathA := writeWaitRollout(t, home, cwd, threadA, time.Now().Add(-5*time.Second), "make the tests pass")
 	pathB := writeWaitRollout(t, home, cwd, threadB, time.Now().Add(-4*time.Second), "write the docs")
 	tui, daemon := holdOpenPID(t, pathB), holdOpenPID(t, pathA)
-	n.codices.scan = func() []codexProcess {
-		return []codexProcess{
-			{pid: tui, home: filepath.Join(home, ".codex"), pane: "w1:p3"},
-			{pid: daemon, home: filepath.Join(home, ".codex"), pane: "w1:p2", endpoint: "unix://"},
+	setProcesses(n, func() []codexdiscovery.Process {
+		return []codexdiscovery.Process{
+			{PID: tui, Home: filepath.Join(home, ".codex"), Pane: "w1:p3"},
+			{PID: daemon, Home: filepath.Join(home, ".codex"), Pane: "w1:p2", Endpoint: "unix://"},
 		}
-	}
+	})
 	// Nothing on p2's screen yet: B goes to p3 (its process), A to nobody.
 	f.setScreen("w1:p2", cxReady)
 	f.setScreen("w1:p3", cxReady)
@@ -315,19 +316,19 @@ func TestCodexWaitingRowsInOneDirectory(t *testing.T) {
 func TestCodexWaitingRowHerdrCoreAndOtherEngines(t *testing.T) {
 	for _, tt := range []struct {
 		name string
-		proc codexProcess
+		proc codexdiscovery.Process
 		pane string
 	}{
-		{"herdr without hosts", codexProcess{pane: "w1:p2"}, "w1:p2"},
-		{"herdr-core", codexProcess{herdrCore: "hc-7"}, host.PaneRef{Kind: host.HerdrCore, ID: "hc-7"}.String()},
-		{"tern", codexProcess{ternPane: "42"}, host.PaneRef{Kind: host.Tern, ID: "42"}.String()},
-		{"orca", codexProcess{orcaPane: "orca-7"}, host.PaneRef{Kind: host.Orca, ID: "orca-7"}.String()},
+		{"herdr without hosts", codexdiscovery.Process{Pane: "w1:p2"}, "w1:p2"},
+		{"herdr-core", codexdiscovery.Process{HerdrCore: "hc-7"}, host.PaneRef{Kind: host.HerdrCore, ID: "hc-7"}.String()},
+		{"tern", codexdiscovery.Process{TernPane: "42"}, host.PaneRef{Kind: host.Tern, ID: "42"}.String()},
+		{"orca", codexdiscovery.Process{OrcaPane: "orca-7"}, host.PaneRef{Kind: host.Orca, ID: "orca-7"}.String()},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			n, home := testNode(t)
-			n.codices = newCodexRegistry()
+			resetCodexPool(n)
 			codexHome := filepath.Join(home, ".codex")
-			n.configureCodex(proto.CodexConfig{Homes: []string{codexHome}})
+			n.codexPool.Configure(proto.CodexConfig{Homes: []string{codexHome}})
 			cwd := mkdir(t, filepath.Join(home, "proj"))
 			const thread = "01a19a00-0000-7000-8000-00000000000a"
 			began := time.Now().Add(-time.Minute)
@@ -336,12 +337,12 @@ func TestCodexWaitingRowHerdrCoreAndOtherEngines(t *testing.T) {
 			mustNoErr(t, err)
 			codexHome = canonicalCodexHome(codexHome, home)
 			proc := tt.proc
-			proc.pid, proc.home = holdOpenPID(t, path), codexHome
-			n.codices.checked = nil
-			n.codices.scan = func() []codexProcess { return []codexProcess{proc} }
+			proc.PID, proc.Home = holdOpenPID(t, path), codexHome
+
+			setProcesses(n, func() []codexdiscovery.Process { return []codexdiscovery.Process{proc} })
 
 			held := n.codexHeldThreads()
-			id := n.codexPublicID(codexHome, thread)
+			id := n.codexPool.PublicID(codexHome, thread)
 			if !held.ok {
 				t.Fatal("could not read the rollout holder")
 			}
@@ -499,7 +500,7 @@ func TestCodexWaitingRowTakesTheThreadItsTitleNames(t *testing.T) {
 func TestCodexWaitingRowStopsScanningForAThreadNotItsOwn(t *testing.T) {
 	n, f, home, cwd := codexWaitNode(t)
 	scans := 0
-	n.codices.scan = func() []codexProcess { scans++; return nil }
+	setProcesses(n, func() []codexdiscovery.Process { scans++; return nil })
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("codex", "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", cwd, "")}, nil))
 	f.setScreen("w1:p2", cxReady)
 	n.openCodexWait(context.Background(), "w1:p2", cwd, "codex", "", modelExecution{}, time.Now().Add(-time.Minute), "")

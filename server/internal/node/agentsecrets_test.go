@@ -2,6 +2,7 @@ package node
 
 import (
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"os"
 	"path/filepath"
 	"testing"
@@ -15,10 +16,11 @@ import (
 func TestPathGuardAgentCredentials(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
-	n := &Node{home: home, codices: newCodexRegistry()}
+	n := &Node{home: home, codexPool: codexdaemon.NewRegistry()}
+	n.bindCodex()
 	testSetKnown(n, []string{"~/.claude-work"})
 	testSeedFound(n, []string{filepath.Join(home, "profiles/claude-team")})
-	n.codices.config = proto.CodexConfig{Homes: []string{"~/codex-work"}}
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{"~/codex-work"}})
 	write := func(rel string) {
 		p := filepath.Join(home, rel)
 		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
@@ -80,7 +82,8 @@ func TestPathGuardManagedAgyProfileSecrets(t *testing.T) {
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
 	// The rule is anchored at the home folder, not at PERSONA_HOME: point the node's state directory elsewhere to
 	// prove it still closes ~/.persona/agy-profiles.
-	n := &Node{home: home, dir: filepath.Join(home, "elsewhere-state"), codices: newCodexRegistry()}
+	n := &Node{home: home, dir: filepath.Join(home, "elsewhere-state"), codexPool: codexdaemon.NewRegistry()}
+	n.bindCodex()
 
 	profileToken := func(id string) string {
 		return filepath.Join(agyProfileData(agyProfileHome(home, id)), agyProfileToken)
@@ -106,7 +109,7 @@ func TestPathGuardManagedAgyProfileSecrets(t *testing.T) {
 		if _, _, _, err := n.filesService().OpenRegular(p, ""); !errors.Is(err, localpath.ErrOffLimits) {
 			t.Errorf("download %s: %v, want off limits", p, err)
 		}
-		if !n.agentSecret(p) {
+		if !n.pathGuard().AgentSecret(p) {
 			t.Errorf("agentSecret(%s) = false, want true", p)
 		}
 	}

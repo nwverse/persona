@@ -17,18 +17,6 @@ type linkedHomeHost struct {
 	real string
 }
 
-func (h linkedHomeHost) VisiblePath(p string) string {
-	clean := filepath.Clean(p)
-	if clean == h.real {
-		return h.home
-	}
-	prefix := h.real + string(filepath.Separator)
-	if strings.HasPrefix(clean, prefix) {
-		return filepath.Join(h.home, strings.TrimPrefix(clean, prefix))
-	}
-	return p
-}
-
 func (linkedHomeHost) WorktreeOpened(context.Context, host.Host, *host.Created) {}
 func (linkedHomeHost) PaneID(s string) string                                   { return s }
 

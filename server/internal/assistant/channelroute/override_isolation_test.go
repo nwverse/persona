@@ -126,7 +126,7 @@ func TestOverrideIsolationExpectedLegacyKeys(t *testing.T) {
 		}
 
 		perChat := channelroute.ForSaved(view, channel.ThreadModePerTopic, channel.PrivatePolicyPerChat(), channel.GroupPolicyHybrid(), unrelated)
-		wantTopic := channelroute.TopicKey("dm_guest", "om_root")
+		wantTopic := channel.TopicKey("dm_guest", "om_root")
 		if got := perChat.Keys(guest); got.Primary() != wantTopic || got.Alias() != "dm_guest:om_root" || got.Topic() != wantTopic {
 			t.Errorf("threads=%t per_chat/hybrid guest = %+v, want topic %q with legacy alias", threads, got, wantTopic)
 		}
@@ -171,10 +171,10 @@ func TestMatchedTopicOverrideKeepsLegacyFallback(t *testing.T) {
 					msg         channel.Message
 					wantPrimary string
 				}{
-					{"topic pair", messages[0], channelroute.TopicKey("oc_oncall", "omt_9")},
+					{"topic pair", messages[0], channel.TopicKey("oc_oncall", "omt_9")},
 					{"flat", messages[1], "oc_oncall:flat"},
 					{"padded flat", messages[2], "oc_oncall:padded"},
-					{"topic kind pair", messages[3], channelroute.TopicKey("oc_oncall", "omt_9")},
+					{"topic kind pair", messages[3], channel.TopicKey("oc_oncall", "omt_9")},
 					{"same-id direct", messages[4], ""},
 					{"padded same-id direct", messages[5], ""},
 					{"other group", messages[6], channelroute.GroupKey("oc_other")},
@@ -189,10 +189,10 @@ func TestMatchedTopicOverrideKeepsLegacyFallback(t *testing.T) {
 					msg         channel.Message
 					wantPrimary string
 				}{
-					{"topic pair", messages[0], channelroute.TopicKey("oc_oncall", "omt_9")},
+					{"topic pair", messages[0], channel.TopicKey("oc_oncall", "omt_9")},
 					{"flat", messages[1], "oc_oncall:flat"},
 					{"padded flat", messages[2], "oc_oncall:padded"},
-					{"topic kind pair", messages[3], channelroute.TopicKey("oc_oncall", "omt_9")},
+					{"topic kind pair", messages[3], channel.TopicKey("oc_oncall", "omt_9")},
 					{"same-id direct", messages[4], ""},
 					{"padded same-id direct", messages[5], ""},
 					{"other group", messages[6], channelroute.GroupKey("oc_other")},
@@ -237,7 +237,7 @@ func TestRapidOverrideToggleKeepsUnmatchedRoute(t *testing.T) {
 	chats := []string{"", "g1", "g2", "dm1", "a:b"}
 	overrideChats := []string{"ov1", "ov2"}
 	topicIDs := []string{"", "t1", "t:2"}
-	threads := []string{"", "opaque", "g1:t1", channelroute.TopicKey("g1", "t1"), channelroute.GroupKey("g1")}
+	threads := []string{"", "opaque", "g1:t1", channel.TopicKey("g1", "t1"), channelroute.GroupKey("g1")}
 
 	rapid.Check(t, func(rt *rapid.T) {
 		view := isolationView(rapid.Bool().Draw(rt, "threadsCap"))

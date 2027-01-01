@@ -21,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
+	"github.com/nwverse/persona/server/internal/extmgr/computerpersona"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/protectedapps"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -81,16 +82,7 @@ func (s cuaSettings) approval() bool { return s.AppApproval == nil || *s.AppAppr
 // touch (false: a script naming its apps by expression or none, a step with no app of its own or the call's, a
 // launch_app step naming no app). An app the call opens (launch_app, cua.launch) is one it touches.
 func callApps(name, app, script string, steps json.RawMessage) (apps []string, whole bool) {
-	switch {
-	case name == "computer_state":
-		if app == "" {
-			return []string{wholeScreen}, true
-		}
-		return []string{app}, true
-	case script != "":
-		return protectedapps.ScriptApps(script)
-	}
-	return protectedapps.StepsApps(app, steps)
+	return computerpersona.CallApps(name, app, script, steps, wholeScreen)
 }
 
 // appsOn is what m's Cua Driver knows of the apps named: bundle id and name, by the name given (case aside); a name

@@ -90,6 +90,7 @@ func TestPartialSuccessRetriesOnlyFailedSegment(t *testing.T) {
 	s := buildService(t, feishu, recs, &fakeHost{})
 
 	p := mediaParams("ref-partial")
+	p.Kind = "push"         // This exercises separate segments. An illustrated answer now uses one card.
 	p.Images = p.Images[:1] // text + one image
 	if _, err := s.send(context.Background(), p); err == nil {
 		t.Fatal("image rejection must fail the send")

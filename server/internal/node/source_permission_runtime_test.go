@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -37,7 +38,7 @@ func TestRuntimeAssistantSourcePermission(t *testing.T) {
 		}
 		return 0, os.ErrNotExist
 	}
-	line := lineage(300, parent) // personad mcp under the conversation's worker under the runtime
+	line := toolgate.Lineage(300, parent) // personad mcp under the conversation's worker under the runtime
 	args := json.RawMessage(`{"session_id":"s1","text":"go on"}`)
 	class := func(session, tool string, pids []int) string {
 		t.Helper()
@@ -68,7 +69,7 @@ func TestRuntimeAssistantSourcePermission(t *testing.T) {
 	if got := class(id, "todo_create", line); got != "" {
 		t.Errorf("a tool without source permission: %q", got)
 	}
-	if got := class(id, "agent_send", lineage(400, parent)); got != "" {
+	if got := class(id, "agent_send", toolgate.Lineage(400, parent)); got != "" {
 		t.Errorf("a line with no worker: %q", got)
 	}
 	n.setRuntimeModeAck(id, n.runtimes.add(nil), proto.ModeBypass)

@@ -179,7 +179,7 @@ func TestAssistantBypassPreservesRuntimeSelection(t *testing.T) {
 
 func TestAssistantBypassResumePersistsDefault(t *testing.T) {
 	n, trace := offlineCodexProcessTest(t, testThread)
-	n.configureCodex(proto.CodexConfig{})
+	n.codexPool.Configure(proto.CodexConfig{})
 	cwd := t.TempDir()
 	writeOfflineAssistantHeader(t, n.home, testThread, cwd, nil)
 	recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "codex", Cwd: cwd})

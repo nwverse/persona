@@ -18,13 +18,8 @@ import (
 
 const builtinDir = "internal/builtinext"
 
-// The allowlist is reviewed with Core. New IDs may enter it, but start off. These registrations shipped enabled
-// before the admission rule; recording's default-on state was approved for the Wave C5e cutover in #40037.
-func builtinDefaultOn(id string) bool {
-	switch id {
-	case "recording":
-		return true
-	}
+// The allowlist is reviewed with Core. New IDs may enter it, but start off.
+func builtinDefaultOn(string) bool {
 	return false
 }
 
@@ -303,23 +298,23 @@ func extensionConstant(tree *sourceTree, pkg *sourcePackage, name string) string
 
 func TestBuiltinStandardPlanted(t *testing.T) {
 	// Use a real extension and manifest with a small, independent composition root.
-	const source = `//go:build !persona_core_only && !persona_without_imessage
+	const source = `//go:build !persona_core_only && !persona_without_lark
 
 package all
 
 import (
-	ext "github.com/nwverse/persona/server/extensions/imessage"
+	ext "github.com/nwverse/persona/server/extensions/lark"
 	be "github.com/nwverse/persona/server/internal/builtinext"
 )
 
 func init() {
 	be.RegisterStandard(be.StandardExtension{
-		Module: "imessage", Subcommand: "imessage", Manifest: ext.Manifest, Run: ext.Run,
+		Module: "lark", Subcommand: "lark", Manifest: ext.Manifest, Run: ext.Run,
 	})
 }
 `
 	const file = modulesAll + "/sample.go"
-	listed := []string{"imessage"}
+	listed := []string{"lark"}
 	for _, tc := range []struct {
 		name, path, body string
 		allowed          []string
@@ -328,8 +323,8 @@ func init() {
 		{"listed", file, source, listed, ""},
 		{"unlisted", file, source, nil, "absent from testdata/builtin_standard.txt"},
 		{"duplicate", file, source + source[strings.Index(source, "func init"):], listed, "already registered"},
-		{"stale", file, source, []string{"imessage", "missing"}, "stale or duplicate"},
-		{"wrong module", file, strings.Replace(source, `Module: "imessage"`, `Module: "other"`, 1), listed, "Module must match"},
+		{"stale", file, source, []string{"lark", "missing"}, "stale or duplicate"},
+		{"wrong module", file, strings.Replace(source, `Module: "lark"`, `Module: "other"`, 1), listed, "Module must match"},
 		{"wrong runner", file, strings.Replace(source, "Run: ext.Run", "Run: other.Run", 1), listed, "Run must come from"},
 		{"default on", file, strings.Replace(source, "Run: ext.Run,", "Run: ext.Run, EnabledByDefault: true,", 1), listed, "EnabledByDefault must be false"},
 		{"core only", file, strings.Replace(source, "!persona_core_only", "persona_core_only", 1), listed, "must be present by default"},

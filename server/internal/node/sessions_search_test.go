@@ -31,8 +31,8 @@ import (
 func searchTestNode(t *testing.T) *Node {
 	t.Helper()
 	n := codexTestNode(t)
-	n.codices = newCodexRegistry()
-	n.configureCodex(proto.CodexConfig{Homes: []string{filepath.Join(n.home, ".codex")}})
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{filepath.Join(n.home, ".codex")}})
 	return n
 }
 
@@ -500,8 +500,8 @@ func TestSessionsSearchNeverLogsQueryOrSnippetText(t *testing.T) {
 // ./internal/node -run '^$'.
 func BenchmarkSessionsSearchScan(b *testing.B) {
 	n := codexTestNode(b)
-	n.codices = newCodexRegistry()
-	n.configureCodex(proto.CodexConfig{Homes: []string{filepath.Join(n.home, ".codex")}})
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{filepath.Join(n.home, ".codex")}})
 	dir := filepath.Join(n.home, ".claude", "projects", "-work-bench")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		b.Fatal(err)

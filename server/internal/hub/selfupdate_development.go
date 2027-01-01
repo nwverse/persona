@@ -42,10 +42,10 @@ func (h *Hub) developmentManagerPlatforms(ctx context.Context) ([]string, error)
 func (h *Hub) developmentComputerPlatforms(allOwners bool) []string {
 	platforms := []string{runtime.GOOS + "-" + runtime.GOARCH}
 	for _, mc := range h.knownEntries() {
-		if !allOwners && h.entryOwner(mc.ID) != h.devicesOwner() {
+		if !allOwners && h.reg().EntryOwner(mc.ID) != h.devicesOwner() {
 			continue
 		}
-		if m := h.machineByID(mc.ID); m != nil {
+		if m := h.reg().MachineByID(mc.ID); m != nil {
 			s := m.snapshot()
 			if s.OS != "" && s.Arch != "" {
 				platforms = append(platforms, s.OS+"-"+s.Arch)

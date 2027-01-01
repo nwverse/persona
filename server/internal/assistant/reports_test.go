@@ -19,6 +19,7 @@ import (
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/reports"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/capabilitywire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr"
@@ -395,7 +396,7 @@ func TestTaskReportGoesByTheManagersBot(t *testing.T) {
 	for want, owner := range []*extmgr.BotOwner{nil, {OpenID: "ou_me", ChatID: "oc_me"}} {
 		database, done := botOutage{managerDB(t)}, make(chan error, 1)
 		if err := database.PutSetting(t.Context(), "bots.feishu", extmgr.FeishuBotSettings{Enabled: true, Owner: owner, AppID: "cli_example", TokenSource: "extension",
-			TokenProvider: "example/tokens", Domain: "http://127.0.0.1:1", Features: extmgr.BotFeatures{Reports: true, ReportSteps: true}}); err != nil {
+			TokenProvider: "example/tokens", Domain: "http://127.0.0.1:1", Features: assistantwire.FeishuFeatures{Reports: true, ReportSteps: true}}); err != nil {
 			t.Fatal(err)
 		}
 		ext := extmgr.New(extmgr.Options{Dir: t.TempDir(), Config: &extmgr.Config{}, Store: database})

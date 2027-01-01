@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/machineops/local"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -27,8 +28,8 @@ var mailAttachmentRoot = func() string { return filepath.Join(identity.HomeDir()
 // saveMailAttachment is the tool for this node's caller: session is its conversation, assistant and guest what the
 // caller is, passed on so the manager can check them as it does an mcp.call.
 func (n *Node) saveMailAttachment(ctx context.Context, args json.RawMessage, session string, assistant, guest bool) proto.ToolResult {
-	if !n.localToolVisible(ctx, session, toolMailSaveAttachment) {
-		return toolVisibilityDenied()
+	if !n.catalog().Visible(ctx, session, toolMailSaveAttachment) {
+		return toolgate.Denied()
 	}
 	return local.SaveMailAttachment(ctx, mailAttachmentRoot(), args, func(ctx context.Context, req proto.MailAttachmentRequest) (proto.MailAttachment, error) {
 		var out proto.MailAttachment

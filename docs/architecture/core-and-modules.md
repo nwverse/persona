@@ -422,12 +422,13 @@ settings, computer login diagnostics and PR check snapshots.
 The extension has its own Go module. Run `GOWORK=off GOPROXY=off go test -race -count=1 ./...` from its directory.
 `TestStandardExtensionsArePortable` checks standalone modules that the server's `./...` pattern skips.
 
-For people reading Messages on one selected Mac, the built-in and the verified official package use
-the same read-only Manager program and Darwin reader in `server/extensions/imessage`. The tagged composition
-roots register the standard program and its local handler. The Manager uses the connector protocol and
-`server/internal/imessagewire` for owner pages. It never imports the reader. The host preserves the
-`module.imessage` flag, the settings target and the original consent for the built-in. Only the package
-requires installation of a leased program and approval of its added permissions.
+For people reading Messages on one selected Mac, the verified official standalone package in
+`extensions/imessage` provides the read-only Manager program and Darwin leased node reader
+(the duplicate bundled copy was retired in #51770). The tagged composition
+root keeps `messagesMetadata` (`module.imessage` and Settings target) so older nodes and host switches stay
+compatible without linking the reader. The Manager uses the connector protocol and
+`server/internal/imessagewire` for owner pages. It never imports the reader. Only the package
+requires installation of a leased program and approval of its permissions.
 
 The host checks provenance and the exact reader contract before a package can take the reserved slot.
 It resolves the selected Mac and migrates the old `imessage.machine` setting once. On a change of Mac or
@@ -438,9 +439,9 @@ or hiding the Inbox source stops content reads without changing the owner's save
 taking away their Messages view. See `docs/extensions/extensions.md` ("Programs running on computers").
 
 Older Managers can call either `connector.*` or `plugin.node.call`. The node routes both to the live lease
-when present. Otherwise `server/internal/node/imessageport` forwards to `imessage.ServeLocal` and preserves
-the RPC error codes. With `persona_without_imessage` or `persona_core_only`, neither command graph links
-the extension. The node can accept an official handoff but advertises no built-in Messages reader.
+when present. Without a live lease (or with `persona_without_imessage` / `persona_core_only`),
+`server/internal/node/imessageport` has no bundled fallback and answers as a computer without Messages.
+The node still announces `builtin_handoffs: ["imessage"]` to accept an official package lease.
 Without an active installation the Manager exposes no connector and returns 404 on `/api/v1/imessage`.
 
 The `lark` module (#13404) runs in the manager process under the extension host. The core declares what it needs of the Feishu / Lark bot's client in `server/internal/botport` (the client's REST calls,
@@ -474,10 +475,10 @@ needs in its own terms:
   interface of its methods over `proto` types). Without it `node.info` lists no `iphone` program, so the hub offers no
   phone control on that computer, and the program's methods are unknown.
 - optional terminal engines (Tern, Rex) use [in-process drivers](../integrations/engines.md#optional-terminal-drivers).
-  The standalone Go module in `server/extensions/engines-extra` contains the two portable CLI clients.
-  Their trusted host adapters stay in `server/internal/modules/engines-extra`. The node composition root
+  Their standard-library CLI clients (`rexcli`, `terncli`) and trusted host adapters (`rexhost`, `ternhost`)
+  live together under `server/internal/modules/engines-extra`. The node composition root
   (`server/internal/modules/all/node/enginesextra.go`) registers both through `server/internal/node/engineport`.
-  With `persona_without_engines_extra` or `persona_core_only`, no server command depends on either directory.
+  With `persona_without_engines_extra` or `persona_core_only`, no server command depends on the module.
   Herdr and Orca belong to Core in every build.
 
 The hub relays the default manager's effective extra-engine switch to connected computers through `node.configure`.
@@ -657,7 +658,7 @@ extension package without its clients noticing. Only the host decides which: `mo
   ordinary installed package: it can be upgraded, rolled back to the built-in on a build that has it, or uninstalled.
 - **A server that skips the hand-off release** (#45504) may have no installation row for the official package to adopt. Before reading the plugins table, `Registry.Load` consults the frozen manifests in `server/internal/modules/all/retired_builtins.go`. The program table also covers programs held off or missing after a failed registration. None of these run the retirement path. When the program is absent, each entry selects exactly one path.
   - **Import legacy data.** Only an explicit import entry can run its existing bootstrap with a frozen manifest. Weekly review uses the same importer for history, preferences, bookings and call receipts. Cache monitor uses its existing opt-in bootstrap for an explicit module choice. The import and retirement of the old producer share the original transaction. Core builds omit both import entries. Retained settings, a removal receipt, an independent package or nothing to persist roll the transaction back, including the claim and any new prior-manager snapshot. A switch-only migration can reconcile its own saved built-in row on first claim. An existing row never authorizes retiring unimported data. Purging the final retained settings for an otherwise vacant import slot records the existing removal receipt in the purge transaction. A simultaneous reinstall keeps the new installation. There is no disabled replacement shell. The saved installation carries the owner's choice. Disabling the old module alias prevents the old producer from running and leaves an enabled successor eligible for adoption.
-  - **Backfill a missing default-on row.** Briefing, second opinion, web publishing and knowledge history accept their own `migrations.default_on_builtin.<id>` receipt. Full builds also accept the frozen `migrations.builtin_prior_manager` value, so an upgrade from before these receipts gets the same defaults as a staged upgrade. Core builds require the receipt and still honor the saved disable. Bootstrap, backfill and sandbox initialization share the same snapshot query. A new server freezes false before seeding its sandbox. For a missing installation with a receipt, only entries declaring manager history can ignore their own producer's disable, even if the frozen value is false. Without the receipt a disable is an owner choice. Saved installations keep their own switch. Before loading a retired alias, the manager removes producer markers and expands disabled parents. A parent that is off also blocks automatic takeover of an existing enabled child until the parent is back on. Mail uses a non-empty `mail_accounts` table. GitHub uses the `github_auth` setting or a `connector_secrets` row for its connector. The store checks existence without reading credentials, validates the references against fixed allowlists and uses literal table names. Proof, switch, module hold, slot ownership (including public ids and aliases), retained settings and removal receipt are checked in the insert transaction. Missing proof or any blocking condition leaves the database unchanged. A restored row is enabled with the frozen permissions. Recording still lacks a supported transactional proof of use and has a separate writer cutover.
+  - **Backfill a missing default-on row.** Briefing, second opinion, web publishing and knowledge history accept their own `migrations.default_on_builtin.<id>` receipt. Full builds also accept the frozen `migrations.builtin_prior_manager` value, so an upgrade from before these receipts gets the same defaults as a staged upgrade. Core builds require the receipt and still honor the saved disable. Bootstrap, backfill and sandbox initialization share the same snapshot query. A new server freezes false before seeding its sandbox. For a missing installation with a receipt, only entries declaring manager history can ignore their own producer's disable, even if the frozen value is false. Without the receipt a disable is an owner choice. Saved installations keep their own switch. Before loading a retired alias, the manager removes producer markers and expands disabled parents. A parent that is off also blocks automatic takeover of an existing enabled child until the parent is back on. Mail uses a non-empty `mail_accounts` table. GitHub uses the `github_auth` setting or a `connector_secrets` row for its connector. Recording uses active rows in `assistant_space_recordings` (with on-disk KB recordings also preserved via `OptInUpgradePreserveModules`). The store checks existence without reading credentials, validates the references against fixed allowlists and uses literal table names. Proof, switch, module hold, slot ownership (including public ids and aliases), retained settings and removal receipt are checked in the insert transaction. Missing proof or any blocking condition leaves the database unchanged. A restored row is enabled with the frozen permissions.
   - **Restart and uninstall.** A failed transaction leaves the source intact for the next start. A saved row follows the ordinary orphan and official adoption rules above. Built-ins, verified successors and independent installs of backfill entries record `migrations.builtin_stop_shell.<id>` on uninstall. An independent install of an import entry records it only when its program is absent and the owner discards data. Retained settings block reimport and automatic adoption while allowing older Full builds to read legacy data on rollback. The receipt prevents automatic restoration and permits an explicit reinstall. An untouched stop shell does not prove ownership of pre-isolation data: its receipt prevents a fresh shell from inferring `legacy_data_owner` from the compiled built-in. Any later write to a false-owner stop shell makes the old global-store state ambiguous, so handoff fails closed and leaves the visible built-in row in place for a later explicit account-bound recovery; it never infers ownership from that write. A default-on built-in such as Mail keeps an already verified owner proof when its successor is uninstalled again, so existing global accounts do not switch to an empty installation scope. Default-off slots keep their existing rowless uninstall and clean-reinstall contract. Releases v0.29.0 and v0.30.0 could set the proof incorrectly after a fresh scoped installation's stop-shell reinstall. Existing true rows are not guessed back to false: the receipt does not identify that mistaken generation, and global rows cannot be split reliably into old and post-reinstall logins. Those installations stay on their visible global store. If the expected account is already visible, no migration is needed; if it is absent, sign in again to the same account after upgrading and continue using that global store. Do not delete the ownership row, either mail table or retained data. Old scoped rows and retained settings remain untouched for a later explicit account-bound recovery; no automatic merge is attempted.
 - **Handing a built-in off** (`server/internal/extmgr/builtin_market_upgrade.go`): the catalog offers the official
   package as the built-in's upgrade only when the built-in registered for it (`Registry.AllowBuiltinHandoff`) and the
@@ -707,15 +708,13 @@ never a package installed fresh. Its keys stay when its addresses change, as the
 
 ### Recording
 
-`recording` (`extensions/recording` / `server/extensions/recording`, #13407, #36339) is meeting recording on the manager: the `/api/v1/recordings`
+`recording` (`extensions/recording`, #13407, #36339, #51770) is meeting recording on the manager: the `/api/v1/recordings`
 routes and the phone's audio socket, meetings attended and transcribed on the hub (live jobs, final passes, the
 fallback), the meeting asks, photos, live view, rooms, Just me and follow-ups, and the push of minutes and day recaps
 with the to-dos made of their action items (docs/assistant/meeting-minutes.md, docs/assistant/day-recap.md). Its
 composition-root metadata and `modapi.ExtensionModules()` entry preserve `feature: module.recording`.
 
-- **The seam (Wave C6/C7 retired the legacy host)**: the legacy in-process recording module and recordinghost seam are retired. `server/internal/modules/all/recording.go` registers the standard extension
-  under `!persona_without_recording && !persona_core_only` with `AutoHandoff: true` for the official standalone package
-  under `extensions/recording/`. Core reaches the running extension through `server/internal/assistant/meetingbook` and
+- **The seam (bundled copy retired in #51770)**: the legacy in-process recording module and bundled server copy are retired. `server/internal/modules/all/recording.go` keeps lightweight `recordingMetadata` under `!persona_without_recording && !persona_core_only` while live recording runs through the official standalone package under `extensions/recording/` (with `retired_builtins.go` and `retired_manifests/recording.json` preserving upgrade takeover). Core reaches the running extension through `server/internal/assistant/meetingbook` and
   `server/internal/recordinghost`, which owns its private bridges, run credentials, admission and
   activation. The extension manager calls `recordinghost` through `RuntimeSeams` at the same moments for every extension and
   does not name recording. What a recording package must declare is the `moduleslot.Contract` that
@@ -752,7 +751,7 @@ composition-root metadata and `modapi.ExtensionModules()` entry preserve `featur
   `ReadPart`, `ReadBook`, `List`) back `server/internal/kb/kbdocadapt`, which satisfies the eight-method
   `kbport.Store`. `server/internal/meetingsession` is the hot-path authority for meeting sessions, read in process with
   no RPC, and `meetingsessionapp.PortAdapter` binds it to the extension's `sessionport.Port`. The standalone
-  `server/extensions/recording` module (its own Go module, 60 production files) imports only the public SDK and the
+  `extensions/recording` module (its own Go module) imports only the public SDK and the
   standard library — never `server/internal` — and carries `kbport`, `sessionport` and the pure `echo`, `livealgo`,
   `materialalgo`, `minutesalgo` and `recapalgo` rule packages; the module's writers call the same `kbport.Store` through
   `core.KBDoc()`. The recording extension is the only writer. A saved `assistant.recording_writer` from an earlier
@@ -797,14 +796,13 @@ composition-root metadata and `modapi.ExtensionModules()` entry preserve `featur
   writers is left there but one: `recordings_summary.go`, the summary round, which is the knowledge base's own
   summarise, tag and link-to-projects of an entry applied to a recording and still runs only with the module (below).
   Reads, delete, retention and recovery call no writer.
-- **Every recording writer lives in the recording extension** (`extensions/recording/` and bundled predecessor
-  `server/extensions/recording/`): `summarywriter` (`minutes.go`, `day_recap.go`, `title.go`), `docwriter`
+- **Every recording writer lives in the recording extension** (`extensions/recording/internal/recording/`): `summarywriter` (`minutes.go`, `day_recap.go`, `title.go`), `docwriter`
   (`recording.go`, `live.go`, `meeting.go`), `capturelive`, and pure algorithm packages (`echo`, `livealgo`,
   `materialalgo`, `minutesalgo`, `recapalgo`). They reach Core storage through `kbport.Store` and the local UDS
   bridges in `server/internal/extmgr/`, while Core's `server/internal/kb/` keeps the read-only history paths
   (`recording_room_material_read.go`, `recording_artifacts_read.go`, `meeting_read.go`, `minutes_read.go`,
   `day_recap_read.go`, delete, retention trim, and crash recovery). The echo rule lives in
-  `server/extensions/recording/echo` (and `extensions/recording/internal/recording/echo`).
+  `extensions/recording/internal/recording/echo`.
   The port is wider than the plan's first
   sketch because the writers read and write the store in many places; the alternative was to leave them in Core. The
   package has its own `engine` and `store` over the port (`shim.go`), so that a writer's body reads as it did. The

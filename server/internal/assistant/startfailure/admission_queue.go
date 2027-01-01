@@ -5,9 +5,16 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// ClaimSnapshot stays stable when closure moves a claim out of the dispatch queue.
+func ClaimSnapshot[Q any](queue *Q, run *assistantwire.TodoRun, op string) string {
+	raw, _ := json.Marshal([3]any{queue, run, op})
+	return string(raw)
+}
 
 // ReleasedDeadline pulls forward legacy max-wait claims and prerequisite
 // waits. A reconnect deadline limits the lifetime of a node receipt.

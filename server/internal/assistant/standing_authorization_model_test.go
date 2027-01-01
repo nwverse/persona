@@ -54,8 +54,8 @@ func TestStandingAuthorizationConfiguredModelAndFallback(t *testing.T) {
 			ix := proto.Interaction{ID: "configured-judge-card", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPlan,
 				ToolName: "ExitPlanMode", Plan: "Merge the pull request, then run local tests.", CreatedAt: decisionNow(), ExpiresAt: time.Now().Add(time.Hour)}
 			p := pendCard(e.s, cardbooktest.Card{Ix: ix})
-			e.s.record(ix)
-			e.s.announce(ix)
+			e.s.Record(ix)
+			e.s.Announce(ix)
 			if calls.Load() == 0 {
 				t.Fatal("standing judge did not use the configured purpose provider")
 			}
@@ -112,9 +112,9 @@ func TestStandingAuthorizationSlowJudgeReturnsManualCard(t *testing.T) {
 	ix := proto.Interaction{ID: "slow-judge-card", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPlan,
 		ToolName: "ExitPlanMode", Plan: "Merge the current pull request and verify locally.", CreatedAt: decisionNow(), ExpiresAt: time.Now().Add(time.Hour)}
 	p := pendCard(e.s, cardbooktest.Card{Ix: ix})
-	e.s.record(ix)
+	e.s.Record(ix)
 	start := time.Now()
-	e.s.announce(ix)
+	e.s.Announce(ix)
 	elapsed := time.Since(start)
 	if m.calls != 1 || elapsed > e.s.fleet.judgeWait+3*time.Second {
 		t.Fatalf("slow judge blocked manual routing: calls=%d elapsed=%s", m.calls, elapsed)

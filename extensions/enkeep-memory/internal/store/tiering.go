@@ -1428,7 +1428,7 @@ func (s *Store) CompactState(asOf string, dry bool) (_ *CompactStateReport, retE
 	coldRejByMonth := map[string][]Rejection{}
 	var keptRej []Rejection
 	for _, r := range st.Rejections {
-		if r.Day != "" && r.Day < rejCut {
+		if RejectionExpired(r, rejCut) {
 			m := monthOfDay(r.Day)
 			coldRejByMonth[m] = append(coldRejByMonth[m], r)
 			rep.RejectionsArchived++

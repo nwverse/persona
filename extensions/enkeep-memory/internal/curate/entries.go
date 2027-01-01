@@ -404,7 +404,7 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 	}
 	// Check un-drained LiveDelta tombstones BEFORE creating or incrementing an entry so
 	// concurrent mark_wrong events arriving while Daily/Weekly runs never get resurrected.
-	if c.wrongLineageBlocks(e, id, checkLiveDelta) {
+	if c.wrongLineageBlocks(e, id, checkLiveDelta, e) {
 		return ""
 	}
 	now := opts.stampOverride
@@ -419,7 +419,7 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 			if isHistory && isProtectedHistoryTarget(old) {
 				return ""
 			}
-			if c.wrongLineageBlocks(old, old.ID, checkLiveDelta) {
+			if c.wrongLineageBlocks(old, old.ID, checkLiveDelta, e) {
 				return ""
 			}
 			old = c.mutateEntry(old.ID)
@@ -439,7 +439,7 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 			if coldOld.Deleted || (!coldOld.Live() && !isExpiredRetired(coldOld)) {
 				return ""
 			}
-			if c.wrongLineageBlocks(coldOld, id, checkLiveDelta) {
+			if c.wrongLineageBlocks(coldOld, id, checkLiveDelta, e) {
 				return ""
 			}
 			store.InternEntry(coldOld)
@@ -452,13 +452,13 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 			return ""
 		}
 		if old.Deleted || !old.Live() {
-			if isExpiredRetired(old) && !c.wrongLineageBlocks(old, id, checkLiveDelta) {
+			if isExpiredRetired(old) && !c.wrongLineageBlocks(old, id, checkLiveDelta, e) {
 				old = c.mutateEntry(id)
 				c.recordExpiredRetiredSightingWithOpts(old, e, now, run, opts)
 			}
 			return ""
 		}
-		if c.wrongLineageBlocks(old, id, checkLiveDelta) {
+		if c.wrongLineageBlocks(old, id, checkLiveDelta, e) {
 			return ""
 		}
 		old = c.mutateEntry(id)
@@ -476,7 +476,7 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		if isHistory && isProtectedHistoryTarget(old) {
 			return ""
 		}
-		if c.wrongLineageBlocks(old, old.ID, checkLiveDelta) {
+		if c.wrongLineageBlocks(old, old.ID, checkLiveDelta, e) {
 			return ""
 		}
 		// The same observation from the next part of a long unit (daily/16 parts overlap): one more sighting of it.

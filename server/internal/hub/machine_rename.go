@@ -38,45 +38,49 @@ func (h *Hub) renameMachine(ctx context.Context, id, name, by, via string) (stri
 		return "", refuseAdd(http.StatusBadRequest, "invalid_name", i18n.Err("hub-admin_machines.invalid_name"))
 	}
 	shown := cmp.Or(name, id)
-	h.machineAdd.Lock() // as an add: the entry is read and written whole
-	defer h.machineAdd.Unlock()
-	was := ""
-	if mc := h.knownEntry(id); mc != nil {
-		was = cmp.Or(mc.Name, id)
-	}
-	// One its manager keeps in its own list (machines_kept.go): renamed there, which keeps its connection as well.
-	if kept, err := h.editKeptMachine(ctx, id, map[string]any{"name": shown}); kept {
+	rename := func() (string, error) {
+		was := ""
+		if mc := h.knownEntry(id); mc != nil {
+			was = cmp.Or(mc.Name, id)
+		}
+		// One its manager keeps in its own list (machines_kept.go): renamed there, which keeps its connection as well.
+		if kept, err := h.editKeptMachine(ctx, id, map[string]any{"name": shown}); kept {
+			if err != nil {
+				status, code := keeperErr(err)
+				return "", refuseAdd(status, code, err)
+			}
+			return h.renamed(ctx, id, was, shown, by, via), nil
+		}
+		found := false
+		err := editHubJSON(h.cfg.dir, func(o *jsonObject) error {
+			list, err := machineEntries(o)
+			if err != nil {
+				return err
+			}
+			for _, raw := range list {
+				if machineEntryID(raw) == id {
+					var mc MachineConfig
+					_ = json.Unmarshal(raw, &mc)
+					was, found = cmp.Or(mc.Name, id), true
+				}
+			}
+			switch {
+			case !found:
+				return errNoMachine
+			case was == shown:
+				return nil
+			}
+			return setMachineField(o, id, "name", shown)
+		})
 		if err != nil {
-			status, code := keeperErr(err)
-			return "", refuseAdd(status, code, err)
+			return "", err
 		}
 		return h.renamed(ctx, id, was, shown, by, via), nil
 	}
-	found := false
-	err := editHubJSON(h.cfg.dir, func(o *jsonObject) error {
-		list, err := machineEntries(o)
-		if err != nil {
-			return err
-		}
-		for _, raw := range list {
-			if machineEntryID(raw) == id {
-				var mc MachineConfig
-				_ = json.Unmarshal(raw, &mc)
-				was, found = cmp.Or(mc.Name, id), true
-			}
-		}
-		switch {
-		case !found:
-			return errNoMachine
-		case was == shown:
-			return nil
-		}
-		return setMachineField(o, id, "name", shown)
-	})
-	if err != nil {
-		return "", err
-	}
-	return h.renamed(ctx, id, was, shown, by, via), nil
+	var renamedName string
+	var err error
+	h.reg().WithRename(func() { renamedName, err = rename() })
+	return renamedName, err
 }
 
 // renamed takes computer id's new name (from was, as its entry has it now) into the running hub and the audit; shown
@@ -97,7 +101,7 @@ func (h *Hub) renamed(ctx context.Context, id, was, shown, by, via string) strin
 // restart (pendingRestart).
 func (h *Hub) renameMachineLive(id, name string) {
 	h.editEntryLive(id, func(mc *MachineConfig) { mc.Name = name })
-	if m := h.localMachine(id); m != nil {
+	if m := h.reg().MachineByID(id); m != nil {
 		m.setName(name)
 	}
 	h.devicesConfigChanged()
@@ -107,14 +111,7 @@ func (h *Hub) renameMachineLive(id, name string) {
 // editEntryLive changes computer id's entry the running hub hands its manager (renameMachineLive, link_switch.go
 // kindLive); the caller hands it over (devicesConfigChanged).
 func (h *Hub) editEntryLive(id string, edit func(*MachineConfig)) {
-	d := &h.devices
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	for i := range d.entries {
-		if d.entries[i].ID == id {
-			edit(&d.entries[i])
-		}
-	}
+	h.reg().EditConfigEntry(id, edit)
 }
 
 // nameAfterSystem names a computer that has just paired its Persona Link after what its system calls it, when it has
@@ -148,7 +145,7 @@ func init() {
 	// speaks for it, and only once the user confirmed it: a computer waiting to be confirmed cannot pass itself off as
 	// another by its name.
 	handleTypedBus(devicewire.RenameMethod, devicewire.MethodRename+": ", func(h *Hub, ctx context.Context, c *busConn, p devicewire.Rename) (devicewire.RenameReply, error) {
-		if err := h.ownsMachine(c, p.MachineID); err != nil {
+		if err := h.reg().OwnsMachine(c, p.MachineID); err != nil {
 			return devicewire.RenameReply{}, err
 		}
 		if h.isRevokedID(p.MachineID) {

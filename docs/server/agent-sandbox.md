@@ -133,7 +133,7 @@ data directory goes by is resolved and written once.
 | Write | The data directory itself, every folder above it, its other names (the `~/.persona` link), every folder in it that holds a closed folder (`extensions/`), `agent-sandbox.on` |
 | Allow read | This start's own files in `launcher-settings/` (what it passes with `--settings`) |
 
-The node's path guard (`server/internal/node/pathguard.go`, which decides what a phone or web client may read by path)
+The node's path guard (`server/internal/node/secgate/paths/pathguard.go`, which decides what a phone or web client may read by path)
 takes the same list from `server/internal/identity/secrets.go`. They differ here, and `TestAgentSandboxCoversPathGuard`
 pins each difference:
 

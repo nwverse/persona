@@ -5,6 +5,8 @@ package node
 import (
 	"context"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
 )
 
@@ -18,6 +20,6 @@ func (*Node) prepareCodexWriterQuit(context.Context, codexWriter) (func() error,
 
 // codexWriterLockHeldOS is the node shim over the leaf's fail-closed lock-file
 // existence probe for platforms without OS lock probing.
-func codexWriterLockHeldOS(src codexSource) bool {
-	return codextakeover.WriterLockHeld(src.home, src.thread)
+func codexWriterLockHeldOS(src codexdaemon.Source) bool {
+	return codextakeover.WriterLockHeld(src.Home, src.Thread)
 }

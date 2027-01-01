@@ -201,14 +201,14 @@ func keptMachines(ctx context.Context, cfg *Config) (map[string]string, error) {
 	}
 	defer database.Close()
 	h := &Hub{cfg: cfg, store: database, logger: log.New(io.Discard, "", 0)}
-	if err := h.loadMachinesKept(ctx); err != nil {
+	if err := h.reg().LoadKept(ctx, h); err != nil {
 		var pe *pgconn.PgError
 		if errors.As(err, &pe) && pe.Code == "42P01" {
 			return nil, nil // no hub_settings: a hub from before managers kept machines
 		}
 		return nil, fmt.Errorf("read %s: %w", machinesKeptKey, err)
 	}
-	return h.devices.kept, nil
+	return h.reg().KeptSnapshot(), nil
 }
 
 // keptListenNote is what a rerun says about --listen / --tls on a hub.json a hub has run with: those flags only shape
