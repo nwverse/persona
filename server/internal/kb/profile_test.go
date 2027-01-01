@@ -152,17 +152,17 @@ func TestPersonUpdateReportsWhatItDoesNotUse(t *testing.T) {
 // Every field a kind uses passes; the rest are named.
 func TestUnsupportedFieldsByKind(t *testing.T) {
 	full := Update{Pinned: str("p"), Lock: new(bool), RemovePeople: []string{"x"}, RemoveChats: []string{"x"}, RemoveAliases: []string{"x"},
-		RemoveProjects: []string{"x"}, Name: "n", Kind: "short", Status: "active", Goal: "g", MyRole: "r", Note: "n", Importance: "high",
+		RemoveDirs: []string{"x"}, RemoveProjects: []string{"x"}, Name: "n", Kind: "short", Status: "active", Goal: "g", MyRole: "r", Note: "n", Importance: "high",
 		Relevance: new(int), Tags: []string{}, Summary: "s", Log: "l", Source: "s", Aliases: []string{"a"}, Chats: []string{"c"},
 		People: []string{"p"}, Dirs: []string{"d"}, Projects: []string{"p"}, MergeInto: "m", Profile: &PersonProfile{},
 		CommunicationStyle: str("brief")}
 	for kind, want := range map[string]string{
 		KindProject:   "communication_style,profile,projects,remove_projects",
-		KindChat:      "aliases,chats,dirs,goal,log,merge_into,my_role,note,people,profile,project_kind,remove_aliases,remove_chats,source,status",
-		KindPerson:    "aliases,dirs,goal,log,merge_into,my_role,name,people,project_kind,remove_aliases,remove_people,source,summary",
-		KindDoc:       "aliases,chats,communication_style,dirs,goal,log,merge_into,my_role,name,people,profile,project_kind,remove_aliases,remove_chats,remove_people,source,status,summary",
-		KindTopic:     "chats,communication_style,dirs,goal,log,merge_into,my_role,people,profile,project_kind,projects,remove_chats,remove_people,remove_projects,source,status",
-		KindRecording: "aliases,chats,communication_style,dirs,goal,log,merge_into,my_role,name,note,people,profile,project_kind,remove_aliases,remove_chats,remove_people,source,status,summary",
+		KindChat:      "aliases,chats,dirs,goal,log,merge_into,my_role,note,people,profile,project_kind,remove_aliases,remove_chats,remove_dirs,source,status",
+		KindPerson:    "aliases,dirs,goal,log,merge_into,my_role,name,people,project_kind,remove_aliases,remove_dirs,remove_people,source,summary",
+		KindDoc:       "aliases,chats,communication_style,dirs,goal,log,merge_into,my_role,name,people,profile,project_kind,remove_aliases,remove_chats,remove_dirs,remove_people,source,status,summary",
+		KindTopic:     "chats,communication_style,dirs,goal,log,merge_into,my_role,people,profile,project_kind,projects,remove_chats,remove_dirs,remove_people,remove_projects,source,status",
+		KindRecording: "aliases,chats,communication_style,dirs,goal,log,merge_into,my_role,name,note,people,profile,project_kind,remove_aliases,remove_chats,remove_dirs,remove_people,source,status,summary",
 	} {
 		var got []string
 		for _, f := range Unsupported(kind, full) {
@@ -170,6 +170,9 @@ func TestUnsupportedFieldsByKind(t *testing.T) {
 		}
 		if strings.Join(got, ",") != want {
 			t.Errorf("%s: %v\nwant %s", kind, got, want)
+		}
+		if left := Unsupported(kind, stripUnsupported(kind, full)); len(left) != 0 {
+			t.Errorf("%s: left in the update: %v", kind, left)
 		}
 	}
 	if got := Unsupported(KindProject, Update{Source: "x"}); len(got) != 1 || got[0].Field != "source" {

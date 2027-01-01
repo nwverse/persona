@@ -152,6 +152,11 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectFileKinds(input: String): String
 
+    /** Host/debug replays only. Invalid requests return an empty string. No Android Release exports. */
+    @JvmStatic external fun projectCountsViews(input: String): String
+
+    @JvmStatic external fun projectTokenCount(input: String): String
+
     /** Projects a session_state or hub_state fixture through the pure host adapter. No runtime handle needed. */
     @JvmStatic external fun projectState(input: String): String
 

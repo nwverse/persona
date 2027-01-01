@@ -436,7 +436,7 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
             let run = serde_json::from_value(input.clone()).map_err(|_| "fold_sources: invalid run")?;
             serde_json::to_string(&persona_core::fold_sources::project(&run)).map_err(|e| e.to_string())
         }
-        "background_fold" | "model_names" | "file_kinds" => {
+        "background_fold" | "model_names" | "file_kinds" | "counts_views" | "token_count" => {
             // Preserve duplicate fields in the dispatcher and the raw request passed to NAPI.
             #[derive(serde::Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -450,6 +450,8 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
             let project = match kind {
                 "model_names" => persona_core::model_names::project_json,
                 "file_kinds" => persona_core::file_kinds::project_json,
+                "counts_views" => persona_core::counts_views::project_json,
+                "token_count" => persona_core::token_count::project_json,
                 _ => persona_core::background_fold::project_json,
             };
             project(request.input.get()).map_err(str::to_owned)

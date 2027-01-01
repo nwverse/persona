@@ -1,6 +1,6 @@
 {
   "name": "kb_update",
-  "description": "dirs machine:path. Merge/unmerge alone. Tags win. remove_* unlinks. User-only: parent (\"\"=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary owner. retire_memory: kb_get IDs (main/bound lead).",
+  "description": "dirs machine:path. Merge/unmerge alone. Tags win. User-only: parent (\"\"=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary. retire_memory: kb_get IDs (main/bound lead).",
   "input_schema": {
     "type": "object",
     "required": [
@@ -88,7 +88,7 @@
           },
           "target": {
             "type": "string",
-            "description": "YYYY-MM-DD"
+            "format": "date"
           },
           "state": {
             "type": "string",
@@ -132,7 +132,7 @@
         "items": {
           "type": "string"
         },
-        "description": "replace; [] clears"
+        "description": "replace"
       },
       "status": {
         "type": "string",
@@ -153,7 +153,7 @@
       },
       "communication_style": {
         "type": "string",
-        "description": "chats/people; \"\" clears"
+        "description": "\"\" clears"
       },
       "importance": {
         "type": "string",
@@ -216,6 +216,12 @@
         }
       },
       "dirs": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "remove_dirs": {
         "type": "array",
         "items": {
           "type": "string"

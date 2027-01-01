@@ -115,7 +115,9 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeBridge_projectLinkRouting', 'persona_core_project_link_routing',
                                'Java_persona_core_rustcore_NativeBridge_projectPermissionTitle', 'persona_core_project_permission_title',
                                'Java_persona_core_rustcore_NativeBridge_projectModelNames', 'persona_core_project_model_names',
-                               'Java_persona_core_rustcore_NativeBridge_projectFileKinds', 'persona_core_project_file_kinds'):
+                               'Java_persona_core_rustcore_NativeBridge_projectFileKinds', 'persona_core_project_file_kinds',
+                               'Java_persona_core_rustcore_NativeBridge_projectCountsViews', 'persona_core_project_counts_views',
+                               'Java_persona_core_rustcore_NativeBridge_projectTokenCount', 'persona_core_project_token_count'):
                     lib.write_text(valid + symbol + '\n')
                     result = run()
                     self.assertNotEqual(result.returncode, 0)

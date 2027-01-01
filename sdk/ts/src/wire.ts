@@ -10732,6 +10732,8 @@ export interface KBUpdateParams {
   remove_people?: string[];
   remove_chats?: string[];
   remove_aliases?: string[];
+  /** A project's code directories to take off, as in dirs. */
+  remove_dirs?: string[];
   remove_projects?: string[];
   name?: string;
   /** A project's: short or long. */
