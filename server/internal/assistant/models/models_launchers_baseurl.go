@@ -75,7 +75,7 @@ func (c *Component) HubUpstreamBaseURL(ctx context.Context, l StoredLauncher) st
 	if len(l.MachineBaseURLs) != 0 {
 		if hub := c.hubMachine(ctx); hub != "" {
 			for m, base := range l.MachineBaseURLs {
-				if base != "" && (m == hub || c.host.SameMachine(m, hub)) {
+				if base != "" && (m == hub || c.samePhysicalMachine(m, hub)) {
 					return launchBase(l, base)
 				}
 			}
