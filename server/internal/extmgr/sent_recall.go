@@ -18,7 +18,7 @@ import (
 // and only when the other side says the message is gone, recalled_at. Who may ask, and whether the user is asked first
 // (a card, their own device), is the caller's: it passes how the user agreed.
 
-// recallStore reads one row of the ledger and marks it recalled (connectorwire.SentAsUserByID…).
+// recallStore reads one row of the ledger and marks it recalled (sentstore.Store).
 type recallStore interface {
 	SentAsUserByID(ctx context.Context, id int64) (connectorwire.SentAsUser, bool, error)
 	MarkSentAsUserRecalled(ctx context.Context, id int64, at time.Time) (bool, error)

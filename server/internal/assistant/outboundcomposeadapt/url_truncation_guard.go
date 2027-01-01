@@ -424,7 +424,7 @@ func (c *Component) recentSentAsUserURLs(
 	// Fail-closed multi-account isolation:
 	//   - Default account ("") on Lark-family channels queries AccountScope="1" with
 	//     AllowDefaultAccount=true, mapping to (= '1' OR IN ('', 'default')) in
-	//     db.QuerySendFacts so primary-account Lark sends (scoped as "1" per send_settle.go)
+	//     sentstore.QuerySendFacts so primary-account Lark sends (scoped as "1" per send_settle.go)
 	//     and empty/default rows are included while non-default accounts ("2", ...) stay excluded.
 	//   - Default account ("") on non-Lark channels queries AccountScope="default" with
 	//     AllowDefaultAccount=true (IN ('', 'default') only, excluding "1").

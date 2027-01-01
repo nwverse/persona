@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -540,5 +542,33 @@ func TestQueryConfirmSendFactsMultiPagePaginationAndTieSafety(t *testing.T) {
 	stalledFacts, _ := comp.QueryConfirmSendFacts(ctx, kLark, draftSeq)
 	if len(stalledFacts) != confirmSendFactsPageSize {
 		t.Fatalf("stalled cursor should break after first page (%d rows), got %d", confirmSendFactsPageSize, len(stalledFacts))
+	}
+}
+
+func TestQueryConfirmSendFactsRoutesThroughSentStoreAdapter(t *testing.T) {
+	h := newFakeHost(t)
+	h.SetStore(&db.DB{})
+	var logs []string
+	comp := New(&confirmLogHost{Host: h, logf: func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}})
+	k := NewTargetKey("1", connectorwire.TargetKindGroup, "lark", "feed_raw_db", "")
+	facts, peers := comp.QueryConfirmSendFacts(context.Background(), k, 0)
+	if len(facts) != 0 || len(peers) != 0 {
+		t.Fatalf("detached *db.DB returned facts=%v peers=%v, want empty", facts, peers)
+	}
+	if !slices.ContainsFunc(logs, func(s string) bool { return strings.Contains(s, db.ErrNilExecutor.Error()) }) {
+		t.Fatalf("QueryConfirmSendFacts bypassed sentstore adapter for raw *db.DB; logs=%v", logs)
+	}
+}
+
+type confirmLogHost struct {
+	Host
+	logf func(string, ...any)
+}
+
+func (h *confirmLogHost) Logf(format string, args ...any) {
+	if h.logf != nil {
+		h.logf(format, args...)
 	}
 }
