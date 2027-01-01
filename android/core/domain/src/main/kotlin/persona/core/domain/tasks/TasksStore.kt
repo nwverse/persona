@@ -2380,8 +2380,7 @@ class TasksStore(
             var needsReproject = false
             if (timelineEntries.isNotEmpty()) {
                 val pendingTodoReproject = item.conversation in fullFeedReads ||
-                    item.conversation in todoTimelineReprojectConversations ||
-                    feedChanges.changedSince(0L, TODO_TIMELINE_KEY)
+                    item.conversation in todoTimelineReprojectConversations
                 val pushedTodoDependent = timelineEntries.any(::isTodoDependentFeedEntry)
                 val fenced = if (pendingTodoReproject && pushedTodoDependent) {
                     fullFeedReads += item.conversation

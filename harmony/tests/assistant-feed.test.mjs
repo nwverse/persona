@@ -926,15 +926,13 @@ test('locked and active_task_card verdicts still retrigger head reprojection on 
     ]
   );
 
-  // 3. After reprojection reconciles back to movable verdicts, a delayed pre-change live push carrying a stale
-  // locked active_task_card verdict must also request a head reread so it converges back to authoritative movable.
+  // 3. While a todos reprojection to movable is still pending (before the head read completes), a delayed
+  // pre-change live push carrying a stale locked active_task_card verdict keeps head reprojection requested
+  // so it converges to authoritative settled_dispatch / movable.
   serverMeta = [movableFwd, settledDispatch];
   for (const handler of f.state.handlers) {
     handler(JSON.stringify({ type: 'todos', manager: managerId }));
   }
-  await feed.refresh(true);
-  assert.equal(feed.timelineEntries.find(e => e.id === 'feed:r-dispatch-cycle')?.eligibility, 'movable');
-
   for (const handler of f.state.handlers) {
     handler(JSON.stringify({
       type: 'assistant_feed',
@@ -951,6 +949,41 @@ test('locked and active_task_card verdicts still retrigger head reprojection on 
   assert.ok(lockedPushCall && !new URL(lockedPushCall.path, 'https://test.invalid').searchParams.has('since'), lockedPushCall?.path);
   assert.equal(feed.timelineEntries.find(e => e.id === 'feed:r-dispatch-cycle')?.class_id, 'settled_dispatch');
   assert.equal(feed.timelineEntries.find(e => e.id === 'feed:r-dispatch-cycle')?.eligibility, 'movable');
+
+  // 4. Once head reprojection has cleanly reconciled, an ordinary fresh live push carrying a movable verdict
+  // must NOT be downgraded to locked_outside or force a redundant head reread.
+  const freshItem = feedItem('r-fresh-fwd', 'routed', {
+    ref: 'todo-fresh',
+    at: '2026-11-11T10:10:00.000Z',
+    body: {
+      from: 'assistant',
+      inbox_item: 'inbox-fresh',
+      todo_forward_status: 'forwarded',
+      text: 'Inbox auto-forward (forwarded): fresh post-reconcile'
+    }
+  });
+  const freshMovable = {
+    id: 'feed:r-fresh-fwd',
+    class_id: 'inbox_auto_forward',
+    eligibility: 'movable',
+    anchor: { source_kind: 'feed', item_id: 'r-fresh-fwd' }
+  };
+  for (const handler of f.state.handlers) {
+    handler(JSON.stringify({
+      type: 'assistant_feed',
+      conversation: conversationId,
+      manager: managerId,
+      item: freshItem,
+      timeline_entries: [freshMovable]
+    }));
+  }
+  const freshEntry = feed.timelineEntries.find(e => e.id === 'feed:r-fresh-fwd');
+  assert.equal(freshEntry?.eligibility, 'movable');
+  assert.equal(freshEntry?.lock_reason, undefined);
+  const callsBeforeOrdinaryRefresh = f.repository.calls.length;
+  await feed.refresh(true);
+  const ordinaryCall = f.repository.calls.slice(callsBeforeOrdinaryRefresh).find(c => c.path.includes('/feed'));
+  assert.ok(ordinaryCall && new URL(ordinaryCall.path, 'https://test.invalid').searchParams.has('since'), ordinaryCall?.path);
 });
 
 test('tail head reprojection evicts uncovered older todo-dependent timeline verdicts until their older page is re-read', async t => {

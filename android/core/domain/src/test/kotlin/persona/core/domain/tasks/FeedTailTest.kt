@@ -1385,13 +1385,13 @@ class FeedTailTest {
         pushGate.complete(Unit)
         assertEquals(listOf(lockedFwd, activeDispatch), store.feedTimelineEntries.value["c"])
 
-        // 3. After reprojection completes cleanly to movable verdicts, a delayed pre-change live push carrying
-        // a stale locked active_task_card verdict must ALSO trigger a whole-feed reprojection so the stale lock
-        // does not persist indefinitely.
+        // 3. While a TodosEvent reprojection to movable is still in flight, a delayed pre-change live push
+        // carrying a stale locked active_task_card verdict must ALSO trigger/preserve whole-feed reprojection
+        // so the stale lock converges cleanly once the authoritative read lands.
         serverMeta = listOf(movableFwd, settledDispatch)
+        val lockedPushGate = CompletableDeferred<Unit>()
+        readGate = lockedPushGate
         connection.events.emit(TodosEvent())
-        assertEquals(listOf(movableFwd, settledDispatch), store.feedTimelineEntries.value["c"])
-        val askedBeforeLockedPush = askedSince.size
         connection.events.emit(
             AssistantFeedEvent(
                 conversation = "c",
@@ -1400,8 +1400,38 @@ class FeedTailTest {
                 timelineEntries = listOf(activeDispatch),
             ),
         )
-        assertEquals(listOf<String?>(null), askedSince.drop(askedBeforeLockedPush))
+        readGate = null
+        lockedPushGate.complete(Unit)
         assertEquals(listOf(movableFwd, settledDispatch), store.feedTimelineEntries.value["c"])
+
+        // 4. Once reprojection has cleanly settled, an ordinary fresh live push carrying a movable verdict
+        // must NOT be misclassified as locked_outside or trigger a redundant whole-feed reread.
+        val freshItem = FeedItem(
+            id = "r-fresh-fwd",
+            conversation = "c",
+            at = now.minusSeconds(10).toString(),
+            kind = "routed",
+            ref = "todo-fresh",
+            body = buildJsonObject {
+                put("from", "assistant")
+                put("inbox_item", "inbox-fresh")
+                put("todo_forward_status", "forwarded")
+                put("text", "Inbox auto-forward (forwarded): fresh post-reconcile")
+            },
+        )
+        val freshMovable = meta("r-fresh-fwd", TimelineEntryClass.InboxAutoForward, TimelineEligibility.Movable)
+        val askedBeforeFreshPush = askedSince.size
+        connection.events.emit(
+            AssistantFeedEvent(
+                conversation = "c",
+                item = freshItem,
+                manager = "assistant",
+                timelineEntries = listOf(freshMovable),
+            ),
+        )
+        assertEquals(emptyList<String?>(), askedSince.drop(askedBeforeFreshPush))
+        val afterFresh = store.feedTimelineEntries.value["c"].orEmpty().associateBy { it.anchor.itemId?.raw }
+        assertEquals(freshMovable, afterFresh["r-fresh-fwd"])
     }
 
     /**

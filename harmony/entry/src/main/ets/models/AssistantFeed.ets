@@ -689,7 +689,7 @@ export class AssistantFeedModel {
       this.mergeItems([item]);
       const pushedMeta = Wire.rows(frame, 'timeline_entries');
       if (pushedMeta.length) {
-        const fence = this.todoTimelineEpoch > 0 || this.todoReprojectPending || this.feedWindow.needsHead;
+        const fence = this.todoReprojectPending || this.feedWindow.needsHead;
         this.timelineEntries = mergeFeedTimelineEntries(this.timelineEntries, pushedMeta, this.items, fence);
         if (fence && invalidateTodoDependentFeedTimelineEntries(pushedMeta).hasTodoDependent) { this.todoReprojectPending = true; this.feedWindow.requestHead(); }
       }
