@@ -1481,26 +1481,9 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 			wire.Host = "companion"
 		}
 	}
-	agyCompanionCapable := func() bool {
-		effLauncher := cmp.Or(wire.LegacyLauncher, wire.Runtime)
-		enforcedRow := !liveKnown || slices.ContainsFunc(list, func(l proto.Launcher) bool {
-			return l.Name == effLauncher && launcherEnforcesReadonly(l)
-		})
-		return enforcedRow && (!liveKnown || companionRuns(nodeLaunchers, effLauncher, c.managedAgy(ctx, string(wire.Machine), effLauncher)))
-	}
 	if wire.Capability == "readonly" && draftIn.PipelineReview {
-		held := d.holdsReadonly(string(wire.Machine), wire)
-		if wire.Runtime == "agy" && !hostRuntime {
-			held = held && wire.Host == "companion" && agyCompanionCapable()
-		}
-		wire = wire.WithReadonlyMode(reviewProtection(held))
+		wire = wire.WithReadonlyMode(assistantwire.ReadonlyModeInstructions)
 		wire.PipelineReview = true
-	} else if wire.Runtime == "agy" && wire.Capability == "readonly" && !hostRuntime && !caller.PromptReadonly {
-		if companionCapable := agyCompanionCapable(); wire.Host != "companion" || !companionCapable {
-			return assistantwire.ResolvedLaunchWire{}, pick, agyReadonlyRefusal(
-				lang, req.EntryPoint, targetName, cmp.Or(wire.LegacyLauncher, wire.Runtime), wire.Host, rolesEnabled, companionCapable && wire.Host != "", list,
-			)
-		}
 	}
 	if req.OutAgent != nil {
 		fit := c.resolvedStartAgent(ctx, targetMachine, list, liveKnown, wire)

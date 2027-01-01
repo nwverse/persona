@@ -40,6 +40,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -453,10 +454,9 @@ func (o *orcaIso) node(t *testing.T, companion ...proto.Session) *Node {
 	resetSettingsBook(n)
 	n.localTranscripts.Files().Replace(map[string]*transcript.File{})
 	n.transcriptMetaCache.ClearMetaAndScans()
-	n.runtimes = newRuntimeRegistry()
-	c := n.runtimes.add(nil)
-	readyAs(c, agyAgent, "")
-	n.runtimes.setSessions(c, companion)
+	n.runtimes = newRuntimeDir()
+	c := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent})
+	n.runtimes.SetSessions(c, companion)
 	return n
 }
 

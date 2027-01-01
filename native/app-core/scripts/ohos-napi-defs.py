@@ -64,6 +64,8 @@ SIGNATURES = {
     "coreProjectCardActions": [("input", "string")],
     "coreProjectLinkRouting": [("input", "string")],
     "coreProjectPermissionTitle": [("input", "string")],
+    "coreProjectModelNames": [("input", "string")],
+    "coreProjectFileKinds": [("input", "string")],
     "coreProjectAnswer": [("input", "string")],
     "coreDisplayAnswer": [("label", "string")],
     "coreProjectStreamChunks": [("input", "string")],

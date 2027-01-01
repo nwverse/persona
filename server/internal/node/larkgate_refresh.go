@@ -25,7 +25,7 @@ func (n *Node) invalidateAssistantLark(ctx context.Context, _ buswire.None) (bus
 	n.toolGate.Invalidate()
 	n.policy.Invalidate()
 	n.actionBatches.Reset()
-	if n.runtimeWriteProfilesConnected() {
+	if n.runtimes.WriteProfilesConnected() {
 		go n.assistantLark(context.WithoutCancel(ctx))
 	}
 	return buswire.None{}, nil

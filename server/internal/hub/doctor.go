@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/hubhealth"
@@ -230,17 +231,7 @@ func (d *doctorReport) config(dir string) *Config {
 	default:
 		d.ok("security.private_network_only", i18n.T(l, "hub-doctor.private_network_off"))
 	}
-	if pp := cfg.Security.ProxyProtocol; pp != nil {
-		switch p, err := pp.policy(); {
-		case err != nil:
-			d.problem("security.proxy_protocol", i18n.T(l, "hub-doctor.proxy_protocol_invalid", i18n.Args{"error": err.Error()}))
-		case p.tls && !p.http && cfg.Public.TLSListen == "":
-			d.problem("security.proxy_protocol", i18n.T(l, "hub-doctor.proxy_protocol_idle"))
-		default:
-			d.ok("security.proxy_protocol", i18n.T(l, "hub-doctor.proxy_protocol_ok",
-				i18n.Args{"sources": strings.Join(pp.From, i18n.T(l, "hub-doctor.list_separator"))}))
-		}
-	}
+	httpauth.ReportDoctorProxyConfig(l, cfg.Security.ProxyProtocol, cfg.Security.TrustedProxy, cfg.Public.TLSListen, d.ok, d.problem)
 	certFile, keyFile := cfg.Public.CertFile, cfg.Public.KeyFile
 	if certFile == "" && keyFile == "" {
 		certFile, keyFile = filepath.Join(dir, "tls", "hub.crt"), filepath.Join(dir, "tls", "hub.key")

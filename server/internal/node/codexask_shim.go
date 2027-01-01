@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
@@ -142,7 +143,7 @@ func (n *Node) openCards(ctx context.Context) (cards []proto.Interaction, skippa
 	cards = append(cards, n.outsideAskCards()...)
 	cards = append(cards, n.commandInputCards(ctx)...)
 	cards = append(cards, n.cursorApprovalCards(ctx)...)
-	cards = append(cards, n.runtimes.inputCards()...)
+	cards = append(cards, n.runtimes.InputCards()...)
 	// Matching blocked folders may resolve a symlink on the filesystem.
 	return slices.DeleteFunc(cards, func(ix proto.Interaction) bool { return n.Blocked(ix.SessionID, ix.Cwd) }), skippable
 }
@@ -604,7 +605,7 @@ func (n *Node) codexAnswerAtMode(ctx context.Context, session, id string, create
 }
 
 func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, createdAt time.Time, r proto.Resolution, waitUntilIdle, allowNative bool) error {
-	switch codexask.IDRoute(id, outsideAskPrefix, runtimeInputPrefix, proto.CommandInputPrefix, cursor.ECursorApprovalPrefix) {
+	switch codexask.IDRoute(id, outsideAskPrefix, runtimeowner.InputPrefix, proto.CommandInputPrefix, cursor.ECursorApprovalPrefix) {
 	case codexask.RouteOutside:
 		if !createdAt.IsZero() {
 			found := false

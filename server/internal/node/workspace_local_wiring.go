@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	pathgate "github.com/nwverse/persona/server/internal/node/secgate/paths"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
@@ -93,7 +94,7 @@ func (h localWorkspaceHost) Refresh(ctx context.Context) error {
 	return h.n.RefreshHostInventory(ctx, true)
 }
 func (h localWorkspaceHost) RuntimeSessions() []proto.Session {
-	return h.n.runtimes.appendSessions(nil)
+	return h.n.runtimes.AppendSessions(nil)
 }
 func (h localWorkspaceHost) Sessions(ctx context.Context, refreshAgents bool) []proto.Session {
 	return h.n.sessionList(ctx, refreshAgents)
@@ -157,22 +158,18 @@ func (localWorkspaceHost) PaneID(pane string) string     { return panePrefix + p
 
 type runtimeSessionPort struct {
 	n *Node
-	h *runtimeConn
+	h *runtimeowner.Conn
 }
 
 func (r *runtimeSessionPort) StopFacts(id string) (row proto.Session, rowOK, listed, closed bool, cause proto.StopCause, hasCause bool) {
 	if r == nil || r.h == nil {
 		return row, false, false, false, cause, false
 	}
-	r.h.mu.Lock()
-	defer r.h.mu.Unlock()
-	row, rowOK = r.h.rowLocked(id)
-	cause, hasCause = r.h.stopCauses[id]
-	return row, rowOK, r.h.sessionsListed, r.h.closed[id], cause, hasCause
+	return r.h.StopFacts(id)
 }
 
 func (r *runtimeSessionPort) ConfirmClosed(ctx context.Context, id string) (closed, notFound, sameOwner, listed bool, row proto.Session, held bool, err error) {
-	if r == nil || r.h == nil || r.h.peer == nil {
+	if r == nil || r.h == nil || r.h.Peer() == nil {
 		return false, false, false, false, proto.Session{}, false, nil
 	}
 	cctx, cancel := context.WithTimeout(ctx, runtimeClaimTimeout)
@@ -180,9 +177,9 @@ func (r *runtimeSessionPort) ConfirmClosed(ctx context.Context, id string) (clos
 	var page struct {
 		Closed bool `json:"closed"`
 	}
-	err = r.h.peer.Call(cctx, "session.items", map[string]any{"session_id": id, "limit": 1}, &page)
-	row, listed = r.h.row(id)
-	owner, _, _ := r.n.runtimes.belongs(id)
+	err = r.h.Peer().Call(cctx, "session.items", map[string]any{"session_id": id, "limit": 1}, &page)
+	row, listed = r.h.Row(id)
+	owner, _, _ := r.n.runtimes.Belongs(id)
 	held = r.n.runtimeSessionLocallyHeld(id)
 	closed = err == nil && page.Closed
 	notFound = runtimeextras.RPCCode(err) == codeNotFound
@@ -193,7 +190,7 @@ func (r *runtimeSessionPort) ConfirmClosed(ctx context.Context, id string) (clos
 type runtimeLaunchSource struct{ n *Node }
 
 func (s runtimeLaunchSource) OwnersByPrefix(prefix string) []localws.RuntimeSession {
-	conns := s.n.runtimes.listedByPrefix(prefix)
+	conns := s.n.runtimes.ListedByPrefix(prefix)
 	out := make([]localws.RuntimeSession, 0, len(conns))
 	for _, h := range conns {
 		if h == nil {
@@ -217,12 +214,12 @@ func (s runtimeLaunchSource) CompanionStarting(id string) bool {
 	return starting
 }
 func (s runtimeLaunchSource) PendingByPrefix(prefix string) bool {
-	_, pending := s.n.runtimes.unlistedRuntimeByPrefix(prefix)
+	_, pending := s.n.runtimes.UnlistedRuntimeByPrefix(prefix)
 	return pending
 }
 func (s runtimeLaunchSource) Route(id string) (localws.RuntimeSession, bool, bool) {
-	h, _, known := s.n.runtimes.belongs(id)
-	runtimeID := runtimeSessionID(id)
+	h, _, known := s.n.runtimes.Belongs(id)
+	runtimeID := runtimeowner.SessionID(id)
 	if h == nil {
 		return nil, known, runtimeID
 	}
@@ -343,7 +340,7 @@ func (s codexStopSource) StopProof(ctx context.Context, id string, idleDaemon bo
 		if !idleDaemon {
 			return n.codexThreadUnheld(ctx, id, src)
 		}
-		if src.Path() == "" || n.runtimes.holdsNativeThread(id, src.Thread()) || n.codexWriterLockHeldIn(src, nil) {
+		if src.Path() == "" || n.runtimes.HoldsNativeThread(id, src.Thread()) || n.codexWriterLockHeldIn(src, nil) {
 			return false
 		}
 		ready := n.codexPool.ReadyHome(src.Home())

@@ -6,19 +6,24 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"os"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func readyIDs(n *Node) map[string]int {
 	out := map[string]int{}
-	for _, h := range n.runtimes.ready() {
-		out[h.id()]++
+	for _, h := range n.runtimes.Ready() {
+		out[h.ID()]++
 	}
 	return out
 }
@@ -60,6 +65,105 @@ func TestRuntimeReconnectReplacesItsOldConnection(t *testing.T) {
 		t.Fatal("the old connection of the same process stays open")
 	}
 	waitFor(t, "one connection", func() bool { return readyIDs(n)["dsh"] == 1 })
+}
+
+// replacedRuntime is two connections of one process: next took the place of old, whose socket is not seen closed yet.
+func replacedRuntime(t *testing.T, n *Node) (old, next *runtimeowner.Conn) {
+	t.Helper()
+	var hello runtimewire.Hello
+	raw, _ := json.Marshal(withInstance(paseoWorkspacesHello(), "proc-a"))
+	if err := json.Unmarshal(raw, &hello); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []**runtimeowner.Conn{&old, &next} {
+		peer := rpc.New("r", &hubEventRecorder{})
+		t.Cleanup(func() { peer.Close(io.EOF) })
+		*h = n.runtimes.Open(runtimeowner.NewOpenConn(peer).WithPID(os.Getpid()).WithProcID(osproc.Identify(os.Getpid())))
+		if _, _, err := n.runtimes.RegisterHello(*h, hello, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return old, next
+}
+
+// What a connection still says after the same process connected again is its successor's past.
+func TestReplacedRuntimeConnectionSaysNothingMore(t *testing.T) {
+	n, _ := runtimeNode(t)
+	const kept, stale = "0e000000-0000-4000-8000-00000000000a", "0e000000-0000-4000-8000-00000000000b"
+	sdkTranscript(t, n, stale, "done")
+	old, next := replacedRuntime(t, n)
+	say := func(h *runtimeowner.Conn, event string, params map[string]any) {
+		raw, _ := json.Marshal(params)
+		n.runtimeHost.event(h, event, raw)
+	}
+	say(next, "runtime.sessions", map[string]any{"sessions": []any{}, "unlisted_transcripts": []string{kept}})
+	before := len(old.LauncherList())
+	// Its answer to a start that was asked before counts no more either.
+	if row, err := n.listStartedAtGen(old, old.CurrentProfileGen(), proto.Session{SessionID: "late-start", Status: proto.StatusIdle}, ""); err == nil {
+		t.Errorf("the replaced connection's start was accepted: %+v", row)
+	}
+	if h, _, known := n.runtimes.Belongs("late-start"); h != nil || known {
+		t.Error("a session belongs to the replaced connection's start")
+	}
+	say(old, "runtime.sessions", map[string]any{"unlisted_transcripts": []string{stale}, "sessions": []any{
+		map[string]any{"session_id": "s1", "status": "idle", "pane_id": "w1:p1", "resume_argv": []string{"x"}, "transcript": stale}}})
+	say(old, "runtime.launchers", map[string]any{"launchers": []any{map[string]any{"name": "late", "agent": "claude"}, map[string]any{"name": "later", "agent": "claude"}}})
+	say(old, "runtime.pools", map[string]any{"pools": []any{map[string]any{"name": "p", "limit": 1}}})
+	say(old, "runtime.workspaces", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "late", "cwd": "/w"}}})
+	say(old, "runtime.host_pids", map[string]any{"pids": []int{4242}})
+	say(old, "runtime.session_pids", map[string]any{"pids": map[string]int{"s1": 4243}})
+	if got := n.runtimes.UnlistedTranscripts(); !got[kept] || got[stale] {
+		t.Errorf("the replaced connection named transcripts over its successor's: %v", got)
+	}
+	if _, ok := listed(t, n)["s1"]; ok {
+		t.Error("the replaced connection listed a session")
+	}
+	if old.PaneOf("s1") != "" || len(old.ResumeArgv("s1")) != 0 || old.TranscriptNamed("s1") != "" || len(old.WorkspacesCopy()) != 0 || len(n.runtimes.RuntimePools()) != 0 || n.runtimes.SessionForPID(old, 4243) != "" || len(old.Facts().Hello().Launchers) > before {
+		t.Errorf("the replaced connection still took: pane=%q resume=%v transcript=%q workspaces=%v pools=%v sessionPID=%q launchers=%v",
+			old.PaneOf("s1"), old.ResumeArgv("s1"), old.TranscriptNamed("s1"), old.WorkspacesCopy(), n.runtimes.RuntimePools(), n.runtimes.SessionForPID(old, 4243), old.Facts().Hello().Launchers)
+	}
+}
+
+// The end of a replaced connection is seen late. It takes nothing with it that its successor answers for.
+func TestReplacedRuntimeConnectionLeavesItsSuccessorAlone(t *testing.T) {
+	n, _ := runtimeNode(t)
+	old, next := replacedRuntime(t, n)
+	const named = "0e000000-0000-4000-8000-00000000000a"
+	n.runtimes.TakeSessionList(next, runtimeowner.NewListPush([]proto.Session{{SessionID: "listed", Status: proto.StatusIdle}}).
+		WithExtras(&runtimewire.RowExtras{Unlisted: map[string]bool{named: true}, UnlistedSaid: true}), nil)
+	n.runtimes.Claim(next, "older") // the runtime said it has it, and lists it no more
+	if released := n.runtimes.Remove(old); len(released) != 0 {
+		t.Errorf("the late end takes the permissions of %v back", released)
+	}
+	for _, id := range []string{"listed", "older"} {
+		if h, _, _ := n.runtimes.Belongs(id); h != next {
+			t.Errorf("session %s is no longer the successor's", id)
+		}
+	}
+	if !n.runtimes.UnlistedTranscripts()[named] {
+		t.Error("the successor's transcripts are forgotten")
+	}
+}
+
+// Whether a connection is to go is judged on what it said. If it said something else since, that one is not ended.
+func TestRetireRuntimeEndsOnlyWhatWasJudged(t *testing.T) {
+	n, _ := runtimeNode(t)
+	h := n.runtimes.Open(runtimeowner.OpenConn{})
+	hello := runtimewire.Hello{Runtime: "agy", Instance: "external", CompanionHash: "old"}
+	if _, _, err := n.runtimes.RegisterHello(h, hello, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	judged := n.runtimes.Peers()[0]
+	hello.CompanionHash = "new"
+	if _, _, err := n.runtimes.RegisterHello(h, hello, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n.runtimes.Retire(judged) || !h.Facts().Ready() {
+		t.Fatal("a connection was retired for what it said before")
+	}
+	if !n.runtimes.Retire(n.runtimes.Peers()[0]) || h.Facts().Ready() {
+		t.Fatal("the connection that was judged stays")
+	}
 }
 
 func TestRuntimeWithoutInstanceConnectsAsBefore(t *testing.T) {
@@ -115,7 +219,7 @@ func TestRuntimeLauncherNamesHaveOneOwner(t *testing.T) {
 		if dsh != 1 || shared != 1 {
 			t.Fatalf("launchers %s", raw)
 		}
-		if h := n.runtimes.launcherRuntime("dsh"); h == nil || h.id() != "dsh-a" {
+		if h := n.runtimes.LauncherRuntime("dsh"); h == nil || h.ID() != "dsh-a" {
 			t.Fatal("session.start with dsh would not reach the runtime the form shows")
 		}
 	}
@@ -218,8 +322,7 @@ func TestRuntimeHandoverAsksTheOthersAboutAnOlderSession(t *testing.T) {
 }
 
 func TestRuntimeHandoverNobodyTakesItNothingSent(t *testing.T) {
-	n, _ := runtimeNode(t)
-	n.runtimes.handoverWait = 700 * time.Millisecond
+	n, _ := runtimeNodeTimed(t, runtimeowner.NewTiming().WithHandoverWait(700*time.Millisecond))
 	files := companion(t, n, "session-h3")
 	files.answer = func(method string, params json.RawMessage) (any, error) {
 		if method == "session.send" {

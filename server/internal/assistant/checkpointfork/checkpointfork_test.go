@@ -537,7 +537,7 @@ func TestForkUsesUnifiedRoleResolutionAndReadonlyBoundary(t *testing.T) {
 		t.Fatalf("readonly role record = %+v", resp.Fork)
 	}
 	_ = json.Unmarshal([]byte(n.callsOf(assistantwire.DeviceSessionStart)[1].Raw), &started)
-	if started.PermissionMode != "plan" || !started.ReadOnly || !started.EnforceReadonly {
+	if started.PermissionMode != "default" || !started.ReadOnly || started.EnforceReadonly || !strings.Contains(started.Prompt, "只读") {
 		t.Fatalf("readonly role params = %+v", started)
 	}
 	// Role requested while collaboration roles are off is refused before any node call.

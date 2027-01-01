@@ -227,22 +227,21 @@ func (c codexCLI) renameThread(ctx context.Context, id, home, thread, title stri
 func (c agyCLI) renameTitle(ctx context.Context, id, title string, a host.Agent, _ bool) (bool, error) {
 	conversation := c.n.agyConversation(id, a.PaneID)
 	rootDir := c.n.agyRootKnownFor(conversation)
-	h := c.n.runtimes.agyPaneRenameConn(conversation, rootDir, c.n.agyDataRoot())
-	if h == nil || h.peer == nil {
+	h, gen := c.n.runtimes.AgyPaneRenameConn(conversation, rootDir, c.n.agyDataRoot())
+	if h == nil || h.Peer() == nil {
 		return true, fmt.Errorf("%w: Antigravity rename requires a linked conversation and companion", host.ErrUnsupported)
 	}
 	runtimeID := cmp.Or(c.n.agyPrefixForRoot(rootDir), agyAgent+"-") + conversation
-	gen := h.currentProfileGen()
 	callCtx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
 	var out json.RawMessage
-	if err := h.peer.Call(callCtx, "session.rename", map[string]any{"session_id": runtimeID, "title": title}, &out); err != nil {
+	if err := h.Peer().Call(callCtx, "session.rename", map[string]any{"session_id": runtimeID, "title": title}, &out); err != nil {
 		if !runtimeextras.IsRPCError(err) {
-			err = fmt.Errorf("%s: %w", h.label(), err)
+			err = fmt.Errorf("%s: %w", h.Label(), err)
 		}
 		return true, err
 	}
-	if c.n.runtimes.setSessionManualTitleAtGen(h, runtimeID, gen, true, title) {
+	if c.n.runtimes.SetSessionManualTitleAtGen(h, runtimeID, gen, true, title) {
 		c.n.publishSessionsSoon()
 	}
 	return true, nil

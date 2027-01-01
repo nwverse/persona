@@ -50,7 +50,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "main-compact-window", "idle-auto-compact", "idle-release",
   ]],
   ["persona", { category: "safety" }, [
-    "coding-agent-permission", "coding-agent-role-permissions", "agent-approval-routing", "default-permissions", "assistant-write-boundary", "readonly-mode", "approval-mirror-main", "approval-inline-preview", "rule-suggestions", "owner-reply-approval", "standing-authorizations",
+    "coding-agent-permission", "coding-agent-role-permissions", "agent-approval-routing", "default-permissions", "assistant-write-boundary", "approval-mirror-main", "approval-inline-preview", "rule-suggestions", "owner-reply-approval", "standing-authorizations",
   ]],
   ["persona", { category: "memory" }, [
     "knows", "memory-dreaming", "memory-turn-display", "memory-quality",

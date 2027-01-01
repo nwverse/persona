@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	"github.com/nwverse/persona/server/internal/node/secgate/taskboundary"
@@ -547,7 +548,7 @@ func (n *Node) askOnce(ctx context.Context, ix proto.Interaction) (proto.Resolut
 		defer n.Enter(ctx, ix)()
 		origin = n.assistantOrigin(ix.SessionID)
 		if origin == "" {
-			if parent, _, ok := splitRuntimeChild(ix.SessionID); ok {
+			if parent, _, ok := runtimeowner.SplitRuntimeChild(ix.SessionID); ok {
 				origin = n.assistantOrigin(parent)
 			}
 		}

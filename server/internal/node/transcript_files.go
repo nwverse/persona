@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -59,14 +60,14 @@ func (n *Node) readReason(id, missing string) string {
 		id = parent
 	}
 	session, _, _ := strings.Cut(id, subagentSep)
-	_, _, runtimeOwned := n.runtimes.belongs(session)
+	_, _, runtimeOwned := n.runtimes.Belongs(session)
 	if id != missing || runtimeOwned || n.runtimeAssistant(session) || n.runtimes.TranscriptOf(id) != "" {
 		return ""
 	}
 	if n.knownSession(id) || n.StartingSession(id) {
 		return proto.NotFoundNoTranscript
 	}
-	if runtimeSessionID(session) || !n.recordsLoaded() {
+	if runtimeowner.SessionID(session) || !n.recordsLoaded() {
 		return ""
 	}
 	return proto.NotFoundUnknownSession
@@ -120,10 +121,10 @@ func (n *Node) stopBaseClear(ctx context.Context, id string, allowStartWindow bo
 		n.switching().UnderWay(id) || n.uncertainResumes.Settling(id, time.Now()) || n.startingSessionHoldAfter(id, 0) ||
 		n.codexLoaded(id) || !allowStartWindow && n.withinStartWindowAfter(id, 0) ||
 		n.freshFork(id) || n.resolveAlias(id) != id || n.codexBlocked(id) ||
-		n.runtimes.TranscriptOf(id) != "" || n.runtimes.unlistedTranscripts()[id] || n.resumePending(id) {
+		n.runtimes.TranscriptOf(id) != "" || n.runtimes.UnlistedTranscripts()[id] || n.resumePending(id) {
 		return false
 	}
-	_, _, known := n.runtimes.belongs(id)
+	_, _, known := n.runtimes.Belongs(id)
 	return !known && ctx.Err() == nil
 }
 
@@ -131,7 +132,7 @@ func (n *Node) stopBaseClear(ctx context.Context, id string, allowStartWindow bo
 func (n *Node) stopInventoryClear(ctx context.Context, id string, archived bool) bool {
 	incomplete := n.sessionListIncomplete(nil, false)
 	if !n.stopBaseClear(ctx, id, false) || !n.canPublishSessionList() || n.sessionScope != nil ||
-		incomplete && !archived || n.runtimes.hasPreHelloConn() || n.paneFromMetadata(id) != "" {
+		incomplete && !archived || n.runtimes.HasPreHelloConn() || n.paneFromMetadata(id) != "" {
 		return false
 	}
 	// Check freshness and positive evidence from the same publication.

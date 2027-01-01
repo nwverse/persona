@@ -61,7 +61,7 @@ func (s *Service) startTaskSuccessor(ctx context.Context, t Todo, last proto.Ses
 	if err != nil {
 		return proto.Session{}, err
 	}
-	resolved = resolved.FollowReadonlyMode(prev, s.followupReadonlyMode(sctx, t))
+	resolved = resolved.FollowReadonlyMode(prev, "")
 	if err := s.checkReplacement(sctx, confirmed, m, resolved, fit, last.Cwd); err != nil {
 		return proto.Session{}, err
 	}
@@ -70,7 +70,7 @@ func (s *Service) startTaskSuccessor(ctx context.Context, t Todo, last proto.Ses
 	ownerOK := s.todoAllowsOwnerContext(sctx, t, planTask)
 	successor := prompts.TaskSuccessor{Previous: agentLabel(last), PreviousID: last.SessionID,
 		LastReply: clip(last.LastText, 2000), Files: prompts.RenderTaskFiles(lang)}
-	prompt := agentdelivery.RenderSuccessorPrompt(agent, text, lang, successor, resolved.PromptOnlyReadonly(), ownerOK, func() string {
+	prompt := agentdelivery.RenderSuccessorPrompt(agent, text, lang, successor, resolved.Capability == "readonly", ownerOK, func() string {
 		return s.todoHandoffDecisionsContext(sctx, t.ID)
 	})
 	prompt = s.withRoleInstruction(sctx, agent, prompt, pick)

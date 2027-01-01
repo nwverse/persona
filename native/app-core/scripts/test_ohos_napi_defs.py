@@ -41,6 +41,8 @@ RECORDS = [
     "function coreProjectCardActions(input: string): string",
     "function coreProjectLinkRouting(input: string): string",
     "function coreProjectPermissionTitle(input: string): string",
+    "function coreProjectModelNames(input: string): string",
+    "function coreProjectFileKinds(input: string): string",
     "function coreProjectAnswer(input: string): string",
     "function coreDisplayAnswer(label: string): string",
     "function coreProjectStreamChunks(input: string): string",
