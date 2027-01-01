@@ -33,7 +33,7 @@ Verified on 2026-11-04 against master `2fe55f92`, before the work below. Code lo
 | Local node | A child process of the hub (`node --stdio`), killed together with the hub by systemd's cgroup | `command` in `devices/machine.go` (the `local` branch) |
 | Extensions (the Lark extension and others) | Child processes of the hub (stdio RPC), killed with the hub's cgroup and respawned by the new hub; login state lives in each extension's own directory, so a restart only loses the hub-side session and readiness state | `spawn` in `extension/host/host.go` |
 | Connector programs (telegram, wechat) | Same, restarted with a 5 s backoff | `Conn.Run` in `connector/proc/proc.go` (`restartFirst`) |
-| persona-link (computers of kind link) | Receives 1001, reconnects with 1–60 s exponential backoff, status text "hub restarted" | `backoff` in `link/client.go`, `summary` in `link/client_race.go` |
+| persona-link (computers of kind link) | A hub or manager stop closes the control connection with 1001; the Link redials at once. While the manager is away, `503 assistant_offline` and the same planned outage keep a short bounded retry instead of growing to the 1–60 s backoff | `backoff` and `managerOffline` in `link/client.go`, `summary` in `link/client_race.go` |
 
 After the new hub comes up: the local node connects within 0.2 s; a Mac over ssh takes 2–8 s (measured: one at +2.4 s, another at +8 s). During that time the machine shows as offline and its session list is empty.
 
@@ -252,7 +252,9 @@ The shared client approach (done on web and Android; for iOS / Mac see the issue
   reconnect. A planned `node.restarting` announcement avoids failure backoff on the old path; interruptions of the initial engine/node.info handshake retry within
   its existing 40-second budget instead of producing an immediate offline report. Only an explicit pre-execution `node_restarting` refusal or a call suspended
   before writing can retry; writes whose result is unknown cannot. A node still absent after the existing grace is genuinely offline. Persona Link computers
-  retain their immediate-offline behavior when their link leaves.
+  retain their immediate-offline behavior when their link leaves. When the manager itself stops for planned maintenance, its links receive 1001; a Link that
+  finds the hub answering `assistant_offline` while waiting for that manager retries on a short bounded schedule until the manager is back, so a multi-minute
+  stop does not leave the client waiting out minute-scale exponential backoff.
 - A resident reload passes the attach listener and run lock through exec, so the same socket stays listening and reconnects queue in its backlog.
   Idle-process shutdown happens before that handover, not during its transport gap. Relays also retain the previous bounded refusal/missing-socket retry for older
   resident nodes; without a socket file (no resident node installed) they serve the connection themselves, as before.

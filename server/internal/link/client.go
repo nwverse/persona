@@ -24,6 +24,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -98,9 +99,11 @@ type Options struct {
 	limiter *authLimiter
 }
 
-// httpError is a refused handshake: 401 / 403 mean the credential is no good, 429 that the hub wants a pause.
+// httpError is a refused handshake: 401 / 403 mean the credential is no good, 429 that the hub wants a pause,
+// and 503 assistant_offline means the manager carrying this machine is not connected yet.
 type httpError struct {
 	status int
+	code   string
 	retry  time.Duration
 }
 
@@ -117,6 +120,14 @@ func handshakeError(resp *http.Response, err error) error {
 	he := &httpError{status: resp.StatusCode}
 	if s, perr := strconv.Atoi(resp.Header.Get("Retry-After")); perr == nil {
 		he.retry = time.Duration(s) * time.Second
+	}
+	if resp.StatusCode == http.StatusServiceUnavailable && resp.Body != nil {
+		var body struct {
+			Code string `json:"code"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&body)
+		_ = resp.Body.Close()
+		he.code = body.Code
 	}
 	return he
 }
@@ -162,6 +173,26 @@ func plannedRedial() time.Duration { return rand.N(plannedRedialJitter + 1) }
 
 // plannedStop: the link ended because the hub closed it with 1001 (going away), the close it sends on a planned stop.
 func plannedStop(end error) bool { return websocket.CloseStatus(end) == websocket.StatusGoingAway }
+
+// managerOfflineRetry bounds retries while the hub says the manager carrying this link is away. The hub itself waits
+// briefly for the manager before answering 503, so this is not a tight reconnect loop during a multi-minute stop.
+var (
+	managerOfflineRetry  = time.Second
+	managerOfflineJitter = plannedRedialJitter
+)
+
+func managerOffline(end error) bool {
+	var he *httpError
+	return errors.As(end, &he) && he.status == http.StatusServiceUnavailable && he.code == assistantwire.CodeAssistantOffline
+}
+
+func managerRetryWait(end error) time.Duration {
+	var he *httpError
+	if errors.As(end, &he) && he.retry > 0 {
+		return he.retry
+	}
+	return managerOfflineRetry + rand.N(managerOfflineJitter+1)
+}
 
 func (b *backoff) next() time.Duration {
 	d := min(time.Second<<b.n, time.Minute)
@@ -280,6 +311,7 @@ func watchMode(ctx context.Context, path, mode string, cancel context.CancelFunc
 func runActive(ctx context.Context, o Options, rep *reporter, b backoff) {
 	rep.switchTo(ModeActive)
 	memory := routeMemory{path: o.Path, addresses: o.routeAddrs, network: systemDirectNetwork}
+	plannedOutage := false
 	if memory.addresses == nil {
 		memory.addresses = net.InterfaceAddrs
 	} else {
@@ -304,6 +336,7 @@ func runActive(ctx context.Context, o Options, rep *reporter, b backoff) {
 		l, end := dialActive(ctx, c, o.SSHBin, last, &memory)
 		state := "waiting"
 		if end == nil {
+			plannedOutage = false
 			for {
 				start := time.Now()
 				rep.links++
@@ -353,6 +386,7 @@ func runActive(ctx context.Context, o Options, rep *reporter, b backoff) {
 		case plannedStop(end):
 			// A planned restart or slot switch: come back at once (plannedRedialJitter); should the hub not answer yet,
 			// the next failure backs off from the start again.
+			plannedOutage = true
 			b, wait = backoff{}, plannedRedial()
 		case errors.Is(end, errCredentialRefused):
 			state, wait = "refused", refusedWait
@@ -365,6 +399,11 @@ func runActive(ctx context.Context, o Options, rep *reporter, b backoff) {
 		case websocket.CloseStatus(end) == CloseRevoked:
 			state, wait = "refused", refusedWait
 			end = NewTextError("link-errors.credential_revoked", nil)
+		case managerOffline(end) || plannedOutage:
+			// The hub explicitly says its manager is away, or a planned stop has not reconnected yet. Keep trying on a
+			// short bounded cadence instead of growing to a minute while the manager and its fleet reconnect.
+			plannedOutage = true
+			b, wait = backoff{}, managerRetryWait(end)
 		case wait > probeOver:
 			reach = hubProbe(c)
 		}
